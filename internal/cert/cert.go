@@ -296,6 +296,10 @@ func (f *File) Watch(ctx context.Context, interval time.Duration, onEvent func(c
 }
 
 func readFile(path string) ([]byte, error) {
+	return readFileWithOpen(path, os.Open)
+}
+
+func readFileWithOpen(path string, openFn func(string) (*os.File, error)) ([]byte, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
@@ -303,11 +307,21 @@ func readFile(path string) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, errors.New("not a regular file")
 	}
-	file, err := os.Open(path) //nolint:gosec // G304: the operator chooses the file, in the configuration
+	file, err := openFn(path)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = file.Close() }()
+	after, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !after.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	if !os.SameFile(info, after) {
+		return nil, errors.New("file changed while opening")
+	}
 	data, err := io.ReadAll(io.LimitReader(file, maxFile+1))
 	if err == nil && len(data) > maxFile {
 		err = errors.New("the file has more than 1 MB")

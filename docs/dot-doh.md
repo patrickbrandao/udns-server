@@ -29,7 +29,7 @@ Key properties:
 - **Direct TLS only:** DoT is always served directly by `udns-server`, without a reverse proxy in front of it.
 - **TLS 1.2+ and ALPN `dot`:** Connections require TLS 1.2 or newer and advertise the `dot` ALPN protocol.
 - **Zero-downtime certificate rotation:** Certificates are served dynamically via `GetCertificate`. Reloading or renewing the certificate does not drop in-flight DoT connections.
-- **Limits:** DoT enforces the same TCP connection, buffer, idle timeout, and per-source rate limits as plain DNS over TCP, plus a concurrent TLS handshake gate allowing up to `8` handshakes per client network (`/32` for IPv4, `/56` for IPv6) and `64` globally (excess connections are closed immediately before starting the TLS handshake).
+- **Limits:** DoT shares the same TCP connection, buffer, and idle timeout limits as plain DNS over TCP, plus a concurrent TLS handshake gate (`dotHandshakeGate`) allowing up to `8` handshakes per client network (`/32` for IPv4, `/56` for IPv6) and `64` globally (excess connections are closed immediately before starting the TLS handshake). Unlike plain DNS over TCP — which does not rate-limit `QUERY` lookups and only rate-limits `DNS UPDATE` messages through a dedicated `UPDATE` limiter — DoT applies an independent per-network rate limit to all messages (`QUERY` and `UPDATE`), honoring `dns.rate_limit_exempt`.
 
 ## DNS over HTTPS (DoH — RFC 8484)
 
@@ -78,7 +78,7 @@ DoH follows the same HTTP transport rules as the [API](api.md#where-it-listens):
 - **Content negotiation:** If an `Accept` header is sent and does not permit `application/dns-message` (or `application/*` / `*/*`), the server replies `406 Not Acceptable`.
 - **Caching (`Cache-Control`):** Successful (`NOERROR` / `NXDOMAIN`) replies set `Cache-Control: max-age=<min_ttl>` derived from the lowest RR TTL in the DNS response. Error replies (`REFUSED`, `SERVFAIL`, `FORMERR`, etc.) or replies with TTL `0` set `Cache-Control: no-cache`.
 - **Rate limiting:** When a client exceeds the per-source DNS rate limit, `/dns-query` replies `429 Too Many Requests` with `Retry-After: 1`.
-- **Concurrency limit:** Up to `8` concurrent DoH requests per client network (`/32` for IPv4, `/56` for IPv6) and `64` globally are processed at the same time. Additional requests when either limit is reached receive `503 Service Unavailable` with `Retry-After: 1` (plus `Connection: close` on HTTP/1.1) before reading the request body.
+- **Concurrency limit:** A dedicated concurrency gate (`dohGate`) allows up to `8` in-flight DoH requests per client network (`/32` for IPv4, `/56` for IPv6) and `64` globally, covering request reading, DNS processing, and writing the HTTP response (with a `5s` write deadline so slow readers cannot pin slots or hold large response buffers). Additional requests when either limit is reached receive `503 Service Unavailable` with `Retry-After: 1` (plus `Connection: close` on HTTP/1.1) before reading the request body.
 - **DNS UPDATE over DoH:** TSIG-signed `DNS UPDATE` messages sent over `/dns-query` are processed by `4` concurrent workers with a bounded queue of `64` waiting updates. When the queue is full, the server immediately replies with DNS `SERVFAIL` (with `Cache-Control: no-cache`) without blocking regular DoH queries.
 - **Malformed DNS wire messages:** Queries shorter than 12 bytes or with the response flag (`QR=1`) set return `400 Bad Request`.
 

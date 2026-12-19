@@ -77,7 +77,7 @@ They are absent only when `dns.listen`, `dot.listen` and `doh.enabled` are all o
 | `udns_dns_tcp_connections` | gauge | open TCP and DoT connections |
 | `udns_dns_tcp_connections_refused_total` | counter | TCP and DoT connections closed at once, because their source had too many |
 | `udns_dns_tcp_connections_evicted_total` | counter | TCP and DoT connections closed to make room for another one, or for its memory |
-| `udns_dns_limited_answers_total{action}` | counter | answers above the limits for a network: `truncated`, sent over UDP without records and with `TC`, or `dropped`, not sent (UDP, DoT and DoH) |
+| `udns_dns_limited_answers_total{action}` | counter | answers above the limits for a network: `truncated`, sent over UDP without records and with `TC`, or `dropped`, not sent (UDP, TCP UPDATE, DoT and DoH) |
 | `udns_dns_answers_total{transport,type,rcode}` | counter | answers sent, by transport (`udp`, `tcp`, `dot` or `doh`), type of the question and response code |
 | `udns_dns_answer_seconds{transport}` | histogram | time to answer, in seconds, by transport (`udp`, `tcp`, `dot` and `doh`) |
 

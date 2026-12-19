@@ -115,7 +115,7 @@ udns_dns_tcp_connections_refused_total 4
 # HELP udns_dns_tcp_connections_evicted_total TCP and DoT connections to the DNS service closed to make room for another one, or for its memory.
 # TYPE udns_dns_tcp_connections_evicted_total counter
 udns_dns_tcp_connections_evicted_total 5
-# HELP udns_dns_limited_answers_total DNS answers above the limits for a network, by what was done: sent without records and with TC (truncated, UDP), or not sent (dropped, UDP, DoT and DoH).
+# HELP udns_dns_limited_answers_total DNS answers above the limits for a network, by what was done: sent without records and with TC (truncated, UDP), or not sent (dropped, UDP, TCP UPDATE, DoT and DoH).
 # TYPE udns_dns_limited_answers_total counter
 udns_dns_limited_answers_total{action="truncated"} 6
 udns_dns_limited_answers_total{action="dropped"} 7

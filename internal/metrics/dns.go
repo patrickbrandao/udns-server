@@ -31,7 +31,7 @@ func DNSCollector(stats func() server.Stats) Collector {
 		w.Sample(float64(s.ConnectionsEvicted))
 		w.Family("udns_dns_limited_answers_total",
 			"DNS answers above the limits for a network, by what was done: sent without records and with TC "+
-				"(truncated, UDP), or not sent (dropped, UDP, DoT and DoH).", Counter)
+				"(truncated, UDP), or not sent (dropped, UDP, TCP UPDATE, DoT and DoH).", Counter)
 		w.Sample(float64(s.AnswersTruncated), L("action", "truncated"))
 		w.Sample(float64(s.AnswersDropped), L("action", "dropped"))
 	})

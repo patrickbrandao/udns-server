@@ -21,6 +21,7 @@ const (
 	dohPath          = "/dns-query"
 	dohMediaType     = "application/dns-message"
 	dohRequestTime   = 10 * time.Second
+	dohWriteTimeout  = 5 * time.Second
 	dohMaxConcurrent = 64
 	dohMaxPerSource  = 8
 )
@@ -144,11 +145,6 @@ func (a *API) ServeDoH(w http.ResponseWriter, h *http.Request) {
 
 	port := dohClientPort(h.RemoteAddr, c.address)
 	reply, limited, ok := a.DoH.RespondDoH(ctx, c.address, port, query)
-	// Release the concurrency slot before writing the HTTP response so a slow
-	// client reading the reply cannot pin a dohGate slot.
-	if release != nil {
-		release()
-	}
 	if limited {
 		w.Header().Set("Retry-After", "1")
 		writeDoHError(w, h, http.StatusTooManyRequests, "Rate limit exceeded.", false)
@@ -163,6 +159,12 @@ func (a *API) ServeDoH(w http.ResponseWriter, h *http.Request) {
 		writeDoHError(w, h, http.StatusBadRequest, "Malformed DNS query message.", false)
 		return
 	}
+
+	// Keep dohGate held through w.Write(reply) so slow readers cannot accumulate
+	// unbounded in-flight DoH buffers or saturate shared HTTP connections, and cap
+	// the response write with dohWriteTimeout (cleared afterward for keep-alive).
+	_ = rc.SetWriteDeadline(time.Now().Add(dohWriteTimeout))
+	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
 
 	hdr := w.Header()
 	setDoHSecurityHeaders(hdr)
@@ -180,6 +182,9 @@ func setDoHSecurityHeaders(hdr http.Header) {
 }
 
 func writeDoHError(w http.ResponseWriter, h *http.Request, status int, detail string, closeConn bool) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(dohWriteTimeout))
+	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
 	hdr := w.Header()
 	setDoHSecurityHeaders(hdr)
 	hdr.Set("Cache-Control", "no-store")
@@ -187,7 +192,7 @@ func writeDoHError(w http.ResponseWriter, h *http.Request, status int, detail st
 		if h != nil && h.ProtoMajor == 1 {
 			hdr.Set("Connection", "close")
 		}
-		_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+		_ = rc.SetReadDeadline(time.Now())
 	}
 	hdr.Set("Content-Type", "text/plain; charset=utf-8")
 	body := detail + "\n"

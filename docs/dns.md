@@ -116,9 +116,9 @@ identifier of each answer, because they may come in another order (RFC 7766).
 
 ## Limits against abuse
 
-Only the limits of answers over UDP can be changed, with `dns.rate_limit` (equal answers) and `dns.rate_limit_network`
-(all answers), and `dns.rate_limit_exempt` has the networks without any limit over UDP. [Metrics](metrics.md#dns-service)
-count what the limits held back.
+The per-network rate thresholds are configured with `dns.rate_limit` (equal answers) and `dns.rate_limit_network`
+(all answers), and `dns.rate_limit_exempt` lists the networks exempt from all four DNS rate limiters (UDP, plain TCP
+`DNS UPDATE`, DoT and DoH). [Metrics](metrics.md#dns-service) count what the limits held back.
 
 ### Answers over UDP
 
@@ -131,8 +131,10 @@ each network, which is an IPv4 /24 or an IPv6 /56:
 | All answers, whatever the name and the response code | 200 |
 
 Above either of them, half of the answers are not sent, and half have `TC` and no records: they are no longer than the
-query, and a real client asks again over TCP, which has no such limit. Those do not count as answers for the limits, so a
-flood of queries for one name does not use up the 200 answers of the other names.
+query, and a real client asks again over plain TCP, which imposes no answer rate limit on `QUERY` lookups (plain TCP
+`DNS UPDATE` messages, however, are subject to a dedicated per-network `UPDATE` rate limiter and per-source update queue
+quota). Those do not count as answers for the limits, so a flood of queries for one name does not use up the 200 answers
+of the other names.
 
 Messages that carry a TSIG record draw more from both UDP limits because verifying HMAC scales with message length
 (`2 + len/512` units, so a 148-byte signed request counts as 2 answers and a 1232-byte one counts as 4). When the rate
@@ -202,7 +204,7 @@ The server counts the answers that it sends, by transport, type and response cod
 | Waiting while the connection has 16 queries without an answer | there is none | no |
 | Waiting for the server to have a free worker | there is none | yes |
 | Reading the message, finding the answer and writing it | yes | yes |
-| The limits of answers | yes | there are none |
+| The limits of answers | yes | none for `QUERY` (`DNS UPDATE` uses a dedicated per-network `UPDATE` rate limiter and per-source queue quota) |
 | Giving the answer to the system | yes | no: it waits for a client that does not read, as do the answers after it |
 | The network | no | no |
 
@@ -338,10 +340,14 @@ server drops TSIG and sends a `TC` answer so the client retries over TCP.
 
 ## DNS UPDATE
 
-Dynamic updates follow RFC 2136 and RFC 3007 on the same DNS port, over both UDP and TCP. Updates run on a dedicated
-bounded worker pool (4 workers, queue of 64) separate from the UDP readers and TCP query workers, so disk writes never
-stall concurrent DNS queries on the same or other connections. If the update queue is full, excess updates receive
-`SERVFAIL` immediately.
+Dynamic updates follow RFC 2136 and RFC 3007 on the same DNS port, over UDP, plain TCP, DoT and DoH. Updates run on a
+dedicated bounded worker pool (4 workers, global queue of 64) separate from the UDP readers and TCP/DoT query workers,
+with a per-source in-flight quota of `8` updates per client network (`/32` for IPv4, `/56` for IPv6) so one or two
+sources cannot saturate the global queue and disk writes never stall concurrent DNS queries. Each transport performs a
+rate-limit pre-check before enqueuing an update, so rate-limited bursts are rejected before consuming queue capacity;
+if either the per-source quota (`8`) or the global queue (`64`) is full, excess updates receive `SERVFAIL` immediately.
+Once an update has been committed, its `NOERROR` response is never dropped by post-limiting (any extra TSIG message
+cost is still charged against the network's rate budget for subsequent requests).
 
 | Situation | Answer |
 |---|---|

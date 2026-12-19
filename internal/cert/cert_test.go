@@ -465,4 +465,27 @@ func TestReadFileRegularAndSymlink(t *testing.T) {
 			t.Fatalf("Load %s blocked instead of rejecting non-regular file", tc.name)
 		}
 	}
+
+	// Revalidate opened file descriptor: if the path is swapped between Stat and Open
+	// (different inode or non-regular target), readFileWithOpen must reject it, while
+	// opening the same symlink target succeeds.
+	otherCert := filepath.Join(dir, "other-cert.pem")
+	write(t, otherCert, certPEM)
+	if _, err := readFileWithOpen(realCert, func(string) (*os.File, error) {
+		return os.Open(otherCert)
+	}); err == nil || !strings.Contains(err.Error(), "file changed while opening") {
+		t.Errorf("readFileWithOpen swapped inode: err = %v, want 'file changed while opening'", err)
+	}
+	if _, err := readFileWithOpen(realCert, func(string) (*os.File, error) {
+		return os.Open(subDir)
+	}); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("readFileWithOpen swapped to directory: err = %v, want 'not a regular file'", err)
+	}
+	got, err := readFileWithOpen(certLink, os.Open)
+	if err != nil {
+		t.Fatalf("readFileWithOpen valid symlink failed: %v", err)
+	}
+	if !bytes.Equal(got, certPEM) {
+		t.Fatalf("readFileWithOpen valid symlink returned %d bytes, want %d", len(got), len(certPEM))
+	}
 }

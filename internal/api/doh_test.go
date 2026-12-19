@@ -1029,32 +1029,68 @@ func TestSetTrustedProxiesClonesInput(t *testing.T) {
 
 type writeHookRecorder struct {
 	*httptest.ResponseRecorder
-	onWrite func()
+	onWrite        func()
+	writeDeadlines []time.Time
+	events         []string
+}
+
+func (w *writeHookRecorder) SetWriteDeadline(t time.Time) error {
+	w.writeDeadlines = append(w.writeDeadlines, t)
+	if t.IsZero() {
+		w.events = append(w.events, "clear-deadline")
+	} else {
+		w.events = append(w.events, "set-deadline")
+	}
+	return nil
 }
 
 func (w *writeHookRecorder) Write(p []byte) (int, error) {
+	w.events = append(w.events, "write")
 	if w.onWrite != nil {
 		w.onWrite()
 	}
 	return w.ResponseRecorder.Write(p)
 }
 
-func TestDoHGateReleasedBeforeResponseWrite(t *testing.T) {
+func (w *writeHookRecorder) WriteString(s string) (int, error) {
+	return w.Write([]byte(s))
+}
+
+func TestDoHGateHeldDuringResponseWriteWithWriteDeadline(t *testing.T) {
 	t.Parallel()
+
+	// Explicit literal checks against mutations of DoH concurrency and write deadline constants.
+	if dohWriteTimeout != 5*time.Second {
+		t.Fatalf("dohWriteTimeout = %v, want 5s", dohWriteTimeout)
+	}
+	if dohMaxPerSource != 8 {
+		t.Fatalf("dohMaxPerSource = %d, want 8", dohMaxPerSource)
+	}
+	if dohMaxConcurrent != 64 {
+		t.Fatalf("dohMaxConcurrent = %d, want 64", dohMaxConcurrent)
+	}
+
 	x := newTester(t)
 	q := packDNSQuery(t, "www.example.com.", dns.TypeA, false)
 
 	var inRespondTotal, inRespondSources int
+	limited := false
 	x.DoH = &recordingDoH{
 		fn: func(_ context.Context, _ netip.Addr, _ uint16, _ []byte) ([]byte, bool, bool) {
 			x.dohGate.mu.Lock()
 			inRespondTotal = x.dohGate.total
 			inRespondSources = len(x.dohGate.perSource)
 			x.dohGate.mu.Unlock()
+			if limited {
+				return nil, true, false
+			}
 			return q, false, true
 		},
 	}
 
+	// 1. Successful 200 OK DoH response: dohGate remains held during ResponseWriter.Write,
+	// SetWriteDeadline(~now+5s) is set before Write, cleared to zero after Write, and dohGate
+	// returns to (0, 0) once ServeHTTP returns.
 	var inWriteCalled bool
 	var inWriteTotal, inWriteSources int
 	w := &writeHookRecorder{
@@ -1072,7 +1108,9 @@ func TestDoHGateReleasedBeforeResponseWrite(t *testing.T) {
 	req.RemoteAddr = "198.51.100.88:51000"
 	req.TLS = &tls.ConnectionState{}
 	req.Header.Set("Content-Type", dohMediaType)
+	before := time.Now()
 	x.ServeHTTP(w, req)
+	after := time.Now()
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("POST DoH: status=%d body=%q, want 200", w.Code, w.Body.String())
@@ -1083,8 +1121,8 @@ func TestDoHGateReleasedBeforeResponseWrite(t *testing.T) {
 	if !inWriteCalled {
 		t.Fatal("ResponseWriter.Write was not called")
 	}
-	if inWriteTotal != 0 || inWriteSources != 0 {
-		t.Fatalf("dohGate during ResponseWriter.Write = (total=%d, sources=%d), want (0, 0)", inWriteTotal, inWriteSources)
+	if inWriteTotal != 1 || inWriteSources != 1 {
+		t.Fatalf("dohGate during ResponseWriter.Write = (total=%d, sources=%d), want (1, 1)", inWriteTotal, inWriteSources)
 	}
 
 	x.dohGate.mu.Lock()
@@ -1092,5 +1130,64 @@ func TestDoHGateReleasedBeforeResponseWrite(t *testing.T) {
 	x.dohGate.mu.Unlock()
 	if afterTotal != 0 || afterSources != 0 {
 		t.Fatalf("dohGate after ServeHTTP = (total=%d, sources=%d), want (0, 0)", afterTotal, afterSources)
+	}
+
+	wantEvents := "set-deadline,write,clear-deadline"
+	if got := strings.Join(w.events, ","); got != wantEvents {
+		t.Fatalf("write deadline/write order = %q, want %q", got, wantEvents)
+	}
+	if len(w.writeDeadlines) != 2 {
+		t.Fatalf("SetWriteDeadline calls = %v, want 2 (set + clear)", w.writeDeadlines)
+	}
+	minWant := before.Add(5*time.Second - 250*time.Millisecond)
+	maxWant := after.Add(5*time.Second + 250*time.Millisecond)
+	if w.writeDeadlines[0].Before(minWant) || w.writeDeadlines[0].After(maxWant) {
+		t.Fatalf("SetWriteDeadline before Write = %v, want within [%v, %v] (~5s)", w.writeDeadlines[0], minWant, maxWant)
+	}
+	if !w.writeDeadlines[1].IsZero() {
+		t.Fatalf("SetWriteDeadline after Write = %v, want zero time to preserve keep-alive", w.writeDeadlines[1])
+	}
+
+	// 2. DoH error response (429 rate-limited) also holds dohGate through Write and applies/clears 5s write deadline.
+	limited = true
+	inWriteCalled = false
+	inWriteTotal, inWriteSources = 0, 0
+	wErr := &writeHookRecorder{
+		ResponseRecorder: httptest.NewRecorder(),
+		onWrite: func() {
+			inWriteCalled = true
+			x.dohGate.mu.Lock()
+			inWriteTotal = x.dohGate.total
+			inWriteSources = len(x.dohGate.perSource)
+			x.dohGate.mu.Unlock()
+		},
+	}
+	reqErr := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", bytes.NewReader(q))
+	reqErr.RemoteAddr = "198.51.100.88:51001"
+	reqErr.TLS = &tls.ConnectionState{}
+	reqErr.Header.Set("Content-Type", dohMediaType)
+	beforeErr := time.Now()
+	x.ServeHTTP(wErr, reqErr)
+	afterErr := time.Now()
+
+	if wErr.Code != http.StatusTooManyRequests {
+		t.Fatalf("rate-limited POST DoH: status=%d, want 429", wErr.Code)
+	}
+	if !inWriteCalled || inWriteTotal != 1 || inWriteSources != 1 {
+		t.Fatalf("rate-limited dohGate during Write: called=%v (total=%d, sources=%d), want true (1, 1)", inWriteCalled, inWriteTotal, inWriteSources)
+	}
+	if got := strings.Join(wErr.events, ","); got != wantEvents {
+		t.Fatalf("rate-limited write deadline/write order = %q, want %q", got, wantEvents)
+	}
+	minErr := beforeErr.Add(5*time.Second - 250*time.Millisecond)
+	maxErr := afterErr.Add(5*time.Second + 250*time.Millisecond)
+	if len(wErr.writeDeadlines) != 2 || wErr.writeDeadlines[0].Before(minErr) || wErr.writeDeadlines[0].After(maxErr) || !wErr.writeDeadlines[1].IsZero() {
+		t.Fatalf("rate-limited SetWriteDeadline calls = %v, want [~5s, zero]", wErr.writeDeadlines)
+	}
+	x.dohGate.mu.Lock()
+	afterErrTotal, afterErrSources := x.dohGate.total, len(x.dohGate.perSource)
+	x.dohGate.mu.Unlock()
+	if afterErrTotal != 0 || afterErrSources != 0 {
+		t.Fatalf("dohGate after rate-limited ServeHTTP = (total=%d, sources=%d), want (0, 0)", afterErrTotal, afterErrSources)
 	}
 }
