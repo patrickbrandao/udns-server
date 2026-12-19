@@ -122,9 +122,11 @@ const (
 	defaultClockSkewThreshold      = 10 * time.Second
 	defaultDeferredRetry           = 5 * time.Second
 	defaultMaxConcurrentHandshakes = 64
+	defaultMaxHandshakesPerSource  = 8
 
 	maxApplyBatchGroup      = 64
 	batchReadPageSize       = 64
+	maxPeerAddresses        = 20
 	maxMissingPrivatePerMsg = 256
 	maxPeerMissingTracked   = 8192
 	maxResentPrivatePerConn = 4096
@@ -187,6 +189,7 @@ type Options struct {
 	ProtocolMin             int
 	ProtocolMax             int
 	MaxConcurrentHandshakes int
+	MaxHandshakesPerSource  int
 }
 
 func (o *Options) withDefaults() Options {
@@ -229,6 +232,9 @@ func (o *Options) withDefaults() Options {
 	}
 	if out.MaxConcurrentHandshakes <= 0 {
 		out.MaxConcurrentHandshakes = defaultMaxConcurrentHandshakes
+	}
+	if out.MaxHandshakesPerSource <= 0 {
+		out.MaxHandshakesPerSource = defaultMaxHandshakesPerSource
 	}
 	if out.Now == nil {
 		out.Now = time.Now

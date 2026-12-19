@@ -40,9 +40,9 @@ const (
 	maxServerNameLen = 255
 	maxChunkCount    = 1 << 20 // 1M chunks safety cap
 
-	// Default safety limits against oversized files and zip bombs.
-	defaultMaxFileSize         int64 = 512 << 20 // 512 MiB encrypted file cap
-	defaultMaxDecompressedSize int64 = 512 << 20 // 512 MiB decompressed payload cap
+	// Default safety limits against oversized files and zip bombs (aligned with sync.maxSnapshotBytes).
+	defaultMaxFileSize         int64 = 128 << 20 // 128 MiB encrypted file cap
+	defaultMaxDecompressedSize int64 = 128 << 20 // 128 MiB decompressed payload cap
 )
 
 // Test-overridable limits; default to production safety caps.
@@ -156,36 +156,105 @@ func parseHeader(data []byte, maxSchemaVersion uint32) (Header, []byte, error) {
 	}, headerBytes, nil
 }
 
-// encodeChunks frames snapshot chunks as [uint32 count][uint32 len][wire JSON]...
-func encodeChunks(chunks []store.SnapshotChunk) ([]byte, error) {
+// limitedPayloadReader wraps r and returns ErrPayloadTooLarge as soon as more than
+// limit bytes are produced, allowing streaming decompression without buffering the full payload.
+type limitedPayloadReader struct {
+	r         io.Reader
+	remaining int64
+	limit     int64
+	exceeded  bool
+}
+
+func newLimitedPayloadReader(r io.Reader, limit int64) *limitedPayloadReader {
+	return &limitedPayloadReader{r: r, remaining: limit, limit: limit}
+}
+
+func (l *limitedPayloadReader) Read(p []byte) (int, error) {
+	if l.exceeded {
+		return 0, fmt.Errorf("%w: decompressed backup exceeds %d bytes", ErrPayloadTooLarge, l.limit)
+	}
+	if l.remaining <= 0 {
+		var probe [1]byte
+		n, err := l.r.Read(probe[:])
+		if n > 0 {
+			l.exceeded = true
+			return 0, fmt.Errorf("%w: decompressed backup exceeds %d bytes", ErrPayloadTooLarge, l.limit)
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, nil
+	}
+	maxRead := int64(len(p))
+	if maxRead > l.remaining {
+		maxRead = l.remaining
+	}
+	n, err := l.r.Read(p[:maxRead])
+	l.remaining -= int64(n)
+	return n, err
+}
+
+// encodeChunksTo streams framed snapshot chunks as [uint32 count][uint32 len][wire JSON]...
+// directly into w without buffering the full uncompressed payload in memory.
+func encodeChunksTo(w io.Writer, chunks []store.SnapshotChunk) error {
 	if len(chunks) == 0 {
-		return nil, fmt.Errorf("%w: snapshot has no chunks", ErrCorruptPayload)
+		return fmt.Errorf("%w: snapshot has no chunks", ErrCorruptPayload)
 	}
 	if len(chunks) > maxChunkCount {
-		return nil, fmt.Errorf("%w: too many snapshot chunks", ErrPayloadTooLarge)
+		return fmt.Errorf("%w: too many snapshot chunks", ErrPayloadTooLarge)
 	}
-	var buf bytes.Buffer
 	var lenBuf [4]byte
 	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(chunks))) //nolint:gosec // G115: bounded by maxChunkCount
-	buf.Write(lenBuf[:])
+	if _, err := w.Write(lenBuf[:]); err != nil {
+		return fmt.Errorf("backup: compress payload: %w", err)
+	}
 	for i, c := range chunks {
 		raw, err := store.MarshalWireSnapshot(c)
 		if err != nil {
-			return nil, fmt.Errorf("backup: marshal snapshot chunk %d: %w", i, err)
+			return fmt.Errorf("backup: marshal snapshot chunk %d: %w", i, err)
 		}
 		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(raw))) //nolint:gosec // G115: bounded by store.MaxWireMessageSize (4 MiB)
-		buf.Write(lenBuf[:])
-		buf.Write(raw)
+		_, werr := w.Write(lenBuf[:])
+		if werr == nil {
+			_, werr = w.Write(raw)
+		}
+		clear(raw)
+		if werr != nil {
+			return fmt.Errorf("backup: compress payload: %w", werr)
+		}
+	}
+	return nil
+}
+
+// encodeChunks frames snapshot chunks as [uint32 count][uint32 len][wire JSON]...
+func encodeChunks(chunks []store.SnapshotChunk) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := encodeChunksTo(&buf, chunks); err != nil {
+		return nil, err
 	}
 	return buf.Bytes(), nil
 }
 
-// decodeChunks parses framed wire snapshot chunks and validates structural integrity.
+// decodeChunks parses framed wire snapshot chunks from a byte slice.
 func decodeChunks(payload []byte) ([]store.SnapshotChunk, VerifyResult, error) {
-	if len(payload) < 4 {
-		return nil, VerifyResult{}, fmt.Errorf("%w: truncated chunk count", ErrCorruptPayload)
+	return decodeChunksFrom(bytes.NewReader(payload), int64(len(payload)))
+}
+
+// decodeChunksFrom streams framed wire snapshot chunks from r and validates structural
+// integrity without buffering the full uncompressed payload in memory.
+// When knownLen >= 0, a pre-allocation guard validates chunk count against remaining size.
+func decodeChunksFrom(r io.Reader, knownLen int64) ([]store.SnapshotChunk, VerifyResult, error) {
+	var lenBuf [4]byte
+	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+		if errors.Is(err, ErrPayloadTooLarge) {
+			return nil, VerifyResult{}, err
+		}
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, VerifyResult{}, fmt.Errorf("%w: truncated chunk count", ErrCorruptPayload)
+		}
+		return nil, VerifyResult{}, fmt.Errorf("%w: decompress failed: %w", ErrCorruptPayload, err)
 	}
-	rawCount := binary.BigEndian.Uint32(payload[:4])
+	rawCount := binary.BigEndian.Uint32(lenBuf[:])
 	if rawCount == 0 {
 		return nil, VerifyResult{}, fmt.Errorf("%w: snapshot contains zero chunks", ErrCorruptPayload)
 	}
@@ -193,32 +262,47 @@ func decodeChunks(payload []byte) ([]store.SnapshotChunk, VerifyResult, error) {
 		return nil, VerifyResult{}, fmt.Errorf("%w: chunk count %d exceeds limit", ErrPayloadTooLarge, rawCount)
 	}
 	count := int(rawCount)
-	pos := 4
-	if count > (len(payload)-pos)/4 {
+	if knownLen >= 0 && int64(count) > (knownLen-4)/4 {
 		return nil, VerifyResult{}, fmt.Errorf("%w: chunk count %d exceeds remaining payload size", ErrCorruptPayload, count)
 	}
-	chunks := make([]store.SnapshotChunk, 0, min(count, 1024))
+	chunks := make([]store.SnapshotChunk, 0, min(count, 64))
 	var summary VerifyResult
 	summary.ChunkCount = count
 	seenItems := make(map[store.Key]struct{})
 	seenRRsets := make(map[store.Key]struct{})
 
+	var frameBuf bytes.Buffer
+	defer func() {
+		clear(frameBuf.Bytes())
+	}()
+
 	for i := range count {
-		if len(payload)-pos < 4 {
-			return nil, VerifyResult{}, fmt.Errorf("%w: truncated length for chunk %d", ErrCorruptPayload, i)
+		if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+			if errors.Is(err, ErrPayloadTooLarge) {
+				return nil, VerifyResult{}, err
+			}
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return nil, VerifyResult{}, fmt.Errorf("%w: truncated length for chunk %d", ErrCorruptPayload, i)
+			}
+			return nil, VerifyResult{}, fmt.Errorf("%w: decompress failed: %w", ErrCorruptPayload, err)
 		}
-		frameLen := int(binary.BigEndian.Uint32(payload[pos : pos+4]))
-		pos += 4
+		frameLen := int(binary.BigEndian.Uint32(lenBuf[:]))
 		if frameLen <= 0 || frameLen > store.MaxWireMessageSize {
 			return nil, VerifyResult{}, fmt.Errorf("%w: invalid chunk %d length %d", ErrCorruptPayload, i, frameLen)
 		}
-		if len(payload)-pos < frameLen {
-			return nil, VerifyResult{}, fmt.Errorf("%w: truncated body for chunk %d", ErrCorruptPayload, i)
+		frameBuf.Reset()
+		if _, err := io.CopyN(&frameBuf, r, int64(frameLen)); err != nil {
+			if errors.Is(err, ErrPayloadTooLarge) {
+				return nil, VerifyResult{}, err
+			}
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return nil, VerifyResult{}, fmt.Errorf("%w: truncated body for chunk %d", ErrCorruptPayload, i)
+			}
+			return nil, VerifyResult{}, fmt.Errorf("%w: decompress failed: %w", ErrCorruptPayload, err)
 		}
-		raw := payload[pos : pos+frameLen]
-		pos += frameLen
 
-		chunk, err := store.UnmarshalWireSnapshot(raw)
+		chunk, err := store.UnmarshalWireSnapshot(frameBuf.Bytes())
+		clear(frameBuf.Bytes())
 		if err != nil {
 			return nil, VerifyResult{}, fmt.Errorf("%w: chunk %d: %w", ErrCorruptPayload, i, err)
 		}
@@ -276,8 +360,16 @@ func decodeChunks(payload []byte) ([]store.SnapshotChunk, VerifyResult, error) {
 		summary.Batches += len(chunk.Batches)
 		chunks = append(chunks, chunk)
 	}
-	if pos != len(payload) {
-		return nil, VerifyResult{}, fmt.Errorf("%w: %d unexpected trailing bytes", ErrCorruptPayload, len(payload)-pos)
+	var trailing [1]byte
+	n, err := io.ReadFull(r, trailing[:])
+	if errors.Is(err, ErrPayloadTooLarge) {
+		return nil, VerifyResult{}, err
+	}
+	if n > 0 {
+		return nil, VerifyResult{}, fmt.Errorf("%w: unexpected trailing bytes", ErrCorruptPayload)
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, VerifyResult{}, fmt.Errorf("%w: decompress failed: %w", ErrCorruptPayload, err)
 	}
 	return chunks, summary, nil
 }
@@ -340,21 +432,15 @@ func sealBackup(chunks []store.SnapshotChunk, formatVer uint16, schemaVer uint32
 	}
 	serverName = truncateUTF8(serverName, maxServerNameLen)
 
-	plain, err := encodeChunks(chunks)
-	if err != nil {
-		return nil, Header{}, err
-	}
-	defer clear(plain)
-
 	var gzBuf bytes.Buffer
 	defer func() {
 		clear(gzBuf.Bytes())
 	}()
 	gz := gzip.NewWriter(&gzBuf)
 	gz.ModTime = now.Truncate(time.Second)
-	if _, err := gz.Write(plain); err != nil {
+	if err := encodeChunksTo(gz, chunks); err != nil {
 		_ = gz.Close()
-		return nil, Header{}, fmt.Errorf("backup: compress payload: %w", err)
+		return nil, Header{}, err
 	}
 	if err := gz.Close(); err != nil {
 		return nil, Header{}, fmt.Errorf("backup: finish gzip stream: %w", err)
@@ -435,7 +521,10 @@ func decodeBackupBytes(data, key []byte, maxSchemaVersion uint32) (*DecodedBacku
 	if err != nil {
 		return nil, ErrAuthFailed
 	}
-	defer clear(compressed)
+	defer func() {
+		clear(compressed)
+		compressed = nil
+	}()
 
 	gz, err := gzip.NewReader(bytes.NewReader(compressed))
 	if err != nil {
@@ -443,24 +532,22 @@ func decodeBackupBytes(data, key []byte, maxSchemaVersion uint32) (*DecodedBacku
 	}
 	defer func() { _ = gz.Close() }()
 
-	// Guard against zip bombs with a strict decompression limit.
-	limit := maxBackupDecompressedSize
-	plain, err := io.ReadAll(io.LimitReader(gz, limit+1))
+	// Guard against zip bombs with a strict streaming decompression limit.
+	lr := newLimitedPayloadReader(gz, maxBackupDecompressedSize)
+	chunks, summary, err := decodeChunksFrom(lr, -1)
 	if err != nil {
-		return nil, fmt.Errorf("%w: decompress failed: %w", ErrCorruptPayload, err)
-	}
-	defer clear(plain)
-	if int64(len(plain)) > limit {
-		return nil, fmt.Errorf("%w: decompressed backup exceeds %d bytes", ErrPayloadTooLarge, limit)
+		if errors.Is(err, ErrCorruptPayload) && !lr.exceeded {
+			if _, drainErr := io.Copy(io.Discard, lr); errors.Is(drainErr, ErrPayloadTooLarge) {
+				return nil, drainErr
+			}
+		}
+		return nil, err
 	}
 	if err := gz.Close(); err != nil {
 		return nil, fmt.Errorf("%w: gzip checksum verification failed: %w", ErrCorruptPayload, err)
 	}
-
-	chunks, summary, err := decodeChunks(plain)
-	if err != nil {
-		return nil, err
-	}
+	clear(compressed)
+	compressed = nil
 	summary.FormatVersion = hdr.FormatVersion
 	summary.SchemaVersion = hdr.SchemaVersion
 	summary.CreatedAt = hdr.CreatedAt
@@ -540,6 +627,14 @@ func readBackupHeader(path string) (Header, error) {
 		return Header{}, err
 	}
 	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return Header{}, fmt.Errorf("backup: stat %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return Header{}, fmt.Errorf("%w: %s is not a regular file", ErrInvalidFormat, path)
+	}
 
 	var buf [fixedHeaderSize + maxServerNameLen]byte
 	n, err := io.ReadFull(f, buf[:])

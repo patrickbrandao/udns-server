@@ -13,6 +13,7 @@ import (
 	"maps"
 	"math"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -87,6 +88,98 @@ func (b *preAuthLogBucket) allow(now time.Time) bool {
 	return true
 }
 
+// handshakeGate bounds concurrent pre-authentication handshakes both globally
+// (maxTotal, default 64) and per client network (maxPerSource, default 8:
+// /32 for IPv4 including IPv4-mapped IPv6, /56 for IPv6).
+type handshakeGate struct {
+	mu           sync.Mutex
+	maxTotal     int
+	maxPerSource int
+	total        int
+	perSource    map[netip.Prefix]int
+}
+
+func newHandshakeGate(maxTotal, maxPerSource int) *handshakeGate {
+	if maxTotal <= 0 {
+		maxTotal = defaultMaxConcurrentHandshakes
+	}
+	if maxPerSource <= 0 {
+		maxPerSource = defaultMaxHandshakesPerSource
+	}
+	return &handshakeGate{
+		maxTotal:     maxTotal,
+		maxPerSource: maxPerSource,
+		perSource:    make(map[netip.Prefix]int),
+	}
+}
+
+// handshakeSourceKey returns the network prefix used for per-source handshake
+// concurrency limiting: /32 for IPv4 (including IPv4-mapped IPv6) and /56 for IPv6.
+func handshakeSourceKey(addr net.Addr) netip.Prefix {
+	if addr == nil {
+		return netip.Prefix{}
+	}
+	var ip netip.Addr
+	if ta, ok := addr.(*net.TCPAddr); ok {
+		ip = ta.AddrPort().Addr()
+	} else {
+		raw := addr.String()
+		if ap, err := netip.ParseAddrPort(raw); err == nil {
+			ip = ap.Addr()
+		} else if host, _, err := net.SplitHostPort(raw); err == nil {
+			ip, _ = netip.ParseAddr(host)
+		} else {
+			ip, _ = netip.ParseAddr(raw)
+		}
+	}
+	ip = ip.WithZone("").Unmap()
+	if !ip.IsValid() {
+		return netip.Prefix{}
+	}
+	if ip.Is6() {
+		p, _ := ip.Prefix(56)
+		return p
+	}
+	return netip.PrefixFrom(ip, 32)
+}
+
+// acquire reserves a pre-authentication handshake slot for addr, returning an idempotent
+// release function on success or (nil, reason) when the global or per-source limit is reached.
+func (g *handshakeGate) acquire(addr net.Addr) (release func(), reason string) {
+	key := handshakeSourceKey(addr)
+	g.mu.Lock()
+	if g.total >= g.maxTotal {
+		g.mu.Unlock()
+		return nil, "global"
+	}
+	if g.perSource[key] >= g.maxPerSource {
+		g.mu.Unlock()
+		return nil, "per_source"
+	}
+	g.total++
+	g.perSource[key]++
+	g.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			g.mu.Lock()
+			g.total--
+			if n := g.perSource[key] - 1; n <= 0 {
+				delete(g.perSource, key)
+			} else {
+				g.perSource[key] = n
+			}
+			g.mu.Unlock()
+		})
+	}, ""
+}
+
+func (g *handshakeGate) counts() (total, sources int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.total, len(g.perSource)
+}
+
 type servedTracking struct {
 	accumulated   time.Duration
 	activeSince   time.Duration
@@ -110,6 +203,8 @@ type peerRecord struct {
 	hasHave         bool
 	lagMS           *uint64
 	warnings        map[string]string
+	clockSkewed     bool
+	clockSkewDetail string
 
 	// server.Group tracking (monotonic clock from opts.Running).
 	caughtUpAt       time.Duration
@@ -190,7 +285,7 @@ type Engine struct {
 	missingRes   int
 
 	// Optional internal overrides used by white-box unit tests (nil/0 uses production defaults).
-	handshakeSem       chan struct{}
+	handshakeGate      *handshakeGate
 	maxSnapChunks      int
 	maxSnapBytes       int
 	missingPrivatePage int
@@ -250,6 +345,7 @@ func New(opts Options) (*Engine, error) {
 		seedDialers:    map[string]dialHandle{},
 		dialNotify:     make(chan struct{}, 1),
 		preAuthLog:     newPreAuthLogBucket(preAuthLogBurst, preAuthLogRate),
+		handshakeGate:  newHandshakeGate(o.MaxConcurrentHandshakes, o.MaxHandshakesPerSource),
 	}
 	return e, nil
 }
@@ -891,9 +987,9 @@ func summaryDiff(local, peer map[store.ServerID]uint64) (toSend, toRecv uint64) 
 
 func (e *Engine) acceptLoop(ctx context.Context, ln net.Listener) {
 	defer e.wg.Done()
-	sem := e.handshakeSem
-	if sem == nil {
-		sem = make(chan struct{}, e.opts.MaxConcurrentHandshakes)
+	gate := e.handshakeGate
+	if gate == nil {
+		gate = newHandshakeGate(e.opts.MaxConcurrentHandshakes, e.opts.MaxHandshakesPerSource)
 	}
 	for {
 		conn, err := ln.Accept()
@@ -909,26 +1005,26 @@ func (e *Engine) acceptLoop(ctx context.Context, ln net.Listener) {
 			}
 			continue
 		}
-		select {
-		case sem <- struct{}{}:
-		default:
+		release, reason := gate.acquire(conn.RemoteAddr())
+		if release == nil {
 			e.logPreAuthWarn("sync listener handshake limit reached; rejecting connection",
 				ulog.String("remote", remoteAddrString(conn)),
+				ulog.String("limit", reason),
 			)
 			_ = conn.Close()
 			continue
 		}
 		e.wg.Add(1)
-		go func(c net.Conn) {
+		go func(c net.Conn, rel func()) {
 			defer e.wg.Done()
-			e.serveInboundConn(ctx, c, sem)
-		}(conn)
+			e.serveInboundConn(ctx, c, rel)
+		}(conn, release)
 	}
 }
 
-func (e *Engine) serveInboundConn(ctx context.Context, rawConn net.Conn, sem chan struct{}) {
+func (e *Engine) serveInboundConn(ctx context.Context, rawConn net.Conn, release func()) {
 	pc, hello, err := func() (*peerConn, *msgHello, error) {
-		defer func() { <-sem }()
+		defer release()
 		return e.handshake(ctx, rawConn, false, "")
 	}()
 	if err != nil {
@@ -1005,9 +1101,7 @@ func (e *Engine) attachConn(pc *peerConn, hello *msgHello) (ok bool, rejectCode,
 			replaced = p.conn
 		}
 	}
-	if replaced != nil {
-		pausePeerServedLocked(p)
-	}
+	pausePeerServedLocked(p)
 	p.conn = pc
 	p.since = now
 	p.hasHave = false
@@ -1015,13 +1109,18 @@ func (e *Engine) attachConn(pc *peerConn, hello *msgHello) (ok bool, rejectCode,
 	if hello.ServerName != "" {
 		p.name = hello.ServerName
 	}
+	var boundedAddrs []string
 	if len(hello.Addresses) > 0 {
-		p.addresses = slices.Clone(hello.Addresses)
+		boundedAddrs = hello.Addresses
+		if len(boundedAddrs) > maxPeerAddresses {
+			boundedAddrs = boundedAddrs[:maxPeerAddresses]
+		}
+		p.addresses = slices.Clone(boundedAddrs)
 	}
 	if hello.Software != "" {
 		p.software = hello.Software
 	}
-	for _, a := range hello.Addresses {
+	for _, a := range boundedAddrs {
 		e.addrToPeer[a] = pc.peerID
 	}
 	// Clear incompatible_version warning on successful compatible connection.
@@ -1030,7 +1129,7 @@ func (e *Engine) attachConn(pc *peerConn, hello *msgHello) (ok bool, rejectCode,
 	if pc.dialedAddr != "" {
 		delete(e.incompatAddrs, pc.dialedAddr)
 	}
-	for _, a := range hello.Addresses {
+	for _, a := range boundedAddrs {
 		delete(e.incompatAddrs, a)
 	}
 	for _, a := range p.addresses {
@@ -1280,8 +1379,12 @@ func (e *Engine) refreshServerList(ctx context.Context) error {
 			p.name = data.Name
 		}
 		if len(data.Addresses) > 0 {
-			p.addresses = slices.Clone(data.Addresses)
-			for _, a := range data.Addresses {
+			addrs := data.Addresses
+			if len(addrs) > maxPeerAddresses {
+				addrs = addrs[:maxPeerAddresses]
+			}
+			p.addresses = slices.Clone(addrs)
+			for _, a := range addrs {
 				e.addrToPeer[a] = id
 			}
 		}
@@ -1697,6 +1800,8 @@ func (e *Engine) checkClockSkew(peerID store.ServerID, peerName string, peerTime
 		secs := int64(absDiff / time.Second)
 		detail := fmt.Sprintf("The clock of %s is %d seconds %s.", label, secs, dir)
 		_, had := p.warnings[WarningClockSkew]
+		p.clockSkewed = true
+		p.clockSkewDetail = detail
 		p.warnings[WarningClockSkew] = detail
 		e.mu.Unlock()
 		if !had {
@@ -1707,6 +1812,8 @@ func (e *Engine) checkClockSkew(peerID store.ServerID, peerName string, peerTime
 		}
 		return
 	}
+	p.clockSkewed = false
+	p.clockSkewDetail = ""
 	delete(p.warnings, WarningClockSkew)
 	e.mu.Unlock()
 }
@@ -1832,7 +1939,13 @@ func (e *Engine) retryDeferredBatches(ctx context.Context) {
 		}
 		if !hasMoreForPeer {
 			if p := e.peers[d.peerID]; p != nil {
-				delete(p.warnings, WarningClockSkew)
+				if p.clockSkewed {
+					if p.clockSkewDetail != "" {
+						p.warnings[WarningClockSkew] = p.clockSkewDetail
+					}
+				} else {
+					delete(p.warnings, WarningClockSkew)
+				}
 			}
 		}
 		if len(e.deferred) == 0 {

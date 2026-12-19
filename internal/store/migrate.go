@@ -165,6 +165,7 @@ func (s *Store) copyDatabase(ctx context.Context, version int) error {
 		return dbError("write "+tmp, err)
 	}
 	if err := s.dir.syncFile(tmp); err != nil {
+		_ = s.dir.remove(tmp)
 		return err
 	}
 	return s.dir.replace(tmp, name)

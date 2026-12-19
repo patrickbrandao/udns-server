@@ -580,3 +580,154 @@ func TestDecodeChunksRejectsOversizedCountBeforeAllocation(t *testing.T) {
 		t.Fatalf("count=0xffffffff err = %v, want ErrPayloadTooLarge", err)
 	}
 }
+
+func TestBackupStreamingCapsAndReadHeaderRegularFile(t *testing.T) {
+	// 1. Default safety caps must be aligned at 128 MiB (matching sync.maxSnapshotBytes).
+	if defaultMaxFileSize != 128<<20 {
+		t.Fatalf("defaultMaxFileSize = %d, want %d (128 MiB)", defaultMaxFileSize, 128<<20)
+	}
+	if defaultMaxDecompressedSize != 128<<20 {
+		t.Fatalf("defaultMaxDecompressedSize = %d, want %d (128 MiB)", defaultMaxDecompressedSize, 128<<20)
+	}
+	if maxBackupFileSize != 128<<20 || maxBackupDecompressedSize != 128<<20 {
+		t.Fatalf("runtime limits = (%d, %d), want (128 MiB, 128 MiB)", maxBackupFileSize, maxBackupDecompressedSize)
+	}
+
+	// 2. Streaming multi-chunk round-trip (encodeChunksTo -> gzip -> AES-GCM -> gzip -> decodeChunksFrom).
+	key := testKey(t, 0x71)
+	now := time.Date(2026, 12, 18, 3, 0, 0, 0, time.UTC)
+	z1 := mustName(t, "stream1.test.")
+	z2 := mustName(t, "stream2.test.")
+	chunksIn := []store.SnapshotChunk{
+		{
+			Seq:   0,
+			Start: true,
+			Clock: store.Version{Time: 1000, Server: 1},
+			Items: []store.SnapshotItem{
+				{Key: store.ZoneKey(z1), Version: store.Version{Time: 100, Server: 1}, Value: store.Value{Data: []byte(`{}`)}},
+				{Key: store.Key{Kind: store.KindAccount, Account: "bob"}, Version: store.Version{Time: 101, Server: 1}, Value: store.Value{Data: []byte(`{"role":"admin"}`)}},
+			},
+			RRsets: []store.SnapshotRRset{
+				{
+					Key:     store.RRsetKey(z1, z1, dns.TypeA),
+					Version: store.Version{Time: 102, Server: 1},
+					Created: store.Version{Time: 102, Server: 1},
+					Value:   store.Value{RRset: mustRRset(t, "stream1.test.", dns.TypeA, 300, "192.0.2.10")},
+				},
+			},
+		},
+		{
+			Seq: 1,
+			End: true,
+			Items: []store.SnapshotItem{
+				{Key: store.ZoneKey(z2), Version: store.Version{Time: 200, Server: 1}, Value: store.Value{Data: []byte(`{}`)}},
+			},
+			RRsets: []store.SnapshotRRset{
+				{
+					Key:     store.RRsetKey(z2, z2, dns.TypeA),
+					Version: store.Version{Time: 201, Server: 1},
+					Created: store.Version{Time: 201, Server: 1},
+					Value:   store.Value{RRset: mustRRset(t, "stream2.test.", dns.TypeA, 300, "192.0.2.20")},
+				},
+			},
+		},
+	}
+
+	var streamBuf bytes.Buffer
+	if err := encodeChunksTo(&streamBuf, chunksIn); err != nil {
+		t.Fatalf("encodeChunksTo: %v", err)
+	}
+	framed, err := encodeChunks(chunksIn)
+	if err != nil {
+		t.Fatalf("encodeChunks: %v", err)
+	}
+	if !bytes.Equal(streamBuf.Bytes(), framed) {
+		t.Fatal("encodeChunksTo output differs from encodeChunks")
+	}
+
+	sealed, hdr, err := sealBackup(chunksIn, FormatVersion, currentSchemaVersion(), "ns-stream", key, now)
+	if err != nil {
+		t.Fatalf("sealBackup: %v", err)
+	}
+	decoded, err := ReadBackupBytes(sealed, key)
+	if err != nil {
+		t.Fatalf("ReadBackupBytes: %v", err)
+	}
+	if decoded.Info.ChunkCount != 2 || decoded.Info.Zones != 2 || decoded.Info.Accounts != 1 || decoded.Info.RRsets != 2 {
+		t.Fatalf("unexpected decoded summary: %+v", decoded.Info)
+	}
+	if len(decoded.Chunks) != 2 {
+		t.Fatalf("len(decoded.Chunks) = %d, want 2", len(decoded.Chunks))
+	}
+
+	// 3. Exact decompressed boundary: limit == len(framed) succeeds; limit == len(framed)-1 (limit+1 bytes) fails with ErrPayloadTooLarge.
+	plainLen := int64(len(framed))
+	origLimit := maxBackupDecompressedSize
+	t.Cleanup(func() { maxBackupDecompressedSize = origLimit })
+
+	maxBackupDecompressedSize = plainLen
+	if _, err := VerifyBytes(sealed, key); err != nil {
+		t.Fatalf("VerifyBytes at exact decompressed limit (%d bytes): %v", plainLen, err)
+	}
+
+	maxBackupDecompressedSize = plainLen - 1
+	if _, err := VerifyBytes(sealed, key); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("VerifyBytes at limit+1 (%d > %d): err = %v, want ErrPayloadTooLarge", plainLen, plainLen-1, err)
+	}
+
+	// 4. Trailing 1 byte after valid chunks: at limit == plainLen triggers ErrPayloadTooLarge; above limit triggers ErrCorruptPayload.
+	sealGzip := func(rawPlain []byte) []byte {
+		var gzBuf bytes.Buffer
+		w := gzip.NewWriter(&gzBuf)
+		if _, err := w.Write(rawPlain); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var nonce [NonceSize]byte
+		_, _ = rand.Read(nonce[:])
+		h := Header{
+			FormatVersion: FormatVersion,
+			SchemaVersion: currentSchemaVersion(),
+			CreatedAt:     now,
+			Nonce:         nonce,
+			ServerName:    "ns-stream",
+		}
+		aad, err := encodeHeader(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		block, _ := aes.NewCipher(key)
+		gcm, _ := cipher.NewGCM(block)
+		return gcm.Seal(append([]byte(nil), aad...), nonce[:], gzBuf.Bytes(), aad)
+	}
+	withTrailing := sealGzip(append(bytes.Clone(framed), 0x42))
+
+	maxBackupDecompressedSize = plainLen
+	if _, err := VerifyBytes(withTrailing, key); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("trailing byte exceeding exact limit err = %v, want ErrPayloadTooLarge", err)
+	}
+	maxBackupDecompressedSize = plainLen + 16
+	if _, err := VerifyBytes(withTrailing, key); !errors.Is(err, ErrCorruptPayload) {
+		t.Fatalf("trailing byte within limit err = %v, want ErrCorruptPayload", err)
+	}
+	maxBackupDecompressedSize = origLimit
+
+	// 5. readBackupHeader must reject directories (non-regular files) with ErrInvalidFormat and accept regular files.
+	dir := t.TempDir()
+	if _, err := readBackupHeader(dir); !errors.Is(err, ErrInvalidFormat) {
+		t.Fatalf("readBackupHeader(dir) err = %v, want ErrInvalidFormat", err)
+	}
+	filePath, err := WriteLocal(dir, formatBackupFilename(hdr.CreatedAt, "ns-stream"), sealed)
+	if err != nil {
+		t.Fatalf("WriteLocal: %v", err)
+	}
+	gotHdr, err := readBackupHeader(filePath)
+	if err != nil {
+		t.Fatalf("readBackupHeader(regular file): %v", err)
+	}
+	if gotHdr.ServerName != "ns-stream" || gotHdr.FormatVersion != FormatVersion {
+		t.Fatalf("readBackupHeader = %+v, want ServerName=ns-stream FormatVersion=%d", gotHdr, FormatVersion)
+	}
+}

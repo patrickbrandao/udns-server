@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -4295,8 +4296,8 @@ func (c *serviceWarnCapture) flushAndCount(t *testing.T, logger *ulog.Logger, ta
 }
 
 // TestAcceptLoopHandshakeLimitWarnRateLimit verifies that acceptLoop rate-limits its
-// LevelWarn log when all 64 handshake slots are occupied (burst=64 at t0, +16 after +1s)
-// while immediately rejecting every excess TCP connection.
+// LevelWarn log when the per-source (8) or global (64) handshake slots are occupied
+// (burst=64 at t0, +16 after +1s) while immediately rejecting every excess TCP connection.
 func TestAcceptLoopHandshakeLimitWarnRateLimit(t *testing.T) {
 	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	clk := newTestClock(t0)
@@ -4342,29 +4343,34 @@ func TestAcceptLoopHandshakeLimitWarnRateLimit(t *testing.T) {
 	if eng.opts.MaxConcurrentHandshakes != 64 {
 		t.Fatalf("default MaxConcurrentHandshakes = %d, want 64", eng.opts.MaxConcurrentHandshakes)
 	}
-	eng.handshakeSem = make(chan struct{}, 64)
+	if eng.opts.MaxHandshakesPerSource != 8 {
+		t.Fatalf("default MaxHandshakesPerSource = %d, want 8", eng.opts.MaxHandshakesPerSource)
+	}
 	if err := eng.Start(t.Context()); err != nil {
 		t.Fatalf("Start engine: %v", err)
 	}
 	t.Cleanup(func() { _ = eng.Stop(context.Background()) })
 
-	// Occupy all 64 handshake slots with silent TCP connections.
-	held := make([]net.Conn, 0, 64)
-	t.Cleanup(func() {
+	// Occupy all 8 per-source handshake slots for 127.0.0.1 with silent TCP connections.
+	held := make([]net.Conn, 0, 8)
+	closeHeld := func() {
 		for _, c := range held {
 			_ = c.Close()
 		}
-	})
+		held = nil
+	}
+	t.Cleanup(closeHeld)
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
-	for i := range 64 {
+	for i := range 8 {
 		c, err := dialer.DialContext(t.Context(), "tcp", eng.Addr())
 		if err != nil {
 			t.Fatalf("dial holder %d: %v", i, err)
 		}
 		held = append(held, c)
 	}
-	waitFor(t, 5*time.Second, "all 64 handshake slots occupied", func() bool {
-		return len(eng.handshakeSem) == 64
+	waitFor(t, 5*time.Second, "all 8 per-source handshake slots occupied", func() bool {
+		total, sources := eng.handshakeGate.counts()
+		return total == 8 && sources == 1
 	})
 
 	dialAndExpectImmediateReject := func(t *testing.T, count int) {
@@ -4381,7 +4387,7 @@ func TestAcceptLoopHandshakeLimitWarnRateLimit(t *testing.T) {
 			elapsed := time.Since(start)
 			_ = c.Close()
 			if readErr == nil {
-				t.Fatalf("excess connection %d was not rejected when 64 handshake slots were full", i)
+				t.Fatalf("excess connection %d was not rejected when 8 per-source handshake slots were full", i)
 			}
 			if elapsed > 2*time.Second {
 				t.Fatalf("excess connection %d took %s to reject, want immediate close", i, elapsed)
@@ -4405,7 +4411,14 @@ func TestAcceptLoopHandshakeLimitWarnRateLimit(t *testing.T) {
 			gotT1-gotT0, gotT1)
 	}
 
-	// 3. Zero-value Engine.logPreAuthWarn must be a safe no-op when logger is nil.
+	// 3. Releasing all 8 held connections must drain perSource map back to 0 without leaks.
+	closeHeld()
+	waitFor(t, 5*time.Second, "handshakeGate drained to zero", func() bool {
+		total, sources := eng.handshakeGate.counts()
+		return total == 0 && sources == 0
+	})
+
+	// 4. Zero-value Engine.logPreAuthWarn must be a safe no-op when logger is nil.
 	var ze Engine
 	ze.logPreAuthWarn("should not panic")
 }
@@ -4710,6 +4723,458 @@ func TestErrFrameMissingTypeSentinel(t *testing.T) {
 	}
 	if isPreAuthFrameError(errors.New("wire message missing type")) {
 		t.Fatal("isPreAuthFrameError should match sentinel via errors.Is, not arbitrary error text")
+	}
+}
+
+type fakeAddr string
+
+func (a fakeAddr) Network() string { return "tcp" }
+func (a fakeAddr) String() string  { return string(a) }
+
+type overrideRemoteAddrConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c overrideRemoteAddrConn) RemoteAddr() net.Addr { return c.remote }
+
+type scriptedRemoteAddrListener struct {
+	net.Listener
+	mu      sync.Mutex
+	remotes []net.Addr
+}
+
+func (l *scriptedRemoteAddrListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	l.mu.Lock()
+	var override net.Addr
+	if len(l.remotes) > 0 {
+		override = l.remotes[0]
+		l.remotes = l.remotes[1:]
+	}
+	l.mu.Unlock()
+	if override != nil {
+		return overrideRemoteAddrConn{Conn: conn, remote: override}, nil
+	}
+	return conn, nil
+}
+
+// TestHandshakeGatePerSourceAndGlobalLimits verifies exact per-source (8) and global (64)
+// concurrency limits, IPv4 /32 (including IPv4-mapped IPv6) and IPv6 /56 grouping,
+// idempotent release, and zero map leaks after release.
+func TestHandshakeGatePerSourceAndGlobalLimits(t *testing.T) {
+	if defaultMaxConcurrentHandshakes != 64 {
+		t.Fatalf("defaultMaxConcurrentHandshakes = %d, want 64", defaultMaxConcurrentHandshakes)
+	}
+	if defaultMaxHandshakesPerSource != 8 {
+		t.Fatalf("defaultMaxHandshakesPerSource = %d, want 8", defaultMaxHandshakesPerSource)
+	}
+
+	gate := newHandshakeGate(0, 0)
+	if gate.maxTotal != 64 || gate.maxPerSource != 8 {
+		t.Fatalf("newHandshakeGate(0,0) = (%d, %d), want (64, 8)", gate.maxTotal, gate.maxPerSource)
+	}
+
+	// 1. Single IPv4 source occupies 8 slots (mixing native IPv4 and IPv4-mapped IPv6); 9th is rejected.
+	var releases []func()
+	for i := range 8 {
+		var addr net.Addr
+		if i%2 == 0 {
+			addr = &net.TCPAddr{IP: net.ParseIP("198.51.100.10"), Port: 10000 + i}
+		} else {
+			addr = fakeAddr(fmt.Sprintf("[::ffff:198.51.100.10]:%d", 10000+i))
+		}
+		rel, reason := gate.acquire(addr)
+		if rel == nil || reason != "" {
+			t.Fatalf("IPv4 slot %d: got (acquired=%v, %q), want (true, '')", i, rel != nil, reason)
+		}
+		releases = append(releases, rel)
+	}
+	if rel, reason := gate.acquire(&net.TCPAddr{IP: net.ParseIP("198.51.100.10"), Port: 20000}); rel != nil || reason != "per_source" {
+		t.Fatalf("9th IPv4 slot from same source: got (acquired=%v, %q), want (false, per_source)", rel != nil, reason)
+	}
+
+	// 2. A distinct IPv4 source is unaffected and acquires immediately.
+	relOther, reason := gate.acquire(&net.TCPAddr{IP: net.ParseIP("198.51.100.11"), Port: 20001})
+	if relOther == nil || reason != "" {
+		t.Fatalf("distinct IPv4 source while first is saturated: got (acquired=%v, %q), want (true, '')", relOther != nil, reason)
+	}
+	relOther()
+
+	// 3. IPv6 addresses in the same /56 share the 8-slot per-source quota; a different /56 succeeds.
+	var v6Releases []func()
+	for i := range 8 {
+		addr := &net.TCPAddr{
+			IP:   net.ParseIP(fmt.Sprintf("2001:db8:abcd:%02x::%d", i, i+1)),
+			Port: 30000 + i,
+			Zone: "en0",
+		}
+		rel, r := gate.acquire(addr)
+		if rel == nil || r != "" {
+			t.Fatalf("IPv6 /56 slot %d: got (acquired=%v, %q), want (true, '')", i, rel != nil, r)
+		}
+		v6Releases = append(v6Releases, rel)
+	}
+	if rel, r := gate.acquire(&net.TCPAddr{IP: net.ParseIP("2001:db8:abcd:00ff::99"), Port: 39999}); rel != nil || r != "per_source" {
+		t.Fatalf("9th IPv6 slot in same /56: got (acquired=%v, %q), want (false, per_source)", rel != nil, r)
+	}
+	relDiffV6, r := gate.acquire(&net.TCPAddr{IP: net.ParseIP("2001:db8:abcd:0100::1"), Port: 40000})
+	if relDiffV6 == nil || r != "" {
+		t.Fatalf("IPv6 in different /56: got (acquired=%v, %q), want (true, '')", relDiffV6 != nil, r)
+	}
+	relDiffV6()
+
+	for _, rel := range v6Releases {
+		rel()
+	}
+	for _, rel := range releases {
+		rel()
+	}
+	if total, sources := gate.counts(); total != 0 || sources != 0 {
+		t.Fatalf("after releasing IPv4+IPv6 slots: total=%d sources=%d, want 0 0", total, sources)
+	}
+
+	// 4. Global cap of 64 across 8 distinct sources x 8 slots each; 65th from 9th source fails with "global".
+	all := make([]func(), 0, 64)
+	for src := range 8 {
+		for slot := range 8 {
+			addr := &net.TCPAddr{IP: net.ParseIP(fmt.Sprintf("203.0.113.%d", src+1)), Port: 41000 + slot}
+			rel, r := gate.acquire(addr)
+			if rel == nil || r != "" {
+				t.Fatalf("global fill src=%d slot=%d: got (acquired=%v, %q), want (true, '')", src, slot, rel != nil, r)
+			}
+			all = append(all, rel)
+		}
+	}
+	if total, sources := gate.counts(); total != 64 || sources != 8 {
+		t.Fatalf("at global cap: total=%d sources=%d, want 64 8", total, sources)
+	}
+	if rel, r := gate.acquire(&net.TCPAddr{IP: net.ParseIP("203.0.113.99"), Port: 49999}); rel != nil || r != "global" {
+		t.Fatalf("65th global slot from 9th source: got (acquired=%v, %q), want (false, global)", rel != nil, r)
+	}
+
+	// 5. Idempotent double-release must not underflow; releasing all drains perSource to 0.
+	for _, rel := range all {
+		rel()
+		rel()
+	}
+	if total, sources := gate.counts(); total != 0 || sources != 0 {
+		t.Fatalf("after releasing all 64 slots: total=%d sources=%d, want 0 0", total, sources)
+	}
+
+	// 6. Edge-case RemoteAddr formats (nil, bare IP, host:port with zone, non-IP string).
+	if k := handshakeSourceKey(nil); k != (netip.Prefix{}) {
+		t.Fatalf("handshakeSourceKey(nil) = %v, want zero Prefix", k)
+	}
+	if k := handshakeSourceKey(fakeAddr("pipe")); k != (netip.Prefix{}) {
+		t.Fatalf("handshakeSourceKey(pipe) = %v, want zero Prefix", k)
+	}
+	if k := handshakeSourceKey(fakeAddr("192.0.2.55")); k != netip.MustParsePrefix("192.0.2.55/32") {
+		t.Fatalf("handshakeSourceKey(bare IPv4) = %v, want 192.0.2.55/32", k)
+	}
+	if k := handshakeSourceKey(fakeAddr("[fe80::1%eth0]:2054")); k != netip.MustParsePrefix("fe80::/56") {
+		t.Fatalf("handshakeSourceKey(IPv6 zone) = %v, want fe80::/56", k)
+	}
+}
+
+// TestAcceptLoopHandshakePerSourceIsolation proves end-to-end that a single abusive IP
+// saturating its 8 per-source handshake slots has its 9th connection rejected immediately,
+// while a legitimate peer from a second distinct IP completes handshake and synchronizes data.
+func TestAcceptLoopHandshakePerSourceIsolation(t *testing.T) {
+	rawLn, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	// First 9 inbound connections are attributed to abusive source 198.51.100.1;
+	// the 10th (legitimate peer) is attributed to distinct source 198.51.100.2.
+	remotes := make([]net.Addr, 0, 10)
+	for i := range 9 {
+		remotes = append(remotes, &net.TCPAddr{IP: net.ParseIP("198.51.100.1"), Port: 50000 + i})
+	}
+	remotes = append(remotes, &net.TCPAddr{IP: net.ParseIP("198.51.100.2"), Port: 51000})
+	ln := &scriptedRemoteAddrListener{Listener: rawLn, remotes: remotes}
+
+	stA, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stA.Close() })
+	engA, err := New(Options{
+		Store:            stA,
+		ServerName:       "srv-a",
+		Listener:         ln,
+		Advertise:        []string{rawLn.Addr().String()},
+		NewGroup:         true,
+		GroupSecret:      testSecretA,
+		HandshakeTimeout: 30 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engA.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = engA.Stop(context.Background()) })
+
+	// Write a zone on A before peer B joins so we can prove real sync succeeds.
+	zIsolated := mustName(t, "isolated-gate.test.")
+	if _, err := stA.Commit(t.Context(), store.Edit{
+		Author: "alice",
+		Source: store.SourceAPI,
+		Items: []store.EditItem{
+			{Key: store.ZoneKey(zIsolated), Value: store.Value{Data: json.RawMessage(`{}`)}},
+			{Key: store.RRsetKey(zIsolated, zIsolated, dns.TypeSOA), Value: store.Value{RRset: mustRRset(t, "isolated-gate.test.", dns.TypeSOA, 3600, "ns1.isolated-gate.test. hostmaster.isolated-gate.test. 0 7200 3600 1209600 300")}},
+			{Key: store.RRsetKey(zIsolated, zIsolated, dns.TypeNS), Value: store.Value{RRset: mustRRset(t, "isolated-gate.test.", dns.TypeNS, 3600, "ns1.isolated-gate.test.")}},
+		},
+	}); err != nil {
+		t.Fatalf("commit zone on A: %v", err)
+	}
+
+	// Occupy all 8 per-source slots of 198.51.100.1 with silent TCP connections.
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	held := make([]net.Conn, 0, 8)
+	closeHeld := func() {
+		for _, c := range held {
+			_ = c.Close()
+		}
+		held = nil
+	}
+	t.Cleanup(closeHeld)
+	for i := range 8 {
+		c, err := dialer.DialContext(t.Context(), "tcp", rawLn.Addr().String())
+		if err != nil {
+			t.Fatalf("dial abusive holder %d: %v", i, err)
+		}
+		held = append(held, c)
+	}
+	waitFor(t, 5*time.Second, "8 slots occupied by 198.51.100.1", func() bool {
+		total, sources := engA.handshakeGate.counts()
+		return total == 8 && sources == 1
+	})
+
+	// 9th connection from 198.51.100.1 must be rejected immediately.
+	c9, err := dialer.DialContext(t.Context(), "tcp", rawLn.Addr().String())
+	if err != nil {
+		t.Fatalf("dial 9th abusive conn: %v", err)
+	}
+	_ = c9.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var one [1]byte
+	if _, readErr := c9.Read(one[:]); readErr == nil {
+		_ = c9.Close()
+		t.Fatal("9th connection from saturated IP 198.51.100.1 was not rejected immediately")
+	}
+	_ = c9.Close()
+
+	// Legitimate peer B arriving from distinct IP 198.51.100.2 must authenticate and sync!
+	stB, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stB.Close() })
+	engB, err := New(Options{
+		Store:            stB,
+		ServerName:       "srv-b",
+		Listen:           "127.0.0.1:0",
+		Peers:            []string{rawLn.Addr().String()},
+		GroupSecret:      testSecretA,
+		HandshakeTimeout: 5 * time.Second,
+		ReconnectMin:     50 * time.Millisecond,
+		ReconnectMax:     200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engB.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = engB.Stop(context.Background()) })
+
+	waitFor(t, 5*time.Second, "peer B completes first copy and syncs zone despite saturated 198.51.100.1", func() bool {
+		if !stB.FirstCopyDone() {
+			return false
+		}
+		_, err := stB.Item(t.Context(), store.ZoneKey(mustName(t, "isolated-gate.test.")))
+		return err == nil
+	})
+
+	// Closing the 8 abusive silent connections drains the handshakeGate map completely.
+	closeHeld()
+	waitFor(t, 5*time.Second, "handshakeGate drained after closing abusive connections", func() bool {
+		total, sources := engA.handshakeGate.counts()
+		return total == 0 && sources == 0
+	})
+}
+
+// TestAttachConnPausesServedAndCapsPeerAddresses verifies that attachConn:
+// 1. unconditionally pauses any active servedTracking entries even when replaced == nil;
+// 2. caps hello.Addresses indexed into p.addresses and e.addrToPeer at maxPeerAddresses (20).
+func TestAttachConnPausesServedAndCapsPeerAddresses(t *testing.T) {
+	if maxPeerAddresses != 20 {
+		t.Fatalf("maxPeerAddresses = %d, want 20", maxPeerAddresses)
+	}
+
+	st, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	eng, err := New(Options{
+		Store:       st,
+		ServerName:  "srv-attach",
+		NewGroup:    true,
+		GroupSecret: testSecretA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	peerID := store.ServerID(0x7777)
+	sk := servedKey{Zone: "example.test.", Key: "k1"}
+
+	// Seed a disconnected peer record with a stale active servedTracking entry (p.conn == nil).
+	eng.mu.Lock()
+	p := eng.ensurePeerLocked(peerID)
+	p.served[sk] = servedTracking{
+		accumulated:   10 * time.Second,
+		activeSince:   5 * time.Second,
+		lastConfirmed: 20 * time.Second,
+		active:        true,
+	}
+	eng.mu.Unlock()
+
+	// Build 30 advertised addresses (> maxPeerAddresses = 20).
+	addrs := make([]string, 30)
+	for i := range addrs {
+		addrs[i] = fmt.Sprintf("198.51.100.%d:2054", i+1)
+	}
+
+	_, digest, _, _ := eng.secrets.snapshot()
+	pc := &peerConn{
+		peerID:     peerID,
+		secretHash: digest,
+	}
+	okAttach, rejCode, rejDetail := eng.attachConn(pc, &msgHello{
+		ServerName: "peer-many-addrs",
+		Addresses:  addrs,
+		Software:   "0.3.8",
+	})
+	if !okAttach || rejCode != "" || rejDetail != "" {
+		t.Fatalf("attachConn = (%v, %q, %q), want (true, '', '')", okAttach, rejCode, rejDetail)
+	}
+
+	eng.mu.RLock()
+	defer eng.mu.RUnlock()
+	tr := p.served[sk]
+	if tr.active {
+		t.Fatal("expected attachConn to pause pre-existing active servedTracking unconditionally")
+	}
+	if tr.accumulated != 25*time.Second {
+		t.Fatalf("served accumulated = %s, want 25s", tr.accumulated)
+	}
+	if len(p.addresses) != 20 {
+		t.Fatalf("len(p.addresses) = %d, want 20", len(p.addresses))
+	}
+	for i := range 20 {
+		if got := eng.addrToPeer[addrs[i]]; got != peerID {
+			t.Fatalf("addrToPeer[%s] = %v, want %v", addrs[i], got, peerID)
+		}
+	}
+	for i := 20; i < 30; i++ {
+		if _, exists := eng.addrToPeer[addrs[i]]; exists {
+			t.Fatalf("addrToPeer[%s] should not be indexed beyond maxPeerAddresses (20)", addrs[i])
+		}
+	}
+}
+
+// TestRetryDeferredBatchesPreservesActiveClockSkew verifies that retryDeferredBatches does not
+// clear WarningClockSkew on a peer when checkClockSkew reports active clock skew, and clears it
+// when no clock skew is active.
+func TestRetryDeferredBatchesPreservesActiveClockSkew(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := newTestClock(t0)
+
+	stA, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stA.Close() })
+	stB, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stB.Close() })
+
+	// Create a valid batch on B to queue as deferred on A.
+	zSkew := mustName(t, "deferred-skew.test.")
+	if _, err := stB.Commit(t.Context(), store.Edit{
+		Author: "alice",
+		Source: store.SourceAPI,
+		Items: []store.EditItem{
+			{Key: store.ZoneKey(zSkew), Value: store.Value{Data: json.RawMessage(`{}`)}},
+			{Key: store.RRsetKey(zSkew, zSkew, dns.TypeSOA), Value: store.Value{RRset: mustRRset(t, "deferred-skew.test.", dns.TypeSOA, 3600, "ns1.deferred-skew.test. hostmaster.deferred-skew.test. 0 7200 3600 1209600 300")}},
+			{Key: store.RRsetKey(zSkew, zSkew, dns.TypeNS), Value: store.Value{RRset: mustRRset(t, "deferred-skew.test.", dns.TypeNS, 3600, "ns1.deferred-skew.test.")}},
+		},
+	}); err != nil {
+		t.Fatalf("commit zone on B: %v", err)
+	}
+	batches, err := stB.Batches(t.Context(), stB.ServerID(), 0, 10)
+	if err != nil || len(batches) == 0 {
+		t.Fatalf("read batches from B: err=%v len=%d", err, len(batches))
+	}
+	b := batches[0]
+
+	eng, err := New(Options{
+		Store:              stA,
+		ServerName:         "srv-skew",
+		NewGroup:           true,
+		GroupSecret:        testSecretA,
+		ClockSkewThreshold: 10 * time.Second,
+		Now:                clk.now,
+		Running:            clk.run,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	peerID := stB.ServerID()
+
+	// Case 1: Peer has active clock skew (+60s) AND a deferred batch that now applies cleanly.
+	eng.checkClockSkew(peerID, "peer-b", t0.Add(60*time.Second).UnixMilli())
+	eng.deferAheadBatch(peerID, b, store.ErrTooFarAhead)
+
+	eng.retryDeferredBatches(t.Context())
+
+	eng.mu.RLock()
+	p := eng.peers[peerID]
+	skewWarn, hasSkewWarn := p.warnings[WarningClockSkew]
+	skewedFlag := p.clockSkewed
+	deferredLeft := len(eng.deferred)
+	eng.mu.RUnlock()
+
+	if deferredLeft != 0 {
+		t.Fatalf("deferred left = %d, want 0", deferredLeft)
+	}
+	if !skewedFlag || !hasSkewWarn {
+		t.Fatalf("expected WarningClockSkew to remain after retryDeferredBatches when peer clock is still skewed (skewed=%v hasWarn=%v)", skewedFlag, hasSkewWarn)
+	}
+	if !strings.Contains(skewWarn, "60 seconds ahead") {
+		t.Fatalf("WarningClockSkew detail = %q, want clock skew message restored", skewWarn)
+	}
+
+	// Case 2: Once checkClockSkew sees aligned clocks (0s diff), a subsequent deferred batch retry clears WarningClockSkew.
+	eng.checkClockSkew(peerID, "peer-b", t0.UnixMilli())
+	eng.deferAheadBatch(peerID, b, store.ErrTooFarAhead)
+	eng.retryDeferredBatches(t.Context())
+
+	eng.mu.RLock()
+	_, stillHasWarn := p.warnings[WarningClockSkew]
+	stillSkewed := p.clockSkewed
+	eng.mu.RUnlock()
+	if stillSkewed || stillHasWarn {
+		t.Fatalf("expected WarningClockSkew cleared when peer clock is aligned (skewed=%v hasWarn=%v)", stillSkewed, stillHasWarn)
 	}
 }
 

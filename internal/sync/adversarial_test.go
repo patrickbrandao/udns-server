@@ -811,7 +811,7 @@ func TestPreAuthSlowlorisTimeoutAndConcurrencyCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng.handshakeSem = make(chan struct{}, 2)
+	eng.handshakeGate = newHandshakeGate(2, 2)
 	if err := eng.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -828,8 +828,9 @@ func TestPreAuthSlowlorisTimeoutAndConcurrencyCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = c2.Close() }()
-	waitFor(t, 2*time.Second, "handshake semaphore full", func() bool {
-		return len(eng.handshakeSem) == 2
+	waitFor(t, 2*time.Second, "handshake gate full", func() bool {
+		total, _ := eng.handshakeGate.counts()
+		return total == 2
 	})
 
 	// 3rd unauthenticated connection must be rejected immediately by acceptLoop without waiting 5s!
@@ -840,7 +841,7 @@ func TestPreAuthSlowlorisTimeoutAndConcurrencyCap(t *testing.T) {
 	defer func() { _ = c3.Close() }()
 	_ = c3.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 	if _, err := c3.Read(buf[:]); err == nil {
-		t.Fatal("expected 3rd connection to be rejected immediately when handshakeSem is full")
+		t.Fatal("expected 3rd connection to be rejected immediately when handshakeGate is full")
 	}
 }
 
