@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -207,12 +208,23 @@ func (a *API) createZones(r *request) (reply, error) {
 			store.EditItem{Key: store.RRsetKey(zone, zone, dns.TypeSOA), Value: store.Value{RRset: &soa}},
 			store.EditItem{Key: store.RRsetKey(zone, zone, dns.TypeNS), Value: store.Value{RRset: &ns}})
 	}
+	reqs := make([]auth.Request, 0, 1+len(names))
+	reqs = append(reqs, auth.Request{Action: auth.ManageServer})
 	for _, zone := range names {
-		if err := r.caller.Check(r, auth.Request{Action: auth.CreateZone, Zone: zone}); err != nil {
-			return reply{}, err
-		}
+		reqs = append(reqs, auth.Request{Action: auth.CreateZone, Zone: zone})
 	}
-	result, err := a.Store.Commit(r, r.caller.Edit(items...))
+	if err := r.caller.Check(r, reqs...); err != nil {
+		return reply{}, err
+	}
+	edit := r.caller.Edit(items...)
+	baseAllowed := edit.Allowed
+	edit.Allowed = func(ctx context.Context) error {
+		if err := r.caller.Check(ctx, reqs...); err != nil {
+			return err
+		}
+		return baseAllowed(ctx)
+	}
+	result, err := a.Store.Commit(r, edit)
 	if err != nil {
 		return reply{}, creationProblem(err, names)
 	}

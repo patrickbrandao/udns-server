@@ -754,12 +754,12 @@ func TestHTTPErrorLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, err := httpErrorLog{l, "metrics endpoint"}.Write([]byte("http: some error\n"))
+	n, err := newHTTPErrorLog(l, "metrics endpoint").Write([]byte("http: some error\n"))
 	if err != nil || n != 17 {
 		t.Errorf("Write = %d, %v", n, err)
 	}
 	// Anybody who tries the port of HTTPS makes one of these: only with the level debug.
-	if _, err := (httpErrorLog{l, "HTTPS service"}).Write([]byte("http: TLS handshake error from 192.0.2.1:5: EOF\n")); err != nil {
+	if _, err := newHTTPErrorLog(l, "HTTPS service").Write([]byte("http: TLS handshake error from 192.0.2.1:5: EOF\n")); err != nil {
 		t.Error(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), ulog.FlushTimeout)
@@ -773,5 +773,110 @@ func TestHTTPErrorLog(t *testing.T) {
 	}
 	if hasRecord(t, out.String(), "HTTPS service error") {
 		t.Error("the error of a client is in the log")
+	}
+}
+
+func TestHTTPErrorLogRateLimit(t *testing.T) {
+	out := &syncBuffer{}
+	l, err := ulog.New(ulog.Options{Server: "ns1.test", Level: ulog.LevelDebug, Service: []ulog.Destination{ulog.DestStdout}, Stdout: out})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	clock := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	h := newHTTPErrorLog(l, "HTTPS service")
+	h.now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return clock
+	}
+
+	// Burst of 200 HTTP/2 warn errors must emit exactly 64 warnings.
+	warnLine := []byte("http2: server: error reading preface from client 198.51.100.1:12345: EOF\n")
+	for range 200 {
+		n, err := h.Write(warnLine)
+		if err != nil || n != len(warnLine) {
+			t.Fatalf("Write warn = (%d, %v), want (%d, nil)", n, err, len(warnLine))
+		}
+	}
+
+	// TLS handshake errors remain at debug level and do not consume warning tokens.
+	tlsLine := []byte("http: TLS handshake error from 198.51.100.2:443: EOF\n")
+	for range 5 {
+		if _, err := h.Write(tlsLine); err != nil {
+			t.Fatalf("Write tls = %v", err)
+		}
+	}
+
+	// Advance clock by +1s and write 40 more warnings -> exactly 16 more (80 total).
+	mu.Lock()
+	clock = clock.Add(time.Second)
+	mu.Unlock()
+	for range 40 {
+		if _, err := h.Write(warnLine); err != nil {
+			t.Fatalf("Write warn after +1s = %v", err)
+		}
+	}
+
+	// Backward clock jump does not grant extra tokens when bucket is empty.
+	mu.Lock()
+	clock = clock.Add(-5 * time.Second)
+	mu.Unlock()
+	for range 10 {
+		if _, err := h.Write(warnLine); err != nil {
+			t.Fatalf("Write warn after backward jump = %v", err)
+		}
+	}
+
+	// Concurrent writers must remain race-free.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				_, _ = h.Write(warnLine)
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Zero-value now fallback works safely without panicking.
+	fallback := &httpErrorLog{logger: l, service: "fallback service"}
+	if _, err := fallback.Write([]byte("http: fallback error\n")); err != nil {
+		t.Fatalf("fallback Write = %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), ulog.FlushTimeout)
+	defer cancel()
+	if err := l.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var warnCount, debugCount int
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal log line %q: %v", line, err)
+		}
+		if rec["msg"] != "HTTPS service error" {
+			continue
+		}
+		switch rec["level"] {
+		case "warn":
+			warnCount++
+		case "debug":
+			debugCount++
+		}
+	}
+	if warnCount != 80 {
+		t.Fatalf("HTTPS service warn count = %d, want 80 (burst 64 + 16 after 1s)", warnCount)
+	}
+	if debugCount != 5 {
+		t.Fatalf("HTTPS service debug (TLS handshake) count = %d, want 5", debugCount)
 	}
 }

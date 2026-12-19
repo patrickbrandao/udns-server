@@ -711,7 +711,7 @@ paths:
                 items:
                   - name: internal
                     priority: 10
-                    networks: [192.0.2.0/24, 2001:db8::/32]
+                    networks: [192.0.2.0/24, "2001:db8::/32"]
                     countries: []
                     sets: 2
                     inactive: 0
@@ -752,7 +752,7 @@ paths:
             example:
               name: internal
               priority: 10
-              networks: [192.0.2.0/24, 2001:db8::/32]
+              networks: [192.0.2.0/24, "2001:db8::/32"]
               countries: []
       responses:
         "201":
@@ -765,7 +765,7 @@ paths:
               example:
                 name: internal
                 priority: 10
-                networks: [192.0.2.0/24, 2001:db8::/32]
+                networks: [192.0.2.0/24, "2001:db8::/32"]
                 countries: []
                 sets: 0
                 inactive: 0
@@ -806,7 +806,7 @@ paths:
               example:
                 name: internal
                 priority: 10
-                networks: [192.0.2.0/24, 2001:db8::/32]
+                networks: [192.0.2.0/24, "2001:db8::/32"]
                 countries: []
                 sets: 2
                 inactive: 0

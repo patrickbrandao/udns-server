@@ -5,6 +5,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+### Fixed
+
+- **DoH per-source concurrency & read deadline, HTTP error log throttling, startup switch expiry, and `createZones` write-lock auth (`internal/api/`, `cmd/udns-server/`, `openapi.yaml`, `docs/`, `deploy/`):**
+  - Replaced global-only `dohSlots` with `dohGate` enforcing both `8` concurrent DoH requests per client network (`/32` IPv4, `/56` IPv6) and `64` globally, applying a short read deadline (`dohRequestTime`) around DoH body reads (restored for HTTP/1.1 keep-alive), closing connections on `GET /dns-query` with an unexpected body (`400` + `Connection: close`), and returning `Retry-After: 1` on `503` context timeout/cancellation.
+  - Added a `64`-burst / `16/s` token-bucket rate limiter to `httpErrorLog.Write` for `LevelWarn` messages while preserving TLS handshake probe logs at `LevelDebug`.
+  - Updated `initLoggingSwitches` so expired `query_log` and `debug` switches start disabled immediately while `checkSwitchExpiry` persists `enabled = false` in SQLite.
+  - Re-checked `auth.ManageServer` and `auth.CreateZone` inside `Store.Commit`'s `Allowed` callback in `createZones`.
+  - Quoted IPv6 CIDR examples in `openapi.yaml`, updated `docs/logging.md` and `docs/dot-doh.md`, and updated version examples to `0.3.6`.
+
 ## [0.3.5] - 2026-12-19
 
 Post-F7 Audit Cycle (`D-0052`) Round 5 hardening and conformance release — verified end-to-end with idle-host

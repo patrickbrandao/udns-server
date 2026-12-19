@@ -348,7 +348,7 @@ func (s *server) serveAPI(ctx context.Context, name, address string, t *tls.Conf
 		handler = s.acme.WrapHTTPHandler(handler)
 	}
 	srv := api.Serve(ctx, ln, api.ServerOptions{
-		Handler: handler, TLS: t, Trusted: s.api.IsProxy, ErrorLog: stdlog.New(httpErrorLog{s.logger, strings.ToUpper(name) + " service"}, "", 0),
+		Handler: handler, TLS: t, Trusted: s.api.IsProxy, ErrorLog: stdlog.New(newHTTPErrorLog(s.logger, strings.ToUpper(name)+" service"), "", 0),
 		Failed: func(err error) { s.failures <- serviceFailure{strings.ToUpper(name) + " service", err} },
 	})
 	s.services = append(s.services, service{name, srv, ln.Addr().String()})

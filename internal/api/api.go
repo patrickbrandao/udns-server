@@ -146,8 +146,9 @@ type API struct {
 	bodies, anonymous budget
 	// large has a place for each request that may hold a large part of a zone in memory: see API.hold.
 	large chan struct{}
-	// dohSlots bounds concurrent in-flight DoH requests so wire query/reply buffers stay <= 8 MiB.
-	dohSlots chan struct{}
+	// dohGate bounds concurrent in-flight DoH requests globally and per client network so wire
+	// query/reply buffers stay <= 8 MiB and no single source can starve other DoH clients.
+	dohGate *dohGate
 	// switchMu serializes writes to local operational switches (query_log, debug) so permissions are
 	// re-checked in the write turn before persisting (specs/010).
 	switchMu sync.Mutex
@@ -169,7 +170,7 @@ type API struct {
 // New returns an API.
 func New(o Options) *API {
 	a := &API{Options: o, now: time.Now, switchNow: time.Now, bodies: budget{limit: 16 << 20}, anonymous: budget{limit: 4 << 20},
-		large: make(chan struct{}, maxLarge), dohSlots: make(chan struct{}, dohMaxConcurrent)}
+		large: make(chan struct{}, maxLarge), dohGate: newDoHGate()}
 	a.rate = newRateLimiter(func() time.Time { return a.now() })
 	a.routes = a.allRoutes()
 	a.SetTrustedProxies(o.TrustedProxies)

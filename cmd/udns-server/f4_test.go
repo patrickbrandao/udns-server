@@ -2419,6 +2419,101 @@ func TestLocalReadyzWritesStopped(t *testing.T) {
 	}
 }
 
+// TestInitLoggingSwitchesExpiredOnStartup verifies that persisted query_log and debug switches
+// whose deadline already passed before startup start immediately disabled (false) in the DNS
+// responder, while still allowing checkSwitchExpiry to persist enabled=false in SQLite.
+func TestInitLoggingSwitchesExpiredOnStartup(t *testing.T) {
+	st, err := store.Open(t.Context(), t.TempDir())
+	must(t, err)
+	defer func() { _ = st.Close() }()
+
+	baseNow := time.Now().UTC().Truncate(time.Second)
+	until := baseNow.Add(time.Minute)
+
+	// Persist both switches as enabled with a deadline that has already passed by the time
+	// the server starts up (currentTime = baseNow + 2m).
+	qlCur, err := st.GetSwitch(t.Context(), store.SwitchQueryLog)
+	must(t, err)
+	_, err = st.SetSwitch(t.Context(), store.SwitchQueryLog, qlCur.Version, true, &until)
+	must(t, err)
+
+	dbgCur, err := st.GetSwitch(t.Context(), store.SwitchDebug)
+	must(t, err)
+	_, err = st.SetSwitch(t.Context(), store.SwitchDebug, dbgCur.Version, true, &until)
+	must(t, err)
+
+	currentTime := baseNow.Add(2 * time.Minute)
+	s := &server{
+		sys: &system{now: func() time.Time { return currentTime }},
+		db:  st,
+	}
+
+	// 1. Expired switches start immediately disabled on startup.
+	qlEnabled, dbgEnabled := s.initLoggingSwitches(t.Context())
+	if qlEnabled || dbgEnabled {
+		t.Fatalf("initLoggingSwitches with expired deadlines = (%t, %t), want (false, false)", qlEnabled, dbgEnabled)
+	}
+
+	// Responder wired with initLoggingSwitches output must not emit query/debug events before any expiry tick.
+	var queryEvents, debugEvents atomic.Int32
+	resp := dnsserver.NewResponderWithOptions(dnsserver.ResponderOptions{
+		Source:          st,
+		Now:             func() time.Time { return currentTime },
+		QueryLogEnabled: qlEnabled,
+		DebugEnabled:    dbgEnabled,
+		OnQueryLog:      func(dnsserver.QueryLogEvent) { queryEvents.Add(1) },
+		OnDebug:         func(dnsserver.DebugEvent) { debugEvents.Add(1) },
+	})
+	s.responder = resp
+
+	var b dns.Builder
+	b.Reset(make([]byte, 512), dns.Header{ID: 0x4242})
+	name, err := dns.ParseName("example.com.")
+	must(t, err)
+	must(t, b.AddQuestion(dns.Question{Name: name, Type: dns.TypeA, Class: dns.ClassIN}))
+	queryWire, err := b.Finish()
+	must(t, err)
+	reply, _, ok := resp.RespondDoH(t.Context(), netip.MustParseAddr("198.51.100.5"), 53000, queryWire)
+	if !ok || len(reply) == 0 {
+		t.Fatalf("RespondDoH = (len=%d, ok=%t), want reply", len(reply), ok)
+	}
+	if queryEvents.Load() != 0 || debugEvents.Load() != 0 {
+		t.Fatalf("responder emitted events for expired startup switches: query=%d debug=%d, want 0 0",
+			queryEvents.Load(), debugEvents.Load())
+	}
+
+	// 2. checkSwitchExpiry must still persist enabled=false in SQLite for both switches.
+	s.checkSwitchExpiry(t.Context())
+
+	qlAfter, err := st.GetSwitch(t.Context(), store.SwitchQueryLog)
+	must(t, err)
+	if qlAfter.Enabled {
+		t.Fatalf("SQLite query_log still enabled after checkSwitchExpiry: %+v", qlAfter)
+	}
+	dbgAfter, err := st.GetSwitch(t.Context(), store.SwitchDebug)
+	must(t, err)
+	if dbgAfter.Enabled {
+		t.Fatalf("SQLite debug still enabled after checkSwitchExpiry: %+v", dbgAfter)
+	}
+
+	// 3. Exact boundary (until == now) also starts disabled, while future (until > now) starts enabled.
+	boundary := baseNow.Add(3 * time.Minute)
+	_, err = st.SetSwitch(t.Context(), store.SwitchQueryLog, qlAfter.Version, true, &boundary)
+	must(t, err)
+	future := baseNow.Add(5 * time.Minute)
+	_, err = st.SetSwitch(t.Context(), store.SwitchDebug, dbgAfter.Version, true, &future)
+	must(t, err)
+	currentTime = boundary
+
+	qlEnabled, dbgEnabled = s.initLoggingSwitches(t.Context())
+	if qlEnabled {
+		t.Fatal("initLoggingSwitches with until == now returned queryLogEnabled=true, want false")
+	}
+	if !dbgEnabled {
+		t.Fatal("initLoggingSwitches with future until returned debugEnabled=false, want true")
+	}
+}
+
 // Compile-time check that unused imports stay clean and types match.
 var _ = netip.Addr{}
 var _ = dns.TypeA

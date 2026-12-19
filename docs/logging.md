@@ -129,7 +129,8 @@ name does not get into the log.
 ## Destinations
 
 Each of `log.service`, `log.query` and `log.debug` takes a list of destinations: `file`, `syslog`,
-`syslog-remote` and `stdout`. An empty list turns that type off.
+`syslog-remote` and `stdout`. An empty list turns that type off, except that `log.service: []` still writes
+`security` events to `stdout`.
 
 ### Files
 

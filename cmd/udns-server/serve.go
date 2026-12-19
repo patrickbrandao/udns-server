@@ -537,17 +537,63 @@ func signalName(sig os.Signal) string {
 	return sig.String()
 }
 
+const (
+	httpErrorLogBurst = 64
+	httpErrorLogRate  = 16 // warnings per second
+)
+
 // httpErrorLog sends the errors of an HTTP server, such as a malformed request, to
-// the service log.
+// the service log. Warning-level messages are rate-limited by a token bucket so HTTP/2
+// error floods cannot saturate service.log; TLS handshake probes remain at debug level.
 type httpErrorLog struct {
 	logger  *ulog.Logger
 	service string
+	now     func() time.Time
+
+	mu     sync.Mutex
+	tokens float64
+	last   time.Time
 }
 
-func (h httpErrorLog) Write(p []byte) (int, error) {
+func newHTTPErrorLog(logger *ulog.Logger, service string) *httpErrorLog {
+	return &httpErrorLog{
+		logger:  logger,
+		service: service,
+		now:     time.Now,
+		tokens:  httpErrorLogBurst,
+	}
+}
+
+func (h *httpErrorLog) allowWarn() bool {
+	nowFn := h.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.last.IsZero() {
+		h.tokens = httpErrorLogBurst
+		h.last = now
+	} else if elapsed := now.Sub(h.last); elapsed > 0 {
+		h.tokens = min(float64(httpErrorLogBurst), h.tokens+elapsed.Seconds()*httpErrorLogRate)
+		h.last = now
+	} else if elapsed < 0 {
+		h.last = now
+	}
+	if h.tokens < 1 {
+		return false
+	}
+	h.tokens--
+	return true
+}
+
+func (h *httpErrorLog) Write(p []byte) (int, error) {
 	level, text := ulog.LevelWarn, strings.TrimSpace(string(p))
 	if strings.Contains(text, "TLS handshake error") {
 		level = ulog.LevelDebug // anybody who tries the port makes one
+	} else if !h.allowWarn() {
+		return len(p), nil
 	}
 	h.logger.Log(ulog.TypeService, level, h.service+" error", ulog.String("error", text))
 	return len(p), nil

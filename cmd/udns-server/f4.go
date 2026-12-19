@@ -240,22 +240,25 @@ func (s *server) apiBackupStatus() api.BackupStatus {
 }
 
 // initLoggingSwitches reads persisted local switches (query_log and debug) at startup so deadlines
-// survive restarts (specs/014:97).
+// survive restarts (specs/014:97). Switches whose persisted deadline has already passed start
+// disabled immediately while keeping their deadline populated so checkSwitchExpiry persists
+// enabled = false in SQLite.
 func (s *server) initLoggingSwitches(ctx context.Context) (queryLogEnabled, debugEnabled bool) {
 	if s.db == nil {
 		return false, false
 	}
+	now := s.sys.now()
 	s.loggingMu.Lock()
 	defer s.loggingMu.Unlock()
 	if ql, err := s.db.GetSwitch(ctx, store.SwitchQueryLog); err == nil && ql.Enabled {
-		queryLogEnabled = true
+		queryLogEnabled = ql.Until == nil || now.Before(*ql.Until)
 		s.queryLogUntil = cloneTimePtr(ql.Until)
 		s.queryLogVersion = ql.Version
 	} else {
 		s.queryLogUntil = nil
 	}
 	if dbg, err := s.db.GetSwitch(ctx, store.SwitchDebug); err == nil && dbg.Enabled {
-		debugEnabled = true
+		debugEnabled = dbg.Until == nil || now.Before(*dbg.Until)
 		s.debugUntil = cloneTimePtr(dbg.Until)
 		s.debugVersion = dbg.Version
 	} else {

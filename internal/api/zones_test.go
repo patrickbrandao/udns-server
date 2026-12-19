@@ -339,3 +339,44 @@ func TestCreationProblemNegativeIndex(t *testing.T) {
 		t.Errorf("out-of-range finding = %+v, want already.example", findings[2])
 	}
 }
+
+// TestCreateZonesAllowedUnderWriteLock verifies that createZones re-checks administrator
+// authorization inside Store.Commit's Allowed callback under the write lock, preventing zone
+// creation when privileges or credentials are revoked after the pre-lock check.
+func TestCreateZonesAllowedUnderWriteLock(t *testing.T) {
+	x := newTester(t)
+	admin1 := x.signedIn("admin1", true, false)
+	admin2 := x.signedIn("admin2", true, false)
+
+	// 1. Demote admin2 right before Store.Commit acquires the write lock.
+	admin2Info := x.do(call{method: get, path: "/users/admin2", session: admin1}).want(200, "")
+	admin2Ver := admin2Info.text("version")
+	x.store.onCommit = func() {
+		x.do(call{
+			method:  patch,
+			path:    "/users/admin2",
+			session: admin1,
+			ifMatch: admin2Ver,
+			body:    object{"administrator": false},
+		}).want(200, "")
+	}
+	body := object{"names": []string{"revoked-admin.example"}, "nameservers": []string{"ns1.example.net."}, "contact": "admin.example.net."}
+	x.do(call{method: post, path: "/zones", session: admin2, body: body}).want(403, "forbidden")
+	if zones := x.store.ZoneInfos(); len(zones) != 0 {
+		t.Fatalf("zone was created despite demotion before write lock: %v", zones)
+	}
+
+	// 2. Revoke an administrator token right before Store.Commit acquires the write lock.
+	tokMeta, tok := x.addToken(admin1, auth.NewToken{
+		Name:  "create-tok",
+		Scope: auth.Scope{Role: auth.Administrator, AllZones: true},
+	})
+	x.store.onCommit = func() {
+		x.do(call{method: del, path: "/tokens/" + tokMeta.ID, session: admin1, ifMatch: tokMeta.Version.String()}).want(204, "")
+	}
+	body2 := object{"names": []string{"revoked-tok.example"}, "nameservers": []string{"ns1.example.net."}, "contact": "admin.example.net."}
+	x.do(call{method: post, path: "/zones", token: tok, body: body2}).want(401, "invalid_token")
+	if zones := x.store.ZoneInfos(); len(zones) != 0 {
+		t.Fatalf("zone was created despite token revocation before write lock: %v", zones)
+	}
+}

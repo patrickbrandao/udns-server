@@ -128,7 +128,7 @@ func (s *server) startMetrics(ctx context.Context) error {
 		WriteTimeout:      metricsWriteTimeout,
 		IdleTimeout:       metricsIdleTimeout,
 		MaxHeaderBytes:    metricsMaxHeaderBytes,
-		ErrorLog:          stdlog.New(httpErrorLog{s.logger, "metrics endpoint"}, "", 0),
+		ErrorLog:          stdlog.New(newHTTPErrorLog(s.logger, "metrics endpoint"), "", 0),
 		BaseContext:       func(net.Listener) context.Context { return context.WithoutCancel(ctx) },
 	}
 	serveErr := make(chan error, 1)

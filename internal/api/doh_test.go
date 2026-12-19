@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -434,25 +435,30 @@ func TestDoHValidationAndErrorStatuses(t *testing.T) {
 			t.Errorf("GET ?%s: got %d, want 400", rawQuery, w.Code)
 		}
 	}
-	// GET with body (known Content-Length or chunked ContentLength=-1) -> 400.
+	// GET with body (known Content-Length or chunked ContentLength=-1) -> 400 with Connection: close.
 	reqGetBody := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.example.net/dns-query?dns="+enc, bytes.NewReader([]byte("x")))
-	if w := send(reqGetBody); w.Code != http.StatusBadRequest {
-		t.Errorf("GET with body: got %d, want 400", w.Code)
+	if w := send(reqGetBody); w.Code != http.StatusBadRequest || w.Header().Get("Connection") != "close" {
+		t.Errorf("GET with body: got %d Connection=%q, want 400 close", w.Code, w.Header().Get("Connection"))
 	}
 	reqGetChunkedBody := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.example.net/dns-query?dns="+enc, io.NopCloser(bytes.NewReader([]byte("x"))))
 	reqGetChunkedBody.ContentLength = -1
-	if w := send(reqGetChunkedBody); w.Code != http.StatusBadRequest {
-		t.Errorf("GET with chunked body: got %d, want 400", w.Code)
+	if w := send(reqGetChunkedBody); w.Code != http.StatusBadRequest || w.Header().Get("Connection") != "close" {
+		t.Errorf("GET with chunked body: got %d Connection=%q, want 400 close", w.Code, w.Header().Get("Connection"))
 	}
 	reqGetChunkedErr := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.example.net/dns-query?dns="+enc, io.NopCloser(errReader{}))
 	reqGetChunkedErr.ContentLength = -1
-	if w := send(reqGetChunkedErr); w.Code != http.StatusBadRequest {
-		t.Errorf("GET with chunked read error: got %d, want 400", w.Code)
+	if w := send(reqGetChunkedErr); w.Code != http.StatusBadRequest || w.Header().Get("Connection") != "close" {
+		t.Errorf("GET with chunked read error: got %d Connection=%q, want 400 close", w.Code, w.Header().Get("Connection"))
 	}
 	reqGetChunkedEmpty := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.example.net/dns-query?dns="+enc, io.NopCloser(bytes.NewReader(nil)))
 	reqGetChunkedEmpty.ContentLength = -1
 	if w := send(reqGetChunkedEmpty); w.Code != http.StatusOK {
 		t.Errorf("GET with empty chunked body: got %d, want 200", w.Code)
+	}
+	// GET with invalid query parameter (no body) preserves keep-alive (no Connection: close).
+	reqGetBadParam := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.example.net/dns-query?dns=not+valid/base64", http.NoBody)
+	if w := send(reqGetBadParam); w.Code != http.StatusBadRequest || w.Header().Get("Connection") == "close" {
+		t.Errorf("GET invalid param: got %d Connection=%q, want 400 without close", w.Code, w.Header().Get("Connection"))
 	}
 	// GET exceeding MaxMessageLen -> 413 with Connection: close.
 	tooBig := base64.RawURLEncoding.EncodeToString(make([]byte, dns.MaxMessageLen+1))
@@ -521,13 +527,13 @@ func TestDoHValidationAndErrorStatuses(t *testing.T) {
 		t.Errorf("malformed DNS: got %d, want 400", w.Code)
 	}
 
-	// Canceled context -> 503 with Connection: close.
+	// Canceled context -> 503 with Retry-After: 1 and Connection: close.
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	reqCancel := httptest.NewRequestWithContext(ctx, http.MethodPost, "https://ns1.example.net/dns-query", bytes.NewReader(q))
 	reqCancel.Header.Set("Content-Type", "application/dns-message")
-	if w := send(reqCancel); w.Code != http.StatusServiceUnavailable || w.Header().Get("Connection") != "close" {
-		t.Errorf("canceled ctx: got %d Connection=%q, want 503 close", w.Code, w.Header().Get("Connection"))
+	if w := send(reqCancel); w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "1" || w.Header().Get("Connection") != "close" {
+		t.Errorf("canceled ctx: got %d Retry-After=%q Connection=%q, want 503 1 close", w.Code, w.Header().Get("Retry-After"), w.Header().Get("Connection"))
 	}
 
 	// Cache-Control edge cases: unparseable wire reply -> no-cache; TTL 0 -> no-cache; invalid RemoteAddr -> port 0.
@@ -644,12 +650,172 @@ func (b *trackingDoHBody) Read(p []byte) (int, error) {
 
 func (b *trackingDoHBody) Close() error { return nil }
 
+func TestDoHPerSourceConcurrencyLimit(t *testing.T) {
+	t.Parallel()
+	x := newTester(t)
+
+	q := packDNSQuery(t, "www.example.com.", dns.TypeA, false)
+	entered := make(chan struct{}, 16)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	blockAddrs := map[netip.Addr]bool{
+		netip.MustParseAddr("198.51.100.10"):    true,
+		netip.MustParseAddr("2001:db8:1:2::1"):  true,
+		netip.MustParseAddr("2001:db8:1:2::2"):  true,
+		netip.MustParseAddr("2001:db8:1:2::ff"): true,
+	}
+	x.DoH = &recordingDoH{
+		fn: func(_ context.Context, source netip.Addr, _ uint16, _ []byte) ([]byte, bool, bool) {
+			if blockAddrs[source] {
+				entered <- struct{}{}
+				<-release
+			}
+			return q, false, true
+		},
+	}
+
+	// 1. Single IPv4 saturates its 8 per-source slots; 9th from the same IPv4 (and IPv4-mapped IPv6)
+	// returns 503 + Retry-After: 1 + Connection: close, while a distinct IPv4 succeeds with 200 OK.
+	var wg sync.WaitGroup
+	ipv4Statuses := make([]int, 8)
+	for i := range 8 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", bytes.NewReader(q))
+			req.RemoteAddr = "198.51.100.10:40000"
+			req.TLS = &tls.ConnectionState{}
+			req.Header.Set("Content-Type", dohMediaType)
+			w := httptest.NewRecorder()
+			x.ServeHTTP(w, req)
+			ipv4Statuses[idx] = w.Code
+		}(i)
+	}
+	for range 8 {
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for 8 concurrent IPv4 DoH requests")
+		}
+	}
+
+	body9 := &trackingDoHBody{data: bytes.Clone(q)}
+	req9 := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", body9)
+	req9.RemoteAddr = "198.51.100.10:40009"
+	req9.TLS = &tls.ConnectionState{}
+	req9.Header.Set("Content-Type", dohMediaType)
+	w9 := httptest.NewRecorder()
+	x.ServeHTTP(w9, req9)
+	if w9.Code != http.StatusServiceUnavailable || w9.Header().Get("Retry-After") != "1" || w9.Header().Get("Connection") != "close" {
+		t.Fatalf("9th IPv4 DoH: status=%d Retry-After=%q Connection=%q, want 503 1 close",
+			w9.Code, w9.Header().Get("Retry-After"), w9.Header().Get("Connection"))
+	}
+	if body9.readCalled.Load() {
+		t.Fatal("9th IPv4 DoH read request body despite per-source saturation")
+	}
+
+	// IPv4-mapped IPv6 for the same IPv4 shares the /32 bucket and also gets 503.
+	reqMapped := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", bytes.NewReader(q))
+	reqMapped.RemoteAddr = "[::ffff:198.51.100.10]:40010"
+	reqMapped.TLS = &tls.ConnectionState{}
+	reqMapped.Header.Set("Content-Type", dohMediaType)
+	wMapped := httptest.NewRecorder()
+	x.ServeHTTP(wMapped, reqMapped)
+	if wMapped.Code != http.StatusServiceUnavailable || wMapped.Header().Get("Retry-After") != "1" || wMapped.Header().Get("Connection") != "close" {
+		t.Fatalf("IPv4-mapped IPv6 DoH: status=%d Retry-After=%q Connection=%q, want 503 1 close",
+			wMapped.Code, wMapped.Header().Get("Retry-After"), wMapped.Header().Get("Connection"))
+	}
+
+	// Distinct IPv4 must still be served with 200 OK (no global starvation).
+	reqOther := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", bytes.NewReader(q))
+	reqOther.RemoteAddr = "198.51.100.11:40011"
+	reqOther.TLS = &tls.ConnectionState{}
+	reqOther.Header.Set("Content-Type", dohMediaType)
+	wOther := httptest.NewRecorder()
+	x.ServeHTTP(wOther, reqOther)
+	if wOther.Code != http.StatusOK {
+		t.Fatalf("distinct IPv4 DoH while another IP saturated: status=%d body=%q, want 200", wOther.Code, wOther.Body.String())
+	}
+
+	// 2. Two IPv6 addresses in the same /56 share the 8-slot limit (4 + 4 = 8);
+	// a 9th from a third address in the same /56 gets 503, while another /56 succeeds with 200 OK.
+	ipv6Statuses := make([]int, 8)
+	for i := range 8 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", bytes.NewReader(q))
+			if idx < 4 {
+				req.RemoteAddr = "[2001:db8:1:2::1]:41000"
+			} else {
+				req.RemoteAddr = "[2001:db8:1:2::2]:41001"
+			}
+			req.TLS = &tls.ConnectionState{}
+			req.Header.Set("Content-Type", dohMediaType)
+			w := httptest.NewRecorder()
+			x.ServeHTTP(w, req)
+			ipv6Statuses[idx] = w.Code
+		}(i)
+	}
+	for range 8 {
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for 8 concurrent IPv6 /56 DoH requests")
+		}
+	}
+
+	reqV6Over := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", bytes.NewReader(q))
+	reqV6Over.RemoteAddr = "[2001:db8:1:2::ff]:41002"
+	reqV6Over.TLS = &tls.ConnectionState{}
+	reqV6Over.Header.Set("Content-Type", dohMediaType)
+	wV6Over := httptest.NewRecorder()
+	x.ServeHTTP(wV6Over, reqV6Over)
+	if wV6Over.Code != http.StatusServiceUnavailable || wV6Over.Header().Get("Retry-After") != "1" || wV6Over.Header().Get("Connection") != "close" {
+		t.Fatalf("9th IPv6 /56 DoH: status=%d Retry-After=%q Connection=%q, want 503 1 close",
+			wV6Over.Code, wV6Over.Header().Get("Retry-After"), wV6Over.Header().Get("Connection"))
+	}
+
+	reqV6Other := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", bytes.NewReader(q))
+	reqV6Other.RemoteAddr = "[2001:db8:1:102::1]:41003"
+	reqV6Other.TLS = &tls.ConnectionState{}
+	reqV6Other.Header.Set("Content-Type", dohMediaType)
+	wV6Other := httptest.NewRecorder()
+	x.ServeHTTP(wV6Other, reqV6Other)
+	if wV6Other.Code != http.StatusOK {
+		t.Fatalf("distinct IPv6 /56 DoH: status=%d body=%q, want 200", wV6Other.Code, wV6Other.Body.String())
+	}
+
+	releaseOnce.Do(func() { close(release) })
+	wg.Wait()
+	for i, code := range ipv4Statuses {
+		if code != http.StatusOK {
+			t.Errorf("in-flight IPv4 DoH[%d] = %d, want 200", i, code)
+		}
+	}
+	for i, code := range ipv6Statuses {
+		if code != http.StatusOK {
+			t.Errorf("in-flight IPv6 DoH[%d] = %d, want 200", i, code)
+		}
+	}
+
+	// Verify dohGate map has no leaked entries once all requests finish.
+	x.dohGate.mu.Lock()
+	total, entries := x.dohGate.total, len(x.dohGate.perSource)
+	x.dohGate.mu.Unlock()
+	if total != 0 || entries != 0 {
+		t.Fatalf("dohGate after release: total=%d perSource=%d, want 0 0", total, entries)
+	}
+}
+
 func TestDoHConcurrencyLimit(t *testing.T) {
 	t.Parallel()
 	x := newTester(t)
 
 	q := packDNSQuery(t, "www.example.com.", dns.TypeA, false)
-	entered := make(chan struct{}, dohMaxConcurrent)
+	entered := make(chan struct{}, 64)
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
@@ -663,15 +829,15 @@ func TestDoHConcurrencyLimit(t *testing.T) {
 	}
 	x.DoH = rec
 
-	// Saturate all 64 concurrent DoH slots.
+	// Saturate all 64 global concurrent DoH slots across 8 distinct IPv4 sources (8 each = 64).
 	var wg sync.WaitGroup
-	statuses := make([]int, dohMaxConcurrent)
-	for i := range dohMaxConcurrent {
+	statuses := make([]int, 64)
+	for i := range 64 {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", bytes.NewReader(q))
-			req.RemoteAddr = "198.51.100.10:40000"
+			req.RemoteAddr = fmt.Sprintf("198.51.100.%d:%d", 10+idx/8, 40000+idx)
 			req.TLS = &tls.ConnectionState{}
 			req.Header.Set("Content-Type", dohMediaType)
 			w := httptest.NewRecorder()
@@ -679,7 +845,7 @@ func TestDoHConcurrencyLimit(t *testing.T) {
 			statuses[idx] = w.Code
 		}(i)
 	}
-	for range dohMaxConcurrent {
+	for range 64 {
 		select {
 		case <-entered:
 		case <-time.After(5 * time.Second):
@@ -687,10 +853,10 @@ func TestDoHConcurrencyLimit(t *testing.T) {
 		}
 	}
 
-	// 65th POST request must immediately return 503 with Retry-After: 1 without blocking or reading the body.
+	// 65th POST request from a brand-new IP must immediately return 503 with Retry-After: 1 and Connection: close without reading the body.
 	body65 := &trackingDoHBody{data: bytes.Clone(q)}
 	req65 := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", body65)
-	req65.RemoteAddr = "198.51.100.11:40001"
+	req65.RemoteAddr = "198.51.100.200:40001"
 	req65.TLS = &tls.ConnectionState{}
 	req65.Header.Set("Content-Type", dohMediaType)
 	w65 := httptest.NewRecorder()
@@ -707,10 +873,10 @@ func TestDoHConcurrencyLimit(t *testing.T) {
 		t.Fatal("65th POST DoH read request body despite concurrency saturation")
 	}
 
-	// 65th GET request must also immediately return 503 with Retry-After: 1 and Connection: close.
+	// 65th GET request from a brand-new IP must also immediately return 503 with Retry-After: 1 and Connection: close.
 	enc := base64.RawURLEncoding.EncodeToString(q)
 	reqGet65 := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.example.net/dns-query?dns="+enc, http.NoBody)
-	reqGet65.RemoteAddr = "198.51.100.12:40002"
+	reqGet65.RemoteAddr = "198.51.100.201:40002"
 	reqGet65.TLS = &tls.ConnectionState{}
 	wGet65 := httptest.NewRecorder()
 	x.ServeHTTP(wGet65, reqGet65)
@@ -722,8 +888,8 @@ func TestDoHConcurrencyLimit(t *testing.T) {
 	rec.mu.Lock()
 	callsWhileSaturated := rec.calls
 	rec.mu.Unlock()
-	if callsWhileSaturated != dohMaxConcurrent {
-		t.Fatalf("RespondDoH calls while saturated = %d, want %d", callsWhileSaturated, dohMaxConcurrent)
+	if callsWhileSaturated != 64 {
+		t.Fatalf("RespondDoH calls while saturated = %d, want 64", callsWhileSaturated)
 	}
 
 	// Release the 64 in-flight requests and verify all complete with 200.
@@ -735,18 +901,97 @@ func TestDoHConcurrencyLimit(t *testing.T) {
 		}
 	}
 
+	// Verify dohGate released cleanly with zero leaked keys.
+	x.dohGate.mu.Lock()
+	total, entries := x.dohGate.total, len(x.dohGate.perSource)
+	x.dohGate.mu.Unlock()
+	if total != 0 || entries != 0 {
+		t.Fatalf("dohGate after release: total=%d perSource=%d, want 0 0", total, entries)
+	}
+
 	// After slots are freed, subsequent requests succeed with 200.
 	rec.fn = func(_ context.Context, _ netip.Addr, _ uint16, _ []byte) ([]byte, bool, bool) {
 		return q, false, true
 	}
 	reqAfter := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", bytes.NewReader(q))
-	reqAfter.RemoteAddr = "198.51.100.13:40003"
+	reqAfter.RemoteAddr = "198.51.100.202:40003"
 	reqAfter.TLS = &tls.ConnectionState{}
 	reqAfter.Header.Set("Content-Type", dohMediaType)
 	wAfter := httptest.NewRecorder()
 	x.ServeHTTP(wAfter, reqAfter)
 	if wAfter.Code != http.StatusOK {
 		t.Fatalf("DoH after release: status=%d body=%q, want 200", wAfter.Code, wAfter.Body.String())
+	}
+}
+
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadlines []time.Time
+}
+
+func (d *deadlineRecorder) SetReadDeadline(t time.Time) error {
+	d.deadlines = append(d.deadlines, t)
+	return nil
+}
+
+func TestDoHBodyReadDeadlineAndKeepAliveReset(t *testing.T) {
+	t.Parallel()
+	x := newTester(t)
+	q := packDNSQuery(t, "www.example.com.", dns.TypeA, false)
+	x.DoH = &recordingDoH{
+		fn: func(_ context.Context, _ netip.Addr, _ uint16, _ []byte) ([]byte, bool, bool) {
+			return q, false, true
+		},
+	}
+
+	// 1. Successful POST sets a short read deadline before reading body, then clears it to zero for keep-alive.
+	wOK := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	before := time.Now()
+	reqOK := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", bytes.NewReader(q))
+	reqOK.RemoteAddr = "198.51.100.40:50000"
+	reqOK.TLS = &tls.ConnectionState{}
+	reqOK.Header.Set("Content-Type", dohMediaType)
+	x.ServeHTTP(wOK, reqOK)
+	after := time.Now()
+	if wOK.Code != http.StatusOK {
+		t.Fatalf("POST DoH: status=%d, want 200", wOK.Code)
+	}
+	if len(wOK.deadlines) != 2 {
+		t.Fatalf("POST DoH read deadlines = %v, want 2 calls (set + reset)", wOK.deadlines)
+	}
+	if wOK.deadlines[0].Before(before) || wOK.deadlines[0].After(after.Add(dohRequestTime+time.Second)) {
+		t.Errorf("initial read deadline = %v, want within [%v, %v]", wOK.deadlines[0], before, after.Add(dohRequestTime))
+	}
+	if !wOK.deadlines[1].IsZero() {
+		t.Errorf("post-read deadline = %v, want zero time to preserve HTTP/1.1 keep-alive", wOK.deadlines[1])
+	}
+
+	// 2. Non-closing 400 (empty POST body) resets read deadline to zero for keep-alive.
+	wEmpty := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	reqEmpty := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", http.NoBody)
+	reqEmpty.RemoteAddr = "198.51.100.40:50001"
+	reqEmpty.TLS = &tls.ConnectionState{}
+	reqEmpty.Header.Set("Content-Type", dohMediaType)
+	x.ServeHTTP(wEmpty, reqEmpty)
+	if wEmpty.Code != http.StatusBadRequest || wEmpty.Header().Get("Connection") == "close" {
+		t.Fatalf("POST empty: status=%d Connection=%q, want 400 without close", wEmpty.Code, wEmpty.Header().Get("Connection"))
+	}
+	if len(wEmpty.deadlines) != 2 || !wEmpty.deadlines[1].IsZero() {
+		t.Fatalf("POST empty deadlines = %v, want [future, zero]", wEmpty.deadlines)
+	}
+
+	// 3. GET with unexpected body closes connection and expires read deadline immediately.
+	enc := base64.RawURLEncoding.EncodeToString(q)
+	wBody := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	reqBody := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.example.net/dns-query?dns="+enc, bytes.NewReader([]byte("x")))
+	reqBody.RemoteAddr = "198.51.100.40:50002"
+	reqBody.TLS = &tls.ConnectionState{}
+	x.ServeHTTP(wBody, reqBody)
+	if wBody.Code != http.StatusBadRequest || wBody.Header().Get("Connection") != "close" {
+		t.Fatalf("GET with body: status=%d Connection=%q, want 400 close", wBody.Code, wBody.Header().Get("Connection"))
+	}
+	if len(wBody.deadlines) < 2 || wBody.deadlines[len(wBody.deadlines)-1].After(time.Now().Add(time.Second)) || wBody.deadlines[len(wBody.deadlines)-1].IsZero() {
+		t.Fatalf("GET with body deadlines = %v, want final immediate expiry", wBody.deadlines)
 	}
 }
 

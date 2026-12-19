@@ -211,7 +211,7 @@ func (s *server) startLocal(context.Context) error {
 		writeLocalJSON(w, s.logger, "backup restore", res)
 	})
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: localTime, ReadTimeout: localTime, WriteTimeout: localTime, MaxHeaderBytes: maxLocal,
-		ErrorLog: stdlog.New(httpErrorLog{s.logger, "local socket"}, "", 0)}
+		ErrorLog: stdlog.New(newHTTPErrorLog(s.logger, "local socket"), "", 0)}
 	go func() {
 		if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
 			s.logger.Warn("the local socket stopped", ulog.String("error", s.reason(err)))
