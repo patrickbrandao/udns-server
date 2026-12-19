@@ -5,6 +5,40 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.3.10] - 2026-12-19
+
+Post-F7 Audit Cycle (`D-0052`) Round 11 hardening and conformance release — verified end-to-end with idle-host
+`make check-full` (all 39 steps and 21/21 fuzz targets passed, 7,579 fuzz corpus inputs; `make mvp` encrypted backup
+under `10,855 QPS` at `236.9 MiB` cgroup `memory.peak`; `make views` `11,186 QPS`, `99.93% <= 5 ms`, cgroup
+`memory.peak` `39.3 MiB`, `28` secrets / `0` leaks).
+
+### Fixed
+
+- **DNS `UPDATE` pre-enqueue rate limiting, per-source queue isolation & DNSSEC `tend()` (`internal/server/`):**
+  - Added a per-source `updateQueueGate` (`8` queued `UPDATE`s per `/32` IPv4 unmapped or `/56` IPv6 network out of
+    `64` global `l.updates` slots) with idempotent `sync.Once` cleanup and zero map leaks, preventing 1–2 origins from
+    starving legitimate ACME DNS-01 updates.
+  - Enforced rate-limit `preAllow` before enqueueing `UPDATE` messages on UDP (prior to `bytes.Clone`), DoT, and plain
+    TCP (via a dedicated `tcpUpdateLimiter` accounting for `tsigCost` without rate-limiting plain TCP `QUERY` traffic),
+    included `tcpUpdateLimiter.dropped` in `Listener.Stats().AnswersDropped`, and replaced single `finishedZone` with a
+    `finishedZones` set in `Signer.tend()` to avoid redundant named-view re-signing.
+- **Sync deferred local error handling, clock-skew cleanup & private-byte zeroing (`internal/sync/`, `internal/store/`, `internal/log/`):**
+  - Added `store.ErrCommitUnknown` to `isTransientDeferredApplyError` and restricted `handleDeferredApplyError` to blame
+    and disconnect peers only on peer/protocol errors (`store.ErrDuplicateServerID`, `store.ErrIdentity`,
+    `store.ErrSequence`, `*store.InvalidError`), retaining batches and keeping healthy peer connections open on local
+    store errors (`store.ErrCorrupt`, etc.).
+  - Cleared `WarningClockSkew` on both the original and overwriting peer when `deferAheadBatch` updates `peerID` during
+    an unlocked retry, zeroed temporary `Private.Reveal()` copies after JSON serialization in `internal/store/batch.go`
+    and `snapshot.go`, and applied `sanitizePlainText` in `LogDebugDNS` when debug logging is active.
+- **MCP internal error logging, DoH gate release, cert file check & docs (`internal/mcp/`, `internal/api/`, `internal/cert/`, `cmd/udns-server/`, `docs/`, `deploy/`):**
+  - Recorded `toolErrCause` and `toolErrStatus` in both `handleToolsCall` (including JSON encoding failures) and
+    `handleToolsList` (`allowedTools` failures), logging internal `5xx` MCP failures at `LevelError` with both `code`
+    and `error` cause so server logs match the client-facing problem details.
+  - Released the `dohGate` concurrency slot immediately after `RespondDoH` returns (prior to `w.Write(reply)`), validated
+    `os.Stat(path).Mode().IsRegular()` in `cert.readFile` while preserving symlink atomic swaps, removed the duplicate
+    `Warn` log in `geoipHolder.Reload`, documented the `licenses` step in `docs/development.md`, recorded `v0.3.9`
+    metrics in `docs/performance.md`, clarified `docs/dot-doh.md` and `docs/backup.md`, and updated examples to `0.3.10`.
+
 ## [0.3.9] - 2026-12-19
 
 Post-F7 Audit Cycle (`D-0052`) Round 10 hardening and conformance release — verified end-to-end with idle-host
