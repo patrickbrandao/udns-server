@@ -5,6 +5,37 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-19
+
+Post-F7 Audit Cycle (`D-0052`) Round 9 hardening and conformance release — verified end-to-end with idle-host
+`make check-full` (all 39 steps and 21/21 fuzz targets passed, 7,425 fuzz corpus inputs; `make mvp` encrypted backup
+under `10,845 QPS` dropped cgroup `memory.peak` from `256.0 MiB` to `235.7 MiB`; `make views` `11,181 QPS`,
+`99.96% <= 5 ms`, cgroup `memory.peak` `43.4 MiB`, `28` secrets / `0` leaks).
+
+### Fixed
+
+- **DNSSEC multi-view wait tracking & DoT pre-parse rate/handshake protection (`internal/server/`):**
+  - Updated `Signer.leftAt` (`internal/server/waits.go`) to check `s.group.Served(...)` across the default view **and**
+    all named views of the zone on remote peers before finishing `wait_zone_ttl` (`specs/006`).
+  - Unified DoT and DoH rate limiting around `preAllow` / `refund` / `postAllow` in `Listener.answerConn` (`tcp.go`,
+    `listen.go`, `respond.go`), rejecting rate-limited DoT queries and TSIG-signed `DNS UPDATE` messages before
+    `Unpack`, HMAC verification, SQLite commits, or logging.
+  - Added a dedicated `64`-slot `dotHandshakeSem` concurrency cap for DoT TLS handshakes in `Listener.admit` without
+    evicting established connections or affecting plain TCP.
+- **Sync per-source handshake isolation & streaming backup memory reduction (`internal/sync/`, `internal/backup/`, `internal/store/`):**
+  - Replaced global-only `handshakeSem` in `sync.listen` with `handshakeGate` enforcing both `8` concurrent handshakes
+    per source network (`/32` IPv4 unmapped, `/56` IPv6) and `64` globally, unconditionally paused `p.served` in
+    `attachConn`, capped indexed `hello.Addresses` at `20`, preserved active `WarningClockSkew` across
+    `retryDeferredBatches`, and removed temporary migration files on `syncFile` failure in `copyDatabase`.
+  - Streamed `encodeChunksTo` / `decodeChunksFrom` directly through `gzip.Writer` / `gzip.NewReader` in
+    `internal/backup/format.go` (eliminating the full uncompressed `plain` copy in RAM), aligned `defaultMaxFileSize`
+    and `defaultMaxDecompressedSize` to `128 MiB`, and added post-open `IsRegular()` validation in `readBackupHeader`.
+- **Operations & documentation polish (`cmd/udns-server/`, `internal/api/`, `Dockerfile`, `docs/`, `deploy/`):**
+  - Allowed `checkSwitchExpiry` to persist expired `query_log` / `debug` switches in SQLite even when `s.responder == nil`,
+    elevated non-`ErrClosed` `RecordAccessBatch` failures in `internal/api/logs.go` to `Warn`, recorded `v0.3.7`
+    verification metrics in `docs/performance.md`, clarified `healthcheck` socket fallback and `Dockerfile` ports, and
+    updated examples to `0.3.8`.
+
 ## [0.3.7] - 2026-12-19
 
 Post-F7 Audit Cycle (`D-0052`) Round 8 hardening and conformance release — verified end-to-end with idle-host
