@@ -2026,34 +2026,267 @@ func TestDoTRateLimitPrecheckSkipsWork(t *testing.T) {
 	})
 }
 
+func dotGateCounts(g *dotHandshakeGate) (total, sources int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.total, len(g.perSource)
+}
+
 func TestDoTHandshakeConcurrencyLimit(t *testing.T) {
 	if dotMaxConcurrentHandshakes != 64 {
 		t.Fatalf("dotMaxConcurrentHandshakes = %d, want 64", dotMaxConcurrentHandshakes)
 	}
+	if dotMaxHandshakesPerSource != 8 {
+		t.Fatalf("dotMaxHandshakesPerSource = %d, want 8", dotMaxHandshakesPerSource)
+	}
 	if got := defaultTuning().dotHandshakes; got != 64 {
 		t.Fatalf("defaultTuning().dotHandshakes = %d, want 64", got)
+	}
+	if got := defaultTuning().dotHandshakesPerSource; got != 8 {
+		t.Fatalf("defaultTuning().dotHandshakesPerSource = %d, want 8", got)
 	}
 
 	cert := testSelfSignedCert(t, "hs-limit.example")
 
-	t.Run("default and zero tuning allocate semaphore of 64", func(t *testing.T) {
+	t.Run("default and zero tuning configure gate limits 64 global and 8 per source", func(t *testing.T) {
+		gDef := newDoTHandshakeGate(0, 0)
+		if gDef.maxTotal != 64 || gDef.maxPerSource != 8 {
+			t.Fatalf("newDoTHandshakeGate(0, 0) = (%d, %d), want (64, 8)", gDef.maxTotal, gDef.maxPerSource)
+		}
 		lDef := startAt(t, Options{DoTAddress: "127.0.0.1:0", TLSConfig: testDoTTLSConfig(&cert)}, defaultTuning())
-		if got := cap(lDef.dotHandshakeSem); got != 64 {
-			t.Fatalf("default cap(dotHandshakeSem) = %d, want 64", got)
+		if lDef.dotHandshakeGate.maxTotal != 64 || lDef.dotHandshakeGate.maxPerSource != 8 {
+			t.Fatalf("default gate limits = (%d, %d), want (64, 8)", lDef.dotHandshakeGate.maxTotal, lDef.dotHandshakeGate.maxPerSource)
 		}
 		tunZero := testTuning()
 		tunZero.dotHandshakes = 0
+		tunZero.dotHandshakesPerSource = 0
 		lZero := startAt(t, Options{DoTAddress: "127.0.0.1:0", TLSConfig: testDoTTLSConfig(&cert)}, tunZero)
-		if got := cap(lZero.dotHandshakeSem); got != 64 {
-			t.Fatalf("zero-tuning cap(dotHandshakeSem) = %d, want 64", got)
+		if lZero.dotHandshakeGate.maxTotal != 64 || lZero.dotHandshakeGate.maxPerSource != 8 {
+			t.Fatalf("zero-tuning gate limits = (%d, %d), want (64, 8)", lZero.dotHandshakeGate.maxTotal, lZero.dotHandshakeGate.maxPerSource)
 		}
 	})
 
-	t.Run("saturated handshake semaphore rejects new DoT immediately without blocking accept or plain TCP", func(t *testing.T) {
+	t.Run("gate enforces per-source 8 across IPv4 unmapped and IPv6 /56, global 64, idempotency, and zero leak", func(t *testing.T) {
+		g := newDoTHandshakeGate(0, 0)
+
+		// 1. Single IPv4 source (including IPv4-mapped IPv6) saturates at 8; 9th is rejected while a 2nd source succeeds.
+		src1 := netip.MustParseAddr("192.0.2.1")
+		src1Mapped := netip.MustParseAddr("::ffff:192.0.2.1")
+		src2 := netip.MustParseAddr("192.0.2.2")
+		rels := make([]func(), 0, 8)
+		for i := range 8 {
+			addr := src1
+			if i >= 4 {
+				addr = src1Mapped
+			}
+			rel, ok := g.acquire(addr)
+			if !ok || rel == nil {
+				t.Fatalf("src1 acquire #%d failed, want ok", i+1)
+			}
+			rels = append(rels, rel)
+		}
+		if rel, ok := g.acquire(src1); ok || rel != nil {
+			t.Fatal("expected 9th acquire from src1 IPv4 to be rejected")
+		}
+		if rel, ok := g.acquire(src1Mapped); ok || rel != nil {
+			t.Fatal("expected 9th acquire from src1 IPv4-mapped IPv6 to be rejected")
+		}
+		relOther, ok := g.acquire(src2)
+		if !ok || relOther == nil {
+			t.Fatal("expected distinct source src2 to succeed while src1 is saturated at 8")
+		}
+		if total, sources := dotGateCounts(g); total != 9 || sources != 2 {
+			t.Fatalf("gate counts = (total=%d, sources=%d), want (9, 2)", total, sources)
+		}
+		relOther()
+		for _, rel := range rels {
+			rel()
+		}
+		if total, sources := dotGateCounts(g); total != 0 || sources != 0 {
+			t.Fatalf("after IPv4 release: gate counts = (total=%d, sources=%d), want (0, 0)", total, sources)
+		}
+
+		// 2. Two distinct IPv6 addresses in the same /56 share the 8-slot per-source limit; a different /56 still succeeds.
+		v6a := netip.MustParseAddr("2001:db8:1:aa01::1")
+		v6b := netip.MustParseAddr("2001:db8:1:aaff::2%eth0")
+		v6cSame56 := netip.MustParseAddr("2001:db8:1:aa55::9")
+		v6Other56 := netip.MustParseAddr("2001:db8:1:ab00::1")
+		rels = rels[:0]
+		for i := range 8 {
+			addr := v6a
+			if i >= 4 {
+				addr = v6b
+			}
+			rel, ok := g.acquire(addr)
+			if !ok || rel == nil {
+				t.Fatalf("IPv6 /56 acquire #%d failed, want ok", i+1)
+			}
+			rels = append(rels, rel)
+		}
+		if total, sources := dotGateCounts(g); total != 8 || sources != 1 {
+			t.Fatalf("same IPv6 /56 counts = (total=%d, sources=%d), want (8, 1)", total, sources)
+		}
+		if rel, ok := g.acquire(v6cSame56); ok || rel != nil {
+			t.Fatal("expected 9th acquire in same IPv6 /56 to be rejected")
+		}
+		relV6Other, ok := g.acquire(v6Other56)
+		if !ok || relV6Other == nil {
+			t.Fatal("expected distinct IPv6 /56 to succeed while first /56 is saturated at 8")
+		}
+		relV6Other()
+		for _, rel := range rels {
+			rel()
+		}
+		if total, sources := dotGateCounts(g); total != 0 || sources != 0 {
+			t.Fatalf("after IPv6 release: gate counts = (total=%d, sources=%d), want (0, 0)", total, sources)
+		}
+
+		// 3. Multiple sources saturating global limit 64 (8 sources x 8) reject 65th; double-release is idempotent.
+		allRels := make([]func(), 0, 64)
+		for s := range 8 {
+			src := netip.MustParseAddr(fmt.Sprintf("198.51.100.%d", s+1))
+			for j := range 8 {
+				rel, ok := g.acquire(src)
+				if !ok || rel == nil {
+					t.Fatalf("global fill source %d slot %d failed", s+1, j+1)
+				}
+				allRels = append(allRels, rel)
+			}
+		}
+		if total, sources := dotGateCounts(g); total != 64 || sources != 8 {
+			t.Fatalf("global saturated counts = (total=%d, sources=%d), want (64, 8)", total, sources)
+		}
+		ninthSrc := netip.MustParseAddr("198.51.100.99")
+		if rel, ok := g.acquire(ninthSrc); ok || rel != nil {
+			t.Fatal("expected 65th acquire from 9th source to be rejected at global limit 64")
+		}
+		// Calling the same release twice must decrement only once (64 -> 63, not 62).
+		allRels[0]()
+		allRels[0]()
+		if total, sources := dotGateCounts(g); total != 63 || sources != 8 {
+			t.Fatalf("after idempotent double release: counts = (total=%d, sources=%d), want (63, 8)", total, sources)
+		}
+		rel64, ok := g.acquire(ninthSrc)
+		if !ok || rel64 == nil {
+			t.Fatal("expected 1 slot to be available after releasing 1 of 64")
+		}
+		if rel, ok := g.acquire(ninthSrc); ok || rel != nil {
+			t.Fatal("expected 65th acquire to be rejected again after refilling to 64")
+		}
+		rel64()
+		for _, rel := range allRels[1:] {
+			rel()
+		}
+		if total, sources := dotGateCounts(g); total != 0 || sources != 0 {
+			t.Fatalf("after releasing all 64 slots: counts = (total=%d, sources=%d), want (0, 0)", total, sources)
+		}
+
+		// 4. Concurrent acquire/release stress under -race.
+		var wg sync.WaitGroup
+		for worker := range 16 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				addr := netip.MustParseAddr(fmt.Sprintf("203.0.113.%d", (id%4)+1))
+				for range 50 {
+					if rel, ok := g.acquire(addr); ok {
+						rel()
+						rel()
+					}
+				}
+			}(worker)
+		}
+		wg.Wait()
+		if total, sources := dotGateCounts(g); total != 0 || sources != 0 {
+			t.Fatalf("after concurrent stress: counts = (total=%d, sources=%d), want (0, 0)", total, sources)
+		}
+	})
+
+	t.Run("single source saturating 8 handshakes is rejected at 9th without starving a second source", func(t *testing.T) {
 		tun := testTuning()
-		tun.conns = 10
-		tun.perSource = 10
-		tun.dotHandshakes = 2
+		tun.handshake = 30 * time.Second
+		l := startAt(t, Options{
+			DoTAddress: ":0",
+			TLSConfig:  testDoTTLSConfig(&cert),
+		}, tun)
+		if l.dotHandshakeGate.maxTotal != 64 || l.dotHandshakeGate.maxPerSource != 8 {
+			t.Fatalf("gate limits = (%d, %d), want (64, 8)", l.dotHandshakeGate.maxTotal, l.dotHandshakeGate.maxPerSource)
+		}
+
+		var v4Addr, v6Addr netip.AddrPort
+		for _, a := range l.DoTAddrs() {
+			if a.Addr().Is4() {
+				v4Addr = netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), a.Port())
+			} else {
+				v6Addr = netip.AddrPortFrom(netip.MustParseAddr("::1"), a.Port())
+			}
+		}
+		if !v4Addr.IsValid() || !v6Addr.IsValid() {
+			t.Fatalf("expected both IPv4 and IPv6 DoT addrs on :0, got %v", l.DoTAddrs())
+		}
+
+		// Saturate all 8 per-source handshake slots from 127.0.0.1 with stalled raw TCP connections.
+		var d net.Dialer
+		stalled := make([]net.Conn, 8)
+		for i := range stalled {
+			conn, err := d.DialContext(t.Context(), "tcp", v4Addr.String())
+			must(t, err)
+			stalled[i] = conn
+			t.Cleanup(func() { _ = conn.Close() })
+		}
+		eventually(t, "source 1 saturated at 8/8 per-source handshake slots", func() bool {
+			total, sources := dotGateCounts(l.dotHandshakeGate)
+			return total == 8 && sources == 1
+		})
+
+		// 9th DoT connection from the same source (127.0.0.1) must be rejected immediately.
+		rejectDialer := &tls.Dialer{
+			NetDialer: &net.Dialer{Timeout: patience},
+			Config:    &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"dot"}, MinVersion: tls.VersionTLS12}, //nolint:gosec // G402: self-signed test cert
+		}
+		rejectCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		if rejected, err := rejectDialer.DialContext(rejectCtx, "tcp", v4Addr.String()); err == nil {
+			_ = rejected.Close()
+			t.Fatal("expected 9th DoT connection from saturated source to be rejected")
+		} else if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected immediate rejection at 9th per-source handshake, timed out instead: %v", err)
+		}
+
+		// A distinct second source (::1) must still complete TLS handshake and answer DoT queries without starvation.
+		q := ask("www.example", dns.TypeA).pack(t)
+		otherConn := dialDoT(t, v6Addr, nil)
+		if got := show(t, dotAsk(t, otherConn, withID(q, 1))); !strings.HasPrefix(got, "NOERROR AA") {
+			t.Fatalf("second source DoT query while first source saturated: %s", got)
+		}
+		eventually(t, "second source released its handshake slot", func() bool {
+			total, sources := dotGateCounts(l.dotHandshakeGate)
+			return total == 8 && sources == 1
+		})
+
+		// Closing one stalled connection frees a slot for 127.0.0.1 so a DoT handshake immediately succeeds.
+		must(t, stalled[0].Close())
+		eventually(t, "one per-source slot freed (7/8)", func() bool {
+			total, sources := dotGateCounts(l.dotHandshakeGate)
+			return total == 7 && sources == 1
+		})
+		recovered := dialDoT(t, v4Addr, nil)
+		if got := show(t, dotAsk(t, recovered, withID(q, 2))); !strings.HasPrefix(got, "NOERROR AA") {
+			t.Fatalf("recovered source-1 DoT query: %s", got)
+		}
+
+		// Closing the remaining 7 stalled connections returns gate usage and perSource map to 0 (no leak).
+		for _, c := range stalled[1:] {
+			must(t, c.Close())
+		}
+		eventually(t, "all per-source handshake slots freed without map leak", func() bool {
+			total, sources := dotGateCounts(l.dotHandshakeGate)
+			return total == 0 && sources == 0
+		})
+	})
+
+	t.Run("multiple sources saturating global 64 limit reject 65th without affecting established DoT or plain TCP", func(t *testing.T) {
+		tun := testTuning()
 		tun.handshake = 30 * time.Second
 		l := startAt(t, Options{
 			Address:    "127.0.0.1:0",
@@ -2063,25 +2296,39 @@ func TestDoTHandshakeConcurrencyLimit(t *testing.T) {
 		dotAddr := l.DoTAddrs()[0]
 		q := ask("www.example", dns.TypeA).pack(t)
 
-		// Established DoT connection completes handshake and releases its semaphore slot.
+		// Established DoT connection completes handshake and releases its gate slot.
 		established := dialDoT(t, dotAddr, nil)
 		if got := show(t, dotAsk(t, established, withID(q, 1))); !strings.HasPrefix(got, "NOERROR AA") {
 			t.Fatalf("established DoT query: %s", got)
 		}
-		eventually(t, "handshake slot released after TLS handshake", func() bool { return len(l.dotHandshakeSem) == 0 })
+		eventually(t, "handshake slot released after TLS handshake", func() bool {
+			total, sources := dotGateCounts(l.dotHandshakeGate)
+			return total == 0 && sources == 0
+		})
 
-		// Saturate both handshake slots with stalled raw TCP connections that never send ClientHello.
-		var d net.Dialer
-		stalled := make([]net.Conn, 2)
-		for i := range stalled {
-			conn, err := d.DialContext(t.Context(), "tcp", dotAddr.String())
-			must(t, err)
-			stalled[i] = conn
-			t.Cleanup(func() { _ = conn.Close() })
+		// Saturate all 64 global handshake slots across 8 distinct source networks (8 slots each),
+		// leaving 127.0.0.1 with 0/8 per-source slots used so only the global 64 limit applies.
+		releases := make([]func(), 0, 64)
+		for s := range 8 {
+			src := netip.MustParseAddr(fmt.Sprintf("198.51.100.%d", s+1))
+			for j := range 8 {
+				rel, ok := l.dotHandshakeGate.acquire(src)
+				if !ok || rel == nil {
+					t.Fatalf("failed to reserve global slot source %d #%d", s+1, j+1)
+				}
+				releases = append(releases, rel)
+			}
 		}
-		eventually(t, "dotHandshakeSem saturated (2/2)", func() bool { return len(l.dotHandshakeSem) == 2 })
+		t.Cleanup(func() {
+			for _, rel := range releases {
+				rel()
+			}
+		})
+		if total, sources := dotGateCounts(l.dotHandshakeGate); total != 64 || sources != 8 {
+			t.Fatalf("saturated global gate = (total=%d, sources=%d), want (64, 8)", total, sources)
+		}
 
-		// A 3rd DoT connection must be rejected immediately (well before handshake timeout).
+		// A 65th DoT connection from 127.0.0.1 must be rejected immediately by the global 64 cap.
 		rejectDialer := &tls.Dialer{
 			NetDialer: &net.Dialer{Timeout: patience},
 			Config:    &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"dot"}, MinVersion: tls.VersionTLS12}, //nolint:gosec // G402: self-signed test cert
@@ -2090,37 +2337,44 @@ func TestDoTHandshakeConcurrencyLimit(t *testing.T) {
 		defer cancel()
 		if rejected, err := rejectDialer.DialContext(rejectCtx, "tcp", dotAddr.String()); err == nil {
 			_ = rejected.Close()
-			t.Fatal("expected DoT connection above dotHandshakeSem capacity to be rejected")
+			t.Fatal("expected 65th DoT connection above global 64 limit to be rejected")
 		} else if errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("expected immediate rejection when dotHandshakeSem is full, timed out instead: %v", err)
+			t.Fatalf("expected immediate rejection when global 64 limit is full, timed out instead: %v", err)
 		}
 
 		// Existing established DoT connection and plain TCP listener must remain completely unaffected.
 		if got := show(t, dotAsk(t, established, withID(q, 2))); !strings.HasPrefix(got, "NOERROR AA") {
-			t.Fatalf("established DoT query during handshake saturation: %s", got)
+			t.Fatalf("established DoT query during global handshake saturation: %s", got)
 		}
 		if got := show(t, dial(t, l, "tcp").ask(withID(q, 3))); !strings.HasPrefix(got, "NOERROR AA") {
-			t.Fatalf("plain TCP query during DoT handshake saturation: %s", got)
+			t.Fatalf("plain TCP query during global DoT handshake saturation: %s", got)
 		}
 
-		// Closing one stalled connection frees a slot so a new DoT connection immediately succeeds.
-		must(t, stalled[0].Close())
-		eventually(t, "one handshake slot freed", func() bool { return len(l.dotHandshakeSem) == 1 })
+		// Releasing 1 slot (twice, verifying idempotency) opens 1 global slot so a new DoT connection succeeds.
+		releases[0]()
+		releases[0]()
+		if total, sources := dotGateCounts(l.dotHandshakeGate); total != 63 || sources != 8 {
+			t.Fatalf("after releasing 1 slot: (total=%d, sources=%d), want (63, 8)", total, sources)
+		}
 		recovered := dialDoT(t, dotAddr, nil)
 		if got := show(t, dotAsk(t, recovered, withID(q, 4))); !strings.HasPrefix(got, "NOERROR AA") {
-			t.Fatalf("recovered DoT query: %s", got)
+			t.Fatalf("recovered DoT query after freeing 1 global slot: %s", got)
 		}
 
-		// Closing the remaining stalled connection returns semaphore usage to 0.
-		must(t, stalled[1].Close())
-		eventually(t, "all handshake slots freed", func() bool { return len(l.dotHandshakeSem) == 0 })
+		// Releasing all remaining slots drains both total and perSource map to 0.
+		for _, rel := range releases[1:] {
+			rel()
+		}
+		eventually(t, "all global handshake slots freed without map leak", func() bool {
+			total, sources := dotGateCounts(l.dotHandshakeGate)
+			return total == 0 && sources == 0
+		})
 	})
 
-	t.Run("per-source refusal does not leak handshake semaphore slot", func(t *testing.T) {
+	t.Run("connTable per-source refusal does not leak handshake gate slot", func(t *testing.T) {
 		tun := testTuning()
 		tun.conns = 4
 		tun.perSource = 1
-		tun.dotHandshakes = 1
 		l := startAt(t, Options{
 			DoTAddress: "127.0.0.1:0",
 			TLSConfig:  testDoTTLSConfig(&cert),
@@ -2129,9 +2383,12 @@ func TestDoTHandshakeConcurrencyLimit(t *testing.T) {
 
 		c1 := dialDoT(t, dotAddr, nil)
 		_ = dotAsk(t, c1, ask("www.example", dns.TypeA).pack(t))
-		eventually(t, "c1 released handshake slot", func() bool { return len(l.dotHandshakeSem) == 0 })
+		eventually(t, "c1 released handshake slot", func() bool {
+			total, sources := dotGateCounts(l.dotHandshakeGate)
+			return total == 0 && sources == 0
+		})
 
-		// 2nd connection is refused by perSource=1 and must release the acquired semaphore slot.
+		// 2nd connection passes dotHandshakeGate but is refused by connTable perSource=1 and must release its gate slot.
 		d2 := &tls.Dialer{
 			NetDialer: &net.Dialer{Timeout: patience},
 			Config:    &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}, //nolint:gosec // G402: self-signed test cert
@@ -2141,8 +2398,8 @@ func TestDoTHandshakeConcurrencyLimit(t *testing.T) {
 			t.Fatal("expected 2nd DoT connection to be refused by perSource=1")
 		}
 		eventually(t, "ConnectionsRefused == 1", func() bool { return l.Stats().ConnectionsRefused == 1 })
-		if got := len(l.dotHandshakeSem); got != 0 {
-			t.Fatalf("dotHandshakeSem leaked after per-source refusal: len=%d, want 0", got)
+		if total, sources := dotGateCounts(l.dotHandshakeGate); total != 0 || sources != 0 {
+			t.Fatalf("dotHandshakeGate leaked after per-source refusal: total=%d sources=%d, want 0/0", total, sources)
 		}
 	})
 }

@@ -34,9 +34,12 @@ const (
 	updateWorkers = 4
 	// updateQueue bounds the number of DNS UPDATE messages waiting for an update worker.
 	updateQueue = 64
-	// dotMaxConcurrentHandshakes caps concurrent DoT TLS handshakes so distributed clients
-	// cannot saturate CPU with up to conns (1000) simultaneous handshakes.
+	// dotMaxConcurrentHandshakes caps concurrent DoT TLS handshakes globally so distributed
+	// clients cannot saturate CPU with up to conns (1000) simultaneous handshakes.
 	dotMaxConcurrentHandshakes = 64
+	// dotMaxHandshakesPerSource caps concurrent DoT TLS handshakes from a single source
+	// network (/32 IPv4, /56 IPv6) so one or two sources cannot starve global DoT slots.
+	dotMaxHandshakesPerSource = 8
 )
 
 // Handler answers a message as Responder.Respond does: the answer is written in buf, whose length
@@ -73,23 +76,24 @@ type Options struct {
 // tuning has the limits that specs/005 fixes and the clock, which the tests change. A Listener asks for
 // the time, and waits, only through now and sleep.
 type tuning struct {
-	conns         int           // TCP and DoT connections, of everyone
-	perSource     int           // TCP and DoT connections of one source
-	pipeline      int           // queries of one connection whose answers were not sent yet
-	held          int           // bytes of the buffers of all connections
-	idle          time.Duration // to receive a whole message, and to send an answer
-	handshake     time.Duration // to complete a TLS handshake on DoT; zero uses idle
-	dotHandshakes int           // concurrent DoT TLS handshakes; zero uses dotMaxConcurrentHandshakes
-	updateWorkers int           // goroutines dedicated to DNS UPDATE
-	updateQueue   int           // queued DNS UPDATE messages
-	now           func() time.Time
-	sleep         func(d time.Duration, stop <-chan struct{}) bool // as the function sleep
+	conns                  int           // TCP and DoT connections, of everyone
+	perSource              int           // TCP and DoT connections of one source
+	pipeline               int           // queries of one connection whose answers were not sent yet
+	held                   int           // bytes of the buffers of all connections
+	idle                   time.Duration // to receive a whole message, and to send an answer
+	handshake              time.Duration // to complete a TLS handshake on DoT; zero uses idle
+	dotHandshakes          int           // concurrent DoT TLS handshakes globally; zero uses dotMaxConcurrentHandshakes
+	dotHandshakesPerSource int           // concurrent DoT TLS handshakes per source; zero uses dotMaxHandshakesPerSource
+	updateWorkers          int           // goroutines dedicated to DNS UPDATE
+	updateQueue            int           // queued DNS UPDATE messages
+	now                    func() time.Time
+	sleep                  func(d time.Duration, stop <-chan struct{}) bool // as the function sleep
 }
 
 func defaultTuning() tuning {
 	return tuning{
 		conns: 1000, perSource: 50, pipeline: 16, held: 8 << 20, idle: 10 * time.Second,
-		dotHandshakes: dotMaxConcurrentHandshakes,
+		dotHandshakes: dotMaxConcurrentHandshakes, dotHandshakesPerSource: dotMaxHandshakesPerSource,
 		updateWorkers: updateWorkers, updateQueue: updateQueue, now: time.Now, sleep: sleep,
 	}
 }
@@ -110,18 +114,18 @@ type updateJob struct {
 // Nothing that comes from the network stops it, nor takes more than a fixed amount of memory,
 // goroutines, connections or lines in the log.
 type Listener struct {
-	handler         Handler
-	log             Logger
-	tuning          tuning
-	limiter         *limiter
-	dotLimiter      *limiter
-	dotHandshakeSem chan struct{}
-	conns           *connTable
-	jobs            chan job
-	updates         chan updateJob
-	dropTally       *tally   // for TCP updates rejected immediately when the update queue is full
-	dotDropTally    *tally   // for DoT updates rejected immediately when the update queue is full
-	tallies         []*tally // one for each goroutine that answers; they do not change after the start
+	handler          Handler
+	log              Logger
+	tuning           tuning
+	limiter          *limiter
+	dotLimiter       *limiter
+	dotHandshakeGate *dotHandshakeGate
+	conns            *connTable
+	jobs             chan job
+	updates          chan updateJob
+	dropTally        *tally   // for TCP updates rejected immediately when the update queue is full
+	dotDropTally     *tally   // for DoT updates rejected immediately when the update queue is full
+	tallies          []*tally // one for each goroutine that answers; they do not change after the start
 
 	udp       []*net.UDPConn
 	tcp       []*net.TCPListener
@@ -185,23 +189,26 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 	if t.dotHandshakes <= 0 {
 		t.dotHandshakes = dotMaxConcurrentHandshakes
 	}
+	if t.dotHandshakesPerSource <= 0 {
+		t.dotHandshakesPerSource = dotMaxHandshakesPerSource
+	}
 	var dotLim *limiter
-	var dotHandshakeSem chan struct{}
+	var dotGate *dotHandshakeGate
 	if o.DoTAddress != "" {
 		dotLim = newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now)
-		dotHandshakeSem = make(chan struct{}, t.dotHandshakes)
+		dotGate = newDoTHandshakeGate(t.dotHandshakes, t.dotHandshakesPerSource)
 	}
 	l := &Listener{
 		handler: o.Handler, log: o.Logger, tuning: t,
-		limiter:         newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now),
-		dotLimiter:      dotLim,
-		dotHandshakeSem: dotHandshakeSem,
-		conns:           newConnTable(t),
-		jobs:            make(chan job),
-		updates:         make(chan updateJob, t.updateQueue),
-		tlsConfig:       tlsCfg,
-		closing:         make(chan struct{}),
-		done:            make(chan struct{}),
+		limiter:          newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now),
+		dotLimiter:       dotLim,
+		dotHandshakeGate: dotGate,
+		conns:            newConnTable(t),
+		jobs:             make(chan job),
+		updates:          make(chan updateJob, t.updateQueue),
+		tlsConfig:        tlsCfg,
+		closing:          make(chan struct{}),
+		done:             make(chan struct{}),
 	}
 	if o.Address != "" {
 		if err := l.open(ctx, o.Address); err != nil {

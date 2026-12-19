@@ -61,9 +61,10 @@ type conn struct {
 	head   [lengthLen + headerLen]byte
 	// slots has an item for each query until its answer is sent. When it is full, the reading
 	// stops, and TCP makes the client wait.
-	slots       chan struct{}
-	handshaking atomic.Bool // true while TLS handshake is running
-	stopping    atomic.Bool // no more messages are read
+	slots            chan struct{}
+	handshakeRelease func()      // releases the dotHandshakeGate slot once handshake finishes or admit aborts
+	handshaking      atomic.Bool // true while TLS handshake is running
+	stopping         atomic.Bool // no more messages are read
 
 	mu      sync.Mutex
 	answers []job // to send
@@ -131,30 +132,30 @@ func (l *Listener) accept(ln acceptor, tlsCfg *tls.Config) {
 }
 
 // admit starts to read a connection, or closes it at once when its source has too many
-// or when the DoT TLS handshake limit is saturated.
+// or when the DoT TLS handshake gate is saturated globally or for its source network.
 func (l *Listener) admit(tcp *net.TCPConn, tlsCfg *tls.Config) {
 	c := &conn{l: l, tcp: tcp, stream: tcp, slots: make(chan struct{}, l.tuning.pipeline)}
-	if tlsCfg != nil {
-		if l.dotHandshakeSem != nil {
-			select {
-			case l.dotHandshakeSem <- struct{}{}:
-			default:
-				c.abort()
-				return
-			}
-		}
-		c.tls = tls.Server(tcp, tlsCfg)
-		c.stream = c.tls
-	}
 	if a, ok := tcp.RemoteAddr().(*net.TCPAddr); ok {
 		ap := a.AddrPort()
 		c.source = plainAddr(ap.Addr())
 		c.port = ap.Port()
 	}
+	if tlsCfg != nil {
+		if l.dotHandshakeGate != nil {
+			release, ok := l.dotHandshakeGate.acquire(c.source)
+			if !ok {
+				c.abort()
+				return
+			}
+			c.handshakeRelease = release
+		}
+		c.tls = tls.Server(tcp, tlsCfg)
+		c.stream = c.tls
+	}
 	added, evicted := l.conns.add(c)
 	if !added {
-		if c.tls != nil && l.dotHandshakeSem != nil {
-			<-l.dotHandshakeSem
+		if c.handshakeRelease != nil {
+			c.handshakeRelease()
 		}
 		c.abort()
 		return
@@ -174,8 +175,8 @@ func (l *Listener) admit(tcp *net.TCPConn, tlsCfg *tls.Config) {
 // (calling for an immediate abort) and false for a TLS protocol rejection (allowing any TLS alert
 // already written to flush cleanly).
 func (c *conn) handshake() (ok, abrupt bool) {
-	if c.l.dotHandshakeSem != nil {
-		defer func() { <-c.l.dotHandshakeSem }()
+	if c.handshakeRelease != nil {
+		defer c.handshakeRelease()
 	}
 	c.handshaking.Store(true)
 	defer c.handshaking.Store(false)
@@ -438,6 +439,59 @@ func newConnTable(t tuning) *connTable {
 // connSource returns what counts as one source of connections. Many clients may share an IPv4 /24,
 // and each address has its own limit. One client has a whole network of IPv6 addresses.
 func connSource(a netip.Addr) netip.Prefix { return sourceNetwork(a, 32) }
+
+// dotHandshakeGate bounds concurrent DoT TLS handshakes both globally (maxTotal, default
+// dotMaxConcurrentHandshakes) and per source network (maxPerSource, default
+// dotMaxHandshakesPerSource, grouped with connSource: /32 IPv4, /56 IPv6).
+type dotHandshakeGate struct {
+	mu           sync.Mutex
+	maxTotal     int
+	maxPerSource int
+	total        int
+	perSource    map[netip.Prefix]int
+}
+
+func newDoTHandshakeGate(maxTotal, maxPerSource int) *dotHandshakeGate {
+	if maxTotal <= 0 {
+		maxTotal = dotMaxConcurrentHandshakes
+	}
+	if maxPerSource <= 0 {
+		maxPerSource = dotMaxHandshakesPerSource
+	}
+	return &dotHandshakeGate{
+		maxTotal:     maxTotal,
+		maxPerSource: maxPerSource,
+		perSource:    make(map[netip.Prefix]int),
+	}
+}
+
+// acquire reserves a DoT handshake slot for source, returning an idempotent release function
+// and true on success, or (nil, false) when either the global or per-source limit is reached.
+func (g *dotHandshakeGate) acquire(source netip.Addr) (release func(), ok bool) {
+	key := connSource(plainAddr(source))
+	g.mu.Lock()
+	if g.total >= g.maxTotal || g.perSource[key] >= g.maxPerSource {
+		g.mu.Unlock()
+		return nil, false
+	}
+	g.total++
+	g.perSource[key]++
+	g.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			g.mu.Lock()
+			g.total--
+			if n := g.perSource[key] - 1; n <= 0 {
+				delete(g.perSource, key)
+			} else {
+				g.perSource[key] = n
+			}
+			g.mu.Unlock()
+		})
+	}, true
+}
 
 // add puts a connection in the table, closing another one if there is no room.
 func (t *connTable) add(c *conn) (added, evicted bool) {
