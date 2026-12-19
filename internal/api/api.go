@@ -65,7 +65,7 @@ type Store interface {
 // QueryLogReader reads logged DNS queries from newest to oldest for GET /query-log/entries.
 // *ulog.Logger implements this interface directly.
 type QueryLogReader interface {
-	ReadQueries(filter ulog.QueryFilter) (ulog.QueryPage, error)
+	ReadQueriesContext(ctx context.Context, filter ulog.QueryFilter) (ulog.QueryPage, error)
 }
 
 // GeoIPProvider reports the status of the local GeoIP MMDB database for GET /status.

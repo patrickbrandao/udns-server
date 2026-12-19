@@ -117,7 +117,8 @@ func writeDoHError(w http.ResponseWriter, status int, detail string) {
 	hdr.Set("Cache-Control", "no-store")
 	switch status {
 	case http.StatusForbidden, http.StatusMethodNotAllowed, http.StatusNotAcceptable,
-		http.StatusRequestEntityTooLarge, http.StatusUnsupportedMediaType:
+		http.StatusRequestEntityTooLarge, http.StatusUnsupportedMediaType,
+		http.StatusServiceUnavailable:
 		hdr.Set("Connection", "close")
 		_ = http.NewResponseController(w).SetReadDeadline(time.Now())
 	}

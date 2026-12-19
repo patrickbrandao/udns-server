@@ -407,7 +407,7 @@ func (a *API) listQueries(r *request) (reply, error) {
 	if reader == nil {
 		return reply{}, ulog.ErrQueryLogUnavailable
 	}
-	res, err := reader.ReadQueries(ulog.QueryFilter{
+	res, err := reader.ReadQueriesContext(r, ulog.QueryFilter{
 		Zone:   zoneFilter,
 		Cursor: innerCursor,
 		Limit:  limit,

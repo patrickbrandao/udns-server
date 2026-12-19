@@ -540,6 +540,12 @@ func (a *API) createBatch(r *request) (reply, error) {
 	for i, change := range f.objects("changes", maxBatch) {
 		item, notes := r.readChange(change, view)
 		id := store.SetID{Name: item.Key.Name, Type: item.Key.Type}
+		if r.identity.ACMEOnly && id.Type != 0 {
+			// What an ACME token may not change is refused as such, whatever is wrong in the rest.
+			if err := r.allow(auth.EditRecords, id); err != nil {
+				return reply{}, err
+			}
+		}
 		// place says where a finding is. The name and the type only go when they are right.
 		place := func(found finding) finding {
 			found.Index = &i

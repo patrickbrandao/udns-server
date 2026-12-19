@@ -22,8 +22,12 @@ import (
 const (
 	// tsigLookupTimeout bounds how long TSIG cache refreshes wait when reading keys from the store.
 	tsigLookupTimeout = 2 * time.Second
-	// tsigRetryInterval is the delay before retrying a failed background TSIG cache refresh.
+	// tsigRetryInterval is the initial delay before retrying a failed background TSIG cache refresh.
 	tsigRetryInterval = 250 * time.Millisecond
+	// tsigRetryMaxInterval caps the exponential backoff delay between consecutive refresh failures.
+	tsigRetryMaxInterval = 30 * time.Second
+	// tsigWarnRepeatInterval suppresses identical repeated refresh failure warnings within this window.
+	tsigWarnRepeatInterval = 5 * time.Minute
 )
 
 // unwrapStore extracts the underlying *store.Store from db, walking any test wrappers.
@@ -221,9 +225,12 @@ type tsigKeyLookup struct {
 	now    func() time.Time
 	logger *ulog.Logger
 
-	snap          atomic.Pointer[tsigSnapshot]
-	refreshMu     sync.Mutex
-	retryInterval time.Duration // optional test override for background refresh retry delay
+	snap             atomic.Pointer[tsigSnapshot]
+	refreshMu        sync.Mutex
+	retryInterval    time.Duration       // optional test override for initial background refresh retry delay
+	retryMaxInterval time.Duration       // optional test override for max background refresh retry delay
+	warnRepeat       time.Duration       // optional test override for repeated-warning summary window
+	onRetry          func(time.Duration) // optional test hook called whenever a retry is scheduled
 
 	sub      *store.Subscription
 	cancel   context.CancelFunc
@@ -298,10 +305,30 @@ func (l *tsigKeyLookup) watch(watchCtx context.Context) {
 	defer close(l.doneCh)
 	defer l.sub.Close()
 
-	retryDelay := l.retryInterval
-	if retryDelay <= 0 {
-		retryDelay = tsigRetryInterval
+	baseDelay := l.retryInterval
+	if baseDelay <= 0 {
+		baseDelay = tsigRetryInterval
 	}
+	maxDelay := l.retryMaxInterval
+	if maxDelay <= 0 {
+		maxDelay = tsigRetryMaxInterval
+	}
+	if maxDelay < baseDelay {
+		maxDelay = baseDelay
+	}
+	warnRepeat := l.warnRepeat
+	if warnRepeat <= 0 {
+		warnRepeat = tsigWarnRepeatInterval
+	}
+
+	currentDelay := baseDelay
+	var (
+		failing    bool
+		suppressed int
+		lastErrMsg string
+		lastWarnAt time.Time
+	)
+
 	var retryTimer *time.Timer
 	var retryCh <-chan time.Time
 	stopRetry := func() {
@@ -313,12 +340,15 @@ func (l *tsigKeyLookup) watch(watchCtx context.Context) {
 	}
 	defer stopRetry()
 
-	scheduleRetry := func() {
+	scheduleRetry := func(delay time.Duration) {
+		if l.onRetry != nil {
+			l.onRetry(delay)
+		}
 		if retryTimer == nil {
-			retryTimer = time.NewTimer(retryDelay)
+			retryTimer = time.NewTimer(delay)
 			retryCh = retryTimer.C
 		} else {
-			retryTimer.Reset(retryDelay)
+			retryTimer.Reset(delay)
 		}
 	}
 
@@ -328,16 +358,51 @@ func (l *tsigKeyLookup) watch(watchCtx context.Context) {
 		cancel()
 		if err == nil {
 			stopRetry()
+			currentDelay = baseDelay
+			if failing {
+				if l.logger != nil {
+					if suppressed > 0 {
+						l.logger.Info("TSIG key cache refresh recovered", ulog.Int("suppressed_failures", suppressed))
+					} else {
+						l.logger.Info("TSIG key cache refresh recovered")
+					}
+				}
+				failing = false
+				suppressed = 0
+				lastErrMsg = ""
+				lastWarnAt = time.Time{}
+			}
 			return
 		}
 		if errors.Is(err, store.ErrClosed) || watchCtx.Err() != nil {
 			stopRetry()
 			return
 		}
+		delay := currentDelay
 		if !errors.Is(err, context.Canceled) && l.logger != nil {
-			l.logger.Warn("failed to refresh TSIG key cache", ulog.Err(err))
+			errMsg := err.Error()
+			now := l.nowFn()
+			shouldWarn := !failing || errMsg != lastErrMsg || now.Sub(lastWarnAt) >= warnRepeat || now.Before(lastWarnAt)
+			if shouldWarn {
+				fields := []ulog.Field{ulog.Err(err), ulog.Duration("retry_in_ms", delay)}
+				if suppressed > 0 {
+					fields = append(fields, ulog.Int("suppressed_failures", suppressed))
+				}
+				l.logger.Warn("failed to refresh TSIG key cache", fields...)
+				lastErrMsg = errMsg
+				lastWarnAt = now
+				suppressed = 0
+			} else {
+				suppressed++
+			}
 		}
-		scheduleRetry()
+		failing = true
+		scheduleRetry(delay)
+		if currentDelay >= maxDelay/2 {
+			currentDelay = maxDelay
+		} else {
+			currentDelay *= 2
+		}
 	}
 
 	for {
@@ -353,6 +418,8 @@ func (l *tsigKeyLookup) watch(watchCtx context.Context) {
 			if !tsigChangeRelevant(ch) {
 				continue
 			}
+			stopRetry()
+			currentDelay = baseDelay
 			runRefresh()
 		}
 	}

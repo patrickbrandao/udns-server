@@ -300,8 +300,8 @@ func (s *failingStore) RecordAudit(ctx context.Context, entry store.AuditEntry) 
 
 type queryLogDirReader string
 
-func (d queryLogDirReader) ReadQueries(filter ulog.QueryFilter) (ulog.QueryPage, error) {
-	return ulog.ReadQueryLog(string(d), filter)
+func (d queryLogDirReader) ReadQueriesContext(ctx context.Context, filter ulog.QueryFilter) (ulog.QueryPage, error) {
+	return ulog.ReadQueryLogContext(ctx, string(d), filter)
 }
 
 // tester is an API with a database of its own.

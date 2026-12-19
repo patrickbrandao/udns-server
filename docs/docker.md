@@ -172,8 +172,8 @@ The binary inside the image is the exact release binary, with the SHA-256 listed
 image without running it and compare:
 
 ```sh
-docker create --name udns-check --platform linux/amd64 ghcr.io/patrickbrandao/udns-server:0.3.4
-docker cp udns-check:/usr/local/bin/udns-server udns-server_0.3.4_linux_amd64
+docker create --name udns-check --platform linux/amd64 ghcr.io/patrickbrandao/udns-server:0.3.5
+docker cp udns-check:/usr/local/bin/udns-server udns-server_0.3.5_linux_amd64
 docker rm udns-check
 grep linux_amd64 SHA256SUMS | sha256sum -c -
 ```
@@ -184,7 +184,7 @@ On macOS, which may not have `sha256sum`, the last line is:
 grep linux_amd64 SHA256SUMS | shasum -a 256 -c -
 ```
 
-The last command prints `udns-server_0.3.4_linux_amd64: OK`. Do the same with `arm64` in the four lines for the other
+The last command prints `udns-server_0.3.5_linux_amd64: OK`. Do the same with `arm64` in the four lines for the other
 platform; the machine does not have to be of that platform.
 
 ## Building
@@ -293,10 +293,10 @@ the image labels. Without them, the version is `dev` and the commit and date are
 
 ```sh
 docker buildx build --platform linux/amd64,linux/arm64 \
-  --build-arg VERSION=0.3.4 \
+  --build-arg VERSION=0.3.5 \
   --build-arg COMMIT="$(git rev-parse HEAD)" \
   --build-arg DATE="$(TZ=UTC0 git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)" \
-  -t ghcr.io/patrickbrandao/udns-server:0.3.4 .
+  -t ghcr.io/patrickbrandao/udns-server:0.3.5 .
 ```
 
 From a clone without changes, at the commit of a version and with its `VERSION`, `COMMIT` and `DATE`, this gives the

@@ -416,11 +416,28 @@ func TestACMEToken(t *testing.T) {
 		acme(put, path, old, value).want(403, "credential_not_accepted")
 		acme(put, path, "", object{"records": 1}).want(403, "credential_not_accepted")
 	}
-	// One set out of its reach refuses the whole batch, before anything is compared.
+	// One set out of its reach refuses the whole batch, before anything is compared or validated (403, not 422).
 	for _, query := range []string{"", "?dry_run=true"} {
 		acme(post, "/batches"+query, "", object{"changes": []any{object{"op": "put", "name": "_acme-challenge.x.a", "type": "TXT", "records": []string{"x"}, "version": nil},
 			object{"op": "delete", "name": "www", "type": "A", "version": old}}}).want(403, "credential_not_accepted")
+		// Out-of-scope target with invalid records/ttl/version must return 403 credential_not_accepted, never 422.
+		acme(post, "/batches"+query, "", object{"changes": []any{
+			object{"op": "put", "name": "www", "type": "A", "ttl": -1, "records": 1},
+		}}).want(403, "credential_not_accepted")
+		// Out-of-scope _acme-challenge subdomain with invalid records/version also returns 403.
+		acme(post, "/batches"+query, "", object{"changes": []any{
+			object{"op": "put", "name": "_acme-challenge.b", "type": "TXT", "records": []string{}},
+		}}).want(403, "credential_not_accepted")
+		// Mixed batch where an in-scope item has invalid payload and another item is out-of-scope returns 403.
+		acme(post, "/batches"+query, "", object{"changes": []any{
+			object{"op": "put", "name": "_acme-challenge.x.a", "type": "TXT", "records": []string{}, "version": nil},
+			object{"op": "delete", "name": "www", "type": "A", "version": nil},
+		}}).want(403, "credential_not_accepted")
 	}
+	// In-scope target with invalid payload still returns 422 invalid_request.
+	acme(post, "/batches", "", object{"changes": []any{
+		object{"op": "put", "name": "_acme-challenge.x.a", "type": "TXT", "records": []string{}, "version": nil},
+	}}).want(422, "invalid_request")
 	acme(get, "/rrsets/_acme-challenge.x.a/TXT", "", nil).want(404, "not_found")
 	acme(del, "/rrsets/_acme-challenge.a/TXT", version(made), nil).want(204, "")
 

@@ -206,8 +206,9 @@ func (s *server) dotTLSConfig() *tls.Config {
 	}
 }
 
-// siteHandler routes /mcp to the MCP server, /api to the HTTP API, and all other paths to the
-// web interface (specs/012, D-0053).
+// siteHandler routes /mcp (and unnormalized or sub-path /mcp* variants so they never leak the
+// web interface HTML; mcpHandler itself enforces exact /mcp and returns 404 JSON otherwise),
+// /api to the HTTP API, and all other paths to the web interface (specs/012, D-0053).
 func siteHandler(apiHandler, mcpHandler, pageHandler http.Handler) http.Handler {
 	base := api.Site(apiHandler, pageHandler)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

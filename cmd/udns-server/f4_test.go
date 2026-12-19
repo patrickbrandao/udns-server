@@ -146,7 +146,8 @@ func TestServeMCP(t *testing.T) {
 	waitRecord(t, e.stdout.String, "configuration reloaded")
 
 	// 4. After SIGHUP reload, trusted proxy works on /mcp and raw non-normalized paths (/./mcp, /x/../mcp, /mcp/)
-	// route to MCP rather than falling through to the web UI (kills path.Clean removal in siteHandler).
+	// route to MCP (returning 404 not_found JSON) rather than falling through to the web UI HTML
+	// (kills path.Clean removal in siteHandler and enforces exact /mcp per specs/012).
 	st, resp := callMCP("/mcp", "Bearer "+token, "", proxied, initReq)
 	if st != http.StatusOK {
 		t.Fatalf("MCP initialize after SIGHUP: status=%d resp=%v", st, resp)
@@ -156,7 +157,7 @@ func TestServeMCP(t *testing.T) {
 		t.Errorf("protocolVersion = %v, want %s", result["protocolVersion"], mcp.ProtocolVersion)
 	}
 
-	callRawMCP := func(rawPath string, payload any) (int, map[string]any) {
+	callRawMCP := func(rawPath string, payload any) (int, string, map[string]any) {
 		t.Helper()
 		rawBody, err := json.Marshal(payload)
 		must(t, err)
@@ -176,14 +177,13 @@ func TestServeMCP(t *testing.T) {
 		defer func() { _ = httpResp.Body.Close() }()
 		var out map[string]any
 		_ = json.NewDecoder(httpResp.Body).Decode(&out)
-		return httpResp.StatusCode, out
+		return httpResp.StatusCode, httpResp.Header.Get("Content-Type"), out
 	}
-	for _, rawPath := range []string{"/./mcp", "/x/../mcp", "/mcp/"} {
-		rawStatus, rawOut := callRawMCP(rawPath, initReq)
-		rawRes, _ := rawOut["result"].(map[string]any)
-		if rawStatus != http.StatusOK || rawRes["protocolVersion"] != mcp.ProtocolVersion {
-			t.Fatalf("raw MCP path %q: status=%d resp=%v (want 200 with protocolVersion=%s)",
-				rawPath, rawStatus, rawOut, mcp.ProtocolVersion)
+	for _, rawPath := range []string{"/./mcp", "/x/../mcp", "/mcp/", "/mcp/extra", "//mcp"} {
+		rawStatus, rawCT, rawOut := callRawMCP(rawPath, initReq)
+		if rawStatus != http.StatusNotFound || rawCT != "application/problem+json" || rawOut["code"] != "not_found" {
+			t.Fatalf("raw MCP path %q: status=%d ct=%q resp=%v (want 404 application/problem+json not_found)",
+				rawPath, rawStatus, rawCT, rawOut)
 		}
 	}
 

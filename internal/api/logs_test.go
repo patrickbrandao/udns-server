@@ -3,10 +3,12 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -336,6 +338,128 @@ func TestListQueries(t *testing.T) {
 	// When both QueryLog and Logger are nil -> 409 log_unavailable.
 	x.Logger = nil
 	x.do(call{method: get, path: "/query-log/entries", session: admin}).want(409, "log_unavailable")
+}
+
+type blockingQueryLogReader struct {
+	entered chan struct{}
+	errCh   chan error
+}
+
+func (b *blockingQueryLogReader) ReadQueriesContext(ctx context.Context, _ ulog.QueryFilter) (ulog.QueryPage, error) {
+	select {
+	case b.entered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	err := ctx.Err()
+	select {
+	case b.errCh <- err:
+	default:
+	}
+	return ulog.QueryPage{}, err
+}
+
+func TestListQueriesContextCancellation(t *testing.T) {
+	x := newTester(t)
+	admin := x.signedIn("admin", true, false)
+
+	// 1. Full HTTP request path: canceling the request context while ReadQueriesContext is running
+	// propagates cancellation into QueryLogReader and returns 503 not_ready.
+	reader := &blockingQueryLogReader{
+		entered: make(chan struct{}, 1),
+		errCh:   make(chan error, 1),
+	}
+	x.QueryLog = reader
+
+	reqCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c := call{method: get, path: "/query-log/entries", session: admin}
+	req := c.request(t).WithContext(reqCtx)
+	rec := httptest.NewRecorder()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		x.ServeHTTP(rec, req)
+	}()
+
+	select {
+	case <-reader.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ReadQueriesContext to be called")
+	}
+	cancel()
+
+	select {
+	case err := <-reader.errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("ReadQueriesContext ctx.Err() = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReadQueriesContext did not observe request context cancellation")
+	}
+	<-done
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /query-log/entries after cancel: status=%d body=%s, want 503", rec.Code, rec.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode cancel response: %v (%s)", err, rec.Body.String())
+	}
+	if body["code"] != "not_ready" {
+		t.Fatalf("cancel response code = %v, want not_ready", body["code"])
+	}
+
+	// 2. Direct call with a real file-backed *ulog.Logger (QueryLog == nil) confirms
+	// (*ulog.Logger).ReadQueriesContext stops immediately on canceled and expired contexts.
+	logDir := filepath.Join(t.TempDir(), "logs")
+	fileLog, err := ulog.New(ulog.Options{
+		Server:  "ns1",
+		Service: []ulog.Destination{ulog.DestStdout},
+		Query:   []ulog.Destination{ulog.DestFile},
+		File:    ulog.FileOptions{Dir: logDir},
+		Stdout:  &syncBuffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileLog.LogQuery(ulog.QueryRecord{
+		Client: netip.MustParseAddr("192.0.2.10"), Port: 50001, Transport: "udp",
+		Zone: "example.com", Name: "a.example.com", Type: "A", Rcode: "NOERROR", Size: 64, DurationUS: 10,
+	})
+	if err := fileLog.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	liveLog, err := ulog.New(ulog.Options{
+		Server:  "ns1",
+		Service: []ulog.Destination{ulog.DestStdout},
+		Query:   []ulog.Destination{ulog.DestFile},
+		File:    ulog.FileOptions{Dir: logDir},
+		Stdout:  &syncBuffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origLogger := x.Logger
+	x.Logger = liveLog
+	x.QueryLog = nil
+	t.Cleanup(func() {
+		_ = liveLog.Shutdown(context.Background())
+		x.Logger = origLogger
+	})
+
+	canceledCtx, cancelNow := context.WithCancel(t.Context())
+	cancelNow()
+	if _, err := x.listQueries(&request{Context: canceledCtx, query: url.Values{}}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("listQueries with canceled ctx err = %v, want context.Canceled", err)
+	}
+
+	expiredCtx, expireCancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer expireCancel()
+	if _, err := x.listQueries(&request{Context: expiredCtx, query: url.Values{}}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("listQueries with expired ctx err = %v, want context.DeadlineExceeded", err)
+	}
 }
 
 func TestStatusF4Warnings(t *testing.T) {

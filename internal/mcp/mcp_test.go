@@ -1,11 +1,14 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -382,5 +385,125 @@ func TestBatchConflictEmptyConflictsSerializesAsArray(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), `"conflicts":[]`) {
 		t.Fatalf("expected empty JSON array for conflicts, got %s", raw)
+	}
+}
+
+func TestMCPExactPathEnforcement(t *testing.T) {
+	x := newTester(t)
+	adminTok, _, _ := x.createToken("admin", auth.NewToken{
+		Name:  "path-admin",
+		Scope: auth.Scope{Role: auth.Administrator, AllZones: true},
+	})
+
+	createPayload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "create_zone",
+			"arguments": map[string]any{
+				"name":        "should-not-exist.example",
+				"nameservers": []string{"ns1.example.net."},
+				"contact":     "hostmaster.example.net.",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sendAt := func(method, target, rawRequestURI string) *httptest.ResponseRecorder {
+		x.advanceClock(100 * time.Millisecond)
+		var body *bytes.Reader
+		if method == http.MethodPost {
+			body = bytes.NewReader(createPayload)
+		} else {
+			body = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequestWithContext(t.Context(), method, target, body)
+		if rawRequestURI != "" {
+			req.RequestURI = rawRequestURI
+		}
+		req.RemoteAddr = remoteClient
+		req.TLS = &tls.ConnectionState{}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+adminTok)
+		rec := httptest.NewRecorder()
+		x.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Exact /mcp path works for valid POST requests.
+	okRec := sendAt(http.MethodPost, "https://ns1.example.net/mcp", "/mcp")
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("POST /mcp status = %d, want 200: %s", okRec.Code, okRec.Body.String())
+	}
+	if _, ok := x.store.ZoneInfo(store.ZoneKey(mustName("should-not-exist.example"))); !ok {
+		t.Fatal("POST /mcp did not execute create_zone")
+	}
+
+	// Delete the created zone so we can confirm none of the invalid paths executes create_zone.
+	x.deleteZoneDirect("should-not-exist.example")
+
+	badCases := []struct {
+		name          string
+		target        string
+		rawRequestURI string
+	}{
+		{"extra segment", "https://ns1.example.net/mcp/extra", "/mcp/extra"},
+		{"trailing slash", "https://ns1.example.net/mcp/", "/mcp/"},
+		{"double slash", "https://ns1.example.net//mcp", "//mcp"},
+		{"dot-dot traversal", "https://ns1.example.net/a/../mcp", "/a/../mcp"},
+		{"dot segment", "https://ns1.example.net/./mcp", "/./mcp"},
+		{"percent-encoded letter", "https://ns1.example.net/%6dcp", "/%6dcp"},
+		{"normalized URL with raw RequestURI mismatch", "https://ns1.example.net/mcp", "/a/../mcp?foo=1"},
+		{"other path", "https://ns1.example.net/other", "/other"},
+	}
+	for _, tc := range badCases {
+		for _, method := range []string{http.MethodPost, http.MethodGet} {
+			rec := sendAt(method, tc.target, tc.rawRequestURI)
+			if rec.Code != http.StatusNotFound {
+				t.Errorf("%s (%s): status = %d, want 404: %s", tc.name, method, rec.Code, rec.Body.String())
+				continue
+			}
+			if ct := rec.Header().Get("Content-Type"); ct != "application/problem+json" {
+				t.Errorf("%s (%s): Content-Type = %q, want application/problem+json", tc.name, method, ct)
+			}
+			bodyStr := rec.Body.String()
+			if strings.Contains(strings.ToLower(bodyStr), "<html") || strings.Contains(strings.ToLower(bodyStr), "<!doctype") {
+				t.Errorf("%s (%s): leaked HTML body: %s", tc.name, method, bodyStr)
+			}
+			var prob map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &prob); err != nil {
+				t.Errorf("%s (%s): invalid JSON body %q: %v", tc.name, method, bodyStr, err)
+			} else if prob["code"] != "not_found" {
+				t.Errorf("%s (%s): code = %v, want not_found", tc.name, method, prob["code"])
+			}
+		}
+	}
+	if _, ok := x.store.ZoneInfo(store.ZoneKey(mustName("should-not-exist.example"))); ok {
+		t.Fatal("an invalid MCP path unexpectedly executed create_zone")
+	}
+	if isExactMCPPath(nil) {
+		t.Error("isExactMCPPath(nil) = true, want false")
+	}
+
+	// Bursting an invalid MCP path still triggers 429 rate_limited.
+	hit429 := false
+	for range 25 {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/./mcp", bytes.NewReader(createPayload))
+		req.RequestURI = "/./mcp"
+		req.RemoteAddr = "198.51.100.77:50000"
+		req.TLS = &tls.ConnectionState{}
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		x.ServeHTTP(rec, req)
+		if rec.Code == http.StatusTooManyRequests {
+			hit429 = true
+			break
+		}
+	}
+	if !hit429 {
+		t.Error("bursting invalid MCP path /./mcp did not trigger 429 rate_limited")
 	}
 }

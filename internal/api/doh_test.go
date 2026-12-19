@@ -521,13 +521,13 @@ func TestDoHValidationAndErrorStatuses(t *testing.T) {
 		t.Errorf("malformed DNS: got %d, want 400", w.Code)
 	}
 
-	// Canceled context -> 503.
+	// Canceled context -> 503 with Connection: close.
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	reqCancel := httptest.NewRequestWithContext(ctx, http.MethodPost, "https://ns1.example.net/dns-query", bytes.NewReader(q))
 	reqCancel.Header.Set("Content-Type", "application/dns-message")
-	if w := send(reqCancel); w.Code != http.StatusServiceUnavailable {
-		t.Errorf("canceled ctx: got %d, want 503", w.Code)
+	if w := send(reqCancel); w.Code != http.StatusServiceUnavailable || w.Header().Get("Connection") != "close" {
+		t.Errorf("canceled ctx: got %d Connection=%q, want 503 close", w.Code, w.Header().Get("Connection"))
 	}
 
 	// Cache-Control edge cases: unparseable wire reply -> no-cache; TTL 0 -> no-cache; invalid RemoteAddr -> port 0.
@@ -699,22 +699,24 @@ func TestDoHConcurrencyLimit(t *testing.T) {
 	if took := time.Since(start); took > time.Second {
 		t.Fatalf("65th DoH request blocked under saturation (%s)", took)
 	}
-	if w65.Code != http.StatusServiceUnavailable || w65.Header().Get("Retry-After") != "1" {
-		t.Fatalf("65th POST DoH: status=%d Retry-After=%q, want 503 1", w65.Code, w65.Header().Get("Retry-After"))
+	if w65.Code != http.StatusServiceUnavailable || w65.Header().Get("Retry-After") != "1" || w65.Header().Get("Connection") != "close" {
+		t.Fatalf("65th POST DoH: status=%d Retry-After=%q Connection=%q, want 503 1 close",
+			w65.Code, w65.Header().Get("Retry-After"), w65.Header().Get("Connection"))
 	}
 	if body65.readCalled.Load() {
 		t.Fatal("65th POST DoH read request body despite concurrency saturation")
 	}
 
-	// 65th GET request must also immediately return 503 with Retry-After: 1.
+	// 65th GET request must also immediately return 503 with Retry-After: 1 and Connection: close.
 	enc := base64.RawURLEncoding.EncodeToString(q)
 	reqGet65 := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.example.net/dns-query?dns="+enc, http.NoBody)
 	reqGet65.RemoteAddr = "198.51.100.12:40002"
 	reqGet65.TLS = &tls.ConnectionState{}
 	wGet65 := httptest.NewRecorder()
 	x.ServeHTTP(wGet65, reqGet65)
-	if wGet65.Code != http.StatusServiceUnavailable || wGet65.Header().Get("Retry-After") != "1" {
-		t.Fatalf("65th GET DoH: status=%d Retry-After=%q, want 503 1", wGet65.Code, wGet65.Header().Get("Retry-After"))
+	if wGet65.Code != http.StatusServiceUnavailable || wGet65.Header().Get("Retry-After") != "1" || wGet65.Header().Get("Connection") != "close" {
+		t.Fatalf("65th GET DoH: status=%d Retry-After=%q Connection=%q, want 503 1 close",
+			wGet65.Code, wGet65.Header().Get("Retry-After"), wGet65.Header().Get("Connection"))
 	}
 
 	rec.mu.Lock()

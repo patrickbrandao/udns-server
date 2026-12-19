@@ -41,6 +41,7 @@ const (
 	requestTime   = 50 * time.Second
 	logRecordWait = 2 * time.Second
 
+	mcpPath       = "/mcp"
 	sessionCookie = "__Host-udns-session"
 )
 
@@ -208,7 +209,38 @@ func (s *Server) protect(r *request) (rep httpReply, quiet bool) {
 	return s.serve(r)
 }
 
+// isExactMCPPath reports whether h targets /mcp verbatim, matching internal/api's strict
+// raw-path routing so proxies and this server never disagree about path normalization (specs/012).
+func isExactMCPPath(h *http.Request) bool {
+	if h == nil || h.URL == nil {
+		return false
+	}
+	if h.URL.Path != mcpPath || h.URL.EscapedPath() != mcpPath {
+		return false
+	}
+	if raw := h.RequestURI; strings.HasPrefix(raw, "/") {
+		rawPath, _, _ := strings.Cut(raw, "?")
+		if rawPath != mcpPath {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) serve(r *request) (httpReply, bool) {
+	if !isExactMCPPath(r.http) {
+		v := s.rate.begin(addressKey(r.client.address))
+		switch {
+		case v.done == nil && v.wait == 0:
+			return httpReply{prob: newProblem("overloaded", "Too many requests of this client are in progress.")}, !v.first
+		case v.done == nil:
+			p := newProblem("rate_limited", "More than 20 requests in a second.")
+			p.wait = v.wait
+			return httpReply{prob: p}, !v.first
+		}
+		r.rateDone = v.done
+		return httpReply{prob: newProblem("not_found", "The MCP endpoint is /mcp.")}, false
+	}
 	if r.http.Method != http.MethodPost {
 		v := s.rate.begin(addressKey(r.client.address))
 		r.rateDone = v.done

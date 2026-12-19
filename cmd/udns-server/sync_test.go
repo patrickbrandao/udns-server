@@ -1365,3 +1365,195 @@ func TestTSIGKeyLookupTransientPrivateErrorAndWatchRetry(t *testing.T) {
 		t.Fatalf("Stop with active retry timer failed: %v", err)
 	}
 }
+
+// TestTSIGKeyLookupWatchBackoffAndWarnSuppression verifies that repeated background Refresh failures
+// apply capped exponential backoff, suppress identical consecutive Warn logs until either the error
+// changes or the summary window elapses, reset backoff on new store changes, and emit an Info
+// recovery log once Refresh succeeds.
+func TestTSIGKeyLookupWatchBackoffAndWarnSuppression(t *testing.T) {
+	var logBuf syncBuffer
+	logger, err := ulog.New(ulog.Options{
+		Server:  "ns1",
+		Level:   ulog.LevelInfo,
+		Service: []ulog.Destination{ulog.DestStdout},
+		Stdout:  &logBuf,
+	})
+	must(t, err)
+	defer func() { _ = logger.Shutdown(context.Background()) }()
+
+	st, err := store.Open(t.Context(), t.TempDir())
+	must(t, err)
+	defer func() { _ = st.Close() }()
+
+	zone, _ := dns.ParseName(testZone)
+	alphaData, err := json.Marshal(api.TSIGKeyData{Name: "alpha", Algorithm: "hmac-sha256"})
+	must(t, err)
+	commitEdit(t, st, append(zoneItems(t),
+		store.EditItem{Key: store.Key{Kind: store.KindAccount, Account: "alice"}, Value: store.Value{Data: []byte(`{"active":true,"administrator":true}`)}},
+		store.EditItem{Key: store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "a1"}, Value: store.Value{Data: alphaData}, Private: bytes.Repeat([]byte{0x11}, 32)},
+	)...)
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	var delaysMu sync.Mutex
+	var delays []time.Duration
+	delayCount := func() int {
+		delaysMu.Lock()
+		defer delaysMu.Unlock()
+		return len(delays)
+	}
+	snapshotDelays := func() []time.Duration {
+		delaysMu.Lock()
+		defer delaysMu.Unlock()
+		return append([]time.Duration(nil), delays...)
+	}
+
+	flaky := &flakyPrivateDatabase{database: st}
+	var h metrics.Health
+	lookup := newTSIGKeyLookup(flaky, &h, nowFn, logger)
+	lookup.retryInterval = 15 * time.Millisecond
+	lookup.retryMaxInterval = 60 * time.Millisecond
+	lookup.warnRepeat = 5 * time.Minute
+	lookup.onRetry = func(d time.Duration) {
+		delaysMu.Lock()
+		delays = append(delays, d)
+		delaysMu.Unlock()
+	}
+	must(t, lookup.Start(t.Context()))
+	defer func() { _ = lookup.Stop(context.Background()) }()
+
+	// 1. Trigger persistent identical failures (store.ErrIO) and wait for 5 retries:
+	// backoff must grow 15ms -> 30ms -> 60ms -> 60ms -> 60ms.
+	flaky.setFailure("b1", -1, store.ErrIO, nil, false)
+	betaData, err := json.Marshal(api.TSIGKeyData{Name: "beta", Algorithm: "hmac-sha256"})
+	must(t, err)
+	commitEdit(t, st, store.EditItem{
+		Key:     store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "b1"},
+		Value:   store.Value{Data: betaData},
+		Private: bytes.Repeat([]byte{0x22}, 32),
+	})
+
+	waitFor(t, 3*time.Second, "5 exponential backoff retries scheduled", func() bool {
+		return delayCount() >= 5
+	})
+	gotDelays := snapshotDelays()
+	wantPrefix := []time.Duration{
+		15 * time.Millisecond,
+		30 * time.Millisecond,
+		60 * time.Millisecond,
+		60 * time.Millisecond,
+		60 * time.Millisecond,
+	}
+	for i, want := range wantPrefix {
+		if gotDelays[i] != want {
+			t.Fatalf("retry delay[%d] = %v, want %v (all: %v)", i, gotDelays[i], want, gotDelays)
+		}
+	}
+
+	// 2. Change the failure error message -> should emit a new Warn on the next retry.
+	beforeChange := delayCount()
+	flaky.setFailure("b1", -1, context.DeadlineExceeded, nil, false)
+	waitFor(t, 2*time.Second, "retry observes new error message", func() bool {
+		return delayCount() >= beforeChange+2
+	})
+
+	// 3. Advance simulated clock past warnRepeat (5m) while failing with the same error ->
+	// next retry emits a periodic summary Warn.
+	beforeSummary := delayCount()
+	advanceClock(6 * time.Minute)
+	waitFor(t, 2*time.Second, "retry emits periodic summary warn", func() bool {
+		return delayCount() >= beforeSummary+2
+	})
+
+	// 4. A new relevant store change resets the backoff delay back to 15ms.
+	beforeReset := delayCount()
+	gammaData, err := json.Marshal(api.TSIGKeyData{Name: "gamma", Algorithm: "hmac-sha256"})
+	must(t, err)
+	commitEdit(t, st, store.EditItem{
+		Key:     store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "g1"},
+		Value:   store.Value{Data: gammaData},
+		Private: bytes.Repeat([]byte{0x33}, 32),
+	})
+	waitFor(t, 2*time.Second, "store change resets backoff delay to base", func() bool {
+		cur := snapshotDelays()
+		for _, d := range cur[beforeReset:] {
+			if d == 15*time.Millisecond {
+				return true
+			}
+		}
+		return false
+	})
+
+	// 5. Clear failure -> next retry succeeds, reconciles beta and gamma, and logs recovery at Info.
+	flaky.setFailure("", 0, nil, nil, false)
+	gammaName, _ := dns.ParseName("gamma." + testZone)
+	waitFor(t, 2*time.Second, "watcher recovers and loads gamma", func() bool {
+		got, ok := lookup.LookupTSIGKey(gammaName)
+		return ok && got.ID == "g1"
+	})
+
+	must(t, lookup.Stop(context.Background()))
+	must(t, logger.Shutdown(context.Background()))
+
+	var (
+		warnCount     int
+		warnErrIO     int
+		warnDeadline  int
+		sawSuppressed bool
+		recoveredInfo int
+		totalRetries  = delayCount()
+	)
+	for line := range strings.Lines(logBuf.String()) {
+		var rec map[string]any
+		if json.Unmarshal([]byte(line), &rec) != nil {
+			continue
+		}
+		msg, _ := rec["msg"].(string)
+		lvl, _ := rec["level"].(string)
+		if msg == "failed to refresh TSIG key cache" && lvl == "warn" {
+			warnCount++
+			errText, _ := rec["error"].(string)
+			if strings.Contains(errText, store.ErrIO.Error()) {
+				warnErrIO++
+			}
+			if strings.Contains(errText, context.DeadlineExceeded.Error()) {
+				warnDeadline++
+			}
+			if n, ok := rec["suppressed_failures"].(float64); ok && n >= 1 {
+				sawSuppressed = true
+			}
+		}
+		if msg == "TSIG key cache refresh recovered" && lvl == "info" {
+			recoveredInfo++
+		}
+	}
+	if warnErrIO != 1 {
+		t.Errorf("ErrIO warn count = %d, want exactly 1 (suppressing duplicates across %d retries)\nlogs:\n%s",
+			warnErrIO, totalRetries, logBuf.String())
+	}
+	if warnDeadline < 2 {
+		t.Errorf("DeadlineExceeded warn count = %d, want >= 2 (error change + periodic summary)\nlogs:\n%s",
+			warnDeadline, logBuf.String())
+	}
+	if warnCount >= totalRetries {
+		t.Errorf("warnCount=%d was not suppressed relative to totalRetries=%d\nlogs:\n%s",
+			warnCount, totalRetries, logBuf.String())
+	}
+	if !sawSuppressed {
+		t.Errorf("expected suppressed_failures field on subsequent warn\nlogs:\n%s", logBuf.String())
+	}
+	if recoveredInfo != 1 {
+		t.Errorf("recovery info log count = %d, want 1\nlogs:\n%s", recoveredInfo, logBuf.String())
+	}
+}

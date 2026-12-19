@@ -78,6 +78,8 @@ DoH follows the same HTTP transport rules as the [API](api.md#where-it-listens):
 - **Content negotiation:** If an `Accept` header is sent and does not permit `application/dns-message` (or `application/*` / `*/*`), the server replies `406 Not Acceptable`.
 - **Caching (`Cache-Control`):** Successful (`NOERROR` / `NXDOMAIN`) replies set `Cache-Control: max-age=<min_ttl>` derived from the lowest RR TTL in the DNS response. Error replies (`REFUSED`, `SERVFAIL`, `FORMERR`, etc.) or replies with TTL `0` set `Cache-Control: no-cache`.
 - **Rate limiting:** When a client exceeds the per-source DNS rate limit, `/dns-query` replies `429 Too Many Requests` with `Retry-After: 1`.
+- **Concurrency limit:** Up to `64` DoH requests are processed concurrently. Additional requests while all slots are busy receive `503 Service Unavailable` with `Retry-After: 1` and `Connection: close` before reading the request body.
+- **DNS UPDATE over DoH:** TSIG-signed `DNS UPDATE` messages sent over `/dns-query` use a bounded update queue (`64` waiting updates). When the queue is full, the server immediately replies with DNS `SERVFAIL` (with `Cache-Control: no-cache`) without blocking regular DoH queries.
 - **Malformed DNS wire messages:** Queries shorter than 12 bytes or with the response flag (`QR=1`) set return `400 Bad Request`.
 
 ## Client examples

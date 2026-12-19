@@ -72,8 +72,9 @@ https:
     enabled: false
     # Contact address sent to the issuer.
     email: ""
-    # ACME directory URL, without user name or password. Empty uses the default
-    # public issuer (https://acme-v02.api.letsencrypt.org/directory).
+    # ACME directory https:// URL, without user name or password (must use
+    # https:// when enabled). Empty uses the default public issuer
+    # (https://acme-v02.api.letsencrypt.org/directory).
     directory: ""
     # Set to true after reading the terms of service of the issuer. ACME does
     # not run without it.
@@ -128,7 +129,8 @@ log:
   # Minimum level of service logs: debug, info, warn or error.
   level: info
   # Destinations of each type of log: file, syslog (local socket),
-  # syslog-remote and stdout. An empty list discards that type.
+  # syslog-remote and stdout. An empty list discards that type, except security
+  # events, which still go to stdout even when service is [].
   service: [stdout]
   query: [file]
   debug: [file]

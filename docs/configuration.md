@@ -140,7 +140,7 @@ Refused:
 | Combination | Rule |
 |---|---|
 | `https.cert_file`, `https.key_file` | both or neither |
-| `https.acme.enabled` | not with certificate files; requires `https.acme.accept_terms: true`, a TLS listener (`https.listen` or `dot.listen`), and either `http.listen` (HTTP-01) or `https.listen` (TLS-ALPN-01) to solve validation challenges |
+| `https.acme.enabled` | not with certificate files; requires `https.acme.accept_terms: true`, a TLS listener (`https.listen` or `dot.listen`), either `http.listen` (HTTP-01) or `https.listen` (TLS-ALPN-01) to solve validation challenges, and an `https://` URL when `https.acme.directory` is set |
 | `dot.listen` | requires a TLS certificate (`https.cert_file` and `https.key_file`, or `https.acme.enabled: true`) |
 | `doh.enabled` | when `true`, requires `http.listen` or `https.listen` |
 | `sync.peers` | requires `sync.group_secret` |
@@ -238,7 +238,7 @@ Defaults marked "image" apply in the Docker image.
 | `https.key_file` | `UDNS_HTTPS_KEY_FILE` | empty | PEM private key |
 | `https.acme.enabled` | `UDNS_HTTPS_ACME_ENABLED` | `false` | obtain the certificate of `server.name` by ACME |
 | `https.acme.email` | `UDNS_HTTPS_ACME_EMAIL` | empty | contact address sent to the issuer |
-| `https.acme.directory` | `UDNS_HTTPS_ACME_DIRECTORY` | empty: `https://acme-v02.api.letsencrypt.org/directory` | ACME directory URL; account and certificate are stored in `<data_dir>/acme/` (`0700`/`0600`) |
+| `https.acme.directory` | `UDNS_HTTPS_ACME_DIRECTORY` | empty: `https://acme-v02.api.letsencrypt.org/directory` | ACME directory `https://` URL (must use `https://` when `https.acme.enabled` is `true`); account and certificate are stored in `<data_dir>/acme/` (`0700`/`0600`) |
 | `https.acme.accept_terms` | `UDNS_HTTPS_ACME_ACCEPT_TERMS` | `false` | accept the terms of service of the issuer |
 | `dot.listen` | `UDNS_DOT_LISTEN` | empty | TCP address of DNS over TLS (RFC 7858), such as `:853` (host) or `:2853` (image); empty turns DoT off; requires a TLS certificate; changing requires restart |
 | `doh.enabled` | `UDNS_DOH_ENABLED` | `false` | serve DNS over HTTPS (RFC 8484) at `/dns-query` on the HTTP/HTTPS server; requires `http.listen` or `https.listen`; changing requires restart |
@@ -279,5 +279,5 @@ Defaults marked "image" apply in the Docker image.
 | `backup.s3.max_age` | `UDNS_BACKUP_S3_MAX_AGE` | `30d` | copies in S3 older than this are removed |
 
 Log destinations are `file`, `syslog` (the local socket), `syslog-remote` and `stdout`. An empty list discards that
-type of log. See [Operational logs](logs.md) and [Logging](logging.md) for queues, query logging, debug mode and
+type of log, except `security` events, which still go to `stdout` when `log.service` is empty. See [Operational logs](logs.md) and [Logging](logging.md) for queues, query logging, debug mode and
 retention.
