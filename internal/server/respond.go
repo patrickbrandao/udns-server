@@ -37,6 +37,12 @@ const (
 	// tsigFailLogRate is the sustained refill rate (events per second) for TSIG verification
 	// failure security log events.
 	tsigFailLogRate = 16
+	// updateRefusedLogBurst is the maximum burst of DNS UPDATE refusal security log events
+	// emitted per Responder before rate limiting kicks in.
+	updateRefusedLogBurst = 64
+	// updateRefusedLogRate is the sustained refill rate (events per second) for DNS UPDATE
+	// refusal security log events.
+	updateRefusedLogRate = 16
 )
 
 // Source is where the zones come from.
@@ -198,8 +204,9 @@ type Responder struct {
 	onQueryLog     func(QueryLogEvent)
 	onDebug        func(DebugEvent)
 
-	panics      occasional
-	tsigFailLog logTokenBucket
+	panics           occasional
+	tsigFailLog      logTokenBucket
+	updateRefusedLog logTokenBucket
 }
 
 // NewResponder returns a Responder for the zones of source.
@@ -232,6 +239,7 @@ func NewResponderWithOptions(o ResponderOptions) *Responder {
 		onQueryLog:          o.OnQueryLog,
 		onDebug:             o.OnDebug,
 		tsigFailLog:         newLogTokenBucket(tsigFailLogBurst, tsigFailLogRate),
+		updateRefusedLog:    newLogTokenBucket(updateRefusedLogBurst, updateRefusedLogRate),
 	}
 	r.globalQueryLog.Store(o.QueryLogEnabled)
 	r.debugLog.Store(o.DebugEnabled)
@@ -692,8 +700,15 @@ func (r *Responder) respondUpdate(ctx context.Context, a *answer, q Query, key T
 	return a.fail(outcome.rcode)
 }
 
+func (r *Responder) currentTime() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
 func (r *Responder) logTSIGFailure(q Query, opcode dns.Opcode, m *dns.Message, fail tsigFailure) {
-	if r.log == nil || !r.tsigFailLog.allow(r.now()) {
+	if r.log == nil || !r.tsigFailLog.allow(r.currentTime()) {
 		return
 	}
 	var buf [8]log.Field
@@ -717,7 +732,7 @@ func (r *Responder) logTSIGFailure(q Query, opcode dns.Opcode, m *dns.Message, f
 }
 
 func (r *Responder) logUpdateRefused(q Query, zone, keyName string, rcode dns.RCode, reason string) {
-	if r.log == nil {
+	if r.log == nil || !r.updateRefusedLog.allow(r.currentTime()) {
 		return
 	}
 	var buf [6]log.Field
@@ -1129,6 +1144,11 @@ func newLogTokenBucket(burst, rate int) logTokenBucket {
 func (b *logTokenBucket) allow(now time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.interval <= 0 || b.capacity <= 0 {
+		b.interval = time.Second / time.Duration(updateRefusedLogRate)
+		b.capacity = time.Duration(updateRefusedLogBurst) * b.interval
+		b.credit = b.capacity
+	}
 	if b.last.IsZero() {
 		b.last = now
 	} else if elapsed := now.Sub(b.last); elapsed > 0 {
