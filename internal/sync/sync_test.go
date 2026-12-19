@@ -4235,6 +4235,342 @@ func TestPreAuthSecurityLogRateLimit(t *testing.T) {
 	})
 }
 
+type serviceWarnCapture struct {
+	mu       sync.Mutex
+	buf      bytes.Buffer
+	count    int
+	sentinel map[string]bool
+}
+
+func newServiceWarnCapture() *serviceWarnCapture {
+	return &serviceWarnCapture{
+		sentinel: make(map[string]bool),
+	}
+}
+
+func (c *serviceWarnCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.buf.Write(p)
+	for {
+		data := c.buf.Bytes()
+		idx := bytes.IndexByte(data, '\n')
+		if idx < 0 {
+			break
+		}
+		line := bytes.Clone(data[:idx])
+		c.buf.Next(idx + 1)
+
+		var rec struct {
+			Type  string `json:"type"`
+			Level string `json:"level"`
+			Msg   string `json:"msg"`
+		}
+		if err := json.Unmarshal(line, &rec); err != nil || rec.Type != "service" || rec.Level != "warn" {
+			continue
+		}
+		if strings.HasPrefix(rec.Msg, "sentinel:") {
+			c.sentinel[rec.Msg] = true
+			continue
+		}
+		if rec.Msg == "sync listener handshake limit reached; rejecting connection" {
+			c.count++
+		}
+	}
+	return len(p), nil
+}
+
+func (c *serviceWarnCapture) flushAndCount(t *testing.T, logger *ulog.Logger, tag string) int {
+	t.Helper()
+	sentinel := "sentinel:" + tag
+	logger.Warn(sentinel)
+	waitFor(t, 5*time.Second, "service warn log flush "+tag, func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.sentinel[sentinel]
+	})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.count
+}
+
+// TestAcceptLoopHandshakeLimitWarnRateLimit verifies that acceptLoop rate-limits its
+// LevelWarn log when all 64 handshake slots are occupied (burst=64 at t0, +16 after +1s)
+// while immediately rejecting every excess TCP connection.
+func TestAcceptLoopHandshakeLimitWarnRateLimit(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := newTestClock(t0)
+
+	st, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	capture := newServiceWarnCapture()
+	logger, err := ulog.New(ulog.Options{
+		Server:   "srv-accept-rl",
+		Level:    ulog.LevelWarn,
+		Service:  []ulog.Destination{ulog.DestStdout},
+		Security: []ulog.Destination{ulog.DestStdout},
+		Stdout:   capture,
+		Now:      clk.now,
+	})
+	if err != nil {
+		t.Fatalf("new logger: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = logger.Shutdown(ctx)
+	})
+
+	eng, err := New(Options{
+		Store:            st,
+		Logger:           logger,
+		ServerName:       "srv-accept-rl",
+		Listen:           "127.0.0.1:0",
+		NewGroup:         true,
+		GroupSecret:      testSecretA,
+		HandshakeTimeout: 30 * time.Second,
+		Now:              clk.now,
+		Running:          clk.run,
+	})
+	if err != nil {
+		t.Fatalf("New engine: %v", err)
+	}
+	if eng.opts.MaxConcurrentHandshakes != 64 {
+		t.Fatalf("default MaxConcurrentHandshakes = %d, want 64", eng.opts.MaxConcurrentHandshakes)
+	}
+	eng.handshakeSem = make(chan struct{}, 64)
+	if err := eng.Start(t.Context()); err != nil {
+		t.Fatalf("Start engine: %v", err)
+	}
+	t.Cleanup(func() { _ = eng.Stop(context.Background()) })
+
+	// Occupy all 64 handshake slots with silent TCP connections.
+	held := make([]net.Conn, 0, 64)
+	t.Cleanup(func() {
+		for _, c := range held {
+			_ = c.Close()
+		}
+	})
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	for i := range 64 {
+		c, err := dialer.DialContext(t.Context(), "tcp", eng.Addr())
+		if err != nil {
+			t.Fatalf("dial holder %d: %v", i, err)
+		}
+		held = append(held, c)
+	}
+	waitFor(t, 5*time.Second, "all 64 handshake slots occupied", func() bool {
+		return len(eng.handshakeSem) == 64
+	})
+
+	dialAndExpectImmediateReject := func(t *testing.T, count int) {
+		t.Helper()
+		var one [1]byte
+		for i := range count {
+			start := time.Now()
+			c, err := dialer.DialContext(t.Context(), "tcp", eng.Addr())
+			if err != nil {
+				t.Fatalf("dial excess connection %d: %v", i, err)
+			}
+			_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+			_, readErr := c.Read(one[:])
+			elapsed := time.Since(start)
+			_ = c.Close()
+			if readErr == nil {
+				t.Fatalf("excess connection %d was not rejected when 64 handshake slots were full", i)
+			}
+			if elapsed > 2*time.Second {
+				t.Fatalf("excess connection %d took %s to reject, want immediate close", i, elapsed)
+			}
+		}
+	}
+
+	// 1. Burst > 150 additional TCP connections at t0 must be rejected immediately and emit exact 64 LevelWarn logs.
+	dialAndExpectImmediateReject(t, 160)
+	gotT0 := capture.flushAndCount(t, logger, "accept-burst-t0")
+	if gotT0 != 64 {
+		t.Fatalf("after 160 excess TCP connections at t0: LevelWarn count = %d, want 64", gotT0)
+	}
+
+	// 2. Advancing clock by +1s and sending 40 more connections must emit exact +16 additional logs (total 80).
+	clk.advance(time.Second)
+	dialAndExpectImmediateReject(t, 40)
+	gotT1 := capture.flushAndCount(t, logger, "accept-refill-t1")
+	if gotT1-gotT0 != 16 || gotT1 != 80 {
+		t.Fatalf("after +1s and 40 excess TCP connections: LevelWarn delta=%d total=%d, want delta=16 total=80",
+			gotT1-gotT0, gotT1)
+	}
+
+	// 3. Zero-value Engine.logPreAuthWarn must be a safe no-op when logger is nil.
+	var ze Engine
+	ze.logPreAuthWarn("should not panic")
+}
+
+type nilRemoteAddrConn struct {
+	net.Conn
+}
+
+func (nilRemoteAddrConn) RemoteAddr() net.Addr { return nil }
+
+func TestRemoteAddrStringNilSafe(t *testing.T) {
+	if got := remoteAddrString(nil); got != "" {
+		t.Fatalf("remoteAddrString(nil) = %q, want empty", got)
+	}
+	c1, c2 := net.Pipe()
+	defer func() { _ = c1.Close() }()
+	defer func() { _ = c2.Close() }()
+
+	if got := remoteAddrString(nilRemoteAddrConn{Conn: c1}); got != "" {
+		t.Fatalf("remoteAddrString(nilRemoteAddrConn) = %q, want empty", got)
+	}
+	want := c1.RemoteAddr().String()
+	if want == "" {
+		t.Fatal("net.Pipe RemoteAddr returned empty string")
+	}
+	if got := remoteAddrString(c1); got != want {
+		t.Fatalf("remoteAddrString(pipe) = %q, want %q", got, want)
+	}
+}
+
+func TestPreAuthFramingErrorsCountAuthFailures(t *testing.T) {
+	st, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	eng, err := New(Options{
+		Store:            st,
+		ServerName:       "srv-preauth-framing",
+		NewGroup:         true,
+		GroupSecret:      testSecretA,
+		HandshakeTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("New engine: %v", err)
+	}
+
+	clientCert, err := generateEphemeralCert(time.Now())
+	if err != nil {
+		t.Fatalf("generate client cert: %v", err)
+	}
+
+	framedPayload := func(payload []byte) []byte {
+		out := make([]byte, 4+len(payload))
+		binary.BigEndian.PutUint32(out[:4], uint32(len(payload))) //nolint:gosec // test payload < 4096
+		copy(out[4:], payload)
+		return out
+	}
+
+	oversizedHdr := make([]byte, 4)
+	binary.BigEndian.PutUint32(oversizedHdr, 4097)
+
+	cases := []struct {
+		name           string
+		wireBytes      []byte
+		nilRemote      bool
+		wantIncFailure uint64
+	}{
+		{
+			name:           "oversized frame header",
+			wireBytes:      oversizedHdr,
+			nilRemote:      true,
+			wantIncFailure: 1,
+		},
+		{
+			name:           "empty zero-length frame",
+			wireBytes:      []byte{0, 0, 0, 0},
+			nilRemote:      true,
+			wantIncFailure: 1,
+		},
+		{
+			name:           "invalid utf8 payload",
+			wireBytes:      framedPayload([]byte{0xff, 0xfe, 0xfd}),
+			wantIncFailure: 1,
+		},
+		{
+			name:           "malformed json envelope",
+			wireBytes:      framedPayload([]byte("not-valid-json")),
+			wantIncFailure: 1,
+		},
+		{
+			name:           "wrong json type in envelope",
+			wireBytes:      framedPayload([]byte(`{"type":123}`)),
+			wantIncFailure: 1,
+		},
+		{
+			name:           "missing envelope type",
+			wireBytes:      framedPayload([]byte(`{"body":{}}`)),
+			wantIncFailure: 1,
+		},
+		{
+			name:           "malformed msgAuth body json",
+			wireBytes:      framedPayload([]byte(`{"type":"auth","body":"not-an-object"}`)),
+			wantIncFailure: 1,
+		},
+		{
+			name:           "clean EOF before auth frame",
+			wireBytes:      nil,
+			wantIncFailure: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := eng.Stats().AuthFailures
+
+			clientRaw, serverRaw := net.Pipe()
+			defer func() { _ = clientRaw.Close() }()
+			defer func() { _ = serverRaw.Close() }()
+
+			srvConn := serverRaw
+			if tc.nilRemote {
+				srvConn = nilRemoteAddrConn{Conn: serverRaw}
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				_, _, hsErr := eng.handshake(t.Context(), srvConn, false, "")
+				done <- hsErr
+			}()
+
+			clientTLS := tls.Client(clientRaw, clientTLSConfig(clientCert))
+			_ = clientTLS.SetDeadline(time.Now().Add(5 * time.Second))
+			if err := clientTLS.HandshakeContext(t.Context()); err != nil {
+				t.Fatalf("client TLS handshake: %v", err)
+			}
+			if env, _, err := readFrameMax(clientTLS, maxAuthFrameSize); err != nil || env.Type != msgTypeAuth {
+				t.Fatalf("read server auth frame: type=%q err=%v", env.Type, err)
+			}
+
+			if len(tc.wireBytes) > 0 {
+				if err := writeAll(clientTLS, tc.wireBytes); err != nil {
+					t.Fatalf("write payload: %v", err)
+				}
+				var drain [256]byte
+				for {
+					if _, err := clientTLS.Read(drain[:]); err != nil {
+						break
+					}
+				}
+			}
+			_ = clientTLS.Close()
+
+			if hsErr := <-done; hsErr == nil {
+				t.Fatalf("expected handshake error for %s, got nil", tc.name)
+			}
+			gotDelta := eng.Stats().AuthFailures - before
+			if gotDelta != tc.wantIncFailure {
+				t.Fatalf("%s: AuthFailures delta = %d, want %d", tc.name, gotDelta, tc.wantIncFailure)
+			}
+		})
+	}
+}
+
 func copyDir(t *testing.T, src, dst string) {
 	t.Helper()
 	entries, err := os.ReadDir(src)

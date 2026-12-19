@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1109,14 +1110,17 @@ func (e *Engine) handshake(ctx context.Context, rawConn net.Conn, outbound bool,
 
 	env, _, err := readFrameMax(tlsConn, maxAuthFrameSize)
 	if err != nil {
-		if errors.Is(err, errFrameTooLarge) {
+		switch {
+		case errors.Is(err, errFrameTooLarge):
 			e.authFailures.Add(1)
-			remote := ""
-			if rawConn != nil && rawConn.RemoteAddr() != nil {
-				remote = rawConn.RemoteAddr().String()
-			}
 			e.logPreAuthSecurity(ulog.LevelWarn, "sync peer sent oversized pre-auth frame",
-				ulog.String("remote", remote),
+				ulog.String("remote", remoteAddrString(rawConn)),
+				ulog.Err(err),
+			)
+		case isPreAuthFrameError(err):
+			e.authFailures.Add(1)
+			e.logPreAuthSecurity(ulog.LevelWarn, "sync peer sent invalid pre-auth frame",
+				ulog.String("remote", remoteAddrString(rawConn)),
 				ulog.Err(err),
 			)
 		}
@@ -1136,7 +1140,7 @@ func (e *Engine) handshake(ctx context.Context, rawConn net.Conn, outbound bool,
 		e.authFailures.Add(1)
 		e.logPreAuthSecurity(ulog.LevelWarn, "sync peer sent message before authentication",
 			ulog.String("type", env.Type),
-			ulog.String("remote", rawConn.RemoteAddr().String()),
+			ulog.String("remote", remoteAddrString(rawConn)),
 		)
 		sendImmediateError(tlsConn, errCodeAuthRequired, "authentication required before any other message")
 		_ = tlsConn.Close()
@@ -1154,7 +1158,7 @@ func (e *Engine) handshake(ctx context.Context, rawConn net.Conn, outbound bool,
 	if err != nil {
 		e.authFailures.Add(1)
 		e.logPreAuthSecurity(ulog.LevelWarn, "sync authentication failed",
-			ulog.String("remote", rawConn.RemoteAddr().String()),
+			ulog.String("remote", remoteAddrString(rawConn)),
 		)
 		sendImmediateError(tlsConn, errCodeAuthFailed, "group secret authentication failed")
 		_ = tlsConn.Close()
@@ -1210,8 +1214,8 @@ func (e *Engine) handshake(ctx context.Context, rawConn net.Conn, outbound bool,
 			e.opts.ProtocolMin, e.opts.ProtocolMax, peerHello.ProtocolMin, peerHello.ProtocolMax)
 		sendImmediateError(tlsConn, errCodeIncompatibleVersion, detail)
 		remoteAddr := dialedAddr
-		if remoteAddr == "" && rawConn != nil && rawConn.RemoteAddr() != nil {
-			remoteAddr = rawConn.RemoteAddr().String()
+		if remoteAddr == "" {
+			remoteAddr = remoteAddrString(rawConn)
 		}
 		e.recordIncompatibleVersion(peerHello.ServerID, peerHello.ServerName, remoteAddr, detail)
 		_ = tlsConn.Close()
@@ -1327,4 +1331,20 @@ func sendImmediateError(conn net.Conn, code, detail string) {
 		_ = conn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
 		_ = writeAll(conn, frame)
 	}
+}
+
+// isPreAuthFrameError reports whether err from readFrameMax represents an invalid
+// pre-authentication wire frame (as opposed to a clean EOF or transport error).
+func isPreAuthFrameError(err error) bool {
+	if errors.Is(err, errFrameTooLarge) ||
+		errors.Is(err, errFrameEmpty) ||
+		errors.Is(err, errFrameNotUTF8) {
+		return true
+	}
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
+		return true
+	}
+	return err != nil && strings.Contains(err.Error(), "wire message missing type")
 }

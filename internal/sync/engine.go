@@ -157,7 +157,7 @@ type Engine struct {
 	invalidBatches      atomic.Uint64
 	duplicateIdentities atomic.Uint64
 
-	// Dedicated rate limiter for pre-authentication handshake security logs.
+	// Dedicated rate limiter for pre-authentication handshake warning and security logs.
 	preAuthLog preAuthLogBucket
 
 	mu             sync.RWMutex
@@ -906,8 +906,8 @@ func (e *Engine) acceptLoop(ctx context.Context, ln net.Listener) {
 		select {
 		case sem <- struct{}{}:
 		default:
-			e.logWarn("sync listener handshake limit reached; rejecting connection",
-				ulog.String("remote", conn.RemoteAddr().String()),
+			e.logPreAuthWarn("sync listener handshake limit reached; rejecting connection",
+				ulog.String("remote", remoteAddrString(conn)),
 			)
 			_ = conn.Close()
 			continue
@@ -2353,4 +2353,18 @@ func (e *Engine) logPreAuthSecurity(level ulog.Level, msg string, fields ...ulog
 		return
 	}
 	e.logSecurity(level, msg, fields...)
+}
+
+func (e *Engine) logPreAuthWarn(msg string, fields ...ulog.Field) {
+	if e.logger == nil || !e.preAuthLog.allow(e.now()) {
+		return
+	}
+	e.logWarn(msg, fields...)
+}
+
+func remoteAddrString(c net.Conn) string {
+	if c == nil || c.RemoteAddr() == nil {
+		return ""
+	}
+	return c.RemoteAddr().String()
 }

@@ -286,3 +286,67 @@ func TestCopyRevealsNoSecret(t *testing.T) {
 		t.Errorf("the copy opened without the key: %v", err)
 	}
 }
+
+func TestMasterKeyBufferHygienePreservesReturnedKey(t *testing.T) {
+	dir := t.TempDir()
+	d, err := openFolder(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.close() }()
+
+	created, err := d.createMasterKey()
+	if err != nil {
+		t.Fatalf("createMasterKey: %v", err)
+	}
+	if len(created) != masterKeySize || bytes.Equal(created, make([]byte, masterKeySize)) {
+		t.Fatalf("createMasterKey returned empty or zeroed key (len=%d)", len(created))
+	}
+
+	readBack, opened, err := d.readMasterKey()
+	if err != nil {
+		t.Fatalf("readMasterKey: %v", err)
+	}
+	if opened {
+		t.Error("newly created master key reported opened=true")
+	}
+	if !bytes.Equal(readBack, created) {
+		t.Fatal("readMasterKey did not match createMasterKey")
+	}
+
+	beforeKeyring := bytes.Clone(readBack)
+	kr, err := newKeyring(readBack)
+	if err != nil {
+		t.Fatalf("newKeyring: %v", err)
+	}
+	if !bytes.Equal(readBack, beforeKeyring) {
+		t.Fatal("newKeyring mutated caller master key slice")
+	}
+	ref := secretRef{kind: "tsig-key", id: []string{"hygiene"}}
+	secret := randomBytes(32)
+	got, err := kr.open(ref, kr.seal(ref, secret))
+	if err != nil || !bytes.Equal(got, secret) {
+		t.Fatalf("keyring seal/open failed after temporary buffer clear: %v", err)
+	}
+
+	// Odd-length 63 hex chars + '\n' (64 bytes total) must fail with ErrKeyInvalid and nil key.
+	oddHex := append(bytes.Repeat([]byte("a"), 2*masterKeySize-1), '\n')
+	writeFile(t, filepath.Join(dir, masterKeyFile), oddHex)
+	if k, _, err := d.readMasterKey(); !errors.Is(err, ErrKeyInvalid) || k != nil {
+		t.Fatalf("odd-length hex master key = (key=%v, err=%v), want (nil, ErrKeyInvalid)", k, err)
+	}
+
+	// Replace failure in createMasterKey clears and returns nil key.
+	dir2 := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir2, masterKeyFile, "blocker"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d2, err := openFolder(dir2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d2.close() }()
+	if k, err := d2.createMasterKey(); !errors.Is(err, ErrIO) || k != nil {
+		t.Fatalf("createMasterKey replace failure = (key=%v, err=%v), want (nil, ErrIO)", k, err)
+	}
+}

@@ -43,6 +43,7 @@ func newKeyring(master []byte) (*keyring, error) {
 	if err != nil {
 		return nil, fmt.Errorf("derive the key of the secrets: %w", err)
 	}
+	defer clear(secretsKey)
 	block, err := aes.NewCipher(secretsKey)
 	if err != nil {
 		return nil, fmt.Errorf("prepare the cipher of the secrets: %w", err)
@@ -55,6 +56,7 @@ func newKeyring(master []byte) (*keyring, error) {
 	if err != nil {
 		return nil, fmt.Errorf("derive the check of the master key: %w", err)
 	}
+	defer clear(id)
 	k := &keyring{secrets: aead}
 	sum := sha256.Sum256(id)
 	copy(k.check[:], id)
@@ -138,22 +140,41 @@ func (d *folder) readMasterKey() (key []byte, opened bool, err error) {
 	if err != nil {
 		return nil, false, fileError("read the master key", err)
 	}
-	key, err = hex.DecodeString(string(bytes.TrimSuffix(content, []byte("\n"))))
-	if err != nil || len(key) != masterKeySize {
+	defer clear(content)
+	trimmed := bytes.TrimSuffix(content, []byte("\n"))
+	decoded := make([]byte, hex.DecodedLen(len(trimmed)))
+	defer func() {
+		if err != nil {
+			clear(decoded)
+			key = nil
+		}
+	}()
+	n, err := hex.Decode(decoded, trimmed)
+	if err != nil || n != masterKeySize {
 		// The error of the decoder shows a character of the key, so it is left out.
 		return nil, false, fmt.Errorf("%w: %s does not hold %d hexadecimal digits", ErrKeyInvalid, masterKeyFile, text)
 	}
 	opened, err = d.restrict(masterKeyFile, info)
-	return key, opened, err
+	return decoded, opened, err
 }
 
 // createMasterKey draws the master key of a new server and returns only after it is safely
 // on disk: from then on, the database may hold data that only this key opens.
-func (d *folder) createMasterKey() ([]byte, error) {
-	key := make([]byte, masterKeySize)
+func (d *folder) createMasterKey() (key []byte, err error) {
+	key = make([]byte, masterKeySize)
 	_, _ = rand.Read(key) // never fails: the program ends if the system has no random source
+	defer func() {
+		if err != nil {
+			clear(key)
+			key = nil
+		}
+	}()
+	encoded := make([]byte, hex.EncodedLen(len(key))+1)
+	defer clear(encoded)
+	hex.Encode(encoded, key)
+	encoded[len(encoded)-1] = '\n'
 	const tmp = masterKeyFile + tmpSuffix
-	if err := d.create(tmp, append(hex.AppendEncode(nil, key), '\n')); err != nil {
+	if err = d.create(tmp, encoded); err != nil {
 		return nil, err
 	}
 	return key, d.replace(tmp, masterKeyFile)
