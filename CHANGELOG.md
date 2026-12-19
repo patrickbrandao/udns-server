@@ -5,6 +5,40 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.3.9] - 2026-12-19
+
+Post-F7 Audit Cycle (`D-0052`) Round 10 hardening and conformance release — verified end-to-end with idle-host
+`make check-full` (all 39 steps and 21/21 fuzz targets passed, 7,478 fuzz corpus inputs; `make mvp` encrypted backup
+under `10,867 QPS` at `221.7 MiB` cgroup `memory.peak`; `make views` `11,186 QPS`, `99.93% <= 5 ms`, cgroup
+`memory.peak` `43.1 MiB`, `28` secrets / `0` leaks).
+
+### Fixed
+
+- **Multi-master sync deferred retries, peer removal safety & debug token redaction (`internal/sync/`, `internal/log/`):**
+  - Updated `retryDeferredBatches` (`internal/sync/engine.go`) to retain deferred batches across transient store/context
+    errors (`store.ErrFull`, `store.ErrIO`, `store.ErrWritesStopped`, `context.DeadlineExceeded`, `context.Canceled`)
+    instead of silently dropping them, and to increment `invalidBatches`, log warnings/security events, record
+    `WarningDuplicateIdentity` when applicable, and close the active peer connection outside `e.mu` on definitive
+    protocol/security errors (`store.ErrDuplicateServerID`, `store.ErrIdentity`, `store.ErrSequence`, `*store.InvalidError`).
+  - Restricted `isPeerRemoved` (`internal/sync/engine.go`) to treat only `errors.Is(err, store.ErrNotFound)` as a missing
+    server record, failing safe (`false`) on transient read errors so healthy peers are never marked removed.
+  - Redacted literal `udns_<id>_<secret>` tokens in `sanitizePlainText` (`internal/log/debug.go`) when HTTP debug
+    logging is active without affecting normal text or snake_case identifiers.
+- **DoT per-source handshake isolation & HTTP listener IPv6 `/56` peer grouping (`internal/server/`, `internal/api/`):**
+  - Replaced the global-only `dotHandshakeSem` in `internal/server/` with `dotHandshakeGate`, enforcing both `8`
+    concurrent TLS handshakes per source network (`/32` IPv4 unmapped, `/56` IPv6) and `64` globally with idempotent
+    cleanup and zero leaks.
+  - Grouped `connections.peers` in `internal/api/listen.go` by `netip.Prefix` (`/32` IPv4 unmapped, `/56` IPv6) with
+    nil-safe `RemoteAddr()` handling while keeping trusted proxy checks on the exact remote address, and short-circuited
+    non-`/api/v1/` paths in `API.find()`.
+- **GeoIP path reload resilience, MCP tool error logging & docs (`cmd/udns-server/`, `internal/mcp/`, `docs/`, `deploy/`):**
+  - Updated `geoipHolder.Reload` (`cmd/udns-server/geoip.go`) to reuse the existing watcher via `SetFile(newFile)` on
+    `SIGHUP` path changes, preserving the last valid MMDB database if the new path is missing or corrupt.
+  - Logged the tool error `code` in `internal/mcp` request logs whenever a tool call returns `isError: true`.
+  - Clarified `udns_tls_cert_renewal_failing` absence in `docs/metrics.md` and per-item `version` in `docs/mcp.md`,
+    recorded `v0.3.8` verification metrics in `docs/performance.md`, and updated documentation and deploy examples to
+    `0.3.9`.
+
 ## [0.3.8] - 2026-12-19
 
 Post-F7 Audit Cycle (`D-0052`) Round 9 hardening and conformance release — verified end-to-end with idle-host
