@@ -15,6 +15,18 @@ edit alone, and [dns.md](dns.md#time-and-memory) the one of DNSSEC.
 | Encrypted backup generation at reference scale | Meets all DNS goals, ≤ 256 MiB | `specs/015` |
 | Split-horizon views (5 views/zone + GeoIP MMDB) | ≥ 10,000 DNS queries/s, ≤ 5 ms | `specs/017` RNF-01 |
 
+## Version `0.3.8` post-F7 verification (`789ab01` / `71d0912`)
+
+Post-F7 audit Round 9 verification on `v0.3.8` (Apple M4 Pro, macOS `Darwin 27.2.0 arm64`, Docker Engine
+`linux/aarch64`, Go `go1.27.5`, idle host, `2026-12-19`):
+
+| Verification | Commit | Workload | Measured result (`v0.3.8`) |
+|---|---|---|---|
+| Full `make check-full` | `789ab01` | All `39/39` steps (unit/integration, browser, containers, `compare`, `validate`, `crash`, `roles`, `load`, `sync`, `acme`, `backup`, `mcp`, `retention`, `mvp`, `views`, `dot-doh`, and `21/21` `fuzz` targets) | `39/39` steps passed in `44m09s` (`0` failures); `21/21` fuzz targets passed with `0` failures and `7,425` corpus entries |
+| `make mvp` (backup under load, `specs/015`) | `789ab01` | 1 CPU / 256 MB, 500 signed zones / 50k records, `udns-server backup create` + `backup verify` during `≥ 10,000 QPS` `DO=1` load (after streaming gzip backup in task `246`) | Encrypted backup under `10,845 QPS` with `cgroup memory.peak=235.7 MiB` (down from `256.0 MiB` in `v0.3.7`) |
+| `make views` (`specs/017` RNF-01 / `C-05`) | `789ab01` | 1 CPU / 256 MB, 40 signed `NSEC3` zones × 5 named views + live MMDB lookups and full secret leak scan (all `7` server `master.key` files + `main_boot`) | `11,181 qps`, `99.96% ≤ 5 ms`, `cgroup memory.peak=43.4 MiB`, `28` secrets checked with `0` leaks |
+| Release `make check` | `71d0912` | Full `make check` suite on `v0.3.8` release preparation | All steps passed (`0` failures); bit-for-bit reproducible `linux/amd64` and `linux/arm64` artifacts published |
+
 ## Version `0.3.7` post-F7 verification (`48d22d1` / `23a35e3`)
 
 Post-F7 audit Round 8 verification on `v0.3.7` (Apple M4 Pro, macOS `Darwin 27.2.0 arm64`, Docker Engine
