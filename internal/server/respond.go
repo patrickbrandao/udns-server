@@ -142,6 +142,11 @@ type Reply struct {
 
 	// tsigBytes is the length of a request that underwent TSIG verification, for rate-limit cost accounting.
 	tsigBytes int
+	// committedUpdate is true only when respondUpdate authenticated, accepted, and committed
+	// a DNS UPDATE with NOERROR (specs/013). Rate limiters must never drop, truncate, close,
+	// or return HTTP 429 for a committed UPDATE reply; they still charge its TSIG cost to the
+	// per-network bucket so subsequent requests trip preAllow before committing.
+	committedUpdate bool
 	// tsig and tsigTime keep what truncateAnswer needs to re-sign a UDP answer truncated by the rate limiter.
 	tsig     *dns.TSIG
 	tsigTime time.Time
@@ -488,13 +493,27 @@ func (l *limiter) refund(source netip.Addr) {
 }
 
 // postAllow enforces the equal-answer limit and charges any TSIG cost beyond the base unit
-// already reserved by preAllow.
+// already reserved by preAllow. A committed DNS UPDATE reply is never dropped so the client
+// always receives NOERROR after persistence (specs/013), while its TSIG cost is still charged
+// to the per-network bucket so subsequent requests trip preAllow before committing.
 func (l *limiter) postAllow(source netip.Addr, r *Reply, preCharged bool) bool {
 	if l == nil || (l.equal.interval == 0 && l.all.interval == 0) || l.isExempt(source) {
 		return true
 	}
 	now := l.now().Sub(l.start)
 	cost := tsigCost(r.tsigBytes)
+	if r.committedUpdate {
+		if l.all.interval > 0 {
+			extra := cost
+			if preCharged {
+				extra = cost - 1
+			}
+			if extra > 0 {
+				l.all.chargeExtra(l.networkKey(source), now, extra)
+			}
+		}
+		return true
+	}
 	if l.equal.interval > 0 && l.equal.countCost(l.key(source, r), now, cost) != pass {
 		if preCharged {
 			if cost > 1 {
@@ -701,6 +720,7 @@ func (r *Responder) respondUpdate(ctx context.Context, a *answer, q Query, key T
 	}
 	switch outcome.rcode {
 	case dns.RCodeNoError:
+		a.reply.committedUpdate = true
 		r.logUpdateApplied(q, plainName(zone.Name()), keyName, outcome.changes)
 	case dns.RCodeRefused, dns.RCodeNotAuth:
 		r.logUpdateRefused(q, plainName(zone.Name()), keyName, outcome.rcode, outcome.reason, hasKey)

@@ -99,20 +99,23 @@ func tsigCost(tsigBytes int) int {
 // the ones that passed the other. So a flood of one name takes 20 answers of its network, and the
 // other names still have the rest.
 func (l *limiter) check(source netip.Addr, r *Reply) verdict {
-	for _, p := range l.exempt {
-		if p.Contains(source) {
-			return pass
-		}
+	if l.isExempt(source) {
+		return pass
 	}
 	now := l.now().Sub(l.start)
 	cost := tsigCost(r.tsigBytes)
+	if r.committedUpdate {
+		if l.all.interval > 0 {
+			l.all.chargeExtra(l.networkKey(source), now, cost)
+		}
+		return pass
+	}
 	v := pass
 	if l.equal.interval > 0 {
 		v = l.equal.countCost(l.key(source, r), now, cost)
 	}
 	if v == pass && l.all.interval > 0 {
-		network := sourceNetwork(source, 24).Addr().As16()
-		v = l.all.countCost(maphash.Bytes(l.seed, network[:]), now, cost)
+		v = l.all.countCost(l.networkKey(source), now, cost)
 	}
 	switch v {
 	case truncate:
@@ -125,6 +128,9 @@ func (l *limiter) check(source netip.Addr, r *Reply) verdict {
 
 // checkPreCharged finishes UDP rate-limit accounting for a reply whose source already passed
 // preAllow (with base cost 1). When preCharged is false it behaves identically to check.
+// A committed DNS UPDATE reply is never truncated or dropped so the client always receives
+// NOERROR after persistence (specs/013), while its TSIG cost is still charged to the
+// per-network bucket so subsequent requests trip preAllow before committing.
 func (l *limiter) checkPreCharged(source netip.Addr, r *Reply, preCharged bool) verdict {
 	if l == nil {
 		return pass
@@ -134,6 +140,12 @@ func (l *limiter) checkPreCharged(source netip.Addr, r *Reply, preCharged bool) 
 	}
 	now := l.now().Sub(l.start)
 	cost := tsigCost(r.tsigBytes)
+	if r.committedUpdate {
+		if !l.isExempt(source) && l.all.interval > 0 && cost > 1 {
+			l.all.chargeExtra(l.networkKey(source), now, cost-1)
+		}
+		return pass
+	}
 	v := pass
 	if l.equal.interval > 0 {
 		v = l.equal.countCost(l.key(source, r), now, cost)

@@ -3209,3 +3209,470 @@ func TestTendFinishedZonesSkipsRedundantViewResign(t *testing.T) {
 		t.Fatalf("expected unfinished gamma default and view to resign after 25h spare wait, got resigned=%v", resigned)
 	}
 }
+
+// buildLargeSignedUpdate constructs a valid TSIG-signed DNS UPDATE adding one TXT record for owner
+// padded to >= 1024 bytes (and <= MaxUDPSize) so tsigCost >= 4 across UDP, TCP, DoT, and DoH.
+func buildLargeSignedUpdate(t testing.TB, cli testTSIGClient, at time.Time, id uint16, owner, val string) (msg, reqMAC []byte) {
+	t.Helper()
+	pad := strings.Repeat("p", 230)
+	txtText := fmt.Sprintf("%q %q %q %q %q", val, pad, pad, pad, pad)
+	raw := buildUpdate(t, id, "example", dns.TypeSOA, dns.ClassIN, &dns.EDNS{UDPSize: MaxUDPSize}, nil, []dns.Record{
+		{
+			Name:  name(t, owner),
+			Type:  dns.TypeTXT,
+			Class: dns.ClassIN,
+			TTL:   60,
+			Data:  mustParseData(t, dns.TypeTXT, txtText, "example"),
+		},
+	})
+	msg, reqMAC = cli.sign(t, raw, at)
+	if len(msg) < 1024 || len(msg) > MaxUDPSize {
+		t.Fatalf("expected large signed UPDATE in [1024, %d], got %d bytes", MaxUDPSize, len(msg))
+	}
+	if got := tsigCost(len(msg)); got < 4 {
+		t.Fatalf("expected large signed UPDATE tsigCost >= 4, got %d (len=%d)", got, len(msg))
+	}
+	return msg, reqMAC
+}
+
+func TestCommittedUpdateFlagAndLimiterSemantics(t *testing.T) {
+	t.Run("committedUpdate flag is set only on accepted NOERROR DNS UPDATE", func(t *testing.T) {
+		env := newUpdateEnv(t)
+		hs := &hookStore{Store: env.store}
+		uh := NewUpdateHandler(hs, env.auth, &logs{})
+		if su, ok := uh.(*storeUpdater); ok {
+			su.now = env.now
+		}
+		env.resp.update = uh
+
+		edKey := env.addKey("ed-flag.example", "example", "editor", dns.TSIGHMACSHA256, false, "")
+		otherKey := env.addKey("oth-flag.other", "other", "admin", dns.TSIGHMACSHA256, false, "")
+		unknownKey, _ := newTSIGClient(t, "unk-flag.example", dns.TSIGHMACSHA256)
+		txt := mustParseData(t, dns.TypeTXT, `"v1"`, "example")
+
+		// 1. Committed UPDATE -> NOERROR with committedUpdate == true.
+		rep, _ := env.sendUpdate(edKey, TCP, "example", nil, []dns.Record{
+			{Name: name(t, "flag-ok.example"), Type: dns.TypeTXT, Class: dns.ClassIN, TTL: 60, Data: txt},
+		})
+		if rep.RCode != dns.RCodeNoError || !rep.committedUpdate {
+			t.Fatalf("committed UPDATE: rcode=%s committedUpdate=%v, want NOERROR/true", rep.RCode, rep.committedUpdate)
+		}
+
+		// 2. Accepted no-op UPDATE -> NOERROR with committedUpdate == true.
+		rep, _ = env.sendUpdate(edKey, UDP, "example", nil, []dns.Record{
+			{Name: name(t, "flag-absent.example"), Type: dns.TypeTXT, Class: dns.ClassANY},
+		})
+		if rep.RCode != dns.RCodeNoError || !rep.committedUpdate {
+			t.Fatalf("no-op UPDATE: rcode=%s committedUpdate=%v, want NOERROR/true", rep.RCode, rep.committedUpdate)
+		}
+
+		// 3. Normal QUERY (NOERROR) -> committedUpdate == false.
+		qRep := respond(t, env.resp, ask("www.example", dns.TypeA).pack(t), UDP)
+		if qRep.RCode != dns.RCodeNoError || qRep.committedUpdate {
+			t.Fatalf("normal QUERY: rcode=%s committedUpdate=%v, want NOERROR/false", qRep.RCode, qRep.committedUpdate)
+		}
+
+		// 4. Unsigned UPDATE -> REFUSED with committedUpdate == false.
+		rawUnsigned := buildUpdate(t, 0x6001, "example", dns.TypeSOA, dns.ClassIN, nil, nil, nil)
+		if r := respond(t, env.resp, rawUnsigned, UDP); r.RCode != dns.RCodeRefused || r.committedUpdate {
+			t.Fatalf("unsigned UPDATE: rcode=%s committedUpdate=%v, want REFUSED/false", r.RCode, r.committedUpdate)
+		}
+
+		// 5. Invalid TSIG UPDATE -> NOTAUTH with committedUpdate == false.
+		badSigned, _ := unknownKey.sign(t, rawUnsigned, env.tick())
+		if r := respond(t, env.resp, badSigned, TCP); r.RCode != dns.RCodeNotAuth || r.committedUpdate {
+			t.Fatalf("invalid TSIG UPDATE: rcode=%s committedUpdate=%v, want NOTAUTH/false", r.RCode, r.committedUpdate)
+		}
+
+		// 6. Out-of-scope UPDATE -> REFUSED with committedUpdate == false.
+		if r, _ := env.sendUpdate(otherKey, TCP, "example", nil, []dns.Record{
+			{Name: name(t, "flag-refused.example"), Type: dns.TypeTXT, Class: dns.ClassIN, TTL: 60, Data: txt},
+		}); r.RCode != dns.RCodeRefused || r.committedUpdate {
+			t.Fatalf("out-of-scope UPDATE: rcode=%s committedUpdate=%v, want REFUSED/false", r.RCode, r.committedUpdate)
+		}
+
+		// 7. Unhosted zone UPDATE -> NOTAUTH with committedUpdate == false.
+		if r, _ := env.sendUpdate(edKey, UDP, "missing.test", nil, nil); r.RCode != dns.RCodeNotAuth || r.committedUpdate {
+			t.Fatalf("unhosted zone UPDATE: rcode=%s committedUpdate=%v, want NOTAUTH/false", r.RCode, r.committedUpdate)
+		}
+
+		// 8. Failed prerequisite UPDATE -> NXDOMAIN with committedUpdate == false.
+		if r, _ := env.sendUpdate(edKey, UDP, "example", []dns.Record{
+			{Name: name(t, "missing-prereq.example"), Type: dns.TypeANY, Class: dns.ClassANY},
+		}, nil); r.RCode != dns.RCodeNXDomain || r.committedUpdate {
+			t.Fatalf("failed prereq UPDATE: rcode=%s committedUpdate=%v, want NXDOMAIN/false", r.RCode, r.committedUpdate)
+		}
+
+		// 9. Malformed UPDATE -> FORMERR with committedUpdate == false.
+		rawBadZone := buildUpdate(t, 0x6002, "example", dns.TypeA, dns.ClassIN, nil, nil, nil)
+		signedBadZone, _ := edKey.sign(t, rawBadZone, env.tick())
+		if r := respond(t, env.resp, signedBadZone, UDP); r.RCode != dns.RCodeFormErr || r.committedUpdate {
+			t.Fatalf("malformed UPDATE: rcode=%s committedUpdate=%v, want FORMERR/false", r.RCode, r.committedUpdate)
+		}
+
+		// 10. Storage failure UPDATE -> SERVFAIL with committedUpdate == false.
+		hs.writesErr = store.ErrWritesStopped
+		rFail, _ := env.sendUpdate(edKey, TCP, "example", nil, []dns.Record{
+			{Name: name(t, "flag-servfail.example"), Type: dns.TypeTXT, Class: dns.ClassIN, TTL: 60, Data: txt},
+		})
+		hs.writesErr = nil
+		if rFail.RCode != dns.RCodeServFail || rFail.committedUpdate {
+			t.Fatalf("writes-stopped UPDATE: rcode=%s committedUpdate=%v, want SERVFAIL/false", rFail.RCode, rFail.committedUpdate)
+		}
+	})
+
+	t.Run("postAllow, checkPreCharged, and check never drop committedUpdate while still charging TSIG cost to network bucket", func(t *testing.T) {
+		src := netip.MustParseAddr("192.0.2.50")
+		exemptIP := netip.MustParseAddr("198.51.100.50")
+		exemptPrefix := netip.MustParsePrefix("198.51.100.0/24")
+		committed := Reply{RCode: dns.RCodeNoError, tsigBytes: 1100, committedUpdate: true} // cost = 4
+
+		// 1. postAllow with preCharged=true: bypasses equal=2, charges cost-1=3 to all=10 -> 3 pass (total 12 > 10), 4th preAllow blocked.
+		lim, _ := newTestLimits(2, 10, exemptPrefix)
+		for i := range 3 {
+			pc, ok := lim.preAllow(src)
+			if !pc || !ok {
+				t.Fatalf("postAllow preCharged #%d: preAllow=(%v, %v), want (true, true)", i+1, pc, ok)
+			}
+			if !lim.postAllow(src, &committed, pc) {
+				t.Fatalf("postAllow preCharged #%d dropped committed UPDATE", i+1)
+			}
+		}
+		if lim.dropped.Load() != 0 {
+			t.Fatalf("postAllow preCharged dropped=%d, want 0", lim.dropped.Load())
+		}
+		if _, allowed := lim.preAllow(src); allowed {
+			t.Fatal("postAllow did not charge extra TSIG cost to network bucket: 4th preAllow unexpectedly allowed")
+		}
+		// Exempt source is never charged or limited.
+		for range 10 {
+			if !lim.postAllow(exemptIP, &committed, false) {
+				t.Fatal("postAllow dropped exempt committed UPDATE")
+			}
+			if pc, ok := lim.preAllow(exemptIP); pc || !ok {
+				t.Fatalf("exempt preAllow=(%v, %v), want (false, true)", pc, ok)
+			}
+		}
+
+		// 2. postAllow with preCharged=false: charges full cost=4 to all=10 -> after 3 calls (12 > 10), preAllow blocks.
+		limNoPC, _ := newTestLimits(2, 10)
+		for i := range 3 {
+			if !limNoPC.postAllow(src, &committed, false) {
+				t.Fatalf("postAllow !preCharged #%d dropped committed UPDATE", i+1)
+			}
+		}
+		if limNoPC.dropped.Load() != 0 {
+			t.Fatalf("postAllow !preCharged dropped=%d, want 0", limNoPC.dropped.Load())
+		}
+		if _, allowed := limNoPC.preAllow(src); allowed {
+			t.Fatal("postAllow !preCharged did not charge full TSIG cost to network bucket")
+		}
+
+		// 3. postAllow equal-only (all=0): never drops committedUpdate even well past equal=2.
+		limEqOnly, _ := newTestLimits(2, 0)
+		for i := range 15 {
+			if !limEqOnly.postAllow(src, &committed, false) {
+				t.Fatalf("postAllow equal-only #%d dropped committed UPDATE", i+1)
+			}
+		}
+		if limEqOnly.dropped.Load() != 0 {
+			t.Fatalf("postAllow equal-only dropped=%d, want 0", limEqOnly.dropped.Load())
+		}
+
+		// 4. checkPreCharged with preCharged=true: bypasses equal=2, charges cost-1=3 to all=10 -> 3 pass, 4th preAllow blocked.
+		limUDP, _ := newTestLimits(2, 10, exemptPrefix)
+		for i := range 3 {
+			pc, ok := limUDP.preAllow(src)
+			if !pc || !ok {
+				t.Fatalf("checkPreCharged #%d: preAllow=(%v, %v), want (true, true)", i+1, pc, ok)
+			}
+			if v := limUDP.checkPreCharged(src, &committed, pc); v != pass {
+				t.Fatalf("checkPreCharged #%d = %v, want pass", i+1, v)
+			}
+		}
+		if limUDP.truncated.Load() != 0 || limUDP.dropped.Load() != 0 {
+			t.Fatalf("checkPreCharged truncated=%d dropped=%d, want 0/0", limUDP.truncated.Load(), limUDP.dropped.Load())
+		}
+		if _, allowed := limUDP.preAllow(src); allowed {
+			t.Fatal("checkPreCharged did not charge extra TSIG cost to network bucket: 4th preAllow unexpectedly allowed")
+		}
+		for range 10 {
+			if v := limUDP.checkPreCharged(exemptIP, &committed, true); v != pass {
+				t.Fatalf("checkPreCharged exempt = %v, want pass", v)
+			}
+			if v := limUDP.checkPreCharged(exemptIP, &committed, false); v != pass {
+				t.Fatalf("check exempt = %v, want pass", v)
+			}
+		}
+
+		// 5. checkPreCharged with preCharged=false (delegates to check): charges full cost=4 to all=10 -> 3 pass, next preAllow blocked.
+		limUDPNoPC, _ := newTestLimits(2, 10)
+		for i := range 3 {
+			if v := limUDPNoPC.checkPreCharged(src, &committed, false); v != pass {
+				t.Fatalf("checkPreCharged !preCharged #%d = %v, want pass", i+1, v)
+			}
+		}
+		if limUDPNoPC.truncated.Load() != 0 || limUDPNoPC.dropped.Load() != 0 {
+			t.Fatalf("checkPreCharged !preCharged truncated=%d dropped=%d, want 0/0", limUDPNoPC.truncated.Load(), limUDPNoPC.dropped.Load())
+		}
+		if _, allowed := limUDPNoPC.preAllow(src); allowed {
+			t.Fatal("check did not charge full TSIG cost to network bucket")
+		}
+
+		// 6. checkPreCharged equal-only (all=0): never truncates or drops committedUpdate.
+		limUDPEqOnly, _ := newTestLimits(2, 0)
+		for i := range 15 {
+			if v := limUDPEqOnly.checkPreCharged(src, &committed, false); v != pass {
+				t.Fatalf("checkPreCharged equal-only #%d = %v, want pass", i+1, v)
+			}
+		}
+		if limUDPEqOnly.truncated.Load() != 0 || limUDPEqOnly.dropped.Load() != 0 {
+			t.Fatalf("checkPreCharged equal-only truncated=%d dropped=%d, want 0/0", limUDPEqOnly.truncated.Load(), limUDPEqOnly.dropped.Load())
+		}
+	})
+}
+
+func TestCommittedUpdateNeverDroppedTCPAndUDP(t *testing.T) {
+	// 1. Burst of 15 valid large (>= 1024 B, tsigCost >= 4) TSIG-signed UPDATEs over TCP and UDP
+	// under RateLimit=4, RateLimit=20 (RateLimitNetwork=200), and equal-only (RateLimit=4, RateLimitNetwork=0):
+	// every single committed UPDATE (15/15) must receive NOERROR without connection drop, TC=1, or silent drop.
+	for _, cfg := range []struct {
+		label      string
+		rateLimit  int
+		networkLim int
+	}{
+		{"equal=4 network=200", 4, 200},
+		{"equal=20 network=200", 20, 200},
+		{"equal=4 network=0", 4, 0},
+	} {
+		t.Run("burst 15 over TCP and UDP "+cfg.label, func(t *testing.T) {
+			env := newUpdateEnv(t)
+			clock := &sharedClock{t: time.Unix(1_800_000_000, 0).UTC()}
+			env.nowSec.Store(clock.now().Unix())
+			env.resp.now = clock.now
+			if su, ok := env.resp.update.(*storeUpdater); ok {
+				su.now = clock.now
+			}
+			env.resp.replay.reset(clock.now().Add(-time.Second))
+			edCli := env.addKey("burst-ed.example", "example", "editor", dns.TSIGHMACSHA256, false, "")
+
+			tun := testTuning()
+			tun.now = clock.now
+			l := startAt(t, Options{
+				Address:          "127.0.0.1:0",
+				Handler:          env.resp.Respond,
+				RateLimit:        cfg.rateLimit,
+				RateLimitNetwork: cfg.networkLim,
+			}, tun)
+
+			// TCP: 15/15 on a single persistent connection without closing it.
+			tcpConn := dial(t, l, "tcp")
+			for i := range 15 {
+				owner := fmt.Sprintf("tcp-burst-%d.example", i)
+				val := fmt.Sprintf("tcp-val-%d", i)
+				msg, mac := buildLargeSignedUpdate(t, edCli, clock.now(), uint16(100+i), owner, val)
+				ans := tcpConn.ask(msg)
+				var rm dns.Message
+				must(t, rm.Unpack(ans))
+				if rm.Header.RCode != dns.RCodeNoError || rm.Header.Truncated {
+					t.Fatalf("TCP burst #%d: rcode=%s tc=%v, want NOERROR/false", i+1, rm.Header.RCode, rm.Header.Truncated)
+				}
+				edCli.verifyAnswer(t, ans, mac, 0)
+			}
+			// Connection must still be open and serving normal queries after all 15 committed UPDATEs.
+			if got := show(t, tcpConn.ask(ask("tcp-burst-14.example", dns.TypeTXT).pack(t))); !strings.Contains(got, `"tcp-val-14"`) {
+				t.Fatalf("TCP post-burst query on same connection: %s", got)
+			}
+
+			// UDP: 15/15 without TC=1 or silent drop.
+			udpConn := dial(t, l, "udp")
+			for i := range 15 {
+				owner := fmt.Sprintf("udp-burst-%d.example", i)
+				val := fmt.Sprintf("udp-val-%d", i)
+				msg, mac := buildLargeSignedUpdate(t, edCli, clock.now(), uint16(200+i), owner, val)
+				ans := udpConn.ask(msg)
+				var rm dns.Message
+				must(t, rm.Unpack(ans))
+				if rm.Header.RCode != dns.RCodeNoError || rm.Header.Truncated {
+					t.Fatalf("UDP burst #%d: rcode=%s tc=%v, want NOERROR/false", i+1, rm.Header.RCode, rm.Header.Truncated)
+				}
+				edCli.verifyAnswer(t, ans, mac, 0)
+			}
+
+			if s := l.Stats(); s.AnswersDropped != 0 || s.AnswersTruncated != 0 {
+				t.Fatalf("burst stats: dropped=%d truncated=%d, want 0/0", s.AnswersDropped, s.AnswersTruncated)
+			}
+			// Verify all 30 committed records exist in SQLite-backed zones.
+			for i := range 15 {
+				for _, prefix := range []string{"tcp", "udp"} {
+					owner := fmt.Sprintf("%s-burst-%d.example", prefix, i)
+					want := fmt.Sprintf(`"%s-val-%d"`, prefix, i)
+					got := show(t, respond(t, env.resp, ask(owner, dns.TypeTXT).pack(t), TCP).Message)
+					if !strings.Contains(got, want) {
+						t.Fatalf("committed record %s missing in store: %s", owner, got)
+					}
+				}
+			}
+		})
+	}
+
+	// 2. Extra TSIG cost of committed UPDATEs is still debited against l.all so exceeding
+	// RateLimitNetwork blocks the next UPDATE in preAllow BEFORE writing to SQLite.
+	t.Run("TSIG extra cost blocks subsequent UPDATE in preAllow before SQLite commit over TCP and UDP", func(t *testing.T) {
+		env := newUpdateEnv(t)
+		clock := &sharedClock{t: time.Unix(1_800_000_000, 0).UTC()}
+		env.nowSec.Store(clock.now().Unix())
+		env.resp.now = clock.now
+		if su, ok := env.resp.update.(*storeUpdater); ok {
+			su.now = clock.now
+		}
+		env.resp.replay.reset(clock.now().Add(-time.Second))
+		edCli := env.addKey("netcap-ed.example", "example", "editor", dns.TSIGHMACSHA256, false, "")
+
+		tun := testTuning()
+		tun.now = clock.now
+		l := startAt(t, Options{
+			Address:          "127.0.0.1:0",
+			Handler:          env.resp.Respond,
+			RateLimit:        4,
+			RateLimitNetwork: 10, // 3 large UPDATEs at tsigCost=4 debit 12 > 10 -> 4th must trip preAllow!
+		}, tun)
+
+		// TCP: 3 large UPDATEs commit and receive NOERROR; 4th trips preAllow with ZERO SQLite write.
+		tcpConn := dial(t, l, "tcp")
+		for i := range 3 {
+			owner := fmt.Sprintf("tcp-ok-%d.example", i)
+			msg, mac := buildLargeSignedUpdate(t, edCli, clock.now(), uint16(300+i), owner, "ok")
+			ans := tcpConn.ask(msg)
+			var rm dns.Message
+			must(t, rm.Unpack(ans))
+			if rm.Header.RCode != dns.RCodeNoError {
+				t.Fatalf("TCP committed #%d: rcode=%s, want NOERROR", i+1, rm.Header.RCode)
+			}
+			edCli.verifyAnswer(t, ans, mac, 0)
+		}
+		blockedTCP, _ := buildLargeSignedUpdate(t, edCli, clock.now(), 399, "blocked-tcp.example", "must-not-write")
+		tcpConn.send(blockedTCP)
+		if _, err := tcpConn.Read(make([]byte, 64)); err == nil {
+			t.Fatal("expected 4th TCP UPDATE exceeding RateLimitNetwork via TSIG cost to be dropped in preAllow")
+		}
+		eventually(t, "4th TCP UPDATE pre-dropped", func() bool {
+			return l.tcpUpdateLimiter.dropped.Load() == 1
+		})
+		if got := show(t, respond(t, env.resp, ask("blocked-tcp.example", dns.TypeTXT).pack(t), UDP).Message); !strings.HasPrefix(got, "NXDOMAIN") {
+			t.Fatalf("preAllow-blocked TCP UPDATE unexpectedly wrote to SQLite: %s", got)
+		}
+
+		// UDP: 3 large UPDATEs commit and receive NOERROR; 4th trips preAllow with ZERO SQLite write.
+		udpConn := dial(t, l, "udp")
+		for i := range 3 {
+			owner := fmt.Sprintf("udp-ok-%d.example", i)
+			msg, mac := buildLargeSignedUpdate(t, edCli, clock.now(), uint16(400+i), owner, "ok")
+			ans := udpConn.ask(msg)
+			var rm dns.Message
+			must(t, rm.Unpack(ans))
+			if rm.Header.RCode != dns.RCodeNoError || rm.Header.Truncated {
+				t.Fatalf("UDP committed #%d: rcode=%s tc=%v, want NOERROR/false", i+1, rm.Header.RCode, rm.Header.Truncated)
+			}
+			edCli.verifyAnswer(t, ans, mac, 0)
+		}
+		blockedUDP, _ := buildLargeSignedUpdate(t, edCli, clock.now(), 499, "blocked-udp.example", "must-not-write")
+		udpConn.send(blockedUDP)
+		eventually(t, "4th UDP UPDATE pre-dropped", func() bool {
+			return l.limiter.dropped.Load() == 1
+		})
+		if got := show(t, respond(t, env.resp, ask("blocked-udp.example", dns.TypeTXT).pack(t), UDP).Message); !strings.HasPrefix(got, "NXDOMAIN") {
+			t.Fatalf("preAllow-blocked UDP UPDATE unexpectedly wrote to SQLite: %s", got)
+		}
+	})
+
+	// 3. Refused/invalid UPDATEs (REFUSED and NOTAUTH) remain rate-limited by equal + all over TCP and UDP.
+	t.Run("refused and NOTAUTH UPDATEs remain rate-limited by equal bucket over TCP and UDP", func(t *testing.T) {
+		env := newUpdateEnv(t)
+		clock := &sharedClock{t: time.Unix(1_800_000_000, 0).UTC()}
+		env.nowSec.Store(clock.now().Unix())
+		env.resp.now = clock.now
+		if su, ok := env.resp.update.(*storeUpdater); ok {
+			su.now = clock.now
+		}
+		env.resp.replay.reset(clock.now().Add(-time.Second))
+		otherCli := env.addKey("ref-oth.other", "other", "admin", dns.TSIGHMACSHA256, false, "")
+		unknownCli, _ := newTSIGClient(t, "ref-unk.example", dns.TSIGHMACSHA256)
+
+		tun := testTuning()
+		tun.now = clock.now
+		l := startAt(t, Options{
+			Address:          "127.0.0.1:0",
+			Handler:          env.resp.Respond,
+			RateLimit:        4, // small signed UPDATE has tsigCost=2 -> 2 pass per equal key, 3rd limited
+			RateLimitNetwork: 200,
+		}, tun)
+
+		makeSmall := func(cli testTSIGClient, id uint16) []byte {
+			raw := buildUpdate(t, id, "example", dns.TypeSOA, dns.ClassIN, nil, nil, nil)
+			signed, _ := cli.sign(t, raw, clock.now())
+			return signed
+		}
+
+		// TCP REFUSED: 2 pass, 3rd dropped by equal.
+		cRef := dial(t, l, "tcp")
+		for i := range 2 {
+			rep := cRef.ask(makeSmall(otherCli, uint16(500+i)))
+			if dns.RCode(rep[3]&0xf) != dns.RCodeRefused {
+				t.Fatalf("TCP REFUSED #%d: rcode=%s, want REFUSED", i+1, dns.RCode(rep[3]&0xf))
+			}
+		}
+		cRef.send(makeSmall(otherCli, 502))
+		if _, err := cRef.Read(make([]byte, 64)); err == nil {
+			t.Fatal("expected 3rd TCP REFUSED UPDATE to be dropped by equal limit")
+		}
+		eventually(t, "TCP REFUSED equal drop", func() bool { return l.tcpUpdateLimiter.dropped.Load() == 1 })
+
+		// TCP NOTAUTH: 2 pass, 3rd dropped by equal.
+		cNotAuth := dial(t, l, "tcp")
+		for i := range 2 {
+			rep := cNotAuth.ask(makeSmall(unknownCli, uint16(510+i)))
+			if dns.RCode(rep[3]&0xf) != dns.RCodeNotAuth {
+				t.Fatalf("TCP NOTAUTH #%d: rcode=%s, want NOTAUTH", i+1, dns.RCode(rep[3]&0xf))
+			}
+		}
+		cNotAuth.send(makeSmall(unknownCli, 512))
+		if _, err := cNotAuth.Read(make([]byte, 64)); err == nil {
+			t.Fatal("expected 3rd TCP NOTAUTH UPDATE to be dropped by equal limit")
+		}
+		eventually(t, "TCP NOTAUTH equal drop", func() bool { return l.tcpUpdateLimiter.dropped.Load() == 2 })
+
+		// UDP REFUSED: 2 pass, 3rd TC=1, 4th dropped by equal.
+		udp := dial(t, l, "udp")
+		for i := range 2 {
+			rep := udp.ask(makeSmall(otherCli, uint16(520+i)))
+			if dns.RCode(rep[3]&0xf) != dns.RCodeRefused || rep[2]&0x02 != 0 {
+				t.Fatalf("UDP REFUSED #%d: rcode=%s tc=%v", i+1, dns.RCode(rep[3]&0xf), rep[2]&0x02 != 0)
+			}
+		}
+		repTC := udp.ask(makeSmall(otherCli, 522))
+		if dns.RCode(repTC[3]&0xf) != dns.RCodeRefused || repTC[2]&0x02 == 0 {
+			t.Fatalf("3rd UDP REFUSED: rcode=%s tc=%v, want REFUSED/true", dns.RCode(repTC[3]&0xf), repTC[2]&0x02 != 0)
+		}
+		udp.send(makeSmall(otherCli, 523))
+		eventually(t, "UDP REFUSED equal drop", func() bool {
+			return l.limiter.truncated.Load() == 1 && l.limiter.dropped.Load() == 1
+		})
+
+		// UDP NOTAUTH: 2 pass, 3rd TC=1, 4th dropped by equal.
+		for i := range 2 {
+			rep := udp.ask(makeSmall(unknownCli, uint16(530+i)))
+			if dns.RCode(rep[3]&0xf) != dns.RCodeNotAuth || rep[2]&0x02 != 0 {
+				t.Fatalf("UDP NOTAUTH #%d: rcode=%s tc=%v", i+1, dns.RCode(rep[3]&0xf), rep[2]&0x02 != 0)
+			}
+		}
+		repNotAuthTC := udp.ask(makeSmall(unknownCli, 532))
+		if dns.RCode(repNotAuthTC[3]&0xf) != dns.RCodeNotAuth || repNotAuthTC[2]&0x02 == 0 {
+			t.Fatalf("3rd UDP NOTAUTH: rcode=%s tc=%v, want NOTAUTH/true", dns.RCode(repNotAuthTC[3]&0xf), repNotAuthTC[2]&0x02 != 0)
+		}
+		udp.send(makeSmall(unknownCli, 533))
+		eventually(t, "UDP NOTAUTH equal drop", func() bool {
+			return l.limiter.truncated.Load() == 2 && l.limiter.dropped.Load() == 2
+		})
+	})
+}

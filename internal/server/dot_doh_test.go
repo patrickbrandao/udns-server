@@ -2690,3 +2690,282 @@ func TestDoTUpdatePreEnqueueRateLimitAndPerSourceCap(t *testing.T) {
 		})
 	})
 }
+
+func TestCommittedUpdateNeverDroppedDoTAndDoH(t *testing.T) {
+	cert := testSelfSignedCert(t, "commit-upd.example")
+
+	// 1. Burst of 15 valid large (>= 1024 B, tsigCost >= 4) TSIG-signed UPDATEs over DoT and DoH
+	// under RateLimit=4, RateLimit=20 (RateLimitNetwork=200), and equal-only (RateLimit=4, RateLimitNetwork=0):
+	// all 15/15 must receive NOERROR without closing the DoT connection or returning HTTP 429 on DoH.
+	for _, cfg := range []struct {
+		label      string
+		rateLimit  int
+		networkLim int
+	}{
+		{"equal=4 network=200", 4, 200},
+		{"equal=20 network=200", 20, 200},
+		{"equal=4 network=0", 4, 0},
+	} {
+		t.Run("burst 15 over DoT and DoH "+cfg.label, func(t *testing.T) {
+			env := newUpdateEnv(t)
+			clock := &sharedClock{t: time.Unix(1_800_000_000, 0).UTC()}
+			env.nowSec.Store(clock.now().Unix())
+			if su, ok := env.resp.update.(*storeUpdater); ok {
+				su.now = clock.now
+			}
+			edCli := env.addKey("dot-doh-ed.example", "example", "editor", dns.TSIGHMACSHA256, false, "")
+			dohResp := NewResponderWithOptions(ResponderOptions{
+				Source:           env.store,
+				Logger:           &logs{},
+				Keys:             env.keys,
+				Update:           env.resp.update,
+				Now:              clock.now,
+				RateLimit:        cfg.rateLimit,
+				RateLimitNetwork: cfg.networkLim,
+			})
+			dohResp.replay.reset(clock.now().Add(-time.Second))
+
+			tun := testTuning()
+			tun.now = clock.now
+			l := startAt(t, Options{
+				DoTAddress:       "127.0.0.1:0",
+				TLSConfig:        testDoTTLSConfig(&cert),
+				Handler:          dohResp.Respond,
+				RateLimit:        cfg.rateLimit,
+				RateLimitNetwork: cfg.networkLim,
+			}, tun)
+
+			// DoT: 15/15 on a single persistent TLS stream without closing it.
+			c := dialDoT(t, l.DoTAddrs()[0], nil)
+			for i := range 15 {
+				owner := fmt.Sprintf("dot-burst-%d.example", i)
+				val := fmt.Sprintf("dot-val-%d", i)
+				msg, mac := buildLargeSignedUpdate(t, edCli, clock.now(), uint16(600+i), owner, val)
+				ans := dotAsk(t, c, msg)
+				var rm dns.Message
+				must(t, rm.Unpack(ans))
+				if rm.Header.RCode != dns.RCodeNoError || rm.Header.Truncated {
+					t.Fatalf("DoT burst #%d: rcode=%s tc=%v, want NOERROR/false", i+1, rm.Header.RCode, rm.Header.Truncated)
+				}
+				edCli.verifyAnswer(t, ans, mac, 0)
+			}
+			// Stream remains open and serves normal queries immediately after all 15 committed UPDATEs.
+			if got := show(t, dotAsk(t, c, ask("dot-burst-14.example", dns.TypeTXT).pack(t))); !strings.Contains(got, `"dot-val-14"`) {
+				t.Fatalf("DoT post-burst query on same stream: %s", got)
+			}
+			if got := l.Stats().AnswersDropped; got != 0 {
+				t.Fatalf("DoT burst AnswersDropped=%d, want 0", got)
+			}
+
+			// DoH: 15/15 return (rep, limited=false, ok=true) with NOERROR and zero HTTP 429s.
+			dohSrc := netip.MustParseAddr("192.0.2.80")
+			for i := range 15 {
+				owner := fmt.Sprintf("doh-burst-%d.example", i)
+				val := fmt.Sprintf("doh-val-%d", i)
+				msg, mac := buildLargeSignedUpdate(t, edCli, clock.now(), uint16(700+i), owner, val)
+				ans, limited, ok := dohResp.RespondDoH(t.Context(), dohSrc, 44300, msg)
+				if !ok || limited || len(ans) == 0 {
+					t.Fatalf("DoH burst #%d: ok=%v limited=%v len=%d, want (true, false, >0)", i+1, ok, limited, len(ans))
+				}
+				var rm dns.Message
+				must(t, rm.Unpack(ans))
+				if rm.Header.RCode != dns.RCodeNoError || rm.Header.Truncated {
+					t.Fatalf("DoH burst #%d: rcode=%s tc=%v, want NOERROR/false", i+1, rm.Header.RCode, rm.Header.Truncated)
+				}
+				edCli.verifyAnswer(t, ans, mac, 0)
+			}
+			if got := dohResp.DoHStats().AnswersDropped; got != 0 {
+				t.Fatalf("DoH burst AnswersDropped=%d, want 0", got)
+			}
+
+			// Verify all 30 committed records exist in SQLite-backed zones.
+			for i := range 15 {
+				for _, prefix := range []string{"dot", "doh"} {
+					owner := fmt.Sprintf("%s-burst-%d.example", prefix, i)
+					want := fmt.Sprintf(`"%s-val-%d"`, prefix, i)
+					got := show(t, respond(t, dohResp, ask(owner, dns.TypeTXT).pack(t), TCP).Message)
+					if !strings.Contains(got, want) {
+						t.Fatalf("committed record %s missing in store: %s", owner, got)
+					}
+				}
+			}
+		})
+	}
+
+	// 2. Extra TSIG cost of committed UPDATEs is still debited against l.all so exceeding
+	// RateLimitNetwork blocks the next UPDATE in preAllow BEFORE writing to SQLite.
+	t.Run("TSIG extra cost blocks subsequent UPDATE in preAllow before SQLite commit over DoT and DoH", func(t *testing.T) {
+		env := newUpdateEnv(t)
+		clock := &sharedClock{t: time.Unix(1_800_000_000, 0).UTC()}
+		env.nowSec.Store(clock.now().Unix())
+		if su, ok := env.resp.update.(*storeUpdater); ok {
+			su.now = clock.now
+		}
+		edCli := env.addKey("dot-doh-cap.example", "example", "editor", dns.TSIGHMACSHA256, false, "")
+		dohResp := NewResponderWithOptions(ResponderOptions{
+			Source:           env.store,
+			Logger:           &logs{},
+			Keys:             env.keys,
+			Update:           env.resp.update,
+			Now:              clock.now,
+			RateLimit:        4,
+			RateLimitNetwork: 10, // 3 large UPDATEs at tsigCost=4 debit 12 > 10 -> 4th must trip preAllow!
+		})
+		dohResp.replay.reset(clock.now().Add(-time.Second))
+
+		tun := testTuning()
+		tun.now = clock.now
+		l := startAt(t, Options{
+			DoTAddress:       "127.0.0.1:0",
+			TLSConfig:        testDoTTLSConfig(&cert),
+			Handler:          dohResp.Respond,
+			RateLimit:        4,
+			RateLimitNetwork: 10,
+		}, tun)
+
+		// DoT: 3 large UPDATEs commit and receive NOERROR; 4th trips preAllow with ZERO SQLite write.
+		c := dialDoT(t, l.DoTAddrs()[0], nil)
+		for i := range 3 {
+			owner := fmt.Sprintf("dot-ok-%d.example", i)
+			msg, mac := buildLargeSignedUpdate(t, edCli, clock.now(), uint16(800+i), owner, "ok")
+			ans := dotAsk(t, c, msg)
+			var rm dns.Message
+			must(t, rm.Unpack(ans))
+			if rm.Header.RCode != dns.RCodeNoError {
+				t.Fatalf("DoT committed #%d: rcode=%s, want NOERROR", i+1, rm.Header.RCode)
+			}
+			edCli.verifyAnswer(t, ans, mac, 0)
+		}
+		blockedDoT, _ := buildLargeSignedUpdate(t, edCli, clock.now(), 899, "blocked-dot.example", "must-not-write")
+		dotSend(t, c, blockedDoT)
+		if _, err := c.Read(make([]byte, 64)); err == nil {
+			t.Fatal("expected 4th DoT UPDATE exceeding RateLimitNetwork via TSIG cost to be dropped in preAllow")
+		}
+		eventually(t, "4th DoT UPDATE pre-dropped", func() bool {
+			return l.dotLimiter.dropped.Load() == 1
+		})
+		if got := show(t, respond(t, dohResp, ask("blocked-dot.example", dns.TypeTXT).pack(t), UDP).Message); !strings.HasPrefix(got, "NXDOMAIN") {
+			t.Fatalf("preAllow-blocked DoT UPDATE unexpectedly wrote to SQLite: %s", got)
+		}
+
+		// DoH: 3 large UPDATEs commit and receive NOERROR; 4th returns HTTP 429 (limited=true) with ZERO SQLite write.
+		dohSrc := netip.MustParseAddr("192.0.2.81")
+		for i := range 3 {
+			owner := fmt.Sprintf("doh-ok-%d.example", i)
+			msg, mac := buildLargeSignedUpdate(t, edCli, clock.now(), uint16(900+i), owner, "ok")
+			ans, limited, ok := dohResp.RespondDoH(t.Context(), dohSrc, 44301, msg)
+			if !ok || limited || len(ans) == 0 {
+				t.Fatalf("DoH committed #%d: ok=%v limited=%v len=%d", i+1, ok, limited, len(ans))
+			}
+			var rm dns.Message
+			must(t, rm.Unpack(ans))
+			if rm.Header.RCode != dns.RCodeNoError {
+				t.Fatalf("DoH committed #%d: rcode=%s, want NOERROR", i+1, rm.Header.RCode)
+			}
+			edCli.verifyAnswer(t, ans, mac, 0)
+		}
+		blockedDoH, _ := buildLargeSignedUpdate(t, edCli, clock.now(), 999, "blocked-doh.example", "must-not-write")
+		if ans, limited, ok := dohResp.RespondDoH(t.Context(), dohSrc, 44301, blockedDoH); ans != nil || !limited || ok {
+			t.Fatalf("4th DoH UPDATE: got (len=%d, limited=%v, ok=%v), want (nil, true, false)", len(ans), limited, ok)
+		}
+		if got := dohResp.DoHStats().AnswersDropped; got != 1 {
+			t.Fatalf("DoH preAllow AnswersDropped=%d, want 1", got)
+		}
+		if got := show(t, respond(t, dohResp, ask("blocked-doh.example", dns.TypeTXT).pack(t), UDP).Message); !strings.HasPrefix(got, "NXDOMAIN") {
+			t.Fatalf("preAllow-blocked DoH UPDATE unexpectedly wrote to SQLite: %s", got)
+		}
+	})
+
+	// 3. Refused/invalid UPDATEs (REFUSED and NOTAUTH) remain rate-limited by equal + all over DoT and DoH.
+	t.Run("refused and NOTAUTH UPDATEs remain rate-limited by equal bucket over DoT and DoH", func(t *testing.T) {
+		env := newUpdateEnv(t)
+		clock := &sharedClock{t: time.Unix(1_800_000_000, 0).UTC()}
+		env.nowSec.Store(clock.now().Unix())
+		if su, ok := env.resp.update.(*storeUpdater); ok {
+			su.now = clock.now
+		}
+		otherCli := env.addKey("dot-ref-oth.other", "other", "admin", dns.TSIGHMACSHA256, false, "")
+		unknownCli, _ := newTSIGClient(t, "dot-ref-unk.example", dns.TSIGHMACSHA256)
+
+		dohResp := NewResponderWithOptions(ResponderOptions{
+			Source:           env.store,
+			Logger:           &logs{},
+			Keys:             env.keys,
+			Update:           env.resp.update,
+			Now:              clock.now,
+			RateLimit:        4, // small signed UPDATE has tsigCost=2 -> 2 pass per equal key, 3rd limited
+			RateLimitNetwork: 200,
+		})
+		dohResp.replay.reset(clock.now().Add(-time.Second))
+
+		tun := testTuning()
+		tun.now = clock.now
+		l := startAt(t, Options{
+			DoTAddress:       "127.0.0.1:0",
+			TLSConfig:        testDoTTLSConfig(&cert),
+			Handler:          dohResp.Respond,
+			RateLimit:        4,
+			RateLimitNetwork: 200,
+		}, tun)
+
+		makeSmall := func(cli testTSIGClient, id uint16) []byte {
+			raw := buildUpdate(t, id, "example", dns.TypeSOA, dns.ClassIN, nil, nil, nil)
+			signed, _ := cli.sign(t, raw, clock.now())
+			return signed
+		}
+
+		// DoT REFUSED: 2 pass, 3rd dropped by equal.
+		cRef := dialDoT(t, l.DoTAddrs()[0], nil)
+		for i := range 2 {
+			rep := dotAsk(t, cRef, makeSmall(otherCli, uint16(1000+i)))
+			if dns.RCode(rep[3]&0xf) != dns.RCodeRefused {
+				t.Fatalf("DoT REFUSED #%d: rcode=%s, want REFUSED", i+1, dns.RCode(rep[3]&0xf))
+			}
+		}
+		dotSend(t, cRef, makeSmall(otherCli, 1002))
+		if _, err := cRef.Read(make([]byte, 64)); err == nil {
+			t.Fatal("expected 3rd DoT REFUSED UPDATE to be dropped by equal limit")
+		}
+		eventually(t, "DoT REFUSED equal drop", func() bool { return l.dotLimiter.dropped.Load() == 1 })
+
+		// DoT NOTAUTH: 2 pass, 3rd dropped by equal.
+		cNotAuth := dialDoT(t, l.DoTAddrs()[0], nil)
+		for i := range 2 {
+			rep := dotAsk(t, cNotAuth, makeSmall(unknownCli, uint16(1010+i)))
+			if dns.RCode(rep[3]&0xf) != dns.RCodeNotAuth {
+				t.Fatalf("DoT NOTAUTH #%d: rcode=%s, want NOTAUTH", i+1, dns.RCode(rep[3]&0xf))
+			}
+		}
+		dotSend(t, cNotAuth, makeSmall(unknownCli, 1012))
+		if _, err := cNotAuth.Read(make([]byte, 64)); err == nil {
+			t.Fatal("expected 3rd DoT NOTAUTH UPDATE to be dropped by equal limit")
+		}
+		eventually(t, "DoT NOTAUTH equal drop", func() bool { return l.dotLimiter.dropped.Load() == 2 })
+
+		// DoH REFUSED: 2 pass, 3rd returns HTTP 429 (limited=true).
+		dohSrc := netip.MustParseAddr("192.0.2.82")
+		for i := range 2 {
+			rep, lim, ok := dohResp.RespondDoH(t.Context(), dohSrc, 44302, makeSmall(otherCli, uint16(1020+i)))
+			if !ok || lim || dns.RCode(rep[3]&0xf) != dns.RCodeRefused {
+				t.Fatalf("DoH REFUSED #%d: ok=%v lim=%v rcode=%s", i+1, ok, lim, dns.RCode(rep[3]&0xf))
+			}
+		}
+		if rep, lim, ok := dohResp.RespondDoH(t.Context(), dohSrc, 44302, makeSmall(otherCli, 1022)); rep != nil || !lim || ok {
+			t.Fatalf("3rd DoH REFUSED: got (len=%d, lim=%v, ok=%v), want (nil, true, false)", len(rep), lim, ok)
+		}
+
+		// DoH NOTAUTH: 2 pass, 3rd returns HTTP 429 (limited=true).
+		for i := range 2 {
+			rep, lim, ok := dohResp.RespondDoH(t.Context(), dohSrc, 44302, makeSmall(unknownCli, uint16(1030+i)))
+			if !ok || lim || dns.RCode(rep[3]&0xf) != dns.RCodeNotAuth {
+				t.Fatalf("DoH NOTAUTH #%d: ok=%v lim=%v rcode=%s", i+1, ok, lim, dns.RCode(rep[3]&0xf))
+			}
+		}
+		if rep, lim, ok := dohResp.RespondDoH(t.Context(), dohSrc, 44302, makeSmall(unknownCli, 1032)); rep != nil || !lim || ok {
+			t.Fatalf("3rd DoH NOTAUTH: got (len=%d, lim=%v, ok=%v), want (nil, true, false)", len(rep), lim, ok)
+		}
+		if got := dohResp.DoHStats().AnswersDropped; got != 2 {
+			t.Fatalf("DoH refused/NOTAUTH AnswersDropped=%d, want 2", got)
+		}
+	})
+}
