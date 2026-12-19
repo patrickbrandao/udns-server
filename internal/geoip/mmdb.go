@@ -122,7 +122,7 @@ func Open(path string) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() {
+	if !info.Mode().IsRegular() || !os.SameFile(preInfo, info) {
 		return nil, fmt.Errorf("%w: not a regular file", ErrInvalidFormat)
 	}
 	if info.Size() > MaxFileSize {

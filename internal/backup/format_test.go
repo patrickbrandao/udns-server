@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -729,5 +730,73 @@ func TestBackupStreamingCapsAndReadHeaderRegularFile(t *testing.T) {
 	}
 	if gotHdr.ServerName != "ns-stream" || gotHdr.FormatVersion != FormatVersion {
 		t.Fatalf("readBackupHeader = %+v, want ServerName=ns-stream FormatVersion=%d", gotHdr, FormatVersion)
+	}
+}
+
+func TestBackupRejectsFIFOAndSymlinkWithoutBlocking(t *testing.T) {
+	dir := t.TempDir()
+	key := testKey(t, 0x72)
+
+	fifoPath := filepath.Join(dir, "pipe.udnsbak")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+
+	regularPath := filepath.Join(dir, "regular.udnsbak")
+	if err := os.WriteFile(regularPath, []byte("placeholder"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	linkToRegular := filepath.Join(dir, "link-regular.udnsbak")
+	if err := os.Symlink(regularPath, linkToRegular); err != nil {
+		t.Fatalf("Symlink(regular): %v", err)
+	}
+
+	linkToFIFO := filepath.Join(dir, "link-fifo.udnsbak")
+	if err := os.Symlink(fifoPath, linkToFIFO); err != nil {
+		t.Fatalf("Symlink(fifo): %v", err)
+	}
+
+	cases := []struct {
+		name string
+		path string
+		want error
+	}{
+		{"fifo", fifoPath, ErrInvalidFormat},
+		{"symlink_to_regular", linkToRegular, ErrSymlink},
+		{"symlink_to_fifo", linkToFIFO, ErrSymlink},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(op string, fn func() error) {
+				t.Helper()
+				done := make(chan error, 1)
+				go func() {
+					done <- fn()
+				}()
+				select {
+				case err := <-done:
+					if !errors.Is(err, tc.want) {
+						t.Fatalf("%s(%s) = %v, want %v", op, tc.path, err, tc.want)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatalf("%s(%s) blocked instead of failing pre-open", op, tc.path)
+				}
+			}
+
+			check("readBackupFile", func() error {
+				_, err := readBackupFile(tc.path)
+				return err
+			})
+			check("Verify", func() error {
+				_, err := Verify(tc.path, key)
+				return err
+			})
+			check("readBackupHeader", func() error {
+				_, err := readBackupHeader(tc.path)
+				return err
+			})
+		})
 	}
 }

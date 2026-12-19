@@ -928,6 +928,7 @@ func (c *peerConn) pushNeeded() bool {
 					return false
 				}
 				frame, err := c.engine.encodeWireFrame(msgTypeBatch, raw)
+				clear(raw)
 				if err != nil {
 					c.engine.logError("failed to encode batch frame for sync peer",
 						ulog.String("peer_id", c.peerID.String()),
@@ -939,6 +940,7 @@ func (c *peerConn) pushNeeded() bool {
 					return false
 				}
 				if !c.enqueue(frame) {
+					clear(frame)
 					return false
 				}
 				nowRun := c.engine.opts.Running()
@@ -982,10 +984,12 @@ func (c *peerConn) pushNeeded() bool {
 			continue
 		}
 		frame, err := c.engine.encodeWireFrame(msgTypeBatch, raw)
+		clear(raw)
 		if err != nil {
 			continue
 		}
 		if !c.enqueue(frame) {
+			clear(frame)
 			return false
 		}
 		c.mu.Lock()
@@ -1009,6 +1013,7 @@ func (c *peerConn) sendSnapshot() bool {
 		if err != nil {
 			return nil, err
 		}
+		defer clear(raw)
 		return c.engine.encodeWireFrame(msgTypeSnapshot, raw)
 	}
 
@@ -1022,6 +1027,7 @@ func (c *peerConn) sendSnapshot() bool {
 			return err
 		}
 		if !c.enqueueSnapshot(frame) {
+			clear(frame)
 			return errors.New("connection closed while sending snapshot")
 		}
 		return nil

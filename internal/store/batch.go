@@ -560,6 +560,13 @@ func fromWireValue(w *wireValue) (Value, error) {
 	return Value{}, ErrData
 }
 
+func clearBatchPrivate(b *Batch) {
+	for i := range b.Changes {
+		clear(b.Changes[i].Private)
+		b.Changes[i].Private = nil
+	}
+}
+
 func clearWireBatchPrivate(wb *wireBatch) {
 	for i := range wb.Changes {
 		clear(wb.Changes[i].Private)
@@ -627,6 +634,12 @@ func fromWireBatch(wb wireBatch) (Batch, error) {
 		},
 		Changes: make([]Change, len(wb.Changes)),
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			clearBatchPrivate(&b)
+		}
+	}()
 	for i, wc := range wb.Changes {
 		k, err := fromWireKey(wc.Key)
 		if err != nil {
@@ -668,6 +681,7 @@ func fromWireBatch(wb wireBatch) (Batch, error) {
 			Seen:            seen,
 		}
 	}
+	ok = true
 	return b, nil
 }
 
@@ -706,9 +720,9 @@ func UnmarshalWireBatch(data []byte) (Batch, error) {
 		return Batch{}, err
 	}
 	var wb wireBatch
+	defer clearWireBatchPrivate(&wb)
 	if err := json.Unmarshal(data, &wb); err != nil {
 		return Batch{}, err
 	}
-	defer clearWireBatchPrivate(&wb)
 	return fromWireBatch(wb)
 }

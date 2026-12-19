@@ -129,6 +129,20 @@ type wireSnapshotChunk struct {
 	Batches  []wireBatch           `json:"batches,omitempty"`
 }
 
+func clearSnapshotChunkPrivate(c *SnapshotChunk) {
+	for i := range c.Items {
+		clear(c.Items[i].Private)
+		c.Items[i].Private = nil
+	}
+	for i := range c.Reserve {
+		clear(c.Reserve[i].Private)
+		c.Reserve[i].Private = nil
+	}
+	for i := range c.Batches {
+		clearBatchPrivate(&c.Batches[i])
+	}
+}
+
 func clearWireSnapshotPrivate(wc *wireSnapshotChunk) {
 	for i := range wc.Items {
 		clear(wc.Items[i].Private)
@@ -264,8 +278,9 @@ func UnmarshalWireSnapshot(data []byte) (SnapshotChunk, error) {
 	if err := checkWireJSON(data); err != nil {
 		return SnapshotChunk{}, err
 	}
-	wc := new(wireSnapshotChunk)
-	if err := json.Unmarshal(data, wc); err != nil {
+	var wc wireSnapshotChunk
+	defer clearWireSnapshotPrivate(&wc)
+	if err := json.Unmarshal(data, &wc); err != nil {
 		return SnapshotChunk{}, err
 	}
 	clock, err := fromWireVersion(wc.Clock)
@@ -278,6 +293,12 @@ func UnmarshalWireSnapshot(data []byte) (SnapshotChunk, error) {
 		End:   wc.End,
 		Clock: clock,
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			clearSnapshotChunkPrivate(&out)
+		}
+	}()
 	if len(wc.Received) > 0 {
 		out.Received = make(map[ServerID]uint64, len(wc.Received))
 		for k, seq := range wc.Received {
@@ -321,7 +342,7 @@ func UnmarshalWireSnapshot(data []byte) (SnapshotChunk, error) {
 			}
 			var priv Private
 			if len(wi.Private) > 0 {
-				priv = Private(wi.Private)
+				priv = Private(bytes.Clone(wi.Private))
 			}
 			out.Items[i] = SnapshotItem{
 				Key:            k,
@@ -335,7 +356,6 @@ func UnmarshalWireSnapshot(data []byte) (SnapshotChunk, error) {
 				Newest:         newest,
 			}
 		}
-		wc.Items = nil
 	}
 	if len(wc.RRsets) > 0 {
 		out.RRsets = make([]SnapshotRRset, len(wc.RRsets))
@@ -386,7 +406,7 @@ func UnmarshalWireSnapshot(data []byte) (SnapshotChunk, error) {
 			}
 			var priv Private
 			if len(wr.Private) > 0 {
-				priv = Private(wr.Private)
+				priv = Private(bytes.Clone(wr.Private))
 			}
 			out.Reserve[i] = SnapshotReserve{
 				Key:            k,
@@ -397,7 +417,6 @@ func UnmarshalWireSnapshot(data []byte) (SnapshotChunk, error) {
 				Created:        created,
 			}
 		}
-		wc.Reserve = nil
 	}
 	if len(wc.Dropped) > 0 {
 		out.Dropped = make([]SnapshotDroppedRRset, len(wc.Dropped))
@@ -441,8 +460,8 @@ func UnmarshalWireSnapshot(data []byte) (SnapshotChunk, error) {
 			}
 			out.Batches[i] = b
 		}
-		wc.Batches = nil
 	}
+	ok = true
 	return out, nil
 }
 

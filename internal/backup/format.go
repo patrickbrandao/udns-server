@@ -584,25 +584,49 @@ func ReadBackup(path string, key []byte) (*DecodedBackup, error) {
 	return ReadBackupBytes(data, key)
 }
 
-// readBackupFile reads a regular non-symlink backup file bounded by maxBackupFileSize.
-func readBackupFile(path string) ([]byte, error) {
+// openRegularNoFollow opens a regular non-symlink file for reading without blocking on FIFOs.
+// It pre-checks os.Lstat before opening with O_NOFOLLOW and re-verifies f.Stat().IsRegular()
+// and os.SameFile after opening to prevent symlink or non-regular file swaps.
+func openRegularNoFollow(path string) (*os.File, os.FileInfo, error) {
+	pre, err := os.Lstat(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("backup: open %s: %w", path, err)
+	}
+	if pre.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, fmt.Errorf("backup: open %s: %w", path, ErrSymlink)
+	}
+	if !pre.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%w: %s is not a regular file", ErrInvalidFormat, path)
+	}
 	//nolint:gosec // G304: path is the operator-supplied or managed backup file path; O_NOFOLLOW rejects symlinks
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		if info, lerr := os.Lstat(path); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("backup: open %s: %w", path, ErrSymlink)
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, nil, fmt.Errorf("backup: open %s: %w", path, ErrSymlink)
 		}
-		return nil, fmt.Errorf("backup: open %s: %w", path, err)
+		return nil, nil, fmt.Errorf("backup: open %s: %w", path, err)
 	}
-	defer func() { _ = f.Close() }()
 
 	info, err := f.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("backup: stat %s: %w", path, err)
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("backup: stat %s: %w", path, err)
 	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %s is not a regular file", ErrInvalidFormat, path)
+	if !info.Mode().IsRegular() || !os.SameFile(pre, info) {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("%w: %s is not a regular file", ErrInvalidFormat, path)
 	}
+	return f, info, nil
+}
+
+// readBackupFile reads a regular non-symlink backup file bounded by maxBackupFileSize.
+func readBackupFile(path string) ([]byte, error) {
+	f, info, err := openRegularNoFollow(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
 	if info.Size() > maxBackupFileSize {
 		return nil, fmt.Errorf("%w: file size %d exceeds %d bytes", ErrPayloadTooLarge, info.Size(), maxBackupFileSize)
 	}
@@ -618,23 +642,11 @@ func readBackupFile(path string) ([]byte, error) {
 
 // readBackupHeader reads only the unencrypted header prefix of a backup file.
 func readBackupHeader(path string) (Header, error) {
-	//nolint:gosec // G304: path is inside the validated backups directory; O_NOFOLLOW rejects symlinks
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, _, err := openRegularNoFollow(path)
 	if err != nil {
-		if info, lerr := os.Lstat(path); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
-			return Header{}, fmt.Errorf("backup: open %s: %w", path, ErrSymlink)
-		}
 		return Header{}, err
 	}
 	defer func() { _ = f.Close() }()
-
-	info, err := f.Stat()
-	if err != nil {
-		return Header{}, fmt.Errorf("backup: stat %s: %w", path, err)
-	}
-	if !info.Mode().IsRegular() {
-		return Header{}, fmt.Errorf("%w: %s is not a regular file", ErrInvalidFormat, path)
-	}
 
 	var buf [fixedHeaderSize + maxServerNameLen]byte
 	n, err := io.ReadFull(f, buf[:])
