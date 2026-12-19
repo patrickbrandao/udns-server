@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1047,5 +1048,119 @@ func testRandomLife(t *testing.T, seed uint64) {
 	if c.checks < 20 || restartsUnconfirmed == 0 || clockJumps == 0 || oomEvents+apartEvents == 0 {
 		t.Errorf("seed %d insufficient coverage: checks=%d restartsUnconfirmed=%d clockJumps=%d oom=%d apart=%d",
 			seed, c.checks, restartsUnconfirmed, clockJumps, oomEvents, apartEvents)
+	}
+}
+
+type viewGroup struct {
+	mu     sync.Mutex
+	served map[store.Key]time.Duration
+}
+
+func (g *viewGroup) Received(time.Duration) bool { return true }
+
+func (g *viewGroup) Served(zone store.Key, _ string) time.Duration {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.served[zone]
+}
+
+func (g *viewGroup) setServed(zone store.Key, d time.Duration) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.served[zone] = d
+}
+
+// TestWaitsLeftAtNamedViewsInGroup verifies that Signer.leftAt considers Group.Served for
+// both the default zone and every named view of that zone (and ignores views of other zones).
+func TestWaitsLeftAtNamedViewsInGroup(t *testing.T) {
+	s := newSigning(t)
+	s.zone("example", 3) // TTLs of 5 minutes (300s)
+	s.addView("example", "eu", store.ViewData{Priority: 10, Networks: []string{"198.51.100.0/24"}})
+	s.setView("example", "eu", "n0", dns.TypeA, "198.51.100.1")
+	s.addView("example", "us", store.ViewData{Priority: 20, Networks: []string{"203.0.113.0/24"}})
+	s.setView("example", "us", "n0", dns.TypeA, "203.0.113.1")
+	// Separate zone with a named view whose peer Served stays 0; it must never block "example".
+	s.zone("other", 1)
+	s.addView("other", "eu", store.ViewData{Priority: 10, Networks: []string{"198.51.100.0/24"}})
+	s.setView("other", "eu", "n0", dns.TypeA, "198.51.100.2")
+
+	s.start(s.tuning())
+	g := &viewGroup{served: map[store.Key]time.Duration{}}
+	s.group = g
+
+	origin := name(t, "example")
+	defKey := store.ZoneKey(origin)
+	euKey := store.ZoneViewKey(origin, "eu")
+	usKey := store.ZoneViewKey(origin, "us")
+	otherEUKey := store.ZoneViewKey(name(t, "other"), "eu")
+
+	must(t, s.take("example", store.EnableDNSSEC, nil))
+	must(t, s.take("other", store.EnableDNSSEC, nil))
+	s.pass(0)
+	s.pass(10 * time.Minute) // local elapsed = 10m > ZoneTTL (5m)
+
+	// Default view and "us" served for 10m on peers, but "eu" only 1m: must keep StepWaitZone with 4m left.
+	g.setServed(defKey, 10*time.Minute)
+	g.setServed(euKey, 1*time.Minute)
+	g.setServed(usKey, 10*time.Minute)
+	g.setServed(otherEUKey, 0)
+
+	st := s.status("example")
+	if st.Step != StepWaitZone || st.Left != 4*time.Minute || len(st.DS) != 0 {
+		t.Fatalf("eu=1m: status = (step=%q left=%v ds=%d), want (wait_zone_ttl, 4m, 0)", st.Step, st.Left, len(st.DS))
+	}
+	var waitErr *WaitError
+	if err := s.take("example", store.ConfirmDS, nil); !errors.As(err, &waitErr) || !errors.Is(err, ErrDNSSECWaiting) || waitErr.Left != 4*time.Minute {
+		t.Fatalf("ConfirmDS with eu=1m: err=%v (%+v), want WaitError(4m)", err, waitErr)
+	}
+
+	// "eu" reaches 5m, but "us" is at 0 on peers: must keep StepWaitZone with full 5m left.
+	g.setServed(euKey, 5*time.Minute)
+	g.setServed(usKey, 0)
+	st = s.status("example")
+	if st.Step != StepWaitZone || st.Left != 5*time.Minute || len(st.DS) != 0 {
+		t.Fatalf("us=0: status = (step=%q left=%v ds=%d), want (wait_zone_ttl, 5m, 0)", st.Step, st.Left, len(st.DS))
+	}
+
+	// Named views reach 10m, but default view is only 2m on peers: must keep StepWaitZone with 3m left.
+	g.setServed(defKey, 2*time.Minute)
+	g.setServed(euKey, 10*time.Minute)
+	g.setServed(usKey, 10*time.Minute)
+	st = s.status("example")
+	if st.Step != StepWaitZone || st.Left != 3*time.Minute || len(st.DS) != 0 {
+		t.Fatalf("def=2m: status = (step=%q left=%v ds=%d), want (wait_zone_ttl, 3m, 0)", st.Step, st.Left, len(st.DS))
+	}
+
+	// Once default + all named views of "example" reach ZoneTTL (5m), advances to publish_ds
+	// even while other.eu remains at 0.
+	g.setServed(defKey, 5*time.Minute)
+	g.setServed(euKey, 5*time.Minute)
+	g.setServed(usKey, 5*time.Minute)
+	st = s.status("example")
+	if st.Step != StepPublishDS || st.Left != 0 || !st.Until.IsZero() || len(st.DS) != 1 {
+		t.Fatalf("all views=5m: status = (step=%q left=%v until=%v ds=%d), want (publish_ds, 0, zero, 1)", st.Step, st.Left, st.Until, len(st.DS))
+	}
+	must(t, s.take("example", store.ConfirmDS, nil))
+
+	// Key roll (StepReplaceDS) also waits for every named view on peers.
+	must(t, s.take("example", store.RollDNSSECKey, nil))
+	s.pass(0)
+	s.pass(10 * time.Minute)
+	g.setServed(defKey, 10*time.Minute)
+	g.setServed(euKey, 10*time.Minute)
+	g.setServed(usKey, 2*time.Minute)
+	st = s.status("example")
+	if st.Step != StepWaitZone || st.Left != 3*time.Minute {
+		t.Fatalf("roll us=2m: status = (step=%q left=%v), want (wait_zone_ttl, 3m)", st.Step, st.Left)
+	}
+	for _, ds := range st.DS {
+		if ds.New {
+			t.Fatalf("roll exposed new DS while view us had only 2m on peers: %+v", st.DS)
+		}
+	}
+	g.setServed(usKey, 5*time.Minute)
+	st = s.status("example")
+	if st.Step != StepReplaceDS || st.Left != 0 {
+		t.Fatalf("roll all views=5m: status = (step=%q left=%v), want (replace_ds, 0)", st.Step, st.Left)
 	}
 }

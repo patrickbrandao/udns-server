@@ -130,10 +130,19 @@ func (l *Listener) accept(ln acceptor, tlsCfg *tls.Config) {
 	}
 }
 
-// admit starts to read a connection, or closes it at once when its source has too many.
+// admit starts to read a connection, or closes it at once when its source has too many
+// or when the DoT TLS handshake limit is saturated.
 func (l *Listener) admit(tcp *net.TCPConn, tlsCfg *tls.Config) {
 	c := &conn{l: l, tcp: tcp, stream: tcp, slots: make(chan struct{}, l.tuning.pipeline)}
 	if tlsCfg != nil {
+		if l.dotHandshakeSem != nil {
+			select {
+			case l.dotHandshakeSem <- struct{}{}:
+			default:
+				c.abort()
+				return
+			}
+		}
 		c.tls = tls.Server(tcp, tlsCfg)
 		c.stream = c.tls
 	}
@@ -144,6 +153,9 @@ func (l *Listener) admit(tcp *net.TCPConn, tlsCfg *tls.Config) {
 	}
 	added, evicted := l.conns.add(c)
 	if !added {
+		if c.tls != nil && l.dotHandshakeSem != nil {
+			<-l.dotHandshakeSem
+		}
 		c.abort()
 		return
 	}
@@ -162,6 +174,9 @@ func (l *Listener) admit(tcp *net.TCPConn, tlsCfg *tls.Config) {
 // (calling for an immediate abort) and false for a TLS protocol rejection (allowing any TLS alert
 // already written to flush cleanly).
 func (c *conn) handshake() (ok, abrupt bool) {
+	if c.l.dotHandshakeSem != nil {
+		defer func() { <-c.l.dotHandshakeSem }()
+	}
 	c.handshaking.Store(true)
 	defer c.handshaking.Store(false)
 
@@ -314,20 +329,36 @@ func (c *conn) discard(n int) bool {
 func (l *Listener) work(tcpTally, dotTally *tally) {
 	buf := make([]byte, dns.MaxMessageLen)
 	for j := range l.jobs {
-		tr := j.conn.transport()
-		reply := l.respond(buf, Query{Message: j.msg, Source: j.conn.source, Port: j.conn.port, Transport: tr})
-		t := tcpTally
-		if tr == DoT {
-			if dotTally != nil {
-				t = dotTally
-			}
-			if reply.Message != nil && !l.dotLimiter.allow(j.conn.source, &reply) {
+		l.answerConn(buf, j, tcpTally, dotTally)
+	}
+}
+
+// answerConn answers one TCP or DoT message. For DoT, it applies the per-network rate-limit
+// pre-check before calling l.respond so rate-limited clients cannot burn CPU on Unpack, TSIG
+// verification, DNSSEC lookups, logging, or DNS UPDATE execution.
+func (l *Listener) answerConn(buf []byte, j job, tcpTally, dotTally *tally) {
+	tr := j.conn.transport()
+	t := tcpTally
+	var reply Reply
+	if tr == DoT {
+		if dotTally != nil {
+			t = dotTally
+		}
+		if preCharged, allowed := l.dotLimiter.preAllow(j.conn.source); allowed {
+			reply = l.respond(buf, Query{Message: j.msg, Source: j.conn.source, Port: j.conn.port, Transport: tr})
+			if reply.Message == nil {
+				if preCharged {
+					l.dotLimiter.refund(j.conn.source)
+				}
+			} else if !l.dotLimiter.postAllow(j.conn.source, &reply, preCharged) {
 				reply = Reply{}
 			}
 		}
-		j.conn.reply(reply, j.start, t)
-		l.conns.give(j.conn, j.buf) // not before: the reply may still refer to the message
+	} else {
+		reply = l.respond(buf, Query{Message: j.msg, Source: j.conn.source, Port: j.conn.port, Transport: tr})
 	}
+	j.conn.reply(reply, j.start, t)
+	l.conns.give(j.conn, j.buf) // not before: the reply may still refer to the message
 }
 
 // reply gives an answer to be sent, for a message that came at start.

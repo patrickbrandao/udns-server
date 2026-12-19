@@ -1824,3 +1824,325 @@ func TestRespondDoHUpdateQueueLimits(t *testing.T) {
 		<-done1
 	})
 }
+
+func TestDoTRateLimitPrecheckSkipsWork(t *testing.T) {
+	cert := testSelfSignedCert(t, "dot-prelimit.example")
+
+	t.Run("network-limited DoT signed DNS UPDATE and queries skip respond TSIG updater and logs", func(t *testing.T) {
+		clock := &sharedClock{t: time.Now()}
+		tsigClient, tsigKey := newTSIGClient(t, "dot-upd.example", dns.TSIGHMACSHA256)
+		keys := &countingTSIGKeys{inner: staticTSIGKeys{tsigClient.name: {Key: tsigKey}}}
+
+		var handlerCalls, qLogs, dLogs, updCalls atomic.Int32
+		r := NewResponderWithOptions(ResponderOptions{
+			Source:          testZones(t),
+			Logger:          &logs{},
+			Keys:            keys,
+			Now:             clock.now,
+			QueryLogEnabled: true,
+			DebugEnabled:    true,
+			OnQueryLog:      func(QueryLogEvent) { qLogs.Add(1) },
+			OnDebug:         func(DebugEvent) { dLogs.Add(1) },
+			Update: dohUpdateFunc(func(context.Context, TSIGKey, *dns.Update) dns.RCode {
+				updCalls.Add(1)
+				return dns.RCodeNoError
+			}),
+		})
+
+		tun := testTuning()
+		tun.now = clock.now
+		l := startAt(t, Options{
+			DoTAddress:       "127.0.0.1:0",
+			TLSConfig:        testDoTTLSConfig(&cert),
+			RateLimit:        2,
+			RateLimitNetwork: 3,
+			Handler: func(buf []byte, q Query) Reply {
+				handlerCalls.Add(1)
+				return r.Respond(buf, q)
+			},
+		}, tun)
+		addr := l.DoTAddrs()[0]
+
+		// Exhaust RateLimitNetwork=3 with 3 distinct names so equal=2 does not fire first.
+		c := dialDoT(t, addr, nil)
+		for i, qname := range []string{"www.example", "mail.example", "other.example"} {
+			got := show(t, dotAsk(t, c, withID(ask(qname, dns.TypeA).pack(t), i+1)))
+			if !strings.HasPrefix(got, "NOERROR AA") && !strings.HasPrefix(got, "NXDOMAIN AA") {
+				t.Fatalf("warmup query %d (%s): %s", i+1, qname, got)
+			}
+		}
+		if handlerCalls.Load() != 3 || qLogs.Load() != 3 || dLogs.Load() != 3 || l.Stats().AnswersDropped != 0 {
+			t.Fatalf("warmup state: handler=%d qLogs=%d dLogs=%d dropped=%d, want 3/3/3/0",
+				handlerCalls.Load(), qLogs.Load(), dLogs.Load(), l.Stats().AnswersDropped)
+		}
+
+		// 1. Valid TSIG-signed DNS UPDATE over DoT while saturated must be blocked BEFORE respond:
+		// zero handler calls, zero TSIG lookups, zero updater commits, zero logs, and dropped++ with stream closed.
+		txtData := mustParseData(t, dns.TypeTXT, `"acme-token"`, "example")
+		updRecs := []dns.Record{{
+			Name:  name(t, "_acme-challenge.example"),
+			Type:  dns.TypeTXT,
+			Class: dns.ClassIN,
+			TTL:   60,
+			Data:  txtData,
+		}}
+		signedUpd, _ := tsigClient.sign(t, buildUpdate(t, 0x7101, "example", dns.TypeSOA, dns.ClassIN, nil, nil, updRecs), clock.now())
+		dotSend(t, c, signedUpd)
+		if _, err := c.Read(make([]byte, 64)); err == nil {
+			t.Fatal("expected pre-limited DoT signed UPDATE to be dropped without reply")
+		}
+		eventually(t, "DoT pre-limited UPDATE dropped", func() bool { return l.Stats().AnswersDropped == 1 })
+		if handlerCalls.Load() != 3 || keys.lookups.Load() != 0 || updCalls.Load() != 0 || qLogs.Load() != 3 || dLogs.Load() != 3 {
+			t.Fatalf("pre-limited DoT UPDATE ran work: handler=%d tsigLookups=%d updCalls=%d qLogs=%d dLogs=%d, want 3/0/0/3/3",
+				handlerCalls.Load(), keys.lookups.Load(), updCalls.Load(), qLogs.Load(), dLogs.Load())
+		}
+
+		// 2. Plain and TSIG-signed DoT queries while saturated must also be blocked BEFORE respond.
+		cQ1 := dialDoT(t, addr, nil)
+		dotSend(t, cQ1, withID(ask("www.example", dns.TypeA).pack(t), 10))
+		if _, err := cQ1.Read(make([]byte, 64)); err == nil {
+			t.Fatal("expected pre-limited plain DoT query to be dropped")
+		}
+		eventually(t, "DoT pre-limited plain query dropped", func() bool { return l.Stats().AnswersDropped == 2 })
+
+		signedQ, _ := tsigClient.sign(t, withID(ask("www.example", dns.TypeA).pack(t), 11), clock.now())
+		cQ2 := dialDoT(t, addr, nil)
+		dotSend(t, cQ2, signedQ)
+		if _, err := cQ2.Read(make([]byte, 64)); err == nil {
+			t.Fatal("expected pre-limited signed DoT query to be dropped")
+		}
+		eventually(t, "DoT pre-limited signed query dropped", func() bool { return l.Stats().AnswersDropped == 3 })
+
+		if handlerCalls.Load() != 3 || keys.lookups.Load() != 0 || updCalls.Load() != 0 || qLogs.Load() != 3 || dLogs.Load() != 3 {
+			t.Fatalf("pre-limited DoT queries ran work: handler=%d tsigLookups=%d updCalls=%d qLogs=%d dLogs=%d, want 3/0/0/3/3",
+				handlerCalls.Load(), keys.lookups.Load(), updCalls.Load(), qLogs.Load(), dLogs.Load())
+		}
+		if got := l.Stats().AnswersDropped; got != 3 {
+			t.Fatalf("AnswersDropped = %d, want 3", got)
+		}
+
+		// 3. After window resets, the same valid TSIG-signed UPDATE succeeds and executes ApplyUpdate once.
+		clock.add(2 * time.Second)
+		signedUpdAfter, _ := tsigClient.sign(t, buildUpdate(t, 0x7102, "example", dns.TypeSOA, dns.ClassIN, nil, nil, updRecs), clock.now())
+		cAfter := dialDoT(t, addr, nil)
+		rep := dotAsk(t, cAfter, signedUpdAfter)
+		var m dns.Message
+		must(t, m.Unpack(rep))
+		if m.Header.RCode != dns.RCodeNoError || !m.HasTSIG() {
+			t.Fatalf("signed DoT UPDATE after reset: rcode=%v hasTSIG=%v, want NOERROR + TSIG", m.Header.RCode, m.HasTSIG())
+		}
+		if updCalls.Load() != 1 || keys.lookups.Load() != 1 || handlerCalls.Load() != 4 || qLogs.Load() != 4 || dLogs.Load() != 4 {
+			t.Fatalf("after reset state: updCalls=%d tsigLookups=%d handler=%d qLogs=%d dLogs=%d, want 1/1/4/4/4",
+				updCalls.Load(), keys.lookups.Load(), handlerCalls.Load(), qLogs.Load(), dLogs.Load())
+		}
+	})
+
+	t.Run("DoT no-reply refunds pre-charged unit and heavy TSIG charges extra cost", func(t *testing.T) {
+		clock := &sharedClock{t: time.Now()}
+		tsigClient, tsigKey := newTSIGClient(t, "dot-heavy.example", dns.TSIGHMACSHA512)
+		keys := &countingTSIGKeys{inner: staticTSIGKeys{tsigClient.name: {Key: tsigKey}}}
+		var dropNext atomic.Bool
+		var handlerCalls atomic.Int32
+
+		r := NewResponderWithOptions(ResponderOptions{
+			Source: testZones(t),
+			Logger: &logs{},
+			Keys:   keys,
+			Now:    clock.now,
+			Update: dohUpdateFunc(func(context.Context, TSIGKey, *dns.Update) dns.RCode { return dns.RCodeNoError }),
+		})
+		tun := testTuning()
+		tun.now = clock.now
+		l := startAt(t, Options{
+			DoTAddress:       "127.0.0.1:0",
+			TLSConfig:        testDoTTLSConfig(&cert),
+			RateLimit:        20,
+			RateLimitNetwork: 2,
+			Handler: func(buf []byte, q Query) Reply {
+				handlerCalls.Add(1)
+				if dropNext.Swap(false) {
+					return Reply{} // produces no DNS reply -> must refund pre-charged network unit
+				}
+				return r.Respond(buf, q)
+			},
+		}, tun)
+		addr := l.DoTAddrs()[0]
+
+		// Trigger a no-reply response; pre-charged unit must be refunded so both remaining units stay usable.
+		dropNext.Store(true)
+		c0 := dialDoT(t, addr, nil)
+		dotSend(t, c0, withID(ask("www.example", dns.TypeA).pack(t), 1))
+		if _, err := c0.Read(make([]byte, 64)); err == nil {
+			t.Fatal("expected no-reply connection to close")
+		}
+		eventually(t, "no-reply handled", func() bool { return handlerCalls.Load() == 1 })
+		if l.Stats().AnswersDropped != 0 {
+			t.Fatalf("no-reply should not increment AnswersDropped, got %d", l.Stats().AnswersDropped)
+		}
+
+		// Both network quota units (RateLimitNetwork=2) must still succeed.
+		c1 := dialDoT(t, addr, nil)
+		for i := range 2 {
+			if got := show(t, dotAsk(t, c1, withID(ask("www.example", dns.TypeA).pack(t), i+2))); !strings.HasPrefix(got, "NOERROR AA") {
+				t.Fatalf("post-refund query %d: %s", i+1, got)
+			}
+		}
+
+		// Advance window and send a heavy TSIG-signed UPDATE (cost > RateLimitNetwork=2).
+		clock.add(2 * time.Second)
+		bigTXT := mustParseData(t, dns.TypeTXT, `"`+strings.Repeat("x", 200)+`"`, "example")
+		var recs []dns.Record
+		for i := range 6 {
+			recs = append(recs, dns.Record{
+				Name:  name(t, fmt.Sprintf("h%d.example", i)),
+				Type:  dns.TypeTXT,
+				Class: dns.ClassIN,
+				TTL:   60,
+				Data:  bigTXT,
+			})
+		}
+		heavy1, _ := tsigClient.sign(t, buildUpdate(t, 0x7201, "example", dns.TypeSOA, dns.ClassIN, nil, nil, recs), clock.now())
+		if tsigCost(len(heavy1)) <= 2 {
+			t.Fatalf("expected heavy1 tsigCost > 2, got %d", tsigCost(len(heavy1)))
+		}
+		c2 := dialDoT(t, addr, nil)
+		rep := dotAsk(t, c2, heavy1)
+		if dns.RCode(rep[3]&0xf) != dns.RCodeNoError {
+			t.Fatalf("1st heavy DoT UPDATE: rcode=%v, want NOERROR", dns.RCode(rep[3]&0xf))
+		}
+		callsAfterHeavy := handlerCalls.Load()
+		lookupsAfterHeavy := keys.lookups.Load()
+
+		// 2nd immediate DoT query must trip preAllow before calling Handler or TSIG.
+		dotSend(t, c2, withID(ask("www.example", dns.TypeA).pack(t), 99))
+		if _, err := c2.Read(make([]byte, 64)); err == nil {
+			t.Fatal("expected 2nd request after heavy TSIG to be pre-limited")
+		}
+		eventually(t, "heavy TSIG triggered preAllow drop", func() bool { return l.Stats().AnswersDropped == 1 })
+		if handlerCalls.Load() != callsAfterHeavy || keys.lookups.Load() != lookupsAfterHeavy {
+			t.Fatalf("preAllow did not short-circuit after heavy TSIG: handler=%d (want %d), lookups=%d (want %d)",
+				handlerCalls.Load(), callsAfterHeavy, keys.lookups.Load(), lookupsAfterHeavy)
+		}
+	})
+}
+
+func TestDoTHandshakeConcurrencyLimit(t *testing.T) {
+	if dotMaxConcurrentHandshakes != 64 {
+		t.Fatalf("dotMaxConcurrentHandshakes = %d, want 64", dotMaxConcurrentHandshakes)
+	}
+	if got := defaultTuning().dotHandshakes; got != 64 {
+		t.Fatalf("defaultTuning().dotHandshakes = %d, want 64", got)
+	}
+
+	cert := testSelfSignedCert(t, "hs-limit.example")
+
+	t.Run("default and zero tuning allocate semaphore of 64", func(t *testing.T) {
+		lDef := startAt(t, Options{DoTAddress: "127.0.0.1:0", TLSConfig: testDoTTLSConfig(&cert)}, defaultTuning())
+		if got := cap(lDef.dotHandshakeSem); got != 64 {
+			t.Fatalf("default cap(dotHandshakeSem) = %d, want 64", got)
+		}
+		tunZero := testTuning()
+		tunZero.dotHandshakes = 0
+		lZero := startAt(t, Options{DoTAddress: "127.0.0.1:0", TLSConfig: testDoTTLSConfig(&cert)}, tunZero)
+		if got := cap(lZero.dotHandshakeSem); got != 64 {
+			t.Fatalf("zero-tuning cap(dotHandshakeSem) = %d, want 64", got)
+		}
+	})
+
+	t.Run("saturated handshake semaphore rejects new DoT immediately without blocking accept or plain TCP", func(t *testing.T) {
+		tun := testTuning()
+		tun.conns = 10
+		tun.perSource = 10
+		tun.dotHandshakes = 2
+		tun.handshake = 30 * time.Second
+		l := startAt(t, Options{
+			Address:    "127.0.0.1:0",
+			DoTAddress: "127.0.0.1:0",
+			TLSConfig:  testDoTTLSConfig(&cert),
+		}, tun)
+		dotAddr := l.DoTAddrs()[0]
+		q := ask("www.example", dns.TypeA).pack(t)
+
+		// Established DoT connection completes handshake and releases its semaphore slot.
+		established := dialDoT(t, dotAddr, nil)
+		if got := show(t, dotAsk(t, established, withID(q, 1))); !strings.HasPrefix(got, "NOERROR AA") {
+			t.Fatalf("established DoT query: %s", got)
+		}
+		eventually(t, "handshake slot released after TLS handshake", func() bool { return len(l.dotHandshakeSem) == 0 })
+
+		// Saturate both handshake slots with stalled raw TCP connections that never send ClientHello.
+		var d net.Dialer
+		stalled := make([]net.Conn, 2)
+		for i := range stalled {
+			conn, err := d.DialContext(t.Context(), "tcp", dotAddr.String())
+			must(t, err)
+			stalled[i] = conn
+			t.Cleanup(func() { _ = conn.Close() })
+		}
+		eventually(t, "dotHandshakeSem saturated (2/2)", func() bool { return len(l.dotHandshakeSem) == 2 })
+
+		// A 3rd DoT connection must be rejected immediately (well before handshake timeout).
+		rejectDialer := &tls.Dialer{
+			NetDialer: &net.Dialer{Timeout: patience},
+			Config:    &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"dot"}, MinVersion: tls.VersionTLS12}, //nolint:gosec // G402: self-signed test cert
+		}
+		rejectCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		if rejected, err := rejectDialer.DialContext(rejectCtx, "tcp", dotAddr.String()); err == nil {
+			_ = rejected.Close()
+			t.Fatal("expected DoT connection above dotHandshakeSem capacity to be rejected")
+		} else if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected immediate rejection when dotHandshakeSem is full, timed out instead: %v", err)
+		}
+
+		// Existing established DoT connection and plain TCP listener must remain completely unaffected.
+		if got := show(t, dotAsk(t, established, withID(q, 2))); !strings.HasPrefix(got, "NOERROR AA") {
+			t.Fatalf("established DoT query during handshake saturation: %s", got)
+		}
+		if got := show(t, dial(t, l, "tcp").ask(withID(q, 3))); !strings.HasPrefix(got, "NOERROR AA") {
+			t.Fatalf("plain TCP query during DoT handshake saturation: %s", got)
+		}
+
+		// Closing one stalled connection frees a slot so a new DoT connection immediately succeeds.
+		must(t, stalled[0].Close())
+		eventually(t, "one handshake slot freed", func() bool { return len(l.dotHandshakeSem) == 1 })
+		recovered := dialDoT(t, dotAddr, nil)
+		if got := show(t, dotAsk(t, recovered, withID(q, 4))); !strings.HasPrefix(got, "NOERROR AA") {
+			t.Fatalf("recovered DoT query: %s", got)
+		}
+
+		// Closing the remaining stalled connection returns semaphore usage to 0.
+		must(t, stalled[1].Close())
+		eventually(t, "all handshake slots freed", func() bool { return len(l.dotHandshakeSem) == 0 })
+	})
+
+	t.Run("per-source refusal does not leak handshake semaphore slot", func(t *testing.T) {
+		tun := testTuning()
+		tun.conns = 4
+		tun.perSource = 1
+		tun.dotHandshakes = 1
+		l := startAt(t, Options{
+			DoTAddress: "127.0.0.1:0",
+			TLSConfig:  testDoTTLSConfig(&cert),
+		}, tun)
+		dotAddr := l.DoTAddrs()[0]
+
+		c1 := dialDoT(t, dotAddr, nil)
+		_ = dotAsk(t, c1, ask("www.example", dns.TypeA).pack(t))
+		eventually(t, "c1 released handshake slot", func() bool { return len(l.dotHandshakeSem) == 0 })
+
+		// 2nd connection is refused by perSource=1 and must release the acquired semaphore slot.
+		d2 := &tls.Dialer{
+			NetDialer: &net.Dialer{Timeout: patience},
+			Config:    &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}, //nolint:gosec // G402: self-signed test cert
+		}
+		if c2, err := d2.DialContext(t.Context(), "tcp", dotAddr.String()); err == nil {
+			_ = c2.Close()
+			t.Fatal("expected 2nd DoT connection to be refused by perSource=1")
+		}
+		eventually(t, "ConnectionsRefused == 1", func() bool { return l.Stats().ConnectionsRefused == 1 })
+		if got := len(l.dotHandshakeSem); got != 0 {
+			t.Fatalf("dotHandshakeSem leaked after per-source refusal: len=%d, want 0", got)
+		}
+	})
+}

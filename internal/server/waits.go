@@ -413,7 +413,8 @@ func (s *Signer) leftAt(z *store.SecureZone, run time.Duration) (left time.Durat
 	def := defaultZoneKey(z.Key)
 	if waitsForZone(&z.DNSSEC) {
 		k := &z.DNSSEC.Keys[0]
-		w := s.waitsOf(z, s.store.SecureZones())[keyWait(k)]
+		all := s.store.SecureZones()
+		w := s.waitsOf(z, all)[keyWait(k)]
 		s.mu.Lock()
 		known := s.waits[waitKey{def, keyWait(k)}]
 		extra := max(0, run-s.counted)
@@ -428,6 +429,11 @@ func (s *Signer) leftAt(z *store.SecureZone, run time.Duration) (left time.Durat
 		}
 		if s.group != nil {
 			elapsed = min(elapsed, s.group.Served(def, k.ID))
+			for i := range all {
+				if all[i].Key.View != "" && all[i].Key.Zone.Equal(def.Zone) {
+					elapsed = min(elapsed, s.group.Served(all[i].Key, k.ID))
+				}
+			}
 		}
 		return max(0, total-elapsed), w.counting
 	}

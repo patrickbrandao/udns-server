@@ -34,6 +34,9 @@ const (
 	updateWorkers = 4
 	// updateQueue bounds the number of DNS UPDATE messages waiting for an update worker.
 	updateQueue = 64
+	// dotMaxConcurrentHandshakes caps concurrent DoT TLS handshakes so distributed clients
+	// cannot saturate CPU with up to conns (1000) simultaneous handshakes.
+	dotMaxConcurrentHandshakes = 64
 )
 
 // Handler answers a message as Responder.Respond does: the answer is written in buf, whose length
@@ -76,6 +79,7 @@ type tuning struct {
 	held          int           // bytes of the buffers of all connections
 	idle          time.Duration // to receive a whole message, and to send an answer
 	handshake     time.Duration // to complete a TLS handshake on DoT; zero uses idle
+	dotHandshakes int           // concurrent DoT TLS handshakes; zero uses dotMaxConcurrentHandshakes
 	updateWorkers int           // goroutines dedicated to DNS UPDATE
 	updateQueue   int           // queued DNS UPDATE messages
 	now           func() time.Time
@@ -85,6 +89,7 @@ type tuning struct {
 func defaultTuning() tuning {
 	return tuning{
 		conns: 1000, perSource: 50, pipeline: 16, held: 8 << 20, idle: 10 * time.Second,
+		dotHandshakes: dotMaxConcurrentHandshakes,
 		updateWorkers: updateWorkers, updateQueue: updateQueue, now: time.Now, sleep: sleep,
 	}
 }
@@ -105,17 +110,18 @@ type updateJob struct {
 // Nothing that comes from the network stops it, nor takes more than a fixed amount of memory,
 // goroutines, connections or lines in the log.
 type Listener struct {
-	handler      Handler
-	log          Logger
-	tuning       tuning
-	limiter      *limiter
-	dotLimiter   *limiter
-	conns        *connTable
-	jobs         chan job
-	updates      chan updateJob
-	dropTally    *tally   // for TCP updates rejected immediately when the update queue is full
-	dotDropTally *tally   // for DoT updates rejected immediately when the update queue is full
-	tallies      []*tally // one for each goroutine that answers; they do not change after the start
+	handler         Handler
+	log             Logger
+	tuning          tuning
+	limiter         *limiter
+	dotLimiter      *limiter
+	dotHandshakeSem chan struct{}
+	conns           *connTable
+	jobs            chan job
+	updates         chan updateJob
+	dropTally       *tally   // for TCP updates rejected immediately when the update queue is full
+	dotDropTally    *tally   // for DoT updates rejected immediately when the update queue is full
+	tallies         []*tally // one for each goroutine that answers; they do not change after the start
 
 	udp       []*net.UDPConn
 	tcp       []*net.TCPListener
@@ -176,20 +182,26 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 	if t.updateQueue <= 0 {
 		t.updateQueue = updateQueue
 	}
+	if t.dotHandshakes <= 0 {
+		t.dotHandshakes = dotMaxConcurrentHandshakes
+	}
 	var dotLim *limiter
+	var dotHandshakeSem chan struct{}
 	if o.DoTAddress != "" {
 		dotLim = newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now)
+		dotHandshakeSem = make(chan struct{}, t.dotHandshakes)
 	}
 	l := &Listener{
 		handler: o.Handler, log: o.Logger, tuning: t,
-		limiter:    newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now),
-		dotLimiter: dotLim,
-		conns:      newConnTable(t),
-		jobs:       make(chan job),
-		updates:    make(chan updateJob, t.updateQueue),
-		tlsConfig:  tlsCfg,
-		closing:    make(chan struct{}),
-		done:       make(chan struct{}),
+		limiter:         newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now),
+		dotLimiter:      dotLim,
+		dotHandshakeSem: dotHandshakeSem,
+		conns:           newConnTable(t),
+		jobs:            make(chan job),
+		updates:         make(chan updateJob, t.updateQueue),
+		tlsConfig:       tlsCfg,
+		closing:         make(chan struct{}),
+		done:            make(chan struct{}),
 	}
 	if o.Address != "" {
 		if err := l.open(ctx, o.Address); err != nil {
@@ -599,19 +611,7 @@ func (l *Listener) workUpdates(tcpTally, dotTally, udpTally *tally) {
 	truncated := make([]byte, MaxUDPSize)
 	for u := range l.updates {
 		if u.tcp.conn != nil {
-			tr := u.tcp.conn.transport()
-			reply := l.respond(buf, Query{Message: u.tcp.msg, Source: u.tcp.conn.source, Port: u.tcp.conn.port, Transport: tr})
-			t := tcpTally
-			if tr == DoT {
-				if dotTally != nil {
-					t = dotTally
-				}
-				if reply.Message != nil && !l.dotLimiter.allow(u.tcp.conn.source, &reply) {
-					reply = Reply{}
-				}
-			}
-			u.tcp.conn.reply(reply, u.tcp.start, t)
-			l.conns.give(u.tcp.conn, u.tcp.buf)
+			l.answerConn(buf, u.tcp, tcpTally, dotTally)
 			continue
 		}
 		reply := l.respond(buf[:MaxUDPSize], Query{Message: u.msg, Source: u.addr, Port: u.from.Port(), Transport: UDP})

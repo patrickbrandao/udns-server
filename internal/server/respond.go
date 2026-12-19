@@ -367,7 +367,7 @@ func (r *Responder) RespondDoH(ctx context.Context, source netip.Addr, port uint
 	}
 	start := r.now()
 	src := plainAddr(source)
-	preCharged, allowed := r.dohLimiter.preAllowDoH(src)
+	preCharged, allowed := r.dohLimiter.preAllow(src)
 	if !allowed {
 		return nil, true, false
 	}
@@ -381,7 +381,7 @@ func (r *Responder) RespondDoH(ctx context.Context, source netip.Addr, port uint
 		if !acquired {
 			if !queueFull {
 				if preCharged {
-					r.dohLimiter.refundDoH(src)
+					r.dohLimiter.refund(src)
 				}
 				return nil, false, false
 			}
@@ -390,7 +390,7 @@ func (r *Responder) RespondDoH(ctx context.Context, source netip.Addr, port uint
 			defer r.releaseDoHUpdateSlot()
 			if ctx.Err() != nil {
 				if preCharged {
-					r.dohLimiter.refundDoH(src)
+					r.dohLimiter.refund(src)
 				}
 				return nil, false, false
 			}
@@ -408,11 +408,11 @@ func (r *Responder) RespondDoH(ctx context.Context, source netip.Addr, port uint
 	}
 	if rep.Message == nil {
 		if preCharged {
-			r.dohLimiter.refundDoH(src)
+			r.dohLimiter.refund(src)
 		}
 		return nil, false, false
 	}
-	if !r.dohLimiter.postAllowDoH(src, &rep, preCharged) {
+	if !r.dohLimiter.postAllow(src, &rep, preCharged) {
 		return nil, true, false
 	}
 	out := bytes.Clone(rep.Message)
@@ -466,10 +466,10 @@ func (l *limiter) networkKey(source netip.Addr) uint64 {
 	return maphash.Bytes(l.seed, network[:])
 }
 
-// preAllowDoH checks the per-network DoH rate limit with base cost 1 before parsing or
+// preAllow checks the per-network DoT/DoH rate limit with base cost 1 before parsing or
 // answering the DNS wire message so rate-limited clients cannot burn CPU on Unpack, TSIG HMAC,
-// DNSSEC lookups, or query/debug logging.
-func (l *limiter) preAllowDoH(source netip.Addr) (preCharged, allowed bool) {
+// DNSSEC lookups, DNS UPDATE execution, or query/debug logging.
+func (l *limiter) preAllow(source netip.Addr) (preCharged, allowed bool) {
 	if l == nil || l.all.interval == 0 || l.isExempt(source) {
 		return false, true
 	}
@@ -481,15 +481,15 @@ func (l *limiter) preAllowDoH(source netip.Addr) (preCharged, allowed bool) {
 	return true, true
 }
 
-// refundDoH releases the base unit previously reserved by preAllowDoH when a DoH request
+// refund releases the base unit previously reserved by preAllow when a DoT/DoH request
 // produces no DNS reply or is canceled while waiting in the UPDATE queue.
-func (l *limiter) refundDoH(source netip.Addr) {
+func (l *limiter) refund(source netip.Addr) {
 	l.all.refund(l.networkKey(source), l.now().Sub(l.start), 1)
 }
 
-// postAllowDoH enforces the equal-answer limit and charges any TSIG cost beyond the base unit
-// already reserved by preAllowDoH.
-func (l *limiter) postAllowDoH(source netip.Addr, r *Reply, preCharged bool) bool {
+// postAllow enforces the equal-answer limit and charges any TSIG cost beyond the base unit
+// already reserved by preAllow.
+func (l *limiter) postAllow(source netip.Addr, r *Reply, preCharged bool) bool {
 	if l == nil || (l.equal.interval == 0 && l.all.interval == 0) || l.isExempt(source) {
 		return true
 	}
@@ -499,7 +499,7 @@ func (l *limiter) postAllowDoH(source netip.Addr, r *Reply, preCharged bool) boo
 		if preCharged {
 			if cost > 1 {
 				// TSIG verification already consumed CPU; charge the remaining cost to the
-				// per-network bucket so repeated large signed packets quickly trip preAllowDoH.
+				// per-network bucket so repeated large signed packets quickly trip preAllow.
 				l.all.chargeExtra(l.networkKey(source), now, cost-1)
 			} else {
 				// Preserve the equal-vs-network contract: an unsigned flood of one name uses
