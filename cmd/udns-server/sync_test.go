@@ -1047,7 +1047,9 @@ func TestTSIGKeyCacheZeroDBReadsAndDynamicUpdates(t *testing.T) {
 	srv := &server{db: &trackedDatabase{database: counted, onChange: nil}, logger: logger}
 	srv.db = &trackedDatabase{database: counted, edits: &srv.edits, onChange: srv.onStoreChange}
 
+	var watchRefreshes atomic.Int64
 	lookup := newTSIGKeyLookup(srv.db, &h, nowFn, logger)
+	lookup.onWatchRefresh = func() { watchRefreshes.Add(1) }
 	must(t, lookup.Start(t.Context()))
 	defer func() { must(t, lookup.Stop(context.Background())) }()
 	srv.tsigKeys.Store(lookup)
@@ -1090,6 +1092,7 @@ func TestTSIGKeyCacheZeroDBReadsAndDynamicUpdates(t *testing.T) {
 	betaData, err := json.Marshal(api.TSIGKeyData{Name: "beta", Algorithm: "hmac-sha256"})
 	must(t, err)
 	betaKey := store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "b1"}
+	beforeWatch := watchRefreshes.Load()
 	createRes, err := srv.db.Commit(t.Context(), store.Edit{
 		Author: "alice",
 		Source: store.SourceAPI,
@@ -1097,10 +1100,20 @@ func TestTSIGKeyCacheZeroDBReadsAndDynamicUpdates(t *testing.T) {
 	})
 	must(t, err)
 	betaName, _ := dns.ParseName("beta." + testZone)
+	// Immediate synchronous visibility via trackedDatabase.Commit -> onStoreChange (before waiting
+	// for the asynchronous Store.Subscribe watcher).
+	if got, ok := lookup.LookupTSIGKey(betaName); !ok || got.ID != "b1" {
+		t.Fatalf("LookupTSIGKey(beta after local Commit) = (%+v, %v), want b1", got, ok)
+	}
+	// Drain the asynchronous subscription refresh triggered by the same Commit before resetting
+	// the DB call counters so the zero-read check observes only LookupTSIGKey.
+	waitFor(t, 2*time.Second, "watch completes refresh for local beta commit", func() bool {
+		return watchRefreshes.Load() > beforeWatch
+	})
 	counted.itemsCalls.Store(0)
 	counted.privateCalls.Store(0)
 	if got, ok := lookup.LookupTSIGKey(betaName); !ok || got.ID != "b1" {
-		t.Fatalf("LookupTSIGKey(beta after local Commit) = (%+v, %v), want b1", got, ok)
+		t.Fatalf("LookupTSIGKey(beta after watch settle) = (%+v, %v), want b1", got, ok)
 	}
 	if counted.itemsCalls.Load() != 0 || counted.privateCalls.Load() != 0 {
 		t.Fatalf("LookupTSIGKey after Commit touched SQLite: items=%d private=%d",

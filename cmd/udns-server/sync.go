@@ -231,6 +231,7 @@ type tsigKeyLookup struct {
 	retryMaxInterval time.Duration       // optional test override for max background refresh retry delay
 	warnRepeat       time.Duration       // optional test override for repeated-warning summary window
 	onRetry          func(time.Duration) // optional test hook called whenever a retry is scheduled
+	onWatchRefresh   func()              // optional test hook called after watch completes a refresh attempt
 
 	sub      *store.Subscription
 	cancel   context.CancelFunc
@@ -353,6 +354,11 @@ func (l *tsigKeyLookup) watch(watchCtx context.Context) {
 	}
 
 	runRefresh := func() {
+		defer func() {
+			if l.onWatchRefresh != nil {
+				l.onWatchRefresh()
+			}
+		}()
 		rctx, cancel := context.WithTimeout(watchCtx, tsigLookupTimeout)
 		err := l.Refresh(rctx)
 		cancel()
