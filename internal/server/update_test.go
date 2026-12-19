@@ -3015,8 +3015,9 @@ func TestUpdatePreEnqueueRateLimitUDPAndTCP(t *testing.T) {
 			t.Fatal("expected empty-reply TCP UPDATE connection to close")
 		}
 		eventually(t, "empty TCP UPDATE handled", func() bool { return handlerCalls.Load() == 1 })
-		if l.tcpUpdateLimiter.dropped.Load() != 0 {
-			t.Fatalf("empty TCP UPDATE incremented tcpUpdateLimiter.dropped: %d", l.tcpUpdateLimiter.dropped.Load())
+		if l.tcpUpdateLimiter.dropped.Load() != 0 || l.Stats().AnswersDropped != 0 {
+			t.Fatalf("empty TCP UPDATE incremented drops: tcpUpdateLimiter=%d Stats().AnswersDropped=%d",
+				l.tcpUpdateLimiter.dropped.Load(), l.Stats().AnswersDropped)
 		}
 
 		// 2. Two unsigned TCP UPDATEs consume RateLimitNetwork=2 without double debit.
@@ -3036,7 +3037,9 @@ func TestUpdatePreEnqueueRateLimitUDPAndTCP(t *testing.T) {
 		if _, err := cV4.Read(make([]byte, 64)); err == nil {
 			t.Fatal("expected rate-limited 3rd TCP UPDATE to be dropped and close connection")
 		}
-		eventually(t, "tcpUpdateLimiter drop counted", func() bool { return l.tcpUpdateLimiter.dropped.Load() == 1 })
+		eventually(t, "tcpUpdateLimiter drop counted in Stats", func() bool {
+			return l.tcpUpdateLimiter.dropped.Load() == 1 && l.Stats().AnswersDropped == 1
+		})
 		if handlerCalls.Load() != callsAfter2 || keys.lookups.Load() != lookupsAfter2 {
 			t.Fatalf("pre-limited TCP UPDATE ran work: handler=%d (want %d), lookups=%d (want %d)",
 				handlerCalls.Load(), callsAfter2, keys.lookups.Load(), lookupsAfter2)
@@ -3078,13 +3081,19 @@ func TestUpdatePreEnqueueRateLimitUDPAndTCP(t *testing.T) {
 		callsAfterHeavy := handlerCalls.Load()
 		lookupsAfterHeavy := keys.lookups.Load()
 		dropsBefore := l.tcpUpdateLimiter.dropped.Load()
+		statsDropsBefore := l.Stats().AnswersDropped
+		if statsDropsBefore != dropsBefore {
+			t.Fatalf("Stats().AnswersDropped = %d, want %d (tcpUpdateLimiter.dropped)", statsDropsBefore, dropsBefore)
+		}
 
 		followUp, _ := makeUpd(61, 0)
 		cHeavy.send(followUp)
 		if _, err := cHeavy.Read(make([]byte, 64)); err == nil {
 			t.Fatal("expected post-heavy TCP UPDATE to be pre-limited")
 		}
-		eventually(t, "post-heavy TCP UPDATE pre-dropped", func() bool { return l.tcpUpdateLimiter.dropped.Load() == dropsBefore+1 })
+		eventually(t, "post-heavy TCP UPDATE pre-dropped in Stats", func() bool {
+			return l.tcpUpdateLimiter.dropped.Load() == dropsBefore+1 && l.Stats().AnswersDropped == statsDropsBefore+1
+		})
 		if handlerCalls.Load() != callsAfterHeavy || keys.lookups.Load() != lookupsAfterHeavy {
 			t.Fatalf("post-heavy TCP UPDATE ran work: handler=%d (want %d), lookups=%d (want %d)",
 				handlerCalls.Load(), callsAfterHeavy, keys.lookups.Load(), lookupsAfterHeavy)

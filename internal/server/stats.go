@@ -165,6 +165,9 @@ func (l *Listener) Stats() Stats {
 	if l.dotLimiter != nil {
 		s.AnswersDropped += l.dotLimiter.dropped.Load()
 	}
+	if l.tcpUpdateLimiter != nil {
+		s.AnswersDropped += l.tcpUpdateLimiter.dropped.Load()
+	}
 	collectTallies(l.tallies, &s)
 	return s
 }

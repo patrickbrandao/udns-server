@@ -2478,6 +2478,113 @@ func TestDoTUpdatePreEnqueueRateLimitAndPerSourceCap(t *testing.T) {
 		cli.verifyAnswer(t, repV6, macV6, 0)
 	})
 
+	t.Run("DoT rate-limited UPDATE is rejected immediately before updateGate and l.updates while all update workers are blocked", func(t *testing.T) {
+		clock := &sharedClock{t: time.Unix(1_800_000_000, 0).UTC()}
+		cli, k := newTSIGClient(t, "dot-rl-blocked.example", dns.TSIGHMACSHA256)
+		keys := &countingTSIGKeys{inner: staticTSIGKeys{cli.name: {Key: k}}}
+
+		blockSrc := netip.MustParseAddr("::1")
+		started := make(chan struct{}, 8)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+
+		var handlerCalls atomic.Int32
+		r := NewResponderWithOptions(ResponderOptions{
+			Source: testZones(t),
+			Logger: &logs{},
+			Keys:   keys,
+			Now:    clock.now,
+			Update: dohUpdateFunc(func(context.Context, TSIGKey, *dns.Update) dns.RCode { return dns.RCodeNoError }),
+		})
+
+		const workers = 4
+		tun := testTuning()
+		tun.now = clock.now
+		tun.updateWorkers = workers
+		l := startAt(t, Options{
+			DoTAddress:       ":0",
+			TLSConfig:        testDoTTLSConfig(&cert),
+			RateLimit:        20,
+			RateLimitNetwork: workers,
+			Handler: func(buf []byte, q Query) Reply {
+				handlerCalls.Add(1)
+				if isUpdateMessage(q.Message) && q.Source == blockSrc {
+					started <- struct{}{}
+					<-release
+				}
+				return r.Respond(buf, q)
+			},
+		}, tun)
+		// Registered after startAt so LIFO cleanup unblocks workers before Shutdown runs.
+		t.Cleanup(unblock)
+		v4Addr, v6Addr := splitV4V6Addrs(t, l.DoTAddrs())
+
+		// 1. Occupy all 4 l.updates workers with blocked DoT UPDATEs from ::1.
+		cV6 := dialDoT(t, v6Addr, nil)
+		wantMACs := make(map[uint16][]byte, workers)
+		for i := range workers {
+			id := uint16(0x9100 + i)
+			raw := buildUpdate(t, id, "example", dns.TypeSOA, dns.ClassIN, nil, nil, nil)
+			msg, mac := cli.sign(t, raw, clock.now().Add(time.Duration(i)*time.Second))
+			wantMACs[id] = mac
+			dotSend(t, cV6, msg)
+			<-started
+		}
+		eventually(t, "all 4 update workers hold ::1 slots with empty queue", func() bool {
+			total, sources := updateGateCounts(l.updateGate)
+			return total == workers && sources == 1 && len(l.updates) == 0
+		})
+
+		// 2. Exhaust 127.0.0.1's RateLimitNetwork=4 via DoT QUERY (served on l.jobs, independent of l.updates).
+		cV4 := dialDoT(t, v4Addr, nil)
+		qnames := []string{"www.example", "mail.example", "a.example", "b.example"}
+		for i, qname := range qnames {
+			if got := show(t, dotAsk(t, cV4, withID(ask(qname, dns.TypeA).pack(t), i+1))); !strings.HasPrefix(got, "NOERROR AA") && !strings.HasPrefix(got, "NXDOMAIN AA") {
+				t.Fatalf("warmup DoT query %d: %s", i+1, got)
+			}
+		}
+		callsAfterWarmup := handlerCalls.Load()
+		lookupsAfterWarmup := keys.lookups.Load()
+
+		// 3. While all 4 update workers remain blocked, send a signed DoT UPDATE from saturated 127.0.0.1.
+		// conn.serve must reject it via preAllow BEFORE acquiring updateGate or enqueueing into l.updates.
+		uV4, _ := cli.sign(t, buildUpdate(t, 0x9201, "example", dns.TypeSOA, dns.ClassIN, nil, nil, nil), clock.now())
+		dotSend(t, cV4, uV4)
+		if _, err := cV4.Read(make([]byte, 64)); err == nil {
+			t.Fatal("expected pre-limited DoT UPDATE to be dropped and close stream while workers are blocked")
+		}
+		eventually(t, "DoT pre-limited UPDATE dropped immediately", func() bool {
+			return l.Stats().AnswersDropped == 1
+		})
+		if total, sources := updateGateCounts(l.updateGate); total != workers || sources != 1 {
+			t.Fatalf("pre-limited DoT UPDATE acquired updateGate slot: total=%d sources=%d, want %d/1", total, sources, workers)
+		}
+		if qlen := len(l.updates); qlen != 0 {
+			t.Fatalf("pre-limited DoT UPDATE entered l.updates: len=%d, want 0", qlen)
+		}
+		if handlerCalls.Load() != callsAfterWarmup || keys.lookups.Load() != lookupsAfterWarmup {
+			t.Fatalf("pre-limited DoT UPDATE ran work: handler=%d (want %d), lookups=%d (want %d)",
+				handlerCalls.Load(), callsAfterWarmup, keys.lookups.Load(), lookupsAfterWarmup)
+		}
+
+		// 4. Release the 4 blocked ::1 workers and verify they finish NOERROR and drain updateGate to 0/0.
+		unblock()
+		for range workers {
+			rep := dotRecv(t, cV6)
+			var m dns.Message
+			must(t, m.Unpack(rep))
+			if m.Header.RCode != dns.RCodeNoError {
+				t.Fatalf("unblocked ::1 DoT UPDATE id=%d rcode=%s, want NOERROR", m.Header.ID, m.Header.RCode)
+			}
+			cli.verifyAnswer(t, rep, wantMACs[m.Header.ID], 0)
+		}
+		eventually(t, "DoT updateGate drained to 0/0", func() bool {
+			total, sources := updateGateCounts(l.updateGate)
+			return total == 0 && sources == 0
+		})
+	})
+
 	t.Run("DoT single source saturating 8 updateQueuePerSource slots gets immediate SERVFAIL on 9th while second source completes NOERROR", func(t *testing.T) {
 		now := time.Unix(1_800_000_000, 0).UTC()
 		cli, k := newTSIGClient(t, "dot-cap.example", dns.TSIGHMACSHA256)
