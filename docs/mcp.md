@@ -34,7 +34,7 @@ The MCP endpoint accepts **only API tokens** via `Authorization: Bearer <token>`
 | `list_zones` | List accessible zones with search and pagination | `viewer` | Available to `acme_only` tokens |
 | `get_zone` | Read zone metadata, serial, `version`, and `content_version` | `viewer` | Available to `acme_only` tokens |
 | `list_records` | List RRsets with `name`, `type`, `search`, `active`, `cursor`, `limit` | `viewer` | `acme_only` tokens see only their allowed `_acme-challenge` TXT sets |
-| `apply_changes` | Atomic batch of `put` / `delete` changes with `version` and optional `dry_run` | `editor` | `acme_only` tokens may only edit `_acme-challenge` TXT sets within their scope; any out-of-scope item fails the whole batch |
+| `apply_changes` | Atomic batch of `put` / `delete` changes in `changes[]` (each item carrying its own `version`, or `null` to create) with optional `dry_run` | `editor` | `acme_only` tokens may only edit `_acme-challenge` TXT sets within their scope; any out-of-scope item fails the whole batch |
 | `get_history` | Read zone change history (excludes TSIG keys and permissions) | `viewer` | Not available to `acme_only` tokens; pre-recreation history is administrator-only |
 | `restore` | Restore an `rrset`, `batch`, or `instant` from history with `version` or `dry_run` | `editor` | Not available to `acme_only` tokens |
 | `create_zone` | Create a new zone with initial SOA and NS records | Global `administrator` | Requires an all-zones administrator token |

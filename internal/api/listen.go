@@ -18,7 +18,7 @@ import (
 // many, the ones without a request in progress give their place to new ones, the oldest first.
 const (
 	maxConnections = 256
-	// peerConnections is the limit of one address, except a proxy of the list.
+	// peerConnections is the limit of one peer prefix (/32 IPv4 or /56 IPv6), except a proxy of the list.
 	peerConnections = 64
 
 	headerTime = 10 * time.Second
@@ -126,7 +126,7 @@ type connections struct {
 
 	mu               sync.Mutex
 	open             map[*conn]bool
-	peers            map[netip.Addr]int
+	peers            map[netip.Prefix]int
 	refused, evicted uint64
 }
 
@@ -134,10 +134,29 @@ type conn struct {
 	net.Conn
 
 	all  *connections
-	peer netip.Addr
+	peer netip.Prefix
 	// busy is how many requests are in progress, and since is when the last one ended, or when the connection began.
 	busy  int
 	since time.Time
+}
+
+// peerPrefix groups IPv4 peers by /32 (unmapped) and IPv6 peers by /56 so a single
+// IPv6 subscriber cannot exhaust the listener by spreading across distinct addresses
+// in the same /56 allocation.
+func peerPrefix(addr netip.Addr) netip.Prefix {
+	if !addr.IsValid() {
+		return netip.Prefix{}
+	}
+	addr = addr.WithZone("").Unmap()
+	bits := 32
+	if addr.Is6() {
+		bits = 56
+	}
+	p, err := addr.Prefix(bits)
+	if err != nil {
+		return netip.Prefix{}
+	}
+	return p
 }
 
 func (c *conn) Close() error {
@@ -160,14 +179,18 @@ func (s *connections) remove(c *conn) {
 
 // add takes a new connection, or returns nil when there is no place for it.
 func (s *connections) add(n net.Conn) *conn {
-	c := &conn{Conn: n, all: s, peer: addressOf(n.RemoteAddr().String()), since: time.Now()}
+	var addr netip.Addr
+	if remote := n.RemoteAddr(); remote != nil {
+		addr = addressOf(remote.String())
+	}
+	c := &conn{Conn: n, all: s, peer: peerPrefix(addr), since: time.Now()}
 	s.mu.Lock()
 	if s.open == nil {
-		s.open, s.peers = map[*conn]bool{}, map[netip.Addr]int{}
+		s.open, s.peers = map[*conn]bool{}, map[netip.Prefix]int{}
 	}
 	var oldest *conn
 	switch {
-	case s.peers[c.peer] >= s.ofPeer && (s.trusted == nil || !s.trusted(c.peer)):
+	case s.peers[c.peer] >= s.ofPeer && (s.trusted == nil || !s.trusted(addr)):
 		s.refused++
 		s.mu.Unlock()
 		return nil

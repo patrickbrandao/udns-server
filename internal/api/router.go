@@ -137,13 +137,16 @@ type reply struct {
 // any correction: a proxy and this server must not read different things in it.
 func (a *API) find(method, escapedPath string) (*route, []string, string, *problem) {
 	path, ok := strings.CutPrefix(escapedPath, basePath+"/")
+	if !ok {
+		return nil, nil, "", newProblem("route_not_found", "The API has no such path in this version.")
+	}
 	parts := strings.Split(path, "/")
 	var allowed []string
 	matchedPath := ""
 	for i := range a.routes {
 		t := &a.routes[i]
 		params, match := t.match(parts)
-		if !ok || !match {
+		if !match {
 			continue
 		}
 		if t.method == method {

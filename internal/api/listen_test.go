@@ -365,3 +365,123 @@ func TestConnectionsAddNilTrusted(t *testing.T) {
 		t.Errorf("open=%d refused=%d, want (1, 1)", open, refused)
 	}
 }
+
+type stubAddrConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c *stubAddrConn) RemoteAddr() net.Addr { return c.remote }
+
+func newStubConn(t *testing.T, remote net.Addr) net.Conn {
+	t.Helper()
+	server, client := net.Pipe()
+	t.Cleanup(func() {
+		_ = server.Close()
+		_ = client.Close()
+	})
+	return &stubAddrConn{Conn: server, remote: remote}
+}
+
+func TestPeerLimitIPv6Slash56AndCleanup(t *testing.T) {
+	if peerConnections != 64 {
+		t.Fatalf("peerConnections = %d, want 64", peerConnections)
+	}
+
+	trustedProxy := netip.MustParseAddr("2001:db8::ffff")
+	conns := &connections{
+		limit:   maxConnections,
+		ofPeer:  peerConnections,
+		trusted: func(a netip.Addr) bool { return a == trustedProxy },
+	}
+
+	// (a)-(b) 64 distinct IPv6 addresses in the same /56 (2001:db8::1 .. 2001:db8::40) are accepted.
+	samePrefix := make([]*conn, 0, 64)
+	for i := 1; i <= 64; i++ {
+		addr := netip.MustParseAddr(fmt.Sprintf("2001:db8::%x", i))
+		c := conns.add(newStubConn(t, &net.TCPAddr{IP: addr.AsSlice(), Port: 40000 + i}))
+		if c == nil {
+			t.Fatalf("connection %d (%s) in 2001:db8::/56 was unexpectedly refused", i, addr)
+		}
+		samePrefix = append(samePrefix, c)
+	}
+
+	// 65th distinct IPv6 address in the same /56 (2001:db8::41) MUST be refused.
+	addr65 := netip.MustParseAddr("2001:db8::41")
+	if refused65 := conns.add(newStubConn(t, &net.TCPAddr{IP: addr65.AsSlice(), Port: 41065})); refused65 != nil {
+		t.Fatalf("65th connection (%s) in same /56 should be refused, got %v", addr65, refused65)
+	}
+
+	// A trusted proxy address inside the saturated /56 is still accepted via trusted(addr).
+	trustedConn := conns.add(newStubConn(t, &net.TCPAddr{IP: trustedProxy.AsSlice(), Port: 42000}))
+	if trustedConn == nil {
+		t.Fatal("trusted proxy inside saturated /56 should be accepted")
+	}
+
+	// (c) An address in a different /56 (2001:db8:0:100::1) MUST still be accepted.
+	otherAddr := netip.MustParseAddr("2001:db8:0:100::1")
+	otherConn := conns.add(newStubConn(t, &net.TCPAddr{IP: otherAddr.AsSlice(), Port: 43001}))
+	if otherConn == nil {
+		t.Fatalf("connection from other /56 (%s) should be accepted", otherAddr)
+	}
+
+	p1 := netip.MustParsePrefix("2001:db8::/56")
+	p2 := netip.MustParsePrefix("2001:db8:0:100::/56")
+	conns.mu.Lock()
+	gotP1, gotP2, gotPeers, gotRefused := conns.peers[p1], conns.peers[p2], len(conns.peers), conns.refused
+	conns.mu.Unlock()
+	if gotP1 != 65 || gotP2 != 1 || gotPeers != 2 || gotRefused != 1 {
+		t.Fatalf("peers[p1]=%d peers[p2]=%d len(peers)=%d refused=%d, want (65, 1, 2, 1)", gotP1, gotP2, gotPeers, gotRefused)
+	}
+
+	// (d) Closing all connections removes their entries from conns.peers (zero leak).
+	for _, c := range samePrefix {
+		_ = c.Close()
+	}
+	_ = trustedConn.Close()
+	conns.mu.Lock()
+	_, p1Exists := conns.peers[p1]
+	lenAfterP1 := len(conns.peers)
+	conns.mu.Unlock()
+	if p1Exists || lenAfterP1 != 1 {
+		t.Fatalf("after closing first /56: p1Exists=%v len(peers)=%d, want (false, 1)", p1Exists, lenAfterP1)
+	}
+
+	_ = otherConn.Close()
+	conns.mu.Lock()
+	lenFinal, openFinal := len(conns.peers), len(conns.open)
+	conns.mu.Unlock()
+	if lenFinal != 0 || openFinal != 0 {
+		t.Fatalf("after closing all connections: len(peers)=%d len(open)=%d, want (0, 0)", lenFinal, openFinal)
+	}
+
+	// IPv4 and IPv4-mapped IPv6 share the same /32 prefix; nil RemoteAddr does not panic.
+	v4Conns := &connections{limit: 10, ofPeer: 1}
+	v4c := v4Conns.add(newStubConn(t, &net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 5000}))
+	if v4c == nil {
+		t.Fatal("IPv4 connection should be accepted")
+	}
+	if mapped := v4Conns.add(newStubConn(t, &net.TCPAddr{IP: net.ParseIP("::ffff:192.0.2.10"), Port: 5001})); mapped != nil {
+		t.Fatal("IPv4-mapped IPv6 for same IPv4 should share /32 limit")
+	}
+	otherV4 := v4Conns.add(newStubConn(t, &net.TCPAddr{IP: net.ParseIP("192.0.2.11"), Port: 5002}))
+	if otherV4 == nil {
+		t.Fatal("different IPv4 /32 should be accepted")
+	}
+	nilRemote := v4Conns.add(newStubConn(t, nil))
+	if nilRemote == nil {
+		t.Fatal("connection with nil RemoteAddr should be accepted without panic")
+	}
+	if secondNil := v4Conns.add(newStubConn(t, nil)); secondNil != nil {
+		t.Fatal("second connection with nil RemoteAddr should share zero-prefix limit")
+	}
+	_ = v4c.Close()
+	_ = otherV4.Close()
+	_ = nilRemote.Close()
+	v4Conns.mu.Lock()
+	v4Peers := len(v4Conns.peers)
+	v4Conns.mu.Unlock()
+	if v4Peers != 0 {
+		t.Fatalf("v4Conns len(peers) = %d after close, want 0", v4Peers)
+	}
+}

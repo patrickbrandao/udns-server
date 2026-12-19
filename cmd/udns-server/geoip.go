@@ -13,9 +13,10 @@ import (
 )
 
 // geoipHolder wraps a live *geoip.Watcher behind an atomic pointer so DNS lookups
-// (Country) and status checks (Status) stay lock-free while SIGHUP can either reload
-// the same MMDB file in place or atomically swap in a new watcher when geoip.file
-// changes, stopping the previous watcher goroutine cleanly (specs/017, D-0053).
+// (Country) and status checks (Status) stay lock-free while SIGHUP can reload the
+// active MMDB file in place, switch geoip.file via SetFile (preserving the last valid
+// database on error), or stop and clear the watcher when geoip.file becomes empty
+// (specs/017, D-0053).
 type geoipHolder struct {
 	current atomic.Pointer[geoip.Watcher]
 
@@ -36,13 +37,13 @@ func newGeoIPHolder(ctx context.Context, file string, pollInterval time.Duration
 		pollInterval: pollInterval,
 		logger:       logger,
 	}
-	w := geoip.NewWatcher(geoip.WatcherOptions{
-		File:         file,
-		PollInterval: pollInterval,
-		Logger:       logger,
-	})
-	h.current.Store(w)
 	if file != "" {
+		w := geoip.NewWatcher(geoip.WatcherOptions{
+			File:         file,
+			PollInterval: pollInterval,
+			Logger:       logger,
+		})
+		h.current.Store(w)
 		h.startWatchLocked(context.WithoutCancel(ctx), w)
 	}
 	return h
@@ -75,10 +76,10 @@ func (h *geoipHolder) Status() geoip.Status {
 	return h.current.Load().Status()
 }
 
-// Reload reloads the active MMDB file on SIGHUP. When newFile equals the current path,
-// the existing watcher reloads in place (preserving the last valid database on error).
-// When newFile differs, a new watcher is swapped in atomically and the old watcher loop
-// is stopped.
+// Reload reloads the active MMDB file on SIGHUP. When newFile is empty, the current
+// watcher is stopped and cleared. When newFile is non-empty and a watcher already exists,
+// SetFile updates its path in place so the last valid database is preserved if the new
+// file is missing or corrupt. When no watcher is active, a new watcher is created and started.
 func (h *geoipHolder) Reload(ctx context.Context, newFile string) {
 	if h == nil {
 		return
@@ -96,22 +97,36 @@ func (h *geoipHolder) Reload(ctx context.Context, newFile string) {
 		}
 		return
 	}
+	if newFile == "" {
+		h.current.Store(nil)
+		if h.cancel != nil {
+			h.cancel()
+			<-h.done
+			h.cancel = nil
+			h.done = nil
+		}
+		h.file = ""
+		return
+	}
+	if cur := h.current.Load(); cur != nil {
+		err := cur.SetFile(newFile)
+		h.file = newFile
+		if err != nil && h.logger != nil {
+			h.logger.Warn("geoip database path reload failed", ulog.Err(err))
+		}
+		if h.cancel == nil {
+			h.startWatchLocked(context.WithoutCancel(ctx), cur)
+		}
+		return
+	}
 	next := geoip.NewWatcher(geoip.WatcherOptions{
 		File:         newFile,
 		PollInterval: h.pollInterval,
 		Logger:       h.logger,
 	})
 	h.current.Store(next)
-	if h.cancel != nil {
-		h.cancel()
-		<-h.done
-		h.cancel = nil
-		h.done = nil
-	}
 	h.file = newFile
-	if newFile != "" {
-		h.startWatchLocked(context.WithoutCancel(ctx), next)
-	}
+	h.startWatchLocked(context.WithoutCancel(ctx), next)
 }
 
 // Stop stops the active background watcher goroutine within ctx.

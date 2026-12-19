@@ -22,6 +22,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/cert"
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/geoip"
+	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/metrics"
 	dnsserver "github.com/patrickbrandao/udns-server/internal/server"
 )
@@ -1072,6 +1073,90 @@ func TestGeoIPHolderUnit(t *testing.T) {
 	az := answeredZones{health: &health}
 	if snap := az.ServedSnapshot(); snap.Zones != nil || len(snap.Views(dnsName(t, testZone))) != 0 {
 		t.Errorf("answeredZones.ServedSnapshot while waiting = %+v, want empty", snap)
+	}
+}
+
+// TestGeoIPHolderReloadPreservesValidDB verifies that changing geoip.file via Reload
+// reuses the active watcher through SetFile so a missing or corrupt replacement path
+// preserves the last valid MMDB database, a subsequent valid path updates lookups, and
+// Reload("") stops and clears the holder.
+func TestGeoIPHolderReloadPreservesValidDB(t *testing.T) {
+	dir := t.TempDir()
+	f1 := filepath.Join(dir, "valid1.mmdb")
+	f2 := filepath.Join(dir, "valid2.mmdb")
+	missing := filepath.Join(dir, "missing.mmdb")
+	corrupt := filepath.Join(dir, "corrupt.mmdb")
+
+	writeTestMMDB(t, f1, map[string]string{"203.0.113.0/24": "BR"})
+	writeTestMMDB(t, f2, map[string]string{"203.0.113.0/24": "JP"})
+	must(t, os.WriteFile(corrupt, []byte("not-a-valid-mmdb"), 0o600))
+
+	var logBuf bytes.Buffer
+	logger, err := ulog.New(ulog.Options{
+		Server:  "ns1.test",
+		Service: []ulog.Destination{ulog.DestStdout},
+		Stdout:  &logBuf,
+	})
+	must(t, err)
+
+	ip := netip.MustParseAddr("203.0.113.42")
+	h := newGeoIPHolder(t.Context(), f1, 10*time.Millisecond, logger)
+	t.Cleanup(func() { _ = h.Stop(context.WithoutCancel(t.Context())) })
+
+	// (a) Initial valid MMDB resolves country as expected.
+	if cc, ok := h.Country(ip); !ok || cc != "BR" {
+		t.Fatalf("initial Country = (%q, %v), want (BR, true)", cc, ok)
+	}
+	if st := h.Status(); !st.Configured || !st.Loaded || st.Err != nil {
+		t.Fatalf("initial Status = %+v, want configured=true loaded=true err=nil", st)
+	}
+
+	// (b1) Reload to a missing file path preserves previous valid DB (Loaded == true).
+	h.Reload(t.Context(), missing)
+	if cc, ok := h.Country(ip); !ok || cc != "BR" {
+		t.Fatalf("Country after reload to missing path = (%q, %v), want (BR, true)", cc, ok)
+	}
+	if st := h.Status(); !st.Configured || !st.Loaded || st.Err == nil {
+		t.Fatalf("Status after reload to missing path = %+v, want configured=true loaded=true err!=nil", st)
+	}
+
+	// (b2) Reload to a corrupt file path also preserves previous valid DB (Loaded == true).
+	h.Reload(t.Context(), corrupt)
+	if cc, ok := h.Country(ip); !ok || cc != "BR" {
+		t.Fatalf("Country after reload to corrupt path = (%q, %v), want (BR, true)", cc, ok)
+	}
+	if st := h.Status(); !st.Configured || !st.Loaded || st.Err == nil {
+		t.Fatalf("Status after reload to corrupt path = %+v, want configured=true loaded=true err!=nil", st)
+	}
+
+	// (c) Subsequent reload to a second valid MMDB updates lookups cleanly.
+	h.Reload(t.Context(), f2)
+	if cc, ok := h.Country(ip); !ok || cc != "JP" {
+		t.Fatalf("Country after reload to f2 = (%q, %v), want (JP, true)", cc, ok)
+	}
+	if st := h.Status(); !st.Configured || !st.Loaded || st.Err != nil {
+		t.Fatalf("Status after reload to f2 = %+v, want configured=true loaded=true err=nil", st)
+	}
+
+	// (d) Reload("") stops and clears the holder (Loaded == false, Configured == false).
+	h.Reload(t.Context(), "")
+	if cc, ok := h.Country(ip); ok || cc != "" {
+		t.Fatalf("Country after Reload(\"\") = (%q, %v), want (\"\", false)", cc, ok)
+	}
+	if st := h.Status(); st.Configured || st.Loaded || st.Err != nil {
+		t.Fatalf("Status after Reload(\"\") = %+v, want zero status", st)
+	}
+
+	// Re-enabling after Reload("") starts a fresh watcher cleanly.
+	h.Reload(t.Context(), f1)
+	if cc, ok := h.Country(ip); !ok || cc != "BR" {
+		t.Fatalf("Country after re-enabling f1 = (%q, %v), want (BR, true)", cc, ok)
+	}
+
+	must(t, h.Stop(t.Context()))
+	must(t, logger.Shutdown(t.Context()))
+	if !strings.Contains(logBuf.String(), "geoip database path reload failed") {
+		t.Errorf("expected Warn log on failed SetFile reload, got:\n%s", logBuf.String())
 	}
 }
 

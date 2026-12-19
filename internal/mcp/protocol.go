@@ -252,9 +252,14 @@ func (s *Server) handleToolsCall(r *request, id json.RawMessage, params jsontext
 	out, err := s.runTool(r, spec, args)
 	if err != nil {
 		p := problemOf(err, spec.write)
+		r.toolErrCode = p.code
 		return rpcOKReply(id, toolErrorResult(p))
 	}
-	return rpcOKReply(id, toolSuccessResult(out))
+	res := toolSuccessResult(out)
+	if res.IsError {
+		r.toolErrCode = "internal_error"
+	}
+	return rpcOKReply(id, res)
 }
 
 func toolSuccessResult(payload any) callToolResult {

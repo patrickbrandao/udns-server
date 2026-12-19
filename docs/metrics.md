@@ -111,7 +111,7 @@ whether loaded from files or managed through ACME.
 | Metric | Type | Content |
 |---|---|---|
 | `udns_tls_cert_not_after_timestamp_seconds` | gauge | expiration time of the active TLS certificate, in seconds since the Unix epoch; absent when no certificate is loaded |
-| `udns_tls_cert_renewal_failing` | gauge | 1 when the latest ACME renewal or file reload failed (while keeping the active certificate in use), 0 otherwise |
+| `udns_tls_cert_renewal_failing` | gauge | 1 when the latest ACME renewal or file reload failed (while keeping the active certificate in use), 0 otherwise; absent when no TLS certificate provider is configured |
 
 ### Edits and conflicts
 

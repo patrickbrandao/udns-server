@@ -507,3 +507,66 @@ func TestMCPExactPathEnforcement(t *testing.T) {
 		t.Error("bursting invalid MCP path /./mcp did not trigger 429 rate_limited")
 	}
 }
+
+func TestMCPToolErrorLogsCode(t *testing.T) {
+	x := newTester(t)
+	viewerTok, _, _ := x.createToken("admin", auth.NewToken{
+		Name:  "viewer-tok",
+		Scope: auth.Scope{Role: auth.Viewer, AllZones: true},
+	})
+
+	// 1. Successful tool call: log record must not carry a "code" field.
+	okRes := x.callTool(viewerTok, "list_zones", map[string]any{})
+	if okRes.isError {
+		t.Fatalf("list_zones unexpectedly failed: %s", okRes.text)
+	}
+
+	// 2. Failing tool call returning isError: true ("not_found"): log record must include code="not_found".
+	notFoundRes := x.callTool(viewerTok, "get_zone", map[string]any{"zone": "missing.example"})
+	if !notFoundRes.isError || notFoundRes.errCode != "not_found" {
+		t.Fatalf("get_zone missing = (isError=%v, code=%q, text=%s), want (true, not_found)",
+			notFoundRes.isError, notFoundRes.errCode, notFoundRes.text)
+	}
+
+	// 3. Failing tool call returning isError: true ("forbidden"): log record must include code="forbidden".
+	forbidRes := x.callTool(viewerTok, "create_zone", map[string]any{
+		"name":        "denied.example",
+		"nameservers": []string{"ns1.example.net."},
+		"contact":     "hostmaster.example.net.",
+	})
+	if !forbidRes.isError || forbidRes.errCode != "forbidden" {
+		t.Fatalf("create_zone by viewer = (isError=%v, code=%q, text=%s), want (true, forbidden)",
+			forbidRes.isError, forbidRes.errCode, forbidRes.text)
+	}
+
+	if err := x.Logger.Shutdown(t.Context()); err != nil {
+		t.Fatalf("Logger.Shutdown: %v", err)
+	}
+
+	var records []map[string]any
+	for line := range strings.SplitSeq(strings.TrimSpace(x.log.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal log line %q: %v", line, err)
+		}
+		if rec["msg"] == "MCP request" {
+			records = append(records, rec)
+		}
+	}
+	if len(records) != 3 {
+		t.Fatalf("MCP request log count = %d, want 3:\n%s", len(records), x.log.String())
+	}
+
+	if _, hasCode := records[0]["code"]; hasCode || records[0]["mcp_tool"] != "list_zones" {
+		t.Errorf("list_zones log record = %v, want mcp_tool=list_zones without code", records[0])
+	}
+	if records[1]["mcp_tool"] != "get_zone" || records[1]["code"] != "not_found" || records[1]["status"] != float64(http.StatusOK) {
+		t.Errorf("get_zone error log record = %v, want mcp_tool=get_zone status=200 code=not_found", records[1])
+	}
+	if records[2]["mcp_tool"] != "create_zone" || records[2]["code"] != "forbidden" || records[2]["status"] != float64(http.StatusOK) {
+		t.Errorf("create_zone error log record = %v, want mcp_tool=create_zone status=200 code=forbidden", records[2])
+	}
+}
