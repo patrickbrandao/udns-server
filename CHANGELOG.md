@@ -5,6 +5,42 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-19
+
+Post-F7 Audit Cycle (`D-0052`) Round 5 hardening and conformance release — verified end-to-end with idle-host
+`make check-full` (all 39 steps and 21/21 fuzz targets passed, 7,247 fuzz corpus inputs; `make views` 11,185 QPS,
+99.95% <= 5 ms, cgroup memory.peak 43.8 MiB, 28 secrets / 0 leaks).
+
+### Fixed
+
+- **Pre-authentication sync handshake & security log hardening (`internal/sync/`, `internal/server/`):**
+  - Added `readFrameMax` with a strict `4096`-byte pre-authentication frame limit (`maxAuthFrameSize`) in
+    `internal/sync/protocol.go` and `internal/sync/peer.go` before `verifyAuth`, preventing unauthenticated
+    clients from forcing multi-megabyte heap allocations on `sync.listen`.
+  - Added a dedicated `64`-burst / `16/s` token-bucket rate limiter (`preAuthLog`) for pre-authentication
+    handshake security logs in `internal/sync/engine.go` and `internal/sync/peer.go`, preserving 100% of
+    `authFailures` counts and immediate connection closures.
+  - Added isolated `64`-burst / `16/s` token-bucket rate limiters (`unsignedUpdateRefusedLog` and
+    `authUpdateRefusedLog`) in `internal/server/respond.go` for `logUpdateRefused`, preventing unauthenticated
+    UDP/TCP `DNS UPDATE` floods from saturating `service.log` or suppressing authenticated TSIG refusal logs.
+- **S3, sync peer tracking, API, MCP & TSIG resilience (`internal/backup/`, `internal/sync/`, `internal/log/`, `internal/api/`, `internal/mcp/`, `cmd/udns-server/`):**
+  - Checked HTTP status before reading `16 MiB` in `ListObjectsV2` (capping non-200 error bodies at `64 KiB` via
+    `s3StatusError`) and returned an explicit error when `IsTruncated=true` with an empty `NextContinuationToken`.
+  - Kept `recordIncompatibleVersion` from creating unbounded `e.peers` entries for unknown `ServerID`s, tracking
+    them in bounded `incompatAddrs` instead.
+  - Added `(*Logger).ReadQueriesContext` and wired `r.Context()` through `QueryLogReader.ReadQueriesContext` for
+    `GET /api/v1/query-log/entries`.
+  - Enforced exact `/mcp` raw path matching in `internal/mcp/mcp.go` (returning `404 not_found` JSON for
+    `/mcp/...`, `//mcp`, `/a/../mcp`, `/%6dcp` without leaking SPA HTML).
+  - Closed HTTP/1.1 connections (`Connection: close` and `SetReadDeadline`) on DoH `503 Service Unavailable`
+    responses in `internal/api/doh.go`, added exponential backoff (`250ms` to `30s`) and duplicate-warning
+    suppression to `tsigKeyLookup.watch`, and checked `acme_only` token scope before returning `422` validation
+    errors in `createBatch`.
+- **Documentation & deploy examples (`docs/`, `deploy/`, `README.md`):**
+  - Documented `v0.3.4` verification metrics in `docs/performance.md`, documented DoH concurrency `503` and
+    `DNS UPDATE` queue behavior in `docs/dot-doh.md`, clarified `https://` for `https.acme.directory` and
+    `log.service: []` security log fallback to `stdout`, and updated deploy/documentation examples to `0.3.5`.
+
 ## [0.3.4] - 2026-12-18
 
 Post-F7 Audit Cycle (`D-0052`) Round 4 hardening and conformance release — verified end-to-end with idle-host
