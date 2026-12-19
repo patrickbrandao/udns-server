@@ -5,6 +5,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-19
+
+Post-F7 Audit Cycle (`D-0052`) Round 6 hardening and conformance release — verified end-to-end with idle-host
+`make check-full` (all 39 steps and 21/21 fuzz targets passed, 7,314 fuzz corpus inputs; `make views` 11,186 QPS,
+99.94% <= 5 ms, cgroup memory.peak 41.4 MiB, 28 secrets / 0 leaks).
+
 ### Fixed
 
 - **DoH per-source concurrency & read deadline, HTTP error log throttling, startup switch expiry, and `createZones` write-lock auth (`internal/api/`, `cmd/udns-server/`, `openapi.yaml`, `docs/`, `deploy/`):**
@@ -12,7 +18,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   - Added a `64`-burst / `16/s` token-bucket rate limiter to `httpErrorLog.Write` for `LevelWarn` messages while preserving TLS handshake probe logs at `LevelDebug`.
   - Updated `initLoggingSwitches` so expired `query_log` and `debug` switches start disabled immediately while `checkSwitchExpiry` persists `enabled = false` in SQLite.
   - Re-checked `auth.ManageServer` and `auth.CreateZone` inside `Store.Commit`'s `Allowed` callback in `createZones`.
-  - Quoted IPv6 CIDR examples in `openapi.yaml`, updated `docs/logging.md` and `docs/dot-doh.md`, and updated version examples to `0.3.6`.
+  - Eliminated a background `watch()` test race in `TestTSIGKeyCacheZeroDBReadsAndDynamicUpdates` via deterministic `onWatchRefresh` synchronization (`50/50` `-race` passes).
+  - Quoted IPv6 CIDR examples in `openapi.yaml`, recorded `v0.3.5` verification metrics in `docs/performance.md`, updated `docs/logging.md`, `docs/dot-doh.md`, and `docs/development.md`, and updated version examples to `0.3.6`.
+- **Sync pre-auth listener throttling, `RemoteAddr` safety, `master.key` buffer hygiene, and DNSSEC signer panic recovery (`internal/sync/`, `internal/store/`, `internal/server/`):**
+  - Rate-limited `acceptLoop` handshake-limit warnings in `internal/sync/engine.go` through the shared `preAuthLog` token bucket (`64`-burst / `16/s`), guarded all `RemoteAddr()` calls with nil-safe `remoteAddrString`, and counted invalid pre-auth framing errors (`errFrameEmpty`, `errFrameNotUTF8`, malformed envelopes) in `authFailures`.
+  - Cleared temporary master-key / hex buffers with `defer clear(...)` in `internal/store/masterkey.go` without mutating returned key slices.
+  - Guarded `s.log != nil` inside `Signer.protect` panic recovery (`internal/server/signer.go`).
 
 ## [0.3.5] - 2026-12-19
 
