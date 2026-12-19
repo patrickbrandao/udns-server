@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"hash"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1915,12 +1916,58 @@ func TestTSIGAndUpdateSecurityLogging(t *testing.T) {
 }
 
 type countingSecurityLogger struct {
-	count atomic.Int64
+	wantMsg    string
+	count      atomic.Int64
+	mu         sync.Mutex
+	firstLevel log.Level
+	firstMsg   string
+	firstFlds  []log.Field
+	lastLevel  log.Level
+	lastMsg    string
+	lastFlds   []log.Field
 }
 
-func (l *countingSecurityLogger) Log(t log.Type, _ log.Level, msg string, _ ...log.Field) {
-	if t == log.TypeSecurity && msg == "TSIG verification failed" {
-		l.count.Add(1)
+func (l *countingSecurityLogger) Log(t log.Type, level log.Level, msg string, fields ...log.Field) {
+	if t != log.TypeSecurity {
+		return
+	}
+	want := l.wantMsg
+	if want == "" {
+		want = "TSIG verification failed"
+	}
+	if msg == want {
+		flds := append([]log.Field(nil), fields...)
+		l.mu.Lock()
+		if l.count.Add(1) == 1 {
+			l.firstLevel = level
+			l.firstMsg = msg
+			l.firstFlds = flds
+		}
+		l.lastLevel = level
+		l.lastMsg = msg
+		l.lastFlds = flds
+		l.mu.Unlock()
+	}
+}
+
+func (l *countingSecurityLogger) first() (log.Level, string, []log.Field) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.firstLevel, l.firstMsg, append([]log.Field(nil), l.firstFlds...)
+}
+
+func (l *countingSecurityLogger) last() (log.Level, string, []log.Field) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.lastLevel, l.lastMsg, append([]log.Field(nil), l.lastFlds...)
+}
+
+func assertHasLogFields(t *testing.T, label string, got []log.Field, want ...log.Field) {
+	t.Helper()
+	for _, w := range want {
+		if !slices.Contains(got, w) {
+			t.Fatalf("%s: missing expected field %v in %v", label, w, got)
+		}
 	}
 }
 
@@ -1955,30 +2002,29 @@ func TestTSIGFailureSecurityLogRateLimit(t *testing.T) {
 
 	// 1. Burst of 200 invalid TSIG packets at the same instant is capped at burst=64.
 	sendInvalid(200)
-	if got := secLog.count.Load(); got != tsigFailLogBurst {
-		t.Fatalf("after 200-packet burst: logged = %d, want %d", got, tsigFailLogBurst)
+	if got := secLog.count.Load(); got != 64 {
+		t.Fatalf("after 200-packet burst: logged = %d, want 64", got)
 	}
 
-	// 2. Advancing clock by 1 s refills exactly 16 events (rate=16/s).
+	// 2. Advancing clock by 1 s refills exactly 16 events (rate=16/s -> 64+16=80).
 	clock.add(time.Second)
 	sendInvalid(40)
-	if got := secLog.count.Load(); got != tsigFailLogBurst+tsigFailLogRate {
-		t.Fatalf("after +1s refill and 40 failures: logged = %d, want %d", got, tsigFailLogBurst+tsigFailLogRate)
+	if got := secLog.count.Load(); got != 80 {
+		t.Fatalf("after +1s refill and 40 failures: logged = %d, want 80", got)
 	}
 
 	// 3. Backward clock step does not grant extra tokens or stall future refills.
 	clock.add(-5 * time.Second)
 	sendInvalid(10)
-	if got := secLog.count.Load(); got != tsigFailLogBurst+tsigFailLogRate {
-		t.Fatalf("after backward clock jump: logged = %d, want %d", got, tsigFailLogBurst+tsigFailLogRate)
+	if got := secLog.count.Load(); got != 80 {
+		t.Fatalf("after backward clock jump: logged = %d, want 80", got)
 	}
 
-	// 4. Advancing clock well past full refill window caps credit at burst=64.
+	// 4. Advancing clock well past full refill window caps credit at burst=64 (80+64=144).
 	clock.add(10 * time.Second)
 	sendInvalid(80)
-	wantAfterFull := int64(tsigFailLogBurst + tsigFailLogRate + tsigFailLogBurst)
-	if got := secLog.count.Load(); got != wantAfterFull {
-		t.Fatalf("after full refill and 80 failures: logged = %d, want %d", got, wantAfterFull)
+	if got := secLog.count.Load(); got != 144 {
+		t.Fatalf("after full refill and 80 failures: logged = %d, want 144", got)
 	}
 
 	// 5. Concurrent burst from multiple goroutines is race-free and never exceeds burst=64.
@@ -2004,8 +2050,274 @@ func TestTSIGFailureSecurityLogRateLimit(t *testing.T) {
 			})
 		}
 		wg.Wait()
-		if got := cLog.count.Load(); got != tsigFailLogBurst {
-			t.Fatalf("concurrent 200-packet burst: logged = %d, want %d", got, tsigFailLogBurst)
+		if got := cLog.count.Load(); got != 64 {
+			t.Fatalf("concurrent 200-packet burst: logged = %d, want 64", got)
+		}
+	})
+}
+
+// TestUpdateRefusedSecurityLogRateLimit verifies that bursts of DNS UPDATE refusals are bounded
+// by isolated per-Responder token buckets (burst 64, refill 16/s) without dropping DNS REFUSED
+// responses, and that an unauthenticated flood cannot starve authenticated refusal security logs.
+func TestUpdateRefusedSecurityLogRateLimit(t *testing.T) {
+	env := newUpdateEnv(t)
+	clock := &sharedClock{t: time.Unix(1_800_000_000, 0).UTC()}
+	secLog := &countingSecurityLogger{wantMsg: "DNS UPDATE refused"}
+	if su, ok := env.resp.update.(*storeUpdater); ok {
+		su.now = clock.now
+	}
+	r := NewResponderWithOptions(ResponderOptions{
+		Source: env.store,
+		Logger: secLog,
+		Keys:   env.keys,
+		Update: env.resp.update,
+		Now:    clock.now,
+	})
+
+	otherKey := env.addKey("oth.other", "other", "admin", dns.TSIGHMACSHA256, false, "")
+	viewKey := env.addKey("vw.example", "example", "viewer", dns.TSIGHMACSHA256, false, "")
+
+	ip := mustParseData(t, dns.TypeA, "192.0.2.88", "example")
+	unsignedUpdate := buildUpdate(t, 0x3333, "example", dns.TypeSOA, dns.ClassIN, nil, nil, []dns.Record{
+		{Name: name(t, "flood.example"), Type: dns.TypeA, Class: dns.ClassIN, TTL: 60, Data: ip},
+	})
+	src := netip.MustParseAddr("198.51.100.77")
+	udpBuf := make([]byte, MaxUDPSize)
+	tcpBuf := make([]byte, dns.MaxMessageLen)
+
+	sendUnsigned := func(tr Transport, n int) {
+		t.Helper()
+		buf := udpBuf
+		if tr != UDP {
+			buf = tcpBuf
+		}
+		for range n {
+			rep := r.Respond(buf, Query{Message: unsignedUpdate, Source: src, Transport: tr})
+			if rep.RCode != dns.RCodeRefused {
+				t.Fatalf("unsigned UPDATE (%s) reply rcode = %s, want REFUSED", tr, rep.RCode)
+			}
+		}
+	}
+
+	// 1. Burst of 240 unsigned DNS UPDATE packets (140 UDP + 100 TCP) at the same instant is
+	// capped at burst=64 while preserving the first security event and its fields.
+	sendUnsigned(UDP, 140)
+	sendUnsigned(TCP, 100)
+	if got := secLog.count.Load(); got != 64 {
+		t.Fatalf("after 240-packet unsigned UPDATE burst: logged = %d, want 64", got)
+	}
+	firstLevel, firstMsg, firstFields := secLog.first()
+	if firstLevel != log.LevelWarn || firstMsg != "DNS UPDATE refused" {
+		t.Fatalf("first event = (%s, %q), want (warn, %q)", firstLevel, firstMsg, "DNS UPDATE refused")
+	}
+	assertHasLogFields(t, "first unsigned refusal", firstFields,
+		log.IP("source", src),
+		log.String("transport", "udp"),
+		log.String("rcode", "REFUSED"),
+		log.String("zone", "example"),
+		log.String("reason", "missing TSIG"),
+	)
+
+	// 2. Advancing clock by 1 s refills exactly 16 events (rate=16/s -> 64+16=80).
+	clock.add(time.Second)
+	sendUnsigned(TCP, 40)
+	if got := secLog.count.Load(); got != 80 {
+		t.Fatalf("after +1s refill and 40 refused updates: logged = %d, want 80", got)
+	}
+
+	// 3. Backward clock step does not grant extra tokens or stall future refills.
+	clock.add(-5 * time.Second)
+	sendUnsigned(UDP, 10)
+	if got := secLog.count.Load(); got != 80 {
+		t.Fatalf("after backward clock jump: logged = %d, want 80", got)
+	}
+
+	// 4. Advancing clock well past full refill window caps credit at burst=64 (80+64=144).
+	clock.add(10 * time.Second)
+	sendUnsigned(UDP, 80)
+	if got := secLog.count.Load(); got != 144 {
+		t.Fatalf("after full refill and 80 refused updates: logged = %d, want 144", got)
+	}
+
+	// 5. Isolation: with the unauthenticated bucket exhausted (0 tokens remaining), authenticated
+	// TSIG-signed refusals still emit security log events via their independent bucket.
+	sendUnsigned(UDP, 1)
+	if got := secLog.count.Load(); got != 144 {
+		t.Fatalf("unsigned bucket should remain exhausted: logged = %d, want 144", got)
+	}
+
+	signedScopeRaw := buildUpdate(t, 0x3334, "example", dns.TypeSOA, dns.ClassIN, &dns.EDNS{UDPSize: 1232}, nil, []dns.Record{
+		{Name: name(t, "auth1.example"), Type: dns.TypeA, Class: dns.ClassIN, TTL: 60, Data: ip},
+	})
+	signedScope, scopeMAC := otherKey.sign(t, signedScopeRaw, clock.now())
+	repScope := r.Respond(udpBuf, Query{Message: signedScope, Source: src, Transport: UDP})
+	if repScope.RCode != dns.RCodeRefused {
+		t.Fatalf("authenticated out-of-scope UPDATE rcode = %s, want REFUSED", repScope.RCode)
+	}
+	otherKey.verifyAnswer(t, repScope.Message, scopeMAC, 0)
+	if got := secLog.count.Load(); got != 145 {
+		t.Fatalf("after authenticated out-of-scope refusal while unsigned bucket exhausted: logged = %d, want 145", got)
+	}
+	lastLevel, lastMsg, lastFields := secLog.last()
+	if lastLevel != log.LevelWarn || lastMsg != "DNS UPDATE refused" {
+		t.Fatalf("authenticated event = (%s, %q), want (warn, %q)", lastLevel, lastMsg, "DNS UPDATE refused")
+	}
+	assertHasLogFields(t, "authenticated out-of-scope refusal", lastFields,
+		log.IP("source", src),
+		log.String("transport", "udp"),
+		log.String("rcode", "REFUSED"),
+		log.String("zone", "example"),
+		log.String("tsig_key_name", "oth.other"),
+		log.String("reason", "zone outside key scope"),
+	)
+
+	signedPermRaw := buildUpdate(t, 0x3335, "example", dns.TypeSOA, dns.ClassIN, &dns.EDNS{UDPSize: 1232}, nil, []dns.Record{
+		{Name: name(t, "auth2.example"), Type: dns.TypeA, Class: dns.ClassIN, TTL: 60, Data: ip},
+	})
+	signedPerm, permMAC := viewKey.sign(t, signedPermRaw, clock.now())
+	repPerm := r.Respond(tcpBuf, Query{Message: signedPerm, Source: src, Transport: TCP})
+	if repPerm.RCode != dns.RCodeRefused {
+		t.Fatalf("authenticated viewer UPDATE rcode = %s, want REFUSED", repPerm.RCode)
+	}
+	viewKey.verifyAnswer(t, repPerm.Message, permMAC, 0)
+	if got := secLog.count.Load(); got != 146 {
+		t.Fatalf("after authenticated permission refusal while unsigned bucket exhausted: logged = %d, want 146", got)
+	}
+	_, _, permFields := secLog.last()
+	assertHasLogFields(t, "authenticated viewer refusal", permFields,
+		log.String("tsig_key_name", "vw.example"),
+		log.String("reason", "insufficient permission"),
+	)
+
+	sendUnsigned(TCP, 1)
+	if got := secLog.count.Load(); got != 146 {
+		t.Fatalf("unsigned bucket should still be exhausted after authenticated refusals: logged = %d, want 146", got)
+	}
+
+	// 6. Authenticated refusal bucket is also rate-limited at burst=64 and rate=16/s, and
+	// exhausting it does not suppress unauthenticated refusal logs.
+	t.Run("authenticated bucket rate limit", func(t *testing.T) {
+		aClock := &sharedClock{t: time.Unix(1_800_000_000, 0).UTC()}
+		aLog := &countingSecurityLogger{wantMsg: "DNS UPDATE refused"}
+		aKeys := newStaticKeys()
+		var clients [4]testTSIGClient
+		for i := range clients {
+			cli, k := newTSIGClient(t, fmt.Sprintf("auth-%d.other", i), dns.TSIGHMACSHA256)
+			aKeys.add(TSIGKey{Key: k, Zone: name(t, "other"), Account: "admin"})
+			clients[i] = cli
+		}
+		ar := NewResponderWithOptions(ResponderOptions{
+			Source: testZones(t),
+			Logger: aLog,
+			Keys:   aKeys,
+			Update: stubUpdateHandler{rcode: dns.RCodeRefused},
+			Now:    aClock.now,
+		})
+		aBuf := make([]byte, dns.MaxMessageLen)
+		var nextID uint16 = 1
+		sendSignedBatch := func(perKey int) {
+			t.Helper()
+			for _, cli := range clients {
+				for range perKey {
+					raw := buildUpdate(t, nextID, "example", dns.TypeSOA, dns.ClassIN, nil, nil, nil)
+					nextID++
+					signed, _ := cli.sign(t, raw, aClock.now())
+					rep := ar.Respond(aBuf, Query{Message: signed, Source: src, Transport: TCP})
+					if rep.RCode != dns.RCodeRefused {
+						t.Fatalf("signed refused UPDATE rcode = %s, want REFUSED", rep.RCode)
+					}
+				}
+			}
+		}
+
+		// 4 keys * 50 = 200 distinct signed refusals (< 64/s replay cap per key) -> burst=64.
+		sendSignedBatch(50)
+		if got := aLog.count.Load(); got != 64 {
+			t.Fatalf("authenticated 200-packet burst: logged = %d, want 64", got)
+		}
+
+		// +1s and 4 * 10 = 40 signed refusals -> refills exactly 16 (64+16=80).
+		aClock.add(time.Second)
+		sendSignedBatch(10)
+		if got := aLog.count.Load(); got != 80 {
+			t.Fatalf("authenticated +1s refill and 40 refusals: logged = %d, want 80", got)
+		}
+
+		// With authenticated bucket at 0 tokens, an unsigned refusal still logs via its own bucket.
+		rep := ar.Respond(aBuf, Query{Message: unsignedUpdate, Source: src, Transport: UDP})
+		if rep.RCode != dns.RCodeRefused {
+			t.Fatalf("unsigned UPDATE while auth bucket exhausted: rcode = %s, want REFUSED", rep.RCode)
+		}
+		if got := aLog.count.Load(); got != 81 {
+			t.Fatalf("unsigned refusal while auth bucket exhausted: logged = %d, want 81", got)
+		}
+	})
+
+	// 7. Concurrent UDP+TCP burst from multiple goroutines is race-free and never exceeds burst=64.
+	t.Run("concurrent burst", func(t *testing.T) {
+		cClock := &sharedClock{t: time.Unix(1_800_000_000, 0).UTC()}
+		cLog := &countingSecurityLogger{wantMsg: "DNS UPDATE refused"}
+		cr := NewResponderWithOptions(ResponderOptions{
+			Source: testZones(t),
+			Logger: cLog,
+			Keys:   newStaticKeys(),
+			Now:    cClock.now,
+		})
+		var wg sync.WaitGroup
+		for i := range 8 {
+			tr := UDP
+			if i%2 == 1 {
+				tr = TCP
+			}
+			wg.Go(func() {
+				bufSize := MaxUDPSize
+				if tr != UDP {
+					bufSize = dns.MaxMessageLen
+				}
+				localBuf := make([]byte, bufSize)
+				for range 30 {
+					rep := cr.Respond(localBuf, Query{Message: unsignedUpdate, Source: src, Transport: tr})
+					if rep.RCode != dns.RCodeRefused {
+						t.Errorf("concurrent unsigned UPDATE (%s) rcode = %s, want REFUSED", tr, rep.RCode)
+					}
+				}
+			})
+		}
+		wg.Wait()
+		if got := cLog.count.Load(); got != 64 {
+			t.Fatalf("concurrent 240-packet burst: logged = %d, want 64", got)
+		}
+	})
+
+	// 8. Zero-value Responder constructed without NewResponderWithOptions falls back safely
+	// to the default token bucket (burst=64, rate=16/s), isolated buckets, and time.Now without panicking.
+	t.Run("zero-value responder fallback", func(t *testing.T) {
+		zClock := &sharedClock{t: time.Unix(1_800_000_000, 0).UTC()}
+		zLog := &countingSecurityLogger{wantMsg: "DNS UPDATE refused"}
+		zr := &Responder{log: zLog, now: zClock.now}
+		for range 200 {
+			zr.logUpdateRefused(Query{Source: src, Transport: UDP}, "example", "", dns.RCodeRefused, "missing TSIG", false)
+		}
+		if got := zLog.count.Load(); got != 64 {
+			t.Fatalf("zero-value Responder burst: logged = %d, want 64", got)
+		}
+		zClock.add(time.Second)
+		for range 40 {
+			zr.logUpdateRefused(Query{Source: src, Transport: UDP}, "example", "", dns.RCodeRefused, "missing TSIG", false)
+		}
+		if got := zLog.count.Load(); got != 80 {
+			t.Fatalf("zero-value Responder +1s refill: logged = %d, want 80", got)
+		}
+		zr.logUpdateRefused(Query{Source: src, Transport: TCP}, "example", "oth.other", dns.RCodeRefused, "zone outside key scope", true)
+		if got := zLog.count.Load(); got != 81 {
+			t.Fatalf("zero-value Responder authenticated isolation: logged = %d, want 81", got)
+		}
+
+		nilNowLog := &countingSecurityLogger{wantMsg: "DNS UPDATE refused"}
+		zrNilNow := &Responder{log: nilNowLog}
+		zrNilNow.logUpdateRefused(Query{Source: src, Transport: TCP}, "example", "", dns.RCodeRefused, "missing TSIG", false)
+		if got := nilNowLog.count.Load(); got != 1 {
+			t.Fatalf("zero-value Responder with nil now: logged = %d, want 1", got)
 		}
 	})
 }

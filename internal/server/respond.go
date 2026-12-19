@@ -31,12 +31,24 @@ const (
 	maxRefusedRecords = 4
 	// logInterval is the shortest time between two records of the same kind in the log.
 	logInterval = time.Minute
+	// defaultSecurityLogBurst is the default maximum burst of security log events emitted per
+	// Responder token bucket before rate limiting kicks in.
+	defaultSecurityLogBurst = 64
+	// defaultSecurityLogRate is the default sustained refill rate (events per second) for
+	// security log token buckets.
+	defaultSecurityLogRate = 16
 	// tsigFailLogBurst is the maximum burst of TSIG verification failure security log events
 	// emitted per Responder before rate limiting kicks in.
 	tsigFailLogBurst = 64
 	// tsigFailLogRate is the sustained refill rate (events per second) for TSIG verification
 	// failure security log events.
 	tsigFailLogRate = 16
+	// updateRefusedLogBurst is the maximum burst of DNS UPDATE refusal security log events
+	// emitted per Responder bucket before rate limiting kicks in.
+	updateRefusedLogBurst = 64
+	// updateRefusedLogRate is the sustained refill rate (events per second) for DNS UPDATE
+	// refusal security log events.
+	updateRefusedLogRate = 16
 )
 
 // Source is where the zones come from.
@@ -198,8 +210,10 @@ type Responder struct {
 	onQueryLog     func(QueryLogEvent)
 	onDebug        func(DebugEvent)
 
-	panics      occasional
-	tsigFailLog logTokenBucket
+	panics                   occasional
+	tsigFailLog              logTokenBucket
+	unsignedUpdateRefusedLog logTokenBucket
+	authUpdateRefusedLog     logTokenBucket
 }
 
 // NewResponder returns a Responder for the zones of source.
@@ -215,23 +229,25 @@ func NewResponderWithOptions(o ResponderOptions) *Responder {
 	}
 	vs, _ := o.Source.(ViewSource)
 	r := &Responder{
-		source:              o.Source,
-		viewSource:          vs,
-		geoip:               o.GeoIP,
-		log:                 o.Logger,
-		keys:                o.Keys,
-		update:              o.Update,
-		replay:              newReplayTracker(now()),
-		now:                 now,
-		updateTimeout:       defaultUpdateTimeout,
-		dohLimiter:          newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, now),
-		dohTally:            &tally{transport: DoH},
-		dohUpdateSlots:      make(chan struct{}, updateWorkers),
-		dohUpdateQueueLimit: updateQueue,
-		zoneQueryLog:        o.ZoneQueryLog,
-		onQueryLog:          o.OnQueryLog,
-		onDebug:             o.OnDebug,
-		tsigFailLog:         newLogTokenBucket(tsigFailLogBurst, tsigFailLogRate),
+		source:                   o.Source,
+		viewSource:               vs,
+		geoip:                    o.GeoIP,
+		log:                      o.Logger,
+		keys:                     o.Keys,
+		update:                   o.Update,
+		replay:                   newReplayTracker(now()),
+		now:                      now,
+		updateTimeout:            defaultUpdateTimeout,
+		dohLimiter:               newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, now),
+		dohTally:                 &tally{transport: DoH},
+		dohUpdateSlots:           make(chan struct{}, updateWorkers),
+		dohUpdateQueueLimit:      updateQueue,
+		zoneQueryLog:             o.ZoneQueryLog,
+		onQueryLog:               o.OnQueryLog,
+		onDebug:                  o.OnDebug,
+		tsigFailLog:              newLogTokenBucket(tsigFailLogBurst, tsigFailLogRate),
+		unsignedUpdateRefusedLog: newLogTokenBucket(updateRefusedLogBurst, updateRefusedLogRate),
+		authUpdateRefusedLog:     newLogTokenBucket(updateRefusedLogBurst, updateRefusedLogRate),
 	}
 	r.globalQueryLog.Store(o.QueryLogEnabled)
 	r.debugLog.Store(o.DebugEnabled)
@@ -315,7 +331,7 @@ func (r *Responder) respondContext(ctx context.Context, buf []byte, q Query) (re
 		skipDebugReqRecords = false
 	} else if h.Opcode == dns.OpcodeUpdate {
 		// specs/013: DNS UPDATE without TSIG is REFUSED before looking at any records.
-		r.logUpdateRefused(q, queryZoneName(m), "", dns.RCodeRefused, "missing TSIG")
+		r.logUpdateRefused(q, queryZoneName(m), "", dns.RCodeRefused, "missing TSIG", false)
 		return a.fail(dns.RCodeRefused)
 	}
 	if h.Opcode == dns.OpcodeUpdate {
@@ -650,12 +666,12 @@ func (r *Responder) respondUpdate(ctx context.Context, a *answer, q Query, key T
 	}
 	zoneStr := plainName(zname.Lower())
 	if zclass != dns.ClassIN {
-		r.logUpdateRefused(q, zoneStr, keyName, dns.RCodeNotAuth, "non-IN zone class")
+		r.logUpdateRefused(q, zoneStr, keyName, dns.RCodeNotAuth, "non-IN zone class", hasKey)
 		return a.fail(dns.RCodeNotAuth)
 	}
 	zone := zones.Find(zname, dns.TypeSOA)
 	if zone == nil || !zone.Name().Equal(zname) {
-		r.logUpdateRefused(q, zoneStr, keyName, dns.RCodeNotAuth, "zone not hosted")
+		r.logUpdateRefused(q, zoneStr, keyName, dns.RCodeNotAuth, "zone not hosted", hasKey)
 		return a.fail(dns.RCodeNotAuth)
 	}
 	a.reply.Zone = zone
@@ -668,7 +684,7 @@ func (r *Responder) respondUpdate(ctx context.Context, a *answer, q Query, key T
 		return a.fail(dns.RCodeFormErr)
 	}
 	if !hasKey || r.update == nil {
-		r.logUpdateRefused(q, plainName(zone.Name()), keyName, dns.RCodeRefused, "updates unavailable")
+		r.logUpdateRefused(q, plainName(zone.Name()), keyName, dns.RCodeRefused, "updates unavailable", hasKey)
 		return a.fail(dns.RCodeRefused)
 	}
 	uctx, cancel := context.WithTimeout(ctx, r.updateTimeout)
@@ -687,13 +703,20 @@ func (r *Responder) respondUpdate(ctx context.Context, a *answer, q Query, key T
 	case dns.RCodeNoError:
 		r.logUpdateApplied(q, plainName(zone.Name()), keyName, outcome.changes)
 	case dns.RCodeRefused, dns.RCodeNotAuth:
-		r.logUpdateRefused(q, plainName(zone.Name()), keyName, outcome.rcode, outcome.reason)
+		r.logUpdateRefused(q, plainName(zone.Name()), keyName, outcome.rcode, outcome.reason, hasKey)
 	}
 	return a.fail(outcome.rcode)
 }
 
+func (r *Responder) currentTime() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
 func (r *Responder) logTSIGFailure(q Query, opcode dns.Opcode, m *dns.Message, fail tsigFailure) {
-	if r.log == nil || !r.tsigFailLog.allow(r.now()) {
+	if r.log == nil || !r.tsigFailLog.allow(r.currentTime()) {
 		return
 	}
 	var buf [8]log.Field
@@ -716,8 +739,15 @@ func (r *Responder) logTSIGFailure(q Query, opcode dns.Opcode, m *dns.Message, f
 	r.log.Log(log.TypeSecurity, log.LevelWarn, "TSIG verification failed", fields...)
 }
 
-func (r *Responder) logUpdateRefused(q Query, zone, keyName string, rcode dns.RCode, reason string) {
+func (r *Responder) logUpdateRefused(q Query, zone, keyName string, rcode dns.RCode, reason string, authenticated bool) {
 	if r.log == nil {
+		return
+	}
+	bucket := &r.unsignedUpdateRefusedLog
+	if authenticated {
+		bucket = &r.authUpdateRefusedLog
+	}
+	if !bucket.allow(r.currentTime()) {
 		return
 	}
 	var buf [6]log.Field
@@ -1106,8 +1136,8 @@ func (o *occasional) allow(now time.Time) (skipped int64, ok bool) {
 	return 0, false
 }
 
-// logTokenBucket is a lightweight per-Responder token bucket that bounds unauthenticated
-// security log bursts using the Responder's clock.
+// logTokenBucket is a lightweight per-Responder token bucket that bounds security log bursts
+// using the Responder's clock.
 type logTokenBucket struct {
 	mu       sync.Mutex
 	last     time.Time
@@ -1129,6 +1159,11 @@ func newLogTokenBucket(burst, rate int) logTokenBucket {
 func (b *logTokenBucket) allow(now time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.interval <= 0 || b.capacity <= 0 {
+		b.interval = time.Second / time.Duration(defaultSecurityLogRate)
+		b.capacity = time.Duration(defaultSecurityLogBurst) * b.interval
+		b.credit = b.capacity
+	}
 	if b.last.IsZero() {
 		b.last = now
 	} else if elapsed := now.Sub(b.last); elapsed > 0 {
