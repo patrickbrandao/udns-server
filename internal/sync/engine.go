@@ -30,6 +30,63 @@ var (
 	errServerRemoved  = errors.New("server removed from group")
 )
 
+const (
+	// preAuthLogBurst is the maximum burst of pre-authentication handshake security log events
+	// emitted per Engine before rate limiting kicks in.
+	preAuthLogBurst = 64
+	// preAuthLogRate is the sustained refill rate (events per second) for pre-authentication
+	// handshake security log events.
+	preAuthLogRate = 16
+)
+
+// preAuthLogBucket is a thread-safe token bucket that bounds pre-authentication handshake
+// security log bursts using the Engine's clock. Its zero value defaults to
+// (preAuthLogBurst, preAuthLogRate).
+type preAuthLogBucket struct {
+	mu       sync.Mutex
+	last     time.Time
+	credit   time.Duration
+	interval time.Duration
+	capacity time.Duration
+}
+
+func newPreAuthLogBucket(burst, rate int) preAuthLogBucket {
+	interval := time.Second / time.Duration(rate)
+	capacity := time.Duration(burst) * interval
+	return preAuthLogBucket{
+		credit:   capacity,
+		interval: interval,
+		capacity: capacity,
+	}
+}
+
+func (b *preAuthLogBucket) allow(now time.Time) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.interval <= 0 || b.capacity <= 0 {
+		b.interval = time.Second / time.Duration(preAuthLogRate)
+		b.capacity = time.Duration(preAuthLogBurst) * b.interval
+		b.credit = b.capacity
+	}
+	if b.last.IsZero() {
+		b.last = now
+	} else if elapsed := now.Sub(b.last); elapsed > 0 {
+		if elapsed >= b.capacity-b.credit {
+			b.credit = b.capacity
+		} else {
+			b.credit += elapsed
+		}
+		b.last = now
+	} else if elapsed < 0 {
+		b.last = now
+	}
+	if b.credit < b.interval {
+		return false
+	}
+	b.credit -= b.interval
+	return true
+}
+
 type servedTracking struct {
 	since         time.Duration
 	lastConfirmed time.Duration
@@ -99,6 +156,9 @@ type Engine struct {
 	slowPeerDrops       atomic.Uint64
 	invalidBatches      atomic.Uint64
 	duplicateIdentities atomic.Uint64
+
+	// Dedicated rate limiter for pre-authentication handshake security logs.
+	preAuthLog preAuthLogBucket
 
 	mu             sync.RWMutex
 	started        bool
@@ -187,6 +247,7 @@ func New(opts Options) (*Engine, error) {
 		peerDialers:    map[store.ServerID]dialHandle{},
 		seedDialers:    map[string]dialHandle{},
 		dialNotify:     make(chan struct{}, 1),
+		preAuthLog:     newPreAuthLogBucket(preAuthLogBurst, preAuthLogRate),
 	}
 	return e, nil
 }
@@ -2274,8 +2335,22 @@ func (e *Engine) logDebug(msg string, fields ...ulog.Field) {
 	}
 }
 
+func (e *Engine) now() time.Time {
+	if e.opts.Now != nil {
+		return e.opts.Now()
+	}
+	return time.Now()
+}
+
 func (e *Engine) logSecurity(level ulog.Level, msg string, fields ...ulog.Field) {
 	if e.logger != nil {
 		e.logger.Security(level, msg, fields...)
 	}
+}
+
+func (e *Engine) logPreAuthSecurity(level ulog.Level, msg string, fields ...ulog.Field) {
+	if e.logger == nil || !e.preAuthLog.allow(e.now()) {
+		return
+	}
+	e.logSecurity(level, msg, fields...)
 }

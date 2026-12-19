@@ -21,6 +21,7 @@ import (
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/dnssec"
+	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/server"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
@@ -3642,6 +3643,10 @@ func TestHandleHaveAndAdvancePeerHaveNoRace(t *testing.T) {
 }
 
 func TestPreAuthMsgAuthFrameSizeCap(t *testing.T) {
+	if maxAuthFrameSize != 4096 {
+		t.Fatalf("maxAuthFrameSize = %d, want 4096", maxAuthFrameSize)
+	}
+
 	// 1. Direct unit checks on readFrameMax before allocation.
 	const envPrefix = `{"type":"auth","body":{"pad":"`
 	const envSuffix = `"}}`
@@ -3908,6 +3913,326 @@ func TestRecordIncompatibleVersionUnknownPeersBounded(t *testing.T) {
 	if hasWarningCode(eng2.Status().Warnings, WarningIncompatibleVersion) {
 		t.Fatalf("WarningIncompatibleVersion did not clear after removing peer: %+v", eng2.Status().Warnings)
 	}
+}
+
+type securityLogCapture struct {
+	mu       sync.Mutex
+	buf      bytes.Buffer
+	preAuth  int
+	byMsg    map[string]int
+	sentinel map[string]bool
+}
+
+func newSecurityLogCapture() *securityLogCapture {
+	return &securityLogCapture{
+		byMsg:    make(map[string]int),
+		sentinel: make(map[string]bool),
+	}
+}
+
+func (c *securityLogCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.buf.Write(p)
+	for {
+		data := c.buf.Bytes()
+		idx := bytes.IndexByte(data, '\n')
+		if idx < 0 {
+			break
+		}
+		line := bytes.Clone(data[:idx])
+		c.buf.Next(idx + 1)
+
+		var rec struct {
+			Type string `json:"type"`
+			Msg  string `json:"msg"`
+		}
+		if err := json.Unmarshal(line, &rec); err != nil || rec.Type != "security" {
+			continue
+		}
+		if strings.HasPrefix(rec.Msg, "sentinel:") {
+			c.sentinel[rec.Msg] = true
+			continue
+		}
+		switch rec.Msg {
+		case "sync peer sent oversized pre-auth frame",
+			"sync peer sent message before authentication",
+			"sync authentication failed":
+			c.preAuth++
+			c.byMsg[rec.Msg]++
+		}
+	}
+	return len(p), nil
+}
+
+func (c *securityLogCapture) flushAndCount(t *testing.T, logger *ulog.Logger, tag string) (int, map[string]int) {
+	t.Helper()
+	sentinel := "sentinel:" + tag
+	logger.Security(ulog.LevelInfo, sentinel)
+	waitFor(t, 5*time.Second, "security log flush "+tag, func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.sentinel[sentinel]
+	})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	counts := make(map[string]int, len(c.byMsg))
+	for k, v := range c.byMsg {
+		counts[k] = v
+	}
+	return c.preAuth, counts
+}
+
+func triggerPreAuthFailure(ctx context.Context, eng *Engine, clientCert tls.Certificate, wrongSecrets *secretRing, mode int) error {
+	clientRaw, serverRaw := net.Pipe()
+	defer func() { _ = clientRaw.Close() }()
+	defer func() { _ = serverRaw.Close() }()
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := eng.handshake(ctx, serverRaw, false, "")
+		done <- err
+	}()
+
+	tc := tls.Client(clientRaw, clientTLSConfig(clientCert))
+	defer func() { _ = tc.Close() }()
+	_ = tc.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := tc.HandshakeContext(ctx); err != nil {
+		return fmt.Errorf("client TLS handshake (mode=%d): %w", mode, err)
+	}
+	// Drain server's auth frame before sending the invalid pre-auth frame.
+	if env, _, err := readFrameMax(tc, maxAuthFrameSize); err != nil || env.Type != msgTypeAuth {
+		return fmt.Errorf("read server auth frame (mode=%d): type=%q err=%w", mode, env.Type, err)
+	}
+
+	switch mode % 3 {
+	case 0:
+		// Oversized pre-auth frame header (> 4096 bytes).
+		var hdr [4]byte
+		binary.BigEndian.PutUint32(hdr[:], maxAuthFrameSize+1)
+		_ = writeAll(tc, hdr[:])
+	case 1:
+		// Non-auth message before authentication completes.
+		frame, err := encodeFrame(msgTypeHello, msgHello{})
+		if err != nil {
+			return fmt.Errorf("encode pre-auth hello: %w", err)
+		}
+		_ = writeAll(tc, frame)
+	default:
+		// Invalid group secret MAC failing verifyAuth.
+		ekm, err := exportKeyingMaterial(tc)
+		if err != nil {
+			return fmt.Errorf("export keying material: %w", err)
+		}
+		badAuth, err := wrongSecrets.buildAuth(ekm, roleClient)
+		if err != nil {
+			return fmt.Errorf("build wrong auth: %w", err)
+		}
+		frame, err := encodeFrame(msgTypeAuth, badAuth)
+		if err != nil {
+			return fmt.Errorf("encode bad auth: %w", err)
+		}
+		_ = writeAll(tc, frame)
+	}
+
+	// Drain any immediate error frame / TLS closeNotify until the server closes the connection
+	// (net.Pipe is unbuffered, so the client must read before waiting for handshake to return).
+	buf := make([]byte, 512)
+	for {
+		if _, err := tc.Read(buf); err != nil {
+			break
+		}
+	}
+	hsErr := <-done
+	if hsErr == nil {
+		return fmt.Errorf("expected pre-auth handshake failure for mode=%d, got nil", mode)
+	}
+	return nil
+}
+
+// TestPreAuthSecurityLogRateLimit verifies that pre-authentication handshake failures in
+// Engine.handshake are bounded by a dedicated token bucket (burst=64, rate=16/s) using the
+// engine's clock, without suppressing authFailures metrics or immediate connection closure.
+func TestPreAuthSecurityLogRateLimit(t *testing.T) {
+	newEngineWithCapture := func(t *testing.T, clk *testClock) (*Engine, *ulog.Logger, *securityLogCapture) {
+		t.Helper()
+		st, err := store.Open(t.Context(), t.TempDir())
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		capture := newSecurityLogCapture()
+		logger, err := ulog.New(ulog.Options{
+			Server:   "srv-preauth-rl",
+			Level:    ulog.LevelError,
+			Security: []ulog.Destination{ulog.DestStdout},
+			Stdout:   capture,
+			Now:      clk.now,
+		})
+		if err != nil {
+			t.Fatalf("new logger: %v", err)
+		}
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = logger.Shutdown(ctx)
+		})
+
+		eng, err := New(Options{
+			Store:            st,
+			Logger:           logger,
+			ServerName:       "srv-preauth-rl",
+			NewGroup:         true,
+			GroupSecret:      testSecretA,
+			HandshakeTimeout: 5 * time.Second,
+			Now:              clk.now,
+			Running:          clk.run,
+		})
+		if err != nil {
+			t.Fatalf("New engine: %v", err)
+		}
+		return eng, logger, capture
+	}
+
+	clientCert, err := generateEphemeralCert(time.Now())
+	if err != nil {
+		t.Fatalf("generate client cert: %v", err)
+	}
+	wrongSecrets := newSecretRing(testSecretB, nil)
+
+	runBatch := func(t *testing.T, target *Engine, count, workers int) {
+		t.Helper()
+		ctx := t.Context()
+		errCh := make(chan error, count)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := range workers {
+			go func(worker int) {
+				defer wg.Done()
+				for i := worker; i < count; i += workers {
+					if err := triggerPreAuthFailure(ctx, target, clientCert, wrongSecrets, i); err != nil {
+						errCh <- err
+					}
+				}
+			}(w)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
+	}
+
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := newTestClock(t0)
+	eng, logger, capture := newEngineWithCapture(t, clk)
+
+	// 1. Burst of 210 pre-auth failures (> 200) across all three failure modes at the same
+	// instant must emit exact burst=64 security logs while counting 100% of authFailures.
+	const initialBurstAttempts = 210
+	runBatch(t, eng, initialBurstAttempts, 8)
+	if got := eng.Stats().AuthFailures; got != initialBurstAttempts {
+		t.Fatalf("after %d pre-auth failures: AuthFailures = %d, want %d", initialBurstAttempts, got, initialBurstAttempts)
+	}
+	logged, byMsg := capture.flushAndCount(t, logger, "phase1-burst")
+	if logged != 64 {
+		t.Fatalf("after %d pre-auth failures at t0: security logs = %d, want 64 (byMsg=%v)", initialBurstAttempts, logged, byMsg)
+	}
+	for _, wantMsg := range []string{
+		"sync peer sent oversized pre-auth frame",
+		"sync peer sent message before authentication",
+		"sync authentication failed",
+	} {
+		if byMsg[wantMsg] == 0 {
+			t.Fatalf("expected pre-auth security log message %q in initial burst, got byMsg=%v", wantMsg, byMsg)
+		}
+	}
+
+	// 2. Advancing engine clock by +1s and sending 40 more attempts must emit exact +16
+	// additional logs (total 80), catching mutations in both burst (64) and rate (16/s).
+	clk.advance(time.Second)
+	const secondPhaseAttempts = 40
+	runBatch(t, eng, secondPhaseAttempts, 8)
+	wantTotalFailures := uint64(initialBurstAttempts + secondPhaseAttempts)
+	if got := eng.Stats().AuthFailures; got != wantTotalFailures {
+		t.Fatalf("after +1s phase: AuthFailures = %d, want %d", got, wantTotalFailures)
+	}
+	logged, _ = capture.flushAndCount(t, logger, "phase2-refill-1s")
+	if logged != 80 {
+		t.Fatalf("after +1s and %d attempts: total security logs = %d, want 80 (+16 over 64)", secondPhaseAttempts, logged)
+	}
+
+	// 3. Advancing clock well past full refill window (+10s) caps accumulated credit at 64.
+	clk.advance(10 * time.Second)
+	const thirdPhaseAttempts = 80
+	runBatch(t, eng, thirdPhaseAttempts, 8)
+	wantTotalFailures += thirdPhaseAttempts
+	if got := eng.Stats().AuthFailures; got != wantTotalFailures {
+		t.Fatalf("after +10s phase: AuthFailures = %d, want %d", got, wantTotalFailures)
+	}
+	logged, _ = capture.flushAndCount(t, logger, "phase3-cap-64")
+	if logged != 144 {
+		t.Fatalf("after +10s and %d attempts: total security logs = %d, want 144 (+64 over 80)", thirdPhaseAttempts, logged)
+	}
+
+	// 4. Clock moving backward does not grant extra tokens.
+	clk.advance(-5 * time.Second)
+	const backwardAttempts = 10
+	runBatch(t, eng, backwardAttempts, 4)
+	wantTotalFailures += backwardAttempts
+	if got := eng.Stats().AuthFailures; got != wantTotalFailures {
+		t.Fatalf("after backward clock phase: AuthFailures = %d, want %d", got, wantTotalFailures)
+	}
+	logged, _ = capture.flushAndCount(t, logger, "phase4-backward")
+	if logged != 144 {
+		t.Fatalf("after backward clock and %d attempts: total security logs = %d, want 144 (+0)", backwardAttempts, logged)
+	}
+
+	// 5. Zero-value safety for preAuthLogBucket and Engine.now/logPreAuthSecurity.
+	t.Run("zero value safe", func(t *testing.T) {
+		var zb preAuthLogBucket
+		allowed := 0
+		for range 100 {
+			if zb.allow(t0) {
+				allowed++
+			}
+		}
+		if allowed != 64 {
+			t.Fatalf("zero-value bucket at t0 allowed = %d, want 64", allowed)
+		}
+		refilled := 0
+		for range 40 {
+			if zb.allow(t0.Add(time.Second)) {
+				refilled++
+			}
+		}
+		if refilled != 16 {
+			t.Fatalf("zero-value bucket after +1s allowed = %d, want 16", refilled)
+		}
+		var ze Engine
+		if ze.now().IsZero() {
+			t.Fatal("zero-value Engine.now() returned zero time")
+		}
+		// Must be a safe no-op when logger is nil.
+		ze.logPreAuthSecurity(ulog.LevelWarn, "should not panic")
+	})
+
+	// 6. Concurrent burst under -race emits exact 64 security logs and counts 100% of failures.
+	t.Run("concurrent", func(t *testing.T) {
+		cClk := newTestClock(t0)
+		cEng, cLogger, cCap := newEngineWithCapture(t, cClk)
+
+		const totalAttempts = 240 // > 200
+		runBatch(t, cEng, totalAttempts, 16)
+		if got := cEng.Stats().AuthFailures; got != totalAttempts {
+			t.Fatalf("concurrent AuthFailures = %d, want %d", got, totalAttempts)
+		}
+		gotLogged, _ := cCap.flushAndCount(t, cLogger, "concurrent-burst")
+		if gotLogged != 64 {
+			t.Fatalf("concurrent security logs = %d, want 64", gotLogged)
+		}
+	})
 }
 
 func copyDir(t *testing.T, src, dst string) {

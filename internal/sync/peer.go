@@ -1115,7 +1115,7 @@ func (e *Engine) handshake(ctx context.Context, rawConn net.Conn, outbound bool,
 			if rawConn != nil && rawConn.RemoteAddr() != nil {
 				remote = rawConn.RemoteAddr().String()
 			}
-			e.logSecurity(ulog.LevelWarn, "sync peer sent oversized pre-auth frame",
+			e.logPreAuthSecurity(ulog.LevelWarn, "sync peer sent oversized pre-auth frame",
 				ulog.String("remote", remote),
 				ulog.Err(err),
 			)
@@ -1134,7 +1134,7 @@ func (e *Engine) handshake(ctx context.Context, rawConn net.Conn, outbound bool,
 	}
 	if env.Type != msgTypeAuth {
 		e.authFailures.Add(1)
-		e.logSecurity(ulog.LevelWarn, "sync peer sent message before authentication",
+		e.logPreAuthSecurity(ulog.LevelWarn, "sync peer sent message before authentication",
 			ulog.String("type", env.Type),
 			ulog.String("remote", rawConn.RemoteAddr().String()),
 		)
@@ -1153,7 +1153,7 @@ func (e *Engine) handshake(ctx context.Context, rawConn net.Conn, outbound bool,
 	matchedDigest, err := e.secrets.verifyAuth(ekm, peerRole, peerAuth)
 	if err != nil {
 		e.authFailures.Add(1)
-		e.logSecurity(ulog.LevelWarn, "sync authentication failed",
+		e.logPreAuthSecurity(ulog.LevelWarn, "sync authentication failed",
 			ulog.String("remote", rawConn.RemoteAddr().String()),
 		)
 		sendImmediateError(tlsConn, errCodeAuthFailed, "group secret authentication failed")
