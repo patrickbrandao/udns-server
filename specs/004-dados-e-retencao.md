@@ -52,6 +52,7 @@ As variáveis e chaves da última coluna são descritas em [016](016-configuraca
 | Cookie e sessão web | 30 min sem uso; 24 h no máximo | expiração no servidor e `Max-Age` | `auth.session_idle`, `auth.session_max` |
 | Tokens de API e chaves TSIG, com as datas de criação e de expiração | sem prazo; expiração opcional, que impede o uso e não apaga | revogação | tela ou API |
 | Contagem de tentativas de login, por conta e rede | 1 h, até 32.768 contas e 32.768 redes | memória do processo | fixo |
+| Resumos SHA-512 recentes de pacotes TSIG (proteção contra replay de DNS UPDATE) | 300 s (janela do TSIG), até 4.096 chaves e 1.024 resumos por chave | memória do processo | fixo |
 | Chave DNSSEC substituída | até o fim do processo de troca | remoção ao concluir a troca | [006](006-dnssec.md) |
 | Chave DNSSEC de reserva, que sobra de troca cancelada ou de duas ações simultâneas | até o fim da próxima troca ou do DNSSEC, e no máximo 30 dias sem uso | remoção pelo servidor | fixo |
 | Último login de cada conta e último uso de cada token | até o processo reiniciar | memória do processo | fixo |
