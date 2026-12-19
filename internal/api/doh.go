@@ -86,7 +86,7 @@ var dohMaxEncodedLen = base64.RawURLEncoding.EncodedLen(dns.MaxMessageLen)
 // and delegated to Options.DoH which records query logs and DNS metrics with transport "doh".
 func (a *API) ServeDoH(w http.ResponseWriter, h *http.Request) {
 	if a.DoH == nil {
-		writeDoHError(w, http.StatusNotFound, "Not Found", false)
+		writeDoHError(w, h, http.StatusNotFound, "Not Found", false)
 		return
 	}
 
@@ -96,18 +96,18 @@ func (a *API) ServeDoH(w http.ResponseWriter, h *http.Request) {
 	proxies := *a.proxies.Load()
 	c := clientOf(h, proxies)
 	if !c.secure {
-		writeDoHError(w, http.StatusForbidden, "DNS over HTTPS requires TLS or a trusted HTTPS reverse proxy.", true)
+		writeDoHError(w, h, http.StatusForbidden, "DNS over HTTPS requires TLS or a trusted HTTPS reverse proxy.", true)
 		return
 	}
 
 	if h.Method != http.MethodGet && h.Method != http.MethodPost {
 		w.Header().Set("Allow", "GET, POST")
-		writeDoHError(w, http.StatusMethodNotAllowed, "Only GET and POST are allowed for DNS over HTTPS.", true)
+		writeDoHError(w, h, http.StatusMethodNotAllowed, "Only GET and POST are allowed for DNS over HTTPS.", true)
 		return
 	}
 
 	if !acceptsDNSMessage(h.Header["Accept"]) {
-		writeDoHError(w, http.StatusNotAcceptable, "The Accept header must allow application/dns-message.", true)
+		writeDoHError(w, h, http.StatusNotAcceptable, "The Accept header must allow application/dns-message.", true)
 		return
 	}
 
@@ -115,7 +115,7 @@ func (a *API) ServeDoH(w http.ResponseWriter, h *http.Request) {
 		release := a.dohGate.acquire(c.address)
 		if release == nil {
 			w.Header().Set("Retry-After", "1")
-			writeDoHError(w, http.StatusServiceUnavailable, "Too many concurrent DNS over HTTPS requests.", true)
+			writeDoHError(w, h, http.StatusServiceUnavailable, "Too many concurrent DNS over HTTPS requests.", true)
 			return
 		}
 		defer release()
@@ -136,7 +136,7 @@ func (a *API) ServeDoH(w http.ResponseWriter, h *http.Request) {
 		if !closeConn {
 			_ = rc.SetReadDeadline(time.Time{})
 		}
-		writeDoHError(w, status, msg, closeConn)
+		writeDoHError(w, h, status, msg, closeConn)
 		return
 	}
 	_ = rc.SetReadDeadline(time.Time{})
@@ -145,16 +145,16 @@ func (a *API) ServeDoH(w http.ResponseWriter, h *http.Request) {
 	reply, limited, ok := a.DoH.RespondDoH(ctx, c.address, port, query)
 	if limited {
 		w.Header().Set("Retry-After", "1")
-		writeDoHError(w, http.StatusTooManyRequests, "Rate limit exceeded.", false)
+		writeDoHError(w, h, http.StatusTooManyRequests, "Rate limit exceeded.", false)
 		return
 	}
 	if !ok {
 		if ctx.Err() != nil {
 			w.Header().Set("Retry-After", "1")
-			writeDoHError(w, http.StatusServiceUnavailable, "Request timed out or was canceled.", true)
+			writeDoHError(w, h, http.StatusServiceUnavailable, "Request timed out or was canceled.", true)
 			return
 		}
-		writeDoHError(w, http.StatusBadRequest, "Malformed DNS query message.", false)
+		writeDoHError(w, h, http.StatusBadRequest, "Malformed DNS query message.", false)
 		return
 	}
 
@@ -173,12 +173,14 @@ func setDoHSecurityHeaders(hdr http.Header) {
 	hdr.Set("Referrer-Policy", "no-referrer")
 }
 
-func writeDoHError(w http.ResponseWriter, status int, detail string, closeConn bool) {
+func writeDoHError(w http.ResponseWriter, h *http.Request, status int, detail string, closeConn bool) {
 	hdr := w.Header()
 	setDoHSecurityHeaders(hdr)
 	hdr.Set("Cache-Control", "no-store")
 	if closeConn {
-		hdr.Set("Connection", "close")
+		if h != nil && h.ProtoMajor == 1 {
+			hdr.Set("Connection", "close")
+		}
 		_ = http.NewResponseController(w).SetReadDeadline(time.Now())
 	}
 	hdr.Set("Content-Type", "text/plain; charset=utf-8")

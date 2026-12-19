@@ -92,16 +92,22 @@ func (s *server) firstCopyDone() {
 	s.firstCopyOnce.Do(func() {
 		if s.db != nil && !s.db.FirstCopyDone() {
 			ctx, cancel := context.WithTimeout(context.Background(), databaseTimeout)
-			_ = s.db.MarkFirstCopyDone(ctx)
+			if err := s.db.MarkFirstCopyDone(ctx); err != nil && s.logger != nil {
+				s.logger.Warn("could not persist first copy completion", ulog.Err(err))
+			}
 			cancel()
 		}
 		if k := s.tsigKeys.Load(); k != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), databaseTimeout)
-			_ = k.Refresh(ctx)
+			if err := k.Refresh(ctx); err != nil && s.logger != nil {
+				s.logger.Warn("could not refresh TSIG keys after first copy", ulog.Err(err))
+			}
 			cancel()
 		}
 		s.health.SetWaiting(false)
-		s.logger.Info("the first copy of the data of the group is complete")
+		if s.logger != nil {
+			s.logger.Info("the first copy of the data of the group is complete")
+		}
 	})
 }
 

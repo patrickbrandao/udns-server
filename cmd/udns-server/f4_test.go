@@ -2514,6 +2514,97 @@ func TestInitLoggingSwitchesExpiredOnStartup(t *testing.T) {
 	}
 }
 
+// TestInitLoggingSwitchesLogsWarningOnError verifies that initLoggingSwitches logs warnings and
+// fails closed (false, false) when GetSwitch returns an error at startup.
+func TestInitLoggingSwitchesLogsWarningOnError(t *testing.T) {
+	st, err := store.Open(t.Context(), t.TempDir())
+	must(t, err)
+	defer func() { _ = st.Close() }()
+
+	var logBuf syncBuffer
+	logger, err := ulog.New(ulog.Options{
+		Server:  "ns1.test",
+		Service: []ulog.Destination{ulog.DestStdout},
+		Stdout:  &logBuf,
+	})
+	must(t, err)
+
+	flaky := &flakySwitchDB{database: st, getFails: 2}
+	s := &server{
+		sys:    &system{now: time.Now},
+		db:     flaky,
+		logger: logger,
+	}
+
+	qlEnabled, dbgEnabled := s.initLoggingSwitches(t.Context())
+	must(t, logger.Shutdown(context.Background()))
+
+	if qlEnabled || dbgEnabled {
+		t.Fatalf("initLoggingSwitches on error = (%t, %t), want (false, false)", qlEnabled, dbgEnabled)
+	}
+	out := logBuf.String()
+	for _, want := range []string{
+		`"level":"warn"`,
+		"could not read query log switch at startup",
+		"could not read debug switch at startup",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("startup log missing %q:\n%s", want, out)
+		}
+	}
+}
+
+type failingFirstCopyDB struct {
+	database
+}
+
+func (f *failingFirstCopyDB) FirstCopyDone() bool { return false }
+
+func (f *failingFirstCopyDB) MarkFirstCopyDone(context.Context) error {
+	return errors.New("mark first copy failed")
+}
+
+// TestFirstCopyDoneLogsWarningsOnErrors verifies that firstCopyDone logs warnings when persisting
+// first copy completion or refreshing TSIG keys fails, and still clears the waiting state.
+func TestFirstCopyDoneLogsWarningsOnErrors(t *testing.T) {
+	st, err := store.Open(t.Context(), t.TempDir())
+	must(t, err)
+	// Close store so TSIG key cache refresh fails as well.
+	must(t, st.Close())
+
+	var logBuf syncBuffer
+	logger, err := ulog.New(ulog.Options{
+		Server:  "ns1.test",
+		Service: []ulog.Destination{ulog.DestStdout},
+		Stdout:  &logBuf,
+	})
+	must(t, err)
+
+	s := &server{
+		db:     &failingFirstCopyDB{database: st},
+		logger: logger,
+	}
+	s.health.SetWaiting(true)
+	s.tsigKeys.Store(newTSIGKeyLookup(st, &s.health, time.Now, logger))
+
+	s.firstCopyDone()
+	must(t, logger.Shutdown(context.Background()))
+
+	if s.health.Waiting() {
+		t.Fatal("firstCopyDone did not clear Waiting after errors")
+	}
+	out := logBuf.String()
+	for _, want := range []string{
+		"could not persist first copy completion",
+		"could not refresh TSIG keys after first copy",
+		"the first copy of the data of the group is complete",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("firstCopyDone log missing %q:\n%s", want, out)
+		}
+	}
+}
+
 // Compile-time check that unused imports stay clean and types match.
 var _ = netip.Addr{}
 var _ = dns.TypeA

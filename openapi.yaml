@@ -3323,7 +3323,7 @@ components:
       type: object
       required: [type, title, status, code, detail]
       properties:
-        type: { const: about:blank }
+        type: { const: "about:blank" }
         title:
           description: The name of the status, always the same one.
           type: string

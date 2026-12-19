@@ -136,8 +136,9 @@ func parseVerifier(text string) *verifier {
 	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &v.memory, &v.time, &v.threads); err != nil {
 		return nil
 	}
-	if len(v.salt) < saltSize || len(v.hash) != hashSize || v.time < 1 || v.time > maxParams.time || v.memory > maxParams.memory ||
-		v.threads < 1 || v.threads > maxParams.threads || v.encode() != text {
+	if len(v.salt) < saltSize || len(v.hash) != hashSize || v.time < 1 || v.time > maxParams.time ||
+		v.threads < 1 || v.threads > maxParams.threads ||
+		v.memory == 0 || v.memory < 8*uint32(v.threads) || v.memory > maxParams.memory || v.encode() != text {
 		return nil
 	}
 	return v

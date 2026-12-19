@@ -980,7 +980,7 @@ func TestDoHBodyReadDeadlineAndKeepAliveReset(t *testing.T) {
 		t.Fatalf("POST empty deadlines = %v, want [future, zero]", wEmpty.deadlines)
 	}
 
-	// 3. GET with unexpected body closes connection and expires read deadline immediately.
+	// 3. GET with unexpected body closes connection and expires read deadline immediately on HTTP/1.1.
 	enc := base64.RawURLEncoding.EncodeToString(q)
 	wBody := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
 	reqBody := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.example.net/dns-query?dns="+enc, bytes.NewReader([]byte("x")))
@@ -992,6 +992,23 @@ func TestDoHBodyReadDeadlineAndKeepAliveReset(t *testing.T) {
 	}
 	if len(wBody.deadlines) < 2 || wBody.deadlines[len(wBody.deadlines)-1].After(time.Now().Add(time.Second)) || wBody.deadlines[len(wBody.deadlines)-1].IsZero() {
 		t.Fatalf("GET with body deadlines = %v, want final immediate expiry", wBody.deadlines)
+	}
+
+	// 4. On HTTP/2 (ProtoMajor == 2), error responses with closeConn must NOT set Connection: close
+	// (RFC 9113 forbids connection-specific headers) while still expiring the read deadline.
+	wH2 := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	reqH2 := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.example.net/dns-query?dns="+enc, bytes.NewReader([]byte("x")))
+	reqH2.Proto = "HTTP/2.0"
+	reqH2.ProtoMajor = 2
+	reqH2.ProtoMinor = 0
+	reqH2.RemoteAddr = "198.51.100.40:50003"
+	reqH2.TLS = &tls.ConnectionState{}
+	x.ServeHTTP(wH2, reqH2)
+	if wH2.Code != http.StatusBadRequest || wH2.Header().Get("Connection") != "" {
+		t.Fatalf("HTTP/2 GET with body: status=%d Connection=%q, want 400 with empty Connection header", wH2.Code, wH2.Header().Get("Connection"))
+	}
+	if len(wH2.deadlines) < 2 || wH2.deadlines[len(wH2.deadlines)-1].After(time.Now().Add(time.Second)) || wH2.deadlines[len(wH2.deadlines)-1].IsZero() {
+		t.Fatalf("HTTP/2 GET with body deadlines = %v, want final immediate expiry", wH2.deadlines)
 	}
 }
 

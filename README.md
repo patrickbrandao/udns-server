@@ -3,14 +3,14 @@
 Open source, authoritative-only DNS server in a single Go binary. Every server is independent, accepts changes and
 keeps a synchronized copy of all zones.
 
-> **Status:** `0.3.6` (phases F1–F7 of the [plan](specs/PLAN.md) complete). Multi-master synchronization, DNSSEC, ACME
+> **Status:** `0.3.7` (phases F1–F7 of the [plan](specs/PLAN.md) complete). Multi-master synchronization, DNSSEC, ACME
 > DNS-01, self-ACME HTTPS, source-IP and GeoIP views, DNS over TLS (DoT), DNS over HTTPS (DoH), web interface, HTTP API,
 > MCP server, CLI, encrypted backups and production deployment tooling (systemd and Docker Compose) are implemented.
 
 ## Features
 
 - Authoritative DNS over UDP and TCP for forward and reverse zones (in-project DNS implementation with no external DNS library), with per-source rate limiting against abuse ([DNS protocol](docs/dns.md))
-- [DNS over TLS (DoT) and DNS over HTTPS (DoH)](docs/dot-doh.md): RFC 7858 over TLS 1.3 and RFC 8484 at `/dns-query` sharing the server's live TLS certificate
+- [DNS over TLS (DoT) and DNS over HTTPS (DoH)](docs/dot-doh.md): RFC 7858 over TLS 1.2+ and RFC 8484 at `/dns-query` sharing the server's live TLS certificate
 - [Views and GeoIP](docs/views.md): split-horizon authoritative views matched by client source IP/CIDR and operator-provided GeoIP MMDB country database
 - [DNSSEC](docs/dnssec.md): ECDSA P-256 keys, automatic signing and renewal, guided key rollover, NSEC3 and NSEC
 - [Multi-server synchronization](docs/sync.md): full-mesh multi-master replication over TLS 1.3 with shared-secret authentication, hybrid logical clock ordering, zero-downtime secret rotation and rolling upgrades

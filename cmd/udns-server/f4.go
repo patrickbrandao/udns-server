@@ -250,14 +250,24 @@ func (s *server) initLoggingSwitches(ctx context.Context) (queryLogEnabled, debu
 	now := s.sys.now()
 	s.loggingMu.Lock()
 	defer s.loggingMu.Unlock()
-	if ql, err := s.db.GetSwitch(ctx, store.SwitchQueryLog); err == nil && ql.Enabled {
+	if ql, err := s.db.GetSwitch(ctx, store.SwitchQueryLog); err != nil {
+		if s.logger != nil {
+			s.logger.Warn("could not read query log switch at startup", ulog.Err(err))
+		}
+		s.queryLogUntil = nil
+	} else if ql.Enabled {
 		queryLogEnabled = ql.Until == nil || now.Before(*ql.Until)
 		s.queryLogUntil = cloneTimePtr(ql.Until)
 		s.queryLogVersion = ql.Version
 	} else {
 		s.queryLogUntil = nil
 	}
-	if dbg, err := s.db.GetSwitch(ctx, store.SwitchDebug); err == nil && dbg.Enabled {
+	if dbg, err := s.db.GetSwitch(ctx, store.SwitchDebug); err != nil {
+		if s.logger != nil {
+			s.logger.Warn("could not read debug switch at startup", ulog.Err(err))
+		}
+		s.debugUntil = nil
+	} else if dbg.Enabled {
 		debugEnabled = dbg.Until == nil || now.Before(*dbg.Until)
 		s.debugUntil = cloneTimePtr(dbg.Until)
 		s.debugVersion = dbg.Version

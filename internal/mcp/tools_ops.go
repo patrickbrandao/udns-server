@@ -89,6 +89,7 @@ var knownWarningCodes = map[string]bool{
 	"certificate_not_renewed": true,
 	"backup_disabled":         true,
 	"backup_failed":           true,
+	"geoip_unavailable":       true,
 }
 
 func textOrNull[T ~string](v T) *string {

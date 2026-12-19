@@ -12,7 +12,7 @@ type APIStats struct {
 	Answers map[int]uint64 // by status
 	// Listeners has the ones of each service in use: http and https.
 	Listeners []APIListener
-	// CertificateExpires is the end of the certificate of HTTPS; zero without it.
+	// CertificateExpires is the end of the server TLS certificate (HTTPS and DoT); zero without it.
 	CertificateExpires time.Time
 }
 
@@ -47,7 +47,7 @@ func APICollector(stats func() APIStats) Collector {
 		}
 		if !s.CertificateExpires.IsZero() {
 			w.Family("udns_https_certificate_expiry_timestamp_seconds",
-				"End of the validity of the certificate of HTTPS, in seconds since the Unix epoch.", Gauge)
+				"End of the validity of the server TLS certificate, in seconds since the Unix epoch.", Gauge)
 			w.Sample(float64(s.CertificateExpires.Unix()))
 		}
 	})
