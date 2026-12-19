@@ -215,6 +215,7 @@ func (s *Server) handleToolsList(r *request, id json.RawMessage, params jsontext
 	tools, err := s.allowedTools(r)
 	if err != nil {
 		p := problemOf(err, false)
+		r.setToolProblem(p)
 		return rpcErrReply(http.StatusOK, id, codeInternalError, p.detail)
 	}
 	return rpcOKReply(id, map[string]any{"tools": tools})
@@ -252,25 +253,45 @@ func (s *Server) handleToolsCall(r *request, id json.RawMessage, params jsontext
 	out, err := s.runTool(r, spec, args)
 	if err != nil {
 		p := problemOf(err, spec.write)
-		r.toolErrCode = p.code
+		r.setToolProblem(p)
 		return rpcOKReply(id, toolErrorResult(p))
 	}
-	res := toolSuccessResult(out)
+	res, err := encodeToolSuccessResult(out)
 	if res.IsError {
 		r.toolErrCode = "internal_error"
+		r.toolErrStatus = http.StatusInternalServerError
+		r.toolErrCause = err
 	}
 	return rpcOKReply(id, res)
 }
 
+func (r *request) setToolProblem(p *problem) {
+	if p == nil {
+		return
+	}
+	status := statuses[p.code]
+	if status == 0 {
+		status = http.StatusInternalServerError
+	}
+	r.toolErrCode = p.code
+	r.toolErrStatus = status
+	r.toolErrCause = p.cause
+}
+
 func toolSuccessResult(payload any) callToolResult {
+	res, _ := encodeToolSuccessResult(payload)
+	return res
+}
+
+func encodeToolSuccessResult(payload any) (callToolResult, error) {
 	data, err := json.Marshal(payload)
 	if err != nil {
-		return toolErrorResult(newProblem("internal_error", "The server failed to encode the tool response."))
+		return toolErrorResult(newProblem("internal_error", "The server failed to encode the tool response.")), err
 	}
 	return callToolResult{
 		Content: []textContent{{Type: "text", Text: string(data)}},
 		IsError: false,
-	}
+	}, nil
 }
 
 func toolErrorResult(p *problem) callToolResult {

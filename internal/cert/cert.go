@@ -296,6 +296,13 @@ func (f *File) Watch(ctx context.Context, interval time.Duration, onEvent func(c
 }
 
 func readFile(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
 	file, err := os.Open(path) //nolint:gosec // G304: the operator chooses the file, in the configuration
 	if err != nil {
 		return nil, err

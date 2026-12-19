@@ -147,15 +147,17 @@ func (s *Server) waiting() bool {
 // request carries validated per-request state through the MCP handler.
 type request struct {
 	context.Context
-	http        *http.Request
-	client      client
-	body        []byte
-	caller      *auth.Caller
-	identity    auth.Identity
-	method      string // JSON-RPC method for logging
-	tool        string // MCP tool name for logging
-	toolErrCode string // problem code of a failed MCP tool call (isError: true) for logging
-	rateDone    func() // releases the active-request slot once response + logging finish
+	http          *http.Request
+	client        client
+	body          []byte
+	caller        *auth.Caller
+	identity      auth.Identity
+	method        string // JSON-RPC method for logging
+	tool          string // MCP tool name for logging
+	toolErrCode   string // problem code of a failed MCP tool call or tools/list error for logging
+	toolErrStatus int    // HTTP status equivalent of the failed MCP call for log severity
+	toolErrCause  error  // underlying cause of an internal MCP error for logging
+	rateDone      func() // releases the active-request slot once response + logging finish
 }
 
 type httpReply struct {
@@ -438,6 +440,12 @@ func (s *Server) logRequest(r *request, status int, p *problem, took time.Durati
 		}
 	} else if r.toolErrCode != "" {
 		fields = append(fields, ulog.String("code", r.toolErrCode))
+		if r.toolErrStatus >= http.StatusInternalServerError && !errors.Is(r.toolErrCause, context.Canceled) {
+			level = ulog.LevelError
+			if r.toolErrCause != nil {
+				fields = append(fields, ulog.Err(r.toolErrCause))
+			}
+		}
 	}
 	s.Logger.Log(ulog.TypeService, level, "MCP request", fields...)
 }

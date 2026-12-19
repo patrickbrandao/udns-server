@@ -17,7 +17,7 @@ owned by `root`:
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS
-sudo install -o root -g root -m 0755 udns-server_0.3.9_linux_amd64 /usr/local/bin/udns-server
+sudo install -o root -g root -m 0755 udns-server_0.3.10_linux_amd64 /usr/local/bin/udns-server
 /usr/local/bin/udns-server version
 ```
 

@@ -1100,7 +1100,7 @@ func TestGeoIPHolderReloadPreservesValidDB(t *testing.T) {
 	must(t, err)
 
 	ip := netip.MustParseAddr("203.0.113.42")
-	h := newGeoIPHolder(t.Context(), f1, 10*time.Millisecond, logger)
+	h := newGeoIPHolder(t.Context(), f1, time.Hour, logger)
 	t.Cleanup(func() { _ = h.Stop(context.WithoutCancel(t.Context())) })
 
 	// (a) Initial valid MMDB resolves country as expected.
@@ -1155,8 +1155,31 @@ func TestGeoIPHolderReloadPreservesValidDB(t *testing.T) {
 
 	must(t, h.Stop(t.Context()))
 	must(t, logger.Shutdown(t.Context()))
-	if !strings.Contains(logBuf.String(), "geoip database path reload failed") {
-		t.Errorf("expected Warn log on failed SetFile reload, got:\n%s", logBuf.String())
+
+	// Verify Watcher.SetFile emitted exactly one structured Warn per failed reload
+	// (2 total: missing + corrupt), with no duplicate Warn from geoipHolder.Reload.
+	var warnMsgs []string
+	for line := range strings.SplitSeq(strings.TrimSpace(logBuf.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		must(t, json.Unmarshal([]byte(line), &rec))
+		if rec["level"] == "warn" {
+			msg, _ := rec["msg"].(string)
+			warnMsgs = append(warnMsgs, msg)
+		}
+	}
+	if len(warnMsgs) != 2 {
+		t.Fatalf("Warn log count = %d (%v), want exactly 2 (1 per failed reload):\n%s", len(warnMsgs), warnMsgs, logBuf.String())
+	}
+	for i, msg := range warnMsgs {
+		if msg != "geoip database reload failed; keeping previous database" {
+			t.Errorf("warn[%d] msg = %q, want %q", i, msg, "geoip database reload failed; keeping previous database")
+		}
+	}
+	if strings.Contains(logBuf.String(), "geoip database path reload failed") {
+		t.Errorf("unexpected duplicate geoipHolder Warn in logs:\n%s", logBuf.String())
 	}
 }
 

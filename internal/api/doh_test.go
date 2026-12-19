@@ -1026,3 +1026,71 @@ func TestSetTrustedProxiesClonesInput(t *testing.T) {
 		t.Fatal("SetTrustedProxies did not clone input slice: mutated caller entry 192.0.2.1 became trusted")
 	}
 }
+
+type writeHookRecorder struct {
+	*httptest.ResponseRecorder
+	onWrite func()
+}
+
+func (w *writeHookRecorder) Write(p []byte) (int, error) {
+	if w.onWrite != nil {
+		w.onWrite()
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestDoHGateReleasedBeforeResponseWrite(t *testing.T) {
+	t.Parallel()
+	x := newTester(t)
+	q := packDNSQuery(t, "www.example.com.", dns.TypeA, false)
+
+	var inRespondTotal, inRespondSources int
+	x.DoH = &recordingDoH{
+		fn: func(_ context.Context, _ netip.Addr, _ uint16, _ []byte) ([]byte, bool, bool) {
+			x.dohGate.mu.Lock()
+			inRespondTotal = x.dohGate.total
+			inRespondSources = len(x.dohGate.perSource)
+			x.dohGate.mu.Unlock()
+			return q, false, true
+		},
+	}
+
+	var inWriteCalled bool
+	var inWriteTotal, inWriteSources int
+	w := &writeHookRecorder{
+		ResponseRecorder: httptest.NewRecorder(),
+		onWrite: func() {
+			inWriteCalled = true
+			x.dohGate.mu.Lock()
+			inWriteTotal = x.dohGate.total
+			inWriteSources = len(x.dohGate.perSource)
+			x.dohGate.mu.Unlock()
+		},
+	}
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", bytes.NewReader(q))
+	req.RemoteAddr = "198.51.100.88:51000"
+	req.TLS = &tls.ConnectionState{}
+	req.Header.Set("Content-Type", dohMediaType)
+	x.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST DoH: status=%d body=%q, want 200", w.Code, w.Body.String())
+	}
+	if inRespondTotal != 1 || inRespondSources != 1 {
+		t.Fatalf("dohGate during RespondDoH = (total=%d, sources=%d), want (1, 1)", inRespondTotal, inRespondSources)
+	}
+	if !inWriteCalled {
+		t.Fatal("ResponseWriter.Write was not called")
+	}
+	if inWriteTotal != 0 || inWriteSources != 0 {
+		t.Fatalf("dohGate during ResponseWriter.Write = (total=%d, sources=%d), want (0, 0)", inWriteTotal, inWriteSources)
+	}
+
+	x.dohGate.mu.Lock()
+	afterTotal, afterSources := x.dohGate.total, len(x.dohGate.perSource)
+	x.dohGate.mu.Unlock()
+	if afterTotal != 0 || afterSources != 0 {
+		t.Fatalf("dohGate after ServeHTTP = (total=%d, sources=%d), want (0, 0)", afterTotal, afterSources)
+	}
+}

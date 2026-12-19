@@ -13,7 +13,7 @@ Each backup captures a consistent point-in-time snapshot of the database without
 
 ## Encryption and File Format
 
-During export, database secrets (DNSSEC private keys, TSIG secrets, account password hashes, and API token secrets) are decrypted from the server's local `master.key` and protected exclusively by the backup encryption layer. Restoration therefore requires **only the backup file and `backup.key`** — never the old `master.key`.
+During export, database secrets (DNSSEC private keys, TSIG secrets, account password hashes, and API token hashes) are decrypted from the server's local `master.key` and protected exclusively by the backup encryption layer. Restoration therefore requires **only the backup file and `backup.key`** — never the old `master.key`.
 
 Each `.udnsbak` file consists of:
 

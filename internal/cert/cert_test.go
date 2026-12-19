@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -393,5 +394,75 @@ func TestFileReloadFailureRecoverySameMtimeAndWatch(t *testing.T) {
 	_ = logger.Shutdown(context.Background())
 	if !strings.Contains(logBuf.String(), "certificate file reload recovered") {
 		t.Errorf("expected recovery log entry, got:\n%s", logBuf.String())
+	}
+}
+
+func TestReadFileRegularAndSymlink(t *testing.T) {
+	dir := t.TempDir()
+	realCert := filepath.Join(dir, "real-cert.pem")
+	realKey := filepath.Join(dir, "real-key.pem")
+	exp := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	certPEM, keyPEM := newPair(t, exp)
+	write(t, realCert, certPEM)
+	write(t, realKey, keyPEM)
+
+	// Valid symlinks to regular PEM files must load cleanly (supports atomic cert symlink swaps).
+	certLink := filepath.Join(dir, "live-cert.pem")
+	keyLink := filepath.Join(dir, "live-key.pem")
+	if err := os.Symlink(realCert, certLink); err != nil {
+		t.Fatalf("symlink cert: %v", err)
+	}
+	if err := os.Symlink(realKey, keyLink); err != nil {
+		t.Fatalf("symlink key: %v", err)
+	}
+	f, err := Load(certLink, keyLink)
+	if err != nil {
+		t.Fatalf("Load via valid symlinks failed: %v", err)
+	}
+	if !f.Expires().Equal(exp) {
+		t.Fatalf("symlink cert Expires = %v, want %v", f.Expires(), exp)
+	}
+
+	// Directory is rejected as non-regular.
+	subDir := filepath.Join(dir, "certdir")
+	if err := os.Mkdir(subDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if _, err := Load(subDir, realKey); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("Load directory as cert: err = %v, want 'not a regular file'", err)
+	}
+	if _, err := Load(realCert, subDir); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("Load directory as key: err = %v, want 'not a regular file'", err)
+	}
+
+	// FIFO (and symlink to FIFO) is rejected immediately without blocking on open(2).
+	fifoPath := filepath.Join(dir, "cert.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	fifoLink := filepath.Join(dir, "fifo-link.pem")
+	if err := os.Symlink(fifoPath, fifoLink); err != nil {
+		t.Fatalf("symlink fifo: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"fifo", fifoPath},
+		{"symlink to fifo", fifoLink},
+	} {
+		done := make(chan error, 1)
+		go func(p string) {
+			_, loadErr := Load(p, realKey)
+			done <- loadErr
+		}(tc.path)
+		select {
+		case loadErr := <-done:
+			if loadErr == nil || !strings.Contains(loadErr.Error(), "not a regular file") {
+				t.Errorf("Load %s: err = %v, want 'not a regular file'", tc.name, loadErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("Load %s blocked instead of rejecting non-regular file", tc.name)
+		}
 	}
 }

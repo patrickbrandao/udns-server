@@ -109,11 +109,8 @@ func (h *geoipHolder) Reload(ctx context.Context, newFile string) {
 		return
 	}
 	if cur := h.current.Load(); cur != nil {
-		err := cur.SetFile(newFile)
+		_ = cur.SetFile(newFile)
 		h.file = newFile
-		if err != nil && h.logger != nil {
-			h.logger.Warn("geoip database path reload failed", ulog.Err(err))
-		}
 		if h.cancel == nil {
 			h.startWatchLocked(context.WithoutCancel(ctx), cur)
 		}

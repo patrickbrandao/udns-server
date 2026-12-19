@@ -111,8 +111,9 @@ func (a *API) ServeDoH(w http.ResponseWriter, h *http.Request) {
 		return
 	}
 
+	var release func()
 	if a.dohGate != nil {
-		release := a.dohGate.acquire(c.address)
+		release = a.dohGate.acquire(c.address)
 		if release == nil {
 			w.Header().Set("Retry-After", "1")
 			writeDoHError(w, h, http.StatusServiceUnavailable, "Too many concurrent DNS over HTTPS requests.", true)
@@ -143,6 +144,11 @@ func (a *API) ServeDoH(w http.ResponseWriter, h *http.Request) {
 
 	port := dohClientPort(h.RemoteAddr, c.address)
 	reply, limited, ok := a.DoH.RespondDoH(ctx, c.address, port, query)
+	// Release the concurrency slot before writing the HTTP response so a slow
+	// client reading the reply cannot pin a dohGate slot.
+	if release != nil {
+		release()
+	}
 	if limited {
 		w.Header().Set("Retry-After", "1")
 		writeDoHError(w, h, http.StatusTooManyRequests, "Rate limit exceeded.", false)

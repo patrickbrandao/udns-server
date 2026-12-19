@@ -3,14 +3,18 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +22,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/config"
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/dnssec"
+	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/server"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
@@ -560,13 +565,265 @@ func TestMCPToolErrorLogsCode(t *testing.T) {
 		t.Fatalf("MCP request log count = %d, want 3:\n%s", len(records), x.log.String())
 	}
 
-	if _, hasCode := records[0]["code"]; hasCode || records[0]["mcp_tool"] != "list_zones" {
-		t.Errorf("list_zones log record = %v, want mcp_tool=list_zones without code", records[0])
+	if _, hasCode := records[0]["code"]; hasCode || records[0]["mcp_tool"] != "list_zones" || records[0]["level"] != "info" {
+		t.Errorf("list_zones log record = %v, want level=info mcp_tool=list_zones without code", records[0])
 	}
-	if records[1]["mcp_tool"] != "get_zone" || records[1]["code"] != "not_found" || records[1]["status"] != float64(http.StatusOK) {
-		t.Errorf("get_zone error log record = %v, want mcp_tool=get_zone status=200 code=not_found", records[1])
+	if _, hasErr := records[1]["error"]; hasErr || records[1]["level"] != "info" || records[1]["mcp_tool"] != "get_zone" || records[1]["code"] != "not_found" || records[1]["status"] != float64(http.StatusOK) {
+		t.Errorf("get_zone error log record = %v, want level=info mcp_tool=get_zone status=200 code=not_found without error", records[1])
 	}
-	if records[2]["mcp_tool"] != "create_zone" || records[2]["code"] != "forbidden" || records[2]["status"] != float64(http.StatusOK) {
-		t.Errorf("create_zone error log record = %v, want mcp_tool=create_zone status=200 code=forbidden", records[2])
+	if _, hasErr := records[2]["error"]; hasErr || records[2]["level"] != "info" || records[2]["mcp_tool"] != "create_zone" || records[2]["code"] != "forbidden" || records[2]["status"] != float64(http.StatusOK) {
+		t.Errorf("create_zone error log record = %v, want level=info mcp_tool=create_zone status=200 code=forbidden without error", records[2])
 	}
+}
+
+type authFailStore struct {
+	*store.Store
+	failItems atomic.Bool
+	itemsErr  error
+	onZones   func()
+}
+
+func (s *authFailStore) Items(ctx context.Context, q store.Query) ([]store.Item, error) {
+	if s.failItems.Load() {
+		return nil, s.itemsErr
+	}
+	return s.Store.Items(ctx, q)
+}
+
+func (s *authFailStore) ZoneInfos() []store.ZoneInfo {
+	if s.onZones != nil {
+		s.onZones()
+	}
+	return s.Store.ZoneInfos()
+}
+
+func TestMCPInternalErrorLogsCauseAndLevelError(t *testing.T) {
+	t.Run("tools/call internal and storage errors log LevelError with code and cause", func(t *testing.T) {
+		x := newTester(t)
+		x.addZone("internal.example")
+		viewerTok, _, _ := x.createToken("admin", auth.NewToken{
+			Name:  "viewer-internal-tok",
+			Scope: auth.Scope{Role: auth.Viewer, AllZones: true},
+		})
+
+		// 1. Storage I/O failure in tools/call -> storage_unavailable (503) -> LevelError + code + error cause.
+		ioErr := fmt.Errorf("disk read failure: %w", store.ErrIO)
+		x.store.setErrors(ioErr, nil)
+		ioRes := x.callTool(viewerTok, "get_zone", map[string]any{"zone": "internal.example"})
+		if !ioRes.isError || ioRes.errCode != "storage_unavailable" {
+			t.Fatalf("get_zone with ErrIO = (isError=%v, code=%q, text=%s), want (true, storage_unavailable)",
+				ioRes.isError, ioRes.errCode, ioRes.text)
+		}
+
+		// 2. Unknown internal failure in tools/call -> internal_error (500) -> LevelError + code + error cause.
+		x.store.setErrors(errors.New("unexpected backend boom"), nil)
+		boomRes := x.callTool(viewerTok, "get_zone", map[string]any{"zone": "internal.example"})
+		if !boomRes.isError || boomRes.errCode != "internal_error" {
+			t.Fatalf("get_zone with unknown error = (isError=%v, code=%q, text=%s), want (true, internal_error)",
+				boomRes.isError, boomRes.errCode, boomRes.text)
+		}
+
+		// 3. Context cancellation in tools/call -> not_ready (503) stays LevelInfo without error field.
+		x.store.setErrors(context.Canceled, nil)
+		cancelRes := x.callTool(viewerTok, "get_zone", map[string]any{"zone": "internal.example"})
+		if !cancelRes.isError || cancelRes.errCode != "not_ready" {
+			t.Fatalf("get_zone with context.Canceled = (isError=%v, code=%q, text=%s), want (true, not_ready)",
+				cancelRes.isError, cancelRes.errCode, cancelRes.text)
+		}
+		x.store.setErrors(nil, nil)
+
+		// 4. Response encoding error via encodeToolSuccessResult -> LevelError + internal_error + error cause.
+		res, encErr := encodeToolSuccessResult(make(chan int))
+		if !res.IsError || encErr == nil {
+			t.Fatalf("encodeToolSuccessResult(chan) = (isError=%v, err=%v), want (true, non-nil)", res.IsError, encErr)
+		}
+		fakeReq := &request{
+			client:        client{address: netip.MustParseAddr("192.0.2.10")},
+			method:        "tools/call",
+			tool:          "list_zones",
+			toolErrCode:   "internal_error",
+			toolErrStatus: http.StatusInternalServerError,
+			toolErrCause:  encErr,
+		}
+		x.logRequest(fakeReq, http.StatusOK, nil, time.Millisecond)
+
+		if err := x.Logger.Shutdown(t.Context()); err != nil {
+			t.Fatalf("Logger.Shutdown: %v", err)
+		}
+
+		var records []map[string]any
+		for line := range strings.SplitSeq(strings.TrimSpace(x.log.String()), "\n") {
+			if line == "" {
+				continue
+			}
+			var rec map[string]any
+			if err := json.Unmarshal([]byte(line), &rec); err != nil {
+				t.Fatalf("unmarshal log line %q: %v", line, err)
+			}
+			if rec["msg"] == "MCP request" {
+				records = append(records, rec)
+			}
+		}
+		if len(records) != 4 {
+			t.Fatalf("MCP request log count = %d, want 4:\n%s", len(records), x.log.String())
+		}
+
+		if gotErr, _ := records[0]["error"].(string); records[0]["level"] != "error" ||
+			records[0]["code"] != "storage_unavailable" || !strings.Contains(gotErr, "disk read failure") {
+			t.Errorf("ErrIO log record = %v, want level=error code=storage_unavailable error containing 'disk read failure'", records[0])
+		}
+		if gotErr, _ := records[1]["error"].(string); records[1]["level"] != "error" ||
+			records[1]["code"] != "internal_error" || !strings.Contains(gotErr, "unexpected backend boom") {
+			t.Errorf("unknown error log record = %v, want level=error code=internal_error error containing 'unexpected backend boom'", records[1])
+		}
+		if _, hasErr := records[2]["error"]; hasErr || records[2]["level"] != "info" || records[2]["code"] != "not_ready" {
+			t.Errorf("context.Canceled log record = %v, want level=info code=not_ready without error", records[2])
+		}
+		if gotErr, _ := records[3]["error"].(string); records[3]["level"] != "error" ||
+			records[3]["code"] != "internal_error" || gotErr == "" {
+			t.Errorf("encode error log record = %v, want level=error code=internal_error with non-empty error", records[3])
+		}
+	})
+
+	t.Run("tools/list internal error in allowedTools logs LevelError with code and cause", func(t *testing.T) {
+		db, err := store.Open(t.Context(), t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+
+		af := &authFailStore{
+			Store:    db,
+			itemsErr: fmt.Errorf("auth backend io failure: %w", store.ErrIO),
+		}
+		buf := &syncBuffer{}
+		logger, err := ulog.New(ulog.Options{
+			Server:  "ns1",
+			Level:   ulog.LevelDebug,
+			Service: []ulog.Destination{ulog.DestStdout},
+			Stdout:  buf,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		manager := auth.New(af, auth.Options{Hash: func(password, salt []byte) []byte {
+			sum := sha256.Sum256(append(slices.Clone(salt), password...))
+			return sum[:]
+		}})
+		t.Cleanup(func() { manager.Close() })
+
+		if _, err := manager.CreateFirstAdministrator(t.Context(), "admin", config.NewSecret(testPassword)); err != nil {
+			t.Fatal(err)
+		}
+		sess, err := manager.Login(t.Context(), "admin", config.NewSecret(testPassword), netip.MustParseAddr("192.0.2.200"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := manager.ChangePassword(t.Context(), sess.Value, netip.MustParseAddr("192.0.2.200"),
+			config.NewSecret(testPassword), config.NewSecret(newPassword)); err != nil {
+			t.Fatal(err)
+		}
+		adminSess, err := manager.Login(t.Context(), "admin", config.NewSecret(newPassword), netip.MustParseAddr("192.0.2.200"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sessCaller, err := manager.Session(t.Context(), adminSess.Value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, viewerTokVal, err := manager.CreateToken(t.Context(), sessCaller, auth.NewToken{
+			Name:  "list-viewer",
+			Scope: auth.Scope{Role: auth.Viewer, AllZones: true},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Create a zone so allowedTools iterates over ZoneInfos and calls r.caller.Role.
+		createZone := func(name string) {
+			soa, err := dns.ParseRRset(mustName(name), dns.TypeSOA, 3600,
+				[]string{"ns1.example.net. hostmaster.example.net. 1 7200 900 1209600 300"}, mustName(name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ns, err := dns.ParseRRset(mustName(name), dns.TypeNS, 3600,
+				[]string{"ns1.example.net."}, mustName(name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Commit(t.Context(), manager.Operator().Edit(
+				store.EditItem{Key: store.ZoneKey(mustName(name)), Value: store.Value{Data: []byte(`{}`)}},
+				store.EditItem{Key: store.RRsetKey(mustName(name), mustName(name), dns.TypeSOA), Value: store.Value{RRset: &soa}},
+				store.EditItem{Key: store.RRsetKey(mustName(name), mustName(name), dns.TypeNS), Value: store.Value{RRset: &ns}},
+			)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		createZone("alpha.example")
+
+		// After authenticate succeeds and allowedTools enters ZoneInfos, commit a zone event
+		// (invalidating auth's cached directory) and enable the store error so r.caller.Role fails.
+		var once sync.Once
+		af.onZones = func() {
+			once.Do(func() {
+				createZone("beta.example")
+				af.failItems.Store(true)
+			})
+		}
+
+		srv := New(Options{
+			Store:   af,
+			Auth:    manager,
+			Logger:  logger,
+			Server:  "ns1",
+			Version: "0.3.10",
+		})
+		t.Cleanup(func() { srv.FlushAccess(context.Background()) })
+
+		payload := `{"jsonrpc":"2.0","id":7,"method":"tools/list"}`
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/mcp", strings.NewReader(payload))
+		req.RemoteAddr = remoteClient
+		req.TLS = &tls.ConnectionState{}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+viewerTokVal.Reveal())
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("tools/list HTTP status = %d, want 200: %s", rec.Code, rec.Body.String())
+		}
+		var rpcResp rpcResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &rpcResp); err != nil {
+			t.Fatalf("decode tools/list response: %v", err)
+		}
+		if rpcResp.Error == nil || rpcResp.Error.Code != codeInternalError {
+			t.Fatalf("tools/list RPC error = %+v, want code %d", rpcResp.Error, codeInternalError)
+		}
+
+		srv.FlushAccess(t.Context())
+		if err := logger.Shutdown(t.Context()); err != nil {
+			t.Fatalf("logger.Shutdown: %v", err)
+		}
+
+		var found map[string]any
+		for line := range strings.SplitSeq(strings.TrimSpace(buf.String()), "\n") {
+			if line == "" {
+				continue
+			}
+			var entry map[string]any
+			if err := json.Unmarshal([]byte(line), &entry); err != nil {
+				t.Fatalf("unmarshal log line %q: %v", line, err)
+			}
+			if entry["msg"] == "MCP request" && entry["mcp_method"] == "tools/list" {
+				found = entry
+			}
+		}
+		if found == nil {
+			t.Fatalf("missing MCP request log for tools/list:\n%s", buf.String())
+		}
+		gotErr, _ := found["error"].(string)
+		if found["level"] != "error" || found["code"] != "storage_unavailable" || !strings.Contains(gotErr, "auth backend io failure") {
+			t.Errorf("tools/list internal error log = %v, want level=error code=storage_unavailable error containing 'auth backend io failure'", found)
+		}
+	})
 }
