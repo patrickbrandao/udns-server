@@ -5,6 +5,27 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.3.12] - 2026-12-22
+
+Public release preparation, official Docker Hub container registry migration (`D-0027`, `D-0050`), automatic Docker
+build cache bounding for local verification (`P-06`), and live two-node real-domain validation (`D-0051`).
+
+### Changed
+
+- **Official Docker image registry (`D-0027`, `D-0050`, `specs/003`, `Makefile`, `docs/`, `deploy/examples/`):**
+  - Migrated the official multi-architecture container image (`linux/amd64` and `linux/arm64`) from
+    `ghcr.io/patrickbrandao/udns-server` to Docker Hub **`tmsoftbrasil/udns-server`** (published with both the version
+    tag `:<version>` and `:latest`), updating `Makefile`, `.env`, `docs/docker.md`, `docs/development.md`,
+    `deploy/examples/{direct,host-network,traefik}`, and container example checks (`test/containers/`).
+- **Automatic Docker build cache pruning during verification (`Dockerfile`, `test/check/dockercache/`, `scripts/`):**
+  - Tagged `Dockerfile` cache mounts with explicit project IDs (`id=udns-server-npm`, `id=udns-server-gocache`).
+  - Added `test/check/dockercache` and `scripts/check-docker-cache.sh`, invoked by `scripts/check-steps.sh`, to keep
+    reclaimable Docker build cache records demonstrably belonging to `udns-server` within `1.5 GiB` (`1536 MiB`),
+    handling both `exec.cachemount` and `regular` record types without touching other projects' cache entries.
+- **Governance and documentation (`specs/decisions/`, `docs/development.md`, `tasks/PENDENCIAS.md`):**
+  - Repository published as public on GitHub (`D-0049`), local-only verification confirmed permanently (`D-0033`),
+    artifact signing deferred to pre-`v1.0.0` (`P-02`), and examples updated to `0.3.12`.
+
 ## [0.3.11] - 2026-12-19
 
 Post-F7 Audit Cycle (`D-0052`) Round 12 hardening and conformance release — verified end-to-end with idle-host

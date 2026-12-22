@@ -124,7 +124,7 @@ func TestExampleEnvFiles(t *testing.T) {
 func TestExampleComposeProblems(t *testing.T) {
 	validUdns := func() map[string]any {
 		return map[string]any{
-			"image":         "ghcr.io/patrickbrandao/udns-server:0.1.0",
+			"image":         "tmsoftbrasil/udns-server:0.1.0",
 			"cpus":          1,
 			"mem_limit":     "268435456",
 			"memswap_limit": "268435456",
@@ -206,7 +206,7 @@ func TestExampleComposeProblems(t *testing.T) {
 		{"read_only false", false, func(s map[string]any) { s["read_only"] = false }, `read_only = "false"`},
 		{"untrusted image evil/other:latest", false, func(s map[string]any) { s["image"] = "evil/other:latest" }, `image = "evil/other:latest"`},
 		{"missing image", false, func(s map[string]any) { delete(s, "image") }, `image = ""`},
-		{"empty image tag", false, func(s map[string]any) { s["image"] = "ghcr.io/patrickbrandao/udns-server:" }, `image = "ghcr.io/patrickbrandao/udns-server:"`},
+		{"empty image tag", false, func(s map[string]any) { s["image"] = "tmsoftbrasil/udns-server:" }, `image = "tmsoftbrasil/udns-server:"`},
 		{"root user", false, func(s map[string]any) { s["user"] = "0:0" }, `user = "0:0"`},
 		{"missing ulimits.msgqueue", false, func(s map[string]any) {
 			ulimits, _ := s["ulimits"].(map[string]any)

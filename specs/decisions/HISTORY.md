@@ -42,7 +42,7 @@ Perguntas em aberto ficam nas specs até haver uma decisão.
 | [D-0030](0030-configuracao-yaml.md) | YAML e variáveis de ambiente | aceita | TOML; só variáveis |
 | [D-0031](0031-licenca-idioma-e-docs.md) | Apache 2.0, inglês e docs no repositório | aceita | MIT; AGPL; GPL; português; site próprio; ajuda embutida |
 | [D-0032](0032-testes-e-cobertura.md) | Comparar com outros servidores e cobertura por área | aceita | só exemplos das RFCs; só uma biblioteca DNS; 80% em tudo; sem mínimo |
-| [D-0033](0033-verificacao-local.md) | Verificação só local no início | provisória (revisar na primeira contribuição externa ou na primeira versão pública, o que vier antes) | GitHub Actions em camadas; tudo a cada mudança |
+| [D-0033](0033-verificacao-local.md) | Verificação 100% local | aceita | GitHub Actions em camadas; tudo a cada mudança |
 | [D-0034](0034-versoes-e-compatibilidade.md) | SemVer e versões vizinhas | aceita | todos na mesma versão; compatível em toda a major |
 | [D-0035](0035-segredos-cifrados.md) | Segredos cifrados com chave mestra local | aceita | só permissão de arquivo; cofre externo |
 | [D-0036](0036-monitoramento.md) | Métricas, logs, saúde e painel | aceita | alertas por webhook; sem métricas |

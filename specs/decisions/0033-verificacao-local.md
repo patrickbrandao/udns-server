@@ -1,7 +1,7 @@
-# D-0033 — Verificação só local no início
+# D-0033 — Verificação 100% local
 
-Status: provisória (revisar na primeira contribuição externa ou na primeira versão pública, o que vier antes)
-Data: 2026-12-11
+Status: aceita (revisada e confirmada definitivamente pelo usuário em 2026-12-22 após abertura pública do repositório)
+Data: 2026-12-11 (atualizada em 2026-12-22)
 
 ## Contexto
 

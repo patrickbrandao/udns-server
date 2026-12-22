@@ -23,7 +23,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/config"
 )
 
-const udnsImagePrefix = "ghcr.io/patrickbrandao/udns-server:"
+const udnsImagePrefix = "tmsoftbrasil/udns-server:"
 
 // productionExample describes one directory under deploy/examples/.
 type productionExample struct {

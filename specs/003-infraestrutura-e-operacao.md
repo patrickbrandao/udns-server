@@ -60,7 +60,7 @@ Regras do IP do cliente:
 
 | Item | Valor |
 |---|---|
-| Imagem | `ghcr.io/patrickbrandao/udns-server`, amd64 e arm64 |
+| Imagem | `tmsoftbrasil/udns-server` (Docker Hub, `:<versão>` e `:latest`), amd64 e arm64 |
 | CPU e memória | 1 CPU e 256 MB, sem swap |
 | Processos e arquivos abertos | 256 processos; 4096 (soft) e 8192 (hard) arquivos |
 | Raiz | somente leitura |

@@ -468,7 +468,7 @@ of the commit the binary was built from, in UTC, so the same commit always repor
 
 ```console
 $ udns-server version
-udns-server 0.3.11
+udns-server 0.3.12
 commit:   4f2c1d0e9b8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e
 date:     2026-12-11T12:00:00Z
 go:       go1.27.5
@@ -479,7 +479,7 @@ With `--json`, the same fields are printed as one line of JSON, shown here inden
 
 ```json
 {
-  "version": "0.3.11",
+  "version": "0.3.12",
   "commit": "4f2c1d0e9b8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e",
   "date": "2026-12-11T12:00:00Z",
   "go": "go1.27.5",
@@ -503,7 +503,7 @@ Release builds inject the version, the commit and the commit date in UTC:
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false \
-  -ldflags "-s -w -buildid= -X main.version=0.3.11 -X main.commit=$(git rev-parse HEAD) \
+  -ldflags "-s -w -buildid= -X main.version=0.3.12 -X main.commit=$(git rev-parse HEAD) \
     -X main.date=$(TZ=UTC0 git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)" \
   -o bin/udns-server ./cmd/udns-server
 ```

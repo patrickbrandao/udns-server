@@ -9,8 +9,8 @@ A tarefa 001 proibia criar repositório remoto, e specs/002 tratava o branch pri
 
 ## Decisão
 
-O repositório remoto é `github.com/patrickbrandao/udns-server`, **privado**, com `main` como branch principal. Todo
-trabalho concluído é commitado e enviado a ele. Tornar o repositório público é ato do usuário.
+O repositório remoto é `github.com/patrickbrandao/udns-server`, criado **privado** e tornado **público** em 2026-12-22
+por ato e decisão do usuário, com `main` como branch principal. Todo trabalho concluído é commitado e enviado a ele.
 
 ## Motivo
 

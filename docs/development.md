@@ -227,12 +227,13 @@ To start over, when no check runs: `rm -rf .cache/check-cache` in the main worki
 `docker volume rm udns-server-check-cache-<uid>`. The next run builds everything again. `make tools` keeps using the
 caches of `HOME`: the tools have the same key in every working tree.
 
-**The build cache of Docker has no limit of this project.** Docker has one for every project of the machine, and does
-not say whose each record is. The builds of this project (`image-test`, `containers`, `make image`, `make dev-up`) leave
-there, at each change to the code, a copy of the sources, the interface and, for an image, its binaries. No command of
-this repository removes any of it. Docker applies the limit of its own settings (`builder.gc`), and cleaning before that
-is up to whoever operates the machine, who knows what the other projects there need: `docker buildx du` shows what there
-is. Two steps avoid adding to it:
+**The build cache of Docker is bounded for this project.** Docker shares one build cache across all projects on the
+machine, so `Dockerfile` tags its cache mounts with `id=udns-server-npm` and `id=udns-server-gocache`. At the end of
+each `make check` and `make check-full` group, `scripts/check-docker-cache.sh` runs `test/check/dockercache`, which
+inspects `docker buildx du --verbose`, sums only reclaimable records whose description carries an unmistakable
+`udns-server` marker (regardless of whether Docker classifies them as `exec.cachemount` or `regular`), and prunes the
+oldest ones by explicit `id=<ID>` filter only when their combined size exceeds 1.5 GiB (1536 MiB). Records belonging to
+other projects are never touched. Two steps also avoid adding to it:
 
 - `crash` makes its image with `docker import`, without a build, since each run compiles another program.
 - `image-test` always gives the build context under the same folder name, a link in a folder of each run. Docker keeps a
@@ -271,7 +272,7 @@ cleans now. All of it can be made again, but other projects use the first three 
 #### What the check does not cover
 
 These are equivalent to not running the verification, and are outside what it covers (D-0053, local verification
-boundary); the integration service of D-0033, still to be decided, is what would cover them:
+boundary; D-0033 keeps verification 100% local by decision of the maintainer):
 
 - `git push --no-verify`, and `core.hooksPath` naming another folder, also when set through `GIT_CONFIG_*`, `git -c`
   or the `config.worktree` of one worktree, which replaces the setting in that worktree only (`make hooks` notices it
@@ -860,15 +861,15 @@ takes precedence. `make dev-down` removes the containers and the network and kee
 
 ## Artifacts of a version
 
-Each phase ends with a version 0.x.y (D-0050). `make dist VERSION=0.3.11` writes to `dist/` (ignored by Git):
+Each phase ends with a version 0.x.y (D-0050). `make dist VERSION=0.3.12` writes to `dist/` (ignored by Git):
 
-- `udns-server_0.3.11_linux_amd64` and `udns-server_0.3.11_linux_arm64`, static (`CGO_ENABLED=0`), built with
+- `udns-server_0.3.12_linux_amd64` and `udns-server_0.3.12_linux_arm64`, static (`CGO_ENABLED=0`), built with
   `-trimpath -buildvcs=false`, the Go toolchain of `go.mod` and
   `-ldflags "-s -w -buildid= -X main.version=... -X main.commit=... -X main.date=..."`, the date being the commit date
   in UTC ([command line](cli.md));
 - `SHA256SUMS`, checked with `sha256sum -c SHA256SUMS`.
 
-`make image VERSION=0.3.11` builds `ghcr.io/patrickbrandao/udns-server:0.3.11` for Linux amd64 and arm64 with the same
+`make image VERSION=0.3.12` builds `tmsoftbrasil/udns-server:0.3.12` for Linux amd64 and arm64 with the same
 version, commit and date, and loads it into the local image store. `IMAGE` changes the name and `IMAGE_PLATFORMS` the
 platforms (`linux/amd64`, `linux/arm64` or both; a multi-platform load needs the containerd image store of Docker,
 otherwise set one platform). It ends with the SHA-256 of the binary of each platform, read back from the image that was
@@ -972,8 +973,8 @@ Both refuse a version outside `0.x.y`, a working tree with uncommitted changes o
 is not in `origin/main` (as last fetched: run `git fetch origin` first): a version is built only from a commit already
 sent to `main`, which the pre-push hook checked. For a local rehearsal, `RELEASE_REHEARSAL=1` builds any commit and
 the output says `REHEARSAL` (any other value is refused); such artifacts are never published and cannot be taken for a
-version: they carry the version `0.3.11-rehearsal`, in the binary (`udns-server version`) and in their names
-(`udns-server_0.3.11-rehearsal_linux_amd64`, the image `...:0.3.11-rehearsal`), and `make dist` writes them to
+version: they carry the version `0.3.12-rehearsal`, in the binary (`udns-server version`) and in their names
+(`udns-server_0.3.12-rehearsal_linux_amd64`, the image `...:0.3.12-rehearsal`), and `make dist` writes them to
 `dist/rehearsal/`, leaving the artifacts of a version in `dist/` as they were. When `HEAD` has no tag
 `v<version>`, both warn and go on. They build from a clean copy of `HEAD`, so ignored files of the working tree never
 take part. The web interface is built from that copy, with `web/package-lock.json`, and goes inside the binaries: a
@@ -983,8 +984,8 @@ the repository, however it is written, must be one that Git ignores, as `dist/` 
 Nothing is published and the image name is never looked up in a registry (only the pinned base images of the
 `Dockerfile` may be downloaded): the tag, the release and the push of the image are separate steps.
 To look at the image of `make image`, use only commands that read the local image store, such as
-`docker image inspect ghcr.io/patrickbrandao/udns-server:0.3.11` or
-`docker run --rm --pull=never ghcr.io/patrickbrandao/udns-server:0.3.11 version`. `docker buildx imagetools inspect`,
+`docker image inspect tmsoftbrasil/udns-server:0.3.12` or
+`docker run --rm --pull=never tmsoftbrasil/udns-server:0.3.12 version`. `docker buildx imagetools inspect`,
 `docker pull` and a `docker run` without `--pull=never` look the name up in the registry.
 
 ## End-to-end role matrix and load

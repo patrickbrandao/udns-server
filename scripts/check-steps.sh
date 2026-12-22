@@ -51,6 +51,7 @@ while [ "$#" -gt 0 ]; do
 		printf '\n%s: stopped at the first failing step (see above); the steps after it did not run\n' "$name"
 		exit 1
 	fi
+	sh "$root/scripts/check-docker-cache.sh"
 	printf '\n%s: all steps passed\n' "$name"
 done
 echo udns-check-steps-passed >&3

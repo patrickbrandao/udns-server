@@ -25,7 +25,7 @@ RUN echo container >/tmp/.udns-server-image && install -d -m 0755 /rootfs/etc /r
 FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS web
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json web/.npmrc web/.nvmrc ./
-RUN --mount=type=cache,target=/root/.npm \
+RUN --mount=type=cache,id=udns-server-npm,target=/root/.npm \
     npm ci --ignore-scripts --no-audit --no-fund
 COPY web/ ./
 RUN npm run build
@@ -43,7 +43,7 @@ COPY --from=web /src/web/dist/ web/dist/
 RUN chmod -R a+rX /src
 FROM source AS test
 USER 10001:10001
-RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 \
+RUN --mount=type=cache,id=udns-server-gocache,target=/tmp/gocache,uid=10001,gid=10001 \
     go vet ./... && go test -count=1 -timeout=30m ./...
 FROM test AS build
 ARG TARGETOS
@@ -51,7 +51,7 @@ ARG TARGETARCH
 ARG VERSION=dev
 ARG COMMIT=""
 ARG DATE=""
-RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 \
+RUN --mount=type=cache,id=udns-server-gocache,target=/tmp/gocache,uid=10001,gid=10001 \
     GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
       -buildvcs=false -ldflags "-s -w -buildid= -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${DATE}" \
       -o /tmp/out/udns-server ./cmd/udns-server \

@@ -28,7 +28,7 @@ func TestSpecValues(t *testing.T) {
 		t.Errorf("specHealthTiming = %s, want %s", specHealthTiming, want)
 	}
 	if got := strings.Join(testStage, "\n"); got != "FROM source AS test\nUSER 10001:10001\n"+
-		"RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 go vet ./... && go test -count=1 -timeout=30m ./..." {
+		"RUN --mount=type=cache,id=udns-server-gocache,target=/tmp/gocache,uid=10001,gid=10001 go vet ./... && go test -count=1 -timeout=30m ./..." {
 		t.Errorf("testStage = %q", testStage)
 	}
 }
@@ -185,7 +185,7 @@ COPY internal/ internal/
 COPY web/ web/
 FROM source AS test
 USER 10001:10001
-RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 \
+RUN --mount=type=cache,id=udns-server-gocache,target=/tmp/gocache,uid=10001,gid=10001 \
     go vet ./... && go test -count=1 -timeout=30m ./...
 FROM test AS build
 ARG VERSION=dev

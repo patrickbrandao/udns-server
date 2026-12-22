@@ -9,7 +9,7 @@ O software será instalado por terceiros em ambientes variados.
 
 ## Decisão
 
-Entrega em binário com unidade systemd e em imagem Docker feita do mesmo binário, publicada em `ghcr.io/patrickbrandao/udns-server`. Produção em Linux amd64 e arm64; macOS só para desenvolvimento.
+Entrega em binário com unidade systemd e em imagem Docker feita do mesmo binário, publicada no Docker Hub em `tmsoftbrasil/udns-server` (com tag da versão e `:latest`, atualizado em 2026-12-22 a pedido do usuário; anteriormente `ghcr.io/patrickbrandao/udns-server`). Produção em Linux amd64 e arm64; macOS só para desenvolvimento.
 
 ## Motivo
 

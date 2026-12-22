@@ -728,7 +728,7 @@ dev-down:
 # Nothing is published and the image name is never looked up in a registry (only the pinned
 # base images may be downloaded): the tag, the release and the push of the image are done by
 # hand. Quoted: the folder of the repository may have spaces in its name.
-IMAGE           ?= ghcr.io/patrickbrandao/udns-server
+IMAGE           ?= tmsoftbrasil/udns-server
 IMAGE_PLATFORMS ?= linux/amd64,linux/arm64
 
 dist:

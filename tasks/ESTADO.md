@@ -11,6 +11,14 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 
 ## Feito
 
+- 2026-12-22: **Revisão interativa de `tasks/PENDENCIAS.md` com o usuário e preparação da release `v0.3.12`:**
+  - **`P-01` (`D-0049`):** repositório `patrickbrandao/udns-server` tornado **público** no GitHub (`PUBLIC`) por decisão e autorização do usuário; encerrado.
+  - **`P-02` (`D-0034`/`D-0050`):** assinatura de binários e imagem adiada para antes da `v1.0.0` (mantido em `PENDENCIAS.md`).
+  - **`P-03` (`D-0033`):** verificação 100% local confirmada definitivamente pelo usuário; `D-0033` promovida para `aceita` e `P-03` encerrado.
+  - **`P-04` e `P-08`:** encerrados e removidos de `PENDENCIAS.md` (136 GiB livres no disco; superfície HTTP/API coberta por tarefa `191` + 14 rodadas de auditoria `D-0052`).
+  - **`P-05` (`D-0027`/`D-0050`):** imagem oficial migrada para Docker Hub **`tmsoftbrasil/udns-server:<versão>`** e **`:latest`** (`specs/003`, `Makefile`, `.env`, `docs/`, `deploy/examples/`, `test/containers/`).
+  - **`P-06` (tarefa `110`):** implementada limpeza automática do cache de construção do Docker no `make check` (`Dockerfile` com `id=udns-server-npm`/`id=udns-server-gocache`, `test/check/dockercache/`, `scripts/check-docker-cache.sh`, `scripts/check-steps.sh`, limite `1,5 GiB` tratando `exec.cachemount` e `regular`); `make check` completo aprovado (`check: all steps passed`); `P-06` encerrado.
+  - **`P-09` (`D-0051`):** implantado em `vps604.tmsoft.com.br` (`systemd` `v0.3.11`, ACME nativo) + `vps603.tmsoft.com.br` (Docker atrás de Traefik) com domínio real `udns-dev.udns.com.br`; validados ao vivo UDP/TCP IPv4+IPv6, resolução global (`1.1.1.1`/`8.8.8.8`), DNSSEC (`RRSIG` tag `43735`), DoT `:853`, DoH `/dns-query`, sync bidirecional, API, MCP, Views, ACME DNS-01, backup cifrado e métricas. Aguardando fim da janela `wait_zone_ttl` (`2026-12-23T00:19:57Z`) para publicação do `DS` na zona pai e rolling upgrade para `v0.3.12` via Docker Hub.
 - 2026-12-19: **Ciclo de Auditoria Pós-F7 (`D-0052`) ENCERRADO COM DUAS AUDITORIAS CONSECUTIVAS LIMPAS sobre `v0.3.11` (`53455e1`):**
   - **Rodada 13 — Auditoria Limpa #1 de 2 (4 auditores cegos `Gemini 4 Carbon`, somente leitura):** **4/4 frentes LIMPAS (`0` Críticos / `0` Altos / `0` Médios):**
     - `13A` (Specs `000`–`008` + protocolos/dados): **LIMPA** (`0/0/0/3`).

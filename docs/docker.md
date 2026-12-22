@@ -41,9 +41,9 @@ own that copies only the binary has the defaults of a host; build it on top of t
 Any `udns-server` command runs in place of `serve`:
 
 ```sh
-docker run --rm ghcr.io/patrickbrandao/udns-server version
-docker run --rm ghcr.io/patrickbrandao/udns-server licenses
-docker run --rm ghcr.io/patrickbrandao/udns-server group secret
+docker run --rm tmsoftbrasil/udns-server version
+docker run --rm tmsoftbrasil/udns-server licenses
+docker run --rm tmsoftbrasil/udns-server group secret
 ```
 
 Run the container with a read-only root and no capabilities. The server needs to write only to `/data`, which must
@@ -80,7 +80,7 @@ docker run -d --name udns --read-only --cap-drop ALL --security-opt no-new-privi
   --log-driver local --log-opt max-size=10m --log-opt max-file=3 \
   -v udns-data:/data -p 53:2053/udp -p 53:2053/tcp \
   -e UDNS_SYNC_NEW_GROUP=true \
-  ghcr.io/patrickbrandao/udns-server
+  tmsoftbrasil/udns-server
 ```
 
 The command above publishes only the DNS port. For the [web interface](web-interface.md#opening-it) and the API, publish
@@ -127,7 +127,7 @@ docker run -d --name udns --read-only --cap-drop ALL --security-opt no-new-privi
   -e UDNS_SYNC_NEW_GROUP=true \
   -e UDNS_HTTPS_CERT_FILE=/certs/cert.pem -e UDNS_HTTPS_KEY_FILE=/certs/key.pem \
   --env-file first-admin.env \
-  ghcr.io/patrickbrandao/udns-server
+  tmsoftbrasil/udns-server
 ```
 
 1. Open the [web interface](web-interface.md#opening-it) over HTTPS (or through the reverse proxy) and sign in with the
@@ -151,7 +151,7 @@ docker run -d --name udns --read-only --cap-drop ALL --security-opt no-new-privi
   --log-driver local --log-opt max-size=10m --log-opt max-file=3 \
   -v udns-data:/data -v /path/to/certs:/certs:ro -p 53:2053/udp -p 53:2053/tcp -p 443:2443 \
   -e UDNS_HTTPS_CERT_FILE=/certs/cert.pem -e UDNS_HTTPS_KEY_FILE=/certs/key.pem \
-  ghcr.io/patrickbrandao/udns-server
+  tmsoftbrasil/udns-server
 ```
 
 The account stays in the database in `/data` and keeps working with the new password; once `/data` has data,
@@ -172,8 +172,8 @@ The binary inside the image is the exact release binary, with the SHA-256 listed
 image without running it and compare:
 
 ```sh
-docker create --name udns-check --platform linux/amd64 ghcr.io/patrickbrandao/udns-server:0.3.11
-docker cp udns-check:/usr/local/bin/udns-server udns-server_0.3.11_linux_amd64
+docker create --name udns-check --platform linux/amd64 tmsoftbrasil/udns-server:0.3.12
+docker cp udns-check:/usr/local/bin/udns-server udns-server_0.3.12_linux_amd64
 docker rm udns-check
 grep linux_amd64 SHA256SUMS | sha256sum -c -
 ```
@@ -184,7 +184,7 @@ On macOS, which may not have `sha256sum`, the last line is:
 grep linux_amd64 SHA256SUMS | shasum -a 256 -c -
 ```
 
-The last command prints `udns-server_0.3.11_linux_amd64: OK`. Do the same with `arm64` in the four lines for the other
+The last command prints `udns-server_0.3.12_linux_amd64: OK`. Do the same with `arm64` in the four lines for the other
 platform; the machine does not have to be of that platform.
 
 ## Building
@@ -293,10 +293,10 @@ the image labels. Without them, the version is `dev` and the commit and date are
 
 ```sh
 docker buildx build --platform linux/amd64,linux/arm64 \
-  --build-arg VERSION=0.3.11 \
+  --build-arg VERSION=0.3.12 \
   --build-arg COMMIT="$(git rev-parse HEAD)" \
   --build-arg DATE="$(TZ=UTC0 git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)" \
-  -t ghcr.io/patrickbrandao/udns-server:0.3.11 .
+  -t tmsoftbrasil/udns-server:0.3.12 .
 ```
 
 From a clone without changes, at the commit of a version and with its `VERSION`, `COMMIT` and `DATE`, this gives the

@@ -19,8 +19,10 @@ Cada fase concluída gera uma tag e uma release no GitHub, com binários Linux a
 | F7 (DoT e DoH) | 0.3.0 |
 | Correções depois de uma versão | patch seguinte |
 
-A versão 1.0.0 não é criada sem pedido do usuário. A imagem vai para `ghcr.io/patrickbrandao/udns-server` quando a
-credencial permitir. Enquanto o usuário não fornecer a chave de assinatura, as versões saem **sem assinatura**.
+A versão 1.0.0 não é criada sem pedido do usuário. A imagem multi-arch (`linux/amd64` e `linux/arm64`) vai para o
+Docker Hub em `tmsoftbrasil/udns-server:<versão>` e `tmsoftbrasil/udns-server:latest` (atualizado em 2026-12-22 a pedido
+do usuário; anteriormente `ghcr.io/patrickbrandao/udns-server`). Enquanto o usuário não fornecer a chave de assinatura
+(adiada para antes da `1.0.0`), as versões saem **sem assinatura**.
 
 ## Motivo
 
