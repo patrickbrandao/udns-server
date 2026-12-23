@@ -12,6 +12,8 @@ import (
 // Keys not in this list — including dot.listen and doh.enabled — require a
 // process restart to take effect.
 var reloadableKeys = []string{
+	"dns.proxy_protocol",
+	"dns.firewall",
 	"geoip.file",
 	"http.trusted_proxies",
 	"https.cert_file",

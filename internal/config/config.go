@@ -58,6 +58,12 @@ type DNS struct {
 	RateLimitNetwork int
 	// RateLimitExempt lists the source networks exempt from both limits.
 	RateLimitExempt []netip.Prefix
+	// ProxyProtocol lists the trusted L4 proxies allowed to send PROXY Protocol v1/v2
+	// headers on UDP and TCP DNS sockets (specs/016, D-0056). Never applies to DoT.
+	ProxyProtocol []netip.Prefix
+	// Firewall lists edge drop rules evaluated before answering DNS queries (specs/016, D-0056).
+	// Each rule has space-separated clauses: cidr:<prefix>, qtype:<TYPE>, qname:<exact|*.suffix>.
+	Firewall []string
 }
 
 // GeoIP configures the optional GeoIP database used for country-based views
@@ -79,6 +85,9 @@ type HTTP struct {
 	Listen string
 	// TrustedProxies lists the reverse proxies whose X-Forwarded-* headers are trusted.
 	TrustedProxies []netip.Prefix
+	// UnixSocket is an optional Unix domain socket path for serving HTTP/API/DoH behind a
+	// local reverse proxy (specs/016, D-0056).
+	UnixSocket string
 }
 
 // HTTPS configures the HTTPS service and its certificate.

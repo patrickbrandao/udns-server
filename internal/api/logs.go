@@ -1,7 +1,10 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"encoding/csv"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -12,6 +15,7 @@ import (
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
 	"github.com/patrickbrandao/udns-server/internal/auth/rules"
+	"github.com/patrickbrandao/udns-server/internal/dns"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
@@ -425,6 +429,186 @@ func (a *API) listQueries(r *request) (reply, error) {
 		nextCursor = &c
 	}
 	return reply{body: queryPageView{Items: items, NextCursor: nextCursor}}, nil
+}
+
+const (
+	defaultExportLimit = 1000
+	maxExportLimit     = 1000
+)
+
+// exportQueries exports logged DNS queries as NDJSON or CSV with optional filters (D-0056).
+func (a *API) exportQueries(r *request) (reply, error) {
+	format := "ndjson"
+	if r.query.Has("format") {
+		format = strings.ToLower(r.query.Get("format"))
+		if format != "ndjson" && format != "csv" {
+			return reply{}, malformed("format must be ndjson or csv.")
+		}
+	}
+	var zoneFilter string
+	if r.query.Has("zone") {
+		n, ok := readName(r.query.Get("zone"))
+		if !ok {
+			return reply{}, malformed("zone must be a valid DNS name.")
+		}
+		zoneFilter = nameText(n)
+	}
+	var nameFilter string
+	if r.query.Has("name") {
+		rawName := r.query.Get("name")
+		if strings.HasSuffix(rawName, ".") {
+			return reply{}, malformed("name must not end with a dot.")
+		}
+		n, ok := readName(rawName)
+		if !ok {
+			return reply{}, malformed("name must be a valid DNS name.")
+		}
+		nameFilter = nameText(n)
+	}
+	var typeFilter string
+	if r.query.Has("type") {
+		rawType := r.query.Get("type")
+		if rawType == "" || rawType != strings.ToUpper(rawType) {
+			return reply{}, malformed("type must be an uppercase DNS record type.")
+		}
+		t, err := dns.ParseType(rawType)
+		if err != nil {
+			return reply{}, malformed("type must be a valid DNS record type.")
+		}
+		typeFilter = strings.ToUpper(t.String())
+	}
+	var rcodeFilter string
+	if r.query.Has("rcode") {
+		rcodeFilter = strings.ToUpper(strings.TrimSpace(r.query.Get("rcode")))
+		if rcodeFilter == "" {
+			return reply{}, malformed("rcode must not be empty.")
+		}
+	}
+	var transportFilter string
+	if r.query.Has("transport") {
+		transportFilter = strings.ToLower(strings.TrimSpace(r.query.Get("transport")))
+		switch transportFilter {
+		case "udp", "tcp", "dot", "doh":
+		default:
+			return reply{}, malformed("transport must be udp, tcp, dot or doh.")
+		}
+	}
+	var sinceTime, untilTime time.Time
+	if r.query.Has("since") {
+		t, err := time.Parse(time.RFC3339, r.query.Get("since"))
+		if err != nil {
+			return reply{}, malformed("since must be an RFC 3339 timestamp.")
+		}
+		sinceTime = t.UTC()
+	}
+	if r.query.Has("until") {
+		t, err := time.Parse(time.RFC3339, r.query.Get("until"))
+		if err != nil {
+			return reply{}, malformed("until must be an RFC 3339 timestamp.")
+		}
+		untilTime = t.UTC()
+	}
+	limit := defaultExportLimit
+	if r.query.Has("limit") {
+		rawLimit := r.query.Get("limit")
+		if rawLimit == "" || strings.HasPrefix(rawLimit, "0") {
+			return reply{}, malformed(fmt.Sprintf("limit must be from 1 to %d.", maxExportLimit))
+		}
+		v, err := strconv.ParseUint(rawLimit, 10, 32)
+		if err != nil || v < 1 || v > maxExportLimit {
+			return reply{}, malformed(fmt.Sprintf("limit must be from 1 to %d.", maxExportLimit))
+		}
+		limit = int(v)
+	}
+	reader := a.queryLogReader()
+	if reader == nil {
+		return reply{}, ulog.ErrQueryLogUnavailable
+	}
+
+	var matched []queryEntryView
+	cursor := ""
+	for len(matched) < limit {
+		pageSize := min(maxPage, limit-len(matched))
+		if nameFilter != "" || typeFilter != "" || rcodeFilter != "" || transportFilter != "" || !sinceTime.IsZero() || !untilTime.IsZero() {
+			pageSize = maxPage
+		}
+		res, err := reader.ReadQueriesContext(r, ulog.QueryFilter{
+			Zone:   zoneFilter,
+			Cursor: cursor,
+			Limit:  pageSize,
+		})
+		if err != nil {
+			return reply{}, err
+		}
+		for _, e := range res.Items {
+			v := viewQueryEntry(e)
+			if nameFilter != "" && v.Name != nameFilter {
+				continue
+			}
+			if typeFilter != "" && v.Type != typeFilter {
+				continue
+			}
+			if rcodeFilter != "" && v.Rcode != rcodeFilter {
+				continue
+			}
+			if transportFilter != "" && v.Transport != transportFilter {
+				continue
+			}
+			if !sinceTime.IsZero() && v.Time.Before(sinceTime) {
+				continue
+			}
+			if !untilTime.IsZero() && v.Time.After(untilTime) {
+				continue
+			}
+			matched = append(matched, v)
+			if len(matched) >= limit {
+				break
+			}
+		}
+		if res.NextCursor == "" || len(res.Items) == 0 {
+			break
+		}
+		cursor = res.NextCursor
+	}
+
+	var buf bytes.Buffer
+	if format == "csv" {
+		w := csv.NewWriter(&buf)
+		_ = w.Write([]string{"time", "server", "client", "port", "transport", "zone", "name", "type", "rcode", "size", "duration_us", "view"})
+		for _, v := range matched {
+			z, vw := "", ""
+			if v.Zone != nil {
+				z = *v.Zone
+			}
+			if v.View != nil {
+				vw = *v.View
+			}
+			_ = w.Write([]string{
+				v.Time.Format(time.RFC3339Nano), v.Server, v.Client,
+				strconv.Itoa(v.Port), v.Transport, z, v.Name, v.Type, v.Rcode,
+				strconv.Itoa(v.Size), strconv.FormatInt(v.DurationUS, 10), vw,
+			})
+		}
+		w.Flush()
+		return reply{
+			body:        buf.Bytes(),
+			contentType: "text/csv; charset=utf-8",
+			disposition: `attachment; filename="query-log.csv"`,
+		}, nil
+	}
+	for _, v := range matched {
+		line, err := json.Marshal(v)
+		if err != nil {
+			return reply{}, err
+		}
+		buf.Write(line)
+		buf.WriteByte('\n')
+	}
+	return reply{
+		body:        buf.Bytes(),
+		contentType: "application/x-ndjson; charset=utf-8",
+		disposition: `attachment; filename="query-log.ndjson"`,
+	}, nil
 }
 
 func viewQueryEntry(e ulog.QueryEntry) queryEntryView {

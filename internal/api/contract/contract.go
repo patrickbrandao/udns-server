@@ -60,9 +60,10 @@ type parameter struct {
 }
 
 type response struct {
-	codes   []string
-	headers map[string]*parameter
-	content *schema // nil without a body
+	codes      []string
+	headers    map[string]*parameter
+	content    *schema // nil without a body
+	mediaTypes []string
 }
 
 // Role is the least role that an operation asks for, or the one that somebody has.
@@ -85,7 +86,12 @@ var problemFields = []string{"code", "detail", "status", "title", "type"}
 const (
 	jsonType    = "application/json"
 	problemType = "application/problem+json"
+	ndjsonType  = "application/x-ndjson"
+	csvType     = "text/csv"
+	plainType   = "text/plain"
 )
+
+var exportMediaTypes = []string{ndjsonType, csvType, plainType}
 
 // loader reads the document, and gathers everything that is wrong in it.
 type loader struct {
@@ -391,6 +397,18 @@ func (l *loader) response(v any, at string, status int) *response {
 			l.fail(at, "x-codes is only for errors")
 		}
 		if raw["content"] != nil {
+			if cm, ok := raw["content"].(map[string]any); ok && cm[jsonType] == nil {
+				for _, mt := range exportMediaTypes {
+					if _, present := cm[mt]; present {
+						out.mediaTypes = append(out.mediaTypes, mt)
+					}
+				}
+				if len(out.mediaTypes) > 0 {
+					l.only(cm, at+"/content", out.mediaTypes...)
+					out.content = &schema{open: true}
+					return out
+				}
+			}
 			out.content, _ = l.content(raw, at, jsonType)
 		}
 		return out

@@ -1139,6 +1139,9 @@ var activeOperations = map[string]opBuilder{
 	"listQueries": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
 		return callSpec{path: "/query-log/entries"}, nil
 	},
+	"exportQueries": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/query-log/export"}, nil
+	},
 	"getDebug": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
 		return callSpec{path: "/debug"}, nil
 	},
@@ -1249,7 +1252,7 @@ func (r *runner) runMatrix(ctx context.Context) error {
 					res.status == http.StatusNotFound && res.problem.Code == "not_found"
 				// In environments without a file destination for query logs (such as in-process unit tests),
 				// GET /query-log/entries answers 409 log_unavailable after authorization succeeds.
-				queryLogUnavailable := op.ID == "listQueries" &&
+				queryLogUnavailable := (op.ID == "listQueries" || op.ID == "exportQueries") &&
 					res.status == http.StatusConflict && res.problem.Code == "log_unavailable"
 				if !standaloneNoPeer && !queryLogUnavailable {
 					return fmt.Errorf("%s (%s %s) as %s: allowed operation got status %d code %q\nbody: %s",

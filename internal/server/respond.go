@@ -189,6 +189,8 @@ type ResponderOptions struct {
 	RateLimitNetwork int
 	// RateLimitExempt has the networks exempt from DoH rate limits.
 	RateLimitExempt []netip.Prefix
+	// Firewall optionally drops matching DNS queries silently before answering (D-0056).
+	Firewall *Firewall
 }
 
 // Responder answers queries and DNS UPDATE messages. It may be used by any number of goroutines.
@@ -211,6 +213,7 @@ type Responder struct {
 
 	globalQueryLog atomic.Bool
 	debugLog       atomic.Bool
+	firewall       atomic.Pointer[Firewall]
 	zoneQueryLog   func(dns.Name) bool
 	onQueryLog     func(QueryLogEvent)
 	onDebug        func(DebugEvent)
@@ -259,7 +262,18 @@ func NewResponderWithOptions(o ResponderOptions) *Responder {
 	}
 	r.globalQueryLog.Store(o.QueryLogEnabled)
 	r.debugLog.Store(o.DebugEnabled)
+	r.firewall.Store(o.Firewall)
 	return r
+}
+
+// SetFirewall atomically replaces the edge DNS firewall rules (used on SIGHUP reload, D-0056).
+func (r *Responder) SetFirewall(fw *Firewall) {
+	r.firewall.Store(fw)
+}
+
+// FirewallDropped returns the number of DNS queries silently dropped by the active firewall.
+func (r *Responder) FirewallDropped() uint64 {
+	return r.firewall.Load().Dropped()
 }
 
 // Respond answers a message. The answer is written in buf, whose length is its limit: MaxUDPSize
@@ -272,6 +286,9 @@ func (r *Responder) Respond(buf []byte, q Query) (reply Reply) {
 }
 
 func (r *Responder) respondContext(ctx context.Context, buf []byte, q Query) (reply Reply) {
+	if fw := r.firewall.Load(); fw != nil && fw.Match(plainAddr(q.Source), q.Message) {
+		return Reply{}
+	}
 	logQuery := r.onQueryLog != nil && (r.globalQueryLog.Load() || r.zoneQueryLog != nil)
 	logDebug := r.onDebug != nil && r.debugLog.Load()
 	var start time.Time

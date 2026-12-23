@@ -512,7 +512,8 @@ func (x *tester) exchange(c call) *answer {
 	answered := w.Result()
 	defer func() { _ = answered.Body.Close() }()
 	out := &answer{t: x.t, status: answered.StatusCode, header: answered.Header, raw: must[[]byte](x.t)(io.ReadAll(answered.Body))}
-	if len(out.raw) > 0 {
+	ct := out.header.Get("Content-Type")
+	if len(out.raw) > 0 && (strings.HasPrefix(ct, "application/json") || strings.HasPrefix(ct, "application/problem+json")) {
 		if err := json.Unmarshal(out.raw, &out.body); err != nil {
 			x.t.Fatalf("%s %s: %v: %s", c.method, c.path, err, out.raw)
 		}

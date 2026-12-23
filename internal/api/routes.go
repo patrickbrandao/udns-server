@@ -70,6 +70,8 @@ func (a *API) allRoutes() []route {
 		{method: get, path: "/query-log", role: admin, handle: a.getQueryLog},
 		{method: put, path: "/query-log", role: admin, version: needsVersion, body: maxBody, handle: a.setQueryLog},
 		{method: get, path: "/query-log/entries", role: admin, query: lists("zone"), handle: a.listQueries},
+		{method: get, path: "/query-log/export", role: admin,
+			query: []string{"format", "zone", "name", "type", "rcode", "transport", "since", "until", "limit"}, handle: a.exportQueries},
 		{method: get, path: "/debug", role: admin, handle: a.getDebug},
 		{method: put, path: "/debug", role: admin, version: needsVersion, body: maxBody, handle: a.setDebug},
 		{method: get, path: "/audit", role: admin, query: lists("account"), handle: a.listAudit},

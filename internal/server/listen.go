@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -75,6 +76,9 @@ type Options struct {
 	RateLimitNetwork int
 	// RateLimitExempt has the networks without those two limits.
 	RateLimitExempt []netip.Prefix
+	// ProxyProtocol lists the trusted L4 proxies allowed to prepend PROXY Protocol v1/v2
+	// headers on UDP and TCP sockets (D-0056). Never applies to DoT.
+	ProxyProtocol []netip.Prefix
 }
 
 // tuning has the limits that specs/005 fixes and the clock, which the tests change. A Listener asks for
@@ -188,12 +192,13 @@ type Listener struct {
 	dotDropTally     *tally   // for DoT updates rejected immediately when the update queue is full
 	tallies          []*tally // one for each goroutine that answers; they do not change after the start
 
-	udp       []*net.UDPConn
-	tcp       []*net.TCPListener
-	dot       []*net.TCPListener
-	tlsConfig *tls.Config
-	addrs     []netip.AddrPort
-	dotAddrs  []netip.AddrPort
+	udp          []*net.UDPConn
+	tcp          []*net.TCPListener
+	dot          []*net.TCPListener
+	tlsConfig    *tls.Config
+	proxyTrusted atomic.Pointer[[]netip.Prefix]
+	addrs        []netip.AddrPort
+	dotAddrs     []netip.AddrPort
 
 	stop      sync.Once
 	closing   chan struct{} // closed when Shutdown begins
@@ -280,6 +285,7 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 		closing:          make(chan struct{}),
 		done:             make(chan struct{}),
 	}
+	l.SetProxyProtocol(o.ProxyProtocol)
 	if o.Address != "" {
 		if err := l.open(ctx, o.Address); err != nil {
 			l.closeSockets()
@@ -586,12 +592,43 @@ type datagrams interface {
 	WriteMsgUDPAddrPort(b, oob []byte, addr netip.AddrPort) (n, oobn int, err error)
 }
 
+// SetProxyProtocol atomically updates the trusted L4 proxies allowed to send PROXY Protocol
+// v1/v2 headers on UDP and TCP sockets (used on SIGHUP reload, D-0056).
+func (l *Listener) SetProxyProtocol(prefixes []netip.Prefix) {
+	if len(prefixes) == 0 {
+		l.proxyTrusted.Store(nil)
+		return
+	}
+	cp := make([]netip.Prefix, len(prefixes))
+	for i, p := range prefixes {
+		cp[i] = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()).Masked()
+	}
+	l.proxyTrusted.Store(&cp)
+}
+
+func (l *Listener) isProxyTrusted(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	p := l.proxyTrusted.Load()
+	if p == nil {
+		return false
+	}
+	addr = plainAddr(addr)
+	for _, pfx := range *p {
+		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
 // readUDP answers the messages of a UDP socket, one at a time, and counts the answers in t.
 func (l *Listener) readUDP(c datagrams, t *tally) {
 	var (
 		pause backoff
-		// One byte more than the limit, to tell a message that is longer.
-		msg       = make([]byte, MaxUDPSize+1)
+		// Room for a PROXY Protocol v2 header (up to 536 B) plus a max UDP DNS message (+1 B).
+		msg       = make([]byte, proxyV2MaxLen+MaxUDPSize+1)
 		control   = make([]byte, controlLen)
 		answer    = make([]byte, MaxUDPSize)
 		truncated = make([]byte, MaxUDPSize)
@@ -614,8 +651,20 @@ func (l *Listener) readUDP(c datagrams, t *tally) {
 		if !ok {
 			continue
 		}
-		q := Query{Message: msg[:n], Source: plainAddr(from.Addr()), Port: from.Port(), Transport: UDP}
-		if n <= MaxUDPSize && isUpdateMessage(q.Message) {
+		payload := msg[:n]
+		clientAddr := plainAddr(from.Addr())
+		clientPort := from.Port()
+		if l.isProxyTrusted(clientAddr) {
+			p, client, _, perr := parseProxyDatagram(payload, netip.AddrPortFrom(clientAddr, clientPort))
+			if perr != nil {
+				continue // malformed PROXY header from trusted proxy: drop silently
+			}
+			payload = p
+			clientAddr = plainAddr(client.Addr())
+			clientPort = client.Port()
+		}
+		q := Query{Message: payload, Source: clientAddr, Port: clientPort, Transport: UDP}
+		if len(payload) <= MaxUDPSize && isUpdateMessage(q.Message) {
 			preCharged, allowed := l.limiter.preAllow(q.Source)
 			if !allowed {
 				continue
@@ -627,7 +676,7 @@ func (l *Listener) readUDP(c datagrams, t *tally) {
 			continue
 		}
 		var reply Reply
-		if n <= MaxUDPSize {
+		if len(payload) <= MaxUDPSize {
 			reply = l.respond(answer, q)
 		} else if _, err := dns.CheckHeader(q.Message); !errors.Is(err, dns.ErrResponse) {
 			reply = bare(answer, q.Message, dns.RCodeFormErr) // whatever the rest says

@@ -163,6 +163,13 @@ func checkTag(r *response, x Exchange, body any) error {
 }
 
 func readBody(r *response, x Exchange) (any, error) {
+	if x.Status < http.StatusBadRequest && len(r.mediaTypes) > 0 {
+		got, _, err := mime.ParseMediaType(x.Header.Get("Content-Type"))
+		if err != nil || !slices.Contains(r.mediaTypes, got) {
+			return nil, fmt.Errorf("Content-Type is %q, and not one of %v", x.Header.Get("Content-Type"), r.mediaTypes)
+		}
+		return string(x.Body), nil
+	}
 	want := jsonType
 	if x.Status >= http.StatusBadRequest {
 		want = problemType

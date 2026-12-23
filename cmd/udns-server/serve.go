@@ -127,6 +127,7 @@ type server struct {
 	geoip                *geoipHolder
 	dnsAddrs             []string
 	dotAddrs             []string
+	dnsListener          *dnsserver.Listener
 	tsigKeys             atomic.Pointer[tsigKeyLookup]
 	responder            *dnsserver.Responder
 	auth                 *auth.Manager
@@ -427,6 +428,7 @@ func (s *server) reload(ctx context.Context, cfg *config.Config, err error) {
 		reloaded()
 	}
 	s.reloadGeoIP(ctx, cfg)
+	s.reloadDNS(cfg)
 	keys := append(config.RestartRequired(s.cfg, cfg), s.reloadAPI(cfg)...)
 	keys = append(keys, s.reloadSync(cfg)...)
 	if len(keys) > 0 {

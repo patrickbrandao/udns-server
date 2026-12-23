@@ -197,8 +197,9 @@ var samples = map[string]func(x *tester, who actor, n int) call{
 			body:    map[string]any{"enabled": true, "hours": 6},
 		}
 	},
-	"listQueries": func(*tester, actor, int) call { return call{path: "/query-log/entries"} },
-	"getDebug":    func(*tester, actor, int) call { return call{path: "/debug"} },
+	"listQueries":   func(*tester, actor, int) call { return call{path: "/query-log/entries"} },
+	"exportQueries": func(*tester, actor, int) call { return call{path: "/query-log/export"} },
+	"getDebug":      func(*tester, actor, int) call { return call{path: "/debug"} },
 	"setDebug": func(x *tester, _ actor, _ int) call {
 		st := must[store.SwitchState](x.t)(x.store.Store.GetSwitch(x.t.Context(), store.SwitchDebug))
 		return call{
@@ -507,8 +508,10 @@ func TestRefusals(t *testing.T) {
 			for _, limit := range []string{"", "0", "1001", "01", "-1", "a", "+1"} {
 				refused(400, "malformed_request", func(c *call) { c.path += "?limit=" + strings.ReplaceAll(limit, "+", "%2B") })
 			}
-			for _, cursor := range []string{"", "a", "AAAAAAAAAAAAAAAA", "%20"} {
-				refused(400, "invalid_cursor", func(c *call) { c.path += "?cursor=" + cursor })
+			if slices.Contains(route.query, "cursor") {
+				for _, cursor := range []string{"", "a", "AAAAAAAAAAAAAAAA", "%20"} {
+					refused(400, "invalid_cursor", func(c *call) { c.path += "?cursor=" + cursor })
+				}
 			}
 		}
 		if route.version != noVersion {

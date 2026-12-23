@@ -367,6 +367,10 @@ var fields = []field{
 		func(c *Config) *int { return &c.DNS.RateLimitNetwork }),
 	prefixListField("dns.rate_limit_exempt", "UDNS_DNS_RATE_LIMIT_EXEMPT",
 		func(c *Config) *[]netip.Prefix { return &c.DNS.RateLimitExempt }),
+	prefixListField("dns.proxy_protocol", "UDNS_DNS_PROXY_PROTOCOL",
+		func(c *Config) *[]netip.Prefix { return &c.DNS.ProxyProtocol }),
+	firewallListField("dns.firewall", "UDNS_DNS_FIREWALL",
+		func(c *Config) *[]string { return &c.DNS.Firewall }),
 
 	stringField("geoip.file", "UDNS_GEOIP_FILE", constant(""),
 		func(c *Config) *string { return &c.GeoIP.File }, cleanPath),
@@ -375,6 +379,8 @@ var fields = []field{
 		func(c *Config) *string { return &c.HTTP.Listen }),
 	prefixListField("http.trusted_proxies", "UDNS_TRUSTED_PROXIES",
 		func(c *Config) *[]netip.Prefix { return &c.HTTP.TrustedProxies }),
+	stringField("http.unix_socket", "UDNS_HTTP_UNIX_SOCKET", constant(""),
+		func(c *Config) *string { return &c.HTTP.UnixSocket }, checkUnixSocketPath),
 
 	listenField("https.listen", "UDNS_HTTPS_LISTEN", func(d defaults) string { return d.pick(":443", ":2443") },
 		func(c *Config) *string { return &c.HTTPS.Listen }),

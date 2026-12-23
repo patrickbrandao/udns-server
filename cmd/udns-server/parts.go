@@ -14,6 +14,7 @@ import (
 
 	"github.com/patrickbrandao/udns-server/internal/api"
 	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/config"
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/metrics"
@@ -197,6 +198,10 @@ func (s *server) startDNS(ctx context.Context) error {
 	}
 	s.tsigKeys.Store(tsigKeys)
 	s.listeners = append(s.listeners, listener{"TSIG key cache", tsigKeys.Stop})
+	fw, err := dnsserver.CompileFirewall(s.cfg.DNS.Firewall)
+	if err != nil {
+		return err
+	}
 	responder := dnsserver.NewResponderWithOptions(dnsserver.ResponderOptions{
 		Source:           answeredZones{s.db, &s.health},
 		Logger:           s.logger,
@@ -212,6 +217,7 @@ func (s *server) startDNS(ctx context.Context) error {
 		RateLimit:        s.cfg.DNS.RateLimit,
 		RateLimitNetwork: s.cfg.DNS.RateLimitNetwork,
 		RateLimitExempt:  s.cfg.DNS.RateLimitExempt,
+		Firewall:         fw,
 	})
 	s.responder = responder
 	if s.cfg.DNS.Listen == "" && s.cfg.DoT.Listen == "" {
@@ -227,10 +233,12 @@ func (s *server) startDNS(ctx context.Context) error {
 		RateLimit:        s.cfg.DNS.RateLimit,
 		RateLimitNetwork: s.cfg.DNS.RateLimitNetwork,
 		RateLimitExempt:  s.cfg.DNS.RateLimitExempt,
+		ProxyProtocol:    s.cfg.DNS.ProxyProtocol,
 	})
 	if err != nil {
 		return err
 	}
+	s.dnsListener = l
 	for _, a := range l.Addrs() {
 		s.dnsAddrs = append(s.dnsAddrs, a.String())
 	}
@@ -242,6 +250,21 @@ func (s *server) startDNS(ctx context.Context) error {
 	}))
 	s.listeners = append(s.listeners, listener{"DNS service", l.Shutdown})
 	return nil
+}
+
+// reloadDNS hot-reloads dns.firewall and dns.proxy_protocol on SIGHUP (D-0056).
+func (s *server) reloadDNS(cfg *config.Config) {
+	if s.responder != nil {
+		fw, err := dnsserver.CompileFirewall(cfg.DNS.Firewall)
+		if err != nil {
+			s.logger.Error("dns.firewall not reloaded; keeping the current rules", ulog.String("error", err.Error()))
+		} else {
+			s.responder.SetFirewall(fw)
+		}
+	}
+	if s.dnsListener != nil {
+		s.dnsListener.SetProxyProtocol(cfg.DNS.ProxyProtocol)
+	}
 }
 
 // startParts starts the parts, in order. It returns the one that failed, with the error, or

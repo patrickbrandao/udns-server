@@ -2425,6 +2425,97 @@ paths:
         "500": { $ref: "#/components/responses/ReadFailed" }
         "503": { $ref: "#/components/responses/ReadUnavailable" }
 
+  /query-log/export:
+    get:
+      operationId: exportQueries
+      tags: [Logs]
+      summary: Export logged queries as NDJSON or CSV
+      description: Exports logged DNS queries filtered by zone, name, type, response code, transport and time range in NDJSON or CSV format.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F9
+      parameters:
+        - name: format
+          in: query
+          description: Export format (ndjson or csv). Defaults to ndjson.
+          schema:
+            type: string
+            enum: [ndjson, csv]
+            default: ndjson
+        - name: zone
+          in: query
+          description: Only the queries for names of this zone.
+          schema: { $ref: "#/components/schemas/DnsName" }
+        - name: name
+          in: query
+          description: Only the queries for this exact DNS name.
+          schema: { $ref: "#/components/schemas/DnsName" }
+        - name: type
+          in: query
+          description: Only the queries for this DNS record type.
+          schema:
+            type: string
+            maxLength: 32
+            pattern: "^[A-Za-z0-9-]+$"
+        - name: rcode
+          in: query
+          description: Only the queries with this DNS response code.
+          schema:
+            type: string
+            maxLength: 32
+            pattern: "^[A-Za-z0-9-]+$"
+        - name: transport
+          in: query
+          description: Only the queries received over this transport.
+          schema:
+            type: string
+            enum: [udp, tcp, dot, doh]
+        - name: since
+          in: query
+          description: Only queries at or after this RFC 3339 timestamp.
+          schema: { type: string, format: date-time }
+        - name: until
+          in: query
+          description: Only queries at or before this RFC 3339 timestamp.
+          schema: { type: string, format: date-time }
+        - name: limit
+          in: query
+          description: Maximum number of exported entries (1 to 1000).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 1000
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Exported query log entries.
+          content:
+            application/x-ndjson:
+              schema: { type: string }
+              example: '{"time":"2026-01-31T12:00:00.123Z","server":"ns1","client":"203.0.113.9","port":49152,"transport":"udp","zone":"example.com","name":"www.example.com","type":"AAAA","rcode":"NOERROR","size":78,"duration_us":41,"view":null}'
+            text/csv:
+              schema: { type: string }
+              example: "time,server,client,port,transport,zone,name,type,rcode,size,duration_us,view\n2026-01-31T12:00:00.123Z,ns1,203.0.113.9,49152,udp,example.com,www.example.com,AAAA,NOERROR,78,41,\n"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "409":
+          description: There is no file to read.
+          x-codes: [log_unavailable]
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+              example:
+                type: about:blank
+                title: Conflict
+                status: 409
+                code: log_unavailable
+                detail: The queries go to syslog. Read them there.
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
   /debug:
     get:
       operationId: getDebug

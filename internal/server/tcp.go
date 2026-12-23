@@ -54,9 +54,10 @@ func newBuffer(class int) *buffer {
 type conn struct {
 	l      *Listener
 	tcp    *net.TCPConn
-	tls    *tls.Conn // non-nil for DNS over TLS (RFC 7858, specs/018)
-	stream net.Conn  // what carries the messages: tcp, or tls over it
-	source netip.Addr
+	tls    *tls.Conn  // non-nil for DNS over TLS (RFC 7858, specs/018)
+	stream net.Conn   // what carries the messages: tcp, or tls over it
+	peer   netip.Addr // physical TCP peer address (for connTable accounting)
+	source netip.Addr // logical client address (may be updated by PROXY Protocol on plain TCP)
 	port   uint16
 	head   [lengthLen + headerLen]byte
 	// slots has an item for each query until its answer is sent. When it is full, the reading
@@ -141,7 +142,8 @@ func (l *Listener) admit(tcp *net.TCPConn, tlsCfg *tls.Config) {
 	c := &conn{l: l, tcp: tcp, stream: tcp, slots: make(chan struct{}, l.tuning.pipeline)}
 	if a, ok := tcp.RemoteAddr().(*net.TCPAddr); ok {
 		ap := a.AddrPort()
-		c.source = plainAddr(ap.Addr())
+		c.peer = plainAddr(ap.Addr())
+		c.source = c.peer
 		c.port = ap.Port()
 	}
 	if tlsCfg != nil {
@@ -220,6 +222,17 @@ func (c *conn) serve() {
 			c.l.conns.remove(c)
 			return
 		}
+	} else if c.l.isProxyTrusted(c.peer) {
+		_ = c.stream.SetReadDeadline(c.l.tuning.now().Add(c.l.tuning.idle))
+		stream, client, err := readProxyStream(c.stream, netip.AddrPortFrom(c.source, c.port))
+		if err != nil {
+			c.abort()
+			c.l.conns.remove(c)
+			return
+		}
+		c.stream = stream
+		c.source = plainAddr(client.Addr())
+		c.port = client.Port()
 	}
 	for {
 		// The limit is for the whole message: it does not start again with each byte.
@@ -528,11 +541,11 @@ func (g *dotHandshakeGate) acquire(source netip.Addr) (release func(), ok bool) 
 func (t *connTable) add(c *conn) (added, evicted bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	source := connSource(c.source)
+	source := connSource(c.peer)
 	if t.stopped {
 		return false, false
 	}
-	if t.sources[source] >= t.tuning.perSource {
+	if t.sources[source] >= t.tuning.perSource && (c.l == nil || !c.l.isProxyTrusted(c.peer)) {
 		t.refused++
 		return false, false
 	}
@@ -582,7 +595,7 @@ func (t *connTable) drop(c *conn) {
 	c.place = nil
 	t.held -= c.held
 	c.held = 0
-	source := connSource(c.source)
+	source := connSource(c.peer)
 	if t.sources[source]--; t.sources[source] == 0 {
 		delete(t.sources, source)
 	}

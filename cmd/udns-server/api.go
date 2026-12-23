@@ -5,8 +5,11 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io/fs"
 	stdlog "log"
+	"net"
 	"net/http"
+	"os"
 	"path"
 	"strings"
 	"time"
@@ -257,12 +260,81 @@ func (s *server) startHTTP(ctx context.Context) error {
 		Server: s.cfg.Server.Name, Version: currentVersion().Version, Started: s.start,
 		Peers: len(s.cfg.Sync.Peers), TrustedProxies: s.cfg.HTTP.TrustedProxies, Waiting: s.health.Waiting,
 	})
-	s.failures = make(chan serviceFailure, 2) // one for each service, so that nobody waits
-	if s.cfg.HTTP.Listen == "" {
-		return nil
+	s.failures = make(chan serviceFailure, 3) // http, http-unix, https
+	if s.cfg.HTTP.Listen != "" {
+		if err := s.serveAPI(ctx, "http", s.cfg.HTTP.Listen, nil); err != nil {
+			return err
+		}
 	}
-	return s.serveAPI(ctx, "http", s.cfg.HTTP.Listen, nil)
+	if s.cfg.HTTP.UnixSocket != "" {
+		if err := s.serveAPIUnix(ctx, s.cfg.HTTP.UnixSocket); err != nil {
+			return err
+		}
+	}
+	return nil
 }
+
+// serveAPIUnix opens an HTTP/API/DoH listener on a Unix domain socket (D-0056).
+func (s *server) serveAPIUnix(ctx context.Context, sockPath string) error {
+	if info, err := os.Lstat(sockPath); err == nil {
+		if info.Mode().Type() != fs.ModeSocket {
+			return fmt.Errorf("http.unix_socket %s exists and is not a socket", sockPath)
+		}
+		if err := os.Remove(sockPath); err != nil {
+			return err
+		}
+	}
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "unix", sockPath)
+	if err != nil {
+		return err
+	}
+	if err := os.Chmod(sockPath, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+		return err
+	}
+	if s.site == nil {
+		s.site = siteHandler(s.api, s.mcp, web.Handler())
+	}
+	srv := api.Serve(ctx, &unixLoopbackListener{Listener: ln}, api.ServerOptions{
+		Handler:  s.site,
+		Trusted:  s.api.IsProxy,
+		ErrorLog: stdlog.New(newHTTPErrorLog(s.logger, "HTTP-UNIX service"), "", 0),
+		Failed:   func(err error) { s.failures <- serviceFailure{"HTTP-UNIX service", err} },
+	})
+	s.services = append(s.services, service{"http-unix", srv, sockPath})
+	s.listeners = append(s.listeners, listener{"HTTP-UNIX service", func(stopCtx context.Context) error {
+		err := srv.Shutdown(stopCtx)
+		_ = os.Remove(sockPath)
+		if s.api != nil {
+			s.api.FlushAccess(stopCtx)
+		}
+		if s.mcp != nil {
+			s.mcp.FlushAccess(stopCtx)
+		}
+		return err
+	}})
+	return nil
+}
+
+// unixLoopbackListener reports accepted Unix domain socket peers as 127.0.0.1 so
+// api.Serve and clientOf treat local UDS proxy connections consistently with loopback.
+type unixLoopbackListener struct{ net.Listener }
+
+func (l *unixLoopbackListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &unixLoopbackConn{Conn: c}, nil
+}
+
+type unixLoopbackConn struct{ net.Conn }
+
+var unixLoopbackAddr = &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}
+
+func (c *unixLoopbackConn) RemoteAddr() net.Addr { return unixLoopbackAddr }
 
 // startHTTPS opens the HTTPS service when configured, starts the background certificate
 // watcher or ACME renewal loop whenever a certificate is active (for HTTPS and/or DoT),

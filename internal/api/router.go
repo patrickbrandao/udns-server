@@ -128,9 +128,11 @@ type reply struct {
 	status int // zero is 200
 	body   any // nil for none
 	// version or etag goes in ETag, unless empty/zero.
-	version store.Version
-	etag    string
-	cookie  *http.Cookie
+	version     store.Version
+	etag        string
+	cookie      *http.Cookie
+	contentType string // defaults to application/json when empty
+	disposition string // optional Content-Disposition header
 }
 
 // find returns the route of a request and the values of its parameters. The path is compared as it came, without
@@ -592,6 +594,12 @@ func (a *API) write(w http.ResponseWriter, r *request, answer reply, p *problem)
 	header, status, body, kind := w.Header(), answer.status, answer.body, "application/json"
 	if status == 0 {
 		status = http.StatusOK
+	}
+	if p == nil && answer.contentType != "" {
+		kind = answer.contentType
+	}
+	if p == nil && answer.disposition != "" {
+		header.Set("Content-Disposition", answer.disposition)
 	}
 	if p != nil {
 		status, body, kind = statuses[p.code], p.body(), "application/problem+json"

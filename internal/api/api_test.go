@@ -56,6 +56,7 @@ GET /zones/{zone}/rrsets/{name}/{type} viewer
 GET /query-log administrator
 PUT /query-log administrator
 GET /query-log/entries administrator
+GET /query-log/export administrator
 GET /zones/{zone}/views viewer
 POST /zones/{zone}/views editor
 GET /zones/{zone}/views/{view} viewer

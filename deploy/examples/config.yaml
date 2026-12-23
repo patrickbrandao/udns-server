@@ -42,6 +42,14 @@ dns:
   # Source networks exempt from both limits, as IP addresses or CIDR networks.
   rate_limit_exempt: []
   #   - 192.0.2.0/24
+  # Trusted L4 proxies allowed to send PROXY Protocol v1/v2 headers on UDP/TCP
+  # (never applies to DoT). Reloaded on SIGHUP.
+  proxy_protocol: []
+  #   - 10.0.0.1/32
+  # Edge DNS firewall rules (silent drop by cidr:, qtype:, qname:). Reloaded on SIGHUP.
+  firewall: []
+  #   - "cidr:203.0.113.0/24"
+  #   - "qtype:ANY"
 
 geoip:
   # Optional MaxMind DB (.mmdb) file for country-based DNS views. Empty turns
@@ -58,6 +66,9 @@ http:
   # trusted. Without any, the headers are ignored.
   trusted_proxies: []
   #   - 172.16.0.0/12
+  # Optional Unix domain socket path for serving HTTP/API/DoH behind a local proxy.
+  unix_socket: ""
+  # unix_socket: /run/udns/http.sock
 
 https:
   # Address of the HTTPS service; "" turns it off. HTTPS starts only with a
