@@ -224,8 +224,13 @@ type nodeEdit struct {
 // cuts reports whether the sets of a name that is not the one of the zone delegate it.
 func cuts(sets []zoneSet) bool { return (&node{sets: sets}).set(TypeNS) != nil }
 
+func hasDNAME(sets []zoneSet) bool { return (&node{sets: sets}).set(TypeDNAME) != nil }
+
 // delegates reports whether the edit makes a delegation, or takes it away.
 func (e *nodeEdit) delegates() bool { return e.key != "" && cuts(e.old) != cuts(e.sets) }
+
+// redirects reports whether the edit adds or removes a DNAME record.
+func (e *nodeEdit) redirects() bool { return hasDNAME(e.old) != hasDNAME(e.sets) }
 
 // sortEdits finds the names that change. It is false when everything has to be looked at again.
 func (p *patch) sortEdits(sets []RRset) bool {
@@ -290,7 +295,8 @@ func (p *patch) place() {
 	}
 	z.nodes = make([]node, 0, size)
 	first := int32(0)
-	was, now := int32(none), int32(none) // the last delegation, in both zones
+	was, now := int32(none), int32(none)   // the last delegation, in both zones
+	dwas, dnow := int32(none), int32(none) // the last DNAME, in both zones
 	put := func(i int, n node) {
 		n.first = first
 		first += int32(len(n.sets) & 0x7fffffff)
@@ -300,6 +306,14 @@ func (p *patch) place() {
 			}
 			if n.cut == was { // or it is found below
 				n.cut = now
+			}
+		}
+		if n.dname != none {
+			if int(n.dname) == i {
+				dwas, dnow = n.dname, int32(len(z.nodes)&0x7fffffff)
+			}
+			if n.dname == dwas {
+				n.dname = dnow
 			}
 		}
 		z.nodes = append(z.nodes, n)
@@ -317,7 +331,7 @@ func (p *patch) place() {
 		e := &p.edits[i]
 		copyTo(e.was)
 		e.now = len(z.nodes)
-		n := node{cut: none}
+		n := node{cut: none, dname: none}
 		if len(e.old) > 0 {
 			n = old.nodes[e.was]
 			next++
@@ -336,7 +350,7 @@ func (p *patch) place() {
 	for i := range p.edits {
 		e := &p.edits[i]
 		switch {
-		case e.delegates():
+		case e.delegates() || e.redirects():
 			z.setCuts(p.under(e.now, e.key))
 		case len(e.old) == 0:
 			z.setCuts(e.now, e.now+1)
@@ -427,7 +441,7 @@ func (p *patch) spread() {
 		if len(e.sets) > 0 {
 			p.look(e.now)
 		}
-		if e.delegates() {
+		if e.delegates() || e.redirects() {
 			for i, to := p.under(e.now, e.key); i < to; i++ {
 				p.look(i)
 			}

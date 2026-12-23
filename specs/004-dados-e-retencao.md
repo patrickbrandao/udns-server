@@ -17,7 +17,7 @@ Não têm prazo; só saem por ação de um usuário.
 
 | Dado | Sincronizado |
 |---|---|
-| Zonas, views nomeadas (`view != ""`, com prioridade, redes e países) e registros vigentes | sim |
+| Zonas, views nomeadas (`view != ""`, com prioridade, redes e países), templates, zone alias e registros vigentes (com estado `disabled`, comentário opcional e `expires_at` opcional) | sim |
 | Estado sincronizado de registro de consultas por zona (`query_log` em `KindZone`) | sim |
 | Contas e permissões, com a data de criação e o valor aleatório que encerra as sessões da conta | sim |
 | Chaves DNSSEC em uso e estado do DNSSEC da zona | sim |
@@ -69,6 +69,7 @@ As variáveis e chaves da última coluna são descritas em [016](016-configuraca
 | Base GeoIP (`.mmdb`) em memória (`geoip.file`) | enquanto o servidor roda; substituída na recarga por alteração de arquivo ou `SIGHUP` | memória do processo (arquivo gerenciado pelo operador) | `geoip.file` / `UDNS_GEOIP_FILE` |
 | Perfis de diagnóstico (pprof) | 7 dias | limpeza diária | `retention.profiles` |
 | Arquivos temporários (em `tmp/`, `profiles/`, `acme/`, `backups/` e raiz de `data_dir`) | 24 h | tmpfs ou limpeza diária | fixo |
+| Registros com expiração (`ExpiryTtl` / `expires_at`, F10) | definido por registro na criação/edição | lote automático de remoção sincronizado via HLC (verificação a cada 60 s; entra no histórico) | API, interface web, CLI ou MCP |
 
 O registro de consultas de uma **zona** pode ficar ligado por tempo indefinido, por escolha do administrador. Nesse
 caso, o limite de tamanho dos arquivos impede que o disco encha.

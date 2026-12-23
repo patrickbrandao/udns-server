@@ -72,7 +72,7 @@ Exemplo de conjunto de registros:
 
 `active: false` indica um conjunto preterido pela regra de incompatibilidade ([008](008-sincronizacao.md)).
 
-Na F6 ([017](017-views-e-geoip.md) e `D-0053`), o contrato `openapi.yaml` acrescenta as rotas de views (`/zones/{zone}/views`, `/zones/{zone}/views/{view}`), o parâmetro opcional `?view=` em conjuntos e lotes (`/batches`) e o bloco `geoip` / aviso `geoip_unavailable` em `GET /status`. Na F7 ([018](018-dot-e-doh.md)), o endpoint DoH RFC 8484 atende em `/dns-query` fora de `/api/v1`.
+Na F6 ([017](017-views-e-geoip.md) e `D-0053`), o contrato `openapi.yaml` acrescenta as rotas de views (`/zones/{zone}/views`, `/zones/{zone}/views/{view}`), o parâmetro opcional `?view=` em conjuntos e lotes (`/batches`) e o bloco `geoip` / aviso `geoip_unavailable` em `GET /status`. Na F7 ([018](018-dot-e-doh.md)), o endpoint DoH RFC 8484 atende em `/dns-query` fora de `/api/v1`. Nas fases F8–F11 (`D-0054`–`D-0057`), o contrato incorpora: todos os tipos de registro de RFCs ativas e `TYPEnnn` (F8); exportação NDJSON/CSV de query logs em `/query-log/export` (F9); importação/exportação universal (`/zones/{zone}/import`, `/zones/{zone}/export`), clonagem (`/zones/{zone}/clone`), helper PEM→TLSA (`/tools/tlsa-from-pem`), `disabled`, `comment`, `expires_at`, `auto_hints` e `sync_ptr` (F10); políticas granulares em TSIG/tokens, DDNS HTTP (`request-ip`), Weighted RR, Auto-PTR dinâmico, Zone Alias e Templates (F11).
 
 ## Dados
 

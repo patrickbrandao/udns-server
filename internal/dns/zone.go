@@ -40,6 +40,8 @@ type node struct {
 	// cut is the index of the delegation that the name is at or below, or none. Of two, one
 	// below the other, it is the one above.
 	cut int32
+	// dname is the index of the highest DNAME ancestor (or self) not under a delegation, or none.
+	dname int32
 	// short is the index of the shortest set, which is the answer to ANY: of those with the same
 	// length, the one of the lowest type.
 	short int32
@@ -106,11 +108,13 @@ func NewZone(name Name, sets []RRset) (*Zone, []Problem) {
 // Problems returns all that is wrong with the zone, as NewZone and Patch found it. It is not to be changed.
 func (z *Zone) Problems() []Problem { return slices.Clip(z.problems) }
 
-// setCuts finds the delegation of the nodes from one to before another. The ones before them have to be right.
+// setCuts finds the delegation and DNAME ancestor of the nodes from one to before another.
+// The ones before them have to be right.
 func (z *Zone) setCuts(from, to int) {
-	cut := none
+	cut, dname := none, none
 	if from > 0 {
 		cut = int(z.nodes[from-1].cut)
+		dname = int(z.nodes[from-1].dname)
 	}
 	for i := from; i < to; i++ {
 		if cut != none && !under(z.keys[i], z.keys[cut]) {
@@ -119,7 +123,14 @@ func (z *Zone) setCuts(from, to int) {
 		if cut == none && z.keys[i] != "" && z.nodes[i].set(TypeNS) != nil {
 			cut = i
 		}
+		if dname != none && !under(z.keys[i], z.keys[dname]) {
+			dname = none
+		}
+		if cut == none && dname == none && z.nodes[i].set(TypeDNAME) != nil {
+			dname = i
+		}
 		z.nodes[i].cut = int32(cut)
+		z.nodes[i].dname = int32(dname)
 	}
 }
 
@@ -401,6 +412,9 @@ const (
 	// Alias means that the name is an alias: Set is its CNAME, and the question goes on with
 	// the target.
 	Alias
+	// Redirect means that a strict ancestor has a DNAME record (RFC 6672): Set is that DNAME,
+	// and the caller synthesizes a CNAME for the queried name.
+	Redirect
 	// Referral means that the name is in a zone delegated to other servers: Set has its NS
 	// records, for the authority section, in an answer that has no authority.
 	Referral
@@ -452,6 +466,12 @@ func (z *Zone) Lookup(name Name, t Type) Result {
 		s := &n.sets[i]
 		return Result{Kind: Referral, Set: s.WithName(name.suffixAs(s.Name)), Position: int(n.first) + i, zone: z, extra: s.extra, glue: s.glue}
 	}
+	if p.dname != none { // RFC 6672, section 3.2: strict descendant of a DNAME
+		n := &z.nodes[p.dname]
+		i, _ := n.search(TypeDNAME)
+		s := &n.sets[i]
+		return Result{Kind: Redirect, Set: s.WithName(name.suffixAs(s.Name)), Position: int(n.first) + i, zone: z}
+	}
 	r := Result{Encloser: name, Wildcard: p.wildcard, zone: z}
 	for range p.below {
 		r.Encloser = r.Encloser.Parent()
@@ -495,6 +515,34 @@ func (z *Zone) Lookup(name Name, t Type) Result {
 func (r *Result) Target() Name {
 	target, _ := DataTarget(TypeCNAME, r.Set.data[0])
 	return target
+}
+
+// SynthesizeCNAME builds the synthesized CNAME for a Redirect (DNAME) result (RFC 6672,
+// section 3.2). If the substituted target exceeds MaxNameLen, it returns ErrNameTooLong
+// (caller must respond with RCodeYXDomain).
+func (r *Result) SynthesizeCNAME(qname Name) (RRset, Name, error) {
+	ownerLen := len(r.Set.Name.wire)
+	if len(qname.wire) <= ownerLen {
+		return RRset{}, Name{}, ErrNameTooLong
+	}
+	prefix := qname.wire[:len(qname.wire)-ownerLen]
+	raw := r.Set.data[0]
+	n, ok := plainName(raw)
+	if !ok {
+		return RRset{}, Name{}, ErrNameTooLong
+	}
+	targetWire := string(raw[:n])
+	if len(prefix)+len(targetWire) > maxWire {
+		return RRset{}, Name{}, ErrNameTooLong
+	}
+	synth := Name{wire: prefix + targetWire}
+	cname := RRset{
+		Name: qname,
+		Type: TypeCNAME,
+		TTL:  r.Set.TTL,
+		data: [][]byte{synth.AppendWire(nil)},
+	}
+	return cname, synth, nil
 }
 
 // AddAdditional adds to the additional section of the message in b what goes along with Set: the
@@ -565,6 +613,7 @@ func (z *Zone) position(node int, t Type) int {
 type place struct {
 	node     int  // whose records answer for the name, or none
 	cut      int  // the delegation that the name is at or below, or none
+	dname    int  // strict DNAME ancestor, or none
 	exists   bool // the name does, or a wildcard covers it
 	wildcard bool // a wildcard covers it: node is of the wildcard
 	below    int  // how many labels the name has below its closest encloser
@@ -575,9 +624,13 @@ type place struct {
 func (z *Zone) find(key []byte) place {
 	i, found := searchKey(z.keys, key)
 	if found {
-		return place{node: i, cut: int(z.nodes[i].cut), exists: true}
+		dn := none
+		if z.nodes[i].cut == none && z.nodes[i].dname != none && int(z.nodes[i].dname) != i {
+			dn = int(z.nodes[i].dname)
+		}
+		return place{node: i, cut: int(z.nodes[i].cut), dname: dn, exists: true}
 	}
-	p := place{node: none, cut: none}
+	p := place{node: none, cut: none, dname: none}
 	// The names above this one that exist have names below them, or are, right before or right
 	// after it.
 	encloser := 0
@@ -585,6 +638,10 @@ func (z *Zone) find(key []byte) place {
 		// All the names between a delegation and the one before this are below it.
 		if cut := int(z.nodes[i-1].cut); cut != none && under(key, z.keys[cut]) {
 			p.cut = cut
+			return p
+		}
+		if dn := int(z.nodes[i-1].dname); dn != none && under(key, z.keys[dn]) {
+			p.dname = dn
 			return p
 		}
 		encloser = commonKey(key, z.keys[i-1])

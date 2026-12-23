@@ -219,6 +219,8 @@ type Responder struct {
 	tsigFailLog              logTokenBucket
 	unsignedUpdateRefusedLog logTokenBucket
 	authUpdateRefusedLog     logTokenBucket
+	shuffleSeq               atomic.Uint64
+	shuffleSeed              maphash.Seed
 }
 
 // NewResponder returns a Responder for the zones of source.
@@ -253,6 +255,7 @@ func NewResponderWithOptions(o ResponderOptions) *Responder {
 		tsigFailLog:              newLogTokenBucket(tsigFailLogBurst, tsigFailLogRate),
 		unsignedUpdateRefusedLog: newLogTokenBucket(updateRefusedLogBurst, updateRefusedLogRate),
 		authUpdateRefusedLog:     newLogTokenBucket(updateRefusedLogBurst, updateRefusedLogRate),
+		shuffleSeed:              maphash.MakeSeed(),
 	}
 	r.globalQueryLog.Store(o.QueryLogEnabled)
 	r.debugLog.Store(o.DebugEnabled)
@@ -276,7 +279,7 @@ func (r *Responder) respondContext(ctx context.Context, buf []byte, q Query) (re
 		start = r.now()
 	}
 	var skipDebugReqRecords bool
-	a := answer{buf: buf, tcp: q.Transport != UDP} // it holds the message, so that neither is on the heap
+	a := answer{buf: buf, tcp: q.Transport != UDP, shuffle: r.nextShuffleSeed()} // it holds the message, so that neither is on the heap
 	m := &a.query
 	defer func() {
 		if v := recover(); v != nil {
@@ -306,7 +309,7 @@ func (r *Responder) respondContext(ctx context.Context, buf []byte, q Query) (re
 		if recordCount(q.Message) > maxRefusedRecords || m.Unpack(q.Message) != nil {
 			return bare(buf, q.Message, dns.RCodeNotImp)
 		}
-		return a.fail(dns.RCodeNotImp)
+		return a.failEDE(dns.RCodeNotImp, dns.EDENotSupported)
 	}
 	if err := m.Unpack(q.Message); err != nil {
 		return a.fail(dns.RCodeFormErr)
@@ -812,7 +815,7 @@ func (r *Responder) respond(a *answer, source netip.Addr) Reply {
 	case !a.query.HasQuestion:
 		return a.fail(dns.RCodeFormErr)
 	case q.Class != dns.ClassIN, q.Type == dns.TypeAXFR, q.Type == dns.TypeIXFR:
-		return a.fail(dns.RCodeRefused)
+		return a.failEDE(dns.RCodeRefused, dns.EDENotSupported)
 	}
 	var zones *dns.Zones
 	var snap store.ServedSnapshot
@@ -823,11 +826,11 @@ func (r *Responder) respond(a *answer, source netip.Addr) Reply {
 		zones = r.source.Zones()
 	}
 	if zones == nil {
-		return a.fail(dns.RCodeServFail)
+		return a.failEDE(dns.RCodeServFail, dns.EDENotReady)
 	}
 	defZone := zones.Find(q.Name, q.Type)
 	if defZone == nil {
-		return a.fail(dns.RCodeRefused)
+		return a.failEDE(dns.RCodeRefused, dns.EDENotAuthoritative)
 	}
 	zone := defZone
 	if views := snap.Views(defZone.Name()); len(views) > 0 {
@@ -848,7 +851,7 @@ func (r *Responder) respond(a *answer, source netip.Addr) Reply {
 				a.reply.View = rule.Name
 				if rule.Zone == nil {
 					a.reply.Zone = defZone
-					return a.fail(dns.RCodeServFail)
+					return a.failEDE(dns.RCodeServFail, dns.EDENotReady)
 				}
 				zone = rule.Zone
 				break
@@ -860,15 +863,50 @@ func (r *Responder) respond(a *answer, source netip.Addr) Reply {
 
 // answer is an answer being written.
 type answer struct {
-	buf   []byte
-	tcp   bool
-	query dns.Message
-	tsig  dns.TSIG
-	now   time.Time
-	b     dns.Builder
-	start dns.Mark // of the records
-	proof proof
-	reply Reply
+	buf     []byte
+	tcp     bool
+	query   dns.Message
+	tsig    dns.TSIG
+	now     time.Time
+	b       dns.Builder
+	start   dns.Mark // of the records
+	proof   proof
+	reply   Reply
+	ede     uint16
+	hasEDE  bool
+	shuffle uint64
+}
+
+func (r *Responder) nextShuffleSeed() uint64 {
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], r.shuffleSeq.Add(1))
+	return maphash.Bytes(r.shuffleSeed, b[:])
+}
+
+var (
+	edeOptNotReady         = dns.Options{0, 15, 0, 2, 0, byte(dns.EDENotReady)}
+	edeOptNotAuthoritative = dns.Options{0, 15, 0, 2, 0, byte(dns.EDENotAuthoritative)}
+	edeOptNotSupported     = dns.Options{0, 15, 0, 2, 0, byte(dns.EDENotSupported)}
+	edeOptProhibited       = dns.Options{0, 15, 0, 2, 0, byte(dns.EDEProhibited)}
+	edeOptBlocked          = dns.Options{0, 15, 0, 2, 0, byte(dns.EDEBlocked)}
+	edeOptOther            = dns.Options{0, 15, 0, 2, 0, byte(dns.EDEOther)}
+)
+
+func staticEDEOption(code uint16) dns.Options {
+	switch code {
+	case dns.EDENotReady:
+		return edeOptNotReady
+	case dns.EDENotAuthoritative:
+		return edeOptNotAuthoritative
+	case dns.EDENotSupported:
+		return edeOptNotSupported
+	case dns.EDEProhibited:
+		return edeOptProhibited
+	case dns.EDEBlocked:
+		return edeOptBlocked
+	default:
+		return edeOptOther
+	}
 }
 
 // begin starts the answer, reserving space for TSIG right after Reset (RFC 8945, section 5.3.1),
@@ -881,8 +919,16 @@ func (a *answer) begin(rcode dns.RCode) error {
 		ID: h.ID, Response: true, Opcode: h.Opcode, RecursionDesired: h.RecursionDesired, RCode: rcode,
 	})
 	ednsLen := 0
+	var ednsOpts dns.Options
 	if a.query.HasEDNS {
 		ednsLen = 11 // OPT record without options
+		if a.hasEDE {
+			opt := staticEDEOption(a.ede)
+			if headerLen+ednsLen+len(opt)+a.tsig.Len() <= len(a.buf) {
+				ednsOpts = opt
+				ednsLen += len(opt)
+			}
+		}
 	}
 	if tsLen := a.tsig.Len(); tsLen > 0 {
 		if headerLen+ednsLen+tsLen <= len(a.buf) {
@@ -897,7 +943,7 @@ func (a *answer) begin(rcode dns.RCode) error {
 		}
 	}
 	if a.query.HasEDNS {
-		if err := a.b.SetEDNS(dns.EDNS{UDPSize: MaxUDPSize, DO: a.query.EDNS.DO}); err != nil { // RFC 3225, section 3
+		if err := a.b.SetEDNS(dns.EDNS{UDPSize: MaxUDPSize, DO: a.query.EDNS.DO, Options: ednsOpts}); err != nil { // RFC 3225, section 3; RFC 8914
 			return err
 		}
 	}
@@ -926,6 +972,13 @@ func (a *answer) fail(rcode dns.RCode) Reply {
 		return a.broken(err)
 	}
 	return a.finish()
+}
+
+// failEDE returns an error answer with an Extended DNS Error option (RFC 8914) when the query
+// included EDNS(0).
+func (a *answer) failEDE(rcode dns.RCode, ede uint16) Reply {
+	a.ede, a.hasEDE = ede, true
+	return a.fail(rcode)
 }
 
 func (a *answer) finish() Reply {
@@ -978,7 +1031,7 @@ func (a *answer) resolve(zones *dns.Zones, defZone, zone *dns.Zone) Reply {
 	q := &a.query.Question
 	a.reply.Zone = zone
 	if isWithheld(zone) {
-		return a.fail(dns.RCodeServFail)
+		return a.failEDE(dns.RCodeServFail, dns.EDENotReady)
 	}
 	if a.query.HasEDNS && a.query.EDNS.DO {
 		a.proof.zone = signedZone(zone)
@@ -993,18 +1046,35 @@ func (a *answer) resolve(zones *dns.Zones, defZone, zone *dns.Zone) Reply {
 		return reply
 	}
 	var followed [dns.MaxAliases]dns.Name
-	for i := 0; r.Kind == dns.Alias; i++ {
+	for i := 0; r.Kind == dns.Alias || r.Kind == dns.Redirect; i++ {
 		// Where the answer stops, the client goes on with another query: after too many
 		// aliases, at one that is already there, and at a name of another zone.
-		if i == len(followed) || slices.ContainsFunc(followed[:i], r.Set.Name.Equal) {
+		if i == len(followed) || slices.ContainsFunc(followed[:i], name.Equal) {
 			return a.finishAliases()
 		}
-		followed[i] = r.Set.Name
-		a.expanded(name, &r)
-		if a.add(dns.SectionAnswer, &r) {
-			return a.truncated()
+		followed[i] = name
+		if r.Kind == dns.Redirect {
+			// RFC 6672, section 3.2: include DNAME (with RRSIG if DO=1) and synthesized CNAME (unsigned).
+			if a.add(dns.SectionAnswer, &r) {
+				return a.truncated()
+			}
+			cname, target, err := r.SynthesizeCNAME(name)
+			if err != nil {
+				a.b.Header.RCode = dns.RCodeYXDomain
+				a.reply.RCode = dns.RCodeYXDomain
+				return a.finish()
+			}
+			if a.isFull(cname.AddTo(&a.b, dns.SectionAnswer)) {
+				return a.truncated()
+			}
+			name = target
+		} else {
+			a.expanded(name, &r)
+			if a.add(dns.SectionAnswer, &r) {
+				return a.truncated()
+			}
+			name = r.Target()
 		}
-		name = r.Target()
 		if zones.Find(name, q.Type) != defZone {
 			return a.finishAliases()
 		}
@@ -1058,9 +1128,16 @@ func (a *answer) finishAliases() Reply {
 }
 
 // add adds the set of r to a section, with its signatures if the client asked for them, and reports
-// whether it did not all fit.
+// whether it did not all fit. Multi-record A, AAAA and NS sets in the answer section are shuffled
+// for round-robin distribution (specs/005, F8).
 func (a *answer) add(s dns.Section, r *dns.Result) (full bool) {
-	err := r.Set.AddTo(&a.b, s)
+	var err error
+	if s == dns.SectionAnswer && r.Set.Len() > 1 &&
+		(r.Set.Type == dns.TypeA || r.Set.Type == dns.TypeAAAA || r.Set.Type == dns.TypeNS) {
+		err = r.Set.AddToShuffled(&a.b, s, a.shuffle)
+	} else {
+		err = r.Set.AddTo(&a.b, s)
+	}
 	if err == nil && a.proof.zone != nil {
 		err = a.b.AddSignatures(s, r.Set.Name, r.Set.TTL, r.Position, a.proof.zone)
 	}
@@ -1087,8 +1164,8 @@ func (a *answer) truncated() Reply {
 // sameAnswer returns what goes in Reply.Name.
 func sameAnswer(name dns.Name, r *dns.Result) dns.Name {
 	switch {
-	case r.Kind == dns.NoName, r.Kind == dns.Referral:
-		return r.Set.Name // of the SOA, which is the one of the zone, or of the NS
+	case r.Kind == dns.NoName, r.Kind == dns.Referral, r.Kind == dns.Redirect:
+		return r.Set.Name // of the SOA, which is the one of the zone, or of the NS/DNAME
 	case r.Wildcard:
 		return r.Encloser
 	default:

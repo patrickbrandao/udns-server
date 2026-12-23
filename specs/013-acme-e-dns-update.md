@@ -17,10 +17,14 @@ UPDATE com TSIG.
 
 ## Comportamento
 
-### Restrição ACME
+### Restrição ACME e políticas granulares (F11)
 
-Um token ou chave com essa restrição só altera registros TXT cujo primeiro nome seja `_acme-challenge`, nas zonas
+Um token ou chave com o preset ACME só altera registros TXT cujo primeiro nome seja `_acme-challenge`, nas zonas
 permitidas e, se definido, abaixo de um nome específico.
+
+Na F11 (D-0057), chaves TSIG e tokens de API aceitam opcionalmente uma lista de regras granulares (`rules`), cada uma
+definindo um padrão de nome (exato ou curinga `*.sub`) e uma lista de tipos de registro permitidos (ex.: apenas `A` e
+`AAAA` em `home.example.com`). O preset ACME continua disponível e inalterado.
 
 ### TSIG
 

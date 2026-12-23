@@ -79,6 +79,8 @@ func canonicalLayout(t Type) (nameLayout, bool) {
 		return nameLayout{prefix: 18, names: 1, suffix: anyLength}, true
 	case TypeDNAME:
 		return nameLayout{names: 1}, true
+	case TypeKX:
+		return nameLayout{prefix: 2, names: 1}, true
 	default:
 		return layoutOf(t)
 	}

@@ -45,8 +45,11 @@ consultas e debug.
 
 ### Formato
 
-JSON, uma linha por registro, com `time` (UTC), `level`, `type`, `msg`, `server` e campos próprios. Registro de
+JSON, uma linha por registro (NDJSON), com `time` (UTC), `level`, `type`, `msg`, `server` e campos próprios. Registro de
 consulta: origem, porta, transporte, zona, nome, tipo, código de resposta, tamanho, duração e view.
+
+Na F9 (D-0056), a API, a CLI e a interface web oferecem exportação dos registros de consulta em NDJSON e CSV com
+filtros por zona, nome, tipo, código de resposta, transporte e intervalo de tempo.
 
 ### Registro de consultas
 

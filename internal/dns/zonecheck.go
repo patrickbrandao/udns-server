@@ -49,11 +49,12 @@ var (
 
 // Reasons for a warning.
 var (
-	ErrNoAddress = errors.New("the name has no address (A or AAAA) in this zone")
-	ErrAliasEnd  = errors.New("the alias leads to a name that does not exist in this zone")
-	ErrAliasLoop = errors.New("the alias is in a loop, or in a chain that is too long for one answer")
-	ErrDelegated = errors.New("the name is delegated to other servers, so this record is never in an answer")
-	ErrLoneDS    = errors.New("a DS record only has a use together with the NS records of a delegation")
+	ErrNoAddress  = errors.New("the name has no address (A or AAAA) in this zone")
+	ErrAliasEnd   = errors.New("the alias leads to a name that does not exist in this zone")
+	ErrAliasLoop  = errors.New("the alias is in a loop, or in a chain that is too long for one answer")
+	ErrDelegated  = errors.New("the name is delegated to other servers, so this record is never in an answer")
+	ErrUnderDNAME = errors.New("the name is below a DNAME record, so this record is occluded")
+	ErrLoneDS     = errors.New("a DS record only has a use together with the NS records of a delegation")
 )
 
 // targetField has the types whose data leads to a name that has to have addresses, and the name
@@ -165,6 +166,10 @@ func (c *checker) checkSet(i int, s *zoneSet) {
 	cut := int(n.cut)
 	if cut != none && !isAddress(s.Type) && (cut != i || s.Type != TypeNS && s.Type != TypeDS) {
 		c.warn(&s.RRset, ErrDelegated)
+		return
+	}
+	if dn := int(n.dname); dn != none && dn != i {
+		c.warn(&s.RRset, ErrUnderDNAME)
 		return
 	}
 	switch s.Type {

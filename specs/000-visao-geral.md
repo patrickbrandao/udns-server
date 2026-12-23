@@ -81,9 +81,9 @@ Dono e retenção de cada dado em [004](004-dados-e-retencao.md).
 - Recursão e cache.
 - Transferência de saída (AXFR, IXFR) e NOTIFY para servidores de outro software.
 - DNS sobre QUIC.
-- Importação de zonas existentes no MVP.
+- Importação de zonas existentes no MVP (introduzida na F10, conforme D-0055).
 - Sem versão prevista: autocadastro, cobrança e troca de resposta por monitoramento.
 
 ## Decisões relacionadas
 
-D-0002, D-0003, D-0004, D-0005, D-0006, D-0007, D-0046
+D-0002, D-0003, D-0004, D-0005, D-0006, D-0007, D-0046, D-0054, D-0055, D-0056, D-0057

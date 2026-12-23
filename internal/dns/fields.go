@@ -25,18 +25,29 @@ const (
 	kindName      // not compressed
 	kindIPv4
 	kindIPv6
-	kindTag  // of CAA: its length and its letters and digits
-	kindSalt // of NSEC3: its length and its bytes, in hexadecimal
-	kindHash // of NSEC3: its length and its bytes, in Base32
+	kindTag      // of CAA: its length and its letters and digits
+	kindSalt     // of NSEC3: its length and its bytes, in hexadecimal
+	kindHash     // of NSEC3: its length and its bytes, in Base32
+	kindString   // a single character-string (RFC 1035, section 3.3)
+	kindCertType // of CERT (RFC 4398)
+	kindEUI48    // 6-byte EUI-48 (RFC 7043)
+	kindEUI64    // 8-byte EUI-64 (RFC 7043)
+	kindNodeID   // 8-byte NodeID / Locator64 (RFC 6742)
 
 	// The ones below take the rest of the data.
 
-	kindStrings // one or more character strings
-	kindValue   // of CAA: one string of any length
-	kindHex     // one byte or more, in hexadecimal
-	kindBase64  // one byte or more, in Base64
-	kindTypes   // bit maps of types (RFC 4034, section 4.1.2)
-	kindParams  // of SVCB
+	kindStrings       // one or more character strings
+	kindValue         // of CAA: one string of any length
+	kindNonEmptyValue // of URI: one non-empty string
+	kindHex           // one byte or more, in hexadecimal
+	kindBase64        // one byte or more, in Base64
+	kindTypes         // bit maps of types (RFC 4034, section 4.1.2)
+	kindParams        // of SVCB
+	kindLOC           // of LOC (RFC 1876)
+	kindAPL           // of APL (RFC 3123)
+	kindIPSECKEY      // of IPSECKEY (RFC 4025)
+	kindHIP           // of HIP (RFC 8005)
+	kindAMTRELAY      // of AMTRELAY (RFC 8777)
 )
 
 // size checks the field at the start of data and returns its length.
@@ -45,13 +56,17 @@ func (k fieldKind) size(data []byte) (int, error) {
 	switch k {
 	case kindUint8, kindAlgorithm:
 		fixed = 1
-	case kindUint16, kindType:
+	case kindUint16, kindType, kindCertType:
 		fixed = 2
 	case kindUint32, kindTime, kindIPv4:
 		fixed = 4
+	case kindEUI48:
+		fixed = 6
+	case kindEUI64, kindNodeID:
+		fixed = 8
 	case kindIPv6:
 		fixed = 16
-	case kindTag, kindSalt, kindHash:
+	case kindTag, kindSalt, kindHash, kindString:
 		if len(data) == 0 {
 			return 0, errDataShort
 		}
@@ -66,6 +81,11 @@ func (k fieldKind) size(data []byte) (int, error) {
 		return len(data), checkStrings(data)
 	case kindValue:
 		return len(data), nil
+	case kindNonEmptyValue:
+		if len(data) == 0 {
+			return 0, errDataShort
+		}
+		return len(data), nil
 	case kindHex, kindBase64:
 		if len(data) == 0 {
 			return 0, errDataShort
@@ -75,6 +95,16 @@ func (k fieldKind) size(data []byte) (int, error) {
 		return len(data), checkBitmaps(data)
 	case kindParams:
 		return len(data), checkParams(data)
+	case kindLOC:
+		return len(data), checkLOC(data)
+	case kindAPL:
+		return len(data), checkAPL(data)
+	case kindIPSECKEY:
+		return len(data), checkIPSECKEY(data)
+	case kindHIP:
+		return len(data), checkHIP(data)
+	case kindAMTRELAY:
+		return len(data), checkAMTRELAY(data)
 	}
 	if len(data) < fixed {
 		return 0, errDataShort
@@ -93,8 +123,14 @@ func (k fieldKind) appendText(dst, data []byte) []byte {
 	switch k {
 	case kindUint8, kindAlgorithm:
 		return strconv.AppendUint(dst, uint64(data[0]), 10)
-	case kindUint16:
+	case kindUint16, kindCertType:
 		return strconv.AppendUint(dst, uint64(binary.BigEndian.Uint16(data)), 10)
+	case kindEUI48, kindEUI64:
+		return appendEUIText(dst, data)
+	case kindNodeID:
+		return appendNodeIDText(dst, data)
+	case kindString:
+		return appendQuoted(dst, data[1:])
 	case kindUint32:
 		return strconv.AppendUint(dst, uint64(binary.BigEndian.Uint32(data)), 10)
 	case kindTime:
@@ -122,7 +158,7 @@ func (k fieldKind) appendText(dst, data []byte) []byte {
 			dst = appendQuoted(dst, data[i+1:][:data[i]])
 		}
 		return dst
-	case kindValue:
+	case kindValue, kindNonEmptyValue:
 		return appendQuoted(dst, data)
 	case kindHex:
 		return hex.AppendEncode(dst, data)
@@ -130,6 +166,16 @@ func (k fieldKind) appendText(dst, data []byte) []byte {
 		return base64.StdEncoding.AppendEncode(dst, data)
 	case kindTypes:
 		return appendTypeNames(dst, data)
+	case kindLOC:
+		return appendLOCText(dst, data)
+	case kindAPL:
+		return appendAPLText(dst, data)
+	case kindIPSECKEY:
+		return appendIPSECKEYText(dst, data)
+	case kindHIP:
+		return appendHIPText(dst, data)
+	case kindAMTRELAY:
+		return appendAMTRELAYText(dst, data)
 	default:
 		return appendParamsText(dst, data)
 	}
@@ -193,9 +239,7 @@ func (p *dataParser) end() error {
 // field reads a field of kind k and appends it to dst.
 func (p *dataParser) field(dst []byte, k fieldKind) ([]byte, error) {
 	switch k {
-	case kindStrings:
-		return p.strings(dst)
-	case kindValue:
+	case kindString:
 		w, ok, err := p.next()
 		if err != nil {
 			return nil, err
@@ -203,7 +247,45 @@ func (p *dataParser) field(dst []byte, k fieldKind) ([]byte, error) {
 		if !ok {
 			return nil, errMissing
 		}
-		return appendDecoded(dst, w.text)
+		start := len(dst)
+		if dst, err = appendDecoded(append(dst, 0), w.text); err != nil {
+			return nil, err
+		}
+		n := len(dst) - start - 1
+		if n > 255 {
+			return nil, errString
+		}
+		dst[start] = uint8(n & 0xff)
+		return dst, nil
+	case kindStrings:
+		return p.strings(dst)
+	case kindValue, kindNonEmptyValue:
+		w, ok, err := p.next()
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, errMissing
+		}
+		before := len(dst)
+		dst, err = appendDecoded(dst, w.text)
+		if err != nil {
+			return nil, err
+		}
+		if k == kindNonEmptyValue && len(dst) == before {
+			return nil, errMissing
+		}
+		return dst, nil
+	case kindLOC:
+		return p.parseLOC(dst)
+	case kindAPL:
+		return p.parseAPL(dst)
+	case kindIPSECKEY:
+		return p.parseIPSECKEY(dst)
+	case kindHIP:
+		return p.parseHIP(dst)
+	case kindAMTRELAY:
+		return p.parseAMTRELAY(dst)
 	case kindHex:
 		s, err := p.words()
 		if err != nil {
@@ -234,6 +316,14 @@ func (p *dataParser) field(dst []byte, k fieldKind) ([]byte, error) {
 	switch k {
 	case kindUint16:
 		return appendUint16Text(dst, s)
+	case kindCertType:
+		return appendCertType(dst, s)
+	case kindEUI48:
+		return appendEUI(dst, s, 6)
+	case kindEUI64:
+		return appendEUI(dst, s, 8)
+	case kindNodeID:
+		return appendNodeID(dst, s)
 	case kindUint32:
 		v, err := strconv.ParseUint(s, 10, 32)
 		if err != nil {

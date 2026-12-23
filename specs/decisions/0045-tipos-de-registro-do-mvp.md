@@ -1,6 +1,6 @@
 # D-0045 — Tipos de registro editáveis no MVP
 
-Status: provisória (revisar se um domínio real precisar de outro tipo)
+Status: substituída por D-0054
 Data: 2026-12-11
 
 ## Contexto

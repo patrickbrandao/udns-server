@@ -30,6 +30,12 @@ var records = map[string][]string{
 	"MX": {"10 mail.example.net.", "20 mail.example.net."}, "PTR": {"host.example.net."}, "SRV": {"0 5 5060 sip.example.net."},
 	"SSHFP": {"4 2 " + strings.Repeat("9a", 32)}, "TLSA": {"3 1 1 " + strings.Repeat("0b", 32)},
 	"TXT": {`"v=spf1 mx -all"`, `"a \"quoted\" \\ one; \195\169" "second part"`, `"` + strings.Repeat("k", 255) + `" "` + strings.Repeat("k", 40) + `"`},
+	// F8 active RFC types and generic RFC 3597 TYPEnnn (D-0054).
+	"DNAME": {"target.example.net."}, "NAPTR": {`100 10 "u" "E2U+sip" "!^.*$!sip:info@example.net!" .`},
+	"URI": {`10 1 "https://example.net/path"`}, "HINFO": {`"RFC8482" ""`},
+	"LOC":    {"42 21 54.000 N 71 6 18.000 W -24.00m 30.00m 10000.00m 10.00m"},
+	"ZONEMD": {"2026122301 1 1 " + strings.Repeat("ef", 48)},
+	"EUI48":  {"00-00-5e-00-53-2a"}, "TYPE65280": {`\# 3 010203`},
 }
 
 func version(a *answer) string { return strings.Trim(a.header.Get("ETag"), `"`) }
@@ -47,10 +53,15 @@ func TestEveryType(t *testing.T) {
 	x := newTester(t)
 	x.addZone("example.com")
 	admin := x.signedIn("admin", true, false)
-	for n := range 1 << 16 {
-		typ := dns.Type(n)
-		if _, ok := records[typ.String()]; ok != typ.Editable() {
-			t.Errorf("%s has to be in the list of this test, or not: %v", typ, typ.Editable())
+	for typStr := range records {
+		typ, err := dns.ParseType(typStr)
+		if err != nil || !typ.Editable() {
+			t.Errorf("%s must be parseable and editable: err=%v editable=%v", typStr, err, typ.Editable())
+		}
+	}
+	for _, blocked := range []dns.Type{dns.TypeOPT, dns.TypeRRSIG, dns.TypeNSEC, dns.TypeDNSKEY, dns.TypeNSEC3, dns.TypeNSEC3PARAM, dns.TypeSPF, dns.TypeMD, 65535} {
+		if blocked.Editable() {
+			t.Errorf("%s must not be editable (D-0054)", blocked)
 		}
 	}
 	changes := []any{}
@@ -263,9 +274,9 @@ func TestInactiveSets(t *testing.T) {
 		}
 		return strings.Join(out, "")
 	}
-	const inactive = `empty TYPE731 2.147483647e+09 [\# 0] false false not_accepted [] [] far
+	const inactive = `empty TYPE731 2.147483647e+09 [\# 0] false true not_accepted [] [] far
 odd A 2.147483647e+09 [\# 3 78797a] false true not_accepted [] [] far
-other TYPE731 2.147483647e+09 [\# 1 61] false false not_accepted [] [] far
+other TYPE731 2.147483647e+09 [\# 1 61] false true not_accepted [] [] far
 www A 300 [192.0.2.1] false true superseded [CNAME] [] local operator
 www TXT 300 ["x"] false true superseded [CNAME] [] local operator
 `

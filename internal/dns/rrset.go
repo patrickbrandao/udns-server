@@ -139,7 +139,7 @@ func checkRRset(t Type, ttl uint32, count int) error {
 		return ErrTTL
 	case count == 0:
 		return ErrRRsetEmpty
-	case count > 1 && (t == TypeCNAME || t == TypeSOA):
+	case count > 1 && (t == TypeCNAME || t == TypeSOA || t == TypeDNAME):
 		return ErrRRsetSingle
 	default:
 		return nil
@@ -155,6 +155,54 @@ func (s *RRset) WithName(name Name) RRset {
 }
 
 func recordLen(name Name, data []byte) int { return name.Len() + recordFixedLen + len(data) }
+
+// Len returns the number of records in the set.
+func (s *RRset) Len() int { return len(s.data) }
+
+// AddToShuffled adds the records of the set to a section of the message in b in a
+// pseudo-random order derived from seed, without heap allocations for sets up to 32 records
+// (falling back to a cyclic rotation for larger sets). Used for A, AAAA and NS round-robin
+// load distribution (specs/005, F8).
+func (s *RRset) AddToShuffled(b *Builder, section Section, seed uint64) error {
+	n := len(s.data)
+	if n <= 1 {
+		return s.AddTo(b, section)
+	}
+	first, owner := b.pos, 0
+	if n <= 32 {
+		var order [32]int
+		for i := range n {
+			order[i] = i
+		}
+		x := seed
+		if x == 0 {
+			x = 0x9e3779b97f4a7c15
+		}
+		for i := n - 1; i > 0; i-- {
+			// xorshift64*
+			x ^= x >> 12
+			x ^= x << 25
+			x ^= x >> 27
+			j := int(((x * 0x2545f4914f6cdd1d) % uint64(i+1)) & 0x1f)
+			order[i], order[j] = order[j], order[i]
+		}
+		for _, idx := range order[:n] {
+			if err := b.addRecord(section, s.record(s.data[idx]), owner); err != nil {
+				return err
+			}
+			owner = first
+		}
+		return nil
+	}
+	start := int((seed % uint64(n)) & 0x7fffffff)
+	for i := range n {
+		if err := b.addRecord(section, s.record(s.data[(start+i)%n]), owner); err != nil {
+			return err
+		}
+		owner = first
+	}
+	return nil
+}
 
 // AddTo adds the records of the set to a section of the message in b, in order and without
 // allocating. It stops at the first one that Builder.AddRecord refuses and returns that error:

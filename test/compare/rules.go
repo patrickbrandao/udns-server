@@ -35,7 +35,7 @@ func questionRules(q *question, id uint16, m *message, letters map[string]bool) 
 	c.add(m.size > q.mode.most, "%d bytes, over %d", m.size, q.mode.most)
 	c.add((m.edns != nil) != q.mode.edns, "OPT record in only one of the query and the answer")
 	if m.edns != nil {
-		c.add(*m.edns != edns{size: 1232, do: q.mode.do}, "EDNS %+v", *m.edns)
+		c.add(m.edns.size != 1232 || m.edns.version != 0 || m.edns.do != q.mode.do || m.edns.z != 0 || !allowedEDNSOptions(m.rcode, m.edns.options), "EDNS %+v", *m.edns)
 	}
 	records := len(m.sections[answer]) + len(m.sections[authority]) + len(m.sections[additional])
 	// The exception of specs/005, which vastRow looks at.
@@ -126,9 +126,18 @@ func messageRules(raw *rawMessage, network string, m *message) []string {
 		c.add((want != 0 || m.flags&flagTC != 0) && len(records) > 0, "%s: records in an error, or with TC", section(s))
 	}
 	if m.edns != nil {
-		c.add(m.edns.size != 1232 || m.edns.version != 0 || m.edns.z != 0 || m.edns.options != "", "EDNS %+v", *m.edns)
+		c.add(m.edns.size != 1232 || m.edns.version != 0 || m.edns.z != 0 || !allowedEDNSOptions(m.rcode, m.edns.options), "EDNS %+v", *m.edns)
 	}
 	return c
+}
+
+// allowedEDNSOptions reports whether the hex-encoded EDNS options are valid for rcode:
+// empty on success, or an RFC 8914 Extended DNS Error (option 15, 2-byte info-code) on errors (D-0054).
+func allowedEDNSOptions(rcode int, options string) bool {
+	if options == "" {
+		return true
+	}
+	return rcode != 0 && rcode != 3 && len(options) == 12 && strings.HasPrefix(options, "000f0002")
 }
 
 // anyRules returns what is wrong in the answers to type ANY: each has the set whose data is the

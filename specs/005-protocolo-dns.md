@@ -23,11 +23,11 @@ possa ser testado contra outros servidores.
 | Base | 1034, 1035, 2181, 4343 (maiúsculas e minúsculas), 4592 (curingas), 9619 (uma pergunta por mensagem) |
 | Negação e cache negativo | 2308, 8020 |
 | Tipos desconhecidos | 3597 |
-| EDNS(0) | 6891 |
+| EDNS(0) e EDE | 6891, 8914 (Extended DNS Errors, F8) |
 | TCP | 7766, 9210 |
 | Tamanho de UDP | 9715 |
 | ANY | 8482 |
-| Registros | 3596 (AAAA), 2782 (SRV), 8659 (CAA), 6698 (TLSA), 4255 e 6594 (SSHFP), 9460 e 9848 (SVCB e HTTPS) |
+| Registros | todos os RRtypes padronizados por RFCs ativas (D-0054), incluindo 1035, 1183 (AFSDB, RP), 1706, 1876 (LOC), 2230 (KX), 2782 (SRV), 2915/3403 (NAPTR), 3123 (APL), 3596 (AAAA), 3597 (`TYPEnnn` editável), 4025 (IPSECKEY), 4255/6594/7479/8709 (SSHFP), 4398 (CERT), 4408/7208, 4701 (DHCID), 5205/8005 (HIP), 6672 (DNAME), 6698/7218/7671 (TLSA), 6742 (NID, L32, L64, LP), 7043 (EUI48, EUI64), 7344 (CDS, CDNSKEY), 7477 (CSYNC), 7553 (URI), 7929 (OPENPGPKEY), 8162 (SMIMEA), 8482 (HINFO), 8659 (CAA), 8777 (AMTRELAY), 8976 (ZONEMD), 9460/9848 (SVCB e HTTPS), 9432/9460, 9606 (WALLET/resinfo/etc. via texto ou RFC 3597). Recusam-se apenas tipos declarados obsoletos por RFC (D-0054). |
 | DNS reverso | 1035, 3596, 2317 |
 | DNSSEC | ver [006](006-dnssec.md) |
 | TSIG e DNS UPDATE | ver [013](013-acme-e-dns-update.md) |
@@ -49,6 +49,8 @@ De cada RFC vale só o que se aplica a um servidor autoritativo. Transferência 
 | Nome abaixo de uma delegação | referência com NS e os endereços (glue), sem `AA` |
 | DS no ponto de delegação | respondido pela zona pai; se ela está aqui e não delega o nome, ou não está aqui, pela zona filha |
 | CNAME | CNAME e, se o alvo estiver na mesma zona, os dados do alvo |
+| DNAME (F8, RFC 6672) | DNAME no ancestral e CNAME sintetizado para o subdomínio; se o alvo sintetizado exceder 255 bytes, responde `YXDOMAIN` |
+| ZONEMD (F8, RFC 8976) | digest canônico SHA-384/SHA-512 da zona no apex quando habilitado |
 | Zona não hospedada | REFUSED |
 | Servidor sem a primeira cópia completa | SERVFAIL |
 | Zona que pode ter DS publicado e ainda não está assinada neste servidor | SERVFAIL, para o resolvedor tentar outro servidor |
@@ -59,6 +61,9 @@ De cada RFC vale só o que se aplica a um servidor autoritativo. Transferência 
 | Classe diferente de IN | REFUSED |
 | ANY | um único conjunto de registros do nome |
 
+- Em respostas com vários registros `A`, `AAAA` ou `NS`, a ordem dos registros do conjunto é embaralhada aleatoriamente a cada resposta (F8).
+- Em respostas assinadas com TSIG que excedem o tamanho máximo UDP, envia-se `TC=1` sem registros de resposta mantendo apenas o registro `TSIG` (RFC 8945 §5.3, F8).
+- Em respostas de erro (`FORMERR`, `REFUSED`, `SERVFAIL`, `NOTIMP`, `BADVERS`), quando a consulta trouxer EDNS(0), o servidor inclui opção EDE (RFC 8914, código 15) com o código apropriado (`NotSupported`, `InvalidQueryType`, `Other`, etc.) quando aplicável (F8).
 - `RA` fica sempre desligado, e `RD` é copiado da consulta.
 - As letras do nome na resposta repetem as da consulta.
 - Versão do software não é revelada por consulta DNS.
@@ -130,9 +135,9 @@ Zonas em memória, mantidas por [007](007-armazenamento.md). Contagens e registr
 
 ## Fora de escopo
 
-- DNS Cookies, NSID, Client Subnet, DNAME e tipos fora de D-0045.
+- DNS Cookies, NSID, Client Subnet e tipos declarados obsoletos por RFC (D-0054).
 - AXFR, IXFR e NOTIFY.
 
 ## Decisões relacionadas
 
-D-0003, D-0004, D-0005, D-0024, D-0032, D-0043, D-0045
+D-0003, D-0004, D-0005, D-0024, D-0032, D-0043, D-0054, D-0056

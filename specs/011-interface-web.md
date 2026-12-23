@@ -57,7 +57,7 @@ Guarda no navegador só preferências de exibição. Nenhum token ou dado de zon
 
 ## Fora de escopo
 
-- Outros idiomas, importação de zonas e gráficos históricos.
+- Outros idiomas e gráficos históricos. (Importação/exportação universal de zonas entra na F10, conforme D-0055.)
 
 ## Decisões relacionadas
 

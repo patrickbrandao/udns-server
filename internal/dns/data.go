@@ -132,17 +132,71 @@ var dataFormats = map[Type][]field{
 	TypeNSEC3PARAM: { // RFC 5155, section 4
 		{"hash algorithm", kindUint8}, {"flags", kindUint8}, {"iterations", kindUint16}, {"salt", kindSalt},
 	},
+	// Additional active RFC types (D-0054).
+	TypeHINFO: {{"cpu", kindString}, {"os", kindString}},           // RFC 1035 / 8482
+	TypeMINFO: {{"rmailbx", kindName}, {"emailbx", kindName}},      // RFC 1035
+	TypeRP:    {{"mbox-dname", kindName}, {"txt-dname", kindName}}, // RFC 1183
+	TypeAFSDB: {{"subtype", kindUint16}, {"hostname", kindName}},   // RFC 1183
+	TypeLOC:   {{"location", kindLOC}},                             // RFC 1876
+	TypeNAPTR: { // RFC 2915 / 3403
+		{"order", kindUint16}, {"preference", kindUint16}, {"flags", kindString},
+		{"services", kindString}, {"regexp", kindString}, {"replacement", kindName},
+	},
+	TypeKX: {{"preference", kindUint16}, {"exchanger", kindName}}, // RFC 2230
+	TypeCERT: { // RFC 4398
+		{"type", kindCertType}, {"key tag", kindUint16}, {"algorithm", kindAlgorithm}, {"certificate", kindBase64},
+	},
+	TypeDNAME:    {{"target", kindName}},       // RFC 6672
+	TypeAPL:      {{"items", kindAPL}},         // RFC 3123
+	TypeIPSECKEY: {{"ipseckey", kindIPSECKEY}}, // RFC 4025
+	TypeDHCID:    {{"digest", kindBase64}},     // RFC 4701
+	TypeSMIMEA: { // RFC 8162
+		{"certificate usage", kindUint8}, {"selector", kindUint8}, {"matching type", kindUint8},
+		{"certificate association data", kindHex},
+	},
+	TypeHIP: {{"hip", kindHIP}}, // RFC 8005
+	TypeCDS: { // RFC 7344
+		{"key tag", kindUint16}, {"algorithm", kindAlgorithm}, {"digest type", kindUint8}, {"digest", kindHex},
+	},
+	TypeCDNSKEY: { // RFC 7344
+		{"flags", kindUint16}, {"protocol", kindUint8}, {"algorithm", kindAlgorithm}, {"public key", kindBase64},
+	},
+	TypeOPENPGPKEY: {{"public key", kindBase64}},                                              // RFC 7929
+	TypeCSYNC:      {{"soa serial", kindUint32}, {"flags", kindUint16}, {"types", kindTypes}}, // RFC 7477
+	TypeZONEMD: { // RFC 8976
+		{"serial", kindUint32}, {"scheme", kindUint8}, {"hash algorithm", kindUint8}, {"digest", kindHex},
+	},
+	TypeNID:      {{"preference", kindUint16}, {"nodeid", kindNodeID}},                              // RFC 6742
+	TypeL32:      {{"preference", kindUint16}, {"locator32", kindIPv4}},                             // RFC 6742
+	TypeL64:      {{"preference", kindUint16}, {"locator64", kindNodeID}},                           // RFC 6742
+	TypeLP:       {{"preference", kindUint16}, {"fqdn", kindName}},                                  // RFC 6742
+	TypeEUI48:    {{"address", kindEUI48}},                                                          // RFC 7043
+	TypeEUI64:    {{"address", kindEUI64}},                                                          // RFC 7043
+	TypeURI:      {{"priority", kindUint16}, {"weight", kindUint16}, {"target", kindNonEmptyValue}}, // RFC 7553
+	TypeAVC:      {{"text", kindStrings}},                                                           // IANA AVC
+	TypeAMTRELAY: {{"relay", kindAMTRELAY}},                                                         // RFC 8777
+	TypeRESINFO:  {{"text", kindStrings}},                                                           // RFC 9606
+	TypeWALLET:   {{"text", kindStrings}},                                                           // IANA WALLET
+	TypeTA: { // DNSSEC Trust Authorities
+		{"key tag", kindUint16}, {"algorithm", kindAlgorithm}, {"digest type", kindUint8}, {"digest", kindHex},
+	},
+	TypeDLV: { // RFC 4431
+		{"key tag", kindUint16}, {"algorithm", kindAlgorithm}, {"digest type", kindUint8}, {"digest", kindHex},
+	},
 }
 
-// Editable reports whether users can create records of type t (D-0045). The DNSSEC records
-// other than DS are made by the server.
+// Editable reports whether users can create records of type t (D-0054). All active RFC types
+// and generic RFC 3597 TYPEnnn are editable; meta types, reserved types, RFC-obsoleted types,
+// and server-generated DNSSEC records are refused.
 func (t Type) Editable() bool {
-	switch t {
-	case TypeSOA, TypeNS, TypeA, TypeAAAA, TypeCNAME, TypeMX, TypeTXT, TypePTR, TypeSRV, TypeCAA, TypeDS,
-		TypeTLSA, TypeSSHFP, TypeSVCB, TypeHTTPS:
-		return true
-	default:
+	if isMeta(t) || t == 65535 || t.Obsolete() {
 		return false
+	}
+	switch t {
+	case TypeRRSIG, TypeNSEC, TypeDNSKEY, TypeNSEC3, TypeNSEC3PARAM:
+		return false
+	default:
+		return true
 	}
 }
 
@@ -302,16 +356,21 @@ func checkFields(t Type, parts *dataParts) (field int, err error) {
 		if parts[0][0]&0x7f != 0 {
 			return 0, errCAAFlags
 		}
-	case TypeDNSKEY:
+	case TypeDNSKEY, TypeCDNSKEY:
 		if parts[1][0] != 3 {
 			return 1, errProtocol
 		}
-	case TypeDS: // SHA-1, SHA-256 (RFC 4509) and SHA-384 (RFC 6605)
+	case TypeDS, TypeCDS, TypeTA, TypeDLV: // SHA-1, SHA-256 (RFC 4509) and SHA-384 (RFC 6605)
 		return 3, checkHash(parts[2][0], len(parts[3]), 0, 20, 32, 0, 48)
 	case TypeSSHFP: // SHA-1 and SHA-256 (RFC 6594)
 		return 2, checkHash(parts[1][0], len(parts[2]), 0, 20, 32)
-	case TypeTLSA: // the whole content, SHA-256 and SHA-512
+	case TypeTLSA, TypeSMIMEA: // the whole content, SHA-256 and SHA-512
 		return 3, checkHash(parts[2][0], len(parts[3]), 0, 32, 64)
+	case TypeZONEMD: // RFC 8976: scheme 1 (Simple), SHA-384 (48) or SHA-512 (64)
+		if parts[1][0] != 1 {
+			return 1, errZONEMD
+		}
+		return 3, checkHash(parts[2][0], len(parts[3]), 0, 48, 64)
 	case TypeNSEC3: // SHA-1; the first byte of the hash is its length
 		return 4, checkHash(parts[0][0], len(parts[4])-1, 0, 20)
 	case TypeNSEC: // the NSEC itself is there

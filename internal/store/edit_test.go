@@ -176,7 +176,7 @@ func TestInvalidEdit(t *testing.T) {
 		"SRV to CNAME":  {[]EditItem{rr(testZone, "_x._tcp", dns.TypeSRV, "1 1 80 new"), rr(testZone, "new", dns.TypeCNAME, "www")}, "0 value: _x._tcp.example.com. SRV target new" + leads + "; 1 name: _x._tcp.example.com. SRV target new" + leads},
 		"CNAME with MX": {[]EditItem{rr(testZone, "mail", dns.TypeA), rr(testZone, "Mail", dns.TypeCNAME, "www")}[1:], "0 type: mail" + alone},
 		"CNAME of NS":   {[]EditItem{rr(testZone, "ns1", dns.TypeCNAME, "www")}, "0 name: example.com. NS name server ns1" + leads},
-		"type":          {[]EditItem{rr(testZone, "x", dns.TypeDNAME, `\# 1 00`)}, "0 type: " + ErrNotEditable.Error()},
+		"type":          {[]EditItem{rr(testZone, "x", dns.TypeSPF, `\# 1 00`)}, "0 type: " + ErrNotEditable.Error()},
 		"signature": {[]EditItem{with(rr(testZone, "x", dns.TypeA, "192.0.2.1"), func(i *EditItem) { i.Key.Type = dns.TypeRRSIG })},
 			"0 type: " + ErrNotEditable.Error()},
 		"question type": {[]EditItem{{Key: RRsetKey(name(testZone), name(testZone), 0)}}, "0 type: " + dns.ErrRRsetType.Error()},

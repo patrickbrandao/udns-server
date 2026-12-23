@@ -54,7 +54,7 @@ Perguntas em aberto ficam nas specs até haver uma decisão.
 | [D-0042](0042-alteracao-de-specs.md) | Agentes ajustam detalhes; o usuário decide o resto | aceita | só o usuário altera; toda mudança por proposta |
 | [D-0043](0043-decisoes-iniciais-menores.md) | Decisões iniciais menores | aceita | ver o arquivo |
 | [D-0044](0044-base-geoip.md) | Base GeoIP fornecida pelo operador | aceita | download automático; embutida no binário |
-| [D-0045](0045-tipos-de-registro-do-mvp.md) | Tipos de registro editáveis no MVP | provisória (revisar se um domínio real precisar de outro tipo) | nenhuma alternativa avaliada |
+| [D-0045](0045-tipos-de-registro-do-mvp.md) | Tipos de registro editáveis no MVP | substituída por D-0054 | nenhuma alternativa avaliada |
 | [D-0046](0046-prazo-e-equipe.md) | Sem prazo fixo e um mantenedor | provisória (revisar se surgir data ou equipe) | nenhuma alternativa avaliada |
 | [D-0047](0047-aprovacao-das-specs-e-sessao-autonoma.md) | Specs aprovadas em bloco e sessão autônoma | aceita | aprovar fase a fase; parar para perguntar durante a sessão |
 | [D-0048](0048-coordenacao-modelos-e-revisao.md) | Coordenação, implementação com Opus, GPT-6.2 Astra ou Gemini 4 Neon e revisão com Fable, GPT-6.3 Astra ou Gemini 4 Carbon | aceita | sessão principal escrever código; implementador revisar a própria entrega |
@@ -63,3 +63,7 @@ Perguntas em aberto ficam nas specs até haver uma decisão.
 | [D-0051](0051-teste-com-dominio-real.md) | Teste com domínio real a cada versão, a partir da 0.1.0 | aceita | outros servidores ou domínios; agente publicar o DS |
 | [D-0052](0052-ciclo-de-auditoria.md) | Ciclo de auditoria depois da F7 | aceita | encerrar ao fim da F7; uma única auditoria limpa |
 | [D-0053](0053-decisoes-menores-da-sessao-autonoma.md) | Decisões menores da sessão autônoma | provisória (revisar quando o usuário ler a lista, ao fim da sessão autônoma) | nenhuma alternativa avaliada |
+| [D-0054](0054-todos-tipos-rfc-dname-zonemd-ede.md) | Todos os tipos de registro de RFCs ativas, DNAME, ZONEMD e EDE | aceita | aceitar tipos obsoletos; RRtypes sem semântica ativa de DNAME/ZONEMD |
+| [D-0055](0055-importacao-universal-de-zonas.md) | Importação e exportação universal de zonas | aceita | cliente AXFR; reabrir núcleo para recursor/health-check/ECS/KSK+ZSK; só BIND |
+| [D-0056](0056-rede-firewall-e-exportacao-logs.md) | PROXY Protocol, Unix Domain Sockets, Firewall DNS e exportação de query logs | aceita | PROXY Protocol no DoT; firewall sincronizado no banco/API |
+| [D-0057](0057-produtividade-automacao-e-roteamento.md) | Produtividade de zonas, DNS UPDATE granular, Weighted RR, Auto-PTR e Templates | aceita | DNSSEC on-the-fly para Auto-PTR |

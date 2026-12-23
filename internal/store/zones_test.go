@@ -75,7 +75,7 @@ func answer(zones *dns.Zones, owner string, typ dns.Type) string {
 		return "no zone"
 	}
 	r := zone.Lookup(n, typ)
-	kind := [...]string{"NotInZone", "", "alias", "referral", "NoData", "NoName", "NoSOA"}[r.Kind]
+	kind := [...]string{"NotInZone", "", "alias", "redirect", "referral", "NoData", "NoName", "NoSOA"}[r.Kind]
 	if r.Kind != dns.Found {
 		return kind
 	}

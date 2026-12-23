@@ -93,4 +93,12 @@ Chaves por zona, com algoritmo, estado e datas. A chave substituída é apagada 
 
 ## Decisões relacionadas
 
-D-0013, D-0014, D-0015, D-0016, D-0035
+D-0013, D-0014, D-0015, D-0016, D-0035, D-0054, D-0057
+
+### Interação com recursos pós-F7 (F8–F11)
+
+- **DNAME (F8):** o registro `DNAME` é assinado normalmente com `RRSIG`; o `CNAME` sintetizado na consulta não recebe `RRSIG` próprio (RFC 6672 §5.3).
+- **ZONEMD (F8):** quando habilitado em zona assinada, o `ZONEMD` do apex é calculado sobre a zona já assinada (excluindo o próprio `ZONEMD` e seu `RRSIG`, conforme RFC 8976 §3.1) e assinado em seguida.
+- **Registros desabilitados (F10):** registros ou conjuntos marcados como `disabled` são omitidos da zona antes da assinatura e da cadeia NSEC/NSEC3.
+- **Weighted Round Robin (F11):** cada candidato/pool de resposta ponderada é pré-assinado na carga/edição da zona, mantendo a regra de zero assinatura na consulta.
+- **Auto-PTR dinâmico (F11):** permitido apenas em zonas reversas sem DNSSEC ativo (D-0057).

@@ -90,9 +90,10 @@ func TestCanonicalData(t *testing.T) {
 		{TypeHTTPS, "0 Svc.X.", "0 Svc.X."},
 		{TypeTXT, `"ABC"`, `"ABC"`},
 		{TypeCAA, `0 Issue "CA"`, `0 Issue "CA"`},
-		{TypeDNAME, `\# 4 02414200`, `\# 4 02616200`},
-		{TypeRP, `\# 6 014100 014200`, `\# 6 016100016200`},
-		{TypeNAPTR, `\# 13 41414141 0141 0141 0141 014100`, `\# 13 41414141014101410141016100`},
+		{TypeDNAME, `\# 4 02414200`, `ab.`},
+		{TypeRP, `\# 6 014100 014200`, `a. b.`},
+		{TypeNAPTR, `\# 13 41414141 0141 0141 0141 014100`, `16705 16705 "A" "A" "A" a.`},
+		{TypeKX, `10 KX.Example.`, `10 kx.example.`},
 		{731, `\# 4 02414200`, `\# 4 02414200`},
 	}
 	for _, tt := range tests {

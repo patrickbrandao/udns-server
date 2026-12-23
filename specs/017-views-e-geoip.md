@@ -47,4 +47,10 @@ Views são sincronizadas como os demais itens. A base GeoIP é local e não é d
 
 ## Decisões relacionadas
 
-D-0003, D-0013, D-0043, D-0044
+D-0003, D-0013, D-0043, D-0044, D-0057
+
+### Extensão F11 — Weighted Round Robin
+
+Sobre o modelo de views e zonas pré-compiladas em memória, a F11 (D-0057) permite configurar pesos (`weight > 0`) em
+conjuntos `A`, `AAAA` e `CNAME`. O sorteio ocorre diretamente no intervalo `[0, totalWeight)` com gerador criptográfico,
+sem parsing no caminho quente e com pré-assinatura por candidato/pool quando DNSSEC estiver ativo.

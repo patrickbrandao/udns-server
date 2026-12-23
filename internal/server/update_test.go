@@ -885,11 +885,11 @@ func TestDNSUpdateSpecs013Table(t *testing.T) {
 			{"delete NSEC3", dns.Record{Name: name(t, "www.example"), Type: dns.TypeNSEC3, Class: dns.ClassANY}},
 			{"delete DNSKEY", dns.Record{Name: name(t, "example"), Type: dns.TypeDNSKEY, Class: dns.ClassANY}},
 			{"delete NSEC3PARAM", dns.Record{Name: name(t, "example"), Type: dns.TypeNSEC3PARAM, Class: dns.ClassANY}},
-			{"add CDS", dns.Record{Name: name(t, "example"), Type: dns.TypeCDS, Class: dns.ClassIN, TTL: 60, Data: []byte{1, 2, 3, 4}}},
+			{"add CDS", dns.Record{Name: name(t, "example"), Type: dns.TypeCDS, Class: dns.ClassIN, TTL: 60, Data: mustParseData(t, dns.TypeCDS, "60485 13 2 "+strings.Repeat("cd", 32), "example")}},
 			{"delete CDS", dns.Record{Name: name(t, "example"), Type: dns.TypeCDS, Class: dns.ClassANY}},
-			{"add CDNSKEY", dns.Record{Name: name(t, "example"), Type: dns.TypeCDNSKEY, Class: dns.ClassIN, TTL: 60, Data: []byte{1, 2, 3, 4}}},
+			{"add CDNSKEY", dns.Record{Name: name(t, "example"), Type: dns.TypeCDNSKEY, Class: dns.ClassIN, TTL: 60, Data: mustParseData(t, dns.TypeCDNSKEY, "257 3 13 AQID", "example")}},
 			{"delete CDNSKEY", dns.Record{Name: name(t, "example"), Type: dns.TypeCDNSKEY, Class: dns.ClassANY}},
-			{"add non-editable TYPE999", dns.Record{Name: name(t, "www.example"), Type: 999, Class: dns.ClassIN, TTL: 60, Data: []byte{1}}},
+			{"add obsolete SPF", dns.Record{Name: name(t, "www.example"), Type: dns.TypeSPF, Class: dns.ClassIN, TTL: 60, Data: []byte{1, 'x'}}},
 		}
 		for _, tc := range cases {
 			rep, mac := env.sendUpdate(edKey, TCP, "example", nil, []dns.Record{tc.op})
@@ -981,7 +981,8 @@ func TestDNSUpdateSpecs013Table(t *testing.T) {
 		}
 		edKey.verifyAnswer(t, rep.Message, mac, 0)
 		gotA := show(t, respond(t, env.resp, ask("www.example", dns.TypeA).pack(t), UDP).Message)
-		if gotA != "NOERROR AA | www.example. A 192.0.2.2; www.example. A 192.0.2.3;" {
+		if gotA != "NOERROR AA | www.example. A 192.0.2.2; www.example. A 192.0.2.3;" &&
+			gotA != "NOERROR AA | www.example. A 192.0.2.3; www.example. A 192.0.2.2;" {
 			t.Fatalf("www A after update: %s", gotA)
 		}
 

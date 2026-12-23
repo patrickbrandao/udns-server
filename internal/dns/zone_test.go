@@ -74,7 +74,7 @@ subdel NS ns.example.net.
 
 // show writes a result in one line: the kind, the set and where the name is in the zone.
 func show(r *Result) string {
-	s := [...]string{"NotInZone", "Found", "Alias", "Referral", "NoData", "NoName", "NoSOA"}[r.Kind]
+	s := [...]string{"NotInZone", "Found", "Alias", "Redirect", "Referral", "NoData", "NoName", "NoSOA"}[r.Kind]
 	if r.Set.Type != 0 {
 		s += " " + r.Set.Name.String() + " " + r.Set.Type.String()
 	}
