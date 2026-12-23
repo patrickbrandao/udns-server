@@ -11,6 +11,10 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 
 ## Feito
 
+- 2026-12-23: **Encerrados `P-05` (Docker Hub) e `P-09` (teste com domínio real `D-0051`) sobre `v0.3.12` (`2657a20`):**
+  - **`P-05` concluído:** publicadas as imagens multi-arch (`linux/amd64` + `linux/arm64`) **`tmsoftbrasil/udns-server:0.3.12`** e **`tmsoftbrasil/udns-server:latest`** no Docker Hub (digest `sha256:3a0dec4996d19ed6708e3196ab9cf5bb48265936930333c62241e49ab81254d5`), além da release pública `v0.3.12` no GitHub (`https://github.com/patrickbrandao/udns-server/releases/tag/v0.3.12`).
+  - **`P-09` concluído (`D-0051`):** rolling upgrade real `v0.3.11 → v0.3.12` validado sem parada (`vps604` baixando binário público do GitHub com `sha256sum OK`, `vps603` puxando `tmsoftbrasil/udns-server:0.3.12` direto do Docker Hub público sem login); janela `wait_zone_ttl` cumprida, registro `DS` (`43735 13 2 21DC0DC1...`) publicado na zona pai `udns.com.br` pelo usuário, `confirm-ds` executado e sincronizado (`state: active`) entre os dois nós, com resolução pública `NOERROR` + `RRSIG` em `1.1.1.1` e `8.8.8.8`.
+  - **`tasks/PENDENCIAS.md` final:** resta apenas **`P-02`** (assinatura de binários e imagem, adiada pelo usuário para antes da `v1.0.0`).
 - 2026-12-22: **Revisão interativa de `tasks/PENDENCIAS.md` com o usuário e preparação da release `v0.3.12`:**
   - **`P-01` (`D-0049`):** repositório `patrickbrandao/udns-server` tornado **público** no GitHub (`PUBLIC`) por decisão e autorização do usuário; encerrado.
   - **`P-02` (`D-0034`/`D-0050`):** assinatura de binários e imagem adiada para antes da `v1.0.0` (mantido em `PENDENCIAS.md`).
