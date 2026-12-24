@@ -249,6 +249,20 @@ func (s *failingStore) SetZoneQueryLog(ctx context.Context, c store.ZoneQueryLog
 	return result, err
 }
 
+func (s *failingStore) SetZoneECS(ctx context.Context, c store.ZoneECSChange) (store.Result, error) {
+	s.commits.Add(1)
+	s.wait()
+	if _, err := s.fails(); err != nil {
+		return store.Result{}, err
+	}
+	result, err := s.Store.SetZoneECS(ctx, c)
+	if f := s.afterCommit; f != nil {
+		s.afterCommit = nil
+		f()
+	}
+	return result, err
+}
+
 func (s *failingStore) ListAudit(ctx context.Context, filter store.AuditFilter) (store.AuditPage, error) {
 	if err, _ := s.fails(); err != nil {
 		return store.AuditPage{}, err

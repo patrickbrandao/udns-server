@@ -17,16 +17,18 @@ type Builder struct {
 	// Header can be changed at any time before Finish. Truncated is also set by AddRecord.
 	Header Header
 
-	buf      []byte // of the caller; its length is the limit
-	pos      int    // where the next item goes
-	edns     EDNS
-	ednsLen  int // space kept for the OPT record; zero without EDNS
-	reserved int
-	question bool
-	body     int // where the records begin
-	section  Section
-	counts   [numSections]uint16
-	names    nameTable
+	buf           []byte // of the caller; its length is the limit
+	pos           int    // where the next item goes
+	edns          EDNS
+	ednsInline    [MaxECSOptionLen + 16]byte
+	ednsInlineLen uint8
+	ednsLen       int // space kept for the OPT record; zero without EDNS
+	reserved      int
+	question      bool
+	body          int // where the records begin
+	section       Section
+	counts        [numSections]uint16
+	names         nameTable
 }
 
 // Reset starts a message with header h in buf. The length of buf is the limit of the message,
@@ -61,7 +63,32 @@ func (b *Builder) SetEDNS(e EDNS) error {
 	if size > b.free()+b.ednsLen {
 		return ErrNoSpace
 	}
-	b.edns, b.ednsLen = e, size
+	b.edns, b.ednsInlineLen, b.ednsLen = e, 0, size
+	return nil
+}
+
+// SetEDNSInline adds an OPT record whose options are copied from opt1 and opt2 into the Builder's
+// inline buffer so the caller's option slices do not escape to the heap.
+func (b *Builder) SetEDNSInline(udpSize uint16, do bool, opt1, opt2 []byte) error {
+	if b.started() {
+		return ErrOrder
+	}
+	n := len(opt1) + len(opt2)
+	if n > len(b.ednsInline) {
+		return ErrOptions
+	}
+	k := copy(b.ednsInline[:], opt1)
+	k += copy(b.ednsInline[k:], opt2)
+	if !Options(b.ednsInline[:k]).valid() {
+		return ErrOptions
+	}
+	size := optFixedLen + k
+	if size > b.free()+b.ednsLen {
+		return ErrNoSpace
+	}
+	b.edns = EDNS{UDPSize: udpSize, DO: do}
+	b.ednsInlineLen = uint8(k & 0xff)
+	b.ednsLen = size
 	return nil
 }
 
@@ -245,9 +272,15 @@ func (b *Builder) Finish() ([]byte, error) {
 		b.put16(uint16(TypeOPT))
 		b.put16(b.edns.UDPSize)
 		b.put32(ttl)
-		b.put16(uint16(len(b.edns.Options) & 0xffff))
-		b.pos += copy(b.buf[b.pos:], b.edns.Options)
+		if b.ednsInlineLen > 0 {
+			b.put16(uint16(b.ednsInlineLen))
+			b.pos += copy(b.buf[b.pos:], b.ednsInline[:b.ednsInlineLen])
+		} else {
+			b.put16(uint16(len(b.edns.Options) & 0xffff))
+			b.pos += copy(b.buf[b.pos:], b.edns.Options)
+		}
 		b.ednsLen = 0
+		b.ednsInlineLen = 0
 	}
 	b.Header.put(b.buf)
 	var questions uint16

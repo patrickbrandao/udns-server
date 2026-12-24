@@ -210,6 +210,7 @@ export const isZone = objectOf<Zone>({
   updated_at: isInstant,
   dnssec: isDnssecState,
   query_log: isSwitch,
+  ecs_enabled: isFlag,
   stale_challenges: listOf(isFree),
   content_version: isText,
   version: isText,
@@ -240,6 +241,7 @@ export const isView = objectOf<View>({
   priority: isNumber,
   networks: listOf(isText),
   countries: listOf(isText),
+  private: isFlag,
   sets: isNumber,
   inactive: isNumber,
   version: isText,
@@ -404,6 +406,7 @@ export const isQueryLog = pageOf(
     size: isNumber,
     duration_us: isNumber,
     view: orNull(isText),
+    ecs: orNull(isText),
   }),
 );
 

@@ -25,6 +25,7 @@ type zoneView struct {
 	UpdatedAt       time.Time `json:"updated_at"`
 	DNSSEC          string    `json:"dnssec"`
 	QueryLog        toggle    `json:"query_log"`
+	ECSEnabled      bool      `json:"ecs_enabled"`
 	StaleChallenges []string  `json:"stale_challenges"`
 	ContentVersion  string    `json:"content_version"`
 	Version         string    `json:"version"`
@@ -47,6 +48,7 @@ func viewZone(z store.ZoneInfo, role auth.Role, stale []string) zoneView {
 		Name: nameText(z.Zone), Role: string(role), Sets: z.Sets, Inactive: z.Inactive, Serial: z.Newest.Serial(),
 		UpdatedAt: instantOf(z.Newest), DNSSEC: string(z.DNSSEC),
 		QueryLog:        toggle{Enabled: z.QueryLogEnabled, Until: z.QueryLogUntil},
+		ECSEnabled:      z.ECSEnabled,
 		StaleChallenges: append([]string{}, stale...),
 		ContentVersion:  z.Newest.String(), Version: z.Version.String(),
 	}
@@ -305,4 +307,53 @@ func (a *API) zoneConflict(r *request) error {
 		return err
 	}
 	return conflict("zone", view)
+}
+
+func (a *API) setZoneECS(r *request) (reply, error) {
+	f, err := readForm(r.body)
+	if err != nil {
+		return reply{}, err
+	}
+	enabled := f.boolean("enabled")
+	if err := f.done(); err != nil {
+		return reply{}, err
+	}
+	allowed := func(ctx context.Context) error {
+		return r.caller.Check(ctx, auth.Request{Action: auth.ManageZone, Zone: r.zone})
+	}
+	if err := allowed(r); err != nil {
+		return reply{}, err
+	}
+	by := r.caller.Edit()
+	result, err := a.Store.SetZoneECS(r, store.ZoneECSChange{
+		Author:  by.Author,
+		Source:  by.Source,
+		Zone:    store.ZoneKey(r.zone),
+		Base:    r.base,
+		Enabled: enabled,
+		Allowed: allowed,
+	})
+	if err != nil {
+		if _, ok := errors.AsType[*store.ConflictError](err); ok {
+			return reply{}, a.zoneConflict(r)
+		}
+		return reply{}, err
+	}
+	zoneName := nameText(r.zone)
+	a.security(r, ulog.LevelInfo, "zone ECS setting changed", ulog.String("zone", zoneName), ulog.Bool("enabled", enabled))
+	a.audit(r, "zone.ecs", zoneName, fmt.Sprintf("enabled=%t", enabled))
+
+	z, ok := a.Store.ZoneInfo(store.ZoneKey(r.zone))
+	if !ok {
+		z = store.ZoneInfo{
+			Zone:       r.zone,
+			Version:    result.Version,
+			Newest:     result.Version,
+			DNSSEC:     store.DNSSECUnsigned,
+			ECSEnabled: enabled,
+		}
+		return reply{body: viewZone(z, r.role, nil), version: z.Version}, nil
+	}
+	view, err := a.zoneOf(r, z, r.role)
+	return reply{body: view, version: z.Version}, err
 }

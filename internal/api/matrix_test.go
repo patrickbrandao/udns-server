@@ -154,6 +154,13 @@ var samples = map[string]func(x *tester, who actor, n int) call{
 			body:    map[string]any{"enabled": n%2 == 0, "hours": nil},
 		}
 	},
+	"setZoneEcs": func(x *tester, _ actor, n int) call {
+		return call{
+			path:    "/zones/example.com/ecs",
+			ifMatch: x.zone("example.com").Version.String(),
+			body:    map[string]any{"enabled": n%2 == 0},
+		}
+	},
 	"listTsigKeys": func(*tester, actor, int) call { return call{path: "/zones/example.com/tsig-keys"} },
 	"createTsigKey": func(_ *tester, _ actor, n int) call {
 		return call{path: "/zones/example.com/tsig-keys", body: map[string]any{
@@ -439,6 +446,7 @@ func TestRefusals(t *testing.T) {
 	admin := actor{contract.Actor{Credential: contract.SessionCredential, Role: contract.Administrator}, "admin", x.signedIn("admin", true, false), ""}
 	_, token := x.addToken(admin.session, auth.NewToken{Name: "t", Scope: auth.Scope{Role: auth.Administrator, AllZones: true}})
 	editor := x.signedIn("editor", false, false)
+	permitted := map[string]bool{}
 	n := 100
 	for i := range x.routes {
 		route := &x.routes[i]
@@ -483,7 +491,11 @@ func TestRefusals(t *testing.T) {
 		}
 		if route.role == auth.Administrator {
 			if route.ofZone() {
-				x.permit("editor", strings.Split(good.path, "/")[2], auth.Editor)
+				z := strings.Split(good.path, "/")[2]
+				if !permitted[z] {
+					x.permit("editor", z, auth.Editor)
+					permitted[z] = true
+				}
 			}
 			// The role comes before what is wrong in the rest of the request.
 			refused(403, "forbidden", func(c *call) { c.session = editor; c.path += "?nothing=1" })

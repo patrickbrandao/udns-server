@@ -180,6 +180,7 @@ type queryEntryView struct {
 	Size       int       `json:"size"`
 	DurationUS int64     `json:"duration_us"`
 	View       *string   `json:"view"`
+	ECS        *string   `json:"ecs"`
 }
 
 type queryPageView struct {
@@ -574,19 +575,22 @@ func (a *API) exportQueries(r *request) (reply, error) {
 	var buf bytes.Buffer
 	if format == "csv" {
 		w := csv.NewWriter(&buf)
-		_ = w.Write([]string{"time", "server", "client", "port", "transport", "zone", "name", "type", "rcode", "size", "duration_us", "view"})
+		_ = w.Write([]string{"time", "server", "client", "port", "transport", "zone", "name", "type", "rcode", "size", "duration_us", "view", "ecs"})
 		for _, v := range matched {
-			z, vw := "", ""
+			z, vw, ecs := "", "", ""
 			if v.Zone != nil {
 				z = *v.Zone
 			}
 			if v.View != nil {
 				vw = *v.View
 			}
+			if v.ECS != nil {
+				ecs = *v.ECS
+			}
 			_ = w.Write([]string{
 				v.Time.Format(time.RFC3339Nano), v.Server, v.Client,
 				strconv.Itoa(v.Port), v.Transport, z, v.Name, v.Type, v.Rcode,
-				strconv.Itoa(v.Size), strconv.FormatInt(v.DurationUS, 10), vw,
+				strconv.Itoa(v.Size), strconv.FormatInt(v.DurationUS, 10), vw, ecs,
 			})
 		}
 		w.Flush()
@@ -627,6 +631,11 @@ func viewQueryEntry(e ulog.QueryEntry) queryEntryView {
 		v := *e.View
 		view = &v
 	}
+	var ecs *string
+	if e.ECS != nil && *e.ECS != "" {
+		c := *e.ECS
+		ecs = &c
+	}
 	return queryEntryView{
 		Time:       e.Time.UTC(),
 		Server:     e.Server,
@@ -640,6 +649,7 @@ func viewQueryEntry(e ulog.QueryEntry) queryEntryView {
 		Size:       min(max(e.Size, 0), 65535),
 		DurationUS: max(e.DurationUS, 0),
 		View:       view,
+		ECS:        ecs,
 	}
 }
 

@@ -60,11 +60,13 @@ func ValidViewName(s string) bool {
 }
 
 // ViewData is the synchronized JSON payload stored in Value.Data of a named
-// view item Key{Kind: KindZone, Zone: z, View: v} where v != "" (specs/017, D-0053).
+// view item Key{Kind: KindZone, Zone: z, View: v} where v != "" (specs/017, D-0053, D-0060).
 type ViewData struct {
 	Priority  int      `json:"priority"`
 	Networks  []string `json:"networks,omitempty"`
 	Countries []string `json:"countries,omitempty"`
+	// Private marks a split-horizon/internal view that NEVER evaluates EDNS Client Subnet (D-0060).
+	Private bool `json:"private,omitempty"`
 }
 
 // ParseViewData decodes, validates, and canonically normalizes a ViewData JSON object.
@@ -161,6 +163,7 @@ func normalizeViewData(raw ViewData) (ViewData, []netip.Prefix, map[string]struc
 		Priority:  raw.Priority,
 		Networks:  normNets,
 		Countries: normCountries,
+		Private:   raw.Private,
 	}, prefixes, countrySet, nil
 }
 
@@ -176,13 +179,35 @@ func normalizeCountryCode(s string) (string, bool) {
 }
 
 // ViewRule is an immutable, pre-compiled named view ready for lock-free query
-// evaluation in internal/server (specs/017).
+// evaluation in internal/server (specs/017, D-0060).
 type ViewRule struct {
 	Name      string
 	Priority  int
 	Networks  []netip.Prefix
 	Countries map[string]struct{}
+	Private   bool
 	Zone      *dns.Zone
+}
+
+// MatchPrefix reports whether ip matches any configured CIDR prefix in r and returns
+// the matching prefix's bit length (longest match if multiple prefixes match).
+// MatchPrefix allocates zero bytes.
+func (r *ViewRule) MatchPrefix(ip netip.Addr) (prefixLen int, matched bool) {
+	if r == nil || !ip.IsValid() {
+		return 0, false
+	}
+	if ip.Is4In6() {
+		ip = ip.Unmap()
+	}
+	for _, p := range r.Networks {
+		if p.Contains(ip) {
+			if !matched || p.Bits() > prefixLen {
+				prefixLen = p.Bits()
+				matched = true
+			}
+		}
+	}
+	return prefixLen, matched
 }
 
 // Match reports whether an incoming query from ip (and optional uppercase ISO
@@ -212,8 +237,9 @@ func (r *ViewRule) Match(ip netip.Addr, country string) bool {
 // ServedSnapshot is an atomic, immutable snapshot of the served default zones
 // and their active named views, read from a single atomic load (0 allocations).
 type ServedSnapshot struct {
-	Zones *dns.Zones
-	views map[dns.Name][]ViewRule
+	Zones    *dns.Zones
+	views    map[dns.Name][]ViewRule
+	ecsZones map[dns.Name]bool
 }
 
 // Views returns the active named views for zone, ordered by (Priority ASC, Name ASC),
@@ -225,6 +251,15 @@ func (s ServedSnapshot) Views(zone dns.Name) []ViewRule {
 	return s.views[zone.Lower()]
 }
 
+// ECSEnabled reports whether EDNS Client Subnet (RFC 7871, D-0060) is opted in for zone.
+// Zero allocations.
+func (s ServedSnapshot) ECSEnabled(zone dns.Name) bool {
+	if len(s.ecsZones) == 0 {
+		return false
+	}
+	return s.ecsZones[zone.Lower()]
+}
+
 // ServedSnapshot returns an atomic snapshot of the default zones and their
 // active named views without locking or allocating.
 func (s *Store) ServedSnapshot() ServedSnapshot {
@@ -232,7 +267,7 @@ func (s *Store) ServedSnapshot() ServedSnapshot {
 	if c == nil {
 		return ServedSnapshot{}
 	}
-	return ServedSnapshot{Zones: c.served, views: c.views}
+	return ServedSnapshot{Zones: c.served, views: c.views, ecsZones: c.ecsZones}
 }
 
 // ZoneViews returns the served default zone and its active named views ordered
@@ -269,6 +304,7 @@ type ViewInfo struct {
 	Priority  int
 	Networks  []string
 	Countries []string
+	Private   bool
 	// Sets is the number of overridden RRsets stored in this view (active + inactive),
 	// and Inactive is how many of those overridden RRsets are not active.
 	Sets     int
@@ -291,6 +327,7 @@ func (c *zoneCopy) viewInfo(zone dns.Name, view string) ViewInfo {
 		Priority:  c.viewData.Priority,
 		Networks:  slices.Clone(c.viewData.Networks),
 		Countries: slices.Clone(c.viewData.Countries),
+		Private:   c.viewData.Private,
 		Sets:      len(c.ownSets) + inactive,
 		Inactive:  inactive,
 	}

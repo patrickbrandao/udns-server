@@ -35,6 +35,7 @@ function queryRow(entry: QueryEntry, index: number) {
       <Cell label="Client">
         <span className="code">{formatClient(entry.client, entry.port)}</span>{" "}
         <span className="muted">{entry.transport.toUpperCase()}</span>
+        {entry.ecs !== null && <span className="muted"> ECS {entry.ecs}</span>}
       </Cell>
       <Cell label="Query" className="code">
         <span>

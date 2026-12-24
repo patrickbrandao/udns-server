@@ -79,6 +79,7 @@ type ZoneData struct {
 	AliasOf         string               `json:"alias_of,omitempty"`
 	AutoPTR         *AutoPTRConfig       `json:"auto_ptr,omitempty"`
 	Template        string               `json:"template,omitempty"`
+	ECSEnabled      bool                 `json:"ecs_enabled,omitempty"`
 }
 
 // ParseZoneData decodes the JSON value of a KindZone item. Unknown fields are ignored
@@ -113,7 +114,7 @@ func EncodeZoneData(z ZoneData) json.RawMessage {
 		clean.RRsetMeta = nil
 	}
 	if !clean.QueryLogEnabled && !clean.Disabled && clean.RRsetMeta == nil &&
-		clean.AliasOf == "" && clean.AutoPTR == nil && clean.Template == "" {
+		clean.AliasOf == "" && clean.AutoPTR == nil && clean.Template == "" && !clean.ECSEnabled {
 		return json.RawMessage(`{}`)
 	}
 	b, err := json.Marshal(clean)
@@ -130,6 +131,7 @@ type zoneHead struct {
 	hasQueryLogUntil                bool
 	queryLogUntilNano               int64
 	disabled                        bool
+	ecsEnabled                      bool
 }
 
 func headFromZoneData(version, newest, floor, created Version, value []byte) zoneHead {
@@ -141,6 +143,7 @@ func headFromZoneData(version, newest, floor, created Version, value []byte) zon
 		created:         created,
 		queryLogEnabled: zd.QueryLogEnabled,
 		disabled:        zd.Disabled,
+		ecsEnabled:      zd.ECSEnabled,
 	}
 	if zd.QueryLogEnabled && zd.QueryLogUntil != nil {
 		h.hasQueryLogUntil = true
@@ -203,6 +206,8 @@ type ZoneInfo struct {
 	// state at the time ZoneInfo was read (automatically expiring once now >= QueryLogUntil).
 	QueryLogEnabled bool
 	QueryLogUntil   *time.Time
+	// ECSEnabled reports whether EDNS Client Subnet (RFC 7871, D-0060) is opted in for this zone.
+	ECSEnabled bool
 
 	copy *zoneCopy
 }
@@ -217,6 +222,7 @@ func (c *zoneCopy) info(zone dns.Name, now time.Time) ZoneInfo {
 		DNSSEC:          c.dnssec.State,
 		QueryLogEnabled: qlEnabled,
 		QueryLogUntil:   qlUntil,
+		ECSEnabled:      c.head.ecsEnabled,
 		copy:            c,
 	}
 	for j := range c.marked {

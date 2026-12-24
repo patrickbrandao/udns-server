@@ -869,3 +869,87 @@ func FuzzParseMMDB(f *testing.F) {
 		}
 	})
 }
+
+func TestCountryPrefixAndWatcher(t *testing.T) {
+	b := newMMDBBuilder(6, 28)
+	b.addPrefix("198.51.100.0/24", encCountryRecord("BR"))
+	b.addPrefix("203.0.113.0/25", encCountryRecord("US"))
+	b.addPrefix("2001:db8:abcd::/48", encCountryRecord("DE"))
+	raw := b.build()
+
+	db, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+
+	var nilDB *DB
+	if c, bits, ok := nilDB.CountryPrefix(netip.MustParseAddr("198.51.100.1")); ok || c != "" || bits != 0 {
+		t.Fatalf("nil DB CountryPrefix = (%q, %d, %v), want empty", c, bits, ok)
+	}
+	if _, _, ok := db.CountryPrefix(netip.Addr{}); ok {
+		t.Fatal("invalid Addr should not match")
+	}
+
+	cases := []struct {
+		ip       string
+		wantCode string
+		wantBits int
+		wantOK   bool
+	}{
+		{"198.51.100.42", "BR", 24, true},
+		{"::ffff:198.51.100.42", "BR", 24, true},
+		{"203.0.113.10", "US", 25, true},
+		{"2001:db8:abcd::1", "DE", 48, true},
+		{"192.0.2.1", "", 0, false},
+	}
+	for _, tc := range cases {
+		code, bits, ok := db.CountryPrefix(netip.MustParseAddr(tc.ip))
+		if ok != tc.wantOK || code != tc.wantCode || (tc.wantOK && bits != tc.wantBits) {
+			t.Errorf("CountryPrefix(%s) = (%q, %d, %v), want (%q, %d, %v)",
+				tc.ip, code, bits, ok, tc.wantCode, tc.wantBits, tc.wantOK)
+		}
+	}
+
+	// IPv4-only MMDB tree.
+	b4 := newMMDBBuilder(4, 24)
+	b4.addPrefix("198.51.100.0/24", encCountryRecord("JP"))
+	db4, err := Parse(b4.build())
+	if err != nil {
+		t.Fatalf("Parse v4: %v", err)
+	}
+	if code, bits, ok := db4.CountryPrefix(netip.MustParseAddr("198.51.100.9")); !ok || code != "JP" || bits != 24 {
+		t.Fatalf("v4 CountryPrefix = (%q, %d, %v), want (JP, 24, true)", code, bits, ok)
+	}
+	if _, _, ok := db4.CountryPrefix(netip.MustParseAddr("2001:db8::1")); ok {
+		t.Fatal("v4 tree should not match IPv6")
+	}
+
+	// Zero allocations on hot path.
+	addr4 := netip.MustParseAddr("198.51.100.42")
+	allocs := testing.AllocsPerRun(100, func() {
+		c, bits, ok := db.CountryPrefix(addr4)
+		if !ok || c != "BR" || bits != 24 {
+			t.Fatalf("unexpected (%q, %d, %v)", c, bits, ok)
+		}
+	})
+	if allocs != 0 {
+		t.Errorf("CountryPrefix allocs = %v, want 0", allocs)
+	}
+
+	// Watcher.CountryPrefix.
+	var nilWatcher *Watcher
+	if c, bits, ok := nilWatcher.CountryPrefix(addr4); ok || c != "" || bits != 0 {
+		t.Fatalf("nil Watcher CountryPrefix = (%q, %d, %v)", c, bits, ok)
+	}
+	path := filepath.Join(t.TempDir(), "geo.mmdb")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := NewWatcher(WatcherOptions{File: path, PollInterval: time.Hour})
+	if err := w.Reload(); err != nil {
+		t.Fatalf("Watcher.Reload: %v", err)
+	}
+	if c, bits, ok := w.CountryPrefix(addr4); !ok || c != "BR" || bits != 24 {
+		t.Fatalf("Watcher.CountryPrefix = (%q, %d, %v), want (BR, 24, true)", c, bits, ok)
+	}
+}

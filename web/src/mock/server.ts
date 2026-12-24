@@ -36,6 +36,7 @@ import type {
   ViewList,
   ViewUpdate,
   Zone,
+  ZoneEcsChange,
   ZoneSwitchChange,
 } from "./shapes";
 import { canonicalCidr } from "../dns/ip";
@@ -296,6 +297,7 @@ function viewZone(user: StoredUser, zone: StoredZone): Zone {
     updated_at: zone.updated_at,
     dnssec: zone.dnssec.state,
     query_log: zone.queryLog,
+    ecs_enabled: zone.ecsEnabled,
     stale_challenges: stale.map((s) => s.name),
     content_version: zone.content,
     version: zone.version,
@@ -326,6 +328,7 @@ function formatStoredView(view: StoredView): View {
     priority: view.priority,
     networks: [...view.networks],
     countries: [...view.countries],
+    private: view.private,
     sets: view.sets.size,
     inactive: [...view.sets.values()].filter((s) => !viewSetIn(view.sets, s).active).length,
     version: view.version,
@@ -437,6 +440,7 @@ function views(ctx: Context, user: StoredUser, zone: StoredZone, viewName?: stri
     const createdView: StoredView = {
       name: body.name,
       ...validated,
+      private: body.private ?? false,
       version: nextVersion(state),
       sets: new Map(),
     };
@@ -460,10 +464,12 @@ function views(ctx: Context, user: StoredUser, zone: StoredZone, viewName?: stri
     audit(user, "view.delete", `${zone.name}/${existing.name}`, null);
     return nothing;
   }
-  const validated = validateViewInput(ctx.body as ViewUpdate);
+  const body = ctx.body as ViewUpdate;
+  const validated = validateViewInput(body);
   existing.priority = validated.priority;
   existing.networks = validated.networks;
   existing.countries = validated.countries;
+  existing.private = body.private ?? false;
   existing.version = nextVersion(state);
   audit(
     user,
@@ -1222,6 +1228,15 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
       zone.queryLog = { enabled, until: enabled ? until(hours) : null };
       zone.version = record(state, zone, byWeb(user), [changeOf("zone", "changed")]).id;
       audit(user, `zone.query_log.${enabled ? "enable" : "disable"}`, zone.name);
+      return withTag(viewZone(user, zone));
+    }
+    case "ecs": {
+      requireAdministrator(user);
+      requireMatch(ctx, viewZone(user, zone), ownVersion);
+      const { enabled } = ctx.body as ZoneEcsChange;
+      zone.ecsEnabled = enabled;
+      zone.version = record(state, zone, byWeb(user), [changeOf("zone", "changed")]).id;
+      audit(user, `zone.ecs.${enabled ? "enable" : "disable"}`, zone.name);
       return withTag(viewZone(user, zone));
     }
     default:

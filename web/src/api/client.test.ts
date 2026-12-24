@@ -168,6 +168,7 @@ describe("an answer that is an error", () => {
       priority: 10,
       networks: ["192.0.2.0/24"],
       countries: ["BR"],
+      private: false,
       sets: 1,
       inactive: 0,
       version: "v2",

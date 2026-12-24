@@ -538,6 +538,7 @@ paths:
                     updated_at: "2026-01-31T12:00:00Z"
                     dnssec: active
                     query_log: { enabled: false, until: null }
+                    ecs_enabled: false
                     stale_challenges: [_acme-challenge.www]
                     content_version: 019c14182c00000000a1b2c3d4e5f607
                     version: 019bf9c58800000000a1b2c3d4e5f607
@@ -596,6 +597,7 @@ paths:
                     updated_at: "2026-01-31T12:00:00Z"
                     dnssec: unsigned
                     query_log: { enabled: false, until: null }
+                    ecs_enabled: false
                     stale_challenges: []
                     content_version: 019c14182c00000000a1b2c3d4e5f607
                     version: 019c14182c00000000a1b2c3d4e5f607
@@ -652,6 +654,7 @@ paths:
                 updated_at: "2026-01-31T12:00:00Z"
                 dnssec: unsigned
                 query_log: { enabled: false, until: null }
+                ecs_enabled: false
                 stale_challenges: []
                 content_version: 019c14182c00000000a1b2c3d4e5f607
                 version: 019bf9c58800000000a1b2c3d4e5f607
@@ -836,6 +839,7 @@ paths:
                 updated_at: "2026-01-31T12:00:00Z"
                 dnssec: unsigned
                 query_log: { enabled: false, until: null }
+                ecs_enabled: false
                 stale_challenges: []
                 content_version: "019c14242c0000000000000000000001"
                 version: "019c14242c0000000000000000000001"
@@ -942,6 +946,7 @@ paths:
                     priority: 10
                     networks: [192.0.2.0/24, "2001:db8::/32"]
                     countries: []
+                    private: true
                     sets: 2
                     inactive: 0
                     version: 019c14182c00000000a1b2c3d4e5f607
@@ -949,6 +954,7 @@ paths:
                     priority: 20
                     networks: []
                     countries: [BR]
+                    private: false
                     sets: 1
                     inactive: 0
                     version: 019c14182d00000000a1b2c3d4e5f607
@@ -996,6 +1002,7 @@ paths:
                 priority: 10
                 networks: [192.0.2.0/24, "2001:db8::/32"]
                 countries: []
+                private: true
                 sets: 0
                 inactive: 0
                 version: 019c14182c00000000a1b2c3d4e5f607
@@ -1037,6 +1044,7 @@ paths:
                 priority: 10
                 networks: [192.0.2.0/24, "2001:db8::/32"]
                 countries: []
+                private: true
                 sets: 2
                 inactive: 0
                 version: 019c14182c00000000a1b2c3d4e5f607
@@ -1081,6 +1089,7 @@ paths:
                 priority: 5
                 networks: [192.0.2.0/24, 198.51.100.0/24]
                 countries: [BR]
+                private: true
                 sets: 2
                 inactive: 0
                 version: 019c14182e00000000a1b2c3d4e5f607
@@ -1786,6 +1795,64 @@ paths:
                 updated_at: "2026-01-31T12:00:00Z"
                 dnssec: unsigned
                 query_log: { enabled: true, until: null }
+                ecs_enabled: false
+                stale_challenges: []
+                content_version: 019c14182c00000000a1b2c3d4e5f607
+                version: 019c14182c00000000a1b2c3d4e5f607
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "412": { $ref: "#/components/responses/ZoneChanged" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "428": { $ref: "#/components/responses/VersionRequired" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /zones/{zone}/ecs:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+    put:
+      operationId: setZoneEcs
+      tags: [Zones]
+      summary: Turn EDNS Client Subnet (ECS) on or off for a zone
+      description: |
+        Opt-in per zone (default `false`, RFC 7871, D-0060). Only public views evaluate ECS; views marked `private: true`
+        never evaluate ECS. `If-Match` takes the version of the zone.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F13
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ZoneEcsChange" }
+            example: { enabled: true }
+      responses:
+        "200":
+          description: The zone.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Zone" }
+              example:
+                name: example.com
+                role: administrator
+                rrset_count: 12
+                inactive_rrset_count: 0
+                serial: 1769860800
+                updated_at: "2026-01-31T12:00:00Z"
+                dnssec: unsigned
+                query_log: { enabled: false, until: null }
+                ecs_enabled: true
                 stale_challenges: []
                 content_version: 019c14182c00000000a1b2c3d4e5f607
                 version: 019c14182c00000000a1b2c3d4e5f607
@@ -2641,6 +2708,7 @@ paths:
                     size: 78
                     duration_us: 41
                     view: null
+                    ecs: null
                 next_cursor: null
         "400": { $ref: "#/components/responses/BadList" }
         "401": { $ref: "#/components/responses/Unauthorized" }
@@ -3181,6 +3249,7 @@ components:
               updated_at: "2026-01-31T12:00:00Z"
               dnssec: unsigned
               query_log: { enabled: false, until: null }
+              ecs_enabled: false
               stale_challenges: []
               content_version: 019c14182c00000000a1b2c3d4e5f607
               version: 019c14182c00000000a1b2c3d4e5f607
@@ -3201,6 +3270,7 @@ components:
               priority: 10
               networks: [192.0.2.0/24]
               countries: []
+              private: true
               sets: 2
               inactive: 0
               version: 019c14182c00000000a1b2c3d4e5f607
@@ -3983,7 +4053,7 @@ components:
     Zone:
       type: object
       required:
-        [name, role, rrset_count, inactive_rrset_count, serial, updated_at, dnssec, query_log, stale_challenges, content_version, version]
+        [name, role, rrset_count, inactive_rrset_count, serial, updated_at, dnssec, query_log, ecs_enabled, stale_challenges, content_version, version]
       properties:
         name: { $ref: "#/components/schemas/DnsName" }
         role:
@@ -4005,6 +4075,10 @@ components:
         query_log:
           description: Logging of the queries for this zone, in all the servers.
           $ref: "#/components/schemas/Switch"
+        ecs_enabled:
+          description: Whether EDNS Client Subnet (RFC 7871) is opted in for public views of this zone (F13, default false).
+          type: boolean
+          default: false
         stale_challenges:
           description: Names with a TXT of ACME older than 24 hours, the first 100. Nothing deletes them.
           type: array
@@ -4016,6 +4090,14 @@ components:
         version:
           description: Version of the zone itself, which a change of its records does not change.
           $ref: "#/components/schemas/Version"
+    ZoneEcsChange:
+      type: object
+      additionalProperties: false
+      required: [enabled]
+      properties:
+        enabled:
+          description: Whether EDNS Client Subnet (RFC 7871) is enabled for public views of this zone.
+          type: boolean
     ZonePage:
       type: object
       required: [items, next_cursor]
@@ -4054,7 +4136,7 @@ components:
     View:
       description: A named view of a zone, served to matching client networks or countries.
       type: object
-      required: [name, priority, networks, countries, sets, inactive, version]
+      required: [name, priority, networks, countries, private, sets, inactive, version]
       properties:
         name: { $ref: "#/components/schemas/ViewName" }
         priority: { $ref: "#/components/schemas/ViewPriority" }
@@ -4068,6 +4150,10 @@ components:
           type: array
           maxItems: 256
           items: { $ref: "#/components/schemas/CountryCode" }
+        private:
+          description: Private split-horizon view; never evaluates EDNS Client Subnet (RFC 7871, D-0060).
+          type: boolean
+          default: false
         sets:
           description: Number of overridden record sets stored in this view.
           $ref: "#/components/schemas/Count"
@@ -4101,6 +4187,10 @@ components:
           type: array
           maxItems: 256
           items: { $ref: "#/components/schemas/CountryCodeInput" }
+        private:
+          description: Mark this view as private/internal so it never evaluates EDNS Client Subnet (default false).
+          type: boolean
+          default: false
     ViewUpdate:
       type: object
       additionalProperties: false
@@ -4117,6 +4207,10 @@ components:
           type: array
           maxItems: 256
           items: { $ref: "#/components/schemas/CountryCodeInput" }
+        private:
+          description: Mark this view as private/internal so it never evaluates EDNS Client Subnet (default false).
+          type: boolean
+          default: false
     NextCursor:
       description: The `cursor` of the next page, or `null` at the end of the list.
       type: [string, "null"]
@@ -4718,7 +4812,7 @@ components:
         next_cursor: { $ref: "#/components/schemas/NextCursor" }
     QueryEntry:
       type: object
-      required: [time, server, client, port, transport, zone, name, type, rcode, size, duration_us, view]
+      required: [time, server, client, port, transport, zone, name, type, rcode, size, duration_us, view, ecs]
       properties:
         time: { $ref: "#/components/schemas/Instant" }
         server: { $ref: "#/components/schemas/ServerName" }
@@ -4749,6 +4843,11 @@ components:
           type: [string, "null"]
           maxLength: 64
           pattern: "^[a-z0-9_-]+$"
+        ecs:
+          description: Privacy-truncated EDNS Client Subnet prefix (max /24 IPv4 or /56 IPv6) when ECS is enabled on the zone, or `null`.
+          type: [string, "null"]
+          maxLength: 49
+          pattern: "^[0-9a-fA-F.:]+/[0-9]{1,3}$"
     QueryPage:
       type: object
       required: [items, next_cursor]

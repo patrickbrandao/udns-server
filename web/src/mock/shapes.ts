@@ -52,6 +52,7 @@ export type {
   View,
   ViewList,
   ViewUpdate,
+  ZoneEcsChange,
   ZoneRole,
   ZoneSwitchChange,
 } from "../api/types";

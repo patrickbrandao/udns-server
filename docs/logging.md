@@ -269,7 +269,9 @@ The memory limit of each queue holds its whole capacity of typical records: a qu
 fields below, a client address written in full IPv6 (39 characters), a zone of 30 characters and a queried name of
 up to 100 characters. Larger records fill the memory before the capacity, and the records past it are dropped and
 counted. A query has the fields `client`, `port`, `transport`, `zone`, `name`, `qtype`, `rcode`, `size`,
-`duration_us` and `view`; a failed login has `user`, `client`, `port`, `method`, `reason` and `path`. Memory charged
+`duration_us`, `view`, and conditionally `ecs` (privacy-truncated EDNS Client Subnet prefix when ECS is enabled on the
+zone and the query carried a non-zero ECS option); a failed login has `user`, `client`, `port`, `method`, `reason` and
+`path`. Memory charged
 per record and the records each queue takes, with the server name `ns1`:
 
 | Record | Line | Entry queue: charged, records taken | Destination: charged, records taken |

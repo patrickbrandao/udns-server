@@ -68,6 +68,7 @@ describe("views page", () => {
               priority: 5,
               networks,
               countries: ["BR", "US"],
+              private: false,
               sets: 3,
               inactive: 2,
               version: "v99",

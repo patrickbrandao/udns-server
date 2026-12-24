@@ -50,6 +50,7 @@ func (a *API) allRoutes() []route {
 		{method: get, path: "/zones/{zone}/dnssec", role: auth.Viewer, handle: a.getDNSSEC},
 		{method: post, path: "/zones/{zone}/dnssec/{action}", role: admin, version: needsVersion, body: maxBody, handle: a.actOnDNSSEC},
 		{method: put, path: "/zones/{zone}/query-log", role: admin, version: needsVersion, body: maxBody, handle: a.setZoneQueryLog},
+		{method: put, path: "/zones/{zone}/ecs", role: admin, version: needsVersion, body: maxBody, handle: a.setZoneECS},
 		{method: get, path: "/zones/{zone}/tsig-keys", role: auth.Editor, query: pageQuery, handle: a.listTSIGKeys},
 		{method: post, path: "/zones/{zone}/tsig-keys", role: auth.Editor, credentials: sessionOnly, body: maxBody, handle: a.createTSIGKey},
 		{method: del, path: "/zones/{zone}/tsig-keys/{key}", role: auth.Editor, credentials: sessionOnly, version: needsVersion, handle: a.deleteTSIGKey},

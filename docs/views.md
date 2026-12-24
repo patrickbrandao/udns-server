@@ -22,15 +22,24 @@ A named view stores **only the record sets that differ** from the default view; 
 - `SOA` and server-managed DNSSEC types (`DNSKEY`, `RRSIG`, `NSEC`, `NSEC3`, `NSEC3PARAM`) cannot be overridden in a named view; they always come from the default zone.
 - Each named view is merged over the default view and validated as a complete DNS zone.
 
-## Client IP limitation (resolver vs. end user)
+## Client IP and EDNS Client Subnet (RFC 7871)
 
-View matching uses the **source IP address of the DNS query**:
+By default, view matching uses the **source IP address of the DNS query**:
 
-- Over UDP, TCP, and DoT, this is the IP address that connected to `udns-server` — almost always the recursive resolver (such as an ISP resolver or public DNS resolver), **not** the end user's device.
+- Over UDP, TCP, DoT, and DoQ, this is the IP address that connected to `udns-server` — almost always the recursive resolver (such as an ISP resolver or public DNS resolver), **not** the end user's device.
 - Over DoH behind a trusted reverse proxy (`http.trusted_proxies`), this is the client IP reported by the proxy in `X-Forwarded-For` (see [DoT and DoH](dot-doh.md)).
-- EDNS Client Subnet (RFC 7871), ASN, city, and latency routing are intentionally out of scope.
 
-Because recursive resolvers may sit in a different network or country from the end user, IP-based views work best for split-horizon networks (internal/VPN vs. public), while country-based views reflect the location of the querying resolver.
+### Optional EDNS Client Subnet (ECS)
+
+Administrators can opt in to **EDNS Client Subnet (RFC 7871)** per zone (`PUT /api/v1/zones/{zone}/ecs` with `{"enabled": true}`; default `false`):
+
+- **Privacy truncation:** Incoming ECS prefixes are truncated to at most `/24` for IPv4 and `/56` for IPv6 before view matching and before logging.
+- **Private split-horizon protection:** Views marked `private: true` **never** evaluate ECS — they are always matched strictly against the transport source IP, preventing external resolvers from spoofing internal views via ECS. When a private view matches, the server returns `SCOPE PREFIX-LENGTH = 0`.
+- **SCOPE calculation:** Public views return `SCOPE PREFIX-LENGTH = min(effective_prefix, matched_cidr_or_mmdb_prefix)`. When a query sends `SOURCE PREFIX-LENGTH = 0`, ECS is not applied and the server echoes `SCOPE = 0`.
+- **RRL and DNSSEC:** Response Rate Limiting always counts strictly the transport source IP (never ECS). DNSSEC remains pre-signed per view with the zone's single CSK.
+- **Query logging:** When query logging and zone ECS are both active and a query carries a non-zero ECS option, the truncated prefix is recorded in the conditional `ecs` field of `query.log`.
+
+ASN, city, and latency routing remain out of scope.
 
 ## GeoIP database (MMDB)
 

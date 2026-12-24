@@ -528,3 +528,56 @@ func mergeZoneQueryLogJSON(existing []byte, enabled bool, until *time.Time) (jso
 	}
 	return json.RawMessage(out), nil
 }
+
+// ZoneECSChange updates the synchronized EDNS Client Subnet opt-in flag on a zone (F13, D-0060).
+type ZoneECSChange struct {
+	Author  string
+	Source  Source
+	Zone    Key     // ZoneKey(name)
+	Base    Version // expected zone item version (If-Match)
+	Enabled bool
+	Allowed func(context.Context) error
+}
+
+// SetZoneECS updates ecs_enabled in KindZone as a synchronized batch, verifying Base optimistically.
+func (s *Store) SetZoneECS(ctx context.Context, c ZoneECSChange) (Result, error) {
+	zone := c.Zone.normalized()
+	if _, err := zone.check(); err != nil || zone.Kind != KindZone {
+		return Result{}, fmt.Errorf("zone ECS setting requires a valid zone key: %w", ErrKind)
+	}
+	if zone.View != "" {
+		return Result{}, errors.Join(ErrKind, ErrViewForbiddenType)
+	}
+	return s.edit(ctx, c.Author, c.Source, false, func(ed *editor) ([]EditItem, error) {
+		if err := s.permitted(ctx, c.Allowed); err != nil {
+			return nil, err
+		}
+		r, err := ed.load(zone)
+		if err != nil {
+			return nil, err
+		}
+		if !r.exists(zone) {
+			return nil, fmt.Errorf("%s: %w", zone, ErrNotFound)
+		}
+		obj := map[string]json.RawMessage{}
+		if len(r.value) > 0 {
+			if err := json.Unmarshal(r.value, &obj); err != nil {
+				return nil, fmt.Errorf("decode zone metadata: %w", ErrCorrupt)
+			}
+		}
+		if c.Enabled {
+			obj["ecs_enabled"] = json.RawMessage("true")
+		} else {
+			delete(obj, "ecs_enabled")
+		}
+		data, err := json.Marshal(obj)
+		if err != nil {
+			return nil, err
+		}
+		return []EditItem{{
+			Key:   zone,
+			Base:  c.Base,
+			Value: Value{Data: json.RawMessage(data)},
+		}}, nil
+	})
+}

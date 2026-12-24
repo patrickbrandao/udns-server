@@ -48,6 +48,7 @@ export interface StoredView {
   priority: number;
   networks: string[];
   countries: string[];
+  private: boolean;
   version: string;
   sets: Map<string, StoredSet>;
 }
@@ -63,6 +64,7 @@ export interface StoredZone {
   views: Map<string, StoredView>;
   history: Batch[];
   queryLog: Switch;
+  ecsEnabled: boolean;
   tsigKeys: TsigKey[];
   dnssec: Pick<Dnssec, "state" | "denial" | "next_step" | "wait_until" | "version"> & {
     keys: StoredKey[];
@@ -248,6 +250,7 @@ export function newZone(
     views: new Map(),
     history: [],
     queryLog: { enabled: false, until: null },
+    ecsEnabled: false,
     tsigKeys: [],
     dnssec: {
       state: "unsigned",
@@ -442,6 +445,7 @@ function seedMainZone(state: State): void {
     priority: 10,
     networks: ["192.0.2.0/24"],
     countries: [],
+    private: true,
     version: internalVersion,
     sets: internalSets,
   });
@@ -717,6 +721,7 @@ function seedLogs(state: State): void {
       size,
       duration_us,
       view: null,
+      ecs: null,
     };
   });
 }

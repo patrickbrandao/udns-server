@@ -37,6 +37,7 @@ import type {
   View,
   ViewUpdate,
   Zone,
+  ZoneEcsChange,
   ZoneRole,
   ZoneSwitchChange,
 } from "./types";
@@ -470,6 +471,11 @@ export const api = {
 
   setZoneQueryLog: (zone: Zone, change: ZoneSwitchChange) =>
     call(shapes.isZone, "PUT", `${zonePath(zone.name)}/query-log`, {
+      body: change,
+      version: zone.version,
+    }),
+  setZoneEcs: (zone: Zone, change: ZoneEcsChange) =>
+    call(shapes.isZone, "PUT", `${zonePath(zone.name)}/ecs`, {
       body: change,
       version: zone.version,
     }),

@@ -104,6 +104,15 @@ func (w *Watcher) Country(ip netip.Addr) (string, bool) {
 	return w.db.Load().Country(ip)
 }
 
+// CountryPrefix looks up the country code and MMDB network prefix length for ip
+// using the currently loaded database (specs/017, D-0060). Zero heap allocations.
+func (w *Watcher) CountryPrefix(ip netip.Addr) (string, int, bool) {
+	if w == nil {
+		return "", 0, false
+	}
+	return w.db.Load().CountryPrefix(ip)
+}
+
 // Status returns a snapshot of the watcher's current state. It is lock-free.
 func (w *Watcher) Status() Status {
 	if w == nil {

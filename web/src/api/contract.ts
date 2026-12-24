@@ -269,6 +269,8 @@ export interface NewView {
   /** CIDR prefixes matched against the client IP. At least one network or country is required. */
   networks?: string[];
   priority: number;
+  /** Mark this view as private/internal so it never evaluates EDNS Client Subnet (default false). */
+  private?: boolean;
 }
 
 export interface NewZones {
@@ -339,6 +341,8 @@ export interface QueryEntry {
   client: string;
   /** Microseconds to answer. */
   duration_us: number;
+  /** Privacy-truncated EDNS Client Subnet prefix (max /24 IPv4 or /56 IPv6) when ECS is enabled on the zone, or `null`. */
+  ecs: string | null;
   name: Untrusted;
   port: number;
   rcode: string;
@@ -595,6 +599,8 @@ export interface View {
   /** Canonical CIDR prefixes matched against the client IP. */
   networks: string[];
   priority: number;
+  /** Private split-horizon view; never evaluates EDNS Client Subnet (RFC 7871, D-0060). */
+  private: boolean;
   /** Number of overridden record sets stored in this view. */
   sets: number;
   version: string;
@@ -620,6 +626,8 @@ export interface ViewUpdate {
   /** CIDR prefixes matched against the client IP. At least one network or country is required. */
   networks?: string[];
   priority: number;
+  /** Mark this view as private/internal so it never evaluates EDNS Client Subnet (default false). */
+  private?: boolean;
 }
 
 export interface WaitingProblem extends Problem {
@@ -637,6 +645,8 @@ export interface Zone {
   /** Version of the newest change of anything in the zone. It is what a restoration sends in `If-Match`. */
   content_version: string;
   dnssec: DnssecState;
+  /** Whether EDNS Client Subnet (RFC 7871) is opted in for public views of this zone (F13, default false). */
+  ecs_enabled: boolean;
   /** Sets that are not in the answers. */
   inactive_rrset_count: number;
   name: Untrusted;
@@ -657,6 +667,11 @@ export interface Zone {
 
 export interface ZoneConflict extends Problem {
   current: Zone;
+}
+
+export interface ZoneEcsChange {
+  /** Whether EDNS Client Subnet (RFC 7871) is enabled for public views of this zone. */
+  enabled: boolean;
 }
 
 export interface ZonePage {

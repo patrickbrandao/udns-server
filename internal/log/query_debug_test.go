@@ -120,6 +120,67 @@ func TestLogQueryAndReversePaginatedReader(t *testing.T) {
 			t.Fatal("pagination did not terminate")
 		}
 	}
+
+	// Test conditional ecs field in query log (D-0060, specs/004, specs/014).
+	ecsDir := t.TempDir()
+	el, err := New(Options{
+		Server: "ns1",
+		Query:  []Destination{DestFile},
+		File:   FileOptions{Dir: ecsDir, MaxSize: 1 << 20, MaxAge: 7 * 24 * time.Hour},
+		Now:    clock.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(time.Second)
+	el.LogQuery(QueryRecord{
+		Client:     netip.MustParseAddr("203.0.113.9"),
+		Port:       53000,
+		Transport:  "udp",
+		Zone:       "example.com",
+		Name:       "noecs.example.com",
+		Type:       "A",
+		Rcode:      "NOERROR",
+		Size:       64,
+		DurationUS: 20,
+	})
+	clock.Advance(time.Second)
+	el.LogQuery(QueryRecord{
+		Client:     netip.MustParseAddr("203.0.113.9"),
+		Port:       53001,
+		Transport:  "udp",
+		Zone:       "example.com",
+		Name:       "withecs.example.com",
+		Type:       "A",
+		Rcode:      "NOERROR",
+		Size:       88,
+		DurationUS: 25,
+		View:       "br",
+		ECS:        "198.51.100.0/24",
+	})
+	shutdown(t, el, waitTimeout)
+
+	rawBytes, err := os.ReadFile(filepath.Join(ecsDir, "query.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawBytes)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 query.log lines, got %d: %s", len(lines), string(rawBytes))
+	}
+	if strings.Contains(lines[0], `"ecs"`) {
+		t.Errorf("query without ECS must omit ecs field: %s", lines[0])
+	}
+	if !strings.Contains(lines[1], `"ecs":"198.51.100.0/24"`) {
+		t.Errorf("query with ECS missing ecs field: %s", lines[1])
+	}
+	ep, err := ReadQueryLog(ecsDir, QueryFilter{Zone: "example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ep.Items) != 2 || ep.Items[0].ECS == nil || *ep.Items[0].ECS != "198.51.100.0/24" || ep.Items[1].ECS != nil {
+		t.Fatalf("ReadQueryLog ECS items = %+v", ep.Items)
+	}
 	if len(got) != total {
 		t.Fatalf("got %d entries, want %d", len(got), total)
 	}

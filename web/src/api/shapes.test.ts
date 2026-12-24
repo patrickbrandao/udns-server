@@ -114,6 +114,10 @@ const operations: Record<string, () => Promise<() => Promise<unknown>>> = {
     const read = await api.zone(zone, signal);
     return () => api.setZoneQueryLog(read, { enabled: true, hours: 24 });
   },
+  setZoneEcs: async () => {
+    const read = await api.zone(zone, signal);
+    return () => api.setZoneEcs(read, { enabled: true });
+  },
   tsigKeys: () => Promise.resolve(() => api.tsigKeys(zone, null, signal)),
   createTsigKey: () =>
     Promise.resolve(() =>

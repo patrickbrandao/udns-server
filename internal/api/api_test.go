@@ -30,6 +30,7 @@ POST /zones/{zone}/restore editor
 GET /zones/{zone}/dnssec viewer
 POST /zones/{zone}/dnssec/{action} administrator
 PUT /zones/{zone}/query-log administrator
+PUT /zones/{zone}/ecs administrator
 GET /zones/{zone}/tsig-keys editor
 POST /zones/{zone}/tsig-keys editor
 DELETE /zones/{zone}/tsig-keys/{key} editor

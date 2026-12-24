@@ -17,6 +17,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
     -> `wait_alg_retire` -> cleanup) preserving `D-0014` CSK semantics.
   - Updated OpenAPI contract (`openapi.yaml` + `internal/api/openapi.json`), MCP `get_dnssec`, Web UI (`DnssecPage`),
     and independent validator coverage for all six algorithms and both DS digest types.
+- **F13 (`0.9.0`) — EDNS Client Subnet RFC 7871 (`D-0060`, `specs/017`, `specs/004`, `specs/005`, `specs/014`):**
+  - Implemented zero-allocation parsing and serialization of EDNS(0) option code `8` (ECS) in `internal/dns` and inline
+    EDNS option serialization in `dns.Builder`, returning `FORMERR` on malformed ECS options.
+  - Added per-zone opt-in (`ecs_enabled`, default `false`, via `PUT /api/v1/zones/{zone}/ecs`) and per-view `private`
+    flag (`private: true` views strictly evaluate transport source IP and never ECS, returning `SCOPE=0`).
+  - Added privacy truncation (max `/24` IPv4, `/56` IPv6) prior to view selection and logging, MMDB prefix-length
+    lookup (`CountryPrefix`) for RFC 7871 `SCOPE PREFIX-LENGTH`, `SOURCE=0` -> `SCOPE=0` echoing, conditional `ecs`
+    query-log field (and CSV/NDJSON export), MCP `ecs_enabled`, and Web UI controls (`SettingsPage`, `ViewsPage`,
+    `QueriesPage`).
 
 ## [0.3.12] - 2026-12-22
 

@@ -22,6 +22,7 @@ type viewResponse struct {
 	Priority  int      `json:"priority"`
 	Networks  []string `json:"networks"`
 	Countries []string `json:"countries"`
+	Private   bool     `json:"private"`
 	Sets      int      `json:"sets"`
 	Inactive  int      `json:"inactive"`
 	Version   string   `json:"version"`
@@ -41,6 +42,7 @@ func formatView(v store.ViewInfo) viewResponse {
 		Priority:  v.Priority,
 		Networks:  nets,
 		Countries: countries,
+		Private:   v.Private,
 		Sets:      v.Sets,
 		Inactive:  v.Inactive,
 		Version:   v.Version.String(),
@@ -144,10 +146,16 @@ func readViewInput(f *form, needName bool) (string, store.ViewData) {
 		f.fail("networks", "At least one network or country is required.")
 	}
 
+	var private bool
+	if f.has("private") {
+		private = f.boolean("private")
+	}
+
 	return name, store.ViewData{
 		Priority:  priority,
 		Networks:  networks,
 		Countries: countries,
+		Private:   private,
 	}
 }
 

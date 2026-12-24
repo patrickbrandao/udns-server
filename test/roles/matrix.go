@@ -975,6 +975,17 @@ var activeOperations = map[string]opBuilder{
 			body:    body,
 		}, nil
 	},
+	"setZoneEcs": func(ctx context.Context, r *runner, who *actor, _ int) (callSpec, error) {
+		v, err := r.zoneVersion(ctx, "example.com")
+		if err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{
+			path:    "/zones/example.com/ecs",
+			ifMatch: v,
+			body:    map[string]any{"enabled": who.name != "admin-token"},
+		}, nil
+	},
 	"listTsigKeys": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
 		return callSpec{path: "/zones/example.com/tsig-keys"}, nil
 	},

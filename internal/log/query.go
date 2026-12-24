@@ -50,6 +50,7 @@ type QueryRecord struct {
 	Size       int    // bytes of the answer
 	DurationUS int64  // microseconds to answer
 	View       string // empty for default view
+	ECS        string // optional privacy-truncated client subnet prefix (max /24 IPv4, /56 IPv6; D-0060)
 }
 
 // nullableString returns a string field or a JSON null field when s is empty.
@@ -67,7 +68,8 @@ func (l *Logger) LogQuery(q QueryRecord) {
 	if !l.Enabled(TypeQuery, LevelInfo) {
 		return
 	}
-	l.Log(TypeQuery, LevelInfo, "query",
+	var fieldsBuf [11]Field
+	fields := append(fieldsBuf[:0],
 		IP("client", q.Client),
 		Int("port", int(q.Port)),
 		String("transport", q.Transport),
@@ -79,6 +81,10 @@ func (l *Logger) LogQuery(q QueryRecord) {
 		Int64("duration_us", q.DurationUS),
 		nullableString("view", q.View),
 	)
+	if q.ECS != "" {
+		fields = append(fields, String("ecs", q.ECS))
+	}
+	l.Log(TypeQuery, LevelInfo, "query", fields...)
 }
 
 // QueryLogDir returns the folder containing query.log files when the file destination is
@@ -104,6 +110,7 @@ type QueryEntry struct {
 	Size       int       `json:"size"`
 	DurationUS int64     `json:"duration_us"`
 	View       *string   `json:"view"`
+	ECS        *string   `json:"ecs,omitempty"`
 }
 
 // QueryFilter selects a page of logged DNS queries from newest to oldest.
@@ -511,6 +518,7 @@ type rawQueryLine struct {
 	DurationUS *int64   `json:"duration_us"`
 	DurationMS *float64 `json:"duration_ms"`
 	View       *string  `json:"view"`
+	ECS        *string  `json:"ecs"`
 }
 
 func parseQueryLogLine(line []byte) (QueryEntry, bool) {
@@ -550,6 +558,11 @@ func parseQueryLogLine(line []byte) (QueryEntry, bool) {
 		v := *raw.View
 		view = &v
 	}
+	var ecs *string
+	if raw.ECS != nil && *raw.ECS != "" {
+		e := *raw.ECS
+		ecs = &e
+	}
 	return QueryEntry{
 		Time:       ts.UTC(),
 		Server:     raw.Server,
@@ -563,5 +576,6 @@ func parseQueryLogLine(line []byte) (QueryEntry, bool) {
 		Size:       raw.Size,
 		DurationUS: durUS,
 		View:       view,
+		ECS:        ecs,
 	}, true
 }

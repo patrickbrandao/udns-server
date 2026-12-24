@@ -62,6 +62,12 @@ func (d *trackedDatabase) SetZoneQueryLog(ctx context.Context, c store.ZoneQuery
 	return res, err
 }
 
+func (d *trackedDatabase) SetZoneECS(ctx context.Context, c store.ZoneECSChange) (store.Result, error) {
+	res, err := d.database.SetZoneECS(ctx, c)
+	d.recordResult(c.Source, err)
+	return res, err
+}
+
 func (d *trackedDatabase) ChangeDNSSEC(ctx context.Context, c store.DNSSECChange) (store.Result, error) {
 	res, err := d.database.ChangeDNSSEC(ctx, c)
 	d.recordResult(c.Source, err)
@@ -417,6 +423,10 @@ func (s *server) onQueryLog(ev dnsserver.QueryLogEvent) {
 	if s.logger == nil {
 		return
 	}
+	var ecsStr string
+	if ev.ECS.IsValid() {
+		ecsStr = ev.ECS.String()
+	}
 	s.logger.LogQuery(ulog.QueryRecord{
 		Client:     ev.Source,
 		Port:       ev.Port,
@@ -428,6 +438,7 @@ func (s *server) onQueryLog(ev dnsserver.QueryLogEvent) {
 		Size:       ev.Size,
 		DurationUS: max(ev.Duration.Microseconds(), 0),
 		View:       ev.View,
+		ECS:        ecsStr,
 	})
 }
 

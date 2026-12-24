@@ -21,6 +21,7 @@ export function SettingsPage() {
   const [hours, setHours] = useState("24");
   const [deleting, setDeleting] = useState(false);
   const { enabled } = zone.query_log;
+  const ecsEnabled = zone.ecs_enabled;
   const toggle = useAction(async () => {
     const end = hours === "" ? null : Number(hours);
     try {
@@ -30,6 +31,19 @@ export function SettingsPage() {
       throw error;
     }
     notify(enabled ? "Query logging is off." : "Query logging is on.");
+  });
+  const toggleEcs = useAction(async () => {
+    try {
+      replace(await api.setZoneEcs(zone, { enabled: !ecsEnabled }));
+    } catch (error) {
+      if (mayBeDone(error)) drop();
+      throw error;
+    }
+    notify(
+      ecsEnabled
+        ? "EDNS Client Subnet is off for this zone."
+        : "EDNS Client Subnet is on for this zone.",
+    );
   });
 
   return (
@@ -78,6 +92,28 @@ export function SettingsPage() {
         <p>
           <Button isPending={toggle.pending} onPress={toggle.run}>
             {enabled ? "Turn query logging off" : "Turn query logging on"}
+          </Button>
+        </p>
+      </section>
+      <section aria-labelledby="zone-ecs">
+        <h2 id="zone-ecs">EDNS Client Subnet (ECS)</h2>
+        <p>
+          {ecsEnabled
+            ? "On. Public views of this zone evaluate truncated EDNS Client Subnet prefixes (at most /24 for IPv4 and /56 for IPv6) and return SCOPE PREFIX-LENGTH. Private views always ignore ECS."
+            : "Off. Queries for this zone ignore EDNS Client Subnet options and select views strictly by the resolver source IP."}
+        </p>
+        <ChangeError
+          title="Could not change EDNS Client Subnet"
+          change={toggleEcs}
+          advice="Read the zone before you try again."
+          onRead={() => {
+            toggleEcs.settle();
+            reload();
+          }}
+        />
+        <p>
+          <Button isPending={toggleEcs.pending} onPress={toggleEcs.run}>
+            {ecsEnabled ? "Turn ECS off" : "Turn ECS on"}
           </Button>
         </p>
       </section>

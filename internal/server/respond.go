@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
+	"math/bits"
 	"net/netip"
 	"runtime/debug"
 	"slices"
@@ -72,6 +73,12 @@ type GeoIP interface {
 	Country(ip netip.Addr) (string, bool)
 }
 
+// GeoIPPrefix is an optional extension of GeoIP that also returns the matched MMDB
+// network prefix length in bits for RFC 7871 ECS SCOPE PREFIX-LENGTH calculation (specs/017, D-0060).
+type GeoIPPrefix interface {
+	CountryPrefix(ip netip.Addr) (country string, prefixLen int, ok bool)
+}
+
 // Logger is the part of log.Logger that is used here.
 type Logger interface {
 	Log(t log.Type, level log.Level, msg string, fields ...log.Field)
@@ -131,6 +138,9 @@ type Reply struct {
 	Zone *dns.Zone
 	// View is the name of the matched named view, or empty for the default view (specs/017).
 	View string
+	// ECS is the privacy-truncated client subnet prefix (max /24 IPv4, /56 IPv6) when ECS is
+	// enabled on the answering zone and the query carried a non-zero ECS option (specs/017, D-0060).
+	ECS netip.Prefix
 	// Name and RCode tell the answers that are the same to who receives them, for the limit of
 	// answers. Name is the name of the question, unless the answer is the same for a whole part
 	// of the zone. It is then the delegation, the name above the ones that a wildcard covers, or
@@ -834,6 +844,15 @@ func (r *Responder) respond(a *answer, source netip.Addr) Reply {
 	case q.Class != dns.ClassIN, q.Type == dns.TypeAXFR, q.Type == dns.TypeIXFR:
 		return a.failEDE(dns.RCodeRefused, dns.EDENotSupported)
 	}
+	var ecs dns.ECS
+	var hasECS bool
+	if a.query.HasEDNS {
+		var ecsErr error
+		ecs, hasECS, ecsErr = a.query.EDNS.Options.FirstECS()
+		if ecsErr != nil {
+			return a.fail(dns.RCodeFormErr)
+		}
+	}
 	var zones *dns.Zones
 	var snap store.ServedSnapshot
 	if r.viewSource != nil {
@@ -850,48 +869,223 @@ func (r *Responder) respond(a *answer, source netip.Addr) Reply {
 		return a.failEDE(dns.RCodeRefused, dns.EDENotAuthoritative)
 	}
 	zone := defZone
-	if views := snap.Views(defZone.Name()); len(views) > 0 {
+	ecsEnabled := r.viewSource != nil && snap.ECSEnabled(defZone.Name())
+	views := snap.Views(defZone.Name())
+
+	if ecsEnabled && hasECS && ecs.SourcePrefix > 0 {
+		ecsPrefix, effLen := ecs.Truncated()
+		ecsAddr := ecsPrefix.Addr()
+		a.reply.ECS = ecsPrefix
+
 		src := plainAddr(source)
-		var country string
-		countryLookedUp := false
+		var srcCountry, ecsCountry string
+		var srcCountryLookedUp, ecsCountryLookedUp bool
+		var ecsMMDBBits int
+		var scope uint8
+		matchedView := false
+
 		for i := range views {
 			rule := &views[i]
-			matched := len(rule.Networks) > 0 && rule.Match(src, "")
-			if !matched && len(rule.Countries) > 0 && r.geoip != nil && src.IsValid() {
-				if !countryLookedUp {
-					countryLookedUp = true
-					country, _ = r.geoip.Country(src)
+			if rule.Private {
+				// Private/split-horizon views NEVER evaluate ECS (D-0060, specs/017).
+				matched := len(rule.Networks) > 0 && rule.Match(src, "")
+				if !matched && len(rule.Countries) > 0 && r.geoip != nil && src.IsValid() {
+					if !srcCountryLookedUp {
+						srcCountryLookedUp = true
+						srcCountry, _ = r.geoip.Country(src)
+					}
+					matched = srcCountry != "" && rule.Match(netip.Addr{}, srcCountry)
 				}
-				matched = country != "" && rule.Match(netip.Addr{}, country)
+				if matched {
+					a.reply.View = rule.Name
+					if rule.Zone == nil {
+						a.reply.Zone = defZone
+						return a.failEDE(dns.RCodeServFail, dns.EDENotReady)
+					}
+					zone = rule.Zone
+					scope = 0 // never leak private-view granularity via ECS SCOPE
+					matchedView = true
+					break
+				}
+				continue
 			}
-			if matched {
-				a.reply.View = rule.Name
-				if rule.Zone == nil {
-					a.reply.Zone = defZone
-					return a.failEDE(dns.RCodeServFail, dns.EDENotReady)
+
+			// Public view evaluated with privacy-truncated ECS prefix.
+			if len(rule.Networks) > 0 {
+				if cidrBits, ok := rule.MatchPrefix(ecsAddr); ok {
+					a.reply.View = rule.Name
+					if rule.Zone == nil {
+						a.reply.Zone = defZone
+						return a.failEDE(dns.RCodeServFail, dns.EDENotReady)
+					}
+					zone = rule.Zone
+					scope = min(effLen, uint8(min(max(cidrBits, 0), 128)))
+					matchedView = true
+					break
 				}
-				zone = rule.Zone
-				break
+			}
+			if len(rule.Countries) > 0 && r.geoip != nil && ecsAddr.IsValid() {
+				if !ecsCountryLookedUp {
+					ecsCountryLookedUp = true
+					ecsCountry, ecsMMDBBits = r.lookupCountryPrefix(ecsAddr, int(effLen))
+				}
+				if ecsCountry != "" && rule.Match(netip.Addr{}, ecsCountry) {
+					a.reply.View = rule.Name
+					if rule.Zone == nil {
+						a.reply.Zone = defZone
+						return a.failEDE(dns.RCodeServFail, dns.EDENotReady)
+					}
+					zone = rule.Zone
+					scope = min(effLen, uint8(min(max(ecsMMDBBits, 0), 128)))
+					matchedView = true
+					break
+				}
+			}
+		}
+		if !matchedView {
+			scope = defaultECSScope(views, ecsAddr, effLen, ecsMMDBBits, ecsCountryLookedUp)
+		}
+		a.hasECSResp = true
+		a.ecsResp = dns.ECS{
+			Family:       ecs.Family,
+			SourcePrefix: ecs.SourcePrefix,
+			ScopePrefix:  scope,
+			Addr:         ecs.Addr,
+		}
+	} else {
+		if ecsEnabled && hasECS && ecs.SourcePrefix == 0 {
+			// RFC 7871 §7.2.2: SOURCE=0 must not use ECS for view selection and echoes SCOPE=0.
+			a.hasECSResp = true
+			a.ecsResp = dns.ECS{
+				Family:       ecs.Family,
+				SourcePrefix: 0,
+				ScopePrefix:  0,
+				Addr:         ecs.Addr,
+			}
+		}
+		if len(views) > 0 {
+			src := plainAddr(source)
+			var country string
+			countryLookedUp := false
+			for i := range views {
+				rule := &views[i]
+				matched := len(rule.Networks) > 0 && rule.Match(src, "")
+				if !matched && len(rule.Countries) > 0 && r.geoip != nil && src.IsValid() {
+					if !countryLookedUp {
+						countryLookedUp = true
+						country, _ = r.geoip.Country(src)
+					}
+					matched = country != "" && rule.Match(netip.Addr{}, country)
+				}
+				if matched {
+					a.reply.View = rule.Name
+					if rule.Zone == nil {
+						a.reply.Zone = defZone
+						return a.failEDE(dns.RCodeServFail, dns.EDENotReady)
+					}
+					zone = rule.Zone
+					break
+				}
 			}
 		}
 	}
 	return a.resolve(zones, defZone, zone)
 }
 
+func (r *Responder) lookupCountryPrefix(ip netip.Addr, fallbackBits int) (string, int) {
+	if gp, ok := r.geoip.(GeoIPPrefix); ok {
+		country, pLen, found := gp.CountryPrefix(ip)
+		if !found {
+			return "", pLen
+		}
+		return country, pLen
+	}
+	country, found := r.geoip.Country(ip)
+	if !found {
+		return "", 0
+	}
+	return country, fallbackBits
+}
+
+// defaultECSScope computes the shortest prefix length distinguishing ecsAddr from all public
+// views of the zone, capped at effLen (specs/017, RFC 7871 §7.3.1). Zero allocations.
+func defaultECSScope(views []store.ViewRule, ecsAddr netip.Addr, effLen uint8, mmdbBits int, mmdbLookedUp bool) uint8 {
+	if len(views) == 0 || !ecsAddr.IsValid() || effLen == 0 {
+		return 0
+	}
+	var scope uint8
+	for i := range views {
+		rule := &views[i]
+		if rule.Private {
+			continue
+		}
+		for _, p := range rule.Networks {
+			d := distinguishingPrefixLen(ecsAddr, p)
+			if d > 0 {
+				scope = max(scope, min(effLen, uint8(min(d, 128))))
+			}
+		}
+		if len(rule.Countries) > 0 && mmdbLookedUp && mmdbBits > 0 {
+			scope = max(scope, min(effLen, uint8(min(mmdbBits, 128))))
+		}
+	}
+	return scope
+}
+
+// distinguishingPrefixLen returns the smallest prefix length (1..p.Bits()) at which addr
+// differs from prefix p, or 0 if families differ or p is /0.
+func distinguishingPrefixLen(addr netip.Addr, p netip.Prefix) int {
+	pBits := p.Bits()
+	if pBits <= 0 {
+		return 0
+	}
+	if addr.Is4() && p.Addr().Is4() {
+		a := addr.As4()
+		b := p.Addr().As4()
+		for i := range 4 {
+			if diff := a[i] ^ b[i]; diff != 0 {
+				pos := i*8 + bits.LeadingZeros8(diff) + 1
+				if pos <= pBits {
+					return pos
+				}
+				return pBits
+			}
+		}
+		return pBits
+	}
+	if addr.Is6() && p.Addr().Is6() {
+		a := addr.As16()
+		b := p.Addr().As16()
+		for i := range 16 {
+			if diff := a[i] ^ b[i]; diff != 0 {
+				pos := i*8 + bits.LeadingZeros8(diff) + 1
+				if pos <= pBits {
+					return pos
+				}
+				return pBits
+			}
+		}
+		return pBits
+	}
+	return 0
+}
+
 // answer is an answer being written.
 type answer struct {
-	buf     []byte
-	tcp     bool
-	query   dns.Message
-	tsig    dns.TSIG
-	now     time.Time
-	b       dns.Builder
-	start   dns.Mark // of the records
-	proof   proof
-	reply   Reply
-	ede     uint16
-	hasEDE  bool
-	shuffle uint64
+	buf        []byte
+	tcp        bool
+	query      dns.Message
+	tsig       dns.TSIG
+	now        time.Time
+	b          dns.Builder
+	start      dns.Mark // of the records
+	proof      proof
+	reply      Reply
+	ede        uint16
+	hasEDE     bool
+	ecsResp    dns.ECS
+	hasECSResp bool
+	shuffle    uint64
 }
 
 func (r *Responder) nextShuffleSeed() uint64 {
@@ -936,14 +1130,22 @@ func (a *answer) begin(rcode dns.RCode) error {
 		ID: h.ID, Response: true, Opcode: h.Opcode, RecursionDesired: h.RecursionDesired, RCode: rcode,
 	})
 	ednsLen := 0
-	var ednsOpts dns.Options
+	var opt1, opt2 []byte
+	var ecsBuf [dns.MaxECSOptionLen]byte
 	if a.query.HasEDNS {
 		ednsLen = 11 // OPT record without options
 		if a.hasEDE {
 			opt := staticEDEOption(a.ede)
 			if headerLen+ednsLen+len(opt)+a.tsig.Len() <= len(a.buf) {
-				ednsOpts = opt
+				opt1 = opt
 				ednsLen += len(opt)
+			}
+		}
+		if a.hasECSResp {
+			ecsWire := a.ecsResp.AppendWire(ecsBuf[:0])
+			if headerLen+ednsLen+len(ecsWire)+a.tsig.Len() <= len(a.buf) {
+				opt2 = ecsWire
+				ednsLen += len(ecsWire)
 			}
 		}
 	}
@@ -960,7 +1162,7 @@ func (a *answer) begin(rcode dns.RCode) error {
 		}
 	}
 	if a.query.HasEDNS {
-		if err := a.b.SetEDNS(dns.EDNS{UDPSize: MaxUDPSize, DO: a.query.EDNS.DO, Options: ednsOpts}); err != nil { // RFC 3225, section 3; RFC 8914
+		if err := a.b.SetEDNSInline(MaxUDPSize, a.query.EDNS.DO, opt1, opt2); err != nil { // RFC 3225, section 3; RFC 8914; RFC 7871
 			return err
 		}
 	}

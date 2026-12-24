@@ -12,7 +12,7 @@ import { Button } from "../../ui/Button";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { Data } from "../../ui/Data";
 import { Dialog } from "../../ui/Dialog";
-import { TextAreaField, TextField } from "../../ui/fields";
+import { Checkbox, TextAreaField, TextField } from "../../ui/fields";
 import { Notice } from "../../ui/Notice";
 import { useNotify } from "../../ui/notifications";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
@@ -149,6 +149,12 @@ export function ViewsPage() {
                     </Cell>
                     <Cell label="Overrides">
                       {view.sets === 1 ? "1 set" : `${String(view.sets)} sets`}
+                      {view.private && (
+                        <>
+                          {" "}
+                          <Badge tone="neutral">private</Badge>
+                        </>
+                      )}
                       {view.inactive > 0 && (
                         <>
                           {" "}
@@ -321,19 +327,22 @@ function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDia
   const initialPriority = base ? String(base.priority) : "100";
   const initialNetworks = base ? base.networks.join("\n") : "";
   const initialCountries = base ? base.countries.join(", ") : "";
+  const initialPrivate = base?.private ?? false;
 
   const [name, setName] = useState(base?.name ?? "");
   const [priority, setPriority] = useState(initialPriority);
   const [networksText, setNetworksText] = useState(initialNetworks);
   const [countriesText, setCountriesText] = useState(initialCountries);
+  const [isPrivate, setIsPrivate] = useState(initialPrivate);
   const [localErrors, setLocalErrors] = useState<Record<string, string>>({});
 
   const editing = base !== undefined;
   const dirty = editing
     ? priority !== initialPriority ||
       networksText !== initialNetworks ||
-      countriesText !== initialCountries
-    : name !== "" || priority !== "100" || networksText !== "" || countriesText !== "";
+      countriesText !== initialCountries ||
+      isPrivate !== initialPrivate
+    : name !== "" || priority !== "100" || networksText !== "" || countriesText !== "" || isPrivate;
 
   const { guard } = useUnsaved(
     dirty ? (editing ? `What you typed for view ${plain(base.name)}` : "The new view") : undefined,
@@ -345,12 +354,18 @@ function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDia
     const countries = splitTokens(countriesText).map((code) => code.toUpperCase());
     const saved = await unsureOf(
       editing
-        ? api.updateView(zone, base, { priority: parsedPriority, networks, countries })
+        ? api.updateView(zone, base, {
+            priority: parsedPriority,
+            networks,
+            countries,
+            private: isPrivate,
+          })
         : api.createView(zone, {
             name: name.trim(),
             priority: parsedPriority,
             networks,
             countries,
+            private: isPrivate,
           }),
       onReload,
     );
@@ -509,6 +524,12 @@ function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDia
             });
           }}
           error={errorOf("countries")}
+        />
+        <Checkbox
+          label="Private view (ignore EDNS Client Subnet)"
+          hint="Private split-horizon views are always matched against the transport source IP, never against ECS."
+          checked={isPrivate}
+          onChange={setIsPrivate}
         />
         <ChangeError
           title={editing ? "Could not save the view" : "Could not create the view"}

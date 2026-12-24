@@ -231,56 +231,69 @@ func (db *DB) Metadata() Metadata {
 // It checks country.iso_code first and falls back to registered_country.iso_code.
 // Country is lock-free, nil-safe, and performs zero heap allocations.
 func (db *DB) Country(ip netip.Addr) (string, bool) {
+	code, _, ok := db.CountryPrefix(ip)
+	return code, ok
+}
+
+// CountryPrefix looks up the ISO 3166-1 alpha-2 uppercase country code for ip together
+// with the MMDB network prefix length (in bits: 0..32 for IPv4, 0..128 for IPv6) of the
+// matched tree node, used for RFC 7871 ECS SCOPE PREFIX-LENGTH calculation (specs/017, D-0060).
+// CountryPrefix is lock-free, nil-safe, and performs zero heap allocations.
+func (db *DB) CountryPrefix(ip netip.Addr) (string, int, bool) {
 	if db == nil || !ip.IsValid() {
-		return "", false
+		return "", 0, false
 	}
 	if ip.Is4In6() {
 		ip = ip.Unmap()
 	}
 
 	var node uint32
+	var depth int
 	if ip.Is4() {
 		a4 := ip.As4()
 		if db.meta.IPVersion == 6 {
 			node = db.ipv4Start
 		}
 		if node < db.meta.NodeCount {
-			node = db.walkBits(node, a4[:])
+			node, depth = db.walkBits(node, a4[:])
 		}
 	} else {
 		if db.meta.IPVersion == 4 {
-			return "", false
+			return "", 0, false
 		}
 		a6 := ip.As16()
-		node = db.walkBits(0, a6[:])
+		node, depth = db.walkBits(0, a6[:])
 	}
 
 	if node <= db.meta.NodeCount {
-		return "", false
+		return "", depth, false
 	}
 	diff := node - db.meta.NodeCount
 	if diff < dataSeparatorSize {
-		return "", false
+		return "", depth, false
 	}
 	offset := diff - dataSeparatorSize
 	if uint64(offset) >= uint64(len(db.dataSection)) {
-		return "", false
+		return "", depth, false
 	}
-	return extractCountryCode(db.dataSection, offset)
+	code, ok := extractCountryCode(db.dataSection, offset)
+	return code, depth, ok
 }
 
-func (db *DB) walkBits(node uint32, addr []byte) uint32 {
+func (db *DB) walkBits(node uint32, addr []byte) (uint32, int) {
 	nodeCount := db.meta.NodeCount
+	depth := 0
 	for _, b := range addr {
 		for shift := 7; shift >= 0; shift-- {
 			bit := (b >> uint(shift)) & 1
 			node = db.readNode(node, bit)
+			depth++
 			if node >= nodeCount {
-				return node
+				return node, depth
 			}
 		}
 	}
-	return node
+	return node, depth
 }
 
 func (db *DB) readNode(node uint32, bit byte) uint32 {

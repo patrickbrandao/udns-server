@@ -60,6 +60,7 @@ type Store interface {
 	GetSwitch(ctx context.Context, name store.SwitchName) (store.SwitchState, error)
 	SetSwitch(ctx context.Context, name store.SwitchName, expectedVersion uint64, enabled bool, until *time.Time) (store.SwitchState, error)
 	SetZoneQueryLog(ctx context.Context, c store.ZoneQueryLogChange) (store.Result, error)
+	SetZoneECS(ctx context.Context, c store.ZoneECSChange) (store.Result, error)
 }
 
 // QueryLogReader reads logged DNS queries from newest to oldest for GET /query-log/entries.

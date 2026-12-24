@@ -124,6 +124,12 @@ const changes: Record<string, Change> = {
     button: "Turn query logging on",
     works: "Query logging is on.",
   },
+  "the ECS setting of a zone": {
+    operation: "setZoneEcs",
+    path: "/zones/example.net/settings",
+    button: "Turn ECS on",
+    works: "EDNS Client Subnet is on for this zone.",
+  },
   "a TSIG key": {
     operation: "createTsigKey",
     path: "/zones/example.net/tsig-keys",

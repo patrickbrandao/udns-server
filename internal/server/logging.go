@@ -33,7 +33,8 @@ type QueryLogEvent struct {
 	RCode     dns.RCode
 	Size      int // bytes of the response message
 	Duration  time.Duration
-	View      string // matched view name, or empty for the default view (specs/017)
+	View      string       // matched view name, or empty for the default view (specs/017)
+	ECS       netip.Prefix // privacy-truncated ECS prefix (max /24 IPv4, /56 IPv6) when ecs_enabled (specs/014, D-0060)
 }
 
 // DebugMessage is a decoded, secret-free textual summary of one DNS wire message
@@ -118,6 +119,7 @@ func (r *Responder) emitQueryLog(q Query, m *dns.Message, reply Reply, start tim
 		Size:      len(reply.Message),
 		Duration:  dur,
 		View:      reply.View,
+		ECS:       reply.ECS,
 	})
 }
 

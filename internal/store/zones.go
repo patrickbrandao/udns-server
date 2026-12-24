@@ -22,6 +22,7 @@ type zoneCopies struct {
 	zones           map[Key]*zoneCopy
 	served          *dns.Zones              // the ones of the default view
 	views           map[dns.Name][]ViewRule // lower-case zone name -> active named views sorted by (Priority ASC, Name ASC)
+	ecsZones        map[dns.Name]bool       // lower-case zone name -> true when ecs_enabled=true (D-0060)
 	hasCountryViews bool
 }
 
@@ -81,11 +82,18 @@ func (s *Store) Problems(zone Key) []dns.Problem {
 func newZoneCopies(zones map[Key]*zoneCopy) *zoneCopies {
 	var served []*dns.Zone
 	var views map[dns.Name][]ViewRule
+	var ecsZones map[dns.Name]bool
 	hasCountryViews := false
 	for k, c := range zones {
 		if k.View == "" {
 			if !c.head.disabled {
 				served = append(served, c.served)
+			}
+			if c.head.ecsEnabled {
+				if ecsZones == nil {
+					ecsZones = map[dns.Name]bool{}
+				}
+				ecsZones[k.Zone] = true
 			}
 			continue
 		}
@@ -103,6 +111,7 @@ func newZoneCopies(zones map[Key]*zoneCopy) *zoneCopies {
 			Priority:  c.viewData.Priority,
 			Networks:  c.viewNetworks,
 			Countries: c.viewCountries,
+			Private:   c.viewData.Private,
 			Zone:      c.served,
 		})
 	}
@@ -115,6 +124,7 @@ func newZoneCopies(zones map[Key]*zoneCopy) *zoneCopies {
 		zones:           zones,
 		served:          dns.NewZones(served),
 		views:           views,
+		ecsZones:        ecsZones,
 		hasCountryViews: hasCountryViews,
 	}
 }
