@@ -114,11 +114,16 @@ consultas DNS; quem usar views deve usar a rede do host.
 
 Em desenvolvimento, os segredos vêm de `.env.local`, ignorado pelo Git.
 
-### Versões
+### Versões e publicação completa
 
-1. `make check-full` passa.
+Toda versão produzida deve executar automaticamente o procedimento de **publicação completa** (D-0058):
+
+1. `make check-full` passa (ou `make check` nos ciclos definidos pelo plano).
 2. Teste de restauração de backup e teste de convivência com a versão anterior passam.
-3. O mantenedor cria a tag, gera os binários e a imagem, assina e publica.
+3. Enviar os commits para o branch `main` no GitHub (`git push origin main`).
+4. Criar a tag `v<versão>`, gerar os binários Linux `amd64` e `arm64` com `SHA256SUMS` (assinados quando houver chave) e publicar a release no GitHub marcada como `latest`.
+5. Publicar a imagem Docker multi-arch (`linux/amd64` e `linux/arm64`) no Docker Hub com as tags `tmsoftbrasil/udns-server:<versão>` e `tmsoftbrasil/udns-server:latest`.
+6. Depois de concluídas as publicações no GitHub e no Docker Hub, aplicar a versão nos servidores de desenvolvimento (`vps604` baixando o binário da release com conferência de `SHA256SUMS` e `vps603` puxando a imagem do Docker Hub), um servidor por vez (rolling upgrade), validando saúde (`/readyz`), DNS/DNSSEC e sincronização entre nós.
 
 Cada fase do plano gera uma versão (D-0050). A release no GitHub leva os binários Linux amd64 e arm64 e as somas
 SHA-256. Enquanto o usuário não fornecer a chave de assinatura, as versões saem sem assinatura. As versões 0.0.x,
@@ -169,4 +174,4 @@ Retenção de logs, backups e perfis em [004](004-dados-e-retencao.md).
 
 ## Decisões relacionadas
 
-D-0027, D-0028, D-0029, D-0033, D-0034, D-0035, D-0043
+D-0027, D-0028, D-0029, D-0033, D-0034, D-0035, D-0043, D-0050, D-0051, D-0058

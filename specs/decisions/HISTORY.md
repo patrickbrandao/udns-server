@@ -67,3 +67,4 @@ Perguntas em aberto ficam nas specs até haver uma decisão.
 | [D-0055](0055-importacao-universal-de-zonas.md) | Importação e exportação universal de zonas | aceita | cliente AXFR; reabrir núcleo para recursor/health-check/ECS/KSK+ZSK; só BIND |
 | [D-0056](0056-rede-firewall-e-exportacao-logs.md) | PROXY Protocol, Unix Domain Sockets, Firewall DNS e exportação de query logs | aceita | PROXY Protocol no DoT; firewall sincronizado no banco/API |
 | [D-0057](0057-produtividade-automacao-e-roteamento.md) | Produtividade de zonas, DNS UPDATE granular, Weighted RR, Auto-PTR e Templates | aceita | DNSSEC on-the-fly para Auto-PTR |
+| [D-0058](0058-publicacao-completa.md) | Publicação completa obrigatória a cada versão | aceita | implantar artefato local sem publicar; omitir `latest` no GitHub ou Docker Hub |
