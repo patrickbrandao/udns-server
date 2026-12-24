@@ -5,6 +5,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-24
+
+### Fixed
+
+- **API over HTTP/3 (`internal/api`):** Accept bodyless requests (`GET`, `DELETE`, and bodyless `POST` routes) when
+  served over HTTP/3 (`quic-go/http3`, RFC 9114), where requests without a `Content-Length` header arrive with
+  `ContentLength == -1` and an empty stream; probe 1 byte instead of rejecting `ContentLength != 0`, preserving
+  `400 Bad Request` rejection whenever any body bytes are actually sent. This fixes the web administration UI when
+  browsers upgrade to HTTP/3 via `Alt-Svc`.
+
 ## [0.11.0] - 2026-12-24
 
 Cumulative release delivering phases **F12 (`0.8.0`), F13 (`0.9.0`), F14 (`0.10.0`), and F15 (`0.11.0`)**:

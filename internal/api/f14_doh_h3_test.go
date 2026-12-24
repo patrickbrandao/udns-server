@@ -288,4 +288,42 @@ func TestF14DoHHTTP3AltSvcAndHotReload(t *testing.T) {
 			t.Errorf("export rejected valid transport=%s: %s", tr, res.raw)
 		}
 	}
+
+	// 6. Verify bodyless API routes work over real HTTP/3 (where quic-go/http3 sets ContentLength=-1)
+	// and still reject non-empty bodies with 400.
+	apiURL := fmt.Sprintf("https://127.0.0.1:%d/api/v1/openapi.json", port)
+	reqAPI, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, apiURL, nil)
+	resAPI, err := h3ClientB.Do(reqAPI)
+	if err != nil {
+		t.Fatalf("HTTP/3 GET /api/v1/openapi.json: %v", err)
+	}
+	_, _ = io.ReadAll(resAPI.Body)
+	_ = resAPI.Body.Close()
+	if resAPI.StatusCode != http.StatusOK || resAPI.ProtoMajor != 3 {
+		t.Fatalf("HTTP/3 GET /api/v1/openapi.json status=%d proto=%s, want 200 HTTP/3", resAPI.StatusCode, resAPI.Proto)
+	}
+	reqAPIBody, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, apiURL, bytes.NewReader([]byte("x")))
+	resAPIBody, err := h3ClientB.Do(reqAPIBody)
+	if err != nil {
+		t.Fatalf("HTTP/3 GET with body: %v", err)
+	}
+	_, _ = io.ReadAll(resAPIBody.Body)
+	_ = resAPIBody.Body.Close()
+	if resAPIBody.StatusCode != http.StatusBadRequest {
+		t.Fatalf("HTTP/3 GET with body status=%d, want 400", resAPIBody.StatusCode)
+	}
+
+	// Direct unit check for unknown ContentLength (-1) with empty vs non-empty body on a bodyless route.
+	hEmpty := (&call{method: http.MethodGet, path: "/me", session: admin}).request(t)
+	hEmpty.ContentLength = -1
+	hEmpty.Body = io.NopCloser(bytes.NewReader(nil))
+	if status, body := x.serveRaw(hEmpty); status != http.StatusOK {
+		t.Fatalf("GET /me with ContentLength=-1 and empty body: %d %v", status, body)
+	}
+	hNonEmpty := (&call{method: http.MethodGet, path: "/me", session: admin}).request(t)
+	hNonEmpty.ContentLength = -1
+	hNonEmpty.Body = io.NopCloser(bytes.NewReader([]byte("{}")))
+	if status, body := x.serveRaw(hNonEmpty); status != http.StatusBadRequest {
+		t.Fatalf("GET /me with ContentLength=-1 and non-empty body: %d %v", status, body)
+	}
 }

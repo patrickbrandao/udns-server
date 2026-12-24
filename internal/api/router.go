@@ -540,8 +540,17 @@ func isVersion(text string) bool {
 func (a *API) readBody(r *request) (free func(), err error) {
 	limit, length := r.route.body, r.http.ContentLength
 	if limit == 0 {
-		if length != 0 {
+		if length > 0 {
 			return nil, malformed("This request has no body.")
+		}
+		// HTTP/3 (RFC 9114) and chunked requests without Content-Length arrive with ContentLength == -1
+		// even when no body bytes are sent; probe 1 byte so empty bodies succeed while actual bodies fail.
+		if length < 0 && r.http.Body != nil {
+			var probe [1]byte
+			n, err := r.http.Body.Read(probe[:])
+			if n > 0 || (err != nil && err != io.EOF) {
+				return nil, malformed("This request has no body.")
+			}
 		}
 		return func() {}, nil
 	}
