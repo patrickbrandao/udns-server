@@ -5,6 +5,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-24
+
+Cumulative release delivering phases **F12 (`0.8.0`), F13 (`0.9.0`), F14 (`0.10.0`), and F15 (`0.11.0`)**:
+extended DNSSEC algorithms and formal RFC 6781/7583 CSK algorithm rollover (`D-0059`), EDNS Client Subnet RFC 7871
+(`D-0060`), native QUIC transports DoH over HTTP/3 and DoQ (`D-0061`), and Primary/Secondary zone transfers (AXFR, IXFR,
+XoT, XoQ, DNS NOTIFY, EDNS EXPIRE, ZONEMD), Update Forwarding, and RFC 9432 v2 Catalog Zones (`D-0062`).
+
 ### Added
 
 - **F12 (`0.8.0`) — Extended DNSSEC algorithms and formal RFC 6781/7583 CSK rollover (`D-0059`, `specs/006`):**
