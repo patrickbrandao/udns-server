@@ -93,6 +93,24 @@ func (z *Zone) Set(i int) RRset {
 	return z.nodes[n].sets[i-int(z.nodes[n].first)].RRset
 }
 
+// FindSet returns the exact RRset for (name, t) in the zone if present, in O(log N) time.
+func (z *Zone) FindSet(name Name, t Type) (RRset, bool) {
+	var buf keyBuffer
+	key, ok := appendKey(buf[:0], name.wire, z.name)
+	if !ok {
+		return RRset{}, false
+	}
+	ni, found := searchKey(z.keys, key)
+	if !found {
+		return RRset{}, false
+	}
+	si, ok := z.nodes[ni].search(t)
+	if !ok {
+		return RRset{}, false
+	}
+	return z.nodes[ni].sets[si].RRset, true
+}
+
 // NegativeTTL returns the TTL of the proof that something does not exist: the lowest of the one of
 // the SOA and of its last field (RFC 9077, section 3), as in a negative answer. It is false
 // when the zone has no SOA.

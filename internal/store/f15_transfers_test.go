@@ -355,7 +355,7 @@ func TestF15SecondaryZoneAndCatalogProducerStore(t *testing.T) {
 	if _, err := decodeDiffRRsets([]byte(`[{"o":"bad..name","t":1,"l":60,"d":[]}]`)); err == nil {
 		t.Fatal("invalid owner decodeDiffRRsets should fail")
 	}
-	if err := recordIXFRDiff(nil, name("x.example."), nil, nil, 1, 1, 0); err != nil {
+	if err := recordIXFRDiff(nil, name("x.example."), nil, nil, nil, 1, 1, 0); err != nil {
 		t.Fatalf("recordIXFRDiff nil/equal serial = %v", err)
 	}
 	if _, err := BuildCatalogRRsets(cat, []CatalogMember{{UniqueID: "bad..id", Zone: "x.example"}}, "", "", ""); err == nil {

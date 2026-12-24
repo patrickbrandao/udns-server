@@ -14,7 +14,7 @@ import (
 const (
 	errCertType = reason("must be a number from 0 to 65535, or a CERT type mnemonic")
 	errEUI48    = reason("must be 6 hexadecimal bytes separated by hyphens, such as 00-00-5e-00-53-2a")
-	errEUI64    = reason("must be 8 hexadecimal bytes separated by hyphens, such as 00-00-5e-ef-10-00-00-2a")
+	errEUI64    = reason("must be 8 hexadecimal bytes separated by hyphens (RFC 7043)")
 	errNodeID   = reason("must be 4 groups of 1 to 4 hexadecimal digits separated by colons")
 	errLOC      = reason("invalid LOC coordinates or precision (RFC 1876)")
 	errAPL      = reason("must be [!]afi:address/prefix, with afi 1 (IPv4) or 2 (IPv6)")
@@ -664,7 +664,7 @@ func checkHIP(data []byte) error {
 	}
 	hitLen := int(data[0])
 	pkLen := int(binary.BigEndian.Uint16(data[2:4]))
-	if hitLen == 0 || len(data) < 4+hitLen+pkLen {
+	if hitLen == 0 || pkLen == 0 || len(data) < 4+hitLen+pkLen {
 		return errDataShort
 	}
 	rest := data[4+hitLen+pkLen:]
@@ -700,7 +700,7 @@ func (p *dataParser) parseHIP(dst []byte) ([]byte, error) {
 		return nil, err
 	}
 	pk, err := base64.StdEncoding.Strict().DecodeString(pkStr)
-	if err != nil || len(pk) > 0xffff {
+	if err != nil || len(pk) == 0 || len(pk) > 0xffff {
 		return nil, errBase64
 	}
 	dst = append(dst, byte(len(hit)&0xff), byte(alg&0xff))

@@ -589,6 +589,17 @@ func (r *runner) verifyExactConvergence(ctx context.Context, nodes []nodeConfig,
 		var lines []string
 		for _, it := range items {
 			recs := slices.Clone(it.Records)
+			if it.Type == "SOA" {
+				// F15 (D-0062): monotonic SOA serial (max(unix_sec, prev+1)) is computed locally per
+				// node as batches are applied, so concurrent partitions/snapshots may yield local
+				// serials differing by a few increments while all authoritative zone data converges.
+				for i, rec := range recs {
+					if fields := strings.Fields(rec); len(fields) == 7 {
+						fields[2] = "<serial>"
+						recs[i] = strings.Join(fields, " ")
+					}
+				}
+			}
 			slices.Sort(recs)
 			lines = append(lines, fmt.Sprintf("%s|%s|%d|%v|%s", it.Name, it.Type, it.TTL, it.Active, strings.Join(recs, ",")))
 		}

@@ -34,6 +34,7 @@ const restricted = {
   "change DNSSEC":
     /^(Turn DNSSEC (on|off)|Confirm (the|that)|Change the (key|proof)|Cancel the key|Keep DNSSEC on).*$/,
   "turn logs on and off": /^Turn (query logging|debug mode) (on|off)$/,
+  "change zone settings": /^(Turn ECS (on|off)|Send NOTIFY|Resync now)$/,
   "change accounts":
     /^(New account|Save|Administrator|Give access|Make (editor|viewer) in .+|Remove access to .+|Reset password…|Deactivate|Activate|Delete account…)$/,
   "change the group": /^(Read again|Retire .+)$/,
@@ -112,7 +113,7 @@ export const rules = {
   },
   "/zones/:zone/settings": {
     heading: "{zone} Settings",
-    ...administratorOnly(["turn logs on and off", "delete the zone"]),
+    ...administratorOnly(["turn logs on and off", "change zone settings", "delete the zone"]),
   },
   "/account": { heading: "Your account", ...everybody([]) },
   "/password": { heading: "Change password", bare: true, ...everybody([]) },
@@ -147,7 +148,7 @@ export const states = [
   {
     path: "/zones/shop.example.com/settings",
     heading: "shop.example.com Settings",
-    can: ["turn logs on and off", "delete the zone"],
+    can: ["turn logs on and off", "change zone settings", "delete the zone"],
   },
   { path: "/zones/nothing.example", heading: "Zone not found", can: [] },
   { path: "/users/admin", heading: "Account admin", can: ["change accounts"] },

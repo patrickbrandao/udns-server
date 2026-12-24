@@ -149,3 +149,27 @@ func TestF15TSIGRequestAndChain(t *testing.T) {
 		prevMAC = nextMAC
 	}
 }
+
+func TestZoneFindSet(t *testing.T) {
+	origin, _ := ParseName("example.test.")
+	apexSOA, _ := ParseRRset(origin, TypeSOA, 300, []string{"ns1.example.test. hostmaster.example.test. 1 3600 600 86400 300"}, origin)
+	apexNS, _ := ParseRRset(origin, TypeNS, 300, []string{"ns1.example.test."}, origin)
+	wwwName, _ := ParseName("www.example.test.")
+	wwwA, _ := ParseRRset(wwwName, TypeA, 60, []string{"192.0.2.1"}, origin)
+	z, _ := NewZone(origin, []RRset{apexSOA, apexNS, wwwA})
+
+	if got, ok := z.FindSet(wwwName, TypeA); !ok || !got.Equal(&wwwA) {
+		t.Fatalf("FindSet(www, A) = (%v, %v), want match", got, ok)
+	}
+	if _, ok := z.FindSet(wwwName, TypeAAAA); ok {
+		t.Fatal("FindSet(www, AAAA) should not match")
+	}
+	missing, _ := ParseName("missing.example.test.")
+	if _, ok := z.FindSet(missing, TypeA); ok {
+		t.Fatal("FindSet(missing, A) should not match")
+	}
+	outside, _ := ParseName("other.org.")
+	if _, ok := z.FindSet(outside, TypeA); ok {
+		t.Fatal("FindSet(outside, A) should not match")
+	}
+}

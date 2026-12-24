@@ -539,7 +539,7 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 			z.after, found, err = s.patchZone(a.t, k, before, z.sets, nextSerial)
 		}
 		if err == nil && before != nil && !z.whole && len(z.sets) > 0 && z.after != before {
-			if err = recordIXFRDiff(a.t, k.Zone, before.zone, z.after.zone, before.serial, nextSerial, int64(r.newest.Time&0x7fffffffffffffff)); err != nil {
+			if err = recordIXFRDiff(a.t, k.Zone, before.zone, z.after.zone, z.sets, before.serial, nextSerial, int64(r.newest.Time&0x7fffffffffffffff)); err != nil {
 				return nil, nil, err
 			}
 		}

@@ -333,8 +333,8 @@ func deleteLocalSerialAndDiffs(t *txn, zone dns.Name) error {
 	return nil
 }
 
-func recordIXFRDiff(t *txn, zone dns.Name, before, after *dns.Zone, fromSerial, toSerial uint32, createdMS int64) error {
-	if before == nil || after == nil || fromSerial == toSerial {
+func recordIXFRDiff(t *txn, zone dns.Name, before, after *dns.Zone, changed []Key, fromSerial, toSerial uint32, createdMS int64) error {
+	if before == nil || after == nil || fromSerial == toSerial || len(changed) == 0 {
 		return nil
 	}
 	ok, err := hasTable(t, "local_ixfr_diff")
@@ -342,33 +342,42 @@ func recordIXFRDiff(t *txn, zone dns.Name, before, after *dns.Zone, fromSerial, 
 		return err
 	}
 	var removed, added []dns.RRset
-	beforeSets := zoneRRsetMap(before)
-	afterSets := zoneRRsetMap(after)
-
-	var refreshSec, retrySec uint32
-	for id, oldSet := range beforeSets {
-		newSet, exists := afterSets[id]
-		if !exists {
+	seen := make(map[SetID]struct{}, len(changed)+1)
+	checkKey := func(name dns.Name, typ dns.Type) {
+		id := SetID{Name: name.Lower(), Type: typ}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+		oldSet, hadOld := before.FindSet(name, typ)
+		newSet, hasNew := after.FindSet(name, typ)
+		switch {
+		case hadOld && !hasNew:
 			removed = append(removed, oldSet)
-		} else if !rrsetEqual(oldSet, newSet) {
+		case !hadOld && hasNew:
+			added = append(added, newSet)
+		case hadOld && hasNew && !rrsetEqual(oldSet, newSet):
 			removed = append(removed, oldSet)
 			added = append(added, newSet)
 		}
 	}
-	for id, newSet := range afterSets {
-		if id.Type == dns.TypeSOA && id.Name.Equal(zone) {
-			for r := range newSet.Records() {
-				if soa, err := dns.ReadSOA(r.Data); err == nil {
-					refreshSec, retrySec = soa.Refresh, soa.Retry
-				}
-			}
+	checkKey(zone, dns.TypeSOA)
+	for _, k := range changed {
+		if k.Kind != KindRRset {
+			continue
 		}
-		if _, exists := beforeSets[id]; !exists {
-			added = append(added, newSet)
-		}
+		checkKey(k.Name, k.Type)
 	}
 	if len(removed) == 0 && len(added) == 0 {
 		return nil
+	}
+	var refreshSec, retrySec uint32
+	if soaSet, hasSOA := after.FindSet(zone, dns.TypeSOA); hasSOA {
+		for r := range soaSet.Records() {
+			if soa, err := dns.ReadSOA(r.Data); err == nil {
+				refreshSec, retrySec = soa.Refresh, soa.Retry
+			}
+		}
 	}
 	remBytes, err := encodeDiffRRsets(removed)
 	if err != nil {
@@ -383,18 +392,6 @@ func recordIXFRDiff(t *txn, zone dns.Name, before, after *dns.Zone, fromSerial, 
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 	`, nameKey(zone), int64(fromSerial), int64(toSerial), createdMS, int64(refreshSec), int64(retrySec), remBytes, addBytes)
 	return err
-}
-
-func zoneRRsetMap(z *dns.Zone) map[SetID]dns.RRset {
-	out := make(map[SetID]dns.RRset, z.NumSets())
-	for i := range z.NumNames() {
-		n := z.NameAt(i)
-		for j := range n.NumSets() {
-			s := n.Set(j)
-			out[SetID{Name: s.Name.Lower(), Type: s.Type}] = s
-		}
-	}
-	return out
 }
 
 func rrsetEqual(a, b dns.RRset) bool {
