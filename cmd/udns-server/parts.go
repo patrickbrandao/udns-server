@@ -39,10 +39,14 @@ func (s *server) parts() []part {
 	certPart := part{"cannot start the HTTPS service", "https.listen", s.initCertificate}
 	if s.cfg.HTTPS.Listen == "" && s.cfg.DoT.Listen != "" {
 		certPart = part{"cannot start the DoT service", "dot.listen", s.initCertificate}
+	} else if s.cfg.HTTPS.Listen == "" && s.cfg.DoQ.Listen != "" {
+		certPart = part{"cannot start the DoQ service", "doq.listen", s.initCertificate}
 	}
 	dnsPart := part{"cannot start the DNS service", "dns.listen", s.startDNS}
 	if s.cfg.DNS.Listen == "" && s.cfg.DoT.Listen != "" {
 		dnsPart = part{"cannot start the DoT service", "dot.listen", s.startDNS}
+	} else if s.cfg.DNS.Listen == "" && s.cfg.DoQ.Listen != "" {
+		dnsPart = part{"cannot start the DoQ service", "doq.listen", s.startDNS}
 	}
 	return []part{
 		// Before the others, so that /healthz and /readyz answer while the zones are read.
@@ -189,7 +193,7 @@ func (s *server) signZones(ctx context.Context) error {
 // all off, nothing is started and DNS metrics remain absent.
 func (s *server) startDNS(ctx context.Context) error {
 	qlEnabled, dbgEnabled := s.initLoggingSwitches(ctx)
-	if s.cfg.DNS.Listen == "" && s.cfg.DoT.Listen == "" && !s.cfg.DoH.Enabled {
+	if s.cfg.DNS.Listen == "" && s.cfg.DoT.Listen == "" && s.cfg.DoQ.Listen == "" && !s.cfg.DoH.Enabled {
 		return nil
 	}
 	tsigKeys := newTSIGKeyLookup(s.db, &s.health, s.sys.now, s.logger)
@@ -220,13 +224,14 @@ func (s *server) startDNS(ctx context.Context) error {
 		Firewall:         fw,
 	})
 	s.responder = responder
-	if s.cfg.DNS.Listen == "" && s.cfg.DoT.Listen == "" {
+	if s.cfg.DNS.Listen == "" && s.cfg.DoT.Listen == "" && s.cfg.DoQ.Listen == "" {
 		s.registry.Register(metrics.DNSCollector(responder.DoHStats))
 		return nil
 	}
 	l, err := s.sys.listenDNS(ctx, dnsserver.Options{
 		Address:          s.cfg.DNS.Listen,
 		DoTAddress:       s.cfg.DoT.Listen,
+		DoQAddress:       s.cfg.DoQ.Listen,
 		TLSConfig:        s.dotTLSConfig(),
 		Handler:          responder.Respond,
 		Logger:           s.logger,
@@ -244,6 +249,9 @@ func (s *server) startDNS(ctx context.Context) error {
 	}
 	for _, a := range l.DoTAddrs() {
 		s.dotAddrs = append(s.dotAddrs, a.String())
+	}
+	for _, a := range l.DoQAddrs() {
+		s.doqAddrs = append(s.doqAddrs, a.String())
 	}
 	s.registry.Register(metrics.DNSCollector(func() dnsserver.Stats {
 		return dnsserver.MergeStats(l.Stats(), responder.DoHStats())

@@ -17,7 +17,7 @@ func DNSCollector(stats func() server.Stats) Collector {
 		for _, bound := range server.TimeBounds() {
 			bounds = append(bounds, bound.Seconds())
 		}
-		for _, transport := range []server.Transport{server.UDP, server.TCP, server.DoT, server.DoH} {
+		for _, transport := range []server.Transport{server.UDP, server.TCP, server.DoT, server.DoH, server.DoHH3, server.DoQ} {
 			t := s.Times[transport]
 			w.Distribution(bounds, t.Counts[:], t.Sum.Seconds(), L("transport", transport.String()))
 		}

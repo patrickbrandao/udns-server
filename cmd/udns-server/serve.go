@@ -127,6 +127,7 @@ type server struct {
 	geoip                *geoipHolder
 	dnsAddrs             []string
 	dotAddrs             []string
+	doqAddrs             []string
 	dnsListener          *dnsserver.Listener
 	tsigKeys             atomic.Pointer[tsigKeyLookup]
 	responder            *dnsserver.Responder
@@ -252,7 +253,9 @@ func (s *server) run(ctx context.Context) int {
 		s.logger.Info("started", ulog.String("version", v.Version), ulog.String("commit", v.Commit),
 			ulog.String("config", s.cfg.Path), ulog.String("defaults", s.opts.Profile.String()),
 			ulog.String("dns", strings.Join(s.dnsAddrs, ",")), ulog.String("dot", strings.Join(s.dotAddrs, ",")),
-			ulog.Bool("doh", s.cfg.DoH.Enabled), ulog.String("http", s.address("http")),
+			ulog.String("doq", strings.Join(s.doqAddrs, ",")), ulog.Bool("doh", s.cfg.DoH.Enabled),
+			ulog.Bool("doh_http3", s.cfg.DoH.Enabled && s.cfg.DoH.HTTP3 && s.cfg.HTTPS.Enabled()),
+			ulog.String("http", s.address("http")),
 			ulog.String("https", s.address("https")), ulog.String("sync", s.syncAddr),
 			ulog.String("metrics", s.metricsAddr), ulog.Int64("memory_limit_bytes", memory),
 			ulog.Int("pid", os.Getpid()))

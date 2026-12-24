@@ -489,9 +489,9 @@ func (a *API) exportQueries(r *request) (reply, error) {
 	if r.query.Has("transport") {
 		transportFilter = strings.ToLower(strings.TrimSpace(r.query.Get("transport")))
 		switch transportFilter {
-		case "udp", "tcp", "dot", "doh":
+		case "udp", "tcp", "dot", "doh", "doh-h3", "doq":
 		default:
-			return reply{}, malformed("transport must be udp, tcp, dot or doh.")
+			return reply{}, malformed("transport must be udp, tcp, dot, doh, doh-h3 or doq.")
 		}
 	}
 	var sinceTime, untilTime time.Time

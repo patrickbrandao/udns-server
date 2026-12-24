@@ -75,7 +75,7 @@ COPY --from=build --chown=0:0 --chmod=0555 /tmp/out/udns-server /usr/local/bin/u
 USER 10001:10001
 WORKDIR /data
 VOLUME ["/data"]
-EXPOSE 2053/udp 2053/tcp 2853/tcp 2080/tcp 2443/tcp 2054/tcp
+EXPOSE 2053/udp 2053/tcp 2853/tcp 2853/udp 2080/tcp 2443/tcp 2443/udp 2054/tcp
 STOPSIGNAL SIGTERM
 HEALTHCHECK --interval=10s --timeout=5s --start-period=10s --start-interval=1s --retries=3 \
     CMD ["/usr/local/bin/udns-server", "healthcheck"]

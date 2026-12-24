@@ -78,6 +78,10 @@ services:
       - "53:2053/tcp"
       - "80:2080/tcp"
       - "443:2443/tcp"
+      - "443:2443/udp"
+      # Uncomment to expose DNS over TLS (UDNS_DOT_LISTEN=:2853) and DNS over QUIC (UDNS_DOQ_LISTEN=:2853).
+      # - "853:2853/tcp"
+      # - "853:2853/udp"
       # Restrict TCP 2054 in your host firewall so only other group servers can connect.
       - "2054:2054/tcp"
       - "127.0.0.1:2055:2055/tcp"

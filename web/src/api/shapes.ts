@@ -390,6 +390,8 @@ const isTransport = oneOf<QueryEntry["transport"]>({
   tcp: true,
   dot: true,
   doh: true,
+  "doh-h3": true,
+  doq: true,
 });
 
 export const isQueryLog = pageOf(

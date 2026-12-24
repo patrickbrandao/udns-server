@@ -5578,7 +5578,9 @@
         "udp",
         "tcp",
         "dot",
-        "doh"
+        "doh",
+        "doh-h3",
+        "doq"
        ]
       }
      },
@@ -9591,7 +9593,9 @@
        "udp",
        "tcp",
        "dot",
-       "doh"
+       "doh",
+       "doh-h3",
+       "doq"
       ]
      },
      "zone": {

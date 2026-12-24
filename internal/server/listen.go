@@ -19,6 +19,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/quic-go/quic-go"
+
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/log"
 )
@@ -60,9 +62,15 @@ type Options struct {
 	// DoTAddress is the host:port of dot.listen, for DNS over TLS (RFC 7858). Without a host,
 	// it is every address of the machine, over IPv4 and IPv6. Empty disables DoT listening.
 	DoTAddress string
-	// TLSConfig configures TLS for DoTAddress. When DoTAddress is non-empty, TLSConfig must
-	// supply a certificate via GetCertificate, Certificates, or GetConfigForClient. The listener
-	// clones TLSConfig and enforces MinVersion >= TLS 1.2 and ALPN "dot" (specs/018).
+	// DoQAddress is the host:port of doq.listen, for DNS over QUIC (RFC 9250, D-0061). Without
+	// a host, it is every address of the machine, over IPv4 and IPv6. Empty disables DoQ listening.
+	DoQAddress string
+	// DoQStreamHandler optionally intercepts DoQ streams (used for XoQ zone transfers in F15).
+	DoQStreamHandler DoQStreamHandler
+	// TLSConfig configures TLS for DoTAddress and DoQAddress. When either is non-empty, TLSConfig
+	// must supply a certificate via GetCertificate, Certificates, or GetConfigForClient. The listener
+	// clones TLSConfig and enforces MinVersion >= TLS 1.2 + ALPN "dot" for DoT and TLS 1.3 + ALPN
+	// "doq" for DoQ (specs/018).
 	TLSConfig *tls.Config
 	// Handler answers the messages.
 	Handler Handler
@@ -192,13 +200,22 @@ type Listener struct {
 	dotDropTally     *tally   // for DoT updates rejected immediately when the update queue is full
 	tallies          []*tally // one for each goroutine that answers; they do not change after the start
 
-	udp          []*net.UDPConn
-	tcp          []*net.TCPListener
-	dot          []*net.TCPListener
-	tlsConfig    *tls.Config
-	proxyTrusted atomic.Pointer[[]netip.Prefix]
-	addrs        []netip.AddrPort
-	dotAddrs     []netip.AddrPort
+	udp              []*net.UDPConn
+	tcp              []*net.TCPListener
+	dot              []*net.TCPListener
+	doq              []*quic.Listener
+	doqUDP           []*net.UDPConn
+	tlsConfig        *tls.Config
+	doqTLSConfig     *tls.Config
+	doqLimiter       *limiter
+	doqTable         *doqConnTable
+	doqStreamHandler DoQStreamHandler
+	doqCancel        context.CancelFunc
+	doqWG            sync.WaitGroup
+	proxyTrusted     atomic.Pointer[[]netip.Prefix]
+	addrs            []netip.AddrPort
+	dotAddrs         []netip.AddrPort
+	doqAddrs         []netip.AddrPort
 
 	stop      sync.Once
 	closing   chan struct{} // closed when Shutdown begins
@@ -236,13 +253,20 @@ func prepareDoTConfig(src *tls.Config) (*tls.Config, error) {
 }
 
 func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
-	if o.Address == "" && o.DoTAddress == "" {
+	if o.Address == "" && o.DoTAddress == "" && o.DoQAddress == "" {
 		return nil, errors.New("listening address: missing address")
 	}
 	var tlsCfg *tls.Config
 	if o.DoTAddress != "" {
 		var err error
 		if tlsCfg, err = prepareDoTConfig(o.TLSConfig); err != nil {
+			return nil, err
+		}
+	}
+	var doqTLSCfg *tls.Config
+	if o.DoQAddress != "" {
+		var err error
+		if doqTLSCfg, err = prepareDoQConfig(o.TLSConfig); err != nil {
 			return nil, err
 		}
 	}
@@ -271,17 +295,31 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 		dotLim = newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now)
 		dotGate = newDoTHandshakeGate(t.dotHandshakes, t.dotHandshakesPerSource)
 	}
+	var doqLim *limiter
+	var doqTab *doqConnTable
+	var doqCtx context.Context
+	var doqCancel context.CancelFunc
+	if o.DoQAddress != "" {
+		doqLim = newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now)
+		doqTab = newDoQConnTable(t.conns, t.perSource)
+		doqCtx, doqCancel = context.WithCancel(context.WithoutCancel(ctx))
+	}
 	l := &Listener{
 		handler: o.Handler, log: o.Logger, tuning: t,
 		limiter:          newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now),
 		tcpUpdateLimiter: tcpUpdateLim,
 		dotLimiter:       dotLim,
 		dotHandshakeGate: dotGate,
+		doqLimiter:       doqLim,
+		doqTable:         doqTab,
+		doqStreamHandler: o.DoQStreamHandler,
+		doqCancel:        doqCancel,
 		updateGate:       newUpdateQueueGate(t.updateQueuePerSource),
 		conns:            newConnTable(t),
 		jobs:             make(chan job),
 		updates:          make(chan updateJob, t.updateQueue),
 		tlsConfig:        tlsCfg,
+		doqTLSConfig:     doqTLSCfg,
 		closing:          make(chan struct{}),
 		done:             make(chan struct{}),
 	}
@@ -294,6 +332,12 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 	}
 	if o.DoTAddress != "" {
 		if err := l.openDoT(ctx, o.DoTAddress); err != nil {
+			l.closeSockets()
+			return nil, err
+		}
+	}
+	if o.DoQAddress != "" {
+		if err := l.openDoQ(ctx, o.DoQAddress); err != nil {
 			l.closeSockets()
 			return nil, err
 		}
@@ -323,6 +367,10 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 	}
 	for _, ln := range l.dot {
 		l.producers.Go(func() { l.accept(ln, l.tlsConfig) })
+	}
+	for _, ql := range l.doq {
+		doqTally := l.newTally(DoQ)
+		l.producers.Go(func() { l.acceptDoQ(doqCtx, ql, doqTally) })
 	}
 	return l, nil
 }
@@ -479,6 +527,9 @@ func (l *Listener) Addrs() []netip.AddrPort { return append([]netip.AddrPort(nil
 // DoTAddrs returns the addresses that are being listened on for DNS over TLS (RFC 7858).
 func (l *Listener) DoTAddrs() []netip.AddrPort { return append([]netip.AddrPort(nil), l.dotAddrs...) }
 
+// DoQAddrs returns the addresses that are being listened on for DNS over QUIC (RFC 9250).
+func (l *Listener) DoQAddrs() []netip.AddrPort { return append([]netip.AddrPort(nil), l.doqAddrs...) }
+
 // Shutdown stops receiving, sends the answers to the messages that were already received, waits for
 // the clients to have them, and closes everything. When ctx ends first, it closes the connections as they are and returns the
 // error of ctx; a Handler that is still running is left behind. It can be called more than once.
@@ -494,9 +545,19 @@ func (l *Listener) Shutdown(ctx context.Context) error {
 		for _, ln := range l.dot {
 			_ = ln.Close()
 		}
+		if l.doqCancel != nil {
+			l.doqCancel()
+		}
+		for _, ql := range l.doq {
+			_ = ql.Close()
+		}
+		if l.doqTable != nil {
+			l.doqTable.closeAll()
+		}
 		l.conns.stop()
 		go func() {
 			l.producers.Wait()
+			l.doqWG.Wait()
 			close(l.jobs)
 			close(l.updates)
 			l.workers.Wait()
@@ -526,6 +587,12 @@ func (l *Listener) closeSockets() {
 	}
 	for _, ln := range l.dot {
 		_ = ln.Close()
+	}
+	for _, ql := range l.doq {
+		_ = ql.Close()
+	}
+	for _, u := range l.doqUDP {
+		_ = u.Close()
 	}
 }
 

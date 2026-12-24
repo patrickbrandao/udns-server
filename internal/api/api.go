@@ -81,6 +81,12 @@ type DoHResponder interface {
 	RespondDoH(ctx context.Context, source netip.Addr, port uint16, query []byte) (reply []byte, limited bool, ok bool)
 }
 
+// DoHHTTP3Responder is an optional extension of DoHResponder for HTTP/3 requests (RFC 9114, D-0061)
+// so query logs and metrics record transport "doh-h3". *server.Responder implements this interface.
+type DoHHTTP3Responder interface {
+	RespondDoHHTTP3(ctx context.Context, source netip.Addr, port uint16, query []byte) (reply []byte, limited bool, ok bool)
+}
+
 // BackupStatus describes the current state of automatic backups for GET /status warnings.
 type BackupStatus struct {
 	Enabled   bool

@@ -155,7 +155,7 @@ type serviceFailure struct {
 // start so DoT can share the certificate, HTTP-01 challenges can be mounted on http.listen
 // and GET /status can report certificate status (specs/003, specs/018).
 func (s *server) initCertificate(context.Context) error {
-	if s.cfg.HTTPS.Listen == "" && s.cfg.DoT.Listen == "" {
+	if s.cfg.HTTPS.Listen == "" && s.cfg.DoT.Listen == "" && s.cfg.DoQ.Listen == "" {
 		return nil
 	}
 	if s.cfg.HTTPS.CertFile != "" {
@@ -425,9 +425,21 @@ func (s *server) serveAPI(ctx context.Context, name, address string, t *tls.Conf
 	if name == "http" && s.acme != nil {
 		handler = s.acme.WrapHTTPHandler(handler)
 	}
+	var h3Conn net.PacketConn
+	useHTTP3 := name == "https" && t != nil && s.cfg.DoH.Enabled && s.cfg.DoH.HTTP3
+	if useHTTP3 {
+		var lc net.ListenConfig
+		pc, perr := lc.ListenPacket(ctx, "udp", ln.Addr().String())
+		if perr != nil {
+			_ = ln.Close()
+			return fmt.Errorf("HTTP/3 UDP %s: %w", ln.Addr().String(), perr)
+		}
+		h3Conn = pc
+	}
 	srv := api.Serve(ctx, ln, api.ServerOptions{
-		Handler: handler, TLS: t, Trusted: s.api.IsProxy, ErrorLog: stdlog.New(newHTTPErrorLog(s.logger, strings.ToUpper(name)+" service"), "", 0),
-		Failed: func(err error) { s.failures <- serviceFailure{strings.ToUpper(name) + " service", err} },
+		Handler: handler, TLS: t, HTTP3: useHTTP3, HTTP3Conn: h3Conn, Trusted: s.api.IsProxy,
+		ErrorLog: stdlog.New(newHTTPErrorLog(s.logger, strings.ToUpper(name)+" service"), "", 0),
+		Failed:   func(err error) { s.failures <- serviceFailure{strings.ToUpper(name) + " service", err} },
 	})
 	s.services = append(s.services, service{name, srv, ln.Addr().String()})
 	s.listeners = append(s.listeners, listener{strings.ToUpper(name) + " service", func(stopCtx context.Context) error {

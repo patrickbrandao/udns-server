@@ -2773,7 +2773,7 @@ paths:
           description: Only the queries received over this transport.
           schema:
             type: string
-            enum: [udp, tcp, dot, doh]
+            enum: [udp, tcp, dot, doh, doh-h3, doq]
         - name: since
           in: query
           description: Only queries at or after this RFC 3339 timestamp.
@@ -4820,7 +4820,7 @@ components:
         port: { type: integer, minimum: 0, maximum: 65535 }
         transport:
           type: string
-          enum: [udp, tcp, dot, doh]
+          enum: [udp, tcp, dot, doh, doh-h3, doq]
         zone:
           description: The zone that answered, or `null` when the name is of none.
           oneOf: [{ $ref: "#/components/schemas/DnsName" }, { type: "null" }]

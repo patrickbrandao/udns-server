@@ -161,9 +161,17 @@ func (t *tally) add(typ dns.Type, rcode dns.RCode, took time.Duration) {
 // Stats returns the counters.
 func (l *Listener) Stats() Stats {
 	s := l.conns.stats()
+	if l.doqTable != nil {
+		doqOpen, doqRefused := l.doqTable.stats()
+		s.Connections += doqOpen
+		s.ConnectionsRefused += doqRefused
+	}
 	s.AnswersTruncated, s.AnswersDropped = l.limiter.truncated.Load(), l.limiter.dropped.Load()
 	if l.dotLimiter != nil {
 		s.AnswersDropped += l.dotLimiter.dropped.Load()
+	}
+	if l.doqLimiter != nil {
+		s.AnswersDropped += l.doqLimiter.dropped.Load()
 	}
 	if l.tcpUpdateLimiter != nil {
 		s.AnswersDropped += l.tcpUpdateLimiter.dropped.Load()

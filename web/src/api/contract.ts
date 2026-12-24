@@ -350,7 +350,7 @@ export interface QueryEntry {
   /** Bytes of the answer. */
   size: number;
   time: string;
-  transport: "udp" | "tcp" | "dot" | "doh";
+  transport: "udp" | "tcp" | "dot" | "doh" | "doh-h3" | "doq";
   type: string;
   /** The view that answered, or `null` for the default one. */
   view: string | null;

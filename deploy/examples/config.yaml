@@ -98,11 +98,22 @@ dot:
   listen: ""
   # listen: ":853"
 
+doq:
+  # Address of DNS over QUIC (RFC 9250, UDP, ALPN "doq"); "" turns DoQ off.
+  # Requires a TLS certificate (https.cert_file and https.key_file, or
+  # https.acme.enabled). May share port 853/2853 with dot.listen (TCP vs UDP).
+  # Example: ":853" on a host, ":2853" in the Docker image.
+  listen: ""
+  # listen: ":853"
+
 doh:
   # Serve DNS over HTTPS (RFC 8484) at /dns-query on the HTTP/HTTPS server.
   # Requires http.listen or https.listen. In production, use HTTPS or a
   # trusted reverse proxy (http.trusted_proxies).
   enabled: false
+  # Also serve /dns-query over HTTP/3 (RFC 9114, QUIC/UDP on https.listen)
+  # and announce Alt-Svc on H1/H2 responses when HTTPS and DoH are active.
+  http3: true
 
 sync:
   # Address of the synchronization service. Restrict this port to the other

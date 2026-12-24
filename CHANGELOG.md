@@ -26,6 +26,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
     lookup (`CountryPrefix`) for RFC 7871 `SCOPE PREFIX-LENGTH`, `SOURCE=0` -> `SCOPE=0` echoing, conditional `ecs`
     query-log field (and CSV/NDJSON export), MCP `ecs_enabled`, and Web UI controls (`SettingsPage`, `ViewsPage`,
     `QueriesPage`).
+- **F14 (`0.10.0`) — Native QUIC transports: DoH over HTTP/3 and DoQ (`D-0061`, `specs/018`, `specs/003`, `specs/016`):**
+  - Added `github.com/quic-go/quic-go` exclusively as QUIC/HTTP/3 transport layer (keeping DNS protocol 100% in-house, `D-0024`),
+    updating the dependency allowlist (`deps_test.go`) and embedded third-party license notices.
+  - Implemented DoH over HTTP/3 (RFC 8484 + RFC 9114) at `/dns-query` on the UDP port of `https.listen` with `Alt-Svc`
+    announcement, `doh.http3` (`UDNS_DOH_HTTP3`, default `true`), TLS 1.3, 0-RTT disabled, and live cert hot-reload.
+  - Implemented DoQ (RFC 9250) on `doq.listen` (`UDNS_DOQ_LISTEN`, UDP, ALPN `doq`, `:853` / `:2853` in image) with
+    2-byte length framing per bidirectional stream, `IdleTimeout = 60s`, `100` concurrent streams/conn, connection and
+    rate limits, live cert hot-reload without dropping active sessions, and 0-RTT disabled.
+  - Exposed `doq` and `doh-h3` transports in query logs, `/query-log/export`, OpenAPI contract, Web UI, Prometheus
+    metrics (`udns_dns_answers_total`, `udns_dns_answer_seconds`), `Dockerfile`, and `deploy/` examples.
 
 ## [0.3.12] - 2026-12-22
 

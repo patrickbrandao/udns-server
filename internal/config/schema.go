@@ -103,8 +103,12 @@ func listenField(key, env string, def func(defaults) string, p func(*Config) *st
 }
 
 func boolField(key, env string, p func(*Config) *bool) field {
+	return boolFieldDefault(key, env, "false", p)
+}
+
+func boolFieldDefault(key, env, def string, p func(*Config) *bool) field {
 	return field{
-		key: key, env: env, tag: "!!bool", def: constant("false"),
+		key: key, env: env, tag: "!!bool", def: constant(def),
 		set: func(c *Config, v string) error {
 			b, err := parseBool(v)
 			*p(c) = b
@@ -398,8 +402,12 @@ var fields = []field{
 
 	listenField("dot.listen", "UDNS_DOT_LISTEN", constant(""),
 		func(c *Config) *string { return &c.DoT.Listen }),
+	listenField("doq.listen", "UDNS_DOQ_LISTEN", constant(""),
+		func(c *Config) *string { return &c.DoQ.Listen }),
 	boolField("doh.enabled", "UDNS_DOH_ENABLED",
 		func(c *Config) *bool { return &c.DoH.Enabled }),
+	boolFieldDefault("doh.http3", "UDNS_DOH_HTTP3", "true",
+		func(c *Config) *bool { return &c.DoH.HTTP3 }),
 
 	listenField("sync.listen", "UDNS_SYNC_LISTEN", constant(":2054"), func(c *Config) *string { return &c.Sync.Listen }),
 	remoteListField("sync.advertise", "UDNS_SYNC_ADVERTISE", func(c *Config) *[]string { return &c.Sync.Advertise }),

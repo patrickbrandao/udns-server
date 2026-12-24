@@ -88,6 +88,7 @@ var allowedExternal = []string{
 	"golang.org/x/crypto",
 	"go.yaml.in/yaml/v4",          // YAML reader, chosen in task 003
 	"github.com/cloudflare/circl", // Ed448 in internal/dnssec only (D-0059)
+	"github.com/quic-go/quic-go",  // QUIC / HTTP/3 transport layer only (D-0061)
 }
 
 // nativeExts are the files, besides Go files, that the go command compiles or links into

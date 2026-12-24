@@ -20,6 +20,8 @@ func TestDNSCollector(t *testing.T) {
 				{Transport: server.TCP, Type: "other", RCode: "REFUSED", Count: 1},
 				{Transport: server.DoT, Type: "AAAA", RCode: "NOERROR", Count: 2},
 				{Transport: server.DoH, Type: "TXT", RCode: "NXDOMAIN", Count: 4},
+				{Transport: server.DoHH3, Type: "A", RCode: "NOERROR", Count: 1},
+				{Transport: server.DoQ, Type: "AAAA", RCode: "NOERROR", Count: 3},
 			},
 		}
 		s.Times[server.UDP].Counts[0], s.Times[server.UDP].Counts[2] = 5, 3
@@ -28,6 +30,8 @@ func TestDNSCollector(t *testing.T) {
 		s.Times[server.TCP].Counts[13], s.Times[server.TCP].Sum = 1, time.Second
 		s.Times[server.DoT].Counts[1], s.Times[server.DoT].Sum = 2, 40*time.Microsecond
 		s.Times[server.DoH].Counts[6], s.Times[server.DoH].Sum = 4, 3*time.Millisecond
+		s.Times[server.DoHH3].Counts[5], s.Times[server.DoHH3].Sum = 1, 500*time.Microsecond
+		s.Times[server.DoQ].Counts[3], s.Times[server.DoQ].Sum = 3, 250*time.Microsecond
 		return s
 	}))
 	want := `# HELP udns_dns_answers_total DNS answers sent, by transport, type of the question and response code.
@@ -36,6 +40,8 @@ udns_dns_answers_total{transport="udp",type="A",rcode="NOERROR"} 9
 udns_dns_answers_total{transport="tcp",type="other",rcode="REFUSED"} 1
 udns_dns_answers_total{transport="dot",type="AAAA",rcode="NOERROR"} 2
 udns_dns_answers_total{transport="doh",type="TXT",rcode="NXDOMAIN"} 4
+udns_dns_answers_total{transport="doh-h3",type="A",rcode="NOERROR"} 1
+udns_dns_answers_total{transport="doq",type="AAAA",rcode="NOERROR"} 3
 # HELP udns_dns_answer_seconds Time from a whole query to its answer, by transport.
 # TYPE udns_dns_answer_seconds histogram
 udns_dns_answer_seconds_bucket{transport="udp",le="1e-05"} 5
@@ -106,6 +112,40 @@ udns_dns_answer_seconds_bucket{transport="doh",le="1"} 4
 udns_dns_answer_seconds_bucket{transport="doh",le="+Inf"} 4
 udns_dns_answer_seconds_sum{transport="doh"} 0.003
 udns_dns_answer_seconds_count{transport="doh"} 4
+udns_dns_answer_seconds_bucket{transport="doh-h3",le="1e-05"} 0
+udns_dns_answer_seconds_bucket{transport="doh-h3",le="2.5e-05"} 0
+udns_dns_answer_seconds_bucket{transport="doh-h3",le="5e-05"} 0
+udns_dns_answer_seconds_bucket{transport="doh-h3",le="0.0001"} 0
+udns_dns_answer_seconds_bucket{transport="doh-h3",le="0.00025"} 0
+udns_dns_answer_seconds_bucket{transport="doh-h3",le="0.0005"} 1
+udns_dns_answer_seconds_bucket{transport="doh-h3",le="0.001"} 1
+udns_dns_answer_seconds_bucket{transport="doh-h3",le="0.0025"} 1
+udns_dns_answer_seconds_bucket{transport="doh-h3",le="0.005"} 1
+udns_dns_answer_seconds_bucket{transport="doh-h3",le="0.01"} 1
+udns_dns_answer_seconds_bucket{transport="doh-h3",le="0.025"} 1
+udns_dns_answer_seconds_bucket{transport="doh-h3",le="0.05"} 1
+udns_dns_answer_seconds_bucket{transport="doh-h3",le="0.1"} 1
+udns_dns_answer_seconds_bucket{transport="doh-h3",le="1"} 1
+udns_dns_answer_seconds_bucket{transport="doh-h3",le="+Inf"} 1
+udns_dns_answer_seconds_sum{transport="doh-h3"} 0.0005
+udns_dns_answer_seconds_count{transport="doh-h3"} 1
+udns_dns_answer_seconds_bucket{transport="doq",le="1e-05"} 0
+udns_dns_answer_seconds_bucket{transport="doq",le="2.5e-05"} 0
+udns_dns_answer_seconds_bucket{transport="doq",le="5e-05"} 0
+udns_dns_answer_seconds_bucket{transport="doq",le="0.0001"} 3
+udns_dns_answer_seconds_bucket{transport="doq",le="0.00025"} 3
+udns_dns_answer_seconds_bucket{transport="doq",le="0.0005"} 3
+udns_dns_answer_seconds_bucket{transport="doq",le="0.001"} 3
+udns_dns_answer_seconds_bucket{transport="doq",le="0.0025"} 3
+udns_dns_answer_seconds_bucket{transport="doq",le="0.005"} 3
+udns_dns_answer_seconds_bucket{transport="doq",le="0.01"} 3
+udns_dns_answer_seconds_bucket{transport="doq",le="0.025"} 3
+udns_dns_answer_seconds_bucket{transport="doq",le="0.05"} 3
+udns_dns_answer_seconds_bucket{transport="doq",le="0.1"} 3
+udns_dns_answer_seconds_bucket{transport="doq",le="1"} 3
+udns_dns_answer_seconds_bucket{transport="doq",le="+Inf"} 3
+udns_dns_answer_seconds_sum{transport="doq"} 0.00025
+udns_dns_answer_seconds_count{transport="doq"} 3
 # HELP udns_dns_tcp_connections Open TCP and DoT connections to the DNS service.
 # TYPE udns_dns_tcp_connections gauge
 udns_dns_tcp_connections 3

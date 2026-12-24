@@ -9,8 +9,8 @@ import (
 // reloadableKeys lists the configuration keys that SIGHUP can apply without
 // restarting the server (specs/008, specs/016, specs/017, D-0053).
 //
-// Keys not in this list — including dot.listen and doh.enabled — require a
-// process restart to take effect.
+// Keys not in this list — including dot.listen, doq.listen, doh.enabled and doh.http3 —
+// require a process restart to take effect.
 var reloadableKeys = []string{
 	"dns.proxy_protocol",
 	"dns.firewall",

@@ -52,6 +52,7 @@ func (l *loader) validate() {
 
 	l.validateHTTPS()
 	l.validateDoT()
+	l.validateDoQ()
 	l.validateDoH()
 	l.validateSync()
 	l.validateAdmin()
@@ -78,14 +79,14 @@ func (l *loader) validate() {
 
 // servingKeys are the listening addresses of the services that make a server useful.
 // The metrics address is left out: alone, it serves nothing (D-0053).
-var servingKeys = []string{"dns.listen", "dot.listen", "http.listen", "https.listen", "sync.listen"}
+var servingKeys = []string{"dns.listen", "dot.listen", "doq.listen", "http.listen", "https.listen", "sync.listen"}
 
 // validateServices refuses a server with every service turned off and warns about a
 // service turned off while the rest of the configuration expects it (D-0053).
 func (l *loader) validateServices() {
 	c := l.cfg
-	if c.DNS.Listen == "" && c.DoT.Listen == "" && c.HTTP.Listen == "" && c.HTTPS.Listen == "" && c.Sync.Listen == "" {
-		msg := "every service is off: the DNS, DoT, HTTP, HTTPS and synchronization addresses are all empty, so the " +
+	if c.DNS.Listen == "" && c.DoT.Listen == "" && c.DoQ.Listen == "" && c.HTTP.Listen == "" && c.HTTPS.Listen == "" && c.Sync.Listen == "" {
+		msg := "every service is off: the DNS, DoT, DoQ, HTTP, HTTPS and synchronization addresses are all empty, so the " +
 			"server has nothing to serve; set at least one of them"
 		if l.fromVariable(servingKeys...) {
 			msg += ". An empty UDNS_*_LISTEN variable turns its service off: in Docker Compose, ${VAR:-} passes " +
@@ -96,7 +97,7 @@ func (l *loader) validateServices() {
 		// The warnings below would only repeat the error.
 		return
 	}
-	if c.DNS.Listen == "" && c.DoT.Listen == "" && !c.DoH.Enabled {
+	if c.DNS.Listen == "" && c.DoT.Listen == "" && c.DoQ.Listen == "" && !c.DoH.Enabled {
 		l.warn("dns.listen is empty (set in %s): the DNS service is off, and this server answers no DNS queries",
 			l.where("dns.listen"))
 	}
@@ -104,7 +105,7 @@ func (l *loader) validateServices() {
 		l.warn("sync.listen is empty (set in %s) while sync.peers is set: this server connects to the other "+
 			"servers, but they cannot connect to it", l.where("sync.listen"))
 	}
-	if c.HTTPS.Listen == "" && c.DoT.Listen == "" && c.HTTPS.CertFile != "" && c.HTTPS.KeyFile != "" {
+	if c.HTTPS.Listen == "" && c.DoT.Listen == "" && c.DoQ.Listen == "" && c.HTTPS.CertFile != "" && c.HTTPS.KeyFile != "" {
 		l.warn("https.listen is empty (set in %s) while https.cert_file and https.key_file are set: the HTTPS "+
 			"service is off, and the certificate is not used", l.where("https.listen"))
 	}
@@ -140,8 +141,8 @@ func (l *loader) validateHTTPS() {
 		l.combination("ACME directory URL must use https://",
 			[]string{"https.acme.enabled", "https.acme.directory"})
 	}
-	if h.Listen == "" && l.cfg.DoT.Listen == "" {
-		l.combination("ACME issues the certificate of the HTTPS or DoT service, which are both off", []string{"https.acme.enabled", "https.listen"})
+	if h.Listen == "" && l.cfg.DoT.Listen == "" && l.cfg.DoQ.Listen == "" {
+		l.combination("ACME issues the certificate of the HTTPS, DoT or DoQ service, which are all off", []string{"https.acme.enabled", "https.listen"})
 	} else if h.Listen == "" && l.cfg.HTTP.Listen == "" {
 		l.combination("ACME requires http.listen (HTTP-01) or https.listen (TLS-ALPN-01) to solve validation challenges",
 			[]string{"https.acme.enabled", "http.listen", "https.listen"})
@@ -156,6 +157,17 @@ func (l *loader) validateDoT() {
 	if (h.CertFile == "" || h.KeyFile == "") && !h.ACME.Enabled {
 		l.combination("DoT requires a TLS certificate; configure https.cert_file and https.key_file, or enable https.acme.enabled",
 			[]string{"dot.listen"})
+	}
+}
+
+func (l *loader) validateDoQ() {
+	if l.cfg.DoQ.Listen == "" {
+		return
+	}
+	h := l.cfg.HTTPS
+	if (h.CertFile == "" || h.KeyFile == "") && !h.ACME.Enabled {
+		l.combination("DoQ requires a TLS certificate; configure https.cert_file and https.key_file, or enable https.acme.enabled",
+			[]string{"doq.listen"})
 	}
 }
 
@@ -284,6 +296,32 @@ func (l *loader) validateListeners() {
 			}
 		}
 		ls = append(ls, listener{key: s.key, host: host, port: port})
+	}
+
+	// Check UDP port collisions between dns.listen, doq.listen, and https.listen (when DoH HTTP/3 is active).
+	var udpListeners []listener
+	udpCandidates := []struct{ key, addr string }{
+		{"dns.listen", c.DNS.Listen},
+		{"doq.listen", c.DoQ.Listen},
+	}
+	if c.DoH.Enabled && c.DoH.HTTP3 && c.HTTPS.Enabled() {
+		udpCandidates = append(udpCandidates, struct{ key, addr string }{"https.listen", c.HTTPS.Listen})
+	}
+	for _, s := range udpCandidates {
+		if s.addr == "" {
+			continue
+		}
+		host, port, err := splitHostPort(s.addr)
+		if err != nil {
+			continue
+		}
+		for _, other := range udpListeners {
+			if other.port == port && overlap(other.host, host) {
+				l.combination("both services use the same UDP port on overlapping addresses",
+					[]string{other.key, s.key})
+			}
+		}
+		udpListeners = append(udpListeners, listener{key: s.key, host: host, port: port})
 	}
 
 	if c.Metrics.Listen != "" {

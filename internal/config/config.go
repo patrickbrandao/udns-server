@@ -26,6 +26,7 @@ type Config struct {
 	HTTP      HTTP
 	HTTPS     HTTPS
 	DoT       DoT
+	DoQ       DoQ
 	DoH       DoH
 	Sync      Sync
 	Admin     Admin
@@ -128,10 +129,24 @@ func (d DoT) Enabled() bool {
 	return d.Listen != ""
 }
 
-// DoH configures DNS over HTTPS (RFC 8484, specs/018, D-0053).
+// DoQ configures DNS over QUIC (RFC 9250, specs/018, D-0061).
+type DoQ struct {
+	// Listen is the UDP address of the DoQ service; "" turns it off.
+	Listen string
+}
+
+// Enabled reports whether the DoQ service is configured to listen.
+func (d DoQ) Enabled() bool {
+	return d.Listen != ""
+}
+
+// DoH configures DNS over HTTPS (RFC 8484, specs/018, D-0053, D-0061).
 type DoH struct {
 	// Enabled turns on /dns-query on the HTTP/HTTPS server.
 	Enabled bool
+	// HTTP3 enables DoH over HTTP/3 (RFC 9114) on UDP of https.listen with Alt-Svc when
+	// HTTPS and DoH are active (default true, D-0061).
+	HTTP3 bool
 }
 
 // Sync configures the synchronization with the other servers of the group (specs/008).

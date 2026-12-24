@@ -93,11 +93,15 @@ const (
 	TCP
 	DoT
 	DoH
+	DoHH3
+	DoQ
 	transports = iota // how many there are
 
-	// TransportDoT and TransportDoH are explicit aliases for DoT and DoH (specs/018).
-	TransportDoT = DoT
-	TransportDoH = DoH
+	// TransportDoT, TransportDoH, TransportDoHH3 and TransportDoQ are explicit aliases (specs/018).
+	TransportDoT   = DoT
+	TransportDoH   = DoH
+	TransportDoHH3 = DoHH3
+	TransportDoQ   = DoQ
 )
 
 // String returns the name of the transport, in lower case.
@@ -111,6 +115,10 @@ func (t Transport) String() string {
 		return "dot"
 	case DoH:
 		return "doh"
+	case DoHH3:
+		return "doh-h3"
+	case DoQ:
+		return "doq"
 	default:
 		return "tcp"
 	}
@@ -216,6 +224,7 @@ type Responder struct {
 	updateTimeout time.Duration
 	dohLimiter    *limiter
 	dohTally      *tally
+	dohH3Tally    *tally
 
 	dohUpdateSlots      chan struct{}
 	dohUpdateQueueLimit int32
@@ -260,6 +269,7 @@ func NewResponderWithOptions(o ResponderOptions) *Responder {
 		updateTimeout:            defaultUpdateTimeout,
 		dohLimiter:               newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, now),
 		dohTally:                 &tally{transport: DoH},
+		dohH3Tally:               &tally{transport: DoHH3},
 		dohUpdateSlots:           make(chan struct{}, updateWorkers),
 		dohUpdateQueueLimit:      updateQueue,
 		zoneQueryLog:             o.ZoneQueryLog,
@@ -394,6 +404,16 @@ func getDoHBuffer() *[dns.MaxMessageLen]byte {
 // reply (too short, oversized, a DNS response packet, or canceled context), it returns
 // (nil, false, false).
 func (r *Responder) RespondDoH(ctx context.Context, source netip.Addr, port uint16, query []byte) (reply []byte, limited bool, ok bool) {
+	return r.respondDoHTransport(ctx, source, port, query, DoH)
+}
+
+// RespondDoHHTTP3 answers a wire-format DNS query received over HTTP/3 (RFC 8484 + RFC 9114, D-0061),
+// recording query logs and Prometheus metrics under transport "doh-h3".
+func (r *Responder) RespondDoHHTTP3(ctx context.Context, source netip.Addr, port uint16, query []byte) (reply []byte, limited bool, ok bool) {
+	return r.respondDoHTransport(ctx, source, port, query, DoHH3)
+}
+
+func (r *Responder) respondDoHTransport(ctx context.Context, source netip.Addr, port uint16, query []byte, transport Transport) (reply []byte, limited bool, ok bool) {
 	if ctx.Err() != nil {
 		return nil, false, false
 	}
@@ -438,7 +458,7 @@ func (r *Responder) RespondDoH(ctx context.Context, source netip.Addr, port uint
 			Message:   query,
 			Source:    src,
 			Port:      port,
-			Transport: DoH,
+			Transport: transport,
 		})
 	}
 	if rep.Message == nil {
@@ -452,7 +472,11 @@ func (r *Responder) RespondDoH(ctx context.Context, source netip.Addr, port uint
 	}
 	out := bytes.Clone(rep.Message)
 	took := max(r.now().Sub(start), 0)
-	r.dohTally.add(rep.Type, rep.RCode, took)
+	if transport == DoHH3 {
+		r.dohH3Tally.add(rep.Type, rep.RCode, took)
+	} else {
+		r.dohTally.add(rep.Type, rep.RCode, took)
+	}
 	return out, false, true
 }
 
@@ -608,7 +632,7 @@ func (r *Responder) DoHStats() Stats {
 	if r.dohLimiter != nil {
 		s.AnswersDropped = r.dohLimiter.dropped.Load()
 	}
-	collectTallies([]*tally{r.dohTally}, &s)
+	collectTallies([]*tally{r.dohTally, r.dohH3Tally}, &s)
 	return s
 }
 

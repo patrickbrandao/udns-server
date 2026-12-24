@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -12,6 +13,9 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 )
 
 // Limits of each listener. A client that is slow, or that does nothing, loses its connection; and when there are too
@@ -29,16 +33,25 @@ const (
 	maxHeader = 16 << 10
 )
 
-// Server serves the API over one listening socket.
+// Server serves the API over one listening socket (and optionally HTTP/3 over UDP).
 type Server struct {
 	server http.Server
 	conns  *connections
+	h3     *http3.Server
+	h3Conn net.PacketConn
+	h3Done chan struct{}
 }
 
 // ServerOptions of a Server.
 type ServerOptions struct {
 	Handler http.Handler
 	TLS     *tls.Config // nil for HTTP
+	// HTTP3 enables HTTP/3 (QUIC over UDP, RFC 9114, D-0061) on the same port as TLS and adds
+	// Alt-Svc headers to HTTP/1.1 and HTTP/2 responses.
+	HTTP3 bool
+	// HTTP3Conn optionally supplies a pre-bound UDP PacketConn for HTTP/3 (used when the caller
+	// binds UDP ahead of time to catch bind errors synchronously).
+	HTTP3Conn net.PacketConn
 	// Trusted says which addresses are proxies, which make the connections of many clients.
 	Trusted func(netip.Addr) bool
 	// ErrorLog gets the errors of connections, and not the ones of requests.
@@ -54,8 +67,31 @@ func Serve(ctx context.Context, ln net.Listener, o ServerOptions) *Server {
 
 func serve(ctx context.Context, ln net.Listener, o ServerOptions, conns *connections) *Server {
 	s := &Server{conns: conns}
+	h12Handler := o.Handler
+	var h3Conn net.PacketConn
+	if o.TLS != nil && (o.HTTP3 || o.HTTP3Conn != nil) {
+		h3Conn = o.HTTP3Conn
+		if h3Conn == nil {
+			var lc net.ListenConfig
+			if pc, err := lc.ListenPacket(ctx, "udp", ln.Addr().String()); err == nil {
+				h3Conn = pc
+			} else if o.ErrorLog != nil {
+				o.ErrorLog.Printf("HTTP/3 UDP listen failed on %s: %v", ln.Addr().String(), err)
+			}
+		}
+		if h3Conn != nil {
+			if ua, ok := h3Conn.LocalAddr().(*net.UDPAddr); ok && ua.Port > 0 {
+				altSvc := fmt.Sprintf(`h3=":%d"; ma=86400`, ua.Port)
+				inner := h12Handler
+				h12Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Alt-Svc", altSvc)
+					inner.ServeHTTP(w, r)
+				})
+			}
+		}
+	}
 	s.server = http.Server{
-		Handler:           conns.handler(o.Handler),
+		Handler:           conns.handler(h12Handler),
 		TLSConfig:         o.TLS,
 		ReadHeaderTimeout: headerTime,
 		ReadTimeout:       readTime,
@@ -75,15 +111,53 @@ func serve(ctx context.Context, ln net.Listener, o ServerOptions, conns *connect
 	}
 	tracked := &trackedListener{ln, conns}
 	go func() {
-		serve := func() error { return s.server.Serve(tracked) }
+		serveFn := func() error { return s.server.Serve(tracked) }
 		if o.TLS != nil {
-			serve = func() error { return s.server.ServeTLS(tracked, "", "") }
+			serveFn = func() error { return s.server.ServeTLS(tracked, "", "") }
 		}
-		if err := serve(); !errors.Is(err, http.ErrServerClosed) {
+		if err := serveFn(); !errors.Is(err, http.ErrServerClosed) {
 			o.Failed(err)
 		}
 	}()
+	if h3Conn != nil {
+		s.h3Conn = h3Conn
+		s.h3Done = make(chan struct{})
+		h3TLS := http3.ConfigureTLSConfig(o.TLS)
+		h3TLS.MinVersion = tls.VersionTLS13
+		s.h3 = &http3.Server{
+			Handler:   o.Handler,
+			TLSConfig: h3TLS,
+			QUICConfig: &quic.Config{
+				HandshakeIdleTimeout:       5 * time.Second,
+				MaxIdleTimeout:             idleTime,
+				MaxIncomingStreams:         100,
+				Allow0RTT:                  false,
+				InitialStreamReceiveWindow: 65536,
+				MaxStreamReceiveWindow:     128 << 10,
+				MaxConnectionReceiveWindow: 2 << 20,
+			},
+			ReadHeaderTimeout: headerTime,
+			IdleTimeout:       idleTime,
+			MaxHeaderBytes:    maxHeader,
+		}
+		go func() {
+			defer close(s.h3Done)
+			if err := s.h3.Serve(h3Conn); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+				if o.ErrorLog != nil {
+					o.ErrorLog.Printf("HTTP/3 serve error: %v", err)
+				}
+			}
+		}()
+	}
 	return s
+}
+
+// HTTP3Addr returns the bound UDP address of the HTTP/3 server, or nil if HTTP/3 is not active.
+func (s *Server) HTTP3Addr() net.Addr {
+	if s.h3Conn == nil {
+		return nil
+	}
+	return s.h3Conn.LocalAddr()
 }
 
 // Connections says how many connections are open, and how many were refused or closed to make room.
@@ -96,6 +170,20 @@ func (s *Server) Connections() (open int, refused, evicted uint64) {
 // Shutdown stops receiving connections, waits for the requests in progress until ctx ends, and then closes
 // everything. Connections without a request are closed at once.
 func (s *Server) Shutdown(ctx context.Context) error {
+	var h3Err error
+	if s.h3 != nil {
+		h3Err = s.h3.Shutdown(ctx)
+		if h3Err != nil {
+			_ = s.h3.Close()
+		}
+		if s.h3Conn != nil {
+			_ = s.h3Conn.Close()
+		}
+		select {
+		case <-s.h3Done:
+		case <-ctx.Done():
+		}
+	}
 	done := make(chan error, 1)
 	go func() { done <- s.server.Shutdown(ctx) }()
 	tick := time.NewTicker(quietTime / 2)
@@ -106,7 +194,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			if err != nil {
 				_ = s.server.Close()
 			}
-			return err
+			return errors.Join(err, h3Err)
 		case <-tick.C:
 			// net/http waits for seconds for the ones that have sent nothing yet, or only a part of a header.
 			s.conns.closeQuiet(quietTime)

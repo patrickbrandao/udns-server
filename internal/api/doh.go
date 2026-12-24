@@ -144,7 +144,17 @@ func (a *API) ServeDoH(w http.ResponseWriter, h *http.Request) {
 	_ = rc.SetReadDeadline(time.Time{})
 
 	port := dohClientPort(h.RemoteAddr, c.address)
-	reply, limited, ok := a.DoH.RespondDoH(ctx, c.address, port, query)
+	var reply []byte
+	var limited, ok bool
+	if h.ProtoMajor == 3 {
+		if h3, isH3 := a.DoH.(DoHHTTP3Responder); isH3 {
+			reply, limited, ok = h3.RespondDoHHTTP3(ctx, c.address, port, query)
+		} else {
+			reply, limited, ok = a.DoH.RespondDoH(ctx, c.address, port, query)
+		}
+	} else {
+		reply, limited, ok = a.DoH.RespondDoH(ctx, c.address, port, query)
+	}
 	if limited {
 		w.Header().Set("Retry-After", "1")
 		writeDoHError(w, h, http.StatusTooManyRequests, "Rate limit exceeded.", false)

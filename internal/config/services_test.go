@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	allServingKeys  = "dns.listen, dot.listen, http.listen, https.listen, sync.listen"
+	allServingKeys  = "dns.listen, dot.listen, doq.listen, http.listen, https.listen, sync.listen"
 	everyServiceOff = "every service is off"
 	composeHint     = "${VAR:-}"
 	dnsOffWarning   = "the DNS service is off, and this server answers no DNS queries"
