@@ -20,11 +20,15 @@ func (a *API) allRoutes() []route {
 		{method: put, path: "/me/password", credentials: sessionOnly, temporary: true, body: maxSignIn, handle: a.changeOwnPassword},
 
 		{method: get, path: "/status", quiet: true, handle: a.getStatus},
+		{method: post, path: "/tools/tlsa-from-pem", body: maxBody, handle: a.tlsaFromPEM},
 
 		{method: get, path: "/zones", role: auth.Viewer, credentials: anyCredential, query: lists("search", "query_log"), handle: a.listZones},
 		{method: post, path: "/zones", role: admin, body: maxBody, handle: a.createZones},
 		{method: get, path: "/zones/{zone}", role: auth.Viewer, credentials: anyCredential, handle: a.getZone},
 		{method: del, path: "/zones/{zone}", role: admin, version: needsVersion, handle: a.deleteZone},
+		{method: post, path: "/zones/{zone}/import", role: auth.Editor, query: []string{"dry_run"}, body: maxBody, handle: a.importZone},
+		{method: get, path: "/zones/{zone}/export", role: auth.Viewer, handle: a.exportZone},
+		{method: post, path: "/zones/{zone}/clone", role: admin, body: maxBody, handle: a.cloneZone},
 		{method: get, path: "/zones/{zone}/views", role: auth.Viewer, handle: a.listViews},
 		{method: post, path: "/zones/{zone}/views", role: auth.Editor, body: maxBody, handle: a.createView},
 		{method: get, path: "/zones/{zone}/views/{view}", role: auth.Viewer, handle: a.getView},

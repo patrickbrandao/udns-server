@@ -53,6 +53,30 @@ var samples = map[string]func(x *tester, who actor, n int) call{
 		return call{path: "/zones/" + zone, ifMatch: x.zone(zone).Version.String()}
 	},
 	"listViews": func(*tester, actor, int) call { return call{path: "/zones/example.com/views"} },
+	"importZone": func(_ *tester, _ actor, n int) call {
+		return call{
+			path: "/zones/example.com/import",
+			body: map[string]any{"format": "bind", "content": fmt.Sprintf("imp%d 300 IN A 192.0.2.1\n", n)},
+		}
+	},
+	"exportZone": func(*tester, actor, int) call { return call{path: "/zones/example.com/export"} },
+	"cloneZone": func(x *tester, who actor, n int) call {
+		src := "example.com"
+		if who.Credential == contract.SessionCredential && who.Role == contract.Administrator && !who.TemporaryPassword {
+			src = fmt.Sprintf("clonesrc-%d.example.net", n)
+			x.addZone(src)
+		}
+		return call{
+			path: "/zones/" + src + "/clone",
+			body: map[string]any{"target": fmt.Sprintf("clone-%d.example.net", n)},
+		}
+	},
+	"tlsaFromPEM": func(*tester, actor, int) call {
+		return call{
+			path: "/tools/tlsa-from-pem",
+			body: map[string]any{"pem": testSelfSignedPEM(), "usage": 3, "selector": 1, "matching": 1},
+		}
+	},
 	"createView": func(_ *tester, _ actor, n int) call {
 		return call{
 			path: "/zones/example.com/views",

@@ -106,7 +106,7 @@ func TestPermissionInTheTurn(t *testing.T) {
 	written := 0
 	for _, o := range all.Operations {
 		// Without a credential there is nothing to lose: signing in and out write only in the memory.
-		if o.Method == http.MethodGet || pending[o.ID] != "" || o.MinimumRole == contract.None {
+		if o.Method == http.MethodGet || pending[o.ID] != "" || o.MinimumRole == contract.None || o.ID == "tlsaFromPEM" {
 			continue
 		}
 		written++

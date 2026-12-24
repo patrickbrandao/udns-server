@@ -51,11 +51,34 @@ func (a SetID) IsChallenge() bool {
 	return a.Type == dns.TypeTXT && bytes.HasPrefix(a.Name.Lower().AppendWire(nil), []byte(label))
 }
 
+// RRsetMeta stores optional synchronized metadata for one RRset in a zone (D-0057).
+type RRsetMeta struct {
+	Disabled  bool       `json:"disabled,omitempty"`
+	Comment   string     `json:"comment,omitempty"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	AutoHints bool       `json:"auto_hints,omitempty"`
+	Weights   []uint32   `json:"weights,omitempty"`
+}
+
+// AutoPTRConfig configures dynamic PTR synthesis for an unsigned reverse zone (F11, D-0057).
+type AutoPTRConfig struct {
+	Enabled   bool   `json:"enabled,omitempty"`
+	Prefix    string `json:"prefix,omitempty"`
+	Suffix    string `json:"suffix,omitempty"`
+	Separator string `json:"separator,omitempty"`
+	TTL       uint32 `json:"ttl,omitempty"`
+}
+
 // ZoneData is the synchronized JSON payload stored in a KindZone item (Value.Data).
-// Legacy zones whose value is "{}" decode cleanly as QueryLogEnabled = false, QueryLogUntil = nil.
+// Legacy zones whose value is "{}" decode cleanly with all fields at their zero values.
 type ZoneData struct {
-	QueryLogEnabled bool       `json:"query_log_enabled,omitempty"`
-	QueryLogUntil   *time.Time `json:"query_log_until,omitempty"`
+	QueryLogEnabled bool                 `json:"query_log_enabled,omitempty"`
+	QueryLogUntil   *time.Time           `json:"query_log_until,omitempty"`
+	Disabled        bool                 `json:"disabled,omitempty"`
+	RRsetMeta       map[string]RRsetMeta `json:"rrset_meta,omitempty"`
+	AliasOf         string               `json:"alias_of,omitempty"`
+	AutoPTR         *AutoPTRConfig       `json:"auto_ptr,omitempty"`
+	Template        string               `json:"template,omitempty"`
 }
 
 // ParseZoneData decodes the JSON value of a KindZone item. Unknown fields are ignored
@@ -79,13 +102,19 @@ func ParseZoneData(data json.RawMessage) ZoneData {
 
 // EncodeZoneData encodes ZoneData as a compact JSON object suitable for Value.Data of KindZone.
 func EncodeZoneData(z ZoneData) json.RawMessage {
-	if !z.QueryLogEnabled {
-		return json.RawMessage(`{}`)
-	}
-	clean := ZoneData{QueryLogEnabled: true}
-	if z.QueryLogUntil != nil {
-		u := z.QueryLogUntil.UTC()
+	clean := z
+	if !clean.QueryLogEnabled {
+		clean.QueryLogUntil = nil
+	} else if clean.QueryLogUntil != nil {
+		u := clean.QueryLogUntil.UTC()
 		clean.QueryLogUntil = &u
+	}
+	if len(clean.RRsetMeta) == 0 {
+		clean.RRsetMeta = nil
+	}
+	if !clean.QueryLogEnabled && !clean.Disabled && clean.RRsetMeta == nil &&
+		clean.AliasOf == "" && clean.AutoPTR == nil && clean.Template == "" {
+		return json.RawMessage(`{}`)
 	}
 	b, err := json.Marshal(clean)
 	if err != nil {
@@ -100,6 +129,7 @@ type zoneHead struct {
 	queryLogEnabled                 bool
 	hasQueryLogUntil                bool
 	queryLogUntilNano               int64
+	disabled                        bool
 }
 
 func headFromZoneData(version, newest, floor, created Version, value []byte) zoneHead {
@@ -110,6 +140,7 @@ func headFromZoneData(version, newest, floor, created Version, value []byte) zon
 		floor:           floor,
 		created:         created,
 		queryLogEnabled: zd.QueryLogEnabled,
+		disabled:        zd.Disabled,
 	}
 	if zd.QueryLogEnabled && zd.QueryLogUntil != nil {
 		h.hasQueryLogUntil = true

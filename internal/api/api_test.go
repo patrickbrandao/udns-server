@@ -62,6 +62,10 @@ POST /zones/{zone}/views editor
 GET /zones/{zone}/views/{view} viewer
 PUT /zones/{zone}/views/{view} editor
 DELETE /zones/{zone}/views/{view} editor
+POST /zones/{zone}/import editor
+GET /zones/{zone}/export viewer
+POST /zones/{zone}/clone administrator
+POST /tools/tlsa-from-pem any
 `
 
 func TestContractHasTheRoutesOfTheSpec(t *testing.T) {

@@ -517,7 +517,7 @@ var (
 	pathForm      = regexp.MustCompile(`^(/([a-z0-9.-]+|\{[a-z]+\}))+$`)
 	pathParameter = regexp.MustCompile(`\{([a-z]+)\}`)
 	camelCase     = regexp.MustCompile(`^[a-z][A-Za-z0-9]*$`)
-	phaseForm     = regexp.MustCompile(`^F[0-9]$`)
+	phaseForm     = regexp.MustCompile(`^F[0-9]+$`)
 )
 
 var methods = map[string]string{

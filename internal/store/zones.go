@@ -84,10 +84,12 @@ func newZoneCopies(zones map[Key]*zoneCopy) *zoneCopies {
 	hasCountryViews := false
 	for k, c := range zones {
 		if k.View == "" {
-			served = append(served, c.served)
+			if !c.head.disabled {
+				served = append(served, c.served)
+			}
 			continue
 		}
-		if zones[ZoneKey(k.Zone)] == nil || !c.viewValid {
+		if parent := zones[ZoneKey(k.Zone)]; parent == nil || parent.head.disabled || !c.viewValid {
 			continue
 		}
 		if views == nil {
@@ -331,7 +333,14 @@ func (r *renewal) copies() *zoneCopies {
 		return r.current
 	}
 	viewsTouched := slices.ContainsFunc(r.renewed, func(z renewedZone) bool { return z.key.View != "" })
-	if !viewsTouched && len(r.zones) == len(r.current.zones) && !slices.ContainsFunc(r.renewed, func(z renewedZone) bool { return z.before == nil }) {
+	disabledChanged := false
+	for k, after := range r.zones {
+		if before := r.current.zones[k]; before != nil && before.head.disabled != after.head.disabled {
+			disabledChanged = true
+			break
+		}
+	}
+	if !viewsTouched && !disabledChanged && len(r.zones) == len(r.current.zones) && !slices.ContainsFunc(r.renewed, func(z renewedZone) bool { return z.before == nil }) {
 		var served []*dns.Zone // the ones that are not the same
 		for _, z := range r.renewed {
 			if z.key.View == "" && z.before.served != z.after.served {

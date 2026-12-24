@@ -1142,6 +1142,27 @@ var activeOperations = map[string]opBuilder{
 	"exportQueries": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
 		return callSpec{path: "/query-log/export"}, nil
 	},
+	"importZone": func(_ context.Context, _ *runner, _ *actor, n int) (callSpec, error) {
+		return callSpec{
+			path: "/zones/example.com/import?dry_run=true",
+			body: map[string]any{"format": "bind", "content": fmt.Sprintf("imp%d 300 IN A 192.0.2.1\n", n)},
+		}, nil
+	},
+	"exportZone": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/zones/example.com/export"}, nil
+	},
+	"cloneZone": func(_ context.Context, _ *runner, _ *actor, n int) (callSpec, error) {
+		return callSpec{
+			path: "/zones/example.com/clone",
+			body: map[string]any{"target": fmt.Sprintf("clone-%d.example", n)},
+		}, nil
+	},
+	"tlsaFromPEM": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{
+			path: "/tools/tlsa-from-pem",
+			body: map[string]any{"pem": rolesTestSelfSignedPEM(), "usage": 3, "selector": 1, "matching": 1},
+		}, nil
+	},
 	"getDebug": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
 		return callSpec{path: "/debug"}, nil
 	},

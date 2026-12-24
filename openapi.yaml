@@ -686,6 +686,235 @@ paths:
         "500": { $ref: "#/components/responses/WriteFailed" }
         "503": { $ref: "#/components/responses/WriteUnavailable" }
 
+  /zones/{zone}/import:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+    post:
+      operationId: importZone
+      tags: [Zones]
+      summary: Import records into a zone
+      description: Imports DNS records from BIND RFC 1035 or native cloud JSON (Route 53, Cloudflare, GCP Cloud DNS, Azure DNS, Technitium) with auto-detection and dry-run preview.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: editor
+      x-phase: F10
+      parameters:
+        - name: dry_run
+          in: query
+          description: When true, validates and returns the import preview without modifying the zone.
+          schema: { type: boolean }
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [content]
+              properties:
+                format:
+                  type: string
+                  enum: [auto, bind, route53, cloudflare, gcp, azure, technitium]
+                content:
+                  type: string
+                  maxLength: 1000000
+                  x-free-text: true
+                overwrite:
+                  type: boolean
+            example:
+              format: auto
+              content: "www 300 IN A 192.0.2.10\n"
+              overwrite: false
+      responses:
+        "200":
+          description: Import result or dry-run preview.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [format, imported, skipped, dry_run, warnings]
+                properties:
+                  format: { type: string, enum: [auto, bind, route53, cloudflare, gcp, azure, technitium] }
+                  imported: { type: integer, minimum: 0, maximum: 1000000 }
+                  skipped: { type: integer, minimum: 0, maximum: 1000000 }
+                  dry_run: { type: boolean }
+                  warnings:
+                    type: array
+                    maxItems: 10000
+                    items:
+                      type: object
+                      required: [message]
+                      properties:
+                        line: { type: integer, minimum: 0, maximum: 10000000 }
+                        name: { type: string, maxLength: 255, x-free-text: true }
+                        type: { type: string, maxLength: 32, x-free-text: true }
+                        message: { type: string, maxLength: 512, x-free-text: true }
+              example:
+                format: bind
+                imported: 1
+                skipped: 0
+                dry_run: false
+                warnings: []
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /zones/{zone}/export:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+    get:
+      operationId: exportZone
+      tags: [Zones]
+      summary: Export a zone as a BIND Zone File
+      description: Exports the active records of the zone in RFC 1035 BIND Zone File format.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: viewer
+      x-phase: F10
+      parameters:
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: RFC 1035 BIND Zone File.
+          content:
+            text/plain:
+              schema: { type: string }
+              example: "$ORIGIN example.com.\n$TTL 3600\n"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
+  /zones/{zone}/clone:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+    post:
+      operationId: cloneZone
+      tags: [Zones]
+      summary: Clone a zone
+      description: Creates a new zone copying all active editable records from the source zone without DNSSEC keys.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F10
+      parameters:
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [target]
+              properties:
+                target: { $ref: "#/components/schemas/DnsName" }
+            example:
+              target: staging.example.com
+      responses:
+        "201":
+          description: The cloned zone.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Zone" }
+              example:
+                name: staging.example.com
+                role: administrator
+                rrset_count: 2
+                inactive_rrset_count: 0
+                serial: 1769860800
+                updated_at: "2026-01-31T12:00:00Z"
+                dnssec: unsigned
+                query_log: { enabled: false, until: null }
+                stale_challenges: []
+                content_version: "019c14242c0000000000000000000001"
+                version: "019c14242c0000000000000000000001"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: The target zone already exists.
+          x-codes: [zone_exists]
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemWithErrors" }
+              example:
+                type: about:blank
+                title: Conflict
+                status: 409
+                code: zone_exists
+                detail: One of the zones already exists.
+                errors: [{ index: 0, field: names, name: null, type: null, detail: The zone staging.example.com already exists. }]
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /tools/tlsa-from-pem:
+    post:
+      operationId: tlsaFromPEM
+      tags: [Zones]
+      summary: Generate TLSA record from PEM certificate
+      description: Computes the canonical TLSA record value (RFC 6698) from an X.509 PEM certificate.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: any
+      x-phase: F10
+      parameters:
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [pem, usage, selector, matching]
+              properties:
+                pem: { type: string, maxLength: 65536, x-free-text: true }
+                usage: { type: integer, minimum: 0, maximum: 3 }
+                selector: { type: integer, minimum: 0, maximum: 1 }
+                matching: { type: integer, minimum: 0, maximum: 2 }
+            example:
+              pem: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
+              usage: 3
+              selector: 1
+              matching: 1
+      responses:
+        "200":
+          description: Generated TLSA record value.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [record]
+                properties:
+                  record: { type: string, maxLength: 2048, x-free-text: true }
+              example:
+                record: "3 1 1 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
   /zones/{zone}/views:
     parameters:
       - $ref: "#/components/parameters/Zone"
