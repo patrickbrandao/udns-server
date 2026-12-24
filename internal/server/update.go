@@ -6,6 +6,7 @@ import (
 	"crypto/sha512"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -44,6 +45,17 @@ type TSIGKey struct {
 	ACMEName dns.Name
 	// Expires is when the key stops being valid; zero means no expiration.
 	Expires time.Time
+	// Rules optionally restricts DNS UPDATE operations to specific domain patterns (exact or
+	// "*.sub") and allowed record types (F11, specs/013, D-0057).
+	Rules []UpdateRule
+}
+
+// UpdateRule restricts a TSIG key to updates matching Pattern and Types (F11, D-0057).
+type UpdateRule struct {
+	// Pattern is an exact DNS name (e.g. "home.example.com.") or wildcard ("*.dyn.example.com.").
+	Pattern string
+	// Types is the non-empty list of allowed RRtypes.
+	Types []dns.Type
 }
 
 // TSIGKeys looks up TSIG keys by their lowercase DNS name.
@@ -138,6 +150,9 @@ func (h *storeUpdater) applyUpdateDetailed(ctx context.Context, key TSIGKey, u *
 	if rc, reason := checkUpdatePolicies(zone, u); rc != dns.RCodeNoError {
 		return updateOutcome{rcode: rc, reason: reason}
 	}
+	if rc, reason := checkUpdateKeyRules(key.Rules, u); rc != dns.RCodeNoError {
+		return updateOutcome{rcode: rc, reason: reason}
+	}
 
 	for range maxUpdateAttempts {
 		out, retry := h.tryApply(ctx, caller, key, zone, u)
@@ -212,6 +227,46 @@ func checkUpdatePolicies(zone dns.Name, u *dns.Update) (dns.RCode, string) {
 		}
 	}
 	return dns.RCodeNoError, ""
+}
+
+// checkUpdateKeyRules enforces optional granular TSIG update rules (F11, specs/013, D-0057).
+func checkUpdateKeyRules(rules []UpdateRule, u *dns.Update) (dns.RCode, string) {
+	if len(rules) == 0 {
+		return dns.RCodeNoError, ""
+	}
+	for _, op := range u.Updates {
+		if op.Kind == dns.UpdateDeleteAll {
+			return dns.RCodeRefused, "granular update rule forbids DeleteAll"
+		}
+		if !matchesAnyUpdateRule(rules, op.Name, op.Type) {
+			return dns.RCodeRefused, "update outside granular TSIG policy rules"
+		}
+	}
+	return dns.RCodeNoError, ""
+}
+
+func matchesAnyUpdateRule(rules []UpdateRule, name dns.Name, typ dns.Type) bool {
+	low := strings.TrimSuffix(name.Lower().String(), ".")
+	for _, rule := range rules {
+		if len(rule.Types) > 0 && !slices.Contains(rule.Types, typ) {
+			continue
+		}
+		pat := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rule.Pattern), "."))
+		if pat == "" {
+			continue
+		}
+		if strings.HasPrefix(pat, "*.") {
+			suffix := pat[1:]
+			if strings.HasSuffix(low, suffix) && len(low) > len(suffix) {
+				return true
+			}
+			continue
+		}
+		if low == pat {
+			return true
+		}
+	}
+	return false
 }
 
 type rrsetKey struct {

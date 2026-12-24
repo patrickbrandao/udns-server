@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -367,6 +368,11 @@ func (a *API) getRRset(r *request) (reply, error) {
 
 // readSet reads the TTL and the records of a set, and returns what the user should look at in them.
 func readSet(f *form, id store.SetID, zone dns.Name) (store.Value, []string) {
+	return readSetWithClient(f, id, zone, netip.Addr{})
+}
+
+// readSetWithClient is readSet with optional DDNS "request-ip" substitution for A/AAAA (F11, D-0057).
+func readSetWithClient(f *form, id store.SetID, zone dns.Name, clientAddr netip.Addr) (store.Value, []string) {
 	ttl := f.integer("ttl", dns.MaxTTL, newTTL)
 	texts := f.texts("records", maxRecords)
 	switch {
@@ -375,6 +381,18 @@ func readSet(f *form, id store.SetID, zone dns.Name) (store.Value, []string) {
 	case !id.Type.Editable():
 		f.fail("type", "%s", sentence(store.ErrNotEditable))
 		return store.Value{}, nil
+	}
+	if id.Type == dns.TypeA || id.Type == dns.TypeAAAA {
+		for i, text := range texts {
+			if strings.EqualFold(strings.TrimSpace(text), "request-ip") {
+				ip := clientAddr.Unmap()
+				if !ip.IsValid() || (id.Type == dns.TypeA && !ip.Is4()) || (id.Type == dns.TypeAAAA && !ip.Is6()) {
+					f.item("records", i, "request-ip requires a matching client IP address family.")
+					return store.Value{}, nil
+				}
+				texts[i] = ip.String()
+			}
+		}
 	}
 	set, err := dns.ParseRRset(id.Name, id.Type, ttl, texts, zone)
 	if err != nil {
@@ -434,7 +452,7 @@ func (a *API) putRRset(r *request) (reply, error) {
 			return reply{}, err
 		}
 	}
-	value, notes := readSet(f, id, r.zone)
+	value, notes := readSetWithClient(f, id, r.zone, r.client.address)
 	if err := f.done(); err != nil {
 		return reply{}, err
 	}
