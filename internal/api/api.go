@@ -61,6 +61,10 @@ type Store interface {
 	SetSwitch(ctx context.Context, name store.SwitchName, expectedVersion uint64, enabled bool, until *time.Time) (store.SwitchState, error)
 	SetZoneQueryLog(ctx context.Context, c store.ZoneQueryLogChange) (store.Result, error)
 	SetZoneECS(ctx context.Context, c store.ZoneECSChange) (store.Result, error)
+	SetZoneTransferConfig(ctx context.Context, c store.ZoneTransferChange) (store.Result, error)
+	SetCatalogMembers(ctx context.Context, c store.CatalogMembersChange) (store.Result, error)
+	SecondaryState(ctx context.Context, zone dns.Name) (store.SecondaryState, bool, error)
+	IXFRHistorySummary(ctx context.Context, zone dns.Name) (count int, oldest, newest uint32, err error)
 }
 
 // QueryLogReader reads logged DNS queries from newest to oldest for GET /query-log/entries.
@@ -122,6 +126,8 @@ type Options struct {
 	GeoIP GeoIPProvider
 	// DoH answers RFC 8484 DNS-over-HTTPS queries at /dns-query when non-nil.
 	DoH DoHResponder
+	// Transfers handles manual resync/notify and notify failure reporting (specs/019, D-0062).
+	Transfers TransferController
 	// OnSwitchChange is called after a local switch (query_log or debug) is updated via PUT /query-log or PUT /debug.
 	OnSwitchChange func(store.SwitchName, store.SwitchState)
 	// BeforeListAccess is called before GET /access-log reads from Store so sibling handlers (such as MCP)

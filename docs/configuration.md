@@ -240,8 +240,13 @@ Defaults marked "image" apply in the Docker image.
 | `https.acme.email` | `UDNS_HTTPS_ACME_EMAIL` | empty | contact address sent to the issuer |
 | `https.acme.directory` | `UDNS_HTTPS_ACME_DIRECTORY` | empty: `https://acme-v02.api.letsencrypt.org/directory` | ACME directory `https://` URL (must use `https://` when `https.acme.enabled` is `true`); account and certificate are stored in `<data_dir>/acme/` (`0700`/`0600`) |
 | `https.acme.accept_terms` | `UDNS_HTTPS_ACME_ACCEPT_TERMS` | `false` | accept the terms of service of the issuer |
-| `dot.listen` | `UDNS_DOT_LISTEN` | empty | TCP address of DNS over TLS (RFC 7858), such as `:853` (host) or `:2853` (image); empty turns DoT off; requires a TLS certificate; changing requires restart |
+| `dot.listen` | `UDNS_DOT_LISTEN` | empty | TCP address of DNS over TLS (RFC 7858) and XoT (RFC 9103), such as `:853` (host) or `:2853` (image); empty turns DoT off; requires a TLS certificate; changing requires restart |
+| `doq.listen` | `UDNS_DOQ_LISTEN` | empty | UDP address of DNS over QUIC (RFC 9250) and XoQ, such as `:853` (host) or `:2853` (image); empty turns DoQ off; requires a TLS certificate; changing requires restart |
 | `doh.enabled` | `UDNS_DOH_ENABLED` | `false` | serve DNS over HTTPS (RFC 8484) at `/dns-query` on the HTTP/HTTPS server; requires `http.listen` or `https.listen`; changing requires restart |
+| `doh.http3` | `UDNS_DOH_HTTP3` | `true` | serve DoH over HTTP/3 (QUIC/UDP on `https.listen`) and advertise `Alt-Svc` when `doh.enabled` and `https.listen` are active |
+| `transfer.max_concurrent` | `UDNS_TRANSFER_MAX_CONCURRENT` | `16` | maximum simultaneous inbound/outbound zone transfers and forwarded updates |
+| `transfer.timeout` | `UDNS_TRANSFER_TIMEOUT` | `30s` | timeout for a single zone transfer exchange |
+| `transfer.max_zone_size` | `UDNS_TRANSFER_MAX_ZONE_SIZE` | `64MB` | maximum total wire size accepted during an inbound Secondary zone transfer |
 | `sync.listen` | `UDNS_SYNC_LISTEN` | `:2054` | synchronization address |
 | `sync.advertise` | `UDNS_SYNC_ADVERTISE` | empty: detected | `host:port` addresses where others reach this one |
 | `sync.peers` | `UDNS_SYNC_PEERS` | empty | `host:port` addresses of servers already in the group |
@@ -267,6 +272,7 @@ Defaults marked "image" apply in the Docker image.
 | `retention.audit` | `UDNS_RETENTION_AUDIT` | `365d` | audit of accounts and servers |
 | `retention.sync_min` | `UDNS_RETENTION_SYNC_MIN` | `7d` | minimum time batches and deletion marks are kept |
 | `retention.profiles` | `UDNS_RETENTION_PROFILES` | `7d` | diagnostic profiles |
+| `retention.ixfr_min` | `UDNS_RETENTION_IXFR_MIN` | `24h` | minimum local retention for IXFR diff history (`max(SOA.Refresh + SOA.Retry + 300s, retention.ixfr_min)`) |
 | `backup.key` | `UDNS_BACKUP_KEY` | empty | secret; 32 bytes, as 64 hex digits or base64; required for backups |
 | `backup.schedule` | `UDNS_BACKUP_SCHEDULE` | `03:00` | daily start time, `HH:MM` in UTC |
 | `backup.local.keep` | `UDNS_BACKUP_LOCAL_KEEP` | `7` | local copies kept |

@@ -375,10 +375,12 @@ func TestCheckPublishedAndInProcessMatrix(t *testing.T) {
 		}
 	}
 
+	tm := dnsserver.NewTransferManager(dnsserver.TransferOptions{Store: db})
 	// Listen for API on HTTP and HTTPS. Trust 127.0.0.1 ONLY on the proxied server.
 	apiHandler := api.New(api.Options{
 		Store:          db,
 		Signer:         signer,
+		Transfers:      tm,
 		Auth:           authMgr,
 		Logger:         logger,
 		Server:         "test-server",

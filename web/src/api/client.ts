@@ -16,6 +16,7 @@ import type {
   DnssecAction,
   DnssecOptions,
   NewBatch,
+  NewCatalogMember,
   NewToken,
   NewTsigKey,
   NewUser,
@@ -40,6 +41,7 @@ import type {
   ZoneEcsChange,
   ZoneRole,
   ZoneSwitchChange,
+  ZoneTransferChange,
 } from "./types";
 
 interface ErrorFacts {
@@ -479,6 +481,29 @@ export const api = {
       body: change,
       version: zone.version,
     }),
+  setZoneTransfer: (zone: Zone, change: ZoneTransferChange) =>
+    call(shapes.isZone, "PUT", `${zonePath(zone.name)}/transfer`, {
+      body: change,
+      version: zone.version,
+    }),
+  transferStatus: (zone: AnyText, signal: AbortSignal) =>
+    call(shapes.isTransferStatus, "GET", `${zonePath(zone)}/transfer-status`, { signal }),
+  resyncZone: (zone: AnyText) => call(shapes.isTransferStatus, "POST", `${zonePath(zone)}/resync`),
+  notifyZone: (zone: AnyText) => call(shapes.isNotifyResult, "POST", `${zonePath(zone)}/notify`),
+  catalogMembers: (zone: AnyText, signal: AbortSignal) =>
+    call(shapes.isCatalogMembers, "GET", `${zonePath(zone)}/catalog-members`, { signal }),
+  addCatalogMember: (zone: Zone, member: NewCatalogMember) =>
+    call(shapes.isCatalogMembers, "POST", `${zonePath(zone.name)}/catalog-members`, {
+      body: member,
+      version: zone.version,
+    }),
+  deleteCatalogMember: (zone: Zone, member: AnyText) =>
+    call(
+      shapes.isNothing,
+      "DELETE",
+      `${zonePath(zone.name)}/catalog-members/${addressPart(member)}`,
+      { version: zone.version },
+    ),
 
   tsigKeys: (zone: AnyText, cursor: string | null, signal: AbortSignal) =>
     call(shapes.isTsigKeys, "GET", query(`${zonePath(zone)}/tsig-keys`, { cursor }), { signal }),

@@ -16,6 +16,8 @@ const (
 	optionHeaderLen = 4
 	// bitDO is the DNSSEC OK flag, in the TTL of the OPT record.
 	bitDO = 1 << 15
+	// OptionExpire is the EDNS(0) option code for Secondary Zone Expire (RFC 7314, F15).
+	OptionExpire uint16 = 9
 	// OptionEDE is the EDNS(0) option code for Extended DNS Errors (RFC 8914, section 2).
 	OptionEDE uint16 = 15
 )
@@ -26,10 +28,51 @@ const (
 	EDENotReady         uint16 = 14
 	EDEBlocked          uint16 = 15
 	EDEProhibited       uint16 = 18
+	EDEExpired          uint16 = 19
 	EDENotAuthoritative uint16 = 20
 	EDENotSupported     uint16 = 21
+	EDENetworkError     uint16 = 23
 	EDEInvalidData      uint16 = 24
 )
+
+// ParseExpire parses an EDNS EXPIRE option payload (RFC 7314 §2):
+// empty (0 bytes) in a client request, or a 4-byte uint32 in seconds in a server reply.
+func ParseExpire(data []byte) (seconds uint32, hasValue bool, err error) {
+	switch len(data) {
+	case 0:
+		return 0, false, nil
+	case 4:
+		return binary.BigEndian.Uint32(data), true, nil
+	default:
+		return 0, false, ErrFormat
+	}
+}
+
+// FirstExpire returns the first EDNS EXPIRE option (code 9) in o without heap allocations.
+func (o Options) FirstExpire() (seconds uint32, hasValue, found bool, err error) {
+	for code, data := range o.All() {
+		if code == OptionExpire {
+			sec, hv, perr := ParseExpire(data)
+			if perr != nil {
+				return 0, false, true, perr
+			}
+			return sec, hv, true, nil
+		}
+	}
+	return 0, false, false, nil
+}
+
+// AppendExpireWire appends an EDNS EXPIRE option (code 9) to dst.
+// When hasValue is false, appends the 0-length request form (4 bytes total);
+// when hasValue is true, appends the 4-byte uint32 response form (8 bytes total).
+func AppendExpireWire(dst []byte, hasValue bool, seconds uint32) []byte {
+	dst = binary.BigEndian.AppendUint16(dst, OptionExpire)
+	if !hasValue {
+		return binary.BigEndian.AppendUint16(dst, 0)
+	}
+	dst = binary.BigEndian.AppendUint16(dst, 4)
+	return binary.BigEndian.AppendUint32(dst, seconds)
+}
 
 // AppendEDE appends an Extended DNS Error option (RFC 8914, code 15) to o.
 func (o Options) AppendEDE(code uint16, extraText string) (Options, error) {

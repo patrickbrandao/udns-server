@@ -68,13 +68,21 @@ var losses = []loss{
 		x.alter(store.Key{Kind: store.KindAccount, Account: lostAccount}, object{"administrator": false})
 	}, withRole(contract.None)},
 	{"an editor becomes a viewer", auth.Editor, false, func(x *tester, _ *actor) {
-		x.alter(store.Key{Kind: store.KindPermission, Zone: mustName("example.com"), Account: lostAccount}, object{"role": "viewer"})
+		for _, zn := range []string{"example.com", "cat.example"} {
+			k := store.Key{Kind: store.KindPermission, Zone: mustName(zn), Account: lostAccount}
+			if _, err := x.store.Store.Item(x.t.Context(), k); err == nil {
+				x.alter(k, object{"role": "viewer"})
+			}
+		}
 	}, withRole(contract.Viewer)},
 	{"an editor loses the zone", auth.Editor, false, func(x *tester, _ *actor) {
-		k := store.Key{Kind: store.KindPermission, Zone: mustName("example.com"), Account: lostAccount}
-		item := must[store.Item](x.t)(x.store.Store.Item(x.t.Context(), k))
-		must[store.Result](x.t)(x.store.Store.Commit(x.t.Context(), store.Edit{Author: "test", Source: store.SourceCLI,
-			Items: []store.EditItem{{Key: k, Base: item.Version}}}))
+		for _, zn := range []string{"example.com", "cat.example"} {
+			k := store.Key{Kind: store.KindPermission, Zone: mustName(zn), Account: lostAccount}
+			if item, err := x.store.Store.Item(x.t.Context(), k); err == nil {
+				must[store.Result](x.t)(x.store.Store.Commit(x.t.Context(), store.Edit{Author: "test", Source: store.SourceCLI,
+					Items: []store.EditItem{{Key: item.Key, Base: item.Version}}}))
+			}
+		}
 	}, withRole(contract.None)},
 	{"the account of a token is deactivated", auth.Administrator, true, func(x *tester, _ *actor) {
 		x.alter(store.Key{Kind: store.KindAccount, Account: lostAccount}, object{"active": false})
@@ -106,7 +114,8 @@ func TestPermissionInTheTurn(t *testing.T) {
 	written := 0
 	for _, o := range all.Operations {
 		// Without a credential there is nothing to lose: signing in and out write only in the memory.
-		if o.Method == http.MethodGet || pending[o.ID] != "" || o.MinimumRole == contract.None || o.ID == "tlsaFromPEM" {
+		if o.Method == http.MethodGet || pending[o.ID] != "" || o.MinimumRole == contract.None ||
+			o.ID == "tlsaFromPEM" || o.ID == "resyncZone" || o.ID == "notifyZone" {
 			continue
 		}
 		written++

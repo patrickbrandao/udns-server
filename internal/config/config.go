@@ -28,6 +28,7 @@ type Config struct {
 	DoT       DoT
 	DoQ       DoQ
 	DoH       DoH
+	Transfer  Transfer
 	Sync      Sync
 	Admin     Admin
 	Auth      Auth
@@ -149,6 +150,16 @@ type DoH struct {
 	HTTP3 bool
 }
 
+// Transfer configures zone transfers (AXFR/IXFR/XoT/XoQ) for Primary and Secondary zones (specs/019, D-0062).
+type Transfer struct {
+	// MaxConcurrent limits concurrent inbound/outbound transfers (default 16).
+	MaxConcurrent int
+	// Timeout bounds each transfer attempt (default 30s).
+	Timeout time.Duration
+	// MaxZoneSize caps the wire/memory size accepted for a transferred zone (default 64MB).
+	MaxZoneSize int64
+}
+
 // Sync configures the synchronization with the other servers of the group (specs/008).
 type Sync struct {
 	// Listen is the TCP address of the synchronization service; "" turns it off.
@@ -259,6 +270,7 @@ type Retention struct {
 	Audit       time.Duration
 	SyncMin     time.Duration
 	Profiles    time.Duration
+	IXFRMin     time.Duration
 }
 
 // Backup configures the automatic backups (specs/015).

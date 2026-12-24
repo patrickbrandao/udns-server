@@ -195,3 +195,16 @@ A growing `dropped` or `failed` count means that a destination is too slow or un
 | `udns_backup_last_success_timestamp_seconds{destination}` | gauge | completion time of the last successful backup, in seconds since the Unix epoch; absent until a backup succeeds |
 | `udns_backup_last_size_bytes{destination}` | gauge | size of the last successful backup, in bytes; absent until a backup succeeds |
 | `udns_backup_failures_total{destination}` | counter | failed backup attempts, by destination |
+
+### Zone transfers and Catalog Zones
+
+See [Zone transfers, Secondary zones and Catalog Zones](transfers.md).
+
+| Metric | Type | Content |
+|---|---|---|
+| `udns_xfr_out_total{protocol,type,result}` | counter | outbound zone transfers served (`protocol`: `tcp`, `xot`, `xoq`; `type`: `axfr`, `ixfr`; `result`: `ok`, `refused`, `error`) |
+| `udns_xfr_in_total{protocol,type,result}` | counter | inbound zone transfers for Secondary zones (`result`: `ok`, `error`, `zonemd_error`) |
+| `udns_notify_sent_total{result}` | counter | outbound DNS NOTIFY messages sent (`ok` or `error`) |
+| `udns_secondary_expire_seconds{zone}` | gauge | seconds remaining until local expiration of each Secondary zone |
+| `udns_catalog_members{zone}` | gauge | number of member zones tracked by each Catalog Producer or Consumer zone |
+| `udns_update_forwarded_total{result}` | counter | RFC 2136 DNS UPDATE messages forwarded from Secondary zones to external Primaries (`ok`, `refused`, `error`) |

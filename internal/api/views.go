@@ -219,6 +219,9 @@ func (a *API) getView(r *request) (reply, error) {
 }
 
 func (a *API) createView(r *request) (reply, error) {
+	if err := a.requireWritableZone(r); err != nil {
+		return reply{}, err
+	}
 	f, err := readForm(r.body)
 	if err != nil {
 		return reply{}, err
@@ -286,6 +289,9 @@ func viewCreateProblem(err error) error {
 }
 
 func (a *API) putView(r *request) (reply, error) {
+	if err := a.requireWritableZone(r); err != nil {
+		return reply{}, err
+	}
 	name := r.params[1]
 	if !store.ValidViewName(name) {
 		return reply{}, notFound()
@@ -336,6 +342,9 @@ func (a *API) putView(r *request) (reply, error) {
 }
 
 func (a *API) deleteView(r *request) (reply, error) {
+	if err := a.requireWritableZone(r); err != nil {
+		return reply{}, err
+	}
 	name := r.params[1]
 	if !store.ValidViewName(name) {
 		return reply{}, notFound()

@@ -22,6 +22,9 @@ type importZoneResponse struct {
 
 // importZone imports records into r.zone from BIND RFC 1035 or cloud JSON formats (D-0055).
 func (a *API) importZone(r *request) (reply, error) {
+	if err := a.requireWritableZone(r); err != nil {
+		return reply{}, err
+	}
 	f, err := readForm(r.body)
 	if err != nil {
 		return reply{}, err

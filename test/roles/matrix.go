@@ -427,6 +427,49 @@ func (r *runner) createZone(ctx context.Context, name string) (string, error) {
 	return r.zoneVersion(ctx, url.PathEscape(name))
 }
 
+func (r *runner) ensureSecondaryZone(ctx context.Context) error {
+	res, err := r.adminCall(ctx, http.MethodGet, "/zones/sec.example", nil, "", nil)
+	if err == nil && res.status == http.StatusOK {
+		return nil
+	}
+	res, err = r.adminCall(ctx, http.MethodPost, "/zones", map[string]any{
+		"names": []string{"sec.example"},
+		"kind":  "secondary",
+		"transfer": map[string]any{
+			"primaries": []any{map[string]any{"address": "192.0.2.10", "port": 53, "transport": "tcp"}},
+		},
+	}, "", nil)
+	if err != nil {
+		return err
+	}
+	if res.status != http.StatusCreated && res.status != http.StatusConflict {
+		return fmt.Errorf("create secondary zone sec.example: status %d body %s", res.status, res.body)
+	}
+	return nil
+}
+
+func (r *runner) ensureCatalogZone(ctx context.Context, who *actor) error {
+	res, err := r.adminCall(ctx, http.MethodGet, "/zones/cat.example", nil, "", nil)
+	if err != nil || res.status != http.StatusOK {
+		res, err = r.adminCall(ctx, http.MethodPost, "/zones", map[string]any{
+			"names": []string{"cat.example"},
+			"kind":  "catalog",
+		}, "", nil)
+		if err != nil {
+			return err
+		}
+		if res.status != http.StatusCreated && res.status != http.StatusConflict {
+			return fmt.Errorf("create catalog zone cat.example: status %d body %s", res.status, res.body)
+		}
+	}
+	if who != nil && who.username != "" && (who.ca.Role == contract.Viewer || who.ca.Role == contract.Editor) {
+		// Grant the same zone role on cat.example as on example.com.
+		_, _ = r.adminCall(ctx, http.MethodPut, "/users/"+who.username+"/permissions/cat.example",
+			map[string]any{"role": string(who.ca.Role)}, "", http.Header{"If-None-Match": {"*"}})
+	}
+	return nil
+}
+
 func (r *runner) zoneVersion(ctx context.Context, rawName string) (string, error) {
 	res, err := r.adminCall(ctx, http.MethodGet, "/zones/"+rawName, nil, "", nil)
 	if err != nil {
@@ -628,18 +671,26 @@ func (r *runner) setupActors(ctx context.Context) error {
 		return err
 	}
 
-	// Editor on example.com.
+	if err := r.ensureCatalogZone(ctx, nil); err != nil {
+		return err
+	}
+	if err := r.ensureSecondaryZone(ctx); err != nil {
+		return err
+	}
+	// Editor on example.com, cat.example and sec.example.
 	if _, err := r.createUser(ctx, "mat-editor", tempPassword, false); err != nil {
 		return err
 	}
-	if _, err := r.grantPermission(ctx, "mat-editor", "example.com", "editor"); err != nil {
-		return err
+	for _, zn := range []string{"example.com", "cat.example", "sec.example"} {
+		if _, err := r.grantPermission(ctx, "mat-editor", zn, "editor"); err != nil {
+			return err
+		}
 	}
 	editorSess, err := r.signInPermanent(ctx, "mat-editor", tempPassword, rolePassword)
 	if err != nil {
 		return err
 	}
-	_, editorTok, _, err := r.createToken(ctx, editorSess, "matrix-editor-tok", "editor", []string{"example.com"}, false)
+	_, editorTok, _, err := r.createToken(ctx, editorSess, "matrix-editor-tok", "editor", []string{"example.com", "cat.example", "sec.example"}, false)
 	if err != nil {
 		return err
 	}
@@ -648,18 +699,20 @@ func (r *runner) setupActors(ctx context.Context) error {
 		return err
 	}
 
-	// Viewer on example.com.
+	// Viewer on example.com, cat.example and sec.example.
 	if _, err := r.createUser(ctx, "mat-viewer", tempPassword, false); err != nil {
 		return err
 	}
-	if _, err := r.grantPermission(ctx, "mat-viewer", "example.com", "viewer"); err != nil {
-		return err
+	for _, zn := range []string{"example.com", "cat.example", "sec.example"} {
+		if _, err := r.grantPermission(ctx, "mat-viewer", zn, "viewer"); err != nil {
+			return err
+		}
 	}
 	viewerSess, err := r.signInPermanent(ctx, "mat-viewer", tempPassword, rolePassword)
 	if err != nil {
 		return err
 	}
-	_, viewerTok, _, err := r.createToken(ctx, viewerSess, "matrix-viewer-tok", "viewer", []string{"example.com"}, false)
+	_, viewerTok, _, err := r.createToken(ctx, viewerSess, "matrix-viewer-tok", "viewer", []string{"example.com", "cat.example", "sec.example"}, false)
 	if err != nil {
 		return err
 	}
@@ -984,6 +1037,78 @@ var activeOperations = map[string]opBuilder{
 			path:    "/zones/example.com/ecs",
 			ifMatch: v,
 			body:    map[string]any{"enabled": who.name != "admin-token"},
+		}, nil
+	},
+	"setZoneTransfer": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		v, err := r.zoneVersion(ctx, "example.com")
+		if err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{
+			path:    "/zones/example.com/transfer",
+			ifMatch: v,
+			body: map[string]any{
+				"transfer": map[string]any{
+					"allow_transfer": []any{map[string]any{"cidrs": []string{"192.0.2.0/24"}, "transports": []string{"tcp"}}},
+				},
+			},
+		}, nil
+	},
+	"getZoneTransferStatus": func(context.Context, *runner, *actor, int) (callSpec, error) {
+		return callSpec{path: "/zones/example.com/transfer-status"}, nil
+	},
+	"resyncZone": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureSecondaryZone(ctx); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/sec.example/resync"}, nil
+	},
+	"notifyZone": func(context.Context, *runner, *actor, int) (callSpec, error) {
+		return callSpec{path: "/zones/example.com/notify"}, nil
+	},
+	"listCatalogMembers": func(ctx context.Context, r *runner, who *actor, _ int) (callSpec, error) {
+		if err := r.ensureCatalogZone(ctx, who); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/cat.example/catalog-members"}, nil
+	},
+	"addCatalogMember": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
+		if err := r.ensureCatalogZone(ctx, who); err != nil {
+			return callSpec{}, err
+		}
+		v, err := r.zoneVersion(ctx, "cat.example")
+		if err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{
+			path:    "/zones/cat.example/catalog-members",
+			ifMatch: v,
+			body:    map[string]any{"zone": fmt.Sprintf("catm%d.example", n), "group": "eu"},
+		}, nil
+	},
+	"deleteCatalogMember": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
+		if err := r.ensureCatalogZone(ctx, who); err != nil {
+			return callSpec{}, err
+		}
+		m := fmt.Sprintf("catdel%d.example", n)
+		v, err := r.zoneVersion(ctx, "cat.example")
+		if err != nil {
+			return callSpec{}, err
+		}
+		res, err := r.adminCall(ctx, http.MethodPost, "/zones/cat.example/catalog-members", map[string]any{"zone": m}, v, nil)
+		if err != nil {
+			return callSpec{}, err
+		}
+		if res.status != http.StatusOK {
+			return callSpec{}, fmt.Errorf("seed catalog member %s: status %d", m, res.status)
+		}
+		v2, err := r.zoneVersion(ctx, "cat.example")
+		if err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{
+			path:    "/zones/cat.example/catalog-members/" + m,
+			ifMatch: v2,
 		}, nil
 	},
 	"listTsigKeys": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {

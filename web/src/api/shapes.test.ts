@@ -118,6 +118,18 @@ const operations: Record<string, () => Promise<() => Promise<unknown>>> = {
     const read = await api.zone(zone, signal);
     return () => api.setZoneEcs(read, { enabled: true });
   },
+  setZoneTransfer: async () => {
+    const read = await api.zone(zone, signal);
+    return () => api.setZoneTransfer(read, { transfer: null });
+  },
+  transferStatus: () => Promise.resolve(() => api.transferStatus(zone, signal)),
+  resyncZone: () => Promise.resolve(() => api.resyncZone(zone)),
+  notifyZone: () => Promise.resolve(() => api.notifyZone(zone)),
+  catalogMembers: () => Promise.resolve(() => api.catalogMembers(zone, signal)),
+  addCatalogMember: async () => {
+    const read = await api.zone(zone, signal);
+    return () => api.addCatalogMember(read, { zone: "m.example" });
+  },
   tsigKeys: () => Promise.resolve(() => api.tsigKeys(zone, null, signal)),
   createTsigKey: () =>
     Promise.resolve(() =>
@@ -177,6 +189,10 @@ const silent: Record<string, () => Promise<() => Promise<unknown>>> = {
   deleteTsigKey: async () => {
     const key = first(await api.tsigKeys(zone, null, signal));
     return () => api.deleteTsigKey(zone, key);
+  },
+  deleteCatalogMember: async () => {
+    const read = await api.zone(zone, signal);
+    return () => api.deleteCatalogMember(read, "m.example");
   },
   deleteToken: async () => {
     const { token } = await api.createToken(newToken);

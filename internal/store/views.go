@@ -237,9 +237,10 @@ func (r *ViewRule) Match(ip netip.Addr, country string) bool {
 // ServedSnapshot is an atomic, immutable snapshot of the served default zones
 // and their active named views, read from a single atomic load (0 allocations).
 type ServedSnapshot struct {
-	Zones    *dns.Zones
-	views    map[dns.Name][]ViewRule
-	ecsZones map[dns.Name]bool
+	Zones           *dns.Zones
+	views           map[dns.Name][]ViewRule
+	ecsZones        map[dns.Name]bool
+	secondaryStatus map[dns.Name]SecondaryStatus
 }
 
 // Views returns the active named views for zone, ordered by (Priority ASC, Name ASC),
@@ -260,6 +261,24 @@ func (s ServedSnapshot) ECSEnabled(zone dns.Name) bool {
 	return s.ecsZones[zone.Lower()]
 }
 
+// SecondaryStatusFor returns the SecondaryStatus of the deepest secondary zone enclosing qname,
+// if any (specs/019, D-0062). Zero allocations when no secondary zones exist.
+func (s ServedSnapshot) SecondaryStatusFor(qname dns.Name) (zone dns.Name, st SecondaryStatus, ok bool) {
+	if len(s.secondaryStatus) == 0 {
+		return dns.Name{}, SecondaryStatus{}, false
+	}
+	cur := qname.Lower()
+	for {
+		if status, exists := s.secondaryStatus[cur]; exists {
+			return cur, status, true
+		}
+		if cur.IsRoot() {
+			return dns.Name{}, SecondaryStatus{}, false
+		}
+		cur = cur.Parent()
+	}
+}
+
 // ServedSnapshot returns an atomic snapshot of the default zones and their
 // active named views without locking or allocating.
 func (s *Store) ServedSnapshot() ServedSnapshot {
@@ -267,7 +286,12 @@ func (s *Store) ServedSnapshot() ServedSnapshot {
 	if c == nil {
 		return ServedSnapshot{}
 	}
-	return ServedSnapshot{Zones: c.served, views: c.views, ecsZones: c.ecsZones}
+	return ServedSnapshot{
+		Zones:           c.served,
+		views:           c.views,
+		ecsZones:        c.ecsZones,
+		secondaryStatus: c.secondaryStatus,
+	}
 }
 
 // ZoneViews returns the served default zone and its active named views ordered

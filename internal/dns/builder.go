@@ -20,7 +20,7 @@ type Builder struct {
 	buf           []byte // of the caller; its length is the limit
 	pos           int    // where the next item goes
 	edns          EDNS
-	ednsInline    [MaxECSOptionLen + 16]byte
+	ednsInline    [MaxECSOptionLen + 24]byte
 	ednsInlineLen uint8
 	ednsLen       int // space kept for the OPT record; zero without EDNS
 	reserved      int

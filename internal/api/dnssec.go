@@ -228,6 +228,9 @@ func readDNSSECOptions(f *form, action store.DNSSECAction) (denial store.Denial,
 // actOnDNSSEC takes a step. What may take the zone away from who checks it, which is to delete a key or its signatures, is
 // none of the actions: the server does it by itself, and only after confirm-ds or confirm-ds-removed and the wait.
 func (a *API) actOnDNSSEC(r *request) (reply, error) {
+	if err := a.requireWritableZone(r); err != nil {
+		return reply{}, err
+	}
 	action := store.DNSSECAction(r.params[1])
 	if _, ok := dnssecActions[action]; !ok {
 		return reply{}, notFound()

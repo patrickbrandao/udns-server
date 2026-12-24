@@ -25,6 +25,7 @@ const (
 	DefaultRetentionSyncMin     = 7 * 24 * time.Hour
 	DefaultRetentionProfiles    = 7 * 24 * time.Hour
 	DefaultRetentionTempFiles   = 24 * time.Hour
+	DefaultRetentionIXFRMin     = 24 * time.Hour
 
 	defaultRetentionInterval = 24 * time.Hour
 )
@@ -40,6 +41,7 @@ type RetentionOptions struct {
 	SyncMin     time.Duration
 	Profiles    time.Duration
 	TempFiles   time.Duration
+	IXFRMin     time.Duration
 
 	// PeerConfirmed maps each active peer ServerID (listed in KindServer, excluding this server)
 	// to the highest batch sequence that peer has confirmed per origin ServerID
@@ -68,6 +70,7 @@ func (o RetentionOptions) withDefaults() (RetentionOptions, error) {
 		{"sync_min", &o.SyncMin, DefaultRetentionSyncMin},
 		{"profiles", &o.Profiles, DefaultRetentionProfiles},
 		{"temp_files", &o.TempFiles, DefaultRetentionTempFiles},
+		{"ixfr_min", &o.IXFRMin, DefaultRetentionIXFRMin},
 	}
 	for _, c := range checks {
 		if *c.ptr < 0 {
@@ -92,6 +95,7 @@ type RetentionReport struct {
 	SyncBatches        int64
 	Tombstones         int64
 	Reserves           int64
+	IXFRDiffs          int64
 	Profiles           int64
 	TempFiles          int64
 }
@@ -100,7 +104,7 @@ type RetentionReport struct {
 func (r RetentionReport) Total() int64 {
 	return r.HistoryBatches + r.DroppedRRsets + r.ACMEHistoryChanges +
 		r.AuditEntries + r.AccessEntries + r.SyncBatches +
-		r.Tombstones + r.Reserves + r.Profiles + r.TempFiles
+		r.Tombstones + r.Reserves + r.IXFRDiffs + r.Profiles + r.TempFiles
 }
 
 type batchMeta struct {
@@ -344,6 +348,22 @@ func (s *Store) purgeDatabase(ctx context.Context, now time.Time, cfg RetentionO
 				}
 				report.SyncBatches++
 			}
+		}
+
+		// Local IXFR diff history retention (specs/004, specs/019):
+		// keep each diff for max(SOA.Refresh + SOA.Retry + 300s, retention.ixfr_min).
+		ixfrMinMS := cfg.IXFRMin.Milliseconds()
+		nowMS := now.UnixMilli()
+		if n, err := execRowsAffected(t, `
+			DELETE FROM local_ixfr_diff
+			WHERE (? - created_ms) > CASE
+				WHEN ((refresh_sec + retry_sec + 300) * 1000) > ? THEN ((refresh_sec + retry_sec + 300) * 1000)
+				ELSE ?
+			END
+		`, nowMS, ixfrMinMS, ixfrMinMS); err != nil {
+			return err
+		} else {
+			report.IXFRDiffs = n
 		}
 		return nil
 	})

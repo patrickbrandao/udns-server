@@ -17,7 +17,7 @@ const hostile = `${markup}\u202eexe.gnp\u2069\u200b\u00ad\u0007 שלום`;
  */
 const codes = new Set(
   [
-    "id version content_version batch next_cursor superseded_by supersedes role state code type",
+    "id version content_version batch next_cursor superseded_by supersedes role state code type kind",
     "item action inactive_reason origin ip method field algorithm",
     "dnssec denial next_denial next_step allowed_actions use digest dnskey record",
   ].flatMap((names) => names.split(" ")),

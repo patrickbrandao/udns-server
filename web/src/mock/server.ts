@@ -290,6 +290,7 @@ function viewZone(user: StoredUser, zone: StoredZone): Zone {
   );
   return {
     name: zone.name,
+    kind: "primary" as const,
     role: roleIn(user, zone.name) ?? "viewer",
     rrset_count: zone.sets.size,
     inactive_rrset_count: [...zone.sets.values()].filter((s) => !viewSet(zone, s).active).length,
@@ -544,14 +545,16 @@ function createZones(body: NewZones, user: StoredUser): Zone[] {
     const problem = nameError(name);
     if (problem !== undefined) throw invalid("names", problem, i);
   }
-  for (const [i, server] of body.nameservers.entries()) {
+  const nameservers = body.nameservers ?? [];
+  const contact = body.contact ?? "";
+  for (const [i, server] of nameservers.entries()) {
     const problem = nameError(server);
     if (problem !== undefined) throw invalid("nameservers", `${server}: ${problem}`, i);
   }
-  const badContact = contactError(body.contact);
+  const badContact = contactError(contact);
   if (badContact !== undefined) throw invalid("contact", badContact);
   // The API has the contact as it is in the SOA record: only people type an address.
-  if (contactName(body.contact) !== body.contact) {
+  if (contactName(contact) !== contact) {
     throw invalid("contact", "Enter the contact as a name, such as hostmaster.example.net.");
   }
   const existing = names.flatMap((name, i) =>
@@ -561,7 +564,7 @@ function createZones(body: NewZones, user: StoredUser): Zone[] {
     throw new Failure("zone_exists", existing[0].detail, { errors: existing });
   }
   return names.map((name) => {
-    const zone = newZone(state, name, body.nameservers, body.contact, byWeb(user));
+    const zone = newZone(state, name, nameservers, contact, byWeb(user));
     audit(user, "zone.create", name);
     return viewZone(user, zone);
   });
@@ -1239,6 +1242,74 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
       audit(user, `zone.ecs.${enabled ? "enable" : "disable"}`, zone.name);
       return withTag(viewZone(user, zone));
     }
+    case "transfer": {
+      requireAdministrator(user);
+      requireMatch(ctx, viewZone(user, zone), ownVersion);
+      zone.version = record(state, zone, byWeb(user), [changeOf("zone", "changed")]).id;
+      audit(user, "zone.transfer", zone.name);
+      return withTag(viewZone(user, zone));
+    }
+    case "transfer-status":
+      return new Answer(
+        200,
+        {
+          zone: zone.name,
+          kind: "primary" as const,
+          serial: Math.floor(Date.parse(zone.updated_at) / 1000),
+          state: "active" as const,
+          last_refresh: null,
+          last_attempt: null,
+          next_refresh: null,
+          expire_at: null,
+          last_error: "",
+          zonemd_status: "",
+          notify_failed: 0,
+          ixfr_diffs: 0,
+          ixfr_oldest_serial: 0,
+          ixfr_newest_serial: 0,
+        },
+        { ETag: `"${zone.version}"` },
+      );
+    case "resync":
+      requireAdministrator(user);
+      return new Answer(
+        200,
+        {
+          zone: zone.name,
+          kind: "secondary" as const,
+          serial: Math.floor(Date.parse(zone.updated_at) / 1000),
+          state: "active" as const,
+          last_refresh: zone.updated_at,
+          last_attempt: zone.updated_at,
+          next_refresh: null,
+          expire_at: null,
+          last_error: "",
+          zonemd_status: "disabled",
+          notify_failed: 0,
+          ixfr_diffs: 0,
+          ixfr_oldest_serial: 0,
+          ixfr_newest_serial: 0,
+        },
+        { ETag: `"${zone.version}"` },
+      );
+    case "notify":
+      if (roleIn(user, zone.name) === "viewer") {
+        throw new Failure("forbidden", "Your role in this zone does not allow this.");
+      }
+      return { zone: zone.name, sent: 0, notify_failed: 0 };
+    case "catalog-members":
+      if (ctx.method === "GET") {
+        return new Answer(200, { items: [], coo: "" }, { ETag: `"${zone.version}"` });
+      }
+      if (roleIn(user, zone.name) === "viewer") {
+        throw new Failure("forbidden", "Your role in this zone does not allow this.");
+      }
+      requireMatch(ctx, viewZone(user, zone), ownVersion);
+      zone.version = record(state, zone, byWeb(user), [changeOf("zone", "changed")]).id;
+      if (ctx.method === "DELETE") {
+        return nothing;
+      }
+      return new Answer(200, { items: [], coo: "" }, { ETag: `"${zone.version}"` });
     default:
       throw new Failure("route_not_found", "The API has no such path.");
   }

@@ -17,18 +17,20 @@ import (
 
 // zoneView is the schema Zone of the contract.
 type zoneView struct {
-	Name            string    `json:"name"`
-	Role            string    `json:"role"`
-	Sets            int       `json:"rrset_count"`
-	Inactive        int       `json:"inactive_rrset_count"`
-	Serial          uint32    `json:"serial"`
-	UpdatedAt       time.Time `json:"updated_at"`
-	DNSSEC          string    `json:"dnssec"`
-	QueryLog        toggle    `json:"query_log"`
-	ECSEnabled      bool      `json:"ecs_enabled"`
-	StaleChallenges []string  `json:"stale_challenges"`
-	ContentVersion  string    `json:"content_version"`
-	Version         string    `json:"version"`
+	Name            string              `json:"name"`
+	Kind            string              `json:"kind"`
+	Role            string              `json:"role"`
+	Sets            int                 `json:"rrset_count"`
+	Inactive        int                 `json:"inactive_rrset_count"`
+	Serial          uint32              `json:"serial"`
+	UpdatedAt       time.Time           `json:"updated_at"`
+	DNSSEC          string              `json:"dnssec"`
+	QueryLog        toggle              `json:"query_log"`
+	ECSEnabled      bool                `json:"ecs_enabled"`
+	StaleChallenges []string            `json:"stale_challenges"`
+	ContentVersion  string              `json:"content_version"`
+	Version         string              `json:"version"`
+	Transfer        *transferConfigView `json:"transfer,omitempty"`
 }
 
 const (
@@ -45,12 +47,13 @@ func instantOf(v store.Version) time.Time {
 // viewZone returns a zone as a caller with a role sees it.
 func viewZone(z store.ZoneInfo, role auth.Role, stale []string) zoneView {
 	return zoneView{
-		Name: nameText(z.Zone), Role: string(role), Sets: z.Sets, Inactive: z.Inactive, Serial: z.Newest.Serial(),
+		Name: nameText(z.Zone), Kind: string(store.NormalizeZoneKind(z.Kind)), Role: string(role), Sets: z.Sets, Inactive: z.Inactive, Serial: z.Serial,
 		UpdatedAt: instantOf(z.Newest), DNSSEC: string(z.DNSSEC),
 		QueryLog:        toggle{Enabled: z.QueryLogEnabled, Until: z.QueryLogUntil},
 		ECSEnabled:      z.ECSEnabled,
 		StaleChallenges: append([]string{}, stale...),
 		ContentVersion:  z.Newest.String(), Version: z.Version.String(),
+		Transfer: toTransferConfigView(z.Transfer),
 	}
 }
 
@@ -181,34 +184,88 @@ func (a *API) createZones(r *request) (reply, error) {
 		}
 		names = append(names, n)
 	}
-	var servers []string
-	for i, text := range f.texts("nameservers", maxNameservers) {
-		n, wrong := recordName(text)
-		if text = n.String(); wrong != "" {
-			f.item("nameservers", i, wrong)
-		} else if slices.ContainsFunc(servers, func(other string) bool { return strings.EqualFold(text, other) }) {
-			f.item("nameservers", i, "This name is already in the list.")
-		}
-		servers = append(servers, text)
+	kind := store.ZoneKindPrimary
+	if f.has("kind") {
+		kind = store.ZoneKind(f.word("kind", "primary", "secondary", "catalog", "secondary_catalog"))
 	}
-	contact, wrong := recordName(f.text("contact", maxNameText))
-	if wrong != "" && f.fields["contact"].Kind() == '"' {
-		f.fail("contact", "%s", wrong)
+	var transferCfg *store.ZoneTransferConfig
+	if f.has("transfer") {
+		raw := f.fields["transfer"]
+		if raw.Kind() != 'n' {
+			cfg, perr := parseTransferConfigJSON(raw)
+			if perr != nil {
+				f.fail("transfer", "%s", perr.Error())
+			} else {
+				transferCfg = cfg
+			}
+		}
+	}
+	var servers []string
+	var contact dns.Name
+	if kind == store.ZoneKindPrimary || f.has("nameservers") {
+		for i, text := range f.texts("nameservers", maxNameservers) {
+			n, wrong := recordName(text)
+			if text = n.String(); wrong != "" {
+				f.item("nameservers", i, wrong)
+			} else if slices.ContainsFunc(servers, func(other string) bool { return strings.EqualFold(text, other) }) {
+				f.item("nameservers", i, "This name is already in the list.")
+			}
+			servers = append(servers, text)
+		}
+	}
+	if kind == store.ZoneKindPrimary || f.has("contact") {
+		var wrong string
+		contact, wrong = recordName(f.text("contact", maxNameText))
+		if wrong != "" && f.fields["contact"].Kind() == '"' {
+			f.fail("contact", "%s", wrong)
+		}
+	}
+	if kind != "" {
+		if verr := store.ValidateTransferConfig(kind, transferCfg); verr != nil {
+			f.fail("transfer", "%s", verr.Error())
+		}
 	}
 	if err := f.done(); err != nil {
 		return reply{}, err
 	}
 
-	items := make([]store.EditItem, 0, setsOfZone*len(names))
+	var items []store.EditItem
+	zd := store.ZoneData{Kind: kind, Transfer: transferCfg}
+	if zd.Kind == store.ZoneKindPrimary {
+		zd.Kind = ""
+	}
+	encodedZD := store.EncodeZoneData(zd)
 	for _, zone := range names {
-		soa, err1 := dns.ParseRRset(zone, dns.TypeSOA, newTTL, []string{servers[0] + " " + contact.String() + " " + newSOA}, zone)
-		ns, err2 := dns.ParseRRset(zone, dns.TypeNS, newTTL, servers, zone)
-		if err := errors.Join(err1, err2); err != nil {
-			return reply{}, err
+		items = append(items, store.EditItem{Key: store.ZoneKey(zone), Value: store.Value{Data: encodedZD}})
+		switch kind {
+		case store.ZoneKindSecondary, store.ZoneKindSecondaryCatalog:
+			// Secondary zones start pending without SOA/NS RRsets in HLC store (specs/019).
+		case store.ZoneKindCatalog:
+			mname, rname := "", ""
+			if len(servers) > 0 {
+				mname = servers[0]
+			}
+			if !contact.IsRoot() {
+				rname = contact.String()
+			}
+			catSets, cerr := store.BuildCatalogRRsets(zone, nil, "", mname, rname)
+			if cerr != nil {
+				return reply{}, cerr
+			}
+			for _, cs := range catSets {
+				cp := cs
+				items = append(items, store.EditItem{Key: store.RRsetKey(zone, cs.Name, cs.Type), Value: store.Value{RRset: &cp}})
+			}
+		default:
+			soa, err1 := dns.ParseRRset(zone, dns.TypeSOA, newTTL, []string{servers[0] + " " + contact.String() + " " + newSOA}, zone)
+			ns, err2 := dns.ParseRRset(zone, dns.TypeNS, newTTL, servers, zone)
+			if err := errors.Join(err1, err2); err != nil {
+				return reply{}, err
+			}
+			items = append(items,
+				store.EditItem{Key: store.RRsetKey(zone, zone, dns.TypeSOA), Value: store.Value{RRset: &soa}},
+				store.EditItem{Key: store.RRsetKey(zone, zone, dns.TypeNS), Value: store.Value{RRset: &ns}})
 		}
-		items = append(items, store.EditItem{Key: store.ZoneKey(zone), Value: store.Value{Data: []byte(`{}`)}},
-			store.EditItem{Key: store.RRsetKey(zone, zone, dns.TypeSOA), Value: store.Value{RRset: &soa}},
-			store.EditItem{Key: store.RRsetKey(zone, zone, dns.TypeNS), Value: store.Value{RRset: &ns}})
 	}
 	reqs := make([]auth.Request, 0, 1+len(names))
 	reqs = append(reqs, auth.Request{Action: auth.ManageServer})

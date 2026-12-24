@@ -328,14 +328,15 @@ func newServerAt(t *testing.T, at time.Time) *server {
 func (s *server) serial(t *testing.T) uint32 {
 	t.Helper()
 	zone := s.item(t, ZoneKey(name(testZone)))
+	wantSerial := s.ZoneSerial(name(testZone))
 	soa := s.item(t, RRsetKey(name(testZone), name(testZone), dns.TypeSOA))
 	for r := range soa.Value.RRset.Records() {
 		value, err := dns.ReadSOA(r.Data)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if value.Serial != zone.Newest.Serial() || value.Minimum != 300 || value.Refresh != 3600 {
-			t.Errorf("SOA %+v, serial of the zone %d", value, zone.Newest.Serial())
+		if value.Serial != wantSerial || dns.SerialCompare(value.Serial, zone.Newest.Serial()) < 0 || value.Minimum != 300 || value.Refresh != 3600 {
+			t.Errorf("SOA %+v, serial of the zone %d (newest %d)", value, wantSerial, zone.Newest.Serial())
 		}
 		return value.Serial
 	}

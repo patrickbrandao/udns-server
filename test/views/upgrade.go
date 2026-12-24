@@ -249,8 +249,8 @@ func verifyV010SQLiteSchema(dbPath string) error {
 		return fmt.Errorf("%s is not a SQLite 3 database", dbPath)
 	}
 	uv := binary.BigEndian.Uint32(hdr[60:64])
-	if uv != 6 {
-		return fmt.Errorf("expected v0.1.0 schema user_version=6, got %d", uv)
+	if uv < 6 {
+		return fmt.Errorf("expected schema user_version >= 6, got %d", uv)
 	}
 	appID := binary.BigEndian.Uint32(hdr[68:72])
 	if appID == 0 {

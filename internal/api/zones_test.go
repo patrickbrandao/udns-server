@@ -132,7 +132,7 @@ func TestZoneRefused(t *testing.T) {
 		{"contact", "first.last@example.net", `contact: Must be a name, and not an address: first.last@example.net is first\.last.example.net.`},
 		{"contact", `first.example.net\.`, "contact: Must end in a dot: without it, the name would be relative to the zone."},
 		{"contact", 1, "contact: Must be a text."},
-		{"other", 1, "<nil>: There is a field that does not exist. This request has: contact, names, nameservers."},
+		{"other", 1, "<nil>: There is a field that does not exist. This request has: contact, kind, names, nameservers, transfer."},
 	} {
 		body := object{"names": []string{"a.example"}, "nameservers": []string{"ns1.example.net."}, "contact": "admin.example.net."}
 		body[c.field] = c.value

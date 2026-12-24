@@ -508,6 +508,17 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false \
   -o bin/udns-server ./cmd/udns-server
 ```
 
+### `zone resync` and `zone notify`
+
+```sh
+udns-server zone resync [--config <file>] [--json] <zone>
+udns-server zone notify [--config <file>] [--json] <zone>
+```
+
+Talks to the running server over its local Unix socket (`udns.sock`) to trigger an immediate Secondary/Secondary Catalog
+refresh (`zone resync`) or send a manual RFC 1996 DNS NOTIFY for a Primary/Catalog zone (`zone notify`). See
+[Zone transfers, Secondary zones and Catalog Zones](transfers.md).
+
 ### Docker image defaults
 
 The Docker image has the same binary, with other defaults: configuration file `/data/config.yaml`, data folder `/data`

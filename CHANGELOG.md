@@ -36,6 +36,24 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
     rate limits, live cert hot-reload without dropping active sessions, and 0-RTT disabled.
   - Exposed `doq` and `doh-h3` transports in query logs, `/query-log/export`, OpenAPI contract, Web UI, Prometheus
     metrics (`udns_dns_answers_total`, `udns_dns_answer_seconds`), `Dockerfile`, and `deploy/` examples.
+- **F15 (`0.11.0`) — Primary/Secondary zone transfers, Update Forwarding, and Catalog Zones (`D-0062`, `specs/019`, `specs/007`, `specs/004`, `specs/013`, `specs/016`):**
+  - Enforced strictly monotonic SOA serials (`max(unix_sec, previous_serial + 1)` mod 2³², RFC 1982) for `primary` and
+    `catalog` zones, with local IXFR diff history (`local_ixfr_diff`) retained for `max(Refresh+Retry+300s, retention.ixfr_min)`
+    and local non-replicated Secondary storage (`local_secondary_state`, `local_secondary_rrset`).
+  - Implemented Primary outbound transfers: AXFR (RFC 5936), IXFR (RFC 1995) with diff condensation and automatic AXFR
+    fallback, XoT (RFC 9103, TCP/TLS 853 ALPN `dot`), XoQ (RFC 9250, UDP/QUIC 853 ALPN `doq`), RFC 8945 §5.3.1 chained
+    TSIG signing, secure-by-default `REFUSED` without `allow_transfer`, and debounced DNS NOTIFY (RFC 1996) with
+    exponential backoff retries.
+  - Implemented Secondary inbound engine: P2P-replicated configuration with per-node independent transfers and timers
+    (`Refresh`, `Retry`, `Expire`), authorized NOTIFY handling, EDNS EXPIRE (RFC 7314) client and server, ZONEMD
+    validation (RFC 8976, `disabled`/`warn`/`enforce`), `409 zone_read_only` protection on direct edits, and opt-in
+    RFC 2136 Update Forwarding over TCP/DoT/DoQ (with local or passthrough TSIG and immediate IXFR refresh on `NOERROR`).
+  - Implemented RFC 9432 v2 Catalog Zones as Producer (`kind: catalog`) and Consumer (`kind: secondary_catalog`) with
+    `version="2"`, `<unique-id>.zones` PTR, `group`, `coo`, and strict local Primary protection.
+  - Added API routes (`/zones/{zone}/transfer`, `/transfer-status`, `/resync`, `/notify`, `/catalog-members`), CLI
+    commands (`zone resync`, `zone notify`), Prometheus metrics (`udns_xfr_out_total`, `udns_xfr_in_total`,
+    `udns_notify_sent_total`, `udns_secondary_expire_seconds`, `udns_catalog_members`, `udns_update_forwarded_total`),
+    Web UI controls, configuration keys (`transfer.*`, `retention.ixfr_min`), and documentation (`docs/transfers.md`).
 
 ## [0.3.12] - 2026-12-22
 

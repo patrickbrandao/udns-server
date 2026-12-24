@@ -158,5 +158,9 @@
   "zone_exists": {
     "status": 409,
     "done": "nothing"
+  },
+  "zone_read_only": {
+    "status": 409,
+    "done": "nothing"
   }
 }

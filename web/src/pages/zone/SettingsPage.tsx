@@ -32,6 +32,19 @@ export function SettingsPage() {
     }
     notify(enabled ? "Query logging is off." : "Query logging is on.");
   });
+  const isSecondary = zone.kind === "secondary" || zone.kind === "secondary_catalog";
+  const sendNotify = useAction(async () => {
+    const res = await api.notifyZone(zone.name);
+    notify(
+      res.notify_failed > 0
+        ? `NOTIFY sent to ${String(res.sent)} target(s) (${String(res.notify_failed)} failed).`
+        : `NOTIFY sent to ${String(res.sent)} target(s).`,
+    );
+  });
+  const triggerResync = useAction(async () => {
+    await api.resyncZone(zone.name);
+    notify("Zone resynchronization scheduled.");
+  });
   const toggleEcs = useAction(async () => {
     try {
       replace(await api.setZoneEcs(zone, { enabled: !ecsEnabled }));
@@ -116,6 +129,42 @@ export function SettingsPage() {
             {ecsEnabled ? "Turn ECS off" : "Turn ECS on"}
           </Button>
         </p>
+      </section>
+      <section aria-labelledby="zone-transfers">
+        <h2 id="zone-transfers">Zone transfers</h2>
+        <p>
+          Zone role: <code>{zone.kind}</code>.
+          {isSecondary
+            ? " Records are transferred from configured primary servers and are read-only locally."
+            : " Outbound AXFR/IXFR/XoT/XoQ transfers are refused by default until allow_transfer rules are configured."}
+        </p>
+        {isSecondary ? (
+          <>
+            <ChangeError
+              title="Could not resynchronize zone"
+              change={triggerResync}
+              advice="Check the primary servers and try again."
+            />
+            <p>
+              <Button isPending={triggerResync.pending} onPress={triggerResync.run}>
+                Resync now
+              </Button>
+            </p>
+          </>
+        ) : (
+          <>
+            <ChangeError
+              title="Could not send NOTIFY"
+              change={sendNotify}
+              advice="Check the NOTIFY targets and try again."
+            />
+            <p>
+              <Button isPending={sendNotify.pending} onPress={sendNotify.run}>
+                Send NOTIFY
+              </Button>
+            </p>
+          </>
+        )}
       </section>
       <section aria-labelledby="delete-zone">
         <h2 id="delete-zone">Delete the zone</h2>

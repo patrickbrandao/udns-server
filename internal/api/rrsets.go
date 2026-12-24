@@ -424,6 +424,9 @@ func (f finding) about(id store.SetID, zone dns.Name) finding {
 }
 
 func (a *API) putRRset(r *request) (reply, error) {
+	if err := a.requireWritableZone(r); err != nil {
+		return reply{}, err
+	}
 	view, err := r.viewParam()
 	if err != nil {
 		return reply{}, err
@@ -469,6 +472,9 @@ func (a *API) putRRset(r *request) (reply, error) {
 }
 
 func (a *API) deleteRRset(r *request) (reply, error) {
+	if err := a.requireWritableZone(r); err != nil {
+		return reply{}, err
+	}
 	view, err := r.viewParam()
 	if err != nil {
 		return reply{}, err
@@ -535,6 +541,9 @@ func (a *API) setProblem(r *request, view string, id store.SetID, err error) err
 const maxBatch = store.MaxBatchItems
 
 func (a *API) createBatch(r *request) (reply, error) {
+	if err := a.requireWritableZone(r); err != nil {
+		return reply{}, err
+	}
 	view, err := r.viewParam()
 	if err != nil {
 		return reply{}, err

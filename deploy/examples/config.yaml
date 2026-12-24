@@ -115,6 +115,14 @@ doh:
   # and announce Alt-Svc on H1/H2 responses when HTTPS and DoH are active.
   http3: true
 
+transfer:
+  # Maximum concurrent AXFR/IXFR/XoT/XoQ transfers (specs/019, D-0062).
+  max_concurrent: 16
+  # Timeout for each zone transfer attempt.
+  timeout: 30s
+  # Maximum size accepted for a transferred zone.
+  max_zone_size: 64MB
+
 sync:
   # Address of the synchronization service. Restrict this port to the other
   # servers in the firewall. "" turns it off.
@@ -190,6 +198,8 @@ retention:
   sync_min: 7d
   # Diagnostic profiles.
   profiles: 7d
+  # Minimum retention for local Primary/Catalog IXFR diff history (specs/004, specs/019).
+  ixfr_min: 24h
 
 backup:
   # 32-byte backup key, as 64 hexadecimal digits or in base64. Without it,

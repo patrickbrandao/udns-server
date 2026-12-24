@@ -209,6 +209,9 @@ type ResponderOptions struct {
 	RateLimitExempt []netip.Prefix
 	// Firewall optionally drops matching DNS queries silently before answering (D-0056).
 	Firewall *Firewall
+	// Transfers optionally handles AXFR/IXFR/XoT/XoQ, DNS NOTIFY, EDNS EXPIRE, Secondary zones,
+	// Update Forwarding, and Catalog Zones (F15, specs/019, D-0062).
+	Transfers *TransferManager
 }
 
 // Responder answers queries and DNS UPDATE messages. It may be used by any number of goroutines.
@@ -219,6 +222,7 @@ type Responder struct {
 	log           Logger
 	keys          TSIGKeys
 	update        UpdateHandler
+	transfers     *TransferManager
 	replay        *replayTracker
 	now           func() time.Time
 	updateTimeout time.Duration
@@ -264,6 +268,7 @@ func NewResponderWithOptions(o ResponderOptions) *Responder {
 		log:                      o.Logger,
 		keys:                     o.Keys,
 		update:                   o.Update,
+		transfers:                o.Transfers,
 		replay:                   newReplayTracker(now()),
 		now:                      now,
 		updateTimeout:            defaultUpdateTimeout,
@@ -340,7 +345,7 @@ func (r *Responder) respondContext(ctx context.Context, buf []byte, q Query) (re
 	if h.Opcode == dns.OpcodeUpdate {
 		skipDebugReqRecords = true
 	}
-	if h.Opcode != dns.OpcodeQuery && h.Opcode != dns.OpcodeUpdate {
+	if h.Opcode != dns.OpcodeQuery && h.Opcode != dns.OpcodeUpdate && (h.Opcode != dns.OpcodeNotify || r.transfers == nil) {
 		// The messages of an operation that is not known may have another format (RFC 8906,
 		// section 3.1.4). So what cannot be read does not matter.
 		if recordCount(q.Message) > maxRefusedRecords || m.Unpack(q.Message) != nil {
@@ -358,6 +363,11 @@ func (r *Responder) respondContext(ctx context.Context, buf []byte, q Query) (re
 		}
 		a.buf = buf[:min(len(buf), limit)]
 	}
+	// Secondary Update Forwarding (RFC 2136, specs/019 RF-07): supports local TSIG, passthrough TSIG,
+	// or CIDR-authorized forwarding without requiring the external Primary's TSIG key locally.
+	if h.Opcode == dns.OpcodeUpdate && r.transfers != nil && m.HasQuestion && r.transfers.IsSecondaryZone(m.Question.Name) {
+		return r.transfers.ForwardUpdate(ctx, &a, q, r)
+	}
 	var key TSIGKey
 	var hasKey bool
 	if m.HasTSIG() {
@@ -373,6 +383,10 @@ func (r *Responder) respondContext(ctx context.Context, buf []byte, q Query) (re
 			return a.fail(dns.RCodeNotAuth)
 		}
 		key, hasKey = found, true
+		if key.Key != nil {
+			a.tsigKeyName = key.Key.Name()
+			a.hasTSIGKey = true
+		}
 		skipDebugReqRecords = false
 	} else if h.Opcode == dns.OpcodeUpdate {
 		// specs/013: DNS UPDATE without TSIG is REFUSED before looking at any records.
@@ -381,6 +395,12 @@ func (r *Responder) respondContext(ctx context.Context, buf []byte, q Query) (re
 	}
 	if h.Opcode == dns.OpcodeUpdate {
 		return r.respondUpdate(ctx, &a, q, key, hasKey)
+	}
+	if h.Opcode == dns.OpcodeNotify {
+		if r.transfers != nil {
+			return r.transfers.HandleNotify(ctx, &a, q, key, hasKey)
+		}
+		return a.failEDE(dns.RCodeNotImp, dns.EDENotSupported)
 	}
 	return r.respond(&a, q.Source)
 }
@@ -865,15 +885,26 @@ func (r *Responder) respond(a *answer, source netip.Addr) Reply {
 		return a.fail(dns.RCodeBadVers) // RFC 6891, section 6.1.3
 	case !a.query.HasQuestion:
 		return a.fail(dns.RCodeFormErr)
-	case q.Class != dns.ClassIN, q.Type == dns.TypeAXFR, q.Type == dns.TypeIXFR:
+	case q.Class != dns.ClassIN:
+		return a.failEDE(dns.RCodeRefused, dns.EDENotSupported)
+	case q.Type == dns.TypeAXFR || q.Type == dns.TypeIXFR:
+		if r.transfers != nil && !a.tcp {
+			return r.transfers.HandleUDPTransfer(a, source, a.tsigKeyName, a.hasTSIGKey)
+		}
 		return a.failEDE(dns.RCodeRefused, dns.EDENotSupported)
 	}
 	var ecs dns.ECS
 	var hasECS bool
+	var hasExpireOpt bool
 	if a.query.HasEDNS {
 		var ecsErr error
 		ecs, hasECS, ecsErr = a.query.EDNS.Options.FirstECS()
 		if ecsErr != nil {
+			return a.fail(dns.RCodeFormErr)
+		}
+		var expErr error
+		_, _, hasExpireOpt, expErr = a.query.EDNS.Options.FirstExpire()
+		if expErr != nil {
 			return a.fail(dns.RCodeFormErr)
 		}
 	}
@@ -890,7 +921,28 @@ func (r *Responder) respond(a *answer, source netip.Addr) Reply {
 	}
 	defZone := zones.Find(q.Name, q.Type)
 	if defZone == nil {
+		if r.viewSource != nil {
+			if _, secSt, ok := snap.SecondaryStatusFor(q.Name); ok {
+				if secSt.State == "expired" || (!secSt.ExpireAt.IsZero() && !r.currentTime().Before(secSt.ExpireAt)) {
+					return a.failEDE(dns.RCodeServFail, dns.EDEExpired)
+				}
+				return a.failEDE(dns.RCodeServFail, dns.EDENotReady)
+			}
+		}
 		return a.failEDE(dns.RCodeRefused, dns.EDENotAuthoritative)
+	}
+	if r.viewSource != nil {
+		if _, secSt, ok := snap.SecondaryStatusFor(defZone.Name()); ok {
+			if secSt.State == "expired" || (!secSt.ExpireAt.IsZero() && !r.currentTime().Before(secSt.ExpireAt)) {
+				return a.failEDE(dns.RCodeServFail, dns.EDEExpired)
+			}
+		}
+	}
+	if hasExpireOpt && q.Type == dns.TypeSOA && r.transfers != nil {
+		if sec, ok := r.transfers.EDNSExpireSeconds(defZone, source, a.tsigKeyName, a.hasTSIGKey); ok {
+			a.hasExpireResp = true
+			a.expireResp = sec
+		}
 	}
 	zone := defZone
 	ecsEnabled := r.viewSource != nil && snap.ECSEnabled(defZone.Name())
@@ -1096,20 +1148,24 @@ func distinguishingPrefixLen(addr netip.Addr, p netip.Prefix) int {
 
 // answer is an answer being written.
 type answer struct {
-	buf        []byte
-	tcp        bool
-	query      dns.Message
-	tsig       dns.TSIG
-	now        time.Time
-	b          dns.Builder
-	start      dns.Mark // of the records
-	proof      proof
-	reply      Reply
-	ede        uint16
-	hasEDE     bool
-	ecsResp    dns.ECS
-	hasECSResp bool
-	shuffle    uint64
+	buf           []byte
+	tcp           bool
+	query         dns.Message
+	tsig          dns.TSIG
+	tsigKeyName   dns.Name
+	hasTSIGKey    bool
+	now           time.Time
+	b             dns.Builder
+	start         dns.Mark // of the records
+	proof         proof
+	reply         Reply
+	ede           uint16
+	hasEDE        bool
+	ecsResp       dns.ECS
+	hasECSResp    bool
+	expireResp    uint32
+	hasExpireResp bool
+	shuffle       uint64
 }
 
 func (r *Responder) nextShuffleSeed() uint64 {
@@ -1124,6 +1180,8 @@ var (
 	edeOptNotSupported     = dns.Options{0, 15, 0, 2, 0, byte(dns.EDENotSupported)}
 	edeOptProhibited       = dns.Options{0, 15, 0, 2, 0, byte(dns.EDEProhibited)}
 	edeOptBlocked          = dns.Options{0, 15, 0, 2, 0, byte(dns.EDEBlocked)}
+	edeOptExpired          = dns.Options{0, 15, 0, 2, 0, byte(dns.EDEExpired)}
+	edeOptNetworkError     = dns.Options{0, 15, 0, 2, 0, byte(dns.EDENetworkError)}
 	edeOptOther            = dns.Options{0, 15, 0, 2, 0, byte(dns.EDEOther)}
 )
 
@@ -1139,6 +1197,10 @@ func staticEDEOption(code uint16) dns.Options {
 		return edeOptProhibited
 	case dns.EDEBlocked:
 		return edeOptBlocked
+	case dns.EDEExpired:
+		return edeOptExpired
+	case dns.EDENetworkError:
+		return edeOptNetworkError
 	default:
 		return edeOptOther
 	}
@@ -1155,7 +1217,7 @@ func (a *answer) begin(rcode dns.RCode) error {
 	})
 	ednsLen := 0
 	var opt1, opt2 []byte
-	var ecsBuf [dns.MaxECSOptionLen]byte
+	var optBuf [dns.MaxECSOptionLen + 8]byte
 	if a.query.HasEDNS {
 		ednsLen = 11 // OPT record without options
 		if a.hasEDE {
@@ -1165,11 +1227,17 @@ func (a *answer) begin(rcode dns.RCode) error {
 				ednsLen += len(opt)
 			}
 		}
-		if a.hasECSResp {
-			ecsWire := a.ecsResp.AppendWire(ecsBuf[:0])
-			if headerLen+ednsLen+len(ecsWire)+a.tsig.Len() <= len(a.buf) {
-				opt2 = ecsWire
-				ednsLen += len(ecsWire)
+		if a.hasECSResp || a.hasExpireResp {
+			cand := optBuf[:0]
+			if a.hasECSResp {
+				cand = a.ecsResp.AppendWire(cand)
+			}
+			if a.hasExpireResp {
+				cand = dns.AppendExpireWire(cand, true, a.expireResp)
+			}
+			if headerLen+ednsLen+len(cand)+a.tsig.Len() <= len(a.buf) {
+				opt2 = cand
+				ednsLen += len(cand)
 			}
 		}
 	}

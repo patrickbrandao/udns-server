@@ -75,6 +75,37 @@ export interface BatchPage {
   next_cursor: string | null;
 }
 
+export interface CatalogGroupProfile {
+  allow_notify?: NotifyACLRule[];
+  allow_transfer?: TransferACLRule[];
+  group: Untrusted;
+  minimum_refresh?: number;
+  primaries?: PrimaryEndpoint[];
+  update_forwarding?: UpdateForwardingPolicy;
+  zonemd_validation?: "disabled" | "warn" | "enforce";
+}
+
+export interface CatalogGroupProfileInput {
+  allow_notify?: NotifyACLRuleInput[];
+  allow_transfer?: TransferACLRuleInput[];
+  group: Sent;
+  minimum_refresh?: number;
+  primaries?: PrimaryEndpointInput[];
+  update_forwarding?: UpdateForwardingPolicyInput;
+  zonemd_validation?: "disabled" | "warn" | "enforce";
+}
+
+export interface CatalogMember {
+  group?: Untrusted;
+  unique_id: Untrusted;
+  zone: Untrusted;
+}
+
+export interface CatalogMembers {
+  coo: Untrusted;
+  items: CatalogMember[];
+}
+
 export interface Conflict {
   /** The set as it is now, or `null` when it does not exist. */
   current: RRset | null;
@@ -233,6 +264,13 @@ export interface NewBatch {
   changes: (PutChange | DeleteChange)[];
 }
 
+export interface NewCatalogMember {
+  coo?: Sent | null;
+  group?: Sent;
+  unique_id?: Sent;
+  zone: Sent;
+}
+
 export interface NewToken {
   acme_name: Sent | null;
   acme_only: boolean;
@@ -274,11 +312,44 @@ export interface NewView {
 }
 
 export interface NewZones {
-  /** Mailbox of the SOA record, as a name: `first.last@example.net` is `first\.last.example.net.`. An address with `@` is refused. */
-  contact: Sent;
+  /** Mailbox of the SOA record, as a name: `first.last@example.net` is `first\.last.example.net.`. An address with `@` is refused. Required for primary zones. */
+  contact?: Sent;
+  kind?: ZoneKind;
   names: Sent[];
-  /** Targets of the NS records. The first one is also the primary server of the SOA record. */
-  nameservers: Sent[];
+  /** Targets of the NS records. The first one is also the primary server of the SOA record. Required for primary zones. */
+  nameservers?: Sent[];
+  transfer?: ZoneTransferConfigInput | null;
+}
+
+export interface NotifyACLRule {
+  cidrs?: string[];
+  tsig_key_names?: Untrusted[];
+}
+
+export interface NotifyACLRuleInput {
+  cidrs?: string[];
+  tsig_key_names?: Sent[];
+}
+
+export interface NotifyResult {
+  error?: Untrusted;
+  notify_failed: number;
+  sent: number;
+  zone: Untrusted;
+}
+
+export interface NotifyTarget {
+  address: Untrusted;
+  port?: number;
+  transport?: "udp" | "tcp" | "dot" | "doq";
+  tsig_key_name?: Untrusted;
+}
+
+export interface NotifyTargetInput {
+  address: Sent;
+  port?: number;
+  transport?: "udp" | "tcp" | "dot" | "doq";
+  tsig_key_name?: Sent;
 }
 
 /** Where a change came from. `web` is a session, `api` a token, and `server` what a server did by itself, or in a way that this version does not know. */
@@ -309,6 +380,24 @@ export interface PermissionPage {
   next_cursor: string | null;
 }
 
+export interface PrimaryEndpoint {
+  address: Untrusted;
+  cert_sha256?: Untrusted;
+  port?: number;
+  sni?: Untrusted;
+  transport?: "tcp" | "dot" | "doq";
+  tsig_key_name?: Untrusted;
+}
+
+export interface PrimaryEndpointInput {
+  address: Sent;
+  cert_sha256?: Sent;
+  port?: number;
+  sni?: Sent;
+  transport?: "tcp" | "dot" | "doq";
+  tsig_key_name?: Sent;
+}
+
 /** Error, as in RFC 9457. */
 export interface Problem {
   code: ProblemCode;
@@ -320,7 +409,7 @@ export interface Problem {
 }
 
 /** Stable code for programs. x-problem-codes has the meaning of each one. */
-export type ProblemCode = "malformed_request" | "invalid_cursor" | "authentication_required" | "invalid_token" | "invalid_credentials" | "wrong_account" | "forbidden" | "credential_not_accepted" | "password_change_required" | "forged_request" | "insecure_connection" | "not_found" | "route_not_found" | "method_not_allowed" | "zone_exists" | "user_exists" | "name_in_use" | "limit_reached" | "last_administrator" | "own_server" | "dnssec_wrong_state" | "dnssec_waiting" | "not_enough_memory" | "secret_missing" | "log_unavailable" | "version_conflict" | "body_too_large" | "unsupported_media_type" | "invalid_request" | "invalid_zone" | "version_required" | "rate_limited" | "too_many_attempts" | "internal_error" | "result_unknown" | "not_ready" | "overloaded" | "storage_unavailable" | "storage_full" | "writes_stopped";
+export type ProblemCode = "malformed_request" | "invalid_cursor" | "authentication_required" | "invalid_token" | "invalid_credentials" | "wrong_account" | "forbidden" | "credential_not_accepted" | "password_change_required" | "forged_request" | "insecure_connection" | "not_found" | "route_not_found" | "method_not_allowed" | "zone_exists" | "user_exists" | "name_in_use" | "limit_reached" | "last_administrator" | "own_server" | "dnssec_wrong_state" | "dnssec_waiting" | "not_enough_memory" | "secret_missing" | "log_unavailable" | "zone_read_only" | "version_conflict" | "body_too_large" | "unsupported_media_type" | "invalid_request" | "invalid_zone" | "version_required" | "rate_limited" | "too_many_attempts" | "internal_error" | "result_unknown" | "not_ready" | "overloaded" | "storage_unavailable" | "storage_full" | "writes_stopped";
 
 export interface ProblemWithErrors extends Problem {
   /** What is wrong, item by item and field by field; the first 1000. */
@@ -537,6 +626,38 @@ export interface TokenPage {
   next_cursor: string | null;
 }
 
+export interface TransferACLRule {
+  cidrs?: string[];
+  transports?: ("tcp" | "xot" | "xoq")[];
+  tsig_key_names?: Untrusted[];
+  view?: Untrusted;
+}
+
+export interface TransferACLRuleInput {
+  cidrs?: string[];
+  transports?: ("tcp" | "xot" | "xoq")[];
+  tsig_key_names?: Sent[];
+  view?: Sent;
+}
+
+export interface TransferStatus {
+  expire_at: string | null;
+  ixfr_diffs: number;
+  ixfr_newest_serial: number;
+  ixfr_oldest_serial: number;
+  kind: ZoneKind;
+  last_attempt: string | null;
+  last_error: Untrusted;
+  last_refresh: string | null;
+  next_refresh: string | null;
+  notify_failed: number;
+  serial: number;
+  state: "pending" | "active" | "expired" | "error";
+  transfer?: ZoneTransferConfig | null;
+  zone: Untrusted;
+  zonemd_status: Untrusted;
+}
+
 export type TsigAlgorithm = "hmac-sha256" | "hmac-sha512";
 
 export interface TsigKey {
@@ -562,6 +683,24 @@ export interface TsigKeyConflict extends Problem {
 export interface TsigKeyPage {
   items: TsigKey[];
   next_cursor: string | null;
+}
+
+export interface UpdateForwardingPolicy {
+  allow_cidrs?: string[];
+  enabled?: boolean;
+  require_tsig?: boolean;
+  target_primary?: Untrusted;
+  timeout_seconds?: number;
+  transport?: "tcp" | "dot" | "doq";
+}
+
+export interface UpdateForwardingPolicyInput {
+  allow_cidrs?: string[];
+  enabled?: boolean;
+  require_tsig?: boolean;
+  target_primary?: Sent;
+  timeout_seconds?: number;
+  transport?: "tcp" | "dot" | "doq";
 }
 
 export interface User extends Account {
@@ -649,6 +788,7 @@ export interface Zone {
   ecs_enabled: boolean;
   /** Sets that are not in the answers. */
   inactive_rrset_count: number;
+  kind: ZoneKind;
   name: Untrusted;
   /** Logging of the queries for this zone, in all the servers. */
   query_log: Switch;
@@ -659,6 +799,7 @@ export interface Zone {
   serial: number;
   /** Names with a TXT of ACME older than 24 hours, the first 100. Nothing deletes them. */
   stale_challenges: Untrusted[];
+  transfer?: ZoneTransferConfig | null;
   /** When anything in the zone last changed. */
   updated_at: string;
   /** Version of the zone itself, which a change of its records does not change. */
@@ -674,6 +815,8 @@ export interface ZoneEcsChange {
   enabled: boolean;
 }
 
+export type ZoneKind = "primary" | "secondary" | "catalog" | "secondary_catalog";
+
 export interface ZonePage {
   items: Zone[];
   next_cursor: string | null;
@@ -685,4 +828,36 @@ export interface ZoneSwitchChange {
   enabled: boolean;
   /** For how long, or `null` for no end and to turn it off. */
   hours: number | null;
+}
+
+export interface ZoneTransferChange {
+  transfer: ZoneTransferConfigInput | null;
+}
+
+export interface ZoneTransferConfig {
+  allow_notify?: NotifyACLRule[];
+  allow_transfer?: TransferACLRule[];
+  also_notify?: NotifyTarget[];
+  catalog_uid?: Untrusted;
+  group_profiles?: CatalogGroupProfile[];
+  minimum_refresh?: number;
+  notify_zone_ns?: boolean;
+  owner_catalog?: Untrusted;
+  primaries?: PrimaryEndpoint[];
+  update_forwarding?: UpdateForwardingPolicy;
+  zonemd_validation?: "disabled" | "warn" | "enforce";
+}
+
+export interface ZoneTransferConfigInput {
+  allow_notify?: NotifyACLRuleInput[];
+  allow_transfer?: TransferACLRuleInput[];
+  also_notify?: NotifyTargetInput[];
+  catalog_uid?: Sent;
+  group_profiles?: CatalogGroupProfileInput[];
+  minimum_refresh?: number;
+  notify_zone_ns?: boolean;
+  owner_catalog?: Sent;
+  primaries?: PrimaryEndpointInput[];
+  update_forwarding?: UpdateForwardingPolicyInput;
+  zonemd_validation?: "disabled" | "warn" | "enforce";
 }

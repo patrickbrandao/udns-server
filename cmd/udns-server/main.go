@@ -190,6 +190,10 @@ var commands = []command{
 		{name: "remove", summary: "remove a server from the group", run: runServerRemove},
 	}},
 	{name: "version", summary: "show version, commit and platform", run: runVersion},
+	{name: "zone", sub: []command{
+		{name: "resync", summary: "trigger an immediate refresh/AXFR for a secondary zone", run: runZoneResync},
+		{name: "notify", summary: "send a manual DNS NOTIFY for a primary or catalog zone", run: runZoneNotify},
+	}},
 }
 
 func main() {

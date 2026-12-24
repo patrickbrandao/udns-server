@@ -80,6 +80,10 @@ type ZoneData struct {
 	AutoPTR         *AutoPTRConfig       `json:"auto_ptr,omitempty"`
 	Template        string               `json:"template,omitempty"`
 	ECSEnabled      bool                 `json:"ecs_enabled,omitempty"`
+	Kind            ZoneKind             `json:"kind,omitempty"`
+	Transfer        *ZoneTransferConfig  `json:"transfer,omitempty"`
+	CatalogMembers  []CatalogMember      `json:"catalog_members,omitempty"`
+	CatalogCOO      string               `json:"catalog_coo,omitempty"`
 }
 
 // ParseZoneData decodes the JSON value of a KindZone item. Unknown fields are ignored
@@ -114,7 +118,8 @@ func EncodeZoneData(z ZoneData) json.RawMessage {
 		clean.RRsetMeta = nil
 	}
 	if !clean.QueryLogEnabled && !clean.Disabled && clean.RRsetMeta == nil &&
-		clean.AliasOf == "" && clean.AutoPTR == nil && clean.Template == "" && !clean.ECSEnabled {
+		clean.AliasOf == "" && clean.AutoPTR == nil && clean.Template == "" && !clean.ECSEnabled &&
+		clean.Kind == "" && clean.Transfer == nil && len(clean.CatalogMembers) == 0 && clean.CatalogCOO == "" {
 		return json.RawMessage(`{}`)
 	}
 	b, err := json.Marshal(clean)
@@ -132,6 +137,8 @@ type zoneHead struct {
 	queryLogUntilNano               int64
 	disabled                        bool
 	ecsEnabled                      bool
+	kind                            ZoneKind
+	rawValue                        string
 }
 
 func headFromZoneData(version, newest, floor, created Version, value []byte) zoneHead {
@@ -144,6 +151,8 @@ func headFromZoneData(version, newest, floor, created Version, value []byte) zon
 		queryLogEnabled: zd.QueryLogEnabled,
 		disabled:        zd.Disabled,
 		ecsEnabled:      zd.ECSEnabled,
+		kind:            NormalizeZoneKind(zd.Kind),
+		rawValue:        string(value),
 	}
 	if zd.QueryLogEnabled && zd.QueryLogUntil != nil {
 		h.hasQueryLogUntil = true
@@ -208,21 +217,44 @@ type ZoneInfo struct {
 	QueryLogUntil   *time.Time
 	// ECSEnabled reports whether EDNS Client Subnet (RFC 7871, D-0060) is opted in for this zone.
 	ECSEnabled bool
+	// Kind is primary, secondary, catalog, or secondary_catalog (specs/019, D-0062).
+	Kind ZoneKind
+	// Serial is the strictly monotonic SOA serial (primary/catalog) or local transferred serial (secondary).
+	Serial uint32
+	// Transfer holds the synchronized transfer/secondary/catalog configuration (nil if default/none).
+	Transfer *ZoneTransferConfig
+	// CatalogMembers and CatalogCOO hold RFC 9432 v2 Producer metadata when Kind == ZoneKindCatalog.
+	CatalogMembers []CatalogMember
+	CatalogCOO     string
 
 	copy *zoneCopy
 }
 
 func (c *zoneCopy) info(zone dns.Name, now time.Time) ZoneInfo {
 	qlEnabled, qlUntil := c.head.queryLogAt(now)
+	zd := ParseZoneData([]byte(c.head.rawValue))
+	serial := c.serial
+	if serial == 0 && !c.head.kind.IsSecondary() {
+		serial = c.head.newest.Serial()
+	}
+	dnssecState := c.dnssec.State
+	if dnssecState == "" {
+		dnssecState = DNSSECUnsigned
+	}
 	i := ZoneInfo{
 		Zone:            zone,
 		Version:         c.head.version,
 		Newest:          c.head.newest,
 		Floor:           c.head.floor,
-		DNSSEC:          c.dnssec.State,
+		DNSSEC:          dnssecState,
 		QueryLogEnabled: qlEnabled,
 		QueryLogUntil:   qlUntil,
 		ECSEnabled:      c.head.ecsEnabled,
+		Kind:            NormalizeZoneKind(c.head.kind),
+		Serial:          serial,
+		Transfer:        zd.Transfer,
+		CatalogMembers:  zd.CatalogMembers,
+		CatalogCOO:      zd.CatalogCOO,
 		copy:            c,
 	}
 	for j := range c.marked {
@@ -232,7 +264,7 @@ func (c *zoneCopy) info(zone dns.Name, now time.Time) ZoneInfo {
 	}
 	if c.isView {
 		i.Sets = len(c.ownSets) + i.Inactive
-	} else {
+	} else if c.zone != nil {
 		i.Sets = c.zone.NumSets() + i.Inactive
 	}
 	return i
@@ -399,7 +431,11 @@ func (s *Store) SetDetails(ctx context.Context, zone Key, sets []SetID, size int
 				return err
 			}
 			if d.Key.Type == dns.TypeSOA {
-				d.Value = s.withSerial(d.Key, d.Value, newest.Serial())
+				serial := newest.Serial()
+				if ls, ok, lerr := loadLocalSerial(t, zone.Zone.Lower()); lerr == nil && ok {
+					serial = ls
+				}
+				d.Value = s.withSerial(d.Key, d.Value, serial)
 			}
 			d.Author = string(author)
 			out = append(out, d)

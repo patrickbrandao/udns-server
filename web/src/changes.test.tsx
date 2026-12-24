@@ -277,7 +277,8 @@ const changes: Record<string, Change> = {
 /** What changes nothing of the zones or of the accounts. */
 const others = [
   ...["login", "logout", "me", "status", "zones", "zonesLogging", "zone", "rrsets", "history"],
-  ...["listViews", "getView"],
+  ...["listViews", "getView", "transferStatus", "catalogMembers"],
+  ...["setZoneTransfer", "resyncZone", "notifyZone", "addCatalogMember", "deleteCatalogMember"],
   ...["planBatch", "planRestore", "dnssec", "tsigKeys", "tokens", "users", "user", "permissions"],
   ...["servers", "queryLogEntries", "audit", "accessLog", "serverSwitch"],
 ];

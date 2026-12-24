@@ -31,6 +31,13 @@ GET /zones/{zone}/dnssec viewer
 POST /zones/{zone}/dnssec/{action} administrator
 PUT /zones/{zone}/query-log administrator
 PUT /zones/{zone}/ecs administrator
+PUT /zones/{zone}/transfer administrator
+GET /zones/{zone}/transfer-status viewer
+POST /zones/{zone}/resync administrator
+POST /zones/{zone}/notify editor
+GET /zones/{zone}/catalog-members viewer
+POST /zones/{zone}/catalog-members editor
+DELETE /zones/{zone}/catalog-members/{member} editor
 GET /zones/{zone}/tsig-keys editor
 POST /zones/{zone}/tsig-keys editor
 DELETE /zones/{zone}/tsig-keys/{key} editor

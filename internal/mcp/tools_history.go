@@ -267,6 +267,9 @@ func (s *Server) toolRestore(r *request, args jsontext.Value) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if zi, ok := s.Store.ZoneInfo(store.ZoneKey(zone)); ok && zi.Kind.IsSecondary() {
+		return nil, newProblem("zone_read_only", "This secondary zone is read-only and cannot be edited directly.")
+	}
 
 	dryRunPtr := f.optionalBool("dry_run")
 	dryRun := dryRunPtr != nil && *dryRunPtr

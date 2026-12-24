@@ -228,6 +228,9 @@ func (a *API) visible(r *request, batch store.Version) error {
 }
 
 func (a *API) restoreZone(r *request) (reply, error) {
+	if err := a.requireWritableZone(r); err != nil {
+		return reply{}, err
+	}
 	f, err := readForm(r.body)
 	if err != nil {
 		return reply{}, err

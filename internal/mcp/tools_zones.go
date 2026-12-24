@@ -44,6 +44,7 @@ type toggle struct {
 
 type zoneView struct {
 	Name            string    `json:"name"`
+	Kind            string    `json:"kind"`
 	Role            string    `json:"role"`
 	Sets            int       `json:"rrset_count"`
 	Inactive        int       `json:"inactive_rrset_count"`
@@ -156,10 +157,11 @@ func listPage[T any](items []T, limit int, mark, last string, key func(T) string
 func viewZone(z store.ZoneInfo, role auth.Role, stale []string) zoneView {
 	return zoneView{
 		Name:            nameText(z.Zone),
+		Kind:            string(store.NormalizeZoneKind(z.Kind)),
 		Role:            string(role),
 		Sets:            z.Sets,
 		Inactive:        z.Inactive,
-		Serial:          z.Newest.Serial(),
+		Serial:          z.Serial,
 		UpdatedAt:       instantOf(z.Newest),
 		DNSSEC:          string(z.DNSSEC),
 		QueryLog:        toggle{Enabled: z.QueryLogEnabled, Until: z.QueryLogUntil},

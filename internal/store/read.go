@@ -287,7 +287,11 @@ func (s *Store) eachRRset(t *txn, q Query, f func(Item)) error {
 			return err
 		}
 		if item.Key.Type == dns.TypeSOA {
-			item.Value = s.withSerial(item.Key, item.Value, newest.Serial())
+			serial := newest.Serial()
+			if ls, ok, lerr := loadLocalSerial(t, q.Zone.Lower()); lerr == nil && ok {
+				serial = ls
+			}
+			item.Value = s.withSerial(item.Key, item.Value, serial)
 		}
 		item.Active = item.Active && item.Value.Rejected == nil
 		f(item)

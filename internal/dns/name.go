@@ -396,6 +396,15 @@ func (t *knownNames) set(msg []byte, off, size, jumps int) {
 	}
 }
 
+// ParseWireName decodes an uncompressed DNS wire-format domain name (ending with a 0 root label).
+func ParseWireName(data []byte) (Name, error) {
+	n, ok := plainName(data)
+	if !ok || n+1 != len(data) {
+		return Name{}, ErrFormat
+	}
+	return Name{wire: string(data[:n])}, nil
+}
+
 // plainName returns the length of the labels of the uncompressed name at the start of data,
 // without the final zero, or false when there is none.
 func plainName(data []byte) (n int, ok bool) {

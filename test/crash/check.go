@@ -185,10 +185,10 @@ func compareBatch(b *store.Batch, want *step) error {
 		if has := len(got.Private) > 0 || got.PrivateOmitted; has != (want.Value.Private != nil) {
 			return fmt.Errorf("change %d, of %s: it has a private part: %t", i+1, want.Key, has)
 		}
-		if a, b := contentOf(got.Value), want.Value.content(store.Version{}, want.Key); a != b {
+		if a, b := contentOf(got.Value), want.Value.content(0, want.Key); a != b {
 			return fmt.Errorf("change %d, of %s, has %s, not %s", i+1, want.Key, short(a), short(b))
 		}
-		if a, b := contentOf(got.Previous), want.Previous.content(store.Version{}, want.Key); a != b {
+		if a, b := contentOf(got.Previous), want.Previous.content(0, want.Key); a != b {
 			return fmt.Errorf("change %d, of %s, has the previous value %s, not %s", i+1, want.Key, short(a), short(b))
 		}
 		if got.PreviousVersion != want.PreviousVersion {
@@ -221,7 +221,7 @@ func compareTime(got int64, want *step) error {
 
 // content returns a value in a form that can be compared. The serial of a SOA record is the one of
 // the newest version of its zone.
-func (v *value) content(newest store.Version, k key) string {
+func (v *value) content(serial uint32, k key) string {
 	if v.Data == nil {
 		return v.Object
 	}
@@ -231,7 +231,7 @@ func (v *value) content(newest store.Version, k key) string {
 		if err != nil {
 			panic(err) // the script made it
 		}
-		soa.Serial = newest.Serial()
+		soa.Serial = serial
 		data = [][]byte{soa.AppendData(nil)}
 	}
 	return textOf(v.TTL, data)
@@ -275,7 +275,13 @@ func compareItems(ctx context.Context, s *store.Store, m *model) error {
 		if item.Version != want.version {
 			return fmt.Errorf("%s has version %s, not %s", k, item.Version, want.version)
 		}
-		if got, want := contentOf(item.Value), want.Value.content(m.newest[k.Zone], k); got != want {
+		serial := m.newest[k.Zone].Serial()
+		if k.Type == dns.TypeSOA {
+			if zs := s.ZoneSerial(item.Key.Zone); zs != 0 && dns.SerialCompare(zs, serial) >= 0 {
+				serial = zs
+			}
+		}
+		if got, want := contentOf(item.Value), want.Value.content(serial, k); got != want {
 			return fmt.Errorf("%s has %s, not %s", k, short(got), short(want))
 		}
 		if want := k.Kind != store.KindRRset || m.active(k); item.Active != want {

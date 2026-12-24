@@ -130,6 +130,7 @@ type server struct {
 	doqAddrs             []string
 	dnsListener          *dnsserver.Listener
 	tsigKeys             atomic.Pointer[tsigKeyLookup]
+	transfers            *dnsserver.TransferManager
 	responder            *dnsserver.Responder
 	auth                 *auth.Manager
 	api                  *api.API

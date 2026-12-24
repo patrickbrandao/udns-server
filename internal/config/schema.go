@@ -409,6 +409,20 @@ var fields = []field{
 	boolFieldDefault("doh.http3", "UDNS_DOH_HTTP3", "true",
 		func(c *Config) *bool { return &c.DoH.HTTP3 }),
 
+	intField("transfer.max_concurrent", "UDNS_TRANSFER_MAX_CONCURRENT", "16", 1, 1024,
+		func(c *Config) *int { return &c.Transfer.MaxConcurrent }),
+	durationField("transfer.timeout", "UDNS_TRANSFER_TIMEOUT", "30s",
+		func(c *Config) *time.Duration { return &c.Transfer.Timeout }),
+	{
+		key: "transfer.max_zone_size", env: "UDNS_TRANSFER_MAX_ZONE_SIZE", def: constant("64MB"),
+		set: func(c *Config, v string) error {
+			n, err := parseSize(v)
+			c.Transfer.MaxZoneSize = n
+			return err
+		},
+		show: func(c *Config) string { return formatSize(c.Transfer.MaxZoneSize) },
+	},
+
 	listenField("sync.listen", "UDNS_SYNC_LISTEN", constant(":2054"), func(c *Config) *string { return &c.Sync.Listen }),
 	remoteListField("sync.advertise", "UDNS_SYNC_ADVERTISE", func(c *Config) *[]string { return &c.Sync.Advertise }),
 	remoteListField("sync.peers", "UDNS_SYNC_PEERS", func(c *Config) *[]string { return &c.Sync.Peers }),
@@ -482,6 +496,7 @@ var fields = []field{
 	durationField("retention.audit", "UDNS_RETENTION_AUDIT", "365d", func(c *Config) *time.Duration { return &c.Retention.Audit }),
 	durationField("retention.sync_min", "UDNS_RETENTION_SYNC_MIN", "7d", func(c *Config) *time.Duration { return &c.Retention.SyncMin }),
 	durationField("retention.profiles", "UDNS_RETENTION_PROFILES", "7d", func(c *Config) *time.Duration { return &c.Retention.Profiles }),
+	durationField("retention.ixfr_min", "UDNS_RETENTION_IXFR_MIN", "24h", func(c *Config) *time.Duration { return &c.Retention.IXFRMin }),
 
 	secretField("backup.key", "UDNS_BACKUP_KEY", func(c *Config) *Secret { return &c.Backup.Key }, checkBackupKey),
 	{

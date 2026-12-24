@@ -43,6 +43,7 @@ var statuses = map[string]int{
 	"not_enough_memory":        http.StatusConflict,
 	"secret_missing":           http.StatusConflict,
 	"log_unavailable":          http.StatusConflict,
+	"zone_read_only":           http.StatusConflict,
 	"version_conflict":         http.StatusPreconditionFailed,
 	"body_too_large":           http.StatusRequestEntityTooLarge,
 	"unsupported_media_type":   http.StatusUnsupportedMediaType,

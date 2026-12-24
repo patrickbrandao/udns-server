@@ -68,6 +68,12 @@ export function ZonesPage() {
                   <Link to={zonePath(zone.name)}>
                     <Data value={zone.name} />
                   </Link>
+                  {zone.kind !== "primary" && (
+                    <>
+                      {" "}
+                      <Badge tone="neutral">{zone.kind.replace("_", " ")}</Badge>
+                    </>
+                  )}
                 </HeaderCell>
                 <Cell label="DNSSEC">
                   <DnssecBadge state={zone.dnssec} />

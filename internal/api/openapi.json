@@ -232,6 +232,12 @@
    "meaning": "The queries are not logged to a file of this server, so the API cannot read them."
   },
   {
+   "code": "zone_read_only",
+   "status": 409,
+   "done": "nothing",
+   "meaning": "This secondary zone is read-only and cannot be edited directly."
+  },
+  {
    "code": "version_conflict",
    "status": 412,
    "done": "nothing",
@@ -891,6 +897,7 @@
          "items": [
           {
            "name": "example.com",
+           "kind": "primary",
            "role": "editor",
            "rrset_count": 12,
            "inactive_rrset_count": 1,
@@ -1009,6 +1016,7 @@
          "items": [
           {
            "name": "example.com",
+           "kind": "primary",
            "role": "administrator",
            "rrset_count": 2,
            "inactive_rrset_count": 0,
@@ -1131,6 +1139,7 @@
         },
         "example": {
          "name": "example.com",
+         "kind": "primary",
          "role": "viewer",
          "rrset_count": 12,
          "inactive_rrset_count": 0,
@@ -1410,6 +1419,9 @@
      "404": {
       "$ref": "#/components/responses/NotFound"
      },
+     "409": {
+      "$ref": "#/components/responses/NotEnoughMemory"
+     },
      "413": {
       "$ref": "#/components/responses/BodyTooLarge"
      },
@@ -1558,6 +1570,7 @@
         },
         "example": {
          "name": "staging.example.com",
+         "kind": "primary",
          "role": "administrator",
          "rrset_count": 2,
          "inactive_rrset_count": 0,
@@ -3364,7 +3377,8 @@
        "dnssec_wrong_state",
        "dnssec_waiting",
        "secret_missing",
-       "not_enough_memory"
+       "not_enough_memory",
+       "zone_read_only"
       ],
       "content": {
        "application/problem+json": {
@@ -3539,6 +3553,7 @@
         },
         "example": {
          "name": "example.com",
+         "kind": "primary",
          "role": "administrator",
          "rrset_count": 12,
          "inactive_rrset_count": 0,
@@ -3658,6 +3673,7 @@
         },
         "example": {
          "name": "example.com",
+         "kind": "primary",
          "role": "administrator",
          "rrset_count": 12,
          "inactive_rrset_count": 0,
@@ -3696,6 +3712,660 @@
      },
      "415": {
       "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/zones/{zone}/transfer": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/Zone"
+    }
+   ],
+   "put": {
+    "operationId": "setZoneTransfer",
+    "tags": [
+     "Zones"
+    ],
+    "summary": "Configure zone transfer, NOTIFY, Secondary, or Catalog settings",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F15",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IfMatch"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/ZoneTransferChange"
+       },
+       "example": {
+        "transfer": {
+         "allow_transfer": [
+          {
+           "cidrs": [
+            "198.51.100.0/24"
+           ],
+           "transports": [
+            "tcp",
+            "xot",
+            "xoq"
+           ]
+          }
+         ]
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "The updated zone.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Zone"
+        },
+        "example": {
+         "name": "example.com",
+         "kind": "primary",
+         "role": "administrator",
+         "rrset_count": 12,
+         "inactive_rrset_count": 0,
+         "serial": 1769860800,
+         "updated_at": "2026-01-31T12:00:00Z",
+         "dnssec": "unsigned",
+         "query_log": {
+          "enabled": false,
+          "until": null
+         },
+         "ecs_enabled": false,
+         "stale_challenges": [],
+         "content_version": "019c14182c00000000a1b2c3d4e5f607",
+         "version": "019c14182c00000000a1b2c3d4e5f607"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "412": {
+      "$ref": "#/components/responses/ZoneChanged"
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/zones/{zone}/transfer-status": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/Zone"
+    }
+   ],
+   "get": {
+    "operationId": "getZoneTransferStatus",
+    "tags": [
+     "Zones"
+    ],
+    "summary": "Local transfer status, timers, and IXFR history summary of a zone",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "viewer",
+    "x-phase": "F15",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The transfer status.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/TransferStatus"
+        },
+        "example": {
+         "zone": "example.com",
+         "kind": "primary",
+         "serial": 1769860800,
+         "state": "active",
+         "last_refresh": null,
+         "last_attempt": null,
+         "next_refresh": null,
+         "expire_at": null,
+         "last_error": "",
+         "zonemd_status": "",
+         "notify_failed": 0,
+         "ixfr_diffs": 3,
+         "ixfr_oldest_serial": 1769860797,
+         "ixfr_newest_serial": 1769860800,
+         "transfer": null
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   }
+  },
+  "/zones/{zone}/resync": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/Zone"
+    }
+   ],
+   "post": {
+    "operationId": "resyncZone",
+    "tags": [
+     "Zones"
+    ],
+    "summary": "Trigger an immediate refresh/AXFR for a Secondary or Secondary Catalog zone",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F15",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The refreshed transfer status.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/TransferStatus"
+        },
+        "example": {
+         "zone": "sec.example.com",
+         "kind": "secondary",
+         "serial": 42,
+         "state": "active",
+         "last_refresh": "2026-01-31T12:00:00Z",
+         "last_attempt": "2026-01-31T12:00:00Z",
+         "next_refresh": "2026-01-31T13:00:00Z",
+         "expire_at": "2026-02-07T12:00:00Z",
+         "last_error": "",
+         "zonemd_status": "disabled",
+         "notify_failed": 0,
+         "ixfr_diffs": 0,
+         "ixfr_oldest_serial": 0,
+         "ixfr_newest_serial": 0,
+         "transfer": null
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/zones/{zone}/notify": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/Zone"
+    }
+   ],
+   "post": {
+    "operationId": "notifyZone",
+    "tags": [
+     "Zones"
+    ],
+    "summary": "Send a manual DNS NOTIFY (RFC 1996) for a Primary or Catalog zone",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "editor",
+    "x-phase": "F15",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The NOTIFY delivery summary.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/NotifyResult"
+        },
+        "example": {
+         "zone": "example.com",
+         "sent": 2,
+         "notify_failed": 0
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "description": "Zone is secondary and cannot send NOTIFY.",
+      "x-codes": [
+       "zone_read_only"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Conflict",
+         "status": 409,
+         "code": "zone_read_only",
+         "detail": "Manual NOTIFY applies only to primary and catalog zones."
+        }
+       }
+      }
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/zones/{zone}/catalog-members": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/Zone"
+    }
+   ],
+   "get": {
+    "operationId": "listCatalogMembers",
+    "tags": [
+     "Zones"
+    ],
+    "summary": "List member zones of a Catalog Producer zone (RFC 9432 v2)",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "viewer",
+    "x-phase": "F15",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The catalog members.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/CatalogMembers"
+        },
+        "example": {
+         "items": [
+          {
+           "unique_id": "m0123456789abcdef",
+           "zone": "member.example.com",
+           "group": "eu"
+          }
+         ],
+         "coo": ""
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   },
+   "post": {
+    "operationId": "addCatalogMember",
+    "tags": [
+     "Zones"
+    ],
+    "summary": "Add or update a member zone in a Catalog Producer zone (RFC 9432 v2)",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "editor",
+    "x-phase": "F15",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IfMatch"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/NewCatalogMember"
+       },
+       "example": {
+        "zone": "member.example.com",
+        "group": "eu"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "The updated catalog members.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/CatalogMembers"
+        },
+        "example": {
+         "items": [
+          {
+           "unique_id": "m0123456789abcdef",
+           "zone": "member.example.com",
+           "group": "eu"
+          }
+         ],
+         "coo": ""
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "412": {
+      "$ref": "#/components/responses/ZoneChanged"
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/zones/{zone}/catalog-members/{member}": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/Zone"
+    },
+    {
+     "$ref": "#/components/parameters/CatalogMember"
+    }
+   ],
+   "delete": {
+    "operationId": "deleteCatalogMember",
+    "tags": [
+     "Zones"
+    ],
+    "summary": "Remove a member zone from a Catalog Producer zone (RFC 9432 v2)",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "editor",
+    "x-phase": "F15",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IfMatch"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "responses": {
+     "204": {
+      "description": "Member removed from the catalog zone."
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "412": {
+      "$ref": "#/components/responses/ZoneChanged"
      },
      "422": {
       "$ref": "#/components/responses/InvalidRequest"
@@ -6020,6 +6690,15 @@
      "$ref": "#/components/schemas/DnsName"
     }
    },
+   "CatalogMember": {
+    "name": "member",
+    "in": "path",
+    "required": true,
+    "description": "Name of the member zone in the Catalog Producer zone.",
+    "schema": {
+     "$ref": "#/components/schemas/DnsName"
+    }
+   },
    "View": {
     "name": "view",
     "in": "path",
@@ -6408,11 +7087,12 @@
     }
    },
    "ViewCreateConflict": {
-    "description": "The view name is taken, the zone reached 32 views, or signatures do not fit in memory.",
+    "description": "The view name is taken, the zone reached 32 views, the zone is read-only, or signatures do not fit in memory.",
     "x-codes": [
      "name_in_use",
      "limit_reached",
-     "not_enough_memory"
+     "not_enough_memory",
+     "zone_read_only"
     ],
     "content": {
      "application/problem+json": {
@@ -6476,6 +7156,7 @@
        "detail": "The zone changed after it was read.",
        "current": {
         "name": "example.com",
+        "kind": "primary",
         "role": "administrator",
         "rrset_count": 12,
         "inactive_rrset_count": 0,
@@ -6660,9 +7341,10 @@
     }
    },
    "NotEnoughMemory": {
-    "description": "The signatures of the zone would not fit in the memory of the server. A dry run does not sign, so it does not say it.",
+    "description": "The signatures of the zone would not fit in the memory of the server, or the zone is a read-only secondary zone.",
     "x-codes": [
-     "not_enough_memory"
+     "not_enough_memory",
+     "zone_read_only"
     ],
     "content": {
      "application/problem+json": {
@@ -7179,6 +7861,7 @@
      "not_enough_memory",
      "secret_missing",
      "log_unavailable",
+     "zone_read_only",
      "version_conflict",
      "body_too_large",
      "unsupported_media_type",
@@ -7891,13 +8574,848 @@
      }
     }
    },
+   "ZoneKind": {
+    "type": "string",
+    "enum": [
+     "primary",
+     "secondary",
+     "catalog",
+     "secondary_catalog"
+    ],
+    "default": "primary"
+   },
+   "TransferACLRule": {
+    "type": "object",
+    "properties": {
+     "cidrs": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+       "$ref": "#/components/schemas/CidrPrefix"
+      }
+     },
+     "tsig_key_names": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+       "type": "string",
+       "maxLength": 255,
+       "x-free-text": true
+      }
+     },
+     "transports": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+       "type": "string",
+       "enum": [
+        "tcp",
+        "xot",
+        "xoq"
+       ]
+      }
+     },
+     "view": {
+      "type": "string",
+      "maxLength": 63,
+      "x-free-text": true
+     }
+    }
+   },
+   "TransferACLRuleInput": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "cidrs": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+       "$ref": "#/components/schemas/CidrPrefix"
+      }
+     },
+     "tsig_key_names": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+       "type": "string",
+       "maxLength": 255,
+       "x-free-text": true
+      }
+     },
+     "transports": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+       "type": "string",
+       "enum": [
+        "tcp",
+        "xot",
+        "xoq"
+       ]
+      }
+     },
+     "view": {
+      "type": "string",
+      "maxLength": 63,
+      "x-free-text": true
+     }
+    }
+   },
+   "NotifyTarget": {
+    "type": "object",
+    "required": [
+     "address"
+    ],
+    "properties": {
+     "address": {
+      "type": "string",
+      "maxLength": 255,
+      "x-free-text": true
+     },
+     "port": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+     },
+     "transport": {
+      "type": "string",
+      "enum": [
+       "udp",
+       "tcp",
+       "dot",
+       "doq"
+      ]
+     },
+     "tsig_key_name": {
+      "type": "string",
+      "maxLength": 255,
+      "x-free-text": true
+     }
+    }
+   },
+   "NotifyTargetInput": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "address"
+    ],
+    "properties": {
+     "address": {
+      "type": "string",
+      "maxLength": 255,
+      "x-free-text": true
+     },
+     "port": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+     },
+     "transport": {
+      "type": "string",
+      "enum": [
+       "udp",
+       "tcp",
+       "dot",
+       "doq"
+      ]
+     },
+     "tsig_key_name": {
+      "type": "string",
+      "maxLength": 255,
+      "x-free-text": true
+     }
+    }
+   },
+   "PrimaryEndpoint": {
+    "type": "object",
+    "required": [
+     "address"
+    ],
+    "properties": {
+     "address": {
+      "type": "string",
+      "maxLength": 255,
+      "x-free-text": true
+     },
+     "port": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+     },
+     "transport": {
+      "type": "string",
+      "enum": [
+       "tcp",
+       "dot",
+       "doq"
+      ]
+     },
+     "tsig_key_name": {
+      "type": "string",
+      "maxLength": 255,
+      "x-free-text": true
+     },
+     "sni": {
+      "type": "string",
+      "maxLength": 255,
+      "x-free-text": true
+     },
+     "cert_sha256": {
+      "type": "string",
+      "maxLength": 128,
+      "x-free-text": true
+     }
+    }
+   },
+   "PrimaryEndpointInput": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "address"
+    ],
+    "properties": {
+     "address": {
+      "type": "string",
+      "maxLength": 255,
+      "x-free-text": true
+     },
+     "port": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+     },
+     "transport": {
+      "type": "string",
+      "enum": [
+       "tcp",
+       "dot",
+       "doq"
+      ]
+     },
+     "tsig_key_name": {
+      "type": "string",
+      "maxLength": 255,
+      "x-free-text": true
+     },
+     "sni": {
+      "type": "string",
+      "maxLength": 255,
+      "x-free-text": true
+     },
+     "cert_sha256": {
+      "type": "string",
+      "maxLength": 128,
+      "x-free-text": true
+     }
+    }
+   },
+   "NotifyACLRule": {
+    "type": "object",
+    "properties": {
+     "cidrs": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+       "$ref": "#/components/schemas/CidrPrefix"
+      }
+     },
+     "tsig_key_names": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+       "type": "string",
+       "maxLength": 255,
+       "x-free-text": true
+      }
+     }
+    }
+   },
+   "NotifyACLRuleInput": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "cidrs": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+       "$ref": "#/components/schemas/CidrPrefix"
+      }
+     },
+     "tsig_key_names": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+       "type": "string",
+       "maxLength": 255,
+       "x-free-text": true
+      }
+     }
+    }
+   },
+   "UpdateForwardingPolicy": {
+    "type": "object",
+    "properties": {
+     "enabled": {
+      "type": "boolean"
+     },
+     "allow_cidrs": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+       "$ref": "#/components/schemas/CidrPrefix"
+      }
+     },
+     "require_tsig": {
+      "type": "boolean"
+     },
+     "target_primary": {
+      "type": "string",
+      "maxLength": 255,
+      "x-free-text": true
+     },
+     "transport": {
+      "type": "string",
+      "enum": [
+       "tcp",
+       "dot",
+       "doq"
+      ]
+     },
+     "timeout_seconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 300
+     }
+    }
+   },
+   "UpdateForwardingPolicyInput": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "enabled": {
+      "type": "boolean"
+     },
+     "allow_cidrs": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+       "$ref": "#/components/schemas/CidrPrefix"
+      }
+     },
+     "require_tsig": {
+      "type": "boolean"
+     },
+     "target_primary": {
+      "type": "string",
+      "maxLength": 255,
+      "x-free-text": true
+     },
+     "transport": {
+      "type": "string",
+      "enum": [
+       "tcp",
+       "dot",
+       "doq"
+      ]
+     },
+     "timeout_seconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 300
+     }
+    }
+   },
+   "CatalogGroupProfile": {
+    "type": "object",
+    "required": [
+     "group"
+    ],
+    "properties": {
+     "group": {
+      "type": "string",
+      "maxLength": 63,
+      "x-free-text": true
+     },
+     "primaries": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+       "$ref": "#/components/schemas/PrimaryEndpoint"
+      }
+     },
+     "allow_notify": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+       "$ref": "#/components/schemas/NotifyACLRule"
+      }
+     },
+     "allow_transfer": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+       "$ref": "#/components/schemas/TransferACLRule"
+      }
+     },
+     "zonemd_validation": {
+      "type": "string",
+      "enum": [
+       "disabled",
+       "warn",
+       "enforce"
+      ]
+     },
+     "update_forwarding": {
+      "$ref": "#/components/schemas/UpdateForwardingPolicy"
+     },
+     "minimum_refresh": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 86400
+     }
+    }
+   },
+   "CatalogGroupProfileInput": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "group"
+    ],
+    "properties": {
+     "group": {
+      "type": "string",
+      "maxLength": 63,
+      "x-free-text": true
+     },
+     "primaries": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+       "$ref": "#/components/schemas/PrimaryEndpointInput"
+      }
+     },
+     "allow_notify": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+       "$ref": "#/components/schemas/NotifyACLRuleInput"
+      }
+     },
+     "allow_transfer": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+       "$ref": "#/components/schemas/TransferACLRuleInput"
+      }
+     },
+     "zonemd_validation": {
+      "type": "string",
+      "enum": [
+       "disabled",
+       "warn",
+       "enforce"
+      ]
+     },
+     "update_forwarding": {
+      "$ref": "#/components/schemas/UpdateForwardingPolicyInput"
+     },
+     "minimum_refresh": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 86400
+     }
+    }
+   },
+   "ZoneTransferConfig": {
+    "type": "object",
+    "properties": {
+     "allow_transfer": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+       "$ref": "#/components/schemas/TransferACLRule"
+      }
+     },
+     "also_notify": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+       "$ref": "#/components/schemas/NotifyTarget"
+      }
+     },
+     "notify_zone_ns": {
+      "type": "boolean"
+     },
+     "primaries": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+       "$ref": "#/components/schemas/PrimaryEndpoint"
+      }
+     },
+     "allow_notify": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+       "$ref": "#/components/schemas/NotifyACLRule"
+      }
+     },
+     "zonemd_validation": {
+      "type": "string",
+      "enum": [
+       "disabled",
+       "warn",
+       "enforce"
+      ]
+     },
+     "update_forwarding": {
+      "$ref": "#/components/schemas/UpdateForwardingPolicy"
+     },
+     "minimum_refresh": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 86400
+     },
+     "group_profiles": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+       "$ref": "#/components/schemas/CatalogGroupProfile"
+      }
+     },
+     "owner_catalog": {
+      "type": "string",
+      "maxLength": 255,
+      "x-free-text": true
+     },
+     "catalog_uid": {
+      "type": "string",
+      "maxLength": 63,
+      "x-free-text": true
+     }
+    }
+   },
+   "ZoneTransferConfigInput": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "allow_transfer": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+       "$ref": "#/components/schemas/TransferACLRuleInput"
+      }
+     },
+     "also_notify": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+       "$ref": "#/components/schemas/NotifyTargetInput"
+      }
+     },
+     "notify_zone_ns": {
+      "type": "boolean"
+     },
+     "primaries": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+       "$ref": "#/components/schemas/PrimaryEndpointInput"
+      }
+     },
+     "allow_notify": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+       "$ref": "#/components/schemas/NotifyACLRuleInput"
+      }
+     },
+     "zonemd_validation": {
+      "type": "string",
+      "enum": [
+       "disabled",
+       "warn",
+       "enforce"
+      ]
+     },
+     "update_forwarding": {
+      "$ref": "#/components/schemas/UpdateForwardingPolicyInput"
+     },
+     "minimum_refresh": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 86400
+     },
+     "group_profiles": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+       "$ref": "#/components/schemas/CatalogGroupProfileInput"
+      }
+     },
+     "owner_catalog": {
+      "type": "string",
+      "maxLength": 255,
+      "x-free-text": true
+     },
+     "catalog_uid": {
+      "type": "string",
+      "maxLength": 63,
+      "x-free-text": true
+     }
+    }
+   },
+   "ZoneTransferChange": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "transfer"
+    ],
+    "properties": {
+     "transfer": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/ZoneTransferConfigInput"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   },
+   "TransferStatus": {
+    "type": "object",
+    "required": [
+     "zone",
+     "kind",
+     "serial",
+     "state",
+     "last_refresh",
+     "last_attempt",
+     "next_refresh",
+     "expire_at",
+     "last_error",
+     "zonemd_status",
+     "notify_failed",
+     "ixfr_diffs",
+     "ixfr_oldest_serial",
+     "ixfr_newest_serial"
+    ],
+    "properties": {
+     "zone": {
+      "$ref": "#/components/schemas/DnsName"
+     },
+     "kind": {
+      "$ref": "#/components/schemas/ZoneKind"
+     },
+     "serial": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+     },
+     "state": {
+      "type": "string",
+      "maxLength": 32,
+      "enum": [
+       "pending",
+       "active",
+       "expired",
+       "error"
+      ]
+     },
+     "last_refresh": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Instant"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "last_attempt": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Instant"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "next_refresh": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Instant"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "expire_at": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Instant"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "last_error": {
+      "type": "string",
+      "maxLength": 1024,
+      "x-free-text": true
+     },
+     "zonemd_status": {
+      "type": "string",
+      "maxLength": 256,
+      "x-free-text": true
+     },
+     "notify_failed": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000000
+     },
+     "ixfr_diffs": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 10000000
+     },
+     "ixfr_oldest_serial": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+     },
+     "ixfr_newest_serial": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+     },
+     "transfer": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/ZoneTransferConfig"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   },
+   "NotifyResult": {
+    "type": "object",
+    "required": [
+     "zone",
+     "sent",
+     "notify_failed"
+    ],
+    "properties": {
+     "zone": {
+      "$ref": "#/components/schemas/DnsName"
+     },
+     "sent": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100000
+     },
+     "notify_failed": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100000
+     },
+     "error": {
+      "type": "string",
+      "maxLength": 1024,
+      "x-free-text": true
+     }
+    }
+   },
+   "CatalogMember": {
+    "type": "object",
+    "required": [
+     "unique_id",
+     "zone"
+    ],
+    "properties": {
+     "unique_id": {
+      "type": "string",
+      "maxLength": 63,
+      "x-free-text": true
+     },
+     "zone": {
+      "$ref": "#/components/schemas/DnsName"
+     },
+     "group": {
+      "type": "string",
+      "maxLength": 63,
+      "x-free-text": true
+     }
+    }
+   },
+   "CatalogMembers": {
+    "type": "object",
+    "required": [
+     "items",
+     "coo"
+    ],
+    "properties": {
+     "items": {
+      "type": "array",
+      "maxItems": 100000,
+      "items": {
+       "$ref": "#/components/schemas/CatalogMember"
+      }
+     },
+     "coo": {
+      "type": "string",
+      "maxLength": 255,
+      "x-free-text": true
+     }
+    }
+   },
+   "NewCatalogMember": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "zone"
+    ],
+    "properties": {
+     "zone": {
+      "$ref": "#/components/schemas/DnsName"
+     },
+     "group": {
+      "type": "string",
+      "maxLength": 63,
+      "x-free-text": true
+     },
+     "unique_id": {
+      "type": "string",
+      "maxLength": 63,
+      "x-free-text": true
+     },
+     "coo": {
+      "oneOf": [
+       {
+        "type": "string",
+        "maxLength": 255,
+        "x-free-text": true
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   },
    "NewZones": {
     "type": "object",
     "additionalProperties": false,
     "required": [
-     "names",
-     "nameservers",
-     "contact"
+     "names"
     ],
     "properties": {
      "names": {
@@ -7908,8 +9426,21 @@
        "$ref": "#/components/schemas/DnsName"
       }
      },
+     "kind": {
+      "$ref": "#/components/schemas/ZoneKind"
+     },
+     "transfer": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/ZoneTransferConfigInput"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
      "nameservers": {
-      "description": "Targets of the NS records. The first one is also the primary server of the SOA record.",
+      "description": "Targets of the NS records. The first one is also the primary server of the SOA record. Required for primary zones.",
       "type": "array",
       "minItems": 1,
       "maxItems": 20,
@@ -7918,7 +9449,7 @@
       }
      },
      "contact": {
-      "description": "Mailbox of the SOA record, as a name: `first.last@example.net` is `first\\.last.example.net.`. An address with `@` is\nrefused.\n",
+      "description": "Mailbox of the SOA record, as a name: `first.last@example.net` is `first\\.last.example.net.`. An address with `@` is\nrefused. Required for primary zones.\n",
       "$ref": "#/components/schemas/RecordName"
      }
     }
@@ -7943,6 +9474,7 @@
     "type": "object",
     "required": [
      "name",
+     "kind",
      "role",
      "rrset_count",
      "inactive_rrset_count",
@@ -7958,6 +9490,9 @@
     "properties": {
      "name": {
       "$ref": "#/components/schemas/DnsName"
+     },
+     "kind": {
+      "$ref": "#/components/schemas/ZoneKind"
      },
      "role": {
       "description": "Role of the account in this zone, or of the token when it is less.",
@@ -8007,6 +9542,16 @@
      "version": {
       "description": "Version of the zone itself, which a change of its records does not change.",
       "$ref": "#/components/schemas/Version"
+     },
+     "transfer": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/ZoneTransferConfig"
+       },
+       {
+        "type": "null"
+       }
+      ]
      }
     }
    },

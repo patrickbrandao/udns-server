@@ -1,0 +1,1031 @@
+package server
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/quic-go/quic-go"
+
+	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/store"
+)
+
+const (
+	defaultTransferMaxConcurrent = 16
+	defaultTransferTimeout       = 30 * time.Second
+	defaultTransferMaxZoneSize   = 64 << 20
+	defaultNotifyDebounce        = 5 * time.Second
+	defaultMinimumRefresh        = 60
+	defaultUpdateForwardTimeout  = 5 * time.Second
+	maxXFRMessageTarget          = 60000 // leave comfortable headroom for OPT + TSIG under 65535
+)
+
+var defaultNotifyBackoff = []time.Duration{
+	5 * time.Second,
+	15 * time.Second,
+	45 * time.Second,
+	120 * time.Second,
+	300 * time.Second,
+}
+
+// XFRCounterSample holds one labeled counter sample for outbound or inbound zone transfers.
+type XFRCounterSample struct {
+	Protocol string
+	Type     string
+	Result   string
+	Count    uint64
+}
+
+// ResultCounterSample holds one result-labeled counter sample.
+type ResultCounterSample struct {
+	Result string
+	Count  uint64
+}
+
+// SecondaryExpireSample holds remaining seconds until local expiration for a Secondary zone.
+type SecondaryExpireSample struct {
+	Zone    string
+	Seconds float64
+}
+
+// CatalogMembersSample holds the member count for one Catalog Producer or Consumer zone.
+type CatalogMembersSample struct {
+	Zone    string
+	Members int
+}
+
+// TransferStats holds a snapshot of all F15 transfer, NOTIFY, Secondary, Catalog, and Update Forwarding metrics.
+type TransferStats struct {
+	XFROut          []XFRCounterSample
+	XFRIn           []XFRCounterSample
+	NotifySent      []ResultCounterSample
+	SecondaryExpire []SecondaryExpireSample
+	CatalogMembers  []CatalogMembersSample
+	UpdateForwarded []ResultCounterSample
+}
+
+type xfrMetricKey struct {
+	protocol string
+	typ      string
+	result   string
+}
+
+// TransferOptions configures a TransferManager (specs/019, D-0062).
+type TransferOptions struct {
+	Store          *store.Store
+	Keys           TSIGKeys
+	Logger         Logger
+	MaxConcurrent  int
+	Timeout        time.Duration
+	MaxZoneSize    int64
+	NotifyDebounce time.Duration
+	NotifyBackoff  []time.Duration
+	DialTLSConfig  *tls.Config
+	Now            func() time.Time
+}
+
+// TransferManager coordinates Primary outbound transfers (AXFR/IXFR/XoT/XoQ), DNS NOTIFY,
+// Secondary inbound transfers (AXFR/IXFR/XoT/XoQ + EDNS EXPIRE + ZONEMD), Update Forwarding,
+// and Catalog Zones (RFC 9432 v2) (specs/019, D-0062).
+type TransferManager struct {
+	store          *store.Store
+	keys           TSIGKeys
+	log            Logger
+	sem            chan struct{}
+	timeout        time.Duration
+	maxZoneSize    int64
+	notifyDebounce time.Duration
+	notifyBackoff  []time.Duration
+	dialTLSConfig  *tls.Config
+	now            func() time.Time
+
+	mu             sync.Mutex
+	xfrOut         map[xfrMetricKey]uint64
+	xfrIn          map[xfrMetricKey]uint64
+	notifySent     map[string]uint64
+	updateFwd      map[string]uint64
+	notifyFailed   map[string]int
+	catalogMembers map[string]int
+	catalogCOO     map[string]dns.Name
+	catalogList    map[string]map[dns.Name]catalogParsedMember
+	notifyTimers   map[string]*time.Timer
+	lastNotified   map[string]uint32
+	inFlightSec    map[string]bool
+
+	resyncCh chan dns.Name
+	stopOnce sync.Once
+	stopCh   chan struct{}
+	wg       sync.WaitGroup
+}
+
+// NewTransferManager creates a TransferManager with safe defaults from specs/019.
+func NewTransferManager(o TransferOptions) *TransferManager {
+	maxConc := o.MaxConcurrent
+	if maxConc <= 0 {
+		maxConc = defaultTransferMaxConcurrent
+	}
+	timeout := o.Timeout
+	if timeout <= 0 {
+		timeout = defaultTransferTimeout
+	}
+	maxSize := o.MaxZoneSize
+	if maxSize <= 0 {
+		maxSize = defaultTransferMaxZoneSize
+	}
+	debounce := o.NotifyDebounce
+	if debounce <= 0 {
+		debounce = defaultNotifyDebounce
+	}
+	backoff := o.NotifyBackoff
+	if len(backoff) == 0 {
+		backoff = defaultNotifyBackoff
+	}
+	now := o.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &TransferManager{
+		store:          o.Store,
+		keys:           o.Keys,
+		log:            o.Logger,
+		sem:            make(chan struct{}, maxConc),
+		timeout:        timeout,
+		maxZoneSize:    maxSize,
+		notifyDebounce: debounce,
+		notifyBackoff:  backoff,
+		dialTLSConfig:  o.DialTLSConfig,
+		now:            now,
+		xfrOut:         make(map[xfrMetricKey]uint64),
+		xfrIn:          make(map[xfrMetricKey]uint64),
+		notifySent:     make(map[string]uint64),
+		updateFwd:      make(map[string]uint64),
+		notifyFailed:   make(map[string]int),
+		catalogMembers: make(map[string]int),
+		catalogCOO:     make(map[string]dns.Name),
+		catalogList:    make(map[string]map[dns.Name]catalogParsedMember),
+		notifyTimers:   make(map[string]*time.Timer),
+		lastNotified:   make(map[string]uint32),
+		inFlightSec:    make(map[string]bool),
+		resyncCh:       make(chan dns.Name, 128),
+		stopCh:         make(chan struct{}),
+	}
+}
+
+// Start launches the background NOTIFY watcher and Secondary/Catalog scheduler loops.
+func (m *TransferManager) Start(ctx context.Context) {
+	if m == nil || m.store == nil {
+		return
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	m.wg.Go(func() {
+		defer cancel()
+		select {
+		case <-m.stopCh:
+		case <-ctx.Done():
+		}
+	})
+	m.wg.Go(func() { m.watchStore(runCtx) })
+	m.wg.Go(func() { m.runSecondaryLoop(runCtx) })
+}
+
+// Close stops all background transfer loops and waits for them to finish.
+func (m *TransferManager) Close() {
+	if m == nil {
+		return
+	}
+	m.stopOnce.Do(func() {
+		close(m.stopCh)
+		m.mu.Lock()
+		for k, t := range m.notifyTimers {
+			t.Stop()
+			delete(m.notifyTimers, k)
+		}
+		m.mu.Unlock()
+	})
+	m.wg.Wait()
+}
+
+func (m *TransferManager) recordXFROut(proto, typ, result string) {
+	m.mu.Lock()
+	m.xfrOut[xfrMetricKey{proto, typ, result}]++
+	m.mu.Unlock()
+}
+
+func (m *TransferManager) recordXFRIn(proto, typ, result string) {
+	m.mu.Lock()
+	m.xfrIn[xfrMetricKey{proto, typ, result}]++
+	m.mu.Unlock()
+}
+
+func (m *TransferManager) recordNotifySent(result string) {
+	m.mu.Lock()
+	m.notifySent[result]++
+	m.mu.Unlock()
+}
+
+func (m *TransferManager) recordUpdateForwarded(result string) {
+	m.mu.Lock()
+	m.updateFwd[result]++
+	m.mu.Unlock()
+}
+
+// NotifyFailed returns the number of consecutive failed NOTIFY targets recorded for zone.
+func (m *TransferManager) NotifyFailed(zone dns.Name) int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.notifyFailed[plainName(zone.Lower())]
+}
+
+// Stats collects a deterministic snapshot of all F15 transfer metrics.
+func (m *TransferManager) Stats() TransferStats {
+	var out TransferStats
+	if m == nil {
+		return out
+	}
+	m.mu.Lock()
+	for k, v := range m.xfrOut {
+		out.XFROut = append(out.XFROut, XFRCounterSample{Protocol: k.protocol, Type: k.typ, Result: k.result, Count: v})
+	}
+	for k, v := range m.xfrIn {
+		out.XFRIn = append(out.XFRIn, XFRCounterSample{Protocol: k.protocol, Type: k.typ, Result: k.result, Count: v})
+	}
+	for k, v := range m.notifySent {
+		out.NotifySent = append(out.NotifySent, ResultCounterSample{Result: k, Count: v})
+	}
+	for k, v := range m.updateFwd {
+		out.UpdateForwarded = append(out.UpdateForwarded, ResultCounterSample{Result: k, Count: v})
+	}
+	catCounts := make(map[string]int, len(m.catalogMembers))
+	for k, v := range m.catalogMembers {
+		catCounts[k] = v
+	}
+	m.mu.Unlock()
+
+	if m.store != nil {
+		now := m.now().UTC()
+		snap := m.store.ServedSnapshot()
+		for _, zi := range m.store.ZoneInfos() {
+			zStr := plainName(zi.Zone.Lower())
+			if zi.Kind.IsSecondary() {
+				rem := 0.0
+				if _, st, ok := snap.SecondaryStatusFor(zi.Zone); ok && !st.ExpireAt.IsZero() {
+					if d := st.ExpireAt.Sub(now); d > 0 {
+						rem = d.Seconds()
+					}
+				}
+				out.SecondaryExpire = append(out.SecondaryExpire, SecondaryExpireSample{Zone: zStr, Seconds: rem})
+			}
+			if zi.Kind == store.ZoneKindCatalog {
+				catCounts[zStr] = len(zi.CatalogMembers)
+			}
+		}
+	}
+	for z, cnt := range catCounts {
+		out.CatalogMembers = append(out.CatalogMembers, CatalogMembersSample{Zone: z, Members: cnt})
+	}
+	slices.SortFunc(out.XFROut, func(a, b XFRCounterSample) int {
+		if a.Protocol != b.Protocol {
+			return strings.Compare(a.Protocol, b.Protocol)
+		}
+		if a.Type != b.Type {
+			return strings.Compare(a.Type, b.Type)
+		}
+		return strings.Compare(a.Result, b.Result)
+	})
+	slices.SortFunc(out.XFRIn, func(a, b XFRCounterSample) int {
+		if a.Protocol != b.Protocol {
+			return strings.Compare(a.Protocol, b.Protocol)
+		}
+		if a.Type != b.Type {
+			return strings.Compare(a.Type, b.Type)
+		}
+		return strings.Compare(a.Result, b.Result)
+	})
+	slices.SortFunc(out.NotifySent, func(a, b ResultCounterSample) int { return strings.Compare(a.Result, b.Result) })
+	slices.SortFunc(out.UpdateForwarded, func(a, b ResultCounterSample) int { return strings.Compare(a.Result, b.Result) })
+	slices.SortFunc(out.SecondaryExpire, func(a, b SecondaryExpireSample) int { return strings.Compare(a.Zone, b.Zone) })
+	slices.SortFunc(out.CatalogMembers, func(a, b CatalogMembersSample) int { return strings.Compare(a.Zone, b.Zone) })
+	return out
+}
+
+// isXFRMessage quickly checks (zero-alloc) if raw wire msg is a QUERY for AXFR or IXFR.
+func isXFRMessage(msg []byte) bool {
+	if len(msg) < headerLen+5 {
+		return false
+	}
+	flags := binary.BigEndian.Uint16(msg[2:4])
+	if flags&0x8000 != 0 { // response
+		return false
+	}
+	opcode := dns.Opcode((flags >> 11) & 0xf)
+	if opcode != dns.OpcodeQuery {
+		return false
+	}
+	qdcount := binary.BigEndian.Uint16(msg[4:6])
+	if qdcount != 1 {
+		return false
+	}
+	// Walk QNAME to reach QTYPE.
+	pos := headerLen
+	for pos < len(msg) {
+		l := int(msg[pos])
+		if l == 0 {
+			pos++
+			break
+		}
+		if l >= 64 {
+			return false
+		}
+		pos += 1 + l
+	}
+	if pos+4 > len(msg) {
+		return false
+	}
+	qtype := dns.Type(binary.BigEndian.Uint16(msg[pos : pos+2]))
+	return qtype == dns.TypeAXFR || qtype == dns.TypeIXFR
+}
+
+func xfrProtocolLabel(tr Transport) string {
+	switch tr {
+	case DoT:
+		return "xot"
+	case DoQ:
+		return "xoq"
+	default:
+		return "tcp"
+	}
+}
+
+func matchCIDRs(cidrs []string, src netip.Addr) bool {
+	if !src.IsValid() {
+		return false
+	}
+	src = plainAddr(src)
+	for _, c := range cidrs {
+		p, err := netip.ParsePrefix(c)
+		if err == nil && p.Contains(src) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchTSIGName(names []string, keyName dns.Name, hasKey bool) bool {
+	if !hasKey {
+		return false
+	}
+	got := plainName(keyName.Lower())
+	for _, n := range names {
+		want := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(n), "."))
+		if want == got {
+			return true
+		}
+	}
+	return false
+}
+
+// matchTransferACL checks whether a transfer request is authorized by the zone's allow_transfer rules.
+// Secure by default: an empty allow_transfer list always denies (specs/019 RF-04).
+func matchTransferACL(cfg *store.ZoneTransferConfig, src netip.Addr, proto string, keyName dns.Name, hasKey bool) (matched store.TransferACLRule, ok bool) {
+	if cfg == nil || len(cfg.AllowTransfer) == 0 {
+		return store.TransferACLRule{}, false
+	}
+	for _, rule := range cfg.AllowTransfer {
+		if len(rule.Transports) > 0 && proto != "" && !slices.Contains(rule.Transports, proto) {
+			continue
+		}
+		if len(rule.CIDRs) > 0 && !matchCIDRs(rule.CIDRs, src) {
+			continue
+		}
+		if len(rule.TSIGKeyNames) > 0 && !matchTSIGName(rule.TSIGKeyNames, keyName, hasKey) {
+			continue
+		}
+		return rule, true
+	}
+	return store.TransferACLRule{}, false
+}
+
+// matchNotifyACL checks whether an incoming DNS NOTIFY is authorized by allow_notify rules.
+func matchNotifyACL(cfg *store.ZoneTransferConfig, src netip.Addr, keyName dns.Name, hasKey bool) bool {
+	if cfg == nil || len(cfg.AllowNotify) == 0 {
+		return false
+	}
+	for _, rule := range cfg.AllowNotify {
+		if len(rule.CIDRs) == 0 && len(rule.TSIGKeyNames) == 0 {
+			continue
+		}
+		if len(rule.CIDRs) > 0 && !matchCIDRs(rule.CIDRs, src) {
+			continue
+		}
+		if len(rule.TSIGKeyNames) > 0 && !matchTSIGName(rule.TSIGKeyNames, keyName, hasKey) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// EDNSExpireSeconds computes the RFC 7314 EDNS EXPIRE option value for an authorized SOA query.
+func (m *TransferManager) EDNSExpireSeconds(zone *dns.Zone, src netip.Addr, keyName dns.Name, hasKey bool) (uint32, bool) {
+	if m == nil || m.store == nil || zone == nil {
+		return 0, false
+	}
+	zi, ok := m.store.ZoneInfo(store.ZoneKey(zone.Name()))
+	if !ok {
+		return 0, false
+	}
+	if _, allowed := matchTransferACL(zi.Transfer, src, "", keyName, hasKey); !allowed {
+		return 0, false
+	}
+	if zi.Kind.IsSecondary() {
+		snap := m.store.ServedSnapshot()
+		if _, st, exists := snap.SecondaryStatusFor(zone.Name()); exists && !st.ExpireAt.IsZero() {
+			rem := st.ExpireAt.Sub(m.now().UTC())
+			if rem <= 0 {
+				return 0, true
+			}
+			sec := uint64(rem.Seconds())
+			if sec > 0xffffffff {
+				sec = 0xffffffff
+			}
+			return uint32(sec), true
+		}
+		return 0, true
+	}
+	// Primary/Catalog: RFC 7314 §7.3 returns SOA.Expire.
+	if soa, ok := zoneSOA(zone); ok {
+		return soa.Expire, true
+	}
+	return 0, false
+}
+
+func zoneSOA(z *dns.Zone) (dns.SOA, bool) {
+	if z == nil {
+		return dns.SOA{}, false
+	}
+	for i := range z.NumNames() {
+		n := z.NameAt(i)
+		if !n.Name.Equal(z.Name()) {
+			continue
+		}
+		for j := range n.NumSets() {
+			set := n.Set(j)
+			if set.Type == dns.TypeSOA {
+				for r := range set.Records() {
+					if soa, err := dns.ReadSOA(r.Data); err == nil {
+						return soa, true
+					}
+				}
+			}
+		}
+		break
+	}
+	return dns.SOA{}, false
+}
+
+func zoneSOARecord(z *dns.Zone) (dns.Record, uint32, bool) {
+	if z == nil {
+		return dns.Record{}, 0, false
+	}
+	for i := range z.NumNames() {
+		n := z.NameAt(i)
+		if !n.Name.Equal(z.Name()) {
+			continue
+		}
+		for j := range n.NumSets() {
+			set := n.Set(j)
+			if set.Type == dns.TypeSOA {
+				for r := range set.Records() {
+					if soa, err := dns.ReadSOA(r.Data); err == nil {
+						return r, soa.Serial, true
+					}
+				}
+			}
+		}
+		break
+	}
+	return dns.Record{}, 0, false
+}
+
+// HandleUDPTransfer handles UDP IXFR (RFC 1995 §2) and rejects UDP AXFR.
+func (m *TransferManager) HandleUDPTransfer(a *answer, src netip.Addr, keyName dns.Name, hasKey bool) Reply {
+	q := &a.query.Question
+	if q.Type == dns.TypeAXFR || m == nil || m.store == nil {
+		return a.failEDE(dns.RCodeRefused, dns.EDEProhibited)
+	}
+	zi, ok := m.store.ZoneInfo(store.ZoneKey(q.Name))
+	if !ok {
+		return a.failEDE(dns.RCodeRefused, dns.EDENotAuthoritative)
+	}
+	rule, allowed := matchTransferACL(zi.Transfer, src, "tcp", keyName, hasKey)
+	if !allowed {
+		return a.failEDE(dns.RCodeRefused, dns.EDEProhibited)
+	}
+	z := m.resolveTransferZone(q.Name, rule.View)
+	if z == nil {
+		return a.failEDE(dns.RCodeServFail, dns.EDENotReady)
+	}
+	soaRec, _, ok := zoneSOARecord(z)
+	if !ok {
+		return a.failEDE(dns.RCodeServFail, dns.EDENotReady)
+	}
+	if err := a.begin(dns.RCodeNoError); err != nil {
+		return a.fail(dns.RCodeServFail)
+	}
+	a.b.Header.Authoritative = true
+	if err := a.b.AddRecord(dns.SectionAnswer, soaRec); err != nil {
+		return a.fail(dns.RCodeServFail)
+	}
+	a.reply.Zone = z
+	return a.finish()
+}
+
+// HandleDoQStream implements DoQStreamHandler to serve XoQ (RFC 9250) AXFR/IXFR transfers.
+func (m *TransferManager) HandleDoQStream(ctx context.Context, stream *quic.Stream, msg []byte, src netip.Addr, _ uint16) bool {
+	if !isXFRMessage(msg) {
+		return false
+	}
+	_ = stream.SetDeadline(m.now().Add(m.timeout))
+	m.HandleStreamTransfer(ctx, stream, msg, src, DoQ)
+	return true
+}
+
+// HandleTCPTransfer intercepts AXFR/IXFR on plain TCP and DoT (XoT) connections.
+func (m *TransferManager) HandleTCPTransfer(ctx context.Context, w io.Writer, msg []byte, src netip.Addr, tr Transport) bool {
+	if !isXFRMessage(msg) {
+		return false
+	}
+	m.HandleStreamTransfer(ctx, w, msg, src, tr)
+	return true
+}
+
+// HandleStreamTransfer processes one AXFR or IXFR request and writes one or more 2-byte-framed
+// DNS response messages to w (supporting TCP, XoT, and XoQ).
+func (m *TransferManager) HandleStreamTransfer(ctx context.Context, w io.Writer, rawMsg []byte, src netip.Addr, tr Transport) {
+	proto := xfrProtocolLabel(tr)
+	var req dns.Message
+	if err := req.Unpack(rawMsg); err != nil {
+		m.writeSimpleXFRReply(w, &req, rawMsg, dns.RCodeFormErr, dns.EDEOther, dns.TSIG{}, false, 0)
+		m.recordXFROut(proto, "axfr", "error")
+		return
+	}
+	qtypeStr := "axfr"
+	if req.HasQuestion && req.Question.Type == dns.TypeIXFR {
+		qtypeStr = "ixfr"
+	}
+	if !req.HasQuestion || req.Question.Class != dns.ClassIN {
+		m.writeSimpleXFRReply(w, &req, rawMsg, dns.RCodeFormErr, dns.EDEOther, dns.TSIG{}, false, 0)
+		m.recordXFROut(proto, qtypeStr, "error")
+		return
+	}
+	if req.HasEDNS && req.EDNS.Version != 0 {
+		m.writeSimpleXFRReply(w, &req, rawMsg, dns.RCodeBadVers, 0, dns.TSIG{}, false, 0)
+		m.recordXFROut(proto, qtypeStr, "error")
+		return
+	}
+
+	// Verify TSIG if present.
+	now := m.now()
+	var ts dns.TSIG
+	var keyName dns.Name
+	hasKey := false
+	if req.HasTSIG() {
+		var matched TSIGKey
+		find := func(name dns.Name) *dns.TSIGKey {
+			if m.keys == nil {
+				return nil
+			}
+			k, ok := m.keys.LookupTSIGKey(name)
+			if !ok || k.Key == nil {
+				return nil
+			}
+			if !k.Expires.IsZero() && !now.Before(k.Expires) {
+				return nil
+			}
+			matched = k
+			return k.Key
+		}
+		var verr error
+		ts, verr = req.VerifyTSIG(now, find)
+		if verr != nil {
+			rc := dns.RCodeNotAuth
+			if errors.Is(verr, dns.ErrFormat) {
+				rc = dns.RCodeFormErr
+			}
+			m.writeSimpleXFRReply(w, &req, rawMsg, rc, 0, ts, false, 0)
+			m.recordXFROut(proto, qtypeStr, "refused")
+			return
+		}
+		if matched.Key != nil {
+			keyName = matched.Key.Name()
+			hasKey = true
+		}
+	}
+
+	if m.store == nil {
+		m.writeSimpleXFRReply(w, &req, rawMsg, dns.RCodeServFail, dns.EDENotReady, ts, false, 0)
+		m.recordXFROut(proto, qtypeStr, "error")
+		return
+	}
+	zname := req.Question.Name.Lower()
+	zi, ok := m.store.ZoneInfo(store.ZoneKey(zname))
+	if !ok {
+		m.writeSimpleXFRReply(w, &req, rawMsg, dns.RCodeRefused, dns.EDENotAuthoritative, ts, false, 0)
+		m.recordXFROut(proto, qtypeStr, "refused")
+		return
+	}
+	rule, allowed := matchTransferACL(zi.Transfer, src, proto, keyName, hasKey)
+	if !allowed {
+		m.writeSimpleXFRReply(w, &req, rawMsg, dns.RCodeRefused, dns.EDEProhibited, ts, false, 0)
+		m.recordXFROut(proto, qtypeStr, "refused")
+		return
+	}
+
+	// Concurrency gate (specs/019 RNF-02).
+	select {
+	case m.sem <- struct{}{}:
+		defer func() { <-m.sem }()
+	default:
+		m.writeSimpleXFRReply(w, &req, rawMsg, dns.RCodeServFail, dns.EDENotReady, ts, false, 0)
+		m.recordXFROut(proto, qtypeStr, "error")
+		return
+	}
+
+	z := m.resolveTransferZone(zname, rule.View)
+	if z == nil {
+		m.writeSimpleXFRReply(w, &req, rawMsg, dns.RCodeServFail, dns.EDENotReady, ts, false, 0)
+		m.recordXFROut(proto, qtypeStr, "error")
+		return
+	}
+	soaRec, curSerial, ok := zoneSOARecord(z)
+	if !ok {
+		m.writeSimpleXFRReply(w, &req, rawMsg, dns.RCodeServFail, dns.EDENotReady, ts, false, 0)
+		m.recordXFROut(proto, qtypeStr, "error")
+		return
+	}
+
+	wantExpire := false
+	var expireSec uint32
+	if req.HasEDNS {
+		if _, _, hasExp, expErr := req.EDNS.Options.FirstExpire(); expErr == nil && hasExp {
+			if sec, ok := m.EDNSExpireSeconds(z, src, keyName, hasKey); ok {
+				wantExpire = true
+				expireSec = sec
+			}
+		}
+	}
+
+	// IXFR path (RFC 1995): check client serial in Authority section.
+	if req.Question.Type == dns.TypeIXFR {
+		clientSerial, hasClientSOA := extractClientIXFRSerial(&req)
+		if hasClientSOA {
+			if dns.SerialCompare(clientSerial, curSerial) >= 0 {
+				// Client is already up-to-date: single SOA response (RFC 1995 §2).
+				if err := m.streamRecords(w, &req, []dns.Record{soaRec}, ts, wantExpire, expireSec); err != nil {
+					m.recordXFROut(proto, "ixfr", "error")
+					return
+				}
+				m.recordXFROut(proto, "ixfr", "ok")
+				return
+			}
+			// Try continuous IXFR diff chain (only for default view of primary/catalog zones).
+			if rule.View == "" && !zi.Kind.IsSecondary() {
+				diffs, continuous, err := m.store.IXFRDiffs(ctx, zname, clientSerial)
+				if err == nil && continuous && len(diffs) > 0 {
+					ixfrRecords, ok := buildIXFRRecords(z, soaRec, diffs)
+					axfrRecords := buildAXFRRecords(z, soaRec)
+					if ok && len(ixfrRecords) < len(axfrRecords) {
+						if err := m.streamRecords(w, &req, ixfrRecords, ts, wantExpire, expireSec); err != nil {
+							m.recordXFROut(proto, "ixfr", "error")
+							return
+						}
+						m.recordXFROut(proto, "ixfr", "ok")
+						return
+					}
+				}
+			}
+		}
+		// Automatic fallback to full AXFR (RFC 1995 §2).
+	}
+
+	axfrRecords := buildAXFRRecords(z, soaRec)
+	if err := m.streamRecords(w, &req, axfrRecords, ts, wantExpire, expireSec); err != nil {
+		m.recordXFROut(proto, qtypeStr, "error")
+		return
+	}
+	m.recordXFROut(proto, qtypeStr, "ok")
+}
+
+func (m *TransferManager) resolveTransferZone(zname dns.Name, view string) *dns.Zone {
+	snap := m.store.ServedSnapshot()
+	if snap.Zones == nil {
+		return nil
+	}
+	defZone := snap.Zones.Find(zname, dns.TypeSOA)
+	if defZone == nil || !defZone.Name().Equal(zname) {
+		return nil
+	}
+	if view == "" {
+		return defZone
+	}
+	for _, vr := range snap.Views(zname) {
+		if vr.Name == view {
+			return vr.Zone
+		}
+	}
+	return nil
+}
+
+func extractClientIXFRSerial(req *dns.Message) (uint32, bool) {
+	if req == nil {
+		return 0, false
+	}
+	for r := range req.Records(dns.SectionAuthority) {
+		if r.Type == dns.TypeSOA {
+			if soa, err := dns.ReadSOA(r.Data); err == nil {
+				return soa.Serial, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func zoneSignatures(z *dns.Zone) dns.Signatures {
+	if z == nil {
+		return nil
+	}
+	sigs, _ := z.Attached().(dns.Signatures)
+	return sigs
+}
+
+// buildAXFRRecords returns the full AXFR record stream: [SOA, ...all non-SOA records + RRSIGs..., SOA].
+func buildAXFRRecords(z *dns.Zone, soaRec dns.Record) []dns.Record {
+	sigs := zoneSignatures(z)
+	out := make([]dns.Record, 0, z.NumSets()+8)
+	out = append(out, soaRec)
+	// Emit SOA's RRSIGs if signed.
+	pos := 0
+	for i := range z.NumNames() {
+		n := z.NameAt(i)
+		for j := range n.NumSets() {
+			set := n.Set(j)
+			if set.Type == dns.TypeSOA && set.Name.Equal(z.Name()) {
+				out = appendSetSignatures(out, z, set, pos, sigs)
+			}
+			pos++
+		}
+	}
+	pos = 0
+	for i := range z.NumNames() {
+		n := z.NameAt(i)
+		for j := range n.NumSets() {
+			set := n.Set(j)
+			if set.Type == dns.TypeSOA && set.Name.Equal(z.Name()) {
+				pos++
+				continue
+			}
+			for r := range set.Records() {
+				out = append(out, r)
+			}
+			out = appendSetSignatures(out, z, set, pos, sigs)
+			pos++
+		}
+	}
+	out = append(out, soaRec)
+	return out
+}
+
+func appendSetSignatures(out []dns.Record, _ *dns.Zone, set dns.RRset, pos int, sigs dns.Signatures) []dns.Record {
+	if sigs == nil {
+		return out
+	}
+	n := sigs.NumSignatures(pos)
+	for k := range n {
+		data := sigs.AppendSignature(nil, pos, k)
+		out = append(out, dns.Record{
+			Name:  set.Name,
+			Type:  dns.TypeRRSIG,
+			Class: dns.ClassIN,
+			TTL:   set.TTL,
+			Data:  data,
+		})
+	}
+	return out
+}
+
+// buildIXFRRecords condenses continuous IXFR diffs into an RFC 1995 record sequence:
+// [SOA_new, SOA_old, removed..., SOA_new, added..., SOA_new].
+// Returns ok=false if the zone is DNSSEC-signed (signatures change across edits, so AXFR is safer).
+func buildIXFRRecords(z *dns.Zone, curSOA dns.Record, diffs []store.IXFRDiff) ([]dns.Record, bool) {
+	if zoneSignatures(z) != nil {
+		// Pre-signed zones have RRSIGs/NSEC3 updates not stored in raw RRset diffs; fall back to AXFR.
+		return nil, false
+	}
+	if len(diffs) == 0 {
+		return nil, false
+	}
+	var oldSOA dns.Record
+	foundOldSOA := false
+	for _, s := range diffs[0].Removed {
+		if s.Type == dns.TypeSOA && s.Name.Equal(z.Name()) {
+			for r := range s.Records() {
+				oldSOA = r
+				foundOldSOA = true
+				break
+			}
+		}
+	}
+	if !foundOldSOA {
+		return nil, false
+	}
+
+	// Condense sequential diffs cleanly.
+	out := make([]dns.Record, 0, 16)
+	out = append(out, curSOA)
+	for _, d := range diffs {
+		var stepOldSOA, stepNewSOA dns.Record
+		var hasOld, hasNew bool
+		var stepRem, stepAdd []dns.Record
+		for _, s := range d.Removed {
+			if s.Type == dns.TypeSOA && s.Name.Equal(z.Name()) {
+				for r := range s.Records() {
+					stepOldSOA, hasOld = r, true
+				}
+				continue
+			}
+			for r := range s.Records() {
+				stepRem = append(stepRem, r)
+			}
+		}
+		for _, s := range d.Added {
+			if s.Type == dns.TypeSOA && s.Name.Equal(z.Name()) {
+				for r := range s.Records() {
+					stepNewSOA, hasNew = r, true
+				}
+				continue
+			}
+			for r := range s.Records() {
+				stepAdd = append(stepAdd, r)
+			}
+		}
+		if !hasOld || !hasNew {
+			return nil, false
+		}
+		out = append(out, stepOldSOA)
+		out = append(out, stepRem...)
+		out = append(out, stepNewSOA)
+		out = append(out, stepAdd...)
+	}
+	out = append(out, curSOA)
+	_ = oldSOA
+	return out, true
+}
+
+func (m *TransferManager) streamRecords(w io.Writer, req *dns.Message, records []dns.Record, ts dns.TSIG, wantExpire bool, expireSec uint32) error {
+	buf := make([]byte, dns.MaxMessageLen)
+	var b dns.Builder
+	now := m.now()
+	idx := 0
+	msgNum := 0
+
+	for idx < len(records) || msgNum == 0 {
+		b.Reset(buf[:maxXFRMessageTarget], dns.Header{
+			ID:            req.Header.ID,
+			Response:      true,
+			Opcode:        dns.OpcodeQuery,
+			Authoritative: true,
+			RCode:         dns.RCodeNoError,
+		})
+		if msgNum == 0 && req.HasEDNS {
+			var optBuf [16]byte
+			var opt []byte
+			if wantExpire {
+				opt = dns.AppendExpireWire(optBuf[:0], true, expireSec)
+			}
+			if err := b.SetEDNS(dns.EDNS{UDPSize: MaxUDPSize, DO: req.EDNS.DO, Options: opt}); err != nil {
+				return err
+			}
+		}
+		if tsLen := ts.Len(); tsLen > 0 {
+			if err := b.Reserve(tsLen); err != nil {
+				return err
+			}
+		}
+		// Include Question in the first message (RFC 5936 §2.2.1).
+		if msgNum == 0 && req.HasQuestion {
+			if err := b.AddQuestion(req.Question); err != nil {
+				return err
+			}
+		}
+		added := 0
+		for idx < len(records) {
+			mark := b.Mark()
+			if err := b.AddRecord(dns.SectionAnswer, records[idx]); err != nil {
+				b.Rollback(mark)
+				b.Header.Truncated = false
+				if added == 0 {
+					return err
+				}
+				break
+			}
+			idx++
+			added++
+		}
+		wire, err := b.Finish()
+		if err != nil {
+			return err
+		}
+		if ts.Len() > 0 {
+			wire, err = ts.SignChain(wire, now)
+			if err != nil {
+				return err
+			}
+		}
+		if err := writeFramedDNS(w, wire); err != nil {
+			return err
+		}
+		msgNum++
+	}
+	return nil
+}
+
+func (m *TransferManager) writeSimpleXFRReply(w io.Writer, req *dns.Message, rawMsg []byte, rcode dns.RCode, ede uint16, ts dns.TSIG, wantExpire bool, expireSec uint32) {
+	var buf [4096]byte
+	var id uint16
+	if len(rawMsg) >= 2 {
+		id = binary.BigEndian.Uint16(rawMsg[0:2])
+	}
+	var b dns.Builder
+	b.Reset(buf[:], dns.Header{
+		ID:       id,
+		Response: true,
+		Opcode:   dns.OpcodeQuery,
+		RCode:    rcode,
+	})
+	if req != nil && req.HasEDNS {
+		var opts []byte
+		if ede != 0 {
+			opts = append(opts, staticEDEOption(ede)...)
+		}
+		if wantExpire {
+			opts = dns.AppendExpireWire(opts, true, expireSec)
+		}
+		_ = b.SetEDNS(dns.EDNS{UDPSize: MaxUDPSize, DO: req.EDNS.DO, Options: opts})
+	}
+	if tsLen := ts.Len(); tsLen > 0 {
+		_ = b.Reserve(tsLen)
+	}
+	if req != nil && req.HasQuestion {
+		_ = b.AddQuestion(req.Question)
+	}
+	wire, err := b.Finish()
+	if err != nil {
+		return
+	}
+	if ts.Len() > 0 {
+		if signed, serr := ts.Sign(wire, m.now()); serr == nil {
+			wire = signed
+		}
+	}
+	_ = writeFramedDNS(w, wire)
+}
+
+func writeFramedDNS(w io.Writer, msg []byte) error {
+	if len(msg) > dns.MaxMessageLen {
+		return dns.ErrNoSpace
+	}
+	var hdr [2]byte
+	binary.BigEndian.PutUint16(hdr[:], uint16(len(msg)&0xffff))
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	_, err := w.Write(msg)
+	return err
+}
+
+func readFramedDNS(r io.Reader) ([]byte, error) {
+	var hdr [2]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return nil, err
+	}
+	n := int(binary.BigEndian.Uint16(hdr[:]))
+	if n == 0 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	buf := make([]byte, n)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return nil, err
+	}
+	return buf, nil
+}

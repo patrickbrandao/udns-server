@@ -245,10 +245,14 @@ func (s *server) startHTTP(ctx context.Context) error {
 	if s.cfg.DoH.Enabled {
 		doh = s.responder
 	}
+	var transfers api.TransferController
+	if s.transfers != nil {
+		transfers = s.transfers
+	}
 	s.api = api.New(api.Options{
 		Store: s.db, Signer: s.signer, Auth: s.auth, Sync: syncProv, Logger: s.logger, Server: s.cfg.Server.Name, Started: s.start,
 		Peers: len(s.cfg.Sync.Peers), SessionMax: s.cfg.Auth.SessionMax, TrustedProxies: s.cfg.HTTP.TrustedProxies, Waiting: s.health.Waiting,
-		BackupStatus: s.apiBackupStatus, CertStatus: certStatus, GeoIP: s.geoip, DoH: doh, OnSwitchChange: s.onSwitchChange,
+		BackupStatus: s.apiBackupStatus, CertStatus: certStatus, GeoIP: s.geoip, DoH: doh, Transfers: transfers, OnSwitchChange: s.onSwitchChange,
 		BeforeListAccess: func(ctx context.Context) {
 			if s.mcp != nil {
 				s.mcp.FlushAccess(ctx)

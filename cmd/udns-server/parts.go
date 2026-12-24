@@ -202,6 +202,25 @@ func (s *server) startDNS(ctx context.Context) error {
 	}
 	s.tsigKeys.Store(tsigKeys)
 	s.listeners = append(s.listeners, listener{"TSIG key cache", tsigKeys.Stop})
+	var tm *dnsserver.TransferManager
+	if rawStore := unwrapStore(s.db); rawStore != nil {
+		tm = dnsserver.NewTransferManager(dnsserver.TransferOptions{
+			Store:         rawStore,
+			Keys:          tsigKeys,
+			Logger:        s.logger,
+			MaxConcurrent: s.cfg.Transfer.MaxConcurrent,
+			Timeout:       s.cfg.Transfer.Timeout,
+			MaxZoneSize:   s.cfg.Transfer.MaxZoneSize,
+			Now:           s.sys.now,
+		})
+		tm.Start(context.WithoutCancel(ctx))
+		s.transfers = tm
+		s.registry.Register(metrics.TransferCollector(tm.Stats))
+		s.listeners = append(s.listeners, listener{"zone transfers", func(context.Context) error {
+			tm.Close()
+			return nil
+		}})
+	}
 	fw, err := dnsserver.CompileFirewall(s.cfg.DNS.Firewall)
 	if err != nil {
 		return err
@@ -211,6 +230,7 @@ func (s *server) startDNS(ctx context.Context) error {
 		Logger:           s.logger,
 		Keys:             tsigKeys,
 		Update:           dnsserver.NewUpdateHandler(s.db, s.auth, s.logger),
+		Transfers:        tm,
 		GeoIP:            s.geoip,
 		Now:              s.sys.now,
 		QueryLogEnabled:  qlEnabled,
@@ -228,7 +248,7 @@ func (s *server) startDNS(ctx context.Context) error {
 		s.registry.Register(metrics.DNSCollector(responder.DoHStats))
 		return nil
 	}
-	l, err := s.sys.listenDNS(ctx, dnsserver.Options{
+	dnsOpts := dnsserver.Options{
 		Address:          s.cfg.DNS.Listen,
 		DoTAddress:       s.cfg.DoT.Listen,
 		DoQAddress:       s.cfg.DoQ.Listen,
@@ -239,7 +259,12 @@ func (s *server) startDNS(ctx context.Context) error {
 		RateLimitNetwork: s.cfg.DNS.RateLimitNetwork,
 		RateLimitExempt:  s.cfg.DNS.RateLimitExempt,
 		ProxyProtocol:    s.cfg.DNS.ProxyProtocol,
-	})
+	}
+	if tm != nil {
+		dnsOpts.TCPStreamHandler = tm.HandleTCPTransfer
+		dnsOpts.DoQStreamHandler = tm.HandleDoQStream
+	}
+	l, err := s.sys.listenDNS(ctx, dnsOpts)
 	if err != nil {
 		return err
 	}

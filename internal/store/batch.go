@@ -279,12 +279,14 @@ func (s *Store) prepare(b Batch, edit bool) ([]preparedChange, error) {
 			errs.add(p, "", ErrOwnerDeleted)
 		}
 		if p.Key.Kind == KindZone && p.Key.View == "" && p.Op.creates() {
-			top := p.Key
-			top.Kind, top.Name = KindRRset, top.Zone
-			soa, ns := top, top
-			soa.Type, ns.Type = dns.TypeSOA, dns.TypeNS
-			if ops[soa] != OpPut || ops[ns] != OpPut {
-				errs.add(p, "", ErrZoneNeeds)
+			if !NormalizeZoneKind(ParseZoneData(p.Value.Data).Kind).IsSecondary() {
+				top := p.Key
+				top.Kind, top.Name = KindRRset, top.Zone
+				soa, ns := top, top
+				soa.Type, ns.Type = dns.TypeSOA, dns.TypeNS
+				if ops[soa] != OpPut || ops[ns] != OpPut {
+					errs.add(p, "", ErrZoneNeeds)
+				}
 			}
 		}
 	}

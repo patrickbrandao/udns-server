@@ -4,6 +4,9 @@ import type {
   Account,
   AuditEntry,
   Batch,
+  CatalogGroupProfile,
+  CatalogMember,
+  CatalogMembers,
   CreatedToken,
   CreatedTsigKey,
   CreatedZones,
@@ -17,9 +20,13 @@ import type {
   Finding,
   GeoipStatus,
   HistoryChange,
+  NotifyACLRule,
+  NotifyResult,
+  NotifyTarget,
   Origin,
   Page,
   Permission,
+  PrimaryEndpoint,
   QueryEntry,
   Role,
   RRset,
@@ -30,14 +37,19 @@ import type {
   Switch,
   SyncState,
   Token,
+  TransferACLRule,
+  TransferStatus,
   TsigAlgorithm,
   TsigKey,
+  UpdateForwardingPolicy,
   User,
   View,
   ViewList,
   Warning,
   Zone,
+  ZoneKind,
   ZoneRole,
+  ZoneTransferConfig,
 } from "./types";
 
 /*
@@ -201,8 +213,131 @@ export const isStatus = objectOf<Status>({
   warnings: listOf(isWarning),
 });
 
+const isZoneKind = oneOf<ZoneKind>({
+  primary: true,
+  secondary: true,
+  catalog: true,
+  secondary_catalog: true,
+});
+const isXfrTransport = oneOf<"tcp" | "xot" | "xoq">({ tcp: true, xot: true, xoq: true });
+const isNotifyTransport = oneOf<"udp" | "tcp" | "dot" | "doq">({
+  udp: true,
+  tcp: true,
+  dot: true,
+  doq: true,
+});
+const isPrimaryTransport = oneOf<"tcp" | "dot" | "doq">({ tcp: true, dot: true, doq: true });
+const isZoneMDMode = oneOf<"disabled" | "warn" | "enforce">({
+  disabled: true,
+  warn: true,
+  enforce: true,
+});
+
+const isTransferACLRule = objectOf<TransferACLRule>({
+  cidrs: optional(listOf(isText)),
+  tsig_key_names: optional(listOf(isFree)),
+  transports: optional(listOf(isXfrTransport)),
+  view: optional(isFree),
+});
+
+const isNotifyTarget = objectOf<NotifyTarget>({
+  address: isFree,
+  port: optional(isNumber),
+  transport: optional(isNotifyTransport),
+  tsig_key_name: optional(isFree),
+});
+
+const isPrimaryEndpoint = objectOf<PrimaryEndpoint>({
+  address: isFree,
+  port: optional(isNumber),
+  transport: optional(isPrimaryTransport),
+  tsig_key_name: optional(isFree),
+  sni: optional(isFree),
+  cert_sha256: optional(isFree),
+});
+
+const isNotifyACLRule = objectOf<NotifyACLRule>({
+  cidrs: optional(listOf(isText)),
+  tsig_key_names: optional(listOf(isFree)),
+});
+
+const isUpdateForwardingPolicy = objectOf<UpdateForwardingPolicy>({
+  enabled: optional(isFlag),
+  allow_cidrs: optional(listOf(isText)),
+  require_tsig: optional(isFlag),
+  target_primary: optional(isFree),
+  transport: optional(isPrimaryTransport),
+  timeout_seconds: optional(isNumber),
+});
+
+const isCatalogGroupProfile = objectOf<CatalogGroupProfile>({
+  group: isFree,
+  primaries: optional(listOf(isPrimaryEndpoint)),
+  allow_notify: optional(listOf(isNotifyACLRule)),
+  allow_transfer: optional(listOf(isTransferACLRule)),
+  zonemd_validation: optional(isZoneMDMode),
+  update_forwarding: optional(isUpdateForwardingPolicy),
+  minimum_refresh: optional(isNumber),
+});
+
+export const isZoneTransferConfig = objectOf<ZoneTransferConfig>({
+  allow_transfer: optional(listOf(isTransferACLRule)),
+  also_notify: optional(listOf(isNotifyTarget)),
+  notify_zone_ns: optional(isFlag),
+  primaries: optional(listOf(isPrimaryEndpoint)),
+  allow_notify: optional(listOf(isNotifyACLRule)),
+  zonemd_validation: optional(isZoneMDMode),
+  update_forwarding: optional(isUpdateForwardingPolicy),
+  minimum_refresh: optional(isNumber),
+  group_profiles: optional(listOf(isCatalogGroupProfile)),
+  owner_catalog: optional(isFree),
+  catalog_uid: optional(isFree),
+});
+
+export const isTransferStatus = objectOf<TransferStatus>({
+  zone: isFree,
+  kind: isZoneKind,
+  serial: isNumber,
+  state: oneOf<"pending" | "active" | "expired" | "error">({
+    pending: true,
+    active: true,
+    expired: true,
+    error: true,
+  }),
+  last_refresh: orNull(isInstant),
+  last_attempt: orNull(isInstant),
+  next_refresh: orNull(isInstant),
+  expire_at: orNull(isInstant),
+  last_error: isFree,
+  zonemd_status: isFree,
+  notify_failed: isNumber,
+  ixfr_diffs: isNumber,
+  ixfr_oldest_serial: isNumber,
+  ixfr_newest_serial: isNumber,
+  transfer: optional(orNull(isZoneTransferConfig)),
+});
+
+export const isNotifyResult = objectOf<NotifyResult>({
+  zone: isFree,
+  sent: isNumber,
+  notify_failed: isNumber,
+  error: optional(isFree),
+});
+
+const isCatalogMember = objectOf<CatalogMember>({
+  unique_id: isFree,
+  zone: isFree,
+  group: optional(isFree),
+});
+
+export const isCatalogMembers = objectOf<CatalogMembers>({
+  items: listOf(isCatalogMember),
+  coo: isFree,
+});
+
 export const isZone = objectOf<Zone>({
   name: isFree,
+  kind: isZoneKind,
   role: isRole,
   rrset_count: isNumber,
   inactive_rrset_count: isNumber,
@@ -214,6 +349,7 @@ export const isZone = objectOf<Zone>({
   stale_challenges: listOf(isFree),
   content_version: isText,
   version: isText,
+  transfer: optional(orNull(isZoneTransferConfig)),
 });
 export const isZones = pageOf(isZone);
 export const isCreatedZones = objectOf<CreatedZones>({ items: listOf(isZone) });

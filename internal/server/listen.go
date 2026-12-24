@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/netip"
@@ -67,6 +68,8 @@ type Options struct {
 	DoQAddress string
 	// DoQStreamHandler optionally intercepts DoQ streams (used for XoQ zone transfers in F15).
 	DoQStreamHandler DoQStreamHandler
+	// TCPStreamHandler optionally intercepts TCP/DoT streams for AXFR/IXFR/XoT zone transfers (F15).
+	TCPStreamHandler func(ctx context.Context, w io.Writer, msg []byte, src netip.Addr, tr Transport) bool
 	// TLSConfig configures TLS for DoTAddress and DoQAddress. When either is non-empty, TLSConfig
 	// must supply a certificate via GetCertificate, Certificates, or GetConfigForClient. The listener
 	// clones TLSConfig and enforces MinVersion >= TLS 1.2 + ALPN "dot" for DoT and TLS 1.3 + ALPN
@@ -210,6 +213,7 @@ type Listener struct {
 	doqLimiter       *limiter
 	doqTable         *doqConnTable
 	doqStreamHandler DoQStreamHandler
+	tcpStreamHandler func(ctx context.Context, w io.Writer, msg []byte, src netip.Addr, tr Transport) bool
 	doqCancel        context.CancelFunc
 	doqWG            sync.WaitGroup
 	proxyTrusted     atomic.Pointer[[]netip.Prefix]
@@ -313,6 +317,7 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 		doqLimiter:       doqLim,
 		doqTable:         doqTab,
 		doqStreamHandler: o.DoQStreamHandler,
+		tcpStreamHandler: o.TCPStreamHandler,
 		doqCancel:        doqCancel,
 		updateGate:       newUpdateQueueGate(t.updateQueuePerSource),
 		conns:            newConnTable(t),

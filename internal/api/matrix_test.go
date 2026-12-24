@@ -19,6 +19,28 @@ import (
 // contract are now active.
 var pending = map[string]string{}
 
+func ensureCatalogZone(x *tester, who actor) {
+	cat := mustName("cat.example")
+	if _, ok := x.store.ZoneInfo(store.ZoneKey(cat)); !ok {
+		catSets := must[[]dns.RRset](x.t)(store.BuildCatalogRRsets(cat, nil, "", "", ""))
+		items := []store.EditItem{{Key: store.ZoneKey(cat), Value: store.Value{Data: store.EncodeZoneData(store.ZoneData{Kind: store.ZoneKindCatalog})}}}
+		for _, cs := range catSets {
+			cp := cs
+			items = append(items, store.EditItem{Key: store.RRsetKey(cat, cs.Name, cs.Type), Value: store.Value{RRset: &cp}})
+		}
+		must[store.Result](x.t)(x.store.Store.Commit(x.t.Context(), store.Edit{Author: "test", Source: store.SourceCLI, Items: items}))
+	}
+	if who.name != "" && (who.Role == contract.Viewer || who.Role == contract.Editor) {
+		acct := strings.TrimPrefix(strings.TrimPrefix(who.name, "ACME token of "), "token of ")
+		pk := store.Key{Kind: store.KindPermission, Zone: cat, Account: acct}
+		if _, err := x.store.Store.Item(x.t.Context(), pk); err != nil {
+			if _, aerr := x.store.Store.Item(x.t.Context(), store.Key{Kind: store.KindAccount, Account: acct}); aerr == nil {
+				x.permit(acct, "cat.example", auth.Role(who.Role))
+			}
+		}
+	}
+}
+
 // samples has, for each operation, a request that works for whoever may do it. It is made again for each actor, with
 // what it needs: n is different in each one.
 var samples = map[string]func(x *tester, who actor, n int) call{
@@ -159,6 +181,69 @@ var samples = map[string]func(x *tester, who actor, n int) call{
 			path:    "/zones/example.com/ecs",
 			ifMatch: x.zone("example.com").Version.String(),
 			body:    map[string]any{"enabled": n%2 == 0},
+		}
+	},
+	"setZoneTransfer": func(x *tester, _ actor, _ int) call {
+		return call{
+			path:    "/zones/example.com/transfer",
+			ifMatch: x.zone("example.com").Version.String(),
+			body: map[string]any{
+				"transfer": map[string]any{
+					"allow_transfer": []any{map[string]any{"cidrs": []string{"192.0.2.0/24"}, "transports": []string{"tcp"}}},
+				},
+			},
+		}
+	},
+	"getZoneTransferStatus": func(*tester, actor, int) call { return call{path: "/zones/example.com/transfer-status"} },
+	"resyncZone": func(x *tester, who actor, _ int) call {
+		sec := mustName("sec.example")
+		if _, ok := x.store.ZoneInfo(store.ZoneKey(sec)); !ok {
+			zd := store.ZoneData{Kind: store.ZoneKindSecondary, Transfer: &store.ZoneTransferConfig{
+				Primaries: []store.PrimaryEndpoint{{Address: "192.0.2.10", Port: 53, Transport: "tcp"}},
+			}}
+			must[store.Result](x.t)(x.store.Store.Commit(x.t.Context(), store.Edit{
+				Author: "test", Source: store.SourceCLI,
+				Items: []store.EditItem{{Key: store.ZoneKey(sec), Value: store.Value{Data: store.EncodeZoneData(zd)}}},
+			}))
+		}
+		if who.name != "" && (who.Role == contract.Viewer || who.Role == contract.Editor) {
+			acct := strings.TrimPrefix(strings.TrimPrefix(who.name, "ACME token of "), "token of ")
+			pk := store.Key{Kind: store.KindPermission, Zone: sec, Account: acct}
+			if _, err := x.store.Store.Item(x.t.Context(), pk); err != nil {
+				if _, aerr := x.store.Store.Item(x.t.Context(), store.Key{Kind: store.KindAccount, Account: acct}); aerr == nil {
+					x.permit(acct, "sec.example", auth.Role(who.Role))
+				}
+			}
+		}
+		return call{path: "/zones/sec.example/resync"}
+	},
+	"notifyZone": func(*tester, actor, int) call { return call{path: "/zones/example.com/notify"} },
+	"listCatalogMembers": func(x *tester, who actor, _ int) call {
+		ensureCatalogZone(x, who)
+		return call{path: "/zones/cat.example/catalog-members"}
+	},
+	"addCatalogMember": func(x *tester, who actor, n int) call {
+		ensureCatalogZone(x, who)
+		return call{
+			path:    "/zones/cat.example/catalog-members",
+			ifMatch: x.zone("cat.example").Version.String(),
+			body:    map[string]any{"zone": fmt.Sprintf("m%d.example", n), "group": "eu"},
+		}
+	},
+	"deleteCatalogMember": func(x *tester, who actor, n int) call {
+		ensureCatalogZone(x, who)
+		m := fmt.Sprintf("delm%d.example", n)
+		ci := x.zone("cat.example")
+		must[store.Result](x.t)(x.store.Store.SetCatalogMembers(x.t.Context(), store.CatalogMembersChange{
+			Zone:    store.ZoneKey(mustName("cat.example")),
+			Base:    ci.Version,
+			Members: append(slices.Clone(ci.CatalogMembers), store.CatalogMember{Zone: m}),
+			Author:  "test",
+			Source:  store.SourceCLI,
+		}))
+		return call{
+			path:    "/zones/cat.example/catalog-members/" + m,
+			ifMatch: x.zone("cat.example").Version.String(),
 		}
 	},
 	"listTsigKeys": func(*tester, actor, int) call { return call{path: "/zones/example.com/tsig-keys"} },

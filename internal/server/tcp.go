@@ -245,6 +245,20 @@ func (c *conn) serve() {
 			break
 		}
 		c.l.conns.used(c)
+		if c.l.tcpStreamHandler != nil && isXFRMessage(j.msg) {
+			// Drain any in-flight pipelined replies so XFR stream writes never interleave on c.stream.
+			for range cap(c.slots) {
+				c.slots <- struct{}{}
+			}
+			_ = c.stream.SetWriteDeadline(c.l.tuning.now().Add(defaultTransferTimeout))
+			c.l.tcpStreamHandler(context.Background(), c.stream, j.msg, c.source, c.transport())
+			_ = c.stream.SetWriteDeadline(time.Time{})
+			for range cap(c.slots) {
+				<-c.slots
+			}
+			c.l.conns.give(c, j.buf)
+			continue
+		}
 		c.slots <- struct{}{}
 		j.start = c.l.tuning.now() // not before: the line above may wait for the client to take answers
 		if isUpdateMessage(j.msg) {

@@ -445,6 +445,154 @@ func (t *TSIG) Sign(msg []byte, now time.Time) ([]byte, error) {
 	return AppendRecord(msg, Record{Name: r.name, Type: TypeTSIG, Class: ClassANY, Data: r.data()})
 }
 
+// KeyName returns the lowercase TSIG key name if the message was authenticated with TSIG.
+func (t TSIG) KeyName() Name {
+	if t.key == nil {
+		return Name{}
+	}
+	return t.key.name
+}
+
+// SignChain appends a TSIG record to a message in a multi-message transfer stream (AXFR/IXFR)
+// and updates the chaining digest for the next message per RFC 8945 §5.3.1.
+func (t *TSIG) SignChain(msg []byte, now time.Time) ([]byte, error) {
+	if !t.present {
+		return msg, nil
+	}
+	if len(msg) < headerLen {
+		return msg, ErrHeader
+	}
+	r := tsigRecord{
+		name: t.name, algorithm: t.algorithm, id: t.id, err: uint16(t.err),
+		time: tsigTime(now), fudge: tsigFudge,
+	}
+	if t.key != nil {
+		var mac [sha512.Size]byte
+		computed := t.key.sum(mac[:0], t.digest[:t.macLen], msg, binary.BigEndian.Uint16(msg[10:]), &r)[:t.macLen]
+		r.mac = computed
+		// Update running digest for subsequent message in the chain (RFC 8945 §5.3.1).
+		copy(t.digest[:], computed)
+	}
+	return AppendRecord(msg, Record{Name: r.name, Type: TypeTSIG, Class: ClassANY, Data: r.data()})
+}
+
+// ReserveLen returns the exact wire length of a TSIG record signed by key k (for Builder.Reserve).
+func (k *TSIGKey) ReserveLen() int {
+	if k == nil {
+		return 0
+	}
+	alg := tsigAlgorithmName(k.algorithm)
+	return k.name.Len() + recordFixedLen + alg.Len() + tsigFixedLen + k.algorithm.Size()
+}
+
+// SignRequest signs an outgoing DNS request (AXFR, IXFR, SOA, NOTIFY, UPDATE) with key k
+// and returns the signed wire message and the computed MAC for response verification.
+func (k *TSIGKey) SignRequest(msg []byte, now time.Time) (signed []byte, macOut []byte, err error) {
+	if k == nil {
+		return msg, nil, nil
+	}
+	if len(msg) < headerLen {
+		return nil, nil, ErrHeader
+	}
+	id := binary.BigEndian.Uint16(msg[0:2])
+	r := tsigRecord{
+		name:      k.name,
+		algorithm: tsigAlgorithmName(k.algorithm),
+		id:        id,
+		time:      tsigTime(now),
+		fudge:     tsigFudge,
+	}
+	var mac [sha512.Size]byte
+	computed := k.sum(mac[:0], nil, msg, binary.BigEndian.Uint16(msg[10:]), &r)
+	r.mac = computed
+	macCopy := append([]byte(nil), computed...)
+	out, err := AppendRecord(msg, Record{Name: r.name, Type: TypeTSIG, Class: ClassANY, Data: r.data()})
+	if err != nil {
+		return nil, nil, err
+	}
+	return out, macCopy, nil
+}
+
+// VerifyResponse verifies a TSIG-signed DNS response (or chained AXFR/IXFR message) using
+// prevMAC (the request MAC for the first message, or the previous signed response MAC for
+// subsequent messages in a multi-message stream, RFC 8945 §5.3.1). Returns the new MAC.
+func (k *TSIGKey) VerifyResponse(msg, prevMAC []byte, now time.Time) ([]byte, error) {
+	if k == nil {
+		return nil, ErrNoTSIG
+	}
+	var m Message
+	if err := m.Unpack(msg); err != nil {
+		return nil, err
+	}
+	if m.tsig == 0 {
+		return nil, ErrNoTSIG
+	}
+	r, ok := m.readTSIGResponse()
+	if !ok {
+		return nil, errTSIGFormat
+	}
+	a := tsigAlgorithmOf(r.algorithm)
+	if a != k.algorithm || !r.name.Equal(k.name) {
+		return nil, TSIGBadKey
+	}
+	if len(r.mac) > a.Size() || len(r.mac) < max(minTSIGMAC, a.Size()/2) {
+		return nil, TSIGBadSig
+	}
+	signed := m.raw[:m.tsig]
+	additional := binary.BigEndian.Uint16(signed[10:]) - 1
+	var want [sha512.Size]byte
+	got := k.sum(want[:0], prevMAC, signed, additional, &r)
+	if !hmac.Equal(r.mac, got[:len(r.mac)]) {
+		return nil, TSIGBadSig
+	}
+	server := tsigTime(now)
+	if max(server, r.time)-min(server, r.time) > uint64(min(r.fudge, tsigFudge)) {
+		return nil, TSIGBadTime
+	}
+	return append([]byte(nil), got[:len(r.mac)]...), nil
+}
+
+// readTSIGResponse parses a TSIG RR in a response (allowing non-zero r.err).
+func (m *Message) readTSIGResponse() (r tsigRecord, ok bool) {
+	var buf nameBuffer
+	n, off, err := readName(m.raw, m.tsig, len(m.raw), &buf, nil)
+	if err != nil {
+		return r, false
+	}
+	r.name = Name{wire: string(buf[:n])}
+	f, err := readFixed(m.raw, off)
+	if err != nil || f.class != ClassANY || f.ttl != 0 {
+		return r, false
+	}
+	data := m.raw[f.off:f.end]
+	if n, ok = plainName(data); !ok || len(data)-(n+1) < tsigFixedLen {
+		return r, false
+	}
+	r.algorithm = Name{wire: string(data[:n])}
+	data = data[n+1:]
+	r.time = uint64(binary.BigEndian.Uint16(data))<<32 | uint64(binary.BigEndian.Uint32(data[2:]))
+	r.fudge = binary.BigEndian.Uint16(data[6:])
+	size := int(binary.BigEndian.Uint16(data[8:]))
+	if size > len(data)-tsigFixedLen {
+		return r, false
+	}
+	r.mac = data[10 : 10+size]
+	data = data[10+size:]
+	r.id = binary.BigEndian.Uint16(data)
+	r.err = binary.BigEndian.Uint16(data[2:])
+	r.other = data[6:]
+	return r, int(binary.BigEndian.Uint16(data[4:])) == len(r.other)
+}
+
+func tsigAlgorithmName(a TSIGAlgorithm) Name {
+	for i := range tsigAlgorithms {
+		if TSIGAlgorithm(i&0xff) == a {
+			return tsigAlgorithms[i].name
+		}
+	}
+	return Name{}
+}
+
 // data returns the data of the record.
 func (r *tsigRecord) data() []byte {
 	b := make([]byte, 0, r.algorithm.Len()+tsigFixedLen+len(r.mac)+len(r.other))

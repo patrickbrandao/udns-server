@@ -44,6 +44,8 @@ const (
 	localDebug             = "/debug"
 	localBackupCreate      = "/backup/create"
 	localBackupRestoreZone = "/backup/restore-zone"
+	localZoneResync        = "/zone/resync"
+	localZoneNotify        = "/zone/notify"
 	localTime              = 30 * time.Second
 	backupLocalTime        = 5 * time.Minute
 	maxLocal               = 16 << 10
@@ -209,6 +211,24 @@ func (s *server) startLocal(context.Context) error {
 		}
 		res := s.handleRestoreZoneLocal(r.Context(), req)
 		writeLocalJSON(w, s.logger, "backup restore", res)
+	})
+	mux.HandleFunc("POST "+localZoneResync, func(w http.ResponseWriter, r *http.Request) {
+		var req zoneActionRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxLocal)).Decode(&req); err != nil {
+			http.Error(w, "invalid zone resync request", http.StatusBadRequest)
+			return
+		}
+		res := s.handleZoneResyncLocal(r.Context(), req.Zone)
+		writeLocalJSON(w, s.logger, "zone resync", res)
+	})
+	mux.HandleFunc("POST "+localZoneNotify, func(w http.ResponseWriter, r *http.Request) {
+		var req zoneActionRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxLocal)).Decode(&req); err != nil {
+			http.Error(w, "invalid zone notify request", http.StatusBadRequest)
+			return
+		}
+		res := s.handleZoneNotifyLocal(r.Context(), req.Zone)
+		writeLocalJSON(w, s.logger, "zone notify", res)
 	})
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: localTime, ReadTimeout: localTime, WriteTimeout: localTime, MaxHeaderBytes: maxLocal,
 		ErrorLog: stdlog.New(newHTTPErrorLog(s.logger, "local socket"), "", 0)}

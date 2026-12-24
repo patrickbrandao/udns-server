@@ -263,6 +263,41 @@ func (s *failingStore) SetZoneECS(ctx context.Context, c store.ZoneECSChange) (s
 	return result, err
 }
 
+func (s *failingStore) SetZoneTransferConfig(ctx context.Context, c store.ZoneTransferChange) (store.Result, error) {
+	s.commits.Add(1)
+	s.wait()
+	if _, err := s.fails(); err != nil {
+		return store.Result{}, err
+	}
+	result, err := s.Store.SetZoneTransferConfig(ctx, c)
+	if f := s.afterCommit; f != nil {
+		s.afterCommit = nil
+		f()
+	}
+	return result, err
+}
+
+func (s *failingStore) SetCatalogMembers(ctx context.Context, c store.CatalogMembersChange) (store.Result, error) {
+	s.commits.Add(1)
+	s.wait()
+	if _, err := s.fails(); err != nil {
+		return store.Result{}, err
+	}
+	result, err := s.Store.SetCatalogMembers(ctx, c)
+	if f := s.afterCommit; f != nil {
+		s.afterCommit = nil
+		f()
+	}
+	return result, err
+}
+
+type fakeTransferController struct{}
+
+func (fakeTransferController) TriggerResync(dns.Name)                            {}
+func (fakeTransferController) ResyncNow(context.Context, dns.Name) error         { return nil }
+func (fakeTransferController) NotifyZone(context.Context, dns.Name) (int, error) { return 0, nil }
+func (fakeTransferController) NotifyFailed(dns.Name) int                         { return 0 }
+
 func (s *failingStore) ListAudit(ctx context.Context, filter store.AuditFilter) (store.AuditPage, error) {
 	if err, _ := s.fails(); err != nil {
 		return store.AuditPage{}, err
@@ -369,7 +404,8 @@ func newTester(t testing.TB) *tester {
 	x := &tester{t: t, store: s, log: out, clock: time.Now()}
 	x.sign(logger, 0)
 	x.API = New(Options{Store: s, Signer: x.signer, Auth: manager, Logger: logger, QueryLog: queryLogDirReader(t.TempDir()),
-		Server: "ns1", Started: time.Now(), SessionMax: 24 * time.Hour,
+		Transfers: fakeTransferController{},
+		Server:    "ns1", Started: time.Now(), SessionMax: 24 * time.Hour,
 		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}, Waiting: x.waiting.Load})
 	x.now = func() time.Time { return x.clock }
 	x.onSwitchTurn = s.wait

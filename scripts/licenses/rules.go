@@ -184,6 +184,7 @@ func productRules() *rules {
 			"internal/store/migrations/0004_dnssec_waits_and_shown.sql",
 			"internal/store/migrations/0005_sync_state.sql",
 			"internal/store/migrations/0006_operation_logs_and_retention.sql",
+			"internal/store/migrations/0007_transfers_and_secondary.sql",
 			"web/dist-missing/index.html",
 			"web/public/favicon.svg",
 			"web/src/api/problem-codes.json",

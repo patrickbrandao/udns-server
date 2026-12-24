@@ -166,6 +166,7 @@ func (s *server) retentionOptions(_ context.Context) store.RetentionOptions {
 		Access:      s.cfg.Retention.Access,
 		SyncMin:     s.cfg.Retention.SyncMin,
 		Profiles:    s.cfg.Retention.Profiles,
+		IXFRMin:     s.cfg.Retention.IXFRMin,
 	}
 	if unwrapStore(s.db) == nil {
 		return opts
