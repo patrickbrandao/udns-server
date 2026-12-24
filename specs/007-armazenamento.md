@@ -93,8 +93,13 @@ um instante do histórico.
 
 ### Serial do SOA
 
-É a hora da versão mais nova da zona, em segundos Unix. Duas edições no mesmo segundo mantêm o mesmo serial, o que
-não traz problema porque não há transferência de zona. O serial nunca diminui.
+- **Zonas Primary e Catalog (F15, `D-0062`):** o serial é calculado como `max(unix_seconds, previous_serial + 1)` em aritmética mod 2³² (RFC 1982), nunca diminuindo e avançando estritamente em pelo menos `+1` a cada lote aplicado na zona — mesmo quando ocorrem múltiplas edições no mesmo segundo — para garantir consistência de **IXFR** e **DNS NOTIFY** ([019](019-transferencias-secundarias-e-catalogo.md)).
+- **Zonas Secondary (F15):** o serial é o recebido do Primary externo na última transferência válida.
+
+### Dados locais de zonas Secondary e histórico IXFR (F15, `D-0062`)
+
+- A configuração da zona `secondary` ou `secondary_catalog` é um item versionado sincronizado via P2P; os **RRsets transferidos** e o **estado operacional** (`serial`, `last_refresh`, `expire_at`, `last_error`, validação ZONEMD) residem em tabelas locais do SQLite (`local_secondary_*`), fora da replicação HLC, para que cada nó puxe independentemente do Primary externo ([019](019-transferencias-secundarias-e-catalogo.md)).
+- O histórico de diffs IXFR por serial SOA de zonas Primary/Catalog é mantido localmente a partir dos lotes aplicados, com retenção configurável em [004](004-dados-e-retencao.md). Quando um serial solicitado não estiver no histórico local, o servidor responde com fallback automático para AXFR.
 
 ### Zonas em memória
 
@@ -150,4 +155,4 @@ Todos os itens acima, mais registros de acesso e auditoria, que não são versio
 
 ## Decisões relacionadas
 
-D-0008, D-0009, D-0017, D-0019, D-0025, D-0035, D-0043
+D-0008, D-0009, D-0017, D-0019, D-0025, D-0035, D-0043, D-0062

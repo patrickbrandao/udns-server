@@ -19,6 +19,10 @@ a anterior termina.
 | F9 | Rede e operação: PROXY Protocol UDP/TCP, UDS, Firewall DNS e exportação NDJSON/CSV | F8 | 0.5.0 |
 | F10 | Produtividade e importação universal (BIND + nuvem), metadados, expiry, clone e helpers | F9 | 0.6.0 |
 | F11 | Automação e roteamento avançado: DNS UPDATE granular, DDNS HTTP, Weighted RR, Auto-PTR e Templates | F10 | 0.7.0 |
+| F12 | DNSSEC estendido: RSA, ECDSA P-384, Ed25519, Ed448 (`circl`), DS SHA-384 e timing formal RFC 6781/7583 (CSK + Algorithm Rollover) | F11 | 0.8.0 |
+| F13 | EDNS Client Subnet (RFC 7871) opt-in por zona/view para Views e GeoIP públicos | F12 | 0.9.0 |
+| F14 | Transportes QUIC nativos (`quic-go`): DoH sobre HTTP/3 (RFC 8484) e DoQ (RFC 9250) | F13 | 0.10.0 |
+| F15 | Transferência de zona Primary/Secondary (AXFR, IXFR, NOTIFY, EDNS EXPIRE, XoT, XoQ), Update Forwarding e Catalog Zones (RFC 9432) | F14 | 0.11.0 |
 
 Ao fim de cada fase: `make check-full`, conferência do critério de saída, tag e release. A partir da 0.1.0, cada
 versão passa pelo teste com domínio real (D-0051). Depois da F7 vem o ciclo de auditoria (D-0052).
@@ -133,3 +137,31 @@ versão passa pelo teste com domínio real (D-0051). Depois da F7 vem o ciclo de
 - **Specs:** 004, 006, 007, 008, 009, 011, 012, 013, 017, D-0057.
 - **Frentes:** `dns`/`dnssec`/`dados` (motor pré-compilado de Weighted RR, Auto-PTR, Zone Alias, Templates, políticas TSIG), `api`/`mcp`/`web` (gestão e DDNS HTTP).
 - **Critério de saída:** DNS UPDATE granular e DDNS HTTP validados; Weighted RR distribui pesos em `[0, totalWeight)` com DNSSEC válido; Auto-PTR e Zone Alias/Templates operam sem parsing JSON no hot path.
+
+## F12 — DNSSEC estendido e timing formal de rollover CSK
+
+- **Objetivo:** suportar algoritmos DNSSEC `8` (RSASHA256), `10` (RSASHA512), `13` (ECDSA P-256, padrão), `14` (ECDSA P-384), `15` (Ed25519) e `16` (Ed448 via `github.com/cloudflare/circl`), DS SHA-256 e SHA-384, e formalizar as janelas de rollover CSK e *Algorithm Rollover* conservador conforme RFC 6781 e RFC 7583 (mantendo `D-0014` e descartando RFC 5011).
+- **Specs:** 001, 006, 009, D-0059.
+- **Frentes:** `dnssec` (múltiplos algoritmos, Ed448 via `circl`, DS SHA-384, máquina de estados de *Algorithm Rollover* e janelas RFC 7583), `dados`/`api`/`web`/`mcp` (escolha de algoritmo na ativação e na troca).
+- **Critério de saída:** validadores independentes aprovam zonas assinadas com cada algoritmo (`8`, `10`, `13`, `14`, `15`, `16`); *Algorithm Rollover* entre algoritmos distintos completa sem falha de validação; algoritmos obsoletos (RFC 8624) seguem recusados.
+
+## F13 — EDNS Client Subnet (RFC 7871)
+
+- **Objetivo:** suportar EDNS Client Subnet (RFC 7871) como opt-in por zona e view para Views/GeoIP públicos, nunca aplicável a views marcadas como privadas, com truncamento máximo `/24` (IPv4) e `/56` (IPv6), cálculo de `SCOPE PREFIX-LENGTH` e registro condicional no query log.
+- **Specs:** 004, 005, 009, 014, 017, D-0060.
+- **Frentes:** `dns`/`server` (parsing/serialização ECS zero-alloc, seleção de view e cálculo de `SCOPE`), `dados`/`api`/`web` (flags opt-in de ECS e marcação de view privada), `logs` (campo `ecs` condicional).
+- **Critério de saída:** respostas com ECS selecionam a view correta com `SCOPE` adequado e DNSSEC válido; views privadas ignoram ECS forjado; prefixos acima de `/24` e `/56` são truncados; `SOURCE=0` ecoa `SCOPE=0`.
+
+## F14 — Transportes QUIC nativos: DoH sobre HTTP/3 e DoQ
+
+- **Objetivo:** adicionar suporte nativo a DoH sobre HTTP/3 (RFC 8484 + RFC 9114, `Alt-Svc`) e DNS sobre QUIC — DoQ (RFC 9250, UDP/853, ALPN `doq`) usando `github.com/quic-go/quic-go` mantendo o protocolo DNS 100% próprio (`D-0024`).
+- **Specs:** 000, 001, 003, 005, 014, 016, 018, D-0061.
+- **Frentes:** `server`/`api` (escuta QUIC/DoQ e HTTP/3 compartilhando o certificado TLS com hot-reload), `config`/`cli`/`metrics` (chaves `doq.listen`, `doh.http3`, transportes `doq` e `doh-h3` em logs e métricas).
+- **Critério de saída:** clientes independentes consultam via DoQ (`doq`) e DoH sobre HTTP/3 (`h3`); troca de certificado sem derrubar sessões; `CGO_ENABLED=0` e `make check` passam em Linux e macOS.
+
+## F15 — Transferências de zona (Primary/Secondary), Update Forwarding e Catalog Zones
+
+- **Objetivo:** implementar `019` (após aprovação da spec): AXFR (RFC 5936), IXFR (RFC 1995) com serial SOA estritamente monotônico, DNS NOTIFY (RFC 1996), XoT (RFC 9103), XoQ (RFC 9250), zonas Secondary com dados locais por nó, EDNS EXPIRE (RFC 7314), validação ZONEMD em Secondary, Update Forwarding (RFC 2136) e Catalog Zones Producer/Consumer (RFC 9432 v2).
+- **Specs:** 000, 004, 005, 007, 009, 013, 014, 016, 018, 019, D-0062.
+- **Frentes:** `dns`/`server` (AXFR/IXFR/XoT/XoQ servidor e cliente, NOTIFY, EDNS EXPIRE, Update Forwarding), `dados` (serial estritamente monotônico, histórico IXFR, tabelas locais de Secondary, reconciliador de Catalog Zone), `api`/`web`/`cli`/`mcp` (gestão de zonas Secondary, transferências, resync e catálogos).
+- **Critério de saída:** interoperabilidade aprovada com dois servidores externos em AXFR/IXFR/XoT/XoQ/NOTIFY/EDNS EXPIRE/Catalog/Update Forwarding; zonas sem `allow_transfer` recusam transferências; 3 nós no grupo P2P puxam zonas Secondary independentemente sem conflito.

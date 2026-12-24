@@ -26,4 +26,4 @@ Estas alternativas não devem ser propostas de novo, a menos que o usuário peç
 ## Consequências
 
 - `000-visao-geral.md`, `009-api-http.md`, `011-interface-web.md`, `012-mcp.md` e `016-configuracao-e-cli.md` incorporam importação/exportação universal na fase F10.
-- `D-0003` permanece preservada quanto ao núcleo autoritativo puro.
+- `D-0003` permanece preservada quanto ao núcleo autoritativo puro (sem recursor e sem failover por health-check). *(Nota 2026-12-24: ECS e cliente/servidor de transferência AXFR/IXFR foram explicitamente reabertos pelo usuário em `D-0060` e `D-0062`.)*

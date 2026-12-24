@@ -24,7 +24,7 @@ Perguntas em aberto ficam nas specs até haver uma decisão.
 | [D-0012](0012-canal-de-sincronizacao.md) | TLS 1.3 com prova do segredo | provisória (revisar se a análise de segurança da fase F3 apontar falha) | nenhuma alternativa avaliada |
 | [D-0013](0013-assinatura-dnssec.md) | Cada servidor assina com a mesma chave | aceita | chave própria por servidor; quem edita assina |
 | [D-0014](0014-chave-dnssec-unica.md) | Uma chave por zona, troca manual | aceita | KSK e ZSK com troca automática; KSK e ZSK com troca manual |
-| [D-0015](0015-algoritmo-dnssec.md) | ECDSA P-256 com SHA-256 | provisória (revisar se algum registrador usado não aceitar) | nenhuma alternativa avaliada |
+| [D-0015](0015-algoritmo-dnssec.md) | ECDSA P-256 com SHA-256 | substituída por D-0059 | nenhuma alternativa avaliada |
 | [D-0016](0016-prova-de-inexistencia.md) | NSEC3 por padrão, NSEC opcional | aceita | só NSEC; negação gerada na hora |
 | [D-0017](0017-registros-incompativeis.md) | Vence o mais novo, com aviso | aceita | CNAME sempre perde; manter a última versão válida |
 | [D-0018](0018-interfaces.md) | Web, API, CLI e MCP | aceita | só web e API; CLI sem MCP; MCP depois do MVP |
@@ -68,3 +68,7 @@ Perguntas em aberto ficam nas specs até haver uma decisão.
 | [D-0056](0056-rede-firewall-e-exportacao-logs.md) | PROXY Protocol, Unix Domain Sockets, Firewall DNS e exportação de query logs | aceita | PROXY Protocol no DoT; firewall sincronizado no banco/API |
 | [D-0057](0057-produtividade-automacao-e-roteamento.md) | Produtividade de zonas, DNS UPDATE granular, Weighted RR, Auto-PTR e Templates | aceita | DNSSEC on-the-fly para Auto-PTR |
 | [D-0058](0058-publicacao-completa.md) | Publicação completa obrigatória a cada versão | aceita | implantar artefato local sem publicar; omitir `latest` no GitHub ou Docker Hub |
+| [D-0059](0059-algoritmos-dnssec-e-rollover-csk.md) | Algoritmos DNSSEC estendidos e formalização de rollover CSK | aceita | manter só P-256; excluir Ed448/RSASHA512; KSK+ZSK automático; RFC 5011; algoritmos RFC 8624 |
+| [D-0060](0060-edns-client-subnet.md) | EDNS Client Subnet (RFC 7871) opt-in para Views e GeoIP | aceita | manter ECS fora de escopo; ECS padrão em views privadas; aceitar `/32` e `/128` sem truncamento |
+| [D-0061](0061-quic-doq-e-doh-http3.md) | Transportes QUIC nativos: DoH sobre HTTP/3 e DoQ | aceita | manter QUIC fora de escopo; só proxy reverso para H3; apenas um dos dois |
+| [D-0062](0062-transferencia-de-zona-primaria-secundaria-e-catalogo.md) | Transferência de zona (Primary e Secondary), Update Forwarding e Catalog Zones | aceita | manter transferências fora de escopo; RRsets de Secondary via P2P; recusar UPDATE em Secondary; extensões `*.ext.*` |

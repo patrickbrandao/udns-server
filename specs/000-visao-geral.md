@@ -36,7 +36,10 @@ Funcionais:
 - RF-08: registrar o histórico das zonas e restaurar valores antigos.
 - RF-09: gerar e restaurar backups cifrados, locais e em S3.
 - RF-10 (depois do MVP): responder conforme o IP ou o país de origem (views).
-- RF-11 (depois do MVP): atender DNS sobre TLS e DNS sobre HTTPS.
+- RF-11 (depois do MVP): atender DNS sobre TLS, DNS sobre HTTPS (HTTP/1.1, HTTP/2 e HTTP/3) e DNS sobre QUIC (F7 e F14).
+- RF-12 (pós-F11): suportar algoritmos DNSSEC estendidos (RSA, ECDSA P-256/P-384, Ed25519, Ed448) e temporização formal de rollover CSK (F12, D-0059).
+- RF-13 (pós-F11): suportar EDNS Client Subnet (RFC 7871) opt-in para views públicas e GeoIP (F13, D-0060).
+- RF-14 (pós-F11): interoperar com servidores externos como Primary e Secondary (AXFR, IXFR, NOTIFY, EDNS EXPIRE, XoT, XoQ, Update Forwarding e Catalog Zones RFC 9432) mantendo o grupo multi-master P2P para zonas primárias (F15, D-0062).
 
 Não funcionais:
 
@@ -78,12 +81,11 @@ Dono e retenção de cada dado em [004](004-dados-e-retencao.md).
 
 ## Fora de escopo
 
-- Recursão e cache.
-- Transferência de saída (AXFR, IXFR) e NOTIFY para servidores de outro software.
-- DNS sobre QUIC.
-- Importação de zonas existentes no MVP (introduzida na F10, conforme D-0055).
-- Sem versão prevista: autocadastro, cobrança e troca de resposta por monitoramento.
+- Recursão e cache (inclusive zonas `Stub`).
+- Chaves DNSSEC separadas (KSK+ZSK) com rollover automático e revogação KSK via RFC 5011 (`D-0014`, `D-0059`).
+- Importação de zonas existentes no MVP (introduzida na F10, conforme `D-0055`).
+- Sem versão prevista: autocadastro, cobrança e troca de resposta por monitoramento (failover por health-check).
 
 ## Decisões relacionadas
 
-D-0002, D-0003, D-0004, D-0005, D-0006, D-0007, D-0046, D-0054, D-0055, D-0056, D-0057
+D-0002, D-0003, D-0004, D-0005, D-0006, D-0007, D-0046, D-0054, D-0055, D-0056, D-0057, D-0059, D-0060, D-0061, D-0062

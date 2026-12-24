@@ -46,7 +46,7 @@ consultas e debug.
 ### Formato
 
 JSON, uma linha por registro (NDJSON), com `time` (UTC), `level`, `type`, `msg`, `server` e campos próprios. Registro de
-consulta: origem, porta, transporte, zona, nome, tipo, código de resposta, tamanho, duração e view.
+consulta: origem, porta, transporte, zona, nome, tipo, código de resposta, tamanho, duração, view e, opcionalmente na F13 (`D-0060`), `ecs` (prefixo cliente truncado no máximo em `/24` IPv4 ou `/56` IPv6, somente quando ECS estiver habilitado na zona).
 
 Na F9 (D-0056), a API, a CLI e a interface web oferecem exportação dos registros de consulta em NDJSON e CSV com
 filtros por zona, nome, tipo, código de resposta, transporte e intervalo de tempo.
@@ -76,9 +76,10 @@ Em `/metrics`, na porta 2055, só em 127.0.0.1 por padrão. Prefixo `udns_`. No 
 - edições por origem, conflitos e registros inativos;
 - assinaturas a vencer e validade do certificado (`udns_tls_cert_*`, compartilhado por HTTPS e DoT);
 - registros de log descartados, por fila e destino;
-- último backup com sucesso, por destino.
+- último backup com sucesso, por destino;
+- transferências AXFR/IXFR/XoT/XoQ (saída e entrada), envios de NOTIFY, tempo restante até expiração de zonas Secondary, contagem de membros de Catalog Zones e encaminhamentos de DNS UPDATE (F15, [019](019-transferencias-secundarias-e-catalogo.md)).
 
-Na F7 ([018](018-dot-e-doh.md)), os transportes `dot` e `doh` somam-se a `udp` e `tcp` nos logs de consulta e nas métricas DNS. Nomes de zona só entram em métricas se o operador ativar, para não criar séries demais.
+Na F7 ([018](018-dot-e-doh.md)), os transportes `dot` e `doh` somam-se a `udp` e `tcp` nos logs de consulta e nas métricas DNS; na F14 (`D-0061`), acrescentam-se `doq` e `doh-h3`, e na F15 (`D-0062`), `xot` e `xoq` para transferências. Nomes de zona só entram em métricas se o operador ativar, para não criar séries demais.
 
 ### Saúde
 
@@ -105,4 +106,4 @@ Prazos e limites em [004](004-dados-e-retencao.md).
 
 ## Decisões relacionadas
 
-D-0036, D-0038, D-0039
+D-0036, D-0038, D-0039, D-0060, D-0061, D-0062

@@ -105,7 +105,7 @@ Sem `sync.new_group` e sem `sync.peers`, um servidor sem dados não inicia e exp
 
 ## Interfaces e contratos
 
-Esta tabela é o contrato da configuração. Mudar nome ou sentido de uma chave é mudança de contrato público. As chaves adicionais da F6 (`geoip.file` / `UDNS_GEOIP_FILE`) e da F7 (`dot.listen` / `UDNS_DOT_LISTEN` e `doh.enabled` / `UDNS_DOH_ENABLED`) estão definidas em [017](017-views-e-geoip.md), [018](018-dot-e-doh.md) e `D-0053`. Na F9 (D-0056), acrescentam-se `dns.proxy_protocol` (lista de proxies confiáveis para PROXY Protocol v1/v2 em UDP/TCP), `http.unix_socket` (soquete Unix opcional para HTTP/API/DoH) e `dns.firewall` (regras locais de descarte silencioso por CIDR, QTYPE e QNAME, recarregáveis via `SIGHUP`). Na F10 (D-0055), a CLI ganha `zone import` e `zone export`.
+Esta tabela é o contrato da configuração. Mudar nome ou sentido de uma chave é mudança de contrato público. As chaves adicionais da F6 (`geoip.file` / `UDNS_GEOIP_FILE`) e da F7 (`dot.listen` / `UDNS_DOT_LISTEN` e `doh.enabled` / `UDNS_DOH_ENABLED`) estão definidas em [017](017-views-e-geoip.md), [018](018-dot-e-doh.md) e `D-0053`. Na F9 (D-0056), acrescentam-se `dns.proxy_protocol` (lista de proxies confiáveis para PROXY Protocol v1/v2 em UDP/TCP), `http.unix_socket` (soquete Unix opcional para HTTP/API/DoH) e `dns.firewall` (regras locais de descarte silencioso por CIDR, QTYPE e QNAME, recarregáveis via `SIGHUP`). Na F10 (D-0055), a CLI ganha `zone import` e `zone export`. Na F14 (`D-0061`, [018](018-dot-e-doh.md)), acrescentam-se `doq.listen` / `UDNS_DOQ_LISTEN` (padrão `:853`; `:2853` na imagem, UDP) e `doh.http3` / `UDNS_DOH_HTTP3` (booleano, padrão `true` quando HTTPS e DoH estiverem ativos). Na F15 (`D-0062`, [019](019-transferencias-secundarias-e-catalogo.md)), acrescentam-se `transfer.max_concurrent` (padrão `16`), `transfer.timeout` (padrão `30s`), `transfer.max_zone_size` (padrão `64MB`), `retention.ixfr_min` / `UDNS_RETENTION_IXFR_MIN` (padrão `24h`) e os comandos CLI `zone resync` e `zone notify`.
 
 ## Dados
 
@@ -124,4 +124,4 @@ A configuração é local e não é sincronizada.
 
 ## Decisões relacionadas
 
-D-0011, D-0018, D-0022, D-0028, D-0030
+D-0011, D-0018, D-0022, D-0028, D-0030, D-0061, D-0062

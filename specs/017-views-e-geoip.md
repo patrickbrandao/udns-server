@@ -40,17 +40,29 @@ Views são sincronizadas como os demais itens. A base GeoIP é local e não é d
 
 - [ ] Cada view responde e valida com DNSSEC, inclusive nas provas de inexistência.
 - [ ] Um banco criado no MVP passa a usar views sem perda de dados.
+- [ ] (F13) Consultas com opção ECS (RFC 7871) selecionam a view pública correta e devolvem `SCOPE PREFIX-LENGTH` adequado; views marcadas como privadas ignoram ECS; prefixos acima de `/24` (IPv4) ou `/56` (IPv6) são truncados; `SOURCE PREFIX-LENGTH = 0` ecoa `SCOPE = 0`.
 
 ## Fora de escopo
 
-- Client Subnet (RFC 7871), escolha por ASN, cidade ou latência.
+- Escolha por ASN, cidade (GeoDistance) ou latência.
 
 ## Decisões relacionadas
 
-D-0003, D-0013, D-0043, D-0044, D-0057
+D-0003, D-0013, D-0043, D-0044, D-0057, D-0060
 
 ### Extensão F11 — Weighted Round Robin
 
 Sobre o modelo de views e zonas pré-compiladas em memória, a F11 (D-0057) permite configurar pesos (`weight > 0`) em
 conjuntos `A`, `AAAA` e `CNAME`. O sorteio ocorre diretamente no intervalo `[0, totalWeight)` com gerador criptográfico,
 sem parsing no caminho quente e com pré-assinatura por candidato/pool quando DNSSEC estiver ativo.
+
+### Extensão F13 — EDNS Client Subnet (RFC 7871, `D-0060`)
+
+- **Opt-in por zona e view:** ECS fica desligado por padrão (`ecs_enabled: false`). Uma zona pode habilitar `ecs_enabled: true`, e cada view nomeada informa `private: true|false` (views privadas/split-horizon **nunca** avaliam ECS e sempre usam exclusivamente o IP de transporte/proxy confiável).
+- **Truncamento de privacidade:** quando a consulta trouxer opção EDNS(0) código `8` (`ECS`), o servidor mascara o endereço cliente para no máximo `/24` em IPv4 e `/56` em IPv6 (`effective_prefix = min(source_prefix, 24 ou 56)`), descartando os bits de host antes da seleção de view e antes de eventual registro no query log ([004](004-dados-e-retencao.md)).
+- **`SOURCE PREFIX-LENGTH = 0` ou zona sem ECS:** não aplica ECS à escolha de view (usa a view padrão ou o IP de transporte conforme a regra da zona) e, se o cliente enviou ECS, devolve opção ECS com `SCOPE PREFIX-LENGTH = 0` (RFC 7871 §7.2.2) quando `ecs_enabled` estiver ativo, ou omite/ecoa `SCOPE = 0` sem vazar granularidade.
+- **Cálculo de `SCOPE PREFIX-LENGTH`:**
+  - View casada por rede CIDR: `min(effective_prefix, cidr_prefix_len)`.
+  - View casada por país via MMDB: `min(effective_prefix, mmdb_network_prefix_len)`.
+  - Fallback para view padrão em zona com ECS ativo: menor prefixo que distingue a resposta padrão das views públicas da zona (ou `0` quando não há divergência aplicável).
+- **Segurança e desempenho:** RRL ([005](005-protocolo-dns.md)) continua baseado exclusivamente no IP de transporte do cliente (resolvedor), nunca no prefixo ECS. DNSSEC permanece 100% pré-assinado por view, sem assinatura na consulta. Opções ECS malformadas (família desconhecida ou comprimento incoerente) retornam `FORMERR` conforme RFC 7871 §6.

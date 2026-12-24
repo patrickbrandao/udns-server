@@ -20,9 +20,10 @@
 | [015-backup.md](015-backup.md) | Backup e restauração | cópia local, S3 e recuperação | 007, 008 | aprovada |
 | [016-configuracao-e-cli.md](016-configuracao-e-cli.md) | Configuração e CLI | YAML, variáveis e comandos | 001 | aprovada |
 | [017-views-e-geoip.md](017-views-e-geoip.md) | Views por IP e por país | respostas conforme a origem (F6) | 005, 006, 007 | aprovada |
-| [018-dot-e-doh.md](018-dot-e-doh.md) | DNS sobre TLS e HTTPS | transportes criptografados (F7) | 003, 005 | aprovada |
+| [018-dot-e-doh.md](018-dot-e-doh.md) | DNS sobre TLS e HTTPS | transportes criptografados (F7 e F14: DoT, DoH H1/H2/H3, DoQ) | 003, 005 | aprovada |
+| [019-transferencias-secundarias-e-catalogo.md](019-transferencias-secundarias-e-catalogo.md) | Transferências, secundárias e catálogo | AXFR, IXFR, NOTIFY, EDNS EXPIRE, XoT, XoQ, Update Forwarding e Catalog Zones (F15) | 005, 007, 013, 018 | aprovada |
 
 Status possíveis: rascunho, aprovada, substituída. Uma spec em rascunho não autoriza implementação.
-Todas as specs foram aprovadas pelo usuário em 2026-12-11 (D-0047).
+Todas as specs foram aprovadas pelo usuário em 2026-12-11 (D-0047); a spec 019 e as atualizações das fases F12–F15 (D-0059 a D-0062) foram aprovadas pelo usuário em 2026-12-24.
 
 Complementos: [plano](PLAN.md) e [decisões travadas](decisions/HISTORY.md).

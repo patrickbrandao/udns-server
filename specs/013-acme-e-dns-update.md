@@ -44,8 +44,9 @@ definindo um padrão de nome (exato ou curinga `*.sub`) e uma lista de tipos de 
 | Aceito | NOERROR, depois de gravado |
 
 - Cada mensagem vira um único lote, aplicado por inteiro.
-- SOA e NS da raiz não são alterados por DNS UPDATE.
-- É aceito em qualquer servidor do grupo, sem encaminhamento.
+- SOA e NS da raiz não são alterados por DNS UPDATE em zonas primárias.
+- Em zonas `primary`, é aceito em qualquer servidor do grupo, sem encaminhamento (multi-master P2P).
+- Em zonas `secondary` (F15, [019](019-transferencias-secundarias-e-catalogo.md), `D-0062`), quando `update_forwarding` estiver habilitado, o servidor valida a política configurada e encaminha o DNS UPDATE ao Primary externo sobre TCP, TLS ou QUIC, devolvendo a resposta ao cliente e disparando refresh imediato em caso de `NOERROR`; quando desabilitado, responde `REFUSED`.
 - Registros gerados por DNSSEC não podem ser alterados.
 
 ### Várias validações ao mesmo tempo
@@ -78,8 +79,8 @@ Chaves TSIG cifradas no banco. Alterações em `_acme-challenge` ficam 7 dias no
 ## Fora de escopo
 
 - Emitir certificados para os domínios hospedados.
-- SIG(0) e atualização sem TSIG.
+- `SIG(0)`, atualização sem TSIG em zonas primárias e alteração de `SOA`/`NS` do apex via DNS UPDATE (mantidos descartados na revisão de 2026-12-24).
 
 ## Decisões relacionadas
 
-D-0006, D-0020, D-0029
+D-0006, D-0020, D-0029, D-0057, D-0062

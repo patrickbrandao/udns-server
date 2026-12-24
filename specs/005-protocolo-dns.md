@@ -23,7 +23,7 @@ possa ser testado contra outros servidores.
 | Base | 1034, 1035, 2181, 4343 (maiúsculas e minúsculas), 4592 (curingas), 9619 (uma pergunta por mensagem) |
 | Negação e cache negativo | 2308, 8020 |
 | Tipos desconhecidos | 3597 |
-| EDNS(0) e EDE | 6891, 8914 (Extended DNS Errors, F8) |
+| EDNS(0), EDE, ECS e EXPIRE | 6891, 8914 (Extended DNS Errors, F8), 7871 (EDNS Client Subnet opt-in, F13), 7314 (EDNS EXPIRE, F15) |
 | TCP | 7766, 9210 |
 | Tamanho de UDP | 9715 |
 | ANY | 8482 |
@@ -31,9 +31,10 @@ possa ser testado contra outros servidores.
 | DNS reverso | 1035, 3596, 2317 |
 | DNSSEC | ver [006](006-dnssec.md) |
 | TSIG e DNS UPDATE | ver [013](013-acme-e-dns-update.md) |
-| DoT e DoH | ver [018](018-dot-e-doh.md) |
+| DoT, DoH (H1/H2/H3) e DoQ | ver [018](018-dot-e-doh.md) |
+| Transferências (AXFR, IXFR, NOTIFY, XoT, XoQ, EDNS EXPIRE, Catalog Zones) | ver [019](019-transferencias-secundarias-e-catalogo.md) (F15: RFCs 1982, 1995, 1996, 5936, 7314, 9103, 9250, 9432) |
 
-De cada RFC vale só o que se aplica a um servidor autoritativo. Transferência de zona não se aplica (D-0003).
+De cada RFC vale só o que se aplica a um servidor autoritativo. Transferência de zona e Catalog Zones seguem [019](019-transferencias-secundarias-e-catalogo.md) (D-0062).
 
 ## Comportamento
 
@@ -55,8 +56,10 @@ De cada RFC vale só o que se aplica a um servidor autoritativo. Transferência 
 | Servidor sem a primeira cópia completa | SERVFAIL |
 | Zona que pode ter DS publicado e ainda não está assinada neste servidor | SERVFAIL, para o resolvedor tentar outro servidor |
 | Consulta malformada | FORMERR, quando o cabeçalho for legível; senão, descartada |
-| Operação não suportada, inclusive NOTIFY | NOTIMP |
-| AXFR ou IXFR | REFUSED |
+| Operação não suportada | NOTIMP |
+| NOTIFY (F15, RFC 1996) | tratado conforme [019](019-transferencias-secundarias-e-catalogo.md) (REFUSED se não autorizado ou zona não secundária; NOERROR e refresh imediato se autorizado) |
+| AXFR ou IXFR (F15, RFCs 5936/1995/9103/9250) | transferência streaming se autorizado pela ACL da zona ([019](019-transferencias-secundarias-e-catalogo.md)); REFUSED por padrão quando não autorizado |
+| Zona secundária expirada ou sem primeira cópia (F15) | SERVFAIL com EDE `Expired` ou `NotReady` |
 | Versão de EDNS desconhecida | BADVERS |
 | Classe diferente de IN | REFUSED |
 | ANY | um único conjunto de registros do nome |
@@ -135,9 +138,8 @@ Zonas em memória, mantidas por [007](007-armazenamento.md). Contagens e registr
 
 ## Fora de escopo
 
-- DNS Cookies, NSID, Client Subnet e tipos declarados obsoletos por RFC (D-0054).
-- AXFR, IXFR e NOTIFY.
+- DNS Cookies, NSID e tipos declarados obsoletos por RFC (D-0054).
 
 ## Decisões relacionadas
 
-D-0003, D-0004, D-0005, D-0024, D-0032, D-0043, D-0054, D-0056
+D-0003, D-0004, D-0005, D-0024, D-0032, D-0043, D-0054, D-0056, D-0060, D-0061, D-0062

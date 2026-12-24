@@ -23,9 +23,9 @@ próprio banco e a própria cópia de tudo.
 |---|---|---|
 | `cmd/udns-server` | início, encerramento e CLI | [016](016-configuracao-e-cli.md) |
 | `internal/dns` | formato das mensagens, tipos de registro, EDNS(0), TSIG | [005](005-protocolo-dns.md) |
-| `internal/server` | escuta UDP, TCP e DoT (RFC 7858), resposta às consultas (inclusive DoH e seleção de views), limite de respostas, DNS UPDATE | [005](005-protocolo-dns.md), [013](013-acme-e-dns-update.md), [017](017-views-e-geoip.md), [018](018-dot-e-doh.md) |
-| `internal/dnssec` | chaves, assinaturas, NSEC e NSEC3 | [006](006-dnssec.md) |
-| `internal/store` | banco, versões, lotes, histórico e cópia das zonas em memória | [007](007-armazenamento.md) |
+| `internal/server` | escuta UDP, TCP, DoT (RFC 7858), DoQ/XoQ (RFC 9250) e XoT (RFC 9103), resposta às consultas (inclusive DoH H1/H2/H3, views e ECS), limite de respostas, DNS UPDATE, Update Forwarding, AXFR/IXFR e NOTIFY | [005](005-protocolo-dns.md), [013](013-acme-e-dns-update.md), [017](017-views-e-geoip.md), [018](018-dot-e-doh.md), [019](019-transferencias-secundarias-e-catalogo.md) |
+| `internal/dnssec` | chaves (RSA, ECDSA, Ed25519, Ed448), assinaturas, rollover CSK, NSEC e NSEC3 | [006](006-dnssec.md) |
+| `internal/store` | banco, versões, lotes, histórico (e diffs IXFR), zonas secundárias locais e cópia das zonas em memória | [007](007-armazenamento.md), [019](019-transferencias-secundarias-e-catalogo.md) |
 | `internal/sync` | conexão entre servidores e conciliação | [008](008-sincronizacao.md) |
 | `internal/api` | rotas HTTP, HTTPS e entrega da interface web | [009](009-api-http.md) |
 | `internal/auth` | contas, senhas, sessões, tokens e permissões | [010](010-contas-e-acesso.md) |
@@ -63,7 +63,8 @@ próprio banco e a própria cópia de tudo.
 | Banco | SQLite, com `modernc.org/sqlite` |
 | Interface | React e TypeScript; Node.js LTS só na compilação |
 | Configuração | YAML e variáveis de ambiente |
-| Protocolo DNS | próprio, com a criptografia da biblioteca padrão |
+| Protocolo DNS | próprio (`D-0024`), com criptografia da biblioteca padrão e `github.com/cloudflare/circl` autorizado exclusivamente para Ed448 em `internal/dnssec` (`D-0059`) |
+| Transporte QUIC / HTTP/3 | `github.com/quic-go/quic-go` autorizado exclusivamente como transporte para DoQ, XoQ e DoH sobre HTTP/3 (`D-0061`) |
 
 ## Interfaces e contratos
 
@@ -98,4 +99,4 @@ interrompido (D-0053). Nenhum pacote fora de `test/` importa pacotes de `test/`.
 
 ## Decisões relacionadas
 
-D-0010, D-0018, D-0023, D-0024, D-0025, D-0026, D-0043
+D-0010, D-0018, D-0023, D-0024, D-0025, D-0026, D-0043, D-0059, D-0061, D-0062

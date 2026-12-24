@@ -10,8 +10,8 @@ assina as próprias respostas com a mesma chave da zona.
 
 ## Requisitos
 
-- RF-01: atender às RFCs 4033, 4034, 4035, 5155, 6605, 6840, 4509 e 9276.
-- RF-02: ativar, desativar e trocar a chave de uma zona com processo guiado.
+- RF-01: atender às RFCs 4033, 4034, 4035, 5155, 5702, 6605, 6781, 6840, 7583, 8080, 4509, 8624 e 9276 (F2 e F12, `D-0059`).
+- RF-02: ativar, desativar e trocar a chave de uma zona (inclusive troca de algoritmo) com processo guiado e janelas formais RFC 6781 / RFC 7583.
 - RF-03: renovar assinaturas sem ação humana, inclusive em servidor isolado.
 - RF-04: usar NSEC3 por padrão e NSEC por opção da zona.
 - RNF-01: uma edição em zona assinada cumpre a meta de propagação.
@@ -20,9 +20,21 @@ assina as próprias respostas com a mesma chave da zona.
 
 ### Chaves
 
-- Uma chave por zona (CSK), ECDSA P-256 com SHA-256 (algoritmo 13). DS com SHA-256.
-- Gerada no servidor em que o administrador ativa o DNSSEC, com gerador criptográfico, e sincronizada.
+- Uma chave por zona (CSK, `D-0014`), gerada no servidor em que o administrador ativa o DNSSEC (ou inicia a troca) com gerador criptográfico e sincronizada.
 - Guardada cifrada no banco. Nunca aparece na API, na interface, no MCP nem em logs.
+- **Algoritmos suportados (F12, `D-0059`):**
+
+| Código | Algoritmo | RFC | Parâmetros / Biblioteca |
+|---|---|---|---|
+| `13` | `ECDSAP256SHA256` *(padrão)* | 6605 | P-256, stdlib Go |
+| `14` | `ECDSAP384SHA384` | 6605 | P-384, stdlib Go |
+| `15` | `ED25519` | 8080 | Ed25519, stdlib Go |
+| `16` | `ED448` | 8080 | Ed448, `github.com/cloudflare/circl` |
+| `8` | `RSASHA256` | 5702 | 2048 *(padrão)*, 3072 ou 4096 bits, stdlib Go |
+| `10` | `RSASHA512` | 5702 | 2048 *(padrão)*, 3072 ou 4096 bits, stdlib Go |
+
+- **DS gerados:** SHA-256 (tipo 2, RFC 4509) e SHA-384 (tipo 4, RFC 6605).
+- **Algoritmos recusados:** todos os algoritmos obsoletos/depreciados pela RFC 8624 (`1` RSAMD5, `5` RSASHA1, `7` RSASHA1-NSEC3-SHA1) e RSA abaixo de 2048 bits são recusados.
 
 ### Assinaturas
 
@@ -48,15 +60,26 @@ assina as próprias respostas com a mesma chave da zona.
 | Trocando a chave | passos abaixo | — |
 | Desativando | aguarda a retirada do DS e o fim do TTL dele, somado ao do DNSKEY | remove assinaturas e chave |
 
-### Troca de chave
+### Troca de chave e temporização formal (RFC 6781 / RFC 7583, F12)
 
-1. O administrador inicia. A nova chave é publicada, e a zona passa a ser assinada pelas duas.
-2. O sistema espera o maior TTL da zona, contando o que resta de conjuntos alterados antes, e só então mostra o novo DS.
+Mantendo o modelo de chave única por zona (CSK, `D-0014`), a temporização segue formalmente as janelas da **RFC 6781** e **RFC 7583**, incorporando o atraso de propagação do grupo P2P (`D_prop`, mínimo 60 s):
+
+#### Troca de mesmo algoritmo (CSK Double-Signature)
+1. O administrador inicia a troca (opcionalmente escolhendo novo tamanho de chave RSA se aplicável). A nova chave é publicada no `DNSKEY`, e a zona passa a ser assinada pelas duas chaves.
+2. O sistema espera `I_pub = max(TTL_max, TTL_DNSKEY) + D_prop`, considerando o tempo residual de conjuntos alterados antes, e só então mostra o novo DS (SHA-256 e SHA-384).
 3. O administrador troca o DS no registrador e confirma.
-4. O sistema espera o TTL do DS, informado pelo administrador (padrão de 24 horas).
+4. O sistema espera `I_ret = TTL_DS + D_prop`, usando o TTL do DS informado pelo administrador (padrão de 24 horas).
 5. A chave antiga e as assinaturas dela são removidas.
 
-O sistema não avança de passo sem as esperas. O processo pode ser cancelado até o passo 3.
+#### Troca de algoritmo (*Algorithm Rollover* conservador — RFC 6781 §4.1.4, F12)
+Quando a nova chave utiliza algoritmo diferente da chave atual, o sistema executa o procedimento conservador para manter validação contínua em resolvedores estritos:
+1. **Pré-assinatura:** gera a nova chave e assina toda a zona (RRsets + `NSEC`/`NSEC3`) também com o novo algoritmo, **ainda sem publicar a nova `DNSKEY`**, aguardando `I_sig = TTL_max + D_prop`.
+2. **Publicação da `DNSKEY`:** publica a nova `DNSKEY` junto com a antiga (com o conjunto `DNSKEY` assinado por ambas) e aguarda `I_pub = TTL_DNSKEY + D_prop` antes de exibir o novo DS.
+3. **Troca de DS:** o administrador atualiza o DS no registrador e confirma; o sistema aguarda `I_ret = TTL_DS + D_prop`.
+4. **Retirada da `DNSKEY` antiga:** remove a `DNSKEY` antiga mantendo as assinaturas do algoritmo antigo por `TTL_DNSKEY + D_prop`.
+5. **Limpeza final:** remove as assinaturas do algoritmo antigo e apaga a chave antiga.
+
+O sistema não avança de passo sem as esperas. O processo pode ser cancelado até o passo 3 (antes da confirmação do novo DS).
 A desativação também pode, até a confirmação de que o DS foi retirado.
 
 Desde que o DS é mostrado, ele conta como publicado: se a zona não puder ser assinada, responde SERVFAIL, e nunca sem assinatura. Em zona
@@ -82,23 +105,27 @@ Chaves por zona, com algoritmo, estado e datas. A chave substituída é apagada 
 ## Critérios de aceite
 
 - [ ] Ferramentas de validação independentes aprovam dados, NXDOMAIN, ausência de dados, curingas e delegações,
-      com NSEC3 e com NSEC.
+      com NSEC3 e com NSEC, para todos os algoritmos suportados (`8`, `10`, `13`, `14`, `15` e `16`).
 - [ ] Um teste com relógio simulado mantém uma zona válida por 60 dias em servidor isolado.
-- [ ] Um resolvedor validador acompanha toda a troca de chave sem nenhuma falha de validação.
+- [ ] Um resolvedor validador acompanha toda a troca de chave (mesmo algoritmo e *Algorithm Rollover* RFC 6781 §4.1.4) sem nenhuma falha de validação.
+- [ ] Algoritmos obsoletos (RFC 8624) e RSA < 2048 bits são recusados.
 - [ ] Nenhuma chave privada aparece em API, MCP, logs ou backup sem cifra.
 
 ## Fora de escopo
 
-- Outros algoritmos, chaves separadas (KSK e ZSK), troca automática e publicação automática do DS.
+- Chaves separadas (KSK e ZSK), troca automática de chaves e publicação automática do DS (`D-0014`).
+- Revogação de KSK / trust anchor via bit `REVOKE` da **RFC 5011** (explicitamente descartada em `D-0059`, por não se aplicar a domínios delegados por DS).
+- Algoritmos obsoletos pela RFC 8624 (`RSAMD5`, `RSASHA1`, `RSASHA1-NSEC3-SHA1`).
 
 ## Decisões relacionadas
 
-D-0013, D-0014, D-0015, D-0016, D-0035, D-0054, D-0057
+D-0013, D-0014, D-0015 (substituída por D-0059), D-0016, D-0035, D-0054, D-0057, D-0059
 
-### Interação com recursos pós-F7 (F8–F11)
+### Interação com recursos pós-F7 (F8–F15)
 
 - **DNAME (F8):** o registro `DNAME` é assinado normalmente com `RRSIG`; o `CNAME` sintetizado na consulta não recebe `RRSIG` próprio (RFC 6672 §5.3).
 - **ZONEMD (F8):** quando habilitado em zona assinada, o `ZONEMD` do apex é calculado sobre a zona já assinada (excluindo o próprio `ZONEMD` e seu `RRSIG`, conforme RFC 8976 §3.1) e assinado em seguida.
 - **Registros desabilitados (F10):** registros ou conjuntos marcados como `disabled` são omitidos da zona antes da assinatura e da cadeia NSEC/NSEC3.
 - **Weighted Round Robin (F11):** cada candidato/pool de resposta ponderada é pré-assinado na carga/edição da zona, mantendo a regra de zero assinatura na consulta.
 - **Auto-PTR dinâmico (F11):** permitido apenas em zonas reversas sem DNSSEC ativo (D-0057).
+- **Zonas Secondary (F15, [019](019-transferencias-secundarias-e-catalogo.md)):** zonas Secondary não possuem CSK local e não são assinadas por este servidor; os registros DNSSEC transferidos do Primary externo são servidos fielmente.

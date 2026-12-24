@@ -1,6 +1,6 @@
 # D-0015 — ECDSA P-256 com SHA-256
 
-Status: provisória (revisar se algum registrador usado não aceitar)
+Status: substituída por D-0059
 Data: 2026-12-11
 
 ## Contexto

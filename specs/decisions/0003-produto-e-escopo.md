@@ -27,6 +27,6 @@ Estas alternativas não devem ser propostas de novo, a menos que o usuário peç
 
 ## Consequências
 
-- Fora do projeto: recursão e cache, DNS sobre QUIC, e transferência de saída (AXFR, IXFR) e NOTIFY para servidores de outro software.
+- Fora do projeto: recursão e cache. *(Nota 2026-12-24: os limites originais de DNS sobre QUIC e de transferência de zona AXFR/IXFR/NOTIFY/Secondary/Catalog foram explicitamente reabertos pelo usuário em `D-0061` e `D-0062`.)*
 - Sem versão prevista, mas não excluídos: autocadastro, cobrança e troca de resposta por monitoramento.
-- MVP não importa zonas existentes.
+- MVP não importa zonas existentes (importação universal introduzida na F10 via `D-0055`).

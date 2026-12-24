@@ -23,10 +23,10 @@ O servidor é instalado por terceiros, direto no host ou em Docker, com ou sem p
 |---|---|---|---|
 | DNS | 53 | 2053 | UDP e TCP |
 | HTTP | 80 | 2080 | TCP |
-| HTTPS | 443 | 2443 | TCP |
+| HTTPS / DoH (HTTP/1.1, HTTP/2 e HTTP/3 na F14) | 443 | 2443 | TCP e UDP (UDP para HTTP/3) |
 | Sincronização | 2054 | 2054 | TCP |
 | Métricas e saúde | 2055, só em 127.0.0.1 | 2055, só em 127.0.0.1 | TCP |
-| DNS sobre TLS (F7) | 853 | 2853 | TCP |
+| DNS sobre TLS / QUIC (F7: DoT; F14: DoQ; F15: XoT/XoQ) | 853 | 2853 | TCP (DoT/XoT) e UDP (DoQ/XoQ) |
 
 Todas são configuráveis. No contêiner, o operador redireciona as portas do host, usa 2080 e 2443 diretamente, ou
 usa a rede do host.
@@ -174,4 +174,4 @@ Retenção de logs, backups e perfis em [004](004-dados-e-retencao.md).
 
 ## Decisões relacionadas
 
-D-0027, D-0028, D-0029, D-0033, D-0034, D-0035, D-0043, D-0050, D-0051, D-0058
+D-0027, D-0028, D-0029, D-0033, D-0034, D-0035, D-0043, D-0050, D-0051, D-0058, D-0061, D-0062

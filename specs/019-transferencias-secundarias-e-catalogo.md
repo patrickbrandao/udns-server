@@ -1,0 +1,154 @@
+# 019 — Transferências de zona, zonas secundárias e Catalog Zones
+
+Status: aprovada
+Depende de: 005, 007, 013, 018
+
+## Contexto
+
+O grupo de servidores `udns-server` mantém zonas primárias sincronizadas entre si por protocolo P2P multi-master ([008](008-sincronizacao.md)). A partir da fase F15 (`D-0062`), o servidor passa também a interoperar com outros softwares e serviços DNS autoritativos (como BIND, NSD, Knot, PowerDNS, Technitium e provedores anycast externos) tanto como **Primary** (servindo transferências de saída) quanto como **Secondary** (consumindo zonas de um Primary externo), além de suportar **Catalog Zones** (RFC 9432 v2) nos papéis de produtor e consumidor.
+
+## Requisitos
+
+- RF-01: servir transferências completas **AXFR (RFC 5936)** e incrementais **IXFR (RFC 1995)**, com fallback automático de IXFR para AXFR quando necessário.
+- RF-02: enviar e receber **DNS NOTIFY (RFC 1996)** com debounce, retentativas e validação de origem.
+- RF-03: suportar transferências sobre **TCP/53**, **XoT (RFC 9103, TCP/TLS 853, ALPN `dot`)** e **XoQ (RFC 9250, UDP/QUIC 853, ALPN `doq`)**, tanto como servidor quanto como cliente.
+- RF-04: recusar transferências de saída por padrão (`REFUSED`) até que uma ACL explícita (`allow_transfer` por CIDR e/ou chave TSIG) seja configurada na zona.
+- RF-05: suportar zonas do tipo **Secondary** cuja configuração é sincronizada pelo grupo P2P, mas cujo conteúdo transferido e timers operacionais (`Refresh`, `Retry`, `Expire`) são mantidos localmente por cada servidor, puxando independentemente do Primary externo.
+- RF-06: suportar **EDNS EXPIRE (RFC 7314)** em consultas SOA e transferências de zonas Secondary.
+- RF-07: suportar **Update Forwarding (RFC 2136)** em zonas Secondary, encaminhando atualizações autorizadas ao Primary externo sobre TCP, TLS ou QUIC.
+- RF-08: validar **ZONEMD (RFC 8976)** em zonas Secondary quando habilitado, bloqueando a promoção de transferências com digest inválido.
+- RF-09: suportar **Catalog Zones (RFC 9432 v2)** como **Producer** e como **Consumer**, usando exclusivamente propriedades padronizadas (`version="2"`, `<unique-id>.zones`, `coo`, `group`), sem extensões proprietárias.
+- RNF-01: transferências em andamento ou falhas de Primary externo não degradam a latência de resposta das zonas em memória ([000](000-visao-geral.md)).
+- RNF-02: transferências simultâneas respeitam tetos configuráveis de concorrência, tempo limite e memória por zona.
+
+## Comportamento
+
+### Tipos de zona
+
+| Tipo (`kind`) | Edição local | Sincronização de RRsets via P2P | Assinatura DNSSEC local |
+|---|---|---|---|
+| `primary` (padrão) | sim (API, Web, CLI, MCP, DNS UPDATE) | sim (lotes HLC) | sim (opcional, [006](006-dnssec.md)) |
+| `secondary` | não (exceto configuração da zona) | **não** — cada nó puxa do Primary externo | não (serve fielmente o recebido) |
+| `catalog` (Producer) | sim (membros e grupos) | sim (configuração e membros) | não (RFC 9432 §4) |
+| `secondary_catalog` (Consumer) | não (exceto configuração e mapeamento de grupos) | **não** — cada nó puxa e aplica localmente | não |
+
+### Papel Primary (transferência de saída)
+
+#### Protocolo e segurança
+- **Seguro por padrão:** qualquer consulta `AXFR` ou `IXFR` para uma zona sem `allow_transfer` configurado recebe `REFUSED` (com EDE `NotAuthoritative` / `Prohibited`).
+- **ACL `allow_transfer`:** lista de regras por zona especificando `cidrs` (IPv4/IPv6), `tsig_key_names` (opcionais ou obrigatórias por regra) e `transports` permitidos (`tcp`, `xot`, `xoq`).
+  - Se a regra especificar chave TSIG, a mensagem de pedido e todas as mensagens da resposta streaming são assinadas com **TSIG (RFC 8945 §5.3.1)**, respeitando o limite máximo de 100 mensagens entre assinaturas (ou assinatura em cada mensagem).
+  - TCP/53 é permitido apenas quando explicitamente autorizado na ACL da zona.
+  - **XoT (RFC 9103)** compartilha a porta TLS configurada (`dot.listen`, padrão `853` no host / `2853` no contêiner, ALPN `dot`), usando o certificado do servidor ([003](003-infraestrutura-e-operacao.md)) e suportando pipelining e reutilização de conexão.
+  - **XoQ (RFC 9250)** compartilha a porta QUIC configurada (`doq.listen`, padrão `853` UDP no host / `2853` UDP no contêiner, ALPN `doq`), usando um stream bidirecional por transferência com framing de 2 bytes por mensagem DNS (RFC 9250 §4.2).
+- **AXFR (RFC 5936):** inicia com o `SOA` atual, emite todos os conjuntos ativos da view padrão (ou da view associada à regra de ACL/TSIG), incluindo registros DNSSEC pré-assinados (`DNSKEY`, `RRSIG`, `NSEC`/`NSEC3`, `ZONEMD`), e encerra repetindo o mesmo `SOA`. Registros com `disabled=true` são omitidos.
+- **IXFR (RFC 1995):**
+  - Somente sobre transporte orientado a conexão/stream (TCP, XoT, XoQ). Pedido IXFR via UDP recebe resposta contendo apenas o `SOA` atual (`TC=0`), instruindo o cliente a migrar para TCP/TLS/QUIC (RFC 1995 §2).
+  - Compara o serial informado pelo cliente na seção de autoridade usando aritmética **RFC 1982**.
+  - Se o serial do cliente for igual ou mais novo que o atual, devolve resposta com um único `SOA` atual.
+  - Se o histórico de diffs IXFR local cobrir continuamente a sequência do serial do cliente até o serial atual, condensa os diffs intermediários e envia o fluxo IXFR (`SOA_new`, sequências `SOA_old ... removidos ... SOA_next ... adicionados ...`, `SOA_new`).
+  - Se o serial não estiver no histórico local (por expiração, limpeza ou divergência de ordenação entre nós multi-master) ou se o tamanho do IXFR exceder o de um AXFR equivalente, o servidor responde automaticamente em formato **AXFR** completo (fallback previsto pela RFC 1995 §2).
+- **Serial SOA estritamente monotônico:** em zonas `primary` e `catalog`, cada lote confirmado avança o serial SOA para `max(unix_seconds, previous_serial + 1)` em aritmética mod 2³² ([007](007-armazenamento.md)), garantindo que múltiplas edições no mesmo segundo produzam seriais distintos para IXFR e NOTIFY.
+
+#### DNS NOTIFY (RFC 1996)
+- Configurável por zona via `also_notify` (lista de destinos com endereço, porta, protocolo `udp`/`tcp`/`dot`/`doq` e chave TSIG opcional) e flag `notify_zone_ns` (desligada por padrão, para notificar opcionalmente os servidores listados em `NS` da zona).
+- **Debounce:** alterações consecutivas na mesma zona são coalescidas por uma janela de **5 segundos** antes de disparar `NOTIFY`.
+- **Retentativas:** se o destino não responder `NOERROR`, aplica backoff exponencial (até 5 tentativas: 5 s, 15 s, 45 s, 120 s, 300 s), registrando falhas em `notify_failed` na API/status e nas métricas Prometheus.
+
+### Papel Secondary (transferência de entrada)
+
+#### Modelo no cluster multi-master P2P
+- A **configuração** de uma zona `secondary` ou `secondary_catalog` (nome, lista ordenada de `primaries` com endereço/porta/protocolo `tcp`/`dot`/`doq`/TSIG/SNI/cert-pinning opcional, `allow_notify`, `allow_transfer` para re-exportação a terciários, `zonemd_validation`, `update_forwarding`, `minimum_refresh`) é um item versionado sincronizado via P2P ([007](007-armazenamento.md), [008](008-sincronizacao.md)).
+- O **conteúdo transferido** (RRsets, `SOA`, assinaturas DNSSEC recebidas) e o **estado operacional** (`serial`, `last_refresh`, `last_attempt`, `next_refresh`, `expire_at`, `last_error`, `zonemd_status`) são **exclusivamente locais de cada nó**, armazenados em tabelas locais do SQLite fora da replicação HLC.
+- Cada servidor do grupo mantém seus próprios timers e puxa atualizações diretamente dos `primaries` configurados. Isso evita conflitos HLC entre nós, garante funcionamento independente em partições de rede e preserva a semântica exata de `EDNS EXPIRE` por servidor.
+
+#### Ciclo de vida e timers (`Refresh`, `Retry`, `Expire`)
+1. Ao criar a zona `secondary` (manualmente ou via Consumer de Catalog Zone), o nó agenda imediatamente um **AXFR** no primeiro primary disponível (com failover na lista `primaries`). Enquanto não houver cópia válida, consultas para a zona recebem `SERVFAIL` + EDE `NotReady`.
+2. Após a carga inicial, agenda checagem SOA a cada `SOA.Refresh` (com piso configurável `minimum_refresh`, padrão 60 s).
+3. Ao receber **DNS NOTIFY (RFC 1996)** autorizado (`allow_notify` por CIDR e/ou TSIG), responde `NOERROR` e dispara imediatamente verificação de `SOA` e tentativa de **IXFR** (com fallback automático para **AXFR**). NOTIFY de origem não autorizada recebe `REFUSED`.
+4. Se o refresh falhar em todos os primários, entra em ciclo de `SOA.Retry` até conseguir atualizar ou até atingir `expire_at`.
+5. Ao atingir `expire_at` sem renovação bem-sucedida, a zona é marcada como expirada e passa a responder `SERVFAIL` + EDE `Expired` até que uma transferência válida a restaure.
+6. A substituição do snapshot em memória da zona Secondary é atômica: qualquer erro de rede, truncamento, validação estrutural ou falha de `ZONEMD` descarta a transferência em curso e preserva o snapshot válido anterior.
+
+#### EDNS EXPIRE (RFC 7314)
+- **Como cliente (Secondary):** inclui a opção EDNS(0) código `9` (`EXPIRE`, vazia) em pedidos `SOA`, `AXFR` e `IXFR` aos primários configurados. Se o upstream devolver um valor `EXPIRE` (uint32 em segundos, caso o upstream seja outro secundário), calcula `expire_at = now + min(upstream_expire, SOA.Expire)`.
+- **Como servidor (Secondary servindo terciários):** se a zona `secondary` possuir `allow_transfer` configurado e receber consulta `SOA`, `AXFR` ou `IXFR` com opção EDNS(0) código `9` de origem autorizada na ACL, inclui na resposta a opção `EXPIRE` com os segundos restantes até o `expire_at` local. Para zonas `primary`, responde com `SOA.Expire` conforme RFC 7314 §7.3.
+
+#### Validação ZONEMD (RFC 8976) em Secondary
+- Flag `zonemd_validation`: `disabled` (padrão), `warn` ou `enforce`.
+- Quando `warn` ou `enforce`, após concluir AXFR/IXFR e montar a imagem candidata da zona, recalcula o digest canônico `ZONEMD` (esquema `Simple` = 1, algoritmos `SHA-384` e `SHA-512`) conforme RFC 8976 §3.
+- Em `enforce`, se `ZONEMD` estiver ausente ou inválido, a transferência é rejeitada (mantendo o snapshot anterior ou `SERVFAIL` se inicial) e o erro é registrado em logs, status e métricas.
+
+#### DNSSEC em Secondary
+- Zonas Secondary **não** possuem CSK local e **não** assinam nem re-assinam registros. Todos os registros DNSSEC recebidos (`DNSKEY`, `RRSIG`, `NSEC`, `NSEC3`, `NSEC3PARAM`, `CDS`, `CDNSKEY`, `ZONEMD`) são preservados e servidos fielmente conforme o snapshot transferido.
+- Rotas de edição de RRsets e gestão de DNSSEC na API/Web/MCP retornam erro `409 Conflict` (`zone_read_only`) para zonas Secondary.
+
+#### Update Forwarding (RFC 2136)
+- Configurável por zona `secondary` via `update_forwarding`: `disabled` (padrão) ou `enabled` com política explícita (`allow_cidrs`, `require_tsig`, `target_primary`, `transport` `tcp`/`dot`/`doq`, `timeout` padrão 5 s).
+- Quando `disabled`, qualquer `DNS UPDATE` para a zona Secondary recebe `REFUSED`.
+- Quando `enabled`:
+  1. Valida `allow_cidrs` (e, se configurado localmente, verifica a chave TSIG local; ou atua em modo *passthrough* de TSIG fim-a-fim quando a chave pertence apenas ao Primary externo).
+  2. Encaminha a mensagem `DNS UPDATE` ao Primary configurado usando o transporte escolhido (TCP, TLS ou QUIC), respeitando `timeout` e limite de concorrência.
+  3. Devolve ao cliente exatamente a resposta recebida do Primary (ou `SERVFAIL` + EDE `NetworkError` em falha de transporte/timeout).
+  4. Se a resposta do Primary for `NOERROR`, agenda imediatamente um ciclo de refresh (`IXFR`) na zona Secondary para refletir a atualização sem aguardar o próximo `NOTIFY`.
+
+### Catalog Zones (RFC 9432 v2)
+
+Implementação estritamente aderente à **RFC 9432 (versão 2)**, sem extensões proprietárias:
+
+#### Producer (`kind: catalog`)
+- Zona especial cujo apex contém `SOA` (serial monotônico), `NS invalid.` (TTL 0) e `version.<cat>` com `TXT "2"`.
+- Cada zona membro é representada por `<unique-id>.zones.<cat>` com registro `PTR <member-zone-name>.`, onde `<unique-id>` é um identificador estável e único (hash/UUID em rótulo válido).
+- **Propriedade `group`:** `<unique-id>.zones.<cat>` pode possuir `group.<unique-id>.zones.<cat>` com `TXT "<group-name>"` para classificar perfis de replicação nos consumidores.
+- **Propriedade `coo` (Change of Ownership):** `coo.<cat>` com `PTR <new-catalog-name>.` suportada para migração ordenada de catálogo (RFC 9432 §4.2).
+- Servida aos secundários externos via AXFR/IXFR/XoT/XoQ + NOTIFY usando as mesmas ACLs `allow_transfer` e `also_notify`.
+
+#### Consumer (`kind: secondary_catalog`)
+- Configurada como zona de catálogo secundária apontando para um ou mais `primaries` externos (TCP/XoT/XoQ + TSIG + NOTIFY), mais um **perfil padrão de membro** e um **mapa opcional `group_profiles`** (`group-name -> perfil de primaries/protocolo/TSIG/ZONEMD/update_forwarding`).
+- Ao processar AXFR/IXFR do catálogo:
+  1. Confere `version.<cat> TXT "2"`. Versão ausente ou diferente de `"2"` invalida o catálogo (RFC 9432 §5.1) sem remover zonas existentes e gera aviso crítico.
+  2. Reconcilia a lista de membros `<unique-id>.zones.<cat> PTR`:
+     - **Novo membro:** provisiona automaticamente uma zona `secondary` local vinculada a este catálogo, aplicando o perfil do `group` (ou o perfil padrão). Se já existir uma zona `primary` local com o mesmo nome, **não sobrescreve**, registra aviso e ignora o membro.
+     - **Membro alterado (`group` ou `<unique-id>` trocado):** atualiza o perfil ou força re-provisionamento limpo (RFC 9432 §5.6: novo `<unique-id>` descarta estado antigo e executa novo AXFR).
+     - **Membro removido:** remove automaticamente apenas zonas `secondary` que pertençam àquele catálogo (nunca remove zonas `primary` nem secundárias de outro catálogo).
+  3. **Change of Ownership (`coo`):** se o catálogo publicar `coo.<cat> PTR <novo-cat>.` e `<novo-cat>` também estiver configurado como Consumer contendo o membro, transfere a propriedade do membro sem interromper o atendimento (RFC 9432 §5.5).
+
+## Interfaces e contratos
+
+- **API HTTP ([009](009-api-http.md)):**
+  - `POST /api/v1/zones` aceita `kind` (`primary`, `secondary`, `catalog`, `secondary_catalog`) e parâmetros de transferência (`allow_transfer`, `also_notify`, `primaries`, `allow_notify`, `zonemd_validation`, `update_forwarding`, `group_profiles`).
+  - `GET /api/v1/zones/{zone}/transfer-status` exibe serial atual, estado local (`active`/`pending`/`expired`/`error`), `last_refresh`, `expire_at`, `notify_failed` e histórico IXFR disponível.
+  - `POST /api/v1/zones/{zone}/resync` dispara refresh/AXFR imediato (papel mínimo: administrador).
+  - `POST /api/v1/zones/{zone}/notify` dispara `NOTIFY` manual em zonas `primary`/`catalog` (papel mínimo: editor).
+  - Rotas de membros de Catalog Producer em `/api/v1/zones/{zone}/catalog-members`.
+- **CLI ([016](016-configuracao-e-cli.md)):** `zone resync <zona>` e `zone notify <zona>`.
+- **Configuração ([016](016-configuracao-e-cli.md)):** `transfer.max_concurrent` (padrão `16`), `transfer.timeout` (padrão `30s`), `transfer.max_zone_size` (padrão `64MB`), `retention.ixfr_min` (padrão `24h`).
+- **Métricas ([014](014-logs-e-metricas.md)):** contadores e gauges `udns_xfr_out_total{protocol,type,result}`, `udns_xfr_in_total{protocol,type,result}`, `udns_notify_sent_total{result}`, `udns_secondary_expire_seconds`, `udns_catalog_members`, `udns_update_forwarded_total{result}`.
+
+## Dados
+
+- Configuração de zonas Secondary, perfis de catálogo e ACLs de transferência são vitais e sincronizados via P2P ([004](004-dados-e-retencao.md)).
+- RRsets transferidos e estado operacional de zonas Secondary são vitais e **locais** (não sincronizados via P2P).
+- Histórico de diffs IXFR de zonas Primary segue retenção própria em [004](004-dados-e-retencao.md) (`max(SOA.Refresh + SOA.Retry + 300s, retention.ixfr_min)`).
+
+## Critérios de aceite
+
+- [ ] Interoperabilidade verificada com pelo menos dois servidores externos (ex.: BIND e NSD/Knot/Technitium) em: AXFR, IXFR (incluindo fallback para AXFR), DNS NOTIFY, XoT (RFC 9103) e XoQ (RFC 9250), nos papéis Primary e Secondary.
+- [ ] Zona sem `allow_transfer` recusa AXFR/IXFR/XoT/XoQ com `REFUSED`.
+- [ ] Múltiplas edições no mesmo segundo em zona Primary geram seriais SOA estritamente crescentes e diffs IXFR íntegros.
+- [ ] Zona Secondary responde `SERVFAIL` + EDE `Expired` após vencer `expire_at`, e negocia corretamente `EDNS EXPIRE` (RFC 7314) em cadeia Primary → Secondary → Terciário.
+- [ ] Validação `ZONEMD` em modo `enforce` rejeita transferência corrompida sem perder o snapshot válido anterior.
+- [ ] Update Forwarding encaminha `DNS UPDATE` de zona Secondary ao Primary externo sobre TCP, TLS e QUIC e agenda IXFR imediato em `NOERROR`.
+- [ ] Catalog Zone Producer provisiona zonas em consumidor externo (BIND/Knot/Technitium) e Catalog Zone Consumer provisiona, atualiza (`group`, `coo`) e remove zonas Secondary automaticamente sem jamais sobrescrever zonas Primary locais.
+- [ ] Um teste com 3 servidores no grupo P2P confirma que cada nó puxa a zona Secondary independentemente e sobrevive a partição de rede entre nós.
+
+## Fora de escopo
+
+- Extensões proprietárias de Catalog Zones (`*.ext.*` do Technitium ou similares fora da RFC 9432 v2).
+- Zonas `Stub` (conceito de resolvedor recursivo).
+- Sincronização de RRsets de zonas Secondary através do canal P2P do grupo.
+- `SIG(0)` para autenticação de transferências ou Update Forwarding.
+
+## Decisões relacionadas
+
+D-0003, D-0008, D-0024, D-0055, D-0061, D-0062

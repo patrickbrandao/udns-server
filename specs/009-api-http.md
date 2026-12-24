@@ -72,7 +72,7 @@ Exemplo de conjunto de registros:
 
 `active: false` indica um conjunto preterido pela regra de incompatibilidade ([008](008-sincronizacao.md)).
 
-Na F6 ([017](017-views-e-geoip.md) e `D-0053`), o contrato `openapi.yaml` acrescenta as rotas de views (`/zones/{zone}/views`, `/zones/{zone}/views/{view}`), o parâmetro opcional `?view=` em conjuntos e lotes (`/batches`) e o bloco `geoip` / aviso `geoip_unavailable` em `GET /status`. Na F7 ([018](018-dot-e-doh.md)), o endpoint DoH RFC 8484 atende em `/dns-query` fora de `/api/v1`. Nas fases F8–F11 (`D-0054`–`D-0057`), o contrato incorpora: todos os tipos de registro de RFCs ativas e `TYPEnnn` (F8); exportação NDJSON/CSV de query logs em `/query-log/export` (F9); importação/exportação universal (`/zones/{zone}/import`, `/zones/{zone}/export`), clonagem (`/zones/{zone}/clone`), helper PEM→TLSA (`/tools/tlsa-from-pem`), `disabled`, `comment`, `expires_at`, `auto_hints` e `sync_ptr` (F10); políticas granulares em TSIG/tokens, DDNS HTTP (`request-ip`), Weighted RR, Auto-PTR dinâmico, Zone Alias e Templates (F11).
+Na F6 ([017](017-views-e-geoip.md) e `D-0053`), o contrato `openapi.yaml` acrescenta as rotas de views (`/zones/{zone}/views`, `/zones/{zone}/views/{view}`), o parâmetro opcional `?view=` em conjuntos e lotes (`/batches`) e o bloco `geoip` / aviso `geoip_unavailable` em `GET /status`. Na F7 ([018](018-dot-e-doh.md)), o endpoint DoH RFC 8484 atende em `/dns-query` fora de `/api/v1`. Nas fases F8–F11 (`D-0054`–`D-0057`), o contrato incorpora: todos os tipos de registro de RFCs ativas e `TYPEnnn` (F8); exportação NDJSON/CSV de query logs em `/query-log/export` (F9); importação/exportação universal (`/zones/{zone}/import`, `/zones/{zone}/export`), clonagem (`/zones/{zone}/clone`), helper PEM→TLSA (`/tools/tlsa-from-pem`), `disabled`, `comment`, `expires_at`, `auto_hints` e `sync_ptr` (F10); políticas granulares em TSIG/tokens, DDNS HTTP (`request-ip`), Weighted RR, Auto-PTR dinâmico, Zone Alias e Templates (F11). Nas fases F12–F15 (`D-0059`–`D-0062`), acrescentam-se: escolha de algoritmo DNSSEC (`8`, `10`, `13`, `14`, `15`, `16`), tamanho RSA, DS SHA-256/SHA-384 e estado de *Algorithm Rollover* nas rotas `/zones/{zone}/dnssec` (F12); flags opt-in `ecs_enabled` e `private` em zonas/views (F13); tipo de zona (`kind`: `primary`, `secondary`, `catalog`, `secondary_catalog`), configuração de transferências (`allow_transfer`, `also_notify`, `primaries`, `allow_notify`, `zonemd_validation`, `update_forwarding`, `group_profiles`) e rotas `/zones/{zone}/transfer-status`, `/zones/{zone}/resync`, `/zones/{zone}/notify` e `/zones/{zone}/catalog-members` (F15, [019](019-transferencias-secundarias-e-catalogo.md)).
 
 ## Dados
 
@@ -90,4 +90,4 @@ Registros de acesso com conta, IP, hora, rota e resultado, sem o corpo da requis
 
 ## Decisões relacionadas
 
-D-0018, D-0021, D-0043
+D-0018, D-0021, D-0043, D-0059, D-0060, D-0062

@@ -17,7 +17,9 @@ Não têm prazo; só saem por ação de um usuário.
 
 | Dado | Sincronizado |
 |---|---|
-| Zonas, views nomeadas (`view != ""`, com prioridade, redes e países), templates, zone alias e registros vigentes (com estado `disabled`, comentário opcional e `expires_at` opcional) | sim |
+| Zonas, views nomeadas (`view != ""`, com prioridade, redes, países, flag `private` e opt-in de ECS), templates, zone alias e registros vigentes (com estado `disabled`, comentário opcional e `expires_at` opcional) | sim |
+| Configuração de zonas Secondary, Catalog Zones (Producer/Consumer), perfis `group`, ACLs de transferência (`allow_transfer`, `also_notify`, `allow_notify`), validação `ZONEMD` e política de Update Forwarding (F15, `019`) | sim |
+| Conteúdo transferido (RRsets, `SOA`, DNSSEC recebido) e estado operacional local (`serial`, `last_refresh`, `expire_at`, `last_error`, status ZONEMD) de zonas `secondary` e `secondary_catalog` (F15, `019`) | não |
 | Estado sincronizado de registro de consultas por zona (`query_log` em `KindZone`) | sim |
 | Contas e permissões, com a data de criação e o valor aleatório que encerra as sessões da conta | sim |
 | Chaves DNSSEC em uso e estado do DNSSEC da zona | sim |
@@ -70,6 +72,9 @@ As variáveis e chaves da última coluna são descritas em [016](016-configuraca
 | Perfis de diagnóstico (pprof) | 7 dias | limpeza diária | `retention.profiles` |
 | Arquivos temporários (em `tmp/`, `profiles/`, `acme/`, `backups/` e raiz de `data_dir`) | 24 h | tmpfs ou limpeza diária | fixo |
 | Registros com expiração (`ExpiryTtl` / `expires_at`, F10) | definido por registro na criação/edição | lote automático de remoção sincronizado via HLC (verificação a cada 60 s; entra no histórico) | API, interface web, CLI ou MCP |
+| Prefixo EDNS Client Subnet (`ecs`, truncado no máximo em `/24` IPv4 e `/56` IPv6) nos registros de consulta sob demanda (F13, `D-0060`) | o dos logs de consulta (7 dias ou 1 GB em arquivo) | rotação pelo próprio servidor | `log.file.max_age`, `log.file.max_size` |
+| Histórico de diffs IXFR por zona Primary/Catalog (F15, `019`) | `max(SOA.Refresh + SOA.Retry + 300s, retention.ixfr_min)` (padrão mínimo 24 h) | limpeza diária e poda por teto | `retention.ixfr_min` / `UDNS_RETENTION_IXFR_MIN` |
+| Registro de falhas de envio de NOTIFY (`notify_failed`, F15, `019`) | até o próximo envio com sucesso ou reinício | memória do processo | fixo |
 
 O registro de consultas de uma **zona** pode ficar ligado por tempo indefinido, por escolha do administrador. Nesse
 caso, o limite de tamanho dos arquivos impede que o disco encha.
@@ -84,6 +89,7 @@ confirmar, lotes e marcas de exclusão se acumulam; a tela mostra essa pendênci
 | Nome de usuário e e-mail opcional | identificar a conta |
 | IP e hora de acesso | segurança e auditoria |
 | IP de origem das consultas DNS | diagnóstico, só com o registro ligado |
+| Prefixo de sub-rede ECS (truncado em no máximo `/24` IPv4 ou `/56` IPv6, F13) | diagnóstico de Views/GeoIP públicos, só com ECS opt-in na zona e registro de consultas ligado |
 
 Excluir uma conta remove senha, e-mail, tokens e permissões. O nome de usuário permanece no histórico e na
 auditoria até o fim do prazo deles.
@@ -102,4 +108,4 @@ auditoria até o fim do prazo deles.
 
 ## Decisões relacionadas
 
-D-0037, D-0038, D-0039
+D-0037, D-0038, D-0039, D-0060, D-0062
