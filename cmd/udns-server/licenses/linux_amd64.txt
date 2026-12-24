@@ -28,25 +28,30 @@ clsx (npm) 2.1.1
     License:    MIT
     Texts:      14
 
+github.com/cloudflare/circl v1.6.5
+    What it is: Go module
+    License:    BSD-3-Clause
+    Texts:      15
+
 github.com/dustin/go-humanize v1.1.0
     What it is: Go module
     License:    MIT
-    Texts:      15
+    Texts:      16
 
 github.com/google/uuid v1.6.0
     What it is: Go module
     License:    BSD-3-Clause
-    Texts:      16
+    Texts:      17
 
 github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec
     What it is: Go module
     License:    BSD-3-Clause
-    Texts:      17
+    Texts:      18
 
 go.yaml.in/yaml/v4 v4.0.0
     What it is: Go module
     License:    Apache-2.0, MIT
-    Texts:      18, 19, 20
+    Texts:      19, 20, 21
 
 golang.org/x/crypto v0.61.0
     What it is: Go module
@@ -81,17 +86,17 @@ golang.org/x/text (in the Go standard library) go1.27.5
 internal/auth/rules/common_passwords.txt
     What it is: data in this repository
     License:    MIT
-    Texts:      21
+    Texts:      22
 
 internal/auth/rules/nfc.txt
     What it is: data in this repository
     License:    Unicode-3.0
-    Texts:      22
+    Texts:      23
 
 modernc.org/libc v1.80.1
     What it is: Go module
     License:    BSD-2-Clause, BSD-3-Clause, MIT, SunPro, public domain
-    Texts:      23, 24, 25, 26, 27, 28, 29
+    Texts:      24, 25, 26, 27, 28, 29, 30
     Left out:   libc_musl.go: its notice is the one of the text of the comments, from the Linux man-pages, which is not in the binary
     Left out:   sys/types/types_linux_amd64.go: made from headers of the GNU C Library, it has only types and constants, with no code nor data
     Left out:   uuid/uuid/uuid_linux_amd64.go: made from headers of the GNU C Library, GCC and libuuid, it has only types and constants, with no code nor data
@@ -99,30 +104,30 @@ modernc.org/libc v1.80.1
 modernc.org/mathutil v1.7.1
     What it is: Go module
     License:    BSD-3-Clause
-    Texts:      30
+    Texts:      31
 
 modernc.org/memory v1.12.1
     What it is: Go module
     License:    BSD-3-Clause
-    Texts:      31, 32, 33
+    Texts:      32, 33, 34
     Left out:   LICENSE-LOGO: it is for a picture of its repository
 
 modernc.org/sqlite v1.64.0
     What it is: Go module
     License:    BSD-3-Clause, public domain
-    Texts:      34, 35, 36, 37, 38
+    Texts:      35, 36, 37, 38, 39
     Left out:   LICENSE-3RD-PARTY.md: it repeats the licenses of the other modules, which are here by themselves, and has the ones of its tests
     Left out:   LICENSE-SQLITE_VEC: it is for an extension that is not in the binary
 
 react (npm) 19.3.1
     What it is: npm package
     License:    MIT
-    Texts:      39
+    Texts:      40
 
 react-aria (npm) 3.54.0
     What it is: npm package
     License:    Apache-2.0, MIT
-    Texts:      2, 19, 40
+    Texts:      2, 20, 41
 
 react-aria-components (npm) 1.23.0
     What it is: npm package
@@ -132,12 +137,12 @@ react-aria-components (npm) 1.23.0
 react-dom (npm) 19.3.1
     What it is: npm package
     License:    MIT
-    Texts:      39
+    Texts:      40
 
 react-router (npm) 8.5.4
     What it is: npm package
     License:    MIT
-    Texts:      41
+    Texts:      42
 
 react-stately (npm) 3.52.0
     What it is: npm package
@@ -147,17 +152,17 @@ react-stately (npm) 3.52.0
 rolldown (npm) 1.4.0
     What it is: npm package
     License:    MIT
-    Texts:      42, 43
+    Texts:      43, 44
 
 scheduler (npm) 0.28.0
     What it is: npm package
     License:    MIT
-    Texts:      39
+    Texts:      40
 
 vite (npm) 8.4.2
     What it is: npm package
     License:    MIT
-    Texts:      44
+    Texts:      45
 
 ================================================================================
 Text 1
@@ -832,6 +837,69 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ================================================================================
 Text 15
+  github.com/cloudflare/circl: LICENSE
+================================================================================
+
+Copyright (c) 2019 Cloudflare. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Cloudflare nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+========================================================================
+
+Copyright (c) 2009 The Go Authors. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+================================================================================
+Text 16
   github.com/dustin/go-humanize: LICENSE
 ================================================================================
 
@@ -858,7 +926,7 @@ SOFTWARE.
 <http://www.opensource.org/licenses/mit-license.php>
 
 ================================================================================
-Text 16
+Text 17
   github.com/google/uuid: LICENSE
 ================================================================================
 
@@ -891,7 +959,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
-Text 17
+Text 18
   github.com/remyoudompheng/bigfft: LICENSE
 ================================================================================
 
@@ -924,7 +992,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
-Text 18
+Text 19
   go.yaml.in/yaml/v4: LICENSE
 ================================================================================
 
@@ -1131,7 +1199,7 @@ Text 18
    limitations under the License.
 
 ================================================================================
-Text 19
+Text 20
   go.yaml.in/yaml/v4: MIT, which the package names without its text
   react-aria (npm): MIT, which the package names without its text
 ================================================================================
@@ -1155,7 +1223,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ================================================================================
-Text 20
+Text 21
   go.yaml.in/yaml/v4: NOTICE
 ================================================================================
 
@@ -1182,7 +1250,7 @@ Copyright 2025 The go-yaml Project Contributors
 http://www.apache.org/licenses/LICENSE-2.0
 
 ================================================================================
-Text 21
+Text 22
   internal/auth/rules/common_passwords.txt: common_passwords.LICENSE.txt
 ================================================================================
 
@@ -1209,7 +1277,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ================================================================================
-Text 22
+Text 23
   internal/auth/rules/nfc.txt: nfc.LICENSE.txt
 ================================================================================
 
@@ -1254,7 +1322,7 @@ dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
 ================================================================================
-Text 23
+Text 24
   modernc.org/libc: LICENSE
 ================================================================================
 
@@ -1287,7 +1355,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
-Text 24
+Text 25
   modernc.org/libc: LICENSE-3RD-PARTY.md
 ================================================================================
 
@@ -1598,7 +1666,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ================================================================================
-Text 25
+Text 26
   modernc.org/libc: notice in ccgo_linux_amd64.go
 ================================================================================
 
@@ -1628,7 +1696,7 @@ OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 SUCH DAMAGE.
 
 ================================================================================
-Text 26
+Text 27
   modernc.org/libc: notice in int128.go
 ================================================================================
 
@@ -1653,28 +1721,28 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ================================================================================
-Text 27
+Text 28
   modernc.org/libc: notice in ccgo_linux_amd64.go
 ================================================================================
 
 public domain md5 implementation based on rfc1321 and libtomcrypt
 
 ================================================================================
-Text 28
+Text 29
   modernc.org/libc: notice in ccgo_linux_amd64.go
 ================================================================================
 
 public domain sha256 implementation based on fips180-3
 
 ================================================================================
-Text 29
+Text 30
   modernc.org/libc: notice in ccgo_linux_amd64.go
 ================================================================================
 
 public domain sha512 implementation based on fips180-3
 
 ================================================================================
-Text 30
+Text 31
   modernc.org/mathutil: LICENSE
 ================================================================================
 
@@ -1707,7 +1775,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
-Text 31
+Text 32
   modernc.org/memory: LICENSE
 ================================================================================
 
@@ -1740,7 +1808,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
-Text 32
+Text 33
   modernc.org/memory: LICENSE-GO
 ================================================================================
 
@@ -1773,7 +1841,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
-Text 33
+Text 34
   modernc.org/memory: LICENSE-MMAP-GO
 ================================================================================
 
@@ -1803,7 +1871,7 @@ ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
-Text 34
+Text 35
   modernc.org/sqlite: LICENSE
 ================================================================================
 
@@ -1835,7 +1903,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
-Text 35
+Text 36
   modernc.org/sqlite: LICENSE-SQLITE
 ================================================================================
 
@@ -1866,7 +1934,7 @@ public domain dedications on file. So the SQLite code base is clean and is
 uncontaminated with licensed code from other projects.
 
 ================================================================================
-Text 36
+Text 37
   modernc.org/sqlite: notice in convert.go
 ================================================================================
 
@@ -1875,7 +1943,7 @@ Use of this source code is governed by a BSD-style
 license that can be found in the LICENSE file.
 
 ================================================================================
-Text 37
+Text 38
   modernc.org/sqlite: notice in lib/sqlite.go and 9 more
 ================================================================================
 
@@ -1887,7 +1955,7 @@ May you find forgiveness for yourself and forgive others.
 May you share freely, never taking more than you give.
 
 ================================================================================
-Text 38
+Text 39
   modernc.org/sqlite: notice in lib/sqlite.go
 ================================================================================
 
@@ -1895,7 +1963,7 @@ The "printf" code that follows dates from the 1980's.  It is in
 the public domain.
 
 ================================================================================
-Text 39
+Text 40
   react (npm): LICENSE
   react-dom (npm): LICENSE
   scheduler (npm): LICENSE
@@ -1924,7 +1992,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ================================================================================
-Text 40
+Text 41
   react-aria (npm): notice in dist/private/interactions/useFocus.mjs and 5 more
 ================================================================================
 
@@ -1934,7 +2002,7 @@ NOTICE file in the root directory of this source tree.
 See https://github.com/facebook/react/tree/cc7c1aece46a6b69b41958d731e0fd27c94bfc6c/packages/react-interactions
 
 ================================================================================
-Text 41
+Text 42
   react-router (npm): LICENSE.md
 ================================================================================
 
@@ -1963,7 +2031,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ================================================================================
-Text 42
+Text 43
   rolldown (npm): LICENSE
 ================================================================================
 
@@ -1994,7 +2062,7 @@ end of terms and conditions
 The licenses of externally maintained libraries from which parts of the Software is derived are listed [here](https://github.com/rolldown/rolldown/blob/main/THIRD-PARTY-LICENSE).
 
 ================================================================================
-Text 43
+Text 44
   rolldown (npm): THIRD-PARTY-LICENSE
 ================================================================================
 
@@ -2035,7 +2103,7 @@ SOFTWARE.
 ---
 
 ================================================================================
-Text 44
+Text 45
   vite (npm): LICENSE.md
 ================================================================================
 

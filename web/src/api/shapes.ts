@@ -86,6 +86,16 @@ const orNull =
   (value): value is T | null =>
     value === null || check(value);
 
+const optional =
+  <T>(check: Check<T>): Check<T | undefined> =>
+  (value): value is T | undefined =>
+    value === undefined || check(value);
+
+const isDnssecAlgorithm: Check<8 | 10 | 13 | 14 | 15 | 16> = (
+  value,
+): value is 8 | 10 | 13 | 14 | 15 | 16 =>
+  value === 8 || value === 10 || value === 13 || value === 14 || value === 15 || value === 16;
+
 const listOf =
   <T>(check: Check<T>): Check<T[]> =>
   (value): value is T[] =>
@@ -278,9 +288,11 @@ export const isDnssec = objectOf<Dnssec>({
   next_step: orNull(
     oneOf<NonNullable<Dnssec["next_step"]>>({
       publish_ds: true,
+      wait_alg_sig: true,
       wait_zone_ttl: true,
       replace_ds: true,
       wait_ds_ttl: true,
+      wait_alg_retire: true,
       remove_ds: true,
     }),
   ),
@@ -298,6 +310,8 @@ export const isDnssec = objectOf<Dnssec>({
   keys: listOf(
     objectOf<DnssecKey>({
       key_tag: isNumber,
+      algorithm: optional(isDnssecAlgorithm),
+      key_bits: optional(isNumber),
       state: oneOf<DnssecKey["state"]>({
         active: true,
         incoming: true,

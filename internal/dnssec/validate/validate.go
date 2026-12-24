@@ -12,9 +12,13 @@
 package validate
 
 import (
+	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -22,6 +26,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/cloudflare/circl/sign/ed448"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
 )
@@ -307,15 +313,83 @@ func (v *Validator) check(algorithm byte, key, data, signature []byte) bool {
 	if f := v.algorithms[algorithm]; f != nil {
 		return f(key, data, signature)
 	}
-	if algorithm != 13 || len(key) != 64 || len(signature) != 64 { // RFC 6605, section 4
+	switch algorithm {
+	case 8, 10: // RSASHA256 / RSASHA512 (RFC 5702)
+		pub, ok := parseRSAPub(key)
+		if !ok {
+			return false
+		}
+		if algorithm == 10 {
+			h := sha512.Sum512(data)
+			return rsa.VerifyPKCS1v15(pub, crypto.SHA512, h[:], signature) == nil
+		}
+		h := sha256.Sum256(data)
+		return rsa.VerifyPKCS1v15(pub, crypto.SHA256, h[:], signature) == nil
+	case 13: // ECDSAP256SHA256 (RFC 6605)
+		if len(key) != 64 || len(signature) != 64 {
+			return false
+		}
+		public, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), append([]byte{4}, key...))
+		if err != nil {
+			return false
+		}
+		digest := sha256.Sum256(data)
+		return ecdsa.Verify(public, digest[:], new(big.Int).SetBytes(signature[:32]), new(big.Int).SetBytes(signature[32:]))
+	case 14: // ECDSAP384SHA384 (RFC 6605)
+		if len(key) != 96 || len(signature) != 96 {
+			return false
+		}
+		public, err := ecdsa.ParseUncompressedPublicKey(elliptic.P384(), append([]byte{4}, key...))
+		if err != nil {
+			return false
+		}
+		digest := sha512.Sum384(data)
+		return ecdsa.Verify(public, digest[:], new(big.Int).SetBytes(signature[:48]), new(big.Int).SetBytes(signature[48:]))
+	case 15: // ED25519 (RFC 8080)
+		if len(key) != ed25519.PublicKeySize || len(signature) != ed25519.SignatureSize {
+			return false
+		}
+		return ed25519.Verify(ed25519.PublicKey(key), data, signature)
+	case 16: // ED448 (RFC 8080)
+		if len(key) != ed448.PublicKeySize || len(signature) != ed448.SignatureSize {
+			return false
+		}
+		return ed448.Verify(ed448.PublicKey(key), data, signature, "")
+	default:
 		return false
 	}
-	public, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), append([]byte{4}, key...))
-	if err != nil {
-		return false
+}
+
+func parseRSAPub(key []byte) (*rsa.PublicKey, bool) {
+	if len(key) < 4 {
+		return nil, false
 	}
-	digest := sha256.Sum256(data)
-	return ecdsa.Verify(public, digest[:], new(big.Int).SetBytes(signature[:32]), new(big.Int).SetBytes(signature[32:]))
+	var expLen, off int
+	if key[0] != 0 {
+		expLen = int(key[0])
+		off = 1
+	} else {
+		expLen = int(binary.BigEndian.Uint16(key[1:3]))
+		off = 3
+		if expLen < 256 {
+			return nil, false
+		}
+	}
+	if expLen == 0 || expLen > 4 || off+expLen >= len(key) {
+		return nil, false
+	}
+	var e int
+	for _, b := range key[off : off+expLen] {
+		e = (e << 8) | int(b)
+	}
+	if e < 3 || e%2 == 0 {
+		return nil, false
+	}
+	n := new(big.Int).SetBytes(key[off+expLen:])
+	if n.BitLen() < 2048 || n.BitLen() > 4096 {
+		return nil, false
+	}
+	return &rsa.PublicKey{N: n, E: e}, true
 }
 
 // namesIn says where the names that go in lower case are in the data of the types of RFC 4034,
@@ -360,7 +434,7 @@ func canonicalData(t dns.Type, data []byte) ([]byte, bool) {
 
 // TrustedKeys returns the keys of a zone, from its DNSKEY records with their signatures, for a
 // Validator. ds is the data of the DS records that the zone above has. One of them, with
-// SHA-256, has to lead to a key that signs all the others (RFC 4035, section 5.2).
+// SHA-256 (type 2) or SHA-384 (type 4), has to lead to a key that signs all the others (RFC 4035, section 5.2).
 func TrustedKeys(zone dns.Name, ds [][]byte, records []dns.Record, now time.Time) ([][]byte, error) {
 	sets, err := newSets(records)
 	if err != nil {
@@ -371,10 +445,24 @@ func TrustedKeys(zone dns.Name, ds [][]byte, records []dns.Record, now time.Time
 	}
 	for _, d := range ds {
 		for _, key := range sets[0].data {
-			if len(d) != 36 || !signsZone(key) || binary.BigEndian.Uint16(d) != tagOf(key) || d[2] != key[3] || d[3] != 2 {
+			if len(d) < 4 || !signsZone(key) || binary.BigEndian.Uint16(d) != tagOf(key) || d[2] != key[3] {
 				continue
 			}
-			if digest := sha256.Sum256(append(nameOf(zone).wire(), key...)); string(digest[:]) != string(d[4:]) {
+			wire := append(nameOf(zone).wire(), key...)
+			var matched bool
+			switch d[3] {
+			case 2:
+				if len(d) == 4+sha256.Size {
+					digest := sha256.Sum256(wire)
+					matched = string(digest[:]) == string(d[4:])
+				}
+			case 4:
+				if len(d) == 4+sha512.Size384 {
+					digest := sha512.Sum384(wire)
+					matched = string(digest[:]) == string(d[4:])
+				}
+			}
+			if !matched {
 				continue
 			}
 			v := Validator{Zone: zone, Keys: [][]byte{key}, Now: now}

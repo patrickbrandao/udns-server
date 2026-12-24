@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	queue "container/heap"
-	"crypto/sha256"
 	"errors"
 	"slices"
 	"strings"
@@ -157,16 +156,22 @@ type Signing struct {
 //
 // Start does not look at the time: see Renew.
 func Start(zone *dns.Zone, c Config, old *Zone) (*Signing, error) {
-	return start(zone, c, old, hashName)
+	return start(zone, c, nil, old, hashName)
+}
+
+// StartWithPublished is Start when the set of DNSKEY records published in the apex differs from
+// c.Keys (for example during step 1 and step 4 of a conservative Algorithm Rollover, RFC 6781 §4.1.4).
+func StartWithPublished(zone *dns.Zone, c Config, published []PublicKey, old *Zone) (*Signing, error) {
+	return start(zone, c, published, old, hashName)
 }
 
 // Restart is Start for a zone that has changed, or that is to be signed in another way, before its
 // signatures were all made: the ones that were and that are still right are kept.
 func (s *Signing) Restart(zone *dns.Zone, c Config) (*Signing, error) {
-	return start(zone, c, s.z, hashName)
+	return start(zone, c, nil, s.z, hashName)
 }
 
-func start(zone *dns.Zone, c Config, old *Zone, hash func(dns.Name) hash) (*Signing, error) {
+func start(zone *dns.Zone, c Config, published []PublicKey, old *Zone, hash func(dns.Name) hash) (*Signing, error) {
 	z := &Zone{zone: zone, name: zone.Name().Lower()}
 	for _, k := range c.Keys {
 		if slices.Contains(z.keys, k.public) {
@@ -174,7 +179,11 @@ func start(zone *dns.Zone, c Config, old *Zone, hash func(dns.Name) hash) (*Sign
 		}
 		z.keys = append(z.keys, k.public)
 	}
-	if err := checkApex(zone, c.Denial, z.keys); err != nil {
+	requiredPublished := z.keys
+	if len(published) > 0 {
+		requiredPublished = published
+	}
+	if err := checkApex(zone, c.Denial, z.keys, requiredPublished); err != nil {
 		return nil, err
 	}
 	if old != nil && old.zone == zone && old.chain.denial == c.Denial {
@@ -187,19 +196,21 @@ func start(zone *dns.Zone, c Config, old *Zone, hash func(dns.Name) hash) (*Sign
 		z.keep(old)
 	}
 	s := &Signing{z: z, keys: slices.Clone(c.Keys)}
-	for _, place := range z.signatures.at {
+	wantBytes := 0
+	for idx, place := range z.signatures.at {
 		if place == 0 {
 			s.missing++
+			wantBytes += 2 + signerAt + z.keys[idx%len(z.keys)].SignatureBytes()
 		}
 	}
-	s.add = adder{&z.signatures, len(z.signatures.blocks), s.missing}
+	s.add = adder{to: &z.signatures, first: len(z.signatures.blocks), wantBytes: wantBytes}
 	return s, nil
 }
 
 // checkApex checks that the zone has what ApexSets makes.
-func checkApex(zone *dns.Zone, d Denial, keys []PublicKey) error {
+func checkApex(zone *dns.Zone, d Denial, signingKeys, requiredPublished []PublicKey) error {
 	switch {
-	case len(keys) == 0:
+	case len(signingKeys) == 0:
 		return ErrNoKey
 	case d != NSEC && zone.Name().Len() > maxNSEC3Zone:
 		return ErrZoneName
@@ -222,7 +233,7 @@ func checkApex(zone *dns.Zone, d Denial, keys []PublicKey) error {
 			}
 		}
 	}
-	for _, k := range keys {
+	for _, k := range requiredPublished {
 		if !published[string(k.AppendData(nil))] {
 			return ErrApex
 		}
@@ -342,7 +353,7 @@ func (s *Signing) Renew(now time.Time, within time.Duration, limit int) (left in
 	first := make(dueHeap, 0, min(limit, len(s.z.signatures.at)))
 	for i := range s.z.signatures.at {
 		sig := s.z.signatures.get(i)
-		if sig == nil {
+		if len(sig.data) < signerAt {
 			continue
 		}
 		d := due{sig.TimeLeft(now), i}
@@ -357,12 +368,14 @@ func (s *Signing) Renew(now time.Time, within time.Duration, limit int) (left in
 		}
 		left++
 	}
+	wantBytes := 0
 	for _, d := range first {
 		s.z.signatures.at[d.at] = 0
 		s.next = min(s.next, d.at)
+		wantBytes += 2 + signerAt + s.z.keys[d.at%len(s.z.keys)].SignatureBytes()
 	}
 	s.missing += len(first)
-	s.add.want = s.missing
+	s.add.wantBytes += wantBytes
 	return left - len(first)
 }
 
@@ -383,15 +396,15 @@ func (h dueHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
 func (h *dueHeap) Push(d any)        { *h = append(*h, d.(due)) } //nolint:errcheck,forcetypeassert // only Renew uses it
 func (h *dueHeap) Pop() any          { return nil }               // never used
 
-// sign makes a signature (RFC 4034, section 3.1.8.1; RFC 6605, section 4).
+// sign makes a signature (RFC 4034, section 3.1.8.1; RFC 5702; RFC 6605; RFC 8080).
 func (s *Signing) sign(at int, now time.Time) error {
 	z := s.z
 	item, key := at/len(z.keys), s.keys[at%len(z.keys)]
-	var sig Signature
+	var head [signerAt]byte
 	if item < len(z.owned) {
 		set := z.zone.Set(int(z.owned[item]))
-		sig = newSignature(set.Type, set.TTL, signedLabels(set.Name), now, key.public.tag)
-		s.buf = z.name.AppendWire(append(s.buf[:0], sig[:signerAt]...))
+		writeSignatureHeader(head[:], set.Type, key.public.algorithm, set.TTL, signedLabels(set.Name), now, key.public.tag)
+		s.buf = z.name.AppendWire(append(s.buf[:0], head[:]...))
 		s.buf = set.AppendCanonical(s.buf)
 	} else {
 		link := item - len(z.owned)
@@ -400,16 +413,15 @@ func (s *Signing) sign(at int, now time.Time) error {
 		if z.chain.denial == NSEC {
 			labels = signedLabels(z.chain.named[link].name)
 		}
-		sig = newSignature(z.chain.denial.Type(), z.chain.ttl, labels, now, key.public.tag)
-		s.buf = z.name.AppendWire(append(s.buf[:0], sig[:signerAt]...))
+		writeSignatureHeader(head[:], z.chain.denial.Type(), key.public.algorithm, z.chain.ttl, labels, now, key.public.tag)
+		s.buf = z.name.AppendWire(append(s.buf[:0], head[:]...))
 		s.buf = z.chain.appendLinkRecord(s.buf, z.name, link)
 	}
-	value, err := key.sign(sha256.Sum256(s.buf))
+	value, err := key.sign(s.buf)
 	if err != nil {
 		return err
 	}
-	copy(sig[signerAt:], value[:])
-	s.add.add(at, &sig)
+	s.add.add(at, head[:], value)
 	return nil
 }
 

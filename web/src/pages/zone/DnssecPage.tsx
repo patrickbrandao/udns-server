@@ -33,6 +33,35 @@ const denials = [
   { value: "nsec", label: "NSEC", hint: "Smaller answers. Anybody can list every name." },
 ] as const;
 
+const algorithms = [
+  { value: "13", label: "13 — ECDSA P-256 / SHA-256 (default)" },
+  { value: "14", label: "14 — ECDSA P-384 / SHA-384" },
+  { value: "15", label: "15 — Ed25519" },
+  { value: "16", label: "16 — Ed448" },
+  { value: "8", label: "8 — RSA / SHA-256" },
+  { value: "10", label: "10 — RSA / SHA-512" },
+];
+
+const rsaKeyBits = [
+  { value: "2048", label: "2048 bits (default)" },
+  { value: "3072", label: "3072 bits" },
+  { value: "4096", label: "4096 bits" },
+];
+
+const algorithmLabels: Record<number, string> = {
+  8: "RSA/SHA-256",
+  10: "RSA/SHA-512",
+  13: "ECDSA P-256/SHA-256",
+  14: "ECDSA P-384/SHA-384",
+  15: "Ed25519",
+  16: "Ed448",
+};
+
+const digestTypeLabels: Record<number, string> = {
+  2: "SHA-256",
+  4: "SHA-384",
+};
+
 const dsTtls = [
   { value: "3600", label: "1 hour" },
   { value: "21600", label: "6 hours" },
@@ -47,7 +76,7 @@ interface Question {
   done: string;
   look: "danger" | "primary";
   /** Extra field the action needs. */
-  asks?: "denial" | "ds_ttl";
+  asks?: "denial" | "ds_ttl" | "enable" | "roll";
   body: ReactNode;
 }
 
@@ -67,12 +96,24 @@ export function DnssecPage() {
   );
   const [question, setQuestion] = useState<Question>();
   const [denial, setDenial] = useState<Denial>("nsec3");
+  const [algorithm, setAlgorithm] = useState("13");
+  const [keyBits, setKeyBits] = useState("2048");
   const [dsTtl, setDsTtl] = useState("86400");
   const [secretMissing, setSecretMissing] = useState(false);
   const [lostPrivate, setLostPrivate] = useState(false);
 
   const ask = (next: Question) => {
     setDenial(resource.data?.denial === "nsec3" && next.action === "set-denial" ? "nsec" : "nsec3");
+    const activeAlg = resource.data?.keys[0]?.algorithm;
+    setAlgorithm(next.action === "roll-key" && activeAlg !== undefined ? String(activeAlg) : "13");
+    const activeBits = resource.data?.keys[0]?.key_bits;
+    setKeyBits(
+      next.action === "roll-key" &&
+        (activeAlg === 8 || activeAlg === 10) &&
+        activeBits !== undefined
+        ? String(activeBits)
+        : "2048",
+    );
     setDsTtl("86400");
     setSecretMissing(false);
     setLostPrivate(false);
@@ -148,8 +189,20 @@ export function DnssecPage() {
                   question.action === "confirm-ds" || question.action === "confirm-ds-removed";
                 let next;
                 try {
+                  const isRsa = algorithm === "8" || algorithm === "10";
+                  const algNum = Number(algorithm) as 8 | 10 | 13 | 14 | 15 | 16;
+                  const bitsNum = Number(keyBits) as 2048 | 3072 | 4096;
                   next = await api.dnssecAction(zone.name, question.action, state.version, {
-                    ...(question.asks === "denial" ? { denial } : {}),
+                    ...(question.asks === "denial" || question.asks === "enable" ? { denial } : {}),
+                    ...(question.asks === "enable" && algNum !== 13 ? { algorithm: algNum } : {}),
+                    ...(question.asks === "roll" &&
+                    state.keys[0]?.algorithm !== undefined &&
+                    algNum !== state.keys[0].algorithm
+                      ? { algorithm: algNum }
+                      : {}),
+                    ...((question.asks === "enable" || question.asks === "roll") && isRsa
+                      ? { algorithm: algNum, key_bits: bitsNum }
+                      : {}),
                     ...(question.asks === "ds_ttl" ? { ds_ttl: Number(dsTtl) } : {}),
                     ...(canRecover && lostPrivate ? { lost_private: true } : {}),
                   });
@@ -177,7 +230,7 @@ export function DnssecPage() {
               }}
             >
               {question.body}
-              {question.asks === "denial" && (
+              {(question.asks === "denial" || question.asks === "enable") && (
                 <>
                   {state.warnings
                     .filter((warning) => warning.field === "denial")
@@ -196,6 +249,24 @@ export function DnssecPage() {
                       setDenial(value as Denial);
                     }}
                   />
+                </>
+              )}
+              {(question.asks === "enable" || question.asks === "roll") && (
+                <>
+                  <SelectField
+                    label="Algorithm"
+                    value={algorithm}
+                    options={algorithms}
+                    onChange={setAlgorithm}
+                  />
+                  {(algorithm === "8" || algorithm === "10") && (
+                    <SelectField
+                      label="RSA key size"
+                      value={keyBits}
+                      options={rsaKeyBits}
+                      onChange={setKeyBits}
+                    />
+                  )}
                 </>
               )}
               {question.asks === "ds_ttl" && (
@@ -311,7 +382,7 @@ const questions = {
     button: "Sign the zone",
     done: "The zone is signed. Now add the DS at the registrar.",
     look: "primary",
-    asks: "denial",
+    asks: "enable",
     body: <p>A key is created for this zone, and every server signs its answers with it.</p>,
   },
   confirmDs: {
@@ -342,6 +413,7 @@ const questions = {
     button: "Start the change",
     done: "The key change started.",
     look: "primary",
+    asks: "roll",
     body: (
       <p>
         It takes from some hours to a few days, and you will replace the DS at the registrar in the
@@ -453,8 +525,11 @@ function Actions({ state, onAsk }: { state: Dnssec; onAsk: (question: Question) 
 
 /** Where the change of key is, in the list of steps. */
 function stepOf({ next_step }: Dnssec): number {
+  if (next_step === "wait_alg_sig") return 1;
   if (next_step === "wait_zone_ttl") return 2;
-  return next_step === "replace_ds" ? 3 : 4;
+  if (next_step === "replace_ds") return 3;
+  if (next_step === "wait_alg_retire") return 5;
+  return 4;
 }
 
 function Steps({ state }: { state: Dnssec }) {
@@ -512,8 +587,8 @@ function DsCard({ ds, zone, title }: { ds: DsRecord; zone: Untrusted; title: str
   const record = joined`${zone}. IN DS ${ds.record}`;
   const parts = [
     { label: "Key tag", value: String(key_tag) },
-    { label: "Algorithm", value: String(algorithm), note: "ECDSA P-256/SHA-256" },
-    { label: "Digest type", value: String(digest_type), note: "SHA-256" },
+    { label: "Algorithm", value: String(algorithm), note: algorithmLabels[algorithm] },
+    { label: "Digest type", value: String(digest_type), note: digestTypeLabels[digest_type] },
     { label: "Digest", value: digest },
   ];
   const which = title === undefined ? "" : ds.use === "new" ? "new " : "present ";

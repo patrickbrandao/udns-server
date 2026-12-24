@@ -190,31 +190,31 @@ func testDNSSECLife(t *testing.T) {
 	state("awaiting_ds wait_zone_ttl nsec [disable set-denial] active", first).wantIn("wait_until", look)
 	x.step(root, confirm, object{}).want(409, later).wantIn("available_at", look)
 	pass(2 * look)
-	state("awaiting_ds publish_ds nsec [confirm-ds disable set-denial] active+current",
+	state("awaiting_ds publish_ds nsec [confirm-ds disable set-denial] active+current+current",
 		map[store.DNSSECAction]string{enable: wrong, roll: wrong, cancel: wrong, removed: wrong})
-	act(denial, object{"denial": "nsec3"}).wantState("awaiting_ds publish_ds nsec3 [confirm-ds disable set-denial] active+current")
+	act(denial, object{"denial": "nsec3"}).wantState("awaiting_ds publish_ds nsec3 [confirm-ds disable set-denial] active+current+current")
 	active := map[store.DNSSECAction]string{enable: wrong, confirm: wrong, cancel: wrong, removed: wrong}
-	act(confirm, object{}).wantState("active <nil> nsec3 [roll-key disable set-denial] active+current")
-	state("active <nil> nsec3 [roll-key disable set-denial] active+current", active)
+	act(confirm, object{}).wantState("active <nil> nsec3 [roll-key disable set-denial] active+current+current")
+	state("active <nil> nsec3 [roll-key disable set-denial] active+current+current", active)
 
 	// A change of key that is given up, and another one to the end. The key of the first one stays as a spare one.
 	rolling := map[store.DNSSECAction]string{enable: wrong, confirm: later, roll: wrong, disable: wrong, removed: wrong, denial: wrong}
-	act(roll, object{}).wantState("rolling wait_zone_ttl nsec3 [cancel] incoming outgoing+current").wantIn("wait_until", 5*time.Minute)
-	state("rolling wait_zone_ttl nsec3 [cancel] incoming outgoing+current", rolling)
-	act(cancel, object{}).wantState("active <nil> nsec3 [roll-key disable set-denial] active+current spare")
-	state("active <nil> nsec3 [roll-key disable set-denial] active+current spare", active)
-	act(roll, object{}).wantState("rolling wait_zone_ttl nsec3 [cancel] incoming outgoing+current spare")
-	pass(5*time.Minute + look)
+	act(roll, object{}).wantState("rolling wait_zone_ttl nsec3 [cancel] incoming outgoing+current+current").wantIn("wait_until", 5*time.Minute+dnssec.PropagationDelay)
+	state("rolling wait_zone_ttl nsec3 [cancel] incoming outgoing+current+current", rolling)
+	act(cancel, object{}).wantState("active <nil> nsec3 [roll-key disable set-denial] active+current+current spare")
+	state("active <nil> nsec3 [roll-key disable set-denial] active+current+current spare", active)
+	act(roll, object{}).wantState("rolling wait_zone_ttl nsec3 [cancel] incoming outgoing+current+current spare")
+	pass(5*time.Minute + dnssec.PropagationDelay + look)
 	replace := map[store.DNSSECAction]string{enable: wrong, roll: wrong, disable: wrong, removed: wrong, denial: wrong}
-	state("rolling replace_ds nsec3 [confirm-ds cancel] incoming+new outgoing+current spare", replace)
-	act(confirm, object{"ds_ttl": 3600}).wantIn("wait_until", time.Hour)
+	state("rolling replace_ds nsec3 [confirm-ds cancel] incoming+new+new outgoing+current+current spare", replace)
+	act(confirm, object{"ds_ttl": 3600}).wantIn("wait_until", time.Hour+dnssec.PropagationDelay)
 	ending := map[store.DNSSECAction]string{enable: wrong, confirm: wrong, roll: later, cancel: wrong, disable: later, removed: wrong, denial: later}
-	state("rolling wait_ds_ttl nsec3 [] incoming+current outgoing outgoing", ending)
-	pass(time.Hour - look)
-	state("rolling wait_ds_ttl nsec3 [] incoming+current outgoing outgoing", ending).wantIn("wait_until", look)
+	state("rolling wait_ds_ttl nsec3 [] incoming+current+current outgoing outgoing", ending)
+	pass(time.Hour + dnssec.PropagationDelay - look)
+	state("rolling wait_ds_ttl nsec3 [] incoming+current+current outgoing outgoing", ending).wantIn("wait_until", look)
 	x.step(root, disable, object{}).want(409, later).wantIn("available_at", look)
 	pass(2 * look)
-	state("active <nil> nsec3 [roll-key disable set-denial] active+current", active)
+	state("active <nil> nsec3 [roll-key disable set-denial] active+current+current", active)
 
 	// Nothing ends while the removal of the DS is not confirmed, and nobody else can say so.
 	act(disable, object{})
@@ -225,7 +225,7 @@ func testDNSSECLife(t *testing.T) {
 	if !signed() {
 		t.Error("the zone lost its signatures without a confirmation")
 	}
-	act(cancel, object{}).wantState("active <nil> nsec3 [roll-key disable set-denial] active+current")
+	act(cancel, object{}).wantState("active <nil> nsec3 [roll-key disable set-denial] active+current+current")
 	act(disable, object{})
 	act(removed, object{"ds_ttl": 1800}).wantIn("wait_until", 35*time.Minute) // and the TTL of the DNSKEY records
 	last := map[store.DNSSECAction]string{enable: later, confirm: wrong, roll: wrong, cancel: wrong, disable: wrong, removed: wrong, denial: wrong}
@@ -384,7 +384,12 @@ func TestDNSSECOptions(t *testing.T) {
 		{"cancel", object{"lost_private": true}, "lost_private: The action cancel does not take it."},
 		{"disable", object{"ds_ttl": 1}, "ds_ttl: The action disable does not take it."},
 		{"disable", object{"lost_private": true}, "lost_private: The action disable does not take it."},
-		{"disable", object{"confirmed": true}, "<nil>: There is a field that does not exist. This request has: denial, ds_ttl, lost_private."},
+		{"enable", object{"algorithm": 5}, "algorithm: Must be one of 8, 10, 13, 14, 15, or 16."},
+		{"enable", object{"algorithm": 1}, "algorithm: Must be one of 8, 10, 13, 14, 15, or 16."},
+		{"enable", object{"algorithm": 7}, "algorithm: Must be one of 8, 10, 13, 14, 15, or 16."},
+		{"enable", object{"algorithm": 8, "key_bits": 1024}, "key_bits: Must be 2048, 3072, or 4096."},
+		{"enable", object{"algorithm": 15, "key_bits": 2048}, "key_bits: Only applies to RSA algorithms (8 and 10)."},
+		{"disable", object{"confirmed": true}, "<nil>: There is a field that does not exist. This request has: algorithm, denial, ds_ttl, key_bits, lost_private."},
 	} {
 		if got := ask(c.action, c.body).want(422, "invalid_request").field(); got != c.want {
 			t.Errorf("%s %v: %q, want %q", c.action, c.body, got, c.want)
@@ -735,4 +740,80 @@ func TestDNSSECLongZoneNameNSEC3(t *testing.T) {
 	if !strings.Contains(msg, "222 bytes") || !strings.Contains(msg, "NSEC") {
 		t.Errorf("notSignedText(ErrZoneName) = %q, want guidance about 222 bytes and NSEC", msg)
 	}
+}
+
+func TestDNSSECF12AlgorithmsAndRollover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		x := newTester(t)
+		x.addZone("alg.example")
+		admin := x.signedIn("admin", true, false)
+		pass := func(d time.Duration) { time.Sleep(d); synctest.Wait() }
+
+		// Enable with Ed25519 (algorithm 15).
+		st := x.do(call{method: get, path: "/zones/alg.example/dnssec", session: admin}).want(200, "")
+		enabled := x.do(call{
+			method: post, path: "/zones/alg.example/dnssec/enable", session: admin,
+			ifMatch: st.text("version"), body: object{"algorithm": 15, "denial": "nsec3"},
+		}).want(200, "")
+		keys, _ := enabled.body["keys"].([]any)
+		algVal, _ := objectOf(keys[0])["algorithm"].(float64)
+		if len(keys) != 1 || int(algVal) != 15 {
+			t.Fatalf("expected algorithm 15 key, got %s", enabled.raw)
+		}
+
+		// Wait ZoneTTL (5m) -> publish_ds with SHA-256 (2) and SHA-384 (4) DS records.
+		pass(5*time.Minute + 10*time.Second)
+		pub := x.do(call{method: get, path: "/zones/alg.example/dnssec", session: admin}).want(200, "")
+		dsList, _ := pub.body["ds"].([]any)
+		if len(dsList) != 2 {
+			t.Fatalf("expected 2 DS records, got %d (%s)", len(dsList), pub.raw)
+		}
+		dt0, _ := objectOf(dsList[0])["digest_type"].(float64)
+		dt1, _ := objectOf(dsList[1])["digest_type"].(float64)
+		if int(dt0) != 2 || int(dt1) != 4 {
+			t.Fatalf("unexpected DS digest types: %s", pub.raw)
+		}
+		confirmed := x.do(call{
+			method: post, path: "/zones/alg.example/dnssec/confirm-ds", session: admin,
+			ifMatch: pub.text("version"), body: object{},
+		}).want(200, "")
+
+		// Start conservative Algorithm Rollover from Ed25519 (15) to Ed448 (16).
+		rolling := x.do(call{
+			method: post, path: "/zones/alg.example/dnssec/roll-key", session: admin,
+			ifMatch: confirmed.text("version"), body: object{"algorithm": 16},
+		}).want(200, "")
+		if rolling.text("next_step") != "wait_alg_sig" {
+			t.Fatalf("expected wait_alg_sig, got %s", rolling.raw)
+		}
+		// Step 1 -> Step 2 (wait_zone_ttl) -> Step 3 (replace_ds)
+		pass(6*time.Minute + 15*time.Second)
+		step2 := x.do(call{method: get, path: "/zones/alg.example/dnssec", session: admin}).want(200, "")
+		if step2.text("next_step") != "wait_zone_ttl" {
+			t.Fatalf("expected wait_zone_ttl, got %s", step2.raw)
+		}
+		pass(6*time.Minute + 15*time.Second)
+		step3 := x.do(call{method: get, path: "/zones/alg.example/dnssec", session: admin}).want(200, "")
+		if step3.text("next_step") != "replace_ds" {
+			t.Fatalf("expected replace_ds, got %s", step3.raw)
+		}
+		step4 := x.do(call{
+			method: post, path: "/zones/alg.example/dnssec/confirm-ds", session: admin,
+			ifMatch: step3.text("version"), body: object{"ds_ttl": 60},
+		}).want(200, "")
+		if step4.text("next_step") != "wait_ds_ttl" {
+			t.Fatalf("expected wait_ds_ttl, got %s", step4.raw)
+		}
+		pass(2*time.Minute + 15*time.Second)
+		retire := x.do(call{method: get, path: "/zones/alg.example/dnssec", session: admin}).want(200, "")
+		if retire.text("next_step") != "wait_alg_retire" {
+			t.Fatalf("expected wait_alg_retire, got %s", retire.raw)
+		}
+		pass(6*time.Minute + 15*time.Second)
+		done := x.do(call{method: get, path: "/zones/alg.example/dnssec", session: admin}).want(200, "")
+		doneKeys, _ := done.body["keys"].([]any)
+		if done.text("state") != "active" || len(doneKeys) != 1 {
+			t.Fatalf("expected active with 1 alg-16 key, got %s", done.raw)
+		}
+	})
 }

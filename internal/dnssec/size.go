@@ -8,12 +8,13 @@ type Size struct {
 	Sets, Links int
 	denial      Denial
 	keys        int
+	sigBytes    int // sum of per-signature entry bytes across all keys, or 0 for default P-256
 }
 
 // SizeOf returns the size of a zone signed with that denial and that number of keys. It neither hashes a name
 // nor signs: it takes some milliseconds for fifty thousand names.
 func SizeOf(zone *dns.Zone, d Denial, keys int) Size {
-	s := Size{denial: d, keys: keys}
+	s := Size{denial: d, keys: keys, sigBytes: keys * SignatureSize}
 	for i := range zone.NumNames() {
 		n := zone.NameAt(i)
 		if n.Place == dns.Delegated {
@@ -32,9 +33,23 @@ func SizeOf(zone *dns.Zone, d Denial, keys int) Size {
 	return s
 }
 
+// SizeOfKeys is SizeOf with exact per-key signature sizes (for RSA, P-384, Ed448, etc.).
+func SizeOfKeys(zone *dns.Zone, d Denial, keys []PublicKey) Size {
+	s := SizeOf(zone, d, len(keys))
+	s.sigBytes = 0
+	for _, k := range keys {
+		s.sigBytes += 2 + signerAt + k.SignatureBytes()
+	}
+	return s
+}
+
 // Size returns the size of the zone.
 func (z *Zone) Size() Size {
-	return Size{Sets: len(z.owned), Links: z.chain.len(), denial: z.chain.denial, keys: len(z.keys)}
+	s := Size{Sets: len(z.owned), Links: z.chain.len(), denial: z.chain.denial, keys: len(z.keys)}
+	for _, k := range z.keys {
+		s.sigBytes += 2 + signerAt + k.SignatureBytes()
+	}
+	return s
 }
 
 // Signatures returns how many signatures the zone has.
@@ -45,12 +60,23 @@ const (
 	linkSize = 24 // hashedLink and, with NSEC, namedLink
 	// PlaceSize is for the place of each signature, in signatureStore.at, and of each set, in layout.owned.
 	PlaceSize = 4
-	// SignatureSize is for each signature, besides its place.
-	SignatureSize = signatureLen
+	// SignatureSize is the baseline byte size per signature for ECDSA P-256, besides its place.
+	SignatureSize = 2 + signatureLen
 )
+
+// AverageSignatureBytes returns the average stored byte size per signature for this Size.
+func (s Size) AverageSignatureBytes() int64 {
+	if s.keys == 0 || s.sigBytes == 0 {
+		return SignatureSize
+	}
+	return int64((s.sigBytes + s.keys - 1) / s.keys)
+}
 
 // Memory returns how many bytes the signed zone takes, besides its records.
 func (s Size) Memory() int64 {
+	if s.sigBytes > 0 {
+		return int64(s.Sets+s.Links)*int64(s.sigBytes) + s.Index()
+	}
 	return int64(s.Signatures())*SignatureSize + s.Index()
 }
 

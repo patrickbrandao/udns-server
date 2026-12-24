@@ -796,3 +796,53 @@ func TestDNSSECPrivateHidden(t *testing.T) {
 	}
 	t.Logf("%d texts", seen)
 }
+
+func TestDNSSECAlgorithmRolloverAndAddWait(t *testing.T) {
+	if (&DNSSEC{State: DNSSECActive}).AlgorithmRollover() {
+		t.Fatal("active zone must not report AlgorithmRollover")
+	}
+	if (&DNSSEC{State: DNSSECRolling, Keys: []DNSSECKey{{Role: KeyIncoming, Algorithm: 15}}}).AlgorithmRollover() {
+		t.Fatal("single key must not report AlgorithmRollover")
+	}
+	if (&DNSSEC{
+		State: DNSSECRolling,
+		Keys: []DNSSECKey{
+			{Role: KeyIncoming, Algorithm: 13},
+			{Role: KeyOutgoing, Algorithm: 13},
+		},
+	}).AlgorithmRollover() {
+		t.Fatal("same-algorithm rollover must not report AlgorithmRollover")
+	}
+	if !(&DNSSEC{
+		State: DNSSECRolling,
+		Keys: []DNSSECKey{
+			{Role: KeyIncoming, Algorithm: 15},
+			{Role: KeyOutgoing, Algorithm: 13},
+		},
+	}).AlgorithmRollover() {
+		t.Fatal("cross-algorithm rollover must report AlgorithmRollover")
+	}
+
+	s := newServer(t)
+	w := Wait{Zone: testZoneKey, ID: "ds-shown", Elapsed: time.Second, Total: 5 * time.Second}
+	if err := s.AddWait(t.Context(), w); err != nil {
+		t.Fatalf("AddWait: %v", err)
+	}
+	// Second insert with same key must be ignored cleanly.
+	if err := s.AddWait(t.Context(), w); err != nil {
+		t.Fatalf("AddWait duplicate: %v", err)
+	}
+	waits, err := s.Waits(t.Context())
+	if err != nil {
+		t.Fatalf("Waits: %v", err)
+	}
+	found := false
+	for _, got := range waits {
+		if got.ID == w.ID && got.Zone == w.Zone && got.Elapsed == w.Elapsed && got.Total == w.Total {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected wait %+v in %+v", w, waits)
+	}
+}

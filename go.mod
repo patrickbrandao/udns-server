@@ -3,6 +3,7 @@ module github.com/patrickbrandao/udns-server
 go 1.27.5
 
 require (
+	github.com/cloudflare/circl v1.6.5
 	go.yaml.in/yaml/v4 v4.0.0
 	golang.org/x/crypto v0.61.0
 	modernc.org/sqlite v1.64.0

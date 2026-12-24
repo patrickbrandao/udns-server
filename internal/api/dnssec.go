@@ -39,10 +39,12 @@ type dnssecView struct {
 
 // keyView is the schema DnssecKey of the contract.
 type keyView struct {
-	Tag     uint16    `json:"key_tag"`
-	State   string    `json:"state"`
-	Created time.Time `json:"created_at"`
-	DNSKEY  string    `json:"dnskey"`
+	Tag       uint16    `json:"key_tag"`
+	Algorithm uint8     `json:"algorithm,omitempty"`
+	KeyBits   int       `json:"key_bits,omitempty"`
+	State     string    `json:"state"`
+	Created   time.Time `json:"created_at"`
+	DNSKEY    string    `json:"dnskey"`
 }
 
 // dsView is the schema DsRecord of the contract.
@@ -85,10 +87,18 @@ func viewDNSSEC(zone dns.Name, st *server.DNSSECStatus) *dnssecView {
 		v.Actions = append(v.Actions, string(a))
 	}
 	for _, k := range st.Keys {
-		if _, err := dnssec.ParsePublicKey(k.DNSKEY); err != nil {
+		pub, err := dnssec.ParsePublicKey(k.DNSKEY)
+		if err != nil {
 			continue // another version of the server made it: the warnings say that the zone is not signed
 		}
-		v.Keys = append(v.Keys, keyView{Tag: k.Tag, State: string(k.Role), Created: k.Created.UTC(), DNSKEY: string(dns.AppendData(nil, dns.TypeDNSKEY, k.DNSKEY))})
+		v.Keys = append(v.Keys, keyView{
+			Tag:       k.Tag,
+			Algorithm: pub.Algorithm(),
+			KeyBits:   pub.KeyBits(),
+			State:     string(k.Role),
+			Created:   k.Created.UTC(),
+			DNSKEY:    string(dns.AppendData(nil, dns.TypeDNSKEY, k.DNSKEY)),
+		})
 	}
 	for _, ds := range st.DS {
 		use := "current"
@@ -161,23 +171,48 @@ func (a *API) getDNSSEC(r *request) (reply, error) {
 
 // dnssecActions are the ones of the contract, with the fields that each one takes.
 var dnssecActions = map[store.DNSSECAction][]string{
-	store.EnableDNSSEC: {"denial"}, store.ConfirmDS: {"ds_ttl", "lost_private"}, store.RollDNSSECKey: nil, store.CancelDNSSEC: nil, store.DisableDNSSEC: nil,
+	store.EnableDNSSEC: {"denial", "algorithm", "key_bits"}, store.ConfirmDS: {"ds_ttl", "lost_private"},
+	store.RollDNSSECKey: {"algorithm", "key_bits"}, store.CancelDNSSEC: nil, store.DisableDNSSEC: nil,
 	store.ConfirmDSRemoved: {"ds_ttl", "lost_private"}, store.SetDenial: {"denial"},
 }
 
 // readDNSSECOptions reads the body of an action.
-func readDNSSECOptions(f *form, action store.DNSSECAction) (denial store.Denial, dsTTL uint32, lostPrivate bool) {
+func readDNSSECOptions(f *form, action store.DNSSECAction) (denial store.Denial, algorithm uint8, keyBits int, dsTTL uint32, lostPrivate bool) {
 	takes := dnssecActions[action]
-	for _, name := range []string{"denial", "ds_ttl", "lost_private"} {
+	for _, name := range []string{"denial", "algorithm", "key_bits", "ds_ttl", "lost_private"} {
 		if f.has(name) && !slices.Contains(takes, name) {
 			f.fail(name, "The action %s does not take it.", action)
 		}
 	}
 	if len(f.findings) > 0 {
-		return "", 0, false
+		return "", 0, 0, 0, false
 	}
 	if action == store.SetDenial || f.has("denial") {
 		denial = store.Denial(f.word("denial", string(store.DenialNSEC3), string(store.DenialNSEC)))
+	}
+	if f.has("algorithm") {
+		algVal := f.integer("algorithm", 255, 0)
+		if len(f.findings) == 0 {
+			alg := byte(algVal & 0xff)
+			if !dnssec.SupportedAlgorithm(alg) {
+				f.fail("algorithm", "Must be one of 8, 10, 13, 14, 15, or 16.")
+			} else {
+				algorithm = alg
+			}
+		}
+	}
+	if f.has("key_bits") {
+		bitsVal := int(f.integer("key_bits", dnssec.MaxRSABits, 0))
+		if len(f.findings) == 0 {
+			switch {
+			case bitsVal != 2048 && bitsVal != 3072 && bitsVal != 4096:
+				f.fail("key_bits", "Must be 2048, 3072, or 4096.")
+			case algorithm != 0 && !dnssec.IsRSA(algorithm):
+				f.fail("key_bits", "Only applies to RSA algorithms (8 and 10).")
+			default:
+				keyBits = bitsVal
+			}
+		}
 	}
 	if f.has("ds_ttl") {
 		if dsTTL = f.integer("ds_ttl", maxDSTTL, 0); dsTTL == 0 && len(f.findings) == 0 {
@@ -187,7 +222,7 @@ func readDNSSECOptions(f *form, action store.DNSSECAction) (denial store.Denial,
 	if f.has("lost_private") {
 		lostPrivate = f.boolean("lost_private")
 	}
-	return denial, dsTTL, lostPrivate
+	return denial, algorithm, keyBits, dsTTL, lostPrivate
 }
 
 // actOnDNSSEC takes a step. What may take the zone away from who checks it, which is to delete a key or its signatures, is
@@ -201,7 +236,7 @@ func (a *API) actOnDNSSEC(r *request) (reply, error) {
 	if err != nil {
 		return reply{}, err
 	}
-	denial, dsTTL, lostPrivate := readDNSSECOptions(f, action)
+	denial, algorithm, keyBits, dsTTL, lostPrivate := readDNSSECOptions(f, action)
 	if err := f.done(); err != nil {
 		return reply{}, err
 	}
@@ -213,7 +248,7 @@ func (a *API) actOnDNSSEC(r *request) (reply, error) {
 	}
 	by, zone := r.caller.Edit(), store.ZoneKey(r.zone)
 	result, err := a.Signer.Change(r, store.DNSSECChange{Author: by.Author, Source: by.Source, Zone: zone, Base: r.base, Action: action,
-		Denial: denial, DSTTL: dsTTL, LostPrivate: lostPrivate, Allowed: allowed})
+		Denial: denial, Algorithm: algorithm, KeyBits: keyBits, DSTTL: dsTTL, LostPrivate: lostPrivate, Allowed: allowed})
 	if err != nil {
 		return reply{}, a.dnssecProblem(r, action, err)
 	}
@@ -245,6 +280,15 @@ func (a *API) dnssecProblem(r *request, action store.DNSSECAction, err error) er
 		}
 		return waiting(detail, e.Until)
 	}
+	if errors.Is(err, dnssec.ErrUnsupportedAlgorithm) {
+		return invalid("invalid_request", fieldFinding("algorithm", "Must be one of 8, 10, 13, 14, 15, or 16."))
+	}
+	if errors.Is(err, dnssec.ErrWeakKeySize) {
+		return invalid("invalid_request", fieldFinding("key_bits", "Must be 2048, 3072, or 4096."))
+	}
+	if err != nil && strings.Contains(err.Error(), "key_bits is only applicable") {
+		return invalid("invalid_request", fieldFinding("key_bits", "Only applies to RSA algorithms (8 and 10)."))
+	}
 	if errors.Is(err, store.ErrTooManyKeys) {
 		return newProblem("dnssec_wrong_state", sentence(store.ErrTooManyKeys))
 	}
@@ -262,8 +306,8 @@ func (a *API) dnssecProblem(r *request, action store.DNSSECAction, err error) er
 	if changed {
 		return conflict("state", viewDNSSEC(r.zone, &st))
 	}
-	if st.Step == server.StepWaitDS && appliesAfterWait(st.DNSSEC.State, action) {
-		return waiting("Resolvers may still have the DS that was taken out. The zone keeps its keys until they forget it.", st.Until)
+	if (st.Step == server.StepWaitDS || st.Step == server.StepWaitAlgRetire) && appliesAfterWait(st.DNSSEC.State, action) {
+		return waiting("Resolvers may still have the DS or old-algorithm DNSKEY that was taken out. The zone keeps its keys until they forget it.", st.Until)
 	}
 	detail := "This action does not apply now: " + stateTexts[st.DNSSEC.State]
 	if len(st.Actions) > 0 {

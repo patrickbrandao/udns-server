@@ -13,9 +13,11 @@ The names of the steps and of the actions below are the ones of the [API](api.md
 | `awaiting_ds` | `wait_zone_ttl` | the server | waits for the resolvers to forget the zone without signatures |
 | | `publish_ds` | administrator | publishes the DS at the registrar, and then `confirm-ds` |
 | `active` | | | nothing is missing |
-| `rolling` | `wait_zone_ttl` | the server | waits for the resolvers to forget the zone without the new key |
+| `rolling` | `wait_alg_sig` | the server | *(algorithm rollover only, RFC 6781 §4.1.4)* pre-signs the zone with the new algorithm before publishing its DNSKEY (`TTL_max + D_prop`) |
+| | `wait_zone_ttl` | the server | waits for the resolvers to forget the zone without the new key (`max(TTL_max, TTL_DNSKEY) + D_prop`, or `TTL_DNSKEY + D_prop` in step 2 of algorithm rollover) |
 | | `replace_ds` | administrator | replaces the DS at the registrar, and then `confirm-ds` |
-| | `wait_ds_ttl` | the server | waits for the resolvers to forget the old DS, and then deletes the old key |
+| | `wait_ds_ttl` | the server | waits for the resolvers to forget the old DS (`TTL_DS + D_prop`), and then deletes the old key (or withdraws its DNSKEY in algorithm rollover) |
+| | `wait_alg_retire` | the server | *(algorithm rollover only, RFC 6781 §4.1.4)* keeps old-algorithm signatures for `TTL_DNSKEY + D_prop` after withdrawing the old DNSKEY, then removes them |
 | `disabling` | `remove_ds` | administrator | removes the DS at the registrar, and then `confirm-ds-removed` |
 | | `wait_ds_ttl` | the server | waits for the resolvers to forget the DS, and then deletes the keys and the signatures |
 
@@ -34,6 +36,25 @@ The names of the steps and of the actions below are the ones of the [API](api.md
 - The other kind of proof, NSEC or NSEC3, is prepared apart when the zone is large. The answers change to it at once, when all
   of it is ready.
 - A step that ends by itself is in the history with the origin `server` and no account. The log has it too.
+
+## Supported algorithms and DS digests
+
+Each signed zone uses a single Combined Signing Key (CSK, `D-0014`). Both **SHA-256** (digest type `2`, RFC 4509) and
+**SHA-384** (digest type `4`, RFC 6605) DS records are generated for every key.
+
+| Code | Algorithm | RFC | Parameters |
+|---|---|---|---|
+| `13` | `ECDSAP256SHA256` *(default)* | 6605 | P-256 |
+| `14` | `ECDSAP384SHA384` | 6605 | P-384 |
+| `15` | `ED25519` | 8080 | Ed25519 |
+| `16` | `ED448` | 8080 | Ed448 |
+| `8` | `RSASHA256` | 5702 | `2048` *(default)*, `3072`, or `4096` bits |
+| `10` | `RSASHA512` | 5702 | `2048` *(default)*, `3072`, or `4096` bits |
+
+Obsolete algorithms under RFC 8624 (`1` RSAMD5, `5` RSASHA1, `7` RSASHA1-NSEC3-SHA1) and RSA keys below 2048 bits are
+refused. Pass `algorithm` (and `key_bits` for RSA) to `enable` or `roll-key`. Rolling to a different algorithm runs the
+five-step conservative Algorithm Rollover procedure (RFC 6781 §4.1.4) with formal RFC 7583 windows including propagation
+delay `D_prop` (minimum 60 seconds).
 
 ## With the API
 

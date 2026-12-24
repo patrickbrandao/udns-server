@@ -906,8 +906,8 @@ func TestSignerMultiViewLifecycleRollRenewExpireAndApart(t *testing.T) {
 	s.pass(time.Hour)
 	st, err := s.Status(defKey)
 	must(t, err)
-	if len(st.DS) != 1 {
-		t.Fatalf("expected 1 DS after wait, got %d (step=%s)", len(st.DS), st.Step)
+	if len(st.DS) != 2 {
+		t.Fatalf("expected 2 DS after wait, got %d (step=%s)", len(st.DS), st.Step)
 	}
 	assertNoViewWaits("after Status markShown")
 	s.step("example", store.ConfirmDS)
@@ -1221,8 +1221,8 @@ func TestSignerAllViewsSignWithGatesDSAndFinish(t *testing.T) {
 	s.pass(time.Hour)
 	st, err = s.Status(defKey)
 	must(t, err)
-	if st.Step != StepPublishDS || len(st.DS) != 1 {
-		t.Fatalf("after ZoneTTL: step=%q ds=%d, want publish_ds and 1 DS", st.Step, len(st.DS))
+	if st.Step != StepPublishDS || len(st.DS) != 2 {
+		t.Fatalf("after ZoneTTL: step=%q ds=%d, want publish_ds and 2 DS", st.Step, len(st.DS))
 	}
 	must(t, confirmDS())
 
@@ -1340,8 +1340,8 @@ func TestSignerWaitsOfNamedViewRememberedTTL(t *testing.T) {
 	s.pass(2 * time.Hour)
 	st, err = s.Status(defKey)
 	must(t, err)
-	if st.Step != StepPublishDS || len(st.DS) != 1 {
-		t.Fatalf("after view RememberedTTL elapsed: step=%q ds=%d, want publish_ds and 1 DS", st.Step, len(st.DS))
+	if st.Step != StepPublishDS || len(st.DS) != 2 {
+		t.Fatalf("after view RememberedTTL elapsed: step=%q ds=%d, want publish_ds and 2 DS", st.Step, len(st.DS))
 	}
 	s.step("example", store.ConfirmDS)
 

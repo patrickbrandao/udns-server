@@ -49,15 +49,17 @@ type signerTuning struct {
 	// how often the waits are counted and the signatures that end soon are looked for.
 	check, repeat, tick time.Duration
 	// now is the clock of the system, and running one that only says how much time passed, and never jumps.
-	now     func() time.Time
-	running func() time.Duration
-	sleep   func(d time.Duration, stop <-chan struct{}) bool
+	now       func() time.Time
+	running   func() time.Duration
+	sleep     func(d time.Duration, stop <-chan struct{}) bool
+	propDelay time.Duration // D_prop for RFC 6781/7583 rollover windows (minimum 60s; specs/006)
 }
 
 func defaultSignerTuning() signerTuning {
 	begin := time.Now()
 	return signerTuning{inline: 5000, wait: 5 * time.Second, slice: 16, start: 6 * time.Second, check: time.Minute, repeat: time.Hour,
-		tick: 5 * time.Second, now: time.Now, running: func() time.Duration { return time.Since(begin) }, sleep: sleep}
+		tick: 5 * time.Second, now: time.Now, running: func() time.Duration { return time.Since(begin) }, sleep: sleep,
+		propDelay: dnssec.PropagationDelay}
 }
 
 // Signer signs the zones of a store before they are in the answers (specs/006): all of them when the
@@ -127,8 +129,9 @@ type Signer struct {
 
 // target is a zone as it has to be signed.
 type target struct {
-	zone   *dns.Zone // with the sets of dnssec.ApexSets
-	config dnssec.Config
+	zone      *dns.Zone // with the sets of dnssec.ApexSets
+	config    dnssec.Config
+	published []dnssec.PublicKey // keys published in the apex DNSKEY RRset
 }
 
 // apart is a zone that is being signed apart, as it was when that began. What is edited meanwhile is signed
@@ -231,7 +234,7 @@ func (s *Signer) sign(ctx context.Context, z store.ZoneToSign) (served *dns.Zone
 			return want.zone.With(signed), nil
 		}
 	}
-	if served := s.signAsBefore(ctx, &z, want.config, r); served != nil {
+	if served := s.signAsBefore(ctx, &z, want, r); served != nil {
 		return served, err
 	}
 	return s.meanwhile(&z), err
@@ -294,15 +297,34 @@ func (s *Signer) targetOf(z *store.ZoneToSign, d *store.DNSSEC) (t target, err e
 		t.config.Denial = dnssec.NSEC
 	}
 	var published []dnssec.PublicKey
+	var seen []dnssec.PublicKey
+	algRoll := d.AlgorithmRollover()
 	missing := dnssec.ErrNoKey
 	for i := range d.Keys {
 		k := &d.Keys[i]
 		public, err := dnssec.ParsePublicKey(k.PublicKey)
 		if err == nil {
-			if slices.Contains(published, public) {
+			if slices.Contains(seen, public) {
 				continue
 			}
-			published = append(published, public)
+			seen = append(seen, public)
+			// Determine whether this key should appear in the apex DNSKEY RRset right now.
+			// During conservative Algorithm Rollover (RFC 6781 §4.1.4):
+			//  - Step 1 (pre-sign): incoming key signs before its DNSKEY is published.
+			//  - Step 4 (retire): outgoing key withdraws its DNSKEY while keeping its signatures.
+			publish := true
+			if algRoll {
+				if d.Step == store.StepReplaceDS && i == 0 && !s.algSigDone(z.Key, d, k) {
+					publish = false
+				}
+				if d.Step == store.StepWaitDS && k.Role == store.KeyOutgoing && k.DS.State == store.DSRemoved &&
+					k.Algorithm != d.Keys[0].Algorithm && s.dsRetireReady(z.Key, d, k, z.Zone) {
+					publish = false
+				}
+			}
+			if publish {
+				published = append(published, public)
+			}
 			if k.Role == store.KeySpare && !s.spareSigns(z.Key, d, k) {
 				continue
 			}
@@ -323,6 +345,11 @@ func (s *Signer) targetOf(z *store.ZoneToSign, d *store.DNSSEC) (t target, err e
 	if len(t.config.Keys) == 0 {
 		return target{}, missing
 	}
+	if len(published) == 0 {
+		for _, k := range t.config.Keys {
+			published = append(published, k.Public())
+		}
+	}
 	// Cap TTLs to 4 days in signed zones (RFC 6781, section 4.4.2; D-0053); the stored zone keeps its values.
 	base := z.Zone.CapTTL(dnssec.MaxTTL)
 	// No more than the largest TTL of the zone, which is what the waits of a change of key count.
@@ -331,6 +358,7 @@ func (s *Signer) targetOf(z *store.ZoneToSign, d *store.DNSSEC) (t target, err e
 		return target{}, err
 	}
 	t.zone = base.WithApexSets(sets...)
+	t.published = published
 	return t, nil
 }
 
@@ -341,7 +369,11 @@ func privateKey(z *store.ZoneToSign, k *store.DNSSECKey, public dnssec.PublicKey
 	if err != nil {
 		return nil, err
 	}
-	private, err := dnssec.ParsePrivateKey(secret.Reveal())
+	alg := k.Algorithm
+	if alg == 0 {
+		alg = public.Algorithm()
+	}
+	private, err := dnssec.ParsePrivateKeyWithAlgorithm(alg, secret.Reveal())
 	if err != nil {
 		return nil, err
 	}
@@ -349,6 +381,14 @@ func privateKey(z *store.ZoneToSign, k *store.DNSSECKey, public dnssec.PublicKey
 		return nil, errOtherPrivate
 	}
 	return private, nil
+}
+
+func publicKeysOf(keys []*dnssec.PrivateKey) []dnssec.PublicKey {
+	out := make([]dnssec.PublicKey, len(keys))
+	for i, k := range keys {
+		out[i] = k.Public()
+	}
+	return out
 }
 
 // signNow signs a zone while its edit waits, or leaves it to be signed apart and returns ErrSigningApart.
@@ -375,7 +415,8 @@ func (s *Signer) signNow(ctx context.Context, z *store.ZoneToSign, want target, 
 	if !starting {
 		until = s.tuning.now().Add(s.tuning.wait)
 	}
-	size := dnssec.SizeOf(want.zone, want.config.Denial, len(want.config.Keys))
+	size := dnssec.SizeOfKeys(want.zone, want.config.Denial, publicKeysOf(want.config.Keys))
+	sigBytes := size.AverageSignatureBytes()
 	s.memory.makeRoom(editMemory(want.zone, size))
 	counted, err := s.reserve(z.Key, want.zone, size, base)
 	if err != nil {
@@ -385,12 +426,12 @@ func (s *Signer) signNow(ctx context.Context, z *store.ZoneToSign, want target, 
 		s.leave(&apart{key: z.Key, want: want, left: size.Signatures(), pending: size.Memory()})
 		return nil, store.ErrSigningApart
 	}
-	signing, err := dnssec.Start(want.zone, want.config, base)
+	signing, err := dnssec.StartWithPublished(want.zone, want.config, want.published, base)
 	if err != nil {
 		return nil, err
 	}
 	// What is made again, such as all the chain when its TTL changes, is there twice until the end.
-	if again := int64(signing.Missing()-counted) * dnssec.SignatureSize; again > s.memory.limit/largePart {
+	if again := int64(signing.Missing()-counted) * sigBytes; again > s.memory.limit/largePart {
 		if err := s.request(z.Key, want.zone, size, again, false); err != nil {
 			return nil, err
 		}
@@ -402,7 +443,7 @@ func (s *Signer) signNow(ctx context.Context, z *store.ZoneToSign, want target, 
 		}
 	}
 	if left := signing.Missing(); left > 0 {
-		s.leave(&apart{key: z.Key, want: want, signing: signing, left: left, pending: int64(left) * dnssec.SignatureSize})
+		s.leave(&apart{key: z.Key, want: want, signing: signing, left: left, pending: int64(left) * sigBytes})
 		return nil, store.ErrSigningApart
 	}
 	signed, err := signing.Finish()
@@ -428,7 +469,7 @@ func (s *Signer) reserve(k store.Key, zone *dns.Zone, size dnssec.Size, base *dn
 	if base != nil && signatures == 0 && size.Memory() <= old.Memory() {
 		return 0, nil
 	}
-	more := int64(signatures) * dnssec.SignatureSize
+	more := int64(signatures) * size.AverageSignatureBytes()
 	s.mu.Lock()
 	keep := s.waiting[k] || base != nil && more <= s.memory.limit/largePart/4
 	s.mu.Unlock()
@@ -467,7 +508,7 @@ func (s *Signer) slice(ctx context.Context, signing *dnssec.Signing, pause bool)
 //
 // With a renewal, what is in the answers goes on being renewed for as long as the zone cannot be signed as it is
 // now, also when it is the zone from before a large edit.
-func (s *Signer) signAsBefore(ctx context.Context, z *store.ZoneToSign, now dnssec.Config, r *renewal) *dns.Zone {
+func (s *Signer) signAsBefore(ctx context.Context, z *store.ZoneToSign, now target, r *renewal) *dns.Zone {
 	if z.Signed == nil {
 		return nil
 	}
@@ -475,7 +516,7 @@ func (s *Signer) signAsBefore(ctx context.Context, z *store.ZoneToSign, now dnss
 	if err != nil {
 		return nil
 	}
-	if !sameConfig(before.config, now) {
+	if !sameTargetConfig(before, now) {
 		if served := s.signOver(ctx, z.Signed, before, r); served != nil {
 			return served
 		}
@@ -489,7 +530,7 @@ func (s *Signer) signAsBefore(ctx context.Context, z *store.ZoneToSign, now dnss
 
 // signOver signs a zone over the one that is in the answers, or returns nil when that would take long.
 func (s *Signer) signOver(ctx context.Context, over *dns.Zone, before target, r *renewal) *dns.Zone {
-	signing, err := dnssec.Start(before.zone, before.config, signedZone(over))
+	signing, err := dnssec.StartWithPublished(before.zone, before.config, before.published, signedZone(over))
 	if err != nil || signing.Missing() > s.tuning.inline {
 		return nil
 	}
@@ -507,8 +548,10 @@ func (s *Signer) signOver(ctx context.Context, over *dns.Zone, before target, r 
 	return before.zone.With(signed)
 }
 
-func sameConfig(a, b dnssec.Config) bool {
-	return a.Denial == b.Denial && slices.EqualFunc(a.Keys, b.Keys, func(a, b *dnssec.PrivateKey) bool { return a.Public() == b.Public() })
+func sameTargetConfig(a, b target) bool {
+	return a.config.Denial == b.config.Denial &&
+		slices.EqualFunc(a.config.Keys, b.config.Keys, func(a, b *dnssec.PrivateKey) bool { return a.Public() == b.Public() }) &&
+		slices.Equal(a.published, b.published)
 }
 
 // leave leaves a zone to be signed apart.
@@ -614,7 +657,7 @@ func (s *Signer) drop(a *apart) {
 func (s *Signer) advance(ctx context.Context, a *apart) {
 	var err error
 	if a.signing == nil {
-		a.signing, err = dnssec.Start(a.want.zone, a.want.config, nil)
+		a.signing, err = dnssec.StartWithPublished(a.want.zone, a.want.config, a.want.published, nil)
 	}
 	if err == nil && a.signing.Missing() > 0 {
 		err = s.slice(ctx, a.signing, true)
@@ -634,7 +677,8 @@ func (s *Signer) advance(ctx context.Context, a *apart) {
 		}
 		a.signing = nil
 	}
-	pending := int64(left) * dnssec.SignatureSize
+	size := dnssec.SizeOfKeys(a.want.zone, a.want.config.Denial, publicKeysOf(a.want.config.Keys))
+	pending := int64(left) * size.AverageSignatureBytes()
 	s.memory.add(a.pending - pending)
 	s.mu.Lock()
 	a.left, a.ready, a.pending = left, ready, pending

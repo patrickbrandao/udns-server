@@ -361,6 +361,22 @@ const (
 	FinishDNSSEC DNSSECAction = "finish"
 )
 
+// AlgorithmRollover reports whether the zone is currently rolling to a key with a different algorithm
+// than an outgoing key (RFC 6781 §4.1.4, F12).
+func (d *DNSSEC) AlgorithmRollover() bool {
+	if d.State != DNSSECRolling || len(d.Keys) < 2 {
+		return false
+	}
+	inAlg := d.Keys[0].Algorithm
+	for i := range d.Keys[1:] {
+		k := &d.Keys[i+1]
+		if k.Role == KeyOutgoing && k.Algorithm != inAlg {
+			return true
+		}
+	}
+	return false
+}
+
 // Allows reports whether an action applies to the state. It does not look at NotBefore.
 func (d *DNSSEC) Allows(action DNSSECAction) bool {
 	switch action {
@@ -395,6 +411,11 @@ type DNSSECChange struct {
 	// NewKey is only for EnableDNSSEC and RollDNSSECKey. It is not a pointer: fmt would write the bytes of the
 	// private part of one in an error about the verb, without asking Private.
 	NewKey NewDNSSECKey
+	// Algorithm and KeyBits are optional key generation parameters used by server.Signer.Change for
+	// EnableDNSSEC and RollDNSSECKey (F12, D-0059). Zero selects the default algorithm (13 on enable,
+	// or the active key's algorithm on roll-key) and default RSA size (2048).
+	Algorithm uint8
+	KeyBits   int
 	// Denial is for EnableDNSSEC, where empty is DenialNSEC3, and for SetDenial.
 	Denial Denial
 	// DSTTL is for ConfirmDS and ConfirmDSRemoved: for how many seconds the resolvers may have the DS that was

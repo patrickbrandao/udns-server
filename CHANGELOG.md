@@ -5,6 +5,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+### Added
+
+- **F12 (`0.8.0`) — Extended DNSSEC algorithms and formal RFC 6781/7583 CSK rollover (`D-0059`, `specs/006`):**
+  - Added support for DNSSEC algorithms `8` (`RSASHA256`, 2048/3072/4096 bits), `10` (`RSASHA512`, 2048/3072/4096 bits),
+    `13` (`ECDSAP256SHA256`, default), `14` (`ECDSAP384SHA384`), `15` (`ED25519`), and `16` (`ED448` via
+    `github.com/cloudflare/circl/sign/ed448`), generating both SHA-256 (type 2) and SHA-384 (type 4) DS records.
+  - Refused obsolete RFC 8624 algorithms (`1`, `5`, `7`) and RSA keys below 2048 bits across signing, API, and validation.
+  - Formalized RFC 6781 / RFC 7583 rollover timing with propagation delay `D_prop` (minimum 60 s) and implemented five-step
+    conservative Algorithm Rollover (RFC 6781 §4.1.4: `wait_alg_sig` -> `wait_zone_ttl` -> `replace_ds` -> `wait_ds_ttl`
+    -> `wait_alg_retire` -> cleanup) preserving `D-0014` CSK semantics.
+  - Updated OpenAPI contract (`openapi.yaml` + `internal/api/openapi.json`), MCP `get_dnssec`, Web UI (`DnssecPage`),
+    and independent validator coverage for all six algorithms and both DS digest types.
+
 ## [0.3.12] - 2026-12-22
 
 Public release preparation, official Docker Hub container registry migration (`D-0027`, `D-0050`), automatic Docker

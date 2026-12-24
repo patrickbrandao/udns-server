@@ -50,9 +50,12 @@ var layered = map[string][]string{
 }
 
 // stdlibOnly lists the packages that may use only the standard library outside the
-// module: the DNS protocol and DNSSEC are written here, with the standard library
-// cryptography (D-0024).
-var stdlibOnly = []string{"internal/dns", "internal/dnssec"}
+// module: the DNS protocol is written here with only the standard library (D-0024).
+var stdlibOnly = []string{"internal/dns"}
+
+// dnssecAllowedExternal lists the external packages authorized specifically for
+// internal/dnssec (D-0059: Ed448 primitives only).
+var dnssecAllowedExternal = []string{"github.com/cloudflare/circl/sign/ed448"}
 
 // databaseOwner is the only package that accesses the database (specs/001, "Dados").
 const databaseOwner = "internal/store"
@@ -83,7 +86,8 @@ var forbiddenImports = []string{
 var allowedExternal = []string{
 	"modernc.org/sqlite",
 	"golang.org/x/crypto",
-	"go.yaml.in/yaml/v4", // YAML reader, chosen in task 003
+	"go.yaml.in/yaml/v4",          // YAML reader, chosen in task 003
+	"github.com/cloudflare/circl", // Ed448 in internal/dnssec only (D-0059)
 }
 
 // nativeExts are the files, besides Go files, that the go command compiles or links into
@@ -199,6 +203,12 @@ func checkImports(module string, std map[string]bool, pkgs map[string][]string) 
 			case std[imp]:
 			case hasAnyPrefix(comp, stdlibOnly):
 				report(pkg, imp, comp+" uses only the standard library (D-0024)")
+			case comp == "internal/dnssec":
+				if !hasAnyPrefix(imp, dnssecAllowedExternal) {
+					report(pkg, imp, comp+" uses only the standard library and github.com/cloudflare/circl/sign/ed448 (D-0024, D-0059)")
+				}
+			case hasPathPrefix(imp, "github.com/cloudflare/circl"):
+				report(pkg, imp, "github.com/cloudflare/circl is authorized only in internal/dnssec (D-0059)")
 			case !hasAnyPrefix(imp, allowedExternal):
 				report(pkg, imp, "external library not authorized by D-0024")
 			}
@@ -620,6 +630,9 @@ func TestCheckImports(t *testing.T) {
 		{name: "dns imports external", pkg: m + "/internal/dns", imports: []string{"golang.org/x/crypto/ed25519"}, wantErr: "only the standard library"},
 		{name: "dns imports module without dot", pkg: m + "/internal/dns", imports: []string{"dnslib"}, wantErr: "only the standard library"},
 		{name: "dnssec imports module without dot", pkg: m + "/internal/dnssec", imports: []string{"dnslib/rr"}, wantErr: "only the standard library"},
+		{name: "dnssec imports ed448 from circl", pkg: m + "/internal/dnssec", imports: []string{"github.com/cloudflare/circl/sign/ed448"}},
+		{name: "dnssec imports other circl package", pkg: m + "/internal/dnssec", imports: []string{"github.com/cloudflare/circl/kem"}, wantErr: "only the standard library and github.com/cloudflare/circl/sign/ed448"},
+		{name: "api imports circl", pkg: m + "/internal/api", imports: []string{"github.com/cloudflare/circl/sign/ed448"}, wantErr: "authorized only in internal/dnssec"},
 		{name: "api imports module without dot", pkg: m + "/internal/api", imports: []string{"dnslib"}, wantErr: "not authorized by D-0024"},
 		{name: "dnssec imports dns", pkg: m + "/internal/dnssec", imports: []string{m + "/internal/dns"}},
 		{name: "dnssec imports dns subpackage", pkg: m + "/internal/dnssec", imports: []string{m + "/internal/dns/rdata"}},

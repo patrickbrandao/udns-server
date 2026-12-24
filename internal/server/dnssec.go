@@ -11,8 +11,8 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
-// Step is what is missing for the next state of a zone, as the API has it: the ones of store.DNSSECStep, and
-// StepWaitZone.
+// Step is what is missing for the next state of a zone, as the API has it: the ones of store.DNSSECStep,
+// StepWaitZone, and the Algorithm Rollover wait steps (RFC 6781 §4.1.4).
 type Step string
 
 // Steps.
@@ -21,10 +21,16 @@ const (
 	StepPublishDS Step = "publish_ds"
 	StepReplaceDS Step = "replace_ds"
 	StepRemoveDS  Step = "remove_ds"
+	// StepWaitAlgSig is step 1 of conservative Algorithm Rollover (RFC 6781 §4.1.4): pre-signing the zone
+	// with the new algorithm before publishing its DNSKEY.
+	StepWaitAlgSig Step = "wait_alg_sig" //nolint:gosec // G101: it is the name of a step
 	// StepWaitZone and StepWaitDS end by themselves: when no resolver has what the zone answered before its new
 	// key, so that the DS of it may go to the registrar, and when none has the DS that was taken out.
 	StepWaitZone Step = "wait_zone_ttl" //nolint:gosec // G101: it is the name of a step
 	StepWaitDS   Step = "wait_ds_ttl"   //nolint:gosec // G101: it is the name of a step
+	// StepWaitAlgRetire is step 4 of conservative Algorithm Rollover (RFC 6781 §4.1.4): retaining old-algorithm
+	// signatures for TTL_DNSKEY + D_prop after withdrawing the old DNSKEY.
+	StepWaitAlgRetire Step = "wait_alg_retire" //nolint:gosec // G101: it is the name of a step
 )
 
 // DNSSECStatus is how DNSSEC is in a zone, for whoever administers it.
@@ -33,8 +39,8 @@ type DNSSECStatus struct {
 	// waits of this server.
 	DNSSEC store.DNSSEC
 	Step   Step
-	// Left is for how long StepWaitZone or StepWaitDS still lasts, and Until when it ends by the clock of this server. Until is
-	// zero when there is no wait, or while the time does not pass: the answers do not have the new key yet.
+	// Left is for how long the current wait step still lasts, and Until when it ends by the clock of this server.
+	// Until is zero when there is no wait, or while the time does not pass: the answers do not have the new key yet.
 	Left  time.Duration
 	Until time.Time
 	// Actions are the ones that an administrator can take now.
@@ -44,8 +50,8 @@ type DNSSECStatus struct {
 	Denial, NextDenial store.Denial
 	// Keys are the ones of DNSSEC.Keys, in the same order.
 	Keys []KeyStatus
-	// DS are the records that the registrar has to have now. The one of a new key is not here before StepWaitZone
-	// ends, because a resolver that still has the old keys would refuse the zone.
+	// DS are the records that the registrar has to have now (SHA-256 type 2 and SHA-384 type 4). The ones of a
+	// new key are not here before the pre-publication wait ends.
 	DS []DSStatus
 	// Answers is what the answers are made from, and Err why they are not StateSigned.
 	Answers SigningState
@@ -57,10 +63,12 @@ type DNSSECStatus struct {
 
 // KeyStatus is what is shown of a key.
 type KeyStatus struct {
-	Role    store.KeyRole
-	Tag     uint16
-	Created time.Time
-	DNSKEY  []byte // the data of the record
+	Role      store.KeyRole
+	Tag       uint16
+	Algorithm uint8
+	KeyBits   int
+	Created   time.Time
+	DNSKEY    []byte // the data of the record
 }
 
 // DSStatus is a DS record.
@@ -91,11 +99,15 @@ func (e *WaitError) Error() string {
 
 func (e *WaitError) Unwrap() error { return ErrDNSSECWaiting }
 
+func isPreDSWait(step Step) bool {
+	return step == StepWaitZone || step == StepWaitAlgSig
+}
+
 // stepOf returns what is missing in a zone, and the wait of it.
 func (s *Signer) stepOf(z *store.SecureZone) (step Step, left time.Duration, until time.Time) {
 	step = Step(z.DNSSEC.Step)
 	run := s.tuning.running()
-	left, counting := s.leftAt(z, run)
+	waitStep, left, counting := s.waitStepAt(z, run)
 	if waitsForZone(&z.DNSSEC) {
 		k := &z.DNSSEC.Keys[0]
 		if s.isShown(z.Key, k) {
@@ -104,10 +116,13 @@ func (s *Signer) stepOf(z *store.SecureZone) (step Step, left time.Duration, unt
 			return step, 0, time.Time{}
 		}
 		if left > 0 || !counting {
-			step = StepWaitZone
+			step = waitStep
 		}
+	} else if z.DNSSEC.Step == store.StepWaitDS {
+		step = waitStep
 	}
-	if counting && (step == StepWaitZone || step == StepWaitDS) && (step != StepWaitDS || left > 0) {
+	if counting && (step == StepWaitAlgSig || step == StepWaitZone || step == StepWaitDS || step == StepWaitAlgRetire) &&
+		(step != StepWaitDS && step != StepWaitAlgRetire || left > 0) {
 		until = s.untilOf(run, left)
 	}
 	return step, left, until
@@ -155,25 +170,30 @@ func (s *Signer) Status(zone store.Key) (DNSSECStatus, error) {
 		if a == store.RollDNSSECKey && len(d.Keys) >= store.MaxDNSSECKeys {
 			continue
 		}
-		if d.Allows(a) && (a != store.ConfirmDS || out.Step != StepWaitZone) {
+		if d.Allows(a) && (a != store.ConfirmDS || !isPreDSWait(out.Step)) {
 			out.Actions = append(out.Actions, a)
 		}
 	}
 	for i := range d.Keys {
 		k := &d.Keys[i]
-		status := KeyStatus{Role: k.Role, Created: k.Created, DNSKEY: slices.Clone(k.PublicKey)}
+		status := KeyStatus{Role: k.Role, Algorithm: k.Algorithm, Created: k.Created, DNSKEY: slices.Clone(k.PublicKey)}
 		public, err := dnssec.ParsePublicKey(k.PublicKey)
 		if err == nil {
 			status.Tag = public.Tag()
+			status.Algorithm = public.Algorithm()
+			status.KeyBits = public.KeyBits()
 			isNew := i == 0 && waitsForZone(d)
-			showNew := isNew && out.Step != StepWaitZone
+			showNew := isNew && !isPreDSWait(out.Step)
 			if showNew || !isNew && hasDS(k) && d.State != store.DNSSECDisabling {
 				if showNew {
 					if err := s.markShown(z.Key, k); err != nil {
 						return DNSSECStatus{}, err
 					}
 				}
-				out.DS = append(out.DS, DSStatus{Tag: public.Tag(), Data: public.DS(z.Key.Zone), New: d.Step == store.StepReplaceDS && i == 0})
+				isReplaceNew := d.Step == store.StepReplaceDS && i == 0
+				for _, dsData := range public.DSRecords(z.Key.Zone) {
+					out.DS = append(out.DS, DSStatus{Tag: public.Tag(), Data: dsData, New: isReplaceNew})
+				}
 			}
 		}
 		out.Keys = append(out.Keys, status)
@@ -206,15 +226,29 @@ func (s *Signer) Change(ctx context.Context, c store.DNSSECChange) (store.Result
 				others = append(others, public)
 			}
 		}
-		key, err := dnssec.GenerateKey(others...)
+		alg := c.Algorithm
+		bits := c.KeyBits
+		if alg == 0 {
+			if c.Action == store.RollDNSSECKey && len(z.DNSSEC.Keys) > 0 && z.DNSSEC.Keys[0].Algorithm != 0 {
+				alg = z.DNSSEC.Keys[0].Algorithm
+				if bits == 0 && dnssec.IsRSA(alg) {
+					if pub, err := dnssec.ParsePublicKey(z.DNSSEC.Keys[0].PublicKey); err == nil {
+						bits = pub.KeyBits()
+					}
+				}
+			} else {
+				alg = dnssec.Algorithm
+			}
+		}
+		key, err := dnssec.GenerateKeyWithAlgorithm(alg, bits, others...)
 		if err != nil {
 			return store.Result{}, err
 		}
-		c.NewKey = store.NewDNSSECKey{Algorithm: dnssec.Algorithm, PublicKey: key.Public().AppendData(nil), Private: store.Private(key.Secret())}
+		c.NewKey = store.NewDNSSECKey{Algorithm: key.Public().Algorithm(), PublicKey: key.Public().AppendData(nil), Private: store.Private(key.Secret())}
 	case store.ConfirmDS:
 		// With another Base, what was read is not what the store has, and it says so.
 		if c.Base == z.DNSSEC.Version && z.DNSSEC.Allows(c.Action) && !s.recoveringLostPrivate(&z, c.LostPrivate) {
-			if step, left, until := s.stepOf(&z); step == StepWaitZone {
+			if step, left, until := s.stepOf(&z); isPreDSWait(step) {
 				return store.Result{}, &WaitError{Left: left, Until: until}
 			}
 		}

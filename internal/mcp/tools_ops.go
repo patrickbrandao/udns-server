@@ -36,10 +36,12 @@ type dnssecView struct {
 
 // keyView exposes only public key fields; private keys are never exposed (specs/012).
 type keyView struct {
-	Tag     uint16    `json:"key_tag"`
-	State   string    `json:"state"`
-	Created time.Time `json:"created_at"`
-	DNSKEY  string    `json:"dnskey"`
+	Tag       uint16    `json:"key_tag"`
+	Algorithm uint8     `json:"algorithm,omitempty"`
+	KeyBits   int       `json:"key_bits,omitempty"`
+	State     string    `json:"state"`
+	Created   time.Time `json:"created_at"`
+	DNSKEY    string    `json:"dnskey"`
 }
 
 type dsView struct {
@@ -160,14 +162,17 @@ func viewDNSSEC(zone dns.Name, st *server.DNSSECStatus) *dnssecView {
 		v.Actions = append(v.Actions, string(a))
 	}
 	for _, k := range st.Keys {
-		if _, err := dnssec.ParsePublicKey(k.DNSKEY); err != nil {
+		pub, err := dnssec.ParsePublicKey(k.DNSKEY)
+		if err != nil {
 			continue
 		}
 		v.Keys = append(v.Keys, keyView{
-			Tag:     k.Tag,
-			State:   string(k.Role),
-			Created: k.Created.UTC(),
-			DNSKEY:  string(dns.AppendData(nil, dns.TypeDNSKEY, k.DNSKEY)),
+			Tag:       k.Tag,
+			Algorithm: pub.Algorithm(),
+			KeyBits:   pub.KeyBits(),
+			State:     string(k.Role),
+			Created:   k.Created.UTC(),
+			DNSKEY:    string(dns.AppendData(nil, dns.TypeDNSKEY, k.DNSKEY)),
 		})
 	}
 	for _, ds := range st.DS {

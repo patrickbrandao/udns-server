@@ -106,8 +106,9 @@ func BenchmarkLargeZone(b *testing.B) {
 
 func BenchmarkSignature(b *testing.B) {
 	k := testKey(b, 1)
+	msg := []byte{1}
 	for b.Loop() {
-		_, err := k.sign([32]byte{1})
+		_, err := k.sign(msg)
 		must(b, err)
 	}
 }

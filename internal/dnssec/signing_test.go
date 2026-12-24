@@ -1,7 +1,7 @@
 package dnssec
 
 import (
-	"crypto/sha256"
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -15,7 +15,7 @@ import (
 // all returns the signatures of the zone.
 func (z *Zone) all() (list []Signature) {
 	for i := range z.signatures.at {
-		list = append(list, *z.signatures.get(i))
+		list = append(list, z.signatures.get(i))
 	}
 	return list
 }
@@ -23,7 +23,7 @@ func (z *Zone) all() (list []Signature) {
 // times returns when each signature of the zone ends.
 func (z *Zone) times() (list []time.Time) {
 	for _, s := range z.all() {
-		list = append(list, time.Unix(int64(binary.BigEndian.Uint32(s[expirationAt:])), 0).UTC())
+		list = append(list, time.Unix(int64(binary.BigEndian.Uint32(s.data[expirationAt:])), 0).UTC())
 	}
 	return list
 }
@@ -103,7 +103,7 @@ func TestSignInParts(t *testing.T) {
 		before := z.all()
 		must(t, s.Sign(testNow.Add(time.Hour), 1000))
 		s.Renew(testNow.Add(time.Hour), Validity, 1000)
-		if err := s.Sign(testNow.Add(time.Hour), 1000); err != nil || !slices.Equal(before, z.all()) {
+		if err := s.Sign(testNow.Add(time.Hour), 1000); err != nil || !slices.EqualFunc(before, z.all(), func(a, b Signature) bool { return bytes.Equal(a.data, b.data) }) {
 			t.Errorf("the zone changed after Finish: %v", err)
 		}
 	}
@@ -303,11 +303,11 @@ func TestSignErrors(t *testing.T) {
 	failure := errors.New("no random numbers")
 	k := *testKey(t, 1)
 	works, sign := 3, k.sign
-	k.sign = func(digest [sha256.Size]byte) ([pointLen]byte, error) {
+	k.sign = func(data []byte) ([]byte, error) {
 		if works--; works < 0 {
-			return [pointLen]byte{}, failure
+			return nil, failure
 		}
-		return sign(digest)
+		return sign(data)
 	}
 	name := mustName(t, "example")
 	config := Config{NSEC, []*PrivateKey{&k}}
@@ -364,10 +364,11 @@ func TestShared(t *testing.T) {
 			t.Fatalf("edit %d made %d signatures", i, made)
 		}
 		shared, kept := 0, 0
+		entrySize := 2 + signatureLen
 		for _, b := range next.signatures.blocks {
-			kept += len(b)
-			if slices.ContainsFunc(z.signatures.blocks, func(o []Signature) bool { return &o[0] == &b[0] }) {
-				shared += len(b)
+			kept += len(b) / entrySize
+			if slices.ContainsFunc(z.signatures.blocks, func(o []byte) bool { return len(o) > 0 && len(b) > 0 && &o[0] == &b[0] }) {
+				shared += len(b) / entrySize
 			}
 		}
 		if shared < all-blockLen || kept > all*4/3 {

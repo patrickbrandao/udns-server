@@ -173,7 +173,9 @@ func (c *caches) check(ds [][]byte, keys, answer *dns.Message) error {
 		all = append(all, r.Data)
 		public, err := dnssec.ParsePublicKey(r.Data)
 		must(c.s.t, err)
-		if slices.ContainsFunc(ds, func(d []byte) bool { return string(d) == string(public.DS(zone)) }) {
+		if slices.ContainsFunc(ds, func(d []byte) bool {
+			return string(d) == string(public.DS(zone)) || string(d) == string(public.DS384(zone))
+		}) {
 			v.Keys = append(v.Keys, r.Data)
 		}
 	}
@@ -216,8 +218,10 @@ func (c *caches) follow(step Step) (passed time.Duration) {
 // registrar puts at the registrar what the server says.
 func (c *caches) registrar() {
 	c.ds = nil
-	for _, ds := range c.s.status(c.zone).DS {
-		if ds.New || len(c.s.status(c.zone).DS) == 1 {
+	all := c.s.status(c.zone).DS
+	hasNew := slices.ContainsFunc(all, func(d DSStatus) bool { return d.New })
+	for _, ds := range all {
+		if ds.New || !hasNew {
 			c.ds = append(c.ds, ds.Data)
 		}
 	}
@@ -308,7 +312,7 @@ func testLife(t *testing.T, restarts, apart bool) {
 	}
 	wait(StepWaitZone, least)
 	c.registrar()
-	if len(c.ds) != 1 {
+	if len(c.ds) != 2 {
 		t.Fatalf("no DS: %+v", s.status("example"))
 	}
 	must(t, s.take("example", store.ConfirmDS, nil))
@@ -332,14 +336,14 @@ func testLife(t *testing.T, restarts, apart bool) {
 	c.pass(spareSigns + time.Hour)
 	first := c.ds
 	signed(func() error { return s.take("example", store.RollDNSSECKey, nil) })
-	wait(StepWaitZone, least)
+	wait(StepWaitZone, least+dnssec.PropagationDelay)
 	c.registrar()
-	if len(c.ds) != 1 || slices.EqualFunc(c.ds, first, func(a, b []byte) bool { return string(a) == string(b) }) {
+	if len(c.ds) != 2 || slices.EqualFunc(c.ds, first, func(a, b []byte) bool { return string(a) == string(b) }) {
 		t.Errorf("the DS is the same: %x", c.ds)
 	}
 	must(t, s.take("example", store.ConfirmDS, ttl))
 	restart()
-	wait(StepWaitDS, dsTTL)
+	wait(StepWaitDS, dsTTL+dnssec.PropagationDelay)
 	if st := s.status("example"); st.DNSSEC.State != store.DNSSECActive || len(st.Keys) != 1 {
 		t.Errorf("after the change: %+v", st)
 	}
@@ -413,18 +417,18 @@ func TestWaits(t *testing.T) {
 	g.served.Store(int64(time.Minute))
 	confirm(4 * time.Minute)
 	g.served.Store(int64(5 * time.Minute))
-	if st := s.status("example"); st.Step != StepPublishDS || st.Left != 0 || !st.Until.IsZero() || len(st.DS) != 1 {
+	if st := s.status("example"); st.Step != StepPublishDS || st.Left != 0 || !st.Until.IsZero() || len(st.DS) != 2 {
 		t.Errorf("status: %+v", st)
 	}
 	must(t, s.take("example", store.ConfirmDS, nil))
 
-	// A stop keeps what was not kept yet.
+	// A stop keeps what was not kept yet. Rollover includes D_prop (60s): 5m + 60s - 30s = 330s.
 	must(t, s.take("example", store.RollDNSSECKey, nil))
 	s.pass(0)
 	s.ran.Add(int64(30 * time.Second))
 	s.group = nil // of the one that stops; the next one has none
 	s.restart(tun)
-	if st := s.status("example"); st.Left != 270*time.Second {
+	if st := s.status("example"); st.Left != 330*time.Second {
 		t.Errorf("after a stop: %+v", st)
 	}
 	must(t, s.take("example", store.CancelDNSSEC, nil))
@@ -436,14 +440,15 @@ func TestWaits(t *testing.T) {
 	}
 	must(t, s.take("example", store.RollDNSSECKey, nil))
 	s.pass(0)
-	s.pass(5 * time.Minute)
+	g.served.Store(int64(6 * time.Minute))
+	s.pass(6 * time.Minute)
 	must(t, s.take("example", store.ConfirmDS, func(c *store.DNSSECChange) { c.DSTTL = 60 }))
 	s.pass(0)
 	g.received.Store(int64(time.Second))
-	s.pass(time.Minute - 1)
+	s.pass(2*time.Minute - 1)
 	s.pass(1)
 	s.pass(time.Second - 1)
-	if st := s.status("example"); st.Step != StepWaitDS || st.Left != 0 || len(st.Keys) != 3 || len(st.DS) != 1 {
+	if st := s.status("example"); st.Step != StepWaitDS || st.Left != 0 || len(st.Keys) != 3 || len(st.DS) != 2 {
 		t.Errorf("the others are not heard yet: %+v", st)
 	}
 	s.pass(1)
@@ -550,7 +555,7 @@ func TestTwoFirstKeys(t *testing.T) {
 	a.want("both", a.ask("n0.example", 1, 2), "positive")
 	must(t, a.take("example", store.ConfirmDS, nil))
 	a.pass(0)
-	a.pass(24 * time.Hour)
+	a.pass(24*time.Hour + dnssec.PropagationDelay)
 	if st := a.status("example"); len(st.Keys) != 1 || st.DNSSEC.State != store.DNSSECActive {
 		t.Errorf("one confirmed: %+v", st)
 	}
@@ -1137,12 +1142,12 @@ func TestWaitsLeftAtNamedViewsInGroup(t *testing.T) {
 	g.setServed(euKey, 5*time.Minute)
 	g.setServed(usKey, 5*time.Minute)
 	st = s.status("example")
-	if st.Step != StepPublishDS || st.Left != 0 || !st.Until.IsZero() || len(st.DS) != 1 {
-		t.Fatalf("all views=5m: status = (step=%q left=%v until=%v ds=%d), want (publish_ds, 0, zero, 1)", st.Step, st.Left, st.Until, len(st.DS))
+	if st.Step != StepPublishDS || st.Left != 0 || !st.Until.IsZero() || len(st.DS) != 2 {
+		t.Fatalf("all views=5m: status = (step=%q left=%v until=%v ds=%d), want (publish_ds, 0, zero, 2)", st.Step, st.Left, st.Until, len(st.DS))
 	}
 	must(t, s.take("example", store.ConfirmDS, nil))
 
-	// Key roll (StepReplaceDS) also waits for every named view on peers.
+	// Key roll (StepReplaceDS) also waits for every named view on peers (ZoneTTL 5m + D_prop 1m = 6m).
 	must(t, s.take("example", store.RollDNSSECKey, nil))
 	s.pass(0)
 	s.pass(10 * time.Minute)
@@ -1150,17 +1155,17 @@ func TestWaitsLeftAtNamedViewsInGroup(t *testing.T) {
 	g.setServed(euKey, 10*time.Minute)
 	g.setServed(usKey, 2*time.Minute)
 	st = s.status("example")
-	if st.Step != StepWaitZone || st.Left != 3*time.Minute {
-		t.Fatalf("roll us=2m: status = (step=%q left=%v), want (wait_zone_ttl, 3m)", st.Step, st.Left)
+	if st.Step != StepWaitZone || st.Left != 4*time.Minute {
+		t.Fatalf("roll us=2m: status = (step=%q left=%v), want (wait_zone_ttl, 4m)", st.Step, st.Left)
 	}
 	for _, ds := range st.DS {
 		if ds.New {
 			t.Fatalf("roll exposed new DS while view us had only 2m on peers: %+v", st.DS)
 		}
 	}
-	g.setServed(usKey, 5*time.Minute)
+	g.setServed(usKey, 6*time.Minute)
 	st = s.status("example")
 	if st.Step != StepReplaceDS || st.Left != 0 {
-		t.Fatalf("roll all views=5m: status = (step=%q left=%v), want (replace_ds, 0)", st.Step, st.Left)
+		t.Fatalf("roll all views=6m: status = (step=%q left=%v), want (replace_ds, 0)", st.Step, st.Left)
 	}
 }

@@ -247,7 +247,7 @@ func TestHashCollision(t *testing.T) {
 	zone := newZone(t, name, setsOf(t, name, soaLine+"a A 192.0.2.1\nb MX 1 a\nc TYPE1000 \\# 0\nc A 192.0.2.1\nd.e AAAA 2001:db8::1\n"), config)
 	for buckets := range 4 {
 		count := 0
-		s, err := start(zone, config, nil, func(dns.Name) (h hash) {
+		s, err := start(zone, config, nil, nil, func(dns.Name) (h hash) {
 			count++
 			h[0] = byte(count % (buckets + 1) & 0xff)
 			return h

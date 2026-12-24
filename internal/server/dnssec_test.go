@@ -81,43 +81,43 @@ func TestStatus(t *testing.T) {
 		t.Errorf("confirmed: %v", err)
 	}
 	s.pass(4 * time.Minute)
-	expect("ready", `awaiting_ds "publish_ds" signed nsec3 [confirm-ds disable set-denial] active DS`)
+	expect("ready", `awaiting_ds "publish_ds" signed nsec3 [confirm-ds disable set-denial] active DS DS`)
 	key := s.status("example").DNSSEC.Keys[0].PublicKey
 	public, err := dnssec.ParsePublicKey(key)
 	must(t, err)
-	if st := s.status("example"); string(st.DS[0].Data) != string(public.DS(name(t, "example"))) || string(st.Keys[0].DNSKEY) != string(key) ||
+	if st := s.status("example"); string(st.DS[0].Data) != string(public.DS(name(t, "example"))) || string(st.DS[1].Data) != string(public.DS384(name(t, "example"))) || string(st.Keys[0].DNSKEY) != string(key) ||
 		st.Keys[0].Created.IsZero() {
 		t.Errorf("DS: %+v", st)
 	}
 
 	take(store.ConfirmDS, nil)
-	expect("active", `active "" signed nsec3 [roll-key disable set-denial] active DS`)
+	expect("active", `active "" signed nsec3 [roll-key disable set-denial] active DS DS`)
 	s.slices.Store(0)
 	take(store.SetDenial, func(c *store.DNSSECChange) { c.Denial = store.DenialNSEC })
-	expect("another denial", `active "" outdated nsec3>nsec [roll-key disable set-denial] active DS`)
+	expect("another denial", `active "" outdated nsec3>nsec [roll-key disable set-denial] active DS DS`)
 	s.signedSoon()
-	expect("with it", `active "" signed nsec [roll-key disable set-denial] active DS`)
+	expect("with it", `active "" signed nsec [roll-key disable set-denial] active DS DS`)
 	s.slices.Store(0)
 	take(store.RollDNSSECKey, nil)
-	expect("a new key", `rolling "wait_zone_ttl" outdated nsec [cancel] incoming outgoing DS`)
+	expect("a new key", `rolling "wait_zone_ttl" outdated nsec [cancel] incoming outgoing DS DS`)
 	s.signedSoon()
 	s.pass(0)
-	s.pass(5 * time.Minute)
-	expect("the DS to replace", `rolling "replace_ds" signed nsec [confirm-ds cancel] incoming DS new outgoing DS`)
+	s.pass(5*time.Minute + dnssec.PropagationDelay)
+	expect("the DS to replace", `rolling "replace_ds" signed nsec [confirm-ds cancel] incoming DS new DS new outgoing DS DS`)
 	take(store.CancelDNSSEC, nil)
-	expect("canceled", `active "" signed nsec [roll-key disable set-denial] active DS spare`)
+	expect("canceled", `active "" signed nsec [roll-key disable set-denial] active DS DS spare`)
 	s.slices.Store(unlimited)
 	take(store.RollDNSSECKey, nil)
 	s.signedSoon()
 	s.pass(0)
-	s.pass(5 * time.Minute)
+	s.pass(5*time.Minute + dnssec.PropagationDelay)
 	take(store.ConfirmDS, nil)
-	expect("replaced", `rolling "wait_ds_ttl" signed nsec [] incoming DS outgoing outgoing`)
-	if st := s.status("example"); st.Left != 24*time.Hour || !st.Until.Equal(s.clock.now().Add(24*time.Hour)) {
+	expect("replaced", `rolling "wait_ds_ttl" signed nsec [] incoming DS DS outgoing outgoing`)
+	if st := s.status("example"); st.Left != 24*time.Hour+dnssec.PropagationDelay || !st.Until.Equal(s.clock.now().Add(24*time.Hour+dnssec.PropagationDelay)) {
 		t.Errorf("replaced: %+v", st)
 	}
-	s.pass(24 * time.Hour)
-	expect("the end of the change", `active "" signed nsec [roll-key disable set-denial] active DS`)
+	s.pass(24*time.Hour + dnssec.PropagationDelay)
+	expect("the end of the change", `active "" signed nsec [roll-key disable set-denial] active DS DS`)
 	take(store.DisableDNSSEC, nil)
 	expect("the DS to remove", `disabling "remove_ds" signed nsec [cancel confirm-ds-removed] active`)
 	if st := s.Stats(); st.Steps[StepRemoveDS] != 1 || st.Wait != 0 || st.Made == 0 {
@@ -169,28 +169,28 @@ func TestStatusWithheld(t *testing.T) {
 	tun.start = 0
 	s.slices.Store(0)
 	s.restart(tun)
-	if got, want := s.status("example").text(), `rolling "wait_zone_ttl" withheld nsec3 [cancel] incoming outgoing DS`; got != want {
+	if got, want := s.status("example").text(), `rolling "wait_zone_ttl" withheld nsec3 [cancel] incoming outgoing DS DS`; got != want {
 		t.Errorf("got %s\nwant %s", got, want)
 	}
 	s.pass(time.Hour)
-	if st := s.status("example"); st.Left != 3*time.Minute || !st.Until.IsZero() {
+	if st := s.status("example"); st.Left != 4*time.Minute || !st.Until.IsZero() {
 		t.Errorf("withheld: %+v", st)
 	}
 	s.signedSoon()
 	s.pass(time.Hour) // which it was not signed for all of
 	s.pass(time.Minute)
-	if st := s.status("example"); st.Left != 2*time.Minute || st.Until.IsZero() {
+	if st := s.status("example"); st.Left != 3*time.Minute || st.Until.IsZero() {
 		t.Errorf("signed: %+v", st)
 	}
 	// Once the DS has been shown, a restart that withholds answers keeps the DS visible and does not
 	// send the step back to wait_zone_ttl.
-	s.pass(2 * time.Minute)
-	if st := s.status("example"); st.Step != StepReplaceDS || len(st.DS) != 2 {
+	s.pass(3 * time.Minute)
+	if st := s.status("example"); st.Step != StepReplaceDS || len(st.DS) != 4 {
 		t.Errorf("the end of the wait: %+v", st)
 	}
 	s.slices.Store(0)
 	s.restart(tun)
-	if st := s.status("example"); st.Step != StepReplaceDS || st.Left != 0 || !st.Until.IsZero() || len(st.DS) != 2 || st.Answers != StateWithheld {
+	if st := s.status("example"); st.Step != StepReplaceDS || st.Left != 0 || !st.Until.IsZero() || len(st.DS) != 4 || st.Answers != StateWithheld {
 		t.Errorf("withheld after DS shown: %+v", st)
 	}
 }
@@ -242,7 +242,7 @@ func TestDSShownPersisted(t *testing.T) {
 	s.pass(0)
 	s.pass(5 * time.Minute)
 	st := s.status("example")
-	if st.Step != StepPublishDS || len(st.DS) != 1 {
+	if st.Step != StepPublishDS || len(st.DS) != 2 {
 		t.Fatalf("before restart: %+v", st)
 	}
 	wantDS := st.DS[0].Data
@@ -253,7 +253,7 @@ func TestDSShownPersisted(t *testing.T) {
 	s.slices.Store(0)
 	s.restart(tun)
 	s.want("withheld after DS shown", s.ask("n0.example"), "SERVFAIL")
-	if got := s.status("example"); got.Answers != StateWithheld || got.Step != StepPublishDS || len(got.DS) != 1 || string(got.DS[0].Data) != string(wantDS) {
+	if got := s.status("example"); got.Answers != StateWithheld || got.Step != StepPublishDS || len(got.DS) != 2 || string(got.DS[0].Data) != string(wantDS) {
 		t.Errorf("after restart while apart: %+v", got)
 	}
 
@@ -266,7 +266,7 @@ func TestDSShownPersisted(t *testing.T) {
 		t.Errorf("disabling after restart: %+v", got)
 	}
 	must(t, s.take("example", store.CancelDNSSEC, nil))
-	if got := s.status("example"); got.Step != StepPublishDS || len(got.DS) != 1 {
+	if got := s.status("example"); got.Step != StepPublishDS || len(got.DS) != 2 {
 		t.Errorf("after cancel disable: %+v", got)
 	}
 	must(t, s.take("example", store.ConfirmDS, nil))
@@ -401,10 +401,10 @@ func TestSignedHighTTLCapped(t *testing.T) {
 			}
 		}
 	}
-	// Rolling a key waits at most 4 days (not 30 days).
+	// Rolling a key waits at most 4 days + D_prop (not 30 days).
 	must(t, s.take("example", store.RollDNSSECKey, nil))
-	if st := s.status("example"); st.Left != time.Duration(dnssec.MaxTTL)*time.Second {
-		t.Errorf("roll wait %v, want 4 days", st.Left)
+	if st := s.status("example"); st.Left != time.Duration(dnssec.MaxTTL)*time.Second+dnssec.PropagationDelay {
+		t.Errorf("roll wait %v, want 4 days + D_prop", st.Left)
 	}
 	must(t, s.take("example", store.CancelDNSSEC, nil))
 	// Disabling waits dsTTL + 4 days (not 10 days).
@@ -443,7 +443,7 @@ func TestTenKeysAndWaitsEdgeCases(t *testing.T) {
 		for i := range store.MaxDNSSECKeys - 1 {
 			must(t, s.take("example", store.RollDNSSECKey, nil))
 			if i < store.MaxDNSSECKeys-2 {
-				s.pass(5 * time.Minute)
+				s.pass(5*time.Minute + dnssec.PropagationDelay)
 				_ = s.status("example") // marks DS as shown
 			}
 			must(t, s.take("example", store.CancelDNSSEC, nil))
@@ -458,7 +458,7 @@ func TestTenKeysAndWaitsEdgeCases(t *testing.T) {
 		}
 		// Add one more shown spare key to reach 10 all-shown keys: roll-key stays hidden.
 		must(t, s.take("example", store.RollDNSSECKey, nil))
-		s.pass(5 * time.Minute)
+		s.pass(5*time.Minute + dnssec.PropagationDelay)
 		_ = s.status("example")
 		must(t, s.take("example", store.CancelDNSSEC, nil))
 		s.pass(time.Second)
@@ -514,7 +514,7 @@ func TestTenKeysAndWaitsEdgeCases(t *testing.T) {
 		s.pass(5 * time.Minute)
 		must(t, s.take("example", store.ConfirmDS, nil))
 		must(t, s.take("example", store.RollDNSSECKey, nil))
-		s.pass(5 * time.Minute)
+		s.pass(5*time.Minute + dnssec.PropagationDelay)
 		must(t, s.take("example", store.ConfirmDS, func(c *store.DNSSECChange) { c.DSTTL = 60 }))
 
 		// Restart while signing apart so the new key does not yet sign the answers.
@@ -522,7 +522,7 @@ func TestTenKeysAndWaitsEdgeCases(t *testing.T) {
 		tun.start = 0
 		s.slices.Store(0)
 		s.restart(tun)
-		s.pass(2 * time.Minute) // exceeds dsTTL=60s, but new key does not sign yet
+		s.pass(3 * time.Minute) // exceeds dsTTL(60s)+D_prop(60s), but new key does not sign yet
 		st := s.status("example")
 		if st.Step != StepWaitDS || st.Left != 0 || !st.Until.IsZero() {
 			t.Errorf("fulfilled wait_ds_ttl without signature: step=%q left=%v until=%v", st.Step, st.Left, st.Until)
@@ -603,7 +603,7 @@ func TestMarkShownPersistenceAndRaces(t *testing.T) {
 		must(t, s.take("example", store.EnableDNSSEC, nil))
 		s.pass(5 * time.Minute)
 		st := s.status("example")
-		if len(st.DS) != 1 || st.Step != StepPublishDS {
+		if len(st.DS) != 2 || st.Step != StepPublishDS {
 			t.Fatalf("expected DS shown: %+v", st)
 		}
 		keyID := st.DNSSEC.Keys[0].ID
@@ -656,10 +656,10 @@ func TestMarkShownPersistenceAndRaces(t *testing.T) {
 		// Snapshot SecureZones BEFORE RollDNSSECKey (simulating tend reading SecureZones concurrently).
 		stale := s.SecureZones()
 		must(t, s.take("example", store.RollDNSSECKey, nil))
-		s.ran.Add(int64(5 * time.Minute))
-		s.clock.add(5 * time.Minute)
+		s.ran.Add(int64(5*time.Minute + dnssec.PropagationDelay))
+		s.clock.add(5*time.Minute + dnssec.PropagationDelay)
 		st := s.status("example")
-		if st.Step != StepReplaceDS || len(st.DS) != 2 {
+		if st.Step != StepReplaceDS || len(st.DS) != 4 {
 			t.Fatalf("expected new DS shown: step=%q ds=%d", st.Step, len(st.DS))
 		}
 		newKey := st.DNSSEC.Keys[0]

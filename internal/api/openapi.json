@@ -3170,12 +3170,16 @@
          "keys": [
           {
            "key_tag": 60485,
+           "algorithm": 13,
+           "key_bits": 256,
            "state": "outgoing",
            "created_at": "2025-01-31T12:00:00Z",
            "dnskey": "257 3 13 ZXhhbXBsZQ=="
           },
           {
            "key_tag": 12345,
+           "algorithm": 13,
+           "key_bits": 256,
            "state": "incoming",
            "created_at": "2026-01-31T12:00:00Z",
            "dnskey": "257 3 13 ZXhhbXBsZTI="
@@ -3242,7 +3246,7 @@
      "DNSSEC"
     ],
     "summary": "Take a step in DNSSEC",
-    "description": "| Action | What it does | Body |\n|---|---|---|\n| `enable` | makes a key and signs the zone | `denial` |\n| `confirm-ds` | says that the DS is at the registrar, or that the new one took the place of the old one | `ds_ttl`, of the DS that was taken out; `lost_private`, only to recover when the private part of the old key was lost in every server |\n| `roll-key` | starts a change of key | |\n| `cancel` | gives up a change of key, until its new DS is confirmed, or the disabling, until the removal of the DS is confirmed | |\n| `disable` | starts the end of DNSSEC. The zone goes on signed until `confirm-ds-removed` and the wait after it | |\n| `confirm-ds-removed` | says that the DS is out of the registrar. If it is not, whoever validates loses the zone | `ds_ttl`; `lost_private`, only to recover when the private part of a key was lost in every server |\n| `set-denial` | changes between NSEC3 and NSEC | `denial`, required |\n\nThe server does not look at the registrar: what is confirmed is taken for true. A key whose DS was confirmed, and its\nsignatures, only go away after one of the two confirmations, and the wait after it. A member that the action does not\ntake is refused with 422.\n",
+    "description": "| Action | What it does | Body |\n|---|---|---|\n| `enable` | makes a key and signs the zone | `denial`, `algorithm` (8, 10, 13, 14, 15, 16; default 13), `key_bits` (RSA only: 2048, 3072, 4096) |\n| `confirm-ds` | says that the DS is at the registrar, or that the new one took the place of the old one | `ds_ttl`, of the DS that was taken out; `lost_private`, only to recover when the private part of the old key was lost in every server |\n| `roll-key` | starts a change of key or conservative Algorithm Rollover (RFC 6781 §4.1.4) | `algorithm` (optional; defaults to current key algorithm), `key_bits` (RSA only: 2048, 3072, 4096) |\n| `cancel` | gives up a change of key, until its new DS is confirmed, or the disabling, until the removal of the DS is confirmed | |\n| `disable` | starts the end of DNSSEC. The zone goes on signed until `confirm-ds-removed` and the wait after it | |\n| `confirm-ds-removed` | says that the DS is out of the registrar. If it is not, whoever validates loses the zone | `ds_ttl`; `lost_private`, only to recover when the private part of a key was lost in every server |\n| `set-denial` | changes between NSEC3 and NSEC | `denial`, required |\n\nThe server does not look at the registrar: what is confirmed is taken for true. A key whose DS was confirmed, and its\nsignatures, only go away after one of the two confirmations, and the wait after it. A member that the action does not\ntake is refused with 422.\n",
     "security": [
      {
       "session": []
@@ -3289,6 +3293,12 @@
          "summary": "enable or set-denial",
          "value": {
           "denial": "nsec"
+         }
+        },
+        "algorithm": {
+         "summary": "enable or roll-key with explicit algorithm",
+         "value": {
+          "algorithm": 15
          }
         },
         "other": {
@@ -8587,16 +8597,18 @@
       ]
      },
      "next_step": {
-      "description": "What is missing. `publish_ds`, `replace_ds` and `remove_ds` are for a person, at the registrar, who then confirms;\n`wait_zone_ttl` and `wait_ds_ttl` end by themselves, at `wait_until`.\n",
+      "description": "What is missing. `publish_ds`, `replace_ds` and `remove_ds` are for a person, at the registrar, who then confirms;\n`wait_alg_sig`, `wait_zone_ttl`, `wait_ds_ttl` and `wait_alg_retire` end by themselves, at `wait_until`.\n",
       "type": [
        "string",
        "null"
       ],
       "enum": [
        "publish_ds",
+       "wait_alg_sig",
        "wait_zone_ttl",
        "replace_ds",
        "wait_ds_ttl",
+       "wait_alg_retire",
        "remove_ds",
        null
       ]
@@ -8629,9 +8641,9 @@
       }
      },
      "ds": {
-      "description": "The DS records that the registrar has to have: in a change of key, `current` until `new` takes its place. The one of a new key\nis only here after `wait_zone_ttl`: with it before that, resolvers would refuse the zone.\n",
+      "description": "The DS records (SHA-256 type 2 and SHA-384 type 4) that the registrar has to have: in a change of key, `current` until `new` takes its place. The ones of a new key\nare only here after `wait_zone_ttl`: with them before that, resolvers would refuse the zone.\n",
       "type": "array",
-      "maxItems": 10,
+      "maxItems": 20,
       "items": {
        "$ref": "#/components/schemas/DsRecord"
       }
@@ -8658,6 +8670,24 @@
      "key_tag": {
       "$ref": "#/components/schemas/KeyTag"
      },
+     "algorithm": {
+      "description": "DNSSEC algorithm number (8 RSASHA256, 10 RSASHA512, 13 ECDSAP256SHA256, 14 ECDSAP384SHA384, 15 ED25519, 16 ED448).",
+      "type": "integer",
+      "enum": [
+       8,
+       10,
+       13,
+       14,
+       15,
+       16
+      ]
+     },
+     "key_bits": {
+      "description": "Key size in bits (e.g. 256, 384, 456, 2048, 3072, 4096).",
+      "type": "integer",
+      "minimum": 256,
+      "maximum": 4096
+     },
      "state": {
       "description": "`incoming` and `outgoing` are the new key and the old one during a change. `spare` is a key that is not wanted, and whose DS was\nnever confirmed, such as the one of a change that was cancelled: the server deletes it by itself.\n",
       "type": "string",
@@ -8674,7 +8704,7 @@
      "dnskey": {
       "description": "Data of the DNSKEY record, for the registrars that ask for it instead of the DS.",
       "type": "string",
-      "maxLength": 200,
+      "maxLength": 1200,
       "pattern": "^[0-9]+ [0-9]+ [0-9]+ [0-9A-Za-z+/=]+$"
      }
     }
@@ -8736,6 +8766,27 @@
      "denial": {
       "description": "Without it, `enable` uses `nsec3`.",
       "$ref": "#/components/schemas/Denial"
+     },
+     "algorithm": {
+      "description": "DNSSEC algorithm number for `enable` (default 13) or `roll-key` (default: current active key algorithm).\nSupported: 8 (RSASHA256), 10 (RSASHA512), 13 (ECDSAP256SHA256), 14 (ECDSAP384SHA384), 15 (ED25519), 16 (ED448).\n",
+      "type": "integer",
+      "enum": [
+       8,
+       10,
+       13,
+       14,
+       15,
+       16
+      ]
+     },
+     "key_bits": {
+      "description": "RSA key size in bits for algorithms 8 and 10 (default 2048). Must be 2048, 3072, or 4096.",
+      "type": "integer",
+      "enum": [
+       2048,
+       3072,
+       4096
+      ]
      },
      "ds_ttl": {
       "description": "Without it, the server waits for 86400 seconds.",

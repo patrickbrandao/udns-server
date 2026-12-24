@@ -238,7 +238,7 @@ func TestDigestOfRFC4509(t *testing.T) {
 	if tag := keyTag(key); tag != 60485 {
 		t.Errorf("tag %d, want 60485", tag)
 	}
-	digest := keyDigest(mustName(t, "DSKEY.example.com"), key)
+	digest := keyDigest256(mustName(t, "DSKEY.example.com"), key)
 	ds := append([]byte{60485 >> 8, 60485 & 0xff, 5, 2}, digest[:]...)
 	if got, want := string(dns.AppendData(nil, dns.TypeDS, ds)), "60485 5 2 d4b7d520e7bb5f0f67674a0cceb1e3e0614b93c4f9e99b8383f6a1e4469da50a"; got != want {
 		t.Errorf("DS %s, want %s", got, want)

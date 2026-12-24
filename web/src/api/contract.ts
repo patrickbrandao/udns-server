@@ -118,14 +118,14 @@ export interface Dnssec {
   allowed_actions: DnssecAction[];
   /** How the zone proves that a name does not exist, or `null` without DNSSEC. */
   denial: Denial | null;
-  /** The DS records that the registrar has to have: in a change of key, `current` until `new` takes its place. The one of a new key is only here after `wait_zone_ttl`: with it before that, resolvers would refuse the zone. */
+  /** The DS records (SHA-256 type 2 and SHA-384 type 4) that the registrar has to have: in a change of key, `current` until `new` takes its place. The ones of a new key are only here after `wait_zone_ttl`: with them before that, resolvers would refuse the zone. */
   ds: DsRecord[];
   /** All the keys of the zone, the `active` or the `incoming` one first. */
   keys: DnssecKey[];
   /** The one that is being prepared, or `null`. It takes over when it is complete. */
   next_denial: Denial | null;
-  /** What is missing. `publish_ds`, `replace_ds` and `remove_ds` are for a person, at the registrar, who then confirms; `wait_zone_ttl` and `wait_ds_ttl` end by themselves, at `wait_until`. */
-  next_step: "publish_ds" | "wait_zone_ttl" | "replace_ds" | "wait_ds_ttl" | "remove_ds" | null;
+  /** What is missing. `publish_ds`, `replace_ds` and `remove_ds` are for a person, at the registrar, who then confirms; `wait_alg_sig`, `wait_zone_ttl`, `wait_ds_ttl` and `wait_alg_retire` end by themselves, at `wait_until`. */
+  next_step: "publish_ds" | "wait_alg_sig" | "wait_zone_ttl" | "replace_ds" | "wait_ds_ttl" | "wait_alg_retire" | "remove_ds" | null;
   state: DnssecState;
   version: string;
   /** The end of the waiting period of `next_step`, by the clock of this server: each one counts its own, only while it runs. `null` without one, and while it has not begun, because the zone is still being signed with the new key. */
@@ -142,19 +142,27 @@ export interface DnssecConflict extends Problem {
 
 /** A key, only with its public part. */
 export interface DnssecKey {
+  /** DNSSEC algorithm number (8 RSASHA256, 10 RSASHA512, 13 ECDSAP256SHA256, 14 ECDSAP384SHA384, 15 ED25519, 16 ED448). */
+  algorithm?: 8 | 10 | 13 | 14 | 15 | 16;
   created_at: string;
   /** Data of the DNSKEY record, for the registrars that ask for it instead of the DS. */
   dnskey: string;
+  /** Key size in bits (e.g. 256, 384, 456, 2048, 3072, 4096). */
+  key_bits?: number;
   key_tag: number;
   /** `incoming` and `outgoing` are the new key and the old one during a change. `spare` is a key that is not wanted, and whose DS was never confirmed, such as the one of a change that was cancelled: the server deletes it by itself. */
   state: "active" | "incoming" | "outgoing" | "spare";
 }
 
 export interface DnssecOptions {
+  /** DNSSEC algorithm number for `enable` (default 13) or `roll-key` (default: current active key algorithm). Supported: 8 (RSASHA256), 10 (RSASHA512), 13 (ECDSAP256SHA256), 14 (ECDSAP384SHA384), 15 (ED25519), 16 (ED448). */
+  algorithm?: 8 | 10 | 13 | 14 | 15 | 16;
   /** Without it, `enable` uses `nsec3`. */
   denial?: Denial;
   /** Without it, the server waits for 86400 seconds. */
   ds_ttl?: number;
+  /** RSA key size in bits for algorithms 8 and 10 (default 2048). Must be 2048, 3072, or 4096. */
+  key_bits?: 2048 | 3072 | 4096;
   /** Only for `confirm-ds` and `confirm-ds-removed`, by an administrator. Confirms that the private part of a key with a DS is permanently lost in every server, so the action proceeds instead of returning `secret_missing`. Use only after verifying that the DS has already been replaced or removed at the registrar, or validating resolvers will refuse the zone. */
   lost_private?: boolean;
 }
