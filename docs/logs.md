@@ -17,7 +17,7 @@ Logs flow through two bounded in-memory queues flushed by dedicated goroutines:
 - Every configured destination has its own output queue (`8 MiB` general, `4 MiB` security), so a slow destination never
   delays the others.
 - Each log type (`log.service`, `log.query`, `log.debug`) accepts one or more destinations: `file`, `syslog`,
-  `syslog-remote`, and `stdout`.
+  `syslog-remote`, and `stdout`; `log.query` additionally accepts `dnstap`.
   - Default destinations: `service` -> `stdout`; `query` -> `file` (`query.log`); `debug` -> `file` (`debug.log`).
   - Security records follow `log.service` (or `stdout` if `log.service` is empty) and are never silently disabled.
 - File destinations rotate by `log.file.max_size` (default `1GB`) and `log.file.max_age` (default `7d`). Under disk
@@ -43,6 +43,12 @@ web interface, HTTP API or CLI).
 - When `log.query` includes `file`, administrators can inspect logged queries through `GET /api/v1/query-log/entries`
   (with optional `?zone=` filtering and cursor pagination) or in the **Logs → Logged queries** web screen. If `log.query`
   does not include `file`, that endpoint returns `409 log_unavailable`.
+- **DNSTAP (`dnstap` destination, `log.query` only):** exports binary `AUTH_QUERY` and `AUTH_RESPONSE` messages using
+  pure-Go Frame Streams (`fstrm`) and Protobuf wire encoding (zero external dependencies) over `unix:///path`,
+  `tcp://host:port`, or `tls://host:port` (with optional custom CA and mTLS client certificates via `log.dnstap.*`).
+  DNSTAP strictly obeys the same on-demand query-log governance (off by default, 72-hour cap globally, optional
+  continuous opt-in per zone) and writes through a dedicated non-blocking bounded queue whose drops are reported in
+  `udns_log_destination_dropped_total{destination="dnstap"}`.
 
 ## Debug Mode
 

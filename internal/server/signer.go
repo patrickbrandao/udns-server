@@ -373,7 +373,9 @@ func privateKey(z *store.ZoneToSign, k *store.DNSSECKey, public dnssec.PublicKey
 	if alg == 0 {
 		alg = public.Algorithm()
 	}
-	private, err := dnssec.ParsePrivateKeyWithAlgorithm(alg, secret.Reveal())
+	rawSecret := secret.Reveal()
+	defer clear(rawSecret)
+	private, err := dnssec.ParsePrivateKeyWithAlgorithm(alg, rawSecret)
 	if err != nil {
 		return nil, err
 	}

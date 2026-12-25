@@ -300,11 +300,14 @@ func (l *Listener) handleDoQStream(ctx context.Context, conn *quic.Conn, stream 
 	var outLen [2]byte
 	binary.BigEndian.PutUint16(outLen[:], uint16(len(reply.Message)&0xffff))
 	if _, err := stream.Write(outLen[:]); err != nil {
+		t.txErrors.Add(1)
 		return
 	}
 	if _, err := stream.Write(reply.Message); err != nil {
+		t.txErrors.Add(1)
 		return
 	}
 	took := max(l.tuning.now().Sub(start), 0)
 	t.add(reply.Type, reply.RCode, took)
+	t.addFlags(msgFlagsByte(reply.Message))
 }

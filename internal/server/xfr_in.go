@@ -105,6 +105,7 @@ func (m *TransferManager) launchSecondarySync(ctx context.Context, zi store.Zone
 	key := plainName(zi.Zone.Lower())
 	m.mu.Lock()
 	if m.inFlightSec[key] {
+		m.resyncPending[key] = true
 		m.mu.Unlock()
 		return
 	}
@@ -115,7 +116,14 @@ func (m *TransferManager) launchSecondarySync(ctx context.Context, zi store.Zone
 		defer func() {
 			m.mu.Lock()
 			delete(m.inFlightSec, key)
+			rerun := m.resyncPending[key]
+			if rerun {
+				delete(m.resyncPending, key)
+			}
 			m.mu.Unlock()
+			if rerun && ctx.Err() == nil {
+				m.TriggerResync(zi.Zone)
+			}
 		}()
 		_ = m.syncSecondaryZone(ctx, zi, forceAXFR)
 	})

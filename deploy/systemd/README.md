@@ -93,6 +93,9 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now udns-server
 ```
 
+The unit uses `Type=notify`: `udns-server` sends `READY=1` over `NOTIFY_SOCKET` in pure Go (no `libsystemd`) as soon as
+its DNS listeners and initial state are ready, and `STOPPING=1` when graceful shutdown begins.
+
 Verify that the service is running and ready:
 
 ```sh

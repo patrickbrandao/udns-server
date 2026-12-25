@@ -73,6 +73,24 @@ func (l *loader) validate() {
 		l.warn("log.syslog.address is set, but no log type uses the syslog-remote destination")
 	}
 
+	dnstap := slices.Contains(c.Log.Query, DestDNSTAP)
+	switch {
+	case dnstap && c.Log.DNSTAP.Address == "":
+		l.combination("dnstap is used in log.query, but log.dnstap.address is empty",
+			[]string{"log.query", "log.dnstap.address"})
+	case !dnstap && c.Log.DNSTAP.Address != "":
+		l.warn("log.dnstap.address is set, but log.query does not include the dnstap destination")
+	}
+	if (c.Log.DNSTAP.TLSCertFile == "") != (c.Log.DNSTAP.TLSKeyFile == "") {
+		l.combination("set both log.dnstap.tls_cert_file and log.dnstap.tls_key_file, or neither",
+			[]string{"log.dnstap.tls_cert_file", "log.dnstap.tls_key_file"})
+	}
+	if c.Log.DNSTAP.Network != "" && c.Log.DNSTAP.Network != "tls" &&
+		(c.Log.DNSTAP.TLSCAFile != "" || c.Log.DNSTAP.TLSCertFile != "" || c.Log.DNSTAP.TLSKeyFile != "") {
+		l.combination("log.dnstap.tls_* options require a tls:// address in log.dnstap.address",
+			[]string{"log.dnstap.address", "log.dnstap.tls_ca_file", "log.dnstap.tls_cert_file", "log.dnstap.tls_key_file"})
+	}
+
 	l.validateBackup()
 	l.validateServices()
 	l.validateListeners()

@@ -144,6 +144,7 @@ type TransferManager struct {
 	notifyTimers      map[string]*time.Timer
 	lastNotified      map[string]uint32
 	inFlightSec       map[string]bool
+	resyncPending     map[string]bool
 	ixfrNegCache      map[ixfrNegKey]time.Time
 	ixfrAxfrFallbacks map[ixfrNegKey]int
 
@@ -217,6 +218,7 @@ func NewTransferManager(o TransferOptions) *TransferManager {
 		notifyTimers:      make(map[string]*time.Timer),
 		lastNotified:      make(map[string]uint32),
 		inFlightSec:       make(map[string]bool),
+		resyncPending:     make(map[string]bool),
 		ixfrNegCache:      make(map[ixfrNegKey]time.Time),
 		ixfrAxfrFallbacks: make(map[ixfrNegKey]int),
 		resyncCh:          make(chan dns.Name, 128),

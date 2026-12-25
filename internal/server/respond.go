@@ -195,6 +195,9 @@ type ResponderOptions struct {
 	// OnQueryLog receives each logged DNS query when global or per-zone query logging is active.
 	// It must not block.
 	OnQueryLog func(QueryLogEvent)
+	// CaptureDNSTAPWire causes emitQueryLog to clone raw query/response wire packets and timestamps
+	// into QueryLogEvent for DNSTAP export (F17, D-0064). Only incurs work when query logging is active.
+	CaptureDNSTAPWire bool
 	// OnDebug receives decoded DNS requests and responses when debug logging is active.
 	// It must not block.
 	OnDebug func(DebugEvent)
@@ -237,14 +240,15 @@ type Responder struct {
 	dohUpdateQueueLimit int32
 	dohUpdateWaiting    atomic.Int32
 
-	globalQueryLog atomic.Bool
-	debugLog       atomic.Bool
-	confineToZone  atomic.Bool
-	reportChannel  atomic.Pointer[dns.Name]
-	firewall       atomic.Pointer[Firewall]
-	zoneQueryLog   func(dns.Name) bool
-	onQueryLog     func(QueryLogEvent)
-	onDebug        func(DebugEvent)
+	globalQueryLog    atomic.Bool
+	debugLog          atomic.Bool
+	confineToZone     atomic.Bool
+	reportChannel     atomic.Pointer[dns.Name]
+	firewall          atomic.Pointer[Firewall]
+	zoneQueryLog      func(dns.Name) bool
+	onQueryLog        func(QueryLogEvent)
+	captureDNSTAPWire bool
+	onDebug           func(DebugEvent)
 
 	panics                   occasional
 	tsigFailLog              logTokenBucket
@@ -285,6 +289,7 @@ func NewResponderWithOptions(o ResponderOptions) *Responder {
 		dohUpdateQueueLimit:      updateQueue,
 		zoneQueryLog:             o.ZoneQueryLog,
 		onQueryLog:               o.OnQueryLog,
+		captureDNSTAPWire:        o.CaptureDNSTAPWire,
 		onDebug:                  o.OnDebug,
 		tsigFailLog:              newLogTokenBucket(tsigFailLogBurst, tsigFailLogRate),
 		unsignedUpdateRefusedLog: newLogTokenBucket(updateRefusedLogBurst, updateRefusedLogRate),
@@ -525,8 +530,10 @@ func (r *Responder) respondDoHTransport(ctx context.Context, source netip.Addr, 
 	took := max(r.now().Sub(start), 0)
 	if transport == DoHH3 {
 		r.dohH3Tally.add(rep.Type, rep.RCode, took)
+		r.dohH3Tally.addFlags(msgFlagsByte(out))
 	} else {
 		r.dohTally.add(rep.Type, rep.RCode, took)
+		r.dohTally.addFlags(msgFlagsByte(out))
 	}
 	return out, false, true
 }

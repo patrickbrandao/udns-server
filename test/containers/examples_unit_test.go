@@ -51,7 +51,8 @@ func TestSystemdUnit(t *testing.T) {
 			"ExecStart=/usr/bin/udns-server serve", "ExecStart="},
 		{"duplicate User override", "User=udns", "User=udns\nUser=root", "defines User 2 times"},
 		{"missing [Install]", "[Install]\nWantedBy=multi-user.target", "", "missing [Install] section"},
-		{"directive outside [Service]", "[Service]\nType=simple\nUser=udns", "User=udns\n[Service]\nType=simple",
+		{"Type=simple", "Type=notify", "Type=simple", `Type="simple", want "notify"`},
+		{"directive outside [Service]", "[Service]\nType=notify\nUser=udns", "User=udns\n[Service]\nType=notify",
 			"missing User=udns"},
 	}
 

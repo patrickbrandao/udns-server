@@ -79,6 +79,7 @@ var systemdServiceDirectives = []struct {
 	key  string
 	want string
 }{
+	{"Type", "notify"},
 	{"User", "udns"},
 	{"Group", "udns"},
 	{"AmbientCapabilities", "CAP_NET_BIND_SERVICE"},

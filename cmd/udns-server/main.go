@@ -170,6 +170,7 @@ var commands = []command{
 		{name: "verify", summary: "verify integrity of a backup file", run: runBackupVerify},
 		{name: "restore", summary: "restore a backup into a new group or a single zone", run: runBackupRestore},
 	}},
+	{name: "completion", summary: "generate shell completion script (bash or zsh)", run: runCompletion},
 	{name: "config", sub: []command{
 		{name: "check", summary: "validate the configuration and show it, without secrets", run: runConfigCheck},
 	}},
@@ -191,6 +192,8 @@ var commands = []command{
 	}},
 	{name: "version", summary: "show version, commit and platform", run: runVersion},
 	{name: "zone", sub: []command{
+		{name: "check", summary: "validate a zone or import file offline", run: runZoneCheck},
+		{name: "mem", summary: "estimate memory usage for a zone or file", run: runZoneMem},
 		{name: "resync", summary: "trigger an immediate refresh/AXFR for a secondary zone", run: runZoneResync},
 		{name: "notify", summary: "send a manual DNS NOTIFY for a primary or catalog zone", run: runZoneNotify},
 	}},

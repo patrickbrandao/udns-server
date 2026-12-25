@@ -1024,3 +1024,51 @@ func (n Name) InLettersOf(o Name) Name {
 	}
 	return Name{n.wire[:len(n.wire)-len(a.wire)] + b.wire}
 }
+
+// NumRecords returns the total number of resource records stored in the zone.
+func (z *Zone) NumRecords() int {
+	if z == nil {
+		return 0
+	}
+	n := 0
+	for i := range z.nodes {
+		for j := range z.nodes[i].sets {
+			n += z.nodes[i].sets[j].Len()
+		}
+	}
+	return n
+}
+
+// EstimatedBytes returns the estimated in-memory footprint of the unsigned zone structures,
+// names, RRsets, RDATA payloads, and additional-section links in bytes (F17, specs/014, D-0064).
+func (z *Zone) EstimatedBytes() int64 {
+	if z == nil {
+		return 0
+	}
+	const (
+		zoneStructSize = 192
+		nodeStructSize = 56
+		setStructSize  = 80
+		extraSize      = 56
+		linkStructSize = 32
+	)
+	total := int64(zoneStructSize + len(z.name.wire))
+	total += int64(len(z.keys))*16 + int64(len(z.nodes))*nodeStructSize
+	for _, k := range z.keys {
+		total += int64(len(k))
+	}
+	for i := range z.nodes {
+		nd := &z.nodes[i]
+		total += int64(len(nd.sets)) * setStructSize
+		for j := range nd.sets {
+			s := &nd.sets[j]
+			total += int64(len(s.Name.wire))
+			for r := range s.Records() {
+				total += 24 + int64(len(r.Data))
+			}
+			total += int64(len(s.extra)) * extraSize
+		}
+	}
+	total += int64(len(z.links)) * linkStructSize
+	return total
+}

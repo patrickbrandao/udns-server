@@ -5,6 +5,39 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-25
+
+Phase **F17 (`D-0064`)**: pure-Go zero-dependency DNSTAP export (`fstrm` + Protobuf wire), optimized Prometheus
+metrics (`metrics.inhibit_zero` + operational counters and zone memory gauge), operational CLI commands
+(`zone check`, `zone mem`, `completion bash|zsh`), pure-Go `sd_notify` readiness integration for systemd
+(`Type=notify`), and explicit in-memory secret buffer zeroing (`clear()`).
+
+### Added
+
+- **Pure-Go DNSTAP export (`specs/004`, `specs/014`, `specs/016`, `D-0064`):**
+  - Added `dnstap` as an additional destination exclusively for `log.query`, governed strictly by `D-0038` on-demand
+    query-log controls (off by default, 72h cap globally, optional continuous opt-in per zone, non-blocking bounded
+    output queue with drop accounting in `udns_log_destination_dropped_total{destination="dnstap"}`).
+  - Emits `AUTH_QUERY` and `AUTH_RESPONSE` messages over `unix://...`, `tcp://...`, or `tls://...` (with optional
+    custom CA and mTLS client certificates via `log.dnstap.tls_ca_file`, `log.dnstap.tls_cert_file`,
+    `log.dnstap.tls_key_file`, plus `log.dnstap.identity`).
+  - Frame Streams (`fstrm`) bidirectional framing and Protobuf wire encoding implemented in 100% pure Go with zero new
+    external dependencies (`CGO_ENABLED=0`).
+- **Prometheus metrics optimization & operational counters (`specs/014`, `specs/016`):**
+  - Added `metrics.inhibit_zero` (`UDNS_METRICS_INHIBIT_ZERO`, default `false`) to omit zero-valued series from
+    sparsely used transports and counters to reduce Prometheus cardinality.
+  - Added `udns_answers_without_aa_total`, `udns_responses_truncated_total`, `udns_socket_rx_errors_total`,
+    `udns_socket_tx_errors_total`, and `udns_zone_memory_bytes`.
+- **Operational CLI & systemd readiness (`specs/003`, `specs/006`, `specs/016`):**
+  - Added `udns-server zone check <file>` for offline validation of BIND and cloud JSON zone files.
+  - Added `udns-server zone mem <zone|file>` for offline and database zone + DNSSEC memory estimation.
+  - Added `udns-server completion bash|zsh` shell completion script generation.
+  - Implemented pure-Go `sd_notify` (`READY=1` / `STOPPING=1` over `NOTIFY_SOCKET` without `libsystemd`) and updated
+    `deploy/systemd/udns-server.service` to `Type=notify`.
+- **In-memory secret hygiene (`specs/003`, `specs/006`, `specs/007`):**
+  - Added explicit `clear()` zeroing of temporary `[]byte` buffers holding DNSSEC private keys, TSIG secrets,
+    `master.key`, `backup.key`, and decrypted backup snapshot chunks immediately after use.
+
 ## [0.12.0] - 2026-12-25
 
 Phase **F16 (`D-0063`)**: DNS protocol RFCs (EDNS Zone Version, DNS Error Reporting, EDNS Padding, 2024–2025 RRtypes

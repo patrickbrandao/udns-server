@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +16,10 @@ func TestDNSCollector(t *testing.T) {
 			ConnectionsEvicted: 5,
 			AnswersTruncated:   6,
 			AnswersDropped:     7,
+			AnswersWithoutAA:   8,
+			ResponsesTruncated: 9,
+			SocketRXErrors:     10,
+			SocketTXErrors:     11,
 			Answers: []server.AnswerCount{
 				{Transport: server.UDP, Type: "A", RCode: "NOERROR", Count: 9},
 				{Transport: server.TCP, Type: "other", RCode: "REFUSED", Count: 1},
@@ -159,8 +164,65 @@ udns_dns_tcp_connections_evicted_total 5
 # TYPE udns_dns_limited_answers_total counter
 udns_dns_limited_answers_total{action="truncated"} 6
 udns_dns_limited_answers_total{action="dropped"} 7
+# HELP udns_answers_without_aa_total DNS answers sent without the Authoritative Answer (AA) bit, such as delegations.
+# TYPE udns_answers_without_aa_total counter
+udns_answers_without_aa_total 8
+# HELP udns_responses_truncated_total DNS responses sent with the Truncated (TC) bit set.
+# TYPE udns_responses_truncated_total counter
+udns_responses_truncated_total 9
+# HELP udns_socket_rx_errors_total Errors receiving DNS packets on network sockets.
+# TYPE udns_socket_rx_errors_total counter
+udns_socket_rx_errors_total 10
+# HELP udns_socket_tx_errors_total Errors transmitting DNS responses on network sockets.
+# TYPE udns_socket_tx_errors_total counter
+udns_socket_tx_errors_total 11
 `
 	if out != want {
 		t.Errorf("output:\n%s\nwant:\n%s", out, want)
+	}
+}
+
+func TestDNSCollectorInhibitZeroAndZoneMemory(t *testing.T) {
+	out := gather(t, DNSCollectorWithOptions(func() server.Stats {
+		s := server.Stats{
+			AnswersWithoutAA: 2,
+			Answers: []server.AnswerCount{
+				{Transport: server.UDP, Type: "A", RCode: "NOERROR", Count: 5},
+				{Transport: server.UDP, Type: "AAAA", RCode: "NOERROR", Count: 0},
+			},
+		}
+		s.Times[server.UDP].Counts[0] = 5
+		s.Times[server.UDP].Sum = 50 * time.Microsecond
+		return s
+	}, DNSCollectorOptions{
+		InhibitZero:     true,
+		ZoneMemoryBytes: func() uint64 { return 65536 },
+	}))
+
+	for _, mustHave := range []string{
+		`udns_dns_answers_total{transport="udp",type="A",rcode="NOERROR"} 5`,
+		`udns_dns_answer_seconds_count{transport="udp"} 5`,
+		`udns_answers_without_aa_total 2`,
+		`udns_zone_memory_bytes 65536`,
+	} {
+		if !strings.Contains(out, mustHave) {
+			t.Errorf("missing %q in output:\n%s", mustHave, out)
+		}
+	}
+	for _, mustOmit := range []string{
+		`type="AAAA"`,
+		`transport="tcp"`,
+		`transport="dot"`,
+		`transport="doh"`,
+		`transport="doq"`,
+		`udns_responses_truncated_total`,
+		`udns_socket_rx_errors_total`,
+		`udns_socket_tx_errors_total`,
+		`action="truncated"`,
+		`action="dropped"`,
+	} {
+		if strings.Contains(out, mustOmit) {
+			t.Errorf("unexpected zero-valued series %q present with InhibitZero=true:\n%s", mustOmit, out)
+		}
 	}
 }

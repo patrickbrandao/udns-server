@@ -780,6 +780,7 @@ type udpBatchSlot struct {
 	trBuf  []byte
 	typ    dns.Type
 	rcode  dns.RCode
+	flags  byte
 	start  time.Time
 }
 
@@ -834,6 +835,7 @@ func (l *Listener) runUDPBatchLoop(raw datagrams, bc udpBatchConn, t *tally, bat
 			if l.isClosing() {
 				return
 			}
+			t.rxErrors.Add(1)
 			l.report(&l.udpErrors, log.LevelError, "cannot receive DNS messages over UDP; trying again", log.Err(err))
 			if !l.wait(&pause) {
 				return
@@ -925,6 +927,7 @@ func (l *Listener) runUDPBatchLoop(raw datagrams, bc udpBatchConn, t *tally, bat
 			m.NN = len(source)
 			sl.typ = reply.Type
 			sl.rcode = reply.RCode
+			sl.flags = msgFlagsByte(reply.Message)
 			sl.start = batchStart
 			i++
 		}
@@ -940,10 +943,12 @@ func (l *Listener) runUDPBatchLoop(raw datagrams, bc udpBatchConn, t *tally, bat
 				perPkt := doneAt.Sub(batchStart) / time.Duration(totalBatch)
 				for j := sent; j < sent+k; j++ {
 					t.add(outSlots[j].typ, outSlots[j].rcode, perPkt)
+					t.addFlags(outSlots[j].flags)
 				}
 				sent += k
 			}
 			if werr != nil {
+				t.txErrors.Add(1)
 				// Skip the failing destination packet and continue sending remaining replies.
 				if k == 0 {
 					sent++
@@ -978,6 +983,7 @@ func (l *Listener) readUDP(c datagrams, t *tally) {
 			if l.isClosing() {
 				return
 			}
+			t.rxErrors.Add(1)
 			l.report(&l.udpErrors, log.LevelError, "cannot receive DNS messages over UDP; trying again", log.Err(err))
 			if !l.wait(&pause) {
 				return
@@ -1042,6 +1048,9 @@ func (l *Listener) sendUDPReply(c datagrams, source []byte, from netip.AddrPort,
 	// An error is of this client: its address has no route, or a firewall refuses it.
 	if _, _, err := c.WriteMsgUDPAddrPort(reply.Message, source, from); err == nil {
 		t.add(reply.Type, reply.RCode, l.tuning.now().Sub(start))
+		t.addFlags(msgFlagsByte(reply.Message))
+	} else {
+		t.txErrors.Add(1)
 	}
 }
 

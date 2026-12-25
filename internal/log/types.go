@@ -83,20 +83,25 @@ const (
 	DestSyslog       Destination = "syslog"
 	DestSyslogRemote Destination = "syslog-remote"
 	DestStdout       Destination = "stdout"
+	// DestDNSTAP sends binary DNSTAP (fstrm + Protobuf) frames; valid only for TypeQuery (F17, D-0064).
+	DestDNSTAP Destination = "dnstap"
 )
 
-// destinations lists every destination, in the order used by Stats.
+// destinations lists the four JSON text destinations, in the order used by Stats.
 var destinations = []Destination{DestFile, DestSyslog, DestSyslogRemote, DestStdout}
 
-// ParseDestination parses a destination name: file, syslog, syslog-remote or stdout.
+// ParseDestination parses a destination name: file, syslog, syslog-remote, stdout or dnstap.
 func ParseDestination(s string) (Destination, error) {
 	d := Destination(strings.ToLower(strings.TrimSpace(s)))
+	if d == DestDNSTAP {
+		return d, nil
+	}
 	for _, known := range destinations {
 		if d == known {
 			return d, nil
 		}
 	}
-	return "", fmt.Errorf("unknown log destination %q: use file, syslog, syslog-remote or stdout", s)
+	return "", fmt.Errorf("unknown log destination %q: use file, syslog, syslog-remote, stdout or dnstap", s)
 }
 
 // ParseDestinations parses a comma-separated list of destinations, as accepted by the

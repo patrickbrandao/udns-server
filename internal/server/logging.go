@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/binary"
 	"net/netip"
 	"strconv"
@@ -22,19 +23,24 @@ const (
 )
 
 // QueryLogEvent carries the structured fields of a handled DNS message for query logging
-// (specs/014:49).
+// (specs/014:49). When ResponderOptions.CaptureDNSTAPWire is true, QueryTime, ResponseTime,
+// QueryWire, and ResponseWire are also populated for DNSTAP export (F17, D-0064).
 type QueryLogEvent struct {
-	Source    netip.Addr
-	Port      uint16
-	Transport Transport
-	Zone      string // hosted zone name (lowercase, without trailing dot except "."), or empty when none answered
-	Name      string // queried domain name (without trailing dot except "."), or empty when there was no question
-	Type      dns.Type
-	RCode     dns.RCode
-	Size      int // bytes of the response message
-	Duration  time.Duration
-	View      string       // matched view name, or empty for the default view (specs/017)
-	ECS       netip.Prefix // privacy-truncated ECS prefix (max /24 IPv4, /56 IPv6) when ecs_enabled (specs/014, D-0060)
+	Source       netip.Addr
+	Port         uint16
+	Transport    Transport
+	Zone         string // hosted zone name (lowercase, without trailing dot except "."), or empty when none answered
+	Name         string // queried domain name (without trailing dot except "."), or empty when there was no question
+	Type         dns.Type
+	RCode        dns.RCode
+	Size         int // bytes of the response message
+	Duration     time.Duration
+	View         string       // matched view name, or empty for the default view (specs/017)
+	ECS          netip.Prefix // privacy-truncated ECS prefix (max /24 IPv4, /56 IPv6) when ecs_enabled (specs/014, D-0060)
+	QueryTime    time.Time
+	ResponseTime time.Time
+	QueryWire    []byte
+	ResponseWire []byte
 }
 
 // DebugMessage is a decoded, secret-free textual summary of one DNS wire message
@@ -104,11 +110,12 @@ func (r *Responder) emitQueryLog(q Query, m *dns.Message, reply Reply, start tim
 		qName = plainName(m.Question.Name)
 		qType = m.Question.Type
 	}
-	dur := r.now().Sub(start)
+	end := r.now()
+	dur := end.Sub(start)
 	if dur < 0 {
 		dur = 0
 	}
-	r.onQueryLog(QueryLogEvent{
+	ev := QueryLogEvent{
 		Source:    q.Source,
 		Port:      q.Port,
 		Transport: q.Transport,
@@ -120,7 +127,14 @@ func (r *Responder) emitQueryLog(q Query, m *dns.Message, reply Reply, start tim
 		Duration:  dur,
 		View:      reply.View,
 		ECS:       reply.ECS,
-	})
+	}
+	if r.captureDNSTAPWire {
+		ev.QueryTime = start
+		ev.ResponseTime = end
+		ev.QueryWire = bytes.Clone(q.Message)
+		ev.ResponseWire = bytes.Clone(reply.Message)
+	}
+	r.onQueryLog(ev)
 }
 
 // emitDebug decodes the request and response into a secret-free DebugEvent and invokes OnDebug.

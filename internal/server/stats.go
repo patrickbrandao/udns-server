@@ -15,6 +15,10 @@ type Stats struct {
 	ConnectionsEvicted uint64 // closed to make room for another one, or for its memory
 	AnswersTruncated   uint64 // sent with TC because of the limits of answers to a network
 	AnswersDropped     uint64 // not sent because of those limits
+	AnswersWithoutAA   uint64 // answers sent with AA=0 (delegations/referrals; F17, D-0064)
+	ResponsesTruncated uint64 // answers sent with TC=1 (size truncation or RRL; F17, D-0064)
+	SocketRXErrors     uint64 // socket receive errors (F17, D-0064)
+	SocketTXErrors     uint64 // socket transmit errors (F17, D-0064)
 
 	// Answers has the answers that the system took to send, also the ones of AnswersTruncated. It
 	// has an item for each transport, type and code with at least one, always in the same order. The
@@ -137,6 +141,10 @@ type tally struct {
 	answers   [typeSlots][rcodeSlots]atomic.Uint64
 	times     [len(timeBounds) + 1]atomic.Uint64
 	sum       atomic.Int64
+	withoutAA atomic.Uint64
+	truncated atomic.Uint64
+	rxErrors  atomic.Uint64
+	txErrors  atomic.Uint64
 	_         [64]byte // so that the next one in memory is not in the same line of the cache
 }
 
@@ -156,6 +164,23 @@ func (t *tally) add(typ dns.Type, rcode dns.RCode, took time.Duration) {
 	}
 	t.times[i].Add(1)
 	t.sum.Add(int64(took))
+}
+
+// addFlags records the header flags byte (msg[2]) of a sent answer for AA=0 and TC=1 counters.
+func (t *tally) addFlags(flags byte) {
+	if flags&0x04 == 0 {
+		t.withoutAA.Add(1)
+	}
+	if flags&0x02 != 0 {
+		t.truncated.Add(1)
+	}
+}
+
+func msgFlagsByte(msg []byte) byte {
+	if len(msg) >= 3 {
+		return msg[2]
+	}
+	return 0x04 // assume AA=1, TC=0 when empty
 }
 
 // Stats returns the counters.
@@ -196,6 +221,10 @@ func collectTallies(tallies []*tally, s *Stats) {
 			times.Counts[i] += t.times[i].Load()
 		}
 		times.Sum += time.Duration(t.sum.Load())
+		s.AnswersWithoutAA += t.withoutAA.Load()
+		s.ResponsesTruncated += t.truncated.Load()
+		s.SocketRXErrors += t.rxErrors.Load()
+		s.SocketTXErrors += t.txErrors.Load()
 	}
 	for transport := range answers {
 		for typ := range answers[transport] {
@@ -227,6 +256,10 @@ func MergeStats(parts ...Stats) Stats {
 		out.ConnectionsEvicted += p.ConnectionsEvicted
 		out.AnswersTruncated += p.AnswersTruncated
 		out.AnswersDropped += p.AnswersDropped
+		out.AnswersWithoutAA += p.AnswersWithoutAA
+		out.ResponsesTruncated += p.ResponsesTruncated
+		out.SocketRXErrors += p.SocketRXErrors
+		out.SocketTXErrors += p.SocketTXErrors
 		for tr := range out.Times {
 			for i := range out.Times[tr].Counts {
 				out.Times[tr].Counts[i] += p.Times[tr].Counts[i]

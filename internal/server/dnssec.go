@@ -244,7 +244,9 @@ func (s *Signer) Change(ctx context.Context, c store.DNSSECChange) (store.Result
 		if err != nil {
 			return store.Result{}, err
 		}
-		c.NewKey = store.NewDNSSECKey{Algorithm: key.Public().Algorithm(), PublicKey: key.Public().AppendData(nil), Private: store.Private(key.Secret())}
+		privBytes := key.Secret()
+		defer clear(privBytes)
+		c.NewKey = store.NewDNSSECKey{Algorithm: key.Public().Algorithm(), PublicKey: key.Public().AppendData(nil), Private: store.Private(privBytes)}
 	case store.ConfirmDS:
 		// With another Base, what was read is not what the store has, and it says so.
 		if c.Base == z.DNSSEC.Version && z.DNSSEC.Allows(c.Action) && !s.recoveringLostPrivate(&z, c.LostPrivate) {

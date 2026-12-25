@@ -442,9 +442,11 @@ func ParsePrivateKey(secret []byte) (*PrivateKey, error) {
 	return ParsePrivateKeyWithAlgorithm(AlgECDSAP256SHA256, secret)
 }
 
-// ParsePrivateKeyWithAlgorithm reads the stored secret bytes for alg. It copies the secret.
+// ParsePrivateKeyWithAlgorithm reads the stored secret bytes for alg. It copies the secret
+// and zeroes its temporary working buffer before returning (F17, D-0064).
 func ParsePrivateKeyWithAlgorithm(alg uint8, secret []byte) (*PrivateKey, error) {
 	copied := bytes.Clone(secret)
+	defer clear(copied)
 	switch alg {
 	case AlgECDSAP256SHA256:
 		key, err := ecdsa.ParseRawPrivateKey(elliptic.P256(), copied)
@@ -493,6 +495,7 @@ func newECDSAKey(alg uint8, key *ecdsa.PrivateKey) (*PrivateKey, error) {
 		wantLen, halfLen, bits = point384Len, point384Len/2, 384
 	}
 	if err != nil || len(point) != 1+wantLen {
+		clear(secret)
 		return nil, ErrPrivateKey
 	}
 	k := &PrivateKey{
@@ -526,6 +529,8 @@ func newEd25519Key(seed []byte) (*PrivateKey, error) {
 	priv := ed25519.NewKeyFromSeed(s)
 	pub, ok := priv.Public().(ed25519.PublicKey)
 	if !ok || len(pub) != ed25519.PublicKeySize {
+		clear(s)
+		clear(priv)
 		return nil, ErrPrivateKey
 	}
 	k := &PrivateKey{
@@ -544,6 +549,8 @@ func newEd448Key(seed []byte) (*PrivateKey, error) {
 	priv := ed448.NewKeyFromSeed(s)
 	pub, ok := priv.Public().(ed448.PublicKey)
 	if !ok || len(pub) != ed448.PublicKeySize {
+		clear(s)
+		clear(priv)
 		return nil, ErrPrivateKey
 	}
 	k := &PrivateKey{

@@ -233,28 +233,32 @@ func (s *server) startDNS(ctx context.Context) error {
 		return err
 	}
 	responder := dnsserver.NewResponderWithOptions(dnsserver.ResponderOptions{
-		Source:           answeredZones{s.db, &s.health},
-		Logger:           s.logger,
-		Keys:             tsigKeys,
-		Update:           dnsserver.NewUpdateHandler(s.db, s.auth, s.logger),
-		Transfers:        tm,
-		GeoIP:            s.geoip,
-		Now:              s.sys.now,
-		QueryLogEnabled:  qlEnabled,
-		DebugEnabled:     dbgEnabled,
-		ZoneQueryLog:     s.db.ZoneQueryLogActive,
-		OnQueryLog:       s.onQueryLog,
-		OnDebug:          s.onDebugDNS,
-		RateLimit:        s.cfg.DNS.RateLimit,
-		RateLimitNetwork: s.cfg.DNS.RateLimitNetwork,
-		RateLimitExempt:  s.cfg.DNS.RateLimitExempt,
-		Firewall:         fw,
-		ConfineToZone:    s.cfg.DNS.ConfineToZone,
-		ReportChannel:    s.cfg.DNS.ReportChannel,
+		Source:            answeredZones{s.db, &s.health},
+		Logger:            s.logger,
+		Keys:              tsigKeys,
+		Update:            dnsserver.NewUpdateHandler(s.db, s.auth, s.logger),
+		Transfers:         tm,
+		GeoIP:             s.geoip,
+		Now:               s.sys.now,
+		QueryLogEnabled:   qlEnabled,
+		DebugEnabled:      dbgEnabled,
+		ZoneQueryLog:      s.db.ZoneQueryLogActive,
+		OnQueryLog:        s.onQueryLog,
+		CaptureDNSTAPWire: s.logger != nil && s.logger.DNSTAPEnabled(),
+		OnDebug:           s.onDebugDNS,
+		RateLimit:         s.cfg.DNS.RateLimit,
+		RateLimitNetwork:  s.cfg.DNS.RateLimitNetwork,
+		RateLimitExempt:   s.cfg.DNS.RateLimitExempt,
+		Firewall:          fw,
+		ConfineToZone:     s.cfg.DNS.ConfineToZone,
+		ReportChannel:     s.cfg.DNS.ReportChannel,
 	})
 	s.responder = responder
 	if s.cfg.DNS.Listen == "" && s.cfg.DoT.Listen == "" && s.cfg.DoQ.Listen == "" {
-		s.registry.Register(metrics.DNSCollector(responder.DoHStats))
+		s.registry.Register(metrics.DNSCollectorWithOptions(responder.DoHStats, metrics.DNSCollectorOptions{
+			InhibitZero:     s.cfg.Metrics.InhibitZero,
+			ZoneMemoryBytes: s.zoneMemoryBytes,
+		}))
 		return nil
 	}
 	dnsOpts := dnsserver.Options{
@@ -294,8 +298,11 @@ func (s *server) startDNS(ctx context.Context) error {
 	for _, a := range l.DoQAddrs() {
 		s.doqAddrs = append(s.doqAddrs, a.String())
 	}
-	s.registry.Register(metrics.DNSCollector(func() dnsserver.Stats {
+	s.registry.Register(metrics.DNSCollectorWithOptions(func() dnsserver.Stats {
 		return dnsserver.MergeStats(l.Stats(), responder.DoHStats())
+	}, metrics.DNSCollectorOptions{
+		InhibitZero:     s.cfg.Metrics.InhibitZero,
+		ZoneMemoryBytes: s.zoneMemoryBytes,
 	}))
 	s.listeners = append(s.listeners, listener{"DNS service", l.Shutdown})
 	return nil

@@ -477,12 +477,38 @@ func sealBackup(chunks []store.SnapshotChunk, formatVer uint16, schemaVer uint32
 	return out, hdr, nil
 }
 
+// ClearDecodedBackup zeroes all decrypted secret byte slices (DNSSEC private keys and TSIG
+// secrets) held inside decoded snapshot chunks (F17, specs/003, specs/006, specs/007, D-0064).
+func ClearDecodedBackup(d *DecodedBackup) {
+	if d == nil {
+		return
+	}
+	for i := range d.Chunks {
+		c := &d.Chunks[i]
+		for j := range c.Items {
+			clear(c.Items[j].Private)
+			c.Items[j].Private = nil
+		}
+		for j := range c.Reserve {
+			clear(c.Reserve[j].Private)
+			c.Reserve[j].Private = nil
+		}
+		for j := range c.Batches {
+			for k := range c.Batches[j].Changes {
+				clear(c.Batches[j].Changes[k].Private)
+				c.Batches[j].Changes[k].Private = nil
+			}
+		}
+	}
+}
+
 // VerifyBytes validates an in-memory backup blob without writing anything to disk.
 func VerifyBytes(data, key []byte) (*VerifyResult, error) {
 	decoded, err := decodeBackupBytes(data, key, currentSchemaVersion())
 	if err != nil {
 		return nil, err
 	}
+	defer ClearDecodedBackup(decoded)
 	info := decoded.Info
 	return &info, nil
 }
@@ -568,6 +594,7 @@ func Verify(path string, key []byte) (*VerifyResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer ClearDecodedBackup(decoded)
 	info := decoded.Info
 	return &info, nil
 }

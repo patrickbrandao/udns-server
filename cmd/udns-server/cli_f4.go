@@ -536,13 +536,15 @@ func runBackupCreate(sys *system, args []string) int {
 		printf(sys.stderr, "%s backup create: %v\n", programName, err)
 		return exitFailure
 	}
-	if _, ok := cfg.Backup.KeyBytes(); !ok {
+	if key, ok := cfg.Backup.KeyBytes(); !ok {
 		res := backupCreateResult{Error: backup.ErrKeyMissing.Error()}
 		if *asJSON {
 			return writeJSON(sys, "backup create", res, exitFailure)
 		}
 		printf(sys.stderr, "%s backup create: %s\n", programName, res.Error)
 		return exitFailure
+	} else {
+		clear(key)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), backupLocalTime)
 	defer cancel()
@@ -569,11 +571,14 @@ func runBackupCreate(sys *system, args []string) int {
 					HTTPClient: sys.backupHTTPClient,
 				}); err != nil {
 					res = backupCreateResult{Error: err.Error()}
-				} else if created, err := sched.Create(ctx); err != nil {
-					res = backupCreateResult{Error: err.Error()}
 				} else {
-					recordBackupCreateAudit(ctx, db, created)
-					res = backupCreateResult{Result: created}
+					if created, err := sched.Create(ctx); err != nil {
+						res = backupCreateResult{Error: err.Error()}
+					} else {
+						recordBackupCreateAudit(ctx, db, created)
+						res = backupCreateResult{Result: created}
+					}
+					sched.Close()
 				}
 				_ = db.Close()
 			}
@@ -709,6 +714,7 @@ func runBackupVerify(sys *system, args []string) int {
 		printf(sys.stderr, "%s backup verify: %s\n", programName, res.Error)
 		return exitFailure
 	}
+	defer clear(key)
 	info, err := backup.Verify(fs.value, key)
 	if err != nil {
 		res := backupVerifyResult{File: fs.value, Error: err.Error()}
@@ -776,6 +782,7 @@ func runBackupRestore(sys *system, args []string) int {
 		printf(sys.stderr, "%s backup restore: %s\n", programName, out.Error)
 		return exitFailure
 	}
+	defer clear(key)
 
 	absFile, err := filepath.Abs(fs.value)
 	if err != nil {

@@ -107,6 +107,8 @@ type Options struct {
 	Syslog SyslogOptions
 	// Remote configures the remote syslog destination.
 	Remote RemoteOptions
+	// DNSTAP configures the pure-Go DNSTAP destination (F17, D-0064; valid only for Query).
+	DNSTAP DNSTAPOptions
 	// Stdout is the writer of the standard output destination. Nil uses os.Stdout.
 	Stdout io.Writer
 
@@ -402,6 +404,7 @@ type Logger struct {
 	level        atomic.Int32
 	routes       [numTypes][]*output
 	outputs      []*output
+	dnstap       *dnstapWriter
 
 	general, security queue
 	events, records   sync.Pool
@@ -485,6 +488,23 @@ func New(opts Options) (*Logger, error) {
 	}
 	for t, list := range lists {
 		for _, d := range list {
+			if d == DestDNSTAP {
+				if Type(t) != TypeQuery {
+					l.closeOutputs()
+					return nil, fmt.Errorf("log: destination %q is only valid for query logs", DestDNSTAP)
+				}
+				if l.dnstap == nil {
+					dw, err := newDNSTAPWriter(opts.DNSTAP, opts.Server, outputCap,
+						orDefault64(opts.outputMemory, OutputQueueMemory), opts.Now,
+						orDefaultDuration(opts.syslogTimeout, dnstapTimeout))
+					if err != nil {
+						l.closeOutputs()
+						return nil, err
+					}
+					l.dnstap = dw
+				}
+				continue
+			}
 			o, ok := byDest[d]
 			if !ok {
 				s, interval, err := newSink(d, &opts)
@@ -508,6 +528,9 @@ func New(opts Options) (*Logger, error) {
 
 	for _, o := range l.outputs {
 		go o.run()
+	}
+	if l.dnstap != nil {
+		go l.dnstap.run()
 	}
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -628,6 +651,24 @@ func (l *Logger) Enabled(t Type, level Level) bool {
 		return false
 	}
 	return t != TypeService || level >= Level(l.level.Load())
+}
+
+// DNSTAPEnabled reports whether the pure-Go DNSTAP destination is configured for query logs.
+func (l *Logger) DNSTAPEnabled() bool {
+	return l != nil && l.dnstap != nil
+}
+
+// LogDNSTAP queues one authoritative DNS query/response pair to the DNSTAP destination.
+// It never blocks: when the queue is full or after Shutdown, the event is dropped and counted.
+func (l *Logger) LogDNSTAP(ev DNSTAPEvent) {
+	if l == nil || l.dnstap == nil {
+		return
+	}
+	if l.closed.Load() {
+		l.dnstap.dropped.Add(1)
+		return
+	}
+	l.dnstap.enqueue(ev)
 }
 
 // Log queues a record. It never blocks: with the queue full, in records or in memory,
@@ -860,8 +901,14 @@ func (l *Logger) finish() {
 	for _, o := range l.outputs {
 		close(o.stop)
 	}
+	if l.dnstap != nil {
+		close(l.dnstap.stop)
+	}
 	for _, o := range l.outputs {
 		<-o.done
+	}
+	if l.dnstap != nil {
+		<-l.dnstap.done
 	}
 	close(l.finished)
 }
@@ -881,6 +928,9 @@ func (l *Logger) settle(err error) {
 	for _, o := range l.outputs {
 		o.abort()
 	}
+	if l.dnstap != nil {
+		l.dnstap.abort()
+	}
 	// The dispatchers never block: after aborted, they only count what is left in the
 	// entry queues. Once they are done, no record reaches an output any more.
 	<-l.dispatched
@@ -890,8 +940,16 @@ func (l *Logger) settle(err error) {
 			time.Sleep(time.Millisecond)
 		}
 	}
+	if l.dnstap != nil {
+		for !l.dnstap.idle() && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+	}
 	for _, o := range l.outputs {
 		o.settle()
+	}
+	if l.dnstap != nil {
+		l.dnstap.settle()
 	}
 }
 
@@ -910,6 +968,9 @@ func (l *Logger) Stats() Stats {
 				s.Destinations = append(s.Destinations, o.stats())
 			}
 		}
+	}
+	if l.dnstap != nil {
+		s.Destinations = append(s.Destinations, l.dnstap.stats())
 	}
 	return s
 }

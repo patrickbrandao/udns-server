@@ -205,11 +205,24 @@ log:
     # udp://, tcp:// or tls:// and host:port.
     address: ""
     # address: tls://logs.example.net:6514
+  dnstap:
+    # Pure-Go DNSTAP destination for log.query (F17, D-0064):
+    # unix:///path/to/dnstap.sock, tcp://host:port or tls://host:port.
+    # Subject to D-0038 on-demand query logging governance.
+    address: ""
+    # Optional TLS CA and client certificate/key (mTLS) when address uses tls://.
+    tls_ca_file: ""
+    tls_cert_file: ""
+    tls_key_file: ""
+    # Optional DNSTAP identity string (defaults to server.name when empty).
+    identity: ""
 
 metrics:
   # Address of /metrics, /healthz and /readyz. They have no authentication:
   # keep them on the loopback address. "" turns them off.
   listen: 127.0.0.1:2055
+  # Omit zero-valued series for sparsely used DNS query types and response codes (F17).
+  inhibit_zero: false
 
 retention:
   # Zone history.

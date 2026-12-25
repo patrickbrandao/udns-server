@@ -276,13 +276,19 @@ Defaults marked "image" apply in the Docker image.
 | `auth.session_max` | `UDNS_AUTH_SESSION_MAX` | `24h` | maximum web session time |
 | `log.level` | `UDNS_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
 | `log.service` | `UDNS_LOG_SERVICE` | `stdout` | destinations of service logs |
-| `log.query` | `UDNS_LOG_QUERY` | `file` | destinations of query logs |
+| `log.query` | `UDNS_LOG_QUERY` | `file` | destinations of query logs (`file`, `syslog`, `syslog-remote`, `stdout`, `dnstap`) |
 | `log.debug` | `UDNS_LOG_DEBUG` | `file` | destinations of debug logs |
 | `log.file.dir` | `UDNS_LOG_FILE_DIR` | `logs` in `data_dir` | folder of the log files; relative to `data_dir` |
 | `log.file.max_size` | `UDNS_LOG_FILE_MAX_SIZE` | `1GB` | total size limit for the log folder; each individual log file rotates at 10% of this limit (`102.4 MiB` for the default `1GB`) |
 | `log.file.max_age` | `UDNS_LOG_FILE_MAX_AGE` | `7d` | how long rotated log files are kept |
 | `log.syslog.address` | `UDNS_LOG_SYSLOG_ADDRESS` | empty | remote syslog, such as `tls://logs.example.net:6514` |
+| `log.dnstap.address` | `UDNS_LOG_DNSTAP_ADDRESS` | empty | DNSTAP collector endpoint: `unix:///path`, `tcp://host:port` or `tls://host:port` (required when `dnstap` is in `log.query`) |
+| `log.dnstap.tls_ca_file` | `UDNS_LOG_DNSTAP_TLS_CA_FILE` | empty | optional PEM CA bundle for `tls://` DNSTAP collectors |
+| `log.dnstap.tls_cert_file` | `UDNS_LOG_DNSTAP_TLS_CERT_FILE` | empty | optional client PEM certificate for mTLS DNSTAP collectors (paired with `tls_key_file`) |
+| `log.dnstap.tls_key_file` | `UDNS_LOG_DNSTAP_TLS_KEY_FILE` | empty | optional client PEM private key for mTLS DNSTAP collectors (paired with `tls_cert_file`) |
+| `log.dnstap.identity` | `UDNS_LOG_DNSTAP_IDENTITY` | `server.name` | DNSTAP `identity` field override |
 | `metrics.listen` | `UDNS_METRICS_LISTEN` | `127.0.0.1:2055` | address of `/metrics`, `/healthz` and `/readyz` |
+| `metrics.inhibit_zero` | `UDNS_METRICS_INHIBIT_ZERO` | `false` | omit zero-valued DNS metric series (unused transports and zero counters) to reduce Prometheus cardinality |
 | `retention.history` | `UDNS_RETENTION_HISTORY` | `90d` | zone history |
 | `retention.acme_history` | `UDNS_RETENTION_ACME_HISTORY` | `7d` | `_acme-challenge` changes in the history |
 | `retention.access` | `UDNS_RETENTION_ACCESS` | `365d` | web, API and MCP access records; operators subject to Marco Civil da Internet art. 15 must not lower this below 6 months (`180d`); adjust per LGPD data-minimization rules ([Logs and retention](logs.md#legal-obligations-and-adjusting-retention-periods)) |
@@ -301,6 +307,7 @@ Defaults marked "image" apply in the Docker image.
 | `backup.s3.secret_key` | `UDNS_BACKUP_S3_SECRET_KEY` | empty | secret |
 | `backup.s3.max_age` | `UDNS_BACKUP_S3_MAX_AGE` | `30d` | copies in S3 older than this are removed |
 
-Log destinations are `file`, `syslog` (the local socket), `syslog-remote` and `stdout`. An empty list discards that
-type of log, except `security` events, which still go to `stdout` when `log.service` is empty. See [Operational logs](logs.md) and [Logging](logging.md) for queues, query logging, debug mode and
+Log destinations are `file`, `syslog` (the local socket), `syslog-remote`, and `stdout` (`log.query` additionally
+accepts `dnstap`). An empty list discards that
+type of log, except `security` events, which still go to `stdout` when `log.service` is empty. See [Operational logs](logs.md) and [Logging](logging.md) for queues, query logging, DNSTAP, debug mode and
 retention.

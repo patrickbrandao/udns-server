@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -99,7 +101,8 @@ func runServe(sys *system, args []string) int {
 		sys.startErrorf(sigs.ctx.Done(), "%s serve: %v\n", programName, err)
 		return exitFailure
 	}
-	s := &server{sys: sys, opts: opts, cfg: cfg, start: start, sigs: sigs}
+	notifySock, _ := sys.lookupEnv("NOTIFY_SOCKET")
+	s := &server{sys: sys, opts: opts, cfg: cfg, start: start, sigs: sigs, notifySocket: notifySock}
 	return s.run(sigs.ctx)
 }
 
@@ -112,7 +115,8 @@ type server struct {
 	logger *ulog.Logger
 	health metrics.Health
 	// sigs is the subscription to signals of runServe.
-	sigs *signals
+	sigs         *signals
+	notifySocket string // NOTIFY_SOCKET read once at start (F17, sd_notify)
 
 	// What startParts started.
 	registry             metrics.Registry
@@ -202,7 +206,42 @@ func logOptions(cfg *config.Config, stdout io.Writer) ulog.Options {
 	if cfg.Log.Syslog.Address != "" {
 		opts.Remote.Address = cfg.Log.Syslog.Network + "://" + cfg.Log.Syslog.Address
 	}
+	if cfg.Log.DNSTAP.Address != "" {
+		opts.DNSTAP = ulog.DNSTAPOptions{
+			Address:  cfg.Log.DNSTAP.Network + "://" + cfg.Log.DNSTAP.Address,
+			Identity: cfg.Log.DNSTAP.Identity,
+			Version:  programName + " " + currentVersion().Version,
+		}
+	}
 	return opts
+}
+
+// buildDNSTAPTLSConfig loads optional custom CA and mTLS client certificate files for a
+// tls:// DNSTAP collector (F17, specs/014, D-0064).
+func buildDNSTAPTLSConfig(d config.DNSTAP) (*tls.Config, error) {
+	if d.Network != "tls" || (d.TLSCAFile == "" && d.TLSCertFile == "" && d.TLSKeyFile == "") {
+		return nil, nil
+	}
+	tc := &tls.Config{MinVersion: tls.VersionTLS12}
+	if d.TLSCAFile != "" {
+		pemBytes, err := os.ReadFile(d.TLSCAFile)
+		if err != nil {
+			return nil, fmt.Errorf("log.dnstap.tls_ca_file: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return nil, fmt.Errorf("log.dnstap.tls_ca_file: no valid PEM certificates found")
+		}
+		tc.RootCAs = pool
+	}
+	if d.TLSCertFile != "" {
+		cert, err := tls.LoadX509KeyPair(d.TLSCertFile, d.TLSKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("log.dnstap.tls_cert_file: %w", err)
+		}
+		tc.Certificates = []tls.Certificate{cert}
+	}
+	return tc, nil
 }
 
 // run starts the server, waits for a signal and shuts it down. ctx ends with SIGTERM
@@ -212,7 +251,16 @@ func (s *server) run(ctx context.Context) int {
 	sys := s.sys
 	// The shutdown has limits of its own, and must not end as soon as it starts.
 	base := context.WithoutCancel(ctx)
-	logger, err := sys.newLogger(logOptions(s.cfg, sys.stdout))
+	lopts := logOptions(s.cfg, sys.stdout)
+	if lopts.DNSTAP.Address != "" {
+		tlsCfg, err := buildDNSTAPTLSConfig(s.cfg.Log.DNSTAP)
+		if err != nil {
+			sys.startErrorf(ctx.Done(), "%s serve: cannot start the logs: %v\n", programName, err)
+			return exitFailure
+		}
+		lopts.DNSTAP.TLSConfig = tlsCfg
+	}
+	logger, err := sys.newLogger(lopts)
 	if err != nil {
 		sys.startErrorf(ctx.Done(), "%s serve: cannot start the logs: %v\n", programName, err)
 		return exitFailure
@@ -260,11 +308,15 @@ func (s *server) run(ctx context.Context) int {
 			ulog.String("https", s.address("https")), ulog.String("sync", s.syncAddr),
 			ulog.String("metrics", s.metricsAddr), ulog.Int64("memory_limit_bytes", memory),
 			ulog.Int("pid", os.Getpid()))
+		if err := sdNotifySocket(s.notifySocket, "READY=1"); err != nil {
+			s.logger.Warn("systemd readiness notification failed", ulog.String("error", err.Error()))
+		}
 		if sys.started != nil {
 			sys.started(s.metricsAddr)
 		}
 		sig = s.wait(base)
 	}
+	_ = sdNotifySocket(s.notifySocket, "STOPPING=1")
 	s.logger.Info("stopping", ulog.String("signal", signalName(sig)))
 
 	stopping := sys.now()

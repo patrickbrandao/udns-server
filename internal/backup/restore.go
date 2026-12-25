@@ -58,6 +58,7 @@ func RestoreNewGroup(ctx context.Context, backupPath string, key []byte, targetD
 	if err != nil {
 		return nil, err
 	}
+	defer ClearDecodedBackup(decoded)
 
 	targetAbs, err := filepath.Abs(targetDataDir)
 	if err != nil {
@@ -346,6 +347,7 @@ func RestoreZone(ctx context.Context, backupPath string, key []byte, liveStore *
 	if err != nil {
 		return nil, err
 	}
+	defer ClearDecodedBackup(decoded)
 
 	// 2. Extract the default zone, named views, and active RRsets from the snapshot chunks.
 	zk := store.ZoneKey(zname)

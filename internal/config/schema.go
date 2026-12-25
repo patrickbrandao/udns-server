@@ -239,6 +239,10 @@ func (x *addressIndex) add(addr string, i int) (first int, repeated bool) {
 }
 
 func destinationsField(key, env, def string, p func(*Config) *[]LogDestination) field {
+	return destinationsFieldWith(key, env, def, false, p)
+}
+
+func destinationsFieldWith(key, env, def string, allowDNSTAP bool, p func(*Config) *[]LogDestination) field {
 	return field{
 		key: key, env: env, list: true, def: constant(def),
 		setList: func(c *Config, items []string) error {
@@ -247,7 +251,16 @@ func destinationsField(key, env, def string, p func(*Config) *[]LogDestination) 
 				d := LogDestination(s)
 				switch d {
 				case DestFile, DestSyslog, DestSyslogRemote, DestStdout:
+				case DestDNSTAP:
+					if !allowDNSTAP {
+						return &itemError{index: len(out),
+							err: errors.New("dnstap destination is only supported for log.query")}
+					}
 				default:
+					if allowDNSTAP {
+						return &itemError{index: len(out),
+							err: errors.New("unknown log destination; use file, syslog, syslog-remote, stdout or dnstap")}
+					}
 					return &itemError{index: len(out),
 						err: errors.New("unknown log destination; use file, syslog, syslog-remote or stdout")}
 				}
@@ -321,7 +334,8 @@ func checkUsername(s string) (string, error) {
 }
 
 func checkBackupKey(s string) error {
-	_, err := decodeKey(s)
+	b, err := decodeKey(s)
+	clear(b)
 	return err
 }
 
@@ -504,7 +518,7 @@ var fields = []field{
 		show: func(c *Config) string { return string(c.Log.Level) },
 	},
 	destinationsField("log.service", "UDNS_LOG_SERVICE", "stdout", func(c *Config) *[]LogDestination { return &c.Log.Service }),
-	destinationsField("log.query", "UDNS_LOG_QUERY", "file", func(c *Config) *[]LogDestination { return &c.Log.Query }),
+	destinationsFieldWith("log.query", "UDNS_LOG_QUERY", "file", true, func(c *Config) *[]LogDestination { return &c.Log.Query }),
 	destinationsField("log.debug", "UDNS_LOG_DEBUG", "file", func(c *Config) *[]LogDestination { return &c.Log.Debug }),
 	stringField("log.file.dir", "UDNS_LOG_FILE_DIR", constant("logs"),
 		func(c *Config) *string { return &c.Log.File.Dir }, cleanPath),
@@ -538,9 +552,46 @@ var fields = []field{
 			return c.Log.Syslog.Network + "://" + c.Log.Syslog.Address
 		},
 	},
+	{
+		key: "log.dnstap.address", env: "UDNS_LOG_DNSTAP_ADDRESS", def: constant(""),
+		set: func(c *Config, v string) error {
+			c.Log.DNSTAP.Network = ""
+			c.Log.DNSTAP.Address = ""
+			if v == "" {
+				return nil
+			}
+			network, addr, err := parseDNSTAPAddress(v)
+			if err == nil {
+				c.Log.DNSTAP.Network = network
+				c.Log.DNSTAP.Address = addr
+			}
+			return err
+		},
+		show: func(c *Config) string {
+			if c.Log.DNSTAP.Network == "" {
+				return ""
+			}
+			return c.Log.DNSTAP.Network + "://" + c.Log.DNSTAP.Address
+		},
+	},
+	stringField("log.dnstap.tls_ca_file", "UDNS_LOG_DNSTAP_TLS_CA_FILE", constant(""),
+		func(c *Config) *string { return &c.Log.DNSTAP.TLSCAFile }, cleanPath),
+	stringField("log.dnstap.tls_cert_file", "UDNS_LOG_DNSTAP_TLS_CERT_FILE", constant(""),
+		func(c *Config) *string { return &c.Log.DNSTAP.TLSCertFile }, cleanPath),
+	stringField("log.dnstap.tls_key_file", "UDNS_LOG_DNSTAP_TLS_KEY_FILE", constant(""),
+		func(c *Config) *string { return &c.Log.DNSTAP.TLSKeyFile }, cleanPath),
+	stringField("log.dnstap.identity", "UDNS_LOG_DNSTAP_IDENTITY", constant(""),
+		func(c *Config) *string { return &c.Log.DNSTAP.Identity }, func(s string) (string, error) {
+			if len(s) > 255 {
+				return "", errors.New("dnstap identity must be at most 255 bytes")
+			}
+			return s, nil
+		}),
 
 	listenField("metrics.listen", "UDNS_METRICS_LISTEN", constant("127.0.0.1:2055"),
 		func(c *Config) *string { return &c.Metrics.Listen }),
+	boolField("metrics.inhibit_zero", "UDNS_METRICS_INHIBIT_ZERO",
+		func(c *Config) *bool { return &c.Metrics.InhibitZero }),
 
 	durationField("retention.history", "UDNS_RETENTION_HISTORY", "90d", func(c *Config) *time.Duration { return &c.Retention.History }),
 	durationField("retention.acme_history", "UDNS_RETENTION_ACME_HISTORY", "7d", func(c *Config) *time.Duration { return &c.Retention.ACMEHistory }),

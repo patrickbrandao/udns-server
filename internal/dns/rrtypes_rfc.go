@@ -150,7 +150,8 @@ func checkLOC(data []byte) error {
 		return errLOC
 	}
 	for _, b := range data[1:4] {
-		if (b>>4) > 9 || (b&0x0f) > 9 {
+		mant, exp := b>>4, b&0x0f
+		if mant > 9 || exp > 9 || (mant == 0 && exp != 0) {
 			return errLOC
 		}
 	}

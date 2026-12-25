@@ -508,6 +508,29 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false \
   -o bin/udns-server ./cmd/udns-server
 ```
 
+### `zone check`
+
+```sh
+udns-server zone check [--zone <name>] [--format auto|bind|route53|cloudflare|gcp|azure|technitium] [--json] <file>
+```
+
+Validates a BIND RFC 1035 or cloud JSON zone file offline without a running server. Infers the zone origin from
+`$ORIGIN`, the first `SOA` owner name, or the file basename when `--zone` is omitted. Exits `0` when valid (warnings do
+not fail validation), `1` on parse or zone validation errors, and `2` on usage errors.
+
+### `zone mem`
+
+```sh
+udns-server zone mem [--config <file>] [--zone <name>] [--format <fmt>] [--denial nsec|nsec3] [--keys <n>] [--json] <zone|file>
+```
+
+Estimates in-memory footprint for a zone, aligned with `specs/006` (`dnssec.SizeOf`):
+
+- When `<zone|file>` is an existing file on disk, parses it offline and reports unsigned memory, DNSSEC estimate for the
+  chosen `--denial`/`--keys`, total bytes, and side-by-side NSEC vs NSEC3 estimates.
+- Otherwise, opens the local database from `--config` and reports the hosted zone's unsigned memory, attached DNSSEC
+  footprint (or projected estimate if unsigned), and any active named views.
+
 ### `zone resync` and `zone notify`
 
 ```sh
@@ -518,6 +541,22 @@ udns-server zone notify [--config <file>] [--json] <zone>
 Talks to the running server over its local Unix socket (`udns.sock`) to trigger an immediate Secondary/Secondary Catalog
 refresh (`zone resync`) or send a manual RFC 1996 DNS NOTIFY for a Primary/Catalog zone (`zone notify`). See
 [Zone transfers, Secondary zones and Catalog Zones](transfers.md).
+
+### `completion`
+
+```sh
+udns-server completion <bash|zsh>
+```
+
+Prints a shell completion script for Bash or Zsh covering all commands, subcommands, and options:
+
+```sh
+# Bash
+udns-server completion bash | sudo tee /etc/bash_completion.d/udns-server >/dev/null
+
+# Zsh
+udns-server completion zsh > "${fpath[1]}/_udns-server"
+```
 
 ### Docker image defaults
 

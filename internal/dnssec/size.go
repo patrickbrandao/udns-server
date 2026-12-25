@@ -94,3 +94,29 @@ func (s Size) Beyond(old Size) int {
 	}
 	return s.Signatures() - same*min(s.keys, old.keys)
 }
+
+// ZoneMemoryBytes returns the estimated total in-memory footprint of z in bytes, including
+// its attached DNSSEC signatures and denial chain if the zone is currently signed (F17, D-0064).
+func ZoneMemoryBytes(z *dns.Zone) int64 {
+	if z == nil {
+		return 0
+	}
+	total := z.EstimatedBytes()
+	if sz, ok := z.Attached().(*Zone); ok && sz != nil {
+		total += sz.Size().Memory()
+	}
+	return total
+}
+
+// EstimateZoneMemory returns the unsigned, DNSSEC, and total estimated memory in bytes for z
+// when signed with denial d and keys active keys (F17, specs/006, specs/016, D-0064).
+func EstimateZoneMemory(z *dns.Zone, d Denial, keys int) (unsigned, dnssecBytes, total int64) {
+	if z == nil {
+		return 0, 0, 0
+	}
+	unsigned = z.EstimatedBytes()
+	if keys > 0 {
+		dnssecBytes = SizeOf(z, d, keys).Memory()
+	}
+	return unsigned, dnssecBytes, unsigned + dnssecBytes
+}

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"net"
 	"net/netip"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -222,7 +223,7 @@ func TestQueryLogEvents(t *testing.T) {
 		Zone: "example", Name: "www.example", Type: dns.TypeA,
 		RCode: dns.RCodeNoError, Size: len(repOK.Message), Duration: 250 * time.Microsecond, View: "",
 	}
-	if got[0] != want0 {
+	if !reflect.DeepEqual(got[0], want0) {
 		t.Errorf("event[0] = %+v, want %+v", got[0], want0)
 	}
 	want1 := QueryLogEvent{
@@ -230,7 +231,7 @@ func TestQueryLogEvents(t *testing.T) {
 		Zone: "example", Name: "missing.example", Type: dns.TypeAAAA,
 		RCode: dns.RCodeNXDomain, Size: len(repNX.Message), Duration: 250 * time.Microsecond, View: "",
 	}
-	if got[1] != want1 {
+	if !reflect.DeepEqual(got[1], want1) {
 		t.Errorf("event[1] = %+v, want %+v", got[1], want1)
 	}
 

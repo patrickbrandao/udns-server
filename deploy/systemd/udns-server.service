@@ -4,8 +4,9 @@ Documentation=https://github.com/patrickbrandao/udns-server
 After=network-online.target
 Wants=network-online.target
 
+# Pure-Go sd_notify sends READY=1 via NOTIFY_SOCKET once DNS listeners and initial state are ready (F17, D-0064).
 [Service]
-Type=simple
+Type=notify
 User=udns
 Group=udns
 WorkingDirectory=/var/lib/udns/server

@@ -254,6 +254,7 @@ const (
 	DestSyslog       LogDestination = "syslog"
 	DestSyslogRemote LogDestination = "syslog-remote"
 	DestStdout       LogDestination = "stdout"
+	DestDNSTAP       LogDestination = "dnstap"
 )
 
 // Log configures the logs (specs/014).
@@ -266,6 +267,20 @@ type Log struct {
 	Debug   []LogDestination
 	File    LogFile
 	Syslog  Syslog
+	DNSTAP  DNSTAP
+}
+
+// DNSTAP configures the pure-Go DNSTAP query log destination (F17, D-0064, specs/014, specs/016).
+type DNSTAP struct {
+	// Network is "unix", "tcp" or "tls"; "" when no address is set.
+	Network string
+	// Address is the Unix socket path (for "unix") or host:port (for "tcp"/"tls").
+	Address     string
+	TLSCAFile   string
+	TLSCertFile string
+	TLSKeyFile  string
+	// Identity overrides the DNSTAP identity string (defaults to server.name when empty).
+	Identity string
 }
 
 // LogFile configures the log files.
@@ -291,6 +306,9 @@ type Syslog struct {
 type Metrics struct {
 	// Listen is the TCP address of /metrics, /healthz and /readyz; "" turns it off.
 	Listen string
+	// InhibitZero omits zero-valued series for sparsely used DNS query types and response codes
+	// to reduce Prometheus cardinality (F17, D-0064, specs/014).
+	InhibitZero bool
 }
 
 // Retention holds the retention periods of specs/004.

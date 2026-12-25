@@ -200,6 +200,7 @@ func (a *API) createTSIGKey(r *request) (reply, error) {
 
 	id := newTSIGKeyID()
 	secret := newTSIGSecret(algorithm)
+	defer clear(secret)
 	key := store.Key{
 		Kind:    store.KindTSIGKey,
 		Zone:    r.zone,

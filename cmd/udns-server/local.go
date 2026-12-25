@@ -595,6 +595,7 @@ func (s *server) handleRestoreZoneLocal(ctx context.Context, req backupRestoreZo
 	if !ok {
 		return backupRestoreZoneResult{Error: backup.ErrKeyMissing.Error()}
 	}
+	defer clear(key)
 	st := unwrapStore(s.db)
 	if st == nil {
 		return backupRestoreZoneResult{Error: "store is unavailable"}

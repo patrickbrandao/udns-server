@@ -7,6 +7,7 @@ import (
 
 	"github.com/patrickbrandao/udns-server/internal/api"
 	"github.com/patrickbrandao/udns-server/internal/backup"
+	"github.com/patrickbrandao/udns-server/internal/dnssec"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/metrics"
 	dnsserver "github.com/patrickbrandao/udns-server/internal/server"
@@ -104,6 +105,31 @@ func (s *server) editStats() metrics.EditStats {
 		}
 	}
 	return s.edits.Snapshot(inactive)
+}
+
+// zoneMemoryBytes returns the consolidated estimated memory in bytes of all served zones
+// (default zones plus active named views, including DNSSEC signatures) for udns_zone_memory_bytes.
+func (s *server) zoneMemoryBytes() uint64 {
+	if s.db == nil {
+		return 0
+	}
+	snap := s.db.ServedSnapshot()
+	if snap.Zones == nil {
+		return 0
+	}
+	var total int64
+	for z := range snap.Zones.All() {
+		total += dnssec.ZoneMemoryBytes(z)
+		for _, v := range snap.Views(z.Name()) {
+			if v.Zone != nil {
+				total += dnssec.ZoneMemoryBytes(v.Zone)
+			}
+		}
+	}
+	if total < 0 {
+		return 0
+	}
+	return uint64(total)
 }
 
 // startRetention launches the daily local retention scheduler (specs/004).
@@ -441,6 +467,18 @@ func (s *server) onQueryLog(ev dnsserver.QueryLogEvent) {
 		View:       ev.View,
 		ECS:        ecsStr,
 	})
+	if s.logger.DNSTAPEnabled() && (len(ev.QueryWire) > 0 || len(ev.ResponseWire) > 0) {
+		s.logger.LogDNSTAP(ulog.DNSTAPEvent{
+			Client:       ev.Source,
+			Port:         ev.Port,
+			Transport:    ev.Transport.String(),
+			Zone:         ev.Zone,
+			QueryTime:    ev.QueryTime,
+			ResponseTime: ev.ResponseTime,
+			QueryWire:    ev.QueryWire,
+			ResponseWire: ev.ResponseWire,
+		})
+	}
 }
 
 // onDebugDNS forwards decoded, secret-free DNS request/response summaries to the debug log queue (specs/014).

@@ -157,6 +157,7 @@ func NewScheduler(opts Options) (*Scheduler, error) {
 		var err error
 		s3Client, err = NewS3Client(opts.Config.S3, opts.ServerName, opts.HTTPClient, now)
 		if err != nil {
+			clear(key)
 			return nil, err
 		}
 	}
@@ -398,9 +399,19 @@ func (s *Scheduler) retryDelay(attempts int) time.Duration {
 	return min(d, s.retryMax)
 }
 
+// Close zeroes the in-memory backup encryption key copy once the scheduler is no longer used (F17, D-0064).
+func (s *Scheduler) Close() {
+	s.runMu.Lock()
+	clear(s.key)
+	s.key = nil
+	s.hasKey = false
+	s.runMu.Unlock()
+}
+
 // Run starts the daily backup schedule loop and blocks until ctx is canceled.
 // Without backup.key, it logs a warning and waits for ctx cancellation without running backups.
 func (s *Scheduler) Run(ctx context.Context) {
+	defer s.Close()
 	if !s.hasKey {
 		s.logger.Warn("automatic backups are disabled: backup.key is not set")
 		<-ctx.Done()

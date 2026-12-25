@@ -113,6 +113,7 @@ type job struct {
 	tally *tally
 	typ   dns.Type
 	rcode dns.RCode
+	flags byte
 	took  time.Duration
 }
 
@@ -477,7 +478,7 @@ func (c *conn) reply(r Reply, start time.Time, t *tally) {
 	if r.Message == nil || r.RCode == dns.RCodeFormErr {
 		c.stopReading()
 	}
-	a := job{conn: c, tally: t, typ: r.Type, rcode: r.RCode}
+	a := job{conn: c, tally: t, typ: r.Type, rcode: r.RCode, flags: msgFlagsByte(r.Message)}
 	if size := lengthLen + len(r.Message); r.Message != nil && len(r.Message) <= dns.MaxMessageLen {
 		a.buf = c.l.conns.take(c, size)
 	}
@@ -543,8 +544,12 @@ func (c *conn) send() {
 
 		for i := range sent {
 			batch[i].tally.add(batch[i].typ, batch[i].rcode, batch[i].took)
+			batch[i].tally.addFlags(batch[i].flags)
 		}
 		if err != nil {
+			if sent < len(batch) && batch[sent].tally != nil {
+				batch[sent].tally.txErrors.Add(1)
+			}
 			c.abort() // the other answers fail at once
 			c.l.conns.remove(c)
 		}

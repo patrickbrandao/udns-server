@@ -78,12 +78,19 @@ They are absent only when `dns.listen`, `dot.listen` and `doh.enabled` are all o
 | `udns_dns_tcp_connections_refused_total` | counter | TCP and DoT connections closed at once, because their source had too many |
 | `udns_dns_tcp_connections_evicted_total` | counter | TCP and DoT connections closed to make room for another one, or for its memory |
 | `udns_dns_limited_answers_total{action}` | counter | answers above the limits for a network: `truncated`, sent over UDP without records and with `TC`, or `dropped`, not sent (UDP, TCP UPDATE, DoT and DoH) |
-| `udns_dns_answers_total{transport,type,rcode}` | counter | answers sent, by transport (`udp`, `tcp`, `dot` or `doh`), type of the question and response code |
-| `udns_dns_answer_seconds{transport}` | histogram | time to answer, in seconds, by transport (`udp`, `tcp`, `dot` and `doh`) |
+| `udns_dns_answers_total{transport,type,rcode}` | counter | answers sent, by transport (`udp`, `tcp`, `dot`, `doh`, `doh-h3` or `doq`), type of the question and response code |
+| `udns_dns_answer_seconds{transport}` | histogram | time to answer, in seconds, by transport (`udp`, `tcp`, `dot`, `doh`, `doh-h3` and `doq`) |
+| `udns_answers_without_aa_total` | counter | DNS answers sent without the Authoritative Answer (`AA`) bit, such as delegations/referrals |
+| `udns_responses_truncated_total` | counter | DNS responses sent with the Truncated (`TC`) bit set |
+| `udns_socket_rx_errors_total` | counter | errors receiving DNS packets on network sockets |
+| `udns_socket_tx_errors_total` | counter | errors transmitting DNS responses on network sockets |
+| `udns_zone_memory_bytes` | gauge | consolidated estimated memory in bytes used by served zones, including DNSSEC signatures and denial chains |
 
 [DNS protocol](dns.md#counts-and-times-of-the-answers) says what counts, and what the times include. A combination of
 `transport`, `type` and `rcode` that never happened is absent from `udns_dns_answers_total`, while
-`udns_dns_answer_seconds` always emits all four transports (`udp`, `tcp`, `dot` and `doh`). The part of the answers over
+`udns_dns_answer_seconds` normally emits all six transports (`udp`, `tcp`, `dot`, `doh`, `doh-h3` and `doq`). Setting
+`metrics.inhibit_zero: true` (`UDNS_METRICS_INHIBIT_ZERO=true`) omits zero-valued series for unused transports and zero
+operational counters to reduce Prometheus cardinality. The part of the answers over
 UDP that took up to 5 ms in the last 5 minutes:
 
 ```text

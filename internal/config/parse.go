@@ -306,6 +306,25 @@ func parseSyslogAddress(s string) (network, addr string, err error) {
 	return network, addr, nil
 }
 
+// parseDNSTAPAddress parses unix:///path, tcp://host:port or tls://host:port (F17, D-0064).
+func parseDNSTAPAddress(s string) (network, addr string, err error) {
+	network, addr, ok := strings.Cut(s, "://")
+	if !ok || (network != "unix" && network != "tcp" && network != "tls") {
+		return "", "", errors.New("invalid dnstap address; use unix:///path, tcp://host:port or tls://host:port")
+	}
+	if network == "unix" {
+		cleaned, cerr := checkUnixSocketPath(addr)
+		if cerr != nil {
+			return "", "", errors.New("invalid dnstap unix socket: " + cerr.Error())
+		}
+		return "unix", cleaned, nil
+	}
+	if _, err := parseRemote(addr); err != nil {
+		return "", "", errors.New("invalid dnstap address" + strings.TrimPrefix(err.Error(), "invalid address"))
+	}
+	return network, addr, nil
+}
+
 // decodeKey reads a 32-byte key written as 64 hexadecimal digits or in base64,
 // standard or URL alphabet, with or without padding. Errors never include the key.
 func decodeKey(s string) ([]byte, error) {
