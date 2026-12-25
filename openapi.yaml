@@ -1880,6 +1880,68 @@ paths:
         "500": { $ref: "#/components/responses/WriteFailed" }
         "503": { $ref: "#/components/responses/WriteUnavailable" }
 
+  /zones/{zone}/options:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+    put:
+      operationId: setZoneOptions
+      tags: [Zones]
+      summary: Set per-zone DNS protocol overrides (confine_to_zone and report_channel)
+      description: |
+        Sets or clears per-zone overrides for local zone isolation (`confine_to_zone`) and RFC 9567 DNS Error
+        Reporting (`report_channel`). Passing `null` clears the override so the zone inherits the server-wide
+        configuration; passing `""` for `report_channel` explicitly disables error reporting for this zone.
+        `If-Match` takes the version of the zone.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F16
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ZoneOptionsChange" }
+            example: { confine_to_zone: true, report_channel: "agent.example.net" }
+      responses:
+        "200":
+          description: The zone.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Zone" }
+              example:
+                name: example.com
+                kind: primary
+                role: administrator
+                rrset_count: 12
+                inactive_rrset_count: 0
+                serial: 1769860800
+                updated_at: "2026-01-31T12:00:00Z"
+                dnssec: unsigned
+                query_log: { enabled: false, until: null }
+                ecs_enabled: false
+                confine_to_zone: true
+                report_channel: agent.example.net
+                stale_challenges: []
+                content_version: 019c14182c00000000a1b2c3d4e5f607
+                version: 019c14182c00000000a1b2c3d4e5f607
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "412": { $ref: "#/components/responses/ZoneChanged" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "428": { $ref: "#/components/responses/VersionRequired" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
   /zones/{zone}/transfer:
     parameters:
       - $ref: "#/components/parameters/Zone"
@@ -4483,6 +4545,12 @@ components:
         zonemd_validation: { type: string, enum: [disabled, warn, enforce] }
         update_forwarding: { $ref: "#/components/schemas/UpdateForwardingPolicy" }
         minimum_refresh: { type: integer, minimum: 0, maximum: 86400 }
+        min_refresh: { type: integer, minimum: 0, maximum: 31536000 }
+        max_refresh: { type: integer, minimum: 0, maximum: 31536000 }
+        min_retry: { type: integer, minimum: 0, maximum: 31536000 }
+        max_retry: { type: integer, minimum: 0, maximum: 31536000 }
+        min_expire: { type: integer, minimum: 0, maximum: 31536000 }
+        max_expire: { type: integer, minimum: 0, maximum: 31536000 }
     CatalogGroupProfileInput:
       type: object
       additionalProperties: false
@@ -4504,6 +4572,12 @@ components:
         zonemd_validation: { type: string, enum: [disabled, warn, enforce] }
         update_forwarding: { $ref: "#/components/schemas/UpdateForwardingPolicyInput" }
         minimum_refresh: { type: integer, minimum: 0, maximum: 86400 }
+        min_refresh: { type: integer, minimum: 0, maximum: 31536000 }
+        max_refresh: { type: integer, minimum: 0, maximum: 31536000 }
+        min_retry: { type: integer, minimum: 0, maximum: 31536000 }
+        max_retry: { type: integer, minimum: 0, maximum: 31536000 }
+        min_expire: { type: integer, minimum: 0, maximum: 31536000 }
+        max_expire: { type: integer, minimum: 0, maximum: 31536000 }
     ZoneTransferConfig:
       type: object
       properties:
@@ -4527,6 +4601,12 @@ components:
         zonemd_validation: { type: string, enum: [disabled, warn, enforce] }
         update_forwarding: { $ref: "#/components/schemas/UpdateForwardingPolicy" }
         minimum_refresh: { type: integer, minimum: 0, maximum: 86400 }
+        min_refresh: { type: integer, minimum: 0, maximum: 31536000 }
+        max_refresh: { type: integer, minimum: 0, maximum: 31536000 }
+        min_retry: { type: integer, minimum: 0, maximum: 31536000 }
+        max_retry: { type: integer, minimum: 0, maximum: 31536000 }
+        min_expire: { type: integer, minimum: 0, maximum: 31536000 }
+        max_expire: { type: integer, minimum: 0, maximum: 31536000 }
         group_profiles:
           type: array
           maxItems: 64
@@ -4557,6 +4637,12 @@ components:
         zonemd_validation: { type: string, enum: [disabled, warn, enforce] }
         update_forwarding: { $ref: "#/components/schemas/UpdateForwardingPolicyInput" }
         minimum_refresh: { type: integer, minimum: 0, maximum: 86400 }
+        min_refresh: { type: integer, minimum: 0, maximum: 31536000 }
+        max_refresh: { type: integer, minimum: 0, maximum: 31536000 }
+        min_retry: { type: integer, minimum: 0, maximum: 31536000 }
+        max_retry: { type: integer, minimum: 0, maximum: 31536000 }
+        min_expire: { type: integer, minimum: 0, maximum: 31536000 }
+        max_expire: { type: integer, minimum: 0, maximum: 31536000 }
         group_profiles:
           type: array
           maxItems: 64
@@ -4712,6 +4798,18 @@ components:
           description: Whether EDNS Client Subnet (RFC 7871) is opted in for public views of this zone (F13, default false).
           type: boolean
           default: false
+        confine_to_zone:
+          description: Optional per-zone override for local zone isolation (F16). Null inherits server dns.confine_to_zone.
+          oneOf:
+            - type: boolean
+            - type: "null"
+        report_channel:
+          description: Optional per-zone override for RFC 9567 DNS Error Reporting agent domain (F16). Null inherits dns.report_channel; empty string disables.
+          oneOf:
+            - type: string
+              maxLength: 255
+              x-free-text: true
+            - type: "null"
         stale_challenges:
           description: Names with a TXT of ACME older than 24 hours, the first 100. Nothing deletes them.
           type: array
@@ -4735,6 +4833,22 @@ components:
         enabled:
           description: Whether EDNS Client Subnet (RFC 7871) is enabled for public views of this zone.
           type: boolean
+    ZoneOptionsChange:
+      type: object
+      additionalProperties: false
+      properties:
+        confine_to_zone:
+          description: Optional per-zone override for local zone isolation (F16). Null clears override to inherit server default.
+          oneOf:
+            - type: boolean
+            - type: "null"
+        report_channel:
+          description: Optional per-zone override for RFC 9567 monitoring agent domain (F16). Empty string disables; null clears override to inherit server default.
+          oneOf:
+            - type: string
+              maxLength: 255
+              x-free-text: true
+            - type: "null"
     ZonePage:
       type: object
       required: [items, next_cursor]

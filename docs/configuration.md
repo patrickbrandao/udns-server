@@ -35,7 +35,7 @@ unknown key.
 
 | Kind | Format | Examples |
 |---|---|---|
-| Duration | numbers with a unit: `s`, `m`, `h` or `d` | `30m`, `24h`, `90d`, `1h30m` |
+| Duration | numbers with a unit: `ms`, `s`, `m`, `h` or `d` | `500ms`, `30m`, `24h`, `90d`, `1h30m` |
 | Size | a number with a unit: `B`, `KB`, `MB`, `GB` or `TB`, in powers of 1024 | `100MB`, `1GB` |
 | Boolean | `true` or `false` | `true` |
 | Address | `host:port`; the host may be omitted to listen on every address | `:53`, `127.0.0.1:2055`, `[::1]:53` |
@@ -210,6 +210,7 @@ restarting the server (see [Command line](cli.md#serve)):
 | Key | Behavior on `SIGHUP` |
 |---|---|
 | `log.level` | applied at once |
+| `dns.confine_to_zone`, `dns.report_channel` | applied at once to all zones that inherit server defaults |
 | `geoip.file` | applied at once; the GeoIP database is also reloaded automatically when the file changes on disk |
 | `http.trusted_proxies` | applied at once to both the HTTP API and `/mcp` |
 | `https.cert_file`, `https.key_file` | reloaded when TLS is already enabled (`https.listen` or `dot.listen` is active; the certificate files are also re-read even if the paths did not change); turning HTTPS or DoT on or off requires a restart |
@@ -230,6 +231,15 @@ Defaults marked "image" apply in the Docker image.
 | `dns.rate_limit` | `UDNS_DNS_RATE_LIMIT` | `20` | identical responses per second and network; `0` turns it off |
 | `dns.rate_limit_network` | `UDNS_DNS_RATE_LIMIT_NETWORK` | `200` | responses per second and network, identical or not; `0` turns it off |
 | `dns.rate_limit_exempt` | `UDNS_DNS_RATE_LIMIT_EXEMPT` | empty | networks exempt from both limits |
+| `dns.confine_to_zone` | `UDNS_DNS_CONFINE_TO_ZONE` | `false` | isolate answers strictly to the queried local zone (can be overridden per zone via API/UI); reloaded on `SIGHUP` |
+| `dns.report_channel` | `UDNS_DNS_REPORT_CHANNEL` | empty | RFC 9567 monitoring agent domain advertised in EDNS option 18 when requested (opt-in; can be overridden or disabled per zone); reloaded on `SIGHUP` |
+| `dns.reuseport` | `UDNS_DNS_REUSEPORT` | `true` (Linux), `false` (other OS) | enable `SO_REUSEPORT` multi-socket UDP listeners on Linux |
+| `dns.udp_batch_size` | `UDNS_DNS_UDP_BATCH_SIZE` | `64` | UDP batch size for Linux `recvmmsg`/`sendmmsg` (`1`–`256`) |
+| `dns.ip_freebind` | `UDNS_DNS_IP_FREEBIND` | `false` | enable `IP_FREEBIND`/`IPV6_FREEBIND` on Linux sockets for Anycast/VIP binding |
+| `dns.udp_rcvbuf` | `UDNS_DNS_UDP_RCVBUF` | `0` (2 MiB default) | UDP socket `SO_RCVBUF` in bytes (`0` uses built-in 2 MiB default) |
+| `dns.udp_sndbuf` | `UDNS_DNS_UDP_SNDBUF` | `0` (2 MiB default) | UDP socket `SO_SNDBUF` in bytes (`0` uses built-in 2 MiB default) |
+| `dns.tcp_fastopen` | `UDNS_DNS_TCP_FASTOPEN` | `false` | enable Linux `TCP_FASTOPEN` on TCP/DoT listeners |
+| `dns.tcp_overload_timeout` | `UDNS_DNS_TCP_OVERLOAD_TIMEOUT` | `500ms` | adaptive TCP/DoT idle timeout applied when active connections exceed 50% of the limit |
 | `geoip.file` | `UDNS_GEOIP_FILE` | empty | path to an operator-provided MaxMind DB (`.mmdb`) file for country-based views; empty turns country matching off; reloaded on `SIGHUP` |
 | `http.listen` | `UDNS_HTTP_LISTEN` | `:80`; image: `:2080` | HTTP address |
 | `http.trusted_proxies` | `UDNS_TRUSTED_PROXIES` | empty | proxies whose `X-Forwarded-*` headers are trusted |
@@ -247,6 +257,13 @@ Defaults marked "image" apply in the Docker image.
 | `transfer.max_concurrent` | `UDNS_TRANSFER_MAX_CONCURRENT` | `16` | maximum simultaneous inbound/outbound zone transfers and forwarded updates |
 | `transfer.timeout` | `UDNS_TRANSFER_TIMEOUT` | `30s` | timeout for a single zone transfer exchange |
 | `transfer.max_zone_size` | `UDNS_TRANSFER_MAX_ZONE_SIZE` | `64MB` | maximum total wire size accepted during an inbound Secondary zone transfer |
+| `transfer.ixfr_fallback_ttl` | `UDNS_TRANSFER_IXFR_FALLBACK_TTL` | `24h` | in-memory negative cache TTL for IXFR→AXFR fallback per `(zone, primary)` |
+| `transfer.min_refresh` | `UDNS_TRANSFER_MIN_REFRESH` | `60s` | minimum SOA `Refresh` interval enforced on Secondary zones |
+| `transfer.max_refresh` | `UDNS_TRANSFER_MAX_REFRESH` | `24h` | maximum SOA `Refresh` interval enforced on Secondary zones |
+| `transfer.min_retry` | `UDNS_TRANSFER_MIN_RETRY` | `30s` | minimum SOA `Retry` interval enforced on Secondary zones |
+| `transfer.max_retry` | `UDNS_TRANSFER_MAX_RETRY` | `1h` | maximum SOA `Retry` interval enforced on Secondary zones |
+| `transfer.min_expire` | `UDNS_TRANSFER_MIN_EXPIRE` | `1h` | minimum SOA `Expire` interval enforced on Secondary zones |
+| `transfer.max_expire` | `UDNS_TRANSFER_MAX_EXPIRE` | `30d` | maximum SOA `Expire` interval enforced on Secondary zones |
 | `sync.listen` | `UDNS_SYNC_LISTEN` | `:2054` | synchronization address |
 | `sync.advertise` | `UDNS_SYNC_ADVERTISE` | empty: detected | `host:port` addresses where others reach this one |
 | `sync.peers` | `UDNS_SYNC_PEERS` | empty | `host:port` addresses of servers already in the group |

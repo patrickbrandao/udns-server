@@ -23,7 +23,10 @@ Every zone has a `kind`:
 
 ## Secondary role (inbound transfers)
 
-- **Multi-master cluster model:** Zone configuration (`primaries`, `allow_notify`, `allow_transfer`, `zonemd_validation`, `update_forwarding`, `minimum_refresh`) synchronizes across the P2P group; transferred RRsets and operational timers (`Refresh`, `Retry`, `Expire`) stay strictly local on each node so every server pulls independently and survives network partitions.
+- **Multi-master cluster model:** Zone configuration (`primaries`, `allow_notify`, `allow_transfer`, `zonemd_validation`, `update_forwarding`, `minimum_refresh`, and SOA timer bounds `min_refresh`/`max_refresh`/`min_retry`/`max_retry`/`min_expire`/`max_expire`) synchronizes across the P2P group; transferred RRsets and operational timers (`Refresh`, `Retry`, `Expire`) stay strictly local on each node so every server pulls independently and survives network partitions.
+- **Bounded SOA timers & jitter:** `Refresh`, `Retry`, and `Expire` values from upstream SOA records are clamped to configurable `[min, max]` bounds (global `transfer.min_*`/`max_*` or per-zone overrides) and scheduled with `[90%, 100%]` jitter to avoid synchronized refresh storms.
+- **IXFR→AXFR negative cache:** When a primary refuses IXFR (`NOTIMP`/`REFUSED`/`FORMERR`) or falls back to AXFR twice consecutively for a `(zone, primary)` pair, the Secondary caches the fallback in memory for `transfer.ixfr_fallback_ttl` (default `24h`) and requests AXFR directly until TTL expiry.
+- **XoT pipelining & multiplexing (RFC 9103 §7):** Both client and server multiplex concurrent SOA checks and AXFR/IXFR transfers over persistent XoT TLS connections using DNS Message ID demultiplexing and atomic per-frame locking.
 - **Transports & certificate pinning:** Supports `tcp`, `dot` (XoT, TLS 1.2+, ALPN `dot`), and `doq` (XoQ, TLS 1.3, ALPN `doq`), with optional `sni` and leaf `cert_sha256` pinning.
 - **EDNS EXPIRE (RFC 7314):** Requests option code `9` on SOA/AXFR/IXFR queries (`expire_at = now + min(upstream_expire, SOA.Expire)`), serves remaining local expiry time to authorized tertiaries, and answers `SERVFAIL` + EDE `Expired` (19) once `expire_at` passes.
 - **ZONEMD validation (RFC 8976):** `zonemd_validation` supports `disabled` (default), `warn`, and `enforce` (Simple scheme, SHA-384 / SHA-512). In `enforce` mode, missing or invalid digests are rejected without losing the previous valid snapshot.
@@ -37,5 +40,5 @@ Every zone has a `kind`:
 
 ## Configuration and metrics
 
-- `transfer.max_concurrent` (default `16`), `transfer.timeout` (default `30s`), `transfer.max_zone_size` (default `64MB`), and `retention.ixfr_min` (default `24h`).
+- `transfer.max_concurrent` (default `16`), `transfer.timeout` (default `30s`), `transfer.max_zone_size` (default `64MB`), `transfer.ixfr_fallback_ttl` (default `24h`), `transfer.min_refresh`/`max_refresh`/`min_retry`/`max_retry`/`min_expire`/`max_expire`, and `retention.ixfr_min` (default `24h`).
 - Prometheus metrics: `udns_xfr_out_total`, `udns_xfr_in_total`, `udns_notify_sent_total`, `udns_secondary_expire_seconds`, `udns_catalog_members`, and `udns_update_forwarded_total`.

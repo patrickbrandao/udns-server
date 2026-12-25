@@ -118,6 +118,10 @@ const operations: Record<string, () => Promise<() => Promise<unknown>>> = {
     const read = await api.zone(zone, signal);
     return () => api.setZoneEcs(read, { enabled: true });
   },
+  setZoneOptions: async () => {
+    const read = await api.zone(zone, signal);
+    return () => api.setZoneOptions(read, { confine_to_zone: true, report_channel: null });
+  },
   setZoneTransfer: async () => {
     const read = await api.zone(zone, signal);
     return () => api.setZoneTransfer(read, { transfer: null });
@@ -305,8 +309,10 @@ const instants = [
 ];
 
 /** Values that cannot be in the place of this one. */
-function wrongOnes(value: unknown): unknown[] {
+function wrongOnes(value: unknown, key?: string | number): unknown[] {
   const always = [undefined, {}, [null], true, 7, "x", [{}], null];
+  if (key === "confine_to_zone") return [{}, [null], 7, "x"];
+  if (key === "report_channel") return [{}, [null], true, 7];
   if (value === null) return [undefined, {}, [null], true];
   if (typeof value === "string") {
     // A null may be right, as in a date that does not exist yet: the types say so.
@@ -341,7 +347,7 @@ describe("the answer of every operation", () => {
     const found = places(right);
     expect(found.length).toBeGreaterThan(0);
     for (const place of found) {
-      for (const other of wrongOnes(at(right, place))) {
+      for (const other of wrongOnes(at(right, place), place.at(-1))) {
         const where = `${place.join(".")}: ${JSON.stringify(other)}`;
         expect(await codeOf(run, Response.json(altered(right, place, other))), where).toMatch(
           unread,

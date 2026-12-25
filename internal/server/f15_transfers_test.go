@@ -488,7 +488,7 @@ func TestF15ZONEMDEnforceAndUpdateForwardingAndCatalogConsumer(t *testing.T) {
 	zmdRR1, _ := dns.NewRRset(zmdName, dns.TypeZONEMD, 3600, [][]byte{d1})
 	ziSec, _ := secondaryNode.store.ZoneInfo(store.ZoneKey(zmdName))
 	soaVal1, _ := zoneSOA(z1)
-	if err := secondaryNode.tm.promoteSecondarySnapshot(ctx, ziSec, store.SecondaryState{}, []dns.RRset{soa1, ns1, zmdHost, zmdRR1}, soaVal1, 0, false, "tcp", "axfr", 60); err != nil {
+	if err := secondaryNode.tm.promoteSecondarySnapshot(ctx, ziSec, store.SecondaryState{}, []dns.RRset{soa1, ns1, zmdHost, zmdRR1}, soaVal1, 0, false, "tcp", "axfr"); err != nil {
 		t.Fatalf("valid ZONEMD promote failed: %v", err)
 	}
 	// Now corrupt digest -> enforce must reject and keep serial 10 active!
@@ -496,7 +496,7 @@ func TestF15ZONEMDEnforceAndUpdateForwardingAndCatalogConsumer(t *testing.T) {
 	badD[len(badD)-1] ^= 0xff
 	zmdBad, _ := dns.NewRRset(zmdName, dns.TypeZONEMD, 3600, [][]byte{badD})
 	prevSt, _, _ := secondaryNode.store.SecondaryState(ctx, zmdName)
-	if err := secondaryNode.tm.promoteSecondarySnapshot(ctx, ziSec, prevSt, []dns.RRset{soa1, ns1, zmdHost, zmdBad}, soaVal1, 0, false, "tcp", "axfr", 60); err == nil {
+	if err := secondaryNode.tm.promoteSecondarySnapshot(ctx, ziSec, prevSt, []dns.RRset{soa1, ns1, zmdHost, zmdBad}, soaVal1, 0, false, "tcp", "axfr"); err == nil {
 		t.Fatal("corrupted ZONEMD unexpectedly accepted")
 	}
 	if secondaryNode.store.Zones().Find(mustNameF15(t, "ok.zmd.example."), dns.TypeA) == nil {

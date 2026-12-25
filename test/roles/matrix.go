@@ -1039,6 +1039,17 @@ var activeOperations = map[string]opBuilder{
 			body:    map[string]any{"enabled": who.name != "admin-token"},
 		}, nil
 	},
+	"setZoneOptions": func(ctx context.Context, r *runner, who *actor, _ int) (callSpec, error) {
+		v, err := r.zoneVersion(ctx, "example.com")
+		if err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{
+			path:    "/zones/example.com/options",
+			ifMatch: v,
+			body:    map[string]any{"confine_to_zone": who.name != "admin-token", "report_channel": nil},
+		}, nil
+	},
 	"setZoneTransfer": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
 		v, err := r.zoneVersion(ctx, "example.com")
 		if err != nil {

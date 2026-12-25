@@ -18,8 +18,19 @@ const (
 	bitDO = 1 << 15
 	// OptionExpire is the EDNS(0) option code for Secondary Zone Expire (RFC 7314, F15).
 	OptionExpire uint16 = 9
+	// OptionPadding is the EDNS(0) option code for Padding (RFC 7830 / RFC 8467, F16).
+	OptionPadding uint16 = 12
+	// PaddingBlockSize is the recommended response padding block size in bytes over encrypted
+	// transports (RFC 8467, section 4.1; specs/005, specs/018, F16).
+	PaddingBlockSize = 468
 	// OptionEDE is the EDNS(0) option code for Extended DNS Errors (RFC 8914, section 2).
 	OptionEDE uint16 = 15
+	// OptionReportChannel is the EDNS(0) option code for DNS Error Reporting (RFC 9567, F16).
+	OptionReportChannel uint16 = 18
+	// OptionZoneVersion is the EDNS(0) option code for Zone Version (RFC 9660, F16).
+	OptionZoneVersion uint16 = 19
+	// ZoneVersionTypeSOASerial is the RFC 9660 §4 type code for SOA-SERIAL (0).
+	ZoneVersionTypeSOASerial uint8 = 0
 )
 
 // Extended DNS Error (EDE) info-codes (RFC 8914, section 4).
@@ -90,6 +101,111 @@ func (o Options) FirstEDE() (code uint16, extraText string, ok bool) {
 		}
 	}
 	return 0, "", false
+}
+
+// HasPadding reports whether o contains an EDNS(0) PADDING option (RFC 7830, code 12).
+func (o Options) HasPadding() bool {
+	for optCode := range o.All() {
+		if optCode == OptionPadding {
+			return true
+		}
+	}
+	return false
+}
+
+// FirstPaddingLen returns the payload length of the first EDNS(0) PADDING option, if present.
+func (o Options) FirstPaddingLen() (int, bool) {
+	for optCode, data := range o.All() {
+		if optCode == OptionPadding {
+			return len(data), true
+		}
+	}
+	return 0, false
+}
+
+// HasReportChannelRequest reports whether o contains a valid RFC 9567 §4.2 client Report-Channel
+// request (option code 18 with OPTION-LENGTH == 0). Non-empty option 18 in a query is ignored
+// per RFC 9567 §4.2.
+func (o Options) HasReportChannelRequest() bool {
+	for optCode, data := range o.All() {
+		if optCode == OptionReportChannel && len(data) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// FirstReportChannel parses the first RFC 9567 Report-Channel option (code 18) carrying an
+// uncompressed non-root agent domain name.
+func (o Options) FirstReportChannel() (agent Name, found bool, err error) {
+	for optCode, data := range o.All() {
+		if optCode == OptionReportChannel {
+			if len(data) == 0 {
+				return Name{}, true, nil
+			}
+			n, ok := plainName(data)
+			if !ok || n+1 != len(data) {
+				return Name{}, true, ErrFormat
+			}
+			return Name{wire: string(data[:n])}, true, nil
+		}
+	}
+	return Name{}, false, nil
+}
+
+// AppendReportChannelWire appends an RFC 9567 Report-Channel EDNS(0) option (code 18)
+// carrying the uncompressed wire encoding of agent to dst. Root/empty agent is a no-op.
+func AppendReportChannelWire(dst []byte, agent Name) []byte {
+	if agent.IsRoot() {
+		return dst
+	}
+	wireLen := agent.Len()
+	dst = binary.BigEndian.AppendUint16(dst, OptionReportChannel)
+	dst = binary.BigEndian.AppendUint16(dst, uint16(wireLen&0xffff))
+	return agent.AppendWire(dst)
+}
+
+// FirstZoneVersionRequest checks whether o contains an EDNS(0) ZONEVERSION option (RFC 9660,
+// code 19). In a client query, OPTION-LENGTH must be 0 (RFC 9660 §3.2); a non-empty option 19
+// returns (true, ErrFormat) so the server responds with FORMERR.
+func (o Options) FirstZoneVersionRequest() (found bool, err error) {
+	for optCode, data := range o.All() {
+		if optCode == OptionZoneVersion {
+			if len(data) != 0 {
+				return true, ErrFormat
+			}
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// FirstZoneVersion parses the first ZONEVERSION response option (RFC 9660 §2.1).
+// For Type == ZoneVersionTypeSOASerial (0), version has length 4 (big-endian uint32 SOA serial).
+func (o Options) FirstZoneVersion() (labelCount uint8, versionType uint8, version []byte, found bool, err error) {
+	for optCode, data := range o.All() {
+		if optCode == OptionZoneVersion {
+			if len(data) < 2 {
+				return 0, 0, nil, true, ErrFormat
+			}
+			lc, vt, ver := data[0], data[1], data[2:]
+			if vt == ZoneVersionTypeSOASerial && len(ver) != 4 {
+				return 0, 0, nil, true, ErrFormat
+			}
+			return lc, vt, ver, true, nil
+		}
+	}
+	return 0, 0, nil, false, nil
+}
+
+// AppendZoneVersionSOASerialWire appends an RFC 9660 ZONEVERSION option (code 19) with
+// TYPE=0 (SOA-SERIAL) to dst (10 bytes total: 4-byte option header + 1-byte label count +
+// 1-byte type + 4-byte big-endian SOA serial).
+func AppendZoneVersionSOASerialWire(dst []byte, labelCount uint8, serial uint32) []byte {
+	dst = binary.BigEndian.AppendUint16(dst, OptionZoneVersion)
+	dst = binary.BigEndian.AppendUint16(dst, 6)
+	dst = append(dst, labelCount, ZoneVersionTypeSOASerial)
+	return binary.BigEndian.AppendUint32(dst, serial)
 }
 
 // EDNS is the content of an OPT record (RFC 6891, section 6.1). The upper bits of the

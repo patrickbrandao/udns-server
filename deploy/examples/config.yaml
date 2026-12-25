@@ -50,6 +50,25 @@ dns:
   firewall: []
   #   - "cidr:203.0.113.0/24"
   #   - "qtype:ANY"
+  # Isolate hosted zones from each other (do not follow CNAME/DNAME or emit
+  # Additional records across local zones). Overridable per zone. Reloaded on SIGHUP.
+  confine_to_zone: false
+  # Optional RFC 9567 DNS Error Reporting monitoring agent domain (empty = off).
+  # Overridable per zone. Reloaded on SIGHUP.
+  report_channel: ""
+  # Enable SO_REUSEPORT per-CPU UDP sockets on Linux (default true on Linux).
+  # reuseport: true
+  # Batch size for Linux recvmmsg/sendmmsg UDP I/O.
+  udp_batch_size: 64
+  # Enable IP_FREEBIND/IPV6_FREEBIND on Linux DNS sockets for anycast VIPs.
+  ip_freebind: false
+  # UDP socket SO_RCVBUF / SO_SNDBUF in bytes (0 = optimized default 2 MiB).
+  udp_rcvbuf: 0
+  udp_sndbuf: 0
+  # Enable TCP_FASTOPEN on Linux TCP/DoT listening sockets.
+  tcp_fastopen: false
+  # Adaptive idle timeout used when active TCP/DoT connections exceed 50% of limit.
+  tcp_overload_timeout: 500ms
 
 geoip:
   # Optional MaxMind DB (.mmdb) file for country-based DNS views. Empty turns
@@ -122,6 +141,15 @@ transfer:
   timeout: 30s
   # Maximum size accepted for a transferred zone.
   max_zone_size: 64MB
+  # Negative cache TTL for primaries that refuse IXFR or fall back to AXFR (F16, D-0063).
+  ixfr_fallback_ttl: 24h
+  # Default [min, max] bounds for Secondary SOA refresh, retry, and expire timers (F16).
+  min_refresh: 60s
+  max_refresh: 24h
+  min_retry: 30s
+  max_retry: 1h
+  min_expire: 1h
+  max_expire: 30d
 
 sync:
   # Address of the synchronization service. Restrict this port to the other

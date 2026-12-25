@@ -37,6 +37,7 @@ import type {
   ViewUpdate,
   Zone,
   ZoneEcsChange,
+  ZoneOptionsChange,
   ZoneSwitchChange,
 } from "./shapes";
 import { canonicalCidr } from "../dns/ip";
@@ -299,6 +300,8 @@ function viewZone(user: StoredUser, zone: StoredZone): Zone {
     dnssec: zone.dnssec.state,
     query_log: zone.queryLog,
     ecs_enabled: zone.ecsEnabled,
+    confine_to_zone: zone.confineToZone,
+    report_channel: zone.reportChannel,
     stale_challenges: stale.map((s) => s.name),
     content_version: zone.content,
     version: zone.version,
@@ -1240,6 +1243,21 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
       zone.ecsEnabled = enabled;
       zone.version = record(state, zone, byWeb(user), [changeOf("zone", "changed")]).id;
       audit(user, `zone.ecs.${enabled ? "enable" : "disable"}`, zone.name);
+      return withTag(viewZone(user, zone));
+    }
+    case "options": {
+      requireAdministrator(user);
+      requireMatch(ctx, viewZone(user, zone), ownVersion);
+      const body = ctx.body as ZoneOptionsChange;
+      if ("confine_to_zone" in body) {
+        zone.confineToZone = body.confine_to_zone ?? null;
+      }
+      if ("report_channel" in body) {
+        const rc = body.report_channel ?? null;
+        zone.reportChannel = rc === null ? null : rc.trim().replace(/\.$/, "");
+      }
+      zone.version = record(state, zone, byWeb(user), [changeOf("zone", "changed")]).id;
+      audit(user, "zone.options", zone.name);
       return withTag(viewZone(user, zone));
     }
     case "transfer": {

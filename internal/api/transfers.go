@@ -33,6 +33,12 @@ type groupProfileView struct {
 	ZoneMDValidation string                        `json:"zonemd_validation,omitempty"`
 	UpdateForwarding *store.UpdateForwardingPolicy `json:"update_forwarding,omitempty"`
 	MinimumRefresh   int                           `json:"minimum_refresh,omitempty"`
+	MinRefresh       int                           `json:"min_refresh,omitempty"`
+	MaxRefresh       int                           `json:"max_refresh,omitempty"`
+	MinRetry         int                           `json:"min_retry,omitempty"`
+	MaxRetry         int                           `json:"max_retry,omitempty"`
+	MinExpire        int                           `json:"min_expire,omitempty"`
+	MaxExpire        int                           `json:"max_expire,omitempty"`
 }
 
 type transferConfigView struct {
@@ -44,6 +50,12 @@ type transferConfigView struct {
 	ZoneMDValidation string                        `json:"zonemd_validation,omitempty"`
 	UpdateForwarding *store.UpdateForwardingPolicy `json:"update_forwarding,omitempty"`
 	MinimumRefresh   int                           `json:"minimum_refresh,omitempty"`
+	MinRefresh       int                           `json:"min_refresh,omitempty"`
+	MaxRefresh       int                           `json:"max_refresh,omitempty"`
+	MinRetry         int                           `json:"min_retry,omitempty"`
+	MaxRetry         int                           `json:"max_retry,omitempty"`
+	MinExpire        int                           `json:"min_expire,omitempty"`
+	MaxExpire        int                           `json:"max_expire,omitempty"`
 	GroupProfiles    []groupProfileView            `json:"group_profiles,omitempty"`
 	OwnerCatalog     string                        `json:"owner_catalog,omitempty"`
 	CatalogUID       string                        `json:"catalog_uid,omitempty"`
@@ -62,6 +74,12 @@ func toTransferConfigView(cfg *store.ZoneTransferConfig) *transferConfigView {
 		ZoneMDValidation: cfg.ZoneMDValidation,
 		UpdateForwarding: cfg.UpdateForwarding,
 		MinimumRefresh:   cfg.MinimumRefresh,
+		MinRefresh:       cfg.MinRefresh,
+		MaxRefresh:       cfg.MaxRefresh,
+		MinRetry:         cfg.MinRetry,
+		MaxRetry:         cfg.MaxRetry,
+		MinExpire:        cfg.MinExpire,
+		MaxExpire:        cfg.MaxExpire,
 		OwnerCatalog:     cfg.OwnerCatalog,
 		CatalogUID:       cfg.CatalogUID,
 	}
@@ -76,6 +94,12 @@ func toTransferConfigView(cfg *store.ZoneTransferConfig) *transferConfigView {
 				ZoneMDValidation: p.ZoneMDValidation,
 				UpdateForwarding: p.UpdateForwarding,
 				MinimumRefresh:   p.MinimumRefresh,
+				MinRefresh:       p.MinRefresh,
+				MaxRefresh:       p.MaxRefresh,
+				MinRetry:         p.MinRetry,
+				MaxRetry:         p.MaxRetry,
+				MinExpire:        p.MinExpire,
+				MaxExpire:        p.MaxExpire,
 			})
 		}
 		slices.SortFunc(v.GroupProfiles, func(a, b groupProfileView) int { return strings.Compare(a.Group, b.Group) })
@@ -135,6 +159,12 @@ func parseTransferConfigJSON(raw []byte) (*store.ZoneTransferConfig, error) {
 		ZoneMDValidation: in.ZoneMDValidation,
 		UpdateForwarding: in.UpdateForwarding,
 		MinimumRefresh:   in.MinimumRefresh,
+		MinRefresh:       in.MinRefresh,
+		MaxRefresh:       in.MaxRefresh,
+		MinRetry:         in.MinRetry,
+		MaxRetry:         in.MaxRetry,
+		MinExpire:        in.MinExpire,
+		MaxExpire:        in.MaxExpire,
 		OwnerCatalog:     in.OwnerCatalog,
 		CatalogUID:       in.CatalogUID,
 	}
@@ -151,6 +181,12 @@ func parseTransferConfigJSON(raw []byte) (*store.ZoneTransferConfig, error) {
 				ZoneMDValidation: gp.ZoneMDValidation,
 				UpdateForwarding: gp.UpdateForwarding,
 				MinimumRefresh:   gp.MinimumRefresh,
+				MinRefresh:       gp.MinRefresh,
+				MaxRefresh:       gp.MaxRefresh,
+				MinRetry:         gp.MinRetry,
+				MaxRetry:         gp.MaxRetry,
+				MinExpire:        gp.MinExpire,
+				MaxExpire:        gp.MaxExpire,
 			}
 		}
 	}

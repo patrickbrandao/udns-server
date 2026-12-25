@@ -110,6 +110,19 @@ func (z *Zone) Find(name dns.Name) (l Link, matches bool) {
 	return Link{z, i}, matches
 }
 
+// FindNode returns the precompiled NSEC3 link for nodeIdx (from dns.Zone) in O(1), or false
+// if the zone uses NSEC or nodeIdx is delegated/out-of-range (specs/006, F16, D-0063).
+func (z *Zone) FindNode(nodeIdx int) (Link, bool) {
+	if z.chain.denial != NSEC3 || nodeIdx < 0 || nodeIdx >= len(z.chain.nodeLinks) {
+		return Link{}, false
+	}
+	idx := z.chain.nodeLinks[nodeIdx]
+	if idx < 0 || int(idx) >= len(z.chain.hashed) {
+		return Link{}, false
+	}
+	return Link{z, int(idx)}, true
+}
+
 // NumLinks returns the number of records of the chain.
 func (z *Zone) NumLinks() int { return z.chain.len() }
 
@@ -279,6 +292,16 @@ func (z *Zone) keep(old *Zone) {
 		}
 	}
 	if z.chain.denial != old.chain.denial {
+		return
+	}
+	// Fast path when incremental NSEC3 update left the hashed chain identical (same backing slice)
+	// and negative TTL unchanged: bulk-copy all NSEC3 signatures directly.
+	if z.chain.denial == NSEC3 && z.chain.ttl == old.chain.ttl &&
+		len(z.chain.hashed) > 0 && len(z.chain.hashed) == len(old.chain.hashed) &&
+		&z.chain.hashed[0] == &old.chain.hashed[0] {
+		for i := range z.chain.hashed {
+			take(len(z.owned)+i, len(old.owned)+i)
+		}
 		return
 	}
 	for i, j := 0, 0; i < z.chain.len() && j < old.chain.len(); {

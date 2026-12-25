@@ -152,12 +152,11 @@ type Reply struct {
 	// Name and RCode tell the answers that are the same to who receives them, for the limit of
 	// answers. Name is the name of the question, unless the answer is the same for a whole part
 	// of the zone. It is then the delegation, the name above the ones that a wildcard covers, or
-	// the zone, for names that do not exist. It is empty in an answer that has only a response
-	// code, which is the same whatever the name is. So who asks for random names gets a number
-	// of different ones that does not go past the names of the zones. It may be in the letters
-	// of the question: compare it without regard to case.
+	// the zone, for names that do not exist, NODATA, or errors.
 	Name dns.Name
 
+	// category is the semantic RRL category of this answer (specs/005, F16, D-0063).
+	category rrlCategory
 	// tsigBytes is the length of a request that underwent TSIG verification, for rate-limit cost accounting.
 	tsigBytes int
 	// committedUpdate is true only when respondUpdate authenticated, accepted, and committed
@@ -212,6 +211,10 @@ type ResponderOptions struct {
 	// Transfers optionally handles AXFR/IXFR/XoT/XoQ, DNS NOTIFY, EDNS EXPIRE, Secondary zones,
 	// Update Forwarding, and Catalog Zones (F15, specs/019, D-0062).
 	Transfers *TransferManager
+	// ConfineToZone sets the server-wide default for local zone isolation (F16, D-0063).
+	ConfineToZone bool
+	// ReportChannel sets the optional server-wide RFC 9567 monitoring agent domain (F16, D-0063).
+	ReportChannel string
 }
 
 // Responder answers queries and DNS UPDATE messages. It may be used by any number of goroutines.
@@ -236,6 +239,8 @@ type Responder struct {
 
 	globalQueryLog atomic.Bool
 	debugLog       atomic.Bool
+	confineToZone  atomic.Bool
+	reportChannel  atomic.Pointer[dns.Name]
 	firewall       atomic.Pointer[Firewall]
 	zoneQueryLog   func(dns.Name) bool
 	onQueryLog     func(QueryLogEvent)
@@ -247,6 +252,7 @@ type Responder struct {
 	authUpdateRefusedLog     logTokenBucket
 	shuffleSeq               atomic.Uint64
 	shuffleSeed              maphash.Seed
+	compressPool             sync.Pool
 }
 
 // NewResponder returns a Responder for the zones of source.
@@ -287,8 +293,29 @@ func NewResponderWithOptions(o ResponderOptions) *Responder {
 	}
 	r.globalQueryLog.Store(o.QueryLogEnabled)
 	r.debugLog.Store(o.DebugEnabled)
+	r.confineToZone.Store(o.ConfineToZone)
+	r.SetReportChannel(o.ReportChannel)
 	r.firewall.Store(o.Firewall)
 	return r
+}
+
+// SetConfineToZone atomically updates the server-wide confine-to-zone default (SIGHUP, F16).
+func (r *Responder) SetConfineToZone(enabled bool) {
+	r.confineToZone.Store(enabled)
+}
+
+// SetReportChannel atomically updates the server-wide RFC 9567 Report-Channel agent domain (SIGHUP, F16).
+func (r *Responder) SetReportChannel(domain string) {
+	if domain == "" {
+		r.reportChannel.Store(nil)
+		return
+	}
+	if n, err := dns.ParseName(domain); err == nil && !n.IsRoot() {
+		lower := n.Lower()
+		r.reportChannel.Store(&lower)
+		return
+	}
+	r.reportChannel.Store(nil)
 }
 
 // SetFirewall atomically replaces the edge DNS firewall rules (used on SIGHUP reload, D-0056).
@@ -321,7 +348,8 @@ func (r *Responder) respondContext(ctx context.Context, buf []byte, q Query) (re
 		start = r.now()
 	}
 	var skipDebugReqRecords bool
-	a := answer{buf: buf, tcp: q.Transport != UDP, shuffle: r.nextShuffleSeed()} // it holds the message, so that neither is on the heap
+	encrypted := q.Transport == DoT || q.Transport == DoH || q.Transport == DoHH3 || q.Transport == DoQ
+	a := answer{buf: buf, tcp: q.Transport != UDP, encrypted: encrypted, shuffle: r.nextShuffleSeed()} // it holds the message, so that neither is on the heap
 	m := &a.query
 	defer func() {
 		if v := recover(); v != nil {
@@ -355,6 +383,9 @@ func (r *Responder) respondContext(ctx context.Context, buf []byte, q Query) (re
 	}
 	if err := m.Unpack(q.Message); err != nil {
 		return a.fail(dns.RCodeFormErr)
+	}
+	if a.encrypted && m.HasEDNS && m.EDNS.Options.HasPadding() {
+		a.wantPadding = true
 	}
 	if !a.tcp {
 		limit := dns.MinUDPSize
@@ -896,6 +927,8 @@ func (r *Responder) respond(a *answer, source netip.Addr) Reply {
 	var ecs dns.ECS
 	var hasECS bool
 	var hasExpireOpt bool
+	var hasZoneVersionOpt bool
+	var hasReportChannelOpt bool
 	if a.query.HasEDNS {
 		var ecsErr error
 		ecs, hasECS, ecsErr = a.query.EDNS.Options.FirstECS()
@@ -907,6 +940,12 @@ func (r *Responder) respond(a *answer, source netip.Addr) Reply {
 		if expErr != nil {
 			return a.fail(dns.RCodeFormErr)
 		}
+		var zvErr error
+		hasZoneVersionOpt, zvErr = a.query.EDNS.Options.FirstZoneVersionRequest()
+		if zvErr != nil {
+			return a.fail(dns.RCodeFormErr)
+		}
+		hasReportChannelOpt = a.query.EDNS.Options.HasReportChannelRequest()
 	}
 	var zones *dns.Zones
 	var snap store.ServedSnapshot
@@ -942,6 +981,31 @@ func (r *Responder) respond(a *answer, source netip.Addr) Reply {
 		if sec, ok := r.transfers.EDNSExpireSeconds(defZone, source, a.tsigKeyName, a.hasTSIGKey); ok {
 			a.hasExpireResp = true
 			a.expireResp = sec
+		}
+	}
+	// Resolve hybrid global + per-zone confine_to_zone and report_channel settings (F16, D-0063).
+	confine := r.confineToZone.Load()
+	if r.viewSource != nil {
+		if ov, hasOv := snap.ConfineToZone(defZone.Name()); hasOv {
+			confine = ov
+		}
+	}
+	a.confineToZone = confine
+	a.wantZoneVersion = hasZoneVersionOpt
+	if hasReportChannelOpt {
+		var agent dns.Name
+		if r.viewSource != nil {
+			if ovAgent, hasOv := snap.ReportChannel(defZone.Name()); hasOv {
+				agent = ovAgent
+			} else if gp := r.reportChannel.Load(); gp != nil {
+				agent = *gp
+			}
+		} else if gp := r.reportChannel.Load(); gp != nil {
+			agent = *gp
+		}
+		if !agent.IsRoot() {
+			a.hasReportChannelResp = true
+			a.reportChannelResp = agent
 		}
 	}
 	zone := defZone
@@ -1065,6 +1129,20 @@ func (r *Responder) respond(a *answer, source netip.Addr) Reply {
 			}
 		}
 	}
+	if zone.MaxNameID() >= 4096 {
+		var ct *dns.CompressTable
+		if pooled, ok := r.compressPool.Get().(*dns.CompressTable); ok && pooled != nil {
+			ct = pooled
+			ct.Ensure(zone.MaxNameID())
+		} else {
+			ct = dns.NewCompressTable(zone.MaxNameID() + 1)
+		}
+		a.b.SetCompressTable(ct)
+		res := a.resolve(zones, defZone, zone)
+		a.b.SetCompressTable(nil)
+		r.compressPool.Put(ct)
+		return res
+	}
 	return a.resolve(zones, defZone, zone)
 }
 
@@ -1148,24 +1226,33 @@ func distinguishingPrefixLen(addr netip.Addr, p netip.Prefix) int {
 
 // answer is an answer being written.
 type answer struct {
-	buf           []byte
-	tcp           bool
-	query         dns.Message
-	tsig          dns.TSIG
-	tsigKeyName   dns.Name
-	hasTSIGKey    bool
-	now           time.Time
-	b             dns.Builder
-	start         dns.Mark // of the records
-	proof         proof
-	reply         Reply
-	ede           uint16
-	hasEDE        bool
-	ecsResp       dns.ECS
-	hasECSResp    bool
-	expireResp    uint32
-	hasExpireResp bool
-	shuffle       uint64
+	buf                  []byte
+	tcp                  bool
+	encrypted            bool
+	wantPadding          bool
+	wantZoneVersion      bool
+	confineToZone        bool
+	query                dns.Message
+	tsig                 dns.TSIG
+	tsigKeyName          dns.Name
+	hasTSIGKey           bool
+	now                  time.Time
+	b                    dns.Builder
+	start                dns.Mark // of the records
+	proof                proof
+	reply                Reply
+	ede                  uint16
+	hasEDE               bool
+	ecsResp              dns.ECS
+	hasECSResp           bool
+	expireResp           uint32
+	hasExpireResp        bool
+	hasZoneVersionResp   bool
+	zoneVersionLabels    uint8
+	zoneVersionSerial    uint32
+	hasReportChannelResp bool
+	reportChannelResp    dns.Name
+	shuffle              uint64
 }
 
 func (r *Responder) nextShuffleSeed() uint64 {
@@ -1217,7 +1304,6 @@ func (a *answer) begin(rcode dns.RCode) error {
 	})
 	ednsLen := 0
 	var opt1, opt2 []byte
-	var optBuf [dns.MaxECSOptionLen + 8]byte
 	if a.query.HasEDNS {
 		ednsLen = 11 // OPT record without options
 		if a.hasEDE {
@@ -1227,13 +1313,20 @@ func (a *answer) begin(rcode dns.RCode) error {
 				ednsLen += len(opt)
 			}
 		}
-		if a.hasECSResp || a.hasExpireResp {
+		if a.hasECSResp || a.hasExpireResp || a.hasZoneVersionResp || a.hasReportChannelResp {
+			var optBuf [192]byte
 			cand := optBuf[:0]
 			if a.hasECSResp {
 				cand = a.ecsResp.AppendWire(cand)
 			}
 			if a.hasExpireResp {
 				cand = dns.AppendExpireWire(cand, true, a.expireResp)
+			}
+			if a.hasZoneVersionResp {
+				cand = dns.AppendZoneVersionSOASerialWire(cand, a.zoneVersionLabels, a.zoneVersionSerial)
+			}
+			if a.hasReportChannelResp {
+				cand = dns.AppendReportChannelWire(cand, a.reportChannelResp)
 			}
 			if headerLen+ednsLen+len(cand)+a.tsig.Len() <= len(a.buf) {
 				opt2 = cand
@@ -1254,8 +1347,11 @@ func (a *answer) begin(rcode dns.RCode) error {
 		}
 	}
 	if a.query.HasEDNS {
-		if err := a.b.SetEDNSInline(MaxUDPSize, a.query.EDNS.DO, opt1, opt2); err != nil { // RFC 3225, section 3; RFC 8914; RFC 7871
+		if err := a.b.SetEDNSInline(MaxUDPSize, a.query.EDNS.DO, opt1, opt2); err != nil { // RFC 3225, section 3; RFC 8914; RFC 7871; RFC 9567; RFC 9660
 			return err
+		}
+		if a.encrypted && a.wantPadding {
+			_ = a.b.SetPadding(dns.PaddingBlockSize) // RFC 7830 / RFC 8467 (468 B blocks on DoT/DoH/DoQ)
 		}
 	}
 	if a.query.HasQuestion {
@@ -1279,6 +1375,9 @@ func (a *answer) begin(rcode dns.RCode) error {
 // fail returns an answer that has only a response code.
 func (a *answer) fail(rcode dns.RCode) Reply {
 	a.reply.RCode, a.reply.Name = rcode, dns.Name{}
+	if rcode != dns.RCodeNoError {
+		a.reply.category = rrlError
+	}
 	if err := a.begin(rcode); err != nil {
 		return a.broken(err)
 	}
@@ -1336,21 +1435,29 @@ func (a *answer) recovered(msg []byte) (reply Reply) {
 // resolve answers the question from zone (RFC 1034, section 4.3.2, steps 3 and 6).
 // defZone is the default-view zone pointer inside zones, used to detect zone boundaries when following CNAMEs.
 func (a *answer) resolve(zones *dns.Zones, defZone, zone *dns.Zone) Reply {
-	if err := a.begin(dns.RCodeNoError); err != nil {
-		return a.broken(err)
-	}
 	q := &a.query.Question
 	a.reply.Zone = zone
 	if isWithheld(zone) {
 		return a.failEDE(dns.RCodeServFail, dns.EDENotReady)
 	}
-	if a.query.HasEDNS && a.query.EDNS.DO {
-		a.proof.zone = signedZone(zone)
-	}
 	name := q.Name // that r is about
 	typ := lookedUp(zone, q.Type)
 	r := zone.Lookup(name, typ)
-	a.reply.Name = sameAnswer(name, &r)
+	// EDNS Zone Version (RFC 9660, code 19): emit (label_count, 0, SOA serial) on authoritative answers.
+	if a.wantZoneVersion && r.Kind != dns.Referral {
+		if serial, ok := zone.SOASerial(); ok {
+			a.hasZoneVersionResp = true
+			a.zoneVersionLabels = uint8(zone.Name().NumLabels() & 0xff)
+			a.zoneVersionSerial = serial
+		}
+	}
+	if err := a.begin(dns.RCodeNoError); err != nil {
+		return a.broken(err)
+	}
+	if a.query.HasEDNS && a.query.EDNS.DO {
+		a.proof.zone = signedZone(zone)
+	}
+	a.reply.Name = sameAnswer(name, zone, &r)
 	// It is about the first name, whatever comes after an alias (RFC 6604, section 2.1).
 	a.b.Header.Authoritative = r.Kind != dns.Referral
 	if reply, ok := a.resolveOwn(zone, &r); ok {
@@ -1361,6 +1468,7 @@ func (a *answer) resolve(zones *dns.Zones, defZone, zone *dns.Zone) Reply {
 		// Where the answer stops, the client goes on with another query: after too many
 		// aliases, at one that is already there, and at a name of another zone.
 		if i == len(followed) || slices.ContainsFunc(followed[:i], name.Equal) {
+			a.reply.category = classifyReply(q.Type, &r, a.b.Header.RCode)
 			return a.finishAliases()
 		}
 		followed[i] = name
@@ -1373,6 +1481,7 @@ func (a *answer) resolve(zones *dns.Zones, defZone, zone *dns.Zone) Reply {
 			if err != nil {
 				a.b.Header.RCode = dns.RCodeYXDomain
 				a.reply.RCode = dns.RCodeYXDomain
+				a.reply.category = rrlError
 				return a.finish()
 			}
 			if a.isFull(cname.AddTo(&a.b, dns.SectionAnswer)) {
@@ -1386,7 +1495,14 @@ func (a *answer) resolve(zones *dns.Zones, defZone, zone *dns.Zone) Reply {
 			}
 			name = r.Target()
 		}
-		if zones.Find(name, q.Type) != defZone {
+		if a.confineToZone {
+			// confine-to-zone (F16, D-0063): never consult other hosted zones on this server.
+			if !name.IsSubdomainOf(zone.Name()) {
+				a.reply.category = classifyReply(q.Type, &r, a.b.Header.RCode)
+				return a.finishAliases()
+			}
+		} else if zones.Find(name, q.Type) != defZone {
+			a.reply.category = classifyReply(q.Type, &r, a.b.Header.RCode)
 			return a.finishAliases()
 		}
 		r = zone.Lookup(name, typ)
@@ -1403,6 +1519,7 @@ func (a *answer) resolve(zones *dns.Zones, defZone, zone *dns.Zone) Reply {
 		return a.fail(dns.RCodeServFail)
 	}
 	a.reply.RCode = a.b.Header.RCode
+	a.reply.category = classifyReply(q.Type, &r, a.b.Header.RCode)
 	full := a.add(section, &r)
 	switch r.Kind {
 	case dns.Referral:
@@ -1473,14 +1590,38 @@ func (a *answer) truncated() Reply {
 }
 
 // sameAnswer returns what goes in Reply.Name.
-func sameAnswer(name dns.Name, r *dns.Result) dns.Name {
+func sameAnswer(name dns.Name, _ *dns.Zone, r *dns.Result) dns.Name {
 	switch {
 	case r.Kind == dns.NoName, r.Kind == dns.Referral, r.Kind == dns.Redirect:
-		return r.Set.Name // of the SOA, which is the one of the zone, or of the NS/DNAME
+		return r.Set.Name // of the SOA, NS, or DNAME
 	case r.Wildcard:
 		return r.Encloser
 	default:
 		return name
+	}
+}
+
+// classifyReply maps a resolved DNS response to its semantic RRL category (specs/005, F16, D-0063).
+func classifyReply(qtype dns.Type, r *dns.Result, rcode dns.RCode) rrlCategory {
+	switch {
+	case rcode == dns.RCodeNXDomain:
+		return rrlNXDomain
+	case rcode != dns.RCodeNoError:
+		return rrlError
+	case r != nil && r.Kind == dns.Referral:
+		return rrlReferral
+	case qtype == dns.TypeANY:
+		return rrlAny
+	case qtype == dns.TypeRRSIG:
+		return rrlRRSIG
+	case r != nil && r.Wildcard:
+		return rrlWildcard
+	case r != nil && r.Kind == dns.NoData:
+		return rrlNoData
+	case qtype == dns.TypeDNSKEY:
+		return rrlDNSKEY
+	default:
+		return rrlPositive
 	}
 }
 
@@ -1496,7 +1637,7 @@ func bare(buf, msg []byte, rcode dns.RCode) Reply {
 	const keep = 0x79 // the operation and RD
 	buf[2] = 0x80 | msg[2]&keep
 	buf[3] = byte(rcode & 0xf)
-	return Reply{Message: buf, RCode: rcode}
+	return Reply{Message: buf, RCode: rcode, category: rrlError}
 }
 
 // recordCount returns how many records the header of msg declares.

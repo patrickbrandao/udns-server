@@ -70,10 +70,25 @@ type conn struct {
 	mu      sync.Mutex
 	answers []job // to send
 	sending bool
+	writeMu sync.Mutex     // serializes framed writes across coalesced DoT replies and multiplexed XoT streams (F16)
+	xfrWG   sync.WaitGroup // waits for concurrent pipelined/multiplexed XoT transfer goroutines (F16)
 
 	// These are of connTable.
 	place *list.Element // nil when the connection is no longer there
 	held  int
+}
+
+// lockedFrameWriter writes each XFR response frame atomically under c.writeMu so multiple
+// pipelined/multiplexed XoT transfers on the same TLS connection never interleave mid-message.
+type lockedFrameWriter struct {
+	c *conn
+}
+
+func (w *lockedFrameWriter) Write(p []byte) (int, error) {
+	w.c.writeMu.Lock()
+	defer w.c.writeMu.Unlock()
+	_ = w.c.stream.SetWriteDeadline(w.c.l.tuning.now().Add(defaultTransferTimeout))
+	return w.c.stream.Write(p)
 }
 
 func (c *conn) transport() Transport {
@@ -120,11 +135,25 @@ func (l *Listener) accept(ln acceptor, tlsCfg *tls.Config) {
 				msg = "cannot accept DNS connections over DoT; trying again"
 			}
 			l.report(&l.acceptErrors, log.LevelError, msg, log.Err(err))
-			// Without file descriptors, the new connection takes the place of another one, as at
-			// the limit of connections. If that is not enough, something else takes them.
-			if isNoDescriptor(err) && l.conns.makeRoom() && pause == 0 {
-				pause = backoff(minBackoff)
-				continue
+			// Without file descriptors, evict an idle connection and apply slowaccept pause
+			// (specs/005, F16, D-0063) to prevent CPU spin and descriptor thrashing.
+			if isNoDescriptor(err) {
+				if l.tuning.slowAccept > 0 {
+					l.conns.makeRoom()
+					if pause < backoff(l.tuning.slowAccept) {
+						pause = backoff(l.tuning.slowAccept)
+					} else {
+						pause = min(pause*2, backoff(maxBackoff))
+					}
+					if !l.tuning.sleep(time.Duration(pause), l.closing) {
+						return
+					}
+					continue
+				}
+				if l.conns.makeRoom() && pause == 0 {
+					pause = backoff(minBackoff)
+					continue
+				}
 			}
 			if !l.wait(&pause) {
 				return
@@ -189,7 +218,7 @@ func (c *conn) handshake() (ok, abrupt bool) {
 
 	timeout := c.l.tuning.handshake
 	if timeout <= 0 {
-		timeout = c.l.tuning.idle
+		timeout = c.l.conns.effectiveIdle()
 	}
 	_ = c.tcp.SetDeadline(c.l.tuning.now().Add(timeout))
 	if c.stopping.Load() {
@@ -223,7 +252,7 @@ func (c *conn) serve() {
 			return
 		}
 	} else if c.l.isProxyTrusted(c.peer) {
-		_ = c.stream.SetReadDeadline(c.l.tuning.now().Add(c.l.tuning.idle))
+		_ = c.stream.SetReadDeadline(c.l.tuning.now().Add(c.l.conns.effectiveIdle()))
 		stream, client, err := readProxyStream(c.stream, netip.AddrPortFrom(c.source, c.port))
 		if err != nil {
 			c.abort()
@@ -236,7 +265,8 @@ func (c *conn) serve() {
 	}
 	for {
 		// The limit is for the whole message: it does not start again with each byte.
-		_ = c.stream.SetReadDeadline(c.l.tuning.now().Add(c.l.tuning.idle))
+		// Drops adaptively to tcp_overload_timeout when active connections exceed 50% (F16).
+		_ = c.stream.SetReadDeadline(c.l.tuning.now().Add(c.l.conns.effectiveIdle()))
 		if c.stopping.Load() { // after the line above, which undoes what stopReading does
 			break
 		}
@@ -246,13 +276,32 @@ func (c *conn) serve() {
 		}
 		c.l.conns.used(c)
 		if c.l.tcpStreamHandler != nil && isXFRMessage(j.msg) {
-			// Drain any in-flight pipelined replies so XFR stream writes never interleave on c.stream.
+			if c.transport() == DoT {
+				// XoT pipelining & multiplexing (RFC 9103 §7, specs/019, F16, D-0063):
+				// run concurrent XFR streams on the same TLS connection using atomic per-frame locking.
+				c.slots <- struct{}{}
+				c.xfrWG.Add(1)
+				msgBuf := j.buf
+				msgSlice := j.msg
+				go func() {
+					defer func() {
+						c.l.conns.give(c, msgBuf)
+						<-c.slots
+						c.xfrWG.Done()
+					}()
+					c.l.tcpStreamHandler(context.Background(), &lockedFrameWriter{c: c}, msgSlice, c.source, DoT)
+				}()
+				continue
+			}
+			// Plain TCP XFR: drain in-flight pipelined replies so XFR frames stay ordered on c.stream.
 			for range cap(c.slots) {
 				c.slots <- struct{}{}
 			}
+			c.writeMu.Lock()
 			_ = c.stream.SetWriteDeadline(c.l.tuning.now().Add(defaultTransferTimeout))
 			c.l.tcpStreamHandler(context.Background(), c.stream, j.msg, c.source, c.transport())
 			_ = c.stream.SetWriteDeadline(time.Time{})
+			c.writeMu.Unlock()
 			for range cap(c.slots) {
 				<-c.slots
 			}
@@ -292,6 +341,7 @@ func (c *conn) serve() {
 		}
 		c.l.jobs <- j
 	}
+	c.xfrWG.Wait()
 	for range cap(c.slots) { // until every answer is sent
 		c.slots <- struct{}{}
 	}
@@ -303,7 +353,7 @@ func (c *conn) serve() {
 // do that. So the connection stays in the table until the client has everything, or until it took
 // longer than it may: then the system forgets the rest.
 func (c *conn) finish() {
-	_ = c.tcp.SetWriteDeadline(c.l.tuning.now().Add(c.l.tuning.idle))
+	_ = c.tcp.SetWriteDeadline(c.l.tuning.now().Add(c.l.conns.effectiveIdle()))
 	if c.tls != nil {
 		_ = c.tls.CloseWrite()
 	}
@@ -448,9 +498,11 @@ func (c *conn) reply(r Reply, start time.Time, t *tally) {
 	}
 }
 
-// send sends the answers, each with its length in a single segment (RFC 7766, section 8), until
-// there are none.
+// send sends the queued answers using coalesced writev (net.Buffers) on TCP and per-answer
+// writeMu-serialized writes on DoT or non-TCPConns (RFC 7766 §8; specs/005, F16, D-0063).
 func (c *conn) send() {
+	var batch []job
+	var bufs net.Buffers
 	for {
 		c.mu.Lock()
 		if len(c.answers) == 0 {
@@ -458,19 +510,48 @@ func (c *conn) send() {
 			c.mu.Unlock()
 			return
 		}
-		a := c.answers[0]
-		c.answers = c.answers[1:]
+		batch = append(batch[:0], c.answers...)
+		c.answers = c.answers[:0]
 		c.mu.Unlock()
 
-		_ = c.stream.SetWriteDeadline(c.l.tuning.now().Add(c.l.tuning.idle))
-		if _, err := c.stream.Write(a.msg); err != nil {
+		var err error
+		sent := 0
+		if tcpConn, ok := c.stream.(*net.TCPConn); ok {
+			c.writeMu.Lock()
+			_ = tcpConn.SetWriteDeadline(c.l.tuning.now().Add(c.l.conns.effectiveIdle() * time.Duration(len(batch))))
+			bufs = bufs[:0]
+			for i := range batch {
+				bufs = append(bufs, batch[i].msg)
+			}
+			_, err = bufs.WriteTo(tcpConn)
+			c.writeMu.Unlock()
+			if err == nil {
+				sent = len(batch)
+			}
+		} else {
+			for i := range batch {
+				c.writeMu.Lock()
+				_ = c.stream.SetWriteDeadline(c.l.tuning.now().Add(c.l.conns.effectiveIdle()))
+				_, err = c.stream.Write(batch[i].msg)
+				c.writeMu.Unlock()
+				if err != nil {
+					break
+				}
+				sent++
+			}
+		}
+
+		for i := range sent {
+			batch[i].tally.add(batch[i].typ, batch[i].rcode, batch[i].took)
+		}
+		if err != nil {
 			c.abort() // the other answers fail at once
 			c.l.conns.remove(c)
-		} else {
-			a.tally.add(a.typ, a.rcode, a.took)
 		}
-		c.l.conns.give(c, a.buf)
-		<-c.slots
+		for i := range batch {
+			c.l.conns.give(c, batch[i].buf)
+			<-c.slots
+		}
 	}
 }
 
@@ -480,6 +561,8 @@ func (c *conn) send() {
 // Without memory, it is the one that takes the most.
 type connTable struct {
 	tuning tuning
+
+	overloaded atomic.Bool // true when active connections exceed 50% of tuning.conns (F16)
 
 	mu      sync.Mutex
 	conns   list.List // of *conn, the longest without use first
@@ -492,6 +575,15 @@ type connTable struct {
 
 func newConnTable(t tuning) *connTable {
 	return &connTable{tuning: t, sources: make(map[netip.Prefix]int)}
+}
+
+// effectiveIdle returns the normal idle timeout, or tuning.overloadIdle when active TCP/DoT
+// connections exceed 50% of tuning.conns (specs/005, F16, D-0063).
+func (t *connTable) effectiveIdle() time.Duration {
+	if t.overloaded.Load() && t.tuning.overloadIdle > 0 && t.tuning.overloadIdle < t.tuning.idle {
+		return t.tuning.overloadIdle
+	}
+	return t.tuning.idle
 }
 
 // connSource returns what counts as one source of connections. Many clients may share an IPv4 /24,
@@ -568,6 +660,7 @@ func (t *connTable) add(c *conn) (added, evicted bool) {
 	}
 	t.sources[source]++
 	c.place = t.conns.PushBack(c)
+	t.overloaded.Store(t.tuning.conns > 0 && t.conns.Len() > t.tuning.conns/2)
 	return true, evicted
 }
 
@@ -613,6 +706,7 @@ func (t *connTable) drop(c *conn) {
 	if t.sources[source]--; t.sources[source] == 0 {
 		delete(t.sources, source)
 	}
+	t.overloaded.Store(t.tuning.conns > 0 && t.conns.Len() > t.tuning.conns/2)
 }
 
 func (t *connTable) remove(c *conn) {

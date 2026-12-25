@@ -183,6 +183,13 @@ var samples = map[string]func(x *tester, who actor, n int) call{
 			body:    map[string]any{"enabled": n%2 == 0},
 		}
 	},
+	"setZoneOptions": func(x *tester, _ actor, n int) call {
+		return call{
+			path:    "/zones/example.com/options",
+			ifMatch: x.zone("example.com").Version.String(),
+			body:    map[string]any{"confine_to_zone": n%2 == 0, "report_channel": nil},
+		}
+	},
 	"setZoneTransfer": func(x *tester, _ actor, _ int) call {
 		return call{
 			path:    "/zones/example.com/transfer",

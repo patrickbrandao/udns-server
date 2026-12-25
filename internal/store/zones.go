@@ -24,6 +24,8 @@ type zoneCopies struct {
 	served          *dns.Zones                   // the ones of the default view
 	views           map[dns.Name][]ViewRule      // lower-case zone name -> active named views sorted by (Priority ASC, Name ASC)
 	ecsZones        map[dns.Name]bool            // lower-case zone name -> true when ecs_enabled=true (D-0060)
+	confineZones    map[dns.Name]bool            // lower-case zone name -> per-zone confine_to_zone override (F16, D-0063)
+	reportChannels  map[dns.Name]dns.Name        // lower-case zone name -> per-zone RFC 9567 agent domain override (root=disabled, F16)
 	secondaryStatus map[dns.Name]SecondaryStatus // lower-case zone name -> operational state for secondary zones (D-0062)
 	hasCountryViews bool
 }
@@ -95,6 +97,8 @@ func newZoneCopies(zones map[Key]*zoneCopy) *zoneCopies {
 	var served []*dns.Zone
 	var views map[dns.Name][]ViewRule
 	var ecsZones map[dns.Name]bool
+	var confineZones map[dns.Name]bool
+	var reportChannels map[dns.Name]dns.Name
 	var secStatus map[dns.Name]SecondaryStatus
 	hasCountryViews := false
 	for k, c := range zones {
@@ -123,6 +127,22 @@ func newZoneCopies(zones map[Key]*zoneCopy) *zoneCopies {
 					ecsZones = map[dns.Name]bool{}
 				}
 				ecsZones[k.Zone] = true
+			}
+			if c.head.hasConfineOverride {
+				if confineZones == nil {
+					confineZones = map[dns.Name]bool{}
+				}
+				confineZones[k.Zone] = c.head.confineToZone
+			}
+			if c.head.hasReportChannelOverride {
+				if reportChannels == nil {
+					reportChannels = map[dns.Name]dns.Name{}
+				}
+				if c.head.reportChannel == "" {
+					reportChannels[k.Zone] = dns.Name{}
+				} else if agent, err := dns.ParseName(c.head.reportChannel); err == nil && !agent.IsRoot() {
+					reportChannels[k.Zone] = agent.Lower()
+				}
 			}
 			continue
 		}
@@ -154,6 +174,8 @@ func newZoneCopies(zones map[Key]*zoneCopy) *zoneCopies {
 		served:          dns.NewZones(served),
 		views:           views,
 		ecsZones:        ecsZones,
+		confineZones:    confineZones,
+		reportChannels:  reportChannels,
 		secondaryStatus: secStatus,
 		hasCountryViews: hasCountryViews,
 	}
@@ -400,14 +422,20 @@ func (r *renewal) copies() *zoneCopies {
 		return r.current
 	}
 	viewsTouched := slices.ContainsFunc(r.renewed, func(z renewedZone) bool { return z.key.View != "" })
-	disabledChanged := false
+	metaChanged := false
 	for k, after := range r.zones {
-		if before := r.current.zones[k]; before != nil && before.head.disabled != after.head.disabled {
-			disabledChanged = true
+		if before := r.current.zones[k]; before != nil &&
+			(before.head.disabled != after.head.disabled ||
+				before.head.ecsEnabled != after.head.ecsEnabled ||
+				before.head.hasConfineOverride != after.head.hasConfineOverride ||
+				before.head.confineToZone != after.head.confineToZone ||
+				before.head.hasReportChannelOverride != after.head.hasReportChannelOverride ||
+				before.head.reportChannel != after.head.reportChannel) {
+			metaChanged = true
 			break
 		}
 	}
-	if !viewsTouched && !disabledChanged && len(r.zones) == len(r.current.zones) && !slices.ContainsFunc(r.renewed, func(z renewedZone) bool { return z.before == nil }) {
+	if !viewsTouched && !metaChanged && len(r.zones) == len(r.current.zones) && !slices.ContainsFunc(r.renewed, func(z renewedZone) bool { return z.before == nil }) {
 		var served []*dns.Zone // the ones that are not the same
 		for _, z := range r.renewed {
 			if z.key.View == "" && z.before.served != z.after.served {
@@ -418,6 +446,10 @@ func (r *renewal) copies() *zoneCopies {
 			zones:           r.zones,
 			served:          r.current.served,
 			views:           r.current.views,
+			ecsZones:        r.current.ecsZones,
+			confineZones:    r.current.confineZones,
+			reportChannels:  r.current.reportChannels,
+			secondaryStatus: r.current.secondaryStatus,
 			hasCountryViews: r.current.hasCountryViews,
 		}
 		if len(served) > 0 {

@@ -2,7 +2,7 @@
 
 `udns-server` supports encrypted authoritative DNS queries natively over **DNS over TLS (DoT, RFC 7858)**, **DNS over HTTPS (DoH, RFC 8484 over HTTP/1.1, HTTP/2 and HTTP/3 RFC 9114)**, and **DNS over QUIC (DoQ, RFC 9250)**. All reuse the server's existing TLS certificate (PEM files or ACME) with zero-downtime hot-reload.
 
-Answers over DoT, DoH (H1/H2/H3) and DoQ are identical to UDP and TCP — including DNSSEC signatures, EDNS(0)/ECS, TSIG, named views, and `REFUSED` for unhosted zones.
+Answers over DoT, DoH (H1/H2/H3) and DoQ are identical to UDP and TCP — including DNSSEC signatures, EDNS(0)/ECS, TSIG, named views, and `REFUSED` for unhosted zones. When a client sends an EDNS(0) Padding option (RFC 7830 / RFC 8467, option code `12`) over an encrypted transport (DoT, DoH, or DoQ), `udns-server` pads responses to multiples of `468` bytes; plain UDP and TCP never apply padding.
 
 ## DNS over TLS (DoT — RFC 7858)
 

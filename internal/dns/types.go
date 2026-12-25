@@ -72,6 +72,9 @@ const (
 	TypeZONEMD     Type = 63
 	TypeSVCB       Type = 64
 	TypeHTTPS      Type = 65
+	TypeDSYNC      Type = 66 // RFC 9859 (F16)
+	TypeHHIT       Type = 67 // RFC 9886 (F16)
+	TypeBRID       Type = 68 // RFC 9886 (F16)
 	TypeSPF        Type = 99
 	TypeUINFO      Type = 100
 	TypeUID        Type = 101
@@ -83,6 +86,7 @@ const (
 	TypeLP         Type = 107
 	TypeEUI48      Type = 108
 	TypeEUI64      Type = 109
+	TypeNXNAME     Type = 128 // RFC 9824 meta-type in NSEC bitmaps (F16)
 	TypeTKEY       Type = 249
 	TypeTSIG       Type = 250
 	TypeIXFR       Type = 251
@@ -113,10 +117,11 @@ var typeNames = map[Type]string{
 	TypeNSEC: "NSEC", TypeDNSKEY: "DNSKEY", TypeDHCID: "DHCID", TypeNSEC3: "NSEC3",
 	TypeNSEC3PARAM: "NSEC3PARAM", TypeTLSA: "TLSA", TypeSMIMEA: "SMIMEA", TypeHIP: "HIP",
 	TypeCDS: "CDS", TypeCDNSKEY: "CDNSKEY", TypeOPENPGPKEY: "OPENPGPKEY", TypeCSYNC: "CSYNC",
-	TypeZONEMD: "ZONEMD", TypeSVCB: "SVCB", TypeHTTPS: "HTTPS", TypeSPF: "SPF",
+	TypeZONEMD: "ZONEMD", TypeSVCB: "SVCB", TypeHTTPS: "HTTPS",
+	TypeDSYNC: "DSYNC", TypeHHIT: "HHIT", TypeBRID: "BRID", TypeSPF: "SPF",
 	TypeUINFO: "UINFO", TypeUID: "UID", TypeGID: "GID", TypeUNSPEC: "UNSPEC",
 	TypeNID: "NID", TypeL32: "L32", TypeL64: "L64", TypeLP: "LP", TypeEUI48: "EUI48",
-	TypeEUI64: "EUI64", TypeTKEY: "TKEY", TypeTSIG: "TSIG", TypeIXFR: "IXFR", TypeAXFR: "AXFR",
+	TypeEUI64: "EUI64", TypeNXNAME: "NXNAME", TypeTKEY: "TKEY", TypeTSIG: "TSIG", TypeIXFR: "IXFR", TypeAXFR: "AXFR",
 	TypeMAILB: "MAILB", TypeMAILA: "MAILA", TypeANY: "ANY", TypeURI: "URI", TypeCAA: "CAA",
 	TypeAVC: "AVC", TypeAMTRELAY: "AMTRELAY", TypeRESINFO: "RESINFO", TypeWALLET: "WALLET",
 	TypeTA: "TA", TypeDLV: "DLV",

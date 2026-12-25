@@ -61,6 +61,7 @@ type Store interface {
 	SetSwitch(ctx context.Context, name store.SwitchName, expectedVersion uint64, enabled bool, until *time.Time) (store.SwitchState, error)
 	SetZoneQueryLog(ctx context.Context, c store.ZoneQueryLogChange) (store.Result, error)
 	SetZoneECS(ctx context.Context, c store.ZoneECSChange) (store.Result, error)
+	SetZoneOptions(ctx context.Context, c store.ZoneOptionsChange) (store.Result, error)
 	SetZoneTransferConfig(ctx context.Context, c store.ZoneTransferChange) (store.Result, error)
 	SetCatalogMembers(ctx context.Context, c store.CatalogMembersChange) (store.Result, error)
 	SecondaryState(ctx context.Context, zone dns.Name) (store.SecondaryState, bool, error)

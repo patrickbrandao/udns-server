@@ -240,6 +240,8 @@ type ServedSnapshot struct {
 	Zones           *dns.Zones
 	views           map[dns.Name][]ViewRule
 	ecsZones        map[dns.Name]bool
+	confineZones    map[dns.Name]bool
+	reportChannels  map[dns.Name]dns.Name
 	secondaryStatus map[dns.Name]SecondaryStatus
 }
 
@@ -259,6 +261,27 @@ func (s ServedSnapshot) ECSEnabled(zone dns.Name) bool {
 		return false
 	}
 	return s.ecsZones[zone.Lower()]
+}
+
+// ConfineToZone returns the per-zone confine_to_zone override for zone, if set (F16, D-0063).
+// When hasOverride is false, callers apply the server's global dns.confine_to_zone setting.
+func (s ServedSnapshot) ConfineToZone(zone dns.Name) (val, hasOverride bool) {
+	if len(s.confineZones) == 0 {
+		return false, false
+	}
+	val, hasOverride = s.confineZones[zone.Lower()]
+	return val, hasOverride
+}
+
+// ReportChannel returns the per-zone RFC 9567 monitoring agent domain override for zone (F16, D-0063).
+// When hasOverride is false, callers apply the server's global dns.report_channel setting.
+// When hasOverride is true and agent.IsRoot() is true, reporting is explicitly disabled for this zone.
+func (s ServedSnapshot) ReportChannel(zone dns.Name) (agent dns.Name, hasOverride bool) {
+	if len(s.reportChannels) == 0 {
+		return dns.Name{}, false
+	}
+	agent, hasOverride = s.reportChannels[zone.Lower()]
+	return agent, hasOverride
 }
 
 // SecondaryStatusFor returns the SecondaryStatus of the deepest secondary zone enclosing qname,
@@ -290,6 +313,8 @@ func (s *Store) ServedSnapshot() ServedSnapshot {
 		Zones:           c.served,
 		views:           c.views,
 		ecsZones:        c.ecsZones,
+		confineZones:    c.confineZones,
+		reportChannels:  c.reportChannels,
 		secondaryStatus: c.secondaryStatus,
 	}
 }

@@ -110,6 +110,12 @@ type CatalogGroupProfile struct {
 	ZoneMDValidation string                  `json:"zonemd_validation,omitempty"` // "disabled", "warn", "enforce"
 	UpdateForwarding *UpdateForwardingPolicy `json:"update_forwarding,omitempty"`
 	MinimumRefresh   int                     `json:"minimum_refresh,omitempty"`
+	MinRefresh       int                     `json:"min_refresh,omitempty"`
+	MaxRefresh       int                     `json:"max_refresh,omitempty"`
+	MinRetry         int                     `json:"min_retry,omitempty"`
+	MaxRetry         int                     `json:"max_retry,omitempty"`
+	MinExpire        int                     `json:"min_expire,omitempty"`
+	MaxExpire        int                     `json:"max_expire,omitempty"`
 }
 
 // CatalogMember represents one member zone of a Catalog Producer zone (RFC 9432 v2).
@@ -129,6 +135,12 @@ type ZoneTransferConfig struct {
 	ZoneMDValidation string                         `json:"zonemd_validation,omitempty"` // "disabled", "warn", "enforce"
 	UpdateForwarding *UpdateForwardingPolicy        `json:"update_forwarding,omitempty"`
 	MinimumRefresh   int                            `json:"minimum_refresh,omitempty"`
+	MinRefresh       int                            `json:"min_refresh,omitempty"`
+	MaxRefresh       int                            `json:"max_refresh,omitempty"`
+	MinRetry         int                            `json:"min_retry,omitempty"`
+	MaxRetry         int                            `json:"max_retry,omitempty"`
+	MinExpire        int                            `json:"min_expire,omitempty"`
+	MaxExpire        int                            `json:"max_expire,omitempty"`
 	GroupProfiles    map[string]CatalogGroupProfile `json:"group_profiles,omitempty"`
 	OwnerCatalog     string                         `json:"owner_catalog,omitempty"`
 	CatalogUID       string                         `json:"catalog_uid,omitempty"`
@@ -191,8 +203,33 @@ func ValidateTransferConfig(kind ZoneKind, cfg *ZoneTransferConfig) error {
 	default:
 		return fmt.Errorf("invalid zonemd_validation %q: %w", cfg.ZoneMDValidation, ErrInvalidInput)
 	}
-	if cfg.MinimumRefresh < 0 {
-		return fmt.Errorf("minimum_refresh must not be negative: %w", ErrInvalidInput)
+	if err := validateSOABounds("refresh", max(cfg.MinRefresh, cfg.MinimumRefresh), cfg.MaxRefresh); err != nil {
+		return err
+	}
+	if cfg.MinimumRefresh < 0 || cfg.MinRefresh < 0 || cfg.MaxRefresh < 0 ||
+		cfg.MinRetry < 0 || cfg.MaxRetry < 0 || cfg.MinExpire < 0 || cfg.MaxExpire < 0 {
+		return fmt.Errorf("SOA timer limits must not be negative: %w", ErrInvalidInput)
+	}
+	if err := validateSOABounds("retry", cfg.MinRetry, cfg.MaxRetry); err != nil {
+		return err
+	}
+	if err := validateSOABounds("expire", cfg.MinExpire, cfg.MaxExpire); err != nil {
+		return err
+	}
+	for g, gp := range cfg.GroupProfiles {
+		if gp.MinimumRefresh < 0 || gp.MinRefresh < 0 || gp.MaxRefresh < 0 ||
+			gp.MinRetry < 0 || gp.MaxRetry < 0 || gp.MinExpire < 0 || gp.MaxExpire < 0 {
+			return fmt.Errorf("group %q SOA timer limits must not be negative: %w", g, ErrInvalidInput)
+		}
+		if err := validateSOABounds("refresh", max(gp.MinRefresh, gp.MinimumRefresh), gp.MaxRefresh); err != nil {
+			return err
+		}
+		if err := validateSOABounds("retry", gp.MinRetry, gp.MaxRetry); err != nil {
+			return err
+		}
+		if err := validateSOABounds("expire", gp.MinExpire, gp.MaxExpire); err != nil {
+			return err
+		}
 	}
 	if cfg.UpdateForwarding != nil {
 		for _, c := range cfg.UpdateForwarding.AllowCIDRs {
@@ -205,6 +242,13 @@ func ValidateTransferConfig(kind ZoneKind, cfg *ZoneTransferConfig) error {
 		default:
 			return fmt.Errorf("invalid update_forwarding transport %q: %w", cfg.UpdateForwarding.Transport, ErrInvalidInput)
 		}
+	}
+	return nil
+}
+
+func validateSOABounds(name string, lo, hi int) error {
+	if lo > 0 && hi > 0 && lo > hi {
+		return fmt.Errorf("min_%s (%d) must not exceed max_%s (%d): %w", name, lo, name, hi, ErrInvalidInput)
 	}
 	return nil
 }

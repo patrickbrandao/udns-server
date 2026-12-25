@@ -192,16 +192,28 @@ func TestF15CLIZoneResyncAndNotify(t *testing.T) {
 	cfgPath := filepath.Join(dir, "config.yaml")
 	dataDir := filepath.Join(dir, "data")
 	var lc net.ListenConfig
-	pc, err := lc.ListenPacket(t.Context(), "udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	var dnsPort int
+	for range 32 {
+		ln, lerr := lc.Listen(t.Context(), "tcp4", "127.0.0.1:0")
+		if lerr != nil {
+			t.Fatal(lerr)
+		}
+		ta, ok := ln.Addr().(*net.TCPAddr)
+		if !ok {
+			_ = ln.Close()
+			t.Fatal("expected *net.TCPAddr")
+		}
+		pc, perr := lc.ListenPacket(t.Context(), "udp4", fmt.Sprintf("127.0.0.1:%d", ta.Port))
+		_ = ln.Close()
+		if perr == nil {
+			dnsPort = ta.Port
+			_ = pc.Close()
+			break
+		}
 	}
-	ua, ok := pc.LocalAddr().(*net.UDPAddr)
-	if !ok {
-		t.Fatal("expected *net.UDPAddr")
+	if dnsPort == 0 {
+		t.Fatal("could not reserve free TCP+UDP port")
 	}
-	dnsPort := ua.Port
-	_ = pc.Close()
 	cfgYAML := fmt.Sprintf(`
 server:
   name: ns1.example.net

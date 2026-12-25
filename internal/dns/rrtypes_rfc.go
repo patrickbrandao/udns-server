@@ -12,17 +12,42 @@ import (
 
 // Additional RFC field errors (D-0054).
 const (
-	errCertType = reason("must be a number from 0 to 65535, or a CERT type mnemonic")
-	errEUI48    = reason("must be 6 hexadecimal bytes separated by hyphens, such as 00-00-5e-00-53-2a")
-	errEUI64    = reason("must be 8 hexadecimal bytes separated by hyphens (RFC 7043)")
-	errNodeID   = reason("must be 4 groups of 1 to 4 hexadecimal digits separated by colons")
-	errLOC      = reason("invalid LOC coordinates or precision (RFC 1876)")
-	errAPL      = reason("must be [!]afi:address/prefix, with afi 1 (IPv4) or 2 (IPv6)")
-	errIPSECKEY = reason("invalid IPSECKEY gateway or algorithm (RFC 4025)")
-	errHIP      = reason("invalid HIP HIT, public key or rendezvous server (RFC 8005)")
-	errAMTRELAY = reason("invalid AMTRELAY discovery flag, type or relay (RFC 8777)")
-	errZONEMD   = reason("scheme must be 1 (Simple) and hash length must match the algorithm")
+	errCertType    = reason("must be a number from 0 to 65535, or a CERT type mnemonic")
+	errEUI48       = reason("must be 6 hexadecimal bytes separated by hyphens, such as 00-00-5e-00-53-2a")
+	errEUI64       = reason("must be 8 hexadecimal bytes separated by hyphens (RFC 7043)")
+	errNodeID      = reason("must be 4 groups of 1 to 4 hexadecimal digits separated by colons")
+	errLOC         = reason("invalid LOC coordinates or precision (RFC 1876)")
+	errAPL         = reason("must be [!]afi:address/prefix, with afi 1 (IPv4) or 2 (IPv6)")
+	errIPSECKEY    = reason("invalid IPSECKEY gateway or algorithm (RFC 4025)")
+	errHIP         = reason("invalid HIP HIT, public key or rendezvous server (RFC 8005)")
+	errAMTRELAY    = reason("invalid AMTRELAY discovery flag, type or relay (RFC 8777)")
+	errZONEMD      = reason("scheme must be 1 (Simple) and hash length must match the algorithm")
+	errDSYNCScheme = reason("must be a number from 0 to 255, or NOTIFY (RFC 9859)")
 )
+
+var dsyncSchemes = map[string]uint8{
+	"NOTIFY": 1,
+}
+
+func appendDSYNCScheme(dst []byte, s string) ([]byte, error) {
+	if len(s) <= 8 {
+		if v, ok := dsyncSchemes[upper(s)]; ok {
+			return append(dst, v), nil
+		}
+	}
+	v, err := strconv.ParseUint(s, 10, 8)
+	if err != nil {
+		return nil, errDSYNCScheme
+	}
+	return append(dst, uint8(v)), nil
+}
+
+func appendDSYNCSchemeText(dst []byte, v uint8) []byte {
+	if v == 1 {
+		return append(dst, "NOTIFY"...)
+	}
+	return strconv.AppendUint(dst, uint64(v), 10)
+}
 
 var certTypes = map[string]uint16{
 	"PKIX": 1, "SPKI": 2, "PGP": 3, "IPKIX": 4, "ISPKI": 5, "IPGP": 6,

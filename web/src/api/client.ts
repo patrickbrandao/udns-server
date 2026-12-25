@@ -39,6 +39,7 @@ import type {
   ViewUpdate,
   Zone,
   ZoneEcsChange,
+  ZoneOptionsChange,
   ZoneRole,
   ZoneSwitchChange,
   ZoneTransferChange,
@@ -478,6 +479,11 @@ export const api = {
     }),
   setZoneEcs: (zone: Zone, change: ZoneEcsChange) =>
     call(shapes.isZone, "PUT", `${zonePath(zone.name)}/ecs`, {
+      body: change,
+      version: zone.version,
+    }),
+  setZoneOptions: (zone: Zone, change: ZoneOptionsChange) =>
+    call(shapes.isZone, "PUT", `${zonePath(zone.name)}/options`, {
       body: change,
       version: zone.version,
     }),

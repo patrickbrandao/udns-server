@@ -27,6 +27,16 @@ import (
 )
 
 const (
+	// defaultUDPBatchSize is the default recvmmsg/sendmmsg batch size on Linux (specs/016, F16).
+	defaultUDPBatchSize = 64
+	// defaultTCPOverloadTimeout is the adaptive idle timeout used when active TCP/DoT connections
+	// exceed 50% of the connection limit (specs/005, specs/016, F16).
+	defaultTCPOverloadTimeout = 500 * time.Millisecond
+	// defaultSlowAcceptPause is the brief pause applied on EMFILE/ENFILE accept errors (F16).
+	defaultSlowAcceptPause = 50 * time.Millisecond
+)
+
+const (
 	// tcpWorkers is the number of goroutines that read and answer the messages of every TCP
 	// connection. Reading a message may take 64 KB of stack, and a goroutine keeps what its
 	// stack grew to: with a fixed number of them, 1000 hostile connections do not take 64 MB.
@@ -90,6 +100,19 @@ type Options struct {
 	// ProxyProtocol lists the trusted L4 proxies allowed to prepend PROXY Protocol v1/v2
 	// headers on UDP and TCP sockets (D-0056). Never applies to DoT.
 	ProxyProtocol []netip.Prefix
+	// ReusePort enables multiple SO_REUSEPORT UDP sockets per CPU on Linux (F16, D-0063).
+	ReusePort bool
+	// UDPBatchSize controls recvmmsg/sendmmsg batch size (default 64, F16, D-0063).
+	UDPBatchSize int
+	// IPFreebind enables IP_FREEBIND/IPV6_FREEBIND on Linux DNS sockets for anycast VIPs (F16).
+	IPFreebind bool
+	// UDPRcvBuf and UDPSndBuf configure UDP socket buffers in bytes (0 = 2 MiB default, F16).
+	UDPRcvBuf int
+	UDPSndBuf int
+	// TCPFastOpen enables TCP_FASTOPEN on Linux TCP/DoT listening sockets (F16).
+	TCPFastOpen bool
+	// TCPOverloadTimeout is the adaptive idle timeout when TCP/DoT connections exceed 50% (F16).
+	TCPOverloadTimeout time.Duration
 }
 
 // tuning has the limits that specs/005 fixes and the clock, which the tests change. A Listener asks for
@@ -100,6 +123,8 @@ type tuning struct {
 	pipeline               int           // queries of one connection whose answers were not sent yet
 	held                   int           // bytes of the buffers of all connections
 	idle                   time.Duration // to receive a whole message, and to send an answer
+	overloadIdle           time.Duration // adaptive idle timeout when active conns > 50% (F16)
+	slowAccept             time.Duration // brief pause on EMFILE/ENFILE accept errors (F16)
 	handshake              time.Duration // to complete a TLS handshake on DoT; zero uses idle
 	dotHandshakes          int           // concurrent DoT TLS handshakes globally; zero uses dotMaxConcurrentHandshakes
 	dotHandshakesPerSource int           // concurrent DoT TLS handshakes per source; zero uses dotMaxHandshakesPerSource
@@ -113,6 +138,7 @@ type tuning struct {
 func defaultTuning() tuning {
 	return tuning{
 		conns: 1000, perSource: 50, pipeline: 16, held: 8 << 20, idle: 10 * time.Second,
+		overloadIdle: defaultTCPOverloadTimeout, slowAccept: defaultSlowAcceptPause,
 		dotHandshakes: dotMaxConcurrentHandshakes, dotHandshakesPerSource: dotMaxHandshakesPerSource,
 		updateWorkers: updateWorkers, updateQueue: updateQueue, updateQueuePerSource: updateQueuePerSource, now: time.Now, sleep: sleep,
 	}
@@ -204,6 +230,9 @@ type Listener struct {
 	tallies          []*tally // one for each goroutine that answers; they do not change after the start
 
 	udp              []*net.UDPConn
+	udpReusePort     bool
+	udpBatchSize     int
+	sockOpts         socketOptions
 	tcp              []*net.TCPListener
 	dot              []*net.TCPListener
 	doq              []*quic.Listener
@@ -289,14 +318,29 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 	if t.dotHandshakesPerSource <= 0 {
 		t.dotHandshakesPerSource = dotMaxHandshakesPerSource
 	}
+	if o.TCPOverloadTimeout > 0 {
+		t.overloadIdle = o.TCPOverloadTimeout
+	}
+	batchSize := o.UDPBatchSize
+	if batchSize <= 0 {
+		batchSize = defaultUDPBatchSize
+	}
+	useReusePort := o.ReusePort && runtime.GOOS == "linux"
+	sockOpts := socketOptions{
+		reusePort:   useReusePort,
+		ipFreebind:  o.IPFreebind,
+		udpRcvBuf:   o.UDPRcvBuf,
+		udpSndBuf:   o.UDPSndBuf,
+		tcpFastOpen: o.TCPFastOpen,
+	}
 	var tcpUpdateLim *limiter
 	if o.Address != "" {
-		tcpUpdateLim = newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now)
+		tcpUpdateLim = newLimiterWithLogger(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now, o.Logger)
 	}
 	var dotLim *limiter
 	var dotGate *dotHandshakeGate
 	if o.DoTAddress != "" {
-		dotLim = newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now)
+		dotLim = newLimiterWithLogger(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now, o.Logger)
 		dotGate = newDoTHandshakeGate(t.dotHandshakes, t.dotHandshakesPerSource)
 	}
 	var doqLim *limiter
@@ -304,13 +348,13 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 	var doqCtx context.Context
 	var doqCancel context.CancelFunc
 	if o.DoQAddress != "" {
-		doqLim = newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now)
+		doqLim = newLimiterWithLogger(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now, o.Logger)
 		doqTab = newDoQConnTable(t.conns, t.perSource)
 		doqCtx, doqCancel = context.WithCancel(context.WithoutCancel(ctx))
 	}
 	l := &Listener{
 		handler: o.Handler, log: o.Logger, tuning: t,
-		limiter:          newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now),
+		limiter:          newLimiterWithLogger(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now, o.Logger),
 		tcpUpdateLimiter: tcpUpdateLim,
 		dotLimiter:       dotLim,
 		dotHandshakeGate: dotGate,
@@ -319,6 +363,9 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 		doqStreamHandler: o.DoQStreamHandler,
 		tcpStreamHandler: o.TCPStreamHandler,
 		doqCancel:        doqCancel,
+		udpReusePort:     useReusePort,
+		udpBatchSize:     batchSize,
+		sockOpts:         sockOpts,
 		updateGate:       newUpdateQueueGate(t.updateQueuePerSource),
 		conns:            newConnTable(t),
 		jobs:             make(chan job),
@@ -361,10 +408,21 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 		udpTally := l.newTally(UDP)
 		l.workers.Go(func() { l.workUpdates(tcpTally, dotTally, udpTally) })
 	}
-	for _, c := range l.udp {
-		for range max(minUDPReaders, runtime.GOMAXPROCS(0)) {
+	if l.udpReusePort {
+		for _, c := range l.udp {
 			t := l.newTally(UDP)
-			l.producers.Go(func() { l.readUDP(c, t) })
+			l.producers.Go(func() { l.readUDPBatch(c, t) })
+		}
+	} else {
+		for _, c := range l.udp {
+			for range max(minUDPReaders, runtime.GOMAXPROCS(0)) {
+				t := l.newTally(UDP)
+				if runtime.GOOS == "linux" && l.udpBatchSize > 1 {
+					l.producers.Go(func() { l.readUDPBatch(c, t) })
+				} else {
+					l.producers.Go(func() { l.readUDP(c, t) })
+				}
+			}
 		}
 	}
 	for _, ln := range l.tcp {
@@ -483,7 +541,7 @@ func (l *Listener) openDoT(ctx context.Context, address string) error {
 }
 
 func (l *Listener) openDoTAddr(ctx context.Context, addr netip.AddrPort) error {
-	t, err := openTCP(ctx, addr, l.tuning.idle)
+	t, err := openTCPWithOpts(ctx, addr, l.tuning.idle, l.sockOpts)
 	if err != nil {
 		return err
 	}
@@ -501,7 +559,7 @@ func isNoFamily(err error) bool {
 }
 
 func (l *Listener) openAddr(ctx context.Context, addr netip.AddrPort) error {
-	u, err := openUDP(ctx, addr)
+	u, err := openUDPWithOpts(ctx, addr, l.sockOpts)
 	if err != nil {
 		return err
 	}
@@ -509,7 +567,17 @@ func (l *Listener) openAddr(ctx context.Context, addr netip.AddrPort) error {
 	if a, ok := u.LocalAddr().(*net.UDPAddr); ok {
 		addr = netip.AddrPortFrom(addr.Addr(), a.AddrPort().Port())
 	}
-	t, err := openTCP(ctx, addr, l.tuning.idle)
+	if l.udpReusePort {
+		extraSockets := max(minUDPReaders, runtime.GOMAXPROCS(0)) - 1
+		for range extraSockets {
+			u2, err2 := openUDPWithOpts(ctx, addr, l.sockOpts)
+			if err2 != nil {
+				break
+			}
+			l.udp = append(l.udp, u2)
+		}
+	}
+	t, err := openTCPWithOpts(ctx, addr, l.tuning.idle, l.sockOpts)
 	if err != nil {
 		return err
 	}
@@ -693,6 +761,205 @@ func (l *Listener) isProxyTrusted(addr netip.Addr) bool {
 		}
 	}
 	return false
+}
+
+// swapDrop removes element i from s in O(1) time by swapping it with the last element and
+// shrinking the slice (preserving backing buffers owned by each slot; specs/005, F16, D-0063).
+func swapDrop[T any](s []T, i int) []T {
+	last := len(s) - 1
+	if i != last {
+		s[i], s[last] = s[last], s[i]
+	}
+	return s[:last]
+}
+
+type udpBatchSlot struct {
+	rxBuf  []byte
+	oobBuf []byte
+	ansBuf []byte
+	trBuf  []byte
+	typ    dns.Type
+	rcode  dns.RCode
+	start  time.Time
+}
+
+// readUDPBatch reads and writes UDP datagrams in batches via Linux recvmmsg/sendmmsg with O(1)
+// swapDrop compaction for discarded packets (specs/005, F16, D-0063).
+func (l *Listener) readUDPBatch(c *net.UDPConn, t *tally) {
+	isV6 := false
+	if la, ok := c.LocalAddr().(*net.UDPAddr); ok {
+		isV6 = !la.AddrPort().Addr().Unmap().Is4()
+	}
+	if newUDPBatchConn == nil {
+		l.readUDP(c, t)
+		return
+	}
+	bc, ok := newUDPBatchConn(c, isV6)
+	if !ok {
+		l.readUDP(c, t)
+		return
+	}
+	l.runUDPBatchLoop(c, bc, t, l.udpBatchSize)
+}
+
+func (l *Listener) runUDPBatchLoop(raw datagrams, bc udpBatchConn, t *tally, batchSize int) {
+	if batchSize <= 0 {
+		batchSize = defaultUDPBatchSize
+	}
+	const rxCap = proxyV2MaxLen + MaxUDPSize + 1
+	rxFlat := make([]byte, batchSize*rxCap)
+	oobFlat := make([]byte, batchSize*controlLen)
+	ansFlat := make([]byte, batchSize*MaxUDPSize)
+	trFlat := make([]byte, batchSize*MaxUDPSize)
+
+	msgs := make([]udpBatchMsg, batchSize)
+	slots := make([]*udpBatchSlot, batchSize)
+	for i := range batchSize {
+		slots[i] = &udpBatchSlot{
+			rxBuf:  rxFlat[i*rxCap : (i+1)*rxCap],
+			oobBuf: oobFlat[i*controlLen : (i+1)*controlLen],
+			ansBuf: ansFlat[i*MaxUDPSize : (i+1)*MaxUDPSize],
+			trBuf:  trFlat[i*MaxUDPSize : (i+1)*MaxUDPSize],
+		}
+		msgs[i] = udpBatchMsg{
+			Payload: slots[i].rxBuf,
+			OOB:     slots[i].oobBuf,
+		}
+	}
+
+	var pause backoff
+	for {
+		n, err := bc.ReadBatch(msgs)
+		if err != nil {
+			if l.isClosing() {
+				return
+			}
+			l.report(&l.udpErrors, log.LevelError, "cannot receive DNS messages over UDP; trying again", log.Err(err))
+			if !l.wait(&pause) {
+				return
+			}
+			continue
+		}
+		pause = 0
+		if n <= 0 {
+			continue
+		}
+		batchStart := l.tuning.now()
+		outMsgs := msgs[:n]
+		outSlots := slots[:n]
+
+		for i := 0; i < len(outMsgs); {
+			m := &outMsgs[i]
+			sl := outSlots[i]
+			from := m.Addr
+			if !from.IsValid() {
+				outMsgs = swapDrop(outMsgs, i)
+				outSlots = swapDrop(outSlots, i)
+				continue
+			}
+			source, okCtrl := replyControl(m.OOB[:m.NN])
+			if !okCtrl {
+				outMsgs = swapDrop(outMsgs, i)
+				outSlots = swapDrop(outSlots, i)
+				continue
+			}
+			payload := sl.rxBuf[:m.N]
+			clientAddr := plainAddr(from.Addr())
+			clientPort := from.Port()
+			if l.isProxyTrusted(clientAddr) {
+				p, client, _, perr := parseProxyDatagram(payload, netip.AddrPortFrom(clientAddr, clientPort))
+				if perr != nil {
+					outMsgs = swapDrop(outMsgs, i)
+					outSlots = swapDrop(outSlots, i)
+					continue
+				}
+				payload = p
+				clientAddr = plainAddr(client.Addr())
+				clientPort = client.Port()
+			}
+			q := Query{Message: payload, Source: clientAddr, Port: clientPort, Transport: UDP}
+			var reply Reply
+			preCharged := false
+			if len(payload) <= MaxUDPSize && isUpdateMessage(q.Message) {
+				var allowed bool
+				preCharged, allowed = l.limiter.preAllow(q.Source)
+				if !allowed {
+					outMsgs = swapDrop(outMsgs, i)
+					outSlots = swapDrop(outSlots, i)
+					continue
+				}
+				if l.enqueueUDPUpdate(raw, source, from, q.Source, q.Message, batchStart, preCharged) {
+					outMsgs = swapDrop(outMsgs, i)
+					outSlots = swapDrop(outSlots, i)
+					continue
+				}
+				reply = bare(sl.ansBuf, q.Message, dns.RCodeServFail)
+			} else if len(payload) <= MaxUDPSize {
+				reply = l.respond(sl.ansBuf, q)
+			} else if _, herr := dns.CheckHeader(q.Message); !errors.Is(herr, dns.ErrResponse) {
+				reply = bare(sl.ansBuf, q.Message, dns.RCodeFormErr)
+			}
+			if reply.Message == nil {
+				if preCharged {
+					l.limiter.refund(q.Source)
+				}
+				outMsgs = swapDrop(outMsgs, i)
+				outSlots = swapDrop(outSlots, i)
+				continue
+			}
+			switch l.limiter.checkPreCharged(q.Source, &reply, preCharged) {
+			case drop:
+				outMsgs = swapDrop(outMsgs, i)
+				outSlots = swapDrop(outSlots, i)
+				continue
+			case truncate:
+				if reply.Message = truncateReply(sl.trBuf, &reply); reply.Message == nil {
+					outMsgs = swapDrop(outMsgs, i)
+					outSlots = swapDrop(outSlots, i)
+					continue
+				}
+			}
+			m.Payload = reply.Message
+			m.OOB = source
+			m.N = len(reply.Message)
+			m.NN = len(source)
+			sl.typ = reply.Type
+			sl.rcode = reply.RCode
+			sl.start = batchStart
+			i++
+		}
+
+		totalBatch := len(outMsgs)
+		for sent := 0; sent < totalBatch; {
+			k, werr := bc.WriteBatch(outMsgs[sent:])
+			if k > 0 {
+				doneAt := l.tuning.now()
+				// Amortize batch processing + sendmmsg time across all packets in the batch so
+				// udns_dns_answer_seconds reflects true per-answer server latency rather than
+				// multiplying batch latency by batch size.
+				perPkt := doneAt.Sub(batchStart) / time.Duration(totalBatch)
+				for j := sent; j < sent+k; j++ {
+					t.add(outSlots[j].typ, outSlots[j].rcode, perPkt)
+				}
+				sent += k
+			}
+			if werr != nil {
+				// Skip the failing destination packet and continue sending remaining replies.
+				if k == 0 {
+					sent++
+				}
+			}
+		}
+
+		// Restore rx/oob buffers for the n slots used in this batch.
+		for i := range n {
+			msgs[i].Payload = slots[i].rxBuf
+			msgs[i].OOB = slots[i].oobBuf
+			msgs[i].Addr = netip.AddrPort{}
+			msgs[i].N = 0
+			msgs[i].NN = 0
+		}
+	}
 }
 
 // readUDP answers the messages of a UDP socket, one at a time, and counts the answers in t.

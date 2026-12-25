@@ -14,14 +14,23 @@ import (
 
 // Package syscall does not have these on every system. The product runs on Linux, and macOS is for
 // development (D-0027).
-var optRecvPktInfo6 = byOS(49, 61) // IPV6_RECVPKTINFO (RFC 3542, section 6.1)
+var (
+	optRecvPktInfo6 = byOS(49, 61)    // IPV6_RECVPKTINFO (RFC 3542, section 6.1)
+	optReusePort    = byOS(15, 0x200) // SO_REUSEPORT (Linux=15, darwin=0x0200)
+	optUseMinMTU6   = byOS(63, 42)    // IPV6_USE_MIN_MTU (best-effort on Linux, RFC 3542 on BSD/darwin)
+)
 
 const (
-	optMTUDiscover4 = 10 // IP_MTU_DISCOVER, on Linux
-	optMTUDiscover6 = 23 // IPV6_MTU_DISCOVER, on Linux
-	mtuDiscoverOmit = 5  // IP_PMTUDISC_OMIT and IPV6_PMTUDISC_OMIT, on Linux
-	optUserTimeout  = 18 // TCP_USER_TIMEOUT, on Linux
-	optLinger2      = 8  // TCP_LINGER2, on Linux
+	optMTUDiscover4  = 10 // IP_MTU_DISCOVER, on Linux
+	optMTUDiscover6  = 23 // IPV6_MTU_DISCOVER, on Linux
+	mtuDiscoverOmit  = 5  // IP_PMTUDISC_OMIT and IPV6_PMTUDISC_OMIT, on Linux
+	mtuDiscoverDont  = 0  // IP_PMTUDISC_DONT and IPV6_PMTUDISC_DONT, fallback on Linux
+	optIPFreebind4   = 15 // IP_FREEBIND, on Linux
+	optIPFreebind6   = 78 // IPV6_FREEBIND, on Linux
+	optTCPFastOpen   = 23 // TCP_FASTOPEN, on Linux
+	tcpFastOpenQueue = 256
+	optUserTimeout   = 18 // TCP_USER_TIMEOUT, on Linux
+	optLinger2       = 8  // TCP_LINGER2, on Linux
 )
 
 // optTCPInfo is TCP_INFO on Linux and TCP_CONNECTION_INFO on macOS. In both, the first byte is the
@@ -36,7 +45,8 @@ func byOS(linux, darwin int) int {
 }
 
 const (
-	udpReceiveBuffer = 1 << 20 // what arrives while every reader is busy; the system may give less
+	udpReceiveBuffer = 2 << 20 // optimized default 2 MiB (1-4 MiB per specs/016, F16)
+	udpSendBuffer    = 2 << 20 // optimized default 2 MiB (1-4 MiB per specs/016, F16)
 	// What the system keeps for each TCP connection, at each side. It gives up to twice as much.
 	// With its own default values, a client that reads nothing would take some megabytes.
 	tcpReceiveBuffer = 16 << 10
@@ -46,23 +56,60 @@ const (
 	tcpFinWait = 10
 )
 
-// openUDP opens a UDP socket that tells to which address each message came.
+// socketOptions carries F16 Linux socket hardening and tuning options (specs/005, specs/016, D-0063).
+type socketOptions struct {
+	reusePort   bool
+	ipFreebind  bool
+	udpRcvBuf   int
+	udpSndBuf   int
+	tcpFastOpen bool
+}
+
+// openUDP opens a UDP socket with default hardened options.
 func openUDP(ctx context.Context, addr netip.AddrPort) (*net.UDPConn, error) {
+	return openUDPWithOpts(ctx, addr, socketOptions{})
+}
+
+// openUDPWithOpts opens a UDP socket hardened against PMTU fragmentation with optional
+// SO_REUSEPORT, IP_FREEBIND, and configurable SO_RCVBUF/SO_SNDBUF (specs/005, F16, D-0063).
+func openUDPWithOpts(ctx context.Context, addr netip.AddrPort, opts socketOptions) (*net.UDPConn, error) {
+	rcvBuf := opts.udpRcvBuf
+	if rcvBuf <= 0 {
+		rcvBuf = udpReceiveBuffer
+	}
+	sndBuf := opts.udpSndBuf
+	if sndBuf <= 0 {
+		sndBuf = udpSendBuffer
+	}
 	lc := net.ListenConfig{Control: func(_, _ string, raw syscall.RawConn) error {
 		return control(raw, func(fd int) error {
-			_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, udpReceiveBuffer)
+			if opts.reusePort {
+				_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, optReusePort, 1)
+			}
+			_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, rcvBuf)
+			_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, sndBuf)
 			if addr.Addr().Is4() {
 				if runtime.GOOS == "linux" {
-					// An answer always fits the MTU of an interface. With this, a forged
-					// ICMP message cannot say otherwise and have it fragmented, which would
-					// help who forges answers (RFC 9715, section 3.1).
-					_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, optMTUDiscover4, mtuDiscoverOmit)
+					if opts.ipFreebind {
+						_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, optIPFreebind4, 1)
+					}
+					// Disable PMTU discovery on UDP (IP_PMTUDISC_OMIT, fallback IP_PMTUDISC_DONT)
+					// so forged ICMP cannot fragment DNS responses (RFC 9715, specs/005, F16).
+					if err := syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, optMTUDiscover4, mtuDiscoverOmit); err != nil {
+						_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, optMTUDiscover4, mtuDiscoverDont)
+					}
 				}
 				return syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, syscall.IP_PKTINFO, 1)
 			}
 			if runtime.GOOS == "linux" {
-				_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, optMTUDiscover6, mtuDiscoverOmit)
+				if opts.ipFreebind {
+					_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, optIPFreebind6, 1)
+				}
+				if err := syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, optMTUDiscover6, mtuDiscoverOmit); err != nil {
+					_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, optMTUDiscover6, mtuDiscoverDont)
+				}
 			}
+			_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, optUseMinMTU6, 1)
 			return syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, optRecvPktInfo6, 1)
 		})
 	}}
@@ -78,16 +125,26 @@ func openUDP(ctx context.Context, addr netip.AddrPort) (*net.UDPConn, error) {
 	return u, nil
 }
 
-// openTCP opens a TCP socket. Its connections have the same options, and no keep-alive, since none
-// is open without use for long. The system gives up a client that takes no data for the time of
-// unread: the limits of the connections end with the process, and without them the system would keep
-// the last answers for minutes. And it soon forgets a connection that the client never closes, which
-// has no data and is no longer in those limits. One that the client does close is in TIME-WAIT for 60
-// seconds, whatever the options.
+// openTCP opens a TCP socket with default options.
 func openTCP(ctx context.Context, addr netip.AddrPort, unread time.Duration) (*net.TCPListener, error) {
+	return openTCPWithOpts(ctx, addr, unread, socketOptions{})
+}
+
+// openTCPWithOpts opens a TCP listening socket with optional IP_FREEBIND and TCP_FASTOPEN (F16).
+func openTCPWithOpts(ctx context.Context, addr netip.AddrPort, unread time.Duration, opts socketOptions) (*net.TCPListener, error) {
 	lc := net.ListenConfig{KeepAlive: -1, Control: func(_, _ string, raw syscall.RawConn) error {
 		return control(raw, func(fd int) error {
 			if runtime.GOOS == "linux" {
+				if opts.ipFreebind {
+					if addr.Addr().Is4() {
+						_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, optIPFreebind4, 1)
+					} else {
+						_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, optIPFreebind6, 1)
+					}
+				}
+				if opts.tcpFastOpen {
+					_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_TCP, optTCPFastOpen, tcpFastOpenQueue)
+				}
 				_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_TCP, optUserTimeout, int(unread.Milliseconds()))
 				_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_TCP, optLinger2, tcpFinWait)
 			}

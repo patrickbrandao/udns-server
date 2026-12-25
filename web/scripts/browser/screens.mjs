@@ -34,7 +34,7 @@ const restricted = {
   "change DNSSEC":
     /^(Turn DNSSEC (on|off)|Confirm (the|that)|Change the (key|proof)|Cancel the key|Keep DNSSEC on).*$/,
   "turn logs on and off": /^Turn (query logging|debug mode) (on|off)$/,
-  "change zone settings": /^(Turn ECS (on|off)|Send NOTIFY|Resync now)$/,
+  "change zone settings": /^(Turn ECS (on|off)|Save protocol options|Send NOTIFY|Resync now)$/,
   "change accounts":
     /^(New account|Save|Administrator|Give access|Make (editor|viewer) in .+|Remove access to .+|Reset password…|Deactivate|Activate|Delete account…)$/,
   "change the group": /^(Read again|Retire .+)$/,

@@ -18,10 +18,11 @@ const day = 24 * time.Hour
 
 // durationUnits are the units accepted in durations (specs/016).
 var durationUnits = map[string]time.Duration{
-	"s": time.Second,
-	"m": time.Minute,
-	"h": time.Hour,
-	"d": day,
+	"ms": time.Millisecond,
+	"s":  time.Second,
+	"m":  time.Minute,
+	"h":  time.Hour,
+	"d":  day,
 }
 
 // parseDuration reads a positive duration made of one or more number and unit pairs,
@@ -73,8 +74,10 @@ func formatDuration(d time.Duration) string {
 		return strconv.FormatInt(int64(d/time.Hour), 10) + "h"
 	case d%time.Minute == 0:
 		return strconv.FormatInt(int64(d/time.Minute), 10) + "m"
-	default:
+	case d%time.Second == 0:
 		return strconv.FormatInt(int64(d/time.Second), 10) + "s"
+	default:
+		return strconv.FormatInt(int64(d/time.Millisecond), 10) + "ms"
 	}
 }
 

@@ -66,6 +66,8 @@ type RRset struct {
 	// (RFC 4034, section 6.3). So the same records always make the same set, whatever the
 	// order in which they came. It never leaves the package: who gets it could change it.
 	data [][]byte
+	// nameID is an optional dense domain ID within a Zone for O(1) Builder compression (F16).
+	nameID uint32
 }
 
 // NewRRset makes a set of records, checking all of it: the data of each one, as in
@@ -151,7 +153,11 @@ func checkRRset(t Type, ttl uint32, count int) error {
 // name takes it past MaxRRsetLen, and a signature is made of the set as it is in the zone (RFC
 // 4035, section 5.3.2).
 func (s *RRset) WithName(name Name) RRset {
-	return RRset{Name: name, Type: s.Type, TTL: s.TTL, data: s.data}
+	id := uint32(0)
+	if name.wire == s.Name.wire {
+		id = s.nameID
+	}
+	return RRset{Name: name, Type: s.Type, TTL: s.TTL, data: s.data, nameID: id}
 }
 
 func recordLen(name Name, data []byte) int { return name.Len() + recordFixedLen + len(data) }
@@ -187,7 +193,7 @@ func (s *RRset) AddToShuffled(b *Builder, section Section, seed uint64) error {
 			order[i], order[j] = order[j], order[i]
 		}
 		for _, idx := range order[:n] {
-			if err := b.addRecord(section, s.record(s.data[idx]), owner); err != nil {
+			if err := b.addRecord(section, s.record(s.data[idx]), owner, s.nameID); err != nil {
 				return err
 			}
 			owner = first
@@ -196,7 +202,7 @@ func (s *RRset) AddToShuffled(b *Builder, section Section, seed uint64) error {
 	}
 	start := int((seed % uint64(n)) & 0x7fffffff)
 	for i := range n {
-		if err := b.addRecord(section, s.record(s.data[(start+i)%n]), owner); err != nil {
+		if err := b.addRecord(section, s.record(s.data[(start+i)%n]), owner, s.nameID); err != nil {
 			return err
 		}
 		owner = first
@@ -215,7 +221,7 @@ func (s *RRset) AddToShuffled(b *Builder, section Section, seed uint64) error {
 func (s *RRset) AddTo(b *Builder, section Section) error {
 	first, owner := b.pos, 0
 	for _, d := range s.data {
-		if err := b.addRecord(section, s.record(d), owner); err != nil {
+		if err := b.addRecord(section, s.record(d), owner, s.nameID); err != nil {
 			return err
 		}
 		owner = first

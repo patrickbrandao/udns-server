@@ -65,6 +65,8 @@ export interface StoredZone {
   history: Batch[];
   queryLog: Switch;
   ecsEnabled: boolean;
+  confineToZone: boolean | null;
+  reportChannel: string | null;
   tsigKeys: TsigKey[];
   dnssec: Pick<Dnssec, "state" | "denial" | "next_step" | "wait_until" | "version"> & {
     keys: StoredKey[];
@@ -251,6 +253,8 @@ export function newZone(
     history: [],
     queryLog: { enabled: false, until: null },
     ecsEnabled: false,
+    confineToZone: null,
+    reportChannel: null,
     tsigKeys: [],
     dnssec: {
       state: "unsigned",

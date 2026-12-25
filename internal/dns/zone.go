@@ -23,11 +23,15 @@ const MaxAliases = 8
 // what its bytes do, to make its key and to compare it: the longest one, of 127 labels, takes
 // about ten times as long as a common one.
 type Zone struct {
-	name  Name
-	keys  []string // of the names that have records, without the part of the zone
-	nodes []node   // in the same order
-	soa   RRset    // as it goes in a negative answer; without Type when there is none
-	links []link   // in order; see Patch
+	name      Name
+	keys      []string // of the names that have records, without the part of the zone
+	nodes     []node   // in the same order
+	soa       RRset    // as it goes in a negative answer; without Type when there is none
+	soaSerial uint32   // cached SOA serial for O(1) EDNS Zone Version (RFC 9660)
+	hasSOA    bool
+	apexWild  int32  // O(1) wildcard child directly below apex: node index, wildENT, or none
+	hasWild   bool   // true if the zone contains any wildcard label
+	links     []link // in order; see Patch
 	// problems has first what is of no node, and then the ones of each node, in order.
 	problems []Problem
 
@@ -42,6 +46,10 @@ type node struct {
 	cut int32
 	// dname is the index of the highest DNAME ancestor (or self) not under a delegation, or none.
 	dname int32
+	// parent is the index of the closest ancestor node in z.nodes, or none.
+	parent int32
+	// wild is the O(1) wildcard child directly below this node: node index, wildENT, or none (F16).
+	wild int32
 	// short is the index of the shortest set, which is the answer to ANY: of those with the same
 	// length, the one of the lowest type.
 	short int32
@@ -51,7 +59,10 @@ type node struct {
 	problems int32
 }
 
-const none = -1
+const (
+	none    = -1
+	wildENT = -2 // wildcard exists only as an Empty Non-Terminal (RFC 4592 §4.9)
+)
 
 // zoneSet is a set of records of a zone, with what goes along with it in an answer.
 type zoneSet struct {
@@ -74,7 +85,7 @@ type extra struct {
 // answers. The problems are all that is wrong with the sets: to accept an edit is to have none
 // whose Warning is false.
 func NewZone(name Name, sets []RRset) (*Zone, []Problem) {
-	z := &Zone{name: name}
+	z := &Zone{name: name, apexWild: none}
 	c := checker{z: z}
 	entries, names := c.sortSets(sets, false)
 	all := make([]zoneSet, len(entries))
@@ -85,7 +96,7 @@ func NewZone(name Name, sets []RRset) (*Zone, []Problem) {
 		n := len(z.keys) - 1
 		if n < 0 || z.keys[n] != e.key {
 			z.keys = append(z.keys, e.key)
-			z.nodes = append(z.nodes, node{first: int32(i)})
+			z.nodes = append(z.nodes, node{first: int32(i), parent: none, wild: none})
 			n++
 		}
 		first := i - len(z.nodes[n].sets)
@@ -95,6 +106,7 @@ func NewZone(name Name, sets []RRset) (*Zone, []Problem) {
 		z.nodes[i].short = z.nodes[i].shortest()
 	}
 	z.setCuts(0, len(z.nodes))
+	z.setWildcards()
 	z.setSOA()
 	c.linkAll()
 	c.checkApex()
@@ -103,6 +115,67 @@ func NewZone(name Name, sets []RRset) (*Zone, []Problem) {
 	}
 	z.problems = c.problems
 	return z, z.Problems()
+}
+
+func hasWildcardLabel(key string) bool {
+	for i := 0; i+1 < len(key); {
+		if key[i] == '*' && key[i+1] == 0 {
+			return true
+		}
+		next := strings.IndexByte(key[i:], 0)
+		if next < 0 {
+			return false
+		}
+		i += next + 1
+	}
+	return false
+}
+
+// setWildcards precomputes the O(1) parent and direct wildcard child pointers for every node
+// in a single linear pass over the canonically ordered keys (specs/005, F16, D-0063).
+func (z *Zone) setWildcards() {
+	z.apexWild = none
+	z.hasWild = false
+	var stack [maxLabels]int
+	top := 0
+	for i, k := range z.keys {
+		z.nodes[i].wild = none
+		for top > 0 && !under(k, z.keys[stack[top-1]]) {
+			top--
+		}
+		if top > 0 {
+			z.nodes[i].parent = int32(stack[top-1] & 0x7fffffff)
+		} else {
+			z.nodes[i].parent = none
+		}
+		if strings.HasPrefix(k, "*\x00") {
+			z.hasWild = true
+			if len(k) == 2 {
+				z.apexWild = int32(i & 0x7fffffff)
+			} else if z.apexWild == none {
+				z.apexWild = wildENT
+			}
+		}
+		if top > 0 {
+			p := stack[top-1]
+			pk := z.keys[p]
+			if pk != "" && len(k) >= len(pk)+2 && k[len(pk)] == '*' && k[len(pk)+1] == 0 {
+				z.hasWild = true
+				if len(k) == len(pk)+2 {
+					z.nodes[p].wild = int32(i & 0x7fffffff)
+				} else if z.nodes[p].wild == none {
+					z.nodes[p].wild = wildENT
+				}
+			}
+		}
+		if !z.hasWild && hasWildcardLabel(k) {
+			z.hasWild = true
+		}
+		if top < len(stack) {
+			stack[top] = i
+			top++
+		}
+	}
 }
 
 // Problems returns all that is wrong with the zone, as NewZone and Patch found it. It is not to be changed.
@@ -134,16 +207,26 @@ func (z *Zone) setCuts(from, to int) {
 	}
 }
 
-// setSOA makes the SOA of the negative answers.
+// setSOA makes the SOA of the negative answers and caches its serial for O(1) ZONEVERSION.
 func (z *Zone) setSOA() {
 	z.soa = RRset{}
+	z.soaSerial = 0
+	z.hasSOA = false
 	if s := z.apex(TypeSOA); s != nil {
 		z.soa = s.RRset
 		if soa, err := ReadSOA(s.data[0]); err == nil {
 			z.soa.TTL = min(s.TTL, soa.Minimum) // RFC 2308, section 3
+			z.soaSerial = soa.Serial
+			z.hasSOA = true
 		}
 	}
 }
+
+// SOASerial returns the cached SOA serial of the zone in O(1), or false when the zone has no SOA.
+func (z *Zone) SOASerial() (uint32, bool) { return z.soaSerial, z.hasSOA }
+
+// MaxNameID returns the largest dense domain ID assigned within this zone.
+func (z *Zone) MaxNameID() int { return len(z.nodes) }
 
 // keyedSet is a set of a zone that is being made.
 type keyedSet struct {
@@ -316,7 +399,9 @@ func (z *Zone) WithApexSets(sets ...RRset) *Zone {
 	for i := range c.nodes[1:] {
 		c.nodes[1+i].first += more
 	}
-	return &c
+	out := &c
+	recordZoneAlias(z, out)
+	return out
 }
 
 // apex returns a set of the name of the zone, or nil.
@@ -464,13 +549,21 @@ func (z *Zone) Lookup(name Name, t Type) Result {
 		n := &z.nodes[p.cut]
 		i, _ := n.search(TypeNS)
 		s := &n.sets[i]
-		return Result{Kind: Referral, Set: s.WithName(name.suffixAs(s.Name)), Position: int(n.first) + i, zone: z, extra: s.extra, glue: s.glue}
+		set := s.WithName(name.suffixAs(s.Name))
+		if set.Name.wire == n.sets[0].Name.wire {
+			set.nameID = uint32((p.cut + 1) & 0xffffffff)
+		}
+		return Result{Kind: Referral, Set: set, Position: int(n.first) + i, zone: z, extra: s.extra, glue: s.glue}
 	}
 	if p.dname != none { // RFC 6672, section 3.2: strict descendant of a DNAME
 		n := &z.nodes[p.dname]
 		i, _ := n.search(TypeDNAME)
 		s := &n.sets[i]
-		return Result{Kind: Redirect, Set: s.WithName(name.suffixAs(s.Name)), Position: int(n.first) + i, zone: z}
+		set := s.WithName(name.suffixAs(s.Name))
+		if set.Name.wire == n.sets[0].Name.wire {
+			set.nameID = uint32((p.dname + 1) & 0xffffffff)
+		}
+		return Result{Kind: Redirect, Set: set, Position: int(n.first) + i, zone: z}
 	}
 	r := Result{Encloser: name, Wildcard: p.wildcard, zone: z}
 	for range p.below {
@@ -487,7 +580,11 @@ func (z *Zone) Lookup(name Name, t Type) Result {
 		}
 		if found {
 			s := &n.sets[i]
-			r.Kind, r.Set, r.Position = Found, s.WithName(name), int(n.first)+i
+			set := s.WithName(name)
+			if !p.wildcard && set.Name.wire == n.sets[0].Name.wire {
+				set.nameID = uint32((p.node + 1) & 0xffffffff)
+			}
+			r.Kind, r.Set, r.Position = Found, set, int(n.first)+i
 			switch {
 			case alias:
 				r.Kind = Alias
@@ -507,6 +604,9 @@ func (z *Zone) Lookup(name Name, t Type) Result {
 		r.Kind = NoName
 	}
 	r.Set = z.soa.WithName(name.suffixAs(z.name))
+	if r.Set.Name.wire == z.nodes[0].sets[0].Name.wire {
+		r.Set.nameID = 1
+	}
 	r.Position, _ = z.nodes[0].search(TypeSOA)
 	return r
 }
@@ -566,6 +666,7 @@ func (r *Result) AddAdditional(b *Builder, partial bool, signatures Signatures) 
 		s := r.extra[i].set
 		if r.extra[i].self {
 			s.Name = r.Set.Name
+			s.nameID = r.Set.nameID
 		}
 		err := ErrNoSpace
 		if s.fits(b) {
@@ -633,7 +734,7 @@ func (z *Zone) find(key []byte) place {
 	p := place{node: none, cut: none, dname: none}
 	// The names above this one that exist have names below them, or are, right before or right
 	// after it.
-	encloser := 0
+	encloser, prevCommon := 0, 0
 	if i > 0 {
 		// All the names between a delegation and the one before this are below it.
 		if cut := int(z.nodes[i-1].cut); cut != none && under(key, z.keys[cut]) {
@@ -644,7 +745,8 @@ func (z *Zone) find(key []byte) place {
 			p.dname = dn
 			return p
 		}
-		encloser = commonKey(key, z.keys[i-1])
+		prevCommon = commonKey(key, z.keys[i-1])
+		encloser = prevCommon
 	}
 	if i < len(z.keys) {
 		encloser = max(encloser, commonKey(key, z.keys[i]))
@@ -658,8 +760,35 @@ func (z *Zone) find(key []byte) place {
 			p.below++
 		}
 	}
-	// The wildcard that is right below the closest encloser is the only one that counts, even if
-	// it has no records of that type, or none at all (RFC 4592, sections 3.3 and 4.9).
+	// O(1) wildcard child lookup using precomputed pointers (specs/005, F16, D-0063).
+	if !z.hasWild {
+		return p
+	}
+	if encloser == 0 {
+		switch w := z.apexWild; {
+		case w >= 0:
+			p.node, p.wildcard, p.exists = int(w), true, true
+		case w == wildENT:
+			p.wildcard, p.exists = true, true
+		}
+		return p
+	}
+	if i > 0 && prevCommon == encloser {
+		encNode := i - 1
+		for encNode != none && len(z.keys[encNode]) > encloser {
+			encNode = int(z.nodes[encNode].parent)
+		}
+		if encNode != none && len(z.keys[encNode]) == encloser {
+			switch w := z.nodes[encNode].wild; {
+			case w >= 0:
+				p.node, p.wildcard, p.exists = int(w), true, true
+			case w == wildENT:
+				p.wildcard, p.exists = true, true
+			}
+			return p
+		}
+	}
+	// Fallback when the closest encloser is an Empty Non-Terminal (no node in z.keys).
 	key = append(key[:encloser], '*', 0) // not longer than before: it replaces a label or more
 	i, found = searchKey(z.keys, key)
 	if found {

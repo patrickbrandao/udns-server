@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -277,6 +278,18 @@ func checkServerName(s string) (string, error) {
 	return strings.TrimSuffix(s, "."), nil
 }
 
+// checkReportChannel validates dns.report_channel (RFC 9567 agent domain).
+func checkReportChannel(s string) (string, error) {
+	if !validHostname(s) {
+		return "", errors.New("invalid report channel domain; use a non-root host name such as report.example.net")
+	}
+	return strings.ToLower(strings.TrimSuffix(s, ".")), nil
+}
+
+func defaultReusePort(defaults) string {
+	return strconv.FormatBool(runtime.GOOS == "linux")
+}
+
 // checkGroupSecret requires a group secret long enough to resist guessing.
 func checkGroupSecret(s string) error {
 	if len(s) < 32 {
@@ -375,6 +388,31 @@ var fields = []field{
 		func(c *Config) *[]netip.Prefix { return &c.DNS.ProxyProtocol }),
 	firewallListField("dns.firewall", "UDNS_DNS_FIREWALL",
 		func(c *Config) *[]string { return &c.DNS.Firewall }),
+	boolField("dns.confine_to_zone", "UDNS_DNS_CONFINE_TO_ZONE",
+		func(c *Config) *bool { return &c.DNS.ConfineToZone }),
+	stringField("dns.report_channel", "UDNS_DNS_REPORT_CHANNEL", constant(""),
+		func(c *Config) *string { return &c.DNS.ReportChannel }, checkReportChannel),
+	{
+		key: "dns.reuseport", env: "UDNS_DNS_REUSEPORT", tag: "!!bool", def: defaultReusePort,
+		set: func(c *Config, v string) error {
+			b, err := parseBool(v)
+			c.DNS.ReusePort = b
+			return err
+		},
+		show: func(c *Config) string { return strconv.FormatBool(c.DNS.ReusePort) },
+	},
+	intField("dns.udp_batch_size", "UDNS_DNS_UDP_BATCH_SIZE", "64", 1, 1024,
+		func(c *Config) *int { return &c.DNS.UDPBatchSize }),
+	boolField("dns.ip_freebind", "UDNS_DNS_IP_FREEBIND",
+		func(c *Config) *bool { return &c.DNS.IPFreebind }),
+	intField("dns.udp_rcvbuf", "UDNS_DNS_UDP_RCVBUF", "0", 0, 134217728,
+		func(c *Config) *int { return &c.DNS.UDPRcvBuf }),
+	intField("dns.udp_sndbuf", "UDNS_DNS_UDP_SNDBUF", "0", 0, 134217728,
+		func(c *Config) *int { return &c.DNS.UDPSndBuf }),
+	boolField("dns.tcp_fastopen", "UDNS_DNS_TCP_FASTOPEN",
+		func(c *Config) *bool { return &c.DNS.TCPFastOpen }),
+	durationField("dns.tcp_overload_timeout", "UDNS_DNS_TCP_OVERLOAD_TIMEOUT", "500ms",
+		func(c *Config) *time.Duration { return &c.DNS.TCPOverloadTimeout }),
 
 	stringField("geoip.file", "UDNS_GEOIP_FILE", constant(""),
 		func(c *Config) *string { return &c.GeoIP.File }, cleanPath),
@@ -422,6 +460,20 @@ var fields = []field{
 		},
 		show: func(c *Config) string { return formatSize(c.Transfer.MaxZoneSize) },
 	},
+	durationField("transfer.ixfr_fallback_ttl", "UDNS_TRANSFER_IXFR_FALLBACK_TTL", "24h",
+		func(c *Config) *time.Duration { return &c.Transfer.IXFRFallbackTTL }),
+	durationField("transfer.min_refresh", "UDNS_TRANSFER_MIN_REFRESH", "60s",
+		func(c *Config) *time.Duration { return &c.Transfer.MinRefresh }),
+	durationField("transfer.max_refresh", "UDNS_TRANSFER_MAX_REFRESH", "24h",
+		func(c *Config) *time.Duration { return &c.Transfer.MaxRefresh }),
+	durationField("transfer.min_retry", "UDNS_TRANSFER_MIN_RETRY", "30s",
+		func(c *Config) *time.Duration { return &c.Transfer.MinRetry }),
+	durationField("transfer.max_retry", "UDNS_TRANSFER_MAX_RETRY", "1h",
+		func(c *Config) *time.Duration { return &c.Transfer.MaxRetry }),
+	durationField("transfer.min_expire", "UDNS_TRANSFER_MIN_EXPIRE", "1h",
+		func(c *Config) *time.Duration { return &c.Transfer.MinExpire }),
+	durationField("transfer.max_expire", "UDNS_TRANSFER_MAX_EXPIRE", "30d",
+		func(c *Config) *time.Duration { return &c.Transfer.MaxExpire }),
 
 	listenField("sync.listen", "UDNS_SYNC_LISTEN", constant(":2054"), func(c *Config) *string { return &c.Sync.Listen }),
 	remoteListField("sync.advertise", "UDNS_SYNC_ADVERTISE", func(c *Config) *[]string { return &c.Sync.Advertise }),

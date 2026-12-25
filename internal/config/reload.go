@@ -14,6 +14,8 @@ import (
 var reloadableKeys = []string{
 	"dns.proxy_protocol",
 	"dns.firewall",
+	"dns.confine_to_zone",
+	"dns.report_channel",
 	"geoip.file",
 	"http.trusted_proxies",
 	"https.cert_file",

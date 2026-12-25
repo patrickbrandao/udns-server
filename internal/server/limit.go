@@ -9,6 +9,53 @@ import (
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/log"
+)
+
+// rrlCategory classifies DNS answers semantically for RRL aggregation (specs/005, F16, D-0063).
+type rrlCategory uint8
+
+const (
+	rrlPositive rrlCategory = iota
+	rrlNXDomain
+	rrlError
+	rrlReferral
+	rrlAny
+	rrlRRSIG
+	rrlWildcard
+	rrlNoData
+	rrlDNSKEY
+)
+
+func (c rrlCategory) String() string {
+	switch c {
+	case rrlNXDomain:
+		return "nxdomain"
+	case rrlError:
+		return "error"
+	case rrlReferral:
+		return "referral"
+	case rrlAny:
+		return "any"
+	case rrlRRSIG:
+		return "rrsig"
+	case rrlWildcard:
+		return "wildcard"
+	case rrlNoData:
+		return "nodata"
+	case rrlDNSKEY:
+		return "dnskey"
+	default:
+		return "positive"
+	}
+}
+
+type rrlTransition uint8
+
+const (
+	rrlNoTransition rrlTransition = iota
+	rrlBlockTransition
+	rrlUnblockTransition
 )
 
 const (
@@ -33,7 +80,8 @@ type limiter struct {
 	now    func() time.Time
 	start  time.Time
 	seed   maphash.Seed // random, so that no one can choose the set
-	equal  rateTable    // by network, name and response code
+	log    Logger       // optional; logs only block/unblock state transitions (F16, D-0063)
+	equal  rateTable    // by network, category, name and response code
 	all    rateTable    // by network
 
 	truncated, dropped atomic.Uint64
@@ -53,12 +101,14 @@ type limitSet struct {
 	entries [limitWays]limitEntry
 }
 
+// limitEntry tracks per-key rate state, EWMA smoothed rate (fixed-point *256) and block state
+// packed into 24 bytes so the 8192x8 table stays under 2 MB (specs/005, F16).
 type limitEntry struct {
-	key uint64
-	// full is when the source has its whole limit again, since limiter.start. Each answer puts
-	// it one interval later.
-	full time.Duration
-	drop bool // the next answer over the limit
+	key     uint64
+	full    time.Duration
+	ewma    uint32 // exponentially weighted moving average of QPS (scaled by 256)
+	drop    bool   // the next answer over the limit
+	blocked bool   // currently in RRL blocked state (for block/unblock transition logging)
 }
 
 func newRateTable(rate int) rateTable {
@@ -71,7 +121,11 @@ func newRateTable(rate int) rateTable {
 // newLimiter returns a limiter of equal answers and of all answers to a network in a second. Zero
 // is no limit.
 func newLimiter(equal, all int, exempt []netip.Prefix, now func() time.Time) *limiter {
-	l := &limiter{now: now, start: now(), seed: maphash.MakeSeed(), equal: newRateTable(equal), all: newRateTable(all)}
+	return newLimiterWithLogger(equal, all, exempt, now, nil)
+}
+
+func newLimiterWithLogger(equal, all int, exempt []netip.Prefix, now func() time.Time, logger Logger) *limiter {
+	l := &limiter{now: now, start: now(), seed: maphash.MakeSeed(), log: logger, equal: newRateTable(equal), all: newRateTable(all)}
 	for _, p := range exempt {
 		if a := p.Addr(); a.Is4In6() && p.Bits() >= 96 { // the sources are compared as IPv4
 			p = netip.PrefixFrom(a.Unmap(), p.Bits()-96)
@@ -111,11 +165,19 @@ func (l *limiter) check(source netip.Addr, r *Reply) verdict {
 		return pass
 	}
 	v := pass
+	var tr rrlTransition
+	var ewma uint32
 	if l.equal.interval > 0 {
-		v = l.equal.countCost(l.key(source, r), now, cost)
+		v, tr, ewma = l.equal.countCostTransition(l.key(source, r), now, cost)
+		if tr != rrlNoTransition {
+			l.logTransition(tr, source, r, ewma, "equal")
+		}
 	}
 	if v == pass && l.all.interval > 0 {
-		v = l.all.countCost(l.networkKey(source), now, cost)
+		v, tr, ewma = l.all.countCostTransition(l.networkKey(source), now, cost)
+		if tr != rrlNoTransition {
+			l.logTransition(tr, source, r, ewma, "network")
+		}
 	}
 	switch v {
 	case truncate:
@@ -124,6 +186,32 @@ func (l *limiter) check(source netip.Addr, r *Reply) verdict {
 		l.dropped.Add(1)
 	}
 	return v
+}
+
+func (l *limiter) logTransition(tr rrlTransition, source netip.Addr, r *Reply, ewma uint32, scope string) {
+	if l.log == nil {
+		return
+	}
+	netPrefix := sourceNetwork(source, 24).String()
+	action := "unblock"
+	level := log.LevelInfo
+	if tr == rrlBlockTransition {
+		action = "block"
+		level = log.LevelWarn
+	}
+	qps := int(ewma >> 8)
+	var fields [6]log.Field
+	f := append(fields[:0],
+		log.String("action", action),
+		log.String("scope", scope),
+		log.String("network", netPrefix),
+		log.String("category", r.category.String()),
+		log.Int("smoothed_qps", qps),
+	)
+	if !r.Name.IsRoot() {
+		f = append(f, log.String("name", plainName(r.Name.Lower())))
+	}
+	l.log.Log(log.TypeService, level, "DNS response rate limit "+action, f...)
 }
 
 // checkPreCharged finishes UDP rate-limit accounting for a reply whose source already passed
@@ -148,7 +236,12 @@ func (l *limiter) checkPreCharged(source netip.Addr, r *Reply, preCharged bool) 
 	}
 	v := pass
 	if l.equal.interval > 0 {
-		v = l.equal.countCost(l.key(source, r), now, cost)
+		var tr rrlTransition
+		var ewma uint32
+		v, tr, ewma = l.equal.countCostTransition(l.key(source, r), now, cost)
+		if tr != rrlNoTransition {
+			l.logTransition(tr, source, r, ewma, "equal")
+		}
 	}
 	if v != pass {
 		if l.all.interval > 0 {
@@ -174,6 +267,13 @@ func (l *limiter) checkPreCharged(source netip.Addr, r *Reply, preCharged bool) 
 
 // countCost counts an answer of the given cost at the time now, since limiter.start.
 func (t *rateTable) countCost(key uint64, now time.Duration, cost int) verdict {
+	v, _, _ := t.countCostTransition(key, now, cost)
+	return v
+}
+
+// countCostTransition updates the token bucket + EWMA smoothed burst estimator and reports
+// block/unblock state transitions so logs are emitted only on state changes (specs/005, F16).
+func (t *rateTable) countCostTransition(key uint64, now time.Duration, cost int) (verdict, rrlTransition, uint32) {
 	set := &t.sets[key%uint64(len(t.sets))]
 	set.mu.Lock()
 	defer set.mu.Unlock()
@@ -189,27 +289,58 @@ func (t *rateTable) countCost(key uint64, now time.Duration, cost int) verdict {
 	if e.key != key {
 		*e = limitEntry{key: key}
 	}
+	// Update EWMA smoothed rate (alpha = 1/4 per event, decaying by elapsed seconds when idle).
+	if e.full < now {
+		idle := now - e.full
+		if idle >= 4*time.Second {
+			e.ewma = 0
+		} else if idle >= time.Second {
+			e.ewma >>= uint(min(idle/time.Second, 4))
+		}
+	}
 	e.full = max(e.full, now)
+	backlog := int64(0)
+	if t.interval > 0 {
+		backlog = int64((e.full-now)/t.interval) + int64(cost)
+	}
+	inst := uint32(min(max(backlog, 0), 0x7fffff)) << 8
+	e.ewma = (e.ewma*3 + inst) >> 2
+
 	if e.full-now <= time.Second-t.interval {
 		e.full += time.Duration(cost) * t.interval
-		return pass
+		if e.blocked {
+			e.blocked = false
+			return pass, rrlUnblockTransition, e.ewma
+		}
+		return pass, rrlNoTransition, e.ewma
+	}
+	tr := rrlNoTransition
+	if !e.blocked {
+		e.blocked = true
+		tr = rrlBlockTransition
 	}
 	e.drop = !e.drop
 	if e.drop {
-		return truncate
+		return truncate, tr, e.ewma
 	}
-	return drop
+	return drop, tr, e.ewma
 }
 
-// key identifies the answers that are equal, to one network. The letters of the name may be in any
-// case, which a client could change at will.
+// key identifies the answers that are equal, to one network, including semantic RRL category
+// (specs/005, F16, D-0063). Negative/error categories aggregate at the zone apex to mitigate
+// random-subdomain water-torture attacks. The letters of the name may be in any case.
 func (l *limiter) key(source netip.Addr, r *Reply) uint64 {
-	var b [16 + 2 + dns.MaxNameLen]byte
+	var b [16 + 1 + 2 + dns.MaxNameLen]byte
 	network := sourceNetwork(source, 24).Addr().As16()
 	out := append(b[:0], network[:]...)
+	out = append(out, byte(r.category))
 	out = binary.BigEndian.AppendUint16(out, uint16(r.RCode))
+	name := r.Name
+	if r.Zone != nil && (r.category == rrlNXDomain || r.category == rrlNoData || r.category == rrlError) {
+		name = r.Zone.Name()
+	}
 	at := len(out)
-	out = r.Name.AppendWire(out)
+	out = name.AppendWire(out)
 	for i, c := range out[at:] { // no length byte is as high as a letter
 		if 'A' <= c && c <= 'Z' {
 			out[at+i] = c + 'a' - 'A'

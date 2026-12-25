@@ -130,6 +130,12 @@ const changes: Record<string, Change> = {
     button: "Turn ECS on",
     works: "EDNS Client Subnet is on for this zone.",
   },
+  "the protocol options of a zone": {
+    operation: "setZoneOptions",
+    path: "/zones/example.net/settings",
+    button: "Save protocol options",
+    works: "DNS protocol options saved.",
+  },
   "a TSIG key": {
     operation: "createTsigKey",
     path: "/zones/example.net/tsig-keys",

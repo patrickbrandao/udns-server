@@ -66,6 +66,26 @@ type DNS struct {
 	// Firewall lists edge drop rules evaluated before answering DNS queries (specs/016, D-0056).
 	// Each rule has space-separated clauses: cidr:<prefix>, qtype:<TYPE>, qname:<exact|*.suffix>.
 	Firewall []string
+	// ConfineToZone isolates each hosted zone so answers never follow CNAME/DNAME or emit
+	// Additional records belonging to another local zone (default false, F16, D-0063).
+	ConfineToZone bool
+	// ReportChannel is the optional global RFC 9567 monitoring agent domain (empty = off, F16, D-0063).
+	ReportChannel string
+	// ReusePort enables multiple SO_REUSEPORT UDP sockets per CPU on Linux (default true on Linux, F16).
+	ReusePort bool
+	// UDPBatchSize controls recvmmsg/sendmmsg batch size on Linux UDP readers (default 64, F16).
+	UDPBatchSize int
+	// IPFreebind enables IP_FREEBIND/IPV6_FREEBIND on DNS sockets for anycast VIPs on Linux (F16).
+	IPFreebind bool
+	// UDPRcvBuf sets SO_RCVBUF on UDP sockets in bytes (0 = optimized default 2 MiB, F16).
+	UDPRcvBuf int
+	// UDPSndBuf sets SO_SNDBUF on UDP sockets in bytes (0 = optimized default 2 MiB, F16).
+	UDPSndBuf int
+	// TCPFastOpen enables TCP_FASTOPEN on Linux TCP/DoT listening sockets (F16).
+	TCPFastOpen bool
+	// TCPOverloadTimeout is the adaptive idle timeout used when active TCP/DoT connections
+	// exceed 50% of the connection limit (default 500ms, F16).
+	TCPOverloadTimeout time.Duration
 }
 
 // GeoIP configures the optional GeoIP database used for country-based views
@@ -150,7 +170,7 @@ type DoH struct {
 	HTTP3 bool
 }
 
-// Transfer configures zone transfers (AXFR/IXFR/XoT/XoQ) for Primary and Secondary zones (specs/019, D-0062).
+// Transfer configures zone transfers (AXFR/IXFR/XoT/XoQ) for Primary and Secondary zones (specs/019, D-0062, D-0063).
 type Transfer struct {
 	// MaxConcurrent limits concurrent inbound/outbound transfers (default 16).
 	MaxConcurrent int
@@ -158,6 +178,17 @@ type Transfer struct {
 	Timeout time.Duration
 	// MaxZoneSize caps the wire/memory size accepted for a transferred zone (default 64MB).
 	MaxZoneSize int64
+	// IXFRFallbackTTL is the in-memory negative cache TTL for primaries that reject IXFR or
+	// repeatedly fall back to AXFR (default 24h, F16, D-0063).
+	IXFRFallbackTTL time.Duration
+	// MinRefresh, MaxRefresh, MinRetry, MaxRetry, MinExpire, MaxExpire clamp Secondary SOA
+	// timers into [min, max] ranges before applying [90%, 100%] jitter (F16, D-0063).
+	MinRefresh time.Duration
+	MaxRefresh time.Duration
+	MinRetry   time.Duration
+	MaxRetry   time.Duration
+	MinExpire  time.Duration
+	MaxExpire  time.Duration
 }
 
 // Sync configures the synchronization with the other servers of the group (specs/008).

@@ -263,6 +263,20 @@ func (s *failingStore) SetZoneECS(ctx context.Context, c store.ZoneECSChange) (s
 	return result, err
 }
 
+func (s *failingStore) SetZoneOptions(ctx context.Context, c store.ZoneOptionsChange) (store.Result, error) {
+	s.commits.Add(1)
+	s.wait()
+	if _, err := s.fails(); err != nil {
+		return store.Result{}, err
+	}
+	result, err := s.Store.SetZoneOptions(ctx, c)
+	if f := s.afterCommit; f != nil {
+		s.afterCommit = nil
+		f()
+	}
+	return result, err
+}
+
 func (s *failingStore) SetZoneTransferConfig(ctx context.Context, c store.ZoneTransferChange) (store.Result, error) {
 	s.commits.Add(1)
 	s.wait()

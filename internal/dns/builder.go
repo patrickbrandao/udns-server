@@ -5,14 +5,76 @@ import (
 	"errors"
 )
 
+// CompressTable is a reusable generation-stamped O(1) name-compression offset table indexed
+// by dense domain ID (specs/005, F16, D-0063). Resetting between messages takes O(1) via
+// incrementing gen, with zero allocations after initial sizing.
+type CompressTable struct {
+	gen  uint32
+	gens []uint32
+	offs []uint16
+}
+
+// NewCompressTable creates a CompressTable sized for up to capacity dense domain IDs.
+func NewCompressTable(capacity int) *CompressTable {
+	if capacity < 64 {
+		capacity = 64
+	}
+	return &CompressTable{
+		gen:  1,
+		gens: make([]uint32, capacity),
+		offs: make([]uint16, capacity),
+	}
+}
+
+// Ensure grows ct so that dense domain IDs up to maxID fit without allocation during building.
+func (ct *CompressTable) Ensure(maxID int) {
+	need := maxID + 1
+	if need <= len(ct.offs) {
+		return
+	}
+	n := max(need, len(ct.offs)*2, 64)
+	ct.gens = make([]uint32, n)
+	ct.offs = make([]uint16, n)
+	ct.gen = 1
+}
+
+// Reset invalidates all recorded offsets in O(1) time for the next DNS message.
+func (ct *CompressTable) Reset() {
+	ct.gen++
+	if ct.gen == 0 {
+		clear(ct.gens)
+		ct.gen = 1
+	}
+}
+
+type hashUndoEntry struct {
+	pos      uint16
+	slot     uint16
+	prevHash uint16
+	prevOff  uint16
+}
+
+type denseUndoEntry struct {
+	pos     uint16
+	prevOff uint16
+	id      uint32
+	prevGen uint32
+}
+
+const (
+	inlineDenseCap = 64
+	hashUndoCap    = 32
+	denseUndoCap   = 16
+)
+
 // Builder writes a message into a buffer of the caller, without allocating. It can be used
-// again for another message, after Reset, and is worth keeping: it has about 1 KB.
+// again for another message, after Reset, and is worth keeping: it has about 2 KB.
 //
 // The items are added in the order of the message: question, then records by section. EDNS
 // and Reserve come before the records, because they take their space from them.
 //
-// Names are compressed (RFC 1035, section 4.1.4) when the same labels, with the same case,
-// are already in the message: so the names that come out are exactly those that came in.
+// Names are compressed (RFC 1035, section 4.1.4) in O(1) via dense domain IDs when available,
+// falling back to suffix hashing, with atomic undo-log rollback on UDP truncation.
 type Builder struct {
 	// Header can be changed at any time before Finish. Truncated is also set by AddRecord.
 	Header Header
@@ -20,15 +82,24 @@ type Builder struct {
 	buf           []byte // of the caller; its length is the limit
 	pos           int    // where the next item goes
 	edns          EDNS
-	ednsInline    [MaxECSOptionLen + 24]byte
-	ednsInlineLen uint8
+	ednsInline    [192]byte
+	ednsInlineLen uint16
 	ednsLen       int // space kept for the OPT record; zero without EDNS
+	paddingBlock  uint16
 	reserved      int
 	question      bool
 	body          int // where the records begin
 	section       Section
 	counts        [numSections]uint16
 	names         nameTable
+	compress      *CompressTable
+	inlineDense   [inlineDenseCap]uint16
+	hashUndo      [hashUndoCap]hashUndoEntry
+	hashUndoLen   uint16
+	hashUndoFull  bool
+	denseUndo     [denseUndoCap]denseUndoEntry
+	denseUndoLen  uint16
+	denseUndoFull bool
 }
 
 // Reset starts a message with header h in buf. The length of buf is the limit of the message,
@@ -39,7 +110,66 @@ type Builder struct {
 // message that is cut on purpose, set it after Reset.
 func (b *Builder) Reset(buf []byte, h Header) {
 	h.Truncated = false
-	*b = Builder{Header: h, buf: buf[:min(len(buf), MaxMessageLen)], pos: headerLen, body: headerLen}
+	if b.hashUndoFull {
+		clear(b.names[:])
+	} else {
+		for b.hashUndoLen > 0 {
+			b.hashUndoLen--
+			u := b.hashUndo[b.hashUndoLen]
+			b.names[u.slot].hash = u.prevHash
+			b.names[u.slot].off = u.prevOff
+		}
+	}
+	if b.denseUndoFull {
+		clear(b.inlineDense[:])
+	} else {
+		for b.denseUndoLen > 0 {
+			b.denseUndoLen--
+			u := b.denseUndo[b.denseUndoLen]
+			if u.id < inlineDenseCap && b.compress == nil {
+				b.inlineDense[u.id] = u.prevOff
+			}
+		}
+	}
+	if b.compress != nil {
+		b.compress.Reset()
+	}
+	b.Header = h
+	b.buf = buf[:min(len(buf), MaxMessageLen)]
+	b.pos = headerLen
+	b.edns = EDNS{}
+	b.ednsInlineLen = 0
+	b.ednsLen = 0
+	b.paddingBlock = 0
+	b.reserved = 0
+	b.question = false
+	b.body = headerLen
+	b.section = 0
+	b.counts = [numSections]uint16{}
+	b.hashUndoLen = 0
+	b.hashUndoFull = false
+	b.denseUndoLen = 0
+	b.denseUndoFull = false
+}
+
+// SetCompressTable attaches a reusable generation-stamped CompressTable for O(1) dense-ID
+// compression on zones larger than inlineDenseCap, resetting it in O(1) for this message.
+func (b *Builder) SetCompressTable(ct *CompressTable) {
+	if ct != nil {
+		ct.Reset()
+	}
+	b.compress = ct
+}
+
+// SetPadding enables RFC 7830 / RFC 8467 EDNS(0) Padding in multiples of blockSize bytes
+// (typically PaddingBlockSize = 468 over DoT, DoH, and DoQ). Must be called after SetEDNS or
+// SetEDNSInline and before adding records.
+func (b *Builder) SetPadding(blockSize int) error {
+	if b.started() || b.ednsLen == 0 || blockSize <= 0 || blockSize > MaxMessageLen {
+		return ErrOrder
+	}
+	b.paddingBlock = uint16(blockSize & 0xffff)
+	return nil
 }
 
 // free returns how many bytes are left for questions and records. It is negative when the
@@ -87,7 +217,7 @@ func (b *Builder) SetEDNSInline(udpSize uint16, do bool, opt1, opt2 []byte) erro
 		return ErrNoSpace
 	}
 	b.edns = EDNS{UDPSize: udpSize, DO: do}
-	b.ednsInlineLen = uint8(k & 0xff)
+	b.ednsInlineLen = uint16(k & 0xffff)
 	b.ednsLen = size
 	return nil
 }
@@ -132,11 +262,17 @@ func (b *Builder) AddQuestion(q Question) error {
 // addresses in a referral are, the caller sets Header.Truncated.
 //
 // To leave out a whole set of records when one does not fit, use Mark and Rollback.
-func (b *Builder) AddRecord(s Section, r Record) error { return b.addRecord(s, r, 0) }
+func (b *Builder) AddRecord(s Section, r Record) error { return b.addRecord(s, r, 0, 0) }
+
+// AddRecordWithID adds a record using an optional dense domain ID for O(1) owner-name
+// compression (specs/005, F16, D-0063). ownerID == 0 behaves identically to AddRecord.
+func (b *Builder) AddRecordWithID(s Section, r Record, ownerID uint32) error {
+	return b.addRecord(s, r, 0, ownerID)
+}
 
 // addRecord is AddRecord for a record whose name is the one that begins at offset owner of the
-// message, or is not known to be there, with zero.
-func (b *Builder) addRecord(s Section, r Record, owner int) error {
+// message (when non-zero), or is identified by dense domain ID ownerID (when non-zero).
+func (b *Builder) addRecord(s Section, r Record, owner int, ownerID uint32) error {
 	switch {
 	case s < b.section || int(s) >= numSections:
 		return ErrOrder
@@ -146,7 +282,7 @@ func (b *Builder) addRecord(s Section, r Record, owner int) error {
 		return ErrNoSpace
 	}
 	start := b.pos
-	if err := b.putRecord(r, owner); err != nil {
+	if err := b.putRecord(r, owner, ownerID); err != nil {
 		b.cut(start)
 		if errors.Is(err, ErrNoSpace) && s != SectionAdditional {
 			b.Header.Truncated = true
@@ -267,20 +403,47 @@ func (b *Builder) Finish() ([]byte, error) {
 		if b.edns.DO {
 			ttl |= bitDO
 		}
+		optDataLen := len(b.edns.Options)
+		if b.ednsInlineLen > 0 {
+			optDataLen = int(b.ednsInlineLen)
+		}
+		padLen := -1
+		if b.paddingBlock > 0 {
+			block := int(b.paddingBlock)
+			baseTotal := b.pos + optFixedLen + optDataLen + b.reserved
+			rem := (baseTotal + optionHeaderLen) % block
+			need := 0
+			if rem != 0 {
+				need = block - rem
+			}
+			if baseTotal+optionHeaderLen+need <= len(b.buf) && optDataLen+optionHeaderLen+need <= MaxMessageLen {
+				padLen = need
+			}
+		}
+		totalOptLen := optDataLen
+		if padLen >= 0 {
+			totalOptLen += optionHeaderLen + padLen
+		}
 		b.buf[b.pos] = 0
 		b.pos++
 		b.put16(uint16(TypeOPT))
 		b.put16(b.edns.UDPSize)
 		b.put32(ttl)
+		b.put16(uint16(totalOptLen & 0xffff))
 		if b.ednsInlineLen > 0 {
-			b.put16(uint16(b.ednsInlineLen))
 			b.pos += copy(b.buf[b.pos:], b.ednsInline[:b.ednsInlineLen])
 		} else {
-			b.put16(uint16(len(b.edns.Options) & 0xffff))
 			b.pos += copy(b.buf[b.pos:], b.edns.Options)
+		}
+		if padLen >= 0 {
+			b.put16(OptionPadding)
+			b.put16(uint16(padLen & 0xffff))
+			clear(b.buf[b.pos : b.pos+padLen])
+			b.pos += padLen
 		}
 		b.ednsLen = 0
 		b.ednsInlineLen = 0
+		b.paddingBlock = 0
 	}
 	b.Header.put(b.buf)
 	var questions uint16
@@ -294,8 +457,8 @@ func (b *Builder) Finish() ([]byte, error) {
 }
 
 // putRecord writes a record. When it fails, the caller removes what it wrote.
-func (b *Builder) putRecord(r Record, owner int) error {
-	if !b.putOwner(r.Name, owner) || b.free() < recordFixedLen {
+func (b *Builder) putRecord(r Record, owner int, ownerID uint32) error {
+	if !b.putOwner(r.Name, owner, ownerID) || b.free() < recordFixedLen {
 		return ErrNoSpace
 	}
 	b.put16(uint16(r.Type))
@@ -311,22 +474,89 @@ func (b *Builder) putRecord(r Record, owner int) error {
 	return nil
 }
 
-// putOwner writes the name of a record, which begins at offset owner of the message if that is not
-// zero. Names of two bytes or less are written again: a pointer to them saves nothing.
-func (b *Builder) putOwner(name Name, owner int) bool {
+// putOwner writes the name of a record, using owner offset when known, O(1) dense-ID lookup
+// when ownerID > 0, or general suffix compression otherwise.
+func (b *Builder) putOwner(name Name, owner int, ownerID uint32) bool {
 	isPointer := owner != 0 && b.buf[owner] > MaxLabelLen
-	if owner == 0 || owner > maxPointer && !isPointer || name.Len() <= 2 {
-		return putName(b, name.wire, true)
+	if owner != 0 && (owner <= maxPointer || isPointer) && name.Len() > 2 {
+		if b.free() < 2 {
+			return false
+		}
+		if isPointer {
+			b.pos += copy(b.buf[b.pos:], b.buf[owner:owner+2])
+		} else {
+			b.put16(uint16(owner&maxPointer) | 0xc000)
+		}
+		return true
 	}
-	if b.free() < 2 {
-		return false
+	if ownerID > 0 && name.Len() > 2 {
+		if ptr := b.lookupDense(ownerID); ptr != 0 {
+			if b.free() < 2 {
+				return false
+			}
+			b.put16(uint16(ptr&maxPointer) | 0xc000)
+			return true
+		}
+		start := b.pos
+		if !putName(b, name.wire, true) {
+			return false
+		}
+		if start <= maxPointer {
+			b.recordDense(ownerID, start)
+		}
+		return true
 	}
-	if isPointer {
-		b.pos += copy(b.buf[b.pos:], b.buf[owner:owner+2])
-	} else {
-		b.put16(uint16(owner&maxPointer) | 0xc000)
+	return putName(b, name.wire, true)
+}
+
+func (b *Builder) lookupDense(id uint32) int {
+	if ct := b.compress; ct != nil && int(id) < len(ct.offs) {
+		if ct.gens[id] == ct.gen {
+			return int(ct.offs[id])
+		}
+		return 0
 	}
-	return true
+	if id < inlineDenseCap {
+		return int(b.inlineDense[id])
+	}
+	return 0
+}
+
+func (b *Builder) recordDense(id uint32, off int) {
+	if off <= 0 || off > maxPointer {
+		return
+	}
+	if ct := b.compress; ct != nil && int(id) < len(ct.offs) {
+		prevGen, prevOff := ct.gens[id], ct.offs[id]
+		if int(b.denseUndoLen) < denseUndoCap {
+			b.denseUndo[b.denseUndoLen] = denseUndoEntry{
+				pos:     uint16(off),
+				prevOff: prevOff,
+				id:      id,
+				prevGen: prevGen,
+			}
+			b.denseUndoLen++
+		} else {
+			b.denseUndoFull = true
+		}
+		ct.gens[id] = ct.gen
+		ct.offs[id] = uint16(off)
+		return
+	}
+	if id < inlineDenseCap {
+		prevOff := b.inlineDense[id]
+		if int(b.denseUndoLen) < denseUndoCap {
+			b.denseUndo[b.denseUndoLen] = denseUndoEntry{
+				pos:     uint16(off),
+				prevOff: prevOff,
+				id:      id,
+			}
+			b.denseUndoLen++
+		} else {
+			b.denseUndoFull = true
+		}
+		b.inlineDense[id] = uint16(off)
+	}
 }
 
 // putData writes the data of a record of type t, checking and compressing its names.
@@ -381,10 +611,48 @@ func (b *Builder) put32(v uint32) {
 	b.pos += 4
 }
 
-// cut removes what is written from pos on.
+// cut removes what is written from pos on, atomically rolling back compression offsets via
+// the undo log in O(k) (falling back to a full clear only if the undo log overflowed).
 func (b *Builder) cut(pos int) {
 	b.pos = pos
-	b.names.cut(pos)
+	if b.hashUndoFull {
+		b.names.cut(pos)
+		b.hashUndoLen = 0
+		// Keep hashUndoFull true because entries at offsets < pos are no longer in hashUndo
+		// and must be cleared on the next Reset.
+	} else {
+		for b.hashUndoLen > 0 {
+			u := b.hashUndo[b.hashUndoLen-1]
+			if int(u.pos) < pos {
+				break
+			}
+			b.names[u.slot].hash = u.prevHash
+			b.names[u.slot].off = u.prevOff
+			b.hashUndoLen--
+		}
+	}
+	if b.denseUndoFull {
+		if b.compress != nil {
+			b.compress.Reset()
+		}
+		clear(b.inlineDense[:])
+		b.denseUndoLen = 0
+		b.denseUndoFull = false
+	} else {
+		for b.denseUndoLen > 0 {
+			u := b.denseUndo[b.denseUndoLen-1]
+			if int(u.pos) < pos {
+				break
+			}
+			if ct := b.compress; ct != nil && int(u.id) < len(ct.offs) {
+				ct.gens[u.id] = u.prevGen
+				ct.offs[u.id] = u.prevOff
+			} else if u.id < inlineDenseCap {
+				b.inlineDense[u.id] = u.prevOff
+			}
+			b.denseUndoLen--
+		}
+	}
 }
 
 // maxPointer is the largest offset that a compression pointer holds.
@@ -436,10 +704,31 @@ func putName[T string | []byte](b *Builder, wire T, compress bool) bool {
 	}
 	for i := range labels {
 		if off := start + int(starts[i]); off <= maxPointer {
-			b.names.add(hashes[i], off)
+			b.addNameHash(hashes[i], off)
 		}
 	}
 	return true
+}
+
+func (b *Builder) addNameHash(hash uint32, off int) {
+	for i := range uint32(maxProbes) {
+		slot := (hash + i) % uint32(len(b.names))
+		if e := &b.names[slot]; e.off == 0 {
+			if int(b.hashUndoLen) < hashUndoCap {
+				b.hashUndo[b.hashUndoLen] = hashUndoEntry{
+					pos:      uint16(off & maxPointer),
+					slot:     uint16(slot & 0xffff),
+					prevHash: e.hash,
+					prevOff:  e.off,
+				}
+				b.hashUndoLen++
+			} else {
+				b.hashUndoFull = true
+			}
+			e.hash, e.off = uint16(hash>>16), uint16(off&maxPointer)
+			return
+		}
+	}
 }
 
 // nameTable remembers where names begin in the message being written, by their hash. It has a
@@ -452,15 +741,6 @@ type nameTable [256]struct {
 
 // maxProbes is the number of places where a name can be, from the one its hash gives.
 const maxProbes = 8
-
-func (t *nameTable) add(hash uint32, off int) {
-	for i := range uint32(maxProbes) {
-		if e := &t[(hash+i)%uint32(len(t))]; e.off == 0 {
-			e.hash, e.off = uint16(hash>>16), uint16(off&maxPointer)
-			return
-		}
-	}
-}
 
 // cut forgets the names from offset pos on, which are no longer in the message.
 func (t *nameTable) cut(pos int) {

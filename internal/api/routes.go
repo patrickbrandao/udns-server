@@ -7,7 +7,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/auth"
 )
 
-// allRoutes returns all 48 operations of the contract.
+// allRoutes returns all 49 operations of the contract.
 func (a *API) allRoutes() []route {
 	const get, post, put, patch, del = http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete
 	const admin = auth.Administrator
@@ -51,6 +51,7 @@ func (a *API) allRoutes() []route {
 		{method: post, path: "/zones/{zone}/dnssec/{action}", role: admin, version: needsVersion, body: maxBody, handle: a.actOnDNSSEC},
 		{method: put, path: "/zones/{zone}/query-log", role: admin, version: needsVersion, body: maxBody, handle: a.setZoneQueryLog},
 		{method: put, path: "/zones/{zone}/ecs", role: admin, version: needsVersion, body: maxBody, handle: a.setZoneECS},
+		{method: put, path: "/zones/{zone}/options", role: admin, version: needsVersion, body: maxBody, handle: a.setZoneOptions},
 		{method: put, path: "/zones/{zone}/transfer", role: admin, version: needsVersion, body: maxBody, handle: a.setZoneTransfer},
 		{method: get, path: "/zones/{zone}/transfer-status", role: auth.Viewer, handle: a.getZoneTransferStatus},
 		{method: post, path: "/zones/{zone}/resync", role: admin, handle: a.resyncZone},

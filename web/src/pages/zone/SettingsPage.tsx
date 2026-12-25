@@ -6,10 +6,11 @@ import { ChangeError } from "../../ui/Async";
 import { Button } from "../../ui/Button";
 import { Data } from "../../ui/Data";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
-import { SelectField } from "../../ui/fields";
+import { SelectField, TextField } from "../../ui/fields";
 import { useNotify } from "../../ui/notifications";
 import { Time } from "../../ui/Timestamp";
 import { useUnsavedRegistry } from "../../ui/unsaved";
+import { plain } from "../../untrusted";
 import { useZone } from "./context";
 
 /** What only administrators change in a zone: query logging and deletion. */
@@ -20,6 +21,21 @@ export function SettingsPage() {
   const notify = useNotify();
   const [hours, setHours] = useState("24");
   const [deleting, setDeleting] = useState(false);
+  const [confineChoice, setConfineChoice] = useState(() =>
+    zone.confine_to_zone === true ? "on" : zone.confine_to_zone === false ? "off" : "inherit",
+  );
+  const [reportMode, setReportMode] = useState(() =>
+    zone.report_channel === null || zone.report_channel === undefined
+      ? "inherit"
+      : plain(zone.report_channel) === ""
+        ? "off"
+        : "custom",
+  );
+  const [reportDomain, setReportDomain] = useState(() =>
+    zone.report_channel === null || zone.report_channel === undefined
+      ? ""
+      : plain(zone.report_channel),
+  );
   const { enabled } = zone.query_log;
   const ecsEnabled = zone.ecs_enabled;
   const toggle = useAction(async () => {
@@ -57,6 +73,23 @@ export function SettingsPage() {
         ? "EDNS Client Subnet is off for this zone."
         : "EDNS Client Subnet is on for this zone.",
     );
+  });
+  const saveProtocolOptions = useAction(async () => {
+    const confine = confineChoice === "on" ? true : confineChoice === "off" ? false : null;
+    const report =
+      reportMode === "inherit" ? null : reportMode === "off" ? "" : reportDomain.trim();
+    try {
+      replace(
+        await api.setZoneOptions(zone, {
+          confine_to_zone: confine,
+          report_channel: report,
+        }),
+      );
+    } catch (error) {
+      if (mayBeDone(error)) drop();
+      throw error;
+    }
+    notify("DNS protocol options saved.");
   });
 
   return (
@@ -127,6 +160,56 @@ export function SettingsPage() {
         <p>
           <Button isPending={toggleEcs.pending} onPress={toggleEcs.run}>
             {ecsEnabled ? "Turn ECS off" : "Turn ECS on"}
+          </Button>
+        </p>
+      </section>
+      <section aria-labelledby="zone-protocol-options">
+        <h2 id="zone-protocol-options">DNS protocol options</h2>
+        <p>
+          Override server-wide zone isolation (confine-to-zone) and RFC 9567 DNS Error Reporting
+          (report channel) for this zone, or inherit the server configuration.
+        </p>
+        <SelectField
+          label="Confine answers to this zone"
+          value={confineChoice}
+          options={[
+            { value: "inherit", label: "Inherit server default" },
+            { value: "on", label: "On (isolate from other local zones)" },
+            { value: "off", label: "Off" },
+          ]}
+          onChange={setConfineChoice}
+        />
+        <SelectField
+          label="DNS error reporting (RFC 9567)"
+          value={reportMode}
+          options={[
+            { value: "inherit", label: "Inherit server default" },
+            { value: "off", label: "Disabled for this zone" },
+            { value: "custom", label: "Custom monitoring agent domain" },
+          ]}
+          onChange={setReportMode}
+        />
+        {reportMode === "custom" && (
+          <TextField
+            label="Report channel agent domain"
+            hint="Domain name of the RFC 9567 monitoring agent, e.g. agent.example.net."
+            value={reportDomain}
+            onChange={setReportDomain}
+            code
+          />
+        )}
+        <ChangeError
+          title="Could not change DNS protocol options"
+          change={saveProtocolOptions}
+          advice="Read the zone before you try again."
+          onRead={() => {
+            saveProtocolOptions.settle();
+            reload();
+          }}
+        />
+        <p>
+          <Button isPending={saveProtocolOptions.pending} onPress={saveProtocolOptions.run}>
+            Save protocol options
           </Button>
         </p>
       </section>

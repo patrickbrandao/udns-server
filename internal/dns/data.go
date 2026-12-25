@@ -113,6 +113,11 @@ var dataFormats = map[Type][]field{
 	},
 	TypeSVCB:  {{"priority", kindUint16}, {"target", kindName}, {"parameters", kindParams}}, // RFC 9460, section 2
 	TypeHTTPS: {{"priority", kindUint16}, {"target", kindName}, {"parameters", kindParams}}, // RFC 9460, section 9
+	TypeDSYNC: { // RFC 9859, section 2
+		{"rrtype", kindType}, {"scheme", kindDSYNCScheme}, {"port", kindUint16}, {"target", kindName},
+	},
+	TypeHHIT: {{"data", kindBase64}}, // RFC 9886
+	TypeBRID: {{"data", kindBase64}}, // RFC 9886
 	TypeDS: { // RFC 4034, section 5
 		{"key tag", kindUint16}, {"algorithm", kindAlgorithm}, {"digest type", kindUint8}, {"digest", kindHex},
 	},

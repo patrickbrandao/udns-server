@@ -27,6 +27,8 @@ type zoneView struct {
 	DNSSEC          string              `json:"dnssec"`
 	QueryLog        toggle              `json:"query_log"`
 	ECSEnabled      bool                `json:"ecs_enabled"`
+	ConfineToZone   *bool               `json:"confine_to_zone"`
+	ReportChannel   *string             `json:"report_channel"`
 	StaleChallenges []string            `json:"stale_challenges"`
 	ContentVersion  string              `json:"content_version"`
 	Version         string              `json:"version"`
@@ -51,6 +53,8 @@ func viewZone(z store.ZoneInfo, role auth.Role, stale []string) zoneView {
 		UpdatedAt: instantOf(z.Newest), DNSSEC: string(z.DNSSEC),
 		QueryLog:        toggle{Enabled: z.QueryLogEnabled, Until: z.QueryLogUntil},
 		ECSEnabled:      z.ECSEnabled,
+		ConfineToZone:   z.ConfineToZone,
+		ReportChannel:   z.ReportChannel,
 		StaleChallenges: append([]string{}, stale...),
 		ContentVersion:  z.Newest.String(), Version: z.Version.String(),
 		Transfer: toTransferConfigView(z.Transfer),
@@ -408,6 +412,110 @@ func (a *API) setZoneECS(r *request) (reply, error) {
 			Newest:     result.Version,
 			DNSSEC:     store.DNSSECUnsigned,
 			ECSEnabled: enabled,
+		}
+		return reply{body: viewZone(z, r.role, nil), version: z.Version}, nil
+	}
+	view, err := a.zoneOf(r, z, r.role)
+	return reply{body: view, version: z.Version}, err
+}
+
+func (a *API) setZoneOptions(r *request) (reply, error) {
+	f, err := readForm(r.body)
+	if err != nil {
+		return reply{}, err
+	}
+	var change store.ZoneOptionsChange
+	if f.has("confine_to_zone") {
+		change.SetConfine = true
+		v := f.fields["confine_to_zone"]
+		switch v.Kind() {
+		case 'n':
+			change.ConfineToZone = nil
+		case 't':
+			b := true
+			change.ConfineToZone = &b
+		case 'f':
+			b := false
+			change.ConfineToZone = &b
+		default:
+			f.fail("confine_to_zone", "Must be true, false, or null.")
+		}
+	}
+	if f.has("report_channel") {
+		change.SetReportChannel = true
+		v := f.fields["report_channel"]
+		if v.Kind() == 'n' {
+			change.ReportChannel = nil
+		} else {
+			text := f.text("report_channel", maxNameText)
+			if v.Kind() == '"' {
+				trimmed := strings.TrimSpace(text)
+				if trimmed == "" {
+					empty := ""
+					change.ReportChannel = &empty
+				} else if n, ok := readName(trimmed); !ok {
+					f.fail("report_channel", "Must be a valid DNS domain name, an empty string to disable, or null to inherit.")
+				} else {
+					clean := nameText(n)
+					change.ReportChannel = &clean
+				}
+			}
+		}
+	}
+	if !change.SetConfine && !change.SetReportChannel {
+		f.fail("confine_to_zone", "At least one of confine_to_zone or report_channel must be provided.")
+	}
+	if err := f.done(); err != nil {
+		return reply{}, err
+	}
+	allowed := func(ctx context.Context) error {
+		return r.caller.Check(ctx, auth.Request{Action: auth.ManageZone, Zone: r.zone})
+	}
+	if err := allowed(r); err != nil {
+		return reply{}, err
+	}
+	by := r.caller.Edit()
+	change.Author = by.Author
+	change.Source = by.Source
+	change.Zone = store.ZoneKey(r.zone)
+	change.Base = r.base
+	change.Allowed = allowed
+
+	result, err := a.Store.SetZoneOptions(r, change)
+	if err != nil {
+		if _, ok := errors.AsType[*store.ConflictError](err); ok {
+			return reply{}, a.zoneConflict(r)
+		}
+		return reply{}, err
+	}
+	zoneName := nameText(r.zone)
+	a.security(r, ulog.LevelInfo, "zone options changed", ulog.String("zone", zoneName))
+	var details []string
+	if change.SetConfine {
+		if change.ConfineToZone == nil {
+			details = append(details, "confine_to_zone=inherit")
+		} else {
+			details = append(details, fmt.Sprintf("confine_to_zone=%t", *change.ConfineToZone))
+		}
+	}
+	if change.SetReportChannel {
+		if change.ReportChannel == nil {
+			details = append(details, "report_channel=inherit")
+		} else {
+			details = append(details, fmt.Sprintf("report_channel=%q", *change.ReportChannel))
+		}
+	}
+	a.audit(r, "zone.options", zoneName, strings.Join(details, " "))
+
+	z, ok := a.Store.ZoneInfo(store.ZoneKey(r.zone))
+	if !ok {
+		z = store.ZoneInfo{
+			Zone:          r.zone,
+			Version:       result.Version,
+			Newest:        result.Version,
+			DNSSEC:        store.DNSSECUnsigned,
+			ConfineToZone: change.ConfineToZone,
+			ReportChannel: change.ReportChannel,
 		}
 		return reply{body: viewZone(z, r.role, nil), version: z.Version}, nil
 	}

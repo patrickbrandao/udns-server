@@ -5,6 +5,51 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-25
+
+Phase **F16 (`D-0063`)**: DNS protocol RFCs (EDNS Zone Version, DNS Error Reporting, EDNS Padding, 2024–2025 RRtypes
+and SVCB SvcParams, `confine-to-zone`), Linux data-plane and TCP resilience (`SO_REUSEPORT`, `recvmmsg`/`sendmmsg`
+batching with O(1) `swap_drop`, socket PMTU/FREEBIND/TFO hardening, coalesced `writev`, adaptive overload timeout,
+`slowaccept`), semantic RRL with EWMA and state-transition logging, internal engine optimizations (O(1) wildcard
+pointer, dense-ID name compression with atomic rollback, incremental NSEC3 coverage), and XFR refinements (bounded SOA
+timers with jitter, IXFR→AXFR negative cache, and XoT pipelining/multiplexing).
+
+### Added
+
+- **XFR refinements (`specs/019`, `D-0063`):**
+  - Configurable `[min, max]` SOA timer bounds (`transfer.min_refresh`/`max_refresh`/`min_retry`/`max_retry`/`min_expire`/`max_expire`
+    globally and per zone) with `[90%, 100%]` jitter to prevent thundering-herd refresh storms.
+  - In-memory IXFR→AXFR negative cache (`transfer.ixfr_fallback_ttl`, default `24h`) per `(zone, primary)` after IXFR
+    refusal (`NOTIMP`/`REFUSED`/`FORMERR`) or two consecutive AXFR fallbacks.
+  - Full client and server XoT (RFC 9103 §7) pipelining and multiplexing of concurrent SOA/AXFR/IXFR exchanges over
+    persistent shared TLS connections with singleflight dial coalescing.
+- **DNS protocol & RFCs (`specs/005`, `specs/018`):**
+  - **EDNS Zone Version (RFC 9660, option code `19`):** O(1) authoritative `(labelCount, 0, soaSerial)` reporting,
+    omitted on non-authoritative referrals, returning `FORMERR` on non-empty query options.
+  - **DNS Error Reporting / Report Channel (RFC 9567, option code `18`):** Opt-in global `dns.report_channel` (SIGHUP
+    hot-reloadable) plus per-zone override/disable via `PUT /api/v1/zones/{zone}/options`, MCP, and Web UI.
+  - **EDNS(0) Padding (RFC 7830 / RFC 8467, option code `12`):** 468-byte block padding applied exclusively on encrypted
+    transports (DoT, DoH, DoH/H3, and DoQ), never on plain UDP or TCP.
+  - **2024–2025 RRtypes & SVCB SvcParams:** Added wire, text, and validation support for `DSYNC` (`66`, RFC 9859),
+    `HHIT` (`67`), `BRID` (`68`, RFC 9886), `NXNAME` (`128`, RFC 9824 in NSEC bitmaps), and IANA SvcParams `dohpath`,
+    `ohttp`, `tls-supported-groups`, `docpath`, `pvd`, and `oots` in `SVCB`/`HTTPS`.
+  - **Zone isolation (`confine-to-zone`):** Opt-in local zone isolation (`dns.confine_to_zone`, SIGHUP hot-reloadable,
+    with per-zone override via `PUT /api/v1/zones/{zone}/options`, MCP, and Web UI).
+- **Linux data plane, socket hardening & TCP resilience (`100%` pure Go, `CGO_ENABLED=0`):**
+  - `SO_REUSEPORT` (`dns.reuseport`) multi-socket UDP listeners and Linux `recvmmsg`/`sendmmsg` batching
+    (`dns.udp_batch_size`, default `64`) with O(1) `swap_drop` compaction.
+  - UDP PMTU discovery hardening (`IP_PMTUDISC_OMIT` fallback `IP_PMTUDISC_DONT` on IPv4; `IPV6_MTU_DISCOVER` +
+    `IPV6_USE_MIN_MTU` on IPv6), `dns.ip_freebind`, configurable `dns.udp_rcvbuf`/`dns.udp_sndbuf` (2 MiB default),
+    `dns.tcp_fastopen`, and coalesced `writev` (`net.Buffers`) on TCP/DoT.
+  - Adaptive TCP/DoT idle timeout (`dns.tcp_overload_timeout`, default `500ms`) above 50% of the connection limit and
+    `slowaccept` pause on `EMFILE`/`ENFILE`.
+- **Semantic RRL & internal engine optimizations (`specs/005`, `specs/006`):**
+  - 9-category semantic RRL (`nxdomain`, `error`, `referral`, `any`, `rrsig`, `wildcard`, `nodata`, `dnskey`,
+    `positive`) aggregating `nxdomain`/`nodata`/`error` at zone apex (*water torture* mitigation), fixed-point EWMA
+    smoothing inside the bounded `< 2 MB` table, and logging exclusively on `block`/`unblock` transitions.
+  - O(1) wildcard child pointer per domain node, O(1) dense-ID name compression with LIFO undo rollback on UDP
+    truncation (pooled `CompressTable` for large zones), and incremental NSEC3 coverage pre-compilation on point edits.
+
 ## [0.11.1] - 2026-12-24
 
 ### Fixed

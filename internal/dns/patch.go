@@ -4,7 +4,89 @@ import (
 	"cmp"
 	"slices"
 	"strings"
+	"sync"
+	"weak"
 )
+
+// Weak-pointer provenance rings record recent Patch and WithApexSets derivations without adding
+// non-deterministic fields to Zone (preserving structural equality) or retaining old Zone objects.
+const provenanceRingSize = 128
+
+type patchRecord struct {
+	child       weak.Pointer[Zone]
+	parent      weak.Pointer[Zone]
+	changedKeys []string
+}
+
+type aliasRecord struct {
+	alias weak.Pointer[Zone]
+	base  weak.Pointer[Zone]
+}
+
+var (
+	provenanceMu sync.Mutex
+	patchRing    [provenanceRingSize]patchRecord
+	patchRingPos int
+	aliasRing    [provenanceRingSize]aliasRecord
+	aliasRingPos int
+)
+
+func recordZonePatch(parent, child *Zone, changedKeys []string) {
+	if parent == nil || child == nil || len(changedKeys) == 0 {
+		return
+	}
+	provenanceMu.Lock()
+	patchRing[patchRingPos] = patchRecord{
+		child:       weak.Make(child),
+		parent:      weak.Make(parent),
+		changedKeys: changedKeys,
+	}
+	patchRingPos = (patchRingPos + 1) % provenanceRingSize
+	provenanceMu.Unlock()
+}
+
+func recordZoneAlias(base, alias *Zone) {
+	if base == nil || alias == nil || base == alias {
+		return
+	}
+	provenanceMu.Lock()
+	root := resolveAliasLocked(base)
+	aliasRing[aliasRingPos] = aliasRecord{
+		alias: weak.Make(alias),
+		base:  weak.Make(root),
+	}
+	aliasRingPos = (aliasRingPos + 1) % provenanceRingSize
+	provenanceMu.Unlock()
+}
+
+func resolveAliasLocked(z *Zone) *Zone {
+	for i := range aliasRing {
+		if aliasRing[i].alias.Value() == z {
+			if b := aliasRing[i].base.Value(); b != nil {
+				return b
+			}
+		}
+	}
+	return z
+}
+
+// IncrementalFrom reports whether z was produced by an incremental Patch from old (including
+// through WithApexSets wrappers) and returns the canonical zone keys touched by that patch.
+func (z *Zone) IncrementalFrom(old *Zone) ([]string, bool) {
+	if z == nil || old == nil {
+		return nil, false
+	}
+	provenanceMu.Lock()
+	defer provenanceMu.Unlock()
+	childBase := resolveAliasLocked(z)
+	parentBase := resolveAliasLocked(old)
+	for i := range patchRing {
+		if patchRing[i].child.Value() == childBase && patchRing[i].parent.Value() == parentBase {
+			return patchRing[i].changedKeys, true
+		}
+	}
+	return nil, false
+}
 
 // An edit of a large zone changes a few of its sets, and to make all of it again takes tens of
 // milliseconds. Patch looks again only at the names that the change may concern:
@@ -118,7 +200,7 @@ func (z *Zone) Patch(sets []RRset) (*Zone, []Finding) {
 
 // patch does it by looking only at what may change. It is false when that is everything.
 func (z *Zone) patch(sets []RRset) (after *Zone, found []Finding, ok bool) {
-	p := patch{old: z, checker: checker{z: &Zone{name: z.name}, few: true}}
+	p := patch{old: z, checker: checker{z: &Zone{name: z.name, apexWild: none}, few: true}}
 	if !p.sortEdits(sets) {
 		return nil, nil, false
 	}
@@ -126,6 +208,13 @@ func (z *Zone) patch(sets []RRset) (after *Zone, found []Finding, ok bool) {
 	p.relink()
 	p.spread()
 	found = p.check()
+	if len(p.edits) > 0 {
+		ck := make([]string, len(p.edits))
+		for i := range p.edits {
+			ck[i] = p.edits[i].key
+		}
+		recordZonePatch(z, p.z, ck)
+	}
 	return p.z, found, true
 }
 
@@ -358,6 +447,13 @@ func (p *patch) place() {
 	}
 	if z.soa = old.soa; len(p.edits) > 0 && p.edits[0].key == "" {
 		z.setSOA()
+	} else {
+		z.soaSerial, z.hasSOA = old.soaSerial, old.hasSOA
+	}
+	if p.moved {
+		z.setWildcards()
+	} else {
+		z.apexWild, z.hasWild = old.apexWild, old.hasWild
 	}
 }
 

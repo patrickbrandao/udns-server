@@ -79,6 +79,12 @@ export interface CatalogGroupProfile {
   allow_notify?: NotifyACLRule[];
   allow_transfer?: TransferACLRule[];
   group: Untrusted;
+  max_expire?: number;
+  max_refresh?: number;
+  max_retry?: number;
+  min_expire?: number;
+  min_refresh?: number;
+  min_retry?: number;
   minimum_refresh?: number;
   primaries?: PrimaryEndpoint[];
   update_forwarding?: UpdateForwardingPolicy;
@@ -89,6 +95,12 @@ export interface CatalogGroupProfileInput {
   allow_notify?: NotifyACLRuleInput[];
   allow_transfer?: TransferACLRuleInput[];
   group: Sent;
+  max_expire?: number;
+  max_refresh?: number;
+  max_retry?: number;
+  min_expire?: number;
+  min_refresh?: number;
+  min_retry?: number;
   minimum_refresh?: number;
   primaries?: PrimaryEndpointInput[];
   update_forwarding?: UpdateForwardingPolicyInput;
@@ -781,6 +793,8 @@ export interface Warning {
 }
 
 export interface Zone {
+  /** Optional per-zone override for local zone isolation (F16). Null inherits server dns.confine_to_zone. */
+  confine_to_zone?: boolean | null;
   /** Version of the newest change of anything in the zone. It is what a restoration sends in `If-Match`. */
   content_version: string;
   dnssec: DnssecState;
@@ -792,6 +806,8 @@ export interface Zone {
   name: Untrusted;
   /** Logging of the queries for this zone, in all the servers. */
   query_log: Switch;
+  /** Optional per-zone override for RFC 9567 DNS Error Reporting agent domain (F16). Null inherits dns.report_channel; empty string disables. */
+  report_channel?: Untrusted | null;
   /** Role of the account in this zone, or of the token when it is less. */
   role: Role;
   rrset_count: number;
@@ -817,6 +833,13 @@ export interface ZoneEcsChange {
 
 export type ZoneKind = "primary" | "secondary" | "catalog" | "secondary_catalog";
 
+export interface ZoneOptionsChange {
+  /** Optional per-zone override for local zone isolation (F16). Null clears override to inherit server default. */
+  confine_to_zone?: boolean | null;
+  /** Optional per-zone override for RFC 9567 monitoring agent domain (F16). Empty string disables; null clears override to inherit server default. */
+  report_channel?: Sent | null;
+}
+
 export interface ZonePage {
   items: Zone[];
   next_cursor: string | null;
@@ -840,6 +863,12 @@ export interface ZoneTransferConfig {
   also_notify?: NotifyTarget[];
   catalog_uid?: Untrusted;
   group_profiles?: CatalogGroupProfile[];
+  max_expire?: number;
+  max_refresh?: number;
+  max_retry?: number;
+  min_expire?: number;
+  min_refresh?: number;
+  min_retry?: number;
   minimum_refresh?: number;
   notify_zone_ns?: boolean;
   owner_catalog?: Untrusted;
@@ -854,6 +883,12 @@ export interface ZoneTransferConfigInput {
   also_notify?: NotifyTargetInput[];
   catalog_uid?: Sent;
   group_profiles?: CatalogGroupProfileInput[];
+  max_expire?: number;
+  max_refresh?: number;
+  max_retry?: number;
+  min_expire?: number;
+  min_refresh?: number;
+  min_retry?: number;
   minimum_refresh?: number;
   notify_zone_ns?: boolean;
   owner_catalog?: Sent;

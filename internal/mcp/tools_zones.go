@@ -53,6 +53,8 @@ type zoneView struct {
 	DNSSEC          string    `json:"dnssec"`
 	QueryLog        toggle    `json:"query_log"`
 	ECSEnabled      bool      `json:"ecs_enabled"`
+	ConfineToZone   *bool     `json:"confine_to_zone"`
+	ReportChannel   *string   `json:"report_channel"`
 	StaleChallenges []string  `json:"stale_challenges"`
 	ContentVersion  string    `json:"content_version"`
 	Version         string    `json:"version"`
@@ -166,6 +168,8 @@ func viewZone(z store.ZoneInfo, role auth.Role, stale []string) zoneView {
 		DNSSEC:          string(z.DNSSEC),
 		QueryLog:        toggle{Enabled: z.QueryLogEnabled, Until: z.QueryLogUntil},
 		ECSEnabled:      z.ECSEnabled,
+		ConfineToZone:   z.ConfineToZone,
+		ReportChannel:   z.ReportChannel,
 		StaleChallenges: append([]string{}, stale...),
 		ContentVersion:  z.Newest.String(),
 		Version:         z.Version.String(),

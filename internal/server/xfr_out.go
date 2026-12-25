@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math/rand/v2"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -22,6 +24,7 @@ const (
 	defaultTransferMaxConcurrent = 16
 	defaultTransferTimeout       = 30 * time.Second
 	defaultTransferMaxZoneSize   = 64 << 20
+	defaultIXFRFallbackTTL       = 24 * time.Hour
 	defaultNotifyDebounce        = 5 * time.Second
 	defaultMinimumRefresh        = 60
 	defaultUpdateForwardTimeout  = 5 * time.Second
@@ -78,47 +81,71 @@ type xfrMetricKey struct {
 	result   string
 }
 
-// TransferOptions configures a TransferManager (specs/019, D-0062).
+// TransferOptions configures a TransferManager (specs/019, D-0062, D-0063).
 type TransferOptions struct {
-	Store          *store.Store
-	Keys           TSIGKeys
-	Logger         Logger
-	MaxConcurrent  int
-	Timeout        time.Duration
-	MaxZoneSize    int64
-	NotifyDebounce time.Duration
-	NotifyBackoff  []time.Duration
-	DialTLSConfig  *tls.Config
-	Now            func() time.Time
+	Store           *store.Store
+	Keys            TSIGKeys
+	Logger          Logger
+	MaxConcurrent   int
+	Timeout         time.Duration
+	MaxZoneSize     int64
+	IXFRFallbackTTL time.Duration
+	MinRefresh      time.Duration
+	MaxRefresh      time.Duration
+	MinRetry        time.Duration
+	MaxRetry        time.Duration
+	MinExpire       time.Duration
+	MaxExpire       time.Duration
+	NotifyDebounce  time.Duration
+	NotifyBackoff   []time.Duration
+	DialTLSConfig   *tls.Config
+	Now             func() time.Time
+	RandFloat       func() float64 // optional [0.0, 1.0) source for SOA timer jitter tests
+}
+
+type ixfrNegKey struct {
+	zone    string
+	primary string
 }
 
 // TransferManager coordinates Primary outbound transfers (AXFR/IXFR/XoT/XoQ), DNS NOTIFY,
 // Secondary inbound transfers (AXFR/IXFR/XoT/XoQ + EDNS EXPIRE + ZONEMD), Update Forwarding,
-// and Catalog Zones (RFC 9432 v2) (specs/019, D-0062).
+// and Catalog Zones (RFC 9432 v2) (specs/019, D-0062, D-0063).
 type TransferManager struct {
-	store          *store.Store
-	keys           TSIGKeys
-	log            Logger
-	sem            chan struct{}
-	timeout        time.Duration
-	maxZoneSize    int64
-	notifyDebounce time.Duration
-	notifyBackoff  []time.Duration
-	dialTLSConfig  *tls.Config
-	now            func() time.Time
+	store           *store.Store
+	keys            TSIGKeys
+	log             Logger
+	sem             chan struct{}
+	timeout         time.Duration
+	maxZoneSize     int64
+	ixfrFallbackTTL time.Duration
+	minRefreshSec   int
+	maxRefreshSec   int
+	minRetrySec     int
+	maxRetrySec     int
+	minExpireSec    int
+	maxExpireSec    int
+	notifyDebounce  time.Duration
+	notifyBackoff   []time.Duration
+	dialTLSConfig   *tls.Config
+	now             func() time.Time
+	randFloat       func() float64
+	xotPool         *xotConnPool
 
-	mu             sync.Mutex
-	xfrOut         map[xfrMetricKey]uint64
-	xfrIn          map[xfrMetricKey]uint64
-	notifySent     map[string]uint64
-	updateFwd      map[string]uint64
-	notifyFailed   map[string]int
-	catalogMembers map[string]int
-	catalogCOO     map[string]dns.Name
-	catalogList    map[string]map[dns.Name]catalogParsedMember
-	notifyTimers   map[string]*time.Timer
-	lastNotified   map[string]uint32
-	inFlightSec    map[string]bool
+	mu                sync.Mutex
+	xfrOut            map[xfrMetricKey]uint64
+	xfrIn             map[xfrMetricKey]uint64
+	notifySent        map[string]uint64
+	updateFwd         map[string]uint64
+	notifyFailed      map[string]int
+	catalogMembers    map[string]int
+	catalogCOO        map[string]dns.Name
+	catalogList       map[string]map[dns.Name]catalogParsedMember
+	notifyTimers      map[string]*time.Timer
+	lastNotified      map[string]uint32
+	inFlightSec       map[string]bool
+	ixfrNegCache      map[ixfrNegKey]time.Time
+	ixfrAxfrFallbacks map[ixfrNegKey]int
 
 	resyncCh chan dns.Name
 	stopOnce sync.Once
@@ -140,6 +167,10 @@ func NewTransferManager(o TransferOptions) *TransferManager {
 	if maxSize <= 0 {
 		maxSize = defaultTransferMaxZoneSize
 	}
+	ixfrTTL := o.IXFRFallbackTTL
+	if ixfrTTL <= 0 {
+		ixfrTTL = defaultIXFRFallbackTTL
+	}
 	debounce := o.NotifyDebounce
 	if debounce <= 0 {
 		debounce = defaultNotifyDebounce
@@ -152,31 +183,47 @@ func NewTransferManager(o TransferOptions) *TransferManager {
 	if now == nil {
 		now = time.Now
 	}
-	return &TransferManager{
-		store:          o.Store,
-		keys:           o.Keys,
-		log:            o.Logger,
-		sem:            make(chan struct{}, maxConc),
-		timeout:        timeout,
-		maxZoneSize:    maxSize,
-		notifyDebounce: debounce,
-		notifyBackoff:  backoff,
-		dialTLSConfig:  o.DialTLSConfig,
-		now:            now,
-		xfrOut:         make(map[xfrMetricKey]uint64),
-		xfrIn:          make(map[xfrMetricKey]uint64),
-		notifySent:     make(map[string]uint64),
-		updateFwd:      make(map[string]uint64),
-		notifyFailed:   make(map[string]int),
-		catalogMembers: make(map[string]int),
-		catalogCOO:     make(map[string]dns.Name),
-		catalogList:    make(map[string]map[dns.Name]catalogParsedMember),
-		notifyTimers:   make(map[string]*time.Timer),
-		lastNotified:   make(map[string]uint32),
-		inFlightSec:    make(map[string]bool),
-		resyncCh:       make(chan dns.Name, 128),
-		stopCh:         make(chan struct{}),
+	rf := o.RandFloat
+	if rf == nil {
+		rf = rand.Float64
 	}
+	tm := &TransferManager{
+		store:             o.Store,
+		keys:              o.Keys,
+		log:               o.Logger,
+		sem:               make(chan struct{}, maxConc),
+		timeout:           timeout,
+		maxZoneSize:       maxSize,
+		ixfrFallbackTTL:   ixfrTTL,
+		minRefreshSec:     int(o.MinRefresh / time.Second),
+		maxRefreshSec:     int(o.MaxRefresh / time.Second),
+		minRetrySec:       int(o.MinRetry / time.Second),
+		maxRetrySec:       int(o.MaxRetry / time.Second),
+		minExpireSec:      int(o.MinExpire / time.Second),
+		maxExpireSec:      int(o.MaxExpire / time.Second),
+		notifyDebounce:    debounce,
+		notifyBackoff:     backoff,
+		dialTLSConfig:     o.DialTLSConfig,
+		now:               now,
+		randFloat:         rf,
+		xfrOut:            make(map[xfrMetricKey]uint64),
+		xfrIn:             make(map[xfrMetricKey]uint64),
+		notifySent:        make(map[string]uint64),
+		updateFwd:         make(map[string]uint64),
+		notifyFailed:      make(map[string]int),
+		catalogMembers:    make(map[string]int),
+		catalogCOO:        make(map[string]dns.Name),
+		catalogList:       make(map[string]map[dns.Name]catalogParsedMember),
+		notifyTimers:      make(map[string]*time.Timer),
+		lastNotified:      make(map[string]uint32),
+		inFlightSec:       make(map[string]bool),
+		ixfrNegCache:      make(map[ixfrNegKey]time.Time),
+		ixfrAxfrFallbacks: make(map[ixfrNegKey]int),
+		resyncCh:          make(chan dns.Name, 128),
+		stopCh:            make(chan struct{}),
+	}
+	tm.xotPool = newXoTConnPool(tm)
+	return tm
 }
 
 // Start launches the background NOTIFY watcher and Secondary/Catalog scheduler loops.
@@ -203,6 +250,9 @@ func (m *TransferManager) Close() {
 	}
 	m.stopOnce.Do(func() {
 		close(m.stopCh)
+		if m.xotPool != nil {
+			m.xotPool.closeAll()
+		}
 		m.mu.Lock()
 		for k, t := range m.notifyTimers {
 			t.Stop()
@@ -1007,10 +1057,17 @@ func writeFramedDNS(w io.Writer, msg []byte) error {
 	}
 	var hdr [2]byte
 	binary.BigEndian.PutUint16(hdr[:], uint16(len(msg)&0xffff))
-	if _, err := w.Write(hdr[:]); err != nil {
+	// Coalesce 2-byte prefix + DNS payload: single writev syscall on *net.TCPConn,
+	// single atomic frame on lockedFrameWriter / TLS (specs/005, F16, D-0063).
+	if _, ok := w.(*net.TCPConn); ok {
+		bufs := net.Buffers{hdr[:], msg}
+		_, err := bufs.WriteTo(w)
 		return err
 	}
-	_, err := w.Write(msg)
+	frame := make([]byte, 2+len(msg))
+	frame[0], frame[1] = hdr[0], hdr[1]
+	copy(frame[2:], msg)
+	_, err := w.Write(frame)
 	return err
 }
 

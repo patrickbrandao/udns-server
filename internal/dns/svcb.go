@@ -8,22 +8,30 @@ import (
 	"strings"
 )
 
-// Parameters of SVCB and HTTPS that have a format (RFC 9460, section 14.3.2, and RFC 9848 for
-// ech). The other ones, such as dohpath, are written as key and their number, with the bytes of
-// the value.
+// Parameters of SVCB and HTTPS that have a format (RFC 9460, section 14.3.2; RFC 9848 for
+// ech; RFC 9461 for dohpath; RFC 9540 for ohttp; IANA SvcParamKeys for tls-supported-groups,
+// docpath, pvd, and oots, F16/D-0063). Other parameters are written as key and their number.
 const (
-	paramMandatory     = 0
-	paramALPN          = 1
-	paramNoDefaultALPN = 2
-	paramPort          = 3
-	paramIPv4Hint      = 4
-	paramECH           = 5
-	paramIPv6Hint      = 6
+	paramMandatory          = 0
+	paramALPN               = 1
+	paramNoDefaultALPN      = 2
+	paramPort               = 3
+	paramIPv4Hint           = 4
+	paramECH                = 5
+	paramIPv6Hint           = 6
+	paramDOHPath            = 7
+	paramOHTTP              = 8
+	paramTLSSupportedGroups = 9
+	paramDOCPath            = 10
+	paramPVD                = 11
+	paramOOTS               = 12
 )
 
 var paramNames = map[uint16]string{
 	paramMandatory: "mandatory", paramALPN: "alpn", paramNoDefaultALPN: "no-default-alpn", paramPort: "port",
 	paramIPv4Hint: "ipv4hint", paramECH: "ech", paramIPv6Hint: "ipv6hint",
+	paramDOHPath: "dohpath", paramOHTTP: "ohttp", paramTLSSupportedGroups: "tls-supported-groups",
+	paramDOCPath: "docpath", paramPVD: "pvd", paramOOTS: "oots",
 }
 
 var paramKeys = invert(paramNames)
@@ -45,6 +53,9 @@ const (
 	errNeedsALPN      = reason("needs the parameter alpn too")
 	errECH            = reason("must be a whole list of ECH configurations (ECHConfigList), with its length")
 	errAliasParams    = reason("a record with priority 0 is an alias, and an alias has no parameters")
+	errParamNonEmpty  = reason("must not be empty")
+	errTLSGroups      = reason("must be a non-empty list of unique 16-bit TLS group identifiers")
+	errOOTS           = reason("must be an integer from 0 to 100")
 )
 
 // paramName returns how the parameter is written.
@@ -119,14 +130,24 @@ func (p *dataParser) params(dst []byte) ([]byte, error) {
 // parseParamValue reads the value of a parameter. One that is written with its number, and not
 // with its name, has its bytes as they are in the message.
 func parseParamValue(key uint16, text string, named bool) ([]byte, error) {
-	if named && key != paramALPN && strings.Contains(text, `\`) {
+	if named && key != paramALPN && key != paramDOHPath && key != paramDOCPath && strings.Contains(text, `\`) {
 		return nil, errParamEscape // RFC 9460, sections 7.2, 7.3 and 8; RFC 9848, section 3
 	}
-	if !named || key == paramNoDefaultALPN {
+	if !named || key == paramNoDefaultALPN || key == paramOHTTP || key == paramPVD {
+		return appendDecoded(nil, text)
+	}
+	if key == paramDOHPath || key == paramDOCPath {
 		return appendDecoded(nil, text)
 	}
 	if key == paramPort {
 		return appendUint16Text(nil, text)
+	}
+	if key == paramOOTS {
+		v, err := strconv.ParseUint(text, 10, 8)
+		if err != nil || v > 100 {
+			return nil, errOOTS
+		}
+		return []byte{uint8(v)}, nil
 	}
 	if key == paramECH {
 		value, err := base64.StdEncoding.Strict().DecodeString(text)
@@ -154,6 +175,8 @@ func parseParamValue(key uint16, text string, named bool) ([]byte, error) {
 			data, err = appendAddrBytes(data, item, kindIPv4)
 		case paramIPv6Hint:
 			data, err = appendAddrBytes(data, item, kindIPv6)
+		case paramTLSSupportedGroups:
+			data, err = appendUint16Text(data, item)
 		default: // paramMandatory
 			var k uint16
 			k, err = parseParamKey(item)
@@ -267,7 +290,7 @@ func checkParamValue(key uint16, value []byte) error {
 			}
 			value = value[size:]
 		}
-	case paramNoDefaultALPN:
+	case paramNoDefaultALPN, paramOHTTP, paramPVD:
 		if len(value) != 0 {
 			return errParamEmpty
 		}
@@ -284,6 +307,26 @@ func checkParamValue(key uint16, value []byte) error {
 	case paramIPv6Hint:
 		if len(value) == 0 || len(value)%16 != 0 {
 			return errIPv6
+		}
+	case paramDOHPath, paramDOCPath:
+		if len(value) == 0 {
+			return errParamNonEmpty
+		}
+	case paramTLSSupportedGroups:
+		if len(value) == 0 || len(value)%2 != 0 {
+			return errTLSGroups
+		}
+		seen := make(map[uint16]struct{}, len(value)/2)
+		for i := 0; i < len(value); i += 2 {
+			g := binary.BigEndian.Uint16(value[i:])
+			if _, dup := seen[g]; dup {
+				return errTLSGroups
+			}
+			seen[g] = struct{}{}
+		}
+	case paramOOTS:
+		if len(value) != 1 || value[0] > 100 {
+			return errOOTS
 		}
 	}
 	return nil
@@ -363,6 +406,9 @@ func appendParamsText(dst, data []byte) []byte {
 		case paramPort:
 			dst = strconv.AppendUint(dst, uint64(binary.BigEndian.Uint16(value)), 10)
 			continue
+		case paramOOTS:
+			dst = strconv.AppendUint(dst, uint64(value[0]), 10)
+			continue
 		case paramALPN:
 			dst = appendQuoted(dst, alpnList(value))
 			continue
@@ -370,7 +416,7 @@ func appendParamsText(dst, data []byte) []byte {
 			dst = base64.StdEncoding.AppendEncode(append(dst, '"'), value)
 			dst = append(dst, '"')
 			continue
-		case paramMandatory:
+		case paramMandatory, paramTLSSupportedGroups:
 			size = 2
 		case paramIPv4Hint:
 			size = 4
@@ -384,9 +430,13 @@ func appendParamsText(dst, data []byte) []byte {
 			if i > 0 {
 				dst = append(dst, ',')
 			}
-			if item := value[i : i+size]; key == paramMandatory {
+			item := value[i : i+size]
+			switch key {
+			case paramMandatory:
 				dst = append(dst, paramName(binary.BigEndian.Uint16(item))...)
-			} else {
+			case paramTLSSupportedGroups:
+				dst = strconv.AppendUint(dst, uint64(binary.BigEndian.Uint16(item)), 10)
+			default:
 				dst = appendAddr(dst, item)
 			}
 		}

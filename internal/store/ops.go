@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/dns"
 )
 
 const (
@@ -569,6 +571,96 @@ func (s *Store) SetZoneECS(ctx context.Context, c ZoneECSChange) (Result, error)
 			obj["ecs_enabled"] = json.RawMessage("true")
 		} else {
 			delete(obj, "ecs_enabled")
+		}
+		data, err := json.Marshal(obj)
+		if err != nil {
+			return nil, err
+		}
+		return []EditItem{{
+			Key:   zone,
+			Base:  c.Base,
+			Value: Value{Data: json.RawMessage(data)},
+		}}, nil
+	})
+}
+
+// ZoneOptionsChange updates per-zone DNS protocol overrides (confine_to_zone and report_channel,
+// F16, D-0063). A nil pointer clears the override so the zone inherits the global YAML default;
+// an empty ReportChannel ("") explicitly disables RFC 9567 reporting for that zone.
+type ZoneOptionsChange struct {
+	Author           string
+	Source           Source
+	Zone             Key
+	Base             Version
+	SetConfine       bool
+	ConfineToZone    *bool
+	SetReportChannel bool
+	ReportChannel    *string
+	Allowed          func(context.Context) error
+}
+
+// SetZoneOptions atomically updates per-zone confine_to_zone and/or report_channel overrides
+// in KindZone metadata and replicates them via HLC sync (F16, D-0063).
+func (s *Store) SetZoneOptions(ctx context.Context, c ZoneOptionsChange) (Result, error) {
+	zone := c.Zone.normalized()
+	if _, err := zone.check(); err != nil || zone.Kind != KindZone {
+		return Result{}, fmt.Errorf("zone options setting requires a valid zone key: %w", ErrKind)
+	}
+	if zone.View != "" {
+		return Result{}, errors.Join(ErrKind, ErrViewForbiddenType)
+	}
+	var normalizedRC *string
+	if c.SetReportChannel && c.ReportChannel != nil {
+		raw := strings.TrimSpace(*c.ReportChannel)
+		if raw == "" {
+			empty := ""
+			normalizedRC = &empty
+		} else {
+			n, err := dns.ParseName(raw)
+			if err != nil || n.IsRoot() {
+				return Result{}, fmt.Errorf("invalid report_channel domain %q: %w", raw, ErrInvalidInput)
+			}
+			clean := strings.TrimSuffix(n.Lower().String(), ".")
+			normalizedRC = &clean
+		}
+	}
+	return s.edit(ctx, c.Author, c.Source, false, func(ed *editor) ([]EditItem, error) {
+		if err := s.permitted(ctx, c.Allowed); err != nil {
+			return nil, err
+		}
+		r, err := ed.load(zone)
+		if err != nil {
+			return nil, err
+		}
+		if !r.exists(zone) {
+			return nil, fmt.Errorf("%s: %w", zone, ErrNotFound)
+		}
+		obj := map[string]json.RawMessage{}
+		if len(r.value) > 0 {
+			if err := json.Unmarshal(r.value, &obj); err != nil {
+				return nil, fmt.Errorf("decode zone metadata: %w", ErrCorrupt)
+			}
+		}
+		if c.SetConfine {
+			switch {
+			case c.ConfineToZone == nil:
+				delete(obj, "confine_to_zone")
+			case *c.ConfineToZone:
+				obj["confine_to_zone"] = json.RawMessage("true")
+			default:
+				obj["confine_to_zone"] = json.RawMessage("false")
+			}
+		}
+		if c.SetReportChannel {
+			if normalizedRC == nil {
+				delete(obj, "report_channel")
+			} else {
+				encoded, merr := json.Marshal(*normalizedRC)
+				if merr != nil {
+					return nil, merr
+				}
+				obj["report_channel"] = encoded
+			}
 		}
 		data, err := json.Marshal(obj)
 		if err != nil {

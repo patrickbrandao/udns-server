@@ -205,13 +205,20 @@ func (s *server) startDNS(ctx context.Context) error {
 	var tm *dnsserver.TransferManager
 	if rawStore := unwrapStore(s.db); rawStore != nil {
 		tm = dnsserver.NewTransferManager(dnsserver.TransferOptions{
-			Store:         rawStore,
-			Keys:          tsigKeys,
-			Logger:        s.logger,
-			MaxConcurrent: s.cfg.Transfer.MaxConcurrent,
-			Timeout:       s.cfg.Transfer.Timeout,
-			MaxZoneSize:   s.cfg.Transfer.MaxZoneSize,
-			Now:           s.sys.now,
+			Store:           rawStore,
+			Keys:            tsigKeys,
+			Logger:          s.logger,
+			MaxConcurrent:   s.cfg.Transfer.MaxConcurrent,
+			Timeout:         s.cfg.Transfer.Timeout,
+			MaxZoneSize:     s.cfg.Transfer.MaxZoneSize,
+			IXFRFallbackTTL: s.cfg.Transfer.IXFRFallbackTTL,
+			MinRefresh:      s.cfg.Transfer.MinRefresh,
+			MaxRefresh:      s.cfg.Transfer.MaxRefresh,
+			MinRetry:        s.cfg.Transfer.MinRetry,
+			MaxRetry:        s.cfg.Transfer.MaxRetry,
+			MinExpire:       s.cfg.Transfer.MinExpire,
+			MaxExpire:       s.cfg.Transfer.MaxExpire,
+			Now:             s.sys.now,
 		})
 		tm.Start(context.WithoutCancel(ctx))
 		s.transfers = tm
@@ -242,6 +249,8 @@ func (s *server) startDNS(ctx context.Context) error {
 		RateLimitNetwork: s.cfg.DNS.RateLimitNetwork,
 		RateLimitExempt:  s.cfg.DNS.RateLimitExempt,
 		Firewall:         fw,
+		ConfineToZone:    s.cfg.DNS.ConfineToZone,
+		ReportChannel:    s.cfg.DNS.ReportChannel,
 	})
 	s.responder = responder
 	if s.cfg.DNS.Listen == "" && s.cfg.DoT.Listen == "" && s.cfg.DoQ.Listen == "" {
@@ -249,16 +258,23 @@ func (s *server) startDNS(ctx context.Context) error {
 		return nil
 	}
 	dnsOpts := dnsserver.Options{
-		Address:          s.cfg.DNS.Listen,
-		DoTAddress:       s.cfg.DoT.Listen,
-		DoQAddress:       s.cfg.DoQ.Listen,
-		TLSConfig:        s.dotTLSConfig(),
-		Handler:          responder.Respond,
-		Logger:           s.logger,
-		RateLimit:        s.cfg.DNS.RateLimit,
-		RateLimitNetwork: s.cfg.DNS.RateLimitNetwork,
-		RateLimitExempt:  s.cfg.DNS.RateLimitExempt,
-		ProxyProtocol:    s.cfg.DNS.ProxyProtocol,
+		Address:            s.cfg.DNS.Listen,
+		DoTAddress:         s.cfg.DoT.Listen,
+		DoQAddress:         s.cfg.DoQ.Listen,
+		TLSConfig:          s.dotTLSConfig(),
+		Handler:            responder.Respond,
+		Logger:             s.logger,
+		RateLimit:          s.cfg.DNS.RateLimit,
+		RateLimitNetwork:   s.cfg.DNS.RateLimitNetwork,
+		RateLimitExempt:    s.cfg.DNS.RateLimitExempt,
+		ProxyProtocol:      s.cfg.DNS.ProxyProtocol,
+		ReusePort:          s.cfg.DNS.ReusePort,
+		UDPBatchSize:       s.cfg.DNS.UDPBatchSize,
+		IPFreebind:         s.cfg.DNS.IPFreebind,
+		UDPRcvBuf:          s.cfg.DNS.UDPRcvBuf,
+		UDPSndBuf:          s.cfg.DNS.UDPSndBuf,
+		TCPFastOpen:        s.cfg.DNS.TCPFastOpen,
+		TCPOverloadTimeout: s.cfg.DNS.TCPOverloadTimeout,
 	}
 	if tm != nil {
 		dnsOpts.TCPStreamHandler = tm.HandleTCPTransfer
@@ -285,7 +301,7 @@ func (s *server) startDNS(ctx context.Context) error {
 	return nil
 }
 
-// reloadDNS hot-reloads dns.firewall and dns.proxy_protocol on SIGHUP (D-0056).
+// reloadDNS hot-reloads dns.firewall, dns.proxy_protocol, dns.confine_to_zone and dns.report_channel on SIGHUP (D-0056, D-0063).
 func (s *server) reloadDNS(cfg *config.Config) {
 	if s.responder != nil {
 		fw, err := dnsserver.CompileFirewall(cfg.DNS.Firewall)
@@ -294,6 +310,8 @@ func (s *server) reloadDNS(cfg *config.Config) {
 		} else {
 			s.responder.SetFirewall(fw)
 		}
+		s.responder.SetConfineToZone(cfg.DNS.ConfineToZone)
+		s.responder.SetReportChannel(cfg.DNS.ReportChannel)
 	}
 	if s.dnsListener != nil {
 		s.dnsListener.SetProxyProtocol(cfg.DNS.ProxyProtocol)

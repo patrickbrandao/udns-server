@@ -74,6 +74,9 @@ type chain struct {
 	denial Denial
 	hashed []hashedLink // with NSEC3
 	named  []namedLink  // with NSEC
+	// nodeLinks precompiles, for each zone node index, the matching NSEC3 link index in hashed
+	// (or -1 for delegated nodes), updated incrementally on point edits (specs/006, F16, D-0063).
+	nodeLinks []int32
 	// bitmaps has the bit maps of types, each one once: most names have the same few.
 	bitmaps []string
 	ttl     uint32
@@ -156,10 +159,17 @@ type chainBuilder struct {
 }
 
 // newLayout looks at a zone. old is the same zone as it was before, or nil: with NSEC3, only the names
-// that are not the same are hashed, and the rest of the chain is copied. A large zone is ready some
-// twenty times sooner.
+// that are not the same are hashed, and the rest of the chain is copied. On point edits from dns.Zone.Patch,
+// patchLayoutIncremental updates only the affected NSEC3 hash intervals and precompiled coverage pointers
+// without scanning the full zone (specs/006, F16, D-0063).
 func newLayout(zone *dns.Zone, d Denial, hashOf func(dns.Name) hash, old *Zone) layout {
 	if old != nil && d == NSEC3 && old.chain.denial == NSEC3 && !old.chain.merged && old.name == zone.Name().Lower() {
+		if changed, ok := zone.IncrementalFrom(old.zone); ok &&
+			len(changed) > 0 && len(changed) <= zone.NumNames()/8+4 && len(old.chain.nodeLinks) == old.zone.NumNames() {
+			if l, ok := patchLayoutIncremental(zone, hashOf, old, changed); ok {
+				return l
+			}
+		}
 		if l, ok := patchLayout(zone, hashOf, old); ok {
 			return l
 		}
@@ -186,8 +196,214 @@ func newLayout(zone *dns.Zone, d Denial, hashOf func(dns.Name) hash, old *Zone) 
 	if d == NSEC3 {
 		slices.SortFunc(b.hashed, compareHashes)
 		b.merge()
+		b.nodeLinks = buildNodeLinks(zone, b.hashed, hashOf)
 	}
 	return layout{owned: owned, chain: b.chain}
+}
+
+func findOrderIndex(zone *dns.Zone, order string) (int, bool) {
+	i := sort.Search(zone.NumNames(), func(i int) bool {
+		return zone.NameAt(i).Order >= order
+	})
+	return i, i < zone.NumNames() && zone.NameAt(i).Order == order
+}
+
+func findHashIndex(hashed []hashedLink, h hash) int32 {
+	i, ok := sort.Find(len(hashed), func(i int) int { return bytes.Compare(h[:], hashed[i].hash[:]) })
+	if !ok {
+		return -1
+	}
+	return int32(i & 0x7fffffff)
+}
+
+func buildNodeLinks(zone *dns.Zone, hashed []hashedLink, hashOf func(dns.Name) hash) []int32 {
+	links := make([]int32, zone.NumNames())
+	for i := range zone.NumNames() {
+		n := zone.NameAt(i)
+		if n.Place == dns.Delegated {
+			links[i] = -1
+			continue
+		}
+		links[i] = findHashIndex(hashed, hashOf(n.Name))
+	}
+	return links
+}
+
+// patchLayoutIncremental updates only the NSEC3 links and precompiled node coverage pointers
+// touched by a point edit from dns.Zone.Patch (specs/006, F16, D-0063).
+func patchLayoutIncremental(zone *dns.Zone, hashOf func(dns.Name) hash, old *Zone, changedKeys []string) (layout, bool) {
+	oldAffected := make([]int, 0, len(changedKeys)*2)
+	newAffected := make([]int, 0, len(changedKeys)*2)
+	oldCount, newCount := old.zone.NumNames(), zone.NumNames()
+
+	for _, ck := range changedKeys {
+		oi, oFound := findOrderIndex(old.zone, ck)
+		ni, nFound := findOrderIndex(zone, ck)
+		if oFound && old.zone.NameAt(oi).Place == dns.Delegation ||
+			nFound && zone.NameAt(ni).Place == dns.Delegation ||
+			(oFound && nFound && old.zone.NameAt(oi).Place != zone.NameAt(ni).Place) {
+			// Delegation boundary change may affect an entire subtree; fall back to patchLayout.
+			return layout{}, false
+		}
+		if oFound {
+			oldAffected = append(oldAffected, oi)
+			if oi+1 < oldCount {
+				oldAffected = append(oldAffected, oi+1)
+			}
+		} else if oi < oldCount {
+			oldAffected = append(oldAffected, oi)
+		}
+		if nFound {
+			newAffected = append(newAffected, ni)
+			if ni+1 < newCount {
+				newAffected = append(newAffected, ni+1)
+			}
+		} else if ni < newCount {
+			newAffected = append(newAffected, ni)
+		}
+	}
+	slices.Sort(oldAffected)
+	oldAffected = slices.Compact(oldAffected)
+	slices.Sort(newAffected)
+	newAffected = slices.Compact(newAffected)
+
+	b := chainBuilder{chain: chain{denial: NSEC3, bitmaps: slices.Clip(old.chain.bitmaps)}, hash: hashOf, known: map[string]uint32{}}
+	for i, types := range b.bitmaps {
+		b.known[types] = uint32(i & 0xffffffff)
+	}
+	b.ttl, _ = zone.NegativeTTL()
+
+	// Pair up affected old/new indices by canonical Order and skip unchanged nodes.
+	ai, bi := 0, 0
+	sameStructure := oldCount == newCount && old.zone.NumSets() == zone.NumSets()
+	for ai < len(oldAffected) && bi < len(newAffected) {
+		oi, ni := oldAffected[ai], newAffected[bi]
+		o := old.zone.NameAt(oi)
+		n := zone.NameAt(ni)
+		switch {
+		case o.Order < n.Order:
+			b.remove(old.zone, oi, &o)
+			sameStructure = false
+			ai++
+		case o.Order > n.Order:
+			b.addName(zone, ni, &n)
+			sameStructure = false
+			bi++
+		default:
+			if sameTypes(&n, &o) && emptyAbove(zone, ni) == emptyAbove(old.zone, oi) {
+				if n.FirstSet != o.FirstSet {
+					sameStructure = false
+				}
+			} else {
+				sameStructure = false
+				b.remove(old.zone, oi, &o)
+				b.addName(zone, ni, &n)
+			}
+			ai++
+			bi++
+		}
+	}
+	for ; ai < len(oldAffected); ai++ {
+		oi := oldAffected[ai]
+		o := old.zone.NameAt(oi)
+		b.remove(old.zone, oi, &o)
+		sameStructure = false
+	}
+	for ; bi < len(newAffected); bi++ {
+		ni := newAffected[bi]
+		n := zone.NameAt(ni)
+		b.addName(zone, ni, &n)
+		sameStructure = false
+	}
+
+	var owned []int32
+	if sameStructure {
+		owned = old.owned
+	} else {
+		owned = make([]int32, 0, zone.NumSets())
+		for i := range newCount {
+			n := zone.NameAt(i)
+			owned = appendOwned(owned, &n)
+		}
+	}
+
+	added := b.hashed
+	if len(added)+len(b.gone) == 0 {
+		b.hashed = old.chain.hashed
+		if oldCount == newCount {
+			b.nodeLinks = old.chain.nodeLinks
+		} else {
+			b.nodeLinks = buildNodeLinks(zone, b.hashed, hashOf)
+		}
+		return layout{owned: owned, chain: b.chain}, true
+	}
+
+	slices.SortFunc(added, compareHashes)
+	slices.SortFunc(b.gone, func(a, b hash) int { return bytes.Compare(a[:], b[:]) })
+
+	// Track old->new index remapping in O(len(old.chain.hashed)) so unchanged nodes update their
+	// precompiled NSEC3 coverage pointer in O(1) without rehashing any unchanged name!
+	oldToNew := make([]int32, len(old.chain.hashed))
+	b.hashed = make([]hashedLink, 0, max(0, len(old.chain.hashed)-len(b.gone)+len(added)))
+	gone := b.gone
+	put := func(l hashedLink) bool {
+		if n := len(b.hashed); n > 0 && b.hashed[n-1].hash == l.hash {
+			return false
+		}
+		b.hashed = append(b.hashed, l)
+		return true
+	}
+	for oldIdx, l := range old.chain.hashed {
+		if len(gone) > 0 && gone[0] == l.hash {
+			oldToNew[oldIdx] = -1
+			gone = gone[1:]
+			continue
+		}
+		for len(added) > 0 && bytes.Compare(added[0].hash[:], l.hash[:]) < 0 {
+			if !put(added[0]) {
+				return layout{}, false
+			}
+			added = added[1:]
+		}
+		oldToNew[oldIdx] = int32(len(b.hashed) & 0x7fffffff)
+		if !put(l) {
+			return layout{}, false
+		}
+	}
+	for _, l := range added {
+		if !put(l) {
+			return layout{}, false
+		}
+	}
+	if len(gone) != 0 {
+		return layout{}, false
+	}
+
+	// Update precompiled nodeLinks using oldToNew for unchanged nodes (by canonical Order alignment)
+	// and findHashIndex only for newly inserted/changed nodes.
+	newLinks := make([]int32, newCount)
+	oj := 0
+	for ni := range newCount {
+		n := zone.NameAt(ni)
+		if n.Place == dns.Delegated {
+			newLinks[ni] = -1
+			continue
+		}
+		for oj < oldCount && old.zone.NameAt(oj).Order < n.Order {
+			oj++
+		}
+		if oj < oldCount && old.zone.NameAt(oj).Order == n.Order {
+			if oldLink := old.chain.nodeLinks[oj]; oldLink >= 0 && int(oldLink) < len(oldToNew) && oldToNew[oldLink] >= 0 {
+				newLinks[ni] = oldToNew[oldLink]
+				oj++
+				continue
+			}
+			oj++
+		}
+		newLinks[ni] = findHashIndex(b.hashed, hashOf(n.Name))
+	}
+	b.nodeLinks = newLinks
+	return layout{owned: owned, chain: b.chain}, true
 }
 
 // patchLayout makes the layout of a zone from the one that it had before. It is false when two names
@@ -228,6 +444,11 @@ func patchLayout(zone *dns.Zone, hashOf func(dns.Name) hash, old *Zone) (layout,
 	added := b.hashed
 	if len(added)+len(b.gone) == 0 {
 		b.hashed = old.chain.hashed
+		if len(old.chain.nodeLinks) == zone.NumNames() {
+			b.nodeLinks = old.chain.nodeLinks
+		} else {
+			b.nodeLinks = buildNodeLinks(zone, b.hashed, hashOf)
+		}
 		return layout{owned: owned, chain: b.chain}, true
 	}
 	slices.SortFunc(added, compareHashes)
@@ -261,7 +482,11 @@ func patchLayout(zone *dns.Zone, hashOf func(dns.Name) hash, old *Zone) (layout,
 			return layout{}, false
 		}
 	}
-	return layout{owned: owned, chain: b.chain}, len(gone) == 0
+	if len(gone) == 0 {
+		b.nodeLinks = buildNodeLinks(zone, b.hashed, hashOf)
+		return layout{owned: owned, chain: b.chain}, true
+	}
+	return layout{}, false
 }
 
 // sameTypes reports whether a name has the same types of records, of the same zone, at two times.

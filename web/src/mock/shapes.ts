@@ -34,6 +34,7 @@ export type TsigKey = Trusted<api.TsigKey>;
 export type UserChange = Trusted<api.UserChange>;
 export type User = Trusted<api.User>;
 export type Zone = Trusted<api.Zone>;
+export type ZoneOptionsChange = Trusted<api.ZoneOptionsChange>;
 export type {
   Denial,
   DnssecAction,

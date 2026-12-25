@@ -86,7 +86,7 @@ func TestCanonicalData(t *testing.T) {
 		{TypeRRSIG, "TYPE16705 65 65 1 1 1 1 Example. QUFB", "TYPE16705 65 65 1 19700101000001 19700101000001 1 example. QUFB"},
 		// RFC 6840, section 5.1, and RFC 3597, section 7.
 		{TypeNSEC, "Host.Example. A", "Host.Example. A"},
-		{TypeSVCB, `1 Svc.X. key9="A"`, `1 Svc.X. key9="A"`},
+		{TypeSVCB, `1 Svc.X. key669="A"`, `1 Svc.X. key669="A"`},
 		{TypeHTTPS, "0 Svc.X.", "0 Svc.X."},
 		{TypeTXT, `"ABC"`, `"ABC"`},
 		{TypeCAA, `0 Issue "CA"`, `0 Issue "CA"`},

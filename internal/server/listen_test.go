@@ -33,6 +33,7 @@ const patience = time.Minute
 func testTuning() tuning {
 	t := defaultTuning()
 	t.idle = 10 * patience
+	t.slowAccept = 0
 	return t
 }
 
@@ -874,8 +875,19 @@ func TestHandlerDefects(t *testing.T) {
 	dial(t, l, "tcp").wantOpen("after the defects")
 	out.mu.Lock()
 	defer out.mu.Unlock()
-	if len(out.lines) != 1 || !strings.Contains(out.lines[0], "panic while handling a DNS message") || !strings.Contains(out.lines[0], "a defect") {
-		t.Errorf("log: %q", out.lines)
+	var errLines, rrlLines int
+	for _, line := range out.lines {
+		switch {
+		case strings.Contains(line, "panic while handling a DNS message") && strings.Contains(line, "a defect"):
+			errLines++
+		case strings.Contains(line, "DNS response rate limit"):
+			rrlLines++
+		default:
+			t.Errorf("unexpected log line: %q", line)
+		}
+	}
+	if errLines != 1 || rrlLines > 1 {
+		t.Errorf("log: %q (errLines=%d, rrlLines=%d)", out.lines, errLines, rrlLines)
 	}
 }
 

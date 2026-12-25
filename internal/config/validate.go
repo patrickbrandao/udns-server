@@ -55,6 +55,7 @@ func (l *loader) validate() {
 	l.validateDoQ()
 	l.validateDoH()
 	l.validateSync()
+	l.validateTransfer()
 	l.validateAdmin()
 
 	if c.Auth.SessionIdle > c.Auth.SessionMax {
@@ -187,6 +188,22 @@ func (l *loader) validateDoH() {
 		} else if len(c.HTTP.TrustedProxies) == 0 {
 			l.warn("doh.enabled is true without HTTPS or http.trusted_proxies: DoH in production requires HTTPS or a trusted reverse proxy")
 		}
+	}
+}
+
+func (l *loader) validateTransfer() {
+	t := l.cfg.Transfer
+	if t.MinRefresh > t.MaxRefresh {
+		l.combination("min_refresh must not be greater than max_refresh",
+			[]string{"transfer.min_refresh", "transfer.max_refresh"})
+	}
+	if t.MinRetry > t.MaxRetry {
+		l.combination("min_retry must not be greater than max_retry",
+			[]string{"transfer.min_retry", "transfer.max_retry"})
+	}
+	if t.MinExpire > t.MaxExpire {
+		l.combination("min_expire must not be greater than max_expire",
+			[]string{"transfer.min_expire", "transfer.max_expire"})
 	}
 }
 

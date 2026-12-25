@@ -135,10 +135,6 @@ func (m *TransferManager) syncSecondaryZone(ctx context.Context, zi store.ZoneIn
 	zname := zi.Zone.Lower()
 	curSt, hasCur, _ := m.store.SecondaryState(ctx, zname)
 	curSets, _ := m.store.SecondaryRRsets(ctx, zname)
-	minRefresh := zi.Transfer.MinimumRefresh
-	if minRefresh <= 0 {
-		minRefresh = defaultMinimumRefresh
-	}
 	now := m.now().UTC()
 	var lastErr error
 
@@ -152,37 +148,52 @@ func (m *TransferManager) syncSecondaryZone(ctx context.Context, zi store.ZoneIn
 				continue
 			}
 			if dns.SerialCompare(upSOA.Serial, curSt.Serial) <= 0 {
-				// Already up to date! Refresh timers & ExpireAt.
-				refreshSec := max(int(upSOA.Refresh), minRefresh)
-				expireSec := effectiveExpire(upSOA.Expire, upExp, hasExp)
+				// Already up to date! Refresh timers with [min, max] bounds + [90%, 100%] jitter.
+				refreshDur := m.computeRefreshDelay(upSOA.Refresh, zi.Transfer)
+				expireDur := m.computeExpireDuration(effectiveExpire(upSOA.Expire, upExp, hasExp), zi.Transfer)
 				next := curSt
 				next.Zone = zname
 				next.State = "active"
 				next.LastRefresh = now
 				next.LastAttempt = now
-				next.NextRefresh = now.Add(time.Duration(refreshSec) * time.Second)
-				next.ExpireAt = now.Add(time.Duration(expireSec) * time.Second)
+				next.NextRefresh = now.Add(refreshDur)
+				next.ExpireAt = now.Add(expireDur)
 				next.LastError = ""
 				if err := m.store.SaveSecondaryStateOnly(ctx, next); err != nil {
 					return err
 				}
 				return nil
 			}
-			// 2. Upstream serial is newer -> try IXFR first (may return AXFR fallback automatically).
-			newSets, newSOA, xfrExp, hasXfrExp, wasIXFR, err := m.transferZoneFromPrimary(ctx, zname, ep, true, curSt.Serial, curSets)
+			// 2. Upstream serial is newer -> consult IXFR negative cache before trying IXFR (F16, D-0063).
+			useIXFR := !m.isIXFRFallbackCached(zname, ep, now)
+			newSets, newSOA, xfrExp, hasXfrExp, wasIXFR, err := m.transferZoneFromPrimary(ctx, zname, ep, useIXFR, curSt.Serial, curSets)
+			if err != nil && useIXFR && isIXFRRefusalErr(err) {
+				// Primary refused IXFR with NOTIMP/FORMERR/REFUSED -> cache negative & fallback to AXFR now.
+				m.recordIXFRNegativeCache(zname, ep, now)
+				newSets, newSOA, xfrExp, hasXfrExp, wasIXFR, err = m.transferZoneFromPrimary(ctx, zname, ep, false, 0, nil)
+				useIXFR = false
+			}
 			if err != nil {
-				m.recordXFRIn(proto, "ixfr", "error")
+				reqKind := "axfr"
+				if useIXFR {
+					reqKind = "ixfr"
+				}
+				m.recordXFRIn(proto, reqKind, "error")
 				lastErr = err
 				continue
 			}
 			xfrType := "axfr"
 			if wasIXFR {
 				xfrType = "ixfr"
+				m.recordIXFRSuccess(zname, ep)
+			} else if useIXFR {
+				// Primary answered IXFR request with full AXFR: track consecutive fallbacks.
+				m.recordIXFRAXFRFallback(zname, ep, now)
 			}
 			if !hasXfrExp && hasExp {
 				xfrExp, hasXfrExp = upExp, true
 			}
-			if err := m.promoteSecondarySnapshot(ctx, zi, curSt, newSets, newSOA, xfrExp, hasXfrExp, proto, xfrType, minRefresh); err != nil {
+			if err := m.promoteSecondarySnapshot(ctx, zi, curSt, newSets, newSOA, xfrExp, hasXfrExp, proto, xfrType); err != nil {
 				lastErr = err
 				continue
 			}
@@ -196,14 +207,14 @@ func (m *TransferManager) syncSecondaryZone(ctx context.Context, zi store.ZoneIn
 			lastErr = err
 			continue
 		}
-		if err := m.promoteSecondarySnapshot(ctx, zi, curSt, newSets, newSOA, xfrExp, hasXfrExp, proto, "axfr", minRefresh); err != nil {
+		if err := m.promoteSecondarySnapshot(ctx, zi, curSt, newSets, newSOA, xfrExp, hasXfrExp, proto, "axfr"); err != nil {
 			lastErr = err
 			continue
 		}
 		return nil
 	}
 
-	// All primaries failed: update operational state with Retry schedule & preserve valid snapshot unless expired.
+	// All primaries failed: update operational state with bounded+jittered Retry schedule & preserve valid snapshot unless expired.
 	retrySec := uint32(60)
 	if len(curSets) > 0 {
 		if z, _ := dns.NewZone(zname, curSets); z != nil {
@@ -215,7 +226,7 @@ func (m *TransferManager) syncSecondaryZone(ctx context.Context, zi store.ZoneIn
 	failSt := curSt
 	failSt.Zone = zname
 	failSt.LastAttempt = now
-	failSt.NextRefresh = now.Add(time.Duration(retrySec) * time.Second)
+	failSt.NextRefresh = now.Add(m.computeRetryDelay(retrySec, zi.Transfer))
 	if lastErr != nil {
 		failSt.LastError = lastErr.Error()
 	}
@@ -242,7 +253,6 @@ func (m *TransferManager) promoteSecondarySnapshot(
 	hasUpExp bool,
 	proto string,
 	xfrType string,
-	minRefresh int,
 ) error {
 	zname := zi.Zone.Lower()
 	built, _ := dns.NewZone(zname, sets)
@@ -290,16 +300,16 @@ func (m *TransferManager) promoteSecondarySnapshot(
 	}
 
 	now := m.now().UTC()
-	refreshSec := max(int(soa.Refresh), minRefresh)
-	expireSec := effectiveExpire(soa.Expire, upExp, hasUpExp)
+	refreshDur := m.computeRefreshDelay(soa.Refresh, zi.Transfer)
+	expireDur := m.computeExpireDuration(effectiveExpire(soa.Expire, upExp, hasUpExp), zi.Transfer)
 	nextSt := store.SecondaryState{
 		Zone:         zname,
 		Serial:       soa.Serial,
 		State:        "active",
 		LastRefresh:  now,
 		LastAttempt:  now,
-		NextRefresh:  now.Add(time.Duration(refreshSec) * time.Second),
-		ExpireAt:     now.Add(time.Duration(expireSec) * time.Second),
+		NextRefresh:  now.Add(refreshDur),
+		ExpireAt:     now.Add(expireDur),
 		LastError:    "",
 		ZoneMDStatus: zonemdStatus,
 	}
@@ -324,6 +334,174 @@ func effectiveExpire(soaExpire, upstreamExpire uint32, hasUpstreamExpire bool) u
 		return upstreamExpire
 	}
 	return soaExpire
+}
+
+func clampSOASeconds(soaVal uint32, zoneMin, zoneMax, globalMin, globalMax int) int {
+	lo := globalMin
+	if zoneMin > 0 {
+		lo = zoneMin
+	}
+	hi := globalMax
+	if zoneMax > 0 {
+		hi = zoneMax
+	}
+	if lo > 0 && hi > 0 && lo > hi {
+		hi = lo
+	}
+	v := int(soaVal)
+	if lo > 0 && v < lo {
+		v = lo
+	}
+	if hi > 0 && v > hi {
+		v = hi
+	}
+	return v
+}
+
+// applySOAJitter scales d uniformly into [90%, 100%] to avoid thundering herd (specs/019, F16, D-0063).
+func applySOAJitter(d time.Duration, randFloat func() float64) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	r := 1.0
+	if randFloat != nil {
+		r = randFloat()
+		if r < 0 {
+			r = 0
+		} else if r >= 1 {
+			r = 0.999999
+		}
+	}
+	factor := 0.90 + 0.10*r
+	return time.Duration(float64(d) * factor)
+}
+
+func (m *TransferManager) computeRefreshDelay(soaRefresh uint32, cfg *store.ZoneTransferConfig) time.Duration {
+	zMin, zMax := 0, 0
+	if cfg != nil {
+		zMin = max(cfg.MinRefresh, cfg.MinimumRefresh)
+		zMax = cfg.MaxRefresh
+	}
+	gMin := m.minRefreshSec
+	if gMin <= 0 {
+		gMin = defaultMinimumRefresh
+	}
+	sec := clampSOASeconds(soaRefresh, zMin, zMax, gMin, m.maxRefreshSec)
+	return applySOAJitter(time.Duration(sec)*time.Second, m.randFloat)
+}
+
+func (m *TransferManager) computeRetryDelay(soaRetry uint32, cfg *store.ZoneTransferConfig) time.Duration {
+	zMin, zMax := 0, 0
+	if cfg != nil {
+		zMin = cfg.MinRetry
+		zMax = cfg.MaxRetry
+	}
+	sec := clampSOASeconds(soaRetry, zMin, zMax, m.minRetrySec, m.maxRetrySec)
+	return applySOAJitter(time.Duration(sec)*time.Second, m.randFloat)
+}
+
+func (m *TransferManager) computeExpireDuration(soaExpire uint32, cfg *store.ZoneTransferConfig) time.Duration {
+	zMin, zMax := 0, 0
+	if cfg != nil {
+		zMin = cfg.MinExpire
+		zMax = cfg.MaxExpire
+	}
+	sec := clampSOASeconds(soaExpire, zMin, zMax, m.minExpireSec, m.maxExpireSec)
+	return time.Duration(sec) * time.Second
+}
+
+func makeIXFRNegKey(zone dns.Name, ep store.PrimaryEndpoint) ixfrNegKey {
+	tr := ep.Transport
+	if tr == "" {
+		tr = "tcp"
+	}
+	port := ep.Port
+	if port <= 0 {
+		if tr == "dot" || tr == "doq" {
+			port = 853
+		} else {
+			port = 53
+		}
+	}
+	return ixfrNegKey{
+		zone:    plainName(zone.Lower()),
+		primary: net.JoinHostPort(ep.Address, strconv.Itoa(port)) + "/" + tr,
+	}
+}
+
+func (m *TransferManager) isIXFRFallbackCached(zone dns.Name, ep store.PrimaryEndpoint, now time.Time) bool {
+	if m.ixfrFallbackTTL <= 0 {
+		return false
+	}
+	k := makeIXFRNegKey(zone, ep)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	exp, ok := m.ixfrNegCache[k]
+	if !ok {
+		return false
+	}
+	if !now.Before(exp) {
+		delete(m.ixfrNegCache, k)
+		return false
+	}
+	return true
+}
+
+// IXFRFallbackCached reports whether (zone, ep) is currently in the IXFR->AXFR negative cache.
+func (m *TransferManager) IXFRFallbackCached(zone dns.Name, ep store.PrimaryEndpoint) bool {
+	if m == nil {
+		return false
+	}
+	return m.isIXFRFallbackCached(zone, ep, m.now().UTC())
+}
+
+func (m *TransferManager) recordIXFRNegativeCache(zone dns.Name, ep store.PrimaryEndpoint, now time.Time) {
+	if m.ixfrFallbackTTL <= 0 {
+		return
+	}
+	k := makeIXFRNegKey(zone, ep)
+	m.mu.Lock()
+	m.ixfrNegCache[k] = now.Add(m.ixfrFallbackTTL)
+	delete(m.ixfrAxfrFallbacks, k)
+	m.mu.Unlock()
+}
+
+func (m *TransferManager) recordIXFRAXFRFallback(zone dns.Name, ep store.PrimaryEndpoint, now time.Time) {
+	if m.ixfrFallbackTTL <= 0 {
+		return
+	}
+	k := makeIXFRNegKey(zone, ep)
+	m.mu.Lock()
+	m.ixfrAxfrFallbacks[k]++
+	if m.ixfrAxfrFallbacks[k] >= 2 {
+		m.ixfrNegCache[k] = now.Add(m.ixfrFallbackTTL)
+		delete(m.ixfrAxfrFallbacks, k)
+	}
+	m.mu.Unlock()
+}
+
+func (m *TransferManager) recordIXFRSuccess(zone dns.Name, ep store.PrimaryEndpoint) {
+	k := makeIXFRNegKey(zone, ep)
+	m.mu.Lock()
+	delete(m.ixfrNegCache, k)
+	delete(m.ixfrAxfrFallbacks, k)
+	m.mu.Unlock()
+}
+
+type xfrRCodeError struct {
+	rcode dns.RCode
+}
+
+func (e xfrRCodeError) Error() string {
+	return fmt.Sprintf("transfer refused/failed with %s", e.rcode)
+}
+
+func isIXFRRefusalErr(err error) bool {
+	var re xfrRCodeError
+	if errors.As(err, &re) {
+		return re.rcode == dns.RCodeNotImp || re.rcode == dns.RCodeFormErr || re.rcode == dns.RCodeRefused
+	}
+	return false
 }
 
 func xfrEndpointProto(tr string) string {
@@ -475,18 +653,33 @@ func (m *TransferManager) transferZoneFromPrimary(
 
 	reqCtx, cancel := context.WithTimeout(ctx, m.timeout)
 	defer cancel()
-	rw, closeFn, err := m.dialDNSStream(reqCtx, ep.Address, ep.Port, ep.Transport, ep.SNI, ep.CertSHA256)
-	if err != nil {
-		return nil, dns.SOA{}, 0, false, false, err
+	var readFrame func() ([]byte, error)
+	var closeFn func()
+	if ep.Transport == "dot" && m.xotPool != nil {
+		var exch *xotExchange
+		exch, err = m.xotPool.startExchange(reqCtx, ep.Address, ep.Port, ep.SNI, ep.CertSHA256, wire)
+		if err != nil {
+			return nil, dns.SOA{}, 0, false, false, err
+		}
+		id = exch.id
+		readFrame = func() ([]byte, error) { return exch.nextFrame(reqCtx) }
+		closeFn = exch.close
+	} else {
+		var rw io.ReadWriter
+		rw, closeFn, err = m.dialDNSStream(reqCtx, ep.Address, ep.Port, ep.Transport, ep.SNI, ep.CertSHA256)
+		if err != nil {
+			return nil, dns.SOA{}, 0, false, false, err
+		}
+		if err := writeFramedDNS(rw, wire); err != nil {
+			closeFn()
+			return nil, dns.SOA{}, 0, false, false, err
+		}
+		if cw, ok := rw.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+		readFrame = func() ([]byte, error) { return readFramedDNS(rw) }
 	}
 	defer closeFn()
-
-	if err := writeFramedDNS(rw, wire); err != nil {
-		return nil, dns.SOA{}, 0, false, false, err
-	}
-	if cw, ok := rw.(interface{ CloseWrite() error }); ok {
-		_ = cw.CloseWrite()
-	}
 
 	var allRecords []dns.Record
 	var totalBytes int64
@@ -497,7 +690,7 @@ func (m *TransferManager) transferZoneFromPrimary(
 	unsignedRun := 0
 
 	for {
-		msgBytes, err := readFramedDNS(rw)
+		msgBytes, err := readFrame()
 		if err != nil {
 			if errors.Is(err, io.EOF) && hasFirstSOA && soaCount >= 2 {
 				break
@@ -530,7 +723,7 @@ func (m *TransferManager) transferZoneFromPrimary(
 			}
 		}
 		if resp.Header.RCode != dns.RCodeNoError {
-			return nil, dns.SOA{}, 0, false, false, fmt.Errorf("transfer refused/failed with %s", resp.Header.RCode)
+			return nil, dns.SOA{}, 0, false, false, xfrRCodeError{rcode: resp.Header.RCode}
 		}
 		if msgCount == 0 && resp.HasEDNS {
 			if expVal, hv, ok, eerr := resp.EDNS.Options.FirstExpire(); eerr == nil && ok && hv {
@@ -866,6 +1059,14 @@ func (m *TransferManager) exchangeStreamSingle(
 	certSHA256 string,
 	reqWire []byte,
 ) ([]byte, error) {
+	if transport == "dot" && m.xotPool != nil {
+		exch, err := m.xotPool.startExchange(ctx, address, port, sni, certSHA256, reqWire)
+		if err != nil {
+			return nil, err
+		}
+		defer exch.close()
+		return exch.nextFrame(ctx)
+	}
 	rw, closeFn, err := m.dialDNSStream(ctx, address, port, transport, sni, certSHA256)
 	if err != nil {
 		return nil, err
@@ -1107,6 +1308,12 @@ func buildMemberTransferConfig(catCfg *store.ZoneTransferConfig, ownerCatalog, u
 		out.ZoneMDValidation = catCfg.ZoneMDValidation
 		out.UpdateForwarding = catCfg.UpdateForwarding
 		out.MinimumRefresh = catCfg.MinimumRefresh
+		out.MinRefresh = catCfg.MinRefresh
+		out.MaxRefresh = catCfg.MaxRefresh
+		out.MinRetry = catCfg.MinRetry
+		out.MaxRetry = catCfg.MaxRetry
+		out.MinExpire = catCfg.MinExpire
+		out.MaxExpire = catCfg.MaxExpire
 		if group != "" && len(catCfg.GroupProfiles) > 0 {
 			if prof, ok := catCfg.GroupProfiles[group]; ok {
 				if len(prof.Primaries) > 0 {
@@ -1126,6 +1333,24 @@ func buildMemberTransferConfig(catCfg *store.ZoneTransferConfig, ownerCatalog, u
 				}
 				if prof.MinimumRefresh > 0 {
 					out.MinimumRefresh = prof.MinimumRefresh
+				}
+				if prof.MinRefresh > 0 {
+					out.MinRefresh = prof.MinRefresh
+				}
+				if prof.MaxRefresh > 0 {
+					out.MaxRefresh = prof.MaxRefresh
+				}
+				if prof.MinRetry > 0 {
+					out.MinRetry = prof.MinRetry
+				}
+				if prof.MaxRetry > 0 {
+					out.MaxRetry = prof.MaxRetry
+				}
+				if prof.MinExpire > 0 {
+					out.MinExpire = prof.MinExpire
+				}
+				if prof.MaxExpire > 0 {
+					out.MaxExpire = prof.MaxExpire
 				}
 			}
 		}

@@ -25,14 +25,15 @@ const (
 	kindName      // not compressed
 	kindIPv4
 	kindIPv6
-	kindTag      // of CAA: its length and its letters and digits
-	kindSalt     // of NSEC3: its length and its bytes, in hexadecimal
-	kindHash     // of NSEC3: its length and its bytes, in Base32
-	kindString   // a single character-string (RFC 1035, section 3.3)
-	kindCertType // of CERT (RFC 4398)
-	kindEUI48    // 6-byte EUI-48 (RFC 7043)
-	kindEUI64    // 8-byte EUI-64 (RFC 7043)
-	kindNodeID   // 8-byte NodeID / Locator64 (RFC 6742)
+	kindTag         // of CAA: its length and its letters and digits
+	kindSalt        // of NSEC3: its length and its bytes, in hexadecimal
+	kindHash        // of NSEC3: its length and its bytes, in Base32
+	kindString      // a single character-string (RFC 1035, section 3.3)
+	kindCertType    // of CERT (RFC 4398)
+	kindDSYNCScheme // of DSYNC (RFC 9859): NOTIFY (1) or uint8
+	kindEUI48       // 6-byte EUI-48 (RFC 7043)
+	kindEUI64       // 8-byte EUI-64 (RFC 7043)
+	kindNodeID      // 8-byte NodeID / Locator64 (RFC 6742)
 
 	// The ones below take the rest of the data.
 
@@ -54,7 +55,7 @@ const (
 func (k fieldKind) size(data []byte) (int, error) {
 	fixed := 0
 	switch k {
-	case kindUint8, kindAlgorithm:
+	case kindUint8, kindAlgorithm, kindDSYNCScheme:
 		fixed = 1
 	case kindUint16, kindType, kindCertType:
 		fixed = 2
@@ -123,6 +124,8 @@ func (k fieldKind) appendText(dst, data []byte) []byte {
 	switch k {
 	case kindUint8, kindAlgorithm:
 		return strconv.AppendUint(dst, uint64(data[0]), 10)
+	case kindDSYNCScheme:
+		return appendDSYNCSchemeText(dst, data[0])
 	case kindUint16, kindCertType:
 		return strconv.AppendUint(dst, uint64(binary.BigEndian.Uint16(data)), 10)
 	case kindEUI48, kindEUI64:
@@ -318,6 +321,8 @@ func (p *dataParser) field(dst []byte, k fieldKind) ([]byte, error) {
 		return appendUint16Text(dst, s)
 	case kindCertType:
 		return appendCertType(dst, s)
+	case kindDSYNCScheme:
+		return appendDSYNCScheme(dst, s)
 	case kindEUI48:
 		return appendEUI(dst, s, 6)
 	case kindEUI64:
@@ -529,7 +534,7 @@ func (p *dataParser) types(dst []byte) ([]byte, error) {
 			return nil, errQuoted
 		case err != nil:
 			return nil, err
-		case isMeta(t):
+		case isMeta(t) && t != TypeNXNAME:
 			return nil, errMetaType
 		}
 		windows[t>>8][t&0xff/8] |= 0x80 >> (t % 8)
@@ -560,7 +565,7 @@ func checkBitmaps(data []byte) error {
 			return errBitmap
 		}
 		for t := range windowTypes(window, data[2:2+size]) {
-			if isMeta(t) {
+			if isMeta(t) && t != TypeNXNAME {
 				return errMetaType
 			}
 		}

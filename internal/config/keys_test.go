@@ -2,6 +2,7 @@ package config
 
 import (
 	"maps"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -61,6 +62,24 @@ var keyCases = []keyCase{
 		envVal: "198.51.100.1", envWant: "198.51.100.1/32", invalid: "999.0.0.1", invalidMsg: "invalid network"},
 	{key: "dns.firewall", def: "", fileYAML: `["cidr:203.0.113.0/24", "qtype:ANY qname:*.bad.example"]`, fileWant: "cidr:203.0.113.0/24,qtype:ANY qname:*.bad.example",
 		envVal: "qtype:ANY, cidr:198.51.100.1/32", envWant: "qtype:ANY,cidr:198.51.100.1/32", invalid: "bogus:123", invalidMsg: "unknown firewall clause"},
+	{key: "dns.confine_to_zone", def: "false", fileYAML: "true", fileWant: "true", envVal: "TRUE", envWant: "true",
+		invalid: "maybe", invalidMsg: "invalid boolean"},
+	{key: "dns.report_channel", def: "", fileYAML: "report.example.net.", fileWant: "report.example.net",
+		envVal: "agent.example.org", envWant: "agent.example.org", invalid: "bad_host!", invalidMsg: "invalid report channel domain"},
+	{key: "dns.reuseport", def: strconv.FormatBool(runtime.GOOS == "linux"), fileYAML: "false", fileWant: "false", envVal: "true", envWant: "true",
+		invalid: "maybe", invalidMsg: "invalid boolean"},
+	{key: "dns.udp_batch_size", def: "64", fileYAML: "32", fileWant: "32", envVal: "128", envWant: "128",
+		invalid: "0", invalidMsg: "out of range"},
+	{key: "dns.ip_freebind", def: "false", fileYAML: "true", fileWant: "true", envVal: "TRUE", envWant: "true",
+		invalid: "maybe", invalidMsg: "invalid boolean"},
+	{key: "dns.udp_rcvbuf", def: "0", fileYAML: "4194304", fileWant: "4194304", envVal: "1048576", envWant: "1048576",
+		invalid: "-1", invalidMsg: "out of range"},
+	{key: "dns.udp_sndbuf", def: "0", fileYAML: "4194304", fileWant: "4194304", envVal: "1048576", envWant: "1048576",
+		invalid: "-1", invalidMsg: "out of range"},
+	{key: "dns.tcp_fastopen", def: "false", fileYAML: "true", fileWant: "true", envVal: "TRUE", envWant: "true",
+		invalid: "maybe", invalidMsg: "invalid boolean"},
+	{key: "dns.tcp_overload_timeout", def: "500ms", fileYAML: "250ms", fileWant: "250ms", envVal: "1s", envWant: "1s",
+		invalid: "0s", invalidMsg: "greater than zero"},
 	{key: "geoip.file", def: "", fileYAML: "/etc/udns/GeoLite2-Country.mmdb", fileWant: "/etc/udns/GeoLite2-Country.mmdb",
 		envVal: "/var/lib/udns/../geoip/country.mmdb", envWant: "/var/lib/geoip/country.mmdb", invalid: "a\x00b", invalidMsg: "control character"},
 	{key: "http.listen", def: ":80", defContainer: ":2080", fileYAML: `"[::1]:8080"`, fileWant: "[::1]:8080",
@@ -101,6 +120,20 @@ var keyCases = []keyCase{
 		invalid: "0s", invalidMsg: "greater than zero"},
 	{key: "transfer.max_zone_size", def: "64MB", fileYAML: "128MB", fileWant: "128MB", envVal: "32MB", envWant: "32MB",
 		invalid: "0B", invalidMsg: "invalid size"},
+	{key: "transfer.ixfr_fallback_ttl", def: "24h", fileYAML: "12h", fileWant: "12h", envVal: "48h", envWant: "2d",
+		invalid: "0s", invalidMsg: "greater than zero"},
+	{key: "transfer.min_refresh", def: "1m", fileYAML: "30s", fileWant: "30s", envVal: "2m", envWant: "2m",
+		invalid: "0s", invalidMsg: "greater than zero"},
+	{key: "transfer.max_refresh", def: "24h", fileYAML: "12h", fileWant: "12h", envVal: "6h", envWant: "6h",
+		invalid: "0s", invalidMsg: "greater than zero"},
+	{key: "transfer.min_retry", def: "30s", fileYAML: "15s", fileWant: "15s", envVal: "1m", envWant: "1m",
+		invalid: "0s", invalidMsg: "greater than zero"},
+	{key: "transfer.max_retry", def: "1h", fileYAML: "30m", fileWant: "30m", envVal: "2h", envWant: "2h",
+		invalid: "0s", invalidMsg: "greater than zero"},
+	{key: "transfer.min_expire", def: "1h", fileYAML: "30m", fileWant: "30m", envVal: "2h", envWant: "2h",
+		invalid: "0s", invalidMsg: "greater than zero"},
+	{key: "transfer.max_expire", def: "30d", fileYAML: "14d", fileWant: "14d", envVal: "7d", envWant: "7d",
+		invalid: "0s", invalidMsg: "greater than zero"},
 	{key: "sync.listen", def: ":2054", fileYAML: `"0.0.0.0:3054"`, fileWant: "0.0.0.0:3054", envVal: "[::]:3055", envWant: "[::]:3055",
 		invalid: ":0", invalidMsg: "port must be a number"},
 	{key: "sync.advertise", def: "", fileYAML: "[ns1.example.net:2054, \"192.0.2.1:2054\"]", fileWant: "ns1.example.net:2054,192.0.2.1:2054",

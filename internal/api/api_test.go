@@ -31,6 +31,7 @@ GET /zones/{zone}/dnssec viewer
 POST /zones/{zone}/dnssec/{action} administrator
 PUT /zones/{zone}/query-log administrator
 PUT /zones/{zone}/ecs administrator
+PUT /zones/{zone}/options administrator
 PUT /zones/{zone}/transfer administrator
 GET /zones/{zone}/transfer-status viewer
 POST /zones/{zone}/resync administrator

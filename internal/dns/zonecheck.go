@@ -351,7 +351,7 @@ func (c *checker) addTargets(i int, s *zoneSet) {
 			target = c.nameOf(wire, p.node)
 		}
 		for j := range found {
-			found[j].set.Name = target
+			found[j].set = found[j].set.WithName(target)
 		}
 		if inside {
 			glue = append(glue, found...)

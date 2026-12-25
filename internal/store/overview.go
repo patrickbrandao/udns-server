@@ -80,6 +80,8 @@ type ZoneData struct {
 	AutoPTR         *AutoPTRConfig       `json:"auto_ptr,omitempty"`
 	Template        string               `json:"template,omitempty"`
 	ECSEnabled      bool                 `json:"ecs_enabled,omitempty"`
+	ConfineToZone   *bool                `json:"confine_to_zone,omitempty"`
+	ReportChannel   *string              `json:"report_channel,omitempty"`
 	Kind            ZoneKind             `json:"kind,omitempty"`
 	Transfer        *ZoneTransferConfig  `json:"transfer,omitempty"`
 	CatalogMembers  []CatalogMember      `json:"catalog_members,omitempty"`
@@ -119,6 +121,7 @@ func EncodeZoneData(z ZoneData) json.RawMessage {
 	}
 	if !clean.QueryLogEnabled && !clean.Disabled && clean.RRsetMeta == nil &&
 		clean.AliasOf == "" && clean.AutoPTR == nil && clean.Template == "" && !clean.ECSEnabled &&
+		clean.ConfineToZone == nil && clean.ReportChannel == nil &&
 		clean.Kind == "" && clean.Transfer == nil && len(clean.CatalogMembers) == 0 && clean.CatalogCOO == "" {
 		return json.RawMessage(`{}`)
 	}
@@ -137,6 +140,10 @@ type zoneHead struct {
 	queryLogUntilNano               int64
 	disabled                        bool
 	ecsEnabled                      bool
+	hasConfineOverride              bool
+	confineToZone                   bool
+	hasReportChannelOverride        bool
+	reportChannel                   string
 	kind                            ZoneKind
 	rawValue                        string
 }
@@ -153,6 +160,14 @@ func headFromZoneData(version, newest, floor, created Version, value []byte) zon
 		ecsEnabled:      zd.ECSEnabled,
 		kind:            NormalizeZoneKind(zd.Kind),
 		rawValue:        string(value),
+	}
+	if zd.ConfineToZone != nil {
+		h.hasConfineOverride = true
+		h.confineToZone = *zd.ConfineToZone
+	}
+	if zd.ReportChannel != nil {
+		h.hasReportChannelOverride = true
+		h.reportChannel = *zd.ReportChannel
 	}
 	if zd.QueryLogEnabled && zd.QueryLogUntil != nil {
 		h.hasQueryLogUntil = true
@@ -217,6 +232,12 @@ type ZoneInfo struct {
 	QueryLogUntil   *time.Time
 	// ECSEnabled reports whether EDNS Client Subnet (RFC 7871, D-0060) is opted in for this zone.
 	ECSEnabled bool
+	// ConfineToZone is the optional per-zone override for local zone isolation (F16, D-0063).
+	// Nil inherits the server's global dns.confine_to_zone setting.
+	ConfineToZone *bool
+	// ReportChannel is the optional per-zone override for RFC 9567 DNS Error Reporting (F16, D-0063).
+	// Nil inherits dns.report_channel; empty string explicitly disables it for this zone.
+	ReportChannel *string
 	// Kind is primary, secondary, catalog, or secondary_catalog (specs/019, D-0062).
 	Kind ZoneKind
 	// Serial is the strictly monotonic SOA serial (primary/catalog) or local transferred serial (secondary).
@@ -250,6 +271,8 @@ func (c *zoneCopy) info(zone dns.Name, now time.Time) ZoneInfo {
 		QueryLogEnabled: qlEnabled,
 		QueryLogUntil:   qlUntil,
 		ECSEnabled:      c.head.ecsEnabled,
+		ConfineToZone:   zd.ConfineToZone,
+		ReportChannel:   zd.ReportChannel,
 		Kind:            NormalizeZoneKind(c.head.kind),
 		Serial:          serial,
 		Transfer:        zd.Transfer,
