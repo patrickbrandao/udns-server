@@ -21,6 +21,7 @@ Consultas criptografadas: DoT e DoH (HTTP/1.1 e HTTP/2) entregues na fase F7; Do
 - DoT e DoQ são sempre diretos, sem proxy reverso e sem PROXY Protocol (`D-0056`). DoH segue os modos da parte HTTP, inclusive atrás de proxy reverso (Traefik/Nginx/Caddy) ou direto com HTTP/3 nativo.
 - Atrás de proxy confiável, as views usam o IP informado por ele.
 - Os limites de conexão do TCP valem para DoT; o limite por origem vale para todos os transportes criptografados.
+- **EDNS(0) Padding (F16, RFC 7830 / RFC 8467, código 12, `D-0063`):** quando uma consulta recebida por **DoT, DoH ou DoQ** incluir a opção EDNS(0) `PADDING`, a resposta é preenchida com zeros até o próximo múltiplo de **468 bytes**, mitigando análise de tráfego por tamanho de pacote.
 - **DoH sobre HTTP/3 (F14, `D-0061`):**
   - Quando `doh.http3` estiver ativo e o servidor terminar HTTPS diretamente, escuta QUIC em UDP na mesma porta de `https.listen` (padrão `443` / `2443`), anuncia cabeçalho `Alt-Svc: h3=":<porta>"; ma=86400` nas respostas H1/H2 e serve `/dns-query` sobre HTTP/3 via `github.com/quic-go/quic-go`.
 - **DoQ (F14, RFC 9250, `D-0061`):**
@@ -52,4 +53,4 @@ O registro de consultas e as métricas distinguem o transporte usado (`dot`, `do
 
 ## Decisões relacionadas
 
-D-0003, D-0004, D-0024, D-0028, D-0029, D-0056, D-0061, D-0062
+D-0003, D-0004, D-0024, D-0028, D-0029, D-0056, D-0061, D-0062, D-0063

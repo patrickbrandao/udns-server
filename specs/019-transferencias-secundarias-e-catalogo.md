@@ -39,7 +39,7 @@ O grupo de servidores `udns-server` mantém zonas primárias sincronizadas entre
 - **ACL `allow_transfer`:** lista de regras por zona especificando `cidrs` (IPv4/IPv6), `tsig_key_names` (opcionais ou obrigatórias por regra) e `transports` permitidos (`tcp`, `xot`, `xoq`).
   - Se a regra especificar chave TSIG, a mensagem de pedido e todas as mensagens da resposta streaming são assinadas com **TSIG (RFC 8945 §5.3.1)**, respeitando o limite máximo de 100 mensagens entre assinaturas (ou assinatura em cada mensagem).
   - TCP/53 é permitido apenas quando explicitamente autorizado na ACL da zona.
-  - **XoT (RFC 9103)** compartilha a porta TLS configurada (`dot.listen`, padrão `853` no host / `2853` no contêiner, ALPN `dot`), usando o certificado do servidor ([003](003-infraestrutura-e-operacao.md)) e suportando pipelining e reutilização de conexão.
+  - **XoT (RFC 9103)** compartilha a porta TLS configurada (`dot.listen`, padrão `853` no host / `2853` no contêiner, ALPN `dot`), usando o certificado do servidor ([003](003-infraestrutura-e-operacao.md)) e suportando **pipelining e multiplexação** de múltiplas transferências simultâneas sobre a mesma conexão TLS (tanto como servidor quanto como cliente; refinamento F16, `D-0063`).
   - **XoQ (RFC 9250)** compartilha a porta QUIC configurada (`doq.listen`, padrão `853` UDP no host / `2853` UDP no contêiner, ALPN `doq`), usando um stream bidirecional por transferência com framing de 2 bytes por mensagem DNS (RFC 9250 §4.2).
 - **AXFR (RFC 5936):** inicia com o `SOA` atual, emite todos os conjuntos ativos da view padrão (ou da view associada à regra de ACL/TSIG), incluindo registros DNSSEC pré-assinados (`DNSKEY`, `RRSIG`, `NSEC`/`NSEC3`, `ZONEMD`), e encerra repetindo o mesmo `SOA`. Registros com `disabled=true` são omitidos.
 - **IXFR (RFC 1995):**
@@ -58,16 +58,16 @@ O grupo de servidores `udns-server` mantém zonas primárias sincronizadas entre
 ### Papel Secondary (transferência de entrada)
 
 #### Modelo no cluster multi-master P2P
-- A **configuração** de uma zona `secondary` ou `secondary_catalog` (nome, lista ordenada de `primaries` com endereço/porta/protocolo `tcp`/`dot`/`doq`/TSIG/SNI/cert-pinning opcional, `allow_notify`, `allow_transfer` para re-exportação a terciários, `zonemd_validation`, `update_forwarding`, `minimum_refresh`) é um item versionado sincronizado via P2P ([007](007-armazenamento.md), [008](008-sincronizacao.md)).
+- A **configuração** de uma zona `secondary` ou `secondary_catalog` (nome, lista ordenada de `primaries` com endereço/porta/protocolo `tcp`/`dot`/`doq`/TSIG/SNI/cert-pinning opcional, `allow_notify`, `allow_transfer` para re-exportação a terciários, `zonemd_validation`, `update_forwarding`, limites `[min, max]` de timers SOA `refresh`/`retry`/`expire`) é um item versionado sincronizado via P2P ([007](007-armazenamento.md), [008](008-sincronizacao.md)).
 - O **conteúdo transferido** (RRsets, `SOA`, assinaturas DNSSEC recebidas) e o **estado operacional** (`serial`, `last_refresh`, `last_attempt`, `next_refresh`, `expire_at`, `last_error`, `zonemd_status`) são **exclusivamente locais de cada nó**, armazenados em tabelas locais do SQLite fora da replicação HLC.
 - Cada servidor do grupo mantém seus próprios timers e puxa atualizações diretamente dos `primaries` configurados. Isso evita conflitos HLC entre nós, garante funcionamento independente em partições de rede e preserva a semântica exata de `EDNS EXPIRE` por servidor.
 
 #### Ciclo de vida e timers (`Refresh`, `Retry`, `Expire`)
 1. Ao criar a zona `secondary` (manualmente ou via Consumer de Catalog Zone), o nó agenda imediatamente um **AXFR** no primeiro primary disponível (com failover na lista `primaries`). Enquanto não houver cópia válida, consultas para a zona recebem `SERVFAIL` + EDE `NotReady`.
-2. Após a carga inicial, agenda checagem SOA a cada `SOA.Refresh` (com piso configurável `minimum_refresh`, padrão 60 s).
-3. Ao receber **DNS NOTIFY (RFC 1996)** autorizado (`allow_notify` por CIDR e/ou TSIG), responde `NOERROR` e dispara imediatamente verificação de `SOA` e tentativa de **IXFR** (com fallback automático para **AXFR**). NOTIFY de origem não autorizada recebe `REFUSED`.
-4. Se o refresh falhar em todos os primários, entra em ciclo de `SOA.Retry` até conseguir atualizar ou até atingir `expire_at`.
-5. Ao atingir `expire_at` sem renovação bem-sucedida, a zona é marcada como expirada e passa a responder `SERVFAIL` + EDE `Expired` até que uma transferência válida a restaure.
+2. Após a carga inicial, agenda checagem SOA usando os timers do `SOA` limitados aos intervalos `[min, max]` configurados globalmente ou na zona (`refresh`, `retry`, `expire`; piso padrão `min_refresh = 60s`) com **jitter aleatório em `[90%, 100%]`** para evitar *thundering herd* (refinamento F16, `D-0063`).
+3. Ao receber **DNS NOTIFY (RFC 1996)** autorizado (`allow_notify` por CIDR e/ou TSIG), responde `NOERROR` e dispara imediatamente verificação de `SOA` e tentativa de **IXFR** (com fallback automático para **AXFR**). Quando um primary recusar IXFR com `NOTIMP`/`FORMERR`/`REFUSED` ou responder apenas em AXFR repetidamente, registra em **cache negativo IXFR→AXFR** em memória (TTL padrão `24h`, `transfer.ixfr_fallback_ttl`; refinamento F16, `D-0063`) para ir direto a AXFR nas próximas atualizações daquele `(zona, primary)`. NOTIFY de origem não autorizada recebe `REFUSED`.
+4. Se o refresh falhar em todos os primários, entra em ciclo de `SOA.Retry` (limitado a `[min_retry, max_retry]` com jitter) até conseguir atualizar ou até atingir `expire_at`.
+5. Ao atingir `expire_at` (limitado a `[min_expire, max_expire]`) sem renovação bem-sucedida, a zona é marcada como expirada e passa a responder `SERVFAIL` + EDE `Expired` até que uma transferência válida a restaure.
 6. A substituição do snapshot em memória da zona Secondary é atômica: qualquer erro de rede, truncamento, validação estrutural ou falha de `ZONEMD` descarta a transferência em curso e preserva o snapshot válido anterior.
 
 #### EDNS EXPIRE (RFC 7314)
@@ -148,7 +148,8 @@ Implementação estritamente aderente à **RFC 9432 (versão 2)**, sem extensõe
 - Zonas `Stub` (conceito de resolvedor recursivo).
 - Sincronização de RRsets de zonas Secondary através do canal P2P do grupo.
 - `SIG(0)` para autenticação de transferências ou Update Forwarding.
+- `multi-primary-check` (varredura simultânea de todos os primários para maior serial) e autenticação mTLS por certificado de cliente no XoT (`D-0063`).
 
 ## Decisões relacionadas
 
-D-0003, D-0008, D-0024, D-0055, D-0061, D-0062
+D-0003, D-0008, D-0024, D-0055, D-0061, D-0062, D-0063

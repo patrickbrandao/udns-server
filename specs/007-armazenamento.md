@@ -114,6 +114,7 @@ um instante do histórico.
 - Sem a chave mestra correta, o processo não inicia e explica o motivo.
 - O banco guarda um verificador da chave, que distingue chave errada de banco danificado. Uma chave ausente só é
   criada quando ainda não há banco.
+- **Zeragem explícita em memória (F17, `D-0064`):** buffers `[]byte` temporários usados para `master.key`, `backup.key`, segredos TSIG e chaves privadas DNSSEC são limpos com `clear()` imediatamente após cifragem/decifragem ou uso criptográfico.
 
 ### Pasta de dados
 
@@ -155,4 +156,4 @@ Todos os itens acima, mais registros de acesso e auditoria, que não são versio
 
 ## Decisões relacionadas
 
-D-0008, D-0009, D-0017, D-0019, D-0025, D-0035, D-0043, D-0062
+D-0008, D-0009, D-0017, D-0019, D-0025, D-0035, D-0043, D-0062, D-0063, D-0064

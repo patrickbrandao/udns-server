@@ -11,7 +11,7 @@ ataque.
 ## Requisitos
 
 - RF-01: escrever logs por uma fila circular em memória, descarregada por uma thread própria.
-- RF-02: enviar para um ou mais destinos: arquivo, syslog local, syslog remoto e saída padrão.
+- RF-02: enviar para um ou mais destinos: arquivo, syslog local, syslog remoto, saída padrão e, na F17 (`D-0064`), **DNSTAP** (`fstrm` + Protobuf em Go puro) para o registro de consultas.
 - RF-03: ligar o registro de consultas para o servidor todo, por prazo, ou por zona, por prazo ou sem prazo.
 - RF-04: oferecer modo debug, com todas as requisições e respostas.
 - RF-05: expor métricas Prometheus e verificação de saúde.
@@ -39,6 +39,7 @@ ataque.
 | Syslog local | soquete do sistema |
 | Syslog remoto | RFC 5424, por UDP, TCP ou TLS |
 | Saída padrão | uma linha JSON por registro |
+| DNSTAP (F17, `D-0064`, somente `log.query`) | `AUTH_QUERY` e `AUTH_RESPONSE` via Frame Streams (`fstrm`) + Protobuf wire em Go puro zero-dependência, sobre Unix Domain Socket, TCP ou TLS/mTLS; respeita integralmente o liga/desliga sob demanda (`D-0038`) e a fila de saída não-bloqueante com descarte contabilizado |
 
 Cada tipo de log pode ir para destinos diferentes. O padrão é a saída padrão para o serviço e o arquivo para
 consultas e debug.
@@ -77,9 +78,10 @@ Em `/metrics`, na porta 2055, só em 127.0.0.1 por padrão. Prefixo `udns_`. No 
 - assinaturas a vencer e validade do certificado (`udns_tls_cert_*`, compartilhado por HTTPS e DoT);
 - registros de log descartados, por fila e destino;
 - último backup com sucesso, por destino;
-- transferências AXFR/IXFR/XoT/XoQ (saída e entrada), envios de NOTIFY, tempo restante até expiração de zonas Secondary, contagem de membros de Catalog Zones e encaminhamentos de DNS UPDATE (F15, [019](019-transferencias-secundarias-e-catalogo.md)).
+- transferências AXFR/IXFR/XoT/XoQ (saída e entrada), envios de NOTIFY, tempo restante até expiração de zonas Secondary, contagem de membros de Catalog Zones e encaminhamentos de DNS UPDATE (F15, [019](019-transferencias-secundarias-e-catalogo.md));
+- contadores operacionais adicionais (F17, `D-0064`): `udns_answers_without_aa_total` (delegações), `udns_responses_truncated_total`, `udns_socket_rx_errors_total`, `udns_socket_tx_errors_total` e gauge `udns_zone_memory_bytes` (quando métricas por zona estiverem ativas ou no total consolidado).
 
-Na F7 ([018](018-dot-e-doh.md)), os transportes `dot` e `doh` somam-se a `udp` e `tcp` nos logs de consulta e nas métricas DNS; na F14 (`D-0061`), acrescentam-se `doq` e `doh-h3`, e na F15 (`D-0062`), `xot` e `xoq` para transferências. Nomes de zona só entram em métricas se o operador ativar, para não criar séries demais.
+Na F7 ([018](018-dot-e-doh.md)), os transportes `dot` e `doh` somam-se a `udp` e `tcp` nos logs de consulta e nas métricas DNS; na F14 (`D-0061`), acrescentam-se `doq` e `doh-h3`, e na F15 (`D-0062`), `xot` e `xoq` para transferências. Nomes de zona só entram em métricas se o operador ativar, para não criar séries demais. Na F17 (`D-0064`), a opção `metrics.inhibit_zero` permite omitir séries zeradas de tipos/rcodes pouco usados para reduzir cardinalidade no Prometheus.
 
 ### Saúde
 
@@ -106,4 +108,4 @@ Prazos e limites em [004](004-dados-e-retencao.md).
 
 ## Decisões relacionadas
 
-D-0036, D-0038, D-0039, D-0060, D-0061, D-0062
+D-0036, D-0038, D-0039, D-0060, D-0061, D-0062, D-0064

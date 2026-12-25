@@ -17,8 +17,8 @@ Não têm prazo; só saem por ação de um usuário.
 
 | Dado | Sincronizado |
 |---|---|
-| Zonas, views nomeadas (`view != ""`, com prioridade, redes, países, flag `private` e opt-in de ECS), templates, zone alias e registros vigentes (com estado `disabled`, comentário opcional e `expires_at` opcional) | sim |
-| Configuração de zonas Secondary, Catalog Zones (Producer/Consumer), perfis `group`, ACLs de transferência (`allow_transfer`, `also_notify`, `allow_notify`), validação `ZONEMD` e política de Update Forwarding (F15, `019`) | sim |
+| Zonas (com sobrescritas opcionais de `confine_to_zone` e `report_channel` na F16), views nomeadas (`view != ""`, com prioridade, redes, países, flag `private` e opt-in de ECS), templates, zone alias e registros vigentes (com estado `disabled`, comentário opcional e `expires_at` opcional) | sim |
+| Configuração de zonas Secondary (incluindo limites `[min, max]` de timers SOA na F16), Catalog Zones (Producer/Consumer), perfis `group`, ACLs de transferência (`allow_transfer`, `also_notify`, `allow_notify`), validação `ZONEMD` e política de Update Forwarding (F15, `019`) | sim |
 | Conteúdo transferido (RRsets, `SOA`, DNSSEC recebido) e estado operacional local (`serial`, `last_refresh`, `expire_at`, `last_error`, status ZONEMD) de zonas `secondary` e `secondary_catalog` (F15, `019`) | não |
 | Estado sincronizado de registro de consultas por zona (`query_log` em `KindZone`) | sim |
 | Contas e permissões, com a data de criação e o valor aleatório que encerra as sessões da conta | sim |
@@ -75,6 +75,8 @@ As variáveis e chaves da última coluna são descritas em [016](016-configuraca
 | Prefixo EDNS Client Subnet (`ecs`, truncado no máximo em `/24` IPv4 e `/56` IPv6) nos registros de consulta sob demanda (F13, `D-0060`) | o dos logs de consulta (7 dias ou 1 GB em arquivo) | rotação pelo próprio servidor | `log.file.max_age`, `log.file.max_size` |
 | Histórico de diffs IXFR por zona Primary/Catalog (F15, `019`) | `max(SOA.Refresh + SOA.Retry + 300s, retention.ixfr_min)` (padrão mínimo 24 h) | limpeza diária e poda por teto | `retention.ixfr_min` / `UDNS_RETENTION_IXFR_MIN` |
 | Registro de falhas de envio de NOTIFY (`notify_failed`, F15, `019`) | até o próximo envio com sucesso ou reinício | memória do processo | fixo |
+| Cache negativo de fallback IXFR→AXFR por `(zona, primary)` (F16, `D-0063`, `019`) | 24 h (ou até reinício) | memória do processo | fixo |
+| Mensagens DNSTAP (`AUTH_QUERY`/`AUTH_RESPONSE`) enviadas ao destino externo `dnstap` (F17, `D-0064`, `014`) | o do destino externo; envio sob demanda limitado a 72 h no modo global (`D-0038`) | fila não-bloqueante em memória com descarte contabilizado; retenção no coletor do operador | `log.query` (`dnstap`) e `log.dnstap.*` |
 
 O registro de consultas de uma **zona** pode ficar ligado por tempo indefinido, por escolha do administrador. Nesse
 caso, o limite de tamanho dos arquivos impede que o disco encha.
@@ -108,4 +110,4 @@ auditoria até o fim do prazo deles.
 
 ## Decisões relacionadas
 
-D-0037, D-0038, D-0039, D-0060, D-0062
+D-0037, D-0038, D-0039, D-0060, D-0062, D-0063, D-0064

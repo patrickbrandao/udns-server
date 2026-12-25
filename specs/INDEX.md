@@ -24,6 +24,6 @@
 | [019-transferencias-secundarias-e-catalogo.md](019-transferencias-secundarias-e-catalogo.md) | Transferências, secundárias e catálogo | AXFR, IXFR, NOTIFY, EDNS EXPIRE, XoT, XoQ, Update Forwarding e Catalog Zones (F15) | 005, 007, 013, 018 | aprovada |
 
 Status possíveis: rascunho, aprovada, substituída. Uma spec em rascunho não autoriza implementação.
-Todas as specs foram aprovadas pelo usuário em 2026-12-11 (D-0047); a spec 019 e as atualizações das fases F12–F15 (D-0059 a D-0062) foram aprovadas pelo usuário em 2026-12-24.
+Todas as specs foram aprovadas pelo usuário em 2026-12-11 (D-0047); a spec 019 e as atualizações das fases F12–F17 (D-0059 a D-0064) foram aprovadas pelo usuário em 2026-12-24.
 
 Complementos: [plano](PLAN.md) e [decisões travadas](decisions/HISTORY.md).

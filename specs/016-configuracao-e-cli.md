@@ -73,7 +73,7 @@ Só o que é próprio de cada servidor fica na configuração. Zonas, contas e p
 | `backup.s3.access_key`, `.secret_key` | `UDNS_BACKUP_S3_ACCESS_KEY`, `_SECRET_KEY` | segredos |
 | `backup.s3.max_age` | `UDNS_BACKUP_S3_MAX_AGE` | `30d` |
 
-`log.service`, `log.query` e `log.debug` aceitam uma lista com `file`, `syslog`, `syslog-remote` e `stdout`.
+`log.service` e `log.debug` aceitam uma lista com `file`, `syslog`, `syslog-remote` e `stdout`; `log.query` aceita adicionalmente `dnstap` na F17 (`D-0064`).
 Uma escuta com valor vazio desliga aquele serviço. HTTPS só inicia se houver certificado ou ACME.
 
 Sem `sync.new_group` e sem `sync.peers`, um servidor sem dados não inicia e explica as duas opções.
@@ -105,7 +105,7 @@ Sem `sync.new_group` e sem `sync.peers`, um servidor sem dados não inicia e exp
 
 ## Interfaces e contratos
 
-Esta tabela é o contrato da configuração. Mudar nome ou sentido de uma chave é mudança de contrato público. As chaves adicionais da F6 (`geoip.file` / `UDNS_GEOIP_FILE`) e da F7 (`dot.listen` / `UDNS_DOT_LISTEN` e `doh.enabled` / `UDNS_DOH_ENABLED`) estão definidas em [017](017-views-e-geoip.md), [018](018-dot-e-doh.md) e `D-0053`. Na F9 (D-0056), acrescentam-se `dns.proxy_protocol` (lista de proxies confiáveis para PROXY Protocol v1/v2 em UDP/TCP), `http.unix_socket` (soquete Unix opcional para HTTP/API/DoH) e `dns.firewall` (regras locais de descarte silencioso por CIDR, QTYPE e QNAME, recarregáveis via `SIGHUP`). Na F10 (D-0055), a CLI ganha `zone import` e `zone export`. Na F14 (`D-0061`, [018](018-dot-e-doh.md)), acrescentam-se `doq.listen` / `UDNS_DOQ_LISTEN` (padrão `:853`; `:2853` na imagem, UDP) e `doh.http3` / `UDNS_DOH_HTTP3` (booleano, padrão `true` quando HTTPS e DoH estiverem ativos). Na F15 (`D-0062`, [019](019-transferencias-secundarias-e-catalogo.md)), acrescentam-se `transfer.max_concurrent` (padrão `16`), `transfer.timeout` (padrão `30s`), `transfer.max_zone_size` (padrão `64MB`), `retention.ixfr_min` / `UDNS_RETENTION_IXFR_MIN` (padrão `24h`) e os comandos CLI `zone resync` e `zone notify`.
+Esta tabela é o contrato da configuração. Mudar nome ou sentido de uma chave é mudança de contrato público. As chaves adicionais da F6 (`geoip.file` / `UDNS_GEOIP_FILE`) e da F7 (`dot.listen` / `UDNS_DOT_LISTEN` e `doh.enabled` / `UDNS_DOH_ENABLED`) estão definidas em [017](017-views-e-geoip.md), [018](018-dot-e-doh.md) e `D-0053`. Na F9 (D-0056), acrescentam-se `dns.proxy_protocol` (lista de proxies confiáveis para PROXY Protocol v1/v2 em UDP/TCP), `http.unix_socket` (soquete Unix opcional para HTTP/API/DoH) e `dns.firewall` (regras locais de descarte silencioso por CIDR, QTYPE e QNAME, recarregáveis via `SIGHUP`). Na F10 (D-0055), a CLI ganha `zone import` e `zone export`. Na F14 (`D-0061`, [018](018-dot-e-doh.md)), acrescentam-se `doq.listen` / `UDNS_DOQ_LISTEN` (padrão `:853`; `:2853` na imagem, UDP) e `doh.http3` / `UDNS_DOH_HTTP3` (booleano, padrão `true` quando HTTPS e DoH estiverem ativos). Na F15 (`D-0062`, [019](019-transferencias-secundarias-e-catalogo.md)), acrescentam-se `transfer.max_concurrent` (padrão `16`), `transfer.timeout` (padrão `30s`), `transfer.max_zone_size` (padrão `64MB`), `retention.ixfr_min` / `UDNS_RETENTION_IXFR_MIN` (padrão `24h`) e os comandos CLI `zone resync` e `zone notify`. Na F16 (`D-0063`, [005](005-protocolo-dns.md), [019](019-transferencias-secundarias-e-catalogo.md)), acrescentam-se `transfer.ixfr_fallback_ttl` (padrão `24h`), limites padrão `[min, max]` de timers SOA (`transfer.min_refresh`, `transfer.max_refresh`, `transfer.min_retry`, `transfer.max_retry`, `transfer.min_expire`, `transfer.max_expire`), `dns.confine_to_zone` (`false`), `dns.report_channel` (vazio), `dns.reuseport` (`true` em Linux), `dns.udp_batch_size` (padrão `64`), `dns.ip_freebind` (`false`), `dns.udp_rcvbuf` / `dns.udp_sndbuf` (0 = padrão otimizado 1–4 MiB), `dns.tcp_fastopen` (`false`) e `dns.tcp_overload_timeout` (padrão `500ms`). Na F17 (`D-0064`, [003](003-infraestrutura-e-operacao.md), [014](014-logs-e-metricas.md)), acrescentam-se `log.dnstap.address` (Unix socket `unix://...`, `tcp://...` ou `tls://...`), `log.dnstap.tls_ca_file` / `tls_cert_file` / `tls_key_file`, `log.dnstap.identity`, `metrics.inhibit_zero` (`false`), notificação `sd_notify` (`READY=1` via `NOTIFY_SOCKET`) e os comandos CLI `zone check <arquivo>`, `zone mem <zona|arquivo>` e `completion bash|zsh`.
 
 ## Dados
 
@@ -124,4 +124,4 @@ A configuração é local e não é sincronizada.
 
 ## Decisões relacionadas
 
-D-0011, D-0018, D-0022, D-0028, D-0030, D-0061, D-0062
+D-0011, D-0018, D-0022, D-0028, D-0030, D-0061, D-0062, D-0063, D-0064

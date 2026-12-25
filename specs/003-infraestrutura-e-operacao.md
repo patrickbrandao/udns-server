@@ -54,7 +54,8 @@ Regras do IP do cliente:
 - Binário em `/usr/local/bin/udns-server`; configuração em `/etc/udns/server/config.yaml`; dados em
   `/var/lib/udns/server/`.
 - Usuário próprio `udns`, sem root, só com `CAP_NET_BIND_SERVICE`.
-- Unidade de exemplo em `deploy/systemd/`, com reinício automático e acesso ao disco restrito à pasta de dados.
+- Unidade de exemplo em `deploy/systemd/`, com reinício automático e acesso ao disco restrito à pasta de dados. Na F17 (`D-0064`), o processo envia `READY=1` via `NOTIFY_SOCKET` (`sd_notify` em Go puro, sem `libsystemd`) assim que os listeners DNS e a cópia inicial estão prontos, suportando `Type=notify`.
+- Em ambientes anycast Linux (BGP/FRR/Keepalived), a F16 (`D-0063`) permite habilitar `IP_FREEBIND` nos sockets DNS para iniciar antes de o VIP estar presente na interface.
 
 ### Em contêiner
 
@@ -112,7 +113,7 @@ consultas DNS; quem usar views deve usar a rede do host.
 | Senhas e tokens | banco, só o resumo criptográfico |
 | Chave de assinatura das versões | máquina do mantenedor, nunca no repositório |
 
-Em desenvolvimento, os segredos vêm de `.env.local`, ignorado pelo Git.
+Em desenvolvimento, os segredos vêm de `.env.local`, ignorado pelo Git. Na F17 (`D-0064`), buffers temporários em memória contendo material criptográfico (chaves privadas DNSSEC, segredos TSIG, `master.key` e `backup.key`) são zerados explicitamente (`clear()`) imediatamente após o uso.
 
 ### Versões e publicação completa
 
@@ -174,4 +175,4 @@ Retenção de logs, backups e perfis em [004](004-dados-e-retencao.md).
 
 ## Decisões relacionadas
 
-D-0027, D-0028, D-0029, D-0033, D-0034, D-0035, D-0043, D-0050, D-0051, D-0058, D-0061, D-0062
+D-0027, D-0028, D-0029, D-0033, D-0034, D-0035, D-0043, D-0050, D-0051, D-0058, D-0061, D-0062, D-0063, D-0064

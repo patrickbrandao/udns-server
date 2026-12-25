@@ -49,6 +49,7 @@ assina as próprias respostas com a mesma chave da zona.
 - TTL de NSEC e NSEC3: o menor entre o TTL do SOA e o `minimum` (RFC 9077).
 - Ativar NSEC3 em zona sob `ip6.arpa` gera um aviso que sugere NSEC, pelo consumo de memória (D-0053).
 - Trocar entre NSEC3 e NSEC refaz a zona inteira e só entra em uso quando estiver completa.
+- **Pré-compilação incremental de cobertura NSEC3 (F16, `D-0063`):** em edições pontuais de zonas já assinadas com NSEC3, o motor atualiza apenas os registros NSEC3 e os ponteiros de cobertura nos intervalos de hash afetados, reduzindo a latência de edição/propagação sem recomputar toda a cadeia.
 
 ### Estados da zona
 
@@ -91,7 +92,11 @@ da assinatura.
 ### Memória
 
 Antes de assinar, o servidor estima a memória. Ativação, troca ou edição que não cabe é recusada com o motivo. Na partida, a zona que
-não cabe fica sem responder (SERVFAIL), com aviso, e as outras seguem (D-0053).
+não cabe fica sem responder (SERVFAIL), com aviso, e as outras seguem (D-0053). Na F17 (`D-0064`), essa mesma estimativa é exposta na CLI via `udns-server zone mem` ([016](016-configuracao-e-cli.md)) e na métrica `udns_zone_memory_bytes` ([014](014-logs-e-metricas.md)).
+
+### Higiene de chaves em memória (F17, `D-0064`)
+
+Buffers `[]byte` temporários contendo material de chave privada DNSSEC (geração, decifragem e assinatura) são zerados explicitamente (`clear()`) imediatamente após o uso.
 
 ## Interfaces e contratos
 
@@ -119,7 +124,7 @@ Chaves por zona, com algoritmo, estado e datas. A chave substituída é apagada 
 
 ## Decisões relacionadas
 
-D-0013, D-0014, D-0015 (substituída por D-0059), D-0016, D-0035, D-0054, D-0057, D-0059
+D-0013, D-0014, D-0015 (substituída por D-0059), D-0016, D-0035, D-0054, D-0057, D-0059, D-0063, D-0064
 
 ### Interação com recursos pós-F7 (F8–F15)
 

@@ -23,11 +23,11 @@ possa ser testado contra outros servidores.
 | Base | 1034, 1035, 2181, 4343 (maiúsculas e minúsculas), 4592 (curingas), 9619 (uma pergunta por mensagem) |
 | Negação e cache negativo | 2308, 8020 |
 | Tipos desconhecidos | 3597 |
-| EDNS(0), EDE, ECS e EXPIRE | 6891, 8914 (Extended DNS Errors, F8), 7871 (EDNS Client Subnet opt-in, F13), 7314 (EDNS EXPIRE, F15) |
+| EDNS(0), EDE, ECS, EXPIRE, Padding, Report Channel e Zone Version | 6891, 8914 (Extended DNS Errors, F8), 7871 (EDNS Client Subnet opt-in, F13), 7314 (EDNS EXPIRE, F15), 7830/8467 (EDNS Padding 468 B em DoT/DoH/DoQ, F16), 9567 (Report Channel opt-in, F16), 9660 (EDNS Zone Version, F16) |
 | TCP | 7766, 9210 |
 | Tamanho de UDP | 9715 |
 | ANY | 8482 |
-| Registros | todos os RRtypes padronizados por RFCs ativas (D-0054), incluindo 1035, 1183 (AFSDB, RP), 1706, 1876 (LOC), 2230 (KX), 2782 (SRV), 2915/3403 (NAPTR), 3123 (APL), 3596 (AAAA), 3597 (`TYPEnnn` editável), 4025 (IPSECKEY), 4255/6594/7479/8709 (SSHFP), 4398 (CERT), 4408/7208, 4701 (DHCID), 5205/8005 (HIP), 6672 (DNAME), 6698/7218/7671 (TLSA), 6742 (NID, L32, L64, LP), 7043 (EUI48, EUI64), 7344 (CDS, CDNSKEY), 7477 (CSYNC), 7553 (URI), 7929 (OPENPGPKEY), 8162 (SMIMEA), 8482 (HINFO), 8659 (CAA), 8777 (AMTRELAY), 8976 (ZONEMD), 9460/9848 (SVCB e HTTPS), 9432/9460, 9606 (WALLET/resinfo/etc. via texto ou RFC 3597). Recusam-se apenas tipos declarados obsoletos por RFC (D-0054). |
+| Registros | todos os RRtypes padronizados por RFCs ativas (D-0054), incluindo 1035, 1183 (AFSDB, RP), 1706, 1876 (LOC), 2230 (KX), 2782 (SRV), 2915/3403 (NAPTR), 3123 (APL), 3596 (AAAA), 3597 (`TYPEnnn` editável), 4025 (IPSECKEY), 4255/6594/7479/8709 (SSHFP), 4398 (CERT), 4408/7208, 4701 (DHCID), 5205/8005 (HIP), 6672 (DNAME), 6698/7218/7671 (TLSA), 6742 (NID, L32, L64, LP), 7043 (EUI48, EUI64), 7344 (CDS, CDNSKEY), 7477 (CSYNC), 7553 (URI), 7929 (OPENPGPKEY), 8162 (SMIMEA), 8482 (HINFO), 8659 (CAA), 8777 (AMTRELAY), 8976 (ZONEMD), 9460/9848 (SVCB e HTTPS, incluindo SvcParams `dohpath`, `ohttp`, `tls-supported-groups`, `docpath`, `pvd` e `oots` na F16), 9432/9460, 9606 (`RESINFO`), 9824 (`NXNAME` em bitmaps NSEC, F16), 9859 (`DSYNC`, F16) e 9886 (`HHIT`, `BRID`, F16). Recusam-se apenas tipos declarados obsoletos por RFC (D-0054). |
 | DNS reverso | 1035, 3596, 2317 |
 | DNSSEC | ver [006](006-dnssec.md) |
 | TSIG e DNS UPDATE | ver [013](013-acme-e-dns-update.md) |
@@ -67,6 +67,11 @@ De cada RFC vale só o que se aplica a um servidor autoritativo. Transferência 
 - Em respostas com vários registros `A`, `AAAA` ou `NS`, a ordem dos registros do conjunto é embaralhada aleatoriamente a cada resposta (F8).
 - Em respostas assinadas com TSIG que excedem o tamanho máximo UDP, envia-se `TC=1` sem registros de resposta mantendo apenas o registro `TSIG` (RFC 8945 §5.3, F8).
 - Em respostas de erro (`FORMERR`, `REFUSED`, `SERVFAIL`, `NOTIMP`, `BADVERS`), quando a consulta trouxer EDNS(0), o servidor inclui opção EDE (RFC 8914, código 15) com o código apropriado (`NotSupported`, `InvalidQueryType`, `Other`, etc.) quando aplicável (F8).
+- **EDNS Zone Version (F16, RFC 9660, código 19, `D-0063`):** quando a consulta traz a opção `ZONEVERSION` vazia (`optlen == 0`) e a resposta é autoritativa para uma zona hospedada, o servidor inclui na seção `OPT` o `(label_count, type=0 SOA_SERIAL, serial uint32)` da versão servida.
+- **DNS Error Reporting / Report Channel (F16, RFC 9567, código 18, `D-0063`):** desligado por padrão; quando configurado globalmente (`dns.report_channel`) ou sobrescrito por zona (`report_channel`), o servidor inclui o nome do agente de relatório na resposta quando o cliente envia a opção EDNS(0) código 18.
+- **EDNS(0) Padding (F16, RFC 7830 / RFC 8467, código 12, `D-0063`):** exclusivamente sobre transportes criptografados (**DoT, DoH e DoQ**, [018](018-dot-e-doh.md)), quando a consulta inclui a opção `PADDING`, o servidor preenche a resposta com zeros até o próximo múltiplo de **468 bytes**.
+- **Isolamento entre zonas locais (`confine-to-zone`, F16, `D-0063`):** desligado por padrão; configurável globalmente em `dns.confine_to_zone` e sobrescrevível por zona (`confine_to_zone`). Quando ativo para a zona da resposta, o servidor não segue `CNAME`/`DNAME` nem inclui registros na seção Additional pertencentes a outra zona hospedada no mesmo servidor.
+- **Otimizações internas do motor (F16, `D-0063`):** pré-computação de ponteiro O(1) para filho curinga em cada nó de domínio e compressão de nomes O(1) indexada por ID denso de domínio (com rollback parcial atômico dos offsets quando um RRset trunca o pacote UDP).
 - `RA` fica sempre desligado, e `RD` é copiado da consulta.
 - As letras do nome na resposta repetem as da consulta.
 - Versão do software não é revelada por consulta DNS.
@@ -92,6 +97,11 @@ De cada RFC vale só o que se aplica a um servidor autoritativo. Transferência 
   10 s se o cliente não fecha o seu lado, 60 s (TIME-WAIT) se fecha.
 - Mensagem UDP acima de 1232 bytes, ou malformada em TCP, recebe FORMERR; em TCP, a conexão é encerrada.
 - `0.0.0.0` e `[::]` valem só para a própria família; sem endereço, como em `:53`, valem as duas.
+- **Plano de dados e sockets Linux (F16, `D-0063`, 100% Go puro):**
+  - Múltiplos sockets UDP por CPU via `SO_REUSEPORT` (configurável) e leitura/escrita em lote (`recvmmsg`/`sendmmsg` via `x/net` ou syscall pura) com compactação O(1) de descartes (`swap_drop`).
+  - Desabilitação de Path MTU Discovery em UDP (`IP_PMTUDISC_OMIT`, com fallback `IP_PMTUDISC_DONT` em IPv4; `IPV6_USE_MIN_MTU` em IPv6) contra fragmentação forjada.
+  - Opções configuráveis de produção: `IP_FREEBIND` (anycast/VIPs), `SO_RCVBUF`/`SO_SNDBUF`, `TCP_FASTOPEN` e escrita coalescida `writev` (`net.Buffers`) para prefixo de 2 bytes + payload em TCP/DoT.
+  - **Resiliência TCP sob carga:** quando as conexões TCP ativas ultrapassam 50% do teto (`1000`), o idle timeout de novas conexões cai adaptativamente (ex.: de 10 s para 500 ms); em erros `EMFILE`/`ENFILE`, o loop de `accept` aplica pausa breve (`slowaccept`) para evitar spin de CPU e exaustão de descritores.
 
 ### Proteção contra abuso
 
@@ -100,6 +110,7 @@ De cada RFC vale só o que se aplica a um servidor autoritativo. Transferência 
 - Limite das respostas UDP por rede de origem, sem olhar o nome: 200 por segundo, com o mesmo tratamento acima disso. Conta
   só o que passou pelo limite anterior, para que a inundação de um nome não gaste a cota dos outros. Sem ele, quem conhece
   muitos nomes soma tráfego contra uma vítima.
+- **RRL semântico e anti-flood de logs (F16, `D-0063`):** classifica respostas por categoria (`nxdomain`, `error`, `referral`, `any`, `rrsig`, `wildcard`, `nodata`, `dnskey`, `positive`), agregando `nxdomain`, `error` e `nodata` no apex da zona (mitigando ataques *water torture* de subdomínios aleatórios), utiliza média exponencial suavizada para suavizar rajadas e emite log apenas nas transições `block` e `unblock`.
 - Redes podem ser isentas dos dois limites na configuração.
 - Consultas com `QR` ligado são descartadas, para evitar ciclos entre servidores.
 
@@ -142,4 +153,4 @@ Zonas em memória, mantidas por [007](007-armazenamento.md). Contagens e registr
 
 ## Decisões relacionadas
 
-D-0003, D-0004, D-0005, D-0024, D-0032, D-0043, D-0054, D-0056, D-0060, D-0061, D-0062
+D-0003, D-0004, D-0005, D-0024, D-0032, D-0043, D-0054, D-0056, D-0060, D-0061, D-0062, D-0063
