@@ -20,13 +20,45 @@ import (
 )
 
 type applyItem struct {
-	batch    *store.Batch
-	snapshot []store.SnapshotChunk
+	batch         *store.Batch
+	batchBytes    int64
+	snapshotSpool *store.SnapshotSpool
+	releaseSnap   func()
+}
+
+type snapshotRecvState struct {
+	spool    *store.SnapshotSpool
+	release  func()
+	expected int
+	bytes    int64
+}
+
+func (s *snapshotRecvState) close() {
+	if s == nil {
+		return
+	}
+	if s.spool != nil {
+		_ = s.spool.Close()
+		s.spool = nil
+	}
+	if s.release != nil {
+		s.release()
+		s.release = nil
+	}
+	s.expected = 0
+	s.bytes = 0
 }
 
 type sentBatchKey struct {
 	origin store.ServerID
 	seq    uint64
+}
+
+// outFrame pairs an outbound wire frame with whether it belongs to a snapshot stream so
+// snapshot backpressure and dedicated control headroom are accounted independently.
+type outFrame struct {
+	data     []byte
+	snapshot bool
 }
 
 // peerConn manages one authenticated TLS 1.3 connection to a single remote server.
@@ -45,11 +77,21 @@ type peerConn struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	out        chan []byte
-	errCloseCh chan []byte
-	writeDone  chan struct{}
-	syncNotify chan struct{}
-	applyCh    chan applyItem
+	out            chan outFrame
+	outMu          sync.Mutex
+	outSnapBytes   int64
+	outSnapSlots   int
+	outCtrlBytes   int64
+	outCtrlSlots   int
+	outWait        chan struct{}
+	errCloseCh     chan []byte
+	writeDone      chan struct{}
+	syncNotify     chan struct{}
+	applyCh        chan applyItem
+	inboundSnapSem chan struct{}
+	applyMu        sync.Mutex
+	applyBytes     int64
+	applyWait      chan struct{}
 
 	closeOnce sync.Once
 	dropOnce  sync.Once
@@ -71,9 +113,12 @@ type peerConn struct {
 	snapshotTarget   map[store.ServerID]uint64
 	pendingPings     map[int64]time.Duration
 	lastServed       []servedKey
+	lastPublished    []servedKey
 	closed           bool
 	closedForAuth    atomic.Bool
 	peerRemovedUs    atomic.Bool
+	hadProgress      atomic.Bool
+	protocolFailure  atomic.Bool
 }
 
 func newPeerConn(
@@ -93,28 +138,29 @@ func newPeerConn(
 		initiator = engine.selfID
 	}
 	return &peerConn{
-		engine:        engine,
-		rawConn:       rawConn,
-		tlsConn:       tlsConn,
-		outbound:      outbound,
-		dialedAddr:    dialedAddr,
-		peerID:        peerID,
-		initiator:     initiator,
-		protoVersion:  protoVersion,
-		secretHash:    secretHash,
-		ctx:           ctx,
-		cancel:        cancel,
-		out:           make(chan []byte, engine.opts.OutboundQueue),
-		errCloseCh:    make(chan []byte, 1),
-		writeDone:     make(chan struct{}),
-		syncNotify:    make(chan struct{}, 1),
-		applyCh:       make(chan applyItem, maxApplyBatchGroup),
-		peerWaiting:   peerWaiting,
-		peerHave:      map[store.ServerID]uint64{},
-		sentSeq:       map[store.ServerID]uint64{},
-		sentAt:        map[sentBatchKey]time.Duration{},
-		resentPrivate: map[store.Version]bool{},
-		pendingPings:  map[int64]time.Duration{},
+		engine:         engine,
+		rawConn:        rawConn,
+		tlsConn:        tlsConn,
+		outbound:       outbound,
+		dialedAddr:     dialedAddr,
+		peerID:         peerID,
+		initiator:      initiator,
+		protoVersion:   protoVersion,
+		secretHash:     secretHash,
+		ctx:            ctx,
+		cancel:         cancel,
+		out:            make(chan outFrame, engine.opts.OutboundQueue),
+		errCloseCh:     make(chan []byte, 1),
+		writeDone:      make(chan struct{}),
+		syncNotify:     make(chan struct{}, 1),
+		applyCh:        make(chan applyItem, maxApplyBatchGroup),
+		inboundSnapSem: make(chan struct{}, 1),
+		peerWaiting:    peerWaiting,
+		peerHave:       map[store.ServerID]uint64{},
+		sentSeq:        map[store.ServerID]uint64{},
+		sentAt:         map[sentBatchKey]time.Duration{},
+		resentPrivate:  map[store.Version]bool{},
+		pendingPings:   map[int64]time.Duration{},
 	}
 }
 
@@ -129,6 +175,9 @@ func (c *peerConn) close() {
 		c.peerMissingLast = store.Version{}
 		c.mu.Unlock()
 		c.cancel()
+		if c.rawConn != nil {
+			_ = c.rawConn.Close()
+		}
 		_ = c.tlsConn.Close()
 	})
 }
@@ -136,6 +185,9 @@ func (c *peerConn) close() {
 // closeWithError queues an error frame to writeLoop (preserving single-writer safety on tlsConn)
 // and closes the connection after the error is flushed or a brief grace elapses.
 func (c *peerConn) closeWithError(code, detail string) {
+	if code != errCodeDuplicateConnection {
+		c.protocolFailure.Store(true)
+	}
 	if frame, err := encodeFrame(msgTypeError, msgError{Code: code, Detail: detail}); err == nil {
 		select {
 		case c.errCloseCh <- frame:
@@ -163,43 +215,222 @@ func (c *peerConn) dropSlow() {
 	})
 }
 
+func (c *peerConn) outLimits() (outMax, headroomBytes, snapMaxBytes int64, outCap, headroomSlots, snapMaxSlots int) {
+	outMax = c.engine.outboundMaxBytes()
+	headroomBytes = max(outMax/4, 2<<20)
+	if headroomBytes >= outMax {
+		headroomBytes = outMax / 4
+	}
+	snapMaxBytes = max(int64(1), outMax-headroomBytes)
+
+	outCap = cap(c.out)
+	headroomSlots = min(16, outCap/4)
+	snapMaxSlots = max(1, outCap-headroomSlots)
+	return
+}
+
+func (c *peerConn) tryReserveOut(n int64) bool {
+	outMax, headroomBytes, _, outCap, headroomSlots, _ := c.outLimits()
+	c.outMu.Lock()
+	defer c.outMu.Unlock()
+	totalBytes := c.outSnapBytes + c.outCtrlBytes
+	totalSlots := c.outSnapSlots + c.outCtrlSlots
+	if totalSlots >= outCap {
+		return false
+	}
+	// Allow control/non-snapshot frames either within the full queue budget or inside
+	// their dedicated headroom even if an oversized snapshot chunk is currently in flight.
+	fitsTotal := (totalBytes == 0 && totalSlots == 0) || totalBytes+n <= outMax
+	fitsHeadroom := c.outCtrlBytes+n <= headroomBytes && c.outCtrlSlots < headroomSlots
+	if fitsTotal || fitsHeadroom {
+		c.outCtrlBytes += n
+		c.outCtrlSlots++
+		return true
+	}
+	return false
+}
+
+// tryReserveSnapshotOut reserves outbound byte and slot capacity for a snapshot chunk while
+// preserving dedicated headroom (at least 25% / 2 MiB and up to 16 channel slots) so control
+// frames (ping, pong, have) never trigger dropSlow during sustained large snapshot transfers.
+func (c *peerConn) tryReserveSnapshotOut(n int64) (bool, <-chan struct{}) {
+	_, _, snapMaxBytes, outCap, _, snapMaxSlots := c.outLimits()
+
+	c.outMu.Lock()
+	defer c.outMu.Unlock()
+	totalSlots := c.outSnapSlots + c.outCtrlSlots
+	if totalSlots < outCap &&
+		((c.outSnapBytes == 0 && c.outSnapSlots == 0) ||
+			(c.outSnapBytes+n <= snapMaxBytes && c.outSnapSlots < snapMaxSlots)) {
+		c.outSnapBytes += n
+		c.outSnapSlots++
+		return true, nil
+	}
+	if c.outWait == nil {
+		c.outWait = make(chan struct{})
+	}
+	return false, c.outWait
+}
+
+func (c *peerConn) releaseOut(n int64, snapshot bool) {
+	c.outMu.Lock()
+	if snapshot {
+		if n > 0 {
+			c.outSnapBytes = max(0, c.outSnapBytes-n)
+		}
+		if c.outSnapSlots > 0 {
+			c.outSnapSlots--
+		}
+	} else {
+		if n > 0 {
+			c.outCtrlBytes = max(0, c.outCtrlBytes-n)
+		}
+		if c.outCtrlSlots > 0 {
+			c.outCtrlSlots--
+		}
+	}
+	if c.outWait != nil {
+		close(c.outWait)
+		c.outWait = nil
+	}
+	c.outMu.Unlock()
+}
+
+func (c *peerConn) reserveApplyBytes(n int64) bool {
+	if n <= 0 {
+		return true
+	}
+	limit := c.engine.applyMaxBytes()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return false
+		default:
+		}
+		c.applyMu.Lock()
+		if c.applyBytes == 0 || c.applyBytes+n <= limit {
+			c.applyBytes += n
+			c.applyMu.Unlock()
+			return true
+		}
+		if c.applyWait == nil {
+			c.applyWait = make(chan struct{})
+		}
+		waitCh := c.applyWait
+		c.applyMu.Unlock()
+
+		select {
+		case <-waitCh:
+		case <-c.ctx.Done():
+			return false
+		}
+	}
+}
+
+func (c *peerConn) releaseApplyBytes(n int64) {
+	if n <= 0 {
+		return
+	}
+	c.applyMu.Lock()
+	c.applyBytes -= n
+	if c.applyBytes < 0 {
+		c.applyBytes = 0
+	}
+	if c.applyWait != nil {
+		close(c.applyWait)
+		c.applyWait = nil
+	}
+	c.applyMu.Unlock()
+}
+
 // enqueue places a pre-encoded frame onto the bounded outbound queue without ever blocking.
-// If the queue is full, the connection is dropped immediately as a slow peer.
+// If the queue is full (by frame count or aggregate byte budget), the connection is dropped
+// immediately as a slow peer.
 func (c *peerConn) enqueue(frame []byte) bool {
 	select {
 	case <-c.ctx.Done():
 		return false
 	default:
 	}
+	size := int64(len(frame))
+	if !c.tryReserveOut(size) {
+		c.dropSlow()
+		return false
+	}
 	select {
-	case c.out <- frame:
+	case c.out <- outFrame{data: frame}:
 		return true
 	case <-c.ctx.Done():
+		c.releaseOut(size, false)
 		return false
 	default:
+		c.releaseOut(size, false)
 		c.dropSlow()
 		return false
 	}
 }
 
-// enqueueSnapshot queues a snapshot chunk, allowing brief backpressure up to PingInterval
-// so large snapshots over slow healthy links do not falsely drop, while stalled peers still drop.
+// enqueueSnapshot queues a snapshot chunk, allowing backpressure up to ReadTimeout while
+// reserving dedicated byte and slot headroom for control frames (ping, pong, have) so healthy
+// slow links stream large snapshots without false slow-peer drops while stalled peers still drop.
 func (c *peerConn) enqueueSnapshot(frame []byte) bool {
+	size := int64(len(frame))
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	ensureTimer := func() <-chan time.Time {
+		if timer == nil {
+			d := c.engine.opts.ReadTimeout
+			if d <= 0 {
+				d = c.engine.opts.PingInterval
+			}
+			timer = time.NewTimer(d)
+			timerC = timer.C
+		}
+		return timerC
+	}
+
+	for {
+		select {
+		case <-c.ctx.Done():
+			return false
+		default:
+		}
+		ok, waitCh := c.tryReserveSnapshotOut(size)
+		if ok {
+			break
+		}
+		select {
+		case <-waitCh:
+		case <-c.ctx.Done():
+			return false
+		case <-ensureTimer():
+			c.dropSlow()
+			return false
+		}
+	}
+
+	of := outFrame{data: frame, snapshot: true}
 	select {
-	case c.out <- frame:
+	case c.out <- of:
 		return true
 	case <-c.ctx.Done():
+		c.releaseOut(size, true)
 		return false
 	default:
 	}
-	timer := time.NewTimer(c.engine.opts.PingInterval)
-	defer timer.Stop()
 	select {
-	case c.out <- frame:
+	case c.out <- of:
 		return true
 	case <-c.ctx.Done():
+		c.releaseOut(size, true)
 		return false
-	case <-timer.C:
+	case <-ensureTimer():
+		c.releaseOut(size, true)
 		c.dropSlow()
 		return false
 	}
@@ -219,39 +450,76 @@ func (c *peerConn) sendHave(ctx context.Context) bool {
 
 	have, nextCursor, err := c.engine.buildHave(ctx, after)
 	if err != nil {
+		if ctx.Err() == nil && c.ctx.Err() == nil {
+			c.protocolFailure.Store(true)
+			c.engine.logError("failed to build have summary for sync peer",
+				ulog.String("peer_id", c.peerID.String()),
+				ulog.Err(err),
+			)
+			c.close()
+		}
 		return false
 	}
 	frame, err := encodeFrame(msgTypeHave, have)
 	if err != nil {
+		if ctx.Err() == nil && c.ctx.Err() == nil {
+			c.protocolFailure.Store(true)
+			c.engine.logError("failed to encode have frame for sync peer",
+				ulog.String("peer_id", c.peerID.String()),
+				ulog.Err(err),
+			)
+			c.close()
+		}
 		return false
 	}
 	c.mu.Lock()
 	c.missingCursor = nextCursor
 	c.lastServed = slices.Clone(have.Served)
+	if have.Published != nil {
+		c.lastPublished = slices.Clone(*have.Published)
+	} else {
+		c.lastPublished = nil
+	}
 	c.mu.Unlock()
 	return c.enqueue(frame)
 }
 
-func (c *peerConn) run() {
+func (c *peerConn) run(ctx context.Context) {
 	c.wg.Add(3)
 	go c.writeLoop()
 	go c.syncLoop()
-	go c.applyLoop()
+	go c.applyLoop(ctx)
 
 	c.wg.Add(1)
 	go c.pingLoop()
 
 	// Send initial have immediately upon connecting.
-	c.sendHave(c.ctx)
+	c.sendHave(ctx)
 
 	c.readLoop()
 	c.close()
 	c.wg.Wait()
+	c.drainOutQueue()
+	c.drainApplyQueue()
+}
+
+func (c *peerConn) drainOutQueue() {
+	for {
+		select {
+		case frame := <-c.out:
+			n := int64(len(frame.data))
+			clear(frame.data)
+			c.releaseOut(n, frame.snapshot)
+		default:
+			return
+		}
+	}
 }
 
 func (c *peerConn) writeLoop() {
 	defer c.wg.Done()
 	defer close(c.writeDone)
+	defer c.drainOutQueue()
 	for {
 		select {
 		case frame := <-c.errCloseCh:
@@ -262,8 +530,11 @@ func (c *peerConn) writeLoop() {
 		case <-c.ctx.Done():
 			return
 		case frame := <-c.out:
+			n := int64(len(frame.data))
 			select {
 			case errFrame := <-c.errCloseCh:
+				clear(frame.data)
+				c.releaseOut(n, frame.snapshot)
 				_ = c.tlsConn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
 				_ = writeAll(c.tlsConn, errFrame)
 				c.close()
@@ -271,7 +542,10 @@ func (c *peerConn) writeLoop() {
 			default:
 			}
 			_ = c.tlsConn.SetWriteDeadline(time.Now().Add(c.engine.opts.ReadTimeout))
-			if err := writeAll(c.tlsConn, frame); err != nil {
+			err := writeAll(c.tlsConn, frame.data)
+			clear(frame.data)
+			c.releaseOut(n, frame.snapshot)
+			if err != nil {
 				c.close()
 				return
 			}
@@ -314,9 +588,8 @@ func (c *peerConn) pingLoop() {
 }
 
 func (c *peerConn) readLoop() {
-	var snapChunks []store.SnapshotChunk
-	var snapExpected int
-	var snapBytes int
+	var snap snapshotRecvState
+	defer snap.close()
 	for {
 		select {
 		case <-c.ctx.Done():
@@ -334,15 +607,14 @@ func (c *peerConn) readLoop() {
 			}
 			return
 		}
-		if !c.handleMessage(&env, frameSize, &snapChunks, &snapExpected, &snapBytes) {
-			clear(snapChunks)
-			snapChunks = nil
+		if !c.handleMessage(&env, frameSize, &snap) {
+			snap.close()
 			return
 		}
 	}
 }
 
-func (c *peerConn) handleMessage(env *wireEnvelope, frameSize int, snapChunks *[]store.SnapshotChunk, snapExpected, snapBytes *int) bool {
+func (c *peerConn) handleMessage(env *wireEnvelope, frameSize int, snap *snapshotRecvState) bool {
 	switch env.Type {
 	case msgTypeHave:
 		var msg msgHave
@@ -355,10 +627,14 @@ func (c *peerConn) handleMessage(env *wireEnvelope, frameSize int, snapChunks *[
 	case msgTypeBatch:
 		if !c.engine.store.FirstCopyDone() {
 			// Ignore incremental batches until the initial snapshot copy finishes (specs/008:26-27).
+			clear(env.Body)
+			env.Body = nil
 			return true
 		}
-		b, err := store.UnmarshalWireBatch(env.Body)
+		rawBody := env.Body
 		env.Body = nil
+		b, err := store.UnmarshalWireBatch(rawBody)
+		clear(rawBody)
 		if err != nil {
 			c.engine.invalidBatches.Add(1)
 			c.engine.logWarn("invalid wire batch from sync peer",
@@ -368,62 +644,168 @@ func (c *peerConn) handleMessage(env *wireEnvelope, frameSize int, snapChunks *[
 			c.closeWithError(errCodeProtocolError, "invalid wire batch")
 			return false
 		}
+		size64 := int64(frameSize)
+		if !c.reserveApplyBytes(size64) {
+			clearSyncBatchPrivate(&b)
+			return false
+		}
 		select {
-		case c.applyCh <- applyItem{batch: &b}:
+		case c.applyCh <- applyItem{batch: &b, batchBytes: size64}:
 			return true
 		case <-c.ctx.Done():
+			clearSyncBatchPrivate(&b)
+			c.releaseApplyBytes(size64)
 			return false
 		}
 
 	case msgTypeSnapshot:
-		chunk, err := store.UnmarshalWireSnapshot(env.Body)
+		rawBody := env.Body
 		env.Body = nil
+		defer clear(rawBody)
+		chunk, err := store.UnmarshalWireSnapshot(rawBody)
 		if err != nil {
-			c.engine.logWarn("invalid wire snapshot chunk from sync peer",
+			snap.close()
+			c.engine.logError("invalid wire snapshot chunk from sync peer",
 				ulog.String("peer_id", c.peerID.String()),
 				ulog.Err(err),
 			)
+			c.engine.recordSnapshotFailed(c.peerID, "A synchronization snapshot chunk from peer could not be decoded. The server log has the cause.")
 			c.closeWithError(errCodeProtocolError, "invalid wire snapshot")
 			return false
 		}
+		defer store.ClearSnapshotChunk(&chunk)
+
 		maxChunks := c.engine.snapshotMaxChunks()
 		maxBytes := c.engine.snapshotMaxBytes()
+		size64 := int64(frameSize)
+
 		if chunk.Start {
 			if chunk.Seq != 0 {
+				snap.close()
+				c.engine.logError("rejected snapshot start chunk with non-zero sequence",
+					ulog.String("peer_id", c.peerID.String()),
+					ulog.Int("seq", chunk.Seq),
+				)
+				c.engine.recordSnapshotFailed(c.peerID, "A synchronization snapshot started with an invalid sequence number. The server log has the cause.")
 				c.closeWithError(errCodeProtocolError, "snapshot start chunk must have seq 0")
 				return false
 			}
-			if frameSize > maxBytes {
+			if maxChunks < 1 || size64 > maxBytes {
+				snap.close()
+				c.engine.logError("rejected snapshot stream exceeding maximum size",
+					ulog.String("peer_id", c.peerID.String()),
+					ulog.Int("chunks", 1),
+					ulog.Int64("bytes", size64),
+					ulog.Int("max_chunks", maxChunks),
+					ulog.Int64("max_bytes", maxBytes),
+				)
+				c.engine.recordSnapshotFailed(c.peerID, "A synchronization snapshot exceeded the maximum allowed size. The server log has the cause.")
 				c.closeWithError(errCodeProtocolError, "snapshot stream exceeds maximum size")
 				return false
 			}
-			clear(*snapChunks)
-			*snapChunks = []store.SnapshotChunk{chunk}
-			*snapExpected = 1
-			*snapBytes = frameSize
+			snap.close()
+			// Cap concurrent inbound snapshot spools (1 per peer + global engine bound) so
+			// backpressure prevents unbounded FD/disk staging from rapid repeated snapshots.
+			select {
+			case c.inboundSnapSem <- struct{}{}:
+			case <-c.ctx.Done():
+				return false
+			}
+			if !c.engine.acquireInboundSnapshot(c.ctx) {
+				<-c.inboundSnapSem
+				return false
+			}
+			var releaseOnce sync.Once
+			releaseSnap := func() {
+				releaseOnce.Do(func() {
+					c.engine.releaseInboundSnapshot()
+					<-c.inboundSnapSem
+				})
+			}
+			sp, err := c.engine.store.NewSnapshotSpool()
+			if err != nil {
+				releaseSnap()
+				c.engine.logError("failed to create snapshot staging file",
+					ulog.String("peer_id", c.peerID.String()),
+					ulog.Err(err),
+				)
+				c.engine.recordSnapshotFailed(c.peerID, "Failed to stage a synchronization snapshot on disk. The server log has the cause.")
+				c.closeWithError(errCodeProtocolError, "snapshot staging failed")
+				return false
+			}
+			if err := sp.WriteWire(rawBody); err != nil {
+				_ = sp.Close()
+				releaseSnap()
+				c.engine.logError("failed to write snapshot chunk to staging file",
+					ulog.String("peer_id", c.peerID.String()),
+					ulog.Int("seq", chunk.Seq),
+					ulog.Err(err),
+				)
+				c.engine.recordSnapshotFailed(c.peerID, "Failed to stage a synchronization snapshot on disk. The server log has the cause.")
+				c.closeWithError(errCodeProtocolError, "snapshot staging failed")
+				return false
+			}
+			snap.spool = sp
+			snap.release = releaseSnap
+			snap.expected = 1
+			snap.bytes = size64
 		} else {
-			if len(*snapChunks) == 0 || chunk.Seq != *snapExpected {
+			if snap.spool == nil || chunk.Seq != snap.expected {
+				expected := snap.expected
+				snap.close()
+				c.engine.logError("rejected out-of-order snapshot chunk from sync peer",
+					ulog.String("peer_id", c.peerID.String()),
+					ulog.Int("seq", chunk.Seq),
+					ulog.Int("expected", expected),
+				)
+				c.engine.recordSnapshotFailed(c.peerID, "A synchronization snapshot arrived out of order. The server log has the cause.")
 				c.closeWithError(errCodeProtocolError, "out-of-order snapshot chunk")
 				return false
 			}
-			if len(*snapChunks) >= maxChunks || *snapBytes+frameSize > maxBytes {
+			if snap.spool.Count() >= maxChunks || snap.bytes+size64 > maxBytes {
+				chunks := snap.spool.Count() + 1
+				totalBytes := snap.bytes + size64
+				snap.close()
+				c.engine.logError("rejected snapshot stream exceeding maximum size",
+					ulog.String("peer_id", c.peerID.String()),
+					ulog.Int("chunks", chunks),
+					ulog.Int64("bytes", totalBytes),
+					ulog.Int("max_chunks", maxChunks),
+					ulog.Int64("max_bytes", maxBytes),
+				)
+				c.engine.recordSnapshotFailed(c.peerID, "A synchronization snapshot exceeded the maximum allowed size. The server log has the cause.")
 				c.closeWithError(errCodeProtocolError, "snapshot stream exceeds maximum size")
 				return false
 			}
-			*snapChunks = append(*snapChunks, chunk)
-			*snapExpected++
-			*snapBytes += frameSize
+			if err := snap.spool.WriteWire(rawBody); err != nil {
+				snap.close()
+				c.engine.logError("failed to write snapshot chunk to staging file",
+					ulog.String("peer_id", c.peerID.String()),
+					ulog.Int("seq", chunk.Seq),
+					ulog.Err(err),
+				)
+				c.engine.recordSnapshotFailed(c.peerID, "Failed to stage a synchronization snapshot on disk. The server log has the cause.")
+				c.closeWithError(errCodeProtocolError, "snapshot staging failed")
+				return false
+			}
+			snap.expected++
+			snap.bytes += size64
 		}
 		if chunk.End {
-			done := *snapChunks
-			*snapChunks = nil
-			*snapExpected = 0
-			*snapBytes = 0
+			done := snap.spool
+			rel := snap.release
+			snap.spool = nil
+			snap.release = nil
+			snap.expected = 0
+			snap.bytes = 0
 			select {
-			case c.applyCh <- applyItem{snapshot: done}:
+			case c.applyCh <- applyItem{snapshotSpool: done, releaseSnap: rel}:
 				return true
 			case <-c.ctx.Done():
-				clear(done)
+				_ = done.Close()
+				if rel != nil {
+					rel()
+				}
 				return false
 			}
 		}
@@ -442,6 +824,9 @@ func (c *peerConn) handleMessage(env *wireEnvelope, frameSize int, snapChunks *[
 		_ = json.Unmarshal(env.Body, &msg)
 		if msg.Code == errCodeServerRemoved {
 			c.peerRemovedUs.Store(true)
+		}
+		if msg.Code != errCodeDuplicateConnection {
+			c.protocolFailure.Store(true)
 		}
 		c.engine.handlePeerError(c.peerID, msg)
 		return false
@@ -534,7 +919,10 @@ func (c *peerConn) handleHave(msg msgHave) bool {
 	}
 	c.mu.Unlock()
 
-	c.engine.recordPeerHave(c.peerID, parsed, msg.State, msg.Served, measuredLag)
+	c.engine.recordPeerHave(c.peerID, parsed, msg.State, msg.Waiting, msg.Served, msg.Published, measuredLag)
+	if c.engine.store.FirstCopyDone() && !msg.Waiting {
+		c.hadProgress.Store(true)
+	}
 	c.notifySync()
 	return true
 }
@@ -614,40 +1002,126 @@ func summaryReached(have, target map[store.ServerID]uint64) bool {
 	return true
 }
 
-func (c *peerConn) applyLoop() {
+func clearSyncBatchPrivate(b *store.Batch) {
+	if b == nil {
+		return
+	}
+	for i := range b.Changes {
+		clear(b.Changes[i].Private)
+		b.Changes[i].Private = nil
+	}
+}
+
+func (c *peerConn) drainApplyQueue() {
+	for {
+		select {
+		case item := <-c.applyCh:
+			if item.snapshotSpool != nil {
+				_ = item.snapshotSpool.Close()
+			}
+			if item.releaseSnap != nil {
+				item.releaseSnap()
+			}
+			if item.batch != nil {
+				clearSyncBatchPrivate(item.batch)
+			}
+			if item.batchBytes > 0 {
+				c.releaseApplyBytes(item.batchBytes)
+			}
+		default:
+			return
+		}
+	}
+}
+
+// flushPendingSnapshots commits any complete disk-staged snapshot that was already queued
+// in applyCh before a transient TCP drop canceled c.ctx, while releasing any remaining
+// queued batches cleanly.
+func (c *peerConn) flushPendingSnapshots(ctx context.Context) {
+	for {
+		select {
+		case item := <-c.applyCh:
+			if item.snapshotSpool != nil {
+				if ctx.Err() != nil || c.protocolFailure.Load() {
+					_ = item.snapshotSpool.Close()
+					if item.releaseSnap != nil {
+						item.releaseSnap()
+					}
+					return
+				}
+				c.applySnapshot(ctx, item.snapshotSpool, item.releaseSnap)
+				continue
+			}
+			if item.batch != nil {
+				clearSyncBatchPrivate(item.batch)
+			}
+			if item.batchBytes > 0 {
+				c.releaseApplyBytes(item.batchBytes)
+			}
+		default:
+			return
+		}
+	}
+}
+
+func (c *peerConn) applyLoop(ctx context.Context) {
 	defer c.wg.Done()
+	defer c.drainApplyQueue()
 	for {
 		select {
 		case <-c.ctx.Done():
+			if ctx.Err() == nil && !c.protocolFailure.Load() {
+				c.flushPendingSnapshots(ctx)
+			}
 			return
 		case first := <-c.applyCh:
-			if first.snapshot != nil {
-				snap := first.snapshot
-				first.snapshot = nil
-				c.applySnapshot(snap)
+			if first.snapshotSpool != nil {
+				sp, rel := first.snapshotSpool, first.releaseSnap
+				first.snapshotSpool, first.releaseSnap = nil, nil
+				if ctx.Err() != nil || c.protocolFailure.Load() {
+					_ = sp.Close()
+					if rel != nil {
+						rel()
+					}
+					continue
+				}
+				c.applySnapshot(ctx, sp, rel)
 				continue
 			}
 			group := make([]store.Batch, 0, maxApplyBatchGroup)
 			group = append(group, *first.batch)
+			groupBytes := first.batchBytes
 			first.batch = nil
-			var trailingSnap []store.SnapshotChunk
+			var trailingSnap *store.SnapshotSpool
+			var trailingRel func()
 		drain:
 			for len(group) < maxApplyBatchGroup {
 				select {
 				case next := <-c.applyCh:
-					if next.snapshot != nil {
-						trailingSnap = next.snapshot
+					if next.snapshotSpool != nil {
+						trailingSnap = next.snapshotSpool
+						trailingRel = next.releaseSnap
 						break drain
 					}
 					group = append(group, *next.batch)
+					groupBytes += next.batchBytes
 				default:
 					break drain
 				}
 			}
 			c.applyBatches(group)
+			c.releaseApplyBytes(groupBytes)
 			if trailingSnap != nil {
-				c.applySnapshot(trailingSnap)
+				if ctx.Err() != nil || c.protocolFailure.Load() {
+					_ = trailingSnap.Close()
+					if trailingRel != nil {
+						trailingRel()
+					}
+				} else {
+					c.applySnapshot(ctx, trailingSnap, trailingRel)
+				}
 				trailingSnap = nil
+				trailingRel = nil
 			}
 		}
 	}
@@ -663,45 +1137,42 @@ func (c *peerConn) applyBatches(group []store.Batch) {
 	}
 	c.mu.Unlock()
 
-	// Skip already-received third-party batches in memory so full-mesh relays do not contend
-	// on SQLite write transactions (specs/008:58). Always forward batches carrying our own
-	// Origin (to catch duplicate identity) or private parts while missing_private > 0.
-	toApply := c.engine.filterUnknownBatches(group)
+	// Skip already-received third-party batches confirmed by a read-only version lookup so
+	// full-mesh relays do not contend on SQLite write transactions (specs/008:58), while still
+	// forwarding conflicting versions (ErrSequence), batches carrying our own Origin (to catch
+	// duplicate identity), or private parts while missing_private > 0.
+	toApply, skipped := c.engine.filterUnknownBatches(c.ctx, group)
+	for i := range skipped {
+		c.advancePeerHave(skipped[i])
+		clearSyncBatchPrivate(&skipped[i])
+	}
 	if len(toApply) == 0 {
-		for _, b := range group {
-			c.advancePeerHave(b)
-		}
 		c.sendHave(c.ctx)
 		return
 	}
-	for _, b := range group {
-		if b.Origin != c.engine.selfID && !slices.ContainsFunc(toApply, func(x store.Batch) bool {
-			return x.Origin == b.Origin && x.Seq == b.Seq
-		}) {
-			c.advancePeerHave(b)
-		}
-	}
 	group = toApply
 
-	results, err := c.engine.store.ApplyBatches(c.ctx, group)
+	results, err := c.engine.applyStoreBatches(c.ctx, group)
 	if err == nil {
 		var applied int
 		serverChanged := false
-		for i, b := range group {
-			if i >= len(results) {
-				break
+		for i := range group {
+			b := group[i]
+			if i < len(results) {
+				res := results[i]
+				if !res.Known || len(res.Changed) > 0 {
+					applied++
+				}
+				if !serverChanged && hasServerChange(res) {
+					serverChanged = true
+				}
+				c.advancePeerHave(b)
+				c.engine.observeApplyResult(c.peerID, b, res)
 			}
-			res := results[i]
-			if !res.Known || len(res.Changed) > 0 {
-				applied++
-			}
-			if !serverChanged && hasServerChange(res) {
-				serverChanged = true
-			}
-			c.advancePeerHave(b)
-			c.engine.observeApplyResult(c.peerID, b, res)
+			clearSyncBatchPrivate(&group[i])
 		}
 		if applied > 0 {
+			c.hadProgress.Store(true)
 			c.engine.batchesReceived.Add(uint64(applied))
 			c.engine.refreshAfterApply(c.ctx, serverChanged)
 		}
@@ -715,10 +1186,14 @@ func (c *peerConn) applyBatches(group []store.Batch) {
 	// Fallback: apply individually so one bad/ahead batch does not roll back valid ones.
 	var applied int
 	serverChanged := false
-	for _, b := range group {
+	for i := range group {
 		if c.ctx.Err() != nil {
+			for j := i; j < len(group); j++ {
+				clearSyncBatchPrivate(&group[j])
+			}
 			return
 		}
+		b := group[i]
 		res, singleErr := c.engine.store.Apply(c.ctx, b)
 		if singleErr != nil {
 			c.handleApplyError(b, singleErr)
@@ -732,6 +1207,7 @@ func (c *peerConn) applyBatches(group []store.Batch) {
 		}
 		c.advancePeerHave(b)
 		c.engine.observeApplyResult(c.peerID, b, res)
+		clearSyncBatchPrivate(&group[i])
 	}
 	if applied > 0 {
 		c.engine.batchesReceived.Add(uint64(applied))
@@ -760,10 +1236,12 @@ func (c *peerConn) advancePeerHave(b store.Batch) {
 
 func (c *peerConn) handleApplyError(b store.Batch, err error) {
 	if c.ctx.Err() != nil || errors.Is(err, store.ErrClosed) {
+		clearSyncBatchPrivate(&b)
 		return
 	}
 	switch {
 	case errors.Is(err, store.ErrDuplicateServerID) || errors.Is(err, store.ErrIdentity):
+		clearSyncBatchPrivate(&b)
 		c.engine.recordDuplicateIdentity(c.peerID,
 			fmt.Sprintf("received batch %d carrying this server's identity (%s)", b.Seq, b.Origin))
 		c.closeWithError(errCodeDuplicateIdentity, "duplicate server identity detected")
@@ -772,6 +1250,7 @@ func (c *peerConn) handleApplyError(b store.Batch, err error) {
 		c.engine.deferAheadBatch(c.peerID, b, err)
 
 	case errors.Is(err, store.ErrSequence):
+		clearSyncBatchPrivate(&b)
 		c.engine.invalidBatches.Add(1)
 		c.engine.recordDuplicateIdentity(c.peerID,
 			fmt.Sprintf("conflicting batch sequence %d for origin %s (duplicate identity or restored old copy)", b.Seq, b.Origin))
@@ -783,6 +1262,7 @@ func (c *peerConn) handleApplyError(b store.Batch, err error) {
 		)
 
 	default:
+		clearSyncBatchPrivate(&b)
 		var invalidErr *store.InvalidError
 		if errors.As(err, &invalidErr) {
 			c.engine.invalidBatches.Add(1)
@@ -795,19 +1275,34 @@ func (c *peerConn) handleApplyError(b store.Batch, err error) {
 			)
 			return
 		}
-		c.engine.logError("failed to apply batch from sync peer",
+		c.engine.logError("failed to apply batch from sync peer; closing connection for retry",
 			ulog.String("peer_id", c.peerID.String()),
 			ulog.String("origin", b.Origin.String()),
 			ulog.Uint64("seq", b.Seq),
 			ulog.Err(err),
 		)
+		// Close so reconnect exchanges have summaries and retries this batch instead of leaving
+		// origin.have stuck at a permanent gap while the sender's sentSeq already moved past it.
+		c.protocolFailure.Store(true)
+		c.close()
 	}
 }
 
-func (c *peerConn) applySnapshot(chunks []store.SnapshotChunk) {
-	numChunks := len(chunks)
-	if err := c.engine.store.ImportSnapshot(c.ctx, chunks); err != nil {
-		if c.ctx.Err() != nil || errors.Is(err, store.ErrClosed) {
+func (c *peerConn) applySnapshot(importCtx context.Context, sp *store.SnapshotSpool, releaseSnap func()) {
+	defer func() {
+		_ = sp.Close()
+		if releaseSnap != nil {
+			releaseSnap()
+		}
+	}()
+	numChunks := sp.Count()
+	wireBytes := sp.WireBytes()
+	// The full snapshot is already staged locally on disk; commit using the engine/loop
+	// context so a transient TCP drop during SQLite commit does not discard a completed download.
+	err := c.engine.store.ImportSnapshotSpool(importCtx, sp)
+	_ = sp.Close()
+	if err != nil {
+		if importCtx.Err() != nil || errors.Is(err, store.ErrClosed) {
 			return
 		}
 		if errors.Is(err, store.ErrDuplicateServerID) || errors.Is(err, store.ErrIdentity) {
@@ -817,18 +1312,25 @@ func (c *peerConn) applySnapshot(chunks []store.SnapshotChunk) {
 		}
 		c.engine.logError("failed to import snapshot from sync peer",
 			ulog.String("peer_id", c.peerID.String()),
+			ulog.Int("chunks", numChunks),
+			ulog.Int64("bytes", wireBytes),
 			ulog.Err(err),
 		)
+		c.engine.recordSnapshotFailed(c.peerID, "Failed to import synchronization snapshot. The server log has the cause.")
 		c.closeWithError(errCodeProtocolError, "snapshot import failed")
 		return
 	}
+	c.hadProgress.Store(true)
 	c.engine.snapshotsReceived.Add(1)
 	c.engine.logInfo("imported synchronization snapshot",
 		ulog.String("peer_id", c.peerID.String()),
 		ulog.Int("chunks", numChunks),
+		ulog.Int64("bytes", wireBytes),
 	)
-	c.engine.onSnapshotImported(c.ctx)
-	c.sendHave(c.ctx)
+	c.engine.onSnapshotImported(importCtx)
+	if c.ctx.Err() == nil {
+		c.sendHave(importCtx)
+	}
 }
 
 func (c *peerConn) syncLoop() {
@@ -894,67 +1396,80 @@ func (c *peerConn) pushNeeded() bool {
 			if err != nil {
 				return c.ctx.Err() == nil
 			}
-			// If required batches were purged (empty or gap at the start of the page), fall back to snapshot.
-			if len(batches) == 0 || batches[0].Seq > after+1 {
-				if !snapSent {
-					return c.sendSnapshot()
-				}
-				break
-			}
-			expected := after + 1
-			stopOrigin := false
-			for _, b := range batches {
-				if b.Seq > expected {
-					// Intra-page sequence gap: if expected is within continuous localHave, it was
-					// purged locally (e.g. heterogeneous retention) so fall back to snapshot without
-					// skipping expected or advancing sentSeq past the last contiguous batch.
-					// Otherwise expected > localSeq (e.g. an out-of-order batch stored above
-					// continuous localHave), so stop this origin without sending past localHave.
-					if expected <= localSeq && !snapSent {
-						return c.sendSnapshot()
+			connOK, sentSnap, stopOrigin := func() (bool, bool, bool) {
+				defer func() {
+					for i := range batches {
+						clearSyncBatchPrivate(&batches[i])
 					}
-					stopOrigin = true
-					break
+				}()
+				// If required batches were purged (empty or gap at the start of the page), fall back to snapshot.
+				if len(batches) == 0 || batches[0].Seq > after+1 {
+					if !snapSent {
+						return c.sendSnapshot(), true, true
+					}
+					return true, false, true
 				}
-				raw, err := c.engine.marshalWireBatch(b)
-				if err != nil {
-					c.engine.logError("failed to marshal batch for sync peer",
-						ulog.String("peer_id", c.peerID.String()),
-						ulog.String("origin", orig.String()),
-						ulog.Uint64("seq", b.Seq),
-						ulog.Err(err),
-					)
-					c.close()
-					return false
+				expected := after + 1
+				for i := range batches {
+					b := batches[i]
+					if b.Seq > expected {
+						// Intra-page sequence gap: if expected is within continuous localHave, it was
+						// purged locally (e.g. heterogeneous retention) so fall back to snapshot without
+						// skipping expected or advancing sentSeq past the last contiguous batch.
+						// Otherwise expected > localSeq (e.g. an out-of-order batch stored above
+						// continuous localHave), so stop this origin without sending past localHave.
+						if expected <= localSeq && !snapSent {
+							return c.sendSnapshot(), true, true
+						}
+						return true, false, true
+					}
+					raw, err := c.engine.marshalWireBatch(b)
+					clearSyncBatchPrivate(&batches[i])
+					if err != nil {
+						c.protocolFailure.Store(true)
+						c.engine.logError("failed to marshal batch for sync peer",
+							ulog.String("peer_id", c.peerID.String()),
+							ulog.String("origin", orig.String()),
+							ulog.Uint64("seq", b.Seq),
+							ulog.Err(err),
+						)
+						c.close()
+						return false, false, true
+					}
+					frame, err := c.engine.encodeWireFrame(msgTypeBatch, raw)
+					clear(raw)
+					if err != nil {
+						c.protocolFailure.Store(true)
+						c.engine.logError("failed to encode batch frame for sync peer",
+							ulog.String("peer_id", c.peerID.String()),
+							ulog.String("origin", orig.String()),
+							ulog.Uint64("seq", b.Seq),
+							ulog.Err(err),
+						)
+						c.close()
+						return false, false, true
+					}
+					if !c.enqueue(frame) {
+						clear(frame)
+						return false, false, true
+					}
+					nowRun := c.engine.opts.Running()
+					c.mu.Lock()
+					if c.sentSeq[orig] < b.Seq {
+						c.sentSeq[orig] = b.Seq
+					}
+					if len(c.sentAt) < 1024 {
+						c.sentAt[sentBatchKey{origin: orig, seq: b.Seq}] = nowRun
+					}
+					c.mu.Unlock()
+					c.engine.batchesSent.Add(1)
+					after = b.Seq
+					expected = b.Seq + 1
 				}
-				frame, err := c.engine.encodeWireFrame(msgTypeBatch, raw)
-				clear(raw)
-				if err != nil {
-					c.engine.logError("failed to encode batch frame for sync peer",
-						ulog.String("peer_id", c.peerID.String()),
-						ulog.String("origin", orig.String()),
-						ulog.Uint64("seq", b.Seq),
-						ulog.Err(err),
-					)
-					c.close()
-					return false
-				}
-				if !c.enqueue(frame) {
-					clear(frame)
-					return false
-				}
-				nowRun := c.engine.opts.Running()
-				c.mu.Lock()
-				if c.sentSeq[orig] < b.Seq {
-					c.sentSeq[orig] = b.Seq
-				}
-				if len(c.sentAt) < 1024 {
-					c.sentAt[sentBatchKey{origin: orig, seq: b.Seq}] = nowRun
-				}
-				c.mu.Unlock()
-				c.engine.batchesSent.Add(1)
-				after = b.Seq
-				expected = b.Seq + 1
+				return true, false, false
+			}()
+			if sentSnap || !connOK {
+				return connOK
 			}
 			if stopOrigin {
 				break
@@ -980,6 +1495,7 @@ func (c *peerConn) pushNeeded() bool {
 			continue
 		}
 		raw, err := c.engine.marshalWireBatch(b)
+		clearSyncBatchPrivate(&b)
 		if err != nil {
 			continue
 		}
@@ -999,7 +1515,58 @@ func (c *peerConn) pushNeeded() bool {
 		c.mu.Unlock()
 		c.engine.batchesSent.Add(1)
 	}
+
+	// 4. Notify peer promptly when local DNSSEC signing or apex DNSKEY publication changed.
+	served := c.engine.localServedKeys()
+	published := c.engine.localPublishedKeys()
+	c.mu.Lock()
+	dnssecChanged := !slices.Equal(c.lastServed, served) || !slices.Equal(c.lastPublished, published)
+	c.mu.Unlock()
+	if dnssecChanged {
+		return c.sendHave(c.ctx)
+	}
 	return true
+}
+
+// stageOutboundSnapshot executes Phase 1 of sendSnapshot: acquires an outbound export slot
+// (leaving >= 2 SQLite s.reader connections free for API, sync, and local edits), exports
+// the store snapshot at local SQLite->disk speed into an encrypted SnapshotSpool, and
+// releases both the SQLite WAL read transaction and the export semaphore before any network
+// I/O begins (specs/008 RF-06, D-0035, D-0064).
+func (c *peerConn) stageOutboundSnapshot() (*store.SnapshotSpool, map[store.ServerID]uint64, error) {
+	if !c.engine.acquireOutboundSnapshotExport(c.ctx) {
+		return nil, nil, c.ctx.Err()
+	}
+	defer c.engine.releaseOutboundSnapshotExport()
+
+	spool, err := c.engine.store.NewSnapshotSpool()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	maxChunks := c.engine.snapshotMaxChunks()
+	maxBytes := c.engine.snapshotMaxBytes()
+	var target map[store.ServerID]uint64
+	err = c.engine.store.ExportSnapshot(c.ctx, func(chunk store.SnapshotChunk) error {
+		defer store.ClearSnapshotChunk(&chunk)
+		if chunk.Start {
+			target = maps.Clone(chunk.Received)
+		}
+		raw, err := c.engine.marshalWireSnapshot(chunk)
+		if err != nil {
+			return err
+		}
+		defer clear(raw)
+		if spool.Count() >= maxChunks || spool.WireBytes()+int64(len(raw)) > maxBytes {
+			return fmt.Errorf("outbound snapshot exceeds safety limit (%d chunks, %d bytes)", maxChunks, maxBytes)
+		}
+		return spool.WriteWire(raw)
+	})
+	if err != nil {
+		_ = spool.Close()
+		return nil, nil, err
+	}
+	return spool, target, nil
 }
 
 func (c *peerConn) sendSnapshot() bool {
@@ -1008,23 +1575,29 @@ func (c *peerConn) sendSnapshot() bool {
 	c.snapshotTarget = nil
 	c.mu.Unlock()
 
-	encodeChunk := func(chunk store.SnapshotChunk) ([]byte, error) {
-		raw, err := c.engine.marshalWireSnapshot(chunk)
-		if err != nil {
-			return nil, err
+	// Phase 1: export locally from SQLite into an encrypted SnapshotSpool so s.reader and the
+	// SQLite WAL read-mark are released before entering network backpressure.
+	spool, target, err := c.stageOutboundSnapshot()
+	if err != nil {
+		if c.ctx.Err() == nil {
+			c.protocolFailure.Store(true)
+			c.engine.logError("failed to stage outbound snapshot for sync peer",
+				ulog.String("peer_id", c.peerID.String()),
+				ulog.Err(err),
+			)
 		}
-		defer clear(raw)
-		return c.engine.encodeWireFrame(msgTypeSnapshot, raw)
+		c.close()
+		return false
 	}
+	defer func() { _ = spool.Close() }()
 
-	var target map[store.ServerID]uint64
-	err := c.engine.store.ExportSnapshot(c.ctx, func(chunk store.SnapshotChunk) error {
-		if chunk.Start {
-			target = maps.Clone(chunk.Received)
-		}
-		frame, err := encodeChunk(chunk)
-		if err != nil {
-			return err
+	// Phase 2: stream staged wire chunks over TCP under backpressure with zero SQLite locks
+	// or s.reader connections held.
+	err = spool.EachWire(func(raw []byte) error {
+		frame, encErr := c.engine.encodeWireFrame(msgTypeSnapshot, raw)
+		if encErr != nil {
+			clear(frame)
+			return encErr
 		}
 		if !c.enqueueSnapshot(frame) {
 			clear(frame)
@@ -1032,8 +1605,10 @@ func (c *peerConn) sendSnapshot() bool {
 		}
 		return nil
 	})
+	_ = spool.Close()
 	if err != nil {
 		if c.ctx.Err() == nil {
+			c.protocolFailure.Store(true)
 			c.engine.logError("failed to stream snapshot to sync peer",
 				ulog.String("peer_id", c.peerID.String()),
 				ulog.Err(err),
@@ -1096,6 +1671,7 @@ func (e *Engine) handshake(ctx context.Context, rawConn net.Conn, outbound bool,
 		_ = tlsConn.Close()
 		return nil, nil, err
 	}
+	defer clear(ekm)
 
 	// Mutual auth MUST complete before any other message is sent or accepted (specs/008:38-39).
 	localAuth, err := e.secrets.buildAuth(ekm, localRole)

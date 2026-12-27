@@ -59,6 +59,7 @@ type denseUndoEntry struct {
 	prevOff uint16
 	id      uint32
 	prevGen uint32
+	inline  bool
 }
 
 const (
@@ -82,7 +83,7 @@ type Builder struct {
 	buf           []byte // of the caller; its length is the limit
 	pos           int    // where the next item goes
 	edns          EDNS
-	ednsInline    [192]byte
+	ednsInline    [320]byte
 	ednsInlineLen uint16
 	ednsLen       int // space kept for the OPT record; zero without EDNS
 	paddingBlock  uint16
@@ -126,7 +127,7 @@ func (b *Builder) Reset(buf []byte, h Header) {
 		for b.denseUndoLen > 0 {
 			b.denseUndoLen--
 			u := b.denseUndo[b.denseUndoLen]
-			if u.id < inlineDenseCap && b.compress == nil {
+			if u.inline && u.id < inlineDenseCap {
 				b.inlineDense[u.id] = u.prevOff
 			}
 		}
@@ -135,7 +136,8 @@ func (b *Builder) Reset(buf []byte, h Header) {
 		b.compress.Reset()
 	}
 	b.Header = h
-	b.buf = buf[:min(len(buf), MaxMessageLen)]
+	n := min(len(buf), MaxMessageLen)
+	b.buf = buf[:n:n]
 	b.pos = headerLen
 	b.edns = EDNS{}
 	b.ednsInlineLen = 0
@@ -321,8 +323,9 @@ func (b *Builder) AddSignatures(s Section, name Name, ttl uint32, position int, 
 			b.put32(validTTL(ttl))
 			b.pos += 2 // the length, below
 			// The name of the signer is never compressed (RFC 4034, section 3.1.7), so the data is
-			// written here at once. If it is longer than the buffer, it is somewhere else.
-			data := from.AppendSignature(b.buf[b.pos:b.pos], position, i)
+			// written here at once. Capping capacity at b.free() prevents writes into the reserved
+			// OPT/TSIG area or past len(b.buf) when a signature does not fit.
+			data := from.AppendSignature(b.buf[b.pos:b.pos:b.pos+b.free()], position, i)
 			if fits = len(data) <= b.free(); fits {
 				binary.BigEndian.PutUint16(b.buf[b.pos-2:], uint16(len(data)&0xffff))
 				b.pos += len(data)
@@ -550,6 +553,7 @@ func (b *Builder) recordDense(id uint32, off int) {
 				pos:     uint16(off),
 				prevOff: prevOff,
 				id:      id,
+				inline:  true,
 			}
 			b.denseUndoLen++
 		} else {
@@ -616,10 +620,16 @@ func (b *Builder) put32(v uint32) {
 func (b *Builder) cut(pos int) {
 	b.pos = pos
 	if b.hashUndoFull {
-		b.names.cut(pos)
-		b.hashUndoLen = 0
-		// Keep hashUndoFull true because entries at offsets < pos are no longer in hashUndo
-		// and must be cleared on the next Reset.
+		if pos <= headerLen {
+			clear(b.names[:])
+			b.hashUndoLen = 0
+			b.hashUndoFull = false
+		} else {
+			b.names.cut(pos)
+			b.hashUndoLen = 0
+			// Keep hashUndoFull true because entries at offsets < pos are no longer in hashUndo
+			// and must be cleared on the next Reset.
+		}
 	} else {
 		for b.hashUndoLen > 0 {
 			u := b.hashUndo[b.hashUndoLen-1]
@@ -644,11 +654,13 @@ func (b *Builder) cut(pos int) {
 			if int(u.pos) < pos {
 				break
 			}
-			if ct := b.compress; ct != nil && int(u.id) < len(ct.offs) {
+			if u.inline {
+				if u.id < inlineDenseCap {
+					b.inlineDense[u.id] = u.prevOff
+				}
+			} else if ct := b.compress; ct != nil && int(u.id) < len(ct.offs) {
 				ct.gens[u.id] = u.prevGen
 				ct.offs[u.id] = u.prevOff
-			} else if u.id < inlineDenseCap {
-				b.inlineDense[u.id] = u.prevOff
 			}
 			b.denseUndoLen--
 		}
@@ -754,9 +766,10 @@ func (t *nameTable) cut(pos int) {
 // findName returns the offset of the name in the message being written, or zero. A place
 // freed by cut does not end the search, so every place is looked at.
 func findName[T string | []byte](b *Builder, hash uint32, wire T) int {
+	written := b.buf[:min(b.pos, len(b.buf))]
 	for i := range uint32(maxProbes) {
 		e := b.names[(hash+i)%uint32(len(b.names))]
-		if e.off != 0 && e.hash == uint16(hash>>16) && sameName(b.buf, int(e.off), wire) {
+		if e.off != 0 && int(e.off) < len(written) && e.hash == uint16(hash>>16) && sameName(written, int(e.off), wire) {
 			return int(e.off)
 		}
 	}
@@ -764,19 +777,32 @@ func findName[T string | []byte](b *Builder, hash uint32, wire T) int {
 }
 
 // sameName reports whether the name that putName wrote at off is the one in wire. Its
-// pointers only lead to names written before.
+// pointers only lead strictly backwards to names written before.
 func sameName[T string | []byte](msg []byte, off int, wire T) bool {
 	for i := 0; ; {
+		if off < 0 || off >= len(msg) {
+			return false
+		}
 		c := int(msg[off])
 		switch {
 		case c > MaxLabelLen:
-			off = int(binary.BigEndian.Uint16(msg[off:]) & maxPointer)
+			if c&0xc0 != 0xc0 || off+1 >= len(msg) {
+				return false
+			}
+			next := int(binary.BigEndian.Uint16(msg[off:]) & maxPointer)
+			if next >= off {
+				return false
+			}
+			off = next
 			continue
 		case c == 0 || i == len(wire):
 			return c == 0 && i == len(wire)
 		}
-		// Equal length bytes mean labels of the same length, so i stays within wire.
-		for end := i + 1 + c; i < end; i++ {
+		end := i + 1 + c
+		if end > len(wire) || off+1+c > len(msg) {
+			return false
+		}
+		for ; i < end; i++ {
 			if msg[off] != wire[i] {
 				return false
 			}

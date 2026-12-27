@@ -245,5 +245,26 @@ describe("what was typed and not saved", () => {
     await user.keyboard("{Enter}");
     await screen.findByRole("heading", { level: 1, name: "Accounts" });
     expect(screen.queryByRole("dialog")).toBeNull();
+    const leaving = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(leaving);
+    expect(leaving.defaultPrevented).toBe(false);
+  });
+
+  it("keeps beforeunload active when a nested dialog closes while zone drafts remain", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net?name=www");
+    await user.click(await button("Delete www AAAA"));
+    await screen.findByText("1 pending change");
+
+    await user.click(await button("Edit www A"));
+    const form = await dialog("Edit www A");
+    await paste(user, form.getByLabelText("TTL"), "0");
+    await user.click(form.getByRole("button", { name: "Cancel" }));
+    await user.click((await question()).getByRole("button", { name: "Discard" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // Pending zone draft is still present, so beforeunload must still protect the tab.
+    const leaving = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(leaving);
+    expect(leaving.defaultPrevented).toBe(true);
   });
 });

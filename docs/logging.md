@@ -1,8 +1,8 @@
 # Logging
 
 The server writes its logs as JSON, one record per line, and sends them to one or more destinations: files, the
-local syslog, a remote syslog server and the standard output. Logging never slows down DNS answers: when a
-destination is slow or unreachable, records are dropped and counted instead.
+local syslog, a remote syslog server and the standard output (plus binary DNSTAP for DNS query logs). Logging never
+slows down DNS answers: when a destination is slow or unreachable, records are dropped and counted instead.
 
 ## Record format
 
@@ -17,7 +17,7 @@ Every record has these fields, followed by fields of its own:
 | `server` | name of the server (`server.name`) |
 
 ```json
-{"time":"2026-12-11T12:00:00.123456Z","level":"info","type":"service","msg":"started","server":"ns1","version":"0.3.12"}
+{"time":"2026-12-11T12:00:00.123456Z","level":"info","type":"service","msg":"started","server":"ns1","version":"0.14.0"}
 ```
 
 Service and API request durations are numbers of milliseconds, in fields ending in `_ms`; DNS query and debug request
@@ -126,11 +126,20 @@ Logins, changes of passwords, accounts, permissions and tokens have a security r
 account. A refused login has the name that was typed only when that account exists: a password typed in the place of the
 name does not get into the log.
 
+When debug mode is enabled, API request and response records include sanitized headers and bodies (up to 16 KiB after
+redaction, cut on a UTF-8 boundary with `...[truncated]`). Sensitive routes (`/session`, `/me`, `/me/password`,
+`/users`, `/users/{user}`, `/tokens`, `/tokens/{token}`, `/tools/tlsa-from-pem`, `/zones/{zone}/tsig-keys`,
+`/zones/{zone}/tsig-keys/{key}`, `/zones/{zone}/dnssec`, `/zones/{zone}/dnssec/{action}`, and unmatched routes) always
+log `[redacted]` as their body so secrets, PEM payloads, and account email addresses never appear in `debug.log`.
+For other routes, JSON bodies are recursively redacted by key name before truncation, and malformed or plain-text bodies
+also redact JSON-style secret key-value pairs, `Bearer`/`Basic` credentials, `udns_` tokens, and complete or truncated
+PEM private keys.
+
 ## Destinations
 
 Each of `log.service`, `log.query` and `log.debug` takes a list of destinations: `file`, `syslog`,
-`syslog-remote` and `stdout`. An empty list turns that type off, except that `log.service: []` still writes
-`security` events to `stdout`.
+`syslog-remote` and `stdout`; `log.query` additionally accepts `dnstap` (binary Frame Streams / Protobuf). An empty
+list turns that type off, except that `log.service: []` still writes `security` events to `stdout`.
 
 ### Files
 
@@ -143,7 +152,10 @@ The server rotates and deletes the files by itself, within two limits that apply
 - `log.file.max_size` (`1GB`): the files never use more than this. When a new record would pass the limit, rotated
   files are deleted: first the oldest query and debug files, then, for a service or security record only, the
   oldest service files. Query and debug records never cause a service file to be deleted: when they do not fit,
-  they are dropped and counted as failed, so that a flood of queries never deletes the security records.
+  they are dropped and counted as failed, so that a flood of queries never deletes the security records. Packet-triggered
+  `service` events — including DNS RRL `block`/`unblock` state-transition logs (capped globally at a burst of 16 and
+  2/s per limiter, reporting suppressed transitions in `not_logged`) — are rate-limited for the same reason, so spoofed
+  UDP floods cannot fill `service.log` or standard output and rotate away `security` records.
 - `log.file.max_age` (`7d`): a rotated file is deleted when its oldest record reaches this age.
 
 A rotated file that cannot be deleted, such as a folder with content put in its place, does not keep the others
@@ -236,6 +248,31 @@ or a local syslog that is down, never stops the server from starting.
 One JSON line per record. Under systemd or Docker, the journal or the Docker log driver keeps them. When a write
 fails in the middle of a line, the cut line is ended before the next record, or at shutdown.
 
+### DNSTAP
+
+`dnstap` is a query-log-only destination (`log.query`) that exports binary DNSTAP `AUTH_QUERY` and `AUTH_RESPONSE`
+frames using a pure-Go Frame Streams (`fstrm`, content type `protobuf:dnstap.Dnstap`) and Protobuf wire encoder with
+zero external dependencies.
+
+`log.dnstap.address` sets the collector endpoint, with one of three transports:
+
+| Address | Transport | Options |
+|---|---|---|
+| `unix:///path/to/dnstap.sock` | local Unix stream socket | absolute path |
+| `tcp://host:port` | TCP Frame Streams | explicit host and port |
+| `tls://host:port` | TLS 1.2+ Frame Streams | optional `log.dnstap.tls_ca_file` (custom CA) and `log.dnstap.tls_cert_file` / `log.dnstap.tls_key_file` (mTLS) |
+
+Each event encodes both `AUTH_QUERY` (when a wire query is present) and `AUTH_RESPONSE`, including `identity`
+(`log.dnstap.identity`, defaulting to `server.name`), `version`, socket family (`INET`/`INET6`), socket protocol
+(`UDP`, `TCP`, `DoT`, `DoH`, `DoQ`), client IP/port, nanosecond timestamps and raw DNS wire payloads. DNSTAP obeys the
+same on-demand query-log switches as `query.log` (off by default, capped at 72 hours globally, or opt-in per zone).
+
+The server performs the bidirectional Frame Streams handshake (`CONTROL_READY`, `CONTROL_ACCEPT`, `CONTROL_START`) on
+first send and reconnects with exponential backoff from 1 to 30 seconds on disconnect. Events flow through a dedicated
+non-blocking output queue (`8,192` events / `8 MiB`); drops and collector errors are counted in
+`udns_log_destination_dropped_total{destination="dnstap"}` and `udns_log_destination_failed_total{destination="dnstap"}`
+without delaying DNS answers. On shutdown, `CONTROL_STOP` is sent within the 5-second flush window.
+
 ## Queues and dropped records
 
 Records wait in memory before they are written:
@@ -286,7 +323,8 @@ Queries go through the general queue and the general part of each destination; l
 and the security part. With these fields, the general queue takes its whole capacity of queries with names of up to
 201 characters.
 
-Whatever the records, with the four destinations stuck the queues hold at most 116 MiB: 64 + 4 + 4 × (8 + 4). A
+Whatever the records, with the four JSON destinations stuck the queues hold at most 116 MiB: 64 + 4 + 4 × (8 + 4)
+(adding the optional `dnstap` query destination adds one 8 MiB query output queue, for at most 124 MiB). A
 record counts as written only once it reaches its destination; records lost because a destination failed, was
 unreachable or reached its limits count as failed. A growing count means that a destination is too slow or
 unreachable.

@@ -3,9 +3,13 @@ package store
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -1189,5 +1193,1031 @@ func TestSnapshotConcurrentExportImportAndWrites(t *testing.T) {
 	verifyDst := openReal()
 	if err := verifyDst.ImportSnapshot(ctx, lastSnaps[len(lastSnaps)-1]); err != nil {
 		t.Fatalf("importing concurrently exported snapshot failed: %v", err)
+	}
+}
+
+// Regression for task 038: encrypted disk-staged streaming snapshot round-trip exceeding
+// 1,024 chunks and 512 paginated history batches, verifying:
+//   - zero plaintext secrets on disk (D-0035/D-0064) and 0600 file permissions,
+//   - 100% preservation of active state, RRsetMeta (task 035), Private keys, history batches,
+//     and local F15 SOA serial monotonicity (task 014),
+//   - tamper rejection via AES-256-GCM authentication,
+//   - immediate cleanup of data_dir/tmp staging files on success, error, and cancellation.
+func TestSnapshotSpoolEncryptedOver1024ChunksAndCleanup(t *testing.T) {
+	ctx := t.Context()
+	src := newServer(t)
+
+	// Distinct secret markers to prove zero plaintext leaks on disk (both raw and base64).
+	accSecret := "super-secret-account-hash-marker-038"
+	tsigSecret := "super-secret-tsig-hmac-key-marker-038"
+	dnssecSecret := "super-secret-dnssec-private-marker-038"
+
+	accKey := Key{Kind: KindAccount, Account: "alice-038"}
+	tsigKey := Key{Kind: KindTSIGKey, Zone: name(testZone), Account: "alice-038", ID: "tsig-038"}
+	dnssecKey := Key{Kind: KindDNSSECKey, Zone: name(testZone), ID: "ksk-038"}
+
+	// Seed zone, accounts/secrets, and 250 RRsets with per-RRset metadata in a single commit.
+	seedItems := newZone(testZone, rr(testZone, "www", dns.TypeA, "192.0.2.1"))
+	seedItems = append(seedItems,
+		data(accKey, `{"role":"administrator"}`, accSecret),
+		data(tsigKey, `{"alg":"hmac-sha256"}`, tsigSecret),
+		data(dnssecKey, `{"alg":13}`, dnssecSecret),
+	)
+	for i := range 250 {
+		seedItems = append(seedItems, rr(testZone, fmt.Sprintf("h%03d", i), dns.TypeA, fmt.Sprintf("192.0.2.%d", (i%250)+1)))
+	}
+	seedBatch := src.commit(t, seedItems...)
+
+	// Attach RRsetMeta (disabled, comment, weights) to verify task 035 metadata preservation.
+	metaKey := RRsetKey(name(testZone), name("meta."+testZone), dns.TypeA)
+	metaRR, err := dns.ParseRRset(metaKey.Name, dns.TypeA, 300, []string{"192.0.2.10", "192.0.2.11"}, name(testZone))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.CommitRRsets(ctx, "alice-038", SourceAPI, false, []RRsetEdit{{
+		EditItem: EditItem{Key: metaKey, Value: Value{RRset: &metaRR}},
+		Meta:     &RRsetMetaPatch{SetDisabled: true, Disabled: true, SetComment: true, Comment: "spool-meta-038", SetWeights: true, Weights: []uint32{2, 8}},
+	}}, nil, nil); err != nil {
+		t.Fatalf("CommitRRsets meta: %v", err)
+	}
+
+	// Apply 560 historical batches in one atomic ApplyBatches call (> 512 exportBatchPageSize)
+	// to exercise ExportSnapshot batch pagination and generate > 1,200 real chunks.
+	const extraBatches = 560
+	histOrigin := ServerID(0x3838383838383838)
+	histBaseMS := src.now().UnixMilli()
+	histBatches := make([]Batch, 0, extraBatches)
+	for i := range extraBatches {
+		seq := uint64(i + 1)
+		tsMS := histBaseMS + int64(i+1)
+		ver := Version{Time: uint64(tsMS), Server: histOrigin}
+		label := fmt.Sprintf("b%04d", i)
+		rec := rr(testZone, label, dns.TypeTXT, fmt.Sprintf("batch-%04d-payload-%s", i, strings.Repeat("x", 64)))
+		histBatches = append(histBatches, Batch{
+			BatchInfo: BatchInfo{
+				Version: ver,
+				Origin:  histOrigin,
+				Seq:     seq,
+				Author:  "hist-bot",
+				Source:  SourceAPI,
+				Time:    time.UnixMilli(tsMS).UTC(),
+			},
+			Changes: []Change{{
+				Key:     rec.Key,
+				Op:      OpPut,
+				Value:   rec.Value,
+				Created: Creations{Zone: seedBatch.Version},
+			}},
+		})
+	}
+	if _, err := src.ApplyBatches(ctx, histBatches); err != nil {
+		t.Fatalf("ApplyBatches(%d): %v", extraBatches, err)
+	}
+
+	// Use a small chunk budget so ExportSnapshot produces > 1,200 real chunks.
+	src.snapshotBudget = 512
+
+	// Prepare destination store with a pre-existing unrelated primary zone that already has a
+	// higher local_zone_serial (task 014 F15 invariant).
+	dstDir := t.TempDir()
+	dst, err := Open(ctx, dstDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dst.Close() }()
+	dst.SetClocks(src.now, src.running)
+
+	localZone := name("local-f15.example.")
+	if _, err := dst.Commit(ctx, Edit{
+		Author: "local",
+		Source: SourceAPI,
+		Items:  newZone("local-f15.example.", rr("local-f15.example.", "a", dns.TypeA, "198.51.100.1")),
+	}); err != nil {
+		t.Fatalf("seed local zone: %v", err)
+	}
+	const highLocalSerial uint32 = 2030010199
+	if err := dst.update(ctx, func(t *txn) error {
+		return saveLocalSerial(t, localZone, highLocalSerial)
+	}); err != nil {
+		t.Fatalf("saveLocalSerial: %v", err)
+	}
+
+	// Stream ExportSnapshot directly into dst's encrypted SnapshotSpool.
+	sp, err := dst.NewSnapshotSpool()
+	if err != nil {
+		t.Fatalf("NewSnapshotSpool: %v", err)
+	}
+	defer func() { _ = sp.Close() }()
+
+	if err := src.ExportSnapshot(ctx, func(c SnapshotChunk) error {
+		defer ClearSnapshotChunk(&c)
+		return sp.Append(c)
+	}); err != nil {
+		t.Fatalf("ExportSnapshot -> spool: %v", err)
+	}
+	if sp.Count() <= 1024 {
+		t.Fatalf("staged chunks = %d, want > 1024", sp.Count())
+	}
+	if sp.WireBytes() <= 0 {
+		t.Fatalf("sp.WireBytes() = %d, want > 0", sp.WireBytes())
+	}
+
+	// Inspect the staged file on disk: must be 0600 and contain ZERO plaintext secrets.
+	spoolPath := filepath.Join(dstDir, snapshotTmpDir, sp.FileName())
+	info, err := os.Stat(spoolPath)
+	if err != nil {
+		t.Fatalf("stat spool file: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("spool file mode = %o, want 0600", perm)
+	}
+	diskBytes, err := os.ReadFile(spoolPath)
+	if err != nil {
+		t.Fatalf("read spool file: %v", err)
+	}
+	for _, secret := range []string{
+		accSecret, base64.StdEncoding.EncodeToString([]byte(accSecret)),
+		tsigSecret, base64.StdEncoding.EncodeToString([]byte(tsigSecret)),
+		dnssecSecret, base64.StdEncoding.EncodeToString([]byte(dnssecSecret)),
+	} {
+		if bytes.Contains(diskBytes, []byte(secret)) {
+			t.Fatalf("plaintext secret %q leaked into disk staging file %s", secret, spoolPath)
+		}
+	}
+
+	// Import from encrypted spool and verify complete state preservation.
+	if err := dst.ImportSnapshotSpool(ctx, sp); err != nil {
+		t.Fatalf("ImportSnapshotSpool(%d chunks): %v", sp.Count(), err)
+	}
+	if err := sp.Close(); err != nil {
+		t.Fatalf("sp.Close: %v", err)
+	}
+	if err := sp.Close(); err != nil {
+		t.Fatalf("second sp.Close: %v", err)
+	}
+	if _, err := os.Stat(spoolPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("spool file still present after Close: %v", err)
+	}
+
+	// Verify active state, RRsetMeta (035), Private secrets, history batches, and F15 SOA serial (014).
+	gotMeta, err := dst.Item(ctx, metaKey)
+	if err != nil {
+		t.Fatalf("dst missing meta RRset: %v", err)
+	}
+	if gotMeta.Value.Meta == nil || !gotMeta.Value.Meta.Disabled || gotMeta.Value.Meta.Comment != "spool-meta-038" ||
+		!slices.Equal(gotMeta.Value.Meta.Weights, []uint32{2, 8}) {
+		t.Fatalf("dst RRsetMeta mismatch: %+v", gotMeta.Value.Meta)
+	}
+	for _, tc := range []struct {
+		key  Key
+		want string
+	}{
+		{accKey, accSecret},
+		{tsigKey, tsigSecret},
+		{dnssecKey, dnssecSecret},
+	} {
+		priv, err := dst.Private(ctx, tc.key)
+		if err != nil || string(priv.Reveal()) != tc.want {
+			t.Fatalf("dst Private(%s) = (%q, %v), want %q", tc.key, priv.Reveal(), err, tc.want)
+		}
+	}
+	dstRec, err := dst.Received(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dstRec[histOrigin] != extraBatches {
+		t.Fatalf("dst Received[histOrigin] = %d, want %d", dstRec[histOrigin], extraBatches)
+	}
+	lastBatch, err := dst.Batches(ctx, histOrigin, extraBatches-1, 10)
+	if err != nil || len(lastBatch) != 1 || lastBatch[0].Seq != extraBatches {
+		t.Fatalf("dst final paginated batch = (%v, %v), want seq %d", lastBatch, err, extraBatches)
+	}
+	var gotLocalSerial uint32
+	if err := dst.view(ctx, func(t *txn) error {
+		ls, ok, err := loadLocalSerial(t, localZone)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errors.New("missing local_zone_serial")
+		}
+		gotLocalSerial = ls
+		return nil
+	}); err != nil {
+		t.Fatalf("check local_zone_serial: %v", err)
+	}
+	if gotLocalSerial != highLocalSerial {
+		t.Fatalf("local_zone_serial = %d, want %d (task 014 preserved)", gotLocalSerial, highLocalSerial)
+	}
+
+	// Tampered staging file on disk must fail AEAD verification and leave dst untouched.
+	tamperSpool, err := dst.NewSnapshotSpool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tamperSpool.Append(SnapshotChunk{Seq: 0, Start: true, End: true}); err != nil {
+		t.Fatal(err)
+	}
+	// Flush by reading once, then flip a ciphertext byte on disk.
+	if err := tamperSpool.Each(func(SnapshotChunk) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	tamperPath := filepath.Join(dstDir, snapshotTmpDir, tamperSpool.FileName())
+	rawDisk, err := os.ReadFile(tamperPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tamperSpool.file.WriteAt([]byte{rawDisk[len(rawDisk)-1] ^ 0xff}, int64(len(rawDisk)-1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.ImportSnapshotSpool(ctx, tamperSpool); !errors.Is(err, ErrSnapshot) {
+		t.Fatalf("tampered spool ImportSnapshotSpool = %v, want ErrSnapshot", err)
+	}
+	_ = tamperSpool.Close()
+	if _, err := os.Stat(tamperPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("tampered spool file not cleaned up: %v", err)
+	}
+
+	// Error & API edge cases for SnapshotSpool and cleanup on canceled context.
+	ClearSnapshotChunk(nil)
+	if err := (*SnapshotSpool)(nil).Close(); err != nil {
+		t.Fatalf("nil SnapshotSpool.Close = %v, want nil", err)
+	}
+	if err := dst.ImportSnapshotSpool(ctx, nil); !errors.Is(err, ErrSnapshot) {
+		t.Fatalf("ImportSnapshotSpool(nil) = %v, want ErrSnapshot", err)
+	}
+	cancelSpool, err := dst.NewSnapshotSpool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelPath := filepath.Join(dstDir, snapshotTmpDir, cancelSpool.FileName())
+	if err := cancelSpool.WriteWire(nil); !errors.Is(err, ErrSnapshot) {
+		t.Fatalf("WriteWire(nil) = %v, want ErrSnapshot", err)
+	}
+	if err := cancelSpool.Each(nil); !errors.Is(err, ErrSnapshot) {
+		t.Fatalf("Each(nil) = %v, want ErrSnapshot", err)
+	}
+	if err := cancelSpool.Append(SnapshotChunk{Seq: 0, Start: true, End: true}); err != nil {
+		t.Fatal(err)
+	}
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := dst.ImportSnapshotSpool(canceledCtx, cancelSpool); err == nil {
+		t.Fatal("ImportSnapshotSpool with canceled context succeeded, want error")
+	}
+	_ = cancelSpool.Close()
+	if err := cancelSpool.WriteWire([]byte(`{"seq":0}`)); !errors.Is(err, ErrSnapshot) {
+		t.Fatalf("WriteWire after Close = %v, want ErrSnapshot", err)
+	}
+	if err := cancelSpool.Each(func(SnapshotChunk) error { return nil }); !errors.Is(err, ErrSnapshot) {
+		t.Fatalf("Each after Close = %v, want ErrSnapshot", err)
+	}
+	if _, err := os.Stat(cancelPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("canceled spool file not cleaned up: %v", err)
+	}
+	entries, err := os.ReadDir(filepath.Join(dstDir, snapshotTmpDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("leftover files in data_dir/tmp: %v", entries)
+	}
+
+	// Non-directory tmp path and closed store must be refused cleanly.
+	badDir := t.TempDir()
+	badStore, err := Open(ctx, badDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badDir, snapshotTmpDir), []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := badStore.NewSnapshotSpool(); !errors.Is(err, ErrIO) {
+		t.Fatalf("NewSnapshotSpool with file at tmp = %v, want ErrIO", err)
+	}
+	if err := badStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := badStore.NewSnapshotSpool(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("NewSnapshotSpool on closed store = %v, want ErrClosed", err)
+	}
+	if _, err := (*Store)(nil).NewSnapshotSpool(); !errors.Is(err, ErrSnapshot) {
+		t.Fatalf("NewSnapshotSpool on nil store = %v, want ErrSnapshot", err)
+	}
+}
+
+// Regression for task 038 review findings 2 & 5: verifies SnapshotSpool sealed-after-Each
+// guard, failed-write nonce-reuse prevention, symlink refusal, and truncated/corrupted
+// staging file handling.
+func TestSnapshotSpoolSealedFailedAndCorruption(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	st, err := Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// 1. Calling Each seals the spool against subsequent WriteWire/Append, while allowing
+	//    multiple read passes (Pass 1 + Pass 2 in ImportSnapshotSpool).
+	sp, err := st.NewSnapshotSpool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sp.Close() }()
+	if err := sp.Append(SnapshotChunk{Seq: 0, Start: true, End: true}); err != nil {
+		t.Fatal(err)
+	}
+	for pass := range 2 {
+		count := 0
+		if err := sp.Each(func(c SnapshotChunk) error {
+			count++
+			if !c.Start || !c.End {
+				t.Fatalf("pass %d: unexpected chunk %+v", pass, c)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("pass %d Each: %v", pass, err)
+		}
+		if count != 1 {
+			t.Fatalf("pass %d count = %d, want 1", pass, count)
+		}
+	}
+	if err := sp.WriteWire([]byte(`{"seq":1}`)); !errors.Is(err, ErrSnapshot) {
+		t.Fatalf("WriteWire after Each = %v, want ErrSnapshot", err)
+	}
+	if err := sp.Append(SnapshotChunk{Seq: 1}); !errors.Is(err, ErrSnapshot) {
+		t.Fatalf("Append after Each = %v, want ErrSnapshot", err)
+	}
+	// Callback error propagates cleanly.
+	sentinel := errors.New("stop-each")
+	if err := sp.Each(func(SnapshotChunk) error { return sentinel }); !errors.Is(err, sentinel) {
+		t.Fatalf("Each callback err = %v, want sentinel", err)
+	}
+	// Oversized WriteWire and invalid Append fail without corrupting state.
+	sp2, err := st.NewSnapshotSpool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sp2.Close() }()
+	if err := sp2.WriteWire(bytes.Repeat([]byte("a"), MaxWireMessageSize+1)); !errors.Is(err, ErrSnapshot) {
+		t.Fatalf("oversized WriteWire = %v, want ErrSnapshot", err)
+	}
+	badValChunk := SnapshotChunk{
+		Seq:   0,
+		Start: true,
+		End:   true,
+		Items: []SnapshotItem{{Key: ZoneKey(name("bad.example.")), Value: Value{Data: []byte("{invalid")}}},
+	}
+	if err := sp2.Append(badValChunk); err == nil {
+		t.Fatal("Append with invalid JSON value succeeded, want error")
+	}
+	if sp2.Count() != 0 {
+		t.Fatalf("sp2.Count() = %d after rejected writes, want 0", sp2.Count())
+	}
+
+	// 2. WriteWire I/O failure marks sp.failed = true and blocks all subsequent writes/reads
+	//    so sp.count is never reused as an AES-GCM nonce.
+	failWriteSpool, err := st.NewSnapshotSpool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = failWriteSpool.Close() }()
+	// Close underlying fd so flushing the 64 KiB bufio buffer fails during WriteWire.
+	_ = failWriteSpool.file.Close()
+	bigChunk := bytes.Repeat([]byte(" "), snapshotSpoolBufSize+1024)
+	if err := failWriteSpool.WriteWire(bigChunk); err == nil {
+		t.Fatal("WriteWire onto closed file succeeded, want error")
+	}
+	if err := failWriteSpool.WriteWire([]byte(`{"seq":0}`)); !errors.Is(err, ErrSnapshot) {
+		t.Fatalf("WriteWire after failed write = %v, want ErrSnapshot", err)
+	}
+	if err := failWriteSpool.Each(func(SnapshotChunk) error { return nil }); !errors.Is(err, ErrSnapshot) {
+		t.Fatalf("Each after failed write = %v, want ErrSnapshot", err)
+	}
+
+	// 2b. WriteWire I/O failure specifically in the ciphertext write (header fits in bufio, body flushes and fails).
+	failBodySpool, err := st.NewSnapshotSpool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = failBodySpool.Close() }()
+	// Fill bufio so exactly 4 bytes remain available: lenBuf (4B) fits in buffer, then ct write flushes to closed fd.
+	padLen := failBodySpool.bw.Available() - 4
+	if _, err := failBodySpool.bw.Write(make([]byte, padLen)); err != nil {
+		t.Fatal(err)
+	}
+	_ = failBodySpool.file.Close()
+	if err := failBodySpool.WriteWire([]byte(`{"seq":0,"start":true,"end":true}`)); err == nil {
+		t.Fatal("WriteWire body flush onto closed file succeeded, want error")
+	}
+	if err := failBodySpool.WriteWire([]byte(`{"seq":0}`)); !errors.Is(err, ErrSnapshot) {
+		t.Fatalf("WriteWire after failed body write = %v, want ErrSnapshot", err)
+	}
+
+	// 3. Flush failure during Each marks sp.failed = true as well.
+	failFlushSpool, err := st.NewSnapshotSpool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = failFlushSpool.Close() }()
+	if err := failFlushSpool.WriteWire([]byte(`{"seq":0,"start":true,"end":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	_ = failFlushSpool.file.Close()
+	if err := failFlushSpool.Each(func(SnapshotChunk) error { return nil }); err == nil {
+		t.Fatal("Each flush onto closed file succeeded, want error")
+	}
+	if err := failFlushSpool.WriteWire([]byte(`{"seq":1}`)); !errors.Is(err, ErrSnapshot) {
+		t.Fatalf("WriteWire after failed flush = %v, want ErrSnapshot", err)
+	}
+
+	// 4. Truncated header, invalid ctLen, truncated body, and invalid JSON inside valid AEAD.
+	corruptCases := []struct {
+		name   string
+		mutate func(t *testing.T, sp *SnapshotSpool)
+	}{
+		{
+			name: "truncated_header",
+			mutate: func(t *testing.T, sp *SnapshotSpool) {
+				if err := sp.file.Truncate(2); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "invalid_ct_len_too_small",
+			mutate: func(t *testing.T, sp *SnapshotSpool) {
+				var hdr [4]byte
+				binary.BigEndian.PutUint32(hdr[:], 4)
+				if _, err := sp.file.WriteAt(hdr[:], 0); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "truncated_body",
+			mutate: func(t *testing.T, sp *SnapshotSpool) {
+				info, err := sp.file.Stat()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := sp.file.Truncate(info.Size() - 4); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+	for _, tc := range corruptCases {
+		t.Run(tc.name, func(t *testing.T) {
+			csp, err := st.NewSnapshotSpool()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = csp.Close() }()
+			if err := csp.Append(SnapshotChunk{Seq: 0, Start: true, End: true}); err != nil {
+				t.Fatal(err)
+			}
+			if err := csp.Each(func(SnapshotChunk) error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(t, csp)
+			if err := csp.Each(func(SnapshotChunk) error { return nil }); !errors.Is(err, ErrSnapshot) {
+				t.Fatalf("%s: Each = %v, want ErrSnapshot", tc.name, err)
+			}
+		})
+	}
+	// Valid encrypted frame carrying malformed snapshot JSON fails UnmarshalWireSnapshot in Each.
+	badJSONSpool, err := st.NewSnapshotSpool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = badJSONSpool.Close() }()
+	if err := badJSONSpool.WriteWire([]byte(`{"clock":"invalid"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := badJSONSpool.Each(func(SnapshotChunk) error { return nil }); !errors.Is(err, ErrSnapshot) {
+		t.Fatalf("Each on malformed JSON frame = %v, want ErrSnapshot", err)
+	}
+
+	// 5. Symlink at data_dir/tmp is refused cleanly.
+	symDir := t.TempDir()
+	symStore, err := Open(ctx, symDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = symStore.Close() }()
+	if err := os.Symlink(t.TempDir(), filepath.Join(symDir, snapshotTmpDir)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := symStore.NewSnapshotSpool(); !errors.Is(err, ErrIO) {
+		t.Fatalf("NewSnapshotSpool with symlink tmp = %v, want ErrIO", err)
+	}
+	// 6. Non-writable data_dir/tmp fails OpenFile cleanly (skip when running as root).
+	if os.Geteuid() != 0 {
+		roDir := t.TempDir()
+		roStore, err := Open(ctx, roDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = os.Chmod(filepath.Join(roDir, snapshotTmpDir), 0o700)
+			_ = roStore.Close()
+		}()
+		if err := os.Mkdir(filepath.Join(roDir, snapshotTmpDir), 0o500); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := roStore.NewSnapshotSpool(); !errors.Is(err, ErrIO) {
+			t.Fatalf("NewSnapshotSpool in read-only tmp = %v, want ErrIO", err)
+		}
+	}
+}
+
+// Comprehensive coverage of snapshot wire errors, value size estimators, owner/non-owner
+// reserves, voidLocalUnderFloor with inactive CNAMEs (default + named view), dropped_rrset
+// from reserves, backup newGroup KindServer reserves, third-party ErrSequence, and contiguous
+// batch advancement in Phase 7.
+func TestSnapshotWireAndStreamingEdgeCases(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. MarshalWireSnapshot error paths (items, rrsets, reserve, dropped, batches, oversized).
+	badJSONVal := Value{Data: []byte("{bad")}
+	validKey := ZoneKey(name(testZone))
+	rrK := RRsetKey(name(testZone), name("a."+testZone), dns.TypeA)
+	v1 := Version{Time: 1000, Server: 1}
+	v2 := Version{Time: 2000, Server: 1}
+	for label, ch := range map[string]SnapshotChunk{
+		"item_value":    {Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: validKey, Version: v1, Value: badJSONVal}}},
+		"rrset_value":   {Seq: 0, Start: true, End: true, RRsets: []SnapshotRRset{{Key: rrK, Version: v1, Value: badJSONVal}}},
+		"reserve_value": {Seq: 0, Start: true, End: true, Reserve: []SnapshotReserve{{Key: validKey, Version: v1, Value: badJSONVal}}},
+		"dropped_value": {Seq: 0, Start: true, End: true, Dropped: []SnapshotDroppedRRset{{Key: rrK, Version: v1, Value: badJSONVal, Dropped: v2}}},
+		"batch_value": {Seq: 0, Start: true, End: true, Batches: []Batch{{
+			BatchInfo: BatchInfo{Version: v1, Origin: 1, Seq: 1, Source: SourceAPI, Time: time.UnixMilli(1000).UTC()},
+			Changes:   []Change{{Key: validKey, Op: OpPut, Value: badJSONVal}},
+		}}},
+		"oversized": {Seq: 0, Start: true, End: true, Items: []SnapshotItem{{
+			Key:     validKey,
+			Version: v1,
+			Value:   Value{Data: []byte(`{"pad":"` + strings.Repeat("a", MaxWireMessageSize) + `"}`)},
+		}}},
+	} {
+		if _, err := MarshalWireSnapshot(ch); err == nil {
+			t.Errorf("MarshalWireSnapshot(%s) succeeded, want error", label)
+		}
+	}
+
+	// 2. UnmarshalWireSnapshot error paths across items, rrsets, reserve, dropped, and batches.
+	badWirePayloads := map[string]string{
+		"item_key":          `{"seq":0,"items":[{"key":{"kind":"zone","zone":"a..b"}}]}`,
+		"item_version":      `{"seq":0,"items":[{"key":{"kind":"zone","zone":"example.com."},"version":"bad"}]}`,
+		"item_value":        `{"seq":0,"items":[{"key":{"kind":"zone","zone":"example.com."},"value":{}}]}`,
+		"item_created":      `{"seq":0,"items":[{"key":{"kind":"zone","zone":"example.com."},"created":{"zone":"bad"}}]}`,
+		"item_floor":        `{"seq":0,"items":[{"key":{"kind":"zone","zone":"example.com."},"floor":"bad"}]}`,
+		"item_ownercreated": `{"seq":0,"items":[{"key":{"kind":"zone","zone":"example.com."},"owner_created":"bad"}]}`,
+		"item_newest":       `{"seq":0,"items":[{"key":{"kind":"zone","zone":"example.com."},"newest":"bad"}]}`,
+		"rrset_key":         `{"seq":0,"rrsets":[{"key":{"kind":"rrset","zone":"a..b","name":"a.example.com."}}]}`,
+		"rrset_version":     `{"seq":0,"rrsets":[{"key":{"kind":"rrset","zone":"example.com.","name":"a.example.com.","type":1},"version":"bad"}]}`,
+		"rrset_value":       `{"seq":0,"rrsets":[{"key":{"kind":"rrset","zone":"example.com.","name":"a.example.com.","type":1},"version":"00000000000100000000000000000001","value":{}}]}`,
+		"rrset_created":     `{"seq":0,"rrsets":[{"key":{"kind":"rrset","zone":"example.com.","name":"a.example.com.","type":1},"version":"00000000000100000000000000000001","created":"bad"}]}`,
+		"reserve_key":       `{"seq":0,"reserve":[{"key":{"kind":"zone","zone":"a..b"}}]}`,
+		"reserve_version":   `{"seq":0,"reserve":[{"key":{"kind":"zone","zone":"example.com."},"version":"bad"}]}`,
+		"reserve_value":     `{"seq":0,"reserve":[{"key":{"kind":"zone","zone":"example.com."},"version":"00000000000100000000000000000001","value":{}}]}`,
+		"reserve_created":   `{"seq":0,"reserve":[{"key":{"kind":"zone","zone":"example.com."},"version":"00000000000100000000000000000001","created":{"zone":"bad"}}]}`,
+		"dropped_key":       `{"seq":0,"dropped":[{"key":{"kind":"rrset","zone":"a..b","name":"a.example.com."}}]}`,
+		"dropped_version":   `{"seq":0,"dropped":[{"key":{"kind":"rrset","zone":"example.com.","name":"a.example.com.","type":1},"version":"bad"}]}`,
+		"dropped_value":     `{"seq":0,"dropped":[{"key":{"kind":"rrset","zone":"example.com.","name":"a.example.com.","type":1},"version":"00000000000100000000000000000001","value":{}}]}`,
+		"dropped_created":   `{"seq":0,"dropped":[{"key":{"kind":"rrset","zone":"example.com.","name":"a.example.com.","type":1},"version":"00000000000100000000000000000001","created":"bad"}]}`,
+		"dropped_dropped":   `{"seq":0,"dropped":[{"key":{"kind":"rrset","zone":"example.com.","name":"a.example.com.","type":1},"version":"00000000000100000000000000000001","dropped":"bad"}]}`,
+		"batch_bad":         `{"seq":0,"batches":[{"origin":"bad"}]}`,
+	}
+	for label, raw := range badWirePayloads {
+		if _, err := UnmarshalWireSnapshot([]byte(raw)); err == nil {
+			t.Errorf("UnmarshalWireSnapshot(%s) succeeded, want error", label)
+		}
+	}
+
+	// 3. estimateValueBytes with Raw+Meta and RRset+Meta.
+	setRR, err := dns.ParseRRset(rrK.Name, dns.TypeA, 300, []string{"192.0.2.1"}, rrK.Zone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := estimateValueBytes(Value{Raw: &RawRRset{TTL: 300, Data: [][]byte{{192, 0, 2, 1}}}, Meta: &RRsetMeta{Comment: "raw-meta"}}); n <= 40 {
+		t.Fatalf("estimateValueBytes(Raw+Meta) = %d, want > 40", n)
+	}
+	if n := estimateValueBytes(Value{RRset: &setRR, Meta: &RRsetMeta{Comment: "rrset-meta"}}); n <= 40 {
+		t.Fatalf("estimateValueBytes(RRset+Meta) = %d, want > 40", n)
+	}
+
+	// 4. ExportSnapshot nil emit and callback errors across every section.
+	s := newServer(t)
+	if err := s.ExportSnapshot(ctx, nil); !errors.Is(err, ErrSnapshot) {
+		t.Fatalf("ExportSnapshot(nil) = %v, want ErrSnapshot", err)
+	}
+	s.snapshotBudget = 1 // force flush on every row so emit errors hit each section
+	accK := Key{Kind: KindAccount, Account: "res-owner"}
+	b1 := s.commit(t, append(newZone(testZone, rr(testZone, "a", dns.TypeA, "192.0.2.1")), data(accK, `{"v":1}`, "owner-priv-1"))...)
+	// Create a competing account creation + later edit on the older creation so the newer creation
+	// is demoted into owner reserve WITH a sealed Private part (covering ExportSnapshot reserve.Private
+	// and prepareSnapshotStream/importSnapshotIter ownerReserves with Private).
+	sOther := newServer(t)
+	b2 := sOther.after(time.Second).commit(t, data(accK, `{"v":2}`, "owner-priv-2"))
+	accEdit := data(accK, `{"v":3}`, "owner-priv-3")
+	accEdit.Base = b1.Version
+	b3 := s.after(2*time.Second).commit(t, accEdit)
+	_ = b3
+	if _, err := s.Apply(ctx, b2); err != nil {
+		t.Fatal(err)
+	}
+	// Delete a zone to populate dropped_rrset.
+	s.after(2*time.Second).commit(t, newZone("drop.example.", rr("drop.example.", "d", dns.TypeA, "192.0.2.9"))...)
+	s.after(3*time.Second).commit(t, EditItem{Key: ZoneKey(name("drop.example."))})
+
+	stopErr := errors.New("emit-stop")
+	for failAt := 1; failAt <= 12; failAt++ {
+		seen := 0
+		err := s.ExportSnapshot(ctx, func(SnapshotChunk) error {
+			seen++
+			if seen == failAt {
+				return stopErr
+			}
+			return nil
+		})
+		if !errors.Is(err, stopErr) {
+			t.Fatalf("ExportSnapshot failAt=%d: got %v, want stopErr", failAt, err)
+		}
+	}
+	// Full export of s (including owner reserve with Private!) and import into fresh dst.
+	s.snapshotBudget = 200
+	var ownerResChunks []SnapshotChunk
+	if err := s.ExportSnapshot(ctx, func(c SnapshotChunk) error {
+		ownerResChunks = append(ownerResChunks, c)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dst := newServer(t)
+	dst.after(time.Minute)
+	if err := dst.ImportSnapshot(ctx, ownerResChunks); err != nil {
+		t.Fatalf("ImportSnapshot with owner reserve Private: %v", err)
+	}
+	if priv, err := dst.Private(ctx, accK); err != nil || string(priv.Reveal()) != "owner-priv-3" {
+		t.Fatalf("dst owner private = (%q, %v), want owner-priv-3", priv.Reveal(), err)
+	}
+	// Also test ImportBackupSnapshot(..., newGroup=false) onto a store with an existing origin table,
+	// and ImportBackupSnapshot(..., newGroup=true) with KindServer in Reserve.
+	if err := dst.ImportBackupSnapshot(ctx, ownerResChunks, false); err != nil {
+		t.Fatalf("ImportBackupSnapshot(newGroup=false): %v", err)
+	}
+	srvKey := Key{Kind: KindServer, ID: s.ServerID().String()}
+	bakChunks := []SnapshotChunk{{
+		Seq:      0,
+		Start:    true,
+		End:      true,
+		Clock:    b2.Version,
+		Received: map[ServerID]uint64{s.ServerID(): 1},
+		Items:    []SnapshotItem{{Key: srvKey, Version: b1.Version, Value: Value{Data: []byte(`{"name":"old"}`)}}},
+		Reserve:  []SnapshotReserve{{Key: srvKey, Version: Version{Time: b1.Version.Time - 1, Server: s.ServerID()}, Value: Value{Data: []byte(`{"name":"older"}`)}}},
+	}}
+	bakDst := newServer(t)
+	if err := bakDst.ImportBackupSnapshot(ctx, bakChunks, true); err != nil {
+		t.Fatalf("ImportBackupSnapshot(newGroup=true) with KindServer reserve: %v", err)
+	}
+	if _, err := bakDst.Item(ctx, srvKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("KindServer should be dropped on newGroup backup restore, got %v", err)
+	}
+
+	// 5. prepareSnapshotStream error branches: oversized items/rrsets/reserve/dropped, invalid
+	//    versions/meta, and non-monotonic third-party batch sequence (ErrSequence).
+	tooBigData := Value{Data: []byte(`{"x":"` + strings.Repeat("z", MaxItemSize) + `"}`)}
+	tooBigRR := Value{Raw: &RawRRset{TTL: 60, Data: [][]byte{bytes.Repeat([]byte("z"), MaxItemSize)}}}
+	badVer := Version{Time: maxVersionTime + 1, Server: 1}
+	badMeta := Value{Raw: &RawRRset{TTL: 60, Data: [][]byte{{192, 0, 2, 1}}, Meta: json.RawMessage(`{invalid`)}}
+	for label, ch := range map[string]SnapshotChunk{
+		"item_oversized":      {Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: validKey, Version: v1, Value: tooBigData, Created: Creations{Zone: v1}, OwnerCreated: v1, Newest: v1}}},
+		"item_bad_version":    {Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: validKey, Version: badVer, Value: Value{Data: []byte(`{}`)}, Created: Creations{Zone: badVer}, OwnerCreated: badVer, Newest: badVer}}},
+		"rrset_bad_created":   {Seq: 0, Start: true, End: true, RRsets: []SnapshotRRset{{Key: rrK, Version: v1, Created: badVer, Value: Value{RRset: &setRR}}}},
+		"rrset_bad_meta":      {Seq: 0, Start: true, End: true, RRsets: []SnapshotRRset{{Key: rrK, Version: v1, Created: v1, Value: badMeta}}},
+		"rrset_oversized":     {Seq: 0, Start: true, End: true, RRsets: []SnapshotRRset{{Key: rrK, Version: v1, Created: v1, Value: tooBigRR}}},
+		"reserve_bad_version": {Seq: 0, Start: true, End: true, Reserve: []SnapshotReserve{{Key: rrK, Version: badVer, Created: Creations{Zone: v1}, Value: Value{RRset: &setRR}}}},
+		"reserve_bad_meta":    {Seq: 0, Start: true, End: true, Reserve: []SnapshotReserve{{Key: rrK, Version: v1, Created: Creations{Zone: v1}, Value: badMeta}}},
+		"reserve_oversized":   {Seq: 0, Start: true, End: true, Reserve: []SnapshotReserve{{Key: rrK, Version: v1, Created: Creations{Zone: v1}, Value: tooBigRR}}},
+		"dropped_bad_version": {Seq: 0, Start: true, End: true, Dropped: []SnapshotDroppedRRset{{Key: rrK, Version: v1, Created: v1, Dropped: badVer, Value: Value{RRset: &setRR}}}},
+		"dropped_bad_meta":    {Seq: 0, Start: true, End: true, Dropped: []SnapshotDroppedRRset{{Key: rrK, Version: v1, Created: v1, Dropped: v2, Value: badMeta}}},
+		"dropped_oversized":   {Seq: 0, Start: true, End: true, Dropped: []SnapshotDroppedRRset{{Key: rrK, Version: v1, Created: v1, Dropped: v2, Value: tooBigRR}}},
+		"batch_bad_version":   {Seq: 0, Start: true, End: true, Batches: []Batch{{BatchInfo: BatchInfo{Version: badVer, Origin: 1, Seq: 1, Source: SourceAPI, Time: time.UnixMilli(1000).UTC()}}}},
+		"missing_end_mark":    {Seq: 0, Start: true, End: false},
+	} {
+		if _, err := dst.prepareSnapshot([]SnapshotChunk{ch}); !errors.Is(err, ErrSnapshot) {
+			t.Errorf("prepareSnapshot(%s) = %v, want ErrSnapshot", label, err)
+		}
+	}
+	// Extra chunk after End: true.
+	if _, err := dst.prepareSnapshot([]SnapshotChunk{
+		{Seq: 0, Start: true, End: true},
+		{Seq: 1, Start: false, End: true},
+	}); !errors.Is(err, ErrSnapshot) {
+		t.Fatalf("prepareSnapshot(chunk after End) = %v, want ErrSnapshot", err)
+	}
+
+	// 6. voidLocalUnderFloor with inactive CNAME sets on BOTH default zone and named view,
+	//    plus RRset reserve below zone floor archived to dropped_rrset, plus Phase 7 state.have++
+	//    from contiguous batches, plus third-party ErrSequence rejection, plus non-owner delete
+	//    when all candidates are voided under floor.
+	vHost := newServer(t)
+	vZone := name("void-cname.example.")
+	vCreate := vHost.commit(t, newZone("void-cname.example.")...)
+	// Create a conflicting CNAME vs A at the same name on two servers so active=0 exists locally!
+	vPeer := newServer(t)
+	if _, err := vPeer.Apply(ctx, vCreate); err != nil {
+		t.Fatal(err)
+	}
+	vHost.after(time.Second).commit(t, rr("void-cname.example.", "dup", dns.TypeA, "192.0.2.1"))
+	vCname := vPeer.after(2*time.Second).commit(t, EditItem{
+		Key:   RRsetKey(vZone, name("dup.void-cname.example."), dns.TypeCNAME),
+		Value: rr("void-cname.example.", "dup", dns.TypeCNAME, "target.void-cname.example.").Value,
+	})
+	if _, err := vHost.Apply(ctx, vCname); err != nil {
+		t.Fatal(err)
+	}
+	// Also create a named view with an inactive CNAME conflict so voidLocalUnderFloor's named-view
+	// branch hits active=0 rows as well.
+	vViewKey := ZoneViewKey(vZone, "corp")
+	vViewCreate := vHost.after(3*time.Second).commit(t,
+		EditItem{Key: vViewKey, Value: Value{Data: []byte(`{"priority":10,"networks":["10.0.0.0/8"]}`)}},
+	)
+	if _, err := vPeer.Apply(ctx, vViewCreate); err != nil {
+		t.Fatal(err)
+	}
+	vHost.after(4*time.Second).commit(t, EditItem{
+		Key:   Key{Kind: KindRRset, Zone: vZone, View: "corp", Name: name("vdup.void-cname.example."), Type: dns.TypeA},
+		Value: rr("void-cname.example.", "vdup", dns.TypeA, "10.0.0.1").Value,
+	})
+	vViewCname := vPeer.after(5*time.Second).commit(t, EditItem{
+		Key:   Key{Kind: KindRRset, Zone: vZone, View: "corp", Name: name("vdup.void-cname.example."), Type: dns.TypeCNAME},
+		Value: rr("void-cname.example.", "vdup", dns.TypeCNAME, "vtarget.void-cname.example.").Value,
+	})
+	if _, err := vHost.Apply(ctx, vViewCname); err != nil {
+		t.Fatal(err)
+	}
+	// Also plant a local non-owner item (TSIG key) and local RRset whose creations are below a
+	// future floor, then import a snapshot raising both the named view floor and default zone floor,
+	// carrying an old RRset reserve below floor (to archive to dropped_rrset) and a contiguous batch
+	// above Received[origin] (to exercise Phase 7 state.have++).
+	futureFloor := Version{Time: uint64(vHost.now().UnixMilli()) + 5000, Server: ServerID(0xabc1)}
+	viewFloor := Version{Time: uint64(vHost.now().UnixMilli()) + 4000, Server: ServerID(0xabc1)}
+	oldRRVer := Version{Time: vCreate.Version.Time + 10, Server: ServerID(0xabc2)}
+	newOrig := ServerID(0xabc3)
+	contVer := Version{Time: uint64(vHost.now().UnixMilli()) + 100, Server: newOrig}
+	snapVoid := []SnapshotChunk{{
+		Seq:      0,
+		Start:    true,
+		End:      true,
+		Clock:    futureFloor,
+		Received: map[ServerID]uint64{newOrig: 0},
+		Items: []SnapshotItem{
+			{Key: ZoneKey(vZone), Floor: futureFloor, Newest: futureFloor},
+			{Key: vViewKey, Floor: viewFloor, Newest: viewFloor},
+			// Void non-owner item below futureFloor triggers mergeNonOwner len(kept)==0 delete path.
+			{Key: Key{Kind: KindDNSSEC, Zone: vZone, ID: "d1"}, Version: oldRRVer, Value: Value{Data: []byte(`{"state":"unsigned"}`)}, Created: Creations{Zone: vCreate.Version}},
+		},
+		RRsets: []SnapshotRRset{
+			{Key: RRsetKey(vZone, name("old."+vZone.String()), dns.TypeA), Version: oldRRVer, Value: rr("void-cname.example.", "old", dns.TypeA, "192.0.2.7").Value, Created: vCreate.Version},
+		},
+		Reserve: []SnapshotReserve{
+			{Key: RRsetKey(vZone, name("oldres."+vZone.String()), dns.TypeA), Version: oldRRVer, Value: rr("void-cname.example.", "oldres", dns.TypeA, "192.0.2.8").Value, Created: Creations{Zone: vCreate.Version}},
+		},
+		Batches: []Batch{{
+			BatchInfo: BatchInfo{Version: contVer, Origin: newOrig, Seq: 1, Author: "a", Source: SourceAPI, Time: time.UnixMilli(int64(contVer.Time)).UTC()}, //nolint:gosec // test ms
+			Changes:   []Change{{Key: Key{Kind: KindServer, ID: newOrig.String()}, Op: OpPut, Value: Value{Data: []byte(`{"name":"n3"}`)}}},
+		}},
+	}}
+	// Also plant surviving active=0 rows with zone_created >= futureFloor in both default zone
+	// and named view so voidLocalUnderFloor exercises its surviving-inactive-RRset SELECT loops,
+	// and plant a void local RRset & non-owner item below an existing floor so mergeNonOwner's
+	// len(kept)==0 deletion branches execute cleanly.
+	survEdit := rr("void-cname.example.", "surv", dns.TypeCNAME, "target.void-cname.example.")
+	survVal, err := survEdit.Value.encode(survEdit.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := vHost.update(ctx, func(tx *txn) error {
+		vHigh := Version{Time: futureFloor.Time + 50, Server: ServerID(0xabc9)}
+		for _, viewName := range []string{"", "corp"} {
+			if _, err := tx.exec(`INSERT INTO rrset (zone, view, name, type, version, value, meta, zone_created, active)
+				VALUES (?, ?, ?, ?, ?, ?, '', ?, 0)`,
+				nameKey(vZone), viewName, nameKey(survEdit.Key.Name), dns.TypeCNAME, vHigh.bytes(), survVal, vHigh.bytes()); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// First raise the named-view floor alone (exercising voidLocalUnderFloor named-view branch),
+	// then raise the default zone floor (exercising voidLocalUnderFloor default-zone branch + dropped_rrset + Phase 7 have++).
+	if err := vHost.ImportSnapshot(ctx, []SnapshotChunk{{
+		Seq:   0,
+		Start: true,
+		End:   true,
+		Clock: viewFloor,
+		Items: []SnapshotItem{{Key: vViewKey, Floor: viewFloor, Newest: viewFloor}},
+	}}); err != nil {
+		t.Fatalf("ImportSnapshot view floor void: %v", err)
+	}
+	if err := vHost.ImportSnapshot(ctx, snapVoid); err != nil {
+		t.Fatalf("ImportSnapshot default floor void: %v", err)
+	}
+	// Exercise mergeNonOwner len(kept)==0 deletion of both local RRset and local non-owner Item
+	// (e.g. a stale row left below floor touched by a snapshot candidate also below floor) and
+	// mergeOwner DELETE FROM item when an owner merges to all-zero metadata.
+	zeroAcc := Key{Kind: KindAccount, Account: "ghost-acc"}
+	staleRRKey := RRsetKey(vZone, name("stale-rr."+vZone.String()), dns.TypeA)
+	staleItemKey := Key{Kind: KindDNSSEC, Zone: vZone, ID: "stale-dnssec"}
+	staleRREdit := rr("void-cname.example.", "stale-rr", dns.TypeA, "192.0.2.55")
+	staleRRVal, err := staleRREdit.Value.encode(staleRREdit.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := vHost.update(ctx, func(tx *txn) error {
+		if _, err := tx.exec(`INSERT INTO rrset (zone, view, name, type, version, value, meta, zone_created, active)
+			VALUES (?, '', ?, ?, ?, ?, '', ?, 1)`,
+			nameKey(vZone), nameKey(staleRRKey.Name), dns.TypeA, oldRRVer.bytes(), staleRRVal, vCreate.Version.bytes()); err != nil {
+			return err
+		}
+		if _, err := tx.exec(`INSERT INTO item (kind, zone, view, account, id, version, value, private, private_missing, zone_created, account_created, floor, created, newest)
+			VALUES ('dnssec', ?, '', '', 'stale-dnssec', ?, ?, NULL, 0, ?, zeroblob(16), zeroblob(16), zeroblob(16), zeroblob(16))`,
+			nameKey(vZone), oldRRVer.bytes(), []byte(`{"state":"unsigned"}`), vCreate.Version.bytes()); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := vHost.ImportSnapshot(ctx, []SnapshotChunk{{
+		Seq:   0,
+		Start: true,
+		End:   true,
+		Clock: futureFloor,
+		Items: []SnapshotItem{
+			{Key: zeroAcc},
+			{Key: staleItemKey, Version: oldRRVer, Value: Value{Data: []byte(`{"state":"unsigned"}`)}, Created: Creations{Zone: vCreate.Version}},
+		},
+		RRsets: []SnapshotRRset{
+			{Key: staleRRKey, Version: oldRRVer, Value: rr("void-cname.example.", "stale-rr", dns.TypeA, "192.0.2.55").Value, Created: vCreate.Version},
+		},
+	}}); err != nil {
+		t.Fatalf("ImportSnapshot stale non-owner/owner cleanup: %v", err)
+	}
+	if _, err := vHost.Item(ctx, staleRRKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("stale RRset not deleted on len(kept)==0: %v", err)
+	}
+	if _, err := vHost.Item(ctx, staleItemKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("stale non-owner item not deleted on len(kept)==0: %v", err)
+	}
+	recAfter, err := vHost.Received(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recAfter[newOrig] != 1 {
+		t.Fatalf("Phase 7 contiguous batch have = %d, want 1", recAfter[newOrig])
+	}
+	// Third-party conflicting batch sequence (same origin+seq, different version) returns ErrSequence.
+	conflictBatch := Batch{
+		BatchInfo: BatchInfo{
+			Version: Version{Time: contVer.Time + 99, Server: newOrig},
+			Origin:  newOrig,
+			Seq:     1,
+			Author:  "a",
+			Source:  SourceAPI,
+			Time:    time.UnixMilli(int64(contVer.Time + 99)).UTC(), //nolint:gosec // test ms
+		},
+		Changes: []Change{{Key: Key{Kind: KindServer, ID: newOrig.String()}, Op: OpPut, Value: Value{Data: []byte(`{"name":"n3-conflict"}`)}}},
+	}
+	if err := vHost.ImportSnapshot(ctx, []SnapshotChunk{{
+		Seq:     0,
+		Start:   true,
+		End:     true,
+		Clock:   conflictBatch.Version,
+		Batches: []Batch{conflictBatch},
+	}}); !errors.Is(err, ErrSequence) {
+		t.Fatalf("third-party conflicting batch ImportSnapshot = %v, want ErrSequence", err)
+	}
+
+	// 7. replaceReserveDirect truncation when combined local+snapshot reserves exceed maxReserve.
+	rDst := newServer(t)
+	rDst.maxReserve = 2
+	rZone := name("trunc-res.example.")
+	rZ := rDst.commit(t, newZone("trunc-res.example.")...)
+	rAcc := Key{Kind: KindAccount, Account: "racc"}
+	rAcc1 := rDst.after(time.Second).commit(t, data(rAcc, `{"v":1}`, "p1"))
+	rTok := Key{Kind: KindToken, Account: "racc", ID: "t1"}
+	// Build 4 mutually non-dominated candidates (zone/account creations incomparable or strictly distinct)
+	// via local reserve + snapshot reserve to trigger replaceReserveDirect cap truncation.
+	cBase := rAcc1.Version.Time
+	rLocalRes := []SnapshotReserve{
+		{Key: rTok, Version: Version{Time: cBase + 10, Server: 1}, Value: Value{Data: []byte(`{"n":1}`)}, Created: Creations{Account: Version{Time: cBase + 10, Server: 1}}},
+		{Key: rTok, Version: Version{Time: cBase + 20, Server: 2}, Value: Value{Data: []byte(`{"n":2}`)}, Created: Creations{Account: Version{Time: cBase + 9, Server: 2}}},
+	}
+	if err := rDst.ImportSnapshot(ctx, []SnapshotChunk{{
+		Seq:   0,
+		Start: true,
+		End:   true,
+		Clock: Version{Time: cBase + 30, Server: 2},
+		Items: []SnapshotItem{
+			{Key: ZoneKey(rZone), Version: rZ.Version, Value: Value{Data: []byte(`{"kind":"primary"}`)}, Created: Creations{Zone: rZ.Version}, OwnerCreated: rZ.Version, Newest: rZ.Version},
+			{Key: rTok, Version: Version{Time: cBase + 30, Server: 3}, Value: Value{Data: []byte(`{"n":3}`)}, Created: Creations{Account: Version{Time: cBase + 8, Server: 3}}},
+		},
+		Reserve: rLocalRes,
+	}}); err != nil {
+		t.Fatalf("ImportSnapshot reserve seed: %v", err)
+	}
+	// Second snapshot brings 2 more non-dominated reserves so total > maxReserve (2) and triggers truncation.
+	if err := rDst.ImportSnapshot(ctx, []SnapshotChunk{{
+		Seq:   0,
+		Start: true,
+		End:   true,
+		Clock: Version{Time: cBase + 50, Server: 5},
+		Items: []SnapshotItem{
+			{Key: rTok, Version: Version{Time: cBase + 50, Server: 5}, Value: Value{Data: []byte(`{"n":5}`)}, Created: Creations{Account: Version{Time: cBase + 5, Server: 5}}},
+		},
+		Reserve: []SnapshotReserve{
+			{Key: rTok, Version: Version{Time: cBase + 40, Server: 4}, Value: Value{Data: []byte(`{"n":4}`)}, Created: Creations{Account: Version{Time: cBase + 6, Server: 4}}},
+			{Key: rTok, Version: Version{Time: cBase + 35, Server: 4}, Value: Value{Data: []byte(`{"n":35}`)}, Created: Creations{Account: Version{Time: cBase + 7, Server: 4}}},
+		},
+	}}); err != nil {
+		t.Fatalf("ImportSnapshot reserve truncation: %v", err)
+	}
+	var resCount int
+	if err := rDst.view(ctx, func(tx *txn) error {
+		_, err := tx.get("SELECT count(*)"+fromReserve, rTok.changeArgs(), &resCount)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if resCount != rDst.maxReserve {
+		t.Fatalf("truncated reserve count = %d, want %d", resCount, rDst.maxReserve)
+	}
+}
+
+func TestAudit086SnapshotRAMBudgetsAndAffectedNamesFlush(t *testing.T) {
+	ctx := t.Context()
+	src, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTest(t, src)
+
+	z := name("snapram.example.")
+	var edits []EditItem
+	edits = append(edits, newZone(z.String())...)
+	for i := range 10 {
+		hn := name(fmt.Sprintf("h%d.snapram.example.", i))
+		rr, err := dns.ParseRRset(hn, dns.TypeA, 300, []string{fmt.Sprintf("192.0.2.%d", i+1)}, z)
+		if err != nil {
+			t.Fatal(err)
+		}
+		edits = append(edits, EditItem{Key: RRsetKey(z, hn, dns.TypeA), Value: Value{RRset: &rr}})
+	}
+	if _, err := src.Commit(ctx, Edit{Author: "admin", Source: SourceAPI, Items: edits}); err != nil {
+		t.Fatal(err)
+	}
+	var chunks []SnapshotChunk
+	if err := src.ExportSnapshot(ctx, func(c SnapshotChunk) error {
+		chunks = append(chunks, c)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Owner RAM budget must reject oversized owner metadata cleanly with ErrSnapshot.
+	dst1, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTest(t, dst1)
+	dst1.maxSnapshotOwnerBytes = 64
+	if err := dst1.ImportSnapshot(ctx, chunks); !errors.Is(err, ErrSnapshot) || !strings.Contains(err.Error(), "memory budget") {
+		t.Fatalf("owner budget err = %v, want ErrSnapshot memory budget", err)
+	}
+
+	// 2. Entry tracking budget must reject excessive distinct entries cleanly with ErrSnapshot.
+	dst2, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTest(t, dst2)
+	dst2.maxSnapshotTrackEntries = 5
+	if err := dst2.ImportSnapshot(ctx, chunks); !errors.Is(err, ErrSnapshot) || !strings.Contains(err.Error(), "memory budget") {
+		t.Fatalf("track budget err = %v, want ErrSnapshot memory budget", err)
+	}
+
+	// 3. Normal import succeeds cleanly within budgets.
+	dst3, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTest(t, dst3)
+	if err := dst3.ImportSnapshot(ctx, chunks); err != nil {
+		t.Fatalf("normal ImportSnapshot: %v", err)
 	}
 }

@@ -22,7 +22,6 @@ import (
 
 const (
 	maxSwitchHours        = 72
-	maxDebugBody          = 16 << 10
 	logRecordWait         = 2 * time.Second
 	accessQueueCap        = 4096
 	accessBatchMax        = 64
@@ -435,7 +434,30 @@ func (a *API) listQueries(r *request) (reply, error) {
 const (
 	defaultExportLimit = 1000
 	maxExportLimit     = 1000
+	exportSinceSkew    = 5 * time.Second
 )
+
+// csvSafe neutralizes spreadsheet formula injection (CWE-1236) in CSV cells by
+// prefixing a leading apostrophe when a cell begins with a formula trigger
+// (=, +, -, @, tab, CR, LF) or leading ASCII spaces followed by one.
+func csvSafe(s string) string {
+	if s == "" {
+		return s
+	}
+	switch s[0] {
+	case '=', '+', '-', '@', '\t', '\r', '\n':
+		return "'" + s
+	case ' ':
+		trimmed := strings.TrimLeft(s, " ")
+		if trimmed != "" {
+			switch trimmed[0] {
+			case '=', '+', '-', '@', '\t', '\r', '\n':
+				return "'" + s
+			}
+		}
+	}
+	return s
+}
 
 // exportQueries exports logged DNS queries as NDJSON or CSV with optional filters (D-0056).
 func (a *API) exportQueries(r *request) (reply, error) {
@@ -456,11 +478,7 @@ func (a *API) exportQueries(r *request) (reply, error) {
 	}
 	var nameFilter string
 	if r.query.Has("name") {
-		rawName := r.query.Get("name")
-		if strings.HasSuffix(rawName, ".") {
-			return reply{}, malformed("name must not end with a dot.")
-		}
-		n, ok := readName(rawName)
+		n, ok := readName(r.query.Get("name"))
 		if !ok {
 			return reply{}, malformed("name must be a valid DNS name.")
 		}
@@ -468,9 +486,9 @@ func (a *API) exportQueries(r *request) (reply, error) {
 	}
 	var typeFilter string
 	if r.query.Has("type") {
-		rawType := r.query.Get("type")
-		if rawType == "" || rawType != strings.ToUpper(rawType) {
-			return reply{}, malformed("type must be an uppercase DNS record type.")
+		rawType := strings.ToUpper(r.query.Get("type"))
+		if rawType == "" {
+			return reply{}, malformed("type must be a valid DNS record type.")
 		}
 		t, err := dns.ParseType(rawType)
 		if err != nil {
@@ -526,8 +544,14 @@ func (a *API) exportQueries(r *request) (reply, error) {
 		return reply{}, ulog.ErrQueryLogUnavailable
 	}
 
+	var sinceCutoff time.Time
+	if !sinceTime.IsZero() {
+		sinceCutoff = sinceTime.Add(-exportSinceSkew)
+	}
+
 	var matched []queryEntryView
 	cursor := ""
+	stopScan := false
 	for len(matched) < limit {
 		pageSize := min(maxPage, limit-len(matched))
 		if nameFilter != "" || typeFilter != "" || rcodeFilter != "" || transportFilter != "" || !sinceTime.IsZero() || !untilTime.IsZero() {
@@ -543,6 +567,16 @@ func (a *API) exportQueries(r *request) (reply, error) {
 		}
 		for _, e := range res.Items {
 			v := viewQueryEntry(e)
+			if !sinceTime.IsZero() && v.Time.Before(sinceTime) {
+				if v.Time.Before(sinceCutoff) {
+					stopScan = true
+					break
+				}
+				continue
+			}
+			if !untilTime.IsZero() && v.Time.After(untilTime) {
+				continue
+			}
 			if nameFilter != "" && v.Name != nameFilter {
 				continue
 			}
@@ -555,18 +589,12 @@ func (a *API) exportQueries(r *request) (reply, error) {
 			if transportFilter != "" && v.Transport != transportFilter {
 				continue
 			}
-			if !sinceTime.IsZero() && v.Time.Before(sinceTime) {
-				continue
-			}
-			if !untilTime.IsZero() && v.Time.After(untilTime) {
-				continue
-			}
 			matched = append(matched, v)
 			if len(matched) >= limit {
 				break
 			}
 		}
-		if res.NextCursor == "" || len(res.Items) == 0 {
+		if stopScan || res.NextCursor == "" || len(res.Items) == 0 {
 			break
 		}
 		cursor = res.NextCursor
@@ -588,9 +616,9 @@ func (a *API) exportQueries(r *request) (reply, error) {
 				ecs = *v.ECS
 			}
 			_ = w.Write([]string{
-				v.Time.Format(time.RFC3339Nano), v.Server, v.Client,
-				strconv.Itoa(v.Port), v.Transport, z, v.Name, v.Type, v.Rcode,
-				strconv.Itoa(v.Size), strconv.FormatInt(v.DurationUS, 10), vw, ecs,
+				v.Time.Format(time.RFC3339Nano), csvSafe(v.Server), csvSafe(v.Client),
+				strconv.Itoa(v.Port), csvSafe(v.Transport), csvSafe(z), csvSafe(v.Name), csvSafe(v.Type), csvSafe(v.Rcode),
+				strconv.Itoa(v.Size), strconv.FormatInt(v.DurationUS, 10), csvSafe(vw), csvSafe(ecs),
 			})
 		}
 		w.Flush()
@@ -1078,8 +1106,8 @@ func (a *API) recordDebug(reqCtx context.Context, r *request, status int, respHe
 
 	var reqBody, resBody []byte
 	if !sensitive {
-		reqBody = clipDebugBody(r.body)
-		resBody = clipDebugBody(respBody)
+		reqBody = r.body
+		resBody = respBody
 	}
 	a.Logger.LogDebugAPI(ulog.DebugAPIRecord{
 		Direction:  "request",
@@ -1112,7 +1140,8 @@ func isSensitiveDebugRoute(r *request) bool {
 		return true
 	}
 	switch r.route.path {
-	case "/session", "/me/password", "/users", "/users/{user}", "/tokens", "/tokens/{token}",
+	case "/session", "/me", "/me/password", "/users", "/users/{user}", "/tokens", "/tokens/{token}",
+		"/tools/tlsa-from-pem",
 		"/zones/{zone}/tsig-keys", "/zones/{zone}/tsig-keys/{key}",
 		"/zones/{zone}/dnssec", "/zones/{zone}/dnssec/{action}":
 		return true
@@ -1135,11 +1164,4 @@ func debugHeaders(h http.Header) map[string]string {
 		}
 	}
 	return out
-}
-
-func clipDebugBody(b []byte) []byte {
-	if len(b) > maxDebugBody {
-		return b[:maxDebugBody]
-	}
-	return b
 }

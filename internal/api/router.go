@@ -30,10 +30,18 @@ import (
 const (
 	basePath = "/api/v1"
 
-	// maxBody is the limit of specs/009. maxSignIn is the one for who has no credential yet: it fits a name and a
-	// password of the longest ones, with all their characters escaped.
-	maxBody   = 1 << 20
-	maxSignIn = 32 << 10
+	// maxBody is the default limit of specs/009. Smaller caps apply to routes that never carry large payloads:
+	// maxTLSABody (128 KiB) for PEM-to-TLSA conversion (whose PEM field is capped at 64 KiB) and maxSignIn
+	// (32 KiB) for sign-in, own-password changes and token creation.
+	maxBody     = 1 << 20
+	maxTLSABody = 128 << 10
+	maxSignIn   = 32 << 10
+
+	// bodyReadChunk is the incremental block size used when charging body memory budgets as bytes arrive.
+	bodyReadChunk = 16 << 10
+
+	// signInReadTime is the shorter body read deadline for unauthenticated sign-in requests (maxSignIn = 32 KiB).
+	signInReadTime = 5 * time.Second
 
 	// requestTime bounds the whole work of a request, with the reading of its body (readTime).
 	requestTime = 50 * time.Second
@@ -98,9 +106,11 @@ type request struct {
 	context.Context
 
 	http        *http.Request
+	w           http.ResponseWriter
 	route       *route
 	matchedPath string // route template path when the path matched another method (405)
 	client      client
+	key         rateKey
 	// params has the values of the parameters of the path, in order.
 	params []string
 	query  url.Values
@@ -121,6 +131,22 @@ type request struct {
 	create  bool
 	// dryRun is the parameter dry_run: only say what would happen.
 	dryRun bool
+
+	// rateDone and bodyFree hold the active rate-limiter slot and body memory budget until
+	// ServeHTTP finishes writing the response and recording debug logs.
+	rateDone func()
+	bodyFree func()
+}
+
+func (r *request) release() {
+	if r.bodyFree != nil {
+		r.bodyFree()
+		r.bodyFree = nil
+	}
+	if r.rateDone != nil {
+		r.rateDone()
+		r.rateDone = nil
+	}
 }
 
 // reply is an answer without error.
@@ -197,7 +223,8 @@ func (a *API) ServeHTTP(w http.ResponseWriter, h *http.Request) {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(h.Context(), requestTime)
 	defer cancel()
-	r := &request{Context: ctx, http: h, client: clientOf(h, *a.proxies.Load())}
+	r := &request{Context: ctx, http: h, w: w, client: clientOf(h, *a.proxies.Load())}
+	defer r.release()
 	answer, quiet, err := a.protect(r) //nolint:contextcheck // a request is a context itself
 	var p *problem
 	if err != nil {
@@ -242,7 +269,7 @@ func (a *API) serve(r *request) (answer reply, quiet bool, err error) {
 		// It costs nothing, and the contract has no other answer for it. Only its records are limited.
 		v := a.rate.begin(addressKey(r.client.address))
 		if v.done != nil {
-			v.done()
+			r.rateDone = v.done
 		}
 		return reply{}, v.done == nil && !v.first, p
 	}
@@ -254,6 +281,7 @@ func (a *API) serve(r *request) (answer reply, quiet bool, err error) {
 		_, value := credentialOf(r.http)
 		key = credentialKey(value.Reveal())
 	}
+	r.key = key
 	v := a.rate.begin(key)
 	switch {
 	case v.done == nil && v.wait == 0:
@@ -263,7 +291,7 @@ func (a *API) serve(r *request) (answer reply, quiet bool, err error) {
 		p.wait = v.wait
 		return reply{}, !v.first, p
 	}
-	defer v.done()
+	r.rateDone = v.done
 	if err != nil {
 		return reply{}, false, err
 	}
@@ -277,7 +305,7 @@ func (a *API) serve(r *request) (answer reply, quiet bool, err error) {
 	if err != nil {
 		return reply{}, false, err
 	}
-	defer free()
+	r.bodyFree = free
 	answer, err = t.handle(r)
 	return answer, false, err
 }
@@ -411,6 +439,8 @@ func (a *API) authorize(r *request) error {
 		return newProblem("credential_not_accepted", "No token does this. Sign in, and use the session.")
 	case t.credentials == sessionOrToken && r.identity.ACMEOnly:
 		return newProblem("credential_not_accepted", "A token restricted to ACME challenges does not do this.")
+	case t.credentials == sessionOrToken && t.ofZone() && r.identity.HasRules:
+		return newProblem("forbidden", "A token restricted by granular rules cannot perform this zone-level operation.")
 	}
 	if t.ofZone() {
 		return a.findZone(r)
@@ -536,8 +566,35 @@ func isVersion(text string) bool {
 	}) < 0
 }
 
+func (a *API) bodyReadTimeout(t *route) time.Duration {
+	if a.readTimeout > 0 {
+		return a.readTimeout
+	}
+	if t != nil && t.signIn {
+		return signInReadTime
+	}
+	return readTime
+}
+
+func (a *API) bodyWriteTimeout(r *http.Request) time.Duration {
+	if a.writeTimeout > 0 {
+		return a.writeTimeout
+	}
+	if ListenerOverloaded(r) {
+		return overloadWriteTime
+	}
+	return writeTime
+}
+
 // readBody reads the body, if the route has one. free gives back the memory that it takes.
 func (a *API) readBody(r *request) (free func(), err error) {
+	if r.w != nil {
+		rc := http.NewResponseController(r.w)
+		_ = rc.SetReadDeadline(time.Now().Add(a.bodyReadTimeout(r.route)))
+		if r.http.ProtoMajor == 1 {
+			defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+		}
+	}
 	limit, length := r.route.body, r.http.ContentLength
 	if limit == 0 {
 		if length > 0 {
@@ -548,8 +605,11 @@ func (a *API) readBody(r *request) (free func(), err error) {
 		if length < 0 && r.http.Body != nil {
 			var probe [1]byte
 			n, err := r.http.Body.Read(probe[:])
-			if n > 0 || (err != nil && err != io.EOF) {
+			if n > 0 {
 				return nil, malformed("This request has no body.")
+			}
+			if err != nil && !errors.Is(err, io.EOF) {
+				return nil, malformed("The body did not arrive whole, or in time.")
 			}
 		}
 		return func() {}, nil
@@ -564,28 +624,49 @@ func (a *API) readBody(r *request) (free func(), err error) {
 	if length > limit {
 		return nil, tooLarge
 	}
-	if length < 0 {
-		length = limit // it does not say
-	}
 	bodies := &a.bodies
+	bodyKey := r.key
 	if r.caller == nil {
 		bodies = &a.anonymous
-	}
-	free = bodies.take(length)
-	if free == nil {
-		return nil, newProblem("overloaded", "Too many requests are waiting. Try again in a few seconds.")
+	} else if r.identity.Account.Name != "" {
+		bodyKey = accountKey(r.identity.Account.Name)
 	}
 	var data bytes.Buffer
-	if _, err := io.Copy(&data, io.LimitReader(r.http.Body, limit+1)); err != nil {
-		free()
-		return nil, malformed("The body did not arrive whole, or in time.")
+	var reserved int64
+	release := func() {
+		if reserved > 0 {
+			bodies.release(bodyKey, reserved)
+			reserved = 0
+		}
 	}
-	if int64(data.Len()) > limit {
-		free()
-		return nil, tooLarge
+	if r.http.Body != nil {
+		var buf [bodyReadChunk]byte
+		for {
+			want := min(int64(len(buf)), limit+1-int64(data.Len()))
+			n, rerr := r.http.Body.Read(buf[:want])
+			if n > 0 {
+				if int64(data.Len())+int64(n) > limit {
+					release()
+					return nil, tooLarge
+				}
+				if !bodies.add(bodyKey, int64(n)) {
+					release()
+					return nil, newProblem("overloaded", "Too many requests are waiting. Try again in a few seconds.")
+				}
+				reserved += int64(n)
+				_, _ = data.Write(buf[:n])
+			}
+			if rerr != nil {
+				if errors.Is(rerr, io.EOF) {
+					break
+				}
+				release()
+				return nil, malformed("The body did not arrive whole, or in time.")
+			}
+		}
 	}
 	r.body = data.Bytes()
-	return free, nil
+	return release, nil
 }
 
 // headers are the ones of every answer. Nothing of the API is to be kept, shown as a page or used by another site.
@@ -652,12 +733,24 @@ func (a *API) write(w http.ResponseWriter, r *request, answer reply, p *problem)
 		// Otherwise, net/http would read some of it after the answer, for as long as the client takes to send it.
 		_ = http.NewResponseController(w).SetReadDeadline(time.Now())
 	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(a.bodyWriteTimeout(r.http)))
+	if r.http.ProtoMajor == 1 {
+		defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+	}
 	if body != nil {
 		header.Set("Content-Type", kind)
 		header.Set("Content-Length", strconv.Itoa(len(data)))
+	} else if status >= 200 && status != http.StatusNoContent && status != http.StatusNotModified {
+		header.Set("Content-Length", "0")
 	}
 	w.WriteHeader(status)
-	_, _ = w.Write(data) // nobody is there to be told
+	if len(data) > 0 {
+		_, _ = w.Write(data) // nobody is there to be told
+	}
+	if r.http.ProtoMajor == 1 {
+		_ = rc.Flush()
+	}
 	return status, data
 }
 

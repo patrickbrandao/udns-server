@@ -1,9 +1,13 @@
-import { useState, type ReactNode } from "react";
+import { useLayoutEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useBlocker } from "react-router";
 import { Button } from "./Button";
 import { Dialog } from "./Dialog";
 import type { Layer } from "./dialogs";
 import { isLost, UnsavedContext, type Unsaved, type UnsavedRegistry } from "./unsaved";
+
+function warnBeforeUnload(event: BeforeUnloadEvent) {
+  event.preventDefault();
+}
 
 interface Question {
   lost: string[];
@@ -60,6 +64,15 @@ export function UnsavedProvider({ children }: { children: ReactNode }) {
       },
     };
   });
+  const hasUnsaved = useSyncExternalStore(registry.subscribe, () => registry.list().length > 0);
+  useLayoutEffect(() => {
+    if (!hasUnsaved) return;
+    window.addEventListener("beforeunload", warnBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", warnBeforeUnload);
+    };
+  }, [hasUnsaved]);
+
   const blocker = useBlocker(({ nextLocation: { pathname, search } }) => {
     const matched = registry.list().filter((item) => isLost(item, pathname, search));
     if (matched.length === 0) return false;

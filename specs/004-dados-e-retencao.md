@@ -17,12 +17,13 @@ Não têm prazo; só saem por ação de um usuário.
 
 | Dado | Sincronizado |
 |---|---|
-| Zonas (com sobrescritas opcionais de `confine_to_zone` e `report_channel` na F16), views nomeadas (`view != ""`, com prioridade, redes, países, flag `private` e opt-in de ECS), templates, zone alias e registros vigentes (com estado `disabled`, comentário opcional e `expires_at` opcional) | sim |
+| Zonas (com estado `disabled`, `alias_of`, `template`, `auto_ptr`, e sobrescritas opcionais de `confine_to_zone` e `report_channel` na F16), views nomeadas (`view != ""`, com prioridade, redes, países, flag `private` e opt-in de ECS) e registros vigentes (`KindRRset`, cada um levando sua própria coluna opcional `meta` com `disabled`, `comment`, `expires_at`, `auto_hints` e `weights`, versionada e sincronizada por conjunto conforme `D-0008` — também preservada em `change`, `reserve` e `dropped_rrset` conforme a retenção do histórico) | sim |
 | Configuração de zonas Secondary (incluindo limites `[min, max]` de timers SOA na F16), Catalog Zones (Producer/Consumer), perfis `group`, ACLs de transferência (`allow_transfer`, `also_notify`, `allow_notify`), validação `ZONEMD` e política de Update Forwarding (F15, `019`) | sim |
 | Conteúdo transferido (RRsets, `SOA`, DNSSEC recebido) e estado operacional local (`serial`, `last_refresh`, `expire_at`, `last_error`, status ZONEMD) de zonas `secondary` e `secondary_catalog` (F15, `019`) | não |
+| Serial SOA estritamente monotônico local por zona `primary`/`catalog` (`local_zone_serial`, F15, `019`) | não |
 | Estado sincronizado de registro de consultas por zona (`query_log` em `KindZone`) | sim |
 | Contas e permissões, com a data de criação e o valor aleatório que encerra as sessões da conta | sim |
-| Chaves DNSSEC em uso e estado do DNSSEC da zona | sim |
+| Chaves DNSSEC em uso e estado do DNSSEC da zona (incluindo marcações replicadas `withdrawn` — para chaves reserva de algoritmo diferente já retiradas ou chaves com parte privada descartada via `lost_private` — e `from_spare` em `DSRemoved`) | sim |
 | Lista de servidores do grupo | sim |
 | Configuração local e chave mestra | não |
 | Conta e certificado ACME do próprio servidor (`acme/`) | não |
@@ -41,7 +42,7 @@ As variáveis e chaves da última coluna são descritas em [016](016-configuraca
 | Conjuntos que a exclusão da zona levou, guardados para o histórico | 90 dias após a exclusão | limpeza diária | `retention.history` / `UDNS_RETENTION_HISTORY` |
 | Alterações em `_acme-challenge` no histórico | 7 dias | limpeza diária | `retention.acme_history` / `UDNS_RETENTION_ACME_HISTORY` |
 | Auditoria de operações administrativas e de zona (contas, permissões, tokens, zonas, views, DNSSEC, TSIG, servidores, switches e backups) | 1 ano | limpeza diária | `retention.audit` / `UDNS_RETENTION_AUDIT` |
-| Registros de acesso à web, à API e ao MCP (conta, IP, hora, método, rota e status) | 1 ano | limpeza diária | `retention.access` / `UDNS_RETENTION_ACCESS` |
+| Registros de acesso à web, à API e ao MCP (conta, IP, hora, método, rota e status, tabela `access_log`) | 1 ano (`D-0039`) ou teto de segurança de 1.000.000 registros (expurgo FIFO dos mais antigos durante a limpeza), o que vier antes | limpeza diária | `retention.access` / `UDNS_RETENTION_ACCESS` (teto máximo de linhas fixo) |
 | Logs em arquivo: serviço, consultas e debug | 7 dias ou 1 GB, o que vier antes | rotação pelo próprio servidor | `log.file.max_age`, `log.file.max_size` |
 | Logs em syslog ou saída padrão | o do destino | syslog, journald ou Docker | destino escolhido pelo operador |
 | Logs de contêiner nos exemplos | 3 arquivos de 10 MB | driver `local` do Docker | `deploy/` |
@@ -61,21 +62,24 @@ As variáveis e chaves da última coluna são descritas em [016](016-configuraca
 | Contagem de requisições por credencial (só o resumo SHA-256) ou endereço | até o processo reiniciar, no máximo 10 mil entradas | memória do processo | fixo |
 | Requisições da API no log de serviço (endereço, conta, rota, zona, status e duração), e criação e exclusão de zona (conta e zona) | o dos logs em arquivo | rotação pelo próprio servidor | `log.file.max_age`, `log.file.max_size` |
 | Soquete de administração `udns.sock`, sem dados | enquanto o servidor roda | remoção na parada e na partida seguinte | fixo |
+| Soquete HTTP/API/DoH opcional (`http.unix_socket`), sem dados | enquanto o servidor roda | remoção na parada (apenas se o inode ainda pertencer à instância) e substituição atômica de soquete obsoleto na partida seguinte | `http.unix_socket` / `UDNS_HTTP_UNIX_SOCKET` |
 | Tempo já contado das esperas do DNSSEC, local e não sincronizado | até o fim da espera ou da zona | remoção pelo servidor | fixo |
+| Rastreamento em memória, por par P2P, de chaves DNSSEC assinantes (`served`) e publicadas/retiradas no conjunto `DNSKEY` (`published`/`unpublished`), e cache de `(origin, seq)` de chaves `DSRemoved` | enquanto o par e a chave existirem no grupo, ou até o processo reiniciar (pausado durante desconexão) | memória do processo (poda automática ao concluir `FinishDNSSEC` ou remover o par) | fixo |
 | Assinaturas e cadeias NSEC e NSEC3 | refeitas na partida e na renovação | memória do processo | fixo |
 | Versões, contagem e conjuntos inativos ou de desafio ACME de cada zona, sem valores | enquanto a zona existe | memória do processo | fixo |
 | Contagens de consultas por zona e tipo | desde o início do processo | memória do processo | fixo |
 | Backups locais | 7 cópias diárias | rotação pelo próprio servidor | `backup.local.keep` |
 | Backups no S3 | 30 dias | rotação pelo próprio servidor | `backup.s3.max_age` |
+| Fila local de reenvio pendente de backup para S3 (`backups/.s3-pending.json`, apenas metadados: `filename`, `s3_key`, `attempts`, `created_at`; sem segredos; permissão `0600`) | até o envio ao S3 concluir ou o backup local expirar | remoção automática após o envio bem-sucedido ou quando o backup local expira | fixo |
 | Cópia do banco antes de migração | 2 cópias | rotação na migração seguinte | fixo |
 | Base GeoIP (`.mmdb`) em memória (`geoip.file`) | enquanto o servidor roda; substituída na recarga por alteração de arquivo ou `SIGHUP` | memória do processo (arquivo gerenciado pelo operador) | `geoip.file` / `UDNS_GEOIP_FILE` |
 | Perfis de diagnóstico (pprof) | 7 dias | limpeza diária | `retention.profiles` |
-| Arquivos temporários (em `tmp/`, `profiles/`, `acme/`, `backups/` e raiz de `data_dir`) | 24 h | tmpfs ou limpeza diária | fixo |
-| Registros com expiração (`ExpiryTtl` / `expires_at`, F10) | definido por registro na criação/edição | lote automático de remoção sincronizado via HLC (verificação a cada 60 s; entra no histórico) | API, interface web, CLI ou MCP |
+| Arquivos temporários (em `tmp/`, incluindo staging efêmero de cópia completa P2P e de criação/restauração de backup cifrado com chave AES-256-GCM em RAM e removido imediatamente no encerramento ou na partida seguinte após queda, `profiles/`, `acme/`, `backups/` e raiz de `data_dir`) | 24 h (remoção imediata no encerramento do staging de P2P/backup e na partida seguinte para sobras de queda) | remoção imediata no fim da operação, limpeza de sobras na partida e tmpfs ou limpeza diária | fixo |
+| Registros com expiração (`ExpiryTtl` / `expires_at`, F10) | definido por registro na criação/edição | lote automático de remoção (origem `server`, autor vazio) sincronizado via HLC (verificação a cada 60 s; entra no histórico; nunca remove `SOA`/`NS` do ápice) | API, interface web, CLI ou MCP |
 | Prefixo EDNS Client Subnet (`ecs`, truncado no máximo em `/24` IPv4 e `/56` IPv6) nos registros de consulta sob demanda (F13, `D-0060`) | o dos logs de consulta (7 dias ou 1 GB em arquivo) | rotação pelo próprio servidor | `log.file.max_age`, `log.file.max_size` |
 | Histórico de diffs IXFR por zona Primary/Catalog (F15, `019`) | `max(SOA.Refresh + SOA.Retry + 300s, retention.ixfr_min)` (padrão mínimo 24 h) | limpeza diária e poda por teto | `retention.ixfr_min` / `UDNS_RETENTION_IXFR_MIN` |
 | Registro de falhas de envio de NOTIFY (`notify_failed`, F15, `019`) | até o próximo envio com sucesso ou reinício | memória do processo | fixo |
-| Cache negativo de fallback IXFR→AXFR por `(zona, primary)` (F16, `D-0063`, `019`) | 24 h (ou até reinício) | memória do processo | fixo |
+| Cache negativo de fallback IXFR→AXFR por `(zona, primary)` (F16, `D-0063`, `019`) | 24 h (ou até reinício) | memória do processo | `transfer.ixfr_fallback_ttl` / `UDNS_TRANSFER_IXFR_FALLBACK_TTL` |
 | Mensagens DNSTAP (`AUTH_QUERY`/`AUTH_RESPONSE`) enviadas ao destino externo `dnstap` (F17, `D-0064`, `014`) | o do destino externo; envio sob demanda limitado a 72 h no modo global (`D-0038`) | fila não-bloqueante em memória com descarte contabilizado; retenção no coletor do operador | `log.query` (`dnstap`) e `log.dnstap.*` |
 
 O registro de consultas de uma **zona** pode ficar ligado por tempo indefinido, por escolha do administrador. Nesse

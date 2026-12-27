@@ -783,6 +783,17 @@ async function logs({ context, base, check, label }) {
   await page.getByLabel("Zone", { exact: true }).fill("shop.example.com");
   await page.getByText("40 in total.").waitFor();
   await check(page, "logged queries filtered");
+  await page.getByLabel("Limit", { exact: true }).fill("0");
+  await button(page, "Export queries").click();
+  await page.getByText("Enter a whole number from 1 to 1000.").waitFor();
+  await page.getByLabel("Limit", { exact: true }).fill("10");
+  await page.getByLabel("Format", { exact: true }).selectOption("csv");
+  await button(page, "Export queries").click();
+  await page.getByText("Query log exported as CSV.").waitFor();
+  await page.getByLabel("Format", { exact: true }).selectOption("ndjson");
+  await button(page, "Export queries").click();
+  await page.getByText("Query log exported as NDJSON.").waitFor();
+  await check(page, "logged queries exported");
   await answers(page, "failing");
   await page.getByText("Could not load the query log").waitFor();
   await check(page, "logged queries that fail");
@@ -832,12 +843,67 @@ async function endOfSession({ context, base, check, label }) {
   await page.getByText("1 pending change", { exact: true }).waitFor();
 }
 
+async function transfers({ context, base, check, label }) {
+  const page = await openAs(context, base, "admin", "/zones/example.net/transfers", label);
+  await heading(page, "example.net Transfers");
+  await button(page, "Add NOTIFY target").click();
+  await page.getByLabel("NOTIFY target 1 address").fill("198.51.100.10");
+  await page.getByLabel("NOTIFY target 1 port").fill("53");
+  await button(page, "Add transfer rule").click();
+  await page.getByLabel("Transfer rule 1 CIDRs").fill("198.51.100.0/24");
+  await page.getByLabel("Notify zone NS records").check();
+  await button(page, "Save transfer configuration").click();
+  await page.getByText("Transfer configuration saved.").waitFor();
+  await button(page, "Send NOTIFY").click();
+  await page.getByText("NOTIFY sent to 1 target(s).").waitFor();
+  await check(page, "primary transfer config");
+
+  await goTo(page, "/zones/new", "New zone");
+  await page.getByLabel("Zone name").fill("sec-flow.example");
+  await page.getByLabel("Zone kind").selectOption("secondary");
+  await page.getByLabel("Primary 1 address").fill("192.0.2.10");
+  await page.getByLabel("ZONEMD validation").selectOption("warn");
+  await button(page, "Create zone").click();
+  await heading(page, "sec-flow.example Records");
+  await page.getByRole("link", { name: "Transfers" }).click();
+  await heading(page, "sec-flow.example Transfers");
+  await page.getByLabel("Minimum refresh").fill("120");
+  await page.getByLabel("Maximum refresh").fill("3600");
+  await button(page, "Save transfer configuration").click();
+  await page.getByText("Transfer configuration saved.").waitFor();
+  await button(page, "Resync now").click();
+  await page.getByText("Zone resynchronization triggered.").waitFor();
+  await check(page, "secondary transfers");
+
+  await goTo(page, "/zones/new", "New zone");
+  await page.getByLabel("Zone name").fill("cat-flow.example");
+  await page.getByLabel("Zone kind").selectOption("catalog");
+  await page.getByLabel("Name servers").fill("ns1.example.net");
+  await page.getByLabel("Contact").fill("hostmaster@example.net");
+  await button(page, "Create zone").click();
+  await heading(page, "cat-flow.example Records");
+  await page.getByRole("link", { name: "Transfers" }).click();
+  await heading(page, "cat-flow.example Transfers");
+  await page.getByLabel("Member zone").fill("member1.example");
+  await page.getByLabel("Group").fill("eu");
+  await button(page, "Add member").click();
+  await page.getByText("Catalog member member1.example saved.").waitFor();
+  await check(page, "catalog members");
+  await button(page, "Remove member member1.example").click();
+  const removeDialog = dialogOf(page, "Remove catalog member");
+  await removeDialog.waitFor();
+  await check(page, "remove catalog member");
+  await button(removeDialog, "Remove member").click();
+  await page.getByText("Catalog member member1.example removed.").waitFor();
+}
+
 export const flows = {
   "sign-in and password": signInAndPassword,
   zones,
   records,
   "reverse zone": reverseZone,
   DNSSEC: dnssec,
+  transfers,
   history,
   accounts,
   "tokens and TSIG keys": tokensAndKeys,

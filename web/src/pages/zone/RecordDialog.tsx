@@ -1,16 +1,22 @@
 import { useCallback, useMemo, useState } from "react";
+import { isInstant } from "../../api/shapes";
 import type { Conflict, RRset } from "../../api/types";
 import { contactPreview } from "../../dns/mailbox";
 import { absolute, nameErrorIn, relative } from "../../dns/names";
 import {
+  allRecordTypes,
+  canonicalType,
   checkValues,
+  customTypeError,
   describeTtl,
   emptyValues,
   formatRecord,
+  hasStructuredForm,
+  isGenericRData,
+  normalizeTxtRecord,
   parseRecord,
   readStored,
   recordType,
-  recordTypes,
   ttlError,
   untouchedFields,
   viewForbiddenTypes,
@@ -26,8 +32,9 @@ import { Notice } from "../../ui/Notice";
 import { Checkbox, SelectField, TextAreaField, TextField } from "../../ui/fields";
 import { useUnsaved, useUnsavedRegistry } from "../../ui/unsaved";
 import { exact, plain, untrusted, type Untrusted } from "../../untrusted";
-import { draftKey, type Draft } from "./drafts";
+import { draftKey, type Draft, type DraftMeta } from "./drafts";
 import { OnlyReads } from "./OnlyReads";
+import { MetadataSummary } from "./ReviewDialog";
 
 interface RecordDialogProps {
   zoneName: Untrusted;
@@ -50,6 +57,8 @@ interface Entry {
   values: Values;
   /** Text the values came from, kept when they were not touched. */
   source: string | undefined;
+  /** True only when accepted as raw RFC 3597 `\# ...` syntax in text mode. */
+  raw?: true;
 }
 
 let lastId = 0;
@@ -74,6 +83,7 @@ function untouchedOf({ type, stored }: Place, { values, source }: Entry): Values
 /** Text of an entry. A stored record that nobody touched stays as it was. */
 function entryText(place: Place, e: Entry): string {
   const { type, zone, stored } = place;
+  if (e.raw && e.source !== undefined) return e.source.trim();
   const untouched = untouchedOf(place, e);
   const whole = Object.keys(e.values).every((key) => untouched[key] !== undefined);
   return whole && e.source !== undefined && stored.records.has(e.source)
@@ -81,13 +91,16 @@ function entryText(place: Place, e: Entry): string {
     : formatRecord(type, e.values, zone, untouched);
 }
 
-/** Text of every entry that has something in it, one per line. */
+/** Text of every entry that has something in it (or came from a stored record such as `TXT ""`), one per line. */
 function entriesText(place: Place, entries: Entry[]): string {
   return entries
-    .filter((e) => Object.values(e.values).some((v) => v !== ""))
+    .filter((e) => e.source !== undefined || Object.values(e.values).some((v) => v !== ""))
     .map((e) => entryText(place, e))
     .join("\n");
 }
+
+/** Sentinel option value in the Type selector for entering an arbitrary RFC 3597 TYPEnnn. */
+const CUSTOM_TYPE = "__custom__";
 
 /** Form to create or change a record set, by fields or as text. */
 export function RecordDialog({
@@ -104,28 +117,79 @@ export function RecordDialog({
   // draw every string with its marks.
   const zone = exact(zoneName);
   const start = draft?.value ?? draft?.base ?? null;
+  const initialType = draft ? canonicalType(draft.type) : "A";
   const [name, setName] = useState("");
-  const [type, setType] = useState(draft?.type ?? "A");
+  const [type, setType] = useState(initialType);
+  const [customType, setCustomType] = useState("");
   const [ttl, setTtl] = useState(String(start?.ttl ?? 3600));
+  const effectiveType = type === CUSTOM_TYPE ? canonicalType(customType) : type;
+  const structured = type !== CUSTOM_TYPE && hasStructuredForm(effectiveType);
   // The form shows what the set had when it opened, whatever happens to it meanwhile.
   const [original] = useState(() => (start?.records ?? []).map((r) => exact(r)));
-  const stored = useMemo(() => readStored(type, draft ? original : []), [type, draft, original]);
-  const [entries, setEntries] = useState<Entry[]>(() =>
-    start === null ? [entry("A")] : original.map((r) => entry(type, r)),
+  const stored = useMemo(
+    () => readStored(effectiveType, draft ? original : []),
+    [effectiveType, draft, original],
   );
-  const [text, setText] = useState<string>();
+  const [entries, setEntries] = useState<Entry[]>(() =>
+    start === null ? [entry("A")] : original.map((r) => entry(initialType, r)),
+  );
+  const [text, setText] = useState<string | undefined>(() =>
+    !hasStructuredForm(initialType) || original.some(isGenericRData)
+      ? original.join("\n")
+      : undefined,
+  );
+  const initialDisabled = draft?.meta?.disabled ?? Boolean(draft?.base?.disabled);
+  const initialComment =
+    draft?.meta?.comment !== undefined
+      ? exact(draft.meta.comment)
+      : draft?.base?.comment === undefined
+        ? ""
+        : exact(draft.base.comment);
+  const initialExpiresAt =
+    draft?.meta?.expires_at !== undefined
+      ? (draft.meta.expires_at ?? "")
+      : (draft?.base?.expires_at ?? "");
+  const initialAutoHints = draft?.meta?.auto_hints ?? Boolean(draft?.base?.auto_hints);
+  const initialSyncPtr = Boolean(draft?.meta?.sync_ptr);
+  const initialWeights = (
+    draft?.meta?.weights !== undefined ? (draft.meta.weights ?? []) : (draft?.base?.weights ?? [])
+  ).join(", ");
+  const [disabled, setDisabled] = useState(initialDisabled);
+  const [comment, setComment] = useState(initialComment);
+  const [expiresAt, setExpiresAt] = useState(initialExpiresAt);
+  const [autoHints, setAutoHints] = useState(initialAutoHints);
+  const [syncPtr, setSyncPtr] = useState(initialSyncPtr);
+  const [weightsText, setWeightsText] = useState(initialWeights);
   const [problems, setProblems] = useState<Record<string, string>>({});
 
-  const definition = recordType(type);
-  const place: Place = { type, zone, stored };
+  const definition = recordType(effectiveType);
+  const place: Place = { type: effectiveType, zone, stored };
   const finalName = draft ? exact(draft.name) : relative(name, zone);
+  const isApexProtected = finalName === "@" && (effectiveType === "SOA" || effectiveType === "NS");
+  const supportsAutoHints = effectiveType === "SVCB" || effectiveType === "HTTPS";
+  const supportsSyncPtr = effectiveType === "A" || effectiveType === "AAAA";
+  const supportsWeights = effectiveType === "A" || effectiveType === "AAAA";
 
   const toText = (): string => entriesText(place, entries);
 
   // What the form had when it opened. A new set starts with the usual values of its type.
-  const untouched = start === null ? entriesText(place, [entry(type)]) : original.join("\n");
+  const untouched =
+    start === null
+      ? structured
+        ? entriesText(place, [entry(effectiveType)])
+        : ""
+      : original.join("\n");
   const recordsTyped = (text ?? toText()).trim() !== untouched.trim();
-  const otherTyped = name !== "" || ttl !== String(start?.ttl ?? 3600);
+  const metaTyped =
+    view === undefined &&
+    (disabled !== initialDisabled ||
+      comment !== initialComment ||
+      expiresAt !== initialExpiresAt ||
+      autoHints !== initialAutoHints ||
+      syncPtr !== initialSyncPtr ||
+      weightsText !== initialWeights);
+  const otherTyped =
+    name !== "" || customType !== "" || ttl !== String(start?.ttl ?? 3600) || metaTyped;
   const losesOn = useCallback(
     ({ search }: { pathname: string; search: string }) =>
       (new URLSearchParams(search).get("view") ?? "").trim() !== (view ?? ""),
@@ -148,37 +212,66 @@ export function RecordDialog({
   const changeType = (next: string) => {
     const change = () => {
       setType(next);
-      setEntries([entry(next)]);
-      setText(undefined);
+      setCustomType("");
+      const nextStructured = next !== CUSTOM_TYPE && hasStructuredForm(next);
+      setEntries([entry(next === CUSTOM_TYPE ? "" : next)]);
+      setText(nextStructured ? undefined : "");
       setProblems({});
     };
     // The fields of a type do not fit another one.
-    if (recordsTyped) ask([`The ${type} records you typed`], change);
-    else change();
+    if (recordsTyped) {
+      ask([`The ${effectiveType || "record"} records you typed`], change);
+    } else {
+      change();
+    }
   };
 
   /** Reads the text form. Reports the first line that does not fit the type. */
-  const readText = (source: string): Entry[] | string => {
+  const readText = (source: string, forFields = false): Entry[] | string => {
     const lines = source.split("\n").filter((l) => l.trim() !== "");
     if (lines.length === 0) return "Enter at least one record.";
-    const read = lines.map((line) => entry(type, line.trim()));
+    if (definition.single && lines.length > 1) {
+      return `${effectiveType} allows only one record.`;
+    }
+    const read = lines.map((line) => entry(effectiveType, line.trim()));
     for (const [i, e] of read.entries()) {
+      if (e.source !== undefined && isGenericRData(e.source)) {
+        if (forFields) {
+          return `Record ${String(i + 1)}: RFC 3597 \\# records can only be edited as text.`;
+        }
+        e.raw = true;
+        continue;
+      }
+      if (effectiveType === "TXT" && !forFields) {
+        if (e.source !== undefined && stored.records.has(e.source)) {
+          e.raw = true;
+          continue;
+        }
+        const normalized = normalizeTxtRecord(e.source ?? "");
+        if (normalized === undefined) {
+          return `Record ${String(i + 1)}: enter valid TXT strings (at most 255 bytes each).`;
+        }
+        e.source = normalized;
+        e.raw = true;
+        continue;
+      }
       const problem =
-        parseRecord(type, e.source ?? "") === undefined
+        parseRecord(effectiveType, e.source ?? "") === undefined
           ? "it is incomplete."
-          : Object.values(checkValues(type, e.values, zone, untouchedOf(place, e)))[0];
+          : Object.values(checkValues(effectiveType, e.values, zone, untouchedOf(place, e)))[0];
       if (problem !== undefined) return `Record ${String(i + 1)}: ${problem}`;
     }
     return read;
   };
 
   const switchMode = (asText: boolean) => {
+    if (!structured) return;
     if (asText) {
       setText(toText());
       setProblems({});
       return;
     }
-    const read = text?.trim() ? readText(text) : [entry(type)];
+    const read = text?.trim() ? readText(text, true) : [entry(effectiveType)];
     if (typeof read === "string") setProblems({ text: read });
     else {
       setEntries(read);
@@ -189,6 +282,10 @@ export function RecordDialog({
 
   const apply = () => {
     const found: Record<string, string> = {};
+    if (!draft && type === CUSTOM_TYPE) {
+      const badType = customTypeError(customType, view !== undefined);
+      if (badType !== undefined) found.customType = badType;
+    }
     if (!draft) {
       const bad =
         finalName === undefined
@@ -197,24 +294,32 @@ export function RecordDialog({
             ? undefined
             : nameErrorIn(zone, finalName, { wildcard: true });
       if (bad !== undefined) found.name = bad;
-      else if (isTaken(draftKey({ name: finalName ?? "", type }))) {
-        found.name = `${finalName ?? ""} already has ${type} records. Edit that set instead.`;
+      else if (
+        found.customType === undefined &&
+        effectiveType !== "" &&
+        isTaken(draftKey({ name: finalName ?? "", type: effectiveType }))
+      ) {
+        found.name = `${finalName ?? ""} already has ${effectiveType} records. Edit that set instead.`;
       }
     }
-    if (view !== undefined && viewForbiddenTypes.has(type)) {
-      found.records = `${type} cannot be overridden in a view.`;
+    if (
+      found.customType === undefined &&
+      view !== undefined &&
+      viewForbiddenTypes.has(effectiveType)
+    ) {
+      found.records = `${effectiveType} cannot be overridden in a view.`;
     }
     const badTtl = ttlError(ttl);
     if (badTtl !== undefined) found.ttl = badTtl;
     let current = entries;
-    if (text !== undefined) {
-      const read = readText(text);
+    if (!structured || text !== undefined) {
+      const read = readText(text ?? "");
       if (typeof read === "string") found.text = read;
       else current = read;
     } else {
       for (const e of entries) {
         for (const [key, problem] of Object.entries(
-          checkValues(type, e.values, zone, untouchedOf(place, e)),
+          checkValues(effectiveType, e.values, zone, untouchedOf(place, e)),
         )) {
           found[`${String(e.id)}.${key}`] = problem;
         }
@@ -225,13 +330,75 @@ export function RecordDialog({
     if (Object.keys(found).length === 0 && new Set(records).size !== records.length) {
       found.records = "The same record appears twice.";
     }
+    const targetBase = conflict ? conflict.current : (draft?.base ?? null);
+    let parsedWeights: number[] | null | undefined;
+    if (view === undefined) {
+      const trimmedExp = expiresAt.trim();
+      if (
+        trimmedExp !== "" &&
+        (trimmedExp.length > 40 ||
+          !trimmedExp.endsWith("Z") ||
+          !isInstant(trimmedExp) ||
+          /^0001-01-01T00:00:00(\.0+)?Z$/.test(trimmedExp))
+      ) {
+        found.expiresAt = "Must be an RFC 3339 UTC timestamp, e.g. 2027-01-01T00:00:00Z.";
+      }
+      if (supportsWeights) {
+        const trimmedW = weightsText.trim();
+        const baseHasWeights = (targetBase?.weights?.length ?? 0) > 0;
+        if (trimmedW === "") {
+          if (baseHasWeights) parsedWeights = null;
+        } else {
+          const parts = trimmedW.split(",").map((p) => p.trim());
+          const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : NaN));
+          if (nums.some((n) => !Number.isInteger(n) || n < 1 || n > 4294967295)) {
+            found.weights = "Enter comma-separated whole numbers from 1 to 4294967295.";
+          } else if (nums.length !== records.length) {
+            found.weights = `Provide one weight per record (${String(records.length)} required).`;
+          } else {
+            parsedWeights = nums;
+          }
+        }
+      }
+    }
     setProblems(found);
     if (Object.keys(found).length > 0 || finalName === undefined) return;
+    let nextMeta: DraftMeta | undefined;
+    if (view === undefined) {
+      const m: DraftMeta = {};
+      if (!isApexProtected && disabled !== Boolean(targetBase?.disabled)) m.disabled = disabled;
+      const baseComment = targetBase?.comment === undefined ? "" : exact(targetBase.comment);
+      if (comment !== baseComment) m.comment = comment;
+      const trimmedExp = expiresAt.trim();
+      const nextExp = trimmedExp === "" ? null : trimmedExp;
+      if (nextExp !== (targetBase?.expires_at ?? null)) m.expires_at = nextExp;
+      if (supportsAutoHints && autoHints !== Boolean(targetBase?.auto_hints)) {
+        m.auto_hints = autoHints;
+      }
+      if (supportsSyncPtr && syncPtr) m.sync_ptr = true;
+      if (supportsWeights && parsedWeights !== undefined) {
+        const baseW = targetBase?.weights ?? null;
+        const weightsSame =
+          parsedWeights === null
+            ? baseW === null || baseW.length === 0
+            : baseW !== null &&
+              baseW.length === parsedWeights.length &&
+              baseW.every((w, i) => w === parsedWeights[i]);
+        const recordsDiffer =
+          targetBase?.records.length !== records.length ||
+          targetBase.records.some((r, i) => exact(r) !== records[i]);
+        if (!weightsSame || (parsedWeights !== null && recordsDiffer)) {
+          m.weights = parsedWeights;
+        }
+      }
+      if (Object.keys(m).length > 0) nextMeta = m;
+    }
     onApply({
       name: untrusted(finalName),
-      type,
-      base: conflict ? conflict.current : (draft?.base ?? null),
+      type: effectiveType,
+      base: targetBase,
       value: { ttl: Number(ttl), records: records.map(untrusted) },
+      ...(nextMeta !== undefined ? { meta: nextMeta } : {}),
     });
   };
 
@@ -296,13 +463,27 @@ export function RecordDialog({
                 label="Type"
                 value={type}
                 onChange={changeType}
-                options={recordTypes
-                  .filter(
-                    (t) =>
-                      t.type !== "SOA" && (view === undefined || !viewForbiddenTypes.has(t.type)),
-                  )
-                  .map((t) => ({ value: t.type, label: `${t.type} · ${t.description}` }))}
+                options={[
+                  ...allRecordTypes
+                    .filter(
+                      (t) =>
+                        t.type !== "SOA" && (view === undefined || !viewForbiddenTypes.has(t.type)),
+                    )
+                    .map((t) => ({ value: t.type, label: `${t.type} · ${t.description}` })),
+                  { value: CUSTOM_TYPE, label: "Other (TYPEnnn) · Generic RFC 3597 type" },
+                ]}
               />
+              {type === CUSTOM_TYPE && (
+                <TextField
+                  code
+                  label="Custom type"
+                  placeholder="TYPE65280"
+                  value={customType}
+                  onChange={setCustomType}
+                  error={problems.customType}
+                  hint="RFC 3597 generic type (TYPE1–TYPE65534) or active RFC type name."
+                />
+              )}
             </>
           )}
           <TextField
@@ -319,22 +500,24 @@ export function RecordDialog({
 
         <div className="records-head">
           <h3>{definition.single ? "Record" : "Records"}</h3>
-          <Checkbox
-            label="Edit as text"
-            checked={text !== undefined}
-            onChange={(checked) => {
-              switchMode(checked);
-            }}
-          />
+          {structured && (
+            <Checkbox
+              label="Edit as text"
+              checked={text !== undefined}
+              onChange={(checked) => {
+                switchMode(checked);
+              }}
+            />
+          )}
         </div>
-        {text !== undefined ? (
+        {!structured || text !== undefined ? (
           <TextAreaField
             label="One record per line"
-            rows={Math.min(12, Math.max(4, text.split("\n").length + 1))}
-            value={text}
+            rows={Math.min(12, Math.max(4, (text ?? "").split("\n").length + 1))}
+            value={text ?? ""}
             onChange={setText}
             error={problems.text}
-            hint="In the form of a zone file, without name, TTL and type."
+            hint="In the form of a zone file (RFC 1035 / RFC 3597), without name, TTL and type."
           />
         ) : (
           <>
@@ -390,6 +573,60 @@ export function RecordDialog({
           </>
         )}
         {problems.records !== undefined && <p className="field-error">{problems.records}</p>}
+        {view === undefined && (
+          <fieldset className="record">
+            <legend>Options and metadata</legend>
+            <div className="form-grid">
+              {!isApexProtected && (
+                <Checkbox
+                  label="Disable this record set (exclude from DNS, DNSSEC and AXFR)"
+                  checked={disabled}
+                  onChange={setDisabled}
+                />
+              )}
+              <TextField
+                label="Comment"
+                placeholder="Optional note for operators"
+                value={comment}
+                onChange={setComment}
+              />
+              <TextField
+                code
+                label="Expires at (UTC)"
+                placeholder="2027-01-01T00:00:00Z"
+                value={expiresAt}
+                onChange={setExpiresAt}
+                error={problems.expiresAt}
+                hint="Optional RFC 3339 instant after which the server removes this record set automatically."
+              />
+              {supportsWeights && (
+                <TextField
+                  code
+                  label="Weighted Round Robin weights"
+                  placeholder="70, 30"
+                  value={weightsText}
+                  onChange={setWeightsText}
+                  error={problems.weights}
+                  hint="Optional comma-separated positive weights, one per record."
+                />
+              )}
+              {supportsAutoHints && (
+                <Checkbox
+                  label="Auto-maintain ipv4hint/ipv6hint from A/AAAA records"
+                  checked={autoHints}
+                  onChange={setAutoHints}
+                />
+              )}
+              {supportsSyncPtr && (
+                <Checkbox
+                  label="Synchronize matching PTR records in hosted reverse zones"
+                  checked={syncPtr}
+                  onChange={setSyncPtr}
+                />
+              )}
+            </div>
+          </fieldset>
+        )}
         <div className="dialog-actions">
           {canEdit && (
             <p className="muted">Nothing is published until you save the pending changes.</p>
@@ -424,7 +661,12 @@ function ConflictNotice({ current }: { current: RRset | null }) {
           </>
         )}
       </p>
-      {current !== null && <Value value={current} />}
+      {current !== null && (
+        <>
+          <Value value={current} />
+          <MetadataSummary meta={current} />
+        </>
+      )}
       <p>Your text is below, as you typed it. Applying it replaces the current value.</p>
     </Notice>
   );

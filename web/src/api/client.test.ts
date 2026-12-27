@@ -4,6 +4,7 @@ import {
   ApiError,
   currentUser,
   currentView,
+  currentZone,
   errorMessage,
   fieldError,
   mayBeDone,
@@ -185,6 +186,37 @@ describe("an answer that is an error", () => {
       new Error("x"),
     ]) {
       expect(currentView(error)).toBeUndefined();
+    }
+  });
+
+  it("has the zone as it is now, when it is one", async () => {
+    const zone = {
+      name: "example.net",
+      kind: "primary",
+      role: "administrator",
+      rrset_count: 2,
+      inactive_rrset_count: 0,
+      serial: 1769860800,
+      updated_at: "2026-12-13T10:00:00Z",
+      dnssec: "unsigned",
+      query_log: { enabled: false, until: null },
+      ecs_enabled: false,
+      stale_challenges: [],
+      content_version: "v1",
+      version: "v2",
+    };
+    const refusal = (status: number, current: unknown, code = "version_conflict") =>
+      failure(status, JSON.stringify({ title: "Changed", code, current }));
+    expect(currentZone(await refusal(412, zone))).toEqual(zone);
+    for (const error of [
+      await refusal(412, null),
+      await refusal(412, { ...zone, serial: "bad" }),
+      await refusal(412, undefined),
+      await refusal(500, zone),
+      await refusal(409, zone, "zone_exists"),
+      new Error("x"),
+    ]) {
+      expect(currentZone(error)).toBeUndefined();
     }
   });
 
@@ -593,4 +625,59 @@ it("does not take a request that the page gave up for an answer that is cut", as
     return Promise.resolve(response);
   });
   await expect(api.me(controller.signal)).rejects.not.toBeInstanceOf(ApiError);
+});
+
+describe("request timeouts and query export", () => {
+  it("maps a hung request timeout to no_answer, keeping uncertain accurate", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    vi.spyOn(transportModule, "transport").mockImplementation(() => new Promise(() => undefined));
+
+    const readPromise = api.me(new AbortController().signal).then(
+      () => undefined,
+      (err: unknown) => err,
+    );
+    await vi.advanceTimersByTimeAsync(60_000);
+    const readError = await readPromise;
+    expect(readError).toBeInstanceOf(ApiError);
+    expect((readError as ApiError).code).toBe("no_answer");
+    expect(mayBeDone(readError)).toBe(false);
+
+    const writePromise = api.saveBatch("example.net", []).then(
+      () => undefined,
+      (err: unknown) => err,
+    );
+    await vi.advanceTimersByTimeAsync(60_000);
+    const writeError = await writePromise;
+    expect(writeError).toBeInstanceOf(ApiError);
+    expect((writeError as ApiError).code).toBe("no_answer");
+    expect(mayBeDone(writeError)).toBe(true);
+  });
+
+  it("supports custom status timeout and exports queries as NDJSON and CSV", async () => {
+    const spy = vi
+      .spyOn(transportModule, "transport")
+      .mockResolvedValueOnce(
+        new Response('{"name":"www.example.net"}\n', {
+          status: 200,
+          headers: { "Content-Type": "application/x-ndjson; charset=utf-8" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response("time,zone\n2026-01-31T12:00:00Z,example.net\n", {
+          status: 200,
+          headers: { "Content-Type": "text/csv; charset=utf-8" },
+        }),
+      );
+    const ndjson = await api.exportQueries({ format: "ndjson", zone: "example.net", limit: 25 });
+    expect(ndjson).toContain("www.example.net");
+    expect(spy.mock.calls[0]?.[0]).toBe(
+      "/api/v1/query-log/export?format=ndjson&zone=example.net&limit=25",
+    );
+    const csv = await api.exportQueries({ format: "csv", transport: "udp" });
+    expect(csv).toContain("time,zone");
+    expect(spy.mock.calls[1]?.[0]).toBe("/api/v1/query-log/export?format=csv&transport=udp");
+  });
 });

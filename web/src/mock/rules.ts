@@ -1,22 +1,24 @@
 import type { Change, Finding } from "./shapes";
+import { ipBytesKey, parseIPRecord } from "../dns/ip";
 import { absolute, nameError, relative } from "../dns/names";
 import {
+  canonicalType,
   checkValues,
+  isEditableType,
+  isGenericRData,
   parseRecord,
-  recordTypes,
   ttlError,
   viewForbiddenTypes,
 } from "../dns/records";
 import { setKey, viewSet, viewSetIn, type StoredView, type StoredZone } from "./state";
 
-const editable = new Set(recordTypes.map((t) => t.type));
-
 function checkChange(zone: string, change: Change, index: number, namedView: boolean): Finding[] {
   const { name, type } = change;
+  const canon = canonicalType(type);
   const at = (field: string, detail: string): Finding => ({ index, field, name, type, detail });
-  if (!editable.has(change.type)) return [at("type", `${change.type} cannot be edited.`)];
-  if (namedView && viewForbiddenTypes.has(change.type)) {
-    return [at("type", `${change.type} cannot be overridden in a view.`)];
+  if (!isEditableType(canon)) return [at("type", `${change.type} cannot be edited.`)];
+  if (namedView && viewForbiddenTypes.has(canon)) {
+    return [at("type", `${canon} cannot be overridden in a view.`)];
   }
   const problems: Finding[] = [];
   const badName = change.name === "@" ? undefined : nameError(change.name, { wildcard: true });
@@ -26,15 +28,18 @@ function checkChange(zone: string, change: Change, index: number, namedView: boo
   if (badTtl !== undefined) problems.push(at("ttl", badTtl));
   const { records } = change;
   if (records.length === 0) problems.push(at("records", "A record set has at least one record."));
-  if (new Set(records).size !== records.length) {
+  const canonicalRecords = records.map((r) => {
+    const bytes = parseIPRecord(canon, r);
+    return bytes === undefined ? r : ipBytesKey(bytes);
+  });
+  if (new Set(canonicalRecords).size !== canonicalRecords.length) {
     problems.push(at("records", "The same record appears twice."));
   }
   for (const record of records) {
-    const values = parseRecord(change.type, record);
+    if (isGenericRData(record)) continue;
+    const values = parseRecord(canon, record);
     const problem =
-      values === undefined
-        ? "incomplete"
-        : Object.values(checkValues(change.type, values, zone))[0];
+      values === undefined ? "incomplete" : Object.values(checkValues(canon, values, zone))[0];
     if (problem !== undefined) problems.push(at("records", `"${record}": ${problem}`));
   }
   return problems;

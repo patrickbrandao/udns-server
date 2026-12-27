@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { api, ApiError, mayBeDone } from "../../api/client";
 import { isProblem } from "../../api/problem";
-import type { Denial, Dnssec, DnssecAction, DnssecKey, DsRecord } from "../../api/types";
+import type { Denial, Dnssec, DnssecAction, DnssecKey, DsRecord, Zone } from "../../api/types";
 import { useResource } from "../../hooks/useResource";
 import { ResourceView } from "../../ui/Async";
 import { Button } from "../../ui/Button";
@@ -87,9 +87,12 @@ const keyStates: Record<DnssecKey["state"], string> = {
   spare: "Not in use",
 };
 
+const cleanupActions = new Set<DnssecAction>(["disable", "cancel", "confirm-ds-removed"]);
+
 /** State of the signatures of a zone, DS for the registrar and the guided processes. */
 export function DnssecPage() {
   const { zone, canAdminister, reload } = useZone();
+  const isPrimary = zone.kind === "primary";
   const notify = useNotify();
   const resource = useResource(`dnssec/${keyOf(zone.name)}`, (signal) =>
     api.dnssec(zone.name, signal),
@@ -122,191 +125,218 @@ export function DnssecPage() {
 
   return (
     <ResourceView what="the DNSSEC state" resource={resource}>
-      {(state) => (
-        <div className="stack-wide">
-          <StateNotice state={state} />
-          {state.warnings.length > 0 && (
-            <Notice tone="warning" title={state.warnings.length === 1 ? "Warning" : "Warnings"}>
-              {state.warnings.map((warning, i) => (
-                <p key={i}>
-                  <Data sentence value={warning.detail} />
-                </p>
-              ))}
-            </Notice>
-          )}
-          {canAdminister && <Actions state={state} onAsk={ask} />}
-          {state.state === "rolling" && <Steps state={state} />}
-          {state.ds.length > 0 && <DsSection state={state} zone={zone.name} />}
-          {state.keys.length > 0 && (
-            <section aria-labelledby="keys">
-              <h2 id="keys">Keys</h2>
-              <Table label="Keys" columns={["Key tag", "State", "Created", "DNSKEY data"]}>
-                {state.keys.map((key) => (
-                  <Row key={`${String(key.key_tag)}-${key.dnskey}`}>
-                    <HeaderCell className="code">{key.key_tag}</HeaderCell>
-                    <Cell label="State">{keyStates[key.state]}</Cell>
-                    <Cell label="Created">
-                      <Time value={key.created_at} />
-                    </Cell>
-                    <Cell label="DNSKEY data">
-                      <code>
-                        <Data value={key.dnskey} />
-                      </code>{" "}
-                      <CopyButton
-                        what={`DNSKEY data of the key ${String(key.key_tag)}`}
-                        text={key.dnskey}
-                      />
-                    </Cell>
-                  </Row>
+      {(state) => {
+        const visibleActions = isPrimary
+          ? state.allowed_actions
+          : state.state === "unsigned"
+            ? []
+            : state.allowed_actions.filter((action) => cleanupActions.has(action));
+        const canAct = canAdminister && visibleActions.length > 0;
+        const canConfirm =
+          question !== undefined &&
+          canAdminister &&
+          (isPrimary || (state.state !== "unsigned" && cleanupActions.has(question.action)));
+        return (
+          <div className="stack-wide">
+            <StateNotice state={state} kind={zone.kind} />
+            {state.warnings.length > 0 && (
+              <Notice tone="warning" title={state.warnings.length === 1 ? "Warning" : "Warnings"}>
+                {state.warnings.map((warning, i) => (
+                  <p key={i}>
+                    <Data sentence value={warning.detail} />
+                  </p>
                 ))}
-              </Table>
-              <p className="muted">
-                Proof that a name does not exist: {state.denial === "nsec" ? "NSEC" : "NSEC3"}
-                {state.next_denial !== null &&
-                  `, until ${state.next_denial === "nsec" ? "NSEC" : "NSEC3"} is ready`}
-                . Some registrars ask for the DNSKEY data of a key instead of the DS.
-              </p>
-            </section>
-          )}
-          {question && (
-            <ConfirmDialog
-              title={question.title}
-              action={lostPrivate ? "Proceed without the private key" : question.button}
-              failure="Could not change DNSSEC"
-              look={lostPrivate ? "danger" : question.look}
-              allowed={canAdminister}
-              onClose={() => {
-                setQuestion(undefined);
-                setSecretMissing(false);
-                setLostPrivate(false);
-              }}
-              onRead={() => {
-                resource.reload();
-                reload();
-              }}
-              onConfirm={async () => {
-                const canRecover =
-                  question.action === "confirm-ds" || question.action === "confirm-ds-removed";
-                let next;
-                try {
-                  const isRsa = algorithm === "8" || algorithm === "10";
-                  const algNum = Number(algorithm) as 8 | 10 | 13 | 14 | 15 | 16;
-                  const bitsNum = Number(keyBits) as 2048 | 3072 | 4096;
-                  next = await api.dnssecAction(zone.name, question.action, state.version, {
-                    ...(question.asks === "denial" || question.asks === "enable" ? { denial } : {}),
-                    ...(question.asks === "enable" && algNum !== 13 ? { algorithm: algNum } : {}),
-                    ...(question.asks === "roll" &&
-                    state.keys[0]?.algorithm !== undefined &&
-                    algNum !== state.keys[0].algorithm
-                      ? { algorithm: algNum }
-                      : {}),
-                    ...((question.asks === "enable" || question.asks === "roll") && isRsa
-                      ? { algorithm: algNum, key_bits: bitsNum }
-                      : {}),
-                    ...(question.asks === "ds_ttl" ? { ds_ttl: Number(dsTtl) } : {}),
-                    ...(canRecover && lostPrivate ? { lost_private: true } : {}),
-                  });
-                } catch (error) {
-                  if (
-                    canRecover &&
-                    error instanceof ApiError &&
-                    isProblem(error.problem, "secret_missing")
-                  ) {
-                    setSecretMissing(true);
-                  }
-                  if (mayBeDone(error)) resource.drop();
-                  throw error;
-                }
-                resource.replace(next);
-                reload();
-                setQuestion(undefined);
-                setSecretMissing(false);
-                setLostPrivate(false);
-                notify(
-                  question.action === "enable" && next.next_step !== "publish_ds"
-                    ? "The zone is signed. The DS appears after the waiting period."
-                    : question.done,
-                );
-              }}
-            >
-              {question.body}
-              {(question.asks === "denial" || question.asks === "enable") && (
-                <>
-                  {state.warnings
-                    .filter((warning) => warning.field === "denial")
-                    .map((warning, i) => (
-                      <Notice key={i} tone="warning">
-                        <p>
-                          <Data sentence value={warning.detail} />
-                        </p>
-                      </Notice>
-                    ))}
-                  <Radios
-                    legend="Proof that a name does not exist"
-                    value={denial}
-                    options={denials}
-                    onChange={(value) => {
-                      setDenial(value as Denial);
-                    }}
-                  />
-                </>
-              )}
-              {(question.asks === "enable" || question.asks === "roll") && (
-                <>
-                  <SelectField
-                    label="Algorithm"
-                    value={algorithm}
-                    options={algorithms}
-                    onChange={setAlgorithm}
-                  />
-                  {(algorithm === "8" || algorithm === "10") && (
-                    <SelectField
-                      label="RSA key size"
-                      value={keyBits}
-                      options={rsaKeyBits}
-                      onChange={setKeyBits}
-                    />
-                  )}
-                </>
-              )}
-              {question.asks === "ds_ttl" && (
-                <SelectField
-                  label="TTL of the DS in the parent zone"
-                  hint="If you do not know it, keep 24 hours."
-                  value={dsTtl}
-                  options={dsTtls}
-                  onChange={setDsTtl}
-                />
-              )}
-              {secretMissing && canAdminister && (
-                <div className="stack">
-                  <Notice tone="warning" title="Private key permanently lost?">
-                    <p>
-                      {question.action === "confirm-ds"
-                        ? "Wait if another server still has the key. Only if the private key is permanently lost in every server and the registrar already has the DS shown on this page, you can proceed without waiting for it. Otherwise validating resolvers will refuse the zone."
-                        : "Wait if another server still has the key. Only if the private key is permanently lost in every server and no DS remains at the registrar, you can proceed without waiting for it. Otherwise validating resolvers will refuse the zone."}
-                    </p>
-                  </Notice>
-                  <Checkbox
-                    label={
-                      question.action === "confirm-ds"
-                        ? "The private key is permanently lost in every server, and the DS is already updated at the registrar"
-                        : "The private key is permanently lost in every server, and no DS remains at the registrar"
+              </Notice>
+            )}
+            {canAct && (
+              <Actions state={{ ...state, allowed_actions: visibleActions }} onAsk={ask} />
+            )}
+            {state.state === "rolling" && <Steps state={state} />}
+            {state.ds.length > 0 && <DsSection state={state} zone={zone.name} />}
+            {state.keys.length > 0 && (
+              <section aria-labelledby="keys">
+                <h2 id="keys">Keys</h2>
+                <Table label="Keys" columns={["Key tag", "State", "Created", "DNSKEY data"]}>
+                  {state.keys.map((key) => (
+                    <Row key={`${String(key.key_tag)}-${key.dnskey}`}>
+                      <HeaderCell className="code">{key.key_tag}</HeaderCell>
+                      <Cell label="State">{keyStates[key.state]}</Cell>
+                      <Cell label="Created">
+                        <Time value={key.created_at} />
+                      </Cell>
+                      <Cell label="DNSKEY data">
+                        <code>
+                          <Data value={key.dnskey} />
+                        </code>{" "}
+                        <CopyButton
+                          what={`DNSKEY data of the key ${String(key.key_tag)}`}
+                          text={key.dnskey}
+                        />
+                      </Cell>
+                    </Row>
+                  ))}
+                </Table>
+                <p className="muted">
+                  Proof that a name does not exist: {state.denial === "nsec" ? "NSEC" : "NSEC3"}
+                  {state.next_denial !== null &&
+                    `, until ${state.next_denial === "nsec" ? "NSEC" : "NSEC3"} is ready`}
+                  . Some registrars ask for the DNSKEY data of a key instead of the DS.
+                </p>
+              </section>
+            )}
+            {question && (
+              <ConfirmDialog
+                title={question.title}
+                action={lostPrivate ? "Proceed without the private key" : question.button}
+                failure="Could not change DNSSEC"
+                look={lostPrivate ? "danger" : question.look}
+                allowed={canConfirm}
+                onClose={() => {
+                  setQuestion(undefined);
+                  setSecretMissing(false);
+                  setLostPrivate(false);
+                }}
+                onRead={() => {
+                  resource.reload();
+                  reload();
+                }}
+                onConfirm={async () => {
+                  const canRecover =
+                    question.action === "confirm-ds" || question.action === "confirm-ds-removed";
+                  let next;
+                  try {
+                    const isRsa = algorithm === "8" || algorithm === "10";
+                    const algNum = Number(algorithm) as 8 | 10 | 13 | 14 | 15 | 16;
+                    const bitsNum = Number(keyBits) as 2048 | 3072 | 4096;
+                    next = await api.dnssecAction(zone.name, question.action, state.version, {
+                      ...(question.asks === "denial" || question.asks === "enable"
+                        ? { denial }
+                        : {}),
+                      ...(question.asks === "enable" && algNum !== 13 ? { algorithm: algNum } : {}),
+                      ...(question.asks === "roll" &&
+                      state.keys[0]?.algorithm !== undefined &&
+                      algNum !== state.keys[0].algorithm
+                        ? { algorithm: algNum }
+                        : {}),
+                      ...((question.asks === "enable" || question.asks === "roll") && isRsa
+                        ? { algorithm: algNum, key_bits: bitsNum }
+                        : {}),
+                      ...(question.asks === "ds_ttl" ? { ds_ttl: Number(dsTtl) } : {}),
+                      ...(canRecover && lostPrivate ? { lost_private: true } : {}),
+                    });
+                  } catch (error) {
+                    if (
+                      canRecover &&
+                      error instanceof ApiError &&
+                      isProblem(error.problem, "secret_missing")
+                    ) {
+                      setSecretMissing(true);
                     }
-                    checked={lostPrivate}
-                    onChange={setLostPrivate}
+                    if (mayBeDone(error)) resource.drop();
+                    throw error;
+                  }
+                  resource.replace(next);
+                  reload();
+                  setQuestion(undefined);
+                  setSecretMissing(false);
+                  setLostPrivate(false);
+                  notify(
+                    question.action === "enable" && next.next_step !== "publish_ds"
+                      ? "The zone is signed. The DS appears after the waiting period."
+                      : question.done,
+                  );
+                }}
+              >
+                {question.body}
+                {(question.asks === "denial" || question.asks === "enable") && (
+                  <>
+                    {state.warnings
+                      .filter((warning) => warning.field === "denial")
+                      .map((warning, i) => (
+                        <Notice key={i} tone="warning">
+                          <p>
+                            <Data sentence value={warning.detail} />
+                          </p>
+                        </Notice>
+                      ))}
+                    <Radios
+                      legend="Proof that a name does not exist"
+                      value={denial}
+                      options={denials}
+                      onChange={(value) => {
+                        setDenial(value as Denial);
+                      }}
+                    />
+                  </>
+                )}
+                {(question.asks === "enable" || question.asks === "roll") && (
+                  <>
+                    <SelectField
+                      label="Algorithm"
+                      value={algorithm}
+                      options={algorithms}
+                      onChange={setAlgorithm}
+                    />
+                    {(algorithm === "8" || algorithm === "10") && (
+                      <SelectField
+                        label="RSA key size"
+                        value={keyBits}
+                        options={rsaKeyBits}
+                        onChange={setKeyBits}
+                      />
+                    )}
+                  </>
+                )}
+                {question.asks === "ds_ttl" && (
+                  <SelectField
+                    label="TTL of the DS in the parent zone"
+                    hint="If you do not know it, keep 24 hours."
+                    value={dsTtl}
+                    options={dsTtls}
+                    onChange={setDsTtl}
                   />
-                </div>
-              )}
-            </ConfirmDialog>
-          )}
-        </div>
-      )}
+                )}
+                {secretMissing && canConfirm && (
+                  <div className="stack">
+                    <Notice tone="warning" title="Private key permanently lost?">
+                      <p>
+                        {question.action === "confirm-ds"
+                          ? "Wait if another server still has the key. Only if the private key is permanently lost in every server and the registrar already has the DS shown on this page, you can proceed without waiting for it. Otherwise validating resolvers will refuse the zone."
+                          : "Wait if another server still has the key. Only if the private key is permanently lost in every server and no DS remains at the registrar, you can proceed without waiting for it. Otherwise validating resolvers will refuse the zone."}
+                      </p>
+                    </Notice>
+                    <Checkbox
+                      label={
+                        question.action === "confirm-ds"
+                          ? "The private key is permanently lost in every server, and the DS is already updated at the registrar"
+                          : "The private key is permanently lost in every server, and no DS remains at the registrar"
+                      }
+                      checked={lostPrivate}
+                      onChange={setLostPrivate}
+                    />
+                  </div>
+                )}
+              </ConfirmDialog>
+            )}
+          </div>
+        );
+      }}
     </ResourceView>
   );
 }
 
-function StateNotice({ state }: { state: Dnssec }) {
+function StateNotice({ state, kind }: { state: Dnssec; kind: Zone["kind"] }) {
+  if (kind !== "primary" && state.state === "unsigned") {
+    return (
+      <Notice tone="info" title="Local DNSSEC signing does not apply to this zone">
+        <p>
+          {kind === "catalog"
+            ? "Catalog zones do not use local DNSSEC signing (RFC 9432)."
+            : "Secondary zones serve transferred records verbatim and do not sign locally."}
+        </p>
+      </Notice>
+    );
+  }
   switch (state.state) {
     case "unsigned":
       return (

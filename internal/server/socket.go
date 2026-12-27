@@ -65,11 +65,6 @@ type socketOptions struct {
 	tcpFastOpen bool
 }
 
-// openUDP opens a UDP socket with default hardened options.
-func openUDP(ctx context.Context, addr netip.AddrPort) (*net.UDPConn, error) {
-	return openUDPWithOpts(ctx, addr, socketOptions{})
-}
-
 // openUDPWithOpts opens a UDP socket hardened against PMTU fragmentation with optional
 // SO_REUSEPORT, IP_FREEBIND, and configurable SO_RCVBUF/SO_SNDBUF (specs/005, F16, D-0063).
 func openUDPWithOpts(ctx context.Context, addr netip.AddrPort, opts socketOptions) (*net.UDPConn, error) {
@@ -84,7 +79,9 @@ func openUDPWithOpts(ctx context.Context, addr netip.AddrPort, opts socketOption
 	lc := net.ListenConfig{Control: func(_, _ string, raw syscall.RawConn) error {
 		return control(raw, func(fd int) error {
 			if opts.reusePort {
-				_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, optReusePort, 1)
+				if err := syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, optReusePort, 1); err != nil {
+					return err
+				}
 			}
 			_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, rcvBuf)
 			_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, sndBuf)

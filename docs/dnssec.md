@@ -90,7 +90,9 @@ curl -X POST https://ns1.example.net/api/v1/zones/example.com/dnssec/enable \
   with `secret_missing` (or `dnssec_waiting` while a key roll cannot finish signing) so the server never drops a key that
   only arrived late. Once an administrator has verified that the DS was replaced or removed at the registrar, sending
   `"lost_private": true` in the body of `confirm-ds` or `confirm-ds-removed` lets the zone recover and leave the lost key
-  behind. **Only use `lost_private: true` after the registrar change is live, or validating resolvers will refuse the zone.**
+  behind. During an algorithm rollover (or when a different-algorithm spare key also has a lost private part), discarded
+  keys complete retirement after `wait_ds_ttl` without waiting for `wait_alg_retire` because no server can sign with them
+  any longer. **Only use `lost_private: true` after the registrar change is live, or validating resolvers will refuse the zone.**
 
 ## Waits
 
@@ -109,6 +111,14 @@ Too short a wait takes the zone away from everyone who checks DNSSEC, so the wai
   right, or wrong, neither shortens a wait nor makes it longer.
 - **A restart does not begin a wait again.** The time that was counted is kept in the database every minute and when the
   server stops. The time while the server is stopped does not count.
+- **In a P2P group, algorithm rollover waits across every server and every view.** Step 1→2 waits for all peers to sign
+  the default zone and all named views with the new algorithm for `TTL_max + D_prop`; Step 2→3 waits for all peers to
+  publish the new key in the served apex `DNSKEY` RRset of every view for `TTL_DNSKEY + D_prop` before showing the new DS
+  or allowing `confirm-ds`; and Step 4→5 waits for all peers (synchronized past the DS removal batch) to withdraw the old
+  key from the served apex `DNSKEY` RRset of every view for `TTL_DNSKEY + D_prop` before deleting the old key. Peer
+  tracking pauses across disconnects and resets if publication state changes. During a rolling upgrade where a peer runs
+  an older minor release that does not report published `DNSKEY` records yet, Step 2→3 and Step 4→5 pause safely with an
+  operational warning until every peer is upgraded.
 - **The end of DNSSEC waits for the two TTLs, one after the other.** A resolver that checks the DNSKEY records with the DS, a
   moment before that one is gone, goes on asking for signatures until the DNSKEY records are gone too.
 - The TTL of the DS is the one that the zone above gives, and not one of yours. `dig DS example.com` at a server of the zone above shows
@@ -170,6 +180,20 @@ the program, when it starts and every hour, and says in the log:
 | `the clock of the system jumped` | warn | it moved more than a minute by itself, and the signatures that need it are made again |
 
 Use a time service, such as `chrony` or `systemd-timesyncd`, and let the server start after the clock is right.
+
+## Managed ZONEMD, Weighted Round Robin, and Auto-PTR
+
+- **Managed `ZONEMD` (RFC 8976):** When a signed Primary zone contains an apex `ZONEMD` record, the signer computes the
+  digest over the complete signed zone (`DNSKEY`, `NSEC`/`NSEC3`, `NSEC3PARAM`, and all non-`ZONEMD` `RRSIG`s) and signs
+  the updated `ZONEMD` RRset last so downstream secondaries validating `ZONEMD` (`zonemd_validation: enforce`) accept the
+  signed zone across both initial transfers and signature renewals.
+- **Weighted Round Robin:** Every single-record candidate of a weighted `A` or `AAAA` RRset is pre-signed and
+  renewed alongside the zone's normal signatures. Query responses pick one candidate and emit its pre-signed `RRSIG`
+  without on-the-fly signing.
+- **Disabled records:** RRsets marked `disabled` are excluded from the signed zone, from the `NSEC`/`NSEC3` chain, and
+  from `AXFR` transfers.
+- **Auto-PTR mutual exclusion:** Dynamic `Auto-PTR` synthesis is restricted to unsigned reverse zones (`in-addr.arpa` /
+  `ip6.arpa`). Enabling DNSSEC on a zone with `auto_ptr` enabled, or enabling `auto_ptr` on a signed zone, is refused.
 
 ## What to watch
 

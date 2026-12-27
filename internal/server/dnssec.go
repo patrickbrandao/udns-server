@@ -59,6 +59,10 @@ type DNSSECStatus struct {
 	// CappedTTL is the largest stored TTL of the zone above dnssec.MaxTTL (4 days), or zero when
 	// none exceeds it or the zone is unsigned.
 	CappedTTL uint32
+	// PeerPublishedUnsupported is true while an Algorithm Rollover transition (Step 2->3, Step 4->5,
+	// or retirement of a different-algorithm spare key) is waiting on a remote peer running an older
+	// minor version that omits msgHave.Published (D-0034).
+	PeerPublishedUnsupported bool
 }
 
 // KeyStatus is what is shown of a key.
@@ -155,6 +159,11 @@ func (s *Signer) Status(zone store.Key) (DNSSECStatus, error) {
 		if signed != nil && denialOf(signed) != d.Denial {
 			out.Denial, out.NextDenial = denialOf(signed), d.Denial
 		}
+		if s.group != nil && ((out.Step == StepWaitZone && s.isAlgRollover(z.Key, d)) || out.Step == StepWaitAlgRetire || hasActiveDiffAlgSpare(d)) {
+			if pg, ok := s.group.(publishedCapabilityGroup); ok && pg.HasLegacyPeerWithoutPublished() {
+				out.PeerPublishedUnsupported = true
+			}
+		}
 	}
 	if d.State != store.DNSSECUnsigned && z.Zone != nil {
 		for i := range z.Zone.NumNames() {
@@ -167,6 +176,10 @@ func (s *Signer) Status(zone store.Key) (DNSSECStatus, error) {
 	}
 	for _, a := range []store.DNSSECAction{store.EnableDNSSEC, store.ConfirmDS, store.RollDNSSECKey, store.CancelDNSSEC, store.DisableDNSSEC,
 		store.ConfirmDSRemoved, store.SetDenial} {
+		if z.Kind != "" && z.Kind != store.ZoneKindPrimary &&
+			(a == store.EnableDNSSEC || a == store.ConfirmDS || a == store.RollDNSSECKey || a == store.SetDenial) {
+			continue
+		}
 		if a == store.RollDNSSECKey && len(d.Keys) >= store.MaxDNSSECKeys {
 			continue
 		}
@@ -208,6 +221,23 @@ func denialOf(z *dnssec.Zone) store.Denial {
 	return store.DenialNSEC3
 }
 
+// hasActiveDiffAlgSpare reports whether d is in DNSSECActive with at least one different-algorithm
+// KeySpare (whose private part was not permanently lost), whose final cleanup requires P2P
+// Group.Unpublished coordination (RFC 4035 §2.2 / RFC 6781 §4.1.4).
+func hasActiveDiffAlgSpare(d *store.DNSSEC) bool {
+	if d == nil || d.State != store.DNSSECActive || len(d.Keys) < 2 {
+		return false
+	}
+	inAlg := d.Keys[0].Algorithm
+	for i := range d.Keys[1:] {
+		k := &d.Keys[i+1]
+		if k.Role == store.KeySpare && !k.PrivateLost && k.Algorithm != inAlg {
+			return true
+		}
+	}
+	return false
+}
+
 // Change takes a step that an administrator asks for. c has no NewKey: it is made here. The errors are the ones
 // of the store, and a *WaitError for a DS that is confirmed too early. store.FinishDNSSEC is not for who asks: it
 // is taken when its wait ends.
@@ -215,6 +245,10 @@ func (s *Signer) Change(ctx context.Context, c store.DNSSECChange) (store.Result
 	z, err := s.secureZone(c.Zone)
 	if err != nil {
 		return store.Result{}, err
+	}
+	if z.Kind != "" && z.Kind != store.ZoneKindPrimary &&
+		(c.Action == store.EnableDNSSEC || c.Action == store.ConfirmDS || c.Action == store.RollDNSSECKey || c.Action == store.SetDenial) {
+		return store.Result{}, fmt.Errorf("%s: DNSSEC %s is not allowed on %s zone: %w", c.Zone, c.Action, z.Kind, store.ErrDNSSECState)
 	}
 	switch c.Action {
 	case store.FinishDNSSEC:
@@ -244,21 +278,63 @@ func (s *Signer) Change(ctx context.Context, c store.DNSSECChange) (store.Result
 		if err != nil {
 			return store.Result{}, err
 		}
+		defer key.Clear()
 		privBytes := key.Secret()
 		defer clear(privBytes)
 		c.NewKey = store.NewDNSSECKey{Algorithm: key.Public().Algorithm(), PublicKey: key.Public().AppendData(nil), Private: store.Private(privBytes)}
-	case store.ConfirmDS:
-		// With another Base, what was read is not what the store has, and it says so.
-		if c.Base == z.DNSSEC.Version && z.DNSSEC.Allows(c.Action) && !s.recoveringLostPrivate(&z, c.LostPrivate) {
-			if step, left, until := s.stepOf(&z); isPreDSWait(step) {
-				return store.Result{}, &WaitError{Left: left, Until: until}
+	case store.ConfirmDS, store.ConfirmDSRemoved:
+		if c.Action == store.ConfirmDS {
+			// With another Base, what was read is not what the store has, and it says so.
+			if c.Base == z.DNSSEC.Version && z.DNSSEC.Allows(c.Action) && !s.recoveringLostPrivate(&z, c.LostPrivate) {
+				if step, left, until := s.stepOf(&z); isPreDSWait(step) {
+					return store.Result{}, &WaitError{Left: left, Until: until}
+				}
+			}
+		}
+		if !awaitingFirstDS(&z.DNSSEC) {
+			all := s.store.SecureZones()
+			def := defaultZoneKey(c.Zone)
+			for i := range z.DNSSEC.Keys {
+				k := &z.DNSSEC.Keys[i]
+				if k.Role != store.KeySpare {
+					continue
+				}
+				// Never mark same-algorithm spares (their algorithm is already published & signed
+				// by d.Keys[0], and a cached DS for k must continue validating).
+				if len(z.DNSSEC.Keys) > 0 && k.Algorithm == z.DNSSEC.Keys[0].Algorithm {
+					continue
+				}
+				withdrawnLocal := s.isSpareWithdrawn(c.Zone, k)
+				publishedNow := anyViewPublishesKey(all, &z, k)
+				curPub := s.keyPublishedInZoneViews(def, k, z.Served, all)
+				phaseAActive := curPub || s.diffAlgSpareNeedsDNSKEY(def, &z.DNSSEC, k, curPub)
+				// Only mark FromSpare for unpublished/withdrawn different-algorithm spares
+				// (excluding Phase-A spares whose DS may be cached, even if z.Served is currently withheld).
+				if (withdrawnLocal || !phaseAActive) && !slices.Contains(c.FromSpareKeys, k.ID) {
+					c.FromSpareKeys = append(c.FromSpareKeys, k.ID)
+				}
+				if !withdrawnLocal || publishedNow {
+					continue
+				}
+				// Only replicate Withdrawn once Phase B (spareRetireDone) has completed — and in a P2P
+				// group also Phase A (spareSignDuration) — so peers without local spareret/<id> cannot
+				// stop signing or execute FinishDNSSEC before cached DNSKEYs expire.
+				if !s.spareRetireDone(c.Zone, k, all) || (s.group != nil && s.waited(def, spareWait(k)) < spareSignDuration(&z.DNSSEC)) {
+					continue
+				}
+				if !slices.Contains(c.WithdrawnKeys, k.ID) {
+					c.WithdrawnKeys = append(c.WithdrawnKeys, k.ID)
+				}
 			}
 		}
 	}
 	res, err := s.store.ChangeDNSSEC(ctx, c)
 	if err == nil {
-		// Start counting any new wait right away so wait_until is stable from the first answer.
-		s.count(s.store.SecureZones())
+		// Start counting and persist any new/latched wait right away so wait_until and
+		// withdrawn-key markers survive restarts immediately.
+		if changed, _ := s.count(s.store.SecureZones()); changed {
+			s.save(ctx)
+		}
 	}
 	return res, err
 }
@@ -266,7 +342,7 @@ func (s *Signer) Change(ctx context.Context, c store.DNSSECChange) (store.Result
 // recoveringLostPrivate reports whether ConfirmDS with LostPrivate is recovering a zone whose old
 // key lost its private part, making wait_zone_ttl unable to advance (D-0053, task 123).
 func (s *Signer) recoveringLostPrivate(z *store.SecureZone, lostPrivate bool) bool {
-	if !lostPrivate || len(z.DNSSEC.Keys) < 2 || z.DNSSEC.Keys[0].PrivateMissing {
+	if !lostPrivate || len(z.DNSSEC.Keys) < 2 || z.DNSSEC.Keys[0].PrivateMissing || z.DNSSEC.Keys[0].PrivateLost {
 		return false
 	}
 	curZone := z.Served
@@ -274,6 +350,6 @@ func (s *Signer) recoveringLostPrivate(z *store.SecureZone, lostPrivate bool) bo
 		curZone = z.Zone
 	}
 	return slices.ContainsFunc(z.DNSSEC.Keys[1:], func(k store.DNSSECKey) bool {
-		return k.PrivateMissing && s.mayHaveDS(z.Key, &z.DNSSEC, &k, curZone)
+		return (k.PrivateMissing || k.PrivateLost) && s.mayHaveDS(z.Key, &z.DNSSEC, &k, curZone)
 	})
 }

@@ -325,7 +325,7 @@ func TestTokens(t *testing.T) {
 	}
 	x.do(call{method: get, path: "/tokens", token: made.text("secret")}).want(403, "credential_not_accepted")
 	all := create(scope("all", object{"zones": nil})).want(201, "")
-	if view, _ := all.body["token"].(object); view["zones"] != nil {
+	if view, _ := all.body["token"].(object); view["zones"] != nil || view["expires_at"] != nil {
 		t.Errorf("created: %v", view)
 	}
 	x.do(call{method: get, path: "/me", token: all.text("secret")}).want(200, "")
@@ -349,8 +349,13 @@ func TestTokens(t *testing.T) {
 		{object{"acme_only": true, "acme_name": "."}, "acme_name: Must be a complete name, or null."},
 		{object{"acme_only": true, "acme_name": "example.net"}, "acme_name: The name is in none of the zones of the token."},
 		{object{"expires_at": "2020-01-01T00:00:00Z"}, "expires_at: The expiration is in the past."},
+		{object{"expires_at": "0001-01-01T00:00:00Z"}, "expires_at: The expiration is in the past."},
+		{object{"expires_at": "0001-01-01T00:00:00.000Z"}, "expires_at: The expiration is in the past."},
+		{object{"expires_at": ""}, "expires_at: Must be an instant in UTC, such as 2026-01-31T12:00:00Z."},
 		{object{"expires_at": "2099-01-01T00:00:00+01:00"}, "expires_at: Must be an instant in UTC, such as 2026-01-31T12:00:00Z."},
 		{object{"expires_at": "tomorrow"}, "expires_at: Must be an instant in UTC, such as 2026-01-31T12:00:00Z."},
+		{object{"expires_at": 123}, "expires_at: Must be a text."},
+		{object{"expires_at": strings.Repeat("a", 41)}, "expires_at: Has more than 40 characters."},
 	} {
 		if got := create(scope("x", c.change)).want(422, "invalid_request").field(); got != c.want {
 			t.Errorf("%v: got %q, want %q", c.change, got, c.want)
@@ -382,6 +387,89 @@ func TestTokens(t *testing.T) {
 	wantParts(t, log, `"token created"`, `"token deleted"`, `"id":"`+id+`"`)
 	if strings.Contains(log, made.text("secret")) {
 		t.Error("the log has the value of a token")
+	}
+}
+
+func TestCreateTokenExpiresAt(t *testing.T) {
+	x := newTester(t)
+	x.addZone("example.com")
+	session := x.signedIn("bob", false, false)
+	x.permit("bob", "example.com", auth.Editor)
+
+	base := func() object {
+		return object{
+			"name":       "tok",
+			"role":       "editor",
+			"zones":      []string{"example.com"},
+			"acme_only":  false,
+			"acme_name":  nil,
+			"expires_at": nil,
+		}
+	}
+	storedTokens := func() int {
+		t.Helper()
+		items, err := x.store.Items(t.Context(), store.Query{Kind: store.KindToken})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(items)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(object)
+		want   string
+	}{
+		{
+			name:   "empty string",
+			mutate: func(o object) { o["expires_at"] = "" },
+			want:   "expires_at: Must be an instant in UTC, such as 2026-01-31T12:00:00Z.",
+		},
+		{
+			name:   "zero time RFC3339",
+			mutate: func(o object) { o["expires_at"] = "0001-01-01T00:00:00Z" },
+			want:   "expires_at: The expiration is in the past.",
+		},
+		{
+			name:   "zero time with milliseconds",
+			mutate: func(o object) { o["expires_at"] = "0001-01-01T00:00:00.000Z" },
+			want:   "expires_at: The expiration is in the past.",
+		},
+		{
+			name:   "non-string type produces single error",
+			mutate: func(o object) { o["expires_at"] = 123 },
+			want:   "expires_at: Must be a text.",
+		},
+		{
+			name:   "omitted required field",
+			mutate: func(o object) { delete(o, "expires_at") },
+			want:   "expires_at: Is missing.",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := base()
+			tc.mutate(body)
+			ans := x.do(call{method: post, path: "/tokens", session: session, body: body}).want(422, "invalid_request")
+			if got := ans.field(); got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+			if errs := arrayOf(ans.body["errors"]); len(errs) != 1 {
+				t.Errorf("expected 1 validation error, got %d: %s", len(errs), ans.raw)
+			}
+			if n := storedTokens(); n != 0 {
+				t.Errorf("expected 0 tokens stored after rejected request, got %d", n)
+			}
+		})
+	}
+
+	// Explicit null continues to create a permanent token with expires_at: null.
+	created := x.do(call{method: post, path: "/tokens", session: session, body: base()}).want(201, "")
+	view := objectOf(created.body["token"])
+	if val, present := view["expires_at"]; !present || val != nil {
+		t.Errorf("expected expires_at: null, got present=%v val=%v (%s)", present, val, created.raw)
+	}
+	if n := storedTokens(); n != 1 {
+		t.Errorf("expected 1 token stored after valid request, got %d", n)
 	}
 }
 

@@ -143,6 +143,7 @@ func (s *Store) ApplyBatches(ctx context.Context, batches []Batch) ([]Result, er
 				continue
 			}
 			anyEffective = true
+			combined.version = newer(combined.version, b.Version)
 			for _, k := range a.changed {
 				combined.change(k)
 			}
@@ -183,8 +184,8 @@ func (s *Store) ApplyBatches(ctx context.Context, batches []Batch) ([]Result, er
 			}
 			results[idx].NotSigned = append(results[idx].NotSigned, ns)
 		}
-		changed := combined.changed
-		t.confirmed = func() { s.publish(next.copies(), changed) }
+		published := next.publishedKeys(combined.changed)
+		t.confirmed = func() { s.publish(next.copies(), published) }
 		return nil
 	})
 	if err != nil {
@@ -271,11 +272,19 @@ func (a *applier) record(b BatchInfo, changes []preparedChange, state originStat
 		version, b.Origin.bytes(), int64(b.Seq), b.Author, string(b.Source), b.Time.UnixMilli()) //nolint:gosec // G115: at most maxSequence
 	for _, c := range changes {
 		args := append([]any{version, c.index, string(c.Op)}, c.Key.changeArgs()...)
-		_, _ = t.exec(`INSERT INTO change (version, position, op, zone, view, name, type, kind, account, id,
-			value, previous, previous_version, zone_created, account_created, private, seen)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			append(args, c.value, c.previous, c.PreviousVersion.bytes(), c.Created.Zone.bytes(), c.Created.Account.bytes(),
-				len(c.Private) > 0 || c.PrivateOmitted, c.Seen.bytes())...)
+		if a.hasRRsetMeta {
+			_, _ = t.exec(`INSERT INTO change (version, position, op, zone, view, name, type, kind, account, id,
+				value, meta, previous, previous_meta, previous_version, zone_created, account_created, private, seen)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				append(args, c.value, c.meta, c.previous, c.previousMeta, c.PreviousVersion.bytes(), c.Created.Zone.bytes(), c.Created.Account.bytes(),
+					len(c.Private) > 0 || c.PrivateOmitted, c.Seen.bytes())...)
+		} else {
+			_, _ = t.exec(`INSERT INTO change (version, position, op, zone, view, name, type, kind, account, id,
+				value, previous, previous_version, zone_created, account_created, private, seen)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				append(args, c.value, c.previous, c.PreviousVersion.bytes(), c.Created.Zone.bytes(), c.Created.Account.bytes(),
+					len(c.Private) > 0 || c.PrivateOmitted, c.Seen.bytes())...)
+		}
 	}
 	for _, d := range a.displaced {
 		_, _ = t.exec("UPDATE change SET displaced = 1"+ofItem+" AND version = ?8", append(d.key.changeArgs(), d.version.bytes())...)
@@ -303,6 +312,7 @@ type content struct {
 	version        Version
 	on             Creations // see Change.Created
 	value, private []byte
+	meta           string
 	missing        bool // it has a private part that did not arrive
 }
 
@@ -355,6 +365,7 @@ type applier struct {
 	// noReserve: the table reserve is known to be empty, as it almost always is.
 	noReserve, reserveRead bool
 	maxReserve             int
+	hasRRsetMeta           bool
 }
 
 type displaced struct {
@@ -363,7 +374,7 @@ type displaced struct {
 }
 
 func (s *Store) newApplier(t *txn, version Version) *applier {
-	return &applier{t: t, keys: s.keys, version: version, maxReserve: s.maxReserve,
+	return &applier{t: t, keys: s.keys, version: version, maxReserve: s.maxReserve, hasRRsetMeta: s.hasRRsetMeta,
 		owners: map[Key]*row{}, names: map[Key]struct{}{}, seen: map[Key]struct{}{}, voided: map[Key]struct{}{}}
 }
 
@@ -381,6 +392,11 @@ func (a *applier) load(k Key) (*row, error) {
 	}
 	r := &row{}
 	if k.Kind == KindRRset {
+		if a.hasRRsetMeta {
+			_, err := a.t.get("SELECT version, value, meta, zone_created FROM rrset WHERE zone = ? AND view = ? AND name = ? AND type = ?",
+				k.rrsetArgs(), &r.version, &r.value, &r.meta, &r.on.Zone)
+			return r, err
+		}
 		_, err := a.t.get("SELECT version, value, zone_created FROM rrset WHERE zone = ? AND view = ? AND name = ? AND type = ?",
 			k.rrsetArgs(), &r.version, &r.value, &r.on.Zone)
 		return r, err
@@ -405,9 +421,15 @@ func (a *applier) loadVersion(k Key) (version Version, exists bool, size int, er
 		return r.version, r.exists(k), len(r.value), nil
 	}
 	var length sql.NullInt64
+	var metaLen int
 	if k.Kind == KindRRset {
-		_, err = a.t.get("SELECT version, length(value) FROM rrset WHERE zone = ? AND view = ? AND name = ? AND type = ?",
-			k.rrsetArgs(), &version, &length)
+		if a.hasRRsetMeta {
+			_, err = a.t.get("SELECT version, length(value), length(meta) FROM rrset WHERE zone = ? AND view = ? AND name = ? AND type = ?",
+				k.rrsetArgs(), &version, &length, &metaLen)
+		} else {
+			_, err = a.t.get("SELECT version, length(value) FROM rrset WHERE zone = ? AND view = ? AND name = ? AND type = ?",
+				k.rrsetArgs(), &version, &length)
+		}
 	} else {
 		_, err = a.t.get("SELECT version, length(value) FROM item WHERE kind = ? AND zone = ? AND view = ? AND account = ? AND id = ?",
 			k.itemArgs(), &version, &length)
@@ -415,7 +437,7 @@ func (a *applier) loadVersion(k Key) (version Version, exists bool, size int, er
 	if err != nil || !length.Valid {
 		return Version{}, false, 0, err
 	}
-	return version, true, int(length.Int64), nil
+	return version, true, int(length.Int64) + metaLen, nil
 }
 
 // ownersOf returns the floors of what an item belongs to, and whether all of it exists.
@@ -629,7 +651,7 @@ func (a *applier) offer(c preparedChange, r *row) (won bool, err error) {
 		}
 		after = before - replaced
 	}
-	offered := content{version: a.version, on: c.Created, value: c.value, missing: c.PrivateOmitted}
+	offered := content{version: a.version, on: c.Created, value: c.value, meta: c.meta, missing: c.PrivateOmitted}
 	if len(c.Private) > 0 {
 		offered.private = a.keys.seal(c.Key.privateRef(), c.Private)
 	}
@@ -664,7 +686,8 @@ const (
 	fromReserve = " FROM reserve" + ofItem
 	fromChange  = " FROM change" + ofItem
 
-	contentColumns = "version, value, private, private_missing, zone_created, account_created"
+	contentColumns        = "version, value, private, private_missing, zone_created, account_created"
+	reserveContentColumns = "version, value, meta, private, private_missing, zone_created, account_created"
 )
 
 // reserveEmpty reports whether there is no reserve at all.
@@ -681,6 +704,12 @@ func (a *applier) reserveEmpty() (bool, error) {
 
 func (a *applier) keepReserve(k Key, c content) error {
 	a.reserveRead, a.noReserve = true, false
+	if a.hasRRsetMeta {
+		_, err := a.t.exec("INSERT INTO reserve (zone, view, name, type, kind, account, id, "+reserveContentColumns+") "+
+			"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			append(k.changeArgs(), c.version.bytes(), c.value, c.meta, c.private, c.missing, c.on.Zone.bytes(), c.on.Account.bytes())...)
+		return err
+	}
 	_, err := a.t.exec("INSERT INTO reserve (zone, view, name, type, kind, account, id, "+contentColumns+") "+
 		"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 		append(k.changeArgs(), c.version.bytes(), c.value, c.private, c.missing, c.on.Zone.bytes(), c.on.Account.bytes())...)
@@ -692,8 +721,14 @@ func (a *applier) takeReserve(k Key) (c content, err error) {
 	if empty, err := a.reserveEmpty(); err != nil || empty {
 		return content{}, err
 	}
-	found, err := a.t.get("SELECT "+contentColumns+fromReserve+" ORDER BY version DESC LIMIT 1", k.changeArgs(),
-		&c.version, &c.value, &c.private, &c.missing, &c.on.Zone, &c.on.Account)
+	var found bool
+	if a.hasRRsetMeta {
+		found, err = a.t.get("SELECT "+reserveContentColumns+fromReserve+" ORDER BY version DESC LIMIT 1", k.changeArgs(),
+			&c.version, &c.value, &c.meta, &c.private, &c.missing, &c.on.Zone, &c.on.Account)
+	} else {
+		found, err = a.t.get("SELECT "+contentColumns+fromReserve+" ORDER BY version DESC LIMIT 1", k.changeArgs(),
+			&c.version, &c.value, &c.private, &c.missing, &c.on.Zone, &c.on.Account)
+	}
 	if err != nil || !found {
 		return content{}, err
 	}
@@ -753,10 +788,18 @@ func (a *applier) refill(k Key, r *row) error {
 		return nil
 	}
 	for _, version := range back {
-		if _, err := a.t.exec("INSERT INTO reserve (zone, view, name, type, kind, account, id, "+contentColumns+") "+
-			"SELECT zone, view, name, type, kind, account, id, version, value, NULL, private, zone_created, account_created"+
-			fromChange+" AND version = ?8", append(k.changeArgs(), version.bytes())...); err != nil {
-			return err
+		if a.hasRRsetMeta {
+			if _, err := a.t.exec("INSERT INTO reserve (zone, view, name, type, kind, account, id, "+reserveContentColumns+") "+
+				"SELECT zone, view, name, type, kind, account, id, version, value, meta, NULL, private, zone_created, account_created"+
+				fromChange+" AND version = ?8", append(k.changeArgs(), version.bytes())...); err != nil {
+				return err
+			}
+		} else {
+			if _, err := a.t.exec("INSERT INTO reserve (zone, view, name, type, kind, account, id, "+contentColumns+") "+
+				"SELECT zone, view, name, type, kind, account, id, version, value, NULL, private, zone_created, account_created"+
+				fromChange+" AND version = ?8", append(k.changeArgs(), version.bytes())...); err != nil {
+				return err
+			}
 		}
 	}
 	_, err = a.t.exec("UPDATE change INDEXED BY change_displaced SET displaced = 0"+ofItem+" AND displaced = 1 AND version >= ?8",
@@ -793,9 +836,15 @@ func (a *applier) void(k Key) error {
 		zone := args[0]
 		// A set newer than the deletion was never in the zone: it is only in its batch.
 		for _, from := range []string{"rrset WHERE", "reserve WHERE kind = 'rrset' AND"} {
-			_, _ = a.t.exec("INSERT OR IGNORE INTO dropped_rrset (zone, view, name, type, version, value, zone_created, dropped) "+
-				"SELECT zone, view, name, type, version, value, zone_created, ?2 FROM "+from+
-				" zone = ?1 AND zone_created < ?2 AND version < ?2 AND value IS NOT NULL", zone, floor)
+			if a.hasRRsetMeta {
+				_, _ = a.t.exec("INSERT OR IGNORE INTO dropped_rrset (zone, view, name, type, version, value, meta, zone_created, dropped) "+
+					"SELECT zone, view, name, type, version, value, meta, zone_created, ?2 FROM "+from+
+					" zone = ?1 AND zone_created < ?2 AND version < ?2 AND value IS NOT NULL", zone, floor)
+			} else {
+				_, _ = a.t.exec("INSERT OR IGNORE INTO dropped_rrset (zone, view, name, type, version, value, zone_created, dropped) "+
+					"SELECT zone, view, name, type, version, value, zone_created, ?2 FROM "+from+
+					" zone = ?1 AND zone_created < ?2 AND version < ?2 AND value IS NOT NULL", zone, floor)
+			}
 		}
 		_, _ = a.t.exec("DELETE FROM reserve WHERE "+scope+" AND zone_created < ?", zone, floor)
 		_, _ = a.t.exec("DELETE FROM rrset WHERE zone = ? AND zone_created < ?", zone, floor)
@@ -818,9 +867,15 @@ func (a *applier) void(k Key) error {
 		zone := args[0]
 		// A set newer than the deletion was never in the zone: it is only in its batch.
 		for _, from := range []string{"rrset WHERE", "reserve WHERE kind = 'rrset' AND"} {
-			_, _ = a.t.exec("INSERT OR IGNORE INTO dropped_rrset (zone, view, name, type, version, value, zone_created, dropped) "+
-				"SELECT zone, view, name, type, version, value, zone_created, ?3 FROM "+from+
-				" zone = ?1 AND view = ?2 AND zone_created < ?3 AND version < ?3 AND value IS NOT NULL", zone, k.View, floor)
+			if a.hasRRsetMeta {
+				_, _ = a.t.exec("INSERT OR IGNORE INTO dropped_rrset (zone, view, name, type, version, value, meta, zone_created, dropped) "+
+					"SELECT zone, view, name, type, version, value, meta, zone_created, ?3 FROM "+from+
+					" zone = ?1 AND view = ?2 AND zone_created < ?3 AND version < ?3 AND value IS NOT NULL", zone, k.View, floor)
+			} else {
+				_, _ = a.t.exec("INSERT OR IGNORE INTO dropped_rrset (zone, view, name, type, version, value, zone_created, dropped) "+
+					"SELECT zone, view, name, type, version, value, zone_created, ?3 FROM "+from+
+					" zone = ?1 AND view = ?2 AND zone_created < ?3 AND version < ?3 AND value IS NOT NULL", zone, k.View, floor)
+			}
 		}
 		_, _ = a.t.exec("DELETE FROM reserve WHERE "+scope+" AND zone_created < ?", zone, k.View, floor)
 		_, _ = a.t.exec("DELETE FROM rrset WHERE zone = ? AND view = ? AND zone_created < ?", zone, k.View, floor)
@@ -1011,11 +1066,22 @@ func (a *applier) touchName(name Key) {
 func (a *applier) put(k Key, r *row) error {
 	if k.Kind == KindRRset {
 		a.touchName(k)
+		if !a.hasRRsetMeta {
+			_, err := a.t.exec("INSERT INTO rrset (zone, view, name, type, version, value, zone_created, active) "+
+				"VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1) "+
+				"ON CONFLICT (zone, view, name, type) DO UPDATE SET version = ?5, value = ?6, zone_created = ?7, active = 1",
+				append(k.rrsetArgs(), r.version.bytes(), r.value, r.on.Zone.bytes())...)
+			return err
+		}
+		meta := r.meta
+		if r.value == nil {
+			meta = ""
+		}
 		// It counts as active until settle, which so finds whether it loses: see applier.lost.
-		_, err := a.t.exec("INSERT INTO rrset (zone, view, name, type, version, value, zone_created, active) "+
-			"VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1) "+
-			"ON CONFLICT (zone, view, name, type) DO UPDATE SET version = ?5, value = ?6, zone_created = ?7, active = 1",
-			append(k.rrsetArgs(), r.version.bytes(), r.value, r.on.Zone.bytes())...)
+		_, err := a.t.exec("INSERT INTO rrset (zone, view, name, type, version, value, meta, zone_created, active) "+
+			"VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1) "+
+			"ON CONFLICT (zone, view, name, type) DO UPDATE SET version = ?5, value = ?6, meta = ?7, zone_created = ?8, active = 1",
+			append(k.rrsetArgs(), r.version.bytes(), r.value, meta, r.on.Zone.bytes())...)
 		return err
 	}
 	_, err := a.t.exec("INSERT INTO item (kind, zone, view, account, id, version, value, private, private_missing, "+

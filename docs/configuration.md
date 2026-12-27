@@ -9,9 +9,9 @@ A commented example with every key is in [deploy/examples/config.yaml](../deploy
 
 The configuration is a YAML file plus `UDNS_*` environment variables. A variable takes precedence over the file.
 A variable set to an empty value counts as not set: it neither overrides the file nor clears a value. The exception
-are the listening addresses (`UDNS_DNS_LISTEN`, `UDNS_DOT_LISTEN`, `UDNS_HTTP_LISTEN`, `UDNS_HTTPS_LISTEN`,
-`UDNS_SYNC_LISTEN` and `UDNS_METRICS_LISTEN`): an empty value turns that service off, as in the file. To empty a list,
-use the file.
+are the listening addresses (`UDNS_DNS_LISTEN`, `UDNS_DOT_LISTEN`, `UDNS_DOQ_LISTEN`, `UDNS_HTTP_LISTEN`,
+`UDNS_HTTPS_LISTEN`, `UDNS_SYNC_LISTEN` and `UDNS_METRICS_LISTEN`): an empty value turns that service off, as in the
+file. To empty a list, use the file.
 
 > **Docker Compose:** `UDNS_DNS_LISTEN: ${DNS_LISTEN:-}` passes an empty value when `DNS_LISTEN` is missing on the
 > host, and so turns the DNS service off. For a listening address, give a default (`${DNS_LISTEN:-:2053}`) or leave
@@ -44,8 +44,9 @@ unknown key.
 | URL | an absolute `https://` or `http://` URL, without user name, password, query (`?`) or fragment (`#`) | `https://acme.example.net/dir` |
 
 An empty address, in the file or in its variable, turns that service off. HTTPS starts only with a certificate file or ACME.
-At least one of `dns.listen`, `dot.listen`, `http.listen`, `https.listen` and `sync.listen` must stay on: with all five
-off, the server has nothing to serve and does not start. `metrics.listen` alone does not count.
+At least one of `dns.listen`, `dot.listen`, `doq.listen`, `http.listen`, `http.unix_socket`, `https.listen` and
+`sync.listen` must stay on: with all of them off, the server has nothing to serve and does not start. `metrics.listen`
+alone does not count.
 
 ## Secrets
 
@@ -140,17 +141,20 @@ Refused:
 | Combination | Rule |
 |---|---|
 | `https.cert_file`, `https.key_file` | both or neither |
-| `https.acme.enabled` | not with certificate files; requires `https.acme.accept_terms: true`, a TLS listener (`https.listen` or `dot.listen`), either `http.listen` (HTTP-01) or `https.listen` (TLS-ALPN-01) to solve validation challenges, and an `https://` URL when `https.acme.directory` is set |
+| `https.acme.enabled` | not with certificate files; requires `https.acme.accept_terms: true`, a TLS listener (`https.listen`, `dot.listen` or `doq.listen`), either `http.listen` (HTTP-01) or `https.listen` (TLS-ALPN-01) to solve validation challenges, and an `https://` URL when `https.acme.directory` is set |
 | `dot.listen` | requires a TLS certificate (`https.cert_file` and `https.key_file`, or `https.acme.enabled: true`) |
-| `doh.enabled` | when `true`, requires `http.listen` or `https.listen` |
+| `doq.listen` | requires a TLS certificate (`https.cert_file` and `https.key_file`, or `https.acme.enabled: true`) |
+| `doh.enabled` | when `true`, requires `http.listen`, `http.unix_socket` or `https.listen` |
+| `transfer.min_*`, `transfer.max_*` | `min_refresh <= max_refresh`, `min_retry <= max_retry`, and `min_expire <= max_expire` |
 | `sync.peers` | requires `sync.group_secret` |
 | `sync.group_secret_previous` | requires `sync.group_secret`, and must differ from it |
 | `admin.username`, `admin.password` | both or neither; they follow the [rules of every account](accounts.md#user-names): the password must not contain the user name, nor be a common one |
 | `auth.session_idle` | not longer than `auth.session_max` |
 | `syslog-remote` destination | requires `log.syslog.address` |
+| `dnstap` destination | allowed only in `log.query`; requires `log.dnstap.address`; `log.dnstap.tls_cert_file` and `log.dnstap.tls_key_file` must be set together or neither; `log.dnstap.tls_*` requires a `tls://` address |
 | `backup.s3.*` | any S3 key requires `endpoint`, `bucket`, `access_key` and `secret_key` |
-| addresses | two services cannot use the same TCP port on overlapping addresses |
-| `dns.listen`, `dot.listen`, `http.listen`, `https.listen`, `sync.listen` | not all five empty |
+| addresses | two services cannot use the same TCP port on overlapping addresses, nor the same UDP port (`dns.listen`, `doq.listen`, and `https.listen` when `doh.enabled` and `doh.http3` are active); TCP `dot.listen` and UDP `doq.listen` may share port `853`/`2853` |
+| `dns.listen`, `dot.listen`, `doq.listen`, `http.listen`, `http.unix_socket`, `https.listen`, `sync.listen` | not all empty |
 
 Messages, errors and warnings alike, never repeat a value read from the file or from a variable, of any key, secret
 or not, nor the name of an unknown key of the file. A malformed file can put a secret anywhere: a quote left open, or
@@ -195,29 +199,33 @@ admin:
 
 Warnings do not stop the server: a missing `backup.key` (no automatic backups), a new group without
 `sync.group_secret`, first administrator credentials on a server without `sync.new_group`, an unused
-`log.syslog.address`, a metrics address reachable from other machines, an empty `dns.listen` when DoT and DoH are also
-off (the server answers no DNS queries), an empty `sync.listen` with `sync.peers` set (this server connects to the
-others, but they cannot connect to it), an empty `https.listen` with `https.cert_file` and `https.key_file` set while
-`dot.listen` is also empty (the certificate is not used), and `doh.enabled: true` without HTTPS enabled (when only
-`http.listen` is active without `http.trusted_proxies`, or when `http.listen` is empty and no TLS certificate is
+`log.syslog.address` or `log.dnstap.address`, a metrics address reachable from other machines, an empty `dns.listen`
+when DoT, DoQ and DoH are also off (the server answers no DNS queries), an empty `sync.listen` with `sync.peers` set
+(this server connects to the others, but they cannot connect to it), an empty `https.listen` with `https.cert_file` and
+`https.key_file` set while `dot.listen` and `doq.listen` are also empty (the certificate is not used), and
+`doh.enabled: true` without HTTPS enabled (when only `http.listen` or `http.unix_socket` is active without
+`http.trusted_proxies`, or when both `http.listen` and `http.unix_socket` are empty and no TLS certificate is
 configured). A warning names the file position or the variable that set the key, never its value.
 
 ## Reloading
 
-Most changes require a restart. Sending `SIGHUP` reloads the configuration file and applies the following keys without
-restarting the server (see [Command line](cli.md#serve)):
+Most changes require a restart. Sending `SIGHUP` reloads the configuration file and applies the following 11 keys
+without restarting the server (see [Command line](cli.md#serve)):
 
 | Key | Behavior on `SIGHUP` |
 |---|---|
 | `log.level` | applied at once |
+| `dns.proxy_protocol` | applied at once to UDP and TCP DNS sockets (never applies to DoT or DoQ) |
+| `dns.firewall` | applied at once to incoming DNS queries |
 | `dns.confine_to_zone`, `dns.report_channel` | applied at once to all zones that inherit server defaults |
 | `geoip.file` | applied at once; the GeoIP database is also reloaded automatically when the file changes on disk |
-| `http.trusted_proxies` | applied at once to both the HTTP API and `/mcp` |
-| `https.cert_file`, `https.key_file` | reloaded when TLS is already enabled (`https.listen` or `dot.listen` is active; the certificate files are also re-read even if the paths did not change); turning HTTPS or DoT on or off requires a restart |
+| `http.trusted_proxies` | applied at once to the HTTP API, `/mcp` and DoH (`/dns-query`) |
+| `https.cert_file`, `https.key_file` | reloaded when TLS is already enabled (`https.listen`, `dot.listen` or `doq.listen` is active; the certificate files are also re-read even if the paths did not change); turning HTTPS, DoT or DoQ on or off requires a restart |
 | `sync.group_secret`, `sync.group_secret_previous` | applied at once when synchronization is already running (see [Synchronization](sync.md#rotating-the-group-secret-without-downtime)); enabling or disabling synchronization requires a restart |
 
-Changes to any other key — including `dot.listen` and `doh.enabled` — are logged by name as needing a restart. If the
-new configuration is invalid, the server logs the reason and keeps the running configuration.
+Changes to any other key — including `dot.listen`, `doq.listen`, `doh.enabled`, `doh.http3` and `http.unix_socket` —
+are logged by name as needing a restart. If the new configuration is invalid, the server logs the reason and keeps the
+running configuration.
 
 ## Keys
 
@@ -231,10 +239,12 @@ Defaults marked "image" apply in the Docker image.
 | `dns.rate_limit` | `UDNS_DNS_RATE_LIMIT` | `20` | identical responses per second and network; `0` turns it off |
 | `dns.rate_limit_network` | `UDNS_DNS_RATE_LIMIT_NETWORK` | `200` | responses per second and network, identical or not; `0` turns it off |
 | `dns.rate_limit_exempt` | `UDNS_DNS_RATE_LIMIT_EXEMPT` | empty | networks exempt from both limits |
+| `dns.proxy_protocol` | `UDNS_DNS_PROXY_PROTOCOL` | empty | trusted L4 proxies allowed to send PROXY Protocol v1/v2 headers on UDP/TCP DNS sockets (never applies to DoT or DoQ); reloaded on `SIGHUP` |
+| `dns.firewall` | `UDNS_DNS_FIREWALL` | empty | local edge DNS firewall rules for silent drop (space-separated clauses `cidr:<prefix>`, `qtype:<TYPE>`, `qname:<exact\|*.suffix>`); reloaded on `SIGHUP` |
 | `dns.confine_to_zone` | `UDNS_DNS_CONFINE_TO_ZONE` | `false` | isolate answers strictly to the queried local zone (can be overridden per zone via API/UI); reloaded on `SIGHUP` |
 | `dns.report_channel` | `UDNS_DNS_REPORT_CHANNEL` | empty | RFC 9567 monitoring agent domain advertised in EDNS option 18 when requested (opt-in; can be overridden or disabled per zone); reloaded on `SIGHUP` |
 | `dns.reuseport` | `UDNS_DNS_REUSEPORT` | `true` (Linux), `false` (other OS) | enable `SO_REUSEPORT` multi-socket UDP listeners on Linux |
-| `dns.udp_batch_size` | `UDNS_DNS_UDP_BATCH_SIZE` | `64` | UDP batch size for Linux `recvmmsg`/`sendmmsg` (`1`–`256`) |
+| `dns.udp_batch_size` | `UDNS_DNS_UDP_BATCH_SIZE` | `64` | UDP batch size for Linux `recvmmsg`/`sendmmsg` (`1`–`1024`) |
 | `dns.ip_freebind` | `UDNS_DNS_IP_FREEBIND` | `false` | enable `IP_FREEBIND`/`IPV6_FREEBIND` on Linux sockets for Anycast/VIP binding |
 | `dns.udp_rcvbuf` | `UDNS_DNS_UDP_RCVBUF` | `0` (2 MiB default) | UDP socket `SO_RCVBUF` in bytes (`0` uses built-in 2 MiB default) |
 | `dns.udp_sndbuf` | `UDNS_DNS_UDP_SNDBUF` | `0` (2 MiB default) | UDP socket `SO_SNDBUF` in bytes (`0` uses built-in 2 MiB default) |
@@ -243,7 +253,8 @@ Defaults marked "image" apply in the Docker image.
 | `geoip.file` | `UDNS_GEOIP_FILE` | empty | path to an operator-provided MaxMind DB (`.mmdb`) file for country-based views; empty turns country matching off; reloaded on `SIGHUP` |
 | `http.listen` | `UDNS_HTTP_LISTEN` | `:80`; image: `:2080` | HTTP address |
 | `http.trusted_proxies` | `UDNS_TRUSTED_PROXIES` | empty | proxies whose `X-Forwarded-*` headers are trusted |
-| `https.listen` | `UDNS_HTTPS_LISTEN` | `:443`; image: `:2443` | HTTPS address |
+| `http.unix_socket` | `UDNS_HTTP_UNIX_SOCKET` | empty | optional absolute Unix domain socket path (`0600`) for serving HTTP, API, MCP and DoH behind a local reverse proxy; changing requires restart |
+| `https.listen` | `UDNS_HTTPS_LISTEN` | `:443`; image: `:2443` | HTTPS address (TCP, plus UDP on the same port for QUIC/HTTP/3 when `doh.enabled` and `doh.http3` are active) |
 | `https.cert_file` | `UDNS_HTTPS_CERT_FILE` | empty | PEM certificate |
 | `https.key_file` | `UDNS_HTTPS_KEY_FILE` | empty | PEM private key |
 | `https.acme.enabled` | `UDNS_HTTPS_ACME_ENABLED` | `false` | obtain the certificate of `server.name` by ACME |
@@ -251,12 +262,12 @@ Defaults marked "image" apply in the Docker image.
 | `https.acme.directory` | `UDNS_HTTPS_ACME_DIRECTORY` | empty: `https://acme-v02.api.letsencrypt.org/directory` | ACME directory `https://` URL (must use `https://` when `https.acme.enabled` is `true`); account and certificate are stored in `<data_dir>/acme/` (`0700`/`0600`) |
 | `https.acme.accept_terms` | `UDNS_HTTPS_ACME_ACCEPT_TERMS` | `false` | accept the terms of service of the issuer |
 | `dot.listen` | `UDNS_DOT_LISTEN` | empty | TCP address of DNS over TLS (RFC 7858) and XoT (RFC 9103), such as `:853` (host) or `:2853` (image); empty turns DoT off; requires a TLS certificate; changing requires restart |
-| `doq.listen` | `UDNS_DOQ_LISTEN` | empty | UDP address of DNS over QUIC (RFC 9250) and XoQ, such as `:853` (host) or `:2853` (image); empty turns DoQ off; requires a TLS certificate; changing requires restart |
-| `doh.enabled` | `UDNS_DOH_ENABLED` | `false` | serve DNS over HTTPS (RFC 8484) at `/dns-query` on the HTTP/HTTPS server; requires `http.listen` or `https.listen`; changing requires restart |
+| `doq.listen` | `UDNS_DOQ_LISTEN` | empty (opt-in) | UDP address of DNS over QUIC (RFC 9250) and XoQ, such as `:853` (host) or `:2853` (image; may share port `853`/`2853` with TCP `dot.listen`); empty turns DoQ off; requires a TLS certificate; changing requires restart |
+| `doh.enabled` | `UDNS_DOH_ENABLED` | `false` | serve DNS over HTTPS (RFC 8484) at `/dns-query` on the HTTP/HTTPS server; requires `http.listen`, `http.unix_socket` or `https.listen`; changing requires restart |
 | `doh.http3` | `UDNS_DOH_HTTP3` | `true` | serve DoH over HTTP/3 (QUIC/UDP on `https.listen`) and advertise `Alt-Svc` when `doh.enabled` and `https.listen` are active |
 | `transfer.max_concurrent` | `UDNS_TRANSFER_MAX_CONCURRENT` | `16` | maximum simultaneous inbound/outbound zone transfers and forwarded updates |
 | `transfer.timeout` | `UDNS_TRANSFER_TIMEOUT` | `30s` | timeout for a single zone transfer exchange |
-| `transfer.max_zone_size` | `UDNS_TRANSFER_MAX_ZONE_SIZE` | `64MB` | maximum total wire size accepted during an inbound Secondary zone transfer |
+| `transfer.max_zone_size` | `UDNS_TRANSFER_MAX_ZONE_SIZE` | `64MB` | maximum size accepted during an inbound Secondary zone transfer, capping received wire bytes, uncompressed record bytes during transfer, cumulative IXFR state, and the resulting in-memory zone footprint |
 | `transfer.ixfr_fallback_ttl` | `UDNS_TRANSFER_IXFR_FALLBACK_TTL` | `24h` | in-memory negative cache TTL for IXFR→AXFR fallback per `(zone, primary)` |
 | `transfer.min_refresh` | `UDNS_TRANSFER_MIN_REFRESH` | `60s` | minimum SOA `Refresh` interval enforced on Secondary zones |
 | `transfer.max_refresh` | `UDNS_TRANSFER_MAX_REFRESH` | `24h` | maximum SOA `Refresh` interval enforced on Secondary zones |

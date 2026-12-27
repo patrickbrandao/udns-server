@@ -208,6 +208,7 @@ func TestStatusWithSyncProvider(t *testing.T) {
 				{Code: "duplicate_identity", Detail: "Another server uses the same identity."},
 				{Code: "clock_skew", Detail: "A batch from ns2 is more than 24 hours ahead."},
 				{Code: "incompatible_version", Detail: "An invalid batch from ns3 stopped its summary."},
+				{Code: "snapshot_failed", Detail: "Failed to import synchronization snapshot. The server log has the cause."},
 				{Code: "bogus_warning", Detail: "must be filtered"},
 			},
 		},
@@ -223,7 +224,7 @@ func TestStatusWithSyncProvider(t *testing.T) {
 	for _, w := range arrayOf(got.body["warnings"]) {
 		codes = append(codes, fmt.Sprint(objectOf(w)["code"]))
 	}
-	if strings.Join(codes, " ") != "duplicate_identity clock_skew incompatible_version backup_disabled" {
+	if strings.Join(codes, " ") != "duplicate_identity clock_skew incompatible_version snapshot_failed backup_disabled" {
 		t.Fatalf("warnings: %v", codes)
 	}
 

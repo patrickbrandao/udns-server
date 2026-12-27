@@ -305,7 +305,9 @@ func (s *fileSink) write(r *record) error {
 		}
 	}
 	if a.size == 0 {
-		a.start = r.time
+		// Match timeLayout (microsecond precision written in JSON) so rotated filenames align with
+		// firstRecordTime when ReadQueryLogContext paginates across a rotation boundary.
+		a.start = r.time.UTC().Truncate(time.Microsecond)
 	}
 	if len(a.buf) == 0 {
 		a.bufStart = r.time

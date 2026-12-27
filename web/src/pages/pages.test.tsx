@@ -30,6 +30,8 @@ describe("every page", () => {
     ["viewer", "/zones/example.net"],
     ["editor", "/zones/example.net/history"],
     ["admin", "/zones/corp.example.net/dnssec"],
+    ["admin", "/zones/example.net/transfers"],
+    ["viewer", "/zones/example.net/transfers"],
     ["admin", "/zones/example.net/tsig-keys"],
     ["admin", "/zones/example.net/settings"],
   ] as const)("has no serious accessibility problem: %s in %s", async (username, path) => {
@@ -44,6 +46,7 @@ describe("every page", () => {
     "/zones",
     "/zones/example.net",
     "/zones/example.net/dnssec",
+    "/zones/example.net/transfers",
     "/zones/example.net/history",
     "/zones/example.net/tsig-keys",
     "/account",
@@ -174,6 +177,43 @@ describe("zones", () => {
     await user.click(await button("Create zone"));
     await screen.findByRole("heading", { level: 1, name: "new.example Records" });
     expect(await screen.findByText(/^ns1.example.net. hostmaster.example.net. /)).toBeDefined();
+  });
+
+  it("creates secondary and catalog zones and shows kind and Disabled badges on ZonesPage", async () => {
+    const { user } = await renderAs("admin", "/zones/new");
+    await paste(user, await field("Zone name"), "sec-ui.example");
+    await user.selectOptions(await field("Zone kind"), "secondary");
+    expect(screen.queryByLabelText("Name servers")).toBeNull();
+    // D-0067: POST /zones rejects TSIG keys on new zones, so NewZonePage does not render a TSIG input.
+    expect(screen.queryByLabelText("Primary 1 TSIG key")).toBeNull();
+    // Blank primary address rejected cleanly.
+    await user.click(await button("Create zone"));
+    expect(screen.getByText("Enter a primary IP address or host.")).toBeDefined();
+    await paste(user, await field("Primary 1 address"), "192.0.2.10:5353");
+    await user.selectOptions(await field("Primary 1 transport"), "dot");
+    await user.selectOptions(await field("ZONEMD validation"), "warn");
+    await user.click(await button("Create zone"));
+    await screen.findByRole("heading", { level: 1, name: "sec-ui.example Records" });
+
+    // Create a catalog producer zone and disable example.org.
+    await api.createZones({
+      names: ["cat-ui.example"],
+      kind: "catalog",
+      nameservers: ["ns1.example.net."],
+      contact: "hostmaster.example.net.",
+    });
+    const org = await api.zone("example.org", new AbortController().signal);
+    await api.setZoneOptions(org, { disabled: true });
+
+    await user.click(screen.getByRole("link", { name: "Zones" }));
+    await paste(user, await field("Find a zone"), "sec-ui.example");
+    expect(await screen.findByText("Secondary")).toBeDefined();
+    await user.clear(await field("Find a zone"));
+    await paste(user, await field("Find a zone"), "cat-ui.example");
+    expect(await screen.findByText("Catalog")).toBeDefined();
+    await user.clear(await field("Find a zone"));
+    await paste(user, await field("Find a zone"), "example.org");
+    expect(await screen.findByText("Disabled")).toBeDefined();
   });
 
   it("writes the contact as the SOA record needs it, and refuses one that does not fit", async () => {
@@ -513,6 +553,67 @@ describe("account", () => {
     const tokenRow = within((await button("Revoke some")).closest("tr") as HTMLElement);
     expect(tokenRow.getByText("shop.example.com", { exact: false })).toBeDefined();
     expect(tokenRow.getByText(/2031-02-03 23:59:59/)).toBeDefined();
+
+    // Date input enforces max="9999-12-31" and rejects invalid 5-digit years.
+    await user.click(await button("New token"));
+    const form = await inDialog();
+    const expiry = form.getByLabelText<HTMLInputElement>("Expires");
+    expect(expiry.getAttribute("max")).toBe("9999-12-31");
+    await paste(user, form.getByLabelText("Name"), "bad-date");
+    await paste(user, form.getByLabelText("Zone names"), "example.net");
+    fireEvent.change(expiry, { target: { value: "0999-01-01" } });
+    await user.click(form.getByRole("button", { name: "Create token" }));
+    expect(form.getByText("Enter a valid date with a 4-digit year (1000–9999).")).toBeDefined();
+  });
+
+  it("shows granular F11 rules on editor and viewer tokens", async () => {
+    await api.login("editor", simulatedPassword);
+    await api.createToken({
+      name: "ddns-edit",
+      role: "editor",
+      zones: ["example.net"],
+      acme_only: false,
+      acme_name: null,
+      rules: [
+        { pattern: "home.example.net", types: ["A", "AAAA"] },
+        { pattern: "*.dyn.example.net", types: ["TXT"] },
+      ],
+      expires_at: null,
+    });
+    await api.createToken({
+      name: "ddns-view",
+      role: "viewer",
+      zones: ["example.net"],
+      acme_only: false,
+      acme_name: null,
+      rules: [{ pattern: "*.dyn.example.net", types: ["A"] }],
+      expires_at: null,
+    });
+    await api.createToken({
+      name: "plain-view",
+      role: "viewer",
+      zones: ["example.net"],
+      acme_only: false,
+      acme_name: null,
+      expires_at: null,
+    });
+
+    const { container } = await renderAs("editor", "/account");
+    const editRow = within((await button("Revoke ddns-edit")).closest("tr") as HTMLElement);
+    expect(editRow.getByText(/Rules:/)).toBeDefined();
+    expect(editRow.getByText("home.example.net")).toBeDefined();
+    expect(editRow.getByText(/\(A, AAAA\)/)).toBeDefined();
+    expect(editRow.getByText("*.dyn.example.net")).toBeDefined();
+    expect(editRow.getByText(/\(TXT\)/)).toBeDefined();
+
+    const viewRulesRow = within((await button("Revoke ddns-view")).closest("tr") as HTMLElement);
+    expect(viewRulesRow.getByText(/Nothing, only reads rules:/)).toBeDefined();
+    expect(viewRulesRow.getByText("*.dyn.example.net")).toBeDefined();
+    expect(viewRulesRow.getByText(/\(A\)/)).toBeDefined();
+
+    const plainViewRow = within((await button("Revoke plain-view")).closest("tr") as HTMLElement);
+    expect(plainViewRow.getByText("Nothing, only reads")).toBeDefined();
+    expect(await seriousViolations(container)).toEqual([]);
   });
 });
 
@@ -1212,6 +1313,74 @@ describe("logs", () => {
     await user.click(await button("Try again"));
     await screen.findByRole("table", { name: "Logged queries" });
     expect(screen.queryByText("Query log cannot be read here")).toBeNull();
+  });
+
+  it("exports logged queries as NDJSON and CSV with validation and error handling", async () => {
+    const createObjectURL = vi.fn(() => "blob:mock-export");
+    const revokeObjectURL = vi.fn();
+    Object.defineProperty(URL, "createObjectURL", { value: createObjectURL, configurable: true });
+    Object.defineProperty(URL, "revokeObjectURL", { value: revokeObjectURL, configurable: true });
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(() => undefined);
+    const scheduledRevokes: (() => void)[] = [];
+    const realSetTimeout = window.setTimeout.bind(window);
+    const timeoutSpy = vi.spyOn(window, "setTimeout").mockImplementation(((
+      cb: TimerHandler,
+      delay?: number,
+      ...args: unknown[]
+    ) => {
+      if (delay === 1000 && typeof cb === "function") {
+        scheduledRevokes.push(() => {
+          (cb as () => void)();
+        });
+        return 0 as unknown as ReturnType<typeof window.setTimeout>;
+      }
+      return realSetTimeout(cb, delay, ...args);
+    }) as typeof window.setTimeout);
+
+    try {
+      const { user, container } = await renderAs("admin", "/logs/queries");
+      await screen.findByRole("table", { name: "Logged queries" });
+
+      // Client-side validation rejects invalid limit and since.
+      await user.clear(await field("Limit"));
+      await paste(user, await field("Limit"), "5000");
+      await paste(user, await field("Since (UTC)"), "not-a-timestamp");
+      await user.click(await button("Export queries"));
+      expect(screen.getByText("Enter a whole number from 1 to 1000.")).toBeDefined();
+      expect(screen.getByText(/Enter an RFC 3339 timestamp/)).toBeDefined();
+
+      // Valid NDJSON export defers URL.revokeObjectURL by 1000ms.
+      await user.clear(await field("Limit"));
+      await paste(user, await field("Limit"), "20");
+      await user.clear(await field("Since (UTC)"));
+      await user.selectOptions(await field("Transport"), "udp");
+      await user.click(await button("Export queries"));
+      expect(await screen.findByText("Query log exported as NDJSON.")).toBeDefined();
+      expect(createObjectURL).toHaveBeenCalledTimes(1);
+      expect(revokeObjectURL).not.toHaveBeenCalled();
+      expect(scheduledRevokes).toHaveLength(1);
+      scheduledRevokes[0]?.();
+      expect(revokeObjectURL).toHaveBeenCalledWith("blob:mock-export");
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+
+      // Valid CSV export.
+      await user.selectOptions(await field("Format"), "csv");
+      await user.click(await button("Export queries"));
+      expect(await screen.findByText("Query log exported as CSV.")).toBeDefined();
+      expect(createObjectURL).toHaveBeenCalledTimes(2);
+      expect(scheduledRevokes).toHaveLength(2);
+      expect(await seriousViolations(container)).toEqual([]);
+
+      // API failure renders ActionError cleanly.
+      scenario.set({ responses: "failing" });
+      await user.click(await button("Export queries"));
+      expect(await screen.findByText("Could not export query log")).toBeDefined();
+    } finally {
+      timeoutSpy.mockRestore();
+      clickSpy.mockRestore();
+    }
   });
 
   it("pages access log and filters audit and access by account", async () => {

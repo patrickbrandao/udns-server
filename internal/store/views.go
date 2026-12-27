@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"net/netip"
 	"slices"
 	"strings"
@@ -99,6 +100,17 @@ func compileViewData(data json.RawMessage) (ViewData, []netip.Prefix, map[string
 	return normalizeViewData(raw)
 }
 
+// NormalizeViewPrefix masks p and converts IPv4-mapped IPv6 prefixes
+// (::ffff:x.x.x.x/N with 96 <= N <= 128) into their equivalent IPv4 prefix
+// (x.x.x.x/(N-96)) so unmapped IPv4 clients match properly.
+func NormalizeViewPrefix(p netip.Prefix) netip.Prefix {
+	p = p.Masked()
+	if a := p.Addr(); a.Is4In6() && p.Bits() >= 96 {
+		return netip.PrefixFrom(a.Unmap(), p.Bits()-96).Masked()
+	}
+	return p
+}
+
 func normalizeViewData(raw ViewData) (ViewData, []netip.Prefix, map[string]struct{}, error) {
 	if raw.Priority < MinViewPriority || raw.Priority > MaxViewPriority {
 		return ViewData{}, nil, nil, fmt.Errorf("%w: priority must be between %d and %d", ErrViewData, MinViewPriority, MaxViewPriority)
@@ -121,7 +133,7 @@ func normalizeViewData(raw ViewData) (ViewData, []netip.Prefix, map[string]struc
 			if err != nil || !p.IsValid() || p.Addr().Zone() != "" {
 				return ViewData{}, nil, nil, fmt.Errorf("%w: invalid CIDR network %q", ErrViewData, s)
 			}
-			p = p.Masked()
+			p = NormalizeViewPrefix(p)
 			canon := p.String()
 			if _, dup := seenNets[canon]; dup {
 				continue
@@ -210,6 +222,30 @@ func (r *ViewRule) MatchPrefix(ip netip.Addr) (prefixLen int, matched bool) {
 	return prefixLen, matched
 }
 
+// MatchECSPrefix reports whether ip matches any configured CIDR prefix in r whose
+// bit length does not exceed maxBits (the D-0060 privacy ceiling: /24 IPv4, /56 IPv6,
+// preventing host-bit truncation from falsely matching narrower CIDRs while allowing
+// shorter ECS SOURCE prefixes to match and return SCOPE > SOURCE per RFC 7871 §7.3.1).
+// When multiple eligible prefixes match, it returns the shortest prefix length to
+// maximize safe RFC 7871 ECS cacheability. Allocates zero bytes.
+func (r *ViewRule) MatchECSPrefix(ip netip.Addr, maxBits int) (prefixLen int, matched bool) {
+	if r == nil || !ip.IsValid() {
+		return 0, false
+	}
+	if ip.Is4In6() {
+		ip = ip.Unmap()
+	}
+	for _, p := range r.Networks {
+		if p.Bits() <= maxBits && p.Contains(ip) {
+			if !matched || p.Bits() < prefixLen {
+				prefixLen = p.Bits()
+				matched = true
+			}
+		}
+	}
+	return prefixLen, matched
+}
+
 // Match reports whether an incoming query from ip (and optional uppercase ISO
 // country code) satisfies this view rule. Matching either a network prefix or a
 // country code is sufficient (specs/017). Match allocates zero bytes.
@@ -238,11 +274,35 @@ func (r *ViewRule) Match(ip netip.Addr, country string) bool {
 // and their active named views, read from a single atomic load (0 allocations).
 type ServedSnapshot struct {
 	Zones           *dns.Zones
+	catalogs        map[dns.Name]*dns.Zone
 	views           map[dns.Name][]ViewRule
 	ecsZones        map[dns.Name]bool
 	confineZones    map[dns.Name]bool
 	reportChannels  map[dns.Name]dns.Name
 	secondaryStatus map[dns.Name]SecondaryStatus
+	autoPTR         map[dns.Name]*dns.AutoPTR
+	weighted        map[*dns.Zone]map[SetID]*dns.WeightedPool
+}
+
+// CatalogZone returns the served Catalog Producer zone matching name exactly, or nil.
+// Zero allocations when no catalog zones exist.
+func (s ServedSnapshot) CatalogZone(name dns.Name) *dns.Zone {
+	if len(s.catalogs) == 0 {
+		return nil
+	}
+	return s.catalogs[name.Lower()]
+}
+
+// AllCatalogZones iterates over all served Catalog Producer zones in this snapshot.
+// Zero allocations.
+func (s ServedSnapshot) AllCatalogZones() iter.Seq[*dns.Zone] {
+	return func(yield func(*dns.Zone) bool) {
+		for _, z := range s.catalogs {
+			if z != nil && !yield(z) {
+				return
+			}
+		}
+	}
 }
 
 // Views returns the active named views for zone, ordered by (Priority ASC, Name ASC),
@@ -284,6 +344,16 @@ func (s ServedSnapshot) ReportChannel(zone dns.Name) (agent dns.Name, hasOverrid
 	return agent, hasOverride
 }
 
+// SecondaryStatus returns the SecondaryStatus of the exact enabled secondary zone, if any.
+// Zero allocations.
+func (s ServedSnapshot) SecondaryStatus(zone dns.Name) (st SecondaryStatus, ok bool) {
+	if len(s.secondaryStatus) == 0 {
+		return SecondaryStatus{}, false
+	}
+	st, ok = s.secondaryStatus[zone.Lower()]
+	return st, ok
+}
+
 // SecondaryStatusFor returns the SecondaryStatus of the deepest secondary zone enclosing qname,
 // if any (specs/019, D-0062). Zero allocations when no secondary zones exist.
 func (s ServedSnapshot) SecondaryStatusFor(qname dns.Name) (zone dns.Name, st SecondaryStatus, ok bool) {
@@ -302,6 +372,33 @@ func (s ServedSnapshot) SecondaryStatusFor(qname dns.Name) (zone dns.Name, st Se
 	}
 }
 
+// AutoPTR returns the pre-compiled AutoPTR synthesizer for an unsigned reverse zone, or nil.
+// Zero allocations.
+func (s ServedSnapshot) AutoPTR(zone dns.Name) *dns.AutoPTR {
+	if len(s.autoPTR) == 0 {
+		return nil
+	}
+	return s.autoPTR[zone.Lower()]
+}
+
+// WeightedMap returns the pre-compiled weighted round-robin pools for served zone z, or nil.
+// Zero allocations.
+func (s ServedSnapshot) WeightedMap(z *dns.Zone) map[SetID]*dns.WeightedPool {
+	if z == nil || len(s.weighted) == 0 {
+		return nil
+	}
+	return s.weighted[z]
+}
+
+// WeightedPool returns the pre-compiled weighted pool for (owner, typ) in served zone z, or nil.
+func (s ServedSnapshot) WeightedPool(z *dns.Zone, owner dns.Name, typ dns.Type) *dns.WeightedPool {
+	m := s.WeightedMap(z)
+	if len(m) == 0 {
+		return nil
+	}
+	return m[SetID{Name: owner.Lower(), Type: typ}]
+}
+
 // ServedSnapshot returns an atomic snapshot of the default zones and their
 // active named views without locking or allocating.
 func (s *Store) ServedSnapshot() ServedSnapshot {
@@ -311,11 +408,14 @@ func (s *Store) ServedSnapshot() ServedSnapshot {
 	}
 	return ServedSnapshot{
 		Zones:           c.served,
+		catalogs:        c.catalogs,
 		views:           c.views,
 		ecsZones:        c.ecsZones,
 		confineZones:    c.confineZones,
 		reportChannels:  c.reportChannels,
 		secondaryStatus: c.secondaryStatus,
+		autoPTR:         c.autoPTR,
+		weighted:        c.weighted,
 	}
 }
 
@@ -393,7 +493,8 @@ func (s *Store) ViewInfo(zone dns.Name, view string) (ViewInfo, bool) {
 		return ViewInfo{}, false
 	}
 	lower := zone.Lower()
-	if c.zones[Key{Kind: KindZone, Zone: lower}] == nil {
+	def := c.zones[Key{Kind: KindZone, Zone: lower}]
+	if def == nil || NormalizeZoneKind(def.head.kind) != ZoneKindPrimary {
 		return ViewInfo{}, false
 	}
 	vc := c.zones[Key{Kind: KindZone, Zone: lower, View: view}]
@@ -417,8 +518,15 @@ func (s *Store) ListViews(ctx context.Context, zone dns.Name) ([]ViewInfo, error
 
 	lower := zone.Lower()
 	c := s.copies.Load()
-	if c == nil || c.zones[Key{Kind: KindZone, Zone: lower}] == nil {
+	if c == nil {
 		return nil, fmt.Errorf("%s: %w", ZoneKey(lower), ErrNotFound)
+	}
+	def := c.zones[Key{Kind: KindZone, Zone: lower}]
+	if def == nil {
+		return nil, fmt.Errorf("%s: %w", ZoneKey(lower), ErrNotFound)
+	}
+	if NormalizeZoneKind(def.head.kind) != ZoneKindPrimary {
+		return nil, nil
 	}
 	var out []ViewInfo
 	for k, vc := range c.zones {

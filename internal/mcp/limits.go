@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"net/netip"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
@@ -27,6 +26,13 @@ type rateKey [1 + sha256.Size]byte
 
 func credentialKey(value string) (k rateKey) {
 	sum := sha256.Sum256([]byte(value))
+	copy(k[1:], sum[:])
+	return k
+}
+
+func accountKey(name string) (k rateKey) {
+	k[0] = 1
+	sum := sha256.Sum256([]byte(name))
 	copy(k[1:], sum[:])
 	return k
 }
@@ -106,17 +112,65 @@ func (l *rateLimiter) begin(k rateKey) verdict {
 	}}
 }
 
+// budget bounds the memory of the bodies that are being read and used, both
+// globally (limit) and per account or client key (perKey).
 type budget struct {
-	limit int64
-	used  atomic.Int64
+	limit  int64
+	perKey int64
+
+	mu    sync.Mutex
+	used  int64
+	byKey map[rateKey]int64
 }
 
-func (b *budget) take(n int64) func() {
-	if b.used.Add(n) > b.limit {
-		b.used.Add(-n)
-		return nil
+// add reserves n additional bytes for k, returning false when the global or per-key cap would be exceeded.
+func (b *budget) add(k rateKey, n int64) bool {
+	if n <= 0 {
+		return true
 	}
-	return func() { b.used.Add(-n) }
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if n > b.limit-b.used || (b.perKey > 0 && n > b.perKey-b.byKey[k]) {
+		return false
+	}
+	if b.byKey == nil {
+		b.byKey = make(map[rateKey]int64)
+	}
+	b.used += n
+	b.byKey[k] += n
+	return true
+}
+
+// release returns n previously reserved bytes for k, removing zeroed entries from byKey.
+func (b *budget) release(k rateKey, n int64) {
+	if n <= 0 {
+		return
+	}
+	b.mu.Lock()
+	b.used -= n
+	if b.used < 0 {
+		b.used = 0
+	}
+	if rem := b.byKey[k] - n; rem <= 0 {
+		delete(b.byKey, k)
+	} else {
+		b.byKey[k] = rem
+	}
+	b.mu.Unlock()
+}
+
+// total returns the total bytes currently reserved across all keys.
+func (b *budget) total() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.used
+}
+
+// keyUsage returns the bytes currently reserved for k and the number of active keys.
+func (b *budget) keyUsage(k rateKey) (used int64, keys int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.byKey[k], len(b.byKey)
 }
 
 // hold waits for a slot among large requests. If waiting was required, it re-checks

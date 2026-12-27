@@ -145,8 +145,7 @@ docker run -d --pull never --name "$name-server" --network "$net" --network-alia
 ready=0
 i=0
 while [ "$i" -lt 120 ]; do
-	if docker exec "$name-server" /udns-server healthcheck -metrics-listen 127.0.0.1:2055 >/dev/null 2>&1 || \
-		docker exec "$name-server" /udns-server healthcheck >/dev/null 2>&1; then
+	if docker exec "$name-server" /udns-server healthcheck >/dev/null 2>&1; then
 		ready=1
 		break
 	fi

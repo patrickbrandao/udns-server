@@ -76,7 +76,9 @@ accept edits locally without forwarding to a primary node.
 - **Simultaneous connections:** When two servers connect to each other at the same time, the connection initiated by the
   server with the lower server identity is kept and the duplicate is closed.
 - **Keepalive and reconnect:** Pings run every 5 seconds; a silent connection is dropped after 15 seconds. Failed
-  connections retry starting at 1 second and backing off exponentially up to 30 seconds with random jitter.
+  connections retry starting at 1 second and backing off exponentially up to 30 seconds with random jitter. Exponential
+  backoff is preserved when a connection fails due to a protocol error, snapshot failure, or server removal, and resets
+  only after a healthy connection makes real progress.
 - **Private material in transit:** DNSSEC private keys and TSIG secrets travel decrypted inside the authenticated TLS
   1.3 tunnel and are re-encrypted at rest by each server using its own local `master.key`.
 
@@ -139,7 +141,17 @@ and accepting edits locally and reconciles automatically once connectivity retur
   originated by third peers. New local batches are pushed immediately to all connected peers.
 - If old batches required by a lagging peer were already pruned, the peer receives a **full snapshot** (`snapshot`)
   carrying active items, tombstones, available history, creation versions, reserved competing versions and missing-secret
-  markers.
+  markers. Snapshots stream chunk by chunk on both ends with O(1 chunk) memory:
+  - On the sender, paginated SQLite export (bounded to at most 2 concurrent exports so read connections remain available
+    for API, synchronization, and local edits) stages chunks into a private `0600` file under `data_dir/tmp/` encrypted
+    per frame with an ephemeral in-memory AES-256-GCM key, releasing the SQLite read connection and WAL read transaction
+    before streaming over TCP under outbound byte-budget backpressure (8 MiB per peer with dedicated control headroom).
+  - On the receiver, incoming chunks are likewise staged in a private `0600` encrypted file under `data_dir/tmp/` before
+    being imported in a single atomic SQLite transaction one chunk at a time.
+  - On both ends, the ephemeral key is zeroed and the staging file is unlinked immediately on completion, error, or
+    disconnect (and any orphaned crash leftovers are removed on the next startup), so plaintext secrets never touch disk.
+  - If a snapshot fails or is rejected, the receiver logs an error and raises the `snapshot_failed` operational warning
+    until a subsequent snapshot succeeds or the peer converges.
 - **Conflict resolution:**
   1. For each item, the highest Hybrid Logical Clock (HLC) version wins.
   2. At each DNS name, if both `CNAME` and other record types are active, the highest version between the `CNAME` and
@@ -155,9 +167,10 @@ and accepting edits locally and reconciles automatically once connectivity retur
 
 ## Slow peers
 
-Each peer connection has a bounded outbound queue. If a slow or stalled peer fills its queue, the server closes that
-connection and records `udns_sync_slow_peer_drops_total`. Local writes never block on remote peers; the slow peer
-catches up when it reconnects.
+Each peer connection has a bounded outbound queue (256 frames / 8 MiB aggregate bytes) and a bounded inbound apply queue
+(8 MiB aggregate bytes). If a slow or stalled peer fills its outbound queue, the server closes that connection and
+records `udns_sync_slow_peer_drops_total`. Local writes never block on remote peers; the slow peer catches up when it
+reconnects.
 
 ## Removing a server
 
@@ -174,9 +187,18 @@ the previous minor release). Upgrade one server at a time and wait until it retu
 the next. If two peers share no compatible protocol version, the connection is closed with an `incompatible_version`
 warning on both sides.
 
+`have` messages also carry an additive `"published"` list reporting which DNSSEC keys are actually published in the
+served apex `DNSKEY` RRset of each signed view (separately from `"served"`, which reports signing keys). This lets
+multi-server groups coordinate RFC 6781 §4.1.4 algorithm rollover transitions (Step 2→3 publication and Step 4→5
+withdrawal) safely across restarts, disconnects, and named views. Peers running the previous minor release ignore
+`"published"` on receive and omit it on send; normal synchronization continues uninterrupted, while algorithm rollover
+Step 2→3 and Step 4→5 transitions pause with an `incompatible_version` warning (and a DNSSEC status warning) until all
+peers are upgraded.
+
 ## Limits
 
 - Maximum synchronization frame size: 4 MB (JSON UTF-8 with 4-byte length prefix).
+- Maximum P2P snapshot stream safety cap (disk-staged): 65,536 chunks / 4 GiB.
 - Maximum edit batch size: 1,000 items or 1 MB.
 - Batch and tombstone retention: kept until every server in the group confirms them, for at least `retention.sync_min`
   (default `7d`).
@@ -186,7 +208,7 @@ warning on both sides.
 Inspect synchronization health through:
 
 - **`GET /api/v1/status`** — local `state`, `peers_total`, `peers_connected`, `pending_batches`, `missing_secrets`, and
-  warnings (`clock_skew`, `incompatible_version`, `duplicate_identity`).
+  warnings (`clock_skew`, `incompatible_version`, `duplicate_identity`, `snapshot_failed`).
 - **`GET /api/v1/servers`** — per-server membership, `connected`, `state`, `last_confirmed_at`, `pending_batches`,
   `lag_ms`, and per-peer warnings.
 - **`/metrics`** (default `127.0.0.1:2055`) — Prometheus series under `udns_sync_*`:

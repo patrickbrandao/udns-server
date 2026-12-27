@@ -222,6 +222,32 @@ type acmeClient struct {
 	nonce   string
 }
 
+func defaultACMETransport() *http.Transport {
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
+	if tr.TLSClientConfig == nil {
+		tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	} else {
+		cfg := tr.TLSClientConfig.Clone()
+		if cfg.MinVersion < tls.VersionTLS12 {
+			cfg.MinVersion = tls.VersionTLS12
+		}
+		tr.TLSClientConfig = cfg
+	}
+	return tr
+}
+
 func newACMEClient(directoryURL string, httpClient *http.Client, pollInterval time.Duration) *acmeClient {
 	if pollInterval <= 0 {
 		pollInterval = defaultPollInterval
@@ -238,16 +264,29 @@ func newACMEClient(directoryURL string, httpClient *http.Client, pollInterval ti
 	}
 	if httpClient == nil {
 		httpClient = &http.Client{
-			Timeout: 30 * time.Second,
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
-			},
+			Timeout:       30 * time.Second,
+			Transport:     defaultACMETransport(),
 			CheckRedirect: c.checkRedirect,
 		}
 	} else {
 		clientCopy := *httpClient
 		if clientCopy.CheckRedirect == nil {
 			clientCopy.CheckRedirect = c.checkRedirect
+		}
+		if clientCopy.Transport == nil {
+			clientCopy.Transport = defaultACMETransport()
+		} else if tr, ok := clientCopy.Transport.(*http.Transport); ok && tr != nil {
+			trCopy := tr.Clone()
+			if trCopy.TLSClientConfig == nil {
+				trCopy.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+			} else {
+				cfg := trCopy.TLSClientConfig.Clone()
+				if cfg.MinVersion < tls.VersionTLS12 {
+					cfg.MinVersion = tls.VersionTLS12
+				}
+				trCopy.TLSClientConfig = cfg
+			}
+			clientCopy.Transport = trCopy
 		}
 		httpClient = &clientCopy
 	}

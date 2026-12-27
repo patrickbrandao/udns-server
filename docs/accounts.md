@@ -155,6 +155,8 @@ A token belongs to an account, and does what the account may do or less:
 - optionally, only TXT records whose first label is `_acme-challenge`, also below one name alone. Such a token reads and
   changes only these records: the list of a zone has the ones that it reaches, and no other. Of its zones it also sees what
   is about the whole zone, such as the number of sets, the serial and the state of DNSSEC;
+- optionally (mutually exclusive with `_acme-challenge`), granular `rules` (F11) restricting record reads and edits to
+  matching `(pattern, types)` entries on the default view only;
 - optionally, an expiration.
 
 The value appears once, when the token is created: `udns_`, 16 digits that identify the token, `_` and 64 random

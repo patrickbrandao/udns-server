@@ -1,12 +1,33 @@
 import { describe, expect, it } from "vitest";
-import { canonicalCidr, isClassless, parseBlock, parseIPv4, parseIPv6, reverseZones } from "./ip";
+import {
+  canonicalCidr,
+  compareIPBytes,
+  formatIPBytes,
+  ipBytesKey,
+  isClassless,
+  parseBlock,
+  parseIPRecord,
+  parseIPv4,
+  parseIPv6,
+  reverseZones,
+} from "./ip";
 import { absolute, compareNames, displayName, nameError, relative } from "./names";
 import {
+  canonicalType,
   checkValues,
+  customTypeError,
   describeTtl,
   emptyValues,
+  filterTypeError,
   formatRecord,
+  hasStructuredForm,
+  isEditableType,
+  isGenericRData,
+  normalizeTxtRecord,
   parseRecord,
+  quoteSingle,
+  readStored,
+  recordType,
   recordTypes,
   ttlError,
 } from "./records";
@@ -132,6 +153,30 @@ describe("addresses", () => {
   ])("refuses invalid CIDR %s", (input) => {
     expect(canonicalCidr(input)).toBeUndefined();
   });
+
+  it("parses, compares, keys, and formats A/AAAA canonical bytes matching Go dns.ParseData", () => {
+    const v4 = ["192.0.2.10", "192.0.2.2", "192.0.2.9"].map((ip) => parseIPRecord("A", ip) ?? []);
+    expect(v4.map((b) => formatIPBytes("A", b))).toEqual(["192.0.2.10", "192.0.2.2", "192.0.2.9"]);
+    expect([...v4].sort(compareIPBytes).map((b) => formatIPBytes("A", b))).toEqual([
+      "192.0.2.2",
+      "192.0.2.9",
+      "192.0.2.10",
+    ]);
+
+    const expanded = parseIPRecord("AAAA", "2001:0db8:0000::0001");
+    const short = parseIPRecord("AAAA", "2001:db8::1");
+    const higher = parseIPRecord("AAAA", "2001:db8::2");
+    expect(expanded).toEqual(short);
+    expect(ipBytesKey(expanded ?? [])).toBe(ipBytesKey(short ?? []));
+    expect(formatIPBytes("AAAA", expanded ?? [])).toBe("2001:db8::1");
+    expect(compareIPBytes(short ?? [], higher ?? [])).toBeLessThan(0);
+
+    // RFC 3597 generic syntax for A and AAAA.
+    expect(parseIPRecord("A", "\\# 4 c0000209")).toEqual([192, 0, 2, 9]);
+    expect(parseIPRecord("AAAA", "\\# 16 20010db8000000000000000000000001")).toEqual(short);
+    expect(parseIPRecord("A", "\\# 3 c00002")).toBeUndefined();
+    expect(parseIPRecord("TXT", "192.0.2.1")).toBeUndefined();
+  });
 });
 
 describe("records", () => {
@@ -165,6 +210,40 @@ describe("records", () => {
     expect(parseRecord("TXT", odd)).toEqual({ text: 'é "\\' });
   });
 
+  it("keeps CAA values > 255 bytes as a single quoted string and rejects multi-string CAA", () => {
+    const longValue = `https://ca.example.org/policy?token=${"a".repeat(260)}`;
+    expect(longValue.length).toBeGreaterThan(255);
+    expect(quoteSingle(longValue)).toBe(`"${longValue}"`);
+    const formatted = formatRecord("CAA", { flags: "0", tag: "iodef", value: longValue }, zone);
+    expect(formatted).toBe(`0 iodef "${longValue}"`);
+    expect(parseRecord("CAA", formatted)).toEqual({ flags: "0", tag: "iodef", value: longValue });
+    expect(parseRecord("CAA", '0 issue "a" "b"')).toBeUndefined();
+  });
+
+  it("handles empty TXT, multi-string TXT, escape isolation, and UTF-8 across chunks", () => {
+    expect(parseRecord("TXT", '""')).toEqual({ text: "" });
+    expect(checkValues("TXT", { text: "" }, zone)).toEqual({});
+    expect(formatRecord("TXT", { text: "" }, zone)).toBe('""');
+    expect(normalizeTxtRecord('""')).toBe('""');
+    expect(normalizeTxtRecord('"part1" "part2"')).toBe('"part1" "part2"');
+    expect(normalizeTxtRecord('"" ""')).toBe('"" ""');
+    expect(normalizeTxtRecord("foo bar")).toBe('"foo" "bar"');
+    expect(parseRecord("TXT", 'a "b"')).toEqual({ text: "ab" });
+    // Escapes never bleed across adjacent quoted strings.
+    expect(parseRecord("TXT", '"\\06" "5"')).toEqual({ text: "065" });
+    expect(normalizeTxtRecord('"\\06" "5"')).toBe('"06" "5"');
+    // Multi-byte UTF-8 character split across a 255-byte boundary round-trips losslessly.
+    const accents = "é".repeat(150);
+    const splitAccents = formatRecord("TXT", { text: accents }, zone);
+    expect(parseRecord("TXT", splitAccents)).toEqual({ text: accents });
+    // Malformed syntax or single TXT chunk > 255 bytes is rejected.
+    expect(parseRecord("TXT", '"unterminated')).toBeUndefined();
+    expect(parseRecord("TXT", '"\\256"')).toBeUndefined();
+    expect(parseRecord("TXT", `"${"x".repeat(256)}"`)).toBeUndefined();
+    expect(normalizeTxtRecord(`"${"x".repeat(256)}"`)).toBeUndefined();
+    expect(normalizeTxtRecord('"a"b')).toBeUndefined();
+  });
+
   it("counts the zone in the size of a name that is relative to it", () => {
     const part = "x".repeat(60);
     const fits = `${part}.${part}.${part}.${"x".repeat(253 - 183 - 1 - "example.net".length)}`;
@@ -194,11 +273,88 @@ describe("records", () => {
     });
   });
 
-  it("has a form for every editable type of D-0045", () => {
+  it("has structured forms for core types and zone-file text fallback for D-0054 RFC and TYPEnnn types", () => {
     expect(recordTypes.map((t) => t.type).sort()).toEqual(
       "A AAAA CAA CNAME DS HTTPS MX NS PTR SOA SRV SSHFP SVCB TLSA TXT".split(" "),
     );
     expect(emptyValues("MX")).toEqual({ preference: "10", exchange: "" });
+
+    expect(hasStructuredForm("A")).toBe(true);
+    for (const [type, sample] of [
+      ["DNAME", "new.example.org."],
+      ["NAPTR", '100 10 "u" "E2U+sip" "!^.*$!sip:info@example.com!" .'],
+      ["DSYNC", "CDS NOTIFY 5359 scanner.example.net."],
+      ["HHIT", "AQIDBA=="],
+      ["BRID", "BAUGBw=="],
+      ["ZONEMD", `2026122301 1 1 ${"ef".repeat(48)}`],
+      ["TYPE65280", "\\# 4 01020304"],
+    ] as const) {
+      expect(hasStructuredForm(type)).toBe(false);
+      expect(isEditableType(type)).toBe(true);
+      expect(recordType(type).type).toBe(type);
+      const parsed = parseRecord(type, sample);
+      expect(parsed).toEqual({ text: sample });
+      expect(checkValues(type, parsed ?? {}, zone)).toEqual({});
+      expect(formatRecord(type, parsed ?? {}, zone)).toBe(sample);
+      const stored = readStored(type, [sample]);
+      expect(stored.records.has(sample)).toBe(true);
+      expect(stored.fields.get("text")?.has(sample)).toBe(true);
+    }
+    expect(recordType("DNAME").single).toBe(true);
+    expect(parseRecord("DNAME", "  ")).toBeUndefined();
+    expect(checkValues("DNAME", { text: "" }, zone)).toEqual({ text: "Value is required." });
+
+    // Canonicalization of numeric RFC 3597 TYPEnnn to known RFC mnemonics (matches dns.ParseType.String).
+    expect(canonicalType("type1")).toBe("A");
+    expect(canonicalType("TYPE5")).toBe("CNAME");
+    expect(canonicalType("TYPE6")).toBe("SOA");
+    expect(canonicalType("type39")).toBe("DNAME");
+    expect(canonicalType("TYPE46")).toBe("RRSIG");
+    expect(canonicalType("TYPE48")).toBe("DNSKEY");
+    expect(canonicalType("type66")).toBe("DSYNC");
+    expect(canonicalType("type65280")).toBe("TYPE65280");
+    expect(isGenericRData("\\# 4 01020304")).toBe(true);
+    expect(isGenericRData('"\\# 4 01020304"')).toBe(false);
+
+    // Meta, server-managed DNSSEC, and RFC-obsoleted types are not editable (D-0054).
+    for (const bad of [
+      "SPF",
+      "ANY",
+      "OPT",
+      "RRSIG",
+      "NSEC",
+      "DNSKEY",
+      "TYPE0",
+      "TYPE46",
+      "TYPE255",
+      "TYPE65535",
+      "TYPE99",
+    ]) {
+      expect(isEditableType(bad)).toBe(false);
+    }
+    expect(customTypeError("TYPE65280", false)).toBeUndefined();
+    expect(customTypeError("TYPE1", false)).toBeUndefined();
+    expect(customTypeError("dname", false)).toBeUndefined();
+    expect(customTypeError("SOA", false)).toMatch(/SOA cannot be added/);
+    expect(customTypeError("TYPE6", false)).toMatch(/SOA cannot be added/);
+    expect(customTypeError("SOA", true)).toBe("SOA cannot be overridden in a view.");
+    expect(customTypeError("TYPE6", true)).toBe("SOA cannot be overridden in a view.");
+    expect(customTypeError("DNSKEY", true)).toBe("DNSKEY cannot be overridden in a view.");
+    expect(customTypeError("TYPE46", true)).toBe("RRSIG cannot be overridden in a view.");
+    expect(customTypeError("SPF", false)).toBeDefined();
+    expect(customTypeError("", false)).toBeDefined();
+
+    // Filter validation accepts editable types, managed DNSSEC types in default view, and TYPE1–TYPE65535.
+    expect(filterTypeError("", false)).toBeUndefined();
+    expect(filterTypeError("type1", false)).toBeUndefined();
+    expect(filterTypeError("DNSKEY", false)).toBeUndefined();
+    expect(filterTypeError("TYPE48", false)).toBeUndefined();
+    expect(filterTypeError("TYPE65280", true)).toBeUndefined();
+    expect(filterTypeError("DNSKEY", true)).toBe("DNSKEY cannot be overridden in a view.");
+    expect(filterTypeError("SOA", true)).toBe("SOA cannot be overridden in a view.");
+    expect(filterTypeError("FOO", false)).toBeDefined();
+    expect(filterTypeError("TYPE0", false)).toBeDefined();
+    expect(filterTypeError("TYPE99999", false)).toBeDefined();
   });
 
   it("checks and describes the TTL", () => {

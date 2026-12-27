@@ -56,7 +56,7 @@ O último administrador ativo não pode ser excluído, desativado nem rebaixado.
 ### Tokens
 
 - Pertencem a uma conta, com nome, zonas, papel e expiração opcional.
-- Podem ser restritos a registros TXT em `_acme-challenge` ([013](013-acme-e-dns-update.md)).
+- Podem ser restritos a registros TXT em `_acme-challenge` ([013](013-acme-e-dns-update.md)) ou a regras granulares (`rules`, F11) por padrão de nome e tipos de registro; em ambos os casos operam exclusivamente na view padrão da zona (rotas `/views` e consultas/edições com parâmetro `view` na API HTTP ou no MCP são recusadas com `403` antes de consultar a existência da view, sem revelar views nomeadas ou privadas).
 - O valor aparece uma única vez; o banco guarda só o resumo criptográfico.
 - Perder a permissão na zona reduz o token na mesma hora.
 - Um token não cria, altera nem exclui contas, permissões, tokens e chaves TSIG, nem muda senhas: só uma sessão faz isso. Assim, um token
@@ -64,7 +64,7 @@ O último administrador ativo não pode ser excluído, desativado nem rebaixado.
 
 ### Permissão na gravação
 
-A permissão é conferida quando o pedido chega e, de novo, na vez de gravar. Quem a perdeu no intervalo tem o pedido recusado.
+A permissão é conferida quando o pedido chega e, de novo, na vez de gravar. Quem a perdeu no intervalo tem o pedido recusado. Ao definir `alias_of` ou `template` em `PUT /zones/{zone}/options`, a permissão de leitura (`ReadRecords`) é conferida em toda a cadeia de zonas referenciadas (`alias_of`/`template` direta e transitiva) antes de validar a existência, o estado ou ciclos de cada salto, respondendo `404` quando qualquer zona da cadeia está fora do alcance da credencial.
 
 ### Primeiro administrador
 
@@ -98,4 +98,4 @@ Contas, permissões e tokens são sincronizados. Sessões, contagem de falhas e 
 
 ## Decisões relacionadas
 
-D-0020, D-0021, D-0022
+D-0020, D-0021, D-0022, D-0067

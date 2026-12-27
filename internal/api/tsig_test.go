@@ -280,8 +280,12 @@ func TestTSIGKeyValidationAndLimit(t *testing.T) {
 		{"example.com", base(object{"expires_at": "2099-01-01T00:00:00+01:00"}), "", "expires_at: Must be an instant in UTC, such as 2026-01-31T12:00:00Z."},
 		{"example.com", base(object{"expires_at": "tomorrow"}), "", "expires_at: Must be an instant in UTC, such as 2026-01-31T12:00:00Z."},
 		{"example.com", base(object{"expires_at": "2020-01-01T00:00:00Z"}), "", "expires_at: The expiration is in the past."},
+		{"example.com", base(object{"expires_at": "0001-01-01T00:00:00Z"}), "", "expires_at: The expiration is in the past."},
+		{"example.com", base(object{"expires_at": "0001-01-01T00:00:00.000Z"}), "", "expires_at: The expiration is in the past."},
+		{"example.com", base(object{"expires_at": 123}), "", "expires_at: Must be a text."},
+		{"example.com", base(nil), "expires_at", "expires_at: Is missing."},
 		{"example.com", base(object{"expires_at": x.now().UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)}), "", "expires_at: The expiration is in the past."},
-		{"example.com", base(object{"extra": 1}), "", "<nil>: There is a field that does not exist. This request has: acme_name, acme_only, algorithm, expires_at, name."},
+		{"example.com", base(object{"extra": 1}), "", "<nil>: There is a field that does not exist. This request has: acme_name, acme_only, algorithm, expires_at, name, rules."},
 	} {
 		if tc.delete != "" {
 			delete(tc.body, tc.delete)
@@ -290,6 +294,11 @@ func TestTSIGKeyValidationAndLimit(t *testing.T) {
 		if got.field() != tc.want {
 			t.Errorf("zone=%s body=%v: got %q, want %q", tc.zone, tc.body, got.field(), tc.want)
 		}
+	}
+	if stored, err := x.store.Items(t.Context(), store.Query{Kind: store.KindTSIGKey}); err != nil {
+		t.Fatal(err)
+	} else if len(stored) != 0 {
+		t.Fatalf("expected 0 TSIG keys stored after validation failures, got %d", len(stored))
 	}
 
 	// Single-character labels (a, 0) are valid per KeyLabel pattern.

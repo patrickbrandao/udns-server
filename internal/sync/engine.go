@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/dnssec"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/store"
@@ -187,6 +188,26 @@ type servedTracking struct {
 	active        bool
 }
 
+type unpublishedTracking struct {
+	since store.Version
+	servedTracking
+}
+
+type cachedBatchSeq struct {
+	origin store.ServerID
+	seq    uint64
+	known  bool
+}
+
+type removedKeyMonitor struct {
+	sk     servedKey
+	since  store.Version
+	origin store.ServerID
+	seq    uint64
+	known  bool
+	failed bool
+}
+
 type peerRecord struct {
 	id         store.ServerID
 	name       string
@@ -201,17 +222,22 @@ type peerRecord struct {
 	peerState       State
 	peerHave        map[store.ServerID]uint64
 	hasHave         bool
+	peerWaiting     bool
 	lagMS           *uint64
 	warnings        map[string]string
 	clockSkewed     bool
 	clockSkewDetail string
 
 	// server.Group tracking (monotonic clock from opts.Running).
-	caughtUpAt       time.Duration
-	hasCaughtUp      bool
-	pendingTargetSeq uint64
-	pendingTargetAt  time.Duration
-	served           map[servedKey]servedTracking
+	caughtUpAt        time.Duration
+	hasCaughtUp       bool
+	pendingTargetSeq  uint64
+	pendingTargetAt   time.Duration
+	hasPublished      bool
+	legacyNoPublished bool
+	served            map[servedKey]servedTracking
+	published         map[servedKey]servedTracking
+	unpublished       map[servedKey]unpublishedTracking
 }
 
 type deferredBatch struct {
@@ -242,6 +268,7 @@ type Engine struct {
 
 	startOnce     sync.Once
 	stopOnce      sync.Once
+	zeroOnce      sync.Once
 	firstCopyOnce sync.Once
 
 	// Metrics counters (lock-free).
@@ -273,6 +300,7 @@ type Engine struct {
 	incompatAddrs  map[string]string
 	invalidOrigins map[store.ServerID]invalidOriginInfo
 	deferred       map[sentBatchKey]deferredBatch
+	batchSeqCache  map[store.Version]cachedBatchSeq
 
 	lastState  State
 	stateSince time.Time
@@ -284,15 +312,28 @@ type Engine struct {
 	missingItems int
 	missingRes   int
 
+	// outboundExportSem bounds concurrent Phase 1 SQLite snapshot exports (SQLite -> disk spool)
+	// so at least 2 of the 4 store s.reader connections stay available for API/sync/management reads
+	// while never blocking healthy peers behind slow Phase 2 TCP senders (specs/008 RF-06).
+	outboundExportSem chan struct{}
+
+	// inboundSnapSem bounds concurrent inbound snapshot staging/imports across all peers so
+	// simultaneous peers cannot multiply disk staging or SQLite import pressure.
+	inboundSnapSem chan struct{}
+
 	// Optional internal overrides used by white-box unit tests (nil/0 uses production defaults).
 	handshakeGate      *handshakeGate
-	maxSnapChunks      int
-	maxSnapBytes       int
+	maxSnapChunks      atomic.Int64
+	maxSnapBytes       atomic.Int64
+	outboundBytesLimit atomic.Int64
+	applyBytesLimit    atomic.Int64
 	missingPrivatePage int
 	marshalBatchFn     func(store.Batch) ([]byte, error)
 	marshalSnapshotFn  func(store.SnapshotChunk) ([]byte, error)
 	encodeFrameFn      func(string, any) ([]byte, error)
 	applyBatchFn       func(context.Context, store.Batch) (store.Result, error)
+	applyBatchesFn     func(context.Context, []store.Batch) ([]store.Result, error)
+	knownBatchesFn     func(context.Context, []store.BatchInfo) ([]bool, error)
 	storeItemFn        func(context.Context, store.Key) (store.Item, error)
 }
 
@@ -325,29 +366,36 @@ func New(opts Options) (*Engine, error) {
 		initState = StateIsolated
 	}
 
+	secrets := newSecretRing(o.GroupSecret, o.PreviousSecret)
+	o.GroupSecret = nil
+	o.PreviousSecret = nil
+
 	e := &Engine{
-		opts:           o,
-		store:          o.Store,
-		logger:         o.Logger,
-		selfID:         o.Store.ServerID(),
-		instanceID:     instID,
-		cert:           cert,
-		secrets:        newSecretRing(o.GroupSecret, o.PreviousSecret),
-		selfAddrs:      map[string]bool{},
-		addrToPeer:     map[string]store.ServerID{},
-		localHave:      map[store.ServerID]uint64{},
-		peers:          map[store.ServerID]*peerRecord{},
-		globalWarnings: map[string]string{},
-		incompatAddrs:  map[string]string{},
-		invalidOrigins: map[store.ServerID]invalidOriginInfo{},
-		deferred:       map[sentBatchKey]deferredBatch{},
-		lastState:      initState,
-		stateSince:     now,
-		peerDialers:    map[store.ServerID]dialHandle{},
-		seedDialers:    map[string]dialHandle{},
-		dialNotify:     make(chan struct{}, 1),
-		preAuthLog:     newPreAuthLogBucket(preAuthLogBurst, preAuthLogRate),
-		handshakeGate:  newHandshakeGate(o.MaxConcurrentHandshakes, o.MaxHandshakesPerSource),
+		opts:              o,
+		store:             o.Store,
+		logger:            o.Logger,
+		selfID:            o.Store.ServerID(),
+		instanceID:        instID,
+		cert:              cert,
+		secrets:           secrets,
+		selfAddrs:         map[string]bool{},
+		addrToPeer:        map[string]store.ServerID{},
+		localHave:         map[store.ServerID]uint64{},
+		peers:             map[store.ServerID]*peerRecord{},
+		globalWarnings:    map[string]string{},
+		incompatAddrs:     map[string]string{},
+		invalidOrigins:    map[store.ServerID]invalidOriginInfo{},
+		deferred:          map[sentBatchKey]deferredBatch{},
+		batchSeqCache:     map[store.Version]cachedBatchSeq{},
+		lastState:         initState,
+		stateSince:        now,
+		peerDialers:       map[store.ServerID]dialHandle{},
+		seedDialers:       map[string]dialHandle{},
+		dialNotify:        make(chan struct{}, 1),
+		outboundExportSem: make(chan struct{}, defaultMaxOutboundSnapshotExports),
+		inboundSnapSem:    make(chan struct{}, defaultMaxInboundSnapshots),
+		preAuthLog:        newPreAuthLogBucket(preAuthLogBurst, preAuthLogRate),
+		handshakeGate:     newHandshakeGate(o.MaxConcurrentHandshakes, o.MaxHandshakesPerSource),
 	}
 	return e, nil
 }
@@ -502,6 +550,7 @@ func (e *Engine) Stop(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() {
 		e.wg.Wait()
+		e.zeroSecretsAfterWait()
 		close(done)
 	}()
 	select {
@@ -510,6 +559,18 @@ func (e *Engine) Stop(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func (e *Engine) zeroSecretsAfterWait() {
+	e.zeroOnce.Do(func() {
+		e.secrets.zero()
+		e.mu.Lock()
+		for k, d := range e.deferred {
+			clearSyncBatchPrivate(&d.batch)
+			delete(e.deferred, k)
+		}
+		e.mu.Unlock()
+	})
 }
 
 // Addr returns the actual TCP listener address (host:port), or "" if not listening.
@@ -561,13 +622,15 @@ func (e *Engine) SetSecrets(current, previous []byte) error {
 
 // Status returns the live synchronization status of this server (compatible with api.SyncStatus).
 func (e *Engine) Status() Status {
+	hasAlgRoll := e.hasAlgorithmRollover()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.computeStatusLocked()
+	return e.computeStatusLocked(hasAlgRoll)
 }
 
 // Peers returns the live synchronization state of all known remote peers (compatible with api.SyncPeer).
 func (e *Engine) Peers() []PeerStatus {
+	hasAlgRoll := e.hasAlgorithmRollover()
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
@@ -576,7 +639,7 @@ func (e *Engine) Peers() []PeerStatus {
 		if p.removed && p.conn == nil {
 			continue
 		}
-		out = append(out, e.peerStatusLocked(p))
+		out = append(out, e.peerStatusLocked(p, hasAlgRoll))
 	}
 	slices.SortFunc(out, func(a, b PeerStatus) int {
 		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID))
@@ -669,14 +732,15 @@ func (e *Engine) PeerMissingPrivate() []store.Version {
 
 // Stats returns a snapshot of synchronization counters and gauges for Prometheus metrics.
 func (e *Engine) Stats() Stats {
+	hasAlgRoll := e.hasAlgorithmRollover()
 	e.mu.Lock()
-	st := e.computeStatusLocked()
+	st := e.computeStatusLocked(hasAlgRoll)
 	peers := make([]PeerMetrics, 0, len(e.peers))
 	for _, p := range e.peers {
 		if p.removed && p.conn == nil {
 			continue
 		}
-		ps := e.peerStatusLocked(p)
+		ps := e.peerStatusLocked(p, hasAlgRoll)
 		peers = append(peers, PeerMetrics{
 			ID:              ps.ID,
 			Name:            ps.Name,
@@ -770,24 +834,152 @@ func (e *Engine) Served(zone store.Key, key string) time.Duration {
 		if !ok {
 			return 0
 		}
-		d := tr.accumulated
-		if p.conn != nil && tr.active {
-			if delta := nowRun - tr.activeSince; delta > 0 {
-				d += delta
-			}
-		} else if tr.active {
-			if delta := tr.lastConfirmed - tr.activeSince; delta > 0 {
-				d += delta
-			}
-		}
-		if d < 0 {
-			d = 0
-		}
+		d := trackingDuration(tr, p.conn != nil, nowRun)
 		if d < shortest {
 			shortest = d
 		}
 	}
 	return shortest
+}
+
+// Published implements server.Group: returns the shortest duration for which every other server
+// in the group has been publishing key in the apex DNSKEY RRset of zone. Returns 0 if any active
+// peer has not confirmed published DNSKEY state (including peers on a previous minor version that
+// omit msgHave.Published, D-0034).
+func (e *Engine) Published(zone store.Key, key string) time.Duration {
+	if !e.store.FirstCopyDone() {
+		return 0
+	}
+	nowRun := e.opts.Running()
+	sk := servedKey{
+		Zone: zone.Zone.Lower().String(),
+		View: zone.View,
+		Key:  key,
+	}
+
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	if e.unresolvedSeedCountLocked() > 0 {
+		return 0
+	}
+	others := e.activeOtherPeersLocked()
+	if len(others) == 0 {
+		return time.Duration(math.MaxInt64)
+	}
+	shortest := time.Duration(math.MaxInt64)
+	for _, p := range others {
+		if !p.hasPublished {
+			return 0
+		}
+		tr, ok := p.published[sk]
+		if !ok {
+			return 0
+		}
+		d := trackingDuration(tr, p.conn != nil, nowRun)
+		if d < shortest {
+			shortest = d
+		}
+	}
+	return shortest
+}
+
+// Unpublished implements server.Group: returns the shortest duration for which every other server
+// in the group has synchronized past since and has NOT published key in the apex DNSKEY RRset of
+// zone. Returns 0 if any active peer still publishes key, has not received since, or has not
+// confirmed published DNSKEY state (including peers on a previous minor version, D-0034).
+func (e *Engine) Unpublished(zone store.Key, key string, since store.Version) time.Duration {
+	if !e.store.FirstCopyDone() {
+		return 0
+	}
+	nowRun := e.opts.Running()
+	sk := servedKey{
+		Zone: zone.Zone.Lower().String(),
+		View: zone.View,
+		Key:  key,
+	}
+
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	if e.unresolvedSeedCountLocked() > 0 {
+		return 0
+	}
+	others := e.activeOtherPeersLocked()
+	if len(others) == 0 {
+		return time.Duration(math.MaxInt64)
+	}
+	shortest := time.Duration(math.MaxInt64)
+	for _, p := range others {
+		if !p.hasPublished {
+			return 0
+		}
+		tr, ok := p.unpublished[sk]
+		if !ok || (!since.IsZero() && tr.since != since) {
+			return 0
+		}
+		d := trackingDuration(tr.servedTracking, p.conn != nil, nowRun)
+		if d < shortest {
+			shortest = d
+		}
+	}
+	return shortest
+}
+
+// HasLegacyPeerWithoutPublished reports whether any active remote peer has reported a have
+// message without the additive published DNSKEY list (previous minor version, D-0034).
+func (e *Engine) HasLegacyPeerWithoutPublished() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	for _, p := range e.activeOtherPeersLocked() {
+		if p.legacyNoPublished {
+			return true
+		}
+	}
+	return false
+}
+
+func trackingDuration(tr servedTracking, connected bool, nowRun time.Duration) time.Duration {
+	d := tr.accumulated
+	if connected && tr.active {
+		if delta := nowRun - tr.activeSince; delta > 0 {
+			d += delta
+		}
+	} else if tr.active {
+		if delta := tr.lastConfirmed - tr.activeSince; delta > 0 {
+			d += delta
+		}
+	}
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
+func (e *Engine) hasAlgorithmRollover() bool {
+	for _, z := range e.store.SecureZones() {
+		if z.Key.View != "" {
+			continue
+		}
+		if z.DNSSEC.AlgorithmRollover() {
+			return true
+		}
+		if len(z.DNSSEC.Keys) == 0 {
+			continue
+		}
+		inAlg := z.DNSSEC.Keys[0].Algorithm
+		for i := range z.DNSSEC.Keys {
+			k := &z.DNSSEC.Keys[i]
+			if k.Algorithm == inAlg || k.PrivateLost {
+				continue
+			}
+			if (k.DS.State == store.DSRemoved && k.Role != store.KeyActive && k.Role != store.KeyIncoming) ||
+				(z.DNSSEC.State == store.DNSSECActive && k.Role == store.KeySpare) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (e *Engine) activeOtherPeersLocked() []*peerRecord {
@@ -827,7 +1019,7 @@ func (e *Engine) unresolvedSeedCountLocked() int {
 	return count
 }
 
-func (e *Engine) computeStatusLocked() Status {
+func (e *Engine) computeStatusLocked(hasAlgRoll bool) Status {
 	others := e.activeOtherPeersLocked()
 	unresolved := e.unresolvedSeedCountLocked()
 	peersTotal := len(others) + unresolved
@@ -870,7 +1062,7 @@ func (e *Engine) computeStatusLocked() Status {
 		e.stateSince = e.opts.Now().UTC().Truncate(time.Millisecond)
 	}
 
-	warnings := e.collectGlobalWarningsLocked()
+	warnings := e.collectGlobalWarningsLocked(hasAlgRoll)
 	return Status{
 		State:          state,
 		Since:          e.stateSince,
@@ -881,7 +1073,7 @@ func (e *Engine) computeStatusLocked() Status {
 	}
 }
 
-func (e *Engine) peerStatusLocked(p *peerRecord) PeerStatus {
+func (e *Engine) peerStatusLocked(p *peerRecord, hasAlgRoll bool) PeerStatus {
 	var lagCopy *uint64
 	var state State
 	if p.conn != nil {
@@ -903,6 +1095,12 @@ func (e *Engine) peerStatusLocked(p *peerRecord) PeerStatus {
 			Detail: formatInvalidOriginDetail(p.id, p.name, info),
 		})
 	}
+	if hasAlgRoll && !p.removed && (p.registered || p.conn != nil) && p.legacyNoPublished && len(warnings) < maxWarningsKept {
+		warnings = append(warnings, Warning{
+			Code:   WarningIncompatibleVersion,
+			Detail: formatLegacyPublishedDetail(p.id, p.name),
+		})
+	}
 	return PeerStatus{
 		ID:              p.id.String(),
 		Name:            p.name,
@@ -918,7 +1116,7 @@ func (e *Engine) peerStatusLocked(p *peerRecord) PeerStatus {
 	}
 }
 
-func (e *Engine) collectGlobalWarningsLocked() []Warning {
+func (e *Engine) collectGlobalWarningsLocked(hasAlgRoll bool) []Warning {
 	merged := make(map[string]string, len(e.globalWarnings))
 	maps.Copy(merged, e.globalWarnings)
 	for _, p := range e.peers {
@@ -947,7 +1145,30 @@ func (e *Engine) collectGlobalWarningsLocked() []Warning {
 			})
 		}
 	}
+	if hasAlgRoll && len(out) < maxWarningsKept {
+		for _, id := range slices.Sorted(maps.Keys(e.peers)) {
+			if len(out) >= maxWarningsKept {
+				break
+			}
+			p := e.peers[id]
+			if p == nil || p.removed || (!p.registered && p.conn == nil) || !p.legacyNoPublished {
+				continue
+			}
+			out = append(out, Warning{
+				Code:   WarningIncompatibleVersion,
+				Detail: formatLegacyPublishedDetail(p.id, p.name),
+			})
+		}
+	}
 	return out
+}
+
+func formatLegacyPublishedDetail(id store.ServerID, peerName string) string {
+	label := peerName
+	if label == "" {
+		label = id.String()
+	}
+	return fmt.Sprintf("Peer %s is running an older version that does not report published DNSKEY records; algorithm rollover is paused until it is upgraded.", label)
 }
 
 func formatInvalidOriginDetail(origin store.ServerID, peerName string, info invalidOriginInfo) string {
@@ -1040,7 +1261,7 @@ func (e *Engine) serveInboundConn(ctx context.Context, rawConn net.Conn, release
 		pc.close()
 		return
 	}
-	pc.run()
+	pc.run(ctx)
 	e.detachConn(pc)
 }
 
@@ -1057,7 +1278,7 @@ func (e *Engine) serveConn(ctx context.Context, rawConn net.Conn, outbound bool,
 		pc.close()
 		return
 	}
-	pc.run()
+	pc.run(ctx)
 	e.detachConn(pc)
 }
 
@@ -1152,16 +1373,33 @@ func (e *Engine) attachConn(pc *peerConn, hello *msgHello) (ok bool, rejectCode,
 	return true, "", ""
 }
 
+func pauseTracking(tr servedTracking) servedTracking {
+	if !tr.active {
+		return tr
+	}
+	if tr.lastConfirmed > tr.activeSince {
+		tr.accumulated += tr.lastConfirmed - tr.activeSince
+	}
+	tr.active = false
+	return tr
+}
+
 func pausePeerServedLocked(p *peerRecord) {
 	for sk, tr := range p.served {
-		if !tr.active {
-			continue
+		if tr.active {
+			p.served[sk] = pauseTracking(tr)
 		}
-		if tr.lastConfirmed > tr.activeSince {
-			tr.accumulated += tr.lastConfirmed - tr.activeSince
+	}
+	for sk, tr := range p.published {
+		if tr.active {
+			p.published[sk] = pauseTracking(tr)
 		}
-		tr.active = false
-		p.served[sk] = tr
+	}
+	for sk, tr := range p.unpublished {
+		if tr.active {
+			tr.servedTracking = pauseTracking(tr.servedTracking)
+			p.unpublished[sk] = tr
+		}
 	}
 }
 
@@ -1201,11 +1439,13 @@ func (e *Engine) ensurePeerLocked(id store.ServerID) *peerRecord {
 	p := e.peers[id]
 	if p == nil {
 		p = &peerRecord{
-			id:       id,
-			since:    e.opts.Now().UTC().Truncate(time.Millisecond),
-			peerHave: map[store.ServerID]uint64{},
-			warnings: map[string]string{},
-			served:   map[servedKey]servedTracking{},
+			id:          id,
+			since:       e.opts.Now().UTC().Truncate(time.Millisecond),
+			peerHave:    map[store.ServerID]uint64{},
+			warnings:    map[string]string{},
+			served:      map[servedKey]servedTracking{},
+			published:   map[servedKey]servedTracking{},
+			unpublished: map[servedKey]unpublishedTracking{},
 		}
 		e.peers[id] = p
 	}
@@ -1246,17 +1486,55 @@ func (e *Engine) onStoreChanged(ctx context.Context, changes store.Changes) {
 	e.notifyAllPeers()
 }
 
-func (e *Engine) filterUnknownBatches(group []store.Batch) []store.Batch {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	var out []store.Batch
-	for _, b := range group {
-		if b.Origin != e.selfID && b.Seq <= e.localHave[b.Origin] && ((e.missingItems == 0 && e.missingRes == 0) || !batchHasPrivate(b)) {
-			continue
-		}
-		out = append(out, b)
+func (e *Engine) filterUnknownBatches(ctx context.Context, group []store.Batch) (toApply, skipped []store.Batch) {
+	if len(group) == 0 {
+		return nil, nil
 	}
-	return out
+	e.mu.RLock()
+	missingItems, missingRes := e.missingItems, e.missingRes
+	var candIdx []int
+	var candInfo []store.BatchInfo
+	for i, b := range group {
+		if b.Origin != e.selfID && b.Seq > 0 && b.Seq <= e.localHave[b.Origin] &&
+			((missingItems == 0 && missingRes == 0) || !batchHasPrivate(b)) {
+			candIdx = append(candIdx, i)
+			candInfo = append(candInfo, b.BatchInfo)
+		}
+	}
+	e.mu.RUnlock()
+
+	if len(candIdx) == 0 {
+		return group, nil
+	}
+
+	known, err := e.knownStoreBatches(ctx, candInfo)
+	if err != nil {
+		// Fail-safe: on any read or context error, forward all batches to ApplyBatches.
+		return group, nil
+	}
+
+	skip := make([]bool, len(group))
+	skippedAny := false
+	for j, idx := range candIdx {
+		if j < len(known) && known[j] {
+			skip[idx] = true
+			skippedAny = true
+		}
+	}
+	if !skippedAny {
+		return group, nil
+	}
+
+	toApply = make([]store.Batch, 0, len(group)-len(candIdx))
+	skipped = make([]store.Batch, 0, len(candIdx))
+	for i, b := range group {
+		if skip[i] {
+			skipped = append(skipped, b)
+		} else {
+			toApply = append(toApply, b)
+		}
+	}
+	return toApply, skipped
 }
 
 func batchHasPrivate(b store.Batch) bool {
@@ -1276,6 +1554,7 @@ func (e *Engine) refreshAfterApply(ctx context.Context, serverChanged bool) {
 }
 
 func (e *Engine) onSnapshotImported(ctx context.Context) {
+	e.clearSnapshotFailed()
 	if err := e.ensureSelfRegistered(ctx); err != nil {
 		e.logWarn("failed to register server after snapshot import", ulog.Err(err))
 	}
@@ -1400,8 +1679,14 @@ func (e *Engine) refreshServerList(ctx context.Context) error {
 			// Server was removed from KindServer list (specs/008:115-119)!
 			p.registered = false
 			p.removed = true
+			p.hasPublished = false
+			p.legacyNoPublished = false
+			clear(p.served)
+			clear(p.published)
+			clear(p.unpublished)
 			removedAny = true
 			delete(p.warnings, WarningIncompatibleVersion)
+			delete(p.warnings, WarningSnapshotFailed)
 			delete(e.incompatAddrs, incompatPeerKey(id))
 			for _, a := range p.addresses {
 				delete(e.incompatAddrs, a)
@@ -1418,6 +1703,7 @@ func (e *Engine) refreshServerList(ctx context.Context) error {
 	}
 	if removedAny {
 		e.recomputeIncompatibleVersionWarningLocked()
+		e.recomputeSnapshotFailedWarningLocked()
 	}
 	spawnKick := !e.stopped && len(toKick) > 0
 	if spawnKick {
@@ -1631,10 +1917,12 @@ func (e *Engine) buildHave(ctx context.Context, after store.Version) (msgHave, s
 		}
 	}
 	st := e.Status()
+	pubs := e.localPublishedKeys()
 	return msgHave{
 		Summary:        summary,
 		MissingPrivate: missingStrs,
 		Served:         e.localServedKeys(),
+		Published:      &pubs,
 		State:          st.State,
 		Waiting:        !e.store.FirstCopyDone(),
 	}, nextCursor, nil
@@ -1675,20 +1963,219 @@ func (e *Engine) localServedKeys() []servedKey {
 	return out
 }
 
+// localPublishedKeys returns every (zone, view, keyID) currently published in the apex DNSKEY
+// RRset of z.Served across the default zone and all named views. Always returns a non-nil slice
+// so msgHave marshals `"published":[]` explicitly to distinguish current peers from previous-minor
+// peers that omit the field (D-0034). Unlike localServedKeys, outdated signed zones still answering
+// queries with an old DNSKEY RRset remain included so peers never assume a key was withdrawn while
+// still served.
+func (e *Engine) localPublishedKeys() []servedKey {
+	zones := e.store.SecureZones()
+	out := make([]servedKey, 0)
+	for i := range zones {
+		z := &zones[i]
+		if z.Served == nil {
+			continue
+		}
+		signed, ok := z.Served.Attached().(*dnssec.Zone)
+		if !ok || signed == nil {
+			continue
+		}
+		r := z.Served.Lookup(z.Served.Name(), dns.TypeDNSKEY)
+		if r.Kind != dns.Found {
+			continue
+		}
+		pubSet := make(map[string]struct{}, r.Set.Len())
+		for rec := range r.Set.Records() {
+			pubSet[string(rec.Data)] = struct{}{}
+		}
+		zoneName := z.Key.Zone.Lower().String()
+		for _, k := range z.DNSSEC.Keys {
+			if _, ok := pubSet[string(k.PublicKey)]; ok {
+				out = append(out, servedKey{
+					Zone: zoneName,
+					View: z.Key.View,
+					Key:  k.ID,
+				})
+			}
+		}
+	}
+	slices.SortFunc(out, compareServedKey)
+	return out
+}
+
 func compareServedKey(a, b servedKey) int {
 	return cmp.Or(cmp.Compare(a.Zone, b.Zone), cmp.Compare(a.View, b.View), cmp.Compare(a.Key, b.Key))
 }
 
-func (e *Engine) recordPeerHave(peerID store.ServerID, summary map[store.ServerID]uint64, peerState State, served []servedKey, lagMS *uint64) {
+func updateTracking(m map[servedKey]servedTracking, keys []servedKey, nowRun time.Duration) {
+	seen := make(map[servedKey]bool, len(keys))
+	for _, sk := range keys {
+		seen[sk] = true
+		if tr, exists := m[sk]; exists {
+			if tr.active {
+				tr.lastConfirmed = nowRun
+			} else {
+				tr.active = true
+				tr.activeSince = nowRun
+				tr.lastConfirmed = nowRun
+			}
+			m[sk] = tr
+		} else {
+			m[sk] = servedTracking{
+				activeSince:   nowRun,
+				lastConfirmed: nowRun,
+				active:        true,
+			}
+		}
+	}
+	for sk := range m {
+		if !seen[sk] {
+			delete(m, sk)
+		}
+	}
+}
+
+func (e *Engine) collectRemovedKeyMonitors() []removedKeyMonitor {
+	zones := e.store.SecureZones()
+	var monitors []removedKeyMonitor
+	activeVersions := make(map[store.Version]struct{})
+	for i := range zones {
+		z := &zones[i]
+		zoneName := z.Key.Zone.Lower().String()
+		for j := range z.DNSSEC.Keys {
+			k := &z.DNSSEC.Keys[j]
+			var since store.Version
+			switch {
+			case k.DS.State == store.DSRemoved:
+				since = k.Version
+			case z.DNSSEC.State == store.DNSSECActive && k.Role == store.KeySpare &&
+				!k.PrivateLost && len(z.DNSSEC.Keys) > 0 && k.Algorithm != z.DNSSEC.Keys[0].Algorithm:
+				since = z.DNSSEC.PlanVersion()
+				if since.IsZero() {
+					since = k.Version
+				}
+			default:
+				continue
+			}
+			activeVersions[since] = struct{}{}
+			monitors = append(monitors, removedKeyMonitor{
+				sk:    servedKey{Zone: zoneName, View: z.Key.View, Key: k.ID},
+				since: since,
+			})
+		}
+	}
+	if len(monitors) == 0 {
+		e.mu.Lock()
+		if len(e.batchSeqCache) > 0 {
+			clear(e.batchSeqCache)
+		}
+		e.mu.Unlock()
+		return nil
+	}
+
+	var misses []store.Version
+	seenMiss := make(map[store.Version]bool)
+	e.mu.RLock()
+	for i := range monitors {
+		v := monitors[i].since
+		if v.IsZero() {
+			continue
+		}
+		if c, ok := e.batchSeqCache[v]; ok {
+			monitors[i].origin, monitors[i].seq, monitors[i].known = c.origin, c.seq, c.known
+		} else if !seenMiss[v] {
+			seenMiss[v] = true
+			misses = append(misses, v)
+		}
+	}
+	e.mu.RUnlock()
+
+	var resolved map[store.Version]cachedBatchSeq
+	var failed map[store.Version]bool
+	if len(misses) > 0 && e.ctx != nil {
+		resolved = make(map[store.Version]cachedBatchSeq, len(misses))
+		for _, v := range misses {
+			orig, seq, ok, err := e.store.BatchOriginSeq(e.ctx, v)
+			if err != nil {
+				if failed == nil {
+					failed = make(map[store.Version]bool)
+				}
+				failed[v] = true
+				continue
+			}
+			resolved[v] = cachedBatchSeq{origin: orig, seq: seq, known: ok}
+		}
+	}
+
+	e.mu.Lock()
+	if e.batchSeqCache == nil {
+		e.batchSeqCache = map[store.Version]cachedBatchSeq{}
+	}
+	for v, c := range resolved {
+		e.batchSeqCache[v] = c
+	}
+	for v := range e.batchSeqCache {
+		if _, keep := activeVersions[v]; !keep {
+			delete(e.batchSeqCache, v)
+		}
+	}
+	e.mu.Unlock()
+
+	for i := range monitors {
+		v := monitors[i].since
+		if v.IsZero() {
+			continue
+		}
+		if failed[v] {
+			monitors[i].failed = true
+		} else if c, ok := resolved[v]; ok {
+			monitors[i].origin, monitors[i].seq, monitors[i].known = c.origin, c.seq, c.known
+		}
+	}
+	return monitors
+}
+
+func (e *Engine) peerHasVersionLocked(p *peerRecord, m removedKeyMonitor) bool {
+	if m.failed || !p.hasHave || p.peerWaiting {
+		return false
+	}
+	if m.since.IsZero() {
+		return true
+	}
+	if m.known {
+		return p.peerHave[m.origin] >= m.seq
+	}
+	if localSeq := e.localHave[m.since.Server]; localSeq > 0 {
+		return p.peerHave[m.since.Server] >= localSeq
+	}
+	if len(e.localHave) == 0 {
+		return false
+	}
+	toSend, _ := summaryDiff(e.localHave, p.peerHave)
+	return toSend == 0
+}
+
+func (e *Engine) recordPeerHave(peerID store.ServerID, summary map[store.ServerID]uint64, peerState State, peerWaiting bool, served []servedKey, published *[]servedKey, lagMS *uint64) {
 	now := e.opts.Now().UTC().Truncate(time.Millisecond)
 	nowRun := e.opts.Running()
 
+	var monitors []removedKeyMonitor
+	hasAlgRoll := false
+	if published != nil {
+		monitors = e.collectRemovedKeyMonitors()
+	} else {
+		hasAlgRoll = e.hasAlgorithmRollover()
+	}
+
+	var legacyWarnLabel string
+
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	p := e.ensurePeerLocked(peerID)
 	p.lastConfirmedAt = now
 	p.peerHave = maps.Clone(summary)
 	p.hasHave = true
+	p.peerWaiting = peerWaiting
 	if peerState != "" {
 		p.peerState = peerState
 	}
@@ -1707,37 +2194,95 @@ func (e *Engine) recordPeerHave(peerID store.ServerID, summary map[store.ServerI
 		p.pendingTargetSeq = peerOwnSeq
 		p.pendingTargetAt = nowRun
 	}
+	if _, hasSnapWarn := p.warnings[WarningSnapshotFailed]; hasSnapWarn && e.store.FirstCopyDone() {
+		if _, toRecv := summaryDiff(e.localHave, summary); toRecv == 0 {
+			delete(p.warnings, WarningSnapshotFailed)
+			e.recomputeSnapshotFailedWarningLocked()
+		}
+	}
 
 	// Update server.Group Served keys monotonically using this server's clock.
-	seen := make(map[servedKey]bool, len(served))
-	for _, sk := range served {
-		seen[sk] = true
-		if tr, exists := p.served[sk]; exists {
-			if tr.active {
-				tr.lastConfirmed = nowRun
-			} else {
-				tr.active = true
-				tr.activeSince = nowRun
-				tr.lastConfirmed = nowRun
+	if p.served == nil {
+		p.served = map[servedKey]servedTracking{}
+	}
+	updateTracking(p.served, served, nowRun)
+
+	// Update server.Group Published and Unpublished DNSKEY tracking (RFC 6781 §4.1.4, D-0034).
+	if published == nil {
+		wasLegacy := p.legacyNoPublished
+		p.hasPublished = false
+		p.legacyNoPublished = true
+		clear(p.published)
+		clear(p.unpublished)
+		if !wasLegacy && hasAlgRoll {
+			legacyWarnLabel = p.name
+			if legacyWarnLabel == "" {
+				legacyWarnLabel = peerID.String()
 			}
-			p.served[sk] = tr
+		}
+	} else {
+		p.hasPublished = true
+		p.legacyNoPublished = false
+		if p.published == nil {
+			p.published = map[servedKey]servedTracking{}
+		}
+		updateTracking(p.published, *published, nowRun)
+
+		if len(monitors) == 0 {
+			clear(p.unpublished)
 		} else {
-			p.served[sk] = servedTracking{
-				activeSince:   nowRun,
-				lastConfirmed: nowRun,
-				active:        true,
+			if p.unpublished == nil {
+				p.unpublished = map[servedKey]unpublishedTracking{}
+			}
+			pubSet := make(map[servedKey]bool, len(*published))
+			for _, sk := range *published {
+				pubSet[sk] = true
+			}
+			monitored := make(map[servedKey]bool, len(monitors))
+			for _, m := range monitors {
+				monitored[m.sk] = true
+				if !pubSet[m.sk] && e.peerHasVersionLocked(p, m) {
+					if tr, exists := p.unpublished[m.sk]; exists && tr.since == m.since {
+						if tr.active {
+							tr.lastConfirmed = nowRun
+						} else {
+							tr.active = true
+							tr.activeSince = nowRun
+							tr.lastConfirmed = nowRun
+						}
+						p.unpublished[m.sk] = tr
+					} else {
+						p.unpublished[m.sk] = unpublishedTracking{
+							since: m.since,
+							servedTracking: servedTracking{
+								activeSince:   nowRun,
+								lastConfirmed: nowRun,
+								active:        true,
+							},
+						}
+					}
+				} else {
+					delete(p.unpublished, m.sk)
+				}
+			}
+			for sk := range p.unpublished {
+				if !monitored[sk] {
+					delete(p.unpublished, sk)
+				}
 			}
 		}
 	}
-	for sk := range p.served {
-		if !seen[sk] {
-			delete(p.served, sk)
-		}
+	e.mu.Unlock()
+
+	if legacyWarnLabel != "" {
+		e.logWarn("sync peer does not report published DNSKEY records; algorithm rollover transitions are paused until upgrade",
+			ulog.String("peer_id", peerID.String()),
+			ulog.String("peer", legacyWarnLabel),
+		)
 	}
 }
 
 func (e *Engine) advancePeerHave(peerID, origin store.ServerID, seq uint64) {
-	nowRun := e.opts.Running()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	p := e.peers[peerID]
@@ -1747,10 +2292,8 @@ func (e *Engine) advancePeerHave(peerID, origin store.ServerID, seq uint64) {
 	if seq == p.peerHave[origin]+1 {
 		p.peerHave[origin] = seq
 	}
-	if origin == peerID && p.hasHave && p.pendingTargetSeq == 0 && e.localHave[peerID] >= p.peerHave[peerID] {
-		p.caughtUpAt = nowRun
-		p.hasCaughtUp = true
-	}
+	// Do NOT advance p.caughtUpAt on individual batches (including old/duplicate relays):
+	// only a fresh msgHave summary from peerID proves we received every batch it created up to now.
 }
 
 func (e *Engine) touchPeerServed(peerID store.ServerID) {
@@ -1767,6 +2310,20 @@ func (e *Engine) touchPeerServed(peerID store.ServerID) {
 		}
 		tr.lastConfirmed = nowRun
 		p.served[sk] = tr
+	}
+	for sk, tr := range p.published {
+		if !tr.active {
+			continue
+		}
+		tr.lastConfirmed = nowRun
+		p.published[sk] = tr
+	}
+	for sk, tr := range p.unpublished {
+		if !tr.active {
+			continue
+		}
+		tr.lastConfirmed = nowRun
+		p.unpublished[sk] = tr
 	}
 	// Do NOT advance p.caughtUpAt on ping replies: only a have summary proves
 	// we have received all batches created by the peer up to now.
@@ -1880,9 +2437,19 @@ func (e *Engine) observeApplyResult(peerID store.ServerID, b store.Batch, res st
 
 func (e *Engine) deferAheadBatch(peerID store.ServerID, b store.Batch, err error) {
 	detail := fmt.Sprintf("Batch %d from %s is more than 24 hours ahead of local clock and waiting.", b.Seq, b.Origin)
+	key := sentBatchKey{origin: b.Origin, seq: b.Seq}
 	e.mu.Lock()
-	if len(e.deferred) < maxDeferredBatches {
-		e.deferred[sentBatchKey{origin: b.Origin, seq: b.Seq}] = deferredBatch{peerID: peerID, batch: b}
+	switch {
+	case e.stopped:
+		clearSyncBatchPrivate(&b)
+	case e.deferred[key].peerID != 0 || e.deferred[key].batch.Seq != 0:
+		prev := e.deferred[key]
+		clearSyncBatchPrivate(&prev.batch)
+		e.deferred[key] = deferredBatch{peerID: peerID, batch: b}
+	case len(e.deferred) < maxDeferredBatches:
+		e.deferred[key] = deferredBatch{peerID: peerID, batch: b}
+	default:
+		clearSyncBatchPrivate(&b)
 	}
 	p := e.ensurePeerLocked(peerID)
 	p.warnings[WarningClockSkew] = detail
@@ -1949,6 +2516,20 @@ func (e *Engine) clearDeferredClockSkewLocked(peerID store.ServerID) {
 	}
 }
 
+func cloneDeferredBatch(d deferredBatch) deferredBatch {
+	out := d
+	if len(d.batch.Changes) > 0 {
+		out.batch.Changes = make([]store.Change, len(d.batch.Changes))
+		for i, c := range d.batch.Changes {
+			if len(c.Private) > 0 {
+				c.Private = bytes.Clone(c.Private)
+			}
+			out.batch.Changes[i] = c
+		}
+	}
+	return out
+}
+
 func (e *Engine) retryDeferredBatches(ctx context.Context) {
 	e.mu.RLock()
 	if len(e.deferred) == 0 {
@@ -1957,9 +2538,14 @@ func (e *Engine) retryDeferredBatches(ctx context.Context) {
 	}
 	pending := make([]deferredBatch, 0, len(e.deferred))
 	for _, d := range e.deferred {
-		pending = append(pending, d)
+		pending = append(pending, cloneDeferredBatch(d))
 	}
 	e.mu.RUnlock()
+	defer func() {
+		for i := range pending {
+			clearSyncBatchPrivate(&pending[i].batch)
+		}
+	}()
 
 	slices.SortFunc(pending, func(a, b deferredBatch) int {
 		return cmp.Or(cmp.Compare(a.batch.Origin, b.batch.Origin), cmp.Compare(a.batch.Seq, b.batch.Seq))
@@ -2015,6 +2601,7 @@ func (e *Engine) retryDeferredBatches(ctx context.Context) {
 		}
 		e.mu.Unlock()
 		if !existed {
+			clearSyncBatchPrivate(&d.batch)
 			continue
 		}
 
@@ -2024,9 +2611,13 @@ func (e *Engine) retryDeferredBatches(ctx context.Context) {
 				e.batchesReceived.Add(1)
 			}
 			e.observeApplyResult(d.peerID, d.batch, res)
+			clearSyncBatchPrivate(&cur.batch)
+			clearSyncBatchPrivate(&d.batch)
 			continue
 		}
 		e.handleDeferredApplyError(d, err, peerConnToClose)
+		clearSyncBatchPrivate(&cur.batch)
+		clearSyncBatchPrivate(&d.batch)
 	}
 	if anyApplied && ctx.Err() == nil {
 		e.refreshAfterApply(ctx, true)
@@ -2157,6 +2748,38 @@ func (e *Engine) recomputeIncompatibleVersionWarningLocked() {
 	delete(e.globalWarnings, WarningIncompatibleVersion)
 }
 
+func (e *Engine) recordSnapshotFailed(peerID store.ServerID, detail string) {
+	e.mu.Lock()
+	e.globalWarnings[WarningSnapshotFailed] = detail
+	if peerID != 0 && peerID != e.selfID {
+		p := e.ensurePeerLocked(peerID)
+		p.warnings[WarningSnapshotFailed] = detail
+	}
+	e.mu.Unlock()
+}
+
+func (e *Engine) clearSnapshotFailed() {
+	e.mu.Lock()
+	delete(e.globalWarnings, WarningSnapshotFailed)
+	for _, p := range e.peers {
+		delete(p.warnings, WarningSnapshotFailed)
+	}
+	e.mu.Unlock()
+}
+
+func (e *Engine) recomputeSnapshotFailedWarningLocked() {
+	for _, p := range e.peers {
+		if p.removed {
+			continue
+		}
+		if detail, ok := p.warnings[WarningSnapshotFailed]; ok {
+			e.globalWarnings[WarningSnapshotFailed] = detail
+			return
+		}
+	}
+	delete(e.globalWarnings, WarningSnapshotFailed)
+}
+
 func (e *Engine) recordInvalidBatch(origin store.ServerID, seq uint64, err error) {
 	e.mu.Lock()
 	if _, exists := e.invalidOrigins[origin]; exists || len(e.invalidOrigins) < maxWarningsKept {
@@ -2263,7 +2886,7 @@ func (e *Engine) syncDialers(ctx context.Context) {
 			wake := make(chan struct{}, 1)
 			e.peerDialers[id] = dialHandle{cancel: cancel, wake: wake}
 			e.wg.Add(1)
-			go e.dialPeerLoop(dCtx, id, wake)
+			go e.dialPeerLoop(ctx, dCtx, id, wake)
 		}
 	}
 	for id, h := range e.peerDialers {
@@ -2297,7 +2920,7 @@ func (e *Engine) syncDialers(ctx context.Context) {
 			wake := make(chan struct{}, 1)
 			e.seedDialers[addr] = dialHandle{cancel: cancel, wake: wake}
 			e.wg.Add(1)
-			go e.dialSeedLoop(dCtx, addr, wake)
+			go e.dialSeedLoop(ctx, dCtx, addr, wake)
 		}
 	}
 	for addr, h := range e.seedDialers {
@@ -2308,10 +2931,10 @@ func (e *Engine) syncDialers(ctx context.Context) {
 	}
 }
 
-func (e *Engine) dialPeerLoop(ctx context.Context, peerID store.ServerID, wake <-chan struct{}) {
+func (e *Engine) dialPeerLoop(connCtx, dialCtx context.Context, peerID store.ServerID, wake <-chan struct{}) {
 	defer e.wg.Done()
 	addrIdx := 0
-	e.runDialLoop(ctx, wake, func() (addr string, skip, stop bool) {
+	e.runDialLoopWithConnCtx(connCtx, dialCtx, wake, func() (addr string, skip, stop bool) {
 		e.mu.RLock()
 		defer e.mu.RUnlock()
 		p := e.peers[peerID]
@@ -2327,9 +2950,9 @@ func (e *Engine) dialPeerLoop(ctx context.Context, peerID store.ServerID, wake <
 	})
 }
 
-func (e *Engine) dialSeedLoop(ctx context.Context, seedAddr string, wake <-chan struct{}) {
+func (e *Engine) dialSeedLoop(connCtx, dialCtx context.Context, seedAddr string, wake <-chan struct{}) {
 	defer e.wg.Done()
-	e.runDialLoop(ctx, wake, func() (addr string, skip, stop bool) {
+	e.runDialLoopWithConnCtx(connCtx, dialCtx, wake, func() (addr string, skip, stop bool) {
 		e.mu.RLock()
 		defer e.mu.RUnlock()
 		if e.selfAddrs[seedAddr] {
@@ -2350,6 +2973,10 @@ func (e *Engine) dialSeedLoop(ctx context.Context, seedAddr string, wake <-chan 
 }
 
 func (e *Engine) runDialLoop(ctx context.Context, wake <-chan struct{}, nextTarget func() (addr string, skip, stop bool)) {
+	e.runDialLoopWithConnCtx(ctx, ctx, wake, nextTarget)
+}
+
+func (e *Engine) runDialLoopWithConnCtx(connCtx, ctx context.Context, wake <-chan struct{}, nextTarget func() (addr string, skip, stop bool)) {
 	attempt := 0
 	for {
 		if ctx.Err() != nil {
@@ -2408,16 +3035,19 @@ func (e *Engine) runDialLoop(ctx context.Context, wake <-chan struct{}, nextTarg
 			continue
 		}
 		prevAttempt := attempt
-		attempt = 0
-		pc.run()
+		pc.run(connCtx)
 		e.detachConn(pc)
 
 		// On secret rotation re-auth drop, reconnect immediately without backoff.
 		if pc.closedForAuth.Load() {
+			attempt = 0
 			continue
 		}
-		// Preserve exponential backoff if the peer rejected us as removed right after attach.
-		if pc.peerRemovedUs.Load() {
+		// Only reset backoff after a session that made real progress without protocol,
+		// snapshot, or removal failures; otherwise preserve exponential backoff (specs/008).
+		if pc.hadProgress.Load() && !pc.protocolFailure.Load() && !pc.peerRemovedUs.Load() {
+			attempt = 0
+		} else {
 			attempt = prevAttempt
 		}
 		delay := backoffDuration(attempt, e.opts.ReconnectMin, e.opts.ReconnectMax, cryptoRandFloat)
@@ -2535,18 +3165,64 @@ func dedupAddrs(in []string, exclude map[string]bool) []string {
 	return out
 }
 
+func (e *Engine) acquireOutboundSnapshotExport(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	select {
+	case e.outboundExportSem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (e *Engine) releaseOutboundSnapshotExport() {
+	<-e.outboundExportSem
+}
+
+func (e *Engine) acquireInboundSnapshot(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	select {
+	case e.inboundSnapSem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (e *Engine) releaseInboundSnapshot() {
+	<-e.inboundSnapSem
+}
+
 func (e *Engine) snapshotMaxChunks() int {
-	if e.maxSnapChunks > 0 {
-		return e.maxSnapChunks
+	if n := int(e.maxSnapChunks.Load()); n > 0 {
+		return n
 	}
 	return maxSnapshotChunks
 }
 
-func (e *Engine) snapshotMaxBytes() int {
-	if e.maxSnapBytes > 0 {
-		return e.maxSnapBytes
+func (e *Engine) snapshotMaxBytes() int64 {
+	if n := e.maxSnapBytes.Load(); n > 0 {
+		return n
 	}
 	return maxSnapshotBytes
+}
+
+func (e *Engine) outboundMaxBytes() int64 {
+	if n := e.outboundBytesLimit.Load(); n > 0 {
+		return n
+	}
+	return defaultOutboundMaxBytes
+}
+
+func (e *Engine) applyMaxBytes() int64 {
+	if n := e.applyBytesLimit.Load(); n > 0 {
+		return n
+	}
+	return defaultApplyMaxBytes
 }
 
 func (e *Engine) missingPrivatePageSize() int {
@@ -2582,6 +3258,20 @@ func (e *Engine) applyDeferredBatch(ctx context.Context, b store.Batch) (store.R
 		return e.applyBatchFn(ctx, b)
 	}
 	return e.store.Apply(ctx, b)
+}
+
+func (e *Engine) applyStoreBatches(ctx context.Context, batches []store.Batch) ([]store.Result, error) {
+	if e.applyBatchesFn != nil {
+		return e.applyBatchesFn(ctx, batches)
+	}
+	return e.store.ApplyBatches(ctx, batches)
+}
+
+func (e *Engine) knownStoreBatches(ctx context.Context, batches []store.BatchInfo) ([]bool, error) {
+	if e.knownBatchesFn != nil {
+		return e.knownBatchesFn(ctx, batches)
+	}
+	return e.store.KnownBatches(ctx, batches)
 }
 
 func (e *Engine) readStoreItem(ctx context.Context, k store.Key) (store.Item, error) {

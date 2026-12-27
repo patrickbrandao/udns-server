@@ -1,0 +1,3 @@
+# False positive in a Go doc comment in internal/server/f12_rollover_test.go:3721 (task 066)
+# where a slash-separated method pair after the identifier KeySpare matched generic-api-key.
+ce9e8765980627cf42e53d28849b73937123a881:internal/server/f12_rollover_test.go:generic-api-key:3721

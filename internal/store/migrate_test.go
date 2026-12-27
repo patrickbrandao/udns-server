@@ -1,14 +1,20 @@
 package store
 
 import (
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/dnssec"
 )
 
 func TestProgramMigrations(t *testing.T) {
@@ -57,10 +63,14 @@ func TestMigrationCopiesFirst(t *testing.T) {
 		t.Fatalf("copy: %v %v", info, err)
 	}
 
-	// The program of the version before refuses the database and opens the copy, as the
-	// operator does to go back (D-0043).
+	// The program of the version before refuses the database and explains the two rollback
+	// paths (rejoin cleanly in a multi-node group; restore the copy only on a standalone
+	// server or full simultaneous group rollback, D-0066).
 	_, err := open(t.Context(), dir, testMigrations(2))
-	if !errors.Is(err, ErrNewerSchema) || !strings.Contains(err.Error(), databaseFile+".schema-2") {
+	if !errors.Is(err, ErrNewerSchema) ||
+		!strings.Contains(err.Error(), databaseFile+".schema-2") ||
+		!strings.Contains(err.Error(), "multi-node group") ||
+		!strings.Contains(err.Error(), "standalone server") {
 		t.Errorf("program older than the database: %v", err)
 	}
 	writeFile(t, filepath.Join(dir, databaseFile), readFile(t, filepath.Join(dir, copyFile(2))))
@@ -408,4 +418,351 @@ func TestMigration0005SyncState(t *testing.T) {
 			t.Error("FirstCopyDone() = true for empty migrated database, want false")
 		}
 	})
+}
+
+// Migration 0008 moves legacy ZoneData.RRsetMeta entries from KindZone into rrset.meta
+// (including RRsets whose version is newer than KindZone) and strips "rrset_meta" from KindZone
+// while preserving all other KindZone options.
+func TestMigration0008RRsetMeta(t *testing.T) {
+	ctx := t.Context()
+	all, err := loadMigrations(migrationFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) < 8 {
+		t.Fatalf("expected at least 8 migrations, got %d", len(all))
+	}
+	schema7 := all[:7]
+
+	dir := t.TempDir()
+	s7, err := open(ctx, dir, schema7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s7.loadSyncState(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s7.loadZones(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	z := name("mig.example.")
+	soa, _ := dns.ParseRRset(z, dns.TypeSOA, 3600, []string{"ns1 admin 1 3600 600 86400 300"}, z)
+	ns, _ := dns.ParseRRset(z, dns.TypeNS, 3600, []string{"ns1.mig.example."}, z)
+	disName := name("dis.mig.example.")
+	disA, _ := dns.ParseRRset(disName, dns.TypeA, 300, []string{"192.0.2.1"}, z)
+	lbName := name("lb.mig.example.")
+	lbA, _ := dns.ParseRRset(lbName, dns.TypeA, 300, []string{"192.0.2.2", "192.0.2.3"}, z)
+	expName := name("exp.mig.example.")
+	expA, _ := dns.ParseRRset(expName, dns.TypeA, 60, []string{"192.0.2.4"}, z)
+	svcName := name("svc.mig.example.")
+	svcHTTPS, _ := dns.ParseRRset(svcName, dns.TypeHTTPS, 300, []string{`1 . alpn="h2"`}, z)
+	laterName := name("later.mig.example.")
+	laterA1, _ := dns.ParseRRset(laterName, dns.TypeA, 300, []string{"192.0.2.5"}, z)
+	laterA2, _ := dns.ParseRRset(laterName, dns.TypeA, 300, []string{"192.0.2.6"}, z)
+	// RFC 2317 label with '/' and escaped dot label in legacy key (with mixed case).
+	slashName := name("0/25.mig.example.")
+	slashCNAME, _ := dns.ParseRRset(slashName, dns.TypeCNAME, 300, []string{"target.mig.example."}, z)
+	escName := name(`a\.b.mig.example.`)
+	escTXT, _ := dns.ParseRRset(escName, dns.TypeTXT, 300, []string{`"escaped"`}, z)
+
+	past := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	legacyZD := ZoneData{
+		ECSEnabled: true,
+		RRsetMeta: map[string]RRsetMeta{
+			RRsetMetaKey(disName, dns.TypeA):                   {Disabled: true, Comment: "legacy-off"},
+			RRsetMetaKey(lbName, dns.TypeA):                    {Comment: "legacy-lb", Weights: []uint32{2, 8}},
+			RRsetMetaKey(expName, dns.TypeA):                   {ExpiresAt: &past},
+			RRsetMetaKey(svcName, dns.TypeHTTPS):               {AutoHints: true},
+			RRsetMetaKey(laterName, dns.TypeA):                 {Disabled: true, Comment: "edited-later"},
+			"0/25.MIG.EXAMPLE./CNAME":                          {Disabled: true, Comment: "rfc2317-slash"},
+			`A\.B.MIG.EXAMPLE./TXT`:                            {Comment: "escaped-upper"},
+			RRsetMetaKey(name("gone.mig.example."), dns.TypeA): {Comment: "orphan"},
+		},
+	}
+	res1, err := s7.Commit(ctx, Edit{
+		Author: "admin",
+		Source: SourceAPI,
+		Items: []EditItem{
+			{Key: ZoneKey(z), Value: Value{Data: EncodeZoneData(legacyZD)}},
+			{Key: RRsetKey(z, z, dns.TypeSOA), Value: Value{RRset: &soa}},
+			{Key: RRsetKey(z, z, dns.TypeNS), Value: Value{RRset: &ns}},
+			{Key: RRsetKey(z, disName, dns.TypeA), Value: Value{RRset: &disA}},
+			{Key: RRsetKey(z, lbName, dns.TypeA), Value: Value{RRset: &lbA}},
+			{Key: RRsetKey(z, expName, dns.TypeA), Value: Value{RRset: &expA}},
+			{Key: RRsetKey(z, svcName, dns.TypeHTTPS), Value: Value{RRset: &svcHTTPS}},
+			{Key: RRsetKey(z, laterName, dns.TypeA), Value: Value{RRset: &laterA1}},
+			{Key: RRsetKey(z, slashName, dns.TypeCNAME), Value: Value{RRset: &slashCNAME}},
+			{Key: RRsetKey(z, escName, dns.TypeTXT), Value: Value{RRset: &escTXT}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("schema 7 seed commit: %v", err)
+	}
+	// Simulate 0.13 editing an RRset IP later without touching KindZone (rrset.version > zone.version).
+	if _, err := s7.Commit(ctx, Edit{
+		Author: "admin",
+		Source: SourceAPI,
+		Items:  []EditItem{{Key: RRsetKey(z, laterName, dns.TypeA), Base: res1.Version, Value: Value{RRset: &laterA2}}},
+	}); err != nil {
+		t.Fatalf("schema 7 second edit: %v", err)
+	}
+	closeTest(t, s7)
+
+	// Upgrade to schema 8 via Open.
+	s8, err := Open(ctx, dir)
+	if err != nil {
+		t.Fatalf("upgrade to schema 8: %v", err)
+	}
+	defer closeTest(t, s8)
+
+	// KindZone must retain ECSEnabled=true and have "rrset_meta" stripped.
+	zItem, err := s8.Item(ctx, ZoneKey(z))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(zItem.Value.Data), "rrset_meta") {
+		t.Fatalf("KindZone still contains rrset_meta after migration 0008: %s", zItem.Value.Data)
+	}
+	if !ParseZoneData(zItem.Value.Data).ECSEnabled {
+		t.Fatalf("KindZone lost ecs_enabled during migration 0008: %s", zItem.Value.Data)
+	}
+	zVerAfterMig := zItem.Version
+
+	// Verify all migrated RRset metadata rows.
+	disGot, err := s8.Item(ctx, RRsetKey(z, disName, dns.TypeA))
+	if err != nil || disGot.Value.Meta == nil || !disGot.Value.Meta.Disabled || disGot.Value.Meta.Comment != "legacy-off" {
+		t.Fatalf("migrated dis meta = %+v, err=%v", disGot.Value.Meta, err)
+	}
+	laterGot, err := s8.Item(ctx, RRsetKey(z, laterName, dns.TypeA))
+	if err != nil || laterGot.Value.Meta == nil || !laterGot.Value.Meta.Disabled || laterGot.Value.Meta.Comment != "edited-later" {
+		t.Fatalf("migrated later meta = %+v, err=%v", laterGot.Value.Meta, err)
+	}
+	lbGot, err := s8.Item(ctx, RRsetKey(z, lbName, dns.TypeA))
+	if err != nil || lbGot.Value.Meta == nil || lbGot.Value.Meta.Comment != "legacy-lb" || !slices.Equal(lbGot.Value.Meta.Weights, []uint32{2, 8}) {
+		t.Fatalf("migrated lb meta = %+v, err=%v", lbGot.Value.Meta, err)
+	}
+	svcGot, err := s8.Item(ctx, RRsetKey(z, svcName, dns.TypeHTTPS))
+	if err != nil || svcGot.Value.Meta == nil || !svcGot.Value.Meta.AutoHints {
+		t.Fatalf("migrated svc meta = %+v, err=%v", svcGot.Value.Meta, err)
+	}
+	slashGot, err := s8.Item(ctx, RRsetKey(z, slashName, dns.TypeCNAME))
+	if err != nil || slashGot.Value.Meta == nil || !slashGot.Value.Meta.Disabled || slashGot.Value.Meta.Comment != "rfc2317-slash" {
+		t.Fatalf("migrated RFC 2317 slash meta = %+v, err=%v", slashGot.Value.Meta, err)
+	}
+	escGot, err := s8.Item(ctx, RRsetKey(z, escName, dns.TypeTXT))
+	if err != nil || escGot.Value.Meta == nil || escGot.Value.Meta.Comment != "escaped-upper" {
+		t.Fatalf("migrated escaped/uppercase meta = %+v, err=%v", escGot.Value.Meta, err)
+	}
+
+	// Verify served zone behavior: disabled sets excluded, weighted pool compiled.
+	servedZ := s8.Zones().Find(z, dns.TypeA)
+	if servedZ.Lookup(disName, dns.TypeA).Kind != dns.NoName || servedZ.Lookup(laterName, dns.TypeA).Kind != dns.NoName ||
+		servedZ.Lookup(slashName, dns.TypeCNAME).Kind != dns.NoName {
+		t.Fatal("migrated disabled RRsets leaked into DNS answers")
+	}
+	snap := s8.ServedSnapshot()
+	if pool := snap.WeightedPool(servedZ, lbName, dns.TypeA); pool == nil || pool.TotalWeight() != 10 {
+		t.Fatalf("migrated WeightedPool = %v, want total weight 10", pool)
+	}
+
+	// PurgeExpiredRRsets must purge exp without touching KindZone.Version.
+	purged, err := s8.PurgeExpiredRRsets(ctx, time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC))
+	if err != nil || purged != 1 {
+		t.Fatalf("PurgeExpiredRRsets after migration: purged=%d err=%v", purged, err)
+	}
+	if _, err := s8.Item(ctx, RRsetKey(z, expName, dns.TypeA)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expired RRset still present after purge: %v", err)
+	}
+	if zNow, _ := s8.Item(ctx, ZoneKey(z)); zNow.Version != zVerAfterMig {
+		t.Fatal("PurgeExpiredRRsets unexpectedly changed KindZone.Version after migration 0008")
+	}
+}
+
+// Migration 0009 extends local_secondary_rrset primary key to (zone, owner, rrtype, covered_type),
+// splits legacy collapsed RRSIG rows per covered RRtype with recovered TTLs, and loads signed
+// secondary zones with a *dnssec.PresignedZone attachment upon reopen.
+func TestMigration0009SecondaryRRSIG(t *testing.T) {
+	ctx := t.Context()
+	all, err := loadMigrations(migrationFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) < 9 {
+		t.Fatalf("expected at least 9 migrations, got %d", len(all))
+	}
+	schema8 := all[:8]
+
+	dir := t.TempDir()
+	s8, err := open(ctx, dir, schema8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s8.loadSyncState(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s8.loadZones(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	z := name("sec-mig.example.")
+	zd := ZoneData{
+		Kind: ZoneKindSecondary,
+		Transfer: &ZoneTransferConfig{
+			Primaries: []PrimaryEndpoint{{Address: "192.0.2.10", Port: 53, Transport: "tcp"}},
+		},
+	}
+	if _, err := s8.Commit(ctx, Edit{
+		Author: "admin",
+		Source: SourceAPI,
+		Items:  []EditItem{{Key: ZoneKey(z), Value: Value{Data: EncodeZoneData(zd)}}},
+	}); err != nil {
+		t.Fatalf("create secondary zone in schema 8: %v", err)
+	}
+
+	makeFakeRRSIG := func(covered dns.Type, origTTL uint32, tag uint16) []byte {
+		var rd []byte
+		rd = binary.BigEndian.AppendUint16(rd, uint16(covered))
+		rd = append(rd, 13, byte(z.NumLabels()&0xff))
+		rd = binary.BigEndian.AppendUint32(rd, origTTL)
+		rd = binary.BigEndian.AppendUint32(rd, 1800000000)
+		rd = binary.BigEndian.AppendUint32(rd, 1700000000)
+		rd = binary.BigEndian.AppendUint16(rd, tag)
+		rd = z.AppendWire(rd)
+		rd = append(rd, make([]byte, 64)...)
+		return rd
+	}
+
+	soa, _ := dns.ParseRRset(z, dns.TypeSOA, 3600, []string{"ns1 admin 42 3600 600 86400 300"}, z)
+	ns, _ := dns.ParseRRset(z, dns.TypeNS, 7200, []string{"ns1.sec-mig.example."}, z)
+	apexA, _ := dns.ParseRRset(z, dns.TypeA, 300, []string{"192.0.2.1"}, z)
+	singleName := name("single.sec-mig.example.")
+	singleA, _ := dns.ParseRRset(singleName, dns.TypeA, 120, []string{"192.0.2.2"}, z)
+	nsecApex, _ := dns.ParseRRset(z, dns.TypeNSEC, 300, []string{"single.sec-mig.example. A NS SOA RRSIG NSEC"}, z)
+
+	mustJSON := func(data [][]byte) []byte {
+		b, err := json.Marshal(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	// Seed legacy schema 8 local_secondary_state and collapsed local_secondary_rrset rows.
+	err = s8.write(ctx, func(t *txn) error {
+		if err := saveLocalSecondaryStateTx(t, SecondaryState{
+			Zone: z, Serial: 42, State: "active",
+			ExpireAt: time.Now().UTC().Add(24 * time.Hour),
+		}); err != nil {
+			return err
+		}
+		insertLegacy := func(owner dns.Name, typ dns.Type, ttl uint32, data [][]byte) error {
+			_, err := t.exec(`
+				INSERT INTO local_secondary_rrset (zone, owner, rrtype, ttl, rdata)
+				VALUES (?, ?, ?, ?, ?)
+			`, nameKey(z), []byte(owner.Lower().String()), int64(typ), int64(ttl), mustJSON(data))
+			return err
+		}
+		for _, rrs := range []dns.RRset{soa, ns, apexA, singleA, nsecApex} {
+			raw := rawOf(&rrs)
+			if err := insertLegacy(rrs.Name, rrs.Type, raw.TTL, raw.Data); err != nil {
+				return err
+			}
+		}
+		// Collapsed legacy apex RRSIG row mixing SOA (3600), A (300), NSEC (300), and TXT (no sibling, origTTL=600) under TTL 3600!
+		collapsed := [][]byte{
+			makeFakeRRSIG(dns.TypeSOA, 3600, 1001),
+			makeFakeRRSIG(dns.TypeA, 300, 1001),
+			makeFakeRRSIG(dns.TypeNSEC, 300, 1001),
+			makeFakeRRSIG(dns.TypeTXT, 600, 1001),
+		}
+		if err := insertLegacy(z, dns.TypeRRSIG, 3600, collapsed); err != nil {
+			return err
+		}
+		// Single-covered-type legacy RRSIG row with custom wire TTL 120 (< origTTL 300): must keep 120!
+		if err := insertLegacy(singleName, dns.TypeRRSIG, 120, [][]byte{makeFakeRRSIG(dns.TypeA, 300, 1001)}); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed schema 8 secondary rows: %v", err)
+	}
+	closeTest(t, s8)
+
+	// Upgrade to schema 9 via Open.
+	s9, err := Open(ctx, dir)
+	if err != nil {
+		t.Fatalf("upgrade to schema 9: %v", err)
+	}
+	defer closeTest(t, s9)
+
+	sets, err := s9.SecondaryRRsets(ctx, z)
+	if err != nil {
+		t.Fatalf("SecondaryRRsets after migration 0009: %v", err)
+	}
+	type sigKey struct {
+		owner   string
+		covered dns.Type
+	}
+	gotTTLs := map[sigKey]uint32{}
+	for _, s := range sets {
+		if s.Type != dns.TypeRRSIG {
+			continue
+		}
+		for r := range s.Records() {
+			cov := dns.Type(binary.BigEndian.Uint16(r.Data[:2]))
+			gotTTLs[sigKey{s.Name.Lower().String(), cov}] = s.TTL
+		}
+	}
+	wantTTLs := map[sigKey]uint32{
+		{z.String(), dns.TypeSOA}:        3600,
+		{z.String(), dns.TypeA}:          300,
+		{z.String(), dns.TypeNSEC}:       300,
+		{z.String(), dns.TypeTXT}:        600,
+		{singleName.String(), dns.TypeA}: 120,
+	}
+	for k, want := range wantTTLs {
+		if got, ok := gotTTLs[k]; !ok || got != want {
+			t.Errorf("migrated RRSIG TTL for %+v = (%d, %v), want %d", k, got, ok, want)
+		}
+	}
+
+	// Served secondary zone must have *dnssec.PresignedZone attached immediately after reopen.
+	served := s9.Zones().Find(z, dns.TypeA)
+	if served == nil {
+		t.Fatal("migrated secondary zone not served")
+	}
+	pz, ok := served.Attached().(*dnssec.PresignedZone)
+	if !ok || pz == nil || !pz.HasChain() || pz.Denial() != dnssec.NSEC {
+		t.Fatalf("migrated secondary zone attachment = %T, want NSEC *dnssec.PresignedZone", served.Attached())
+	}
+
+	// Verify SaveSecondaryZone also handles a mixed RRSIG RRset safely and persists split rows.
+	mixedRRSIG, err := dns.NewRRset(z, dns.TypeRRSIG, 450, [][]byte{
+		makeFakeRRSIG(dns.TypeSOA, 3600, 1002),
+		makeFakeRRSIG(dns.TypeA, 300, 1002),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s9.SaveSecondaryZone(ctx, SecondaryState{
+		Zone: z, Serial: 43, State: "active",
+		ExpireAt: time.Now().UTC().Add(24 * time.Hour),
+	}, []dns.RRset{soa, ns, apexA, nsecApex, mixedRRSIG}); err != nil {
+		t.Fatalf("SaveSecondaryZone with mixed RRSIG: %v", err)
+	}
+	afterSave, err := s9.SecondaryRRsets(ctx, z)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rrsigRows := 0
+	for _, s := range afterSave {
+		if s.Type == dns.TypeRRSIG {
+			rrsigRows++
+		}
+	}
+	if rrsigRows != 2 {
+		t.Fatalf("expected 2 split RRSIG rows after SaveSecondaryZone, got %d", rrsigRows)
+	}
 }

@@ -193,3 +193,83 @@ func FuzzParseKeys(f *testing.F) {
 		}
 	})
 }
+
+func TestPrivateKeyClearAndSecretHygiene(t *testing.T) {
+	// Safe on nil and zero-value PrivateKey.
+	var nilKey *PrivateKey
+	nilKey.Clear()
+	(&PrivateKey{}).Clear()
+
+	allZero := func(b []byte) bool {
+		for _, v := range b {
+			if v != 0 {
+				return false
+			}
+		}
+		return true
+	}
+
+	cases := []struct {
+		name string
+		alg  uint8
+		bits int
+	}{
+		{"ECDSA-P256", AlgECDSAP256SHA256, 0},
+		{"ECDSA-P384", AlgECDSAP384SHA384, 0},
+		{"ED25519", AlgED25519, 0},
+		{"ED448", AlgED448, 0},
+		{"RSASHA256", AlgRSASHA256, 2048},
+		{"RSASHA512", AlgRSASHA512, 2048},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			k, err := GenerateKeyWithAlgorithm(tc.alg, tc.bits)
+			must(t, err)
+			before := k.Secret()
+			if len(before) == 0 || allZero(before) {
+				t.Fatalf("secret before Clear() unexpectedly empty/zero")
+			}
+			k.Clear()
+			after := k.Secret()
+			if len(after) != len(before) || !allZero(after) {
+				t.Fatalf("secret after Clear() not zeroed: len=%d", len(after))
+			}
+			// Idempotent second call must not panic, and signing must fail with ErrPrivateKey.
+			k.Clear()
+			if !allZero(k.Secret()) {
+				t.Fatal("secret not zero after second Clear()")
+			}
+			if _, err := k.sign([]byte("test")); !errors.Is(err, ErrPrivateKey) {
+				t.Fatalf("sign after Clear() = %v, want ErrPrivateKey", err)
+			}
+		})
+	}
+
+	// Verify generateKeyWith calls Clear() on keys discarded due to key-tag collision.
+	t.Run("tag_collision_clears_discarded_keys", func(t *testing.T) {
+		k1, err := ParsePrivateKey(testKey(t, 1).Secret())
+		must(t, err)
+		k2, err := ParsePrivateKey(testKey(t, 2).Secret())
+		must(t, err)
+		k3, err := ParsePrivateKey(testKey(t, 3).Secret())
+		must(t, err)
+		seq := []*PrivateKey{k1, k2, k3}
+		idx := 0
+		got, err := generateKeyWith([]PublicKey{k1.Public(), k2.Public()}, func() (*PrivateKey, error) {
+			k := seq[idx]
+			idx++
+			return k, nil
+		})
+		must(t, err)
+		if got != k3 {
+			t.Fatalf("got key %s, want %s", got, k3)
+		}
+		if !allZero(k1.Secret()) || !allZero(k2.Secret()) {
+			t.Fatal("discarded colliding keys were not cleared")
+		}
+		if allZero(k3.Secret()) {
+			t.Fatal("returned key was unexpectedly cleared")
+		}
+		k3.Clear()
+	})
+}

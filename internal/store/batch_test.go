@@ -1,6 +1,8 @@
 package store
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -250,6 +252,171 @@ func TestSequenceUsedTwice(t *testing.T) {
 		t.Errorf("received without a hole: %v %v", have, err)
 	}
 
+}
+
+func TestKnownBatches(t *testing.T) {
+	ctx := t.Context()
+	from, to, withGap := newServer(t), newServer(t), newServer(t)
+
+	var batches []Batch
+	batches = append(batches, from.commit(t, newZone(testZone)...))
+	for i := range 4 {
+		batches = append(batches, from.after(time.Second).commit(t, rr(testZone, "www", dns.TypeA, fmt.Sprintf("192.0.2.%d", i+1))))
+	}
+	to.receive(t, batches...)
+	withGap.receive(t, batches[0], batches[1], batches[4]) // have=2, highest=5, seq 5 stored
+
+	// Empty input returns (nil, nil).
+	if got, err := to.KnownBatches(ctx, nil); err != nil || got != nil {
+		t.Fatalf("KnownBatches(nil) = (%v, %v), want (nil, nil)", got, err)
+	}
+
+	// Stored batches: exact match vs divergent version vs unknown vs invalid headers.
+	divergent2 := batches[1].BatchInfo
+	divergent2.Version.Time++
+	divergentCounter2 := batches[1].BatchInfo
+	divergentCounter2.Version.Counter++
+	unknown6 := batches[4].BatchInfo
+	unknown6.Seq = 6
+	unknown6.Version.Time += 1000
+	zeroOrigin := batches[0].BatchInfo
+	zeroOrigin.Origin = 0
+	zeroSeq := batches[0].BatchInfo
+	zeroSeq.Seq = 0
+	hugeSeq := batches[0].BatchInfo
+	hugeSeq.Seq = maxSequence + 1
+	wrongServer := batches[0].BatchInfo
+	wrongServer.Version.Server++
+	zeroVersion := batches[0].BatchInfo
+	zeroVersion.Version = Version{}
+	hugeTime := batches[0].BatchInfo
+	hugeTime.Version.Time = maxVersionTime + 1
+
+	inputs := []BatchInfo{
+		batches[0].BatchInfo,
+		batches[1].BatchInfo,
+		divergent2,
+		divergentCounter2,
+		unknown6,
+		zeroOrigin,
+		zeroSeq,
+		hugeSeq,
+		wrongServer,
+		zeroVersion,
+		hugeTime,
+	}
+	want := []bool{true, true, false, false, false, false, false, false, false, false, false}
+	got, err := to.KnownBatches(ctx, inputs)
+	if err != nil {
+		t.Fatalf("KnownBatches stored: %v", err)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("KnownBatches stored = %v, want %v", got, want)
+	}
+
+	// Out-of-order stored batch above origin.have (seq 5 in withGap where have=2).
+	divergent5 := batches[4].BatchInfo
+	divergent5.Version.Time++
+	gapGot, err := withGap.KnownBatches(ctx, []BatchInfo{
+		batches[4].BatchInfo, // stored out-of-order match -> true
+		divergent5,           // stored out-of-order mismatch -> false
+		batches[2].BatchInfo, // missing gap seq 3 -> false
+	})
+	if err != nil {
+		t.Fatalf("KnownBatches gap: %v", err)
+	}
+	if !slices.Equal(gapGot, []bool{true, false, false}) {
+		t.Fatalf("KnownBatches gap = %v, want [true false false]", gapGot)
+	}
+
+	// Purged batches: seq 1, seq 3, and seq 5 deleted from batch table while origin.have stays 5.
+	mustExec(t, to.Store, "DELETE FROM batch WHERE origin = ? AND seq IN (1, 3, 5)", from.ServerID().bytes())
+
+	// seq 3 sits between stored seq 2 (batches[1]) and stored seq 4 (batches[3]).
+	seq3EqBefore := batches[2].BatchInfo
+	seq3EqBefore.Version = batches[1].Version
+	seq3LtBefore := batches[2].BatchInfo
+	seq3LtBefore.Version = batches[1].Version
+	seq3LtBefore.Version.Time--
+	seq3EqAfter := batches[2].BatchInfo
+	seq3EqAfter.Version = batches[3].Version
+	seq3GtAfter := batches[2].BatchInfo
+	seq3GtAfter.Version = batches[3].Version
+	seq3GtAfter.Version.Time++
+
+	// seq 1 sits before stored seq 2 (batches[1]).
+	seq1EqAfter := batches[0].BatchInfo
+	seq1EqAfter.Version = batches[1].Version
+	seq1GtAfter := batches[0].BatchInfo
+	seq1GtAfter.Version = batches[1].Version
+	seq1GtAfter.Version.Time++
+
+	// seq 5 sits after stored seq 4 (batches[3]), with origin.have == 5.
+	seq5EqBefore := batches[4].BatchInfo
+	seq5EqBefore.Version = batches[3].Version
+	seq5LtBefore := batches[4].BatchInfo
+	seq5LtBefore.Version = batches[3].Version
+	seq5LtBefore.Version.Time--
+
+	purgedInputs := []BatchInfo{
+		batches[2].BatchInfo, // seq 3 original V3 (V2 < V3 < V4) -> true
+		seq3EqBefore,         // seq 3 == V2 -> false (ErrSequence)
+		seq3LtBefore,         // seq 3 < V2 -> false (ErrSequence)
+		seq3EqAfter,          // seq 3 == V4 -> false (ErrSequence)
+		seq3GtAfter,          // seq 3 > V4 -> false (ErrSequence)
+		batches[0].BatchInfo, // seq 1 original V1 (< V2) -> true
+		seq1EqAfter,          // seq 1 == V2 -> false (ErrSequence)
+		seq1GtAfter,          // seq 1 > V2 -> false (ErrSequence)
+		batches[4].BatchInfo, // seq 5 original V5 (> V4, seq <= have) -> true
+		seq5EqBefore,         // seq 5 == V4 -> false (ErrSequence)
+		seq5LtBefore,         // seq 5 < V4 -> false (ErrSequence)
+		batches[1].BatchInfo, // seq 2 still stored -> true
+	}
+	purgedWant := []bool{true, false, false, false, false, true, false, false, true, false, false, true}
+	purgedGot, err := to.KnownBatches(ctx, purgedInputs)
+	if err != nil {
+		t.Fatalf("KnownBatches purged: %v", err)
+	}
+	if !slices.Equal(purgedGot, purgedWant) {
+		t.Fatalf("KnownBatches purged = %v, want %v", purgedGot, purgedWant)
+	}
+
+	// Zero writer contention: KnownBatches must succeed via s.view while s.writer holds BEGIN IMMEDIATE.
+	writerConn, err := to.writer.Conn(ctx)
+	if err != nil {
+		t.Fatalf("acquire writer conn: %v", err)
+	}
+	if _, err := writerConn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		_ = writerConn.Close()
+		t.Fatalf("BEGIN IMMEDIATE: %v", err)
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	gotDuringWrite, err := to.KnownBatches(readCtx, []BatchInfo{batches[1].BatchInfo, divergent2})
+	_, _ = writerConn.ExecContext(ctx, "ROLLBACK")
+	_ = writerConn.Close()
+	if err != nil {
+		t.Fatalf("KnownBatches blocked by active writer transaction: %v", err)
+	}
+	if !slices.Equal(gotDuringWrite, []bool{true, false}) {
+		t.Fatalf("KnownBatches during write = %v, want [true false]", gotDuringWrite)
+	}
+
+	// Canceled context fails with context.Canceled.
+	canceledCtx, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	if _, err := to.KnownBatches(canceledCtx, []BatchInfo{batches[1].BatchInfo}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("KnownBatches(canceled) err = %v, want context.Canceled", err)
+	}
+
+	// Closed store fails with ErrClosed.
+	closedSrv := newServer(t)
+	if err := closedSrv.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := closedSrv.KnownBatches(ctx, []BatchInfo{batches[1].BatchInfo}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("KnownBatches(closed) err = %v, want ErrClosed", err)
+	}
 }
 
 // Batches with the identity of this server that this one did not make are refused with an error of
@@ -725,5 +892,47 @@ func TestItemsMigration(t *testing.T) {
 	}
 	if got := (pool{s.writer}).run(t, "PRAGMA integrity_check"); got != "ok" {
 		t.Error(got)
+	}
+}
+
+func TestAudit084MarshalWireBatchNoHTMLEscapeExpansion(t *testing.T) {
+	// A batch carrying '<', '>' and '&' in DNS names and JSON metadata must not expand 6x
+	// via Go's default HTML-escaping json.Marshal and must round-trip faithfully.
+	ampLabel := strings.Repeat("&", 50)
+	zname, err := dns.ParseName(ampLabel + ".example.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr, err := dns.ParseRRset(zname, dns.TypeTXT, 300, []string{`"hello"`}, zname)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Batch{
+		BatchInfo: BatchInfo{
+			Version: Version{Time: 1_700_000_000_000, Server: 1},
+			Origin:  1,
+			Seq:     1,
+			Author:  "admin",
+			Source:  SourceAPI,
+			Time:    time.Unix(1_700_000_000, 0).UTC(),
+		},
+		Changes: []Change{{
+			Key:   RRsetKey(zname, zname, dns.TypeTXT),
+			Value: Value{RRset: &rr, Meta: &RRsetMeta{Comment: "a < b & c > d"}},
+		}},
+	}
+	raw, err := MarshalWireBatch(b)
+	if err != nil {
+		t.Fatalf("MarshalWireBatch: %v", err)
+	}
+	if bytes.Contains(raw, []byte(`\u0026`)) || bytes.Contains(raw, []byte(`\u003c`)) || bytes.Contains(raw, []byte(`\u003e`)) {
+		t.Fatalf("MarshalWireBatch escaped HTML characters unexpectedly: %s", raw)
+	}
+	got, err := UnmarshalWireBatch(raw)
+	if err != nil {
+		t.Fatalf("UnmarshalWireBatch: %v", err)
+	}
+	if len(got.Changes) != 1 || got.Changes[0].Value.Meta == nil || got.Changes[0].Value.Meta.Comment != "a < b & c > d" {
+		t.Fatalf("round-trip mismatch: %+v", got.Changes)
 	}
 }

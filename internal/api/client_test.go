@@ -206,7 +206,13 @@ func TestBodyMemory(t *testing.T) {
 	x.do(change).want(200, "")
 	x.anonymous.limit = maxSignIn
 	x.do(signIn).want(200, "")
-	if x.anonymous.used.Load() != 0 || x.bodies.used.Load() != 0 {
+	if x.anonymous.total() != 0 || x.bodies.total() != 0 {
 		t.Error("the memory was not given back")
+	}
+	if _, anonKeys := x.anonymous.keyUsage(rateKey{}); anonKeys != 0 {
+		t.Errorf("anonymous budget leaked %d keys", anonKeys)
+	}
+	if _, bodyKeys := x.bodies.keyUsage(rateKey{}); bodyKeys != 0 {
+		t.Errorf("bodies budget leaked %d keys", bodyKeys)
 	}
 }

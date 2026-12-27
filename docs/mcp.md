@@ -8,7 +8,7 @@ zones using the same rules, optimistic concurrency checks, and permissions as th
 - **Endpoint:** `POST /mcp` (Streamable HTTP over JSON-RPC 2.0)
 - **Protocol version:** `2025-03-26` (also negotiates `2024-11-05` during `initialize`)
 - **Supported JSON-RPC methods:** `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`
-- **Content type:** `application/json` (UTF-8, uncompressed, up to 1 MiB)
+- **Content type:** `application/json` (UTF-8, uncompressed, up to 1 MiB; in-flight body memory budget of 16 MiB global / 4 MiB per account charged incrementally as bytes arrive)
 - **Rate limit:** 20 requests per second and 20 concurrent requests per token (or per client address / IPv6 `/56` when unauthenticated)
 - **Non-POST methods:** refused with HTTP `405 Method Not Allowed` (`Allow: POST`)
 
@@ -31,21 +31,24 @@ The MCP endpoint accepts **only API tokens** via `Authorization: Bearer <token>`
 
 | Tool | Function | Minimum role | Notes |
 |---|---|---|---|
-| `list_zones` | List accessible zones with search and pagination | `viewer` | Available to `acme_only` tokens |
-| `get_zone` | Read zone metadata, serial, `version`, and `content_version` | `viewer` | Available to `acme_only` tokens |
-| `list_records` | List RRsets with `name`, `type`, `search`, `active`, `cursor`, `limit` | `viewer` | `acme_only` tokens see only their allowed `_acme-challenge` TXT sets |
-| `apply_changes` | Atomic batch of `put` / `delete` changes in `changes[]` (each item carrying its own `version`, or `null` to create) with optional `dry_run` | `editor` | `acme_only` tokens may only edit `_acme-challenge` TXT sets within their scope; any out-of-scope item fails the whole batch |
-| `get_history` | Read zone change history (excludes TSIG keys and permissions) | `viewer` | Not available to `acme_only` tokens; pre-recreation history is administrator-only |
-| `restore` | Restore an `rrset`, `batch`, or `instant` from history with `version` or `dry_run` | `editor` | Not available to `acme_only` tokens |
+| `list_zones` | List accessible zones with search, pagination, and options (`disabled`, `alias_of`, `template`, `auto_ptr`) | `viewer` | Available to `acme_only` and granular `rules` tokens |
+| `get_zone` | Read zone metadata, options, serial, `version`, and `content_version` | `viewer` | Available to `acme_only` and granular `rules` tokens |
+| `list_records` | List RRsets with `name`, `type`, `search`, `active`, `view`, `cursor`, `limit`, and metadata (`disabled`, `comment`, `expires_at`, `auto_hints`, `weights`) | `viewer` | `acme_only` tokens see only their allowed `_acme-challenge` TXT sets; tokens with granular `rules` see only matching sets; both operate only on the default view (passing `view` is refused before checking view existence) |
+| `apply_changes` | Atomic batch of `put` / `delete` changes in `changes[]` (supporting `view`, `disabled`, `comment`, `expires_at`, `auto_hints`, `sync_ptr`, `weights`, and per-item `version` or `null` to create) with optional `dry_run` | `editor` | `acme_only` tokens may only edit `_acme-challenge` TXT sets within their scope; tokens with granular `rules` may only edit matching sets (and `auto_hints` targets must be readable for both `A` and `AAAA`); both operate only on the default view (`view` is refused with `credential_not_accepted` / `forbidden` before checking view existence); `sync_ptr` only targets active primary reverse zones, silently skips reverse zones outside the token's scope (indistinguishable from unhosted reverse zones), and returns `forbidden` when the caller sees the reverse zone without edit permission |
+| `import_zone` | Import records from BIND or cloud JSON (`auto`, `bind`, `route53`, `cloudflare`, `gcp`, `azure`, `technitium`), preserving `disabled` and `comment` metadata, with optional `overwrite` and `dry_run` | `editor` | Not available to `acme_only` or granular `rules` tokens; secondary zones are read-only |
+| `export_zone` | Export active (and disabled) records of a primary or secondary zone as an RFC 1035 BIND zone file | `viewer` | Not available to `acme_only` or granular `rules` tokens |
+| `get_history` | Read zone change history (excludes TSIG keys and permissions) | `viewer` | Not available to `acme_only` or granular `rules` tokens; pre-recreation history is administrator-only |
+| `restore` | Restore an `rrset`, `batch`, or `instant` from history with `version` or `dry_run` | `editor` | Not available to `acme_only` or granular `rules` tokens |
 | `create_zone` | Create a new zone with initial SOA and NS records | Global `administrator` | Requires an all-zones administrator token |
 | `delete_zone` | Permanently delete a zone | Global `administrator` | Annotated `destructiveHint: true`; requires an all-zones administrator token (`zones: null`), `version`, and `confirm_zone` matching the exact zone name |
-| `get_dnssec` | Read DNSSEC state, public keys, DS records, and warnings | `viewer` | Not available to `acme_only` tokens; private keys are never returned |
+| `get_dnssec` | Read DNSSEC state, public keys, DS records, and warnings | `viewer` | Not available to `acme_only` or granular `rules` tokens; private keys are never returned |
 | `get_servers` | List group servers and live synchronization status | Global `administrator` | Requires an all-zones administrator token |
 
 ### Security boundaries
 
 - **No access-management or DNSSEC-key tools:** Accounts, passwords, API tokens, permissions, TSIG keys, server removal, and DNSSEC key activation/rollover/disabling are intentionally excluded from MCP so a compromised or prompt-injected agent cannot escalate or persist its own access.
 - **Scoped administrator tokens:** An administrator token restricted to a zone list cannot invoke `create_zone`, `delete_zone`, or `get_servers`; those tools are hidden from `tools/list` and refused if called directly. Requiring a global all-zones administrator token (`zones: null`) plus `confirm_zone` for `delete_zone` is an intentional extra safeguard for AI clients (whereas `DELETE /api/v1/zones/{zone}` in the HTTP API accepts a zone-scoped administrator).
+- **Tool and default-view isolation for restricted tokens:** Tokens with `acme_only: true` or granular `rules` (F11) are restricted to the four zone and record tools (`list_zones`, `get_zone`, `list_records`, `apply_changes`) and can only operate on the default view; supplying `view` to `list_records` or `apply_changes` is refused (`credential_not_accepted` for `acme_only`, `forbidden` for `rules`) before checking whether the named view exists, preventing access to or enumeration of named and `private` views.
 - **Destructive confirmation:** `delete_zone` declares `annotations.destructiveHint: true` and refuses deletion unless `confirm_zone` exactly matches the target zone name and `version` matches the current zone version.
 - **Data isolation against prompt injection:** Tool names, descriptions, and JSON schemas in `tools/list` are static and never incorporate zone or record contents. Malicious text inside TXT records is always returned strictly as structured data in `tools/call` responses.
 

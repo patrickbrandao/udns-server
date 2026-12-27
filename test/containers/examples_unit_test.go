@@ -371,4 +371,79 @@ func TestExampleComposeProblems(t *testing.T) {
 			}
 		})
 	}
+
+	// Companion proxy (Traefik) hardening checks.
+	validProxy := func() map[string]any {
+		return map[string]any{
+			"read_only":    true,
+			"user":         "10001:10001",
+			"cap_drop":     []any{"ALL"},
+			"security_opt": []any{"no-new-privileges:true"},
+			"ipc":          "none",
+			"ulimits": map[string]any{
+				"nofile":   map[string]any{"soft": 4096, "hard": 8192},
+				"msgqueue": map[string]any{},
+			},
+			"sysctls": map[string]any{
+				"kernel.shmmax": "0",
+				"kernel.shmall": "0",
+				"kernel.shmmni": "0",
+				"kernel.msgmax": "0",
+				"kernel.msgmnb": "0",
+				"kernel.msgmni": "0",
+				"kernel.sem":    "0 0 0 0",
+			},
+			"tmpfs": []any{
+				"/tmp:rw,noexec,nosuid,nodev,size=16m",
+				"/dev/mqueue:ro,noexec,nosuid,nodev,size=4k,mode=0555",
+			},
+			"command": []any{
+				"--providers.file.filename=/etc/traefik/dynamic.yml",
+				"--providers.file.watch=false",
+			},
+			"volumes": []any{
+				map[string]any{"type": "bind", "source": "./dynamic.yml", "target": "/etc/traefik/dynamic.yml", "read_only": true},
+				map[string]any{"type": "volume", "source": "traefik-letsencrypt", "target": "/letsencrypt"},
+			},
+		}
+	}
+	if p := exampleProxyProblems(validProxy()); len(p) != 0 {
+		t.Fatalf("valid proxy service: %v", p)
+	}
+	proxyCases := []struct {
+		name   string
+		mutate func(map[string]any)
+		want   string
+	}{
+		{"missing user (root)", func(s map[string]any) { delete(s, "user") }, `user = "", want "10001:10001"`},
+		{"docker.sock mount", func(s map[string]any) {
+			s["volumes"] = []any{map[string]any{"type": "bind", "source": "/var/run/docker.sock", "target": "/var/run/docker.sock", "read_only": true}}
+		}, "mounts Docker socket"},
+		{"docker provider flag", func(s map[string]any) { s["command"] = []any{"--providers.docker=true"} }, "enables Docker provider"},
+		{"missing IPC sysctls", func(s map[string]any) { delete(s, "sysctls") }, "sysctls[kernel.msgmax]"},
+		{"missing /dev/mqueue", func(s map[string]any) { s["tmpfs"] = []any{"/tmp:rw,noexec,nosuid,nodev,size=16m"} }, "tmpfs /dev/mqueue"},
+	}
+	for _, c := range proxyCases {
+		t.Run("proxy/"+c.name, func(t *testing.T) {
+			s := validProxy()
+			c.mutate(s)
+			got := strings.Join(exampleProxyProblems(s), "\n")
+			if !strings.Contains(got, c.want) {
+				t.Errorf("problems = %q, want one containing %q", got, c.want)
+			}
+		})
+	}
+
+	// Verify static Traefik dynamic routing file exists and routes UDNS_SERVER_NAME to udns:2080.
+	dynPath := filepath.Join("..", "..", "deploy", "examples", "traefik", "dynamic.yml")
+	dynRaw, err := os.ReadFile(dynPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", dynPath, err)
+	}
+	dyn := string(dynRaw)
+	for _, want := range []string{`env "UDNS_SERVER_NAME"`, `http://udns:2080`, `certResolver: letsencrypt`} {
+		if !strings.Contains(dyn, want) {
+			t.Errorf("%s missing %q", dynPath, want)
+		}
+	}
 }

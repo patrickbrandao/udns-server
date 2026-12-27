@@ -109,7 +109,7 @@ The `web-*` steps run only when `web/package.json` exists. The npm dependencies 
 | `sync` | Runs 5 real servers behind a TCP latency/partition proxy (100 ms simulated latency, 99% <= 1 s propagation), chaos with partitions, `SIGKILL` and full snapshot recovery, slow-peer isolation, zero-downtime `SIGHUP` secret rotation on 3 servers, minor version compatibility and D-0012 channel security proofs ([below](#synchronization-chaos-and-acme-dns-01)) |
 | `acme` | Runs a 2-node synchronized group and Pebble ACME CA querying `ns2` while two independent clients (Certbot via HTTP API `acme_only` token and `lego` via RFC 2136 DNS UPDATE + `acme_only` TSIG) issue verified certificates via `ns1`, plus negative scope/replay/clock/MAC tests ([below](#synchronization-chaos-and-acme-dns-01)) |
 | `backup` | Runs VersityGW (S3), Pebble ACME CA and `udns-server` containers to verify local+S3 encrypted backups, tamper/wrong-key zero-write rejection, full `--new-group` restoration without old `master.key` (same DS records + empty 2nd node sync), `--zone` restoration, and self-ACME HTTPS via HTTP-01 and TLS-ALPN-01 ([below](#backup-mcp-and-retention-e2e)) |
-| `mcp` | Runs an independent Streamable HTTP JSON-RPC 2.0 MCP client against `udns-server` verifying auth/transport refusals, all 10 tools with `origin="mcp"`, prompt-injection TXT isolation, and the full role matrix across all token roles ([below](#backup-mcp-and-retention-e2e)) |
+| `mcp` | Runs an independent Streamable HTTP JSON-RPC 2.0 MCP client against `udns-server` verifying auth/transport refusals, all 12 tools with `origin="mcp"`, prompt-injection TXT isolation, and the full role matrix across all token roles ([below](#backup-mcp-and-retention-e2e)) |
 | `retention` | Verifies every `specs/004` retention period (including 30d S3 rotation on VersityGW), timed `query-log`/`debug` auto-expiry across real process restart, stuck log destinations (FIFO + non-reading TCP syslog) with zero security-log loss under DNS flood, and zero secret leaks in debug mode ([below](#backup-mcp-and-retention-e2e)) |
 | `mvp` | Proves the Phase F5 MVP exit criteria end-to-end: 5 synchronized 1 CPU / 256 MB servers with 500 DNSSEC-signed zones (50,000 records) at 10,000+ qps/server (`DO=1`, >= 99% <= 5 ms), concurrent API reads/writes + <= 1 s 4-peer propagation in 99% and crash/recovery convergence; 3-node rolling upgrade with 0 lost DNS queries; and defensive HTTP security / page-vs-API separation ([below](#mvp-scale-rolling-upgrade-and-http-security)) |
 | `views` | Proves Phase F6 (Views & GeoIP) end-to-end: `0.1.0` SQLite upgrade without data loss, 5 named views/zone (CIDR, MMDB country, mixed, priority/name ties) across `NSEC3` and `NSEC` independently validated by BIND `delv` and NLnet Labs `unbound` with the same default-zone DS anchor, live atomic MMDB reload + corrupt MMDB resilience + no-GeoIP warnings, 3-node sync with independent MMDBs, and `RNF-01` load (>= 10,000 qps `DO=1`, >= 99% <= 5 ms in 1 CPU / 256 MB) ([below](#views-geoip-dot-and-doh-e2e)) |
@@ -861,15 +861,15 @@ takes precedence. `make dev-down` removes the containers and the network and kee
 
 ## Artifacts of a version
 
-Each phase ends with a version 0.x.y (D-0050). `make dist VERSION=0.3.12` writes to `dist/` (ignored by Git):
+Each phase ends with a version 0.x.y (D-0050). `make dist VERSION=0.14.0` writes to `dist/` (ignored by Git):
 
-- `udns-server_0.3.12_linux_amd64` and `udns-server_0.3.12_linux_arm64`, static (`CGO_ENABLED=0`), built with
+- `udns-server_0.14.0_linux_amd64` and `udns-server_0.14.0_linux_arm64`, static (`CGO_ENABLED=0`), built with
   `-trimpath -buildvcs=false`, the Go toolchain of `go.mod` and
   `-ldflags "-s -w -buildid= -X main.version=... -X main.commit=... -X main.date=..."`, the date being the commit date
   in UTC ([command line](cli.md));
 - `SHA256SUMS`, checked with `sha256sum -c SHA256SUMS`.
 
-`make image VERSION=0.3.12` builds `tmsoftbrasil/udns-server:0.3.12` for Linux amd64 and arm64 with the same
+`make image VERSION=0.14.0` builds `tmsoftbrasil/udns-server:0.14.0` for Linux amd64 and arm64 with the same
 version, commit and date, and loads it into the local image store. `IMAGE` changes the name and `IMAGE_PLATFORMS` the
 platforms (`linux/amd64`, `linux/arm64` or both; a multi-platform load needs the containerd image store of Docker,
 otherwise set one platform). It ends with the SHA-256 of the binary of each platform, read back from the image that was
@@ -973,8 +973,8 @@ Both refuse a version outside `0.x.y`, a working tree with uncommitted changes o
 is not in `origin/main` (as last fetched: run `git fetch origin` first): a version is built only from a commit already
 sent to `main`, which the pre-push hook checked. For a local rehearsal, `RELEASE_REHEARSAL=1` builds any commit and
 the output says `REHEARSAL` (any other value is refused); such artifacts are never published and cannot be taken for a
-version: they carry the version `0.3.12-rehearsal`, in the binary (`udns-server version`) and in their names
-(`udns-server_0.3.12-rehearsal_linux_amd64`, the image `...:0.3.12-rehearsal`), and `make dist` writes them to
+version: they carry the version `0.14.0-rehearsal`, in the binary (`udns-server version`) and in their names
+(`udns-server_0.14.0-rehearsal_linux_amd64`, the image `...:0.14.0-rehearsal`), and `make dist` writes them to
 `dist/rehearsal/`, leaving the artifacts of a version in `dist/` as they were. When `HEAD` has no tag
 `v<version>`, both warn and go on. They build from a clean copy of `HEAD`, so ignored files of the working tree never
 take part. The web interface is built from that copy, with `web/package-lock.json`, and goes inside the binaries: a
@@ -984,8 +984,8 @@ the repository, however it is written, must be one that Git ignores, as `dist/` 
 Nothing is published and the image name is never looked up in a registry (only the pinned base images of the
 `Dockerfile` may be downloaded): the tag, the release and the push of the image are separate steps.
 To look at the image of `make image`, use only commands that read the local image store, such as
-`docker image inspect tmsoftbrasil/udns-server:0.3.12` or
-`docker run --rm --pull=never tmsoftbrasil/udns-server:0.3.12 version`. `docker buildx imagetools inspect`,
+`docker image inspect tmsoftbrasil/udns-server:0.14.0` or
+`docker run --rm --pull=never tmsoftbrasil/udns-server:0.14.0 version`. `docker buildx imagetools inspect`,
 `docker pull` and a `docker run` without `--pull=never` look the name up in the registry.
 
 ## End-to-end role matrix and load
@@ -1066,8 +1066,8 @@ importing `internal/mcp`) against a real `udns-server` container:
 
 1. **Transport & auth security (`specs/012:21`):** refuses anonymous requests, web session cookies, HTTP Basic auth,
    revoked tokens, unencrypted HTTP (`403 insecure_connection`), and `GET /mcp` (`405`).
-2. **Protocol & all 10 tools (`specs/012`):** exercises `initialize` (`2025-03-26` and `2024-11-05`),
-   `notifications/initialized`, `ping`, `tools/list`, and `tools/call` across all 10 tools, verifying `origin="mcp"` in
+2. **Protocol & all 12 tools (`specs/012`):** exercises `initialize` (`2025-03-26` and `2024-11-05`),
+   `notifications/initialized`, `ping`, `tools/list`, and `tools/call` across all 12 tools, verifying `origin="mcp"` in
    REST zone history, `delete_zone` `confirm_zone` enforcement, and absence of private keys in `get_dnssec`.
 3. **Prompt-injection isolation (`specs/012:51`):** writes an adversarial TXT payload and proves `tools/list` stays
    byte-for-byte identical while `list_records` returns the TXT text strictly as data.
@@ -1232,8 +1232,8 @@ pinned in `web/package-lock.json`.
 - **backup:** prints S3 backup create/list/verify, tamper/wrong-key zero-write rejection, `--new-group` restoration
   (new `ServerID`, identical DS records and `new2` sync), `--zone` recovery, and Pebble HTTP-01 / TLS-ALPN-01 self-ACME
   HTTPS verification. To run the step alone: `make backup`.
-- **mcp:** prints transport/auth refusal checks, all 10 tool calls with `origin="mcp"` history verification,
-  prompt-injection TXT isolation, and the 5-role × 10-tool matrix. To run the step alone: `make mcp`.
+- **mcp:** prints transport/auth refusal checks, all 12 tool calls with `origin="mcp"` history verification,
+  prompt-injection TXT isolation, and the 5-role × 12-tool matrix. To run the step alone: `make mcp`.
 - **retention:** prints all `specs/004` purge counts, restart-safe `query-log`/`debug` auto-expiry, stuck-log DNS flood
   p99 latency and security-log preservation, and the zero-leak debug log scan. To run the step alone: `make retention`.
 - **mvp:** prints per-node and simultaneous 5-node scale metrics (QPS, server p99, API p99, 4-peer propagation

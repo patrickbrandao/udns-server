@@ -175,6 +175,8 @@ type ResponderOptions struct {
 	Logger Logger
 	// Keys finds TSIG keys for signed QUERY and UPDATE messages.
 	Keys TSIGKeys
+	// Auth optionally authorizes locally verified TSIG keys (e.g. during Secondary Update Forwarding).
+	Auth KeyAuthorizer
 	// Update applies authenticated DNS UPDATE messages.
 	Update UpdateHandler
 	// GeoIP optionally resolves client IP addresses to country codes for country-based view selection
@@ -227,6 +229,7 @@ type Responder struct {
 	geoip         GeoIP
 	log           Logger
 	keys          TSIGKeys
+	auth          KeyAuthorizer
 	update        UpdateHandler
 	transfers     *TransferManager
 	replay        *replayTracker
@@ -277,6 +280,7 @@ func NewResponderWithOptions(o ResponderOptions) *Responder {
 		geoip:                    o.GeoIP,
 		log:                      o.Logger,
 		keys:                     o.Keys,
+		auth:                     o.Auth,
 		update:                   o.Update,
 		transfers:                o.Transfers,
 		replay:                   newReplayTracker(now()),
@@ -302,6 +306,19 @@ func NewResponderWithOptions(o ResponderOptions) *Responder {
 	r.SetReportChannel(o.ReportChannel)
 	r.firewall.Store(o.Firewall)
 	return r
+}
+
+func (r *Responder) keyAuthorizer() KeyAuthorizer {
+	if r == nil {
+		return nil
+	}
+	if r.auth != nil {
+		return r.auth
+	}
+	if su, ok := r.update.(*storeUpdater); ok {
+		return su.auth
+	}
+	return nil
 }
 
 // SetConfineToZone atomically updates the server-wide confine-to-zone default (SIGHUP, F16).
@@ -354,7 +371,8 @@ func (r *Responder) respondContext(ctx context.Context, buf []byte, q Query) (re
 	}
 	var skipDebugReqRecords bool
 	encrypted := q.Transport == DoT || q.Transport == DoH || q.Transport == DoHH3 || q.Transport == DoQ
-	a := answer{buf: buf, tcp: q.Transport != UDP, encrypted: encrypted, shuffle: r.nextShuffleSeed()} // it holds the message, so that neither is on the heap
+	buf = buf[:len(buf):len(buf)]
+	a := answer{buf: buf, tcp: q.Transport != UDP, encrypted: encrypted, transport: q.Transport, shuffle: r.nextShuffleSeed()} // it holds the message, so that neither is on the heap
 	m := &a.query
 	defer func() {
 		if v := recover(); v != nil {
@@ -397,7 +415,8 @@ func (r *Responder) respondContext(ctx context.Context, buf []byte, q Query) (re
 		if m.HasEDNS {
 			limit = m.EDNS.MaxUDP()
 		}
-		a.buf = buf[:min(len(buf), limit)]
+		n := min(len(buf), limit)
+		a.buf = buf[:n:n]
 	}
 	// Secondary Update Forwarding (RFC 2136, specs/019 RF-07): supports local TSIG, passthrough TSIG,
 	// or CIDR-authorized forwarding without requiring the external Primary's TSIG key locally.
@@ -420,7 +439,7 @@ func (r *Responder) respondContext(ctx context.Context, buf []byte, q Query) (re
 		}
 		key, hasKey = found, true
 		if key.Key != nil {
-			a.tsigKeyName = key.Key.Name()
+			a.tsigKey = key
 			a.hasTSIGKey = true
 		}
 		skipDebugReqRecords = false
@@ -476,8 +495,11 @@ func (r *Responder) respondDoHTransport(ctx context.Context, source netip.Addr, 
 	if len(query) > dns.MaxMessageLen {
 		return nil, false, false
 	}
-	start := r.now()
 	src := plainAddr(source)
+	if fw := r.firewall.Load(); fw != nil && fw.Match(src, query) {
+		return nil, false, false
+	}
+	start := r.now()
 	preCharged, allowed := r.dohLimiter.preAllow(src)
 	if !allowed {
 		return nil, true, false
@@ -647,6 +669,120 @@ func (l *limiter) postAllow(source netip.Addr, r *Reply, preCharged bool) bool {
 	return true
 }
 
+// allowXFRPost enforces per-zone equal-query rate limiting and proportional TSIG cost on
+// encrypted XFR requests (DoT/XoT and DoQ/XoQ) after preAllow has succeeded.
+func (l *limiter) allowXFRPost(source netip.Addr, msg []byte, preCharged bool) bool {
+	if l == nil || (l.equal.interval == 0 && l.all.interval == 0) || l.isExempt(source) {
+		return true
+	}
+	now := l.now().Sub(l.start)
+	cost := 1
+	if hasWireTSIG(msg) {
+		cost = tsigCost(len(msg))
+	}
+	if l.equal.interval > 0 {
+		if l.equal.countCost(l.xfrKey(source, msg), now, cost) != pass {
+			// Rejected before Unpack/TSIG HMAC executes: always refund preAllow so one noisy
+			// zone cannot poison the shared per-network bucket (equal-vs-network contract).
+			if preCharged {
+				l.all.refund(l.networkKey(source), now, 1)
+			}
+			l.dropped.Add(1)
+			return false
+		}
+	}
+	if l.all.interval > 0 && preCharged && cost > 1 {
+		l.all.chargeExtra(l.networkKey(source), now, cost-1)
+	}
+	return true
+}
+
+// hasWireTSIG reports without heap allocations whether a raw DNS QUERY wire message carries
+// a TypeTSIG record in its additional section.
+func hasWireTSIG(msg []byte) bool {
+	if len(msg) < headerLen {
+		return false
+	}
+	qd := int(binary.BigEndian.Uint16(msg[4:6]))
+	an := int(binary.BigEndian.Uint16(msg[6:8]))
+	ns := int(binary.BigEndian.Uint16(msg[8:10]))
+	ar := int(binary.BigEndian.Uint16(msg[10:12]))
+	if ar == 0 || qd > 1 || an > 0 || ns > 1 || ar > 2 {
+		return false
+	}
+	pos := headerLen
+	for range qd {
+		var ok bool
+		pos, ok = skipWireName(msg, pos)
+		if !ok || pos+4 > len(msg) {
+			return false
+		}
+		pos += 4
+	}
+	for range an + ns {
+		var ok bool
+		pos, ok = skipWireName(msg, pos)
+		if !ok || pos+10 > len(msg) {
+			return false
+		}
+		rdlen := int(binary.BigEndian.Uint16(msg[pos+8 : pos+10]))
+		pos += 10 + rdlen
+		if pos > len(msg) {
+			return false
+		}
+	}
+	for range ar {
+		var ok bool
+		pos, ok = skipWireName(msg, pos)
+		if !ok || pos+10 > len(msg) {
+			return false
+		}
+		rrtype := dns.Type(binary.BigEndian.Uint16(msg[pos : pos+2]))
+		rdlen := int(binary.BigEndian.Uint16(msg[pos+8 : pos+10]))
+		pos += 10 + rdlen
+		if pos > len(msg) {
+			return false
+		}
+		if rrtype == dns.TypeTSIG {
+			return true
+		}
+	}
+	return false
+}
+
+func skipWireName(msg []byte, pos int) (int, bool) {
+	start := pos
+	for pos < len(msg) {
+		l := int(msg[pos])
+		if l == 0 {
+			return pos + 1, true
+		}
+		if l&0xc0 == 0xc0 {
+			if pos+2 > len(msg) {
+				return 0, false
+			}
+			return pos + 2, true
+		}
+		if l >= 64 || pos+1+l >= len(msg) || (pos-start)+1+l >= dns.MaxNameLen {
+			return 0, false
+		}
+		pos += 1 + l
+	}
+	return 0, false
+}
+
+func (l *limiter) xfrKey(source netip.Addr, msg []byte) uint64 {
+	var qnameBuf [dns.MaxNameLen]byte
+	qlen, qtype, _ := peekWireQuestion(msg, &qnameBuf)
+	var b [16 + 1 + 2 + dns.MaxNameLen]byte
+	network := sourceNetwork(source, 24).Addr().As16()
+	out := append(b[:0], network[:]...)
+	out = append(out, 0xff) // distinct tag separating XFR buckets from regular RRL categories
+	out = binary.BigEndian.AppendUint16(out, uint16(qtype))
+	out = append(out, qnameBuf[:qlen]...)
+	return maphash.Bytes(l.seed, out)
+}
+
 func (t *rateTable) refund(key uint64, now time.Duration, cost int) {
 	set := &t.sets[key%uint64(len(t.sets))]
 	set.mu.Lock()
@@ -791,7 +927,14 @@ func (r *Responder) respondUpdate(ctx context.Context, a *answer, q Query, key T
 	if err != nil {
 		return a.fail(dns.RCodeFormErr)
 	}
-	zones := r.source.Zones()
+	var zones *dns.Zones
+	var snap store.ServedSnapshot
+	if r.viewSource != nil {
+		snap = r.viewSource.ServedSnapshot()
+		zones = snap.Zones
+	} else {
+		zones = r.source.Zones()
+	}
 	if zones == nil {
 		return a.fail(dns.RCodeServFail)
 	}
@@ -800,12 +943,31 @@ func (r *Responder) respondUpdate(ctx context.Context, a *answer, q Query, key T
 		r.logUpdateRefused(q, zoneStr, keyName, dns.RCodeNotAuth, "non-IN zone class", hasKey)
 		return a.fail(dns.RCodeNotAuth)
 	}
+	if r.viewSource != nil {
+		if catZone := snap.CatalogZone(zname); catZone != nil {
+			a.reply.Zone = catZone
+			r.logUpdateRefused(q, plainName(catZone.Name()), keyName, dns.RCodeRefused, "zone kind does not accept DNS UPDATE", hasKey)
+			return a.fail(dns.RCodeRefused)
+		}
+	}
 	zone := zones.Find(zname, dns.TypeSOA)
 	if zone == nil || !zone.Name().Equal(zname) {
+		if r.transfers != nil {
+			if kind, ok := r.transfers.ZoneKind(zname); ok && kind == store.ZoneKindCatalog {
+				r.logUpdateRefused(q, zoneStr, keyName, dns.RCodeRefused, "zone kind does not accept DNS UPDATE", hasKey)
+				return a.fail(dns.RCodeRefused)
+			}
+		}
 		r.logUpdateRefused(q, zoneStr, keyName, dns.RCodeNotAuth, "zone not hosted", hasKey)
 		return a.fail(dns.RCodeNotAuth)
 	}
 	a.reply.Zone = zone
+	if r.transfers != nil {
+		if kind, ok := r.transfers.ZoneKind(zone.Name()); ok && kind != store.ZoneKindPrimary {
+			r.logUpdateRefused(q, plainName(zone.Name()), keyName, dns.RCodeRefused, "zone kind does not accept DNS UPDATE", hasKey)
+			return a.fail(dns.RCodeRefused)
+		}
+	}
 	upd, err := dns.ParseUpdate(&a.query)
 	if err != nil {
 		var ue *dns.UpdateError
@@ -927,7 +1089,7 @@ func (r *Responder) respond(a *answer, source netip.Addr) Reply {
 		return a.failEDE(dns.RCodeRefused, dns.EDENotSupported)
 	case q.Type == dns.TypeAXFR || q.Type == dns.TypeIXFR:
 		if r.transfers != nil && !a.tcp {
-			return r.transfers.HandleUDPTransfer(a, source, a.tsigKeyName, a.hasTSIGKey)
+			return r.transfers.HandleUDPTransfer(a, source, a.tsigKey, a.hasTSIGKey)
 		}
 		return a.failEDE(dns.RCodeRefused, dns.EDENotSupported)
 	}
@@ -965,29 +1127,44 @@ func (r *Responder) respond(a *answer, source netip.Addr) Reply {
 	if zones == nil {
 		return a.failEDE(dns.RCodeServFail, dns.EDENotReady)
 	}
-	defZone := zones.Find(q.Name, q.Type)
+	var defZone *dns.Zone
+	catalogSOA := false
+	if r.viewSource != nil && q.Type == dns.TypeSOA && r.transfers != nil {
+		if catZone := snap.CatalogZone(q.Name); catZone != nil &&
+			r.transfers.AllowCatalogSOA(catZone.Name(), source, a.tsigKey, a.hasTSIGKey, a.transport) {
+			defZone = catZone
+			catalogSOA = true
+		}
+	}
 	if defZone == nil {
-		if r.viewSource != nil {
-			if _, secSt, ok := snap.SecondaryStatusFor(q.Name); ok {
-				if secSt.State == "expired" || (!secSt.ExpireAt.IsZero() && !r.currentTime().Before(secSt.ExpireAt)) {
-					return a.failEDE(dns.RCodeServFail, dns.EDEExpired)
+		defZone = zones.Find(q.Name, q.Type)
+	}
+	if !catalogSOA && r.viewSource != nil {
+		if secZone, secSt, ok := snap.SecondaryStatusFor(q.Name); ok {
+			if defZone == nil || secZone.NumLabels() > defZone.Name().NumLabels() {
+				// RFC 4035 §3.1.4.1: DS at a delegation cut belongs to the parent zone.
+				isParentDS := false
+				if defZone != nil && q.Type == dns.TypeDS && q.Name.Equal(secZone) {
+					dr := defZone.Lookup(secZone, dns.TypeNS)
+					isParentDS = dr.Kind == dns.Referral && dr.Set.Name.Equal(secZone)
 				}
-				return a.failEDE(dns.RCodeServFail, dns.EDENotReady)
+				if !isParentDS {
+					if secSt.State == "expired" || (!secSt.ExpireAt.IsZero() && !r.currentTime().Before(secSt.ExpireAt)) {
+						return a.failEDE(dns.RCodeServFail, dns.EDEExpired)
+					}
+					return a.failEDE(dns.RCodeServFail, dns.EDENotReady)
+				}
 			}
 		}
+	}
+	if defZone == nil {
 		return a.failEDE(dns.RCodeRefused, dns.EDENotAuthoritative)
 	}
-	if r.viewSource != nil {
-		if _, secSt, ok := snap.SecondaryStatusFor(defZone.Name()); ok {
+	if !catalogSOA && r.viewSource != nil {
+		if secSt, ok := snap.SecondaryStatus(defZone.Name()); ok {
 			if secSt.State == "expired" || (!secSt.ExpireAt.IsZero() && !r.currentTime().Before(secSt.ExpireAt)) {
 				return a.failEDE(dns.RCodeServFail, dns.EDEExpired)
 			}
-		}
-	}
-	if hasExpireOpt && q.Type == dns.TypeSOA && r.transfers != nil {
-		if sec, ok := r.transfers.EDNSExpireSeconds(defZone, source, a.tsigKeyName, a.hasTSIGKey); ok {
-			a.hasExpireResp = true
-			a.expireResp = sec
 		}
 	}
 	// Resolve hybrid global + per-zone confine_to_zone and report_channel settings (F16, D-0063).
@@ -1020,9 +1197,13 @@ func (r *Responder) respond(a *answer, source netip.Addr) Reply {
 	views := snap.Views(defZone.Name())
 
 	if ecsEnabled && hasECS && ecs.SourcePrefix > 0 {
-		ecsPrefix, effLen := ecs.Truncated()
+		ecsPrefix, _ := ecs.Truncated()
 		ecsAddr := ecsPrefix.Addr()
 		a.reply.ECS = ecsPrefix
+		maxPriv := dns.ECSMaxIPv4Prefix
+		if ecs.Family == dns.ECSFamIPv6 {
+			maxPriv = dns.ECSMaxIPv6Prefix
+		}
 
 		src := plainAddr(source)
 		var srcCountry, ecsCountry string
@@ -1050,23 +1231,34 @@ func (r *Responder) respond(a *answer, source netip.Addr) Reply {
 						return a.failEDE(dns.RCodeServFail, dns.EDENotReady)
 					}
 					zone = rule.Zone
-					scope = 0 // never leak private-view granularity via ECS SCOPE
+					// Never leak private-view granularity, while still distinguishing
+					// higher-priority public views (returns 0 when none sit above).
+					scope = defaultECSScope(views[:i], ecsAddr, maxPriv, ecsMMDBBits, ecsCountryLookedUp)
 					matchedView = true
 					break
 				}
 				continue
 			}
 
-			// Public view evaluated with privacy-truncated ECS prefix.
+			// Public view evaluated with privacy-truncated ECS prefix (D-0060).
+			// Cap matching at maxPriv (/24 IPv4, /56 IPv6) per D-0060 so host-bit
+			// truncation cannot falsely match narrower views, while honoring
+			// RFC 7871 §7.3.1 (SCOPE > SOURCE) when ecsAddr falls inside a public
+			// view narrower than SOURCE.
 			if len(rule.Networks) > 0 {
-				if cidrBits, ok := rule.MatchPrefix(ecsAddr); ok {
+				if cidrBits, ok := rule.MatchECSPrefix(ecsAddr, int(maxPriv)); ok {
 					a.reply.View = rule.Name
 					if rule.Zone == nil {
 						a.reply.Zone = defZone
 						return a.failEDE(dns.RCodeServFail, dns.EDENotReady)
 					}
 					zone = rule.Zone
-					scope = min(effLen, uint8(min(max(cidrBits, 0), 128)))
+					// RFC 7871 §7.3.1: combine baseScope with higher-priority public views
+					// capped at maxPriv (allowing SCOPE > SOURCE) so cache entries cannot
+					// cover more-specific overlapping views.
+					baseScope := uint8(min(max(cidrBits, 0), int(maxPriv)))
+					higherScope := defaultECSScope(views[:i], ecsAddr, maxPriv, ecsMMDBBits, ecsCountryLookedUp)
+					scope = max(baseScope, higherScope)
 					matchedView = true
 					break
 				}
@@ -1074,23 +1266,25 @@ func (r *Responder) respond(a *answer, source netip.Addr) Reply {
 			if len(rule.Countries) > 0 && r.geoip != nil && ecsAddr.IsValid() {
 				if !ecsCountryLookedUp {
 					ecsCountryLookedUp = true
-					ecsCountry, ecsMMDBBits = r.lookupCountryPrefix(ecsAddr, int(effLen))
+					ecsCountry, ecsMMDBBits = r.lookupCountryPrefix(ecsAddr, int(maxPriv))
 				}
-				if ecsCountry != "" && rule.Match(netip.Addr{}, ecsCountry) {
+				if ecsCountry != "" && ecsMMDBBits <= int(maxPriv) && rule.Match(netip.Addr{}, ecsCountry) {
 					a.reply.View = rule.Name
 					if rule.Zone == nil {
 						a.reply.Zone = defZone
 						return a.failEDE(dns.RCodeServFail, dns.EDENotReady)
 					}
 					zone = rule.Zone
-					scope = min(effLen, uint8(min(max(ecsMMDBBits, 0), 128)))
+					baseScope := uint8(min(max(ecsMMDBBits, 0), int(maxPriv)))
+					higherScope := defaultECSScope(views[:i], ecsAddr, maxPriv, ecsMMDBBits, ecsCountryLookedUp)
+					scope = max(baseScope, higherScope)
 					matchedView = true
 					break
 				}
 			}
 		}
 		if !matchedView {
-			scope = defaultECSScope(views, ecsAddr, effLen, ecsMMDBBits, ecsCountryLookedUp)
+			scope = defaultECSScope(views, ecsAddr, maxPriv, ecsMMDBBits, ecsCountryLookedUp)
 		}
 		a.hasECSResp = true
 		a.ecsResp = dns.ECS{
@@ -1136,6 +1330,16 @@ func (r *Responder) respond(a *answer, source netip.Addr) Reply {
 			}
 		}
 	}
+	if hasExpireOpt && q.Type == dns.TypeSOA && q.Name.Equal(defZone.Name()) && r.transfers != nil {
+		if sec, ok := r.transfers.EDNSExpireSeconds(zone, source, a.tsigKey, a.hasTSIGKey); ok {
+			a.wantExpire = true
+			a.expireResp = sec
+		}
+	}
+	if proofZoneOf(zone) == nil {
+		a.autoPTR = snap.AutoPTR(zone.Name())
+	}
+	a.weighted = snap.WeightedMap(zone)
 	if zone.MaxNameID() >= 4096 {
 		var ct *dns.CompressTable
 		if pooled, ok := r.compressPool.Get().(*dns.CompressTable); ok && pooled != nil {
@@ -1163,15 +1367,17 @@ func (r *Responder) lookupCountryPrefix(ip netip.Addr, fallbackBits int) (string
 	}
 	country, found := r.geoip.Country(ip)
 	if !found {
-		return "", 0
+		return "", fallbackBits
 	}
 	return country, fallbackBits
 }
 
 // defaultECSScope computes the shortest prefix length distinguishing ecsAddr from all public
-// views of the zone, capped at effLen (specs/017, RFC 7871 §7.3.1). Zero allocations.
-func defaultECSScope(views []store.ViewRule, ecsAddr netip.Addr, effLen uint8, mmdbBits int, mmdbLookedUp bool) uint8 {
-	if len(views) == 0 || !ecsAddr.IsValid() || effLen == 0 {
+// views in views, capped at maxScope (D-0060 privacy ceiling: /24 IPv4, /56 IPv6) rather than
+// SOURCE PREFIX-LENGTH so RFC 7871 §7.3.1 SCOPE > SOURCE prevents cache poisoning when the
+// query prefix is shorter than a view or MMDB boundary. Zero allocations.
+func defaultECSScope(views []store.ViewRule, ecsAddr netip.Addr, maxScope uint8, mmdbBits int, mmdbLookedUp bool) uint8 {
+	if len(views) == 0 || !ecsAddr.IsValid() || maxScope == 0 {
 		return 0
 	}
 	var scope uint8
@@ -1183,11 +1389,11 @@ func defaultECSScope(views []store.ViewRule, ecsAddr netip.Addr, effLen uint8, m
 		for _, p := range rule.Networks {
 			d := distinguishingPrefixLen(ecsAddr, p)
 			if d > 0 {
-				scope = max(scope, min(effLen, uint8(min(d, 128))))
+				scope = max(scope, min(maxScope, uint8(min(d, 128))))
 			}
 		}
 		if len(rule.Countries) > 0 && mmdbLookedUp && mmdbBits > 0 {
-			scope = max(scope, min(effLen, uint8(min(mmdbBits, 128))))
+			scope = max(scope, min(maxScope, uint8(min(mmdbBits, 128))))
 		}
 	}
 	return scope
@@ -1236,12 +1442,13 @@ type answer struct {
 	buf                  []byte
 	tcp                  bool
 	encrypted            bool
+	transport            Transport
 	wantPadding          bool
 	wantZoneVersion      bool
 	confineToZone        bool
 	query                dns.Message
 	tsig                 dns.TSIG
-	tsigKeyName          dns.Name
+	tsigKey              TSIGKey
 	hasTSIGKey           bool
 	now                  time.Time
 	b                    dns.Builder
@@ -1252,6 +1459,7 @@ type answer struct {
 	hasEDE               bool
 	ecsResp              dns.ECS
 	hasECSResp           bool
+	wantExpire           bool
 	expireResp           uint32
 	hasExpireResp        bool
 	hasZoneVersionResp   bool
@@ -1260,6 +1468,8 @@ type answer struct {
 	hasReportChannelResp bool
 	reportChannelResp    dns.Name
 	shuffle              uint64
+	autoPTR              *dns.AutoPTR
+	weighted             map[store.SetID]*dns.WeightedPool
 }
 
 func (r *Responder) nextShuffleSeed() uint64 {
@@ -1309,33 +1519,46 @@ func (a *answer) begin(rcode dns.RCode) error {
 	a.b.Reset(a.buf, dns.Header{
 		ID: h.ID, Response: true, Opcode: h.Opcode, RecursionDesired: h.RecursionDesired, RCode: rcode,
 	})
+	questionLen := 0
+	if a.query.HasQuestion {
+		questionLen = a.query.Question.Name.Len() + 4
+	}
 	ednsLen := 0
 	var opt1, opt2 []byte
 	if a.query.HasEDNS {
 		ednsLen = 11 // OPT record without options
 		if a.hasEDE {
 			opt := staticEDEOption(a.ede)
-			if headerLen+ednsLen+len(opt)+a.tsig.Len() <= len(a.buf) {
+			if headerLen+questionLen+ednsLen+len(opt)+a.tsig.Len() <= len(a.buf) {
 				opt1 = opt
 				ednsLen += len(opt)
 			}
 		}
 		if a.hasECSResp || a.hasExpireResp || a.hasZoneVersionResp || a.hasReportChannelResp {
-			var optBuf [192]byte
+			var optBuf [320]byte
+			var scratch [264]byte
 			cand := optBuf[:0]
+			tryAppend := func(opt []byte) {
+				if len(opt) == 0 || len(cand)+len(opt) > len(optBuf) {
+					return
+				}
+				if headerLen+questionLen+ednsLen+len(cand)+len(opt)+a.tsig.Len() <= len(a.buf) {
+					cand = append(cand, opt...)
+				}
+			}
 			if a.hasECSResp {
-				cand = a.ecsResp.AppendWire(cand)
+				tryAppend(a.ecsResp.AppendWire(scratch[:0]))
 			}
 			if a.hasExpireResp {
-				cand = dns.AppendExpireWire(cand, true, a.expireResp)
+				tryAppend(dns.AppendExpireWire(scratch[:0], true, a.expireResp))
 			}
 			if a.hasZoneVersionResp {
-				cand = dns.AppendZoneVersionSOASerialWire(cand, a.zoneVersionLabels, a.zoneVersionSerial)
+				tryAppend(dns.AppendZoneVersionSOASerialWire(scratch[:0], a.zoneVersionLabels, a.zoneVersionSerial))
 			}
 			if a.hasReportChannelResp {
-				cand = dns.AppendReportChannelWire(cand, a.reportChannelResp)
+				tryAppend(dns.AppendReportChannelWire(scratch[:0], a.reportChannelResp))
 			}
-			if headerLen+ednsLen+len(cand)+a.tsig.Len() <= len(a.buf) {
+			if len(cand) > 0 {
 				opt2 = cand
 				ednsLen += len(cand)
 			}
@@ -1384,6 +1607,7 @@ func (a *answer) fail(rcode dns.RCode) Reply {
 	a.reply.RCode, a.reply.Name = rcode, dns.Name{}
 	if rcode != dns.RCodeNoError {
 		a.reply.category = rrlError
+		a.hasExpireResp = false
 	}
 	if err := a.begin(rcode); err != nil {
 		return a.broken(err)
@@ -1436,6 +1660,12 @@ func (a *answer) recovered(msg []byte) (reply Reply) {
 	}
 	a.tsig = dns.TSIG{}
 	a.reply = Reply{}
+	a.hasEDE = false
+	a.hasECSResp = false
+	a.wantExpire = false
+	a.hasExpireResp = false
+	a.hasZoneVersionResp = false
+	a.hasReportChannelResp = false
 	return a.fail(dns.RCodeServFail)
 }
 
@@ -1450,6 +1680,10 @@ func (a *answer) resolve(zones *dns.Zones, defZone, zone *dns.Zone) Reply {
 	name := q.Name // that r is about
 	typ := lookedUp(zone, q.Type)
 	r := zone.Lookup(name, typ)
+	// EDNS EXPIRE (RFC 7314 §7.3.1): attach only on authoritative NOERROR apex SOA answers.
+	if a.wantExpire && r.Kind == dns.Found {
+		a.hasExpireResp = true
+	}
 	// EDNS Zone Version (RFC 9660, code 19): emit (label_count, 0, SOA serial) on authoritative answers.
 	if a.wantZoneVersion && r.Kind != dns.Referral {
 		if serial, ok := zone.SOASerial(); ok {
@@ -1462,7 +1696,7 @@ func (a *answer) resolve(zones *dns.Zones, defZone, zone *dns.Zone) Reply {
 		return a.broken(err)
 	}
 	if a.query.HasEDNS && a.query.EDNS.DO {
-		a.proof.zone = signedZone(zone)
+		a.proof.zone = proofZoneOf(zone)
 	}
 	a.reply.Name = sameAnswer(name, zone, &r)
 	// It is about the first name, whatever comes after an alias (RFC 6604, section 2.1).
@@ -1489,7 +1723,7 @@ func (a *answer) resolve(zones *dns.Zones, defZone, zone *dns.Zone) Reply {
 				a.b.Header.RCode = dns.RCodeYXDomain
 				a.reply.RCode = dns.RCodeYXDomain
 				a.reply.category = rrlError
-				return a.finish()
+				return a.finishAliases()
 			}
 			if a.isFull(cname.AddTo(&a.b, dns.SectionAnswer)) {
 				return a.truncated()
@@ -1515,11 +1749,24 @@ func (a *answer) resolve(zones *dns.Zones, defZone, zone *dns.Zone) Reply {
 		r = zone.Lookup(name, typ)
 	}
 
+	if r.Kind == dns.NoName && a.autoPTR != nil && proofZoneOf(zone) == nil {
+		if synth, exists, err := a.autoPTR.Synthesize(name, typ); err == nil && exists {
+			a.reply.Name = name
+			if synth.Type != 0 {
+				r.Kind = dns.Found
+				r.Set = synth.WithName(name)
+			} else {
+				r.Kind = dns.NoData
+			}
+		}
+	}
+
 	section := dns.SectionAuthority
 	switch r.Kind {
 	case dns.Found:
 		section = dns.SectionAnswer
 		a.expanded(name, &r)
+		a.applyWeighted(zone, &r)
 	case dns.NoName:
 		a.b.Header.RCode = dns.RCodeNXDomain // of the last name (RFC 6604, section 3)
 	case dns.NoSOA, dns.NotInZone:
@@ -1532,7 +1779,7 @@ func (a *answer) resolve(zones *dns.Zones, defZone, zone *dns.Zone) Reply {
 	case dns.Referral:
 		full = full || a.proveDelegation(zone, r.Set.Name)
 	case dns.NoData, dns.NoName:
-		full = full || a.proveNegative(name, &r)
+		full = full || a.proveNegative(zone.Name(), name, &r)
 	}
 	if full || a.proveExpanded() {
 		return a.truncated()
@@ -1560,6 +1807,38 @@ func (a *answer) finishAliases() Reply {
 		return a.truncated()
 	}
 	return a.finish()
+}
+
+// applyWeighted replaces r.Set (and r.Position when signed) with a single candidate drawn from
+// a pre-compiled WeightedPool when one is configured for this RRset (F11, D-0057, specs/006).
+func (a *answer) applyWeighted(zone *dns.Zone, r *dns.Result) {
+	if r.Kind != dns.Found {
+		return
+	}
+	if r.Set.Type != dns.TypeA && r.Set.Type != dns.TypeAAAA {
+		return
+	}
+	if sz := signedZone(zone); sz != nil {
+		if !sz.HasWeighted() {
+			return
+		}
+		if pool, firstPos, ok := sz.WeightedPool(r.Position); ok {
+			if idx, cand, err := pool.Pick(); err == nil {
+				r.Set = cand.WithName(r.Set.Name)
+				r.Position = firstPos + idx
+			}
+		}
+		return
+	}
+	if len(a.weighted) == 0 {
+		return
+	}
+	orig := zone.Set(r.Position)
+	if pool := a.weighted[store.SetID{Name: orig.Name.Lower(), Type: r.Set.Type}]; pool != nil {
+		if _, cand, err := pool.Pick(); err == nil {
+			r.Set = cand.WithName(r.Set.Name)
+		}
+	}
 }
 
 // add adds the set of r to a section, with its signatures if the client asked for them, and reports
@@ -1617,14 +1896,14 @@ func classifyReply(qtype dns.Type, r *dns.Result, rcode dns.RCode) rrlCategory {
 		return rrlError
 	case r != nil && r.Kind == dns.Referral:
 		return rrlReferral
+	case r != nil && r.Kind == dns.NoData:
+		return rrlNoData
 	case qtype == dns.TypeANY:
 		return rrlAny
 	case qtype == dns.TypeRRSIG:
 		return rrlRRSIG
 	case r != nil && r.Wildcard:
 		return rrlWildcard
-	case r != nil && r.Kind == dns.NoData:
-		return rrlNoData
 	case qtype == dns.TypeDNSKEY:
 		return rrlDNSKEY
 	default:
@@ -1638,7 +1917,7 @@ func bare(buf, msg []byte, rcode dns.RCode) Reply {
 	if len(buf) < headerLen || len(msg) < headerLen {
 		return Reply{}
 	}
-	buf = buf[:headerLen]
+	buf = buf[:headerLen:headerLen]
 	clear(buf)
 	copy(buf, msg[:2])
 	const keep = 0x79 // the operation and RD
@@ -1692,8 +1971,8 @@ func (o *occasional) allow(now time.Time) (skipped int64, ok bool) {
 	return 0, false
 }
 
-// logTokenBucket is a lightweight per-Responder token bucket that bounds security log bursts
-// using the Responder's clock.
+// logTokenBucket is a lightweight thread-safe token bucket that bounds log bursts using a
+// supplied clock (shared by Responder security logs and limiter RRL transition logs).
 type logTokenBucket struct {
 	mu       sync.Mutex
 	last     time.Time

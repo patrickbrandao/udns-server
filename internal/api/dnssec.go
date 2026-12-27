@@ -143,6 +143,9 @@ func dnssecWarnings(zone dns.Name, st *server.DNSSECStatus) []finding {
 	if st.DNSSEC.State == store.DNSSECActive && len(st.DNSSEC.Keys) >= store.MaxDNSSECKeys {
 		out = append(out, finding{Detail: sentence(store.ErrTooManyKeys)})
 	}
+	if st.PeerPublishedUnsupported {
+		out = append(out, finding{Detail: "Another server in the group is running an older version that does not report published DNSKEY records. Algorithm rollover is paused until all servers are upgraded."})
+	}
 	return out
 }
 
@@ -228,12 +231,15 @@ func readDNSSECOptions(f *form, action store.DNSSECAction) (denial store.Denial,
 // actOnDNSSEC takes a step. What may take the zone away from who checks it, which is to delete a key or its signatures, is
 // none of the actions: the server does it by itself, and only after confirm-ds or confirm-ds-removed and the wait.
 func (a *API) actOnDNSSEC(r *request) (reply, error) {
-	if err := a.requireWritableZone(r); err != nil {
-		return reply{}, err
-	}
 	action := store.DNSSECAction(r.params[1])
 	if _, ok := dnssecActions[action]; !ok {
 		return reply{}, notFound()
+	}
+	if z, ok := a.Store.ZoneInfo(store.ZoneKey(r.zone)); ok && store.NormalizeZoneKind(z.Kind) != store.ZoneKindPrimary {
+		isCleanup := action == store.DisableDNSSEC || action == store.CancelDNSSEC || action == store.ConfirmDSRemoved
+		if !isCleanup || z.DNSSEC == store.DNSSECUnsigned {
+			return reply{}, zoneReadOnlyProblem(z.Kind)
+		}
 	}
 	f, err := readForm(r.body)
 	if err != nil {
@@ -294,6 +300,9 @@ func (a *API) dnssecProblem(r *request, action store.DNSSECAction, err error) er
 	}
 	if errors.Is(err, store.ErrTooManyKeys) {
 		return newProblem("dnssec_wrong_state", sentence(store.ErrTooManyKeys))
+	}
+	if errors.Is(err, store.ErrAutoPTRWithDNSSEC) {
+		return newProblem("dnssec_wrong_state", sentence(store.ErrAutoPTRWithDNSSEC))
 	}
 	if errors.Is(err, store.ErrPrivateMissing) && !errors.Is(err, store.ErrNotSigned) {
 		return newProblem("secret_missing", "The private part of a key of the zone has not arrived from the other servers yet. Wait for it.")

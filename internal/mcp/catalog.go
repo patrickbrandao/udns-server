@@ -35,7 +35,7 @@ type toolSpec struct {
 	run          func(s *Server, r *request, args jsontext.Value) (any, error)
 }
 
-// catalog holds the exact 10 tools defined in specs/012:26-34.
+// catalog holds the 12 tools defined in specs/012 and D-0055.
 // Accounts, passwords, tokens, permissions, TSIG keys, and DNSSEC key changes are strictly excluded (specs/012:36-37).
 var catalog = []toolSpec{
 	{
@@ -99,6 +99,7 @@ var catalog = []toolSpec{
 				"required": []string{"zone"},
 				"properties": map[string]any{
 					"zone":   map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"view":   map[string]any{"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9][a-z0-9_-]*$", "description": "Optional named view identifier (omit for the default view)."},
 					"name":   map[string]any{"type": "string", "description": "Exact record name relative to the zone (@ for apex)."},
 					"type":   map[string]any{"type": "string", "description": "Record type in uppercase, such as A, AAAA, CNAME, MX, or TXT."},
 					"search": map[string]any{"type": "string", "minLength": 1, "maxLength": 255, "description": "Filter records whose relative name contains this text."},
@@ -130,6 +131,7 @@ var catalog = []toolSpec{
 				"required": []string{"zone", "changes"},
 				"properties": map[string]any{
 					"zone":    map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"view":    map[string]any{"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9][a-z0-9_-]*$", "description": "Optional named view identifier (omit for the default view)."},
 					"dry_run": map[string]any{"type": "boolean", "description": "When true, validate and preview changes without writing."},
 					"changes": map[string]any{
 						"type":     "array",
@@ -139,12 +141,18 @@ var catalog = []toolSpec{
 							"type":     "object",
 							"required": []string{"op", "name", "type", "version"},
 							"properties": map[string]any{
-								"op":      map[string]any{"type": "string", "enum": []string{"put", "delete"}},
-								"name":    map[string]any{"type": "string", "description": "Relative owner name (@ for apex)."},
-								"type":    map[string]any{"type": "string", "description": "Record type in uppercase."},
-								"version": map[string]any{"type": []string{"string", "null"}, "description": "Version read from the set, or null when creating a new set with put."},
-								"ttl":     map[string]any{"type": "integer", "minimum": 0, "maximum": 2147483647, "description": "TTL in seconds (put only; default 3600)."},
-								"records": map[string]any{"type": "array", "minItems": 1, "maxItems": 2500, "items": map[string]any{"type": "string"}, "description": "Record data values (put only)."},
+								"op":         map[string]any{"type": "string", "enum": []string{"put", "delete"}},
+								"name":       map[string]any{"type": "string", "description": "Relative owner name (@ for apex)."},
+								"type":       map[string]any{"type": "string", "description": "Record type in uppercase."},
+								"version":    map[string]any{"type": []string{"string", "null"}, "description": "Version read from the set, or null when creating a new set with put."},
+								"ttl":        map[string]any{"type": "integer", "minimum": 0, "maximum": 2147483647, "description": "TTL in seconds (put only; default 3600)."},
+								"records":    map[string]any{"type": "array", "minItems": 1, "maxItems": 2500, "items": map[string]any{"type": "string"}, "description": "Record data values (put only)."},
+								"disabled":   map[string]any{"type": "boolean", "description": "Disable this record set from DNS answers, DNSSEC, and AXFR (put only)."},
+								"comment":    map[string]any{"type": []string{"string", "null"}, "maxLength": 500, "description": "Optional operator comment (put only)."},
+								"expires_at": map[string]any{"type": []string{"string", "null"}, "description": "Optional UTC RFC 3339 instant for automatic removal (put only)."},
+								"auto_hints": map[string]any{"type": "boolean", "description": "Automatically synchronize ipv4hint/ipv6hint on SVCB/HTTPS records (put only)."},
+								"sync_ptr":   map[string]any{"type": "boolean", "description": "Synchronize reverse PTR records for A/AAAA edits."},
+								"weights":    map[string]any{"type": []string{"array", "null"}, "maxItems": 2500, "items": map[string]any{"type": "integer", "minimum": 1, "maximum": 4294967295}, "description": "Positive per-record weights for Weighted Round Robin on A/AAAA (put only)."},
 							},
 							"additionalProperties": false,
 						},
@@ -337,6 +345,61 @@ var catalog = []toolSpec{
 		requiresZone: false,
 		run:          (*Server).toolGetServers,
 	},
+	{
+		def: Tool{
+			Name:        "import_zone",
+			Description: "Import DNS records into a primary zone from BIND RFC 1035 or cloud JSON formats (Route 53, Cloudflare, GCP, Azure, Technitium) with optional dry_run and overwrite, preserving disabled and comment metadata.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone", "content"},
+				"properties": map[string]any{
+					"zone":      map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"content":   map[string]any{"type": "string", "description": "Zone file or cloud JSON content to import."},
+					"format":    map[string]any{"type": "string", "enum": []string{"auto", "bind", "route53", "cloudflare", "gcp", "azure", "technitium"}, "description": "Input format (default auto)."},
+					"overwrite": map[string]any{"type": "boolean", "description": "When true, remove existing non-apex records absent from the import."},
+					"dry_run":   map[string]any{"type": "boolean", "description": "When true, validate and preview without writing."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Import zone records",
+				ReadOnlyHint:    false,
+				DestructiveHint: false,
+				IdempotentHint:  false,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:      auth.Editor,
+		acmeAllowed:  false,
+		requiresZone: true,
+		write:        true,
+		run:          (*Server).toolImportZone,
+	},
+	{
+		def: Tool{
+			Name:        "export_zone",
+			Description: "Export active records of a zone as an RFC 1035 BIND zone file (including disabled and comment metadata).",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone"},
+				"properties": map[string]any{
+					"zone": map[string]any{"type": "string", "description": "Complete DNS zone name."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Export zone",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:      auth.Viewer,
+		acmeAllowed:  false,
+		requiresZone: true,
+		run:          (*Server).toolExportZone,
+	},
 }
 
 func toolByName(name string) (toolSpec, bool) {
@@ -384,7 +447,7 @@ func (s *Server) allowedTools(r *request) ([]Tool, error) {
 
 	out := make([]Tool, 0, len(catalog))
 	for _, t := range catalog {
-		if r.identity.ACMEOnly && !t.acmeAllowed {
+		if (r.identity.ACMEOnly || r.identity.HasRules) && !t.acmeAllowed {
 			continue
 		}
 		if t.globalAdmin {
@@ -405,6 +468,9 @@ func (s *Server) allowedTools(r *request) ([]Tool, error) {
 func (s *Server) runTool(r *request, spec toolSpec, args jsontext.Value) (any, error) {
 	if r.identity.ACMEOnly && !spec.acmeAllowed {
 		return nil, newProblem("credential_not_accepted", "A token restricted to ACME challenges does not do this.")
+	}
+	if r.identity.HasRules && !spec.acmeAllowed {
+		return nil, newProblem("forbidden", "A token restricted by granular rules cannot perform this operation.")
 	}
 	if spec.globalAdmin {
 		if err := r.caller.Check(r, auth.Request{Action: auth.ManageServer}); err != nil {

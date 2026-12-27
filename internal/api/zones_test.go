@@ -321,7 +321,7 @@ func TestCreationProblemNegativeIndex(t *testing.T) {
 			{Index: 999, Key: store.ZoneKey(zConflict)},
 		},
 	}
-	err := creationProblem(ce, []dns.Name{zFirst, zConflict})
+	err := creationProblem(ce, []dns.Name{zFirst, zConflict}, itemsPerZone(store.ZoneKindPrimary))
 	p, ok := errors.AsType[*problem](err)
 	if !ok || p.code != "zone_exists" {
 		t.Fatalf("creationProblem = %#v, want zone_exists", err)

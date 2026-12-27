@@ -145,6 +145,9 @@ func (s *Server) toolGetHistory(r *request, args jsontext.Value) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := r.caller.Check(r, auth.Request{Action: auth.ReadRecords, Zone: zone}); err != nil {
+		return nil, err
+	}
 
 	q := store.HistoryQuery{Kinds: contentKinds, Zone: zone, Limit: limit + 1, Size: historyChunkSize}
 	if hasName {
@@ -261,14 +264,17 @@ func (s *Server) toolRestore(r *request, args jsontext.Value) (any, error) {
 	}
 	rawZone := f.text("zone", maxNameText)
 	if rawZone == "" && len(f.findings) > 0 {
+		for _, k := range []string{"scope", "batch", "name", "type", "value", "version", "dry_run"} {
+			f.known[k] = true
+		}
 		return nil, f.done()
 	}
 	zone, role, err := s.findZone(r, rawZone, auth.Editor)
 	if err != nil {
 		return nil, err
 	}
-	if zi, ok := s.Store.ZoneInfo(store.ZoneKey(zone)); ok && zi.Kind.IsSecondary() {
-		return nil, newProblem("zone_read_only", "This secondary zone is read-only and cannot be edited directly.")
+	if zi, ok := s.Store.ZoneInfo(store.ZoneKey(zone)); ok && store.NormalizeZoneKind(zi.Kind) != store.ZoneKindPrimary {
+		return nil, zoneReadOnlyProblem(zi.Kind)
 	}
 
 	dryRunPtr := f.optionalBool("dry_run")
@@ -345,7 +351,7 @@ func (s *Server) toolRestore(r *request, args jsontext.Value) (any, error) {
 		return nil, s.zoneConflict(r, zone, role)
 	}
 	if e, ok := errors.AsType[*store.InvalidError](err); ok {
-		return nil, r.refusal(zone, e.Items, false)
+		return nil, r.refusal(zone, e.Items, false, -1)
 	}
 	if err != nil {
 		return nil, err
@@ -355,7 +361,7 @@ func (s *Server) toolRestore(r *request, args jsontext.Value) (any, error) {
 			return nil, err
 		}
 	}
-	body, err := s.viewResult(r, zone, done.Result, restoreWarnings(zone, role, done))
+	body, err := s.viewResult(r, zone, done.Result, restoreWarnings(zone, role, done), -1)
 	if err != nil {
 		return nil, err
 	}

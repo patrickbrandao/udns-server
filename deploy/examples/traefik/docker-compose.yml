@@ -26,21 +26,35 @@ services:
         soft: 4096
         hard: 8192
       msgqueue: 0
+    # Read-only root, unprivileged user, no capabilities, private IPC namespace without /dev/shm.
     read_only: true
+    user: "10001:10001"
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
     ipc: none
+    # Zero System V IPC limits in the private IPC namespace.
+    sysctls:
+      kernel.shmmax: 0
+      kernel.shmall: 0
+      kernel.shmmni: 0
+      kernel.msgmax: 0
+      kernel.msgmnb: 0
+      kernel.msgmni: 0
+      kernel.sem: "0 0 0 0"
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=16m
+      - /dev/mqueue:ro,noexec,nosuid,nodev,size=4k,mode=0555
     logging:
       driver: local
       options:
         max-size: 10m
         max-file: "3"
+    environment:
+      UDNS_SERVER_NAME: ${UDNS_SERVER_NAME:?set UDNS_SERVER_NAME in .env (for example ns1.example.net)}
     command:
-      - --providers.docker=true
-      - --providers.docker.exposedbydefault=false
+      - --providers.file.filename=/etc/traefik/dynamic.yml
+      - --providers.file.watch=false
       - --entrypoints.web.address=:8080
       - --entrypoints.web.http.redirections.entryPoint.to=websecure
       - --entrypoints.web.http.redirections.entryPoint.scheme=https
@@ -53,13 +67,13 @@ services:
       - "80:8080/tcp"
       - "443:8443/tcp"
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./dynamic.yml:/etc/traefik/dynamic.yml:ro
       - traefik-letsencrypt:/letsencrypt
     networks:
       - proxy
 
   udns:
-    image: tmsoftbrasil/udns-server:${CONTAINER_VERSION:-0.3.12}
+    image: tmsoftbrasil/udns-server:${CONTAINER_VERSION:-0.14.0}
     restart: unless-stopped
     # Resource limits required by specs/003: CPU, memory without swap, processes and open files.
     cpus: ${CONTAINER_CPUS:-1}
@@ -126,13 +140,6 @@ services:
       # Restrict TCP 2054 in your host firewall so only other group servers can connect.
       - "2054:2054/tcp"
       - "127.0.0.1:2055:2055/tcp"
-    labels:
-      traefik.enable: "true"
-      traefik.http.routers.udns.rule: "Host(`${UDNS_SERVER_NAME:?set UDNS_SERVER_NAME in .env (for example ns1.example.net)}`)"
-      traefik.http.routers.udns.entrypoints: "websecure"
-      traefik.http.routers.udns.tls: "true"
-      traefik.http.routers.udns.tls.certresolver: "letsencrypt"
-      traefik.http.services.udns.loadbalancer.server.port: "2080"
     networks:
       - proxy
 

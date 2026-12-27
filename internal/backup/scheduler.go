@@ -1,13 +1,21 @@
 package backup
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/config"
@@ -23,6 +31,10 @@ const (
 	DefaultRetryBase = 1 * time.Minute
 	// DefaultRetryMax caps exponential backoff between S3 upload retries.
 	DefaultRetryMax = 1 * time.Hour
+
+	s3PendingFilename    = ".s3-pending.json"
+	maxS3PendingEntries  = 16
+	maxS3PendingFileSize = 64 << 10
 )
 
 // Warning represents an operational backup warning for logs and /status.
@@ -87,18 +99,28 @@ type pendingS3Upload struct {
 	localPath string
 	s3Key     string
 	attempts  int
+	createdAt time.Time
 	nextRetry time.Time
+}
+
+// persistedS3Pending stores strictly non-secret retry metadata on disk in
+// <data_dir>/backups/.s3-pending.json so pending S3 uploads survive restarts.
+type persistedS3Pending struct {
+	Filename  string    `json:"filename"`
+	S3Key     string    `json:"s3_key"`
+	Attempts  int       `json:"attempts"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // Scheduler manages local and S3 backups, daily scheduling with jitter, exponential S3
 // retry until the next scheduled backup, metrics, and status warnings (specs/015).
+//
+// Lock ordering: always acquire runMu before mu.
 type Scheduler struct {
 	store      *store.Store
 	dataDir    string
 	serverName string
 	cfg        config.Backup
-	key        []byte
-	hasKey     bool
 	s3         *S3Client
 	logger     *log.Logger
 	now        func() time.Time
@@ -108,14 +130,16 @@ type Scheduler struct {
 	jitterFn   func(time.Duration) time.Duration
 	after      func(time.Duration) <-chan time.Time
 
-	runMu sync.Mutex // serializes backup executions and S3 retries
+	runMu sync.Mutex // serializes backup executions, S3 retries, and Close; guards key
+	key   []byte
 	wake  chan struct{}
 
-	mu        sync.RWMutex
+	mu        sync.RWMutex // guards hasKey, localStat, s3Stat, nextRun, pending
+	hasKey    bool
 	localStat DestinationStatus
 	s3Stat    DestinationStatus
 	nextRun   time.Time
-	pending   *pendingS3Upload
+	pending   []pendingS3Upload
 }
 
 // NewScheduler creates a backup Scheduler from Options.
@@ -162,7 +186,7 @@ func NewScheduler(opts Options) (*Scheduler, error) {
 		}
 	}
 
-	return &Scheduler{
+	sched := &Scheduler{
 		store:      opts.Store,
 		dataDir:    opts.DataDir,
 		serverName: opts.ServerName,
@@ -178,29 +202,37 @@ func NewScheduler(opts Options) (*Scheduler, error) {
 		jitterFn:   jitterFn,
 		after:      opts.After,
 		wake:       make(chan struct{}, 1),
-	}, nil
+	}
+	if sched.s3 != nil {
+		sched.loadPendingS3()
+	}
+	return sched, nil
 }
 
 // S3Client returns the configured S3 client, or nil when S3 is not configured.
 func (s *Scheduler) S3Client() *S3Client { return s.s3 }
 
 // Enabled reports whether backup.key is configured and automatic backups are active.
-func (s *Scheduler) Enabled() bool { return s.hasKey }
+func (s *Scheduler) Enabled() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.hasKey
+}
 
 // Create executes a backup immediately: writes the encrypted backup locally, rotates local
 // copies, and uploads + rotates on S3 if configured. An S3 upload failure is recorded,
 // queued for exponential retry, and surfaced in CreateResult.S3Error while preserving the
 // local backup.
 func (s *Scheduler) Create(ctx context.Context) (*CreateResult, error) {
-	if !s.hasKey {
-		return nil, ErrKeyMissing
-	}
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
 	return s.runOnceLocked(ctx, false)
 }
 
 func (s *Scheduler) runOnceLocked(ctx context.Context, scheduled bool) (*CreateResult, error) {
+	if len(s.key) == 0 {
+		return nil, ErrKeyMissing
+	}
 	started := s.now().UTC()
 	data, hdr, err := CreateBytes(ctx, s.store, s.serverName, s.key, started)
 	if err != nil {
@@ -215,6 +247,14 @@ func (s *Scheduler) runOnceLocked(ctx context.Context, scheduled bool) (*CreateR
 		s.recordLocalFailure(err)
 		s.logger.Error("local backup write failed", log.Err(err))
 		return nil, err
+	}
+	if scheduled {
+		// Scheduled daily run supersedes any older pending S3 retry only after the new
+		// local backup has been durably written (specs/015:33).
+		s.mu.Lock()
+		s.pending = nil
+		s.mu.Unlock()
+		s.persistPendingS3(nil)
 	}
 	// Actual filename may have been disambiguated on collision.
 	actualFilename := filename
@@ -258,7 +298,7 @@ func (s *Scheduler) runOnceLocked(ctx context.Context, scheduled bool) (*CreateR
 	s3Key := s.s3.ObjectKey(actualFilename)
 	res.S3Key = s3Key
 	if err := s.s3.PutObject(ctx, s3Key, data); err != nil {
-		s.recordS3Failure(err, actualFilename, localPath, s3Key, 1)
+		s.recordS3Failure(err, actualFilename, localPath, s3Key, 1, hdr.CreatedAt)
 		res.S3Error = err.Error()
 		s.logger.Warn("s3 backup upload failed; will retry",
 			log.String("key", s3Key),
@@ -276,7 +316,7 @@ func (s *Scheduler) runOnceLocked(ctx context.Context, scheduled bool) (*CreateR
 		s.logger.Warn("s3 backup rotation failed", log.Err(rotS3Err))
 	}
 
-	s.recordS3Success(s.now().UTC(), int64(len(data)))
+	s.recordS3Success(s.now().UTC(), int64(len(data)), actualFilename, true)
 	res.S3Uploaded = true
 	res.S3Deleted = deletedS3
 	s.logger.Info("s3 backup uploaded",
@@ -287,26 +327,33 @@ func (s *Scheduler) runOnceLocked(ctx context.Context, scheduled bool) (*CreateR
 	return res, nil
 }
 
-// retryPendingS3 attempts to re-upload the pending S3 backup file.
+// retryPendingS3 attempts to re-upload the next pending S3 backup file.
 func (s *Scheduler) retryPendingS3(ctx context.Context) {
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
 
 	s.mu.RLock()
-	p := s.pending
+	var hasPending bool
+	var p pendingS3Upload
+	if len(s.pending) > 0 {
+		p = s.pending[0]
+		hasPending = true
+	}
 	s.mu.RUnlock()
-	if p == nil || s.s3 == nil {
+	if !hasPending || s.s3 == nil {
 		return
 	}
 
 	data, err := readBackupFile(p.localPath)
 	if err != nil {
-		// Local file disappeared (e.g. rotated away or removed); stop retrying it.
+		// Local file disappeared (e.g. rotated away or removed); drop it from the queue.
 		s.mu.Lock()
 		s.s3Stat.Failures++
 		s.s3Stat.LastError = err.Error()
-		s.pending = nil
+		s.removePendingLocked(p.filename)
+		snap := s.snapshotPendingLocked()
 		s.mu.Unlock()
+		s.persistPendingS3(snap)
 		s.logger.Warn("s3 backup retry aborted: local file unavailable",
 			log.String("file", p.filename),
 			log.Err(err),
@@ -315,7 +362,7 @@ func (s *Scheduler) retryPendingS3(ctx context.Context) {
 	}
 
 	if err := s.s3.PutObject(ctx, p.s3Key, data); err != nil {
-		s.recordS3Failure(err, p.filename, p.localPath, p.s3Key, p.attempts+1)
+		s.recordS3Failure(err, p.filename, p.localPath, p.s3Key, p.attempts+1, p.createdAt)
 		s.logger.Warn("s3 backup retry failed",
 			log.String("key", p.s3Key),
 			log.Int("attempt", p.attempts+1),
@@ -332,7 +379,7 @@ func (s *Scheduler) retryPendingS3(ctx context.Context) {
 	if rotErr != nil {
 		s.logger.Warn("s3 backup rotation failed", log.Err(rotErr))
 	}
-	s.recordS3Success(s.now().UTC(), int64(len(data)))
+	s.recordS3Success(s.now().UTC(), int64(len(data)), p.filename, false)
 	s.logger.Info("s3 backup retry succeeded",
 		log.String("key", p.s3Key),
 		log.Int64("size_bytes", int64(len(data))),
@@ -355,33 +402,308 @@ func (s *Scheduler) recordLocalFailure(err error) {
 	s.localStat.LastError = err.Error()
 }
 
-func (s *Scheduler) recordS3Success(at time.Time, size int64) {
+func (s *Scheduler) recordS3Success(at time.Time, size int64, filename string, clearAll bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.s3Stat.LastSuccess = at
 	s.s3Stat.LastSizeBytes = size
 	s.s3Stat.LastError = ""
-	s.pending = nil
+	if clearAll {
+		s.pending = nil
+	} else {
+		s.removePendingLocked(filename)
+	}
+	snap := s.snapshotPendingLocked()
+	more := len(s.pending) > 0
+	s.mu.Unlock()
+	s.persistPendingS3(snap)
+	if more {
+		select {
+		case s.wake <- struct{}{}:
+		default:
+		}
+	}
 }
 
-func (s *Scheduler) recordS3Failure(err error, filename, localPath, s3Key string, attempts int) {
+func (s *Scheduler) recordS3Failure(err error, filename, localPath, s3Key string, attempts int, createdAt time.Time) {
 	backoff := s.retryDelay(attempts)
 	now := s.now().UTC()
-
-	s.mu.Lock()
-	s.s3Stat.Failures++
-	s.s3Stat.LastError = err.Error()
-	s.pending = &pendingS3Upload{
+	if createdAt.IsZero() {
+		createdAt = now
+	}
+	entry := pendingS3Upload{
 		filename:  filename,
 		localPath: localPath,
 		s3Key:     s3Key,
 		attempts:  attempts,
+		createdAt: createdAt.UTC(),
 		nextRetry: now.Add(backoff),
 	}
+
+	s.mu.Lock()
+	s.s3Stat.Failures++
+	s.s3Stat.LastError = err.Error()
+	updated := false
+	for i := range s.pending {
+		if s.pending[i].filename == filename {
+			s.pending[i] = entry
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		s.pending = append(s.pending, entry)
+		if len(s.pending) > maxS3PendingEntries {
+			s.pending = s.pending[len(s.pending)-maxS3PendingEntries:]
+		}
+	}
+	snap := s.snapshotPendingLocked()
 	s.mu.Unlock()
+	s.persistPendingS3(snap)
 	select {
 	case s.wake <- struct{}{}:
 	default:
+	}
+}
+
+func (s *Scheduler) removePendingLocked(filename string) {
+	for i := range s.pending {
+		if s.pending[i].filename == filename {
+			s.pending = append(s.pending[:i], s.pending[i+1:]...)
+			break
+		}
+	}
+	if len(s.pending) == 0 {
+		s.pending = nil
+	}
+}
+
+func (s *Scheduler) snapshotPendingLocked() []persistedS3Pending {
+	if len(s.pending) == 0 {
+		return nil
+	}
+	out := make([]persistedS3Pending, len(s.pending))
+	for i, p := range s.pending {
+		out[i] = persistedS3Pending{
+			Filename:  p.filename,
+			S3Key:     p.s3Key,
+			Attempts:  p.attempts,
+			CreatedAt: p.createdAt.UTC(),
+		}
+	}
+	return out
+}
+
+func isSafePendingFilename(name string) bool {
+	return name != "" && name != "." && name != ".." &&
+		!strings.HasPrefix(name, ".") &&
+		!strings.ContainsAny(name, "/\\") &&
+		filepath.Base(name) == name
+}
+
+// persistPendingS3 atomically writes pending S3 upload metadata (0600, temp+sync+rename)
+// to <data_dir>/backups/.s3-pending.json, or removes the file when the queue is empty.
+// Caller must hold runMu (and must not hold mu).
+func (s *Scheduler) persistPendingS3(entries []persistedS3Pending) {
+	backupsDir := localBackupsDir(s.dataDir)
+	target := filepath.Join(backupsDir, s3PendingFilename)
+	if len(entries) == 0 {
+		info, err := os.Lstat(target)
+		if err != nil {
+			return
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			s.logger.Warn("refusing to remove symlinked pending S3 queue file", log.String("file", s3PendingFilename))
+			return
+		}
+		if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+			s.logger.Warn("failed to remove pending S3 queue file", log.Err(err))
+			return
+		}
+		if df, err := os.OpenFile(backupsDir, os.O_RDONLY|syscall.O_NOFOLLOW, 0); err == nil { //nolint:gosec // G304: backupsDir is under data_dir
+			_ = df.Sync()
+			_ = df.Close()
+		}
+		return
+	}
+
+	dir, err := ensureBackupsDir(s.dataDir)
+	if err != nil {
+		s.logger.Warn("failed to prepare backups directory for pending S3 queue", log.Err(err))
+		return
+	}
+	data, err := json.Marshal(entries)
+	if err != nil {
+		s.logger.Warn("failed to encode pending S3 queue", log.Err(err))
+		return
+	}
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		s.logger.Warn("failed to generate temp name for pending S3 queue", log.Err(err))
+		return
+	}
+	tmpPath := filepath.Join(dir, "."+s3PendingFilename+".tmp."+hex.EncodeToString(rnd[:]))
+	//nolint:gosec // G304: tmpPath is inside validated backups directory with O_EXCL|O_NOFOLLOW
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, backupFilePerm)
+	if err != nil {
+		s.logger.Warn("failed to create temp file for pending S3 queue", log.Err(err))
+		return
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := f.Chmod(backupFilePerm); err != nil {
+		_ = f.Close()
+		s.logger.Warn("failed to chmod pending S3 queue temp file", log.Err(err))
+		return
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		s.logger.Warn("failed to write pending S3 queue temp file", log.Err(err))
+		return
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		s.logger.Warn("failed to sync pending S3 queue temp file", log.Err(err))
+		return
+	}
+	if err := f.Close(); err != nil {
+		s.logger.Warn("failed to close pending S3 queue temp file", log.Err(err))
+		return
+	}
+	target = filepath.Join(dir, s3PendingFilename)
+	if info, err := os.Lstat(target); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		s.logger.Warn("refusing to overwrite symlinked pending S3 queue file", log.String("file", s3PendingFilename))
+		return
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		s.logger.Warn("failed to rename pending S3 queue file", log.Err(err))
+		return
+	}
+	cleanup = false
+	if df, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_NOFOLLOW, 0); err == nil { //nolint:gosec // G304: dir is validated backups dir
+		_ = df.Sync()
+		_ = df.Close()
+	}
+}
+
+// loadPendingS3 reloads persisted pending S3 upload metadata on Scheduler creation/start,
+// ignoring missing files, recovering gracefully on corrupt files, and skipping entries
+// whose local backup file no longer exists or is not a regular file.
+func (s *Scheduler) loadPendingS3() {
+	backupsDir := localBackupsDir(s.dataDir)
+	dirInfo, err := os.Lstat(backupsDir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			s.logger.Warn("failed to inspect backups directory for pending S3 queue", log.Err(err))
+		}
+		return
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		s.logger.Warn("backups path is not a regular directory; skipping pending S3 queue reload")
+		return
+	}
+
+	target := filepath.Join(backupsDir, s3PendingFilename)
+	info, err := os.Lstat(target)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			s.logger.Warn("failed to inspect pending S3 queue file", log.Err(err))
+		}
+		return
+	}
+	if !info.Mode().IsRegular() {
+		s.logger.Warn("pending S3 queue file is not a regular file; ignoring", log.String("file", s3PendingFilename))
+		return
+	}
+	if info.Size() > maxS3PendingFileSize {
+		s.logger.Warn("pending S3 queue file exceeds size limit; discarding", log.Int64("size_bytes", info.Size()))
+		s.persistPendingS3(nil)
+		return
+	}
+
+	//nolint:gosec // G304: target is inside validated backupsDir with O_NOFOLLOW
+	f, err := os.OpenFile(target, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		s.logger.Warn("failed to open pending S3 queue file", log.Err(err))
+		return
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(f, maxS3PendingFileSize+1))
+	_ = f.Close()
+	if readErr != nil || int64(len(raw)) > maxS3PendingFileSize {
+		s.logger.Warn("failed to read pending S3 queue file; discarding", log.Err(readErr))
+		s.persistPendingS3(nil)
+		return
+	}
+
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		s.persistPendingS3(nil)
+		return
+	}
+	var entries []persistedS3Pending
+	if trimmed[0] == '{' {
+		var single persistedS3Pending
+		if err := json.Unmarshal(trimmed, &single); err != nil {
+			s.logger.Warn("corrupt pending S3 queue file; discarding", log.Err(err))
+			s.persistPendingS3(nil)
+			return
+		}
+		entries = []persistedS3Pending{single}
+	} else if err := json.Unmarshal(trimmed, &entries); err != nil {
+		s.logger.Warn("corrupt pending S3 queue file; discarding", log.Err(err))
+		s.persistPendingS3(nil)
+		return
+	}
+
+	now := s.now().UTC()
+	var loaded []pendingS3Upload
+	seen := make(map[string]bool, len(entries))
+	changed := false
+	for _, e := range entries {
+		if !isSafePendingFilename(e.Filename) || strings.TrimSpace(e.S3Key) == "" || seen[e.Filename] {
+			changed = true
+			continue
+		}
+		localPath := filepath.Join(backupsDir, e.Filename)
+		fi, serr := os.Lstat(localPath)
+		if serr != nil || !fi.Mode().IsRegular() {
+			s.logger.Warn("skipping pending S3 upload: local backup file missing",
+				log.String("file", e.Filename),
+			)
+			changed = true
+			continue
+		}
+		seen[e.Filename] = true
+		attempts := max(e.Attempts, 1)
+		createdAt := e.CreatedAt.UTC()
+		if createdAt.IsZero() {
+			createdAt = fi.ModTime().UTC()
+		}
+		loaded = append(loaded, pendingS3Upload{
+			filename:  e.Filename,
+			localPath: localPath,
+			s3Key:     e.S3Key,
+			attempts:  attempts,
+			createdAt: createdAt,
+			nextRetry: now.Add(s.retryDelay(attempts)),
+		})
+		if len(loaded) >= maxS3PendingEntries {
+			if len(entries) > len(loaded) {
+				changed = true
+			}
+			break
+		}
+	}
+
+	s.mu.Lock()
+	s.pending = loaded
+	snap := s.snapshotPendingLocked()
+	s.mu.Unlock()
+	if changed {
+		s.persistPendingS3(snap)
 	}
 }
 
@@ -402,17 +724,19 @@ func (s *Scheduler) retryDelay(attempts int) time.Duration {
 // Close zeroes the in-memory backup encryption key copy once the scheduler is no longer used (F17, D-0064).
 func (s *Scheduler) Close() {
 	s.runMu.Lock()
+	defer s.runMu.Unlock()
 	clear(s.key)
 	s.key = nil
+	s.mu.Lock()
 	s.hasKey = false
-	s.runMu.Unlock()
+	s.mu.Unlock()
 }
 
 // Run starts the daily backup schedule loop and blocks until ctx is canceled.
 // Without backup.key, it logs a warning and waits for ctx cancellation without running backups.
 func (s *Scheduler) Run(ctx context.Context) {
 	defer s.Close()
-	if !s.hasKey {
+	if !s.Enabled() {
 		s.logger.Warn("automatic backups are disabled: backup.key is not set")
 		<-ctx.Done()
 		return
@@ -432,10 +756,15 @@ func (s *Scheduler) Run(ctx context.Context) {
 		isRetry := false
 
 		s.mu.RLock()
-		p := s.pending
+		var hasPending bool
+		var nextRetry time.Time
+		if len(s.pending) > 0 {
+			hasPending = true
+			nextRetry = s.pending[0].nextRetry
+		}
 		s.mu.RUnlock()
-		if p != nil && p.nextRetry.Before(nextScheduled) {
-			waitTarget = p.nextRetry
+		if hasPending && nextRetry.Before(nextScheduled) {
+			waitTarget = nextRetry
 			isRetry = true
 		}
 
@@ -477,11 +806,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 			continue
 		}
 
-		// Scheduled daily run supersedes any older pending S3 retry (specs/015:33).
-		s.mu.Lock()
-		s.pending = nil
-		s.mu.Unlock()
-
+		// Scheduled daily run supersedes any older pending S3 retry once WriteLocal succeeds (specs/015:33).
 		s.runMu.Lock()
 		_, _ = s.runOnceLocked(ctx, true)
 		s.runMu.Unlock()

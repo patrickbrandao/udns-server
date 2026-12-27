@@ -56,7 +56,7 @@ func hashName(name dns.Name) hash { return iteratedHash(name, nil, 0) }
 
 // iteratedHash is the hash of RFC 5155, section 5.
 func iteratedHash(name dns.Name, salt []byte, iterations int) hash {
-	var buf [dns.MaxNameLen]byte
+	var buf [dns.MaxNameLen + 255]byte
 	h := hash(sha1.Sum(append(name.Lower().AppendWire(buf[:0]), salt...))) //nolint:gosec // see the import
 	for range iterations {
 		h = sha1.Sum(append(append(buf[:0], h[:]...), salt...)) //nolint:gosec // the same
@@ -229,6 +229,21 @@ func buildNodeLinks(zone *dns.Zone, hashed []hashedLink, hashOf func(dns.Name) h
 	return links
 }
 
+func hasNodeType(n *dns.ZoneName, t dns.Type) bool {
+	for i := range n.NumSets() {
+		if n.Type(i) == t {
+			return true
+		}
+	}
+	return false
+}
+
+func isCutBoundary(n *dns.ZoneName) bool {
+	return n.Place == dns.Delegation ||
+		(n.Order != "" && n.Name.IsWildcard() && hasNodeType(n, dns.TypeNS)) ||
+		hasNodeType(n, dns.TypeDNAME)
+}
+
 // patchLayoutIncremental updates only the NSEC3 links and precompiled node coverage pointers
 // touched by a point edit from dns.Zone.Patch (specs/006, F16, D-0063).
 func patchLayoutIncremental(zone *dns.Zone, hashOf func(dns.Name) hash, old *Zone, changedKeys []string) (layout, bool) {
@@ -239,9 +254,14 @@ func patchLayoutIncremental(zone *dns.Zone, hashOf func(dns.Name) hash, old *Zon
 	for _, ck := range changedKeys {
 		oi, oFound := findOrderIndex(old.zone, ck)
 		ni, nFound := findOrderIndex(zone, ck)
-		if oFound && old.zone.NameAt(oi).Place == dns.Delegation ||
-			nFound && zone.NameAt(ni).Place == dns.Delegation ||
-			(oFound && nFound && old.zone.NameAt(oi).Place != zone.NameAt(ni).Place) {
+		var on, nn dns.ZoneName
+		if oFound {
+			on = old.zone.NameAt(oi)
+		}
+		if nFound {
+			nn = zone.NameAt(ni)
+		}
+		if oFound && isCutBoundary(&on) || nFound && isCutBoundary(&nn) || (oFound && nFound && on.Place != nn.Place) {
 			// Delegation boundary change may affect an entire subtree; fall back to patchLayout.
 			return layout{}, false
 		}
@@ -291,7 +311,7 @@ func patchLayoutIncremental(zone *dns.Zone, hashOf func(dns.Name) hash, old *Zon
 			bi++
 		default:
 			if sameTypes(&n, &o) && emptyAbove(zone, ni) == emptyAbove(old.zone, oi) {
-				if n.FirstSet != o.FirstSet {
+				if oi != ni || n.FirstSet != o.FirstSet {
 					sameStructure = false
 				}
 			} else {
@@ -330,7 +350,7 @@ func patchLayoutIncremental(zone *dns.Zone, hashOf func(dns.Name) hash, old *Zon
 	added := b.hashed
 	if len(added)+len(b.gone) == 0 {
 		b.hashed = old.chain.hashed
-		if oldCount == newCount {
+		if sameStructure {
 			b.nodeLinks = old.chain.nodeLinks
 		} else {
 			b.nodeLinks = buildNodeLinks(zone, b.hashed, hashOf)
@@ -416,6 +436,7 @@ func patchLayout(zone *dns.Zone, hashOf func(dns.Name) hash, old *Zone) (layout,
 	b.ttl, _ = zone.NegativeTTL()
 	owned := make([]int32, 0, zone.NumSets())
 	j := 0 // in the names of old
+	sameNodes := old.zone.NumNames() == zone.NumNames()
 	for i := range zone.NumNames() {
 		n := zone.NameAt(i)
 		owned = appendOwned(owned, &n)
@@ -426,25 +447,31 @@ func patchLayout(zone *dns.Zone, hashOf func(dns.Name) hash, old *Zone) (layout,
 				break
 			}
 			if o.Order == n.Order && sameTypes(&n, &o) && emptyAbove(zone, i) == emptyAbove(old.zone, j) {
+				if i != j {
+					sameNodes = false
+				}
 				same = true
 				j++
 				break
 			}
+			sameNodes = false
 			b.remove(old.zone, j, &o)
 		}
 		if !same {
+			sameNodes = false
 			b.addName(zone, i, &n)
 		}
 	}
 	for ; j < old.zone.NumNames(); j++ {
 		o := old.zone.NameAt(j)
+		sameNodes = false
 		b.remove(old.zone, j, &o)
 	}
 
 	added := b.hashed
 	if len(added)+len(b.gone) == 0 {
 		b.hashed = old.chain.hashed
-		if len(old.chain.nodeLinks) == zone.NumNames() {
+		if sameNodes && len(old.chain.nodeLinks) == zone.NumNames() {
 			b.nodeLinks = old.chain.nodeLinks
 		} else {
 			b.nodeLinks = buildNodeLinks(zone, b.hashed, hashOf)

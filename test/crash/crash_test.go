@@ -400,7 +400,8 @@ func TestCheckFindsDefects(t *testing.T) {
 		{"a change of a confirmed batch has no private part", "UPDATE change SET private = 0 WHERE kind = 'token'", "it has a private part: false", false},
 		{"the last batch of a server is another one", "UPDATE origin SET highest = highest + 1", "count as received and the last one is", true},
 		{"the reserve is empty", "DELETE FROM reserve", "the table reserve does not have", false},
-		{"the reserve has the change that counts", "INSERT INTO reserve SELECT kind, zone, view, x'', 0, account, id, version, private_missing, " +
+		{"the reserve has the change that counts", "INSERT INTO reserve (kind, zone, view, name, type, account, id, version, private_missing, " +
+			"zone_created, account_created, value, private) SELECT kind, zone, view, x'', 0, account, id, version, private_missing, " +
 			"zone_created, account_created, value, private FROM item WHERE kind = 'zone' AND value IS NOT NULL", "the table reserve has zone", true},
 		{"a private part that did not arrive is not marked", "UPDATE item SET private_missing = 0", "its private part has still to arrive: false, not true", false},
 		{"nor one in reserve", "UPDATE reserve SET private_missing = 0", "the table reserve has another private_missing for", true},

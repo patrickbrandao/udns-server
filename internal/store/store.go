@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -68,17 +69,20 @@ type Store struct {
 	warnings []string
 
 	// What tests replace: the clock, the monotonic clock, the rules of acceptRRset, to be of another version, and the
-	// limits maxReserve, signLimit and snapshotBudget.
-	now            func() time.Time
-	running        func() time.Duration
-	accept         func(Key, RawRRset) (dns.RRset, error)
-	maxReserve     int
-	signLimit      time.Duration
-	snapshotBudget int
+	// limits maxReserve, signLimit, snapshotBudget and snapshot RAM bounds.
+	now                     func() time.Time
+	running                 func() time.Duration
+	accept                  func(Key, RawRRset) (dns.RRset, error)
+	maxReserve              int
+	signLimit               time.Duration
+	snapshotBudget          int
+	maxSnapshotOwnerBytes   int64
+	maxSnapshotTrackEntries int
 
 	syncStateMu   sync.RWMutex
 	groupID       []byte
 	firstCopyDone atomic.Bool
+	hasRRsetMeta  bool
 
 	ttl *ttlTracker
 
@@ -181,10 +185,23 @@ func (s *Store) start(ctx context.Context, migrations []migration) error {
 		}
 	}
 
+	if version == 0 {
+		if _, err := s.writer.ExecContext(ctx, "PRAGMA auto_vacuum = INCREMENTAL; VACUUM"); err != nil {
+			return dbError("set incremental auto-vacuum", err)
+		}
+	}
+
 	if err := s.useWAL(ctx); err != nil {
 		return err
 	}
 	if err := s.migrate(ctx, version, migrations); err != nil {
+		return err
+	}
+	if err := view(ctx, s.writer, func(t *txn) error {
+		var err error
+		s.hasRRsetMeta, err = t.get("SELECT 1 FROM pragma_table_info('rrset') WHERE name = 'meta'", nil, new(int))
+		return err
+	}); err != nil {
 		return err
 	}
 	if !initialized {
@@ -193,7 +210,11 @@ func (s *Store) start(ctx context.Context, migrations []migration) error {
 		}
 	}
 	s.reader, err = openPool(path, readers, false)
-	return err
+	if err != nil {
+		return err
+	}
+	s.cleanSnapshotSpools()
+	return nil
 }
 
 // inspect reads the version of the schema, the identity of the server and the check of the master key,
@@ -285,12 +306,28 @@ func (s *Store) prepareFiles() (map[string]int64, error) {
 		return nil, err
 	}
 	for _, entry := range entries {
-		if leftoverName.MatchString(entry.Name()) {
-			if err := s.dir.remove(entry.Name()); err != nil {
+		name := entry.Name()
+		if isRestoreStageDir(name) {
+			info, err := s.dir.root.Lstat(name)
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, fileError("inspect restore staging directory", err)
+			}
+			if info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+				if err := s.dir.root.RemoveAll(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+					return nil, fileError("remove restore staging directory", err)
+				}
+			}
+			continue
+		}
+		if leftoverName.MatchString(name) {
+			if err := s.dir.remove(name); err != nil {
 				return nil, err
 			}
 		}
-		if copyName.MatchString(entry.Name()) {
+		if copyName.MatchString(name) {
 			s.restrictCopy(entry)
 		}
 	}
@@ -633,6 +670,11 @@ func (s *Store) ResetIdentityForNewGroup(ctx context.Context) (ServerID, error) 
 			s.setServerID(newID)
 			s.setGroupID(nil)
 			s.firstCopyDone.Store(true)
+			if s.ttl != nil {
+				s.ttl.mu.Lock()
+				clear(s.ttl.zones)
+				s.ttl.mu.Unlock()
+			}
 		}
 		return nil
 	})
@@ -725,6 +767,56 @@ func (s *Store) rehearse(ctx context.Context, fn func(*txn) error) error {
 	}
 	defer done()
 	return transact(ctx, s.writer, s.WritesStopped, s.inTurn(fn), func(*sql.Tx) error { return nil })
+}
+
+// WALCheckpoint runs a SQLite WAL truncate checkpoint on the writer connection and reports
+// whether an active reader prevented full truncation (busy != 0), the total number of WAL
+// frames (logFrames), and how many frames were checkpointed. It is refused once writes are
+// stopped (ErrWritesStopped) so a write-ahead log containing a commit of unknown result is
+// never truncated.
+func (s *Store) WALCheckpoint(ctx context.Context) (busy, logFrames, checkpointed int, err error) {
+	done, err := s.operation()
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer done()
+	conn, err := s.writer.Conn(ctx)
+	if err != nil {
+		return 0, 0, 0, dbError("connect to the database", err)
+	}
+	defer func() { _ = conn.Close() }()
+	if err := s.WritesStopped(); err != nil {
+		return 0, 0, 0, err
+	}
+	if err := conn.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return 0, 0, 0, dbError("checkpoint the write-ahead log", err)
+	}
+	return busy, logFrames, checkpointed, nil
+}
+
+// incrementalVacuum reclaims up to pages freelist pages when the database uses
+// PRAGMA auto_vacuum = INCREMENTAL; it is a harmless no-op on databases with auto_vacuum = NONE.
+func (s *Store) incrementalVacuum(ctx context.Context, pages int) error {
+	if pages <= 0 {
+		return nil
+	}
+	done, err := s.operation()
+	if err != nil {
+		return err
+	}
+	defer done()
+	conn, err := s.writer.Conn(ctx)
+	if err != nil {
+		return dbError("connect to the database", err)
+	}
+	defer func() { _ = conn.Close() }()
+	if err := s.WritesStopped(); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", pages)); err != nil {
+		return dbError("reclaim free database pages", err)
+	}
+	return nil
 }
 
 // WritesStopped returns nil while the store accepts writes. After a commit of unknown result

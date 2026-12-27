@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"encoding/json/jsontext"
@@ -20,6 +21,7 @@ import (
 const (
 	maxRecords    = 2500
 	maxRecordText = 140000
+	maxCommentLen = 500
 	detailsChunk  = 256 << 10
 	maxBatch      = store.MaxBatchItems
 	aheadLimit    = 24 * time.Hour
@@ -34,14 +36,19 @@ type rrsetView struct {
 	Name string `json:"name"`
 	Type string `json:"type"`
 	valueView
-	Active         bool      `json:"active"`
-	Editable       bool      `json:"editable"`
-	InactiveReason *string   `json:"inactive_reason"`
-	SupersededBy   []string  `json:"superseded_by"`
-	Supersedes     []string  `json:"supersedes"`
-	UpdatedAt      time.Time `json:"updated_at"`
-	UpdatedBy      *string   `json:"updated_by"`
-	Version        string    `json:"version"`
+	Active         bool       `json:"active"`
+	Editable       bool       `json:"editable"`
+	Disabled       bool       `json:"disabled,omitempty"`
+	Comment        *string    `json:"comment,omitempty"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+	AutoHints      bool       `json:"auto_hints,omitempty"`
+	Weights        []uint32   `json:"weights,omitempty"`
+	InactiveReason *string    `json:"inactive_reason"`
+	SupersededBy   []string   `json:"superseded_by"`
+	Supersedes     []string   `json:"supersedes"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+	UpdatedBy      *string    `json:"updated_by"`
+	Version        string     `json:"version"`
 }
 
 type editResult struct {
@@ -130,10 +137,23 @@ func viewRRset(d store.SetDetails) rrsetView {
 		valueView:    *viewValue(d.Key.Type, d.Value),
 		Active:       d.Active,
 		Editable:     d.Key.Type.Editable(),
+		Disabled:     d.Meta.Disabled,
+		AutoHints:    d.Meta.AutoHints,
 		SupersededBy: typeTexts(d.SupersededBy),
 		Supersedes:   typeTexts(d.Supersedes),
 		UpdatedAt:    instantOf(d.Version),
 		Version:      d.Version.String(),
+	}
+	if d.Meta.Comment != "" {
+		c := d.Meta.Comment
+		v.Comment = &c
+	}
+	if d.Meta.ExpiresAt != nil {
+		t := d.Meta.ExpiresAt.UTC()
+		v.ExpiresAt = &t
+	}
+	if len(d.Meta.Weights) > 0 {
+		v.Weights = slices.Clone(d.Meta.Weights)
 	}
 	if !d.Active {
 		reason := "not_accepted"
@@ -182,11 +202,19 @@ func (r *request) allow(zone dns.Name, action auth.Action, id store.SetID) error
 	return err
 }
 
+func isViewForbiddenType(t dns.Type) bool {
+	switch t {
+	case dns.TypeSOA, dns.TypeDNSKEY, dns.TypeRRSIG, dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM:
+		return true
+	}
+	return false
+}
+
 func (r *request) sees(zone dns.Name, id store.SetID) (bool, error) {
-	if !r.identity.ACMEOnly {
+	if !r.identity.ACMEOnly && !r.identity.HasRules {
 		return true, nil
 	}
-	if !id.IsChallenge() {
+	if r.identity.ACMEOnly && !id.IsChallenge() {
 		return false, nil
 	}
 	err := r.caller.Check(r, auth.Request{Action: auth.ReadRecords, Zone: zone, Name: id.Name, Type: id.Type})
@@ -244,6 +272,19 @@ func (s *Server) toolListRecords(r *request, args jsontext.Value) (any, error) {
 		return nil, err
 	}
 	rawZone := f.text("zone", maxNameText)
+	beforeView := len(f.findings)
+	rawView, hasView := f.optionalText("view", 63)
+	if hasView && len(f.findings) == beforeView {
+		if r.identity.ACMEOnly {
+			return nil, newProblem("credential_not_accepted", "A token restricted to ACME challenges can only access the default view.")
+		}
+		if r.identity.HasRules {
+			return nil, newProblem("forbidden", "A token restricted by granular rules can only access the default view.")
+		}
+		if !store.ValidViewName(rawView) {
+			f.fail("view", "Must be a valid named view identifier.")
+		}
+	}
 	rawName, hasName := f.optionalText("name", maxNameText)
 	rawType, hasType := f.optionalText("type", 16)
 	rawSearch, hasSearch := f.optionalText("search", 255)
@@ -284,7 +325,7 @@ func (s *Server) toolListRecords(r *request, args jsontext.Value) (any, error) {
 	if active != nil {
 		activeMark = strconv.FormatBool(*active)
 	}
-	mark := listMark("list_records", nameText(zone), rawName, rawType, filter.search, activeMark)
+	mark := listMark("list_records", nameText(zone), rawView, rawName, rawType, filter.search, activeMark)
 	last, err := decodeCursor(mark, cursorStr)
 	if err != nil {
 		return nil, err
@@ -304,7 +345,8 @@ func (s *Server) toolListRecords(r *request, args jsontext.Value) (any, error) {
 	}
 	defer free()
 
-	z, ok := s.Store.ZoneInfo(store.ZoneKey(zone))
+	zoneKey := store.ZoneViewKey(zone, rawView)
+	z, ok := s.Store.ZoneInfo(zoneKey)
 	if !ok {
 		return nil, notFound()
 	}
@@ -317,7 +359,7 @@ func (s *Server) toolListRecords(r *request, args jsontext.Value) (any, error) {
 
 	out, size := page{Items: []json.RawMessage{}}, 0
 	for len(ids) > 0 && size < pageSize {
-		details, read, err := s.Store.SetDetails(r, store.ZoneKey(zone), ids, min(detailsChunk, pageSize-size))
+		details, read, err := s.Store.SetDetails(r, zoneKey, ids, min(detailsChunk, pageSize-size))
 		if err != nil {
 			return nil, err
 		}
@@ -341,34 +383,168 @@ func (s *Server) toolListRecords(r *request, args jsontext.Value) (any, error) {
 	return out, nil
 }
 
-func (s *Server) currentSet(r *request, zone dns.Name, id store.SetID) (*store.SetDetails, error) {
-	details, _, err := s.Store.SetDetails(r, store.ZoneKey(zone), []store.SetID{id}, 1)
+func (s *Server) currentSet(r *request, zone dns.Name, view string, id store.SetID) (*store.SetDetails, error) {
+	details, _, err := s.Store.SetDetails(r, store.ZoneViewKey(zone, view), []store.SetID{id}, 1)
 	if err != nil || len(details) == 0 {
 		return nil, err
 	}
 	return &details[0], nil
 }
 
-func readSet(f *form, id store.SetID, zone dns.Name) (store.Value, []string) {
+func readSet(f *form, id store.SetID, view string, zone dns.Name) (store.Value, *store.RRsetMetaPatch, []string) {
 	ttl := f.integer("ttl", dns.MaxTTL, newTTL)
 	texts := f.texts("records", maxRecords)
+	meta := readSetMeta(f, id, view, zone, texts, false)
 	switch {
 	case len(f.findings) > 0 || id.Type == 0:
-		return store.Value{}, nil
+		return store.Value{}, nil, nil
 	case !id.Type.Editable():
 		f.fail("type", "%s", sentence(store.ErrNotEditable))
-		return store.Value{}, nil
+		return store.Value{}, nil, nil
 	}
 	set, err := dns.ParseRRset(id.Name, id.Type, ttl, texts, zone)
 	if err != nil {
 		f.fail("records", "%s", cut(sentence(err)))
-		return store.Value{}, nil
+		return store.Value{}, nil, nil
+	}
+	if meta != nil && meta.SetWeights && len(meta.Weights) > 0 {
+		aligned, werr := dns.AlignWeights(id.Type, texts, zone, meta.Weights)
+		if werr != nil {
+			f.fail("weights", "%s", cut(sentence(werr)))
+			return store.Value{}, nil, nil
+		}
+		meta.Weights = aligned
 	}
 	var warnings []string
 	if slices.ContainsFunc(texts, func(text string) bool { return becameStrings(id.Type, text, zone) }) {
 		warnings = append(warnings, "Without quotes, the value became several strings, which are read together without spaces.")
 	}
-	return store.Value{RRset: &set}, warnings
+	return store.Value{RRset: &set}, meta, warnings
+}
+
+func readSetMeta(f *form, id store.SetID, view string, zone dns.Name, texts []string, deleteOnly bool) *store.RRsetMetaPatch {
+	if deleteOnly {
+		if syncPtr := f.optionalBool("sync_ptr"); syncPtr != nil && *syncPtr {
+			if view != "" {
+				f.fail("sync_ptr", "Is not supported in named views.")
+				return nil
+			}
+			if id.Type != 0 && id.Type != dns.TypeA && id.Type != dns.TypeAAAA {
+				f.fail("sync_ptr", "Only applies to A and AAAA records.")
+				return nil
+			}
+			return &store.RRsetMetaPatch{SyncPTR: true}
+		}
+		return nil
+	}
+	var patch store.RRsetMetaPatch
+	hasAny := false
+	if b := f.optionalBool("disabled"); b != nil {
+		hasAny = true
+		patch.SetDisabled = true
+		patch.Disabled = *b
+		if view != "" {
+			f.fail("disabled", "Is not supported in named views.")
+		} else if patch.Disabled && id.Name.Equal(zone) && (id.Type == dns.TypeSOA || id.Type == dns.TypeNS) {
+			f.fail("disabled", "%s", sentence(store.ErrDisableApex))
+		}
+	}
+	if f.has("comment") {
+		hasAny = true
+		patch.SetComment = true
+		if f.fields["comment"].Kind() == 'n' {
+			patch.Comment = ""
+		} else {
+			patch.Comment = f.text("comment", maxCommentLen)
+		}
+		if view != "" {
+			f.fail("comment", "Is not supported in named views.")
+		}
+	}
+	if f.has("expires_at") {
+		hasAny = true
+		patch.SetExpiresAt = true
+		if f.fields["expires_at"].Kind() == 'n' {
+			patch.ExpiresAt = nil
+		} else {
+			before := len(f.findings)
+			raw := f.text("expires_at", 40)
+			if len(f.findings) == before {
+				if raw == "" {
+					f.fail("expires_at", "Must be an instant in UTC, such as 2026-01-31T12:00:00Z, or null.")
+				} else if t, err := time.Parse(time.RFC3339, raw); err != nil || !strings.HasSuffix(raw, "Z") {
+					f.fail("expires_at", "Must be an instant in UTC, such as 2026-01-31T12:00:00Z.")
+				} else if t.IsZero() {
+					f.fail("expires_at", "Must be an instant in UTC, such as 2026-01-31T12:00:00Z, or null.")
+				} else {
+					u := t.UTC()
+					patch.ExpiresAt = &u
+				}
+			}
+		}
+		if view != "" {
+			f.fail("expires_at", "Is not supported in named views.")
+		}
+	}
+	if b := f.optionalBool("auto_hints"); b != nil {
+		hasAny = true
+		patch.SetAutoHints = true
+		patch.AutoHints = *b
+		if view != "" {
+			f.fail("auto_hints", "Is not supported in named views.")
+		} else if patch.AutoHints && id.Type != 0 && id.Type != dns.TypeSVCB && id.Type != dns.TypeHTTPS {
+			f.fail("auto_hints", "Only applies to SVCB and HTTPS records.")
+		}
+	}
+	if b := f.optionalBool("sync_ptr"); b != nil {
+		hasAny = true
+		patch.SyncPTR = *b
+		if patch.SyncPTR {
+			if view != "" {
+				f.fail("sync_ptr", "Is not supported in named views.")
+			} else if id.Type != 0 && id.Type != dns.TypeA && id.Type != dns.TypeAAAA {
+				f.fail("sync_ptr", "Only applies to A and AAAA records.")
+			}
+		}
+	}
+	if f.has("weights") {
+		hasAny = true
+		patch.SetWeights = true
+		v := f.fields["weights"]
+		switch v.Kind() {
+		case 'n':
+			patch.Weights = nil
+		case '[':
+			weights, bad, ok := readPositiveUint32s(v, maxRecords)
+			if !ok {
+				f.fail("weights", "Must be a list of positive whole numbers.")
+			} else if len(weights) > 0 {
+				switch {
+				case view != "":
+					f.fail("weights", "Is not supported in named views.")
+				case id.Type != 0 && id.Type != dns.TypeA && id.Type != dns.TypeAAAA:
+					f.fail("weights", "%s", sentence(dns.ErrWeightedType))
+				default:
+					for _, i := range bad {
+						f.item("weights", i, "Must be a whole number of at least 1.")
+					}
+					if len(bad) == 0 {
+						if len(texts) > 0 && len(weights) != len(texts) {
+							f.fail("weights", "Must have one weight for each record in records.")
+						} else {
+							patch.Weights = weights
+						}
+					}
+				}
+			}
+		default:
+			f.fail("weights", "Must be a list of positive whole numbers or null.")
+		}
+	}
+	if !hasAny {
+		return nil
+	}
+	return &patch
 }
 
 func becameStrings(t dns.Type, text string, zone dns.Name) bool {
@@ -412,20 +588,37 @@ func (s *Server) toolApplyChanges(r *request, args jsontext.Value) (any, error) 
 		return nil, err
 	}
 	rawZone := f.text("zone", maxNameText)
+	beforeView := len(f.findings)
+	rawView, hasView := f.optionalText("view", 63)
+	if hasView && len(f.findings) == beforeView {
+		if r.identity.ACMEOnly {
+			return nil, newProblem("credential_not_accepted", "A token restricted to ACME challenges can only access the default view.")
+		}
+		if r.identity.HasRules {
+			return nil, newProblem("forbidden", "A token restricted by granular rules can only access the default view.")
+		}
+		if !store.ValidViewName(rawView) {
+			f.fail("view", "Must be a valid named view identifier.")
+		}
+	}
 	dryRunPtr := f.optionalBool("dry_run")
 	dryRun := dryRunPtr != nil && *dryRunPtr
-	changesForms := f.objects("changes", maxBatch)
 
-	// Check zone access and editor role before returning argument details about the zone.
+	// Check zone access, editor role, and hold slot before expanding changes.
 	if rawZone == "" && len(f.findings) > 0 {
+		f.known["changes"] = true
 		return nil, f.done()
 	}
 	zone, role, err := s.findZone(r, rawZone, auth.Editor)
 	if err != nil {
 		return nil, err
 	}
-	if zi, ok := s.Store.ZoneInfo(store.ZoneKey(zone)); ok && zi.Kind.IsSecondary() {
-		return nil, newProblem("zone_read_only", "This secondary zone is read-only and cannot be edited directly.")
+	if zi, ok := s.Store.ZoneInfo(store.ZoneKey(zone)); ok && store.NormalizeZoneKind(zi.Kind) != store.ZoneKindPrimary {
+		return nil, zoneReadOnlyProblem(zi.Kind)
+	}
+	if len(f.findings) > 0 {
+		f.known["changes"] = true
+		return nil, f.done()
 	}
 
 	var free func()
@@ -434,19 +627,33 @@ func (s *Server) toolApplyChanges(r *request, args jsontext.Value) (any, error) 
 		return nil, err
 	}
 	defer free()
+	if zi, ok := s.Store.ZoneInfo(store.ZoneKey(zone)); !ok {
+		return nil, notFound()
+	} else if store.NormalizeZoneKind(zi.Kind) != store.ZoneKindPrimary {
+		return nil, zoneReadOnlyProblem(zi.Kind)
+	}
+	if rawView != "" {
+		if _, ok := s.Store.ZoneInfo(store.ZoneViewKey(zone, rawView)); !ok {
+			return nil, notFound()
+		}
+	}
+	changesForms := f.objects("changes", maxBatch)
 
-	var items []store.EditItem
+	var items []store.RRsetEdit
 	var warnings []finding
 	for i, change := range changesForms {
 		op := change.word("op", "put", "delete")
 		id := readSetID(change, zone)
-		// Enforce ACME scope immediately when a valid set target is outside scope.
+		if rawView != "" && id.Type != 0 && isViewForbiddenType(id.Type) {
+			change.fail("type", "%s", sentence(store.ErrViewForbiddenType))
+		}
+		// Enforce ACME or granular rule scope immediately when a valid set target is outside scope.
 		if id.Type != 0 {
 			if err := r.allow(zone, auth.EditRecords, id); err != nil {
 				return nil, err
 			}
 		}
-		var item store.EditItem
+		var item store.RRsetEdit
 		var notes []string
 		change.known["version"] = true
 		switch op {
@@ -454,13 +661,17 @@ func (s *Server) toolApplyChanges(r *request, args jsontext.Value) (any, error) 
 			if change.orNull("version", func() { item.Base = change.version("version") }) {
 				item.Base = store.Version{}
 			}
-			item.Value, notes = readSet(change, id, zone)
+			item.Value, item.Meta, notes = readSet(change, id, rawView, zone)
 		case "delete":
 			item.Base = change.version("version")
+			item.Meta = readSetMeta(change, id, rawView, zone, nil, true)
 		default:
 			change.known["ttl"], change.known["records"] = true, true
+			for _, extra := range []string{"disabled", "comment", "expires_at", "auto_hints", "sync_ptr", "weights"} {
+				change.known[extra] = true
+			}
 		}
-		item.Key = store.RRsetKey(zone, id.Name, id.Type)
+		item.Key = store.RRsetViewKey(zone, rawView, id.Name, id.Type)
 
 		place := func(found finding) finding {
 			found.Index = &i
@@ -487,35 +698,67 @@ func (s *Server) toolApplyChanges(r *request, args jsontext.Value) (any, error) 
 		}
 	}
 
-	for _, item := range items {
+	plain := make([]store.EditItem, len(items))
+	for i, item := range items {
 		if err := r.allow(zone, auth.EditRecords, store.SetID{Name: item.Key.Name, Type: item.Key.Type}); err != nil {
 			return nil, err
 		}
+		plain[i] = item.EditItem
 	}
 
-	edit := r.caller.Edit(items...)
-	var result store.Result
-	if dryRun {
-		result, err = s.Store.Preview(r, edit)
-	} else {
-		result, err = s.Store.Commit(r, edit)
+	baseEdit := r.caller.Edit(plain...)
+	checkPTR := func(ctx context.Context, revZone, ptrName dns.Name) error {
+		err := r.caller.Check(ctx, auth.Request{Action: auth.EditRecords, Zone: revZone, Name: ptrName, Type: dns.TypePTR})
+		if errors.Is(err, auth.ErrNotFound) {
+			return store.ErrSkipPTR
+		}
+		return err
 	}
+	var opts []store.RRsetCommitOptions
+	if r.identity.HasRules || r.identity.ACMEOnly {
+		opts = append(opts, store.RRsetCommitOptions{
+			CheckAutoHintTarget: func(target dns.Name) error {
+				t := target.Lower()
+				okA, err := r.sees(zone, store.SetID{Name: t, Type: dns.TypeA})
+				if err != nil {
+					return err
+				}
+				if !okA {
+					return auth.ErrForbidden
+				}
+				okAAAA, err := r.sees(zone, store.SetID{Name: t, Type: dns.TypeAAAA})
+				if err != nil {
+					return err
+				}
+				if !okAAAA {
+					return auth.ErrForbidden
+				}
+				return nil
+			},
+		})
+	}
+	result, err := s.Store.CommitRRsets(r, baseEdit.Author, baseEdit.Source, dryRun, items, baseEdit.Allowed, checkPTR, opts...)
 	if errors.Is(err, auth.ErrForbidden) && r.identity.ACMEOnly {
 		return nil, newProblem("credential_not_accepted", "This token is only for the TXT records of ACME challenges, below the name that it has.")
 	}
 	if e, ok := errors.AsType[*store.ConflictError](err); ok {
-		return nil, s.batchConflict(r, zone, e)
+		return nil, s.batchConflict(r, zone, rawView, e)
 	}
 	if e, ok := errors.AsType[*store.InvalidError](err); ok {
-		return nil, r.refusal(zone, e.Items, true)
+		return nil, r.refusal(zone, e.Items, true, len(items))
 	}
 	if err != nil {
 		return nil, err
 	}
-	return s.viewResult(r, zone, result, warnings)
+	return s.viewResult(r, zone, result, warnings, len(items))
 }
 
-func (s *Server) batchConflict(r *request, zone dns.Name, e *store.ConflictError) error {
+func (s *Server) batchConflict(r *request, zone dns.Name, viewName string, e *store.ConflictError) error {
+	if viewName != "" {
+		if _, ok := s.Store.ZoneInfo(store.ZoneViewKey(zone, viewName)); !ok {
+			return notFound()
+		}
+	}
 	type view struct {
 		Index   int             `json:"index"`
 		Name    string          `json:"name"`
@@ -536,7 +779,7 @@ func (s *Server) batchConflict(r *request, zone dns.Name, e *store.ConflictError
 		if !ok {
 			continue
 		}
-		d, err := s.currentSet(r, zone, id)
+		d, err := s.currentSet(r, zone, viewName, id)
 		if err != nil {
 			return err
 		}
@@ -554,9 +797,9 @@ func (s *Server) batchConflict(r *request, zone dns.Name, e *store.ConflictError
 	return p
 }
 
-func (s *Server) viewResult(r *request, zone dns.Name, result store.Result, warnings []finding) (*editResult, error) {
+func (s *Server) viewResult(r *request, zone dns.Name, result store.Result, warnings []finding, userEditCount int) (*editResult, error) {
 	if slices.ContainsFunc(result.Problems, func(e *store.ItemError) bool { return !ofZone(e.Err) }) {
-		return nil, r.refusal(zone, result.Problems, true)
+		return nil, r.refusal(zone, result.Problems, true, userEditCount)
 	}
 	out := &editResult{Changes: []*changeView{}, Problems: []finding{}, ContentVersion: result.Version.String()}
 	if !result.Version.IsZero() {
@@ -568,13 +811,33 @@ func (s *Server) viewResult(r *request, zone dns.Name, result store.Result, warn
 		return nil, notFound()
 	}
 	for _, c := range result.Changes {
+		if !c.Key.Zone.Equal(zone) {
+			continue
+		}
+		if c.Key.Kind == store.KindRRset {
+			id := store.SetID{Name: c.Key.Name.Lower(), Type: c.Key.Type}
+			if ok, err := r.sees(zone, id); err != nil && out.Batch == nil {
+				return nil, err
+			} else if !ok {
+				continue
+			}
+		}
 		out.Changes = append(out.Changes, viewChange(store.HistoryChange{Change: c}))
 	}
-	for _, e := range result.Problems[:min(len(result.Problems), maxFindings)] {
-		out.Problems = append(out.Problems, r.findingOf(zone, e, true))
+	for _, e := range result.Problems {
+		if otherZone(e.Key, zone) {
+			continue
+		}
+		out.Problems = append(out.Problems, r.findingOf(zone, e, true, userEditCount))
+		if len(out.Problems) == maxFindings {
+			break
+		}
 	}
 	for i := range result.Warnings {
 		w := &result.Warnings[i]
+		if !w.Zone.Zone.Equal(zone) {
+			continue
+		}
 		id := store.SetID{Name: w.Name.Lower(), Type: w.Type}
 		if ok, err := r.sees(zone, id); err != nil && out.Batch == nil {
 			return nil, err
@@ -600,14 +863,14 @@ func ofZone(err error) bool {
 	return slices.ContainsFunc([]error{store.ErrZoneNeeds, dns.ErrSOAPlace, dns.ErrApexCNAME}, func(of error) bool { return errors.Is(err, of) })
 }
 
-func (r *request) refusal(zone dns.Name, items []*store.ItemError, list bool) error {
+func (r *request) refusal(zone dns.Name, items []*store.ItemError, list bool, userEditCount int) error {
 	code := "invalid_zone"
 	findings := make([]finding, len(items))
 	for i, e := range items {
 		if errors.Is(e.Err, store.ErrNoOwner) {
 			return notFound()
 		}
-		findings[i] = r.findingOf(zone, e, list)
+		findings[i] = r.findingOf(zone, e, list, userEditCount)
 		if !ofZone(e.Err) {
 			code = "invalid_request"
 		}
@@ -615,18 +878,36 @@ func (r *request) refusal(zone dns.Name, items []*store.ItemError, list bool) er
 	return invalid(code, findings...)
 }
 
-func (r *request) findingOf(zone dns.Name, e *store.ItemError, list bool) finding {
+func otherZone(key store.Key, zone dns.Name) bool {
+	return (key.Kind != "" || !key.Zone.IsRoot()) && !key.Zone.Equal(zone)
+}
+
+func (r *request) findingOf(zone dns.Name, e *store.ItemError, list bool, userEditCount int) finding {
+	if otherZone(e.Key, zone) {
+		return finding{Detail: "The change would affect another zone."}
+	}
 	f := finding{Detail: detailOf(e)}
 	p, ofSet := errors.AsType[*dns.Problem](e.Err)
 	hidden := false
-	if ofSet && (!errors.Is(p, dns.ErrCNAMEAlone) || !p.Name.Equal(e.Key.Name)) {
+	keyHidden := false
+	if e.Key.Kind == store.KindRRset {
+		if ok, err := r.sees(zone, store.SetID{Name: e.Key.Name.Lower(), Type: e.Key.Type}); err != nil || !ok {
+			hidden = true
+			keyHidden = true
+			f.Detail = "The change would make wrong another set of the zone, which this token does not see."
+		}
+	}
+	if !hidden && ofSet && (!errors.Is(p, dns.ErrCNAMEAlone) || !p.Name.Equal(e.Key.Name)) {
 		if ok, err := r.sees(zone, store.SetID{Name: p.Name.Lower(), Type: p.Type}); err != nil || !ok {
 			hidden = true
 			f.Detail = "The change would make wrong another set of the zone, which this token does not see."
 		}
 	}
-	if field := strings.Replace(e.Field, "value", "records", 1); slices.Contains([]string{"records", "name", "type"}, field) {
-		f.Field = &field
+	extra := e.Index >= 0 && userEditCount >= 0 && e.Index >= userEditCount
+	if !keyHidden && (!hidden || !extra) {
+		if field := strings.Replace(e.Field, "value", "records", 1); slices.Contains([]string{"records", "name", "type", "disabled", "comment", "expires_at", "auto_hints", "sync_ptr", "weights"}, field) {
+			f.Field = &field
+		}
 	}
 	if e.Index < 0 {
 		if ofSet && !hidden {
@@ -635,8 +916,12 @@ func (r *request) findingOf(zone dns.Name, e *store.ItemError, list bool) findin
 		}
 		return f
 	}
-	if list {
-		f.Index = &e.Index
+	if keyHidden || (hidden && extra) {
+		return f
+	}
+	if list && !extra {
+		idx := e.Index
+		f.Index = &idx
 	}
 	if e.Key.Kind == store.KindRRset {
 		f = f.about(store.SetID{Name: e.Key.Name, Type: e.Key.Type}, zone)

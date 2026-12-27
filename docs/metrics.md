@@ -10,8 +10,9 @@ Each server answers three paths on the `metrics.listen` address (`127.0.0.1:2055
 
 Only `GET` and `HEAD` are accepted; other methods get `405`, and other paths `404`. The endpoint has no
 authentication: keep it on the loopback address, or restrict it in the firewall. The server warns at start when
-`metrics.listen` is reachable from other machines. An empty `metrics.listen` turns the endpoint off, and with it
-`udns-server healthcheck`.
+`metrics.listen` is reachable from other machines. An empty `metrics.listen` turns the HTTP metrics and health endpoint
+off; `udns-server healthcheck` still works because it queries `<data_dir>/udns.sock` first and falls back to `/readyz`
+on `metrics.listen` only when the local socket is unavailable.
 
 The server is ready once the zones are in memory and its ports are open, and stops being ready as soon as it begins to
 shut down. The endpoint itself opens first, so that both paths answer while the zones are read and signed.
@@ -33,7 +34,7 @@ writes stopped: the database accepts no changes until the server restarts; see t
 A restart by itself helps only when the disk is good again, so `healthcheck` passes in this state: watch
 `udns_database_writes_stopped`.
 
-`udns-server healthcheck` asks `/readyz` and exits with 0 or 1; see [Command line](cli.md#healthcheck).
+`udns-server healthcheck` asks `/readyz` (over `<data_dir>/udns.sock` first, falling back to `metrics.listen`) and exits with 0 or 1; see [Command line](cli.md#healthcheck).
 
 ## Scraping
 
@@ -70,14 +71,14 @@ as U+FFFD (`�`).
 ### DNS service
 
 [DNS protocol](dns.md#limits-against-abuse) and [DoT and DoH](dot-doh.md) describe the limits that these metrics count.
-They are absent only when `dns.listen`, `dot.listen` and `doh.enabled` are all off.
+They are absent only when `dns.listen`, `dot.listen`, `doq.listen` and `doh.enabled` are all off.
 
 | Metric | Type | Content |
 |---|---|---|
-| `udns_dns_tcp_connections` | gauge | open TCP and DoT connections |
-| `udns_dns_tcp_connections_refused_total` | counter | TCP and DoT connections closed at once, because their source had too many |
-| `udns_dns_tcp_connections_evicted_total` | counter | TCP and DoT connections closed to make room for another one, or for its memory |
-| `udns_dns_limited_answers_total{action}` | counter | answers above the limits for a network: `truncated`, sent over UDP without records and with `TC`, or `dropped`, not sent (UDP, TCP UPDATE, DoT and DoH) |
+| `udns_dns_tcp_connections` | gauge | open TCP, DoT and DoQ connections |
+| `udns_dns_tcp_connections_refused_total` | counter | TCP, DoT and DoQ connections closed at once, because their source had too many |
+| `udns_dns_tcp_connections_evicted_total` | counter | TCP, DoT and DoQ connections closed to make room for another one, or for its memory |
+| `udns_dns_limited_answers_total{action}` | counter | answers above the limits for a network: `truncated`, sent over UDP without records and with `TC`, or `dropped`, not sent (UDP, TCP UPDATE, DoT, DoH and DoQ) |
 | `udns_dns_answers_total{transport,type,rcode}` | counter | answers sent, by transport (`udp`, `tcp`, `dot`, `doh`, `doh-h3` or `doq`), type of the question and response code |
 | `udns_dns_answer_seconds{transport}` | histogram | time to answer, in seconds, by transport (`udp`, `tcp`, `dot`, `doh`, `doh-h3` and `doq`) |
 | `udns_answers_without_aa_total` | counter | DNS answers sent without the Authoritative Answer (`AA`) bit, such as delegations/referrals |
@@ -100,7 +101,7 @@ rate(udns_dns_answer_seconds_bucket{transport="udp",le="0.005"}[5m])
 
 ### HTTP service
 
-`service` is `http` or `https`, for the ones in use. [API](api.md#limits) has the limits of connections.
+`service` is `http`, `http-unix` or `https`, for the ones in use. [API](api.md#limits) has the limits of connections.
 
 | Metric | Type | Content |
 |---|---|---|
@@ -108,11 +109,11 @@ rate(udns_dns_answer_seconds_bucket{transport="udp",le="0.005"}[5m])
 | `udns_http_connections{service}` | gauge | open connections |
 | `udns_http_connections_refused_total{service}` | counter | connections closed at once, because there were too many |
 | `udns_http_connections_evicted_total{service}` | counter | quiet connections closed to make room for another one |
-| `udns_https_certificate_expiry_timestamp_seconds` | gauge | end of the server TLS certificate in use, in seconds since the Unix epoch; absent when neither HTTPS nor DoT uses a certificate |
+| `udns_https_certificate_expiry_timestamp_seconds` | gauge | end of the server TLS certificate in use, in seconds since the Unix epoch; absent when neither HTTPS, DoT nor DoQ uses a certificate |
 
 ### TLS certificate
 
-These metrics report the health and expiration of the server's shared TLS certificate (used by HTTPS and/or DoT),
+These metrics report the health and expiration of the server's shared TLS certificate (used by HTTPS, DoT and/or DoQ),
 whether loaded from files or managed through ACME.
 
 | Metric | Type | Content |
@@ -137,7 +138,7 @@ whether loaded from files or managed through ACME.
 | Metric | Type | Content |
 |---|---|---|
 | `udns_dnssec_zones{state}` | gauge | zones with DNSSEC, by what their answers are made from: `signed`, the zone as it is; `outdated`, the zone as it was signed before its last change; `unsigned`, the zone without signatures; `withheld`, nothing, and the answers are `SERVFAIL` |
-| `udns_dnssec_steps{step}` | gauge | zones with DNSSEC, by [what is missing](dnssec.md#steps) for their next state: `none`; `publish_ds`, `replace_ds` and `remove_ds`, which somebody does at the registrar; `wait_zone_ttl` and `wait_ds_ttl`, which end by themselves |
+| `udns_dnssec_steps{step}` | gauge | zones with DNSSEC, by [what is missing](dnssec.md#steps) for their next state: `none`; `publish_ds`, `replace_ds` and `remove_ds`, which somebody does at the registrar; `wait_alg_sig`, `wait_zone_ttl`, `wait_ds_ttl` and `wait_alg_retire`, which end by themselves |
 | `udns_dnssec_longest_wait_seconds` | gauge | time left of the longest of these waits, or zero |
 | `udns_dnssec_signatures_made_total` | counter | signatures made since the start, for edits, renewals and changes of keys |
 | `udns_dnssec_expired_zones` | gauge | zones with a signature in their answers that is out of its time |
@@ -178,7 +179,7 @@ These metrics are present when [synchronization](sync.md) is active (`sync.group
 ### Logs
 
 The queues and destinations are described in [Logging](logging.md). `queue` is `general` or `security`;
-`destination` is `file`, `syslog`, `syslog-remote` or `stdout`, for the destinations in use.
+`destination` is `file`, `syslog`, `syslog-remote`, `stdout` or `dnstap`, for the destinations in use.
 
 | Metric | Type | Content |
 |---|---|---|
@@ -212,6 +213,6 @@ See [Zone transfers, Secondary zones and Catalog Zones](transfers.md).
 | `udns_xfr_out_total{protocol,type,result}` | counter | outbound zone transfers served (`protocol`: `tcp`, `xot`, `xoq`; `type`: `axfr`, `ixfr`; `result`: `ok`, `refused`, `error`) |
 | `udns_xfr_in_total{protocol,type,result}` | counter | inbound zone transfers for Secondary zones (`result`: `ok`, `error`, `zonemd_error`) |
 | `udns_notify_sent_total{result}` | counter | outbound DNS NOTIFY messages sent (`ok` or `error`) |
-| `udns_secondary_expire_seconds{zone}` | gauge | seconds remaining until local expiration of each Secondary zone |
-| `udns_catalog_members{zone}` | gauge | number of member zones tracked by each Catalog Producer or Consumer zone |
+| `udns_secondary_expire_seconds` | gauge | shortest seconds remaining until local expiration across Secondary zones (aggregate gauge without per-zone labels; absent when no Secondary zones exist) |
+| `udns_catalog_members` | gauge | total number of member zones tracked across Catalog Producer and Consumer zones (aggregate gauge without per-zone labels) |
 | `udns_update_forwarded_total{result}` | counter | RFC 2136 DNS UPDATE messages forwarded from Secondary zones to external Primaries (`ok`, `refused`, `error`) |

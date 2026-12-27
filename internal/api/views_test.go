@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -669,5 +670,61 @@ func TestStatusGeoIPAndUnavailableWarning(t *testing.T) {
 	s6 := x.do(call{method: http.MethodGet, path: "/status", session: admin}).want(200, "")
 	if has, _ := hasGeoWarning(s6); has {
 		t.Fatal("geoip_unavailable must clear when no country views remain")
+	}
+}
+
+func TestViews4In6PrefixNormalization(t *testing.T) {
+	t.Parallel()
+	x := newTester(t)
+	admin := x.signedIn("admin", true, false)
+	x.addZone("example.com")
+
+	// POST with IPv4-mapped IPv6 CIDRs (96 <= N <= 128 normalized to IPv4 and deduplicated; N < 96 kept as IPv6).
+	created := x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/example.com/views",
+		session: admin,
+		body: map[string]any{
+			"name":     "v4in6",
+			"priority": 10,
+			"networks": []string{
+				"::ffff:198.51.100.42/120",
+				"198.51.100.9/24",
+				"::ffff:0.0.0.0/96",
+				"::ffff:0.0.0.0/95",
+			},
+		},
+	}).want(201, "")
+	wantCreated := []any{"0.0.0.0/0", "198.51.100.0/24", "::fffe:0:0/95"}
+	if !slices.Equal(arrayOf(created.body["networks"]), wantCreated) {
+		t.Fatalf("POST networks = %v, want %v", created.body["networks"], wantCreated)
+	}
+
+	got := x.do(call{method: http.MethodGet, path: "/zones/example.com/views/v4in6", session: admin}).want(200, "")
+	if !slices.Equal(arrayOf(got.body["networks"]), wantCreated) {
+		t.Fatalf("GET networks = %v, want %v", got.body["networks"], wantCreated)
+	}
+
+	// PUT replacing with a single ::ffff:203.0.113.5/120 normalizes to 203.0.113.0/24 and matches real IPv4 clients.
+	updated := x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/example.com/views/v4in6",
+		session: admin,
+		ifMatch: created.text("version"),
+		body: map[string]any{
+			"priority": 10,
+			"networks": []string{"::ffff:203.0.113.5/120"},
+		},
+	}).want(200, "")
+	if !slices.Equal(arrayOf(updated.body["networks"]), []any{"203.0.113.0/24"}) {
+		t.Fatalf("PUT networks = %v, want [203.0.113.0/24]", updated.body["networks"])
+	}
+
+	rules := x.store.ServedSnapshot().Views(mustName("example.com"))
+	if len(rules) != 1 || !rules[0].Match(netip.MustParseAddr("203.0.113.99"), "") {
+		t.Fatalf("compiled view rule did not match IPv4 client 203.0.113.99: %+v", rules)
+	}
+	if rules[0].Match(netip.MustParseAddr("198.51.100.1"), "") {
+		t.Fatal("compiled view rule unexpectedly matched 198.51.100.1")
 	}
 }

@@ -90,6 +90,10 @@ const wantDockerignore = `
 **/*.[dD][eE][rR].*
 **/*.[tT][oO][kK][eE][nN]
 **/*.[tT][oO][kK][eE][nN].*
+**/*.[sS][eE][cC][rR][eE][tT]
+**/*.[sS][eE][cC][rR][eE][tT].*
+**/*.[pP][aA][sS][sS][wW][oO][rR][dD]
+**/*.[pP][aA][sS][sS][wW][oO][rR][dD].*
 **/.[nN][eE][tT][rR][cC]
 **/.[pP][gG][pP][aA][sS][sS]
 **/.[gG][iI][tT]-[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]
@@ -134,6 +138,8 @@ const wantDockerignore = `
 **/*.[sS][qQ][lL].[lL][zZ]4.*
 **/*.[bB][aA][kK]
 **/*.[bB][aA][kK].*
+**/*.[uU][dD][nN][sS][bB][aA][kK]
+**/*.[uU][dD][nN][sS][bB][aA][kK].*
 **/*[bB][aA][cC][kK][uU][pP]*.[tT][aA][rR]
 **/*[bB][aA][cC][kK][uU][pP]*.[tT][aA][rR].*
 **/*[bB][aA][cC][kK][uU][pP]*.[tT][gG][zZ]
@@ -265,6 +271,10 @@ web/coverage
 **/*.[dD][eE][rR].*/**
 **/*.[tT][oO][kK][eE][nN]/**
 **/*.[tT][oO][kK][eE][nN].*/**
+**/*.[sS][eE][cC][rR][eE][tT]/**
+**/*.[sS][eE][cC][rR][eE][tT].*/**
+**/*.[pP][aA][sS][sS][wW][oO][rR][dD]/**
+**/*.[pP][aA][sS][sS][wW][oO][rR][dD].*/**
 **/.[nN][eE][tT][rR][cC]/**
 **/.[pP][gG][pP][aA][sS][sS]/**
 **/.[gG][iI][tT]-[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]/**
@@ -308,6 +318,8 @@ web/coverage
 **/*.[sS][qQ][lL].[lL][zZ]4.*/**
 **/*.[bB][aA][kK]/**
 **/*.[bB][aA][kK].*/**
+**/*.[uU][dD][nN][sS][bB][aA][kK]/**
+**/*.[uU][dD][nN][sS][bB][aA][kK].*/**
 **/*[bB][aA][cC][kK][uU][pP]*.[tT][aA][rR]/**
 **/*[bB][aA][cC][kK][uU][pP]*.[tT][aA][rR].*/**
 **/*[bB][aA][cC][kK][uU][pP]*.[tT][gG][zZ]/**

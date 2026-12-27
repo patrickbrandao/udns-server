@@ -48,6 +48,7 @@ type Store interface {
 	SetDetails(ctx context.Context, zone store.Key, sets []store.SetID, size int) (details []store.SetDetails, read int, err error)
 	Commit(ctx context.Context, e store.Edit) (store.Result, error)
 	Preview(ctx context.Context, e store.Edit) (store.Result, error)
+	CommitRRsets(ctx context.Context, author string, source store.Source, dry bool, edits []store.RRsetEdit, allowed func(context.Context) error, checkPTR func(ctx context.Context, revZone, ptrName dns.Name) error, opts ...store.RRsetCommitOptions) (store.Result, error)
 	History(ctx context.Context, q store.HistoryQuery) ([]store.HistoryBatch, error)
 	Restore(ctx context.Context, r store.Restore) (store.Restoration, error)
 	PreviewRestore(ctx context.Context, r store.Restore) (store.Restoration, error)
@@ -65,6 +66,7 @@ type Store interface {
 	SetZoneTransferConfig(ctx context.Context, c store.ZoneTransferChange) (store.Result, error)
 	SetCatalogMembers(ctx context.Context, c store.CatalogMembersChange) (store.Result, error)
 	SecondaryState(ctx context.Context, zone dns.Name) (store.SecondaryState, bool, error)
+	SecondaryRRsets(ctx context.Context, zone dns.Name) ([]dns.RRset, error)
 	IXFRHistorySummary(ctx context.Context, zone dns.Name) (count int, oldest, newest uint32, err error)
 }
 
@@ -153,9 +155,10 @@ type Options struct {
 type API struct {
 	Options
 
-	routes  []route
-	proxies atomic.Pointer[[]netip.Prefix]
-	rate    *rateLimiter
+	routes     []route
+	proxies    atomic.Pointer[[]netip.Prefix]
+	rate       *rateLimiter
+	refusedLog *refusedLogLimiter
 	// Bodies of who has signed in, and of who has not, are apart: the second cannot stop the first.
 	bodies, anonymous budget
 	// large has a place for each request that may hold a large part of a zone in memory: see API.hold.
@@ -179,13 +182,23 @@ type API struct {
 	onSwitchTurn func()           // test hook invoked inside switchMu right before the write-turn permission check
 	accessCap    int              // optional access queue capacity override for tests
 	accessDelay  time.Duration    // optional access batch flush delay override for tests
+	readTimeout  time.Duration    // optional body read deadline override for tests (defaults to readTime)
+	writeTimeout time.Duration    // optional response write deadline override for tests (defaults to writeTime)
 }
 
 // New returns an API.
 func New(o Options) *API {
-	a := &API{Options: o, now: time.Now, switchNow: time.Now, bodies: budget{limit: 16 << 20}, anonymous: budget{limit: 4 << 20},
-		large: make(chan struct{}, maxLarge), dohGate: newDoHGate()}
+	a := &API{
+		Options:   o,
+		now:       time.Now,
+		switchNow: time.Now,
+		bodies:    budget{limit: 16 << 20, perKey: 4 << 20},
+		anonymous: budget{limit: 4 << 20, perKey: 64 << 10},
+		large:     make(chan struct{}, maxLarge),
+		dohGate:   newDoHGate(),
+	}
 	a.rate = newRateLimiter(func() time.Time { return a.now() })
+	a.refusedLog = newRefusedLogLimiter(func() time.Time { return a.now() })
 	a.routes = a.allRoutes()
 	a.SetTrustedProxies(o.TrustedProxies)
 	return a

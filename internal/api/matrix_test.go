@@ -613,7 +613,13 @@ func TestRefusals(t *testing.T) {
 			refused(400, "malformed_request", func(c *call) { c.path += "?search=" + strings.Repeat("a", 256) })
 		}
 		if slices.Contains(route.query, "type") {
-			for _, filter := range []string{"type=", "type=nothing", "type=a", "name=", "name=a..b", "name=www.example.com."} {
+			filters := []string{"type=", "type=nothing", "name=", "name=a..b"}
+			if route.ofZone() {
+				filters = append(filters, "type=a", "name=www.example.com.")
+			} else {
+				filters = append(filters, "name=.")
+			}
+			for _, filter := range filters {
 				refused(400, "malformed_request", func(c *call) { c.path += "?" + filter })
 			}
 		}

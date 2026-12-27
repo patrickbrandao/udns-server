@@ -163,7 +163,7 @@ platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}' 2>/dev/null
 GOOS=linux go list -deps -test ./... >/dev/null || fail_linux "go list could not load the packages for Linux"
 modcache=$(go env GOMODCACHE)
 build_reporter
-CGO_ENABLED=0 GOOS=linux GOARCH=$(docker version --format '{{.Server.Arch}}') \
+CGO_ENABLED=0 GOOS=linux GOARCH="$(docker version --format '{{.Server.Arch}}')" \
 	go build -o "$container_gocache" ./test/check/gocache ||
 	fail_linux "test/check/gocache does not build for the container"
 
@@ -184,12 +184,15 @@ flags="-race -shuffle=on -count=1 -covermode=atomic -timeout=$test_timeout"
 # The container writes the go test events to stdout and, after them, the coverage profile
 # (its first line is "mode: atomic"; every event is a line starting with "{"), so nothing is
 # written to the mounted repository. Messages of the go command go to stderr.
-# shellcheck disable=SC2016 # $rc is expanded by the shell in the container.
-linux_script="if [ ! -f /src/go.mod ]; then echo 'test-linux: $root is not visible in the container; \
-share it with Docker (file sharing settings of Docker Desktop, mounts of Colima)' >&2; exit 3; fi; \
-chown $uid:$gid /gocache /udns-full && setpriv --reuid=$uid --regid=$gid --clear-groups \
-env HOME=/tmp gocache -dir /gocache -limit $volume_limit go test -json -exec 'sh /src/scripts/test-exec.sh' $flags -coverprofile=/tmp/coverage.out ./...; rc=\$?; \
-if [ \$rc -eq 0 ]; then cat /tmp/coverage.out; fi; exit \$rc"
+# shellcheck disable=SC2016 # $1 and $rc are expanded by the shell in the container.
+linux_script='if [ ! -f /src/go.mod ]; then
+	printf "test-linux: %s is not visible in the container; share it with Docker (file sharing settings of Docker Desktop, mounts of Colima)\n" "$1" >&2
+	exit 3
+fi
+'"chown $uid:$gid /gocache /udns-full && setpriv --reuid=$uid --regid=$gid --clear-groups \\
+env HOME=/tmp gocache -dir /gocache -limit $volume_limit go test -json -exec 'sh /src/scripts/test-exec.sh' $flags -coverprofile=/tmp/coverage.out ./...;"' rc=$?
+if [ "$rc" -eq 0 ]; then cat /tmp/coverage.out; fi
+exit "$rc"'
 
 stop() {
 	docker rm -f "$name" >/dev/null 2>&1 || true
@@ -208,7 +211,7 @@ docker run --rm --init --pull=never --name "$name" --network none \
 	-v "$container_gocache:/usr/local/bin/gocache:ro" \
 	--tmpfs /udns-full:rw,noexec,nosuid,nodev,size=1m \
 	-w /src -e GOMODCACHE=/gomod -e GOPROXY=off -e GOTOOLCHAIN=local -e GOWORK=off \
-	"$image" sh -c "$linux_script" >"$linux_out" 2>"$linux_log" &
+	"$image" sh -c "$linux_script" sh "$root" >"$linux_out" 2>"$linux_log" &
 linux_pid=$!
 
 local_rc=0

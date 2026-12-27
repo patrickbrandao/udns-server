@@ -44,6 +44,9 @@ type ZoneToSign struct {
 	// the Signer failed meanwhile.
 	Changed []Key
 	Whole   bool
+	// Weighted holds pre-compiled weighted round-robin pools (F11, D-0057) in canonical SetID order
+	// so the Signer pre-signs each candidate RRset alongside the zone (specs/006).
+	Weighted []*dns.WeightedPool
 
 	keys *keyring
 }
@@ -115,11 +118,17 @@ func (s *Store) sign(ctx context.Context, r *renewal, refuse bool) (failed []Not
 // signZone fills z.after. It returns the error that it puts there too.
 func (s *Store) signZone(ctx context.Context, signer Signer, z renewedZone) error {
 	after := z.after
+	if after.head.kind.IsSecondary() {
+		return nil
+	}
 	after.served, after.signed, after.signedAs, after.notSigned = after.zone, false, DNSSEC{}, nil
+	if NormalizeZoneKind(after.head.kind) != ZoneKindPrimary {
+		return nil
+	}
 	if signer == nil || len(after.dnssec.Keys) == 0 {
 		return nil
 	}
-	in := ZoneToSign{Key: z.key, Zone: after.zone, DNSSEC: after.dnssec, Whole: true, keys: s.keys}
+	in := ZoneToSign{Key: z.key, Zone: after.zone, DNSSEC: after.dnssec, Whole: true, Weighted: orderedWeightedPools(after.weighted), keys: s.keys}
 	if z.before != nil && z.before.signed {
 		in.Signed, in.Before = z.before.served, z.before.signedAs
 		if in.Whole = z.whole || z.before.notSigned != nil; !in.Whole {
@@ -227,7 +236,7 @@ func (s *Store) resign(ctx context.Context, what func(*zoneCopies) (Signer, []Ke
 	for _, k := range zones {
 		k = k.normalized()
 		before := current.zones[k]
-		if before == nil || next.zones[k] != before { // or it is in the list twice
+		if before == nil || NormalizeZoneKind(before.head.kind) != ZoneKindPrimary || next.zones[k] != before { // or it is in the list twice
 			continue
 		}
 		after := *before

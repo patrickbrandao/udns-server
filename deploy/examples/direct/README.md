@@ -7,7 +7,8 @@ ports on the host:
 |---|---|---|---|
 | `53` | `2053` | UDP and TCP | Authoritative DNS |
 | `80` | `2080` | TCP | ACME HTTP-01 challenge and HTTP listener (sign-in over HTTP is refused for remote clients) |
-| `443` | `2443` | TCP | HTTPS for the web interface, HTTP API, MCP server and ACME TLS-ALPN-01 |
+| `443` | `2443` | TCP and UDP | HTTPS for the web interface, HTTP API, MCP server, ACME TLS-ALPN-01 and DoH (including HTTP/3 over UDP/QUIC when `doh.enabled` and `doh.http3` are active) |
+| `853` *(optional)* | `2853` | TCP and UDP | DNS over TLS (`UDNS_DOT_LISTEN=:2853`, TCP) and DNS over QUIC (`UDNS_DOQ_LISTEN=:2853`, UDP); uncomment in `docker-compose.yml` to expose |
 | `2054` | `2054` | TCP | Multi-server TLS 1.3 synchronization (**restrict in firewall to group peers**) |
 | `127.0.0.1:2055` | `2055` | TCP | Prometheus `/metrics`, `/healthz` and `/readyz` (host loopback only) |
 
@@ -29,7 +30,7 @@ copy outside the server):
 
 ```sh
 {
-  echo "UDNS_SYNC_GROUP_SECRET=$(docker run --rm tmsoftbrasil/udns-server:0.3.12 group secret)"
+  echo "UDNS_SYNC_GROUP_SECRET=$(docker run --rm tmsoftbrasil/udns-server:0.14.0 group secret)"
   echo "UDNS_BACKUP_KEY=$(openssl rand -hex 32)"
 } >> .env
 ```

@@ -52,15 +52,16 @@ func TestMCPCertAndCLIUsage(t *testing.T) {
 
 func TestMCPRunAgainstMockServer(t *testing.T) {
 	var (
-		mu      sync.Mutex
-		noteVal = `"initial-mcp"`
+		mu              sync.Mutex
+		noteVal         = `"initial-mcp"`
+		importedContent = ""
 	)
 
 	roleTools := map[string][]string{
-		"tok-global": {"list_zones", "get_zone", "list_records", "apply_changes", "get_history", "restore", "create_zone", "delete_zone", "get_dnssec", "get_servers"},
-		"tok-scoped": {"list_zones", "get_zone", "list_records", "apply_changes", "get_history", "restore", "get_dnssec"},
-		"tok-editor": {"list_zones", "get_zone", "list_records", "apply_changes", "get_history", "restore", "get_dnssec"},
-		"tok-viewer": {"list_zones", "get_zone", "list_records", "get_history", "get_dnssec"},
+		"tok-global": {"list_zones", "get_zone", "list_records", "apply_changes", "import_zone", "export_zone", "get_history", "restore", "create_zone", "delete_zone", "get_dnssec", "get_servers"},
+		"tok-scoped": {"list_zones", "get_zone", "list_records", "apply_changes", "import_zone", "export_zone", "get_history", "restore", "get_dnssec"},
+		"tok-editor": {"list_zones", "get_zone", "list_records", "apply_changes", "import_zone", "export_zone", "get_history", "restore", "get_dnssec"},
+		"tok-viewer": {"list_zones", "get_zone", "list_records", "export_zone", "get_history", "get_dnssec"},
 		"tok-acme":   {"list_zones", "get_zone", "list_records", "apply_changes"},
 	}
 
@@ -208,6 +209,27 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 					writeToolResult(w, req.ID, false, `{"state":"enabling","keys":[{"key_tag":1,"dnskey":"257 3 13 AA=="}]}`)
 				case "get_servers":
 					writeToolResult(w, req.ID, false, `{"items":[{"name":"mcp1.mcp.test"}]}`)
+				case "import_zone":
+					dry, _ := args["dry_run"].(bool)
+					if !dry {
+						if content, _ := args["content"].(string); content != "" {
+							mu.Lock()
+							importedContent = content
+							mu.Unlock()
+						}
+					}
+					writeToolResult(w, req.ID, false, fmt.Sprintf(`{"format":"bind","imported":1,"skipped":0,"dry_run":%t,"warnings":[]}`, dry))
+				case "export_zone":
+					mu.Lock()
+					imp := importedContent
+					mu.Unlock()
+					exp := "$ORIGIN " + z + ".\n" + imp
+					expJSON, err := json.Marshal(map[string]string{"zone": z, "content": exp})
+					if err != nil {
+						t.Errorf("marshal export_zone: %v", err)
+						return
+					}
+					writeToolResult(w, req.ID, false, string(expJSON))
 				case "delete_zone":
 					confirm, _ := args["confirm_zone"].(string)
 					if confirm == "" || confirm != z {
@@ -262,7 +284,7 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/tokens/"):
 			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/history"):
-			_, _ = io.WriteString(w, `{"items":[{"origin":"mcp"},{"origin":"mcp"},{"origin":"mcp"}]}`)
+			_, _ = io.WriteString(w, `{"items":[{"origin":"mcp"},{"origin":"mcp"},{"origin":"mcp"},{"origin":"mcp"}]}`)
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/dnssec"):
 			w.Header().Set("ETag", `"v1"`)
 			_, _ = io.WriteString(w, `{"state":"off"}`)

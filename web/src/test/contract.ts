@@ -229,14 +229,22 @@ export class ContractCheck {
   private answer(answer: Answer, x: Exchange): string[] {
     const problems: string[] = [];
     let body: unknown;
-    const [type, content] = Object.entries(answer.content ?? {})[0] ?? [];
-    if (content === undefined) {
+    const contents = answer.content ?? {};
+    const entries = Object.entries(contents);
+    if (entries.length === 0) {
       if (x.body !== "") problems.push("it has a body");
     } else {
       const got = x.answerHeaders.get("Content-Type");
-      if (got !== type) problems.push(`Content-Type is ${got ?? "missing"}`);
-      body = JSON.parse(x.body);
-      problems.push(...this.schema(content.schema, body, "body"));
+      const media = got?.split(";")[0]?.trim();
+      const matched = media !== undefined ? contents[media] : undefined;
+      const [type, content] =
+        matched !== undefined && media !== undefined ? [media, matched] : (entries[0] ?? []);
+      if (media !== type) problems.push(`Content-Type is ${got ?? "missing"}`);
+      if (content !== undefined) {
+        const isJson = type === "application/json" || (type?.endsWith("+json") ?? false);
+        body = isJson ? JSON.parse(x.body) : x.body;
+        problems.push(...this.schema(content.schema, body, "body"));
+      }
     }
     const fields = (body ?? {}) as Record<string, unknown>;
     for (const [name, given] of Object.entries(answer.headers ?? {})) {

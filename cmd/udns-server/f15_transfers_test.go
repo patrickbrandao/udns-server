@@ -303,3 +303,41 @@ metrics:
 		t.Fatalf("zone --help missing subcommands: %s", out.String())
 	}
 }
+
+func TestAudit053CLIImportRejectsCatalogZone(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	cat, err := dns.ParseName("cat053.example.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	catSets, err := store.BuildCatalogRRsets(cat, nil, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := []store.EditItem{{
+		Key:   store.ZoneKey(cat),
+		Value: store.Value{Data: store.EncodeZoneData(store.ZoneData{Kind: store.ZoneKindCatalog})},
+	}}
+	for _, cs := range catSets {
+		cp := cs
+		items = append(items, store.EditItem{Key: store.RRsetKey(cat, cs.Name, cs.Type), Value: store.Value{RRset: &cp}})
+	}
+	if _, err := db.Commit(ctx, store.Edit{Author: "admin", Source: store.SourceCLI, Items: items}); err != nil {
+		t.Fatal(err)
+	}
+
+	res := importZoneIntoStore(ctx, db, zoneImportRequest{
+		Zone:    "cat053.example",
+		Format:  "bind",
+		Content: "www 300 IN A 192.0.2.1\n",
+	})
+	if res.Error == "" || !strings.Contains(res.Error, "catalog") {
+		t.Fatalf("CLI import into catalog zone = %+v, want error mentioning catalog", res)
+	}
+}

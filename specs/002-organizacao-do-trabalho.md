@@ -42,17 +42,32 @@ de sincronização. Na dúvida, não é detalhe.
 
 ## Fila de tarefas
 
-As tarefas ficam em `tasks/nnn-titulo.md`, no formato de [TEMPLATE](../tasks/TEMPLATE.md), e são versionadas.
+As tarefas ficam em três pastas locais, fora do Git (D-0065):
+
+| Pasta | Conteúdo |
+|---|---|
+| `tasks/open/` | tarefas ainda não concluídas, `nnn-titulo.md`, no formato de [TEMPLATE](../tasks/TEMPLATE.md) ou do relatório do `problem-finder` |
+| `tasks/closed/` | tarefas concluídas, com a seção "Resolução" |
+| `tasks/notes/` | uma nota curta por rodada de auditoria e correção, que aponta para os arquivos das outras duas |
+
+Só os arquivos de controle na raiz de `tasks/` são versionados: `README.md`, `TEMPLATE.md`, `ESTADO.md` e
+`PENDENCIAS.md`. A numeração é única entre `open/` e `closed/` e nunca recomeça.
+
+As tarefas existem só na pasta principal do repositório. Uma worktree não as contém: leia e altere os arquivos pelo
+caminho da pasta principal. As buscas a partir da raiz pulam pastas ignoradas; pesquise pelo caminho explícito.
 
 Protocolo de reserva:
 
 1. Atualize o branch principal (`git pull --rebase`).
-2. Marque a tarefa como `em-andamento`, preencha `responsavel` e `reservada-em`, faça commit
-   (`chore(tasks): claim task 012`) e envie ao branch principal.
-3. Se o envio for rejeitado, atualize de novo. Se a tarefa já estiver reservada, escolha outra.
+2. Na pasta principal, confira se a tarefa está `aberta`, marque-a como `em-andamento` e preencha `responsavel` e
+   `reservada-em`. Não há commit nem envio.
+3. Releia o arquivo. Se outro responsável aparecer, escolha outra tarefa.
 4. Só então crie a worktree da tarefa, a partir do principal atualizado.
-5. Ao concluir, remova o arquivo da tarefa no mesmo commit da entrega. Ao desistir, devolva-a para `aberta` pelo
-   mesmo protocolo.
+5. Ao concluir, depois do envio da entrega, acrescente a seção "Resolução" (resultado, o que foi feito, decisões e o
+   que ficou de fora), mova o arquivo para `tasks/closed/` e atualize a nota da rodada. Nunca apague uma tarefa. Ao
+   desistir, devolva-a para `aberta` pelo mesmo protocolo.
+
+A reserva só vale entre agentes do mesmo computador.
 
 O remoto é `github.com/patrickbrandao/udns-server`, privado (D-0049). Na sessão autônoma (D-0048), a sessão
 principal faz a reserva, na pasta principal, e só então despacha o sub-agente, que trabalha em worktree própria e
@@ -75,10 +90,23 @@ Arquivos de controle da sessão autônoma, mantidos pela sessão principal:
 Regras:
 
 - Só pegue tarefa `aberta`, do seu papel e com todas as dependências concluídas. Uma dependência está concluída
-  quando o arquivo dela não existe mais em `tasks/`.
+  quando o arquivo dela está em `tasks/closed/`. As concluídas antes da D-0065 foram apagadas e estão no histórico
+  do Git.
 - Altere apenas os arquivos listados em `arquivos` e as pastas do seu papel.
 - Problema encontrado em inspeção vira tarefa nova.
 - As tarefas de uma fase são criadas quando a anterior termina.
+
+### Skills de auditoria
+
+As skills `problem-finder` e `problem-solver` usam as mesmas pastas. Onde elas divergirem deste projeto, valem as
+regras do projeto, em especial:
+
+- commits, worktree, verificação e envio seguem as seções "Git" e "Verificação";
+- uma decisão tomada por elas, no modo de entrevista ou no autônomo, só vai para `specs/decisions/` com aprovação do
+  usuário. Sem ela, fica como proposta na nota da rodada, com um item em `tasks/PENDENCIAS.md`. O modo autônomo das
+  skills não é a sessão autônoma da D-0047;
+- um problema que uma spec ou decisão aceita manda manter não é corrigido: a tarefa registra o fato e vai para
+  `tasks/closed/`.
 
 ## Git
 
@@ -135,7 +163,7 @@ Uma tarefa está concluída quando:
 - nenhum segredo nem arquivo do `.gitignore` foi versionado;
 - todo dado novo tem linha em [004](004-dados-e-retencao.md);
 - se algum contêiner mudou, as verificações de [003](003-infraestrutura-e-operacao.md) passam;
-- o arquivo da tarefa foi removido.
+- o arquivo da tarefa está em `tasks/closed/`, com a seção "Resolução".
 
 ## Escalonamento
 
@@ -158,4 +186,4 @@ Fora da sessão autônoma, o agente para e pergunta ao usuário em caso de:
 
 ## Decisões relacionadas
 
-D-0001, D-0032, D-0033, D-0040, D-0041, D-0042, D-0047, D-0048, D-0049, D-0050, D-0052
+D-0001, D-0032, D-0033, D-0040, D-0041, D-0042, D-0047, D-0048, D-0049, D-0050, D-0052, D-0065

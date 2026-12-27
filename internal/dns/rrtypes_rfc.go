@@ -559,10 +559,12 @@ func checkIPSECKEY(data []byte) error {
 		if len(rest) < 4 {
 			return errDataShort
 		}
+		rest = rest[4:]
 	case 2:
 		if len(rest) < 16 {
 			return errDataShort
 		}
+		rest = rest[16:]
 	case 3:
 		n, ok := plainName(rest)
 		if !ok {
@@ -572,10 +574,8 @@ func checkIPSECKEY(data []byte) error {
 	default:
 		return errIPSECKEY
 	}
-	if data[2] == 0 && len(rest) > 0 {
-		if gwType == 1 && len(rest) == 4 || gwType == 2 && len(rest) == 16 {
-			return nil
-		}
+	if (data[2] == 0 && len(rest) > 0) || (data[2] != 0 && len(rest) == 0) {
+		return errIPSECKEY
 	}
 	return nil
 }

@@ -134,6 +134,9 @@ func hasVisible(b store.HistoryBatch, floor store.Version) bool {
 }
 
 func (a *API) listHistory(r *request) (reply, error) {
+	if err := r.caller.Check(r, auth.Request{Action: auth.ReadRecords, Zone: r.zone}); err != nil {
+		return reply{}, err
+	}
 	limit, last, err := r.pageOf()
 	if err != nil {
 		return reply{}, err
@@ -272,7 +275,7 @@ func (a *API) restoreZone(r *request) (reply, error) {
 		return reply{}, a.zoneConflict(r)
 	}
 	if e, ok := errors.AsType[*store.InvalidError](err); ok {
-		return reply{}, r.refusal(e.Items, false)
+		return reply{}, r.refusal(e.Items, false, -1)
 	}
 	if err != nil {
 		return reply{}, err
@@ -283,7 +286,7 @@ func (a *API) restoreZone(r *request) (reply, error) {
 			return reply{}, err
 		}
 	}
-	body, err := a.viewResult(r, done.Result, r.restoreWarnings(done))
+	body, err := a.viewResult(r, done.Result, r.restoreWarnings(done), -1)
 	if err != nil {
 		return reply{}, err
 	}

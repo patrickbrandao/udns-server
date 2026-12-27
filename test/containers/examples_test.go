@@ -463,6 +463,78 @@ func exampleUdnsProblems(svc map[string]any, allowHostNetwork bool) []string {
 	return p
 }
 
+// exampleProxyProblems checks hardening requirements for companion internet-facing services
+// (such as Traefik) in production Compose examples (specs/003, D-0053): non-root UID 10001,
+// read-only root, zero capabilities, no-new-privileges, private IPC namespace with zeroed
+// sysctls and read-only /dev/mqueue, and no Docker socket mount or Docker provider.
+func exampleProxyProblems(svc map[string]any) []string {
+	var p []string
+	eq := func(key, want string) {
+		if got := str(svc[key]); got != want {
+			p = append(p, fmt.Sprintf("%s = %q, want %q", key, got, want))
+		}
+	}
+	eq("read_only", "true")
+	eq("user", serviceUser)
+	eq("ipc", "none")
+
+	ulimits, _ := svc["ulimits"].(map[string]any)
+	if mq, ok := ulimits["msgqueue"]; !ok || !isZeroUlimit(mq) {
+		p = append(p, fmt.Sprintf("ulimits.msgqueue = %v, want 0 (D-0053)", ulimits["msgqueue"]))
+	}
+	if drop := strList(svc["cap_drop"]); len(drop) != 1 || drop[0] != "ALL" {
+		p = append(p, fmt.Sprintf("cap_drop = %v, want [ALL]", drop))
+	}
+	if add := strList(svc["cap_add"]); len(add) > 0 {
+		p = append(p, fmt.Sprintf("cap_add = %v, want none", add))
+	}
+	if str(svc["privileged"]) == "true" {
+		p = append(p, "privileged is set")
+	}
+	if !contains(strList(svc["security_opt"]), "no-new-privileges:true") {
+		p = append(p, fmt.Sprintf("security_opt = %v, want no-new-privileges:true", strList(svc["security_opt"])))
+	}
+
+	tmpfs := map[string]string{}
+	for _, e := range strList(svc["tmpfs"]) {
+		dir, opts, _ := strings.Cut(e, ":")
+		tmpfs[dir] = opts
+	}
+	if opts, ok := tmpfs["/tmp"]; !ok || !hasAll(opts, "noexec", "nosuid", "nodev") {
+		p = append(p, fmt.Sprintf("tmpfs /tmp = %q, want noexec,nosuid,nodev", opts))
+	}
+	if opts, ok := tmpfs["/dev/mqueue"]; !ok || !hasAll(opts, "ro", "noexec", "nosuid", "nodev") {
+		p = append(p, fmt.Sprintf("tmpfs /dev/mqueue = %q, want ro,noexec,nosuid,nodev (D-0053)", opts))
+	}
+
+	sysctls, _ := svc["sysctls"].(map[string]any)
+	for _, k := range sortedKeys(exampleSysctls) {
+		if got := str(sysctls[k]); got != exampleSysctls[k] {
+			p = append(p, fmt.Sprintf("sysctls[%s] = %q, want %q (D-0053)", k, got, exampleSysctls[k]))
+		}
+	}
+
+	vols, _ := svc["volumes"].([]any)
+	for _, e := range vols {
+		vol, ok := e.(map[string]any)
+		if !ok {
+			continue
+		}
+		src := str(vol["source"])
+		target := str(vol["target"])
+		if strings.Contains(src, "docker.sock") || strings.Contains(target, "docker.sock") {
+			p = append(p, fmt.Sprintf("volume mounts Docker socket (%s -> %s); use static file provider instead", src, target))
+		}
+	}
+
+	for _, arg := range strList(svc["command"]) {
+		if strings.HasPrefix(arg, "--providers.docker") {
+			p = append(p, fmt.Sprintf("command enables Docker provider (%s); use static file provider instead", arg))
+		}
+	}
+	return p
+}
+
 // parseSystemdUnit parses a systemd unit file into sections[section][key] = []values.
 func parseSystemdUnit(content string) map[string]map[string][]string {
 	sections := map[string]map[string][]string{}
@@ -630,6 +702,10 @@ func (r *run) checkProductionExample(t *testing.T, ex productionExample) {
 					t.Errorf("%s (%s) service %s: %s", ex.name, rc.label, svcName, prob)
 				}
 				verifyRenderedUdnsConfig(t, ex.name+"/"+rc.label, svc)
+			} else {
+				for _, prob := range exampleProxyProblems(svc) {
+					t.Errorf("%s (%s) service %s: %s", ex.name, rc.label, svcName, prob)
+				}
 			}
 		}
 	}

@@ -12,7 +12,7 @@ import { Button } from "../ui/Button";
 import { Data, DataList } from "../ui/Data";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { Dialog } from "../ui/Dialog";
-import { endOfDay, expiryHint } from "../ui/expiry";
+import { endOfDay, expiryError, expiryHint } from "../ui/expiry";
 import { Radios, SelectField, TextAreaField, TextField } from "../ui/fields";
 import { useNotify } from "../ui/notifications";
 import { OnTheList } from "../ui/OnTheList";
@@ -88,11 +88,12 @@ export function AccountPage() {
                     {token.zones === null ? "All of yours" : <DataList values={token.zones} />}
                   </Cell>
                   <Cell label="Can change">
-                    {token.role === "viewer" ? (
-                      "Nothing, only reads"
-                    ) : (
-                      <Reach acmeOnly={token.acme_only} acmeName={token.acme_name} />
-                    )}
+                    <Reach
+                      acmeOnly={token.acme_only}
+                      acmeName={token.acme_name}
+                      rules={token.rules}
+                      readOnly={token.role === "viewer"}
+                    />
                   </Cell>
                   <Cell label="Last used">
                     {token.last_used_at === null ? (
@@ -218,6 +219,7 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
   const [acmeName, setAcmeName] = useState("");
   const [expires, setExpires] = useState("");
   const [noZones, setNoZones] = useState(false);
+  const [badExpiry, setBadExpiry] = useState<string>();
 
   const typed = [name, zones, acmeName, expires].some((text) => text !== "");
   const chosen = role !== "viewer" || scope !== "some" || acmeOnly;
@@ -253,8 +255,10 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
         onSubmit={(e) => {
           e.preventDefault();
           const missing = scope === "some" && list.length === 0;
+          const dateProblem = expiryError(expires);
           setNoZones(missing);
-          if (!missing) create.run();
+          setBadExpiry(dateProblem);
+          if (!missing && dateProblem === undefined) create.run();
         }}
       >
         <TextField
@@ -307,10 +311,14 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
         <TextField
           label="Expires"
           type="date"
+          max="9999-12-31"
           hint={expiryHint}
           value={expires}
-          onChange={setExpires}
-          error={problem("expires_at")}
+          onChange={(value) => {
+            setExpires(value);
+            if (badExpiry !== undefined) setBadExpiry(undefined);
+          }}
+          error={badExpiry ?? problem("expires_at")}
         />
         <ChangeError
           title="Could not create the token"

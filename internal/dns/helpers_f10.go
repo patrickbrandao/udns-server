@@ -1,8 +1,12 @@
 package dns
 
 import (
+	"bytes"
+	"cmp"
+	"encoding/binary"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 )
 
@@ -31,68 +35,155 @@ func ReversePTRName(addr netip.Addr) (Name, error) {
 	return ParseName(sb.String())
 }
 
-// UpdateSVCBHints refreshes ipv4hint and ipv6hint parameters on service-mode SVCB/HTTPS
-// records in rrset using in-zone A and AAAA records of the target (D-0057).
-func UpdateSVCBHints(rrset RRset, z *Zone) (RRset, bool, error) {
-	if (rrset.Type != TypeSVCB && rrset.Type != TypeHTTPS) || z == nil {
-		return rrset, false, nil
+// SVCBHintTargets returns the deduplicated, lowercased effective target names that
+// UpdateSVCBHints would look up for in-zone A and AAAA records when refreshing ipv4hint
+// and ipv6hint on rrset. AliasMode records (SvcPriority == 0) are skipped because
+// RFC 9460 §2.4.2 forbids parameters on them, and root targets (".") resolve to rrset.Name.
+func SVCBHintTargets(rrset RRset) []Name {
+	if (rrset.Type != TypeSVCB && rrset.Type != TypeHTTPS) || len(rrset.data) == 0 {
+		return nil
 	}
-	var newTexts []string
-	changed := false
-	for rec := range rrset.Records() {
-		origText := string(AppendData(nil, rec.Type, rec.Data))
-		fields := strings.Fields(origText)
-		if len(fields) < 2 || fields[0] == "0" {
-			// AliasMode (priority 0) forbids parameters (RFC 9460 §2.4.2).
-			newTexts = append(newTexts, origText)
+	var out []Name
+	for _, data := range rrset.data {
+		if len(data) < 3 || binary.BigEndian.Uint16(data[:2]) == 0 {
 			continue
 		}
-		targetName := rec.Name
-		if fields[1] != "." {
-			t, err := ParseName(fields[1])
-			if err != nil {
-				newTexts = append(newTexts, origText)
-				continue
-			}
-			targetName = t
+		targetLen, ok := plainName(data[2:])
+		if !ok {
+			continue
 		}
-		var v4s, v6s []string
-		if r := z.Lookup(targetName, TypeA); r.Kind == Found {
-			for a := range r.Set.Records() {
-				v4s = append(v4s, string(AppendData(nil, TypeA, a.Data)))
-			}
+		target := rrset.Name
+		if targetLen > 0 {
+			target = Name{wire: string(data[2 : 2+targetLen])}
 		}
-		if r := z.Lookup(targetName, TypeAAAA); r.Kind == Found {
-			for aaaa := range r.Set.Records() {
-				v6s = append(v6s, string(AppendData(nil, TypeAAAA, aaaa.Data)))
-			}
+		target = target.Lower()
+		if !slices.Contains(out, target) {
+			out = append(out, target)
 		}
-		// Keep existing non-hint parameters.
-		kept := []string{fields[0], fields[1]}
-		for _, tok := range fields[2:] {
-			if strings.HasPrefix(tok, "ipv4hint=") || strings.HasPrefix(tok, "ipv6hint=") {
-				continue
-			}
-			kept = append(kept, tok)
-		}
-		if len(v4s) > 0 {
-			kept = append(kept, "ipv4hint="+strings.Join(v4s, ","))
-		}
-		if len(v6s) > 0 {
-			kept = append(kept, "ipv6hint="+strings.Join(v6s, ","))
-		}
-		updated := strings.Join(kept, " ")
-		if updated != origText {
+	}
+	return out
+}
+
+// UpdateSVCBHints refreshes ipv4hint and ipv6hint parameters on service-mode SVCB/HTTPS
+// records in rrset using in-zone A and AAAA records of the target (D-0057).
+// Parameters are manipulated directly in RFC 9460 wire format so all other SvcParams
+// (including unknown keyNNN, alpn, ech, and port) are preserved byte-for-byte.
+func UpdateSVCBHints(rrset RRset, z *Zone) (RRset, bool, error) {
+	if (rrset.Type != TypeSVCB && rrset.Type != TypeHTTPS) || z == nil || len(rrset.data) == 0 {
+		return rrset, false, nil
+	}
+	newData := make([][]byte, 0, len(rrset.data))
+	changed := false
+	for _, recData := range rrset.data {
+		updated, recChanged := updateSVCBWireHints(rrset.Name, recData, z)
+		if recChanged {
 			changed = true
 		}
-		newTexts = append(newTexts, updated)
+		newData = append(newData, updated)
 	}
 	if !changed {
 		return rrset, false, nil
 	}
-	out, err := ParseRRset(rrset.Name, rrset.Type, rrset.TTL, newTexts, z.Name())
+	out, err := NewRRset(rrset.Name, rrset.Type, rrset.TTL, newData)
 	if err != nil {
 		return rrset, false, err
 	}
 	return out, true, nil
+}
+
+type rawSvcParam struct {
+	key   uint16
+	value []byte
+}
+
+func updateSVCBWireHints(owner Name, data []byte, z *Zone) ([]byte, bool) {
+	if len(data) < 3 || binary.BigEndian.Uint16(data[:2]) == 0 {
+		// AliasMode (priority 0) forbids parameters (RFC 9460 §2.4.2).
+		return data, false
+	}
+	targetLen, ok := plainName(data[2:])
+	if !ok {
+		return data, false
+	}
+	headerEnd := 2 + targetLen + 1
+	targetName := owner
+	if targetLen > 0 {
+		targetName = Name{wire: string(data[2 : 2+targetLen])}
+	}
+
+	var v4Hint, v6Hint []byte
+	if r := z.Lookup(targetName, TypeA); r.Kind == Found {
+		v4Hint = make([]byte, 0, len(r.Set.data)*4)
+		for _, a := range r.Set.data {
+			v4Hint = append(v4Hint, a...)
+		}
+	}
+	if r := z.Lookup(targetName, TypeAAAA); r.Kind == Found {
+		v6Hint = make([]byte, 0, len(r.Set.data)*16)
+		for _, aaaa := range r.Set.data {
+			v6Hint = append(v6Hint, aaaa...)
+		}
+	}
+
+	hasV4, hasV6 := len(v4Hint) > 0, len(v6Hint) > 0
+	var params []rawSvcParam
+	for rem := data[headerEnd:]; len(rem) > 0; {
+		key, val, rest, ok := nextParam(rem)
+		if !ok {
+			return data, false
+		}
+		rem = rest
+		switch key {
+		case paramIPv4Hint, paramIPv6Hint:
+			continue
+		case paramMandatory:
+			val = filterMandatoryHints(val, hasV4, hasV6)
+			if len(val) == 0 {
+				continue
+			}
+		}
+		params = append(params, rawSvcParam{key: key, value: val})
+	}
+	if hasV4 {
+		params = append(params, rawSvcParam{key: paramIPv4Hint, value: v4Hint})
+	}
+	if hasV6 {
+		params = append(params, rawSvcParam{key: paramIPv6Hint, value: v6Hint})
+	}
+	slices.SortFunc(params, func(a, b rawSvcParam) int {
+		return cmp.Compare(a.key, b.key)
+	})
+
+	newWire := make([]byte, 0, len(data)+len(v4Hint)+len(v6Hint)+8)
+	newWire = append(newWire, data[:headerEnd]...)
+	for _, p := range params {
+		newWire = binary.BigEndian.AppendUint16(newWire, p.key)
+		newWire = binary.BigEndian.AppendUint16(newWire, uint16(len(p.value)&0xffff))
+		newWire = append(newWire, p.value...)
+	}
+	if bytes.Equal(newWire, data) {
+		return data, false
+	}
+	return newWire, true
+}
+
+func filterMandatoryHints(val []byte, hasV4, hasV6 bool) []byte {
+	var out []byte
+	for i := 0; i+1 < len(val); i += 2 {
+		k := binary.BigEndian.Uint16(val[i:])
+		if (k == paramIPv4Hint && !hasV4) || (k == paramIPv6Hint && !hasV6) {
+			if out == nil {
+				out = make([]byte, 0, len(val)-2)
+				out = append(out, val[:i]...)
+			}
+			continue
+		}
+		if out != nil {
+			out = append(out, val[i], val[i+1])
+		}
+	}
+	if out == nil {
+		return val
+	}
+	return out
 }

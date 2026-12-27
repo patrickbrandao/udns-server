@@ -1246,6 +1246,237 @@ describe("records", () => {
     await renderAs("viewer", "/zones/example.com");
     await screen.findByRole("heading", { level: 1, name: "Zone not found" });
   });
+
+  it("edits, creates, and filters F8/F16 RFC types and TYPEnnn without crashing", async () => {
+    const sent: Trusted<Change>[] = [];
+    const { transport } = transportModule;
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      if (init.method === "POST" && path.endsWith("/batches")) {
+        sent.push(...(JSON.parse(init.body as string) as { changes: Trusted<Change>[] }).changes);
+      }
+      return transport(path, init);
+    });
+
+    const { user, router } = await renderAs("editor", "/zones/example.net");
+
+    // 1. Create F8 (DNAME), F16 (DSYNC), and custom RFC 3597 (TYPE65280) record sets.
+    await user.click(await button("Add record set"));
+    let dialog = await inDialog("New record set");
+    await paste(user, dialog.getByLabelText("Name"), "old");
+    await user.selectOptions(dialog.getByLabelText("Type"), "DNAME");
+    expect(dialog.queryByLabelText("Edit as text")).toBeNull();
+    let textarea = dialog.getByLabelText<HTMLTextAreaElement>("One record per line");
+    await paste(user, textarea, "new.example.org.");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+
+    await user.click(await button("Add record set"));
+    dialog = await inDialog("New record set");
+    await paste(user, dialog.getByLabelText("Name"), "_dsync");
+    await user.selectOptions(dialog.getByLabelText("Type"), "DSYNC");
+    expect(dialog.queryByLabelText("Edit as text")).toBeNull();
+    textarea = dialog.getByLabelText<HTMLTextAreaElement>("One record per line");
+    await paste(user, textarea, "CDS NOTIFY 5359 scanner.example.net.");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+
+    await user.click(await button("Add record set"));
+    dialog = await inDialog("New record set");
+    await paste(user, dialog.getByLabelText("Name"), "ext");
+    await user.selectOptions(dialog.getByLabelText("Type"), "__custom__");
+    await paste(user, dialog.getByLabelText("Custom type"), "type65280");
+    expect(dialog.queryByLabelText("Edit as text")).toBeNull();
+    textarea = dialog.getByLabelText<HTMLTextAreaElement>("One record per line");
+    await paste(user, textarea, "\\# 4 01020304");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+
+    await user.click(await button("Save changes"));
+    await screen.findByText("3 changes saved.");
+
+    // 2. Edit existing DNAME and TYPE65280 RRsets: RecordDialog opens in text mode without crashing.
+    await user.click(await button("Edit old DNAME"));
+    dialog = await inDialog("Edit old DNAME");
+    expect(dialog.queryByLabelText("Edit as text")).toBeNull();
+    textarea = dialog.getByLabelText<HTMLTextAreaElement>("One record per line");
+    expect(textarea.value).toBe("new.example.org.");
+    await user.clear(textarea);
+    await paste(user, textarea, "newer.example.org.");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+
+    await user.click(await button("Edit ext TYPE65280"));
+    dialog = await inDialog("Edit ext TYPE65280");
+    expect(dialog.queryByLabelText("Edit as text")).toBeNull();
+    textarea = dialog.getByLabelText<HTMLTextAreaElement>("One record per line");
+    expect(textarea.value).toBe("\\# 4 01020304");
+    await user.clear(textarea);
+    await paste(user, textarea, "\\# 4 deadbeef");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+
+    await user.click(await button("Save changes"));
+    await screen.findByText("2 changes saved.");
+    expect(
+      sent.map((c) => ({
+        op: c.op,
+        name: c.name,
+        type: c.type,
+        records: c.op === "put" ? c.records : [],
+      })),
+    ).toEqual([
+      { op: "put", name: "old", type: "DNAME", records: ["new.example.org."] },
+      {
+        op: "put",
+        name: "_dsync",
+        type: "DSYNC",
+        records: ["CDS NOTIFY 5359 scanner.example.net."],
+      },
+      { op: "put", name: "ext", type: "TYPE65280", records: ["\\# 4 01020304"] },
+      { op: "put", name: "old", type: "DNAME", records: ["newer.example.org."] },
+      { op: "put", name: "ext", type: "TYPE65280", records: ["\\# 4 deadbeef"] },
+    ]);
+
+    // 3. Filter by F8/F16 RFC type (DNAME) and by custom TYPEnnn (TYPE65280).
+    await user.selectOptions(screen.getByLabelText("Type"), "DNAME");
+    expect(router.state.location.search).toBe("?type=DNAME");
+    await screen.findByText("newer.example.org.");
+    await user.selectOptions(screen.getByLabelText("Type"), "__custom__");
+    await paste(user, screen.getByLabelText("Custom type"), "notatype");
+    await user.click(screen.getByRole("button", { name: "Apply type filter" }));
+    expect(screen.getByText(/Enter a valid DNS record type/)).toBeDefined();
+    expect(router.state.location.search).toBe("?type=DNAME");
+    await user.clear(screen.getByLabelText("Custom type"));
+    await paste(user, screen.getByLabelText("Custom type"), "type65280");
+    await user.click(screen.getByRole("button", { name: "Apply type filter" }));
+    expect(router.state.location.search).toBe("?type=TYPE65280");
+    await screen.findByText("\\# 4 deadbeef");
+  });
+
+  it("canonicalizes TYPEnnn, preserves NAPTR quotes, edits from ReviewDialog, and validates named views", async () => {
+    const sent: Trusted<Change>[] = [];
+    const { transport } = transportModule;
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      if (init.method === "POST" && path.endsWith("/batches")) {
+        sent.push(...(JSON.parse(init.body as string) as { changes: Trusted<Change>[] }).changes);
+      }
+      return transport(path, init);
+    });
+
+    const { user } = await renderAs("editor", "/zones/example.net");
+
+    // 1. Canonicalizing TYPE1 catches existing www A via isTaken instead of sending duplicate TYPE1.
+    await user.click(await button("Add record set"));
+    let dialog = await inDialog("New record set");
+    await paste(user, dialog.getByLabelText("Name"), "www");
+    await user.selectOptions(dialog.getByLabelText("Type"), "__custom__");
+    await paste(user, dialog.getByLabelText("Custom type"), "TYPE1");
+    await paste(user, dialog.getByLabelText("One record per line"), "192.0.2.99");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+    expect(dialog.getByText(/www already has A records/)).toBeDefined();
+    expect(await seriousViolations(screen.getByRole("dialog"))).toEqual([]);
+
+    // 2. Canonicalizing TYPE39 -> DNAME enforces single-record rule and sends canonical type DNAME.
+    await user.clear(dialog.getByLabelText("Name"));
+    await paste(user, dialog.getByLabelText("Name"), "alias39");
+    await user.clear(dialog.getByLabelText("Custom type"));
+    await paste(user, dialog.getByLabelText("Custom type"), "type39");
+    await user.clear(dialog.getByLabelText("One record per line"));
+    await paste(
+      user,
+      dialog.getByLabelText("One record per line"),
+      "a.example.org.\nb.example.org.",
+    );
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+    expect(dialog.getByText("DNAME allows only one record.")).toBeDefined();
+    await user.clear(dialog.getByLabelText("One record per line"));
+    await paste(user, dialog.getByLabelText("One record per line"), "a.example.org.");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+
+    // 3. NAPTR quotes and spaces are preserved verbatim, and editing from ReviewDialog works without crash.
+    const naptrText = '100 10 "u" "E2U+sip" "!^.*$!sip:info@example.com!" .';
+    await user.click(await button("Add record set"));
+    dialog = await inDialog("New record set");
+    await paste(user, dialog.getByLabelText("Name"), "sip");
+    await user.selectOptions(dialog.getByLabelText("Type"), "NAPTR");
+    await paste(user, dialog.getByLabelText("One record per line"), naptrText);
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+
+    // 4. TYPE16 -> TXT with RFC 3597 generic syntax `\# ...` is kept verbatim (not quoted).
+    await user.click(await button("Add record set"));
+    dialog = await inDialog("New record set");
+    await paste(user, dialog.getByLabelText("Name"), "rawtxt");
+    await user.selectOptions(dialog.getByLabelText("Type"), "__custom__");
+    await paste(user, dialog.getByLabelText("Custom type"), "TYPE16");
+    await paste(user, dialog.getByLabelText("One record per line"), "\\# 3 026869");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+
+    // Open ReviewDialog and edit the pending NAPTR draft directly from ReviewDialog.
+    await user.click(await button("Review"));
+    let review = await inDialog("Review pending changes");
+    await user.click(review.getByRole("button", { name: "Edit sip NAPTR" }));
+    dialog = await inDialog("Edit sip NAPTR");
+    const naptrArea = dialog.getByLabelText<HTMLTextAreaElement>("One record per line");
+    expect(naptrArea.value).toBe(naptrText);
+    const updatedNaptr = '200 10 "u" "E2U+sip" "!^.*$!sip:sales@example.com!" .';
+    await user.clear(naptrArea);
+    await paste(user, naptrArea, updatedNaptr);
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+
+    review = await inDialog("Review pending changes");
+    await user.click(review.getByRole("button", { name: "Save 3 changes" }));
+    await screen.findByText("3 changes saved.");
+    expect(
+      sent.map((c) => ({
+        op: c.op,
+        name: c.name,
+        type: c.type,
+        records: c.op === "put" ? c.records : [],
+      })),
+    ).toEqual([
+      { op: "put", name: "alias39", type: "DNAME", records: ["a.example.org."] },
+      { op: "put", name: "sip", type: "NAPTR", records: [updatedNaptr] },
+      { op: "put", name: "rawtxt", type: "TXT", records: ["\\# 3 026869"] },
+    ]);
+
+    // 4b. Re-editing saved rawtxt TXT (`\# ...`) opens in text mode, refuses switching to structured
+    // fields while `\#` is present, and saves a normal edit without silently restoring `\#`.
+    await user.click(await button("Edit rawtxt TXT"));
+    dialog = await inDialog("Edit rawtxt TXT");
+    const rawArea = dialog.getByLabelText<HTMLTextAreaElement>("One record per line");
+    expect(rawArea.value).toBe("\\# 3 026869");
+    await user.click(dialog.getByLabelText("Edit as text"));
+    expect(dialog.getByText(/RFC 3597 \\# records can only be edited as text/)).toBeDefined();
+    expect(rawArea.value).toBe("\\# 3 026869");
+    await user.clear(rawArea);
+    await paste(user, rawArea, '"hello world"');
+    await user.click(dialog.getByLabelText("Edit as text"));
+    expect(dialog.getByLabelText<HTMLTextAreaElement>("Text").value).toBe("hello world");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+    await user.click(await button("Save changes"));
+    await screen.findByText("1 change saved.");
+    expect(sent.at(-1)).toMatchObject({
+      op: "put",
+      name: "rawtxt",
+      type: "TXT",
+      records: ['"hello world"'],
+    });
+
+    // 5. Named view: forbidden custom types report a single error (no duplicate), and invalid custom filter stays inline.
+    await user.selectOptions(screen.getByLabelText("View"), "internal");
+    await screen.findByText(/This view stores only overridden record sets/);
+
+    await user.selectOptions(screen.getByLabelText("Type"), "__custom__");
+    await paste(user, screen.getByLabelText("Custom type"), "FOOBAR");
+    await user.click(screen.getByRole("button", { name: "Apply type filter" }));
+    expect(screen.getByText(/Enter a valid DNS record type/)).toBeDefined();
+    expect(screen.queryByText("View not found")).toBeNull();
+
+    await user.click(await button("Add record set"));
+    dialog = await inDialog("New record set");
+    await paste(user, dialog.getByLabelText("Name"), "bad");
+    await user.selectOptions(dialog.getByLabelText("Type"), "__custom__");
+    await paste(user, dialog.getByLabelText("Custom type"), "TYPE46");
+    await paste(user, dialog.getByLabelText("One record per line"), "\\# 2 0000");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+    expect(dialog.getByText("One field needs your attention.")).toBeDefined();
+    expect(dialog.getByText("RRSIG cannot be overridden in a view.")).toBeDefined();
+  });
 });
 
 describe("DNSSEC", () => {
@@ -2031,6 +2262,24 @@ describe("TSIG keys", () => {
     await user.click(screen.getByRole("button", { name: "Try again" }));
     expect(await button("New key")).toBeDefined();
   });
+
+  it("displays granular F11 rules on TSIG keys", async () => {
+    await api.login("editor", simulatedPassword);
+    await api.createTsigKey("example.net", {
+      name: "ddns-key",
+      algorithm: "hmac-sha256",
+      acme_only: false,
+      acme_name: null,
+      rules: [{ pattern: "home.example.net", types: ["A", "AAAA"] }],
+      expires_at: null,
+    });
+    const { container } = await renderAs("editor", "/zones/example.net/tsig-keys");
+    const keyRow = within((await button("Delete ddns-key")).closest("tr") as HTMLElement);
+    expect(keyRow.getByText(/Rules:/)).toBeDefined();
+    expect(keyRow.getByText("home.example.net")).toBeDefined();
+    expect(keyRow.getByText(/\(A, AAAA\)/)).toBeDefined();
+    expect(await seriousViolations(container)).toEqual([]);
+  });
 });
 
 describe("settings", () => {
@@ -2090,5 +2339,641 @@ describe("settings", () => {
       expect(router.state.location.pathname).toBe("/zones");
     });
     expect(await screen.findByText("Zone example.org deleted.")).toBeDefined();
+  });
+
+  it("manages F10/F11 zone status, routing, import, export, clone, and RRset metadata", async () => {
+    const { user, container, router } = await renderAs("admin", "/zones/example.org/settings");
+    expect(await seriousViolations(container)).toEqual([]);
+
+    // 1. Toggle zone disabled status.
+    await user.click(await button("Disable zone"));
+    expect(await screen.findByText("Zone disabled from DNS answers.")).toBeDefined();
+    expect(screen.getByText("Disabled")).toBeDefined();
+    await user.click(await button("Enable zone"));
+    expect(await screen.findByText("Zone enabled for DNS answers.")).toBeDefined();
+
+    // 2. Save routing options (template zone).
+    await paste(user, screen.getByLabelText("Template zone"), "example.net");
+    await user.click(await button("Save routing options"));
+    expect(await screen.findByText("Zone routing options saved.")).toBeDefined();
+
+    // 3. Export zone as BIND.
+    await user.click(await button("Export BIND zone file"));
+    expect(await screen.findByText("Zone exported in BIND format.")).toBeDefined();
+    const exported = screen.getByLabelText<HTMLTextAreaElement>("Exported BIND zone file");
+    expect(exported.value).toContain("$ORIGIN example.org.");
+
+    // 4. Dry-run import and real import with ; disabled comment:.
+    const bindInput = "canary 300 IN A 192.0.2.88 ; disabled comment: rollout test\n";
+    await paste(user, screen.getByLabelText("Zone file or JSON content"), bindInput);
+    await user.click(await button("Validate import (dry run)"));
+    expect(await screen.findByText("Validated 1 record set(s) (bind).")).toBeDefined();
+    await user.click(await button("Import records"));
+    expect(await screen.findByText("Imported 1 record set(s) (bind).")).toBeDefined();
+
+    // 5. Navigate to Records tab and verify Disabled badge + Comment, then edit metadata in RecordDialog.
+    await user.click(screen.getByRole("link", { name: "Records" }));
+    await screen.findByText(/rollout test/);
+    expect(screen.getByText("Disabled")).toBeDefined();
+    await user.click(await button("Edit canary A"));
+    const dialog = await inDialog("Edit canary A");
+    await user.click(
+      dialog.getByLabelText("Disable this record set (exclude from DNS, DNSSEC and AXFR)"),
+    );
+    await paste(user, dialog.getByLabelText("Weighted Round Robin weights"), "100");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+    // Re-open the pending draft and change ONLY TTL: pending weights + disabled toggle MUST be preserved!
+    await user.click(await button("Edit canary A"));
+    const dialog2 = await inDialog("Edit canary A");
+    await user.clear(dialog2.getByLabelText("TTL"));
+    await paste(user, dialog2.getByLabelText("TTL"), "120");
+    await user.click(dialog2.getByRole("button", { name: "Add to pending changes" }));
+    expect(screen.getByText("Weights: 100")).toBeDefined();
+    await user.click(await button("Save changes"));
+    await screen.findByText("1 change saved.");
+    expect(await screen.findByText("Weights: 100")).toBeDefined();
+
+    // Clear comment and weights on canary A and verify setAfter removes them from UI state!
+    await user.click(await button("Edit canary A"));
+    const dialog3 = await inDialog("Edit canary A");
+    await user.clear(dialog3.getByLabelText("Comment"));
+    await user.clear(dialog3.getByLabelText("Weighted Round Robin weights"));
+    await user.click(dialog3.getByRole("button", { name: "Add to pending changes" }));
+    await user.click(await button("Save changes"));
+    await screen.findByText("1 change saved.");
+    expect(screen.queryByText(/rollout test/)).toBeNull();
+    expect(screen.queryByText("Weights: 100")).toBeNull();
+
+    // 6. Clone zone to a new zone name.
+    await user.click(screen.getByRole("link", { name: "Settings" }));
+    await paste(user, await screen.findByLabelText("Clone to new zone name"), "cloned.example.org");
+    await user.click(await button("Clone zone"));
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/zones/cloned.example.org");
+    });
+  });
+
+  it("handles 412 conflict diffs, form resync, blank custom report_channel validation, and import warnings", async () => {
+    const { user } = await renderAs("admin", "/zones/example.org/settings");
+    await screen.findByRole("heading", { name: /Zone status/ });
+
+    // 1. Blank custom report_channel is rejected cleanly with inline field error.
+    await user.selectOptions(screen.getByLabelText("DNS error reporting (RFC 9567)"), "custom");
+    await paste(user, screen.getByLabelText("Report channel agent domain"), "   ");
+    await user.click(await button("Save protocol options"));
+    expect(screen.getByText("Enter a monitoring agent domain name.")).toBeDefined();
+
+    // 2. Concurrent change triggers 412 conflict showing current vs submitted <dl className="facts">,
+    // and clicking Read what is there now preserves touched values while showing current server values (D-04, D-01).
+    const cur = await api.zone("example.org", new AbortController().signal);
+    await api.setZoneOptions(cur, {
+      confine_to_zone: true,
+      report_channel: "agent.example.net",
+    });
+    await user.clear(screen.getByLabelText("Report channel agent domain"));
+    await paste(user, screen.getByLabelText("Report channel agent domain"), "mine.example.net");
+    await user.selectOptions(screen.getByLabelText("Confine answers to this zone"), "off");
+    await user.click(await button("Save protocol options"));
+    expect(await screen.findByText("Could not change DNS protocol options")).toBeDefined();
+    expect(screen.getByText("Current confine-to-zone")).toBeDefined();
+    expect(screen.getByText("Submitted confine-to-zone")).toBeDefined();
+    expect(screen.getByText("agent.example.net")).toBeDefined();
+    expect(screen.getByText("mine.example.net")).toBeDefined();
+
+    await user.click(await button("Read what is there now"));
+    await waitFor(() => {
+      expect(screen.queryByText("Could not change DNS protocol options")).toBeNull();
+    });
+    expect(screen.getByLabelText<HTMLSelectElement>("Confine answers to this zone").value).toBe(
+      "off",
+    );
+    expect(screen.getByLabelText<HTMLInputElement>("Report channel agent domain").value).toBe(
+      "mine.example.net",
+    );
+    expect(screen.getByText("Current value on the server: On")).toBeDefined();
+    expect(screen.getByText(/Current value on the server: agent\.example\.net/)).toBeDefined();
+    // Saving again directly succeeds with the preserved values without retyping.
+    await user.click(await button("Save protocol options"));
+    expect(await screen.findByText("DNS protocol options saved.")).toBeDefined();
+
+    // 2b. Unsaved routing edits survive sibling actions (Disable zone) and trigger useUnsaved guard (D-04).
+    await paste(user, screen.getByLabelText("Template zone"), "example.net");
+    await user.click(screen.getByRole("link", { name: "Zones" }));
+    const discard = await inDialog("Discard what was not saved?");
+    expect(discard.getByText("Settings for example.org")).toBeDefined();
+    await user.click(discard.getByRole("button", { name: "Keep editing" }));
+    await user.click(await button("Disable zone"));
+    expect(await screen.findByText("Zone disabled from DNS answers.")).toBeDefined();
+    expect(screen.getByLabelText<HTMLInputElement>("Template zone").value).toBe("example.net");
+    await user.click(await button("Save routing options"));
+    expect(await screen.findByText("Zone routing options saved.")).toBeDefined();
+
+    // 3. Import warnings (line, name, UTF-8 type via <Data>, message) are rendered after import (D-02).
+    const { transport } = transportModule;
+    vi.spyOn(transportModule, "transport").mockImplementation((path, init) => {
+      if (path.startsWith("/api/v1/zones/example.org/import") && init.method === "POST") {
+        return Promise.resolve(
+          Response.json({
+            format: "bind",
+            imported: 1,
+            skipped: 1,
+            dry_run: true,
+            warnings: [
+              {
+                line: 4,
+                name: "bad.example.org",
+                type: "TIPO-Ç",
+                message: "Skipped unsupported directive.",
+              },
+            ],
+          }),
+        );
+      }
+      return transport(path, init);
+    });
+    await paste(
+      user,
+      screen.getByLabelText("Zone file or JSON content"),
+      "ok 300 IN A 192.0.2.5\n",
+    );
+    await user.click(await button("Validate import (dry run)"));
+    expect(await screen.findByText("1 import warning")).toBeDefined();
+    expect(screen.getByText(/Line 4:/)).toBeDefined();
+    expect(screen.getByText("bad.example.org")).toBeDefined();
+    expect(screen.getByText("TIPO-Ç")).toBeDefined();
+    expect(screen.getByText(/Skipped unsupported directive\./)).toBeDefined();
+  });
+
+  it("validates strict UTC expires_at, renders <Time> on RecordsPage, and shows F10/F11 metadata in ReviewDialog and 412 conflicts", async () => {
+    vi.stubEnv("TZ", "Asia/Tokyo");
+    const { user } = await renderAs("editor", "/zones/example.net?name=www");
+    await user.click(await button("Edit www A"));
+    let dialog = await inDialog("Edit www A");
+
+    // D-09: Reject non-Z offset, > 40 chars, and 0001-01-01T00:00:00Z.
+    const expInput = dialog.getByLabelText<HTMLInputElement>("Expires at (UTC)");
+    for (const bad of [
+      "2027-01-01T00:00:00+02:00",
+      `2027-01-01T00:00:00.${"0".repeat(25)}Z`,
+      "0001-01-01T00:00:00Z",
+    ]) {
+      await user.clear(expInput);
+      await paste(user, expInput, bad);
+      await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+      expect(
+        dialog.getByText("Must be an RFC 3339 UTC timestamp, e.g. 2027-01-01T00:00:00Z."),
+      ).toBeDefined();
+    }
+
+    // Valid UTC timestamp + comment + disabled + weights + sync_ptr.
+    await user.clear(expInput);
+    await paste(user, expInput, "2027-01-01T00:00:00Z");
+    await paste(user, dialog.getByLabelText("Comment"), "planned rollout");
+    await user.click(
+      dialog.getByLabelText("Disable this record set (exclude from DNS, DNSSEC and AXFR)"),
+    );
+    await paste(user, dialog.getByLabelText("Weighted Round Robin weights"), "70, 30");
+    await user.click(
+      dialog.getByLabelText("Synchronize matching PTR records in hosted reverse zones"),
+    );
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+
+    // D-10: RecordsPage renders expires_at via <Time> (UTC beside browser time zone).
+    const wwwRow = row("www A");
+    const timeEl = wwwRow.getByText(/2027-01-01 09:00:00/).closest("time");
+    expect(timeEl?.getAttribute("datetime")).toBe("2027-01-01T00:00:00Z");
+    expect(timeEl?.textContent).toContain("UTC");
+
+    // D-10: ReviewDialog shows F10/F11 metadata changes.
+    await user.click(await button("Review"));
+    let review = await inDialog("Review pending changes");
+    expect(review.getByText("Disabled: off → on")).toBeDefined();
+    expect(review.getByText(/Comment:.*planned rollout/)).toBeDefined();
+    expect(review.getByText(/Expires at:/)).toBeDefined();
+    expect(review.getByText("Weights: 70, 30")).toBeDefined();
+    expect(review.getByText("Sync PTR: on")).toBeDefined();
+    expect(await seriousViolations(screen.getByRole("dialog"))).toEqual([]);
+    await user.click(review.getByRole("button", { name: "Close" }));
+
+    // Simulate concurrent metadata update by another operator -> 412 conflict shows metadata on BOTH sides
+    // in ReviewDialog and in RecordDialog's ConflictNotice.
+    const { items } = await api.rrsets(
+      "example.net",
+      { search: "www", type: "A" },
+      null,
+      new AbortController().signal,
+    );
+    const current = items[0];
+    if (current === undefined) throw new Error("missing www A");
+    await api.saveBatch("example.net", [
+      {
+        op: "put",
+        name: raw("www"),
+        type: "A",
+        version: current.version,
+        ttl: 900,
+        records: current.records.map(raw),
+        comment: "server side note",
+        expires_at: "2028-06-01T12:00:00Z",
+        weights: [50, 50],
+      },
+    ]);
+
+    await user.click(await button("Save changes"));
+    review = await inDialog("Review pending changes");
+    const mine = within(review.getByRole("region", { name: "Your value of www A" }));
+    const theirs = within(review.getByRole("region", { name: "Current value of www A" }));
+    expect(mine.getByText(/planned rollout/)).toBeDefined();
+    expect(mine.getByText("Weights: 70, 30")).toBeDefined();
+    expect(mine.getByText("Sync PTR: on")).toBeDefined();
+    expect(theirs.getByText(/server side note/)).toBeDefined();
+    expect(theirs.getByText("Weights: 50, 50")).toBeDefined();
+    expect(theirs.getByText(/2028-06-01/)).toBeDefined();
+
+    // ConflictNotice inside RecordDialog also renders the server's current metadata.
+    await user.click(mine.getByRole("button", { name: "Edit your value of www A" }));
+    dialog = await inDialog("Edit www A");
+    expect(dialog.getByText(/server side note/)).toBeDefined();
+    expect(dialog.getByText("Weights: 50, 50")).toBeDefined();
+    expect(dialog.getByText(/2028-06-01/)).toBeDefined();
+    await user.click(dialog.getByRole("button", { name: "Cancel" }));
+  });
+
+  it("renders Auto-PTR 412 conflict suffixes through <Data> and preserves Auto-PTR edits on read", async () => {
+    const { user, container } = await renderAs("admin", "/zones/2.0.192.in-addr.arpa/settings");
+    await user.click(
+      await screen.findByLabelText(
+        "Enable dynamic Auto-PTR synthesis (unsigned reverse zones only)",
+      ),
+    );
+    await paste(user, screen.getByLabelText("Auto-PTR suffix domain"), "mine\u200b.example.net");
+
+    const cur = await api.zone("2.0.192.in-addr.arpa", new AbortController().signal);
+    await api.setZoneOptions(cur, {
+      auto_ptr: { enabled: true, suffix: "theirs\u200b.example.net", ttl: 600 },
+    });
+
+    await user.click(await button("Save routing options"));
+    expect(await screen.findByText("Could not change routing options")).toBeDefined();
+    expect(screen.getByText("Current Auto-PTR")).toBeDefined();
+    expect(screen.getByText("Submitted Auto-PTR")).toBeDefined();
+    // Both current and submitted Auto-PTR suffixes pass through <Data>, marking U+200B visibly.
+    expect(
+      container.querySelectorAll('span.mark[data-mark="U+200B"]').length,
+    ).toBeGreaterThanOrEqual(2);
+
+    await user.click(await button("Read what is there now"));
+    await waitFor(() => {
+      expect(screen.queryByText("Could not change routing options")).toBeNull();
+    });
+    expect(screen.getByLabelText<HTMLInputElement>("Auto-PTR suffix domain").value).toBe(
+      "mine\u200b.example.net",
+    );
+  });
+
+  it("validates Auto-PTR TTL inline and displays prefix/separator through <Data> on 412 conflicts (D2-03)", async () => {
+    const sentOptions: unknown[] = [];
+    const { transport } = transportModule;
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      if (init.method === "PUT" && path.endsWith("/options")) {
+        sentOptions.push(JSON.parse(init.body as string));
+      }
+      return transport(path, init);
+    });
+
+    const { user, container } = await renderAs("admin", "/zones/2.0.192.in-addr.arpa/settings");
+    await user.click(
+      await screen.findByLabelText(
+        "Enable dynamic Auto-PTR synthesis (unsigned reverse zones only)",
+      ),
+    );
+    await paste(user, screen.getByLabelText("Auto-PTR suffix domain"), "isp.example.net");
+
+    const ttlInput = screen.getByLabelText<HTMLInputElement>("Auto-PTR TTL");
+    for (const bad of ["abc", "600s", "0", "-5", "2147483648"]) {
+      await user.clear(ttlInput);
+      await paste(user, ttlInput, bad);
+      await user.click(await button("Save routing options"));
+      expect(
+        screen.getByText("Auto-PTR TTL must be a whole number from 1 to 2147483647."),
+      ).toBeDefined();
+      expect(ttlInput.getAttribute("aria-invalid")).toBe("true");
+    }
+    expect(sentOptions).toHaveLength(0);
+
+    // Blank TTL falls back to default 3600 without error.
+    await user.clear(ttlInput);
+    await user.click(await button("Save routing options"));
+    expect(await screen.findByText("Zone routing options saved.")).toBeDefined();
+    expect(sentOptions.at(-1)).toMatchObject({
+      auto_ptr: { enabled: true, suffix: "isp.example.net", ttl: 3600 },
+    });
+
+    // Valid integer TTL is sent verbatim.
+    await user.clear(ttlInput);
+    await paste(user, ttlInput, "600");
+    await paste(user, screen.getByLabelText("Auto-PTR prefix"), "mine\u200b-");
+    await user.clear(screen.getByLabelText("Auto-PTR separator"));
+    await paste(user, screen.getByLabelText("Auto-PTR separator"), ".\u200b");
+
+    // Concurrent change altering only prefix and separator triggers 412 showing both through <Data>.
+    const cur = await api.zone("2.0.192.in-addr.arpa", new AbortController().signal);
+    await api.setZoneOptions(cur, {
+      auto_ptr: {
+        enabled: true,
+        suffix: "isp.example.net",
+        prefix: "srv\u200b-",
+        separator: "_\u200b",
+        ttl: 3600,
+      },
+    });
+
+    await user.click(await button("Save routing options"));
+    expect(await screen.findByText("Could not change routing options")).toBeDefined();
+    const facts = screen.getByText("Current Auto-PTR").closest("dl") as HTMLElement;
+    expect(facts.textContent).toContain("prefix srv");
+    expect(facts.textContent).toContain("separator _");
+    expect(facts.textContent).toContain("prefix mine");
+    expect(facts.textContent).toContain("separator .");
+    expect(facts.querySelectorAll('span.mark[data-mark="U+200B"]').length).toBeGreaterThanOrEqual(
+      4,
+    );
+
+    // Reading current state shows current prefix and separator in the disputed field hint too.
+    await user.click(await button("Read what is there now"));
+    await waitFor(() => {
+      expect(screen.queryByText("Could not change routing options")).toBeNull();
+    });
+    expect(screen.getByText(/Current value on the server:/).textContent).toContain("prefix srv");
+    expect(screen.getByText(/Current value on the server:/).textContent).toContain("separator _");
+    expect(await seriousViolations(container)).toEqual([]);
+
+    // Save now succeeds with TTL 600.
+    await user.click(await button("Save routing options"));
+    expect(await screen.findByText("Zone routing options saved.")).toBeDefined();
+    expect(sentOptions.at(-1)).toMatchObject({
+      auto_ptr: {
+        enabled: true,
+        suffix: "isp.example.net",
+        prefix: "mine\u200b-",
+        separator: ".\u200b",
+        ttl: 600,
+      },
+    });
+
+    // Invalid TTL followed by disabling Auto-PTR clears error and saves auto_ptr: null.
+    await user.clear(ttlInput);
+    await paste(user, ttlInput, "bad-ttl");
+    await user.click(await button("Save routing options"));
+    expect(
+      screen.getByText("Auto-PTR TTL must be a whole number from 1 to 2147483647."),
+    ).toBeDefined();
+    await user.click(
+      screen.getByLabelText("Enable dynamic Auto-PTR synthesis (unsigned reverse zones only)"),
+    );
+    await user.click(await button("Save routing options"));
+    expect(await screen.findByText("Zone routing options saved.")).toBeDefined();
+    expect(sentOptions.at(-1)).toMatchObject({ auto_ptr: null });
+  });
+
+  it("includes weights in batch PUT when A/AAAA records change IP or reorder with identical weights (D2-01)", async () => {
+    const sent: Trusted<Change>[] = [];
+    const { transport } = transportModule;
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      if (init.method === "POST" && path.endsWith("/batches")) {
+        sent.push(...(JSON.parse(init.body as string) as { changes: Trusted<Change>[] }).changes);
+      }
+      return transport(path, init);
+    });
+
+    const { user } = await renderAs("editor", "/zones/example.net?name=wrr");
+    await screen.findByRole("button", { name: "Add record set" });
+
+    // Create wrr A with ["192.0.2.1", "192.0.2.2"] and weights [90, 10].
+    await user.click(await button("Add record set"));
+    let dialog = await inDialog("New record set");
+    await paste(user, dialog.getByLabelText("Name"), "wrr");
+    await paste(user, dialog.getByLabelText("IPv4 address"), "192.0.2.1");
+    await user.click(dialog.getByRole("button", { name: "Add another record" }));
+    let [firstIp, secondIp] = dialog.getAllByLabelText("IPv4 address");
+    if (!firstIp || !secondIp) throw new Error("missing IPv4 fields");
+    await paste(user, secondIp, "192.0.2.2");
+    await paste(user, dialog.getByLabelText("Weighted Round Robin weights"), "90, 10");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+    await user.click(await button("Save changes"));
+    await screen.findByText("1 change saved.");
+    expect(sent.at(-1)).toMatchObject({
+      op: "put",
+      name: "wrr",
+      type: "A",
+      records: ["192.0.2.1", "192.0.2.2"],
+      weights: [90, 10],
+    });
+
+    // (a) Replace first IP 192.0.2.1 -> 192.0.2.9 while keeping weights "90, 10":
+    // payload MUST still include weights: [90, 10] so the backend runs AlignWeights,
+    // and canonical sorting + setAfter realign stored/shown weights to [10, 90].
+    await user.click(await button("Edit wrr A"));
+    dialog = await inDialog("Edit wrr A");
+    [firstIp, secondIp] = dialog.getAllByLabelText("IPv4 address");
+    if (!firstIp || !secondIp) throw new Error("missing IPv4 fields");
+    await user.clear(firstIp);
+    await paste(user, firstIp, "192.0.2.9");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+    await user.click(await button("Save changes"));
+    await screen.findByText("1 change saved.");
+    expect(sent.at(-1)).toMatchObject({
+      op: "put",
+      name: "wrr",
+      type: "A",
+      records: ["192.0.2.9", "192.0.2.2"],
+      weights: [90, 10],
+    });
+    expect(await screen.findByText("Weights: 10, 90")).toBeDefined();
+
+    // (b) Reorder canonical ["192.0.2.2", "192.0.2.9"] -> ["192.0.2.9", "192.0.2.2"] while keeping "10, 90":
+    // payload MUST still include weights: [10, 90], and after save weights realign to [90, 10].
+    await user.click(await button("Edit wrr A"));
+    dialog = await inDialog("Edit wrr A");
+    [firstIp, secondIp] = dialog.getAllByLabelText("IPv4 address");
+    if (!firstIp || !secondIp) throw new Error("missing IPv4 fields");
+    await user.clear(firstIp);
+    await paste(user, firstIp, "192.0.2.9");
+    await user.clear(secondIp);
+    await paste(user, secondIp, "192.0.2.2");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+    await user.click(await button("Save changes"));
+    await screen.findByText("1 change saved.");
+    expect(sent.at(-1)).toMatchObject({
+      op: "put",
+      name: "wrr",
+      type: "A",
+      records: ["192.0.2.9", "192.0.2.2"],
+      weights: [10, 90],
+    });
+    expect(await screen.findByText("Weights: 90, 10")).toBeDefined();
+  });
+
+  it("shows realigned weights immediately after save and preserves opposite concurrent edits during save (D3-01)", async () => {
+    const { transport } = transportModule;
+    let holdList = false;
+    const listReleases: (() => void)[] = [];
+    let holdBatch = false;
+    const batchReleases: (() => void)[] = [];
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      if (holdList && path.includes("/rrsets") && (init.method ?? "GET") === "GET") {
+        await new Promise<void>((resolve) => {
+          listReleases.push(resolve);
+        });
+      }
+      const response = await transport(path, init);
+      if (holdBatch && path.endsWith("/batches") && init.method === "POST") {
+        await new Promise<void>((resolve) => {
+          batchReleases.push(resolve);
+        });
+      }
+      return response;
+    });
+    const releaseAll = (list: (() => void)[]) => {
+      while (list.length > 0) list.shift()?.();
+    };
+
+    const { user } = await renderAs("editor", "/zones/example.net?name=wrr");
+    await screen.findByRole("button", { name: "Add record set" });
+
+    // 1. IPv4: save ["192.0.2.9", "192.0.2.2"] with [90, 10] while list reload is held.
+    // setAfter must align optimistic/post-save weights to [10, 90] matching canonical ["192.0.2.2", "192.0.2.9"].
+    await user.click(await button("Add record set"));
+    let dialog = await inDialog("New record set");
+    await paste(user, dialog.getByLabelText("Name"), "wrr4");
+    await paste(user, dialog.getByLabelText("IPv4 address"), "192.0.2.9");
+    await user.click(dialog.getByRole("button", { name: "Add another record" }));
+    let [, secondField] = dialog.getAllByLabelText("IPv4 address");
+    if (!secondField) throw new Error("missing IPv4 field");
+    await paste(user, secondField, "192.0.2.2");
+    await paste(user, dialog.getByLabelText("Weighted Round Robin weights"), "90, 10");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+
+    holdList = true;
+    await user.click(await button("Save changes"));
+    await screen.findByText("1 change saved.");
+    expect(row("wrr4 A").getByText("Weights: 10, 90")).toBeDefined();
+    holdList = false;
+    releaseAll(listReleases);
+
+    // 2. IPv6: save ["2001:db8::2", "2001:0db8::1"] with [80, 20] while list reload is held.
+    await user.click(await button("Add record set"));
+    dialog = await inDialog("New record set");
+    await paste(user, dialog.getByLabelText("Name"), "wrr6");
+    await user.selectOptions(dialog.getByLabelText("Type"), "AAAA");
+    await paste(user, dialog.getByLabelText("IPv6 address"), "2001:db8::2");
+    await user.click(dialog.getByRole("button", { name: "Add another record" }));
+    [, secondField] = dialog.getAllByLabelText("IPv6 address");
+    if (!secondField) throw new Error("missing IPv6 field");
+    await paste(user, secondField, "2001:0db8::1");
+    await paste(user, dialog.getByLabelText("Weighted Round Robin weights"), "80, 20");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+
+    holdList = true;
+    await user.click(await button("Save changes"));
+    await screen.findByText("1 change saved.");
+    expect(row("wrr6 AAAA").getByText("Weights: 20, 80")).toBeDefined();
+    holdList = false;
+    releaseAll(listReleases);
+
+    // 3. Concurrent edit during save: Draft 1 submits ["192.0.2.9", "192.0.2.2"] with [10, 90] (so .2=90, .9=10);
+    // while in flight, Draft 2 edits to ["192.0.2.2", "192.0.2.9"] with [10, 90] (so .2=10, .9=90).
+    // When Draft 1 settles, Draft 2 must stay pending (not discarded!) and save [10, 90] on the server.
+    await user.click(await button("Edit wrr4 A"));
+    dialog = await inDialog("Edit wrr4 A");
+    let [firstIp, secondIp] = dialog.getAllByLabelText("IPv4 address");
+    if (!firstIp || !secondIp) throw new Error("missing IPv4 fields");
+    await user.clear(firstIp);
+    await paste(user, firstIp, "192.0.2.9");
+    await user.clear(secondIp);
+    await paste(user, secondIp, "192.0.2.2");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+
+    holdBatch = true;
+    await user.click(await button("Save changes"));
+    await waitFor(() => {
+      expect(batchReleases).toHaveLength(1);
+    });
+
+    // While Draft 1 is in flight, create Draft 2 with opposite IP order and weights "10, 90".
+    await user.click(await button("Edit wrr4 A"));
+    dialog = await inDialog("Edit wrr4 A");
+    [firstIp, secondIp] = dialog.getAllByLabelText("IPv4 address");
+    if (!firstIp || !secondIp) throw new Error("missing IPv4 fields");
+    await user.clear(firstIp);
+    await paste(user, firstIp, "192.0.2.2");
+    await user.clear(secondIp);
+    await paste(user, secondIp, "192.0.2.9");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+
+    // Release Draft 1 save: Draft 2 must survive as 1 pending change!
+    holdBatch = false;
+    releaseAll(batchReleases);
+    await screen.findByText("1 change saved.");
+    expect(await screen.findByText("1 pending change")).toBeDefined();
+
+    // Save Draft 2 and verify final server weights are [10, 90] for ["192.0.2.2", "192.0.2.9"].
+    await user.click(await button("Save changes"));
+    await waitFor(() => {
+      expect(screen.queryByText("1 pending change")).toBeNull();
+    });
+    const { items } = await api.rrsets(
+      "example.net",
+      { search: "wrr4", type: "A" },
+      null,
+      new AbortController().signal,
+    );
+    expect(items[0]?.records.map(raw)).toEqual(["192.0.2.2", "192.0.2.9"]);
+    expect(items[0]?.weights).toEqual([10, 90]);
+  });
+
+  it("edits empty TXT, multi-string TXT in text mode, and CAA > 255 bytes without corruption", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net?name=txtcheck");
+    await screen.findByRole("button", { name: "Add record set" });
+
+    // 1. Add empty TXT "" and multi-string TXT in text mode.
+    await user.click(await button("Add record set"));
+    let dialog = await inDialog("New record set");
+    await paste(user, dialog.getByLabelText("Name"), "txtcheck");
+    await user.selectOptions(dialog.getByLabelText("Type"), "TXT");
+    await user.click(dialog.getByLabelText("Edit as text"));
+    await paste(user, dialog.getByLabelText("One record per line"), '""\n"part1" "part2"');
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+    await user.click(await button("Save changes"));
+    await screen.findByText("1 change saved.");
+    expect(await screen.findByText('""')).toBeDefined();
+    expect(screen.getByText('"part1" "part2"')).toBeDefined();
+
+    // Re-opening preserves both records without dropping empty TXT "".
+    await user.click(await button("Edit txtcheck TXT"));
+    dialog = await inDialog("Edit txtcheck TXT");
+    await user.click(dialog.getByLabelText("Edit as text"));
+    expect(dialog.getByLabelText<HTMLTextAreaElement>("One record per line").value).toBe(
+      '""\n"part1" "part2"',
+    );
+    await user.click(dialog.getByRole("button", { name: "Cancel" }));
+
+    // 2. Add a CAA record with value > 255 bytes: kept as a single quoted string.
+    const longCaa = `https://ca.example.org/p/${"z".repeat(260)}`;
+    await user.click(await button("Add record set"));
+    dialog = await inDialog("New record set");
+    await paste(user, dialog.getByLabelText("Name"), "txtcheck");
+    await user.selectOptions(dialog.getByLabelText("Type"), "CAA");
+    await paste(user, dialog.getByLabelText("Value"), longCaa);
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+    await user.click(await button("Save changes"));
+    await screen.findByText("1 change saved.");
+    const { items } = await api.rrsets(
+      "example.net",
+      { search: "txtcheck", type: "CAA" },
+      null,
+      new AbortController().signal,
+    );
+    expect(items[0]?.records).toEqual([`0 issue "${longCaa}"`]);
   });
 });

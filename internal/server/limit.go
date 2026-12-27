@@ -61,6 +61,13 @@ const (
 const (
 	limitSets = 8 << 10 // sets of the table
 	limitWays = 8       // entries of each set
+
+	// rrlTransitionLogBurst is the maximum burst of RRL block/unblock transition service log
+	// records emitted per limiter before global anti-flood rate limiting kicks in.
+	rrlTransitionLogBurst = 16
+	// rrlTransitionLogRate is the sustained refill rate (events per second) for RRL
+	// block/unblock transition service log records.
+	rrlTransitionLogRate = 2
 )
 
 // verdict is what to do with an answer.
@@ -79,10 +86,12 @@ type limiter struct {
 	exempt []netip.Prefix
 	now    func() time.Time
 	start  time.Time
-	seed   maphash.Seed // random, so that no one can choose the set
-	log    Logger       // optional; logs only block/unblock state transitions (F16, D-0063)
-	equal  rateTable    // by network, category, name and response code
-	all    rateTable    // by network
+	seed   maphash.Seed   // random, so that no one can choose the set
+	log    Logger         // optional; logs only block/unblock state transitions (F16, D-0063)
+	logLim logTokenBucket // global anti-flood cap on transition logs across all source networks
+	logSup atomic.Int64   // suppressed transition logs since the last emitted record
+	equal  rateTable      // by network, category, name and response code
+	all    rateTable      // by network
 
 	truncated, dropped atomic.Uint64
 }
@@ -125,12 +134,17 @@ func newLimiter(equal, all int, exempt []netip.Prefix, now func() time.Time) *li
 }
 
 func newLimiterWithLogger(equal, all int, exempt []netip.Prefix, now func() time.Time, logger Logger) *limiter {
-	l := &limiter{now: now, start: now(), seed: maphash.MakeSeed(), log: logger, equal: newRateTable(equal), all: newRateTable(all)}
+	l := &limiter{
+		now:    now,
+		start:  now(),
+		seed:   maphash.MakeSeed(),
+		log:    logger,
+		logLim: newLogTokenBucket(rrlTransitionLogBurst, rrlTransitionLogRate),
+		equal:  newRateTable(equal),
+		all:    newRateTable(all),
+	}
 	for _, p := range exempt {
-		if a := p.Addr(); a.Is4In6() && p.Bits() >= 96 { // the sources are compared as IPv4
-			p = netip.PrefixFrom(a.Unmap(), p.Bits()-96)
-		}
-		l.exempt = append(l.exempt, p)
+		l.exempt = append(l.exempt, normalizePrefix(p))
 	}
 	return l
 }
@@ -192,6 +206,11 @@ func (l *limiter) logTransition(tr rrlTransition, source netip.Addr, r *Reply, e
 	if l.log == nil {
 		return
 	}
+	if !l.logLim.allow(l.now()) {
+		l.logSup.Add(1)
+		return
+	}
+	suppressed := l.logSup.Swap(0)
 	netPrefix := sourceNetwork(source, 24).String()
 	action := "unblock"
 	level := log.LevelInfo
@@ -200,7 +219,7 @@ func (l *limiter) logTransition(tr rrlTransition, source netip.Addr, r *Reply, e
 		level = log.LevelWarn
 	}
 	qps := int(ewma >> 8)
-	var fields [6]log.Field
+	var fields [7]log.Field
 	f := append(fields[:0],
 		log.String("action", action),
 		log.String("scope", scope),
@@ -210,6 +229,9 @@ func (l *limiter) logTransition(tr rrlTransition, source netip.Addr, r *Reply, e
 	)
 	if !r.Name.IsRoot() {
 		f = append(f, log.String("name", plainName(r.Name.Lower())))
+	}
+	if suppressed > 0 {
+		f = append(f, log.Int64("not_logged", suppressed))
 	}
 	l.log.Log(log.TypeService, level, "DNS response rate limit "+action, f...)
 }

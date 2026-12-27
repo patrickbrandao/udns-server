@@ -168,7 +168,9 @@ compare_case "compare, one in 500 messages over UDP without an answer" "asked ag
 	}/'
 # The client looks for the answer of its query, and would leave out any other message.
 compare_case "compare, each answer over UDP sent twice" "over udp, a message that no query waited for:" \
-	internal/server/listen.go 's/^		_, _, _ = c.WriteMsgUDPAddrPort(reply.Message, source, from)$/&\
+	internal/server/listen.go 's/^			k, werr := bc\.WriteBatch(outMsgs\[sent:\])$/			_, _ = bc.WriteBatch(outMsgs[sent:])\
+&/
+s/^	if _, _, err := c\.WriteMsgUDPAddrPort(reply\.Message, source, from); err == nil {$/	_, _, _ = c.WriteMsgUDPAddrPort(reply.Message, source, from)\
 &/'
 compare_case "compare, answers that take long" "answers took 2s or more, and " \
 	"$respond" 's/^func (r \*Responder) Respond(.*{$/var planted atomic.Int64\
@@ -193,7 +195,7 @@ func (p planted) Read(b []byte) (int, error) {\
 &/
 	s/io.ReadFull(c.stream, /io.ReadFull(planted{c}, /'
 compare_case "compare, DO missing from the answers over TCP" "udns: *.deeper.toalias.example. A over tcp-do: EDNS {size:1232 version:0 do:false" \
-	"$respond" 's/DO: a.query.EDNS.DO}/DO: a.query.EDNS.DO \&\& !a.tcp}/'
+	"$respond" 's/SetEDNSInline(MaxUDPSize, a.query.EDNS.DO,/SetEDNSInline(MaxUDPSize, a.query.EDNS.DO \&\& !a.tcp,/'
 compare_case "compare, REFUSED for RRSIG" "bind: *.wild.example.: rcode,aa,authority: RRSIG over edns edns-900 tcp tcp-do udp" \
 	"$respond" 's/q.Type == dns.TypeAXFR/q.Type == dns.TypeRRSIG, &/'
 # Several defects in each run, which takes most of a minute: each of the lines is of one of them.
@@ -266,7 +268,7 @@ ldns-verify-zone: whole zones: example.: refused" \
 	}/'
 validate_case "validate, DS that does not wait for the TTL of the zone" "wrong answers during the life of a zone
 validation failure" \
-	internal/server/waits.go 's/wait{total: duration(k.ZoneTTL), /wait{total: 0, /'
+	internal/server/waits.go 's/wait{total: total, counting: allViewsSignWith(all, z, k)}/wait{total: 0 * total, counting: allViewsSignWith(all, z, k)}/'
 validate_case "validate, change of key that does not wait for the TTL of the DS" "wrong answers during the life of a zone
 validation failure" \
 	internal/store/dnssec.go 's/return time.Duration(f.TTL)\*time.Second + time.Duration(f.KeyTTL)\*time.Second/return time.Duration(f.KeyTTL) * time.Second/'
@@ -302,10 +304,10 @@ crash_case "crash, batch divided in two transactions" "is not recorded, and yet 
 	internal/store/apply.go 's/^func (a \*applier) settle() error {$/&\
 	_, _ = a.t.exec("COMMIT; BEGIN IMMEDIATE")/'
 crash_case "crash, batch confirmed before it is written" "no transaction was committed for it" \
-	internal/store/store.go 's/^	return s.write(ctx, fn)$/	result := make(chan error, 2)\
+	internal/store/store.go 's/^	return s.write(ctx, s.inTurn(fn))$/	result := make(chan error, 2)\
 	go func() {\
 		result <- s.write(context.WithoutCancel(ctx), func(t *txn) error {\
-			err := fn(t)\
+			err := s.inTurn(fn)(t)\
 			if err == nil {\
 				result <- nil\
 				time.Sleep(time.Second)\
@@ -337,7 +339,7 @@ crash_case "crash, change that is not kept in reserve" "the table reserve does n
 crash_case "crash, private part that did not arrive and is not marked" "the table item has another private_missing" \
 	internal/store/apply.go 's/r.private, r.missing, r.on.Zone/r.private, false, r.on.Zone/'
 crash_case "crash, sets of a deleted zone that are not in the history" "the table dropped_rrset does not have" \
-	internal/store/apply.go 's/ AND version < ?3 AND value IS NOT NULL"/ AND version < ?3 AND value IS NOT NULL AND 0"/'
+	internal/store/apply.go 's/ AND version < ?\([23]\) AND value IS NOT NULL"/ AND version < ?\1 AND value IS NOT NULL AND 0"/'
 crash_case "crash, zone or account that does not know of its deletion" "the table item has another floor" \
 	internal/store/apply.go 's/r.floor.bytes(), r.created.bytes()/Version{}.bytes(), r.created.bytes()/'
 
@@ -347,7 +349,7 @@ crash_case "crash, deletion of a zone that does not clean the reserve" "(differe
 crash_case "crash, deletion of an account that does not clean the reserve" "(differences in the tables: " \
 	internal/store/apply.go '/DELETE FROM reserve WHERE "+scope+" AND account_created < ?"/d'
 crash_case "crash, deletion of a zone that leaves its TSIG keys and permissions" "the table item has" \
-	internal/store/apply.go "s/DELETE FROM item WHERE kind IN ('dnssec-key', 'tsig-key', 'permission')/DELETE FROM item WHERE kind IN ('dnssec-key')/"
+	internal/store/apply.go "s/DELETE FROM item WHERE kind IN ('dnssec-key', 'dnssec', 'tsig-key', 'permission')/DELETE FROM item WHERE kind IN ('dnssec-key', 'dnssec')/"
 crash_case "crash, full reserve that is not filled again" "the table reserve does not have" \
 	internal/store/apply.go 's/range full {/range full[:0] {/'
 # Two sets of a name that cannot be together, when one goes away with the zone that had it, and at the top of a zone.
@@ -361,7 +363,8 @@ crash_case "crash, batch of another source" "its source is" \
 crash_case "crash, batch of another time" "its time is" \
 	internal/store/apply.go 's/string(b.Source), b.Time.UnixMilli())/string(b.Source), b.Time.UnixMilli()+1)/'
 crash_case "crash, change without the previous value" "has the previous value nothing, not" \
-	internal/store/apply.go 's/c.value, c.previous, c.PreviousVersion/c.value, []byte(nil), c.PreviousVersion/'
+	internal/store/apply.go 's/c.value, c.meta, c.previous, c.previousMeta, c.PreviousVersion/c.value, c.meta, []byte(nil), c.previousMeta, c.PreviousVersion/
+s/c.value, c.previous, c.PreviousVersion/c.value, []byte(nil), c.PreviousVersion/'
 crash_case "crash, deletion of a zone without the newest version seen" "newest version seen of the zone was 00000000000000000000000000000000, not" \
 	internal/store/apply.go 's/c.PrivateOmitted, c.Seen.bytes()/c.PrivateOmitted, Version{}.bytes()/'
 crash_case "crash, every change marked as out of a full reserve" "(displaced), and it did" \

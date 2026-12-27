@@ -247,7 +247,7 @@ func TestHashCollision(t *testing.T) {
 	zone := newZone(t, name, setsOf(t, name, soaLine+"a A 192.0.2.1\nb MX 1 a\nc TYPE1000 \\# 0\nc A 192.0.2.1\nd.e AAAA 2001:db8::1\n"), config)
 	for buckets := range 4 {
 		count := 0
-		s, err := start(zone, config, nil, nil, func(dns.Name) (h hash) {
+		s, err := start(zone, config, StartOptions{}, nil, func(dns.Name) (h hash) {
 			count++
 			h[0] = byte(count % (buckets + 1) & 0xff)
 			return h
@@ -287,6 +287,11 @@ func TestStartErrors(t *testing.T) {
 	withA := func(d Denial) *dns.Zone { return newZone(t, name, sets, Config{d, []*PrivateKey{a}}) }
 	dnskey, err := ApexSets(name, 1, NSEC, a.Public())
 	must(t, err)
+	edKey, err := GenerateKeyWithAlgorithm(AlgED25519, 0)
+	must(t, err)
+	diffAlgDNSKEY, err := ApexSets(name, 1, NSEC, a.Public(), edKey.Public())
+	must(t, err)
+	withDiffAlgPub, _ := dns.NewZone(name, append(setsOf(t, name, soaLine+"a A 192.0.2.1\n"), diffAlgDNSKEY...))
 	salted, _ := dns.NewZone(name, append(setsOf(t, name, soaLine+"@ NSEC3PARAM 1 0 0 00\n"), dnskey...))
 	long := mustName(t, strings.Repeat(strings.Repeat("a", 60)+".", 3)+strings.Repeat("a", 36)+".a")
 	longest := mustName(t, strings.Repeat(strings.Repeat("a", 60)+".", 3)+strings.Repeat("a", 35)+".a")
@@ -304,6 +309,7 @@ func TestStartErrors(t *testing.T) {
 	}{
 		{"no key", withA(NSEC3), Config{}, ErrNoKey},
 		{"a key that is not published", withA(NSEC3), Config{NSEC3, []*PrivateKey{a, b}}, ErrApex},
+		{"published DNSKEY algorithm without signing key (RFC 4035 §2.2)", withDiffAlgPub, Config{NSEC, []*PrivateKey{a}}, ErrApex},
 		{"no DNSKEY", plain, Config{NSEC, []*PrivateKey{a}}, ErrApex},
 		{"no NSEC3PARAM", withA(NSEC), Config{NSEC3, []*PrivateKey{a}}, ErrApex},
 		{"NSEC3PARAM with NSEC", withA(NSEC3), Config{NSEC, []*PrivateKey{a}}, ErrApex},

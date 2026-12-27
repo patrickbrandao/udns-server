@@ -1,13 +1,16 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -16,6 +19,8 @@ import (
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/dnssec"
+	"github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
@@ -377,12 +382,328 @@ func TestF16SemanticRRLWaterTortureAndLogTransitions(t *testing.T) {
 	}
 }
 
+func TestF16RRLTransitionLogRateLimit(t *testing.T) {
+	zones := testZones(t).Zones()
+	z := zones.Find(f16MustName(t, "example."), dns.TypeSOA)
+
+	triggerBlock := func(lim *limiter, src netip.Addr, qname dns.Name) {
+		rep := Reply{
+			Zone:     z,
+			Name:     qname,
+			RCode:    dns.RCodeNXDomain,
+			category: rrlNXDomain,
+		}
+		// Equal limit = 5/s: 6 checks trigger exactly one block transition for this /24.
+		for range 6 {
+			lim.check(src, &rep)
+		}
+	}
+
+	net24 := func(idx int) netip.Addr {
+		return netip.AddrFrom4([4]byte{10, byte((idx >> 8) & 0xff), byte(idx & 0xff), 1})
+	}
+
+	t.Run("500 distinct /24 networks capped at burst 16 with not_logged after clock advance", func(t *testing.T) {
+		clock := &sharedClock{t: time.Unix(1_800_000_000, 0).UTC()}
+		out := &logs{}
+		lim := newLimiterWithLogger(5, 0, nil, clock.now, out)
+		qname := f16MustName(t, "water-torture-flood.example.")
+
+		// 500 distinct /24 networks enter blocked state in the same second.
+		for i := range 500 {
+			triggerBlock(lim, net24(i), qname)
+		}
+
+		out.mu.Lock()
+		lines := slices.Clone(out.lines)
+		out.mu.Unlock()
+		if len(lines) != rrlTransitionLogBurst {
+			t.Fatalf("500 /24 flood emitted %d lines, want %d", len(lines), rrlTransitionLogBurst)
+		}
+		for i, line := range lines {
+			if !strings.Contains(line, "DNS response rate limit block") {
+				t.Fatalf("line %d missing block message: %q", i, line)
+			}
+			if strings.Contains(line, "not_logged=") {
+				t.Fatalf("burst line %d unexpectedly carried not_logged: %q", i, line)
+			}
+		}
+		if got := lim.logSup.Load(); got != 500-rrlTransitionLogBurst {
+			t.Fatalf("logSup after 500 /24 flood = %d, want %d", got, 500-rrlTransitionLogBurst)
+		}
+
+		// Backward clock step must not grant extra tokens or stall subsequent refills.
+		clock.add(-5 * time.Second)
+		for i := 500; i < 510; i++ {
+			triggerBlock(lim, net24(i), qname)
+		}
+		out.mu.Lock()
+		afterBack := len(out.lines)
+		out.mu.Unlock()
+		if afterBack != rrlTransitionLogBurst {
+			t.Fatalf("backward clock jump emitted lines: got %d, want %d", afterBack, rrlTransitionLogBurst)
+		}
+		if got := lim.logSup.Load(); got != 510-rrlTransitionLogBurst {
+			t.Fatalf("logSup after backward clock step = %d, want %d", got, 510-rrlTransitionLogBurst)
+		}
+
+		// Advancing clock by 1 second refills exactly 2 tokens (rate = 2/s).
+		clock.add(time.Second)
+		for i := 510; i < 530; i++ {
+			triggerBlock(lim, net24(i), qname)
+		}
+		out.mu.Lock()
+		lines = slices.Clone(out.lines)
+		out.mu.Unlock()
+		wantAfter1s := rrlTransitionLogBurst + rrlTransitionLogRate
+		if len(lines) != wantAfter1s {
+			t.Fatalf("after +1s refill emitted %d lines, want %d", len(lines), wantAfter1s)
+		}
+		wantSup := fmt.Sprintf("not_logged=%v", log.Int64("not_logged", 510-rrlTransitionLogBurst))
+		if !strings.Contains(lines[rrlTransitionLogBurst], wantSup) {
+			t.Fatalf("first refilled line missing %q: %q", wantSup, lines[rrlTransitionLogBurst])
+		}
+		if strings.Contains(lines[rrlTransitionLogBurst+1], "not_logged=") {
+			t.Fatalf("second refilled line unexpectedly carried not_logged: %q", lines[rrlTransitionLogBurst+1])
+		}
+		if got := lim.logSup.Load(); got != 20-rrlTransitionLogRate {
+			t.Fatalf("logSup after +1s burst = %d, want %d", got, 20-rrlTransitionLogRate)
+		}
+
+		// Full refill after +10s caps credit at burst = 16 and reports pending suppressed count.
+		clock.add(10 * time.Second)
+		for i := 530; i < 555; i++ {
+			triggerBlock(lim, net24(i), qname)
+		}
+		out.mu.Lock()
+		lines = slices.Clone(out.lines)
+		out.mu.Unlock()
+		wantAfterFull := wantAfter1s + rrlTransitionLogBurst
+		if len(lines) != wantAfterFull {
+			t.Fatalf("after full refill emitted %d lines, want %d", len(lines), wantAfterFull)
+		}
+		wantRefillSup := fmt.Sprintf("not_logged=%v", log.Int64("not_logged", 18))
+		if !strings.Contains(lines[wantAfter1s], wantRefillSup) {
+			t.Fatalf("post-refill line missing %q: %q", wantRefillSup, lines[wantAfter1s])
+		}
+		if got := lim.logSup.Load(); got != 25-rrlTransitionLogBurst {
+			t.Fatalf("logSup after full refill burst = %d, want %d", got, 25-rrlTransitionLogBurst)
+		}
+	})
+
+	t.Run("concurrent workers are race-free and conserve suppressed count", func(t *testing.T) {
+		ctx := t.Context()
+		clock := &sharedClock{t: time.Unix(1_800_000_000, 0).UTC()}
+		var logBuf syncBuffer
+		logger, err := log.New(log.Options{
+			Server:  "ns-rrl-conc",
+			Service: []log.Destination{log.DestStdout},
+			Stdout:  &logBuf,
+			Now:     clock.now,
+		})
+		if err != nil {
+			t.Fatalf("log.New: %v", err)
+		}
+		defer func() { _ = logger.Shutdown(ctx) }()
+
+		lim := newLimiterWithLogger(5, 20, nil, clock.now, logger)
+		qname := f16MustName(t, "concurrent-rrl.example.")
+
+		const workers = 8
+		const perWorker = 64
+		var wg sync.WaitGroup
+		for w := range workers {
+			wg.Add(1)
+			go func(worker int) {
+				defer wg.Done()
+				base := worker * perWorker
+				for i := range perWorker {
+					src := net24(base + i)
+					if i%2 == 0 {
+						triggerBlock(lim, src, qname)
+					} else {
+						rep := Reply{Zone: z, Name: qname, RCode: dns.RCodeNXDomain, category: rrlNXDomain}
+						for range 6 {
+							pc, ok := lim.preAllow(src)
+							if ok {
+								lim.checkPreCharged(src, &rep, pc)
+							}
+						}
+					}
+				}
+			}(w)
+		}
+		wg.Wait()
+
+		const totalFirstWave = workers * perWorker
+		if gotSup := lim.logSup.Load(); gotSup != totalFirstWave-rrlTransitionLogBurst {
+			t.Fatalf("concurrent wave 1 logSup = %d, want %d", gotSup, totalFirstWave-rrlTransitionLogBurst)
+		}
+
+		// Second concurrent wave after +1s refills 2 tokens and reports all suppressed transitions.
+		clock.add(time.Second)
+		const perWorkerWave2 = 8
+		for w := range workers {
+			wg.Add(1)
+			go func(worker int) {
+				defer wg.Done()
+				base := totalFirstWave + worker*perWorkerWave2
+				for i := range perWorkerWave2 {
+					triggerBlock(lim, net24(base+i), qname)
+				}
+			}(w)
+		}
+		wg.Wait()
+
+		if err := logger.Shutdown(ctx); err != nil {
+			t.Fatalf("logger.Shutdown: %v", err)
+		}
+
+		type jsonRec struct {
+			Msg       string `json:"msg"`
+			NotLogged int64  `json:"not_logged"`
+		}
+		var lineCount int
+		var reportedSup int64
+		for line := range strings.SplitSeq(strings.TrimSpace(logBuf.String()), "\n") {
+			if line == "" {
+				continue
+			}
+			var rec jsonRec
+			if err := json.Unmarshal([]byte(line), &rec); err != nil {
+				t.Fatalf("invalid JSON line %q: %v", line, err)
+			}
+			if rec.Msg != "DNS response rate limit block" {
+				t.Fatalf("unexpected log msg %q", rec.Msg)
+			}
+			lineCount++
+			reportedSup += rec.NotLogged
+		}
+		wantTotalLines := rrlTransitionLogBurst + rrlTransitionLogRate
+		if lineCount != wantTotalLines {
+			t.Fatalf("concurrent wave 2 total lines = %d, want %d", lineCount, wantTotalLines)
+		}
+
+		const totalTransitions = totalFirstWave + workers*perWorkerWave2
+		wantSupTotal := int64(totalTransitions - wantTotalLines)
+		if gotSupTotal := reportedSup + lim.logSup.Load(); gotSupTotal != wantSupTotal {
+			t.Fatalf("conserved suppressed count = %d (reported=%d + pending=%d), want %d",
+				gotSupTotal, reportedSup, lim.logSup.Load(), wantSupTotal)
+		}
+	})
+
+	t.Run("fileSink preserves TypeSecurity records under RRL transition flood", func(t *testing.T) {
+		ctx := t.Context()
+		logDir := t.TempDir()
+		clock := &sharedClock{t: time.Unix(1_800_000_000, 0).UTC()}
+
+		// MaxSize 64 KiB (segment size ~6.4 KiB): without global rate limiting, 500 RRL transition
+		// lines (~260 B each = ~130 KiB) would rotate service.log >20 times and delete the rotated
+		// file holding the TypeSecurity record (D-0053). With burst=16 and rate=2/s, total output
+		// stays ~4.8 KiB (< segment size), so service.log is neither rotated nor pruned.
+		logger, err := log.New(log.Options{
+			Server:  "ns-rrl-040",
+			Service: []log.Destination{log.DestFile},
+			File: log.FileOptions{
+				Dir:     logDir,
+				MaxSize: 64 << 10,
+			},
+			Now: clock.now,
+		})
+		if err != nil {
+			t.Fatalf("log.New: %v", err)
+		}
+		defer func() { _ = logger.Shutdown(ctx) }()
+
+		logger.Log(log.TypeSecurity, log.LevelWarn, "login failed",
+			log.String("user", "audit-admin-040"),
+			log.String("reason", "invalid credentials"),
+		)
+
+		lim := newLimiterWithLogger(5, 0, nil, clock.now, logger)
+		qname := f16MustName(t, "long-subdomain-for-flood-size-regression.example.")
+		for i := range 500 {
+			triggerBlock(lim, net24(i), qname)
+		}
+		clock.add(time.Second)
+		for i := 500; i < 550; i++ {
+			triggerBlock(lim, net24(i), qname)
+		}
+
+		if err := logger.Shutdown(ctx); err != nil {
+			t.Fatalf("logger.Shutdown: %v", err)
+		}
+		for _, ds := range logger.Stats().Destinations {
+			if ds.Failed != 0 || ds.Dropped != 0 {
+				t.Fatalf("unexpected log destination loss: %+v", ds)
+			}
+		}
+
+		entries, err := os.ReadDir(logDir)
+		if err != nil {
+			t.Fatalf("ReadDir: %v", err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "service-") && strings.HasSuffix(e.Name(), ".log") {
+				t.Fatalf("RRL transition flood unexpectedly rotated service.log into %s", e.Name())
+			}
+		}
+
+		raw, err := os.ReadFile(filepath.Join(logDir, "service.log"))
+		if err != nil {
+			t.Fatalf("ReadFile(service.log): %v", err)
+		}
+		type diskRec struct {
+			Type      string `json:"type"`
+			Level     string `json:"level"`
+			Msg       string `json:"msg"`
+			User      string `json:"user"`
+			Reason    string `json:"reason"`
+			Action    string `json:"action"`
+			NotLogged int64  `json:"not_logged"`
+		}
+		var secFound bool
+		var rrlCount int
+		var sawNotLogged int64
+		for line := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
+			if line == "" {
+				continue
+			}
+			var rec diskRec
+			if err := json.Unmarshal([]byte(line), &rec); err != nil {
+				t.Fatalf("invalid JSON in service.log (%q): %v", line, err)
+			}
+			if rec.Type == "security" && rec.Msg == "login failed" && rec.User == "audit-admin-040" && rec.Reason == "invalid credentials" {
+				secFound = true
+			}
+			if rec.Type == "service" && rec.Msg == "DNS response rate limit block" && rec.Action == "block" {
+				rrlCount++
+				if rec.NotLogged > 0 {
+					sawNotLogged += rec.NotLogged
+				}
+			}
+		}
+		if !secFound {
+			t.Fatalf("TypeSecurity record was lost from service.log:\n%s", string(raw))
+		}
+		wantRRL := rrlTransitionLogBurst + rrlTransitionLogRate
+		if rrlCount != wantRRL {
+			t.Fatalf("RRL block log count in service.log = %d, want %d", rrlCount, wantRRL)
+		}
+		if wantNotLogged := int64(500 - rrlTransitionLogBurst); sawNotLogged != wantNotLogged {
+			t.Fatalf("not_logged recorded in service.log = %d, want %d", sawNotLogged, wantNotLogged)
+		}
+	})
+}
+
 type mockBatchConn struct {
 	mu       sync.Mutex
 	batches  [][]mockBatchPkt
 	readErr  error
 	writeErr bool
 	sent     [][]byte
+	onRead   func(ms []udpBatchMsg)
+	onWrite  func(ms []udpBatchMsg)
 	done     chan struct{}
 }
 
@@ -410,6 +731,9 @@ func (m *mockBatchConn) ReadBatch(ms []udpBatchMsg) (int, error) {
 	m.mu.Unlock()
 
 	n := min(len(batch), len(ms))
+	if m.onRead != nil {
+		m.onRead(ms)
+	}
 	for i := range n {
 		p := batch[i]
 		ms[i].Addr = p.addr
@@ -422,6 +746,9 @@ func (m *mockBatchConn) ReadBatch(ms []udpBatchMsg) (int, error) {
 func (m *mockBatchConn) WriteBatch(ms []udpBatchMsg) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.onWrite != nil {
+		m.onWrite(ms)
+	}
 	if m.writeErr {
 		m.writeErr = false
 		return 0, errors.New("simulated sendmmsg failure")
@@ -462,6 +789,7 @@ func TestF16UDPBatchLoopAndSwapDrop(t *testing.T) {
 	garbage := []byte{1, 2, 3}
 	addr := netip.MustParseAddrPort("127.0.0.1:53000")
 
+	var batchCapErr error
 	mc := &mockBatchConn{
 		readErr:  errors.New("transient read error"),
 		writeErr: true,
@@ -473,6 +801,17 @@ func TestF16UDPBatchLoopAndSwapDrop(t *testing.T) {
 			{addr: addr, payload: good3},             // RRL drop (3rd) -> swapDrop
 			{addr: addr, payload: oversize},          // >MaxUDPSize -> FORMERR
 		}},
+		onWrite: func(ms []udpBatchMsg) {
+			if batchCapErr != nil {
+				return
+			}
+			for i := range ms {
+				if cap(ms[i].Payload) > MaxUDPSize {
+					batchCapErr = fmt.Errorf("reply[%d] cap=%d exceeds MaxUDPSize=%d", i, cap(ms[i].Payload), MaxUDPSize)
+					return
+				}
+			}
+		},
 		done: make(chan struct{}),
 	}
 	doneLoop := make(chan struct{})
@@ -490,8 +829,280 @@ func TestF16UDPBatchLoopAndSwapDrop(t *testing.T) {
 	close(mc.done)
 	<-doneLoop
 
+	if batchCapErr != nil {
+		t.Fatal(batchCapErr)
+	}
 	if len(mc.sent) < 2 {
 		t.Fatalf("expected >= 2 batch replies after writeErr skip, got %d", len(mc.sent))
+	}
+}
+
+func presignFromSignedZone(t *testing.T, signed *dns.Zone) *dns.Zone {
+	t.Helper()
+	sz, ok := signed.Attached().(*dnssec.Zone)
+	if !ok || sz == nil {
+		t.Fatalf("expected *dnssec.Zone attachment, got %T", signed.Attached())
+	}
+	var sets []dns.RRset
+	for i := range signed.NumSets() {
+		s := signed.Set(i)
+		sets = append(sets, s)
+		if n := sz.NumSignatures(i); n > 0 {
+			sigs := make([][]byte, 0, n)
+			for k := range n {
+				sigs = append(sigs, sz.AppendSignature(nil, i, k))
+			}
+			rrsig, err := dns.NewRRset(s.Name, dns.TypeRRSIG, s.TTL, sigs)
+			must(t, err)
+			sets = append(sets, rrsig)
+		}
+	}
+	for i := range sz.NumLinks() {
+		pos := signed.NumSets() + i
+		linkName := sz.LinkName(pos)
+		linkType := sz.LinkType(pos)
+		linkTTL := sz.LinkTTL(pos)
+		linkSet, err := dns.NewRRset(linkName, linkType, linkTTL, [][]byte{sz.AppendLinkData(nil, pos)})
+		must(t, err)
+		sets = append(sets, linkSet)
+		if n := sz.NumSignatures(pos); n > 0 {
+			sigs := make([][]byte, 0, n)
+			for k := range n {
+				sigs = append(sigs, sz.AppendSignature(nil, pos, k))
+			}
+			rrsig, err := dns.NewRRset(linkName, dns.TypeRRSIG, linkTTL, sigs)
+			must(t, err)
+			sets = append(sets, rrsig)
+		}
+	}
+	built := dnssec.BuildPresigned(signed.Name(), sets)
+	if _, ok := built.Attached().(*dnssec.PresignedZone); !ok {
+		t.Fatalf("expected *dnssec.PresignedZone attachment, got %T", built.Attached())
+	}
+	return built
+}
+
+func TestF16UDPBatchAddSignaturesSlabIsolation(t *testing.T) {
+	origin := f16MustName(t, "example.")
+	soa, err := dns.ParseRRset(origin, dns.TypeSOA, 3600, []string{"ns1.example. hostmaster.example. 1 3600 600 86400 300"}, origin)
+	must(t, err)
+	ns, err := dns.ParseRRset(origin, dns.TypeNS, 3600, []string{"ns1.example."}, origin)
+	must(t, err)
+	ns1A, err := dns.ParseRRset(f16MustName(t, "ns1.example."), dns.TypeA, 3600, []string{"192.0.2.1"}, origin)
+	must(t, err)
+	www, err := dns.ParseRRset(f16MustName(t, "www.example."), dns.TypeA, 300, []string{"192.0.2.55"}, origin)
+	must(t, err)
+	// Five TXT records sized so a UDP DO=0 response with EDNS(1232) reaches ~1210 bytes:
+	// Header(12) + Q(pad.example. TXT = 17) + 4*(13+250) + (13+105) = 1199 bytes + OPT(11) = 1210 bytes.
+	// With DO=1, AddSignatures enters AppendSignature at b.pos = 1211 with b.free() = 10 bytes,
+	// forcing a 91-byte P-256 RRSIG to overflow the free space and truncate cleanly.
+	padTexts := []string{
+		strings.Repeat("a", 250),
+		strings.Repeat("b", 250),
+		strings.Repeat("c", 250),
+		strings.Repeat("d", 250),
+		strings.Repeat("e", 105),
+	}
+	pad, err := dns.ParseRRset(f16MustName(t, "pad.example."), dns.TypeTXT, 300, padTexts, origin)
+	must(t, err)
+	base, problems := dns.NewZone(origin, []dns.RRset{soa, ns, ns1A, www, pad})
+	if len(problems) != 0 {
+		t.Fatalf("NewZone problems: %v", problems)
+	}
+
+	key := testKey(t, 17)
+	signed := sign(t, base, dnssec.NSEC3, key)
+	presigned := presignFromSignedZone(t, signed)
+
+	for _, tc := range []struct {
+		name string
+		zone *dns.Zone
+	}{
+		{name: "signed_zone", zone: signed},
+		{name: "presigned_zone", zone: presigned},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _ := newResponder(zonesOf(tc.zone))
+
+			// Verify the query lands right in the AddSignatures truncation window:
+			// fits without DO=1, truncates inside AddSignatures with DO=1.
+			qNoDO := ask("pad.example", dns.TypeTXT)
+			qNoDO.edns = &dns.EDNS{UDPSize: MaxUDPSize, DO: false}
+			repNoDO := r.Respond(make([]byte, MaxUDPSize), Query{
+				Message:   qNoDO.pack(t),
+				Source:    netip.MustParseAddr("198.51.100.20"),
+				Transport: UDP,
+			})
+			var mNoDO dns.Message
+			must(t, mNoDO.Unpack(repNoDO.Message))
+			if mNoDO.Header.Truncated || mNoDO.Header.RCode != dns.RCodeNoError || mNoDO.Len(dns.SectionAnswer) != 5 {
+				t.Fatalf("DO=0 baseline: TC=%v rcode=%s answers=%d len=%d",
+					mNoDO.Header.Truncated, mNoDO.Header.RCode, mNoDO.Len(dns.SectionAnswer), len(repNoDO.Message))
+			}
+			if len(repNoDO.Message) < 1190 || len(repNoDO.Message) > MaxUDPSize-11 {
+				t.Fatalf("DO=0 baseline len=%d outside expected truncation window [1190, %d]", len(repNoDO.Message), MaxUDPSize-11)
+			}
+
+			// Verify direct Responder.Respond on a 2-index slab slice never writes past len(buf)
+			// (nor past 512 bytes for non-EDNS UDP queries).
+			const sentinel = byte(0xAA)
+			slab := bytes.Repeat([]byte{sentinel}, 2*MaxUDPSize)
+			qTruncWire := withID(askDO("pad.example", dns.TypeTXT, MaxUDPSize).pack(t), 0x2222)
+			repDirect := r.Respond(slab[:MaxUDPSize], Query{
+				Message:   qTruncWire,
+				Source:    netip.MustParseAddr("198.51.100.20"),
+				Transport: UDP,
+			})
+			var mDirect dns.Message
+			must(t, mDirect.Unpack(repDirect.Message))
+			if !mDirect.Header.Truncated || mDirect.Header.RCode != dns.RCodeNoError {
+				t.Fatalf("DO=1 direct reply: TC=%v rcode=%s, want TC=true NOERROR", mDirect.Header.Truncated, mDirect.Header.RCode)
+			}
+			if cap(repDirect.Message) != MaxUDPSize {
+				t.Fatalf("direct reply cap=%d, want %d", cap(repDirect.Message), MaxUDPSize)
+			}
+			for i, b := range slab[MaxUDPSize:] {
+				if b != sentinel {
+					t.Fatalf("direct Respond corrupted slab[%d]: got 0x%02x, want 0x%02x", MaxUDPSize+i, b, sentinel)
+				}
+			}
+
+			nonEDNSSlab := bytes.Repeat([]byte{sentinel}, MaxUDPSize)
+			repPlain := r.Respond(nonEDNSSlab[:MaxUDPSize], Query{
+				Message:   ask("pad.example", dns.TypeTXT).pack(t),
+				Source:    netip.MustParseAddr("198.51.100.20"),
+				Transport: UDP,
+			})
+			if cap(repPlain.Message) != dns.MinUDPSize {
+				t.Fatalf("non-EDNS UDP reply cap=%d, want %d", cap(repPlain.Message), dns.MinUDPSize)
+			}
+			for i, b := range nonEDNSSlab[dns.MinUDPSize:] {
+				if b != sentinel {
+					t.Fatalf("non-EDNS Respond wrote past 512 B at offset %d: got 0x%02x", dns.MinUDPSize+i, b)
+				}
+			}
+
+			// Exercise runUDPBatchLoop with swapDrop permuting slots so slot[1].ansBuf sits
+			// immediately before slot[0].ansBuf inside ansFlat:
+			// Batch 1 (n=3, drop index 0): slots [S0, S1, S2, S3] -> [S2, S1, S0, S3].
+			// Batch 2 (n=2):
+			//   index 0 uses S2 (ansFlat[2*1232:3*1232]) for legitimate client 0 (www.example. A)
+			//   index 1 uses S1 (ansFlat[1*1232:2*1232]) for truncating DNSSEC query (pad.example. TXT DO=1)
+			tun := testTuning()
+			l := &Listener{
+				handler:      r.Respond,
+				log:          &logs{},
+				limiter:      newLimiter(0, 0, nil, tun.now),
+				closing:      make(chan struct{}),
+				tuning:       tun,
+				udpBatchSize: 4,
+			}
+
+			qWarm := withID(ask("www.example", dns.TypeA).pack(t), 0x0001)
+			qNeighbor := withID(ask("www.example", dns.TypeA).pack(t), 0x1111)
+			client0 := netip.MustParseAddrPort("198.51.100.10:40001")
+			client1 := netip.MustParseAddrPort("198.51.100.20:40002")
+
+			var capErr error
+			mc := &mockBatchConn{
+				batches: [][]mockBatchPkt{
+					{
+						{addr: netip.AddrPort{}, payload: qWarm}, // dropped at i=0 -> swapDrop permutes slots to [S2, S1, S0, S3]
+						{addr: client0, payload: qWarm},
+						{addr: client1, payload: qWarm},
+					},
+					{
+						{addr: client0, payload: qNeighbor},  // slot S2: innocent neighbor answer
+						{addr: client1, payload: qTruncWire}, // slot S1: immediately before S2 in ansFlat, truncates in AddSignatures
+					},
+				},
+				onRead: func(ms []udpBatchMsg) {
+					for i := range ms {
+						if cap(ms[i].Payload) != len(ms[i].Payload) {
+							capErr = fmt.Errorf("rxBuf[%d] cap=%d != len=%d", i, cap(ms[i].Payload), len(ms[i].Payload))
+							return
+						}
+						if cap(ms[i].OOB) != len(ms[i].OOB) {
+							capErr = fmt.Errorf("oobBuf[%d] cap=%d != len=%d", i, cap(ms[i].OOB), len(ms[i].OOB))
+							return
+						}
+					}
+				},
+				onWrite: func(ms []udpBatchMsg) {
+					if capErr != nil {
+						return
+					}
+					for i := range ms {
+						if cap(ms[i].Payload) > MaxUDPSize {
+							capErr = fmt.Errorf("write reply[%d] cap=%d exceeds MaxUDPSize=%d", i, cap(ms[i].Payload), MaxUDPSize)
+							return
+						}
+					}
+				},
+				done: make(chan struct{}),
+			}
+
+			doneLoop := make(chan struct{})
+			go func() {
+				defer close(doneLoop)
+				l.runUDPBatchLoop(nil, mc, l.newTally(UDP), 4)
+			}()
+
+			eventually(t, "both UDP batches written", func() bool {
+				mc.mu.Lock()
+				defer mc.mu.Unlock()
+				return len(mc.sent) >= 4
+			})
+			close(l.closing)
+			close(mc.done)
+			<-doneLoop
+
+			if capErr != nil {
+				t.Fatal(capErr)
+			}
+			mc.mu.Lock()
+			sent := slices.Clone(mc.sent)
+			mc.mu.Unlock()
+			if len(sent) != 4 {
+				t.Fatalf("sent %d replies, want 4", len(sent))
+			}
+
+			// Batch 2, reply 0: innocent client 0's answer in S2 must be completely intact.
+			var gotNeighbor dns.Message
+			if err := gotNeighbor.Unpack(sent[2]); err != nil {
+				t.Fatalf("neighbor reply corrupted (Unpack failed): %v", err)
+			}
+			if gotNeighbor.Header.ID != 0x1111 || !gotNeighbor.Header.Response || !gotNeighbor.Header.Authoritative ||
+				gotNeighbor.Header.Truncated || gotNeighbor.Header.RCode != dns.RCodeNoError {
+				t.Fatalf("neighbor reply header corrupted: %+v", gotNeighbor.Header)
+			}
+			if !gotNeighbor.HasQuestion || !gotNeighbor.Question.Name.Equal(f16MustName(t, "www.example.")) || gotNeighbor.Question.Type != dns.TypeA {
+				t.Fatalf("neighbor reply question corrupted: has=%v %+v", gotNeighbor.HasQuestion, gotNeighbor.Question)
+			}
+			if gotNeighbor.Len(dns.SectionAnswer) != 1 {
+				t.Fatalf("neighbor reply answer count = %d, want 1", gotNeighbor.Len(dns.SectionAnswer))
+			}
+			for rec := range gotNeighbor.Records(dns.SectionAnswer) {
+				if rec.Type != dns.TypeA || !rec.Name.Equal(f16MustName(t, "www.example.")) ||
+					!bytes.Equal(rec.Data, []byte{192, 0, 2, 55}) {
+					t.Fatalf("neighbor reply answer RR corrupted: %+v", rec)
+				}
+			}
+
+			// Batch 2, reply 1: client 1's reply in S1 must be cleanly truncated (TC=1).
+			var gotTrunc dns.Message
+			if err := gotTrunc.Unpack(sent[3]); err != nil {
+				t.Fatalf("truncated reply Unpack failed: %v", err)
+			}
+			if gotTrunc.Header.ID != 0x2222 || !gotTrunc.Header.Response || !gotTrunc.Header.Authoritative ||
+				!gotTrunc.Header.Truncated || gotTrunc.Header.RCode != dns.RCodeNoError {
+				t.Fatalf("truncated reply header mismatch: %+v", gotTrunc.Header)
+			}
+			if !gotTrunc.HasEDNS || !gotTrunc.EDNS.DO || gotTrunc.Len(dns.SectionAnswer) != 0 {
+				t.Fatalf("truncated reply body mismatch: edns=%v do=%v answers=%d",
+					gotTrunc.HasEDNS, gotTrunc.EDNS.DO, gotTrunc.Len(dns.SectionAnswer))
+			}
+		})
 	}
 }
 
@@ -781,7 +1392,7 @@ func TestF16CoverageEdgeCases(t *testing.T) {
 		t.Fatal("expected dial error on closed port 1")
 	}
 	c1, c2 := net.Pipe()
-	mc := &xotMuxConn{pool: pool, conn: c1, pending: make(map[uint16]chan []byte), done: make(chan struct{})}
+	mc := &xotMuxConn{pool: pool, conn: c1, pending: make(map[uint16]*xotPending), done: make(chan struct{})}
 	go mc.readLoop()
 	exch, _, err := mc.send(0x5555, withID(ask("www.example", dns.TypeA).pack(t), 0x5555))
 	if err == nil {
@@ -887,6 +1498,148 @@ func TestF16CoverageEdgeCases(t *testing.T) {
 	close(lBatch2.closing)
 	close(mc3.done)
 	<-done3
+}
+
+func TestAudit076ReportChannelMaxLengthAndUDP512QuestionBudget(t *testing.T) {
+	// Max-length RFC 9567 report-channel domain (255 B wire -> 259 B EDNS option).
+	longAgentStr := strings.Repeat("a", 63) + "." +
+		strings.Repeat("b", 63) + "." +
+		strings.Repeat("c", 63) + "." +
+		strings.Repeat("d", 61) + "."
+	longAgent := f16MustName(t, longAgentStr)
+
+	r, _ := newResponder(testZones(t))
+	r.SetReportChannel(longAgentStr)
+
+	// 1. 1232 B UDP query with ZONEVERSION + REPORT-CHANNEL + max-length report_channel must succeed without panic/SERVFAIL.
+	reqOpt := []byte{0, byte(dns.OptionZoneVersion), 0, 0, 0, byte(dns.OptionReportChannel), 0, 0}
+	qwire := buildEDNSQuery(t, "www.example.", dns.TypeA, reqOpt)
+	var abuf [1232]byte
+	rep := r.Respond(abuf[:], Query{Message: qwire, Source: netip.MustParseAddr("192.0.2.10"), Transport: UDP})
+	if rep.RCode != dns.RCodeNoError {
+		t.Fatalf("1232 B report_channel RCode = %v, want NOERROR", rep.RCode)
+	}
+	var resp dns.Message
+	if err := resp.Unpack(rep.Message); err != nil {
+		t.Fatalf("unpack response: %v", err)
+	}
+	if !resp.HasQuestion || !resp.HasEDNS {
+		t.Fatalf("expected Question and EDNS OPT in response, got HasQuestion=%v HasEDNS=%v", resp.HasQuestion, resp.HasEDNS)
+	}
+	gotAgent, ok, err := resp.EDNS.Options.FirstReportChannel()
+	if err != nil || !ok || !gotAgent.Equal(longAgent) {
+		t.Fatalf("report_channel = (%v, %v, %v), want %v", gotAgent, ok, err, longAgent)
+	}
+
+	// 2. 512 B UDP query with near-max 255 B QNAME + max-length report_channel must NOT fail
+	// AddQuestion with ErrNoSpace -> bare(SERVFAIL): Question and OPT stay intact and oversized
+	// optional EDNS options are omitted gracefully.
+	longQNameStr := strings.Repeat("x", 63) + "." +
+		strings.Repeat("y", 63) + "." +
+		strings.Repeat("z", 63) + "." +
+		strings.Repeat("w", 52) + ".example."
+	var qb dns.Builder
+	qb.Reset(make([]byte, 512), dns.Header{ID: 0x5678, RecursionDesired: true})
+	must(t, qb.SetEDNS(dns.EDNS{UDPSize: 512, Options: dns.Options(reqOpt)}))
+	must(t, qb.AddQuestion(dns.Question{Name: f16MustName(t, longQNameStr), Type: dns.TypeA, Class: dns.ClassIN}))
+	qwire512, err := qb.Finish()
+	must(t, err)
+	var abuf512 [512]byte
+	rep512 := r.Respond(abuf512[:], Query{Message: qwire512, Source: netip.MustParseAddr("192.0.2.10"), Transport: UDP})
+	if rep512.RCode == dns.RCodeServFail {
+		t.Fatalf("512 B UDP long QNAME + long report_channel returned SERVFAIL")
+	}
+	var resp512 dns.Message
+	if err := resp512.Unpack(rep512.Message); err != nil {
+		t.Fatalf("unpack 512 B response: %v", err)
+	}
+	if !resp512.HasQuestion || !resp512.HasEDNS {
+		t.Fatalf("512 B response missing Question or EDNS OPT: HasQuestion=%v HasEDNS=%v", resp512.HasQuestion, resp512.HasEDNS)
+	}
+}
+
+func TestAudit077EDNSExpireNotClampedUpByMinExpire(t *testing.T) {
+	tm := &TransferManager{
+		minExpireSec: 3600, // default transfer.min_expire: 1h
+		maxExpireSec: 7200,
+	}
+	// Primary (no upstream EDNS EXPIRE): SOA.Expire below min_expire is clamped up to 1h.
+	if got := tm.computeEffectiveExpireDuration(60, 0, false, nil); got != 3600*time.Second {
+		t.Fatalf("primary low SOA expire = %v, want 3600s", got)
+	}
+	// Cascading secondary (upstream EDNS EXPIRE = 300s < min_expire 3600s): must honor 300s!
+	if got := tm.computeEffectiveExpireDuration(86400, 300, true, nil); got != 300*time.Second {
+		t.Fatalf("upstream EDNS EXPIRE 300s = %v, want 300s (must not clamp up to min_expire)", got)
+	}
+	// Upstream EDNS EXPIRE = 0s: expires immediately (RFC 7314 §7.3.2).
+	if got := tm.computeEffectiveExpireDuration(86400, 0, true, nil); got != 0 {
+		t.Fatalf("upstream EDNS EXPIRE 0s = %v, want 0s", got)
+	}
+	// Upstream EDNS EXPIRE above max_expire is still bounded by clamped SOA max_expire (7200s).
+	if got := tm.computeEffectiveExpireDuration(86400, 999999, true, nil); got != 7200*time.Second {
+		t.Fatalf("upstream EDNS EXPIRE > max_expire = %v, want 7200s", got)
+	}
+}
+
+func TestAudit078IXFRBuildRejectsOrTruncatesStaleSnapshotRace(t *testing.T) {
+	zname := f16MustName(t, "example.")
+	mkSOA := func(serial uint32) dns.RRset {
+		rr, err := dns.ParseRRset(zname, dns.TypeSOA, 300, []string{
+			fmt.Sprintf("ns1.example. hostmaster.example. %d 300 60 3600 60", serial),
+		}, zname)
+		must(t, err)
+		return rr
+	}
+	mkA := func(ip byte) dns.RRset {
+		rr, err := dns.ParseRRset(f16MustName(t, "a.example."), dns.TypeA, 60, []string{
+			fmt.Sprintf("192.0.2.%d", ip),
+		}, zname)
+		must(t, err)
+		return rr
+	}
+	nsSet, err := dns.ParseRRset(zname, dns.TypeNS, 300, []string{"ns1.example."}, zname)
+	must(t, err)
+	nsGlue, err := dns.ParseRRset(f16MustName(t, "ns1.example."), dns.TypeA, 300, []string{"192.0.2.1"}, zname)
+	must(t, err)
+	soa10 := mkSOA(10)
+	soa11 := mkSOA(11)
+	soa12 := mkSOA(12)
+	z11, probs := dns.NewZone(zname, []dns.RRset{soa11, nsSet, nsGlue, mkA(11)})
+	if len(probs) > 0 {
+		t.Fatalf("NewZone problems: %v", probs)
+	}
+	curSOA11, _, ok := zoneSOARecord(z11)
+	if !ok {
+		t.Fatal("missing SOA")
+	}
+
+	// Simulated race: ServedSnapshot is still at serial 11 while Store.IXFRDiffs already returned
+	// diffs through serial 12 ([10->11, 11->12]). buildIXFRRecords must truncate cleanly at 11.
+	diffsRace := []store.IXFRDiff{
+		{FromSerial: 10, ToSerial: 11, Removed: []dns.RRset{soa10, mkA(10)}, Added: []dns.RRset{soa11, mkA(11)}},
+		{FromSerial: 11, ToSerial: 12, Removed: []dns.RRset{soa11, mkA(11)}, Added: []dns.RRset{soa12, mkA(12)}},
+	}
+	recs, ok := buildIXFRRecords(z11, curSOA11, diffsRace)
+	if !ok {
+		t.Fatal("expected buildIXFRRecords to truncate cleanly at curSOA serial 11")
+	}
+	for i, rec := range recs {
+		if rec.Type == dns.TypeSOA {
+			s, err := dns.ReadSOA(rec.Data)
+			must(t, err)
+			if s.Serial == 12 {
+				t.Fatalf("IXFR stream leaked future serial 12 at record %d", i)
+			}
+		}
+	}
+
+	// If diffs do not reach curSOA serial at all (e.g. only 9->10 for curSOA 11), must fail -> AXFR fallback.
+	diffsShort := []store.IXFRDiff{
+		{FromSerial: 9, ToSerial: 10, Removed: []dns.RRset{mkSOA(9)}, Added: []dns.RRset{soa10}},
+	}
+	if _, ok := buildIXFRRecords(z11, curSOA11, diffsShort); ok {
+		t.Fatal("expected buildIXFRRecords to reject diff chain that does not reach curSOA serial 11")
+	}
 }
 
 func BenchmarkF16SemanticRRL(b *testing.B) {

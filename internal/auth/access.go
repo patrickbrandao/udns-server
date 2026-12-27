@@ -5,10 +5,99 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
+
+const (
+	// MaxRules is the maximum number of granular access rules on a token or TSIG key (F11, D-0057).
+	MaxRules = 64
+	// MaxRuleTypes is the maximum number of DNS record types allowed in a single granular rule.
+	MaxRuleTypes = 64
+	// maxRulePatternLen matches maxNameText (RFC 1035 escaped form of a 255-byte DNS name).
+	maxRulePatternLen = 1010
+)
+
+// Rule restricts a token or TSIG key to records matching Pattern and Types (F11, specs/013, D-0057).
+// Pattern is an exact complete DNS name (e.g. "home.example.com") or a wildcard ("*.dyn.example.com").
+// Types must be non-empty; evaluation is fail-closed.
+type Rule struct {
+	Pattern string
+	Types   []dns.Type
+}
+
+// ParseRulePattern validates and canonicalizes a granular rule pattern into lowercase without a
+// trailing dot, returning the canonical pattern, its base DNS domain name, and whether it is a wildcard.
+func ParseRulePattern(raw string) (canonical string, base dns.Name, wildcard bool, err error) {
+	if raw == "" || len(raw) > maxRulePatternLen || strings.TrimSpace(raw) != raw {
+		return "", dns.Name{}, false, ErrRulePattern
+	}
+	target := raw
+	if rest, isWild := strings.CutPrefix(raw, "*."); isWild {
+		wildcard = true
+		target = rest
+	} else if strings.HasPrefix(raw, "*") {
+		return "", dns.Name{}, false, ErrRulePattern
+	}
+	n, perr := dns.ParseName(target)
+	if perr != nil || n.IsRoot() {
+		return "", dns.Name{}, false, ErrRulePattern
+	}
+	low := n.Lower()
+	if hasWildcardLabel(low) {
+		return "", dns.Name{}, false, ErrRulePattern
+	}
+	clean := strings.TrimSuffix(low.String(), ".")
+	if wildcard {
+		return "*." + clean, low, true, nil
+	}
+	return clean, low, false, nil
+}
+
+func hasWildcardLabel(n dns.Name) bool {
+	for wire := n.AppendWire(nil); len(wire) > 1; {
+		l := int(wire[0])
+		if l == 1 && wire[1] == '*' {
+			return true
+		}
+		wire = wire[1+l:]
+	}
+	return false
+}
+
+// ValidRuleType reports whether t is a concrete DNS RRtype usable in a granular rule (excluding
+// zero, OPT, and RFC 1035/2136 meta/query types 128..255 such as ANY, AXFR, IXFR, TSIG).
+func ValidRuleType(t dns.Type) bool {
+	return t != 0 && t != dns.TypeOPT && (t < 128 || t > 255)
+}
+
+func matchesAnyRule(rules []Rule, name dns.Name, typ dns.Type) bool {
+	if !ValidRuleType(typ) || name.IsRoot() {
+		return false
+	}
+	target := name.Lower()
+	for _, rule := range rules {
+		if len(rule.Types) == 0 || !slices.Contains(rule.Types, typ) {
+			continue
+		}
+		_, base, wildcard, err := ParseRulePattern(rule.Pattern)
+		if err != nil {
+			continue
+		}
+		if wildcard {
+			if target.IsSubdomainOf(base) && !target.Equal(base) {
+				return true
+			}
+			continue
+		}
+		if target.Equal(base) {
+			return true
+		}
+	}
+	return false
+}
 
 // Role is what an account may do in a zone, or the most that a token may do.
 type Role string
@@ -56,18 +145,30 @@ type Scope struct {
 	// ACMEName. The root, which is the zero value, sets no limit.
 	ACMEOnly bool
 	ACMEName dns.Name
+	// Rules optionally restricts record access to specific domain patterns and record types (F11, D-0057).
+	// When non-empty, access is fail-closed and mutually exclusive with ACMEOnly.
+	Rules []Rule
 }
 
 func (s *Scope) hasZone(zone dns.Name) bool {
 	return s.AllZones || slices.ContainsFunc(s.Zones, zone.Equal)
 }
 
-// hasRecords reports whether the limit of ACME lets a set of records pass. Without a type, it is
-// every set of the zone.
+// hasRecords reports whether ACMEOnly or granular Rules let a set of records pass. Without a type (t == 0),
+// the request targets the whole zone and is refused whenever ACMEOnly or Rules restricts the scope.
 func (s *Scope) hasRecords(name dns.Name, t dns.Type) bool {
-	const label = "\x0f_acme-challenge" // with its length, as in a message
-	return !s.ACMEOnly || t == dns.TypeTXT && bytes.HasPrefix(name.Lower().AppendWire(nil), []byte(label)) &&
-		name.IsSubdomainOf(s.ACMEName)
+	if s.ACMEOnly {
+		const label = "\x0f_acme-challenge" // with its length, as in a message
+		return t == dns.TypeTXT && bytes.HasPrefix(name.Lower().AppendWire(nil), []byte(label)) &&
+			name.IsSubdomainOf(s.ACMEName)
+	}
+	if len(s.Rules) > 0 {
+		if t == 0 {
+			return false
+		}
+		return matchesAnyRule(s.Rules, name, t)
+	}
+	return true
 }
 
 // Action is something that a Caller may or may not do.
@@ -147,12 +248,12 @@ func (g *grant) check(r Request) error {
 		if r.Action == ManageAccounts && !person {
 			return ErrForbidden
 		}
-		if !g.account.Administrator || g.scope.Role != Administrator || !g.scope.AllZones || g.scope.ACMEOnly {
+		if !g.account.Administrator || g.scope.Role != Administrator || !g.scope.AllZones || g.scope.ACMEOnly || len(g.scope.Rules) > 0 {
 			return ErrForbidden
 		}
 		return nil
 	case CreateZone:
-		if role != Administrator || g.scope.ACMEOnly {
+		if role != Administrator || g.scope.ACMEOnly || len(g.scope.Rules) > 0 {
 			return ErrForbidden
 		}
 		return nil
@@ -168,7 +269,7 @@ func (g *grant) check(r Request) error {
 	case role.rank() == 0:
 		return ErrNotFound
 	case role.rank() < need.rank(), records && !g.scope.hasRecords(r.Name, r.Type),
-		!records && r.Action != SeeZone && g.scope.ACMEOnly, r.Action == ManageTSIGKeys && !person:
+		!records && r.Action != SeeZone && (g.scope.ACMEOnly || len(g.scope.Rules) > 0), r.Action == ManageTSIGKeys && !person:
 		return ErrForbidden
 	}
 	return nil
@@ -248,6 +349,8 @@ type Identity struct {
 	Session bool
 	// ACMEOnly: limited to the records of ACME challenges (Scope.ACMEOnly).
 	ACMEOnly bool
+	// HasRules: limited to specific domain patterns and record types (Scope.Rules, F11).
+	HasRules bool
 }
 
 // Identity returns who the caller is, also when its password has to be changed first.
@@ -256,7 +359,7 @@ func (c *Caller) Identity(ctx context.Context) (Identity, error) {
 	if err != nil {
 		return Identity{}, err
 	}
-	return Identity{Account: g.account.public(), Session: g.session, ACMEOnly: g.scope.ACMEOnly}, nil
+	return Identity{Account: g.account.public(), Session: g.session, ACMEOnly: g.scope.ACMEOnly, HasRules: len(g.scope.Rules) > 0}, nil
 }
 
 // Edit returns an edit of the store with the author and the source of the caller. The store asks in its turn to write,

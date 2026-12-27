@@ -4,11 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/dnssec"
@@ -16,7 +19,19 @@ import (
 )
 
 type zoneActionRequest struct {
-	Zone string `json:"zone"`
+	Zone      string `json:"zone"`
+	TimeoutMS int64  `json:"timeout_ms,omitempty"`
+}
+
+func zoneActionTimeout(ms int64) time.Duration {
+	if ms <= 0 {
+		return localTime
+	}
+	d := time.Duration(ms) * time.Millisecond
+	if d > maxZoneActionTimeout {
+		return maxZoneActionTimeout
+	}
+	return d
 }
 
 type zoneActionResult struct {
@@ -93,9 +108,11 @@ func runZoneNotify(sys *system, args []string) int {
 }
 
 func runZoneAction(sys *system, args []string, cmdName, endpoint, summary string) int {
-	fs := newFlagSet(cmdName, "[--config <file>] [--json] <zone>", summary)
+	fs := newFlagSet(cmdName, "[--config <file>] [--timeout <duration>] [--json] <zone>", summary)
 	fs.argument = "<zone>"
 	path := fs.configFlag()
+	timeout := fs.Duration("timeout", localTime, "maximum time to wait for the operation (default: 30s)")
+	fs.option("--timeout <duration>", "maximum time to wait for the operation (default: 30s, max: 10m)")
 	asJSON := fs.jsonFlag()
 	if code, done := fs.parse(sys, args); done {
 		return code
@@ -103,17 +120,22 @@ func runZoneAction(sys *system, args []string, cmdName, endpoint, summary string
 	if code, done := fs.checkConfig(sys, *path); done {
 		return code
 	}
+	if *timeout <= 0 || *timeout > maxZoneActionTimeout {
+		code, _ := fs.fail(sys, fmt.Sprintf("%s %s: --timeout must be between 1ms and %s\n", programName, cmdName, maxZoneActionTimeout))
+		return code
+	}
 	cfg, _, err := sys.loadConfig(*path)
 	if err != nil {
 		printf(sys.stderr, "%s %s: %v\n", programName, cmdName, err)
 		return exitFailure
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), localTime)
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 
+	timeoutMS := max(timeout.Milliseconds(), 1)
 	var res zoneActionResult
 	if askErr := localDoJSON(ctx, filepath.Join(cfg.DataDir, localSocket), http.MethodPost, endpoint,
-		zoneActionRequest{Zone: fs.value}, &res); askErr != nil {
+		zoneActionRequest{Zone: fs.value, TimeoutMS: timeoutMS}, &res); askErr != nil {
 		res = zoneActionResult{
 			Zone:   fs.value,
 			Action: strings.TrimPrefix(cmdName, "zone "),
@@ -150,6 +172,13 @@ type zoneCheckResult struct {
 	Skipped  int      `json:"skipped,omitempty"`
 	Warnings []string `json:"warnings,omitempty"`
 	Errors   []string `json:"errors,omitempty"`
+}
+
+type zoneMemRequest struct {
+	Target string `json:"target"`
+	Zone   string `json:"zone"`
+	Denial string `json:"denial"`
+	Keys   int    `json:"keys"`
 }
 
 type zoneMemResult struct {
@@ -274,7 +303,7 @@ func runZoneMem(sys *system, args []string) int {
 		return printZoneMem(sys, res, *asJSON)
 	}
 
-	// Database mode: open local store and inspect the hosted zone.
+	// Database mode: ask the running server over the local socket, or fall back to offline store inspection.
 	zname, err := dns.ParseName(target)
 	if err != nil || zname.IsRoot() {
 		msg := fmt.Sprintf("target %q is neither an existing file nor a valid zone name", target)
@@ -294,15 +323,57 @@ func runZoneMem(sys *system, args []string) int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), localTime)
 	defer cancel()
-	db, err := sys.openStore(ctx, cfg.DataDir)
-	if err != nil {
-		if *asJSON {
-			return writeJSON(sys, "zone mem", zoneMemResult{Target: target, Source: "store", Error: err.Error()}, exitFailure)
+
+	req := zoneMemRequest{
+		Target: target,
+		Zone:   target,
+		Denial: strings.ToLower(*denialFlag),
+		Keys:   *keysFlag,
+	}
+	var res zoneMemResult
+	askErr := localDoJSON(ctx, filepath.Join(cfg.DataDir, localSocket), http.MethodPost, localZoneMem, req, &res)
+	if askErr != nil {
+		if !isSocketUnavailable(askErr) {
+			res = zoneMemResult{Target: target, Source: "store", Error: fmt.Sprintf("the server did not answer over its local socket: %v", askErr)}
+		} else {
+			db, errMsg := sys.openOfflineDatabase(ctx, cfg.DataDir, askErr)
+			if errMsg != "" {
+				res = zoneMemResult{Target: target, Source: "store", Error: errMsg}
+			} else {
+				res = zoneMemFromStore(db, req)
+				if cerr := db.Close(); cerr != nil && res.Error == "" {
+					printf(sys.stderr, "%s zone mem: warning: database did not close cleanly: %v\n", programName, cerr)
+				}
+			}
 		}
-		printf(sys.stderr, "%s zone mem: %v\n", programName, err)
+	}
+	if res.Error != "" {
+		if *asJSON {
+			return writeJSON(sys, "zone mem", res, exitFailure)
+		}
+		printf(sys.stderr, "%s zone mem: %s\n", programName, res.Error)
 		return exitFailure
 	}
-	defer func() { _ = db.Close() }()
+	return printZoneMem(sys, res, *asJSON)
+}
+
+func zoneMemFromStore(db database, req zoneMemRequest) zoneMemResult {
+	rawZone := req.Zone
+	if rawZone == "" {
+		rawZone = req.Target
+	}
+	zname, err := dns.ParseName(rawZone)
+	if err != nil || zname.IsRoot() {
+		return zoneMemResult{Target: req.Target, Source: "store", Error: fmt.Sprintf("invalid zone name %q", rawZone)}
+	}
+	denial, ok := parseDenialFlag(req.Denial)
+	reportDenial := strings.ToLower(strings.TrimSpace(req.Denial))
+	if !ok {
+		denial = dnssec.NSEC3
+		reportDenial = "nsec3"
+	}
+	keys := max(req.Keys, 0)
+	reportKeys := keys
 
 	snap := db.ServedSnapshot()
 	var zone *dns.Zone
@@ -315,54 +386,119 @@ func runZoneMem(sys *system, args []string) int {
 		}
 	}
 	if zone == nil {
-		msg := fmt.Sprintf("zone %q not found in database", strings.TrimSuffix(zname.String(), "."))
-		if *asJSON {
-			return writeJSON(sys, "zone mem", zoneMemResult{Target: target, Source: "store", Error: msg}, exitFailure)
+		zone = snap.CatalogZone(zname)
+	}
+	if zone == nil {
+		return zoneMemResult{
+			Target: req.Target,
+			Source: "store",
+			Error:  fmt.Sprintf("zone %q not found in database", strings.TrimSuffix(zname.String(), ".")),
 		}
-		printf(sys.stderr, "%s zone mem: %s\n", programName, msg)
-		return exitFailure
 	}
 
 	unsigned := zone.EstimatedBytes()
-	estNSEC := dnssec.SizeOf(zone, dnssec.NSEC, max(*keysFlag, 1)).Memory()
-	estNSEC3 := dnssec.SizeOf(zone, dnssec.NSEC3, max(*keysFlag, 1)).Memory()
+	estNSEC := dnssec.SizeOf(zone, dnssec.NSEC, max(keys, 1)).Memory()
+	estNSEC3 := dnssec.SizeOf(zone, dnssec.NSEC3, max(keys, 1)).Memory()
+	views := snap.Views(zone.Name())
 	viewsCount := 0
-	for _, v := range snap.Views(zone.Name()) {
+	for _, v := range views {
 		if v.Zone != nil {
 			viewsCount++
 			unsigned += v.Zone.EstimatedBytes()
-			estNSEC += dnssec.SizeOf(v.Zone, dnssec.NSEC, max(*keysFlag, 1)).Memory()
-			estNSEC3 += dnssec.SizeOf(v.Zone, dnssec.NSEC3, max(*keysFlag, 1)).Memory()
+			estNSEC += dnssec.SizeOf(v.Zone, dnssec.NSEC, max(keys, 1)).Memory()
+			estNSEC3 += dnssec.SizeOf(v.Zone, dnssec.NSEC3, max(keys, 1)).Memory()
 		}
 	}
+
 	signed := false
 	dnssecBytes := int64(0)
 	if sz, ok := zone.Attached().(*dnssec.Zone); ok && sz != nil {
 		signed = true
 		dnssecBytes = sz.Size().Memory()
-		for _, v := range snap.Views(zone.Name()) {
+		for _, v := range views {
 			if v.Zone != nil {
 				if vsz, vok := v.Zone.Attached().(*dnssec.Zone); vok && vsz != nil {
 					dnssecBytes += vsz.Size().Memory()
 				}
 			}
 		}
-	} else if *keysFlag > 0 {
+		if sec, serr := db.SecureZone(store.ZoneKey(zone.Name())); serr == nil && sec.DNSSEC.State != store.DNSSECUnsigned {
+			if sec.DNSSEC.Denial != "" {
+				reportDenial = string(sec.DNSSEC.Denial)
+			}
+			if kCount := len(sz.Keys()); kCount > 0 {
+				reportKeys = kCount
+			}
+		}
+	} else if pz, ok := zone.Attached().(*dnssec.PresignedZone); ok && pz != nil {
+		signed = true
+		dnssecBytes = pz.EstimatedBytes()
+		for _, v := range views {
+			if v.Zone != nil {
+				if vpz, vok := v.Zone.Attached().(*dnssec.PresignedZone); vok && vpz != nil {
+					dnssecBytes += vpz.EstimatedBytes()
+				}
+			}
+		}
+	} else if sec, serr := db.SecureZone(store.ZoneKey(zone.Name())); serr == nil && sec.DNSSEC.State != store.DNSSECUnsigned && len(sec.DNSSEC.Keys) > 0 {
+		// Offline store has no Signer attached to *dns.Zone; compute accurate DNSSEC memory from stored DNSSEC metadata.
+		signed = true
+		actualDenial := dnssec.NSEC3
+		reportDenial = "nsec3"
+		if sec.DNSSEC.Denial == store.DenialNSEC {
+			actualDenial = dnssec.NSEC
+			reportDenial = "nsec"
+		}
+		var pubs []dnssec.PublicKey
+		for _, k := range sec.DNSSEC.Keys {
+			if k.Role == store.KeySpare {
+				continue
+			}
+			if pub, perr := dnssec.ParsePublicKey(k.PublicKey); perr == nil {
+				pubs = append(pubs, pub)
+			}
+		}
+		if len(pubs) == 0 {
+			for _, k := range sec.DNSSEC.Keys {
+				if pub, perr := dnssec.ParsePublicKey(k.PublicKey); perr == nil {
+					pubs = append(pubs, pub)
+				}
+			}
+		}
+		if len(pubs) > 0 {
+			reportKeys = len(pubs)
+			dnssecBytes = dnssec.SizeOfKeys(zone, actualDenial, pubs).Memory()
+			for _, v := range views {
+				if v.Zone != nil {
+					dnssecBytes += dnssec.SizeOfKeys(v.Zone, actualDenial, pubs).Memory()
+				}
+			}
+		} else {
+			reportKeys = len(sec.DNSSEC.Keys)
+			dnssecBytes = dnssec.SizeOf(zone, actualDenial, reportKeys).Memory()
+			for _, v := range views {
+				if v.Zone != nil {
+					dnssecBytes += dnssec.SizeOf(v.Zone, actualDenial, reportKeys).Memory()
+				}
+			}
+		}
+	} else if keys > 0 {
 		if denial == dnssec.NSEC {
 			dnssecBytes = estNSEC
 		} else {
 			dnssecBytes = estNSEC3
 		}
 	}
-	res := zoneMemResult{
-		Target:        target,
+
+	return zoneMemResult{
+		Target:        req.Target,
 		Source:        "store",
 		Zone:          strings.TrimSuffix(zone.Name().String(), "."),
 		Names:         zone.NumNames(),
 		Records:       zone.NumRecords(),
 		Signed:        signed,
-		Denial:        strings.ToLower(*denialFlag),
-		Keys:          *keysFlag,
+		Denial:        reportDenial,
+		Keys:          reportKeys,
 		UnsignedBytes: unsigned,
 		DNSSECBytes:   dnssecBytes,
 		TotalBytes:    unsigned + dnssecBytes,
@@ -370,7 +506,6 @@ func runZoneMem(sys *system, args []string) int {
 		EstNSEC3Bytes: estNSEC3,
 		ViewsIncluded: viewsCount,
 	}
-	return printZoneMem(sys, res, *asJSON)
 }
 
 func printZoneMem(sys *system, res zoneMemResult, asJSON bool) int {
@@ -502,4 +637,416 @@ func resolveZoneOrigin(filePath, zoneOverride string, data []byte) (dns.Name, er
 		return n, nil
 	}
 	return dns.Name{}, fmt.Errorf("cannot infer zone origin from %q; specify --zone <name>", filePath)
+}
+
+type zoneImportRequest struct {
+	Zone      string `json:"zone"`
+	Format    string `json:"format"`
+	Content   string `json:"content"`
+	Overwrite bool   `json:"overwrite"`
+	DryRun    bool   `json:"dry_run"`
+}
+
+type zoneImportResult struct {
+	Zone     string              `json:"zone"`
+	Format   string              `json:"format,omitempty"`
+	Imported int                 `json:"imported"`
+	Skipped  int                 `json:"skipped"`
+	DryRun   bool                `json:"dry_run"`
+	Warnings []dns.ImportWarning `json:"warnings,omitempty"`
+	Error    string              `json:"error,omitempty"`
+}
+
+type zoneExportResult struct {
+	Zone    string `json:"zone"`
+	Content string `json:"content,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+func importZoneIntoStore(ctx context.Context, db database, req zoneImportRequest) zoneImportResult {
+	res := zoneImportResult{
+		Zone:   strings.TrimSuffix(strings.ToLower(strings.TrimSpace(req.Zone)), "."),
+		DryRun: req.DryRun,
+	}
+	z, err := dns.ParseName(req.Zone)
+	if err != nil || z.IsRoot() {
+		res.Error = "invalid zone name"
+		return res
+	}
+	zi, ok := db.ZoneInfo(store.ZoneKey(z))
+	if !ok {
+		res.Error = fmt.Sprintf("zone %q not found", res.Zone)
+		return res
+	}
+	if kind := store.NormalizeZoneKind(zi.Kind); kind != store.ZoneKindPrimary {
+		res.Error = fmt.Sprintf("zone %q is a %s zone and cannot be imported directly", res.Zone, kind)
+		return res
+	}
+	format := dns.ImportFormat(strings.ToLower(strings.TrimSpace(req.Format)))
+	if format == "" {
+		format = dns.FormatAuto
+	}
+	imp, err := dns.ImportZone(z, []byte(req.Content), format)
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	res.Format = string(imp.Format)
+	res.Skipped = imp.Skipped
+	warnings := imp.Warnings
+
+	const maxImportCommentLen = 500
+	existing := map[store.Key]store.Version{}
+	items, err := db.Items(ctx, store.Query{Kind: store.KindRRset, Zone: &z})
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	for _, it := range items {
+		if it.Key.Kind == store.KindRRset && it.Key.View == "" {
+			existing[it.Key] = it.Version
+		}
+	}
+
+	importedKeys := make(map[store.Key]bool, len(imp.RRsets))
+	for _, item := range imp.RRsets {
+		importedKeys[store.RRsetKey(z, item.RRset.Name, item.RRset.Type)] = true
+	}
+
+	var edits []store.RRsetEdit
+	if req.Overwrite {
+		for k, ver := range existing {
+			if importedKeys[k] {
+				continue
+			}
+			if k.Name.Equal(z) && (k.Type == dns.TypeSOA || k.Type == dns.TypeNS) {
+				continue
+			}
+			edits = append(edits, store.RRsetEdit{EditItem: store.EditItem{Key: k, Base: ver}})
+		}
+	}
+	for _, item := range imp.RRsets {
+		if len(item.Comment) > maxImportCommentLen {
+			res.Error = fmt.Sprintf("comment for %s %s exceeds maximum length of %d bytes", item.RRset.Name, item.RRset.Type, maxImportCommentLen)
+			return res
+		}
+		rr := item.RRset
+		k := store.RRsetKey(z, rr.Name, rr.Type)
+		disabled := item.Disabled
+		if disabled && rr.Name.Equal(z) && (rr.Type == dns.TypeSOA || rr.Type == dns.TypeNS) {
+			disabled = false
+			warnings = append(warnings, dns.ImportWarning{
+				Name:    rr.Name.String(),
+				Type:    rr.Type.String(),
+				Message: "apex SOA and NS records cannot be disabled; imported as enabled",
+			})
+		}
+		edits = append(edits, store.RRsetEdit{
+			EditItem: store.EditItem{
+				Key:   k,
+				Base:  existing[k],
+				Value: store.Value{RRset: &rr},
+			},
+			Meta: &store.RRsetMetaPatch{
+				SetDisabled: true,
+				Disabled:    disabled,
+				SetComment:  true,
+				Comment:     item.Comment,
+			},
+		})
+	}
+
+	res.Warnings = warnings
+	if len(edits) > store.MaxBatchItems {
+		res.Error = fmt.Sprintf("import exceeds the single-batch limit of %d items (got %d)", store.MaxBatchItems, len(edits))
+		return res
+	}
+	if len(edits) > 0 {
+		if req.DryRun {
+			preview, perr := db.CommitRRsets(ctx, localOperator, store.SourceCLI, true, edits, nil, nil)
+			if perr != nil {
+				res.Error = perr.Error()
+				return res
+			}
+			if len(preview.Problems) > 0 {
+				res.Error = preview.Problems[0].Err.Error()
+				return res
+			}
+		} else {
+			if _, cerr := db.CommitRRsets(ctx, localOperator, store.SourceCLI, false, edits, nil, nil); cerr != nil {
+				res.Error = cerr.Error()
+				return res
+			}
+		}
+	}
+	res.Imported = len(imp.RRsets)
+	if !req.DryRun {
+		_, _ = db.RecordAudit(ctx, store.AuditEntry{
+			Origin: string(store.SourceCLI),
+			Action: "zone.import",
+			Target: res.Zone,
+			Detail: fmt.Sprintf("format=%s imported=%d skipped=%d overwrite=%t", res.Format, res.Imported, res.Skipped, req.Overwrite),
+		})
+	}
+	return res
+}
+
+func exportZoneBytesFromStore(ctx context.Context, db database, rawZone string) (zoneName string, data []byte, status int, errMsg string) {
+	zoneName = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rawZone)), ".")
+	z, err := dns.ParseName(rawZone)
+	if err != nil || z.IsRoot() {
+		return zoneName, nil, http.StatusBadRequest, "invalid zone name"
+	}
+	zi, ok := db.ZoneInfo(store.ZoneKey(z))
+	if !ok {
+		return zoneName, nil, http.StatusNotFound, fmt.Sprintf("zone %q not found", zoneName)
+	}
+	var exported []dns.ImportedRRset
+	if zi.Kind.IsSecondary() {
+		sets, serr := db.SecondaryRRsets(ctx, z)
+		if serr != nil && !errors.Is(serr, store.ErrNotFound) {
+			return zoneName, nil, http.StatusInternalServerError, serr.Error()
+		}
+		for _, rr := range sets {
+			exported = append(exported, dns.ImportedRRset{RRset: rr})
+		}
+	} else {
+		items, ierr := db.Items(ctx, store.Query{Kind: store.KindRRset, Zone: &z})
+		if ierr != nil {
+			return zoneName, nil, http.StatusInternalServerError, ierr.Error()
+		}
+		exported = make([]dns.ImportedRRset, 0, len(items))
+		for _, it := range items {
+			if it.Key.Kind == store.KindRRset && it.Key.View == "" && it.Active && it.Value.RRset != nil {
+				var m store.RRsetMeta
+				if it.Value.Meta != nil {
+					m = *it.Value.Meta
+				}
+				exported = append(exported, dns.ImportedRRset{
+					RRset:    *it.Value.RRset,
+					Disabled: m.Disabled,
+					Comment:  m.Comment,
+				})
+			}
+		}
+	}
+	return zoneName, dns.ExportBINDWithMeta(z, exported), http.StatusOK, ""
+}
+
+func exportZoneFromStore(ctx context.Context, db database, rawZone string) zoneExportResult {
+	zoneName, data, _, errMsg := exportZoneBytesFromStore(ctx, db, rawZone)
+	if errMsg != "" {
+		return zoneExportResult{Zone: zoneName, Error: errMsg}
+	}
+	return zoneExportResult{Zone: zoneName, Content: string(data)}
+}
+
+func runZoneImport(sys *system, args []string) int {
+	fs := newFlagSet("zone import", "[--config <file>] [--zone <name>] [--format <auto|bind|route53|cloudflare|gcp|azure|technitium>] [--overwrite] [--dry-run] [--json] <file>",
+		"Import DNS records from a BIND or cloud JSON file into an existing primary zone.\n"+
+			"Works with the server running (over the local socket) or stopped (offline).")
+	fs.argument = "<file>"
+	path := fs.configFlag()
+	zoneFlag := fs.String("zone", "", "target zone name (inferred from $ORIGIN, SOA, or file name when omitted)")
+	fs.option("--zone <name>", "target zone name (inferred from $ORIGIN, SOA, or file name when omitted)")
+	fmtFlag := fs.String("format", "auto", "input format: auto, bind, route53, cloudflare, gcp, azure or technitium")
+	fs.option("--format <fmt>", "input format: auto, bind, route53, cloudflare, gcp, azure or technitium")
+	overwrite := fs.Bool("overwrite", false, "remove existing non-apex records absent from the import file")
+	fs.option("--overwrite", "remove existing non-apex records absent from the import file")
+	dryRun := fs.Bool("dry-run", false, "validate and preview the import without writing changes")
+	fs.option("--dry-run", "validate and preview the import without writing changes")
+	asJSON := fs.jsonFlag()
+	if code, done := fs.parse(sys, args); done {
+		return code
+	}
+	if code, done := fs.checkConfig(sys, *path); done {
+		return code
+	}
+	data, err := os.ReadFile(fs.value)
+	if err != nil {
+		return finishZoneImport(sys, zoneImportResult{Error: err.Error()}, *asJSON)
+	}
+	origin, err := resolveZoneOrigin(fs.value, *zoneFlag, data)
+	if err != nil {
+		return finishZoneImport(sys, zoneImportResult{Error: err.Error()}, *asJSON)
+	}
+	cfg, _, err := sys.loadConfig(*path)
+	if err != nil {
+		return finishZoneImport(sys, zoneImportResult{Zone: strings.TrimSuffix(origin.String(), "."), Error: err.Error()}, *asJSON)
+	}
+
+	req := zoneImportRequest{
+		Zone:      strings.TrimSuffix(origin.String(), "."),
+		Format:    *fmtFlag,
+		Content:   string(data),
+		Overwrite: *overwrite,
+		DryRun:    *dryRun,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), localTime)
+	defer cancel()
+
+	var res zoneImportResult
+	askErr := localDoJSON(ctx, filepath.Join(cfg.DataDir, localSocket), http.MethodPost, localZoneImport, req, &res)
+	if askErr != nil {
+		if !isSocketUnavailable(askErr) {
+			res = zoneImportResult{Zone: req.Zone, DryRun: req.DryRun, Error: fmt.Sprintf("the server did not answer over its local socket: %v", askErr)}
+		} else {
+			db, errMsg := sys.openOfflineDatabase(ctx, cfg.DataDir, askErr)
+			if errMsg != "" {
+				res = zoneImportResult{Zone: req.Zone, DryRun: req.DryRun, Error: errMsg}
+			} else {
+				res = importZoneIntoStore(ctx, db, req)
+				if cerr := db.Close(); cerr != nil && res.Error == "" {
+					printf(sys.stderr, "%s zone import: warning: database did not close cleanly: %v\n", programName, cerr)
+				}
+			}
+		}
+	}
+	return finishZoneImport(sys, res, *asJSON)
+}
+
+func finishZoneImport(sys *system, res zoneImportResult, asJSON bool) int {
+	code := exitOK
+	if res.Error != "" {
+		code = exitFailure
+	}
+	if asJSON {
+		return writeJSON(sys, "zone import", res, code)
+	}
+	if res.Error != "" {
+		printf(sys.stderr, "%s zone import: %s\n", programName, res.Error)
+		return exitFailure
+	}
+	action := "imported"
+	if res.DryRun {
+		action = "validated (dry-run)"
+	}
+	printf(sys.stdout, "%s: %s %d RRset(s) (format=%s, skipped=%d)\n", res.Zone, action, res.Imported, res.Format, res.Skipped)
+	for _, w := range res.Warnings {
+		printf(sys.stdout, "warning: %s\n", w.Message)
+	}
+	return exitOK
+}
+
+func runZoneExport(sys *system, args []string) int {
+	fs := newFlagSet("zone export", "[--config <file>] [--output <file>] [--json] <zone>",
+		"Export a zone as a standards-compliant BIND RFC 1035 zone file.\n"+
+			"Works with the server running (over the local socket) or stopped (offline).")
+	fs.argument = "<zone>"
+	path := fs.configFlag()
+	outPath := fs.String("output", "", "write exported zone file to this path instead of stdout")
+	fs.option("--output <file>", "write exported zone file to this path instead of stdout")
+	asJSON := fs.jsonFlag()
+	if code, done := fs.parse(sys, args); done {
+		return code
+	}
+	if code, done := fs.checkConfig(sys, *path); done {
+		return code
+	}
+	cfg, _, err := sys.loadConfig(*path)
+	if err != nil {
+		return finishZoneExport(sys, zoneExportResult{Zone: fs.value, Error: err.Error()}, *outPath, *asJSON)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), backupLocalTime)
+	defer cancel()
+
+	resp, askErr := localDoRaw(ctx, filepath.Join(cfg.DataDir, localSocket), http.MethodPost, localZoneExport, zoneActionRequest{Zone: fs.value})
+	if askErr == nil {
+		defer func() { _ = resp.Body.Close() }()
+		zoneName := strings.TrimSpace(resp.Header.Get("X-UDNS-Zone"))
+		if zoneName == "" {
+			zoneName = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(fs.value)), ".")
+		}
+		if resp.StatusCode != http.StatusOK {
+			rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, maxLocal))
+			errMsg := strings.TrimSpace(string(rawErr))
+			if errMsg == "" {
+				errMsg = fmt.Sprintf("it answered %s", resp.Status)
+			}
+			return finishZoneExport(sys, zoneExportResult{Zone: zoneName, Error: errMsg}, *outPath, *asJSON)
+		}
+		if *asJSON {
+			raw, rerr := io.ReadAll(resp.Body)
+			if rerr != nil {
+				return finishZoneExport(sys, zoneExportResult{Zone: zoneName, Error: rerr.Error()}, *outPath, true)
+			}
+			return finishZoneExport(sys, zoneExportResult{Zone: zoneName, Content: string(raw)}, *outPath, true)
+		}
+		if *outPath != "" {
+			if err := writeStreamToFile(*outPath, resp.Body); err != nil {
+				printf(sys.stderr, "%s zone export: %v\n", programName, err)
+				return exitFailure
+			}
+			printf(sys.stdout, "%s: exported to %s\n", zoneName, *outPath)
+			return exitOK
+		}
+		if _, err := io.Copy(sys.stdout, resp.Body); err != nil {
+			printf(sys.stderr, "%s zone export: %v\n", programName, err)
+			return exitFailure
+		}
+		return exitOK
+	}
+
+	var res zoneExportResult
+	if !isSocketUnavailable(askErr) {
+		res = zoneExportResult{Zone: fs.value, Error: fmt.Sprintf("the server did not answer over its local socket: %v", askErr)}
+	} else {
+		db, errMsg := sys.openOfflineDatabase(ctx, cfg.DataDir, askErr)
+		if errMsg != "" {
+			res = zoneExportResult{Zone: fs.value, Error: errMsg}
+		} else {
+			res = exportZoneFromStore(ctx, db, fs.value)
+			if cerr := db.Close(); cerr != nil && res.Error == "" {
+				printf(sys.stderr, "%s zone export: warning: database did not close cleanly: %v\n", programName, cerr)
+			}
+		}
+	}
+	return finishZoneExport(sys, res, *outPath, *asJSON)
+}
+
+func writeStreamToFile(path string, r io.Reader) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) //nolint:gosec // G304: CLI command explicitly writes the operator-specified output file
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(f, r)
+	closeErr := f.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	return closeErr
+}
+
+func finishZoneExport(sys *system, res zoneExportResult, outPath string, asJSON bool) int {
+	if res.Error != "" {
+		if asJSON {
+			return writeJSON(sys, "zone export", res, exitFailure)
+		}
+		printf(sys.stderr, "%s zone export: %s\n", programName, res.Error)
+		return exitFailure
+	}
+	if outPath != "" {
+		if err := os.WriteFile(outPath, []byte(res.Content), 0o600); err != nil {
+			res.Error = err.Error()
+			if asJSON {
+				return writeJSON(sys, "zone export", res, exitFailure)
+			}
+			printf(sys.stderr, "%s zone export: %v\n", programName, err)
+			return exitFailure
+		}
+		if asJSON {
+			return writeJSON(sys, "zone export", res, exitOK)
+		}
+		printf(sys.stdout, "%s: exported to %s\n", res.Zone, outPath)
+		return exitOK
+	}
+	if asJSON {
+		return writeJSON(sys, "zone export", res, exitOK)
+	}
+	if _, err := io.WriteString(sys.stdout, res.Content); err != nil {
+		printf(sys.stderr, "%s zone export: %v\n", programName, err)
+		return exitFailure
+	}
+	return exitOK
 }

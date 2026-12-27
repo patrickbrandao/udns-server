@@ -1127,6 +1127,57 @@ func TestTSIGReserveNearMaxNames(t *testing.T) {
 	}
 }
 
+func TestValidTSIGFormat(t *testing.T) {
+	s256, _ := newSigner(t, TSIGHMACSHA256)
+	s512, _ := newSigner(t, TSIGHMACSHA512)
+	plain := updateMessage()
+	data := func(s tsigSigner) string {
+		r := s.record(plain[:2], s.mac("", plain))
+		return r[len(s.name)+recordFixedLen:]
+	}
+	change := func(f func(s *tsigSigner)) string {
+		s := s256
+		f(&s)
+		return s.sign("", plain)
+	}
+	raw := func(rdata string) string { return withRecord(plain, rr(s256.name, TypeTSIG, ClassANY, 0, rdata)) }
+
+	validCases := map[string]string{
+		"hmac-sha256": s256.sign("", plain),
+		"hmac-sha512": s512.sign("", plain),
+		"unknown algorithm passthrough": func() string {
+			s := s256
+			s.algorithm = "\x09hmac-sha1\x00"
+			return s.sign("", plain)
+		}(),
+	}
+	for name, msg := range validCases {
+		m := unpack(t, msg)
+		if !m.ValidTSIGFormat() {
+			t.Errorf("%s: ValidTSIGFormat() = false, want true", name)
+		}
+	}
+
+	invalidCases := map[string]string{
+		"no TSIG":              plain,
+		"RDLENGTH 0":           raw(""),
+		"class IN":             change(func(s *tsigSigner) { s.class = ClassIN }),
+		"TTL 1":                change(func(s *tsigSigner) { s.ttl = 1 }),
+		"negative TTL":         change(func(s *tsigSigner) { s.ttl = 1 << 31 }),
+		"non-zero error":       change(func(s *tsigSigner) { s.err = 18 }),
+		"compressed algorithm": raw("\xc0\x0c" + data(s256)[len(wireSHA256):]),
+		"truncated RDATA":      raw(data(s256)[:12]),
+		"trailing byte":        raw(data(s256) + "\x00"),
+		"empty MAC":            withRecord(plain, s256.record(plain[:2], "")),
+	}
+	for name, msg := range invalidCases {
+		m := unpack(t, msg)
+		if m.ValidTSIGFormat() {
+			t.Errorf("%s: ValidTSIGFormat() = true, want false", name)
+		}
+	}
+}
+
 func BenchmarkVerifyTSIG(b *testing.B) {
 	s, key := newSigner(b, TSIGHMACSHA256)
 	wrong, unknown := s, s

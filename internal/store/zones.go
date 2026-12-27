@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/dnssec"
 )
 
 // The zones in memory are a copy of the ones in the database that nobody changes: each batch
@@ -21,12 +22,15 @@ import (
 // zoneCopies has every zone that exists, of every view.
 type zoneCopies struct {
 	zones           map[Key]*zoneCopy
-	served          *dns.Zones                   // the ones of the default view
-	views           map[dns.Name][]ViewRule      // lower-case zone name -> active named views sorted by (Priority ASC, Name ASC)
-	ecsZones        map[dns.Name]bool            // lower-case zone name -> true when ecs_enabled=true (D-0060)
-	confineZones    map[dns.Name]bool            // lower-case zone name -> per-zone confine_to_zone override (F16, D-0063)
-	reportChannels  map[dns.Name]dns.Name        // lower-case zone name -> per-zone RFC 9567 agent domain override (root=disabled, F16)
-	secondaryStatus map[dns.Name]SecondaryStatus // lower-case zone name -> operational state for secondary zones (D-0062)
+	served          *dns.Zones                                // the ones of the default view
+	catalogs        map[dns.Name]*dns.Zone                    // lower-case zone name -> served producer catalog zone (RFC 9432 §4/§7)
+	views           map[dns.Name][]ViewRule                   // lower-case zone name -> active named views sorted by (Priority ASC, Name ASC)
+	ecsZones        map[dns.Name]bool                         // lower-case zone name -> true when ecs_enabled=true (D-0060)
+	confineZones    map[dns.Name]bool                         // lower-case zone name -> per-zone confine_to_zone override (F16, D-0063)
+	reportChannels  map[dns.Name]dns.Name                     // lower-case zone name -> per-zone RFC 9567 agent domain override (root=disabled, F16)
+	secondaryStatus map[dns.Name]SecondaryStatus              // lower-case zone name -> operational state for secondary zones (D-0062)
+	autoPTR         map[dns.Name]*dns.AutoPTR                 // lower-case zone name -> pre-compiled AutoPTR for unsigned reverse zones (F11)
+	weighted        map[*dns.Zone]map[SetID]*dns.WeightedPool // served *dns.Zone -> pre-compiled weighted pools (F11)
 	hasCountryViews bool
 }
 
@@ -48,8 +52,16 @@ type zoneCopy struct {
 	// edited is how many sets of zone were changed since all of it was made: see patchZone.
 	edited int
 	// marked and head are for ZoneInfo. They may be all that a batch changes of a zone.
-	marked []markedSet
-	head   zoneHead
+	marked   []markedSet
+	disabled []SetID // active RRsets disabled via F10 RRsetMeta (excluded from zone/DNS/DNSSEC/AXFR)
+	head     zoneHead
+
+	// F11 pre-compiled routing and dependency metadata.
+	autoPTR    *dns.AutoPTR
+	weighted   map[SetID]*dns.WeightedPool
+	aliasOf    dns.Name
+	templateOf dns.Name
+	hasOwnSets bool // true for AliasOf/Template zones whose ownSets track SQLite-persisted active sets
 
 	// Local secondary zone operational status (only when head.kind.IsSecondary()).
 	secondaryState    string
@@ -95,17 +107,23 @@ func (s *Store) Problems(zone Key) []dns.Problem {
 
 func newZoneCopies(zones map[Key]*zoneCopy) *zoneCopies {
 	var served []*dns.Zone
+	var catalogs map[dns.Name]*dns.Zone
 	var views map[dns.Name][]ViewRule
 	var ecsZones map[dns.Name]bool
 	var confineZones map[dns.Name]bool
 	var reportChannels map[dns.Name]dns.Name
 	var secStatus map[dns.Name]SecondaryStatus
+	var autoPTR map[dns.Name]*dns.AutoPTR
+	var weighted map[*dns.Zone]map[SetID]*dns.WeightedPool
 	hasCountryViews := false
 	for k, c := range zones {
 		if k.View == "" {
 			kind := NormalizeZoneKind(c.head.kind)
 			switch {
 			case kind == ZoneKindSecondary:
+				if c.head.disabled {
+					break
+				}
 				if secStatus == nil {
 					secStatus = map[dns.Name]SecondaryStatus{}
 				}
@@ -114,13 +132,34 @@ func newZoneCopies(zones map[Key]*zoneCopy) *zoneCopies {
 					st = "pending"
 				}
 				secStatus[k.Zone] = SecondaryStatus{State: st, ExpireAt: c.secondaryExpireAt}
-				if !c.head.disabled && st == "active" && c.served != nil {
+				if st == "active" && c.served != nil {
 					served = append(served, c.served)
 				}
 			case kind == ZoneKindSecondaryCatalog:
 				// Consumer catalog zones are never answered to regular DNS queries (RFC 9432 §4).
+			case kind == ZoneKindCatalog:
+				// Producer catalog zones are excluded from regular public DNS queries (RFC 9432 §4/§7);
+				// keep them indexed separately for authorized AXFR/IXFR and allow_transfer SOA refresh checks.
+				if !c.head.disabled && c.served != nil {
+					if catalogs == nil {
+						catalogs = map[dns.Name]*dns.Zone{}
+					}
+					catalogs[k.Zone] = c.served
+				}
 			case !c.head.disabled && c.served != nil:
 				served = append(served, c.served)
+				if c.autoPTR != nil && len(c.dnssec.Keys) == 0 {
+					if autoPTR == nil {
+						autoPTR = map[dns.Name]*dns.AutoPTR{}
+					}
+					autoPTR[k.Zone] = c.autoPTR
+				}
+				if len(c.weighted) > 0 {
+					if weighted == nil {
+						weighted = map[*dns.Zone]map[SetID]*dns.WeightedPool{}
+					}
+					weighted[c.served] = c.weighted
+				}
 			}
 			if c.head.ecsEnabled {
 				if ecsZones == nil {
@@ -146,7 +185,7 @@ func newZoneCopies(zones map[Key]*zoneCopy) *zoneCopies {
 			}
 			continue
 		}
-		if parent := zones[ZoneKey(k.Zone)]; parent == nil || parent.head.disabled || !c.viewValid {
+		if parent := zones[ZoneKey(k.Zone)]; parent == nil || parent.head.disabled || NormalizeZoneKind(parent.head.kind) != ZoneKindPrimary || !c.viewValid {
 			continue
 		}
 		if views == nil {
@@ -154,6 +193,12 @@ func newZoneCopies(zones map[Key]*zoneCopy) *zoneCopies {
 		}
 		if len(c.viewCountries) > 0 {
 			hasCountryViews = true
+		}
+		if len(c.weighted) > 0 && c.served != nil {
+			if weighted == nil {
+				weighted = map[*dns.Zone]map[SetID]*dns.WeightedPool{}
+			}
+			weighted[c.served] = c.weighted
 		}
 		views[k.Zone] = append(views[k.Zone], ViewRule{
 			Name:      k.View,
@@ -172,11 +217,14 @@ func newZoneCopies(zones map[Key]*zoneCopy) *zoneCopies {
 	return &zoneCopies{
 		zones:           zones,
 		served:          dns.NewZones(served),
+		catalogs:        catalogs,
 		views:           views,
 		ecsZones:        ecsZones,
 		confineZones:    confineZones,
 		reportChannels:  reportChannels,
 		secondaryStatus: secStatus,
+		autoPTR:         autoPTR,
+		weighted:        weighted,
 		hasCountryViews: hasCountryViews,
 	}
 }
@@ -203,7 +251,8 @@ func (s *Store) loadZones(ctx context.Context) error {
 	return err
 }
 
-// loadAllZones loads every default zone first, then every active named view merged over its default zone.
+// loadAllZones loads every default zone first (materializing AliasOf/Template dependencies),
+// then every active named view merged over its default zone.
 func (s *Store) loadAllZones(t *txn, warnRejected bool) (map[Key]*zoneCopy, error) {
 	items, err := s.listItems(t, Query{Kind: KindZone})
 	if err != nil {
@@ -211,23 +260,38 @@ func (s *Store) loadAllZones(t *txn, warnRejected bool) (map[Key]*zoneCopy, erro
 	}
 	zones := make(map[Key]*zoneCopy, len(items))
 	var viewItems []Item
+	var depItems []Item
 	for _, item := range items {
 		if item.Key.View != "" {
 			viewItems = append(viewItems, item)
 			continue
 		}
-		zone, rejected, err := s.loadZone(t, item)
+		zone, rejected, err := s.loadZone(t, item, nil)
 		if err != nil {
 			return nil, err
 		}
 		zones[item.Key] = zone
+		if !zone.aliasOf.IsRoot() || !zone.templateOf.IsRoot() {
+			depItems = append(depItems, item)
+		}
 		if warnRejected {
 			s.warnRejected(item.Key, zone, rejected)
 		}
 	}
+	// Materialize AliasOf/Template zones in topological dependency order (handles chains of any depth).
+	if len(depItems) > 0 {
+		orderedDeps := sortDepItemsTopo(depItems, zones)
+		for _, item := range orderedDeps {
+			zone, _, err := s.loadZone(t, item, zones)
+			if err != nil {
+				return nil, err
+			}
+			zones[item.Key] = zone
+		}
+	}
 	for _, item := range viewItems {
 		def := zones[ZoneKey(item.Key.Zone)]
-		if def == nil {
+		if def == nil || NormalizeZoneKind(def.head.kind) != ZoneKindPrimary {
 			continue
 		}
 		head, err := loadHead(t, item.Key)
@@ -251,7 +315,7 @@ func (s *Store) loadAllZones(t *txn, warnRejected bool) (map[Key]*zoneCopy, erro
 
 // loadZone makes a zone from the sets that it has in the database. The other ones that it
 // returns are the ones that this version of the program does not accept.
-func (s *Store) loadZone(t *txn, zone Item) (c *zoneCopy, rejected []Item, err error) {
+func (s *Store) loadZone(t *txn, zone Item, allZones map[Key]*zoneCopy) (c *zoneCopy, rejected []Item, err error) {
 	head, err := loadHead(t, zone.Key)
 	if err != nil {
 		return nil, nil, err
@@ -262,12 +326,15 @@ func (s *Store) loadZone(t *txn, zone Item) (c *zoneCopy, rejected []Item, err e
 			return nil, nil, lerr
 		}
 		c = &zoneCopy{head: head, secondaryState: "pending"}
+		if c.dnssec, err = loadDNSSEC(t, zone.Key); err != nil {
+			return nil, nil, err
+		}
 		if found {
 			c.serial = st.Serial
 			c.secondaryState = st.State
 			c.secondaryExpireAt = st.ExpireAt
 			if len(secSets) > 0 {
-				z, _ := dns.NewZone(zone.Key.Zone, secSets)
+				z := dnssec.BuildPresigned(zone.Key.Zone, secSets)
 				c.zone = z
 				c.served = z
 			}
@@ -279,6 +346,7 @@ func (s *Store) loadZone(t *txn, zone Item) (c *zoneCopy, rejected []Item, err e
 	}
 	var sets []dns.RRset
 	var marked []markedSet
+	var rrMeta map[SetID]RRsetMeta
 	err = s.eachRRset(t, zone.Key.setsQuery(), func(item Item) {
 		marked = mark(marked, item)
 		switch {
@@ -286,20 +354,53 @@ func (s *Store) loadZone(t *txn, zone Item) (c *zoneCopy, rejected []Item, err e
 			rejected = append(rejected, item)
 		case item.Active:
 			sets = append(sets, *item.Value.RRset)
+			if item.Value.Meta != nil && !item.Value.Meta.IsZero() {
+				if rrMeta == nil {
+					rrMeta = make(map[SetID]RRsetMeta)
+				}
+				rrMeta[SetID{Name: item.Key.Name, Type: item.Key.Type}] = *item.Value.Meta
+			}
 		}
 	})
 	if err != nil {
 		return nil, nil, err
 	}
 	serial := zone.Newest.Serial()
-	if ls, ok, lerr := loadLocalSerial(t, zone.Key.Zone); lerr == nil && ok && dns.SerialGreater(ls, serial) {
+	ls, ok, lerr := loadLocalSerial(t, zone.Key.Zone)
+	if lerr != nil {
+		return nil, nil, lerr
+	}
+	if ok && dns.SerialGreater(ls, serial) {
 		serial = ls
 	}
-	c = newZoneCopy(zone.Key.Zone, sets, serial)
+	zd := ParseZoneData([]byte(head.rawValue))
+	ownEnabled, ownDisabled := splitDisabledSets(zone.Key.Zone, sets, rrMeta)
+	hasDep := zd.AliasOf != "" || zd.Template != ""
+	effectiveSets := applyAliasOrTemplate(zone.Key.Zone, zd, sets, allZones, serial)
+	enabledSets, _ := splitDisabledSets(zone.Key.Zone, effectiveSets, rrMeta)
+	c = newZoneCopy(zone.Key.Zone, enabledSets, serial)
+	c.zone = recomputeUnsignedZONEMD(c.zone)
+	c.served = c.zone
 	c.marked = marked
+	c.disabled = ownDisabled
+	if hasDep {
+		c.hasOwnSets = true
+		c.ownSets = make([]SetID, len(ownEnabled))
+		for i, rr := range ownEnabled {
+			c.ownSets[i] = SetID{Name: rr.Name.Lower(), Type: rr.Type}
+		}
+		slices.SortFunc(c.ownSets, func(a, b SetID) int { return a.compare(b) })
+	}
 	c.head = head
 	c.dnssec, err = loadDNSSEC(t, zone.Key)
-	return c, rejected, err
+	if err != nil {
+		return nil, nil, err
+	}
+	c.weighted = compileWeightedPools(c.zone, rrMeta)
+	c.autoPTR = compileAutoPTR(zone.Key.Zone, zd.AutoPTR, c.dnssec)
+	c.aliasOf = parseOptionalZoneRef(zd.AliasOf)
+	c.templateOf = parseOptionalZoneRef(zd.Template)
+	return c, rejected, nil
 }
 
 // loadViewZone builds a named view's effective zone by merging its active override sets
@@ -325,6 +426,9 @@ func (s *Store) loadViewZone(t *txn, viewItem Item, head zoneHead, def *zoneCopy
 
 	effectiveNewest := newer(def.head.newest, viewItem.Newest)
 	serial := effectiveNewest.Serial()
+	if def.serial != 0 && dns.SerialGreater(def.serial, serial) {
+		serial = def.serial
+	}
 
 	merged := make([]dns.RRset, 0, def.zone.NumSets()+len(overrides))
 	for i := range def.zone.NumNames() {
@@ -350,11 +454,32 @@ func (s *Store) loadViewZone(t *txn, viewItem Item, head zoneHead, def *zoneCopy
 	}
 
 	c = newZoneCopy(viewItem.Key.Zone, merged, serial)
+	c.zone = recomputeUnsignedZONEMD(c.zone)
+	c.served = c.zone
 	c.isView = true
 	c.ownSets = ownSets
 	c.marked = marked
 	c.head = head
+	c.head.kind = def.head.kind
 	c.dnssec = def.dnssec
+	if len(def.weighted) > 0 {
+		ownSetLookup := make(map[SetID]bool, len(ownSets))
+		for _, id := range ownSets {
+			ownSetLookup[id] = true
+		}
+		for id, pool := range def.weighted {
+			if ownSetLookup[id] {
+				continue
+			}
+			if _, ok := c.zone.FindSet(id.Name, id.Type); !ok {
+				continue
+			}
+			if c.weighted == nil {
+				c.weighted = make(map[SetID]*dns.WeightedPool, len(def.weighted))
+			}
+			c.weighted[id] = pool
+		}
+	}
 	if vd, nets, countries, err := compileViewData(viewItem.Value.Data); err == nil {
 		c.viewData = vd
 		c.viewValid = true
@@ -407,6 +532,7 @@ type renewal struct {
 	zones   map[Key]*zoneCopy
 	renewed []renewedZone // the ones that are not the same as before, less the ones deleted
 	changed bool
+	rebuild bool // forces full newZoneCopies rebuild (e.g. secondary/kind/voided/snapshot changes)
 }
 
 type renewedZone struct {
@@ -416,44 +542,100 @@ type renewedZone struct {
 	whole         bool      // any set may have changed
 }
 
+// publishedKeys returns changed plus the ZoneKeys of any renewed default zones not already
+// represented in changed (e.g. dependent alias_of/template zones rebuilt by renew), without
+// mutating changed.
+func (r *renewal) publishedKeys(changed []Key) []Key {
+	if len(r.renewed) == 0 {
+		return changed
+	}
+	var extra []Key
+	var seen map[Key]struct{}
+	for _, z := range r.renewed {
+		if z.key.View != "" {
+			continue
+		}
+		if seen == nil {
+			seen = make(map[Key]struct{}, len(changed)+len(r.renewed))
+			for _, k := range changed {
+				seen[k] = struct{}{}
+				if kinds[k.Kind].zone {
+					seen[k.zoneKey()] = struct{}{}
+				}
+			}
+		}
+		if _, ok := seen[z.key]; !ok {
+			seen[z.key] = struct{}{}
+			extra = append(extra, z.key)
+		}
+	}
+	if len(extra) == 0 {
+		return changed
+	}
+	out := make([]Key, 0, len(changed)+len(extra))
+	out = append(out, changed...)
+	out = append(out, extra...)
+	return out
+}
+
 // copies returns what takes the place of the zones in memory.
 func (r *renewal) copies() *zoneCopies {
 	if !r.changed {
 		return r.current
 	}
 	viewsTouched := slices.ContainsFunc(r.renewed, func(z renewedZone) bool { return z.key.View != "" })
-	metaChanged := false
-	for k, after := range r.zones {
-		if before := r.current.zones[k]; before != nil &&
-			(before.head.disabled != after.head.disabled ||
+	metaChanged := r.rebuild || r.current.served == nil
+	if !metaChanged {
+		for k, after := range r.zones {
+			before := r.current.zones[k]
+			if before == nil ||
+				before.head.kind != after.head.kind ||
+				before.head.disabled != after.head.disabled ||
 				before.head.ecsEnabled != after.head.ecsEnabled ||
 				before.head.hasConfineOverride != after.head.hasConfineOverride ||
 				before.head.confineToZone != after.head.confineToZone ||
 				before.head.hasReportChannelOverride != after.head.hasReportChannelOverride ||
-				before.head.reportChannel != after.head.reportChannel) {
-			metaChanged = true
-			break
+				before.head.reportChannel != after.head.reportChannel ||
+				before.head.rawValue != after.head.rawValue ||
+				before.autoPTR != after.autoPTR ||
+				len(before.weighted) > 0 ||
+				len(after.weighted) > 0 {
+				metaChanged = true
+				break
+			}
 		}
 	}
 	if !viewsTouched && !metaChanged && len(r.zones) == len(r.current.zones) && !slices.ContainsFunc(r.renewed, func(z renewedZone) bool { return z.before == nil }) {
 		var served []*dns.Zone // the ones that are not the same
 		for _, z := range r.renewed {
-			if z.key.View == "" && z.before.served != z.after.served {
-				served = append(served, z.after.served)
+			if z.key.View == "" {
+				if z.after.head.disabled || z.after.head.kind.IsSecondary() || z.after.head.kind.IsCatalog() || z.before.served == nil || z.after.served == nil {
+					return newZoneCopies(r.zones)
+				}
+				if z.before.served != z.after.served {
+					served = append(served, z.after.served)
+				}
 			}
 		}
 		out := &zoneCopies{
 			zones:           r.zones,
 			served:          r.current.served,
+			catalogs:        r.current.catalogs,
 			views:           r.current.views,
 			ecsZones:        r.current.ecsZones,
 			confineZones:    r.current.confineZones,
 			reportChannels:  r.current.reportChannels,
 			secondaryStatus: r.current.secondaryStatus,
+			autoPTR:         r.current.autoPTR,
+			weighted:        r.current.weighted,
 			hasCountryViews: r.current.hasCountryViews,
 		}
 		if len(served) > 0 {
-			out.served = r.current.served.Replace(served...)
+			replaced := r.current.served.Replace(served...)
+			if replaced == nil {
+				return newZoneCopies(r.zones)
+			}
+			out.served = replaced
 		}
 		return out
 	}
@@ -499,9 +681,66 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 
 	var problems []foundProblem
 
-	// Pass 1: renew default zones first so named views can merge against updated default zones.
-	for _, k := range defaultOrder {
+	enqueueViews := func(zone dns.Name) error {
+		for vk := range next.zones {
+			if vk.View != "" && vk.Zone == zone {
+				addView(vk)
+			}
+		}
+		return a.t.each("SELECT view FROM item WHERE kind = 'zone' AND zone = ? AND view <> '' AND created <> zeroblob(16)",
+			[]any{nameKey(zone)}, func(scan func(...any) error) error {
+				var view string
+				if err := scan(&view); err != nil {
+					return err
+				}
+				addView(ZoneViewKey(zone, view))
+				return nil
+			})
+	}
+
+	// Pass 1: renew default zones first so named views and dependent alias/template zones
+	// can merge against updated default zones. Re-enqueueing is bounded by depRebuilds so
+	// dependent zones that ran before their target in defaultOrder are rebuilt after the target.
+	type savedLocalSerial struct {
+		serial uint32
+		ok     bool
+	}
+	renewedIdx := map[Key]int{}
+	recordRenewed := func(z renewedZone) {
+		if idx, exists := renewedIdx[z.key]; exists {
+			orig := next.renewed[idx]
+			z.before = orig.before
+			z.whole = z.whole || orig.whole
+			if len(orig.sets) > 0 && len(z.sets) == 0 {
+				z.sets = orig.sets
+			}
+			next.renewed[idx] = z
+			return
+		}
+		renewedIdx[z.key] = len(next.renewed)
+		next.renewed = append(next.renewed, z)
+	}
+	visitedDefault := map[Key]bool{}
+	origLocalSerial := map[Key]savedLocalSerial{}
+	resetIXFR := map[Key]bool{}
+	effCreatedMS := map[Key]int64{}
+
+	depRebuilds := map[Key]int{}
+	depForced := map[Key]bool{}
+	maxDepRebuilds := len(next.zones) + len(defaultOrder) + 2
+	enqueueDep := func(dep Key) {
+		if depRebuilds[dep] >= maxDepRebuilds {
+			return
+		}
+		depRebuilds[dep]++
+		depForced[dep] = true
+		defaultOrder = append(defaultOrder, dep)
+	}
+	for idx := 0; idx < len(defaultOrder); idx++ {
+		k := defaultOrder[idx]
+		origBefore := next.current.zones[k]
 		before := next.zones[k]
+		revisit := visitedDefault[k]
 		r, err := a.load(k)
 		if err != nil {
 			return nil, nil, err
@@ -521,59 +760,151 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 					next.changed = true
 				}
 			}
+			for _, dep := range dependentZonesOf(next.zones, k.Zone) {
+				enqueueDep(dep)
+			}
 			continue
 		}
 		_, voided := a.voided[k]
 		zd := ParseZoneData(r.value)
-		if NormalizeZoneKind(zd.Kind).IsSecondary() {
+		afterKind := NormalizeZoneKind(zd.Kind)
+		if afterKind.IsSecondary() {
 			// Secondary / SecondaryCatalog zones store RRsets locally (outside HLC sync).
 			z := renewedZone{key: k, before: before, sets: changedSets[k], whole: before == nil || voided}
-			if before == nil || voided || !before.head.kind.IsSecondary() {
-				if z.after, _, err = s.loadZone(a.t, Item{Key: k, Newest: r.newest}); err != nil {
+			uidRotated := before != nil && before.head.kind.IsSecondary() &&
+				before.head.ownerCatalog != "" &&
+				zd.Transfer != nil &&
+				before.head.ownerCatalog == zd.Transfer.OwnerCatalog &&
+				before.head.catalogUID != "" &&
+				zd.Transfer.CatalogUID != "" &&
+				before.head.catalogUID != zd.Transfer.CatalogUID
+			transition := before == nil || voided || before.head.kind != afterKind || before.head.created != r.created || uidRotated
+			if transition {
+				if _, err = a.t.exec("DELETE FROM local_secondary_rrset WHERE zone = ?", nameKey(k.Zone)); err != nil {
 					return nil, nil, err
 				}
+				if _, err = a.t.exec("DELETE FROM local_secondary_state WHERE zone = ?", nameKey(k.Zone)); err != nil {
+					return nil, nil, err
+				}
+			}
+			if voided || (before != nil && !before.head.kind.IsSecondary()) {
+				if err = deleteLocalSerialAndDiffs(a.t, k.Zone); err != nil {
+					return nil, nil, err
+				}
+			}
+			if transition {
+				if z.after, _, err = s.loadZone(a.t, Item{Key: k, Newest: r.newest}, next.zones); err != nil {
+					return nil, nil, err
+				}
+				next.rebuild = true
 			} else {
 				cp := *before
 				z.after = &cp
+				if z.after.dnssec, err = loadDNSSEC(a.t, k); err != nil {
+					return nil, nil, err
+				}
 			}
 			z.renewHead(r)
 			next.zones[k] = z.after
 			next.changed = true
+			if transition {
+				if err = enqueueViews(k.Zone); err != nil {
+					return nil, nil, err
+				}
+				for _, dep := range dependentZonesOf(next.zones, k.Zone) {
+					enqueueDep(dep)
+				}
+			}
 			continue
 		}
-		z := renewedZone{key: k, before: before, sets: changedSets[k], whole: before == nil || voided}
-		var found []dns.Finding
-		nextSerial := r.newest.Serial()
-		if before != nil && !z.whole {
-			if len(z.sets) > 0 {
-				nextSerial = dns.NextMonotonicSerial(before.serial, int64((r.newest.Time/1000)&0x7fffffffffffffff))
-			} else if dns.SerialGreater(before.serial, nextSerial) {
-				nextSerial = before.serial
+		wasSecondary := origBefore != nil && origBefore.head.kind.IsSecondary()
+		if wasSecondary {
+			if _, err = a.t.exec("DELETE FROM local_secondary_rrset WHERE zone = ?", nameKey(k.Zone)); err != nil {
+				return nil, nil, err
 			}
-		} else if prevSerial, hasPrev, serr := loadLocalSerial(a.t, k.Zone); serr == nil && hasPrev {
-			nextSerial = dns.NextMonotonicSerial(prevSerial, int64((r.newest.Time/1000)&0x7fffffffffffffff))
+			if _, err = a.t.exec("DELETE FROM local_secondary_state WHERE zone = ?", nameKey(k.Zone)); err != nil {
+				return nil, nil, err
+			}
+			next.rebuild = true
 		}
+		rawMetaChanged := origBefore != nil && origBefore.head.rawValue != string(r.value)
+		var dnsMetaChanged, autoPTRChanged bool
+		if rawMetaChanged {
+			beforeZD := ParseZoneData([]byte(origBefore.head.rawValue))
+			dnsMetaChanged = beforeZD.AliasOf != zd.AliasOf ||
+				beforeZD.Template != zd.Template ||
+				NormalizeZoneKind(beforeZD.Kind) != NormalizeZoneKind(zd.Kind) ||
+				!reflect.DeepEqual(beforeZD.RRsetMeta, zd.RRsetMeta)
+			autoPTRChanged = !reflect.DeepEqual(beforeZD.AutoPTR, zd.AutoPTR)
+		}
+		hasDep := zd.AliasOf != "" || zd.Template != "" || (origBefore != nil && (!origBefore.aliasOf.IsRoot() || !origBefore.templateOf.IsRoot()))
+		z := renewedZone{
+			key:    k,
+			before: origBefore,
+			sets:   changedSets[k],
+			whole:  origBefore == nil || voided || wasSecondary || dnsMetaChanged || hasDep || depForced[k],
+		}
+		effVer := newer(r.newest, a.version)
+		effTimeSec := int64((effVer.Time / 1000) & 0x7fffffffffffffff)
+		effCreatedMS[k] = int64(effVer.Time & 0x7fffffffffffffff)
+		if voided || wasSecondary {
+			resetIXFR[k] = true
+		}
+
+		var found []dns.Finding
+		shouldBump := len(z.sets) > 0 || dnsMetaChanged || depForced[k] || voided || wasSecondary
+		nextSerial := r.newest.Serial()
+		if origBefore != nil && !z.whole {
+			if shouldBump {
+				nextSerial = dns.NextMonotonicSerial(origBefore.serial, effTimeSec)
+			} else if dns.SerialGreater(origBefore.serial, nextSerial) {
+				nextSerial = origBefore.serial
+			}
+		} else {
+			var prevSerial uint32
+			var hasPrev bool
+			if saved, ok := origLocalSerial[k]; ok {
+				prevSerial, hasPrev = saved.serial, saved.ok
+			} else {
+				var serr error
+				prevSerial, hasPrev, serr = loadLocalSerial(a.t, k.Zone)
+				if serr != nil {
+					return nil, nil, serr
+				}
+				origLocalSerial[k] = savedLocalSerial{serial: prevSerial, ok: hasPrev}
+			}
+			if !hasPrev && origBefore != nil && origBefore.serial != 0 {
+				prevSerial, hasPrev = origBefore.serial, true
+			} else if hasPrev && origBefore != nil && dns.SerialGreater(origBefore.serial, prevSerial) {
+				prevSerial = origBefore.serial
+			}
+			if hasPrev {
+				if shouldBump {
+					nextSerial = dns.NextMonotonicSerial(prevSerial, effTimeSec)
+				} else if dns.SerialGreater(prevSerial, nextSerial) {
+					nextSerial = prevSerial
+				}
+			} else if shouldBump && depForced[k] && dns.SerialGreater(effVer.Serial(), nextSerial) {
+				nextSerial = effVer.Serial()
+			}
+		}
+		visitedDefault[k] = true
 		if err = saveLocalSerial(a.t, k.Zone, nextSerial); err != nil {
 			return nil, nil, err
 		}
 		switch {
 		case z.whole:
-			if z.after, _, err = s.loadZone(a.t, Item{Key: k, Newest: r.newest}); err == nil {
+			if z.after, _, err = s.loadZone(a.t, Item{Key: k, Newest: r.newest}, next.zones); err == nil {
 				var zone *dns.Zone
-				if before != nil {
-					zone = before.zone
+				if origBefore != nil {
+					zone = origBefore.zone
 				}
 				found = dns.NewProblems(zone, z.after.zone)
 			}
-		case len(z.sets) == 0 && before.serial == nextSerial:
-			z.after, found = before, dns.NewProblems(before.zone, before.zone)
+		case len(z.sets) == 0 && origBefore.serial == nextSerial:
+			z.after, found = origBefore, dns.NewProblems(origBefore.zone, origBefore.zone)
 		default:
-			z.after, found, err = s.patchZone(a.t, k, before, z.sets, nextSerial)
-		}
-		if err == nil && before != nil && !z.whole && len(z.sets) > 0 && z.after != before {
-			if err = recordIXFRDiff(a.t, k.Zone, before.zone, z.after.zone, z.sets, before.serial, nextSerial, int64(r.newest.Time&0x7fffffffffffffff)); err != nil {
-				return nil, nil, err
-			}
+			z.after, found, err = s.patchZone(a.t, k, origBefore, z.sets, nextSerial)
 		}
 		if err == nil && !z.whole {
 			err = z.renewDNSSEC(a.t, onlySets[k])
@@ -581,34 +912,78 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 		if err != nil {
 			return nil, nil, err
 		}
-		if z.after != before {
-			next.renewed = append(next.renewed, z)
+		hasDNSSEC := len(z.after.dnssec.Keys) > 0
+		if !z.whole && (autoPTRChanged ||
+			(!hasDNSSEC && zd.AutoPTR != nil && zd.AutoPTR.Enabled && z.after.autoPTR == nil) ||
+			(hasDNSSEC && z.after.autoPTR != nil)) {
+			compiled := compileAutoPTR(k.Zone, zd.AutoPTR, z.after.dnssec)
+			if compiled != z.after.autoPTR {
+				if z.after == origBefore {
+					cp := *origBefore
+					z.after = &cp
+				}
+				z.after.autoPTR = compiled
+			}
 		}
-		if z.renewHead(r); z.after != before {
+		if z.after != origBefore {
+			recordRenewed(z)
+		}
+		if z.renewHead(r); z.after != origBefore {
 			next.zones[k] = z.after
 			next.changed = true
 		}
+		if revisit {
+			problems = slices.DeleteFunc(problems, func(p foundProblem) bool { return p.Zone == k })
+		}
 		for _, f := range found {
-			problems = append(problems, foundProblem{ZoneProblem: ZoneProblem{Zone: k, Problem: f.Problem}, isNew: f.New, created: before == nil})
+			problems = append(problems, foundProblem{ZoneProblem: ZoneProblem{Zone: k, Problem: f.Problem}, isNew: f.New, created: origBefore == nil})
 		}
 
-		// Whenever the default view changes, rebuild, revalidate and re-sign all named views of this zone.
-		if z.after != before || voided {
-			for vk := range next.zones {
-				if vk.View != "" && vk.Zone == k.Zone {
-					addView(vk)
-				}
+		// Whenever a default zone's DNS data, availability, kind, DNSSEC, or weighted pools change,
+		// rebuild its named views; rebuild dependent AliasOf/Template zones when served DNS data,
+		// disabled state, or kind changes.
+		zoneDataChanged := origBefore == nil || voided ||
+			z.after.zone != origBefore.zone ||
+			z.after.head.disabled != origBefore.head.disabled ||
+			z.after.head.kind != origBefore.head.kind
+		viewsNeedRebuild := zoneDataChanged ||
+			z.after.serial != origBefore.serial ||
+			!reflect.DeepEqual(z.after.dnssec, origBefore.dnssec) ||
+			!maps.Equal(z.after.weighted, origBefore.weighted)
+		if viewsNeedRebuild {
+			if err = enqueueViews(k.Zone); err != nil {
+				return nil, nil, err
 			}
-			err = a.t.each("SELECT view FROM item WHERE kind = 'zone' AND zone = ? AND view <> '' AND created <> zeroblob(16)",
-				[]any{nameKey(k.Zone)}, func(scan func(...any) error) error {
-					var view string
-					if err := scan(&view); err != nil {
-						return err
-					}
-					addView(ZoneViewKey(k.Zone, view))
-					return nil
-				})
-			if err != nil {
+		}
+		if zoneDataChanged {
+			for _, dep := range dependentZonesOf(next.zones, k.Zone) {
+				enqueueDep(dep)
+			}
+		}
+	}
+
+	// Record IXFR diffs (or clear stale diffs on voided/secondary transitions) once per final
+	// deduplicated default zone in next.renewed.
+	for _, z := range next.renewed {
+		if z.key.View != "" || z.after == nil || z.after.head.kind.IsSecondary() {
+			continue
+		}
+		if resetIXFR[z.key] {
+			if err := deleteLocalIXFRDiffs(a.t, z.key.Zone); err != nil {
+				return nil, nil, err
+			}
+			continue
+		}
+		if z.before == nil || z.after == z.before || z.before.serial == z.after.serial {
+			continue
+		}
+		createdMS := effCreatedMS[z.key]
+		if !z.whole && len(z.sets) > 0 {
+			if err := recordIXFRDiff(a.t, z.key.Zone, z.before.zone, z.after.zone, z.sets, z.before.serial, z.after.serial, createdMS); err != nil {
+				return nil, nil, err
+			}
+		} else {
+			if err := recordWholeIXFRDiff(a.t, z.key.Zone, z.before.zone, z.after.zone, z.before.serial, z.after.serial, createdMS); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -622,7 +997,7 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 		if err != nil {
 			return nil, nil, err
 		}
-		if def == nil || !r.exists(k) || r.created.Less(def.head.floor) {
+		if def == nil || NormalizeZoneKind(def.head.kind) != ZoneKindPrimary || !r.exists(k) || r.created.Less(def.head.floor) {
 			if before != nil {
 				delete(next.zones, k)
 				next.changed = true
@@ -640,7 +1015,7 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 		}
 		found := dns.NewProblems(beforeZone, after.zone)
 		z := renewedZone{key: k, before: before, after: after, sets: changedSets[k], whole: true}
-		next.renewed = append(next.renewed, z)
+		recordRenewed(z)
 		next.zones[k] = after
 		next.changed = true
 		for _, f := range found {
@@ -685,20 +1060,68 @@ func (s *Store) patchZone(t *txn, zone Key, before *zoneCopy, changed []Key, ser
 	}
 	sets := make([]dns.RRset, 0, len(changed))
 	marked := before.marked
+	disabled := slices.Clone(before.disabled)
+	weighted := before.weighted
+	weightedCloned := false
+	setWeighted := func(id SetID, pool *dns.WeightedPool) {
+		if pool == nil {
+			if _, exists := weighted[id]; !exists {
+				return
+			}
+			if !weightedCloned {
+				weighted = maps.Clone(weighted)
+				weightedCloned = true
+			}
+			delete(weighted, id)
+			if len(weighted) == 0 {
+				weighted = nil
+			}
+			return
+		}
+		if !weightedCloned {
+			if weighted == nil {
+				weighted = make(map[SetID]*dns.WeightedPool)
+			} else {
+				weighted = maps.Clone(weighted)
+			}
+			weightedCloned = true
+		}
+		weighted[id] = pool
+	}
 	for _, k := range changed {
 		id := SetID{k.Name, k.Type}
 		set := dns.RRset{Name: k.Name, Type: k.Type} // it goes away, unless it is there
 		var now []markedSet
+		isDisabled := false
+		activePresent := false
+		var pool *dns.WeightedPool
 		err := s.eachRRset(t, k.query(), func(item Item) {
 			now = mark(now, item)
 			if item.Active {
-				set = *item.Value.RRset
+				activePresent = true
+				if !isApexProtected(zone.Zone, k.Name, k.Type) && item.Value.Meta != nil && item.Value.Meta.Disabled {
+					isDisabled = true
+				}
+				if !isDisabled {
+					set = *item.Value.RRset
+					if item.Value.Meta != nil && len(item.Value.Meta.Weights) > 0 {
+						pool = compileWeightedPoolOne(set, item.Value.Meta.Weights)
+					}
+				}
 			}
 		})
 		if err != nil {
 			return nil, nil, err
 		}
 		sets = append(sets, set)
+		setWeighted(id, pool)
+		if dIdx, dFound := slices.BinarySearchFunc(disabled, id, func(a, b SetID) int { return a.compare(b) }); dFound {
+			if !activePresent || !isDisabled {
+				disabled = slices.Delete(disabled, dIdx, dIdx+1)
+			}
+		} else if activePresent && isDisabled {
+			disabled = slices.Insert(disabled, dIdx, id)
+		}
 		i, found := slices.BinarySearchFunc(marked, id, func(m markedSet, id SetID) int { return m.compare(id) })
 		if found || len(now) > 0 {
 			rest := marked[i:]
@@ -708,7 +1131,16 @@ func (s *Store) patchZone(t *txn, zone Key, before *zoneCopy, changed []Key, ser
 			marked = slices.Concat(marked[:i], now, rest)
 		}
 	}
-	after := &zoneCopy{serial: serial, marked: marked, edited: before.edited + len(sets)}
+	after := &zoneCopy{
+		serial:     serial,
+		marked:     marked,
+		disabled:   disabled,
+		weighted:   weighted,
+		edited:     before.edited + len(sets),
+		autoPTR:    before.autoPTR,
+		aliasOf:    before.aliasOf,
+		templateOf: before.templateOf,
+	}
 	var found []dns.Finding
 	after.zone, found = before.zone.Patch(sets)
 	// What is changed keeps in memory what it took the place of, until most of the zone is new.
@@ -723,6 +1155,7 @@ func (s *Store) patchZone(t *txn, zone Key, before *zoneCopy, changed []Key, ser
 		after.zone, _ = dns.NewZone(zone.Zone, all)
 		after.edited = 0
 	}
+	after.zone = recomputeUnsignedZONEMD(after.zone)
 	after.served = after.zone
 	return after, found, nil
 }

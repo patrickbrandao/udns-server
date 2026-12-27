@@ -57,7 +57,7 @@ De cada RFC vale só o que se aplica a um servidor autoritativo. Transferência 
 | Zona que pode ter DS publicado e ainda não está assinada neste servidor | SERVFAIL, para o resolvedor tentar outro servidor |
 | Consulta malformada | FORMERR, quando o cabeçalho for legível; senão, descartada |
 | Operação não suportada | NOTIMP |
-| NOTIFY (F15, RFC 1996) | tratado conforme [019](019-transferencias-secundarias-e-catalogo.md) (REFUSED se não autorizado ou zona não secundária; NOERROR e refresh imediato se autorizado) |
+| NOTIFY (F15, RFC 1996) | tratado conforme [019](019-transferencias-secundarias-e-catalogo.md) (`NOTAUTH` se zona inexistente, não secundária ou desabilitada; `REFUSED` se origem/TSIG não autorizado; `NOERROR` e refresh imediato se autorizado) |
 | AXFR ou IXFR (F15, RFCs 5936/1995/9103/9250) | transferência streaming se autorizado pela ACL da zona ([019](019-transferencias-secundarias-e-catalogo.md)); REFUSED por padrão quando não autorizado |
 | Zona secundária expirada ou sem primeira cópia (F15) | SERVFAIL com EDE `Expired` ou `NotReady` |
 | Versão de EDNS desconhecida | BADVERS |
@@ -83,7 +83,7 @@ De cada RFC vale só o que se aplica a um servidor autoritativo. Transferência 
   ponteiros de compressão, OPT cujo dono não é a raiz escrita por extenso (RFC 6891) e mensagem cuja leitura passa do
   limite de trabalho, proporcional ao tamanho. O valor do limite está em `docs/dns.md`.
 - Uma consulta (QUERY) cujo cabeçalho anuncia mais registros do que uma consulta leva é FORMERR sem leitura do corpo. Até
-  um registro na seção de autoridade é aceito, por causa do IXFR, que recebe REFUSED.
+  um registro na seção de autoridade é aceito, por causa do IXFR (RFC 1995, autorizado pela ACL da zona ou `REFUSED` por padrão).
 
 ### Tamanho e transporte
 
@@ -110,7 +110,7 @@ De cada RFC vale só o que se aplica a um servidor autoritativo. Transferência 
 - Limite das respostas UDP por rede de origem, sem olhar o nome: 200 por segundo, com o mesmo tratamento acima disso. Conta
   só o que passou pelo limite anterior, para que a inundação de um nome não gaste a cota dos outros. Sem ele, quem conhece
   muitos nomes soma tráfego contra uma vítima.
-- **RRL semântico e anti-flood de logs (F16, `D-0063`):** classifica respostas por categoria (`nxdomain`, `error`, `referral`, `any`, `rrsig`, `wildcard`, `nodata`, `dnskey`, `positive`), agregando `nxdomain`, `error` e `nodata` no apex da zona (mitigando ataques *water torture* de subdomínios aleatórios), utiliza média exponencial suavizada para suavizar rajadas e emite log apenas nas transições `block` e `unblock`.
+- **RRL semântico e anti-flood de logs (F16, `D-0063`):** classifica respostas por categoria (`nxdomain`, `error`, `referral`, `any`, `rrsig`, `wildcard`, `nodata`, `dnskey`, `positive`), agregando `nxdomain`, `error` e `nodata` no apex da zona (mitigando ataques *water torture* de subdomínios aleatórios), utiliza média exponencial suavizada para suavizar rajadas e emite log de serviço apenas nas transições `block` e `unblock`, limitado globalmente por token bucket (rajada de 16 eventos e taxa sustentada de 2/s por limitador, reportando transições suprimidas no campo `not_logged`) para que enxurradas UDP de origens forjadas não saturem `service.log` nem rotacionem registros `security` ([014](014-logs-e-metricas.md), `D-0053`).
 - Redes podem ser isentas dos dois limites na configuração.
 - Consultas com `QR` ligado são descartadas, para evitar ciclos entre servidores.
 

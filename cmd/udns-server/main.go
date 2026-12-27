@@ -106,6 +106,7 @@ type system struct {
 	retentionInterval     time.Duration
 	retentionInitialDelay time.Duration
 	geoipPollInterval     time.Duration
+	expiryCheckInterval   time.Duration
 }
 
 func newSystem(stdout, stderr io.Writer) *system {
@@ -192,6 +193,8 @@ var commands = []command{
 	}},
 	{name: "version", summary: "show version, commit and platform", run: runVersion},
 	{name: "zone", sub: []command{
+		{name: "import", summary: "import DNS records into a zone from BIND or cloud JSON", run: runZoneImport},
+		{name: "export", summary: "export a zone as a BIND zone file", run: runZoneExport},
 		{name: "check", summary: "validate a zone or import file offline", run: runZoneCheck},
 		{name: "mem", summary: "estimate memory usage for a zone or file", run: runZoneMem},
 		{name: "resync", summary: "trigger an immediate refresh/AXFR for a secondary zone", run: runZoneResync},

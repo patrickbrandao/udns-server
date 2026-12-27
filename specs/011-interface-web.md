@@ -21,7 +21,7 @@ Depende de: 009, 010
 |---|---|---|
 | Login e troca de senha | entrada, troca obrigatória no primeiro acesso | F2 |
 | Zonas | lista com busca, estado do DNSSEC; criar e excluir | F2 |
-| Zona | registros com filtro, edição de várias linhas em um lote, formulários por tipo | F2 |
+| Zona | registros com filtro, edição de várias linhas em um lote, formulários estruturados para os tipos principais e modo texto de arquivo de zona para os demais tipos RFC ativos e `TYPEnnn` (`D-0054`), metadados por registro (`disabled`, comentário, `expires_at`, `auto_hints`, `sync_ptr`, pesos de Weighted Round Robin), estado/roteamento de zona (`disabled`, `alias_of`, `template`, `auto_ptr`) e importação/exportação/clonagem de zonas (`D-0055`, `D-0057`) | F2, F8, F10 e F11 |
 | Zona reversa | criação a partir de um bloco de IPs | F2 |
 | DNSSEC | estado, DS para copiar, processo de troca | F2 |
 | Histórico | linha do tempo, comparação e restauração | F3 |
@@ -61,4 +61,4 @@ Guarda no navegador só preferências de exibição. Nenhum token ou dado de zon
 
 ## Decisões relacionadas
 
-D-0018, D-0026, D-0031
+D-0018, D-0026, D-0031, D-0054, D-0055, D-0057

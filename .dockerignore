@@ -147,10 +147,15 @@
 **/*.[cC][eE][rR].*
 **/*.[dD][eE][rR].*
 
-# Tokens and access files: *.token and its copies (x.token.old), .netrc, .pgpass,
-# .git-credentials, htpasswd, .htpasswd, .dockercfg, kubeconfig, *.ovpn, .npmrc
+# Tokens and access files: *.token, *.secret, *.password and their copies (x.token.old,
+# group.secret.old, admin.password.old), .netrc, .pgpass, .git-credentials, htpasswd,
+# .htpasswd, .dockercfg, kubeconfig, *.ovpn, .npmrc
 **/*.[tT][oO][kK][eE][nN]
 **/*.[tT][oO][kK][eE][nN].*
+**/*.[sS][eE][cC][rR][eE][tT]
+**/*.[sS][eE][cC][rR][eE][tT].*
+**/*.[pP][aA][sS][sS][wW][oO][rR][dD]
+**/*.[pP][aA][sS][sS][wW][oO][rR][dD].*
 **/.[nN][eE][tT][rR][cC]
 **/.[pP][gG][pP][aA][sS][sS]
 **/.[gG][iI][tT]-[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]
@@ -185,8 +190,9 @@
 **/*.[mM][mM][dD][bB]-*
 **/*.[mM][mM][dD][bB]_*
 
-# Dumps and backups: *.dump, compressed *.sql (gz, bz2, xz, zst, zip, 7z, lz4), *.bak and the
-# copies with a suffix (x.dump.1, x.sql.gz.1, x.bak.old); *backup* archived or compressed
+# Dumps and backups: *.dump, compressed *.sql (gz, bz2, xz, zst, zip, 7z, lz4), *.bak,
+# *.udnsbak and the copies with a suffix (x.dump.1, x.sql.gz.1, x.bak.old, x.udnsbak.old);
+# *backup* archived or compressed
 # (backup.tar, backup.tar.xz, backup.tgz, backup.zip, backup.7z, backup.gz, backup.zst and the
 # like); encrypted files, backups or not (*.enc, *.age, *.gpg: backup.enc, backup.json.enc,
 # secring.gpg) and *backup*.asc. Only *backup*.asc: an *.asc may be a public key.
@@ -209,6 +215,8 @@
 **/*.[sS][qQ][lL].[lL][zZ]4.*
 **/*.[bB][aA][kK]
 **/*.[bB][aA][kK].*
+**/*.[uU][dD][nN][sS][bB][aA][kK]
+**/*.[uU][dD][nN][sS][bB][aA][kK].*
 **/*[bB][aA][cC][kK][uU][pP]*.[tT][aA][rR]
 **/*[bB][aA][cC][kK][uU][pP]*.[tT][aA][rR].*
 **/*[bB][aA][cC][kK][uU][pP]*.[tT][gG][zZ]
@@ -370,6 +378,10 @@ web/coverage
 **/*.[dD][eE][rR].*/**
 **/*.[tT][oO][kK][eE][nN]/**
 **/*.[tT][oO][kK][eE][nN].*/**
+**/*.[sS][eE][cC][rR][eE][tT]/**
+**/*.[sS][eE][cC][rR][eE][tT].*/**
+**/*.[pP][aA][sS][sS][wW][oO][rR][dD]/**
+**/*.[pP][aA][sS][sS][wW][oO][rR][dD].*/**
 **/.[nN][eE][tT][rR][cC]/**
 **/.[pP][gG][pP][aA][sS][sS]/**
 **/.[gG][iI][tT]-[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]/**
@@ -413,6 +425,8 @@ web/coverage
 **/*.[sS][qQ][lL].[lL][zZ]4.*/**
 **/*.[bB][aA][kK]/**
 **/*.[bB][aA][kK].*/**
+**/*.[uU][dD][nN][sS][bB][aA][kK]/**
+**/*.[uU][dD][nN][sS][bB][aA][kK].*/**
 **/*[bB][aA][cC][kK][uU][pP]*.[tT][aA][rR]/**
 **/*[bB][aA][cC][kK][uU][pP]*.[tT][aA][rR].*/**
 **/*[bB][aA][cC][kK][uU][pP]*.[tT][gG][zZ]/**

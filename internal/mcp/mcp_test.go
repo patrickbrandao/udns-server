@@ -208,6 +208,12 @@ func (s *nonBatchAccessStore) SetDetails(ctx context.Context, zone store.Key, se
 func (s *nonBatchAccessStore) Commit(ctx context.Context, e store.Edit) (store.Result, error) {
 	return s.inner.Commit(ctx, e)
 }
+func (s *nonBatchAccessStore) CommitRRsets(ctx context.Context, author string, source store.Source, dry bool, edits []store.RRsetEdit, allowed func(context.Context) error, checkPTR func(ctx context.Context, revZone, ptrName dns.Name) error, opts ...store.RRsetCommitOptions) (store.Result, error) {
+	return s.inner.CommitRRsets(ctx, author, source, dry, edits, allowed, checkPTR, opts...)
+}
+func (s *nonBatchAccessStore) SecondaryRRsets(ctx context.Context, zone dns.Name) ([]dns.RRset, error) {
+	return s.inner.SecondaryRRsets(ctx, zone)
+}
 func (s *nonBatchAccessStore) Preview(ctx context.Context, e store.Edit) (store.Result, error) {
 	return s.inner.Preview(ctx, e)
 }
@@ -379,7 +385,7 @@ func TestBatchConflictEmptyConflictsSerializesAsArray(t *testing.T) {
 			{Index: 0, Key: store.RRsetKey(mustName("conflict.example"), mustName("www.conflict.example"), dns.TypeA)},
 		},
 	}
-	probErr := x.batchConflict(r, mustName("conflict.example"), ce)
+	probErr := x.batchConflict(r, mustName("conflict.example"), "", ce)
 	p, ok := errors.AsType[*problem](probErr)
 	if !ok {
 		t.Fatalf("batchConflict returned %T, want *problem", probErr)

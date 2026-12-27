@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -813,7 +814,7 @@ func TestReloadSyncAndTSIGLookupEdgeCases(t *testing.T) {
 	// Waiting guard must reject even a valid persisted TSIG key, and accept it once waiting ends.
 	var h metrics.Health
 	h.SetWaiting(true)
-	lookup := newTSIGKeyLookup(st, &h, time.Now, logger)
+	lookup := newTSIGKeyLookup(st, nil, &h, time.Now, logger)
 	must(t, lookup.Start(t.Context()))
 	defer func() { must(t, lookup.Stop(context.Background())) }()
 	validName, _ := dns.ParseName("valid." + testZone)
@@ -1048,7 +1049,7 @@ func TestTSIGKeyCacheZeroDBReadsAndDynamicUpdates(t *testing.T) {
 	srv.db = &trackedDatabase{database: counted, edits: &srv.edits, onChange: srv.onStoreChange}
 
 	var watchRefreshes atomic.Int64
-	lookup := newTSIGKeyLookup(srv.db, &h, nowFn, logger)
+	lookup := newTSIGKeyLookup(srv.db, nil, &h, nowFn, logger)
 	lookup.onWatchRefresh = func() { watchRefreshes.Add(1) }
 	must(t, lookup.Start(t.Context()))
 	defer func() { must(t, lookup.Stop(context.Background())) }()
@@ -1262,7 +1263,7 @@ func TestTSIGKeyLookupTransientPrivateErrorAndWatchRetry(t *testing.T) {
 
 	flaky := &flakyPrivateDatabase{database: st}
 	var h metrics.Health
-	lookup := newTSIGKeyLookup(flaky, &h, time.Now, logger)
+	lookup := newTSIGKeyLookup(flaky, nil, &h, time.Now, logger)
 	lookup.retryInterval = 15 * time.Millisecond
 	must(t, lookup.Start(t.Context()))
 	defer func() { must(t, lookup.Stop(context.Background())) }()
@@ -1434,7 +1435,7 @@ func TestTSIGKeyLookupWatchBackoffAndWarnSuppression(t *testing.T) {
 
 	flaky := &flakyPrivateDatabase{database: st}
 	var h metrics.Health
-	lookup := newTSIGKeyLookup(flaky, &h, nowFn, logger)
+	lookup := newTSIGKeyLookup(flaky, nil, &h, nowFn, logger)
 	lookup.retryInterval = 15 * time.Millisecond
 	lookup.retryMaxInterval = 60 * time.Millisecond
 	lookup.warnRepeat = 5 * time.Minute
@@ -1569,4 +1570,712 @@ func TestTSIGKeyLookupWatchBackoffAndWarnSuppression(t *testing.T) {
 	if recoveredInfo != 1 {
 		t.Errorf("recovery info log count = %d, want 1\nlogs:\n%s", recoveredInfo, logBuf.String())
 	}
+}
+
+type flakyAuthItemsDatabase struct {
+	database
+	mu        sync.Mutex
+	failKind  store.Kind
+	failErr   error
+	failCount int
+}
+
+func (f *flakyAuthItemsDatabase) unwrap() database { return f.database }
+
+func (f *flakyAuthItemsDatabase) Items(ctx context.Context, q store.Query) ([]store.Item, error) {
+	f.mu.Lock()
+	if f.failCount != 0 && q.Kind == f.failKind {
+		if f.failCount > 0 {
+			f.failCount--
+		}
+		err := f.failErr
+		f.mu.Unlock()
+		return nil, err
+	}
+	f.mu.Unlock()
+	return f.database.Items(ctx, q)
+}
+
+func (f *flakyAuthItemsDatabase) setFailure(kind store.Kind, count int, err error) {
+	f.mu.Lock()
+	f.failKind = kind
+	f.failCount = count
+	f.failErr = err
+	f.mu.Unlock()
+}
+
+// TestAudit027TSIGRevocationOnAccountAndPermissionChange verifies that deactivating an account,
+// demoting an administrator, or revoking/downgrading a zone Editor permission immediately removes
+// the account's TSIG keys from tsigKeyLookup (both via local Commit/onStoreChange and via P2P
+// Store.Subscribe), causing signed DNS queries, AXFR/IXFR, and NOTIFY to return NOTAUTH while
+// keeping LookupTSIGKey strictly lock-free with zero SQLite reads and preserving the previous
+// snapshot on transient auth-read DB errors.
+func TestAudit027TSIGRevocationOnAccountAndPermissionChange(t *testing.T) {
+	ctx := t.Context()
+	logger, err := ulog.New(ulog.Options{})
+	must(t, err)
+	defer func() { must(t, logger.Shutdown(context.Background())) }()
+
+	st, err := store.Open(ctx, t.TempDir())
+	must(t, err)
+	defer func() { _ = st.Close() }()
+
+	counted := &countingTSIGDatabase{database: st}
+	flaky := &flakyAuthItemsDatabase{database: counted}
+	var h metrics.Health
+	srv := &server{logger: logger}
+	srv.db = &trackedDatabase{database: flaky, edits: &srv.edits, onChange: srv.onStoreChange}
+
+	authMgr := auth.New(srv.db, auth.Options{
+		Hash: func(password, salt []byte) []byte {
+			sum := sha256.Sum256(append(append([]byte(nil), password...), salt...))
+			return sum[:]
+		},
+	})
+	defer authMgr.Close()
+	op := authMgr.Operator()
+
+	// Create root admin, second admin (adm2), and zone editor (ed).
+	_, err = authMgr.CreateFirstAdministrator(ctx, "rootadmin", config.NewSecret("correct horse battery one"))
+	must(t, err)
+	adm2Acc, err := authMgr.CreateAccount(ctx, op, auth.NewAccount{
+		Name: "adm2", Administrator: true, Password: config.NewSecret("correct horse battery two"),
+	})
+	must(t, err)
+	edAcc, err := authMgr.CreateAccount(ctx, op, auth.NewAccount{
+		Name: "ed", Administrator: false, Password: config.NewSecret("correct horse battery three"),
+	})
+	must(t, err)
+
+	revZone, _ := dns.ParseName("rev.example.")
+	secZone, _ := dns.ParseName("sec.example.")
+	soa, _ := dns.ParseRRset(revZone, dns.TypeSOA, 3600, []string{"ns1.rev.example. hostmaster.rev.example. 1 3600 600 86400 300"}, revZone)
+	ns, _ := dns.ParseRRset(revZone, dns.TypeNS, 3600, []string{"ns1.rev.example."}, revZone)
+	www, _ := dns.ParseRRset(mustParseName(t, "www.rev.example."), dns.TypeA, 300, []string{"192.0.2.10"}, revZone)
+
+	_, err = srv.db.Commit(ctx, op.Edit(
+		store.EditItem{
+			Key: store.ZoneKey(revZone),
+			Value: store.Value{Data: store.EncodeZoneData(store.ZoneData{
+				Kind: store.ZoneKindPrimary,
+				Transfer: &store.ZoneTransferConfig{
+					AllowTransfer: []store.TransferACLRule{{
+						CIDRs:        []string{"127.0.0.0/8"},
+						TSIGKeyNames: []string{"edkey.rev.example.", "adm2key.rev.example."},
+						Transports:   []string{"tcp"},
+					}},
+				},
+			})},
+		},
+		store.EditItem{Key: store.RRsetKey(revZone, revZone, dns.TypeSOA), Value: store.Value{RRset: &soa}},
+		store.EditItem{Key: store.RRsetKey(revZone, revZone, dns.TypeNS), Value: store.Value{RRset: &ns}},
+		store.EditItem{Key: store.RRsetKey(revZone, mustParseName(t, "www.rev.example."), dns.TypeA), Value: store.Value{RRset: &www}},
+		store.EditItem{
+			Key: store.ZoneKey(secZone),
+			Value: store.Value{Data: store.EncodeZoneData(store.ZoneData{
+				Kind: store.ZoneKindSecondary,
+				Transfer: &store.ZoneTransferConfig{
+					Primaries: []store.PrimaryEndpoint{{Address: "192.0.2.10", Port: 53, Transport: "tcp"}},
+					AllowNotify: []store.NotifyACLRule{{
+						CIDRs:        []string{"127.0.0.0/8"},
+						TSIGKeyNames: []string{"edkey.sec.example."},
+					}},
+				},
+			})},
+		},
+	))
+	must(t, err)
+
+	edPermRev, err := authMgr.SetPermission(ctx, op, "ed", revZone, auth.Editor, store.Version{})
+	must(t, err)
+	_, err = authMgr.SetPermission(ctx, op, "ed", secZone, auth.Editor, store.Version{})
+	must(t, err)
+
+	edRevSecret := bytes.Repeat([]byte{0x41}, 32)
+	edSecSecret := bytes.Repeat([]byte{0x42}, 32)
+	adm2Secret := bytes.Repeat([]byte{0x43}, 32)
+	edKeyData, err := json.Marshal(api.TSIGKeyData{Name: "edkey", Algorithm: "hmac-sha256"})
+	must(t, err)
+	adm2KeyData, err := json.Marshal(api.TSIGKeyData{Name: "adm2key", Algorithm: "hmac-sha256"})
+	must(t, err)
+
+	_, err = srv.db.Commit(ctx, op.Edit(
+		store.EditItem{Key: store.Key{Kind: store.KindTSIGKey, Zone: revZone, Account: "ed", ID: "k-ed-rev"}, Value: store.Value{Data: edKeyData}, Private: edRevSecret},
+		store.EditItem{Key: store.Key{Kind: store.KindTSIGKey, Zone: secZone, Account: "ed", ID: "k-ed-sec"}, Value: store.Value{Data: edKeyData}, Private: edSecSecret},
+		store.EditItem{Key: store.Key{Kind: store.KindTSIGKey, Zone: revZone, Account: "adm2", ID: "k-adm2-rev"}, Value: store.Value{Data: adm2KeyData}, Private: adm2Secret},
+	))
+	must(t, err)
+
+	var watchRefreshes atomic.Int64
+	lookup := newTSIGKeyLookup(srv.db, authMgr, &h, time.Now, logger)
+	lookup.onWatchRefresh = func() { watchRefreshes.Add(1) }
+	must(t, lookup.Start(ctx))
+	defer func() { must(t, lookup.Stop(context.Background())) }()
+	srv.tsigKeys.Store(lookup)
+
+	edRevName := mustParseName(t, "edkey.rev.example.")
+	edSecName := mustParseName(t, "edkey.sec.example.")
+	adm2RevName := mustParseName(t, "adm2key.rev.example.")
+
+	// Wire real TransferManager and Responder backed by lookup to test DNS QUERY, AXFR, and NOTIFY.
+	tm := dnsserver.NewTransferManager(dnsserver.TransferOptions{Store: st, Keys: lookup, Timeout: 5 * time.Second})
+	defer tm.Close()
+	resp := dnsserver.NewResponderWithOptions(dnsserver.ResponderOptions{Source: st, Keys: lookup, Transfers: tm})
+
+	edRevDNSKey, err := dns.NewTSIGKey(edRevName, dns.TSIGHMACSHA256, edRevSecret)
+	must(t, err)
+	edSecDNSKey, err := dns.NewTSIGKey(edSecName, dns.TSIGHMACSHA256, edSecSecret)
+	must(t, err)
+
+	var nextQueryID uint16 = 0x1234
+	sendSignedQuery := func(qname dns.Name, qtype dns.Type, opcode dns.Opcode, key *dns.TSIGKey) dns.RCode {
+		nextQueryID++
+		var buf [4096]byte
+		var b dns.Builder
+		b.Reset(buf[:], dns.Header{ID: nextQueryID, Opcode: opcode, Authoritative: opcode == dns.OpcodeNotify})
+		must(t, b.Reserve(key.ReserveLen()))
+		must(t, b.AddQuestion(dns.Question{Name: qname, Type: qtype, Class: dns.ClassIN}))
+		wire, werr := b.Finish()
+		must(t, werr)
+		signed, _, serr := key.SignRequest(wire, time.Now())
+		must(t, serr)
+		rep := resp.Respond(make([]byte, 4096), dnsserver.Query{
+			Message: signed, Source: netip.MustParseAddr("127.0.0.1"), Transport: dnsserver.UDP,
+		})
+		return rep.RCode
+	}
+
+	sendSignedAXFR := func(zone dns.Name, key *dns.TSIGKey) dns.RCode {
+		var buf [4096]byte
+		var b dns.Builder
+		b.Reset(buf[:], dns.Header{ID: 0x5678, Opcode: dns.OpcodeQuery})
+		must(t, b.Reserve(key.ReserveLen()))
+		must(t, b.AddQuestion(dns.Question{Name: zone, Type: dns.TypeAXFR, Class: dns.ClassIN}))
+		wire, werr := b.Finish()
+		must(t, werr)
+		signed, _, serr := key.SignRequest(wire, time.Now())
+		must(t, serr)
+		var out bytes.Buffer
+		tm.HandleStreamTransfer(ctx, &out, signed, netip.MustParseAddr("127.0.0.1"), dnsserver.TCP)
+		raw := out.Bytes()
+		if len(raw) < 14 {
+			t.Fatalf("short AXFR reply (%d bytes)", len(raw))
+		}
+		frameLen := int(binary.BigEndian.Uint16(raw[:2]))
+		var msg dns.Message
+		must(t, msg.Unpack(raw[2:2+frameLen]))
+		return msg.Header.RCode
+	}
+
+	// 1. Baseline: active Editor and Admin keys are cached with ZERO SQLite reads on LookupTSIGKey.
+	counted.itemsCalls.Store(0)
+	counted.privateCalls.Store(0)
+	if _, ok := lookup.LookupTSIGKey(edRevName); !ok {
+		t.Fatal("expected edkey.rev.example. to be active initially")
+	}
+	if _, ok := lookup.LookupTSIGKey(edSecName); !ok {
+		t.Fatal("expected edkey.sec.example. to be active initially")
+	}
+	if _, ok := lookup.LookupTSIGKey(adm2RevName); !ok {
+		t.Fatal("expected adm2key.rev.example. to be active initially")
+	}
+	if counted.itemsCalls.Load() != 0 || counted.privateCalls.Load() != 0 {
+		t.Fatalf("LookupTSIGKey touched SQLite: items=%d private=%d, want 0/0",
+			counted.itemsCalls.Load(), counted.privateCalls.Load())
+	}
+	if rc := sendSignedQuery(mustParseName(t, "www.rev.example."), dns.TypeA, dns.OpcodeQuery, edRevDNSKey); rc != dns.RCodeNoError {
+		t.Fatalf("signed QUERY before revocation = %s, want NOERROR", rc)
+	}
+	if rc := sendSignedAXFR(revZone, edRevDNSKey); rc != dns.RCodeNoError {
+		t.Fatalf("signed AXFR before revocation = %s, want NOERROR", rc)
+	}
+	if rc := sendSignedQuery(secZone, dns.TypeSOA, dns.OpcodeNotify, edSecDNSKey); rc != dns.RCodeNoError {
+		t.Fatalf("signed NOTIFY before revocation = %s, want NOERROR", rc)
+	}
+
+	// 2. Downgrade ed from Editor to Viewer on rev.example. -> IMMEDIATELY revoked via onStoreChange!
+	edPermRev, err = authMgr.SetPermission(ctx, op, "ed", revZone, auth.Viewer, edPermRev.Version)
+	must(t, err)
+	if _, ok := lookup.LookupTSIGKey(edRevName); ok {
+		t.Fatal("LookupTSIGKey(edkey.rev.example.) = true after downgrade to Viewer, want false")
+	}
+	if _, ok := lookup.LookupTSIGKey(edSecName); !ok {
+		t.Fatal("LookupTSIGKey(edkey.sec.example.) unexpectedly revoked when only rev.example. permission changed")
+	}
+	if rc := sendSignedQuery(mustParseName(t, "www.rev.example."), dns.TypeA, dns.OpcodeQuery, edRevDNSKey); rc != dns.RCodeNotAuth {
+		t.Fatalf("signed QUERY after downgrade to Viewer = %s, want NOTAUTH", rc)
+	}
+	if rc := sendSignedAXFR(revZone, edRevDNSKey); rc != dns.RCodeNotAuth {
+		t.Fatalf("signed AXFR after downgrade to Viewer = %s, want NOTAUTH", rc)
+	}
+
+	// 3. Re-promote ed to Editor -> key becomes valid again; then delete permission directly on st
+	// (simulating P2P sync arrival via Store.Subscribe rather than local trackedDatabase.Commit).
+	edPermRev, err = authMgr.SetPermission(ctx, op, "ed", revZone, auth.Editor, edPermRev.Version)
+	must(t, err)
+	if _, ok := lookup.LookupTSIGKey(edRevName); !ok {
+		t.Fatal("LookupTSIGKey(edkey.rev.example.) = false after re-granting Editor")
+	}
+	beforeWatch := watchRefreshes.Load()
+	_, err = st.Commit(ctx, store.Edit{
+		Author: "sync",
+		Source: store.SourceCLI,
+		Items:  []store.EditItem{{Key: store.Key{Kind: store.KindPermission, Zone: revZone, Account: "ed"}, Base: edPermRev.Version}},
+	})
+	must(t, err)
+	waitFor(t, 2*time.Second, "watch refreshes TSIG cache on KindPermission delete", func() bool {
+		if watchRefreshes.Load() <= beforeWatch {
+			return false
+		}
+		_, ok := lookup.LookupTSIGKey(edRevName)
+		return !ok
+	})
+
+	// 4. Re-grant Editor on rev.example., then deactivate ed (active: false) -> revokes ALL of ed's keys immediately!
+	_, err = authMgr.SetPermission(ctx, op, "ed", revZone, auth.Editor, store.Version{})
+	must(t, err)
+	if _, ok := lookup.LookupTSIGKey(edRevName); !ok {
+		t.Fatal("expected edkey.rev.example. valid after re-granting Editor")
+	}
+	inactive := false
+	edAcc, err = authMgr.UpdateAccount(ctx, op, "ed", edAcc.Version, auth.AccountChange{Active: &inactive})
+	must(t, err)
+	_ = edAcc
+	if _, ok := lookup.LookupTSIGKey(edRevName); ok {
+		t.Fatal("LookupTSIGKey(edkey.rev.example.) = true after account deactivated, want false")
+	}
+	if _, ok := lookup.LookupTSIGKey(edSecName); ok {
+		t.Fatal("LookupTSIGKey(edkey.sec.example.) = true after account deactivated, want false")
+	}
+	if rc := sendSignedQuery(mustParseName(t, "www.rev.example."), dns.TypeA, dns.OpcodeQuery, edRevDNSKey); rc != dns.RCodeNotAuth {
+		t.Fatalf("signed QUERY after account deactivation = %s, want NOTAUTH", rc)
+	}
+	if rc := sendSignedAXFR(revZone, edRevDNSKey); rc != dns.RCodeNotAuth {
+		t.Fatalf("signed AXFR after account deactivation = %s, want NOTAUTH", rc)
+	}
+	if rc := sendSignedQuery(secZone, dns.TypeSOA, dns.OpcodeNotify, edSecDNSKey); rc != dns.RCodeNotAuth {
+		t.Fatalf("signed NOTIFY after account deactivation = %s, want NOTAUTH", rc)
+	}
+
+	// 5. Demote adm2 (administrator: false) without zone permission -> revokes adm2key immediately!
+	nonAdmin := false
+	adm2Acc, err = authMgr.UpdateAccount(ctx, op, "adm2", adm2Acc.Version, auth.AccountChange{Administrator: &nonAdmin})
+	must(t, err)
+	if _, ok := lookup.LookupTSIGKey(adm2RevName); ok {
+		t.Fatal("LookupTSIGKey(adm2key.rev.example.) = true after administrator demotion, want false")
+	}
+
+	// Re-promote adm2 so there is an active key to test transient auth-read error preservation.
+	isAdmin := true
+	_, err = authMgr.UpdateAccount(ctx, op, "adm2", adm2Acc.Version, auth.AccountChange{Administrator: &isAdmin})
+	must(t, err)
+	if _, ok := lookup.LookupTSIGKey(adm2RevName); !ok {
+		t.Fatal("expected adm2key.rev.example. active after re-promoting adm2")
+	}
+
+	// 6. Stop watcher so background refreshes don't race, then verify that a transient DB error
+	// during auth.Manager directory read aborts Refresh and preserves the previous snapshot!
+	must(t, lookup.Stop(context.Background()))
+	dummyZone, _ := dns.ParseName("dummy.example.")
+	dummySOA, _ := dns.ParseRRset(dummyZone, dns.TypeSOA, 3600, []string{"ns1.dummy.example. hostmaster.dummy.example. 1 3600 600 86400 300"}, dummyZone)
+	dummyNS, _ := dns.ParseRRset(dummyZone, dns.TypeNS, 3600, []string{"ns1.dummy.example."}, dummyZone)
+	_, err = st.Commit(ctx, store.Edit{
+		Author: "sync", Source: store.SourceCLI,
+		Items: []store.EditItem{
+			{Key: store.ZoneKey(dummyZone), Value: store.Value{Data: store.EncodeZoneData(store.ZoneData{Kind: store.ZoneKindPrimary})}},
+			{Key: store.RRsetKey(dummyZone, dummyZone, dns.TypeSOA), Value: store.Value{RRset: &dummySOA}},
+			{Key: store.RRsetKey(dummyZone, dummyZone, dns.TypeNS), Value: store.Value{RRset: &dummyNS}},
+		},
+	})
+	must(t, err)
+	flaky.setFailure(store.KindAccount, 1, store.ErrIO)
+	if rerr := lookup.Refresh(ctx); !errors.Is(rerr, store.ErrIO) {
+		t.Fatalf("Refresh with transient auth DB error = %v, want store.ErrIO", rerr)
+	}
+	if _, ok := lookup.LookupTSIGKey(adm2RevName); !ok {
+		t.Fatal("previous TSIG snapshot was wiped on transient auth DB error")
+	}
+
+	// 7. Zero SQLite reads on LookupTSIGKey after all revocations and transient error recovery.
+	counted.itemsCalls.Store(0)
+	counted.privateCalls.Store(0)
+	for range 10 {
+		if _, ok := lookup.LookupTSIGKey(adm2RevName); !ok {
+			t.Fatal("expected adm2key.rev.example. in memory")
+		}
+		if _, ok := lookup.LookupTSIGKey(edRevName); ok {
+			t.Fatal("expected revoked edkey.rev.example. absent in memory")
+		}
+	}
+	if counted.itemsCalls.Load() != 0 || counted.privateCalls.Load() != 0 {
+		t.Fatalf("LookupTSIGKey after revocations touched SQLite: items=%d private=%d, want 0/0",
+			counted.itemsCalls.Load(), counted.privateCalls.Load())
+	}
+}
+
+// TestAudit028TSIGKeyLookupForwardUpdateExpiredRevokedAndWaiting verifies end-to-end with the
+// real production tsigKeyLookup, store.Store, auth.Manager, TransferManager, and Responder that:
+// (1) HasLocalTSIGKey performs zero SQLite reads;
+// (2) already-expired, newly-expired, and account/permission-revoked local TSIG keys are rejected
+// with NOTAUTH by ForwardUpdate even when allow_cidrs matches (no passthrough to Primary);
+// (3) unknown external keys pass through only when allow_cidrs is non-empty and fail with NOTAUTH
+// when allow_cidrs is empty;
+// (4) Waiting state causes ForwardUpdate to return SERVFAIL + EDE NotReady without forwarding;
+// (5) local acme_only keys loaded from SQLite have their scope enforced before forwarding.
+func TestAudit028TSIGKeyLookupForwardUpdateExpiredRevokedAndWaiting(t *testing.T) {
+	ctx := t.Context()
+	logger, err := ulog.New(ulog.Options{})
+	must(t, err)
+	defer func() { must(t, logger.Shutdown(context.Background())) }()
+
+	st, err := store.Open(ctx, t.TempDir())
+	must(t, err)
+	defer func() { _ = st.Close() }()
+
+	counted := &countingTSIGDatabase{database: st}
+	var h metrics.Health
+	srv := &server{logger: logger}
+	srv.db = &trackedDatabase{database: counted, edits: &srv.edits, onChange: srv.onStoreChange}
+
+	authMgr := auth.New(srv.db, auth.Options{
+		Hash: func(password, salt []byte) []byte {
+			sum := sha256.Sum256(append(append([]byte(nil), password...), salt...))
+			return sum[:]
+		},
+	})
+	defer authMgr.Close()
+	op := authMgr.Operator()
+
+	_, err = authMgr.CreateFirstAdministrator(ctx, "rootadmin", config.NewSecret("correct horse battery one"))
+	must(t, err)
+	edAcc, err := authMgr.CreateAccount(ctx, op, auth.NewAccount{
+		Name: "ed", Administrator: false, Password: config.NewSecret("correct horse battery two"),
+	})
+	must(t, err)
+
+	// Counting mock Primary that returns NOERROR to every DNS UPDATE.
+	var primaryConns atomic.Int64
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+	must(t, err)
+	var srvWG sync.WaitGroup
+	srvWG.Go(func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			primaryConns.Add(1)
+			_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+			var reqLen [2]byte
+			if _, rerr := io.ReadFull(c, reqLen[:]); rerr == nil {
+				reqBody := make([]byte, binary.BigEndian.Uint16(reqLen[:]))
+				if _, rerr = io.ReadFull(c, reqBody); rerr == nil {
+					id := binary.BigEndian.Uint16(reqBody[:2])
+					var rb dns.Builder
+					rb.Reset(make([]byte, 512), dns.Header{
+						ID: id, Response: true, Opcode: dns.OpcodeUpdate, RCode: dns.RCodeNoError,
+					})
+					if out, ferr := rb.Finish(); ferr == nil {
+						var outLen [2]byte
+						binary.BigEndian.PutUint16(outLen[:], uint16(len(out)&0xffff))
+						_, _ = c.Write(outLen[:])
+						_, _ = c.Write(out)
+					}
+				}
+			}
+			_ = c.Close()
+		}
+	})
+	defer func() {
+		_ = ln.Close()
+		srvWG.Wait()
+	}()
+	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		t.Fatalf("unexpected addr %T", ln.Addr())
+	}
+
+	secCIDRZ := mustParseName(t, "sec028.example.")
+	secTSIGOnlyZ := mustParseName(t, "tsig028.example.")
+	_, err = srv.db.Commit(ctx, op.Edit(
+		store.EditItem{
+			Key: store.ZoneKey(secCIDRZ),
+			Value: store.Value{Data: store.EncodeZoneData(store.ZoneData{
+				Kind: store.ZoneKindSecondary,
+				Transfer: &store.ZoneTransferConfig{
+					Primaries: []store.PrimaryEndpoint{{Address: "127.0.0.1", Port: tcpAddr.Port, Transport: "tcp"}},
+					UpdateForwarding: &store.UpdateForwardingPolicy{
+						Enabled: true, AllowCIDRs: []string{"127.0.0.0/8"}, RequireTSIG: true, Transport: "tcp", TimeoutSeconds: 2,
+					},
+				},
+			})},
+		},
+		store.EditItem{
+			Key: store.ZoneKey(secTSIGOnlyZ),
+			Value: store.Value{Data: store.EncodeZoneData(store.ZoneData{
+				Kind: store.ZoneKindSecondary,
+				Transfer: &store.ZoneTransferConfig{
+					Primaries: []store.PrimaryEndpoint{{Address: "127.0.0.1", Port: tcpAddr.Port, Transport: "tcp"}},
+					UpdateForwarding: &store.UpdateForwardingPolicy{
+						Enabled: true, RequireTSIG: true, Transport: "tcp", TimeoutSeconds: 2,
+					},
+				},
+			})},
+		},
+	))
+	must(t, err)
+	edPerm, err := authMgr.SetPermission(ctx, op, "ed", secCIDRZ, auth.Editor, store.Version{})
+	must(t, err)
+
+	var clockMu sync.Mutex
+	curNow := time.Now().UTC().Truncate(time.Second)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		curNow = curNow.Add(d)
+		clockMu.Unlock()
+	}
+
+	past := curNow.Add(-time.Minute)
+	soon := curNow.Add(2 * time.Minute)
+	activeData, err := json.Marshal(api.TSIGKeyData{Name: "active", Algorithm: "hmac-sha256"})
+	must(t, err)
+	alreadyExpData, err := json.Marshal(api.TSIGKeyData{Name: "alreadyexp", Algorithm: "hmac-sha256", ExpiresAt: &past})
+	must(t, err)
+	expLaterData, err := json.Marshal(api.TSIGKeyData{Name: "explater", Algorithm: "hmac-sha256", ExpiresAt: &soon})
+	must(t, err)
+	edData, err := json.Marshal(api.TSIGKeyData{Name: "edkey", Algorithm: "hmac-sha256"})
+	must(t, err)
+	acmeData, err := json.Marshal(api.TSIGKeyData{Name: "acme", Algorithm: "hmac-sha256", ACMEOnly: true, ACMEName: "sub.sec028.example."})
+	must(t, err)
+
+	activeSec := bytes.Repeat([]byte{0x51}, 32)
+	alreadyExpSec := bytes.Repeat([]byte{0x52}, 32)
+	expLaterSec := bytes.Repeat([]byte{0x53}, 32)
+	edSec := bytes.Repeat([]byte{0x54}, 32)
+	acmeSec := bytes.Repeat([]byte{0x55}, 32)
+	extSec := bytes.Repeat([]byte{0x56}, 32)
+
+	_, err = srv.db.Commit(ctx, op.Edit(
+		store.EditItem{Key: store.Key{Kind: store.KindTSIGKey, Zone: secCIDRZ, Account: "rootadmin", ID: "k1"}, Value: store.Value{Data: activeData}, Private: activeSec},
+		store.EditItem{Key: store.Key{Kind: store.KindTSIGKey, Zone: secCIDRZ, Account: "rootadmin", ID: "k2"}, Value: store.Value{Data: alreadyExpData}, Private: alreadyExpSec},
+		store.EditItem{Key: store.Key{Kind: store.KindTSIGKey, Zone: secCIDRZ, Account: "rootadmin", ID: "k3"}, Value: store.Value{Data: expLaterData}, Private: expLaterSec},
+		store.EditItem{Key: store.Key{Kind: store.KindTSIGKey, Zone: secCIDRZ, Account: "ed", ID: "k4"}, Value: store.Value{Data: edData}, Private: edSec},
+		store.EditItem{Key: store.Key{Kind: store.KindTSIGKey, Zone: secCIDRZ, Account: "rootadmin", ID: "k5"}, Value: store.Value{Data: acmeData}, Private: acmeSec},
+	))
+	must(t, err)
+
+	lookup := newTSIGKeyLookup(srv.db, authMgr, &h, nowFn, logger)
+	must(t, lookup.Start(ctx))
+	defer func() { must(t, lookup.Stop(context.Background())) }()
+	srv.tsigKeys.Store(lookup)
+
+	tm := dnsserver.NewTransferManager(dnsserver.TransferOptions{
+		Store: st, Keys: lookup, Auth: authMgr, Timeout: 5 * time.Second, Now: nowFn,
+	})
+	defer tm.Close()
+	resp := dnsserver.NewResponderWithOptions(dnsserver.ResponderOptions{
+		Source: answeredZones{srv.db, &h}, Keys: lookup, Auth: authMgr, Transfers: tm, Now: nowFn,
+	})
+
+	activeDK, _ := dns.NewTSIGKey(mustParseName(t, "active.sec028.example."), dns.TSIGHMACSHA256, activeSec)
+	alreadyExpDK, _ := dns.NewTSIGKey(mustParseName(t, "alreadyexp.sec028.example."), dns.TSIGHMACSHA256, alreadyExpSec)
+	expLaterDK, _ := dns.NewTSIGKey(mustParseName(t, "explater.sec028.example."), dns.TSIGHMACSHA256, expLaterSec)
+	edDK, _ := dns.NewTSIGKey(mustParseName(t, "edkey.sec028.example."), dns.TSIGHMACSHA256, edSec)
+	acmeDK, _ := dns.NewTSIGKey(mustParseName(t, "acme.sec028.example."), dns.TSIGHMACSHA256, acmeSec)
+	extDK, _ := dns.NewTSIGKey(mustParseName(t, "external.primary.example."), dns.TSIGHMACSHA256, extSec)
+
+	var nextID uint16 = 0x6000
+	sendUpd := func(z dns.Name, rec dns.Record, dk *dns.TSIGKey) dnsserver.Reply {
+		t.Helper()
+		nextID++
+		var b dns.Builder
+		b.Reset(make([]byte, 2048), dns.Header{ID: nextID, Opcode: dns.OpcodeUpdate})
+		_ = b.SetEDNS(dns.EDNS{UDPSize: dnsserver.MaxUDPSize})
+		must(t, b.Reserve(dk.ReserveLen()))
+		must(t, b.AddQuestion(dns.Question{Name: z, Type: dns.TypeSOA, Class: dns.ClassIN}))
+		must(t, b.AddRecord(dns.SectionAuthority, rec))
+		wire, werr := b.Finish()
+		must(t, werr)
+		signed, _, serr := dk.SignRequest(wire, nowFn())
+		must(t, serr)
+		return resp.Respond(make([]byte, 4096), dnsserver.Query{
+			Message: signed, Source: netip.MustParseAddr("127.0.0.1"), Transport: dnsserver.TCP,
+		})
+	}
+	aRec := func(fqdn string) dns.Record {
+		return dns.Record{Name: mustParseName(t, fqdn), Type: dns.TypeA, Class: dns.ClassIN, TTL: 60, Data: []byte{192, 0, 2, 1}}
+	}
+	txtRec := func(fqdn, val string) dns.Record {
+		return dns.Record{Name: mustParseName(t, fqdn), Type: dns.TypeTXT, Class: dns.ClassIN, TTL: 60, Data: append([]byte{byte(len(val) & 0xff)}, []byte(val)...)}
+	}
+
+	// 1. Zero SQLite reads on HasLocalTSIGKey and LookupTSIGKey.
+	counted.itemsCalls.Store(0)
+	counted.privateCalls.Store(0)
+	if known, waiting := lookup.HasLocalTSIGKey(alreadyExpDK.Name()); !known || waiting {
+		t.Fatalf("HasLocalTSIGKey(alreadyexp) = (%v, %v), want (true, false)", known, waiting)
+	}
+	if _, ok := lookup.LookupTSIGKey(alreadyExpDK.Name()); ok {
+		t.Fatal("LookupTSIGKey(alreadyexp) = true, want false")
+	}
+	if known, waiting := lookup.HasLocalTSIGKey(extDK.Name()); known || waiting {
+		t.Fatalf("HasLocalTSIGKey(external) = (%v, %v), want (false, false)", known, waiting)
+	}
+	if counted.itemsCalls.Load() != 0 || counted.privateCalls.Load() != 0 {
+		t.Fatalf("TSIG lookup touched SQLite: items=%d private=%d, want 0/0",
+			counted.itemsCalls.Load(), counted.privateCalls.Load())
+	}
+
+	// 2. Active local key forwards; already-expired local key returns NOTAUTH without dialing Primary.
+	if rep := sendUpd(secCIDRZ, aRec("www.sec028.example."), activeDK); rep.RCode != dns.RCodeNoError {
+		t.Fatalf("active local key ForwardUpdate = %s, want NOERROR", rep.RCode)
+	}
+	if primaryConns.Load() != 1 {
+		t.Fatalf("primaryConns = %d, want 1", primaryConns.Load())
+	}
+	if rep := sendUpd(secCIDRZ, aRec("www.sec028.example."), alreadyExpDK); rep.RCode != dns.RCodeNotAuth {
+		t.Fatalf("already-expired local key ForwardUpdate = %s, want NOTAUTH", rep.RCode)
+	}
+	if primaryConns.Load() != 1 {
+		t.Fatalf("already-expired local key dialed Primary: conns=%d", primaryConns.Load())
+	}
+
+	// 3. Key expiring AFTER Refresh (without re-running Refresh) returns NOTAUTH without passthrough!
+	if rep := sendUpd(secCIDRZ, aRec("www.sec028.example."), expLaterDK); rep.RCode != dns.RCodeNoError {
+		t.Fatalf("expLater before expiry = %s, want NOERROR", rep.RCode)
+	}
+	if primaryConns.Load() != 2 {
+		t.Fatalf("primaryConns = %d, want 2", primaryConns.Load())
+	}
+	advanceClock(3 * time.Minute)
+	if rep := sendUpd(secCIDRZ, aRec("www.sec028.example."), expLaterDK); rep.RCode != dns.RCodeNotAuth {
+		t.Fatalf("expLater after expiry = %s, want NOTAUTH", rep.RCode)
+	}
+	if primaryConns.Load() != 2 {
+		t.Fatalf("newly-expired local key dialed Primary: conns=%d", primaryConns.Load())
+	}
+
+	// 4. Revoked local key (downgrade to Viewer, and account deactivated) returns NOTAUTH without passthrough!
+	if rep := sendUpd(secCIDRZ, aRec("www.sec028.example."), edDK); rep.RCode != dns.RCodeNoError {
+		t.Fatalf("edkey while Editor = %s, want NOERROR", rep.RCode)
+	}
+	if primaryConns.Load() != 3 {
+		t.Fatalf("primaryConns = %d, want 3", primaryConns.Load())
+	}
+	edPerm, err = authMgr.SetPermission(ctx, op, "ed", secCIDRZ, auth.Viewer, edPerm.Version)
+	must(t, err)
+	if known, waiting := lookup.HasLocalTSIGKey(edDK.Name()); !known || waiting {
+		t.Fatalf("HasLocalTSIGKey(revoked edkey) = (%v, %v), want (true, false)", known, waiting)
+	}
+	if rep := sendUpd(secCIDRZ, aRec("www.sec028.example."), edDK); rep.RCode != dns.RCodeNotAuth {
+		t.Fatalf("edkey after downgrade to Viewer = %s, want NOTAUTH", rep.RCode)
+	}
+	if primaryConns.Load() != 3 {
+		t.Fatalf("downgraded edkey dialed Primary: conns=%d", primaryConns.Load())
+	}
+	_, err = authMgr.SetPermission(ctx, op, "ed", secCIDRZ, auth.Editor, edPerm.Version)
+	must(t, err)
+	inactive := false
+	_, err = authMgr.UpdateAccount(ctx, op, "ed", edAcc.Version, auth.AccountChange{Active: &inactive})
+	must(t, err)
+	if rep := sendUpd(secCIDRZ, aRec("www.sec028.example."), edDK); rep.RCode != dns.RCodeNotAuth {
+		t.Fatalf("edkey after account deactivation = %s, want NOTAUTH", rep.RCode)
+	}
+	if primaryConns.Load() != 3 {
+		t.Fatalf("deactivated account edkey dialed Primary: conns=%d", primaryConns.Load())
+	}
+
+	// 5. External key passes through with allow_cidrs, fails with NOTAUTH when allow_cidrs is empty!
+	if rep := sendUpd(secCIDRZ, aRec("www.sec028.example."), extDK); rep.RCode != dns.RCodeNoError {
+		t.Fatalf("external key passthrough with allow_cidrs = %s, want NOERROR", rep.RCode)
+	}
+	if primaryConns.Load() != 4 {
+		t.Fatalf("primaryConns = %d, want 4", primaryConns.Load())
+	}
+	if rep := sendUpd(secTSIGOnlyZ, aRec("www.tsig028.example."), extDK); rep.RCode != dns.RCodeNotAuth {
+		t.Fatalf("external key with empty allow_cidrs = %s, want NOTAUTH", rep.RCode)
+	}
+	if primaryConns.Load() != 4 {
+		t.Fatalf("external key with empty allow_cidrs dialed Primary: conns=%d", primaryConns.Load())
+	}
+
+	// 6. Local acme_only key from SQLite refuses A record and forwards _acme-challenge.sub TXT!
+	if rep := sendUpd(secCIDRZ, aRec("www.sec028.example."), acmeDK); rep.RCode != dns.RCodeRefused {
+		t.Fatalf("acme_only A update = %s, want REFUSED", rep.RCode)
+	}
+	if primaryConns.Load() != 4 {
+		t.Fatalf("acme_only A update dialed Primary: conns=%d", primaryConns.Load())
+	}
+	if rep := sendUpd(secCIDRZ, txtRec("_acme-challenge.sub.sec028.example.", "challenge"), acmeDK); rep.RCode != dns.RCodeNoError {
+		t.Fatalf("acme_only valid TXT update = %s, want NOERROR", rep.RCode)
+	}
+	if primaryConns.Load() != 5 {
+		t.Fatalf("primaryConns = %d, want 5", primaryConns.Load())
+	}
+
+	// 7. Deleting (tombstoning) a local TSIG key removes it from knownNames so HasLocalTSIGKey
+	// returns false again and allow_cidrs passthrough works (while empty allow_cidrs still rejects).
+	activeStoreKey := store.Key{Kind: store.KindTSIGKey, Zone: secCIDRZ, Account: "rootadmin", ID: "k1"}
+	activeItem, err := st.Item(ctx, activeStoreKey)
+	must(t, err)
+	_, err = srv.db.Commit(ctx, op.Edit(store.EditItem{Key: activeStoreKey, Base: activeItem.Version}))
+	must(t, err)
+	if known, waiting := lookup.HasLocalTSIGKey(activeDK.Name()); known || waiting {
+		t.Fatalf("HasLocalTSIGKey(deleted active) = (%v, %v), want (false, false)", known, waiting)
+	}
+	if _, ok := lookup.LookupTSIGKey(activeDK.Name()); ok {
+		t.Fatal("LookupTSIGKey(deleted active) = true, want false")
+	}
+	if rep := sendUpd(secCIDRZ, aRec("www.sec028.example."), activeDK); rep.RCode != dns.RCodeNoError {
+		t.Fatalf("deleted local key passthrough with allow_cidrs = %s, want NOERROR", rep.RCode)
+	}
+	if primaryConns.Load() != 6 {
+		t.Fatalf("primaryConns after deleted-key passthrough = %d, want 6", primaryConns.Load())
+	}
+	if rep := sendUpd(secTSIGOnlyZ, aRec("www.tsig028.example."), activeDK); rep.RCode != dns.RCodeNotAuth {
+		t.Fatalf("deleted local key with empty allow_cidrs = %s, want NOTAUTH", rep.RCode)
+	}
+	if primaryConns.Load() != 6 {
+		t.Fatalf("deleted local key with empty allow_cidrs dialed Primary: conns=%d", primaryConns.Load())
+	}
+
+	// 8. Waiting state refuses with SERVFAIL + EDE NotReady without forwarding!
+	h.SetWaiting(true)
+	if known, waiting := lookup.HasLocalTSIGKey(extDK.Name()); known || !waiting {
+		t.Fatalf("HasLocalTSIGKey while Waiting = (%v, %v), want (false, true)", known, waiting)
+	}
+	for _, tc := range []struct {
+		name string
+		dk   *dns.TSIGKey
+	}{
+		{"external key while waiting", extDK},
+		{"active key while waiting", activeDK},
+	} {
+		rep := sendUpd(secCIDRZ, aRec("www.sec028.example."), tc.dk)
+		if rep.RCode != dns.RCodeServFail {
+			t.Fatalf("%s = %s, want SERVFAIL", tc.name, rep.RCode)
+		}
+		var m dns.Message
+		must(t, m.Unpack(rep.Message))
+		if code, _, ok := m.EDNS.Options.FirstEDE(); !m.HasEDNS || !ok || code != dns.EDENotReady {
+			t.Fatalf("%s EDE = (%d, %v), want EDENotReady (%d)", tc.name, code, ok, dns.EDENotReady)
+		}
+	}
+	if primaryConns.Load() != 6 {
+		t.Fatalf("Waiting state dialed Primary: conns=%d", primaryConns.Load())
+	}
+}
+
+func mustParseName(t *testing.T, s string) dns.Name {
+	t.Helper()
+	n, err := dns.ParseName(s)
+	if err != nil {
+		t.Fatalf("ParseName(%q): %v", s, err)
+	}
+	return n.Lower()
 }

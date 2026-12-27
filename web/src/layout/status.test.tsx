@@ -369,4 +369,56 @@ describe("state of the server", () => {
     await screen.findByRole("heading", { level: 1, name: "Zones" });
     expect(screen.queryByText(/GeoIP database/i)).toBeNull();
   });
+
+  it("prevents overlapping status polls and times out a hung poll after 10 seconds", async () => {
+    await api.login("admin", simulatedPassword);
+    const { transport } = transportModule;
+    let statusCalls = 0;
+    let resolveFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((resolve) => {
+      resolveFirstStarted = resolve;
+    });
+    vi.spyOn(transportModule, "transport").mockImplementation((path, init) => {
+      if (path === "/api/v1/status") {
+        statusCalls += 1;
+        if (statusCalls === 1) resolveFirstStarted();
+        return new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      }
+      return transport(path, init);
+    });
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+    try {
+      const router = createMemoryRouter(routes, { initialEntries: ["/zones"] });
+      render(
+        <ExtrasContext value={{}}>
+          <RouterProvider router={router} />
+        </ExtrasContext>,
+      );
+      await firstStarted;
+      expect(statusCalls).toBe(1);
+      // Advance 9s: still waiting on the first poll, no second overlapping request started.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(9_000);
+      });
+      expect(statusCalls).toBe(1);
+      // Advance 1.5s past the 10s poll timeout -> first poll times out cleanly, shows no_answer.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_500);
+      });
+      expect(statusCalls).toBe(1);
+      expect(screen.getByText(/The server is not answering/)).toBeDefined();
+      // Next poll fires only after the 15s interval elapses following settlement.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      expect(statusCalls).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

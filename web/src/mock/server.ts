@@ -1,8 +1,11 @@
 import { statusOf, type ProblemCode } from "../api/problem";
+import { isInstant } from "../api/shapes";
 import type { Transport } from "../api/transport";
 import type {
   Account,
+  CatalogMembers,
   Change,
+  CloneZoneInput,
   CreatedToken,
   CreatedTsigKey,
   CreatedZones,
@@ -13,12 +16,16 @@ import type {
   EditResult,
   Finding,
   HistoryChange,
+  ImportZoneInput,
+  ImportZoneResult,
   NewBatch,
+  NewCatalogMember,
   NewToken,
   NewTsigKey,
   NewUser,
   NewView,
   NewZones,
+  NotifyResult,
   Origin,
   Page,
   PasswordChange,
@@ -26,10 +33,12 @@ import type {
   Problem,
   RestoreTarget,
   Role,
+  RRsetInput,
   ServerSwitch,
   ServerSwitchChange,
   Status,
   Switch,
+  TransferStatus,
   User,
   UserChange,
   View,
@@ -37,12 +46,16 @@ import type {
   ViewUpdate,
   Zone,
   ZoneEcsChange,
+  ZoneKind,
   ZoneOptionsChange,
   ZoneSwitchChange,
+  ZoneTransferChange,
+  ZoneTransferConfig,
 } from "./shapes";
-import { canonicalCidr } from "../dns/ip";
+import { canonicalCidr, compareIPBytes, formatIPBytes, parseIPRecord } from "../dns/ip";
 import { contactError, contactName } from "../dns/mailbox";
 import { absolute, compareNames, nameError, relative } from "../dns/names";
+import { canonicalType } from "../dns/records";
 import { checkZone, passwordProblem } from "./rules";
 import { scenario } from "./scenario";
 import {
@@ -63,6 +76,7 @@ import {
   type State,
   type StoredChange,
   type StoredSet,
+  type StoredSetMeta,
   type StoredUser,
   type StoredView,
   type StoredZone,
@@ -291,7 +305,7 @@ function viewZone(user: StoredUser, zone: StoredZone): Zone {
   );
   return {
     name: zone.name,
-    kind: "primary" as const,
+    kind: zone.kind,
     role: roleIn(user, zone.name) ?? "viewer",
     rrset_count: zone.sets.size,
     inactive_rrset_count: [...zone.sets.values()].filter((s) => !viewSet(zone, s).active).length,
@@ -300,11 +314,16 @@ function viewZone(user: StoredUser, zone: StoredZone): Zone {
     dnssec: zone.dnssec.state,
     query_log: zone.queryLog,
     ecs_enabled: zone.ecsEnabled,
+    disabled: zone.disabled,
+    alias_of: zone.aliasOf,
+    template: zone.template,
+    auto_ptr: zone.autoPtr,
     confine_to_zone: zone.confineToZone,
     report_channel: zone.reportChannel,
     stale_challenges: stale.map((s) => s.name),
     content_version: zone.content,
     version: zone.version,
+    ...(zone.transfer !== null ? { transfer: structuredClone(zone.transfer) } : {}),
   };
 }
 
@@ -541,8 +560,164 @@ function zones(ctx: Context, user: StoredUser) {
   return created({ items: createZones(ctx.body as NewZones, user) });
 }
 
+function validateTimerBounds(cfg: {
+  minimum_refresh?: number;
+  min_refresh?: number;
+  max_refresh?: number;
+  min_retry?: number;
+  max_retry?: number;
+  min_expire?: number;
+  max_expire?: number;
+}): void {
+  if (
+    cfg.minimum_refresh !== undefined &&
+    (!Number.isInteger(cfg.minimum_refresh) ||
+      cfg.minimum_refresh < 0 ||
+      cfg.minimum_refresh > 86400)
+  ) {
+    throw invalid("transfer", "minimum_refresh must be an integer from 0 to 86400.");
+  }
+  const effMinRefresh = Math.max(cfg.min_refresh ?? 0, cfg.minimum_refresh ?? 0);
+  const pairs: [string, number | undefined, string, number | undefined][] = [
+    ["min_refresh", cfg.min_refresh, "max_refresh", cfg.max_refresh],
+    ["min_retry", cfg.min_retry, "max_retry", cfg.max_retry],
+    ["min_expire", cfg.min_expire, "max_expire", cfg.max_expire],
+  ];
+  for (const [minName, minVal, maxName, maxVal] of pairs) {
+    for (const [name, val] of [
+      [minName, minVal],
+      [maxName, maxVal],
+    ] as const) {
+      if (val !== undefined && (!Number.isInteger(val) || val < 0 || val > 31536000)) {
+        throw invalid("transfer", `${name} must be an integer from 0 to 31536000.`);
+      }
+    }
+    const effectiveMin = minName === "min_refresh" ? effMinRefresh : (minVal ?? 0);
+    if (effectiveMin > 0 && maxVal !== undefined && maxVal > 0 && effectiveMin > maxVal) {
+      throw invalid("transfer", `${minName} cannot be greater than ${maxName}.`);
+    }
+  }
+}
+
+function collectTransferTsigKeyNames(cfg: ZoneTransferConfig | null | undefined): string[] {
+  if (cfg === null || cfg === undefined) return [];
+  const names: string[] = [];
+  const add = (value: string | undefined) => {
+    const trimmed = value?.trim() ?? "";
+    if (trimmed !== "") names.push(trimmed);
+  };
+  for (const r of cfg.allow_transfer ?? []) for (const k of r.tsig_key_names ?? []) add(k);
+  for (const t of cfg.also_notify ?? []) add(t.tsig_key_name);
+  for (const p of cfg.primaries ?? []) add(p.tsig_key_name);
+  for (const r of cfg.allow_notify ?? []) for (const k of r.tsig_key_names ?? []) add(k);
+  for (const gp of cfg.group_profiles ?? []) {
+    for (const r of gp.allow_transfer ?? []) for (const k of r.tsig_key_names ?? []) add(k);
+    for (const p of gp.primaries ?? []) add(p.tsig_key_name);
+    for (const r of gp.allow_notify ?? []) for (const k of r.tsig_key_names ?? []) add(k);
+  }
+  return names;
+}
+
+function hasTransferTsigKey(cfg: ZoneTransferConfig | null | undefined): boolean {
+  return collectTransferTsigKeyNames(cfg).length > 0;
+}
+
+function validateTransferTsigKeys(
+  zone: StoredZone,
+  cfg: ZoneTransferConfig | null | undefined,
+): void {
+  const names = collectTransferTsigKeyNames(cfg);
+  if (names.length === 0) return;
+  const allowed = new Set<string>();
+  const addZoneKeys = (z: StoredZone) => {
+    for (const k of z.tsigKeys) {
+      if (k.acme_only || (k.rules?.length ?? 0) > 0) {
+        continue;
+      }
+      allowed.add(k.key_name.trim().toLowerCase().replace(/\.$/, ""));
+    }
+  };
+  addZoneKeys(zone);
+  if (zone.kind === "secondary" && zone.transfer?.owner_catalog) {
+    const catName = zone.transfer.owner_catalog.trim().toLowerCase().replace(/\.$/, "");
+    const catZone = state.zones.get(catName);
+    if (catZone?.kind === "secondary_catalog") {
+      addZoneKeys(catZone);
+    }
+  }
+  for (const rawName of names) {
+    const normalized = rawName.trim().toLowerCase().replace(/\.$/, "");
+    if (!allowed.has(normalized)) {
+      throw invalid(
+        "transfer",
+        "Every TSIG key in transfer configuration must belong to this zone and not be restricted to ACME or granular rules.",
+      );
+    }
+  }
+}
+
+function validateAclRules(
+  rules: { cidrs?: string[]; tsig_key_names?: string[] }[] | undefined,
+  kindLabel: string,
+): void {
+  for (const rule of rules ?? []) {
+    const cidrs = rule.cidrs ?? [];
+    for (const cidr of cidrs) {
+      if (canonicalCidr(cidr) === undefined) {
+        throw invalid("transfer", `"${cidr}" is not a valid CIDR prefix.`);
+      }
+    }
+    const tsigKeys = (rule.tsig_key_names ?? []).filter((k) => k.trim() !== "");
+    if (cidrs.length === 0 && tsigKeys.length === 0) {
+      throw invalid("transfer", `Every ${kindLabel} rule requires at least one CIDR or TSIG key.`);
+    }
+  }
+}
+
+function validateTransferConfig(kind: ZoneKind, cfg: ZoneTransferConfig | null | undefined): void {
+  if (cfg === null || cfg === undefined) return;
+  const isSecondary = kind === "secondary" || kind === "secondary_catalog";
+  validateAclRules(cfg.allow_transfer, "allow_transfer");
+  validateAclRules(cfg.allow_notify, "allow_notify");
+  for (const target of cfg.also_notify ?? []) {
+    if (target.address.trim() === "") {
+      throw invalid("transfer", "Every NOTIFY target requires an address.");
+    }
+  }
+  for (const primary of cfg.primaries ?? []) {
+    if (primary.address.trim() === "") {
+      throw invalid("transfer", "Every primary endpoint requires an address.");
+    }
+  }
+  if (isSecondary && cfg.update_forwarding?.enabled) {
+    const cidrs = cfg.update_forwarding.allow_cidrs ?? [];
+    for (const cidr of cidrs) {
+      if (canonicalCidr(cidr) === undefined) {
+        throw invalid("transfer", `"${cidr}" is not a valid CIDR prefix.`);
+      }
+    }
+    if (cidrs.length === 0 && !cfg.update_forwarding.require_tsig) {
+      throw invalid(
+        "transfer",
+        "DNS UPDATE forwarding requires at least one allow_cidrs entry or require_tsig=true.",
+      );
+    }
+  }
+  validateTimerBounds(cfg);
+  for (const profile of cfg.group_profiles ?? []) {
+    if (profile.group.trim() === "") {
+      throw invalid("transfer", "Every catalog group profile requires a group name.");
+    }
+    validateAclRules(profile.allow_transfer, "allow_transfer");
+    validateAclRules(profile.allow_notify, "allow_notify");
+    validateTimerBounds(profile);
+  }
+}
+
 /** Creates all the zones, or none. */
 function createZones(body: NewZones, user: StoredUser): Zone[] {
+  const kind: ZoneKind = body.kind ?? "primary";
+  const isSecondary = kind === "secondary" || kind === "secondary_catalog";
   const names = body.names.map((name) => name.trim().toLowerCase().replace(/\.$/, ""));
   for (const [i, name] of names.entries()) {
     const problem = nameError(name);
@@ -550,15 +725,30 @@ function createZones(body: NewZones, user: StoredUser): Zone[] {
   }
   const nameservers = body.nameservers ?? [];
   const contact = body.contact ?? "";
-  for (const [i, server] of nameservers.entries()) {
-    const problem = nameError(server);
-    if (problem !== undefined) throw invalid("nameservers", `${server}: ${problem}`, i);
-  }
-  const badContact = contactError(contact);
-  if (badContact !== undefined) throw invalid("contact", badContact);
-  // The API has the contact as it is in the SOA record: only people type an address.
-  if (contactName(contact) !== contact) {
-    throw invalid("contact", "Enter the contact as a name, such as hostmaster.example.net.");
+  if (!isSecondary) {
+    if (nameservers.length === 0) throw invalid("nameservers", "Enter at least one name server.");
+    for (const [i, server] of nameservers.entries()) {
+      const problem = nameError(server);
+      if (problem !== undefined) throw invalid("nameservers", `${server}: ${problem}`, i);
+    }
+    const badContact = contactError(contact);
+    if (badContact !== undefined) throw invalid("contact", badContact);
+    // The API has the contact as it is in the SOA record: only people type an address.
+    if (contactName(contact) !== contact) {
+      throw invalid("contact", "Enter the contact as a name, such as hostmaster.example.net.");
+    }
+  } else {
+    const primaries = body.transfer?.primaries ?? [];
+    if (primaries.length === 0) {
+      throw invalid("transfer", "At least one primary server is required for a secondary zone.");
+    }
+    if (hasTransferTsigKey(body.transfer)) {
+      throw invalid(
+        "transfer",
+        "Every TSIG key in transfer configuration must belong to this zone and not be restricted to ACME.",
+      );
+    }
+    validateTransferConfig(kind, body.transfer);
   }
   const existing = names.flatMap((name, i) =>
     state.zones.has(name) ? [finding("names", `The zone ${name} already exists.`, i)] : [],
@@ -567,7 +757,15 @@ function createZones(body: NewZones, user: StoredUser): Zone[] {
     throw new Failure("zone_exists", existing[0].detail, { errors: existing });
   }
   return names.map((name) => {
-    const zone = newZone(state, name, nameservers, contact, byWeb(user));
+    const zone = newZone(
+      state,
+      name,
+      nameservers,
+      contact,
+      byWeb(user),
+      kind,
+      body.transfer === undefined || body.transfer === null ? null : structuredClone(body.transfer),
+    );
     audit(user, "zone.create", name);
     return viewZone(user, zone);
   });
@@ -615,6 +813,7 @@ function edit(
   changes: HistoryChange[],
   problems: Finding[],
   sets: Map<string, StoredSet> = zone.sets,
+  metaByKey?: Map<string, StoredSetMeta>,
 ): EditResult {
   if (ctx.query.get("dry_run") === "true") {
     return { batch: null, changes, problems, warnings: [], content_version: zone.content };
@@ -630,10 +829,148 @@ function edit(
     state,
     zone,
     byWeb(user),
-    changes.map((c) => ({ name: c.name ?? "", type: c.type ?? "", value: c.after })),
+    changes.map((c) => {
+      const name = c.name ?? "";
+      const type = c.type ?? "";
+      const meta = metaByKey?.get(setKey(name, type));
+      return { name, type, value: c.after, ...(meta !== undefined ? { meta } : {}) };
+    }),
     sets,
   );
   return { batch: id, changes, problems, warnings: [], content_version: zone.content };
+}
+
+/**
+ * Canonically orders A (4B) and AAAA (16B) records by unsigned big-endian IP bytes and aligns
+ * weights in lockstep, mirroring backend `dns.ParseRRset` and `dns.AlignWeights` (D3-01).
+ */
+function canonicalizeIPChange(
+  type: string,
+  records: readonly string[],
+  weights: readonly number[] | undefined,
+): { records: string[]; weights?: number[] } {
+  if (type !== "A" && type !== "AAAA") {
+    return {
+      records: [...records],
+      ...(weights !== undefined ? { weights: [...weights] } : {}),
+    };
+  }
+  const items = records.map((rec, i) => {
+    const bytes = parseIPRecord(type, rec);
+    return {
+      bytes,
+      text: bytes === undefined ? rec : formatIPBytes(type, bytes),
+      weight: weights?.[i],
+    };
+  });
+  if (items.some((item) => item.bytes === undefined)) {
+    return {
+      records: [...records],
+      ...(weights !== undefined ? { weights: [...weights] } : {}),
+    };
+  }
+  items.sort((a, b) => compareIPBytes(a.bytes ?? [], b.bytes ?? []));
+  return {
+    records: items.map((item) => item.text),
+    ...(weights?.length === records.length
+      ? { weights: items.map((item) => item.weight ?? 0) }
+      : weights !== undefined
+        ? { weights: [...weights] }
+        : {}),
+  };
+}
+
+function validatePutMeta(
+  c: Extract<Change, { op: "put" }>,
+  view: StoredView | undefined,
+  index: number | null,
+): void {
+  const at = (field: string, detail: string) =>
+    new Failure("invalid_request", detail, {
+      errors: [{ index, field, name: c.name, type: c.type, detail }],
+    });
+  if (c.expires_at !== undefined && c.expires_at !== null) {
+    if (view !== undefined) throw at("expires_at", "Is not supported in named views.");
+    if (
+      c.expires_at.length > 40 ||
+      !c.expires_at.endsWith("Z") ||
+      !isInstant(c.expires_at) ||
+      /^0001-01-01T00:00:00(\.0+)?Z$/.test(c.expires_at)
+    ) {
+      throw at("expires_at", "Must be an instant in UTC, such as 2026-01-31T12:00:00Z, or null.");
+    }
+  }
+  if (c.weights && c.weights.length > 0) {
+    if (view !== undefined) throw at("weights", "Is not supported in named views.");
+    if (c.type !== "A" && c.type !== "AAAA") {
+      throw at("weights", "Weighted round robin supports only A and AAAA.");
+    }
+    if (c.weights.length !== c.records.length) {
+      throw at("weights", "Weights count must match records count.");
+    }
+    if (c.weights.some((w) => !Number.isInteger(w) || w < 1 || w > 4294967295)) {
+      throw at("weights", "Candidate weight must be greater than zero.");
+    }
+  }
+}
+
+function applyChanges(
+  ctx: Context,
+  user: StoredUser,
+  zone: StoredZone,
+  view: StoredView | undefined,
+  sets: Map<string, StoredSet>,
+  changes: Change[],
+  singleSet = false,
+): EditResult {
+  const wanted: StoredChange[] = changes.map((c) => {
+    if (c.op === "delete") return { name: c.name, type: c.type, value: null };
+    const prev = sets.get(setKey(c.name, c.type))?.meta ?? {};
+    const nextMeta: StoredSetMeta = { ...prev };
+    if (c.disabled !== undefined) nextMeta.disabled = c.disabled;
+    if (c.comment === null || c.comment === "") delete nextMeta.comment;
+    else if (c.comment !== undefined) nextMeta.comment = c.comment;
+    if (c.expires_at === null) delete nextMeta.expires_at;
+    else if (c.expires_at !== undefined) nextMeta.expires_at = c.expires_at;
+    if (c.auto_hints !== undefined) nextMeta.auto_hints = c.auto_hints;
+    const explicitWeights =
+      c.weights !== undefined && c.weights !== null && c.weights.length > 0 ? c.weights : undefined;
+    const canonical = canonicalizeIPChange(c.type, c.records, explicitWeights);
+    if (c.weights === null || c.weights?.length === 0) {
+      delete nextMeta.weights;
+    } else if (canonical.weights !== undefined) {
+      nextMeta.weights = canonical.weights;
+    } else if (
+      nextMeta.weights !== undefined &&
+      nextMeta.weights.length !== canonical.records.length
+    ) {
+      delete nextMeta.weights;
+    }
+    return {
+      name: c.name,
+      type: c.type,
+      value: { ttl: c.ttl ?? 3600, records: canonical.records },
+      meta: nextMeta,
+    };
+  });
+  const metaMap = new Map<string, StoredSetMeta>();
+  for (const w of wanted) {
+    if (w.meta !== undefined) metaMap.set(setKey(w.name, w.type), w.meta);
+  }
+  const effectiveChanges = wanted.flatMap((w) => {
+    const existing = sets.get(setKey(w.name, w.type));
+    const before = existing?.value ?? null;
+    const prevMeta = existing?.meta ?? {};
+    const metaChanged = w.meta !== undefined && !wasEqual(prevMeta, w.meta);
+    return !metaChanged && wasEqual(before, w.value)
+      ? []
+      : [changeOfSet(w.name, w.type, before, w.value)];
+  });
+  const checkedProblems = checkZone(zone, changes, view);
+  const problems = singleSet
+    ? checkedProblems.map((p) => ({ ...p, index: null }))
+    : checkedProblems;
+  return edit(ctx, user, zone, effectiveChanges, problems, sets, metaMap);
 }
 
 function batches(ctx: Context, user: StoredUser, zone: StoredZone): EditResult {
@@ -642,6 +979,9 @@ function batches(ctx: Context, user: StoredUser, zone: StoredZone): EditResult {
   const { changes } = ctx.body as NewBatch;
   if (changes.length < 1 || changes.length > 1000) {
     throw invalid("changes", "A batch has from 1 to 1000 changes.");
+  }
+  for (const [index, c] of changes.entries()) {
+    if (c.op === "put") validatePutMeta(c, view, index);
   }
   if (scenario.get().conflictNext && ctx.query.get("dry_run") !== "true") {
     scenario.set({ conflictNext: false });
@@ -657,12 +997,60 @@ function batches(ctx: Context, user: StoredUser, zone: StoredZone): EditResult {
       conflicts,
     });
   }
-  const wanted = changes.map((c) => ({
-    name: c.name,
-    type: c.type,
-    value: c.op === "delete" ? null : { ttl: c.ttl ?? 3600, records: c.records },
-  }));
-  return edit(ctx, user, zone, changesOf(sets, wanted), checkZone(zone, changes, view), sets);
+  return applyChanges(ctx, user, zone, view, sets, changes);
+}
+
+function singleRrset(
+  ctx: Context,
+  user: StoredUser,
+  zone: StoredZone,
+  rawName: string,
+  rawType: string,
+) {
+  const { view, sets } = targetView(ctx, zone);
+  const setName = rawName.toLowerCase();
+  const setType = canonicalType(rawType);
+  const current = viewRRsetIn(zone, sets, setName, setType);
+  if (ctx.method === "GET") {
+    if (current === null) throw notFound();
+    return withTag(current);
+  }
+  requireEditor(user, zone);
+  if (ctx.method === "DELETE") {
+    if (current === null) throw notFound();
+    requireMatch(ctx, current, ownVersion);
+    applyChanges(
+      ctx,
+      user,
+      zone,
+      view,
+      sets,
+      [{ op: "delete", name: setName, type: setType, version: current.version }],
+      true,
+    );
+    return nothing;
+  }
+  if (ctx.method === "PUT") {
+    requireMatch(ctx, current, ownVersion);
+    const body = ctx.body as RRsetInput;
+    const change: Extract<Change, { op: "put" }> = {
+      op: "put",
+      name: setName,
+      type: setType,
+      version: current?.version ?? null,
+      records: body.records,
+      ...(body.ttl !== undefined ? { ttl: body.ttl } : {}),
+      ...(body.disabled !== undefined ? { disabled: body.disabled } : {}),
+      ...(body.comment !== undefined ? { comment: body.comment } : {}),
+      ...(body.expires_at !== undefined ? { expires_at: body.expires_at } : {}),
+      ...(body.auto_hints !== undefined ? { auto_hints: body.auto_hints } : {}),
+      ...(body.sync_ptr !== undefined ? { sync_ptr: body.sync_ptr } : {}),
+      ...(body.weights !== undefined ? { weights: body.weights } : {}),
+    };
+    validatePutMeta(change, view, null);
+    return withTag(applyChanges(ctx, user, zone, view, sets, [change], true));
+  }
+  throw new Failure("route_not_found", "The API has no such path.");
 }
 
 function rrsets(ctx: Context, zone: StoredZone) {
@@ -1199,7 +1587,7 @@ function serverSwitch(ctx: Context, user: StoredUser, what: "debug" | "queryLog"
 
 function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, rest: string[]) {
   const zone = visibleZone(user, name);
-  const [section, extra] = rest;
+  const [section, extra, third] = rest;
   switch (section) {
     case undefined:
       if (ctx.method === "DELETE") {
@@ -1214,6 +1602,9 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
       }
       return withTag(viewZone(user, zone));
     case "rrsets":
+      if (extra !== undefined && third !== undefined && rest.length === 3) {
+        return singleRrset(ctx, user, zone, extra, third);
+      }
       return rrsets(ctx, zone);
     case "views":
       return views(ctx, user, zone, extra);
@@ -1249,6 +1640,21 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
       requireAdministrator(user);
       requireMatch(ctx, viewZone(user, zone), ownVersion);
       const body = ctx.body as ZoneOptionsChange;
+      if (body.disabled !== undefined) {
+        zone.disabled = body.disabled;
+      }
+      if ("alias_of" in body) {
+        const val = body.alias_of?.trim().replace(/\.$/, "") ?? "";
+        zone.aliasOf = val === "" ? null : val;
+      }
+      if ("template" in body) {
+        const val = body.template?.trim().replace(/\.$/, "") ?? "";
+        zone.template = val === "" ? null : val;
+      }
+      if ("auto_ptr" in body) {
+        const ap = body.auto_ptr;
+        zone.autoPtr = ap?.enabled ? { ...ap } : null;
+      }
       if ("confine_to_zone" in body) {
         zone.confineToZone = body.confine_to_zone ?? null;
       }
@@ -1260,77 +1666,398 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
       audit(user, "zone.options", zone.name);
       return withTag(viewZone(user, zone));
     }
+    case "import": {
+      requireEditor(user, zone);
+      const body = ctx.body as ImportZoneInput;
+      const dryRun = ctx.query.get("dry_run") === "true";
+      const lines = body.content
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => l !== "" && !l.startsWith("$") && !l.startsWith(";"));
+      const parsed: StoredChange[] = [];
+      for (const line of lines) {
+        const [recPart = "", commentPart = ""] = line.split(";", 2);
+        const fields = recPart.trim().split(/\s+/);
+        if (fields.length < 4) continue;
+        const [ownerRaw = "@", ttlOrClass = "300", maybeClass = "IN", ...rest] = fields;
+        const ttl = /^\d+$/.test(ttlOrClass) ? Number(ttlOrClass) : 300;
+        const typeIdx = maybeClass.toUpperCase() === "IN" ? 0 : -1;
+        const type = typeIdx === 0 ? (rest[0] ?? "") : maybeClass;
+        const rdata = (typeIdx === 0 ? rest.slice(1) : rest).join(" ").trim();
+        if (!type || !rdata) continue;
+        const owner =
+          ownerRaw === "@" || ownerRaw === `${zone.name}.`
+            ? "@"
+            : ownerRaw.replace(new RegExp(`\\.${zone.name}\\.?$`, "i"), "");
+        const lowComment = commentPart.toLowerCase();
+        const cIdx = lowComment.indexOf("comment:");
+        const prefix = cIdx >= 0 ? lowComment.slice(0, cIdx) : lowComment;
+        const disabled = prefix.includes("disabled");
+        const comment = cIdx >= 0 ? commentPart.slice(cIdx + "comment:".length).trim() : "";
+        const meta: StoredSetMeta = {
+          ...(disabled ? { disabled: true } : {}),
+          ...(comment !== "" ? { comment } : {}),
+        };
+        parsed.push({
+          name: owner,
+          type: type.toUpperCase(),
+          value: { ttl, records: [rdata] },
+          meta,
+        });
+      }
+      const effective = parsed.filter((p) => {
+        const cur = zone.sets.get(setKey(p.name, p.type));
+        if (cur === undefined) return true;
+        return !wasEqual(cur.value, p.value) || !wasEqual(cur.meta ?? {}, p.meta ?? {});
+      });
+      if (!dryRun && effective.length > 0) {
+        applyBatch(state, zone, byWeb(user), effective);
+        audit(user, "zone.import", zone.name);
+      }
+      const res: ImportZoneResult = {
+        format: body.format === undefined || body.format === "auto" ? "bind" : body.format,
+        imported: parsed.length,
+        skipped: 0,
+        dry_run: dryRun,
+        warnings: [],
+      };
+      return res;
+    }
+    case "export": {
+      const lines = [`$ORIGIN ${zone.name}.`, "$TTL 3600"];
+      for (const s of zone.sets.values()) {
+        const owner = s.name === "@" ? `${zone.name}.` : `${s.name}.${zone.name}.`;
+        const parts: string[] = [];
+        if (s.meta?.disabled) parts.push("disabled");
+        if (s.meta?.comment) parts.push(`comment: ${s.meta.comment}`);
+        const suffix = parts.length > 0 ? ` ; ${parts.join(" ")}` : "";
+        for (const rec of s.value.records) {
+          lines.push(`${owner}\t${String(s.value.ttl)}\tIN\t${s.type}\t${rec}${suffix}`);
+        }
+      }
+      return new Answer(200, `${lines.join("\n")}\n`, {
+        "Content-Type": "text/plain; charset=utf-8",
+      });
+    }
+    case "clone": {
+      requireAdministrator(user);
+      const { target } = ctx.body as CloneZoneInput;
+      const targetName = target.trim().toLowerCase().replace(/\.$/, "");
+      const problem = nameError(targetName);
+      if (problem !== undefined) throw invalid("target", problem);
+      if (state.zones.has(targetName)) {
+        throw new Failure("zone_exists", `The zone ${targetName} already exists.`, {
+          errors: [finding("target", `The zone ${targetName} already exists.`)],
+        });
+      }
+      const cloned = newZone(
+        state,
+        targetName,
+        ["ns1.example.net."],
+        "hostmaster.example.net.",
+        byWeb(user),
+      );
+      const copyChanges: StoredChange[] = [];
+      for (const s of zone.sets.values()) {
+        if (s.name === "@" && (s.type === "SOA" || s.type === "NS")) continue;
+        copyChanges.push({
+          name: s.name,
+          type: s.type,
+          value: { ttl: s.value.ttl, records: [...s.value.records] },
+          ...(s.meta !== undefined ? { meta: { ...s.meta } } : {}),
+        });
+      }
+      if (copyChanges.length > 0) applyBatch(state, cloned, byWeb(user), copyChanges);
+      audit(user, "zone.clone", `${zone.name}->${targetName}`);
+      return withTag(viewZone(user, cloned), 201);
+    }
     case "transfer": {
       requireAdministrator(user);
       requireMatch(ctx, viewZone(user, zone), ownVersion);
+      const { transfer } = ctx.body as ZoneTransferChange;
+      validateTransferConfig(zone.kind, transfer);
+      validateTransferTsigKeys(zone, transfer);
+      const ownerCatalog = zone.transfer?.owner_catalog;
+      const catalogUid = zone.transfer?.catalog_uid;
+      let next: ZoneTransferConfig | null = transfer === null ? null : structuredClone(transfer);
+      if (ownerCatalog !== undefined || catalogUid !== undefined) {
+        next = {
+          ...(next ?? {}),
+          ...(ownerCatalog !== undefined ? { owner_catalog: ownerCatalog } : {}),
+          ...(catalogUid !== undefined ? { catalog_uid: catalogUid } : {}),
+        };
+      }
+      zone.transfer = next;
+      if (next?.zonemd_validation !== undefined) {
+        zone.zonemdStatus = next.zonemd_validation;
+      }
       zone.version = record(state, zone, byWeb(user), [changeOf("zone", "changed")]).id;
       audit(user, "zone.transfer", zone.name);
       return withTag(viewZone(user, zone));
     }
     case "transfer-status":
-      return new Answer(
-        200,
-        {
-          zone: zone.name,
-          kind: "primary" as const,
-          serial: Math.floor(Date.parse(zone.updated_at) / 1000),
-          state: "active" as const,
-          last_refresh: null,
-          last_attempt: null,
-          next_refresh: null,
-          expire_at: null,
-          last_error: "",
-          zonemd_status: "",
-          notify_failed: 0,
-          ixfr_diffs: 0,
-          ixfr_oldest_serial: 0,
-          ixfr_newest_serial: 0,
-        },
-        { ETag: `"${zone.version}"` },
-      );
-    case "resync":
+      return new Answer(200, viewTransferStatus(zone), { ETag: `"${zone.version}"` });
+    case "resync": {
       requireAdministrator(user);
-      return new Answer(
-        200,
-        {
-          zone: zone.name,
-          kind: "secondary" as const,
-          serial: Math.floor(Date.parse(zone.updated_at) / 1000),
-          state: "active" as const,
-          last_refresh: zone.updated_at,
-          last_attempt: zone.updated_at,
-          next_refresh: null,
-          expire_at: null,
-          last_error: "",
-          zonemd_status: "disabled",
-          notify_failed: 0,
-          ixfr_diffs: 0,
-          ixfr_oldest_serial: 0,
-          ixfr_newest_serial: 0,
-        },
-        { ETag: `"${zone.version}"` },
-      );
-    case "notify":
+      if (zone.kind !== "secondary" && zone.kind !== "secondary_catalog") {
+        throw new Failure(
+          "invalid_request",
+          "Only secondary and secondary_catalog zones can be resynchronized.",
+          {
+            errors: [
+              finding(null, "Only secondary and secondary_catalog zones can be resynchronized."),
+            ],
+          },
+        );
+      }
+      if (zone.disabled) {
+        throw new Failure("invalid_request", "Disabled zones cannot be resynchronized.", {
+          errors: [finding(null, "Disabled zones cannot be resynchronized.")],
+        });
+      }
+      const now = isoAt(0);
+      zone.transferState = "active";
+      zone.lastAttempt = now;
+      zone.lastRefresh = now;
+      zone.nextRefresh = isoAt(hour);
+      zone.expireAt = isoAt(7 * day);
+      zone.lastError = "";
+      zone.zonemdStatus = zone.transfer?.zonemd_validation ?? "disabled";
+      zone.updated_at = now;
+      audit(user, "zone.resync", zone.name);
+      return new Answer(200, viewTransferStatus(zone), { ETag: `"${zone.version}"` });
+    }
+    case "notify": {
       if (roleIn(user, zone.name) === "viewer") {
         throw new Failure("forbidden", "Your role in this zone does not allow this.");
       }
-      return { zone: zone.name, sent: 0, notify_failed: 0 };
-    case "catalog-members":
+      if (zone.kind === "secondary" || zone.kind === "secondary_catalog") {
+        throw new Failure(
+          "zone_read_only",
+          "Manual NOTIFY applies only to primary and catalog zones.",
+        );
+      }
+      if (zone.disabled) {
+        return {
+          zone: zone.name,
+          sent: 0,
+          notify_failed: zone.notifyFailed,
+          error: `zone ${zone.name}. is disabled`,
+        } satisfies NotifyResult;
+      }
+      const targets = zone.transfer?.also_notify?.length ?? 0;
+      audit(user, "zone.notify", zone.name, `sent=${String(targets)}`);
+      return {
+        zone: zone.name,
+        sent: targets,
+        notify_failed: zone.notifyFailed,
+      } satisfies NotifyResult;
+    }
+    case "catalog-members": {
+      if (zone.kind !== "catalog") {
+        throw new Failure("invalid_request", "Zone is not a catalog producer.", {
+          errors: [finding(null, "Zone is not a catalog producer.")],
+        });
+      }
       if (ctx.method === "GET") {
-        return new Answer(200, { items: [], coo: "" }, { ETag: `"${zone.version}"` });
+        const res: CatalogMembers = {
+          items:
+            scenario.get().responses === "empty" ? [] : zone.catalogMembers.map((m) => ({ ...m })),
+          coo: zone.catalogCoo,
+        };
+        return new Answer(200, res, { ETag: `"${zone.version}"` });
       }
       if (roleIn(user, zone.name) === "viewer") {
         throw new Failure("forbidden", "Your role in this zone does not allow this.");
       }
       requireMatch(ctx, viewZone(user, zone), ownVersion);
-      zone.version = record(state, zone, byWeb(user), [changeOf("zone", "changed")]).id;
       if (ctx.method === "DELETE") {
+        const target = (extra ?? "").trim().toLowerCase().replace(/\.$/, "");
+        const idx = zone.catalogMembers.findIndex((m) => m.zone.toLowerCase() === target);
+        if (idx < 0) throw notFound();
+        zone.catalogMembers = zone.catalogMembers.filter((_, i) => i !== idx);
+        zone.version = record(state, zone, byWeb(user), [changeOf("zone", "changed")]).id;
+        audit(user, "catalog.member.delete", zone.name, target);
         return nothing;
       }
-      return new Answer(200, { items: [], coo: "" }, { ETag: `"${zone.version}"` });
+      const body = ctx.body as NewCatalogMember;
+      const memberZone = body.zone.trim().toLowerCase().replace(/\.$/, "");
+      const badName = nameError(memberZone);
+      if (badName !== undefined) throw invalid("zone", badName);
+      const group = (body.group ?? "").trim();
+      const uid = (body.unique_id ?? "").trim();
+      if ("coo" in body) {
+        const cooRaw = (body.coo ?? "").trim();
+        if (cooRaw === "") {
+          zone.catalogCoo = "";
+        } else {
+          const cooClean = cooRaw.toLowerCase().replace(/\.$/, "");
+          const badCoo = nameError(cooClean);
+          if (badCoo !== undefined) throw invalid("coo", badCoo);
+          zone.catalogCoo = cooClean;
+        }
+      }
+      const existingIdx = zone.catalogMembers.findIndex((m) => m.zone.toLowerCase() === memberZone);
+      if (existingIdx >= 0) {
+        const prev = zone.catalogMembers[existingIdx];
+        if (prev !== undefined) {
+          zone.catalogMembers[existingIdx] = {
+            unique_id: uid === "" ? prev.unique_id : uid,
+            zone: memberZone,
+            ...(group !== "" ? { group } : {}),
+          };
+        }
+      } else {
+        zone.catalogMembers.push({
+          unique_id: uid === "" ? `m${fakeHex(`${zone.name}:${memberZone}`, 16)}` : uid,
+          zone: memberZone,
+          ...(group !== "" ? { group } : {}),
+        });
+      }
+      zone.version = record(state, zone, byWeb(user), [changeOf("zone", "changed")]).id;
+      audit(user, "catalog.member.add", zone.name, memberZone);
+      const res: CatalogMembers = {
+        items: zone.catalogMembers.map((m) => ({ ...m })),
+        coo: zone.catalogCoo,
+      };
+      return new Answer(200, res, { ETag: `"${zone.version}"` });
+    }
     default:
       throw new Failure("route_not_found", "The API has no such path.");
   }
+}
+
+function viewTransferStatus(zone: StoredZone): TransferStatus {
+  return {
+    zone: zone.name,
+    kind: zone.kind,
+    serial: Math.floor(Date.parse(zone.updated_at) / 1000),
+    state: zone.transferState,
+    last_refresh: zone.lastRefresh,
+    last_attempt: zone.lastAttempt,
+    next_refresh: zone.nextRefresh,
+    expire_at: zone.expireAt,
+    last_error: zone.lastError,
+    zonemd_status: zone.zonemdStatus,
+    notify_failed: zone.notifyFailed,
+    ixfr_diffs: zone.ixfrDiffs,
+    ixfr_oldest_serial: zone.ixfrOldestSerial,
+    ixfr_newest_serial: zone.ixfrNewestSerial,
+    transfer: zone.transfer === null ? null : structuredClone(zone.transfer),
+  };
+}
+
+function csvCell(value: string): string {
+  return /[",\n\r]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value;
+}
+
+const allowedTransports = new Set(["udp", "tcp", "dot", "doh", "doh-h3", "doq"]);
+
+function queryLogExport(ctx: Context, user: StoredUser): Answer {
+  requireAdministrator(user);
+  if (scenario.get().queryLogUnavailable) {
+    throw new Failure(
+      "log_unavailable",
+      "The queries are not logged to a file of this server, so the API cannot read them.",
+    );
+  }
+  const format = ctx.query.get("format") ?? "ndjson";
+  if (format !== "ndjson" && format !== "csv") {
+    throw new Failure("malformed_request", "format must be ndjson or csv.");
+  }
+  let zoneFilter = "";
+  const rawZone = ctx.query.get("zone");
+  if (rawZone !== null) {
+    const cleaned = rawZone.trim().toLowerCase().replace(/\.$/, "");
+    if (cleaned === "" || nameError(cleaned) !== undefined) {
+      throw new Failure("malformed_request", "zone must be a valid DNS name.");
+    }
+    zoneFilter = cleaned;
+  }
+  let nameFilter = "";
+  const rawName = ctx.query.get("name");
+  if (rawName !== null) {
+    const cleaned = rawName.trim().toLowerCase().replace(/\.$/, "");
+    if (cleaned === "" || nameError(cleaned) !== undefined) {
+      throw new Failure("malformed_request", "name must be a valid DNS name.");
+    }
+    nameFilter = cleaned;
+  }
+  const rawType = ctx.query.get("type");
+  if (rawType !== null && !/^[A-Za-z0-9-]{1,32}$/.test(rawType)) {
+    throw new Failure("malformed_request", "type must be a valid DNS record type.");
+  }
+  const typeFilter = rawType?.toUpperCase() ?? "";
+  const rawRcode = ctx.query.get("rcode");
+  if (rawRcode !== null && !/^[A-Za-z0-9-]{1,32}$/.test(rawRcode)) {
+    throw new Failure("malformed_request", "rcode must be a valid DNS response code.");
+  }
+  const rcodeFilter = rawRcode?.toUpperCase() ?? "";
+  const transportFilter = ctx.query.get("transport") ?? "";
+  if (transportFilter !== "" && !allowedTransports.has(transportFilter)) {
+    throw new Failure("malformed_request", "transport is not recognized.");
+  }
+  const since = ctx.query.get("since");
+  if (since !== null && !isInstant(since)) {
+    throw new Failure("malformed_request", "since must be an RFC 3339 timestamp.");
+  }
+  const untilParam = ctx.query.get("until");
+  if (untilParam !== null && !isInstant(untilParam)) {
+    throw new Failure("malformed_request", "until must be an RFC 3339 timestamp.");
+  }
+  const rawLimit = ctx.query.get("limit");
+  let limit = 1000;
+  if (rawLimit !== null) {
+    if (!/^\d+$/.test(rawLimit)) {
+      throw new Failure("malformed_request", "limit must be an integer from 1 to 1000.");
+    }
+    limit = Number(rawLimit);
+    if (limit < 1 || limit > 1000) {
+      throw new Failure("malformed_request", "limit must be an integer from 1 to 1000.");
+    }
+  }
+  const sinceMs = since === null ? null : Date.parse(since);
+  const untilMs = untilParam === null ? null : Date.parse(untilParam);
+  const items = (scenario.get().responses === "empty" ? [] : state.queries)
+    .filter((e) => zoneFilter === "" || e.zone === zoneFilter)
+    .filter((e) => nameFilter === "" || e.name.toLowerCase() === nameFilter)
+    .filter((e) => typeFilter === "" || e.type.toUpperCase() === typeFilter)
+    .filter((e) => rcodeFilter === "" || e.rcode.toUpperCase() === rcodeFilter)
+    .filter((e) => transportFilter === "" || e.transport === transportFilter)
+    .filter((e) => sinceMs === null || Date.parse(e.time) >= sinceMs)
+    .filter((e) => untilMs === null || Date.parse(e.time) <= untilMs)
+    .slice(0, limit);
+
+  if (format === "csv") {
+    const header =
+      "time,server,client,port,transport,zone,name,type,rcode,size,duration_us,view,ecs";
+    const rows = items.map((e) =>
+      [
+        e.time,
+        e.server,
+        e.client,
+        String(e.port),
+        e.transport,
+        e.zone ?? "",
+        e.name,
+        e.type,
+        e.rcode,
+        String(e.size),
+        String(e.duration_us),
+        e.view ?? "",
+        e.ecs ?? "",
+      ]
+        .map(csvCell)
+        .join(","),
+    );
+    return new Answer(200, `${[header, ...rows].join("\n")}\n`, {
+      "Content-Type": "text/csv; charset=utf-8",
+    });
+  }
+  const body = items.length === 0 ? "" : `${items.map((e) => JSON.stringify(e)).join("\n")}\n`;
+  return new Answer(200, body, {
+    "Content-Type": "application/x-ndjson; charset=utf-8",
+  });
 }
 
 function queryLogEntries(ctx: Context, user: StoredUser) {
@@ -1393,6 +2120,9 @@ function route(ctx: Context): unknown {
       if (second === "entries" && rest.length === 0 && ctx.method === "GET") {
         return queryLogEntries(ctx, user);
       }
+      if (second === "export" && rest.length === 0 && ctx.method === "GET") {
+        return queryLogExport(ctx, user);
+      }
       if (second === undefined) return serverSwitch(ctx, user, "queryLog");
       throw new Failure("route_not_found", "The API has no such path.");
     case "audit":
@@ -1426,6 +2156,13 @@ function answer(path: string, init: RequestInit): Response {
       headers: more,
     } = result instanceof Answer ? result : new Answer(200, result);
     if (content === undefined) return new Response(null, { status: code, headers: more });
+    if (
+      typeof content === "string" &&
+      (more["Content-Type"]?.startsWith("text/") ||
+        more["Content-Type"]?.startsWith("application/x-ndjson"))
+    ) {
+      return new Response(content, { status: code, headers: more });
+    }
     return Response.json(content, { status: code, headers: more });
   } catch (error) {
     if (!(error instanceof Failure)) throw error;

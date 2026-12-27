@@ -53,6 +53,14 @@ var (
 	ErrInvalidSwitch = errors.New("invalid switch setting")
 	// ErrInvalidInput: an operational log entry or filter parameter is invalid.
 	ErrInvalidInput = errors.New("invalid input")
+	// ErrAutoPTRWithDNSSEC: dynamic Auto-PTR cannot coexist with DNSSEC (specs/006, D-0057).
+	ErrAutoPTRWithDNSSEC = errors.New("auto-PTR cannot be enabled on a zone with DNSSEC")
+	// ErrDisableApex: apex SOA and NS records cannot be disabled.
+	ErrDisableApex = errors.New("apex SOA and NS records cannot be disabled")
+	// ErrZoneAliasCycle: zone alias or template cannot reference itself or form a cycle.
+	ErrZoneAliasCycle = errors.New("zone alias or template cannot reference itself or form a cycle")
+	// ErrStaleSecondary: the secondary zone was deleted, changed kind, or rotated its catalog UID before a refresh completed.
+	ErrStaleSecondary = errors.New("secondary zone configuration changed or was removed")
 )
 
 // dbError says what was being done when err happened, and adds the kind of the error when

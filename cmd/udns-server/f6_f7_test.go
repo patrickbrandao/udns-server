@@ -25,6 +25,7 @@ import (
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/metrics"
 	dnsserver "github.com/patrickbrandao/udns-server/internal/server"
+	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
 const anyDoTPort = "127.0.0.1:4"
@@ -1214,4 +1215,116 @@ func TestDoTTLSConfigWithACME(t *testing.T) {
 	}
 	// Ensure geoip.Status type is referenced cleanly.
 	var _ geoip.Status
+}
+
+// TestAudit015GeoIPHolderImplementsGeoIPPrefix verifies that production *geoipHolder
+// satisfies dnsserver.GeoIPPrefix and preserves real MMDB prefix depth for both mapped
+// and unmapped ECS client IPs so country-only zones never return SCOPE=0.
+func TestAudit015GeoIPHolderImplementsGeoIPPrefix(t *testing.T) {
+	var _ dnsserver.GeoIPPrefix = (*geoipHolder)(nil)
+
+	var nilHolder *geoipHolder
+	if cc, bits, ok := nilHolder.CountryPrefix(netip.MustParseAddr("203.0.113.1")); ok || cc != "" || bits != 0 {
+		t.Fatalf("nil CountryPrefix = (%q, %d, %v), want empty", cc, bits, ok)
+	}
+
+	dir := t.TempDir()
+	mmdbPath := filepath.Join(dir, "country.mmdb")
+	writeTestMMDB(t, mmdbPath, map[string]string{
+		"203.0.113.0/24": "BR",
+	})
+
+	h := newGeoIPHolder(t.Context(), mmdbPath, time.Hour, nil)
+	t.Cleanup(func() { _ = h.Stop(context.WithoutCancel(t.Context())) })
+
+	if cc, bits, ok := h.CountryPrefix(netip.MustParseAddr("203.0.113.42")); !ok || cc != "BR" || bits != 24 {
+		t.Fatalf("mapped CountryPrefix = (%q, %d, %v), want (BR, 24, true)", cc, bits, ok)
+	}
+	if cc, bits, ok := h.CountryPrefix(netip.MustParseAddr("198.51.100.42")); ok || cc != "" || bits <= 0 {
+		t.Fatalf("unmapped CountryPrefix = (%q, %d, %v), want (\"\", >0, false)", cc, bits, ok)
+	}
+
+	// End-to-end Responder ECS query through *geoipHolder on a zone with ONLY a public country view.
+	ctx := t.Context()
+	db, err := store.Open(ctx, t.TempDir())
+	must(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	z := dnsName(t, "geoecs.example.")
+	www := dnsName(t, "www.geoecs.example.")
+	parseSet := func(owner dns.Name, typ dns.Type, text string) *dns.RRset {
+		t.Helper()
+		set, err := dns.ParseRRset(owner, typ, 300, []string{text}, z)
+		must(t, err)
+		return &set
+	}
+	viewVal, err := store.EncodeViewData(store.ViewData{Priority: 10, Countries: []string{"BR"}})
+	must(t, err)
+
+	_, err = db.Commit(ctx, store.Edit{
+		Source: store.SourceAPI,
+		Author: "admin",
+		Items: []store.EditItem{
+			{Key: store.ZoneKey(z), Value: store.Value{Data: []byte("{}")}},
+			{Key: store.RRsetKey(z, z, dns.TypeSOA), Value: store.Value{RRset: parseSet(z, dns.TypeSOA, "ns1.geoecs.example. hostmaster.geoecs.example. 1 3600 600 86400 300")}},
+			{Key: store.RRsetKey(z, z, dns.TypeNS), Value: store.Value{RRset: parseSet(z, dns.TypeNS, "ns1.geoecs.example.")}},
+			{Key: store.RRsetKey(z, www, dns.TypeA), Value: store.Value{RRset: parseSet(www, dns.TypeA, "203.0.113.10")}},
+			{Key: store.ZoneViewKey(z, "br"), Value: store.Value{Data: viewVal}},
+			{Key: store.Key{Kind: store.KindRRset, Zone: z.Lower(), View: "br", Name: www.Lower(), Type: dns.TypeA}, Value: store.Value{RRset: parseSet(www, dns.TypeA, "203.0.113.77")}},
+		},
+	})
+	must(t, err)
+
+	zi, ok := db.ZoneInfo(store.ZoneKey(z))
+	if !ok {
+		t.Fatal("ZoneInfo missing")
+	}
+	_, err = db.SetZoneECS(ctx, store.ZoneECSChange{
+		Zone: store.ZoneKey(z), Base: zi.Version, Enabled: true, Author: "admin", Source: store.SourceAPI,
+	})
+	must(t, err)
+
+	resp := dnsserver.NewResponderWithOptions(dnsserver.ResponderOptions{
+		Source: db,
+		GeoIP:  h,
+	})
+
+	askECS := func(ip string) (dnsserver.Reply, dns.ECS) {
+		t.Helper()
+		var b dns.Builder
+		buf := make([]byte, dns.MaxMessageLen)
+		b.Reset(buf, dns.Header{ID: 0x2222})
+		opt := (dns.ECS{Family: dns.ECSFamIPv4, SourcePrefix: 24, Addr: netip.MustParseAddr(ip)}).AppendWire(nil)
+		must(t, b.SetEDNS(dns.EDNS{UDPSize: 1232, Options: dns.Options(opt)}))
+		must(t, b.AddQuestion(dns.Question{Name: dnsName(t, "www.geoecs.example."), Type: dns.TypeA, Class: dns.ClassIN}))
+		wire, err := b.Finish()
+		must(t, err)
+		rep := resp.Respond(make([]byte, dns.MaxMessageLen), dnsserver.Query{
+			Message:   append([]byte(nil), wire...),
+			Source:    netip.MustParseAddr("192.0.2.50"),
+			Transport: dnsserver.UDP,
+		})
+		var m dns.Message
+		must(t, m.Unpack(rep.Message))
+		ecs, has, err := m.EDNS.Options.FirstECS()
+		if err != nil || !has {
+			t.Fatalf("missing ECS option: has=%v err=%v", has, err)
+		}
+		return rep, ecs
+	}
+
+	// Mapped IP -> matches "br" view with SCOPE=24.
+	rep, gotECS := askECS("203.0.113.42")
+	if rep.View != "br" || gotECS.ScopePrefix != 24 {
+		t.Fatalf("mapped ECS via geoipHolder: view=%q scope=%d, want br scope=24", rep.View, gotECS.ScopePrefix)
+	}
+	// Unmapped IP -> default view with exact MMDB trie depth (< 24, proving GeoIPPrefix was used rather than fallbackBits=24 or 0).
+	_, wantDepth, foundUnmapped := h.CountryPrefix(netip.MustParseAddr("198.51.100.0"))
+	if foundUnmapped || wantDepth <= 0 || wantDepth >= 24 {
+		t.Fatalf("expected unmapped MMDB depth in (0, 24), got (%d, %v)", wantDepth, foundUnmapped)
+	}
+	rep, gotECS = askECS("198.51.100.42")
+	if rep.View != "" || int(gotECS.ScopePrefix) != wantDepth {
+		t.Fatalf("unmapped ECS via geoipHolder: view=%q scope=%d, want default scope=%d", rep.View, gotECS.ScopePrefix, wantDepth)
+	}
 }

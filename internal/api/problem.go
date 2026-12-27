@@ -186,6 +186,7 @@ func problemOf(err error, write bool) *problem {
 		{auth.ErrBusy, "overloaded", "Too many passwords are being checked. Try again in a few seconds."},
 		{store.ErrPrivateMissing, "secret_missing", "The secret part of this item has not arrived from the other servers yet. " +
 			"Wait, or give a new one."},
+		{store.ErrZoneReadOnly, "zone_read_only", "This zone is read-only and cannot be edited directly."},
 		{store.ErrInvalidCursor, "invalid_cursor", "The cursor is not of this list. Read it from the start."},
 		{ulog.ErrInvalidCursor, "invalid_cursor", "The cursor is not of this list. Read it from the start."},
 		{ulog.ErrQueryLogUnavailable, "log_unavailable", "The queries are not logged to a file of this server, so the API cannot read them."},

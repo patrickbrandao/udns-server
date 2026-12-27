@@ -1,11 +1,13 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -59,13 +61,17 @@ func isViewForbiddenType(t dns.Type) bool {
 }
 
 // viewParam reads the optional query parameter ?view=<name> on RRset and batch routes.
-// An omitted parameter selects the default view (""). ACME-only tokens cannot access named views.
+// An omitted parameter selects the default view (""). ACME-only tokens and tokens restricted
+// by granular rules cannot access named views.
 func (r *request) viewParam() (string, error) {
 	if !r.query.Has("view") {
 		return "", nil
 	}
 	if r.identity.ACMEOnly {
 		return "", newProblem("credential_not_accepted", "A token restricted to ACME challenges can only access the default view.")
+	}
+	if r.identity.HasRules {
+		return "", newProblem("forbidden", "A token restricted by granular rules can only access the default view.")
 	}
 	view := r.query.Get("view")
 	if !store.ValidViewName(view) {
@@ -75,11 +81,14 @@ func (r *request) viewParam() (string, error) {
 }
 
 // viewEdit builds a store.Edit for creating, updating or deleting a named view item,
-// re-checking Editor (or Administrator) permission on the zone in the write turn (specs/010).
-func viewEdit(r *request, item store.EditItem) store.Edit {
+// re-checking Editor (or Administrator) permission and writable ZoneKind in the write turn (specs/010, specs/019).
+func (a *API) viewEdit(r *request, item store.EditItem) store.Edit {
 	edit := r.caller.Edit(item)
 	zone := r.zone
 	edit.Allowed = func(ctx context.Context) error {
+		if err := a.requireWritableZone(r); err != nil {
+			return err
+		}
 		return r.caller.Check(ctx, auth.Request{Action: auth.EditRecords, Zone: zone})
 	}
 	return edit
@@ -123,7 +132,7 @@ func readViewInput(f *form, needName bool) (string, store.ViewData) {
 				f.item("networks", i, "Must be a valid IPv4 or IPv6 CIDR prefix.")
 				continue
 			}
-			networks = append(networks, p.Masked().String())
+			networks = append(networks, store.NormalizeViewPrefix(p).String())
 		}
 	}
 
@@ -169,19 +178,46 @@ type optionalText struct {
 // validators reject them with their array index.
 func (f *form) optionalTexts(name string, most int) []optionalText {
 	v := f.fields[name]
-	var items []jsontext.Value
-	if v.Kind() != '[' || json.Unmarshal(v, &items) != nil || len(items) > most {
+	if v.Kind() != '[' {
 		f.fail(name, "Must be a list of at most %d items.", most)
 		return nil
 	}
-	out := make([]optionalText, len(items))
-	for i, item := range items {
+	dec := jsontext.NewDecoder(bytes.NewBuffer(v))
+	if tok, err := dec.ReadToken(); err != nil || tok.Kind() != '[' {
+		f.fail(name, "Must be a list of at most %d items.", most)
+		return nil
+	}
+	before := len(f.findings)
+	var out []optionalText
+	for dec.PeekKind() != ']' {
+		if len(out) >= most {
+			f.findings = f.findings[:before]
+			f.fail(name, "Must be a list of at most %d items.", most)
+			return nil
+		}
+		raw, err := dec.ReadValue()
+		if err != nil {
+			f.findings = f.findings[:before]
+			f.fail(name, "Must be a list of at most %d items.", most)
+			return nil
+		}
 		var s string
-		if item.Kind() != '"' || json.Unmarshal(item, &s) != nil {
-			f.item(name, i, "Must be a text.")
+		if raw.Kind() != '"' || json.Unmarshal(raw, &s) != nil {
+			f.item(name, len(out), "Must be a text.")
+			out = append(out, optionalText{})
 			continue
 		}
-		out[i] = optionalText{value: s, ok: true}
+		out = append(out, optionalText{value: s, ok: true})
+	}
+	if tok, err := dec.ReadToken(); err != nil || tok.Kind() != ']' {
+		f.findings = f.findings[:before]
+		f.fail(name, "Must be a list of at most %d items.", most)
+		return nil
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		f.findings = f.findings[:before]
+		f.fail(name, "Must be a list of at most %d items.", most)
+		return nil
 	}
 	return out
 }
@@ -237,12 +273,12 @@ func (a *API) createView(r *request) (reply, error) {
 	if err := r.caller.Check(r, auth.Request{Action: auth.EditRecords, Zone: r.zone}); err != nil {
 		return reply{}, err
 	}
-	result, err := a.Store.Commit(r, viewEdit(r, store.EditItem{
+	result, err := a.Store.Commit(r, a.viewEdit(r, store.EditItem{
 		Key:   store.ZoneViewKey(r.zone, name),
 		Value: store.Value{Data: encoded},
 	}))
 	if err != nil {
-		return reply{}, viewCreateProblem(err)
+		return reply{}, viewCreateProblem(r.zone, err)
 	}
 	v, ok := a.Store.ViewInfo(r.zone, name)
 	if !ok {
@@ -254,6 +290,7 @@ func (a *API) createView(r *request) (reply, error) {
 			Priority:  parsed.Priority,
 			Networks:  parsed.Networks,
 			Countries: parsed.Countries,
+			Private:   parsed.Private,
 		}
 	}
 	a.security(r, ulog.LevelInfo, "view created",
@@ -266,7 +303,7 @@ func (a *API) createView(r *request) (reply, error) {
 	return reply{status: http.StatusCreated, body: formatView(v), version: v.Version}, nil
 }
 
-func viewCreateProblem(err error) error {
+func viewCreateProblem(zone dns.Name, err error) error {
 	if _, ok := errors.AsType[*store.ConflictError](err); ok {
 		return invalid("name_in_use", fieldFinding("name", "This zone already has a view with this name."))
 	}
@@ -281,6 +318,10 @@ func viewCreateProblem(err error) error {
 		}
 		findings := make([]finding, len(e.Items))
 		for i, item := range e.Items {
+			if otherZone(item.Key, zone) {
+				findings[i] = finding{Detail: "The change would affect another zone."}
+				continue
+			}
 			findings[i] = finding{Detail: detailOf(item)}
 		}
 		return invalid("invalid_request", findings...)
@@ -311,7 +352,7 @@ func (a *API) putView(r *request) (reply, error) {
 	if err := r.caller.Check(r, auth.Request{Action: auth.EditRecords, Zone: r.zone}); err != nil {
 		return reply{}, err
 	}
-	result, err := a.Store.Commit(r, viewEdit(r, store.EditItem{
+	result, err := a.Store.Commit(r, a.viewEdit(r, store.EditItem{
 		Key:   store.ZoneViewKey(r.zone, name),
 		Base:  r.base,
 		Value: store.Value{Data: encoded},
@@ -329,6 +370,7 @@ func (a *API) putView(r *request) (reply, error) {
 			Priority:  parsed.Priority,
 			Networks:  parsed.Networks,
 			Countries: parsed.Countries,
+			Private:   parsed.Private,
 		}
 	}
 	a.security(r, ulog.LevelInfo, "view updated",
@@ -352,7 +394,7 @@ func (a *API) deleteView(r *request) (reply, error) {
 	if err := r.caller.Check(r, auth.Request{Action: auth.EditRecords, Zone: r.zone}); err != nil {
 		return reply{}, err
 	}
-	_, err := a.Store.Commit(r, viewEdit(r, store.EditItem{
+	_, err := a.Store.Commit(r, a.viewEdit(r, store.EditItem{
 		Key:  store.ZoneViewKey(r.zone, name),
 		Base: r.base,
 	}))
@@ -386,6 +428,10 @@ func (a *API) viewWriteProblem(r *request, name string, err error) error {
 		}
 		findings := make([]finding, len(e.Items))
 		for i, item := range e.Items {
+			if otherZone(item.Key, r.zone) {
+				findings[i] = finding{Detail: "The change would affect another zone."}
+				continue
+			}
 			findings[i] = finding{Detail: detailOf(item)}
 		}
 		return invalid("invalid_request", findings...)

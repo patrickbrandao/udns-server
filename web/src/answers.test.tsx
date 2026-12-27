@@ -1,6 +1,7 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import * as transportModule from "./api/transport";
+import * as recordsModule from "./dns/records";
 import { simulatedPassword } from "./mock/state";
 import { paste, renderAs, renderAt } from "./test/render";
 
@@ -183,20 +184,15 @@ describe("a page that cannot be drawn", () => {
     quiet();
     const { user } = await renderAs("editor", "/zones/example.net?name=www");
     await user.click(await button("Delete www AAAA"));
-    const { transport } = transportModule;
-    const spy = vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
-      const response = await transport(path, init);
-      if (!path.includes("/rrsets")) return response;
-      // A type that this version of the interface has no form for.
-      return new Response((await response.text()).replaceAll('"type":"A"', '"type":"LOC"'));
+    const broken = vi.spyOn(recordsModule, "recordType").mockImplementation(() => {
+      throw new Error("provoked by the test");
     });
-    await user.clear(screen.getByLabelText("Name"));
-    await user.click(await button("Edit www LOC"));
+    await user.click(await button("Edit www A"));
     expect((await screen.findByRole("alert")).textContent).toContain("could not be shown");
     expect(screen.getByRole("heading", { level: 1, name: "example.net Records" })).toBeDefined();
     expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
     expect(screen.getByRole("link", { name: "Records (1 pending)" })).toBeDefined();
-    spy.mockRestore();
+    broken.mockRestore();
     await user.click(screen.getByRole("link", { name: "Try again" }));
     await screen.findByText("1 pending change");
     expect(await button("Undo the change to www AAAA")).toBeDefined();

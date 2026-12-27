@@ -10,7 +10,10 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/config"
 	"github.com/patrickbrandao/udns-server/internal/geoip"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
+	dnsserver "github.com/patrickbrandao/udns-server/internal/server"
 )
+
+var _ dnsserver.GeoIPPrefix = (*geoipHolder)(nil)
 
 // geoipHolder wraps a live *geoip.Watcher behind an atomic pointer so DNS lookups
 // (Country) and status checks (Status) stay lock-free while SIGHUP can reload the
@@ -66,6 +69,15 @@ func (h *geoipHolder) Country(ip netip.Addr) (string, bool) {
 		return "", false
 	}
 	return h.current.Load().Country(ip)
+}
+
+// CountryPrefix resolves ip to its country code and MMDB network prefix length for
+// RFC 7871 ECS SCOPE calculation (specs/017, D-0060). Lock-free and nil-safe.
+func (h *geoipHolder) CountryPrefix(ip netip.Addr) (string, int, bool) {
+	if h == nil {
+		return "", 0, false
+	}
+	return h.current.Load().CountryPrefix(ip)
 }
 
 // Status returns the current GeoIP watcher state. Lock-free and nil-safe.

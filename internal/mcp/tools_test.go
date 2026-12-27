@@ -444,7 +444,7 @@ func TestDNSSECAndServersAndHistoryPreRecreation(t *testing.T) {
 				Since:           x.clock,
 				LastConfirmedAt: x.clock,
 				LagMS:           &lag,
-				Warnings:        []SyncWarning{{Code: "clock_skew", Detail: "minor drift"}, {Code: "unknown_ignored", Detail: "skip"}},
+				Warnings:        []SyncWarning{{Code: "clock_skew", Detail: "minor drift"}, {Code: "snapshot_failed", Detail: "snapshot failed"}, {Code: "unknown_ignored", Detail: "skip"}},
 			},
 		},
 	}
@@ -460,7 +460,7 @@ func TestDNSSECAndServersAndHistoryPreRecreation(t *testing.T) {
 	if page2.isError {
 		t.Fatalf("get_servers page2 failed: %s", page2.text)
 	}
-	if !strings.Contains(page2.text, `"lag_ms":42`) || strings.Contains(page2.text, "unknown_ignored") {
+	if !strings.Contains(page2.text, `"lag_ms":42`) || !strings.Contains(page2.text, `"snapshot_failed"`) || strings.Contains(page2.text, "unknown_ignored") {
 		t.Fatalf("get_servers page2 unexpected live sync view: %s", page2.text)
 	}
 
@@ -904,7 +904,7 @@ func TestPaginationAndConcurrentCallsRace(t *testing.T) {
 			defer wg.Done()
 			for range 3 {
 				tools := x.listTools(tok)
-				if len(tools) != 10 {
+				if len(tools) != 12 {
 					t.Errorf("goroutine %d: got %d tools", idx, len(tools))
 				}
 				r := x.callTool(tok, "list_records", map[string]any{"zone": "a.example"})
@@ -1062,4 +1062,696 @@ func TestZoneQueryLogAndFilter(t *testing.T) {
 	if got := namesOf(map[string]any{}); !slices.Equal(got, []string{"off.example", "on-indef.example", "on-timed.example"}) {
 		t.Errorf("list_zones(omitted) = %v, want all three zones", got)
 	}
+}
+
+func TestAudit021ImportExportAndF10F11Metadata(t *testing.T) {
+	x := newTester(t)
+	x.addZone("example.com")
+	x.addZone("2.0.192.in-addr.arpa")
+	tok, _, _ := x.createToken("admin", auth.NewToken{
+		Name:  "global-admin",
+		Scope: auth.Scope{Role: auth.Administrator, AllZones: true},
+	})
+
+	// 1. import_zone dry_run does not mutate store.
+	bind := "$ORIGIN example.com.\nlive 300 IN A 192.0.2.11 ; comment: primary\npaused 300 IN A 192.0.2.12 ; disabled ; comment: standby\n"
+	dry := x.callTool(tok, "import_zone", map[string]any{
+		"zone":    "example.com",
+		"format":  "bind",
+		"content": bind,
+		"dry_run": true,
+	})
+	if dry.isError || dry.data["dry_run"] != true || dry.data["imported"] != 2.0 {
+		t.Fatalf("import_zone dry_run failed: %s", dry.text)
+	}
+	if r := x.store.Zones().Find(mustName("example.com."), dns.TypeSOA).Lookup(mustName("live.example.com."), dns.TypeA); r.Kind == dns.Found {
+		t.Fatal("import_zone dry_run mutated served zone")
+	}
+
+	// 2. Real import_zone persists disabled + comment, hides paused from DNS, and records SourceMCP.
+	imp := x.callTool(tok, "import_zone", map[string]any{
+		"zone":    "example.com",
+		"format":  "bind",
+		"content": bind,
+	})
+	if imp.isError || imp.data["imported"] != 2.0 || imp.data["dry_run"] != false {
+		t.Fatalf("import_zone failed: %s", imp.text)
+	}
+	served := x.store.Zones().Find(mustName("example.com."), dns.TypeSOA)
+	if r := served.Lookup(mustName("live.example.com."), dns.TypeA); r.Kind != dns.Found {
+		t.Fatalf("live.example.com missing from served zone: %v", r.Kind)
+	}
+	if r := served.Lookup(mustName("paused.example.com."), dns.TypeA); r.Kind == dns.Found {
+		t.Fatal("disabled RRset paused.example.com leaked into served zone")
+	}
+	recs := x.callTool(tok, "list_records", map[string]any{"zone": "example.com", "name": "paused", "type": "A"})
+	if recs.isError {
+		t.Fatalf("list_records paused failed: %s", recs.text)
+	}
+	items0, _ := recs.data["items"].([]any)
+	item0, _ := items0[0].(map[string]any)
+	if item0["disabled"] != true || item0["comment"] != "standby" {
+		t.Fatalf("paused record metadata = %+v", item0)
+	}
+
+	// 3. export_zone round-trips ; disabled comment: ... and ; comment: ...
+	exp := x.callTool(tok, "export_zone", map[string]any{"zone": "example.com"})
+	if exp.isError {
+		t.Fatalf("export_zone failed: %s", exp.text)
+	}
+	content, _ := exp.data["content"].(string)
+	if !strings.Contains(content, "$ORIGIN example.com.") || !strings.Contains(content, "; disabled comment: standby") || !strings.Contains(content, "; comment: primary") {
+		t.Fatalf("export_zone missing disabled/comment:\n%s", content)
+	}
+
+	// 4. apply_changes with weights (out-of-order alignment), comment, expires_at, sync_ptr, auto_hints.
+	expAt := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	apply := x.callTool(tok, "apply_changes", map[string]any{
+		"zone": "example.com",
+		"changes": []map[string]any{
+			{
+				"op":         "put",
+				"name":       "wrr",
+				"type":       "A",
+				"ttl":        300,
+				"records":    []string{"192.0.2.40", "192.0.2.30"},
+				"weights":    []int{25, 75},
+				"comment":    "weighted via mcp",
+				"expires_at": expAt.Format(time.RFC3339),
+				"sync_ptr":   true,
+				"version":    nil,
+			},
+			{
+				"op":         "put",
+				"name":       "wrr",
+				"type":       "HTTPS",
+				"ttl":        300,
+				"records":    []string{`1 . alpn="h2"`},
+				"auto_hints": true,
+				"version":    nil,
+			},
+		},
+	})
+	if apply.isError {
+		t.Fatalf("apply_changes F10/F11 failed: %s", apply.text)
+	}
+	wrrA := x.callTool(tok, "list_records", map[string]any{"zone": "example.com", "name": "wrr", "type": "A"})
+	wrrAItems, _ := wrrA.data["items"].([]any)
+	wrrAItem, _ := wrrAItems[0].(map[string]any)
+	wrrWeights, _ := wrrAItem["weights"].([]any)
+	if len(wrrWeights) != 2 || wrrWeights[0] != 75.0 || wrrWeights[1] != 25.0 {
+		t.Fatalf("MCP aligned weights = %v, want [75 25]", wrrWeights)
+	}
+	if wrrAItem["comment"] != "weighted via mcp" || wrrAItem["expires_at"] == nil {
+		t.Fatalf("MCP metadata missing: %+v", wrrAItem)
+	}
+	wrrHTTPS := x.callTool(tok, "list_records", map[string]any{"zone": "example.com", "name": "wrr", "type": "HTTPS"})
+	wrrHTTPSItems, _ := wrrHTTPS.data["items"].([]any)
+	wrrHTTPS0, _ := wrrHTTPSItems[0].(map[string]any)
+	httpsRecs, _ := wrrHTTPS0["records"].([]any)
+	httpsStr, _ := httpsRecs[0].(string)
+	if len(httpsRecs) != 1 || !strings.Contains(httpsStr, "ipv4hint=192.0.2.30,192.0.2.40") {
+		t.Fatalf("MCP auto_hints missing ipv4hint: %+v", httpsRecs)
+	}
+	ptrRes := x.callTool(tok, "list_records", map[string]any{"zone": "2.0.192.in-addr.arpa", "name": "30", "type": "PTR"})
+	ptrItems, _ := ptrRes.data["items"].([]any)
+	if ptrRes.isError || len(ptrItems) != 1 {
+		t.Fatalf("MCP sync_ptr missing PTR 30: %s", ptrRes.text)
+	}
+
+	// 5. Scoped editor token without access to the reverse zone silently skips sync_ptr (200 OK, PTR untouched);
+	// a viewer-only token that can see the reverse zone is refused with forbidden.
+	x.addAccount("ed-f10", false)
+	x.setPermission("ed-f10", "example.com", auth.Editor)
+	edTok, _, _ := x.createToken("ed-f10", auth.NewToken{
+		Name:  "ed-f10",
+		Scope: auth.Scope{Role: auth.Editor, Zones: []dns.Name{mustName("example.com")}},
+	})
+	skipped := x.callTool(edTok, "apply_changes", map[string]any{
+		"zone": "example.com",
+		"changes": []map[string]any{
+			{"op": "put", "name": "nope", "type": "A", "ttl": 300, "records": []string{"192.0.2.99"}, "sync_ptr": true, "version": nil},
+		},
+	})
+	if skipped.isError {
+		t.Fatalf("expected unseen sync_ptr zone to be silently skipped, got %s", skipped.text)
+	}
+	if r := x.store.Zones().Find(mustName("2.0.192.in-addr.arpa."), dns.TypePTR).Lookup(mustName("99.2.0.192.in-addr.arpa."), dns.TypePTR); r.Kind != dns.NoName {
+		t.Fatalf("unseen reverse zone PTR 99 unexpectedly created: %v", r.Kind)
+	}
+	x.setPermission("ed-f10", "2.0.192.in-addr.arpa", auth.Viewer)
+	edTok2, _, _ := x.createToken("ed-f10", auth.NewToken{
+		Name:  "ed-f10-viewer-rev",
+		Scope: auth.Scope{Role: auth.Editor, AllZones: true},
+	})
+	deniedViewer := x.callTool(edTok2, "apply_changes", map[string]any{
+		"zone": "example.com",
+		"changes": []map[string]any{
+			{"op": "put", "name": "nope-viewer", "type": "A", "ttl": 300, "records": []string{"192.0.2.99"}, "sync_ptr": true, "version": nil},
+		},
+	})
+	if !deniedViewer.isError || deniedViewer.errCode != "forbidden" {
+		t.Fatalf("expected forbidden on viewer-only sync_ptr zone, got isError=%v code=%q text=%s", deniedViewer.isError, deniedViewer.errCode, deniedViewer.text)
+	}
+
+	// 6. Non-admin Editor token can import_zone with ; disabled and ; comment: (no 403 ManageZone failure!).
+	edImp := x.callTool(edTok, "import_zone", map[string]any{
+		"zone":    "example.com",
+		"format":  "bind",
+		"content": "$ORIGIN example.com.\nedmuted 300 IN A 192.0.2.98 ; disabled comment: editor mcp\n",
+	})
+	if edImp.isError || edImp.data["imported"] != 1.0 {
+		t.Fatalf("editor import_zone with disabled/comment failed: %s", edImp.text)
+	}
+	// 7. Empty string expires_at is rejected with invalid_request.
+	badExp := x.callTool(tok, "apply_changes", map[string]any{
+		"zone": "example.com",
+		"changes": []map[string]any{
+			{"op": "put", "name": "badexp", "type": "A", "ttl": 300, "records": []string{"192.0.2.97"}, "expires_at": "", "version": nil},
+		},
+	})
+	if !badExp.isError || badExp.errCode != "invalid_request" {
+		t.Fatalf("empty expires_at: got isError=%v code=%q text=%s", badExp.isError, badExp.errCode, badExp.text)
+	}
+	// 8. apply_changes EditResult.changes does not leak cross-zone PTR records from sync_ptr.
+	if chs, _ := apply.data["changes"].([]any); len(chs) > 0 {
+		for _, raw := range chs {
+			m, _ := raw.(map[string]any)
+			if m["type"] == "PTR" {
+				t.Fatalf("cross-zone PTR leaked into MCP apply_changes result: %s", apply.text)
+			}
+		}
+	}
+}
+
+func TestAudit053MCPNonPrimaryZoneReadOnly(t *testing.T) {
+	x := newTester(t)
+	ctx := t.Context()
+	tok, _, _ := x.createToken("admin", auth.NewToken{
+		Name:  "admin-053",
+		Scope: auth.Scope{Role: auth.Administrator, AllZones: true},
+	})
+
+	// 1. Verify zone_read_only maps to HTTP 409 Conflict (never 500 internal error) and ErrZoneReadOnly maps cleanly.
+	if got := statuses["zone_read_only"]; got != http.StatusConflict {
+		t.Fatalf("statuses[zone_read_only] = %d, want %d", got, http.StatusConflict)
+	}
+	pErr := problemOf(store.ErrZoneReadOnly, true)
+	if pErr.code != "zone_read_only" || pErr.httpBody()["status"] != http.StatusConflict {
+		t.Fatalf("problemOf(ErrZoneReadOnly) = (%q, %v), want (zone_read_only, 409)", pErr.code, pErr.httpBody()["status"])
+	}
+
+	// 2. Seed catalog, secondary, and secondary_catalog zones in store.
+	catName := mustName("cat053.example")
+	catSets, err := store.BuildCatalogRRsets(catName, []store.CatalogMember{{Zone: "m1.example"}}, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	catItems := []store.EditItem{{
+		Key:   store.ZoneKey(catName),
+		Value: store.Value{Data: store.EncodeZoneData(store.ZoneData{Kind: store.ZoneKindCatalog})},
+	}}
+	for _, cs := range catSets {
+		cp := cs
+		catItems = append(catItems, store.EditItem{Key: store.RRsetKey(catName, cs.Name, cs.Type), Value: store.Value{RRset: &cp}})
+	}
+	catRes, err := x.store.Commit(ctx, store.Edit{Author: "admin", Source: store.SourceAPI, Items: catItems})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ep := []store.PrimaryEndpoint{{Address: "192.0.2.10", Port: 53, Transport: "tcp"}}
+	secName := mustName("sec053.example")
+	secCatName := mustName("seccat053.example")
+	if _, err := x.store.Commit(ctx, store.Edit{
+		Author: "admin", Source: store.SourceAPI,
+		Items: []store.EditItem{
+			{Key: store.ZoneKey(secName), Value: store.Value{Data: store.EncodeZoneData(store.ZoneData{Kind: store.ZoneKindSecondary, Transfer: &store.ZoneTransferConfig{Primaries: ep}})}},
+			{Key: store.ZoneKey(secCatName), Value: store.Value{Data: store.EncodeZoneData(store.ZoneData{Kind: store.ZoneKindSecondaryCatalog, Transfer: &store.ZoneTransferConfig{Primaries: ep}})}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. apply_changes, import_zone, and restore MUST return zone_read_only on catalog, secondary, and secondary_catalog;
+	//    get_dnssec MUST return empty allowed_actions.
+	for _, z := range []string{"cat053.example", "sec053.example", "seccat053.example"} {
+		resApply := x.callTool(tok, "apply_changes", map[string]any{
+			"zone": z,
+			"changes": []map[string]any{
+				{"op": "put", "name": "www", "type": "A", "ttl": 300, "records": []string{"192.0.2.1"}, "version": nil},
+			},
+		})
+		if !resApply.isError || resApply.errCode != "zone_read_only" {
+			t.Fatalf("%s apply_changes: isError=%v code=%q text=%s", z, resApply.isError, resApply.errCode, resApply.text)
+		}
+
+		resImp := x.callTool(tok, "import_zone", map[string]any{
+			"zone":    z,
+			"format":  "bind",
+			"content": "www 300 IN A 192.0.2.1\n",
+		})
+		if !resImp.isError || resImp.errCode != "zone_read_only" {
+			t.Fatalf("%s import_zone: isError=%v code=%q text=%s", z, resImp.isError, resImp.errCode, resImp.text)
+		}
+
+		resImpDry := x.callTool(tok, "import_zone", map[string]any{
+			"zone":    z,
+			"format":  "bind",
+			"content": "www 300 IN A 192.0.2.1\n",
+			"dry_run": true,
+		})
+		if !resImpDry.isError || resImpDry.errCode != "zone_read_only" {
+			t.Fatalf("%s import_zone(dry_run): isError=%v code=%q text=%s", z, resImpDry.isError, resImpDry.errCode, resImpDry.text)
+		}
+
+		resRestore := x.callTool(tok, "restore", map[string]any{
+			"zone":    z,
+			"scope":   "batch",
+			"batch":   catRes.Version.String(),
+			"dry_run": true,
+		})
+		if !resRestore.isError || resRestore.errCode != "zone_read_only" {
+			t.Fatalf("%s restore: isError=%v code=%q text=%s", z, resRestore.isError, resRestore.errCode, resRestore.text)
+		}
+
+		resDNSSEC := x.callTool(tok, "get_dnssec", map[string]any{"zone": z})
+		if resDNSSEC.isError {
+			t.Fatalf("%s get_dnssec failed: %s", z, resDNSSEC.text)
+		}
+		if acts, _ := resDNSSEC.data["allowed_actions"].([]any); len(acts) != 0 {
+			t.Fatalf("%s get_dnssec allowed_actions = %v, want empty", z, acts)
+		}
+	}
+
+	// 4. export_zone and delete_zone on catalog zone MUST continue working!
+	expRes := x.callTool(tok, "export_zone", map[string]any{"zone": "cat053.example"})
+	if expRes.isError {
+		t.Fatalf("export_zone(catalog) failed: %s", expRes.text)
+	}
+	if content, _ := expRes.data["content"].(string); !strings.Contains(content, "version") {
+		t.Fatalf("export_zone(catalog) content missing version TXT: %s", content)
+	}
+	ziCat, _ := x.store.ZoneInfo(store.ZoneKey(catName))
+	delRes := x.callTool(tok, "delete_zone", map[string]any{
+		"zone":         "cat053.example",
+		"confirm_zone": "cat053.example",
+		"version":      ziCat.Version.String(),
+	})
+	if delRes.isError {
+		t.Fatalf("delete_zone(catalog) failed: %s", delRes.text)
+	}
+}
+
+func TestAudit062MCPTemplateCNAMEAndCrossZoneIsolation(t *testing.T) {
+	x := newTester(t)
+	ctx := t.Context()
+
+	x.addZone("tpl.example")
+	x.addZone("child.example")
+	x.addZone("child2.example")
+
+	// Populate child.example (template -> tpl.example) with www CNAME, app A, and @ MX 10 mail.child.example.
+	x.putRecord("child.example", "www", "CNAME", "own.example.net.")
+	x.putRecord("child.example", "app", "A", "192.0.2.55")
+	x.putRecord("child.example", "@", "MX", "10 mail.child.example.")
+
+	// Populate child2.example (alias_of -> tpl.example) with apex NS ns1.child2.example.
+	child2Origin := mustName("child2.example")
+	ns2Item, err := x.store.Item(ctx, store.RRsetKey(child2Origin, child2Origin, dns.TypeNS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns2Set, err := dns.ParseRRset(child2Origin, dns.TypeNS, 3600, []string{"ns1.child2.example."}, child2Origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.store.Store.Commit(ctx, store.Edit{
+		Author: "admin", Source: store.SourceAPI,
+		Items: []store.EditItem{{Key: ns2Item.Key, Base: ns2Item.Version, Value: store.Value{RRset: &ns2Set}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Link child -> tpl (template) and child2 -> tpl (alias_of).
+	tplRef := "tpl.example"
+	childZI, _ := x.store.ZoneInfo(store.ZoneKey(mustName("child.example")))
+	if _, err := x.store.SetZoneOptions(ctx, store.ZoneOptionsChange{
+		Author: "admin", Source: store.SourceAPI, Zone: store.ZoneKey(mustName("child.example")), Base: childZI.Version,
+		SetTemplate: true, Template: &tplRef,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	child2ZI, _ := x.store.ZoneInfo(store.ZoneKey(child2Origin))
+	if _, err := x.store.SetZoneOptions(ctx, store.ZoneOptionsChange{
+		Author: "admin", Source: store.SourceAPI, Zone: store.ZoneKey(child2Origin), Base: child2ZI.Version,
+		SetAliasOf: true, AliasOf: &tplRef,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Scoped Editor token with permission ONLY on tpl.example (no access to child.example or child2.example).
+	x.addAccount("tpl-ed", false)
+	x.setPermission("tpl-ed", "tpl.example", auth.Editor)
+	tplTok, _, _ := x.createToken("tpl-ed", auth.NewToken{
+		Name:  "tpl-only-editor",
+		Scope: auth.Scope{Role: auth.Editor, Zones: []dns.Name{mustName("tpl.example")}},
+	})
+
+	changes := []map[string]any{
+		{"op": "put", "name": "www", "type": "A", "ttl": 300, "records": []string{"192.0.2.10"}, "version": nil},
+		{"op": "put", "name": "www", "type": "TXT", "ttl": 300, "records": []string{`"from-tpl"`}, "version": nil},
+		{"op": "put", "name": "app", "type": "CNAME", "ttl": 300, "records": []string{"hijack.example.net."}, "version": nil},
+		{"op": "put", "name": "mail", "type": "CNAME", "ttl": 300, "records": []string{"mail-alias.example.net."}, "version": nil},
+		{"op": "put", "name": "ns1", "type": "CNAME", "ttl": 300, "records": []string{"ns1-alias.example.net."}, "version": nil},
+		{"op": "put", "name": "_acme-challenge", "type": "TXT", "ttl": 60, "records": []string{`"acme-token-mcp"`}, "version": nil},
+	}
+
+	// 1. dry_run=true succeeds with zero problems/warnings and zero occurrences of "child".
+	dry := x.callTool(tplTok, "apply_changes", map[string]any{
+		"zone":    "tpl.example",
+		"dry_run": true,
+		"changes": changes,
+	})
+	if dry.isError {
+		t.Fatalf("dry_run apply_changes on tpl.example failed: %s", dry.text)
+	}
+	if strings.Contains(strings.ToLower(dry.text), "child") {
+		t.Fatalf("dry_run apply_changes leaked dependent zone name: %s", dry.text)
+	}
+	if probs, _ := dry.data["problems"].([]any); len(probs) != 0 {
+		t.Fatalf("dry_run apply_changes unexpected problems: %s", dry.text)
+	}
+	if warns, _ := dry.data["warnings"].([]any); len(warns) != 0 {
+		t.Fatalf("dry_run apply_changes unexpected warnings: %s", dry.text)
+	}
+
+	// 2. Real apply_changes succeeds with zero occurrences of "child".
+	realRes := x.callTool(tplTok, "apply_changes", map[string]any{
+		"zone":    "tpl.example",
+		"changes": changes,
+	})
+	if realRes.isError {
+		t.Fatalf("apply_changes on tpl.example failed: %s", realRes.text)
+	}
+	if strings.Contains(strings.ToLower(realRes.text), "child") {
+		t.Fatalf("apply_changes leaked dependent zone name: %s", realRes.text)
+	}
+	if warns, _ := realRes.data["warnings"].([]any); len(warns) != 0 {
+		t.Fatalf("apply_changes unexpected warnings: %s", realRes.text)
+	}
+
+	// Verify child.example kept own www CNAME and app A cleanly.
+	childServed := x.store.Zones().Find(mustName("child.example"), dns.TypeSOA)
+	if _, ok := childServed.FindSet(mustName("www.child.example"), dns.TypeCNAME); !ok {
+		t.Fatal("child.example lost own www CNAME")
+	}
+	if _, ok := childServed.FindSet(mustName("www.child.example"), dns.TypeA); ok {
+		t.Fatal("child.example merged tpl www A alongside own www CNAME")
+	}
+	if _, ok := childServed.FindSet(mustName("app.child.example"), dns.TypeCNAME); ok {
+		t.Fatal("child.example merged tpl app CNAME alongside own app A")
+	}
+
+	// 3. Direct edits on child.example still strictly enforce ErrCNAMEAlone and ErrTargetAlias.
+	x.addAccount("child-ed", false)
+	x.setPermission("child-ed", "child.example", auth.Editor)
+	childTok, _, _ := x.createToken("child-ed", auth.NewToken{
+		Name:  "child-only-editor",
+		Scope: auth.Scope{Role: auth.Editor, Zones: []dns.Name{mustName("child.example")}},
+	})
+	badCNAME := x.callTool(childTok, "apply_changes", map[string]any{
+		"zone": "child.example",
+		"changes": []map[string]any{
+			{"op": "put", "name": "www", "type": "A", "ttl": 300, "records": []string{"192.0.2.99"}, "version": nil},
+		},
+	})
+	if !badCNAME.isError || badCNAME.errCode != "invalid_zone" {
+		t.Fatalf("direct child ErrCNAMEAlone: isError=%v code=%q text=%s", badCNAME.isError, badCNAME.errCode, badCNAME.text)
+	}
+	badMX := x.callTool(childTok, "apply_changes", map[string]any{
+		"zone": "child.example",
+		"changes": []map[string]any{
+			{"op": "put", "name": "mx2", "type": "MX", "ttl": 300, "records": []string{"10 mail.child.example."}, "version": nil},
+		},
+	})
+	if !badMX.isError || badMX.errCode != "invalid_zone" {
+		t.Fatalf("direct child ErrTargetAlias: isError=%v code=%q text=%s", badMX.isError, badMX.errCode, badMX.text)
+	}
+
+	// 4. Direct defense-in-depth unit check on viewResult and findingOf for cross-zone ItemErrors.
+	req := &request{Context: ctx}
+	crossZoneErr := &store.ItemError{
+		Index: -1,
+		Key:   store.ZoneKey(mustName("child.example")),
+		Err: &dns.Problem{
+			Name:   mustName("child.example"),
+			Type:   dns.TypeMX,
+			Field:  "exchange",
+			Target: mustName("mail.child.example"),
+			Err:    dns.ErrTargetAlias,
+		},
+	}
+	resView, err := x.viewResult(req, mustName("tpl.example"), store.Result{Problems: []*store.ItemError{crossZoneErr}}, nil, 1)
+	if err != nil {
+		t.Fatalf("MCP viewResult(cross-zone problem): %v", err)
+	}
+	if len(resView.Problems) != 0 {
+		t.Fatalf("MCP viewResult leaked cross-zone problem: %+v", resView.Problems)
+	}
+	f := req.findingOf(mustName("tpl.example"), crossZoneErr, true, 1)
+	if f.Name != nil || f.Type != nil || f.Field != nil || f.Index != nil ||
+		f.Detail != "The change would affect another zone." || strings.Contains(strings.ToLower(f.Detail), "child") {
+		t.Fatalf("MCP findingOf leaked cross-zone details: %+v", f)
+	}
+}
+
+func TestAudit069MCPSyncPTROracleAndDisabledReverseZone(t *testing.T) {
+	x := newTester(t)
+	ctx := t.Context()
+
+	x.addZone("tenant.example")
+	x.addZone("2.0.192.in-addr.arpa")
+	x.addZone("8.b.d.0.1.0.0.2.ip6.arpa")
+	x.addZone("100.51.198.in-addr.arpa")
+
+	x.putRecord("2.0.192.in-addr.arpa", "10", "PTR", "probe.tenant.example.")
+	x.putRecord("2.0.192.in-addr.arpa", "11", "PTR", "secret.victim.example.")
+	x.putRecord("8.b.d.0.1.0.0.2.ip6.arpa", "a.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0", "PTR", "probe6.tenant.example.")
+	x.putRecord("100.51.198.in-addr.arpa", "20", "PTR", "dis-probe.tenant.example.")
+
+	// Disable 100.51.198.in-addr.arpa.
+	disRev := mustName("100.51.198.in-addr.arpa")
+	disZI, _ := x.store.ZoneInfo(store.ZoneKey(disRev))
+	if _, err := x.store.SetZoneOptions(ctx, store.ZoneOptionsChange{
+		Author: "admin", Source: store.SourceAPI, Zone: store.ZoneKey(disRev), Base: disZI.Version,
+		SetDisabled: true, Disabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	adminTok, _, _ := x.createToken("admin", auth.NewToken{
+		Name:  "admin-069",
+		Scope: auth.Scope{Role: auth.Administrator, AllZones: true},
+	})
+	x.addAccount("ed-069", false)
+	x.setPermission("ed-069", "tenant.example", auth.Editor)
+	edTok, _, _ := x.createToken("ed-069", auth.NewToken{
+		Name:  "ed-069-scoped",
+		Scope: auth.Scope{Role: auth.Editor, Zones: []dns.Name{mustName("tenant.example")}},
+	})
+
+	// 1. Scoped Editor without access to any reverse zone: dry_run=true and commit (upsert, replace, delete)
+	// succeed identically for active invisible reverse zone, disabled reverse zone, and unhosted IP.
+	dryCheck := func(name, typ, ip string) parsedToolCall {
+		t.Helper()
+		res := x.callTool(edTok, "apply_changes", map[string]any{
+			"zone":    "tenant.example",
+			"dry_run": true,
+			"changes": []map[string]any{
+				{"op": "put", "name": name, "type": typ, "ttl": 300, "records": []string{ip}, "sync_ptr": true, "version": nil},
+			},
+		})
+		if res.isError || res.data["batch"] != nil {
+			t.Fatalf("dry_run(%s %s %s) failed: %s", name, typ, ip, res.text)
+		}
+		if probs, _ := res.data["problems"].([]any); len(probs) != 0 {
+			t.Fatalf("dry_run(%s %s %s) unexpected problems: %s", name, typ, ip, res.text)
+		}
+		if warns, _ := res.data["warnings"].([]any); len(warns) != 0 {
+			t.Fatalf("dry_run(%s %s %s) unexpected warnings: %s", name, typ, ip, res.text)
+		}
+		if chs, _ := res.data["changes"].([]any); len(chs) != 1 {
+			t.Fatalf("dry_run(%s %s %s) unexpected changes: %s", name, typ, ip, res.text)
+		}
+		return res
+	}
+	dAct4 := dryCheck("probe", "A", "192.0.2.10")
+	dDis4 := dryCheck("probe", "A", "198.51.100.20")
+	dUnh4 := dryCheck("probe", "A", "203.0.113.10")
+	if dAct4.data["content_version"] != dUnh4.data["content_version"] || dDis4.data["content_version"] != dUnh4.data["content_version"] {
+		t.Fatalf("MCP dry_run content_version differed across active/disabled/unhosted")
+	}
+	dAct6 := dryCheck("probe6", "AAAA", "2001:db8::a")
+	dUnh6 := dryCheck("probe6", "AAAA", "2001:db8:dead::a")
+	if dAct6.data["content_version"] != dUnh6.data["content_version"] {
+		t.Fatalf("MCP IPv6 dry_run content_version differed")
+	}
+
+	putRes := x.callTool(edTok, "apply_changes", map[string]any{
+		"zone": "tenant.example",
+		"changes": []map[string]any{
+			{"op": "put", "name": "probe", "type": "A", "ttl": 300, "records": []string{"192.0.2.10", "192.0.2.11", "192.0.2.12", "198.51.100.20"}, "sync_ptr": true, "version": nil},
+			{"op": "put", "name": "probe6", "type": "AAAA", "ttl": 300, "records": []string{"2001:db8::a"}, "sync_ptr": true, "version": nil},
+		},
+	})
+	if putRes.isError {
+		t.Fatalf("MCP scoped editor upsert failed: %s", putRes.text)
+	}
+	putVer, _ := putRes.data["batch"].(string)
+
+	// Dry-run delete and real delete/replace succeed without touching any reverse PTR.
+	dryDel := x.callTool(edTok, "apply_changes", map[string]any{
+		"zone":    "tenant.example",
+		"dry_run": true,
+		"changes": []map[string]any{
+			{"op": "delete", "name": "probe", "type": "A", "sync_ptr": true, "version": putVer},
+		},
+	})
+	if dryDel.isError {
+		t.Fatalf("MCP scoped editor dry_run delete failed: %s", dryDel.text)
+	}
+	realDel := x.callTool(edTok, "apply_changes", map[string]any{
+		"zone": "tenant.example",
+		"changes": []map[string]any{
+			{"op": "put", "name": "probe", "type": "A", "ttl": 300, "records": []string{"203.0.113.99"}, "sync_ptr": true, "version": putVer},
+			{"op": "delete", "name": "probe6", "type": "AAAA", "sync_ptr": true, "version": putVer},
+		},
+	})
+	if realDel.isError {
+		t.Fatalf("MCP scoped editor replace/delete failed: %s", realDel.text)
+	}
+
+	// Confirm every PTR in active and disabled reverse zones is untouched.
+	assertPTR := func(revZone, owner, wantTarget string) {
+		t.Helper()
+		it, err := x.store.Item(ctx, store.RRsetKey(mustName(revZone), mustName(owner+"."+revZone), dns.TypePTR))
+		if wantTarget == "" {
+			if err == nil {
+				t.Fatalf("%s.%s unexpectedly exists", owner, revZone)
+			}
+			return
+		}
+		if err != nil || it.Value.RRset == nil {
+			t.Fatalf("%s.%s missing: %v", owner, revZone, err)
+		}
+		for rec := range it.Value.RRset.Records() {
+			if got := string(dns.AppendData(nil, dns.TypePTR, rec.Data)); got != wantTarget {
+				t.Fatalf("%s.%s = %q, want %q", owner, revZone, got, wantTarget)
+			}
+		}
+	}
+	assertPTR("2.0.192.in-addr.arpa", "10", "probe.tenant.example.")
+	assertPTR("2.0.192.in-addr.arpa", "11", "secret.victim.example.")
+	assertPTR("2.0.192.in-addr.arpa", "12", "")
+	assertPTR("8.b.d.0.1.0.0.2.ip6.arpa", "a.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0", "probe6.tenant.example.")
+	assertPTR("100.51.198.in-addr.arpa", "20", "dis-probe.tenant.example.")
+
+	// 2. Viewer who CAN see 2.0.192.in-addr.arpa receives forbidden on upsert AND removal/replacement
+	// (including dry_run=true), even when PTR points to another host (.11) or does not exist (.12).
+	vOther := x.putRecord("tenant.example", "v-other", "A", "192.0.2.11").String()
+	vMissing := x.putRecord("tenant.example", "v-missing", "A", "192.0.2.12").String()
+
+	x.setPermission("ed-069", "2.0.192.in-addr.arpa", auth.Viewer)
+	viewerRevTok, _, _ := x.createToken("ed-069", auth.NewToken{
+		Name:  "ed-069-viewer-rev",
+		Scope: auth.Scope{Role: auth.Editor, AllZones: true},
+	})
+	for _, dry := range []bool{true, false} {
+		up := x.callTool(viewerRevTok, "apply_changes", map[string]any{
+			"zone":    "tenant.example",
+			"dry_run": dry,
+			"changes": []map[string]any{
+				{"op": "put", "name": "v-up", "type": "A", "ttl": 300, "records": []string{"192.0.2.40"}, "sync_ptr": true, "version": nil},
+			},
+		})
+		if !up.isError || up.errCode != "forbidden" {
+			t.Fatalf("viewer upsert dry=%v: got isError=%v code=%q text=%s, want forbidden", dry, up.isError, up.errCode, up.text)
+		}
+		for _, tc := range []struct {
+			name string
+			ver  string
+		}{
+			{"v-other", vOther},
+			{"v-missing", vMissing},
+		} {
+			del := x.callTool(viewerRevTok, "apply_changes", map[string]any{
+				"zone":    "tenant.example",
+				"dry_run": dry,
+				"changes": []map[string]any{
+					{"op": "delete", "name": tc.name, "type": "A", "sync_ptr": true, "version": tc.ver},
+				},
+			})
+			if !del.isError || del.errCode != "forbidden" {
+				t.Fatalf("viewer delete %s dry=%v: got isError=%v code=%q text=%s, want forbidden", tc.name, dry, del.isError, del.errCode, del.text)
+			}
+			rep := x.callTool(viewerRevTok, "apply_changes", map[string]any{
+				"zone":    "tenant.example",
+				"dry_run": dry,
+				"changes": []map[string]any{
+					{"op": "put", "name": tc.name, "type": "A", "ttl": 300, "records": []string{"203.0.113.50"}, "sync_ptr": true, "version": tc.ver},
+				},
+			})
+			if !rep.isError || rep.errCode != "forbidden" {
+				t.Fatalf("viewer replace %s dry=%v: got isError=%v code=%q text=%s, want forbidden", tc.name, dry, rep.isError, rep.errCode, rep.text)
+			}
+		}
+	}
+
+	// ACME-only token attempting A edits with sync_ptr=true -> credential_not_accepted.
+	acmeTok, _, _ := x.createToken("admin", auth.NewToken{
+		Name:  "acme-069",
+		Scope: auth.Scope{Role: auth.Editor, AllZones: true, ACMEOnly: true},
+	})
+	acmePut := x.callTool(acmeTok, "apply_changes", map[string]any{
+		"zone": "tenant.example",
+		"changes": []map[string]any{
+			{"op": "put", "name": "acme-try", "type": "A", "ttl": 300, "records": []string{"192.0.2.41"}, "sync_ptr": true, "version": nil},
+		},
+	})
+	if !acmePut.isError || acmePut.errCode != "credential_not_accepted" {
+		t.Fatalf("acme_only put sync_ptr: got isError=%v code=%q text=%s, want credential_not_accepted", acmePut.isError, acmePut.errCode, acmePut.text)
+	}
+	acmeDel := x.callTool(acmeTok, "apply_changes", map[string]any{
+		"zone": "tenant.example",
+		"changes": []map[string]any{
+			{"op": "delete", "name": "v-other", "type": "A", "sync_ptr": true, "version": vOther},
+		},
+	})
+	if !acmeDel.isError || acmeDel.errCode != "credential_not_accepted" {
+		t.Fatalf("acme_only delete sync_ptr: got isError=%v code=%q text=%s, want credential_not_accepted", acmeDel.isError, acmeDel.errCode, acmeDel.text)
+	}
+
+	// 3. Disabled reverse zone (100.51.198.in-addr.arpa) is ignored by sync_ptr even for an administrator!
+	admPut := x.callTool(adminTok, "apply_changes", map[string]any{
+		"zone": "tenant.example",
+		"changes": []map[string]any{
+			{"op": "put", "name": "dis-probe", "type": "A", "ttl": 300, "records": []string{"198.51.100.20", "198.51.100.21"}, "sync_ptr": true, "version": nil},
+		},
+	})
+	if admPut.isError {
+		t.Fatalf("admin upsert against disabled reverse zone failed: %s", admPut.text)
+	}
+	assertPTR("100.51.198.in-addr.arpa", "21", "")
+	admPutVer, _ := admPut.data["batch"].(string)
+	admDel := x.callTool(adminTok, "apply_changes", map[string]any{
+		"zone": "tenant.example",
+		"changes": []map[string]any{
+			{"op": "delete", "name": "dis-probe", "type": "A", "sync_ptr": true, "version": admPutVer},
+		},
+	})
+	if admDel.isError {
+		t.Fatalf("admin delete against disabled reverse zone failed: %s", admDel.text)
+	}
+	assertPTR("100.51.198.in-addr.arpa", "20", "dis-probe.tenant.example.")
 }

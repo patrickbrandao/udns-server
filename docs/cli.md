@@ -22,6 +22,7 @@ Run `udns-server help` for the list of commands, and `udns-server <command> -h` 
 | `status` | shows local server, sync, GeoIP, certificate, backup, query-log and debug status |
 | `admin reset-password` | gives an account a temporary password |
 | `backup create\|list\|verify\|restore` | creates, lists, verifies and restores encrypted backups |
+| `completion <bash\|zsh>` | generates a Bash or Zsh shell completion script |
 | `config check` | validates the configuration and shows it, without secrets |
 | `debug on\|off` | enables or disables temporary DNS and API debug logging |
 | `group secret` | generates a new group secret |
@@ -30,6 +31,7 @@ Run `udns-server help` for the list of commands, and `udns-server <command> -h` 
 | `query-log on\|off` | enables or disables DNS query logging globally or per zone |
 | `server remove` | removes a server from the synchronization group |
 | `version` | shows version, commit and platform |
+| `zone import\|export\|check\|mem\|resync\|notify` | imports, exports, validates offline, estimates memory, resyncs or notifies zones |
 
 Options accept one or two dashes: `--json` and `-json` are the same. Commands that read the configuration take
 `--config <file>`; without it, the file is `UDNS_CONFIG`, then `/etc/udns/server/config.yaml` (`/data/config.yaml` in
@@ -69,11 +71,11 @@ Starts the server in the foreground, in this order:
 7. begins accepting and dialing peers on the synchronization service;
 8. starts the daily [retention](logs.md#daily-retention-purge) scheduler and the automatic [backup](backup.md) scheduler;
 9. starts the optional [GeoIP](views.md#geoip-database-mmdb) watcher (`geoip.file`), loading the MMDB file in the background without blocking startup if it is missing or invalid;
-10. prepares the shared server TLS certificate from PEM files (`https.cert_file`/`key_file`, with automatic file watch reload) or ACME (`https.acme.enabled` with `accept_terms: true`, using HTTP-01 on `http.listen` and/or TLS-ALPN-01 on `https.listen`) whenever `https.listen` or `dot.listen` is configured;
-11. opens the [DNS service](dns.md) on `dns.listen` (UDP and TCP) and `dot.listen` ([DoT](dot-doh.md), RFC 7858), restoring any persisted query-log or debug switch deadlines;
-12. opens the [web interface](web-interface.md#opening-it) (`/`), the [HTTP API](api.md) (`/api/v1`), the [MCP server](mcp.md) (`/mcp`) and, when `doh.enabled` is true, [DoH](dot-doh.md) (`/dns-query`, RFC 8484) on `http.listen` and, with a certificate or ACME, on `https.listen`;
-13. opens the local administration socket `udns.sock` (`0600`) in `data_dir` for CLI commands (`status`, `healthcheck`, `admin reset-password`, `server remove`, `query-log`, `debug`, `backup create`, `backup restore --zone`; `healthcheck` queries `udns.sock` first and falls back to `/readyz` on `metrics.listen`);
-14. is ready, and logs a `started` record. A server that waits for its first copy logs it too, and is not ready: see below.
+10. prepares the shared server TLS certificate from PEM files (`https.cert_file`/`key_file`, with automatic file watch reload) or ACME (`https.acme.enabled` with `accept_terms: true`, using HTTP-01 on `http.listen` and/or TLS-ALPN-01 on `https.listen`) whenever `https.listen`, `dot.listen` or `doq.listen` is configured;
+11. opens the [DNS service](dns.md) on `dns.listen` (UDP and TCP), `dot.listen` ([DoT](dot-doh.md), RFC 7858, TCP) and `doq.listen` ([DoQ](dot-doh.md), RFC 9250, UDP), restoring any persisted query-log or debug switch deadlines;
+12. opens the [web interface](web-interface.md#opening-it) (`/`), the [HTTP API](api.md) (`/api/v1`), the [MCP server](mcp.md) (`/mcp`) and, when `doh.enabled` is true, [DoH](dot-doh.md) (`/dns-query`, RFC 8484) on `http.listen`, `http.unix_socket` and, with a certificate or ACME, on `https.listen` (TCP, plus UDP/QUIC when `doh.http3` is true);
+13. opens the local administration socket `udns.sock` (`0600`) in `data_dir` for CLI commands (`status`, `healthcheck`, `admin reset-password`, `server remove`, `query-log`, `debug`, `backup create`, `backup restore --zone`, `zone import`, `zone export`, `zone mem`, `zone resync`, `zone notify`; `healthcheck` queries `udns.sock` first and falls back to `/readyz` on `metrics.listen`) and runs a 60-second background sweep that removes expired RRsets (`expires_at`) via synchronized batches;
+14. is ready, logs a `started` record, and sends `READY=1` over `NOTIFY_SOCKET` (`sd_notify`) when running under systemd `Type=notify`. A server that waits for its first copy logs `started` too, and is not ready until the first copy finishes: see below.
 
 A server without data does not know where they come from, and does not start without one of these:
 
@@ -83,7 +85,7 @@ A server without data does not know where they come from, and does not start wit
   a server is not ready: DNS queries get `SERVFAIL`, `/readyz` answers 503, `healthcheck` fails, with exit code 1, and nobody can
   sign in. Once the first copy finishes, the server logs `the first copy of the data of the group is complete` and becomes ready; see [Synchronization](sync.md).
 
-An empty `metrics.listen`, `dns.listen`, `dot.listen`, `http.listen`, `https.listen` or `sync.listen` leaves that listener off (synchronization also stays off without `sync.group_secret`). The fields of `started` say what is running:
+An empty `metrics.listen`, `dns.listen`, `dot.listen`, `doq.listen`, `http.listen`, `http.unix_socket`, `https.listen` or `sync.listen` leaves that listener off (synchronization also stays off without `sync.group_secret`). The fields of `started` say what is running:
 
 | Field | Content |
 |---|---|
@@ -92,7 +94,9 @@ An empty `metrics.listen`, `dns.listen`, `dot.listen`, `http.listen`, `https.lis
 | `defaults` | the set of [defaults](configuration.md) that applies: `host`, or `image` in the Docker image |
 | `dns` | the addresses of the UDP/TCP DNS service, separated by commas; empty when it is off |
 | `dot` | the addresses of the DNS-over-TLS (`dot.listen`) service, separated by commas; empty when it is off |
+| `doq` | the addresses of the DNS-over-QUIC (`doq.listen`) service, separated by commas; empty when it is off |
 | `doh` | `true` when DNS over HTTPS (`doh.enabled`) is active on `/dns-query`, `false` otherwise |
+| `doh_http3` | `true` when DoH over HTTP/3 (`doh.http3` with `doh.enabled` and HTTPS active) is running, `false` otherwise |
 | `http`, `https` | the address of each one; empty when it is off |
 | `sync` | the address of the synchronization service; empty when it is off |
 | `metrics` | the address of the metrics endpoint; empty when it is off |
@@ -134,7 +138,7 @@ disk fails and the database stops taking changes: see [Storage](storage.md#durab
 | Signal | Effect |
 |---|---|
 | `SIGTERM`, `SIGINT` | stops the server, within 10 seconds |
-| `SIGHUP` | reads the configuration again and applies the log level, the trusted proxies, the certificate, the GeoIP database and the group secrets |
+| `SIGHUP` | reads the configuration again and applies the 11 reloadable keys: `dns.proxy_protocol`, `dns.firewall`, `dns.confine_to_zone`, `dns.report_channel`, `geoip.file`, `http.trusted_proxies`, `https.cert_file`, `https.key_file`, `sync.group_secret`, `sync.group_secret_previous` and `log.level` |
 
 Subscribing to these signals is the first step of `serve`. Before it, in the first moments after the process starts,
 a signal still has its default effect: `SIGHUP`, like `SIGTERM` and `SIGINT`, ends the process at once, killed by the
@@ -199,7 +203,7 @@ not queued` comes before the destinations.
 | Line | Counts | Metric |
 |---|---|---|
 | `queue <queue>: N not queued` | records that never got into the entry queue `general` (service, query and debug records) or `security`, because it was full, in records or in memory; they reached no destination | `udns_log_queue_dropped_total` |
-| `destination <name>: N dropped, M failed` | for one destination (`stdout`, `file`, `syslog`, `syslog-remote`): records dropped because its queue was full or the 5 seconds ran out, and records lost because it returned an error or was unavailable | `udns_log_destination_dropped_total`, `udns_log_destination_failed_total` |
+| `destination <name>: N dropped, M failed` | for one destination (`stdout`, `file`, `syslog`, `syslog-remote`, `dnstap`): records dropped because its queue was full or the 5 seconds ran out, and records lost because it returned an error or was unavailable | `udns_log_destination_dropped_total`, `udns_log_destination_failed_total` |
 
 A record sent to several destinations is counted by each destination that lost it, so in the example above 5
 records were lost in 3 destinations. Only queues and destinations with losses are listed, and nothing is written when
@@ -228,14 +232,18 @@ absence of that record after a `SIGHUP` confirms the reload. The other keys need
 ones changed, under the new level, in a `warn` record,
 `configuration changes need a restart to take effect`, by name only, as a comma-separated list in the field `settings`.
 A key changes when its value changes, or when it comes from somewhere else, such as a variable instead of the file; a
-key that only moved in the file, such as after a comment added on top, has not changed. A secret whose value changed,
-such as a new password in the file of `admin.password_file`, is listed by its key, `admin.password`, never with its
-value. `http.trusted_proxies`, `https.cert_file` and `https.key_file` apply at once too, and the certificate is read again
+key that only moved in the file, such as after a comment added on top, has not changed. A secret whose value changed, such as a new password in the file of `admin.password_file`, is listed by its key,
+`admin.password`, never with its value. In total, `SIGHUP` reloads **11 keys** without restarting: `dns.proxy_protocol`,
+`dns.firewall`, `dns.confine_to_zone`, `dns.report_channel`, `geoip.file`, `http.trusted_proxies`, `https.cert_file`,
+`https.key_file`, `sync.group_secret`, `sync.group_secret_previous` and `log.level`. `dns.proxy_protocol`,
+`dns.firewall`, `dns.confine_to_zone` and `dns.report_channel` apply immediately to live DNS handling;
+`http.trusted_proxies`, `https.cert_file` and `https.key_file` apply at once too, and the certificate is read again
 even when the keys are the same: the log has `the certificate of HTTPS changed`, or the reason why the one in use goes on.
-New HTTPS and DoT connections immediately receive the updated certificate while open DoT sessions stay alive. Turning
-HTTPS, DoT (`dot.listen`) or DoH (`doh.enabled`) on or off, or changing `dot.listen`, needs a restart. `geoip.file` also
-applies at once: keeping the same path forces an immediate reload (preserving the previous valid database on error), and
-changing the path swaps in a new watcher cleanly without interrupting queries. `sync.group_secret` and `sync.group_secret_previous` apply at once too when
+New HTTPS, DoT and DoQ connections immediately receive the updated certificate while open sessions stay alive. Turning
+HTTPS, DoT (`dot.listen`), DoQ (`doq.listen`), DoH (`doh.enabled`, `doh.http3`) or `http.unix_socket` on or off, or
+changing their listen addresses, needs a restart. `geoip.file` also applies at once: keeping the same path forces an
+immediate reload (preserving the previous valid database on error), and changing the path swaps in a new watcher
+cleanly without interrupting queries. `sync.group_secret` and `sync.group_secret_previous` apply at once too when
 synchronization is running, logging a `security` record `sync group secrets reloaded` (with `has_previous`, never any
 secret value), or an `error` record if the current secrets are kept; enabling or disabling synchronization needs a
 restart. If the configuration has become invalid, the server logs why and keeps the one it is running with.
@@ -468,7 +476,7 @@ of the commit the binary was built from, in UTC, so the same commit always repor
 
 ```console
 $ udns-server version
-udns-server 0.3.12
+udns-server 0.14.0
 commit:   4f2c1d0e9b8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e
 date:     2026-12-11T12:00:00Z
 go:       go1.27.5
@@ -479,7 +487,7 @@ With `--json`, the same fields are printed as one line of JSON, shown here inden
 
 ```json
 {
-  "version": "0.3.12",
+  "version": "0.14.0",
   "commit": "4f2c1d0e9b8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e",
   "date": "2026-12-11T12:00:00Z",
   "go": "go1.27.5",
@@ -503,10 +511,36 @@ Release builds inject the version, the commit and the commit date in UTC:
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false \
-  -ldflags "-s -w -buildid= -X main.version=0.3.12 -X main.commit=$(git rev-parse HEAD) \
+  -ldflags "-s -w -buildid= -X main.version=0.14.0 -X main.commit=$(git rev-parse HEAD) \
     -X main.date=$(TZ=UTC0 git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)" \
   -o bin/udns-server ./cmd/udns-server
 ```
+
+## zone
+
+### `zone import`
+
+```sh
+udns-server zone import [--config <file>] [--zone <name>] [--format auto|bind|route53|cloudflare|gcp|azure|technitium] [--overwrite] [--dry-run] [--json] <file>
+```
+
+Imports DNS records from a BIND RFC 1035 zone file or cloud JSON export (Route 53, Cloudflare, GCP, Azure, Technitium)
+into an existing primary zone. Works with the server running (over `udns.sock`) or stopped (opening the local database
+offline). Preserves `; disabled` and `; comment:` annotations (and Technitium `disabled`/`comments` fields) in zone
+metadata so disabled RRsets remain excluded from DNS answers, DNSSEC signing, and AXFR. Apex `SOA` and `NS` records are
+never imported disabled (a warning is emitted instead). Use `--dry-run` to validate without writing, and `--overwrite` to
+remove existing non-apex records absent from the import file.
+
+### `zone export`
+
+```sh
+udns-server zone export [--config <file>] [--output <file>] [--json] <zone>
+```
+
+Exports a primary or secondary zone as a standards-compliant RFC 1035 BIND zone file, writing to standard output (or
+`--output <file>` with mode `0600`). Works with the server running (over `udns.sock`) or stopped (offline). Active and
+disabled RRsets are emitted (inactive superseded RRsets are excluded), round-tripping `; disabled` and `; comment:`
+annotations for primary zones.
 
 ### `zone check`
 
@@ -528,21 +562,22 @@ Estimates in-memory footprint for a zone, aligned with `specs/006` (`dnssec.Size
 
 - When `<zone|file>` is an existing file on disk, parses it offline and reports unsigned memory, DNSSEC estimate for the
   chosen `--denial`/`--keys`, total bytes, and side-by-side NSEC vs NSEC3 estimates.
-- Otherwise, opens the local database from `--config` and reports the hosted zone's unsigned memory, attached DNSSEC
-  footprint (or projected estimate if unsigned), and any active named views.
+- Otherwise, queries the running server over `udns.sock` first (reporting the live served zone's unsigned memory,
+  attached DNSSEC footprint or projected estimate if unsigned, and active named views) and falls back to opening the
+  local database offline via `--config` when the server is stopped.
 
 ### `zone resync` and `zone notify`
 
 ```sh
-udns-server zone resync [--config <file>] [--json] <zone>
-udns-server zone notify [--config <file>] [--json] <zone>
+udns-server zone resync [--config <file>] [--timeout <duration>] [--json] <zone>
+udns-server zone notify [--config <file>] [--timeout <duration>] [--json] <zone>
 ```
 
-Talks to the running server over its local Unix socket (`udns.sock`) to trigger an immediate Secondary/Secondary Catalog
-refresh (`zone resync`) or send a manual RFC 1996 DNS NOTIFY for a Primary/Catalog zone (`zone notify`). See
-[Zone transfers, Secondary zones and Catalog Zones](transfers.md).
+Talks to the running server over its local Unix socket (`udns.sock`, default `--timeout 30s`, max `10m`) to trigger an
+immediate Secondary/Secondary Catalog refresh (`zone resync`) or send a manual RFC 1996 DNS NOTIFY for a Primary/Catalog
+zone (`zone notify`). See [Zone transfers, Secondary zones and Catalog Zones](transfers.md).
 
-### `completion`
+## completion
 
 ```sh
 udns-server completion <bash|zsh>
@@ -561,7 +596,7 @@ udns-server completion zsh > "${fpath[1]}/_udns-server"
 ### Docker image defaults
 
 The Docker image has the same binary, with other defaults: configuration file `/data/config.yaml`, data folder `/data`
-and ports 2053, 2080 and 2443. Every command looks, once, at its start, for the file `/.udns-server-image`, which only
+and ports 2053, 2080 and 2443 (with 2853 exposed for DoT/DoQ when enabled). Every command looks, once, at its start, for the file `/.udns-server-image`, which only
 the image has:
 
 | `/.udns-server-image` | Result |

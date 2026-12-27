@@ -1,14 +1,16 @@
 package dns
 
 import (
+	"bytes"
 	"crypto/rand"
 	"errors"
 	"math/big"
+	"slices"
 )
 
 var (
 	ErrWeightedEmpty  = errors.New("weighted pool must have at least one candidate with positive weight")
-	ErrWeightedType   = errors.New("weighted round robin supports only A, AAAA and CNAME")
+	ErrWeightedType   = errors.New("weighted round robin supports only A and AAAA")
 	ErrWeightedWeight = errors.New("candidate weight must be greater than zero")
 )
 
@@ -39,7 +41,7 @@ func NewWeightedPool(candidates []WeightedCandidate) (*WeightedPool, error) {
 			return nil, ErrWeightedWeight
 		}
 		switch c.RRset.Type {
-		case TypeA, TypeAAAA, TypeCNAME:
+		case TypeA, TypeAAAA:
 		default:
 			return nil, ErrWeightedType
 		}
@@ -51,6 +53,92 @@ func NewWeightedPool(candidates []WeightedCandidate) (*WeightedPool, error) {
 
 // TotalWeight returns the sum of all candidate weights.
 func (p *WeightedPool) TotalWeight() uint64 { return p.total }
+
+// Len returns the number of candidates in the pool.
+func (p *WeightedPool) Len() int {
+	if p == nil {
+		return 0
+	}
+	return len(p.candidates)
+}
+
+// Candidate returns the i-th candidate in the pool.
+func (p *WeightedPool) Candidate(i int) WeightedCandidate { return p.candidates[i] }
+
+// CapTTL returns a copy of p whose candidate RRset TTLs do not exceed maxTTL, or p itself if unchanged.
+func (p *WeightedPool) CapTTL(maxTTL uint32) *WeightedPool {
+	if p == nil {
+		return nil
+	}
+	changed := false
+	for _, c := range p.candidates {
+		if c.RRset.TTL > maxTTL {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return p
+	}
+	out := make([]WeightedCandidate, len(p.candidates))
+	for i, c := range p.candidates {
+		if c.RRset.TTL > maxTTL {
+			c.RRset.TTL = maxTTL
+		}
+		out[i] = c
+	}
+	return &WeightedPool{candidates: out, total: p.total}
+}
+
+// Equal reports whether p and o hold identical weighted candidates in the same order.
+func (p *WeightedPool) Equal(o *WeightedPool) bool {
+	if p == o {
+		return true
+	}
+	if p == nil || o == nil || p.total != o.total || len(p.candidates) != len(o.candidates) {
+		return false
+	}
+	for i := range p.candidates {
+		if p.candidates[i].Weight != o.candidates[i].Weight || !p.candidates[i].RRset.Equal(&o.candidates[i].RRset) {
+			return false
+		}
+	}
+	return true
+}
+
+// AlignWeights reorders weights (given in the caller's input record order) to match the canonical
+// RDATA sort order produced by ParseRRset/NewRRset so weights[i] always corresponds to record i.
+func AlignWeights(t Type, texts []string, zone Name, weights []uint32) ([]uint32, error) {
+	if len(texts) != len(weights) {
+		return nil, ErrWeightedWeight
+	}
+	type pair struct {
+		canonical []byte
+		weight    uint32
+	}
+	pairs := make([]pair, len(texts))
+	for i, text := range texts {
+		if weights[i] == 0 {
+			return nil, ErrWeightedWeight
+		}
+		data, err := ParseData(t, text, zone)
+		if err != nil {
+			return nil, err
+		}
+		pairs[i] = pair{
+			canonical: AppendCanonicalData(nil, t, data),
+			weight:    weights[i],
+		}
+	}
+	slices.SortStableFunc(pairs, func(a, b pair) int {
+		return bytes.Compare(a.canonical, b.canonical)
+	})
+	out := make([]uint32, len(pairs))
+	for i, p := range pairs {
+		out[i] = p.weight
+	}
+	return out, nil
+}
 
 // Pick selects one candidate index using a uniform draw in [0, TotalWeight) via crypto/rand.
 func (p *WeightedPool) Pick() (int, RRset, error) {

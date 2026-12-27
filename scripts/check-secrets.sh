@@ -31,7 +31,7 @@ root=$(git rev-parse --show-toplevel)
 cd "$root"
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'rm -rf -- "$work"' EXIT
 
 # Copy the files Git would version into a scratch directory, keeping their paths.
 # Tracked files deleted from the working tree are skipped. The list is written to a file
@@ -46,13 +46,13 @@ if [ ! -s "$work/list" ]; then
 	exit 1
 fi
 while IFS= read -r f; do
-	mkdir -p "$work/files/$(dirname "$f")"
-	cp -p "$f" "$work/files/$f" || exit 1
+	mkdir -p -- "$work/files/$(dirname -- "$f")"
+	cp -p -- "$f" "$work/files/$f" || exit 1
 done <"$work/list"
 
-ignore_args=""
+ignore_file=""
 if [ -f "$root/.gitleaksignore" ]; then
-	ignore_args="--gitleaks-ignore-path $root/.gitleaksignore"
+	ignore_file=$root/.gitleaksignore
 fi
 
 # gitleaks exits with leak_exit when it finds a secret, and with 1 on any other error.
@@ -67,9 +67,13 @@ scan() {
 	echo "secrets: scanning $1"
 	shift
 	rc=0
-	# shellcheck disable=SC2086 # ignore_args is either empty or two words.
-	"$gitleaks" "$@" --config "$config" --no-banner --no-color --verbose --redact --log-level warn \
-		--ignore-gitleaks-allow --exit-code "$leak_exit" $ignore_args || rc=$?
+	if [ -n "$ignore_file" ]; then
+		"$gitleaks" "$@" --config "$config" --no-banner --no-color --verbose --redact --log-level warn \
+			--ignore-gitleaks-allow --exit-code "$leak_exit" --gitleaks-ignore-path "$ignore_file" || rc=$?
+	else
+		"$gitleaks" "$@" --config "$config" --no-banner --no-color --verbose --redact --log-level warn \
+			--ignore-gitleaks-allow --exit-code "$leak_exit" || rc=$?
+	fi
 	case $rc in
 	0) ;;
 	"$leak_exit") leaks=1 ;;

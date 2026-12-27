@@ -65,6 +65,13 @@ type TSIGKeys interface {
 	LookupTSIGKey(name dns.Name) (TSIGKey, bool)
 }
 
+// TSIGKeyStatus is an optional extension of TSIGKeys that reports whether a TSIG key name
+// belongs to the local store (even when expired, revoked, or missing its private secret) and
+// whether the server is still waiting for its initial group copy.
+type TSIGKeyStatus interface {
+	HasLocalTSIGKey(name dns.Name) (known bool, waiting bool)
+}
+
 // UpdateStore is the subset of store.Store used to apply DNS UPDATE messages atomically.
 type UpdateStore interface {
 	Item(ctx context.Context, k store.Key) (store.Item, error)
@@ -106,7 +113,8 @@ type storeUpdater struct {
 }
 
 type prereqFailedError struct {
-	rcode dns.RCode
+	rcode  dns.RCode
+	reason string
 }
 
 func (e prereqFailedError) Error() string { return "prerequisite failed: " + e.rcode.String() }
@@ -229,13 +237,51 @@ func checkUpdatePolicies(zone dns.Name, u *dns.Update) (dns.RCode, string) {
 	return dns.RCodeNoError, ""
 }
 
-// checkUpdateKeyRules enforces optional granular TSIG update rules (F11, specs/013, D-0057).
+// checkUpdateACMEScope enforces the ACMEOnly / ACMEName restriction (specs/013) on every
+// prerequisite and update operation, independent of auth.Manager availability.
+func checkUpdateACMEScope(key TSIGKey, u *dns.Update) (dns.RCode, string) {
+	if !key.ACMEOnly {
+		return dns.RCodeNoError, ""
+	}
+	const label = "\x0f_acme-challenge"
+	acmeName := key.ACMEName.Lower()
+	allowed := func(name dns.Name, typ dns.Type) bool {
+		if typ != dns.TypeTXT {
+			return false
+		}
+		lower := name.Lower()
+		return bytes.HasPrefix(lower.AppendWire(nil), []byte(label)) && lower.IsSubdomainOf(acmeName)
+	}
+	for _, p := range u.Prerequisites {
+		if !allowed(p.Name, p.Type) {
+			return dns.RCodeRefused, "acme_only scope violation"
+		}
+	}
+	for _, op := range u.Updates {
+		if !allowed(op.Name, op.Type) {
+			return dns.RCodeRefused, "acme_only scope violation"
+		}
+	}
+	return dns.RCodeNoError, ""
+}
+
+// checkUpdateKeyRules enforces optional granular TSIG update rules (F11, specs/013, D-0057)
+// across both prerequisites and update operations so restricted keys cannot probe forbidden
+// names or record types via RFC 2136 prerequisites.
 func checkUpdateKeyRules(rules []UpdateRule, u *dns.Update) (dns.RCode, string) {
 	if len(rules) == 0 {
 		return dns.RCodeNoError, ""
 	}
+	for _, p := range u.Prerequisites {
+		if p.Kind == dns.PrereqNameExists || p.Kind == dns.PrereqNameNotExists || isMetaUpdateType(p.Type) {
+			return dns.RCodeRefused, "granular update rule forbids ANY/meta prerequisite"
+		}
+		if !matchesAnyUpdateRule(rules, p.Name, p.Type) {
+			return dns.RCodeRefused, "prerequisite outside granular TSIG policy rules"
+		}
+	}
 	for _, op := range u.Updates {
-		if op.Kind == dns.UpdateDeleteAll {
+		if op.Kind == dns.UpdateDeleteAll || isMetaUpdateType(op.Type) {
 			return dns.RCodeRefused, "granular update rule forbids DeleteAll"
 		}
 		if !matchesAnyUpdateRule(rules, op.Name, op.Type) {
@@ -245,24 +291,47 @@ func checkUpdateKeyRules(rules []UpdateRule, u *dns.Update) (dns.RCode, string) 
 	return dns.RCodeNoError, ""
 }
 
+func isMetaUpdateType(t dns.Type) bool {
+	return t == 0 || t == dns.TypeOPT || (t >= 128 && t <= 255)
+}
+
+func parseUpdateRulePattern(raw string) (base dns.Name, wild bool, ok bool) {
+	pat := strings.TrimSpace(raw)
+	if pat == "" {
+		return dns.Name{}, false, false
+	}
+	check := pat
+	if strings.HasPrefix(pat, "*.") {
+		wild = true
+		check = pat[2:]
+	}
+	if strings.Contains(check, "*") {
+		return dns.Name{}, false, false
+	}
+	n, err := dns.ParseName(check)
+	if err != nil || n.IsRoot() {
+		return dns.Name{}, false, false
+	}
+	return n.Lower(), wild, true
+}
+
 func matchesAnyUpdateRule(rules []UpdateRule, name dns.Name, typ dns.Type) bool {
-	low := strings.TrimSuffix(name.Lower().String(), ".")
+	target := name.Lower()
 	for _, rule := range rules {
-		if len(rule.Types) > 0 && !slices.Contains(rule.Types, typ) {
+		if len(rule.Types) == 0 || !slices.Contains(rule.Types, typ) {
 			continue
 		}
-		pat := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rule.Pattern), "."))
-		if pat == "" {
+		base, wild, ok := parseUpdateRulePattern(rule.Pattern)
+		if !ok {
 			continue
 		}
-		if strings.HasPrefix(pat, "*.") {
-			suffix := pat[1:]
-			if strings.HasSuffix(low, suffix) && len(low) > len(suffix) {
+		if wild {
+			if target.IsSubdomainOf(base) && !target.Equal(base) {
 				return true
 			}
 			continue
 		}
-		if low == pat {
+		if target.Equal(base) {
 			return true
 		}
 	}
@@ -288,34 +357,57 @@ type mutableRRset struct {
 }
 
 type zoneSnapshot struct {
-	base   map[rrsetKey]store.Version
-	orig   map[rrsetKey]dns.RRset
-	active map[rrsetKey]*mutableRRset
-	names  map[dns.Name]int
+	base     map[rrsetKey]store.Version
+	orig     map[rrsetKey]dns.RRset
+	hasMeta  map[rrsetKey]bool
+	disabled map[rrsetKey]bool
+	active   map[rrsetKey]*mutableRRset
+	names    map[dns.Name]int
 }
 
-func (h *storeUpdater) loadSnapshot(ctx context.Context, zone dns.Name) (*zoneSnapshot, dns.RCode, error) {
-	if _, err := h.store.Item(ctx, store.ZoneKey(zone)); err != nil {
+func (h *storeUpdater) checkZonePrimary(ctx context.Context, zone dns.Name) (dns.RCode, string, error) {
+	zoneItem, err := h.store.Item(ctx, store.ZoneKey(zone))
+	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return nil, dns.RCodeNotAuth, nil
+			return dns.RCodeNotAuth, "zone not hosted", nil
 		}
-		return nil, dns.RCodeServFail, err
+		return dns.RCodeServFail, "", err
+	}
+	if store.NormalizeZoneKind(store.ParseZoneData(zoneItem.Value.Data).Kind) != store.ZoneKindPrimary {
+		return dns.RCodeRefused, "zone kind does not accept DNS UPDATE", nil
+	}
+	return dns.RCodeNoError, "", nil
+}
+
+func (h *storeUpdater) loadSnapshot(ctx context.Context, zone dns.Name) (*zoneSnapshot, dns.RCode, string, error) {
+	if rc, reason, err := h.checkZonePrimary(ctx, zone); err != nil || rc != dns.RCodeNoError {
+		return nil, rc, reason, err
 	}
 	items, err := h.store.Items(ctx, store.Query{Kind: store.KindRRset, Zone: &zone})
 	if err != nil {
-		return nil, dns.RCodeServFail, err
+		return nil, dns.RCodeServFail, "", err
 	}
 	snap := &zoneSnapshot{
-		base:   make(map[rrsetKey]store.Version, len(items)),
-		orig:   make(map[rrsetKey]dns.RRset, len(items)),
-		active: make(map[rrsetKey]*mutableRRset, len(items)),
-		names:  make(map[dns.Name]int),
+		base:     make(map[rrsetKey]store.Version, len(items)),
+		orig:     make(map[rrsetKey]dns.RRset, len(items)),
+		hasMeta:  make(map[rrsetKey]bool),
+		disabled: make(map[rrsetKey]bool),
+		active:   make(map[rrsetKey]*mutableRRset, len(items)),
+		names:    make(map[dns.Name]int),
 	}
 	for _, item := range items {
 		k := rrsetKey{name: item.Key.Name.Lower(), typ: item.Key.Type}
 		snap.base[k] = item.Version
 		if !item.Active || item.Value.RRset == nil {
 			continue
+		}
+		if item.Value.Meta != nil && !item.Value.Meta.IsZero() {
+			snap.hasMeta[k] = true
+			if item.Value.Meta.Disabled {
+				// Disabled RRsets are absent from DNS answers and RFC 2136 prerequisites (D-0008, D-0057).
+				snap.disabled[k] = true
+				continue
+			}
 		}
 		set := *item.Value.RRset
 		snap.orig[k] = set
@@ -329,7 +421,7 @@ func (h *storeUpdater) loadSnapshot(ctx context.Context, zone dns.Name) (*zoneSn
 		snap.active[k] = m
 		snap.names[k.name]++
 	}
-	return snap, dns.RCodeNoError, nil
+	return snap, dns.RCodeNoError, "", nil
 }
 
 func (s *zoneSnapshot) checkPrerequisites(u *dns.Update) dns.RCode {
@@ -343,13 +435,13 @@ func (s *zoneSnapshot) checkPrerequisites(u *dns.Update) dns.RCode {
 }
 
 func (h *storeUpdater) tryApply(ctx context.Context, caller *auth.Caller, key TSIGKey, zone dns.Name, u *dns.Update) (out updateOutcome, retry bool) {
-	snap, rc, err := h.loadSnapshot(ctx, zone)
+	snap, rc, reason, err := h.loadSnapshot(ctx, zone)
 	if err != nil {
 		h.logError("reading zone for DNS UPDATE failed", err)
 		return updateOutcome{rcode: dns.RCodeServFail}, false
 	}
 	if rc != dns.RCodeNoError {
-		return updateOutcome{rcode: rc, reason: "zone not hosted"}, false
+		return updateOutcome{rcode: rc, reason: reason}, false
 	}
 	if rc := snap.checkPrerequisites(u); rc != dns.RCodeNoError {
 		return updateOutcome{rcode: rc}, false
@@ -389,15 +481,23 @@ func (h *storeUpdater) tryApply(ctx context.Context, caller *auth.Caller, key TS
 			return err
 		}
 		if len(u.Prerequisites) > 0 {
-			s, rc, err := h.loadSnapshot(ctx, zone)
+			s, rc, reason, err := h.loadSnapshot(ctx, zone)
 			if err != nil {
 				return err
 			}
 			if rc != dns.RCodeNoError {
-				return prereqFailedError{rcode: rc}
+				return prereqFailedError{rcode: rc, reason: reason}
 			}
 			if rc := s.checkPrerequisites(u); rc != dns.RCodeNoError {
 				return prereqFailedError{rcode: rc}
+			}
+		} else {
+			rc, reason, err := h.checkZonePrimary(ctx, zone)
+			if err != nil {
+				return err
+			}
+			if rc != dns.RCodeNoError {
+				return prereqFailedError{rcode: rc, reason: reason}
 			}
 		}
 		return nil
@@ -413,7 +513,7 @@ func (h *storeUpdater) tryApply(ctx context.Context, caller *auth.Caller, key TS
 	}
 	var pf prereqFailedError
 	if errors.As(err, &pf) {
-		return updateOutcome{rcode: pf.rcode}, false
+		return updateOutcome{rcode: pf.rcode, reason: pf.reason}, false
 	}
 	if isAuthError(err) {
 		return updateOutcome{rcode: dns.RCodeRefused, reason: h.authRefusalReason(key, err)}, false
@@ -470,6 +570,7 @@ func applyOp(zone dns.Name, snap *zoneSnapshot, deleted map[rrsetKey]bool, op dn
 			}
 			snap.names[nl]++
 			delete(deleted, k)
+			delete(snap.disabled, k)
 			return
 		}
 		if op.Type == dns.TypeCNAME {
@@ -502,6 +603,9 @@ func applyOp(zone dns.Name, snap *zoneSnapshot, deleted map[rrsetKey]bool, op dn
 			delete(snap.active, k)
 			snap.names[nl]--
 			deleted[k] = true
+		} else if snap.disabled[k] {
+			delete(snap.disabled, k)
+			deleted[k] = true
 		}
 
 	case dns.UpdateDeleteAll:
@@ -514,6 +618,16 @@ func applyOp(zone dns.Name, snap *zoneSnapshot, deleted map[rrsetKey]bool, op dn
 			}
 			delete(snap.active, k)
 			snap.names[nl]--
+			deleted[k] = true
+		}
+		for k := range snap.disabled {
+			if k.name != nl {
+				continue
+			}
+			if nl == zone && (k.typ == dns.TypeSOA || k.typ == dns.TypeNS) {
+				continue
+			}
+			delete(snap.disabled, k)
 			deleted[k] = true
 		}
 
@@ -554,7 +668,7 @@ func buildEditItems(zone dns.Name, snap *zoneSnapshot, deleted map[rrsetKey]bool
 		if err != nil {
 			return nil, dns.RCodeRefused
 		}
-		if orig, ok := snap.orig[k]; ok && equalRRset(orig, set) {
+		if orig, ok := snap.orig[k]; ok && !snap.hasMeta[k] && equalRRset(orig, set) {
 			continue
 		}
 		items = append(items, store.EditItem{

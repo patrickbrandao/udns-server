@@ -3,8 +3,9 @@ import { contactAddress, contactError, contactName } from "./mailbox";
 import { absolute, nameErrorIn } from "./names";
 
 /**
- * Record types that can be edited (D-0045) and the form of each one. The text form of a
- * record is the one of RFC 1035 and of the RFC of its type, the same used by the API.
+ * Record types that can be edited (D-0054) and their form. The 15 core types have structured
+ * fields; all other active RFC types (F8/F16) and generic RFC 3597 TYPEnnn records are edited
+ * directly in RFC 1035 / RFC 3597 zone-file text format, the same form accepted by the API.
  */
 
 type Kind = "text" | "number" | "name" | "mailbox" | "select" | "long";
@@ -137,6 +138,7 @@ export const recordTypes: readonly RecordType[] = [
         key: "text",
         label: "Text",
         kind: "long",
+        optional: true,
         hint: "Without quotes. Long texts are split on their own.",
       },
     ],
@@ -282,9 +284,65 @@ export const recordTypes: readonly RecordType[] = [
 
 const byType = new Map(recordTypes.map((t) => [t.type, t]));
 
-/** Record types that cannot be overridden in a named view (specs/017, D-0053). */
-export const viewForbiddenTypes: ReadonlySet<string> = new Set([
-  "SOA",
+/** Additional active RFC record types edited in zone-file text format (F8/F16, D-0054). */
+export interface TextRecordType {
+  type: string;
+  description: string;
+  single?: boolean;
+}
+
+export const additionalRecordTypes: readonly TextRecordType[] = [
+  { type: "AFSDB", description: "AFS database" },
+  { type: "AMTRELAY", description: "Automatic Multicast Tunneling relay" },
+  { type: "APL", description: "Address prefix list" },
+  { type: "AVC", description: "Application visibility and control" },
+  { type: "BRID", description: "Broadcast remote ID" },
+  { type: "CDNSKEY", description: "Child DNSKEY" },
+  { type: "CDS", description: "Child DS" },
+  { type: "CERT", description: "Certificate" },
+  { type: "CSYNC", description: "Child-to-parent synchronization" },
+  { type: "DHCID", description: "DHCP identifier" },
+  { type: "DLV", description: "DNSSEC lookaside validation" },
+  { type: "DNAME", description: "Delegation name", single: true },
+  { type: "DSYNC", description: "Delegation synchronization endpoint" },
+  { type: "EUI48", description: "48-bit MAC address" },
+  { type: "EUI64", description: "64-bit MAC address" },
+  { type: "HHIT", description: "Hierarchical host identity tag" },
+  { type: "HINFO", description: "Host information" },
+  { type: "HIP", description: "Host identity protocol" },
+  { type: "IPSECKEY", description: "IPsec key" },
+  { type: "KX", description: "Key exchanger" },
+  { type: "L32", description: "32-bit locator" },
+  { type: "L64", description: "64-bit locator" },
+  { type: "LOC", description: "Geographic location" },
+  { type: "LP", description: "Locator pointer" },
+  { type: "MINFO", description: "Mailbox information" },
+  { type: "NAPTR", description: "Naming authority pointer" },
+  { type: "NID", description: "Node identifier" },
+  { type: "OPENPGPKEY", description: "OpenPGP public key" },
+  { type: "RESINFO", description: "Resolver information" },
+  { type: "RP", description: "Responsible person" },
+  { type: "SMIMEA", description: "S/MIME certificate association" },
+  { type: "TA", description: "DNSSEC trust authority" },
+  { type: "URI", description: "Uniform resource identifier" },
+  { type: "WALLET", description: "Crypto wallet mapping" },
+  { type: "ZONEMD", description: "Zone message digest" },
+];
+
+const additionalByType = new Map(additionalRecordTypes.map((t) => [t.type, t]));
+
+/** All named editable RFC types: structured types first, then additional text-format types. */
+export const allRecordTypes: readonly TextRecordType[] = [
+  ...recordTypes.map(({ type, description, single }) => ({
+    type,
+    description,
+    ...(single ? { single: true } : {}),
+  })),
+  ...additionalRecordTypes,
+];
+
+/** Server-managed DNSSEC types (non-editable, filterable in default view, forbidden in views). */
+const managedDnssecTypes: ReadonlySet<string> = new Set([
   "DNSKEY",
   "RRSIG",
   "NSEC",
@@ -292,10 +350,159 @@ export const viewForbiddenTypes: ReadonlySet<string> = new Set([
   "NSEC3PARAM",
 ]);
 
+/** Record types that cannot be overridden in a named view (specs/017, D-0053). */
+export const viewForbiddenTypes: ReadonlySet<string> = new Set(["SOA", ...managedDnssecTypes]);
+
+/** IANA type number -> canonical RFC mnemonic for active editable and managed DNSSEC types. */
+const typeByNumber: ReadonlyMap<number, string> = new Map([
+  [1, "A"],
+  [2, "NS"],
+  [5, "CNAME"],
+  [6, "SOA"],
+  [12, "PTR"],
+  [13, "HINFO"],
+  [14, "MINFO"],
+  [15, "MX"],
+  [16, "TXT"],
+  [17, "RP"],
+  [18, "AFSDB"],
+  [28, "AAAA"],
+  [29, "LOC"],
+  [33, "SRV"],
+  [35, "NAPTR"],
+  [36, "KX"],
+  [37, "CERT"],
+  [39, "DNAME"],
+  [42, "APL"],
+  [43, "DS"],
+  [44, "SSHFP"],
+  [45, "IPSECKEY"],
+  [46, "RRSIG"],
+  [47, "NSEC"],
+  [48, "DNSKEY"],
+  [49, "DHCID"],
+  [50, "NSEC3"],
+  [51, "NSEC3PARAM"],
+  [52, "TLSA"],
+  [53, "SMIMEA"],
+  [55, "HIP"],
+  [59, "CDS"],
+  [60, "CDNSKEY"],
+  [61, "OPENPGPKEY"],
+  [62, "CSYNC"],
+  [63, "ZONEMD"],
+  [64, "SVCB"],
+  [65, "HTTPS"],
+  [66, "DSYNC"],
+  [67, "HHIT"],
+  [68, "BRID"],
+  [104, "NID"],
+  [105, "L32"],
+  [106, "L64"],
+  [107, "LP"],
+  [108, "EUI48"],
+  [109, "EUI64"],
+  [256, "URI"],
+  [257, "CAA"],
+  [258, "AVC"],
+  [260, "AMTRELAY"],
+  [261, "RESINFO"],
+  [262, "WALLET"],
+  [32768, "TA"],
+  [32769, "DLV"],
+]);
+
+/** Non-editable DNS type numbers (meta, server-managed DNSSEC, RFC-obsoleted; D-0054). */
+const nonEditableTypeNumbers: ReadonlySet<number> = new Set([
+  0, 3, 4, 7, 8, 9, 10, 11, 19, 20, 21, 22, 23, 24, 25, 26, 27, 30, 31, 32, 34, 38, 40, 41, 46, 47,
+  48, 50, 51, 99, 100, 101, 102, 103, 65535,
+]);
+
+/**
+ * Canonicalizes a DNS record type to match backend dns.ParseType(s).String()
+ * (e.g. "type1" -> "A", "TYPE39" -> "DNAME", "TYPE6" -> "SOA", "type65280" -> "TYPE65280").
+ */
+export function canonicalType(input: string): string {
+  const norm = input.trim().toUpperCase();
+  const match = /^TYPE(0|[1-9]\d{0,4})$/.exec(norm);
+  if (match !== null) {
+    const named = typeByNumber.get(Number(match[1]));
+    if (named !== undefined) return named;
+  }
+  return norm;
+}
+
+/** Reports whether text uses RFC 3597 generic RDATA syntax (`\# ...`). */
+export function isGenericRData(text: string): boolean {
+  return /^\\#(?:\s|$)/.test(text.trim());
+}
+
+/** Reports whether type has a structured field form in RecordDialog. */
+export function hasStructuredForm(type: string): boolean {
+  return byType.has(type);
+}
+
+/** Reports whether type is editable by users under D-0054 (active RFC types and RFC 3597 TYPEnnn). */
+export function isEditableType(type: string): boolean {
+  const norm = canonicalType(type);
+  if (byType.has(norm) || additionalByType.has(norm)) return true;
+  const match = /^TYPE([1-9]\d{0,4})$/.exec(norm);
+  if (match === null) return false;
+  const num = Number(match[1]);
+  if (num < 1 || num > 65534) return false;
+  if (num >= 128 && num <= 255) return false;
+  return !nonEditableTypeNumbers.has(num);
+}
+
+/** Validates a custom type input entered for creating a new record set. */
+export function customTypeError(input: string, inNamedView: boolean): string | undefined {
+  const norm = canonicalType(input);
+  if (norm === "") return "Record type is required.";
+  if (inNamedView && viewForbiddenTypes.has(norm)) {
+    return `${norm} cannot be overridden in a view.`;
+  }
+  if (norm === "SOA") return "SOA cannot be added as a new record set.";
+  if (!isEditableType(norm)) {
+    return "Enter an active RFC record type or TYPE1–TYPE65534 (excluding meta, obsolete, and managed DNSSEC types).";
+  }
+  return undefined;
+}
+
+/** Validates a custom type filter input before sending ?type=... to GET /rrsets. */
+export function filterTypeError(input: string, inNamedView: boolean): string | undefined {
+  const norm = canonicalType(input);
+  if (norm === "") return undefined;
+  if (inNamedView && viewForbiddenTypes.has(norm)) {
+    return `${norm} cannot be overridden in a view.`;
+  }
+  if (byType.has(norm) || additionalByType.has(norm) || managedDnssecTypes.has(norm)) {
+    return undefined;
+  }
+  const match = /^TYPE([1-9]\d{0,4})$/.exec(norm);
+  if (match !== null) {
+    const num = Number(match[1]);
+    if (num >= 1 && num <= 65535) return undefined;
+  }
+  return "Enter a valid DNS record type (for example DNAME, DNSKEY, or TYPE65280).";
+}
+
 export function recordType(type: string): RecordType {
   const found = byType.get(type);
-  if (found === undefined) throw new Error(`unknown record type ${type}`);
-  return found;
+  if (found !== undefined) return found;
+  const known = additionalByType.get(type);
+  return {
+    type,
+    description: known?.description ?? "Zone-file text record",
+    ...(known?.single ? { single: true } : {}),
+    fields: [
+      {
+        key: "text",
+        label: "Value",
+        kind: "text",
+        hint: "In RFC 1035 / RFC 3597 zone-file text format.",
+      },
+    ],
+  };
 }
 
 export function emptyValues(type: string): Values {
@@ -307,39 +514,138 @@ function words(text: string): string[] {
   return text.match(/(?:\\.?|[^\s"\\]|"(?:[^"\\]|\\.)*")+/g) ?? [];
 }
 
-/** Bytes of a run of quoted or bare strings, as text (UTF-8). */
-function unquote(text: string): string {
-  const bytes: number[] = [];
-  const encoder = new TextEncoder();
-  const inside = text.replace(/"((?:[^"\\]|\\.)*)"\s*/g, "$1");
-  const tokens = inside.match(/\\\d{3}|\\.|[^\\]+/gsu) ?? [];
-  for (const token of tokens) {
-    if (/^\\\d{3}$/.test(token)) bytes.push(Number(token.slice(1)) & 255);
-    else bytes.push(...encoder.encode(token.startsWith("\\") ? token.slice(1) : token));
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
+
+/**
+ * Parses RFC 1035 character-strings (quoted or bare whitespace-separated tokens) into
+ * raw byte sequences, decoding escapes (\DDD and \X) per token so escapes never leak
+ * across chunk boundaries. Returns undefined on malformed syntax.
+ */
+function parseCharacterStrings(text: string): Uint8Array[] | undefined {
+  const chunks: Uint8Array[] = [];
+  let i = 0;
+  const len = text.length;
+
+  const readEscape = (bytes: number[]): boolean => {
+    if (i + 1 >= len) return false;
+    const digits = text.slice(i + 1, i + 4);
+    if (/^\d{3}$/.test(digits)) {
+      const value = Number(digits);
+      if (value > 255) return false;
+      bytes.push(value);
+      i += 4;
+      return true;
+    }
+    const cp = text.codePointAt(i + 1);
+    if (cp === undefined) return false;
+    const ch = String.fromCodePoint(cp);
+    bytes.push(...utf8Encoder.encode(ch));
+    i += 1 + ch.length;
+    return true;
+  };
+
+  while (i < len) {
+    while (i < len && /\s/.test(text[i] ?? "")) i += 1;
+    if (i >= len) break;
+    const bytes: number[] = [];
+    if (text[i] === '"') {
+      i += 1;
+      let closed = false;
+      while (i < len) {
+        const ch = text[i];
+        if (ch === '"') {
+          closed = true;
+          i += 1;
+          break;
+        }
+        if (ch === "\\") {
+          if (!readEscape(bytes)) return undefined;
+        } else {
+          const cp = text.codePointAt(i);
+          if (cp === undefined) return undefined;
+          const char = String.fromCodePoint(cp);
+          bytes.push(...utf8Encoder.encode(char));
+          i += char.length;
+        }
+      }
+      if (!closed) return undefined;
+      if (i < len && !/\s/.test(text[i] ?? "")) return undefined;
+      chunks.push(new Uint8Array(bytes));
+    } else {
+      while (i < len && !/\s/.test(text[i] ?? "")) {
+        const ch = text[i];
+        if (ch === '"') return undefined;
+        if (ch === "\\") {
+          if (!readEscape(bytes)) return undefined;
+        } else {
+          const cp = text.codePointAt(i);
+          if (cp === undefined) return undefined;
+          const char = String.fromCodePoint(cp);
+          bytes.push(...utf8Encoder.encode(char));
+          i += char.length;
+        }
+      }
+      chunks.push(new Uint8Array(bytes));
+    }
   }
-  return new TextDecoder().decode(new Uint8Array(bytes));
+  return chunks.length > 0 ? chunks : undefined;
 }
 
-/** Quoted strings of up to 255 bytes each, with bytes outside ASCII as \DDD. */
+/** Decodes concatenated character-string byte chunks as UTF-8. */
+function decodeChunks(chunks: readonly Uint8Array[]): string {
+  const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return utf8Decoder.decode(combined);
+}
+
+/** Encodes raw bytes as a single quoted DNS zone-file string, escaping non-printable bytes as \DDD. */
+function encodeQuotedBytes(bytes: Uint8Array): string {
+  let out = "";
+  for (const byte of bytes) {
+    const char = String.fromCharCode(byte);
+    if (byte < 32 || byte > 126) out += `\\${String(byte).padStart(3, "0")}`;
+    else out += char === '"' || char === "\\" ? `\\${char}` : char;
+  }
+  return `"${out}"`;
+}
+
+/** Single quoted string (such as CAA values), never split into 255-byte TXT chunks. */
+export function quoteSingle(text: string): string {
+  return encodeQuotedBytes(utf8Encoder.encode(text));
+}
+
+/** Quoted strings of up to 255 bytes each (RFC 1035 TXT), with bytes outside ASCII as \DDD. */
 function quote(text: string): string {
-  const bytes = new TextEncoder().encode(text);
+  const bytes = utf8Encoder.encode(text);
   const strings: string[] = [];
   for (let start = 0; start === 0 || start < bytes.length; start += 255) {
-    let out = "";
-    for (const byte of bytes.subarray(start, start + 255)) {
-      const char = String.fromCharCode(byte);
-      if (byte < 32 || byte > 126) out += `\\${String(byte).padStart(3, "0")}`;
-      else out += char === '"' || char === "\\" ? `\\${char}` : char;
-    }
-    strings.push(`"${out}"`);
+    strings.push(encodeQuotedBytes(bytes.subarray(start, start + 255)));
   }
   return strings.join(" ");
+}
+
+/**
+ * Validates and formats a zone-file TXT record preserving explicit multi-string chunk
+ * boundaries and empty strings (`""`), or returns undefined when invalid or any chunk > 255 bytes.
+ */
+export function normalizeTxtRecord(text: string): string | undefined {
+  const trimmed = text.trim();
+  if (trimmed === "") return undefined;
+  const chunks = parseCharacterStrings(trimmed);
+  if (chunks === undefined || chunks.some((chunk) => chunk.length > 255)) return undefined;
+  return chunks.map(encodeQuotedBytes).join(" ");
 }
 
 /** What the text of a record has at the place of each field, as it is written there. */
 function fieldTexts(type: string, text: string): Values {
   const trimmed = text.trim();
-  if (type === "TXT") return { text: trimmed };
+  if (type === "TXT" || !hasStructuredForm(type)) return { text: trimmed };
   const { fields } = recordType(type);
   const parts = words(trimmed);
   return Object.fromEntries(
@@ -353,15 +659,27 @@ function fieldTexts(type: string, text: string): Values {
 
 /** Reads the text of a record into the fields of its form, or returns undefined. */
 export function parseRecord(type: string, text: string): Values | undefined {
-  if (text.trim() === "") return undefined;
-  const texts = fieldTexts(type, text);
+  const trimmed = text.trim();
+  if (trimmed === "") return undefined;
+  if (!hasStructuredForm(type)) return { text: trimmed };
+  const texts = fieldTexts(type, trimmed);
   const values: Values = {};
   for (const field of recordType(type).fields) {
     const value = texts[field.key] ?? "";
     if (value === "" && !field.optional) return undefined;
-    if (field.kind === "mailbox") values[field.key] = contactAddress(value);
-    else if (type === "TXT" || field.key === "value") values[field.key] = unquote(value);
-    else values[field.key] = field.kind === "long" ? value.replaceAll(" ", "") : value;
+    if (field.kind === "mailbox") {
+      values[field.key] = contactAddress(value);
+    } else if (type === "TXT") {
+      const chunks = parseCharacterStrings(value);
+      if (chunks === undefined || chunks.some((chunk) => chunk.length > 255)) return undefined;
+      values[field.key] = decodeChunks(chunks);
+    } else if (field.key === "value") {
+      const chunks = parseCharacterStrings(value);
+      if (chunks?.length !== 1) return undefined;
+      values[field.key] = decodeChunks(chunks);
+    } else {
+      values[field.key] = field.kind === "long" ? value.replaceAll(" ", "") : value;
+    }
   }
   return values;
 }
@@ -411,6 +729,7 @@ export function formatRecord(
   untouched: Values = {},
 ): string {
   if (type === "TXT") return untouched.text ?? quote(values.text ?? "");
+  if (!hasStructuredForm(type)) return untouched.text ?? (values.text ?? "").trim();
   return recordType(type)
     .fields.map((field) => {
       const stored = untouched[field.key];
@@ -418,7 +737,7 @@ export function formatRecord(
       const value = (values[field.key] ?? "").trim();
       if (field.kind === "name") return value === "." ? "." : absolute(value, zone);
       if (field.kind === "mailbox") return contactName(value, zone);
-      if (field.key === "value") return quote(value);
+      if (field.key === "value") return quoteSingle(value);
       if (field.kind === "long") return value.replace(/\s+/g, "").toLowerCase();
       return value;
     })

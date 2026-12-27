@@ -68,6 +68,15 @@ const (
 // writesCheckInterval is how often the server looks whether the database still takes changes.
 const writesCheckInterval = time.Second
 
+// expiryCheckInterval is how often the server purges RRsets whose expires_at has elapsed (specs/004, D-0057).
+const expiryCheckInterval = 60 * time.Second
+
+// expiryPurgeTimeout bounds one PurgeExpiredRRsets pass so shutdown always completes within 10s.
+const expiryPurgeTimeout = 5 * time.Second
+
+// switchExpiryTimeout bounds one checkSwitchExpiry DB pass so SIGTERM and normal ticks never block.
+const switchExpiryTimeout = 5 * time.Second
+
 func runServe(sys *system, args []string) int {
 	// A reader of the logs that goes away, such as a pipe whose reader ends, must not end
 	// the server: with SIGPIPE ignored, the write fails, the destination counts the
@@ -83,8 +92,10 @@ func runServe(sys *system, args []string) int {
 
 	fs := newFlagSet("serve", "[--config <file>]",
 		"Start the server in the foreground: open the database, and answer DNS queries and the HTTP API.\n"+
-			"It stops on SIGTERM or SIGINT, within 10 seconds. SIGHUP reloads the log level, the trusted\n"+
-			"proxies, the certificate, the GeoIP database and the group secrets.")
+			"It stops on SIGTERM or SIGINT, within 10 seconds. SIGHUP reloads:\n"+
+			"  dns.proxy_protocol, dns.firewall, dns.confine_to_zone, dns.report_channel,\n"+
+			"  geoip.file, http.trusted_proxies, https.cert_file, https.key_file,\n"+
+			"  sync.group_secret, sync.group_secret_previous, log.level.")
 	fs.bounded = true
 	fs.stop = sigs.ctx.Done()
 	path := fs.configFlag()
@@ -115,8 +126,11 @@ type server struct {
 	logger *ulog.Logger
 	health metrics.Health
 	// sigs is the subscription to signals of runServe.
-	sigs         *signals
-	notifySocket string // NOTIFY_SOCKET read once at start (F17, sd_notify)
+	sigs          *signals
+	notifySocket  string // NOTIFY_SOCKET read once at start (F17, sd_notify)
+	sdNotifyMu    sync.Mutex
+	readyNotified bool
+	stopping      bool
 
 	// What startParts started.
 	registry             metrics.Registry
@@ -162,6 +176,12 @@ type server struct {
 	debugVersion         uint64
 	queryLogRetryDisable bool
 	debugRetryDisable    bool
+
+	waitBgMu      sync.Mutex
+	waitBgCancel  context.CancelFunc
+	waitBgWG      sync.WaitGroup
+	expiryRunning atomic.Bool
+	switchRunning atomic.Bool
 }
 
 // logLevel converts the configured log level to the level of the logger.
@@ -216,6 +236,42 @@ func logOptions(cfg *config.Config, stdout io.Writer) ulog.Options {
 	return opts
 }
 
+// maxDNSTAPPEMBytes is the maximum size accepted for local DNSTAP TLS PEM files (1 MiB, matching internal/cert).
+const maxDNSTAPPEMBytes = 1 << 20
+
+func readRegularPEMFile(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	file, err := os.Open(path) //nolint:gosec // G304: path is chosen by operator configuration and verified regular below
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = file.Close() }()
+	after, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !after.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	if !os.SameFile(info, after) {
+		return nil, errors.New("file changed while opening")
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxDNSTAPPEMBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxDNSTAPPEMBytes {
+		return nil, errors.New("file exceeds 1 MB")
+	}
+	return data, nil
+}
+
 // buildDNSTAPTLSConfig loads optional custom CA and mTLS client certificate files for a
 // tls:// DNSTAP collector (F17, specs/014, D-0064).
 func buildDNSTAPTLSConfig(d config.DNSTAP) (*tls.Config, error) {
@@ -224,7 +280,7 @@ func buildDNSTAPTLSConfig(d config.DNSTAP) (*tls.Config, error) {
 	}
 	tc := &tls.Config{MinVersion: tls.VersionTLS12}
 	if d.TLSCAFile != "" {
-		pemBytes, err := os.ReadFile(d.TLSCAFile)
+		pemBytes, err := readRegularPEMFile(d.TLSCAFile)
 		if err != nil {
 			return nil, fmt.Errorf("log.dnstap.tls_ca_file: %w", err)
 		}
@@ -235,7 +291,15 @@ func buildDNSTAPTLSConfig(d config.DNSTAP) (*tls.Config, error) {
 		tc.RootCAs = pool
 	}
 	if d.TLSCertFile != "" {
-		cert, err := tls.LoadX509KeyPair(d.TLSCertFile, d.TLSKeyFile)
+		certPEM, err := readRegularPEMFile(d.TLSCertFile)
+		if err != nil {
+			return nil, fmt.Errorf("log.dnstap.tls_cert_file: %w", err)
+		}
+		keyPEM, err := readRegularPEMFile(d.TLSKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("log.dnstap.tls_key_file: %w", err)
+		}
+		cert, err := tls.X509KeyPair(certPEM, keyPEM)
 		if err != nil {
 			return nil, fmt.Errorf("log.dnstap.tls_cert_file: %w", err)
 		}
@@ -308,15 +372,13 @@ func (s *server) run(ctx context.Context) int {
 			ulog.String("https", s.address("https")), ulog.String("sync", s.syncAddr),
 			ulog.String("metrics", s.metricsAddr), ulog.Int64("memory_limit_bytes", memory),
 			ulog.Int("pid", os.Getpid()))
-		if err := sdNotifySocket(s.notifySocket, "READY=1"); err != nil {
-			s.logger.Warn("systemd readiness notification failed", ulog.String("error", err.Error()))
-		}
+		s.notifyReady()
 		if sys.started != nil {
 			sys.started(s.metricsAddr)
 		}
 		sig = s.wait(base)
 	}
-	_ = sdNotifySocket(s.notifySocket, "STOPPING=1")
+	s.notifyStopping()
 	s.logger.Info("stopping", ulog.String("signal", signalName(sig)))
 
 	stopping := sys.now()
@@ -328,6 +390,38 @@ func (s *server) run(ctx context.Context) int {
 		ulog.Duration("uptime_ms", sys.now().Sub(s.start)))
 	s.flushLogs(base)
 	return exitOK
+}
+
+// notifyReady sends READY=1 to systemd once startup finishes and the server is no longer waiting
+// for an initial group copy. While Waiting is true it sends a STATUS update instead; firstCopyDone
+// calls notifyReady again once the copy finishes, unless shutdown has already started.
+func (s *server) notifyReady() {
+	s.sdNotifyMu.Lock()
+	defer s.sdNotifyMu.Unlock()
+	if s.stopping || s.readyNotified {
+		return
+	}
+	if !s.health.Ready() {
+		if s.health.Waiting() {
+			if err := sdNotifySocket(s.notifySocket, "STATUS=Waiting for initial group copy"); err != nil && s.logger != nil {
+				s.logger.Warn("systemd status notification failed", ulog.String("error", err.Error()))
+			}
+		}
+		return
+	}
+	s.readyNotified = true
+	if err := sdNotifySocket(s.notifySocket, "READY=1"); err != nil && s.logger != nil {
+		s.logger.Warn("systemd readiness notification failed", ulog.String("error", err.Error()))
+	}
+}
+
+// notifyStopping prevents a concurrent firstCopyDone from emitting READY=1 after shutdown begins
+// and sends STOPPING=1 to systemd.
+func (s *server) notifyStopping() {
+	s.sdNotifyMu.Lock()
+	defer s.sdNotifyMu.Unlock()
+	s.stopping = true
+	_ = sdNotifySocket(s.notifySocket, "STOPPING=1")
 }
 
 // guardStart starts the watchdog when a shutdown is requested during the start, so that a part
@@ -362,8 +456,20 @@ func interrupted(ctx context.Context, err error) bool {
 // A metrics endpoint that stops by itself is reported, and the DNS service goes on: the
 // failure of a service never ends the answers (specs/001, RF-02).
 func (s *server) wait(ctx context.Context) os.Signal {
+	waitCtx, cancelWait := context.WithCancel(ctx)
+	s.waitBgMu.Lock()
+	s.waitBgCancel = cancelWait
+	s.waitBgMu.Unlock()
+	defer cancelWait()
+
 	writes := time.NewTicker(writesCheckInterval)
 	defer writes.Stop()
+	expInt := s.sys.expiryCheckInterval
+	if expInt <= 0 {
+		expInt = expiryCheckInterval
+	}
+	expiry := time.NewTicker(expInt)
+	defer expiry.Stop()
 	for {
 		if sig, ok := s.stopRequested(); ok {
 			return sig
@@ -373,7 +479,19 @@ func (s *server) wait(ctx context.Context) os.Signal {
 			return sig
 		case <-writes.C:
 			s.checkWrites()
-			s.checkSwitchExpiry(ctx)
+			if s.switchRunning.CompareAndSwap(false, true) {
+				s.waitBgWG.Go(func() {
+					defer s.switchRunning.Store(false)
+					s.checkSwitchExpiry(waitCtx)
+				})
+			}
+		case <-expiry.C:
+			if s.expiryRunning.CompareAndSwap(false, true) {
+				s.waitBgWG.Go(func() {
+					defer s.expiryRunning.Store(false)
+					s.purgeExpiredRRsets(waitCtx)
+				})
+			}
 		case <-s.sigs.reload:
 			// The system may hand SIGHUP over before a SIGTERM or SIGINT sent just before
 			// it, such as by the order of their numbers: the request is looked for again
@@ -396,6 +514,25 @@ func (s *server) wait(ctx context.Context) os.Signal {
 			s.logger.Error("the metrics endpoint stopped; restart the server to have it back",
 				ulog.String("error", s.reason(err)))
 		}
+	}
+}
+
+// purgeExpiredRRsets removes any RRsets whose expires_at has passed (specs/004, D-0057).
+func (s *server) purgeExpiredRRsets(ctx context.Context) {
+	if s.db == nil || s.health.Waiting() || s.db.WritesStopped() != nil {
+		return
+	}
+	pctx, cancel := context.WithTimeout(ctx, expiryPurgeTimeout)
+	defer cancel()
+	removed, err := s.db.PurgeExpiredRRsets(pctx, s.sys.now().UTC())
+	if err != nil {
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, store.ErrClosed) {
+			s.logger.Warn("expired RRset purge failed", ulog.String("error", s.reason(err)))
+		}
+		return
+	}
+	if removed > 0 {
+		s.logger.Info("expired RRsets purged", ulog.Int("removed", removed))
 	}
 }
 

@@ -166,6 +166,17 @@ describe("sign-in", () => {
     await user.click(screen.getByRole("link", { name: "Sign out" }));
     await screen.findByRole("heading", { level: 1, name: "Sign in" });
   });
+
+  it("signs out and redirects to Sign in even when opened while account is still loading", async () => {
+    await api.login("admin", simulatedPassword);
+    const { transport: simulated } = transport;
+    vi.spyOn(transport, "transport").mockImplementation((path, init) =>
+      path === "/api/v1/me" ? new Promise(() => undefined) : simulated(path, init),
+    );
+    const { router } = renderAt("/sign-out");
+    await screen.findByRole("heading", { level: 1, name: "Sign in" });
+    expect(router.state.location.pathname).toBe("/login");
+  });
 });
 
 describe("password change", () => {
@@ -220,6 +231,16 @@ describe("password change", () => {
     await change(user);
     await screen.findByRole("heading", { level: 1, name: "Zones" });
     expect(router.state.location.pathname).toBe("/zones");
+  });
+
+  it("renders AccountWait retry error on /password when loading the account fails with non-401", async () => {
+    const spy = vi.spyOn(transport, "transport").mockRejectedValue(new TypeError("offline"));
+    const { user } = renderAt("/password");
+    expect((await screen.findByRole("alert")).textContent).toContain("did not answer");
+    spy.mockRestore();
+    await api.login("admin", simulatedPassword);
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    await screen.findByRole("heading", { level: 1, name: "Change password" });
   });
 });
 

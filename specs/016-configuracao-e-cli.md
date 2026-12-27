@@ -26,7 +26,9 @@ Só o que é próprio de cada servidor fica na configuração. Zonas, contas e p
 - Todo segredo aceita a forma com `_file` (ou `_FILE`), que aponta um arquivo. Definir as duas formas é erro.
 - Arquivo com segredo e permissão aberta a outros usuários gera aviso.
 - Durações: `30m`, `24h`, `90d`. Tamanhos: `100MB`, `1GB`. Listas em variáveis são separadas por vírgula.
-- Mudanças exigem reinício, exceto certificados, nível de log e proxies confiáveis, relidos com `SIGHUP`.
+- Mudanças exigem reinício, exceto as 11 chaves recarregáveis com `SIGHUP`: `dns.proxy_protocol`, `dns.firewall`,
+  `dns.confine_to_zone`, `dns.report_channel`, `geoip.file`, `http.trusted_proxies`, `https.cert_file`,
+  `https.key_file`, `sync.group_secret`, `sync.group_secret_previous` e `log.level`.
 
 ### Chaves
 

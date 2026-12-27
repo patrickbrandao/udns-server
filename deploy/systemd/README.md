@@ -17,7 +17,7 @@ owned by `root`:
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS
-sudo install -o root -g root -m 0755 udns-server_0.3.12_linux_amd64 /usr/local/bin/udns-server
+sudo install -o root -g root -m 0755 udns-server_0.14.0_linux_amd64 /usr/local/bin/udns-server
 /usr/local/bin/udns-server version
 ```
 
@@ -96,6 +96,16 @@ sudo systemctl enable --now udns-server
 The unit uses `Type=notify`: `udns-server` sends `READY=1` over `NOTIFY_SOCKET` in pure Go (no `libsystemd`) as soon as
 its DNS listeners and initial state are ready, and `STOPPING=1` when graceful shutdown begins.
 
+> **Joining a large group (`TimeoutStartSec`):** When a new server joins an existing group, it starts in the `waiting`
+> state (`Waiting=true`) and delays `READY=1` until the initial snapshot copy completes. If your group holds many zones
+> or large DNSSEC-signed datasets and the initial sync can exceed systemd's default `TimeoutStartSec` (typically `90s`),
+> increase `TimeoutStartSec` with a systemd drop-in (`sudo systemctl edit udns-server`) before starting the joining node:
+>
+> ```ini
+> [Service]
+> TimeoutStartSec=10min
+> ```
+
 Verify that the service is running and ready:
 
 ```sh
@@ -122,9 +132,11 @@ After signing in to the web interface on the first server and changing the tempo
 
 ## Reloading without restart
 
-Sending `SIGHUP` via systemd reloads `log.level`, `http.trusted_proxies`, `geoip.file` (reloading or disabling the
-GeoIP MMDB database), `https.cert_file`/`https.key_file` (when HTTPS or DoT is already enabled with PEM files) and
-`sync.group_secret`/`sync.group_secret_previous` (when synchronization is already running) without dropping DNS queries:
+Sending `SIGHUP` via systemd reloads all 11 reloadable keys — `log.level`, `http.trusted_proxies`, `dns.proxy_protocol`,
+`dns.firewall`, `dns.confine_to_zone`, `dns.report_channel`, `geoip.file` (reloading or disabling the GeoIP MMDB
+database), `https.cert_file`/`https.key_file` (when HTTPS, DoT or DoQ is already enabled with PEM files) and
+`sync.group_secret`/`sync.group_secret_previous` (when synchronization is already running) — without dropping DNS
+queries:
 
 ```sh
 sudo -u udns /usr/local/bin/udns-server config check --config /etc/udns/server/config.yaml

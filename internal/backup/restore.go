@@ -45,20 +45,35 @@ type RestoreZoneResult struct {
 
 // RestoreNewGroup validates backupPath completely before touching targetDataDir, refuses
 // existing data unless force is true, and builds a clean database with a fresh master.key,
-// fresh ServerID, and unset group_id using store.ImportBackupSnapshot (specs/015).
+// fresh ServerID, and unset group_id using store.ImportBackupSnapshotSpool (specs/015).
 // All zones, RRsets, DNSSEC keys (preserving the exact DS), accounts, permissions, tokens,
-// TSIG keys, and history are restored, without sessions or access logs.
+// TSIG keys, and history are restored in streaming mode without sessions or access logs.
 func RestoreNewGroup(ctx context.Context, backupPath string, key []byte, targetDataDir string, force bool) (*RestoreResult, error) {
 	if targetDataDir == "" {
 		return nil, errors.New("backup: target data directory is empty")
 	}
+	if err := validateKey(key); err != nil {
+		return nil, err
+	}
 
-	// 1. Validate and decode the backup completely BEFORE touching targetDataDir (specs/015:60).
-	decoded, err := ReadBackup(backupPath, key)
+	// 1. Read, decrypt in-place, and validate the entire backup BEFORE touching targetDataDir (specs/015:60).
+	data, err := readBackupFile(backupPath)
 	if err != nil {
 		return nil, err
 	}
-	defer ClearDecodedBackup(decoded)
+	defer func() {
+		clear(data)
+		data = nil
+	}()
+	totalSize := int64(len(data))
+	hdr, compressed, err := decryptBackupBytes(data, key, currentSchemaVersion(), true)
+	if err != nil {
+		return nil, err
+	}
+	summary, err := decodeCompressedStream(compressed, hdr, totalSize, true, nil)
+	if err != nil {
+		return nil, err
+	}
 
 	targetAbs, err := filepath.Abs(targetDataDir)
 	if err != nil {
@@ -121,9 +136,31 @@ func RestoreNewGroup(ctx context.Context, backupPath string, key []byte, targetD
 	if err != nil {
 		return nil, fmt.Errorf("backup: initialize staged store: %w", err)
 	}
-	if err := st.ImportBackupSnapshot(ctx, decoded.Chunks, true); err != nil {
+	spool, err := st.NewSnapshotSpool()
+	if err != nil {
 		_ = st.Close()
-		return nil, fmt.Errorf("backup: import snapshot: %w", err)
+		return nil, fmt.Errorf("backup: create restore spool: %w", err)
+	}
+	defer func() { _ = spool.Close() }()
+	spoolErr := streamCompressedFramesToSpool(compressed, spool)
+	// Wipe and release the decrypted archive buffer before SQLite import starts so the
+	// compressed archive and the live import transaction never coexist in memory.
+	clear(data)
+	data = nil
+	if spoolErr != nil {
+		_ = spool.Close()
+		_ = st.Close()
+		return nil, spoolErr
+	}
+	importErr := st.ImportBackupSnapshotSpool(ctx, spool, true)
+	closeSpoolErr := spool.Close()
+	if importErr != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("backup: import snapshot: %w", importErr)
+	}
+	if closeSpoolErr != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("backup: close restore spool: %w", closeSpoolErr)
 	}
 	newID := st.ServerID()
 	if err := st.Close(); err != nil {
@@ -180,8 +217,8 @@ func RestoreNewGroup(ctx context.Context, backupPath string, key []byte, targetD
 
 	return &RestoreResult{
 		NewServerID: newID,
-		Header:      decoded.Header,
-		Info:        decoded.Info,
+		Header:      hdr,
+		Info:        summary,
 	}, nil
 }
 
@@ -342,16 +379,20 @@ func RestoreZone(ctx context.Context, backupPath string, key []byte, liveStore *
 		author = "cli"
 	}
 
-	// 1. Validate the entire backup file before reading or writing liveStore.
-	decoded, err := ReadBackup(backupPath, key)
-	if err != nil {
+	// 1. Stream-validate the entire backup file before reading or writing liveStore,
+	// retaining only metadata and editable RRsets belonging to zk while discarding all
+	// other zones, secrets, and history chunks as they pass.
+	zk := store.ZoneKey(zname)
+	ext := newZoneExtractor(zk)
+	if _, _, err := streamBackupFile(backupPath, key, currentSchemaVersion(), func(chunk store.SnapshotChunk) error {
+		ext.addChunk(chunk)
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	defer ClearDecodedBackup(decoded)
 
-	// 2. Extract the default zone, named views, and active RRsets from the snapshot chunks.
-	zk := store.ZoneKey(zname)
-	ez, err := extractZoneFromChunks(decoded.Chunks, zk)
+	// 2. Finalize the default zone, named views, and active RRsets for zk.
+	ez, err := ext.finish()
 	if err != nil {
 		return nil, err
 	}
@@ -434,47 +475,97 @@ type extractedZone struct {
 	views  []extractedView // sorted by item.Key.View
 }
 
-// extractZoneFromChunks extracts the live default KindZone metadata, all active named views,
-// and settled active RRsets for both default and named views of zk.
-func extractZoneFromChunks(chunks []store.SnapshotChunk, zk store.Key) (extractedZone, error) {
-	var zoneItem store.SnapshotItem
-	foundZone := false
-	rawViews := make(map[string]store.SnapshotItem)
-	var rawDefaultSets []store.SnapshotRRset
-	rawViewSets := make(map[string][]store.SnapshotRRset)
+type zoneExtractor struct {
+	zk             store.Key
+	zoneItem       store.SnapshotItem
+	foundZone      bool
+	rawViews       map[string]store.SnapshotItem
+	rawDefaultSets []store.SnapshotRRset
+	rawViewSets    map[string][]store.SnapshotRRset
+}
 
-	for _, chunk := range chunks {
-		for _, it := range chunk.Items {
-			if it.Key.Kind != store.KindZone || !it.Key.Zone.Equal(zk.Zone) {
-				continue
-			}
-			if it.Key.View == "" {
-				zoneItem = it
-				foundZone = true
-			} else {
-				rawViews[it.Key.View] = it
-			}
+func newZoneExtractor(zk store.Key) *zoneExtractor {
+	return &zoneExtractor{
+		zk:          zk,
+		rawViews:    make(map[string]store.SnapshotItem),
+		rawViewSets: make(map[string][]store.SnapshotRRset),
+	}
+}
+
+// addChunk filters a single streamed snapshot chunk, retaining only KindZone items and
+// live editable KindRRset entries belonging to e.zk.Zone.
+func (e *zoneExtractor) addChunk(chunk store.SnapshotChunk) {
+	for _, it := range chunk.Items {
+		if it.Key.Kind != store.KindZone || !it.Key.Zone.Equal(e.zk.Zone) {
+			continue
 		}
-		for _, rr := range chunk.RRsets {
-			if rr.Key.Kind != store.KindRRset || !rr.Key.Zone.Equal(zk.Zone) {
-				continue
-			}
-			if rr.Key.View == "" {
-				rawDefaultSets = append(rawDefaultSets, rr)
-			} else {
-				rawViewSets[rr.Key.View] = append(rawViewSets[rr.Key.View], rr)
-			}
+		it.Private = nil
+		if it.Key.View == "" {
+			e.zoneItem = it
+			e.foundZone = true
+		} else {
+			e.rawViews[it.Key.View] = it
 		}
 	}
-	if !foundZone || zoneItem.Value.IsZero() {
-		return extractedZone{}, fmt.Errorf("%w: %s", ErrZoneNotFound, zk.Zone)
+	for _, rr := range chunk.RRsets {
+		if rr.Key.Kind != store.KindRRset || !rr.Key.Zone.Equal(e.zk.Zone) {
+			continue
+		}
+		if rr.Value.IsZero() || !rr.Key.Type.Editable() {
+			continue
+		}
+		if rr.Key.View == "" {
+			e.rawDefaultSets = append(e.rawDefaultSets, rr)
+		} else if rr.Key.Type != dns.TypeSOA {
+			e.rawViewSets[rr.Key.View] = append(e.rawViewSets[rr.Key.View], rr)
+		}
+	}
+}
+
+// finish settles the default KindZone metadata, all active named views, and active RRsets
+// for both default and named views of e.zk.
+func (e *zoneExtractor) finish() (extractedZone, error) {
+	zoneItem := e.zoneItem
+	if !e.foundZone || zoneItem.Value.IsZero() {
+		return extractedZone{}, fmt.Errorf("%w: %s", ErrZoneNotFound, e.zk.Zone)
 	}
 
 	defaultFloor := zoneItem.Floor
-	defaultSets := filterAndSettleBackupRRsets(rawDefaultSets, defaultFloor, false)
+	defaultSets := filterAndSettleBackupRRsets(e.rawDefaultSets, defaultFloor, false)
+
+	// Migrate legacy pre-0008 ZoneData.RRsetMeta entries onto the restored RRsets and
+	// strip rrset_meta from KindZone so restored zones use per-RRset metadata (D-0008).
+	if hasLegacyRRsetMeta(zoneItem.Value.Data) {
+		if legacyMeta := store.ParseZoneData(zoneItem.Value.Data).RRsetMeta; len(legacyMeta) > 0 {
+			for i := range defaultSets {
+				rr := &defaultSets[i]
+				if rr.Value.Meta != nil || (rr.Value.Raw != nil && len(rr.Value.Raw.Meta) > 0) {
+					continue
+				}
+				if lm, ok := legacyMeta[store.RRsetMetaKey(rr.Key.Name, rr.Key.Type)]; ok && !lm.IsZero() {
+					cp := lm
+					rr.Value.Meta = &cp
+					if rr.Value.Raw != nil {
+						rawCopy := *rr.Value.Raw
+						rawCopy.Meta = store.EncodeRRsetMeta(cp)
+						rr.Value.Raw = &rawCopy
+					}
+				}
+			}
+		}
+		obj := map[string]json.RawMessage{}
+		if err := json.Unmarshal(zoneItem.Value.Data, &obj); err == nil {
+			delete(obj, "rrset_meta")
+			if len(obj) == 0 {
+				zoneItem.Value.Data = json.RawMessage(`{}`)
+			} else if b, merr := json.Marshal(obj); merr == nil {
+				zoneItem.Value.Data = json.RawMessage(b)
+			}
+		}
+	}
 
 	var views []extractedView
-	for vName, vItem := range rawViews {
+	for vName, vItem := range e.rawViews {
 		if vItem.Value.IsZero() {
 			continue
 		}
@@ -491,7 +582,7 @@ func extractZoneFromChunks(chunks []store.SnapshotChunk, zk store.Key) (extracte
 		}
 		views = append(views, extractedView{
 			item:   vItem,
-			rrsets: filterAndSettleBackupRRsets(rawViewSets[vName], viewFloor, true),
+			rrsets: filterAndSettleBackupRRsets(e.rawViewSets[vName], viewFloor, true),
 		})
 	}
 	slices.SortFunc(views, func(a, b extractedView) int {
@@ -566,9 +657,13 @@ func settleActiveBackupRRsets(sets []store.SnapshotRRset) []store.SnapshotRRset 
 func editItemForBackupRRset(rr store.SnapshotRRset, base store.Version) store.EditItem {
 	val := rr.Value
 	if val.RRset != nil {
-		val = store.Value{RRset: val.RRset}
+		v := store.Value{RRset: val.RRset, Meta: val.Meta}
+		if val.Raw != nil && len(val.Raw.Meta) > 0 {
+			v.Raw = &store.RawRRset{TTL: val.Raw.TTL, Data: val.Raw.Data, Meta: val.Raw.Meta}
+		}
+		val = v
 	} else if val.Raw != nil {
-		val = store.Value{Raw: val.Raw}
+		val = store.Value{Raw: val.Raw, Meta: val.Meta}
 	}
 	return store.EditItem{
 		Key:   rr.Key,
@@ -580,7 +675,7 @@ func editItemForBackupRRset(rr store.SnapshotRRset, base store.Version) store.Ed
 func estimateValueSize(v store.Value) int {
 	n := len(v.Data)
 	if v.Raw != nil {
-		n += 4
+		n += 4 + len(v.Raw.Meta)
 		for _, d := range v.Raw.Data {
 			n += len(d) + 8
 		}
@@ -588,6 +683,9 @@ func estimateValueSize(v store.Value) int {
 		n += 4
 		for r := range v.RRset.Records() {
 			n += len(r.Data) + 8
+		}
+		if v.Meta != nil && !v.Meta.IsZero() {
+			n += len(store.EncodeRRsetMeta(*v.Meta))
 		}
 	}
 	return n
@@ -690,9 +788,18 @@ func commitExistingZoneDiff(
 	}
 
 	// 2. Update default zone metadata if changed.
+	strippingLegacyMeta := hasLegacyRRsetMeta(curZone.Value.Data) && !hasLegacyRRsetMeta(ez.zone.Value.Data)
+	var deferredZoneGroup *editGroup
 	if !equalJSON(curZone.Value.Data, ez.zone.Value.Data) {
 		ei := store.EditItem{Key: zk, Base: curZone.Version, Value: ez.zone.Value}
-		groups = append(groups, editGroup{items: []store.EditItem{ei}, size: estimateEditItemSize(ei, curZone.Value)})
+		grp := editGroup{items: []store.EditItem{ei}, size: estimateEditItemSize(ei, curZone.Value)}
+		if strippingLegacyMeta && sameZoneStructuralConfig(curZone.Value.Data, ez.zone.Value.Data) {
+			// Strip legacy KindZone.rrset_meta after RRset backfill groups so multi-batch
+			// restores never transiently expose disabled RRsets.
+			deferredZoneGroup = &grp
+		} else {
+			groups = append(groups, grp)
+		}
 	}
 
 	// 3. Create missing named views and update changed named views BEFORE any view RRset edits.
@@ -842,7 +949,10 @@ func commitExistingZoneDiff(
 			// Collect puts/updates for this (view, ownerName).
 			for _, rr := range backupByOwner[vo] {
 				cur, exists := curByKey[rr.Key]
-				if exists && cur.Active && equalRRsetValue(rr.Key.Type, cur.Value, rr.Value) {
+				needsLegacyBackfill := strippingLegacyMeta && v == "" &&
+					rr.Value.Meta != nil && !rr.Value.Meta.IsZero() &&
+					(cur.Value.Raw == nil || len(cur.Value.Raw.Meta) == 0)
+				if exists && cur.Active && !needsLegacyBackfill && equalRRsetValue(rr.Key.Type, cur.Value, rr.Value) {
 					continue
 				}
 				if rr.Key.Type == dns.TypeCNAME {
@@ -884,6 +994,10 @@ func commitExistingZoneDiff(
 		}
 	}
 
+	if deferredZoneGroup != nil {
+		groups = append(groups, *deferredZoneGroup)
+	}
+
 	if len(groups) == 0 {
 		return nil, 0, nil
 	}
@@ -923,6 +1037,26 @@ func commitExistingZoneDiff(
 	return batches, applied, nil
 }
 
+func hasLegacyRRsetMeta(data json.RawMessage) bool {
+	if len(data) == 0 || !bytes.Contains(data, []byte(`"rrset_meta"`)) {
+		return false
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return false
+	}
+	_, ok := obj["rrset_meta"]
+	return ok
+}
+
+func sameZoneStructuralConfig(a, b json.RawMessage) bool {
+	za := store.ParseZoneData(a)
+	zb := store.ParseZoneData(b)
+	return store.NormalizeZoneKind(za.Kind) == store.NormalizeZoneKind(zb.Kind) &&
+		za.AliasOf == zb.AliasOf &&
+		za.Template == zb.Template
+}
+
 func equalJSON(a, b json.RawMessage) bool {
 	var ba, bb bytes.Buffer
 	if len(a) > 0 {
@@ -935,6 +1069,9 @@ func equalJSON(a, b json.RawMessage) bool {
 }
 
 func equalRRsetValue(t dns.Type, a, b store.Value) bool {
+	if !store.EqualRRsetMeta(a.Meta, b.Meta) {
+		return false
+	}
 	ra := a.Raw
 	rb := b.Raw
 	if ra == nil || rb == nil {

@@ -87,12 +87,19 @@ func ValidateFirewallRule(raw string) (string, error) {
 			if err != nil {
 				return "", fmt.Errorf("invalid firewall qname: %w", err)
 			}
+			if wild && n.IsRoot() {
+				return "", errors.New("invalid firewall qname: wildcard cannot target root")
+			}
 			hasQName = true
-			canon := strings.TrimSuffix(n.Lower().String(), ".")
-			if wild {
-				norm = append(norm, "qname:*."+canon)
+			if n.IsRoot() {
+				norm = append(norm, "qname:.")
 			} else {
-				norm = append(norm, "qname:"+canon)
+				canon := strings.TrimSuffix(n.Lower().String(), ".")
+				if wild {
+					norm = append(norm, "qname:*."+canon)
+				} else {
+					norm = append(norm, "qname:"+canon)
+				}
 			}
 		default:
 			return "", errors.New("unknown firewall clause; use cidr, qtype, or qname")

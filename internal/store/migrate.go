@@ -4,15 +4,20 @@ import (
 	"context"
 	"database/sql"
 	"embed"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 
 	sqlite3 "modernc.org/sqlite/lib"
+
+	"github.com/patrickbrandao/udns-server/internal/dns"
 )
 
 const (
@@ -103,7 +108,9 @@ func schemaVersion(ctx context.Context, db *sql.DB, known int) (int, error) {
 		return 0, ErrNotOurs
 	case version > known:
 		return 0, fmt.Errorf("%w: its schema is version %d, and this program knows up to version %d; "+
-			"use the newer program, or restore a copy made before the migration (%s or of a lower version)",
+			"use the newer program; to roll back in a multi-node group, rejoin cleanly with an empty database "+
+			"and remove the old server identity from peers; only on a standalone server (or full simultaneous group "+
+			"rollback), restore a copy made before the migration (%s or of a lower version)",
 			ErrNewerSchema, version, known, copyFile(known))
 	}
 	return version, nil
@@ -128,6 +135,16 @@ func (s *Store) migrate(ctx context.Context, from int, migrations []migration) e
 		err := s.write(ctx, func(t *txn) error {
 			if _, err := t.exec(m.sql); err != nil {
 				return err
+			}
+			if m.version == 8 && m.name == "rrset_meta" {
+				if err := migrate0008RRsetMeta(t); err != nil {
+					return err
+				}
+			}
+			if m.version == 9 && m.name == "secondary_rrsig" {
+				if err := migrate0009SecondaryRRSIG(t); err != nil {
+					return err
+				}
 			}
 			// Both are in the header of the file and part of the transaction. A PRAGMA takes
 			// no parameters.
@@ -220,6 +237,165 @@ func (s *Store) rotateExcessCopies(current int) error {
 	for _, version := range versions[:max(0, len(versions)-keptCopies)] {
 		if err := s.dir.remove(copyFile(version)); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// migrate0008RRsetMeta backfills legacy KindZone ZoneData.RRsetMeta entries into rrset.meta
+// and strips "rrset_meta" from migrated KindZone rows within the migration 0008 transaction.
+func migrate0008RRsetMeta(t *txn) error {
+	type legacyZone struct {
+		zone  []byte
+		value []byte
+	}
+	var rows []legacyZone
+	if err := t.each(
+		`SELECT zone, value FROM item
+		 WHERE kind = 'zone' AND view = '' AND account = '' AND id = ''
+		 AND value IS NOT NULL AND instr(CAST(value AS TEXT), '"rrset_meta"') > 0`,
+		nil,
+		func(scan func(...any) error) error {
+			var z, v []byte
+			if err := scan(&z, &v); err != nil {
+				return err
+			}
+			rows = append(rows, legacyZone{zone: cloneBlob(z), value: cloneBlob(v)})
+			return nil
+		},
+	); err != nil {
+		return err
+	}
+	for _, row := range rows {
+		zd := ParseZoneData(row.value)
+		for _, mk := range slices.Sorted(maps.Keys(zd.RRsetMeta)) {
+			mv := zd.RRsetMeta[mk]
+			if mv.IsZero() {
+				continue
+			}
+			owner, typ, ok := parseRRsetMetaKey(mk)
+			if !ok {
+				continue
+			}
+			encoded := EncodeRRsetMeta(mv)
+			if len(encoded) == 0 {
+				continue
+			}
+			if _, err := t.exec(
+				`UPDATE rrset SET meta = ?
+				 WHERE zone = ? AND view = '' AND name = ? AND type = ? AND value IS NOT NULL AND meta = ''`,
+				string(encoded), row.zone, nameKey(owner), int64(typ),
+			); err != nil {
+				return err
+			}
+		}
+		obj := map[string]json.RawMessage{}
+		if err := json.Unmarshal(row.value, &obj); err != nil {
+			continue
+		}
+		if _, has := obj["rrset_meta"]; !has {
+			continue
+		}
+		delete(obj, "rrset_meta")
+		var cleaned []byte
+		if len(obj) == 0 {
+			cleaned = []byte(`{}`)
+		} else {
+			var err error
+			cleaned, err = json.Marshal(obj)
+			if err != nil {
+				return err
+			}
+		}
+		if _, err := t.exec(
+			`UPDATE item SET value = ? WHERE kind = 'zone' AND zone = ? AND view = '' AND account = '' AND id = ''`,
+			cleaned, row.zone,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migrate0009SecondaryRRSIG splits legacy collapsed local_secondary_rrset RRSIG rows (where
+// covered_type = 0) into one row per covered RRtype (RFC 4034 §3.1) while recovering per-type
+// TTLs from sibling RRsets or RRSIG Original TTL fields.
+func migrate0009SecondaryRRSIG(t *txn) error {
+	type legacyRow struct {
+		zone  []byte
+		owner []byte
+		ttl   int64
+		rdata []byte
+	}
+	var rows []legacyRow
+	if err := t.each(
+		`SELECT zone, owner, ttl, rdata FROM local_secondary_rrset WHERE rrtype = ? AND covered_type = 0`,
+		[]any{int64(dns.TypeRRSIG)},
+		func(scan func(...any) error) error {
+			var z, o, rd []byte
+			var ttl int64
+			if err := scan(&z, &o, &ttl, &rd); err != nil {
+				return err
+			}
+			rows = append(rows, legacyRow{zone: cloneBlob(z), owner: cloneBlob(o), ttl: ttl, rdata: cloneBlob(rd)})
+			return nil
+		},
+	); err != nil {
+		return err
+	}
+	for _, row := range rows {
+		var rdata [][]byte
+		if err := json.Unmarshal(row.rdata, &rdata); err != nil {
+			continue
+		}
+		groups := make(map[uint16][][]byte)
+		var order []uint16
+		for _, d := range rdata {
+			var cov uint16
+			if len(d) >= 2 {
+				cov = binary.BigEndian.Uint16(d[:2])
+			}
+			if _, ok := groups[cov]; !ok {
+				order = append(order, cov)
+			}
+			groups[cov] = append(groups[cov], d)
+		}
+		if _, err := t.exec(
+			`DELETE FROM local_secondary_rrset WHERE zone = ? AND owner = ? AND rrtype = ? AND covered_type = 0`,
+			row.zone, row.owner, int64(dns.TypeRRSIG),
+		); err != nil {
+			return err
+		}
+		for _, cov := range order {
+			g := groups[cov]
+			ttl := row.ttl
+			if len(order) > 1 && cov > 0 {
+				var sibTTL int64
+				found, err := t.get(
+					`SELECT ttl FROM local_secondary_rrset WHERE zone = ? AND owner = ? AND rrtype = ? AND covered_type = 0`,
+					[]any{row.zone, row.owner, int64(cov)}, &sibTTL,
+				)
+				if err != nil {
+					return err
+				}
+				if found {
+					ttl = sibTTL
+				} else if len(g) > 0 && len(g[0]) >= 8 {
+					if origTTL := binary.BigEndian.Uint32(g[0][4:8]); origTTL <= dns.MaxTTL {
+						ttl = int64(origTTL)
+					}
+				}
+			}
+			encoded, err := json.Marshal(g)
+			if err != nil {
+				return err
+			}
+			if _, err := t.exec(`
+				INSERT INTO local_secondary_rrset (zone, owner, rrtype, covered_type, ttl, rdata)
+				VALUES (?, ?, ?, ?, ?, ?)
+			`, row.zone, row.owner, int64(dns.TypeRRSIG), int64(cov), ttl, encoded); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

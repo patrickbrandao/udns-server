@@ -65,6 +65,39 @@ func TestF13ViewPrivateAndMatchPrefix(t *testing.T) {
 	if _, ok := nilRule.MatchPrefix(netip.MustParseAddr("192.0.2.1")); ok {
 		t.Error("nil ViewRule should not match")
 	}
+	// MatchECSPrefix skips CIDRs narrower than maxBits and returns the shortest eligible match.
+	ecsRule := ViewRule{
+		Name: "pub",
+		Networks: []netip.Prefix{
+			netip.MustParsePrefix("198.51.100.0/25"),
+			netip.MustParsePrefix("198.51.100.0/24"),
+			netip.MustParsePrefix("198.51.0.0/16"),
+			netip.MustParsePrefix("2001:db8:abcd:1200::/64"),
+			netip.MustParsePrefix("2001:db8:abcd::/48"),
+		},
+	}
+	if bits, ok := ecsRule.MatchECSPrefix(netip.MustParseAddr("198.51.100.0"), 24); !ok || bits != 16 {
+		t.Errorf("MatchECSPrefix(198.51.100.0, 24) = (%d, %v), want (16, true)", bits, ok)
+	}
+	narrowOnly := ViewRule{
+		Name:     "narrow",
+		Networks: []netip.Prefix{netip.MustParsePrefix("198.51.100.0/25"), netip.MustParsePrefix("2001:db8:abcd:1200::/64")},
+	}
+	if bits, ok := narrowOnly.MatchECSPrefix(netip.MustParseAddr("198.51.100.0"), 24); ok || bits != 0 {
+		t.Errorf("MatchECSPrefix(/25 with max 24) = (%d, %v), want (0, false)", bits, ok)
+	}
+	if bits, ok := narrowOnly.MatchECSPrefix(netip.MustParseAddr("2001:db8:abcd:1200::"), 56); ok || bits != 0 {
+		t.Errorf("MatchECSPrefix(/64 with max 56) = (%d, %v), want (0, false)", bits, ok)
+	}
+	if bits, ok := ecsRule.MatchECSPrefix(netip.MustParseAddr("::ffff:198.51.100.0"), 24); !ok || bits != 16 {
+		t.Errorf("MatchECSPrefix(4in6, 24) = (%d, %v), want (16, true)", bits, ok)
+	}
+	if _, ok := ecsRule.MatchECSPrefix(netip.Addr{}, 24); ok {
+		t.Error("invalid Addr should not match MatchECSPrefix")
+	}
+	if _, ok := nilRule.MatchECSPrefix(netip.MustParseAddr("198.51.100.0"), 24); ok {
+		t.Error("nil ViewRule should not match MatchECSPrefix")
+	}
 	if (ServedSnapshot{}).ECSEnabled(name("example.com.")) {
 		t.Error("zero ServedSnapshot should report ECSEnabled=false")
 	}

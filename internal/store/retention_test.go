@@ -971,20 +971,12 @@ func TestRetentionProtectsFutureReservesAndData(t *testing.T) {
 			t.Fatalf("future reserve was deleted (count=%d)", got)
 		}
 
-		// Defense-in-depth: direct purgeReserves with floor removes only zone_created < floor.
+		// Defense-in-depth: direct deleteOwnerPreFloorReserves with floor removes only zone_created < floor.
 		if err := s.update(ctx, func(tx *txn) error {
-			var r RetentionReport
-			return purgeReserves(
-				tx,
-				VersionAt(srv.clock),
-				[]purgedZoneKey{{zone: nameKey(zk.Zone), view: "", floor: floor}},
-				nil,
-				func(Version) bool { return true },
-				func(Version) bool { return false },
-				&r,
-			)
+			_, err := deleteOwnerPreFloorReserves(tx, KindZone, nameKey(zk.Zone), "", "", floor)
+			return err
 		}); err != nil {
-			t.Fatalf("purgeReserves: %v", err)
+			t.Fatalf("deleteOwnerPreFloorReserves: %v", err)
 		}
 		if got := countTableRows(t, s, "SELECT count(*) FROM reserve WHERE zone = ? AND zone_created < ?", nameKey(zk.Zone), floor.bytes()); got != 0 {
 			t.Fatalf("old-generation reserve was not removed (count=%d)", got)
@@ -1078,20 +1070,12 @@ func TestRetentionProtectsFutureReservesAndData(t *testing.T) {
 			t.Fatalf("future named-view reserve was deleted (count=%d)", got)
 		}
 
-		// Defense-in-depth: direct purgeReserves for view deletes only zone_created < floor.
+		// Defense-in-depth: direct deleteOwnerPreFloorReserves for view deletes only zone_created < floor.
 		if err := s.update(ctx, func(tx *txn) error {
-			var r RetentionReport
-			return purgeReserves(
-				tx,
-				VersionAt(srv.clock),
-				[]purgedZoneKey{{zone: nameKey(z), view: "eu", floor: floor}},
-				nil,
-				func(Version) bool { return true },
-				func(Version) bool { return false },
-				&r,
-			)
+			_, err := deleteOwnerPreFloorReserves(tx, KindZone, nameKey(z), "eu", "", floor)
+			return err
 		}); err != nil {
-			t.Fatalf("purgeReserves(view): %v", err)
+			t.Fatalf("deleteOwnerPreFloorReserves(view): %v", err)
 		}
 		if got := countTableRows(t, s, "SELECT count(*) FROM reserve WHERE zone = ? AND view = 'eu' AND zone_created < ?", nameKey(z), floor.bytes()); got != 0 {
 			t.Fatalf("old named-view reserve not deleted (count=%d)", got)
@@ -1164,20 +1148,12 @@ func TestRetentionProtectsFutureReservesAndData(t *testing.T) {
 			t.Fatalf("future account reserve was deleted (count=%d)", got)
 		}
 
-		// Defense-in-depth: direct purgeReserves for account deletes only account_created < floor.
+		// Defense-in-depth: direct deleteOwnerPreFloorReserves for account deletes only account_created < floor.
 		if err := s.update(ctx, func(tx *txn) error {
-			var r RetentionReport
-			return purgeReserves(
-				tx,
-				VersionAt(srv.clock),
-				nil,
-				[]purgedAccountKey{{account: "future-acc", floor: floor}},
-				func(Version) bool { return true },
-				func(Version) bool { return false },
-				&r,
-			)
+			_, err := deleteOwnerPreFloorReserves(tx, KindAccount, nil, "", "future-acc", floor)
+			return err
 		}); err != nil {
-			t.Fatalf("purgeReserves(account): %v", err)
+			t.Fatalf("deleteOwnerPreFloorReserves(account): %v", err)
 		}
 		if got := countTableRows(t, s, "SELECT count(*) FROM reserve WHERE account = 'future-acc' AND account_created < ?", floor.bytes()); got != 0 {
 			t.Fatalf("old account reserve not deleted (count=%d)", got)
@@ -1298,5 +1274,109 @@ func TestRetentionBatchHLCFloor(t *testing.T) {
 	}
 	if got := countTableRows(t, a.Store, "SELECT count(*) FROM batch WHERE version = ?", rRec.Version.bytes()); got != 0 {
 		t.Fatalf("zone history batch %s not purged at +91d", rRec.Version)
+	}
+}
+
+func TestRetentionPurgeOrphanZoneViewsWithItemsRRsetsAndReserves(t *testing.T) {
+	ctx := t.Context()
+	t0 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	s := newServer(t)
+	s.clock = t0
+
+	z := name("orphan-view.example.")
+	zCreate := s.commit(t, newZone("orphan-view.example.")...)
+	viewKey := ZoneViewKey(z, "eu")
+	s.clock = t0.Add(time.Minute)
+	vCreate := s.commit(t,
+		EditItem{Key: viewKey, Value: Value{Data: []byte(`{"priority":10,"networks":["192.0.2.0/24"]}`)}},
+		EditItem{
+			Key:   Key{Kind: KindRRset, Zone: z, View: "eu", Name: name("a.orphan-view.example."), Type: dns.TypeA},
+			Value: rr("orphan-view.example.", "a", dns.TypeA, "192.0.2.1").Value,
+		},
+	)
+	// Delete default zone (leaving view tombstone / orphan rows).
+	s.clock = t0.Add(2 * time.Minute)
+	s.commit(t, EditItem{Key: ZoneKey(z)})
+
+	// Plant an orphan RRset, orphan item, and orphan reserve row under view="eu" (as can happen
+	// after concurrent edits across partitioned peers) to exercise all three scans and deletes
+	// of purgeOrphanZoneViews.
+	orphanVer := Version{Time: milliseconds(t0.Add(time.Minute)), Server: s.ServerID()}
+	if err := s.update(ctx, func(tx *txn) error {
+		if _, err := tx.exec(`INSERT OR REPLACE INTO rrset (zone, view, name, type, version, value, meta, zone_created, active)
+			VALUES (?, 'eu', ?, ?, ?, NULL, '', ?, 0)`,
+			nameKey(z), nameKey(name("orphan.orphan-view.example.")), dns.TypeA, orphanVer.bytes(), zCreate.Version.bytes()); err != nil {
+			return err
+		}
+		if _, err := tx.exec(`INSERT OR REPLACE INTO reserve (zone, view, name, type, kind, account, id, version, value, meta, private, private_missing, zone_created, account_created)
+			VALUES (?, 'eu', ?, ?, 'rrset', '', '', ?, ?, '', NULL, 0, ?, zeroblob(16))`,
+			nameKey(z), nameKey(name("ores.orphan-view.example.")), dns.TypeA, orphanVer.bytes(), []byte{0}, vCreate.Version.bytes()); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Protected version blocks orphan view purge even after retention.sync_min.
+	s.clock = t0.Add(10 * 24 * time.Hour)
+	rep, err := s.Purge(ctx, RetentionOptions{ProtectedBatches: map[Version]struct{}{orphanVer: {}}})
+	if err != nil {
+		t.Fatalf("Purge with protected orphan: %v", err)
+	}
+	if countTableRows(t, s.Store, "SELECT count(*) FROM rrset WHERE zone = ? AND view = 'eu'", nameKey(z)) == 0 {
+		t.Fatalf("protected orphan RRset was purged prematurely: %+v", rep)
+	}
+
+	// Specifically block at the orphan-RRset scan (item passes, rrset is newer than cutoff).
+	freshRRVer := Version{Time: milliseconds(t0.Add(9 * 24 * time.Hour)), Server: s.ServerID()}
+	if err := s.update(ctx, func(tx *txn) error {
+		_, err := tx.exec("UPDATE rrset SET version = ? WHERE zone = ? AND view = 'eu'", freshRRVer.bytes(), nameKey(z))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Purge(ctx, RetentionOptions{}); err != nil {
+		t.Fatalf("Purge with fresh orphan rrset: %v", err)
+	}
+	if countTableRows(t, s.Store, "SELECT count(*) FROM rrset WHERE zone = ? AND view = 'eu'", nameKey(z)) == 0 {
+		t.Fatal("fresh orphan RRset was purged prematurely")
+	}
+	// Now age RRset back past cutoff and mark orphan reserve as private_missing=1 to hit the reserve scan guard.
+	if err := s.update(ctx, func(tx *txn) error {
+		if _, err := tx.exec("UPDATE rrset SET version = ? WHERE zone = ? AND view = 'eu'", orphanVer.bytes(), nameKey(z)); err != nil {
+			return err
+		}
+		_, err := tx.exec("UPDATE reserve SET private_missing = 1 WHERE zone = ? AND view = 'eu'", nameKey(z))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Purge(ctx, RetentionOptions{}); err != nil {
+		t.Fatalf("Purge with missing-private orphan reserve: %v", err)
+	}
+	if countTableRows(t, s.Store, "SELECT count(*) FROM rrset WHERE zone = ? AND view = 'eu'", nameKey(z)) == 0 {
+		t.Fatal("orphan view with missing-private reserve was purged prematurely")
+	}
+
+	// Remove the blocking reserve and verify all orphan rows purge cleanly.
+	if err := s.update(ctx, func(tx *txn) error {
+		_, err := tx.exec("DELETE FROM reserve WHERE zone = ? AND view = 'eu'", nameKey(z))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rep, err = s.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("Purge orphan view rows: %v", err)
+	}
+	if rep.Tombstones == 0 {
+		t.Fatalf("expected Tombstones > 0 after purging orphan view rows, got %+v", rep)
+	}
+	if got := countTableRows(t, s.Store, "SELECT count(*) FROM rrset WHERE zone = ? AND view = 'eu'", nameKey(z)); got != 0 {
+		t.Fatalf("remaining orphan view rrsets = %d, want 0", got)
+	}
+	if got := countTableRows(t, s.Store, "SELECT count(*) FROM item WHERE zone = ? AND view = 'eu'", nameKey(z)); got != 0 {
+		t.Fatalf("remaining orphan view items = %d, want 0", got)
 	}
 }

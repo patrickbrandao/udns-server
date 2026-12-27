@@ -589,3 +589,205 @@ func TestDNSTAPStalledCollectorNonBlockingAndDrops(t *testing.T) {
 			ds.Written, ds.Dropped, ds.Failed, total)
 	}
 }
+
+func TestAudit081DNSTAPShutdownIngressRaceAndSettleAccounting(t *testing.T) {
+	// Stalled collector that accepts connection but never reads fstrm handshake so all queued
+	// events stay pending when Shutdown settles on a short deadline.
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	accepted := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+	defer func() {
+		for {
+			select {
+			case c := <-accepted:
+				_ = c.Close()
+			default:
+				return
+			}
+		}
+	}()
+
+	opts := Options{
+		Server:        "ns1",
+		Level:         LevelInfo,
+		Service:       []Destination{DestStdout},
+		Query:         []Destination{DestDNSTAP},
+		Stdout:        io.Discard,
+		DNSTAP:        DNSTAPOptions{Address: "tcp://" + ln.Addr().String()},
+		syslogTimeout: 2 * time.Second,
+	}
+	logger, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := DNSTAPEvent{
+		Transport:    "udp",
+		Client:       netip.MustParseAddr("192.0.2.10"),
+		Port:         53000,
+		QueryTime:    time.Now().UTC(),
+		ResponseTime: time.Now().UTC(),
+		QueryWire:    []byte{0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+		ResponseWire: []byte{0, 1, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+	}
+
+	const preEvents = 25
+	for range preEvents {
+		logger.LogDNSTAP(ev)
+	}
+
+	// Concurrently fire post-shutdown LogDNSTAP calls while Shutdown closes ingress and settles.
+	// Previously post-closed dropped++ corrupted settle()'s (received - counted) calculation
+	// and LogDNSTAP could race past l.closed into w.ch after stop/settle.
+	const postGoroutines = 8
+	const postPerG = 10
+	var wg sync.WaitGroup
+	startCh := make(chan struct{})
+	for range postGoroutines {
+		wg.Go(func() {
+			<-startCh
+			for range postPerG {
+				logger.LogDNSTAP(ev)
+			}
+		})
+	}
+	close(startCh)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	_ = logger.Shutdown(ctx)
+	wg.Wait()
+
+	// Fire additional calls strictly after Shutdown settled.
+	const strictPost = 15
+	for range strictPost {
+		logger.LogDNSTAP(ev)
+	}
+
+	st := logger.Stats()
+	var ds *DestinationStats
+	for i := range st.Destinations {
+		if st.Destinations[i].Destination == DestDNSTAP {
+			ds = &st.Destinations[i]
+		}
+	}
+	if ds == nil {
+		t.Fatal("missing dnstap destination stats")
+	}
+	wantTotal := uint64(preEvents + postGoroutines*postPerG + strictPost)
+	if got := ds.Written + ds.Dropped + ds.Failed; got != wantTotal {
+		t.Fatalf("DNSTAP accounting mismatch: written(%d)+dropped(%d)+failed(%d) = %d, want exact %d",
+			ds.Written, ds.Dropped, ds.Failed, got, wantTotal)
+	}
+}
+
+func TestAudit103EncodeDNSZoneWireRFC1035Escapes(t *testing.T) {
+	cases := []struct {
+		name   string
+		in     string
+		want   []byte
+		wantOK bool
+	}{
+		{
+			name:   "root",
+			in:     ".",
+			want:   []byte{0},
+			wantOK: true,
+		},
+		{
+			name:   "plain uppercase",
+			in:     "Example.COM.",
+			want:   []byte{7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0},
+			wantOK: true,
+		},
+		{
+			name:   "escaped dot in label",
+			in:     `a\.b.example.`,
+			want:   []byte{3, 'a', '.', 'b', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0},
+			wantOK: true,
+		},
+		{
+			name:   "escaped decimal space",
+			in:     `a\032b.example.`,
+			want:   []byte{3, 'a', ' ', 'b', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0},
+			wantOK: true,
+		},
+		{
+			name:   "escaped backslash and uppercase",
+			in:     `A\\B.Example.`,
+			want:   []byte{3, 'a', '\\', 'b', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0},
+			wantOK: true,
+		},
+		{
+			name:   "escaped decimal uppercase lowercased",
+			in:     `a\065b.example.`,
+			want:   []byte{3, 'a', 'a', 'b', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0},
+			wantOK: true,
+		},
+		{
+			name:   "escaped trailing dot before root dot",
+			in:     `a\..`,
+			want:   []byte{2, 'a', '.', 0},
+			wantOK: true,
+		},
+		{
+			name:   "escaped binary null and high byte",
+			in:     `\000\255.example.`,
+			want:   []byte{2, 0x00, 0xff, 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0},
+			wantOK: true,
+		},
+		{
+			name:   "empty rejected",
+			in:     "",
+			wantOK: false,
+		},
+		{
+			name:   "empty label rejected",
+			in:     "a..example.",
+			wantOK: false,
+		},
+		{
+			name:   "decimal out of range rejected",
+			in:     `a\256b.example.`,
+			wantOK: false,
+		},
+		{
+			name:   "truncated decimal escape rejected",
+			in:     `a\03.example.`,
+			wantOK: false,
+		},
+		{
+			name:   "dangling backslash rejected",
+			in:     `a\`,
+			wantOK: false,
+		},
+		{
+			name:   "unescaped space rejected",
+			in:     `a b.example.`,
+			wantOK: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := encodeDNSZoneWire(tc.in)
+			if ok != tc.wantOK {
+				t.Fatalf("encodeDNSZoneWire(%q) ok=%v, want %v (got=%x)", tc.in, ok, tc.wantOK, got)
+			}
+			if ok && !bytes.Equal(got, tc.want) {
+				t.Fatalf("encodeDNSZoneWire(%q) = %x, want %x", tc.in, got, tc.want)
+			}
+		})
+	}
+}

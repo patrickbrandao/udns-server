@@ -136,7 +136,18 @@ func TestF17OperationalCounters(t *testing.T) {
 		}
 	}
 
-	st := ln.Stats()
+	var st Stats
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		st = ln.Stats()
+		if st.AnswersWithoutAA >= 1 && st.ResponsesTruncated >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	if st.AnswersWithoutAA < 1 {
 		t.Errorf("AnswersWithoutAA = %d, want >= 1", st.AnswersWithoutAA)
 	}

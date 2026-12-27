@@ -164,13 +164,17 @@ export function SelectField({
 interface CheckboxProps {
   label: Phrase;
   hint?: Phrase;
+  error?: Phrase;
   checked: boolean;
   onChange: (checked: boolean) => void;
   disabled?: boolean;
 }
 
-export function Checkbox({ label, hint, checked, onChange, disabled }: CheckboxProps) {
+export function Checkbox({ label, hint, error, checked, onChange, disabled }: CheckboxProps) {
   const id = useId();
+  const described = [hint !== undefined && `${id}-hint`, error !== undefined && `${id}-error`]
+    .filter(Boolean)
+    .join(" ");
   return (
     <div className="check">
       <input
@@ -178,12 +182,18 @@ export function Checkbox({ label, hint, checked, onChange, disabled }: CheckboxP
         id={id}
         checked={checked}
         disabled={disabled}
-        aria-describedby={hint === undefined ? undefined : `${id}-hint`}
+        aria-describedby={described === "" ? undefined : described}
+        aria-invalid={error === undefined ? undefined : true}
         onChange={(e) => {
           onChange(e.target.checked);
         }}
       />
       <label htmlFor={id}>{phrase(label)}</label>
+      {error !== undefined && (
+        <p id={`${id}-error`} className="field-error">
+          {phrase(error)}
+        </p>
+      )}
       {hint !== undefined && (
         <p id={`${id}-hint`} className="field-hint">
           {phrase(hint)}

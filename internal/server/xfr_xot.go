@@ -10,10 +10,25 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
 const xotIdleTimeout = 30 * time.Second
+
+func isXoTFirstFrameRetryErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	return false
+}
 
 type xotPoolKey struct {
 	address    string
@@ -34,33 +49,51 @@ type xotDialCall struct {
 type xotConnPool struct {
 	tm *TransferManager
 
-	mu      sync.Mutex
-	conns   map[xotPoolKey]*xotMuxConn
-	dialing map[xotPoolKey]*xotDialCall
-	closed  bool
-	dialed  atomic.Uint64 // number of physical TLS connections dialed (for tests/observability)
-	reused  atomic.Uint64 // number of exchanges multiplexed over an existing connection
+	mu       sync.Mutex
+	conns    map[xotPoolKey]*xotMuxConn
+	allConns map[*xotMuxConn]struct{}
+	dialing  map[xotPoolKey]*xotDialCall
+	closed   bool
+	dialed   atomic.Uint64 // number of physical TLS connections dialed (for tests/observability)
+	reused   atomic.Uint64 // number of exchanges multiplexed over an existing connection
 }
 
 func newXoTConnPool(tm *TransferManager) *xotConnPool {
 	return &xotConnPool{
-		tm:      tm,
-		conns:   make(map[xotPoolKey]*xotMuxConn),
-		dialing: make(map[xotPoolKey]*xotDialCall),
+		tm:       tm,
+		conns:    make(map[xotPoolKey]*xotMuxConn),
+		allConns: make(map[*xotMuxConn]struct{}),
+		dialing:  make(map[xotPoolKey]*xotDialCall),
 	}
 }
 
 func (p *xotConnPool) closeAll() {
 	p.mu.Lock()
 	p.closed = true
-	list := make([]*xotMuxConn, 0, len(p.conns))
+	seen := make(map[*xotMuxConn]struct{}, len(p.conns)+len(p.allConns))
+	list := make([]*xotMuxConn, 0, len(p.conns)+len(p.allConns))
 	for k, c := range p.conns {
-		list = append(list, c)
+		if _, ok := seen[c]; !ok {
+			seen[c] = struct{}{}
+			list = append(list, c)
+		}
 		delete(p.conns, k)
+	}
+	for c := range p.allConns {
+		if _, ok := seen[c]; !ok {
+			seen[c] = struct{}{}
+			list = append(list, c)
+		}
+		delete(p.allConns, c)
 	}
 	p.mu.Unlock()
 	for _, c := range list {
 		c.shutdown(io.EOF)
+		if c.readDone != nil {
+			<-c.readDone
+		} else {
+			<-c.done
+		}
 	}
 }
 
@@ -72,12 +105,25 @@ func (p *xotConnPool) remove(key xotPoolKey, mc *xotMuxConn) {
 	p.mu.Unlock()
 }
 
+func (p *xotConnPool) onReadLoopExit(mc *xotMuxConn) {
+	p.mu.Lock()
+	if cur, ok := p.conns[mc.key]; ok && cur == mc {
+		delete(p.conns, mc.key)
+	}
+	delete(p.allConns, mc)
+	p.mu.Unlock()
+}
+
 // startExchange sends reqWire over a pooled multiplexed XoT connection (dialing one if needed)
 // and returns an xotExchange yielding all demultiplexed response frames matching its DNS ID.
 // Note: reqWire already has its DNS message ID (and optional TSIG signature computed over that ID);
 // if that ID is already in flight on the existing connection, a fresh connection is dialed instead
 // of mutating a TSIG-signed header.
 func (p *xotConnPool) startExchange(ctx context.Context, address string, port int, sni, certSHA256 string, reqWire []byte) (*xotExchange, error) {
+	return p.startExchangeOpt(ctx, address, port, sni, certSHA256, reqWire, true)
+}
+
+func (p *xotConnPool) startExchangeOpt(ctx context.Context, address string, port int, sni, certSHA256 string, reqWire []byte, allowRetry bool) (*xotExchange, error) {
 	if len(reqWire) < headerLen {
 		return nil, errors.New("short XoT request")
 	}
@@ -92,8 +138,9 @@ func (p *xotConnPool) startExchange(ctx context.Context, address string, port in
 		if err != nil {
 			return nil, err
 		}
-		exch, idBusy, err := mc.send(id, reqWire)
+		exch, idBusy, writeAttempted, err := mc.sendWithMeta(id, reqWire)
 		if err == nil {
+			exch.reused = isReused
 			if isReused {
 				p.reused.Add(1)
 			}
@@ -105,7 +152,7 @@ func (p *xotConnPool) startExchange(ctx context.Context, address string, port in
 			if err2 != nil {
 				return nil, err2
 			}
-			exch2, _, err2 := mc2.send(id, reqWire)
+			exch2, _, _, err2 := mc2.sendWithMeta(id, reqWire)
 			if err2 != nil {
 				mc2.shutdown(err2)
 				return nil, err2
@@ -113,10 +160,11 @@ func (p *xotConnPool) startExchange(ctx context.Context, address string, port in
 			exch2.ownConn = true
 			return exch2, nil
 		}
-		// Existing pooled connection died before/during write -> evict and retry once on a fresh dial.
+		// Existing pooled connection died before/during write -> evict and retry once on a fresh dial
+		// when safe (never retry after writing a non-idempotent request such as ForwardUpdate).
 		p.remove(key, mc)
 		mc.shutdown(err)
-		if !isReused || attempt == 1 {
+		if !isReused || attempt == 1 || (writeAttempted && !allowRetry) {
 			return nil, err
 		}
 	}
@@ -153,21 +201,66 @@ func (p *xotConnPool) getOrDial(ctx context.Context, key xotPoolKey) (*xotMuxCon
 		p.dialing[key] = call
 		p.mu.Unlock()
 
-		mc, err := p.dialOne(ctx, key, true)
-		call.mc = mc
-		call.err = err
-		p.mu.Lock()
-		delete(p.dialing, key)
-		p.mu.Unlock()
-		close(call.done)
-		if err != nil {
+		// Decouple TCP/TLS dial lifecycle from this caller's ctx via cancelOnShutdown so one
+		// caller canceling cannot poison a shared dial for other waiters, while still respecting
+		// this caller's wait timeout and manager shutdown.
+		dialTimeout := p.tm.timeout
+		if dialTimeout <= 0 {
+			dialTimeout = defaultTransferTimeout
+		}
+		p.tm.mu.Lock()
+		if p.tm.closed {
+			p.tm.mu.Unlock()
+			err := errors.New("transfer manager closed")
+			call.err = err
+			p.mu.Lock()
+			delete(p.dialing, key)
+			p.mu.Unlock()
+			close(call.done)
 			return nil, false, err
 		}
-		return mc, false, nil
+		p.tm.wg.Add(1)
+		p.tm.mu.Unlock()
+
+		dialBase := context.WithoutCancel(ctx)
+		go func() {
+			defer p.tm.wg.Done()
+			dialCtx, shutdownCancel := p.tm.cancelOnShutdown(dialBase)
+			defer shutdownCancel()
+			dialCtx, timeoutCancel := context.WithTimeout(dialCtx, dialTimeout)
+			defer timeoutCancel()
+
+			mc, err := p.dialOne(dialCtx, key, true)
+			call.mc = mc
+			call.err = err
+			p.mu.Lock()
+			delete(p.dialing, key)
+			p.mu.Unlock()
+			close(call.done)
+		}()
+
+		select {
+		case <-call.done:
+			if call.err != nil {
+				return nil, false, call.err
+			}
+			if call.mc != nil && !call.mc.isDead() {
+				return call.mc, false, nil
+			}
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
 	}
 }
 
 func (p *xotConnPool) dialOne(ctx context.Context, key xotPoolKey, installInPool bool) (*xotMuxConn, error) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, errors.New("transfer manager closed")
+	}
+	p.mu.Unlock()
+
 	tlsCfg := p.tm.buildClientTLSConfig(key.address, key.sni, key.certSHA256, []string{"dot"}, tls.VersionTLS12)
 	d := tls.Dialer{Config: tlsCfg}
 	hostPort := net.JoinHostPort(key.address, strconv.Itoa(key.port))
@@ -177,29 +270,39 @@ func (p *xotConnPool) dialOne(ctx context.Context, key xotPoolKey, installInPool
 	}
 	p.dialed.Add(1)
 	mc := &xotMuxConn{
-		pool:    p,
-		key:     key,
-		conn:    raw,
-		pending: make(map[uint16]chan []byte),
-		done:    make(chan struct{}),
+		pool:     p,
+		key:      key,
+		conn:     raw,
+		pending:  make(map[uint16]*xotPending),
+		done:     make(chan struct{}),
+		readDone: make(chan struct{}),
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_ = raw.Close()
+		return nil, errors.New("transfer manager closed")
 	}
 	if installInPool {
-		p.mu.Lock()
-		if p.closed {
-			p.mu.Unlock()
-			_ = raw.Close()
-			return nil, errors.New("transfer manager closed")
-		}
 		if existing, ok := p.conns[key]; ok && !existing.isDead() {
 			p.mu.Unlock()
 			_ = raw.Close()
 			return existing, nil
 		}
 		p.conns[key] = mc
-		p.mu.Unlock()
 	}
+	if p.allConns == nil {
+		p.allConns = make(map[*xotMuxConn]struct{})
+	}
+	p.allConns[mc] = struct{}{}
+	p.mu.Unlock()
 	go mc.readLoop()
 	return mc, nil
+}
+
+type xotPending struct {
+	ch     chan []byte
+	closed chan struct{}
 }
 
 type xotMuxConn struct {
@@ -209,11 +312,12 @@ type xotMuxConn struct {
 
 	writeMu sync.Mutex
 
-	mu      sync.Mutex
-	pending map[uint16]chan []byte
-	dead    bool
-	err     error
-	done    chan struct{}
+	mu       sync.Mutex
+	pending  map[uint16]*xotPending
+	dead     bool
+	err      error
+	done     chan struct{}
+	readDone chan struct{}
 }
 
 func (mc *xotMuxConn) isDead() bool {
@@ -224,7 +328,15 @@ func (mc *xotMuxConn) isDead() bool {
 }
 
 func (mc *xotMuxConn) send(id uint16, reqWire []byte) (exch *xotExchange, idBusy bool, err error) {
-	ch := make(chan []byte, 64)
+	exch, idBusy, _, err = mc.sendWithMeta(id, reqWire)
+	return exch, idBusy, err
+}
+
+func (mc *xotMuxConn) sendWithMeta(id uint16, reqWire []byte) (exch *xotExchange, idBusy, writeAttempted bool, err error) {
+	entry := &xotPending{
+		ch:     make(chan []byte, 64),
+		closed: make(chan struct{}),
+	}
 	mc.mu.Lock()
 	if mc.dead {
 		err = mc.err
@@ -232,13 +344,17 @@ func (mc *xotMuxConn) send(id uint16, reqWire []byte) (exch *xotExchange, idBusy
 			err = io.EOF
 		}
 		mc.mu.Unlock()
-		return nil, false, err
+		return nil, false, false, err
 	}
 	if _, exists := mc.pending[id]; exists {
 		mc.mu.Unlock()
-		return nil, true, errors.New("DNS ID already in flight on XoT connection")
+		return nil, true, false, errors.New("DNS ID already in flight on XoT connection")
 	}
-	mc.pending[id] = ch
+	wasEmpty := len(mc.pending) == 0
+	mc.pending[id] = entry
+	if wasEmpty && mc.pool != nil && mc.pool.tm != nil && mc.pool.tm.timeout > 0 {
+		_ = mc.conn.SetReadDeadline(time.Now().Add(mc.pool.tm.timeout))
+	}
 	mc.mu.Unlock()
 
 	mc.writeMu.Lock()
@@ -250,18 +366,35 @@ func (mc *xotMuxConn) send(id uint16, reqWire []byte) (exch *xotExchange, idBusy
 		mc.mu.Lock()
 		delete(mc.pending, id)
 		mc.mu.Unlock()
-		return nil, false, werr
+		close(entry.closed)
+		return nil, false, true, werr
 	}
-	return &xotExchange{mc: mc, id: id, ch: ch}, false, nil
+	return &xotExchange{mc: mc, id: id, entry: entry}, false, true, nil
 }
 
 func (mc *xotMuxConn) readLoop() {
 	defer func() {
-		mc.pool.remove(mc.key, mc)
+		if mc.pool != nil {
+			mc.pool.onReadLoopExit(mc)
+		}
 		_ = mc.conn.Close()
+		if mc.readDone != nil {
+			close(mc.readDone)
+		}
 	}()
 	for {
-		_ = mc.conn.SetReadDeadline(time.Now().Add(xotIdleTimeout))
+		mc.mu.Lock()
+		if mc.dead {
+			mc.mu.Unlock()
+			return
+		}
+		readTimeout := xotIdleTimeout
+		if len(mc.pending) > 0 && mc.pool != nil && mc.pool.tm != nil && mc.pool.tm.timeout > 0 {
+			readTimeout = mc.pool.tm.timeout
+		}
+		_ = mc.conn.SetReadDeadline(time.Now().Add(readTimeout))
+		mc.mu.Unlock()
+
 		msg, err := readFramedDNS(mc.conn)
 		if err != nil {
 			mc.shutdown(err)
@@ -272,13 +405,14 @@ func (mc *xotMuxConn) readLoop() {
 		}
 		id := binary.BigEndian.Uint16(msg[0:2])
 		mc.mu.Lock()
-		ch := mc.pending[id]
+		entry := mc.pending[id]
 		mc.mu.Unlock()
-		if ch == nil {
+		if entry == nil {
 			continue
 		}
 		select {
-		case ch <- msg:
+		case entry.ch <- msg:
+		case <-entry.closed:
 		case <-mc.done:
 			return
 		}
@@ -294,10 +428,7 @@ func (mc *xotMuxConn) shutdown(err error) {
 	mc.dead = true
 	mc.err = err
 	close(mc.done)
-	for id, ch := range mc.pending {
-		close(ch)
-		delete(mc.pending, id)
-	}
+	clear(mc.pending)
 	mc.mu.Unlock()
 	_ = mc.conn.Close()
 }
@@ -305,24 +436,47 @@ func (mc *xotMuxConn) shutdown(err error) {
 type xotExchange struct {
 	mc      *xotMuxConn
 	id      uint16
-	ch      chan []byte
+	entry   *xotPending
 	ownConn bool
+	reused  bool
 	once    sync.Once
 }
 
+func (e *xotExchange) invalidate(err error) {
+	if e == nil || e.mc == nil {
+		return
+	}
+	if e.mc.pool != nil {
+		e.mc.pool.remove(e.mc.key, e.mc)
+	}
+	e.mc.shutdown(err)
+}
+
 func (e *xotExchange) nextFrame(ctx context.Context) ([]byte, error) {
+	// Deliver any frame already buffered before reporting close or connection EOF.
 	select {
-	case msg, ok := <-e.ch:
-		if !ok {
-			e.mc.mu.Lock()
-			err := e.mc.err
-			e.mc.mu.Unlock()
-			if err == nil {
-				err = io.EOF
-			}
-			return nil, err
-		}
+	case msg := <-e.entry.ch:
 		return msg, nil
+	default:
+	}
+	select {
+	case msg := <-e.entry.ch:
+		return msg, nil
+	case <-e.entry.closed:
+		return nil, io.EOF
+	case <-e.mc.done:
+		select {
+		case msg := <-e.entry.ch:
+			return msg, nil
+		default:
+		}
+		e.mc.mu.Lock()
+		err := e.mc.err
+		e.mc.mu.Unlock()
+		if err == nil {
+			err = io.EOF
+		}
+		return nil, err
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -332,7 +486,11 @@ func (e *xotExchange) close() {
 	e.once.Do(func() {
 		e.mc.mu.Lock()
 		delete(e.mc.pending, e.id)
+		if !e.mc.dead && len(e.mc.pending) == 0 {
+			_ = e.mc.conn.SetReadDeadline(time.Now().Add(xotIdleTimeout))
+		}
 		e.mc.mu.Unlock()
+		close(e.entry.closed)
 		if e.ownConn {
 			e.mc.shutdown(io.EOF)
 		}

@@ -1,9 +1,12 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strings"
@@ -20,16 +23,114 @@ type form struct {
 	findings []finding
 }
 
+// maxObjectFields bounds how many keys any JSON object in an API request may contain.
+// Every request schema has at most 15 fields, so 64 leaves ample headroom while preventing
+// wide-object memory amplification (~13 MiB per 1 MiB body of short distinct keys).
+const maxObjectFields = 64
+
+var (
+	errInvalidJSON   = errors.New("invalid JSON")
+	errTooManyFields = errors.New("too many object fields")
+	errNotObject     = errors.New("not a JSON object")
+	errDuplicateKey  = errors.New("duplicate object key")
+)
+
+// validateJSON validates raw according to RFC 7493 (UTF-8, syntax, single top-level value,
+// unique object member names) while aborting immediately if any JSON object at any nesting
+// depth exceeds maxFields members.
+func validateJSON(raw []byte, maxFields int) (tooManyDepth int, err error) {
+	dec := jsontext.NewDecoder(bytes.NewBuffer(raw))
+	topLevel := 0
+	for {
+		_, err := dec.ReadToken()
+		if errors.Is(err, io.EOF) {
+			if topLevel != 1 {
+				return 0, errInvalidJSON
+			}
+			return 0, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		if topLevel > 0 {
+			return 0, errInvalidJSON
+		}
+		depth := dec.StackDepth()
+		if depth == 0 {
+			topLevel++
+			continue
+		}
+		if kind, length := dec.StackIndex(depth); kind == '{' && length > int64(maxFields)*2 {
+			if !jsontext.Value(raw).IsValid(jsontext.AllowDuplicateNames(true)) {
+				return 0, errInvalidJSON
+			}
+			return depth, errTooManyFields
+		}
+	}
+}
+
+// readJSONObject decodes a single JSON object into a map of raw field values, aborting if it
+// exceeds maxFields members. Duplicate top-level keys are always rejected; when allowNestedDup
+// is false, duplicate keys inside nested values are also rejected by the decoder.
+func readJSONObject(raw jsontext.Value, maxFields int, allowNestedDup bool) (map[string]jsontext.Value, error) {
+	if raw.Kind() != '{' {
+		return nil, errNotObject
+	}
+	var dec *jsontext.Decoder
+	if allowNestedDup {
+		dec = jsontext.NewDecoder(bytes.NewBuffer(raw), jsontext.AllowDuplicateNames(true))
+	} else {
+		dec = jsontext.NewDecoder(bytes.NewBuffer(raw))
+	}
+	if tok, err := dec.ReadToken(); err != nil || tok.Kind() != '{' {
+		return nil, errNotObject
+	}
+	fields := map[string]jsontext.Value{}
+	for dec.PeekKind() != '}' {
+		if len(fields) >= maxFields {
+			return nil, errTooManyFields
+		}
+		keyTok, err := dec.ReadToken()
+		if err != nil || keyTok.Kind() != '"' {
+			return nil, errNotObject
+		}
+		key := keyTok.String()
+		if _, dup := fields[key]; dup {
+			return nil, errDuplicateKey
+		}
+		val, err := dec.ReadValue()
+		if err != nil {
+			return nil, errNotObject
+		}
+		fields[key] = bytes.Clone(val)
+	}
+	if tok, err := dec.ReadToken(); err != nil || tok.Kind() != '}' {
+		return nil, errNotObject
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		return nil, errNotObject
+	}
+	return fields, nil
+}
+
 // readForm reads a body. JSON with a name twice, or that is not UTF-8, is refused: programs do not agree on what
 // it says.
 func readForm(body []byte) (*form, error) {
 	f := &form{what: "request", known: map[string]bool{}}
-	if !jsontext.Value(body).IsValid() {
+	if _, err := validateJSON(body, maxObjectFields); err != nil {
+		if errors.Is(err, errTooManyFields) {
+			if jsontext.Value(body).Kind() != '{' {
+				return nil, malformed("The body is not a JSON object.")
+			}
+			return nil, invalid("invalid_request", finding{Detail: fmt.Sprintf("An object in the request has more than %d fields.", maxObjectFields)})
+		}
 		return nil, malformed("The body is not valid JSON.")
 	}
-	if jsontext.Value(body).Kind() != '{' || json.Unmarshal(body, &f.fields) != nil {
+	fields, err := readJSONObject(jsontext.Value(body), maxObjectFields, true)
+	if err != nil {
 		return nil, malformed("The body is not a JSON object.")
 	}
+	f.fields = fields
 	return f, nil
 }
 
@@ -104,16 +205,44 @@ func (f *form) texts(name string, most int) []string {
 	if v == nil {
 		return nil
 	}
-	var items []jsontext.Value
-	if v.Kind() != '[' || json.Unmarshal(v, &items) != nil || len(items) == 0 || len(items) > most {
+	if v.Kind() != '[' {
 		f.fail(name, "Must be a list of 1 to %d items.", most)
 		return nil
 	}
-	out := make([]string, len(items))
-	for i, item := range items {
-		if item.Kind() != '"' || json.Unmarshal(item, &out[i]) != nil {
-			f.item(name, i, "Must be a text.")
+	dec := jsontext.NewDecoder(bytes.NewBuffer(v))
+	if tok, err := dec.ReadToken(); err != nil || tok.Kind() != '[' {
+		f.fail(name, "Must be a list of 1 to %d items.", most)
+		return nil
+	}
+	before := len(f.findings)
+	var out []string
+	for dec.PeekKind() != ']' {
+		if len(out) >= most {
+			f.findings = f.findings[:before]
+			f.fail(name, "Must be a list of 1 to %d items.", most)
+			return nil
 		}
+		raw, err := dec.ReadValue()
+		if err != nil {
+			f.findings = f.findings[:before]
+			f.fail(name, "Must be a list of 1 to %d items.", most)
+			return nil
+		}
+		var text string
+		if raw.Kind() != '"' || json.Unmarshal(raw, &text) != nil {
+			f.item(name, len(out), "Must be a text.")
+		}
+		out = append(out, text)
+	}
+	if tok, err := dec.ReadToken(); err != nil || tok.Kind() != ']' || len(out) == 0 {
+		f.findings = f.findings[:before]
+		f.fail(name, "Must be a list of 1 to %d items.", most)
+		return nil
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		f.findings = f.findings[:before]
+		f.fail(name, "Must be a list of 1 to %d items.", most)
+		return nil
 	}
 	return out
 }
@@ -127,10 +256,15 @@ func (f *form) item(name string, index int, detail string) {
 
 // instant returns an instant in UTC.
 func (f *form) instant(name string) time.Time {
+	before := len(f.findings)
 	text := f.text(name, 40)
+	if len(f.findings) != before {
+		return time.Time{}
+	}
 	t, err := time.Parse(time.RFC3339, text)
-	if text != "" && (err != nil || !strings.HasSuffix(text, "Z")) {
+	if text == "" || err != nil || !strings.HasSuffix(text, "Z") {
 		f.fail(name, "Must be an instant in UTC, such as 2026-01-31T12:00:00Z.")
+		return time.Time{}
 	}
 	return t
 }
@@ -154,16 +288,75 @@ func (f *form) objects(name string, most int) []*form {
 	if v == nil {
 		return nil
 	}
-	var items []map[string]jsontext.Value
-	if v.Kind() != '[' || json.Unmarshal(v, &items) != nil || len(items) == 0 || len(items) > most {
+	if v.Kind() != '[' {
 		f.fail(name, "Must be a list of 1 to %d objects.", most)
 		return nil
 	}
-	out := make([]*form, len(items))
-	for i, fields := range items {
-		out[i] = &form{what: "item", fields: fields, known: map[string]bool{}}
+	dec := jsontext.NewDecoder(bytes.NewBuffer(v))
+	if tok, err := dec.ReadToken(); err != nil || tok.Kind() != '[' {
+		f.fail(name, "Must be a list of 1 to %d objects.", most)
+		return nil
+	}
+	var out []*form
+	for dec.PeekKind() != ']' {
+		if len(out) >= most {
+			f.fail(name, "Must be a list of 1 to %d objects.", most)
+			return nil
+		}
+		raw, err := dec.ReadValue()
+		if err != nil || raw.Kind() != '{' {
+			f.fail(name, "Must be a list of 1 to %d objects.", most)
+			return nil
+		}
+		fields, err := readJSONObject(raw, maxObjectFields, false)
+		if err != nil {
+			f.fail(name, "Must be a list of 1 to %d objects.", most)
+			return nil
+		}
+		out = append(out, &form{what: "item", fields: fields, known: map[string]bool{}})
+	}
+	if tok, err := dec.ReadToken(); err != nil || tok.Kind() != ']' || len(out) == 0 {
+		f.fail(name, "Must be a list of 1 to %d objects.", most)
+		return nil
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		f.fail(name, "Must be a list of 1 to %d objects.", most)
+		return nil
 	}
 	return out
+}
+
+// readPositiveUint32s streams a JSON array of at most most elements without allocating
+// past the limit, returning parsed values and the indices of any non-positive or invalid items.
+func readPositiveUint32s(v jsontext.Value, most int) (values []uint32, bad []int, ok bool) {
+	if v.Kind() != '[' {
+		return nil, nil, false
+	}
+	dec := jsontext.NewDecoder(bytes.NewBuffer(v))
+	if tok, err := dec.ReadToken(); err != nil || tok.Kind() != '[' {
+		return nil, nil, false
+	}
+	for dec.PeekKind() != ']' {
+		if len(values) >= most {
+			return nil, nil, false
+		}
+		raw, err := dec.ReadValue()
+		if err != nil {
+			return nil, nil, false
+		}
+		var n uint32
+		if raw.Kind() != '0' || json.Unmarshal(raw, &n) != nil || n == 0 {
+			bad = append(bad, len(values))
+		}
+		values = append(values, n)
+	}
+	if tok, err := dec.ReadToken(); err != nil || tok.Kind() != ']' {
+		return nil, nil, false
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		return nil, nil, false
+	}
+	return values, bad, true
 }
 
 // all returns everything that is wrong. The name of a field that does not exist is not repeated: it may be

@@ -245,15 +245,7 @@ func (s *signing) setViewTTL(zone, view, owner string, typ dns.Type, ttl uint32,
 func (s *signing) renewOnly(k store.Key) {
 	s.t.Helper()
 	r := &renewal{zone: k, limit: s.Signer.tuning.inline}
-	s.mu.Lock()
-	s.renewal = r
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		s.renewal = nil
-		s.mu.Unlock()
-	}()
-	_, err := s.Resign(s.t.Context(), k)
+	_, err := s.Resign(withRenewal(s.t.Context(), r), k)
 	must(s.t, err)
 }
 

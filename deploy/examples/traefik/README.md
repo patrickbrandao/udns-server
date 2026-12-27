@@ -2,9 +2,11 @@
 
 This example places `udns-server` behind a pinned Traefik reverse proxy:
 
-- **Traefik** publishes host ports `80` and `443` (mapped internally to unprivileged ports `8080` and `8443` with
-  `cap_drop: [ALL]` and `read_only: true`), terminates HTTPS with Let's Encrypt, redirects HTTP to HTTPS, and
-  forwards requests to `udns:2080` over the private `proxy` bridge network.
+- **Traefik** runs as non-root UID `10001:10001` with `read_only: true`, `cap_drop: [ALL]`,
+  `no-new-privileges:true`, `ipc: none`, zeroed IPC sysctls, and a read-only `/dev/mqueue` tmpfs. It publishes host
+  ports `80` and `443` (mapped internally to unprivileged ports `8080` and `8443`), loads static routing from
+  `dynamic.yml` (mounted read-only, with **no** `/var/run/docker.sock` mount), terminates HTTPS with Let's Encrypt,
+  redirects HTTP to HTTPS, and forwards requests to `udns:2080` over the private `proxy` bridge network.
 - **`udns-server`** disables its own HTTPS listener (`UDNS_HTTPS_LISTEN=""`), trusts `X-Forwarded-For` and
   `X-Forwarded-Proto` **only** from the dedicated `proxy` subnet (`UDNS_TRUSTED_PROXIES`), and publishes DNS
   (`53->2053` UDP/TCP), synchronization (`2054->2054` TCP) and loopback-only metrics (`127.0.0.1:2055->2055`) directly.
@@ -23,7 +25,7 @@ Copy `.env.example` to `.env` with `0600` permissions and generate the required 
 umask 077
 cp .env.example .env
 {
-  echo "UDNS_SYNC_GROUP_SECRET=$(docker run --rm tmsoftbrasil/udns-server:0.3.12 group secret)"
+  echo "UDNS_SYNC_GROUP_SECRET=$(docker run --rm tmsoftbrasil/udns-server:0.14.0 group secret)"
   echo "UDNS_BACKUP_KEY=$(openssl rand -hex 32)"
 } >> .env
 ```
@@ -39,10 +41,22 @@ docker pull traefik:v3.3.5
 docker inspect --format='{{index .RepoDigests 0}}' traefik:v3.3.5
 ```
 
-> **Docker socket note:** This example uses Traefik's Docker provider (`/var/run/docker.sock:ro`) with
-> `exposedbydefault=false` so it works out of the box from a single Compose file. If your security policy prohibits
-> mounting the Docker socket into internet-facing containers, replace `--providers.docker=true` with Traefik's file
-> provider (`--providers.file.directory=/etc/traefik/dynamic`) pointing to a static router/service YAML file.
+> **No Docker socket:** This example uses Traefik's read-only file provider (`./dynamic.yml:/etc/traefik/dynamic.yml:ro`,
+> `--providers.file.watch=false`) instead of mounting `/var/run/docker.sock`. Mounting `docker.sock` — even with `:ro` —
+> still allows write API calls to the Docker daemon over the Unix socket and would let a compromised reverse proxy
+> escalate to host `root`.
+
+Initialize the `traefik-letsencrypt` volume once so non-root UID `10001` can write `/letsencrypt/acme.json` with mode
+`0600`. Because the `traefik` service runs with `cap_drop: [ALL]`, pass `--cap-add CHOWN --cap-add DAC_OVERRIDE
+--cap-add FOWNER` to this one-off initialization command, and create the file under `umask 077` before `chmod 600` and
+`chown` so `acme.json` is never world-readable even briefly:
+
+```sh
+docker compose run --rm --user 0:0 \
+  --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
+  --entrypoint sh traefik -c \
+  'umask 077 && touch /letsencrypt/acme.json && chmod 600 /letsencrypt/acme.json && chown 10001:10001 /letsencrypt /letsencrypt/acme.json'
+```
 
 ## 2. Bootstrap the first server (new group only)
 

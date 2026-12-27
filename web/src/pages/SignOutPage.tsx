@@ -17,7 +17,7 @@ export function SignOutPage() {
     return true;
   });
   useEffect(() => {
-    if (result.data && account) setAccount(null);
+    if (result.data && account !== null) setAccount(null);
   }, [result.data, account, setAccount]);
 
   if (account === null) return <Navigate to="/login" replace />;

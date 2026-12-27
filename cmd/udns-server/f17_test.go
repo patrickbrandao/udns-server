@@ -207,8 +207,37 @@ func TestF17CLICompletion(t *testing.T) {
 	if c := run([]string{"completion", "bash"}, &out, &errOut); c != exitOK {
 		t.Fatalf("completion bash exit=%d stderr=%q", c, errOut.String())
 	}
-	if !strings.Contains(out.String(), "complete -F _udns_server udns-server") || !strings.Contains(out.String(), "zone") {
-		t.Fatalf("unexpected bash completion output: %q", out.String())
+	bash := out.String()
+	if !strings.Contains(bash, "complete -F _udns_server udns-server") || !strings.Contains(bash, "zone") {
+		t.Fatalf("unexpected bash completion output: %q", bash)
+	}
+	if strings.Contains(bash, "--for ") || strings.Contains(bash, "--for\"") {
+		t.Fatalf("bash completion still references removed --for flag:\n%s", bash)
+	}
+	for _, want := range []string{
+		`healthcheck)`,
+		`--config --timeout --json -h --help`,
+		`group:secret)`,
+		`backup:restore)`,
+		`--config --new-group --zone --force --json -h --help`,
+		`query-log:on)`,
+		`--config --zone --hours --json -h --help`,
+		`debug:on)`,
+		`--config --hours --json -h --help`,
+		`debug:off|admin:reset-password|server:remove)`,
+	} {
+		if !strings.Contains(bash, want) {
+			t.Errorf("bash completion missing %q", want)
+		}
+	}
+	// Ensure debug:on, debug:off, admin:reset-password, server:remove do NOT advertise --zone.
+	if idx := strings.Index(bash, "debug:on)"); idx < 0 || strings.Contains(bash[idx:], "--zone") {
+		t.Errorf("bash completion unexpectedly mentions --zone in debug/admin/server section:\n%s", bash[max(idx, 0):])
+	}
+	// Ensure single-word commands (serve, status, healthcheck, version, licenses) are completed outside COMP_CWORD -eq 2.
+	eq2End := strings.Index(bash, "    case \"${prev}\" in")
+	if eq2End < 0 || strings.Contains(bash[:eq2End], "healthcheck)") || !strings.Contains(bash[eq2End:], "healthcheck)") {
+		t.Errorf("bash completion must handle single-word commands (serve/status/healthcheck/version/licenses) for COMP_CWORD >= 3")
 	}
 
 	out.Reset()
@@ -216,8 +245,24 @@ func TestF17CLICompletion(t *testing.T) {
 	if c := run([]string{"completion", "zsh"}, &out, &errOut); c != exitOK {
 		t.Fatalf("completion zsh exit=%d stderr=%q", c, errOut.String())
 	}
-	if !strings.Contains(out.String(), "#compdef udns-server") || !strings.Contains(out.String(), "compdef _udns_server udns-server") {
-		t.Fatalf("unexpected zsh completion output: %q", out.String())
+	zsh := out.String()
+	if !strings.Contains(zsh, "#compdef udns-server") || !strings.Contains(zsh, "compdef _udns_server udns-server") {
+		t.Fatalf("unexpected zsh completion output: %q", zsh)
+	}
+	if strings.Contains(zsh, "--for[") || strings.Contains(zsh, "--for'") {
+		t.Fatalf("zsh completion still references removed --for flag:\n%s", zsh)
+	}
+	for _, want := range []string{
+		`'--hours[duration in hours (1..72)]:hours:'`,
+		`'--new-group[restore all data into a fresh group]'`,
+		`'--zone[zone to restore]:zone:'`,
+		`'--force[overwrite existing data in data_dir]'`,
+		`'--timeout[answer timeout]:duration:'`,
+		`secret)`,
+	} {
+		if !strings.Contains(zsh, want) {
+			t.Errorf("zsh completion missing %q", want)
+		}
 	}
 
 	out.Reset()
@@ -322,5 +367,22 @@ func TestF17BuildDNSTAPTLSConfig(t *testing.T) {
 	}
 	if _, err := buildDNSTAPTLSConfig(config.DNSTAP{Network: "tls", TLSCAFile: filepath.Join(dir, "missing.pem")}); err == nil {
 		t.Fatal("expected error for missing CA file")
+	}
+	// C4-L4: non-regular files (directories) and oversized (>1 MiB) PEM files must be rejected.
+	if _, err := buildDNSTAPTLSConfig(config.DNSTAP{Network: "tls", TLSCAFile: dir}); err == nil {
+		t.Fatal("expected error for directory as CA file")
+	}
+	bigPath := filepath.Join(dir, "big.pem")
+	if err := os.WriteFile(bigPath, make([]byte, maxDNSTAPPEMBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := buildDNSTAPTLSConfig(config.DNSTAP{Network: "tls", TLSCAFile: bigPath}); err == nil {
+		t.Fatal("expected error for oversized CA file")
+	}
+	if _, err := buildDNSTAPTLSConfig(config.DNSTAP{Network: "tls", TLSCertFile: bigPath, TLSKeyFile: keyPath}); err == nil {
+		t.Fatal("expected error for oversized cert file")
+	}
+	if _, err := buildDNSTAPTLSConfig(config.DNSTAP{Network: "tls", TLSCertFile: certPath, TLSKeyFile: bigPath}); err == nil {
+		t.Fatal("expected error for oversized key file")
 	}
 }

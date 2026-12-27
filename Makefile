@@ -112,7 +112,7 @@
 #                issuance via both HTTP-01 and TLS-ALPN-01 (specs/003, specs/015; test/backup);
 #                Docker must be running
 #   mcp          runs an independent Streamable HTTP JSON-RPC 2.0 MCP client against udns-server
-#                to verify transport/auth refusals, all 10 tools with origin="mcp" history,
+#                to verify transport/auth refusals, all 12 tools with origin="mcp" history,
 #                prompt-injection TXT isolation, and the complete role matrix across all token
 #                roles (specs/010, specs/012; test/mcp); Docker must be running
 #   retention    verifies every specs/004 retention period (including S3 30d rotation against
@@ -351,9 +351,10 @@ HAS_WEB := $(wildcard $(WEB_DIR)/package.json)
 banner = printf '\n==> %s\n' '$(1)'
 fail   = { printf '\nFAIL [%s] %s\n' "$(1)" "$(2)" >&2; exit 1; }
 
-# go_files lists the Go files Git would version (tracked or new, not ignored, not deleted).
+# go_files lists the Go files Git would version (tracked or new, not ignored, not deleted),
+# separated by NUL bytes for safe consumption by xargs -0.
 go_files = git ls-files -z --cached --others --exclude-standard -- '*.go' | \
-	xargs -0 sh -c 'for f do [ -f "$$f" ] && printf "%s\n" "$$f"; done; exit 0' sh
+	xargs -0 sh -c 'for f do [ -f "$$f" ] && printf "%s\000" "$$f"; done; exit 0' sh
 
 # The steps of check run one at a time, in the listed order, even with make -j.
 .NOTPARALLEL:
@@ -381,16 +382,16 @@ help:
 
 tools: $(TOOLS)
 	@if [ -n "$(HAS_WEB)" ]; then $(MAKE) --no-print-directory web-deps; fi
-	@echo "tools: installed in $(TOOLS_DIR)"
+	@printf 'tools: installed in %s\n' '$(subst ','\'',$(TOOLS_DIR))'
 
 $(GOLANGCI_LINT):
-	GOBIN=$(@D) $(GO) install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
+	GOBIN='$(subst ','\'',$(@D))' $(GO) install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
 
 $(GOVULNCHECK):
-	GOBIN=$(@D) $(GO) install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
+	GOBIN='$(subst ','\'',$(@D))' $(GO) install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
 
 $(GITLEAKS):
-	GOBIN=$(@D) $(GO) install github.com/zricethezav/gitleaks/v8@$(GITLEAKS_VERSION)
+	GOBIN='$(subst ','\'',$(@D))' $(GO) install github.com/zricethezav/gitleaks/v8@$(GITLEAKS_VERSION)
 
 # Quoted: the folder of the repository may have spaces in its name.
 hooks:
@@ -408,23 +409,23 @@ check check-full:
 # `make check` or `make check-full` fail and that the pre-push hook blocks the push.
 # Slow: up to one `make check` per case.
 check-selftest: $(TOOLS)
-	@sh $(ROOT)/test/check/selftest.sh
+	@sh '$(subst ','\'',$(ROOT))/test/check/selftest.sh'
 
 fmt:
 	@$(call banner,fmt: gofmt)
 	@git ls-files --error-unmatch Makefile >/dev/null 2>&1 || \
 		$(call fail,fmt,git cannot list the files of the repository so no file would be checked)
 	@gofmt="$$($(GO) env GOROOT)/bin/gofmt"; \
-		files="$$($(go_files))"; \
-		[ -z "$$files" ] && exit 0; \
-		out="$$(printf '%s\n' "$$files" | xargs "$$gofmt" -l)" || $(call fail,fmt,gofmt could not parse the files above); \
+		out="$$($(go_files) | xargs -0 sh -c 'gofmt=$$1; shift; [ "$$#" -eq 0 ] && exit 0; "$$gofmt" -l -- "$$@"' sh "$$gofmt")" || \
+			$(call fail,fmt,gofmt could not parse the files above); \
 		if [ -n "$$out" ]; then \
 			printf '%s\n' "$$out"; \
 			$(call fail,fmt,the Go files above are not formatted; run make fmt-fix); \
 		fi
 
 fmt-fix:
-	@gofmt="$$($(GO) env GOROOT)/bin/gofmt"; $(go_files) | xargs "$$gofmt" -w
+	@gofmt="$$($(GO) env GOROOT)/bin/gofmt"; \
+		$(go_files) | xargs -0 sh -c 'gofmt=$$1; shift; [ "$$#" -eq 0 ] && exit 0; "$$gofmt" -w -- "$$@"' sh "$$gofmt"
 
 tidy:
 	@$(call banner,tidy: go mod tidy -diff)
@@ -475,7 +476,7 @@ compile:
 # golangci-lint refuses to start while another instance holds $TMPDIR/golangci-lint.lock,
 # which fails the step when another worktree lints at the same time; the flag only skips
 # that lock, and what is checked stays the same.
-LINT_RUN := $(CACHED) $(GOLANGCI_LINT) run --allow-parallel-runners
+LINT_RUN := $(CACHED) '$(subst ','\'',$(GOLANGCI_LINT))' run --allow-parallel-runners
 
 lint: $(GOLANGCI_LINT)
 	@$(call banner,lint: golangci-lint $(GOLANGCI_LINT_VERSION) for this machine and $(BUILD_PLATFORMS))
@@ -492,115 +493,115 @@ lint: $(GOLANGCI_LINT)
 
 test:
 	@$(call banner,test: go test -race on this machine and on Linux)
-	@$(CACHED) sh $(ROOT)/scripts/check-tests.sh $(CACHE_DIR) $(GO_LINUX_IMAGE)
+	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-tests.sh' '$(subst ','\'',$(CACHE_DIR))' '$(GO_LINUX_IMAGE)'
 
 # The race detector makes SQLite many times slower, so the tests of internal/store try fewer orders
 # and steps with it (raceEnabled); here they try all of them, on this machine. The step image-test
 # also runs them in this mode, on Linux, but not when the build cache of Docker has its result.
 store-norace:
 	@$(call banner,store-norace: go test of internal/store without -race)
-	@$(CACHED) sh $(ROOT)/scripts/check-tests.sh $(CACHE_DIR) norace internal/store
+	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-tests.sh' '$(subst ','\'',$(CACHE_DIR))' norace internal/store
 
 coverage:
 	@$(call banner,coverage: minimum per package)
-	@sh $(ROOT)/scripts/check-coverage.sh "$$($(GO) list -m)" \
-		$(CACHE_DIR)/coverage-linux.out $(CACHE_DIR)/coverage-local.out || \
+	@sh '$(subst ','\'',$(ROOT))/scripts/check-coverage.sh' "$$($(GO) list -m)" \
+		'$(subst ','\'',$(CACHE_DIR))/coverage-linux.out' '$(subst ','\'',$(CACHE_DIR))/coverage-local.out' || \
 		$(call fail,coverage,coverage below the minimum of specs/002)
 
 # A test that reads a file outside the build context fails here, not in the step test.
 image-test:
 	@$(call banner,image-test: docker build --target test)
-	@sh $(ROOT)/scripts/check-image.sh $(CACHE_DIR) || \
+	@sh '$(subst ','\'',$(ROOT))/scripts/check-image.sh' '$(subst ','\'',$(CACHE_DIR))' || \
 		$(call fail,image-test,the test stage of the image failed; see the output above)
 
 vuln: $(GOVULNCHECK)
 	@$(call banner,vuln: govulncheck $(GOVULNCHECK_VERSION))
-	@$(CACHED) $(GOVULNCHECK) ./... || $(call fail,vuln,govulncheck found known vulnerabilities or could not run)
+	@$(CACHED) '$(subst ','\'',$(GOVULNCHECK))' ./... || $(call fail,vuln,govulncheck found known vulnerabilities or could not run)
 
 # Builds the image of deploy/dev, starts the three servers under a Compose project of its
 # own and checks, by running them, the limits of specs/003 and the exit criterion of F0.
 # Removes what it created, also on failure or Ctrl-C. See scripts/check-containers.sh.
 containers:
 	@$(call banner,containers: limits of the containers and exit criterion of F0)
-	@$(CACHED) sh $(ROOT)/scripts/check-containers.sh $(CACHE_DIR) || \
+	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-containers.sh' '$(subst ','\'',$(CACHE_DIR))' || \
 		$(call fail,containers,the containers do not meet specs/003 or the F0 exit criterion; see the output above)
 
 # Nothing of it enters the product (D-0032). See scripts/check-compare.sh.
 compare:
 	@$(call banner,compare: our answers and the ones of BIND Knot and NSD)
-	@$(CACHED) sh $(ROOT)/scripts/check-compare.sh $(CACHE_DIR) || \
+	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-compare.sh' '$(subst ','\'',$(CACHE_DIR))' || \
 		$(call fail,compare,an answer is not equivalent to the other servers or the comparison could not run; see the output above)
 
 # Nothing of it enters the product. See scripts/check-validate.sh, also for the cases of memory.
 validate:
 	@$(call banner,validate: signed zones and validators of other projects)
-	@$(CACHED) sh $(ROOT)/scripts/check-validate.sh $(CACHE_DIR) || \
+	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-validate.sh' '$(subst ','\'',$(CACHE_DIR))' || \
 		$(call fail,validate,a validator does not see the signed zones as it should or the step could not run; see the output above)
 
 # Nothing of it enters the product. See scripts/check-crash.sh.
 crash:
 	@$(call banner,crash: writes interrupted by SIGKILL)
-	@$(CACHED) sh $(ROOT)/scripts/check-crash.sh $(CACHE_DIR) || \
+	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-crash.sh' '$(subst ','\'',$(CACHE_DIR))' || \
 		$(call fail,crash,an interrupted write left something wrong or the interruptions could not be made; see the output above)
 
 # Nothing of it enters the product. See scripts/check-roles.sh.
 roles:
 	@$(call banner,roles: role matrix from openapi.yaml and proxy security over the network)
-	@$(CACHED) sh $(ROOT)/scripts/check-roles.sh $(CACHE_DIR) || \
+	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-roles.sh' '$(subst ','\'',$(CACHE_DIR))' || \
 		$(call fail,roles,the role matrix proxy security or simultaneous logins check failed; see the output above)
 
 # Nothing of it enters the product. See scripts/check-load.sh.
 load:
 	@$(call banner,load: DNS and API performance at reference scale in Docker containers)
-	@$(CACHED) sh $(ROOT)/scripts/check-load.sh $(CACHE_DIR) || \
+	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-load.sh' '$(subst ','\'',$(CACHE_DIR))' || \
 		$(call fail,load,performance or scale goals failed; see the output above)
 
 # Nothing of it enters the product. See scripts/check-sync.sh.
 sync:
 	@$(call banner,sync: multi-master propagation chaos secret rotation compatibility and D-0012 security)
-	@$(CACHED) sh $(ROOT)/scripts/check-sync.sh $(CACHE_DIR) || \
+	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-sync.sh' '$(subst ','\'',$(CACHE_DIR))' || \
 		$(call fail,sync,synchronization propagation chaos or channel security checks failed; see the output above)
 
 # Nothing of it enters the product. See scripts/check-acme.sh.
 acme:
 	@$(call banner,acme: Pebble DNS-01 issuance with Certbot and lego plus negative security tests)
-	@$(CACHED) sh $(ROOT)/scripts/check-acme.sh $(CACHE_DIR) || \
+	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-acme.sh' '$(subst ','\'',$(CACHE_DIR))' || \
 		$(call fail,acme,ACME DNS-01 issuance or negative security checks failed; see the output above)
 
 # Nothing of it enters the product. See scripts/check-backup.sh.
 backup:
 	@$(call banner,backup: encrypted S3 backups full/zone restoration and self-ACME HTTPS issuance)
-	@$(CACHED) sh $(ROOT)/scripts/check-backup.sh $(CACHE_DIR) || \
+	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-backup.sh' '$(subst ','\'',$(CACHE_DIR))' || \
 		$(call fail,backup,backup S3 restoration or self-ACME HTTPS checks failed; see the output above)
 
 # Nothing of it enters the product. See scripts/check-mcp.sh.
 mcp:
-	@$(call banner,mcp: independent Streamable HTTP MCP client all 10 tools and role matrix)
-	@$(CACHED) sh $(ROOT)/scripts/check-mcp.sh $(CACHE_DIR) || \
+	@$(call banner,mcp: independent Streamable HTTP MCP client all 12 tools and role matrix)
+	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-mcp.sh' '$(subst ','\'',$(CACHE_DIR))' || \
 		$(call fail,mcp,MCP protocol tools or role matrix checks failed; see the output above)
 
 # Nothing of it enters the product. See scripts/check-retention.sh.
 retention:
 	@$(call banner,retention: specs/004 periods switch restart stuck logs and debug leak scan)
-	@$(CACHED) sh $(ROOT)/scripts/check-retention.sh $(CACHE_DIR) || \
+	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-retention.sh' '$(subst ','\'',$(CACHE_DIR))' || \
 		$(call fail,retention,retention periods switch expiry stuck logs or leak scan failed; see the output above)
 
 # Nothing of it enters the product. See scripts/check-mvp.sh.
 mvp:
 	@$(call banner,mvp: 5-node full MVP scale rolling upgrade and defensive HTTP security)
-	@$(CACHED) sh $(ROOT)/scripts/check-mvp.sh $(CACHE_DIR) || \
+	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-mvp.sh' '$(subst ','\'',$(CACHE_DIR))' || \
 		$(call fail,mvp,MVP scale rolling upgrade or HTTP security checks failed; see the output above)
 
 # Nothing of it enters the product. See scripts/check-views.sh.
 views:
 	@$(call banner,views: v0.1.0 upgrade 5 views DNSSEC delv/unbound live MMDB reload 3-node sync and RNF-01)
-	@$(CACHED) sh $(ROOT)/scripts/check-views.sh $(CACHE_DIR) || \
+	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-views.sh' '$(subst ','\'',$(CACHE_DIR))' || \
 		$(call fail,views,views GeoIP DNSSEC multi-node sync or RNF-01 checks failed; see the output above)
 
 # Nothing of it enters the product. See scripts/check-dotdoh.sh.
 dot-doh:
 	@$(call banner,dot-doh: BIND dig and Knot kdig DoT/DoH proxy views live cert rotation limits and metrics)
-	@$(CACHED) sh $(ROOT)/scripts/check-dotdoh.sh $(CACHE_DIR) || \
+	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-dotdoh.sh' '$(subst ','\'',$(CACHE_DIR))' || \
 		$(call fail,dot-doh,DoT DoH proxy views certificate rotation limits or observability checks failed; see the output above)
 
 # Fixed here, for all the targets together: see "Long fuzzing" in docs/development.md for why it is
@@ -609,40 +610,40 @@ FUZZ_SECONDS := 900
 
 fuzz:
 	@$(call banner,fuzz: every fuzz target for $(FUZZ_SECONDS) seconds in all)
-	@$(CACHED) sh $(ROOT)/scripts/check-fuzz.sh $(CACHE_DIR) $(FUZZ_SECONDS) || \
+	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-fuzz.sh' '$(subst ','\'',$(CACHE_DIR))' $(FUZZ_SECONDS) || \
 		$(call fail,fuzz,a fuzz target failed; commit the input that it wrote together with the fix)
 
 # D-0053: check-full also fails for a vulnerable package that is only imported.
 vuln-full: $(GOVULNCHECK)
 	@$(call banner,vuln-full: govulncheck $(GOVULNCHECK_VERSION) -scan package)
-	@$(CACHED) $(GOVULNCHECK) -scan package ./... || \
+	@$(CACHED) '$(subst ','\'',$(GOVULNCHECK))' -scan package ./... || \
 		$(call fail,vuln-full,an imported package has known vulnerabilities or govulncheck could not run)
 
 secrets: $(GITLEAKS)
 	@$(call banner,secrets: gitleaks $(GITLEAKS_VERSION))
-	@sh $(ROOT)/scripts/check-secrets.sh $(GITLEAKS) || $(call fail,secrets,possible secret found or scan failed)
+	@sh '$(subst ','\'',$(ROOT))/scripts/check-secrets.sh' '$(subst ','\'',$(GITLEAKS))' || $(call fail,secrets,possible secret found or scan failed)
 
 build:
 	@$(call banner,build: $(BUILD_PLATFORMS))
 	@for p in $(BUILD_PLATFORMS); do \
 		os=$${p%/*}; arch=$${p#*/}; \
 		echo "build: $$os/$$arch"; \
-		mkdir -p $(BIN_DIR)/$$os-$$arch; \
-		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(CACHED) $(GO) build -trimpath -o $(BIN_DIR)/$$os-$$arch/ ./... || \
+		mkdir -p -- '$(subst ','\'',$(BIN_DIR))/'$$os-$$arch; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(CACHED) $(GO) build -trimpath -o '$(subst ','\'',$(BIN_DIR))/'$$os-$$arch/ ./... || \
 			$(call fail,build,compilation failed for $$os/$$arch); \
 	done
 
 clean:
-	rm -rf $(CACHE_DIR) $(BIN_DIR)
+	rm -rf -- '$(subst ','\'',$(CACHE_DIR))' '$(subst ','\'',$(BIN_DIR))'
 
 # --- Web interface (only when web/package.json exists) -------------------------------
 
 web-deps:
 	@if [ -n "$(HAS_WEB)" ]; then \
-		if [ ! -f $(WEB_DIR)/node_modules/.package-lock.json ] || \
-			[ $(WEB_DIR)/package-lock.json -nt $(WEB_DIR)/node_modules/.package-lock.json ]; then \
+		if [ ! -f '$(subst ','\'',$(WEB_DIR))/node_modules/.package-lock.json' ] || \
+			[ '$(subst ','\'',$(WEB_DIR))/package-lock.json' -nt '$(subst ','\'',$(WEB_DIR))/node_modules/.package-lock.json' ]; then \
 			$(call banner,web-deps: npm ci --ignore-scripts); \
-			cd $(WEB_DIR) && $(NPM) ci --ignore-scripts --prefer-offline --no-audit || \
+			cd -- '$(subst ','\'',$(WEB_DIR))' && $(NPM) ci --ignore-scripts --prefer-offline --no-audit || \
 				$(call fail,web-deps,npm ci failed); \
 		fi; \
 	fi
@@ -650,26 +651,26 @@ web-deps:
 web-format: web-deps
 	@if [ -n "$(HAS_WEB)" ]; then \
 		$(call banner,web-format: npm run format:check); \
-		cd $(WEB_DIR) && $(NPM) run format:check || \
+		cd -- '$(subst ','\'',$(WEB_DIR))' && $(NPM) run format:check || \
 			$(call fail,web-format,files not formatted by Prettier; run npm run format in web/); \
 	fi
 
 web-lint: web-deps
 	@if [ -n "$(HAS_WEB)" ]; then \
 		$(call banner,web-lint: npm run lint); \
-		cd $(WEB_DIR) && $(NPM) run lint || $(call fail,web-lint,ESLint reported the problems above); \
+		cd -- '$(subst ','\'',$(WEB_DIR))' && $(NPM) run lint || $(call fail,web-lint,ESLint reported the problems above); \
 	fi
 
 web-types: web-deps
 	@if [ -n "$(HAS_WEB)" ]; then \
 		$(call banner,web-types: npm run typecheck); \
-		cd $(WEB_DIR) && $(NPM) run typecheck || $(call fail,web-types,tsc reported type errors); \
+		cd -- '$(subst ','\'',$(WEB_DIR))' && $(NPM) run typecheck || $(call fail,web-types,tsc reported type errors); \
 	fi
 
 web-build: web-deps
 	@if [ -n "$(HAS_WEB)" ]; then \
 		$(call banner,web-build: npm run build); \
-		cd $(WEB_DIR) && $(NPM) run build || $(call fail,web-build,interface build failed); \
+		cd -- '$(subst ','\'',$(WEB_DIR))' && $(NPM) run build || $(call fail,web-build,interface build failed); \
 	fi
 
 # The budget test skips itself when web/dist is missing; here, after web-build, a skip
@@ -687,16 +688,16 @@ web-budget:
 web-test: web-deps
 	@if [ -n "$(HAS_WEB)" ]; then \
 		$(call banner,web-test: npm run test:coverage); \
-		rm -f $(WEB_DIR)/coverage/coverage-summary.json; \
-		(cd $(WEB_DIR) && $(NPM) run test:coverage) || $(call fail,web-test,interface tests failed); \
-		$(NODE) $(ROOT)/scripts/check-web-coverage.mjs $(WEB_DIR)/coverage/coverage-summary.json || \
+		rm -f -- '$(subst ','\'',$(WEB_DIR))/coverage/coverage-summary.json'; \
+		(cd -- '$(subst ','\'',$(WEB_DIR))' && $(NPM) run test:coverage) || $(call fail,web-test,interface tests failed); \
+		$(NODE) '$(subst ','\'',$(ROOT))/scripts/check-web-coverage.mjs' '$(subst ','\'',$(WEB_DIR))/coverage/coverage-summary.json' || \
 			$(call fail,web-test,interface coverage below the minimum of specs/002); \
 	fi
 
 web-audit: web-deps
 	@if [ -n "$(HAS_WEB)" ]; then \
 		$(call banner,web-audit: npm audit); \
-		cd $(WEB_DIR) && $(NPM) audit --audit-level=low || \
+		cd -- '$(subst ','\'',$(WEB_DIR))' && $(NPM) audit --audit-level=low || \
 			$(call fail,web-audit,npm audit found known vulnerabilities or could not run); \
 	fi
 
@@ -705,7 +706,7 @@ web-audit: web-deps
 web-browser: web-deps
 	@if [ -n "$(HAS_WEB)" ]; then \
 		$(call banner,web-browser: npm run test:browser); \
-		cd $(WEB_DIR) && $(NPM) run test:browser || \
+		cd -- '$(subst ','\'',$(WEB_DIR))' && $(NPM) run test:browser || \
 			$(call fail,web-browser,the browser test failed (it needs Google Chrome or CHROME_PATH); see the output above); \
 	fi
 
@@ -714,10 +715,10 @@ web-browser: web-deps
 # Compose reads .env and .env.local; dev-up creates .env.local with test secrets when it
 # does not exist (mode 0600, values never printed). See scripts/dev-group.sh.
 dev-up:
-	@sh $(ROOT)/scripts/dev-group.sh up
+	@sh '$(subst ','\'',$(ROOT))/scripts/dev-group.sh' up
 
 dev-down:
-	@sh $(ROOT)/scripts/dev-group.sh down $(if $(DATA),data,)
+	@sh '$(subst ','\'',$(ROOT))/scripts/dev-group.sh' down $(if $(DATA),data,)
 
 # --- Artifacts of a version (D-0050) ----------------------------------------------------
 

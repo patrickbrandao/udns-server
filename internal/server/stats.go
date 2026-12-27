@@ -187,9 +187,10 @@ func msgFlagsByte(msg []byte) byte {
 func (l *Listener) Stats() Stats {
 	s := l.conns.stats()
 	if l.doqTable != nil {
-		doqOpen, doqRefused := l.doqTable.stats()
+		doqOpen, doqRefused, doqEvicted := l.doqTable.stats()
 		s.Connections += doqOpen
 		s.ConnectionsRefused += doqRefused
+		s.ConnectionsEvicted += doqEvicted
 	}
 	s.AnswersTruncated, s.AnswersDropped = l.limiter.truncated.Load(), l.limiter.dropped.Load()
 	if l.dotLimiter != nil {

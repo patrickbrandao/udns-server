@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useState } from "react";
+import { useEffect, useEffectEvent, useState, type ReactNode } from "react";
 import { api, ApiError, errorMessage, mayBeDone } from "../../api/client";
 import { isProblem } from "../../api/problem";
 import type { EditResult, Finding } from "../../api/types";
@@ -12,11 +12,13 @@ import { Data } from "../../ui/Data";
 import { Dialog } from "../../ui/Dialog";
 import { Diff, Value } from "../../ui/Diff";
 import { Notice } from "../../ui/Notice";
-import { keyOf, plain, type Untrusted } from "../../untrusted";
+import { Time } from "../../ui/Timestamp";
+import { keyOf, plain, raw, type AnyText, type Untrusted } from "../../untrusted";
 import {
   draftKey,
   isBack,
   openConflict,
+  rebaseDraft,
   toChange,
   type Draft,
   type Drafts,
@@ -28,7 +30,15 @@ function draftSignature(draft: Draft): string {
   const version = draft.base?.version ?? "";
   const value =
     draft.value === null ? "delete" : `${String(draft.value.ttl)}:${keyOf(...draft.value.records)}`;
-  return `${draftKey(draft)}@${version}=${value}`;
+  let meta = "";
+  if (draft.meta !== undefined) {
+    const { comment, ...rest } = draft.meta;
+    meta = `|${JSON.stringify({
+      ...rest,
+      ...(comment !== undefined ? { comment: keyOf(comment) } : {}),
+    })}`;
+  }
+  return `${draftKey(draft)}@${version}=${value}${meta}`;
 }
 
 function listSignature(drafts: Draft[]): string {
@@ -91,6 +101,201 @@ interface ReviewDialogProps {
   onClose: () => void;
 }
 
+export interface MetadataView {
+  disabled?: boolean | undefined;
+  comment?: AnyText | undefined;
+  expires_at?: string | null | undefined;
+  auto_hints?: boolean | undefined;
+  sync_ptr?: boolean | undefined;
+  weights?: number[] | null | undefined;
+}
+
+function hasText(text: AnyText | undefined): text is AnyText {
+  return text !== undefined && raw(text) !== raw("");
+}
+
+function resolvedMetaOf(draft: Draft): MetadataView {
+  const { base, meta } = draft;
+  const weights =
+    meta?.weights !== undefined
+      ? meta.weights && meta.weights.length > 0
+        ? meta.weights
+        : null
+      : (base?.weights ?? null);
+  return {
+    disabled: meta?.disabled ?? Boolean(base?.disabled),
+    comment: meta?.comment ?? base?.comment,
+    expires_at: meta?.expires_at !== undefined ? meta.expires_at : (base?.expires_at ?? null),
+    auto_hints: meta?.auto_hints ?? Boolean(base?.auto_hints),
+    sync_ptr: meta?.sync_ptr === true,
+    weights,
+  };
+}
+
+/** Displays active F10/F11 metadata on a single side (e.g. current value or conflict side). */
+export function MetadataSummary({ meta }: { meta: MetadataView }) {
+  const items: ReactNode[] = [];
+  if (meta.disabled === true) {
+    items.push(
+      <li key="disabled">
+        <Badge tone="warning">Disabled</Badge> Excluded from DNS answers, DNSSEC and AXFR.
+      </li>,
+    );
+  }
+  if (hasText(meta.comment)) {
+    items.push(
+      <li key="comment">
+        Comment: <Data value={meta.comment} />
+      </li>,
+    );
+  }
+  if (meta.expires_at !== undefined && meta.expires_at !== null) {
+    items.push(
+      <li key="expires">
+        Expires at: <Time value={meta.expires_at} />
+      </li>,
+    );
+  }
+  if (meta.auto_hints === true) {
+    items.push(<li key="auto_hints">Auto-hints: on</li>);
+  }
+  if (meta.sync_ptr === true) {
+    items.push(<li key="sync_ptr">Sync PTR: on</li>);
+  }
+  if (meta.weights !== undefined && meta.weights !== null && meta.weights.length > 0) {
+    items.push(<li key="weights">Weights: {meta.weights.join(", ")}</li>);
+  }
+  if (items.length === 0) return null;
+  return <ul className="row-note">{items}</ul>;
+}
+
+/** Displays F10/F11 metadata changes (and active metadata) for a pending draft. */
+function MetadataDiff({ draft }: { draft: Draft }) {
+  const { base, value, meta } = draft;
+  if (value === null) {
+    return (
+      <MetadataSummary
+        meta={{
+          ...(base ?? {}),
+          ...(meta?.sync_ptr === true ? { sync_ptr: true } : {}),
+        }}
+      />
+    );
+  }
+  const items: ReactNode[] = [];
+  if (meta?.disabled !== undefined) {
+    items.push(
+      <li key="disabled">
+        Disabled:{" "}
+        {base !== null
+          ? `${base.disabled ? "on" : "off"} → ${meta.disabled ? "on" : "off"}`
+          : meta.disabled
+            ? "on"
+            : "off"}
+      </li>,
+    );
+  } else if (base?.disabled === true) {
+    items.push(<li key="disabled">Disabled: on</li>);
+  }
+
+  if (meta?.comment !== undefined) {
+    const before = hasText(base?.comment) ? base.comment : undefined;
+    const after = hasText(meta.comment) ? meta.comment : undefined;
+    items.push(
+      <li key="comment">
+        Comment:{" "}
+        {before !== undefined && after !== undefined ? (
+          <>
+            <Data value={before} /> → <Data value={after} />
+          </>
+        ) : before !== undefined ? (
+          <>
+            <Data value={before} /> → none
+          </>
+        ) : after !== undefined ? (
+          <Data value={after} />
+        ) : (
+          "none"
+        )}
+      </li>,
+    );
+  } else if (hasText(base?.comment)) {
+    items.push(
+      <li key="comment">
+        Comment: <Data value={base.comment} />
+      </li>,
+    );
+  }
+
+  if (meta?.expires_at !== undefined) {
+    const before = base?.expires_at ?? null;
+    const after = meta.expires_at;
+    items.push(
+      <li key="expires">
+        Expires at:{" "}
+        {before !== null && after !== null ? (
+          <>
+            <Time value={before} /> → <Time value={after} />
+          </>
+        ) : before !== null ? (
+          <>
+            <Time value={before} /> → none
+          </>
+        ) : after !== null ? (
+          <Time value={after} />
+        ) : (
+          "none"
+        )}
+      </li>,
+    );
+  } else if (base?.expires_at !== undefined && base.expires_at !== null) {
+    items.push(
+      <li key="expires">
+        Expires at: <Time value={base.expires_at} />
+      </li>,
+    );
+  }
+
+  if (meta?.auto_hints !== undefined) {
+    items.push(
+      <li key="auto_hints">
+        Auto-hints:{" "}
+        {base !== null
+          ? `${base.auto_hints ? "on" : "off"} → ${meta.auto_hints ? "on" : "off"}`
+          : meta.auto_hints
+            ? "on"
+            : "off"}
+      </li>,
+    );
+  } else if (base?.auto_hints === true) {
+    items.push(<li key="auto_hints">Auto-hints: on</li>);
+  }
+
+  if (meta?.sync_ptr === true) {
+    items.push(<li key="sync_ptr">Sync PTR: on</li>);
+  }
+
+  if (meta?.weights !== undefined) {
+    const before = base?.weights?.length ? base.weights.join(", ") : null;
+    const after = meta.weights?.length ? meta.weights.join(", ") : null;
+    items.push(
+      <li key="weights">
+        Weights:{" "}
+        {before !== null && after !== null
+          ? `${before} → ${after}`
+          : before !== null
+            ? `${before} → none`
+            : (after ?? "none")}
+      </li>,
+    );
+  } else if (base?.weights?.length) {
+    items.push(<li key="weights">Weights: {base.weights.join(", ")}</li>);
+  }
+
+  if (items.length === 0) return null;
+  return <ul className="row-note">{items}</ul>;
+}
+
 /** Changes to look at, without anything to do with them. */
 export function DraftList({ drafts }: { drafts: Draft[] }) {
   if (drafts.length === 0) return null;
@@ -107,6 +312,7 @@ export function DraftList({ drafts }: { drafts: Draft[] }) {
             <ChangeBadge draft={draft} />
           </div>
           <Diff before={draft.base} after={draft.value} />
+          <MetadataDiff draft={draft} />
         </li>
       ))}
     </ul>
@@ -341,15 +547,26 @@ export function ReviewDialog(props: ReviewDialogProps) {
                 <div className="sides">
                   <section aria-label={`Your value of ${label}`}>
                     <h4>Your value</h4>
-                    {draft.value === null ? <p>Delete the record set</p> : null}
-                    {draft.value !== null && <Value value={draft.value} />}
+                    {draft.value === null ? (
+                      <>
+                        <p>Delete the record set</p>
+                        {draft.meta?.sync_ptr === true && (
+                          <MetadataSummary meta={{ sync_ptr: true }} />
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <Value value={draft.value} />
+                        <MetadataSummary meta={resolvedMetaOf(draft)} />
+                      </>
+                    )}
                     <div className="row">
                       {canEdit && (
                         <Button
                           small
                           aria-label={`Use your value of ${label}`}
                           onPress={() => {
-                            drafts.put({ ...draft, base: conflict.current });
+                            drafts.put(rebaseDraft(draft, conflict.current));
                           }}
                         >
                           Use your value
@@ -378,6 +595,7 @@ export function ReviewDialog(props: ReviewDialogProps) {
                       )}
                     </h4>
                     <Value value={conflict.current} />
+                    {conflict.current !== null && <MetadataSummary meta={conflict.current} />}
                     <Button
                       small
                       aria-label={`Keep the current value of ${label}`}
@@ -396,6 +614,7 @@ export function ReviewDialog(props: ReviewDialogProps) {
                   ) : (
                     <Diff before={draft.base} after={draft.value} />
                   )}
+                  <MetadataDiff draft={draft} />
                   <div className="row">
                     {canEdit && draft.value !== null && (
                       <Button

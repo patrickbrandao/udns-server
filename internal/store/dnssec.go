@@ -116,6 +116,17 @@ type DSFact struct {
 	// that checked them with the DS a moment before it was gone asks for signatures until these are gone too. When
 	// another DS takes the place of the old one it does not matter: they have both keys.
 	KeyTTL uint32 `json:"key_ttl,omitempty"`
+	// Withdrawn, when State is DSRemoved, records that the key was already withdrawn (or never published)
+	// across the cluster as a KeySpare — or had its private part permanently discarded via lost_private
+	// recovery — when ConfirmDS or ConfirmDSRemoved marked it removed. Replicated so peers (via
+	// ApplyBatches, ImportSnapshot, or reset-group) never re-publish it without pre-signing or wait
+	// on wait_alg_retire for signatures that can no longer be produced.
+	Withdrawn bool `json:"withdrawn,omitempty"`
+	// FromSpare, when State is DSRemoved, records that the key was a KeySpare (outside awaitingFirstDS)
+	// when ConfirmDS or ConfirmDSRemoved marked it removed. Allows nodes without local wait state
+	// (ApplyBatches, ImportSnapshot, reset-group) to avoid publishing it in DNSKEY without pre-signing
+	// while still signing with it if a peer may remain in Phase A (!Withdrawn).
+	FromSpare bool `json:"from_spare,omitempty"`
 }
 
 // Lasts returns for how long, from At, a resolver may act on a DS that was removed.
@@ -156,6 +167,9 @@ type DNSSEC struct {
 	disable      bool
 }
 
+// PlanVersion returns the HLC version of the dnssec plan item (updated by CancelDNSSEC or a winning RollDNSSECKey).
+func (d *DNSSEC) PlanVersion() Version { return d.plan }
+
 // DNSSECKey is a key, without its private part: see Store.Private and ZoneToSign.Private.
 type DNSSECKey struct {
 	ID        string
@@ -168,7 +182,10 @@ type DNSSECKey struct {
 	DS      DSFact
 	// PrivateMissing: the private part has not arrived, and this server cannot sign with the key.
 	PrivateMissing bool
-	Version        Version
+	// PrivateLost: the private part was permanently removed (lost_private recovery) and no server
+	// can sign with this key.
+	PrivateLost bool
+	Version     Version
 
 	sealed []byte // the private part, encrypted
 }
@@ -230,7 +247,7 @@ func loadDNSSEC(t *txn, zone Key) (d DNSSEC, err error) {
 					k.DS.State = DSPublished
 				}
 				d.Keys = append(d.Keys, DNSSECKey{ID: id, Algorithm: k.Algorithm, PublicKey: k.PublicKey, Created: k.Created, ZoneTTL: k.ZoneTTL,
-					DS: k.DS, PrivateMissing: missing, Version: version, sealed: private})
+					DS: k.DS, PrivateMissing: missing, PrivateLost: !missing && len(private) == 0, Version: version, sealed: private})
 			case id == dnssecPlan:
 				d.plan = version
 				_ = json.Unmarshal(value, &plan)
@@ -370,7 +387,7 @@ func (d *DNSSEC) AlgorithmRollover() bool {
 	inAlg := d.Keys[0].Algorithm
 	for i := range d.Keys[1:] {
 		k := &d.Keys[i+1]
-		if k.Role == KeyOutgoing && k.Algorithm != inAlg {
+		if k.Role == KeyOutgoing && k.Algorithm != inAlg && !k.DS.Withdrawn && (k.DS.State != DSRemoved || !k.PrivateLost) {
 			return true
 		}
 	}
@@ -431,6 +448,12 @@ type DNSSECChange struct {
 	LostPrivate bool
 	// DeleteKeys, when non-empty in FinishDNSSEC (except when disabling), deletes only these non-active keys.
 	DeleteKeys []string
+	// WithdrawnKeys, on ConfirmDS or ConfirmDSRemoved, marks those KeySpare IDs with DSFact.Withdrawn
+	// (set by server.Signer.Change once a different-algorithm spare has completed withdrawal & retire).
+	WithdrawnKeys []string
+	// FromSpareKeys, on ConfirmDS or ConfirmDSRemoved, marks those different-algorithm KeySpare IDs
+	// that were not published in DNSKEY at confirmation time with DSFact.FromSpare.
+	FromSpareKeys []string
 	// Allowed is as in Edit.
 	Allowed func(context.Context) error `json:"-"`
 
@@ -474,6 +497,11 @@ func (s *Store) ChangeDNSSEC(ctx context.Context, c DNSSECChange) (Result, error
 		if !r.exists(zone) {
 			return nil, fmt.Errorf("%s: %w", zone, ErrNotFound)
 		}
+		zd := ParseZoneData(r.value)
+		if kind := NormalizeZoneKind(zd.Kind); kind != ZoneKindPrimary &&
+			(c.Action == EnableDNSSEC || c.Action == ConfirmDS || c.Action == RollDNSSECKey || c.Action == SetDenial) {
+			return nil, fmt.Errorf("%s: DNSSEC %s is not allowed on %s zone: %w", zone, c.Action, kind, ErrDNSSECState)
+		}
 		d, err := loadDNSSEC(e.t, zone)
 		if err != nil {
 			return nil, err
@@ -483,6 +511,11 @@ func (s *Store) ChangeDNSSEC(ctx context.Context, c DNSSECChange) (Result, error
 		}
 		if !d.Allows(c.Action) {
 			return nil, fmt.Errorf("%s: %s in the state %s, step %q: %w", zone, c.Action, d.State, d.Step, ErrDNSSECState)
+		}
+		if c.Action == EnableDNSSEC {
+			if zd.AutoPTR != nil && zd.AutoPTR.Enabled {
+				return nil, fmt.Errorf("%s: %w", zone, ErrAutoPTRWithDNSSEC)
+			}
 		}
 		if c.At.IsZero() {
 			c.At = s.now()
@@ -530,8 +563,10 @@ func (s *Store) ChangeDNSSEC(ctx context.Context, c DNSSECChange) (Result, error
 		case ConfirmDSRemoved:
 			// The DNSKEY records have the TTL of the SOA one (capped when signed).
 			c.keyTTL = ceilSeconds(remSOA)
-			if soa := records.Lookup(zone.Zone, dns.TypeSOA); soa.Kind == dns.Found {
-				c.keyTTL = max(c.keyTTL, min(soa.Set.TTL, maxSignedTTL))
+			if records != nil {
+				if soa := records.Lookup(zone.Zone, dns.TypeSOA); soa.Kind == dns.Found {
+					c.keyTTL = max(c.keyTTL, min(soa.Set.TTL, maxSignedTTL))
+				}
 			}
 		}
 		return d.edit(zone, c, e.version.String())
@@ -594,6 +629,9 @@ func (d *DNSSEC) edit(zone Key, c DNSSECChange, id string) (items []EditItem, er
 	}
 	removed := DSFact{State: DSRemoved, At: c.At, TTL: cmp.Or(c.DSTTL, DefaultDSTTL)}
 
+	awaitingFirst := (d.State == DNSSECAwaitingDS || (d.State == DNSSECDisabling && d.Step == StepRemoveDS)) &&
+		!slices.ContainsFunc(d.Keys, func(k DNSSECKey) bool { return !k.never() })
+
 	switch c.Action {
 	case EnableDNSSEC:
 		c.Denial = cmp.Or(c.Denial, DenialNSEC3)
@@ -626,14 +664,38 @@ func (d *DNSSEC) edit(zone Key, c DNSSECChange, id string) (items []EditItem, er
 			if k := &d.Keys[i]; i == 0 {
 				ds(k, DSFact{State: DSPublished, At: c.At, TTL: cmp.Or(c.DSTTL, knownTTL)})
 			} else if !k.removed() {
-				ds(k, removed)
+				fact := removed
+				if k.Role == KeySpare && !awaitingFirst {
+					if slices.Contains(c.WithdrawnKeys, k.ID) {
+						fact.FromSpare = true
+						fact.Withdrawn = true
+					} else if slices.Contains(c.FromSpareKeys, k.ID) {
+						fact.FromSpare = true
+					}
+				}
+				if (k.PrivateMissing && c.LostPrivate) || k.PrivateLost {
+					fact.Withdrawn = true
+				}
+				ds(k, fact)
 			}
 		}
 	case ConfirmDSRemoved:
 		removed.KeyTTL = c.keyTTL
 		for i := range d.Keys {
 			if k := &d.Keys[i]; !k.removed() {
-				ds(k, removed)
+				fact := removed
+				if k.Role == KeySpare && !awaitingFirst {
+					if slices.Contains(c.WithdrawnKeys, k.ID) {
+						fact.FromSpare = true
+						fact.Withdrawn = true
+					} else if slices.Contains(c.FromSpareKeys, k.ID) {
+						fact.FromSpare = true
+					}
+				}
+				if (k.PrivateMissing && c.LostPrivate) || k.PrivateLost {
+					fact.Withdrawn = true
+				}
+				ds(k, fact)
 			}
 		}
 	case FinishDNSSEC:

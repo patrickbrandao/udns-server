@@ -7,6 +7,7 @@ import (
 
 	"github.com/patrickbrandao/udns-server/internal/api"
 	"github.com/patrickbrandao/udns-server/internal/backup"
+	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/dnssec"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/metrics"
@@ -34,6 +35,23 @@ func (d *trackedDatabase) Commit(ctx context.Context, e store.Edit) (store.Resul
 	return res, err
 }
 
+func (d *trackedDatabase) CommitRRsets(ctx context.Context, author string, source store.Source, dry bool, edits []store.RRsetEdit, allowed func(context.Context) error, checkPTR func(ctx context.Context, revZone, ptrName dns.Name) error, opts ...store.RRsetCommitOptions) (store.Result, error) {
+	res, err := d.database.CommitRRsets(ctx, author, source, dry, edits, allowed, checkPTR, opts...)
+	if !dry {
+		d.recordResult(source, err)
+		if err == nil && d.onChange != nil && tsigKeysChanged(res.Changed) {
+			d.onChange(ctx, res.Changed)
+		}
+	}
+	return res, err
+}
+
+func (d *trackedDatabase) SetZoneOptions(ctx context.Context, c store.ZoneOptionsChange) (store.Result, error) {
+	res, err := d.database.SetZoneOptions(ctx, c)
+	d.recordResult(c.Source, err)
+	return res, err
+}
+
 func (d *trackedDatabase) Restore(ctx context.Context, r store.Restore) (store.Restoration, error) {
 	res, err := d.database.Restore(ctx, r)
 	d.recordResult(r.Source, err)
@@ -44,7 +62,7 @@ func (d *trackedDatabase) Restore(ctx context.Context, r store.Restore) (store.R
 }
 
 // onStoreChange synchronously refreshes the in-memory TSIG key cache after local commits or
-// restores that may affect TSIG keys, zones or accounts.
+// restores that may affect TSIG keys, zones, accounts or permissions.
 func (s *server) onStoreChange(ctx context.Context, _ []store.Key) {
 	k := s.tsigKeys.Load()
 	if k == nil {
@@ -71,6 +89,18 @@ func (d *trackedDatabase) SetZoneECS(ctx context.Context, c store.ZoneECSChange)
 
 func (d *trackedDatabase) ChangeDNSSEC(ctx context.Context, c store.DNSSECChange) (store.Result, error) {
 	res, err := d.database.ChangeDNSSEC(ctx, c)
+	d.recordResult(c.Source, err)
+	return res, err
+}
+
+func (d *trackedDatabase) SetZoneTransferConfig(ctx context.Context, c store.ZoneTransferChange) (store.Result, error) {
+	res, err := d.database.SetZoneTransferConfig(ctx, c)
+	d.recordResult(c.Source, err)
+	return res, err
+}
+
+func (d *trackedDatabase) SetCatalogMembers(ctx context.Context, c store.CatalogMembersChange) (store.Result, error) {
+	res, err := d.database.SetCatalogMembers(ctx, c)
 	d.recordResult(c.Source, err)
 	return res, err
 }
@@ -125,6 +155,9 @@ func (s *server) zoneMemoryBytes() uint64 {
 				total += dnssec.ZoneMemoryBytes(v.Zone)
 			}
 		}
+	}
+	for z := range snap.AllCatalogZones() {
+		total += dnssec.ZoneMemoryBytes(z)
 	}
 	if total < 0 {
 		return 0
@@ -403,8 +436,10 @@ func (s *server) checkSwitchExpiry(ctx context.Context) {
 			}
 			continue
 		}
-		cur, err := db.GetSwitch(ctx, exp.name)
+		sctx, cancel := context.WithTimeout(ctx, switchExpiryTimeout)
+		cur, err := db.GetSwitch(sctx, exp.name)
 		if err != nil {
+			cancel()
 			markRetry(exp.name)
 			if apiSrv != nil {
 				apiSrv.NotifySwitch(exp.name, disabled)
@@ -413,7 +448,7 @@ func (s *server) checkSwitchExpiry(ctx context.Context) {
 		}
 		notify := cur
 		if cur.Enabled && (cur.Until == nil || !now.Before(*cur.Until)) {
-			updated, err := db.SetSwitch(ctx, exp.name, cur.Version, false, nil)
+			updated, err := db.SetSwitch(sctx, exp.name, cur.Version, false, nil)
 			if err != nil {
 				markRetry(exp.name)
 				notify = store.SwitchState{Name: exp.name, Enabled: false, Version: cur.Version}
@@ -421,6 +456,7 @@ func (s *server) checkSwitchExpiry(ctx context.Context) {
 				notify = updated
 			}
 		}
+		cancel()
 		if apiSrv != nil {
 			apiSrv.NotifySwitch(exp.name, notify)
 		}

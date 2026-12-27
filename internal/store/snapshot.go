@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"time"
 
@@ -127,6 +130,14 @@ type wireSnapshotChunk struct {
 	Reserve  []wireSnapshotReserve `json:"reserve,omitempty"`
 	Dropped  []wireSnapshotDropped `json:"dropped,omitempty"`
 	Batches  []wireBatch           `json:"batches,omitempty"`
+}
+
+// ClearSnapshotChunk wipes decrypted Private buffers inside c in place (D-0064).
+func ClearSnapshotChunk(c *SnapshotChunk) {
+	if c == nil {
+		return
+	}
+	clearSnapshotChunkPrivate(c)
 }
 
 func clearSnapshotChunkPrivate(c *SnapshotChunk) {
@@ -495,6 +506,12 @@ func (s *Store) ExportSnapshot(ctx context.Context, emit func(SnapshotChunk) err
 		}
 		size := 128 + len(rec)*40
 		hasData := false
+		flushedFinal := false
+		defer func() {
+			if !flushedFinal {
+				clearSnapshotChunkPrivate(&pending)
+			}
+		}()
 
 		flush := func(end bool) error {
 			chunk := pending
@@ -585,6 +602,7 @@ func (s *Store) ExportSnapshot(ctx context.Context, emit func(SnapshotChunk) err
 			}
 			est := estimateKeyBytes(it.Key) + 320 + estimateValueBytes(it.Value) + base64Bytes(len(it.Private))
 			if err := makeRoom(est); err != nil {
+				clear(it.Private)
 				return err
 			}
 			pending.Items = append(pending.Items, it)
@@ -595,12 +613,13 @@ func (s *Store) ExportSnapshot(ctx context.Context, emit func(SnapshotChunk) err
 		}
 
 		// 2. RRsets (live and tombstones).
-		err = t.each(`SELECT zone, view, name, type, version, value, zone_created
+		err = t.each(`SELECT zone, view, name, type, version, value, meta, zone_created
 			FROM rrset ORDER BY zone, view, name, type`, nil, func(scan func(...any) error) error {
 			it := SnapshotRRset{Key: Key{Kind: KindRRset}}
 			var val []byte
+			var metaStr string
 			if err := scan(nameColumn{&it.Key.Zone}, &it.Key.View, nameColumn{&it.Key.Name}, &it.Key.Type,
-				&it.Version, &val, &it.Created); err != nil {
+				&it.Version, &val, &metaStr, &it.Created); err != nil {
 				return dbError("export rrset", err)
 			}
 			if it.Key.View != "" {
@@ -609,7 +628,7 @@ func (s *Store) ExportSnapshot(ctx context.Context, emit func(SnapshotChunk) err
 				}
 			}
 			if val != nil {
-				v, err := s.decode(it.Key, bytes.Clone(val))
+				v, err := s.decodeWithMeta(it.Key, bytes.Clone(val), metaStr)
 				if err != nil {
 					return err
 				}
@@ -627,14 +646,15 @@ func (s *Store) ExportSnapshot(ctx context.Context, emit func(SnapshotChunk) err
 		}
 
 		// 3. Reserve entries (specs/008:87).
-		err = t.each(`SELECT kind, zone, view, name, type, account, id, version, value, private,
+		err = t.each(`SELECT kind, zone, view, name, type, account, id, version, value, meta, private,
 			private_missing, zone_created, account_created
 			FROM reserve ORDER BY zone, view, name, type, kind, account, id, version`, nil, func(scan func(...any) error) error {
 			var res SnapshotReserve
 			var val, sealed []byte
+			var metaStr string
 			if err := scan(&res.Key.Kind, nameColumn{&res.Key.Zone}, &res.Key.View, nameColumn{&res.Key.Name},
 				&res.Key.Type, &res.Key.Account, &res.Key.ID,
-				&res.Version, &val, &sealed, &res.PrivateMissing,
+				&res.Version, &val, &metaStr, &sealed, &res.PrivateMissing,
 				&res.Created.Zone, &res.Created.Account); err != nil {
 				return dbError("export reserve", err)
 			}
@@ -644,7 +664,7 @@ func (s *Store) ExportSnapshot(ctx context.Context, emit func(SnapshotChunk) err
 				}
 			}
 			if val != nil {
-				v, err := s.decode(res.Key, bytes.Clone(val))
+				v, err := s.decodeWithMeta(res.Key, bytes.Clone(val), metaStr)
 				if err != nil {
 					return err
 				}
@@ -659,6 +679,7 @@ func (s *Store) ExportSnapshot(ctx context.Context, emit func(SnapshotChunk) err
 			}
 			est := estimateKeyBytes(res.Key) + 280 + estimateValueBytes(res.Value) + base64Bytes(len(res.Private))
 			if err := makeRoom(est); err != nil {
+				clear(res.Private)
 				return err
 			}
 			pending.Reserve = append(pending.Reserve, res)
@@ -669,15 +690,16 @@ func (s *Store) ExportSnapshot(ctx context.Context, emit func(SnapshotChunk) err
 		}
 
 		// 4. Dropped RRsets (history of deleted zones).
-		err = t.each(`SELECT zone, view, name, type, version, value, zone_created, dropped
+		err = t.each(`SELECT zone, view, name, type, version, value, meta, zone_created, dropped
 			FROM dropped_rrset ORDER BY zone, view, name, type, version`, nil, func(scan func(...any) error) error {
 			d := SnapshotDroppedRRset{Key: Key{Kind: KindRRset}}
 			var val []byte
+			var metaStr string
 			if err := scan(nameColumn{&d.Key.Zone}, &d.Key.View, nameColumn{&d.Key.Name}, &d.Key.Type,
-				&d.Version, &val, &d.Created, &d.Dropped); err != nil {
+				&d.Version, &val, &metaStr, &d.Created, &d.Dropped); err != nil {
 				return dbError("export dropped rrset", err)
 			}
-			v, err := s.decode(d.Key, bytes.Clone(val))
+			v, err := s.decodeWithMeta(d.Key, bytes.Clone(val), metaStr)
 			if err != nil {
 				return err
 			}
@@ -694,10 +716,22 @@ func (s *Store) ExportSnapshot(ctx context.Context, emit func(SnapshotChunk) err
 		}
 
 		// 5. Available history batches (without private parts, which live in item/reserve, and
-		// without local displaced marks, per specs/008:88-89).
-		var infos []BatchInfo
-		err = t.each("SELECT version, origin, seq, author, source, time FROM batch ORDER BY version", nil,
-			func(scan func(...any) error) error {
+		// without local displaced marks, per specs/008:88-89), paginated over the primary key
+		// index so export memory stays O(1) even with hundreds of thousands of history batches.
+		const exportBatchPageSize = 512
+		var lastVersion Version
+		for {
+			infos := make([]BatchInfo, 0, exportBatchPageSize)
+			var query string
+			var args []any
+			if lastVersion.IsZero() {
+				query = "SELECT version, origin, seq, author, source, time FROM batch ORDER BY version LIMIT ?"
+				args = []any{exportBatchPageSize}
+			} else {
+				query = "SELECT version, origin, seq, author, source, time FROM batch WHERE version > ? ORDER BY version LIMIT ?"
+				args = []any{lastVersion.bytes(), exportBatchPageSize}
+			}
+			err = t.each(query, args, func(scan func(...any) error) error {
 				var info BatchInfo
 				var ms int64
 				if err := scan(&info.Version, &info.Origin, &info.Seq, &info.Author, &info.Source, &ms); err != nil {
@@ -707,23 +741,35 @@ func (s *Store) ExportSnapshot(ctx context.Context, emit func(SnapshotChunk) err
 				infos = append(infos, info)
 				return nil
 			})
-		if err != nil {
-			return err
-		}
-		for _, info := range infos {
-			changes, err := s.readChanges(t, info.Version, "TRUE", nil)
 			if err != nil {
 				return err
 			}
-			b := Batch{BatchInfo: info, Changes: changes}
-			est := estimateBatchBytes(b)
-			if err := makeRoom(est); err != nil {
-				return err
+			if len(infos) == 0 {
+				break
 			}
-			pending.Batches = append(pending.Batches, b)
+			for _, info := range infos {
+				changes, err := s.readChanges(t, info.Version, "TRUE", nil)
+				if err != nil {
+					return err
+				}
+				b := Batch{BatchInfo: info, Changes: changes}
+				est := estimateBatchBytes(b)
+				if err := makeRoom(est); err != nil {
+					return err
+				}
+				pending.Batches = append(pending.Batches, b)
+				lastVersion = info.Version
+			}
+			if len(infos) < exportBatchPageSize {
+				break
+			}
 		}
 
-		return flush(true)
+		if err := flush(true); err != nil {
+			return err
+		}
+		flushedFinal = true
+		return nil
 	})
 }
 
@@ -753,6 +799,21 @@ func estimateValueBytes(v Value) int {
 		for _, d := range v.Raw.Data {
 			n += estimateRRsetDataBytes(d)
 		}
+		if len(v.Raw.Meta) > 0 {
+			n += len(v.Raw.Meta) + 12
+		} else if v.Meta != nil && !v.Meta.IsZero() {
+			n += len(EncodeRRsetMeta(*v.Meta)) + 12
+		}
+		return n
+	}
+	if v.RRset != nil {
+		n := 40
+		for r := range v.RRset.Records() {
+			n += estimateRRsetDataBytes(r.Data)
+		}
+		if v.Meta != nil && !v.Meta.IsZero() {
+			n += len(EncodeRRsetMeta(*v.Meta)) + 12
+		}
 		return n
 	}
 	return len(v.Data) + 20
@@ -767,12 +828,15 @@ func estimateBatchBytes(b Batch) int {
 }
 
 // Prepared snapshot structures validated before entering the write transaction.
+// Only owner metadata and compact per-key tracking sets are retained in memory across
+// passes; non-owner items, RRsets, reserves, dropped RRsets, and history batches are
+// streamed chunk-by-chunk directly into the SQLite transaction to keep RAM O(1 chunk).
 
 type preparedSnapshotItem struct {
 	key            Key
 	version        Version
 	value          []byte
-	private        Private
+	sealedPrivate  []byte
 	privateMissing bool
 	created        Creations
 	floor          Version
@@ -780,28 +844,14 @@ type preparedSnapshotItem struct {
 	newest         Version
 }
 
-type preparedSnapshotRRset struct {
-	key     Key
-	version Version
-	value   []byte
-	created Version
-}
-
 type preparedSnapshotReserve struct {
 	key            Key
 	version        Version
 	value          []byte
-	private        Private
+	meta           string
+	sealedPrivate  []byte
 	privateMissing bool
 	created        Creations
-}
-
-type preparedSnapshotDropped struct {
-	key     Key
-	version Version
-	value   []byte
-	created Version
-	dropped Version
 }
 
 type preparedSnapshotBatch struct {
@@ -809,16 +859,114 @@ type preparedSnapshotBatch struct {
 	changes []preparedChange
 }
 
-type preparedSnapshot struct {
-	clock      Version
-	maxVersion Version
-	received   map[ServerID]uint64
-	owners     map[Key]preparedSnapshotItem
-	items      map[Key]preparedSnapshotItem
-	rrsets     map[Key]preparedSnapshotRRset
-	reserves   map[Key][]preparedSnapshotReserve
-	dropped    []preparedSnapshotDropped
-	batches    []preparedSnapshotBatch
+type preparedSnapshotMeta struct {
+	clock          Version
+	maxVersion     Version
+	received       map[ServerID]uint64
+	batchOrigins   map[ServerID]struct{}
+	owners         map[Key]preparedSnapshotItem
+	ownerReserves  map[Key][]preparedSnapshotReserve
+	nonOwnerResCnt map[Key]int
+	fullReserve    map[Key]struct{}
+}
+
+type snapshotIter func(yield func(SnapshotChunk) error) error
+
+func sliceSnapshotIter(chunks []SnapshotChunk) snapshotIter {
+	return func(yield func(SnapshotChunk) error) error {
+		for _, c := range chunks {
+			if err := yield(c); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
+const (
+	// defaultMaxSnapshotOwnerBytes caps in-memory owner + ownerReserve metadata retained
+	// during prepareSnapshotStream so snapshots up to 4 GiB stay safely inside the 256 MB
+	// container limit (specs/007 RNF-01, D-0068).
+	defaultMaxSnapshotOwnerBytes int64 = 32 << 20
+	// defaultMaxSnapshotTrackEntries caps distinct item/RRset/reserve tracking entries in
+	// prepareSnapshotStream (10x the 50,000-record reference scale, ~16-24 MiB RAM).
+	defaultMaxSnapshotTrackEntries = 500_000
+	// maxAffectedNamesFlush bounds the in-memory affectedNames set during importSnapshotIter;
+	// settleName is idempotent, so flushing incrementally preserves exact CNAME precedence.
+	maxAffectedNamesFlush = 4096
+)
+
+func (s *Store) snapshotOwnerMemLimit() int64 {
+	if s.maxSnapshotOwnerBytes > 0 {
+		return s.maxSnapshotOwnerBytes
+	}
+	return defaultMaxSnapshotOwnerBytes
+}
+
+func (s *Store) snapshotTrackLimit() int {
+	if s.maxSnapshotTrackEntries > 0 {
+		return s.maxSnapshotTrackEntries
+	}
+	return defaultMaxSnapshotTrackEntries
+}
+
+func snapshotKeyDigest(k Key) [16]byte {
+	h := sha256.New()
+	var b [8]byte
+	writeBytes := func(p []byte) {
+		binary.BigEndian.PutUint64(b[:], uint64(len(p)))
+		_, _ = h.Write(b[:])
+		_, _ = h.Write(p)
+	}
+	writeStr := func(s string) {
+		binary.BigEndian.PutUint64(b[:], uint64(len(s)))
+		_, _ = h.Write(b[:])
+		_, _ = h.Write([]byte(s))
+	}
+	writeStr(string(k.Kind))
+	writeBytes(nameKey(k.Zone))
+	writeStr(k.View)
+	writeBytes(nameKey(k.Name))
+	binary.BigEndian.PutUint16(b[:2], uint16(k.Type))
+	_, _ = h.Write(b[:2])
+	writeStr(k.Account)
+	writeStr(k.ID)
+	var sum [32]byte
+	h.Sum(sum[:0])
+	var out [16]byte
+	copy(out[:], sum[:16])
+	return out
+}
+
+func snapshotDisplacedDigest(k Key, v Version) [16]byte {
+	kd := snapshotKeyDigest(k)
+	h := sha256.New()
+	_, _ = h.Write(kd[:])
+	_, _ = h.Write(v.bytes())
+	var sum [32]byte
+	h.Sum(sum[:0])
+	var out [16]byte
+	copy(out[:], sum[:16])
+	return out
+}
+
+func encodeSnapshotValueMeta(k Key, v Value) ([]byte, string, error) {
+	val, err := v.encode(k)
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: %s value: %w", ErrSnapshot, k, err)
+	}
+	meta, err := v.encodeMeta(k)
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: %s meta: %w", ErrSnapshot, k, err)
+	}
+	return val, meta, nil
+}
+
+func insertDroppedRRset(t *txn, k Key, version Version, val []byte, meta string, created, dropped Version) error {
+	_, err := t.exec(`INSERT OR IGNORE INTO dropped_rrset (zone, view, name, type, version, value, meta, zone_created, dropped)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		append(k.rrsetArgs(), version.bytes(), val, meta, created.bytes(), dropped.bytes())...)
+	return err
 }
 
 func validSnapshotCreations(k Key, version Version, c Creations) bool {
@@ -843,267 +991,343 @@ func validSnapshotCreations(k Key, version Version, c Creations) bool {
 	return true
 }
 
-func (s *Store) prepareSnapshot(chunks []SnapshotChunk) (*preparedSnapshot, error) {
-	if len(chunks) == 0 {
-		return nil, fmt.Errorf("%w: no chunks", ErrSnapshot)
+func (s *Store) prepareSnapshot(chunks []SnapshotChunk) (*preparedSnapshotMeta, error) {
+	return s.prepareSnapshotStream(sliceSnapshotIter(chunks), false, false)
+}
+
+func (s *Store) prepareSnapshotStream(iter snapshotIter, backup, newGroup bool) (*preparedSnapshotMeta, error) {
+	meta := &preparedSnapshotMeta{
+		received:       map[ServerID]uint64{},
+		batchOrigins:   map[ServerID]struct{}{},
+		owners:         map[Key]preparedSnapshotItem{},
+		ownerReserves:  map[Key][]preparedSnapshotReserve{},
+		nonOwnerResCnt: map[Key]int{},
+		fullReserve:    map[Key]struct{}{},
 	}
-	if !chunks[0].Start {
-		return nil, fmt.Errorf("%w: first chunk missing start mark", ErrSnapshot)
+	seenItems := map[[16]byte]struct{}{}
+	seenRRsets := map[[16]byte]struct{}{}
+	seenReserve := map[[16]byte]struct{}{}
+	resCounts := map[[16]byte]int{}
+	ownerMemLimit := s.snapshotOwnerMemLimit()
+	trackLimit := s.snapshotTrackLimit()
+	var ownerBytes int64
+	trackEntries := 0
+	chargeOwner := func(n int64) error {
+		ownerBytes += n
+		if ownerBytes > ownerMemLimit {
+			return fmt.Errorf("%w: snapshot owner metadata exceeds memory budget (%d > %d bytes)", ErrSnapshot, ownerBytes, ownerMemLimit)
+		}
+		return nil
 	}
-	if !chunks[len(chunks)-1].End {
-		return nil, fmt.Errorf("%w: last chunk missing end mark", ErrSnapshot)
+	chargeTrack := func() error {
+		trackEntries++
+		if trackEntries > trackLimit {
+			return fmt.Errorf("%w: snapshot entry count exceeds memory budget (%d > %d)", ErrSnapshot, trackEntries, trackLimit)
+		}
+		return nil
 	}
-	plan := &preparedSnapshot{
-		clock:    chunks[0].Clock,
-		received: make(map[ServerID]uint64, len(chunks[0].Received)),
-		owners:   map[Key]preparedSnapshotItem{},
-		items:    map[Key]preparedSnapshotItem{},
-		rrsets:   map[Key]preparedSnapshotRRset{},
-		reserves: map[Key][]preparedSnapshotReserve{},
-	}
-	seenReserve := map[displaced]struct{}{}
+
 	trackMax := func(v Version) error {
 		if v.Time > maxVersionTime || (!v.IsZero() && v.Server == 0) {
 			return fmt.Errorf("%w: invalid version: %w", ErrSnapshot, ErrHeader)
 		}
-		plan.maxVersion = newer(plan.maxVersion, v)
+		meta.maxVersion = newer(meta.maxVersion, v)
 		return nil
 	}
-	if err := trackMax(plan.clock); err != nil {
-		return nil, fmt.Errorf("clock: %w", err)
-	}
-	for id, seq := range chunks[0].Received {
-		if id == 0 || seq > maxSequence {
-			return nil, fmt.Errorf("%w: received summary: %w", ErrSnapshot, ErrHeader)
-		}
-		plan.received[id] = seq
-	}
 
-	for i, chunk := range chunks {
+	chunkCount := 0
+	sawEnd := false
+	endIdx := -1
+
+	err := iter(func(chunk SnapshotChunk) error {
+		i := chunkCount
+		if sawEnd {
+			return fmt.Errorf("%w: chunk %d unexpected end mark", ErrSnapshot, endIdx)
+		}
+		chunkCount++
+		if i == 0 {
+			if !chunk.Start {
+				return fmt.Errorf("%w: first chunk missing start mark", ErrSnapshot)
+			}
+			meta.clock = chunk.Clock
+			if err := trackMax(meta.clock); err != nil {
+				return fmt.Errorf("clock: %w", err)
+			}
+			for id, seq := range chunk.Received {
+				if id == 0 || seq > maxSequence {
+					return fmt.Errorf("%w: received summary: %w", ErrSnapshot, ErrHeader)
+				}
+				meta.received[id] = seq
+			}
+		} else {
+			if chunk.Start {
+				return fmt.Errorf("%w: chunk %d unexpected start mark", ErrSnapshot, i)
+			}
+			if !chunk.Clock.IsZero() || len(chunk.Received) > 0 {
+				return fmt.Errorf("%w: chunk %d carries header fields", ErrSnapshot, i)
+			}
+		}
 		if chunk.Seq != i {
-			return nil, fmt.Errorf("%w: chunk %d has seq %d", ErrSnapshot, i, chunk.Seq)
+			return fmt.Errorf("%w: chunk %d has seq %d", ErrSnapshot, i, chunk.Seq)
 		}
-		if chunk.Start != (i == 0) {
-			return nil, fmt.Errorf("%w: chunk %d unexpected start mark", ErrSnapshot, i)
-		}
-		if chunk.End != (i == len(chunks)-1) {
-			return nil, fmt.Errorf("%w: chunk %d unexpected end mark", ErrSnapshot, i)
-		}
-		if i > 0 && (!chunk.Clock.IsZero() || len(chunk.Received) > 0) {
-			return nil, fmt.Errorf("%w: chunk %d carries header fields", ErrSnapshot, i)
+		if chunk.End {
+			sawEnd = true
+			endIdx = i
 		}
 
 		for _, it := range chunk.Items {
 			k := it.Key.normalized()
 			if _, err := k.check(); err != nil || k.Kind == KindRRset {
-				return nil, fmt.Errorf("%w: item %s: %w", ErrSnapshot, k, cmp.Or(err, ErrKind))
+				return fmt.Errorf("%w: item %s: %w", ErrSnapshot, k, cmp.Or(err, ErrKind))
 			}
 			for _, v := range []Version{it.Version, it.Created.Zone, it.Created.Account, it.Floor, it.OwnerCreated, it.Newest} {
 				if err := trackMax(v); err != nil {
-					return nil, err
+					return err
 				}
 			}
 			fields := kinds[k.Kind]
 			if fields.owner {
 				if it.Version.IsZero() != it.Value.IsZero() {
-					return nil, fmt.Errorf("%w: owner %s version/value mismatch: %w", ErrSnapshot, k, ErrHeader)
+					return fmt.Errorf("%w: owner %s version/value mismatch: %w", ErrSnapshot, k, ErrHeader)
 				}
 				if !it.OwnerCreated.IsZero() && (it.OwnerCreated.Less(it.Floor) || it.Version.Less(it.OwnerCreated)) {
-					return nil, fmt.Errorf("%w: owner %s invalid creation metadata: %w", ErrSnapshot, k, ErrHeader)
+					return fmt.Errorf("%w: owner %s invalid creation metadata: %w", ErrSnapshot, k, ErrHeader)
 				}
 				if k.Kind == KindZone && (it.Newest.Less(it.Version) || it.Newest.Less(it.Floor)) {
-					return nil, fmt.Errorf("%w: zone %s newest precedes metadata: %w", ErrSnapshot, k, ErrHeader)
+					return fmt.Errorf("%w: zone %s newest precedes metadata: %w", ErrSnapshot, k, ErrHeader)
 				}
 			} else {
 				if it.Version.IsZero() {
-					return nil, fmt.Errorf("%w: item %s has zero version: %w", ErrSnapshot, k, ErrHeader)
+					return fmt.Errorf("%w: item %s has zero version: %w", ErrSnapshot, k, ErrHeader)
 				}
 				if !it.Floor.IsZero() || !it.OwnerCreated.IsZero() {
-					return nil, fmt.Errorf("%w: non-owner item %s has owner metadata: %w", ErrSnapshot, k, ErrHeader)
+					return fmt.Errorf("%w: non-owner item %s has owner metadata: %w", ErrSnapshot, k, ErrHeader)
 				}
 			}
 			if k.Kind != KindZone && !it.Newest.IsZero() {
-				return nil, fmt.Errorf("%w: non-zone item %s has newest version: %w", ErrSnapshot, k, ErrHeader)
+				return fmt.Errorf("%w: non-zone item %s has newest version: %w", ErrSnapshot, k, ErrHeader)
 			}
 			if !validSnapshotCreations(k, it.Version, it.Created) {
-				return nil, fmt.Errorf("%w: item %s invalid creations: %w", ErrSnapshot, k, ErrHeader)
+				return fmt.Errorf("%w: item %s invalid creations: %w", ErrSnapshot, k, ErrHeader)
 			}
 			if (len(it.Private) > 0 || it.PrivateMissing) && (it.Value.IsZero() || !fields.private) ||
 				(len(it.Private) > 0 && it.PrivateMissing) {
-				return nil, fmt.Errorf("%w: item %s: %w", ErrSnapshot, k, ErrPrivate)
+				return fmt.Errorf("%w: item %s: %w", ErrSnapshot, k, ErrPrivate)
 			}
 			val, err := it.Value.encode(k)
 			if err != nil {
-				return nil, fmt.Errorf("%w: item %s value: %w", ErrSnapshot, k, err)
+				return fmt.Errorf("%w: item %s value: %w", ErrSnapshot, k, err)
 			}
 			if len(val)+len(it.Private) > MaxItemSize {
-				return nil, fmt.Errorf("%w: item %s: %w", ErrSnapshot, k, ErrItemSize)
-			}
-			pi := preparedSnapshotItem{
-				key:            k,
-				version:        it.Version,
-				value:          val,
-				private:        it.Private,
-				privateMissing: it.PrivateMissing,
-				created:        it.Created,
-				floor:          it.Floor,
-				ownerCreated:   it.OwnerCreated,
-				newest:         it.Newest,
+				return fmt.Errorf("%w: item %s: %w", ErrSnapshot, k, ErrItemSize)
 			}
 			if fields.owner {
-				if _, dup := plan.owners[k]; dup {
-					return nil, fmt.Errorf("%w: duplicate owner %s", ErrSnapshot, k)
+				if _, dup := meta.owners[k]; dup {
+					return fmt.Errorf("%w: duplicate owner %s", ErrSnapshot, k)
 				}
-				plan.owners[k] = pi
+				var sealed []byte
+				if len(it.Private) > 0 {
+					sealed = s.keys.seal(k.privateRef(), it.Private.Reveal())
+				}
+				if err := chargeOwner(int64(len(val)+len(sealed)) + 128); err != nil {
+					return err
+				}
+				meta.owners[k] = preparedSnapshotItem{
+					key:            k,
+					version:        it.Version,
+					value:          val,
+					sealedPrivate:  sealed,
+					privateMissing: it.PrivateMissing,
+					created:        it.Created,
+					floor:          it.Floor,
+					ownerCreated:   it.OwnerCreated,
+					newest:         it.Newest,
+				}
 			} else {
-				if _, dup := plan.items[k]; dup {
-					return nil, fmt.Errorf("%w: duplicate item %s", ErrSnapshot, k)
+				kd := snapshotKeyDigest(k)
+				if _, dup := seenItems[kd]; dup {
+					return fmt.Errorf("%w: duplicate item %s", ErrSnapshot, k)
 				}
-				plan.items[k] = pi
+				if err := chargeTrack(); err != nil {
+					return err
+				}
+				seenItems[kd] = struct{}{}
 			}
 		}
 
 		for _, rr := range chunk.RRsets {
 			k := rr.Key.normalized()
 			if k.Kind != KindRRset {
-				return nil, fmt.Errorf("%w: rrset %s: %w", ErrSnapshot, k, ErrKind)
+				return fmt.Errorf("%w: rrset %s: %w", ErrSnapshot, k, ErrKind)
 			}
 			if _, err := k.check(); err != nil {
-				return nil, fmt.Errorf("%w: rrset %s: %w", ErrSnapshot, k, err)
+				return fmt.Errorf("%w: rrset %s: %w", ErrSnapshot, k, err)
 			}
 			if err := trackMax(rr.Version); err != nil {
-				return nil, err
+				return err
 			}
 			if err := trackMax(rr.Created); err != nil {
-				return nil, err
+				return err
 			}
 			if rr.Version.IsZero() {
-				return nil, fmt.Errorf("%w: rrset %s has zero version: %w", ErrSnapshot, k, ErrHeader)
+				return fmt.Errorf("%w: rrset %s has zero version: %w", ErrSnapshot, k, ErrHeader)
 			}
 			if rr.Created.IsZero() || rr.Version.Less(rr.Created) {
-				return nil, fmt.Errorf("%w: rrset %s invalid creation: %w", ErrSnapshot, k, ErrHeader)
+				return fmt.Errorf("%w: rrset %s invalid creation: %w", ErrSnapshot, k, ErrHeader)
 			}
-			val, err := rr.Value.encode(k)
+			val, rrMeta, err := encodeSnapshotValueMeta(k, rr.Value)
 			if err != nil {
-				return nil, fmt.Errorf("%w: rrset %s value: %w", ErrSnapshot, k, err)
+				return err
 			}
-			if len(val) > MaxItemSize {
-				return nil, fmt.Errorf("%w: rrset %s: %w", ErrSnapshot, k, ErrItemSize)
+			if len(val)+len(rrMeta) > MaxItemSize {
+				return fmt.Errorf("%w: rrset %s: %w", ErrSnapshot, k, ErrItemSize)
 			}
-			if _, dup := plan.rrsets[k]; dup {
-				return nil, fmt.Errorf("%w: duplicate rrset %s", ErrSnapshot, k)
+			kd := snapshotKeyDigest(k)
+			if _, dup := seenRRsets[kd]; dup {
+				return fmt.Errorf("%w: duplicate rrset %s", ErrSnapshot, k)
 			}
-			plan.rrsets[k] = preparedSnapshotRRset{
-				key:     k,
-				version: rr.Version,
-				value:   val,
-				created: rr.Created,
+			if err := chargeTrack(); err != nil {
+				return err
 			}
+			seenRRsets[kd] = struct{}{}
 		}
 
 		for _, res := range chunk.Reserve {
 			k := res.Key.normalized()
 			if _, err := k.check(); err != nil {
-				return nil, fmt.Errorf("%w: reserve %s: %w", ErrSnapshot, k, err)
+				return fmt.Errorf("%w: reserve %s: %w", ErrSnapshot, k, err)
 			}
 			for _, v := range []Version{res.Version, res.Created.Zone, res.Created.Account} {
 				if err := trackMax(v); err != nil {
-					return nil, err
+					return err
 				}
 			}
 			if res.Version.IsZero() {
-				return nil, fmt.Errorf("%w: reserve %s has zero version: %w", ErrSnapshot, k, ErrHeader)
+				return fmt.Errorf("%w: reserve %s has zero version: %w", ErrSnapshot, k, ErrHeader)
 			}
 			fields := kinds[k.Kind]
 			if fields.owner && res.Value.IsZero() {
-				return nil, fmt.Errorf("%w: owner reserve %s has empty value: %w", ErrSnapshot, k, ErrHeader)
+				return fmt.Errorf("%w: owner reserve %s has empty value: %w", ErrSnapshot, k, ErrHeader)
 			}
 			if !validSnapshotCreations(k, res.Version, res.Created) {
-				return nil, fmt.Errorf("%w: reserve %s invalid creations: %w", ErrSnapshot, k, ErrHeader)
+				return fmt.Errorf("%w: reserve %s invalid creations: %w", ErrSnapshot, k, ErrHeader)
 			}
 			if (len(res.Private) > 0 || res.PrivateMissing) && (res.Value.IsZero() || !fields.private) ||
 				(len(res.Private) > 0 && res.PrivateMissing) {
-				return nil, fmt.Errorf("%w: reserve %s: %w", ErrSnapshot, k, ErrPrivate)
+				return fmt.Errorf("%w: reserve %s: %w", ErrSnapshot, k, ErrPrivate)
 			}
-			val, err := res.Value.encode(k)
+			val, resMeta, err := encodeSnapshotValueMeta(k, res.Value)
 			if err != nil {
-				return nil, fmt.Errorf("%w: reserve %s value: %w", ErrSnapshot, k, err)
+				return err
 			}
-			if len(val)+len(res.Private) > MaxItemSize {
-				return nil, fmt.Errorf("%w: reserve %s: %w", ErrSnapshot, k, ErrItemSize)
+			if len(val)+len(resMeta)+len(res.Private) > MaxItemSize {
+				return fmt.Errorf("%w: reserve %s: %w", ErrSnapshot, k, ErrItemSize)
 			}
-			rk := displaced{key: k, version: res.Version}
+			rk := snapshotDisplacedDigest(k, res.Version)
 			if _, dup := seenReserve[rk]; dup {
-				return nil, fmt.Errorf("%w: duplicate reserve %s at %s", ErrSnapshot, k, res.Version)
+				return fmt.Errorf("%w: duplicate reserve %s at %s", ErrSnapshot, k, res.Version)
 			}
-			if len(plan.reserves[k]) >= s.maxReserve {
-				return nil, fmt.Errorf("%w: reserve %s exceeds %d entries", ErrSnapshot, k, s.maxReserve)
+			kd := snapshotKeyDigest(k)
+			if resCounts[kd] >= s.maxReserve {
+				return fmt.Errorf("%w: reserve %s exceeds %d entries", ErrSnapshot, k, s.maxReserve)
+			}
+			if err := chargeTrack(); err != nil {
+				return err
 			}
 			seenReserve[rk] = struct{}{}
-			plan.reserves[k] = append(plan.reserves[k], preparedSnapshotReserve{
-				key:            k,
-				version:        res.Version,
-				value:          val,
-				private:        res.Private,
-				privateMissing: res.PrivateMissing,
-				created:        res.Created,
-			})
+			resCounts[kd]++
+			if backup && newGroup && k.Kind == KindServer {
+				continue
+			}
+			if fields.owner {
+				var sealed []byte
+				if len(res.Private) > 0 {
+					sealed = s.keys.seal(k.privateRef(), res.Private.Reveal())
+				}
+				if err := chargeOwner(int64(len(val)+len(resMeta)+len(sealed)) + 128); err != nil {
+					return err
+				}
+				meta.ownerReserves[k] = append(meta.ownerReserves[k], preparedSnapshotReserve{
+					key:            k,
+					version:        res.Version,
+					value:          val,
+					meta:           resMeta,
+					sealedPrivate:  sealed,
+					privateMissing: res.PrivateMissing,
+					created:        res.Created,
+				})
+			} else {
+				meta.nonOwnerResCnt[k]++
+			}
+			if resCounts[kd] >= s.maxReserve {
+				meta.fullReserve[k] = struct{}{}
+			}
 		}
 
 		for _, d := range chunk.Dropped {
 			k := d.Key.normalized()
 			if k.Kind != KindRRset {
-				return nil, fmt.Errorf("%w: dropped %s: %w", ErrSnapshot, k, ErrKind)
+				return fmt.Errorf("%w: dropped %s: %w", ErrSnapshot, k, ErrKind)
 			}
 			if _, err := k.check(); err != nil {
-				return nil, fmt.Errorf("%w: dropped %s: %w", ErrSnapshot, k, err)
+				return fmt.Errorf("%w: dropped %s: %w", ErrSnapshot, k, err)
 			}
 			for _, v := range []Version{d.Version, d.Created, d.Dropped} {
 				if err := trackMax(v); err != nil {
-					return nil, err
+					return err
 				}
 			}
 			if d.Version.IsZero() || d.Created.IsZero() || d.Dropped.IsZero() || d.Value.IsZero() ||
 				d.Version.Less(d.Created) || !d.Version.Less(d.Dropped) {
-				return nil, fmt.Errorf("%w: dropped %s invalid fields: %w", ErrSnapshot, k, ErrHeader)
+				return fmt.Errorf("%w: dropped %s invalid fields: %w", ErrSnapshot, k, ErrHeader)
 			}
-			val, err := d.Value.encode(k)
+			val, dMeta, err := encodeSnapshotValueMeta(k, d.Value)
 			if err != nil {
-				return nil, fmt.Errorf("%w: dropped %s value: %w", ErrSnapshot, k, err)
+				return err
 			}
-			if len(val) > MaxItemSize {
-				return nil, fmt.Errorf("%w: dropped %s: %w", ErrSnapshot, k, ErrItemSize)
+			if len(val)+len(dMeta) > MaxItemSize {
+				return fmt.Errorf("%w: dropped %s: %w", ErrSnapshot, k, ErrItemSize)
 			}
-			plan.dropped = append(plan.dropped, preparedSnapshotDropped{
-				key:     k,
-				version: d.Version,
-				value:   val,
-				created: d.Created,
-				dropped: d.Dropped,
-			})
 		}
 
 		for _, b := range chunk.Batches {
-			changes, err := s.prepare(b, false)
-			if err != nil {
-				return nil, fmt.Errorf("%w: batch %d of %s: %w", ErrSnapshot, b.Seq, b.Origin, err)
+			if _, err := s.prepare(b, false); err != nil {
+				return fmt.Errorf("%w: batch %d of %s: %w", ErrSnapshot, b.Seq, b.Origin, err)
 			}
 			if err := trackMax(b.Version); err != nil {
-				return nil, err
+				return err
 			}
-			info := b.BatchInfo
-			info.Time = info.Time.Truncate(time.Millisecond).UTC()
-			plan.batches = append(plan.batches, preparedSnapshotBatch{info: info, changes: changes})
+			meta.batchOrigins[b.Origin] = struct{}{}
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	return plan, nil
+	if chunkCount == 0 {
+		return nil, fmt.Errorf("%w: no chunks", ErrSnapshot)
+	}
+	if !sawEnd {
+		return nil, fmt.Errorf("%w: last chunk missing end mark", ErrSnapshot)
+	}
+	return meta, nil
 }
 
 // ImportSnapshot atomically merges a complete snapshot into the store without regressing newer
 // local state, preserves creations, missing-private marks and reserves, marks changes of items with
 // full reserves (specs/008:88-89), rebuilds and publishes zones in memory, and marks first_copy_done.
 func (s *Store) ImportSnapshot(ctx context.Context, chunks []SnapshotChunk) error {
-	return s.importSnapshot(ctx, chunks, false, false)
+	return s.importSnapshotIter(ctx, sliceSnapshotIter(chunks), false, false)
+}
+
+// ImportSnapshotSpool atomically merges a complete snapshot staged in spool into the store,
+// streaming chunks sequentially from the encrypted staging file so memory usage stays bounded
+// regardless of snapshot size (specs/008).
+func (s *Store) ImportSnapshotSpool(ctx context.Context, spool *SnapshotSpool) error {
+	if spool == nil {
+		return fmt.Errorf("%w: snapshot spool is nil", ErrSnapshot)
+	}
+	return s.importSnapshotIter(ctx, spool.Each, false, false)
 }
 
 // ImportBackupSnapshot atomically restores a backup snapshot into the store (specs/015).
@@ -1113,41 +1337,40 @@ func (s *Store) ImportSnapshot(ctx context.Context, chunks []SnapshotChunk) erro
 // operational logs/switches are discarded, and all zones, RRsets, DNSSEC keys/state (preserving
 // the same DS), accounts, permissions, tokens, TSIG keys and history from the backup are loaded.
 func (s *Store) ImportBackupSnapshot(ctx context.Context, chunks []SnapshotChunk, newGroup bool) error {
-	return s.importSnapshot(ctx, chunks, true, newGroup)
+	return s.importSnapshotIter(ctx, sliceSnapshotIter(chunks), true, newGroup)
 }
 
-func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, backup, newGroup bool) error {
-	plan, err := s.prepareSnapshot(chunks)
+// ImportBackupSnapshotSpool atomically restores a backup snapshot staged in spool into
+// the store, streaming chunks sequentially from the encrypted staging file so memory usage
+// stays bounded regardless of snapshot size (specs/015).
+func (s *Store) ImportBackupSnapshotSpool(ctx context.Context, spool *SnapshotSpool, newGroup bool) error {
+	if spool == nil {
+		return fmt.Errorf("%w: snapshot spool is nil", ErrSnapshot)
+	}
+	return s.importSnapshotIter(ctx, spool.Each, true, newGroup)
+}
+
+func (s *Store) importSnapshotIter(ctx context.Context, iter snapshotIter, backup, newGroup bool) error {
+	meta, err := s.prepareSnapshotStream(iter, backup, newGroup)
 	if err != nil {
 		return err
 	}
-	if backup && newGroup {
-		for k := range plan.items {
-			if k.Kind == KindServer {
-				delete(plan.items, k)
-			}
-		}
-		for k := range plan.reserves {
-			if k.Kind == KindServer {
-				delete(plan.reserves, k)
-			}
-		}
-	}
 	return s.update(ctx, func(t *txn) error {
 		now := s.now()
-		if !backup && plan.maxVersion.Time > milliseconds(now)+maxAhead {
-			return fmt.Errorf("snapshot %s ahead: %w", ahead(plan.maxVersion, now), ErrTooFarAhead)
+		if !backup && meta.maxVersion.Time > milliseconds(now)+maxAhead {
+			return fmt.Errorf("snapshot %s ahead: %w", ahead(meta.maxVersion, now), ErrTooFarAhead)
 		}
 
 		selfID := s.ServerID()
 		var newID ServerID
+		var localSelf originState
 		if backup {
 			avoid := map[ServerID]struct{}{selfID: {}}
-			for id := range plan.received {
+			for id := range meta.received {
 				avoid[id] = struct{}{}
 			}
-			for _, pb := range plan.batches {
-				avoid[pb.info.Origin] = struct{}{}
+			for id := range meta.batchOrigins {
+				avoid[id] = struct{}{}
 			}
 			if !newGroup {
 				if err := t.each("SELECT server FROM origin", nil, func(scan func(...any) error) error {
@@ -1176,6 +1399,10 @@ func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, back
 					"DELETE FROM audit_log",
 					"DELETE FROM access_log",
 					"DELETE FROM local_switch",
+					"DELETE FROM local_zone_serial",
+					"DELETE FROM local_ixfr_diff",
+					"DELETE FROM local_secondary_state",
+					"DELETE FROM local_secondary_rrset",
 					"UPDATE clock SET last = zeroblob(16) WHERE one = 1",
 				} {
 					if _, err := t.exec(stmt); err != nil {
@@ -1190,32 +1417,38 @@ func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, back
 			}
 		} else {
 			// Detect duplicate server ID / restored old copy against our own origin record.
-			localSelf, err := readOrigin(t, selfID)
+			localSelf, err = readOrigin(t, selfID)
 			if err != nil {
 				return err
 			}
-			if snapSelf := plan.received[selfID]; snapSelf > localSelf.highest {
+			if snapSelf := meta.received[selfID]; snapSelf > localSelf.highest {
 				return fmt.Errorf("snapshot summary for server %s (%d > %d): %w", selfID, snapSelf, localSelf.highest, ErrDuplicateServerID)
-			}
-			for _, pb := range plan.batches {
-				if pb.info.Origin != selfID {
-					continue
-				}
-				known, err := localSelf.knows(t, pb.info)
-				if errors.Is(err, ErrSequence) || (err == nil && !known) {
-					return fmt.Errorf("batch %d of server %s: %w", pb.info.Seq, pb.info.Origin, ErrDuplicateServerID)
-				}
-				if err != nil {
-					return err
-				}
 			}
 		}
 
 		a := s.newApplier(t, Version{})
 		affectedNames := map[Key]struct{}{}
+		flushAffectedNames := func() error {
+			if len(affectedNames) == 0 {
+				return nil
+			}
+			for _, name := range sortedKeys(affectedNames) {
+				if err := a.settleName(name); err != nil {
+					return err
+				}
+			}
+			clear(affectedNames)
+			return nil
+		}
 		addName := func(k Key) {
 			k.Type = 0
 			affectedNames[k] = struct{}{}
+		}
+		changedDefaultZones := map[dns.Name]bool{}
+		markDefaultChanged := func(k Key) {
+			if k.View == "" && kinds[k.Kind].content {
+				changedDefaultZones[k.Zone] = true
+			}
 		}
 		voidedPromotionKeys := map[Key]struct{}{}
 
@@ -1229,20 +1462,18 @@ func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, back
 				defaultOwnerSet[k] = struct{}{}
 			}
 		}
-		for k := range plan.owners {
+		for k := range meta.owners {
 			addOwner(k)
 		}
-		for k := range plan.reserves {
-			if kinds[k.Kind].owner {
-				addOwner(k)
-			}
+		for k := range meta.ownerReserves {
+			addOwner(k)
 		}
 		mergeOwner := func(k Key) error {
 			localRow, err := loadRowDirect(t, k)
 			if err != nil {
 				return err
 			}
-			snapItem, hasSnap := plan.owners[k]
+			snapItem, hasSnap := meta.owners[k]
 			newFloor := newer(localRow.floor, snapItem.floor)
 			effectiveFloor := newFloor
 			if k.Kind == KindZone && k.View != "" {
@@ -1276,16 +1507,29 @@ func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, back
 			if err != nil {
 				return err
 			}
-			candidates := make([]content, 0, 2+len(localRes)+len(plan.reserves[k]))
+			candidates := make([]content, 0, 2+len(localRes)+len(meta.ownerReserves[k]))
 			if !localRow.version.IsZero() {
 				candidates = append(candidates, localRow.content)
 			}
 			if hasSnap && !snapItem.version.IsZero() {
-				candidates = append(candidates, s.snapshotContent(k, snapItem.version, snapItem.created, snapItem.value, snapItem.private, snapItem.privateMissing))
+				candidates = append(candidates, content{
+					version: snapItem.version,
+					on:      snapItem.created,
+					value:   snapItem.value,
+					private: snapItem.sealedPrivate,
+					missing: snapItem.privateMissing,
+				})
 			}
 			candidates = append(candidates, localRes...)
-			for _, sr := range plan.reserves[k] {
-				candidates = append(candidates, s.snapshotContent(k, sr.version, sr.created, sr.value, sr.private, sr.privateMissing))
+			for _, sr := range meta.ownerReserves[k] {
+				candidates = append(candidates, content{
+					version: sr.version,
+					on:      sr.created,
+					value:   sr.value,
+					meta:    sr.meta,
+					private: sr.sealedPrivate,
+					missing: sr.privateMissing,
+				})
 			}
 
 			floorCreations := Creations{Account: effectiveFloor}
@@ -1325,29 +1569,14 @@ func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, back
 				return err
 			}
 		}
-		plan.owners = nil
+		meta.owners = nil
+		meta.ownerReserves = nil
 
-		// Phase 2: merge all non-owner items, RRsets, and reserves using final owner floors.
+		// Phase 2, 4, 5 (streaming): merge non-owner items, RRsets, reserves, dropped RRsets,
+		// and history batches one chunk at a time using Phase 1's final owner floors.
 		// Reset applier caches so ownersOf reads Phase 1's updated floors from the database.
 		a = s.newApplier(t, Version{})
-		nonOwnerSet := map[Key]struct{}{}
-		for k := range plan.items {
-			nonOwnerSet[k] = struct{}{}
-		}
-		for k := range plan.rrsets {
-			nonOwnerSet[k] = struct{}{}
-		}
-		for k := range plan.reserves {
-			if !kinds[k.Kind].owner {
-				nonOwnerSet[k] = struct{}{}
-			}
-		}
-		for k := range voidedPromotionKeys {
-			if !kinds[k.Kind].owner {
-				nonOwnerSet[k] = struct{}{}
-			}
-		}
-		for _, k := range sortedKeys(nonOwnerSet) {
+		mergeNonOwner := func(k Key, added []content, capLimit int) error {
 			floor, _, err := a.ownersOf(k)
 			if err != nil {
 				return err
@@ -1360,45 +1589,21 @@ func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, back
 			if err != nil {
 				return err
 			}
-			candidates := make([]content, 0, 2+len(localRes)+len(plan.reserves[k]))
+			candidates := make([]content, 0, 1+len(localRes)+len(added))
 			if !localRow.version.IsZero() {
 				candidates = append(candidates, localRow.content)
 			}
-			if k.Kind == KindRRset {
-				if sr, ok := plan.rrsets[k]; ok {
-					if sr.value != nil && sr.created.Less(floor.Zone) && sr.version.Less(floor.Zone) {
-						if _, err := t.exec(`INSERT OR IGNORE INTO dropped_rrset (zone, view, name, type, version, value, zone_created, dropped)
-							VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-							append(k.rrsetArgs(), sr.version.bytes(), sr.value, sr.created.bytes(), floor.Zone.bytes())...); err != nil {
-							return err
-						}
-					}
-					candidates = append(candidates, content{
-						version: sr.version,
-						on:      Creations{Zone: sr.created},
-						value:   sr.value,
-					})
-				}
-			} else if si, ok := plan.items[k]; ok {
-				candidates = append(candidates, s.snapshotContent(k, si.version, si.created, si.value, si.private, si.privateMissing))
-			}
 			candidates = append(candidates, localRes...)
-			for _, sr := range plan.reserves[k] {
-				if k.Kind == KindRRset && sr.value != nil && sr.created.Zone.Less(floor.Zone) && sr.version.Less(floor.Zone) {
-					if _, err := t.exec(`INSERT OR IGNORE INTO dropped_rrset (zone, view, name, type, version, value, zone_created, dropped)
-						VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-						append(k.rrsetArgs(), sr.version.bytes(), sr.value, sr.created.Zone.bytes(), floor.Zone.bytes())...); err != nil {
-						return err
-					}
-				}
-				candidates = append(candidates, s.snapshotContent(k, sr.version, sr.created, sr.value, sr.private, sr.privateMissing))
-			}
+			candidates = append(candidates, added...)
 
 			kept := reduceCandidates(candidates, floor)
-			if err := replaceReserveDirect(t, k, kept, s.maxReserve); err != nil {
+			if err := replaceReserveDirect(t, k, kept, capLimit); err != nil {
 				return err
 			}
 			if len(kept) == 0 {
+				if localRow.version.IsZero() {
+					return nil
+				}
 				if k.Kind == KindRRset {
 					if _, err := t.exec("DELETE FROM rrset WHERE zone = ? AND view = ? AND name = ? AND type = ?", k.rrsetArgs()...); err != nil {
 						return err
@@ -1407,7 +1612,13 @@ func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, back
 				} else if _, err := t.exec("DELETE FROM item WHERE kind = ? AND zone = ? AND view = ? AND account = ? AND id = ?", k.itemArgs()...); err != nil {
 					return err
 				}
-				continue
+				if localRow.value != nil || k.Kind != KindRRset {
+					markDefaultChanged(k)
+				}
+				return nil
+			}
+			if !localRow.version.IsZero() && sameSnapshotContent(localRow.content, kept[0]) {
+				return nil
 			}
 			if err := a.put(k, &row{content: kept[0]}); err != nil {
 				return err
@@ -1415,50 +1626,163 @@ func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, back
 			if k.Kind == KindRRset {
 				addName(k)
 			}
+			if localRow.value != nil || kept[0].value != nil || k.Kind != KindRRset {
+				markDefaultChanged(k)
+			}
+			return nil
 		}
-		// Record keys whose sender reserve was at capacity before releasing Phase 2 maps.
-		fullSet := map[Key]struct{}{}
-		for k, list := range plan.reserves {
-			if len(list) >= s.maxReserve {
-				fullSet[k] = struct{}{}
+
+		err = iter(func(chunk SnapshotChunk) error {
+			for _, it := range chunk.Items {
+				k := it.Key.normalized()
+				if kinds[k.Kind].owner || (backup && newGroup && k.Kind == KindServer) {
+					continue
+				}
+				val, err := it.Value.encode(k)
+				if err != nil {
+					return fmt.Errorf("%w: item %s value: %w", ErrSnapshot, k, err)
+				}
+				capLimit := s.maxReserve
+				if meta.nonOwnerResCnt[k] > 0 {
+					capLimit = math.MaxInt
+				}
+				cand := s.snapshotContent(k, it.Version, it.Created, val, "", it.Private, it.PrivateMissing)
+				if err := mergeNonOwner(k, []content{cand}, capLimit); err != nil {
+					return err
+				}
+			}
+
+			for _, rr := range chunk.RRsets {
+				k := rr.Key.normalized()
+				val, rrMeta, err := encodeSnapshotValueMeta(k, rr.Value)
+				if err != nil {
+					return err
+				}
+				floor, _, err := a.ownersOf(k)
+				if err != nil {
+					return err
+				}
+				if val != nil && rr.Created.Less(floor.Zone) && rr.Version.Less(floor.Zone) {
+					if err := insertDroppedRRset(t, k, rr.Version, val, rrMeta, rr.Created, floor.Zone); err != nil {
+						return err
+					}
+				}
+				capLimit := s.maxReserve
+				if meta.nonOwnerResCnt[k] > 0 {
+					capLimit = math.MaxInt
+				}
+				cand := content{
+					version: rr.Version,
+					on:      Creations{Zone: rr.Created},
+					value:   val,
+					meta:    rrMeta,
+				}
+				if err := mergeNonOwner(k, []content{cand}, capLimit); err != nil {
+					return err
+				}
+			}
+
+			for _, res := range chunk.Reserve {
+				k := res.Key.normalized()
+				if kinds[k.Kind].owner || (backup && newGroup && k.Kind == KindServer) {
+					continue
+				}
+				val, resMeta, err := encodeSnapshotValueMeta(k, res.Value)
+				if err != nil {
+					return err
+				}
+				if k.Kind == KindRRset {
+					floor, _, err := a.ownersOf(k)
+					if err != nil {
+						return err
+					}
+					if val != nil && res.Created.Zone.Less(floor.Zone) && res.Version.Less(floor.Zone) {
+						if err := insertDroppedRRset(t, k, res.Version, val, resMeta, res.Created.Zone, floor.Zone); err != nil {
+							return err
+						}
+					}
+				}
+				cand := s.snapshotContent(k, res.Version, res.Created, val, resMeta, res.Private, res.PrivateMissing)
+				if err := mergeNonOwner(k, []content{cand}, math.MaxInt); err != nil {
+					return err
+				}
+			}
+
+			for _, d := range chunk.Dropped {
+				k := d.Key.normalized()
+				val, dMeta, err := encodeSnapshotValueMeta(k, d.Value)
+				if err != nil {
+					return err
+				}
+				if err := insertDroppedRRset(t, k, d.Version, val, dMeta, d.Created, d.Dropped); err != nil {
+					return err
+				}
+			}
+
+			for _, b := range chunk.Batches {
+				changes, err := s.prepare(b, false)
+				if err != nil {
+					return fmt.Errorf("%w: batch %d of %s: %w", ErrSnapshot, b.Seq, b.Origin, err)
+				}
+				info := b.BatchInfo
+				info.Time = info.Time.Truncate(time.Millisecond).UTC()
+				if !backup && info.Origin == selfID {
+					known, err := localSelf.knows(t, info)
+					if errors.Is(err, ErrSequence) || (err == nil && !known) {
+						return fmt.Errorf("batch %d of server %s: %w", info.Seq, info.Origin, ErrDuplicateServerID)
+					}
+					if err != nil {
+						return err
+					}
+				}
+				if err := mergeSnapshotBatch(t, selfID, preparedSnapshotBatch{info: info, changes: changes}); err != nil {
+					return err
+				}
+			}
+			if len(affectedNames) >= maxAffectedNamesFlush {
+				if err := flushAffectedNames(); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+
+		// Finalize reserve caps and voided-owner promotions for keys that carried snapshot
+		// reserves or had their local active row voided during Phase 1.
+		finalizeKeys := map[Key]struct{}{}
+		for k := range meta.nonOwnerResCnt {
+			finalizeKeys[k] = struct{}{}
+		}
+		for k := range voidedPromotionKeys {
+			if !kinds[k.Kind].owner {
+				finalizeKeys[k] = struct{}{}
 			}
 		}
-		plan.items = nil
-		plan.rrsets = nil
-		plan.reserves = nil
-
-		// Phase 3: recompute CNAME/active state for all touched RRset names.
-		for _, name := range sortedKeys(affectedNames) {
-			if err := a.settleName(name); err != nil {
+		for _, k := range sortedKeys(finalizeKeys) {
+			if err := mergeNonOwner(k, nil, s.maxReserve); err != nil {
 				return err
 			}
 		}
+		meta.nonOwnerResCnt = nil
 
-		// Phase 4: merge dropped_rrset history.
-		for _, d := range plan.dropped {
-			if _, err := t.exec(`INSERT OR IGNORE INTO dropped_rrset (zone, view, name, type, version, value, zone_created, dropped)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-				append(d.key.rrsetArgs(), d.version.bytes(), d.value, d.created.bytes(), d.dropped.bytes())...); err != nil {
-				return err
-			}
+		// Phase 3: recompute CNAME/active state for all remaining touched RRset names.
+		if err := flushAffectedNames(); err != nil {
+			return err
 		}
-		plan.dropped = nil
-
-		// Phase 5: merge available batch/change history.
-		origins := map[ServerID]struct{}{}
-		for id := range plan.received {
-			origins[id] = struct{}{}
+		for _, ck := range a.changed {
+			markDefaultChanged(ck)
 		}
-		for _, pb := range plan.batches {
-			origins[pb.info.Origin] = struct{}{}
-			if err := mergeSnapshotBatch(t, selfID, pb); err != nil {
-				return err
-			}
-		}
-		plan.batches = nil
 
 		// Phase 6: mark all changes of items with full reserve as displaced (specs/008:88-89),
 		// and refill any item whose sender reserve was full but got room after merging a newer floor.
+		fullSet := meta.fullReserve
+		if fullSet == nil {
+			fullSet = map[Key]struct{}{}
+		}
+		meta.fullReserve = nil
 		err = t.each(`SELECT zone, view, name, type, kind, account, id FROM reserve
 			GROUP BY zone, view, name, type, kind, account, id HAVING count(*) >= ?`,
 			[]any{s.maxReserve}, func(scan func(...any) error) error {
@@ -1499,6 +1823,7 @@ func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, back
 							if err := refiller.put(k, r); err != nil {
 								return err
 							}
+							markDefaultChanged(k)
 							if k.Kind == KindRRset {
 								if err := refiller.settleName(Key{Kind: KindRRset, Zone: k.Zone, View: k.View, Name: k.Name}); err != nil {
 									return err
@@ -1508,11 +1833,21 @@ func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, back
 					}
 				}
 			}
+			for _, ck := range refiller.changed {
+				markDefaultChanged(ck)
+			}
 		}
 
 		// Phase 7: advance clock, merge origin summaries, and persist first_copy_done = 1.
-		if !plan.maxVersion.IsZero() {
-			if _, err := t.exec("UPDATE clock SET last = max(last, ?)", plan.maxVersion.bytes()); err != nil {
+		origins := map[ServerID]struct{}{}
+		for id := range meta.received {
+			origins[id] = struct{}{}
+		}
+		for id := range meta.batchOrigins {
+			origins[id] = struct{}{}
+		}
+		if !meta.maxVersion.IsZero() {
+			if _, err := t.exec("UPDATE clock SET last = max(last, ?)", meta.maxVersion.bytes()); err != nil {
 				return err
 			}
 		}
@@ -1521,7 +1856,7 @@ func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, back
 			if err != nil {
 				return err
 			}
-			state.have = max(state.have, plan.received[srv])
+			state.have = max(state.have, meta.received[srv])
 			for {
 				var next bool
 				if next, err = t.get("SELECT 1 FROM batch WHERE origin = ? AND seq = ?",
@@ -1547,17 +1882,31 @@ func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, back
 		if _, err := t.exec("UPDATE server SET first_copy_done = 1 WHERE one = 1"); err != nil {
 			return err
 		}
-		plan.received = nil
+		meta.received = nil
+		meta.batchOrigins = nil
 
-		// Phase 8: rebuild all zones from database, record dropped TTLs, sign, and publish on commit.
+		if backup && newGroup && s.hasRRsetMeta {
+			if err := migrate0008RRsetMeta(t); err != nil {
+				return err
+			}
+		}
+
+		// Phase 8: reconcile local F15 transfer/secondary tables, rebuild all zones from database,
+		// record dropped TTLs, sign, and publish on commit.
 		current := s.copies.Load()
+		if err := s.reconcileSnapshotTransferTables(t, current, changedDefaultZones, newGroup); err != nil {
+			return err
+		}
 		loadedZones, err := s.loadAllZones(t, false)
 		if err != nil {
 			return err
 		}
-		next := &renewal{current: current, zones: loadedZones, changed: true}
+		next := &renewal{current: current, zones: loadedZones, changed: true, rebuild: true}
 		keys := slices.SortedFunc(maps.Keys(loadedZones), compareZones)
 		for _, k := range keys {
+			if loadedZones[k].head.kind.IsSecondary() {
+				continue
+			}
 			next.renewed = append(next.renewed, renewedZone{
 				key:    k,
 				before: current.zones[k],
@@ -1585,11 +1934,174 @@ func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, back
 	})
 }
 
-func (s *Store) snapshotContent(k Key, version Version, created Creations, value []byte, priv Private, missing bool) content {
+func sameSnapshotContent(a, b content) bool {
+	return a.version == b.version &&
+		a.on == b.on &&
+		a.missing == b.missing &&
+		a.meta == b.meta &&
+		(a.value == nil) == (b.value == nil) &&
+		bytes.Equal(a.value, b.value) &&
+		bytes.Equal(a.private, b.private)
+}
+
+func (s *Store) reconcileSnapshotTransferTables(t *txn, current *zoneCopies, changedDefaultZones map[dns.Name]bool, newGroup bool) error {
+	if newGroup {
+		// newGroup already wiped all 4 F15 local tables cleanly; restored zones start fresh.
+		return nil
+	}
+	items, err := s.listItems(t, Query{Kind: KindZone})
+	if err != nil {
+		return err
+	}
+	type afterZone struct {
+		item Item
+		head zoneHead
+	}
+	afterZones := make(map[Key]afterZone, len(items))
+	for _, it := range items {
+		if it.Key.View != "" {
+			continue
+		}
+		h, err := loadHead(t, it.Key)
+		if err != nil {
+			return err
+		}
+		afterZones[it.Key] = afterZone{item: it, head: h}
+	}
+
+	changedZones := make(map[dns.Name]bool)
+
+	// Clean up F15 local tables for any default zones that disappeared in the snapshot.
+	if current != nil {
+		for k := range current.zones {
+			if k.View != "" {
+				continue
+			}
+			if _, ok := afterZones[k]; !ok {
+				if err := deleteLocalSerialAndDiffs(t, k.Zone); err != nil {
+					return err
+				}
+				if err := deleteLocalSecondaryTables(t, k.Zone); err != nil {
+					return err
+				}
+				changedZones[k.Zone] = true
+			}
+		}
+	}
+
+	// Reconcile secondary transitions, collect directly changed zones, and build the
+	// reverse alias_of / template dependency graph for transitive propagation.
+	dependents := make(map[dns.Name][]dns.Name)
+	for k, az := range afterZones {
+		var before *zoneCopy
+		if current != nil {
+			before = current.zones[k]
+		}
+		if az.head.kind.IsSecondary() {
+			uidRotated := before != nil && before.head.kind.IsSecondary() &&
+				before.head.ownerCatalog != "" &&
+				before.head.ownerCatalog == az.head.ownerCatalog &&
+				before.head.catalogUID != "" &&
+				az.head.catalogUID != "" &&
+				before.head.catalogUID != az.head.catalogUID
+			if before == nil || before.head.kind != az.head.kind ||
+				before.head.created != az.head.created || before.head.floor != az.head.floor || uidRotated {
+				if err := deleteLocalSecondaryTables(t, k.Zone); err != nil {
+					return err
+				}
+				if !uidRotated {
+					if err := deleteLocalSerialAndDiffs(t, k.Zone); err != nil {
+						return err
+					}
+				}
+			}
+			if before != nil && !before.head.kind.IsSecondary() {
+				changedZones[k.Zone] = true
+			}
+			continue
+		}
+
+		// Primary or Catalog zone: discard any stale secondary tables from a previous kind.
+		if before == nil || before.head.kind.IsSecondary() {
+			if err := deleteLocalSecondaryTables(t, k.Zone); err != nil {
+				return err
+			}
+		}
+
+		zd := ParseZoneData([]byte(az.head.rawValue))
+		if target := parseOptionalZoneRef(zd.AliasOf); !target.IsRoot() && !target.Equal(k.Zone) {
+			dependents[target] = append(dependents[target], k.Zone)
+		}
+		if target := parseOptionalZoneRef(zd.Template); !target.IsRoot() && !target.Equal(k.Zone) {
+			dependents[target] = append(dependents[target], k.Zone)
+		}
+
+		changed := before == nil || before.head.kind != az.head.kind ||
+			before.head.disabled != az.head.disabled ||
+			before.head.newest != az.head.newest ||
+			before.head.version != az.head.version ||
+			before.head.floor != az.head.floor ||
+			before.head.created != az.head.created ||
+			before.head.rawValue != az.head.rawValue ||
+			changedDefaultZones[k.Zone]
+		if changed {
+			changedZones[k.Zone] = true
+		}
+	}
+
+	// Transitively propagate changedZones to direct and indirect alias_of / template dependents (c -> b -> a).
+	queue := make([]dns.Name, 0, len(changedZones))
+	for z := range changedZones {
+		queue = append(queue, z)
+	}
+	for i := 0; i < len(queue); i++ {
+		for _, dep := range dependents[queue[i]] {
+			if !changedZones[dep] {
+				changedZones[dep] = true
+				queue = append(queue, dep)
+			}
+		}
+	}
+
+	// Invalidate stale IXFR diffs and advance local_zone_serial for every changed Primary/Catalog zone.
+	for k, az := range afterZones {
+		if az.head.kind.IsSecondary() || !changedZones[k.Zone] {
+			continue
+		}
+		var before *zoneCopy
+		if current != nil {
+			before = current.zones[k]
+		}
+		if err := deleteLocalIXFRDiffs(t, k.Zone); err != nil {
+			return err
+		}
+		var prevSerial uint32
+		hasPrev := false
+		if before != nil && !before.head.kind.IsSecondary() && before.serial != 0 {
+			prevSerial, hasPrev = before.serial, true
+		}
+		if ls, ok, err := loadLocalSerial(t, k.Zone); err != nil {
+			return err
+		} else if ok && (!hasPrev || dns.SerialGreater(ls, prevSerial)) {
+			prevSerial, hasPrev = ls, true
+		}
+		nextSerial := az.item.Newest.Serial()
+		if hasPrev {
+			nextSerial = dns.NextMonotonicSerial(prevSerial, int64(az.item.Newest.Serial()))
+		}
+		if err := saveLocalSerial(t, k.Zone, nextSerial); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) snapshotContent(k Key, version Version, created Creations, value []byte, meta string, priv Private, missing bool) content {
 	c := content{
 		version: version,
 		on:      created,
 		value:   value,
+		meta:    meta,
 		missing: missing,
 	}
 	if len(priv) > 0 {
@@ -1616,8 +2128,8 @@ func (s *Store) voidLocalUnderFloor(t *txn, owner Key, newFloor Version, addName
 		zone := nameKey(owner.Zone)
 		scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission') AND zone = ?", []any{zone}
 		for _, from := range []string{"rrset WHERE", "reserve WHERE kind = 'rrset' AND"} {
-			if _, err := t.exec("INSERT OR IGNORE INTO dropped_rrset (zone, view, name, type, version, value, zone_created, dropped) "+
-				"SELECT zone, view, name, type, version, value, zone_created, ?2 FROM "+from+
+			if _, err := t.exec("INSERT OR IGNORE INTO dropped_rrset (zone, view, name, type, version, value, meta, zone_created, dropped) "+
+				"SELECT zone, view, name, type, version, value, meta, zone_created, ?2 FROM "+from+
 				" zone = ?1 AND zone_created < ?2 AND version < ?2 AND value IS NOT NULL", zone, floor); err != nil {
 				return err
 			}
@@ -1630,6 +2142,12 @@ func (s *Store) voidLocalUnderFloor(t *txn, owner Key, newFloor Version, addName
 		}
 		if _, err := t.exec("DELETE FROM item WHERE kind IN ('dnssec-key', 'dnssec', 'tsig-key', 'permission') "+
 			"AND zone = ? AND zone_created < ?", zone, floor); err != nil {
+			return err
+		}
+		if err := deleteLocalSerialAndDiffs(t, owner.Zone); err != nil {
+			return err
+		}
+		if err := deleteLocalSecondaryTables(t, owner.Zone); err != nil {
 			return err
 		}
 		if err := t.each("SELECT DISTINCT view, name FROM rrset WHERE zone = ? AND active = 0", []any{zone},
@@ -1658,8 +2176,8 @@ func (s *Store) voidLocalUnderFloor(t *txn, owner Key, newFloor Version, addName
 		zone := nameKey(owner.Zone)
 		scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission') AND zone = ? AND view = ?", []any{zone, owner.View}
 		for _, from := range []string{"rrset WHERE", "reserve WHERE kind = 'rrset' AND"} {
-			if _, err := t.exec("INSERT OR IGNORE INTO dropped_rrset (zone, view, name, type, version, value, zone_created, dropped) "+
-				"SELECT zone, view, name, type, version, value, zone_created, ?3 FROM "+from+
+			if _, err := t.exec("INSERT OR IGNORE INTO dropped_rrset (zone, view, name, type, version, value, meta, zone_created, dropped) "+
+				"SELECT zone, view, name, type, version, value, meta, zone_created, ?3 FROM "+from+
 				" zone = ?1 AND view = ?2 AND zone_created < ?3 AND version < ?3 AND value IS NOT NULL", zone, owner.View, floor); err != nil {
 				return err
 			}
@@ -1696,8 +2214,8 @@ func (s *Store) voidLocalUnderFloor(t *txn, owner Key, newFloor Version, addName
 func loadRowDirect(t *txn, k Key) (*row, error) {
 	r := &row{}
 	if k.Kind == KindRRset {
-		_, err := t.get("SELECT version, value, zone_created FROM rrset WHERE zone = ? AND view = ? AND name = ? AND type = ?",
-			k.rrsetArgs(), &r.version, &r.value, &r.on.Zone)
+		_, err := t.get("SELECT version, value, meta, zone_created FROM rrset WHERE zone = ? AND view = ? AND name = ? AND type = ?",
+			k.rrsetArgs(), &r.version, &r.value, &r.meta, &r.on.Zone)
 		return r, err
 	}
 	_, err := t.get("SELECT version, value, private, private_missing, zone_created, account_created, floor, created, newest FROM item "+
@@ -1708,9 +2226,9 @@ func loadRowDirect(t *txn, k Key) (*row, error) {
 
 func loadReserveDirect(t *txn, k Key) ([]content, error) {
 	var out []content
-	err := t.each("SELECT "+contentColumns+fromReserve+" ORDER BY version DESC", k.changeArgs(), func(scan func(...any) error) error {
+	err := t.each("SELECT "+reserveContentColumns+fromReserve+" ORDER BY version DESC", k.changeArgs(), func(scan func(...any) error) error {
 		var c content
-		if err := scan(&c.version, &c.value, &c.private, &c.missing, &c.on.Zone, &c.on.Account); err != nil {
+		if err := scan(&c.version, &c.value, &c.meta, &c.private, &c.missing, &c.on.Zone, &c.on.Account); err != nil {
 			return err
 		}
 		out = append(out, c)
@@ -1731,9 +2249,9 @@ func replaceReserveDirect(t *txn, k Key, kept []content, capLimit int) error {
 		res = res[:capLimit]
 	}
 	for _, c := range res {
-		if _, err := t.exec("INSERT INTO reserve (zone, view, name, type, kind, account, id, "+contentColumns+") "+
-			"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-			append(k.changeArgs(), c.version.bytes(), c.value, c.private, c.missing, c.on.Zone.bytes(), c.on.Account.bytes())...); err != nil {
+		if _, err := t.exec("INSERT INTO reserve (zone, view, name, type, kind, account, id, "+reserveContentColumns+") "+
+			"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			append(k.changeArgs(), c.version.bytes(), c.value, c.meta, c.private, c.missing, c.on.Zone.bytes(), c.on.Account.bytes())...); err != nil {
 			return err
 		}
 	}
@@ -1822,9 +2340,9 @@ func mergeSnapshotBatch(t *txn, selfID ServerID, pb preparedSnapshotBatch) error
 	for _, c := range pb.changes {
 		args := append([]any{version, c.index, string(c.Op)}, c.Key.changeArgs()...)
 		if _, err := t.exec(`INSERT INTO change (version, position, op, zone, view, name, type, kind, account, id,
-			value, previous, previous_version, zone_created, account_created, private, seen)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			append(args, c.value, c.previous, c.PreviousVersion.bytes(), c.Created.Zone.bytes(), c.Created.Account.bytes(),
+			value, meta, previous, previous_meta, previous_version, zone_created, account_created, private, seen)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			append(args, c.value, c.meta, c.previous, c.previousMeta, c.PreviousVersion.bytes(), c.Created.Zone.bytes(), c.Created.Account.bytes(),
 				len(c.Private) > 0 || c.PrivateOmitted, c.Seen.bytes())...); err != nil {
 			return err
 		}

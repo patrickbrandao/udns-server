@@ -757,7 +757,8 @@ textarea.input {
   accent-color: var(--color-accent);
 }
 
-.check .field-hint {
+.check .field-hint,
+.check .field-error {
   grid-column: 2;
 }
 
@@ -1070,11 +1071,17 @@ textarea.input {
   overflow-wrap: anywhere;
 }
 
+.toasts :focus-visible,
+.toasts [data-focus-visible] {
+  outline-color: var(--color-header-text);
+}
+
 .toasts .button {
   color: inherit;
   margin-inline: var(--space-2);
 }
 
+.toasts .button:hover,
 .toasts .button[data-hovered] {
   background: var(--color-header-current);
 }
@@ -1339,7 +1346,7 @@ textarea.input {
   color: var(--color-muted);
 }
 
-.record > .form-grid {
+.record > :not(legend) {
   clear: both;
 }
 

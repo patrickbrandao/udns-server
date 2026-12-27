@@ -12,9 +12,11 @@ import * as shapes from "./shapes";
 import { transport } from "./transport";
 import type {
   Change,
+  CloneZoneInput,
   Credentials,
   DnssecAction,
   DnssecOptions,
+  ImportZoneInput,
   NewBatch,
   NewCatalogMember,
   NewToken,
@@ -125,6 +127,15 @@ export function currentView(error: unknown): View | undefined {
   return shapes.isView(current) ? current : undefined;
 }
 
+/** The zone as it is now, when a change of it was refused because it is not as it was read. */
+export function currentZone(error: unknown): Zone | undefined {
+  if (!(error instanceof ApiError) || !isProblem(error.problem, "version_conflict")) {
+    return undefined;
+  }
+  const { current } = error.problem;
+  return shapes.isZone(current) ? current : undefined;
+}
+
 /** Message of the first error of a 422 about the given field. */
 export function fieldError(error: unknown, field: string): Untrusted | undefined {
   if (!(error instanceof ApiError)) return undefined;
@@ -158,12 +169,74 @@ interface Options {
   /** Version read before the change, sent in If-Match, or null for what must not exist yet. */
   version?: string | null;
   signal?: AbortSignal;
+  /** Request timeout in milliseconds (default 60_000). */
+  timeoutMs?: number;
   /** A request that is not a GET and changes nothing of the zones or accounts. */
   harmless?: boolean;
   /** Whether the route uses a session (default true). False for signing in and out. */
   session?: boolean;
   /** What the answer brings only once, as the secret of a new key. */
   secret?: "token" | "key" | undefined;
+}
+
+const defaultTimeoutMs = 60_000;
+
+interface TimeoutGuard {
+  signal: AbortSignal;
+  timedOut: () => boolean;
+  race: <T>(promise: Promise<T>) => Promise<T>;
+  cleanup: () => void;
+}
+
+/** Combines an optional caller AbortSignal with a bounded timeout, always clearing timers. */
+function withTimeout(callerSignal: AbortSignal | undefined, timeoutMs: number): TimeoutGuard {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  const onCallerAbort = () => {
+    clearTimeout(timer);
+    controller.abort();
+  };
+  if (callerSignal !== undefined) {
+    if (callerSignal.aborted) {
+      clearTimeout(timer);
+      controller.abort();
+    } else {
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+  }
+  const didTimeout = () => timedOut && !(callerSignal?.aborted ?? false);
+  return {
+    signal: controller.signal,
+    timedOut: didTimeout,
+    race: <T>(promise: Promise<T>) => {
+      let onAbort: (() => void) | undefined;
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        if (didTimeout()) {
+          reject(new DOMException("The request timed out.", "TimeoutError"));
+          return;
+        }
+        onAbort = () => {
+          if (didTimeout()) {
+            reject(new DOMException("The request timed out.", "TimeoutError"));
+          }
+        };
+        controller.signal.addEventListener("abort", onAbort, { once: true });
+      });
+      void timeoutPromise.catch(() => undefined);
+      void promise.catch(() => undefined);
+      return Promise.race([promise, timeoutPromise]).finally(() => {
+        if (onAbort !== undefined) controller.signal.removeEventListener("abort", onAbort);
+      });
+    },
+    cleanup: () => {
+      clearTimeout(timer);
+      callerSignal?.removeEventListener("abort", onCallerAbort);
+    },
+  };
 }
 
 /** What is asked, when it changes something; undefined when it only reads. */
@@ -308,50 +381,117 @@ async function call<T>(
   path: string,
   options: Options = {},
 ): Promise<T> {
-  const { signal } = options;
+  const { signal, timeoutMs = defaultTimeoutMs } = options;
   const change: Asked =
     method === "GET" || options.harmless === true ? undefined : { secret: options.secret };
-  const request = prepare(method, options);
-  const offline = isOffline();
-  const during = signIns;
-  let response: Response;
+  const timeout = withTimeout(signal, timeoutMs);
   try {
-    response = await transport(`/api/v1${path}`, request);
-  } catch (error) {
-    if (signal?.aborted) throw error;
-    throw noAnswer(change, !(offline && isOffline()));
-  }
-  if (response.type === "opaqueredirect" || response.redirected) throw redirected(change);
-  let body: unknown;
-  if (response.status !== 204) {
+    const request = prepare(method, { ...options, signal: timeout.signal });
+    const offline = isOffline();
+    const during = signIns;
+    let response: Response;
     try {
-      body = await response.json();
+      response = await timeout.race(transport(`/api/v1${path}`, request));
     } catch (error) {
       if (signal?.aborted) throw error;
+      if (timeout.timedOut()) throw noAnswer(change, true);
+      throw noAnswer(change, !(offline && isOffline()));
+    }
+    if (response.type === "opaqueredirect" || response.redirected) throw redirected(change);
+    let body: unknown;
+    if (response.status !== 204) {
+      try {
+        body = await timeout.race(response.json());
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        if (timeout.timedOut()) throw noAnswer(change, true);
+        throw foreignAnswer(response, change);
+      }
+    }
+    if (response.ok) {
+      if (check(body)) return body;
       throw foreignAnswer(response, change);
     }
-  }
-  if (response.ok) {
-    if (check(body)) return body;
-    throw foreignAnswer(response, change);
-  }
-  const problem = readProblem(body, response.status);
-  if (problem === undefined) throw foreignAnswer(response, change);
-  // Others describe their errors in this way too. Only the API has these codes, each with its status,
-  // and only the contract says which of them mean that nothing was done.
-  // A late answer about the session before this one says nothing of this one.
-  if (during === signIns) {
-    if (isProblem(problem, "authentication_required") || isProblem(problem, "wrong_account")) {
-      session?.ended();
+    const problem = readProblem(body, response.status);
+    if (problem === undefined) throw foreignAnswer(response, change);
+    // Others describe their errors in this way too. Only the API has these codes, each with its status,
+    // and only the contract says which of them mean that nothing was done.
+    // A late answer about the session before this one says nothing of this one.
+    if (during === signIns) {
+      if (isProblem(problem, "authentication_required") || isProblem(problem, "wrong_account")) {
+        session?.ended();
+      }
+      if (isProblem(problem, "forbidden")) session?.forbidden();
     }
-    if (isProblem(problem, "forbidden")) session?.forbidden();
+    const uncertain = change !== undefined && !nothingDone(problem);
+    throw new ApiError(problem, {
+      retry: readRetry(response.headers),
+      uncertain,
+      result: uncertain ? unknownResult(change.secret) : undefined,
+    });
+  } finally {
+    timeout.cleanup();
   }
-  const uncertain = change !== undefined && !nothingDone(problem);
-  throw new ApiError(problem, {
-    retry: readRetry(response.headers),
-    uncertain,
-    result: uncertain ? unknownResult(change.secret) : undefined,
-  });
+}
+
+/** Sends a GET request expecting a text response (BIND zone export, query log export). */
+async function callText(
+  path: string,
+  expectedMedia: string,
+  signal?: AbortSignal,
+  timeoutMs = defaultTimeoutMs,
+): Promise<string> {
+  const timeout = withTimeout(signal, timeoutMs);
+  try {
+    const request = prepare("GET", { signal: timeout.signal });
+    const headers = new Headers(request.headers);
+    headers.set("Accept", `${expectedMedia}, application/problem+json`);
+    request.headers = headers;
+    const offline = isOffline();
+    const during = signIns;
+    let response: Response;
+    try {
+      response = await timeout.race(transport(`/api/v1${path}`, request));
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      if (timeout.timedOut()) throw noAnswer(undefined, true);
+      throw noAnswer(undefined, !(offline && isOffline()));
+    }
+    if (response.type === "opaqueredirect" || response.redirected) throw redirected(undefined);
+    if (response.ok) {
+      const contentType = response.headers.get("Content-Type")?.toLowerCase() ?? "";
+      const media = contentType.split(";")[0]?.trim() ?? "";
+      if (response.status !== 200 || media !== expectedMedia) {
+        throw foreignAnswer(response, undefined);
+      }
+      try {
+        return await timeout.race(response.text());
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        if (timeout.timedOut()) throw noAnswer(undefined, true);
+        throw foreignAnswer(response, undefined);
+      }
+    }
+    let body: unknown;
+    try {
+      body = await timeout.race(response.json());
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      if (timeout.timedOut()) throw noAnswer(undefined, true);
+      throw foreignAnswer(response, undefined);
+    }
+    const problem = readProblem(body, response.status);
+    if (problem === undefined) throw foreignAnswer(response, undefined);
+    if (during === signIns) {
+      if (isProblem(problem, "authentication_required") || isProblem(problem, "wrong_account")) {
+        session?.ended();
+      }
+      if (isProblem(problem, "forbidden")) session?.forbidden();
+    }
+    throw new ApiError(problem, { retry: readRetry(response.headers) });
+  } finally {
+    timeout.cleanup();
+  }
 }
 
 /** Adds the parameters that have a value to a path. */
@@ -377,6 +517,18 @@ export interface RRsetFilter {
   view?: string;
 }
 
+export interface QueryExportFilter {
+  format?: "ndjson" | "csv" | undefined;
+  zone?: string | undefined;
+  name?: string | undefined;
+  type?: string | undefined;
+  rcode?: string | undefined;
+  transport?: "udp" | "tcp" | "dot" | "doh" | "doh-h3" | "doq" | undefined;
+  since?: string | undefined;
+  until?: string | undefined;
+  limit?: number | undefined;
+}
+
 const zonePath = (zone: AnyText) => `/zones/${addressPart(zone)}`;
 const userPath = (username: AnyText) => `/users/${addressPart(username)}`;
 
@@ -395,7 +547,13 @@ export const api = {
   me: (signal?: AbortSignal) => call(shapes.isAccount, "GET", "/me", signal ? { signal } : {}),
   changePassword: (change: PasswordChange) =>
     call(shapes.isAccount, "PUT", "/me/password", { body: change }),
-  status: (signal: AbortSignal) => call(shapes.isStatus, "GET", "/status", { signal }),
+  status: (signal: AbortSignal, timeoutMs?: number) =>
+    call(
+      shapes.isStatus,
+      "GET",
+      "/status",
+      timeoutMs === undefined ? { signal } : { signal, timeoutMs },
+    ),
 
   zones: (search: string, cursor: string | null, signal: AbortSignal) =>
     call(shapes.isZones, "GET", query("/zones", { search, cursor }), { signal }),
@@ -487,6 +645,19 @@ export const api = {
       body: change,
       version: zone.version,
     }),
+  importZone: (zone: AnyText, body: ImportZoneInput, dryRun = false) =>
+    call(
+      shapes.isImportZoneResult,
+      "POST",
+      query(`${zonePath(zone)}/import`, { dry_run: dryRun ? "true" : undefined }),
+      { body, harmless: dryRun },
+    ),
+  exportZone: (zone: AnyText, signal?: AbortSignal) =>
+    callText(`${zonePath(zone)}/export`, "text/plain", signal),
+  cloneZone: (zone: AnyText, target: Sent) =>
+    call(shapes.isZone, "POST", `${zonePath(zone)}/clone`, {
+      body: { target } satisfies CloneZoneInput,
+    }),
   setZoneTransfer: (zone: Zone, change: ZoneTransferChange) =>
     call(shapes.isZone, "PUT", `${zonePath(zone.name)}/transfer`, {
       body: change,
@@ -573,6 +744,25 @@ export const api = {
   /** `zone` is a whole zone name, or "" for every zone. */
   queryLogEntries: (zone: string, cursor: string | null, signal: AbortSignal) =>
     call(shapes.isQueryLog, "GET", query("/query-log/entries", { zone, cursor }), { signal }),
+  exportQueries: (filter: QueryExportFilter = {}, signal?: AbortSignal) => {
+    const format = filter.format ?? "ndjson";
+    const expectedMedia = format === "csv" ? "text/csv" : "application/x-ndjson";
+    return callText(
+      query("/query-log/export", {
+        format,
+        zone: filter.zone,
+        name: filter.name,
+        type: filter.type,
+        rcode: filter.rcode,
+        transport: filter.transport,
+        since: filter.since,
+        until: filter.until,
+        limit: filter.limit === undefined ? undefined : String(filter.limit),
+      }),
+      expectedMedia,
+      signal,
+    );
+  },
   /** `account` is a whole user name, or "" for everybody. */
   audit: (account: string, cursor: string | null, signal: AbortSignal) =>
     call(shapes.isAudit, "GET", query("/audit", { account, cursor }), { signal }),

@@ -8,14 +8,70 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
+
+const maxParallelNotify = 8
+
+type notifyViewKey struct {
+	zone string
+	view string
+}
+
+type notifyViewState struct {
+	serial uint32
+	newest store.Version
+}
+
+func allowTransferViews(cfg *store.ZoneTransferConfig) []string {
+	if cfg == nil || len(cfg.AllowTransfer) == 0 {
+		return nil
+	}
+	var views []string
+	for _, rule := range cfg.AllowTransfer {
+		if rule.View == "" || slices.Contains(views, rule.View) {
+			continue
+		}
+		views = append(views, rule.View)
+	}
+	return views
+}
+
+func (m *TransferManager) transferViewStates(z dns.Name, cfg *store.ZoneTransferConfig) map[string]notifyViewState {
+	viewNames := allowTransferViews(cfg)
+	if len(viewNames) == 0 {
+		return nil
+	}
+	_, servedViews := m.store.ZoneViews(z)
+	if len(servedViews) == 0 {
+		return nil
+	}
+	out := make(map[string]notifyViewState, len(viewNames))
+	for _, vr := range servedViews {
+		if !slices.Contains(viewNames, vr.Name) || vr.Zone == nil || isWithheld(vr.Zone) {
+			continue
+		}
+		ser, ok := vr.Zone.SOASerial()
+		if !ok {
+			continue
+		}
+		var newest store.Version
+		if vi, exists := m.store.ViewInfo(z, vr.Name); exists {
+			newest = vi.Newest
+		}
+		out[vr.Name] = notifyViewState{serial: ser, newest: newest}
+	}
+	return out
+}
 
 func (m *TransferManager) watchStore(ctx context.Context) {
 	sub := m.store.Subscribe()
@@ -25,7 +81,16 @@ func (m *TransferManager) watchStore(ctx context.Context) {
 	m.mu.Lock()
 	for _, zi := range m.store.ZoneInfos() {
 		if !zi.Kind.IsSecondary() {
-			m.lastNotified[plainName(zi.Zone.Lower())] = m.store.ZoneSerial(zi.Zone)
+			zKey := plainName(zi.Zone.Lower())
+			m.lastNotified[zKey] = m.store.ZoneSerial(zi.Zone)
+			if store.NormalizeZoneKind(zi.Kind) == store.ZoneKindPrimary {
+				for vName, vSt := range m.transferViewStates(zi.Zone, zi.Transfer) {
+					if m.lastNotifiedViews == nil {
+						m.lastNotifiedViews = make(map[notifyViewKey]notifyViewState)
+					}
+					m.lastNotifiedViews[notifyViewKey{zone: zKey, view: vName}] = vSt
+				}
+			}
 		}
 	}
 	m.mu.Unlock()
@@ -35,6 +100,9 @@ func (m *TransferManager) watchStore(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-sub.Ready():
+			if ctx.Err() != nil {
+				return
+			}
 			ch := sub.Take()
 			if ch.Missed {
 				m.scanAllZonesForChanges(ctx)
@@ -42,7 +110,7 @@ func (m *TransferManager) watchStore(ctx context.Context) {
 			}
 			seenZones := make(map[dns.Name]struct{})
 			for _, k := range ch.Keys {
-				if k.Zone.IsRoot() || k.View != "" {
+				if k.Zone.IsRoot() {
 					continue
 				}
 				z := k.Zone.Lower()
@@ -57,17 +125,37 @@ func (m *TransferManager) watchStore(ctx context.Context) {
 }
 
 func (m *TransferManager) scanAllZonesForChanges(ctx context.Context) {
+	m.pruneStaleZones()
 	for _, zi := range m.store.ZoneInfos() {
+		if ctx.Err() != nil {
+			return
+		}
 		m.onZoneChanged(ctx, zi.Zone)
 	}
 }
 
 func (m *TransferManager) onZoneChanged(ctx context.Context, z dns.Name) {
 	z = z.Lower()
+	zKey := plainName(z)
 	zi, ok := m.store.ZoneInfo(store.ZoneKey(z))
 	if !ok {
+		m.pruneZoneState(zKey, false, false)
 		return
 	}
+	if zi.Disabled {
+		if zi.Kind.IsSecondary() {
+			m.cancelInFlightSecondary(z)
+		} else {
+			m.mu.Lock()
+			if t, exists := m.notifyTimers[zKey]; exists {
+				t.Stop()
+				delete(m.notifyTimers, zKey)
+			}
+			m.mu.Unlock()
+		}
+		return
+	}
+	m.pruneZoneState(zKey, zi.Kind == store.ZoneKindSecondaryCatalog, !zi.Kind.IsSecondary())
 	if zi.Kind.IsSecondary() {
 		m.TriggerResync(z)
 		return
@@ -76,31 +164,63 @@ func (m *TransferManager) onZoneChanged(ctx context.Context, z dns.Name) {
 		return
 	}
 	serial := m.store.ZoneSerial(z)
-	zKey := plainName(z)
+	var viewStates map[string]notifyViewState
+	if store.NormalizeZoneKind(zi.Kind) == store.ZoneKindPrimary {
+		viewStates = m.transferViewStates(z, zi.Transfer)
+	}
 	m.mu.Lock()
-	prev := m.lastNotified[zKey]
-	if serial == prev {
+	if m.closed {
 		m.mu.Unlock()
 		return
 	}
-	m.lastNotified[zKey] = serial
+	changed := false
+	if serial != m.lastNotified[zKey] {
+		m.lastNotified[zKey] = serial
+		changed = true
+	}
+	if len(viewStates) > 0 {
+		if m.lastNotifiedViews == nil {
+			m.lastNotifiedViews = make(map[notifyViewKey]notifyViewState)
+		}
+		for vName, vSt := range viewStates {
+			vk := notifyViewKey{zone: zKey, view: vName}
+			if prev, exists := m.lastNotifiedViews[vk]; !exists || prev != vSt {
+				m.lastNotifiedViews[vk] = vSt
+				changed = true
+			}
+		}
+	}
+	for vk := range m.lastNotifiedViews {
+		if vk.zone == zKey {
+			if _, keep := viewStates[vk.view]; !keep {
+				delete(m.lastNotifiedViews, vk)
+			}
+		}
+	}
+	if !changed {
+		m.mu.Unlock()
+		return
+	}
 	if t, exists := m.notifyTimers[zKey]; exists {
 		t.Stop()
 	}
 	debounce := m.notifyDebounce
-	m.notifyTimers[zKey] = time.AfterFunc(debounce, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(debounce, func() {
 		m.mu.Lock()
-		delete(m.notifyTimers, zKey)
-		m.mu.Unlock()
-		select {
-		case <-m.stopCh:
-			return
-		default:
+		if m.notifyTimers[zKey] == timer {
+			delete(m.notifyTimers, zKey)
 		}
-		m.wg.Go(func() {
-			_, _ = m.NotifyZone(ctx, z)
-		})
+		if m.closed {
+			m.mu.Unlock()
+			return
+		}
+		m.wg.Add(1)
+		m.mu.Unlock()
+		defer m.wg.Done()
+		_, _ = m.NotifyZone(ctx, z)
 	})
+	m.notifyTimers[zKey] = timer
 	m.mu.Unlock()
 }
 
@@ -110,29 +230,46 @@ func (m *TransferManager) NotifyZone(ctx context.Context, zone dns.Name) (int, e
 	if m == nil || m.store == nil {
 		return 0, errors.New("transfer manager not configured")
 	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return 0, errors.New("transfer manager closed")
+	}
+	m.wg.Add(1)
+	m.mu.Unlock()
+	defer m.wg.Done()
+
+	ctx, cancel := m.cancelOnShutdown(ctx)
+	defer cancel()
 	zone = zone.Lower()
+	zKey := plainName(zone)
 	zi, ok := m.store.ZoneInfo(store.ZoneKey(zone))
 	if !ok {
+		m.pruneZoneState(zKey, false, false)
 		return 0, store.ErrNotFound
 	}
 	if zi.Kind.IsSecondary() {
-		return 0, fmt.Errorf("zone %s is secondary; NOTIFY applies only to primary/catalog zones", plainName(zone))
+		m.pruneZoneState(zKey, zi.Kind == store.ZoneKindSecondaryCatalog, false)
+		return 0, fmt.Errorf("zone %s is secondary; NOTIFY applies only to primary/catalog zones", zKey)
+	}
+	if zi.Disabled {
+		return 0, fmt.Errorf("zone %s is disabled", zKey)
 	}
 	targets := m.collectNotifyTargets(zone, zi.Transfer)
 	if len(targets) == 0 {
 		m.mu.Lock()
-		delete(m.notifyFailed, plainName(zone))
+		delete(m.notifyFailed, zKey)
 		m.mu.Unlock()
 		return 0, nil
 	}
-	failed := 0
-	for _, tgt := range targets {
+	var failed atomic.Int64
+	sendOne := func(tgt store.NotifyTarget) {
 		if err := m.sendNotifyWithRetry(ctx, zone, tgt); err != nil {
-			failed++
+			failed.Add(1)
 			m.recordNotifySent("error")
 			if m.log != nil {
 				m.log.Log(log.TypeService, log.LevelWarn, "DNS NOTIFY failed",
-					log.String("zone", plainName(zone)),
+					log.String("zone", zKey),
 					log.String("target", tgt.Address),
 					log.Err(err))
 			}
@@ -140,15 +277,42 @@ func (m *TransferManager) NotifyZone(ctx context.Context, zone dns.Name) (int, e
 			m.recordNotifySent("ok")
 		}
 	}
-	m.mu.Lock()
-	if failed > 0 {
-		m.notifyFailed[plainName(zone)] = failed
+	if len(targets) == 1 {
+		sendOne(targets[0])
 	} else {
-		delete(m.notifyFailed, plainName(zone))
+		sem := make(chan struct{}, min(len(targets), maxParallelNotify))
+		var wg sync.WaitGroup
+		for _, tgt := range targets {
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				failed.Add(1)
+				m.recordNotifySent("error")
+				continue
+			}
+			wg.Add(1)
+			go func(tgt store.NotifyTarget) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				sendOne(tgt)
+			}(tgt)
+		}
+		wg.Wait()
+	}
+	failCount := int(failed.Load())
+	stillPrimary := false
+	if cur, exists := m.store.ZoneInfo(store.ZoneKey(zone)); exists && !cur.Kind.IsSecondary() {
+		stillPrimary = true
+	}
+	m.mu.Lock()
+	if failCount > 0 && stillPrimary {
+		m.notifyFailed[zKey] = failCount
+	} else {
+		delete(m.notifyFailed, zKey)
 	}
 	m.mu.Unlock()
-	if failed > 0 {
-		return len(targets) - failed, fmt.Errorf("%d of %d NOTIFY targets failed", failed, len(targets))
+	if failCount > 0 {
+		return len(targets) - failCount, fmt.Errorf("%d of %d NOTIFY targets failed", failCount, len(targets))
 	}
 	return len(targets), nil
 }
@@ -169,6 +333,12 @@ func (m *TransferManager) collectNotifyTargets(zone dns.Name, cfg *store.ZoneTra
 	if z == nil || !z.Name().Equal(zone) {
 		return targets
 	}
+	var mname dns.Name
+	hasMName := false
+	if soa, ok := zoneSOA(z); ok {
+		mname = soa.MName.Lower()
+		hasMName = true
+	}
 	var nsNames []dns.Name
 	for i := range z.NumNames() {
 		n := z.NameAt(i)
@@ -180,7 +350,12 @@ func (m *TransferManager) collectNotifyTargets(zone dns.Name, cfg *store.ZoneTra
 			if s.Type == dns.TypeNS {
 				for r := range s.Records() {
 					if nsName, err := dns.ParseWireName(r.Data); err == nil {
-						nsNames = append(nsNames, nsName.Lower())
+						low := nsName.Lower()
+						// RFC 1996 §3.1: exclude SOA.MNAME when notifying from zone NS records.
+						if hasMName && low.Equal(mname) {
+							continue
+						}
+						nsNames = append(nsNames, low)
 					}
 				}
 			}
@@ -283,6 +458,8 @@ func (m *TransferManager) sendNotifyOnce(ctx context.Context, zone dns.Name, tgt
 			return err
 		}
 		defer func() { _ = conn.Close() }()
+		stop := context.AfterFunc(reqCtx, func() { _ = conn.Close() })
+		defer stop()
 		if dl, ok := reqCtx.Deadline(); ok {
 			_ = conn.SetDeadline(dl)
 		}
@@ -296,7 +473,7 @@ func (m *TransferManager) sendNotifyOnce(ctx context.Context, zone dns.Name, tgt
 		}
 		respWire = rbuf[:n]
 	} else {
-		respWire, err = m.exchangeStreamSingle(reqCtx, tgt.Address, port, transport, "", "", wire)
+		respWire, err = m.exchangeStreamSingle(reqCtx, tgt.Address, port, transport, "", "", wire, true)
 		if err != nil {
 			return err
 		}
@@ -330,9 +507,9 @@ func (m *TransferManager) buildNotifyWire(zone dns.Name, tsigKeyName string) (wi
 		Authoritative: true,
 	})
 	if tsigKeyName != "" {
-		k, ok := m.lookupTSIGByName(tsigKeyName)
+		k, ok := m.lookupTransferTSIG(zone, dns.Name{}, tsigKeyName)
 		if !ok {
-			return nil, 0, nil, nil, fmt.Errorf("TSIG key %q not found", tsigKeyName)
+			return nil, 0, nil, nil, errors.New("TSIG key unavailable for zone")
 		}
 		key = k
 		if err := b.Reserve(k.ReserveLen()); err != nil {
@@ -355,7 +532,52 @@ func (m *TransferManager) buildNotifyWire(zone dns.Name, tsigKeyName string) (wi
 	return append([]byte(nil), wire...), id, key, reqMAC, nil
 }
 
-func (m *TransferManager) lookupTSIGByName(name string) (*dns.TSIGKey, bool) {
+// tsigKeyAllowedForTransfer reports whether k may authenticate zone transfers (AXFR/IXFR/XoT/XoQ),
+// EDNS EXPIRE, or DNS NOTIFY for zone (or, for a secondary member managed by a secondary_catalog,
+// for ownerCatalog). ACME-only keys and granular DDNS keys with explicit Rules are strictly
+// limited to scoped DNS UPDATE operations (specs/013, specs/019).
+func tsigKeyAllowedForTransfer(k TSIGKey, zone, ownerCatalog dns.Name) bool {
+	if k.Key == nil || k.ACMEOnly || len(k.Rules) > 0 || k.Zone.IsRoot() {
+		return false
+	}
+	if k.Zone.Equal(zone) {
+		return true
+	}
+	return !ownerCatalog.IsRoot() && k.Zone.Equal(ownerCatalog)
+}
+
+// ownerCatalogFor returns the validated secondary_catalog zone name managing zi, if zi is a
+// catalog-managed secondary zone whose owning secondary_catalog still exists.
+func (m *TransferManager) ownerCatalogFor(zi store.ZoneInfo) (dns.Name, bool) {
+	if zi.Kind != store.ZoneKindSecondary || zi.Transfer == nil || zi.Transfer.OwnerCatalog == "" {
+		return dns.Name{}, false
+	}
+	catName, err := dns.ParseName(zi.Transfer.OwnerCatalog)
+	if err != nil || catName.IsRoot() {
+		return dns.Name{}, false
+	}
+	catName = catName.Lower()
+	if m != nil && m.store != nil {
+		catInfo, ok := m.store.ZoneInfo(store.ZoneKey(catName))
+		if !ok || catInfo.Kind != store.ZoneKindSecondaryCatalog {
+			return dns.Name{}, false
+		}
+	}
+	return catName, true
+}
+
+func (m *TransferManager) ownerCatalogForZone(zone dns.Name) (dns.Name, bool) {
+	if m == nil || m.store == nil {
+		return dns.Name{}, false
+	}
+	zi, ok := m.store.ZoneInfo(store.ZoneKey(zone.Lower()))
+	if !ok {
+		return dns.Name{}, false
+	}
+	return m.ownerCatalogFor(zi)
+}
+
+func (m *TransferManager) lookupTransferTSIG(zone, ownerCatalog dns.Name, name string) (*dns.TSIGKey, bool) {
 	if m.keys == nil || strings.TrimSpace(name) == "" {
 		return nil, false
 	}
@@ -364,7 +586,7 @@ func (m *TransferManager) lookupTSIGByName(name string) (*dns.TSIGKey, bool) {
 		return nil, false
 	}
 	k, ok := m.keys.LookupTSIGKey(dn.Lower())
-	if !ok || k.Key == nil {
+	if !ok || !tsigKeyAllowedForTransfer(k, zone, ownerCatalog) {
 		return nil, false
 	}
 	if !k.Expires.IsZero() && !m.now().Before(k.Expires) {
@@ -392,11 +614,15 @@ func (m *TransferManager) HandleNotify(_ context.Context, a *answer, q Query, ke
 	}
 	zname := a.query.Question.Name.Lower()
 	zi, ok := m.store.ZoneInfo(store.ZoneKey(zname))
-	if !ok || !zi.Kind.IsSecondary() {
+	if !ok || !zi.Kind.IsSecondary() || zi.Disabled {
 		return a.failEDE(dns.RCodeNotAuth, dns.EDENotAuthoritative)
 	}
 	var keyName dns.Name
 	if hasKey && key.Key != nil {
+		ownerCat, _ := m.ownerCatalogFor(zi)
+		if !tsigKeyAllowedForTransfer(key, zname, ownerCat) {
+			return a.failEDE(dns.RCodeRefused, dns.EDEProhibited)
+		}
 		keyName = key.Key.Name()
 	}
 	if !matchNotifyACL(zi.Transfer, q.Source, keyName, hasKey && key.Key != nil) {

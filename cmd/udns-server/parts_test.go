@@ -362,6 +362,13 @@ func (d *fakeDatabase) Commit(ctx context.Context, e store.Edit) (store.Result, 
 	return d.database.Commit(ctx, e)
 }
 
+func (d *fakeDatabase) CommitRRsets(ctx context.Context, author string, source store.Source, dry bool, edits []store.RRsetEdit, allowed func(context.Context) error, checkPTR func(ctx context.Context, revZone, ptrName dns.Name) error, opts ...store.RRsetCommitOptions) (store.Result, error) {
+	if !dry && d.commit != nil {
+		return store.Result{}, d.commit
+	}
+	return d.database.CommitRRsets(ctx, author, source, dry, edits, allowed, checkPTR, opts...)
+}
+
 func (d *fakeDatabase) Zones() *dns.Zones {
 	if d.zones != nil && d.answering.Load() {
 		d.zones()
@@ -960,6 +967,8 @@ func TestReason(t *testing.T) {
 			"open the folder: open: permission denied"},
 		{fmt.Errorf("data folder %s: open a file: %w", dir, &fs.PathError{Op: "openat", Path: "udns.db", Err: syscall.EACCES}),
 			"open a file: openat udns.db: permission denied"},
+		{&os.LinkError{Op: "rename", Old: filepath.Join(dir, ".udns-http-1", "s"), New: filepath.Join(dir, "http.sock"), Err: syscall.EACCES},
+			"rename: permission denied"},
 	} {
 		if got := s.reason(tt.err); got != tt.want {
 			t.Errorf("reason of %q: %q, want %q", tt.err, got, tt.want)

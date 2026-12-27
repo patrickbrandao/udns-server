@@ -100,6 +100,7 @@ func TestParsePrefix(t *testing.T) {
 	for in, want := range map[string]string{
 		"192.0.2.7/24": "192.0.2.0/24", "10.0.0.1": "10.0.0.1/32", "2001:db8::1": "2001:db8::1/128",
 		"::ffff:192.0.2.1": "192.0.2.1/32", "2001:db8::/32": "2001:db8::/32",
+		"::ffff:192.0.2.0/120": "192.0.2.0/24", "::ffff:0.0.0.0/96": "0.0.0.0/0", "::ffff:192.0.2.1/64": "::/64",
 	} {
 		got, err := parsePrefix(in)
 		if err != nil || got.String() != want {

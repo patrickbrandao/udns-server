@@ -26,7 +26,7 @@ func same(a, b any) bool { return reflect.DeepEqual(a, b) }
 // staleZones returns an error unless the zones in memory, with their problems, are the ones that
 // a server that starts now makes from the database.
 func (s *Store) staleZones(ctx context.Context) error {
-	fresh := &Store{reader: s.reader, keys: s.keys, accept: s.accept, turns: s.turns}
+	fresh := &Store{reader: s.reader, keys: s.keys, accept: s.accept, turns: s.turns, hasRRsetMeta: s.hasRRsetMeta}
 	if err := fresh.loadZones(ctx); err != nil {
 		return err
 	}
@@ -50,7 +50,7 @@ func (s *Store) staleZones(ctx context.Context) error {
 	for k, w := range want.zones {
 		g := got.zones[k]
 		if g == nil || !same(g.zone, w.zone) || g.serial != w.serial || !same(g.dnssec, w.dnssec) ||
-			g.head != w.head || !slices.Equal(g.marked, w.marked) {
+			g.head != w.head || !slices.Equal(g.marked, w.marked) || !slices.Equal(g.disabled, w.disabled) {
 			return fmt.Errorf("%s in memory is not as in the database", k)
 		}
 		if g.edited > g.zone.NumSets() {

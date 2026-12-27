@@ -377,7 +377,7 @@ func listQueryFiles(dir string) ([]queryFile, error) {
 		rotated = append(rotated, queryFile{
 			path:   filepath.Join(dir, name),
 			active: false,
-			start:  start,
+			start:  start.UTC().Truncate(time.Microsecond),
 			suffix: suffix,
 		})
 	}
@@ -451,13 +451,21 @@ func readLinesReverse(ctx context.Context, f *os.File, endOffset int64, fn func(
 		}
 		chunk := min(int64(len(buf)), pos)
 		pos -= chunk
-		if _, err := f.ReadAt(buf[:chunk], pos); err != nil && !errors.Is(err, io.EOF) {
+		n, err := f.ReadAt(buf[:chunk], pos)
+		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
+		if int64(n) < chunk {
+			// Concurrent truncation broke continuity with the higher block; drop stale carry.
+			carry = nil
+		}
+		if n == 0 {
+			continue
+		}
 		// Combine current chunk with any partial line carried from the higher block.
-		data := make([]byte, int(chunk)+len(carry))
-		copy(data, buf[:chunk])
-		copy(data[chunk:], carry)
+		data := make([]byte, n+len(carry))
+		copy(data, buf[:n])
+		copy(data[n:], carry)
 
 		// Process complete lines from the end backwards.
 		lineEnd := len(data)

@@ -17,9 +17,10 @@
 # secret files readable only by the service user (chmod 600). Never commit real
 # secrets.
 #
-# Changes require a restart, except certificates, the log level, trusted
-# proxies, the GeoIP database path and sync group secrets, which are reloaded on
-# SIGHUP.
+# Changes require a restart, except the 11 keys reloaded on SIGHUP:
+# dns.proxy_protocol, dns.firewall, dns.confine_to_zone, dns.report_channel,
+# geoip.file, http.trusted_proxies, https.cert_file, https.key_file,
+# sync.group_secret, sync.group_secret_previous and log.level.
 
 server:
   # Name of this server in the group and in the HTTPS certificate obtained by
@@ -43,7 +44,7 @@ dns:
   rate_limit_exempt: []
   #   - 192.0.2.0/24
   # Trusted L4 proxies allowed to send PROXY Protocol v1/v2 headers on UDP/TCP
-  # (never applies to DoT). Reloaded on SIGHUP.
+  # (never applies to DoT or DoQ). Reloaded on SIGHUP.
   proxy_protocol: []
   #   - 10.0.0.1/32
   # Edge DNS firewall rules (silent drop by cidr:, qtype:, qname:). Reloaded on SIGHUP.
@@ -127,7 +128,7 @@ doq:
 
 doh:
   # Serve DNS over HTTPS (RFC 8484) at /dns-query on the HTTP/HTTPS server.
-  # Requires http.listen or https.listen. In production, use HTTPS or a
+  # Requires http.listen, https.listen, or http.unix_socket. In production, use HTTPS or a
   # trusted reverse proxy (http.trusted_proxies).
   enabled: false
   # Also serve /dns-query over HTTP/3 (RFC 9114, QUIC/UDP on https.listen)
@@ -139,7 +140,7 @@ transfer:
   max_concurrent: 16
   # Timeout for each zone transfer attempt.
   timeout: 30s
-  # Maximum size accepted for a transferred zone.
+  # Maximum size accepted for a transferred zone (wire bytes, uncompressed records, cumulative IXFR state, and in-memory zone footprint).
   max_zone_size: 64MB
   # Negative cache TTL for primaries that refuse IXFR or fall back to AXFR (F16, D-0063).
   ixfr_fallback_ttl: 24h
@@ -187,8 +188,9 @@ log:
   # Minimum level of service logs: debug, info, warn or error.
   level: info
   # Destinations of each type of log: file, syslog (local socket),
-  # syslog-remote and stdout. An empty list discards that type, except security
-  # events, which still go to stdout even when service is [].
+  # syslog-remote and stdout; log.query also accepts dnstap. An empty list
+  # discards that type, except security events, which still go to stdout even
+  # when service is [].
   service: [stdout]
   query: [file]
   debug: [file]

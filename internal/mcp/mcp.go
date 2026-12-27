@@ -26,6 +26,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/api"
 	"github.com/patrickbrandao/udns-server/internal/auth"
 	"github.com/patrickbrandao/udns-server/internal/config"
+	"github.com/patrickbrandao/udns-server/internal/dns"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/server"
 	"github.com/patrickbrandao/udns-server/internal/store"
@@ -38,6 +39,9 @@ const (
 	PreviousProtocolVersion = "2024-11-05"
 
 	maxBody       = 1 << 20 // 1 MiB, matching specs/009
+	bodyReadChunk = 16 << 10
+	readTime      = 30 * time.Second
+	writeTime     = 60 * time.Second
 	requestTime   = 50 * time.Second
 	logRecordWait = 2 * time.Second
 
@@ -75,6 +79,8 @@ type Store interface {
 	SetDetails(ctx context.Context, zone store.Key, sets []store.SetID, size int) (details []store.SetDetails, read int, err error)
 	Commit(ctx context.Context, e store.Edit) (store.Result, error)
 	Preview(ctx context.Context, e store.Edit) (store.Result, error)
+	CommitRRsets(ctx context.Context, author string, source store.Source, dry bool, edits []store.RRsetEdit, allowed func(context.Context) error, checkPTR func(ctx context.Context, revZone, ptrName dns.Name) error, opts ...store.RRsetCommitOptions) (store.Result, error)
+	SecondaryRRsets(ctx context.Context, zone dns.Name) ([]dns.RRset, error)
 	History(ctx context.Context, q store.HistoryQuery) ([]store.HistoryBatch, error)
 	Restore(ctx context.Context, r store.Restore) (store.Restoration, error)
 	PreviewRestore(ctx context.Context, r store.Restore) (store.Restoration, error)
@@ -106,21 +112,23 @@ type Options struct {
 type Server struct {
 	Options
 
-	proxies     atomic.Pointer[[]netip.Prefix]
-	rate        *rateLimiter
-	bodies      budget
-	large       chan struct{}
-	access      accessLogState
-	now         func() time.Time
-	accessCap   int           // optional access queue capacity override for tests
-	accessDelay time.Duration // optional access batch flush delay override for tests
+	proxies      atomic.Pointer[[]netip.Prefix]
+	rate         *rateLimiter
+	bodies       budget
+	large        chan struct{}
+	access       accessLogState
+	now          func() time.Time
+	accessCap    int           // optional access queue capacity override for tests
+	accessDelay  time.Duration // optional access batch flush delay override for tests
+	readTimeout  time.Duration // optional body read deadline override for tests (defaults to readTime)
+	writeTimeout time.Duration // optional response write deadline override for tests (defaults to writeTime)
 }
 
 // New constructs an MCP Server.
 func New(o Options) *Server {
 	s := &Server{
 		Options: o,
-		bodies:  budget{limit: 16 << 20},
+		bodies:  budget{limit: 16 << 20, perKey: 4 << 20},
 		large:   make(chan struct{}, maxLarge),
 		now:     time.Now,
 	}
@@ -148,7 +156,9 @@ func (s *Server) waiting() bool {
 type request struct {
 	context.Context
 	http          *http.Request
+	w             http.ResponseWriter
 	client        client
+	key           rateKey
 	body          []byte
 	caller        *auth.Caller
 	identity      auth.Identity
@@ -180,7 +190,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, h *http.Request) {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(h.Context(), requestTime)
 	defer cancel()
-	r := &request{Context: ctx, http: h, client: clientOf(h, *s.proxies.Load())}
+	r := &request{Context: ctx, http: h, w: w, client: clientOf(h, *s.proxies.Load())}
 	defer func() {
 		if r.rateDone != nil {
 			r.rateDone()
@@ -258,6 +268,7 @@ func (s *Server) serve(r *request) (httpReply, bool) {
 	if r.caller != nil {
 		key = credentialKey(tokenVal)
 	}
+	r.key = key
 	v := s.rate.begin(key)
 	switch {
 	case v.done == nil && v.wait == 0:
@@ -326,7 +337,28 @@ func (s *Server) authenticate(r *request) (string, error) {
 	return value, nil
 }
 
+func (s *Server) bodyReadTimeout() time.Duration {
+	if s.readTimeout > 0 {
+		return s.readTimeout
+	}
+	return readTime
+}
+
+func (s *Server) bodyWriteTimeout() time.Duration {
+	if s.writeTimeout > 0 {
+		return s.writeTimeout
+	}
+	return writeTime
+}
+
 func (s *Server) readBody(r *request) (func(), error) {
+	if r.w != nil {
+		rc := http.NewResponseController(r.w)
+		_ = rc.SetReadDeadline(time.Now().Add(s.bodyReadTimeout()))
+		if r.http.ProtoMajor == 1 {
+			defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+		}
+	}
 	kind, params, err := mime.ParseMediaType(r.http.Header.Get("Content-Type"))
 	charset, encodings := params["charset"], r.http.Header["Content-Encoding"]
 	if err != nil || len(r.http.Header["Content-Type"]) > 1 || kind != "application/json" ||
@@ -338,24 +370,46 @@ func (s *Server) readBody(r *request) (func(), error) {
 	if length > maxBody {
 		return nil, tooLarge
 	}
-	if length < 0 {
-		length = maxBody
-	}
-	free := s.bodies.take(length)
-	if free == nil {
-		return nil, newProblem("overloaded", "Too many requests are waiting. Try again in a few seconds.")
+	bodyKey := r.key
+	if r.caller != nil && r.identity.Account.Name != "" {
+		bodyKey = accountKey(r.identity.Account.Name)
 	}
 	var data bytes.Buffer
-	if _, err := io.Copy(&data, io.LimitReader(r.http.Body, maxBody+1)); err != nil {
-		free()
-		return nil, malformed("The body did not arrive whole, or in time.")
+	var reserved int64
+	release := func() {
+		if reserved > 0 {
+			s.bodies.release(bodyKey, reserved)
+			reserved = 0
+		}
 	}
-	if int64(data.Len()) > maxBody {
-		free()
-		return nil, tooLarge
+	if r.http.Body != nil {
+		var buf [bodyReadChunk]byte
+		for {
+			want := min(int64(len(buf)), maxBody+1-int64(data.Len()))
+			n, rerr := r.http.Body.Read(buf[:want])
+			if n > 0 {
+				if int64(data.Len())+int64(n) > maxBody {
+					release()
+					return nil, tooLarge
+				}
+				if !s.bodies.add(bodyKey, int64(n)) {
+					release()
+					return nil, newProblem("overloaded", "Too many requests are waiting. Try again in a few seconds.")
+				}
+				reserved += int64(n)
+				_, _ = data.Write(buf[:n])
+			}
+			if rerr != nil {
+				if errors.Is(rerr, io.EOF) {
+					break
+				}
+				release()
+				return nil, malformed("The body did not arrive whole, or in time.")
+			}
+		}
 	}
 	r.body = data.Bytes()
-	return free, nil
+	return release, nil
 }
 
 func (s *Server) writeHTTP(w http.ResponseWriter, r *request, rep httpReply) int {
@@ -402,13 +456,23 @@ func (s *Server) writeHTTP(w http.ResponseWriter, r *request, rep httpReply) int
 		header.Set("Connection", "close")
 		_ = http.NewResponseController(w).SetReadDeadline(time.Now())
 	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(s.bodyWriteTimeout()))
+	if r.http.ProtoMajor == 1 {
+		defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+	}
 	if body != nil {
 		header.Set("Content-Type", kind)
 		header.Set("Content-Length", strconv.Itoa(len(data)))
+	} else if status >= 200 && status != http.StatusNoContent && status != http.StatusNotModified {
+		header.Set("Content-Length", "0")
 	}
 	w.WriteHeader(status)
 	if len(data) > 0 {
 		_, _ = w.Write(data)
+	}
+	if r.http.ProtoMajor == 1 {
+		_ = rc.Flush()
 	}
 	return status
 }

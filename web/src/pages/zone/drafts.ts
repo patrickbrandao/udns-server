@@ -1,9 +1,20 @@
 import { useMemo, useRef, useState } from "react";
 import { ApiError, mayBeDone } from "../../api/client";
 import type { Change, Conflict, EditResult, RRset, RRsetValue } from "../../api/types";
+import { ipBytesKey, parseIPRecord } from "../../dns/ip";
 import { compareNames } from "../../dns/names";
 import { moment } from "../../hooks/moment";
-import { keyOf, raw, type AnyText, type Untrusted } from "../../untrusted";
+import { keyOf, raw, untrusted, type AnyText, type Untrusted } from "../../untrusted";
+
+/** Optional F10/F11 metadata changes carried by a pending record draft. */
+export interface DraftMeta {
+  disabled?: boolean;
+  comment?: AnyText;
+  expires_at?: string | null;
+  auto_hints?: boolean;
+  sync_ptr?: boolean;
+  weights?: number[] | null;
+}
 
 /** A change to a record set that was not sent yet. */
 export interface Draft {
@@ -13,6 +24,8 @@ export interface Draft {
   base: RRset | null;
   /** The new value, or null to delete the set. */
   value: RRsetValue | null;
+  /** Optional F10/F11 metadata updates for this set (default view only). */
+  meta?: DraftMeta | undefined;
   /**
    * The person gave up a change while it was being saved: this one brings back what there was. It
    * is for who reads it, and changes nothing of what is sent.
@@ -33,26 +46,206 @@ export function sameValue(a: RRsetValue | null, b: RRsetValue | null): boolean {
   );
 }
 
+function sameWeights(a: number[] | null | undefined, b: number[] | null | undefined): boolean {
+  const left = a && a.length > 0 ? a : null;
+  const right = b && b.length > 0 ? b : null;
+  if (left === null || right === null) return left === right;
+  return left.length === right.length && left.every((v, i) => v === right[i]);
+}
+
+function sameComment(a: AnyText | undefined, b: AnyText | undefined): boolean {
+  return raw(a ?? "") === raw(b ?? "");
+}
+
+function sameMetaFields(base: RRset | null, meta: DraftMeta | undefined): boolean {
+  if (meta === undefined) return true;
+  if (meta.sync_ptr === true) return false;
+  if (meta.disabled !== undefined && meta.disabled !== Boolean(base?.disabled)) return false;
+  if (meta.comment !== undefined && !sameComment(meta.comment, base?.comment)) {
+    return false;
+  }
+  if (meta.expires_at !== undefined && meta.expires_at !== (base?.expires_at ?? null)) return false;
+  if (meta.auto_hints !== undefined && meta.auto_hints !== Boolean(base?.auto_hints)) return false;
+  return true;
+}
+
+function sameMeta(base: RRset | null, meta: DraftMeta | undefined): boolean {
+  if (!sameMetaFields(base, meta)) return false;
+  if (meta?.weights !== undefined && !sameWeights(base?.weights, meta.weights)) return false;
+  return true;
+}
+
+interface ResolvedMeta {
+  disabled: boolean;
+  comment: AnyText;
+  expires_at: string | null;
+  auto_hints: boolean;
+  sync_ptr: boolean;
+  weights: number[] | null;
+}
+
+function resolvedMeta(base: RRset | null, meta: DraftMeta | undefined): ResolvedMeta {
+  const baseWeights = base?.weights && base.weights.length > 0 ? base.weights : null;
+  const weights =
+    meta?.weights !== undefined
+      ? meta.weights && meta.weights.length > 0
+        ? meta.weights
+        : null
+      : baseWeights;
+  return {
+    disabled: meta?.disabled ?? Boolean(base?.disabled),
+    comment: meta?.comment ?? base?.comment ?? "",
+    expires_at: meta?.expires_at !== undefined ? meta.expires_at : (base?.expires_at ?? null),
+    auto_hints: meta?.auto_hints ?? Boolean(base?.auto_hints),
+    sync_ptr: meta?.sync_ptr === true,
+    weights,
+  };
+}
+
+function diffMeta(
+  base: RRset | null,
+  value: RRsetValue,
+  target: ResolvedMeta,
+): DraftMeta | undefined {
+  const m: DraftMeta = {};
+  if (target.disabled !== Boolean(base?.disabled)) m.disabled = target.disabled;
+  if (!sameComment(target.comment, base?.comment)) m.comment = target.comment;
+  if (target.expires_at !== (base?.expires_at ?? null)) m.expires_at = target.expires_at;
+  if (target.auto_hints !== Boolean(base?.auto_hints)) m.auto_hints = target.auto_hints;
+  if (target.sync_ptr) m.sync_ptr = true;
+  const recordsDiffer =
+    base?.records.length !== value.records.length ||
+    base.records.some((r, i) => r !== value.records[i]);
+  if (!sameWeights(base?.weights, target.weights) || (target.weights !== null && recordsDiffer)) {
+    m.weights = target.weights;
+  }
+  return Object.keys(m).length > 0 ? m : undefined;
+}
+
+function sameResolvedMeta(a: ResolvedMeta, b: ResolvedMeta): boolean {
+  return (
+    a.disabled === b.disabled &&
+    sameComment(a.comment, b.comment) &&
+    a.expires_at === b.expires_at &&
+    a.auto_hints === b.auto_hints &&
+    a.sync_ptr === b.sync_ptr &&
+    sameWeights(a.weights, b.weights)
+  );
+}
+
+/** Rebases draft onto nextBase while preserving its effective F10/F11 metadata intent. */
+export function rebaseDraft(draft: Draft, nextBase: RRset | null): Draft {
+  const baseDraft: Draft = {
+    name: draft.name,
+    type: draft.type,
+    base: nextBase,
+    value: draft.value,
+    ...(draft.undone ? { undone: true as const } : {}),
+  };
+  if (draft.value === null) return baseDraft;
+  const nextMeta = diffMeta(nextBase, draft.value, resolvedMeta(draft.base, draft.meta));
+  return nextMeta !== undefined ? { ...baseDraft, meta: nextMeta } : baseDraft;
+}
+
 /**
  * Whether the change leaves the set as it was when it started. It is not one, unless nobody knows
  * what the server has: then it asks for that value all the same.
  */
-export function isBack({ base, value }: Draft): boolean {
-  return sameValue(base, value);
+export function isBack({ base, value, meta }: Draft): boolean {
+  return sameValue(base, value) && sameMeta(base, meta);
+}
+
+/** Matches `keyOf` output of RFC 3597 generic RDATA (`\# <len> <hex...>`). */
+const genericKeyPattern = /^\\005c#(?:(?:\\0020|\\0009)+[0-9a-fA-F]+)+$/;
+
+/** Canonical comparison key for A/AAAA records (normalized IP bytes), with exact key fallback. */
+function ipRecordKey(type: string, record: Untrusted): string {
+  const encoded = keyOf(record);
+  if (type === "A" || type === "AAAA") {
+    const source = genericKeyPattern.test(encoded)
+      ? encoded.replaceAll("\\005c", "\\").replaceAll("\\0020", " ").replaceAll("\\0009", "\t")
+      : encoded;
+    const bytes = parseIPRecord(type, source);
+    if (bytes !== undefined) return `ip:${ipBytesKey(bytes)}`;
+  }
+  return `raw:${encoded}`;
+}
+
+/**
+ * Realigns submitted A/AAAA weights to match the server's canonical record order (D3-01),
+ * pairing records 1-to-1 by canonical IP bytes with exact-text fallback.
+ */
+function alignWeightsToRecords(
+  type: string,
+  sourceRecords: readonly Untrusted[],
+  sourceWeights: readonly number[],
+  targetRecords: readonly Untrusted[],
+): number[] {
+  if (
+    (type !== "A" && type !== "AAAA") ||
+    sourceWeights.length !== sourceRecords.length ||
+    targetRecords.length !== sourceRecords.length
+  ) {
+    return [...sourceWeights];
+  }
+  const buckets = new Map<string, number[]>();
+  for (let i = 0; i < sourceRecords.length; i++) {
+    const rec = sourceRecords[i];
+    const weight = sourceWeights[i];
+    if (rec === undefined || weight === undefined) return [...sourceWeights];
+    const key = ipRecordKey(type, rec);
+    const queue = buckets.get(key);
+    if (queue !== undefined) queue.push(weight);
+    else buckets.set(key, [weight]);
+  }
+  const aligned: number[] = [];
+  for (const rec of targetRecords) {
+    const weight = buckets.get(ipRecordKey(type, rec))?.shift();
+    if (weight === undefined) return [...sourceWeights];
+    aligned.push(weight);
+  }
+  return aligned;
 }
 
 /**
  * Whether the server has already the value of a change. The records of a set have no order, and the
  * serial of an SOA record is of the server, which changes it at every save.
  */
-export function isThere(current: RRsetValue | null, { type, value }: Draft): boolean {
+export function isThere(current: (RRsetValue & Partial<RRset>) | null, draft: Draft): boolean {
+  const { type, base, value, meta } = draft;
   if (current === null || value === null) return current === value;
-  const inOrder = ({ records }: RRsetValue) =>
-    records
-      .map((r) => (type === "SOA" ? keyOf(r).split(space).toSpliced(2, 1).join(space) : keyOf(r)))
-      .sort()
-      .join("\n");
-  return current.ttl === value.ttl && inOrder(current) === inOrder(value);
+  if (current.ttl !== value.ttl) return false;
+  const recordKey = (r: Untrusted) =>
+    type === "SOA"
+      ? keyOf(r).split(space).toSpliced(2, 1).join(space)
+      : type === "A" || type === "AAAA"
+        ? ipRecordKey(type, r)
+        : keyOf(r);
+  const currentWeights = current.weights && current.weights.length > 0 ? current.weights : null;
+  const draftWeights = resolvedMeta(base, meta).weights;
+  if (currentWeights !== null || draftWeights !== null) {
+    if (
+      currentWeights === null ||
+      draftWeights === null ||
+      currentWeights.length !== current.records.length ||
+      draftWeights.length !== value.records.length ||
+      current.records.length !== value.records.length
+    ) {
+      return false;
+    }
+    const pairs = (records: readonly Untrusted[], weights: readonly number[]) =>
+      records
+        .map((r, i): [string, number] => [recordKey(r), weights[i] ?? 0])
+        .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] - b[1]))
+        .map(([r, w]) => `${r}\t${String(w)}`)
+        .join("\n");
+    if (pairs(current.records, currentWeights) !== pairs(value.records, draftWeights)) return false;
+  } else {
+    const inOrder = ({ records }: RRsetValue) => records.map(recordKey).sort().join("\n");
+    if (inOrder(current) !== inOrder(value)) return false;
+  }
+  if (meta === undefined) return true;
+  return sameMetaFields(current as RRset, meta);
 }
 
 /** A space, as it is in a key. */
@@ -61,24 +254,65 @@ const space = keyOf(" ");
 /** In the place of a version that nobody told. It is of no set, so the API answers with what there is. */
 const noVersion = "none";
 
-export function toChange({ name, type, base, value }: Draft): Change {
+export function toChange({ name, type, base, value, meta }: Draft): Change {
   const set = { name: raw(name), type };
   if (value !== null) {
     const { ttl, records } = value;
-    return { op: "put", ...set, version: base?.version ?? null, ttl, records: records.map(raw) };
+    return {
+      op: "put",
+      ...set,
+      version: base?.version ?? null,
+      ttl,
+      records: records.map(raw),
+      ...(meta?.disabled !== undefined ? { disabled: meta.disabled } : {}),
+      ...(meta?.comment !== undefined ? { comment: raw(meta.comment) } : {}),
+      ...(meta?.expires_at !== undefined ? { expires_at: meta.expires_at } : {}),
+      ...(meta?.auto_hints !== undefined ? { auto_hints: meta.auto_hints } : {}),
+      ...(meta?.sync_ptr === true ? { sync_ptr: true } : {}),
+      ...(meta?.weights !== undefined ? { weights: meta.weights } : {}),
+    };
   }
-  return { op: "delete", ...set, version: base?.version ?? noVersion };
+  return {
+    op: "delete",
+    ...set,
+    version: base?.version ?? noVersion,
+    ...(meta?.sync_ptr === true ? { sync_ptr: true } : {}),
+  };
 }
 
 /** The set as it is after a save that had the change `sent`, or null when it was deleted. */
-export function setAfter({ name, type, base, value }: Draft, result: EditResult): RRset | null {
+export function setAfter(
+  { name, type, base, value, meta }: Draft,
+  result: EditResult,
+): RRset | null {
   const change = result.changes.find((c) => raw(c.name ?? "") === raw(name) && c.type === type);
   // The set already had this value: its version is still the one that was read.
   if (change === undefined || result.batch === null) return base;
   // The server may write the records in another way.
   const now = change.after ?? value;
   if (value === null || now === null) return null;
-  return {
+  const nextDisabled = meta?.disabled ?? base?.disabled;
+  const nextComment =
+    meta?.comment !== undefined
+      ? raw(meta.comment) === raw("")
+        ? undefined
+        : typeof meta.comment === "string"
+          ? untrusted(meta.comment)
+          : meta.comment
+      : base?.comment;
+  const nextExpiresAt = meta?.expires_at !== undefined ? meta.expires_at : base?.expires_at;
+  const nextAutoHints = meta?.auto_hints ?? base?.auto_hints;
+  const rawWeights =
+    meta?.weights !== undefined
+      ? meta.weights && meta.weights.length > 0
+        ? meta.weights
+        : undefined
+      : base?.weights;
+  const nextWeights =
+    rawWeights !== undefined
+      ? alignWeightsToRecords(type, value.records, rawWeights, now.records)
+      : undefined;
+  const out: RRset = {
     editable: true,
     updated_by: null,
     ...base,
@@ -93,6 +327,17 @@ export function setAfter({ name, type, base, value }: Draft, result: EditResult)
     updated_at: new Date().toISOString(),
     version: result.batch,
   };
+  if (nextDisabled !== undefined) out.disabled = nextDisabled;
+  else delete out.disabled;
+  if (nextComment !== undefined) out.comment = nextComment;
+  else delete out.comment;
+  if (nextExpiresAt !== undefined && nextExpiresAt !== null) out.expires_at = nextExpiresAt;
+  else delete out.expires_at;
+  if (nextAutoHints !== undefined) out.auto_hints = nextAutoHints;
+  else delete out.auto_hints;
+  if (nextWeights !== undefined) out.weights = nextWeights;
+  else delete out.weights;
+  return out;
 }
 
 /** Why the last attempt to save failed, tied to the changes it was about. */
@@ -247,7 +492,7 @@ const emptied = ({ saved, known, saves, epoch }: Pending): Pending => ({
 function rebase(saved: Pending["saved"], draft: Draft): Draft {
   const known = saved.get(draftKey(draft));
   if (known?.from !== versionOf(draft)) return draft;
-  return { ...draft, base: known.now };
+  return rebaseDraft(draft, known.now);
 }
 
 function put(previous: Pending, drafts: Draft[]): Pending {
@@ -276,7 +521,7 @@ function remove(previous: Pending, keys: Iterable<string>): Pending {
     if (draft !== undefined && previous.sending.has(key)) {
       const { base } = draft;
       const value = base && { ttl: base.ttl, records: base.records };
-      items.set(key, { ...draft, value, undone: true });
+      items.set(key, { name: draft.name, type: draft.type, base, value, undone: true });
     } else {
       items.delete(key);
       unsure.delete(key);
@@ -311,9 +556,13 @@ function settle(
     const draft = items.get(key);
     if (draft === undefined) continue;
     // One that goes back may have started from a list older than what was sent.
-    const next = isBack(draft) ? { ...draft, base: now } : rebase(saved, draft);
-    // Compared with what was saved: what there was before is another value now.
-    if (sameValue(draft.value, was.value) || isBack(next)) items.delete(key);
+    const next = isBack(draft) ? rebaseDraft(draft, now) : rebase(saved, draft);
+    // Compared with what was saved: both record values and effective metadata must match.
+    const sameAsSent =
+      sameValue(draft.value, was.value) &&
+      (draft.value === null ||
+        sameResolvedMeta(resolvedMeta(draft.base, draft.meta), resolvedMeta(was.base, was.meta)));
+    if (sameAsSent || isBack(next)) items.delete(key);
     else items.set(key, next);
   }
   const saves = previous.saves + (sent.length > 0 ? 1 : 0);

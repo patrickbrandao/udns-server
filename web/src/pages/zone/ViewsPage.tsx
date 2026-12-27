@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { Link } from "react-router";
-import { api, currentView, fieldError } from "../../api/client";
+import { api, currentView, fieldError, mayBeDone } from "../../api/client";
 import type { View } from "../../api/types";
 import { canonicalCidr } from "../../dns/ip";
 import { unsureOf, useAction } from "../../hooks/useAction";
+import { useEdits } from "../../hooks/useEdits";
 import { useResource } from "../../hooks/useResource";
 import { useStatus } from "../../layout/status";
 import { ChangeError, ResourceView } from "../../ui/Async";
@@ -67,6 +68,8 @@ export function ViewsPage() {
     (!status.geoip.loaded || status.warnings.some((w) => w.code === "geoip_unavailable"));
   const hasUnsaved = drafts.list.length > 0 || drafts.undone > 0 || drafts.saving;
   const deletingHasDrafts = deleting !== undefined && hasUnsaved && draftView === deleting.name;
+  const editingView =
+    editing === undefined ? undefined : (views?.find((v) => v.name === editing.name) ?? editing);
 
   const afterChange = () => {
     resource.reload();
@@ -221,11 +224,11 @@ export function ViewsPage() {
         />
       )}
 
-      {editing && (
+      {editingView && (
         <ViewDialog
-          key={keyOf(editing.name)}
+          key={keyOf(editingView.name)}
           zone={zone.name}
-          view={editing}
+          view={editingView}
           canEdit={canEdit}
           onReload={afterChange}
           onClose={() => {
@@ -313,6 +316,32 @@ function NetworkList({ networks }: { networks: string[] }) {
   );
 }
 
+interface ViewFormValues {
+  priority: string;
+  networksText: string;
+  countriesText: string;
+  isPrivate: boolean;
+}
+
+const defaultViewValues: ViewFormValues = {
+  priority: "100",
+  networksText: "",
+  countriesText: "",
+  isPrivate: false,
+};
+
+const emptyViewRead = {};
+
+function viewValuesOf(view: View | undefined): ViewFormValues {
+  if (view === undefined) return defaultViewValues;
+  return {
+    priority: String(view.priority),
+    networksText: view.networks.join("\n"),
+    countriesText: view.countries.join(", "),
+    isPrivate: view.private,
+  };
+}
+
 interface ViewDialogProps {
   zone: Untrusted;
   view?: View;
@@ -324,25 +353,18 @@ interface ViewDialogProps {
 
 function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDialogProps) {
   const [base, setBase] = useState(view);
-  const initialPriority = base ? String(base.priority) : "100";
-  const initialNetworks = base ? base.networks.join("\n") : "";
-  const initialCountries = base ? base.countries.join(", ") : "";
-  const initialPrivate = base?.private ?? false;
-
+  const [pendingResync, setPendingResync] = useState(false);
   const [name, setName] = useState(base?.name ?? "");
-  const [priority, setPriority] = useState(initialPriority);
-  const [networksText, setNetworksText] = useState(initialNetworks);
-  const [countriesText, setCountriesText] = useState(initialCountries);
-  const [isPrivate, setIsPrivate] = useState(initialPrivate);
   const [localErrors, setLocalErrors] = useState<Record<string, string>>({});
 
   const editing = base !== undefined;
+  const edits = useEdits(viewValuesOf(base), base ?? emptyViewRead);
+  const { values, set, changes, isDisputed } = edits;
+  const { priority, networksText, countriesText, isPrivate } = values;
+
   const dirty = editing
-    ? priority !== initialPriority ||
-      networksText !== initialNetworks ||
-      countriesText !== initialCountries ||
-      isPrivate !== initialPrivate
-    : name !== "" || priority !== "100" || networksText !== "" || countriesText !== "" || isPrivate;
+    ? Object.keys(changes).length > 0
+    : name !== "" || Object.keys(changes).length > 0;
 
   const { guard } = useUnsaved(
     dirty ? (editing ? `What you typed for view ${plain(base.name)}` : "The new view") : undefined,
@@ -352,23 +374,30 @@ function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDia
     const parsedPriority = Number(priority.trim());
     const networks = splitTokens(networksText);
     const countries = splitTokens(countriesText).map((code) => code.toUpperCase());
-    const saved = await unsureOf(
-      editing
-        ? api.updateView(zone, base, {
-            priority: parsedPriority,
-            networks,
-            countries,
-            private: isPrivate,
-          })
-        : api.createView(zone, {
-            name: name.trim(),
-            priority: parsedPriority,
-            networks,
-            countries,
-            private: isPrivate,
-          }),
-      onReload,
-    );
+    edits.start();
+    let saved: View;
+    try {
+      saved = await unsureOf(
+        editing
+          ? api.updateView(zone, base, {
+              priority: parsedPriority,
+              networks,
+              countries,
+              private: isPrivate,
+            })
+          : api.createView(zone, {
+              name: name.trim(),
+              priority: parsedPriority,
+              networks,
+              countries,
+              private: isPrivate,
+            }),
+        onReload,
+      );
+    } catch (error) {
+      edits.fail(mayBeDone(error));
+      throw error;
+    }
     onSaved(saved);
   });
 
@@ -434,10 +463,20 @@ function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDia
 
   const apiError = (field: string) => fieldError(save.error, field);
   const errorOf = (field: string) => localErrors[field] ?? apiError(field);
-  const known = ["name", "priority", "networks", "countries"].some(
+  const known = ["name", "priority", "networks", "countries", "private"].some(
     (field) => apiError(field) !== undefined,
   );
   const conflict = editing ? currentView(save.error) : undefined;
+  if (
+    pendingResync &&
+    conflict === undefined &&
+    view !== undefined &&
+    base !== undefined &&
+    view.version !== base.version
+  ) {
+    setPendingResync(false);
+    setBase(view);
+  }
 
   return (
     <Dialog
@@ -485,10 +524,18 @@ function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDia
           autoFocus={editing}
           label="Priority"
           inputMode="numeric"
-          hint="Whole number from 1 to 10000. Lower numbers are evaluated first."
+          hint={
+            editing && isDisputed("priority") ? (
+              <>
+                Current value on the server: <code>{base.priority}</code>
+              </>
+            ) : (
+              "Whole number from 1 to 10000. Lower numbers are evaluated first."
+            )
+          }
           value={priority}
           onChange={(value) => {
-            setPriority(value);
+            set("priority", value);
             clearLocal("priority");
           }}
           error={errorOf("priority")}
@@ -496,11 +543,20 @@ function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDia
         <TextAreaField
           label="Networks (CIDR)"
           placeholder={"192.0.2.0/24\n2001:db8::/32"}
-          hint="Optional. IPv4 or IPv6 CIDR prefixes, one per line or separated by commas."
+          hint={
+            editing && isDisputed("networksText") ? (
+              <>
+                Current value on the server:{" "}
+                {base.networks.length === 0 ? "None" : <Data value={base.networks.join(", ")} />}
+              </>
+            ) : (
+              "Optional. IPv4 or IPv6 CIDR prefixes, one per line or separated by commas."
+            )
+          }
           rows={4}
           value={networksText}
           onChange={(value) => {
-            setNetworksText(value);
+            set("networksText", value);
             clearLocal("networks");
           }}
           error={errorOf("networks")}
@@ -509,10 +565,19 @@ function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDia
           code
           label="Countries (ISO alpha-2)"
           placeholder="BR, US"
-          hint="Optional. Two-letter ISO 3166-1 alpha-2 country codes separated by commas or spaces."
+          hint={
+            editing && isDisputed("countriesText") ? (
+              <>
+                Current value on the server:{" "}
+                {base.countries.length === 0 ? "None" : <Data value={base.countries.join(", ")} />}
+              </>
+            ) : (
+              "Optional. Two-letter ISO 3166-1 alpha-2 country codes separated by commas or spaces."
+            )
+          }
           value={countriesText}
           onChange={(value) => {
-            setCountriesText(value);
+            set("countriesText", value);
             setLocalErrors((prev) => {
               const dropMutual = prev.networks === needMatchError;
               if (!("countries" in prev) && !dropMutual) return prev;
@@ -527,9 +592,18 @@ function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDia
         />
         <Checkbox
           label="Private view (ignore EDNS Client Subnet)"
-          hint="Private split-horizon views are always matched against the transport source IP, never against ECS."
+          hint={
+            editing && isDisputed("isPrivate") ? (
+              <>Current value on the server: {base.private ? "Yes" : "No"}</>
+            ) : (
+              "Private split-horizon views are always matched against the transport source IP, never against ECS."
+            )
+          }
           checked={isPrivate}
-          onChange={setIsPrivate}
+          onChange={(checked) => {
+            set("isPrivate", checked);
+          }}
+          error={errorOf("private")}
         />
         <ChangeError
           title={editing ? "Could not save the view" : "Could not create the view"}
@@ -541,7 +615,15 @@ function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDia
               : "Close this to see whether the view is on the list, or try again: if it was already created, the server refuses a duplicate name."
           }
           onRead={() => {
-            if (conflict !== undefined) setBase(conflict);
+            if (conflict !== undefined) {
+              setBase(conflict);
+              setPendingResync(false);
+            } else if (view !== undefined && base !== undefined && view.version !== base.version) {
+              setBase(view);
+              setPendingResync(false);
+            } else {
+              setPendingResync(true);
+            }
             save.settle();
             onReload();
           }}
@@ -571,6 +653,10 @@ function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDia
                     <Data value={conflict.countries.join(", ")} />
                   )}
                 </dd>
+              </div>
+              <div>
+                <dt>Current private</dt>
+                <dd>{conflict.private ? "Yes" : "No"}</dd>
               </div>
             </dl>
           )}

@@ -65,8 +65,9 @@ filtros por zona, nome, tipo, código de resposta, transporte e intervalo de tem
 
 ### Modo debug
 
-Registra todas as requisições e respostas DNS, com o conteúdo decodificado, e as da API, sem senhas, tokens nem
-corpos com segredos. Desliga sozinho em até 72 horas.
+Registra todas as requisições e respostas DNS, com o conteúdo decodificado, e as da API, sem senhas, tokens,
+corpos com segredos nem dados pessoais desnecessários (como e-mails de contas); corpos da API são sanitizados
+antes de truncados em 16 KiB. Desliga sozinho em até 72 horas.
 
 ### Métricas
 

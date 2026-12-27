@@ -67,10 +67,18 @@ func ComputeZONEMD(z *Zone, scheme, hashAlg uint8, extraSets ...RRset) ([]byte, 
 			if atApex && s.Type == TypeRRSIG && len(d) >= 2 && Type(binary.BigEndian.Uint16(d[:2])) == TypeZONEMD {
 				continue
 			}
+			ttl := s.TTL
+			if s.Type == TypeRRSIG && len(d) >= 8 {
+				// RFC 4034 §3/§3.1.4: in an authoritative zone an RRSIG RR's TTL equals
+				// the Original TTL of its covered RRset. Reading Original TTL preserves
+				// exact per-RRset TTLs when RRSIGs at the same owner name are stored in
+				// one (owner, RRSIG) RRset (e.g. SOA alongside NSEC3PARAM TTL 0).
+				ttl = binary.BigEndian.Uint32(d[4:8])
+			}
 			recs = append(recs, zonemdRecord{
 				owner: s.Name.Lower(),
 				typ:   s.Type,
-				ttl:   s.TTL,
+				ttl:   ttl,
 				form:  AppendCanonicalData(nil, s.Type, d),
 			})
 		}
@@ -116,9 +124,14 @@ func ComputeZONEMD(z *Zone, scheme, hashAlg uint8, extraSets ...RRset) ([]byte, 
 	return out, nil
 }
 
+type zonemdSchemeAlg struct {
+	scheme  uint8
+	hashAlg uint8
+}
+
 // VerifyZONEMD validates the apex ZONEMD RRset of z (with optional DNSSEC extraSets)
 // according to RFC 8976, section 3.4. Returns nil if at least one supported ZONEMD record
-// matches the computed digest.
+// with a unique (scheme, hash algorithm) pair matches the computed digest.
 func VerifyZONEMD(z *Zone, extraSets ...RRset) error {
 	s := z.apex(TypeZONEMD)
 	if s == nil || len(s.data) == 0 {
@@ -132,9 +145,21 @@ func VerifyZONEMD(z *Zone, extraSets ...RRset) error {
 	if err != nil {
 		return err
 	}
+	counts := make(map[zonemdSchemeAlg]int, len(s.data))
+	for _, d := range s.data {
+		if len(d) >= 6 {
+			counts[zonemdSchemeAlg{scheme: d[4], hashAlg: d[5]}]++
+		}
+	}
 	var lastErr error
 	for _, d := range s.data {
 		if len(d) < 6 {
+			lastErr = ErrZONEMDMismatch
+			continue
+		}
+		scheme, alg := d[4], d[5]
+		if counts[zonemdSchemeAlg{scheme: scheme, hashAlg: alg}] > 1 {
+			// RFC 8976 §3.1.1 / §3.4: ignore all ZONEMD RRs sharing a duplicate (scheme, hashAlg) pair.
 			lastErr = ErrZONEMDMismatch
 			continue
 		}
@@ -143,7 +168,6 @@ func VerifyZONEMD(z *Zone, extraSets ...RRset) error {
 			lastErr = ErrZONEMDSerial
 			continue
 		}
-		scheme, alg := d[4], d[5]
 		want, err := ComputeZONEMD(z, scheme, alg, extraSets...)
 		if err != nil {
 			lastErr = err
@@ -158,4 +182,48 @@ func VerifyZONEMD(z *Zone, extraSets ...RRset) error {
 		return lastErr
 	}
 	return ErrZONEMDMismatch
+}
+
+// RecomputeZONEMD recomputes every supported apex ZONEMD record (scheme 1, SHA-384 or SHA-512)
+// in z using z's current SOA serial and optional extraSets (DNSSEC NSEC/NSEC3 and non-ZONEMD RRSIGs).
+// Unsupported ZONEMD records are preserved untouched. If z has no apex ZONEMD or no SOA, it returns
+// (z, false, nil). When any digest or serial changes, it returns a new *Zone with the updated apex
+// ZONEMD RRset and changed=true.
+func RecomputeZONEMD(z *Zone, extraSets ...RRset) (*Zone, bool, error) {
+	if z == nil {
+		return nil, false, nil
+	}
+	s := z.apex(TypeZONEMD)
+	if s == nil || len(s.data) == 0 {
+		return z, false, nil
+	}
+	if z.apex(TypeSOA) == nil {
+		return z, false, nil
+	}
+	seen := make(map[zonemdSchemeAlg]struct{}, len(s.data))
+	newData := make([][]byte, 0, len(s.data))
+	for _, d := range s.data {
+		if len(d) >= 6 && d[4] == ZONEMDSchemeSimple && (d[5] == ZONEMDHashSHA384 || d[5] == ZONEMDHashSHA512) {
+			key := zonemdSchemeAlg{scheme: d[4], hashAlg: d[5]}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			want, err := ComputeZONEMD(z, d[4], d[5], extraSets...)
+			if err != nil {
+				return nil, false, err
+			}
+			newData = append(newData, want)
+			continue
+		}
+		newData = append(newData, bytes.Clone(d))
+	}
+	updated, err := NewRRset(s.Name, TypeZONEMD, s.TTL, newData)
+	if err != nil {
+		return nil, false, err
+	}
+	if updated.Equal(&s.RRset) {
+		return z, false, nil
+	}
+	return z.WithApexSets(updated), true, nil
 }

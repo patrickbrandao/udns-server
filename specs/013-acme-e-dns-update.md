@@ -20,7 +20,8 @@ UPDATE com TSIG.
 ### Restrição ACME e políticas granulares (F11)
 
 Um token ou chave com o preset ACME só altera registros TXT cujo primeiro nome seja `_acme-challenge`, nas zonas
-permitidas e, se definido, abaixo de um nome específico.
+permitidas e, se definido, abaixo de um nome específico. Chaves TSIG com `acme_only: true` ou com regras granulares
+(`rules`) não podem ser usadas para transferências de zona (`AXFR`/`IXFR`/`XoT`/`XoQ`), `EDNS EXPIRE` ou `DNS NOTIFY`.
 
 Na F11 (D-0057), chaves TSIG e tokens de API aceitam opcionalmente uma lista de regras granulares (`rules`), cada uma
 definindo um padrão de nome (exato ou curinga `*.sub`) e uma lista de tipos de registro permitidos (ex.: apenas `A` e
@@ -30,7 +31,8 @@ definindo um padrão de nome (exato ou curinga `*.sub`) e uma lista de tipos de 
 
 - Algoritmos: HMAC-SHA-256 (padrão) e HMAC-SHA-512. Tolerância de relógio de 300 segundos.
 - A chave é gerada pelo servidor com gerador criptográfico e mostrada uma única vez.
-- Cada chave pertence a uma zona e à conta que a criou. Se a conta perder a permissão, a chave para de valer.
+- Cada chave pertence a uma zona e à conta que a criou. Se a conta for desativada (`active: false`) ou perder papel `Editor` (ou superior) na zona, a chave é imediatamente removida do cache TSIG em memória e para de valer em todas as operações autenticadas por TSIG (`DNS UPDATE`, `AXFR`/`IXFR`/`XoT`/`XoQ`, `EDNS EXPIRE`, `NOTIFY` e consultas DNS assinadas), respondendo `NOTAUTH` (`BADKEY`).
+- Chaves TSIG não podem ser usadas entre zonas diferentes (exceto a herança legítima de chaves sem restrição — `acme_only: false` e sem `rules` — da zona `owner_catalog` por membros `secondary` provisionados por um Catalog Consumer em [019](019-transferencias-secundarias-e-catalogo.md)).
 
 ### DNS UPDATE
 
@@ -83,4 +85,4 @@ Chaves TSIG cifradas no banco. Alterações em `_acme-challenge` ficam 7 dias no
 
 ## Decisões relacionadas
 
-D-0006, D-0020, D-0029, D-0057, D-0062
+D-0006, D-0020, D-0029, D-0057, D-0062, D-0067

@@ -29,6 +29,7 @@ var statuses = map[string]int{
 	"zone_exists":             http.StatusConflict,
 	"not_enough_memory":       http.StatusConflict,
 	"secret_missing":          http.StatusConflict,
+	"zone_read_only":          http.StatusConflict,
 	"version_conflict":        http.StatusPreconditionFailed,
 	"body_too_large":          http.StatusRequestEntityTooLarge,
 	"unsupported_media_type":  http.StatusUnsupportedMediaType,
@@ -61,6 +62,13 @@ func malformed(detail string) *problem        { return newProblem("malformed_req
 
 func notFound() *problem {
 	return newProblem("not_found", "This does not exist, or your account does not see it.")
+}
+
+func zoneReadOnlyProblem(kind store.ZoneKind) *problem {
+	if kind.IsSecondary() {
+		return newProblem("zone_read_only", "This secondary zone is read-only and cannot be edited directly.")
+	}
+	return newProblem("zone_read_only", "Catalog zones are managed via catalog-members and cannot be edited directly.")
 }
 
 func noData() *problem {
@@ -156,6 +164,7 @@ func problemOf(err error, write bool) *problem {
 		{store.ErrNotFound, "not_found", notFound().detail},
 		{store.ErrPrivateMissing, "secret_missing", "The secret part of this item has not arrived from the other servers yet. " +
 			"Wait, or give a new one."},
+		{store.ErrZoneReadOnly, "zone_read_only", "This zone is read-only and cannot be edited directly."},
 	} {
 		if errors.Is(err, c.err) {
 			return &problem{code: c.code, detail: c.detail, cause: err}

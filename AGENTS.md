@@ -21,11 +21,13 @@ Carregue cada spec sob demanda, a partir do índice. Uma spec em `rascunho` não
 
 ## Fluxo de trabalho
 
-- Pegue tarefas em `tasks/` com status `aberta`, do seu papel e sem dependências pendentes.
+- Pegue tarefas em `tasks/open/` com status `aberta`, do seu papel e sem dependências pendentes.
 - Reserve a tarefa pelo protocolo de specs/002 antes de criar a worktree.
 - Altere apenas os arquivos listados na tarefa e as pastas do seu papel.
 - Rode `make check` antes de enviar ao branch principal. Não há PR.
-- Ao concluir, atenda à Definition of Done e remova o arquivo da tarefa no commit da entrega.
+- Ao concluir, atenda à Definition of Done e mova o arquivo da tarefa para `tasks/closed/`. Nunca o apague (D-0065).
+- Decisões das skills `problem-finder` e `problem-solver`: seguem specs/002, "Skills de auditoria". Nenhuma vai para
+  `specs/decisions/` sem aprovação do usuário.
 
 ## Regras fixas
 
@@ -50,7 +52,7 @@ Detalhes em `docs/development.md`.
 ## Estrutura
 
 - `specs/`: especificações; `specs/decisions/`: decisões travadas
-- `tasks/`: fila de trabalho
+- `tasks/`: fila de trabalho local, fora do Git: `open/` (abertas), `closed/` (concluídas) e `notes/` (uma nota por rodada)
 - `docs/`: documentação de uso, derivada das specs
 - `cmd/`, `internal/`: servidor; `web/`: interface
 - `deploy/`: exemplos de instalação e grupo de desenvolvimento

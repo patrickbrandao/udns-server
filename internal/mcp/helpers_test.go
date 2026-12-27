@@ -143,6 +143,16 @@ func (s *failingStore) Preview(ctx context.Context, e store.Edit) (store.Result,
 	return s.Store.Preview(ctx, e)
 }
 
+func (s *failingStore) CommitRRsets(ctx context.Context, author string, source store.Source, dry bool, edits []store.RRsetEdit, allowed func(context.Context) error, checkPTR func(ctx context.Context, revZone, ptrName dns.Name) error, opts ...store.RRsetCommitOptions) (store.Result, error) {
+	s.runHook(!dry)
+	if !dry {
+		if _, err := s.fails(); err != nil {
+			return store.Result{}, err
+		}
+	}
+	return s.Store.CommitRRsets(ctx, author, source, dry, edits, allowed, checkPTR, opts...)
+}
+
 func (s *failingStore) Restore(ctx context.Context, r store.Restore) (store.Restoration, error) {
 	s.runHook(true)
 	if _, err := s.fails(); err != nil {

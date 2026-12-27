@@ -524,7 +524,7 @@ func TestEdgePathsAndCoverage(t *testing.T) {
 
 	// 3. Test observeApplyResult logging paths, handleApplyError (ErrSequence + generic),
 	//    and enqueueSnapshot timeout/slow-drop + drain paths.
-	n := startTestNode(t, nodeConfig{name: "edge", newGroup: true, pingInterval: 30 * time.Millisecond, outboundQueue: 2})
+	n := startTestNode(t, nodeConfig{name: "edge", newGroup: true, pingInterval: 30 * time.Millisecond, readTimeout: 90 * time.Millisecond, outboundQueue: 2})
 	n.engine.observeApplyResult(0x42, store.Batch{BatchInfo: store.BatchInfo{Origin: 0x42, Seq: 1}}, store.Result{
 		Ahead:     15 * time.Second,
 		Rejected:  []store.ItemError{{Index: 0, Err: errors.New("rejected")}},
@@ -539,15 +539,14 @@ func TestEdgePathsAndCoverage(t *testing.T) {
 	defer func() { _ = p2.Close() }()
 	pc := newPeerConn(n.engine, p1, tls.Client(p1, clientTLSConfig(n.engine.cert)), true, "", 0x555, ProtocolVersion, secretDigest{}, false)
 	pc.handleApplyError(store.Batch{BatchInfo: store.BatchInfo{Origin: 0x555, Seq: 2}}, store.ErrSequence)
-	pc.handleApplyError(store.Batch{BatchInfo: store.BatchInfo{Origin: 0x555, Seq: 3}}, store.ErrFull)
 	if n.engine.Stats().InvalidBatches == 0 || n.engine.Stats().DuplicateIdentities == 0 {
 		t.Fatalf("expected ErrSequence to increment InvalidBatches and DuplicateIdentities: %+v", n.engine.Stats())
 	}
 
-	// Fill pc.out and verify enqueueSnapshot drops slow peer after PingInterval (30ms).
+	// Fill pc.out and verify enqueueSnapshot drops slow peer after ReadTimeout (90ms).
 	frame, _ := encodeFrame(msgTypePing, msgPing{TimeMS: 1})
-	pc.out <- frame
-	pc.out <- frame
+	pc.out <- outFrame{data: frame}
+	pc.out <- outFrame{data: frame}
 	if pc.enqueueSnapshot(frame) {
 		t.Fatal("enqueueSnapshot on permanently full queue should return false and drop slow peer")
 	}
@@ -555,6 +554,15 @@ func TestEdgePathsAndCoverage(t *testing.T) {
 		t.Fatal("expected SlowPeerDrops > 0 from enqueueSnapshot timeout")
 	}
 	pc.close()
+
+	// Transient apply errors (e.g. ErrFull) must close the connection so reconnect retries cleanly (V41b).
+	p3, p4 := net.Pipe()
+	defer func() { _ = p4.Close() }()
+	pcTransient := newPeerConn(n.engine, p3, tls.Client(p3, clientTLSConfig(n.engine.cert)), true, "", 0x556, ProtocolVersion, secretDigest{}, false)
+	pcTransient.handleApplyError(store.Batch{BatchInfo: store.BatchInfo{Origin: 0x556, Seq: 3}}, store.ErrFull)
+	if pcTransient.ctx.Err() == nil {
+		t.Fatal("expected handleApplyError(ErrFull) to close connection for retry")
+	}
 
 	// 4. Test compareServedKey & Served edge cases (waiting store, non-standalone with 0 connected peers, missing key).
 	if compareServedKey(servedKey{Zone: "a.", Key: "k1"}, servedKey{Zone: "b.", Key: "k1"}) >= 0 {
@@ -849,7 +857,7 @@ func TestSnapshotStreamBoundsAndWaitingIgnoresBatch(t *testing.T) {
 	srv := startTestNode(t, nodeConfig{name: "bounds", newGroup: true})
 
 	// 1. Unclosed snapshot stream exceeding maxSnapChunks is rejected with protocol_error.
-	srv.engine.maxSnapChunks = 2
+	srv.engine.maxSnapChunks.Store(2)
 	conn := handshakeRawClient(t, srv, 0x201)
 	defer func() { _ = conn.Close() }()
 	for seq := range 3 {
@@ -865,10 +873,10 @@ func TestSnapshotStreamBoundsAndWaitingIgnoresBatch(t *testing.T) {
 		_ = writeAll(conn, frame)
 	}
 	expectWireError(t, conn, errCodeProtocolError)
-	srv.engine.maxSnapChunks = 0
+	srv.engine.maxSnapChunks.Store(0)
 
 	// 2. Unclosed snapshot stream exceeding maxSnapBytes is rejected with protocol_error.
-	srv.engine.maxSnapBytes = 100
+	srv.engine.maxSnapBytes.Store(100)
 	conn2 := handshakeRawClient(t, srv, 0x202)
 	defer func() { _ = conn2.Close() }()
 	for seq := range 4 {
@@ -884,7 +892,7 @@ func TestSnapshotStreamBoundsAndWaitingIgnoresBatch(t *testing.T) {
 		_ = writeAll(conn2, frame)
 	}
 	expectWireError(t, conn2, errCodeProtocolError)
-	srv.engine.maxSnapBytes = 0
+	srv.engine.maxSnapBytes.Store(0)
 
 	// 3. Waiting node (!FirstCopyDone()) ignores msgTypeBatch without applying it.
 	srv.createZone("waitignore.example.")
@@ -903,9 +911,9 @@ func TestSnapshotStreamBoundsAndWaitingIgnoresBatch(t *testing.T) {
 	wpc := newPeerConn(waitNode.engine, p1, tls.Server(p1, serverTLSConfig(waitNode.engine.cert)), false, "", srv.store.ServerID(), ProtocolVersion, wHash, false)
 	defer wpc.close()
 
-	var chunks []store.SnapshotChunk
-	var expected, totalBytes int
-	if !wpc.handleMessage(&wireEnvelope{Type: msgTypeBatch, Body: rawBatch}, len(rawBatch), &chunks, &expected, &totalBytes) {
+	var snap snapshotRecvState
+	defer snap.close()
+	if !wpc.handleMessage(&wireEnvelope{Type: msgTypeBatch, Body: rawBatch}, len(rawBatch), &snap) {
 		t.Fatal("waiting node handleMessage(msgTypeBatch) should ignore batch and return true")
 	}
 	if len(wpc.applyCh) != 0 {

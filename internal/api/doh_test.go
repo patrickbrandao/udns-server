@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -17,6 +18,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/server"
@@ -829,7 +833,8 @@ func TestDoHConcurrencyLimit(t *testing.T) {
 	}
 	x.DoH = rec
 
-	// Saturate all 64 global concurrent DoH slots across 8 distinct IPv4 sources (8 each = 64).
+	// Saturate all 64 global concurrent DoH slots across 64 distinct IPv4 sources (1 each = 64)
+	// so no source holds > 1 slot (no preemption victim) and the strict global 64 ceiling applies.
 	var wg sync.WaitGroup
 	statuses := make([]int, 64)
 	for i := range 64 {
@@ -837,7 +842,7 @@ func TestDoHConcurrencyLimit(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", bytes.NewReader(q))
-			req.RemoteAddr = fmt.Sprintf("198.51.100.%d:%d", 10+idx/8, 40000+idx)
+			req.RemoteAddr = fmt.Sprintf("198.51.100.%d:%d", 1+idx, 40000+idx)
 			req.TLS = &tls.ConnectionState{}
 			req.Header.Set("Content-Type", dohMediaType)
 			w := httptest.NewRecorder()
@@ -980,7 +985,7 @@ func TestDoHBodyReadDeadlineAndKeepAliveReset(t *testing.T) {
 		t.Fatalf("POST empty deadlines = %v, want [future, zero]", wEmpty.deadlines)
 	}
 
-	// 3. GET with unexpected body closes connection and expires read deadline immediately on HTTP/1.1.
+	// 3. GET with unexpected known-length body rejects before dohGate, closes connection, and expires read deadline immediately on HTTP/1.1.
 	enc := base64.RawURLEncoding.EncodeToString(q)
 	wBody := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
 	reqBody := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.example.net/dns-query?dns="+enc, bytes.NewReader([]byte("x")))
@@ -990,8 +995,22 @@ func TestDoHBodyReadDeadlineAndKeepAliveReset(t *testing.T) {
 	if wBody.Code != http.StatusBadRequest || wBody.Header().Get("Connection") != "close" {
 		t.Fatalf("GET with body: status=%d Connection=%q, want 400 close", wBody.Code, wBody.Header().Get("Connection"))
 	}
-	if len(wBody.deadlines) < 2 || wBody.deadlines[len(wBody.deadlines)-1].After(time.Now().Add(time.Second)) || wBody.deadlines[len(wBody.deadlines)-1].IsZero() {
-		t.Fatalf("GET with body deadlines = %v, want final immediate expiry", wBody.deadlines)
+	if len(wBody.deadlines) != 1 || wBody.deadlines[0].After(time.Now()) || wBody.deadlines[0].IsZero() {
+		t.Fatalf("GET with known Content-Length body deadlines = %v, want single immediate expiry", wBody.deadlines)
+	}
+
+	// 3b. GET with chunked/indeterminate non-empty body sets read deadline in dohGate, then expires immediately on 400 close.
+	wChunkBody := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	reqChunkBody := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.example.net/dns-query?dns="+enc, io.NopCloser(bytes.NewReader([]byte("x"))))
+	reqChunkBody.ContentLength = -1
+	reqChunkBody.RemoteAddr = "198.51.100.40:50004"
+	reqChunkBody.TLS = &tls.ConnectionState{}
+	x.ServeHTTP(wChunkBody, reqChunkBody)
+	if wChunkBody.Code != http.StatusBadRequest || wChunkBody.Header().Get("Connection") != "close" {
+		t.Fatalf("GET with chunked body: status=%d Connection=%q, want 400 close", wChunkBody.Code, wChunkBody.Header().Get("Connection"))
+	}
+	if len(wChunkBody.deadlines) < 2 || wChunkBody.deadlines[len(wChunkBody.deadlines)-1].After(time.Now()) || wChunkBody.deadlines[len(wChunkBody.deadlines)-1].IsZero() {
+		t.Fatalf("GET with chunked body deadlines = %v, want read timeout followed by immediate expiry", wChunkBody.deadlines)
 	}
 
 	// 4. On HTTP/2 (ProtoMajor == 2), error responses with closeConn must NOT set Connection: close
@@ -1007,8 +1026,24 @@ func TestDoHBodyReadDeadlineAndKeepAliveReset(t *testing.T) {
 	if wH2.Code != http.StatusBadRequest || wH2.Header().Get("Connection") != "" {
 		t.Fatalf("HTTP/2 GET with body: status=%d Connection=%q, want 400 with empty Connection header", wH2.Code, wH2.Header().Get("Connection"))
 	}
-	if len(wH2.deadlines) < 2 || wH2.deadlines[len(wH2.deadlines)-1].After(time.Now().Add(time.Second)) || wH2.deadlines[len(wH2.deadlines)-1].IsZero() {
-		t.Fatalf("HTTP/2 GET with body deadlines = %v, want final immediate expiry", wH2.deadlines)
+	if len(wH2.deadlines) != 1 || wH2.deadlines[0].After(time.Now()) || wH2.deadlines[0].IsZero() {
+		t.Fatalf("HTTP/2 GET with known Content-Length body deadlines = %v, want single immediate expiry", wH2.deadlines)
+	}
+
+	wH2Chunk := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	reqH2Chunk := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.example.net/dns-query?dns="+enc, io.NopCloser(bytes.NewReader([]byte("x"))))
+	reqH2Chunk.ContentLength = -1
+	reqH2Chunk.Proto = "HTTP/2.0"
+	reqH2Chunk.ProtoMajor = 2
+	reqH2Chunk.ProtoMinor = 0
+	reqH2Chunk.RemoteAddr = "198.51.100.40:50005"
+	reqH2Chunk.TLS = &tls.ConnectionState{}
+	x.ServeHTTP(wH2Chunk, reqH2Chunk)
+	if wH2Chunk.Code != http.StatusBadRequest || wH2Chunk.Header().Get("Connection") != "" {
+		t.Fatalf("HTTP/2 GET with chunked body: status=%d Connection=%q, want 400 with empty Connection header", wH2Chunk.Code, wH2Chunk.Header().Get("Connection"))
+	}
+	if len(wH2Chunk.deadlines) < 2 || wH2Chunk.deadlines[len(wH2Chunk.deadlines)-1].After(time.Now()) || wH2Chunk.deadlines[len(wH2Chunk.deadlines)-1].IsZero() {
+		t.Fatalf("HTTP/2 GET with chunked body deadlines = %v, want read timeout followed by immediate expiry", wH2Chunk.deadlines)
 	}
 }
 
@@ -1190,4 +1225,1669 @@ func TestDoHGateHeldDuringResponseWriteWithWriteDeadline(t *testing.T) {
 	if afterErrTotal != 0 || afterErrSources != 0 {
 		t.Fatalf("dohGate after rate-limited ServeHTTP = (total=%d, sources=%d), want (0, 0)", afterErrTotal, afterErrSources)
 	}
+}
+
+func TestAudit041DoHPreValidationAdaptiveReadTimeoutAndFairPreemption(t *testing.T) {
+	t.Parallel()
+
+	// Literal checks on DoH timeout and gate constants.
+	if dohReadTimeout != 3*time.Second {
+		t.Fatalf("dohReadTimeout = %v, want 3s", dohReadTimeout)
+	}
+	if dohOverloadReadTimeout != 500*time.Millisecond {
+		t.Fatalf("dohOverloadReadTimeout = %v, want 500ms", dohOverloadReadTimeout)
+	}
+	if dohWriteTimeout != 5*time.Second {
+		t.Fatalf("dohWriteTimeout = %v, want 5s", dohWriteTimeout)
+	}
+
+	q := packDNSQuery(t, "www.example.com.", dns.TypeA, false)
+	enc := base64.RawURLEncoding.EncodeToString(q)
+
+	t.Run("invalid POST headers and invalid GET dns parameter are rejected before acquiring dohGate", func(t *testing.T) {
+		t.Parallel()
+		x := newTester(t)
+		x.DoH = &recordingDoH{
+			fn: func(_ context.Context, _ netip.Addr, _ uint16, _ []byte) ([]byte, bool, bool) {
+				return q, false, true
+			},
+		}
+
+		// Saturate all 64 slots with 64 distinct sources (1 each, no preemption victim).
+		rels := make([]func(), 0, dohMaxConcurrent)
+		for i := range dohMaxConcurrent {
+			rel, _ := x.dohGate.acquire(netip.MustParseAddr(fmt.Sprintf("198.51.100.%d", i+1)), nil)
+			if rel == nil {
+				t.Fatalf("fill slot %d failed", i+1)
+			}
+			rels = append(rels, rel)
+		}
+		t.Cleanup(func() {
+			for _, rel := range rels {
+				rel()
+			}
+		})
+
+		sendFrom := func(req *http.Request) *httptest.ResponseRecorder {
+			req.RemoteAddr = "203.0.113.55:44000"
+			req.TLS = &tls.ConnectionState{}
+			w := httptest.NewRecorder()
+			x.ServeHTTP(w, req)
+			return w
+		}
+
+		// Invalid POST headers must return 415/413 rather than 503.
+		reqBadCT := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", bytes.NewReader(q))
+		reqBadCT.Header.Set("Content-Type", "application/json")
+		if w := sendFrom(reqBadCT); w.Code != http.StatusUnsupportedMediaType {
+			t.Fatalf("saturated bad Content-Type: status=%d, want 415 before dohGate", w.Code)
+		}
+
+		reqBadEnc := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", bytes.NewReader(q))
+		reqBadEnc.Header.Set("Content-Type", dohMediaType)
+		reqBadEnc.Header.Set("Content-Encoding", "gzip")
+		if w := sendFrom(reqBadEnc); w.Code != http.StatusUnsupportedMediaType {
+			t.Fatalf("saturated Content-Encoding: status=%d, want 415 before dohGate", w.Code)
+		}
+
+		reqTooBig := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", bytes.NewReader(make([]byte, dns.MaxMessageLen+1)))
+		reqTooBig.Header.Set("Content-Type", dohMediaType)
+		if w := sendFrom(reqTooBig); w.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("saturated oversized Content-Length: status=%d, want 413 before dohGate", w.Code)
+		}
+
+		// Invalid GET ?dns= must return 400/413 rather than 503.
+		reqBadGet := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.example.net/dns-query?dns=not+valid/base64", http.NoBody)
+		if w := sendFrom(reqBadGet); w.Code != http.StatusBadRequest {
+			t.Fatalf("saturated invalid GET ?dns=: status=%d, want 400 before dohGate", w.Code)
+		}
+		tooBigGet := base64.RawURLEncoding.EncodeToString(make([]byte, dns.MaxMessageLen+1))
+		reqBigGet := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.example.net/dns-query?dns="+tooBigGet, http.NoBody)
+		if w := sendFrom(reqBigGet); w.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("saturated oversized GET ?dns=: status=%d, want 413 before dohGate", w.Code)
+		}
+	})
+
+	t.Run("adaptive POST body read deadline drops from 3s to 500ms above 50 percent dohGate load", func(t *testing.T) {
+		t.Parallel()
+		x := newTester(t)
+		x.DoH = &recordingDoH{
+			fn: func(_ context.Context, _ netip.Addr, _ uint16, _ []byte) ([]byte, bool, bool) {
+				return q, false, true
+			},
+		}
+
+		// Normal load (0 active slots): ~3s read deadline.
+		wNorm := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		beforeNorm := time.Now()
+		reqNorm := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", bytes.NewReader(q))
+		reqNorm.RemoteAddr = "203.0.113.10:50000"
+		reqNorm.TLS = &tls.ConnectionState{}
+		reqNorm.Header.Set("Content-Type", dohMediaType)
+		x.ServeHTTP(wNorm, reqNorm)
+		afterNorm := time.Now()
+		if wNorm.Code != http.StatusOK || len(wNorm.deadlines) != 2 || !wNorm.deadlines[1].IsZero() {
+			t.Fatalf("normal POST: status=%d deadlines=%v", wNorm.Code, wNorm.deadlines)
+		}
+		if wNorm.deadlines[0].Before(beforeNorm.Add(3*time.Second-250*time.Millisecond)) || wNorm.deadlines[0].After(afterNorm.Add(3*time.Second+250*time.Millisecond)) {
+			t.Fatalf("normal read deadline = %v, want ~3s from [%v, %v]", wNorm.deadlines[0], beforeNorm, afterNorm)
+		}
+
+		// Overloaded (> 32 active slots): ~500ms read deadline.
+		rels := make([]func(), 0, 33)
+		for i := range 33 {
+			rel, _ := x.dohGate.acquire(netip.MustParseAddr(fmt.Sprintf("198.51.100.%d", i+1)), nil)
+			if rel == nil {
+				t.Fatalf("reserve slot %d failed", i+1)
+			}
+			rels = append(rels, rel)
+		}
+		t.Cleanup(func() {
+			for _, rel := range rels {
+				rel()
+			}
+		})
+		if !x.dohGate.overloaded() {
+			t.Fatal("expected dohGate.overloaded() == true at 33/64")
+		}
+
+		wOver := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		beforeOver := time.Now()
+		reqOver := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", bytes.NewReader(q))
+		reqOver.RemoteAddr = "203.0.113.11:50001"
+		reqOver.TLS = &tls.ConnectionState{}
+		reqOver.Header.Set("Content-Type", dohMediaType)
+		x.ServeHTTP(wOver, reqOver)
+		afterOver := time.Now()
+		if wOver.Code != http.StatusOK || len(wOver.deadlines) != 2 || !wOver.deadlines[1].IsZero() {
+			t.Fatalf("overloaded POST: status=%d deadlines=%v", wOver.Code, wOver.deadlines)
+		}
+		if wOver.deadlines[0].Before(beforeOver.Add(500*time.Millisecond-150*time.Millisecond)) || wOver.deadlines[0].After(afterOver.Add(500*time.Millisecond+150*time.Millisecond)) {
+			t.Fatalf("overloaded read deadline = %v, want ~500ms from [%v, %v]", wOver.deadlines[0], beforeOver, afterOver)
+		}
+	})
+
+	t.Run("64 stalled POST requests from 8 origins do not lock out 9th GET or POST and keep evicted attackers bounded", func(t *testing.T) {
+		t.Parallel()
+		x := newTester(t)
+		x.DoH = &recordingDoH{
+			fn: func(_ context.Context, _ netip.Addr, _ uint16, _ []byte) ([]byte, bool, bool) {
+				return q, false, true
+			},
+		}
+
+		pipes := make([]*io.PipeWriter, 64)
+		statuses := make([]int, 64)
+		var wg sync.WaitGroup
+		var closeOnce sync.Once
+		closePipes := func() {
+			closeOnce.Do(func() {
+				for _, pw := range pipes {
+					if pw != nil {
+						_ = pw.Close()
+					}
+				}
+			})
+		}
+		t.Cleanup(func() {
+			closePipes()
+			wg.Wait()
+		})
+
+		// Start 64 stalled POST /dns-query requests from 8 distinct origins (8 each, 0 body bytes sent).
+		for i := range 64 {
+			pr, pw := io.Pipe()
+			pipes[i] = pw
+			wg.Add(1)
+			go func(idx int, body *io.PipeReader) {
+				defer wg.Done()
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", body)
+				req.RemoteAddr = fmt.Sprintf("198.51.100.%d:%d", 10+idx/8, 41000+idx)
+				req.TLS = &tls.ConnectionState{}
+				req.Header.Set("Content-Type", dohMediaType)
+				req.ContentLength = int64(len(q))
+				w := httptest.NewRecorder()
+				x.ServeHTTP(w, req)
+				statuses[idx] = w.Code
+			}(i, pr)
+		}
+
+		// Wait until all 64 slow POST requests hold dohGate slots.
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			x.dohGate.mu.Lock()
+			total, sources := x.dohGate.total, len(x.dohGate.perSource)
+			x.dohGate.mu.Unlock()
+			if total == 64 && sources == 8 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for 64 slow POST slots: got total=%d sources=%d", total, sources)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// A 9th request from one of the saturated attackers must still be rejected with 503 before reading body.
+		atkBody := &trackingDoHBody{data: bytes.Clone(q)}
+		reqAtk := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", atkBody)
+		reqAtk.RemoteAddr = "198.51.100.10:49000"
+		reqAtk.TLS = &tls.ConnectionState{}
+		reqAtk.Header.Set("Content-Type", dohMediaType)
+		wAtk := httptest.NewRecorder()
+		x.ServeHTTP(wAtk, reqAtk)
+		if wAtk.Code != http.StatusServiceUnavailable || atkBody.readCalled.Load() {
+			t.Fatalf("saturated attacker 9th POST: status=%d bodyRead=%v, want 503 false", wAtk.Code, atkBody.readCalled.Load())
+		}
+
+		// 9th legitimate client GET must succeed immediately with 200 OK via fair preemption.
+		startGet := time.Now()
+		reqLegitGet := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.example.net/dns-query?dns="+enc, http.NoBody)
+		reqLegitGet.RemoteAddr = "203.0.113.200:52000"
+		reqLegitGet.TLS = &tls.ConnectionState{}
+		wLegitGet := httptest.NewRecorder()
+		x.ServeHTTP(wLegitGet, reqLegitGet)
+		if wLegitGet.Code != http.StatusOK || time.Since(startGet) > time.Second {
+			t.Fatalf("9th legitimate GET under 64 slow POSTs: status=%d took=%v body=%q, want 200 immediately",
+				wLegitGet.Code, time.Since(startGet), wLegitGet.Body.String())
+		}
+
+		// 9th/10th legitimate client POST must also succeed immediately with 200 OK.
+		startPost := time.Now()
+		reqLegitPost := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", bytes.NewReader(q))
+		reqLegitPost.RemoteAddr = "203.0.113.201:52001"
+		reqLegitPost.TLS = &tls.ConnectionState{}
+		reqLegitPost.Header.Set("Content-Type", dohMediaType)
+		wLegitPost := httptest.NewRecorder()
+		x.ServeHTTP(wLegitPost, reqLegitPost)
+		if wLegitPost.Code != http.StatusOK || time.Since(startPost) > time.Second {
+			t.Fatalf("legitimate POST under 64 slow POSTs: status=%d took=%v body=%q, want 200 immediately",
+				wLegitPost.Code, time.Since(startPost), wLegitPost.Body.String())
+		}
+
+		// While the preempted attacker request is still blocked in body read (draining), its source
+		// remains at perSource + draining == 8 and cannot open replacement slow readers.
+		x.dohGate.mu.Lock()
+		var drainingKey netip.Prefix
+		for k, n := range x.dohGate.draining {
+			if n > 0 {
+				drainingKey = k
+				break
+			}
+		}
+		x.dohGate.mu.Unlock()
+		if !drainingKey.IsValid() {
+			t.Fatal("expected preempted attacker source to be tracked in dohGate.draining while still blocked")
+		}
+		repBody := &trackingDoHBody{data: bytes.Clone(q)}
+		reqRep := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", repBody)
+		reqRep.RemoteAddr = drainingKey.Addr().String() + ":49001"
+		reqRep.TLS = &tls.ConnectionState{}
+		reqRep.Header.Set("Content-Type", dohMediaType)
+		wRep := httptest.NewRecorder()
+		x.ServeHTTP(wRep, reqRep)
+		if wRep.Code != http.StatusServiceUnavailable || repBody.readCalled.Load() {
+			t.Fatalf("evicted attacker replacement POST: status=%d bodyRead=%v, want 503 false (draining accounted)", wRep.Code, repBody.readCalled.Load())
+		}
+
+		// Unblock all 64 slow POST bodies and verify zero leaks in dohGate (total, perSource, draining, order).
+		closePipes()
+		wg.Wait()
+		preemptedCount := 0
+		for _, code := range statuses {
+			if code == http.StatusServiceUnavailable {
+				preemptedCount++
+			}
+		}
+		if preemptedCount == 0 {
+			t.Fatalf("expected at least 1 preempted attacker POST to finish with 503, got statuses=%v", statuses)
+		}
+
+		x.dohGate.mu.Lock()
+		total, sources, draining, queued := x.dohGate.total, len(x.dohGate.perSource), len(x.dohGate.draining), x.dohGate.order.Len()
+		x.dohGate.mu.Unlock()
+		if total != 0 || sources != 0 || draining != 0 || queued != 0 {
+			t.Fatalf("dohGate leaked after cleanup: total=%d sources=%d draining=%d order=%d, want 0/0/0/0",
+				total, sources, draining, queued)
+		}
+	})
+
+	t.Run("real HTTP server with 64 slow POSTs from 8 proxied origins serves 9th client 200 OK immediately under -race", func(t *testing.T) {
+		t.Parallel()
+		x := newTester(t) // trusts 10.0.0.0/8; add 127.0.0.1/32 for local HTTP server test
+		x.SetTrustedProxies([]netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")})
+		x.DoH = &recordingDoH{
+			fn: func(_ context.Context, _ netip.Addr, _ uint16, _ []byte) ([]byte, bool, bool) {
+				return q, false, true
+			},
+		}
+
+		var lc net.ListenConfig
+		ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := Serve(t.Context(), ln, ServerOptions{
+			Handler: x,
+			Trusted: func(addr netip.Addr) bool { return addr == netip.MustParseAddr("127.0.0.1") },
+			Failed:  func(err error) { t.Errorf("api server failed: %v", err) },
+		})
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(ctx)
+		}()
+
+		addr := ln.Addr().String()
+		slowConns := make([]net.Conn, 64)
+		dialErrs := make([]error, 64)
+		var dialWG sync.WaitGroup
+		for i := range 64 {
+			dialWG.Add(1)
+			go func(idx int) {
+				defer dialWG.Done()
+				var d net.Dialer
+				c, err := d.DialContext(t.Context(), "tcp", addr)
+				if err != nil {
+					dialErrs[idx] = err
+					return
+				}
+				slowConns[idx] = c
+				clientIP := fmt.Sprintf("2001:db8:41:%02x00::1", (idx/8)+1)
+				rawReq := fmt.Sprintf(
+					"POST /dns-query HTTP/1.1\r\nHost: ns1.example.net\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: %s\r\nContent-Type: application/dns-message\r\nContent-Length: %d\r\n\r\n",
+					clientIP, len(q),
+				)
+				if _, err := io.WriteString(c, rawReq); err != nil {
+					dialErrs[idx] = err
+				}
+			}(i)
+		}
+		dialWG.Wait()
+		t.Cleanup(func() {
+			for _, c := range slowConns {
+				if c != nil {
+					_ = c.Close()
+				}
+			}
+		})
+		for i, err := range dialErrs {
+			if err != nil {
+				t.Fatalf("slow POST %d setup failed: %v", i, err)
+			}
+		}
+
+		// Wait until dohGate reaches overload / saturation (> 32 slots; allow quick convergence up to 64).
+		waitDeadline := time.Now().Add(3 * time.Second)
+		for {
+			x.dohGate.mu.Lock()
+			total := x.dohGate.total
+			x.dohGate.mu.Unlock()
+			if total == 64 {
+				break
+			}
+			if time.Now().After(waitDeadline) {
+				t.Fatalf("timed out waiting for 64 real slow POSTs to enter dohGate (total=%d)", total)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// 9th legitimate client sends GET and POST over real HTTP/1.1 through the same server.
+		client := &http.Client{Timeout: 2 * time.Second}
+		baseURL := "http://" + addr + "/dns-query"
+
+		reqGet, err := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"?dns="+enc, http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reqGet.Header.Set("X-Forwarded-Proto", "https")
+		reqGet.Header.Set("X-Forwarded-For", "2001:db8:41:ff00::1")
+		resGet, err := client.Do(reqGet)
+		if err != nil {
+			t.Fatalf("9th real GET /dns-query failed: %v", err)
+		}
+		_, _ = io.ReadAll(resGet.Body)
+		_ = resGet.Body.Close()
+		if resGet.StatusCode != http.StatusOK {
+			t.Fatalf("9th real GET /dns-query status = %d, want 200", resGet.StatusCode)
+		}
+
+		reqPost, err := http.NewRequestWithContext(t.Context(), http.MethodPost, baseURL, bytes.NewReader(q))
+		if err != nil {
+			t.Fatal(err)
+		}
+		reqPost.Header.Set("X-Forwarded-Proto", "https")
+		reqPost.Header.Set("X-Forwarded-For", "2001:db8:41:fe00::1")
+		reqPost.Header.Set("Content-Type", dohMediaType)
+		resPost, err := client.Do(reqPost)
+		if err != nil {
+			t.Fatalf("9th real POST /dns-query failed: %v", err)
+		}
+		_, _ = io.ReadAll(resPost.Body)
+		_ = resPost.Body.Close()
+		if resPost.StatusCode != http.StatusOK {
+			t.Fatalf("9th real POST /dns-query status = %d, want 200", resPost.StatusCode)
+		}
+
+		for _, c := range slowConns {
+			_ = c.Close()
+		}
+	})
+
+	t.Run("preempting slow RespondDoH cancels victim context immediately", func(t *testing.T) {
+		t.Parallel()
+		x := newTester(t)
+
+		entered := make(chan struct{}, 64)
+		canceledCount := atomic.Int32{}
+		unblock := make(chan struct{})
+		var unblockOnce sync.Once
+		t.Cleanup(func() { unblockOnce.Do(func() { close(unblock) }) })
+
+		x.DoH = &recordingDoH{
+			fn: func(ctx context.Context, source netip.Addr, _ uint16, _ []byte) ([]byte, bool, bool) {
+				if source == netip.MustParseAddr("203.0.113.250") {
+					return q, false, true
+				}
+				entered <- struct{}{}
+				select {
+				case <-ctx.Done():
+					canceledCount.Add(1)
+					return nil, false, false
+				case <-unblock:
+					return q, false, true
+				}
+			},
+		}
+
+		var wg sync.WaitGroup
+		for i := range 64 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", bytes.NewReader(q))
+				req.RemoteAddr = fmt.Sprintf("198.51.100.%d:%d", 10+idx/8, 42000+idx)
+				req.TLS = &tls.ConnectionState{}
+				req.Header.Set("Content-Type", dohMediaType)
+				w := httptest.NewRecorder()
+				x.ServeHTTP(w, req)
+			}(i)
+		}
+		for range 64 {
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for 64 slow RespondDoH calls")
+			}
+		}
+
+		// 9th brand-new source preempts oldest slot and cancels its RespondDoH context immediately.
+		req9 := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.example.net/dns-query?dns="+enc, http.NoBody)
+		req9.RemoteAddr = "203.0.113.250:55555"
+		req9.TLS = &tls.ConnectionState{}
+		w9 := httptest.NewRecorder()
+		x.ServeHTTP(w9, req9)
+		if w9.Code != http.StatusOK {
+			t.Fatalf("9th source GET: status=%d, want 200", w9.Code)
+		}
+		waitDeadline := time.Now().Add(2 * time.Second)
+		for canceledCount.Load() == 0 {
+			if time.Now().After(waitDeadline) {
+				t.Fatal("expected preempted RespondDoH victim context to be canceled immediately")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		unblockOnce.Do(func() { close(unblock) })
+		wg.Wait()
+		x.dohGate.mu.Lock()
+		total, sources, draining := x.dohGate.total, len(x.dohGate.perSource), len(x.dohGate.draining)
+		x.dohGate.mu.Unlock()
+		if total != 0 || sources != 0 || draining != 0 {
+			t.Fatalf("dohGate after RespondDoH preemption cleanup = (%d, %d, %d), want (0, 0, 0)", total, sources, draining)
+		}
+	})
+}
+
+type syncDeadlineRecorder struct {
+	*httptest.ResponseRecorder
+	mu             sync.Mutex
+	readDeadlines  []time.Time
+	writeDeadlines []time.Time
+}
+
+func (s *syncDeadlineRecorder) SetReadDeadline(t time.Time) error {
+	s.mu.Lock()
+	s.readDeadlines = append(s.readDeadlines, t)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *syncDeadlineRecorder) SetWriteDeadline(t time.Time) error {
+	s.mu.Lock()
+	s.writeDeadlines = append(s.writeDeadlines, t)
+	s.mu.Unlock()
+	return nil
+}
+
+func TestAudit052DoHActiveIOPreemptionAndDrainingCap(t *testing.T) {
+	t.Parallel()
+
+	// Literal checks on DoH concurrency and draining ceiling constants (<= 80 total slots <= 8 MiB budget).
+	if dohMaxConcurrent != 64 {
+		t.Fatalf("dohMaxConcurrent = %d, want 64", dohMaxConcurrent)
+	}
+	if dohMaxPerSource != 8 {
+		t.Fatalf("dohMaxPerSource = %d, want 8", dohMaxPerSource)
+	}
+	if dohMaxDraining != 16 {
+		t.Fatalf("dohMaxDraining = %d, want 16", dohMaxDraining)
+	}
+
+	q := packDNSQuery(t, "www.example.com.", dns.TypeA, false)
+	enc := base64.RawURLEncoding.EncodeToString(q)
+	largeReply := buildMaxSizeWireQuery(t, "www.example.com.", dns.TypeA)
+
+	t.Run("dohGate global draining cap and overloadedFlag invariants across waves", func(t *testing.T) {
+		t.Parallel()
+		g := newDoHGate()
+
+		assertInvariants := func(step string) {
+			t.Helper()
+			g.mu.Lock()
+			total := g.total
+			draining := g.totalDraining
+			sumPerSource := 0
+			for _, n := range g.perSource {
+				sumPerSource += n
+			}
+			sumDraining := 0
+			for _, n := range g.draining {
+				sumDraining += n
+			}
+			orderLen := g.order.Len()
+			g.mu.Unlock()
+
+			if total < 0 || total > dohMaxConcurrent {
+				t.Fatalf("%s: total=%d out of [0, %d]", step, total, dohMaxConcurrent)
+			}
+			if draining < 0 || draining > dohMaxDraining {
+				t.Fatalf("%s: totalDraining=%d out of [0, %d]", step, draining, dohMaxDraining)
+			}
+			if total+draining > dohMaxConcurrent+dohMaxDraining {
+				t.Fatalf("%s: total+totalDraining=%d exceeds %d", step, total+draining, dohMaxConcurrent+dohMaxDraining)
+			}
+			if sumPerSource != total || orderLen != total {
+				t.Fatalf("%s: accounting mismatch total=%d sumPerSource=%d orderLen=%d", step, total, sumPerSource, orderLen)
+			}
+			if sumDraining != draining {
+				t.Fatalf("%s: draining mismatch totalDraining=%d sumDraining=%d", step, draining, sumDraining)
+			}
+			wantOverload := total+draining > dohMaxConcurrent/2
+			if g.overloaded() != wantOverload {
+				t.Fatalf("%s: overloaded()=%v, want %v (total=%d totalDraining=%d)", step, g.overloaded(), wantOverload, total, draining)
+			}
+		}
+
+		// 1. Fill 64 active slots from 8 attacker prefixes (8 each).
+		type held struct {
+			rel     func()
+			evicted *atomic.Bool
+		}
+		attackers := make([]held, 0, dohMaxConcurrent)
+		for i := range dohMaxConcurrent {
+			src := netip.MustParseAddr(fmt.Sprintf("2001:db8:52:%02x00::1", (i/8)+1))
+			rel, ev := g.acquire(src, nil)
+			if rel == nil {
+				t.Fatalf("attacker acquire %d failed", i)
+			}
+			attackers = append(attackers, held{rel: rel, evicted: ev})
+		}
+		assertInvariants("after 64 attackers")
+
+		// 2. Wave A: 16 concurrent brand-new sources preempt 16 victims and stay active -> 64+16 = 80.
+		preemptors := make([]func(), 0, dohMaxDraining)
+		for i := range dohMaxDraining {
+			src := netip.MustParseAddr(fmt.Sprintf("2001:db8:52a0:%02x00::1", i+1))
+			rel, _ := g.acquire(src, nil)
+			if rel == nil {
+				t.Fatalf("preemptor %d failed while totalDraining < %d", i+1, dohMaxDraining)
+			}
+			preemptors = append(preemptors, rel)
+			assertInvariants(fmt.Sprintf("preemptor %d", i+1))
+		}
+		g.mu.Lock()
+		if g.total != 64 || g.totalDraining != 16 {
+			g.mu.Unlock()
+			t.Fatalf("at peak preemption: total=%d totalDraining=%d, want 64/16", g.total, g.totalDraining)
+		}
+		g.mu.Unlock()
+
+		// 17th..200th brand-new sources MUST be rejected while totalDraining == 16.
+		for i := range 184 {
+			src := netip.MustParseAddr(fmt.Sprintf("2001:db8:52b0:%02x00::1", i+1))
+			if rel, _ := g.acquire(src, nil); rel != nil {
+				rel()
+				t.Fatalf("extra origin %d unexpectedly acquired slot at totalDraining=%d", i, dohMaxDraining)
+			}
+		}
+		assertInvariants("after 184 rejected origins at draining cap")
+
+		// 3. Wave B: release all 16 preemptors -> total=48, totalDraining=16 (sum=64).
+		//    Further arrivals (even brand-new origins) MUST still be rejected because total+totalDraining>=64 and totalDraining==16.
+		for _, rel := range preemptors {
+			rel()
+		}
+		assertInvariants("after preemptors released (48 active + 16 draining)")
+		if rel, _ := g.acquire(netip.MustParseAddr("2001:db8:52c0:0100::1"), nil); rel != nil {
+			rel()
+			t.Fatal("brand-new origin unexpectedly acquired slot at 48 active + 16 draining")
+		}
+
+		// 4. Wave C: drain 2 evicted attackers -> total=48, totalDraining=14 (sum=62 < 64).
+		//    Admit 2 active slots without preemption -> total=50, totalDraining=14 (sum=64).
+		//    Then 2 brand-new origins can preempt (totalDraining 14->15->16, sum=66 <= 80), and a 3rd is rejected.
+		drained := 0
+		for _, h := range attackers {
+			if h.evicted.Load() && drained < 2 {
+				h.rel()
+				drained++
+			}
+		}
+		if drained != 2 {
+			t.Fatalf("expected 2 evicted attackers to drain, got %d", drained)
+		}
+		assertInvariants("after draining 2 (48+14)")
+
+		extraActive := make([]func(), 0, 4)
+		for i := range 2 {
+			rel, _ := g.acquire(netip.MustParseAddr(fmt.Sprintf("2001:db8:52d0:%02x00::1", i+1)), nil)
+			if rel == nil {
+				t.Fatalf("non-preempting acquire %d at 48+14 failed", i)
+			}
+			extraActive = append(extraActive, rel)
+		}
+		assertInvariants("at 50 active + 14 draining")
+
+		for i := range 2 {
+			rel, _ := g.acquire(netip.MustParseAddr(fmt.Sprintf("2001:db8:52e0:%02x00::1", i+1)), nil)
+			if rel == nil {
+				t.Fatalf("preempting acquire %d at 50+%d failed", i, 14+i)
+			}
+			extraActive = append(extraActive, rel)
+			assertInvariants(fmt.Sprintf("after preempt %d from 50+14", i+1))
+		}
+		if rel, _ := g.acquire(netip.MustParseAddr("2001:db8:52e9:0100::1"), nil); rel != nil {
+			rel()
+			t.Fatal("3rd preemptor from 50+14 unexpectedly exceeded dohMaxDraining")
+		}
+
+		// 5. Wave D: overloadedFlag MUST stay true when total <= 32 but total + totalDraining > 32
+		//    (e.g., 20 active + 13 draining = 33 > 32 -> true; 20 active + 12 draining = 32 -> false).
+		for _, rel := range extraActive {
+			rel()
+		}
+		activeReleased := 0
+		for _, h := range attackers {
+			if !h.evicted.Load() && activeReleased < 26 {
+				h.rel()
+				activeReleased++
+			}
+		}
+		// Now active == 20 (64 - 18 evicted - 26 released), totalDraining == 16 (18 - 2).
+		// Drain 3 more evicted slots -> 20 active + 13 draining = 33 > 32 => overloaded MUST be true!
+		drainedMore := 0
+		for _, h := range attackers {
+			if h.evicted.Load() && drainedMore < 5 {
+				// First 2 were already released (idempotent sync.Once), next 3 decrement totalDraining 16->13.
+				h.rel()
+				drainedMore++
+			}
+		}
+		assertInvariants("at 20 active + 13 draining (overloaded == true)")
+		g.mu.Lock()
+		if g.total != 20 || g.totalDraining != 13 || !g.overloaded() {
+			t.Fatalf("want total=20 totalDraining=13 overloaded=true, got %d/%d/%v", g.total, g.totalDraining, g.overloaded())
+		}
+		g.mu.Unlock()
+
+		// Drain 1 more -> 20 active + 12 draining = 32 => overloaded MUST become false.
+		for _, h := range attackers {
+			if h.evicted.Load() {
+				g.mu.Lock()
+				d := g.totalDraining
+				g.mu.Unlock()
+				if d == 12 {
+					break
+				}
+				h.rel()
+			}
+		}
+		assertInvariants("at 20 active + 12 draining (overloaded == false)")
+		if g.overloaded() {
+			t.Fatal("expected overloaded() == false at 20 active + 12 draining == 32")
+		}
+
+		// 6. Release everything -> zero leaks.
+		for _, h := range attackers {
+			h.rel()
+		}
+		assertInvariants("after full release")
+		g.mu.Lock()
+		if g.total != 0 || g.totalDraining != 0 || len(g.perSource) != 0 || len(g.draining) != 0 || g.order.Len() != 0 {
+			g.mu.Unlock()
+			t.Fatalf("leaked dohGate state after full release: total=%d draining=%d perSource=%d drainingMap=%d order=%d",
+				g.total, g.totalDraining, len(g.perSource), len(g.draining), g.order.Len())
+		}
+		g.mu.Unlock()
+	})
+
+	t.Run("ServeHTTP waves with stalled POSTs cap total+totalDraining <= 80 and keep overloaded true", func(t *testing.T) {
+		t.Parallel()
+		x := newTester(t)
+		x.DoH = &recordingDoH{
+			fn: func(_ context.Context, _ netip.Addr, _ uint16, _ []byte) ([]byte, bool, bool) {
+				return q, false, true
+			},
+		}
+
+		pipes := make([]*io.PipeWriter, dohMaxConcurrent)
+		var wg sync.WaitGroup
+		var closeOnce sync.Once
+		closePipes := func() {
+			closeOnce.Do(func() {
+				for _, pw := range pipes {
+					if pw != nil {
+						_ = pw.Close()
+					}
+				}
+			})
+		}
+		t.Cleanup(func() {
+			closePipes()
+			wg.Wait()
+		})
+
+		// Start 64 stalled POST requests from 8 origins (io.Pipe + ResponseRecorder keeps evicted victims draining).
+		for i := range dohMaxConcurrent {
+			pr, pw := io.Pipe()
+			pipes[i] = pw
+			wg.Add(1)
+			go func(idx int, body *io.PipeReader) {
+				defer wg.Done()
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", body)
+				req.RemoteAddr = fmt.Sprintf("[2001:db8:5201:%02x00::1]:%d", (idx/8)+1, 41000+idx)
+				req.TLS = &tls.ConnectionState{}
+				req.Header.Set("Content-Type", dohMediaType)
+				req.ContentLength = int64(len(q))
+				w := httptest.NewRecorder()
+				x.ServeHTTP(w, req)
+			}(i, pr)
+		}
+
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			x.dohGate.mu.Lock()
+			total := x.dohGate.total
+			x.dohGate.mu.Unlock()
+			if total == dohMaxConcurrent {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for 64 stalled POSTs (total=%d)", total)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// Fire 120 distinct brand-new GET origins while the 64 POSTs remain blocked in draining.
+		succeeded, rejected := 0, 0
+		for i := range 120 {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.example.net/dns-query?dns="+enc, http.NoBody)
+			req.RemoteAddr = fmt.Sprintf("[2001:db8:5202:%02x00::1]:%d", i+1, 50000+i)
+			req.TLS = &tls.ConnectionState{}
+			w := httptest.NewRecorder()
+			x.ServeHTTP(w, req)
+			switch w.Code {
+			case http.StatusOK:
+				succeeded++
+			case http.StatusServiceUnavailable:
+				rejected++
+			default:
+				t.Fatalf("wave GET %d unexpected status=%d body=%q", i, w.Code, w.Body.String())
+			}
+
+			x.dohGate.mu.Lock()
+			tot, dr := x.dohGate.total, x.dohGate.totalDraining
+			x.dohGate.mu.Unlock()
+			if tot+dr > dohMaxConcurrent+dohMaxDraining || dr > dohMaxDraining {
+				t.Fatalf("wave GET %d exceeded ceiling: total=%d totalDraining=%d", i, tot, dr)
+			}
+			if !x.dohGate.overloaded() {
+				t.Fatalf("wave GET %d: overloaded()=false while total=%d totalDraining=%d", i, tot, dr)
+			}
+		}
+		if succeeded != dohMaxDraining || rejected != 120-dohMaxDraining {
+			t.Fatalf("wave GET results: succeeded=%d rejected=%d, want %d/%d", succeeded, rejected, dohMaxDraining, 120-dohMaxDraining)
+		}
+
+		closePipes()
+		wg.Wait()
+		x.dohGate.mu.Lock()
+		if x.dohGate.total != 0 || x.dohGate.totalDraining != 0 || len(x.dohGate.perSource) != 0 || len(x.dohGate.draining) != 0 {
+			x.dohGate.mu.Unlock()
+			t.Fatalf("dohGate leaked after wave cleanup: total=%d totalDraining=%d perSource=%d draining=%d",
+				x.dohGate.total, x.dohGate.totalDraining, len(x.dohGate.perSource), len(x.dohGate.draining))
+		}
+		x.dohGate.mu.Unlock()
+	})
+
+	t.Run("GET with Content-Length > 0 returns 400 before dohGate and never preempts active slots", func(t *testing.T) {
+		t.Parallel()
+		x := newTester(t)
+		x.DoH = &recordingDoH{
+			fn: func(_ context.Context, _ netip.Addr, _ uint16, _ []byte) ([]byte, bool, bool) {
+				return q, false, true
+			},
+		}
+
+		// Fill all 64 slots from 8 origins (8 each, all eligible preemption victims).
+		rels := make([]func(), 0, dohMaxConcurrent)
+		evictedFlags := make([]*atomic.Bool, 0, dohMaxConcurrent)
+		var cancelCalled atomic.Int32
+		for i := range dohMaxConcurrent {
+			src := netip.MustParseAddr(fmt.Sprintf("198.51.100.%d", 10+i/8))
+			rel, ev := x.dohGate.acquire(src, func() { cancelCalled.Add(1) })
+			if rel == nil {
+				t.Fatalf("fill slot %d failed", i)
+			}
+			rels = append(rels, rel)
+			evictedFlags = append(evictedFlags, ev)
+		}
+		t.Cleanup(func() {
+			for _, rel := range rels {
+				rel()
+			}
+		})
+
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.example.net/dns-query?dns="+enc, bytes.NewReader([]byte("x")))
+		req.RemoteAddr = "203.0.113.222:55000"
+		req.TLS = &tls.ConnectionState{}
+		w := httptest.NewRecorder()
+		x.ServeHTTP(w, req)
+
+		if w.Code != http.StatusBadRequest || w.Header().Get("Connection") != "close" {
+			t.Fatalf("GET with Content-Length>0 under saturation: status=%d Connection=%q, want 400 close", w.Code, w.Header().Get("Connection"))
+		}
+		if cancelCalled.Load() != 0 {
+			t.Fatalf("GET with Content-Length>0 preempted %d active slot(s), want 0", cancelCalled.Load())
+		}
+		for i, ev := range evictedFlags {
+			if ev.Load() {
+				t.Fatalf("slot %d was evicted by invalid GET with Content-Length>0", i)
+			}
+		}
+		x.dohGate.mu.Lock()
+		tot, dr := x.dohGate.total, x.dohGate.totalDraining
+		x.dohGate.mu.Unlock()
+		if tot != dohMaxConcurrent || dr != 0 {
+			t.Fatalf("dohGate after invalid GET = (total=%d, draining=%d), want (64, 0)", tot, dr)
+		}
+	})
+
+	t.Run("evicted handler does not extend write deadline to 5s in writeDoHError", func(t *testing.T) {
+		t.Parallel()
+		x := newTester(t)
+
+		entered := make(chan struct{}, 1)
+		x.DoH = &recordingDoH{
+			fn: func(ctx context.Context, source netip.Addr, _ uint16, _ []byte) ([]byte, bool, bool) {
+				if source == netip.MustParseAddr("203.0.113.240") {
+					return q, false, true
+				}
+				entered <- struct{}{}
+				<-ctx.Done()
+				return nil, false, false
+			},
+		}
+
+		// 1. Victim enters RespondDoH first so it sits at dohGate.order.Front().
+		wVictim := &syncDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		victimDone := make(chan struct{})
+		go func() {
+			defer close(victimDone)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.example.net/dns-query?dns="+enc, http.NoBody)
+			req.RemoteAddr = "198.51.100.77:43000"
+			req.TLS = &tls.ConnectionState{}
+			x.ServeHTTP(wVictim, req)
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("victim did not enter RespondDoH")
+		}
+
+		// 2. Fill remaining 63 slots (including 1 more on the victim's source so perSource > 1).
+		rels := make([]func(), 0, dohMaxConcurrent-1)
+		relSame, _ := x.dohGate.acquire(netip.MustParseAddr("198.51.100.77"), nil)
+		if relSame == nil {
+			t.Fatal("second slot for victim source failed")
+		}
+		rels = append(rels, relSame)
+		for i := range dohMaxConcurrent - 2 {
+			rel, _ := x.dohGate.acquire(netip.MustParseAddr(fmt.Sprintf("198.51.100.%d", 100+i/4)), nil)
+			if rel == nil {
+				t.Fatalf("filler slot %d failed", i)
+			}
+			rels = append(rels, rel)
+		}
+		t.Cleanup(func() {
+			for _, rel := range rels {
+				rel()
+			}
+		})
+
+		// 3. Brand-new origin preempts victim.
+		reqPreempt := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.example.net/dns-query?dns="+enc, http.NoBody)
+		reqPreempt.RemoteAddr = "203.0.113.240:43001"
+		reqPreempt.TLS = &tls.ConnectionState{}
+		wPreempt := httptest.NewRecorder()
+		x.ServeHTTP(wPreempt, reqPreempt)
+		if wPreempt.Code != http.StatusOK {
+			t.Fatalf("preemptor status=%d, want 200", wPreempt.Code)
+		}
+
+		select {
+		case <-victimDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("evicted victim did not finish promptly")
+		}
+		if wVictim.Code != http.StatusServiceUnavailable || wVictim.Header().Get("Retry-After") != "1" {
+			t.Fatalf("victim status=%d Retry-After=%q, want 503 1", wVictim.Code, wVictim.Header().Get("Retry-After"))
+		}
+		wVictim.mu.Lock()
+		rDeadlines := append([]time.Time(nil), wVictim.readDeadlines...)
+		wDeadlines := append([]time.Time(nil), wVictim.writeDeadlines...)
+		wVictim.mu.Unlock()
+		if len(rDeadlines) != 1 || rDeadlines[0].IsZero() || rDeadlines[0].After(time.Now()) {
+			t.Fatalf("evicted victim readDeadlines = %v, want single immediate past deadline", rDeadlines)
+		}
+		if len(wDeadlines) != 1 || wDeadlines[0].IsZero() || wDeadlines[0].After(time.Now()) {
+			t.Fatalf("evicted victim writeDeadlines = %v, want single immediate past deadline (no 5s extension, no zero clear)", wDeadlines)
+		}
+	})
+
+	// Helper to saturate dohGate with 63 filler slots (1 sharing victimSource so the oldest
+	// real request from victimSource is deterministically the FIFO preemption victim).
+	saturateForVictim := func(t *testing.T, g *dohGate, victimSource netip.Addr) func() {
+		t.Helper()
+		rels := make([]func(), 0, dohMaxConcurrent-1)
+		relSame, _ := g.acquire(victimSource, nil)
+		if relSame == nil {
+			t.Fatalf("acquire 2nd slot for victim %v failed", victimSource)
+		}
+		rels = append(rels, relSame)
+		for i := range dohMaxConcurrent - 2 {
+			rel, _ := g.acquire(netip.MustParseAddr(fmt.Sprintf("2001:db8:52ff:%02x00::1", (i/4)+1)), nil)
+			if rel == nil {
+				t.Fatalf("acquire filler slot %d failed", i)
+			}
+			rels = append(rels, rel)
+		}
+		var once sync.Once
+		cleanup := func() {
+			once.Do(func() {
+				for _, rel := range rels {
+					rel()
+				}
+			})
+		}
+		t.Cleanup(cleanup)
+		return cleanup
+	}
+
+	waitForGateTotal := func(t *testing.T, g *dohGate, want int) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			g.mu.Lock()
+			got := g.total
+			g.mu.Unlock()
+			if got == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for dohGate.total == %d (got %d)", want, got)
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+
+	waitForZeroDraining := func(t *testing.T, g *dohGate) {
+		t.Helper()
+		deadline := time.Now().Add(200 * time.Millisecond)
+		for {
+			g.mu.Lock()
+			dr := g.totalDraining
+			g.mu.Unlock()
+			if dr == 0 {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out (>200ms) waiting for dohGate.totalDraining == 0 (got %d)", dr)
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+
+	t.Run("real HTTP/1.1 preemption aborts readDoHPostBody, checkDoHGetNoBody, and w.Write in <200ms with safe keep-alive under -race", func(t *testing.T) {
+		t.Parallel()
+		x := newTester(t)
+		x.SetTrustedProxies([]netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")})
+		x.DoH = &recordingDoH{
+			fn: func(_ context.Context, _ netip.Addr, _ uint16, _ []byte) ([]byte, bool, bool) {
+				return q, false, true
+			},
+		}
+
+		var handlerDoneMu sync.Mutex
+		var victimHandlerDone chan struct{}
+		wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			isVictim := strings.HasPrefix(r.Header.Get("X-Forwarded-For"), "2001:db8:5211:")
+			x.ServeHTTP(w, r)
+			if isVictim {
+				handlerDoneMu.Lock()
+				ch := victimHandlerDone
+				handlerDoneMu.Unlock()
+				if ch != nil {
+					close(ch)
+				}
+			}
+		})
+
+		var lc net.ListenConfig
+		ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := Serve(t.Context(), ln, ServerOptions{
+			Handler: wrapped,
+			Trusted: func(addr netip.Addr) bool { return addr == netip.MustParseAddr("127.0.0.1") },
+			Failed:  func(err error) { t.Errorf("HTTP/1.1 server failed: %v", err) },
+		})
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(ctx)
+		}()
+		addr := ln.Addr().String()
+		baseURL := "http://" + addr + "/dns-query"
+		h1Client := &http.Client{Timeout: 3 * time.Second}
+		defer h1Client.CloseIdleConnections()
+
+		// (a) Blocked in readDoHPostBody (sent headers + 1 byte, stalled).
+		runH1ReadPreempt := func(label, victimIP, preemptIP, rawReq string) {
+			t.Helper()
+			doneCh := make(chan struct{})
+			handlerDoneMu.Lock()
+			victimHandlerDone = doneCh
+			handlerDoneMu.Unlock()
+
+			var d net.Dialer
+			c, err := d.DialContext(t.Context(), "tcp", addr)
+			if err != nil {
+				t.Fatalf("%s dial: %v", label, err)
+			}
+			defer func() { _ = c.Close() }()
+			if _, err := io.WriteString(c, rawReq); err != nil {
+				t.Fatalf("%s write req: %v", label, err)
+			}
+			waitForGateTotal(t, x.dohGate, 1)
+			// Give the handler a moment to block inside h.Body.Read.
+			time.Sleep(15 * time.Millisecond)
+			select {
+			case <-doneCh:
+				t.Fatalf("%s victim handler exited before preemption", label)
+			default:
+			}
+
+			releaseFillers := saturateForVictim(t, x.dohGate, netip.MustParseAddr(victimIP))
+			start := time.Now()
+			reqPre, err := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"?dns="+enc, http.NoBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reqPre.Header.Set("X-Forwarded-Proto", "https")
+			reqPre.Header.Set("X-Forwarded-For", preemptIP)
+			resPre, err := h1Client.Do(reqPre)
+			if err != nil {
+				t.Fatalf("%s preemptor GET: %v", label, err)
+			}
+			_, _ = io.ReadAll(resPre.Body)
+			_ = resPre.Body.Close()
+			if resPre.StatusCode != http.StatusOK {
+				t.Fatalf("%s preemptor status=%d, want 200", label, resPre.StatusCode)
+			}
+
+			select {
+			case <-doneCh:
+				if elapsed := time.Since(start); elapsed >= 200*time.Millisecond {
+					t.Fatalf("%s victim handler took %v to exit after preemption, want <200ms", label, elapsed)
+				}
+			case <-time.After(200 * time.Millisecond):
+				t.Fatalf("%s victim handler did not exit within 200ms after preemption", label)
+			}
+			waitForZeroDraining(t, x.dohGate)
+			releaseFillers()
+		}
+
+		runH1ReadPreempt(
+			"H1 readDoHPostBody",
+			"2001:db8:5211:1::1",
+			"2001:db8:5299:1::1",
+			"POST /dns-query HTTP/1.1\r\nHost: ns1.example.net\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 2001:db8:5211:1::1\r\nContent-Type: application/dns-message\r\nContent-Length: 100\r\n\r\nA",
+		)
+
+		// (b) Blocked in checkDoHGetNoBody (chunked GET without terminating chunk).
+		runH1ReadPreempt(
+			"H1 checkDoHGetNoBody",
+			"2001:db8:5211:2::1",
+			"2001:db8:5299:2::1",
+			fmt.Sprintf("GET /dns-query?dns=%s HTTP/1.1\r\nHost: ns1.example.net\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 2001:db8:5211:2::1\r\nTransfer-Encoding: chunked\r\n\r\n", enc),
+		)
+
+		// (c) Blocked in w.Write(reply)/rc.Flush() over real HTTP/1.1 (net.Pipe client stops reading).
+		t.Run("slowWrite", func(t *testing.T) {
+			xW := newTester(t)
+			xW.SetTrustedProxies([]netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")})
+			inRespond := make(chan struct{}, 1)
+			xW.DoH = &recordingDoH{
+				fn: func(_ context.Context, source netip.Addr, _ uint16, _ []byte) ([]byte, bool, bool) {
+					if source == netip.MustParseAddr("2001:db8:5211:3::1") {
+						select {
+						case inRespond <- struct{}{}:
+						default:
+						}
+					}
+					return q, false, true
+				},
+			}
+
+			serverConn, clientConn := net.Pipe()
+			defer func() { _ = clientConn.Close() }()
+			pipeLn := &singleConnListener{
+				ch:     make(chan net.Conn, 1),
+				closed: make(chan struct{}),
+				addr:   &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8443},
+			}
+			pipeLn.ch <- &stubAddrConn{Conn: serverConn, remote: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321}}
+
+			handlerDone := make(chan struct{})
+			pipeSrv := &http.Server{
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					xW.ServeHTTP(w, r)
+					close(handlerDone)
+				}),
+				ReadHeaderTimeout: time.Second,
+			}
+			defer func() { _ = pipeSrv.Close() }()
+			go func() { _ = pipeSrv.Serve(pipeLn) }()
+
+			rawReq := fmt.Sprintf("GET /dns-query?dns=%s HTTP/1.1\r\nHost: ns1.example.net\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 2001:db8:5211:3::1\r\n\r\n", enc)
+			if _, err := io.WriteString(clientConn, rawReq); err != nil {
+				t.Fatalf("write H1 slow-write request: %v", err)
+			}
+			select {
+			case <-inRespond:
+			case <-time.After(2 * time.Second):
+				t.Fatal("H1 slow-write victim did not reach RespondDoH")
+			}
+			// Give ServeDoH a moment to block in w.Write/rc.Flush on unbuffered net.Pipe.
+			time.Sleep(15 * time.Millisecond)
+			select {
+			case <-handlerDone:
+				t.Fatal("H1 slow-write victim exited before preemption")
+			default:
+			}
+
+			releaseFillers := saturateForVictim(t, xW.dohGate, netip.MustParseAddr("2001:db8:5211:3::1"))
+			start := time.Now()
+			reqPre := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.example.net/dns-query?dns="+enc, http.NoBody)
+			reqPre.RemoteAddr = "203.0.113.241:43010"
+			reqPre.TLS = &tls.ConnectionState{}
+			wPre := httptest.NewRecorder()
+			xW.ServeHTTP(wPre, reqPre)
+			if wPre.Code != http.StatusOK {
+				t.Fatalf("H1 slow-write preemptor status=%d, want 200", wPre.Code)
+			}
+
+			select {
+			case <-handlerDone:
+				if elapsed := time.Since(start); elapsed >= 200*time.Millisecond {
+					t.Fatalf("H1 slow-write victim took %v to exit after preemption, want <200ms", elapsed)
+				}
+			case <-time.After(200 * time.Millisecond):
+				t.Fatal("H1 slow-write victim hung in w.Write/Flush instead of aborting on preemption")
+			}
+			waitForZeroDraining(t, xW.dohGate)
+			releaseFillers()
+		})
+
+		// (d) Keep-alive reuse on HTTP/1.1 after normal requests works cleanly without races under -race.
+		kaTr := &http.Transport{MaxIdleConnsPerHost: 1, MaxConnsPerHost: 1}
+		defer kaTr.CloseIdleConnections()
+		kaClient := &http.Client{Transport: kaTr, Timeout: 3 * time.Second}
+		for i := range 10 {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, baseURL, bytes.NewReader(q))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("X-Forwarded-Proto", "https")
+			req.Header.Set("X-Forwarded-For", "2001:db8:5288:1::1")
+			req.Header.Set("Content-Type", dohMediaType)
+			res, err := kaClient.Do(req)
+			if err != nil {
+				t.Fatalf("H1 keep-alive req %d: %v", i, err)
+			}
+			_, _ = io.ReadAll(res.Body)
+			_ = res.Body.Close()
+			if res.StatusCode != http.StatusOK {
+				t.Fatalf("H1 keep-alive req %d status=%d, want 200", i, res.StatusCode)
+			}
+		}
+	})
+
+	t.Run("real HTTP/2 preemption aborts readDoHPostBody, checkDoHGetNoBody, and w.Write in <200ms under -race", func(t *testing.T) {
+		t.Parallel()
+		x := newTester(t)
+		x.SetTrustedProxies([]netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")})
+		inWriteRespond := make(chan struct{}, 1)
+		x.DoH = &recordingDoH{
+			fn: func(_ context.Context, source netip.Addr, _ uint16, _ []byte) ([]byte, bool, bool) {
+				if source == netip.MustParseAddr("2001:db8:5222:3::1") {
+					select {
+					case inWriteRespond <- struct{}{}:
+					default:
+					}
+					return largeReply, false, true
+				}
+				return q, false, true
+			},
+		}
+
+		var doneMu sync.Mutex
+		var victimDone chan struct{}
+		var victimProto atomic.Int64
+		wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			isVictim := strings.HasPrefix(r.Header.Get("X-Forwarded-For"), "2001:db8:5222:")
+			if isVictim {
+				victimProto.Store(int64(r.ProtoMajor))
+			}
+			x.ServeHTTP(w, r)
+			if isVictim {
+				doneMu.Lock()
+				ch := victimDone
+				doneMu.Unlock()
+				if ch != nil {
+					close(ch)
+				}
+			}
+		})
+
+		cert, pool := generateH3TestCert(t, "audit052-h2.example.net")
+		var lc net.ListenConfig
+		ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := Serve(t.Context(), ln, ServerOptions{
+			Handler: wrapped,
+			TLS:     &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}},
+			Trusted: func(addr netip.Addr) bool { return addr == netip.MustParseAddr("127.0.0.1") },
+			Failed:  func(err error) { t.Errorf("HTTP/2 server failed: %v", err) },
+		})
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(ctx)
+		}()
+
+		baseURL := fmt.Sprintf("https://%s/dns-query", ln.Addr().String())
+		h2Tr := &http.Transport{
+			TLSClientConfig:   &tls.Config{RootCAs: pool, ServerName: "audit052-h2.example.net", MinVersion: tls.VersionTLS12},
+			ForceAttemptHTTP2: true,
+		}
+		defer h2Tr.CloseIdleConnections()
+		h2Client := &http.Client{Transport: h2Tr, Timeout: 5 * time.Second}
+
+		runH2Preempt := func(label, victimIP, preemptIP string, startVictim func() func(), waitReady func()) {
+			t.Helper()
+			doneCh := make(chan struct{})
+			doneMu.Lock()
+			victimDone = doneCh
+			doneMu.Unlock()
+			victimProto.Store(0)
+
+			stopVictim := startVictim()
+			defer stopVictim()
+			waitReady()
+			if got := victimProto.Load(); got != 2 {
+				t.Fatalf("%s victim ProtoMajor = %d, want 2 (HTTP/2)", label, got)
+			}
+			select {
+			case <-doneCh:
+				t.Fatalf("%s victim handler exited before preemption", label)
+			default:
+			}
+
+			releaseFillers := saturateForVictim(t, x.dohGate, netip.MustParseAddr(victimIP))
+			start := time.Now()
+			reqPre, err := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"?dns="+enc, http.NoBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reqPre.Header.Set("X-Forwarded-Proto", "https")
+			reqPre.Header.Set("X-Forwarded-For", preemptIP)
+			resPre, err := h2Client.Do(reqPre)
+			if err != nil {
+				t.Fatalf("%s preemptor H2 GET: %v", label, err)
+			}
+			_, _ = io.ReadAll(resPre.Body)
+			_ = resPre.Body.Close()
+			if resPre.StatusCode != http.StatusOK || resPre.ProtoMajor != 2 {
+				t.Fatalf("%s preemptor status=%d proto=%s, want 200 HTTP/2", label, resPre.StatusCode, resPre.Proto)
+			}
+
+			select {
+			case <-doneCh:
+				if elapsed := time.Since(start); elapsed >= 200*time.Millisecond {
+					t.Fatalf("%s victim handler took %v to exit after preemption, want <200ms", label, elapsed)
+				}
+			case <-time.After(200 * time.Millisecond):
+				t.Fatalf("%s victim handler did not exit within 200ms after preemption", label)
+			}
+			waitForZeroDraining(t, x.dohGate)
+			releaseFillers()
+		}
+
+		// (a) HTTP/2 slow POST blocked in readDoHPostBody.
+		runH2Preempt("H2 readDoHPostBody", "2001:db8:5222:1::1", "2001:db8:5298:1::1",
+			func() func() {
+				pr, pw := io.Pipe()
+				go func() { _, _ = pw.Write([]byte("A")) }()
+				reqCtx, cancel := context.WithCancel(t.Context())
+				go func() {
+					req, _ := http.NewRequestWithContext(reqCtx, http.MethodPost, baseURL, pr)
+					req.Header.Set("X-Forwarded-Proto", "https")
+					req.Header.Set("X-Forwarded-For", "2001:db8:5222:1::1")
+					req.Header.Set("Content-Type", dohMediaType)
+					res, err := h2Client.Do(req)
+					if err == nil {
+						_, _ = io.ReadAll(res.Body)
+						_ = res.Body.Close()
+					}
+				}()
+				return func() {
+					cancel()
+					_ = pw.Close()
+				}
+			},
+			func() {
+				waitForGateTotal(t, x.dohGate, 1)
+				time.Sleep(15 * time.Millisecond)
+			},
+		)
+
+		// (b) HTTP/2 stalled GET body (no END_STREAM) blocked in checkDoHGetNoBody.
+		runH2Preempt("H2 checkDoHGetNoBody", "2001:db8:5222:2::1", "2001:db8:5298:2::1",
+			func() func() {
+				pr, pw := io.Pipe()
+				reqCtx, cancel := context.WithCancel(t.Context())
+				go func() {
+					req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURL+"?dns="+enc, pr)
+					req.Header.Set("X-Forwarded-Proto", "https")
+					req.Header.Set("X-Forwarded-For", "2001:db8:5222:2::1")
+					res, err := h2Client.Do(req)
+					if err == nil {
+						_, _ = io.ReadAll(res.Body)
+						_ = res.Body.Close()
+					}
+				}()
+				return func() {
+					cancel()
+					_ = pw.Close()
+				}
+			},
+			func() {
+				waitForGateTotal(t, x.dohGate, 1)
+				time.Sleep(15 * time.Millisecond)
+			},
+		)
+
+		// (c) HTTP/2 slow reader with tiny 4 KiB stream receive window blocking server's w.Write(65535B reply).
+		slowH2Tr := &http.Transport{
+			TLSClientConfig:   &tls.Config{RootCAs: pool, ServerName: "audit052-h2.example.net", MinVersion: tls.VersionTLS12},
+			ForceAttemptHTTP2: true,
+			HTTP2: &http.HTTP2Config{
+				MaxReceiveBufferPerStream:     4 << 10,
+				MaxReceiveBufferPerConnection: 64 << 10,
+			},
+		}
+		defer slowH2Tr.CloseIdleConnections()
+		slowH2Client := &http.Client{Transport: slowH2Tr, Timeout: 5 * time.Second}
+
+		runH2Preempt("H2 w.Write", "2001:db8:5222:3::1", "2001:db8:5298:3::1",
+			func() func() {
+				reqCtx, cancel := context.WithCancel(t.Context())
+				releaseResp := make(chan struct{})
+				go func() {
+					req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURL+"?dns="+enc, http.NoBody)
+					req.Header.Set("X-Forwarded-Proto", "https")
+					req.Header.Set("X-Forwarded-For", "2001:db8:5222:3::1")
+					res, err := slowH2Client.Do(req)
+					if err == nil {
+						// Intentionally do NOT read res.Body so stream receive window (4 KiB) stays full
+						// while the server attempts to write the 65,535-byte DNS reply.
+						<-releaseResp
+						_ = res.Body.Close()
+					}
+				}()
+				return func() {
+					close(releaseResp)
+					cancel()
+				}
+			},
+			func() {
+				select {
+				case <-inWriteRespond:
+				case <-time.After(3 * time.Second):
+					t.Fatal("H2 slow-write victim did not reach RespondDoH")
+				}
+				// Give ServeDoH a moment to block inside w.Write(largeReply) on flow control.
+				time.Sleep(25 * time.Millisecond)
+			},
+		)
+	})
+
+	t.Run("real HTTP/3 preemption aborts readDoHPostBody, checkDoHGetNoBody, and w.Write in <200ms under -race", func(t *testing.T) {
+		t.Parallel()
+		x := newTester(t)
+		x.SetTrustedProxies([]netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")})
+		inWriteRespond := make(chan struct{}, 1)
+		x.DoH = &recordingDoH{
+			fn: func(_ context.Context, source netip.Addr, _ uint16, _ []byte) ([]byte, bool, bool) {
+				if source == netip.MustParseAddr("2001:db8:5233:3::1") {
+					select {
+					case inWriteRespond <- struct{}{}:
+					default:
+					}
+					return largeReply, false, true
+				}
+				return q, false, true
+			},
+		}
+
+		var doneMu sync.Mutex
+		var victimDone chan struct{}
+		var victimProto atomic.Int64
+		wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			isVictim := strings.HasPrefix(r.Header.Get("X-Forwarded-For"), "2001:db8:5233:")
+			if isVictim {
+				victimProto.Store(int64(r.ProtoMajor))
+			}
+			x.ServeHTTP(w, r)
+			if isVictim {
+				doneMu.Lock()
+				ch := victimDone
+				doneMu.Unlock()
+				if ch != nil {
+					close(ch)
+				}
+			}
+		})
+
+		cert, pool := generateH3TestCert(t, "audit052-h3.example.net")
+		var lc net.ListenConfig
+		ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pc, err := lc.ListenPacket(t.Context(), "udp", "127.0.0.1:0")
+		if err != nil {
+			_ = ln.Close()
+			t.Fatal(err)
+		}
+		srv := Serve(t.Context(), ln, ServerOptions{
+			Handler:   wrapped,
+			TLS:       &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}},
+			HTTP3:     true,
+			HTTP3Conn: pc,
+			Trusted:   func(addr netip.Addr) bool { return addr == netip.MustParseAddr("127.0.0.1") },
+			Failed:    func(err error) { t.Errorf("HTTP/3 server failed: %v", err) },
+		})
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(ctx)
+		}()
+
+		ua, ok := srv.HTTP3Addr().(*net.UDPAddr)
+		if !ok {
+			t.Fatalf("HTTP3Addr = %T, want *net.UDPAddr", srv.HTTP3Addr())
+		}
+		baseURL := fmt.Sprintf("https://127.0.0.1:%d/dns-query", ua.Port)
+
+		h3Tr := &http3.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "audit052-h3.example.net", MinVersion: tls.VersionTLS13},
+		}
+		defer func() { _ = h3Tr.Close() }()
+		h3Client := &http.Client{Transport: h3Tr, Timeout: 5 * time.Second}
+
+		runH3Preempt := func(label, victimIP, preemptIP string, startVictim func() func(), waitReady func()) {
+			t.Helper()
+			doneCh := make(chan struct{})
+			doneMu.Lock()
+			victimDone = doneCh
+			doneMu.Unlock()
+			victimProto.Store(0)
+
+			stopVictim := startVictim()
+			defer stopVictim()
+			waitReady()
+			if got := victimProto.Load(); got != 3 {
+				t.Fatalf("%s victim ProtoMajor = %d, want 3 (HTTP/3)", label, got)
+			}
+			select {
+			case <-doneCh:
+				t.Fatalf("%s victim handler exited before preemption", label)
+			default:
+			}
+
+			releaseFillers := saturateForVictim(t, x.dohGate, netip.MustParseAddr(victimIP))
+			start := time.Now()
+			reqPre, err := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"?dns="+enc, http.NoBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reqPre.Header.Set("X-Forwarded-Proto", "https")
+			reqPre.Header.Set("X-Forwarded-For", preemptIP)
+			resPre, err := h3Client.Do(reqPre)
+			if err != nil {
+				t.Fatalf("%s preemptor H3 GET: %v", label, err)
+			}
+			_, _ = io.ReadAll(resPre.Body)
+			_ = resPre.Body.Close()
+			if resPre.StatusCode != http.StatusOK || resPre.ProtoMajor != 3 {
+				t.Fatalf("%s preemptor status=%d proto=%s, want 200 HTTP/3", label, resPre.StatusCode, resPre.Proto)
+			}
+
+			select {
+			case <-doneCh:
+				if elapsed := time.Since(start); elapsed >= 200*time.Millisecond {
+					t.Fatalf("%s victim handler took %v to exit after preemption, want <200ms", label, elapsed)
+				}
+			case <-time.After(200 * time.Millisecond):
+				t.Fatalf("%s victim handler did not exit within 200ms after preemption", label)
+			}
+			waitForZeroDraining(t, x.dohGate)
+			releaseFillers()
+		}
+
+		// (a) HTTP/3 slow POST blocked in readDoHPostBody.
+		runH3Preempt("H3 readDoHPostBody", "2001:db8:5233:1::1", "2001:db8:5297:1::1",
+			func() func() {
+				pr, pw := io.Pipe()
+				go func() { _, _ = pw.Write([]byte("A")) }()
+				reqCtx, cancel := context.WithCancel(t.Context())
+				go func() {
+					req, _ := http.NewRequestWithContext(reqCtx, http.MethodPost, baseURL, pr)
+					req.Header.Set("X-Forwarded-Proto", "https")
+					req.Header.Set("X-Forwarded-For", "2001:db8:5233:1::1")
+					req.Header.Set("Content-Type", dohMediaType)
+					res, err := h3Client.Do(req)
+					if err == nil {
+						_, _ = io.ReadAll(res.Body)
+						_ = res.Body.Close()
+					}
+				}()
+				return func() {
+					cancel()
+					_ = pw.Close()
+				}
+			},
+			func() {
+				waitForGateTotal(t, x.dohGate, 1)
+				time.Sleep(15 * time.Millisecond)
+			},
+		)
+
+		// (b) HTTP/3 stalled GET body (no FIN) blocked in checkDoHGetNoBody.
+		runH3Preempt("H3 checkDoHGetNoBody", "2001:db8:5233:2::1", "2001:db8:5297:2::1",
+			func() func() {
+				pr, pw := io.Pipe()
+				reqCtx, cancel := context.WithCancel(t.Context())
+				go func() {
+					req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURL+"?dns="+enc, pr)
+					req.Header.Set("X-Forwarded-Proto", "https")
+					req.Header.Set("X-Forwarded-For", "2001:db8:5233:2::1")
+					res, err := h3Client.Do(req)
+					if err == nil {
+						_, _ = io.ReadAll(res.Body)
+						_ = res.Body.Close()
+					}
+				}()
+				return func() {
+					cancel()
+					_ = pw.Close()
+				}
+			},
+			func() {
+				waitForGateTotal(t, x.dohGate, 1)
+				time.Sleep(15 * time.Millisecond)
+			},
+		)
+
+		// (c) HTTP/3 slow reader with tiny 4 KiB QUIC stream receive window blocking server's w.Write(65535B reply).
+		slowH3Tr := &http3.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "audit052-h3.example.net", MinVersion: tls.VersionTLS13},
+			QUICConfig: &quic.Config{
+				InitialStreamReceiveWindow:     4 << 10,
+				MaxStreamReceiveWindow:         4 << 10,
+				InitialConnectionReceiveWindow: 8 << 10,
+				MaxConnectionReceiveWindow:     8 << 10,
+			},
+		}
+		defer func() { _ = slowH3Tr.Close() }()
+		slowH3Client := &http.Client{Transport: slowH3Tr, Timeout: 5 * time.Second}
+
+		runH3Preempt("H3 w.Write", "2001:db8:5233:3::1", "2001:db8:5297:3::1",
+			func() func() {
+				reqCtx, cancel := context.WithCancel(t.Context())
+				releaseResp := make(chan struct{})
+				go func() {
+					req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURL+"?dns="+enc, http.NoBody)
+					req.Header.Set("X-Forwarded-Proto", "https")
+					req.Header.Set("X-Forwarded-For", "2001:db8:5233:3::1")
+					res, err := slowH3Client.Do(req)
+					if err == nil {
+						// Intentionally do NOT read res.Body so the 4 KiB QUIC stream receive window
+						// stalls the server's w.Write(65535B reply) until preemption aborts it.
+						<-releaseResp
+						_ = res.Body.Close()
+					}
+				}()
+				return func() {
+					close(releaseResp)
+					cancel()
+				}
+			},
+			func() {
+				select {
+				case <-inWriteRespond:
+				case <-time.After(3 * time.Second):
+					t.Fatal("H3 slow-write victim did not reach RespondDoH")
+				}
+				// Give ServeDoH a moment to block inside SendStream.Write on QUIC flow control.
+				time.Sleep(25 * time.Millisecond)
+			},
+		)
+	})
 }

@@ -86,6 +86,7 @@ var knownWarningCodes = map[string]bool{
 	"clock_skew":              true,
 	"incompatible_version":    true,
 	"duplicate_identity":      true,
+	"snapshot_failed":         true,
 	"writes_stopped":          true,
 	"no_administrator":        true,
 	"certificate_not_renewed": true,
@@ -141,6 +142,9 @@ func dnssecWarnings(zone dns.Name, st *server.DNSSECStatus) []finding {
 	}
 	if st.DNSSEC.State == store.DNSSECActive && len(st.DNSSEC.Keys) >= store.MaxDNSSECKeys {
 		out = append(out, finding{Detail: sentence(store.ErrTooManyKeys)})
+	}
+	if st.PeerPublishedUnsupported {
+		out = append(out, finding{Detail: "Another server in the group is running an older version that does not report published DNSKEY records. Algorithm rollover is paused until all servers are upgraded."})
 	}
 	return out
 }

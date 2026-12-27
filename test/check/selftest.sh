@@ -3412,7 +3412,7 @@ native_image() {
 #   - The files of the runtime root have one that no other build makes again.
 quick_dockerfile() {
 	release_cache_id=udns-selftest-image-$$-$(rand 8)
-	sed "s/type=cache,target=\/tmp\/gocache,uid=10001,gid=10001/type=cache,id=$release_cache_id,target=\/tmp\/gocache/
+	sed "s/type=cache,id=udns-server-gocache,target=\/tmp\/gocache,uid=10001,gid=10001/type=cache,id=$release_cache_id,target=\/tmp\/gocache/
 		/^FROM source AS test/,/^FROM test/{/^USER/d;}
 		s/go vet .* && go test .*/go build -trimpath -o \/dev\/null .\/cmd\/udns-server \&\& go test -count=1 .\/internal\/zzselftest/
 		s/^RUN echo container /RUN mkdir \/rootfs \&\& cat \/proc\/sys\/kernel\/random\/uuid >\/rootfs\/zzselftest \&\& echo container /" Dockerfile >"$work/changed"

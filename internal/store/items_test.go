@@ -286,12 +286,12 @@ func expect(t *testing.T, what, got, want string) {
 func (s *Store) dump(t *txn) (map[string]string, error) {
 	out := map[string]string{}
 	for table, query := range map[string]string{
-		"rrset":  "SELECT hex(zone) || ' ' || view || ' ' || hex(name) || ' ' || type, hex(version) || ' ' || iif(value IS NULL, '-', hex(value)) || ' ' || hex(zone_created) || ' ' || active FROM rrset",
+		"rrset":  "SELECT hex(zone) || ' ' || view || ' ' || hex(name) || ' ' || type, hex(version) || ' ' || iif(value IS NULL, '-', hex(value)) || ' ' || meta || ' ' || hex(zone_created) || ' ' || active FROM rrset",
 		"origin": "SELECT hex(server), have || ' ' || highest FROM origin",
 		"clock":  "SELECT '', hex(last) FROM clock",
 		"batch":  "SELECT hex(version), hex(origin) || ' ' || seq || ' ' || author || ' ' || source || ' ' || time FROM batch",
 		"change": "SELECT hex(version) || ' ' || position, op || ' ' || kind || ' ' || hex(zone) || ' ' || view || ' ' || hex(name) || ' ' || " +
-			"type || ' ' || account || ' ' || id || ' ' || iif(value IS NULL, '-', hex(value)) || ' ' || iif(previous IS NULL, '-', hex(previous)) || ' ' || hex(previous_version) " +
+			"type || ' ' || account || ' ' || id || ' ' || iif(value IS NULL, '-', hex(value)) || ' ' || meta || ' ' || iif(previous IS NULL, '-', hex(previous)) || ' ' || previous_meta || ' ' || hex(previous_version) " +
 			"|| ' ' || hex(zone_created) || ' ' || hex(account_created) || ' ' || private || ' ' || hex(seen) FROM change",
 	} {
 		err := t.each(query, nil, func(scan func(...any) error) error {
@@ -328,12 +328,12 @@ func (s *Store) dump(t *txn) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	err = t.each("SELECT kind, zone, view, name, type, account, id, "+contentColumns+" FROM reserve", nil,
+	err = t.each("SELECT kind, zone, view, name, type, account, id, "+reserveContentColumns+" FROM reserve", nil,
 		func(scan func(...any) error) (err error) {
 			var k Key
 			var r row
 			if err := scan(&k.Kind, nameColumn{&k.Zone}, &k.View, nameColumn{&k.Name}, &k.Type, &k.Account, &k.ID,
-				&r.version, &r.value, &r.private, &r.missing, &r.on.Zone, &r.on.Account); err != nil {
+				&r.version, &r.value, &r.meta, &r.private, &r.missing, &r.on.Zone, &r.on.Account); err != nil {
 				return err
 			}
 			out["reserve "+k.String()+" "+r.version.String()], err = line(k, r)
@@ -343,7 +343,7 @@ func (s *Store) dump(t *txn) (map[string]string, error) {
 }
 
 func itemLine(r row, private []byte) string {
-	return fmt.Sprintf("%v %x private %s missing %v on %v floor %v created %v newest %v", r.version, r.value, private, r.missing, r.on,
+	return fmt.Sprintf("%v %x meta %s private %s missing %v on %v floor %v created %v newest %v", r.version, r.value, r.meta, private, r.missing, r.on,
 		r.floor, r.created, r.newest)
 }
 
@@ -442,7 +442,11 @@ func expected(t *testing.T, batches []Batch, reserve int) map[string]string {
 		if len(c.Private) > 0 {
 			private = c.Private
 		}
-		return row{content: content{version: c.version, on: c.Created, value: encoded(t, c.Key, c.Value), missing: c.PrivateOmitted}}, private
+		meta, err := c.Value.encodeMeta(c.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return row{content: content{version: c.version, on: c.Created, value: encoded(t, c.Key, c.Value), meta: meta, missing: c.PrivateOmitted}}, private
 	}
 	// The newest one of each item has its place. Of the others, the reserve has the ones that some
 	// later deletion could leave as the newest: no newer one is under creations as new as theirs.
@@ -502,7 +506,7 @@ func expected(t *testing.T, batches []Batch, reserve int) map[string]string {
 			}
 		}
 		out[fmt.Sprintf("rrset %X %s %X %d", nameKey(k.Zone), k.View, nameKey(k.Name), k.Type)] =
-			fmt.Sprintf("%X %s %X %d", c.version.bytes(), value, c.Created.Zone.bytes(), active)
+			fmt.Sprintf("%X %s %s %X %d", c.version.bytes(), value, r.meta, c.Created.Zone.bytes(), active)
 	}
 	return out
 }

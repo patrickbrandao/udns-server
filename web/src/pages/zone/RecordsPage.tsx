@@ -1,9 +1,16 @@
-import { memo, useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { api, ApiError, isStale, mayBeDone } from "../../api/client";
 import type { RRset } from "../../api/types";
 import { displayName } from "../../dns/names";
-import { describeTtl, recordTypes, ttlError, viewForbiddenTypes } from "../../dns/records";
+import {
+  allRecordTypes,
+  canonicalType,
+  describeTtl,
+  filterTypeError,
+  ttlError,
+  viewForbiddenTypes,
+} from "../../dns/records";
 import { usePages } from "../../hooks/usePages";
 import { useResource } from "../../hooks/useResource";
 import { PagesView } from "../../ui/Async";
@@ -20,6 +27,7 @@ import { useNotify } from "../../ui/notifications";
 import { SearchField } from "../../ui/SearchField";
 import { useUnsaved } from "../../ui/unsaved";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
+import { Time } from "../../ui/Timestamp";
 import { keyOf, plain, raw, type Untrusted } from "../../untrusted";
 import { useZone } from "./context";
 import { alreadyThere, draftKey, openConflict, setAfter, toChange, type Draft } from "./drafts";
@@ -49,6 +57,8 @@ const deletion = (set: RRset, draft: Draft | undefined): Draft => ({
   value: null,
 });
 
+const CUSTOM_FILTER_TYPE = "__custom__";
+
 /** Records of a zone, with filters. Changes wait on the screen and are saved as one batch. */
 export function RecordsPage() {
   const { zone, reload, drafts, draftView, syncView, discardDrafts, canEdit } = useZone();
@@ -58,6 +68,9 @@ export function RecordsPage() {
   const [editing, setEditing] = useState<{ draft: Draft | undefined }>();
   const [reviewing, setReviewing] = useState(false);
   const [bulkTtl, setBulkTtl] = useState(false);
+  const [customFilterOpen, setCustomFilterOpen] = useState(false);
+  const [customFilterValue, setCustomFilterValue] = useState("");
+  const [customFilterError, setCustomFilterError] = useState<string>();
   const view = (params.get("view") ?? "").trim();
   const [shownView, setShownView] = useState(view);
   if (shownView !== view) {
@@ -66,10 +79,13 @@ export function RecordsPage() {
     setEditing(undefined);
     setReviewing(false);
     setBulkTtl(false);
+    setCustomFilterOpen(false);
+    setCustomFilterValue("");
+    setCustomFilterError(undefined);
   }
   const namedView = view !== "";
   const name = (params.get("name") ?? "").trim();
-  const type = params.get("type") ?? "";
+  const type = canonicalType(params.get("type") ?? "");
   const inactive = params.get("inactive") === "true";
 
   const viewsResource = useResource(`views/${keyOf(zone.name)}`, (signal) =>
@@ -194,7 +210,7 @@ export function RecordsPage() {
   };
 
   const { get, put, remove } = drafts;
-  const viewDrafts = draftsMatch ? drafts.list : [];
+  const viewDrafts = useMemo(() => (draftsMatch ? drafts.list : []), [draftsMatch, drafts.list]);
   const viewGet = useCallback(
     (key: string) => (draftsMatch ? get(key) : undefined),
     [draftsMatch, get],
@@ -223,9 +239,36 @@ export function RecordsPage() {
   const filtered = name !== "" || type !== "" || inactive;
   const pending = viewDrafts.length;
   const pendingUndone = draftsMatch ? drafts.undone : 0;
-  const availableTypes = namedView
-    ? recordTypes.filter((t) => !viewForbiddenTypes.has(t.type))
-    : recordTypes;
+  const availableTypes = useMemo(() => {
+    const base = namedView
+      ? allRecordTypes.filter((t) => !viewForbiddenTypes.has(t.type))
+      : allRecordTypes;
+    const known = new Set(base.map((t) => t.type));
+    const extras = new Set<string>();
+    for (const set of items ?? []) {
+      if (!known.has(set.type) && (!namedView || !viewForbiddenTypes.has(set.type))) {
+        extras.add(set.type);
+      }
+    }
+    for (const draft of viewDrafts) {
+      if (!known.has(draft.type) && (!namedView || !viewForbiddenTypes.has(draft.type))) {
+        extras.add(draft.type);
+      }
+    }
+    if (type !== "" && type !== CUSTOM_FILTER_TYPE && !known.has(type)) extras.add(type);
+    return [...base.map((t) => t.type), ...[...extras].sort()];
+  }, [items, namedView, type, viewDrafts]);
+  const applyCustomTypeFilter = () => {
+    const err = filterTypeError(customFilterValue, namedView);
+    if (err !== undefined) {
+      setCustomFilterError(err);
+      return;
+    }
+    const next = canonicalType(customFilterValue);
+    setCustomFilterError(undefined);
+    setCustomFilterOpen(false);
+    setFilter("type", next);
+  };
   const inactiveCount = namedView ? (activeViewInfo?.inactive ?? 0) : zone.inactive_rrset_count;
 
   return (
@@ -250,15 +293,48 @@ export function RecordsPage() {
           <SearchField code param="name" label="Name" placeholder="Part of the name" />
           <SelectField
             label="Type"
-            value={type}
+            value={customFilterOpen ? CUSTOM_FILTER_TYPE : type}
             options={[
               { value: "", label: "All" },
-              ...availableTypes.map((t) => ({ value: t.type, label: t.type })),
+              ...availableTypes.map((t) => ({ value: t, label: t })),
+              { value: CUSTOM_FILTER_TYPE, label: "Other (TYPEnnn)…" },
             ]}
             onChange={(value) => {
-              setFilter("type", value);
+              if (value === CUSTOM_FILTER_TYPE) {
+                setCustomFilterOpen(true);
+                setCustomFilterValue("");
+                setCustomFilterError(undefined);
+              } else {
+                setCustomFilterOpen(false);
+                setCustomFilterError(undefined);
+                setFilter("type", value);
+              }
             }}
           />
+          {customFilterOpen && (
+            <div className="row">
+              <TextField
+                code
+                label="Custom type"
+                placeholder="TYPE65280"
+                value={customFilterValue}
+                error={customFilterError}
+                onChange={(value) => {
+                  setCustomFilterValue(value);
+                  if (customFilterError !== undefined) setCustomFilterError(undefined);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    applyCustomTypeFilter();
+                  }
+                }}
+              />
+              <Button small onPress={applyCustomTypeFilter}>
+                Apply type filter
+              </Button>
+            </div>
+          )}
           {!missingView && (inactiveCount > 0 || inactive) && (
             <Checkbox
               label={`Only inactive (${String(inactiveCount)})`}
@@ -554,8 +630,18 @@ export function RecordsPage() {
               ...chosen
                 .filter((set) => set.editable && (!namedView || !viewForbiddenTypes.has(set.type)))
                 .map((set) => viewGet(draftKey(set)) ?? unchanged(set))
-                .flatMap(({ name, type, base, value }) =>
-                  value ? [{ name, type, base, value: { ...value, ttl } }] : [],
+                .flatMap(({ name, type, base, value, meta }) =>
+                  value
+                    ? [
+                        {
+                          name,
+                          type,
+                          base,
+                          value: { ...value, ttl },
+                          ...(meta !== undefined ? { meta } : {}),
+                        },
+                      ]
+                    : [],
                 ),
             );
             setSelected(new Set());
@@ -609,7 +695,9 @@ const SetRow = memo(function SetRow(props: SetRowProps) {
         {set.type}
       </Cell>
       <Cell label="TTL" className="code cell-short">
-        <span title={describeTtl(set.ttl)}>{draft?.value?.ttl ?? set.ttl}</span>
+        <span title={describeTtl(draft?.value?.ttl ?? set.ttl)}>
+          {draft?.value?.ttl ?? set.ttl}
+        </span>
       </Cell>
       <Cell label="Records">
         {draft?.value ? (
@@ -622,6 +710,35 @@ const SetRow = memo(function SetRow(props: SetRowProps) {
             <Badge tone="warning">Inactive</Badge> {whyInactive(set)}
           </p>
         )}
+        {(draft?.meta?.disabled ?? set.disabled) === true && (
+          <p className="row-note">
+            <Badge tone="warning">Disabled</Badge> Excluded from DNS answers, DNSSEC and AXFR.
+          </p>
+        )}
+        {(() => {
+          const shownComment = draft?.meta?.comment ?? set.comment;
+          return shownComment !== undefined && raw(shownComment) !== raw("") ? (
+            <p className="row-note">
+              Comment: <Data value={shownComment} />
+            </p>
+          ) : null;
+        })()}
+        {(() => {
+          const shownWeights =
+            draft?.meta?.weights !== undefined ? draft.meta.weights : set.weights;
+          return shownWeights !== undefined && shownWeights !== null && shownWeights.length > 0 ? (
+            <p className="row-note">Weights: {shownWeights.join(", ")}</p>
+          ) : null;
+        })()}
+        {(() => {
+          const shownExpires =
+            draft?.meta?.expires_at !== undefined ? draft.meta.expires_at : set.expires_at;
+          return shownExpires !== undefined && shownExpires !== null ? (
+            <p className="row-note">
+              Expires at: <Time value={shownExpires} />
+            </p>
+          ) : null;
+        })()}
         {set.supersedes.length > 0 && !draft && (
           <p className="row-note">Keeps {set.supersedes.join(", ")} at this name inactive.</p>
         )}

@@ -20,7 +20,7 @@ As seguintes escolhas valem em conjunto:
 - **Contra abuso:** limite de respostas por origem, resposta mínima a consultas ANY e UDP de até 1232 bytes.
 - **Contêiner:** 1 CPU, 256 MB, raiz somente leitura, sem root e escrita só em `/data/`.
 - **Qualidade:** golangci-lint e gofmt; ESLint, Prettier e tsc; govulncheck, npm audit e busca de segredos.
-- **Migrações de banco:** numeradas, aplicadas no início, com cópia automática antes. Voltar de versão é restaurar essa cópia.
+- **Migrações de banco:** numeradas, aplicadas no início, com cópia automática antes. *(Emendado por [D-0066](0066-rollback-de-migracao-e-reingresso-em-grupo.md) em 2026-12-26: voltar de versão em grupo multi-nó usa reingresso limpo; restaurar `udns.db.schema-<n>` aplica-se apenas a nó único ou rollback total simultâneo do grupo.)*
 - **Ambientes:** desenvolvimento local, grupo em Docker para testes e produção, sem homologação separada.
 
 ## Motivo

@@ -547,3 +547,413 @@ func TestSchedulerMidnightRollover(t *testing.T) {
 		t.Fatalf("zero-jitter day3 = (%v, %v), want (%v, %v)", day3Run, day3Base, wantDay3, wantDay3)
 	}
 }
+
+func TestAudit017SchedulerPreservesValidBackupsWhenSizeLimitExceeded(t *testing.T) {
+	ctx := context.Background()
+	st, dataDir, _ := newPopulatedStore(t)
+	mock := newMockS3(t, "bkt", "us-east-1", "ak", "sk")
+	key := testKey(t, 0x55)
+	keyHex := hex.EncodeToString(key)
+
+	var logBuf bytes.Buffer
+	logger, err := log.New(log.Options{
+		Server:  "ns1",
+		Level:   log.LevelInfo,
+		Service: []log.Destination{log.DestStdout},
+		Stdout:  &logBuf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	curTime := time.Date(2026, 12, 20, 3, 0, 0, 0, time.UTC)
+	sched, err := NewScheduler(Options{
+		Store:      st,
+		DataDir:    dataDir,
+		ServerName: "ns1",
+		Config: config.Backup{
+			Key:      config.NewSecret(keyHex),
+			Schedule: config.ClockTime{Hour: 3, Minute: 0},
+			Local:    config.BackupLocal{Keep: 1}, // keep=1 ensures rotation would delete prior valid backup if write ran
+			S3:       s3ConfigFor(mock, "backups", 24*time.Hour),
+		},
+		Logger: logger,
+		Now:    func() time.Time { return curTime },
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	// First backup succeeds locally and on S3.
+	firstRes, err := sched.Create(ctx)
+	if err != nil {
+		t.Fatalf("first Create: %v", err)
+	}
+	if !firstRes.S3Uploaded {
+		t.Fatal("expected first backup uploaded to S3")
+	}
+	if _, err := Verify(firstRes.Path, key); err != nil {
+		t.Fatalf("Verify first backup: %v", err)
+	}
+
+	// Advance time past S3 max_age so a naive upload+rotate would delete the first S3 backup too.
+	curTime = curTime.Add(48 * time.Hour)
+
+	origDecomp := maxBackupDecompressedSize
+	origFile := maxBackupFileSize
+	t.Cleanup(func() {
+		maxBackupDecompressedSize = origDecomp
+		maxBackupFileSize = origFile
+	})
+
+	// Trigger decompressed size limit failure.
+	maxBackupDecompressedSize = 64
+	if _, err := sched.Create(ctx); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("oversized decompressed Create err = %v, want ErrPayloadTooLarge", err)
+	}
+
+	// Trigger sealed file size limit failure.
+	maxBackupDecompressedSize = origDecomp
+	maxBackupFileSize = 64
+	if _, err := sched.Create(ctx); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("oversized sealed Create err = %v, want ErrPayloadTooLarge", err)
+	}
+
+	// Restore limits so we can verify preserved copies.
+	maxBackupFileSize = origFile
+
+	// Previous valid local copy MUST still exist and be the ONLY local copy.
+	localEntries, err := ListLocal(dataDir)
+	if err != nil {
+		t.Fatalf("ListLocal: %v", err)
+	}
+	if len(localEntries) != 1 || localEntries[0].Name != firstRes.Filename {
+		t.Fatalf("local backups = %+v, want only preserved %q", localEntries, firstRes.Filename)
+	}
+	if _, err := Verify(localEntries[0].Path, key); err != nil {
+		t.Fatalf("preserved local backup failed Verify: %v", err)
+	}
+
+	// Previous valid S3 copy MUST still exist and be the ONLY S3 object.
+	s3Entries, err := sched.S3Client().ListBackups(ctx)
+	if err != nil {
+		t.Fatalf("ListBackups(S3): %v", err)
+	}
+	if len(s3Entries) != 1 || s3Entries[0].Key != firstRes.S3Key {
+		t.Fatalf("s3 backups = %+v, want only preserved %q", s3Entries, firstRes.S3Key)
+	}
+
+	// Status, metrics, and logs must reflect the two failures with backup_failed warning.
+	stInfo := sched.Status()
+	if stInfo.Local.Failures != 2 || !strings.Contains(stInfo.Local.LastError, ErrPayloadTooLarge.Error()) {
+		t.Fatalf("Status.Local = %+v, want Failures=2 and ErrPayloadTooLarge", stInfo.Local)
+	}
+	hasFailedWarn := false
+	for _, w := range stInfo.Warnings {
+		if w.Code == "backup_failed" {
+			hasFailedWarn = true
+		}
+	}
+	if !hasFailedWarn {
+		t.Fatalf("expected backup_failed warning in status: %+v", stInfo.Warnings)
+	}
+	stats := sched.Stats()
+	if len(stats.Destinations) < 1 || stats.Destinations[0].Failures != 2 {
+		t.Fatalf("metrics Stats = %+v, want local Failures=2", stats)
+	}
+	_ = logger.Shutdown(ctx)
+	if !strings.Contains(logBuf.String(), "local backup failed") {
+		t.Fatalf("expected error log entry, got:\n%s", logBuf.String())
+	}
+}
+
+func TestAudit047SchedulerConcurrentShutdownRaceAndZeroing(t *testing.T) {
+	st, _, _ := newPopulatedStore(t)
+	keyHex := hex.EncodeToString(testKey(t, 0x47))
+
+	// Part 1: Concurrent Status(), Enabled(), Stats(), Create(ctx), Run(ctx) cancellation,
+	// and repeated Close() calls across multiple iterations (covering both Run startup and
+	// steady-state shutdown windows under -race).
+	for iter := range 12 {
+		var logBuf bytes.Buffer
+		logger, err := log.New(log.Options{
+			Server:  "ns1",
+			Level:   log.LevelInfo,
+			Service: []log.Destination{log.DestStdout},
+			Stdout:  &logBuf,
+		})
+		if err != nil {
+			t.Fatalf("iter %d: log.New: %v", iter, err)
+		}
+
+		readyCh := make(chan struct{}, 1)
+		waitForever := make(chan time.Time)
+		sched, err := NewScheduler(Options{
+			Store:      st,
+			DataDir:    t.TempDir(),
+			ServerName: "ns1",
+			Config: config.Backup{
+				Key:      config.NewSecret(keyHex),
+				Schedule: config.ClockTime{Hour: 3, Minute: 0},
+				Local:    config.BackupLocal{Keep: 7},
+			},
+			Logger: logger,
+			After: func(time.Duration) <-chan time.Time {
+				select {
+				case readyCh <- struct{}{}:
+				default:
+				}
+				return waitForever
+			},
+		})
+		if err != nil {
+			t.Fatalf("iter %d: NewScheduler: %v", iter, err)
+		}
+		if !sched.Enabled() {
+			t.Fatalf("iter %d: Enabled() = false before Close", iter)
+		}
+		keyAlias := sched.key
+		if len(keyAlias) != KeySize {
+			t.Fatalf("iter %d: key len = %d, want %d", iter, len(keyAlias), KeySize)
+		}
+
+		runCtx, runCancel := context.WithCancel(context.Background())
+		defer runCancel()
+		runDone := make(chan struct{})
+		go func() {
+			defer close(runDone)
+			sched.Run(runCtx)
+		}()
+
+		// On even iterations wait until Run has entered its select loop; on odd iterations
+		// race immediately against Run's startup Enabled() check.
+		if iter%2 == 0 {
+			select {
+			case <-readyCh:
+			case <-time.After(5 * time.Second):
+				runCancel()
+				<-runDone
+				t.Fatalf("iter %d: timed out waiting for Run loop", iter)
+			}
+		}
+
+		start := make(chan struct{})
+		errCh := make(chan error, 64)
+		var wg sync.WaitGroup
+
+		// Concurrent Status(), Enabled(), and Stats() readers.
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for range 50 {
+					_ = sched.Enabled()
+					_ = sched.Status()
+					_ = sched.Stats()
+				}
+			}()
+		}
+
+		// Concurrent Create(ctx) callers: each call must either succeed cleanly or return ErrKeyMissing.
+		for range 3 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for range 8 {
+					res, cerr := sched.Create(context.Background())
+					if cerr != nil {
+						if !errors.Is(cerr, ErrKeyMissing) {
+							select {
+							case errCh <- cerr:
+							default:
+							}
+						}
+					} else if res == nil || res.Filename == "" {
+						select {
+						case errCh <- errors.New("Create returned nil/empty result without error"):
+						default:
+						}
+					}
+				}
+			}()
+		}
+
+		// Concurrent Run cancellation and repeated Close() calls.
+		for range 3 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				runCancel()
+				for range 5 {
+					sched.Close()
+				}
+			}()
+		}
+
+		close(start)
+		wg.Wait()
+		<-runDone
+		close(errCh)
+
+		for cerr := range errCh {
+			t.Fatalf("iter %d: unexpected Create error during concurrent shutdown: %v", iter, cerr)
+		}
+
+		// F17 (D-0064): backing key slice must be zeroed after Close().
+		for i, b := range keyAlias {
+			if b != 0 {
+				t.Fatalf("iter %d: keyAlias[%d] = %d, want 0 after Close", iter, i, b)
+			}
+		}
+		if sched.Enabled() {
+			t.Fatalf("iter %d: Enabled() = true after Close", iter)
+		}
+
+		// Create() after Close() MUST return ErrKeyMissing without incrementing Local.Failures.
+		for range 3 {
+			if res, cerr := sched.Create(context.Background()); !errors.Is(cerr, ErrKeyMissing) || res != nil {
+				t.Fatalf("iter %d: Create after Close = (%+v, %v), want (nil, ErrKeyMissing)", iter, res, cerr)
+			}
+		}
+
+		status := sched.Status()
+		if status.Enabled {
+			t.Fatalf("iter %d: Status().Enabled = true after Close", iter)
+		}
+		if status.Local.Failures != 0 || status.Local.LastError != "" {
+			t.Fatalf("iter %d: unexpected local failure recorded during/after Close: %+v", iter, status.Local)
+		}
+		hasDisabledWarn := false
+		for _, w := range status.Warnings {
+			if w.Code == "backup_disabled" {
+				hasDisabledWarn = true
+			}
+			if w.Code == "backup_failed" {
+				t.Fatalf("iter %d: unexpected backup_failed warning after Close: %+v", iter, status.Warnings)
+			}
+		}
+		if !hasDisabledWarn {
+			t.Fatalf("iter %d: missing backup_disabled warning after Close: %+v", iter, status.Warnings)
+		}
+		stats := sched.Stats()
+		if len(stats.Destinations) == 0 || stats.Destinations[0].Failures != 0 {
+			t.Fatalf("iter %d: Stats() recorded unexpected failures: %+v", iter, stats)
+		}
+
+		// Repeated Close() after full shutdown remains idempotent.
+		sched.Close()
+
+		_ = logger.Shutdown(context.Background())
+		if strings.Contains(logBuf.String(), "local backup failed") {
+			t.Fatalf("iter %d: unexpected error log after Close:\n%s", iter, logBuf.String())
+		}
+	}
+
+	// Part 2: A scheduled backup firing after Close() must also see len(s.key) == 0 and
+	// return ErrKeyMissing without recording a local failure or error log.
+	var logBuf bytes.Buffer
+	logger, err := log.New(log.Options{
+		Server:  "ns1",
+		Level:   log.LevelInfo,
+		Service: []log.Destination{log.DestStdout},
+		Stdout:  &logBuf,
+	})
+	if err != nil {
+		t.Fatalf("part 2: log.New: %v", err)
+	}
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 25, 2, 55, 0, 0, time.UTC)
+	waitCh := make(chan time.Duration, 4)
+	fireCh := make(chan time.Time, 4)
+	sched, err := NewScheduler(Options{
+		Store:      st,
+		DataDir:    t.TempDir(),
+		ServerName: "ns1",
+		Config: config.Backup{
+			Key:      config.NewSecret(keyHex),
+			Schedule: config.ClockTime{Hour: 3, Minute: 0},
+			Local:    config.BackupLocal{Keep: 7},
+		},
+		Logger: logger,
+		Now: func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return curTime
+		},
+		JitterFn: func(time.Duration) time.Duration { return 0 },
+		After: func(d time.Duration) <-chan time.Time {
+			waitCh <- d
+			return fireCh
+		},
+	})
+	if err != nil {
+		t.Fatalf("part 2: NewScheduler: %v", err)
+	}
+	keyAlias := sched.key
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		sched.Run(runCtx)
+	}()
+
+	select {
+	case d := <-waitCh:
+		if d != 5*time.Minute {
+			runCancel()
+			<-runDone
+			t.Fatalf("part 2: initial wait = %v, want 5m", d)
+		}
+	case <-time.After(5 * time.Second):
+		runCancel()
+		<-runDone
+		t.Fatal("part 2: timed out waiting for first timer")
+	}
+
+	// Close while Run is waiting, then fire the scheduled timer.
+	sched.Close()
+	for i, b := range keyAlias {
+		if b != 0 {
+			runCancel()
+			<-runDone
+			t.Fatalf("part 2: keyAlias[%d] = %d, want 0 after Close", i, b)
+		}
+	}
+	if sched.Enabled() {
+		runCancel()
+		<-runDone
+		t.Fatal("part 2: Enabled() = true after Close")
+	}
+
+	clockMu.Lock()
+	curTime = curTime.Add(5 * time.Minute)
+	ts := curTime
+	clockMu.Unlock()
+	fireCh <- ts
+
+	// Wait for next schedule timer to confirm scheduled runOnceLocked finished.
+	select {
+	case <-waitCh:
+	case <-time.After(5 * time.Second):
+		runCancel()
+		<-runDone
+		t.Fatal("part 2: timed out waiting for post-tick timer")
+	}
+
+	runCancel()
+	<-runDone
+	_ = logger.Shutdown(context.Background())
+
+	stInfo := sched.Status()
+	if stInfo.Enabled || stInfo.Local.Failures != 0 || stInfo.Local.LastError != "" {
+		t.Fatalf("part 2: unexpected status after scheduled run post-Close: %+v", stInfo)
+	}
+	if strings.Contains(logBuf.String(), "local backup failed") {
+		t.Fatalf("part 2: unexpected error log after scheduled run post-Close:\n%s", logBuf.String())
+	}
+}

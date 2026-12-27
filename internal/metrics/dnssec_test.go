@@ -13,7 +13,12 @@ func TestDNSSECCollector(t *testing.T) {
 	collect := func() string {
 		return gather(t, DNSSECCollector(func() server.SignerStats {
 			return server.SignerStats{Zones: zones, Expired: 6, Pending: 7, Left: 90 * time.Second, Made: 8, Wait: time.Minute,
-				Steps: map[server.Step]int{server.StepNone: 9, server.StepWaitZone: 10}}
+				Steps: map[server.Step]int{
+					server.StepNone:          9,
+					server.StepWaitAlgSig:    2,
+					server.StepWaitZone:      10,
+					server.StepWaitAlgRetire: 1,
+				}}
 		}))
 	}
 	want := `# HELP udns_dnssec_zones Zones with DNSSEC, by what their answers are made from: the zone as it is, signed (signed), as it was signed before the last change (outdated), without signatures (unsigned), or nothing but SERVFAIL (withheld).
@@ -22,13 +27,15 @@ udns_dnssec_zones{state="signed"} 3
 udns_dnssec_zones{state="outdated"} 0
 udns_dnssec_zones{state="unsigned"} 4
 udns_dnssec_zones{state="withheld"} 5
-# HELP udns_dnssec_steps Zones with DNSSEC, by what is missing for their next state: nothing (none), something that the administrator does at the registrar (publish_ds, replace_ds, remove_ds), or time (wait_zone_ttl, wait_ds_ttl).
+# HELP udns_dnssec_steps Zones with DNSSEC, by what is missing for their next state: nothing (none), something that the administrator does at the registrar (publish_ds, replace_ds, remove_ds), or time (wait_alg_sig, wait_zone_ttl, wait_ds_ttl, wait_alg_retire).
 # TYPE udns_dnssec_steps gauge
 udns_dnssec_steps{step="none"} 9
 udns_dnssec_steps{step="publish_ds"} 0
+udns_dnssec_steps{step="wait_alg_sig"} 2
 udns_dnssec_steps{step="wait_zone_ttl"} 10
 udns_dnssec_steps{step="replace_ds"} 0
 udns_dnssec_steps{step="wait_ds_ttl"} 0
+udns_dnssec_steps{step="wait_alg_retire"} 1
 udns_dnssec_steps{step="remove_ds"} 0
 # HELP udns_dnssec_longest_wait_seconds Time left of the longest wait of a step of DNSSEC, or zero.
 # TYPE udns_dnssec_longest_wait_seconds gauge

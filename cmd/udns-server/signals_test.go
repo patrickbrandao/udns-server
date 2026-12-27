@@ -473,6 +473,7 @@ var systemFields = map[string]string{
 	"started": "hook", "hupTaken": "hook", "waiting": "hook",
 	"acmeHTTPClient": "hook", "acmeChallenge": "hook", "acmeCheckInterval": "hook", "acmePollInterval": "hook",
 	"backupHTTPClient": "hook", "retentionInterval": "hook", "retentionInitialDelay": "hook", "geoipPollInterval": "hook",
+	"expiryCheckInterval": "hook",
 }
 
 // TestNewSystemHasNoTestHooks reproduces the reviews of tasks 047 and 051: a hook that

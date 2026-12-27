@@ -2,8 +2,8 @@
 
 Status: aprovada. O usuário aprovou todas as specs em 2026-12-11 (D-0047).
 
-As fases terminam por critério de saída, não por data (D-0046). As tarefas de cada fase são criadas em `tasks/` quando
-a anterior termina.
+As fases terminam por critério de saída, não por data (D-0046). As tarefas de cada fase são criadas em `tasks/open/`
+quando a anterior termina.
 
 | Fase | Entrega | Depende de | Versão (D-0050) |
 |---|---|---|---|

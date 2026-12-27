@@ -52,7 +52,7 @@ Perguntas em aberto ficam nas specs até haver uma decisão.
 | [D-0040](0040-agentes-e-papeis.md) | Claude Code e cinco papéis | aceita | cópias para o Codex; sem subagentes; três papéis; agente geral |
 | [D-0041](0041-git-direto-no-principal.md) | Mudanças direto no branch principal | aceita | branch com PR aprovado; merge pelo revisor |
 | [D-0042](0042-alteracao-de-specs.md) | Agentes ajustam detalhes; o usuário decide o resto | aceita | só o usuário altera; toda mudança por proposta |
-| [D-0043](0043-decisoes-iniciais-menores.md) | Decisões iniciais menores | aceita | ver o arquivo |
+| [D-0043](0043-decisoes-iniciais-menores.md) | Decisões iniciais menores | aceita (migrações/rollback emendado por D-0066) | ver o arquivo |
 | [D-0044](0044-base-geoip.md) | Base GeoIP fornecida pelo operador | aceita | download automático; embutida no binário |
 | [D-0045](0045-tipos-de-registro-do-mvp.md) | Tipos de registro editáveis no MVP | substituída por D-0054 | nenhuma alternativa avaliada |
 | [D-0046](0046-prazo-e-equipe.md) | Sem prazo fixo e um mantenedor | provisória (revisar se surgir data ou equipe) | nenhuma alternativa avaliada |
@@ -74,3 +74,7 @@ Perguntas em aberto ficam nas specs até haver uma decisão.
 | [D-0062](0062-transferencia-de-zona-primaria-secundaria-e-catalogo.md) | Transferência de zona (Primary e Secondary), Update Forwarding e Catalog Zones | aceita | manter transferências fora de escopo; RRsets de Secondary via P2P; recusar UPDATE em Secondary; extensões `*.ext.*` |
 | [D-0063](0063-protocolo-edns-rede-rrl-e-refinamentos-xfr.md) | Protocolo EDNS estendido, plano de dados Linux, RRL semântico e refinamentos de XFR | aceita | `multi-primary-check`; mTLS no XoT; `confine-to-zone`/`report-channel` só global ou só por zona |
 | [D-0064](0064-dnstap-observabilidade-cli-e-higiene-de-segredos.md) | DNSTAP em Go puro, métricas otimizadas, CLI operacional e higiene de segredos | aceita | OCSP Stapling; DNSTAP fora de `D-0038`; libs Go externas para DNSTAP |
+| [D-0065](0065-tarefas-locais-abertas-concluidas-e-notas.md) | Tarefas locais em pastas de abertas, concluídas e notas | aceita | tarefas versionadas e apagadas ao concluir |
+| [D-0066](0066-rollback-de-migracao-e-reingresso-em-grupo.md) | Rollback de migração de esquema e reingresso limpo em grupo multi-nó (emenda `D-0043`) | aceita | restaurar `udns.db.schema-<n>` em nó individual de grupo; rotacionar `ServerID` na cópia; CLI `--rotate-identity`; apenas documentar |
+| [D-0067](0067-endurecimento-seguranca-escopo-e-multi-tenancy.md) | Endurecimento de segurança, escopo de credenciais e isolamento multi-tenant (`DEC-P01..P03`, `DEC-P09..P12`) | aceita | `ManageServer` em `alias_of`/`template`; TSIG cross-zone/`POST /zones`; passthrough sem `allow_cidrs`; `bodies` por credencial; catálogo público/SHA-256; bloqueio cross-zone; `404` em `sync_ptr` |
+| [D-0068](0068-armazenamento-sync-p2p-ecs-e-dnssec.md) | Armazenamento de metadados por RRset, streaming P2P cifrado, ECS RFC 7871 e DNSSEC (`DEC-P04..P08`) | aceita | ECS `<= effLen`; `RRsetMeta` em `KindZone`; snapshot 128 MiB/texto plano; `RRSIG`/`NSEC3` em `dns.Zone` sem `covered_type`; rollover sem `published` |

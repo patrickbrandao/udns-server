@@ -5,11 +5,11 @@
 #   1. Transport & auth enforcement: anonymous, web session cookie, Basic auth, revoked token,
 #      unencrypted HTTP (403 insecure_connection), and GET /mcp (405) are all refused;
 #   2. Full MCP protocol lifecycle (initialize 2025-03-26 & 2024-11-05, notifications/initialized,
-#      ping, tools/list, tools/call across all 10 tools) with origin="mcp" verified in REST
+#      ping, tools/list, tools/call across all 12 tools) with origin="mcp" verified in REST
 #      zone history and delete_zone confirm_zone enforcement;
 #   3. Prompt-injection isolation: inserting an adversarial TXT record never alters tools/list;
 #   4. Complete role matrix across all 5 token roles (viewer, editor, scoped_admin, global_admin,
-#      acme_only) x all 10 tools + cross-zone isolation + acme_only scope refusal.
+#      acme_only) x all 12 tools + cross-zone isolation + acme_only scope refusal.
 #
 # Usage: scripts/check-mcp.sh <output dir>
 set -eu

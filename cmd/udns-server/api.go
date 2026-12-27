@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/api"
@@ -111,6 +113,7 @@ func (s *server) firstCopyDone() {
 		if s.logger != nil {
 			s.logger.Info("the first copy of the data of the group is complete")
 		}
+		s.notifyReady()
 	})
 }
 
@@ -231,7 +234,7 @@ func siteHandler(apiHandler, mcpHandler, pageHandler http.Handler) http.Handler 
 
 func ofMCP(p string) bool { return p == "/mcp" || strings.HasPrefix(p, "/mcp/") }
 
-// startHTTP opens the HTTP service, unless http.listen is empty.
+// startHTTP opens the HTTP service on http.listen and/or http.unix_socket.
 func (s *server) startHTTP(ctx context.Context) error {
 	var syncProv api.SyncProvider
 	if s.sync != nil {
@@ -278,24 +281,27 @@ func (s *server) startHTTP(ctx context.Context) error {
 	return nil
 }
 
+const (
+	// unixProbeTimeout bounds the liveness check of an existing http.unix_socket file.
+	unixProbeTimeout = 200 * time.Millisecond
+	// unixMaxSunPath is a conservative bound for sockaddr_un.sun_path (104 bytes on
+	// Darwin/BSD, 108 on Linux, including the trailing NUL byte).
+	unixMaxSunPath = 103
+)
+
 // serveAPIUnix opens an HTTP/API/DoH listener on a Unix domain socket (D-0056).
+// The socket is created inside a private 0700 directory, chmodded to 0600, and
+// moved into place with os.Rename so it is never visible with wider permissions,
+// never follows symlinks, and never clobbers an active listener.
 func (s *server) serveAPIUnix(ctx context.Context, sockPath string) error {
-	if info, err := os.Lstat(sockPath); err == nil {
-		if info.Mode().Type() != fs.ModeSocket {
-			return fmt.Errorf("http.unix_socket %s exists and is not a socket", sockPath)
-		}
-		if err := os.Remove(sockPath); err != nil {
-			return err
-		}
-	}
-	var lc net.ListenConfig
-	ln, err := lc.Listen(ctx, "unix", sockPath)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := os.Chmod(sockPath, 0o600); err != nil {
-		_ = ln.Close()
-		_ = os.Remove(sockPath)
+	if err := checkExistingUnixSocket(ctx, sockPath); err != nil {
+		return err
+	}
+	ln, ownedInfo, err := listenUnixAtomic(sockPath)
+	if err != nil {
 		return err
 	}
 	if s.site == nil {
@@ -310,7 +316,9 @@ func (s *server) serveAPIUnix(ctx context.Context, sockPath string) error {
 	s.services = append(s.services, service{"http-unix", srv, sockPath})
 	s.listeners = append(s.listeners, listener{"HTTP-UNIX service", func(stopCtx context.Context) error {
 		err := srv.Shutdown(stopCtx)
-		_ = os.Remove(sockPath)
+		if cur, lerr := os.Lstat(sockPath); lerr == nil && ownedInfo != nil && os.SameFile(ownedInfo, cur) {
+			_ = os.Remove(sockPath)
+		}
 		if s.api != nil {
 			s.api.FlushAccess(stopCtx)
 		}
@@ -320,6 +328,80 @@ func (s *server) serveAPIUnix(ctx context.Context, sockPath string) error {
 		return err
 	}})
 	return nil
+}
+
+// checkExistingUnixSocket inspects an existing path at sockPath without following
+// symlinks. Non-socket paths and sockets served by an active process are refused
+// without leaking sockPath; only clearly stale or already-vanished sockets may be
+// replaced atomically by listenUnixAtomic.
+func checkExistingUnixSocket(ctx context.Context, sockPath string) error {
+	info, err := os.Lstat(sockPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode().Type() != fs.ModeSocket {
+		return errors.New("http.unix_socket exists and is not a socket")
+	}
+	pctx, cancel := context.WithTimeout(ctx, unixProbeTimeout)
+	defer cancel()
+	var d net.Dialer
+	probe, derr := d.DialContext(pctx, "unix", sockPath)
+	if derr == nil {
+		_ = probe.Close()
+		return errors.New("http.unix_socket is already in use by another process")
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(derr, syscall.ECONNREFUSED) || errors.Is(derr, fs.ErrNotExist) {
+		return nil
+	}
+	if errors.Is(derr, context.DeadlineExceeded) || errors.Is(derr, syscall.EAGAIN) {
+		return errors.New("http.unix_socket is already in use by another process")
+	}
+	return derr
+}
+
+// listenUnixAtomic binds a Unix socket inside a private 0700 directory beside
+// sockPath, applies mode 0600, captures its FileInfo before moving it into place,
+// and atomically renames it to sockPath.
+func listenUnixAtomic(sockPath string) (net.Listener, fs.FileInfo, error) {
+	dir := filepath.Dir(sockPath)
+	prefix := ".udns-http-*"
+	// os.MkdirTemp substitutes up to 10 random decimal digits; fall back to the
+	// short prefix used by listenLocal when the longer name would exceed sun_path.
+	if len(dir)+len("/.udns-http-")+10+len("/s") > unixMaxSunPath {
+		prefix = ".s"
+	}
+	own, err := os.MkdirTemp(dir, prefix)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = os.RemoveAll(own) }()
+
+	tmpSock := filepath.Join(own, "s")
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: tmpSock, Net: "unix"})
+	if err != nil {
+		return nil, nil, err
+	}
+	ln.SetUnlinkOnClose(false)
+	if err := os.Chmod(tmpSock, 0o600); err != nil {
+		_ = ln.Close()
+		return nil, nil, err
+	}
+	ownedInfo, err := os.Lstat(tmpSock)
+	if err != nil {
+		_ = ln.Close()
+		return nil, nil, err
+	}
+	if err := os.Rename(tmpSock, sockPath); err != nil {
+		_ = ln.Close()
+		return nil, nil, err
+	}
+	return ln, ownedInfo, nil
 }
 
 // unixLoopbackListener reports accepted Unix domain socket peers as 127.0.0.1 so

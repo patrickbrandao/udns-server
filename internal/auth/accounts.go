@@ -532,6 +532,20 @@ func (m *Manager) createToken(ctx context.Context, c *Caller, n NewToken) (t Tok
 	if n.Scope.ACMEOnly && !n.Scope.ACMEName.IsRoot() {
 		data.ACMEName = n.Scope.ACMEName.Lower().String()
 	}
+	if len(n.Scope.Rules) > 0 {
+		data.Rules = make([]tokenRuleData, 0, len(n.Scope.Rules))
+		for _, r := range n.Scope.Rules {
+			canon, _, _, _ := ParseRulePattern(r.Pattern)
+			types := make([]string, 0, len(r.Types))
+			for _, t := range r.Types {
+				ts := t.String()
+				if !slices.Contains(types, ts) {
+					types = append(types, ts)
+				}
+			}
+			data.Rules = append(data.Rules, tokenRuleData{Pattern: canon, Types: types})
+		}
+	}
 	if !n.Expires.IsZero() {
 		expires := n.Expires.UTC().Truncate(time.Millisecond)
 		if !now.Before(expires) {
@@ -578,7 +592,7 @@ func (m *Manager) checkScope(ctx context.Context, a *account, s Scope) error {
 		if best.rank() < s.Role.rank() {
 			return field("role", ErrRoleAbove)
 		}
-		return nil
+		return checkScopeRules(s)
 	case len(s.Zones) == 0:
 		return field("zones", ErrZones)
 	}
@@ -601,6 +615,36 @@ func (m *Manager) checkScope(ctx context.Context, a *account, s Scope) error {
 	}
 	if !named {
 		return field("acme_name", ErrACMEName)
+	}
+	return checkScopeRules(s)
+}
+
+func checkScopeRules(s Scope) error {
+	if len(s.Rules) == 0 {
+		return nil
+	}
+	if s.ACMEOnly {
+		return field("rules", ErrRulesWithACME)
+	}
+	if len(s.Rules) > MaxRules {
+		return field("rules", ErrTooManyRules)
+	}
+	for i, rule := range s.Rules {
+		_, base, _, err := ParseRulePattern(rule.Pattern)
+		if err != nil {
+			return &FieldError{Field: "rules", Err: ErrRulePattern, Index: i}
+		}
+		if len(rule.Types) == 0 || len(rule.Types) > MaxRuleTypes {
+			return &FieldError{Field: "rules", Err: ErrRuleTypes, Index: i}
+		}
+		for _, t := range rule.Types {
+			if !ValidRuleType(t) {
+				return &FieldError{Field: "rules", Err: ErrRuleTypes, Index: i}
+			}
+		}
+		if !s.AllZones && !slices.ContainsFunc(s.Zones, base.IsSubdomainOf) {
+			return &FieldError{Field: "rules", Err: ErrRuleZone, Index: i}
+		}
 	}
 	return nil
 }

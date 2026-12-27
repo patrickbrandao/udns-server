@@ -1,0 +1,16 @@
+# Static Traefik dynamic routing for udns-server (no Docker socket required).
+# Mounted read-only into the Traefik container at /etc/traefik/dynamic.yml.
+http:
+  routers:
+    udns:
+      rule: 'Host(`{{ env "UDNS_SERVER_NAME" }}`)'
+      entryPoints:
+        - websecure
+      service: udns
+      tls:
+        certResolver: letsencrypt
+  services:
+    udns:
+      loadBalancer:
+        servers:
+          - url: "http://udns:2080"

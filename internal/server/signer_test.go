@@ -562,8 +562,10 @@ type fakeStore struct {
 // apartGroup is a group that this server cannot reach.
 type apartGroup struct{}
 
-func (apartGroup) Received(time.Duration) bool            { return false }
-func (apartGroup) Served(store.Key, string) time.Duration { return 0 }
+func (apartGroup) Received(time.Duration) bool                                { return false }
+func (apartGroup) Served(store.Key, string) time.Duration                     { return 0 }
+func (apartGroup) Published(store.Key, string) time.Duration                  { return 0 }
+func (apartGroup) Unpublished(store.Key, string, store.Version) time.Duration { return 0 }
 
 func (f *fakeStore) Zones() *dns.Zones            { return f.zones }
 func (f *fakeStore) NotSigned() []store.NotSigned { return f.notSigned }

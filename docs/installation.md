@@ -22,9 +22,10 @@ queries, accepts edits, and synchronizes with every other server in a full mesh.
 | Service | Host default | Container default | Protocol | Exposure |
 |---|---|---|---|---|
 | Authoritative DNS | `53` | `2053` | UDP and TCP | Public (DNS resolvers) |
-| DNS over TLS ([DoT](dot-doh.md), optional) | `853` | `2853` | TCP | Public (DoT resolvers, when `dot.listen` is set) |
+| DNS over TLS ([DoT](dot-doh.md), optional) | `853` | `2853` | TCP | Public (DoT resolvers and XoT transfers, when `dot.listen` is set) |
+| DNS over QUIC ([DoQ](dot-doh.md), optional) | `853` | `2853` | UDP | Public (DoQ resolvers and XoQ transfers, when `doq.listen` is set; may share port `853`/`2853` with TCP DoT) |
 | HTTP (web/API/ACME HTTP-01/DoH behind proxy) | `80` | `2080` | TCP | Public if using ACME HTTP-01 or HTTP-to-HTTPS proxy; remote sign-in over plain HTTP is refused |
-| HTTPS (web/API/MCP/DoH `/dns-query`/ACME TLS-ALPN-01) | `443` | `2443` | TCP | Operators, API clients, MCP clients, DoH clients (when `doh.enabled: true`) |
+| HTTPS (web/API/MCP/DoH `/dns-query`/ACME TLS-ALPN-01) | `443` | `2443` | TCP and UDP | Operators, API/MCP clients, DoH clients (TCP for HTTP/1.1 & HTTP/2; UDP for QUIC/HTTP/3 when `doh.enabled` and `doh.http3` are active) |
 | Synchronization | `2054` | `2054` | TCP | **Restrict in firewall to other servers in the group** |
 | Metrics and health (`/metrics`, `/healthz`, `/readyz`) | `127.0.0.1:2055` | `127.0.0.1:2055` | TCP | **Loopback only** (unauthenticated) |
 
@@ -87,10 +88,10 @@ See [Docker](docker.md) for image details and the three production Compose examp
 - **Behind Traefik reverse proxy:** [deploy/examples/traefik/](../deploy/examples/traefik/README.md)
 - **Host networking (preserves DNS client IPs on Linux):** [deploy/examples/host-network/](../deploy/examples/host-network/README.md)
 
-Every production Compose example enforces the hardened limits of `specs/003` (`1` CPU, `256m` memory with no swap,
-`256` PIDs, `nofile` `4096`/`8192`, `read_only: true`, UID `10001`, `cap_drop: [ALL]`, `no-new-privileges:true`,
-`ipc: none`, zeroed IPC sysctls, `local` log driver with `3 x 10m` rotation) and requires all secrets via
-`${VAR:?message}` with no defaults.
+Every production Compose example enforces the hardened limits of `specs/003` across every service (`1` CPU, `256m`
+memory with no swap, `256` PIDs, `nofile` `4096`/`8192`, `read_only: true`, non-root UID `10001`, `cap_drop: [ALL]`,
+`no-new-privileges:true`, `ipc: none`, zeroed IPC sysctls, read-only `/dev/mqueue`, `local` log driver with `3 x 10m`
+rotation, and no Docker socket mount) and requires all secrets via `${VAR:?message}` with no defaults.
 
 ## First administrator and forming a group
 

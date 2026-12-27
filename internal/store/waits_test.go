@@ -552,3 +552,32 @@ func TestWildcardNSEdits(t *testing.T) {
 		t.Errorf("after delete still warned: %+v", res.Warnings)
 	}
 }
+
+func TestRememberedTTLsSnapshotAndDecay(t *testing.T) {
+	s := newServer(t)
+	var elapsed time.Duration
+	s.running = func() time.Duration { return elapsed }
+	highRR, err := dns.ParseRRset(name("hi."+testZone), dns.TypeA, 14400, []string{"192.0.2.1"}, name(testZone))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hiKey := RRsetKey(name(testZone), name("hi."+testZone), dns.TypeA)
+	b1 := s.commit(t, append(newZone(testZone), EditItem{Key: hiKey, Value: Value{RRset: &highRR}})...)
+	if s.HasRememberedTTLs() {
+		t.Fatal("fresh store should have no remembered TTLs")
+	}
+
+	// Deleting the 4h-TTL RRset records a remembered TTL above the zone's remaining TTLs.
+	s.after(time.Second).commit(t, EditItem{Key: hiKey, Base: b1.Version})
+	if !s.HasRememberedTTLs() {
+		t.Fatal("HasRememberedTTLs() = false after dropping 4h-TTL RRset")
+	}
+	if snaps := s.ttlSnapshot(); len(snaps) == 0 {
+		t.Fatal("ttlSnapshot returned empty after dropping 4h-TTL RRset")
+	}
+	// Advance monotonic clock past 4h -> ttlSnapshot deletes decayed entry and HasRememberedTTLs becomes false.
+	elapsed += 5 * time.Hour
+	if s.HasRememberedTTLs() {
+		t.Fatal("HasRememberedTTLs() = true after TTL fully decayed")
+	}
+}

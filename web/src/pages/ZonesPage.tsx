@@ -1,5 +1,6 @@
 import { Link, useSearchParams } from "react-router";
 import { api } from "../api/client";
+import type { ZoneKind } from "../api/types";
 import { usePages } from "../hooks/usePages";
 import { Page } from "../layout/Page";
 import { useAccount } from "../session/context";
@@ -12,6 +13,12 @@ import { Cell, HeaderCell, Row, Table } from "../ui/Table";
 import { Time } from "../ui/Timestamp";
 import { keyOf } from "../untrusted";
 import { zonePath } from "./zone/path";
+
+const kindLabels: Record<Exclude<ZoneKind, "primary">, string> = {
+  secondary: "Secondary",
+  catalog: "Catalog",
+  secondary_catalog: "Secondary catalog",
+};
 
 /** Zones the account can see, with search. */
 export function ZonesPage() {
@@ -71,7 +78,13 @@ export function ZonesPage() {
                   {zone.kind !== "primary" && (
                     <>
                       {" "}
-                      <Badge tone="neutral">{zone.kind.replace("_", " ")}</Badge>
+                      <Badge tone="neutral">{kindLabels[zone.kind]}</Badge>
+                    </>
+                  )}
+                  {zone.disabled === true && (
+                    <>
+                      {" "}
+                      <Badge tone="warning">Disabled</Badge>
                     </>
                   )}
                 </HeaderCell>

@@ -3,24 +3,43 @@
 Open source, authoritative-only DNS server in a single Go binary. Every server is independent, accepts changes and
 keeps a synchronized copy of all zones.
 
-> **Status:** `0.3.11` (phases F1–F7 of the [plan](specs/PLAN.md) complete). Multi-master synchronization, DNSSEC, ACME
-> DNS-01, self-ACME HTTPS, source-IP and GeoIP views, DNS over TLS (DoT), DNS over HTTPS (DoH), web interface, HTTP API,
-> MCP server, CLI, encrypted backups and production deployment tooling (systemd and Docker Compose) are implemented.
+> **Status:** `0.14.0` (phases F1–F17 of the [plan](specs/PLAN.md) complete). Multi-master synchronization, multi-algorithm
+> DNSSEC, ACME DNS-01, self-ACME HTTPS, source-IP/GeoIP/ECS views, Weighted Round Robin, DoT/DoH (HTTP/1.1, HTTP/2, HTTP/3)/DoQ,
+> Primary/Secondary zone transfers (AXFR/IXFR/NOTIFY/XoT/XoQ) and Catalog Zones, edge DNS firewall, universal zone
+> import/export, web interface, HTTP API, MCP server, CLI, pure-Go DNSTAP, encrypted backups and production deployment
+> tooling (systemd `Type=notify` and Docker Compose) are implemented.
 
 ## Features
 
-- Authoritative DNS over UDP and TCP for forward and reverse zones (in-project DNS implementation with no external DNS library), with per-source rate limiting against abuse ([DNS protocol](docs/dns.md))
-- [DNS over TLS (DoT) and DNS over HTTPS (DoH)](docs/dot-doh.md): RFC 7858 over TLS 1.2+ and RFC 8484 at `/dns-query` sharing the server's live TLS certificate
-- [Views and GeoIP](docs/views.md): split-horizon authoritative views matched by client source IP/CIDR and operator-provided GeoIP MMDB country database
-- [DNSSEC](docs/dnssec.md): ECDSA P-256 keys, automatic signing and renewal, guided key rollover, NSEC3 and NSEC
+- Authoritative DNS over UDP and TCP for forward and reverse zones (in-project DNS implementation with no external DNS
+  library), full active RFC RRtype coverage (including `DNAME`, `ZONEMD`, `SVCB`/`HTTPS` with auto-hints, `DSYNC`,
+  `HHIT`, `BRID`, `NXNAME`, and RFC 3597 `TYPEnnn`), EDNS extensions (`EDE` RFC 8914, `EXPIRE` RFC 7314, `Zone Version`
+  RFC 9660, `Report Channel` RFC 9567, `Padding` RFC 7830/8467), semantic Response Rate Limiting (RRL), edge DNS
+  firewall (`dns.firewall` silent drop by CIDR/QTYPE/QNAME), PROXY Protocol v1/v2, `confine-to-zone` isolation, and
+  Linux data-plane tuning (`SO_REUSEPORT`, `recvmmsg`/`sendmmsg`, `IP_FREEBIND`, `TCP_FASTOPEN`) ([DNS protocol](docs/dns.md))
+- [DNS over TLS (DoT), DNS over HTTPS (DoH) and DNS over QUIC (DoQ)](docs/dot-doh.md): RFC 7858 over TLS 1.2+, RFC 8484
+  at `/dns-query` over HTTP/1.1, HTTP/2 and HTTP/3 (RFC 9114 with `Alt-Svc`), and RFC 9250 over QUIC/UDP sharing the
+  server's live TLS certificate with zero-downtime hot-reload
+- [Views and GeoIP](docs/views.md): split-horizon authoritative views matched by client source IP/CIDR, operator-provided
+  GeoIP MMDB country database, opt-in privacy-truncated EDNS Client Subnet (ECS, RFC 7871) for public views, and
+  Weighted Round Robin (`A`/`AAAA`)
+- [DNSSEC](docs/dnssec.md): multi-algorithm CSK signing (`RSASHA256`, `RSASHA512`, `ECDSA P-256`, `ECDSA P-384`,
+  `Ed25519`, `Ed448`), DS SHA-256/SHA-384, automatic signing and renewal, guided CSK and algorithm rollover
+  (RFC 6781/7583), NSEC and incremental NSEC3, plus pre-signed zone serving for Secondary zones
+- [Zone transfers, Secondary zones and Catalog Zones](docs/transfers.md): AXFR, IXFR (with monotonic SOA serials and
+  negative fallback cache), DNS NOTIFY, XoT (RFC 9103 with pipelining), XoQ (RFC 9250), Secondary zones with SOA timer
+  clamping/jitter and ZONEMD validation, Update Forwarding, and Catalog Zones Producer/Consumer (RFC 9432 v2)
+- Zone productivity and automation: universal import/export (BIND RFC 1035 and Route 53, Cloudflare, GCP, Azure,
+  Technitium JSON), per-RRset comments, disable flags and `ExpiryTtl`, zone clone, zone aliases and templates, dynamic
+  Auto-PTR, granular DNS UPDATE policies, and HTTP DDNS
 - [Multi-server synchronization](docs/sync.md): full-mesh multi-master replication over TLS 1.3 with shared-secret authentication, hybrid logical clock ordering, zero-downtime secret rotation and rolling upgrades
 - [ACME DNS-01 and DNS UPDATE](docs/acme.md): automated `_acme-challenge` updates via scoped API tokens and RFC 2136 DNS UPDATE with TSIG
-- Server HTTPS/DoT certificates by PEM file (auto-reloaded) or built-in ACME (HTTP-01 and TLS-ALPN-01)
-- [HTTP API](docs/api.md) (OpenAPI 3.1 contract), embedded [web interface](docs/web-interface.md), [MCP server](docs/mcp.md) and [command line](docs/cli.md)
+- Server HTTPS/DoT/DoQ certificates by PEM file (auto-reloaded) or built-in ACME (HTTP-01 and TLS-ALPN-01)
+- [HTTP API](docs/api.md) (OpenAPI 3.1 contract, optional Unix domain socket), embedded [web interface](docs/web-interface.md), [MCP server](docs/mcp.md) and [command line](docs/cli.md) (`zone import/export/check/mem/resync/notify`, `completion bash|zsh`, pure-Go `sd_notify`)
 - [Accounts and access](docs/accounts.md): global `administrator` and zone-scoped `editor` and `viewer` roles, Argon2id passwords, web sessions and scoped API tokens
 - Zone history with dry-run comparison and point-in-time restoration ([Storage](docs/storage.md))
 - [Encrypted backups and restoration](docs/backup.md): daily AES-256-GCM backups locally and to S3-compatible storage, with single-zone and full-group recovery
-- [Operational logs, query logging and debug mode](docs/logs.md) plus Prometheus [metrics and health](docs/metrics.md)
+- [Operational logs, query logging and debug mode](docs/logs.md) (with NDJSON/CSV query-log export and pure-Go DNSTAP over Unix/TCP/TLS) plus Prometheus [metrics and health](docs/metrics.md) (with `inhibit_zero`)
 
 Recursion and caching are out of scope.
 

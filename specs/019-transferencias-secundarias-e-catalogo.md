@@ -29,15 +29,16 @@ O grupo de servidores `udns-server` mantém zonas primárias sincronizadas entre
 |---|---|---|---|
 | `primary` (padrão) | sim (API, Web, CLI, MCP, DNS UPDATE) | sim (lotes HLC) | sim (opcional, [006](006-dnssec.md)) |
 | `secondary` | não (exceto configuração da zona) | **não** — cada nó puxa do Primary externo | não (serve fielmente o recebido) |
-| `catalog` (Producer) | sim (membros e grupos) | sim (configuração e membros) | não (RFC 9432 §4) |
+| `catalog` (Producer) | apenas membros, grupos, `coo` e configuração (sem `DNS UPDATE`, edição direta de RRsets/views/restore/import ou `alias_of`/`template`/`auto_ptr`) | sim (configuração e membros) | não (RFC 9432 §4) |
 | `secondary_catalog` (Consumer) | não (exceto configuração e mapeamento de grupos) | **não** — cada nó puxa e aplica localmente | não |
 
 ### Papel Primary (transferência de saída)
 
 #### Protocolo e segurança
-- **Seguro por padrão:** qualquer consulta `AXFR` ou `IXFR` para uma zona sem `allow_transfer` configurado recebe `REFUSED` (com EDE `NotAuthoritative` / `Prohibited`).
+- **Seguro por padrão:** qualquer consulta `AXFR` ou `IXFR` para uma zona sem `allow_transfer` configurado (ou marcada com `disabled: true`) recebe `REFUSED` (com EDE `NotAuthoritative` / `Prohibited`). Zonas marcadas com `disabled: true` também pausam `DNS NOTIFY` (saída e entrada, respondendo `NOTAUTH` + `EDE NotAuthoritative`), `Update Forwarding` (recusado como zona não hospedada) e sincronização/reconciliação de `secondary` e `secondary_catalog` até serem reabilitadas.
 - **ACL `allow_transfer`:** lista de regras por zona especificando `cidrs` (IPv4/IPv6), `tsig_key_names` (opcionais ou obrigatórias por regra) e `transports` permitidos (`tcp`, `xot`, `xoq`).
   - Se a regra especificar chave TSIG, a mensagem de pedido e todas as mensagens da resposta streaming são assinadas com **TSIG (RFC 8945 §5.3.1)**, respeitando o limite máximo de 100 mensagens entre assinaturas (ou assinatura em cada mensagem).
+  - **Escopo e revogação de chaves TSIG:** toda chave TSIG referenciada em `allow_transfer`, `also_notify`, `primaries`, `allow_notify` ou `group_profiles` deve pertencer à própria zona (ou à zona `owner_catalog`, exclusivamente para membros `secondary` gerenciados por um `secondary_catalog` existente), não pode ter `acme_only: true` nem regras granulares (`rules`), e exige que a conta criadora esteja ativa com papel `>= Editor` na zona da chave ([013](013-acme-e-dns-update.md)). `POST /api/v1/zones` recusa qualquer referência a chave TSIG (`D-0067`) e somente `PUT /api/v1/zones/{zone}/transfer` aceita chaves TSIG sem restrição (`acme_only: false` e sem `rules`), recusando referências inválidas ou fora de escopo com `422 invalid_request` sem consultar chaves de outras zonas (evitando oráculo cross-zone). Em runtime, chaves revogadas respondem `NOTAUTH` (`BADKEY`), chaves `acme_only`, com `rules` ou de outra zona recebem `REFUSED` em pedidos de entrada (e não emitem `EDNS EXPIRE`), e operações de saída (`NOTIFY`, `SOA`, `AXFR`/`IXFR`) abortam antes de discar com erro genérico `"TSIG key unavailable for zone"`.
   - TCP/53 é permitido apenas quando explicitamente autorizado na ACL da zona.
   - **XoT (RFC 9103)** compartilha a porta TLS configurada (`dot.listen`, padrão `853` no host / `2853` no contêiner, ALPN `dot`), usando o certificado do servidor ([003](003-infraestrutura-e-operacao.md)) e suportando **pipelining e multiplexação** de múltiplas transferências simultâneas sobre a mesma conexão TLS (tanto como servidor quanto como cliente; refinamento F16, `D-0063`).
   - **XoQ (RFC 9250)** compartilha a porta QUIC configurada (`doq.listen`, padrão `853` UDP no host / `2853` UDP no contêiner, ALPN `doq`), usando um stream bidirecional por transferência com framing de 2 bytes por mensagem DNS (RFC 9250 §4.2).
@@ -68,7 +69,8 @@ O grupo de servidores `udns-server` mantém zonas primárias sincronizadas entre
 3. Ao receber **DNS NOTIFY (RFC 1996)** autorizado (`allow_notify` por CIDR e/ou TSIG), responde `NOERROR` e dispara imediatamente verificação de `SOA` e tentativa de **IXFR** (com fallback automático para **AXFR**). Quando um primary recusar IXFR com `NOTIMP`/`FORMERR`/`REFUSED` ou responder apenas em AXFR repetidamente, registra em **cache negativo IXFR→AXFR** em memória (TTL padrão `24h`, `transfer.ixfr_fallback_ttl`; refinamento F16, `D-0063`) para ir direto a AXFR nas próximas atualizações daquele `(zona, primary)`. NOTIFY de origem não autorizada recebe `REFUSED`.
 4. Se o refresh falhar em todos os primários, entra em ciclo de `SOA.Retry` (limitado a `[min_retry, max_retry]` com jitter) até conseguir atualizar ou até atingir `expire_at`.
 5. Ao atingir `expire_at` (limitado a `[min_expire, max_expire]`) sem renovação bem-sucedida, a zona é marcada como expirada e passa a responder `SERVFAIL` + EDE `Expired` até que uma transferência válida a restaure.
-6. A substituição do snapshot em memória da zona Secondary é atômica: qualquer erro de rede, truncamento, validação estrutural ou falha de `ZONEMD` descarta a transferência em curso e preserva o snapshot válido anterior.
+6. A substituição do snapshot em memória da zona Secondary é atômica: qualquer erro de rede, truncamento, estouro de `transfer.max_zone_size`, validação estrutural ou falha de `ZONEMD` descarta a transferência em curso e preserva o snapshot válido anterior.
+7. O teto `transfer.max_zone_size` (padrão `64MB`) limita simultaneamente: (i) o total de bytes recebidos no fio durante AXFR/IXFR, (ii) o volume descomprimido acumulado dos registros durante a leitura (abortando imediatamente em caso de amplificação via compressão DNS), (iii) o tamanho total resultante da zona durante e após a aplicação de deltas IXFR cumulativos, e (iv) a pegada estimada em memória do snapshot `*dns.Zone` construído antes da promoção.
 
 #### EDNS EXPIRE (RFC 7314)
 - **Como cliente (Secondary):** inclui a opção EDNS(0) código `9` (`EXPIRE`, vazia) em pedidos `SOA`, `AXFR` e `IXFR` aos primários configurados. Se o upstream devolver um valor `EXPIRE` (uint32 em segundos, caso o upstream seja outro secundário), calcula `expire_at = now + min(upstream_expire, SOA.Expire)`.
@@ -80,17 +82,28 @@ O grupo de servidores `udns-server` mantém zonas primárias sincronizadas entre
 - Em `enforce`, se `ZONEMD` estiver ausente ou inválido, a transferência é rejeitada (mantendo o snapshot anterior ou `SERVFAIL` se inicial) e o erro é registrado em logs, status e métricas.
 
 #### DNSSEC em Secondary
-- Zonas Secondary **não** possuem CSK local e **não** assinam nem re-assinam registros. Todos os registros DNSSEC recebidos (`DNSKEY`, `RRSIG`, `NSEC`, `NSEC3`, `NSEC3PARAM`, `CDS`, `CDNSKEY`, `ZONEMD`) são preservados e servidos fielmente conforme o snapshot transferido.
+- Zonas Secondary **não** possuem CSK local e **não** assinam nem re-assinam registros. Todos os registros DNSSEC recebidos (`DNSKEY`, `RRSIG`, `NSEC`, `NSEC3`, `NSEC3PARAM`, `CDS`, `CDNSKEY`, `ZONEMD`) são preservados e servidos fielmente conforme o snapshot transferido (incluindo após reinício do servidor).
+- No recebimento (`AXFR`/`IXFR`) e na persistência local (`local_secondary_rrset`), registros `RRSIG` são agrupados e persistidos por `(owner, covered_type)` (RFC 4034 §3.1), preservando o TTL original de cada tipo coberto e o orçamento de 32 KB por conjunto, tanto nas respostas quanto na re-exportação `AXFR` a terciários e na exportação BIND.
+- Ao construir o snapshot em memória, registros `RRSIG`, `NSEC` e `NSEC3` são separados da árvore principal `dns.Zone` e indexados em um índice imutável pré-assinado (`*dnssec.PresignedZone`) anexado à zona (sem overhead em zonas Secondary não assinadas):
+  - Consultas com `DO=1` recebem os `RRSIG`s recebidos para respostas positivas, adicionais e `SOA` negativo, provas `NSEC` ou `NSEC3` (incluindo `salt`, `iterations` limitadas a 150 conforme RFC 9276 §3.2 e flag **Opt-Out** conforme RFC 5155 §7.2) para `NXDOMAIN`, `NODATA`, expansão de wildcard e delegações inseguras, além de `DS` + `RRSIG(DS)` em delegações assinadas.
+  - Excluir `NSEC3` da árvore principal garante aderência à RFC 5155 §7.2.8: consultas cujo `QNAME` coincide com `<hash>.<zona>` respondem `NXDOMAIN` (ou expandem wildcard `*.<zona>`, se houver) com prova `NSEC3` válida, em vez de `NOERROR/NODATA`.
+  - A validação `ZONEMD` (RFC 8976) em zonas Secondary assinadas calcula o digest sobre todos os conjuntos transferidos (incluindo `RRSIG`, `NSEC` e `NSEC3`, exceto `ZONEMD` e `RRSIG(ZONEMD)`), e a pegada de memória do índice pré-assinado é contabilizada em `transfer.max_zone_size` e `udns_zone_memory_bytes`.
 - Rotas de edição de RRsets e gestão de DNSSEC na API/Web/MCP retornam erro `409 Conflict` (`zone_read_only`) para zonas Secondary.
 
 #### Update Forwarding (RFC 2136)
-- Configurável por zona `secondary` via `update_forwarding`: `disabled` (padrão) ou `enabled` com política explícita (`allow_cidrs`, `require_tsig`, `target_primary`, `transport` `tcp`/`dot`/`doq`, `timeout` padrão 5 s).
-- Quando `disabled`, qualquer `DNS UPDATE` para a zona Secondary recebe `REFUSED`.
+- Configurável por zona `secondary` via `update_forwarding`: `disabled` (padrão) ou `enabled` com política explícita (`allow_cidrs`, `require_tsig`, `target_primary`, `transport` `tcp`/`dot`/`doq`, `timeout` padrão 5 s). Para impedir relay aberto, ativar `enabled: true` exige ao menos um prefixo em `allow_cidrs` ou `require_tsig: true`.
+- Aplica-se exclusivamente a zonas `kind: secondary`. Mensagens `DNS UPDATE` direcionadas a zonas `secondary_catalog` nunca são encaminhadas (recebem `NOTAUTH`/`REFUSED`); o campo `update_forwarding` na raiz ou em `group_profiles` de um `secondary_catalog` atua apenas como perfil herdado pelas zonas membro `secondary`.
+- Enquanto o nó estiver aguardando a cópia inicial do grupo (`Waiting`), `ForwardUpdate` recusa com `SERVFAIL` + EDE `NotReady` sem encaminhar ao Primary.
+- Quando `disabled` (ou sem restrição de `allow_cidrs` nem `require_tsig`), qualquer `DNS UPDATE` para a zona Secondary recebe `REFUSED`.
 - Quando `enabled`:
-  1. Valida `allow_cidrs` (e, se configurado localmente, verifica a chave TSIG local; ou atua em modo *passthrough* de TSIG fim-a-fim quando a chave pertence apenas ao Primary externo).
-  2. Encaminha a mensagem `DNS UPDATE` ao Primary configurado usando o transporte escolhido (TCP, TLS ou QUIC), respeitando `timeout` e limite de concorrência.
-  3. Devolve ao cliente exatamente a resposta recebida do Primary (ou `SERVFAIL` + EDE `NetworkError` em falha de transporte/timeout).
-  4. Se a resposta do Primary for `NOERROR`, agenda imediatamente um ciclo de refresh (`IXFR`) na zona Secondary para refletir a atualização sem aguardar o próximo `NOTIFY`.
+  1. Valida `allow_cidrs` quando configurado.
+  2. Se a mensagem trouxer registro TSIG, valida estritamente o formato RFC 8945 §4.2 (`Class=ANY`, `TTL=0`, algoritmo sem compressão, RDATA íntegro, `Error=0` e MAC não vazio) antes de qualquer verificação ou encaminhamento, devolvendo `FORMERR` para TSIG malformado.
+  3. Quando `allow_cidrs` está vazio (`require_tsig: true` sem restrição de CIDR), exige verificação local bem-sucedida da chave TSIG — chaves desconhecidas são recusadas localmente com `NOTAUTH` (`BADKEY`), sem *passthrough* não autenticado. O modo *passthrough* de TSIG fim-a-fim para o Primary externo só é permitido quando a origem já foi autorizada por `allow_cidrs` e o nome da chave não existe no armazenamento local.
+  4. Chaves TSIG locais expiradas, sem material privado ou revogadas (conta desativada ou papel abaixo de `Editor`) nunca entram em *passthrough*: são verificadas localmente e recusadas com `NOTAUTH` (`BADKEY`).
+  5. Para toda chave TSIG verificada localmente, analisa o `DNS UPDATE` (RFC 2136) e valida integralmente seu escopo antes de encaminhar: pertencimento à zona alvo (`key.Zone == zone`), conta ativa com papel `>= Editor` e existência ativa da chave, restrições `acme_only`/`acme_name` e regras granulares `rules` (devolvendo `REFUSED` + EDE `Prohibited` assinado com TSIG em caso de violação).
+  6. Encaminha a mensagem `DNS UPDATE` ao Primary configurado usando o transporte escolhido (TCP, TLS ou QUIC), respeitando `timeout` e limite de concorrência.
+  7. Valida a resposta recebida do Primary (mensagem DNS íntegra com `QR=1`, `Opcode=UPDATE` e mesmo `ID` da requisição) e a devolve ao cliente, ou responde `SERVFAIL` + EDE `NetworkError` em falha de transporte, timeout ou resposta corrompida/incompatível.
+  8. Se a resposta válida do Primary for `NOERROR`, agenda imediatamente um ciclo de refresh (`IXFR`) na zona Secondary para refletir a atualização sem aguardar o próximo `NOTIFY`.
 
 ### Catalog Zones (RFC 9432 v2)
 
@@ -98,10 +111,12 @@ Implementação estritamente aderente à **RFC 9432 (versão 2)**, sem extensõe
 
 #### Producer (`kind: catalog`)
 - Zona especial cujo apex contém `SOA` (serial monotônico), `NS invalid.` (TTL 0) e `version.<cat>` com `TXT "2"`.
-- Cada zona membro é representada por `<unique-id>.zones.<cat>` com registro `PTR <member-zone-name>.`, onde `<unique-id>` é um identificador estável e único (hash/UUID em rótulo válido).
+- Cada zona membro é representada por `<unique-id>.zones.<cat>` com registro `PTR <member-zone-name>.`, onde `<unique-id>` é um rótulo único e estável; para novos membros criados sem `unique_id` explícito via `/api/v1/zones/{zone}/catalog-members` ou `SetCatalogMembers`, o servidor gera um identificador criptograficamente aleatório (`m` + 16 dígitos hexadecimais, 64 bits via `crypto/rand`, RFC 9432 §4.1), preservando de forma estável os `unique_id` já persistidos.
 - **Propriedade `group`:** `<unique-id>.zones.<cat>` pode possuir `group.<unique-id>.zones.<cat>` com `TXT "<group-name>"` para classificar perfis de replicação nos consumidores.
 - **Propriedade `coo` (Change of Ownership):** `coo.<cat>` com `PTR <new-catalog-name>.` suportada para migração ordenada de catálogo (RFC 9432 §4.2).
 - Servida aos secundários externos via AXFR/IXFR/XoT/XoQ + NOTIFY usando as mesmas ACLs `allow_transfer` e `also_notify`.
+- **Restrição a consultas DNS públicas (RFC 9432 §4 e §7):** zonas `catalog` ficam fora do índice de consultas públicas regulares e respondem **exclusivamente** a consultas `SOA` no ápice do catálogo (incluindo `EDNS EXPIRE` e assinatura TSIG quando solicitados) quando a origem, a chave TSIG e o transporte são autorizados pela ACL `allow_transfer` da própria zona. Qualquer outra consulta regular (UDP, TCP, DoT, DoH ou DoQ) — qualquer `QTYPE != SOA`, subdomínios como `version.<cat>`, `coo.<cat>`, `<uid>.zones.<cat>` e `group.<uid>.zones.<cat>`, ou origens/chaves/transportes fora de `allow_transfer` — recebe `REFUSED` (`EDE NotAuthoritative`), ou cai na zona pública pai quando o catálogo é subdomínio de uma zona hospedada, sem expor dados do catálogo.
+- **Restrições de `ZoneKind` e conformidade RFC 9432:** zonas `catalog` são gerenciadas exclusivamente por `/api/v1/zones/{zone}/catalog-members` (preservando `/transfer`, `/tsig-keys`, `/notify`, `/export`, `/clone`, opções não-roteamento `disabled`/`query_log`/`confine_to_zone`/`report_channel` e exclusão da zona). Elas recusam `DNS UPDATE` (RFC 2136) com `REFUSED` mesmo quando assinado por chave TSIG válida da própria zona usada em `allow_transfer`/`also_notify`, recusam assinatura DNSSEC local (`EnableDNSSEC`, `ConfirmDS`, `RollDNSSECKey`, `SetDenial` bloqueados em `Store.ChangeDNSSEC`, `Signer`, API e Web UI; apenas desativação/limpeza de chaves legadas pré-existentes permanece permitida), recusam edição direta de RRsets, lotes, named views, importação e restauração (`409 zone_read_only` na API e MCP), e não permitem configurar `alias_of`, `template` nem `auto_ptr`.
 
 #### Consumer (`kind: secondary_catalog`)
 - Configurada como zona de catálogo secundária apontando para um ou mais `primaries` externos (TCP/XoT/XoQ + TSIG + NOTIFY), mais um **perfil padrão de membro** e um **mapa opcional `group_profiles`** (`group-name -> perfil de primaries/protocolo/TSIG/ZONEMD/update_forwarding`).
@@ -122,7 +137,7 @@ Implementação estritamente aderente à **RFC 9432 (versão 2)**, sem extensõe
   - `POST /api/v1/zones/{zone}/notify` dispara `NOTIFY` manual em zonas `primary`/`catalog` (papel mínimo: editor).
   - Rotas de membros de Catalog Producer em `/api/v1/zones/{zone}/catalog-members`.
 - **CLI ([016](016-configuracao-e-cli.md)):** `zone resync <zona>` e `zone notify <zona>`.
-- **Configuração ([016](016-configuracao-e-cli.md)):** `transfer.max_concurrent` (padrão `16`), `transfer.timeout` (padrão `30s`), `transfer.max_zone_size` (padrão `64MB`), `retention.ixfr_min` (padrão `24h`).
+- **Configuração ([016](016-configuracao-e-cli.md)):** `transfer.max_concurrent` (padrão `16`), `transfer.timeout` (padrão `30s`), `transfer.max_zone_size` (padrão `64MB` — limita bytes no fio, registros descomprimidos durante a leitura, estado IXFR acumulado e pegada em memória da zona resultante), `retention.ixfr_min` (padrão `24h`).
 - **Métricas ([014](014-logs-e-metricas.md)):** contadores e gauges `udns_xfr_out_total{protocol,type,result}`, `udns_xfr_in_total{protocol,type,result}`, `udns_notify_sent_total{result}`, `udns_secondary_expire_seconds`, `udns_catalog_members`, `udns_update_forwarded_total{result}`.
 
 ## Dados
@@ -152,4 +167,4 @@ Implementação estritamente aderente à **RFC 9432 (versão 2)**, sem extensõe
 
 ## Decisões relacionadas
 
-D-0003, D-0008, D-0024, D-0055, D-0061, D-0062, D-0063
+D-0003, D-0008, D-0024, D-0055, D-0061, D-0062, D-0063, D-0067, D-0068

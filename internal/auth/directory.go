@@ -71,17 +71,24 @@ type permissionData struct {
 	Role Role `json:"role"`
 }
 
+// tokenRuleData is the persisted JSON form of one granular access rule on a token (F11, D-0057).
+type tokenRuleData struct {
+	Pattern string   `json:"pattern"`
+	Types   []string `json:"types"`
+}
+
 // tokenData is the value of a token in the store. Its private part is the SHA-256 of its value, which
 // has 256 random bits: a slow hash would add nothing.
 type tokenData struct {
-	Name      string     `json:"name"`
-	Role      Role       `json:"role"`
-	AllZones  bool       `json:"all_zones"` // apart from Zones, so that a list that is missing is not all of them
-	Zones     []string   `json:"zones"`
-	ACMEOnly  bool       `json:"acme_only"`
-	ACMEName  string     `json:"acme_name"`
-	CreatedAt time.Time  `json:"created_at"`
-	ExpiresAt *time.Time `json:"expires_at"`
+	Name      string          `json:"name"`
+	Role      Role            `json:"role"`
+	AllZones  bool            `json:"all_zones"` // apart from Zones, so that a list that is missing is not all of them
+	Zones     []string        `json:"zones"`
+	ACMEOnly  bool            `json:"acme_only"`
+	ACMEName  string          `json:"acme_name"`
+	Rules     []tokenRuleData `json:"rules,omitempty"`
+	CreatedAt time.Time       `json:"created_at"`
+	ExpiresAt *time.Time      `json:"expires_at"`
 }
 
 // account is an account as the store has it. What is secret is in config.Secret here too: fmt goes
@@ -345,6 +352,33 @@ func (data *tokenData) scope() (Scope, bool) {
 			return Scope{}, false
 		}
 		s.ACMEName = name.Lower()
+	}
+	if len(data.Rules) > 0 {
+		if data.ACMEOnly || len(data.Rules) > MaxRules {
+			return Scope{}, false
+		}
+		rules := make([]Rule, 0, len(data.Rules))
+		for _, r := range data.Rules {
+			canon, _, _, err := ParseRulePattern(r.Pattern)
+			if err != nil || len(r.Types) == 0 || len(r.Types) > MaxRuleTypes {
+				return Scope{}, false
+			}
+			types := make([]dns.Type, 0, len(r.Types))
+			for _, ts := range r.Types {
+				t, err := dns.ParseType(ts)
+				if err != nil || !ValidRuleType(t) {
+					return Scope{}, false
+				}
+				if !slices.Contains(types, t) {
+					types = append(types, t)
+				}
+			}
+			if len(types) == 0 {
+				return Scope{}, false
+			}
+			rules = append(rules, Rule{Pattern: canon, Types: types})
+		}
+		s.Rules = rules
 	}
 	return s, true
 }

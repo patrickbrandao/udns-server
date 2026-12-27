@@ -54,17 +54,12 @@ _udns_server() {
             group)      COMPREPLY=( $(compgen -W "secret" -- "${cur}") ); return 0 ;;
             query-log)  COMPREPLY=( $(compgen -W "on off" -- "${cur}") ); return 0 ;;
             server)     COMPREPLY=( $(compgen -W "remove" -- "${cur}") ); return 0 ;;
-            zone)       COMPREPLY=( $(compgen -W "check mem resync notify" -- "${cur}") ); return 0 ;;
-            serve)      COMPREPLY=( $(compgen -W "--config -h --help" -- "${cur}") ); return 0 ;;
-            status)     COMPREPLY=( $(compgen -W "--config --json -h --help" -- "${cur}") ); return 0 ;;
-            healthcheck) COMPREPLY=( $(compgen -W "--config --json -h --help" -- "${cur}") ); return 0 ;;
-            version)    COMPREPLY=( $(compgen -W "--json -h --help" -- "${cur}") ); return 0 ;;
-            licenses)   COMPREPLY=( $(compgen -W "-h --help" -- "${cur}") ); return 0 ;;
+            zone)       COMPREPLY=( $(compgen -W "import export check mem resync notify" -- "${cur}") ); return 0 ;;
         esac
     fi
 
     case "${prev}" in
-        --config)
+        --config|--output)
             COMPREPLY=( $(compgen -f -- "${cur}") )
             return 0
             ;;
@@ -78,7 +73,40 @@ _udns_server() {
             ;;
     esac
 
+    case "${cmd}" in
+        serve)
+            COMPREPLY=( $(compgen -W "--config -h --help" -- "${cur}") )
+            return 0
+            ;;
+        status)
+            COMPREPLY=( $(compgen -W "--config --json -h --help" -- "${cur}") )
+            return 0
+            ;;
+        healthcheck)
+            COMPREPLY=( $(compgen -W "--config --timeout --json -h --help" -- "${cur}") )
+            return 0
+            ;;
+        version)
+            COMPREPLY=( $(compgen -W "--json -h --help" -- "${cur}") )
+            return 0
+            ;;
+        licenses)
+            COMPREPLY=( $(compgen -W "-h --help" -- "${cur}") )
+            return 0
+            ;;
+    esac
+
     case "${cmd}:${sub}" in
+        zone:import)
+            if [[ "${cur}" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--config --zone --format --overwrite --dry-run --json -h --help" -- "${cur}") )
+            else
+                COMPREPLY=( $(compgen -f -- "${cur}") )
+            fi
+            ;;
+        zone:export)
+            COMPREPLY=( $(compgen -W "--config --output --json -h --help" -- "${cur}") )
+            ;;
         zone:check)
             if [[ "${cur}" == -* ]]; then
                 COMPREPLY=( $(compgen -W "--zone --format --json -h --help" -- "${cur}") )
@@ -94,23 +122,42 @@ _udns_server() {
             fi
             ;;
         zone:resync|zone:notify)
-            COMPREPLY=( $(compgen -W "--config --json -h --help" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "--config --timeout --json -h --help" -- "${cur}") )
             ;;
         config:check)
             COMPREPLY=( $(compgen -W "--config --json -h --help" -- "${cur}") )
             ;;
-        backup:create|backup:list|backup:verify|backup:restore)
+        group:secret)
+            COMPREPLY=( $(compgen -W "--json -h --help" -- "${cur}") )
+            ;;
+        backup:create|backup:list)
+            COMPREPLY=( $(compgen -W "--config --json -h --help" -- "${cur}") )
+            ;;
+        backup:verify)
             if [[ "${cur}" == -* ]]; then
                 COMPREPLY=( $(compgen -W "--config --json -h --help" -- "${cur}") )
             else
                 COMPREPLY=( $(compgen -f -- "${cur}") )
             fi
             ;;
-        query-log:on|debug:on)
-            COMPREPLY=( $(compgen -W "--config --for --zone --json -h --help" -- "${cur}") )
+        backup:restore)
+            if [[ "${cur}" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--config --new-group --zone --force --json -h --help" -- "${cur}") )
+            else
+                COMPREPLY=( $(compgen -f -- "${cur}") )
+            fi
             ;;
-        query-log:off|debug:off|admin:reset-password|server:remove)
+        query-log:on)
+            COMPREPLY=( $(compgen -W "--config --zone --hours --json -h --help" -- "${cur}") )
+            ;;
+        query-log:off)
             COMPREPLY=( $(compgen -W "--config --zone --json -h --help" -- "${cur}") )
+            ;;
+        debug:on)
+            COMPREPLY=( $(compgen -W "--config --hours --json -h --help" -- "${cur}") )
+            ;;
+        debug:off|admin:reset-password|server:remove)
+            COMPREPLY=( $(compgen -W "--config --json -h --help" -- "${cur}") )
             ;;
     esac
     return 0
@@ -164,7 +211,23 @@ _udns_server() {
                 'restore:restore a backup into a new group or a single zone'
             )
             if (( CURRENT == 3 )); then _describe -t commands 'backup subcommand' subcmds; return; fi
-            _arguments '--config[configuration file]:file:_files' '--json[print as JSON]' '*:file:_files'
+            case "$words[3]" in
+                create|list)
+                    _arguments '--config[configuration file]:file:_files' '--json[print as JSON]'
+                    ;;
+                verify)
+                    _arguments '--config[configuration file]:file:_files' '--json[print as JSON]' '*:file:_files'
+                    ;;
+                restore)
+                    _arguments \
+                        '--config[configuration file]:file:_files' \
+                        '--new-group[restore all data into a fresh group]' \
+                        '--zone[zone to restore]:zone:' \
+                        '--force[overwrite existing data in data_dir]' \
+                        '--json[print as JSON]' \
+                        '*:file:_files'
+                    ;;
+            esac
             ;;
         completion)
             local -a shells=('bash:Bash completion script' 'zsh:Zsh completion script')
@@ -178,16 +241,35 @@ _udns_server() {
         debug)
             local -a subcmds=('on:enable temporary debug logging' 'off:disable debug logging')
             if (( CURRENT == 3 )); then _describe -t commands 'debug subcommand' subcmds; return; fi
-            _arguments '--config[configuration file]:file:_files' '--for[duration]:duration:' '--json[print as JSON]'
+            case "$words[3]" in
+                on)
+                    _arguments '--config[configuration file]:file:_files' '--hours[duration in hours (1..72)]:hours:' '--json[print as JSON]'
+                    ;;
+                off)
+                    _arguments '--config[configuration file]:file:_files' '--json[print as JSON]'
+                    ;;
+            esac
             ;;
         group)
             local -a subcmds=('secret:generate a new group secret')
-            if (( CURRENT == 3 )); then _describe -t commands 'group subcommand' subcmds; fi
+            if (( CURRENT == 3 )); then _describe -t commands 'group subcommand' subcmds; return; fi
+            case "$words[3]" in
+                secret)
+                    _arguments '--json[print as JSON]'
+                    ;;
+            esac
             ;;
         query-log)
             local -a subcmds=('on:enable DNS query logging' 'off:disable DNS query logging')
             if (( CURRENT == 3 )); then _describe -t commands 'query-log subcommand' subcmds; return; fi
-            _arguments '--config[configuration file]:file:_files' '--for[duration]:duration:' '--zone[zone name]:zone:' '--json[print as JSON]'
+            case "$words[3]" in
+                on)
+                    _arguments '--config[configuration file]:file:_files' '--zone[zone name]:zone:' '--hours[duration in hours (1..72)]:hours:' '--json[print as JSON]'
+                    ;;
+                off)
+                    _arguments '--config[configuration file]:file:_files' '--zone[zone name]:zone:' '--json[print as JSON]'
+                    ;;
+            esac
             ;;
         server)
             local -a subcmds=('remove:remove a server from the group')
@@ -196,6 +278,8 @@ _udns_server() {
             ;;
         zone)
             local -a subcmds=(
+                'import:import DNS records into a zone from BIND or cloud JSON'
+                'export:export a zone as a BIND zone file'
                 'check:validate a zone or import file offline'
                 'mem:estimate memory usage for a zone or file'
                 'resync:trigger an immediate refresh/AXFR for a secondary zone'
@@ -203,6 +287,23 @@ _udns_server() {
             )
             if (( CURRENT == 3 )); then _describe -t commands 'zone subcommand' subcmds; return; fi
             case "$words[3]" in
+                import)
+                    _arguments \
+                        '--config[configuration file]:file:_files' \
+                        '--zone[zone origin name]:zone:' \
+                        '--format[input format]:format:(auto bind route53 cloudflare gcp azure technitium)' \
+                        '--overwrite[replace all non-apex records with imported ones]' \
+                        '--dry-run[validate without writing]' \
+                        '--json[print as JSON]' \
+                        '*:zone file:_files'
+                    ;;
+                export)
+                    _arguments \
+                        '--config[configuration file]:file:_files' \
+                        '--output[output file path]:file:_files' \
+                        '--json[print as JSON]' \
+                        '*:zone:'
+                    ;;
                 check)
                     _arguments \
                         '--zone[zone origin name]:zone:' \
@@ -221,15 +322,18 @@ _udns_server() {
                         '*:zone or file:_files'
                     ;;
                 resync|notify)
-                    _arguments '--config[configuration file]:file:_files' '--json[print as JSON]' '*:zone:'
+                    _arguments '--config[configuration file]:file:_files' '--timeout[operation timeout]:duration:' '--json[print as JSON]' '*:zone:'
                     ;;
             esac
             ;;
         serve)
             _arguments '--config[configuration file]:file:_files'
             ;;
-        status|healthcheck)
+        status)
             _arguments '--config[configuration file]:file:_files' '--json[print as JSON]'
+            ;;
+        healthcheck)
+            _arguments '--config[configuration file]:file:_files' '--timeout[answer timeout]:duration:' '--json[print as JSON]'
             ;;
         version)
             _arguments '--json[print as JSON]'

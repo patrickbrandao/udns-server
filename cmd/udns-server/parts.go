@@ -7,6 +7,7 @@ import (
 	stdlog "log"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -48,6 +49,10 @@ func (s *server) parts() []part {
 	} else if s.cfg.DNS.Listen == "" && s.cfg.DoQ.Listen != "" {
 		dnsPart = part{"cannot start the DoQ service", "doq.listen", s.startDNS}
 	}
+	httpPart := part{"cannot start the HTTP service", "http.listen", s.startHTTP}
+	if s.cfg.HTTP.Listen == "" && s.cfg.HTTP.UnixSocket != "" {
+		httpPart = part{"cannot start the HTTP service", "http.unix_socket", s.startHTTP}
+	}
 	return []part{
 		// Before the others, so that /healthz and /readyz answer while the zones are read.
 		{"cannot start the metrics endpoint", "metrics.listen", s.startMetrics},
@@ -67,7 +72,7 @@ func (s *server) parts() []part {
 		certPart,
 		// After the database, what answers from it.
 		dnsPart,
-		{"cannot start the HTTP service", "http.listen", s.startHTTP},
+		httpPart,
 		{"cannot start the HTTPS service", "https.listen", s.startHTTPS},
 		{"cannot open the local socket", "data_dir", s.startLocal},
 	}
@@ -90,6 +95,7 @@ type database interface {
 	api.Store
 	FirstCopyDone() bool
 	MarkFirstCopyDone(ctx context.Context) error
+	PurgeExpiredRRsets(ctx context.Context, now time.Time) (int, error)
 	ZoneQueryLogActive(zone dns.Name) bool
 	Warnings() []string
 	Close() error
@@ -116,7 +122,6 @@ func (s *server) startMetrics(ctx context.Context) error {
 		metrics.ProcessCollector(s.start),
 		&s.health,
 		metrics.LogCollector(s.logger.Stats),
-		metrics.EditsCollector(s.editStats),
 	)
 	if s.cfg.Metrics.Listen == "" {
 		return nil
@@ -160,6 +165,9 @@ func (s *server) openDatabase(ctx context.Context) error {
 		return err
 	}
 	s.db = &trackedDatabase{database: db, edits: &s.edits, onChange: s.onStoreChange}
+	// Register EditsCollector only after s.db is set so Registry.Register/Gather establishes
+	// a happens-before edge with s.editStats reads on /metrics.
+	s.registry.Register(metrics.EditsCollector(s.editStats))
 	for _, w := range db.Warnings() {
 		s.logger.Warn("database warning", ulog.String("warning", w))
 	}
@@ -196,7 +204,7 @@ func (s *server) startDNS(ctx context.Context) error {
 	if s.cfg.DNS.Listen == "" && s.cfg.DoT.Listen == "" && s.cfg.DoQ.Listen == "" && !s.cfg.DoH.Enabled {
 		return nil
 	}
-	tsigKeys := newTSIGKeyLookup(s.db, &s.health, s.sys.now, s.logger)
+	tsigKeys := newTSIGKeyLookup(s.db, s.auth, &s.health, s.sys.now, s.logger)
 	if err := tsigKeys.Start(ctx); err != nil {
 		return err
 	}
@@ -207,6 +215,7 @@ func (s *server) startDNS(ctx context.Context) error {
 		tm = dnsserver.NewTransferManager(dnsserver.TransferOptions{
 			Store:           rawStore,
 			Keys:            tsigKeys,
+			Auth:            s.auth,
 			Logger:          s.logger,
 			MaxConcurrent:   s.cfg.Transfer.MaxConcurrent,
 			Timeout:         s.cfg.Transfer.Timeout,
@@ -223,10 +232,7 @@ func (s *server) startDNS(ctx context.Context) error {
 		tm.Start(context.WithoutCancel(ctx))
 		s.transfers = tm
 		s.registry.Register(metrics.TransferCollector(tm.Stats))
-		s.listeners = append(s.listeners, listener{"zone transfers", func(context.Context) error {
-			tm.Close()
-			return nil
-		}})
+		s.listeners = append(s.listeners, listener{"zone transfers", tm.Shutdown})
 	}
 	fw, err := dnsserver.CompileFirewall(s.cfg.DNS.Firewall)
 	if err != nil {
@@ -236,6 +242,7 @@ func (s *server) startDNS(ctx context.Context) error {
 		Source:            answeredZones{s.db, &s.health},
 		Logger:            s.logger,
 		Keys:              tsigKeys,
+		Auth:              s.auth,
 		Update:            dnsserver.NewUpdateHandler(s.db, s.auth, s.logger),
 		Transfers:         tm,
 		GeoIP:             s.geoip,
@@ -272,6 +279,7 @@ func (s *server) startDNS(ctx context.Context) error {
 		RateLimitNetwork:   s.cfg.DNS.RateLimitNetwork,
 		RateLimitExempt:    s.cfg.DNS.RateLimitExempt,
 		ProxyProtocol:      s.cfg.DNS.ProxyProtocol,
+		Firewall:           fw,
 		ReusePort:          s.cfg.DNS.ReusePort,
 		UDPBatchSize:       s.cfg.DNS.UDPBatchSize,
 		IPFreebind:         s.cfg.DNS.IPFreebind,
@@ -316,6 +324,9 @@ func (s *server) reloadDNS(cfg *config.Config) {
 			s.logger.Error("dns.firewall not reloaded; keeping the current rules", ulog.String("error", err.Error()))
 		} else {
 			s.responder.SetFirewall(fw)
+			if s.dnsListener != nil {
+				s.dnsListener.SetFirewall(fw)
+			}
 		}
 		s.responder.SetConfineToZone(cfg.DNS.ConfineToZone)
 		s.responder.SetReportChannel(cfg.DNS.ReportChannel)
@@ -345,6 +356,12 @@ func (s *server) startParts(ctx context.Context) (*part, error) {
 // only has values: each step has a limit of its own.
 func (s *server) stop(ctx context.Context) {
 	s.health.SetReady(false)
+	s.waitBgMu.Lock()
+	cancelWait := s.waitBgCancel
+	s.waitBgMu.Unlock()
+	if cancelWait != nil {
+		cancelWait()
+	}
 	if s.syncListener != nil {
 		_ = s.syncListener.Close()
 		s.syncListener = nil
@@ -352,6 +369,18 @@ func (s *server) stop(ctx context.Context) {
 	lctx, cancel := context.WithTimeout(ctx, listenersTimeout)
 	defer cancel()
 	var wg sync.WaitGroup
+	wg.Go(func() {
+		bgDone := make(chan struct{})
+		go func() {
+			s.waitBgWG.Wait()
+			close(bgDone)
+		}()
+		select {
+		case <-bgDone:
+		case <-lctx.Done():
+			s.logger.Warn("background maintenance did not stop in time")
+		}
+	})
 	for _, l := range s.listeners {
 		wg.Go(func() {
 			if err := l.stop(lctx); err != nil {
@@ -406,6 +435,9 @@ func (s *server) reason(err error) string {
 		text = strings.TrimPrefix(text, "data folder "+dir+": ")
 	}
 	if e, ok := errors.AsType[*fs.PathError](err); ok && filepath.IsAbs(e.Path) {
+		text = strings.Replace(text, e.Error(), e.Op+": "+e.Err.Error(), 1)
+	}
+	if e, ok := errors.AsType[*os.LinkError](err); ok && (filepath.IsAbs(e.Old) || filepath.IsAbs(e.New)) {
 		text = strings.Replace(text, e.Error(), e.Op+": "+e.Err.Error(), 1)
 	}
 	if e, ok := errors.AsType[*net.OpError](err); ok {

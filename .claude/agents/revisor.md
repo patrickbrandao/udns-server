@@ -12,7 +12,7 @@ Revisão das entregas, testes de ponta a ponta, comparação, carga e verificaç
 
 ## Pode alterar
 
-- `test/`, `scripts/`, `.githooks/`, `Makefile`, `.golangci.yml` e tarefas novas em `tasks/`
+- `test/`, `scripts/`, `.githooks/`, `Makefile`, `.golangci.yml` e tarefas novas em `tasks/open/`
 - As páginas de `docs/` da própria área
 - Arquivos comuns (specs/002), só quando a tarefa os lista em `arquivos`
 

@@ -3,6 +3,7 @@ package dns
 import (
 	"bytes"
 	"errors"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strconv"
@@ -654,6 +655,51 @@ func TestBuilderAllocations(t *testing.T) {
 		}); n != 0 {
 			t.Errorf("limit %d: %v allocations, want none", limit, n)
 		}
+	}
+}
+
+func TestBuilderEDNSInlineReportChannel(t *testing.T) {
+	// Maximum RFC 9567 report-channel name (255 B wire -> 259 B option) plus ECS (8 B),
+	// EXPIRE (8 B), ZONEVERSION (10 B) in opt2 and EDE (6 B) in opt1 (~291 B total)
+	// must fit inside Builder.ednsInline without ErrOptions or heap allocations.
+	agent, err := ParseName(
+		strings.Repeat("a", 63) + "." +
+			strings.Repeat("b", 63) + "." +
+			strings.Repeat("c", 63) + "." +
+			strings.Repeat("d", 61) + ".",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if agent.Len() != 255 {
+		t.Fatalf("agent wire len = %d, want 255", agent.Len())
+	}
+	opt1 := Options{0, 15, 0, 2, 0, byte(EDENotReady)}
+	var opt2 []byte
+	opt2 = (ECS{Family: 1, SourcePrefix: 24, ScopePrefix: 24, Addr: netip.MustParseAddr("192.0.2.0")}).AppendWire(opt2)
+	opt2 = AppendExpireWire(opt2, true, 3600)
+	opt2 = AppendZoneVersionSOASerialWire(opt2, 2, 12345)
+	opt2 = AppendReportChannelWire(opt2, agent)
+	if len(opt2) <= 192 {
+		t.Fatalf("expected combined opt2 > 192 B, got %d", len(opt2))
+	}
+
+	b := new(Builder)
+	buf := make([]byte, 1232)
+	q := Question{Name: mustName(t, "www.example."), Type: TypeA, Class: ClassIN}
+	if n := testing.AllocsPerRun(50, func() {
+		b.Reset(buf, Header{ID: 1, Response: true, Authoritative: true})
+		if err := b.SetEDNSInline(1232, true, opt1, opt2); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.AddQuestion(q); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.Finish(); err != nil {
+			t.Fatal(err)
+		}
+	}); n != 0 {
+		t.Fatalf("SetEDNSInline with max report_channel allocated %v times, want 0", n)
 	}
 }
 

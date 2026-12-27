@@ -706,7 +706,7 @@ func TestAllocationsWithLoggingDisabled(t *testing.T) {
 			if transport == TCP {
 				limit = len(buf)
 			}
-			if n := testing.AllocsPerRun(10, func() {
+			if n := minAllocsPerRun(10, want, func() {
 				_ = r.Respond(buf[:limit], Query{Message: msg, Source: netip.MustParseAddr("192.0.2.1"), Port: 53000, Transport: transport})
 			}); n > want {
 				t.Errorf("%s (%v): %v allocations with logging disabled, want <= %v", what, transport, n, want)

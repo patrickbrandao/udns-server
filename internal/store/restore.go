@@ -151,6 +151,16 @@ func (s *Store) restore(ctx context.Context, r Restore, dry bool) (Restoration, 
 		if !alive {
 			return nil, fmt.Errorf("%s: %w", r.Zone, ErrNotFound)
 		}
+		defZone := zone
+		if r.Zone.View != "" {
+			defZone, err = e.load(ZoneKey(r.Zone.Zone))
+			if err != nil {
+				return nil, err
+			}
+		}
+		if kind := NormalizeZoneKind(ParseZoneData(defZone.value).Kind); kind != ZoneKindPrimary {
+			return nil, fmt.Errorf("%s (%s): %w", r.Zone, kind, ErrZoneReadOnly)
+		}
 		if out.out.Newest = zone.newest; !dry && r.Newest != zone.newest {
 			return nil, e.zoneConflict(r.Zone)
 		}
@@ -442,7 +452,11 @@ func (r *restorer) name(name dns.Name, targets []target) (items []EditItem, err 
 			if err != nil {
 				return nil, err
 			}
-			if bytes.Equal(want, now.value) {
+			wantMeta, err := t.value.encodeMeta(t.key)
+			if err != nil {
+				return nil, err
+			}
+			if bytes.Equal(want, now.value) && wantMeta == now.meta {
 				continue
 			}
 		}

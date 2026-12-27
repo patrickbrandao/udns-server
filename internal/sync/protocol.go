@@ -83,6 +83,7 @@ type msgHave struct {
 	Summary        map[string]uint64 `json:"summary"`
 	MissingPrivate []string          `json:"missing_private,omitempty"`
 	Served         []servedKey       `json:"served,omitempty"`
+	Published      *[]servedKey      `json:"published,omitempty"`
 	State          State             `json:"state,omitempty"`
 	Waiting        bool              `json:"waiting,omitempty"`
 }
@@ -125,6 +126,7 @@ func encodeFrame(msgType string, body any) ([]byte, error) {
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(wireEnvelope{Type: msgType, Body: raw}); err != nil {
+		clear(buf.Bytes())
 		return nil, err
 	}
 	frame := buf.Bytes()
@@ -133,9 +135,11 @@ func encodeFrame(msgType string, body any) ([]byte, error) {
 	}
 	payloadLen := len(frame) - 4
 	if payloadLen == 0 {
+		clear(frame)
 		return nil, errFrameEmpty
 	}
 	if payloadLen > store.MaxWireMessageSize {
+		clear(frame)
 		return nil, fmt.Errorf("%w: %d bytes", errFrameTooLarge, payloadLen)
 	}
 	binary.BigEndian.PutUint32(frame[:4], uint32(payloadLen)) //nolint:gosec // G115: payloadLen <= 4 MiB
@@ -167,6 +171,7 @@ func readFrameMax(r io.Reader, maxSize uint32) (wireEnvelope, int, error) {
 		return wireEnvelope{}, 0, fmt.Errorf("%w: %d bytes (limit %d)", errFrameTooLarge, size, maxSize)
 	}
 	buf := make([]byte, size)
+	defer clear(buf)
 	if _, err := io.ReadFull(r, buf); err != nil {
 		return wireEnvelope{}, 0, err
 	}

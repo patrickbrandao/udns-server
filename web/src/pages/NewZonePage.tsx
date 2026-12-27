@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { api, fieldError } from "../api/client";
+import type { NewZones, PrimaryEndpointInput, ZoneKind } from "../api/types";
 import { contactName } from "../dns/mailbox";
 import { nameError } from "../dns/names";
 import { useAction } from "../hooks/useAction";
@@ -8,38 +9,146 @@ import { Page } from "../layout/Page";
 import { ChangeError } from "../ui/Async";
 import { Button } from "../ui/Button";
 import { Data } from "../ui/Data";
-import { TextField } from "../ui/fields";
+import { SelectField, TextField } from "../ui/fields";
 import { useNotify } from "../ui/notifications";
 import { useUnsaved } from "../ui/unsaved";
 import { checkAuthority, splitNames } from "./authority";
 import { AuthorityFields } from "./AuthorityFields";
 import { zonePath } from "./zone/path";
 
+interface PrimaryDraft {
+  id: number;
+  address: string;
+  port: string;
+  transport: "tcp" | "dot" | "doq";
+}
+
+let nextPrimaryId = 1;
+function emptyPrimary(): PrimaryDraft {
+  nextPrimaryId += 1;
+  return { id: nextPrimaryId, address: "", port: "", transport: "tcp" };
+}
+
+/** Splits `host:port` or `[ipv6]:port` when the explicit port field is left empty. */
+function splitHostPort(rawAddress: string, rawPort: string): { address: string; port: string } {
+  const addr = rawAddress.trim();
+  const port = rawPort.trim();
+  if (port !== "") return { address: addr, port };
+  const bracketed = /^\[([^\]]+)\]:(\d+)$/.exec(addr);
+  if (bracketed !== null) return { address: bracketed[1] ?? addr, port: bracketed[2] ?? "" };
+  const colonIdx = addr.lastIndexOf(":");
+  if (colonIdx > 0 && addr.indexOf(":") === colonIdx) {
+    const maybePort = addr.slice(colonIdx + 1);
+    if (/^\d+$/.test(maybePort)) return { address: addr.slice(0, colonIdx), port: maybePort };
+  }
+  return { address: addr, port: "" };
+}
+
+const zoneKindOptions = [
+  { value: "primary", label: "Primary" },
+  { value: "secondary", label: "Secondary" },
+  { value: "catalog", label: "Catalog producer" },
+  { value: "secondary_catalog", label: "Secondary catalog" },
+] as const;
+
+const zonemdOptions = [
+  { value: "disabled", label: "Disabled" },
+  { value: "warn", label: "Warn (log mismatch, serve zone)" },
+  { value: "enforce", label: "Enforce (reject invalid digest)" },
+] as const;
+
+const primaryTransportOptions = [
+  { value: "tcp", label: "TCP" },
+  { value: "dot", label: "DoT (XoT)" },
+  { value: "doq", label: "DoQ (XoQ)" },
+] as const;
+
 export function NewZonePage() {
   const navigate = useNavigate();
   const notify = useNotify();
   const [name, setName] = useState("");
+  const [kind, setKind] = useState<ZoneKind>("primary");
   const [nameservers, setNameservers] = useState("");
   const [contact, setContact] = useState("");
+  const [primaries, setPrimaries] = useState<PrimaryDraft[]>(() => [emptyPrimary()]);
+  const [zonemdValidation, setZonemdValidation] = useState<"disabled" | "warn" | "enforce">(
+    "disabled",
+  );
   const [problems, setProblems] = useState<Record<string, string>>({});
-  const typed = name !== "" || nameservers !== "" || contact !== "";
+
+  const isSecondary = kind === "secondary" || kind === "secondary_catalog";
+  const primariesTyped = primaries.some(
+    (p) => p.address !== "" || p.port !== "" || p.transport !== "tcp",
+  );
+  const typed =
+    name !== "" ||
+    kind !== "primary" ||
+    nameservers !== "" ||
+    contact !== "" ||
+    primariesTyped ||
+    zonemdValidation !== "disabled";
   const { forget } = useUnsaved(typed ? "The new zone" : undefined);
+
+  const buildPrimaries = (): {
+    endpoints: PrimaryEndpointInput[];
+    errors: Record<string, string>;
+  } => {
+    const endpoints: PrimaryEndpointInput[] = [];
+    const errors: Record<string, string> = {};
+    for (const entry of primaries) {
+      const { address, port } = splitHostPort(entry.address, entry.port);
+      if (address === "") {
+        errors[`primary.${String(entry.id)}.address`] = "Enter a primary IP address or host.";
+        continue;
+      }
+      const endpoint: PrimaryEndpointInput = { address, transport: entry.transport };
+      if (port !== "") {
+        const parsedPort = Number(port);
+        if (!/^\d+$/.test(port) || !Number.isInteger(parsedPort) || parsedPort > 65535) {
+          errors[`primary.${String(entry.id)}.port`] = "Port must be from 0 to 65535.";
+          continue;
+        }
+        endpoint.port = parsedPort;
+      }
+      endpoints.push(endpoint);
+    }
+    return { endpoints, errors };
+  };
+
   const create = useAction(async () => {
-    const { items } = await api.createZones({
-      names: [name.trim()],
-      nameservers: splitNames(nameservers),
-      contact: contactName(contact),
-    });
+    const zoneName = name.trim();
+    let payload: NewZones;
+    if (isSecondary) {
+      const { endpoints } = buildPrimaries();
+      payload = {
+        names: [zoneName],
+        kind,
+        transfer: {
+          primaries: endpoints,
+          zonemd_validation: zonemdValidation,
+        },
+      };
+    } else {
+      payload = {
+        names: [zoneName],
+        kind,
+        nameservers: splitNames(nameservers),
+        contact: contactName(contact),
+      };
+    }
+    const { items } = await api.createZones(payload);
     notify(
       <>
-        Zone <Data value={items[0]?.name ?? name.trim()} /> created.
+        Zone <Data value={items[0]?.name ?? zoneName} /> created.
       </>,
     );
     forget();
-    await navigate(zonePath(items[0]?.name ?? name.trim()));
+    await navigate(zonePath(items[0]?.name ?? zoneName));
   });
   const problem = (field: string) => problems[field] ?? fieldError(create.error, field);
-  const known = ["names", "nameservers", "contact"].some((f) => fieldError(create.error, f));
+  const known = ["names", "kind", "nameservers", "contact", "transfer"].some((f) =>
+    fieldError(create.error, f),
+  );
 
   return (
     <Page title="New zone">
@@ -48,7 +157,9 @@ export function NewZonePage() {
         noValidate
         onSubmit={(e) => {
           e.preventDefault();
-          const found = checkAuthority(nameservers, contact);
+          const found: Record<string, string> = isSecondary
+            ? buildPrimaries().errors
+            : checkAuthority(nameservers, contact);
           const badName = nameError(name.trim());
           if (badName !== undefined) found.names = badName;
           setProblems(found);
@@ -71,13 +182,128 @@ export function NewZonePage() {
             </>
           }
         />
-        <AuthorityFields
-          nameservers={nameservers}
-          contact={contact}
-          onNameservers={setNameservers}
-          onContact={setContact}
-          problem={problem}
+        <SelectField
+          label="Zone kind"
+          value={kind}
+          options={zoneKindOptions}
+          onChange={(value) => {
+            setKind(value as ZoneKind);
+            setProblems({});
+            create.clear();
+          }}
+          error={problem("kind")}
+          hint={
+            isSecondary
+              ? "Secondary zones receive records from primary servers via AXFR/IXFR and are read-only locally."
+              : kind === "catalog"
+                ? "Catalog producer zones publish member zone lists (RFC 9432 v2) to secondary consumers."
+                : "Authoritative primary zone editable directly in this cluster."
+          }
         />
+        {isSecondary ? (
+          <>
+            <fieldset className="record">
+              <legend>Primary servers</legend>
+              <div className="stack">
+                {primaries.map((entry, index) => (
+                  <div key={entry.id} className="card stack">
+                    <div className="form-grid">
+                      <TextField
+                        code
+                        label={`Primary ${String(index + 1)} address`}
+                        placeholder="192.0.2.10"
+                        required
+                        value={entry.address}
+                        onChange={(value) => {
+                          setPrimaries((prev) =>
+                            prev.map((item) =>
+                              item.id === entry.id ? { ...item, address: value } : item,
+                            ),
+                          );
+                        }}
+                        error={problems[`primary.${String(entry.id)}.address`]}
+                      />
+                      <TextField
+                        code
+                        label={`Primary ${String(index + 1)} port`}
+                        placeholder="53"
+                        inputMode="numeric"
+                        value={entry.port}
+                        onChange={(value) => {
+                          setPrimaries((prev) =>
+                            prev.map((item) =>
+                              item.id === entry.id ? { ...item, port: value } : item,
+                            ),
+                          );
+                        }}
+                        error={problems[`primary.${String(entry.id)}.port`]}
+                      />
+                      <SelectField
+                        label={`Primary ${String(index + 1)} transport`}
+                        value={entry.transport}
+                        options={primaryTransportOptions}
+                        onChange={(value) => {
+                          setPrimaries((prev) =>
+                            prev.map((item) =>
+                              item.id === entry.id
+                                ? { ...item, transport: value as PrimaryDraft["transport"] }
+                                : item,
+                            ),
+                          );
+                        }}
+                      />
+                    </div>
+                    {primaries.length > 1 && (
+                      <div>
+                        <Button
+                          small
+                          aria-label={`Remove primary ${String(index + 1)}`}
+                          onPress={() => {
+                            setPrimaries((prev) => prev.filter((item) => item.id !== entry.id));
+                          }}
+                        >
+                          Remove
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+                <div>
+                  <Button
+                    small
+                    onPress={() => {
+                      setPrimaries((prev) => [...prev, emptyPrimary()]);
+                    }}
+                  >
+                    Add primary
+                  </Button>
+                </div>
+                <p className="field-hint">
+                  To authenticate transfers with TSIG, create the TSIG key in the zone&apos;s TSIG
+                  keys tab after creating the zone, then assign it under Transfers.
+                </p>
+              </div>
+            </fieldset>
+            <SelectField
+              label="ZONEMD validation"
+              value={zonemdValidation}
+              options={zonemdOptions}
+              onChange={(value) => {
+                setZonemdValidation(value as "disabled" | "warn" | "enforce");
+              }}
+              error={problem("transfer")}
+              hint="Verify RFC 8976 zone message digests after incoming zone transfers."
+            />
+          </>
+        ) : (
+          <AuthorityFields
+            nameservers={nameservers}
+            contact={contact}
+            onNameservers={setNameservers}
+            onContact={setContact}
+            problem={problem}
+          />
+        )}
         <ChangeError
           title="Could not create the zone"
           change={create}

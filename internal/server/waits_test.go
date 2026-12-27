@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -379,6 +380,12 @@ type group struct{ received, served atomic.Int64 }
 func (g *group) Received(ago time.Duration) bool { return time.Duration(g.received.Load()) <= ago }
 func (g *group) Served(store.Key, string) time.Duration {
 	return time.Duration(g.served.Load())
+}
+func (g *group) Published(store.Key, string) time.Duration {
+	return time.Duration(g.served.Load())
+}
+func (g *group) Unpublished(store.Key, string, store.Version) time.Duration {
+	return time.Duration(math.MaxInt64)
 }
 
 // TestWaits has what makes a wait longer.
@@ -1057,8 +1064,11 @@ func testRandomLife(t *testing.T, seed uint64) {
 }
 
 type viewGroup struct {
-	mu     sync.Mutex
-	served map[store.Key]time.Duration
+	mu                sync.Mutex
+	served            map[store.Key]time.Duration
+	published         map[store.Key]time.Duration
+	unpublished       map[store.Key]time.Duration
+	legacyNoPublished bool
 }
 
 func (g *viewGroup) Received(time.Duration) bool { return true }
@@ -1069,10 +1079,64 @@ func (g *viewGroup) Served(zone store.Key, _ string) time.Duration {
 	return g.served[zone]
 }
 
+func (g *viewGroup) Published(zone store.Key, _ string) time.Duration {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.legacyNoPublished {
+		return 0
+	}
+	if g.published != nil {
+		return g.published[zone]
+	}
+	return g.served[zone]
+}
+
+func (g *viewGroup) Unpublished(zone store.Key, _ string, _ store.Version) time.Duration {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.legacyNoPublished {
+		return 0
+	}
+	if g.unpublished != nil {
+		return g.unpublished[zone]
+	}
+	return g.served[zone]
+}
+
+func (g *viewGroup) HasLegacyPeerWithoutPublished() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.legacyNoPublished
+}
+
 func (g *viewGroup) setServed(zone store.Key, d time.Duration) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.served[zone] = d
+}
+
+func (g *viewGroup) setPublished(zone store.Key, d time.Duration) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.published == nil {
+		g.published = map[store.Key]time.Duration{}
+	}
+	g.published[zone] = d
+}
+
+func (g *viewGroup) setUnpublished(zone store.Key, d time.Duration) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.unpublished == nil {
+		g.unpublished = map[store.Key]time.Duration{}
+	}
+	g.unpublished[zone] = d
+}
+
+func (g *viewGroup) setLegacyNoPublished(v bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.legacyNoPublished = v
 }
 
 // TestWaitsLeftAtNamedViewsInGroup verifies that Signer.leftAt considers Group.Served for

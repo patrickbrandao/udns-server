@@ -6,10 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"iter"
 	"slices"
 	"sort"
 	"time"
+	"unicode/utf8"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
 )
@@ -51,13 +53,166 @@ func (a SetID) IsChallenge() bool {
 	return a.Type == dns.TypeTXT && bytes.HasPrefix(a.Name.Lower().AppendWire(nil), []byte(label))
 }
 
-// RRsetMeta stores optional synchronized metadata for one RRset in a zone (D-0057).
+// RRsetMeta stores optional synchronized metadata for one RRset in a zone (D-0008, D-0057).
 type RRsetMeta struct {
 	Disabled  bool       `json:"disabled,omitempty"`
 	Comment   string     `json:"comment,omitempty"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 	AutoHints bool       `json:"auto_hints,omitempty"`
 	Weights   []uint32   `json:"weights,omitempty"`
+}
+
+// IsZero reports whether m carries no persisted F10/F11 metadata.
+func (m RRsetMeta) IsZero() bool {
+	return !m.Disabled && m.Comment == "" && m.ExpiresAt == nil && !m.AutoHints && len(m.Weights) == 0
+}
+
+// ParseRRsetMeta decodes the JSON value of KindRRset metadata. Unknown fields are ignored
+// for forward compatibility (D-0034).
+func ParseRRsetMeta(data []byte) RRsetMeta {
+	if len(data) == 0 {
+		return RRsetMeta{}
+	}
+	var m RRsetMeta
+	if err := json.Unmarshal(data, &m); err != nil {
+		return RRsetMeta{}
+	}
+	if m.ExpiresAt != nil {
+		u := m.ExpiresAt.UTC()
+		m.ExpiresAt = &u
+	}
+	if len(m.Weights) == 0 {
+		m.Weights = nil
+	}
+	return m
+}
+
+// EncodeRRsetMeta encodes m as a compact JSON object, returning nil when m is zero.
+func EncodeRRsetMeta(m RRsetMeta) json.RawMessage {
+	clean := cloneRRsetMeta(m)
+	if len(clean.Weights) == 0 {
+		clean.Weights = nil
+	}
+	if clean.IsZero() {
+		return nil
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(clean); err != nil {
+		return nil
+	}
+	return json.RawMessage(bytes.TrimSuffix(buf.Bytes(), []byte("\n")))
+}
+
+// EqualRRsetMeta reports whether two optional RRsetMeta pointers carry identical metadata.
+func EqualRRsetMeta(a, b *RRsetMeta) bool {
+	var ma, mb RRsetMeta
+	if a != nil {
+		ma = *a
+	}
+	if b != nil {
+		mb = *b
+	}
+	if ma.Disabled != mb.Disabled || ma.Comment != mb.Comment || ma.AutoHints != mb.AutoHints {
+		return false
+	}
+	if (ma.ExpiresAt == nil) != (mb.ExpiresAt == nil) {
+		return false
+	}
+	if ma.ExpiresAt != nil && !ma.ExpiresAt.Equal(*mb.ExpiresAt) {
+		return false
+	}
+	return slices.Equal(ma.Weights, mb.Weights)
+}
+
+// compactMetaJSON validates and compacts raw RRset metadata JSON (preserving unknown fields
+// from newer versions per D-0034, as well as "{}" explicit-clear markers).
+func compactMetaJSON(raw []byte) (string, error) {
+	if len(raw) == 0 {
+		return "", nil
+	}
+	trimmed := bytes.TrimLeft(raw, " \t\r\n")
+	if !utf8.Valid(raw) || !json.Valid(raw) || len(trimmed) == 0 || trimmed[0] != '{' {
+		return "", ErrData
+	}
+	var out bytes.Buffer
+	if err := json.Compact(&out, raw); err != nil {
+		return "", err
+	}
+	return out.String(), nil
+}
+
+// mergeRRsetMetaJSON updates the known F10/F11 fields of existing RRset metadata JSON while
+// preserving any unknown fields from newer versions (D-0034). Returns nil when empty.
+func mergeRRsetMetaJSON(existing string, m RRsetMeta) (json.RawMessage, error) {
+	clean := cloneRRsetMeta(m)
+	if len(clean.Weights) == 0 {
+		clean.Weights = nil
+	}
+	if existing == "" || existing == "{}" {
+		return EncodeRRsetMeta(clean), nil
+	}
+	obj := map[string]json.RawMessage{}
+	if err := json.Unmarshal([]byte(existing), &obj); err != nil {
+		return nil, fmt.Errorf("decode rrset metadata: %w", ErrCorrupt)
+	}
+	hasUnknown := false
+	for k := range obj {
+		switch k {
+		case "disabled", "comment", "expires_at", "auto_hints", "weights":
+		default:
+			hasUnknown = true
+		}
+	}
+	if !hasUnknown {
+		return EncodeRRsetMeta(clean), nil
+	}
+	if clean.Disabled {
+		obj["disabled"] = json.RawMessage("true")
+	} else {
+		delete(obj, "disabled")
+	}
+	if clean.Comment != "" {
+		b, err := json.Marshal(clean.Comment)
+		if err != nil {
+			return nil, err
+		}
+		obj["comment"] = b
+	} else {
+		delete(obj, "comment")
+	}
+	if clean.ExpiresAt != nil {
+		b, err := json.Marshal(clean.ExpiresAt.UTC())
+		if err != nil {
+			return nil, err
+		}
+		obj["expires_at"] = b
+	} else {
+		delete(obj, "expires_at")
+	}
+	if clean.AutoHints {
+		obj["auto_hints"] = json.RawMessage("true")
+	} else {
+		delete(obj, "auto_hints")
+	}
+	if len(clean.Weights) > 0 {
+		b, err := json.Marshal(clean.Weights)
+		if err != nil {
+			return nil, err
+		}
+		obj["weights"] = b
+	} else {
+		delete(obj, "weights")
+	}
+	if len(obj) == 0 {
+		return nil, nil
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(out), nil
 }
 
 // AutoPTRConfig configures dynamic PTR synthesis for an unsigned reverse zone (F11, D-0057).
@@ -145,6 +300,8 @@ type zoneHead struct {
 	hasReportChannelOverride        bool
 	reportChannel                   string
 	kind                            ZoneKind
+	ownerCatalog                    string
+	catalogUID                      string
 	rawValue                        string
 }
 
@@ -160,6 +317,10 @@ func headFromZoneData(version, newest, floor, created Version, value []byte) zon
 		ecsEnabled:      zd.ECSEnabled,
 		kind:            NormalizeZoneKind(zd.Kind),
 		rawValue:        string(value),
+	}
+	if zd.Transfer != nil {
+		h.ownerCatalog = zd.Transfer.OwnerCatalog
+		h.catalogUID = zd.Transfer.CatalogUID
 	}
 	if zd.ConfineToZone != nil {
 		h.hasConfineOverride = true
@@ -247,8 +408,32 @@ type ZoneInfo struct {
 	// CatalogMembers and CatalogCOO hold RFC 9432 v2 Producer metadata when Kind == ZoneKindCatalog.
 	CatalogMembers []CatalogMember
 	CatalogCOO     string
+	// Disabled, AliasOf, Template, and AutoPTR hold F10/F11 synchronized zone metadata (D-0057).
+	Disabled bool
+	AliasOf  string
+	Template string
+	AutoPTR  *AutoPTRConfig
 
 	copy *zoneCopy
+}
+
+func cloneAutoPTRConfig(c *AutoPTRConfig) *AutoPTRConfig {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	return &cp
+}
+
+func cloneRRsetMeta(m RRsetMeta) RRsetMeta {
+	if m.ExpiresAt != nil {
+		t := m.ExpiresAt.UTC()
+		m.ExpiresAt = &t
+	}
+	if len(m.Weights) > 0 {
+		m.Weights = slices.Clone(m.Weights)
+	}
+	return m
 }
 
 func (c *zoneCopy) info(zone dns.Name, now time.Time) ZoneInfo {
@@ -278,6 +463,10 @@ func (c *zoneCopy) info(zone dns.Name, now time.Time) ZoneInfo {
 		Transfer:        zd.Transfer,
 		CatalogMembers:  zd.CatalogMembers,
 		CatalogCOO:      zd.CatalogCOO,
+		Disabled:        c.head.disabled,
+		AliasOf:         zd.AliasOf,
+		Template:        zd.Template,
+		AutoPTR:         cloneAutoPTRConfig(zd.AutoPTR),
 		copy:            c,
 	}
 	for j := range c.marked {
@@ -285,10 +474,10 @@ func (c *zoneCopy) info(zone dns.Name, now time.Time) ZoneInfo {
 			i.Inactive++
 		}
 	}
-	if c.isView {
-		i.Sets = len(c.ownSets) + i.Inactive
+	if c.isView || c.hasOwnSets {
+		i.Sets = len(c.ownSets) + len(c.disabled) + i.Inactive
 	} else if c.zone != nil {
-		i.Sets = c.zone.NumSets() + i.Inactive
+		i.Sets = c.zone.NumSets() + len(c.disabled) + i.Inactive
 	}
 	return i
 }
@@ -340,35 +529,57 @@ func (i *ZoneInfo) Challenges() iter.Seq2[dns.Name, Version] {
 }
 
 // SetsAfter goes through the sets of the zone that come after one, which does not have to exist, and says whether each
-// one is in the answers. The zero value comes before all of them.
+// one is in the answers (or stored active while disabled via F10 metadata). The zero value comes before all of them.
 func (i *ZoneInfo) SetsAfter(after SetID) iter.Seq2[SetID, bool] {
-	zone, marked := i.copy.zone, i.copy.marked
-	isView, ownSets := i.copy.isView, i.copy.ownSets
+	zone, marked, disabled := i.copy.zone, i.copy.marked, i.copy.disabled
+	useOwnSets, ownSets := i.copy.isView || i.copy.hasOwnSets, i.copy.ownSets
 	return func(yield func(SetID, bool) bool) {
 		m, found := slices.BinarySearchFunc(marked, after, func(m markedSet, id SetID) int { return m.compare(id) })
 		if found {
 			m++
 		}
-		// inactive goes through the ones that are not in the zone, up to a set of it.
-		inactive := func(until *SetID) bool {
-			for ; m < len(marked) && (until == nil || marked[m].compare(*until) < 0); m++ {
-				if !marked[m].active && !yield(marked[m].SetID, false) {
-					return false
+		d, dFound := slices.BinarySearchFunc(disabled, after, func(a, b SetID) int { return a.compare(b) })
+		if dFound {
+			d++
+		}
+		// side goes through disabled active sets (active=true) and inactive marked sets (active=false)
+		// in canonical SetID order up to until.
+		side := func(until *SetID) bool {
+			for {
+				for m < len(marked) && marked[m].active {
+					m++
+				}
+				hasM := m < len(marked) && (until == nil || marked[m].compare(*until) < 0)
+				hasD := d < len(disabled) && (until == nil || disabled[d].compare(*until) < 0)
+				switch {
+				case !hasM && !hasD:
+					return true
+				case hasD && (!hasM || disabled[d].compare(marked[m].SetID) <= 0):
+					id := disabled[d]
+					d++
+					if !yield(id, true) {
+						return false
+					}
+				default:
+					id := marked[m].SetID
+					m++
+					if !yield(id, false) {
+						return false
+					}
 				}
 			}
-			return true
 		}
-		if isView {
+		if useOwnSets {
 			start, found := slices.BinarySearchFunc(ownSets, after, func(a, b SetID) int { return a.compare(b) })
 			if found {
 				start++
 			}
 			for _, id := range ownSets[start:] {
-				if !inactive(&id) || !yield(id, true) {
+				if !side(&id) || !yield(id, true) {
 					return
 				}
 			}
-			inactive(nil)
+			side(nil)
 			return
 		}
 		names := zone.NumNames()
@@ -380,12 +591,12 @@ func (i *ZoneInfo) SetsAfter(after SetID) iter.Seq2[SetID, bool] {
 				if id.compare(after) <= 0 {
 					continue
 				}
-				if !inactive(&id) || !yield(id, true) {
+				if !side(&id) || !yield(id, true) {
 					return
 				}
 			}
 		}
-		inactive(nil)
+		side(nil)
 	}
 }
 
@@ -400,6 +611,8 @@ type SetDetails struct {
 	SupersededBy []dns.Type
 	// Supersedes are the types of the sets of the name that would be active again without this one.
 	Supersedes []dns.Type
+	// Meta holds optional synchronized F10/F11 metadata (disabled, comment, expires_at, auto_hints, weights).
+	Meta RRsetMeta
 }
 
 // maxOthers is how many sets that nobody asked for are read before looking for the next one by its key, which takes as
@@ -423,16 +636,24 @@ func (s *Store) SetDetails(ctx context.Context, zone Key, sets []SetID, size int
 		}
 	}
 	err = s.view(ctx, func(t *txn) error {
-		newest, exists, err := activeZoneNewest(t, zone)
+		newest, zoneVal, exists, err := activeZoneState(t, zone)
 		if err != nil || !exists {
 			read = len(sets)
 			return err
+		}
+		if zone.View == "" && NormalizeZoneKind(ParseZoneData(zoneVal).Kind).IsSecondary() {
+			return s.secondarySetDetails(t, zone, newest, sets, size, &out, &read)
+		}
+		var legacyMeta map[string]RRsetMeta
+		if zone.View == "" && bytes.Contains(zoneVal, []byte(`"rrset_meta"`)) {
+			legacyMeta = ParseZoneData(zoneVal).RRsetMeta
 		}
 		others := 0 // since the last one asked for
 		row := func(scan func(...any) error) error {
 			d := SetDetails{Item: Item{Key: Key{Kind: KindRRset, Zone: zone.Zone, View: zone.View}}}
 			var value, author []byte
-			if err := scan(nameColumn{&d.Key.Name}, &d.Key.Type, &d.Version, &value, &d.Active, &author); err != nil {
+			var metaStr string
+			if err := scan(nameColumn{&d.Key.Name}, &d.Key.Type, &d.Version, &value, &metaStr, &d.Active, &author); err != nil {
 				return t.fail(err)
 			}
 			id := SetID{d.Key.Name, d.Key.Type}
@@ -448,26 +669,40 @@ func (s *Store) SetDetails(ctx context.Context, zone Key, sets []SetID, size int
 				}
 				return nil
 			}
-			read, others, size = read+1, 0, size-len(value)
+			read, others, size = read+1, 0, size-len(value)-len(metaStr)
 			var err error
-			if d.Value, err = s.decode(d.Key, value); err != nil {
+			if d.Value, err = s.decodeWithMeta(d.Key, value, metaStr); err != nil {
 				return err
 			}
+			applyLegacyRRsetMeta(&d.Value, d.Key, metaStr, legacyMeta)
 			if d.Key.Type == dns.TypeSOA {
 				serial := newest.Serial()
-				if ls, ok, lerr := loadLocalSerial(t, zone.Zone.Lower()); lerr == nil && ok {
-					serial = ls
+				if zone.View == "" {
+					ls, ok, lerr := loadLocalSerial(t, zone.Zone.Lower())
+					if lerr != nil {
+						return lerr
+					}
+					if ok && dns.SerialGreater(ls, serial) {
+						serial = ls
+					}
 				}
 				d.Value = s.withSerial(d.Key, d.Value, serial)
 			}
 			d.Author = string(author)
+			if d.Value.Meta != nil && !d.Value.Meta.IsZero() {
+				d.Meta = cloneRRsetMeta(*d.Value.Meta)
+			}
 			out = append(out, d)
 			return nil
+		}
+		metaExpr := "r.meta"
+		if !s.hasRRsetMeta {
+			metaExpr = "''"
 		}
 		for read < len(sets) && size >= 0 {
 			others = 0
 			from := Key{Zone: zone.Zone, View: zone.View, Name: sets[read].Name.Lower(), Type: sets[read].Type}
-			err := t.each("SELECT r.name, r.type, r.version, r.value, r.active, b.author FROM rrset AS r LEFT JOIN batch AS b ON b.version = r.version "+
+			err := t.each("SELECT r.name, r.type, r.version, r.value, "+metaExpr+", r.active, b.author FROM rrset AS r LEFT JOIN batch AS b ON b.version = r.version "+
 				"WHERE r.zone = ? AND r.view = ? AND (r.name, r.type) >= (?, ?) AND r.value IS NOT NULL ORDER BY r.name, r.type", from.rrsetArgs(), row)
 			if err == nil {
 				read = len(sets) // there are no more
@@ -496,6 +731,64 @@ func (s *Store) SetDetails(ctx context.Context, zone Key, sets []SetID, size int
 	return out, read, nil
 }
 
+func (s *Store) secondarySetDetails(t *txn, zone Key, newest Version, sets []SetID, size int, out *[]SetDetails, read *int) error {
+	if len(sets) == 0 {
+		return nil
+	}
+	ok, err := hasTable(t, "local_secondary_rrset")
+	if err != nil || !ok {
+		*read = len(sets)
+		return err
+	}
+	ver := newest
+	if st, found, serr := loadLocalSecondaryState(t, zone.Zone); serr != nil {
+		return serr
+	} else if found && !st.LastRefresh.IsZero() {
+		ver = Version{
+			Time:    milliseconds(st.LastRefresh),
+			Counter: uint16(st.Serial & 0xffff),
+			Server:  s.ServerID(),
+		}
+	}
+	zk := nameKey(zone.Zone)
+	for *read < len(sets) && size >= 0 {
+		id := sets[*read]
+		*read++
+		owner := id.Name.Lower()
+		var ttl uint64
+		var rdataJSON []byte
+		exists, err := t.get(`
+			SELECT ttl, rdata FROM local_secondary_rrset
+			WHERE zone = ? AND owner = ? AND rrtype = ? AND covered_type = 0
+		`, []any{zk, []byte(owner.String()), int64(id.Type)}, &ttl, &rdataJSON)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			continue
+		}
+		var rdata [][]byte
+		if err := json.Unmarshal(rdataJSON, &rdata); err != nil {
+			return fmt.Errorf("%w: decode secondary rrset %s %s: %w", ErrCorrupt, owner, id.Type, err)
+		}
+		raw := &RawRRset{TTL: uint32(ttl & 0x7fffffff), Data: rdata}
+		val := Value{Raw: raw}
+		if rrs, rerr := dns.NewRRset(owner, id.Type, raw.TTL, rdata); rerr == nil {
+			val.RRset = &rrs
+		}
+		size -= max(1, val.size())
+		*out = append(*out, SetDetails{
+			Item: Item{
+				Key:     Key{Kind: KindRRset, Zone: zone.Zone, Name: owner, Type: id.Type},
+				Version: ver,
+				Value:   val,
+				Active:  true,
+			},
+		})
+	}
+	return nil
+}
+
 // around returns the sets of a name that took the place of one, and the ones that it keeps out.
 func around(k Key, active bool, states []setState) (by, over []dns.Type) {
 	others := slices.DeleteFunc(slices.Clone(states), func(set setState) bool { return set.key == k })
@@ -514,10 +807,19 @@ func around(k Key, active bool, states []setState) (by, over []dns.Type) {
 // size returns how many bytes the value has, with some more for each record.
 func (v Value) size() (n int) {
 	if v.Raw == nil {
-		return len(v.Data)
+		n = len(v.Data)
+		if v.Meta != nil && !v.Meta.IsZero() {
+			n += len(EncodeRRsetMeta(*v.Meta))
+		}
+		return n
 	}
 	for _, d := range v.Raw.Data {
 		n += 16 + len(d)
+	}
+	if len(v.Raw.Meta) > 0 {
+		n += len(v.Raw.Meta)
+	} else if v.Meta != nil && !v.Meta.IsZero() {
+		n += len(EncodeRRsetMeta(*v.Meta))
 	}
 	return n
 }

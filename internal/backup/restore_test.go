@@ -2,11 +2,18 @@ package backup
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1341,4 +1348,823 @@ func TestCopyExistingFileSizeLimitAndRestoreNewGroupForceGuard(t *testing.T) {
 	if err != nil || !bytes.Equal(stillThere, overData) {
 		t.Fatalf("oversized master.key was modified on failure (len=%d, err=%v)", len(stillThere), err)
 	}
+}
+
+func TestAudit035BackupRestoreZonePreservesAndDiffsRRsetMeta(t *testing.T) {
+	ctx := t.Context()
+	key := testKey(t, 0x35)
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	z := "meta-bak.test."
+	zn := mustName(t, z)
+	if _, err := st.Commit(ctx, store.Edit{
+		Author: "admin", Source: store.SourceCLI,
+		Items: []store.EditItem{
+			{Key: store.ZoneKey(zn), Value: store.Value{Data: []byte(`{}`)}},
+			{Key: store.RRsetKey(zn, zn, dns.TypeSOA), Value: store.Value{RRset: mustRRset(t, z, dns.TypeSOA, 3600, "ns1.meta-bak.test. hostmaster.meta-bak.test. 0 7200 3600 1209600 300")}},
+			{Key: store.RRsetKey(zn, zn, dns.TypeNS), Value: store.Value{RRset: mustRRset(t, z, dns.TypeNS, 3600, "ns1.meta-bak.test.")}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	appName := mustName(t, "app."+z)
+	appRR := mustRRset(t, "app."+z, dns.TypeA, 300, "192.0.2.1", "192.0.2.2")
+	r1, err := st.CommitRRsets(ctx, "admin", store.SourceAPI, false, []store.RRsetEdit{{
+		EditItem: store.EditItem{Key: store.RRsetKey(zn, appName, dns.TypeA), Value: store.Value{RRset: appRR}},
+		Meta:     &store.RRsetMetaPatch{SetDisabled: true, Disabled: true, SetComment: true, Comment: "bak-comment", SetWeights: true, Weights: []uint32{4, 6}},
+	}}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	blob, hdr, err := CreateBytes(ctx, st, "ns1", key, time.Date(2026, 12, 26, 8, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bp := filepath.Join(t.TempDir(), formatBackupFilename(hdr.CreatedAt, "ns1"))
+	if err := os.WriteFile(bp, blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutate ONLY metadata (re-enable + change comment) while keeping identical RDATA.
+	if _, err := st.CommitRRsets(ctx, "admin", store.SourceAPI, false, []store.RRsetEdit{{
+		EditItem: store.EditItem{Key: store.RRsetKey(zn, appName, dns.TypeA), Base: r1.Version, Value: store.Value{RRset: appRR}},
+		Meta:     &store.RRsetMetaPatch{SetDisabled: true, Disabled: false, SetComment: true, Comment: "changed"},
+	}}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// RestoreZone must detect the metadata-only diff and restore disabled=true, comment="bak-comment", weights=[4,6].
+	res, err := RestoreZone(ctx, bp, key, st, z, "ops")
+	if err != nil {
+		t.Fatalf("RestoreZone: %v", err)
+	}
+	if res.ChangesApplied != 1 {
+		t.Fatalf("RestoreZone ChangesApplied = %d, want 1", res.ChangesApplied)
+	}
+	got, err := st.Item(ctx, store.RRsetKey(zn, appName, dns.TypeA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Value.Meta == nil || !got.Value.Meta.Disabled || got.Value.Meta.Comment != "bak-comment" || !slices.Equal(got.Value.Meta.Weights, []uint32{4, 6}) {
+		t.Fatalf("restored RRset meta = %+v, want disabled=true comment=bak-comment weights=[4,6]", got.Value.Meta)
+	}
+}
+
+// Regression for task 057: validates FormatVersion=1 binary round-trip compatibility
+// (CreateBytes <-> sealBackup <-> Verify/VerifyBytes/ReadBackupBytes), caller-slice
+// immutability, O(1) chunk retention during Verify/RestoreZone/RestoreNewGroup over a
+// multi-zone backup with multi-MiB history, zero-write rejection on tampered or corrupt
+// payloads, and 0 orphan .tmp / .udns-restore-* artifacts left behind.
+func TestVerifyAndRestoreZoneStreamingPeakAlloc(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	src, err := store.Open(ctx, srcDir)
+	if err != nil {
+		t.Fatalf("store.Open(src): %v", err)
+	}
+	defer func() { _ = src.Close() }()
+
+	targetZone := "target.stream.test."
+	targetName := mustName(t, targetZone)
+	targetZK := store.ZoneKey(targetName)
+	lanData, err := store.EncodeViewData(store.ViewData{Priority: 10, Networks: []string{"10.0.0.0/8"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed target zone (default + named view + metadata + DNSSEC) plus accounts/tokens/TSIG.
+	if _, err := src.Commit(ctx, store.Edit{
+		Author: "alice",
+		Source: store.SourceCLI,
+		Items: []store.EditItem{
+			{Key: targetZK, Value: store.Value{Data: []byte(`{"query_log":{"enabled":true}}`)}},
+			{Key: store.RRsetKey(targetName, targetName, dns.TypeSOA), Value: store.Value{RRset: mustRRset(t, targetZone, dns.TypeSOA, 3600, "ns1.target.stream.test. hostmaster.target.stream.test. 0 7200 3600 1209600 300")}},
+			{Key: store.RRsetKey(targetName, targetName, dns.TypeNS), Value: store.Value{RRset: mustRRset(t, targetZone, dns.TypeNS, 3600, "ns1.target.stream.test.")}},
+			{Key: store.RRsetKey(targetName, mustName(t, "www."+targetZone), dns.TypeA), Value: store.Value{RRset: mustRRset(t, "www."+targetZone, dns.TypeA, 300, "192.0.2.10")}},
+			{Key: store.ZoneViewKey(targetName, "lan"), Value: store.Value{Data: lanData}},
+			{Key: store.RRsetViewKey(targetName, "lan", mustName(t, "www."+targetZone), dns.TypeA), Value: store.Value{RRset: mustRRset(t, "www."+targetZone, dns.TypeA, 300, "10.0.0.10")}},
+			{Key: store.Key{Kind: store.KindAccount, Account: "alice"}, Value: store.Value{Data: []byte(`{"role":"admin"}`)}, Private: store.Private("stream-account-secret-057")},
+			{Key: store.Key{Kind: store.KindToken, Account: "alice", ID: "tok1"}, Value: store.Value{Data: []byte(`{"name":"ci"}`)}, Private: store.Private("stream-token-secret-057")},
+			{Key: store.Key{Kind: store.KindTSIGKey, Zone: targetName, Account: "alice", ID: "tsig1"}, Value: store.Value{Data: []byte(`{"alg":"hmac-sha256"}`)}, Private: store.Private("stream-tsig-secret-057")},
+		},
+	}); err != nil {
+		t.Fatalf("seed target zone: %v", err)
+	}
+	appName := mustName(t, "app."+targetZone)
+	if _, err := src.CommitRRsets(ctx, "alice", store.SourceAPI, false, []store.RRsetEdit{{
+		EditItem: store.EditItem{
+			Key:   store.RRsetKey(targetName, appName, dns.TypeA),
+			Value: store.Value{RRset: mustRRset(t, "app."+targetZone, dns.TypeA, 300, "192.0.2.20")},
+		},
+		Meta: &store.RRsetMetaPatch{SetComment: true, Comment: "stream-target-meta"},
+	}}, nil, nil); err != nil {
+		t.Fatalf("seed target app RRset meta: %v", err)
+	}
+
+	// Enable DNSSEC on target zone to verify exact DS preservation after streaming RestoreNewGroup.
+	priv, err := dnssec.GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	pub := priv.Public()
+	dsBefore := pub.DS(targetName)
+	d0, err := src.DNSSEC(targetZK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.ChangeDNSSEC(ctx, store.DNSSECChange{
+		Author: "alice",
+		Source: store.SourceCLI,
+		Zone:   targetZK,
+		Base:   d0.Version,
+		Action: store.EnableDNSSEC,
+		NewKey: store.NewDNSSECKey{
+			Algorithm: dnssec.Algorithm,
+			PublicKey: pub.AppendData(nil),
+			Private:   store.Private(priv.Secret()),
+		},
+	}); err != nil {
+		t.Fatalf("EnableDNSSEC: %v", err)
+	}
+
+	// Seed 3 additional noise zones with large TXT records and repeated history mutations
+	// so the backup spans >= 5 snapshot chunks and several MiB of non-target data + history.
+	noiseZones := []string{"noise1.stream.test.", "noise2.stream.test.", "noise3.stream.test."}
+	pad := strings.Repeat("n", 220)
+	for zi, nz := range noiseZones {
+		nn := mustName(t, nz)
+		if _, err := src.Commit(ctx, store.Edit{
+			Author: "alice",
+			Source: store.SourceCLI,
+			Items: []store.EditItem{
+				{Key: store.ZoneKey(nn), Value: store.Value{Data: []byte(`{}`)}},
+				{Key: store.RRsetKey(nn, nn, dns.TypeSOA), Value: store.Value{RRset: mustRRset(t, nz, dns.TypeSOA, 3600, "ns1."+nz+" hostmaster."+nz+" 0 7200 3600 1209600 300")}},
+				{Key: store.RRsetKey(nn, nn, dns.TypeNS), Value: store.Value{RRset: mustRRset(t, nz, dns.TypeNS, 3600, "ns1."+nz)}},
+			},
+		}); err != nil {
+			t.Fatalf("seed noise zone %s: %v", nz, err)
+		}
+		// 20 large TXT RRsets per noise zone + an update pass to generate multi-MiB history batches.
+		for batchStart := 0; batchStart < 20; batchStart += 10 {
+			var items []store.EditItem
+			for i := batchStart; i < batchStart+10; i++ {
+				owner := fmt.Sprintf("h%02d.%s", i, nz)
+				texts := make([]string, 85)
+				for j := range texts {
+					texts[j] = fmt.Sprintf(`"v1-%d-%02d-%02d-%s"`, zi, i, j, pad)
+				}
+				items = append(items, store.EditItem{
+					Key:   store.RRsetKey(nn, mustName(t, owner), dns.TypeTXT),
+					Value: store.Value{RRset: mustRRset(t, owner, dns.TypeTXT, 300, texts...)},
+				})
+			}
+			if _, err := src.Commit(ctx, store.Edit{Author: "alice", Source: store.SourceAPI, Items: items}); err != nil {
+				t.Fatalf("seed noise zone %s batch %d: %v", nz, batchStart, err)
+			}
+		}
+		// Mutate first 10 TXT RRsets in each noise zone to double batch history volume.
+		var updates []store.EditItem
+		for i := range 10 {
+			owner := fmt.Sprintf("h%02d.%s", i, nz)
+			k := store.RRsetKey(nn, mustName(t, owner), dns.TypeTXT)
+			cur, err := src.Item(ctx, k)
+			if err != nil {
+				t.Fatal(err)
+			}
+			texts := make([]string, 85)
+			for j := range texts {
+				texts[j] = fmt.Sprintf(`"v2-%d-%02d-%02d-%s"`, zi, i, j, pad)
+			}
+			updates = append(updates, store.EditItem{
+				Key:   k,
+				Base:  cur.Version,
+				Value: store.Value{RRset: mustRRset(t, owner, dns.TypeTXT, 300, texts...)},
+			})
+		}
+		if _, err := src.Commit(ctx, store.Edit{Author: "alice", Source: store.SourceAPI, Items: updates}); err != nil {
+			t.Fatalf("mutate noise zone %s: %v", nz, err)
+		}
+	}
+
+	// 1. Create backup and verify FormatVersion=1 binary round-trip compatibility & immutability.
+	key := testKey(t, 0x58)
+	now := time.Date(2026, 12, 26, 3, 15, 0, 0, time.UTC)
+	blob, hdr, err := CreateBytes(ctx, src, "ns-stream", key, now)
+	if err != nil {
+		t.Fatalf("CreateBytes: %v", err)
+	}
+	assertNoTmpFilesInDir(t, filepath.Join(srcDir, "tmp"))
+
+	backupPath := filepath.Join(t.TempDir(), formatBackupFilename(hdr.CreatedAt, "ns-stream"))
+	if err := os.WriteFile(backupPath, blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	blobBefore := bytes.Clone(blob)
+	verifyBytesRes, err := VerifyBytes(blob, key)
+	if err != nil {
+		t.Fatalf("VerifyBytes: %v", err)
+	}
+	if !bytes.Equal(blob, blobBefore) {
+		t.Fatal("VerifyBytes mutated caller slice")
+	}
+	verifyFileRes, err := Verify(backupPath, key)
+	if err != nil {
+		t.Fatalf("Verify(file): %v", err)
+	}
+	if *verifyFileRes != *verifyBytesRes {
+		t.Fatalf("Verify(file) = %+v, want %+v", verifyFileRes, verifyBytesRes)
+	}
+	if verifyFileRes.FormatVersion != FormatVersion || verifyFileRes.ChunkCount < 5 || verifyFileRes.Zones != 5 { // 4 default zones + 1 named view
+		t.Fatalf("unexpected VerifyResult on multi-zone backup: %+v", verifyFileRes)
+	}
+
+	// Cross-check binary FormatVersion=1 compatibility with legacy sealBackup <-> ReadBackupBytes.
+	decoded, err := ReadBackupBytes(blob, key)
+	if err != nil {
+		t.Fatalf("ReadBackupBytes: %v", err)
+	}
+	if !bytes.Equal(blob, blobBefore) {
+		t.Fatal("ReadBackupBytes mutated caller slice")
+	}
+	resealed, _, err := sealBackup(decoded.Chunks, FormatVersion, hdr.SchemaVersion, hdr.ServerName, key, hdr.CreatedAt)
+	ClearDecodedBackup(decoded)
+	if err != nil {
+		t.Fatalf("sealBackup round-trip: %v", err)
+	}
+	resealedInfo, err := VerifyBytes(resealed, key)
+	if err != nil {
+		t.Fatalf("VerifyBytes(resealed): %v", err)
+	}
+	if resealedInfo.ChunkCount != verifyFileRes.ChunkCount ||
+		resealedInfo.Zones != verifyFileRes.Zones ||
+		resealedInfo.RRsets != verifyFileRes.RRsets ||
+		resealedInfo.Accounts != verifyFileRes.Accounts ||
+		resealedInfo.Batches != verifyFileRes.Batches {
+		t.Fatalf("resealed summary mismatch: got %+v, want %+v", resealedInfo, verifyFileRes)
+	}
+
+	// 2. Prove O(1) chunk streaming in streamBackupFile + zoneExtractor:
+	// - Each chunk's Private bytes are wiped before the next chunk arrives.
+	// - zoneExtractor retains ONLY target.stream.test. records and discards all 3 noise zones and history.
+	ext := newZoneExtractor(targetZK)
+	var prevPriv []byte
+	chunksVisited := 0
+	if _, _, err := streamBackupFile(backupPath, key, currentSchemaVersion(), func(chunk store.SnapshotChunk) error {
+		chunksVisited++
+		if len(prevPriv) > 0 {
+			for i, b := range prevPriv {
+				if b != 0 {
+					t.Fatalf("streamBackupFile did not zero previous chunk Private[%d]=%d before chunk %d", i, b, chunk.Seq)
+				}
+			}
+			prevPriv = nil
+		}
+		for _, it := range chunk.Items {
+			if len(it.Private) > 0 {
+				prevPriv = it.Private
+				break
+			}
+		}
+		ext.addChunk(chunk)
+		return nil
+	}); err != nil {
+		t.Fatalf("streamBackupFile: %v", err)
+	}
+	if chunksVisited != verifyFileRes.ChunkCount {
+		t.Fatalf("chunksVisited = %d, want %d", chunksVisited, verifyFileRes.ChunkCount)
+	}
+	// target.stream.test. has only 4 default RRsets (SOA, NS, www A, app A) and 1 lan RRset (www A),
+	// whereas the backup has 66+ RRsets across 4 zones plus dozens of large history batches.
+	if len(ext.rawDefaultSets) != 4 || len(ext.rawViewSets["lan"]) != 1 || len(ext.rawViews) != 1 {
+		t.Fatalf("zoneExtractor retained unexpected records: default=%d lan=%d views=%d",
+			len(ext.rawDefaultSets), len(ext.rawViewSets["lan"]), len(ext.rawViews))
+	}
+
+	// 3. Streaming RestoreZone into a fresh live store restores ONLY target.stream.test.
+	liveDir := t.TempDir()
+	liveStore, err := store.Open(ctx, liveDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = liveStore.Close() }()
+
+	zr, err := RestoreZone(ctx, backupPath, key, liveStore, targetZone, "ops-stream")
+	if err != nil {
+		t.Fatalf("RestoreZone: %v", err)
+	}
+	if !zr.Created || zr.RRsetsRestored != 5 {
+		t.Fatalf("unexpected RestoreZoneResult: %+v", zr)
+	}
+	if _, ok := liveStore.ZoneInfo(targetZK); !ok {
+		t.Fatal("target zone missing after streaming RestoreZone")
+	}
+	if gotApp, err := liveStore.Item(ctx, store.RRsetKey(targetName, appName, dns.TypeA)); err != nil ||
+		gotApp.Value.Meta == nil || gotApp.Value.Meta.Comment != "stream-target-meta" {
+		t.Fatalf("target app RRset meta not preserved: (%+v, %v)", gotApp.Value.Meta, err)
+	}
+	if _, err := liveStore.Item(ctx, store.RRsetViewKey(targetName, "lan", mustName(t, "www."+targetZone), dns.TypeA)); err != nil {
+		t.Fatalf("target lan view override missing: %v", err)
+	}
+	for _, nz := range noiseZones {
+		if _, ok := liveStore.ZoneInfo(store.ZoneKey(mustName(t, nz))); ok {
+			t.Fatalf("unrelated noise zone %s leaked into RestoreZone target", nz)
+		}
+	}
+	assertNoTmpFilesInDir(t, filepath.Join(liveDir, "tmp"))
+
+	// 4. Zero-write rejection on valid-GCM backup carrying a corrupt payload (both RestoreZone & RestoreNewGroup).
+	sealCorruptGzip := func(rawPlain []byte) string {
+		t.Helper()
+		var gzBuf bytes.Buffer
+		w := gzip.NewWriter(&gzBuf)
+		_, _ = w.Write(rawPlain)
+		_ = w.Close()
+		var nonce [NonceSize]byte
+		_, _ = rand.Read(nonce[:])
+		h := Header{
+			FormatVersion: FormatVersion,
+			SchemaVersion: currentSchemaVersion(),
+			CreatedAt:     now,
+			Nonce:         nonce,
+			ServerName:    "ns-corrupt",
+		}
+		aad, err := encodeHeader(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		block, _ := aes.NewCipher(key)
+		gcm, _ := cipher.NewGCM(block)
+		sealed := gcm.Seal(append([]byte(nil), aad...), nonce[:], gzBuf.Bytes(), aad)
+		p := filepath.Join(t.TempDir(), "corrupt-valid-gcm.udnsbak")
+		if err := os.WriteFile(p, sealed, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	// Chunk 0 valid with Start=true, End=false; chunk 1 truncated -> fails during streaming decode.
+	c0Bytes, err := store.MarshalWireSnapshot(store.SnapshotChunk{
+		Seq:   0,
+		Start: true,
+		Items: []store.SnapshotItem{{
+			Key:     targetZK,
+			Version: store.Version{Time: 1, Server: 1},
+			Value:   store.Value{Data: []byte(`{}`)},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var corruptPlain bytes.Buffer
+	corruptPlain.Write([]byte{0, 0, 0, 2})                                       // 2 chunks
+	corruptPlain.Write(binary.BigEndian.AppendUint32(nil, uint32(len(c0Bytes)))) //nolint:gosec // G115: c0Bytes is a small test chunk
+	corruptPlain.Write(c0Bytes)
+	corruptPlain.Write([]byte{0, 0, 0, 100, '{', '"'}) // truncated chunk 1
+	corruptPath := sealCorruptGzip(corruptPlain.Bytes())
+
+	untouchedDir := filepath.Join(t.TempDir(), "must-not-be-created")
+	if _, err := RestoreNewGroup(ctx, corruptPath, key, untouchedDir, false); !errors.Is(err, ErrCorruptPayload) {
+		t.Fatalf("RestoreNewGroup(corrupt payload) err = %v, want ErrCorruptPayload", err)
+	}
+	if _, err := os.Stat(untouchedDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("RestoreNewGroup created target dir despite corrupt payload: err=%v", err)
+	}
+	// RestoreZone also rejects corrupt backup without altering liveStore.
+	beforeBatches, err := liveStore.Batches(ctx, liveStore.ServerID(), 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RestoreZone(ctx, corruptPath, key, liveStore, targetZone, "ops-corrupt"); !errors.Is(err, ErrCorruptPayload) {
+		t.Fatalf("RestoreZone(corrupt payload) err = %v, want ErrCorruptPayload", err)
+	}
+	afterBatches, err := liveStore.Batches(ctx, liveStore.ServerID(), 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterBatches) != len(beforeBatches) {
+		t.Fatalf("RestoreZone wrote batches despite corrupt payload: before=%d after=%d", len(beforeBatches), len(afterBatches))
+	}
+
+	// 5. Streaming RestoreNewGroup over the multi-zone, multi-chunk backup via SnapshotSpool.
+	restoredDir := filepath.Join(t.TempDir(), "restored-stream")
+	ngRes, err := RestoreNewGroup(ctx, backupPath, key, restoredDir, false)
+	if err != nil {
+		t.Fatalf("RestoreNewGroup(stream): %v", err)
+	}
+	if ngRes.NewServerID == 0 || ngRes.NewServerID == src.ServerID() {
+		t.Fatalf("unexpected NewServerID = %s (src=%s)", ngRes.NewServerID, src.ServerID())
+	}
+	if ngRes.Info.ChunkCount != verifyFileRes.ChunkCount || ngRes.Info.Zones != verifyFileRes.Zones {
+		t.Fatalf("RestoreNewGroup Info = %+v, want %+v", ngRes.Info, verifyFileRes)
+	}
+
+	// Confirm 0 leftover staging dirs or .tmp files in restoredDir.
+	entries, err := os.ReadDir(restoredDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".udns-restore-") || strings.HasSuffix(e.Name(), ".tmp") {
+			t.Fatalf("leftover restore staging artifact in %s: %s", restoredDir, e.Name())
+		}
+	}
+	assertNoTmpFilesInDir(t, filepath.Join(restoredDir, "tmp"))
+
+	// Open restored store and confirm all 4 zones, views, secrets, history, and exact DS match.
+	restored, err := store.Open(ctx, restoredDir)
+	if err != nil {
+		t.Fatalf("store.Open(restored): %v", err)
+	}
+	defer func() { _ = restored.Close() }()
+
+	if _, ok := restored.ZoneInfo(targetZK); !ok {
+		t.Fatal("target zone missing after RestoreNewGroup")
+	}
+	for _, nz := range noiseZones {
+		nn := mustName(t, nz)
+		if _, ok := restored.ZoneInfo(store.ZoneKey(nn)); !ok {
+			t.Fatalf("noise zone %s missing after RestoreNewGroup", nz)
+		}
+		if _, err := restored.Item(ctx, store.RRsetKey(nn, mustName(t, "h19."+nz), dns.TypeTXT)); err != nil {
+			t.Fatalf("noise zone %s last TXT missing: %v", nz, err)
+		}
+	}
+	dAfter, err := restored.DNSSEC(targetZK)
+	if err != nil || len(dAfter.Keys) != 1 {
+		t.Fatalf("restored DNSSEC = (%+v, %v)", dAfter, err)
+	}
+	pubAfter, err := dnssec.ParsePublicKey(dAfter.Keys[0].PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(pubAfter.DS(targetName), dsBefore) {
+		t.Fatalf("DS mismatch after streaming RestoreNewGroup: got %x, want %x", pubAfter.DS(targetName), dsBefore)
+	}
+	if p, err := restored.Private(ctx, store.Key{Kind: store.KindAccount, Account: "alice"}); err != nil || string(p.Reveal()) != "stream-account-secret-057" {
+		t.Fatalf("restored account secret = (%q, %v)", string(p.Reveal()), err)
+	}
+	if p, err := restored.Private(ctx, store.Key{Kind: store.KindToken, Account: "alice", ID: "tok1"}); err != nil || string(p.Reveal()) != "stream-token-secret-057" {
+		t.Fatalf("restored token secret = (%q, %v)", string(p.Reveal()), err)
+	}
+	if p, err := restored.Private(ctx, store.Key{Kind: store.KindTSIGKey, Zone: targetName, Account: "alice", ID: "tsig1"}); err != nil || string(p.Reveal()) != "stream-tsig-secret-057" {
+		t.Fatalf("restored TSIG secret = (%q, %v)", string(p.Reveal()), err)
+	}
+	if _, err := restored.Item(ctx, store.RRsetViewKey(targetName, "lan", mustName(t, "www."+targetZone), dns.TypeA)); err != nil {
+		t.Fatalf("restored target lan view override missing: %v", err)
+	}
+}
+
+// seedPre0008LegacyStore creates a store containing zoneName with pre-0008 legacy
+// ZoneData.RRsetMeta in KindZone and empty rrset.meta ("") on every RRset row.
+func seedPre0008LegacyStore(t *testing.T, zoneName string, expTime time.Time) *store.Store {
+	t.Helper()
+	ctx := t.Context()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	zn := mustName(t, zoneName)
+	disName := mustName(t, "dis."+zoneName)
+	lbName := mustName(t, "lb."+zoneName)
+	expName := mustName(t, "exp."+zoneName)
+	svcName := mustName(t, "svc."+zoneName)
+	plainName := mustName(t, "plain."+zoneName)
+
+	legacyZD := store.ZoneData{
+		ECSEnabled:      true,
+		QueryLogEnabled: true,
+		RRsetMeta: map[string]store.RRsetMeta{
+			store.RRsetMetaKey(disName, dns.TypeA):     {Disabled: true, Comment: "legacy-disabled"},
+			store.RRsetMetaKey(lbName, dns.TypeA):      {Comment: "legacy-weighted", Weights: []uint32{3, 7}},
+			store.RRsetMetaKey(expName, dns.TypeA):     {ExpiresAt: &expTime},
+			store.RRsetMetaKey(svcName, dns.TypeHTTPS): {AutoHints: true, Comment: "legacy-hints"},
+		},
+	}
+
+	if _, err := st.Commit(ctx, store.Edit{
+		Author: "admin",
+		Source: store.SourceCLI,
+		Items: []store.EditItem{
+			{Key: store.ZoneKey(zn), Value: store.Value{Data: store.EncodeZoneData(legacyZD)}},
+			{Key: store.RRsetKey(zn, zn, dns.TypeSOA), Value: store.Value{RRset: mustRRset(t, zoneName, dns.TypeSOA, 3600, "ns1."+zoneName+" hostmaster."+zoneName+" 0 7200 3600 1209600 300")}},
+			{Key: store.RRsetKey(zn, zn, dns.TypeNS), Value: store.Value{RRset: mustRRset(t, zoneName, dns.TypeNS, 3600, "ns1."+zoneName)}},
+			{Key: store.RRsetKey(zn, disName, dns.TypeA), Value: store.Value{RRset: mustRRset(t, "dis."+zoneName, dns.TypeA, 300, "192.0.2.10")}},
+			{Key: store.RRsetKey(zn, lbName, dns.TypeA), Value: store.Value{RRset: mustRRset(t, "lb."+zoneName, dns.TypeA, 300, "192.0.2.20", "192.0.2.21")}},
+			{Key: store.RRsetKey(zn, expName, dns.TypeA), Value: store.Value{RRset: mustRRset(t, "exp."+zoneName, dns.TypeA, 60, "192.0.2.30")}},
+			{Key: store.RRsetKey(zn, svcName, dns.TypeHTTPS), Value: store.Value{RRset: mustRRset(t, "svc."+zoneName, dns.TypeHTTPS, 300, `1 . alpn="h2"`)}},
+			{Key: store.RRsetKey(zn, plainName, dns.TypeA), Value: store.Value{RRset: mustRRset(t, "plain."+zoneName, dns.TypeA, 300, "192.0.2.40")}},
+		},
+	}); err != nil {
+		t.Fatalf("seed legacy zone %s: %v", zoneName, err)
+	}
+
+	// Sanity check: live store really uses legacy KindZone.rrset_meta with empty rrset.meta.
+	zItem, err := st.Item(ctx, store.ZoneKey(zn))
+	if err != nil || !hasLegacyRRsetMeta(zItem.Value.Data) {
+		t.Fatalf("seeded zone missing legacy rrset_meta: data=%s err=%v", zItem.Value.Data, err)
+	}
+	disItem, err := st.Item(ctx, store.RRsetKey(zn, disName, dns.TypeA))
+	if err != nil || disItem.Value.Meta == nil || !disItem.Value.Meta.Disabled || (disItem.Value.Raw != nil && len(disItem.Value.Raw.Meta) > 0) {
+		t.Fatalf("seeded dis RRset should rely on legacy fallback only: meta=%+v rawMeta=%q err=%v",
+			disItem.Value.Meta, disItem.Value.Raw.Meta, err)
+	}
+	if r := st.Zones().Find(zn, dns.TypeA).Lookup(disName, dns.TypeA); r.Kind != dns.NoName {
+		t.Fatalf("seeded disabled RRset leaked into DNS before restore: %v", r.Kind)
+	}
+	return st
+}
+
+// sealPre0008Backup exports st and seals a schema-7 FormatVersion=1 backup file, asserting
+// that KindZone carries legacy "rrset_meta" and every SnapshotRRset carries empty meta.
+func sealPre0008Backup(t *testing.T, st *store.Store, key []byte, now time.Time) string {
+	t.Helper()
+	ctx := t.Context()
+	var chunks []store.SnapshotChunk
+	if err := st.ExportSnapshot(ctx, func(c store.SnapshotChunk) error {
+		chunks = append(chunks, c)
+		return nil
+	}); err != nil {
+		t.Fatalf("ExportSnapshot: %v", err)
+	}
+	sawLegacyZone := false
+	for _, c := range chunks {
+		for _, it := range c.Items {
+			if it.Key.Kind == store.KindZone && it.Key.View == "" && hasLegacyRRsetMeta(it.Value.Data) {
+				sawLegacyZone = true
+			}
+		}
+		for _, rr := range c.RRsets {
+			if rr.Value.Meta != nil || (rr.Value.Raw != nil && len(rr.Value.Raw.Meta) > 0) {
+				t.Fatalf("pre-0008 snapshot RRset %s unexpectedly carries native meta", rr.Key)
+			}
+		}
+	}
+	if !sawLegacyZone {
+		t.Fatal("pre-0008 snapshot missing legacy KindZone rrset_meta")
+	}
+	blob, _, err := sealBackup(chunks, FormatVersion, 7, "ns-pre0008", key, now)
+	if err != nil {
+		t.Fatalf("sealBackup(schema=7): %v", err)
+	}
+	bp := filepath.Join(t.TempDir(), "pre0008.udnsbak")
+	if err := os.WriteFile(bp, blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return bp
+}
+
+func TestRestoreNewGroupMigratesPre0008RRsetMeta(t *testing.T) {
+	ctx := t.Context()
+	key := testKey(t, 0x71)
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	past := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	const z = "legacy-ng.test."
+	src := seedPre0008LegacyStore(t, z, past)
+	bp := sealPre0008Backup(t, src, key, now)
+
+	targetDir := filepath.Join(t.TempDir(), "restored-ng")
+	if _, err := RestoreNewGroup(ctx, bp, key, targetDir, false); err != nil {
+		t.Fatalf("RestoreNewGroup(pre-0008): %v", err)
+	}
+
+	restored, err := store.Open(ctx, targetDir)
+	if err != nil {
+		t.Fatalf("store.Open(restored): %v", err)
+	}
+	defer func() { _ = restored.Close() }()
+
+	zn := mustName(t, z)
+	disName := mustName(t, "dis."+z)
+	lbName := mustName(t, "lb."+z)
+	expName := mustName(t, "exp."+z)
+	svcName := mustName(t, "svc."+z)
+	plainName := mustName(t, "plain."+z)
+
+	// 1. KindZone must have "rrset_meta" stripped while keeping other zone options.
+	zItem, err := restored.Item(ctx, store.ZoneKey(zn))
+	if err != nil {
+		t.Fatalf("read restored KindZone: %v", err)
+	}
+	if hasLegacyRRsetMeta(zItem.Value.Data) || bytes.Contains(zItem.Value.Data, []byte(`"rrset_meta"`)) {
+		t.Fatalf("restored KindZone still contains legacy rrset_meta: %s", zItem.Value.Data)
+	}
+	zd := store.ParseZoneData(zItem.Value.Data)
+	if !zd.ECSEnabled || !zd.QueryLogEnabled {
+		t.Fatalf("restored KindZone lost options: %+v", zd)
+	}
+	zVerBeforePurge := zItem.Version
+
+	// 2. Every annotated RRset must have native rrset.meta populated in SQLite.
+	disGot, err := restored.Item(ctx, store.RRsetKey(zn, disName, dns.TypeA))
+	if err != nil || disGot.Value.Raw == nil || len(disGot.Value.Raw.Meta) == 0 ||
+		disGot.Value.Meta == nil || !disGot.Value.Meta.Disabled || disGot.Value.Meta.Comment != "legacy-disabled" {
+		t.Fatalf("migrated dis RRset = (meta=%+v raw=%q err=%v)", disGot.Value.Meta, disGot.Value.Raw.Meta, err)
+	}
+	lbGot, err := restored.Item(ctx, store.RRsetKey(zn, lbName, dns.TypeA))
+	if err != nil || lbGot.Value.Raw == nil || len(lbGot.Value.Raw.Meta) == 0 ||
+		lbGot.Value.Meta == nil || lbGot.Value.Meta.Comment != "legacy-weighted" || !slices.Equal(lbGot.Value.Meta.Weights, []uint32{3, 7}) {
+		t.Fatalf("migrated lb RRset = (meta=%+v raw=%q err=%v)", lbGot.Value.Meta, lbGot.Value.Raw.Meta, err)
+	}
+	expGot, err := restored.Item(ctx, store.RRsetKey(zn, expName, dns.TypeA))
+	if err != nil || expGot.Value.Raw == nil || len(expGot.Value.Raw.Meta) == 0 ||
+		expGot.Value.Meta == nil || expGot.Value.Meta.ExpiresAt == nil || !expGot.Value.Meta.ExpiresAt.Equal(past) {
+		t.Fatalf("migrated exp RRset = (meta=%+v raw=%q err=%v)", expGot.Value.Meta, expGot.Value.Raw.Meta, err)
+	}
+	svcGot, err := restored.Item(ctx, store.RRsetKey(zn, svcName, dns.TypeHTTPS))
+	if err != nil || svcGot.Value.Raw == nil || len(svcGot.Value.Raw.Meta) == 0 ||
+		svcGot.Value.Meta == nil || !svcGot.Value.Meta.AutoHints || svcGot.Value.Meta.Comment != "legacy-hints" {
+		t.Fatalf("migrated svc RRset = (meta=%+v raw=%q err=%v)", svcGot.Value.Meta, svcGot.Value.Raw.Meta, err)
+	}
+	plainGot, err := restored.Item(ctx, store.RRsetKey(zn, plainName, dns.TypeA))
+	if err != nil || plainGot.Value.Meta != nil || (plainGot.Value.Raw != nil && len(plainGot.Value.Raw.Meta) > 0) {
+		t.Fatalf("plain RRset unexpectedly got meta: meta=%+v raw=%q err=%v", plainGot.Value.Meta, plainGot.Value.Raw.Meta, err)
+	}
+
+	// 3. Disabled RRset must NOT be served in DNS, plain RRset IS served, and WeightedPool is compiled.
+	servedZ := restored.Zones().Find(zn, dns.TypeA)
+	if servedZ == nil {
+		t.Fatal("restored zone missing from served snapshot")
+	}
+	if r := servedZ.Lookup(disName, dns.TypeA); r.Kind != dns.NoName {
+		t.Fatalf("disabled RRset leaked into DNS after RestoreNewGroup: %v", r.Kind)
+	}
+	if r := servedZ.Lookup(plainName, dns.TypeA); r.Kind != dns.Found {
+		t.Fatalf("plain RRset missing from DNS after RestoreNewGroup: %v", r.Kind)
+	}
+	if pool := restored.ServedSnapshot().WeightedPool(servedZ, lbName, dns.TypeA); pool == nil || pool.TotalWeight() != 10 {
+		t.Fatalf("migrated WeightedPool = %v, want total weight 10", pool)
+	}
+
+	// 4. PurgeExpiredRRsets must purge exp via native rrset.meta without mutating KindZone.Version.
+	purged, err := restored.PurgeExpiredRRsets(ctx, now)
+	if err != nil || purged != 1 {
+		t.Fatalf("PurgeExpiredRRsets after RestoreNewGroup: purged=%d err=%v", purged, err)
+	}
+	if _, err := restored.Item(ctx, store.RRsetKey(zn, expName, dns.TypeA)); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expired RRset still present after purge: err=%v", err)
+	}
+	zAfterPurge, err := restored.Item(ctx, store.ZoneKey(zn))
+	if err != nil || zAfterPurge.Version != zVerBeforePurge {
+		t.Fatalf("PurgeExpiredRRsets mutated KindZone.Version: %s -> %s (err=%v)", zVerBeforePurge, zAfterPurge.Version, err)
+	}
+
+	// 5. ExportSnapshot from restored store emits migrated format (no legacy KindZone.rrset_meta).
+	if err := restored.ExportSnapshot(ctx, func(c store.SnapshotChunk) error {
+		for _, it := range c.Items {
+			if it.Key.Kind == store.KindZone && hasLegacyRRsetMeta(it.Value.Data) {
+				t.Fatalf("exported KindZone still contains rrset_meta: %s", it.Value.Data)
+			}
+		}
+		for _, rr := range c.RRsets {
+			if rr.Key.Name.Equal(disName) && rr.Key.Type == dns.TypeA {
+				if rr.Value.Meta == nil || !rr.Value.Meta.Disabled || rr.Value.Raw == nil || len(rr.Value.Raw.Meta) == 0 {
+					t.Fatalf("exported dis RRset missing native meta: %+v", rr.Value)
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("ExportSnapshot(restored): %v", err)
+	}
+}
+
+func TestRestoreZoneOverLegacyRRsetMetaPreservesDisabled(t *testing.T) {
+	// Unit-check structural JSON detection for hasLegacyRRsetMeta (no substring false positives).
+	if !hasLegacyRRsetMeta(json.RawMessage(`{"rrset_meta":{"a.test./A":{"disabled":true}}}`)) {
+		t.Fatal("hasLegacyRRsetMeta returned false for top-level rrset_meta key")
+	}
+	if hasLegacyRRsetMeta(json.RawMessage(`{"note":"mentions \"rrset_meta\" in a string value"}`)) {
+		t.Fatal("hasLegacyRRsetMeta false positive on string value containing rrset_meta")
+	}
+	if hasLegacyRRsetMeta(json.RawMessage(`{}`)) || hasLegacyRRsetMeta(json.RawMessage(`{"rrset_meta":`)) {
+		t.Fatal("hasLegacyRRsetMeta returned true on empty or malformed JSON")
+	}
+
+	ctx := t.Context()
+	key := testKey(t, 0x72)
+	now := time.Date(2026, 12, 26, 13, 0, 0, 0, time.UTC)
+	future := time.Date(2030, 6, 1, 0, 0, 0, 0, time.UTC)
+	const z = "legacy-rz.test."
+	zn := mustName(t, z)
+	disName := mustName(t, "dis."+z)
+	lbName := mustName(t, "lb."+z)
+	expName := mustName(t, "exp."+z)
+	svcName := mustName(t, "svc."+z)
+	plainName := mustName(t, "plain."+z)
+
+	verifyMigratedLiveZone := func(t *testing.T, label string, st *store.Store) {
+		t.Helper()
+		zItem, err := st.Item(ctx, store.ZoneKey(zn))
+		if err != nil {
+			t.Fatalf("%s: read KindZone: %v", label, err)
+		}
+		if hasLegacyRRsetMeta(zItem.Value.Data) || bytes.Contains(zItem.Value.Data, []byte(`"rrset_meta"`)) {
+			t.Fatalf("%s: KindZone still contains legacy rrset_meta: %s", label, zItem.Value.Data)
+		}
+		if !store.ParseZoneData(zItem.Value.Data).ECSEnabled {
+			t.Fatalf("%s: KindZone lost ecs_enabled: %s", label, zItem.Value.Data)
+		}
+
+		disGot, err := st.Item(ctx, store.RRsetKey(zn, disName, dns.TypeA))
+		if err != nil || disGot.Value.Raw == nil || len(disGot.Value.Raw.Meta) == 0 ||
+			disGot.Value.Meta == nil || !disGot.Value.Meta.Disabled || disGot.Value.Meta.Comment != "legacy-disabled" {
+			t.Fatalf("%s: dis RRset lost meta: meta=%+v raw=%q err=%v", label, disGot.Value.Meta, disGot.Value.Raw.Meta, err)
+		}
+		lbGot, err := st.Item(ctx, store.RRsetKey(zn, lbName, dns.TypeA))
+		if err != nil || lbGot.Value.Raw == nil || len(lbGot.Value.Raw.Meta) == 0 ||
+			lbGot.Value.Meta == nil || lbGot.Value.Meta.Comment != "legacy-weighted" || !slices.Equal(lbGot.Value.Meta.Weights, []uint32{3, 7}) {
+			t.Fatalf("%s: lb RRset lost meta: meta=%+v raw=%q err=%v", label, lbGot.Value.Meta, lbGot.Value.Raw.Meta, err)
+		}
+		expGot, err := st.Item(ctx, store.RRsetKey(zn, expName, dns.TypeA))
+		if err != nil || expGot.Value.Raw == nil || len(expGot.Value.Raw.Meta) == 0 ||
+			expGot.Value.Meta == nil || expGot.Value.Meta.ExpiresAt == nil || !expGot.Value.Meta.ExpiresAt.Equal(future) {
+			t.Fatalf("%s: exp RRset lost meta: meta=%+v raw=%q err=%v", label, expGot.Value.Meta, expGot.Value.Raw.Meta, err)
+		}
+		svcGot, err := st.Item(ctx, store.RRsetKey(zn, svcName, dns.TypeHTTPS))
+		if err != nil || svcGot.Value.Raw == nil || len(svcGot.Value.Raw.Meta) == 0 ||
+			svcGot.Value.Meta == nil || !svcGot.Value.Meta.AutoHints || svcGot.Value.Meta.Comment != "legacy-hints" {
+			t.Fatalf("%s: svc RRset lost meta: meta=%+v raw=%q err=%v", label, svcGot.Value.Meta, svcGot.Value.Raw.Meta, err)
+		}
+		plainGot, err := st.Item(ctx, store.RRsetKey(zn, plainName, dns.TypeA))
+		if err != nil || plainGot.Value.Meta != nil || (plainGot.Value.Raw != nil && len(plainGot.Value.Raw.Meta) > 0) {
+			t.Fatalf("%s: plain RRset unexpectedly got meta: meta=%+v raw=%q err=%v", label, plainGot.Value.Meta, plainGot.Value.Raw.Meta, err)
+		}
+
+		servedZ := st.Zones().Find(zn, dns.TypeA)
+		if servedZ == nil {
+			t.Fatalf("%s: zone missing from served snapshot", label)
+		}
+		if r := servedZ.Lookup(disName, dns.TypeA); r.Kind != dns.NoName {
+			t.Fatalf("%s: disabled RRset was silently re-enabled in DNS: %v", label, r.Kind)
+		}
+		if r := servedZ.Lookup(plainName, dns.TypeA); r.Kind != dns.Found {
+			t.Fatalf("%s: plain RRset missing from DNS: %v", label, r.Kind)
+		}
+		if pool := st.ServedSnapshot().WeightedPool(servedZ, lbName, dns.TypeA); pool == nil || pool.TotalWeight() != 10 {
+			t.Fatalf("%s: WeightedPool = %v, want total weight 10", label, pool)
+		}
+	}
+
+	// Build a pre-0008 backup (schema 7, KindZone.rrset_meta, rrset.meta == "").
+	livePre := seedPre0008LegacyStore(t, z, future)
+	pre0008Path := sealPre0008Backup(t, livePre, key, now)
+
+	// Subcase A: RestoreZone with pre-0008 backup onto live legacy zone with IDENTICAL RRsets & metadata.
+	resA, err := RestoreZone(ctx, pre0008Path, key, livePre, z, "ops-pre0008")
+	if err != nil {
+		t.Fatalf("RestoreZone(pre-0008 over legacy live): %v", err)
+	}
+	if resA.Created || resA.ChangesApplied != 5 { // 4 backfilled RRsets + 1 KindZone strip
+		t.Fatalf("unexpected RestoreZone(pre-0008) result: %+v", resA)
+	}
+	verifyMigratedLiveZone(t, "pre-0008 over legacy", livePre)
+
+	// Immediate re-run must be a clean no-op.
+	if noop, err := RestoreZone(ctx, pre0008Path, key, livePre, z, "ops-noop"); err != nil || noop.ChangesApplied != 0 || len(noop.Batches) != 0 {
+		t.Fatalf("expected no-op re-restore after migration, got (%+v, %v)", noop, err)
+	}
+
+	// Create a modern post-0008 backup from the migrated livePre store (native rrset.meta, no KindZone.rrset_meta).
+	modernBlob, modernHdr, err := CreateBytes(ctx, livePre, "ns-modern", key, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("CreateBytes(modern): %v", err)
+	}
+	modernPath := filepath.Join(t.TempDir(), formatBackupFilename(modernHdr.CreatedAt, "ns-modern"))
+	if err := os.WriteFile(modernPath, modernBlob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Subcase B: RestoreZone with post-0008 backup onto a fresh live legacy zone with IDENTICAL RRsets & metadata.
+	liveModern := seedPre0008LegacyStore(t, z, future)
+	resB, err := RestoreZone(ctx, modernPath, key, liveModern, z, "ops-modern")
+	if err != nil {
+		t.Fatalf("RestoreZone(post-0008 over legacy live): %v", err)
+	}
+	if resB.Created || resB.ChangesApplied != 5 {
+		t.Fatalf("unexpected RestoreZone(post-0008) result: %+v", resB)
+	}
+	verifyMigratedLiveZone(t, "post-0008 over legacy", liveModern)
+
+	// Subcase C: Multi-batch RestoreZone over live legacy zone (KindZone strip deferred after RRset backfills).
+	origBudget := restoreBatchBytesLimit
+	restoreBatchBytesLimit = 450
+	t.Cleanup(func() { restoreBatchBytesLimit = origBudget })
+
+	liveMulti := seedPre0008LegacyStore(t, z, future)
+	resC, err := RestoreZone(ctx, modernPath, key, liveMulti, z, "ops-multi")
+	if err != nil {
+		t.Fatalf("RestoreZone(multi-batch over legacy live): %v", err)
+	}
+	if resC.Created || resC.ChangesApplied != 5 || len(resC.Batches) < 2 {
+		t.Fatalf("expected multi-batch backfill restore, got %+v", resC)
+	}
+	verifyMigratedLiveZone(t, "multi-batch over legacy", liveMulti)
 }

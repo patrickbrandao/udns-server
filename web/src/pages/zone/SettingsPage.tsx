@@ -1,19 +1,132 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { useNavigate } from "react-router";
-import { api, mayBeDone } from "../../api/client";
+import { api, currentZone, fieldError, mayBeDone } from "../../api/client";
+import type { ImportZoneFormat, ImportZoneResult, Zone } from "../../api/types";
 import { useAction } from "../../hooks/useAction";
+import { useEdits } from "../../hooks/useEdits";
 import { ChangeError } from "../../ui/Async";
+import { Badge } from "../../ui/Badge";
 import { Button } from "../../ui/Button";
-import { Data } from "../../ui/Data";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
-import { SelectField, TextField } from "../../ui/fields";
+import { Data } from "../../ui/Data";
+import { Checkbox, SelectField, TextAreaField, TextField } from "../../ui/fields";
+import { Notice } from "../../ui/Notice";
 import { useNotify } from "../../ui/notifications";
 import { Time } from "../../ui/Timestamp";
-import { useUnsavedRegistry } from "../../ui/unsaved";
-import { plain } from "../../untrusted";
+import { useUnsaved, useUnsavedRegistry } from "../../ui/unsaved";
+import { exact, plain, raw, type AnyText, type Untrusted } from "../../untrusted";
 import { useZone } from "./context";
+import { zonePath } from "./path";
 
-/** What only administrators change in a zone: query logging and deletion. */
+function confineLabel(value: boolean | null | undefined): string {
+  if (value === true) return "On";
+  if (value === false) return "Off";
+  return "Inherit server default";
+}
+
+function parseAutoPtrTtl(text: string): { value?: number; error?: string } {
+  const trimmed = text.trim();
+  if (trimmed === "") return { value: 3600 };
+  if (!/^\d{1,10}$/.test(trimmed)) {
+    return { error: "Auto-PTR TTL must be a whole number from 1 to 2147483647." };
+  }
+  const n = Number(trimmed);
+  if (!Number.isInteger(n) || n < 1 || n > 2147483647) {
+    return { error: "Auto-PTR TTL must be a whole number from 1 to 2147483647." };
+  }
+  return { value: n };
+}
+
+function formatAutoPtr(
+  cfg:
+    | {
+        enabled?: boolean;
+        prefix?: AnyText;
+        suffix?: AnyText;
+        separator?: AnyText;
+        ttl?: number;
+      }
+    | null
+    | undefined,
+): ReactNode {
+  if (!cfg?.enabled) return "Off";
+  const hasPrefix = cfg.prefix !== undefined && raw(cfg.prefix) !== raw("");
+  const hasSuffix = cfg.suffix !== undefined && raw(cfg.suffix) !== raw("");
+  const hasSeparator = cfg.separator !== undefined && raw(cfg.separator) !== raw("");
+  return (
+    <>
+      On ({hasSuffix && cfg.suffix !== undefined ? <Data value={cfg.suffix} /> : "no suffix"}
+      {hasPrefix && cfg.prefix !== undefined && (
+        <>
+          , prefix <Data value={cfg.prefix} />
+        </>
+      )}
+      {hasSeparator && cfg.separator !== undefined && (
+        <>
+          , separator <Data value={cfg.separator} />
+        </>
+      )}
+      , TTL {String(cfg.ttl ?? 3600)})
+    </>
+  );
+}
+
+function formatReportChannel(value: AnyText | null | undefined): ReactNode {
+  if (value === null || value === undefined) return "Inherit server default";
+  if (raw(value) === raw("")) return "Disabled";
+  return <Data value={value} />;
+}
+
+interface AutoPtrDraft {
+  enabled: boolean;
+  suffix: string;
+  prefix: string;
+  separator: string;
+  ttl: string;
+}
+
+interface RoutingValues {
+  aliasOf: string;
+  templateZone: string;
+  autoPtr: string;
+}
+
+interface ProtocolValues {
+  confineChoice: string;
+  reportChoice: string;
+}
+
+function autoPtrOf(zone: Zone): AutoPtrDraft {
+  return {
+    enabled: Boolean(zone.auto_ptr?.enabled),
+    suffix: zone.auto_ptr?.suffix === undefined ? "" : exact(zone.auto_ptr.suffix),
+    prefix: zone.auto_ptr?.prefix === undefined ? "" : exact(zone.auto_ptr.prefix),
+    separator: zone.auto_ptr?.separator === undefined ? "-" : exact(zone.auto_ptr.separator),
+    ttl: String(zone.auto_ptr?.ttl ?? 3600),
+  };
+}
+
+function routingOf(zone: Zone): RoutingValues {
+  return {
+    aliasOf: zone.alias_of === null || zone.alias_of === undefined ? "" : exact(zone.alias_of),
+    templateZone: zone.template === null || zone.template === undefined ? "" : exact(zone.template),
+    autoPtr: JSON.stringify(autoPtrOf(zone)),
+  };
+}
+
+function protocolOf(zone: Zone): ProtocolValues {
+  const confineChoice =
+    zone.confine_to_zone === true ? "on" : zone.confine_to_zone === false ? "off" : "inherit";
+  const reportChoice =
+    zone.report_channel === null || zone.report_channel === undefined
+      ? "inherit"
+      : exact(zone.report_channel) === ""
+        ? "off"
+        : `custom:${exact(zone.report_channel)}`;
+  return { confineChoice, reportChoice };
+}
+
+/** What only administrators change in a zone: query logging, options, routing, import/export, and deletion. */
 export function SettingsPage() {
   const { zone, reload, replace, drop } = useZone();
   const { forget } = useUnsavedRegistry();
@@ -21,36 +134,122 @@ export function SettingsPage() {
   const notify = useNotify();
   const [hours, setHours] = useState("24");
   const [deleting, setDeleting] = useState(false);
-  const [confineChoice, setConfineChoice] = useState(() =>
-    zone.confine_to_zone === true ? "on" : zone.confine_to_zone === false ? "off" : "inherit",
-  );
-  const [reportMode, setReportMode] = useState(() =>
-    zone.report_channel === null || zone.report_channel === undefined
+  const [autoPtrTtlError, setAutoPtrTtlError] = useState<string>();
+  const [reportDomainError, setReportDomainError] = useState<string>();
+  const [importFormat, setImportFormat] = useState<ImportZoneFormat>("auto");
+  const [importContent, setImportContent] = useState("");
+  const [importOverwrite, setImportOverwrite] = useState(false);
+  const [importResult, setImportResult] = useState<ImportZoneResult | null>(null);
+  const [exportedText, setExportedText] = useState<string | null>(null);
+  const [cloneTarget, setCloneTarget] = useState("");
+
+  const routingEdits = useEdits(routingOf(zone), zone);
+  const protocolEdits = useEdits(protocolOf(zone), zone);
+  const {
+    values: routingValues,
+    set: setRouting,
+    changes: routingChanges,
+    isDisputed: isRoutingDisputed,
+  } = routingEdits;
+  const {
+    values: protocolValues,
+    set: setProtocol,
+    changes: protocolChanges,
+    isDisputed: isProtocolDisputed,
+  } = protocolEdits;
+
+  const autoPtrDraft = JSON.parse(routingValues.autoPtr) as AutoPtrDraft;
+  const setAutoPtr = (patch: Partial<AutoPtrDraft>) => {
+    setRouting("autoPtr", JSON.stringify({ ...autoPtrDraft, ...patch }));
+  };
+
+  const confineChoice = protocolValues.confineChoice;
+  const reportMode =
+    protocolValues.reportChoice === "inherit"
       ? "inherit"
-      : plain(zone.report_channel) === ""
+      : protocolValues.reportChoice === "off"
         ? "off"
-        : "custom",
-  );
-  const [reportDomain, setReportDomain] = useState(() =>
-    zone.report_channel === null || zone.report_channel === undefined
-      ? ""
-      : plain(zone.report_channel),
-  );
+        : "custom";
+  const reportDomain = protocolValues.reportChoice.startsWith("custom:")
+    ? protocolValues.reportChoice.slice(7)
+    : "";
+
+  const unsaved = Object.keys(routingChanges).length > 0 || Object.keys(protocolChanges).length > 0;
+  useUnsaved(unsaved ? `Settings for ${plain(zone.name)}` : undefined);
+
+  const [submittedDisabled, setSubmittedDisabled] = useState<boolean>();
+  const [submittedQueryLog, setSubmittedQueryLog] = useState<{
+    enabled: boolean;
+    hours: number | null;
+  }>();
+  const [submittedEcs, setSubmittedEcs] = useState<boolean>();
+  const [submittedRouting, setSubmittedRouting] = useState<{
+    aliasOf: string | null;
+    template: string | null;
+    autoPtr:
+      | { enabled: boolean; prefix?: string; suffix?: string; separator?: string; ttl?: number }
+      | null
+      | undefined;
+  }>();
+  const [submittedProtocol, setSubmittedProtocol] = useState<{
+    confine: boolean | null;
+    report: string | null;
+  }>();
+
+  const readCurrent = (error: unknown, settle: () => void) => {
+    const conflict = currentZone(error);
+    settle();
+    if (conflict !== undefined) {
+      replace(conflict);
+    } else {
+      reload();
+    }
+  };
+
   const { enabled } = zone.query_log;
   const ecsEnabled = zone.ecs_enabled;
+  const zoneDisabled = Boolean(zone.disabled);
+  const zonePlain = exact(zone.name).toLowerCase();
+  const isReverseZone =
+    zonePlain === "in-addr.arpa" ||
+    zonePlain.endsWith(".in-addr.arpa") ||
+    zonePlain === "ip6.arpa" ||
+    zonePlain.endsWith(".ip6.arpa");
+  const isPrimary = zone.kind === "primary";
+  const isSecondary = zone.kind === "secondary" || zone.kind === "secondary_catalog";
+
+  const toggleDisabled = useAction(async () => {
+    const nextDisabled = !zoneDisabled;
+    setSubmittedDisabled(nextDisabled);
+    try {
+      replace(await api.setZoneOptions(zone, { disabled: nextDisabled }));
+    } catch (error) {
+      if (mayBeDone(error)) drop();
+      throw error;
+    }
+    notify(zoneDisabled ? "Zone enabled for DNS answers." : "Zone disabled from DNS answers.");
+  });
   const toggle = useAction(async () => {
     const end = hours === "" ? null : Number(hours);
+    const nextEnabled = !enabled;
+    const nextHours = enabled ? null : end;
+    setSubmittedQueryLog({ enabled: nextEnabled, hours: nextHours });
     try {
-      replace(await api.setZoneQueryLog(zone, { enabled: !enabled, hours: enabled ? null : end }));
+      replace(await api.setZoneQueryLog(zone, { enabled: nextEnabled, hours: nextHours }));
     } catch (error) {
       if (mayBeDone(error)) drop();
       throw error;
     }
     notify(enabled ? "Query logging is off." : "Query logging is on.");
   });
-  const isSecondary = zone.kind === "secondary" || zone.kind === "secondary_catalog";
+  const [notifyError, setNotifyError] = useState<Untrusted>();
   const sendNotify = useAction(async () => {
+    setNotifyError(undefined);
     const res = await api.notifyZone(zone.name);
+    if (res.error !== undefined && exact(res.error) !== "") {
+      setNotifyError(res.error);
+      return;
+    }
     notify(
       res.notify_failed > 0
         ? `NOTIFY sent to ${String(res.sent)} target(s) (${String(res.notify_failed)} failed).`
@@ -62,8 +261,10 @@ export function SettingsPage() {
     notify("Zone resynchronization scheduled.");
   });
   const toggleEcs = useAction(async () => {
+    const nextEcs = !ecsEnabled;
+    setSubmittedEcs(nextEcs);
     try {
-      replace(await api.setZoneEcs(zone, { enabled: !ecsEnabled }));
+      replace(await api.setZoneEcs(zone, { enabled: nextEcs }));
     } catch (error) {
       if (mayBeDone(error)) drop();
       throw error;
@@ -78,22 +279,148 @@ export function SettingsPage() {
     const confine = confineChoice === "on" ? true : confineChoice === "off" ? false : null;
     const report =
       reportMode === "inherit" ? null : reportMode === "off" ? "" : reportDomain.trim();
+    const sent: Partial<ProtocolValues> = {
+      confineChoice: protocolValues.confineChoice,
+      reportChoice: protocolValues.reportChoice,
+    };
+    setSubmittedProtocol({ confine, report });
+    protocolEdits.start();
+    let next: Zone;
     try {
-      replace(
-        await api.setZoneOptions(zone, {
-          confine_to_zone: confine,
-          report_channel: report,
-        }),
-      );
+      next = await api.setZoneOptions(zone, {
+        confine_to_zone: confine,
+        report_channel: report,
+      });
     } catch (error) {
       if (mayBeDone(error)) drop();
+      protocolEdits.fail(mayBeDone(error));
       throw error;
     }
+    replace(next);
+    protocolEdits.settle(sent, protocolOf(next));
     notify("DNS protocol options saved.");
   });
+  const saveRoutingOptions = useAction(async () => {
+    const nextAlias = routingValues.aliasOf.trim() === "" ? null : routingValues.aliasOf.trim();
+    const nextTemplate =
+      routingValues.templateZone.trim() === "" ? null : routingValues.templateZone.trim();
+    const parsedTtl = parseAutoPtrTtl(autoPtrDraft.ttl);
+    const nextAutoPtr = isReverseZone
+      ? autoPtrDraft.enabled
+        ? {
+            enabled: true,
+            suffix: autoPtrDraft.suffix.trim(),
+            prefix: autoPtrDraft.prefix.trim(),
+            separator: autoPtrDraft.separator,
+            ttl: parsedTtl.value ?? 3600,
+          }
+        : null
+      : undefined;
+    const sent: Partial<RoutingValues> = {
+      aliasOf: routingValues.aliasOf,
+      templateZone: routingValues.templateZone,
+      ...(isReverseZone ? { autoPtr: routingValues.autoPtr } : {}),
+    };
+    setSubmittedRouting({
+      aliasOf: nextAlias,
+      template: nextTemplate,
+      autoPtr: isReverseZone ? nextAutoPtr : undefined,
+    });
+    routingEdits.start();
+    let next: Zone;
+    try {
+      next = await api.setZoneOptions(zone, {
+        alias_of: nextAlias,
+        template: nextTemplate,
+        ...(nextAutoPtr !== undefined ? { auto_ptr: nextAutoPtr } : {}),
+      });
+    } catch (error) {
+      if (mayBeDone(error)) drop();
+      routingEdits.fail(mayBeDone(error));
+      throw error;
+    }
+    replace(next);
+    routingEdits.settle(sent, routingOf(next));
+    notify("Zone routing options saved.");
+  });
+  const runImport = useAction(async (dryRun: boolean) => {
+    const res = await api.importZone(
+      zone.name,
+      { format: importFormat, content: importContent, overwrite: importOverwrite },
+      dryRun,
+    );
+    setImportResult(res);
+    if (dryRun) {
+      notify(`Validated ${String(res.imported)} record set(s) (${res.format}).`);
+    } else {
+      notify(`Imported ${String(res.imported)} record set(s) (${res.format}).`);
+      reload();
+    }
+  });
+  const runExport = useAction(async () => {
+    const text = await api.exportZone(zone.name);
+    setExportedText(text);
+    notify("Zone exported in BIND format.");
+  });
+  const runClone = useAction(async () => {
+    const created = await api.cloneZone(zone.name, cloneTarget.trim());
+    notify(
+      <>
+        Zone cloned to <Data value={created.name} />.
+      </>,
+    );
+    await navigate(zonePath(created.name));
+  });
+
+  const disabledConflict = currentZone(toggleDisabled.error);
+  const queryLogConflict = currentZone(toggle.error);
+  const ecsConflict = currentZone(toggleEcs.error);
+  const routingConflict = currentZone(saveRoutingOptions.error);
+  const protocolConflict = currentZone(saveProtocolOptions.error);
+  const protocolKnown =
+    fieldError(saveProtocolOptions.error, "report_channel") !== undefined ||
+    fieldError(saveProtocolOptions.error, "confine_to_zone") !== undefined;
 
   return (
     <div className="stack-wide form-narrow">
+      <section aria-labelledby="zone-status">
+        <h2 id="zone-status">
+          Zone status {zoneDisabled && <Badge tone="warning">Disabled</Badge>}
+        </h2>
+        <p>
+          {zoneDisabled
+            ? "Disabled. Every server stops answering DNS queries and pauses zone transfers, NOTIFY, Update Forwarding, and secondary/catalog sync while keeping its records and history."
+            : "Active. Every server answers authoritative DNS queries for this zone."}
+        </p>
+        <ChangeError
+          title="Could not change zone status"
+          change={toggleDisabled}
+          advice="Read the zone before you try again."
+          onRead={() => {
+            readCurrent(toggleDisabled.error, toggleDisabled.settle);
+          }}
+        >
+          {disabledConflict !== undefined && (
+            <dl className="facts">
+              <div>
+                <dt>Current status</dt>
+                <dd>{disabledConflict.disabled ? "Disabled" : "Active"}</dd>
+              </div>
+              {submittedDisabled !== undefined && (
+                <div>
+                  <dt>Submitted status</dt>
+                  <dd>{submittedDisabled ? "Disabled" : "Active"}</dd>
+                </div>
+              )}
+            </dl>
+          )}
+        </ChangeError>
+        <p>
+          <Button isPending={toggleDisabled.pending} onPress={toggleDisabled.run}>
+            {zoneDisabled ? "Enable zone" : "Disable zone"}
+          </Button>
+        </p>
+      </section>
       <section aria-labelledby="query-log">
         <h2 id="query-log">Query logging</h2>
         <p>
@@ -131,10 +458,42 @@ export function SettingsPage() {
           change={toggle}
           advice="Read the zone before you try again."
           onRead={() => {
-            toggle.settle();
-            reload();
+            readCurrent(toggle.error, toggle.settle);
           }}
-        />
+        >
+          {queryLogConflict !== undefined && (
+            <dl className="facts">
+              <div>
+                <dt>Current query logging</dt>
+                <dd>
+                  {queryLogConflict.query_log.enabled ? (
+                    queryLogConflict.query_log.until === null ? (
+                      "On (no end)"
+                    ) : (
+                      <>
+                        On until <Time value={queryLogConflict.query_log.until} />
+                      </>
+                    )
+                  ) : (
+                    "Off"
+                  )}
+                </dd>
+              </div>
+              {submittedQueryLog !== undefined && (
+                <div>
+                  <dt>Submitted query logging</dt>
+                  <dd>
+                    {submittedQueryLog.enabled
+                      ? submittedQueryLog.hours === null
+                        ? "On (no end)"
+                        : `On (${String(submittedQueryLog.hours)} h)`
+                      : "Off"}
+                  </dd>
+                </div>
+              )}
+            </dl>
+          )}
+        </ChangeError>
         <p>
           <Button isPending={toggle.pending} onPress={toggle.run}>
             {enabled ? "Turn query logging off" : "Turn query logging on"}
@@ -153,16 +512,222 @@ export function SettingsPage() {
           change={toggleEcs}
           advice="Read the zone before you try again."
           onRead={() => {
-            toggleEcs.settle();
-            reload();
+            readCurrent(toggleEcs.error, toggleEcs.settle);
           }}
-        />
+        >
+          {ecsConflict !== undefined && (
+            <dl className="facts">
+              <div>
+                <dt>Current ECS</dt>
+                <dd>{ecsConflict.ecs_enabled ? "On" : "Off"}</dd>
+              </div>
+              {submittedEcs !== undefined && (
+                <div>
+                  <dt>Submitted ECS</dt>
+                  <dd>{submittedEcs ? "On" : "Off"}</dd>
+                </div>
+              )}
+            </dl>
+          )}
+        </ChangeError>
         <p>
           <Button isPending={toggleEcs.pending} onPress={toggleEcs.run}>
             {ecsEnabled ? "Turn ECS off" : "Turn ECS on"}
           </Button>
         </p>
       </section>
+      {isPrimary && (
+        <section aria-labelledby="zone-routing">
+          <h2 id="zone-routing">Routing, templates and Auto-PTR</h2>
+          <p>
+            Mirror another zone as a Zone Alias, inherit default records from a template zone, or
+            synthesize reverse PTR records on unsigned reverse zones.
+          </p>
+          <TextField
+            code
+            label="Alias of zone"
+            placeholder="example.com"
+            value={routingValues.aliasOf}
+            onChange={(value) => {
+              setRouting("aliasOf", value);
+            }}
+            error={fieldError(saveRoutingOptions.error, "alias_of")}
+            hint={
+              isRoutingDisputed("aliasOf") ? (
+                <>
+                  Current value on the server:{" "}
+                  {zone.alias_of ? <Data value={zone.alias_of} /> : "None"}
+                </>
+              ) : (
+                "Leave empty to serve this zone's own records. Cannot be combined with Template."
+              )
+            }
+          />
+          <TextField
+            code
+            label="Template zone"
+            placeholder="template.example"
+            value={routingValues.templateZone}
+            onChange={(value) => {
+              setRouting("templateZone", value);
+            }}
+            error={fieldError(saveRoutingOptions.error, "template")}
+            hint={
+              isRoutingDisputed("templateZone") ? (
+                <>
+                  Current value on the server:{" "}
+                  {zone.template ? <Data value={zone.template} /> : "None"}
+                </>
+              ) : (
+                "Inherit default records from another primary zone unless overridden locally."
+              )
+            }
+          />
+          {isReverseZone && (
+            <>
+              <Checkbox
+                label="Enable dynamic Auto-PTR synthesis (unsigned reverse zones only)"
+                hint={
+                  isRoutingDisputed("autoPtr") ? (
+                    <>Current value on the server: {formatAutoPtr(zone.auto_ptr)}</>
+                  ) : undefined
+                }
+                checked={autoPtrDraft.enabled}
+                onChange={(checked) => {
+                  setAutoPtr({ enabled: checked });
+                  if (!checked && autoPtrTtlError !== undefined) setAutoPtrTtlError(undefined);
+                }}
+              />
+              {autoPtrDraft.enabled && (
+                <div className="form-grid">
+                  <TextField
+                    code
+                    label="Auto-PTR suffix domain"
+                    placeholder="isp.example.net"
+                    value={autoPtrDraft.suffix}
+                    onChange={(value) => {
+                      setAutoPtr({ suffix: value });
+                    }}
+                  />
+                  <TextField
+                    code
+                    label="Auto-PTR prefix"
+                    placeholder="host-"
+                    value={autoPtrDraft.prefix}
+                    onChange={(value) => {
+                      setAutoPtr({ prefix: value });
+                    }}
+                  />
+                  <TextField
+                    code
+                    label="Auto-PTR separator"
+                    placeholder="-"
+                    value={autoPtrDraft.separator}
+                    onChange={(value) => {
+                      setAutoPtr({ separator: value });
+                    }}
+                  />
+                  <TextField
+                    code
+                    label="Auto-PTR TTL"
+                    inputMode="numeric"
+                    value={autoPtrDraft.ttl}
+                    error={autoPtrTtlError}
+                    hint={
+                      autoPtrDraft.ttl.trim() === "" ? "Seconds (defaults to 3600)." : undefined
+                    }
+                    onChange={(value) => {
+                      setAutoPtr({ ttl: value });
+                      if (autoPtrTtlError !== undefined) setAutoPtrTtlError(undefined);
+                    }}
+                  />
+                </div>
+              )}
+            </>
+          )}
+          <ChangeError
+            title="Could not change routing options"
+            change={saveRoutingOptions}
+            advice="Read the zone before you try again."
+            onRead={() => {
+              readCurrent(saveRoutingOptions.error, saveRoutingOptions.settle);
+            }}
+          >
+            {routingConflict !== undefined && (
+              <dl className="facts">
+                <div>
+                  <dt>Current alias</dt>
+                  <dd className="code">
+                    {routingConflict.alias_of ? <Data value={routingConflict.alias_of} /> : "None"}
+                  </dd>
+                </div>
+                {submittedRouting !== undefined && (
+                  <div>
+                    <dt>Submitted alias</dt>
+                    <dd className="code">
+                      {submittedRouting.aliasOf !== null ? (
+                        <Data value={submittedRouting.aliasOf} />
+                      ) : (
+                        "None"
+                      )}
+                    </dd>
+                  </div>
+                )}
+                <div>
+                  <dt>Current template</dt>
+                  <dd className="code">
+                    {routingConflict.template ? <Data value={routingConflict.template} /> : "None"}
+                  </dd>
+                </div>
+                {submittedRouting !== undefined && (
+                  <div>
+                    <dt>Submitted template</dt>
+                    <dd className="code">
+                      {submittedRouting.template !== null ? (
+                        <Data value={submittedRouting.template} />
+                      ) : (
+                        "None"
+                      )}
+                    </dd>
+                  </div>
+                )}
+                {isReverseZone && (
+                  <>
+                    <div>
+                      <dt>Current Auto-PTR</dt>
+                      <dd>{formatAutoPtr(routingConflict.auto_ptr)}</dd>
+                    </div>
+                    {submittedRouting?.autoPtr !== undefined && (
+                      <div>
+                        <dt>Submitted Auto-PTR</dt>
+                        <dd>{formatAutoPtr(submittedRouting.autoPtr)}</dd>
+                      </div>
+                    )}
+                  </>
+                )}
+              </dl>
+            )}
+          </ChangeError>
+          <p>
+            <Button
+              isPending={saveRoutingOptions.pending}
+              onPress={() => {
+                if (isReverseZone && autoPtrDraft.enabled) {
+                  const parsedTtl = parseAutoPtrTtl(autoPtrDraft.ttl);
+                  if (parsedTtl.error !== undefined) {
+                    setAutoPtrTtlError(parsedTtl.error);
+                    return;
+                  }
+                }
+                setAutoPtrTtlError(undefined);
+                saveRoutingOptions.run();
+              }}
+            >
+              Save routing options
+            </Button>
+          </p>
+        </section>
+      )}
       <section aria-labelledby="zone-protocol-options">
         <h2 id="zone-protocol-options">DNS protocol options</h2>
         <p>
@@ -177,7 +742,15 @@ export function SettingsPage() {
             { value: "on", label: "On (isolate from other local zones)" },
             { value: "off", label: "Off" },
           ]}
-          onChange={setConfineChoice}
+          hint={
+            isProtocolDisputed("confineChoice")
+              ? `Current value on the server: ${confineLabel(zone.confine_to_zone)}`
+              : undefined
+          }
+          onChange={(value) => {
+            setProtocol("confineChoice", value);
+          }}
+          error={fieldError(saveProtocolOptions.error, "confine_to_zone")}
         />
         <SelectField
           label="DNS error reporting (RFC 9567)"
@@ -187,29 +760,229 @@ export function SettingsPage() {
             { value: "off", label: "Disabled for this zone" },
             { value: "custom", label: "Custom monitoring agent domain" },
           ]}
-          onChange={setReportMode}
+          hint={
+            isProtocolDisputed("reportChoice") && reportMode !== "custom" ? (
+              <>Current value on the server: {formatReportChannel(zone.report_channel)}</>
+            ) : undefined
+          }
+          onChange={(value) => {
+            setProtocol("reportChoice", value === "custom" ? `custom:${reportDomain}` : value);
+            if (reportDomainError !== undefined) setReportDomainError(undefined);
+          }}
         />
         {reportMode === "custom" && (
           <TextField
             label="Report channel agent domain"
-            hint="Domain name of the RFC 9567 monitoring agent, e.g. agent.example.net."
+            hint={
+              isProtocolDisputed("reportChoice") ? (
+                <>Current value on the server: {formatReportChannel(zone.report_channel)}</>
+              ) : (
+                "Domain name of the RFC 9567 monitoring agent, e.g. agent.example.net."
+              )
+            }
             value={reportDomain}
-            onChange={setReportDomain}
+            onChange={(value) => {
+              setProtocol("reportChoice", `custom:${value}`);
+              if (reportDomainError !== undefined) setReportDomainError(undefined);
+            }}
+            error={reportDomainError ?? fieldError(saveProtocolOptions.error, "report_channel")}
             code
           />
         )}
         <ChangeError
           title="Could not change DNS protocol options"
           change={saveProtocolOptions}
+          known={protocolKnown}
           advice="Read the zone before you try again."
           onRead={() => {
-            saveProtocolOptions.settle();
-            reload();
+            readCurrent(saveProtocolOptions.error, saveProtocolOptions.settle);
           }}
+        >
+          {protocolConflict !== undefined && (
+            <dl className="facts">
+              <div>
+                <dt>Current confine-to-zone</dt>
+                <dd>{confineLabel(protocolConflict.confine_to_zone)}</dd>
+              </div>
+              {submittedProtocol !== undefined && (
+                <div>
+                  <dt>Submitted confine-to-zone</dt>
+                  <dd>{confineLabel(submittedProtocol.confine)}</dd>
+                </div>
+              )}
+              <div>
+                <dt>Current report channel</dt>
+                <dd className="code">{formatReportChannel(protocolConflict.report_channel)}</dd>
+              </div>
+              {submittedProtocol !== undefined && (
+                <div>
+                  <dt>Submitted report channel</dt>
+                  <dd className="code">{formatReportChannel(submittedProtocol.report)}</dd>
+                </div>
+              )}
+            </dl>
+          )}
+        </ChangeError>
+        <p>
+          <Button
+            isPending={saveProtocolOptions.pending}
+            onPress={() => {
+              if (reportMode === "custom" && reportDomain.trim() === "") {
+                setReportDomainError("Enter a monitoring agent domain name.");
+                return;
+              }
+              setReportDomainError(undefined);
+              saveProtocolOptions.run();
+            }}
+          >
+            Save protocol options
+          </Button>
+        </p>
+      </section>
+      <section aria-labelledby="zone-import-export">
+        <h2 id="zone-import-export">Import, export and clone</h2>
+        <p>
+          {isPrimary
+            ? "Export this zone as a BIND zone file, clone it to a new zone, or import records."
+            : "Export this zone as a BIND zone file or clone it to a new primary zone."}
+        </p>
+        <ChangeError
+          title="Could not export zone"
+          change={runExport}
+          advice="Try exporting the zone again."
         />
         <p>
-          <Button isPending={saveProtocolOptions.pending} onPress={saveProtocolOptions.run}>
-            Save protocol options
+          <Button isPending={runExport.pending} onPress={runExport.run}>
+            Export BIND zone file
+          </Button>
+        </p>
+        {exportedText !== null && (
+          <TextAreaField
+            label="Exported BIND zone file"
+            rows={8}
+            readOnly
+            value={exportedText}
+            onChange={() => undefined}
+          />
+        )}
+        {isPrimary && (
+          <>
+            <SelectField
+              label="Import format"
+              value={importFormat}
+              options={[
+                { value: "auto", label: "Auto-detect" },
+                { value: "bind", label: "BIND zone file (RFC 1035)" },
+                { value: "cloudflare", label: "Cloudflare JSON" },
+                { value: "route53", label: "AWS Route 53 JSON" },
+                { value: "gcp", label: "Google Cloud DNS JSON" },
+                { value: "azure", label: "Azure DNS JSON" },
+                { value: "technitium", label: "Technitium DNS JSON" },
+              ]}
+              onChange={(v) => {
+                setImportFormat(v as ImportZoneFormat);
+              }}
+            />
+            <TextAreaField
+              label="Zone file or JSON content"
+              rows={6}
+              value={importContent}
+              onChange={setImportContent}
+              hint="Supports ; disabled and ; comment: annotations in BIND format."
+            />
+            <Checkbox
+              label="Overwrite existing non-apex records"
+              checked={importOverwrite}
+              onChange={setImportOverwrite}
+            />
+            <ChangeError
+              title="Could not import records"
+              change={runImport}
+              advice="Check the file syntax and try again."
+            />
+            <div className="row">
+              <Button
+                isPending={runImport.pending}
+                isDisabled={importContent.trim() === ""}
+                onPress={() => {
+                  runImport.run(true);
+                }}
+              >
+                Validate import (dry run)
+              </Button>
+              <Button
+                look="primary"
+                isPending={runImport.pending}
+                isDisabled={importContent.trim() === ""}
+                onPress={() => {
+                  runImport.run(false);
+                }}
+              >
+                Import records
+              </Button>
+            </div>
+            {importResult !== null && (
+              <>
+                <p className="muted">
+                  {importResult.dry_run ? "Dry run" : "Imported"}: {importResult.imported} record
+                  set(s), {importResult.skipped} skipped ({importResult.format}).
+                </p>
+                {importResult.warnings.length > 0 && (
+                  <Notice
+                    tone="warning"
+                    title={
+                      importResult.warnings.length === 1
+                        ? "1 import warning"
+                        : `${String(importResult.warnings.length)} import warnings`
+                    }
+                  >
+                    <ul>
+                      {importResult.warnings.map((w, i) => (
+                        <li key={`${String(i)}-${String(w.line ?? "")}`}>
+                          {w.line !== undefined && <>Line {w.line}: </>}
+                          {w.name !== undefined && (
+                            <>
+                              <code>
+                                <Data value={w.name} />
+                              </code>{" "}
+                            </>
+                          )}
+                          {w.type !== undefined && (
+                            <>
+                              <code>
+                                <Data value={w.type} />
+                              </code>{" "}
+                            </>
+                          )}
+                          <Data sentence value={w.message} />
+                        </li>
+                      ))}
+                    </ul>
+                  </Notice>
+                )}
+              </>
+            )}
+          </>
+        )}
+        <TextField
+          code
+          label="Clone to new zone name"
+          placeholder="staging.example.net"
+          value={cloneTarget}
+          onChange={setCloneTarget}
+        />
+        <ChangeError
+          title="Could not clone zone"
+          change={runClone}
+          advice="Verify the target zone name and try again."
+        />
+        <p>
+          <Button
+            isPending={runClone.pending}
+            isDisabled={cloneTarget.trim() === ""}
+            onPress={runClone.run}
+          >
+            Clone zone
           </Button>
         </p>
       </section>
@@ -219,7 +992,9 @@ export function SettingsPage() {
           Zone role: <code>{zone.kind}</code>.
           {isSecondary
             ? " Records are transferred from configured primary servers and are read-only locally."
-            : " Outbound AXFR/IXFR/XoT/XoQ transfers are refused by default until allow_transfer rules are configured."}
+            : zone.kind === "catalog"
+              ? " Catalog zones are managed via catalog members. Outbound AXFR/IXFR/XoT/XoQ transfers are refused by default until allow_transfer rules are configured."
+              : " Outbound AXFR/IXFR/XoT/XoQ transfers are refused by default until allow_transfer rules are configured."}
         </p>
         {isSecondary ? (
           <>
@@ -228,8 +1003,15 @@ export function SettingsPage() {
               change={triggerResync}
               advice="Check the primary servers and try again."
             />
+            {zoneDisabled && (
+              <p className="muted">This zone is disabled. Enable it before resynchronizing.</p>
+            )}
             <p>
-              <Button isPending={triggerResync.pending} onPress={triggerResync.run}>
+              <Button
+                isDisabled={zoneDisabled}
+                isPending={triggerResync.pending}
+                onPress={triggerResync.run}
+              >
                 Resync now
               </Button>
             </p>
@@ -241,8 +1023,22 @@ export function SettingsPage() {
               change={sendNotify}
               advice="Check the NOTIFY targets and try again."
             />
+            {notifyError !== undefined && (
+              <Notice tone="danger" alert title="Could not send NOTIFY">
+                <p>
+                  <Data sentence value={notifyError} />
+                </p>
+              </Notice>
+            )}
+            {zoneDisabled && (
+              <p className="muted">This zone is disabled. Enable it before sending NOTIFY.</p>
+            )}
             <p>
-              <Button isPending={sendNotify.pending} onPress={sendNotify.run}>
+              <Button
+                isDisabled={zoneDisabled}
+                isPending={sendNotify.pending}
+                onPress={sendNotify.run}
+              >
                 Send NOTIFY
               </Button>
             </p>

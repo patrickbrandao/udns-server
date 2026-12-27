@@ -42,6 +42,7 @@ const (
 	WarningClockSkew           = "clock_skew"
 	WarningIncompatibleVersion = "incompatible_version"
 	WarningDuplicateIdentity   = "duplicate_identity"
+	WarningSnapshotFailed      = "snapshot_failed"
 )
 
 // Warning is an operational synchronization warning for GET /status and GET /servers.
@@ -113,27 +114,31 @@ type Stats struct {
 
 // Default timing and queue parameters (specs/008).
 const (
-	defaultPingInterval            = 5 * time.Second
-	defaultReadTimeout             = 15 * time.Second
-	defaultHandshakeTimeout        = 10 * time.Second
-	defaultReconnectMin            = 1 * time.Second
-	defaultReconnectMax            = 30 * time.Second
-	defaultOutboundQueue           = 256
-	defaultClockSkewThreshold      = 10 * time.Second
-	defaultDeferredRetry           = 5 * time.Second
-	defaultMaxConcurrentHandshakes = 64
-	defaultMaxHandshakesPerSource  = 8
+	defaultPingInterval                     = 5 * time.Second
+	defaultReadTimeout                      = 15 * time.Second
+	defaultHandshakeTimeout                 = 10 * time.Second
+	defaultReconnectMin                     = 1 * time.Second
+	defaultReconnectMax                     = 30 * time.Second
+	defaultOutboundQueue                    = 256
+	defaultOutboundMaxBytes           int64 = 8 << 20 // 8 MiB aggregate byte cap per peer outbound queue
+	defaultApplyMaxBytes              int64 = 8 << 20 // 8 MiB aggregate byte cap per peer inbound apply queue
+	defaultClockSkewThreshold               = 10 * time.Second
+	defaultDeferredRetry                    = 5 * time.Second
+	defaultMaxConcurrentHandshakes          = 64
+	defaultMaxHandshakesPerSource           = 8
+	defaultMaxOutboundSnapshotExports       = 2 // bounds Phase 1 SQLite exports so >= 2 s.reader connections remain free
+	defaultMaxInboundSnapshots              = 2 // bounds concurrent inbound snapshot staging/imports across peers
 
-	maxApplyBatchGroup      = 64
-	batchReadPageSize       = 64
-	maxPeerAddresses        = 20
-	maxMissingPrivatePerMsg = 256
-	maxPeerMissingTracked   = 8192
-	maxResentPrivatePerConn = 4096
-	maxSnapshotChunks       = 1024
-	maxSnapshotBytes        = 128 << 20 // 128 MiB cap for one unclosed snapshot stream
-	maxDeferredBatches      = 256
-	maxWarningsKept         = 100
+	maxApplyBatchGroup            = 64
+	batchReadPageSize             = 64
+	maxPeerAddresses              = 20
+	maxMissingPrivatePerMsg       = 256
+	maxPeerMissingTracked         = 8192
+	maxResentPrivatePerConn       = 4096
+	maxSnapshotChunks             = 65536   // disk-staged safety cap for one unclosed P2P snapshot stream
+	maxSnapshotBytes        int64 = 4 << 30 // 4 GiB disk-staged safety cap for one unclosed P2P snapshot stream
+	maxDeferredBatches            = 256
+	maxWarningsKept               = 100
 )
 
 // Options configures a synchronization Engine.

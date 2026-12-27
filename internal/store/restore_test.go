@@ -609,3 +609,147 @@ func TestPreview(t *testing.T) {
 		t.Errorf("closed: %v", err)
 	}
 }
+
+// TestAudit035RestoreRRsetMeta verifies that Store.Restore (RestoreSet, RestoreBatch, RestoreInstant)
+// atomically restores and clears per-RRset metadata (disabled, comment, expires_at, weights)
+// together with the RRset without leaving phantom metadata or touching KindZone.
+func TestAudit035RestoreRRsetMeta(t *testing.T) {
+	ctx := t.Context()
+	s := newServer(t)
+	s.commit(t, newZone(testZone, rr(testZone, "app", dns.TypeA, "192.0.2.1", "192.0.2.2"))...)
+	z := name(testZone)
+	appName := name("app." + testZone)
+	appKey := RRsetKey(z, appName, dns.TypeA)
+	zVer0 := s.item(t, testZoneKey).Version
+
+	beforeMetaAt := s.item(t, appKey).Version
+	appRR := *s.item(t, appKey).Value.RRset
+	future := testStart.Add(24 * time.Hour)
+
+	// Batch 1: disable + comment + weights + expires_at with identical RDATA.
+	s.after(time.Second)
+	bMeta, err := s.CommitRRsets(ctx, "ana", SourceWeb, false, []RRsetEdit{{
+		EditItem: EditItem{Key: appKey, Base: beforeMetaAt, Value: Value{RRset: &appRR}},
+		Meta: &RRsetMetaPatch{
+			SetDisabled:  true,
+			Disabled:     true,
+			SetComment:   true,
+			Comment:      "maintenance",
+			SetExpiresAt: true,
+			ExpiresAt:    &future,
+			SetWeights:   true,
+			Weights:      []uint32{2, 8},
+		},
+	}}, nil, nil)
+	if err != nil {
+		t.Fatalf("CommitRRsets meta: %v", err)
+	}
+	if s.item(t, testZoneKey).Version != zVer0 {
+		t.Fatal("CommitRRsets unexpectedly mutated KindZone.Version")
+	}
+	if r := s.Zones().Find(z, dns.TypeA).Lookup(appName, dns.TypeA); r.Kind != dns.NoName {
+		t.Fatalf("disabled app still served: %v", r.Kind)
+	}
+
+	// RestoreBatch (Before) on bMeta must undo the metadata-only change (not ErrNothingToRestore)
+	// and must not list KindZone in NotRestored.
+	s.after(time.Second)
+	resUndo := s.restore(t, Restore{Scope: RestoreBatch, Batch: bMeta.Version})
+	if len(resUndo.NotRestored) != 0 {
+		t.Fatalf("unexpected NotRestored on metadata batch restore: %+v", resUndo.NotRestored)
+	}
+	gotClean := s.item(t, appKey)
+	if gotClean.Value.Meta != nil && !gotClean.Value.Meta.IsZero() {
+		t.Fatalf("phantom metadata left after restoring before bMeta: %+v", gotClean.Value.Meta)
+	}
+	if r := s.Zones().Find(z, dns.TypeA).Lookup(appName, dns.TypeA); r.Kind != dns.Found {
+		t.Fatalf("app not served after restoring before disable: %v", r.Kind)
+	}
+
+	// Delete app, then RestoreSet(After: true) from bMeta to bring back RRset AND its metadata.
+	s.after(time.Second)
+	if _, err := s.CommitRRsets(ctx, "ana", SourceWeb, false, []RRsetEdit{{
+		EditItem: EditItem{Key: appKey, Base: gotClean.Version},
+	}}, nil, nil); err != nil {
+		t.Fatalf("delete app: %v", err)
+	}
+	s.after(time.Second)
+	s.restore(t, Restore{Scope: RestoreSet, Batch: bMeta.Version, Name: appName, Type: dns.TypeA, After: true})
+	gotMeta := s.item(t, appKey)
+	if gotMeta.Value.Meta == nil || !gotMeta.Value.Meta.Disabled || gotMeta.Value.Meta.Comment != "maintenance" ||
+		gotMeta.Value.Meta.ExpiresAt == nil || !gotMeta.Value.Meta.ExpiresAt.Equal(future) ||
+		!slices.Equal(gotMeta.Value.Meta.Weights, []uint32{2, 8}) {
+		t.Fatalf("RestoreSet(After) lost metadata: %+v", gotMeta.Value.Meta)
+	}
+	if r := s.Zones().Find(z, dns.TypeA).Lookup(appName, dns.TypeA); r.Kind != dns.NoName {
+		t.Fatalf("restored disabled app unexpectedly served: %v", r.Kind)
+	}
+
+	// RestoreInstant back to beforeMetaAt restores clean RRset with no phantom metadata.
+	s.after(time.Second)
+	s.restore(t, Restore{Scope: RestoreInstant, Batch: beforeMetaAt})
+	gotInstant := s.item(t, appKey)
+	if gotInstant.Value.Meta != nil && !gotInstant.Value.Meta.IsZero() {
+		t.Fatalf("RestoreInstant left phantom metadata: %+v", gotInstant.Value.Meta)
+	}
+	if r := s.Zones().Find(z, dns.TypeA).Lookup(appName, dns.TypeA); r.Kind != dns.Found {
+		t.Fatalf("RestoreInstant did not re-enable app: %v", r.Kind)
+	}
+
+	// Canonical JSON key ordering in mergeRRsetMetaJSON: editing disabled+comment -> comment="beta"
+	// -> comment="alpha" must produce the exact same canonical meta JSON so restoring to the first
+	// "alpha" batch reports ErrNothingToRestore.
+	s.after(time.Second)
+	curApp := s.item(t, appKey)
+	bAlpha, err := s.CommitRRsets(ctx, "ana", SourceWeb, false, []RRsetEdit{{
+		EditItem: EditItem{Key: appKey, Base: curApp.Version, Value: Value{RRset: &appRR}},
+		Meta:     &RRsetMetaPatch{SetDisabled: true, Disabled: true, SetComment: true, Comment: "alpha"},
+	}}, nil, nil)
+	if err != nil {
+		t.Fatalf("commit alpha: %v", err)
+	}
+	s.after(time.Second)
+	bBeta, err := s.CommitRRsets(ctx, "ana", SourceWeb, false, []RRsetEdit{{
+		EditItem: EditItem{Key: appKey, Base: bAlpha.Version, Value: Value{RRset: &appRR}},
+		Meta:     &RRsetMetaPatch{SetComment: true, Comment: "beta"},
+	}}, nil, nil)
+	if err != nil {
+		t.Fatalf("commit beta: %v", err)
+	}
+	s.after(time.Second)
+	bAlpha2, err := s.CommitRRsets(ctx, "ana", SourceWeb, false, []RRsetEdit{{
+		EditItem: EditItem{Key: appKey, Base: bBeta.Version, Value: Value{RRset: &appRR}},
+		Meta:     &RRsetMetaPatch{SetComment: true, Comment: "alpha"},
+	}}, nil, nil)
+	if err != nil {
+		t.Fatalf("commit alpha2: %v", err)
+	}
+	s.after(time.Second)
+	if _, err := s.tryRestore(t, Restore{Scope: RestoreSet, Batch: bAlpha.Version, Name: appName, Type: dns.TypeA, After: true}); !errors.Is(err, ErrNothingToRestore) {
+		t.Fatalf("Restore to identical canonical meta returned %v, want ErrNothingToRestore", err)
+	}
+
+	// Explicit zero non-nil Value.Meta (&RRsetMeta{}) with populated Raw.Meta must clear known
+	// fields via mergeRRsetMetaJSON rather than silently keeping stale Raw.Meta.
+	s.after(time.Second)
+	staleRaw := rawOf(&appRR)
+	staleRaw.Meta = []byte(`{"disabled":true,"comment":"alpha","future_v15":7}`)
+	if _, err := s.Commit(ctx, Edit{
+		Author: "ana",
+		Source: SourceWeb,
+		Items: []EditItem{{
+			Key:   appKey,
+			Base:  bAlpha2.Version,
+			Value: Value{RRset: &appRR, Raw: staleRaw, Meta: &RRsetMeta{}},
+		}},
+	}); err != nil {
+		t.Fatalf("Commit with explicit zero Meta over Raw.Meta: %v", err)
+	}
+	afterZero := s.item(t, appKey)
+	if afterZero.Value.Meta != nil && !afterZero.Value.Meta.IsZero() {
+		t.Fatalf("explicit zero Meta failed to clear known fields: %+v", afterZero.Value.Meta)
+	}
+	if gotRaw := string(afterZero.Value.Raw.Meta); gotRaw != `{"future_v15":7}` {
+		t.Fatalf("explicit zero Meta Raw.Meta = %q, want %q", gotRaw, `{"future_v15":7}`)
+	}
+}

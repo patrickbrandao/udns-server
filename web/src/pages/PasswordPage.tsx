@@ -2,12 +2,13 @@ import { useState } from "react";
 import { Link, Navigate, useLocation, useNavigate } from "react-router";
 import { api, fieldError } from "../api/client";
 import { useAction } from "../hooks/useAction";
+import { AccountWait } from "../layout/AccountWait";
 import { destination } from "../layout/destination";
 import { Page } from "../layout/Page";
 import { SessionExpired } from "../layout/SessionExpired";
 import { useSession } from "../session/context";
 import { AccountName } from "../ui/AccountName";
-import { ChangeError, Loading } from "../ui/Async";
+import { ChangeError } from "../ui/Async";
 import { Button } from "../ui/Button";
 import { Notice } from "../ui/Notice";
 import { TextField } from "../ui/fields";
@@ -41,13 +42,7 @@ export function PasswordPage() {
     await navigate(destination(location.state, "password"), { replace: true });
   });
 
-  if (account === undefined) {
-    return (
-      <main id="main" tabIndex={-1} className="site-main site-main-narrow">
-        <Loading what="your account" />
-      </main>
-    );
-  }
+  if (account === undefined) return <AccountWait />;
   if (account === null) return <Navigate to="/login" replace state={{ from: "/password" }} />;
 
   const known = ["current_password", "new_password"].some(

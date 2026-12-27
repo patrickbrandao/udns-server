@@ -573,6 +573,10 @@ func TestDNSSECWarnings(t *testing.T) {
 	}}
 	check(show("example.com"), "TTL above 4 days")
 	x.Signer = changed{x.signer, func(st *server.DNSSECStatus) {
+		st.PeerPublishedUnsupported = true
+	}}
+	check(show("example.com"), "older version that does not report published DNSKEY records")
+	x.Signer = changed{x.signer, func(st *server.DNSSECStatus) {
 		st.DNSSEC.State = store.DNSSECActive
 		st.DNSSEC.Keys = make([]store.DNSSECKey, store.MaxDNSSECKeys)
 		st.Actions = []store.DNSSECAction{store.DisableDNSSEC, store.SetDenial}

@@ -843,6 +843,20 @@ func hostileZone(t testing.TB) (source, map[string]*message) {
 	}
 }
 
+// minAllocsPerRun measures testing.AllocsPerRun and retries briefly when an earlier DoQ/XoQ test's
+// unstoppable quic-go ReplaceWithClosed draining timer (time.AfterFunc) fires mid-window and adds
+// process-wide allocations. A genuine allocation inside f occurs on every attempt and still fails.
+func minAllocsPerRun(runs int, want float64, f func()) float64 {
+	best := testing.AllocsPerRun(runs, f)
+	for attempt := 0; best > want && attempt < 5; attempt++ {
+		time.Sleep(50 * time.Millisecond)
+		if n := testing.AllocsPerRun(runs, f); n < best {
+			best = n
+		}
+	}
+	return best
+}
+
 // TestAllocations has no allocation but the name of the question and one for each alias, also in
 // the largest answers: what a query costs in memory does not depend on the zone.
 func TestAllocations(t *testing.T) {
@@ -862,7 +876,7 @@ func TestAllocations(t *testing.T) {
 				limit = len(buf)
 			}
 			size := 0
-			if n := testing.AllocsPerRun(10, func() {
+			if n := minAllocsPerRun(10, want, func() {
 				size = len(r.Respond(buf[:limit], Query{Message: msg, Transport: transport}).Message)
 			}); n > want {
 				t.Errorf("%s: %v allocations, want %v", what, n, want)

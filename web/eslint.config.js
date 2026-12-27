@@ -135,6 +135,8 @@ export default defineConfig([
       "src/ui/CopyButton.tsx",
       "src/pages/UserPage.tsx",
       "src/pages/zone/RecordDialog.tsx",
+      "src/pages/zone/SettingsPage.tsx",
+      "src/pages/zone/TransfersPage.tsx",
     ],
     rules: {
       "@typescript-eslint/no-restricted-imports": [

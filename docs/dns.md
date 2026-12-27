@@ -21,7 +21,7 @@ on disk, without a restart.
 | Zone that the server does not have | `REFUSED` |
 | Any, in a server that has not received its first whole copy | `SERVFAIL` |
 | Type `ANY` | a single set of the name: the one with the shortest data (RFC 8482) |
-| Type `AXFR` or `IXFR`, or a class other than `IN` | `REFUSED` |
+| Type `AXFR` or `IXFR` (unless authorized by `allow_transfer`; see [Zone transfers](transfers.md)), or a class other than `IN` | `REFUSED` |
 
 - The server never offers recursion: `RA` is always off, and `RD` is copied from the query.
 - The names of an answer repeat the letters of the question, in the same case.
@@ -117,8 +117,8 @@ identifier of each answer, because they may come in another order (RFC 7766).
 ## Limits against abuse
 
 The per-network rate thresholds are configured with `dns.rate_limit` (equal answers) and `dns.rate_limit_network`
-(all answers), and `dns.rate_limit_exempt` lists the networks exempt from all four DNS rate limiters (UDP, plain TCP
-`DNS UPDATE`, DoT and DoH). [Metrics](metrics.md#dns-service) count what the limits held back.
+(all answers), and `dns.rate_limit_exempt` lists the networks exempt from all five DNS rate limiters (UDP, plain TCP
+`DNS UPDATE`, DoT, DoH and DoQ). [Metrics](metrics.md#dns-service) count what the limits held back.
 
 ### Answers over UDP
 
@@ -150,6 +150,12 @@ count as equal:
 
 Exempt the networks of resolvers that ask a lot, or of a monitoring system. Each limit uses about 1.6 MB of memory, with
 any number of networks.
+
+When a source network enters or leaves the blocked state, the server emits a `service` log record
+(`DNS response rate limit block` at `warn`, or `DNS response rate limit unblock` at `info`) instead of logging every
+throttled packet. Transition logging is globally bounded by a token bucket (burst of 16 events, sustained refill rate
+of 2/s per limiter), with suppressed transitions reported in the `not_logged` field on the next emitted record so a
+spoofed UDP flood across many networks cannot saturate `service.log` or rotate away `security` records.
 
 ### TCP connections
 
@@ -184,6 +190,12 @@ seconds and the 60 begin there. Linux has its own limit for both kinds together,
 keeps none above it.
 
 The log has `too many TCP connections to the DNS service` at most once a minute.
+
+When `dns.proxy_protocol` is configured, plain TCP connections from trusted L4 proxies are exempt from the 50-connection
+per-source limit on the proxy's own peer address so distinct clients can exceed 50 aggregate connections through the same
+proxy. Immediately after reading the PROXY Protocol v1/v2 header, the connection's accounting is transferred atomically
+to the real client source (`/32` IPv4 unmapped or `/56` IPv6) and enforced against the same 50-connection per-source
+limit (counting refusals in `udns_dns_tcp_connections_refused_total`). PROXY Protocol never applies to DoT (`dot.listen`).
 
 ## Counts and times of the answers
 
@@ -340,7 +352,7 @@ server drops TSIG and sends a `TC` answer so the client retries over TCP.
 
 ## DNS UPDATE
 
-Dynamic updates follow RFC 2136 and RFC 3007 on the same DNS port, over UDP, plain TCP, DoT and DoH. Updates run on a
+Dynamic updates follow RFC 2136 and RFC 3007 on the same DNS port, over UDP, plain TCP, DoT, DoH and DoQ. Updates run on a
 dedicated bounded worker pool (4 workers, global queue of 64) separate from the UDP readers and TCP/DoT query workers,
 with a per-source in-flight quota of `8` updates per client network (`/32` for IPv4, `/56` for IPv6) so one or two
 sources cannot saturate the global queue and disk writes never stall concurrent DNS queries. Each transport performs a
@@ -404,8 +416,9 @@ The data of a known type can be given in that form too: it is checked, and shown
 
 ## Data of records in text
 
-The data of a record is written as in a zone file, with its fields separated by spaces. These are the types that can be
-edited:
+The data of a record is written as in a zone file, with its fields separated by spaces. The table below summarizes the
+most common types; in addition, all other active RFC record types (such as `DNAME`, `NAPTR`, `CERT`, `LOC`, `SMIMEA`,
+`OPENPGPKEY`, `URI`, `ZONEMD` and `HINFO` — see [API](api.md)) and generic RFC 3597 `TYPEnnn` types can also be edited:
 
 | Type | Fields | Example |
 |---|---|---|
@@ -447,11 +460,16 @@ DNSKEY, RRSIG, NSEC, NSEC3 and NSEC3PARAM have a text form too, but only the ser
 | `port` | number from 0 to 65535 |
 | `ipv4hint`, `ipv6hint` | list of addresses |
 | `ech` | keys of Encrypted ClientHello (RFC 9848): the ECHConfigList that the TLS server gives, in Base64, without spaces or escapes |
+| `dohpath` | URI template for DNS over HTTPS (RFC 9461), non-empty string |
+| `ohttp` | none; marks Oblivious HTTP target (RFC 9540) |
+| `tls-supported-groups` | comma-separated list of unique 16-bit TLS named group identifiers |
+| `docpath` | URI template for DNS over CoAP, non-empty string |
+| `pvd` | none; marks Provisioning Domain support |
+| `oots` | integer from 0 to 100 |
 | `key` and a number, such as `key65280` | any bytes, written as a string |
 
 Items of a list are separated by commas. The parameters may come in any order, each one once, and are stored and shown
-in the order of their numbers. A parameter that is not in the table, such as `dohpath`, is written with its number:
-`key7`.
+in the order of their numbers. A parameter that is not in the table is written with its number, such as `key65280`.
 
 A record with priority 0 is an alias and has no parameters: clients ignore them (RFC 9460), so they are refused instead
 of being stored without effect.
@@ -572,8 +590,10 @@ state and the time that the signatures still have.
 
 ### Key
 
-Each zone has a single key, of ECDSA P-256 with SHA-256 (algorithm 13), with the flags 257. The DS record for the registrar
-has a SHA-256 digest (type 2). While the key is changed, the zone has two, and each one signs everything: who validates with
+Each zone uses a single combined signing key (CSK, flags 257), defaulting to ECDSA P-256 with SHA-256 (algorithm 13);
+all six DNSSEC algorithms are supported (`ECDSAP256SHA256`, `ECDSAP384SHA384`, `ED25519`, `ED448`, `RSASHA256` and
+`RSASHA512` — see [DNSSEC](dnssec.md)). DS records for the registrar are generated with SHA-256 (type 2) and SHA-384
+(type 4) digests. While the key is changed, the zone has two, and each one signs everything: who validates with
 any of the two finds all the signatures that it needs. Two servers that enable DNSSEC at the same time may make two keys
 with the same tag. Both sign, and who validates tries the signatures with each one.
 
@@ -680,3 +700,40 @@ of the group is always recorded here, and the zone goes on signed in the old way
 
 Two ways out: NSEC instead of NSEC3, in the zones under `ip6.arpa`, or more memory. A reverse zone of 50,000 addresses spread
 at random needs a container of 384 MB with NSEC3, or 640 MB to change its key too. With NSEC, 256 MB is enough for both.
+
+## Zone options, disabled records, and routing
+
+- **Disabled zones and RRsets:** A zone marked `disabled` stops answering queries, rejects `AXFR`/`IXFR` transfers
+  (`REFUSED` + `EDE NotAuthoritative`), pauses outgoing and incoming `DNS NOTIFY`, stops `Update Forwarding`, and
+  pauses `secondary`/`secondary_catalog` synchronization and catalog member reconciliation without losing its records
+  or history. Re-enabling the zone resumes normal answers, notifications, and transfers. Individual non-apex RRsets
+  marked `disabled` (via API, web UI, MCP, or BIND/Technitium import) are excluded from DNS answers, DNSSEC signing,
+  `NSEC`/`NSEC3` chains, and `AXFR` transfers. Apex `SOA` and `NS` records cannot be disabled.
+- **Managed `ZONEMD` (RFC 8976):** When a Primary zone carries an apex `ZONEMD` RRset, the server automatically recomputes
+  the digest whenever zone content or SOA serial changes (for unsigned zones in the store, and for signed zones in the
+  DNSSEC signer over the full signed zone before signing `ZONEMD` last).
+- **Weighted Round Robin:** Setting positive `weights` on an `A` or `AAAA` RRset compiles a weighted candidate
+  pool (and pre-signs every candidate when DNSSEC is active). Each query picks one candidate proportionally to its weight.
+- **Auto-PTR:** On unsigned reverse zones (`in-addr.arpa` / `ip6.arpa`), enabling `auto_ptr` dynamically synthesizes PTR
+  answers from the queried address when no static record exists, returns authoritative `NODATA` for non-`PTR` queries and
+  RFC 8020 empty non-terminals, and expands IPv6 addresses to 8 full 4-hex-digit groups.
+- **Zone Alias and Zone Template:** Setting `alias_of` mirrors another active (`disabled: false`) `primary` zone's
+  records rewritten to the alias zone's origin while preserving the alias zone's apex `SOA`/`NS`. Setting `template`
+  inherits default records from another active `primary` zone unless overridden locally; local records also take
+  precedence for `CNAME` exclusivity (RFC 1034, section 3.6.2), so a local `CNAME` suppresses non-DNSSEC template
+  defaults at the same name and any local non-DNSSEC record suppresses a template `CNAME` at that name. Edits to a
+  shared target or template zone are not blocked by conflicts introduced in dependent zones: those problems are
+  recorded as warnings on the dependent zone and filtered out of the edited zone's API and MCP responses. Setting
+  either option via `PUT /api/v1/zones/{zone}/options` requires read access to the target zone and every zone reached
+  transitively through its `alias_of`/`template` chain (`404 not_found` when out of scope or missing, without revealing
+  zone existence or cycles), and `catalog`, `secondary`, `secondary_catalog`, or `disabled` targets are refused. If a
+  target zone is later disabled, deleted, or changed away from `primary`, dependent alias and template zones
+  immediately stop materializing its records and fall back to their own records. Cycles and combining both on the same
+  zone are refused.
+- **Automatic `SVCB`/`HTTPS` hints, `sync_ptr`, and expiration:** Setting `auto_hints: true` on `SVCB`/`HTTPS` keeps
+  `ipv4hint`/`ipv6hint` synchronized with sibling `A`/`AAAA` RRsets. Passing `sync_ptr: true` on `A`/`AAAA` edits
+  maintains matching `PTR` records in active (`disabled: false`), non-alias hosted `primary` reverse zones: reverse
+  zones outside the caller's scope are silently skipped without reading or modifying them (indistinguishable from an
+  unhosted reverse zone), while a caller that can see the reverse zone without edit permission receives `403 forbidden`
+  before any existing `PTR` record is inspected.
+  RRsets with `expires_at` are purged automatically every 60 seconds via synchronized batches recorded in history.

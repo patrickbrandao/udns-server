@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"slices"
@@ -32,15 +34,22 @@ const (
 // tsigLabelPattern matches KeyLabel in openapi.yaml.
 var tsigLabelPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
 
+// TSIGRuleData is the persisted JSON form of one granular DNS UPDATE rule (F11, D-0057).
+type TSIGRuleData struct {
+	Pattern string   `json:"pattern"`
+	Types   []string `json:"types"`
+}
+
 // TSIGKeyData is the public JSON stored in store.KindTSIGKey items (Value.Data).
 // The raw TSIG secret bytes are stored separately in store.EditItem.Private (encrypted at rest).
 type TSIGKeyData struct {
-	Name      string     `json:"name"`
-	Algorithm string     `json:"algorithm"`
-	ACMEOnly  bool       `json:"acme_only"`
-	ACMEName  string     `json:"acme_name,omitempty"`
-	CreatedAt time.Time  `json:"created_at"`
-	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	Name      string         `json:"name"`
+	Algorithm string         `json:"algorithm"`
+	ACMEOnly  bool           `json:"acme_only"`
+	ACMEName  string         `json:"acme_name,omitempty"`
+	Rules     []TSIGRuleData `json:"rules,omitempty"`
+	CreatedAt time.Time      `json:"created_at"`
+	ExpiresAt *time.Time     `json:"expires_at,omitempty"`
 }
 
 // tsigKeyView is the schema TsigKey of the contract. It never contains the secret.
@@ -52,6 +61,7 @@ type tsigKeyView struct {
 	Owner     string     `json:"owner"`
 	ACMEOnly  bool       `json:"acme_only"`
 	ACMEName  *string    `json:"acme_name"`
+	Rules     []ruleView `json:"rules,omitempty"`
 	CreatedAt time.Time  `json:"created_at"`
 	ExpiresAt *time.Time `json:"expires_at"`
 	Version   string     `json:"version"`
@@ -61,6 +71,21 @@ func decodeTSIGKeyData(raw json.RawMessage) TSIGKeyData {
 	var d TSIGKeyData
 	_ = json.Unmarshal(raw, &d)
 	return d
+}
+
+// decodeTSIGKeyDataStrict decodes a KindTSIGKey payload rejecting any unknown fields
+// so keys carrying future restrictions from newer versions fail closed (D-0034).
+func decodeTSIGKeyDataStrict(raw json.RawMessage) (TSIGKeyData, bool) {
+	var d TSIGKeyData
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&d); err != nil {
+		return TSIGKeyData{}, false
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return TSIGKeyData{}, false
+	}
+	return d, true
 }
 
 func viewTSIGKey(zone dns.Name, item store.Item) tsigKeyView {
@@ -83,6 +108,12 @@ func viewTSIGKey(zone dns.Name, item store.Item) tsigKeyView {
 		if parsed, err := dns.ParseName(d.ACMEName); err == nil && !parsed.IsRoot() {
 			text := nameText(parsed)
 			v.ACMEName = &text
+		}
+	}
+	if len(d.Rules) > 0 {
+		v.Rules = make([]ruleView, len(d.Rules))
+		for i, r := range d.Rules {
+			v.Rules[i] = ruleView{Pattern: r.Pattern, Types: slices.Clone(r.Types)}
 		}
 	}
 	if d.ExpiresAt != nil {
@@ -160,16 +191,13 @@ func (a *API) createTSIGKey(r *request) (reply, error) {
 			acmeName = n.Lower()
 		}
 	})
+	rules := readRules(f, acmeOnly, &r.zone)
 	now := a.now().UTC().Truncate(time.Millisecond)
 	var expiresAt *time.Time
 	f.orNull("expires_at", func() {
 		before := len(f.findings)
 		t := f.instant("expires_at")
 		if len(f.findings) != before {
-			return
-		}
-		if t.IsZero() {
-			f.fail("expires_at", "Must be an instant in UTC, such as 2026-01-31T12:00:00Z.")
 			return
 		}
 		t = t.UTC().Truncate(time.Millisecond)
@@ -192,6 +220,16 @@ func (a *API) createTSIGKey(r *request) (reply, error) {
 	}
 	if acmeOnly && !acmeName.IsRoot() {
 		data.ACMEName = acmeName.String()
+	}
+	if len(rules) > 0 {
+		data.Rules = make([]TSIGRuleData, len(rules))
+		for i, rule := range rules {
+			types := make([]string, len(rule.Types))
+			for j, t := range rule.Types {
+				types[j] = t.String()
+			}
+			data.Rules[i] = TSIGRuleData{Pattern: rule.Pattern, Types: types}
+		}
 	}
 	encodedData, err := json.Marshal(data)
 	if err != nil {
@@ -253,7 +291,7 @@ func (a *API) createTSIGKey(r *request) (reply, error) {
 		ulog.String("algorithm", algorithm),
 		ulog.Bool("acme_only", acmeOnly),
 	)
-	a.audit(r, "tsig_key.create", name+"."+nameText(zone), fmt.Sprintf("id=%s algorithm=%s acme_only=%t", id, algorithm, acmeOnly))
+	a.audit(r, "tsig_key.create", name+"."+nameText(zone), fmt.Sprintf("id=%s algorithm=%s acme_only=%t rules=%d", id, algorithm, acmeOnly, len(data.Rules)))
 	return reply{
 		status: http.StatusCreated,
 		body: map[string]any{

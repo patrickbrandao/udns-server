@@ -211,8 +211,9 @@ type Batch struct {
 // preparedChange is a change that was checked, with its values as the database keeps them.
 type preparedChange struct {
 	Change
-	index           int
-	value, previous []byte
+	index              int
+	value, previous    []byte
+	meta, previousMeta string
 }
 
 // prepare checks a batch, in itself only: every server has to come to the same answer about a
@@ -250,7 +251,7 @@ func (s *Store) prepare(b Batch, edit bool) ([]preparedChange, error) {
 		}
 		ops[c.Key] = c.Op
 		size += changeFixedSize + c.Key.Zone.Len() + c.Key.Name.Len() + len(c.Key.Account) + len(c.Key.ID) +
-			len(p.value) + len(p.Private) + len(p.previous)
+			len(p.value) + len(p.meta) + len(p.Private) + len(p.previous) + len(p.previousMeta)
 		out[i] = p
 	}
 	if size > MaxBatchSize && !errors.Is(errs.err(), ErrItemSize) { // splitting the batch would not help
@@ -358,13 +359,19 @@ func (s *Store) prepareChange(p *preparedChange, version Version, edit bool) (fi
 	if p.value, err = p.Value.encode(p.Key); err != nil {
 		return "value", err
 	}
-	if len(p.value)+len(p.Private) > MaxItemSize {
+	if p.meta, err = p.Value.encodeMeta(p.Key); err != nil {
+		return "value", err
+	}
+	if len(p.value)+len(p.meta)+len(p.Private) > MaxItemSize {
 		return "value", ErrItemSize
 	}
 	if p.previous, err = p.Previous.encode(p.Key); err != nil {
 		return "previous", err
 	}
-	p.Value, err = s.decode(p.Key, p.value)
+	if p.previousMeta, err = p.Previous.encodeMeta(p.Key); err != nil {
+		return "previous", err
+	}
+	p.Value, err = s.decodeWithMeta(p.Key, p.value, p.meta)
 	return "value", err
 }
 
@@ -413,8 +420,9 @@ type wireCreations struct {
 }
 
 type wireRRset struct {
-	TTL  uint32   `json:"ttl"`
-	Data [][]byte `json:"data"`
+	TTL  uint32          `json:"ttl"`
+	Data [][]byte        `json:"data"`
+	Meta json.RawMessage `json:"meta,omitempty"`
 }
 
 type wireValue struct {
@@ -533,15 +541,23 @@ func toWireValue(v Value) (*wireValue, error) {
 	if v.IsZero() {
 		return nil, nil
 	}
-	if v.Data != nil && (v.Raw != nil || v.RRset != nil) {
+	if v.Data != nil && (v.Raw != nil || v.RRset != nil || (v.Meta != nil && !v.Meta.IsZero())) {
 		return nil, ErrValueKind
 	}
 	if v.Raw != nil {
-		return &wireValue{RRset: &wireRRset{TTL: v.Raw.TTL, Data: v.Raw.Data}}, nil
+		meta := v.Raw.Meta
+		if len(meta) == 0 && v.Meta != nil && !v.Meta.IsZero() {
+			meta = EncodeRRsetMeta(*v.Meta)
+		}
+		return &wireValue{RRset: &wireRRset{TTL: v.Raw.TTL, Data: v.Raw.Data, Meta: meta}}, nil
 	}
 	if v.RRset != nil {
 		raw := rawOf(v.RRset)
-		return &wireValue{RRset: &wireRRset{TTL: raw.TTL, Data: raw.Data}}, nil
+		var meta json.RawMessage
+		if v.Meta != nil && !v.Meta.IsZero() {
+			meta = EncodeRRsetMeta(*v.Meta)
+		}
+		return &wireValue{RRset: &wireRRset{TTL: raw.TTL, Data: raw.Data, Meta: meta}}, nil
 	}
 	return &wireValue{Data: v.Data}, nil
 }
@@ -554,7 +570,19 @@ func fromWireValue(w *wireValue) (Value, error) {
 		return Value{}, ErrValueKind
 	}
 	if w.RRset != nil {
-		return Value{Raw: &RawRRset{TTL: w.RRset.TTL, Data: w.RRset.Data}}, nil
+		raw := &RawRRset{TTL: w.RRset.TTL, Data: w.RRset.Data}
+		var metaPtr *RRsetMeta
+		if len(w.RRset.Meta) > 0 {
+			compacted, err := compactMetaJSON(w.RRset.Meta)
+			if err != nil {
+				return Value{}, err
+			}
+			raw.Meta = json.RawMessage(compacted)
+			if m := ParseRRsetMeta(raw.Meta); !m.IsZero() {
+				metaPtr = &m
+			}
+		}
+		return Value{Raw: raw, Meta: metaPtr}, nil
 	}
 	if len(w.Data) > 0 {
 		return Value{Data: w.Data}, nil
@@ -699,16 +727,22 @@ func checkWireJSON(data []byte) error {
 
 // MarshalWireBatch encodes a batch as UTF-8 JSON for transmission over the TLS sync channel,
 // explicitly including Created, PrivateOmitted and decrypted Private bytes (specs/008).
+// Uses SetEscapeHTML(false) so '<', '>' and '&' in DNS names or JSON metadata do not expand 6x
+// and push valid <= 1 MiB batches past MaxWireMessageSize (4 MiB).
 func MarshalWireBatch(b Batch) ([]byte, error) {
 	wb, err := toWireBatch(b)
 	if err != nil {
 		return nil, err
 	}
 	defer clearWireBatchPrivate(&wb)
-	out, err := json.Marshal(wb)
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(wb); err != nil {
+		clear(buf.Bytes())
 		return nil, err
 	}
+	out := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 	if len(out) > MaxWireMessageSize {
 		clear(out)
 		return nil, fmt.Errorf("wire batch exceeds %d bytes: %w", MaxWireMessageSize, ErrBatchSize)

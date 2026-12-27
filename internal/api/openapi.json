@@ -7,7 +7,7 @@
    "name": "Apache 2.0",
    "identifier": "Apache-2.0"
   },
-  "description": "Administration of an authoritative DNS server. The web interface and the MCP server follow the same rules.\n\n**Format.** JSON in UTF-8. Names of fields and values of lists are in `snake_case`. Instants are in UTC,\nsuch as `2026-01-31T12:00:00Z`. A field that has no value is `null`, never absent. A request with a\nfield or a parameter that is not here is refused. Later versions may add routes, fields to answers and\nvalues to lists of words in answers: a client ignores the fields that it does not know.\n\n**Authentication.** `Authorization: Bearer <token>`, or the cookie of a session. When a request has both, the\ntoken counts and the cookie is ignored. A request with the cookie that is not a GET also needs the header\n`X-UDNS-Request: web`, and so do signing in and signing out: a page of another site cannot send it. A request with\na session may also send `X-UDNS-Account` with the user name that the client expects the session to belong to: if it\nbelongs to another account, the server refuses with 401 and `wrong_account` without changing anything. The header is\noptional, ignored with a token, and never counts as a credential. Signing in and\nevery credential are refused with `insecure_connection` over HTTP without encryption, except from the machine of the\nserver itself or through a trusted proxy that reports HTTPS. Only signing out takes the cookie over HTTP too.\n\n**What takes a session.** No token, not even one of an administrator, changes who has access: creating, changing and\ndeleting accounts, permissions and TSIG keys, everything of tokens and the own password. These operations have only\n`session` in `security`, and a token gets 403 with `credential_not_accepted`. Reading accounts, permissions and\nTSIG keys takes a token too.\n\n**Permission.** Checked in this order: the encryption (403), the credential (401), the header above, the temporary\npassword and the kind of credential (403), whether the account sees the zone (404), and its role (403). A zone that the account, or\nthe token, does not see gets the same answer as one that does not exist. A change is checked again in its turn to be\nwritten: who lost the permission while it waited gets the same errors, and nothing is written. `x-minimum-role` has\nthe least role of each operation:\n\n- `none`: no credential is needed;\n- `any`: any account;\n- `viewer`, `editor`, `administrator`: in the zone, in a path that starts with `/zones/{zone}`;\n- `administrator` in any other path: an administrator, and a token of one, with that role and without a list of zones,\n  where `security` has `token`;\n- `viewer` in `GET /zones`: any account, which gets the zones that it sees, maybe none.\n\n**Versions.** Each item has a `version`, an opaque text. A single item also has it in the header `ETag`, in quotes,\nexcept the own account in `GET /me`, which has no version.\nA change sends in `If-Match` the version that was read: without it the answer is 428, and with one that is\nnot the current one, 412 with the current value. To create a record set or a permission with `PUT`, send\n`If-None-Match: *` instead. Lists and weak tags are refused. What is created with `POST`, the session and the\nown password (where the current password takes its place) have no version to send.\n\n**Errors.** RFC 9457, as `application/problem+json`, with a `code` from the closed list `x-problem-codes`. An\nerror with a `code` means that nothing was done, whatever its status, except `result_unknown`: the disk failed\nat the confirmation, and the change is there, whole, or not at all, after the server restarts. The API never\nanswers 502 nor 504. No error repeats a password, a token or a secret of the request.\n\n**Lists.** Pages of 100 items, or of `limit`, up to 1000. A page may have fewer items than asked, so that the\nanswer is not too long: only `next_cursor: null` means the end. A cursor is opaque and valid only with the same\nfilters. A filter compares the whole value, without regard to the case of letters; only `search` looks for a part.\n\n**Limits.** Bodies of up to 1 MB, or 32 KB to sign in and to change the own password, and 20 requests per second for each token or session, or for\neach address, or IPv6 /56 network, when there is no valid one.\n"
+  "description": "Administration of an authoritative DNS server. The web interface and the MCP server follow the same rules.\n\n**Format.** JSON in UTF-8. Names of fields and values of lists are in `snake_case`. Instants are in UTC,\nsuch as `2026-01-31T12:00:00Z`. A field that has no value is `null`, never absent. A request with a\nfield or a parameter that is not here is refused. Later versions may add routes, fields to answers and\nvalues to lists of words in answers: a client ignores the fields that it does not know.\n\n**Authentication.** `Authorization: Bearer <token>`, or the cookie of a session. When a request has both, the\ntoken counts and the cookie is ignored. A request with the cookie that is not a GET also needs the header\n`X-UDNS-Request: web`, and so do signing in and signing out: a page of another site cannot send it. A request with\na session may also send `X-UDNS-Account` with the user name that the client expects the session to belong to: if it\nbelongs to another account, the server refuses with 401 and `wrong_account` without changing anything. The header is\noptional, ignored with a token, and never counts as a credential. Signing in and\nevery credential are refused with `insecure_connection` over HTTP without encryption, except from the machine of the\nserver itself or through a trusted proxy that reports HTTPS. Only signing out takes the cookie over HTTP too.\n\n**What takes a session.** No token, not even one of an administrator, changes who has access: creating, changing and\ndeleting accounts, permissions and TSIG keys, everything of tokens and the own password. These operations have only\n`session` in `security`, and a token gets 403 with `credential_not_accepted`. Reading accounts, permissions and\nTSIG keys takes a token too.\n\n**Permission.** Checked in this order: the encryption (403), the credential (401), the header above, the temporary\npassword and the kind of credential (403), whether the account sees the zone (404), and its role (403). A zone that the account, or\nthe token, does not see gets the same answer as one that does not exist. A change is checked again in its turn to be\nwritten: who lost the permission while it waited gets the same errors, and nothing is written. `x-minimum-role` has\nthe least role of each operation:\n\n- `none`: no credential is needed;\n- `any`: any account;\n- `viewer`, `editor`, `administrator`: in the zone, in a path that starts with `/zones/{zone}`;\n- `administrator` in any other path: an administrator, and a token of one, with that role and without a list of zones,\n  where `security` has `token`;\n- `viewer` in `GET /zones`: any account, which gets the zones that it sees, maybe none.\n\n**Versions.** Each item has a `version`, an opaque text. A single item also has it in the header `ETag`, in quotes,\nexcept the own account in `GET /me`, which has no version.\nA change sends in `If-Match` the version that was read: without it the answer is 428, and with one that is\nnot the current one, 412 with the current value. To create a record set or a permission with `PUT`, send\n`If-None-Match: *` instead. Lists and weak tags are refused. What is created with `POST`, the session and the\nown password (where the current password takes its place) have no version to send.\n\n**Errors.** RFC 9457, as `application/problem+json`, with a `code` from the closed list `x-problem-codes`. An\nerror with a `code` means that nothing was done, whatever its status, except `result_unknown`: the disk failed\nat the confirmation, and the change is there, whole, or not at all, after the server restarts. The API never\nanswers 502 nor 504. No error repeats a password, a token or a secret of the request.\n\n**Lists.** Pages of 100 items, or of `limit`, up to 1000. A page may have fewer items than asked, so that the\nanswer is not too long: only `next_cursor: null` means the end. A cursor is opaque and valid only with the same\nfilters. A filter compares the whole value, without regard to the case of letters; only `search` looks for a part.\n\n**Limits.** Bodies of up to 1 MB, 128 KB for `POST /tools/tlsa-from-pem`, or 32 KB to sign in, change the own password, or create a token, and 20 requests per second for each token or session, or for\neach address, or IPv6 /56 network, when there is no valid one.\n"
  },
  "servers": [
   {
@@ -235,7 +235,7 @@
    "code": "zone_read_only",
    "status": 409,
    "done": "nothing",
-   "meaning": "This secondary zone is read-only and cannot be edited directly."
+   "meaning": "This zone is read-only or managed via catalog-members and cannot be edited directly."
   },
   {
    "code": "version_conflict",
@@ -251,7 +251,7 @@
    "code": "body_too_large",
    "status": 413,
    "done": "nothing",
-   "meaning": "The body has more than 1 MB, or more than 32 KB to sign in or to change the own password."
+   "meaning": "The body has more than 1 MB, more than 128 KB for POST /tools/tlsa-from-pem, or more than 32 KB to sign in, change the own password, or create a token."
   },
   {
    "code": "unsupported_media_type",
@@ -1379,7 +1379,7 @@
              },
              "name": {
               "type": "string",
-              "maxLength": 255,
+              "maxLength": 1010,
               "x-free-text": true
              },
              "type": {
@@ -1422,6 +1422,9 @@
      "409": {
       "$ref": "#/components/responses/NotEnoughMemory"
      },
+     "412": {
+      "$ref": "#/components/responses/ZoneChanged"
+     },
      "413": {
       "$ref": "#/components/responses/BodyTooLarge"
      },
@@ -1455,7 +1458,7 @@
      "Zones"
     ],
     "summary": "Export a zone as a BIND Zone File",
-    "description": "Exports the active records of the zone in RFC 1035 BIND Zone File format.",
+    "description": "Exports the active records of the zone (including locally transferred records of secondary zones) in RFC 1035 BIND Zone File format.",
     "security": [
      {
       "session": []
@@ -1519,7 +1522,7 @@
      "Zones"
     ],
     "summary": "Clone a zone",
-    "description": "Creates a new zone copying all active editable records from the source zone without DNSSEC keys.",
+    "description": "Creates a new primary zone copying all active editable records from the source zone (including transferred secondary zones) without DNSSEC keys.",
     "security": [
      {
       "session": []
@@ -1616,11 +1619,11 @@
          "title": "Conflict",
          "status": 409,
          "code": "zone_exists",
-         "detail": "One of the zones already exists.",
+         "detail": "The target zone already exists.",
          "errors": [
           {
-           "index": 0,
-           "field": "names",
+           "index": null,
+           "field": "target",
            "name": null,
            "type": null,
            "detail": "The zone staging.example.com already exists."
@@ -1735,7 +1738,7 @@
          "properties": {
           "record": {
            "type": "string",
-           "maxLength": 2048,
+           "maxLength": 140000,
            "x-free-text": true
           }
          }
@@ -2255,7 +2258,7 @@
      "Records"
     ],
     "summary": "Records of a zone",
-    "description": "In the canonical order of DNS names, also the inactive sets. With a token restricted to ACME challenges, only the sets\nthat it may change.\n",
+    "description": "In the canonical order of DNS names, also the inactive sets. With a token restricted to ACME challenges (`acme_only`)\nor by granular `rules`, only the sets that it may access.\n",
     "security": [
      {
       "session": []
@@ -3584,6 +3587,26 @@
      "404": {
       "$ref": "#/components/responses/NotFound"
      },
+     "409": {
+      "description": "The signatures of the zone would not fit in the memory of the server.",
+      "x-codes": [
+       "not_enough_memory"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Conflict",
+         "status": 409,
+         "code": "not_enough_memory",
+         "detail": "The signatures of the zone do not fit in the memory of this server, so nothing changed. Give it more memory, or make the zone smaller."
+        }
+       }
+      }
+     },
      "412": {
       "$ref": "#/components/responses/ZoneChanged"
      },
@@ -3704,6 +3727,26 @@
      "404": {
       "$ref": "#/components/responses/NotFound"
      },
+     "409": {
+      "description": "The signatures of the zone would not fit in the memory of the server.",
+      "x-codes": [
+       "not_enough_memory"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Conflict",
+         "status": 409,
+         "code": "not_enough_memory",
+         "detail": "The signatures of the zone do not fit in the memory of this server, so nothing changed. Give it more memory, or make the zone smaller."
+        }
+       }
+      }
+     },
      "412": {
       "$ref": "#/components/responses/ZoneChanged"
      },
@@ -3742,8 +3785,8 @@
     "tags": [
      "Zones"
     ],
-    "summary": "Set per-zone DNS protocol overrides (confine_to_zone and report_channel)",
-    "description": "Sets or clears per-zone overrides for local zone isolation (`confine_to_zone`) and RFC 9567 DNS Error\nReporting (`report_channel`). Passing `null` clears the override so the zone inherits the server-wide\nconfiguration; passing `\"\"` for `report_channel` explicitly disables error reporting for this zone.\n`If-Match` takes the version of the zone.\n",
+    "summary": "Set per-zone options, routing, and DNS protocol overrides",
+    "description": "Sets or clears synchronized per-zone options (`disabled`, `alias_of`, `template`, `auto_ptr`) and DNS protocol\noverrides for local zone isolation (`confine_to_zone`) and RFC 9567 DNS Error Reporting (`report_channel`).\nPassing `null` clears an override or routing option so the zone inherits the server-wide configuration (or\ndisables the feature); passing `\"\"` for `report_channel` explicitly disables error reporting for this zone.\nSetting `alias_of` or `template` requires read access to the target zone and every zone along its transitive\n`alias_of`/`template` chain (returning `404 not_found` when any referenced zone is outside the credential's\nscope or the target does not exist, without revealing zone existence or cycles) and only accepts active\n(`disabled: false`) `primary` target zones. `If-Match` takes the version of the zone.\n",
     "security": [
      {
       "session": []
@@ -3826,6 +3869,26 @@
      },
      "404": {
       "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "description": "The signatures of the zone would not fit in the memory of the server.",
+      "x-codes": [
+       "not_enough_memory"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Conflict",
+         "status": 409,
+         "code": "not_enough_memory",
+         "detail": "The signatures of the zone do not fit in the memory of this server, so nothing changed. Give it more memory, or make the zone smaller."
+        }
+       }
+      }
      },
      "412": {
       "$ref": "#/components/responses/ZoneChanged"
@@ -3958,6 +4021,26 @@
      },
      "404": {
       "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "description": "The signatures of the zone would not fit in the memory of the server.",
+      "x-codes": [
+       "not_enough_memory"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Conflict",
+         "status": 409,
+         "code": "not_enough_memory",
+         "detail": "The signatures of the zone do not fit in the memory of this server, so nothing changed. Give it more memory, or make the zone smaller."
+        }
+       }
+      }
      },
      "412": {
       "$ref": "#/components/responses/ZoneChanged"
@@ -4623,12 +4706,36 @@
        "schema": {
         "$ref": "#/components/schemas/NewTsigKey"
        },
-       "example": {
-        "name": "certbot",
-        "algorithm": "hmac-sha256",
-        "acme_only": true,
-        "acme_name": null,
-        "expires_at": null
+       "examples": {
+        "acme": {
+         "summary": "ACME DNS-01 key",
+         "value": {
+          "name": "certbot",
+          "algorithm": "hmac-sha256",
+          "acme_only": true,
+          "acme_name": null,
+          "expires_at": null
+         }
+        },
+        "granular": {
+         "summary": "Granular DNS UPDATE key",
+         "value": {
+          "name": "ddns-home",
+          "algorithm": "hmac-sha256",
+          "acme_only": false,
+          "acme_name": null,
+          "rules": [
+           {
+            "pattern": "home.example.com",
+            "types": [
+             "A",
+             "AAAA"
+            ]
+           }
+          ],
+          "expires_at": null
+         }
+        }
        }
       }
      }
@@ -4641,20 +4748,52 @@
         "schema": {
          "$ref": "#/components/schemas/CreatedTsigKey"
         },
-        "example": {
-         "tsig_key": {
-          "id": "k7f3a9",
-          "name": "certbot",
-          "key_name": "certbot.example.com",
-          "algorithm": "hmac-sha256",
-          "owner": "alice",
-          "acme_only": true,
-          "acme_name": null,
-          "created_at": "2026-01-31T12:00:00Z",
-          "expires_at": null,
-          "version": "019c14182c00000000a1b2c3d4e5f607"
+        "examples": {
+         "acme": {
+          "summary": "ACME DNS-01 key",
+          "value": {
+           "tsig_key": {
+            "id": "k7f3a9",
+            "name": "certbot",
+            "key_name": "certbot.example.com",
+            "algorithm": "hmac-sha256",
+            "owner": "alice",
+            "acme_only": true,
+            "acme_name": null,
+            "created_at": "2026-01-31T12:00:00Z",
+            "expires_at": null,
+            "version": "019c14182c00000000a1b2c3d4e5f607"
+           },
+           "secret": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+          }
          },
-         "secret": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+         "granular": {
+          "summary": "Granular DNS UPDATE key",
+          "value": {
+           "tsig_key": {
+            "id": "k9a4b1",
+            "name": "ddns-home",
+            "key_name": "ddns-home.example.com",
+            "algorithm": "hmac-sha256",
+            "owner": "alice",
+            "acme_only": false,
+            "acme_name": null,
+            "rules": [
+             {
+              "pattern": "home.example.com",
+              "types": [
+               "A",
+               "AAAA"
+              ]
+             }
+            ],
+            "created_at": "2026-01-31T12:00:00Z",
+            "expires_at": null,
+            "version": "019c14182c00000000a1b2c3d4e5f608"
+           },
+           "secret": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+          }
+         }
         }
        }
       }
@@ -4903,15 +5042,42 @@
        "schema": {
         "$ref": "#/components/schemas/NewToken"
        },
-       "example": {
-        "name": "backup script",
-        "role": "viewer",
-        "zones": [
-         "example.com"
-        ],
-        "acme_only": false,
-        "acme_name": null,
-        "expires_at": "2027-01-31T12:00:00Z"
+       "examples": {
+        "viewer": {
+         "summary": "Read-only token",
+         "value": {
+          "name": "backup script",
+          "role": "viewer",
+          "zones": [
+           "example.com"
+          ],
+          "acme_only": false,
+          "acme_name": null,
+          "expires_at": "2027-01-31T12:00:00Z"
+         }
+        },
+        "granular": {
+         "summary": "Granular DDNS token",
+         "value": {
+          "name": "ddns-client",
+          "role": "editor",
+          "zones": [
+           "example.com"
+          ],
+          "acme_only": false,
+          "acme_name": null,
+          "rules": [
+           {
+            "pattern": "home.example.com",
+            "types": [
+             "A",
+             "AAAA"
+            ]
+           }
+          ],
+          "expires_at": null
+         }
+        }
        }
       }
      }
@@ -4924,22 +5090,56 @@
         "schema": {
          "$ref": "#/components/schemas/CreatedToken"
         },
-        "example": {
-         "token": {
-          "id": "t5e1c2",
-          "name": "backup script",
-          "role": "viewer",
-          "zones": [
-           "example.com"
-          ],
-          "acme_only": false,
-          "acme_name": null,
-          "created_at": "2026-01-31T12:00:00Z",
-          "expires_at": "2027-01-31T12:00:00Z",
-          "last_used_at": null,
-          "version": "019c14182c00000000a1b2c3d4e5f607"
+        "examples": {
+         "viewer": {
+          "summary": "Read-only token",
+          "value": {
+           "token": {
+            "id": "t5e1c2",
+            "name": "backup script",
+            "role": "viewer",
+            "zones": [
+             "example.com"
+            ],
+            "acme_only": false,
+            "acme_name": null,
+            "created_at": "2026-01-31T12:00:00Z",
+            "expires_at": "2027-01-31T12:00:00Z",
+            "last_used_at": null,
+            "version": "019c14182c00000000a1b2c3d4e5f607"
+           },
+           "secret": "shown-only-once"
+          }
          },
-         "secret": "shown-only-once"
+         "granular": {
+          "summary": "Granular DDNS token",
+          "value": {
+           "token": {
+            "id": "t8b2d4",
+            "name": "ddns-client",
+            "role": "editor",
+            "zones": [
+             "example.com"
+            ],
+            "acme_only": false,
+            "acme_name": null,
+            "rules": [
+             {
+              "pattern": "home.example.com",
+              "types": [
+               "A",
+               "AAAA"
+              ]
+             }
+            ],
+            "created_at": "2026-01-31T12:00:00Z",
+            "expires_at": null,
+            "last_used_at": null,
+            "version": "019c14182c00000000a1b2c3d4e5f608"
+           },
+           "secret": "shown-only-once"
+          }
+         }
         }
        }
       }
@@ -6418,13 +6618,13 @@
         "schema": {
          "type": "string"
         },
-        "example": "{\"time\":\"2026-01-31T12:00:00.123Z\",\"server\":\"ns1\",\"client\":\"203.0.113.9\",\"port\":49152,\"transport\":\"udp\",\"zone\":\"example.com\",\"name\":\"www.example.com\",\"type\":\"AAAA\",\"rcode\":\"NOERROR\",\"size\":78,\"duration_us\":41,\"view\":null}"
+        "example": "{\"time\":\"2026-01-31T12:00:00.123Z\",\"server\":\"ns1\",\"client\":\"203.0.113.9\",\"port\":49152,\"transport\":\"udp\",\"zone\":\"example.com\",\"name\":\"www.example.com\",\"type\":\"AAAA\",\"rcode\":\"NOERROR\",\"size\":78,\"duration_us\":41,\"view\":null,\"ecs\":null}"
        },
        "text/csv": {
         "schema": {
          "type": "string"
         },
-        "example": "time,server,client,port,transport,zone,name,type,rcode,size,duration_us,view\n2026-01-31T12:00:00.123Z,ns1,203.0.113.9,49152,udp,example.com,www.example.com,AAAA,NOERROR,78,41,\n"
+        "example": "time,server,client,port,transport,zone,name,type,rcode,size,duration_us,view,ecs\n2026-01-31T12:00:00.123Z,ns1,203.0.113.9,49152,udp,example.com,www.example.com,AAAA,NOERROR,78,41,,\n"
        }
       }
      },
@@ -6834,7 +7034,7 @@
    "ViewQuery": {
     "name": "view",
     "in": "query",
-    "description": "Named view of the zone to read or edit overrides in. When omitted, the default view is used. Not accepted with an ACME-only token.",
+    "description": "Named view of the zone to read or edit overrides in. When omitted, the default view is used. Not accepted with an ACME-only token or a token restricted by granular `rules`.",
     "schema": {
      "$ref": "#/components/schemas/ViewName"
     }
@@ -7464,7 +7664,7 @@
     }
    },
    "NotEnoughMemory": {
-    "description": "The signatures of the zone would not fit in the memory of the server, or the zone is a read-only secondary zone.",
+    "description": "The signatures of the zone would not fit in the memory of the server, or the zone does not accept direct edits (secondary, secondary_catalog, or catalog).",
     "x-codes": [
      "not_enough_memory",
      "zone_read_only"
@@ -7485,7 +7685,7 @@
     }
    },
    "BodyTooLarge": {
-    "description": "The body has more than 1 MB, or more than 32 KB to sign in or to change the own password.",
+    "description": "The body has more than 1 MB, more than 128 KB for POST /tools/tlsa-from-pem, or more than 32 KB to sign in, change the own password, or create a token.",
     "x-codes": [
      "body_too_large"
     ],
@@ -8358,7 +8558,7 @@
     "description": "Position in a list, from 0.",
     "type": "integer",
     "minimum": 0,
-    "maximum": 999
+    "maximum": 2499
    },
    "Finding": {
     "description": "Something wrong, or something to look at.",
@@ -8598,6 +8798,7 @@
        "clock_skew",
        "incompatible_version",
        "duplicate_identity",
+       "snapshot_failed",
        "writes_stopped",
        "no_administrator",
        "certificate_not_renewed",
@@ -8977,6 +9178,7 @@
    },
    "UpdateForwardingPolicy": {
     "type": "object",
+    "description": "RFC 2136 DNS UPDATE forwarding policy for a Secondary zone (on a secondary_catalog zone, inherited as a default template by provisioned secondary members; UPDATEs to the catalog zone itself are never forwarded). When enabled is true, at least one allow_cidrs entry or require_tsig=true is required; without allow_cidrs, require_tsig=true mandates local TSIG verification and full key-scope checks, while end-to-end TSIG passthrough for external keys requires allow_cidrs.",
     "properties": {
      "enabled": {
       "type": "boolean"
@@ -9013,6 +9215,7 @@
    },
    "UpdateForwardingPolicyInput": {
     "type": "object",
+    "description": "Input for RFC 2136 DNS UPDATE forwarding on a Secondary zone (on a secondary_catalog zone, inherited as a default template by provisioned secondary members; UPDATEs to the catalog zone itself are never forwarded). When enabled is true, at least one allow_cidrs entry or require_tsig=true is required; without allow_cidrs, require_tsig=true mandates local TSIG verification and full key-scope checks, while end-to-end TSIG passthrough for external keys requires allow_cidrs.",
     "additionalProperties": false,
     "properties": {
      "enabled": {
@@ -9395,16 +9598,6 @@
       "items": {
        "$ref": "#/components/schemas/CatalogGroupProfileInput"
       }
-     },
-     "owner_catalog": {
-      "type": "string",
-      "maxLength": 255,
-      "x-free-text": true
-     },
-     "catalog_uid": {
-      "type": "string",
-      "maxLength": 63,
-      "x-free-text": true
      }
     }
    },
@@ -9615,7 +9808,7 @@
      },
      "coo": {
       "type": "string",
-      "maxLength": 255,
+      "maxLength": 1010,
       "x-free-text": true
      }
     }
@@ -9644,7 +9837,7 @@
       "oneOf": [
        {
         "type": "string",
-        "maxLength": 255,
+        "maxLength": 1010,
         "x-free-text": true
        },
        {
@@ -9770,6 +9963,44 @@
       "type": "boolean",
       "default": false
      },
+     "disabled": {
+      "description": "Whether this zone is administratively disabled from answering DNS queries (F10, default false).",
+      "type": "boolean",
+      "default": false
+     },
+     "alias_of": {
+      "description": "Target zone mirrored by this Zone Alias, or null when not an alias (F11).",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/DnsName"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "template": {
+      "description": "Template zone supplying default records for this zone, or null (F11).",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/DnsName"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "auto_ptr": {
+      "description": "Dynamic PTR synthesis settings for unsigned reverse zones, or null (F11).",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/AutoPTRConfig"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
      "confine_to_zone": {
       "description": "Optional per-zone override for local zone isolation (F16). Null inherits server dns.confine_to_zone.",
       "oneOf": [
@@ -9786,7 +10017,7 @@
       "oneOf": [
        {
         "type": "string",
-        "maxLength": 255,
+        "maxLength": 1010,
         "x-free-text": true
        },
        {
@@ -9835,6 +10066,75 @@
      }
     }
    },
+   "AutoPTRConfig": {
+    "description": "Dynamic PTR synthesis settings for an unsigned reverse zone (F11, D-0057).",
+    "type": "object",
+    "required": [
+     "enabled"
+    ],
+    "properties": {
+     "enabled": {
+      "description": "Whether dynamic PTR synthesis is active for this unsigned reverse zone.",
+      "type": "boolean"
+     },
+     "prefix": {
+      "description": "Optional hostname prefix prepended to the formatted IP address.",
+      "type": "string",
+      "maxLength": 63,
+      "x-free-text": true
+     },
+     "suffix": {
+      "description": "Domain suffix appended to the synthesized PTR hostname, e.g. `isp.example.net`.",
+      "type": "string",
+      "maxLength": 1010,
+      "x-free-text": true
+     },
+     "separator": {
+      "description": "Separator between IP address octets or IPv6 hextets (default `-`).",
+      "type": "string",
+      "maxLength": 8,
+      "x-free-text": true
+     },
+     "ttl": {
+      "$ref": "#/components/schemas/InputTtl"
+     }
+    }
+   },
+   "AutoPTRConfigInput": {
+    "description": "Input settings for dynamic PTR synthesis on an unsigned reverse zone (F11, D-0057).",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "enabled"
+    ],
+    "properties": {
+     "enabled": {
+      "description": "Whether dynamic PTR synthesis is active for this unsigned reverse zone.",
+      "type": "boolean"
+     },
+     "prefix": {
+      "description": "Optional hostname prefix prepended to the formatted IP address.",
+      "type": "string",
+      "maxLength": 63,
+      "x-free-text": true
+     },
+     "suffix": {
+      "description": "Domain suffix appended to the synthesized PTR hostname, e.g. `isp.example.net`.",
+      "type": "string",
+      "maxLength": 1010,
+      "x-free-text": true
+     },
+     "separator": {
+      "description": "Separator between IP address octets or IPv6 hextets (default `-`).",
+      "type": "string",
+      "maxLength": 8,
+      "x-free-text": true
+     },
+     "ttl": {
+      "$ref": "#/components/schemas/InputTtl"
+     }
+    }
+   },
    "ZoneOptionsChange": {
     "type": "object",
     "additionalProperties": false,
@@ -9855,8 +10155,49 @@
       "oneOf": [
        {
         "type": "string",
-        "maxLength": 255,
+        "maxLength": 1010,
         "x-free-text": true
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "disabled": {
+      "description": "Administratively disable or enable DNS answers for this zone (F10).",
+      "type": "boolean"
+     },
+     "alias_of": {
+      "description": "Active primary target zone to mirror as a Zone Alias (F11). Requires read access to the target zone; empty string or null clears the alias.",
+      "oneOf": [
+       {
+        "type": "string",
+        "maxLength": 1010,
+        "x-free-text": true
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "template": {
+      "description": "Active primary template zone supplying default records (F11). Requires read access to the target zone; empty string or null clears the template.",
+      "oneOf": [
+       {
+        "type": "string",
+        "maxLength": 1010,
+        "x-free-text": true
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "auto_ptr": {
+      "description": "Dynamic PTR synthesis configuration for unsigned reverse zones (F11). Null or enabled=false disables it.",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/AutoPTRConfigInput"
        },
        {
         "type": "null"
@@ -10105,6 +10446,43 @@
       "description": "Whether the API changes sets of this type. One that is not can still be deleted, unless the server makes it.",
       "type": "boolean"
      },
+     "disabled": {
+      "description": "Whether this set is administratively disabled from DNS answers, DNSSEC signing, and AXFR (F10).",
+      "type": "boolean",
+      "default": false
+     },
+     "comment": {
+      "description": "Optional operator comment attached to this record set (F10).",
+      "type": "string",
+      "maxLength": 500,
+      "x-free-text": true
+     },
+     "expires_at": {
+      "description": "Optional UTC instant after which this record set is automatically removed (F10).",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Instant"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "auto_hints": {
+      "description": "Whether ipv4hint/ipv6hint parameters are automatically synchronized for SVCB/HTTPS records (F10).",
+      "type": "boolean",
+      "default": false
+     },
+     "weights": {
+      "description": "Positive selection weights for Weighted Round Robin on A or AAAA records (F11).",
+      "type": "array",
+      "maxItems": 2500,
+      "items": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 4294967295
+      }
+     },
      "inactive_reason": {
       "description": "`superseded`: a CNAME and other types were created at this name in different servers, and the newest stays.\n`not_accepted`: it came from a server of another version, and this one does not know how to use it.\n",
       "type": [
@@ -10182,6 +10560,59 @@
      },
      "records": {
       "$ref": "#/components/schemas/RecordList"
+     },
+     "disabled": {
+      "description": "Administratively disable this record set from DNS answers, DNSSEC, and AXFR (F10).",
+      "type": "boolean"
+     },
+     "comment": {
+      "description": "Optional operator comment (empty string or null clears it; F10).",
+      "oneOf": [
+       {
+        "type": "string",
+        "maxLength": 500,
+        "x-free-text": true
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "expires_at": {
+      "description": "Optional UTC instant for automatic removal, or null to clear (F10).",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Instant"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "auto_hints": {
+      "description": "Automatically maintain ipv4hint/ipv6hint on SVCB/HTTPS records (F10).",
+      "type": "boolean"
+     },
+     "sync_ptr": {
+      "description": "Synchronize PTR records in hosted reverse zones for A/AAAA records (F10).",
+      "type": "boolean"
+     },
+     "weights": {
+      "description": "Positive per-record weights for Weighted Round Robin on A or AAAA records, or null/empty to clear (F11).",
+      "oneOf": [
+       {
+        "type": "array",
+        "maxItems": 2500,
+        "items": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 4294967295
+        }
+       },
+       {
+        "type": "null"
+       }
+      ]
      }
     }
    },
@@ -10243,6 +10674,59 @@
      "records": {
       "$ref": "#/components/schemas/RecordList"
      },
+     "disabled": {
+      "description": "Administratively disable this record set (F10).",
+      "type": "boolean"
+     },
+     "comment": {
+      "description": "Optional operator comment (empty string or null clears it; F10).",
+      "oneOf": [
+       {
+        "type": "string",
+        "maxLength": 500,
+        "x-free-text": true
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "expires_at": {
+      "description": "Optional UTC instant for automatic removal, or null to clear (F10).",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Instant"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "auto_hints": {
+      "description": "Automatically maintain ipv4hint/ipv6hint on SVCB/HTTPS records (F10).",
+      "type": "boolean"
+     },
+     "sync_ptr": {
+      "description": "Synchronize PTR records in hosted reverse zones for A/AAAA records (F10).",
+      "type": "boolean"
+     },
+     "weights": {
+      "description": "Positive per-record weights for Weighted Round Robin on A or AAAA records, or null/empty to clear (F11).",
+      "oneOf": [
+       {
+        "type": "array",
+        "maxItems": 2500,
+        "items": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 4294967295
+        }
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
      "version": {
       "description": "The version that was read, or `null` to create the set.",
       "oneOf": [
@@ -10274,6 +10758,10 @@
      },
      "type": {
       "$ref": "#/components/schemas/RRType"
+     },
+     "sync_ptr": {
+      "description": "Remove matching PTR records in hosted reverse zones when deleting A/AAAA (F10).",
+      "type": "boolean"
      },
      "version": {
       "$ref": "#/components/schemas/Version"
@@ -10820,6 +11308,59 @@
     "maxLength": 1010,
     "x-free-text": true
    },
+   "UpdateRule": {
+    "description": "Granular record rule restricting operations to a domain pattern (exact name or `*.sub`) and allowed DNS record types (F11, D-0057).",
+    "type": "object",
+    "required": [
+     "pattern",
+     "types"
+    ],
+    "properties": {
+     "pattern": {
+      "description": "Exact complete DNS name (e.g. `home.example.com`) or wildcard (`*.dyn.example.com`).",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1010,
+      "x-free-text": true
+     },
+     "types": {
+      "description": "Non-empty list of allowed uppercase DNS record types.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+       "$ref": "#/components/schemas/RRType"
+      }
+     }
+    }
+   },
+   "UpdateRuleInput": {
+    "description": "Input for a granular record rule restricting operations to a domain pattern (exact name or `*.sub`) and allowed DNS record types (F11, D-0057).",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "pattern",
+     "types"
+    ],
+    "properties": {
+     "pattern": {
+      "description": "Exact complete DNS name (e.g. `home.example.com`) or wildcard (`*.dyn.example.com`).",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1010,
+      "x-free-text": true
+     },
+     "types": {
+      "description": "Non-empty list of allowed uppercase DNS record types.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+       "$ref": "#/components/schemas/RRType"
+      }
+     }
+    }
+   },
    "Token": {
     "type": "object",
     "required": [
@@ -10861,6 +11402,17 @@
      },
      "acme_name": {
       "$ref": "#/components/schemas/AcmeName"
+     },
+     "rules": {
+      "description": "Optional granular record rules restricting operations by domain pattern and record types (F11, mutually exclusive with `acme_only`).",
+      "type": [
+       "array",
+       "null"
+      ],
+      "maxItems": 64,
+      "items": {
+       "$ref": "#/components/schemas/UpdateRule"
+      }
      },
      "created_at": {
       "$ref": "#/components/schemas/Instant"
@@ -10948,6 +11500,18 @@
      "acme_name": {
       "$ref": "#/components/schemas/AcmeName"
      },
+     "rules": {
+      "description": "Optional granular record rules restricting operations by domain pattern and record types (F11, mutually exclusive with `acme_only`).",
+      "type": [
+       "array",
+       "null"
+      ],
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+       "$ref": "#/components/schemas/UpdateRuleInput"
+      }
+     },
      "expires_at": {
       "description": "In the future, or `null` for no end.",
       "oneOf": [
@@ -11019,6 +11583,17 @@
      "acme_name": {
       "$ref": "#/components/schemas/AcmeName"
      },
+     "rules": {
+      "description": "Optional granular DNS UPDATE rules restricting operations by domain pattern and record types (F11, mutually exclusive with `acme_only`).",
+      "type": [
+       "array",
+       "null"
+      ],
+      "maxItems": 64,
+      "items": {
+       "$ref": "#/components/schemas/UpdateRule"
+      }
+     },
      "created_at": {
       "$ref": "#/components/schemas/Instant"
      },
@@ -11084,6 +11659,18 @@
      },
      "acme_name": {
       "$ref": "#/components/schemas/AcmeName"
+     },
+     "rules": {
+      "description": "Optional granular DNS UPDATE rules restricting operations by domain pattern and record types (F11, mutually exclusive with `acme_only`).",
+      "type": [
+       "array",
+       "null"
+      ],
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+       "$ref": "#/components/schemas/UpdateRuleInput"
+      }
      },
      "expires_at": {
       "description": "In the future, or `null` for no end.",

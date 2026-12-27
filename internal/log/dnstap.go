@@ -143,9 +143,13 @@ type dnstapWriter struct {
 
 	stop, done chan struct{}
 
+	ingressMu sync.RWMutex
+	closed    bool
+
 	counter
 	received atomic.Uint64
 	dropped  atomic.Uint64
+	rejected atomic.Uint64
 
 	aborted bool
 	busy    bool
@@ -230,6 +234,27 @@ func newDNSTAPWriter(opts DNSTAPOptions, server string, capacity int, memLimit i
 
 func dnstapEventSize(ev DNSTAPEvent) int64 {
 	return dnstapEventOverhead + int64(len(ev.QueryWire)+len(ev.ResponseWire)+len(ev.Zone))
+}
+
+// logEvent enqueues ev if Shutdown has not closed ingress yet, establishing a happens-before
+// barrier with closeIngress so no event can enter ch after stop/settle begins. Post-close
+// calls increment rejected separately so settle's (received - counted) accounting stays exact.
+func (w *dnstapWriter) logEvent(ev DNSTAPEvent) {
+	w.ingressMu.RLock()
+	if w.closed {
+		w.ingressMu.RUnlock()
+		w.rejected.Add(1)
+		return
+	}
+	w.enqueue(ev)
+	w.ingressMu.RUnlock()
+}
+
+// closeIngress blocks until every in-flight logEvent completes and rejects all later calls.
+func (w *dnstapWriter) closeIngress() {
+	w.ingressMu.Lock()
+	w.closed = true
+	w.ingressMu.Unlock()
 }
 
 // enqueue adds ev to the DNSTAP queue without blocking. Full queues drop and count the event.
@@ -528,7 +553,7 @@ func (w *dnstapWriter) stats() DestinationStats {
 	s := DestinationStats{
 		Destination: DestDNSTAP,
 		Written:     w.written.Load(),
-		Dropped:     w.dropped.Load(),
+		Dropped:     w.dropped.Load() + w.rejected.Load(),
 		Failed:      w.failed.Load(),
 		Len:         len(w.ch),
 		Cap:         cap(w.ch),
@@ -710,8 +735,9 @@ func dnstapSocketProtocol(transport string) uint64 {
 	}
 }
 
-// encodeDNSZoneWire encodes a zone name such as "example.com" or "." in uncompressed
-// RFC 1035 wire format for DNSTAP's query_zone field.
+// encodeDNSZoneWire encodes a zone name such as "example.com", ".", or RFC 1035 escaped
+// labels (e.g. `a\.b.example.`, `a\032b.example.`) in uncompressed lowercase RFC 1035
+// wire format for DNSTAP's query_zone field.
 func encodeDNSZoneWire(zone string) ([]byte, bool) {
 	z := strings.TrimSpace(zone)
 	if z == "" {
@@ -720,25 +746,58 @@ func encodeDNSZoneWire(zone string) ([]byte, bool) {
 	if z == "." {
 		return []byte{0}, true
 	}
-	z = strings.TrimSuffix(z, ".")
-	labels := strings.Split(z, ".")
-	out := make([]byte, 0, len(z)+2)
-	for _, label := range labels {
-		if len(label) == 0 || len(label) > 63 {
+	var buf [255]byte
+	start := 0 // length byte offset of the current label
+	end := 1   // next wire byte offset
+	labelLen := 0
+	for i := 0; i < len(z); {
+		c := z[i]
+		i++
+		switch {
+		case c == '.':
+			if labelLen == 0 {
+				return nil, false
+			}
+			buf[start] = byte(labelLen)
+			start, end, labelLen = end, end+1, 0
+			continue
+		case c == '\\':
+			if i >= len(z) || z[i] < ' ' || z[i] > '~' {
+				return nil, false
+			}
+			if z[i] >= '0' && z[i] <= '9' {
+				if i+2 >= len(z) || z[i+1] < '0' || z[i+1] > '9' || z[i+2] < '0' || z[i+2] > '9' {
+					return nil, false
+				}
+				val := int(z[i]-'0')*100 + int(z[i+1]-'0')*10 + int(z[i+2]-'0')
+				if val < 0 || val > 255 {
+					return nil, false
+				}
+				c = byte(val)
+				i += 3
+			} else {
+				c = z[i]
+				i++
+			}
+		case c <= ' ' || c > '~':
 			return nil, false
 		}
-		out = append(out, byte(len(label)&0x3f))
-		for i := range len(label) {
-			c := label[i]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			out = append(out, c)
+		if labelLen == 63 || end >= 254 {
+			return nil, false
 		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		buf[end] = c
+		end++
+		labelLen++
 	}
-	out = append(out, 0)
-	if len(out) > 255 {
-		return nil, false
+	if labelLen > 0 {
+		buf[start] = byte(labelLen)
+		start = end
 	}
+	buf[start] = 0
+	out := make([]byte, start+1)
+	copy(out, buf[:start+1])
 	return out, true
 }

@@ -25,6 +25,8 @@ nem contra a perda de todas.
 - Comprimido e cifrado com AES-256-GCM, com a chave de 32 bytes definida em `backup.key`.
 - Sem `backup.key`, o backup automático não roda, e a tela e os logs avisam.
 - A chave do grupo e a configuração local **não** entram; a documentação orienta a guardá-las à parte.
+- Os limites de segurança de 128 MiB para a carga descomprimida e 128 MiB para o arquivo cifrado são aplicados de forma simétrica tanto na criação quanto na verificação e na restauração; qualquer backup que exceda esses limites falha antes de gravar, enviar ao S3 ou rotacionar cópias anteriores, sinalizando falha em logs, métricas e `/status`.
+- A criação, a verificação e a restauração processam os blocos do snapshot em streaming (usando staging efêmero em `tmp/` cifrado com chave AES-256-GCM mantida apenas em memória, removido imediatamente ao concluir ou na partida seguinte após queda), interrompendo a exportação assim que a carga descomprimida excede 128 MiB sem acumular o snapshot inteiro em RAM.
 
 ### Agenda e destinos
 

@@ -23,7 +23,7 @@ the limits of the containers and live multi-server synchronization.
 | User | 10001, not root |
 | Writable folder | `/data`, a volume with the configuration and the data |
 | Configuration file | `/data/config.yaml` (optional, see [Configuration](configuration.md)) |
-| Ports | DNS 2053 (UDP and TCP), HTTP 2080, HTTPS 2443, DoT 2853 (optional, when `dot.listen` is set), synchronization 2054 |
+| Ports | DNS 2053 (UDP and TCP), HTTP 2080 (TCP), HTTPS 2443 (TCP, plus UDP when DoH HTTP/3 is active), DoT 2853 (TCP, optional when `dot.listen` is set), DoQ 2853 (UDP, optional when `doq.listen` is set), synchronization 2054 (TCP) |
 | Metrics and health | 2055, on `127.0.0.1` inside the container |
 | Entry point | `udns-server`, with `serve` as the default command |
 | Health check | `udns-server healthcheck`, every 10 seconds |
@@ -83,10 +83,12 @@ docker run -d --name udns --read-only --cap-drop ALL --security-opt no-new-privi
   tmsoftbrasil/udns-server
 ```
 
-The command above publishes only the DNS port. For the [web interface](web-interface.md#opening-it) and the API, publish
-also `-p 443:2443`, with a certificate in the volume and `UDNS_HTTPS_CERT_FILE` and `UDNS_HTTPS_KEY_FILE`; or put the
-container in the network of a reverse proxy, which speaks HTTP to the port 2080, with the address of the proxy in
-`UDNS_TRUSTED_PROXIES`. At a published HTTP port the page opens and the sign-in is refused.
+The command above publishes only the DNS port. For the [web interface](web-interface.md#opening-it), API and DoH,
+publish also `-p 443:2443/tcp` (and `-p 443:2443/udp` for DoH over HTTP/3 when `UDNS_DOH_ENABLED=true`), with a
+certificate in the volume and `UDNS_HTTPS_CERT_FILE` and `UDNS_HTTPS_KEY_FILE`; or put the container in the network of
+a reverse proxy, which speaks HTTP to the port 2080, with the address of the proxy in `UDNS_TRUSTED_PROXIES`. For DoT
+and DoQ, publish `-p 853:2853/tcp` (`UDNS_DOT_LISTEN=:2853`) and `-p 853:2853/udp` (`UDNS_DOQ_LISTEN=:2853`). At a
+published HTTP port the page opens and the sign-in is refused.
 
 ## First administrator
 
@@ -172,8 +174,8 @@ The binary inside the image is the exact release binary, with the SHA-256 listed
 image without running it and compare:
 
 ```sh
-docker create --name udns-check --platform linux/amd64 tmsoftbrasil/udns-server:0.3.12
-docker cp udns-check:/usr/local/bin/udns-server udns-server_0.3.12_linux_amd64
+docker create --name udns-check --platform linux/amd64 tmsoftbrasil/udns-server:0.14.0
+docker cp udns-check:/usr/local/bin/udns-server udns-server_0.14.0_linux_amd64
 docker rm udns-check
 grep linux_amd64 SHA256SUMS | sha256sum -c -
 ```
@@ -184,7 +186,7 @@ On macOS, which may not have `sha256sum`, the last line is:
 grep linux_amd64 SHA256SUMS | shasum -a 256 -c -
 ```
 
-The last command prints `udns-server_0.3.12_linux_amd64: OK`. Do the same with `arm64` in the four lines for the other
+The last command prints `udns-server_0.14.0_linux_amd64: OK`. Do the same with `arm64` in the four lines for the other
 platform; the machine does not have to be of that platform.
 
 ## Building
@@ -219,8 +221,8 @@ Inside these folders, the files that Git ignores stay out too. The names below m
 |---|---|
 | Local configuration and credentials | `.env`, `.env.local`, `.env-local`, `.env_local`, `env.local`, `.envrc`, `prod.env`, `secrets.yaml`, `secrets.json`, `credentials.json` |
 | Keys, key stores and certificates | `*.key`, `*.pem`, `*.p12`, `*.pkcs8`, `*.jks`, `*.kdbx`, `K*.private` (DNSSEC keys of BIND), `id_rsa`, `*.crt`, `*.der`, and their copies (`x.key.bak`, `x.crt.old`, `id_rsa.old`) |
-| Access files | `*.token` and its copies (`x.token.old`), `.netrc`, `.npmrc` (except `web/.npmrc`), `htpasswd`, `kubeconfig` |
-| Databases and backups | `*.db`, `*.sqlite`, `*.mmdb` and their copies (`udns.db.1`, `udns.db-wal`, `udns.db_old`, `x.db.gz`); `*.dump`, `*.bak` and compressed `*.sql` (`.gz`, `.bz2`, `.xz`, `.zst`, `.zip`, `.7z`, `.lz4`), with their copies (`x.dump.1`, `x.sql.gz.1`); `*backup*` archived or compressed (`backup.tar`, `backup.tar.xz`, `backup.tgz`, `backup.zip`, `backup.7z`, `backup.zst`); encrypted files (`*.enc`, `*.age`, `*.gpg`, such as `backup.enc` or `backup.json.enc`) and `*backup*.asc` |
+| Access files | `*.token`, `*.secret`, `*.password` and their copies (`x.token.old`, `group.secret.old`, `admin.password.old`), `.netrc`, `.npmrc` (except `web/.npmrc`), `htpasswd`, `kubeconfig` |
+| Databases and backups | `*.db`, `*.sqlite`, `*.mmdb` and their copies (`udns.db.1`, `udns.db-wal`, `udns.db_old`, `x.db.gz`); `*.dump`, `*.bak`, `*.udnsbak` and compressed `*.sql` (`.gz`, `.bz2`, `.xz`, `.zst`, `.zip`, `.7z`, `.lz4`), with their copies (`x.dump.1`, `x.sql.gz.1`, `x.udnsbak.old`); `*backup*` archived or compressed (`backup.tar`, `backup.tar.xz`, `backup.tgz`, `backup.zip`, `backup.7z`, `backup.zst`); encrypted files (`*.enc`, `*.age`, `*.gpg`, such as `backup.enc` or `backup.json.enc`) and `*backup*.asc` |
 | Logs, profiles, build output, editor copies | `*.log`, `*.prof`, `*.pprof`, `*.heapsnapshot` and their copies (`service.log.1`, `service.log.gz`, `service.log-20261212`, `cpu.prof.1`, `x.heapsnapshot.1`), `*.test`, `coverage.*`, `node_modules/`, `master.key~`, `.env.swp`, `#master.key#`, `.#master.key` |
 
 The `*.sql` migrations and the public keys (`id_rsa.pub`) are not left out. Code files whose name looks like a key
@@ -293,10 +295,10 @@ the image labels. Without them, the version is `dev` and the commit and date are
 
 ```sh
 docker buildx build --platform linux/amd64,linux/arm64 \
-  --build-arg VERSION=0.3.12 \
+  --build-arg VERSION=0.14.0 \
   --build-arg COMMIT="$(git rev-parse HEAD)" \
   --build-arg DATE="$(TZ=UTC0 git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)" \
-  -t tmsoftbrasil/udns-server:0.3.12 .
+  -t tmsoftbrasil/udns-server:0.14.0 .
 ```
 
 From a clone without changes, at the commit of a version and with its `VERSION`, `COMMIT` and `DATE`, this gives the

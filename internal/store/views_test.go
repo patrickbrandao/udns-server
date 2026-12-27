@@ -2062,3 +2062,109 @@ func TestEditPreviousOutOfOrderAndOrphanViews(t *testing.T) {
 		}
 	})
 }
+
+func TestView4In6PrefixNormalizationAndLegacyLoad(t *testing.T) {
+	// 1. Direct NormalizeViewPrefix edge cases (96 <= N <= 128 -> IPv4; N < 96 -> IPv6).
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"::ffff:198.51.100.42/120", "198.51.100.0/24"},
+		{"::ffff:198.51.100.42/128", "198.51.100.42/32"},
+		{"::ffff:0.0.0.0/96", "0.0.0.0/0"},
+		{"::ffff:198.51.100.1/96", "0.0.0.0/0"},
+		{"::ffff:0.0.0.0/95", "::fffe:0:0/95"},
+		{"::ffff:198.51.100.1/64", "::/64"},
+		{"198.51.100.42/24", "198.51.100.0/24"},
+		{"2001:db8::1/32", "2001:db8::/32"},
+	} {
+		got := NormalizeViewPrefix(netip.MustParsePrefix(tc.in)).String()
+		if got != tc.want {
+			t.Errorf("NormalizeViewPrefix(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// 2. ParseViewData / compileViewData normalizes and deduplicates 4in6 alongside native IPv4.
+	raw := json.RawMessage(`{"priority":10,"networks":["::ffff:198.51.100.42/120","198.51.100.99/24","::ffff:203.0.113.5/128","::ffff:0.0.0.0/96","::ffff:0.0.0.0/95"]}`)
+	vd, prefixes, _, err := compileViewData(raw)
+	if err != nil {
+		t.Fatalf("compileViewData: %v", err)
+	}
+	wantNets := []string{"0.0.0.0/0", "198.51.100.0/24", "203.0.113.5/32", "::fffe:0:0/95"}
+	if !slices.Equal(vd.Networks, wantNets) {
+		t.Fatalf("vd.Networks = %v, want %v", vd.Networks, wantNets)
+	}
+	if len(prefixes) != len(wantNets) {
+		t.Fatalf("compiled prefixes len = %d, want %d", len(prefixes), len(wantNets))
+	}
+
+	// Compiled ViewRule matches real IPv4 and IPv4-in-IPv6 clients across Match, MatchPrefix, MatchECSPrefix.
+	_, singlePrefixes, _, err := compileViewData(json.RawMessage(`{"priority":10,"networks":["::ffff:198.51.100.0/120"]}`))
+	if err != nil {
+		t.Fatalf("compileViewData single: %v", err)
+	}
+	rule := &ViewRule{Name: "mapped", Priority: 10, Networks: singlePrefixes}
+	for _, addr := range []string{"198.51.100.7", "::ffff:198.51.100.7"} {
+		ip := netip.MustParseAddr(addr)
+		if !rule.Match(ip, "") {
+			t.Errorf("rule.Match(%s) = false, want true", addr)
+		}
+		if bits, ok := rule.MatchPrefix(ip); !ok || bits != 24 {
+			t.Errorf("rule.MatchPrefix(%s) = (%d, %v), want (24, true)", addr, bits, ok)
+		}
+		if bits, ok := rule.MatchECSPrefix(ip, 24); !ok || bits != 24 {
+			t.Errorf("rule.MatchECSPrefix(%s, 24) = (%d, %v), want (24, true)", addr, bits, ok)
+		}
+	}
+	if rule.Match(netip.MustParseAddr("198.51.101.7"), "") {
+		t.Error("198.51.101.7 must not match 198.51.100.0/24")
+	}
+
+	// 3. Legacy SQLite row containing unnormalized ::ffff:198.51.100.0/120 is normalized on Open.
+	ctx := t.Context()
+	dir := t.TempDir()
+	s0, err := Open(ctx, dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	z := name("legacy4in6.test.")
+	if _, err := s0.Commit(ctx, Edit{
+		Author: "admin", Source: SourceAPI,
+		Items: append(
+			newZone("legacy4in6.test.", rr("legacy4in6.test.", "www", dns.TypeA, "203.0.113.1")),
+			EditItem{Key: ZoneViewKey(z, "v4in6"), Value: mustEncodeView(t, ViewData{Priority: 10, Networks: []string{"198.51.100.0/24"}})},
+			viewRR("legacy4in6.test.", "v4in6", "www", dns.TypeA, "198.51.100.55"),
+		),
+	}); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	// Overwrite the stored item value directly in SQLite to simulate a row written before task 032.
+	legacyJSON := []byte(`{"priority":10,"networks":["::ffff:198.51.100.0/120"]}`)
+	if err := s0.update(ctx, func(tx *txn) error {
+		_, err := tx.exec(`UPDATE item SET value = ? WHERE kind = 'zone' AND zone = ? AND view = 'v4in6'`, legacyJSON, nameKey(z))
+		return err
+	}); err != nil {
+		t.Fatalf("plant legacy row: %v", err)
+	}
+	if err := s0.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s1, err := Open(ctx, dir)
+	if err != nil {
+		t.Fatalf("reopen with legacy 4in6 row: %v", err)
+	}
+	defer func() { _ = s1.Close() }()
+
+	vi, ok := s1.ViewInfo(z, "v4in6")
+	if !ok || !slices.Equal(vi.Networks, []string{"198.51.100.0/24"}) {
+		t.Fatalf("reopened ViewInfo = (%+v, %v), want networks=[198.51.100.0/24]", vi, ok)
+	}
+	rules := s1.ServedSnapshot().Views(z)
+	if len(rules) != 1 || !rules[0].Match(netip.MustParseAddr("198.51.100.42"), "") {
+		t.Fatalf("reopened ServedSnapshot view rule failed to match IPv4 client: %+v", rules)
+	}
+	if bits, ok := rules[0].MatchECSPrefix(netip.MustParseAddr("198.51.100.0"), 24); !ok || bits != 24 {
+		t.Fatalf("reopened MatchECSPrefix = (%d, %v), want (24, true)", bits, ok)
+	}
+}

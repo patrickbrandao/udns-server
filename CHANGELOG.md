@@ -5,6 +5,701 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-27
+
+### Added
+
+- **Add Web UI screens for F9 query-log export, F15 transfers & Catalog Zones, and F16 SOA timer bounds (`web/`):**
+  (1) added NDJSON/CSV query-log export form (`GET /api/v1/query-log/export`) with filter controls and Blob download on
+  `QueriesPage`;
+  (2) added zone `kind` creation (`primary`, `secondary`, `catalog`, `secondary_catalog`) on `NewZonePage` and `Disabled`
+  / kind badges on `ZonesPage`;
+  (3) added the `/zones/:zone/transfers` tab (`TransfersPage`) with Transfer Status (`Resync now`, `Send NOTIFY`),
+  Transfer Configuration (`allow_transfer`, `also_notify`, `notify_zone_ns`, `primaries`, `allow_notify`,
+  `zonemd_validation`, `update_forwarding`, F16 SOA timer bounds `min/max_refresh/retry/expire`, and `group_profiles`
+  with `412` conflict handling and unsaved-change tracking), and Catalog Members (`coo`, add/remove) for catalog zones,
+  plus simulated mock server support and Chrome E2E browser flows (task `097`).
+
+### Fixed
+
+- **Handle `NotifyResult.error` and disabled-zone transfer actions in Web UI and align final `D-0052` polish (`web/`, `internal/server`, `internal/api`, `specs/005`, `docs/transfers.md`, `deploy/`):**
+  rendered `NotifyResult.error` as a danger alert via `<Data>` (instead of a false success toast) and disabled
+  `Send NOTIFY` / `Resync now` controls on `disabled: true` zones across `TransfersPage`, `SettingsPage`, and the
+  simulated mock server; fixed the TSIG hint class in `NewZonePage`, excluded disabled zones from
+  `TransferManager.ZoneKind`, bounded `NotifyResult.error` to 1024 runes and skipped `zone.notify` audit logging
+  on error in `internal/api/transfers.go`, and aligned `specs/005`, `docs/transfers.md`, and
+  `deploy/examples/config.yaml` (task `110`).
+- **Enforce `disabled: true` across `TransferManager` and resolve final `D-0052` polish (`internal/server`, `internal/api`, `internal/dns`, `web/`, `specs/019`, `docs/dns.md`):**
+  stopped disabled zones (`disabled: true`) from forwarding `DNS UPDATE` (`IsSecondaryZone`/`ForwardUpdate`),
+  pulling/reconciling `secondary` and `secondary_catalog` zones (`ResyncNow`, `runSecondaryLoop`,
+  `checkAllSecondaries`, `promoteSecondarySnapshot`, `reconcileCatalog`, `HandleNotify`, `POST /resync`),
+  sending outgoing `DNS NOTIFY` (`onZoneChanged`, `NotifyZone`), and answering `AXFR`/`IXFR`/`EDNS EXPIRE` (now
+  returning `REFUSED` + `EDE NotAuthoritative` with `result="refused"`, matching `AllowCatalogSOA`); also rejected
+  `IPSECKEY` `algorithm != 0` with an empty public key (RFC 4025 §2.6), truncated `TransferStatus.last_error`
+  (`<= 1024`) and `addCatalogMember` error details (`<= 2000`) to match OpenAPI limits, corrected the `pvd`
+  SVCB/HTTPS parameter description in `docs/dns.md`, marked the exported BIND zone textarea `readOnly` in
+  `SettingsPage`, and updated the draft TTL tooltip in `RecordsPage` (task `109`).
+- **Fix orphan named-view isolation on non-primary zones and final `D-0052` audit polish (`internal/store`, `internal/api`, `cmd/udns-server`, `docs/`, `test/roles/`):**
+  ignored and pruned named views whenever their parent default zone is not `primary` across `newZoneCopies`,
+  `loadAllZones`, `Store.renew`, `ViewInfo`, and `ListViews` (closing stale view/DNSSEC override leakage after
+  concurrent `OpCreate` `primary + view` vs `secondary`/`catalog`/`secondary_catalog` via `Apply`, `ImportSnapshot`,
+  and database reopen); mapped `BuildCatalogRRsets` DNS name length overflows (`version.`, `coo.`, `group.<uid>.zones.`)
+  to `store.ErrInvalidInput` / HTTP `422 invalid_request`, returned `404 not_found` for unknown DNSSEC actions before
+  the `zone_read_only` guard, preserved `Private` in `createView`/`putView` fallback metadata, bounded local DNSTAP TLS
+  PEM reads to regular files <= 1 MiB (`readRegularPEMFile`), updated the F16 SVCB/HTTPS parameter table in
+  `docs/dns.md`, and aligned `docs/cli.md` and `test/roles/matrix.go` comments (task `108`).
+- **Fix Secondary `kind`/`OpCreate` transition cleanup, Web `setAfter` Weighted RR realignment, and `check-selftest` parity (`internal/store`, `internal/dns`, `internal/server`, `internal/api`, `web/`, `test/check/`, `docs/`):**
+  (1) cleared `local_secondary_*` and rebuilt `zoneCopy.served` on `secondary_catalog` ↔ `secondary` transitions and
+  concurrent winning `OpCreate` updates (`Store.renew` and `reconcileSnapshotTransferTables`), recompiled `autoPTR`
+  when DNSSEC is disabled over an existing `auto_ptr.enabled` zone, rejected trailing bytes on `IPSECKEY` `algorithm=0`
+  (RFC 4025 §2.6), returned `FORMERR` on malformed `EDNS EXPIRE` in `HandleStreamTransfer`, and aligned `openapi.yaml`
+  descriptions for F11 `rules` tokens (task `105`);
+  (2) canonically realigned `weights` to server-ordered `A`/`AAAA` records in `setAfter` (and mirrored canonical IP
+  ordering + `AlignWeights` in the mock server) so post-save optimistic state and concurrent `settle`/`rebase` never
+  invert Weighted Round Robin weights, and preserved edited `cooInput` across `412` conflicts in `TransfersPage`
+  (task `106`);
+  (3) updated all 14 drifted mutation patterns across `test/check/selftest.sh`, `selftest-containers.sh`, and
+  `selftest-compare.sh` (verified live) and aligned `docs/` DoQ/F11/port-2853 descriptions and `test/roles/matrix.go`
+  comments (task `107`).
+- **Fix follow-up `D-0052` audit findings in F11 `auto_hints` read scope, Weighted RR alignment, Secondary/DNSSEC/DNSTAP guards, and Web conflict safety (`internal/*`, `cmd/`, `web/`, `docs/`, `deploy/`, `scripts/`):**
+  (1) enforced `auth.ReadRecords` checks on resolved `SVCB`/`HTTPS` `auto_hints` targets (`A` and `AAAA`) for
+  rule-scoped/`acme_only` tokens in `Store.CommitRRsets`, API, and MCP (including `dry_run=true`, `disabled` zones,
+  `template`/`alias_of`, and inherited `auto_hints: true`) via `dns.SVCBHintTargets`; populated `ExpectedKind` across
+  all `syncSecondaryZone`/`promoteSecondarySnapshot` writes, refused transfers of expired Secondary zones with
+  `SERVFAIL` + `EDEExpired` in `resolveTransferZone`, emitted pending wildcard NSEC/NSEC3 proofs on `DNAME` `YXDOMAIN`
+  (`finishAliases`), decoded RFC 1035 escapes in DNSTAP `encodeDNSZoneWire`, enabled strict JSON decoding
+  (`DisallowUnknownFields`) on `KindTSIGKey` (`D-0034`), and aligned docs/examples/`check-roles.sh` (task `103`);
+  (2) preserved positional `weights` in `RecordDialog` and `drafts.ts` (`diffMeta`/`rebaseDraft`/`isThere`) whenever
+  `A`/`AAAA` record values or order change so Weighted Round Robin weights are always re-aligned by the server,
+  included preserved `group_profiles` fields in `TransfersPage` `412` conflict detection, and added inline `Auto-PTR`
+  TTL validation plus `prefix`/`separator` `<Data>` display in `SettingsPage` (task `104`).
+- **Fix second-pass `D-0052` audit findings across store, backup, DNS/server, API, MCP, metrics, CLI, docs, and Web UI (`internal/*`, `cmd/`, `web/`, `specs/`, `docs/`, `deploy/`, `test/mcp/`):**
+  (1) propagated `alias_of`/`template` target changes (edits, disable/enable, kind changes, deletions) transitively in
+  `reconcileSnapshotTransferTables` to invalidate `local_ixfr_diff` and advance dependent SOA serials, added atomic CAS
+  `Store.ExpireSecondaryIfDue` used by `checkAllSecondaries`, filtered inactive/disabled RRsets in `otherAutoHints`, and
+  preserved `.s3-pending.json` until scheduled `WriteLocal` succeeds (task `099`);
+  (2) set `committedUpdate` and `Reply.Zone` in `ForwardUpdate` so RRL never drops/truncates/429s committed forwarded
+  UPDATEs and per-zone query logs/DNSTAP record them, rejected granular F11 `rules` TSIG keys in transfer/NOTIFY/EXPIRE/Catalog
+  authorization (`tsigKeyAllowedForTransfer` and `validateTransferTSIGKeys`), enforced `effectiveIdle`/shutdown deadlines
+  before pre-ACL XoT/DoT replies, awaited `readLoop` (`readDone`) and tracked `ownConn` in `xotConnPool.closeAll`,
+  restricted RFC 7314 `EDNS EXPIRE` to authoritative apex `SOA` `NOERROR` replies, ignored duplicate `(scheme, hashAlg)`
+  `ZONEMD` records per RFC 8976 §3.4, preserved PROXY Protocol client ports on UDP `DNS UPDATE`, and triggered automatic
+  `NOTIFY` on named-view changes exposed in `allow_transfer` (tasks `100`–`101`);
+  (3) restricted `HasRules` tokens to the default view in API (`?view=`) and MCP (`list_records`/`apply_changes`),
+  redacted out-of-scope/extra-edit findings in `findingOf`, added `wait_alg_sig`/`wait_alg_retire` to `udns_dnssec_steps`,
+  tracked `SetZoneTransferConfig`/`SetCatalogMembers` in `udns_edits_total`/`udns_conflicts_total`, rejected zero
+  `expires_at` in MCP `apply_changes` and empty `zone` in `POST /catalog-members`, fixed `completion bash|zsh` flags
+  (`--hours`, `backup restore`, `healthcheck --timeout`, `group secret --json`), and aligned `specs/004`, `docs/`,
+  `deploy/examples/config.yaml`, and MCP E2E 12-tool coverage (task `101`);
+  (4) rendered F11 `rules` in `AccountPage`/`TsigKeysPage`, preserved edited fields across `412` resyncs and sibling
+  actions in `SettingsPage`, `TransfersPage`, and `ViewsPage` (`useEdits`), wrapped `auto_ptr.suffix`/conflict echoes and
+  `ImportZoneWarning.type` (`Untrusted`/`isFree`) in `<Data>`, surfaced legacy `minimum_refresh`, deferred Blob URL
+  revocation in `QueriesPage`, tracked raw `dirty` drafts and non-empty ACLs/TSIG scope in `TransfersPage`/`mock`,
+  enforced UTC `Z` `<= 40`-char `expires_at` in `RecordDialog`, and rendered `<Time>` + F10/F11 metadata diffs in
+  `RecordsPage`/`ReviewDialog` (task `102`).
+- **Fix final audit (`D-0052`) sync race, escaped-dot RBAC bypass, `auto_hints` disclosure, and Web transfer safety (`internal/sync`, `internal/auth`, `internal/api`, `internal/mcp`, `internal/server`, `web/`):**
+  (1) deep-cloned deferred batches (and `Change.Private` buffers) under `e.mu.RLock()` in `retryDeferredBatches` so
+  concurrent `deferAheadBatch` replacements cannot race or zero in-flight secret material;
+  (2) switched `internal/auth.matchesAnyRule` from string suffix matching to wire-level `dns.Name` comparisons via
+  `ParseRulePattern`, closing escaped-dot sibling RBAC bypasses (`evil\.dyn.example.com` vs `*.dyn.example.com`);
+  (3) filtered `KindRRset` entries in API and MCP `viewResult` through `r.sees(...)` so rule-scoped tokens cannot
+  observe out-of-scope sibling `SVCB`/`HTTPS` `auto_hints` changes (including during `dry_run=true`);
+  (4) preserved `group_profiles` XoT/XoQ transport, TSIG, TLS pinning, ACL, `update_forwarding`, and `minimum_refresh`
+  fields across `TransfersPage` saves, removed the `D-0067`-disallowed TSIG input from `NewZonePage` (mirroring `D-0067`
+  in the mock server), and closed DoQ/XoQ `quic.Transport` instances and XoT `readLoop` goroutines cleanly on shutdown
+  (task `098`).
+- **Fix Web UI `O-21` conflict/editing bugs, polling/request timeouts, and UI/CSS contrast/expiry edge cases (`web/`):**
+  Added `currentZone(error)` and `60 s` default request timeout in `client.ts`, prevented overlapping `/status` polls in
+  `StatusProvider`, added `412` diffs/resync/custom `report_channel` validation/`importResult.warnings` in `SettingsPage`,
+  fixed `CAA > 255 B` and empty/multi-string `TXT` quoting in `records.ts`, fixed `PasswordPage`, `SignOutPage`, and
+  `ViewsPage` conflict/state handling, unified `beforeunload` in `UnsavedProvider`, improved toast focus/hover contrast
+  in `styles.css`, and enforced 4-digit year validation (`1000..9999`, `max="9999-12-31"`) in `expiry.ts`, `AccountPage`,
+  and `TsigKeysPage` (task `096`).
+- **Harden `ImportZone`, wire `AutoPTR`/`UpdateSVCBHints`, `RecomputeZONEMD`, `DNAME` cuts, and `PrivateKey.Clear()` (`internal/dns`, `internal/dnssec`):**
+  (1) tightened `parseBINDCommentMeta` to structured `disabled` prefixes, switched `accEntry` deduplication to O(1)
+  canonical keys, fixed Azure empty `targetResource`, Technitium structured `rData` (`DS`/`TLSA`/`SSHFP`/`SVCB`/`HTTPS`/`URI`/`NAPTR`),
+  Cloudflare `SVCB`/`HTTPS` target FQDNs, and `parseBINDTTL` overflow checks;
+  (2) pre-compiled `AutoPTR` wire templates for zero-string-alloc hot-path PTR synthesis and rewrote `UpdateSVCBHints`
+  directly over RFC 9460 SvcParams wire format;
+  (3) deduplicated `(scheme, hashAlg)` pairs in `RecomputeZONEMD`, fixed `Zone.setCuts` and `dnssec.isCutBoundary` for
+  `DNAME` boundaries, and added `(*dnssec.PrivateKey).Clear()` (`D-0064`) (task `091`).
+- **Harden `store`, `sync`, `server`, `metrics`, `config`, `backup`, and `cert` (`internal/*`):**
+  (1) supported `Store.SetDetails` on Secondary zones, preserved unknown future JSON fields (`D-0034`) in
+  `SetZoneTransferConfig`/`SetCatalogMembers`, eliminated `SaveWaits`/`ResetIdentityForNewGroup` TTL races, and guarded
+  stale secondary writes with `ErrStaleSecondary`;
+  (2) bounded `local_ixfr_diff` per zone (`64` diffs / `16 MiB`), split `IXFRDiffs` into metadata-first queries,
+  hardened `CatalogZone` `unique_id`/`group` validation and SOA preservation, fixed `alias_of`/`template` dependent
+  publication and SOA serials, and added `access_log` FIFO safety cap (`1,000,000` rows), orphan `.udns-restore-*`
+  cleanup, chunked `purgeDatabase` with `incremental_vacuum`, persistent `backups/.s3-pending.json` retry queue, cloned
+  ACME HTTP transport, and `D-0064` secret zeroing;
+  (3) preserved `"invalid: ..."` `ZoneMDStatus` on Secondary `enforce` rejection, made `UpdateRule` fail-closed on empty
+  `Types`, excluded `SOA.MNAME` from `notify_zone_ns` and bounded parallel `NotifyZone`/`ResyncNow`, hydrated catalog
+  state on startup, hardened XoT pool timeouts/retries, fixed RRL `NoData` classification, DoQ UDP options/backoff,
+  `SO_REUSEPORT` fallback, firewall root-wildcard rejection, aggregate `TransferCollector` cardinality, context-scoped
+  `Signer` renewal, `PrivateKey.Clear()` lifecycle, and `AutoPTR` on unsigned named views (tasks `092`–`093`).
+- **Wire F11 granular `rules`, CLI/MCP parity, auth-failure log rate-limiting, and OpenAPI fixes (`internal/api`, `internal/auth`, `internal/mcp`, `cmd/udns-server`, `openapi.yaml`):**
+  (1) added online/offline `udns-server zone mem`, deferred `sd_notify READY=1` while `Waiting=true`, streamed online
+  `zone export` over `udns.sock` without the `4 MiB` truncation cap, added `--timeout` to `zone resync`/`notify`, and
+  updated `serve --help` SIGHUP keys;
+  (2) wired F11 granular `rules` across `internal/auth`, `POST /tokens`, `POST /zones/{zone}/tsig-keys`, `tsigKeyLookup`,
+  MCP, `openapi.yaml`, and `web/src/api/{contract,shapes}.ts`; added MCP `PeerPublishedUnsupported`, `transfer`, `_meta`,
+  and F6 `view` support;
+  (3) fixed per-`kind` `itemsPerZone` batch limits, rate-limited `refusedPassword` `TypeSecurity` logs with `not_logged`,
+  and aligned OpenAPI limits (`tlsa-from-pem`, `Index.maximum`, `409 not_enough_memory`, DNS name `maxLength: 1010`, and
+  `/query-log/export` trailing-dot/`type`/`ecs` parity) (task `094`).
+- **Update `0.13.0` deployment/docs pins, ignore rules, retention specs, and Makefile/scripts quoting (`deploy/`, `docs/`, `specs/`, `Makefile`, `scripts/`):**
+  Updated `0.3.12`→`0.13.0` examples and docs (`README.md`, `docs/*`, `deploy/*`), fixed Traefik `acme.json` init
+  capabilities/order, added `*.secret`/`*.password`/`*.udnsbak` to `.gitignore`/`.dockerignore`/`dockerignore_want_test.go`,
+  updated `specs/004`, `specs/016`, and `specs/017`, and hardened shell quoting and NUL-delimited `gofmt` in `Makefile`
+  and `scripts/check-{tests,secrets}.sh` (task `095`).
+- **Harden P2P sync, snapshot spooling, and expired-RRset purge (`internal/store`, `internal/sync`):**
+  (1) disabled HTML escaping (`SetEscapeHTML(false)`) in `MarshalWireBatch` and `EncodeRRsetMeta` so `<`, `>`, and `&`
+  in DNS names or metadata do not expand 6x and exceed `MaxWireMessageSize` (`V08`/`C20`, task `084`);
+  (2) bounded concurrent inbound P2P `SnapshotSpool`s (1 per peer and 2 globally) and made `applyLoop` discard queued
+  spools when `protocolFailure` is set (`V14a`, task `085`);
+  (3) added explicit RAM budgets (`32 MiB` owner metadata, `500k` tracking entries with 128-bit digests) in
+  `prepareSnapshotStream` and incremental `affectedNames` flushing in `importSnapshotIter` (`V14b`, task `086`);
+  (4) closed connections and preserved exponential backoff on `sendHave`/`pushNeeded` failures (`V16`, task `087`),
+  stopped `advancePeerHave` from advancing `caughtUpAt` without a fresh `msgHave` (`V41a`, task `088`), and closed
+  connections on transient local `Store.Apply` errors so reconnect retries without leaving permanent sequence gaps
+  (`V41b`, task `089`);
+  (5) chunked `PurgeExpiredRRsets` with adaptive bisection on `ErrTooManyItems`/`ErrBatchSize` and per-zone error
+  isolation (`V38`/`C22`, task `090`).
+- **Fix EDNS `report_channel`/UDP 512 B budget, RFC 7314 `EDNS EXPIRE` clamping, and IXFR snapshot race (`internal/dns`, `internal/server`):**
+  (1) expanded `Builder.ednsInline` and `answer.begin` option scratch to `320 B`, accounted for `Question` wire length
+  before attaching optional EDNS options, and cleared response option flags in `answer.recovered` (`V34`/`M15`, task
+  `076`);
+  (2) applied `[min_expire, max_expire]` clamping to `SOA.Expire` before applying upstream `EDNS EXPIRE` so cascading
+  secondaries expire monotonically instead of clamping back to `min_expire: 1h` (`V35`/`M11`, task `077`);
+  (3) validated/truncated `IXFRDiffs` to `curSOA`'s exact serial in `buildIXFRRecords`, falling back to AXFR when a
+  concurrent write advances past the streamed `ServedSnapshot` (`V36`/`M18`, task `078`).
+- **Fix query-log rotation pagination precision, prompt `SIGTERM` maintenance cancellation, and DNSTAP shutdown accounting (`internal/log`, `cmd/udns-server`):**
+  (1) aligned `fileSink` active-file `start` and rotated query-log timestamps to microsecond precision (`timeLayout`) so
+  `ReadQueryLogContext` never skips rotated files across pagination boundaries (`V20`, task `079`);
+  (2) ran `purgeExpiredRRsets` and `checkSwitchExpiry` asynchronously under a single-flight cancelable wait context
+  with explicit DB timeout so `SIGTERM` arms the shutdown watchdog immediately (`V22`, task `080`);
+  (3) added an `ingressMu` happens-before barrier and separate post-close `rejected` counter in `dnstapWriter` so
+  `LogDNSTAP` cannot race past `Shutdown` and `settle()` accounting stays exact (`V42`, task `081`).
+- **Fix Web UI editable-field corruption and F10/F11 metadata preservation (`web/`):**
+  (1) stopped using `plain()` for editable inputs/comparisons in `RecordDialog`, `SettingsPage`, `RecordsPage`, and
+  `drafts.ts`, eliminating bidi `\u2068...\u2069` / `[U+0020]` corruption of UTF-8 comments and options (`V43a`/`M07`,
+  task `082`);
+  (2) preserved F10/F11 record metadata (`disabled`, `comment`, `expires_at`, `auto_hints`, `sync_ptr`, `weights`)
+  across `null` clears, `isThere` retries, concurrent `settle()`, undo during `sending`, and `412` conflict rebasing
+  (`V43b`/`M08`, task `083`).
+- **Clarify multi-node vs standalone migration rollback guidance in `ErrNewerSchema` and `docs/storage.md` (`internal/store`, `D-0066`):**
+  Updated `ErrNewerSchema` and storage documentation to instruct multi-node group rollbacks to rejoin cleanly with a
+  fresh `ServerID` (removing the old identity from peers, zero lost edits via `D-0034`) and restrict restoring
+  `udns.db.schema-<n>` to standalone servers or full simultaneous group rollbacks, preventing `ServerID`/sequence reuse
+  after schema migrations (task `039` part a).
+
+- **Fix startup data race on `s.db` interface between `EditsCollector` (`/metrics`) and `openDatabase` (`cmd/udns-server`):**
+  Moved `metrics.EditsCollector(s.editStats)` registration from `startMetrics` to `openDatabase` immediately after
+  assigning `s.db`, establishing happens-before synchronization via `Registry.mu` so concurrent Prometheus scrapes
+  during startup can no longer race or torn-read `s.db`.
+- **Fix `SecondaryStatusFor` zone-hierarchy lookups and disabled secondary responses (`internal/store`, `internal/server`):**
+  Fixed three secondary zone hierarchy and state bugs:
+  (1) omitted `disabled: true` secondary zones from `secStatus` in `newZoneCopies` so disabled secondaries return
+  `REFUSED` (`EDENotAuthoritative`) or fall back to an active parent zone instead of `SERVFAIL`;
+  (2) added exact-match `ServedSnapshot.SecondaryStatus(zone)` and used it for active-zone expiry checks in `Responder`
+  as well as `TransferManager.Stats` and `EDNSExpireSeconds` so an expired/disabled parent secondary never takes down an
+  active child primary (or leaks `ExpireAt` into child zones);
+  (3) checked `SecondaryStatusFor(q.Name)` whenever a secondary subzone is deeper than `defZone`, returning `SERVFAIL`
+  (`EDENotReady`/`EDEExpired`) instead of cacheable parent `NXDOMAIN`, while preserving RFC 4035 §3.1.4.1 parent `DS`
+  delegation answers and task `065` `CatalogZone` handling.
+- **Migrate pre-0008 `rrset_meta` backups on `RestoreNewGroup` and preserve legacy `RRsetMeta` in `RestoreZone` and `SyncPTR` (`internal/store`, `internal/backup`):**
+  Fixed three pre-0008 `rrset_meta` transition gaps from task `035` (`DEC-P05`):
+  (1) ran `migrate0008RRsetMeta(t)` inside `importSnapshotIter` when `backup && newGroup && s.hasRRsetMeta` (without
+  running on P2P snapshots, preserving `D-0034`) so pre-0008 backups restored via `--new-group` migrate cleanly to
+  per-RRset `rrset.meta` (`specs/015:47`);
+  (2) detected structural legacy `"rrset_meta"` stripping in `commitExistingZoneDiff`, forcing `rrset.meta` backfill
+  for unchanged RRsets and ordering the `KindZone` strip after RRset groups on multi-batch restores so `disabled: true`
+  RRsets are never re-enabled;
+  (3) preserved legacy `PTR` metadata from `legacyZoneRRsetMeta` in `buildSyncPTREdits` when `ptrRow.meta == ""` while
+  still respecting explicit `"{}"` clears.
+- **Neutralize CSV formula injection (CWE-1236) and stop query-log export pagination past `since` (`internal/api`):**
+  Hardened `GET /api/v1/query-log/export`:
+  (1) added `csvSafe` prefixing `'` to CSV cells beginning with `=`, `+`, `-`, `@`, `\t`, `\r`, or `\n` (including
+  leading spaces before formula triggers) across all text columns in `format=csv` while preserving literal values in
+  `format=ndjson`;
+  (2) stopped reverse pagination in `exportQueries` once timestamps pass `since - 5s` (`exportSinceSkew`, evaluated
+  before other field filters so combined filters also terminate early) while preserving out-of-order entries within the
+  5-second enqueue jitter window.
+- **Eliminate `sync_ptr` cross-tenant reverse-zone existence and PTR-target oracles (`internal/store`, `internal/api`, `internal/mcp`):**
+  Fixed cross-tenant information disclosure where `sync_ptr: true` (including `dry_run=true`) returned `404` when a
+  reverse zone existed outside the caller's visibility vs `200 OK` when unhosted, and read/matched PTR targets before
+  checking permissions on deletion:
+  (1) added `store.ErrSkipPTR` and translated `auth.ErrNotFound` in API and MCP `checkPTR` callbacks so invisible
+  reverse zones are silently skipped (indistinguishable from unhosted IPs) while visible read-only callers (`Viewer` /
+  `acme_only`) still receive `403`;
+  (2) moved `checkPTR` ahead of `ed.load(ptrKey)` on PTR removal/replacement so target contents are never inspected
+  before authorization;
+  (3) skipped `disabled: true` reverse zones in `findHostedReverseZone` (`specs/009`, `docs/api.md`, `docs/mcp.md`,
+  `docs/dns.md`).
+- **Reject empty and zero-instant `expires_at` values in `POST /api/v1/tokens` and `form.instant` (`internal/api`):**
+  Fixed fail-open expiration validation where `"expires_at": ""` or `"0001-01-01T00:00:00Z"` silently created a
+  non-expiring API token: rejected empty strings in `form.instant` (avoiding duplicate findings when `f.text` already
+  failed), rejected `IsZero()` instants in `createToken` with `422 invalid_request` (`auth.ErrExpired`), and aligned
+  TSIG key `"0001-01-01T00:00:00Z"` handling while preserving `"expires_at": null` for permanent tokens per
+  `openapi.yaml`.
+- **Enforce `CNAME` exclusivity in `ApplyZoneTemplate` and prevent cross-zone blocking and FQDN leaks on `template`/`alias_of` edits (`internal/dns`, `internal/store`, `internal/api`, `internal/mcp`):**
+  Fixed three coupled issues when zones link to a parent via `template` or `alias_of`:
+  (1) updated `dns.ApplyZoneTemplate` to enforce RFC 1034 §3.6.2 `CNAME` exclusivity with child records taking
+  precedence in both directions (respecting `besideCNAME`);
+  (2) decoupled `blamer.blame()` in `internal/store/edit.go` using `editedZones` so problems arising only in dependent
+  zones during direct edits to the parent zone degrade to warnings (`D-0017`) instead of blocking parent edits/ACME
+  with `422 invalid_zone`, while keeping strict validation on direct child edits and `PUT /zones/{child}/options`
+  (also mapping `*store.InvalidError` in `setZoneOptions` to `422 invalid_request`);
+  (3) filtered cross-zone `result.Problems` and sanitized cross-zone findings in API and MCP (`otherZone`) so responses
+  and `dry_run` never leak FQDNs of other tenants' dependent zones (`docs/dns.md`).
+- **Align `Signer.signAsBefore` renewal target with `oldSigned` apex keys to prevent `ErrApex` renewal starvation (`internal/server`):**
+  Fixed permanent DNSSEC renewal starvation on outdated signed zones (`StateOutdated` with pending `apart` edits) when
+  an Algorithm Rollover transitioned Step 1→2 or a different-algorithm `KeySpare` expired while `oldSigned` still served
+  the previous apex `DNSKEY` set: added `alignTargetToOldSigned` to align `published` keys, `config.Keys`, and
+  `config.Denial` with `oldSigned.Zone()` using available private keys from `z.Private` (clearing transition latches and
+  returning cleanly when a required private key is absent) while preserving incremental sliced renewal (`037`) and
+  write-lock isolation (`016`).
+- **Fix incremental NSEC3 chain corruption on wildcard `NS` cuts and `nodeLinks` reuse on `Delegated` glue swaps (`internal/dnssec`):**
+  Fixed two bugs in incremental NSEC3 layout patching (`patchLayoutIncremental` / `patchLayout`):
+  (1) added `isCutBoundary` to fall back to `patchLayout` when adding or removing a non-apex wildcard `NS` record so
+  all `>= 2` descendants update their NSEC3 presence instead of leaving missing or phantom links (`BOGUS`);
+  (2) guarded reuse of `old.chain.nodeLinks` on `sameStructure` (in `patchLayoutIncremental`, verifying `oi == ni` and
+  `FirstSet`) and `sameNodes` (in `patchLayout`) so swapping `Delegated` glues while keeping `NumNames()` unchanged
+  rebuilds `nodeLinks` accurately.
+- **O(log D) binary search and apex cache for NSEC3 Opt-Out closest-encloser proofs (`internal/dnssec`, `internal/server`):**
+  Mitigated >14× CPU amplification (~19,328 SHA-1 hashes per UDP packet) in `proveClosestEncloser` on deep NSEC3
+  Opt-Out / ENT secondary zones while preserving `MaxPresignedNSEC3Iterations = 150` (`DEC-P07`): exposed `HasOptOut()`
+  on `proofZone`, cached the NSEC3 apex hash position (`apexPos`) in `BuildPresigned` for 0-hash apex lookups, reused
+  already-computed `startNextPos` from `proveNegative`/`proveDelegation`, short-circuited non-Opt-Out chains after the
+  first parent step, and replaced linear `O(D)` ancestor climbing with zero-allocation stack-backed `O(log D)` binary
+  search preserving `hiPos` (`<= 10` `FindProof` calls even at 120 labels).
+- **P2P `Group.Unpublished` coordination for different-algorithm `KeySpare` cleanup (`internal/store`, `internal/sync`, `internal/server`):**
+  Fixed `FinishDNSSEC` deleting a different-algorithm `KeySpare` (from a canceled Algorithm Rollover or concurrent
+  conflict) while a restarted peer was still publishing it in `DNSKEY` (RFC 4035 §2.2): exposed `store.DNSSEC.PlanVersion()`,
+  monitored active different-algorithm `KeySpare` keys in `Engine.collectRemovedKeyMonitors` and `Engine.hasAlgorithmRollover`,
+  gated `Signer.finishable` on `Group.Unpublished >= TTL_DNSKEY + D_prop` across default and all named views, and
+  surfaced `PeerPublishedUnsupported` / `WarningIncompatibleVersion` (`D-0034`) when a legacy peer omits `msgHave.Published`
+  (`specs/006`).
+- **Restrict Catalog Producer (`kind: catalog`) DNS queries to `allow_transfer`-authorized apex `SOA` and randomize new member IDs (`internal/store`, `internal/server`, `cmd/udns-server`):**
+  Stopped Catalog Producer zones from answering unauthenticated public DNS queries (which exposed `version`, `coo`, and
+  member domain hashes bypassing `allow_transfer`):
+  (1) separated active `ZoneKindCatalog` zones out of public `snap.Zones` into a dedicated `ServedSnapshot.CatalogZone`
+  index (preserved in `renewal.copies()` and accounted for in `zone mem` and `udns_zone_memory_bytes`), with
+  `TransferManager.resolveTransferZone` falling back to `CatalogZone` for authorized AXFR/IXFR/XoT/XoQ;
+  (2) restricted regular DNS queries against `catalog` zones in `Responder` to exact-apex `SOA` queries from
+  origins/TSIG keys/transports authorized by `allow_transfer` (preserving `EDNS EXPIRE`, TSIG signing, and RFC 9432
+  Consumer refresh), returning `REFUSED` (`EDENotAuthoritative`) to all other queries while preserving task `053`
+  `REFUSED` on `DNS UPDATE`;
+  (3) added `store.NewCatalogMemberID()` (`crypto/rand`, 64-bit hex) for newly added catalog members without an
+  explicit `unique_id` while keeping existing persisted member IDs stable (`specs/019`, `docs/transfers.md`).
+- **Enforce `transfer.timeout` and shutdown/context cancellation across outbound TCP, XoT, and DoQ transfers (`internal/server`):**
+  Fixed outbound TCP and XoT transfers ignoring `transfer.timeout` and `ctx` (and `lockedFrameWriter` extending a
+  hardcoded `30s` deadline on every frame), which allowed a single slowloris XoT connection to pin all 16 `m.sem`
+  slots indefinitely: implemented total-deadline tracking (`SetWriteDeadline`) on `lockedFrameWriter` (never extending
+  per frame and clearing the underlying socket deadline before releasing `writeMu` for safe XoT multiplexing), applied
+  `m.timeout` and `m.cancelOnShutdown(ctx)` across all transports in `HandleStreamTransfer` (with synchronized
+  `context.AfterFunc` write wakeup), checked `ctx.Err()` in `streamRecords`, and passed a cancelable listener context
+  in `tcp.go` instead of `context.Background()`.
+- **Per-account `4 MiB` HTTP request body sub-limit across sessions and tokens in API and MCP (`internal/api`, `internal/mcp`):**
+  Closed the `perKey` bypass from task `042` where a single low-privilege `viewer` account could open multiple sessions
+  or API tokens from one IP to exhaust all `16 MiB` of `a.bodies` or `s.bodies`: added domain-separated `accountKey`
+  (`k[0] = 1`) and keyed authenticated request body budgets by `r.identity.Account.Name` while preserving per-credential
+  `20 req/s` rate limiting (`specs/009:32`) and per-network `a.anonymous` budgets (`specs/009`, `docs/api.md`,
+  `docs/mcp.md`).
+- **Fair busy-connection preemption and adaptive overload write deadlines on HTTP/1.1, HTTP/2, and HTTP/3 listeners (`internal/api`):**
+  Fixed global lockout of Web, API, MCP, and DoH from 4 IPs holding 256/256 `connections` / `quicConnections` slots
+  with `busy > 0` via slow reads of public assets, `/api/v1/openapi.json`, or `404` responses:
+  (1) added `preemptBusyLocked` to both TCP (`connections`) and QUIC (`quicConnections`) tables so under full
+  saturation with zero quiet connections, a new origin fairly preempts the oldest busy connection belonging to the
+  highest-count untrusted multi-connection peer (`untrusted[peer] > 1 && > incoming`), while never preempting busy
+  trusted proxies and preventing H2/H3 stream-churn (`1 -> 2 -> 1`) from refreshing connection age;
+  (2) added an adaptive `overloadWriteTime = 5s` write deadline (via `overloadWriteWriter` + `http.ResponseController`)
+  whenever listener occupancy exceeds 50%, covering Web static assets, API, and MCP without weakening shorter/aborted
+  DoH deadlines or HTTP/1.1 keep-alive resets (`specs/009`, `specs/018`, `docs/api.md`, `docs/dot-doh.md`).
+- **Streaming O(1)-RAM JSON sanitization in `SanitizeDebugBody` and rate/body budget retention through `recordDebug` (`internal/log`, `internal/api`):**
+  Fixed ~100× RAM amplification (OOM in 256 MB containers while debug mode is enabled) when `SanitizeDebugBody` decoded
+  up to `1 MiB` JSON payloads into duplicated `any` trees after `a.bodies` and `a.rate` had already been released:
+  replaced full-tree decoding with a streaming `encoding/json/jsontext` decoder/encoder bounded to `MaxDebugBody`, using
+  `SkipValue()` for secret keys (including oversized `"pem"` fields and nested containers) while preserving all task
+  `045` redaction and malformed-JSON fallback guarantees; deferred releasing `a.rate` (`activeRequests`) and
+  `a.bodies`/`a.anonymous` in `API.ServeHTTP` until after `a.write` and `a.recordDebug` complete.
+- **Bounded DoQ scratch pool eliminating legitimate-client self-eviction under slow connections (`internal/server`):**
+  Fixed a DoQ regression from task `043` where pre-reserving `64 KiB` on the requesting connection's `dc.held` before
+  releasing `msgBuf` caused legitimate queries (`66,561 B`) to outrank 127 slow attackers (`65,537 B`) and self-evict
+  (and dropped benign traffic past 126 concurrent streams): replaced per-connection `64 KiB` pre-reservation with a
+  table-owned pool of up to `16` (`tcpWorkers`) `64 KiB` scratch buffers accounted solely against global `doqTable.held`
+  (never `dc.held`), sizing per-connection `ansBuf` to the actual framed reply length and releasing scratch before
+  `writeDoQFrame`; adjusted `doqStreamGate.isHighLoad()` to trigger at `>= 128` streams (`specs/018`, `docs/dot-doh.md`).
+- **Streaming backup creation, verification, and restoration within the 256 MB memory budget (`internal/backup`, `internal/store`):**
+  Eliminated 3×–5× heap spikes and pre-limit OOM-kills during `backup create`, `backup verify`, `backup restore --zone`,
+  and `backup restore --new-group` while preserving the `128 MiB` archive cap (`specs/015:27`, task `017`), binary
+  compatibility with `FormatVersion = 1`, and secret wiping (`D-0064`):
+  (1) streamed `CreateBytes` through an ephemeral `0600` AES-256-GCM `store.SnapshotSpool`, aborting `ExportSnapshot`
+  immediately with `ErrPayloadTooLarge` as soon as the decompressed stream exceeds `128 MiB`, compressing via
+  `SnapshotSpool.EachWire` into a capped non-doubling buffer (`cappedBuffer`), and sealing in-place with AES-256-GCM;
+  (2) pre-allocated `readBackupFile` without `io.ReadAll` doubling and decrypted file-backed backups in-place while
+  keeping caller slices immutable in `VerifyBytes`/`ReadBackupBytes`;
+  (3) added streaming chunk validation (`decodeChunksStream` with compact SHA-256 key digests and secret wiping on
+  success/error/panic) so `Verify` holds O(1) chunks, `RestoreZone` retains only the target zone's records, and
+  `RestoreNewGroup` validates zero-write before staging wire frames into `Store.ImportBackupSnapshotSpool`
+  (`specs/004`, `specs/015`, `docs/backup.md`).
+- **Two-phase outbound P2P snapshot staging decoupling SQLite `s.reader` and WAL checkpoints from TCP backpressure (`internal/store`, `internal/sync`):**
+  Fixed `s.reader` pool exhaustion (4 connections) and unbounded SQLite WAL growth when slow peers or 4 simultaneous
+  peers pulled full snapshots from a 5-node cluster:
+  (1) added `SnapshotSpool.EachWire` (wiping decrypted frames on return or panic per `D-0064`), startup cleanup of
+  undecryptable orphan `snapshot-<32hex>.tmp` files in `data_dir/tmp/`, and `Store.WALCheckpoint` (guarded by
+  `WritesStopped`);
+  (2) split `peerConn.sendSnapshot` into Phase 1 (bounded by `outboundExportSem` of capacity `2`, exporting from SQLite
+  into an ephemeral `0600` AES-256-GCM `SnapshotSpool` and releasing `s.reader` and the WAL read-mark before any
+  network I/O) and Phase 2 (streaming wire frames via `spool.EachWire` under `enqueueSnapshot` backpressure while
+  preserving dedicated control headroom and never blocking healthy peers behind slow peers per `specs/008 RF-06`);
+  (3) hardened `peerConn.close()` to close `rawConn` before `tlsConn.Close()` so stalled Phase-2 connections abort
+  promptly without waiting up to `ReadTimeout` (`specs/004`, `specs/008`, `docs/sync.md`).
+- **Secondary scheduler retry loop, post-dial timer anchoring, and `"pending"` failure state transition (`internal/server`):**
+  Fixed an infinite retry loop saturating all `m.sem` transfer slots when a secondary sync took `>= 1 s` (such as timing
+  out against an unreachable primary): added `markPending bool` to `launchSecondarySync` so the 1 Hz `checkAllSecondaries`
+  ticker never sets `resyncPending` for in-flight zones while external `TriggerResync` events (`NOTIFY`, `ForwardUpdate`,
+  config changes, API) still coalesce cleanly; recaptured `doneNow := m.now().UTC()` after dial/transfer in both
+  up-to-date SOA and failure paths so `SOA.Retry`/`SOA.Refresh` intervals are not shortened by dial latency; and
+  transitioned persisted `"pending"` state to `"error"` on sync/ZONEMD failure so `checkAllSecondaries` obeys
+  `NextRefresh`.
+- **Algorithm Rollover Step 1→2 persistent latch preventing `DNSKEY` withdrawal on P2P restart or remembered-TTL growth (`internal/server`):**
+  Fixed a DNSSEC `BOGUS` regression during Algorithm Rollover Steps 2–3 where restarting a P2P peer (with `Group.Served`
+  reset to `0` and local `isShown == false`) or adding/removing a high-TTL RRset (`remZone` growth) caused `algSigDone`
+  and `waitStepAt` to regress back to `StepWaitAlgSig` and withdraw the already-published incoming `DNSKEY`: treated
+  persisted `algpub/<id>` (`algPubWait`) as an irreversible Step 1→2 latch in `algSigDone`, `waitsOf`, `count`, and
+  `waitStepAt`, stopped inflating `algSigWait` with `remZone` once Step 1 completes, and added an immediate pure
+  `algPubLatch` in `targetOf`/`sign` applied upon successful signing before the next `tend()` tick while preserving all
+  `009`, `036`, and `048` invariants (`specs/006`).
+- **Complete `ZoneKind` enforcement for `catalog`, `secondary`, and `secondary_catalog` zones across DNS UPDATE, DNSSEC, Store, API, MCP, CLI, and Web UI (`internal/server`, `internal/store`, `internal/api`, `internal/mcp`, `cmd/udns-server`, `web`):**
+  Closed the `ZoneKind` privilege-escalation gap where a Catalog Producer (`kind: catalog`) accepted `DNS UPDATE`
+  (including with a transfer TSIG key scoped to the catalog zone per `DEC-P02`), local DNSSEC activation, and direct
+  RRset/view/restore/import/routing mutations:
+  (1) rejected `DNS UPDATE` against any non-`primary` zone with `REFUSED` in `respondUpdate` and `storeUpdater`
+  (both snapshot load and write-turn `Allowed`) without modifying records or sending `NOTIFY`, while preserving
+  `UpdateForwarding` on `secondary` and `NOTAUTH` on `secondary_catalog`;
+  (2) blocked `EnableDNSSEC`, `ConfirmDS`, `RollDNSSECKey`, and `SetDenial` on non-`primary` zones across
+  `Store.ChangeDNSSEC`, `Signer.Status`, `Signer.Change`, `Store.signZone`/`resign`, `API.actOnDNSSEC`, and Web UI
+  `DnssecPage` (while retaining cleanup actions `disable`/`cancel`/`confirm-ds-removed` for any legacy signed
+  non-`primary` zone and loading `c.dnssec` on secondary zones so `GET /dnssec` reports `state: "unsigned"`);
+  (3) enforced `ZoneKindPrimary` in `Store.SetZoneOptions` (`alias_of`/`template`/`auto_ptr`), `Store.restore`,
+  `Store.CommitRRsets`, `findHostedReverseZone`, `PurgeExpiredRRsets`, `API.requireWritableZone`/`importZone`,
+  MCP `apply_changes`/`import_zone`/`restore` (mapping `zone_read_only` to HTTP `409`), CLI `zone import`, and Web UI
+  (`ZoneLayout`, `SettingsPage`, `DnssecPage`), while keeping `/tsig-keys` (`DEC-P02`), `/catalog-members`, `/transfer`,
+  `/notify`, `/resync`, `/export`, `/clone`, non-routing `/options`, `/query-log`, and zone deletion operational
+  (`specs/019`, `docs/transfers.md`, `openapi.yaml`).
+- **Active HTTP I/O cancellation and global draining cap on `dohGate` preemption (`internal/api`):**
+  Fixed unbounded memory growth (OOM in 256 MB containers) when slow DoH requests were preempted in `dohGate`:
+  added a synchronized per-request `http.ResponseController` wrapper (`dohIO`) so preempting an active DoH slot
+  immediately expires its HTTP read and write deadlines across HTTP/1.1, HTTP/2, and HTTP/3 without racing keep-alive
+  reuse or re-arming a `5s` write deadline on evicted `503` replies; added a global draining cap (`dohMaxDraining = 16`,
+  keeping `total + totalDraining <= 80` within the `8 MiB` budget) and included `totalDraining` in `overloadedFlag`;
+  and rejected `GET /dns-query` requests with `Content-Length > 0` (`400 Bad Request`) before acquiring or preempting
+  `dohGate` (`specs/018`, `docs/dot-doh.md`).
+- **UDP batch slab isolation and bounded capacity in `Builder.AddSignatures` (`internal/dns`, `internal/dnssec`, `internal/server`):**
+  Fixed cross-client UDP response corruption on Linux `recvmmsg`/`sendmmsg` batches where a truncated DNSSEC `RRSIG` in
+  `Builder.AddSignatures` wrote past `len(b.buf)` into the adjacent client's `ansFlat` slice after `swapDrop` permuted
+  slot order: enforced three-index capacity bounds (`[:n:n]`) in `Builder.Reset`, `Builder.AddSignatures`
+  (`b.buf[b.pos:b.pos:b.pos+b.free()]`), all four UDP batch slabs (`rxFlat`, `oobFlat`, `ansFlat`, `trFlat`),
+  `runUpdate`, `respondContext`, `bare`, and `signatureStore.get` while preserving zero-allocation fast paths.
+- **P2P multi-view coordination for DNSSEC Algorithm Rollover transitions (RFC 6781 §4.1.4 / RFC 4035 §2.2) with `D-0034` rolling-upgrade compatibility (`internal/store`, `internal/sync`, `internal/server`, `internal/api`):**
+  Fixed all three Algorithm Rollover P2P transitions so named-view lag, mid-rollover peer restarts, or peer pauses during
+  `wait_ds_ttl` can no longer expose a new DS or delete an outgoing key prematurely:
+  (1) updated `Signer.algSigDone` (Step 1→2) to require `Group.Served >= TTL_max + D_prop` across the default zone and
+  every named view;
+  (2) added the additive optional `Published *[]servedKey` (`json:"published,omitempty"`) field to `msgHave` populated
+  from the served apex `DNSKEY` RRset of every signed view (including outdated signed zones still answering with an old
+  `DNSKEY`), added `Store.BatchOriginSeq`, and implemented `Engine.Published`, `Engine.Unpublished`, and
+  `Engine.HasLegacyPeerWithoutPublished` with disconnect pause/resume tracking (preserving task `242`), synchronization
+  gating past the DS-removal batch version and `!waiting`, and automatic cache/tracker pruning;
+  (3) extended `server.Group` and enforced `Group.Published >= TTL_DNSKEY + D_prop` in Step 2→3 (`waitStepAt`) and
+  `Group.Unpublished >= TTL_DNSKEY + D_prop` in Step 4→5 (`leftOfAlgRetireAt`, `leftOfRemovedSpareRetireAt`,
+  `finishable`) across default and all named views while preserving task `009` invariant `15i` and task `048`
+  `lost_private` recovery; and
+  (4) preserved `D-0034` rolling-upgrade compatibility: previous-minor peers omitting `"published"` sync normally with no
+  false warnings outside Algorithm Rollover, while safely holding Step 2→3 and Step 4→5 with `incompatible_version`
+  warnings on `/status` and `/servers` and a DNSSEC warning on `/zones/{zone}/dnssec` until all peers upgrade
+  (`specs/006`, `specs/008`, `specs/004`, `docs/dnssec.md`, `docs/sync.md`).
+- **Full DNSSEC serving, RFC 5155 §7.2.8 isolation, Opt-Out proofs, and per-covered-type `RRSIG` TTL preservation for `secondary` zones (`internal/dnssec`, `internal/store`, `internal/server`, `internal/dns`, `internal/api`, `internal/mcp`, `cmd/udns-server`):**
+  Fixed DNSSEC-signed `secondary` zones answering 100% without `RRSIG`, `NSEC`/`NSEC3`, or `DS` (failing `BOGUS` on
+  all validating resolvers), `NSEC3` owner hashes polluting `dns.Zone.Lookup`, and `RRSIG` TTL collapse/32 KiB overflow:
+  (1) added schema migration `0009_secondary_rrsig.sql` (extending `local_secondary_rrset` PK to
+  `(zone, owner, rrtype, covered_type)` with transactional backfill splitting legacy collapsed `RRSIG` rows) and updated
+  `groupRecordsToRRsets`, `applyIXFRStream`, and `SaveSecondaryZoneBuilt` to key `RRSIG` sets by `(owner, covered_type)`
+  (RFC 4034 §3.1), preserving distinct wire TTLs and independent 32 KiB RRset budgets across restarts, IXFR updates,
+  BIND exports (API/MCP/CLI), and outbound AXFR re-exports to tertiaries;
+  (2) added immutable `*dnssec.PresignedZone` (`dnssec.BuildPresigned`, zero overhead on unsigned secondaries) separating
+  `RRSIG`, `NSEC`, and `NSEC3` out of the main `dns.Zone` tree so `<hash>.<zone>` queries obey RFC 5155 §7.2.8
+  (`NXDOMAIN` or wildcard expansion instead of `NOERROR/NODATA`), indexing `RRSIG`s in O(1) by base set position, and
+  supporting `NSEC` and `NSEC3` chains with arbitrary salt, capped iterations (`<= 150`, RFC 9276 §3.2), and Opt-Out
+  (RFC 5155 §7.2); and
+  (3) integrated `proofZone` into `internal/server/proof.go` and `respond.go` (covering positive answers, additional
+  records, `NXDOMAIN`, `NODATA`, ENT, wildcard expansion/NODATA, signed `DS` referrals, unsigned NSEC/NSEC3/Opt-Out
+  referrals, and `QTYPE=RRSIG`/`NSEC`/`NSEC3`/`ANY`), preserved exact `RRSIG`/`NSEC`/`NSEC3` wire TTLs in
+  `buildAXFRRecords`, accounted for `*dnssec.PresignedZone` memory in `dnssec.ZoneMemoryBytes` and `transfer.max_zone_size`,
+  and included transferred DNSSEC sets in `dns.VerifyZONEMD` during `promoteSecondarySnapshot` (`specs/007`, `specs/019`,
+  `docs/transfers.md`).
+- **Streaming encrypted disk-staged P2P snapshots, bounded queue byte budgets, and protocol-failure backoff (`internal/store`, `internal/sync`, `internal/api`, `internal/mcp`, `web`):**
+  Removed the 128 MiB / 1,024-chunk in-memory cap that permanently blocked new or lagging nodes from joining/recovering
+  when 90 days of history pushed a P2P snapshot past 128 MiB (while keeping `internal/backup/`'s 128 MiB cap per
+  `specs/015` and preserving 100% `D-0034` wire compatibility, task `014` F15/SOA invariants, and task `035` per-RRset
+  `meta`):
+  (1) added `store.SnapshotSpool` (`Store.NewSnapshotSpool` / `Store.ImportSnapshotSpool`) staging incoming P2P snapshot
+  chunks in a private `0600` file under `data_dir/tmp/` encrypted per frame with an ephemeral in-memory AES-256-GCM key
+  (wiped and unlinked immediately on completion, error, or disconnect, never writing plaintext `Private` keys to disk
+  per `D-0035`/`D-0064`), and refactored `ExportSnapshot` (paginated `batch` cursor) and `ImportSnapshot`/`ImportSnapshotSpool`
+  into two-pass chunk-by-chunk streaming inside one atomic SQLite transaction so RAM stays O(1 chunk) inside the 256 MB
+  container;
+  (2) raised the P2P disk-staged safety cap to 65,536 chunks / 4 GiB and enforced 8 MiB aggregate byte caps with
+  backpressure on per-peer `out` and `applyCh` queues; and
+  (3) preserved exponential backoff in `runDialLoop` across protocol/snapshot/removal failures (resetting only after a
+  connection makes real progress without protocol failure), logged receiver snapshot rejections/failures at error level,
+  and surfaced the operational `snapshot_failed` warning in `Engine.Status().Warnings`, `GET /api/v1/status`,
+  `GET /api/v1/servers`, MCP, and the web status banner (auto-cleared on subsequent snapshot import or peer convergence)
+  (`specs/008`, `specs/004`, `docs/sync.md`, `openapi.yaml`).
+- **Migrated per-RRset metadata (`disabled`, `comment`, `expires_at`, `auto_hints`, `weights`) from `KindZone` to `KindRRset` (`internal/store`, `internal/server`, `internal/api`, `internal/mcp`, `internal/backup`, `cmd/udns-server`):**
+  Restored `D-0008` per-RRset synchronization granularity and eliminated all six downstream regressions of storing
+  `RRsetMeta` in the single LWW `KindZone` JSON blob while preserving all F8/F10/F11 features and `D-0034` rolling-upgrade
+  wire compatibility:
+  (1) added schema migration `0008_rrset_meta.sql` (adding `meta` to `rrset`, `dropped_rrset`, `reserve`, `change`, plus
+  `previous_meta` on `change` and partial index `rrset_meta`) with transactional data backfill migrating legacy
+  `ZoneData.RRsetMeta` entries to `rrset.meta` and stripping `"rrset_meta"` from `KindZone`;
+  (2) extended `store.Value` (`Value.Meta *RRsetMeta`), `store.RawRRset` (`RawRRset.Meta json.RawMessage`), and
+  `wireRRset` (`meta,omitempty`) so per-RRset metadata travels with `KindRRset` across P2P batches, snapshots, backups,
+  history, and reserves — omitting `"meta"` when empty, preserving unknown future fields (`D-0034`), and keeping read-time
+  fallback for legacy `ZoneData.RRsetMeta` arriving from previous-minor peers (with explicit `"{}"` clear markers when a
+  newer node clears metadata over a legacy zone map);
+  (3) refactored `CommitRRsets`, `PurgeExpiredRRsets`, `SetDetails`, `exportZone`, `cloneZone`, and `backup/restore.go`
+  to read and write per-RRset metadata exclusively on `KindRRset` without ever touching `KindZone`, keeping
+  `Zone.version` unchanged on record edits (eliminating spurious `412 version_conflict` on zone option/transfer/delete
+  endpoints), restoring full 1,000-RRset atomic batch/import capacity, and removing the 511 KiB aggregate metadata cap
+  (supporting >5,000 annotated RRsets per zone);
+  (4) updated `internal/server/update.go` and `internal/store/restore.go` so RFC 2136 prerequisites (`YXDOMAIN`,
+  `YXRRSET`, `NXDOMAIN`, `NXRRSET`) treat `disabled` RRsets as absent, RFC 2136 deletes/adds leave no phantom metadata,
+  and `Store.Restore` atomically restores or clears per-RRset metadata alongside RRset records; and
+  (5) updated `internal/store/zones.go` (`loadZone`, `loadViewZone`, `patchZone`) to maintain `disabled` sets and
+  `WeightedPool` maps incrementally on single-RRset edits without triggering full zone reload, full DNSSEC re-signing,
+  or IXFR chain breaks (`specs/004`, `specs/007`, `specs/008`, `docs/storage.md`).
+- **Resolved permanent `wait_alg_retire` deadlock after `ConfirmDS(lost_private=true)` during Algorithm Rollover (`internal/store`, `internal/server`):**
+  Prevented zones recovered via `lost_private: true` during a cross-algorithm key rollover (or with a missing-private
+  different-algorithm `KeySpare` in a P2P group) from stalling forever in `wait_alg_retire` waiting for signatures from
+  a discarded key, while preserving task `009` invariant `15i` (Phase-A `KeySpare` keys whose private part still exists
+  never receive `Withdrawn`):
+  (1) added `DNSSECKey.PrivateLost` (derived in `loadDNSSEC` as `!missing && len(private) == 0` and preserved across
+  `public()` and view copies) to distinguish permanently discarded keys from keys still awaiting private-part sync
+  (`PrivateMissing`), and updated `DNSSEC.edit` to stamp replicated `DSFact.Withdrawn = true` only on keys whose
+  private part is discarded (`k.PrivateMissing && c.LostPrivate`) or already `PrivateLost`;
+  (2) updated `DNSSEC.AlgorithmRollover`, `Signer.isClusterWithdrawnOutgoing`, `Signer.isOutgoingDNSKEYSuppressed`,
+  `Signer.leftOfAlgRetireAt`, `Signer.leftOfRemovedSpareRetireAt`, `Signer.waitsOf`, `Signer.targetOf`, `Signer.tend`,
+  and `Signer.count` to treat `PrivateLost` `DSRemoved` outgoing keys as withdrawn so they complete `FinishDNSSEC`
+  strictly after `wait_ds_ttl` (`TTL_DS + D_prop`) — automatically unsticking legacy zones already persisted on disk
+  with `DSRemoved`, `Withdrawn: false`, and `PrivateLost: true` (`specs/006`, `specs/004`, `docs/dnssec.md`).
+- **Isolated `DNS UPDATE` queueing and strict `doqTable.held` response-buffer accounting in DoQ (`internal/server`):**
+  Closed two DoQ resource-isolation gaps while preserving all protections from tasks `003`, `004`, `029`, `254`, and
+  `259`:
+  (1) routed `DNS UPDATE` messages received on DoQ streams through `l.updateGate` (`8` in-flight per `/32` IPv4 or
+  `/56` IPv6 source) and `l.updates` (`64` global queue / `4` `updateWorkers`), transferring `msgBuf` and stream
+  ownership to the worker and releasing `doqStreamGate` immediately upon enqueueing so `DNS UPDATE` bursts never
+  saturate DoQ query slots or multiply SQLite contention; when the per-source gate or global queue is full (or shutdown
+  has begun), `handleDoQStream` replies immediately with a 14-byte framed `SERVFAIL` (honoring `doqLimiter.postAllow`
+  and DoQ metrics) while committed `NOERROR` updates (`Reply.committedUpdate`) remain exempt from post-commit drops;
+  (2) eliminated `getDoHBuffer()` usage from `internal/server/doq.go`, accounting DoQ query response buffers directly
+  inside `doqTable.held` (`<= 8 MiB`) via `l.doqTable.take(dc, lengthLen+dns.MaxMessageLen)` with in-place framing and
+  `doqTable.compact` downsizing small replies into smaller buffer classes before blocking `stream.Write` calls (and
+  serializing tight unit-test budgets `< 65537 B` through a single table-owned scratch buffer) (`specs/018`,
+  `docs/dot-doh.md`).
+- **Incremental per-key body memory budgets, tighter small-route caps, and 5 s `POST /session` read deadline (`internal/api`, `internal/mcp`):**
+  Eliminated renewable 30 s global write/MCP/sign-in lockouts caused by pre-reserving `Content-Length` (or `1 MiB` when
+  unknown) in shared body budgets before bytes arrive, while preserving all HTTP/1.1, HTTP/2, and HTTP/3
+  `ResponseController` read/write deadlines from task `006`:
+  (1) replaced atomic pre-reservation in `budget` (`internal/api/limits.go`, `internal/mcp/limits.go`) with mutex-guarded
+  incremental `add(rateKey, n)` / `release(rateKey, n)` accounting (deleting zeroed keys on release) and per-key caps:
+  `16 MiB` global / `4 MiB` per credential for authenticated API (`a.bodies`) and MCP (`s.bodies`), and `4 MiB` global
+  / `64 KiB` per client address or IPv6 `/56` for unauthenticated API (`a.anonymous`);
+  (2) updated `API.readBody` and `mcp.Server.readBody` to read bodies in `16 KiB` chunks and charge only bytes actually
+  read (keeping early `413 body_too_large` rejection when `Content-Length` exceeds the route limit and guaranteeing full
+  budget release on timeout, oversized chunked body, read error, or handler return); and
+  (3) applied a shorter `5 s` read deadline (`signInReadTime`) to `POST /api/v1/session` and tightened body limits on
+  small `viewer`-accessible routes (`POST /tools/tlsa-from-pem` to `128 KiB`, `POST /tokens` to `32 KiB`) (`specs/009`).
+- **Fair preemption, pre-gate validation, and adaptive timeouts in DoT (`dotHandshakeGate`) and DoH (`dohGate`) (`internal/server`, `internal/api`):**
+  Eliminated global DoT and DoH lockout by 8 source networks (or a single IPv6 `/48`) holding 64 silent/slow slots for
+  10 s while preserving all CPU/memory caps (`64` global / `8` per `/32` IPv4 or `/56` IPv6, `dohGate` held through
+  `w.Write` with `dohWriteTimeout = 5s`, and HTTP/1.1–HTTP/3 `ResponseController` deadlines):
+  (1) DoT now waits for the 5-byte TLS handshake record header (`0x16 0x03 ...`, `1..16384` bytes) inside `connTable`
+  (replayed via `prefixConn`) before acquiring `dotHandshakeGate`, keeping silent 0-byte TCP connections and non-TLS
+  payloads out of the handshake gate; sets an explicit `5s` default handshake timeout that adapts to `1s` above 50%
+  gate load (`> 32`) or `500ms` when `connTable` is overloaded; and adds FIFO fair preemption in `dotHandshakeGate`
+  so a brand-new source (`perSource == 0`) preempts and aborts the oldest pending handshake from a source holding
+  `> 1` slot (outside `g.mu`, with idempotent release);
+  (2) DoH now validates `POST` headers (`Content-Type`, `Content-Encoding`, `Content-Length <= 65535`) and decodes
+  `GET` `?dns=` before acquiring `dohGate`; enforces an adaptive `3s` body read deadline dropping to `500ms` above 50%
+  gate load (`> 32`); and adds race-free FIFO fair preemption in `dohGate` where a brand-new source (`perSource == 0`
+  and `draining == 0`) preempts the oldest active slot from a source holding `> 1` active slot, cancels its request
+  context outside `g.mu`, and tracks the evicted request in `draining` until its handler exits so evicted attackers
+  cannot multiply slow-body readers past `8` per source (`specs/018`).
+- **Incremental partial-progress DNSSEC signature renewal in `signOver` (`internal/server`):**
+  Eliminated all-or-nothing renewal starvation (`BOGUS` expiration) when DNSSEC signature renewals fall back to
+  `signOver` (e.g. `ErrNoMemory`, `ErrPrivateMissing` on an isolated peer, or a non-renewal edit/rollover parked in
+  `s.apart`) and a full renewal batch (`400` normal / `2500` urgent) exceeds `tuning.wait` (`5s`) with slow keys such
+  as RSA-4096 or Ed448. `signOver` now finishes any pending structural delta first (capped to half the remaining
+  budget during renewals so an unserved medium edit cannot starve fallback renewal of the served zone), then marks
+  and signs due signatures in `tuning.slice` (`16`) increments with deadline-aware 50% pauses so `signing.Missing()`
+  is always `0` when the `tuning.wait` budget is reached and all completed slices are committed via `FinishAt` and
+  recorded in `r.done(renewed)`, preserving both task `016` guarantees (deferred pure renewals in `s.apart` and
+  strict `tuning.wait` bounds on `signOver`) (`specs/006`, `D-0059`).
+- **RFC 7871 §7.3.1 ECS cache-poisoning fix, private-after-public `SCOPE`, and IPv4-mapped IPv6 view CIDR normalization (`internal/server`, `internal/store`, `internal/api`):**
+  Fixed three split-horizon and ECS view bugs while preserving `D-0060` privacy truncation (`/24` IPv4, `/56` IPv6):
+  (1) capped public ECS CIDR and MMDB matching at `maxPriv` (`24` IPv4 / `56` IPv6) rather than `effLen` in
+  `Responder.respond`, so a query with a shorter `SOURCE PREFIX-LENGTH` (e.g. `/16`) whose truncated address falls
+  inside a public view narrower than `SOURCE` (`effLen < prefixLen <= maxPriv`, such as `/24` CIDR or `/20` MMDB) now
+  matches that public view and returns `SCOPE = prefixLen > SOURCE` per RFC 7871 §7.3.1 instead of serving the
+  default/broader view with `SCOPE = prefixLen` and poisoning the ignored view's cache — while keeping views narrower
+  than `maxPriv` (`/25` IPv4, `/64` IPv6) ineligible for ECS matching under `D-0060`;
+  (2) computed `scope = defaultECSScope(views[:i], ...)` when a `private: true` view matches below higher-priority
+  public views (CIDR or GeoIP) so private responses never return `SCOPE = 0` over higher-priority public views while
+  still never leaking private-view granularity and continuing to return `SCOPE = 0` when no public view sits above; and
+  (3) added `store.NormalizeViewPrefix` and applied it in `internal/store/views.go` (`normalizeViewData`, covering
+  writes, sync, snapshots, and legacy SQLite loads) and `internal/api/views.go` (`readViewInput`) so IPv4-mapped IPv6
+  CIDRs (`::ffff:x.x.x.x/N` with `96 <= N <= 128`) are canonically normalized to IPv4 (`x.x.x.x/(N-96)`) while keeping
+  broader IPv6 prefixes (`N < 96`) intact (`specs/017`).
+- **Enforced `transfer.max_zone_size` on uncompressed AXFR/IXFR payloads, cumulative IXFR state, and promoted zone memory (`internal/server`, `internal/store`, `internal/dns`):**
+  Closed ~50× DNS-compression memory amplification and unbounded cumulative IXFR growth on Secondary inbound transfers:
+  (1) tracked uncompressed record footprint (`name.Len() + len(rdata) + 48`) while streaming `resp.Records` in
+  `transferZoneFromPrimary` (and removed redundant `bytes.Clone(r.Data)` after verifying `expandData` already allocates
+  independent copies), aborting immediately before reading subsequent frames when `expandedBytes > max_zone_size` while
+  keeping the wire-byte check; (2) enforced `max_zone_size` cumulatively across deletions, SOA transitions, and
+  additions in `applyIXFRStream` (and in `groupRecordsToRRsets`), rejecting IXFR deltas whose resulting zone exceeds
+  the limit without disturbing the previously active snapshot while allowing replacement deltas that stay within the
+  cap; (3) validated `built.EstimatedBytes() <= max_zone_size` in `promoteSecondarySnapshot` (optimizing
+  `dns.Zone.EstimatedBytes` to sum `s.data` directly with zero allocations); and (4) added `Store.SaveSecondaryZoneBuilt`
+  so `promoteSecondarySnapshot` reuses the already-built and ZONEMD-validated `*dns.Zone` atomically inside `s.update`,
+  eliminating duplicate `dns.NewZone` construction (`specs/019`).
+- **Strict TSIG verification, key-scope enforcement, and `secondary_catalog` refusal in `ForwardUpdate` (`internal/dns`, `internal/server`, `cmd/udns-server`):**
+  Hardened RFC 2136 Secondary Update Forwarding to close unauthenticated `require_tsig: true` relaying, expired/revoked
+  local key passthrough, missing key-scope checks, and `secondary_catalog` forwarding:
+  (1) restricted `IsSecondaryZone` and `ForwardUpdate` strictly to `store.ZoneKindSecondary` (refusing `DNS UPDATE`
+  against `secondary_catalog` zones while preserving `update_forwarding` inheritance for provisioned `secondary`
+  members); (2) added `dns.Message.ValidTSIGFormat` to strictly validate RFC 8945 §4.2 TSIG syntax (`Class=ANY`,
+  `TTL=0`, uncompressed algorithm, well-formed RDATA, `Error=0`, non-empty MAC) before any verification or passthrough,
+  returning `FORMERR` without dialing the Primary or consuming `m.sem`; (3) mandated local TSIG verification whenever
+  `allow_cidrs` is empty (preventing unauthenticated passthrough of unknown keys while preserving end-to-end passthrough
+  for external keys when `allow_cidrs` authorizes the client); (4) added optional `server.TSIGKeyStatus` implemented by
+  `tsigKeyLookup` (lock-free, zero SQLite reads) so expired, private-missing, or revoked local TSIG keys are never
+  passed through (`NOTAUTH`/`BADKEY`) and nodes in `Waiting` fail closed with `SERVFAIL` + EDE `NotReady`; and
+  (5) captured the verified `matched` key (with proper `a.now`, `a.tsig`, and `a.reply.tsigBytes`) and enforced zone
+  ownership, active `Editor` account authorization (`Auth` wired into `Responder` and `TransferManager`), live key
+  existence, `acme_only`/`acme_name`, and granular `rules` (including RFC 2136 prerequisites in `checkUpdateKeyRules`,
+  blocking `ANY`/meta and out-of-rule name/type probes across both Primary updates and Update Forwarding) over
+  `dns.ParseUpdate` before forwarding (`specs/013`, `specs/019`).
+- **Immediate TSIG key revocation and cross-zone / `acme_only` transfer enforcement (`cmd/udns-server`, `internal/api`, `internal/server`):**
+  Injected `*auth.Manager` (`server.KeyAuthorizer`) into `tsigKeyLookup` and added `store.KindPermission` to
+  `tsigKeysChanged` so deactivating an account (`active: false`), demoting an administrator, or revoking/downgrading a
+  zone `Editor` permission immediately removes the account's TSIG keys from the in-memory snapshot (via both local
+  commits and P2P store subscriptions) while keeping `LookupTSIGKey` strictly lock-free with zero SQLite reads and
+  preserving the previous snapshot on transient auth-read DB errors. Enforced zone ownership and `!ACMEOnly` in
+  `internal/server` across outbound and inbound `NOTIFY`, `AXFR`/`IXFR`/`XoT`/`XoQ`, UDP `IXFR`, `EDNS EXPIRE`, and
+  Secondary `SOA`/`AXFR`/`IXFR` (preserving legitimate inheritance of non-ACME keys from an existing `owner_catalog`
+  `secondary_catalog` zone for catalog-managed `secondary` members), returning generic `"TSIG key unavailable for zone"`
+  without dialing on outbound failures and `REFUSED` (`EDEProhibited`) on unauthorized inbound keys. Validated all
+  transfer TSIG key references in `PUT /api/v1/zones/{zone}/transfer` and `POST /api/v1/zones` (including
+  `group_profiles`) strictly against the zone's own non-ACME keys (and existing `owner_catalog` keys without creating
+  an oracle for zone-scoped tokens) (`specs/013`, `specs/019`).
+- **RFC 1995 inbound IXFR termination, XoT SOA-only fallback, EOF truncation, and diff continuity validation (`internal/server`):**
+  Fixed four inbound transfer framing and diff-application bugs in `transferZoneFromPrimary` and `applyIXFRStream`:
+  (1) required even apex `SOA` counts (`soaCount >= 4 && soaCount%2 == 0`) for IXFR completion so multi-step (`k >= 2`)
+  IXFR streams split right after the `(2k+1)`-th apex `SOA` no longer terminate prematurely and drop final additions;
+  (2) checked `secSOA.Serial != firstSOA.Serial` in `isIXFRSeq()` so SOA-only AXFR fallbacks (`[SOA(n), SOA(n)]`)
+  terminate immediately over persistent multiplexed XoT connections instead of hanging until timeout; (3) required full
+  stream completion (`isComplete()`) before accepting `io.EOF` (while preserving RFC 8945 `verifier.Finish()` TSIG
+  validation) so mid-IXFR EOF truncations are rejected instead of promoting a corrupted zone; and (4) enforced opening
+  and closing apex `SOA` serial equality, initial base serial matching `currentSets`, continuous per-step
+  `delSOA.Serial == expectedSerial` and `addSOA.Serial != delSOA.Serial` transitions, and final serial matching the
+  opening `SOA` in `applyIXFRStream` (`specs/019`).
+- **Bounded `TransferManager.Shutdown` with immediate I/O cancellation and WaitGroup safety (`internal/server`, `cmd/udns-server`):**
+  Added `TransferManager.Shutdown(ctx)` and wired it into `server.listeners` in `cmd/udns-server/parts.go` so zone
+  transfer shutdown honors the 2 s `listenersTimeout` before `s.db.Close()` instead of blocking on 10 s–30 s I/O
+  timeouts and triggering the 9.5 s watchdog `os.Exit(1)`. Tracked active contexts in `TransferManager` so
+  `Shutdown()` synchronously cancels background loops started with `context.WithoutCancel(ctx)` as well as in-flight
+  `NotifyZone`, `syncSecondaryZone`, `ResyncNow`, and `ForwardUpdate` calls; registered `context.AfterFunc` hooks on
+  UDP `sendNotifyOnce` and TCP/DoT/DoQ `dialDNSStream` (closing underlying TLS `NetConn` on DoT and using
+  `CancelRead`/`CancelWrite` + `CloseWithError` on QUIC streams); and guarded `m.closed` and `m.wg.Add` under `m.mu`
+  across `Start`, `onZoneChanged`/`notifyTimers`, and `launchSecondarySync` to prevent `sync.WaitGroup` data races
+  and panics (`specs/016`, `specs/019`).
+- **Synchronized `backup.Scheduler` shutdown and key-zeroing state (`internal/backup`):** Protected
+  `Scheduler.hasKey` updates in `Close()` under `s.mu` (preserving the `runMu` -> `mu` lock hierarchy), guarded
+  `Enabled()` and `Run()` key-presence checks under `s.mu.RLock()`, and moved the `Create()`/`runOnceLocked()`
+  missing-key check (`len(s.key) == 0`) inside `s.runMu` before calling `CreateBytes`. Eliminates data races and
+  TOCTOU windows during concurrent shutdown (`SIGTERM`/`SIGINT` with in-flight `/status` or CLI `backup create`
+  requests), returns `ErrKeyMissing` without recording spurious local backup failures after `Close()`, and preserves
+  F17 `clear(s.key)` secret zeroing (`D-0064`).
+- **Atomic `http.unix_socket` creation, active-socket protection, and UDS config validation (`cmd/udns-server`, `internal/config`):**
+  Hardened `serveAPIUnix` to create the socket inside a private `0700` temporary directory (`os.MkdirTemp` with
+  automatic short-prefix fallback near the `sun_path` limit), apply `0600` and `SetUnlinkOnClose(false)`, capture
+  its `FileInfo` before moving it atomically via `os.Rename`, refuse non-socket paths (including symlinks) without
+  echoing `sockPath` in errors, probe existing sockets via `DialContext` to avoid clobbering active listeners (only
+  replacing clearly stale sockets), strip paths from `*os.LinkError` in `server.reason`, and remove `sockPath` on
+  shutdown only when `os.SameFile` confirms the inode still belongs to the process. Updated `servingKeys`,
+  `validateServices`, and `validateDoH` so `http.unix_socket` is accepted as a standalone serving endpoint and as a
+  DoH transport (`specs/004`, `specs/016`, `D-0056`).
+- **Debug log redaction, sanitize-before-truncate, and `readLinesReverse` truncation safety (`internal/api`, `internal/log`):**
+  Added `/me` and `/tools/tlsa-from-pem` to `isSensitiveDebugRoute` so account emails (PII) and PEM payloads always
+  log `"[redacted]"` in `debug.log`; moved the 16 KiB (`MaxDebugBody`) UTF-8-safe truncation inside
+  `SanitizeDebugBody` after full JSON sanitization (bounded at 1 MiB raw input) so payloads > 16 KiB never bypass
+  key-based redaction; hardened `sanitizePlainText` to redact JSON-style `"<secret_key>": <value>` pairs (via
+  `isSecretKey`, including malformed/truncated JSON) and truncated `-----BEGIN ... PRIVATE KEY-----` blocks without
+  `-----END`; and fixed `readLinesReverse` in `internal/log/query.go` to respect the byte count `n` returned by
+  `f.ReadAt`, clear `carry` on short reads (`int64(n) < chunk`), and skip `n == 0` chunks so concurrent `query.log`
+  truncation cannot emit duplicate or corrupted lines (`specs/004`, `specs/014`).
+- **Per-source TCP connection limit enforcement behind `dns.proxy_protocol` (`internal/server`):** Added
+  `conn.trackedSource` and `connTable.rekey` so plain TCP connections admitted from trusted L4 proxies atomically
+  transfer their per-source accounting from the proxy peer to the real client prefix (`/32` IPv4 unmapped or `/56`
+  IPv6) immediately after `readProxyStream`, refusing connections over `perSource` (`50`, incrementing
+  `udns_dns_tcp_connections_refused_total`) while still allowing multiple distinct clients to exceed `50` aggregate
+  connections through the same proxy and ensuring DoT connections never inherit `dns.proxy_protocol` exemption
+  (`specs/005`, `D-0056`).
+- **Global anti-flood rate limit on DNS RRL transition logs (`internal/server`):** Bounded `limiter.logTransition`
+  with a thread-safe `logTokenBucket` (burst `16`, sustained refill `2/s`) and atomic `logSup` suppression counter
+  reported via `not_logged`, preventing spoofed UDP source-network floods from saturating `service.log`/`stdout` and
+  rotating away shared `TypeSecurity` records (`D-0053`, `specs/005`, `specs/014`).
+- **Third-party duplicate-identity detection in P2P batch filtering (`internal/store`, `internal/sync`):** Added
+  read-only `Store.KnownBatches` (single `s.view` transaction reusing `originState.knows` without acquiring `s.writer`)
+  and wired it into `Engine.filterUnknownBatches` so third-party batches with `Seq <= localHave[Origin]` are only
+  skipped when their `Version` matches the stored batch or remains strictly monotonic across purged neighbors,
+  forwarding conflicting sequences to `Store.ApplyBatches` to raise `ErrSequence` and `WarningDuplicateIdentity` while
+  preserving task 168 private-part re-delivery.
+- **O(1) secondary state lookups and lazy `local_secondary_rrset` loading (`internal/store`, `internal/server`):**
+  Split `loadLocalSecondary` into `loadLocalSecondaryState` (reading only the single `local_secondary_state` row) and
+  `loadLocalSecondaryRRsets` so `Store.SecondaryState` no longer scans, JSON-unmarshals, and validates all transferred
+  RRsets on every 1 Hz `checkAllSecondaries` tick, on `GET /api/v1/zones/{zone}/transfer-status`, or in `zone resync`.
+  Updated `syncSecondaryZone` to read the in-memory zone via `Store.ZoneViews` for active-snapshot checks and
+  `SOA.Retry` error fallbacks (covering both `secondary` and `secondary_catalog` zones) and to load
+  `Store.SecondaryRRsets` lazily only after confirming an upstream SOA serial advance when attempting IXFR.
+- **Bounded streaming JSON decoding and pre-auth/pre-hold guards (`internal/mcp`, `internal/api`):**
+  Moved `apply_changes` (`changes`) and `import_zone` (`content`) payload expansion in MCP — and `importZone` (`content`)
+  in the HTTP API — behind zone access/role checks, secondary-zone refusal, and `hold` (`maxLarge = 4`) concurrency
+  gating (refreshing `role` after `hold` in `import_zone` and marking deferred fields in `form.known` on early returns
+  so missing-`zone` errors never emit spurious unknown-field findings). Rewrote `(*form).objects`, `(*form).texts`,
+  `(*form).optionalTexts`, RRset `weights`, and transfer configuration (`parseTransferConfigJSON`) decoding to stream
+  via `encoding/json/jsontext.Decoder` and abort immediately when any array exceeds its contract bound, and capped JSON
+  object member counts (`maxObjectFields = 64`) in streaming validation and decoding across `readForm`, `objects`,
+  `parseAutoPTRForm`, and MCP JSON-RPC `dispatch`, preventing ~13×–115× memory amplification (~1 MiB bodies expanding
+  to tens or hundreds of MiB) and OOM in 256 MB containers.
+- **Bounded QUIC receive windows and stream limits on HTTP/3, DoQ, and XoQ (`internal/api`, `internal/server`):**
+  Tightened `quic.Config` to prevent unauthenticated remote OOM via out-of-order QUIC `STREAM` frames and unbounded
+  unidirectional streams in 256 MB containers: HTTP/3 now enforces `MaxIncomingStreams: 20`,
+  `MaxIncomingUniStreams: 8`, fixed `64 KiB` stream and `128 KiB` connection receive windows (aligned with HTTP/2);
+  DoQ enforces `16 KiB`→`68 KiB` stream and `32 KiB`→`128 KiB` connection receive windows with an `8 MiB` global
+  `AllowConnectionWindowIncrease` cap while preserving `100` bidirectional streams and `60s` idle timeout; and outbound
+  XoQ client dials reject server-initiated streams (`-1`) with `64 KiB`→`128 KiB` stream and `128 KiB`→`256 KiB`
+  connection receive windows.
+- **Cross-zone isolation on `PUT /api/v1/zones/{zone}/options` (`internal/api`, `internal/store`):** Require
+  `ReadRecords` permission on the target zone and every zone along its transitive `alias_of`/`template` chain before
+  validating existence, state, or cycles (returning `404 not_found` when any referenced zone is out of scope or the
+  target does not exist, without creating an existence or cycle oracle), reject non-`primary` (`catalog`, `secondary`,
+  `secondary_catalog`) and `disabled` target zones in both `validateZoneOptionRefs` and `applyAliasOrTemplate`, and
+  re-materialize dependent zones immediately when a target zone is disabled, re-enabled, deleted, or transitioned away
+  from `primary`.
+
 ## [0.13.0] - 2026-12-25
 
 Phase **F17 (`D-0064`)**: pure-Go zero-dependency DNSTAP export (`fstrm` + Protobuf wire), optimized Prometheus

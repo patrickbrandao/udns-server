@@ -48,18 +48,19 @@ end of your session.
 | Screen | Who sees it | What it does |
 |---|---|---|
 | Sign in, change password | everybody | the first access requires a new password; when a session ends, the page asks for the password again and keeps what you typed, unless you choose another account |
-| Zones | everybody, only their zones | search, DNSSEC state, inactive records; administrators create zones |
+| Zones | everybody, only their zones | search, zone kind (`primary`, `secondary`, `catalog`, `secondary_catalog`), disabled state, DNSSEC state, inactive records; administrators create zones of any kind |
 | New reverse zone | administrators | creates the zones that cover a block such as `192.0.2.0/23`; explains the delegation of blocks smaller than /24 (RFC 2317) |
-| Records | everybody; editors change them | filter by name and type, view selector when the zone has named views, a form for each record type or text, several changes saved together |
-| Views | everybody; editors change them | named views by IP network (CIDR) and country code, evaluation priority, GeoIP warning and links to each view's record overrides |
-| DNSSEC | everybody; administrators change it | state, DS to copy, guided key change and deactivation |
+| Records | everybody; editors change them | filter by name and type, view selector when the zone has named views, a form for each record type or text, record metadata (`disabled`, `comment`, `expires_at`, `auto_hints`, `sync_ptr`, `weights`), read-only notice on `secondary`/`catalog`/`secondary_catalog` zones, several changes saved together |
+| Views | everybody; editors change them | named views by IP network (CIDR) and country code, evaluation priority, `private` split-horizon toggle (ignores ECS), zone ECS opt-in status, GeoIP warning and links to each view's record overrides |
+| DNSSEC | everybody; administrators change it | state, DS to copy, guided key change (including algorithm selection and conservative algorithm rollover across `ECDSAP256SHA256`, `ECDSAP384SHA384`, `ED25519`, `ED448`, `RSASHA256` and `RSASHA512`) and deactivation |
+| Transfers (`/zones/:zone/transfers`) | everybody; editors notify and manage catalog members; administrators configure transfers and resync | transfer status, `allow_transfer` / `also_notify` / `allow_notify` ACLs, primaries, `ZONEMD` validation, update forwarding, SOA timer bounds, Catalog Producer members/groups/`coo`, and `secondary_catalog` `group_profiles` |
 | History | everybody; editors compare and restore | who changed what and by which means, comparison with now, restoration of a set, a batch or the whole zone |
-| TSIG keys | editors of the zone | keys for DNS UPDATE; the secret appears once |
-| Settings of a zone | administrators | query logging and deletion, which asks for the name of the zone |
-| Your account | everybody | password and API tokens; a token appears once |
+| TSIG keys | editors of the zone | keys for DNS UPDATE and zone transfers, with optional `acme_only` preset or granular `rules` (name pattern and allowed record types); the secret appears once |
+| Settings of a zone | administrators | disabled state, query logging, ECS opt-in, `confine_to_zone`, `report_channel`, routing options (`alias_of`, `template`, `auto_ptr`), zone import/export/clone and deletion, which asks for the name of the zone |
+| Your account | everybody | password and API tokens (including optional `acme_only` preset or granular `rules`); a token appears once |
 | Accounts | administrators | accounts, roles by zone, password reset, deactivation |
 | Servers | administrators | state, delay, connection and warnings of each server; retirement |
-| Logs | administrators | server and per-zone query logging, logged queries (with a clear notice when query logs do not target files), debug mode, audit and access logs |
+| Logs | administrators | server and per-zone query logging, logged queries (with ECS display, filtered NDJSON/CSV export, and a clear notice when query logs do not target files), debug mode, audit and access logs |
 
 A page that your role does not open, or a zone that you cannot see, shows no data and no action: only that it was not
 found. This keeps the screens clear; what protects the data is the API, which checks each request.
@@ -202,11 +203,12 @@ which, and offers to create only the others.
 ### Managing views
 
 The **Views** tab of a zone lists its named views in evaluation order (ascending `priority`, then `name`), showing CIDR
-networks, ISO 3166-1 alpha-2 country codes, the number of overridden record sets (and inactive overrides, if any), and a
-direct **Records** link to edit that view's overrides. Viewers can read views and inspect their overrides; editors and
-administrators can create, edit (with optimistic concurrency via `If-Match`) and delete views. Deleting a view removes
-the view and its record overrides without affecting the default view. See [Views and GeoIP](views.md) for matching
-rules and the resolver source-IP limitation.
+networks, ISO 3166-1 alpha-2 country codes, whether each view is `private` (split-horizon, ignoring EDNS Client Subnet
+even when ECS opt-in is enabled for the zone), the number of overridden record sets (and inactive overrides, if any),
+and a direct **Records** link to edit that view's overrides. Viewers can read views and inspect their overrides; editors
+and administrators can create, edit (with optimistic concurrency via `If-Match`) and delete views. Deleting a view
+removes the view and its record overrides without affecting the default view. See [Views and GeoIP](views.md) for
+matching rules, ECS privacy truncation, and the resolver source-IP limitation.
 
 When a zone has any view with country conditions and the server has no valid GeoIP MMDB database loaded, the **Views**
 page shows a **GeoIP database unavailable** warning explaining that country conditions will not match until `geoip.file`

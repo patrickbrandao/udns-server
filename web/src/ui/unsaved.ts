@@ -46,10 +46,6 @@ export function useUnsavedRegistry(): UnsavedRegistry {
   return registry;
 }
 
-function warnBeforeUnload(event: BeforeUnloadEvent) {
-  event.preventDefault();
-}
-
 /** Whether going to the address loses what was typed. */
 export function isLost(
   { page, keptBelow, losesOn }: Unsaved,
@@ -90,12 +86,7 @@ export function useUnsaved(
   // Before anything else that the same change of the page causes, as a redirection.
   useLayoutEffect(() => {
     if (what === undefined) return;
-    const remove = add({ what, page: pathname, keptBelow, losesOn, onDiscard });
-    window.addEventListener("beforeunload", warnBeforeUnload);
-    return () => {
-      remove();
-      window.removeEventListener("beforeunload", warnBeforeUnload);
-    };
+    return add({ what, page: pathname, keptBelow, losesOn, onDiscard });
   }, [add, what, pathname, keptBelow, losesOn, onDiscard]);
   return {
     guard: (discard) => {

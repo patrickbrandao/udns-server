@@ -258,3 +258,50 @@ func TestHistorySize(t *testing.T) {
 		t.Errorf("pages of %v batches:\n%s", sizes, historyText(all))
 	}
 }
+
+func TestRRsetMetaEqualAndMergeUnknownFields(t *testing.T) {
+	t1 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Hour)
+	if !EqualRRsetMeta(nil, &RRsetMeta{}) {
+		t.Fatal("nil and empty RRsetMeta should be equal")
+	}
+	if EqualRRsetMeta(&RRsetMeta{Disabled: true}, &RRsetMeta{Disabled: false}) {
+		t.Fatal("Disabled mismatch should not be equal")
+	}
+	if EqualRRsetMeta(&RRsetMeta{ExpiresAt: &t1}, &RRsetMeta{}) {
+		t.Fatal("nil vs non-nil ExpiresAt should not be equal")
+	}
+	if EqualRRsetMeta(&RRsetMeta{ExpiresAt: &t1}, &RRsetMeta{ExpiresAt: &t2}) {
+		t.Fatal("different ExpiresAt should not be equal")
+	}
+	if !EqualRRsetMeta(&RRsetMeta{ExpiresAt: &t1, Weights: []uint32{1, 2}}, &RRsetMeta{ExpiresAt: &t1, Weights: []uint32{1, 2}}) {
+		t.Fatal("identical RRsetMeta should be equal")
+	}
+	if _, err := compactMetaJSON([]byte("not-json")); err == nil {
+		t.Fatal("compactMetaJSON accepted invalid JSON")
+	}
+	if _, err := mergeRRsetMetaJSON("{bad", RRsetMeta{}); err == nil {
+		t.Fatal("mergeRRsetMetaJSON accepted corrupt JSON")
+	}
+	// Preserve unknown D-0034 fields while setting and clearing every known field.
+	merged, err := mergeRRsetMetaJSON(`{"future_flag":42,"disabled":true}`, RRsetMeta{
+		Disabled:  true,
+		Comment:   "hi",
+		ExpiresAt: &t1,
+		AutoHints: true,
+		Weights:   []uint32{3, 7},
+	})
+	if err != nil {
+		t.Fatalf("mergeRRsetMetaJSON set: %v", err)
+	}
+	if !strings.Contains(string(merged), `"future_flag":42`) || !strings.Contains(string(merged), `"auto_hints":true`) {
+		t.Fatalf("mergeRRsetMetaJSON lost fields: %s", merged)
+	}
+	cleared, err := mergeRRsetMetaJSON(string(merged), RRsetMeta{})
+	if err != nil {
+		t.Fatalf("mergeRRsetMetaJSON clear: %v", err)
+	}
+	if string(cleared) != `{"future_flag":42}` {
+		t.Fatalf("mergeRRsetMetaJSON cleared = %s, want {\"future_flag\":42}", cleared)
+	}
+}

@@ -35,9 +35,11 @@ web interface, HTTP API or CLI).
 | Single zone | Yes (synchronized across the group) | Optional (1–72 hours or indefinite) | `udns-server query-log on --zone <zone> [--hours <1..72>]`, `PUT /api/v1/zones/{zone}/query-log` |
 
 - Each query record written to `query.log` contains `client`, `port`, `transport`, `zone`, `name`, `qtype`, `rcode`,
-  `size`, `duration_us`, and `view`. When read through the HTTP API (`GET /api/v1/query-log/entries`), the record type
-  field is returned as `type` in the JSON response (matching `openapi.yaml`), while the underlying `query.log` file uses
-  `qtype` to avoid colliding with the top-level log record `type` (`"query"`).
+  `size`, `duration_us`, `view`, and `ecs` (privacy-truncated EDNS Client Subnet prefix, max `/24` IPv4 or `/56` IPv6,
+  when ECS opt-in is enabled on the zone, or omitted/`null` otherwise). When read through the HTTP API
+  (`GET /api/v1/query-log/entries`), the record type field is returned as `type` in the JSON response (matching
+  `openapi.yaml`), while the underlying `query.log` file uses `qtype` to avoid colliding with the top-level log record
+  `type` (`"query"`).
 - Deadlines are persisted in the local database (`local_switch` for whole-server switches, `KindZone` metadata for
   per-zone switches) and **survive restarts**. When the deadline passes, the server disables logging automatically.
 - When `log.query` includes `file`, administrators can inspect logged queries through `GET /api/v1/query-log/entries`
@@ -73,7 +75,9 @@ and access logs are omitted from backups; audit logs are local operational histo
   origin `cli`).
 - **Access log (`GET /api/v1/access-log`):** records HTTP API (`/api/v1/...`, including requests made by the web
   interface) and MCP (`/mcp`) requests (time, account, client IP, method, route and status), without request bodies or
-  credentials. Static web interface assets (`/` and `/assets/*`) are not recorded in `access_log`.
+  credentials. Static web interface assets (`/` and `/assets/*`) are not recorded in `access_log`. Beyond the age limit
+  (`retention.access`), the daily purge enforces a fixed FIFO safety cap of `1,000,000` rows, removing the oldest rows
+  first.
 
 ## Daily Retention Purge
 
@@ -84,9 +88,10 @@ logs a `retention purge completed` summary with the number of deleted rows and f
 |---|---|---|
 | Zone history and deleted-zone RRsets | `90d` | `retention.history` / `UDNS_RETENTION_HISTORY` |
 | `_acme-challenge` changes in history | `7d` | `retention.acme_history` / `UDNS_RETENTION_ACME_HISTORY` |
-| HTTP API (including web UI calls) and MCP access logs (excludes static web assets `/` and `/assets/*`) | `365d` | `retention.access` / `UDNS_RETENTION_ACCESS` |
+| HTTP API (including web UI calls) and MCP access logs (excludes static web assets `/` and `/assets/*`) | `365d` or `1,000,000` rows (FIFO) | `retention.access` / `UDNS_RETENTION_ACCESS` (row cap fixed) |
 | Account and server audit logs | `365d` | `retention.audit` / `UDNS_RETENTION_AUDIT` |
 | Sync batches, tombstones and reserves | `7d` minimum and all peers confirmed | `retention.sync_min` / `UDNS_RETENTION_SYNC_MIN` |
+| Local IXFR diff history (`local_ixfr_diff`) | `max(SOA.Refresh + SOA.Retry + 300s, retention.ixfr_min)` (`24h` minimum) | `retention.ixfr_min` / `UDNS_RETENTION_IXFR_MIN` |
 | Diagnostic profiles (`pprof`) | `7d` | `retention.profiles` / `UDNS_RETENTION_PROFILES` |
 | Temporary files | `24h` | fixed |
 

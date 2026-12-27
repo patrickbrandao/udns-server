@@ -20,6 +20,7 @@ const (
 // SecureZone is a zone that has DNSSEC keys, as it is now. Nothing of it may be changed.
 type SecureZone struct {
 	Key    Key
+	Kind   ZoneKind
 	DNSSEC DNSSEC
 	// Zone has the sets of the database, and Served is what the answers are made from: see SetSigner.
 	Zone, Served *dns.Zone
@@ -31,7 +32,7 @@ type SecureZone struct {
 func (s *Store) SecureZones() (out []SecureZone) {
 	for k, c := range s.copies.Load().zones {
 		if len(c.dnssec.Keys) > 0 {
-			out = append(out, SecureZone{Key: k, DNSSEC: c.dnssec.public(), Zone: c.zone, Served: c.served, NotSigned: c.notSigned})
+			out = append(out, SecureZone{Key: k, Kind: NormalizeZoneKind(c.head.kind), DNSSEC: c.dnssec.public(), Zone: c.zone, Served: c.served, NotSigned: c.notSigned})
 		}
 	}
 	slices.SortFunc(out, func(a, b SecureZone) int { return compareZones(a.Key, b.Key) })
@@ -46,7 +47,7 @@ func (s *Store) SecureZone(zone Key) (SecureZone, error) {
 	if c == nil {
 		return SecureZone{}, fmt.Errorf("%s: %w", zone, ErrNotFound)
 	}
-	return SecureZone{Key: k, DNSSEC: c.dnssec.public(), Zone: c.zone, Served: c.served, NotSigned: c.notSigned}, nil
+	return SecureZone{Key: k, Kind: NormalizeZoneKind(c.head.kind), DNSSEC: c.dnssec.public(), Zone: c.zone, Served: c.served, NotSigned: c.notSigned}, nil
 }
 
 // SetClocks sets the wall clock and the monotonic clock of the store. Intended for tests that
@@ -100,8 +101,8 @@ func (s *Store) AddWait(ctx context.Context, w Wait) error {
 // SaveWaits keeps all of these, and nothing of what was there, together with active remembered TTLs.
 // It is no edit: it makes no batch.
 func (s *Store) SaveWaits(ctx context.Context, waits []Wait) error {
-	ttls := s.ttlSnapshot()
 	return s.update(ctx, func(t *txn) error {
+		ttls := s.ttlSnapshot()
 		if _, err := t.exec("DELETE FROM dnssec_wait"); err != nil {
 			return err
 		}

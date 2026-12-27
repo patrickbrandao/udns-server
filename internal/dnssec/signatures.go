@@ -27,7 +27,7 @@ func (s *signatureStore) get(i int) Signature {
 	b := s.blocks[place/blockBytes]
 	off := place % blockBytes
 	n := int(binary.BigEndian.Uint16(b[off : off+2]))
-	return Signature{data: b[off+2 : off+2+n]}
+	return Signature{data: b[off+2 : off+2+n : off+2+n]}
 }
 
 // adder appends signatures to a store, in blocks of its own.
@@ -143,9 +143,15 @@ func (s Signatures) Len() int {
 	return len(s.z.keys)
 }
 
-// at returns the signatures of the set at that position of the zone or, after all the sets, of a record
-// of the chain (Link.Position).
+// at returns the signatures of the set at that position of the zone, of a record of the chain
+// (Link.Position), or of a pre-signed weighted round-robin candidate (WeightedPool firstPos+idx).
 func (z *Zone) at(position int) Signatures {
+	if w := position - z.zone.NumSets() - z.chain.len(); w >= 0 {
+		if w < len(z.weightedCands) {
+			return Signatures{z, len(z.owned) + z.chain.len() + w}
+		}
+		return Signatures{}
+	}
 	if link := position - z.zone.NumSets(); link >= 0 {
 		return z.Link(link).Signatures()
 	}

@@ -5,6 +5,7 @@ import { useSession } from "../session/context";
 import { StatusContext, type StatusFailure } from "./status";
 
 const interval = 15_000;
+const pollTimeout = 10_000;
 
 function failureOf(error: unknown): StatusFailure | undefined {
   if (!(error instanceof ApiError)) return "error";
@@ -22,24 +23,43 @@ export function StatusProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const controller = new AbortController();
-    const read = () => {
-      api.status(controller.signal).then(
-        (next) => {
-          if (controller.signal.aborted) return;
-          setStatus(next);
-          setFailure(undefined);
-        },
-        (error: unknown) => {
-          if (!controller.signal.aborted) setFailure(failureOf(error));
-        },
-      );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let inFlight = false;
+
+    const schedule = () => {
+      if (controller.signal.aborted) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (controller.signal.aborted) return;
+        if (document.visibilityState === "visible") read();
+        else schedule();
+      }, interval);
     };
+
+    const read = () => {
+      if (controller.signal.aborted || inFlight) return;
+      inFlight = true;
+      api
+        .status(controller.signal, pollTimeout)
+        .then(
+          (next) => {
+            if (controller.signal.aborted) return;
+            setStatus(next);
+            setFailure(undefined);
+          },
+          (error: unknown) => {
+            if (!controller.signal.aborted) setFailure(failureOf(error));
+          },
+        )
+        .finally(() => {
+          inFlight = false;
+          schedule();
+        });
+    };
+
     read();
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") read();
-    }, interval);
     return () => {
-      clearInterval(timer);
+      clearTimeout(timer);
       controller.abort();
     };
   }, [epoch, attempt]);

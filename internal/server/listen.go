@@ -58,6 +58,11 @@ const (
 	// dotMaxHandshakesPerSource caps concurrent DoT TLS handshakes from a single source
 	// network (/32 IPv4, /56 IPv6) so one or two sources cannot starve global DoT slots.
 	dotMaxHandshakesPerSource = 8
+	// defaultDoTHandshakeTimeout is the default TLS handshake deadline on DoT connections.
+	defaultDoTHandshakeTimeout = 5 * time.Second
+	// defaultDoTOverloadHandshakeTimeout is the adaptive DoT TLS handshake deadline applied
+	// when concurrent DoT handshakes exceed 50% of dotMaxConcurrentHandshakes.
+	defaultDoTOverloadHandshakeTimeout = time.Second
 )
 
 // Handler answers a message as Responder.Respond does: the answer is written in buf, whose length
@@ -100,6 +105,9 @@ type Options struct {
 	// ProxyProtocol lists the trusted L4 proxies allowed to prepend PROXY Protocol v1/v2
 	// headers on UDP and TCP sockets (D-0056). Never applies to DoT.
 	ProxyProtocol []netip.Prefix
+	// Firewall optionally enforces pre-compiled edge DNS drop rules before UDP/TCP/DoT/DoQ
+	// XFR interception, UPDATE queueing, or rate limiting (D-0056).
+	Firewall *Firewall
 	// ReusePort enables multiple SO_REUSEPORT UDP sockets per CPU on Linux (F16, D-0063).
 	ReusePort bool
 	// UDPBatchSize controls recvmmsg/sendmmsg batch size (default 64, F16, D-0063).
@@ -126,8 +134,11 @@ type tuning struct {
 	overloadIdle           time.Duration // adaptive idle timeout when active conns > 50% (F16)
 	slowAccept             time.Duration // brief pause on EMFILE/ENFILE accept errors (F16)
 	handshake              time.Duration // to complete a TLS handshake on DoT; zero uses idle
+	overloadHandshake      time.Duration // adaptive DoT handshake timeout when dotHandshakeGate > 50%
 	dotHandshakes          int           // concurrent DoT TLS handshakes globally; zero uses dotMaxConcurrentHandshakes
 	dotHandshakesPerSource int           // concurrent DoT TLS handshakes per source; zero uses dotMaxHandshakesPerSource
+	doqStreams             int           // concurrent DoQ stream handlers globally; zero uses doqMaxConcurrentStreams
+	doqStreamsPerSource    int           // concurrent DoQ stream handlers per source; zero uses doqMaxStreamsPerSource
 	updateWorkers          int           // goroutines dedicated to DNS UPDATE
 	updateQueue            int           // queued DNS UPDATE messages
 	updateQueuePerSource   int           // in-flight DNS UPDATE messages per source; zero uses updateQueuePerSource
@@ -139,19 +150,36 @@ func defaultTuning() tuning {
 	return tuning{
 		conns: 1000, perSource: 50, pipeline: 16, held: 8 << 20, idle: 10 * time.Second,
 		overloadIdle: defaultTCPOverloadTimeout, slowAccept: defaultSlowAcceptPause,
+		handshake: defaultDoTHandshakeTimeout, overloadHandshake: defaultDoTOverloadHandshakeTimeout,
 		dotHandshakes: dotMaxConcurrentHandshakes, dotHandshakesPerSource: dotMaxHandshakesPerSource,
 		updateWorkers: updateWorkers, updateQueue: updateQueue, updateQueuePerSource: updateQueuePerSource, now: time.Now, sleep: sleep,
 	}
 }
 
-// updateJob is a DNS UPDATE message queued for an update worker (over TCP, DoT, or UDP).
+// doqUpdateJob carries a DoQ DNS UPDATE stream whose msgBuf and stream ownership were
+// transferred to an update worker so handleDoQStream can release doqStreamGate immediately.
+type doqUpdateJob struct {
+	ctx        context.Context
+	dc         *doqConn
+	stream     *quic.Stream
+	msgBuf     *buffer
+	msg        []byte
+	src        netip.Addr
+	port       uint16
+	start      time.Time
+	preCharged bool
+}
+
+// updateJob is a DNS UPDATE message queued for an update worker (over TCP, DoT, UDP, or DoQ).
 type updateJob struct {
-	tcp job // used when tcp.conn != nil
+	tcp job          // used when tcp.conn != nil
+	doq doqUpdateJob // used when doq.stream != nil
 
 	udp        datagrams // used when udp != nil
 	source     []byte
 	from       netip.AddrPort
 	addr       netip.Addr
+	port       uint16
 	msg        []byte
 	start      time.Time
 	preCharged bool
@@ -230,22 +258,28 @@ type Listener struct {
 	tallies          []*tally // one for each goroutine that answers; they do not change after the start
 
 	udp              []*net.UDPConn
+	udpReaders       []int
 	udpReusePort     bool
 	udpBatchSize     int
 	sockOpts         socketOptions
+	openUDPFn        func(context.Context, netip.AddrPort, socketOptions) (*net.UDPConn, error) // nil uses openUDPWithOpts
 	tcp              []*net.TCPListener
 	dot              []*net.TCPListener
 	doq              []*quic.Listener
+	doqTransports    []*quic.Transport
 	doqUDP           []*net.UDPConn
 	tlsConfig        *tls.Config
 	doqTLSConfig     *tls.Config
 	doqLimiter       *limiter
 	doqTable         *doqConnTable
+	doqStreamGate    *doqStreamGate
 	doqStreamHandler DoQStreamHandler
 	tcpStreamHandler func(ctx context.Context, w io.Writer, msg []byte, src netip.Addr, tr Transport) bool
-	doqCancel        context.CancelFunc
+	ctx              context.Context
+	cancel           context.CancelFunc
 	doqWG            sync.WaitGroup
 	proxyTrusted     atomic.Pointer[[]netip.Prefix]
+	firewall         atomic.Pointer[Firewall]
 	addrs            []netip.AddrPort
 	dotAddrs         []netip.AddrPort
 	doqAddrs         []netip.AddrPort
@@ -345,13 +379,13 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 	}
 	var doqLim *limiter
 	var doqTab *doqConnTable
-	var doqCtx context.Context
-	var doqCancel context.CancelFunc
+	var doqGate *doqStreamGate
 	if o.DoQAddress != "" {
 		doqLim = newLimiterWithLogger(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now, o.Logger)
-		doqTab = newDoQConnTable(t.conns, t.perSource)
-		doqCtx, doqCancel = context.WithCancel(context.WithoutCancel(ctx))
+		doqTab = newDoQConnTable(t.conns, t.perSource, t.held)
+		doqGate = newDoQStreamGate(t.doqStreams, t.doqStreamsPerSource)
 	}
+	runCtx, runCancel := context.WithCancel(context.WithoutCancel(ctx))
 	l := &Listener{
 		handler: o.Handler, log: o.Logger, tuning: t,
 		limiter:          newLimiterWithLogger(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now, o.Logger),
@@ -360,9 +394,11 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 		dotHandshakeGate: dotGate,
 		doqLimiter:       doqLim,
 		doqTable:         doqTab,
+		doqStreamGate:    doqGate,
 		doqStreamHandler: o.DoQStreamHandler,
 		tcpStreamHandler: o.TCPStreamHandler,
-		doqCancel:        doqCancel,
+		ctx:              runCtx,
+		cancel:           runCancel,
 		udpReusePort:     useReusePort,
 		udpBatchSize:     batchSize,
 		sockOpts:         sockOpts,
@@ -376,20 +412,24 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 		done:             make(chan struct{}),
 	}
 	l.SetProxyProtocol(o.ProxyProtocol)
+	l.SetFirewall(o.Firewall)
 	if o.Address != "" {
 		if err := l.open(ctx, o.Address); err != nil {
+			l.cancel()
 			l.closeSockets()
 			return nil, err
 		}
 	}
 	if o.DoTAddress != "" {
 		if err := l.openDoT(ctx, o.DoTAddress); err != nil {
+			l.cancel()
 			l.closeSockets()
 			return nil, err
 		}
 	}
 	if o.DoQAddress != "" {
 		if err := l.openDoQ(ctx, o.DoQAddress); err != nil {
+			l.cancel()
 			l.closeSockets()
 			return nil, err
 		}
@@ -406,22 +446,21 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 		tcpTally := l.newTally(TCP)
 		dotTally := l.newTally(DoT)
 		udpTally := l.newTally(UDP)
-		l.workers.Go(func() { l.workUpdates(tcpTally, dotTally, udpTally) })
+		doqTally := l.newTally(DoQ)
+		l.workers.Go(func() { l.workUpdates(tcpTally, dotTally, udpTally, doqTally) })
 	}
-	if l.udpReusePort {
-		for _, c := range l.udp {
-			t := l.newTally(UDP)
-			l.producers.Go(func() { l.readUDPBatch(c, t) })
+	useBatch := runtime.GOOS == "linux" && l.udpBatchSize > 1
+	for i, c := range l.udp {
+		readers := 1
+		if i < len(l.udpReaders) && l.udpReaders[i] > 0 {
+			readers = l.udpReaders[i]
 		}
-	} else {
-		for _, c := range l.udp {
-			for range max(minUDPReaders, runtime.GOMAXPROCS(0)) {
-				t := l.newTally(UDP)
-				if runtime.GOOS == "linux" && l.udpBatchSize > 1 {
-					l.producers.Go(func() { l.readUDPBatch(c, t) })
-				} else {
-					l.producers.Go(func() { l.readUDP(c, t) })
-				}
+		for range readers {
+			t := l.newTally(UDP)
+			if useBatch {
+				l.producers.Go(func() { l.readUDPBatch(c, t) })
+			} else {
+				l.producers.Go(func() { l.readUDP(c, t) })
 			}
 		}
 	}
@@ -433,7 +472,7 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 	}
 	for _, ql := range l.doq {
 		doqTally := l.newTally(DoQ)
-		l.producers.Go(func() { l.acceptDoQ(doqCtx, ql, doqTally) })
+		l.producers.Go(func() { l.acceptDoQ(runCtx, ql, doqTally) })
 	}
 	return l, nil
 }
@@ -559,23 +598,61 @@ func isNoFamily(err error) bool {
 }
 
 func (l *Listener) openAddr(ctx context.Context, addr netip.AddrPort) error {
-	u, err := openUDPWithOpts(ctx, addr, l.sockOpts)
+	openUDPFn := l.openUDPFn
+	if openUDPFn == nil {
+		openUDPFn = openUDPWithOpts
+	}
+	opts := l.sockOpts
+	u, err := openUDPFn(ctx, addr, opts)
+	if err != nil && opts.reusePort && !isNoFamily(err) {
+		opts.reusePort = false
+		u, err = openUDPFn(ctx, addr, opts)
+	}
 	if err != nil {
 		return err
 	}
-	l.udp = append(l.udp, u)
 	if a, ok := u.LocalAddr().(*net.UDPAddr); ok {
 		addr = netip.AddrPortFrom(addr.Addr(), a.AddrPort().Port())
 	}
-	if l.udpReusePort {
-		extraSockets := max(minUDPReaders, runtime.GOMAXPROCS(0)) - 1
-		for range extraSockets {
-			u2, err2 := openUDPWithOpts(ctx, addr, l.sockOpts)
+	readersPerAddr := max(minUDPReaders, runtime.GOMAXPROCS(0))
+	if opts.reusePort {
+		extras := make([]*net.UDPConn, 0, readersPerAddr-1)
+		var extraErr error
+		for range readersPerAddr - 1 {
+			u2, err2 := openUDPFn(ctx, addr, opts)
 			if err2 != nil {
+				extraErr = err2
 				break
 			}
-			l.udp = append(l.udp, u2)
+			extras = append(extras, u2)
 		}
+		if extraErr != nil {
+			for _, ex := range extras {
+				_ = ex.Close()
+			}
+			if l.log != nil {
+				l.log.Log(log.TypeService, log.LevelWarn,
+					"SO_REUSEPORT extra UDP sockets unavailable; falling back to shared-socket readers",
+					log.String("address", addr.String()), log.Err(extraErr))
+			}
+			l.udp = append(l.udp, u)
+			l.udpReaders = append(l.udpReaders, readersPerAddr)
+		} else {
+			l.udp = append(l.udp, u)
+			l.udpReaders = append(l.udpReaders, 1)
+			for _, ex := range extras {
+				l.udp = append(l.udp, ex)
+				l.udpReaders = append(l.udpReaders, 1)
+			}
+		}
+	} else {
+		if l.udpReusePort && l.log != nil {
+			l.log.Log(log.TypeService, log.LevelWarn,
+				"SO_REUSEPORT unavailable on UDP socket; falling back to shared-socket readers",
+				log.String("address", addr.String()))
+		}
+		l.udp = append(l.udp, u)
+		l.udpReaders = append(l.udpReaders, readersPerAddr)
 	}
 	t, err := openTCPWithOpts(ctx, addr, l.tuning.idle, l.sockOpts)
 	if err != nil {
@@ -618,8 +695,8 @@ func (l *Listener) Shutdown(ctx context.Context) error {
 		for _, ln := range l.dot {
 			_ = ln.Close()
 		}
-		if l.doqCancel != nil {
-			l.doqCancel()
+		if l.cancel != nil {
+			l.cancel()
 		}
 		for _, ql := range l.doq {
 			_ = ql.Close()
@@ -664,6 +741,9 @@ func (l *Listener) closeSockets() {
 	for _, ql := range l.doq {
 		_ = ql.Close()
 	}
+	for _, tr := range l.doqTransports {
+		_ = tr.Close()
+	}
 	for _, u := range l.doqUDP {
 		_ = u.Close()
 	}
@@ -676,6 +756,13 @@ func (l *Listener) isClosing() bool {
 	default:
 		return false
 	}
+}
+
+func (l *Listener) runContext() context.Context {
+	if l != nil && l.ctx != nil {
+		return l.ctx
+	}
+	return context.Background()
 }
 
 // respond calls the handler. If it panics, there is no answer, and the server goes on (specs/005,
@@ -741,9 +828,20 @@ func (l *Listener) SetProxyProtocol(prefixes []netip.Prefix) {
 	}
 	cp := make([]netip.Prefix, len(prefixes))
 	for i, p := range prefixes {
-		cp[i] = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()).Masked()
+		cp[i] = normalizePrefix(p)
 	}
 	l.proxyTrusted.Store(&cp)
+}
+
+// SetFirewall atomically replaces the edge DNS firewall rules evaluated at the listener
+// boundary before XFR dispatch, DNS UPDATE queueing, or rate limiting (used on SIGHUP reload, D-0056).
+func (l *Listener) SetFirewall(fw *Firewall) {
+	l.firewall.Store(fw)
+}
+
+func (l *Listener) matchFirewall(src netip.Addr, msg []byte) bool {
+	fw := l.firewall.Load()
+	return fw != nil && fw.Match(plainAddr(src), msg)
 }
 
 func (l *Listener) isProxyTrusted(addr netip.Addr) bool {
@@ -791,7 +889,7 @@ func (l *Listener) readUDPBatch(c *net.UDPConn, t *tally) {
 	if la, ok := c.LocalAddr().(*net.UDPAddr); ok {
 		isV6 = !la.AddrPort().Addr().Unmap().Is4()
 	}
-	if newUDPBatchConn == nil {
+	if l.udpBatchSize <= 1 || newUDPBatchConn == nil {
 		l.readUDP(c, t)
 		return
 	}
@@ -817,10 +915,10 @@ func (l *Listener) runUDPBatchLoop(raw datagrams, bc udpBatchConn, t *tally, bat
 	slots := make([]*udpBatchSlot, batchSize)
 	for i := range batchSize {
 		slots[i] = &udpBatchSlot{
-			rxBuf:  rxFlat[i*rxCap : (i+1)*rxCap],
-			oobBuf: oobFlat[i*controlLen : (i+1)*controlLen],
-			ansBuf: ansFlat[i*MaxUDPSize : (i+1)*MaxUDPSize],
-			trBuf:  trFlat[i*MaxUDPSize : (i+1)*MaxUDPSize],
+			rxBuf:  rxFlat[i*rxCap : (i+1)*rxCap : (i+1)*rxCap],
+			oobBuf: oobFlat[i*controlLen : (i+1)*controlLen : (i+1)*controlLen],
+			ansBuf: ansFlat[i*MaxUDPSize : (i+1)*MaxUDPSize : (i+1)*MaxUDPSize],
+			trBuf:  trFlat[i*MaxUDPSize : (i+1)*MaxUDPSize : (i+1)*MaxUDPSize],
 		}
 		msgs[i] = udpBatchMsg{
 			Payload: slots[i].rxBuf,
@@ -880,6 +978,11 @@ func (l *Listener) runUDPBatchLoop(raw datagrams, bc udpBatchConn, t *tally, bat
 				clientPort = client.Port()
 			}
 			q := Query{Message: payload, Source: clientAddr, Port: clientPort, Transport: UDP}
+			if l.matchFirewall(q.Source, q.Message) {
+				outMsgs = swapDrop(outMsgs, i)
+				outSlots = swapDrop(outSlots, i)
+				continue
+			}
 			var reply Reply
 			preCharged := false
 			if len(payload) <= MaxUDPSize && isUpdateMessage(q.Message) {
@@ -890,7 +993,7 @@ func (l *Listener) runUDPBatchLoop(raw datagrams, bc udpBatchConn, t *tally, bat
 					outSlots = swapDrop(outSlots, i)
 					continue
 				}
-				if l.enqueueUDPUpdate(raw, source, from, q.Source, q.Message, batchStart, preCharged) {
+				if l.enqueueUDPUpdate(raw, source, from, q.Source, q.Port, q.Message, batchStart, preCharged) {
 					outMsgs = swapDrop(outMsgs, i)
 					outSlots = swapDrop(outSlots, i)
 					continue
@@ -1009,12 +1112,15 @@ func (l *Listener) readUDP(c datagrams, t *tally) {
 			clientPort = client.Port()
 		}
 		q := Query{Message: payload, Source: clientAddr, Port: clientPort, Transport: UDP}
+		if l.matchFirewall(q.Source, q.Message) {
+			continue
+		}
 		if len(payload) <= MaxUDPSize && isUpdateMessage(q.Message) {
 			preCharged, allowed := l.limiter.preAllow(q.Source)
 			if !allowed {
 				continue
 			}
-			if !l.enqueueUDPUpdate(c, source, from, q.Source, q.Message, start, preCharged) {
+			if !l.enqueueUDPUpdate(c, source, from, q.Source, q.Port, q.Message, start, preCharged) {
 				reply := bare(answer, q.Message, dns.RCodeServFail)
 				l.sendUDPReply(c, source, from, q.Source, reply, truncated, start, t, preCharged)
 			}
@@ -1073,7 +1179,7 @@ func (l *Listener) enqueueTCPUpdate(j job) bool {
 	}
 }
 
-func (l *Listener) enqueueUDPUpdate(c datagrams, source []byte, from netip.AddrPort, addr netip.Addr, msg []byte, start time.Time, preCharged bool) bool {
+func (l *Listener) enqueueUDPUpdate(c datagrams, source []byte, from netip.AddrPort, addr netip.Addr, port uint16, msg []byte, start time.Time, preCharged bool) bool {
 	release, ok := l.updateGate.acquire(addr)
 	if !ok {
 		return false
@@ -1083,6 +1189,7 @@ func (l *Listener) enqueueUDPUpdate(c datagrams, source []byte, from netip.AddrP
 		source:     bytes.Clone(source),
 		from:       from,
 		addr:       addr,
+		port:       port,
 		msg:        bytes.Clone(msg),
 		start:      start,
 		preCharged: preCharged,
@@ -1097,17 +1204,34 @@ func (l *Listener) enqueueUDPUpdate(c datagrams, source []byte, from netip.AddrP
 	}
 }
 
-// workUpdates processes DNS UPDATE messages off the UDP reader and TCP/DoT query worker pools so
-// disk writes never stall concurrent DNS queries.
-func (l *Listener) workUpdates(tcpTally, dotTally, udpTally *tally) {
-	buf := make([]byte, dns.MaxMessageLen)
-	truncated := make([]byte, MaxUDPSize)
-	for u := range l.updates {
-		l.runUpdate(buf, truncated, u, tcpTally, dotTally, udpTally)
+func (l *Listener) enqueueDoQUpdate(u doqUpdateJob) bool {
+	if l.isClosing() {
+		return false
+	}
+	release, ok := l.updateGate.acquire(u.src)
+	if !ok {
+		return false
+	}
+	select {
+	case l.updates <- updateJob{doq: u, release: release}:
+		return true
+	default:
+		release()
+		return false
 	}
 }
 
-func (l *Listener) runUpdate(buf, truncated []byte, u updateJob, tcpTally, dotTally, udpTally *tally) {
+// workUpdates processes DNS UPDATE messages off the UDP reader, TCP/DoT query worker, and DoQ
+// stream pools so disk writes never stall concurrent DNS queries.
+func (l *Listener) workUpdates(tcpTally, dotTally, udpTally, doqTally *tally) {
+	buf := make([]byte, dns.MaxMessageLen)
+	truncated := make([]byte, MaxUDPSize)
+	for u := range l.updates {
+		l.runUpdate(buf, truncated, u, tcpTally, dotTally, udpTally, doqTally)
+	}
+}
+
+func (l *Listener) runUpdate(buf, truncated []byte, u updateJob, tcpTally, dotTally, udpTally, doqTally *tally) {
 	if u.release != nil {
 		defer u.release()
 	}
@@ -1115,7 +1239,11 @@ func (l *Listener) runUpdate(buf, truncated []byte, u updateJob, tcpTally, dotTa
 		l.answerConn(buf, u.tcp, tcpTally, dotTally)
 		return
 	}
-	reply := l.respond(buf[:MaxUDPSize], Query{Message: u.msg, Source: u.addr, Port: u.from.Port(), Transport: UDP})
+	if u.doq.stream != nil {
+		l.runDoQUpdate(buf, u.doq, doqTally)
+		return
+	}
+	reply := l.respond(buf[:MaxUDPSize:MaxUDPSize], Query{Message: u.msg, Source: u.addr, Port: u.port, Transport: UDP})
 	l.sendUDPReply(u.udp, u.source, u.from, u.addr, reply, truncated, u.start, udpTally, u.preCharged)
 }
 

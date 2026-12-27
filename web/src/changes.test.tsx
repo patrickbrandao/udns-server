@@ -136,6 +136,14 @@ const changes: Record<string, Change> = {
     button: "Save protocol options",
     works: "DNS protocol options saved.",
   },
+  "a clone of a zone": {
+    operation: "cloneZone",
+    path: "/zones/example.org/settings",
+    ...page({ "Clone to new zone name": "cloned-change.example" }),
+    button: "Clone zone",
+    works: /^Zone cloned to cloned-change\.example/,
+    again: "The zone cloned-change.example already exists.",
+  },
   "a TSIG key": {
     operation: "createTsigKey",
     path: "/zones/example.net/tsig-keys",
@@ -283,10 +291,10 @@ const changes: Record<string, Change> = {
 /** What changes nothing of the zones or of the accounts. */
 const others = [
   ...["login", "logout", "me", "status", "zones", "zonesLogging", "zone", "rrsets", "history"],
-  ...["listViews", "getView", "transferStatus", "catalogMembers"],
+  ...["listViews", "getView", "transferStatus", "catalogMembers", "importZone", "exportZone"],
   ...["setZoneTransfer", "resyncZone", "notifyZone", "addCatalogMember", "deleteCatalogMember"],
   ...["planBatch", "planRestore", "dnssec", "tsigKeys", "tokens", "users", "user", "permissions"],
-  ...["servers", "queryLogEntries", "audit", "accessLog", "serverSwitch"],
+  ...["servers", "queryLogEntries", "exportQueries", "audit", "accessLog", "serverSwitch"],
 ];
 
 const { signal } = new AbortController();

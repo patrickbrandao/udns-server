@@ -24,6 +24,7 @@ const sections = [
   { path: "", label: "Records", access: "zone-viewer" },
   { path: "views", label: "Views", access: "zone-viewer" },
   { path: "dnssec", label: "DNSSEC", access: "zone-viewer" },
+  { path: "transfers", label: "Transfers", access: "zone-viewer" },
   { path: "history", label: "History", access: "zone-viewer" },
   { path: "tsig-keys", label: "TSIG keys", access: "zone-editor" },
   { path: "settings", label: "Settings", access: "zone-administrator" },
@@ -146,8 +147,9 @@ function ZoneFrame({ name }: { name: string }) {
     );
   }
 
+  const isPrimary = resource.data?.kind === "primary";
   const canAdminister = role === "administrator";
-  const canEdit = canAdminister || role === "editor";
+  const canEdit = isPrimary && (canAdminister || role === "editor");
   // Who types the address of a section sees the same as for one that does not exist.
   if (!allowed) {
     return (

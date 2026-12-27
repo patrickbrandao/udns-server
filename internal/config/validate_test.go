@@ -45,10 +45,10 @@ func TestCombinations(t *testing.T) {
 		{name: "DoT with certificate only (no key)", env: env{"UDNS_DOT_LISTEN": ":853", "UDNS_HTTPS_CERT_FILE": "/c.pem"},
 			where: "UDNS_DOT_LISTEN", key: "dot.listen", msg: "DoT requires a TLS certificate"},
 		{name: "DoH without HTTP or HTTPS", yaml: "http:\n  listen: \"\"\nhttps:\n  listen: \"\"\ndoh:\n  enabled: true\n",
-			where: "config.yaml:6:3", key: "doh.enabled", msg: "DoH requires http.listen or https.listen"},
+			where: "config.yaml:6:3", key: "doh.enabled", msg: "DoH requires http.listen, http.unix_socket or https.listen"},
 		{name: "DoH without HTTP or HTTPS via env",
 			env:   env{"UDNS_HTTP_LISTEN": "", "UDNS_HTTPS_LISTEN": "", "UDNS_DOH_ENABLED": "true"},
-			where: "UDNS_DOH_ENABLED", key: "doh.enabled, http.listen, https.listen", msg: "DoH requires http.listen or https.listen"},
+			where: "UDNS_DOH_ENABLED", key: "doh.enabled, http.listen, http.unix_socket, https.listen", msg: "DoH requires http.listen, http.unix_socket or https.listen"},
 		{name: "DoT collides with DNS",
 			env: env{"UDNS_DOT_LISTEN": "127.0.0.1:53", "UDNS_HTTPS_CERT_FILE": "/c.pem", "UDNS_HTTPS_KEY_FILE": "/k.pem"},
 			key: "dns.listen, dot.listen", msg: "same TCP port"},
@@ -142,6 +142,14 @@ func TestValidCombinations(t *testing.T) {
 		{"DoH with HTTPS cert files", env{"UDNS_DOH_ENABLED": "true", "UDNS_HTTPS_CERT_FILE": "/c.pem", "UDNS_HTTPS_KEY_FILE": "/k.pem"}},
 		{"DoH with HTTPS ACME only", env{"UDNS_DOH_ENABLED": "true", "UDNS_HTTP_LISTEN": "", "UDNS_HTTPS_ACME_ENABLED": "true", "UDNS_HTTPS_ACME_ACCEPT_TERMS": "true"}},
 		{"DoH with HTTP and trusted proxies", env{"UDNS_DOH_ENABLED": "true", "UDNS_HTTPS_LISTEN": "", "UDNS_TRUSTED_PROXIES": "172.16.0.0/12"}},
+		{"DoH with http.unix_socket only and trusted proxies", env{
+			"UDNS_DNS_LISTEN": "", "UDNS_HTTP_LISTEN": "", "UDNS_HTTPS_LISTEN": "", "UDNS_SYNC_LISTEN": "",
+			"UDNS_HTTP_UNIX_SOCKET": "/run/udns/http.sock", "UDNS_DOH_ENABLED": "true", "UDNS_TRUSTED_PROXIES": "127.0.0.1/32",
+		}},
+		{"DoH with http.unix_socket and HTTPS cert files", env{
+			"UDNS_HTTP_LISTEN": "", "UDNS_HTTP_UNIX_SOCKET": "/run/udns/http.sock",
+			"UDNS_DOH_ENABLED": "true", "UDNS_HTTPS_CERT_FILE": "/c.pem", "UDNS_HTTPS_KEY_FILE": "/k.pem",
+		}},
 		{"GeoIP database path", env{"UDNS_GEOIP_FILE": "/etc/udns/GeoLite2-Country.mmdb"}},
 	}
 	for _, tt := range tests {
@@ -226,9 +234,15 @@ func TestWarnings(t *testing.T) {
 		{"DoH on HTTP with unconfigured HTTPS and no trusted proxies",
 			env{"UDNS_DOH_ENABLED": "true"},
 			"DoH in production requires HTTPS or a trusted reverse proxy"},
+		{"DoH on http.unix_socket without HTTPS or trusted proxies",
+			env{"UDNS_DOH_ENABLED": "true", "UDNS_HTTP_LISTEN": "", "UDNS_HTTPS_LISTEN": "", "UDNS_HTTP_UNIX_SOCKET": "/run/udns/http.sock"},
+			"DoH in production requires HTTPS or a trusted reverse proxy"},
+		{"DoH on http.unix_socket with unconfigured HTTPS and no trusted proxies",
+			env{"UDNS_DOH_ENABLED": "true", "UDNS_HTTP_LISTEN": "", "UDNS_HTTP_UNIX_SOCKET": "/run/udns/http.sock"},
+			"DoH in production requires HTTPS or a trusted reverse proxy"},
 		{"DoH with HTTP off and HTTPS without certificate",
 			env{"UDNS_DOH_ENABLED": "true", "UDNS_HTTP_LISTEN": ""},
-			"doh.enabled is true with http.listen empty and no TLS certificate configured"},
+			"doh.enabled is true with http.listen and http.unix_socket empty and no TLS certificate configured"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

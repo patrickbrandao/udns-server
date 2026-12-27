@@ -7,7 +7,7 @@ Multi-server synchronization protects against the loss of individual servers, bu
 Each backup captures a consistent point-in-time snapshot of the database without stopping the server or blocking DNS queries:
 
 - **Included:** all zones, RRsets, DNSSEC keys (including private key material so signed zones keep the exact same DS records after restoration) and DNSSEC state, accounts, permissions, API tokens, TSIG keys, synchronization reserves, and available history.
-- **Excluded:** web sessions, HTTP/API access logs, local audit logs, local operational switches (`query_log`, `debug`), the server's `master.key`, the synchronization `sync.group_secret`, and the local configuration (`config.yaml` or `UDNS_*` environment variables).
+- **Excluded:** web sessions, HTTP/API access logs, local audit logs, local operational switches (`query_log`, `debug`), local transfer and serial state (`local_secondary_state`, `local_secondary_rrset`, `local_ixfr_diff`, `local_zone_serial`), the server's `master.key`, the synchronization `sync.group_secret`, and the local configuration (`config.yaml` or `UDNS_*` environment variables).
 
 > **Keep secrets and configuration outside the server:** `backup.key`, `sync.group_secret`, and your local server configuration (`config.yaml` / environment variables) are **never** stored inside backup files. Store them separately in a password manager or secret vault. Without `backup.key`, a backup file cannot be verified or restored.
 
@@ -21,6 +21,10 @@ Each `.udnsbak` file consists of:
 2. **Encrypted payload:** gzip-compressed snapshot chunks encrypted and authenticated with **AES-256-GCM** using the 32-byte `backup.key` and the exact header bytes as Additional Authenticated Data (AAD).
 
 Any single-bit modification to either the header or the ciphertext, a wrong key, an unsupported format version, or a schema version newer than the running binary is rejected immediately before anything is written to disk. Backups from older schema versions are accepted and migrated automatically into the current schema.
+
+Both the uncompressed snapshot payload and the encrypted `.udnsbak` file are capped symmetrically at **128 MiB** during creation, verification, and restoration. If a snapshot exceeds either limit during backup creation, creation fails before writing any file, uploading to S3, or rotating previous backups, preserving existing recoverable copies and raising a `backup_failed` warning.
+
+Backup creation, verification, and restoration process snapshot chunks in streaming mode (using ephemeral AES-256-GCM staging files in `<data_dir>/tmp/` that are deleted immediately on completion or on next startup after a crash) so memory usage remains bounded and exports abort as soon as the 128 MiB decompressed limit is exceeded.
 
 ## Configuration and Schedule
 

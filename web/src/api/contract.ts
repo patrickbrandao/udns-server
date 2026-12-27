@@ -54,6 +54,32 @@ export interface AuditPage {
   next_cursor: string | null;
 }
 
+/** Dynamic PTR synthesis settings for an unsigned reverse zone (F11, D-0057). */
+export interface AutoPTRConfig {
+  /** Whether dynamic PTR synthesis is active for this unsigned reverse zone. */
+  enabled: boolean;
+  /** Optional hostname prefix prepended to the formatted IP address. */
+  prefix?: Untrusted;
+  /** Separator between IP address octets or IPv6 hextets (default `-`). */
+  separator?: Untrusted;
+  /** Domain suffix appended to the synthesized PTR hostname, e.g. `isp.example.net`. */
+  suffix?: Untrusted;
+  ttl?: number;
+}
+
+/** Input settings for dynamic PTR synthesis on an unsigned reverse zone (F11, D-0057). */
+export interface AutoPTRConfigInput {
+  /** Whether dynamic PTR synthesis is active for this unsigned reverse zone. */
+  enabled: boolean;
+  /** Optional hostname prefix prepended to the formatted IP address. */
+  prefix?: Sent;
+  /** Separator between IP address octets or IPv6 hextets (default `-`). */
+  separator?: Sent;
+  /** Domain suffix appended to the synthesized PTR hostname, e.g. `isp.example.net`. */
+  suffix?: Sent;
+  ttl?: number;
+}
+
 /** Changes made together. */
 export interface Batch {
   author: Untrusted;
@@ -150,6 +176,8 @@ export interface Credentials {
 export interface DeleteChange {
   name: Sent;
   op: "delete";
+  /** Remove matching PTR records in hosted reverse zones when deleting A/AAAA (F10). */
+  sync_ptr?: boolean;
   type: string;
   version: string;
 }
@@ -292,6 +320,8 @@ export interface NewToken {
   name: Sent;
   /** At most the one of the account in each zone of the list. `acme_only` takes `editor`. */
   role: Role;
+  /** Optional granular record rules restricting operations by domain pattern and record types (F11, mutually exclusive with `acme_only`). */
+  rules?: UpdateRuleInput[] | null;
   /** `null` for every zone of the account. A zone that the account does not see is refused with the same error as one that does not exist. */
   zones: Sent[] | null;
 }
@@ -303,6 +333,8 @@ export interface NewTsigKey {
   /** In the future, or `null` for no end. */
   expires_at: string | null;
   name: string;
+  /** Optional granular DNS UPDATE rules restricting operations by domain pattern and record types (F11, mutually exclusive with `acme_only`). */
+  rules?: UpdateRuleInput[] | null;
 }
 
 export interface NewUser {
@@ -429,13 +461,25 @@ export interface ProblemWithErrors extends Problem {
 }
 
 export interface PutChange {
+  /** Automatically maintain ipv4hint/ipv6hint on SVCB/HTTPS records (F10). */
+  auto_hints?: boolean;
+  /** Optional operator comment (empty string or null clears it; F10). */
+  comment?: Sent | null;
+  /** Administratively disable this record set (F10). */
+  disabled?: boolean;
+  /** Optional UTC instant for automatic removal, or null to clear (F10). */
+  expires_at?: string | null;
   name: Sent;
   op: "put";
   records: Sent[];
+  /** Synchronize PTR records in hosted reverse zones for A/AAAA records (F10). */
+  sync_ptr?: boolean;
   ttl?: number;
   type: string;
   /** The version that was read, or `null` to create the set. */
   version: string | null;
+  /** Positive per-record weights for Weighted Round Robin on A or AAAA records, or null/empty to clear (F11). */
+  weights?: number[] | null;
 }
 
 export interface QueryEntry {
@@ -468,8 +512,16 @@ export interface QueryPage {
 export interface RRset {
   /** Whether the set is in the answers. */
   active: boolean;
+  /** Whether ipv4hint/ipv6hint parameters are automatically synchronized for SVCB/HTTPS records (F10). */
+  auto_hints?: boolean;
+  /** Optional operator comment attached to this record set (F10). */
+  comment?: Untrusted;
+  /** Whether this set is administratively disabled from DNS answers, DNSSEC signing, and AXFR (F10). */
+  disabled?: boolean;
   /** Whether the API changes sets of this type. One that is not can still be deleted, unless the server makes it. */
   editable: boolean;
+  /** Optional UTC instant after which this record set is automatically removed (F10). */
+  expires_at?: string | null;
   /** `superseded`: a CNAME and other types were created at this name in different servers, and the newest stays. `not_accepted`: it came from a server of another version, and this one does not know how to use it. */
   inactive_reason: "superseded" | "not_accepted" | null;
   name: Untrusted;
@@ -484,6 +536,8 @@ export interface RRset {
   /** Who made the last change, or `null` when it is no longer in the history. */
   updated_by: Untrusted | null;
   version: string;
+  /** Positive selection weights for Weighted Round Robin on A or AAAA records (F11). */
+  weights?: number[];
 }
 
 export interface RRsetConflict extends Problem {
@@ -492,8 +546,20 @@ export interface RRsetConflict extends Problem {
 }
 
 export interface RRsetInput {
+  /** Automatically maintain ipv4hint/ipv6hint on SVCB/HTTPS records (F10). */
+  auto_hints?: boolean;
+  /** Optional operator comment (empty string or null clears it; F10). */
+  comment?: Sent | null;
+  /** Administratively disable this record set from DNS answers, DNSSEC, and AXFR (F10). */
+  disabled?: boolean;
+  /** Optional UTC instant for automatic removal, or null to clear (F10). */
+  expires_at?: string | null;
   records: Sent[];
+  /** Synchronize PTR records in hosted reverse zones for A/AAAA records (F10). */
+  sync_ptr?: boolean;
   ttl?: number;
+  /** Positive per-record weights for Weighted Round Robin on A or AAAA records, or null/empty to clear (F11). */
+  weights?: number[] | null;
 }
 
 export interface RRsetPage {
@@ -624,6 +690,8 @@ export interface Token {
   last_used_at: string | null;
   name: Untrusted;
   role: Role;
+  /** Optional granular record rules restricting operations by domain pattern and record types (F11, mutually exclusive with `acme_only`). */
+  rules?: UpdateRule[] | null;
   version: string;
   /** The zones that it reaches, or `null` for every zone of the account, also the ones to come. */
   zones: Untrusted[] | null;
@@ -685,6 +753,8 @@ export interface TsigKey {
   name: string;
   /** The account that created it. If it loses the role in the zone, the key stops working. */
   owner: Untrusted;
+  /** Optional granular DNS UPDATE rules restricting operations by domain pattern and record types (F11, mutually exclusive with `acme_only`). */
+  rules?: UpdateRule[] | null;
   version: string;
 }
 
@@ -697,6 +767,7 @@ export interface TsigKeyPage {
   next_cursor: string | null;
 }
 
+/** RFC 2136 DNS UPDATE forwarding policy for a Secondary zone (on a secondary_catalog zone, inherited as a default template by provisioned secondary members; UPDATEs to the catalog zone itself are never forwarded). When enabled is true, at least one allow_cidrs entry or require_tsig=true is required; without allow_cidrs, require_tsig=true mandates local TSIG verification and full key-scope checks, while end-to-end TSIG passthrough for external keys requires allow_cidrs. */
 export interface UpdateForwardingPolicy {
   allow_cidrs?: string[];
   enabled?: boolean;
@@ -706,6 +777,7 @@ export interface UpdateForwardingPolicy {
   transport?: "tcp" | "dot" | "doq";
 }
 
+/** Input for RFC 2136 DNS UPDATE forwarding on a Secondary zone (on a secondary_catalog zone, inherited as a default template by provisioned secondary members; UPDATEs to the catalog zone itself are never forwarded). When enabled is true, at least one allow_cidrs entry or require_tsig=true is required; without allow_cidrs, require_tsig=true mandates local TSIG verification and full key-scope checks, while end-to-end TSIG passthrough for external keys requires allow_cidrs. */
 export interface UpdateForwardingPolicyInput {
   allow_cidrs?: string[];
   enabled?: boolean;
@@ -713,6 +785,22 @@ export interface UpdateForwardingPolicyInput {
   target_primary?: Sent;
   timeout_seconds?: number;
   transport?: "tcp" | "dot" | "doq";
+}
+
+/** Granular record rule restricting operations to a domain pattern (exact name or `*.sub`) and allowed DNS record types (F11, D-0057). */
+export interface UpdateRule {
+  /** Exact complete DNS name (e.g. `home.example.com`) or wildcard (`*.dyn.example.com`). */
+  pattern: Untrusted;
+  /** Non-empty list of allowed uppercase DNS record types. */
+  types: string[];
+}
+
+/** Input for a granular record rule restricting operations to a domain pattern (exact name or `*.sub`) and allowed DNS record types (F11, D-0057). */
+export interface UpdateRuleInput {
+  /** Exact complete DNS name (e.g. `home.example.com`) or wildcard (`*.dyn.example.com`). */
+  pattern: Sent;
+  /** Non-empty list of allowed uppercase DNS record types. */
+  types: string[];
 }
 
 export interface User extends Account {
@@ -788,15 +876,21 @@ export interface WaitingProblem extends Problem {
 
 /** A state of a server that asks for an administrator. */
 export interface Warning {
-  code: "clock_skew" | "incompatible_version" | "duplicate_identity" | "writes_stopped" | "no_administrator" | "certificate_not_renewed" | "backup_disabled" | "backup_failed" | "geoip_unavailable";
+  code: "clock_skew" | "incompatible_version" | "duplicate_identity" | "snapshot_failed" | "writes_stopped" | "no_administrator" | "certificate_not_renewed" | "backup_disabled" | "backup_failed" | "geoip_unavailable";
   detail: Untrusted;
 }
 
 export interface Zone {
+  /** Target zone mirrored by this Zone Alias, or null when not an alias (F11). */
+  alias_of?: Untrusted | null;
+  /** Dynamic PTR synthesis settings for unsigned reverse zones, or null (F11). */
+  auto_ptr?: AutoPTRConfig | null;
   /** Optional per-zone override for local zone isolation (F16). Null inherits server dns.confine_to_zone. */
   confine_to_zone?: boolean | null;
   /** Version of the newest change of anything in the zone. It is what a restoration sends in `If-Match`. */
   content_version: string;
+  /** Whether this zone is administratively disabled from answering DNS queries (F10, default false). */
+  disabled?: boolean;
   dnssec: DnssecState;
   /** Whether EDNS Client Subnet (RFC 7871) is opted in for public views of this zone (F13, default false). */
   ecs_enabled: boolean;
@@ -815,6 +909,8 @@ export interface Zone {
   serial: number;
   /** Names with a TXT of ACME older than 24 hours, the first 100. Nothing deletes them. */
   stale_challenges: Untrusted[];
+  /** Template zone supplying default records for this zone, or null (F11). */
+  template?: Untrusted | null;
   transfer?: ZoneTransferConfig | null;
   /** When anything in the zone last changed. */
   updated_at: string;
@@ -834,10 +930,18 @@ export interface ZoneEcsChange {
 export type ZoneKind = "primary" | "secondary" | "catalog" | "secondary_catalog";
 
 export interface ZoneOptionsChange {
+  /** Active primary target zone to mirror as a Zone Alias (F11). Requires read access to the target zone; empty string or null clears the alias. */
+  alias_of?: Sent | null;
+  /** Dynamic PTR synthesis configuration for unsigned reverse zones (F11). Null or enabled=false disables it. */
+  auto_ptr?: AutoPTRConfigInput | null;
   /** Optional per-zone override for local zone isolation (F16). Null clears override to inherit server default. */
   confine_to_zone?: boolean | null;
+  /** Administratively disable or enable DNS answers for this zone (F10). */
+  disabled?: boolean;
   /** Optional per-zone override for RFC 9567 monitoring agent domain (F16). Empty string disables; null clears override to inherit server default. */
   report_channel?: Sent | null;
+  /** Active primary template zone supplying default records (F11). Requires read access to the target zone; empty string or null clears the template. */
+  template?: Sent | null;
 }
 
 export interface ZonePage {
@@ -881,7 +985,6 @@ export interface ZoneTransferConfigInput {
   allow_notify?: NotifyACLRuleInput[];
   allow_transfer?: TransferACLRuleInput[];
   also_notify?: NotifyTargetInput[];
-  catalog_uid?: Sent;
   group_profiles?: CatalogGroupProfileInput[];
   max_expire?: number;
   max_refresh?: number;
@@ -891,7 +994,6 @@ export interface ZoneTransferConfigInput {
   min_retry?: number;
   minimum_refresh?: number;
   notify_zone_ns?: boolean;
-  owner_catalog?: Sent;
   primaries?: PrimaryEndpointInput[];
   update_forwarding?: UpdateForwardingPolicyInput;
   zonemd_validation?: "disabled" | "warn" | "enforce";

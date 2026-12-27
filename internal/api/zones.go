@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"net/http"
@@ -15,6 +16,14 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
+type autoPTRView struct {
+	Enabled   bool   `json:"enabled"`
+	Prefix    string `json:"prefix,omitempty"`
+	Suffix    string `json:"suffix,omitempty"`
+	Separator string `json:"separator,omitempty"`
+	TTL       uint32 `json:"ttl,omitempty"`
+}
+
 // zoneView is the schema Zone of the contract.
 type zoneView struct {
 	Name            string              `json:"name"`
@@ -27,6 +36,10 @@ type zoneView struct {
 	DNSSEC          string              `json:"dnssec"`
 	QueryLog        toggle              `json:"query_log"`
 	ECSEnabled      bool                `json:"ecs_enabled"`
+	Disabled        bool                `json:"disabled"`
+	AliasOf         *string             `json:"alias_of"`
+	Template        *string             `json:"template"`
+	AutoPTR         *autoPTRView        `json:"auto_ptr"`
 	ConfineToZone   *bool               `json:"confine_to_zone"`
 	ReportChannel   *string             `json:"report_channel"`
 	StaleChallenges []string            `json:"stale_challenges"`
@@ -46,6 +59,27 @@ func instantOf(v store.Version) time.Time {
 	return time.UnixMilli(int64(v.Time)).UTC() //nolint:gosec // G115: it has 48 bits
 }
 
+func toAutoPTRView(cfg *store.AutoPTRConfig) *autoPTRView {
+	if cfg == nil || !cfg.Enabled {
+		return nil
+	}
+	return &autoPTRView{
+		Enabled:   cfg.Enabled,
+		Prefix:    cfg.Prefix,
+		Suffix:    cfg.Suffix,
+		Separator: cfg.Separator,
+		TTL:       cfg.TTL,
+	}
+}
+
+func nonEmptyStrPtr(s string) *string {
+	if s == "" {
+		return nil
+	}
+	v := s
+	return &v
+}
+
 // viewZone returns a zone as a caller with a role sees it.
 func viewZone(z store.ZoneInfo, role auth.Role, stale []string) zoneView {
 	return zoneView{
@@ -53,6 +87,10 @@ func viewZone(z store.ZoneInfo, role auth.Role, stale []string) zoneView {
 		UpdatedAt: instantOf(z.Newest), DNSSEC: string(z.DNSSEC),
 		QueryLog:        toggle{Enabled: z.QueryLogEnabled, Until: z.QueryLogUntil},
 		ECSEnabled:      z.ECSEnabled,
+		Disabled:        z.Disabled,
+		AliasOf:         nonEmptyStrPtr(z.AliasOf),
+		Template:        nonEmptyStrPtr(z.Template),
+		AutoPTR:         toAutoPTRView(z.AutoPTR),
 		ConfineToZone:   z.ConfineToZone,
 		ReportChannel:   z.ReportChannel,
 		StaleChallenges: append([]string{}, stale...),
@@ -142,9 +180,22 @@ const (
 	// newSOA has what the SOA record of a new zone has after the names: the serial, which the server sets, and
 	// the times to refresh, to retry, to expire and of the negative answers.
 	newSOA = "0 7200 3600 1209600 300"
-	// setsOfZone is how many items the creation of a zone has: the zone, its SOA and its NS records.
-	setsOfZone = 3
 )
+
+// itemsPerZone returns the exact number of store.EditItem entries created per zone for kind:
+//   - secondary / secondary_catalog: 1 (KindZone only; RRsets arrive via AXFR/IXFR)
+//   - primary: 3 (KindZone + apex SOA + apex NS)
+//   - catalog: 4 (KindZone + apex SOA + apex NS + version.<cat> TXT)
+func itemsPerZone(kind store.ZoneKind) int {
+	switch kind {
+	case store.ZoneKindSecondary, store.ZoneKindSecondaryCatalog:
+		return 1
+	case store.ZoneKindCatalog:
+		return 4
+	default:
+		return 3
+	}
+}
 
 // recordName reads a name that needs the final dot, as in the data of a record.
 func recordName(text string) (dns.Name, string) {
@@ -198,7 +249,7 @@ func (a *API) createZones(r *request) (reply, error) {
 		if raw.Kind() != 'n' {
 			cfg, perr := parseTransferConfigJSON(raw)
 			if perr != nil {
-				f.fail("transfer", "%s", perr.Error())
+				f.fail("transfer", "%s", cut(perr.Error()))
 			} else {
 				transferCfg = cfg
 			}
@@ -226,13 +277,19 @@ func (a *API) createZones(r *request) (reply, error) {
 	}
 	if kind != "" {
 		if verr := store.ValidateTransferConfig(kind, transferCfg); verr != nil {
-			f.fail("transfer", "%s", verr.Error())
+			f.fail("transfer", "%s", cut(verr.Error()))
+		} else if len(collectTransferTSIGKeyNames(transferCfg)) > 0 {
+			f.fail("transfer", errTransferTSIGKeyInvalid)
+		}
+		if perZone := itemsPerZone(kind); len(names) > 0 && len(names)*perZone > store.MaxBatchItems {
+			f.fail("names", "At most %d %s zones can be created in one request.", store.MaxBatchItems/perZone, kind)
 		}
 	}
 	if err := f.done(); err != nil {
 		return reply{}, err
 	}
 
+	perZone := itemsPerZone(kind)
 	var items []store.EditItem
 	zd := store.ZoneData{Kind: kind, Transfer: transferCfg}
 	if zd.Kind == store.ZoneKindPrimary {
@@ -254,6 +311,9 @@ func (a *API) createZones(r *request) (reply, error) {
 			}
 			catSets, cerr := store.BuildCatalogRRsets(zone, nil, "", mname, rname)
 			if cerr != nil {
+				if errors.Is(cerr, store.ErrInvalidInput) {
+					return reply{}, invalid("invalid_request", finding{Detail: cerr.Error()})
+				}
 				return reply{}, cerr
 			}
 			for _, cs := range catSets {
@@ -270,6 +330,10 @@ func (a *API) createZones(r *request) (reply, error) {
 				store.EditItem{Key: store.RRsetKey(zone, zone, dns.TypeSOA), Value: store.Value{RRset: &soa}},
 				store.EditItem{Key: store.RRsetKey(zone, zone, dns.TypeNS), Value: store.Value{RRset: &ns}})
 		}
+	}
+	if len(items) > store.MaxBatchItems {
+		return reply{}, invalid("invalid_request", fieldFinding("names",
+			fmt.Sprintf("At most %d %s zones can be created in one request.", store.MaxBatchItems/perZone, kind)))
 	}
 	reqs := make([]auth.Request, 0, 1+len(names))
 	reqs = append(reqs, auth.Request{Action: auth.ManageServer})
@@ -289,13 +353,13 @@ func (a *API) createZones(r *request) (reply, error) {
 	}
 	result, err := a.Store.Commit(r, edit)
 	if err != nil {
-		return reply{}, creationProblem(err, names)
+		return reply{}, creationProblem(err, names, perZone)
 	}
 	views := make([]zoneView, len(names))
 	for i, zone := range names {
 		z, ok := a.Store.ZoneInfo(store.ZoneKey(zone))
 		if !ok { // somebody deleted it already
-			z = store.ZoneInfo{Zone: zone, Version: result.Version, Newest: result.Version, Sets: setsOfZone - 1, DNSSEC: store.DNSSECUnsigned}
+			z = store.ZoneInfo{Zone: zone, Kind: kind, Version: result.Version, Newest: result.Version, Sets: perZone - 1, DNSSEC: store.DNSSECUnsigned}
 		}
 		views[i] = viewZone(z, auth.Administrator, nil)
 		a.security(r, ulog.LevelInfo, "zone created", ulog.String("zone", views[i].Name))
@@ -305,11 +369,14 @@ func (a *API) createZones(r *request) (reply, error) {
 }
 
 // creationProblem returns what the client gets for zones that could not be created.
-func creationProblem(err error, names []dns.Name) error {
+func creationProblem(err error, names []dns.Name, perZone int) error {
+	if perZone < 1 {
+		perZone = 1
+	}
 	list := func(index int, detail string) finding {
 		f := fieldFinding("names", detail)
 		if index >= 0 {
-			index /= setsOfZone
+			index /= perZone
 			f.Index = &index
 		}
 		return f
@@ -319,8 +386,8 @@ func creationProblem(err error, names []dns.Name) error {
 		for _, c := range e.Items {
 			if c.Key.Kind == store.KindZone {
 				zoneName := c.Key.Zone
-				if c.Index >= 0 && c.Index/setsOfZone < len(names) {
-					zoneName = names[c.Index/setsOfZone]
+				if c.Index >= 0 && c.Index/perZone < len(names) {
+					zoneName = names[c.Index/perZone]
 				}
 				findings = append(findings, list(c.Index, "The zone "+nameText(zoneName)+" already exists."))
 			}
@@ -419,12 +486,53 @@ func (a *API) setZoneECS(r *request) (reply, error) {
 	return reply{body: view, version: z.Version}, err
 }
 
+func parseAutoPTRForm(raw jsontext.Value, f *form) *store.AutoPTRConfig {
+	if raw.Kind() == 'n' {
+		return nil
+	}
+	if raw.Kind() != '{' {
+		f.fail("auto_ptr", "Must be an object or null.")
+		return nil
+	}
+	fields, err := readJSONObject(raw, maxObjectFields, false)
+	if err != nil {
+		f.fail("auto_ptr", "Must be a valid JSON object.")
+		return nil
+	}
+	sub := &form{what: "auto_ptr", fields: fields, known: map[string]bool{}}
+	enabled := sub.boolean("enabled")
+	cfg := &store.AutoPTRConfig{Enabled: enabled}
+	if sub.has("prefix") {
+		cfg.Prefix = sub.text("prefix", 63)
+	}
+	if sub.has("suffix") {
+		cfg.Suffix = sub.text("suffix", maxNameText)
+	}
+	if sub.has("separator") {
+		cfg.Separator = sub.text("separator", 8)
+	}
+	if sub.has("ttl") {
+		cfg.TTL = sub.integer("ttl", dns.MaxTTL, 3600)
+	}
+	if subFindings := sub.all(); len(subFindings) > 0 {
+		for _, fd := range subFindings {
+			f.fail("auto_ptr", "%s", fd.Detail)
+		}
+		return nil
+	}
+	if !enabled {
+		return nil
+	}
+	return cfg
+}
+
 func (a *API) setZoneOptions(r *request) (reply, error) {
 	f, err := readForm(r.body)
 	if err != nil {
 		return reply{}, err
 	}
 	var change store.ZoneOptionsChange
+	var aliasTarget, templateTarget dns.Name
 	if f.has("confine_to_zone") {
 		change.SetConfine = true
 		v := f.fields["confine_to_zone"]
@@ -462,14 +570,78 @@ func (a *API) setZoneOptions(r *request) (reply, error) {
 			}
 		}
 	}
-	if !change.SetConfine && !change.SetReportChannel {
-		f.fail("confine_to_zone", "At least one of confine_to_zone or report_channel must be provided.")
+	if f.has("disabled") {
+		change.SetDisabled = true
+		change.Disabled = f.boolean("disabled")
+	}
+	if f.has("alias_of") {
+		change.SetAliasOf = true
+		v := f.fields["alias_of"]
+		if v.Kind() == 'n' {
+			change.AliasOf = nil
+		} else {
+			text := f.text("alias_of", maxNameText)
+			if v.Kind() == '"' {
+				trimmed := strings.TrimSpace(text)
+				if trimmed == "" {
+					empty := ""
+					change.AliasOf = &empty
+				} else if n, ok := readName(trimmed); !ok {
+					f.fail("alias_of", "Must be a valid DNS zone name, empty string, or null.")
+				} else {
+					clean := nameText(n)
+					change.AliasOf = &clean
+					aliasTarget = n.Lower()
+				}
+			}
+		}
+	}
+	if f.has("template") {
+		change.SetTemplate = true
+		v := f.fields["template"]
+		if v.Kind() == 'n' {
+			change.Template = nil
+		} else {
+			text := f.text("template", maxNameText)
+			if v.Kind() == '"' {
+				trimmed := strings.TrimSpace(text)
+				if trimmed == "" {
+					empty := ""
+					change.Template = &empty
+				} else if n, ok := readName(trimmed); !ok {
+					f.fail("template", "Must be a valid DNS zone name, empty string, or null.")
+				} else {
+					clean := nameText(n)
+					change.Template = &clean
+					templateTarget = n.Lower()
+				}
+			}
+		}
+	}
+	if f.has("auto_ptr") {
+		change.SetAutoPTR = true
+		change.AutoPTR = parseAutoPTRForm(f.fields["auto_ptr"], f)
+	}
+	if change.SetAliasOf && change.SetTemplate &&
+		change.AliasOf != nil && *change.AliasOf != "" &&
+		change.Template != nil && *change.Template != "" {
+		f.fail("alias_of", "Cannot set both alias_of and template at the same time.")
+	}
+	if !change.SetConfine && !change.SetReportChannel && !change.SetDisabled && !change.SetAliasOf && !change.SetTemplate && !change.SetAutoPTR {
+		f.fail("confine_to_zone", "At least one zone option must be provided.")
 	}
 	if err := f.done(); err != nil {
 		return reply{}, err
 	}
+	reqs := []auth.Request{{Action: auth.ManageZone, Zone: r.zone}}
+	if !aliasTarget.IsRoot() {
+		reqs = append(reqs, auth.Request{Action: auth.ReadRecords, Zone: aliasTarget})
+	}
+	if !templateTarget.IsRoot() {
+		reqs = append(reqs, auth.Request{Action: auth.ReadRecords, Zone: templateTarget})
+	}
 	allowed := func(ctx context.Context) error {
-		return r.caller.Check(ctx, auth.Request{Action: auth.ManageZone, Zone: r.zone})
+		return r.caller.Check(ctx, reqs...)
 	}
 	if err := allowed(r); err != nil {
 		return reply{}, err
@@ -480,11 +652,55 @@ func (a *API) setZoneOptions(r *request) (reply, error) {
 	change.Zone = store.ZoneKey(r.zone)
 	change.Base = r.base
 	change.Allowed = allowed
+	change.CheckTarget = func(ctx context.Context, target dns.Name) error {
+		return r.caller.Check(ctx, auth.Request{Action: auth.ReadRecords, Zone: target})
+	}
 
 	result, err := a.Store.SetZoneOptions(r, change)
 	if err != nil {
 		if _, ok := errors.AsType[*store.ConflictError](err); ok {
 			return reply{}, a.zoneConflict(r)
+		}
+		if e, ok := errors.AsType[*store.InvalidError](err); ok {
+			findings := make([]finding, 0, len(e.Items))
+			for _, item := range e.Items {
+				if errors.Is(item.Err, store.ErrNoOwner) {
+					return reply{}, notFound()
+				}
+				findings = append(findings, r.findingOf(item, false, -1))
+			}
+			return reply{}, invalid("invalid_request", findings...)
+		}
+		if errors.Is(err, store.ErrAutoPTRWithDNSSEC) {
+			return reply{}, invalid("invalid_request", fieldFinding("auto_ptr", sentence(err)))
+		}
+		if errors.Is(err, store.ErrZoneAliasCycle) {
+			field := "alias_of"
+			if change.SetTemplate && !templateTarget.IsRoot() && aliasTarget.IsRoot() {
+				field = "template"
+			}
+			return reply{}, invalid("invalid_request", fieldFinding(field, sentence(err)))
+		}
+		if errors.Is(err, store.ErrInvalidInput) {
+			msg := err.Error()
+			field := "confine_to_zone"
+			switch {
+			case strings.Contains(msg, "auto_ptr"):
+				field = "auto_ptr"
+			case strings.Contains(msg, "alias_of"):
+				field = "alias_of"
+			case strings.Contains(msg, "template"):
+				field = "template"
+			case strings.Contains(msg, "report_channel"):
+				field = "report_channel"
+			case change.SetAutoPTR:
+				field = "auto_ptr"
+			case change.SetAliasOf:
+				field = "alias_of"
+			case change.SetTemplate:
+				field = "template"
+			}
+			return reply{}, invalid("invalid_request", fieldFinding(field, cut(sentence(err))))
 		}
 		return reply{}, err
 	}
@@ -505,6 +721,30 @@ func (a *API) setZoneOptions(r *request) (reply, error) {
 			details = append(details, fmt.Sprintf("report_channel=%q", *change.ReportChannel))
 		}
 	}
+	if change.SetDisabled {
+		details = append(details, fmt.Sprintf("disabled=%t", change.Disabled))
+	}
+	if change.SetAliasOf {
+		if change.AliasOf == nil || *change.AliasOf == "" {
+			details = append(details, "alias_of=none")
+		} else {
+			details = append(details, "alias_of="+*change.AliasOf)
+		}
+	}
+	if change.SetTemplate {
+		if change.Template == nil || *change.Template == "" {
+			details = append(details, "template=none")
+		} else {
+			details = append(details, "template="+*change.Template)
+		}
+	}
+	if change.SetAutoPTR {
+		if change.AutoPTR == nil || !change.AutoPTR.Enabled {
+			details = append(details, "auto_ptr=off")
+		} else {
+			details = append(details, "auto_ptr=on")
+		}
+	}
 	a.audit(r, "zone.options", zoneName, strings.Join(details, " "))
 
 	z, ok := a.Store.ZoneInfo(store.ZoneKey(r.zone))
@@ -514,8 +754,10 @@ func (a *API) setZoneOptions(r *request) (reply, error) {
 			Version:       result.Version,
 			Newest:        result.Version,
 			DNSSEC:        store.DNSSECUnsigned,
+			Disabled:      change.Disabled,
 			ConfineToZone: change.ConfineToZone,
 			ReportChannel: change.ReportChannel,
+			AutoPTR:       change.AutoPTR,
 		}
 		return reply{body: viewZone(z, r.role, nil), version: z.Version}, nil
 	}

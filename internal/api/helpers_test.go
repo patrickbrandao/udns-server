@@ -67,6 +67,8 @@ type failingStore struct {
 	onDetails func()
 	// onAccessBatch, when not nil, is called on every RecordAccessBatch invocation before writing.
 	onAccessBatch func([]store.AccessEntry)
+	// onGetSwitch, when not nil, is called on every GetSwitch invocation.
+	onGetSwitch func(store.SwitchName)
 	// histories and batches count the calls of History, and the batches that came.
 	histories, batches int
 	// reads counts the calls that a request on a zone makes; commits counts writes to the database;
@@ -221,6 +223,12 @@ func (s *failingStore) WritesStopped() error { return s.writesStopped }
 
 func (s *failingStore) GetSwitch(ctx context.Context, name store.SwitchName) (store.SwitchState, error) {
 	s.getSwitches.Add(1)
+	s.mu.Lock()
+	hook := s.onGetSwitch
+	s.mu.Unlock()
+	if hook != nil {
+		hook(name)
+	}
 	if err, _ := s.fails(); err != nil {
 		return store.SwitchState{}, err
 	}
@@ -270,6 +278,24 @@ func (s *failingStore) SetZoneOptions(ctx context.Context, c store.ZoneOptionsCh
 		return store.Result{}, err
 	}
 	result, err := s.Store.SetZoneOptions(ctx, c)
+	if f := s.afterCommit; f != nil {
+		s.afterCommit = nil
+		f()
+	}
+	return result, err
+}
+
+func (s *failingStore) CommitRRsets(ctx context.Context, author string, source store.Source, dry bool, edits []store.RRsetEdit, allowed func(context.Context) error, checkPTR func(ctx context.Context, revZone, ptrName dns.Name) error, opts ...store.RRsetCommitOptions) (store.Result, error) {
+	if dry {
+		s.wait()
+		return s.Store.CommitRRsets(ctx, author, source, true, edits, allowed, checkPTR, opts...)
+	}
+	s.commits.Add(1)
+	s.wait()
+	if _, err := s.fails(); err != nil {
+		return store.Result{}, err
+	}
+	result, err := s.Store.CommitRRsets(ctx, author, source, false, edits, allowed, checkPTR, opts...)
 	if f := s.afterCommit; f != nil {
 		s.afterCommit = nil
 		f()

@@ -13,7 +13,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/dns"
 )
 
-var allTenTools = []string{
+var allTwelveTools = []string{
 	"list_zones",
 	"get_zone",
 	"list_records",
@@ -24,10 +24,12 @@ var allTenTools = []string{
 	"delete_zone",
 	"get_dnssec",
 	"get_servers",
+	"import_zone",
+	"export_zone",
 }
 
 // TestRoleMatrix verifies every actor from specs/010 and specs/012:50 against both
-// tools/list and tools/call across all 10 tools.
+// tools/list and tools/call across all 12 tools.
 func TestRoleMatrix(t *testing.T) {
 	x := newTester(t)
 
@@ -136,7 +138,7 @@ func TestRoleMatrix(t *testing.T) {
 			o.body = map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
 			assertHTTPProblem(t, x.doHTTP(o), bc.wantStatus, bc.wantCode)
 
-			for _, tool := range allTenTools {
+			for _, tool := range allTwelveTools {
 				o := bc.opts
 				o.body = map[string]any{
 					"jsonrpc": "2.0",
@@ -168,57 +170,61 @@ func TestRoleMatrix(t *testing.T) {
 		{
 			name:       "global_admin",
 			token:      adminGlobalTok,
-			wantListed: allTenTools,
+			wantListed: allTwelveTools,
 			inZone: map[string]outcome{
 				"list_zones": allow, "get_zone": allow, "list_records": allow, "apply_changes": allow,
 				"get_history": allow, "restore": allow, "create_zone": allow, "delete_zone": allow,
-				"get_dnssec": allow, "get_servers": allow,
+				"get_dnssec": allow, "get_servers": allow, "import_zone": allow, "export_zone": allow,
 			},
 			outZone: map[string]outcome{
 				"get_zone": allow, "list_records": allow, "apply_changes": allow,
 				"get_history": allow, "restore": allow, "get_dnssec": allow,
+				"import_zone": allow, "export_zone": allow,
 			},
 		},
 		{
 			name:       "scoped_admin",
 			token:      adminScopedTok,
-			wantListed: []string{"list_zones", "get_zone", "list_records", "apply_changes", "get_history", "restore", "get_dnssec"},
+			wantListed: []string{"list_zones", "get_zone", "list_records", "apply_changes", "get_history", "restore", "get_dnssec", "import_zone", "export_zone"},
 			inZone: map[string]outcome{
 				"list_zones": allow, "get_zone": allow, "list_records": allow, "apply_changes": allow,
 				"get_history": allow, "restore": allow, "create_zone": forbid, "delete_zone": forbid,
-				"get_dnssec": allow, "get_servers": forbid,
+				"get_dnssec": allow, "get_servers": forbid, "import_zone": allow, "export_zone": allow,
 			},
 			outZone: map[string]outcome{
 				"get_zone": miss, "list_records": miss, "apply_changes": miss,
 				"get_history": miss, "restore": miss, "get_dnssec": miss,
+				"import_zone": miss, "export_zone": miss,
 			},
 		},
 		{
 			name:       "editor",
 			token:      editorTok,
-			wantListed: []string{"list_zones", "get_zone", "list_records", "apply_changes", "get_history", "restore", "get_dnssec"},
+			wantListed: []string{"list_zones", "get_zone", "list_records", "apply_changes", "get_history", "restore", "get_dnssec", "import_zone", "export_zone"},
 			inZone: map[string]outcome{
 				"list_zones": allow, "get_zone": allow, "list_records": allow, "apply_changes": allow,
 				"get_history": allow, "restore": allow, "create_zone": forbid, "delete_zone": forbid,
-				"get_dnssec": allow, "get_servers": forbid,
+				"get_dnssec": allow, "get_servers": forbid, "import_zone": allow, "export_zone": allow,
 			},
 			outZone: map[string]outcome{
 				"get_zone": miss, "list_records": miss, "apply_changes": miss,
 				"get_history": miss, "restore": miss, "get_dnssec": miss,
+				"import_zone": miss, "export_zone": miss,
 			},
 		},
 		{
 			name:       "viewer",
 			token:      viewerTok,
-			wantListed: []string{"list_zones", "get_zone", "list_records", "get_history", "get_dnssec"},
+			wantListed: []string{"list_zones", "get_zone", "list_records", "get_history", "get_dnssec", "export_zone"},
 			inZone: map[string]outcome{
 				"list_zones": allow, "get_zone": allow, "list_records": allow, "apply_changes": forbid,
 				"get_history": allow, "restore": forbid, "create_zone": forbid, "delete_zone": forbid,
-				"get_dnssec": allow, "get_servers": forbid,
+				"get_dnssec": allow, "get_servers": forbid, "import_zone": forbid, "export_zone": allow,
 			},
 			outZone: map[string]outcome{
 				"get_zone": miss, "list_records": miss, "apply_changes": miss,
 				"get_history": miss, "restore": miss, "get_dnssec": miss,
+				"import_zone": miss, "export_zone": miss,
 			},
 		},
 		{
@@ -228,11 +234,12 @@ func TestRoleMatrix(t *testing.T) {
 			inZone: map[string]outcome{
 				"list_zones": allow, "get_zone": allow, "list_records": allow, "apply_changes": allow,
 				"get_history": notAccepted, "restore": notAccepted, "create_zone": notAccepted, "delete_zone": notAccepted,
-				"get_dnssec": notAccepted, "get_servers": notAccepted,
+				"get_dnssec": notAccepted, "get_servers": notAccepted, "import_zone": notAccepted, "export_zone": notAccepted,
 			},
 			outZone: map[string]outcome{
 				"get_zone": miss, "list_records": miss, "apply_changes": miss,
 				"get_history": notAccepted, "restore": notAccepted, "get_dnssec": notAccepted,
+				"import_zone": notAccepted, "export_zone": notAccepted,
 			},
 		},
 		{
@@ -242,11 +249,12 @@ func TestRoleMatrix(t *testing.T) {
 			inZone: map[string]outcome{
 				"list_zones": allow, "get_zone": allow, "list_records": allow, "apply_changes": forbid,
 				"get_history": notAccepted, "restore": notAccepted, "create_zone": notAccepted, "delete_zone": notAccepted,
-				"get_dnssec": notAccepted, "get_servers": notAccepted,
+				"get_dnssec": notAccepted, "get_servers": notAccepted, "import_zone": notAccepted, "export_zone": notAccepted,
 			},
 			outZone: map[string]outcome{
 				"get_zone": miss, "list_records": miss, "apply_changes": miss,
 				"get_history": notAccepted, "restore": notAccepted, "get_dnssec": notAccepted,
+				"import_zone": notAccepted, "export_zone": notAccepted,
 			},
 		},
 		{
@@ -256,7 +264,7 @@ func TestRoleMatrix(t *testing.T) {
 			inZone: map[string]outcome{
 				"list_zones": allow, "get_zone": miss, "list_records": miss, "apply_changes": miss,
 				"get_history": miss, "restore": miss, "create_zone": forbid, "delete_zone": forbid,
-				"get_dnssec": miss, "get_servers": forbid,
+				"get_dnssec": miss, "get_servers": forbid, "import_zone": miss, "export_zone": miss,
 			},
 		},
 	}
@@ -267,8 +275,15 @@ func TestRoleMatrix(t *testing.T) {
 		switch tool {
 		case "list_zones", "get_servers":
 			return map[string]any{}
-		case "get_zone", "list_records", "get_history", "get_dnssec":
+		case "get_zone", "list_records", "get_history", "get_dnssec", "export_zone":
 			return map[string]any{"zone": zone}
+		case "import_zone":
+			return map[string]any{
+				"zone":    zone,
+				"format":  "bind",
+				"dry_run": true,
+				"content": fmt.Sprintf("imp%d 300 IN A 192.0.2.88\n", seq),
+			}
 		case "apply_changes":
 			recName := fmt.Sprintf("_acme-challenge.m%d", seq)
 			if !acmeStyle {
@@ -328,7 +343,7 @@ func TestRoleMatrix(t *testing.T) {
 			}
 
 			acmeStyle := strings.HasPrefix(actor.name, "acme_")
-			for _, tool := range allTenTools {
+			for _, tool := range allTwelveTools {
 				want := actor.inZone[tool]
 				args := makeArgs(tool, "example.com", acmeStyle)
 				res := x.callTool(actor.token, tool, args)

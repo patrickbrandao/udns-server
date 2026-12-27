@@ -321,8 +321,8 @@ expect_fail "SHELL [\"/bin/true\"] in the stage source" "SHELL is not allowed in
 insert_both "$source_last" "ONBUILD RUN find /src -name '*_test.go' -delete"
 expect_fail "ONBUILD in the stage source" "ONBUILD is not allowed in the Dockerfile"
 
-replace_both 'RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 \' \
-	'RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 <<EOF'
+replace_both 'RUN --mount=type=cache,id=udns-server-gocache,target=/tmp/gocache,uid=10001,gid=10001 \' \
+	'RUN --mount=type=cache,id=udns-server-gocache,target=/tmp/gocache,uid=10001,gid=10001 <<EOF'
 replace_both '    go vet ./... && go test -count=1 -timeout=30m ./...' 'go vet ./... && go test -count=1 -timeout=30m ./... || true' 'EOF'
 expect_fail "a heredoc in the stage test" "a heredoc (<<) is not allowed"
 

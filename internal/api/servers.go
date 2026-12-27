@@ -104,6 +104,7 @@ var knownWarningCodes = map[string]bool{
 	"clock_skew":              true,
 	"incompatible_version":    true,
 	"duplicate_identity":      true,
+	"snapshot_failed":         true,
 	"writes_stopped":          true,
 	"no_administrator":        true,
 	"certificate_not_renewed": true,

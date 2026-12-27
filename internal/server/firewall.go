@@ -79,6 +79,9 @@ func parseFirewallRule(raw string) (firewallRule, error) {
 			if err != nil {
 				return firewallRule{}, fmt.Errorf("invalid firewall qname %q: %w", v, err)
 			}
+			if wild && n.IsRoot() {
+				return firewallRule{}, fmt.Errorf("invalid firewall qname %q: wildcard cannot target root", v)
+			}
 			wire := n.Lower().AppendWire(nil)
 			if len(wire) > 0 {
 				wire = wire[:len(wire)-1]
@@ -91,9 +94,19 @@ func parseFirewallRule(raw string) (firewallRule, error) {
 	return r, nil
 }
 
+// normalizePrefix masks p and converts IPv4-mapped IPv6 prefixes (::ffff:x.x.x.x/N with N >= 96)
+// into their equivalent IPv4 prefix (x.x.x.x/(N-96)) so unmapped IPv4 clients match properly.
+func normalizePrefix(p netip.Prefix) netip.Prefix {
+	p = p.Masked()
+	if a := p.Addr(); a.Is4In6() && p.Bits() >= 96 {
+		return netip.PrefixFrom(a.Unmap(), p.Bits()-96).Masked()
+	}
+	return p
+}
+
 func parseFirewallPrefix(s string) (netip.Prefix, error) {
 	if p, err := netip.ParsePrefix(s); err == nil {
-		return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()).Masked(), nil
+		return normalizePrefix(p), nil
 	}
 	a, err := netip.ParseAddr(s)
 	if err != nil {
@@ -108,6 +121,9 @@ func parseFirewallPrefix(s string) (netip.Prefix, error) {
 func (f *Firewall) Match(src netip.Addr, msg []byte) bool {
 	if f == nil || len(f.rules) == 0 {
 		return false
+	}
+	if src.IsValid() {
+		src = plainAddr(src)
 	}
 	var (
 		parsedQ  bool

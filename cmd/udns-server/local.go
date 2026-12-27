@@ -46,10 +46,15 @@ const (
 	localBackupRestoreZone = "/backup/restore-zone"
 	localZoneResync        = "/zone/resync"
 	localZoneNotify        = "/zone/notify"
+	localZoneImport        = "/zone/import"
+	localZoneExport        = "/zone/export"
+	localZoneMem           = "/zone/mem"
 	localTime              = 30 * time.Second
 	backupLocalTime        = 5 * time.Minute
+	maxZoneActionTimeout   = 10 * time.Minute
 	maxLocal               = 16 << 10
-	maxLocalReply          = 1 << 20
+	maxZoneLocal           = 4 << 20
+	maxLocalReply          = 4 << 20
 	maxSwitchHours         = 72
 )
 
@@ -218,7 +223,12 @@ func (s *server) startLocal(context.Context) error {
 			http.Error(w, "invalid zone resync request", http.StatusBadRequest)
 			return
 		}
-		res := s.handleZoneResyncLocal(r.Context(), req.Zone)
+		reqTimeout := zoneActionTimeout(req.TimeoutMS)
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Now().Add(reqTimeout + time.Second))
+		actionCtx, cancel := context.WithTimeout(r.Context(), reqTimeout)
+		defer cancel()
+		res := s.handleZoneResyncLocal(actionCtx, req.Zone)
 		writeLocalJSON(w, s.logger, "zone resync", res)
 	})
 	mux.HandleFunc("POST "+localZoneNotify, func(w http.ResponseWriter, r *http.Request) {
@@ -227,8 +237,51 @@ func (s *server) startLocal(context.Context) error {
 			http.Error(w, "invalid zone notify request", http.StatusBadRequest)
 			return
 		}
-		res := s.handleZoneNotifyLocal(r.Context(), req.Zone)
+		reqTimeout := zoneActionTimeout(req.TimeoutMS)
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Now().Add(reqTimeout + time.Second))
+		actionCtx, cancel := context.WithTimeout(r.Context(), reqTimeout)
+		defer cancel()
+		res := s.handleZoneNotifyLocal(actionCtx, req.Zone)
 		writeLocalJSON(w, s.logger, "zone notify", res)
+	})
+	mux.HandleFunc("POST "+localZoneImport, func(w http.ResponseWriter, r *http.Request) {
+		var req zoneImportRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxZoneLocal)).Decode(&req); err != nil {
+			http.Error(w, "invalid zone import request", http.StatusBadRequest)
+			return
+		}
+		res := importZoneIntoStore(r.Context(), s.db, req)
+		writeLocalJSON(w, s.logger, "zone import", res)
+	})
+	mux.HandleFunc("POST "+localZoneExport, func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Now().Add(backupLocalTime))
+		var req zoneActionRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxLocal)).Decode(&req); err != nil {
+			http.Error(w, "invalid zone export request", http.StatusBadRequest)
+			return
+		}
+		zoneName, data, status, errMsg := exportZoneBytesFromStore(r.Context(), s.db, req.Zone)
+		if errMsg != "" {
+			http.Error(w, errMsg, status)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("X-UDNS-Zone", zoneName)
+		w.WriteHeader(http.StatusOK)
+		if _, err := w.Write(data); err != nil && s.logger != nil {
+			s.logger.Warn("the answer did not reach local CLI command", ulog.String("command", "zone export"), ulog.Err(err))
+		}
+	})
+	mux.HandleFunc("POST "+localZoneMem, func(w http.ResponseWriter, r *http.Request) {
+		var req zoneMemRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxLocal)).Decode(&req); err != nil {
+			http.Error(w, "invalid zone mem request", http.StatusBadRequest)
+			return
+		}
+		res := zoneMemFromStore(s.db, req)
+		writeLocalJSON(w, s.logger, "zone mem", res)
 	})
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: localTime, ReadTimeout: localTime, WriteTimeout: localTime, MaxHeaderBytes: maxLocal,
 		ErrorLog: stdlog.New(newHTTPErrorLog(s.logger, "local socket"), "", 0)}
@@ -384,19 +437,21 @@ func askLocal(ctx context.Context, socket, user string) (result resetResult, err
 	return result, err
 }
 
-// localDoJSON performs one JSON HTTP request over the local Unix socket.
-func localDoJSON(ctx context.Context, socket, method, path string, reqBody, respOut any) error {
+// localDoRaw performs one HTTP request with an optional JSON body over the local Unix socket
+// and returns the raw *http.Response so streaming commands (such as zone export) are not
+// truncated by maxLocalReply. The caller must close the returned response body.
+func localDoRaw(ctx context.Context, socket, method, path string, reqBody any) (*http.Response, error) {
 	var body io.Reader = http.NoBody
 	if reqBody != nil {
 		raw, err := json.Marshal(reqBody)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		body = bytes.NewReader(raw)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, "http://localhost"+path, body)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -409,7 +464,12 @@ func localDoJSON(ctx context.Context, socket, method, path string, reqBody, resp
 			return d.DialContext(ctx, "unix", socket)
 		},
 	}}
-	answer, err := client.Do(req)
+	return client.Do(req)
+}
+
+// localDoJSON performs one JSON HTTP request over the local Unix socket.
+func localDoJSON(ctx context.Context, socket, method, path string, reqBody, respOut any) error {
+	answer, err := localDoRaw(ctx, socket, method, path, reqBody)
 	if err != nil {
 		return err
 	}

@@ -15,7 +15,7 @@ accounts and group membership.
 | `udns.db` | the database |
 | `udns.db-wal`, `udns.db-shm` | latest changes, not yet in `udns.db`, and their index; part of the database while the server runs and after a crash, gone after a clean stop |
 | `master.key` | master key: 64 hexadecimal digits and a line feed |
-| `udns.sock` | local administration socket for [CLI](cli.md) commands (`status`, `healthcheck`, `admin reset-password`, `server remove`, `query-log`, `debug`, `backup create`, `backup restore --zone`), only while the server runs; not part of a backup |
+| `udns.sock` | local administration socket for [CLI](cli.md) commands (`status`, `healthcheck`, `admin reset-password`, `server remove`, `query-log`, `debug`, `backup create`, `backup restore --zone`, `zone import`, `zone export`, `zone mem`, `zone resync`, `zone notify`), only while the server runs; not part of a backup |
 | `udns.db.schema-<n>` | copy of the database made before a migration from schema version `n` |
 
 All of them belong to the service user, with mode 0600. When the server starts and finds one of them open to other
@@ -61,9 +61,17 @@ look before making it again.
 ## Changes, versions and batches
 
 Every change, from any interface, is made in a batch: from 1 to 1000 items and at most 1 MB, counting the previous
-values. An item alone has at most 511 KB, so that an edit of it always fits. All of a batch is written, or nothing. Each
-item has a version of its own: a zone (or named [view](views.md)), a set of records with the same name and type (per view), an account, a permission, a token,
-a key, a server.
+values. An item alone has at most 511 KB (including any optional per-RRset metadata and private part), so that an edit
+of it always fits. All of a batch is written, or nothing. Each item has a version of its own: a zone (or named
+[view](views.md)), a set of records with the same name and type (per view, together with its optional `disabled`,
+`comment`, `expires_at`, `auto_hints` and `weights` metadata), an account, a permission, a token, a key, a server.
+Because per-RRset metadata lives on its own `KindRRset` item (`rrset.meta`, schema version 8) rather than inside
+`KindZone`, concurrent edits to different records or zone options never overwrite each other, record edits never change
+`Zone.version`, batches and zone imports keep the full 1000-RRset capacity, zones with thousands of annotated records
+never hit the 511 KB item cap, history restores and `DNS UPDATE` never leave phantom metadata behind, and single-record
+changes keep incremental zone patching and IXFR diff chains intact. Existing databases migrate legacy
+`ZoneData.RRsetMeta` entries automatically on startup, and peers running the previous minor release remain
+wire-compatible during rolling upgrades.
 
 A version is the time of the change, a counter and the identity of the server that made it, and it is always newer than
 any version that this server has seen. So a server whose clock is wrong does not make later changes be ignored, but keep
@@ -118,8 +126,10 @@ the oldest ones leave, the result of the batch or of the edit says which item it
 back from the batches kept once there is room. It means that a server of the group has a defect: the author and the
 origin in the history of the item tell which one.
 
-The serial of the SOA record is the time of the newest version of the zone, in seconds since 1970. It never goes back,
-also after the zone is deleted and created again. The one typed in the record is ignored.
+In Primary and Catalog zones, the serial of the SOA record is monotonic: `max(unix_seconds, previous_serial + 1)`
+modulo 2^32 (RFC 1982 arithmetic), so rapid edits within the same second still advance the serial and it never goes
+back even after the zone is deleted and created again; the serial typed in the record is ignored. In Secondary and
+Secondary Catalog zones, the SOA serial comes directly from the upstream Primary.
 
 Names are kept in lower case.
 
@@ -246,7 +256,7 @@ server that has the same batches. A zone that has keys is signed, whatever the s
 | `unsigned` | none: the zone has no keys |
 | `awaiting_ds` | `publish_ds`: publish the DS at the registrar |
 | `active` | none |
-| `rolling` | `replace_ds`: replace the DS of the old key; then `wait_ds_ttl` |
+| `rolling` | `replace_ds`: replace the DS of the old key, then `wait_ds_ttl` (for algorithm rollovers: `wait_alg_sig`, `replace_ds`, `wait_ds_ttl`, then `wait_alg_retire`) |
 | `disabling` | `remove_ds`: remove the DS at the registrar; then `wait_ds_ttl` |
 
 The state says from when each step may be taken: once the resolvers have forgotten what the zone answered before the new
@@ -379,7 +389,30 @@ Before the first one, the server copies the database to `udns.db.schema-<n>`, wh
 migrations succeed, two copies are kept: this one and, of the others, the one with the highest `n`. The dates of the files
 do not matter.
 
-An older program refuses a database of a newer version. To go back to it:
+An older program refuses a database of a newer version (`ErrNewerSchema`). How to roll back depends on whether the
+server belongs to a synchronized multi-node group (`D-0066`):
+
+### Roll back one server in a multi-node group (recommended)
+
+**Do not** restore `udns.db.schema-<n>` on a single member of an active multi-node group. The pre-migration copy keeps
+the previous `ServerID` and sequence counters (`origin.highest`), while the upgraded binary already replicated at least
+one newer batch (including its automatic `Software` registration batch) to peers; reusing the same `ServerID` and
+sequence numbers causes `ErrSequence` / `duplicate_identity` warnings and loses post-rollback edits.
+
+Instead, rejoin the server cleanly (neighboring minor versions synchronize in both directions per `D-0034`):
+
+1. Stop the server.
+2. Remove `udns.db`, `udns.db-wal` and `udns.db-shm` (or switch to a clean data folder while keeping your configuration
+   and `sync.group_secret`).
+3. On a healthy peer (via Web UI, API or CLI), remove the old server identity from the group list.
+4. Start the older program. It draws a fresh `ServerID`, enters `waiting`, and receives the up-to-date snapshot from
+   healthy peers with **zero lost edits**.
+
+### Roll back a standalone server (or the entire group simultaneously)
+
+Only when running a **single standalone server** (no peers) or when rolling back **every server in the group at the
+same time** before any peer keeps newer batches (if only one node survives to form a new group, restore an encrypted
+backup with `backup restore --new-group` instead so it gets a fresh `ServerID`):
 
 1. Stop the server.
 2. Move `udns.db`, `udns.db-wal` and `udns.db-shm` out of the data folder. Leaving `udns.db-wal` behind would mix changes
@@ -389,15 +422,19 @@ An older program refuses a database of a newer version. To go back to it:
 
 ## Retention and local operational logs
 
-In addition to synchronized DNS and access data, the database keeps three local-only tables introduced in schema version 6:
+In addition to synchronized DNS and access data, the database keeps local-only tables that are never synchronized across peers:
 
-- `audit_log`: administrative and security actions on accounts, keys, zones and servers (reverse-paginated, filterable by account, kept for 1 year by default via `retention.audit`).
-- `access_log`: API request records without request bodies (reverse-paginated, filterable by account, kept for 1 year by default via `retention.access`).
-- `local_switch`: server-local switches (`query_log` and `debug`) with optimistic versions and mandatory deadlines up to 72 hours. Because the deadline is persisted, a timed switch turns itself off automatically even after a process restart.
+- `audit_log` (schema version 6): administrative and security actions on accounts, keys, zones and servers (reverse-paginated, filterable by account, kept for 1 year by default via `retention.audit`).
+- `access_log` (schema version 6): HTTP API and MCP request records without request bodies (reverse-paginated, filterable by account, kept for 1 year by default via `retention.access` or up to a fixed FIFO safety cap of `1,000,000` rows, whichever comes first).
+- `local_switch` (schema version 6): server-local switches (`query_log` and `debug`) with optimistic versions and mandatory deadlines up to 72 hours. Because the deadline is persisted, a timed switch turns itself off automatically even after a process restart.
+- `local_zone_serial` (schema version 7): strictly monotonic local SOA serial per `primary` and `catalog` zone.
+- `local_ixfr_diff` (schema version 7): local IXFR diff history per `primary` and `catalog` zone, pruned after `max(SOA.Refresh + SOA.Retry + 300s, retention.ixfr_min)`.
+- `local_secondary_state` (schema version 7): local operational state and SOA timers (`serial`, `state`, `last_refresh`, `last_attempt`, `next_refresh`, `expire_at`, `last_error`, `zonemd_status`, `owner_catalog`, `catalog_uid`) for `secondary` and `secondary_catalog` zones.
+- `local_secondary_rrset` (schema version 7; updated in schema version 9 to key by `(zone, owner, rrtype, covered_type)` so `RRSIG` sets preserve distinct per-covered-type TTLs and 32 KiB budgets): local transferred RRsets for `secondary` and `secondary_catalog` zones.
 
 Per-zone query logging (`query_log_enabled` and optional `query_log_until`) is stored inside the synchronized zone item (`KindZone`), so turning it on or off for a zone replicates across the group while still expiring automatically by the local clock when a deadline is set.
 
-Local tables (`audit_log`, `access_log`, `local_switch`, `dnssec_wait`) are never synchronized and are excluded from snapshots and backups. When restoring a backup into a new group (`--new-group`), the store assigns a fresh server identity, clears the group identity, removes old server records and local operational logs, and preserves all zones, records, DNSSEC keys (keeping the same DS), accounts, permissions, tokens and TSIG keys.
+Local tables (`audit_log`, `access_log`, `local_switch`, `dnssec_wait`, `local_zone_serial`, `local_ixfr_diff`, `local_secondary_state`, `local_secondary_rrset`) are never synchronized and are excluded from snapshots and backups. When restoring a backup into a new group (`--new-group`), the store assigns a fresh server identity, clears the group identity, removes old server records and local operational logs, and preserves all zones, records, DNSSEC keys (keeping the same DS), accounts, permissions, tokens and TSIG keys.
 
 ### Daily purge
 
@@ -409,7 +446,8 @@ Each server runs a local retention purge once per day at a startup-drawn random 
 | Dropped RRsets of deleted zones | 90 days after deletion (`retention.history`) | Local history table `dropped_rrset` |
 | `_acme-challenge` TXT history changes | 7 days (`retention.acme_history`) | Removed from history after peer confirmation and `retention.sync_min`; live records stay |
 | Audit log (`audit_log`) | 365 days (`retention.audit`) | Local only |
-| Access log (`access_log`) | 365 days (`retention.access`) | Local only |
+| Access log (`access_log`) | 365 days (`retention.access`) or `1,000,000` rows (FIFO) | Local only; fixed `1,000,000`-row safety cap purges oldest rows first |
+| Local IXFR diff history (`local_ixfr_diff`) | `max(SOA.Refresh + SOA.Retry + 300s, retention.ixfr_min)` (`retention.ixfr_min` default `24h`) | Local only |
 | Sync batches, deletion markers (tombstones) and reserves | 7 days (`retention.sync_min`) | Only removed after all active peers in `KindServer` confirm (and reserves never outlive their owner's deletion marker) |
 | Diagnostic profiles (`profiles/`) | 7 days (`retention.profiles`) | Regular files only; symbolic links are never followed |
 | Temporary files (`tmp/`, `profiles/`, `acme/`, `backups/` and `data_dir` root; `*.tmp` and `.*.tmp.*`) | 24 hours (fixed) | Regular files only; symbolic links are never followed |

@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -799,4 +800,370 @@ func TestBackupRejectsFIFOAndSymlinkWithoutBlocking(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestAudit017CreateBytesEnforcesSizeLimitsSymmetrically(t *testing.T) {
+	ctx := context.Background()
+	st, _, _ := newPopulatedStore(t)
+	key := testKey(t, 0x91)
+	now := time.Date(2026, 12, 25, 3, 0, 0, 0, time.UTC)
+
+	// Export baseline snapshot to measure exact decompressed and sealed byte sizes.
+	var chunks []store.SnapshotChunk
+	if err := st.ExportSnapshot(ctx, func(c store.SnapshotChunk) error {
+		chunks = append(chunks, c)
+		return nil
+	}); err != nil {
+		t.Fatalf("ExportSnapshot: %v", err)
+	}
+	framed, err := encodeChunks(chunks)
+	if err != nil {
+		t.Fatalf("encodeChunks: %v", err)
+	}
+	baselineBlob, _, err := CreateBytes(ctx, st, "ns1", key, now)
+	if err != nil {
+		t.Fatalf("baseline CreateBytes: %v", err)
+	}
+	exactPlain := int64(len(framed))
+	exactSealed := int64(len(baselineBlob))
+
+	origDecomp := maxBackupDecompressedSize
+	origFile := maxBackupFileSize
+	t.Cleanup(func() {
+		maxBackupDecompressedSize = origDecomp
+		maxBackupFileSize = origFile
+	})
+
+	// 1. Decompressed limit exact boundary: limit == exactPlain succeeds and verifies;
+	// limit == exactPlain - 1 fails with ErrPayloadTooLarge.
+	maxBackupDecompressedSize = exactPlain
+	blobAtPlainLimit, _, err := CreateBytes(ctx, st, "ns1", key, now)
+	if err != nil {
+		t.Fatalf("CreateBytes at exact decompressed limit (%d): %v", exactPlain, err)
+	}
+	if _, err := VerifyBytes(blobAtPlainLimit, key); err != nil {
+		t.Fatalf("VerifyBytes at exact decompressed limit: %v", err)
+	}
+
+	maxBackupDecompressedSize = exactPlain - 1
+	if _, _, err := CreateBytes(ctx, st, "ns1", key, now); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("CreateBytes above decompressed limit (%d > %d) err = %v, want ErrPayloadTooLarge", exactPlain, exactPlain-1, err)
+	}
+	// Tiny limit (below 4-byte chunk count header) also fails immediately with ErrPayloadTooLarge.
+	maxBackupDecompressedSize = 2
+	if _, _, err := CreateBytes(ctx, st, "ns1", key, now); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("CreateBytes with limit=2 err = %v, want ErrPayloadTooLarge", err)
+	}
+	maxBackupDecompressedSize = origDecomp
+
+	// 2. Encrypted file limit exact boundary: limit == exactSealed succeeds and verifies;
+	// limit == exactSealed - 1 fails with ErrPayloadTooLarge.
+	maxBackupFileSize = exactSealed
+	blobAtFileLimit, _, err := CreateBytes(ctx, st, "ns1", key, now)
+	if err != nil {
+		t.Fatalf("CreateBytes at exact file limit (%d): %v", exactSealed, err)
+	}
+	if _, err := VerifyBytes(blobAtFileLimit, key); err != nil {
+		t.Fatalf("VerifyBytes at exact file limit: %v", err)
+	}
+
+	maxBackupFileSize = exactSealed - 1
+	if _, _, err := CreateBytes(ctx, st, "ns1", key, now); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("CreateBytes above file limit (%d > %d) err = %v, want ErrPayloadTooLarge", exactSealed, exactSealed-1, err)
+	}
+}
+
+func assertNoTmpFilesInDir(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", dir, err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Fatalf("unexpected leftover staging file %s in %s", e.Name(), dir)
+		}
+	}
+}
+
+// Regression for task 057: proves CreateBytes streams through SnapshotSpool, aborts
+// ExportSnapshot on the exact chunk that exceeds maxBackupDecompressedSize without
+// reading the remaining chunks, preserves the 128 MiB default limits, wipes secrets on
+// error/panic paths, leaves 0 .tmp files in data_dir/tmp/, and never mutates caller data.
+func TestCreateBytesAbortsExportEarlyOnDecompressedLimit(t *testing.T) {
+	ctx := context.Background()
+	if maxBackupDecompressedSize != 128<<20 || maxBackupFileSize != 128<<20 {
+		t.Fatalf("default limits = (%d, %d), want (128 MiB, 128 MiB)", maxBackupDecompressedSize, maxBackupFileSize)
+	}
+
+	dir := t.TempDir()
+	st, err := store.Open(ctx, dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	z := "early-abort.test."
+	zn := mustName(t, z)
+	zk := store.ZoneKey(zn)
+	if _, err := st.Commit(ctx, store.Edit{
+		Author: "alice",
+		Source: store.SourceCLI,
+		Items: []store.EditItem{
+			{Key: zk, Value: store.Value{Data: []byte(`{}`)}},
+			{Key: store.RRsetKey(zn, zn, dns.TypeSOA), Value: store.Value{RRset: mustRRset(t, z, dns.TypeSOA, 3600, "ns1.early-abort.test. hostmaster.early-abort.test. 0 7200 3600 1209600 300")}},
+			{Key: store.RRsetKey(zn, zn, dns.TypeNS), Value: store.Value{RRset: mustRRset(t, z, dns.TypeNS, 3600, "ns1.early-abort.test.")}},
+			{Key: store.Key{Kind: store.KindAccount, Account: "alice"}, Value: store.Value{Data: []byte(`{"role":"admin"}`)}, Private: store.Private("early-abort-account-secret-057")},
+			{Key: store.Key{Kind: store.KindTSIGKey, Zone: zn, Account: "alice", ID: "k1"}, Value: store.Value{Data: []byte(`{"alg":"hmac-sha256"}`)}, Private: store.Private("early-abort-tsig-secret-057")},
+		},
+	}); err != nil {
+		t.Fatalf("seed zone: %v", err)
+	}
+
+	// Populate ~2.5 MiB of RRsets (~5+ MiB with history batches) across 8 commits so
+	// ExportSnapshot emits at least 5 real 1 MiB-budgeted chunks.
+	const numRRsets = 80
+	const recsPerRRset = 100
+	pad := strings.Repeat("a", 230)
+	for start := 0; start < numRRsets; start += 10 {
+		var batch []store.EditItem
+		for i := start; i < start+10; i++ {
+			owner := fmt.Sprintf("rec%03d.%s", i, z)
+			texts := make([]string, recsPerRRset)
+			for j := range recsPerRRset {
+				texts[j] = fmt.Sprintf(`"%03d-%03d-%s"`, i, j, pad)
+			}
+			batch = append(batch, store.EditItem{
+				Key:   store.RRsetKey(zn, mustName(t, owner), dns.TypeTXT),
+				Value: store.Value{RRset: mustRRset(t, owner, dns.TypeTXT, 300, texts...)},
+			})
+		}
+		if _, err := st.Commit(ctx, store.Edit{Author: "alice", Source: store.SourceCLI, Items: batch}); err != nil {
+			t.Fatalf("commit batch %d: %v", start, err)
+		}
+	}
+
+	// Measure per-chunk framed sizes from a full ExportSnapshot.
+	var chunkFrameSizes []int64
+	if err := st.ExportSnapshot(ctx, func(c store.SnapshotChunk) error {
+		defer store.ClearSnapshotChunk(&c)
+		raw, merr := store.MarshalWireSnapshot(c)
+		if merr != nil {
+			return merr
+		}
+		defer clear(raw)
+		chunkFrameSizes = append(chunkFrameSizes, 4+int64(len(raw)))
+		return nil
+	}); err != nil {
+		t.Fatalf("baseline ExportSnapshot: %v", err)
+	}
+	totalChunks := len(chunkFrameSizes)
+	if totalChunks < 5 {
+		t.Fatalf("expected >= 5 snapshot chunks to verify early abort, got %d", totalChunks)
+	}
+
+	key := testKey(t, 0x57)
+	now := time.Date(2026, 12, 26, 3, 0, 0, 0, time.UTC)
+
+	// Allow chunks 0 and 1, but set limit to 1 byte below chunk 2's cumulative framed size.
+	origDecomp := maxBackupDecompressedSize
+	origHook := createBytesOnChunk
+	t.Cleanup(func() {
+		maxBackupDecompressedSize = origDecomp
+		createBytesOnChunk = origHook
+	})
+
+	limitBeforeChunk2 := int64(4) + chunkFrameSizes[0] + chunkFrameSizes[1] + chunkFrameSizes[2] - 1
+	maxBackupDecompressedSize = limitBeforeChunk2
+
+	var seenSeqs []int
+	createBytesOnChunk = func(seq int) {
+		seenSeqs = append(seenSeqs, seq)
+	}
+
+	_, _, err = CreateBytes(ctx, st, "ns1", key, now)
+	if !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("CreateBytes over decompressed limit err = %v, want ErrPayloadTooLarge", err)
+	}
+	if len(seenSeqs) != 3 || seenSeqs[0] != 0 || seenSeqs[1] != 1 || seenSeqs[2] != 2 {
+		t.Fatalf("ExportSnapshot did not abort on chunk 2: seenSeqs=%v (totalChunks=%d)", seenSeqs, totalChunks)
+	}
+	assertNoTmpFilesInDir(t, filepath.Join(dir, "tmp"))
+
+	// Restore limit: full CreateBytes succeeds, visits all chunks, leaves 0 .tmp files,
+	// and produces FormatVersion=1 output that VerifyBytes/ReadBackupBytes read without mutating input.
+	maxBackupDecompressedSize = origDecomp
+	seenSeqs = nil
+	blob, hdr, err := CreateBytes(ctx, st, "ns1", key, now)
+	if err != nil {
+		t.Fatalf("CreateBytes(full): %v", err)
+	}
+	if len(seenSeqs) != totalChunks {
+		t.Fatalf("full CreateBytes saw %d chunks, want %d", len(seenSeqs), totalChunks)
+	}
+	if hdr.FormatVersion != FormatVersion {
+		t.Fatalf("FormatVersion = %d, want %d", hdr.FormatVersion, FormatVersion)
+	}
+	assertNoTmpFilesInDir(t, filepath.Join(dir, "tmp"))
+
+	blobCopy := bytes.Clone(blob)
+	info, err := VerifyBytes(blob, key)
+	if err != nil {
+		t.Fatalf("VerifyBytes: %v", err)
+	}
+	if !bytes.Equal(blob, blobCopy) {
+		t.Fatal("VerifyBytes mutated caller data slice")
+	}
+	if info.ChunkCount != totalChunks || info.Zones != 1 || info.Accounts != 1 || info.RRsets < numRRsets {
+		t.Fatalf("unexpected VerifyResult: %+v", info)
+	}
+
+	decoded, err := ReadBackupBytes(blob, key)
+	if err != nil {
+		t.Fatalf("ReadBackupBytes: %v", err)
+	}
+	defer ClearDecodedBackup(decoded)
+	if !bytes.Equal(blob, blobCopy) {
+		t.Fatal("ReadBackupBytes mutated caller data slice")
+	}
+	if len(decoded.Chunks) != totalChunks {
+		t.Fatalf("ReadBackupBytes chunks = %d, want %d", len(decoded.Chunks), totalChunks)
+	}
+
+	// Verify decodeChunksStream wipes per-chunk secrets on success, callback error, panic,
+	// and validation failure (D-0064).
+	t.Run("streaming_decode_secret_hygiene", func(t *testing.T) {
+		framed, err := encodeChunks(decoded.Chunks)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Success path: every chunk's Private slice is zeroed immediately after callback returns.
+		var prevPriv []byte
+		var allPrivs [][]byte
+		if _, err := decodeChunksStream(bytes.NewReader(framed), int64(len(framed)), func(c store.SnapshotChunk) error {
+			if len(prevPriv) > 0 {
+				for i, b := range prevPriv {
+					if b != 0 {
+						t.Fatalf("previous chunk Private[%d] = %d, want 0 before next chunk", i, b)
+					}
+				}
+			}
+			for _, it := range c.Items {
+				if len(it.Private) > 0 {
+					prevPriv = it.Private
+					allPrivs = append(allPrivs, it.Private)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("decodeChunksStream(ok): %v", err)
+		}
+		if len(allPrivs) < 2 {
+			t.Fatalf("expected >= 2 Private items in snapshot, got %d", len(allPrivs))
+		}
+		for idx, p := range allPrivs {
+			for i, b := range p {
+				if b != 0 {
+					t.Fatalf("ok path Private[%d][%d] = %d, want 0", idx, i, b)
+				}
+			}
+		}
+
+		// 2. Callback error path zeroes chunk secrets immediately.
+		sentinel := errors.New("stop-stream")
+		var errPriv []byte
+		if _, err := decodeChunksStream(bytes.NewReader(framed), int64(len(framed)), func(c store.SnapshotChunk) error {
+			for _, it := range c.Items {
+				if len(it.Private) > 0 {
+					errPriv = it.Private
+					return sentinel
+				}
+			}
+			return nil
+		}); !errors.Is(err, sentinel) {
+			t.Fatalf("decodeChunksStream(error) = %v, want sentinel", err)
+		}
+		if len(errPriv) == 0 {
+			t.Fatal("expected to capture Private on error path")
+		}
+		for i, b := range errPriv {
+			if b != 0 {
+				t.Fatalf("error path Private[%d] = %d, want 0", i, b)
+			}
+		}
+
+		// 3. Callback panic path still zeroes chunk secrets.
+		var panicPriv []byte
+		func() {
+			defer func() { _ = recover() }()
+			_, _ = decodeChunksStream(bytes.NewReader(framed), int64(len(framed)), func(c store.SnapshotChunk) error {
+				for _, it := range c.Items {
+					if len(it.Private) > 0 {
+						panicPriv = it.Private
+						panic("boom-decode-stream")
+					}
+				}
+				return nil
+			})
+		}()
+		if len(panicPriv) == 0 {
+			t.Fatal("expected to capture Private on panic path")
+		}
+		for i, b := range panicPriv {
+			if b != 0 {
+				t.Fatalf("panic path Private[%d] = %d, want 0", i, b)
+			}
+		}
+
+		// 4. ReadBackupBytes/decodeChunksFrom clears earlier chunks when a later chunk fails validation.
+		dupKey := store.Key{Kind: store.KindAccount, Account: "alice"}
+		dupChunk0 := store.SnapshotChunk{
+			Seq:   0,
+			Start: true,
+			Items: []store.SnapshotItem{{
+				Key:     dupKey,
+				Version: store.Version{Time: 1, Server: 1},
+				Value:   store.Value{Data: []byte(`{"role":"admin"}`)},
+				Private: store.Private("secret-in-chunk-0"),
+			}},
+		}
+		dupChunk1 := store.SnapshotChunk{
+			Seq: 1,
+			End: true,
+			Items: []store.SnapshotItem{{
+				Key:     dupKey,
+				Version: store.Version{Time: 1, Server: 1},
+				Value:   store.Value{Data: []byte(`{"role":"admin"}`)},
+				Private: store.Private("secret-in-chunk-1"),
+			}},
+		}
+		badFramed, err := encodeChunks([]store.SnapshotChunk{dupChunk0, dupChunk1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := decodeChunks(badFramed); !errors.Is(err, ErrCorruptPayload) {
+			t.Fatalf("duplicate chunk decode err = %v, want ErrCorruptPayload", err)
+		}
+
+		// 5. readBackupFile edge cases: 0-byte file, exact size, and truncated large frame guard.
+		emptyPath := filepath.Join(t.TempDir(), "empty.udnsbak")
+		if err := os.WriteFile(emptyPath, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gotEmpty, err := readBackupFile(emptyPath)
+		if err != nil || len(gotEmpty) != 0 {
+			t.Fatalf("readBackupFile(empty) = (%d, %v), want (0, nil)", len(gotEmpty), err)
+		}
+		// Claiming a 200 KiB frame on a 12-byte reader triggers readFrameInto's 64 KiB probe guard cleanly.
+		bigClaim := make([]byte, 12)
+		binary.BigEndian.PutUint32(bigClaim[0:4], 1)
+		binary.BigEndian.PutUint32(bigClaim[4:8], 200<<10)
+		if _, _, err := decodeChunks(bigClaim); !errors.Is(err, ErrCorruptPayload) {
+			t.Fatalf("truncated 200 KiB frame err = %v, want ErrCorruptPayload", err)
+		}
+	})
 }

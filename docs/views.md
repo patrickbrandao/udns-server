@@ -6,7 +6,7 @@ Named views and their record overrides are stored in SQLite and synchronized acr
 
 ## How a view is chosen
 
-When a DNS query arrives (over UDP, TCP, DoT, or DoH) for a hosted zone:
+When a DNS query arrives (over UDP, TCP, DoT, DoH, or DoQ) for a hosted zone:
 
 1. Named views of the zone are evaluated in ascending order of `priority` (`1` to `10000`). Ties break alphabetically by view `name`.
 2. A view may list CIDR `networks`, ISO 3166-1 alpha-2 `countries`, or both. Matching **either** one network prefix **or** one country code selects that view.
@@ -34,8 +34,8 @@ By default, view matching uses the **source IP address of the DNS query**:
 Administrators can opt in to **EDNS Client Subnet (RFC 7871)** per zone (`PUT /api/v1/zones/{zone}/ecs` with `{"enabled": true}`; default `false`):
 
 - **Privacy truncation:** Incoming ECS prefixes are truncated to at most `/24` for IPv4 and `/56` for IPv6 before view matching and before logging.
-- **Private split-horizon protection:** Views marked `private: true` **never** evaluate ECS — they are always matched strictly against the transport source IP, preventing external resolvers from spoofing internal views via ECS. When a private view matches, the server returns `SCOPE PREFIX-LENGTH = 0`.
-- **SCOPE calculation:** Public views return `SCOPE PREFIX-LENGTH = min(effective_prefix, matched_cidr_or_mmdb_prefix)`. When a query sends `SOURCE PREFIX-LENGTH = 0`, ECS is not applied and the server echoes `SCOPE = 0`.
+- **Private split-horizon protection:** Views marked `private: true` **never** evaluate ECS — they are always matched strictly against the transport source IP, preventing external resolvers from spoofing internal views via ECS. When a private view matches, the server never leaks the private view's own network or country granularity via `SCOPE`, returning the shortest distinguishing prefix across any higher-priority public views (or `SCOPE PREFIX-LENGTH = 0` when no higher-priority public view sits above it).
+- **SCOPE calculation:** Public views compute `SCOPE PREFIX-LENGTH` according to RFC 7871 §7.3.1, capped at the `/24` (IPv4) / `/56` (IPv6) privacy ceiling (`max_priv`): CIDR rules and MMDB entries narrower than `max_priv` (`/25`–`/32` IPv4 or `/57`–`/128` IPv6) never match via ECS (preventing privacy truncation from falsely matching a narrower subnet), while still contributing to `SCOPE` up to `/24` or `/56`; when the truncated ECS address falls inside a public view narrower than `SOURCE` (`SOURCE < prefix_len <= max_priv`), that public view matches and returns `SCOPE >= prefix_len` (`SCOPE > SOURCE`, per RFC 7871 §7.3.1) rather than poisoning its cache with a lower-priority or default-view answer; a matched public view combines its matched CIDR or MMDB prefix length with the shortest prefix distinguishing it from all higher-priority public views (`max`); and default-view fallback computes the shortest distinguishing prefix across all public views (including unmapped MMDB tree depths). When a query sends `SOURCE PREFIX-LENGTH = 0`, ECS is not applied and the server echoes `SCOPE = 0`.
 - **RRL and DNSSEC:** Response Rate Limiting always counts strictly the transport source IP (never ECS). DNSSEC remains pre-signed per view with the zone's single CSK.
 - **Query logging:** When query logging and zone ECS are both active and a query carries a non-zero ECS option, the truncated prefix is recorded in the conditional `ecs` field of `query.log`.
 
@@ -77,13 +77,13 @@ When DNSSEC is enabled on a zone, every named view is signed with the **same zon
 | View name | `[a-z0-9][a-z0-9_-]{0,62}`, never `default` |
 | Named views per zone | up to `32` |
 | `priority` | integer `1` to `10000` (lower wins) |
-| `networks` per view | up to `1000` IPv4 or IPv6 CIDR prefixes |
+| `networks` per view | up to `1000` IPv4 or IPv6 CIDR prefixes (IPv4-mapped IPv6 prefixes `::ffff:x.x.x.x/96`–`/128` are canonically normalized to IPv4) |
 | `countries` per view | up to `256` ISO 3166-1 alpha-2 codes |
 | Conditions | at least one network or country required |
 
 ## Managing views through the API
 
-View management follows the same zone permissions as records: `viewer` reads views and overrides, `editor` and `administrator` create, update, and delete them. Tokens restricted to ACME challenges (`acme_only`) are refused with `403 credential_not_accepted` on all view routes and whenever `?view=` is specified, because ACME DNS-01 operates only on the default view.
+View management follows the same zone permissions as records: `viewer` reads views and overrides, `editor` and `administrator` create, update, and delete them. Tokens restricted to ACME challenges (`acme_only`) are refused with `403 credential_not_accepted`, and tokens restricted by granular `rules` are refused with `403 forbidden`, on all view routes and whenever `?view=` is specified, because both operate only on the default view.
 
 Create a view for an internal network:
 

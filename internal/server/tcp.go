@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,7 +18,16 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/log"
 )
 
-const lengthLen = 2 // of the length before each message (RFC 1035, section 4.2.2)
+const (
+	lengthLen = 2 // of the length before each message (RFC 1035, section 4.2.2)
+
+	// TLS record header constants used to pre-validate ClientHello records before entering
+	// dotHandshakeGate (RFC 5246 §6.2.1, RFC 8446 §5.1).
+	tlsRecordHeaderLen = 5
+	tlsRecordHandshake = 0x16
+	tlsRecordMajorSSL3 = 0x03
+	tlsRecordMaxPlain  = 16384
+)
 
 // buffer has a message that came, or an answer to send. It belongs to a single message at a time,
 // from connTable.take to connTable.give, so what is in it does not change while it is in use.
@@ -54,18 +64,18 @@ func newBuffer(class int) *buffer {
 type conn struct {
 	l      *Listener
 	tcp    *net.TCPConn
-	tls    *tls.Conn  // non-nil for DNS over TLS (RFC 7858, specs/018)
-	stream net.Conn   // what carries the messages: tcp, or tls over it
-	peer   netip.Addr // physical TCP peer address (for connTable accounting)
-	source netip.Addr // logical client address (may be updated by PROXY Protocol on plain TCP)
+	tlsCfg *tls.Config // non-nil for DNS over TLS (RFC 7858, specs/018); immutable after admit
+	tls    *tls.Conn   // initialized in handshake once a TLS handshake record arrives
+	stream net.Conn    // what carries the messages: tcp, or tls over it
+	peer   netip.Addr  // physical TCP peer address (for connTable accounting)
+	source netip.Addr  // logical client address (may be updated by PROXY Protocol on plain TCP)
 	port   uint16
 	head   [lengthLen + headerLen]byte
 	// slots has an item for each query until its answer is sent. When it is full, the reading
 	// stops, and TCP makes the client wait.
-	slots            chan struct{}
-	handshakeRelease func()      // releases the dotHandshakeGate slot once handshake finishes or admit aborts
-	handshaking      atomic.Bool // true while TLS handshake is running
-	stopping         atomic.Bool // no more messages are read
+	slots       chan struct{}
+	handshaking atomic.Bool // true while awaiting ClientHello or running TLS handshake
+	stopping    atomic.Bool // no more messages are read
 
 	mu      sync.Mutex
 	answers []job // to send
@@ -74,25 +84,93 @@ type conn struct {
 	xfrWG   sync.WaitGroup // waits for concurrent pipelined/multiplexed XoT transfer goroutines (F16)
 
 	// These are of connTable.
-	place *list.Element // nil when the connection is no longer there
-	held  int
+	place         *list.Element // nil when the connection is no longer there
+	trackedSource netip.Prefix  // source prefix currently accounted in connTable.sources
+	held          int
 }
 
 // lockedFrameWriter writes each XFR response frame atomically under c.writeMu so multiple
 // pipelined/multiplexed XoT transfers on the same TLS connection never interleave mid-message.
+// It enforces a single overall write deadline per transfer without extending it on every frame,
+// and clears the underlying stream's write deadline before releasing c.writeMu.
 type lockedFrameWriter struct {
-	c *conn
+	c        *conn
+	mu       sync.Mutex
+	deadline time.Time
+	writing  bool
+}
+
+func (w *lockedFrameWriter) now() time.Time {
+	if w.c != nil && w.c.l != nil && w.c.l.tuning.now != nil {
+		return w.c.l.tuning.now()
+	}
+	return time.Now()
+}
+
+func (w *lockedFrameWriter) SetWriteDeadline(t time.Time) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.deadline = t
+	if w.writing && !t.IsZero() && !w.now().Before(t) {
+		_ = w.c.stream.SetWriteDeadline(t)
+	}
+	return nil
+}
+
+func (w *lockedFrameWriter) tightenWriteDeadline(t time.Time) {
+	if t.IsZero() {
+		return
+	}
+	w.mu.Lock()
+	if w.deadline.IsZero() || t.Before(w.deadline) {
+		w.deadline = t
+		if w.writing && !w.now().Before(t) {
+			_ = w.c.stream.SetWriteDeadline(t)
+		}
+	}
+	w.mu.Unlock()
 }
 
 func (w *lockedFrameWriter) Write(p []byte) (int, error) {
+	now := w.now()
+	w.mu.Lock()
+	if w.deadline.IsZero() {
+		w.deadline = now.Add(defaultTransferTimeout)
+	}
+	dl := w.deadline
+	w.mu.Unlock()
+	if !now.Before(dl) {
+		return 0, os.ErrDeadlineExceeded
+	}
+
 	w.c.writeMu.Lock()
 	defer w.c.writeMu.Unlock()
-	_ = w.c.stream.SetWriteDeadline(w.c.l.tuning.now().Add(defaultTransferTimeout))
-	return w.c.stream.Write(p)
+
+	now = w.now()
+	w.mu.Lock()
+	if w.deadline.IsZero() {
+		w.deadline = now.Add(defaultTransferTimeout)
+	}
+	dl = w.deadline
+	if !now.Before(dl) {
+		w.mu.Unlock()
+		return 0, os.ErrDeadlineExceeded
+	}
+	w.writing = true
+	_ = w.c.stream.SetWriteDeadline(dl)
+	w.mu.Unlock()
+
+	n, err := w.c.stream.Write(p)
+
+	w.mu.Lock()
+	w.writing = false
+	_ = w.c.stream.SetWriteDeadline(time.Time{})
+	w.mu.Unlock()
+	return n, err
 }
 
 func (c *conn) transport() Transport {
-	if c.tls != nil {
+	if c.tlsCfg != nil || c.tls != nil {
 		return DoT
 	}
 	return TCP
@@ -166,33 +244,19 @@ func (l *Listener) accept(ln acceptor, tlsCfg *tls.Config) {
 	}
 }
 
-// admit starts to read a connection, or closes it at once when its source has too many
-// or when the DoT TLS handshake gate is saturated globally or for its source network.
+// admit starts to read a connection, or closes it at once when its source has too many.
+// For DoT, TLS handshake gating happens inside serve/handshake after the 5-byte TLS record
+// header arrives so silent TCP connections never consume dotHandshakeGate slots.
 func (l *Listener) admit(tcp *net.TCPConn, tlsCfg *tls.Config) {
-	c := &conn{l: l, tcp: tcp, stream: tcp, slots: make(chan struct{}, l.tuning.pipeline)}
+	c := &conn{l: l, tcp: tcp, tlsCfg: tlsCfg, stream: tcp, slots: make(chan struct{}, l.tuning.pipeline)}
 	if a, ok := tcp.RemoteAddr().(*net.TCPAddr); ok {
 		ap := a.AddrPort()
 		c.peer = plainAddr(ap.Addr())
 		c.source = c.peer
 		c.port = ap.Port()
 	}
-	if tlsCfg != nil {
-		if l.dotHandshakeGate != nil {
-			release, ok := l.dotHandshakeGate.acquire(c.source)
-			if !ok {
-				c.abort()
-				return
-			}
-			c.handshakeRelease = release
-		}
-		c.tls = tls.Server(tcp, tlsCfg)
-		c.stream = c.tls
-	}
 	added, evicted := l.conns.add(c)
 	if !added {
-		if c.handshakeRelease != nil {
-			c.handshakeRelease()
-		}
 		c.abort()
 		return
 	}
@@ -206,26 +270,87 @@ func (l *Listener) admit(tcp *net.TCPConn, tlsCfg *tls.Config) {
 	l.producers.Go(c.serve)
 }
 
-// handshake runs the TLS server handshake for a DoT connection with a bounded deadline.
-// When handshake fails, abrupt is true if the failure was due to a timeout or server shutdown
-// (calling for an immediate abort) and false for a TLS protocol rejection (allowing any TLS alert
-// already written to flush cleanly).
-func (c *conn) handshake() (ok, abrupt bool) {
-	if c.handshakeRelease != nil {
-		defer c.handshakeRelease()
-	}
-	c.handshaking.Store(true)
-	defer c.handshaking.Store(false)
-
+// handshakeTimeout returns the effective DoT handshake deadline, shrinking adaptively when
+// connTable (> 50% connections) or dotHandshakeGate (> 50% handshakes) is overloaded.
+func (c *conn) handshakeTimeout() time.Duration {
 	timeout := c.l.tuning.handshake
 	if timeout <= 0 {
 		timeout = c.l.conns.effectiveIdle()
 	}
-	_ = c.tcp.SetDeadline(c.l.tuning.now().Add(timeout))
+	if c.l.conns.overloaded.Load() {
+		if ov := c.l.conns.effectiveIdle(); ov > 0 && ov < timeout {
+			timeout = ov
+		}
+	}
+	if c.l.dotHandshakeGate != nil && c.l.dotHandshakeGate.overloaded() {
+		if ov := c.l.tuning.overloadHandshake; ov > 0 && ov < timeout {
+			timeout = ov
+		}
+	}
+	return timeout
+}
+
+// handshake waits for the initial 5-byte TLS handshake record header inside connTable before
+// acquiring dotHandshakeGate, then runs the TLS server handshake with a bounded adaptive
+// deadline. When handshake fails, abrupt is true if the failure was due to pre-check
+// rejection, gate rejection/preemption, timeout, or server shutdown (calling for an
+// immediate abort) and false for a TLS protocol rejection (allowing any TLS alert already
+// written to flush cleanly).
+func (c *conn) handshake() (ok, abrupt bool) {
+	c.handshaking.Store(true)
+	defer c.handshaking.Store(false)
+
+	now := c.l.tuning.now()
+	deadline := now.Add(c.handshakeTimeout())
+	_ = c.tcp.SetReadDeadline(deadline)
 	if c.stopping.Load() {
 		return false, true
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+
+	// Wait for the 5-byte TLS handshake record header before acquiring dotHandshakeGate so
+	// silent 0-byte TCP connections and non-TLS garbage stay under connTable limits only.
+	var head [tlsRecordHeaderLen]byte
+	if _, err := io.ReadFull(c.tcp, head[:]); err != nil {
+		return false, true
+	}
+	if c.stopping.Load() {
+		return false, true
+	}
+	recLen := binary.BigEndian.Uint16(head[3:5])
+	if head[0] != tlsRecordHandshake || head[1] != tlsRecordMajorSSL3 || recLen == 0 || recLen > tlsRecordMaxPlain {
+		return false, true
+	}
+
+	if c.l.dotHandshakeGate != nil {
+		release, acquired := c.l.dotHandshakeGate.acquire(c.source, func() {
+			c.stopping.Store(true)
+			c.abort()
+		})
+		if !acquired {
+			return false, true
+		}
+		defer release()
+	}
+
+	// Re-evaluate timeout now that gate occupancy may have crossed 50% without extending
+	// past the initial overall handshake deadline.
+	now = c.l.tuning.now()
+	if adapted := now.Add(c.handshakeTimeout()); adapted.Before(deadline) {
+		deadline = adapted
+	}
+	remaining := deadline.Sub(now)
+	if remaining <= 0 || c.stopping.Load() {
+		return false, true
+	}
+
+	c.tls = tls.Server(&prefixConn{Conn: c.tcp, prefix: head[:]}, c.tlsCfg)
+	c.stream = c.tls
+
+	_ = c.tcp.SetDeadline(deadline)
+	if c.stopping.Load() {
+		return false, true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), remaining)
 	defer cancel()
 	if err := c.tls.HandshakeContext(ctx); err != nil {
 		var ne net.Error
@@ -242,7 +367,7 @@ func (c *conn) handshake() (ok, abrupt bool) {
 // serve reads messages until the client closes the connection, takes too long, or sends something
 // that is not a query. The answers to what was read are still sent.
 func (c *conn) serve() {
-	if c.tls != nil {
+	if c.tlsCfg != nil {
 		if ok, abrupt := c.handshake(); !ok {
 			if abrupt {
 				c.abort()
@@ -253,7 +378,12 @@ func (c *conn) serve() {
 			return
 		}
 	} else if c.l.isProxyTrusted(c.peer) {
-		_ = c.stream.SetReadDeadline(c.l.tuning.now().Add(c.l.conns.effectiveIdle()))
+		_ = c.tcp.SetReadDeadline(c.l.tuning.now().Add(c.l.conns.effectiveIdle()))
+		if c.stopping.Load() {
+			c.abort()
+			c.l.conns.remove(c)
+			return
+		}
 		stream, client, err := readProxyStream(c.stream, netip.AddrPortFrom(c.source, c.port))
 		if err != nil {
 			c.abort()
@@ -263,6 +393,11 @@ func (c *conn) serve() {
 		c.stream = stream
 		c.source = plainAddr(client.Addr())
 		c.port = client.Port()
+		if !c.l.conns.rekey(c, c.source) {
+			c.abort()
+			c.l.conns.remove(c)
+			return
+		}
 	}
 	for {
 		// The limit is for the whole message: it does not start again with each byte.
@@ -275,9 +410,18 @@ func (c *conn) serve() {
 		if !ok {
 			break
 		}
+		if c.l.matchFirewall(c.source, j.msg) {
+			c.l.conns.give(c, j.buf)
+			continue
+		}
 		c.l.conns.used(c)
 		if c.l.tcpStreamHandler != nil && isXFRMessage(j.msg) {
 			if c.transport() == DoT {
+				preCharged, allowed := c.l.dotLimiter.preAllow(c.source)
+				if !allowed || !c.l.dotLimiter.allowXFRPost(c.source, j.msg, preCharged) {
+					c.l.conns.give(c, j.buf)
+					continue
+				}
 				// XoT pipelining & multiplexing (RFC 9103 §7, specs/019, F16, D-0063):
 				// run concurrent XFR streams on the same TLS connection using atomic per-frame locking.
 				c.slots <- struct{}{}
@@ -290,7 +434,11 @@ func (c *conn) serve() {
 						<-c.slots
 						c.xfrWG.Done()
 					}()
-					c.l.tcpStreamHandler(context.Background(), &lockedFrameWriter{c: c}, msgSlice, c.source, DoT)
+					c.l.tcpStreamHandler(
+						c.l.runContext(),
+						&lockedFrameWriter{c: c, deadline: c.l.tuning.now().Add(c.l.conns.effectiveIdle())},
+						msgSlice, c.source, DoT,
+					)
 				}()
 				continue
 			}
@@ -299,8 +447,8 @@ func (c *conn) serve() {
 				c.slots <- struct{}{}
 			}
 			c.writeMu.Lock()
-			_ = c.stream.SetWriteDeadline(c.l.tuning.now().Add(defaultTransferTimeout))
-			c.l.tcpStreamHandler(context.Background(), c.stream, j.msg, c.source, c.transport())
+			_ = c.stream.SetWriteDeadline(c.l.tuning.now().Add(c.l.conns.effectiveIdle()))
+			c.l.tcpStreamHandler(c.l.runContext(), c.stream, j.msg, c.source, c.transport())
 			_ = c.stream.SetWriteDeadline(time.Time{})
 			c.writeMu.Unlock()
 			for range cap(c.slots) {
@@ -373,7 +521,7 @@ func (c *conn) stopReading() {
 		_ = c.tcp.SetDeadline(past)
 		return
 	}
-	_ = c.stream.SetReadDeadline(past)
+	_ = c.tcp.SetReadDeadline(past)
 }
 
 // abort closes the connection without waiting for anything. The system forgets what was not sent:
@@ -593,17 +741,27 @@ func (t *connTable) effectiveIdle() time.Duration {
 
 // connSource returns what counts as one source of connections. Many clients may share an IPv4 /24,
 // and each address has its own limit. One client has a whole network of IPv6 addresses.
-func connSource(a netip.Addr) netip.Prefix { return sourceNetwork(a, 32) }
+func connSource(a netip.Addr) netip.Prefix { return sourceNetwork(plainAddr(a), 32) }
+
+type dotHandshakeSlot struct {
+	key    netip.Prefix
+	cancel func()
+	elem   *list.Element
+	active bool
+}
 
 // dotHandshakeGate bounds concurrent DoT TLS handshakes both globally (maxTotal, default
 // dotMaxConcurrentHandshakes) and per source network (maxPerSource, default
-// dotMaxHandshakesPerSource, grouped with connSource: /32 IPv4, /56 IPv6).
+// dotMaxHandshakesPerSource, grouped with connSource: /32 IPv4, /56 IPv6), with fair FIFO
+// preemption when a brand-new source arrives under global saturation.
 type dotHandshakeGate struct {
-	mu           sync.Mutex
-	maxTotal     int
-	maxPerSource int
-	total        int
-	perSource    map[netip.Prefix]int
+	mu             sync.Mutex
+	maxTotal       int
+	maxPerSource   int
+	total          int
+	perSource      map[netip.Prefix]int
+	order          list.List // FIFO of *dotHandshakeSlot (oldest at Front)
+	overloadedFlag atomic.Bool
 }
 
 func newDoTHandshakeGate(maxTotal, maxPerSource int) *dotHandshakeGate {
@@ -620,32 +778,86 @@ func newDoTHandshakeGate(maxTotal, maxPerSource int) *dotHandshakeGate {
 	}
 }
 
+// overloaded reports whether active DoT handshakes exceed 50% of maxTotal.
+func (g *dotHandshakeGate) overloaded() bool {
+	return g.overloadedFlag.Load()
+}
+
 // acquire reserves a DoT handshake slot for source, returning an idempotent release function
-// and true on success, or (nil, false) when either the global or per-source limit is reached.
-func (g *dotHandshakeGate) acquire(source netip.Addr) (release func(), ok bool) {
+// and true on success, or (nil, false) when either the per-source limit is reached or the
+// global limit is saturated with no fair preemption victim. When total >= maxTotal and a
+// brand-new source (perSource == 0) arrives, the oldest pending slot belonging to a source
+// with perSource > 1 is preempted and its cancel callback is invoked outside g.mu.
+func (g *dotHandshakeGate) acquire(source netip.Addr, cancel func()) (release func(), ok bool) {
 	key := connSource(plainAddr(source))
+	var victimCancel func()
+
 	g.mu.Lock()
-	if g.total >= g.maxTotal || g.perSource[key] >= g.maxPerSource {
+	if g.perSource[key] >= g.maxPerSource {
 		g.mu.Unlock()
 		return nil, false
 	}
+	if g.total >= g.maxTotal {
+		if g.perSource[key] != 0 {
+			g.mu.Unlock()
+			return nil, false
+		}
+		victim := g.findPreemptVictimLocked()
+		if victim == nil {
+			g.mu.Unlock()
+			return nil, false
+		}
+		g.detachLocked(victim)
+		victimCancel = victim.cancel
+	}
+
+	slot := &dotHandshakeSlot{
+		key:    key,
+		cancel: cancel,
+		active: true,
+	}
+	slot.elem = g.order.PushBack(slot)
 	g.total++
 	g.perSource[key]++
+	g.overloadedFlag.Store(g.total > g.maxTotal/2)
 	g.mu.Unlock()
 
-	var once sync.Once
+	if victimCancel != nil {
+		victimCancel()
+	}
+
 	return func() {
-		once.Do(func() {
-			g.mu.Lock()
-			g.total--
-			if n := g.perSource[key] - 1; n <= 0 {
-				delete(g.perSource, key)
-			} else {
-				g.perSource[key] = n
-			}
-			g.mu.Unlock()
-		})
+		g.mu.Lock()
+		if slot.active {
+			g.detachLocked(slot)
+		}
+		g.mu.Unlock()
 	}, true
+}
+
+func (g *dotHandshakeGate) findPreemptVictimLocked() *dotHandshakeSlot {
+	for e := g.order.Front(); e != nil; e = e.Next() {
+		s, ok := e.Value.(*dotHandshakeSlot)
+		if ok && g.perSource[s.key] > 1 {
+			return s
+		}
+	}
+	return nil
+}
+
+func (g *dotHandshakeGate) detachLocked(slot *dotHandshakeSlot) {
+	slot.active = false
+	if slot.elem != nil {
+		g.order.Remove(slot.elem)
+		slot.elem = nil
+	}
+	g.total--
+	if n := g.perSource[slot.key] - 1; n <= 0 {
+		delete(g.perSource, slot.key)
+	} else {
+		g.perSource[slot.key] = n
+	}
+	g.overloadedFlag.Store(g.total > g.maxTotal/2)
 }
 
 // add puts a connection in the table, closing another one if there is no room.
@@ -656,7 +868,7 @@ func (t *connTable) add(c *conn) (added, evicted bool) {
 	if t.stopped {
 		return false, false
 	}
-	if t.sources[source] >= t.tuning.perSource && (c.l == nil || !c.l.isProxyTrusted(c.peer)) {
+	if t.sources[source] >= t.tuning.perSource && (c.tlsCfg != nil || c.tls != nil || c.l == nil || !c.l.isProxyTrusted(c.peer)) {
 		t.refused++
 		return false, false
 	}
@@ -664,9 +876,41 @@ func (t *connTable) add(c *conn) (added, evicted bool) {
 		evicted = t.evict(t.conns.Front())
 	}
 	t.sources[source]++
+	c.trackedSource = source
 	c.place = t.conns.PushBack(c)
 	t.overloaded.Store(t.tuning.conns > 0 && t.conns.Len() > t.tuning.conns/2)
 	return true, evicted
+}
+
+// rekey transfers a proxied plain-TCP connection's per-source accounting from the trusted
+// proxy peer to the real client source prefix (/32 IPv4 unmapped, /56 IPv6), refusing the
+// connection when the real client has already reached tuning.perSource.
+func (t *connTable) rekey(c *conn, client netip.Addr) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.stopped || c.place == nil {
+		return false
+	}
+	client = plainAddr(client)
+	next := connSource(client)
+	trusted := c.l != nil && c.l.isProxyTrusted(client)
+	if next == c.trackedSource {
+		if !trusted && t.sources[next] > t.tuning.perSource {
+			t.refused++
+			return false
+		}
+		return true
+	}
+	if !trusted && t.sources[next] >= t.tuning.perSource {
+		t.refused++
+		return false
+	}
+	if t.sources[c.trackedSource]--; t.sources[c.trackedSource] <= 0 {
+		delete(t.sources, c.trackedSource)
+	}
+	t.sources[next]++
+	c.trackedSource = next
+	return true
 }
 
 // makeRoom closes the connection that has been longest without use, and reports whether there was
@@ -707,10 +951,10 @@ func (t *connTable) drop(c *conn) {
 	c.place = nil
 	t.held -= c.held
 	c.held = 0
-	source := connSource(c.peer)
-	if t.sources[source]--; t.sources[source] == 0 {
-		delete(t.sources, source)
+	if t.sources[c.trackedSource]--; t.sources[c.trackedSource] <= 0 {
+		delete(t.sources, c.trackedSource)
 	}
+	c.trackedSource = netip.Prefix{}
 	t.overloaded.Store(t.tuning.conns > 0 && t.conns.Len() > t.tuning.conns/2)
 }
 

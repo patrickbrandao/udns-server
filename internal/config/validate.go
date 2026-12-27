@@ -98,13 +98,13 @@ func (l *loader) validate() {
 
 // servingKeys are the listening addresses of the services that make a server useful.
 // The metrics address is left out: alone, it serves nothing (D-0053).
-var servingKeys = []string{"dns.listen", "dot.listen", "doq.listen", "http.listen", "https.listen", "sync.listen"}
+var servingKeys = []string{"dns.listen", "dot.listen", "doq.listen", "http.listen", "http.unix_socket", "https.listen", "sync.listen"}
 
 // validateServices refuses a server with every service turned off and warns about a
 // service turned off while the rest of the configuration expects it (D-0053).
 func (l *loader) validateServices() {
 	c := l.cfg
-	if c.DNS.Listen == "" && c.DoT.Listen == "" && c.DoQ.Listen == "" && c.HTTP.Listen == "" && c.HTTPS.Listen == "" && c.Sync.Listen == "" {
+	if c.DNS.Listen == "" && c.DoT.Listen == "" && c.DoQ.Listen == "" && c.HTTP.Listen == "" && c.HTTP.UnixSocket == "" && c.HTTPS.Listen == "" && c.Sync.Listen == "" {
 		msg := "every service is off: the DNS, DoT, DoQ, HTTP, HTTPS and synchronization addresses are all empty, so the " +
 			"server has nothing to serve; set at least one of them"
 		if l.fromVariable(servingKeys...) {
@@ -195,14 +195,15 @@ func (l *loader) validateDoH() {
 		return
 	}
 	c := l.cfg
-	if c.HTTP.Listen == "" && c.HTTPS.Listen == "" {
-		l.combination("DoH requires http.listen or https.listen to be set; both are empty",
-			[]string{"doh.enabled", "http.listen", "https.listen"})
+	hasHTTP := c.HTTP.Listen != "" || c.HTTP.UnixSocket != ""
+	if !hasHTTP && c.HTTPS.Listen == "" {
+		l.combination("DoH requires http.listen, http.unix_socket or https.listen to be set; all are empty",
+			[]string{"doh.enabled", "http.listen", "http.unix_socket", "https.listen"})
 		return
 	}
 	if !c.HTTPS.Enabled() {
-		if c.HTTP.Listen == "" {
-			l.warn("doh.enabled is true with http.listen empty and no TLS certificate configured: configure https.cert_file and https.key_file, or enable https.acme.enabled")
+		if !hasHTTP {
+			l.warn("doh.enabled is true with http.listen and http.unix_socket empty and no TLS certificate configured: configure https.cert_file and https.key_file, or enable https.acme.enabled")
 		} else if len(c.HTTP.TrustedProxies) == 0 {
 			l.warn("doh.enabled is true without HTTPS or http.trusted_proxies: DoH in production requires HTTPS or a trusted reverse proxy")
 		}

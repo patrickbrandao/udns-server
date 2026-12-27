@@ -198,8 +198,9 @@ type TSIG struct {
 	key *TSIGKey
 	// digest is the whole MAC of the message, of which the first macLen bytes came in it. The
 	// MAC of the answer has the same length. Both are zero when key is nil.
-	digest [sha512.Size]byte
-	macLen int
+	digest  [sha512.Size]byte
+	macLen  int
+	chained bool // true after the first chained response message (RFC 8945 §5.3.1)
 }
 
 // tsigRecord is a TSIG record that was read. Its slices are part of the message.
@@ -293,6 +294,19 @@ func (t TSIG) refuse(err TSIGError) (TSIG, error) {
 	return t, err
 }
 
+// ValidTSIGFormat reports whether the message carries a syntactically valid request TSIG record
+// according to RFC 8945, section 4.2 (Class ANY, TTL 0, uncompressed algorithm name, well-formed
+// RDATA, Error 0, and a non-empty MAC). Unlike VerifyTSIG, it does not require the key or algorithm
+// to be locally known, allowing passthrough forwarders to reject malformed TSIG records with
+// FORMERR before forwarding.
+func (m *Message) ValidTSIGFormat() bool {
+	if m.tsig == 0 {
+		return false
+	}
+	r, ok := m.readTSIG()
+	return ok && len(r.mac) > 0
+}
+
 // readTSIG reads the TSIG record, or returns false when its format is wrong (RFC 8945, section
 // 4.2). The class and the TTL have a single value, and the name of the algorithm cannot be
 // compressed. The record goes to the end of the message.
@@ -304,7 +318,7 @@ func (m *Message) readTSIG() (r tsigRecord, ok bool) {
 	}
 	r.name = Name{wire: string(buf[:n])}
 	f, err := readFixed(m.raw, off)
-	if err != nil || f.class != ClassANY || f.ttl != 0 {
+	if err != nil || f.typ != TypeTSIG || f.class != ClassANY || f.ttl != 0 {
 		return r, false
 	}
 	data := m.raw[f.off:f.end]
@@ -356,6 +370,31 @@ func (k *TSIGKey) sum(dst, request, msg []byte, additional uint16, r *tsigRecord
 	b = binary.BigEndian.AppendUint16(b, uint16(len(r.other)&0xffff))
 	h.Write(b)
 	h.Write(r.other)
+	return h.Sum(dst)
+}
+
+// sumTimers appends to dst the RFC 8945 §5.3.1 MAC for the 2nd+ message in a multi-message
+// response chain: Prior MAC (len || mac) || DNS message (with original ID and ARCOUNT-1) ||
+// TSIG Timers ONLY (Time Signed 6 B + Fudge 2 B).
+func (k *TSIGKey) sumTimers(dst, priorMAC, msg []byte, additional uint16, r *tsigRecord) []byte {
+	h := k.mac()
+	if len(priorMAC) > 0 {
+		var lbuf [2]byte
+		binary.BigEndian.PutUint16(lbuf[:], uint16(len(priorMAC)&0xffff))
+		h.Write(lbuf[:])
+		h.Write(priorMAC)
+	}
+	var hdr [headerLen]byte
+	binary.BigEndian.PutUint16(hdr[0:2], r.id)
+	copy(hdr[2:headerLen-2], msg[2:headerLen-2])
+	binary.BigEndian.PutUint16(hdr[headerLen-2:headerLen], additional)
+	h.Write(hdr[:])
+	h.Write(msg[headerLen:])
+
+	var timers [tsigTimeLen + 2]byte
+	tb := appendTSIGTime(timers[:0], r.time)
+	tb = binary.BigEndian.AppendUint16(tb, r.fudge)
+	h.Write(tb)
 	return h.Sum(dst)
 }
 
@@ -454,10 +493,16 @@ func (t TSIG) KeyName() Name {
 }
 
 // SignChain appends a TSIG record to a message in a multi-message transfer stream (AXFR/IXFR)
-// and updates the chaining digest for the next message per RFC 8945 §5.3.1.
+// and updates the chaining digest for the next message per RFC 8945 §5.3.1: the first message
+// includes all TSIG variables, and every subsequent message signs over Prior MAC || message ||
+// TSIG Timers ONLY (Time Signed + Fudge).
 func (t *TSIG) SignChain(msg []byte, now time.Time) ([]byte, error) {
 	if !t.present {
 		return msg, nil
+	}
+	if t.err != 0 {
+		// TSIG error responses (e.g. TSIGBadTime) are never chained and follow RFC 8945 §5.2.3/§5.3.2.
+		return t.Sign(msg, now)
 	}
 	if len(msg) < headerLen {
 		return msg, ErrHeader
@@ -466,14 +511,186 @@ func (t *TSIG) SignChain(msg []byte, now time.Time) ([]byte, error) {
 		name: t.name, algorithm: t.algorithm, id: t.id, err: uint16(t.err),
 		time: tsigTime(now), fudge: tsigFudge,
 	}
+	var computed []byte
+	var mac [sha512.Size]byte
 	if t.key != nil {
-		var mac [sha512.Size]byte
-		computed := t.key.sum(mac[:0], t.digest[:t.macLen], msg, binary.BigEndian.Uint16(msg[10:]), &r)[:t.macLen]
+		if !t.chained {
+			computed = t.key.sum(mac[:0], t.digest[:t.macLen], msg, binary.BigEndian.Uint16(msg[10:]), &r)[:t.macLen]
+		} else {
+			computed = t.key.sumTimers(mac[:0], t.digest[:t.macLen], msg, binary.BigEndian.Uint16(msg[10:]), &r)[:t.macLen]
+		}
 		r.mac = computed
+	}
+	out, err := AppendRecord(msg, Record{Name: r.name, Type: TypeTSIG, Class: ClassANY, Data: r.data()})
+	if err != nil {
+		return nil, err
+	}
+	if t.key != nil {
+		t.chained = true
 		// Update running digest for subsequent message in the chain (RFC 8945 §5.3.1).
 		copy(t.digest[:], computed)
 	}
-	return AppendRecord(msg, Record{Name: r.name, Type: TypeTSIG, Class: ClassANY, Data: r.data()})
+	return out, nil
+}
+
+// TSIGResponseVerifier verifies a single- or multi-message DNS response stream signed with
+// TSIG per RFC 8945 §5.3.1, accumulating every unsigned intermediate message (up to 99 in a
+// row) into the running HMAC and verifying subsequent signed messages with Timers-Only
+// variables.
+type TSIGResponseVerifier struct {
+	key         *TSIGKey
+	h           hash.Hash
+	priorMAC    []byte
+	msgCount    int
+	unsignedRun int
+	inited      bool
+	failed      bool
+}
+
+// NewResponseVerifier starts stateful TSIG verification of a DNS response stream answering a
+// request whose TSIG MAC was requestMAC (RFC 8945 §5.3.1).
+func (k *TSIGKey) NewResponseVerifier(requestMAC []byte) *TSIGResponseVerifier {
+	return &TSIGResponseVerifier{
+		key:      k,
+		priorMAC: append([]byte(nil), requestMAC...),
+	}
+}
+
+// Verify unpacks msg and verifies it as the next message in the response stream.
+func (v *TSIGResponseVerifier) Verify(msg []byte, now time.Time) error {
+	var m Message
+	if err := m.Unpack(msg); err != nil {
+		if v != nil {
+			v.failed = true
+		}
+		return err
+	}
+	return v.VerifyMessage(&m, now)
+}
+
+// VerifyMessage verifies an already-unpacked response message as the next frame in the stream.
+func (v *TSIGResponseVerifier) VerifyMessage(m *Message, now time.Time) error {
+	if v == nil || v.key == nil {
+		return ErrNoTSIG
+	}
+	if v.failed {
+		return TSIGBadSig
+	}
+	if m == nil || len(m.raw) < headerLen {
+		v.failed = true
+		return ErrHeader
+	}
+	if !m.HasTSIG() {
+		// RFC 8945 §5.3.1: first message MUST be signed; at most 99 consecutive unsigned
+		// messages may appear between signed messages (at most 100 messages since last TSIG).
+		if v.msgCount == 0 || v.unsignedRun >= 99 {
+			v.failed = true
+			return ErrNoTSIG
+		}
+		if !v.inited {
+			v.h = v.key.mac()
+			if len(v.priorMAC) > 0 {
+				var lbuf [2]byte
+				binary.BigEndian.PutUint16(lbuf[:], uint16(len(v.priorMAC)&0xffff))
+				v.h.Write(lbuf[:])
+				v.h.Write(v.priorMAC)
+			}
+			v.inited = true
+		}
+		v.h.Write(m.raw)
+		v.unsignedRun++
+		v.msgCount++
+		return nil
+	}
+
+	r, ok := m.readTSIGResponse()
+	if !ok {
+		v.failed = true
+		return errTSIGFormat
+	}
+	a := tsigAlgorithmOf(r.algorithm)
+	if a != v.key.algorithm || !r.name.Equal(v.key.name) {
+		v.failed = true
+		return TSIGBadKey
+	}
+	if len(r.mac) > a.Size() || len(r.mac) < max(minTSIGMAC, a.Size()/2) {
+		v.failed = true
+		return TSIGBadSig
+	}
+	signed := m.raw[:m.tsig]
+	additional := binary.BigEndian.Uint16(signed[10:]) - 1
+	var want [sha512.Size]byte
+	var got []byte
+	if v.msgCount == 0 {
+		got = v.key.sum(want[:0], v.priorMAC, signed, additional, &r)
+	} else {
+		if !v.inited {
+			v.h = v.key.mac()
+			if len(v.priorMAC) > 0 {
+				var lbuf [2]byte
+				binary.BigEndian.PutUint16(lbuf[:], uint16(len(v.priorMAC)&0xffff))
+				v.h.Write(lbuf[:])
+				v.h.Write(v.priorMAC)
+			}
+		}
+		var hdr [headerLen]byte
+		binary.BigEndian.PutUint16(hdr[0:2], r.id)
+		copy(hdr[2:headerLen-2], signed[2:headerLen-2])
+		binary.BigEndian.PutUint16(hdr[headerLen-2:headerLen], additional)
+		v.h.Write(hdr[:])
+		v.h.Write(signed[headerLen:])
+		var timers [tsigTimeLen + 2]byte
+		tb := appendTSIGTime(timers[:0], r.time)
+		tb = binary.BigEndian.AppendUint16(tb, r.fudge)
+		v.h.Write(tb)
+		got = v.h.Sum(want[:0])
+	}
+	if !hmac.Equal(r.mac, got[:len(r.mac)]) {
+		v.failed = true
+		return TSIGBadSig
+	}
+	if r.err != 0 {
+		v.failed = true
+		return TSIGError(r.err)
+	}
+	if v.msgCount > 0 && len(r.other) != 0 {
+		// Timers-Only HMAC (RFC 8945 §5.3.1) does not cover Other Data, which MUST be empty when Error == 0.
+		v.failed = true
+		return errTSIGFormat
+	}
+	server := tsigTime(now)
+	if max(server, r.time)-min(server, r.time) > uint64(min(r.fudge, tsigFudge)) {
+		v.failed = true
+		return TSIGBadTime
+	}
+	v.priorMAC = append(v.priorMAC[:0], got[:len(r.mac)]...)
+	v.h = nil
+	v.inited = false
+	v.unsignedRun = 0
+	v.msgCount++
+	return nil
+}
+
+// UnsignedRun reports how many consecutive trailing messages have not yet been covered by a TSIG RR.
+func (v *TSIGResponseVerifier) UnsignedRun() int {
+	if v == nil {
+		return 0
+	}
+	return v.unsignedRun
+}
+
+// Finish confirms that at least one message was verified and the final message carried a valid TSIG.
+func (v *TSIGResponseVerifier) Finish() error {
+	if v == nil {
+		return nil
+	}
+	if v.failed {
+		return TSIGBadSig
+	}
+	if v.msgCount == 0 || v.unsignedRun > 0 {
+		return ErrNoTSIG
+	}
+	return nil
 }
 
 // ReserveLen returns the exact wire length of a TSIG record signed by key k (for Builder.Reserve).
@@ -513,10 +730,10 @@ func (k *TSIGKey) SignRequest(msg []byte, now time.Time) (signed []byte, macOut 
 	return out, macCopy, nil
 }
 
-// VerifyResponse verifies a TSIG-signed DNS response (or chained AXFR/IXFR message) using
-// prevMAC (the request MAC for the first message, or the previous signed response MAC for
-// subsequent messages in a multi-message stream, RFC 8945 §5.3.1). Returns the new MAC.
-func (k *TSIGKey) VerifyResponse(msg, prevMAC []byte, now time.Time) ([]byte, error) {
+// VerifyResponse verifies a single-message TSIG-signed DNS response (or the first response
+// message) using the request MAC reqMAC (all TSIG variables per RFC 8945 §5.3). For
+// multi-message AXFR/IXFR transfer streams, use NewResponseVerifier per RFC 8945 §5.3.1.
+func (k *TSIGKey) VerifyResponse(msg, reqMAC []byte, now time.Time) ([]byte, error) {
 	if k == nil {
 		return nil, ErrNoTSIG
 	}
@@ -541,9 +758,12 @@ func (k *TSIGKey) VerifyResponse(msg, prevMAC []byte, now time.Time) ([]byte, er
 	signed := m.raw[:m.tsig]
 	additional := binary.BigEndian.Uint16(signed[10:]) - 1
 	var want [sha512.Size]byte
-	got := k.sum(want[:0], prevMAC, signed, additional, &r)
+	got := k.sum(want[:0], reqMAC, signed, additional, &r)
 	if !hmac.Equal(r.mac, got[:len(r.mac)]) {
 		return nil, TSIGBadSig
+	}
+	if r.err != 0 {
+		return nil, TSIGError(r.err)
 	}
 	server := tsigTime(now)
 	if max(server, r.time)-min(server, r.time) > uint64(min(r.fudge, tsigFudge)) {

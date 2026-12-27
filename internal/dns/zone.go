@@ -193,11 +193,11 @@ func (z *Zone) setCuts(from, to int) {
 		if cut != none && !under(z.keys[i], z.keys[cut]) {
 			cut = none
 		}
-		if cut == none && z.keys[i] != "" && z.nodes[i].set(TypeNS) != nil {
-			cut = i
-		}
 		if dname != none && !under(z.keys[i], z.keys[dname]) {
 			dname = none
+		}
+		if cut == none && dname == none && z.keys[i] != "" && z.nodes[i].set(TypeNS) != nil {
+			cut = i
 		}
 		if cut == none && dname == none && z.nodes[i].set(TypeDNAME) != nil {
 			dname = i
@@ -1063,8 +1063,8 @@ func (z *Zone) EstimatedBytes() int64 {
 		for j := range nd.sets {
 			s := &nd.sets[j]
 			total += int64(len(s.Name.wire))
-			for r := range s.Records() {
-				total += 24 + int64(len(r.Data))
+			for _, d := range s.data {
+				total += 24 + int64(len(d))
 			}
 			total += int64(len(s.extra)) * extraSize
 		}

@@ -7,7 +7,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/auth"
 )
 
-// allRoutes returns all 49 operations of the contract.
+// allRoutes returns all 62 operations of the contract.
 func (a *API) allRoutes() []route {
 	const get, post, put, patch, del = http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete
 	const admin = auth.Administrator
@@ -20,7 +20,7 @@ func (a *API) allRoutes() []route {
 		{method: put, path: "/me/password", credentials: sessionOnly, temporary: true, body: maxSignIn, handle: a.changeOwnPassword},
 
 		{method: get, path: "/status", quiet: true, handle: a.getStatus},
-		{method: post, path: "/tools/tlsa-from-pem", body: maxBody, handle: a.tlsaFromPEM},
+		{method: post, path: "/tools/tlsa-from-pem", body: maxTLSABody, handle: a.tlsaFromPEM},
 
 		{method: get, path: "/zones", role: auth.Viewer, credentials: anyCredential, query: lists("search", "query_log"), handle: a.listZones},
 		{method: post, path: "/zones", role: admin, body: maxBody, handle: a.createZones},
@@ -64,7 +64,7 @@ func (a *API) allRoutes() []route {
 		{method: del, path: "/zones/{zone}/tsig-keys/{key}", role: auth.Editor, credentials: sessionOnly, version: needsVersion, handle: a.deleteTSIGKey},
 
 		{method: get, path: "/tokens", credentials: sessionOnly, query: pageQuery, handle: a.listTokens},
-		{method: post, path: "/tokens", credentials: sessionOnly, body: maxBody, handle: a.createToken},
+		{method: post, path: "/tokens", credentials: sessionOnly, body: maxSignIn, handle: a.createToken},
 		{method: del, path: "/tokens/{token}", credentials: sessionOnly, version: needsVersion, handle: a.deleteToken},
 
 		{method: get, path: "/users", role: admin, query: pageQuery, handle: a.listUsers},

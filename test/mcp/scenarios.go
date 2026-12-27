@@ -201,14 +201,14 @@ func checkAllTenToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, h
 		return err
 	}
 
-	// Verify exact 10 tools and destructiveHint on delete_zone (specs/012:23-37).
+	// Verify exact 12 tools and destructiveHint on delete_zone (specs/012, D-0055).
 	tools, _, err := cli.listTools(ctx)
 	if err != nil {
 		return err
 	}
 	wantAll := []string{
-		"apply_changes", "create_zone", "delete_zone", "get_dnssec", "get_history",
-		"get_servers", "get_zone", "list_records", "list_zones", "restore",
+		"apply_changes", "create_zone", "delete_zone", "export_zone", "get_dnssec", "get_history",
+		"get_servers", "get_zone", "import_zone", "list_records", "list_zones", "restore",
 	}
 	if err := assertToolNames("global_admin", tools, wantAll); err != nil {
 		return err
@@ -324,6 +324,27 @@ func checkAllTenToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, h
 		return fmt.Errorf("list_records after restore: %+v err=%w", res, err)
 	}
 
+	// 8. import_zone (dry_run=true, then real import with origin="mcp") and export_zone
+	impContent := "imported 300 IN A 192.0.2.77\n"
+	res, err = cli.callTool(ctx, "import_zone", map[string]any{
+		"zone": lifeZone, "format": "bind", "dry_run": true, "content": impContent,
+	})
+	if err != nil || res.IsError {
+		return fmt.Errorf("import_zone dry_run failed: %+v err=%w", res, err)
+	}
+	res, err = cli.callTool(ctx, "import_zone", map[string]any{
+		"zone": lifeZone, "format": "bind", "dry_run": false, "content": impContent,
+	})
+	if err != nil || res.IsError {
+		return fmt.Errorf("import_zone failed: %+v err=%w", res, err)
+	}
+
+	// 9. export_zone (verify imported record is present in BIND export)
+	res, err = cli.callTool(ctx, "export_zone", map[string]any{"zone": lifeZone})
+	if err != nil || res.IsError || !strings.Contains(res.Text, "192.0.2.77") {
+		return fmt.Errorf("export_zone failed or missing imported record: %+v err=%w", res, err)
+	}
+
 	// Verify REST GET /api/v1/zones/{zone}/history records origin: "mcp" (specs/012 RF-03).
 	code, histRaw, _, err := rest.doJSON(ctx, http.MethodGet, "/api/v1/zones/"+lifeZone+"/history", "", actors.globalAdmin, "", "", nil)
 	if err != nil || code != http.StatusOK {
@@ -334,7 +355,7 @@ func checkAllTenToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, h
 			Origin string `json:"origin"`
 		} `json:"items"`
 	}
-	if err := json.Unmarshal(histRaw, &histResp); err != nil || len(histResp.Items) < 3 {
+	if err := json.Unmarshal(histRaw, &histResp); err != nil || len(histResp.Items) < 4 {
 		return fmt.Errorf("REST history decode %s: err=%w len=%d body=%s", lifeZone, err, len(histResp.Items), histRaw)
 	}
 	mcpOriginCount := 0
@@ -343,11 +364,11 @@ func checkAllTenToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, h
 			mcpOriginCount++
 		}
 	}
-	if mcpOriginCount < 3 {
-		return fmt.Errorf("expected >= 3 history entries with origin=\"mcp\", got %d in %s", mcpOriginCount, histRaw)
+	if mcpOriginCount < 4 {
+		return fmt.Errorf("expected >= 4 history entries with origin=\"mcp\", got %d in %s", mcpOriginCount, histRaw)
 	}
 
-	// 8. get_dnssec (enable DNSSEC via REST, then read via MCP; verify no private key field)
+	// 10. get_dnssec (enable DNSSEC via REST, then read via MCP; verify no private key field)
 	code, _, hdr, err := rest.doJSON(ctx, http.MethodGet, "/api/v1/zones/"+lifeZone+"/dnssec", actors.adminCookie, "", "", "", nil)
 	if err != nil || code != http.StatusOK {
 		return fmt.Errorf("REST get dnssec %s: status=%d err=%w", lifeZone, code, err)
@@ -362,13 +383,13 @@ func checkAllTenToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, h
 		return fmt.Errorf("get_dnssec failed or leaked private material: %+v err=%w", res, err)
 	}
 
-	// 9. get_servers
+	// 11. get_servers
 	res, err = cli.callTool(ctx, "get_servers", map[string]any{})
 	if err != nil || res.IsError || !strings.Contains(res.Text, "mcp1.mcp.test") {
 		return fmt.Errorf("get_servers failed: %+v err=%w", res, err)
 	}
 
-	// 10. delete_zone: must refuse missing confirm_zone and mismatched confirm_zone, then succeed with exact match.
+	// 12. delete_zone: must refuse missing confirm_zone and mismatched confirm_zone, then succeed with exact match.
 	zRes, err = cli.callTool(ctx, "get_zone", map[string]any{"zone": lifeZone})
 	if err != nil || zRes.IsError {
 		return fmt.Errorf("get_zone before delete: %+v err=%w", zRes, err)
@@ -388,7 +409,7 @@ func checkAllTenToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, h
 		return fmt.Errorf("delete_zone with exact confirm_zone failed: %+v err=%w", okDel, err)
 	}
 
-	_, _ = fmt.Fprintf(out, "mcp: all 10 tools passed end-to-end (origin=\"mcp\" verified on %d history batches, delete_zone confirm_zone enforced)\n", mcpOriginCount)
+	_, _ = fmt.Fprintf(out, "mcp: all 12 tools passed end-to-end (origin=\"mcp\" verified on %d history batches, delete_zone confirm_zone enforced)\n", mcpOriginCount)
 	return nil
 }
 
@@ -452,37 +473,39 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL string, hc *http.Clien
 		{
 			name:      "viewer",
 			token:     actors.viewer,
-			wantTools: []string{"get_dnssec", "get_history", "get_zone", "list_records", "list_zones"},
+			wantTools: []string{"export_zone", "get_dnssec", "get_history", "get_zone", "list_records", "list_zones"},
 			allowed: map[string]bool{
-				"list_zones": true, "get_zone": true, "list_records": true, "get_history": true, "get_dnssec": true,
-				"apply_changes": false, "restore": false, "create_zone": false, "delete_zone": false, "get_servers": false,
+				"list_zones": true, "get_zone": true, "list_records": true, "get_history": true, "get_dnssec": true, "export_zone": true,
+				"apply_changes": false, "restore": false, "create_zone": false, "delete_zone": false, "get_servers": false, "import_zone": false,
 			},
 		},
 		{
 			name:      "editor",
 			token:     actors.editor,
-			wantTools: []string{"apply_changes", "get_dnssec", "get_history", "get_zone", "list_records", "list_zones", "restore"},
+			wantTools: []string{"apply_changes", "export_zone", "get_dnssec", "get_history", "get_zone", "import_zone", "list_records", "list_zones", "restore"},
 			allowed: map[string]bool{
 				"list_zones": true, "get_zone": true, "list_records": true, "apply_changes": true, "get_history": true, "restore": true, "get_dnssec": true,
+				"import_zone": true, "export_zone": true,
 				"create_zone": false, "delete_zone": false, "get_servers": false,
 			},
 		},
 		{
 			name:      "scoped_admin",
 			token:     actors.scopedAdmin,
-			wantTools: []string{"apply_changes", "get_dnssec", "get_history", "get_zone", "list_records", "list_zones", "restore"},
+			wantTools: []string{"apply_changes", "export_zone", "get_dnssec", "get_history", "get_zone", "import_zone", "list_records", "list_zones", "restore"},
 			allowed: map[string]bool{
 				"list_zones": true, "get_zone": true, "list_records": true, "apply_changes": true, "get_history": true, "restore": true, "get_dnssec": true,
+				"import_zone": true, "export_zone": true,
 				"create_zone": false, "delete_zone": false, "get_servers": false,
 			},
 		},
 		{
 			name:      "global_admin",
 			token:     actors.globalAdmin,
-			wantTools: []string{"apply_changes", "create_zone", "delete_zone", "get_dnssec", "get_history", "get_servers", "get_zone", "list_records", "list_zones", "restore"},
+			wantTools: []string{"apply_changes", "create_zone", "delete_zone", "export_zone", "get_dnssec", "get_history", "get_servers", "get_zone", "import_zone", "list_records", "list_zones", "restore"},
 			allowed: map[string]bool{
 				"list_zones": true, "get_zone": true, "list_records": true, "apply_changes": true, "get_history": true, "restore": true, "get_dnssec": true,
-				"create_zone": true, "delete_zone": true, "get_servers": true,
+				"create_zone": true, "delete_zone": true, "get_servers": true, "import_zone": true, "export_zone": true,
 			},
 			canSeeB: true,
 		},
@@ -493,6 +516,7 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL string, hc *http.Clien
 			allowed: map[string]bool{
 				"list_zones": true, "get_zone": true, "list_records": true, "apply_changes": true,
 				"get_history": false, "restore": false, "create_zone": false, "delete_zone": false, "get_dnssec": false, "get_servers": false,
+				"import_zone": false, "export_zone": false,
 			},
 		},
 	}
@@ -508,10 +532,11 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL string, hc *http.Clien
 			return err
 		}
 
-		// Test every one of the 10 tools against the real server.
+		// Test every one of the 12 tools against the real server.
 		allTools := []string{
 			"list_zones", "get_zone", "list_records", "apply_changes", "get_history",
 			"restore", "create_zone", "delete_zone", "get_dnssec", "get_servers",
+			"import_zone", "export_zone",
 		}
 		for _, tool := range allTools {
 			var args map[string]any
@@ -522,6 +547,10 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL string, hc *http.Clien
 				args = map[string]any{"zone": zoneA}
 			case "list_records":
 				args = map[string]any{"zone": zoneA}
+			case "export_zone":
+				args = map[string]any{"zone": zoneA}
+			case "import_zone":
+				args = map[string]any{"zone": zoneA, "format": "bind", "dry_run": true, "content": "imp-" + rc.name + " 300 IN A 192.0.2.88\n"}
 			case "apply_changes":
 				recName, recType, recVal := "mat-"+rc.name, "A", "192.0.2.88"
 				if rc.name == "acme_only" {
@@ -604,7 +633,7 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL string, hc *http.Clien
 		}
 	}
 
-	_, _ = fmt.Fprintf(out, "mcp: full role matrix passed (%d checks across 5 token roles x 10 tools + cross-zone & acme_only scope)\n", checks)
+	_, _ = fmt.Fprintf(out, "mcp: full role matrix passed (%d checks across 5 token roles x 12 tools + cross-zone & acme_only scope)\n", checks)
 	return nil
 }
 

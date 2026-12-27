@@ -3,6 +3,7 @@ import type {
   AccessEntry,
   Account,
   AuditEntry,
+  AutoPTRConfig,
   Batch,
   CatalogGroupProfile,
   CatalogMember,
@@ -20,6 +21,8 @@ import type {
   Finding,
   GeoipStatus,
   HistoryChange,
+  ImportZoneResult,
+  ImportZoneWarning,
   NotifyACLRule,
   NotifyResult,
   NotifyTarget,
@@ -42,6 +45,7 @@ import type {
   TsigAlgorithm,
   TsigKey,
   UpdateForwardingPolicy,
+  UpdateRule,
   User,
   View,
   ViewList,
@@ -183,6 +187,7 @@ const isWarning = objectOf<Warning>({
     clock_skew: true,
     incompatible_version: true,
     duplicate_identity: true,
+    snapshot_failed: true,
     writes_stopped: true,
     no_administrator: true,
     certificate_not_renewed: true,
@@ -347,6 +352,29 @@ export const isCatalogMembers = objectOf<CatalogMembers>({
   coo: isFree,
 });
 
+const isAutoPTRConfig = objectOf<AutoPTRConfig>({
+  enabled: isFlag,
+  prefix: optional(isFree),
+  separator: optional(isFree),
+  suffix: optional(isFree),
+  ttl: optional(isNumber),
+});
+
+const isImportZoneWarning = objectOf<ImportZoneWarning>({
+  line: optional(isNumber),
+  name: optional(isFree),
+  type: optional(isFree),
+  message: isFree,
+});
+
+export const isImportZoneResult = objectOf<ImportZoneResult>({
+  format: isText,
+  imported: isNumber,
+  skipped: isNumber,
+  dry_run: isFlag,
+  warnings: listOf(isImportZoneWarning),
+});
+
 export const isZone = objectOf<Zone>({
   name: isFree,
   kind: isZoneKind,
@@ -358,6 +386,10 @@ export const isZone = objectOf<Zone>({
   dnssec: isDnssecState,
   query_log: isSwitch,
   ecs_enabled: isFlag,
+  disabled: optional(isFlag),
+  alias_of: optional(orNull(isFree)),
+  template: optional(orNull(isFree)),
+  auto_ptr: optional(orNull(isAutoPTRConfig)),
   confine_to_zone: optional(orNull(isFlag)),
   report_channel: optional(orNull(isFree)),
   stale_challenges: listOf(isFree),
@@ -375,6 +407,11 @@ export const isRRset = objectOf<RRset>({
   type: isText,
   active: isFlag,
   editable: isFlag,
+  disabled: optional(isFlag),
+  comment: optional(isFree),
+  expires_at: optional(orNull(isInstant)),
+  auto_hints: optional(isFlag),
+  weights: optional(listOf(isNumber)),
   inactive_reason: orNull(
     oneOf<NonNullable<RRset["inactive_reason"]>>({ superseded: true, not_accepted: true }),
   ),
@@ -489,10 +526,16 @@ export const isDnssec = objectOf<Dnssec>({
   version: isText,
 });
 
+const isUpdateRule = objectOf<UpdateRule>({
+  pattern: isFree,
+  types: listOf(isText),
+});
+
 const credential = {
   id: isText,
   acme_only: isFlag,
   acme_name: orNull(isFree),
+  rules: optional(orNull(listOf(isUpdateRule))),
   created_at: isInstant,
   expires_at: orNull(isInstant),
   version: isText,

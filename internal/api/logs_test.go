@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
@@ -883,6 +885,161 @@ func TestAPIDebugModeAndSecretRedaction(t *testing.T) {
 	}
 }
 
+func TestAPIDebugRedactsMeTLSAPEMAndOver16KiBJSON(t *testing.T) {
+	x := newTester(t)
+	debugBuf := &syncBuffer{}
+	dbgLogger, err := ulog.New(ulog.Options{
+		Server:  "ns1",
+		Level:   ulog.LevelDebug,
+		Service: []ulog.Destination{ulog.DestStdout},
+		Debug:   []ulog.Destination{ulog.DestStdout},
+		Stdout:  debugBuf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origLogger := x.Logger
+	x.Logger = dbgLogger
+	t.Cleanup(func() {
+		_ = dbgLogger.Shutdown(context.Background())
+		x.Logger = origLogger
+	})
+
+	const (
+		loginPhrase       = "debug-me-login-value-111"
+		changedPhrase     = "debug-me-changed-value-222"
+		accountEmail      = "alice-pii-canary@example.com"
+		tlsaPEMCanary     = "CANARY-TLSA-PEM-MATERIAL-333"
+		bigJSONEarly      = "CANARY-BIG-JSON-EARLY-444"
+		bigJSONLate       = "CANARY-BIG-JSON-LATE-555"
+		malformedPhrase   = "CANARY-MALFORMED-VALUE-666"
+		malformedTok      = "CANARY-MALFORMED-TOK-777"
+		truncatedPEMBody  = "CANARY-TRUNCATED-PEM-BODY-888"
+		pemPrivBeginLabel = "-----BEGIN " + "EC PRIVATE KEY-----"
+	)
+
+	must[auth.Account](t)(x.Auth.CreateAccount(t.Context(), x.Auth.Operator(), auth.NewAccount{
+		Name: "meadmin", Email: accountEmail, Administrator: true, Password: secretOf(loginPhrase),
+	}))
+	signRes := x.do(call{method: post, path: "/session", body: object{"username": "meadmin", "password": loginPhrase}}).want(200, "")
+	var sess string
+	for _, c := range signRes.header.Values("Set-Cookie") {
+		if after, ok := strings.CutPrefix(c, sessionCookie+"="); ok {
+			sess, _, _ = strings.Cut(after, ";")
+		}
+	}
+	if sess == "" {
+		t.Fatal("missing session cookie")
+	}
+	x.do(call{method: put, path: "/me/password", session: sess, body: object{
+		"current_password": loginPhrase, "new_password": changedPhrase,
+	}}).want(200, "")
+	x.do(call{method: put, path: "/debug", session: sess, ifMatch: "0", body: object{"enabled": true, "hours": 1}}).want(200, "")
+
+	// 1. GET /me returns the account email to the client, but debug.log must redact the body.
+	meRes := x.do(call{method: get, path: "/me", session: sess}).want(200, "")
+	if meRes.text("email") != accountEmail {
+		t.Fatalf("GET /me email = %q, want %q", meRes.text("email"), accountEmail)
+	}
+
+	// 2. POST /tools/tlsa-from-pem (both valid cert and > 16 KiB PEM payload) must log "[redacted]".
+	certPEM := testSelfSignedPEM()
+	x.do(call{
+		method: post, path: "/tools/tlsa-from-pem", session: sess,
+		body: object{"pem": certPEM, "usage": 3, "selector": 1, "matching": 1},
+	}).want(200, "")
+	x.do(call{
+		method: post, path: "/tools/tlsa-from-pem", session: sess,
+		body: object{"pem": strings.Repeat("A", 20<<10) + tlsaPEMCanary, "usage": 3, "selector": 1, "matching": 1},
+	}).want(422, "invalid_request")
+
+	// 3. Non-sensitive route with > 16 KiB valid JSON carrying secret keys before and after 16 KiB
+	// must sanitize JSON BEFORE truncating to 16 KiB.
+	x.do(call{
+		method: post, path: "/zones", session: sess,
+		body: object{
+			"a_password": bigJSONEarly,
+			"b_padding":  strings.Repeat("é", 11000), // 22000 UTF-8 bytes > 16 KiB
+			"z_secret":   bigJSONLate,
+		},
+	}).want(422, "invalid_request")
+
+	// 4. Non-sensitive route with malformed JSON carrying secret keys and a truncated private key PEM
+	// must redact all secrets in sanitizePlainText.
+	malformedBody := `{"names":["bad.example"],"password":"` + malformedPhrase + `","token":"` + malformedTok +
+		`","note":"` + pemPrivBeginLabel + `\n` + truncatedPEMBody
+	x.do(call{method: post, path: "/zones", session: sess, body: malformedBody}).want(400, "malformed_request")
+
+	if err := dbgLogger.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	raw := debugBuf.String()
+
+	sensitiveRoutes := map[string]bool{
+		"/me":                  true,
+		"/tools/tlsa-from-pem": true,
+	}
+	sawSensitive := map[string]int{}
+	var sawBigZonesReq, sawMalformedZonesReq bool
+	for line := range strings.Lines(raw) {
+		var rec map[string]any
+		if json.Unmarshal([]byte(line), &rec) != nil || rec["type"] != "debug" || rec["protocol"] != "api" {
+			continue
+		}
+		dir, _ := rec["direction"].(string)
+		routePath, _ := rec["route"].(string)
+		body, _ := rec["body"].(string)
+		if sensitiveRoutes[routePath] {
+			if body != "[redacted]" {
+				t.Errorf("sensitive route %s (%s) body = %q, want [redacted]", routePath, dir, body)
+			}
+			sawSensitive[routePath+" "+dir]++
+		}
+		if routePath == "/zones" && dir == "request" {
+			if len(body) > ulog.MaxDebugBody {
+				t.Errorf("/zones debug request body len = %d, exceeds MaxDebugBody=%d", len(body), ulog.MaxDebugBody)
+			}
+			if !utf8.ValidString(body) {
+				t.Errorf("/zones debug request body is not valid UTF-8")
+			}
+			if strings.Contains(body, `"a_password":"[redacted]"`) && strings.HasSuffix(body, "...[truncated]") {
+				sawBigZonesReq = true
+			}
+			if strings.Contains(body, `"password":"[redacted]"`) && strings.Contains(body, `"token":"[redacted]"`) {
+				sawMalformedZonesReq = true
+			}
+		}
+	}
+	for routePath := range sensitiveRoutes {
+		for _, dir := range []string{"request", "response"} {
+			if sawSensitive[routePath+" "+dir] == 0 {
+				t.Errorf("missing debug %s record for sensitive route %s", dir, routePath)
+			}
+		}
+	}
+	if !sawBigZonesReq {
+		t.Errorf("expected sanitized and truncated >16KiB /zones request in debug log:\n%s", raw)
+	}
+	if !sawMalformedZonesReq {
+		t.Errorf("expected sanitized malformed /zones request in debug log:\n%s", raw)
+	}
+
+	for _, leaked := range []string{
+		accountEmail,
+		"BEGIN CERTIFICATE",
+		tlsaPEMCanary,
+		bigJSONEarly,
+		bigJSONLate,
+		malformedPhrase,
+		malformedTok,
+		truncatedPEMBody,
+	} {
+		if strings.Contains(raw, leaked) {
+			t.Errorf("sensitive value %q leaked in API debug log", leaked)
+		}
+	}
+}
+
 func TestQuietBurstSkipsDebugSwitchLookup(t *testing.T) {
 	x := newTester(t)
 	debugBuf := &syncBuffer{}
@@ -1324,5 +1481,240 @@ func TestDebugSwitchCacheAndInvalidation(t *testing.T) {
 	}
 	if slices.Contains(loggedRoutes, "/audit") {
 		t.Errorf("unexpected /audit debug-logged after real-time Until expiry, got %v", loggedRoutes)
+	}
+}
+
+func TestAPIDebugLargeJSONAndResourceRetention(t *testing.T) {
+	x := newTester(t)
+	debugBuf := &syncBuffer{}
+	dbgLogger, err := ulog.New(ulog.Options{
+		Server:  "ns1",
+		Level:   ulog.LevelDebug,
+		Service: []ulog.Destination{ulog.DestStdout},
+		Debug:   []ulog.Destination{ulog.DestStdout},
+		Stdout:  debugBuf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origLogger := x.Logger
+	x.Logger = dbgLogger
+	t.Cleanup(func() {
+		_ = dbgLogger.Shutdown(context.Background())
+		x.Logger = origLogger
+	})
+
+	x.addZone("example.com")
+	admin := x.signedIn("admin", true, false)
+	_, acmeTok := x.addToken(admin, auth.NewToken{
+		Name:  "acme-debug-big",
+		Scope: auth.Scope{Role: auth.Editor, AllZones: true, ACMEOnly: true},
+	})
+
+	// Control switchNow so we can force a debug-cache refresh inside a.recordDebug and
+	// inspect live a.bodies, a.anonymous and a.rate state while a.recordDebug is running.
+	var clockMu sync.Mutex
+	curNow := time.Now().UTC().Truncate(time.Second)
+	x.switchNow = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+	expireDebugCache := func() {
+		clockMu.Lock()
+		curNow = curNow.Add(2 * debugSwitchCacheTTL)
+		clockMu.Unlock()
+	}
+
+	x.do(call{method: put, path: "/debug", session: admin, ifMatch: "0", body: object{"enabled": true, "hours": 1}}).want(200, "")
+
+	rateActive := func(k rateKey) int {
+		x.rate.mu.Lock()
+		defer x.rate.mu.Unlock()
+		e := x.rate.keys[k]
+		if e == nil {
+			return 0
+		}
+		r, _ := e.Value.(*rated)
+		return r.active
+	}
+
+	// 1. ~1 MiB JSON payload of small objects `{"":0}` sent with an acme_only token to
+	// POST /zones/example.com/batches returns 422, truncates debug output to <= MaxDebugBody,
+	// and keeps both a.bodies and a.rate retained throughout a.recordDebug.
+	var payloadBuf bytes.Buffer
+	payloadBuf.Grow(maxBody)
+	payloadBuf.WriteString(`{"x":[`)
+	const elem = `{"":0}`
+	for i := 0; payloadBuf.Len()+len(elem)+3 <= maxBody; i++ {
+		if i > 0 {
+			payloadBuf.WriteByte(',')
+		}
+		payloadBuf.WriteString(elem)
+	}
+	payloadBuf.WriteString(`]}`)
+	payload := payloadBuf.String()
+	if len(payload) < maxBody-32 || len(payload) > maxBody {
+		t.Fatalf("unexpected 1MiB payload len: %d", len(payload))
+	}
+
+	acmeKey := credentialKey(acmeTok)
+	acmeBodyKey := accountKey("admin")
+	var observedBodyUsed, observedBodyTotal int64
+	var observedRateActive int
+	var hookCalled bool
+	expireDebugCache()
+	x.store.mu.Lock()
+	x.store.onGetSwitch = func(name store.SwitchName) {
+		if name != store.SwitchDebug {
+			return
+		}
+		hookCalled = true
+		observedBodyUsed, _ = x.bodies.keyUsage(acmeBodyKey)
+		observedBodyTotal = x.bodies.total()
+		observedRateActive = rateActive(acmeKey)
+	}
+	x.store.mu.Unlock()
+
+	x.do(call{
+		method: post,
+		path:   "/zones/example.com/batches",
+		token:  acmeTok,
+		body:   payload,
+	}).want(422, "invalid_request")
+
+	x.store.mu.Lock()
+	x.store.onGetSwitch = nil
+	x.store.mu.Unlock()
+
+	if !hookCalled {
+		t.Fatal("expected recordDebug to invoke GetSwitch on cold debug cache")
+	}
+	if observedBodyUsed != int64(len(payload)) || observedBodyTotal != int64(len(payload)) {
+		t.Fatalf("during recordDebug: bodies used=%d total=%d, want %d/%d",
+			observedBodyUsed, observedBodyTotal, len(payload), len(payload))
+	}
+	if observedRateActive != 1 {
+		t.Fatalf("during recordDebug: rate active=%d, want 1", observedRateActive)
+	}
+	if used, keys := x.bodies.keyUsage(acmeBodyKey); used != 0 || keys != 0 || x.bodies.total() != 0 {
+		t.Fatalf("after ServeHTTP: bodies leaked used=%d keys=%d total=%d", used, keys, x.bodies.total())
+	}
+	if got := rateActive(acmeKey); got != 0 {
+		t.Fatalf("after ServeHTTP: rate active=%d, want 0", got)
+	}
+
+	// 2. Anonymous route with body (POST /session) retains a.anonymous and a.rate during
+	// a.recordDebug and releases both after ServeHTTP returns.
+	anonRemote := "198.51.100.42:443"
+	anonKey := addressKey(netip.MustParseAddr("198.51.100.42"))
+	anonBody := `{"username":"nobody","password":"wrong-password-value"}`
+	hookCalled = false
+	var observedAnonUsed int64
+	observedRateActive = 0
+	expireDebugCache()
+	x.store.mu.Lock()
+	x.store.onGetSwitch = func(name store.SwitchName) {
+		if name != store.SwitchDebug {
+			return
+		}
+		hookCalled = true
+		observedAnonUsed, _ = x.anonymous.keyUsage(anonKey)
+		observedRateActive = rateActive(anonKey)
+	}
+	x.store.mu.Unlock()
+
+	x.do(call{method: post, path: "/session", remote: anonRemote, body: anonBody}).want(401, "invalid_credentials")
+
+	x.store.mu.Lock()
+	x.store.onGetSwitch = nil
+	x.store.mu.Unlock()
+
+	if !hookCalled || observedAnonUsed != int64(len(anonBody)) || observedRateActive != 1 {
+		t.Fatalf("during anonymous recordDebug: hook=%t anonUsed=%d (want %d) rateActive=%d (want 1)",
+			hookCalled, observedAnonUsed, len(anonBody), observedRateActive)
+	}
+	if used, keys := x.anonymous.keyUsage(anonKey); used != 0 || keys != 0 || x.anonymous.total() != 0 {
+		t.Fatalf("after anonymous ServeHTTP: anonymous budget leaked used=%d keys=%d total=%d", used, keys, x.anonymous.total())
+	}
+	if got := rateActive(anonKey); got != 0 {
+		t.Fatalf("after anonymous ServeHTTP: rate active=%d, want 0", got)
+	}
+
+	// 3. A panicking handler still retains a.bodies and a.rate through a.recordDebug and
+	// releases both cleanly when ServeHTTP returns.
+	x.routes = append(x.routes, route{
+		method:      post,
+		path:        "/test-panic-debug",
+		segments:    []string{"test-panic-debug"},
+		credentials: anyCredential,
+		body:        maxBody,
+		handle: func(_ *request) (reply, error) {
+			panic("synthetic handler panic")
+		},
+	})
+	panicBody := `{"probe":"panic-retention"}`
+	hookCalled = false
+	observedBodyUsed, observedRateActive = 0, 0
+	expireDebugCache()
+	x.store.mu.Lock()
+	x.store.onGetSwitch = func(name store.SwitchName) {
+		if name != store.SwitchDebug {
+			return
+		}
+		hookCalled = true
+		observedBodyUsed, _ = x.bodies.keyUsage(acmeBodyKey)
+		observedRateActive = rateActive(acmeKey)
+	}
+	x.store.mu.Unlock()
+
+	panicReq := (&call{method: post, path: "/test-panic-debug", token: acmeTok, body: panicBody}).request(t)
+	panicStatus, _ := x.serveRaw(panicReq)
+	if panicStatus != http.StatusInternalServerError {
+		t.Fatalf("panicking route status = %d, want 500", panicStatus)
+	}
+
+	x.store.mu.Lock()
+	x.store.onGetSwitch = nil
+	x.store.mu.Unlock()
+
+	if !hookCalled || observedBodyUsed != int64(len(panicBody)) || observedRateActive != 1 {
+		t.Fatalf("during panic recordDebug: hook=%t bodyUsed=%d (want %d) rateActive=%d (want 1)",
+			hookCalled, observedBodyUsed, len(panicBody), observedRateActive)
+	}
+	if used, keys := x.bodies.keyUsage(acmeBodyKey); used != 0 || keys != 0 || x.bodies.total() != 0 {
+		t.Fatalf("after panic ServeHTTP: bodies leaked used=%d keys=%d total=%d", used, keys, x.bodies.total())
+	}
+	if got := rateActive(acmeKey); got != 0 {
+		t.Fatalf("after panic ServeHTTP: rate active=%d, want 0", got)
+	}
+
+	// Verify the debug log captured the truncated 1 MiB /batches request cleanly.
+	if err := dbgLogger.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var sawBatchReq bool
+	for line := range strings.Lines(debugBuf.String()) {
+		var rec map[string]any
+		if json.Unmarshal([]byte(line), &rec) != nil || rec["type"] != "debug" || rec["protocol"] != "api" {
+			continue
+		}
+		if rec["route"] == "/zones/{zone}/batches" && rec["direction"] == "request" {
+			body, _ := rec["body"].(string)
+			if len(body) > ulog.MaxDebugBody {
+				t.Fatalf("debug batch request body len = %d, want <= %d", len(body), ulog.MaxDebugBody)
+			}
+			if !utf8.ValidString(body) {
+				t.Fatal("debug batch request body is invalid UTF-8")
+			}
+			if !strings.HasSuffix(body, "...[truncated]") || !strings.HasPrefix(body, `{"x":[{"":0},`) {
+				t.Fatalf("unexpected debug batch request body prefix/suffix: %q ... %q",
+					body[:min(len(body), 32)], body[max(0, len(body)-24):])
+			}
+			sawBatchReq = true
+		}
+	}
+	if !sawBatchReq {
+		t.Fatal("missing debug request log entry for 1 MiB /zones/{zone}/batches")
 	}
 }

@@ -154,7 +154,8 @@ conferidos pelo `go.sum` ou pelo banco de somas do Go.
 
 Nunca são versionados: segredos locais (`.env.local`), chaves e certificados, bancos e dados locais, backups, logs,
 perfis de diagnóstico, saídas de compilação e cobertura, dependências, arquivos de editor e configuração pessoal de
-agentes. A pasta `tmp/` também fica fora. O `.env` da raiz e a pasta `tasks/` são versionados.
+agentes. As pastas `tmp/` e `tasks/` também ficam fora; de `tasks/`, só os arquivos de controle da raiz são versionados
+(D-0065). O `.env` da raiz é versionado.
 
 ## Dados
 

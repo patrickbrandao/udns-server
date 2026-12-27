@@ -355,13 +355,42 @@ func keyTag(dnskey []byte) uint16 {
 	return uint16(sum & 0xffff)
 }
 
-// PrivateKey is the key of a zone. It is immutable, and only Secret shows what it has to hide.
+// PrivateKey is the key of a zone. It is immutable until Clear is called, and only Secret shows what it has to hide.
 type PrivateKey struct {
 	public PublicKey
 	// The key itself is nowhere else. These are functions because fmt prints what is in a field
 	// that is not exported, without calling its methods, but of a function only the address.
-	sign   func(data []byte) ([]byte, error)
-	secret func() []byte
+	sign    func(data []byte) ([]byte, error)
+	secret  func() []byte
+	clearFn func()
+}
+
+// Clear zeroes all in-memory secret material held by k (F17, D-0064).
+// It is idempotent and safe to call on a nil or zero-value PrivateKey.
+func (k *PrivateKey) Clear() {
+	if k != nil && k.clearFn != nil {
+		k.clearFn()
+	}
+}
+
+func clearBigInt(x *big.Int) {
+	if x != nil {
+		clear(x.Bits())
+		x.SetInt64(0)
+	}
+}
+
+func clearRSAKey(key *rsa.PrivateKey) {
+	if key == nil {
+		return
+	}
+	clearBigInt(key.D)
+	for _, p := range key.Primes {
+		clearBigInt(p)
+	}
+	clearBigInt(key.Precomputed.Dp)
+	clearBigInt(key.Precomputed.Dq)
+	clearBigInt(key.Precomputed.Qinv)
 }
 
 // GenerateKey returns a new ECDSA P-256 key, whose tag is not the one of any of the others given.
@@ -396,13 +425,19 @@ func GenerateKeyWithAlgorithm(alg uint8, bits int, others ...PublicKey) (*Privat
 			if err != nil {
 				return nil, err
 			}
-			return newEd25519Key(priv.Seed())
+			defer clear(priv)
+			seed := priv.Seed()
+			defer clear(seed)
+			return newEd25519Key(seed)
 		case AlgED448:
 			_, priv, err := ed448.GenerateKey(rand.Reader)
 			if err != nil {
 				return nil, err
 			}
-			return newEd448Key(priv.Seed())
+			defer clear(priv)
+			seed := priv.Seed()
+			defer clear(seed)
+			return newEd448Key(seed)
 		case AlgRSASHA256, AlgRSASHA512:
 			key, err := rsa.GenerateKey(rand.Reader, resolvedBits)
 			if err != nil {
@@ -434,6 +469,7 @@ func generateKeyWith(others []PublicKey, generate func() (*PrivateKey, error)) (
 		if !slices.ContainsFunc(others, func(o PublicKey) bool { return o.tag == k.public.tag }) {
 			return k, nil
 		}
+		k.Clear()
 	}
 }
 
@@ -476,9 +512,15 @@ func ParsePrivateKeyWithAlgorithm(alg uint8, secret []byte) (*PrivateKey, error)
 			return nil, ErrPrivateKey
 		}
 		if key.N.BitLen() < MinRSABits || key.N.BitLen() > MaxRSABits || key.Validate() != nil {
+			clearRSAKey(key)
 			return nil, ErrPrivateKey
 		}
-		return newRSAKey(alg, key)
+		k, err := newRSAKey(alg, key)
+		if err != nil {
+			clearRSAKey(key)
+			return nil, err
+		}
+		return k, nil
 	default:
 		return nil, ErrUnsupportedAlgorithm
 	}
@@ -500,6 +542,9 @@ func newECDSAKey(alg uint8, key *ecdsa.PrivateKey) (*PrivateKey, error) {
 	}
 	k := &PrivateKey{
 		sign: func(data []byte) ([]byte, error) {
+			if key == nil {
+				return nil, ErrPrivateKey
+			}
 			var digest []byte
 			if alg == AlgECDSAP384SHA384 {
 				h := sha512.Sum384(data)
@@ -518,6 +563,11 @@ func newECDSAKey(alg uint8, key *ecdsa.PrivateKey) (*PrivateKey, error) {
 			return sig, nil
 		},
 		secret: func() []byte { return bytes.Clone(secret) },
+		clearFn: func() {
+			clear(secret)
+			// (ecdsa.PrivateKey).D is deprecated in Go 1.26+ (SA1019); drop the reference directly.
+			key = nil
+		},
 	}
 	k.public = PublicKey{algorithm: alg, key: string(point[1:]), bits: bits}
 	k.public.tag = keyTag(k.public.AppendData(nil))
@@ -535,9 +585,17 @@ func newEd25519Key(seed []byte) (*PrivateKey, error) {
 	}
 	k := &PrivateKey{
 		sign: func(data []byte) ([]byte, error) {
+			if priv == nil {
+				return nil, ErrPrivateKey
+			}
 			return ed25519.Sign(priv, data), nil
 		},
 		secret: func() []byte { return bytes.Clone(s) },
+		clearFn: func() {
+			clear(s)
+			clear(priv)
+			priv = nil
+		},
 	}
 	k.public = PublicKey{algorithm: AlgED25519, key: string(pub), bits: 256}
 	k.public.tag = keyTag(k.public.AppendData(nil))
@@ -555,9 +613,17 @@ func newEd448Key(seed []byte) (*PrivateKey, error) {
 	}
 	k := &PrivateKey{
 		sign: func(data []byte) ([]byte, error) {
+			if priv == nil {
+				return nil, ErrPrivateKey
+			}
 			return ed448.Sign(priv, data, ""), nil
 		},
 		secret: func() []byte { return bytes.Clone(s) },
+		clearFn: func() {
+			clear(s)
+			clear(priv)
+			priv = nil
+		},
 	}
 	k.public = PublicKey{algorithm: AlgED448, key: string(pub), bits: 456}
 	k.public.tag = keyTag(k.public.AppendData(nil))
@@ -566,12 +632,16 @@ func newEd448Key(seed []byte) (*PrivateKey, error) {
 
 func newRSAKey(alg uint8, key *rsa.PrivateKey) (*PrivateKey, error) {
 	if key == nil || key.N == nil || key.N.BitLen() < MinRSABits || key.N.BitLen() > MaxRSABits {
+		clearRSAKey(key)
 		return nil, ErrPrivateKey
 	}
 	der := x509.MarshalPKCS1PrivateKey(key)
 	rawPub := encodeRSAPublicKey(&key.PublicKey)
 	k := &PrivateKey{
 		sign: func(data []byte) ([]byte, error) {
+			if key == nil {
+				return nil, ErrPrivateKey
+			}
 			if alg == AlgRSASHA512 {
 				h := sha512.Sum512(data)
 				return rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA512, h[:])
@@ -580,6 +650,11 @@ func newRSAKey(alg uint8, key *rsa.PrivateKey) (*PrivateKey, error) {
 			return rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, h[:])
 		},
 		secret: func() []byte { return bytes.Clone(der) },
+		clearFn: func() {
+			clear(der)
+			clearRSAKey(key)
+			key = nil
+		},
 	}
 	k.public = PublicKey{algorithm: alg, key: string(rawPub), bits: uint16(key.N.BitLen() & 0xffff)}
 	k.public.tag = keyTag(k.public.AppendData(nil))

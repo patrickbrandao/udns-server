@@ -34,7 +34,12 @@ const restricted = {
   "change DNSSEC":
     /^(Turn DNSSEC (on|off)|Confirm (the|that)|Change the (key|proof)|Cancel the key|Keep DNSSEC on).*$/,
   "turn logs on and off": /^Turn (query logging|debug mode) (on|off)$/,
-  "change zone settings": /^(Turn ECS (on|off)|Save protocol options|Send NOTIFY|Resync now)$/,
+  "export queries": /^Export queries$/,
+  "send notify": /^Send NOTIFY$/,
+  "change transfers":
+    /^(Resync now|Add (transfer rule|NOTIFY target|primary|NOTIFY rule|group profile)|Remove (transfer rule|NOTIFY target|primary|NOTIFY rule|group profile) \d+|Rule \d+ (TCP|XoT|XoQ)|Notify zone NS records|Enable DNS UPDATE forwarding|Require TSIG|Save transfer configuration|Add member|Update COO|Remove member .+)$/,
+  "change zone settings":
+    /^(Enable zone|Disable zone|Turn ECS (on|off)|Save routing options|Enable dynamic Auto-PTR synthesis.*|Save protocol options|Export BIND zone file|Overwrite existing non-apex records|Validate import \(dry run\)|Import records|Clone zone|Resync now)$/,
   "change accounts":
     /^(New account|Save|Administrator|Give access|Make (editor|viewer) in .+|Remove access to .+|Reset password…|Deactivate|Activate|Delete account…)$/,
   "change the group": /^(Read again|Retire .+)$/,
@@ -43,7 +48,7 @@ const restricted = {
 /** Controls for whoever sees the page: reading, moving around and the own account. */
 const free = [
   /^(udns-server|Zones|Sign in|Sign out|Cancel|Your account, \w+|Go to the zones)$/,
-  /^(Records|Views|DNSSEC|History)$/,
+  /^(Records|Views|DNSSEC|Transfers|History)$/,
   /^Records in [a-z0-9][a-z0-9_-]*$/,
   /^(Manage views|Switch to Default view)$/,
   /^(Load more|Show all \d+|Show (?:it|them)|Only inactive \(\d+\)|Copy .+)$/,
@@ -97,6 +102,13 @@ export const rules = {
     reader: [],
     "editor of another zone": [],
   },
+  "/zones/:zone/transfers": {
+    heading: "{zone} Transfers",
+    administrator: ["send notify", "change transfers"],
+    editor: ["send notify"],
+    reader: [],
+    "editor of another zone": [],
+  },
   "/zones/:zone/history": {
     heading: "{zone} History",
     administrator: ["restore records"],
@@ -113,7 +125,12 @@ export const rules = {
   },
   "/zones/:zone/settings": {
     heading: "{zone} Settings",
-    ...administratorOnly(["turn logs on and off", "change zone settings", "delete the zone"]),
+    ...administratorOnly([
+      "turn logs on and off",
+      "change zone settings",
+      "send notify",
+      "delete the zone",
+    ]),
   },
   "/account": { heading: "Your account", ...everybody([]) },
   "/password": { heading: "Change password", bare: true, ...everybody([]) },
@@ -121,7 +138,7 @@ export const rules = {
   "/users/:user": { heading: "Account editor", ...administratorOnly(["change accounts"]) },
   "/servers": { heading: "Servers", ...administratorOnly(["change the group"]) },
   "/logs": { heading: "Query logging and debug", ...administratorOnly(["turn logs on and off"]) },
-  "/logs/queries": { heading: "Logged queries", ...administratorOnly([]) },
+  "/logs/queries": { heading: "Logged queries", ...administratorOnly(["export queries"]) },
   "/logs/audit": { heading: "Audit", ...administratorOnly([]) },
   "/logs/access": { heading: "Access", ...administratorOnly([]) },
   "/*": { heading: "Page not found", ...everybody([]) },
@@ -148,7 +165,7 @@ export const states = [
   {
     path: "/zones/shop.example.com/settings",
     heading: "shop.example.com Settings",
-    can: ["turn logs on and off", "change zone settings", "delete the zone"],
+    can: ["turn logs on and off", "change zone settings", "send notify", "delete the zone"],
   },
   { path: "/zones/nothing.example", heading: "Zone not found", can: [] },
   { path: "/users/admin", heading: "Account admin", can: ["change accounts"] },

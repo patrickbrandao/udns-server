@@ -188,18 +188,25 @@ type Value struct {
 	// (D-0034), is kept but not used here. It is found again each time the value is read, so a
 	// later version that accepts the set uses it.
 	Rejected error
+	// Meta is optional synchronized metadata for a KindRRset (disabled, comment, expires_at,
+	// auto_hints, weights; D-0008, D-0057). Nil when the RRset has no metadata.
+	Meta *RRsetMeta
 
 	Data json.RawMessage
 }
 
-// RawRRset is the TTL of a set and the data of its records, which may not be valid.
+// RawRRset is the TTL of a set, the data of its records (which may not be valid), and optional
+// raw JSON metadata (preserving unknown fields from newer versions per D-0034).
 type RawRRset struct {
 	TTL  uint32
 	Data [][]byte
+	Meta json.RawMessage
 }
 
 // IsZero reports whether the item does not exist.
-func (v Value) IsZero() bool { return v.RRset == nil && v.Raw == nil && v.Data == nil }
+func (v Value) IsZero() bool {
+	return v.RRset == nil && v.Raw == nil && v.Data == nil && (v.Meta == nil || v.Meta.IsZero())
+}
 
 // acceptRRset checks a set against the rules of this version of the program that concern the
 // set alone, whatever else the zone has. Other versions may have others. The rules of the zone as
@@ -227,7 +234,7 @@ func (v Value) encode(k Key) ([]byte, error) {
 	case v.IsZero():
 		return nil, nil
 	case k.Kind != KindRRset:
-		if v.RRset != nil || raw != nil {
+		if v.RRset != nil || raw != nil || (v.Meta != nil && !v.Meta.IsZero()) {
 			return nil, ErrValueKind
 		}
 		if !utf8.Valid(v.Data) || !json.Valid(v.Data) || bytes.TrimLeft(v.Data, " \t\r\n")[0] != '{' {
@@ -237,6 +244,9 @@ func (v Value) encode(k Key) ([]byte, error) {
 	case v.Data != nil:
 		return nil, ErrValueKind
 	case raw == nil:
+		if v.RRset == nil {
+			return nil, ErrValueKind
+		}
 		if !v.RRset.Name.Equal(k.Name) || v.RRset.Type != k.Type {
 			return nil, ErrValueKey
 		}
@@ -253,6 +263,26 @@ func (v Value) encode(k Key) ([]byte, error) {
 	return out, nil
 }
 
+// encodeMeta returns the compact JSON string of RRset metadata for the database, or empty string.
+func (v Value) encodeMeta(k Key) (string, error) {
+	if v.IsZero() {
+		return "", nil
+	}
+	if k.Kind != KindRRset {
+		if v.Meta != nil && !v.Meta.IsZero() {
+			return "", ErrValueKind
+		}
+		return "", nil
+	}
+	if v.Raw != nil && len(v.Raw.Meta) > 0 {
+		return compactMetaJSON(v.Raw.Meta)
+	}
+	if v.Meta != nil && !v.Meta.IsZero() {
+		return string(EncodeRRsetMeta(*v.Meta)), nil
+	}
+	return "", nil
+}
+
 func rawOf(set *dns.RRset) *RawRRset {
 	raw := &RawRRset{TTL: set.TTL}
 	for r := range set.Records() {
@@ -261,8 +291,8 @@ func rawOf(set *dns.RRset) *RawRRset {
 	return raw
 }
 
-// decode reads what encode wrote for the item k.
-func (s *Store) decode(k Key, b []byte) (Value, error) {
+// decodeWithMeta reads what encode and encodeMeta wrote for the item k.
+func (s *Store) decodeWithMeta(k Key, b []byte, meta string) (Value, error) {
 	if b == nil {
 		return Value{}, nil
 	}
@@ -273,21 +303,64 @@ func (s *Store) decode(k Key, b []byte) (Value, error) {
 	if !ok {
 		return Value{}, fmt.Errorf("%w: %s is not valid", ErrCorrupt, k)
 	}
+	if meta != "" {
+		raw.Meta = json.RawMessage(meta)
+	}
 	return s.read(k, raw), nil
 }
 
 // read returns the value of a set, used or not by this version of the program.
 func (s *Store) read(k Key, raw RawRRset) Value {
+	var metaPtr *RRsetMeta
+	if len(raw.Meta) > 0 {
+		if m := ParseRRsetMeta(raw.Meta); !m.IsZero() {
+			metaPtr = &m
+		}
+	}
 	set, err := s.accept(k, raw)
 	if err != nil {
-		return Value{Raw: &raw, Rejected: err}
+		return Value{Raw: &raw, Rejected: err, Meta: metaPtr}
 	}
-	return Value{RRset: &set, Raw: &raw}
+	return Value{RRset: &set, Raw: &raw, Meta: metaPtr}
 }
 
 // edited checks a new value given by a user of this server, with all the rules, and returns it
 // as it is kept: the serial of the SOA zero, the JSON without spaces.
 func (s *Store) edited(k Key, v Value) (Value, error) {
+	var metaRaw json.RawMessage
+	if k.Kind == KindRRset {
+		switch {
+		case v.Meta != nil:
+			if v.Meta.Disabled && isApexProtected(k.Zone, k.Name, k.Type) {
+				return Value{}, ErrDisableApex
+			}
+			if v.Raw != nil && len(v.Raw.Meta) > 0 {
+				compacted, err := compactMetaJSON(v.Raw.Meta)
+				if err != nil {
+					return Value{}, err
+				}
+				merged, err := mergeRRsetMetaJSON(compacted, *v.Meta)
+				if err != nil {
+					return Value{}, err
+				}
+				metaRaw = merged
+			} else {
+				metaRaw = EncodeRRsetMeta(*v.Meta)
+			}
+		case v.Raw != nil && len(v.Raw.Meta) > 0:
+			compacted, err := compactMetaJSON(v.Raw.Meta)
+			if err != nil {
+				return Value{}, err
+			}
+			metaRaw = json.RawMessage(compacted)
+		}
+		if len(metaRaw) > 0 {
+			m := ParseRRsetMeta(metaRaw)
+			if m.Disabled && isApexProtected(k.Zone, k.Name, k.Type) {
+				return Value{}, ErrDisableApex
+			}
+		}
+	}
 	if v.RRset != nil {
 		v.Raw = nil // the user may have changed RRset only
 	}
@@ -312,13 +385,16 @@ func (s *Store) edited(k Key, v Value) (Value, error) {
 		return Value{Data: out.Bytes()}, err
 	}
 	raw, _ := splitRRset(b)
+	raw.Meta = metaRaw
 	if v = s.read(k, raw); v.Rejected != nil {
 		return Value{}, v.Rejected
 	}
 	if k.Type == dns.TypeSOA {
 		v = s.withSerial(k, v, 0)
 	}
-	v.Raw = rawOf(v.RRset) // in the order of the set
+	canonRaw := rawOf(v.RRset) // in the order of the set
+	canonRaw.Meta = metaRaw
+	v.Raw = canonRaw
 	return v, nil
 }
 
@@ -328,13 +404,21 @@ func (s *Store) withSerial(k Key, v Value, serial uint32) Value {
 		return v
 	}
 	raw := rawOf(v.RRset)
+	if v.Raw != nil && len(v.Raw.Meta) > 0 {
+		raw.Meta = bytes.Clone(v.Raw.Meta)
+	}
 	for i, d := range raw.Data {
 		if soa, err := dns.ReadSOA(d); err == nil {
 			soa.Serial = serial
 			raw.Data[i] = soa.AppendData(nil)
 		}
 	}
-	return s.read(k, *raw)
+	out := s.read(k, *raw)
+	if out.Meta == nil && v.Meta != nil && !v.Meta.IsZero() {
+		cp := cloneRRsetMeta(*v.Meta)
+		out.Meta = &cp
+	}
+	return out
 }
 
 func splitRRset(b []byte) (raw RawRRset, ok bool) {

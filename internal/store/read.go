@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -178,24 +179,46 @@ const (
 		"AND o.account = i.account AND o.id = '' AND o.created <> zeroblob(16))"
 )
 
-// activeZoneNewest returns the newest version of zone if it exists and, for a named view,
-// its default zone exists and the view was not created before the default zone's floor.
-func activeZoneNewest(t *txn, zone Key) (newest Version, exists bool, err error) {
+// activeZoneState returns the newest version and raw JSON value of zone (for default view)
+// if it exists and, for a named view, its default zone exists and the view was not created
+// before the default zone's floor.
+func activeZoneState(t *txn, zone Key) (newest Version, value []byte, exists bool, err error) {
 	if zone.Kind != KindZone {
-		return Version{}, false, nil
+		return Version{}, nil, false, nil
 	}
 	name := nameKey(zone.Zone)
 	if zone.View == "" {
-		exists, err = t.get("SELECT newest FROM item WHERE kind = 'zone' AND zone = ? AND view = '' AND account = '' AND id = '' "+
-			"AND created <> zeroblob(16)", []any{name}, &newest)
-		return newest, exists, err
+		exists, err = t.get("SELECT newest, value FROM item WHERE kind = 'zone' AND zone = ? AND view = '' AND account = '' AND id = '' "+
+			"AND created <> zeroblob(16)", []any{name}, &newest, &value)
+		return newest, value, exists, err
 	}
 	exists, err = t.get("SELECT v.newest FROM item AS v JOIN item AS d "+
 		"ON d.kind = 'zone' AND d.zone = v.zone AND d.view = '' AND d.account = '' AND d.id = '' "+
 		"WHERE v.kind = 'zone' AND v.zone = ? AND v.view = ? AND v.account = '' AND v.id = '' "+
 		"AND v.created <> zeroblob(16) AND d.created <> zeroblob(16) AND v.created >= d.floor",
 		[]any{name, zone.View}, &newest)
-	return newest, exists, err
+	return newest, nil, exists, err
+}
+
+// legacyZoneRRsetMeta parses legacy ZoneData.RRsetMeta from a raw KindZone value only when
+// the JSON contains "rrset_meta" (fast-path nil for native post-0008 zones).
+func legacyZoneRRsetMeta(zoneVal []byte) map[string]RRsetMeta {
+	if len(zoneVal) == 0 || !bytes.Contains(zoneVal, []byte(`"rrset_meta"`)) {
+		return nil
+	}
+	return ParseZoneData(zoneVal).RRsetMeta
+}
+
+// applyLegacyRRsetMeta falls back to legacy ZoneData.RRsetMeta when a default-view RRset row
+// has no native meta column value (empty string; "{}" means explicitly cleared on this version).
+func applyLegacyRRsetMeta(v *Value, key Key, rawMeta string, legacy map[string]RRsetMeta) {
+	if rawMeta != "" || len(legacy) == 0 || key.View != "" {
+		return
+	}
+	if m, ok := legacy[RRsetMetaKey(key.Name, key.Type)]; ok && !m.IsZero() {
+		cp := cloneRRsetMeta(m)
+		v.Meta = &cp
+	}
 }
 
 func (s *Store) listItems(t *txn, q Query) ([]Item, error) {
@@ -261,10 +284,11 @@ const typeParam = "CAST(? AS INTEGER)"
 // eachRRset calls f for each set of records that the query asks for.
 func (s *Store) eachRRset(t *txn, q Query, f func(Item)) error {
 	zone := nameKey(*q.Zone)
-	newest, found, err := activeZoneNewest(t, Key{Kind: KindZone, Zone: *q.Zone, View: q.View})
+	newest, zoneVal, found, err := activeZoneState(t, Key{Kind: KindZone, Zone: *q.Zone, View: q.View})
 	if err != nil || !found {
 		return err
 	}
+	legacyMeta := legacyZoneRRsetMeta(zoneVal)
 	var where condition
 	where.and("zone = ? AND view = ? AND value IS NOT NULL", zone, q.View)
 	if q.Name != nil {
@@ -276,20 +300,32 @@ func (s *Store) eachRRset(t *txn, q Query, f func(Item)) error {
 	if q.After != nil {
 		where.and("(name, type) > (?, ?)", q.After.rrsetArgs()[2:]...)
 	}
-	query := where.limited("SELECT name, type, version, value, active FROM rrset", "name, type", q.Limit)
+	selectCols := "SELECT name, type, version, value, meta, active FROM rrset"
+	if !s.hasRRsetMeta {
+		selectCols = "SELECT name, type, version, value, '', active FROM rrset"
+	}
+	query := where.limited(selectCols, "name, type", q.Limit)
 	return t.each(query, where.args, func(scan func(...any) error) error {
 		item := Item{Key: Key{Kind: KindRRset, Zone: q.Zone.Lower(), View: q.View}}
 		var value []byte
-		if err := scan(nameColumn{&item.Key.Name}, &item.Key.Type, &item.Version, &value, &item.Active); err != nil {
+		var metaStr string
+		if err := scan(nameColumn{&item.Key.Name}, &item.Key.Type, &item.Version, &value, &metaStr, &item.Active); err != nil {
 			return dbError("read a set of records", err)
 		}
-		if item.Value, err = s.decode(item.Key, value); err != nil {
+		if item.Value, err = s.decodeWithMeta(item.Key, value, metaStr); err != nil {
 			return err
 		}
+		applyLegacyRRsetMeta(&item.Value, item.Key, metaStr, legacyMeta)
 		if item.Key.Type == dns.TypeSOA {
 			serial := newest.Serial()
-			if ls, ok, lerr := loadLocalSerial(t, q.Zone.Lower()); lerr == nil && ok {
-				serial = ls
+			if q.View == "" {
+				ls, ok, lerr := loadLocalSerial(t, q.Zone.Lower())
+				if lerr != nil {
+					return lerr
+				}
+				if ok && dns.SerialGreater(ls, serial) {
+					serial = ls
+				}
 			}
 			item.Value = s.withSerial(item.Key, item.Value, serial)
 		}
@@ -557,22 +593,25 @@ func readInfo(t *txn, version Version) (b BatchInfo, err error) {
 // readChanges reads the changes of a batch that fit the filter, without the private parts.
 func (s *Store) readChanges(t *txn, version Version, filter string, args []any) ([]Change, error) {
 	var changes []Change
-	err := t.each("SELECT op, kind, zone, view, name, type, account, id, value, previous, previous_version, "+
-		"zone_created, account_created, private, seen "+
-		"FROM change WHERE "+filter+" AND version = ? ORDER BY position", append(args[:len(args):len(args)], version.bytes()),
+	cols := "op, kind, zone, view, name, type, account, id, value, meta, previous, previous_meta, previous_version, zone_created, account_created, private, seen"
+	if !s.hasRRsetMeta {
+		cols = "op, kind, zone, view, name, type, account, id, value, '', previous, '', previous_version, zone_created, account_created, private, seen"
+	}
+	err := t.each("SELECT "+cols+" FROM change WHERE "+filter+" AND version = ? ORDER BY position", append(args[:len(args):len(args)], version.bytes()),
 		func(scan func(...any) error) error {
 			var c Change
 			k := &c.Key
 			var value, previous []byte
+			var metaStr, prevMetaStr string
 			err := scan(&c.Op, &k.Kind, nameColumn{&k.Zone}, &k.View, nameColumn{&k.Name}, &k.Type, &k.Account, &k.ID,
-				&value, &previous, &c.PreviousVersion, &c.Created.Zone, &c.Created.Account, &c.PrivateOmitted, &c.Seen)
+				&value, &metaStr, &previous, &prevMetaStr, &c.PreviousVersion, &c.Created.Zone, &c.Created.Account, &c.PrivateOmitted, &c.Seen)
 			if err != nil {
 				return dbError("read a change", err)
 			}
-			if c.Value, err = s.decode(*k, value); err != nil {
+			if c.Value, err = s.decodeWithMeta(*k, value, metaStr); err != nil {
 				return err
 			}
-			c.Previous, err = s.decode(*k, previous)
+			c.Previous, err = s.decodeWithMeta(*k, previous, prevMetaStr)
 			changes = append(changes, c)
 			return err
 		})
@@ -601,6 +640,51 @@ func received(t *txn) (map[ServerID]uint64, error) {
 		return err
 	})
 	return out, err
+}
+
+// KnownBatches reports, for each batch header in batches, whether this store already knows the
+// batch under the same sequence and version-monotonicity rules as ApplyBatches (originState.knows),
+// using a single read-only transaction without acquiring the writing connection.
+//
+// An entry is false whenever Origin, Seq or Version is invalid, the batch is not yet known, or
+// its version conflicts with the stored batch or neighboring batches (ErrSequence), so callers
+// forward it to ApplyBatches to handle normally.
+func (s *Store) KnownBatches(ctx context.Context, batches []BatchInfo) ([]bool, error) {
+	if len(batches) == 0 {
+		return nil, nil
+	}
+	known := make([]bool, len(batches))
+	err := s.view(ctx, func(t *txn) error {
+		origins := make(map[ServerID]originState)
+		for i, b := range batches {
+			if b.Origin == 0 || b.Seq == 0 || b.Seq > maxSequence ||
+				b.Version.Server != b.Origin || b.Version.Time > maxVersionTime {
+				continue
+			}
+			state, ok := origins[b.Origin]
+			if !ok {
+				var err error
+				state, err = readOrigin(t, b.Origin)
+				if err != nil {
+					return err
+				}
+				origins[b.Origin] = state
+			}
+			match, err := state.knows(t, b)
+			if err != nil {
+				if errors.Is(err, ErrSequence) {
+					continue
+				}
+				return err
+			}
+			known[i] = match
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return known, nil
 }
 
 // MissingPrivate returns the batches, received and recorded, that came without a private part that
@@ -648,6 +732,20 @@ func countMissingPrivate(t *txn) (items, reserved int, err error) {
 	_, err = t.get("SELECT (SELECT count(*) FROM item WHERE private_missing = 1), (SELECT count(*) FROM reserve WHERE private_missing = 1)",
 		nil, &items, &reserved)
 	return items, reserved, err
+}
+
+// BatchOriginSeq returns the origin server and per-origin sequence number of the batch with the
+// given version, or ok=false if that batch is not stored locally (for example, after retention
+// pruning or snapshot import without that historical batch).
+func (s *Store) BatchOriginSeq(ctx context.Context, version Version) (origin ServerID, seq uint64, ok bool, err error) {
+	if version.IsZero() {
+		return 0, 0, false, nil
+	}
+	err = s.view(ctx, func(t *txn) error {
+		ok, err = t.get("SELECT origin, seq FROM batch WHERE version = ?", []any{version.bytes()}, &origin, &seq)
+		return err
+	})
+	return origin, seq, ok, err
 }
 
 // BatchWithPrivate returns the batch of a version that another server asked for, as Batches does. The
@@ -827,6 +925,7 @@ func (s *Store) zoneAt(t *txn, zone Key, at Version, only *dns.Name) (value Valu
 		return Value{}, nil, fmt.Errorf("%s: %w", zone, ErrNotFound)
 	}
 	value = Value{Data: data}
+	legacyMeta := legacyZoneRRsetMeta(data)
 
 	// The same for each set.
 	args := []any{name, zone.View, at.bytes(), floor.bytes()}
@@ -835,26 +934,35 @@ func (s *Store) zoneAt(t *txn, zone Key, at Version, only *dns.Name) (value Valu
 		one = " AND name = ?5"
 		args = append(args, nameKey(*only))
 	}
+	metaCol, prevMetaCol := "meta", "previous_meta"
+	if !s.hasRRsetMeta {
+		metaCol, prevMetaCol = "''", "''"
+	}
 	err = t.each(`
-		WITH past (name, type, version, value, zone_created) AS (
-			SELECT name, type, version, value, zone_created FROM rrset WHERE zone = ?1 AND view = ?2`+one+`
-			UNION ALL SELECT name, type, version, value, zone_created FROM dropped_rrset WHERE zone = ?1 AND view = ?2`+one+`
-			UNION ALL SELECT name, type, version, value, zone_created FROM change WHERE kind = 'rrset' AND zone = ?1 AND view = ?2`+one+`
-			UNION ALL SELECT name, type, previous_version, previous, min(previous_version, zone_created) FROM change
+		WITH past (name, type, version, value, meta, zone_created) AS (
+			SELECT name, type, version, value, `+metaCol+`, zone_created FROM rrset WHERE zone = ?1 AND view = ?2`+one+`
+			UNION ALL SELECT name, type, version, value, `+metaCol+`, zone_created FROM dropped_rrset WHERE zone = ?1 AND view = ?2`+one+`
+			UNION ALL SELECT name, type, version, value, `+metaCol+`, zone_created FROM change WHERE kind = 'rrset' AND zone = ?1 AND view = ?2`+one+`
+			UNION ALL SELECT name, type, previous_version, previous, `+prevMetaCol+`, min(previous_version, zone_created) FROM change
 				WHERE kind = 'rrset' AND zone = ?1 AND view = ?2`+one+`
 		)
-		SELECT name, type, max(version), value FROM past WHERE version <= ?3 AND zone_created >= ?4
+		SELECT name, type, max(version), value, meta FROM past WHERE version <= ?3 AND zone_created >= ?4
 		GROUP BY name, type ORDER BY name, type`,
 		args, func(scan func(...any) error) error {
 			item := Item{Key: Key{Kind: KindRRset, Zone: zone.Zone, View: zone.View}}
 			var b []byte
-			if err := scan(nameColumn{&item.Key.Name}, &item.Key.Type, &item.Version, &b); err != nil || b == nil {
+			var metaStr string
+			if err := scan(nameColumn{&item.Key.Name}, &item.Key.Type, &item.Version, &b, &metaStr); err != nil || b == nil {
 				return err
 			}
-			v, err := s.decode(item.Key, b)
+			v, err := s.decodeWithMeta(item.Key, b, metaStr)
+			if err != nil {
+				return err
+			}
+			applyLegacyRRsetMeta(&v, item.Key, metaStr, legacyMeta)
 			item.Value = v
 			sets = append(sets, pastSet{Item: item})
-			return err
+			return nil
 		})
 	if err != nil {
 		return Value{}, nil, err

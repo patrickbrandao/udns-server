@@ -404,4 +404,231 @@ describe("lists and errors", () => {
     const err = await failure(api.queryLogEntries("", null, signal));
     expect([err.status, err.code]).toEqual([409, "log_unavailable"]);
   });
+
+  it("validates strict UTC expires_at, transfer ACL rules, timer bounds, and TSIG key scope in the mock API", async () => {
+    await signIn("admin");
+
+    // D-09: Reject non-Z offset, > 40 chars, and 0001-01-01T00:00:00Z on batch expires_at.
+    for (const bad of [
+      "2027-01-01T00:00:00+02:00",
+      `2027-01-01T00:00:00.${"0".repeat(25)}Z`,
+      "0001-01-01T00:00:00Z",
+    ]) {
+      const err = await failure(
+        api.saveBatch("example.net", [
+          {
+            op: "put",
+            name: "exp",
+            type: "A",
+            ttl: 300,
+            records: ["192.0.2.9"],
+            version: null,
+            expires_at: bad,
+          },
+        ]),
+      );
+      expect(err.status).toBe(422);
+      expect(err.problem.errors?.[0]?.field).toBe("expires_at");
+    }
+
+    const zone = await api.zone("example.net", signal);
+    // D-11: Empty allow_transfer / allow_notify rules rejected with 422.
+    expect(
+      (await failure(api.setZoneTransfer(zone, { transfer: { allow_transfer: [{}] } }))).status,
+    ).toBe(422);
+    expect(
+      (await failure(api.setZoneTransfer(zone, { transfer: { allow_notify: [{}] } }))).status,
+    ).toBe(422);
+
+    // D-06: minimum_refresh > max_refresh rejected with 422.
+    expect(
+      (
+        await failure(
+          api.setZoneTransfer(zone, { transfer: { minimum_refresh: 300, max_refresh: 100 } }),
+        )
+      ).status,
+    ).toBe(422);
+
+    // D-11: TSIG scope rejects unknown key, acme_only key, and key with F11 rules; accepts plain zone key.
+    await api.createTsigKey("example.net", {
+      name: "ruled",
+      algorithm: "hmac-sha256",
+      acme_only: false,
+      acme_name: null,
+      rules: [{ pattern: "home.example.net", types: ["A"] }],
+      expires_at: null,
+    });
+    for (const badKey of ["missing.example.net", "certbot-web1.example.net", "ruled.example.net"]) {
+      const err = await failure(
+        api.setZoneTransfer(zone, {
+          transfer: { allow_transfer: [{ tsig_key_names: [badKey] }] },
+        }),
+      );
+      expect(err.status).toBe(422);
+    }
+    const ok = await api.setZoneTransfer(zone, {
+      transfer: { allow_transfer: [{ tsig_key_names: ["dhcp-updates.example.net"] }] },
+    });
+    expect(ok.transfer?.allow_transfer?.[0]?.tsig_key_names).toEqual(["dhcp-updates.example.net"]);
+  });
+
+  it("canonically orders A/AAAA records by IP bytes and aligns weights on POST /batches and PUT /rrsets (D3-01)", async () => {
+    await signIn("editor");
+
+    // 1. POST /batches: IPv4 numeric byte order (192.0.2.2 < 192.0.2.9 < 192.0.2.10) + IPv6 expanded vs abbreviated.
+    const batchRes = await api.saveBatch("example.net", [
+      {
+        op: "put",
+        name: "wrr4",
+        type: "A",
+        ttl: 300,
+        records: ["192.0.2.10", "192.0.2.2", "192.0.2.9"],
+        version: null,
+        weights: [50, 20, 30],
+      },
+      {
+        op: "put",
+        name: "wrr6",
+        type: "AAAA",
+        ttl: 300,
+        records: ["2001:db8::2", "2001:0db8::1"],
+        version: null,
+        weights: [80, 20],
+      },
+    ]);
+    expect(batchRes.changes[0]?.after?.records).toEqual(["192.0.2.2", "192.0.2.9", "192.0.2.10"]);
+    expect(batchRes.changes[1]?.after?.records).toEqual(["2001:db8::1", "2001:db8::2"]);
+
+    const stored4 = await readSet("wrr4", "A");
+    expect(stored4.records).toEqual(["192.0.2.2", "192.0.2.9", "192.0.2.10"]);
+    expect(stored4.weights).toEqual([20, 30, 50]);
+
+    const stored6 = await readSet("wrr6", "AAAA");
+    expect(stored6.records).toEqual(["2001:db8::1", "2001:db8::2"]);
+    expect(stored6.weights).toEqual([20, 80]);
+
+    // Canonical IPv6 duplicate spellings are refused with 422.
+    const dup6 = await failure(
+      api.saveBatch("example.net", [
+        {
+          op: "put",
+          name: "dup6",
+          type: "AAAA",
+          ttl: 300,
+          records: ["2001:db8::1", "2001:0db8::1"],
+          version: null,
+        },
+      ]),
+    );
+    expect(dup6.status).toBe(422);
+
+    // 2. PUT /zones/{zone}/rrsets/{name}/{type} + GET single RRset mirror canonical sort and AlignWeights.
+    const putResp = await transport("/api/v1/zones/example.net/rrsets/putwrr/A", {
+      method: "PUT",
+      headers: { ...fromInterface, "If-None-Match": "*", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ttl: 120,
+        records: ["192.0.2.9", "192.0.2.2"],
+        weights: [90, 10],
+      }),
+    });
+    expect(putResp.status).toBe(200);
+    const putBody = (await putResp.json()) as {
+      batch: string | null;
+      changes: { after: { records: string[] } | null }[];
+    };
+    expect(putBody.batch).not.toBeNull();
+    expect(putBody.changes[0]?.after?.records).toEqual(["192.0.2.2", "192.0.2.9"]);
+
+    const getResp = await transport("/api/v1/zones/example.net/rrsets/putwrr/A", {});
+    expect(getResp.status).toBe(200);
+    const getBody = (await getResp.json()) as {
+      records: string[];
+      weights?: number[];
+      version: string;
+    };
+    expect(getBody.records).toEqual(["192.0.2.2", "192.0.2.9"]);
+    expect(getBody.weights).toEqual([10, 90]);
+
+    // PUT AAAA with expanded form also canonicalizes and realigns weights.
+    const put6 = await transport("/api/v1/zones/example.net/rrsets/putwrr6/AAAA", {
+      method: "PUT",
+      headers: { ...fromInterface, "If-None-Match": "*", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ttl: 120,
+        records: ["2001:db8::10", "2001:0db8::2"],
+        weights: [70, 30],
+      }),
+    });
+    expect(put6.status).toBe(200);
+    const get6 = (await (
+      await transport("/api/v1/zones/example.net/rrsets/putwrr6/AAAA", {})
+    ).json()) as { records: string[]; weights?: number[] };
+    expect(get6.records).toEqual(["2001:db8::2", "2001:db8::10"]);
+    expect(get6.weights).toEqual([30, 70]);
+  });
+
+  it("refuses resync (422) and returns NotifyResult.error on disabled zones (D5-01)", async () => {
+    await signIn("admin");
+
+    const primGet = (await (await transport("/api/v1/zones/example.net", {})).json()) as {
+      version: string;
+    };
+    const disPrim = await transport("/api/v1/zones/example.net/options", {
+      method: "PUT",
+      headers: {
+        ...fromInterface,
+        "If-Match": `"${primGet.version}"`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ disabled: true }),
+    });
+    expect(disPrim.status).toBe(200);
+
+    const notifyResp = await transport("/api/v1/zones/example.net/notify", {
+      method: "POST",
+      headers: { ...fromInterface },
+    });
+    expect(notifyResp.status).toBe(200);
+    const notifyBody = (await notifyResp.json()) as {
+      sent: number;
+      error?: string;
+    };
+    expect(notifyBody.sent).toBe(0);
+    expect(notifyBody.error).toBe("zone example.net. is disabled");
+
+    const createSec = await transport("/api/v1/zones", {
+      method: "POST",
+      headers: { ...fromInterface, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        names: ["sec-mock110.example"],
+        kind: "secondary",
+        transfer: {
+          primaries: [{ address: "198.51.100.10", port: 53, transport: "tcp" }],
+        },
+      }),
+    });
+    expect(createSec.status).toBe(201);
+    const secGet = (await (await transport("/api/v1/zones/sec-mock110.example", {})).json()) as {
+      version: string;
+    };
+    const disSec = await transport("/api/v1/zones/sec-mock110.example/options", {
+      method: "PUT",
+      headers: {
+        ...fromInterface,
+        "If-Match": `"${secGet.version}"`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ disabled: true }),
+    });
+    expect(disSec.status).toBe(200);
+
+    const resyncResp = await transport("/api/v1/zones/sec-mock110.example/resync", {
+      method: "POST",
+      headers: { ...fromInterface },
+    });
+    expect(resyncResp.status).toBe(422);
+    const resyncBody = (await resyncResp.json()) as { code: string };
+    expect(resyncBody.code).toBe("invalid_request");
+  });
 });

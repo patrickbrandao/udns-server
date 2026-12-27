@@ -23,6 +23,7 @@ import { DnssecPage } from "./pages/zone/DnssecPage";
 import { HistoryPage } from "./pages/zone/HistoryPage";
 import { RecordsPage } from "./pages/zone/RecordsPage";
 import { SettingsPage } from "./pages/zone/SettingsPage";
+import { TransfersPage } from "./pages/zone/TransfersPage";
 import { TsigKeysPage } from "./pages/zone/TsigKeysPage";
 import { ViewsPage } from "./pages/zone/ViewsPage";
 import { ZoneLayout } from "./pages/zone/ZoneLayout";
@@ -69,6 +70,7 @@ export const routes: RouteObject[] = [
                   page("", "zone-viewer", <RecordsPage />),
                   page("views", "zone-viewer", <ViewsPage />),
                   page("dnssec", "zone-viewer", <DnssecPage />),
+                  page("transfers", "zone-viewer", <TransfersPage />),
                   page("history", "zone-viewer", <HistoryPage />),
                   page("tsig-keys", "zone-editor", <TsigKeysPage />),
                   page("settings", "zone-administrator", <SettingsPage />),

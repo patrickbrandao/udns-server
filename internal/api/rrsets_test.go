@@ -3,10 +3,14 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -188,7 +192,7 @@ func TestRRsetRefused(t *testing.T) {
 		{"www/AAAA", object{"records": []string{"2001:db8::1"}, "ttl": 1.5}, "invalid_request", "ttl: Must be a whole number from 0 to 2147483647."},
 		{"www/AAAA", object{"records": []string{"2001:db8::1"}, "ttl": "300"}, "invalid_request", "ttl: Must be a whole number from 0 to 2147483647."},
 		{"www/AAAA", object{"records": []string{"2001:db8::1"}, "ttl": nil}, "invalid_request", "ttl: Must be a whole number from 0 to 2147483647."},
-		{"www/AAAA", object{"records": []string{"2001:db8::1"}, "name": "x"}, "invalid_request", "<nil>: There is a field that does not exist. This request has: records, ttl."},
+		{"www/AAAA", object{"records": []string{"2001:db8::1"}, "name": "x"}, "invalid_request", "<nil>: There is a field that does not exist. This request has: auto_hints, comment, disabled, expires_at, records, sync_ptr, ttl, weights."},
 		{"www/NOTHING", object{"records": []string{"x"}}, "invalid_request", "type: Unknown record type; a type without a name is written as TYPE and its number."},
 		{"www/aaaa", object{"records": []string{"x"}}, "invalid_request", "type: Must be in capital letters, such as AAAA."},
 		{"www/ANY", object{"records": []string{"x"}}, "invalid_request", "type: Records of this type cannot be created."},
@@ -574,7 +578,7 @@ func TestBatch(t *testing.T) {
 		{object{"op": "put", "name": "x", "type": "A", "records": []string{"192.0.2.1"}, "version": "a b"}, "invalid_request", "version[1]: Must be a version, as it was read."},
 		{object{"op": "delete", "name": "x", "type": "A", "version": nil}, "invalid_request", "version[1]: Must be a text."},
 		{object{"op": "delete", "name": "x", "type": "A", "version": a, "records": []string{"192.0.2.1"}}, "invalid_request",
-			"<nil>[1]: There is a field that does not exist. This item has: name, op, type, version."},
+			"<nil>[1]: There is a field that does not exist. This item has: name, op, sync_ptr, type, version."},
 		{object{"op": "put", "name": "x.", "type": "A", "records": []string{"192.0.2.1"}, "version": nil}, "invalid_request",
 			"name[1]: Must be relative to the zone, without the final dot. @ is the zone itself."},
 		{object{"op": "put", "name": "x", "type": "Z", "records": []string{"192.0.2.1"}, "version": nil}, "invalid_request", "type[1]: Unknown record type; a type without a name is written as TYPE and its number."},
@@ -735,26 +739,26 @@ func TestResultWarnings(t *testing.T) {
 	x := newTester(t)
 	x.addZone("example.com")
 	r := &request{Context: t.Context(), zone: mustName("example.com")}
-	out := must[*editResult](t)(x.viewResult(r, store.Result{NotSigned: []store.NotSigned{{Err: store.ErrNotSigned}}, Ahead: 24*time.Hour + time.Second}, nil))
+	out := must[*editResult](t)(x.viewResult(r, store.Result{NotSigned: []store.NotSigned{{Err: store.ErrNotSigned}}, Ahead: 24*time.Hour + time.Second}, nil, 0))
 	if len(out.Warnings) != 2 || out.ContentVersion != x.zone("example.com").Newest.String() {
 		t.Errorf("%+v", out)
 	}
-	out = must[*editResult](t)(x.viewResult(r, store.Result{NotSigned: []store.NotSigned{{Err: fmt.Errorf("%w: %w", store.ErrNotSigned, store.ErrSigningApart)}}}, nil))
+	out = must[*editResult](t)(x.viewResult(r, store.Result{NotSigned: []store.NotSigned{{Err: fmt.Errorf("%w: %w", store.ErrNotSigned, store.ErrSigningApart)}}}, nil, 0))
 	if len(out.Warnings) != 1 || !strings.Contains(out.Warnings[0].Detail, "is being signed") {
 		t.Errorf("signed apart: %+v", out.Warnings)
 	}
-	if out := must[*editResult](t)(x.viewResult(r, store.Result{Ahead: 24 * time.Hour}, nil)); len(out.Warnings) != 0 {
+	if out := must[*editResult](t)(x.viewResult(r, store.Result{Ahead: 24 * time.Hour}, nil, 0)); len(out.Warnings) != 0 {
 		t.Errorf("a clock 24 hours ahead, and not more: %+v", out.Warnings)
 	}
 	wrong := make([]*store.ItemError, 1001)
 	for i := range wrong {
 		wrong[i] = &store.ItemError{Index: i, Err: store.ErrZoneNeeds}
 	}
-	if out := must[*editResult](t)(x.viewResult(r, store.Result{Problems: wrong}, make([]finding, 1001))); len(out.Warnings) != 1000 || len(out.Problems) != 1000 {
+	if out := must[*editResult](t)(x.viewResult(r, store.Result{Problems: wrong}, make([]finding, 1001), len(wrong))); len(out.Warnings) != 1000 || len(out.Problems) != 1000 {
 		t.Errorf("%d warnings and %d problems", len(out.Warnings), len(out.Problems))
 	}
 	r.zone = mustName("nowhere.example")
-	if _, err := x.viewResult(r, store.Result{}, nil); problemOf(err, false).code != "not_found" {
+	if _, err := x.viewResult(r, store.Result{}, nil, 0); problemOf(err, false).code != "not_found" {
 		t.Error(err)
 	}
 	// The two ways of writing a name are the same.
@@ -887,6 +891,254 @@ func TestLargeRequestsWait(t *testing.T) {
 				t.Errorf("%s: %d %v", c.path, status, body)
 			}
 			cancel()
+		}
+	})
+}
+
+func measureAPIAllocsBytes(fn func()) uint64 {
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	fn()
+	runtime.ReadMemStats(&after)
+	if after.TotalAlloc < before.TotalAlloc {
+		return 0
+	}
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+func TestAudit030BoundedJSONLists(t *testing.T) {
+	x := newTester(t)
+	x.addZone("example.com")
+	admin := x.signedIn("admin", true, false)
+
+	const (
+		manyObjects     = 100_000
+		manyStrings     = 200_000
+		manyWeights     = 350_000
+		maxAllowedAlloc = 12 << 20 // 12 MiB ceiling (vs ~33-100+ MiB pre-fix amplification)
+	)
+	bigBatchBody := `{"changes":[` + strings.Repeat(`{"a":1},`, manyObjects-1) + `{"a":1}]}`
+	bigRecordsBody := `{"records":[` + strings.Repeat(`"a",`, manyStrings-1) + `"a"]}`
+	bigWeightsBody := `{"records":["192.0.2.1"],"weights":[` + strings.Repeat(`1,`, manyWeights-1) + `1]}`
+	bigViewBody := `{"name":"big","priority":10,"networks":[` + strings.Repeat(`"a",`, manyStrings-1) + `"a"]}`
+
+	cases := []struct {
+		name      string
+		req       call
+		wantCode  string
+		wantField string
+	}{
+		{
+			name:      "batches_100k_objects",
+			req:       call{method: post, path: "/zones/example.com/batches", session: admin, body: bigBatchBody},
+			wantCode:  "invalid_request",
+			wantField: "Must be a list of 1 to 1000 objects.",
+		},
+		{
+			name: "put_rrset_200k_records",
+			req: call{
+				method:  put,
+				path:    "/zones/example.com/rrsets/bigtxt/TXT",
+				session: admin,
+				header:  http.Header{"If-None-Match": {"*"}},
+				body:    bigRecordsBody,
+			},
+			wantCode:  "invalid_request",
+			wantField: "Must be a list of 1 to 2500 items.",
+		},
+		{
+			name: "put_rrset_350k_weights",
+			req: call{
+				method:  put,
+				path:    "/zones/example.com/rrsets/bigw/A",
+				session: admin,
+				header:  http.Header{"If-None-Match": {"*"}},
+				body:    bigWeightsBody,
+			},
+			wantCode:  "invalid_request",
+			wantField: "Must be a list of positive whole numbers.",
+		},
+		{
+			name:      "create_view_200k_networks",
+			req:       call{method: post, path: "/zones/example.com/views", session: admin, body: bigViewBody},
+			wantCode:  "invalid_request",
+			wantField: fmt.Sprintf("Must be a list of at most %d items.", store.MaxViewNetworks),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			x.clock = x.clock.Add(time.Second)
+			h := tc.req.request(t)
+			var status int
+			var body map[string]any
+			allocBytes := measureAPIAllocsBytes(func() {
+				status, body = x.serveRaw(h)
+			})
+			if status != http.StatusUnprocessableEntity || body["code"] != tc.wantCode {
+				t.Fatalf("status=%d body=%v, want 422 %s", status, body, tc.wantCode)
+			}
+			raw, err := json.Marshal(body)
+			if err != nil {
+				t.Fatalf("marshal response: %v", err)
+			}
+			if !strings.Contains(string(raw), tc.wantField) {
+				t.Errorf("body missing %q: %s", tc.wantField, raw)
+			}
+			if allocBytes > maxAllowedAlloc {
+				t.Fatalf("allocated %d bytes (%.2f MiB), exceeds %d MiB cap",
+					allocBytes, float64(allocBytes)/(1<<20), maxAllowedAlloc>>20)
+			}
+		})
+	}
+
+	// Null item in changes and duplicate keys inside a batch object are properly rejected.
+	t.Run("null_item_and_duplicate_keys", func(t *testing.T) {
+		got := x.do(call{
+			method:  post,
+			path:    "/zones/example.com/batches",
+			session: admin,
+			body:    `{"changes":[null]}`,
+		}).want(422, "invalid_request")
+		if got.field() != "changes: Must be a list of 1 to 1000 objects." {
+			t.Fatalf("changes=[null]: got %q", got.field())
+		}
+
+		x.clock = x.clock.Add(time.Second)
+		status, body := x.serveRaw((&call{
+			method:  post,
+			path:    "/zones/example.com/batches",
+			session: admin,
+			body:    `{"changes":[{"op":"put","op":"delete"}]}`,
+		}).request(t))
+		if status != http.StatusBadRequest || body["code"] != "malformed_request" {
+			t.Fatalf("duplicate keys in batch item: status=%d body=%v, want 400 malformed_request", status, body)
+		}
+
+		// Overflow with an earlier non-string item in records must emit only the list-size finding.
+		overflow := `{"records":[123` + strings.Repeat(`,"a"`, maxRecords) + `]}`
+		gotOver := x.do(call{
+			method:  put,
+			path:    "/zones/example.com/rrsets/over/TXT",
+			session: admin,
+			header:  http.Header{"If-None-Match": {"*"}},
+			body:    overflow,
+		}).want(422, "invalid_request")
+		if errs := arrayOf(gotOver.body["errors"]); len(errs) != 1 || gotOver.field() != "records: Must be a list of 1 to 2500 items." {
+			t.Fatalf("records overflow with non-string item 0: errors=%v field=%q", errs, gotOver.field())
+		}
+	})
+
+	// importZone acquires a.hold(r) BEFORE decoding content (and before f.done).
+	t.Run("import_holds_before_decoding_content", func(t *testing.T) {
+		for range maxLarge {
+			x.large <- struct{}{}
+		}
+		defer func() {
+			for range maxLarge {
+				<-x.large
+			}
+		}()
+
+		x.clock = x.clock.Add(time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		h := (&call{
+			method:  post,
+			path:    "/zones/example.com/import",
+			session: admin,
+			body:    `{"content":""}`, // invalid content; must still block on a.hold before decoding
+		}).request(t).WithContext(ctx)
+		rec := httptest.NewRecorder()
+		x.ServeHTTP(rec, h)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("import with full hold slots: status=%d body=%s, want 503 overloaded", rec.Code, rec.Body.String())
+		}
+	})
+
+	// Direct form streaming helpers reject trailing tokens and rewind findings on overflow.
+	t.Run("form_helpers_edge_cases", func(t *testing.T) {
+		f := &form{
+			what:   "request",
+			fields: map[string]jsontext.Value{"networks": jsontext.Value(`[123,"192.0.2.0/24","198.51.100.0/24"]`)},
+			known:  map[string]bool{"networks": true},
+		}
+		if got := f.optionalTexts("networks", 2); got != nil || len(f.findings) != 1 || f.findings[0].Index != nil {
+			t.Fatalf("optionalTexts overflow rewind: got=%v findings=%+v", got, f.findings)
+		}
+		if _, _, ok := readPositiveUint32s(jsontext.Value(`[1] 2`), 5); ok {
+			t.Fatal("readPositiveUint32s trailing token should fail")
+		}
+	})
+
+	// Wide JSON objects with 100,000 short distinct keys (~852 KiB) must be rejected with bounded memory
+	// while preserving 400 malformed_request vs 422 invalid_request semantics.
+	t.Run("wide_object_100k_keys", func(t *testing.T) {
+		var wb strings.Builder
+		wb.Grow(900 << 10)
+		wb.WriteByte('{')
+		for i := range 100_000 {
+			if i > 0 {
+				wb.WriteByte(',')
+			}
+			wb.WriteByte('"')
+			wb.WriteString(strconv.FormatInt(int64(i), 36))
+			wb.WriteString(`":1`)
+		}
+		wb.WriteByte('}')
+		wideObj := wb.String()
+		zoneVer := x.zone("example.com").Version.String()
+
+		wideCases := []struct {
+			name       string
+			req        call
+			wantStatus int
+			wantCode   string
+		}{
+			{
+				name:       "top_level_wide_object",
+				req:        call{method: post, path: "/zones/example.com/batches", session: admin, body: wideObj},
+				wantStatus: http.StatusUnprocessableEntity,
+				wantCode:   "invalid_request",
+			},
+			{
+				name:       "nested_wide_object_in_changes",
+				req:        call{method: post, path: "/zones/example.com/batches", session: admin, body: `{"changes":[` + wideObj + `]}`},
+				wantStatus: http.StatusUnprocessableEntity,
+				wantCode:   "invalid_request",
+			},
+			{
+				name:       "nested_wide_object_in_auto_ptr",
+				req:        call{method: put, path: "/zones/example.com/options", session: admin, ifMatch: zoneVer, body: `{"auto_ptr":` + wideObj + `}`},
+				wantStatus: http.StatusUnprocessableEntity,
+				wantCode:   "invalid_request",
+			},
+			{
+				name:       "wide_object_with_invalid_json_tail",
+				req:        call{method: post, path: "/zones/example.com/batches", session: admin, body: wideObj[:len(wideObj)-1] + `,broken`},
+				wantStatus: http.StatusBadRequest,
+				wantCode:   "malformed_request",
+			},
+		}
+
+		for _, tc := range wideCases {
+			t.Run(tc.name, func(t *testing.T) {
+				x.clock = x.clock.Add(time.Second)
+				h := tc.req.request(t)
+				var status int
+				var body map[string]any
+				allocBytes := measureAPIAllocsBytes(func() {
+					status, body = x.serveRaw(h)
+				})
+				if status != tc.wantStatus || body["code"] != tc.wantCode {
+					t.Fatalf("status=%d body=%v, want %d %s", status, body, tc.wantStatus, tc.wantCode)
+				}
+				if allocBytes > maxAllowedAlloc {
+					t.Fatalf("allocated %d bytes (%.2f MiB), exceeds %d MiB cap",
+						allocBytes, float64(allocBytes)/(1<<20), maxAllowedAlloc>>20)
+				}
+			})
 		}
 	})
 }

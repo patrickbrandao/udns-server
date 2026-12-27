@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -2123,8 +2125,8 @@ func TestPeerConfirmedStatesAndDeepCopy(t *testing.T) {
 }
 
 func TestSnapshotAllowsMoreThan256Chunks(t *testing.T) {
-	if maxSnapshotChunks != 1024 {
-		t.Fatalf("maxSnapshotChunks = %d, want 1024", maxSnapshotChunks)
+	if maxSnapshotChunks < 65536 {
+		t.Fatalf("maxSnapshotChunks = %d, want >= 65536", maxSnapshotChunks)
 	}
 
 	s, err := store.Open(t.Context(), t.TempDir())
@@ -2150,10 +2152,10 @@ func TestSnapshotAllowsMoreThan256Chunks(t *testing.T) {
 	pc := newPeerConn(eng, c1, tls.Client(c1, clientTLSConfig(eng.cert)), true, "", store.ServerID(0x5555), ProtocolVersion, secretDigest{}, false)
 	defer pc.cancel()
 
-	// Feed 300 small valid snapshot chunks (> previous 256 cap, <= 1024 cap) into handleMessage.
+	// Feed 300 small valid snapshot chunks into handleMessage (staged in encrypted spool on disk).
 	const totalChunks = 300
-	var snapChunks []store.SnapshotChunk
-	var snapExpected, snapBytes int
+	var snap snapshotRecvState
+	defer snap.close()
 	for i := range totalChunks {
 		chunk := store.SnapshotChunk{
 			Seq:   i,
@@ -2165,7 +2167,7 @@ func TestSnapshotAllowsMoreThan256Chunks(t *testing.T) {
 			t.Fatal(err)
 		}
 		env := wireEnvelope{Type: msgTypeSnapshot, Body: raw}
-		if ok := pc.handleMessage(&env, len(raw), &snapChunks, &snapExpected, &snapBytes); !ok {
+		if ok := pc.handleMessage(&env, len(raw), &snap); !ok {
 			t.Fatalf("handleMessage rejected snapshot chunk %d/%d", i, totalChunks)
 		}
 		if env.Body != nil {
@@ -2174,11 +2176,15 @@ func TestSnapshotAllowsMoreThan256Chunks(t *testing.T) {
 	}
 	select {
 	case item := <-pc.applyCh:
-		if len(item.snapshot) != totalChunks {
-			t.Fatalf("assembled snapshot chunks = %d, want %d", len(item.snapshot), totalChunks)
+		if item.snapshotSpool == nil {
+			t.Fatal("expected non-nil snapshotSpool on applyCh")
 		}
-		if err := s.ImportSnapshot(t.Context(), item.snapshot); err != nil {
-			t.Fatalf("ImportSnapshot(%d chunks): %v", totalChunks, err)
+		defer func() { _ = item.snapshotSpool.Close() }()
+		if item.snapshotSpool.Count() != totalChunks {
+			t.Fatalf("staged snapshot chunks = %d, want %d", item.snapshotSpool.Count(), totalChunks)
+		}
+		if err := s.ImportSnapshotSpool(t.Context(), item.snapshotSpool); err != nil {
+			t.Fatalf("ImportSnapshotSpool(%d chunks): %v", totalChunks, err)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for assembled 300-chunk snapshot")
@@ -2637,7 +2643,7 @@ func TestPushNeededPageBoundaryRetentionGapTriggersSnapshot(t *testing.T) {
 			peerID:        store.ServerID(0x5555),
 			ctx:           ctx,
 			cancel:        func() {},
-			out:           make(chan []byte, 512),
+			out:           make(chan outFrame, 512),
 			hasPeerHave:   true,
 			peerHave:      map[store.ServerID]uint64{},
 			sentSeq:       map[store.ServerID]uint64{},
@@ -2661,7 +2667,7 @@ func TestPushNeededPageBoundaryRetentionGapTriggersSnapshot(t *testing.T) {
 		var batchFrames, snapFrames int
 		for len(pc.out) > 0 {
 			frame := <-pc.out
-			env, _, err := readFrame(bytes.NewReader(frame))
+			env, _, err := readFrame(bytes.NewReader(frame.data))
 			if err != nil {
 				t.Fatalf("readFrame: %v", err)
 			}
@@ -4635,14 +4641,15 @@ func TestEngineServedPausesAcrossPeerDisconnects(t *testing.T) {
 	eng.mu.Unlock()
 
 	// t0: peer announces keyID while connected -> Served == 0.
-	eng.recordPeerHave(peerID, map[store.ServerID]uint64{peerID: 1}, StateSynchronized, []servedKey{sk}, nil)
+	pubs := []servedKey{sk}
+	eng.recordPeerHave(peerID, map[store.ServerID]uint64{peerID: 1}, StateSynchronized, false, []servedKey{sk}, &pubs, nil)
 	if got := eng.Served(zk, keyID); got != 0 {
 		t.Fatalf("at t0: Served = %s, want 0", got)
 	}
 
 	// t0+5m: peer confirms keyID again while connected -> Served == 5m.
 	clk.advance(5 * time.Minute)
-	eng.recordPeerHave(peerID, map[store.ServerID]uint64{peerID: 2}, StateSynchronized, []servedKey{sk}, nil)
+	eng.recordPeerHave(peerID, map[store.ServerID]uint64{peerID: 2}, StateSynchronized, false, []servedKey{sk}, &pubs, nil)
 	if got := eng.Served(zk, keyID); got != 5*time.Minute {
 		t.Fatalf("at t0+5m: Served = %s, want %s", got, 5*time.Minute)
 	}
@@ -4669,14 +4676,14 @@ func TestEngineServedPausesAcrossPeerDisconnects(t *testing.T) {
 	}
 
 	// t0+55m: peer announces keyID in have -> Served must remain 5m (NOT 55m!).
-	eng.recordPeerHave(peerID, map[store.ServerID]uint64{peerID: 3}, StateSynchronized, []servedKey{sk}, nil)
+	eng.recordPeerHave(peerID, map[store.ServerID]uint64{peerID: 3}, StateSynchronized, false, []servedKey{sk}, &pubs, nil)
 	if got := eng.Served(zk, keyID); got != 5*time.Minute {
 		t.Fatalf("at t0+55m (reconnected have): Served = %s, want %s (must not count 50m offline)", got, 5*time.Minute)
 	}
 
 	// t0+58m: peer confirms keyID again (3m into the second online session) -> Served == 8m.
 	clk.advance(3 * time.Minute)
-	eng.recordPeerHave(peerID, map[store.ServerID]uint64{peerID: 4}, StateSynchronized, []servedKey{sk}, nil)
+	eng.recordPeerHave(peerID, map[store.ServerID]uint64{peerID: 4}, StateSynchronized, false, []servedKey{sk}, &pubs, nil)
 	if got := eng.Served(zk, keyID); got != 8*time.Minute {
 		t.Fatalf("at t0+58m (connected): Served = %s, want %s", got, 8*time.Minute)
 	}
@@ -4699,7 +4706,8 @@ func TestEngineServedPausesAcrossPeerDisconnects(t *testing.T) {
 	eng.mu.Lock()
 	eng.peers[peerID].conn = pc3
 	eng.mu.Unlock()
-	eng.recordPeerHave(peerID, map[store.ServerID]uint64{peerID: 5}, StateSynchronized, nil, nil)
+	emptyPubs := []servedKey{}
+	eng.recordPeerHave(peerID, map[store.ServerID]uint64{peerID: 5}, StateSynchronized, false, nil, &emptyPubs, nil)
 	if got := eng.Served(zk, keyID); got != 0 {
 		t.Fatalf("at t0+65m (key removed from have): Served = %s, want 0", got)
 	}
@@ -5924,6 +5932,377 @@ func TestIsPeerRemovedTransientStoreErrorFailSafe(t *testing.T) {
 	}
 }
 
+func TestFilterUnknownBatchesVersionCheckAndDuplicateDetection(t *testing.T) {
+	t.Run("stored_third_party_conflict_and_identical_relay", func(t *testing.T) {
+		nA := startTestNode(t, nodeConfig{name: "nA", newGroup: true})
+		nB := startTestNode(t, nodeConfig{name: "nB", peers: []string{nA.engine.Addr()}})
+		nC := startTestNode(t, nodeConfig{name: "nC", peers: []string{nA.engine.Addr()}})
+		waitAllSynchronized(t, 6*time.Second, nA, nB, nC)
+
+		// Produce two third-party batches on nC and sync them across the mesh.
+		nC.createZone("conflict039.example.")
+		nC.putA("conflict039.example.", "www.conflict039.example.", "192.0.2.10")
+		waitAllSynchronized(t, 6*time.Second, nA, nB, nC)
+
+		cID := nC.store.ServerID()
+		cBatches, err := nC.store.Batches(t.Context(), cID, 0, 20)
+		if err != nil || len(cBatches) < 2 {
+			t.Fatalf("read nC batches: len=%d err=%v", len(cBatches), err)
+		}
+		knownBatch := cBatches[len(cBatches)-1]
+		bID := nB.store.ServerID()
+
+		// Stop all engines so every peerConn applyLoop and subscribeLoop finishes before mutating
+		// white-box test hooks (applyBatchesFn/knownBatchesFn), keeping stores and localHave intact.
+		for _, node := range []*testNode{nA, nB, nC} {
+			if err := node.engine.Stop(t.Context()); err != nil {
+				t.Fatalf("stop %s engine: %v", node.name, err)
+			}
+		}
+
+		// Precondition: nA knows knownBatch (Seq <= localHave[nC]) with missingItems==0 && missingRes==0.
+		nA.engine.mu.RLock()
+		localHaveC := nA.engine.localHave[cID]
+		missItems, missRes := nA.engine.missingItems, nA.engine.missingRes
+		nA.engine.mu.RUnlock()
+		if localHaveC < knownBatch.Seq || missItems != 0 || missRes != 0 {
+			t.Fatalf("precondition failed: localHave[C]=%d known.Seq=%d miss=(%d,%d)",
+				localHaveC, knownBatch.Seq, missItems, missRes)
+		}
+
+		p1, p2 := net.Pipe()
+		defer func() { _ = p2.Close() }()
+		pc := newPeerConn(nA.engine, p1, tls.Client(p1, clientTLSConfig(nA.engine.cert)), true, "", bID, ProtocolVersion, secretDigest{}, false)
+		// Detach pc.ctx from the stopped engine's canceled context.
+		pc.cancel()
+		pcCtx, pcCancel := context.WithCancel(t.Context())
+		defer pcCancel()
+		pc.ctx, pc.cancel = pcCtx, pcCancel
+		defer pc.close()
+
+		// 1. Identical relay (same Origin, Seq, Version) MUST be skipped without calling ApplyBatches!
+		var applyCalls atomic.Int32
+		nA.engine.applyBatchesFn = func(ctx context.Context, batches []store.Batch) ([]store.Result, error) {
+			applyCalls.Add(1)
+			return nA.store.ApplyBatches(ctx, batches)
+		}
+		prevInvalid := nA.engine.Stats().InvalidBatches
+		prevDup := nA.engine.Stats().DuplicateIdentities
+
+		pc.applyBatches([]store.Batch{knownBatch})
+
+		if got := applyCalls.Load(); got != 0 {
+			t.Fatalf("identical relay called ApplyBatches %d times, want 0 (must skip without writer contention)", got)
+		}
+		if nA.engine.Stats().InvalidBatches != prevInvalid || nA.engine.Stats().DuplicateIdentities != prevDup {
+			t.Fatalf("identical relay unexpectedly raised errors: stats=%+v", nA.engine.Stats())
+		}
+
+		// 2. Conflicting third-party batch (same Origin != selfID, same Seq <= localHave[Origin],
+		//    divergent Version, missingItems==0 && missingRes==0) MUST reach ApplyBatches, trigger
+		//    ErrSequence, increment InvalidBatches & DuplicateIdentities, and raise WarningDuplicateIdentity!
+		conflicting := knownBatch
+		conflicting.Version.Time += 100
+		conflicting.Changes = slices.Clone(knownBatch.Changes)
+		for i := range conflicting.Changes {
+			if conflicting.Changes[i].Created.Zone == knownBatch.Version {
+				conflicting.Changes[i].Created.Zone = conflicting.Version
+			}
+			if conflicting.Changes[i].Created.Account == knownBatch.Version {
+				conflicting.Changes[i].Created.Account = conflicting.Version
+			}
+		}
+
+		pc.applyBatches([]store.Batch{conflicting})
+
+		if got := applyCalls.Load(); got != 1 {
+			t.Fatalf("conflicting batch ApplyBatches calls = %d, want 1", got)
+		}
+		if got := nA.engine.Stats().InvalidBatches; got != prevInvalid+1 {
+			t.Fatalf("InvalidBatches = %d, want %d (+1)", got, prevInvalid+1)
+		}
+		if got := nA.engine.Stats().DuplicateIdentities; got != prevDup+1 {
+			t.Fatalf("DuplicateIdentities = %d, want %d (+1)", got, prevDup+1)
+		}
+		if !hasWarningCode(nA.engine.Status().Warnings, WarningDuplicateIdentity) {
+			t.Fatalf("expected WarningDuplicateIdentity in Engine.Status().Warnings, got %+v", nA.engine.Status().Warnings)
+		}
+
+		// 3. Mixed group [knownBatch, conflicting]: knownBatch is skipped while ONLY conflicting is forwarded!
+		var forwarded [][]store.Batch
+		nA.engine.applyBatchesFn = func(ctx context.Context, batches []store.Batch) ([]store.Result, error) {
+			forwarded = append(forwarded, slices.Clone(batches))
+			return nA.store.ApplyBatches(ctx, batches)
+		}
+		pc.applyBatches([]store.Batch{knownBatch, conflicting})
+		if len(forwarded) != 1 || len(forwarded[0]) != 1 || forwarded[0][0].Version != conflicting.Version {
+			t.Fatalf("mixed group forwarded %+v, want only conflicting batch", forwarded)
+		}
+		if got := nA.engine.Stats().InvalidBatches; got != prevInvalid+2 {
+			t.Fatalf("mixed group InvalidBatches = %d, want %d", got, prevInvalid+2)
+		}
+
+		// 4. Fail-safe on KnownBatches read error & empty group handling.
+		nA.engine.applyBatchesFn = nil
+		if toApply, skipped := nA.engine.filterUnknownBatches(t.Context(), nil); toApply != nil || skipped != nil {
+			t.Fatalf("filterUnknownBatches(nil) = (%v, %v), want (nil, nil)", toApply, skipped)
+		}
+		nA.engine.knownBatchesFn = func(context.Context, []store.BatchInfo) ([]bool, error) {
+			return nil, store.ErrIO
+		}
+		toApply, skipped := nA.engine.filterUnknownBatches(t.Context(), []store.Batch{knownBatch})
+		nA.engine.knownBatchesFn = nil
+		if len(toApply) != 1 || len(skipped) != 0 {
+			t.Fatalf("fail-safe on KnownBatches error: toApply=%d skipped=%d, want (1, 0)", len(toApply), len(skipped))
+		}
+	})
+
+	t.Run("purged_third_party_monotonicity_violation_detected", func(t *testing.T) {
+		baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+		clk := newTestClock(baseTime)
+
+		// Standalone third-party origin produces 3 batches:
+		//   seq 1: zone creation (90d zone history)
+		//   seq 2: account creation (7d sync_min, purged first!)
+		//   seq 3: zone RRset update (90d zone history)
+		originStore, err := store.Open(t.Context(), t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = originStore.Close() }()
+		originStore.SetClocks(clk.now, clk.run)
+		gid, err := originStore.InitGroup(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := originStore.MarkFirstCopyDone(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		z := mustName(t, "purged039.example.")
+		if _, err := originStore.Commit(t.Context(), store.Edit{
+			Author: "admin",
+			Source: store.SourceAPI,
+			Items: []store.EditItem{
+				{Key: store.ZoneKey(z), Value: store.Value{Data: json.RawMessage(`{}`)}},
+				{Key: store.RRsetKey(z, z, dns.TypeSOA), Value: store.Value{RRset: mustRRset(t, "purged039.example.", dns.TypeSOA, 3600, "ns1.purged039.example. hostmaster.purged039.example. 1 3600 600 86400 300")}},
+				{Key: store.RRsetKey(z, z, dns.TypeNS), Value: store.Value{RRset: mustRRset(t, "purged039.example.", dns.TypeNS, 3600, "ns1.purged039.example.")}},
+			},
+		}); err != nil {
+			t.Fatalf("commit seq 1: %v", err)
+		}
+		clk.advance(2 * time.Second)
+		if _, err := originStore.Commit(t.Context(), store.Edit{
+			Author: "admin",
+			Source: store.SourceAPI,
+			Items: []store.EditItem{{
+				Key:     store.Key{Kind: store.KindAccount, Account: "purged-acc"},
+				Value:   store.Value{Data: json.RawMessage(`{"role":"viewer"}`)},
+				Private: store.Private("pw-purged-2"),
+			}},
+		}); err != nil {
+			t.Fatalf("commit seq 2: %v", err)
+		}
+		clk.advance(2 * time.Second)
+		if _, err := originStore.Commit(t.Context(), store.Edit{
+			Author: "admin",
+			Source: store.SourceAPI,
+			Items: []store.EditItem{{
+				Key:   store.RRsetKey(z, mustName(t, "www.purged039.example."), dns.TypeA),
+				Value: store.Value{RRset: mustRRset(t, "www.purged039.example.", dns.TypeA, 300, "192.0.2.30")},
+			}},
+		}); err != nil {
+			t.Fatalf("commit seq 3: %v", err)
+		}
+
+		origID := originStore.ServerID()
+		origBatches, err := originStore.Batches(t.Context(), origID, 0, 10)
+		if err != nil || len(origBatches) != 3 {
+			t.Fatalf("origin batches: len=%d err=%v", len(origBatches), err)
+		}
+		b1, b2, b3 := origBatches[0], origBatches[1], origBatches[2]
+
+		// Receiver applies all 3 batches, then advances 8 days and runs Purge so seq 2 is purged
+		// while seq 1 and seq 3 remain and origin[origID].have stays 3.
+		recvStore, err := store.Open(t.Context(), t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = recvStore.Close() }()
+		recvStore.SetClocks(clk.now, clk.run)
+		if _, err := recvStore.InitGroup(t.Context(), gid); err != nil {
+			t.Fatal(err)
+		}
+		if err := recvStore.MarkFirstCopyDone(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := recvStore.ApplyBatches(t.Context(), origBatches); err != nil {
+			t.Fatalf("apply origin batches on receiver: %v", err)
+		}
+
+		clk.advance(store.DefaultRetentionSyncMin + 24*time.Hour)
+		if _, err := recvStore.Purge(t.Context(), store.RetentionOptions{}); err != nil {
+			t.Fatalf("Purge receiver: %v", err)
+		}
+		remaining, err := recvStore.Batches(t.Context(), origID, 0, 10)
+		if err != nil || len(remaining) != 2 || remaining[0].Seq != 1 || remaining[1].Seq != 3 {
+			t.Fatalf("expected purged gap [1, 3], got %d batches: %+v (err=%v)", len(remaining), remaining, err)
+		}
+
+		recvEng, err := New(Options{
+			Store:        recvStore,
+			ServerName:   "recv-purged",
+			Listen:       "127.0.0.1:0",
+			GroupSecret:  testSecretA,
+			Now:          clk.now,
+			Running:      clk.run,
+			PingInterval: 80 * time.Millisecond,
+			ReconnectMin: 40 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := recvEng.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := recvEng.Stop(t.Context()); err != nil {
+			t.Fatalf("stop recvEng: %v", err)
+		}
+
+		p1, p2 := net.Pipe()
+		defer func() { _ = p2.Close() }()
+		pc := newPeerConn(recvEng, p1, tls.Client(p1, clientTLSConfig(recvEng.cert)), true, "", 0x7777, ProtocolVersion, secretDigest{}, false)
+		pc.cancel()
+		pcCtx, pcCancel := context.WithCancel(t.Context())
+		defer pcCancel()
+		pc.ctx, pc.cancel = pcCtx, pcCancel
+		defer pc.close()
+
+		// 1. Original seq 2 (V1 < V2 < V3) is monotonically compatible -> skipped without ApplyBatches!
+		var applyCalls atomic.Int32
+		recvEng.applyBatchesFn = func(ctx context.Context, batches []store.Batch) ([]store.Result, error) {
+			applyCalls.Add(1)
+			return recvStore.ApplyBatches(ctx, batches)
+		}
+		pc.applyBatches([]store.Batch{b2})
+		if got := applyCalls.Load(); got != 0 {
+			t.Fatalf("compatible purged batch called ApplyBatches %d times, want 0", got)
+		}
+
+		// 2. Purged seq 2 with Version <= V1 (violates before neighbor) -> forwarded and triggers ErrSequence!
+		badBefore := b2
+		badBefore.Version = b1.Version
+		badBefore.Changes = slices.Clone(b2.Changes)
+		for i := range badBefore.Changes {
+			badBefore.Changes[i].Created.Account = badBefore.Version
+		}
+		pc.applyBatches([]store.Batch{badBefore})
+		if got := applyCalls.Load(); got != 1 {
+			t.Fatalf("purged before-violation ApplyBatches calls = %d, want 1", got)
+		}
+		if recvEng.Stats().InvalidBatches != 1 || recvEng.Stats().DuplicateIdentities != 1 {
+			t.Fatalf("purged before-violation stats = %+v, want InvalidBatches=1 DuplicateIdentities=1", recvEng.Stats())
+		}
+		if !hasWarningCode(recvEng.Status().Warnings, WarningDuplicateIdentity) {
+			t.Fatalf("expected WarningDuplicateIdentity on purged before-violation, got %+v", recvEng.Status().Warnings)
+		}
+
+		// 3. Purged seq 2 with Version >= V3 (violates after neighbor) -> forwarded and triggers ErrSequence!
+		badAfter := b2
+		badAfter.Version = b3.Version
+		badAfter.Changes = slices.Clone(b2.Changes)
+		for i := range badAfter.Changes {
+			badAfter.Changes[i].Created.Account = badAfter.Version
+		}
+		pc.applyBatches([]store.Batch{badAfter})
+		if got := applyCalls.Load(); got != 2 {
+			t.Fatalf("purged after-violation ApplyBatches calls = %d, want 2", got)
+		}
+		if recvEng.Stats().InvalidBatches != 2 || recvEng.Stats().DuplicateIdentities != 2 {
+			t.Fatalf("purged after-violation stats = %+v, want InvalidBatches=2 DuplicateIdentities=2", recvEng.Stats())
+		}
+	})
+
+	t.Run("task_168_missing_private_preservation", func(t *testing.T) {
+		nA := startTestNode(t, nodeConfig{name: "nA-priv", newGroup: true})
+		nB := startTestNode(t, nodeConfig{name: "nB-priv", peers: []string{nA.engine.Addr()}})
+		waitAllSynchronized(t, 6*time.Second, nA, nB)
+
+		// Commit an account with a private part on nB and sync to nA.
+		if _, err := nB.store.Commit(t.Context(), store.Edit{
+			Author: "admin",
+			Source: store.SourceAPI,
+			Items: []store.EditItem{{
+				Key:     store.Key{Kind: store.KindAccount, Account: "priv-user"},
+				Value:   store.Value{Data: json.RawMessage(`{"role":"viewer"}`)},
+				Private: store.Private("secret-168"),
+			}},
+		}); err != nil {
+			t.Fatalf("commit account on nB: %v", err)
+		}
+		waitAllSynchronized(t, 6*time.Second, nA, nB)
+
+		// Stop both engines so subscribeLoop cannot run refreshLocalSummary concurrently
+		// with the manual missingItems/missingRes overrides below.
+		for _, node := range []*testNode{nA, nB} {
+			if err := node.engine.Stop(t.Context()); err != nil {
+				t.Fatalf("stop %s engine: %v", node.name, err)
+			}
+		}
+
+		bID := nB.store.ServerID()
+		bBatches, err := nB.store.Batches(t.Context(), bID, 0, 20)
+		if err != nil || len(bBatches) == 0 {
+			t.Fatalf("read nB batches: len=%d err=%v", len(bBatches), err)
+		}
+		privBatch := bBatches[len(bBatches)-1]
+		if !batchHasPrivate(privBatch) {
+			t.Fatal("expected privBatch to carry a private part")
+		}
+		noPrivBatch := privBatch
+		noPrivBatch.Changes = slices.Clone(privBatch.Changes)
+		for i := range noPrivBatch.Changes {
+			noPrivBatch.Changes[i].Private = nil
+			noPrivBatch.Changes[i].PrivateOmitted = true
+		}
+
+		// With missingItems == 0 && missingRes == 1 (task 168), known batch carrying private
+		// MUST NOT be skipped, while known batch without private (same Version) IS skipped,
+		// and conflicting batch without private (divergent Version) MUST NOT be skipped.
+		nA.engine.mu.Lock()
+		nA.engine.missingItems = 0
+		nA.engine.missingRes = 1
+		nA.engine.mu.Unlock()
+
+		toApply, skipped := nA.engine.filterUnknownBatches(t.Context(), []store.Batch{privBatch})
+		if len(toApply) != 1 || len(skipped) != 0 {
+			t.Fatalf("missingRes=1 with private: toApply=%d skipped=%d, want (1, 0)", len(toApply), len(skipped))
+		}
+
+		toApply, skipped = nA.engine.filterUnknownBatches(t.Context(), []store.Batch{noPrivBatch})
+		if len(toApply) != 0 || len(skipped) != 1 {
+			t.Fatalf("missingRes=1 without private (matching version): toApply=%d skipped=%d, want (0, 1)", len(toApply), len(skipped))
+		}
+
+		conflictNoPriv := noPrivBatch
+		conflictNoPriv.Version.Time += 50
+		toApply, skipped = nA.engine.filterUnknownBatches(t.Context(), []store.Batch{conflictNoPriv})
+		if len(toApply) != 1 || len(skipped) != 0 {
+			t.Fatalf("missingRes=1 without private (conflicting version): toApply=%d skipped=%d, want (1, 0)", len(toApply), len(skipped))
+		}
+
+		// Same check for missingItems == 1 && missingRes == 0.
+		nA.engine.mu.Lock()
+		nA.engine.missingItems = 1
+		nA.engine.missingRes = 0
+		nA.engine.mu.Unlock()
+		toApply, skipped = nA.engine.filterUnknownBatches(t.Context(), []store.Batch{privBatch})
+		if len(toApply) != 1 || len(skipped) != 0 {
+			t.Fatalf("missingItems=1 with private: toApply=%d skipped=%d, want (1, 0)", len(toApply), len(skipped))
+		}
+	})
+}
+
 func copyDir(t *testing.T, src, dst string) {
 	t.Helper()
 	entries, err := os.ReadDir(src)
@@ -5951,4 +6330,2602 @@ func copyDir(t *testing.T, src, dst string) {
 		_ = in.Close()
 		_ = out.Close()
 	}
+}
+
+// TestAudit035ConcurrentRRsetMetaAndZoneOptionsConvergence verifies that per-RRset metadata
+// (disabled, comment, expires_at, weights) synchronizes per KindRRset (D-0008) so concurrent
+// partitioned edits to different RRsets, PurgeExpiredRRsets, and KindZone transfer options
+// converge with zero lost updates.
+func TestAudit035ConcurrentRRsetMetaAndZoneOptionsConvergence(t *testing.T) {
+	ctx := t.Context()
+	netSim := newPartitionNet(0)
+	n1 := startTestNode(t, nodeConfig{name: "n1", newGroup: true, dialContext: netSim.dialerFor("n1")})
+	netSim.register("n1", n1.engine.Addr())
+	n2 := startTestNode(t, nodeConfig{name: "n2", peers: []string{n1.engine.Addr()}, dialContext: netSim.dialerFor("n2")})
+	netSim.register("n2", n2.engine.Addr())
+	waitAllSynchronized(t, 6*time.Second, n1, n2)
+
+	zone := mustName(t, "meta-sync.example.")
+	xName := mustName(t, "x.meta-sync.example.")
+	yName := mustName(t, "y.meta-sync.example.")
+	zName := mustName(t, "z.meta-sync.example.")
+	n1.createZone("meta-sync.example.")
+
+	xRR, err := dns.ParseRRset(xName, dns.TypeA, 300, []string{"192.0.2.1"}, zone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	yRR, err := dns.ParseRRset(yName, dns.TypeA, 300, []string{"192.0.2.10", "192.0.2.11"}, zone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zRR, err := dns.ParseRRset(zName, dns.TypeA, 60, []string{"192.0.2.99"}, zone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	past := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	if _, err := n1.store.CommitRRsets(ctx, "admin", store.SourceAPI, false, []store.RRsetEdit{
+		{EditItem: store.EditItem{Key: store.RRsetKey(zone, xName, dns.TypeA), Value: store.Value{RRset: &xRR}}},
+		{EditItem: store.EditItem{Key: store.RRsetKey(zone, yName, dns.TypeA), Value: store.Value{RRset: &yRR}}},
+		{
+			EditItem: store.EditItem{Key: store.RRsetKey(zone, zName, dns.TypeA), Value: store.Value{RRset: &zRR}},
+			Meta:     &store.RRsetMetaPatch{SetExpiresAt: true, ExpiresAt: &past},
+		},
+	}, nil, nil); err != nil {
+		t.Fatalf("seed RRsets: %v", err)
+	}
+	waitAllSynchronized(t, 6*time.Second, n1, n2)
+
+	// Partition n1 and n2 and perform conflicting-under-KindZone edits concurrently.
+	netSim.setIsolated("n2", true)
+	waitFor(t, 5*time.Second, "n2 isolated", func() bool { return n2.engine.Status().State == StateIsolated })
+
+	// Node 1: disable x with comment AND set allow_transfer on KindZone.
+	xItem1, err := n1.store.Item(ctx, store.RRsetKey(zone, xName, dns.TypeA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n1.store.CommitRRsets(ctx, "admin", store.SourceAPI, false, []store.RRsetEdit{{
+		EditItem: store.EditItem{Key: xItem1.Key, Base: xItem1.Version, Value: store.Value{RRset: &xRR}},
+		Meta:     &store.RRsetMetaPatch{SetDisabled: true, Disabled: true, SetComment: true, Comment: "maint-n1"},
+	}}, nil, nil); err != nil {
+		t.Fatalf("n1 disable x: %v", err)
+	}
+	zi1, ok := n1.store.ZoneInfo(store.ZoneKey(zone))
+	if !ok {
+		t.Fatal("n1 zone missing")
+	}
+	if _, err := n1.store.SetZoneTransferConfig(ctx, store.ZoneTransferChange{
+		Zone:   store.ZoneKey(zone),
+		Base:   zi1.Version,
+		Author: "admin",
+		Source: store.SourceAPI,
+		Transfer: &store.ZoneTransferConfig{
+			AllowTransfer: []store.TransferACLRule{{CIDRs: []string{"192.0.2.0/24"}}},
+		},
+	}); err != nil {
+		t.Fatalf("n1 allow_transfer: %v", err)
+	}
+
+	// Node 2 (later wall-clock tick): comment+weight y AND purge expired z.
+	time.Sleep(15 * time.Millisecond)
+	yItem2, err := n2.store.Item(ctx, store.RRsetKey(zone, yName, dns.TypeA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n2.store.CommitRRsets(ctx, "admin", store.SourceAPI, false, []store.RRsetEdit{{
+		EditItem: store.EditItem{Key: yItem2.Key, Base: yItem2.Version, Value: store.Value{RRset: &yRR}},
+		Meta:     &store.RRsetMetaPatch{SetComment: true, Comment: "team-n2", SetWeights: true, Weights: []uint32{3, 7}},
+	}}, nil, nil); err != nil {
+		t.Fatalf("n2 comment+weight y: %v", err)
+	}
+	purged, err := n2.store.PurgeExpiredRRsets(ctx, time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC))
+	if err != nil || purged != 1 {
+		t.Fatalf("n2 PurgeExpiredRRsets: purged=%d err=%v", purged, err)
+	}
+
+	// Heal partition and verify 100% convergence without losing any change from either node.
+	netSim.setIsolated("n2", false)
+	waitAllSynchronized(t, 10*time.Second, n1, n2)
+
+	for _, node := range []*testNode{n1, n2} {
+		// 1. x MUST stay disabled (never silently reactivated) and absent from DNS answers.
+		gotX, err := node.store.Item(ctx, store.RRsetKey(zone, xName, dns.TypeA))
+		if err != nil {
+			t.Fatalf("%s missing x: %v", node.name, err)
+		}
+		if gotX.Value.Meta == nil || !gotX.Value.Meta.Disabled || gotX.Value.Meta.Comment != "maint-n1" {
+			t.Fatalf("%s x meta lost: %+v", node.name, gotX.Value.Meta)
+		}
+		if r := node.store.Zones().Find(zone, dns.TypeA).Lookup(xName, dns.TypeA); r.Kind != dns.NoName {
+			t.Fatalf("%s disabled x leaked in DNS answers: %v", node.name, r.Kind)
+		}
+
+		// 2. y MUST retain comment + weights + active WeightedPool.
+		gotY, err := node.store.Item(ctx, store.RRsetKey(zone, yName, dns.TypeA))
+		if err != nil {
+			t.Fatalf("%s missing y: %v", node.name, err)
+		}
+		if gotY.Value.Meta == nil || gotY.Value.Meta.Comment != "team-n2" || !slices.Equal(gotY.Value.Meta.Weights, []uint32{3, 7}) {
+			t.Fatalf("%s y meta lost: %+v", node.name, gotY.Value.Meta)
+		}
+		snap := node.store.ServedSnapshot()
+		if pool := snap.WeightedPool(snap.Zones.Find(zone, dns.TypeA), yName, dns.TypeA); pool == nil || pool.TotalWeight() != 10 {
+			t.Fatalf("%s y WeightedPool missing or wrong: %v", node.name, pool)
+		}
+
+		// 3. z MUST be gone (purged).
+		if _, err := node.store.Item(ctx, store.RRsetKey(zone, zName, dns.TypeA)); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("%s expired z still present: %v", node.name, err)
+		}
+
+		// 4. KindZone allow_transfer MUST be intact and carry no legacy rrset_meta.
+		zItem, err := node.store.Item(ctx, store.ZoneKey(zone))
+		if err != nil {
+			t.Fatal(err)
+		}
+		zd := store.ParseZoneData(zItem.Value.Data)
+		if zd.Transfer == nil || len(zd.Transfer.AllowTransfer) != 1 || len(zd.Transfer.AllowTransfer[0].CIDRs) != 1 || zd.Transfer.AllowTransfer[0].CIDRs[0] != "192.0.2.0/24" {
+			t.Fatalf("%s allow_transfer lost: %+v", node.name, zd.Transfer)
+		}
+		if len(zd.RRsetMeta) != 0 {
+			t.Fatalf("%s KindZone unexpectedly contains rrset_meta: %+v", node.name, zd.RRsetMeta)
+		}
+	}
+}
+
+// Regression for task 038: P2P snapshot streaming exceeding the former 1,024-chunk / 128 MiB
+// in-memory cap, aggregate byte caps on outbound/apply queues, and zero leftover staging files.
+func TestSyncSnapshotOver1024ChunksAndBackpressure(t *testing.T) {
+	t.Run("over_1024_chunks_p2p_stream", func(t *testing.T) {
+		ctx := t.Context()
+		joiner := startTestNode(t, nodeConfig{name: "joiner-1200", newGroup: false})
+		if joiner.store.FirstCopyDone() {
+			t.Fatal("joiner must start waiting")
+		}
+
+		// Connect an authenticated peer over TLS 1.3 and stream 1,200 real snapshot chunks
+		// (above the old 1,024-chunk limit) using production defaults (no maxSnapChunks override).
+		peerID := store.ServerID(0x3800000000000001)
+		groupID := bytes.Repeat([]byte{0x38}, store.GroupIDSize)
+		conn := authenticatedRawClient(t, joiner.engine.Addr())
+		defer func() { _ = conn.Close() }()
+
+		helloFrame, err := encodeFrame(msgTypeHello, msgHello{
+			ProtocolMin: PreviousProtocolVersion,
+			ProtocolMax: ProtocolVersion,
+			GroupID:     groupID,
+			ServerID:    peerID.String(),
+			ServerName:  "big-sender",
+			Software:    "0.0.4-test",
+			TimeMS:      time.Now().UnixMilli(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeAll(conn, helloFrame); err != nil {
+			t.Fatal(err)
+		}
+		if env, _, err := readFrame(conn); err != nil || env.Type != msgTypeHello {
+			t.Fatalf("expected joiner hello, got (%q, %v)", env.Type, err)
+		}
+		if env, _, err := readFrame(conn); err != nil || env.Type != msgTypeHave {
+			t.Fatalf("expected joiner initial have, got (%q, %v)", env.Type, err)
+		}
+
+		const totalChunks = 1200
+		baseMS := uint64(time.Now().UTC().Add(-time.Minute).UnixMilli())
+		zName := mustName(t, "bigsnap.example.")
+		zVer := store.Version{Time: baseMS, Server: peerID}
+		accKey := store.Key{Kind: store.KindAccount, Account: "snap-admin"}
+		tsigKey := store.Key{Kind: store.KindTSIGKey, Zone: zName, Account: "snap-admin", ID: "k-38"}
+		soaRR, err := dns.ParseRRset(zName, dns.TypeSOA, 300, []string{"ns1.bigsnap.example. hostmaster.bigsnap.example. 1 3600 600 604800 300"}, zName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nsRR, err := dns.ParseRRset(zName, dns.TypeNS, 300, []string{"ns1.bigsnap.example."}, zName)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for i := range totalChunks {
+			chunk := store.SnapshotChunk{
+				Seq:   i,
+				Start: i == 0,
+				End:   i == totalChunks-1,
+			}
+			switch i {
+			case 0:
+				chunk.Clock = store.Version{Time: baseMS + totalChunks, Server: peerID}
+				chunk.Received = map[store.ServerID]uint64{peerID: 1}
+				chunk.Items = []store.SnapshotItem{
+					{
+						Key:          store.ZoneKey(zName),
+						Version:      zVer,
+						Value:        store.Value{Data: []byte(`{"kind":"primary"}`)},
+						Created:      store.Creations{Zone: zVer},
+						OwnerCreated: zVer,
+						Newest:       store.Version{Time: baseMS + totalChunks, Server: peerID},
+					},
+					{
+						Key:          accKey,
+						Version:      zVer,
+						Value:        store.Value{Data: []byte(`{"role":"administrator"}`)},
+						Private:      store.Private("secret-acc-1200"),
+						Created:      store.Creations{Account: zVer},
+						OwnerCreated: zVer,
+					},
+					{
+						Key:     tsigKey,
+						Version: zVer,
+						Value:   store.Value{Data: []byte(`{"alg":"hmac-sha256"}`)},
+						Private: store.Private("secret-tsig-1200"),
+						Created: store.Creations{Zone: zVer, Account: zVer},
+					},
+				}
+				chunk.RRsets = []store.SnapshotRRset{
+					{Key: store.RRsetKey(zName, zName, dns.TypeSOA), Version: zVer, Value: store.Value{RRset: &soaRR}, Created: zVer},
+					{Key: store.RRsetKey(zName, zName, dns.TypeNS), Version: zVer, Value: store.Value{RRset: &nsRR}, Created: zVer},
+				}
+			default:
+				rrName := mustName(t, fmt.Sprintf("r%04d.bigsnap.example.", i))
+				rrVal, err := dns.ParseRRset(rrName, dns.TypeA, 300, []string{fmt.Sprintf("192.0.2.%d", (i%250)+1)}, zName)
+				if err != nil {
+					t.Fatal(err)
+				}
+				val := store.Value{RRset: &rrVal}
+				if i == totalChunks-1 {
+					val.Meta = &store.RRsetMeta{Comment: "chunk-1199-meta", Disabled: true}
+				}
+				chunk.RRsets = []store.SnapshotRRset{{
+					Key:     store.RRsetKey(zName, rrName, dns.TypeA),
+					Version: store.Version{Time: baseMS + uint64(i), Server: peerID},
+					Value:   val,
+					Created: zVer,
+				}}
+			}
+			raw, err := store.MarshalWireSnapshot(chunk)
+			if err != nil {
+				t.Fatalf("MarshalWireSnapshot(%d): %v", i, err)
+			}
+			frame, err := encodeFrame(msgTypeSnapshot, raw)
+			clear(raw)
+			if err != nil {
+				t.Fatalf("encodeFrame(%d): %v", i, err)
+			}
+			if err := writeAll(conn, frame); err != nil {
+				t.Fatalf("writeAll(%d): %v", i, err)
+			}
+		}
+
+		waitFor(t, 15*time.Second, "joiner imports 1200-chunk snapshot", func() bool {
+			return joiner.store.FirstCopyDone() && joiner.engine.Stats().SnapshotsReceived == 1
+		})
+
+		if hasWarningCode(joiner.engine.Status().Warnings, WarningSnapshotFailed) {
+			t.Fatalf("unexpected snapshot_failed warning after valid 1200-chunk import: %+v", joiner.engine.Status().Warnings)
+		}
+		lastKey := store.RRsetKey(zName, mustName(t, fmt.Sprintf("r%04d.bigsnap.example.", totalChunks-1)), dns.TypeA)
+		lastItem, err := joiner.store.Item(ctx, lastKey)
+		if err != nil {
+			t.Fatalf("joiner missing final RRset from chunk 1199: %v", err)
+		}
+		if lastItem.Value.Meta == nil || !lastItem.Value.Meta.Disabled || lastItem.Value.Meta.Comment != "chunk-1199-meta" {
+			t.Fatalf("joiner final RRset meta mismatch: %+v", lastItem.Value.Meta)
+		}
+		priv, err := joiner.store.Private(ctx, tsigKey)
+		if err != nil || string(priv.Reveal()) != "secret-tsig-1200" {
+			t.Fatalf("joiner TSIG private = (%q, %v), want secret-tsig-1200", priv.Reveal(), err)
+		}
+		// Ensure staging file in data_dir/tmp was removed after import.
+		tmpDir := filepath.Join(joiner.dir, "tmp")
+		entries, err := os.ReadDir(tmpDir)
+		if err != nil {
+			t.Fatalf("read joiner tmp dir: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("leftover snapshot staging files in %s: %v", tmpDir, entries)
+		}
+	})
+
+	t.Run("queue_byte_caps_and_backpressure", func(t *testing.T) {
+		n1 := startTestNode(t, nodeConfig{name: "bp-n1", newGroup: true})
+		n1.engine.outboundBytesLimit.Store(4096)
+		n1.createZone("bp.example.")
+		for i := range 25 {
+			n1.putA("bp.example.", fmt.Sprintf("h%02d.bp.example.", i), fmt.Sprintf("192.0.2.%d", i+1))
+		}
+
+		n2 := startTestNode(t, nodeConfig{
+			name:     "bp-n2",
+			newGroup: false,
+			peers:    []string{n1.engine.Addr()},
+		})
+		n2.engine.applyBytesLimit.Store(4096)
+
+		waitAllSynchronized(t, 10*time.Second, n1, n2)
+		if n1.engine.Stats().SlowPeerDrops != 0 {
+			t.Fatalf("healthy backpressured snapshot caused slowPeerDrops = %d, want 0", n1.engine.Stats().SlowPeerDrops)
+		}
+		// Incremental batches also flow cleanly under tight outbound/apply byte caps.
+		for i := range 10 {
+			n1.putA("bp.example.", fmt.Sprintf("inc%02d.bp.example.", i), fmt.Sprintf("198.51.100.%d", i+1))
+		}
+		waitAllSynchronized(t, 8*time.Second, n1, n2)
+		if _, err := n2.store.Item(t.Context(), store.RRsetKey(mustName(t, "bp.example."), mustName(t, "inc09.bp.example."), dns.TypeA)); err != nil {
+			t.Fatalf("n2 missing incremental RRset under tight queue byte caps: %v", err)
+		}
+
+		// Unit check: non-blocking enqueue enforces outboundBytesLimit even when cap(c.out) has room.
+		p1, p2 := net.Pipe()
+		defer func() { _ = p1.Close(); _ = p2.Close() }()
+		_, h, _, _ := n1.engine.secrets.snapshot()
+		pc := newPeerConn(n1.engine, p1, tls.Server(p1, serverTLSConfig(n1.engine.cert)), false, "", store.ServerID(0x7777), ProtocolVersion, h, false)
+		defer pc.close()
+		n1.engine.outboundBytesLimit.Store(256)
+		defer func() { n1.engine.outboundBytesLimit.Store(0) }()
+		beforeDrops := n1.engine.Stats().SlowPeerDrops
+		if !pc.enqueue(make([]byte, 300)) {
+			t.Fatal("first frame on empty outbound queue should succeed even when > limit")
+		}
+		if pc.enqueue(make([]byte, 300)) {
+			t.Fatal("second frame exceeding outboundBytesLimit should drop slow peer")
+		}
+		if n1.engine.Stats().SlowPeerDrops <= beforeDrops {
+			t.Fatal("expected SlowPeerDrops increment when outboundBytesLimit is exceeded")
+		}
+	})
+}
+
+// Regression for task 038: snapshot rejection/failure preserves exponential backoff in runDialLoop
+// (no 1-second reconnect loop), logs an error on the receiver, surfaces WarningSnapshotFailed in
+// Engine.Status().Warnings (without leaking filesystem paths), and clears the warning upon recovery.
+func TestSyncSnapshotFailureBackoffLogAndWarning(t *testing.T) {
+	ctx := t.Context()
+
+	// Start a controlled TLS peer listener that completes auth+hello+have and serves either
+	// an oversized 3-chunk snapshot (triggering rejection against maxSnapChunks=2) or a valid
+	// 1-chunk snapshot once recoveryMode is enabled.
+	peerID := store.ServerID(0x3800000000000099)
+	groupID := bytes.Repeat([]byte{0x99}, store.GroupIDSize)
+	cert, err := generateEphemeralCert(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	secrets := newSecretRing(testSecretA, nil)
+
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	var recoveryMode atomic.Bool
+	var srvWG sync.WaitGroup
+	srvWG.Add(1)
+	go func() {
+		defer srvWG.Done()
+		for {
+			rawConn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			srvWG.Add(1)
+			go func(c net.Conn) {
+				defer srvWG.Done()
+				defer func() { _ = c.Close() }()
+				tc := tls.Server(c, serverTLSConfig(cert))
+				_ = tc.SetDeadline(time.Now().Add(3 * time.Second))
+				if err := tc.HandshakeContext(ctx); err != nil {
+					return
+				}
+				ekm, err := exportKeyingMaterial(tc)
+				if err != nil {
+					return
+				}
+				authMsg, err := secrets.buildAuth(ekm, roleServer)
+				if err != nil {
+					return
+				}
+				if frame, err := encodeFrame(msgTypeAuth, authMsg); err != nil || writeAll(tc, frame) != nil {
+					return
+				}
+				env, _, err := readFrameMax(tc, maxAuthFrameSize)
+				if err != nil || env.Type != msgTypeAuth {
+					return
+				}
+				// Read client hello, reply with server hello + have.
+				env, _, err = readFrame(tc)
+				if err != nil || env.Type != msgTypeHello {
+					return
+				}
+				helloFrame, err := encodeFrame(msgTypeHello, msgHello{
+					ProtocolMin: PreviousProtocolVersion,
+					ProtocolMax: ProtocolVersion,
+					GroupID:     groupID,
+					ServerID:    peerID.String(),
+					ServerName:  "mock-snap-peer",
+					Software:    "0.0.4-test",
+					TimeMS:      time.Now().UnixMilli(),
+				})
+				if err != nil || writeAll(tc, helloFrame) != nil {
+					return
+				}
+				// Wait for joiner's initial have.
+				env, _, err = readFrame(tc)
+				if err != nil || env.Type != msgTypeHave {
+					return
+				}
+				haveFrame, err := encodeFrame(msgTypeHave, msgHave{
+					Summary: map[string]uint64{peerID.String(): 1},
+					State:   StateSynchronized,
+				})
+				if err != nil || writeAll(tc, haveFrame) != nil {
+					return
+				}
+				if !recoveryMode.Load() {
+					// Send 3 chunks (exceeds joiner.maxSnapChunks = 2).
+					for seq := range 3 {
+						raw, _ := store.MarshalWireSnapshot(store.SnapshotChunk{
+							Seq:   seq,
+							Start: seq == 0,
+							End:   seq == 2,
+						})
+						frame, _ := encodeFrame(msgTypeSnapshot, raw)
+						if err := writeAll(tc, frame); err != nil {
+							return
+						}
+					}
+					// Wait for error frame from joiner before closing.
+					_, _, _ = readFrame(tc)
+					return
+				}
+				// Recovery mode: send a valid 1-chunk snapshot and wait for joiner's confirmation have.
+				zName := mustName(t, "recovered.example.")
+				ver := store.Version{Time: uint64(time.Now().UTC().UnixMilli()), Server: peerID}
+				soaRR, _ := dns.ParseRRset(zName, dns.TypeSOA, 300, []string{"ns1.recovered.example. hostmaster.recovered.example. 1 3600 600 604800 300"}, zName)
+				nsRR, _ := dns.ParseRRset(zName, dns.TypeNS, 300, []string{"ns1.recovered.example."}, zName)
+				raw, _ := store.MarshalWireSnapshot(store.SnapshotChunk{
+					Seq:      0,
+					Start:    true,
+					End:      true,
+					Clock:    ver,
+					Received: map[store.ServerID]uint64{peerID: 1},
+					Items: []store.SnapshotItem{{
+						Key:          store.ZoneKey(zName),
+						Version:      ver,
+						Value:        store.Value{Data: []byte(`{"kind":"primary"}`)},
+						Created:      store.Creations{Zone: ver},
+						OwnerCreated: ver,
+						Newest:       ver,
+					}},
+					RRsets: []store.SnapshotRRset{
+						{Key: store.RRsetKey(zName, zName, dns.TypeSOA), Version: ver, Value: store.Value{RRset: &soaRR}, Created: ver},
+						{Key: store.RRsetKey(zName, zName, dns.TypeNS), Version: ver, Value: store.Value{RRset: &nsRR}, Created: ver},
+					},
+				})
+				frame, _ := encodeFrame(msgTypeSnapshot, raw)
+				if err := writeAll(tc, frame); err != nil {
+					return
+				}
+				// Keep connection open briefly while joiner imports and confirms with have.
+				for {
+					env, _, err := readFrame(tc)
+					if err != nil {
+						return
+					}
+					if env.Type == msgTypeHave {
+						var mh msgHave
+						if json.Unmarshal(env.Body, &mh) == nil && !mh.Waiting {
+							return
+						}
+					}
+				}
+			}(rawConn)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		srvWG.Wait()
+	})
+
+	// Capture joiner logs in a thread-safe buffer and record dial timestamps.
+	var logMu sync.Mutex
+	var logBuf bytes.Buffer
+	logWriter := &syncBuffer{mu: &logMu, buf: &logBuf}
+	logger, err := ulog.New(ulog.Options{
+		Server:  "joiner-backoff",
+		Level:   ulog.LevelInfo,
+		Service: []ulog.Destination{ulog.DestStdout},
+		Stdout:  logWriter,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = logger.Shutdown(context.Background()) })
+
+	joinerDir := t.TempDir()
+	joinerStore, err := store.Open(ctx, joinerDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = joinerStore.Close() }()
+
+	var dialMu sync.Mutex
+	var dialTimes []time.Time
+	eng, err := New(Options{
+		Store:            joinerStore,
+		Logger:           logger,
+		ServerName:       "joiner-backoff",
+		Listen:           "127.0.0.1:0",
+		Peers:            []string{ln.Addr().String()},
+		NewGroup:         false,
+		GroupSecret:      testSecretA,
+		ReconnectMin:     80 * time.Millisecond,
+		ReconnectMax:     800 * time.Millisecond,
+		PingInterval:     200 * time.Millisecond,
+		ReadTimeout:      2 * time.Second,
+		HandshakeTimeout: 2 * time.Second,
+		DialContext: func(dctx context.Context, network, address string) (net.Conn, error) {
+			dialMu.Lock()
+			dialTimes = append(dialTimes, time.Now())
+			dialMu.Unlock()
+			var d net.Dialer
+			return d.DialContext(dctx, network, address)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.maxSnapChunks.Store(2)
+	if err := eng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Stop(context.Background()) }()
+
+	// Wait for 4 failed snapshot attempts (attempts 0, 1, 2, 3 -> delays ~80ms, ~160ms, ~320ms).
+	waitFor(t, 8*time.Second, "4 failed snapshot dials with backoff", func() bool {
+		dialMu.Lock()
+		n := len(dialTimes)
+		dialMu.Unlock()
+		return n >= 4
+	})
+
+	dialMu.Lock()
+	times := slices.Clone(dialTimes[:4])
+	dialMu.Unlock()
+	d0 := times[1].Sub(times[0])
+	d1 := times[2].Sub(times[1])
+	d2 := times[3].Sub(times[2])
+	// With ReconnectMin=80ms and ±25% jitter:
+	//   attempt 0: [60ms, 100ms], attempt 1: [120ms, 200ms], attempt 2: [240ms, 400ms].
+	// If attempt had been reset to 0 after attach, d2 would stay around ~80ms; preserving backoff
+	// keeps d2 >= 220ms regardless of first-handshake scheduling jitter in d0.
+	if d2 < 220*time.Millisecond {
+		t.Fatalf("expected exponential backoff across snapshot rejections, got intervals d0=%v d1=%v d2=%v", d0, d1, d2)
+	}
+
+	// Verify receiver logged an error and exposed WarningSnapshotFailed in Status() and Peers().
+	waitFor(t, 2*time.Second, "snapshot_failed warning surfaced", func() bool {
+		return hasWarningCode(eng.Status().Warnings, WarningSnapshotFailed)
+	})
+	for _, w := range eng.Status().Warnings {
+		if w.Code == WarningSnapshotFailed && strings.Contains(w.Detail, joinerDir) {
+			t.Fatalf("snapshot_failed detail leaked filesystem path: %q", w.Detail)
+		}
+	}
+	foundPeerWarn := false
+	for _, p := range eng.Peers() {
+		if hasWarningCode(p.Warnings, WarningSnapshotFailed) {
+			foundPeerWarn = true
+		}
+	}
+	if !foundPeerWarn {
+		t.Fatalf("expected WarningSnapshotFailed on peer status, got %+v", eng.Peers())
+	}
+	waitFor(t, 2*time.Second, "error log written for rejected snapshot", func() bool {
+		logMu.Lock()
+		logs := logBuf.String()
+		logMu.Unlock()
+		return strings.Contains(logs, "rejected snapshot stream exceeding maximum size") &&
+			strings.Contains(logs, `"level":"error"`)
+	})
+	// Background retries may briefly open a staging file while mid-attempt, so confirm
+	// the staging directory returns to empty (no leaked files) between rejected attempts.
+	waitFor(t, 2*time.Second, "staging files cleaned up after snapshot rejection", func() bool {
+		entries, err := os.ReadDir(filepath.Join(joinerDir, "tmp"))
+		return err == nil && len(entries) == 0
+	})
+
+	// Now allow recovery: lift test chunk cap, switch mock peer to valid snapshot, and verify
+	// joiner completes first copy and automatically clears WarningSnapshotFailed.
+	eng.maxSnapChunks.Store(0)
+	recoveryMode.Store(true)
+
+	waitFor(t, 5*time.Second, "joiner recovers and clears snapshot_failed warning", func() bool {
+		return joinerStore.FirstCopyDone() && !hasWarningCode(eng.Status().Warnings, WarningSnapshotFailed)
+	})
+	for _, p := range eng.Peers() {
+		if hasWarningCode(p.Warnings, WarningSnapshotFailed) {
+			t.Fatalf("peer %s still has snapshot_failed warning after recovery: %+v", p.ID, p.Warnings)
+		}
+	}
+	if entries, err := os.ReadDir(filepath.Join(joinerDir, "tmp")); err == nil && len(entries) != 0 {
+		t.Fatalf("leftover staging files after recovery: %v", entries)
+	}
+}
+
+type syncBuffer struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+type throttledConn struct {
+	net.Conn
+	chunkSize int
+	delay     time.Duration
+}
+
+func (tc *throttledConn) Write(p []byte) (int, error) {
+	total := 0
+	for len(p) > 0 {
+		n := min(len(p), tc.chunkSize)
+		w, err := tc.Conn.Write(p[:n])
+		total += w
+		if err != nil {
+			return total, err
+		}
+		p = p[w:]
+		if tc.delay > 0 {
+			time.Sleep(tc.delay)
+		}
+	}
+	return total, nil
+}
+
+// Regression for task 038 review finding 1: enqueueSnapshot reserves byte and slot headroom
+// so concurrent ping/pong/have control frames never trigger dropSlow during sustained
+// backpressured snapshot transfers over slow healthy links.
+func TestSyncSnapshotControlHeadroomNoSlowDrop(t *testing.T) {
+	// 1. Unit proof of byte and slot headroom reservation.
+	s, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	eng, err := New(Options{
+		Store:         s,
+		ServerName:    "headroom-unit",
+		NewGroup:      true,
+		GroupSecret:   testSecretA,
+		OutboundQueue: 32,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.ctx, eng.cancel = context.WithCancel(t.Context())
+	defer eng.cancel()
+	eng.outboundBytesLimit.Store(4096) // snapMaxBytes = 3072, control headroom = 1024; snapMaxSlots = 24, slot headroom = 8
+
+	p1, p2 := net.Pipe()
+	defer func() { _ = p1.Close(); _ = p2.Close() }()
+	_, h, _, _ := eng.secrets.snapshot()
+	pc := newPeerConn(eng, p1, tls.Server(p1, serverTLSConfig(eng.cert)), false, "", store.ServerID(0x8888), ProtocolVersion, h, false)
+	defer pc.close()
+
+	// Fill snapshot byte budget up to 3000 (<= 3072): 4th 1000B snapshot chunk must wait (not allowed).
+	for range 3 {
+		ok, _ := pc.tryReserveSnapshotOut(1000)
+		if !ok {
+			t.Fatal("expected snapshot reservation within snapMaxBytes to succeed")
+		}
+		pc.out <- outFrame{data: make([]byte, 1000), snapshot: true}
+	}
+	if ok, waitCh := pc.tryReserveSnapshotOut(1000); ok || waitCh == nil {
+		t.Fatalf("expected snapshot reservation exceeding snapMaxBytes (3072) to backpressure, got ok=%v waitCh=%v", ok, waitCh)
+	}
+	// Control frames (ping/pong/have) MUST still succeed inside the reserved 1024-byte headroom!
+	for range 4 {
+		if !pc.enqueue(make([]byte, 200)) {
+			t.Fatal("control enqueue failed despite reserved byte headroom")
+		}
+	}
+	if eng.Stats().SlowPeerDrops != 0 {
+		t.Fatalf("SlowPeerDrops = %d, want 0 while control frames fit in headroom", eng.Stats().SlowPeerDrops)
+	}
+	pc.drainOutQueue()
+
+	// Oversized single snapshot chunk (> outMax) in flight must STILL leave dedicated control headroom!
+	if ok, _ := pc.tryReserveSnapshotOut(10000); !ok {
+		t.Fatal("expected single oversized snapshot chunk to enter empty queue")
+	}
+	pc.out <- outFrame{data: make([]byte, 10000), snapshot: true}
+	for range 4 {
+		if !pc.enqueue(make([]byte, 200)) {
+			t.Fatal("control enqueue failed while oversized snapshot chunk was in flight")
+		}
+	}
+	if eng.Stats().SlowPeerDrops != 0 {
+		t.Fatalf("SlowPeerDrops = %d, want 0 while control frames fit in dedicated headroom", eng.Stats().SlowPeerDrops)
+	}
+	pc.drainOutQueue()
+
+	// Also verify slot headroom: with cap(pc.out)=32, snapMaxSlots=24 leaves 8 slots for control frames.
+	eng.outboundBytesLimit.Store(1 << 20)
+	for i := range 24 {
+		ok, _ := pc.tryReserveSnapshotOut(32)
+		if !ok {
+			t.Fatalf("expected snapshot slot %d/24 to succeed", i+1)
+		}
+		pc.out <- outFrame{data: make([]byte, 32), snapshot: true}
+	}
+	if ok, waitCh := pc.tryReserveSnapshotOut(32); ok || waitCh == nil {
+		t.Fatalf("expected 25th snapshot slot to backpressure for control slot headroom, got ok=%v", ok)
+	}
+	for i := range 8 {
+		if !pc.enqueue(make([]byte, 32)) {
+			t.Fatalf("control frame %d/8 failed despite reserved slot headroom", i+1)
+		}
+	}
+	if eng.Stats().SlowPeerDrops != 0 {
+		t.Fatalf("SlowPeerDrops = %d after filling control slot headroom, want 0", eng.Stats().SlowPeerDrops)
+	}
+	pc.drainOutQueue()
+
+	// 2. End-to-end throttled snapshot transfer with short PingInterval (40ms) firing many
+	//    concurrent ping, pong, and have control frames while snapshot chunks backpressure.
+	n1 := startTestNode(t, nodeConfig{
+		name:          "headroom-n1",
+		newGroup:      true,
+		pingInterval:  40 * time.Millisecond,
+		readTimeout:   4 * time.Second,
+		outboundQueue: 32,
+	})
+	n1.engine.outboundBytesLimit.Store(16384) // snapMaxBytes = 12 KiB, dedicated control headroom = 4 KiB
+	n1.createZone("headroom.example.")
+	for i := range 60 {
+		n1.putA("headroom.example.", fmt.Sprintf("r%03d.headroom.example.", i), fmt.Sprintf("192.0.2.%d", (i%250)+1))
+	}
+
+	n2 := startTestNode(t, nodeConfig{
+		name:         "headroom-n2",
+		newGroup:     false,
+		peers:        []string{n1.engine.Addr()},
+		pingInterval: 40 * time.Millisecond,
+		readTimeout:  4 * time.Second,
+		dialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			var d net.Dialer
+			c, err := d.DialContext(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			return &throttledConn{Conn: c, chunkSize: 1024, delay: 2 * time.Millisecond}, nil
+		},
+	})
+
+	waitAllSynchronized(t, 15*time.Second, n1, n2)
+	if n1.engine.Stats().SlowPeerDrops != 0 || n2.engine.Stats().SlowPeerDrops != 0 {
+		t.Fatalf("unexpected slow peer drops during throttled snapshot with concurrent pings: n1=%d n2=%d",
+			n1.engine.Stats().SlowPeerDrops, n2.engine.Stats().SlowPeerDrops)
+	}
+	if n2.engine.Stats().SnapshotsReceived == 0 {
+		t.Fatal("expected n2 to complete snapshot under headroom backpressure")
+	}
+}
+
+// Regression for task 038 review improvement 4: once a full snapshot has arrived and been
+// staged locally on disk, a peer closing TCP immediately after the final End chunk must not
+// cancel or discard the SQLite commit in applySnapshot.
+func TestSyncSnapshotCompletesAfterImmediateTCPClose(t *testing.T) {
+	joiner := startTestNode(t, nodeConfig{name: "joiner-eof", newGroup: false})
+
+	peerID := store.ServerID(0x3800000000000055)
+	groupID := bytes.Repeat([]byte{0x55}, store.GroupIDSize)
+	conn := authenticatedRawClient(t, joiner.engine.Addr())
+
+	helloFrame, err := encodeFrame(msgTypeHello, msgHello{
+		ProtocolMin: PreviousProtocolVersion,
+		ProtocolMax: ProtocolVersion,
+		GroupID:     groupID,
+		ServerID:    peerID.String(),
+		ServerName:  "eof-sender",
+		Software:    "0.0.4-test",
+		TimeMS:      time.Now().UnixMilli(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAll(conn, helloFrame); err != nil {
+		t.Fatal(err)
+	}
+	if env, _, err := readFrame(conn); err != nil || env.Type != msgTypeHello {
+		t.Fatalf("expected hello, got (%q, %v)", env.Type, err)
+	}
+	if env, _, err := readFrame(conn); err != nil || env.Type != msgTypeHave {
+		t.Fatalf("expected have, got (%q, %v)", env.Type, err)
+	}
+
+	zName := mustName(t, "aftereof.example.")
+	ver := store.Version{Time: uint64(time.Now().UTC().UnixMilli()), Server: peerID}
+	soaRR, _ := dns.ParseRRset(zName, dns.TypeSOA, 300, []string{"ns1.aftereof.example. hostmaster.aftereof.example. 1 3600 600 604800 300"}, zName)
+	nsRR, _ := dns.ParseRRset(zName, dns.TypeNS, 300, []string{"ns1.aftereof.example."}, zName)
+	raw, err := store.MarshalWireSnapshot(store.SnapshotChunk{
+		Seq:      0,
+		Start:    true,
+		End:      true,
+		Clock:    ver,
+		Received: map[store.ServerID]uint64{peerID: 1},
+		Items: []store.SnapshotItem{{
+			Key:          store.ZoneKey(zName),
+			Version:      ver,
+			Value:        store.Value{Data: []byte(`{"kind":"primary"}`)},
+			Created:      store.Creations{Zone: ver},
+			OwnerCreated: ver,
+			Newest:       ver,
+		}},
+		RRsets: []store.SnapshotRRset{
+			{Key: store.RRsetKey(zName, zName, dns.TypeSOA), Version: ver, Value: store.Value{RRset: &soaRR}, Created: ver},
+			{Key: store.RRsetKey(zName, zName, dns.TypeNS), Version: ver, Value: store.Value{RRset: &nsRR}, Created: ver},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, err := encodeFrame(msgTypeSnapshot, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAll(conn, frame); err != nil {
+		t.Fatal(err)
+	}
+	// Close TCP immediately after sending the final chunk so pc.ctx cancels while SQLite commits.
+	_ = conn.Close()
+
+	waitFor(t, 5*time.Second, "joiner finishes staged snapshot commit despite immediate TCP close", func() bool {
+		return joiner.store.FirstCopyDone() && joiner.engine.Stats().SnapshotsReceived == 1
+	})
+	if _, err := joiner.store.Item(t.Context(), store.ZoneKey(zName)); err != nil {
+		t.Fatalf("zone missing after immediate-EOF snapshot commit: %v", err)
+	}
+}
+
+// TestAudit036PublishedUnpublishedP2PAndD0034 verifies task 036 across two real sync.Engines:
+//   - msgHave.Published carries apex DNSKEY records (never signing-only Step 1 keys) across default
+//     and named views, including outdated signed zones (z.NotSigned != nil with *dnssec.Zone).
+//   - Engine.Published and Engine.Unpublished pause across peer disconnects and resume on reconnect
+//     without counting offline time (task 242), reset when publication state flips, and gate
+//     Unpublished strictly on peer synchronization past k.Version and !peerWaiting.
+//   - Pruned batch fallback (when k.Version is absent from local batch table) and automatic pruning
+//     of batchSeqCache / peer trackers on FinishDNSSEC and peer removal.
+//   - D-0034 rolling-upgrade compatibility: a previous-minor peer omitting "published" in msgHave
+//     emits no warning outside Algorithm Rollover, blocks Published/Unpublished with
+//     WarningIncompatibleVersion during an active Algorithm Rollover, and clears immediately on upgrade.
+func TestAudit036PublishedUnpublishedP2PAndD0034(t *testing.T) {
+	baseTime := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	// Helper signer factory that lets each node control which keys are published in apex DNSKEY
+	// per view (and optionally return an ErrSigningApart while keeping the signed zone serving as outdated).
+	type nodeSignPolicy struct {
+		mu             sync.Mutex
+		skipPublishKey map[string]map[string]bool // view -> keyID -> omit from DNSKEY
+		keepOutdated   map[string]bool            // view -> return (signed, ErrSigningApart)
+	}
+	makePolicySigner := func(pol *nodeSignPolicy) store.Signer {
+		return func(_ context.Context, z store.ZoneToSign) (*dns.Zone, error) {
+			if len(z.DNSSEC.Keys) == 0 {
+				return nil, nil
+			}
+			pol.mu.Lock()
+			omit := maps.Clone(pol.skipPublishKey[z.Key.View])
+			outdated := pol.keepOutdated[z.Key.View]
+			pol.mu.Unlock()
+
+			var privs []*dnssec.PrivateKey
+			var pubs []dnssec.PublicKey
+			for i := range z.DNSSEC.Keys {
+				k := &z.DNSSEC.Keys[i]
+				sec, err := z.Private(k.ID)
+				if err != nil {
+					continue
+				}
+				pk, err := dnssec.ParsePrivateKeyWithAlgorithm(k.Algorithm, sec.Reveal())
+				if err != nil {
+					return nil, err
+				}
+				privs = append(privs, pk)
+				if !omit[k.ID] {
+					pubs = append(pubs, pk.Public())
+				}
+			}
+			if len(privs) == 0 || len(pubs) == 0 {
+				return nil, dnssec.ErrNoKey
+			}
+			sets, err := dnssec.ApexSets(z.Zone.Name(), 3600, dnssec.NSEC3, pubs...)
+			if err != nil {
+				return nil, err
+			}
+			withApex := z.Zone.WithApexSets(sets...)
+			signing, err := dnssec.StartWithOptions(withApex, dnssec.Config{Denial: dnssec.NSEC3, Keys: privs}, dnssec.StartOptions{Published: pubs}, nil)
+			if err != nil {
+				return nil, err
+			}
+			if err := signing.Sign(baseTime, 10000); err != nil {
+				return nil, err
+			}
+			signed, err := signing.FinishAt(baseTime)
+			if err != nil {
+				return nil, err
+			}
+			served := signed.Zone().With(signed)
+			if outdated {
+				return served, store.ErrSigningApart
+			}
+			return served, nil
+		}
+	}
+
+	// 1. Standalone invariants for Published / Unpublished / HasLegacyPeerWithoutPublished.
+	t.Run("StandaloneAndWaitingAndUnresolvedSeed", func(t *testing.T) {
+		clk := newTestClock(baseTime)
+		standalone := startTestNode(t, nodeConfig{name: "solo-036", newGroup: true, clock: clk})
+		zk := store.ZoneKey(mustName(t, "solo.example."))
+		if got := standalone.engine.Published(zk, "k1"); got != time.Duration(math.MaxInt64) {
+			t.Fatalf("standalone Published = %s, want MaxInt64", got)
+		}
+		if got := standalone.engine.Unpublished(zk, "k1", store.Version{}); got != time.Duration(math.MaxInt64) {
+			t.Fatalf("standalone Unpublished = %s, want MaxInt64", got)
+		}
+		if standalone.engine.HasLegacyPeerWithoutPublished() {
+			t.Fatal("standalone HasLegacyPeerWithoutPublished = true, want false")
+		}
+
+		// Unresolved seed blocks Published and Unpublished.
+		standalone.engine.mu.Lock()
+		standalone.engine.seedAddrs = append(standalone.engine.seedAddrs, "198.51.100.250:2054")
+		standalone.engine.mu.Unlock()
+		if got := standalone.engine.Published(zk, "k1"); got != 0 {
+			t.Fatalf("Published with unresolved seed = %s, want 0", got)
+		}
+		if got := standalone.engine.Unpublished(zk, "k1", store.Version{}); got != 0 {
+			t.Fatalf("Unpublished with unresolved seed = %s, want 0", got)
+		}
+		standalone.engine.mu.Lock()
+		standalone.engine.seedAddrs = standalone.engine.seedAddrs[:len(standalone.engine.seedAddrs)-1]
+		standalone.engine.mu.Unlock()
+
+		// Waiting node (!FirstCopyDone) returns 0 for Published and Unpublished.
+		waiting := startTestNode(t, nodeConfig{name: "wait-036", newGroup: false, clock: clk})
+		if got := waiting.engine.Published(zk, "k1"); got != 0 {
+			t.Fatalf("waiting Published = %s, want 0", got)
+		}
+		if got := waiting.engine.Unpublished(zk, "k1", store.Version{}); got != 0 {
+			t.Fatalf("waiting Unpublished = %s, want 0", got)
+		}
+	})
+
+	// 2. Full two-Engine TLS/P2P flow across default + named view "eu":
+	//    Step 1 (signing only) -> Step 2 (peer B lags/restarts then publishes def then eu)
+	//    -> Step 3 ConfirmDS -> Step 4 (peer B isolated 2h, outdated signed zone still serving K1,
+	//       withdraws def then eu, mid-retire disconnect pause/resume, re-publish reset)
+	//    -> FinishDNSSEC pruning.
+	t.Run("TwoRealEnginesMultiViewRestartPauseAndReset", func(t *testing.T) {
+		clkA := newTestClock(baseTime)
+		clkB := newTestClock(baseTime)
+		netSim := newPartitionNet(0)
+
+		nodeA := startTestNode(t, nodeConfig{
+			name:         "alg-a",
+			newGroup:     true,
+			clock:        clkA,
+			pingInterval: 40 * time.Millisecond,
+			readTimeout:  2 * time.Second,
+			dialContext:  netSim.dialerFor("alg-a"),
+		})
+		netSim.register("alg-a", nodeA.engine.Addr())
+		nodeB := startTestNode(t, nodeConfig{
+			name:         "alg-b",
+			peers:        []string{nodeA.engine.Addr()},
+			clock:        clkB,
+			pingInterval: 40 * time.Millisecond,
+			readTimeout:  2 * time.Second,
+			dialContext:  netSim.dialerFor("alg-b"),
+		})
+		netSim.register("alg-b", nodeB.engine.Addr())
+		waitAllSynchronized(t, 5*time.Second, nodeA, nodeB)
+
+		polA := &nodeSignPolicy{skipPublishKey: map[string]map[string]bool{}, keepOutdated: map[string]bool{}}
+		polB := &nodeSignPolicy{skipPublishKey: map[string]map[string]bool{}, keepOutdated: map[string]bool{}}
+		if _, err := nodeA.store.SetSigner(t.Context(), makePolicySigner(polA)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nodeB.store.SetSigner(t.Context(), makePolicySigner(polB)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Create zone + named view "eu" on A and enable DNSSEC (alg 13, K1).
+		nodeA.createZone("roll.example.")
+		zName := mustName(t, "roll.example.")
+		defKey := store.ZoneKey(zName)
+		euKey := store.ZoneViewKey(zName, "eu")
+		viewData, err := json.Marshal(store.ViewData{Priority: 10, Networks: []string{"198.51.100.0/24"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rrEU, err := dns.ParseRRset(zName, dns.TypeA, 3600, []string{"198.51.100.1"}, zName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nodeA.store.Commit(t.Context(), store.Edit{
+			Author: "admin",
+			Source: store.SourceAPI,
+			Items: []store.EditItem{
+				{Key: euKey, Value: store.Value{Data: viewData}},
+				{Key: store.RRsetViewKey(zName, "eu", zName, dns.TypeA), Value: store.Value{RRset: &rrEU}},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		k1Priv, err := dnssec.GenerateKeyWithAlgorithm(dnssec.AlgECDSAP256SHA256, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d0, err := nodeA.store.DNSSEC(defKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nodeA.store.ChangeDNSSEC(t.Context(), store.DNSSECChange{
+			Author: "admin", Source: store.SourceAPI, Zone: defKey, Base: d0.Version, Action: store.EnableDNSSEC,
+			NewKey: store.NewDNSSECKey{Algorithm: dnssec.AlgECDSAP256SHA256, PublicKey: k1Priv.Public().AppendData(nil), Private: store.Private(k1Priv.Secret())},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		d1, _ := nodeA.store.DNSSEC(defKey)
+		k1ID := d1.Keys[0].ID
+		if _, err := nodeA.store.ChangeDNSSEC(t.Context(), store.DNSSECChange{
+			Author: "admin", Source: store.SourceAPI, Zone: defKey, Base: d1.Version, Action: store.ConfirmDS, DSTTL: 3600,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitAllSynchronized(t, 5*time.Second, nodeA, nodeB)
+
+		// Roll to alg 15 (K2). Initially both A and B omit K2 from apex DNSKEY (Step 1 pre-sign).
+		k2Priv, err := dnssec.GenerateKeyWithAlgorithm(dnssec.AlgED25519, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d2, _ := nodeA.store.DNSSEC(defKey)
+		// Predictably omit K2 on both nodes by omitting every non-K1 key until we know K2's ID.
+		if _, err := nodeA.store.ChangeDNSSEC(t.Context(), store.DNSSECChange{
+			Author: "admin", Source: store.SourceAPI, Zone: defKey, Base: d2.Version, Action: store.RollDNSSECKey,
+			NewKey: store.NewDNSSECKey{Algorithm: dnssec.AlgED25519, PublicKey: k2Priv.Public().AppendData(nil), Private: store.Private(k2Priv.Secret())},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		d3, _ := nodeA.store.DNSSEC(defKey)
+		k2ID := d3.Keys[0].ID
+		waitAllSynchronized(t, 5*time.Second, nodeA, nodeB)
+
+		// Put both A and B into Step 1 state: signing with [K1, K2], publishing ONLY [K1] in both views.
+		polA.mu.Lock()
+		polA.skipPublishKey[""] = map[string]bool{k2ID: true}
+		polA.skipPublishKey["eu"] = map[string]bool{k2ID: true}
+		polA.mu.Unlock()
+		polB.mu.Lock()
+		polB.skipPublishKey[""] = map[string]bool{k2ID: true}
+		polB.skipPublishKey["eu"] = map[string]bool{k2ID: true}
+		polB.mu.Unlock()
+		if _, err := nodeA.store.Resign(t.Context(), defKey, euKey); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nodeB.store.Resign(t.Context(), defKey, euKey); err != nil {
+			t.Fatal(err)
+		}
+
+		// Verify A observes B signing K2 in BOTH views (Served > 0) while Published(K2) == 0 in BOTH views!
+		waitFor(t, 3*time.Second, "A sees B signing K2 without publishing K2", func() bool {
+			clkA.advance(50 * time.Millisecond)
+			clkB.advance(50 * time.Millisecond)
+			return nodeA.engine.Served(defKey, k2ID) > 0 && nodeA.engine.Served(euKey, k2ID) > 0 &&
+				nodeA.engine.Published(defKey, k1ID) > 0 && nodeA.engine.Published(euKey, k1ID) > 0 &&
+				nodeA.engine.Published(defKey, k2ID) == 0 && nodeA.engine.Published(euKey, k2ID) == 0
+		})
+		clkA.advance(50 * time.Minute)
+		clkB.advance(50 * time.Minute)
+		if nodeA.engine.Published(defKey, k2ID) != 0 || nodeA.engine.Published(euKey, k2ID) != 0 {
+			t.Fatalf("Step 1 must keep Published(K2)==0, got def=%s eu=%s",
+				nodeA.engine.Published(defKey, k2ID), nodeA.engine.Published(euKey, k2ID))
+		}
+
+		// Step 2: A publishes K2 in both views, while B publishes K2 on default view ONLY (eu still lags in Step 1).
+		polA.mu.Lock()
+		delete(polA.skipPublishKey[""], k2ID)
+		delete(polA.skipPublishKey["eu"], k2ID)
+		polA.mu.Unlock()
+		if _, err := nodeA.store.Resign(t.Context(), defKey, euKey); err != nil {
+			t.Fatal(err)
+		}
+		polB.mu.Lock()
+		delete(polB.skipPublishKey[""], k2ID)
+		polB.mu.Unlock()
+		if _, err := nodeB.store.Resign(t.Context(), defKey); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 3*time.Second, "A sees B publishing K2 on default while eu stays 0", func() bool {
+			clkA.advance(50 * time.Millisecond)
+			return nodeA.engine.Published(defKey, k2ID) > 0 && nodeA.engine.Published(euKey, k2ID) == 0
+		})
+
+		// B now publishes K2 on eu as well; advance 10m, disconnect B for 30m, reconnect -> Published pauses (task 242)!
+		polB.mu.Lock()
+		delete(polB.skipPublishKey["eu"], k2ID)
+		polB.mu.Unlock()
+		if _, err := nodeB.store.Resign(t.Context(), euKey); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 3*time.Second, "A sees B publishing K2 on eu", func() bool {
+			clkA.advance(50 * time.Millisecond)
+			return nodeA.engine.Published(euKey, k2ID) > 0
+		})
+		clkA.advance(10 * time.Minute)
+		wantConfirmedPub := clkA.run()
+		waitFor(t, 2*time.Second, "confirm 10m Published have from B before disconnect", func() bool {
+			nodeA.engine.mu.RLock()
+			defer nodeA.engine.mu.RUnlock()
+			p := nodeA.engine.peers[nodeB.store.ServerID()]
+			return p != nil && p.published[servedKey{Zone: "roll.example.", View: "eu", Key: k2ID}].lastConfirmed >= wantConfirmedPub
+		})
+		pubBeforeDrop := nodeA.engine.Published(euKey, k2ID)
+
+		netSim.setIsolated("alg-b", true)
+		waitFor(t, 4*time.Second, "A sees B disconnected mid-Step 2", func() bool {
+			return nodeA.engine.Status().PeersConnected == 0
+		})
+		clkA.advance(30 * time.Minute)
+		if got := nodeA.engine.Published(euKey, k2ID); got > pubBeforeDrop+time.Second {
+			t.Fatalf("Published grew while B was offline: before=%s after30mOffline=%s", pubBeforeDrop, got)
+		}
+		netSim.setIsolated("alg-b", false)
+		waitAllSynchronized(t, 5*time.Second, nodeA, nodeB)
+		waitFor(t, 2*time.Second, "A resumes active Published tracking after B reconnects", func() bool {
+			nodeA.engine.mu.RLock()
+			defer nodeA.engine.mu.RUnlock()
+			p := nodeA.engine.peers[nodeB.store.ServerID()]
+			return p != nil && p.published[servedKey{Zone: "roll.example.", View: "eu", Key: k2ID}].active
+		})
+		clkA.advance(5 * time.Minute)
+		gotAfterResume := nodeA.engine.Published(euKey, k2ID)
+		if gotAfterResume < pubBeforeDrop+4*time.Minute || gotAfterResume > pubBeforeDrop+10*time.Minute {
+			t.Fatalf("Published after 30m offline + 5m online = %s, want ~%s (offline time excluded)",
+				gotAfterResume, pubBeforeDrop+5*time.Minute)
+		}
+
+		// Step 3: ConfirmDS marks K1 DSRemoved (with k1.Version). Both nodes still publish K1.
+		d4, _ := nodeA.store.DNSSEC(defKey)
+		if _, err := nodeA.store.ChangeDNSSEC(t.Context(), store.DNSSECChange{
+			Author: "admin", Source: store.SourceAPI, Zone: defKey, Base: d4.Version, Action: store.ConfirmDS, DSTTL: 3600,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitAllSynchronized(t, 5*time.Second, nodeA, nodeB)
+		d5, _ := nodeA.store.DNSSEC(defKey)
+		var k1Version store.Version
+		for _, k := range d5.Keys {
+			if k.ID == k1ID {
+				k1Version = k.Version
+			}
+		}
+		if k1Version.IsZero() {
+			t.Fatal("expected non-zero k1Version after ConfirmDS")
+		}
+
+		// While B is in dsWait (including a 2h offline pause AND an outdated signed zone state where
+		// z.NotSigned != nil while z.Served still answers with K1 in DNSKEY!), Unpublished MUST remain 0!
+		polB.mu.Lock()
+		polB.keepOutdated[""] = true
+		polB.mu.Unlock()
+		_, _ = nodeB.store.Resign(t.Context(), defKey)
+		waitFor(t, 2*time.Second, "B outdated signed zone still reports K1 in localPublishedKeys", func() bool {
+			return slices.Contains(nodeB.engine.localPublishedKeys(), servedKey{Zone: "roll.example.", Key: k1ID})
+		})
+		clkA.advance(10 * time.Minute)
+		if got := nodeA.engine.Unpublished(defKey, k1ID, k1Version); got != 0 {
+			t.Fatalf("Unpublished while B outdated-serving K1 = %s, want 0", got)
+		}
+		polB.mu.Lock()
+		polB.keepOutdated[""] = false
+		polB.mu.Unlock()
+		_, _ = nodeB.store.Resign(t.Context(), defKey)
+
+		// Isolate B for 2 hours during dsWait -> Unpublished stays 0!
+		netSim.setIsolated("alg-b", true)
+		waitFor(t, 4*time.Second, "A sees B isolated during dsWait", func() bool {
+			return nodeA.engine.Status().PeersConnected == 0
+		})
+		clkA.advance(2 * time.Hour)
+		if got := nodeA.engine.Unpublished(defKey, k1ID, k1Version); got != 0 {
+			t.Fatalf("Unpublished while B isolated during dsWait = %s, want 0", got)
+		}
+		netSim.setIsolated("alg-b", false)
+		waitAllSynchronized(t, 5*time.Second, nodeA, nodeB)
+		clkA.advance(5 * time.Minute)
+		if got := nodeA.engine.Unpublished(defKey, k1ID, k1Version); got != 0 {
+			t.Fatalf("Unpublished after B reconnects still publishing K1 = %s, want 0", got)
+		}
+
+		// Step 4: B withdraws K1 from default view ONLY (still publishing K1 in view "eu").
+		polB.mu.Lock()
+		polB.skipPublishKey[""][k1ID] = true
+		polB.mu.Unlock()
+		if _, err := nodeB.store.Resign(t.Context(), defKey); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 3*time.Second, "A sees B Unpublished K1 on default while eu stays 0", func() bool {
+			clkA.advance(50 * time.Millisecond)
+			return nodeA.engine.Unpublished(defKey, k1ID, k1Version) > 0 && nodeA.engine.Unpublished(euKey, k1ID, k1Version) == 0
+		})
+		// Wrong since version must return 0.
+		if got := nodeA.engine.Unpublished(defKey, k1ID, store.Version{Time: k1Version.Time + 99, Server: k1Version.Server}); got != 0 {
+			t.Fatalf("Unpublished with mismatched since = %s, want 0", got)
+		}
+
+		// B withdraws K1 from view "eu" too; advance 15m, disconnect B for 40m, reconnect -> Unpublished pauses (task 242)!
+		polB.mu.Lock()
+		polB.skipPublishKey["eu"][k1ID] = true
+		polB.mu.Unlock()
+		if _, err := nodeB.store.Resign(t.Context(), euKey); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 3*time.Second, "A sees B Unpublished K1 on eu", func() bool {
+			clkA.advance(50 * time.Millisecond)
+			return nodeA.engine.Unpublished(euKey, k1ID, k1Version) > 0
+		})
+		clkA.advance(15 * time.Minute)
+		wantConfirmedUnpub := clkA.run()
+		waitFor(t, 2*time.Second, "confirm 15m Unpublished have from B before disconnect", func() bool {
+			nodeA.engine.mu.RLock()
+			defer nodeA.engine.mu.RUnlock()
+			p := nodeA.engine.peers[nodeB.store.ServerID()]
+			return p != nil && p.unpublished[servedKey{Zone: "roll.example.", View: "eu", Key: k1ID}].lastConfirmed >= wantConfirmedUnpub
+		})
+		unpubBeforeDrop := nodeA.engine.Unpublished(euKey, k1ID, k1Version)
+
+		// Also exercise touchPeerServed on active published/unpublished entries.
+		nodeA.engine.touchPeerServed(nodeB.store.ServerID())
+
+		netSim.setIsolated("alg-b", true)
+		waitFor(t, 4*time.Second, "A sees B disconnected mid-Step 4", func() bool {
+			return nodeA.engine.Status().PeersConnected == 0
+		})
+		clkA.advance(40 * time.Minute)
+		if got := nodeA.engine.Unpublished(euKey, k1ID, k1Version); got > unpubBeforeDrop+time.Second {
+			t.Fatalf("Unpublished grew while B was offline: before=%s after40mOffline=%s", unpubBeforeDrop, got)
+		}
+
+		// Reconnect B: Unpublished resumes from unpubBeforeDrop without counting 40m offline.
+		netSim.setIsolated("alg-b", false)
+		waitAllSynchronized(t, 5*time.Second, nodeA, nodeB)
+		waitFor(t, 2*time.Second, "A resumes active Unpublished tracking after B reconnects", func() bool {
+			nodeA.engine.mu.RLock()
+			defer nodeA.engine.mu.RUnlock()
+			p := nodeA.engine.peers[nodeB.store.ServerID()]
+			return p != nil && p.unpublished[servedKey{Zone: "roll.example.", View: "eu", Key: k1ID}].active
+		})
+		clkA.advance(5 * time.Minute)
+		gotUnpubResume := nodeA.engine.Unpublished(euKey, k1ID, k1Version)
+		if gotUnpubResume < unpubBeforeDrop+4*time.Minute || gotUnpubResume > unpubBeforeDrop+10*time.Minute {
+			t.Fatalf("Unpublished after 40m offline + 5m online = %s, want ~%s",
+				gotUnpubResume, unpubBeforeDrop+5*time.Minute)
+		}
+
+		// If B re-publishes K1 in eu, Unpublished(eu) MUST reset to 0 immediately!
+		polB.mu.Lock()
+		delete(polB.skipPublishKey["eu"], k1ID)
+		polB.mu.Unlock()
+		if _, err := nodeB.store.Resign(t.Context(), euKey); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 3*time.Second, "Unpublished(eu) resets to 0 when B re-publishes K1", func() bool {
+			return nodeA.engine.Unpublished(euKey, k1ID, k1Version) == 0
+		})
+
+		// Step 5: FinishDNSSEC deletes K1 -> batchSeqCache and p.unpublished prune cleanly!
+		d6, _ := nodeA.store.DNSSEC(defKey)
+		if _, err := nodeA.store.ChangeDNSSEC(t.Context(), store.DNSSECChange{
+			Author: "admin", Source: store.SourceServer, Zone: defKey, Base: d6.Version, Action: store.FinishDNSSEC,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitAllSynchronized(t, 5*time.Second, nodeA, nodeB)
+		waitFor(t, 3*time.Second, "batchSeqCache and p.unpublished pruned after FinishDNSSEC", func() bool {
+			nodeA.engine.mu.RLock()
+			defer nodeA.engine.mu.RUnlock()
+			p := nodeA.engine.peers[nodeB.store.ServerID()]
+			return len(nodeA.engine.batchSeqCache) == 0 && (p == nil || len(p.unpublished) == 0)
+		})
+	})
+
+	// 3. Unpublished gating on summary sequence, peerWaiting, pruned-batch fallback, and peer removal.
+	t.Run("UnpublishedGatingAndPrunedBatchFallbackAndRemoval", func(t *testing.T) {
+		clk := newTestClock(baseTime)
+		node := startTestNode(t, nodeConfig{name: "gate-036", newGroup: true, clock: clk})
+		node.createZone("gate.example.")
+		zk := store.ZoneKey(mustName(t, "gate.example."))
+
+		k1Priv, _ := dnssec.GenerateKeyWithAlgorithm(dnssec.AlgECDSAP256SHA256, 0)
+		k2Priv, _ := dnssec.GenerateKeyWithAlgorithm(dnssec.AlgED25519, 0)
+		d0, _ := node.store.DNSSEC(zk)
+		_, _ = node.store.ChangeDNSSEC(t.Context(), store.DNSSECChange{
+			Author: "admin", Source: store.SourceAPI, Zone: zk, Base: d0.Version, Action: store.EnableDNSSEC,
+			NewKey: store.NewDNSSECKey{Algorithm: dnssec.AlgECDSAP256SHA256, PublicKey: k1Priv.Public().AppendData(nil), Private: store.Private(k1Priv.Secret())},
+		})
+		d1, _ := node.store.DNSSEC(zk)
+		k1ID := d1.Keys[0].ID
+		_, _ = node.store.ChangeDNSSEC(t.Context(), store.DNSSECChange{
+			Author: "admin", Source: store.SourceAPI, Zone: zk, Base: d1.Version, Action: store.ConfirmDS, DSTTL: 3600,
+		})
+		d2, _ := node.store.DNSSEC(zk)
+		_, _ = node.store.ChangeDNSSEC(t.Context(), store.DNSSECChange{
+			Author: "admin", Source: store.SourceAPI, Zone: zk, Base: d2.Version, Action: store.RollDNSSECKey,
+			NewKey: store.NewDNSSECKey{Algorithm: dnssec.AlgED25519, PublicKey: k2Priv.Public().AppendData(nil), Private: store.Private(k2Priv.Secret())},
+		})
+		d3, _ := node.store.DNSSEC(zk)
+		_, _ = node.store.ChangeDNSSEC(t.Context(), store.DNSSECChange{
+			Author: "admin", Source: store.SourceAPI, Zone: zk, Base: d3.Version, Action: store.ConfirmDS, DSTTL: 3600,
+		})
+		d4, _ := node.store.DNSSEC(zk)
+		var k1Ver store.Version
+		for _, k := range d4.Keys {
+			if k.ID == k1ID {
+				k1Ver = k.Version
+			}
+		}
+		orig, confirmSeq, ok, err := node.store.BatchOriginSeq(t.Context(), k1Ver)
+		if err != nil || !ok || confirmSeq == 0 {
+			t.Fatalf("BatchOriginSeq = (%v, %d, %v, %v)", orig, confirmSeq, ok, err)
+		}
+
+		const peerID store.ServerID = 0x3601
+		pc := &peerConn{engine: node.engine, peerID: peerID}
+		node.engine.mu.Lock()
+		p := node.engine.ensurePeerLocked(peerID)
+		p.registered = true
+		p.conn = pc
+		node.engine.mu.Unlock()
+
+		empty := []servedKey{}
+		// Peer has NOT received ConfirmDS batch (seq = confirmSeq-1) -> Unpublished MUST stay 0!
+		node.engine.recordPeerHave(peerID, map[store.ServerID]uint64{orig: confirmSeq - 1}, StateDelayed, false, nil, &empty, nil)
+		clk.advance(2 * time.Hour)
+		if got := node.engine.Unpublished(zk, k1ID, k1Ver); got != 0 {
+			t.Fatalf("Unpublished before peer received ConfirmDS = %s, want 0", got)
+		}
+
+		// Peer has received ConfirmDS seq, BUT peerWaiting == true -> Unpublished MUST stay 0!
+		node.engine.recordPeerHave(peerID, map[store.ServerID]uint64{orig: confirmSeq}, StateWaiting, true, nil, &empty, nil)
+		clk.advance(2 * time.Hour)
+		if got := node.engine.Unpublished(zk, k1ID, k1Ver); got != 0 {
+			t.Fatalf("Unpublished while peerWaiting=true = %s, want 0", got)
+		}
+
+		// Peer finishes waiting and confirms ConfirmDS seq without K1 in Published -> Unpublished starts!
+		node.engine.recordPeerHave(peerID, map[store.ServerID]uint64{orig: confirmSeq}, StateSynchronized, false, nil, &empty, nil)
+		clk.advance(10 * time.Minute)
+		if got := node.engine.Unpublished(zk, k1ID, k1Ver); got != 10*time.Minute {
+			t.Fatalf("Unpublished after ConfirmDS = %s, want 10m", got)
+		}
+
+		// Exercise pruned-batch fallback (known == false in batchSeqCache):
+		// 1) localHave[since.Server] > 0: peer behind localHave stays 0, peer caught up advances.
+		node.engine.mu.Lock()
+		node.engine.batchSeqCache[k1Ver] = cachedBatchSeq{known: false}
+		node.engine.localHave[k1Ver.Server] = confirmSeq
+		node.engine.mu.Unlock()
+		node.engine.recordPeerHave(peerID, map[store.ServerID]uint64{orig: confirmSeq - 1}, StateDelayed, false, nil, &empty, nil)
+		if got := node.engine.Unpublished(zk, k1ID, k1Ver); got != 0 {
+			t.Fatalf("pruned fallback with peer behind localHave = %s, want 0", got)
+		}
+		node.engine.recordPeerHave(peerID, map[store.ServerID]uint64{orig: confirmSeq}, StateSynchronized, false, nil, &empty, nil)
+		clk.advance(5 * time.Minute)
+		if got := node.engine.Unpublished(zk, k1ID, k1Ver); got != 5*time.Minute {
+			t.Fatalf("pruned fallback with peer at localHave = %s, want 5m", got)
+		}
+		// 2) localHave[since.Server] == 0:
+		//    - empty localHave MUST fail-safe to false (0), preventing false positives before refreshStoreState.
+		node.engine.mu.Lock()
+		delete(node.engine.localHave, k1Ver.Server)
+		node.engine.mu.Unlock()
+		node.engine.recordPeerHave(peerID, map[store.ServerID]uint64{}, StateSynchronized, false, nil, &empty, nil)
+		clk.advance(2 * time.Minute)
+		if got := node.engine.Unpublished(zk, k1ID, k1Ver); got != 0 {
+			t.Fatalf("pruned fallback with empty localHave = %s, want 0", got)
+		}
+		//    - non-empty localHave (another origin) uses summaryDiff toSend == 0 fallback.
+		const otherOrig store.ServerID = 0x3699
+		node.engine.mu.Lock()
+		node.engine.localHave[otherOrig] = 3
+		node.engine.mu.Unlock()
+		node.engine.recordPeerHave(peerID, map[store.ServerID]uint64{otherOrig: 2}, StateDelayed, false, nil, &empty, nil)
+		clk.advance(2 * time.Minute)
+		if got := node.engine.Unpublished(zk, k1ID, k1Ver); got != 0 {
+			t.Fatalf("pruned fallback with summaryDiff toSend>0 = %s, want 0", got)
+		}
+		node.engine.recordPeerHave(peerID, map[store.ServerID]uint64{otherOrig: 3}, StateSynchronized, false, nil, &empty, nil)
+		clk.advance(2 * time.Minute)
+		if got := node.engine.Unpublished(zk, k1ID, k1Ver); got != 2*time.Minute {
+			t.Fatalf("pruned fallback with summaryDiff toSend==0 = %s, want 2m", got)
+		}
+
+		// Removing peer from KindServer clears trackers & legacy state.
+		node.engine.mu.Lock()
+		p.conn = nil
+		p.legacyNoPublished = true
+		node.engine.mu.Unlock()
+		if err := node.engine.refreshServerList(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		node.engine.mu.RLock()
+		removedPeer := node.engine.peers[peerID]
+		if !removedPeer.removed || removedPeer.legacyNoPublished || len(removedPeer.published) != 0 || len(removedPeer.unpublished) != 0 {
+			node.engine.mu.RUnlock()
+			t.Fatalf("removed peer did not clear trackers: %+v", removedPeer)
+		}
+		node.engine.mu.RUnlock()
+	})
+
+	// 4. D-0034 rolling-upgrade compatibility with a real raw wire peer omitting "published" in msgHave.
+	t.Run("D0034LegacyWirePeerWithoutPublished", func(t *testing.T) {
+		clk := newTestClock(baseTime)
+		srv := startTestNode(t, nodeConfig{
+			name:         "d0034-srv",
+			newGroup:     true,
+			clock:        clk,
+			pingInterval: 5 * time.Second,
+			readTimeout:  10 * time.Second,
+		})
+		signer := newTestSigner(t, srv)
+		defer func() { _ = signer.Shutdown(context.Background()) }()
+
+		const legacyID store.ServerID = 0x3602
+		rawConn := handshakeRawClient(t, srv, legacyID)
+		defer func() { _ = rawConn.Close() }()
+
+		// Send legacy msgHave WITHOUT "published" field (Published == nil) while NO Algorithm Rollover is active.
+		legacyHave, err := encodeFrame(msgTypeHave, msgHave{
+			Summary: map[string]uint64{legacyID.String(): 0},
+			State:   StateSynchronized,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeAll(rawConn, legacyHave); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 2*time.Second, "srv records legacy peer without published", func() bool {
+			return srv.engine.HasLegacyPeerWithoutPublished()
+		})
+		// Outside Algorithm Rollover: NO WarningIncompatibleVersion on Status or Peers!
+		if hasWarningCode(srv.engine.Status().Warnings, WarningIncompatibleVersion) {
+			t.Fatalf("unexpected incompatible_version outside Algorithm Rollover: %+v", srv.engine.Status().Warnings)
+		}
+
+		// Start an Algorithm Rollover (alg 13 -> alg 15) on srv.
+		srv.createZone("d0034.example.")
+		zk := store.ZoneKey(mustName(t, "d0034.example."))
+		k1Priv, _ := dnssec.GenerateKeyWithAlgorithm(dnssec.AlgECDSAP256SHA256, 0)
+		k2Priv, _ := dnssec.GenerateKeyWithAlgorithm(dnssec.AlgED25519, 0)
+		d0, _ := srv.store.DNSSEC(zk)
+		_, _ = srv.store.ChangeDNSSEC(t.Context(), store.DNSSECChange{
+			Author: "admin", Source: store.SourceAPI, Zone: zk, Base: d0.Version, Action: store.EnableDNSSEC,
+			NewKey: store.NewDNSSECKey{Algorithm: dnssec.AlgECDSAP256SHA256, PublicKey: k1Priv.Public().AppendData(nil), Private: store.Private(k1Priv.Secret())},
+		})
+		d1, _ := srv.store.DNSSEC(zk)
+		_, _ = srv.store.ChangeDNSSEC(t.Context(), store.DNSSECChange{
+			Author: "admin", Source: store.SourceAPI, Zone: zk, Base: d1.Version, Action: store.ConfirmDS, DSTTL: 3600,
+		})
+		d2, _ := srv.store.DNSSEC(zk)
+		_, _ = srv.store.ChangeDNSSEC(t.Context(), store.DNSSECChange{
+			Author: "admin", Source: store.SourceAPI, Zone: zk, Base: d2.Version, Action: store.RollDNSSECKey,
+			NewKey: store.NewDNSSECKey{Algorithm: dnssec.AlgED25519, PublicKey: k2Priv.Public().AppendData(nil), Private: store.Private(k2Priv.Secret())},
+		})
+		d3, _ := srv.store.DNSSEC(zk)
+		k2ID := d3.Keys[0].ID
+		k1ID := d3.Keys[1].ID
+
+		// Re-send legacy have (Published == nil) during active Algorithm Rollover:
+		// Published and Unpublished MUST both return 0, and WarningIncompatibleVersion MUST appear on Status and Peer!
+		if err := writeAll(rawConn, legacyHave); err != nil {
+			t.Fatal(err)
+		}
+		clk.advance(2 * time.Hour)
+		if got := srv.engine.Published(zk, k2ID); got != 0 {
+			t.Fatalf("Published with legacy peer = %s, want 0", got)
+		}
+		if got := srv.engine.Unpublished(zk, k1ID, store.Version{}); got != 0 {
+			t.Fatalf("Unpublished with legacy peer = %s, want 0", got)
+		}
+		if !hasWarningCode(srv.engine.Status().Warnings, WarningIncompatibleVersion) {
+			t.Fatalf("expected WarningIncompatibleVersion during Algorithm Rollover with legacy peer, got %+v", srv.engine.Status().Warnings)
+		}
+		foundPeerWarn := false
+		for _, ps := range srv.engine.Peers() {
+			if ps.ID == legacyID.String() && hasWarningCode(ps.Warnings, WarningIncompatibleVersion) {
+				foundPeerWarn = true
+			}
+		}
+		if !foundPeerWarn {
+			t.Fatalf("expected peer WarningIncompatibleVersion during Algorithm Rollover, peers=%+v", srv.engine.Peers())
+		}
+
+		// Peer upgrades and sends msgHave WITH "published": [K2]:
+		// warning clears immediately and Published(K2) starts counting!
+		upgradedPubs := []servedKey{{Zone: "d0034.example.", Key: k2ID}}
+		upgradedHave, err := encodeFrame(msgTypeHave, msgHave{
+			Summary:   map[string]uint64{legacyID.String(): 0},
+			Published: &upgradedPubs,
+			State:     StateSynchronized,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeAll(rawConn, upgradedHave); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 2*time.Second, "upgraded peer clears legacy warning and starts Published", func() bool {
+			clk.advance(50 * time.Millisecond)
+			return !srv.engine.HasLegacyPeerWithoutPublished() &&
+				!hasWarningCode(srv.engine.Status().Warnings, WarningIncompatibleVersion) &&
+				srv.engine.Published(zk, k2ID) > 0
+		})
+
+		// An unregistered legacy peer that sends have without "published" and then disconnects
+		// must NOT leave a permanent WarningIncompatibleVersion warning on Status or Peers!
+		const transientID store.ServerID = 0x3603
+		transientConn := handshakeRawClient(t, srv, transientID)
+		transientHave, err := encodeFrame(msgTypeHave, msgHave{
+			Summary: map[string]uint64{transientID.String(): 0},
+			State:   StateSynchronized,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeAll(transientConn, transientHave); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 2*time.Second, "transient unregistered legacy peer surfaces warning while connected", func() bool {
+			return srv.engine.HasLegacyPeerWithoutPublished() &&
+				hasWarningCode(srv.engine.Status().Warnings, WarningIncompatibleVersion)
+		})
+		_ = transientConn.Close()
+		waitFor(t, 2*time.Second, "disconnecting unregistered legacy peer clears WarningIncompatibleVersion", func() bool {
+			if srv.engine.HasLegacyPeerWithoutPublished() || hasWarningCode(srv.engine.Status().Warnings, WarningIncompatibleVersion) {
+				return false
+			}
+			for _, ps := range srv.engine.Peers() {
+				if ps.ID == transientID.String() && hasWarningCode(ps.Warnings, WarningIncompatibleVersion) {
+					return false
+				}
+			}
+			return true
+		})
+	})
+}
+
+type gatedSnapshotListener struct {
+	net.Listener
+	gateRemaining atomic.Int32
+	threshold     int64
+	release       chan struct{}
+	mu            sync.Mutex
+	gated         []*pausableSnapshotConn
+}
+
+func (l *gatedSnapshotListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	if l.gateRemaining.Add(-1) >= 0 {
+		pc := &pausableSnapshotConn{
+			Conn:      c,
+			threshold: l.threshold,
+			release:   l.release,
+			closed:    make(chan struct{}),
+		}
+		l.mu.Lock()
+		l.gated = append(l.gated, pc)
+		l.mu.Unlock()
+		return pc, nil
+	}
+	return c, nil
+}
+
+func (l *gatedSnapshotListener) blockedCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, c := range l.gated {
+		if c.blocked.Load() {
+			n++
+		}
+	}
+	return n
+}
+
+type pausableSnapshotConn struct {
+	net.Conn
+	threshold int64
+	release   <-chan struct{}
+	closed    chan struct{}
+	closeOnce sync.Once
+
+	mu            sync.Mutex
+	written       int64
+	writeDeadline time.Time
+	blocked       atomic.Bool
+}
+
+func (c *pausableSnapshotConn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.writeDeadline = t
+	c.mu.Unlock()
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *pausableSnapshotConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.writeDeadline = t
+	c.mu.Unlock()
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *pausableSnapshotConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	w := c.written + int64(len(p))
+	dl := c.writeDeadline
+	c.mu.Unlock()
+
+	if w >= c.threshold {
+		select {
+		case <-c.release:
+		default:
+			c.blocked.Store(true)
+			var timer *time.Timer
+			var deadlineC <-chan time.Time
+			if !dl.IsZero() {
+				wait := time.Until(dl)
+				if wait <= 0 {
+					return 0, os.ErrDeadlineExceeded
+				}
+				timer = time.NewTimer(wait)
+				deadlineC = timer.C
+				defer timer.Stop()
+			}
+			select {
+			case <-c.release:
+			case <-c.closed:
+				return 0, net.ErrClosed
+			case <-deadlineC:
+				return 0, os.ErrDeadlineExceeded
+			}
+		}
+	}
+	n, err := c.Conn.Write(p)
+	c.mu.Lock()
+	c.written += int64(n)
+	c.mu.Unlock()
+	return n, err
+}
+
+func (c *pausableSnapshotConn) Close() error {
+	c.closeOnce.Do(func() {
+		close(c.closed)
+	})
+	return c.Conn.Close()
+}
+
+// Regression for task 056: decoupling Phase 1 (SQLite -> encrypted SnapshotSpool bounded by
+// outboundExportSem of capacity 2) from Phase 2 (spool -> TCP under backpressure) ensures:
+//   - 4 slow peers pulling snapshots simultaneously never exhaust the 4-conn SQLite s.reader pool;
+//     Store.Item, Store.Received, pingLoop, and local commits stay responsive (< 200 ms);
+//   - a 5th healthy peer still receives its full snapshot while 4 slow peers stall in Phase 2 (RF-06);
+//   - ExportSnapshot releases its SQLite WAL read transaction before Phase 2 so WAL checkpoints
+//     truncate udns.db-wal even while all 4 slow peers remain blocked in TCP backpressure;
+//   - zero snapshot-*.tmp files remain in data_dir/tmp on success, error, or context cancel.
+func TestSyncOutboundSnapshotNoReaderOrWALStarvation(t *testing.T) {
+	t.Run("four_slow_peers_no_starvation_wal_checkpoint_and_healthy_fifth_peer", func(t *testing.T) {
+		var lc net.ListenConfig
+		rawLn, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		releaseSlow := make(chan struct{})
+		releaseOnce := sync.Once{}
+		doRelease := func() {
+			releaseOnce.Do(func() { close(releaseSlow) })
+		}
+		defer doRelease()
+
+		gateLn := &gatedSnapshotListener{
+			Listener:  rawLn,
+			threshold: 16 << 10, // pause once snapshot chunk 0 enters TLS writes
+			release:   releaseSlow,
+		}
+		gateLn.gateRemaining.Store(4) // gate the first 4 slow joiners; 5th healthy peer is ungated
+
+		emitter := startTestNode(t, nodeConfig{
+			name:          "emit-056",
+			newGroup:      true,
+			listener:      gateLn,
+			pingInterval:  2500 * time.Millisecond, // 8 ticks x 2 frames = 16 headroom slots -> ~20s before dropSlow
+			readTimeout:   30 * time.Second,
+			outboundQueue: 64,
+		})
+		emitter.engine.outboundBytesLimit.Store(64 << 10) // snapMaxBytes = 48 KiB, dedicated control headroom = 16 KiB
+
+		// Populate enough multi-chunk snapshot data (~3+ MiB -> >= 3 real 1 MiB chunks) plus a private TSIG key.
+		zName := mustName(t, "snap056.example.")
+		emitter.createZone("snap056.example.")
+		accKey := store.Key{Kind: store.KindAccount, Account: "admin056"}
+		tsigKey := store.Key{Kind: store.KindTSIGKey, Zone: zName, Account: "admin056", ID: "tsig-056"}
+		if _, err := emitter.store.Commit(t.Context(), store.Edit{
+			Author: "admin",
+			Source: store.SourceAPI,
+			Items: []store.EditItem{
+				{
+					Key:     accKey,
+					Value:   store.Value{Data: json.RawMessage(`{"role":"administrator"}`)},
+					Private: store.Private("acc-secret-056-value"),
+				},
+				{
+					Key:     tsigKey,
+					Value:   store.Value{Data: json.RawMessage(`{"alg":"hmac-sha256"}`)},
+					Private: store.Private("tsig-secret-056-value"),
+				},
+			},
+		}); err != nil {
+			t.Fatalf("commit tsig key: %v", err)
+		}
+
+		txtSeg := `"` + strings.Repeat("x", 200) + `"`
+		bigTXT := strings.TrimSpace(strings.Repeat(txtSeg+" ", 40)) // ~8 KiB RDATA per TXT RRset (fewer rows, still >= 3 real 1 MiB chunks)
+		const batchesCount = 4
+		const rrsetsPerBatch = 45
+		for b := range batchesCount {
+			items := make([]store.EditItem, 0, rrsetsPerBatch)
+			for i := range rrsetsPerBatch {
+				owner := fmt.Sprintf("r-%02d-%03d.snap056.example.", b, i)
+				rr := mustRRset(t, owner, dns.TypeTXT, 300, bigTXT)
+				items = append(items, store.EditItem{
+					Key:   store.RRsetKey(zName, mustName(t, owner), dns.TypeTXT),
+					Value: store.Value{RRset: rr},
+				})
+			}
+			if _, err := emitter.store.Commit(t.Context(), store.Edit{
+				Author: "admin",
+				Source: store.SourceAPI,
+				Items:  items,
+			}); err != nil {
+				t.Fatalf("commit batch %d: %v", b, err)
+			}
+		}
+
+		// Confirm the store genuinely exports >= 3 chunks with production snapshotChunkBudget.
+		chunkCount := 0
+		if err := emitter.store.ExportSnapshot(t.Context(), func(c store.SnapshotChunk) error {
+			store.ClearSnapshotChunk(&c)
+			chunkCount++
+			return nil
+		}); err != nil {
+			t.Fatalf("precheck ExportSnapshot: %v", err)
+		}
+		if chunkCount < 3 {
+			t.Fatalf("expected >= 3 snapshot chunks, got %d", chunkCount)
+		}
+
+		// Launch 4 slow peers pulling snapshots simultaneously from emitter.
+		slowPeers := make([]*testNode, 4)
+		for i := range 4 {
+			slowPeers[i] = startTestNode(t, nodeConfig{
+				name:          fmt.Sprintf("slow-056-%d", i),
+				newGroup:      false,
+				peers:         []string{emitter.engine.Addr()},
+				disableListen: true,
+				pingInterval:  5 * time.Second,
+				readTimeout:   30 * time.Second,
+			})
+		}
+
+		// Wait until all 4 slow peers are simultaneously paused in writeLoop AND blocked in
+		// Phase 2 enqueueSnapshot backpressure (outWait != nil) with outboundExportSem completely free.
+		waitFor(t, 20*time.Second, "all 4 slow peers simultaneously stalled in Phase 2 backpressure", func() bool {
+			if gateLn.blockedCount() < 4 {
+				return false
+			}
+			if len(emitter.engine.outboundExportSem) != 0 {
+				return false
+			}
+			emitter.engine.mu.RLock()
+			defer emitter.engine.mu.RUnlock()
+			stalled := 0
+			for _, sp := range slowPeers {
+				p := emitter.engine.peers[sp.store.ServerID()]
+				if p == nil || p.conn == nil {
+					continue
+				}
+				p.conn.outMu.Lock()
+				hasWait := p.conn.outWait != nil && p.conn.outSnapSlots > 0
+				p.conn.outMu.Unlock()
+				if hasWait {
+					stalled++
+				}
+			}
+			return stalled == 4
+		})
+
+		// (a) With all 4 slow peers blocked in Phase 2, Store.Item, Store.Received, local commits,
+		//     and pingLoop must execute without s.reader starvation (< 200 ms).
+		startOps := time.Now()
+		var readWG sync.WaitGroup
+		readErrs := make(chan error, 8)
+		for range 4 {
+			readWG.Add(1)
+			go func() {
+				defer readWG.Done()
+				if _, err := emitter.store.Item(t.Context(), store.ZoneKey(zName)); err != nil {
+					readErrs <- err
+					return
+				}
+				if _, err := emitter.store.Received(t.Context()); err != nil {
+					readErrs <- err
+				}
+			}()
+		}
+		readWG.Wait()
+		close(readErrs)
+		for err := range readErrs {
+			t.Fatalf("concurrent store read failed while 4 slow peers stalled: %v", err)
+		}
+		emitter.putA("snap056.example.", "during-slow.snap056.example.", "192.0.2.56")
+		if elapsed := time.Since(startOps); elapsed >= time.Second {
+			t.Fatalf("concurrent reads + local commit took %v with 4 slow peers in Phase 2, want < 1s", elapsed)
+		}
+
+		// Verify pingLoop on emitter continues queuing ping+have control frames using s.reader
+		// without triggering any slow-peer drops.
+		waitFor(t, 8*time.Second, "pingLoop queues control frames on stalled peers without blocking", func() bool {
+			emitter.engine.mu.RLock()
+			defer emitter.engine.mu.RUnlock()
+			active := 0
+			for _, sp := range slowPeers {
+				p := emitter.engine.peers[sp.store.ServerID()]
+				if p == nil || p.conn == nil {
+					continue
+				}
+				p.conn.outMu.Lock()
+				ctrl := p.conn.outCtrlSlots
+				p.conn.outMu.Unlock()
+				if ctrl >= 2 {
+					active++
+				}
+			}
+			return active == 4
+		})
+		if drops := emitter.engine.Stats().SlowPeerDrops; drops != 0 {
+			t.Fatalf("unexpected SlowPeerDrops = %d while 4 slow peers stalled within control headroom", drops)
+		}
+
+		// (c) Verify ExportSnapshot's SQLite WAL read transaction already ended before Phase 2:
+		//     commit fresh data after the 4 snapshots began, confirm udns.db-wal > 0, and verify
+		//     PRAGMA wal_checkpoint(TRUNCATE) reports busy=0 and truncates udns.db-wal to 0 bytes!
+		emitter.putA("snap056.example.", "wal-check.snap056.example.", "192.0.2.57")
+		walPath := filepath.Join(emitter.dir, "udns.db-wal")
+		if info, err := os.Stat(walPath); err != nil || info.Size() == 0 {
+			t.Fatalf("expected non-empty udns.db-wal before checkpoint, stat=(%v, %v)", info, err)
+		}
+		busy, logFrames, checkpointed, err := emitter.store.WALCheckpoint(t.Context())
+		if err != nil {
+			t.Fatalf("WALCheckpoint while 4 slow peers blocked in Phase 2: %v", err)
+		}
+		if busy != 0 || checkpointed != logFrames {
+			t.Fatalf("WAL pinned by active read-mark during Phase 2: busy=%d log=%d checkpointed=%d",
+				busy, logFrames, checkpointed)
+		}
+		if info, err := os.Stat(walPath); err == nil && info.Size() != 0 {
+			t.Fatalf("udns.db-wal size = %d after TRUNCATE checkpoint during Phase 2, want 0", info.Size())
+		}
+
+		// (b) A 5th healthy peer MUST complete its full snapshot even while all 4 slow peers remain
+		//     stalled in Phase 2 (specs/008 RF-06).
+		healthy := startTestNode(t, nodeConfig{
+			name:          "healthy-056-5th",
+			newGroup:      false,
+			peers:         []string{emitter.engine.Addr()},
+			disableListen: true,
+			pingInterval:  500 * time.Millisecond,
+			readTimeout:   15 * time.Second,
+		})
+		waitFor(t, 25*time.Second, "5th healthy peer completes snapshot while 4 slow peers stay blocked", func() bool {
+			return healthy.store.FirstCopyDone() &&
+				healthy.engine.Stats().SnapshotsReceived == 1 &&
+				emitter.engine.Stats().SnapshotsSent == 1
+		})
+		if _, ok := healthy.hasRRset("snap056.example.", "during-slow.snap056.example.", dns.TypeA); !ok {
+			t.Fatal("5th healthy peer missing RRset committed while slow peers were stalled")
+		}
+		if priv, err := healthy.store.Private(t.Context(), tsigKey); err != nil || string(priv.Reveal()) != "tsig-secret-056-value" {
+			t.Fatalf("5th healthy peer TSIG private = (%q, %v), want tsig-secret-056-value", priv.Reveal(), err)
+		}
+
+		// (d) Cancel slow peer #3 mid-Phase 2 and verify its outbound staging file is cleaned immediately.
+		if beforeEntries, err := os.ReadDir(filepath.Join(emitter.dir, "tmp")); err != nil || len(beforeEntries) != 4 {
+			t.Fatalf("expected 4 active outbound spools before canceling slow peer #3, got (%d, %v)", len(beforeEntries), err)
+		}
+		slowPeers[3].stop()
+		waitFor(t, 5*time.Second, "canceled slow peer #3 staging file cleaned up", func() bool {
+			entries, err := os.ReadDir(filepath.Join(emitter.dir, "tmp"))
+			return err == nil && len(entries) == 3
+		})
+
+		// Release slow peers 0..2 and verify all 3 finish their snapshots cleanly with zero leftover files.
+		doRelease()
+		for i := range 3 {
+			sp := slowPeers[i]
+			waitFor(t, 15*time.Second, fmt.Sprintf("slow peer %d completes snapshot after release", i), func() bool {
+				return sp.store.FirstCopyDone() && sp.engine.Stats().SnapshotsReceived == 1
+			})
+			if priv, err := sp.store.Private(t.Context(), tsigKey); err != nil || string(priv.Reveal()) != "tsig-secret-056-value" {
+				t.Fatalf("slow peer %d TSIG private = (%q, %v), want tsig-secret-056-value", i, priv.Reveal(), err)
+			}
+			if _, ok := sp.hasRRset("snap056.example.", "r-03-044.snap056.example.", dns.TypeTXT); !ok {
+				t.Fatalf("slow peer %d missing final TXT RRset from snapshot", i)
+			}
+		}
+
+		// Zero snapshot-*.tmp files may remain on emitter or any peer.
+		for _, node := range append([]*testNode{emitter, healthy}, slowPeers[:3]...) {
+			waitFor(t, 3*time.Second, fmt.Sprintf("zero leftover tmp files on %s", node.name), func() bool {
+				entries, err := os.ReadDir(filepath.Join(node.dir, "tmp"))
+				return (err == nil && len(entries) == 0) || os.IsNotExist(err)
+			})
+		}
+	})
+
+	t.Run("phase1_export_semaphore_bounds_concurrency_and_error_cleanup", func(t *testing.T) {
+		srv := startTestNode(t, nodeConfig{name: "sem-056", newGroup: true})
+		srv.createZone("sem056.example.")
+		_, curHash, _, _ := srv.engine.secrets.snapshot()
+
+		// Hold 2 concurrent Phase 1 exports inside marshalSnapshotFn and verify:
+		//   - max concurrent exports never exceeds cap(outboundExportSem) == 2;
+		//   - 3rd peer waits on outboundExportSem and unblocks cleanly on c.ctx cancel
+		//     without setting protocolFailure or leaking tmp files;
+		//   - Store.Item and Store.Received remain fast (< 100 ms) while 2 exports hold Phase 1.
+		entered := make(chan struct{}, 4)
+		release := make(chan struct{})
+		var active, maxActive atomic.Int32
+		srv.engine.marshalSnapshotFn = func(c store.SnapshotChunk) ([]byte, error) {
+			cur := active.Add(1)
+			for {
+				prev := maxActive.Load()
+				if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			entered <- struct{}{}
+			<-release
+			active.Add(-1)
+			return store.MarshalWireSnapshot(c)
+		}
+
+		makePC := func(id store.ServerID) (*peerConn, func()) {
+			p1, p2 := net.Pipe()
+			pc := newPeerConn(srv.engine, p1, tls.Server(p1, serverTLSConfig(srv.engine.cert)), false, "", id, ProtocolVersion, curHash, true)
+			return pc, func() {
+				pc.close()
+				_ = p1.Close()
+				_ = p2.Close()
+			}
+		}
+
+		pc1, clean1 := makePC(0x5601)
+		defer clean1()
+		pc2, clean2 := makePC(0x5602)
+		defer clean2()
+		pc3, clean3 := makePC(0x5603)
+		defer clean3()
+
+		done1 := make(chan bool, 1)
+		done2 := make(chan bool, 1)
+		done3 := make(chan bool, 1)
+		go func() { done1 <- pc1.sendSnapshot() }()
+		go func() { done2 <- pc2.sendSnapshot() }()
+
+		<-entered
+		<-entered
+		// Launch 3rd export: must block on outboundExportSem rather than entering ExportSnapshot.
+		go func() { done3 <- pc3.sendSnapshot() }()
+		time.Sleep(40 * time.Millisecond)
+		if got := maxActive.Load(); got != defaultMaxOutboundSnapshotExports {
+			t.Fatalf("max concurrent Phase 1 exports = %d, want %d", got, defaultMaxOutboundSnapshotExports)
+		}
+
+		// Store reads stay unblocked while 2/2 export slots are occupied (2/4 s.reader connections free).
+		startRead := time.Now()
+		if _, err := srv.store.Item(t.Context(), store.ZoneKey(mustName(t, "sem056.example."))); err != nil {
+			t.Fatalf("Store.Item while 2 Phase 1 exports active: %v", err)
+		}
+		if _, err := srv.store.Received(t.Context()); err != nil {
+			t.Fatalf("Store.Received while 2 Phase 1 exports active: %v", err)
+		}
+		if elapsed := time.Since(startRead); elapsed >= 100*time.Millisecond {
+			t.Fatalf("store reads during 2/2 Phase 1 exports took %v, want < 100ms", elapsed)
+		}
+
+		// Cancel 3rd peer while queued on outboundExportSem: must exit promptly without protocolFailure.
+		pc3.close()
+		select {
+		case ok := <-done3:
+			if ok {
+				t.Fatal("canceled pc3.sendSnapshot returned true, want false")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("pc3.sendSnapshot did not unblock after c.ctx cancel while waiting on outboundExportSem")
+		}
+		if pc3.protocolFailure.Load() {
+			t.Fatal("canceled pc3 while waiting on semaphore must not set protocolFailure")
+		}
+
+		// Cancel pc1 & pc2 while inside Phase 1, release hook, verify semaphore returns to 0 and tmp/ is clean.
+		pc1.close()
+		pc2.close()
+		close(release)
+		<-done1
+		<-done2
+		srv.engine.marshalSnapshotFn = nil
+		if len(srv.engine.outboundExportSem) != 0 {
+			t.Fatalf("outboundExportSem leaked slots: len=%d, want 0", len(srv.engine.outboundExportSem))
+		}
+		if entries, err := os.ReadDir(filepath.Join(srv.dir, "tmp")); err == nil && len(entries) != 0 {
+			t.Fatalf("leftover tmp files after canceled Phase 1 exports: %v", entries)
+		}
+
+		// Pre-canceled context returns immediately from acquireOutboundSnapshotExport.
+		pcPreCanceled, cleanPre := makePC(0x5604)
+		defer cleanPre()
+		pcPreCanceled.close()
+		if pcPreCanceled.sendSnapshot() {
+			t.Fatal("sendSnapshot on already-canceled peer must return false")
+		}
+
+		// Outbound snapshot safety cap violation (maxSnapBytes) fails Phase 1, sets protocolFailure,
+		// cleans spool, and releases semaphore.
+		srv.engine.maxSnapBytes.Store(1)
+		pcCap, cleanCap := makePC(0x5605)
+		defer cleanCap()
+		if pcCap.sendSnapshot() {
+			t.Fatal("sendSnapshot exceeding maxSnapBytes must return false")
+		}
+		srv.engine.maxSnapBytes.Store(0)
+		if !pcCap.protocolFailure.Load() {
+			t.Fatal("sendSnapshot exceeding maxSnapBytes must set protocolFailure")
+		}
+		if len(srv.engine.outboundExportSem) != 0 {
+			t.Fatalf("outboundExportSem leaked after cap error: len=%d", len(srv.engine.outboundExportSem))
+		}
+		if entries, err := os.ReadDir(filepath.Join(srv.dir, "tmp")); err == nil && len(entries) != 0 {
+			t.Fatalf("leftover tmp files after cap error: %v", entries)
+		}
+
+		// Phase 2 encodeWireFrame error closes spool, sets protocolFailure, and leaves tmp/ empty.
+		srv.engine.encodeFrameFn = func(string, any) ([]byte, error) {
+			return nil, errors.New("injected phase2 encode error")
+		}
+		pcEnc, cleanEnc := makePC(0x5606)
+		defer cleanEnc()
+		if pcEnc.sendSnapshot() {
+			t.Fatal("sendSnapshot on Phase 2 encode error must return false")
+		}
+		srv.engine.encodeFrameFn = nil
+		if !pcEnc.protocolFailure.Load() {
+			t.Fatal("sendSnapshot on Phase 2 encode error must set protocolFailure")
+		}
+		if entries, err := os.ReadDir(filepath.Join(srv.dir, "tmp")); err == nil && len(entries) != 0 {
+			t.Fatalf("leftover tmp files after Phase 2 encode error: %v", entries)
+		}
+
+		// NewSnapshotSpool error (tmp path blocked by regular file) closes conn, sets protocolFailure,
+		// and releases semaphore.
+		badNode := startTestNode(t, nodeConfig{name: "badtmp-056", newGroup: true})
+		if err := os.WriteFile(filepath.Join(badNode.dir, "tmp"), []byte("not-a-dir"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, badHash, _, _ := badNode.engine.secrets.snapshot()
+		bp1, bp2 := net.Pipe()
+		defer func() { _ = bp1.Close(); _ = bp2.Close() }()
+		bpc := newPeerConn(badNode.engine, bp1, tls.Server(bp1, serverTLSConfig(badNode.engine.cert)), false, "", 0x5607, ProtocolVersion, badHash, true)
+		defer bpc.close()
+		if bpc.sendSnapshot() {
+			t.Fatal("sendSnapshot with broken tmp dir must return false")
+		}
+		if !bpc.protocolFailure.Load() {
+			t.Fatal("sendSnapshot with broken tmp dir must set protocolFailure")
+		}
+		if len(badNode.engine.outboundExportSem) != 0 {
+			t.Fatalf("outboundExportSem leaked after NewSnapshotSpool error: len=%d", len(badNode.engine.outboundExportSem))
+		}
+	})
+}
+
+// TestAudit066DiffAlgSpareP2PUnpublishedAndLegacyPeer verifies task 066 across two real sync.Engines:
+//   - Canceling an Algorithm Rollover (alg 13 -> alg 15) in Step 2 produces a different-algorithm KeySpare
+//     in DNSSECActive with non-zero d.PlanVersion() distinct from k2.Version.
+//   - collectRemovedKeyMonitors tracks the KeySpare across default and named views using d.PlanVersion()
+//     (and hasAlgorithmRollover returns true).
+//   - While peer B shuts down at 2h into Phase A and reboots on day 30 still publishing [K1, K2], node A
+//     sees B synchronized (Received(0) == true) yet keeps Unpublished == 0 until B withdraws K2 in all
+//     views for TTL_DNSKEY + D_prop, after which FinishDNSSEC prunes trackers cleanly.
+//   - A legacy wire peer omitting msgHave.Published emits WarningIncompatibleVersion and blocks
+//     Unpublished during DNSSECActive with a different-algorithm KeySpare (but NOT for a same-algorithm
+//     KeySpare), clearing immediately once upgraded.
+func TestAudit066DiffAlgSpareP2PUnpublishedAndLegacyPeer(t *testing.T) {
+	baseTime := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	type nodeSignPolicy struct {
+		mu             sync.Mutex
+		skipPublishKey map[string]map[string]bool
+	}
+	makePolicySigner := func(pol *nodeSignPolicy) store.Signer {
+		return func(_ context.Context, z store.ZoneToSign) (*dns.Zone, error) {
+			if len(z.DNSSEC.Keys) == 0 {
+				return nil, nil
+			}
+			pol.mu.Lock()
+			omit := maps.Clone(pol.skipPublishKey[z.Key.View])
+			pol.mu.Unlock()
+
+			var privs []*dnssec.PrivateKey
+			var pubs []dnssec.PublicKey
+			for i := range z.DNSSEC.Keys {
+				k := &z.DNSSEC.Keys[i]
+				sec, err := z.Private(k.ID)
+				if err != nil {
+					continue
+				}
+				pk, err := dnssec.ParsePrivateKeyWithAlgorithm(k.Algorithm, sec.Reveal())
+				if err != nil {
+					return nil, err
+				}
+				privs = append(privs, pk)
+				if !omit[k.ID] {
+					pubs = append(pubs, pk.Public())
+				}
+			}
+			if len(privs) == 0 || len(pubs) == 0 {
+				return nil, dnssec.ErrNoKey
+			}
+			sets, err := dnssec.ApexSets(z.Zone.Name(), 3600, dnssec.NSEC3, pubs...)
+			if err != nil {
+				return nil, err
+			}
+			withApex := z.Zone.WithApexSets(sets...)
+			signing, err := dnssec.StartWithOptions(withApex, dnssec.Config{Denial: dnssec.NSEC3, Keys: privs}, dnssec.StartOptions{Published: pubs}, nil)
+			if err != nil {
+				return nil, err
+			}
+			if err := signing.Sign(baseTime, 10000); err != nil {
+				return nil, err
+			}
+			signed, err := signing.FinishAt(baseTime)
+			if err != nil {
+				return nil, err
+			}
+			return signed.Zone().With(signed), nil
+		}
+	}
+
+	t.Run("TwoRealEnginesCancelInStep2PeerRebootDay30AndWithdraw", func(t *testing.T) {
+		clkA := newTestClock(baseTime)
+		clkB := newTestClock(baseTime)
+		netSim := newPartitionNet(0)
+
+		nodeA := startTestNode(t, nodeConfig{
+			name:         "spare-a",
+			newGroup:     true,
+			clock:        clkA,
+			pingInterval: 40 * time.Millisecond,
+			readTimeout:  2 * time.Second,
+			dialContext:  netSim.dialerFor("spare-a"),
+		})
+		netSim.register("spare-a", nodeA.engine.Addr())
+		nodeB := startTestNode(t, nodeConfig{
+			name:         "spare-b",
+			peers:        []string{nodeA.engine.Addr()},
+			clock:        clkB,
+			pingInterval: 40 * time.Millisecond,
+			readTimeout:  2 * time.Second,
+			dialContext:  netSim.dialerFor("spare-b"),
+		})
+		netSim.register("spare-b", nodeB.engine.Addr())
+		waitAllSynchronized(t, 5*time.Second, nodeA, nodeB)
+
+		polA := &nodeSignPolicy{skipPublishKey: map[string]map[string]bool{"": {}, "eu": {}}}
+		polB := &nodeSignPolicy{skipPublishKey: map[string]map[string]bool{"": {}, "eu": {}}}
+		if _, err := nodeA.store.SetSigner(t.Context(), makePolicySigner(polA)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nodeB.store.SetSigner(t.Context(), makePolicySigner(polB)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Create zone + named view "eu", enable alg 13 (K1), confirm DS, roll to alg 15 (K2) in Step 2
+		// (both nodes publish [K1, K2] in default and eu views).
+		nodeA.createZone("spare.example.")
+		zName := mustName(t, "spare.example.")
+		defKey := store.ZoneKey(zName)
+		euKey := store.ZoneViewKey(zName, "eu")
+		viewData, err := json.Marshal(store.ViewData{Priority: 10, Networks: []string{"198.51.100.0/24"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rrEU, err := dns.ParseRRset(zName, dns.TypeA, 3600, []string{"198.51.100.1"}, zName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nodeA.store.Commit(t.Context(), store.Edit{
+			Author: "admin",
+			Source: store.SourceAPI,
+			Items: []store.EditItem{
+				{Key: euKey, Value: store.Value{Data: viewData}},
+				{Key: store.RRsetViewKey(zName, "eu", zName, dns.TypeA), Value: store.Value{RRset: &rrEU}},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		k1Priv, _ := dnssec.GenerateKeyWithAlgorithm(dnssec.AlgECDSAP256SHA256, 0)
+		k2Priv, _ := dnssec.GenerateKeyWithAlgorithm(dnssec.AlgED25519, 0)
+		d0, _ := nodeA.store.DNSSEC(defKey)
+		if _, err := nodeA.store.ChangeDNSSEC(t.Context(), store.DNSSECChange{
+			Author: "admin", Source: store.SourceAPI, Zone: defKey, Base: d0.Version, Action: store.EnableDNSSEC,
+			NewKey: store.NewDNSSECKey{Algorithm: dnssec.AlgECDSAP256SHA256, PublicKey: k1Priv.Public().AppendData(nil), Private: store.Private(k1Priv.Secret())},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		d1, _ := nodeA.store.DNSSEC(defKey)
+		if _, err := nodeA.store.ChangeDNSSEC(t.Context(), store.DNSSECChange{
+			Author: "admin", Source: store.SourceAPI, Zone: defKey, Base: d1.Version, Action: store.ConfirmDS, DSTTL: 3600,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		d2, _ := nodeA.store.DNSSEC(defKey)
+		if _, err := nodeA.store.ChangeDNSSEC(t.Context(), store.DNSSECChange{
+			Author: "admin", Source: store.SourceAPI, Zone: defKey, Base: d2.Version, Action: store.RollDNSSECKey,
+			NewKey: store.NewDNSSECKey{Algorithm: dnssec.AlgED25519, PublicKey: k2Priv.Public().AppendData(nil), Private: store.Private(k2Priv.Secret())},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitAllSynchronized(t, 5*time.Second, nodeA, nodeB)
+
+		// CancelDNSSEC in Step 2: K2 becomes a different-algorithm KeySpare in DNSSECActive.
+		d3, _ := nodeA.store.DNSSEC(defKey)
+		k2ID := d3.Keys[0].ID
+		k2Ver := d3.Keys[0].Version
+		if _, err := nodeA.store.ChangeDNSSEC(t.Context(), store.DNSSECChange{
+			Author: "admin", Source: store.SourceAPI, Zone: defKey, Base: d3.Version, Action: store.CancelDNSSEC,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitAllSynchronized(t, 5*time.Second, nodeA, nodeB)
+
+		dCancel, _ := nodeA.store.DNSSEC(defKey)
+		planVer := dCancel.PlanVersion()
+		if dCancel.State != store.DNSSECActive || len(dCancel.Keys) != 2 || dCancel.Keys[1].Role != store.KeySpare {
+			t.Fatalf("unexpected DNSSEC state after cancel: %+v", dCancel)
+		}
+		if planVer.IsZero() || planVer == k2Ver {
+			t.Fatalf("expected non-zero PlanVersion (%v) != k2Ver (%v)", planVer, k2Ver)
+		}
+		if !nodeA.engine.hasAlgorithmRollover() {
+			t.Fatal("hasAlgorithmRollover() = false, want true while different-algorithm KeySpare exists in DNSSECActive")
+		}
+		monitors := nodeA.engine.collectRemovedKeyMonitors()
+		if len(monitors) != 2 {
+			t.Fatalf("collectRemovedKeyMonitors() = %+v, want 2 monitors (default + eu)", monitors)
+		}
+		for _, m := range monitors {
+			if m.sk.Key != k2ID || m.since != planVer {
+				t.Fatalf("unexpected monitor %+v, want key=%s since=%v", m, k2ID, planVer)
+			}
+		}
+
+		// Simulate task 066 scenario: B goes offline 2h into Phase A (still publishing [K1, K2]);
+		// A withdraws K2 after Phase A, advances to Day 30; B reconnects on Day 30 still publishing [K1, K2].
+		clkA.advance(2 * time.Hour)
+		clkB.advance(2 * time.Hour)
+		netSim.setIsolated("spare-b", true)
+		waitFor(t, 4*time.Second, "A sees B offline at 2h into Phase A", func() bool {
+			return nodeA.engine.Status().PeersConnected == 0
+		})
+		polA.mu.Lock()
+		polA.skipPublishKey[""][k2ID] = true
+		polA.skipPublishKey["eu"][k2ID] = true
+		polA.mu.Unlock()
+		if _, err := nodeA.store.Resign(t.Context(), defKey, euKey); err != nil {
+			t.Fatal(err)
+		}
+		clkA.advance(30 * 24 * time.Hour)
+		clkB.advance(30 * 24 * time.Hour)
+
+		// B comes back online at Day 30 still publishing [K1, K2] in both views!
+		netSim.setIsolated("spare-b", false)
+		waitAllSynchronized(t, 5*time.Second, nodeA, nodeB)
+		waitFor(t, 3*time.Second, "A confirms B caught up while still publishing K2", func() bool {
+			clkA.advance(50 * time.Millisecond)
+			return nodeA.engine.Received(time.Minute) && nodeA.engine.Published(defKey, k2ID) > 0
+		})
+		// Even though B is synchronized (Received == true), Unpublished MUST stay 0 on both views!
+		if gotDef, gotEU := nodeA.engine.Unpublished(defKey, k2ID, planVer), nodeA.engine.Unpublished(euKey, k2ID, planVer); gotDef != 0 || gotEU != 0 {
+			t.Fatalf("Unpublished while B still publishes [K1, K2] = (def=%s, eu=%s), want (0, 0)", gotDef, gotEU)
+		}
+
+		// B finishes Phase A and withdraws K2 on default view first (eu still publishes K2).
+		polB.mu.Lock()
+		polB.skipPublishKey[""][k2ID] = true
+		polB.mu.Unlock()
+		if _, err := nodeB.store.Resign(t.Context(), defKey); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 3*time.Second, "A sees B Unpublished K2 on default while eu remains 0", func() bool {
+			clkA.advance(50 * time.Millisecond)
+			return nodeA.engine.Unpublished(defKey, k2ID, planVer) > 0 && nodeA.engine.Unpublished(euKey, k2ID, planVer) == 0
+		})
+
+		// B withdraws K2 on eu view too; advance TTL_DNSKEY + D_prop (61m) -> Unpublished reaches threshold!
+		polB.mu.Lock()
+		polB.skipPublishKey["eu"][k2ID] = true
+		polB.mu.Unlock()
+		if _, err := nodeB.store.Resign(t.Context(), euKey); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 3*time.Second, "A sees B Unpublished K2 on eu", func() bool {
+			clkA.advance(50 * time.Millisecond)
+			return nodeA.engine.Unpublished(euKey, k2ID, planVer) > 0
+		})
+		const wantUnpub = time.Hour + dnssec.PropagationDelay
+		clkA.advance(wantUnpub)
+		if gotDef, gotEU := nodeA.engine.Unpublished(defKey, k2ID, planVer), nodeA.engine.Unpublished(euKey, k2ID, planVer); gotDef < wantUnpub || gotEU < wantUnpub {
+			t.Fatalf("Unpublished after B withdrew K2 for %s = (def=%s, eu=%s), want >= %s", wantUnpub, gotDef, gotEU, wantUnpub)
+		}
+
+		// FinishDNSSEC deletes K2 -> batchSeqCache & p.unpublished prune cleanly, hasAlgorithmRollover becomes false!
+		dFin, _ := nodeA.store.DNSSEC(defKey)
+		if _, err := nodeA.store.ChangeDNSSEC(t.Context(), store.DNSSECChange{
+			Author: "admin", Source: store.SourceServer, Zone: defKey, Base: dFin.Version, Action: store.FinishDNSSEC,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitAllSynchronized(t, 5*time.Second, nodeA, nodeB)
+		if nodeA.engine.hasAlgorithmRollover() {
+			t.Fatal("hasAlgorithmRollover() = true after FinishDNSSEC removed KeySpare, want false")
+		}
+		waitFor(t, 3*time.Second, "batchSeqCache and p.unpublished pruned after KeySpare FinishDNSSEC", func() bool {
+			nodeA.engine.mu.RLock()
+			defer nodeA.engine.mu.RUnlock()
+			p := nodeA.engine.peers[nodeB.store.ServerID()]
+			return len(nodeA.engine.batchSeqCache) == 0 && (p == nil || len(p.unpublished) == 0)
+		})
+	})
+
+	t.Run("D0034LegacyWirePeerWarningOnDiffAlgSpareAndSilentOnSameAlgSpare", func(t *testing.T) {
+		clk := newTestClock(baseTime)
+		srv := startTestNode(t, nodeConfig{
+			name:         "d0034-066",
+			newGroup:     true,
+			clock:        clk,
+			pingInterval: 5 * time.Second,
+			readTimeout:  10 * time.Second,
+		})
+		signer := newTestSigner(t, srv)
+		defer func() { _ = signer.Shutdown(context.Background()) }()
+
+		const legacyID store.ServerID = 0x6601
+		rawConn := handshakeRawClient(t, srv, legacyID)
+		defer func() { _ = rawConn.Close() }()
+
+		legacyHave, err := encodeFrame(msgTypeHave, msgHave{
+			Summary: map[string]uint64{legacyID.String(): 0},
+			State:   StateSynchronized,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeAll(rawConn, legacyHave); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 2*time.Second, "srv records legacy peer without published", func() bool {
+			return srv.engine.HasLegacyPeerWithoutPublished()
+		})
+
+		srv.createZone("spare-d0034.example.")
+		zk := store.ZoneKey(mustName(t, "spare-d0034.example."))
+		k1Priv, _ := dnssec.GenerateKeyWithAlgorithm(dnssec.AlgECDSAP256SHA256, 0)
+		kSamePriv, _ := dnssec.GenerateKeyWithAlgorithm(dnssec.AlgECDSAP256SHA256, 0)
+		kDiffPriv, _ := dnssec.GenerateKeyWithAlgorithm(dnssec.AlgED25519, 0)
+
+		d0, _ := srv.store.DNSSEC(zk)
+		_, _ = srv.store.ChangeDNSSEC(t.Context(), store.DNSSECChange{
+			Author: "admin", Source: store.SourceAPI, Zone: zk, Base: d0.Version, Action: store.EnableDNSSEC,
+			NewKey: store.NewDNSSECKey{Algorithm: dnssec.AlgECDSAP256SHA256, PublicKey: k1Priv.Public().AppendData(nil), Private: store.Private(k1Priv.Secret())},
+		})
+		d1, _ := srv.store.DNSSEC(zk)
+		_, _ = srv.store.ChangeDNSSEC(t.Context(), store.DNSSECChange{
+			Author: "admin", Source: store.SourceAPI, Zone: zk, Base: d1.Version, Action: store.ConfirmDS, DSTTL: 3600,
+		})
+
+		// Same-algorithm canceled roll (13 -> 13): DNSSECActive with same-alg KeySpare must NOT trigger warning!
+		d2, _ := srv.store.DNSSEC(zk)
+		_, _ = srv.store.ChangeDNSSEC(t.Context(), store.DNSSECChange{
+			Author: "admin", Source: store.SourceAPI, Zone: zk, Base: d2.Version, Action: store.RollDNSSECKey,
+			NewKey: store.NewDNSSECKey{Algorithm: dnssec.AlgECDSAP256SHA256, PublicKey: kSamePriv.Public().AppendData(nil), Private: store.Private(kSamePriv.Secret())},
+		})
+		d3, _ := srv.store.DNSSEC(zk)
+		_, _ = srv.store.ChangeDNSSEC(t.Context(), store.DNSSECChange{
+			Author: "admin", Source: store.SourceAPI, Zone: zk, Base: d3.Version, Action: store.CancelDNSSEC,
+		})
+		if srv.engine.hasAlgorithmRollover() || hasWarningCode(srv.engine.Status().Warnings, WarningIncompatibleVersion) {
+			t.Fatalf("same-algorithm KeySpare must not emit WarningIncompatibleVersion: warnings=%+v", srv.engine.Status().Warnings)
+		}
+
+		// Different-algorithm canceled roll (13 -> 15): DNSSECActive with diff-alg KeySpare MUST trigger
+		// WarningIncompatibleVersion and hold Unpublished == 0!
+		d4, _ := srv.store.DNSSEC(zk)
+		_, _ = srv.store.ChangeDNSSEC(t.Context(), store.DNSSECChange{
+			Author: "admin", Source: store.SourceAPI, Zone: zk, Base: d4.Version, Action: store.RollDNSSECKey,
+			NewKey: store.NewDNSSECKey{Algorithm: dnssec.AlgED25519, PublicKey: kDiffPriv.Public().AppendData(nil), Private: store.Private(kDiffPriv.Secret())},
+		})
+		d5, _ := srv.store.DNSSEC(zk)
+		kDiffID := d5.Keys[0].ID
+		_, _ = srv.store.ChangeDNSSEC(t.Context(), store.DNSSECChange{
+			Author: "admin", Source: store.SourceAPI, Zone: zk, Base: d5.Version, Action: store.CancelDNSSEC,
+		})
+		d6, _ := srv.store.DNSSEC(zk)
+		planVer := d6.PlanVersion()
+		orig, planSeq, ok, err := srv.store.BatchOriginSeq(t.Context(), planVer)
+		if err != nil || !ok || planSeq == 0 {
+			t.Fatalf("BatchOriginSeq(planVer) = (%v, %d, %v, %v)", orig, planSeq, ok, err)
+		}
+
+		if !srv.engine.hasAlgorithmRollover() {
+			t.Fatal("expected hasAlgorithmRollover() == true for different-algorithm KeySpare")
+		}
+		if !hasWarningCode(srv.engine.Status().Warnings, WarningIncompatibleVersion) {
+			t.Fatalf("expected WarningIncompatibleVersion for different-algorithm KeySpare with legacy peer, got %+v", srv.engine.Status().Warnings)
+		}
+		foundPeerWarn := false
+		for _, ps := range srv.engine.Peers() {
+			if ps.ID == legacyID.String() && hasWarningCode(ps.Warnings, WarningIncompatibleVersion) {
+				foundPeerWarn = true
+			}
+		}
+		if !foundPeerWarn {
+			t.Fatalf("expected peer WarningIncompatibleVersion, peers=%+v", srv.engine.Peers())
+		}
+		clk.advance(2 * time.Hour)
+		if got := srv.engine.Unpublished(zk, kDiffID, planVer); got != 0 {
+			t.Fatalf("Unpublished with legacy peer = %s, want 0", got)
+		}
+
+		// Legacy peer upgrades, synchronizes past planSeq, and sends Published without kDiffID:
+		// warning clears and Unpublished starts advancing!
+		upgradedPubs := []servedKey{}
+		upgradedHave, err := encodeFrame(msgTypeHave, msgHave{
+			Summary:   map[string]uint64{legacyID.String(): 0, orig.String(): planSeq},
+			Published: &upgradedPubs,
+			State:     StateSynchronized,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeAll(rawConn, upgradedHave); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 2*time.Second, "upgraded peer clears warning and starts Unpublished for KeySpare", func() bool {
+			clk.advance(50 * time.Millisecond)
+			return !srv.engine.HasLegacyPeerWithoutPublished() &&
+				!hasWarningCode(srv.engine.Status().Warnings, WarningIncompatibleVersion) &&
+				srv.engine.Unpublished(zk, kDiffID, planVer) > 0
+		})
+	})
+}
+
+func TestAudit085_087_088_089SyncHardening(t *testing.T) {
+	baseTime := time.Unix(1_800_000_000, 0).UTC()
+
+	t.Run("V14a applyLoop skips queued snapshot on protocolFailure and releases slot", func(t *testing.T) {
+		clk := newTestClock(baseTime)
+		srv := startTestNode(t, nodeConfig{name: "s1", newGroup: true, clock: clk})
+		sp, err := srv.store.NewSnapshotSpool()
+		if err != nil {
+			t.Fatal(err)
+		}
+		released := make(chan struct{}, 1)
+		c1, c2 := net.Pipe()
+		defer func() { _ = c1.Close(); _ = c2.Close() }()
+		pc := newPeerConn(srv.engine, c1, tls.Client(c1, clientTLSConfig(srv.engine.cert)), true, "", 99, ProtocolVersion, secretDigest{}, false)
+		pc.protocolFailure.Store(true)
+		pc.applyCh <- applyItem{
+			snapshotSpool: sp,
+			releaseSnap:   func() { released <- struct{}{} },
+		}
+		pc.wg.Add(1)
+		go pc.applyLoop(t.Context())
+		select {
+		case <-released:
+		case <-time.After(2 * time.Second):
+			t.Fatal("applyLoop did not discard snapshotSpool and release slot on protocolFailure")
+		}
+		pc.close()
+		pc.wg.Wait()
+	})
+
+	t.Run("V16 sendHave error sets protocolFailure and closes conn", func(t *testing.T) {
+		clk := newTestClock(baseTime)
+		srv := startTestNode(t, nodeConfig{name: "s1", newGroup: true, clock: clk})
+		_ = srv.store.Close() // force buildHave DB read error while pc.ctx is still open
+		c1, c2 := net.Pipe()
+		defer func() { _ = c1.Close(); _ = c2.Close() }()
+		pc := newPeerConn(srv.engine, c1, tls.Client(c1, clientTLSConfig(srv.engine.cert)), true, "", 99, ProtocolVersion, secretDigest{}, false)
+		if ok := pc.sendHave(t.Context()); ok {
+			t.Fatal("expected sendHave to fail on closed store")
+		}
+		if !pc.protocolFailure.Load() {
+			t.Fatal("expected protocolFailure=true after sendHave error")
+		}
+		if pc.ctx.Err() == nil {
+			t.Fatal("expected sendHave error to close peerConn instead of leaving zombie connection")
+		}
+	})
+
+	t.Run("V41a advancePeerHave does not advance caughtUpAt without msgHave", func(t *testing.T) {
+		clk := newTestClock(baseTime)
+		srv := startTestNode(t, nodeConfig{name: "s1", newGroup: true, clock: clk})
+		peerID := store.ServerID(0x123456)
+		srv.engine.recordPeerHave(peerID, map[store.ServerID]uint64{peerID: 0}, StateSynchronized, false, nil, nil, nil)
+		srv.engine.mu.RLock()
+		t0 := srv.engine.peers[peerID].caughtUpAt
+		srv.engine.mu.RUnlock()
+
+		clk.advance(10 * time.Second)
+		srv.engine.advancePeerHave(peerID, peerID, 1)
+
+		srv.engine.mu.RLock()
+		got := srv.engine.peers[peerID].caughtUpAt
+		srv.engine.mu.RUnlock()
+		if got != t0 {
+			t.Fatalf("advancePeerHave prematurely moved caughtUpAt from %v to %v without msgHave", t0, got)
+		}
+	})
+
+	t.Run("V41b handleApplyError closes connection on transient local store error", func(t *testing.T) {
+		clk := newTestClock(baseTime)
+		srv := startTestNode(t, nodeConfig{name: "s1", newGroup: true, clock: clk})
+		c1, c2 := net.Pipe()
+		defer func() { _ = c1.Close(); _ = c2.Close() }()
+		pc := newPeerConn(srv.engine, c1, tls.Client(c1, clientTLSConfig(srv.engine.cert)), true, "", 99, ProtocolVersion, secretDigest{}, false)
+		pc.handleApplyError(store.Batch{BatchInfo: store.BatchInfo{Origin: 99, Seq: 5}}, store.ErrIO)
+		if !pc.protocolFailure.Load() {
+			t.Fatal("expected protocolFailure=true on transient apply error")
+		}
+		if pc.ctx.Err() == nil {
+			t.Fatal("expected connection closed on transient apply error to avoid permanent sequence gap")
+		}
+	})
 }

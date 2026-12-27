@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	allServingKeys  = "dns.listen, dot.listen, doq.listen, http.listen, https.listen, sync.listen"
+	allServingKeys  = "dns.listen, dot.listen, doq.listen, http.listen, http.unix_socket, https.listen, sync.listen"
 	everyServiceOff = "every service is off"
 	composeHint     = "${VAR:-}"
 	dnsOffWarning   = "the DNS service is off, and this server answers no DNS queries"
@@ -161,6 +161,25 @@ func TestOneServiceOn(t *testing.T) {
 			t.Errorf("dot.listen alone, by variables (metrics off: %v): %v", metricsOff, err)
 		}
 	}
+
+	// http.unix_socket alone is also enough to serve HTTP/API/MCP/DoH.
+	for _, metricsOff := range []bool{false, true} {
+		fileKeys := []string{"dns.listen", "https.listen", "sync.listen"}
+		vars := append([]string(nil), servingVars...)
+		if metricsOff {
+			fileKeys = append(fileKeys, "metrics.listen")
+			vars = append(vars, "UDNS_METRICS_LISTEN")
+		}
+		yaml := offInFile(fileKeys...) + "http:\n  listen: \"\"\n  unix_socket: /run/udns/http.sock\n"
+		if c, err := load(t, yaml, nil); err != nil || c.HTTP.UnixSocket != "/run/udns/http.sock" {
+			t.Errorf("http.unix_socket alone, in the file (metrics off: %v): %v", metricsOff, err)
+		}
+		e := offInEnv(nil, vars...)
+		e["UDNS_HTTP_UNIX_SOCKET"] = "/run/udns/http.sock"
+		if c, err := load(t, "", e); err != nil || c.HTTP.UnixSocket != "/run/udns/http.sock" {
+			t.Errorf("http.unix_socket alone, by variables (metrics off: %v): %v", metricsOff, err)
+		}
+	}
 }
 
 func TestServiceOffWarnings(t *testing.T) {
@@ -205,6 +224,14 @@ func TestServiceOffWarnings(t *testing.T) {
 			"UDNS_DNS_LISTEN": "", "UDNS_DOH_ENABLED": "true",
 			"UDNS_HTTPS_CERT_FILE": "/etc/udns/server/cert.pem", "UDNS_HTTPS_KEY_FILE": "/etc/udns/server/key.pem",
 		}},
+		{name: "DNS off with DoH on http.unix_socket only", env: env{
+			"UDNS_DNS_LISTEN": "", "UDNS_HTTP_LISTEN": "", "UDNS_HTTPS_LISTEN": "", "UDNS_SYNC_LISTEN": "",
+			"UDNS_HTTP_UNIX_SOCKET": "/run/udns/http.sock", "UDNS_DOH_ENABLED": "true",
+		}},
+		{name: "DNS off with http.unix_socket only and DoH off", env: env{
+			"UDNS_DNS_LISTEN": "", "UDNS_HTTP_LISTEN": "", "UDNS_HTTPS_LISTEN": "", "UDNS_SYNC_LISTEN": "",
+			"UDNS_HTTP_UNIX_SOCKET": "/run/udns/http.sock",
+		}, want: "dns.listen is empty (set in UDNS_DNS_LISTEN): " + dnsOffWarning},
 		{name: "HTTP and metrics off", env: env{"UDNS_HTTP_LISTEN": "", "UDNS_METRICS_LISTEN": ""}},
 	}
 	for _, tt := range tests {

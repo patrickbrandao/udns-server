@@ -2,9 +2,11 @@ package dns
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strconv"
 	"strings"
@@ -145,6 +147,7 @@ type accEntry struct {
 	typ      Type
 	ttl      uint32
 	records  [][]byte
+	seen     map[string]struct{}
 	disabled bool
 	comment  string
 }
@@ -154,6 +157,10 @@ func newAcc(origin Name) *rrsetAccumulator {
 }
 
 func (a *rrsetAccumulator) addText(line int, owner Name, typName string, ttl uint32, rdataText string, disabled bool, comment string) error {
+	return a.addTextWithOrigin(line, owner, a.origin, typName, ttl, rdataText, disabled, comment)
+}
+
+func (a *rrsetAccumulator) addTextWithOrigin(line int, owner, rdataOrigin Name, typName string, ttl uint32, rdataText string, disabled bool, comment string) error {
 	up := strings.ToUpper(strings.TrimSpace(typName))
 	switch up {
 	case "ALIAS", "ANAME", "APP", "FWD":
@@ -203,14 +210,21 @@ func (a *rrsetAccumulator) addText(line int, owner Name, typName string, ttl uin
 		})
 		return nil
 	}
-	wire, err := ParseData(typ, rdataText, a.origin)
+	wire, err := ParseData(typ, rdataText, rdataOrigin)
 	if err != nil {
 		return fmt.Errorf("line %d (%s %s): %w", line, owner.String(), typ.String(), err)
 	}
 	k := rrsetKey{owner: owner.Lower().String(), typ: typ}
 	ent, ok := a.byKey[k]
 	if !ok {
-		ent = &accEntry{name: owner, typ: typ, ttl: ttl, disabled: disabled, comment: comment}
+		ent = &accEntry{
+			name:     owner,
+			typ:      typ,
+			ttl:      ttl,
+			seen:     make(map[string]struct{}, 1),
+			disabled: disabled,
+			comment:  comment,
+		}
 		a.byKey[k] = ent
 		a.order = append(a.order, k)
 	} else {
@@ -221,8 +235,10 @@ func (a *rrsetAccumulator) addText(line int, owner Name, typName string, ttl uin
 			ent.disabled = false
 		}
 	}
-	// Deduplicate identical records in the same RRset.
-	if !slices.ContainsFunc(ent.records, func(b []byte) bool { return bytes.Equal(b, wire) }) {
+	// Deduplicate canonically equivalent records in O(1) (RFC 4034 §6.2).
+	canon := string(AppendCanonicalData(nil, typ, wire))
+	if _, dup := ent.seen[canon]; !dup {
+		ent.seen[canon] = struct{}{}
 		ent.records = append(ent.records, wire)
 	}
 	return nil
@@ -271,7 +287,7 @@ func importBIND(zoneOrigin Name, data []byte) (*ImportResult, error) {
 				if len(fields) < 2 {
 					return nil, fmt.Errorf("line %d: $ORIGIN requires a domain name", bl.line)
 				}
-				n, err := ParseRelativeName(fields[1], zoneOrigin)
+				n, err := ParseRelativeName(fields[1], origin)
 				if err != nil {
 					return nil, fmt.Errorf("line %d: invalid $ORIGIN: %w", bl.line, err)
 				}
@@ -344,7 +360,7 @@ func importBIND(zoneOrigin Name, data []byte) (*ImportResult, error) {
 			continue
 		}
 		disabled, comment := parseBINDCommentMeta(bl.comment)
-		if err := acc.addText(bl.line, owner, typName, ttl, strings.TrimSpace(rest), disabled, comment); err != nil {
+		if err := acc.addTextWithOrigin(bl.line, owner, origin, typName, ttl, strings.TrimSpace(rest), disabled, comment); err != nil {
 			return nil, err
 		}
 	}
@@ -438,7 +454,13 @@ func splitFirstToken(s string) (tok, rest string) {
 }
 
 func parseBINDTTL(s string) (uint32, error) {
-	if v, err := strconv.ParseUint(s, 10, 32); err == nil && v <= MaxTTL {
+	if s == "" {
+		return 0, ErrTTL
+	}
+	if v, err := strconv.ParseUint(s, 10, 32); err == nil {
+		if v > MaxTTL {
+			return 0, ErrTTL
+		}
 		return uint32(v), nil
 	}
 	var total uint64
@@ -447,7 +469,11 @@ func parseBINDTTL(s string) (uint32, error) {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c >= '0' && c <= '9' {
-			num = num*10 + uint64(c-'0')
+			d := uint64(c - '0')
+			if num > (MaxTTL-d)/10 {
+				return 0, ErrTTL
+			}
+			num = num*10 + d
 			hasDigit = true
 			continue
 		}
@@ -469,31 +495,108 @@ func parseBINDTTL(s string) (uint32, error) {
 		default:
 			return 0, ErrTTL
 		}
-		total += num * mult
+		if num > MaxTTL/mult {
+			return 0, ErrTTL
+		}
+		part := num * mult
+		if total > MaxTTL-part {
+			return 0, ErrTTL
+		}
+		total += part
 		num = 0
 		hasDigit = false
 	}
 	if hasDigit {
+		if total > MaxTTL-num {
+			return 0, ErrTTL
+		}
 		total += num
-	}
-	if total > MaxTTL {
-		return 0, ErrTTL
 	}
 	return uint32(total & 0x7fffffff), nil
 }
 
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		b[i] = lower(c)
+	}
+	return string(b)
+}
+
+func findCommentMetaTag(low string) int {
+	const tag = "comment:"
+	for off := 0; off < len(low); {
+		idx := strings.Index(low[off:], tag)
+		if idx < 0 {
+			return -1
+		}
+		pos := off + idx
+		if pos == 0 || low[pos-1] == ' ' || low[pos-1] == '\t' || low[pos-1] == ';' {
+			return pos
+		}
+		off = pos + len(tag)
+	}
+	return -1
+}
+
+func isMetaKey(k string) bool {
+	for i := range len(k) {
+		c := k[i]
+		if (c >= 'a' && c <= 'z') || (i > 0 && ((c >= '0' && c <= '9') || c == '_' || c == '-')) {
+			continue
+		}
+		return false
+	}
+	return len(k) > 0
+}
+
+func isAllMetaTokens(s string) bool {
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return false
+	}
+	for _, f := range fields {
+		f = strings.TrimRight(f, ";,")
+		k, v, ok := strings.Cut(f, "=")
+		if !ok || k == "" || v == "" || !isMetaKey(k) {
+			return false
+		}
+	}
+	return true
+}
+
 func parseBINDCommentMeta(comment string) (disabled bool, text string) {
-	if comment == "" {
+	trimmed := strings.TrimSpace(comment)
+	if trimmed == "" {
 		return false, ""
 	}
-	low := strings.ToLower(comment)
-	if strings.Contains(low, "disabled") {
-		disabled = true
+	low := asciiLower(trimmed)
+	prefix := low
+	if idx := findCommentMetaTag(low); idx >= 0 {
+		prefix = low[:idx]
+		text = strings.TrimSpace(trimmed[idx+len("comment:"):])
 	}
-	if idx := strings.Index(low, "comment:"); idx >= 0 {
-		text = strings.TrimSpace(comment[idx+len("comment:"):])
+	if semi := strings.IndexByte(prefix, ';'); semi >= 0 {
+		if strings.TrimSpace(prefix[:semi]) == "disabled" {
+			if text == "" {
+				if rest := strings.TrimSpace(trimmed[semi+1 : len(prefix)]); rest != "" && !isAllMetaTokens(asciiLower(rest)) {
+					text = rest
+				}
+			}
+			return true, text
+		}
+		return false, text
 	}
-	return disabled, text
+	p := strings.TrimSpace(prefix)
+	if p == "disabled" {
+		return true, text
+	}
+	if rest, ok := strings.CutPrefix(p, "disabled"); ok && (rest[0] == ' ' || rest[0] == '\t') {
+		if isAllMetaTokens(rest) {
+			return true, text
+		}
+	}
+	return false, text
 }
 
 // --- AWS Route 53 JSON ---
@@ -571,25 +674,119 @@ func parseFQDNOrRelative(raw string, origin Name) (Name, error) {
 	return ParseRelativeName(s, origin)
 }
 
+// ensureFQDN appends a trailing dot to non-empty domain targets from native cloud JSON
+// formats (Cloudflare, Azure, Technitium) where FQDNs are exported without a root dot.
+func ensureFQDN(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "@" || strings.HasSuffix(s, ".") {
+		return s
+	}
+	return s + "."
+}
+
+// quoteSingleRFC1035 formats s as a single RFC 1035 quoted string using \DDD escapes.
+func quoteSingleRFC1035(s string) string {
+	return string(appendQuoted(make([]byte, 0, len(s)+2), s))
+}
+
+// quoteTXTRFC1035 formats s as one or more RFC 1035 quoted character-strings of at most
+// 255 bytes each, using \DDD escapes for control and non-ASCII bytes.
+func quoteTXTRFC1035(s string) string {
+	if len(s) <= 255 {
+		return quoteSingleRFC1035(s)
+	}
+	dst := make([]byte, 0, len(s)+2*(len(s)/255+1))
+	for off := 0; off < len(s); off += 255 {
+		if off > 0 {
+			dst = append(dst, ' ')
+		}
+		end := min(off+255, len(s))
+		dst = appendQuoted(dst, s[off:end])
+	}
+	return string(dst)
+}
+
+func decodeJSONWithNumbers(data []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("unexpected trailing JSON data")
+		}
+		return err
+	}
+	return nil
+}
+
+func jsonMapStr(m map[string]any, k string) string {
+	if v, ok := m[k]; ok && v != nil {
+		if n, isNum := v.(json.Number); isNum {
+			return n.String()
+		}
+		return fmt.Sprint(v)
+	}
+	return ""
+}
+
+func formatCloudflareTXT(val string, origin Name) string {
+	trimmed := strings.TrimSpace(val)
+	if strings.HasPrefix(trimmed, `"`) {
+		if _, err := ParseData(TypeTXT, trimmed, origin); err == nil {
+			return trimmed
+		}
+		if inner, ok := unwrapSingleQuoted(trimmed); ok {
+			if decoded, err := appendDecoded(nil, inner); err == nil {
+				return quoteTXTRFC1035(string(decoded))
+			}
+			return quoteTXTRFC1035(inner)
+		}
+	}
+	return quoteTXTRFC1035(val)
+}
+
+func unwrapSingleQuoted(s string) (string, bool) {
+	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' {
+		return "", false
+	}
+	inner := s[1 : len(s)-1]
+	for i := 0; i < len(inner); i++ {
+		if inner[i] == '\\' {
+			i++
+			if i >= len(inner) {
+				return "", false
+			}
+			continue
+		}
+		if inner[i] == '"' {
+			return "", false
+		}
+	}
+	return inner, true
+}
+
 // --- Cloudflare JSON ---
 
 func importCloudflare(origin Name, data []byte) (*ImportResult, error) {
 	type cfRecord struct {
-		Name     string `json:"name"`
-		Type     string `json:"type"`
-		Content  string `json:"content"`
-		TTL      uint32 `json:"ttl"`
-		Priority *int   `json:"priority"`
-		Proxied  bool   `json:"proxied"`
-		Comment  string `json:"comment"`
+		Name     string         `json:"name"`
+		Type     string         `json:"type"`
+		Content  string         `json:"content"`
+		Data     map[string]any `json:"data"`
+		TTL      uint32         `json:"ttl"`
+		Priority *int           `json:"priority"`
+		Proxied  bool           `json:"proxied"`
+		Comment  string         `json:"comment"`
 	}
 	var records []cfRecord
 	var wrapped struct {
 		Result []cfRecord `json:"result"`
 	}
-	if err := json.Unmarshal(data, &wrapped); err == nil && wrapped.Result != nil {
+	if err := decodeJSONWithNumbers(data, &wrapped); err == nil && wrapped.Result != nil {
 		records = wrapped.Result
-	} else if err := json.Unmarshal(data, &records); err != nil {
+	} else if err := decodeJSONWithNumbers(data, &records); err != nil {
 		return nil, fmt.Errorf("invalid Cloudflare JSON: %w", err)
 	}
 	acc := newAcc(origin)
@@ -609,12 +806,82 @@ func importCloudflare(origin Name, data []byte) (*ImportResult, error) {
 			ttl = 300
 		}
 		val := rec.Content
-		up := strings.ToUpper(rec.Type)
-		if up == "MX" && rec.Priority != nil && !strings.Contains(strings.TrimSpace(val), " ") {
-			val = strconv.Itoa(*rec.Priority) + " " + val
-		}
-		if up == "TXT" && !strings.HasPrefix(strings.TrimSpace(val), `"`) {
-			val = strconv.Quote(val)
+		up := strings.ToUpper(strings.TrimSpace(rec.Type))
+		switch up {
+		case "CNAME", "NS", "PTR", "DNAME":
+			val = ensureFQDN(val)
+		case "MX":
+			if fields := strings.Fields(val); len(fields) == 1 && rec.Priority != nil {
+				val = strconv.Itoa(*rec.Priority) + " " + ensureFQDN(fields[0])
+			} else if len(fields) == 2 {
+				val = fields[0] + " " + ensureFQDN(fields[1])
+			}
+		case "SRV":
+			if target := jsonMapStr(rec.Data, "target"); target != "" {
+				prio := jsonMapStr(rec.Data, "priority")
+				if prio == "" && rec.Priority != nil {
+					prio = strconv.Itoa(*rec.Priority)
+				}
+				val = fmt.Sprintf("%s %s %s %s", prio, jsonMapStr(rec.Data, "weight"), jsonMapStr(rec.Data, "port"), ensureFQDN(target))
+			} else if fields := strings.Fields(val); len(fields) == 4 {
+				val = fmt.Sprintf("%s %s %s %s", fields[0], fields[1], fields[2], ensureFQDN(fields[3]))
+			} else if len(fields) == 3 && rec.Priority != nil {
+				val = fmt.Sprintf("%d %s %s %s", *rec.Priority, fields[0], fields[1], ensureFQDN(fields[2]))
+			}
+		case "SOA":
+			if fields := strings.Fields(val); len(fields) == 7 {
+				fields[0] = ensureFQDN(fields[0])
+				fields[1] = ensureFQDN(fields[1])
+				val = strings.Join(fields, " ")
+			}
+		case "TXT", "SPF":
+			val = formatCloudflareTXT(val, origin)
+		case "CAA":
+			if tag := jsonMapStr(rec.Data, "tag"); tag != "" {
+				val = fmt.Sprintf("%s %s %s", jsonMapStr(rec.Data, "flags"), tag, quoteSingleRFC1035(jsonMapStr(rec.Data, "value")))
+			} else if _, err := ParseData(TypeCAA, val, origin); err != nil {
+				flags, rest1 := splitFirstToken(val)
+				tag, rest2 := splitFirstToken(rest1)
+				rest2 = strings.TrimSpace(rest2)
+				if flags != "" && tag != "" && rest2 != "" {
+					if inner, ok := unwrapSingleQuoted(rest2); ok {
+						if decoded, derr := appendDecoded(nil, inner); derr == nil {
+							rest2 = string(decoded)
+						} else {
+							rest2 = inner
+						}
+					}
+					val = fmt.Sprintf("%s %s %s", flags, tag, quoteSingleRFC1035(rest2))
+				}
+			}
+		case "SVCB", "HTTPS":
+			if target := jsonMapStr(rec.Data, "target"); target != "" {
+				prio := jsonMapStr(rec.Data, "priority")
+				if prio == "" && rec.Priority != nil {
+					prio = strconv.Itoa(*rec.Priority)
+				}
+				if target != "." {
+					target = ensureFQDN(target)
+				}
+				if params := strings.TrimSpace(jsonMapStr(rec.Data, "value")); params != "" {
+					val = fmt.Sprintf("%s %s %s", prio, target, params)
+				} else {
+					val = fmt.Sprintf("%s %s", prio, target)
+				}
+			} else {
+				prio, rest1 := splitFirstToken(val)
+				target, rest2 := splitFirstToken(rest1)
+				if prio != "" && target != "" {
+					if target != "." {
+						target = ensureFQDN(target)
+					}
+					if rest2 != "" {
+						val = prio + " " + target + " " + rest2
+					} else {
+						val = prio + " " + target
+					}
+				}
+			}
 		}
 		if err := acc.addText(i+1, owner, up, ttl, val, false, rec.Comment); err != nil {
 			return nil, err
@@ -675,8 +942,10 @@ func importAzure(origin Name, data []byte) (*ImportResult, error) {
 		Type       string `json:"type"`
 		Properties struct {
 			TTL            uint32 `json:"TTL"`
-			TargetResource any    `json:"targetResource"`
-			ARecords       []struct {
+			TargetResource *struct {
+				ID string `json:"id"`
+			} `json:"targetResource"`
+			ARecords []struct {
 				IPv4 string `json:"ipv4Address"`
 			} `json:"ARecords"`
 			AAAARecords []struct {
@@ -730,7 +999,7 @@ func importAzure(origin Name, data []byte) (*ImportResult, error) {
 		if err != nil {
 			return nil, fmt.Errorf("item %d: invalid name %q: %w", i+1, it.Name, err)
 		}
-		if it.Properties.TargetResource != nil {
+		if it.Properties.TargetResource != nil && strings.TrimSpace(it.Properties.TargetResource.ID) != "" {
 			acc.skipped++
 			acc.warnings = append(acc.warnings, ImportWarning{
 				Line: i + 1, Name: owner.String(), Type: typName,
@@ -753,19 +1022,19 @@ func importAzure(origin Name, data []byte) (*ImportResult, error) {
 			}
 		}
 		if it.Properties.CnameRecord != nil {
-			if err := acc.addText(i+1, owner, "CNAME", ttl, it.Properties.CnameRecord.Cname, false, ""); err != nil {
+			if err := acc.addText(i+1, owner, "CNAME", ttl, ensureFQDN(it.Properties.CnameRecord.Cname), false, ""); err != nil {
 				return nil, err
 			}
 		}
 		for _, mx := range it.Properties.MxRecords {
-			if err := acc.addText(i+1, owner, "MX", ttl, fmt.Sprintf("%d %s", mx.Preference, mx.Exchange), false, ""); err != nil {
+			if err := acc.addText(i+1, owner, "MX", ttl, fmt.Sprintf("%d %s", mx.Preference, ensureFQDN(mx.Exchange)), false, ""); err != nil {
 				return nil, err
 			}
 		}
 		for _, txt := range it.Properties.TxtRecords {
 			var parts []string
 			for _, s := range txt.Value {
-				parts = append(parts, strconv.Quote(s))
+				parts = append(parts, quoteTXTRFC1035(s))
 			}
 			if len(parts) > 0 {
 				if err := acc.addText(i+1, owner, "TXT", ttl, strings.Join(parts, " "), false, ""); err != nil {
@@ -774,22 +1043,22 @@ func importAzure(origin Name, data []byte) (*ImportResult, error) {
 			}
 		}
 		for _, ns := range it.Properties.NsRecords {
-			if err := acc.addText(i+1, owner, "NS", ttl, ns.Nsdname, false, ""); err != nil {
+			if err := acc.addText(i+1, owner, "NS", ttl, ensureFQDN(ns.Nsdname), false, ""); err != nil {
 				return nil, err
 			}
 		}
 		for _, ptr := range it.Properties.PtrRecords {
-			if err := acc.addText(i+1, owner, "PTR", ttl, ptr.Ptrdname, false, ""); err != nil {
+			if err := acc.addText(i+1, owner, "PTR", ttl, ensureFQDN(ptr.Ptrdname), false, ""); err != nil {
 				return nil, err
 			}
 		}
 		for _, srv := range it.Properties.SrvRecords {
-			if err := acc.addText(i+1, owner, "SRV", ttl, fmt.Sprintf("%d %d %d %s", srv.Priority, srv.Weight, srv.Port, srv.Target), false, ""); err != nil {
+			if err := acc.addText(i+1, owner, "SRV", ttl, fmt.Sprintf("%d %d %d %s", srv.Priority, srv.Weight, srv.Port, ensureFQDN(srv.Target)), false, ""); err != nil {
 				return nil, err
 			}
 		}
 		for _, caa := range it.Properties.CaaRecords {
-			if err := acc.addText(i+1, owner, "CAA", ttl, fmt.Sprintf("%d %s %s", caa.Flags, caa.Tag, strconv.Quote(caa.Value)), false, ""); err != nil {
+			if err := acc.addText(i+1, owner, "CAA", ttl, fmt.Sprintf("%d %s %s", caa.Flags, caa.Tag, quoteSingleRFC1035(caa.Value)), false, ""); err != nil {
 				return nil, err
 			}
 		}
@@ -810,20 +1079,20 @@ func importTechnitium(origin Name, data []byte) (*ImportResult, error) {
 	}
 	var records []techRec
 	var respWrap struct {
-		Response struct {
+		Response *struct {
 			Records []techRec `json:"records"`
 		} `json:"response"`
 		Records []techRec `json:"records"`
 	}
-	if err := json.Unmarshal(data, &respWrap); err == nil {
-		if len(respWrap.Response.Records) > 0 {
+	if err := decodeJSONWithNumbers(data, &respWrap); err == nil {
+		if respWrap.Response != nil && respWrap.Response.Records != nil {
 			records = respWrap.Response.Records
-		} else {
+		} else if respWrap.Records != nil {
 			records = respWrap.Records
 		}
 	}
 	if records == nil {
-		if err := json.Unmarshal(data, &records); err != nil {
+		if err := decodeJSONWithNumbers(data, &records); err != nil {
 			return nil, fmt.Errorf("invalid Technitium JSON: %w", err)
 		}
 	}
@@ -833,11 +1102,23 @@ func importTechnitium(origin Name, data []byte) (*ImportResult, error) {
 		if err != nil {
 			return nil, fmt.Errorf("item %d: invalid name %q: %w", i+1, rec.Name, err)
 		}
-		val, ok := formatTechnitiumRData(strings.ToUpper(rec.Type), rec.RData)
+		up := strings.ToUpper(strings.TrimSpace(rec.Type))
+		val, ok := formatTechnitiumRData(up, rec.RData)
 		if !ok {
-			if err := acc.addText(i+1, owner, rec.Type, rec.TTL, "", rec.Disabled, rec.Comments); err != nil {
-				return nil, err
+			switch up {
+			case "ALIAS", "ANAME", "APP", "FWD":
+				_ = acc.addText(i+1, owner, rec.Type, rec.TTL, "", rec.Disabled, rec.Comments)
+				continue
 			}
+			if typ, err := ParseType(up); err != nil || !typ.Editable() {
+				_ = acc.addText(i+1, owner, rec.Type, rec.TTL, "", rec.Disabled, rec.Comments)
+				continue
+			}
+			acc.skipped++
+			acc.warnings = append(acc.warnings, ImportWarning{
+				Line: i + 1, Name: owner.String(), Type: up,
+				Message: "unsupported or unmappable Technitium rData skipped",
+			})
 			continue
 		}
 		if err := acc.addText(i+1, owner, rec.Type, rec.TTL, val, rec.Disabled, rec.Comments); err != nil {
@@ -847,36 +1128,232 @@ func importTechnitium(origin Name, data []byte) (*ImportResult, error) {
 	return acc.finish(FormatTechnitium)
 }
 
-func formatTechnitiumRData(typ string, m map[string]any) (string, bool) {
-	str := func(k string) string {
-		if v, ok := m[k]; ok && v != nil {
-			return fmt.Sprint(v)
+var (
+	techDigestTypes = map[string]string{
+		"SHA1": "1", "SHA-1": "1",
+		"SHA256": "2", "SHA-256": "2",
+		"SHA384": "4", "SHA-384": "4",
+	}
+	techTLSAUsage = map[string]string{
+		"PKIX-TA": "0", "PKIX_TA": "0", "PKIXTA": "0",
+		"PKIX-EE": "1", "PKIX_EE": "1", "PKIXEE": "1",
+		"DANE-TA": "2", "DANE_TA": "2", "DANETA": "2",
+		"DANE-EE": "3", "DANE_EE": "3", "DANEEE": "3",
+	}
+	techTLSASelector = map[string]string{
+		"CERT": "0", "FULL": "0",
+		"SPKI": "1",
+	}
+	techTLSAMatching = map[string]string{
+		"FULL": "0", "EXACT": "0", "NOHASH": "0",
+		"SHA2-256": "1", "SHA256": "1", "SHA2_256": "1",
+		"SHA2-512": "2", "SHA512": "2", "SHA2_512": "2",
+	}
+	techSSHFPAlg = map[string]string{
+		"RSA": "1", "DSA": "2", "ECDSA": "3", "ED25519": "4", "ED448": "6",
+	}
+	techSSHFPType = map[string]string{
+		"SHA1": "1", "SHA-1": "1",
+		"SHA256": "2", "SHA-256": "2",
+	}
+)
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
 		}
+	}
+	return ""
+}
+
+func parseTechEnum(raw string, names map[string]string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
 		return ""
 	}
+	if _, err := strconv.ParseUint(s, 10, 8); err == nil {
+		return s
+	}
+	if open := strings.LastIndexByte(s, '('); open >= 0 && strings.HasSuffix(s, ")") {
+		inner := strings.TrimSpace(s[open+1 : len(s)-1])
+		if _, err := strconv.ParseUint(inner, 10, 8); err == nil {
+			return inner
+		}
+		s = strings.TrimSpace(s[:open])
+	}
+	if mapped, ok := names[strings.ToUpper(s)]; ok {
+		return mapped
+	}
+	return s
+}
+
+func jsonScalarStr(v any) string {
+	if v == nil {
+		return ""
+	}
+	if n, isNum := v.(json.Number); isNum {
+		return n.String()
+	}
+	return fmt.Sprint(v)
+}
+
+func formatSvcParamToken(k, v string) string {
+	k = strings.TrimSpace(k)
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return k
+	}
+	lowK := asciiLower(k)
+	if lowK == "alpn" || lowK == "dohpath" || lowK == "docpath" || strings.ContainsAny(v, " \t\";()\\") {
+		return k + "=" + quoteSingleRFC1035(v)
+	}
+	return k + "=" + v
+}
+
+func formatTechnitiumSvcParams(raw any) (string, bool) {
+	if raw == nil {
+		return "", true
+	}
+	switch pv := raw.(type) {
+	case string:
+		s := strings.TrimSpace(pv)
+		if s == "" {
+			return "", true
+		}
+		if !strings.Contains(s, "|") {
+			return s, true
+		}
+		parts := strings.Split(s, "|")
+		if len(parts)%2 != 0 {
+			return "", false
+		}
+		tokens := make([]string, 0, len(parts)/2)
+		for i := 0; i < len(parts); i += 2 {
+			k := strings.TrimSpace(parts[i])
+			if k == "" {
+				return "", false
+			}
+			tokens = append(tokens, formatSvcParamToken(k, parts[i+1]))
+		}
+		return strings.Join(tokens, " "), true
+	case map[string]any:
+		if len(pv) == 0 {
+			return "", true
+		}
+		keys := make([]string, 0, len(pv))
+		for k := range pv {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		tokens := make([]string, 0, len(keys))
+		for _, k := range keys {
+			var vStr string
+			if arr, ok := pv[k].([]any); ok {
+				items := make([]string, 0, len(arr))
+				for _, el := range arr {
+					items = append(items, jsonScalarStr(el))
+				}
+				vStr = strings.Join(items, ",")
+			} else {
+				vStr = jsonScalarStr(pv[k])
+			}
+			tokens = append(tokens, formatSvcParamToken(k, vStr))
+		}
+		return strings.Join(tokens, " "), true
+	default:
+		return "", false
+	}
+}
+
+func formatTechnitiumRData(typ string, m map[string]any) (string, bool) {
+	str := func(k string) string { return jsonMapStr(m, k) }
 	switch typ {
 	case "A", "AAAA":
 		return str("ipAddress"), str("ipAddress") != ""
 	case "CNAME":
-		return str("cname"), str("cname") != ""
+		c := ensureFQDN(str("cname"))
+		return c, c != ""
 	case "NS":
-		return str("nameServer"), str("nameServer") != ""
+		ns := ensureFQDN(str("nameServer"))
+		return ns, ns != ""
 	case "PTR":
-		return str("ptrName"), str("ptrName") != ""
+		ptr := ensureFQDN(str("ptrName"))
+		return ptr, ptr != ""
 	case "DNAME":
-		return str("target"), str("target") != ""
-	case "TXT":
-		return strconv.Quote(str("text")), true
+		t := ensureFQDN(str("target"))
+		return t, t != ""
+	case "TXT", "SPF":
+		return quoteTXTRFC1035(str("text")), true
 	case "MX":
-		return str("preference") + " " + str("exchange"), str("exchange") != ""
+		ex := ensureFQDN(str("exchange"))
+		return str("preference") + " " + ex, ex != ""
 	case "SRV":
-		return fmt.Sprintf("%s %s %s %s", str("priority"), str("weight"), str("port"), str("target")), str("target") != ""
+		t := ensureFQDN(str("target"))
+		return fmt.Sprintf("%s %s %s %s", str("priority"), str("weight"), str("port"), t), t != ""
 	case "CAA":
-		return fmt.Sprintf("%s %s %s", str("flags"), str("tag"), strconv.Quote(str("value"))), str("tag") != ""
+		return fmt.Sprintf("%s %s %s", str("flags"), str("tag"), quoteSingleRFC1035(str("value"))), str("tag") != ""
 	case "SOA":
+		mname := ensureFQDN(str("primaryNameServer"))
+		rname := ensureFQDN(str("responsiblePerson"))
 		return fmt.Sprintf("%s %s %s %s %s %s %s",
-			str("primaryNameServer"), str("responsiblePerson"), str("serial"),
-			str("refresh"), str("retry"), str("expire"), str("minimum")), str("primaryNameServer") != ""
+			mname, rname, str("serial"),
+			str("refresh"), str("retry"), str("expire"), str("minimum")), mname != ""
+	case "DS":
+		tag := str("keyTag")
+		alg := parseTechEnum(str("algorithm"), nil)
+		dt := parseTechEnum(str("digestType"), techDigestTypes)
+		dig := str("digest")
+		return fmt.Sprintf("%s %s %s %s", tag, alg, dt, dig), tag != "" && alg != "" && dt != "" && dig != ""
+	case "TLSA":
+		usage := parseTechEnum(firstNonEmpty(str("certificateUsage"), str("tlsaCertificateUsage")), techTLSAUsage)
+		sel := parseTechEnum(firstNonEmpty(str("selector"), str("tlsaSelector")), techTLSASelector)
+		mt := parseTechEnum(firstNonEmpty(str("matchingType"), str("tlsaMatchingType")), techTLSAMatching)
+		assoc := firstNonEmpty(str("certificateAssociationData"), str("tlsaCertificateAssociationData"))
+		return fmt.Sprintf("%s %s %s %s", usage, sel, mt, assoc), usage != "" && sel != "" && mt != "" && assoc != ""
+	case "SSHFP":
+		alg := parseTechEnum(firstNonEmpty(str("algorithm"), str("sshfpAlgorithm")), techSSHFPAlg)
+		fpType := parseTechEnum(firstNonEmpty(str("fingerprintType"), str("fpType"), str("sshfpFingerprintType")), techSSHFPType)
+		fp := firstNonEmpty(str("fingerprint"), str("sshfpFingerprint"))
+		return fmt.Sprintf("%s %s %s", alg, fpType, fp), alg != "" && fpType != "" && fp != ""
+	case "SVCB", "HTTPS":
+		prio := firstNonEmpty(str("svcPriority"), str("priority"))
+		target := firstNonEmpty(str("svcTargetName"), str("targetName"), str("target"))
+		if prio == "" || target == "" {
+			return "", false
+		}
+		if target != "." {
+			target = ensureFQDN(target)
+		}
+		params, ok := formatTechnitiumSvcParams(m["svcParams"])
+		if !ok {
+			return "", false
+		}
+		if params != "" {
+			return fmt.Sprintf("%s %s %s", prio, target, params), true
+		}
+		return fmt.Sprintf("%s %s", prio, target), true
+	case "URI":
+		prio := firstNonEmpty(str("priority"), str("uriPriority"))
+		weight := firstNonEmpty(str("weight"), str("uriWeight"))
+		target := firstNonEmpty(str("uri"), str("target"))
+		return fmt.Sprintf("%s %s %s", prio, weight, quoteSingleRFC1035(target)), prio != "" && weight != "" && target != ""
+	case "NAPTR":
+		order := firstNonEmpty(str("order"), str("naptrOrder"))
+		pref := firstNonEmpty(str("preference"), str("naptrPreference"))
+		flags := firstNonEmpty(str("flags"), str("naptrFlags"))
+		services := firstNonEmpty(str("services"), str("naptrServices"))
+		regexp := firstNonEmpty(str("regexp"), str("naptrRegexp"))
+		repl := firstNonEmpty(str("replacement"), str("naptrReplacement"))
+		if repl == "" {
+			repl = "."
+		} else if repl != "." {
+			repl = ensureFQDN(repl)
+		}
+		return fmt.Sprintf("%s %s %s %s %s %s",
+			order, pref,
+			quoteSingleRFC1035(flags), quoteSingleRFC1035(services), quoteSingleRFC1035(regexp),
+			repl), order != "" && pref != ""
 	default:
 		if v := str("value"); v != "" {
 			return v, true
@@ -921,4 +1398,89 @@ func ExportBIND(z *Zone) []byte {
 		}
 	}
 	return buf.Bytes()
+}
+
+// ExportBINDWithMeta writes zone items (including optional disabled and comment metadata) as a
+// standards-compliant RFC 1035 BIND Zone File that round-trips through ImportZone (D-0055).
+func ExportBINDWithMeta(origin Name, items []ImportedRRset) []byte {
+	var buf bytes.Buffer
+	orig := origin.Lower()
+	fmt.Fprintf(&buf, "$ORIGIN %s\n$TTL 3600\n", orig.String())
+	sorted := slices.Clone(items)
+	slices.SortFunc(sorted, func(a, b ImportedRRset) int {
+		aApex := a.RRset.Name.Equal(orig)
+		bApex := b.RRset.Name.Equal(orig)
+		rank := func(apex bool, t Type) int {
+			if apex && t == TypeSOA {
+				return 0
+			}
+			if apex && t == TypeNS {
+				return 1
+			}
+			return 2
+		}
+		if ra, rb := rank(aApex, a.RRset.Type), rank(bApex, b.RRset.Type); ra != rb {
+			if ra < rb {
+				return -1
+			}
+			return 1
+		}
+		if c := a.RRset.Name.Lower().Compare(b.RRset.Name.Lower()); c != 0 {
+			return c
+		}
+		if a.RRset.Type < b.RRset.Type {
+			return -1
+		}
+		if a.RRset.Type > b.RRset.Type {
+			return 1
+		}
+		if a.RRset.Type == TypeRRSIG {
+			ac, bc := rrsetRRSIGCoveredType(a.RRset), rrsetRRSIGCoveredType(b.RRset)
+			if ac < bc {
+				return -1
+			}
+			if ac > bc {
+				return 1
+			}
+		}
+		return 0
+	})
+	sanitizeComment := func(s string) string {
+		s = strings.ReplaceAll(s, "\r", " ")
+		s = strings.ReplaceAll(s, "\n", " ")
+		return strings.TrimSpace(s)
+	}
+	for _, it := range sorted {
+		comment := sanitizeComment(it.Comment)
+		var suffix string
+		switch {
+		case it.Disabled && comment != "":
+			suffix = " ; disabled comment: " + comment
+		case it.Disabled:
+			suffix = " ; disabled"
+		case comment != "":
+			suffix = " ; comment: " + comment
+		}
+		for r := range it.RRset.Records() {
+			buf.WriteString(r.Name.String())
+			buf.WriteByte('\t')
+			buf.WriteString(strconv.FormatUint(uint64(r.TTL), 10))
+			buf.WriteString("\tIN\t")
+			buf.WriteString(r.Type.String())
+			buf.WriteByte('\t')
+			buf.Write(AppendData(nil, r.Type, r.Data))
+			if suffix != "" {
+				buf.WriteString(suffix)
+			}
+			buf.WriteByte('\n')
+		}
+	}
+	return buf.Bytes()
+}
+
+func rrsetRRSIGCoveredType(s RRset) Type {
+	if s.Type != TypeRRSIG || len(s.data) == 0 || len(s.data[0]) < 2 {
+		return 0
+	}
+	return Type(binary.BigEndian.Uint16(s.data[0][:2]))
 }

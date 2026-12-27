@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math/big"
 	"net"
 	"net/http"
@@ -846,5 +847,327 @@ func TestLocalSocketOfAnother(t *testing.T) {
 	e := newTestEnv(t, map[string]string{"UDNS_DATA_DIR": dir})
 	if code := e.run("admin", "reset-password", "alice"); code != exitFailure || !strings.Contains(e.stderr.String(), "it answered 404 Not Found") {
 		t.Errorf("exit code %d, stderr %q", code, e.stderr.String())
+	}
+}
+
+func unixHTTPClient(sockPath string) *http.Client {
+	return &http.Client{
+		Timeout: endLimit,
+		Transport: &http.Transport{
+			Proxy:             nil,
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", sockPath)
+			},
+		},
+	}
+}
+
+// TestServeAPIUnixOnlyAndDoH verifies that a server configured solely with
+// http.unix_socket (and DoH enabled) creates the socket atomically with mode
+// 0600, leaves no temporary directory behind, serves both HTTP/API and DoH
+// queries, and removes its socket on clean shutdown.
+func TestServeAPIUnixOnlyAndDoH(t *testing.T) {
+	dir := shortDir(t)
+	sockDir := shortDir(t)
+	sockPath := filepath.Join(sockDir, "http.sock")
+	seedZone(t, dir)
+
+	e := newTestEnv(t, map[string]string{
+		"UDNS_DATA_DIR":         dir,
+		"UDNS_DNS_LISTEN":       "",
+		"UDNS_HTTP_LISTEN":      "",
+		"UDNS_HTTPS_LISTEN":     "",
+		"UDNS_SYNC_LISTEN":      "",
+		"UDNS_HTTP_UNIX_SOCKET": sockPath,
+		"UDNS_DOH_ENABLED":      "true",
+		"UDNS_TRUSTED_PROXIES":  "127.0.0.1/32",
+	})
+	_, done := startServe(t, e)
+
+	info, err := os.Lstat(sockPath)
+	must(t, err)
+	if info.Mode() != fs0600Socket {
+		t.Errorf("http.unix_socket mode = %v, want %v", info.Mode(), fs0600Socket)
+	}
+	entries, err := os.ReadDir(sockDir)
+	must(t, err)
+	if len(entries) != 1 || entries[0].Name() != "http.sock" {
+		t.Errorf("unexpected entries left in socket dir: %v", entries)
+	}
+
+	client := unixHTTPClient(sockPath)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://unix/", http.NoBody)
+	must(t, err)
+	resp, err := client.Do(req)
+	must(t, err)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("GET / over http.unix_socket = %d, want 200", resp.StatusCode)
+	}
+
+	status, desc, _ := askDoH(t, client, "http://unix", http.MethodGet, "www."+testZone, map[string]string{
+		"X-Forwarded-For":   "198.51.100.7",
+		"X-Forwarded-Proto": "https",
+	})
+	if status != http.StatusOK || !strings.Contains(desc, "NOERROR") || !strings.Contains(desc, "192.0.2.1") {
+		t.Errorf("DoH GET over http.unix_socket = %d %q", status, desc)
+	}
+
+	stopServe(t, e, done)
+	if _, err := os.Lstat(sockPath); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("http.unix_socket after clean shutdown: %v, want ErrNotExist", err)
+	}
+}
+
+// TestServeAPIUnixRefusesActiveSocket verifies that serve refuses to overwrite
+// an active Unix listener at http.unix_socket and never leaks sockPath.
+func TestServeAPIUnixRefusesActiveSocket(t *testing.T) {
+	sockDir := shortDir(t)
+	sockPath := filepath.Join(sockDir, "active.sock")
+
+	activeLn, err := net.ListenUnix("unix", &net.UnixAddr{Name: sockPath, Net: "unix"})
+	must(t, err)
+	defer func() { _ = activeLn.Close() }()
+	activeInfo, err := os.Lstat(sockPath)
+	must(t, err)
+	go func() {
+		for {
+			c, aerr := activeLn.Accept()
+			if aerr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	e := newTestEnv(t, map[string]string{
+		"UDNS_HTTP_LISTEN":      "",
+		"UDNS_HTTP_UNIX_SOCKET": sockPath,
+	})
+	code := e.run("serve")
+	if code != exitFailure {
+		t.Fatalf("exit code = %d, want %d; stderr=%q", code, exitFailure, e.stderr.String())
+	}
+	stderr := e.stderr.String()
+	if !strings.Contains(stderr, "http.unix_socket: http.unix_socket is already in use by another process") {
+		t.Errorf("stderr = %q, want active socket error", stderr)
+	}
+	if strings.Contains(stderr, sockPath) {
+		t.Errorf("stderr leaked sockPath %q: %q", sockPath, stderr)
+	}
+
+	afterInfo, err := os.Lstat(sockPath)
+	must(t, err)
+	if !os.SameFile(activeInfo, afterInfo) {
+		t.Fatal("active Unix socket inode was replaced")
+	}
+	var d net.Dialer
+	conn, err := d.DialContext(t.Context(), "unix", sockPath)
+	must(t, err)
+	_ = conn.Close()
+}
+
+// TestServeAPIUnixRefusesNonSockets verifies that regular files, symlinks, and
+// directories at http.unix_socket are rejected untouched and without leaking sockPath.
+func TestServeAPIUnixRefusesNonSockets(t *testing.T) {
+	t.Run("regular file", func(t *testing.T) {
+		sockDir := shortDir(t)
+		sockPath := filepath.Join(sockDir, "regular.sock")
+		must(t, os.WriteFile(sockPath, []byte("keep-me"), 0o600))
+
+		e := newTestEnv(t, map[string]string{
+			"UDNS_HTTP_LISTEN":      "",
+			"UDNS_HTTP_UNIX_SOCKET": sockPath,
+		})
+		if code := e.run("serve"); code != exitFailure {
+			t.Fatalf("exit code = %d, want %d", code, exitFailure)
+		}
+		stderr := e.stderr.String()
+		if !strings.Contains(stderr, "http.unix_socket: http.unix_socket exists and is not a socket") {
+			t.Errorf("stderr = %q", stderr)
+		}
+		if strings.Contains(stderr, sockPath) {
+			t.Errorf("stderr leaked sockPath %q: %q", sockPath, stderr)
+		}
+		got, err := os.ReadFile(sockPath)
+		must(t, err)
+		if string(got) != "keep-me" {
+			t.Errorf("regular file modified: %q", got)
+		}
+	})
+
+	t.Run("symlink to socket", func(t *testing.T) {
+		sockDir := shortDir(t)
+		target := filepath.Join(sockDir, "target.sock")
+		staleLn, err := net.ListenUnix("unix", &net.UnixAddr{Name: target, Net: "unix"})
+		must(t, err)
+		staleLn.SetUnlinkOnClose(false)
+		must(t, staleLn.Close())
+
+		sockPath := filepath.Join(sockDir, "link.sock")
+		must(t, os.Symlink(target, sockPath))
+
+		e := newTestEnv(t, map[string]string{
+			"UDNS_HTTP_LISTEN":      "",
+			"UDNS_HTTP_UNIX_SOCKET": sockPath,
+		})
+		if code := e.run("serve"); code != exitFailure {
+			t.Fatalf("exit code = %d, want %d", code, exitFailure)
+		}
+		stderr := e.stderr.String()
+		if !strings.Contains(stderr, "http.unix_socket exists and is not a socket") {
+			t.Errorf("stderr = %q", stderr)
+		}
+		if strings.Contains(stderr, sockPath) || strings.Contains(stderr, target) {
+			t.Errorf("stderr leaked path: %q", stderr)
+		}
+		if info, err := os.Lstat(sockPath); err != nil || info.Mode().Type() != fs.ModeSymlink {
+			t.Errorf("symlink changed: info=%v err=%v", info, err)
+		}
+	})
+
+	t.Run("directory", func(t *testing.T) {
+		sockDir := shortDir(t)
+		sockPath := filepath.Join(sockDir, "dir.sock")
+		must(t, os.Mkdir(sockPath, 0o700))
+
+		e := newTestEnv(t, map[string]string{
+			"UDNS_HTTP_LISTEN":      "",
+			"UDNS_HTTP_UNIX_SOCKET": sockPath,
+		})
+		if code := e.run("serve"); code != exitFailure {
+			t.Fatalf("exit code = %d, want %d", code, exitFailure)
+		}
+		stderr := e.stderr.String()
+		if !strings.Contains(stderr, "http.unix_socket exists and is not a socket") || strings.Contains(stderr, sockPath) {
+			t.Errorf("stderr = %q", stderr)
+		}
+		if info, err := os.Lstat(sockPath); err != nil || !info.IsDir() {
+			t.Errorf("directory changed: info=%v err=%v", info, err)
+		}
+	})
+}
+
+// TestServeAPIUnixReplacesStaleSocket verifies that a dead socket left behind
+// by a crashed process is replaced atomically with a new 0600 socket inode.
+func TestServeAPIUnixReplacesStaleSocket(t *testing.T) {
+	sockDir := shortDir(t)
+	sockPath := filepath.Join(sockDir, "stale.sock")
+
+	staleLn, err := net.ListenUnix("unix", &net.UnixAddr{Name: sockPath, Net: "unix"})
+	must(t, err)
+	staleLn.SetUnlinkOnClose(false)
+	must(t, os.Chmod(sockPath, 0o644))
+	must(t, staleLn.Close())
+	staleInfo, err := os.Lstat(sockPath)
+	must(t, err)
+
+	e := newTestEnv(t, map[string]string{
+		"UDNS_HTTP_LISTEN":      "",
+		"UDNS_HTTP_UNIX_SOCKET": sockPath,
+	})
+	_, done := startServe(t, e)
+
+	liveInfo, err := os.Lstat(sockPath)
+	must(t, err)
+	if liveInfo.Mode() != fs0600Socket {
+		t.Errorf("replaced socket mode = %v, want %v", liveInfo.Mode(), fs0600Socket)
+	}
+	if os.SameFile(staleInfo, liveInfo) {
+		t.Error("stale socket inode was not replaced")
+	}
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://unix/", http.NoBody)
+	must(t, err)
+	resp, err := unixHTTPClient(sockPath).Do(req)
+	must(t, err)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("GET / over replaced socket = %d, want 200", resp.StatusCode)
+	}
+
+	stopServe(t, e, done)
+	if _, err := os.Lstat(sockPath); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("socket after shutdown: %v, want ErrNotExist", err)
+	}
+}
+
+// TestServeAPIUnixShutdownPreservesReplacedInode verifies that shutdown does
+// not remove http.unix_socket when another inode replaced it while running.
+func TestServeAPIUnixShutdownPreservesReplacedInode(t *testing.T) {
+	sockDir := shortDir(t)
+	sockPath := filepath.Join(sockDir, "http.sock")
+
+	e := newTestEnv(t, map[string]string{
+		"UDNS_HTTP_LISTEN":      "",
+		"UDNS_HTTP_UNIX_SOCKET": sockPath,
+	})
+	_, done := startServe(t, e)
+
+	origInfo, err := os.Lstat(sockPath)
+	must(t, err)
+
+	// Atomically swap sockPath with a different socket inode while serve is running.
+	otherPath := filepath.Join(sockDir, "other.sock")
+	otherLn, err := net.ListenUnix("unix", &net.UnixAddr{Name: otherPath, Net: "unix"})
+	must(t, err)
+	otherLn.SetUnlinkOnClose(false)
+	defer func() {
+		_ = otherLn.Close()
+		_ = os.Remove(sockPath)
+	}()
+	must(t, os.Rename(otherPath, sockPath))
+	replacedInfo, err := os.Lstat(sockPath)
+	must(t, err)
+	if os.SameFile(origInfo, replacedInfo) {
+		t.Fatal("replacement socket unexpectedly shared original inode")
+	}
+
+	stopServe(t, e, done)
+
+	afterInfo, err := os.Lstat(sockPath)
+	must(t, err)
+	if !os.SameFile(replacedInfo, afterInfo) {
+		t.Fatal("shutdown removed or altered the replacement inode at sockPath")
+	}
+}
+
+// TestListenUnixAtomicShortPrefixFallback verifies that listenUnixAtomic falls
+// back to the short temp prefix near the sun_path length bound and still binds
+// atomically with mode 0600 and cleans up its temporary directory.
+func TestListenUnixAtomicShortPrefixFallback(t *testing.T) {
+	base := shortDir(t)
+	// Pad dir so len(dir)+len("/.udns-http-")+10+len("/s") > unixMaxSunPath (103),
+	// while len(dir)+len("/.s")+10+len("/s") <= unixMaxSunPath.
+	targetLen := unixMaxSunPath - len("/.s") - 10 - len("/s") - 2 // 86 bytes
+	if len(base) >= targetLen {
+		t.Skipf("temp dir base %q (%d bytes) already too long", base, len(base))
+	}
+	pad := strings.Repeat("d", targetLen-len(base)-1)
+	dir := filepath.Join(base, pad)
+	must(t, os.Mkdir(dir, 0o700))
+
+	sockPath := filepath.Join(dir, "h.sock")
+	ln, ownedInfo, err := listenUnixAtomic(sockPath)
+	must(t, err)
+	defer func() {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+	}()
+
+	cur, err := os.Lstat(sockPath)
+	must(t, err)
+	if cur.Mode() != fs0600Socket {
+		t.Errorf("mode = %v, want %v", cur.Mode(), fs0600Socket)
+	}
+	if !os.SameFile(ownedInfo, cur) {
+		t.Error("ownedInfo does not match final socket inode")
+	}
+	entries, err := os.ReadDir(dir)
+	must(t, err)
+	if len(entries) != 1 || entries[0].Name() != "h.sock" {
+		t.Errorf("unexpected leftover entries in dir: %v", entries)
 	}
 }

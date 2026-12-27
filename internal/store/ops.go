@@ -585,7 +585,8 @@ func (s *Store) SetZoneECS(ctx context.Context, c ZoneECSChange) (Result, error)
 }
 
 // ZoneOptionsChange updates per-zone DNS protocol overrides (confine_to_zone and report_channel,
-// F16, D-0063). A nil pointer clears the override so the zone inherits the global YAML default;
+// F16, D-0063) and F10/F11 synchronized zone options (disabled, alias_of, template, auto_ptr, D-0057).
+// A nil pointer clears the override so the zone inherits the global default (or disables the feature);
 // an empty ReportChannel ("") explicitly disables RFC 9567 reporting for that zone.
 type ZoneOptionsChange struct {
 	Author           string
@@ -596,11 +597,20 @@ type ZoneOptionsChange struct {
 	ConfineToZone    *bool
 	SetReportChannel bool
 	ReportChannel    *string
+	SetDisabled      bool
+	Disabled         bool
+	SetAliasOf       bool
+	AliasOf          *string
+	SetTemplate      bool
+	Template         *string
+	SetAutoPTR       bool
+	AutoPTR          *AutoPTRConfig
 	Allowed          func(context.Context) error
+	CheckTarget      func(ctx context.Context, target dns.Name) error
 }
 
-// SetZoneOptions atomically updates per-zone confine_to_zone and/or report_channel overrides
-// in KindZone metadata and replicates them via HLC sync (F16, D-0063).
+// SetZoneOptions atomically updates per-zone protocol overrides and F10/F11 options
+// in KindZone metadata and replicates them via HLC sync (F10/F11/F16, D-0057, D-0063).
 func (s *Store) SetZoneOptions(ctx context.Context, c ZoneOptionsChange) (Result, error) {
 	zone := c.Zone.normalized()
 	if _, err := zone.check(); err != nil || zone.Kind != KindZone {
@@ -624,6 +634,42 @@ func (s *Store) SetZoneOptions(ctx context.Context, c ZoneOptionsChange) (Result
 			normalizedRC = &clean
 		}
 	}
+	var normalizedAlias string
+	if c.SetAliasOf && c.AliasOf != nil {
+		raw := strings.TrimSpace(*c.AliasOf)
+		if raw != "" {
+			n, err := dns.ParseName(raw)
+			if err != nil || n.IsRoot() {
+				return Result{}, fmt.Errorf("invalid alias_of zone %q: %w", raw, ErrInvalidInput)
+			}
+			normalizedAlias = strings.TrimSuffix(n.Lower().String(), ".")
+		}
+	}
+	var normalizedTemplate string
+	if c.SetTemplate && c.Template != nil {
+		raw := strings.TrimSpace(*c.Template)
+		if raw != "" {
+			n, err := dns.ParseName(raw)
+			if err != nil || n.IsRoot() {
+				return Result{}, fmt.Errorf("invalid template zone %q: %w", raw, ErrInvalidInput)
+			}
+			normalizedTemplate = strings.TrimSuffix(n.Lower().String(), ".")
+		}
+	}
+	var normalizedAutoPTR *AutoPTRConfig
+	if c.SetAutoPTR && c.AutoPTR != nil && c.AutoPTR.Enabled {
+		ap, err := dns.NewAutoPTR(zone.Zone, c.AutoPTR.Prefix, c.AutoPTR.Suffix, c.AutoPTR.Separator, c.AutoPTR.TTL)
+		if err != nil {
+			return Result{}, fmt.Errorf("invalid auto_ptr configuration: %w: %w", err, ErrInvalidInput)
+		}
+		normalizedAutoPTR = &AutoPTRConfig{
+			Enabled:   true,
+			Prefix:    ap.Prefix,
+			Suffix:    strings.TrimSuffix(ap.Suffix, "."),
+			Separator: ap.Separator,
+			TTL:       ap.TTL,
+		}
+	}
 	return s.edit(ctx, c.Author, c.Source, false, func(ed *editor) ([]EditItem, error) {
 		if err := s.permitted(ctx, c.Allowed); err != nil {
 			return nil, err
@@ -635,6 +681,41 @@ func (s *Store) SetZoneOptions(ctx context.Context, c ZoneOptionsChange) (Result
 		if !r.exists(zone) {
 			return nil, fmt.Errorf("%s: %w", zone, ErrNotFound)
 		}
+		curZD := ParseZoneData(r.value)
+		kind := NormalizeZoneKind(curZD.Kind)
+		if kind != ZoneKindPrimary && ((c.SetAliasOf && normalizedAlias != "") || (c.SetTemplate && normalizedTemplate != "") || (c.SetAutoPTR && normalizedAutoPTR != nil)) {
+			return nil, fmt.Errorf("%s zones cannot configure alias_of, template, or auto_ptr: %w", kind, ErrInvalidInput)
+		}
+		nextAlias := curZD.AliasOf
+		if c.SetAliasOf {
+			nextAlias = normalizedAlias
+		}
+		nextTemplate := curZD.Template
+		if c.SetTemplate {
+			nextTemplate = normalizedTemplate
+		}
+		settingRef := (c.SetAliasOf && normalizedAlias != "") || (c.SetTemplate && normalizedTemplate != "")
+		var checkTarget func(dns.Name) error
+		if c.CheckTarget != nil {
+			checkTarget = func(target dns.Name) error {
+				return s.permitted(ctx, func(pctx context.Context) error {
+					return c.CheckTarget(pctx, target)
+				})
+			}
+		}
+		if err := validateZoneOptionRefs(zone.Zone, nextAlias, nextTemplate, s.copies.Load(), settingRef, checkTarget); err != nil {
+			return nil, err
+		}
+		if c.SetAutoPTR && normalizedAutoPTR != nil {
+			d, derr := loadDNSSEC(ed.t, zone)
+			if derr != nil {
+				return nil, derr
+			}
+			if len(d.Keys) > 0 {
+				return nil, fmt.Errorf("%s: %w", zone, ErrAutoPTRWithDNSSEC)
+			}
+		}
+
 		obj := map[string]json.RawMessage{}
 		if len(r.value) > 0 {
 			if err := json.Unmarshal(r.value, &obj); err != nil {
@@ -660,6 +741,46 @@ func (s *Store) SetZoneOptions(ctx context.Context, c ZoneOptionsChange) (Result
 					return nil, merr
 				}
 				obj["report_channel"] = encoded
+			}
+		}
+		if c.SetDisabled {
+			if c.Disabled {
+				obj["disabled"] = json.RawMessage("true")
+			} else {
+				delete(obj, "disabled")
+			}
+		}
+		if c.SetAliasOf {
+			if normalizedAlias == "" {
+				delete(obj, "alias_of")
+			} else {
+				encoded, merr := json.Marshal(normalizedAlias)
+				if merr != nil {
+					return nil, merr
+				}
+				obj["alias_of"] = encoded
+			}
+		}
+		if c.SetTemplate {
+			if normalizedTemplate == "" {
+				delete(obj, "template")
+			} else {
+				encoded, merr := json.Marshal(normalizedTemplate)
+				if merr != nil {
+					return nil, merr
+				}
+				obj["template"] = encoded
+			}
+		}
+		if c.SetAutoPTR {
+			if normalizedAutoPTR == nil {
+				delete(obj, "auto_ptr")
+			} else {
+				encoded, merr := json.Marshal(normalizedAutoPTR)
+				if merr != nil {
+					return nil, merr
+				}
+				obj["auto_ptr"] = encoded
 			}
 		}
 		data, err := json.Marshal(obj)

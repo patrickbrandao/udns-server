@@ -29,6 +29,20 @@ type Group interface {
 	// Served returns for how long each of the others has had the key in all its answers of the zone: the
 	// shortest of them.
 	Served(zone store.Key, key string) time.Duration
+	// Published returns for how long each of the others has had the key in the apex DNSKEY RRset of the zone:
+	// the shortest of them. Returns 0 when any peer has not confirmed published DNSKEY state (including peers
+	// running an older minor version without msgHave.Published, D-0034).
+	Published(zone store.Key, key string) time.Duration
+	// Unpublished returns for how long each of the others has received since and has NOT had the key in the
+	// apex DNSKEY RRset of the zone: the shortest of them. Returns 0 when any peer still publishes the key,
+	// has not received since, or has not confirmed published DNSKEY state.
+	Unpublished(zone store.Key, key string, since store.Version) time.Duration
+}
+
+// publishedCapabilityGroup is optionally implemented by Group (sync.Engine) to report whether any
+// active remote peer speaks an older minor version without msgHave.Published (D-0034).
+type publishedCapabilityGroup interface {
+	HasLegacyPeerWithoutPublished() bool
 }
 
 const (
@@ -51,6 +65,8 @@ type wait struct {
 	elapsed, total time.Duration
 	// counting is whether the time passes for it, since the last tend.
 	counting bool
+	// unsaved is true when latched outside count() and not yet persisted by save().
+	unsaved bool
 }
 
 func keyWait(k *store.DNSSECKey) string { return "key/" + k.ID }
@@ -68,6 +84,10 @@ func dsWait(k *store.DNSSECKey) string {
 }
 
 func spareWait(k *store.DNSSECKey) string { return "spare/" + k.ID }
+
+func spareRetireWait(k *store.DNSSECKey) string { return "spareret/" + k.ID }
+
+func dsNoPubWait(k *store.DNSSECKey) string { return "dsnopub/" + k.ID }
 
 func shownWait(k *store.DNSSECKey) string { return "shown/" + k.ID }
 
@@ -98,30 +118,337 @@ func waitsForZone(d *store.DNSSEC) bool {
 	return d.Step == store.StepPublishDS || d.Step == store.StepReplaceDS
 }
 
-// dnskeyTTLOf returns the effective DNSKEY TTL (SOA TTL, capped by dnssec.MaxTTL, or remembered SOA TTL).
-func (s *Signer) dnskeyTTLOf(zone store.Key, served *dns.Zone) time.Duration {
-	def := defaultZoneKey(zone)
-	_, remSOA := s.store.RememberedTTL(def)
-	var curSOA uint32
-	if served != nil {
-		curSOA = min(soaTTL(served), dnssec.MaxTTL)
+// awaitingFirstDS reports whether no key in d has ever had a DS confirmed (neither DSPublished nor
+// DSRemoved): either initial DNSSECAwaitingDS or DNSSECDisabling/StepRemoveDS entered before any
+// DS was ever confirmed. While true, concurrent-enable spare keys may have their DS at the
+// registrar and remain published and signing without aging spare waits.
+func awaitingFirstDS(d *store.DNSSEC) bool {
+	if d == nil || len(d.Keys) == 0 {
+		return false
 	}
-	return max(duration(curSOA), remSOA)
+	if d.State != store.DNSSECAwaitingDS && (d.State != store.DNSSECDisabling || d.Step != store.StepRemoveDS) {
+		return false
+	}
+	for i := range d.Keys {
+		if d.Keys[i].DS.State != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// zoneDNSKEYTTL returns the maximum effective DNSKEY TTL (SOA TTL capped at dnssec.MaxTTL, or
+// remembered SOA TTL) across the default zone, all active named views of the same zone, and any
+// extra zone snapshots (such as z.Zone and z.Signed during targetOf before observeServed runs).
+func (s *Signer) zoneDNSKEYTTL(zone store.Key, all []store.SecureZone, extra ...*dns.Zone) time.Duration {
+	def := defaultZoneKey(zone)
+	_, best := s.store.RememberedTTL(def)
+	if all == nil {
+		all = s.store.SecureZones()
+	}
+	for i := range all {
+		if !all[i].Key.Zone.Equal(def.Zone) {
+			continue
+		}
+		if all[i].Key.View != "" {
+			_, rem := s.store.RememberedTTL(all[i].Key)
+			best = max(best, rem)
+		}
+		if all[i].Served != nil {
+			best = max(best, duration(min(soaTTL(all[i].Served), dnssec.MaxTTL)))
+		}
+	}
+	for _, z := range extra {
+		if z != nil {
+			best = max(best, duration(min(soaTTL(z), dnssec.MaxTTL)))
+		}
+	}
+	return best
+}
+
+// isSpareWithdrawn reports whether k was already withdrawn from DNSKEY as a different-algorithm
+// spare key (tracked persistently in s.waits via spareRetireWait).
+func (s *Signer) isSpareWithdrawn(zone store.Key, k *store.DNSSECKey) bool {
+	if k == nil {
+		return false
+	}
+	def := defaultZoneKey(zone)
+	s.mu.Lock()
+	_, ok := s.waits[waitKey{def, spareRetireWait(k)}]
+	s.mu.Unlock()
+	return ok
+}
+
+// hasWait reports whether id is currently tracked in s.waits for zone.
+func (s *Signer) hasWait(zone store.Key, id string) bool {
+	def := defaultZoneKey(zone)
+	s.mu.Lock()
+	_, ok := s.waits[waitKey{def, id}]
+	s.mu.Unlock()
+	return ok
+}
+
+// keyActivelyPublishedInSignedViews reports whether k is published in DNSKEY in curSigned or any
+// actually-signed served view of the same zone (ignoring unsigned initial snapshots loaded by
+// Store.Open before SetSigner, and ignoring withheld snapshots). hasSigned is true iff at least
+// one signed view snapshot was present.
+func keyActivelyPublishedInSignedViews(zone store.Key, k *store.DNSSECKey, curSigned *dns.Zone, all []store.SecureZone) (published, hasSigned bool) {
+	def := defaultZoneKey(zone)
+	if curSigned != nil && signedZone(curSigned) != nil {
+		hasSigned = true
+		if publishesKey(curSigned, k) {
+			return true, true
+		}
+	}
+	for i := range all {
+		v := &all[i]
+		if !v.Key.Zone.Equal(def.Zone) || v.Served == nil || signedZone(v.Served) == nil {
+			continue
+		}
+		hasSigned = true
+		if publishesKey(v.Served, k) {
+			return true, true
+		}
+	}
+	return false, hasSigned
+}
+
+// isDSNoPub reports whether k (a DSRemoved key) was suppressed from DNSKEY publication on this
+// server (tracked persistently in s.waits via dsnopub/<id> so restarts after dsWait is persisted
+// never start publishing k in DNSKEY without pre-signing).
+func (s *Signer) isDSNoPub(zone store.Key, k *store.DNSSECKey) bool {
+	if k == nil {
+		return false
+	}
+	return s.hasWait(zone, dsNoPubWait(k))
+}
+
+// latchDSNoPub persists the dsnopub/<id> suppression marker for a DSRemoved key suppressed from DNSKEY.
+func (s *Signer) latchDSNoPub(zone store.Key, k *store.DNSSECKey) {
+	if k == nil {
+		return
+	}
+	def := defaultZoneKey(zone)
+	wk := waitKey{def, dsNoPubWait(k)}
+	s.mu.Lock()
+	if _, known := s.waits[wk]; !known {
+		s.waits[wk] = wait{unsaved: true}
+	}
+	s.mu.Unlock()
+}
+
+// latchAlgPub records algPubWait(k) as soon as the incoming DNSKEY is published in Step 1 -> Step 2
+// so subsequent edits, remembered-TTL growth, or restarts before the next tend() tick never regress
+// back to Step 1 and withdraw the published DNSKEY.
+func (s *Signer) latchAlgPub(zone store.Key, k *store.DNSSECKey, total time.Duration) {
+	if k == nil {
+		return
+	}
+	def := defaultZoneKey(zone)
+	wk := waitKey{def, algPubWait(k)}
+	s.mu.Lock()
+	if _, known := s.waits[wk]; !known {
+		s.waits[wk] = wait{total: total, unsaved: true}
+	}
+	s.mu.Unlock()
+}
+
+// hadPublishedBeforeRestart reports whether this server's persisted wait state shows k was
+// already published in DNSKEY prior to a restart (spare/<id> without spareret/<id>, algpub/<id>
+// persisted upon entering Step 2, or key/<id> persisted by EnableDNSSEC / same-alg RollDNSSECKey).
+// Always false when spareret/<id> is already present, in Step 1 of Algorithm Rollover (only
+// algsig/<id> exists), and after ImportSnapshot / reset-group.
+func (s *Signer) hadPublishedBeforeRestart(zone store.Key, k *store.DNSSECKey) bool {
+	if k == nil {
+		return false
+	}
+	def := defaultZoneKey(zone)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, withdrawn := s.waits[waitKey{def, spareRetireWait(k)}]; withdrawn {
+		return false
+	}
+	if _, ok := s.waits[waitKey{def, spareWait(k)}]; ok {
+		return true
+	}
+	if _, ok := s.waits[waitKey{def, algPubWait(k)}]; ok {
+		return true
+	}
+	if _, ok := s.waits[waitKey{def, keyWait(k)}]; ok {
+		return true
+	}
+	return false
+}
+
+// keyPublishedInZoneViews reports whether k is currently published in DNSKEY in curSigned or any
+// signed served sibling view of the same zone. When no signed snapshot exists yet (such as during
+// Store.Open -> Signer.Start -> SetSigner on process restart), falls back to persisted pre-restart
+// publication evidence (spare/<id> or algpub/<id>) so Phase A survives both graceful and unclean
+// restarts, while Step 1 crashes and fresh ImportSnapshot / reset-group boots return false.
+func (s *Signer) keyPublishedInZoneViews(zone store.Key, k *store.DNSSECKey, curSigned *dns.Zone, all []store.SecureZone) bool {
+	if all == nil {
+		all = s.store.SecureZones()
+	}
+	if pub, hasSigned := keyActivelyPublishedInSignedViews(zone, k, curSigned, all); hasSigned {
+		return pub
+	}
+	return s.hadPublishedBeforeRestart(zone, k)
+}
+
+// anyViewNotSigned reports whether z or any sibling view of the same zone currently has a signing failure.
+func anyViewNotSigned(all []store.SecureZone, z *store.SecureZone) bool {
+	if z.NotSigned != nil {
+		return true
+	}
+	for i := range all {
+		v := &all[i]
+		if v.Key != z.Key && v.Key.Zone.Equal(z.Key.Zone) && v.NotSigned != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// latchSpareRetire records spareRetireWait(k) with a latched total so subsequent SOA TTL reductions
+// or ConfirmDS/ConfirmDSRemoved transitions never shorten the retire window or re-publish k.
+// Once counting has started (w.elapsed > 0) and mayExpand is false (outside a P2P peer's possible
+// Phase A window and with DNSKEY no longer published), total is never expanded — preventing
+// restarts after an SOA TTL increase from resurrecting a spare.
+func (s *Signer) latchSpareRetire(zone store.Key, k *store.DNSSECKey, total time.Duration, stillPublished, mayExpand bool) {
+	if k == nil {
+		return
+	}
+	def := defaultZoneKey(zone)
+	wk := waitKey{def, spareRetireWait(k)}
+	s.mu.Lock()
+	w, known := s.waits[wk]
+	if !known {
+		w.total = total
+		w.unsaved = true
+		s.waits[wk] = w
+	} else if total > w.total && (mayExpand || (stillPublished && !w.counting && w.elapsed == 0)) {
+		w.total = total
+		w.unsaved = true
+		s.waits[wk] = w
+	}
+	s.mu.Unlock()
+}
+
+// isClusterWithdrawnOutgoing reports whether k is a non-active DSRemoved key known withdrawn across
+// the entire cluster (no peer still publishes k in DNSKEY) or whose private part was permanently
+// lost (lost_private recovery, so no server can sign with k), so it may stop signing once any local
+// retire wait finishes and be excluded from AlgorithmRollover / algRetireWait.
+// On a standalone server (s.group == nil), local spareret/<id> is authoritative; in a P2P group,
+// only replicated DSFact.Withdrawn (or PrivateLost) guarantees no peer still publishes k in DNSKEY.
+func (s *Signer) isClusterWithdrawnOutgoing(zone store.Key, k *store.DNSSECKey) bool {
+	if k == nil || k.DS.State != store.DSRemoved || k.Role == store.KeyActive || k.Role == store.KeyIncoming {
+		return false
+	}
+	if k.DS.Withdrawn || k.PrivateLost {
+		return true
+	}
+	return s.group == nil && s.isSpareWithdrawn(zone, k)
+}
+
+// isOutgoingDNSKEYSuppressed reports whether k (a non-active DSRemoved key) must NOT be published
+// in DNSKEY on this server without pre-signing. When true and !isClusterWithdrawnOutgoing, this
+// server keeps k out of DNSKEY while STILL signing with k through dsWait + algRetireWait so any
+// peer still publishing k in DNSKEY keeps valid cross-node RFC 4035 §2.2 signatures.
+func (s *Signer) isOutgoingDNSKEYSuppressed(zone store.Key, d *store.DNSSEC, k *store.DNSSECKey, curSigned *dns.Zone, all []store.SecureZone) bool {
+	if k == nil || k.DS.State != store.DSRemoved || k.Role == store.KeyActive || k.Role == store.KeyIncoming {
+		return false
+	}
+	if k.DS.Withdrawn || k.PrivateLost || s.isSpareWithdrawn(zone, k) || s.isDSNoPub(zone, k) {
+		return true
+	}
+	if !k.DS.FromSpare {
+		return false
+	}
+	if all == nil {
+		all = s.store.SecureZones()
+	}
+	pubAnyView, hasSigned := keyActivelyPublishedInSignedViews(zone, k, curSigned, all)
+	if hasSigned {
+		return !pubAnyView
+	}
+	def := defaultZoneKey(zone)
+	return !s.hasWait(def, dsWait(k)) && !s.hadPublishedBeforeRestart(def, k)
+}
+
+// spareRetireDone reports whether k has completed its latched TTL_DNSKEY + D_prop signing window
+// after DNSKEY withdrawal.
+func (s *Signer) spareRetireDone(zone store.Key, k *store.DNSSECKey, all []store.SecureZone, extra ...*dns.Zone) bool {
+	def := defaultZoneKey(zone)
+	elapsed, known := s.waitProgress(def, spareRetireWait(k))
+	want := known
+	if want == 0 {
+		want = s.zoneDNSKEYTTL(def, all, extra...) + s.propDelay()
+	}
+	return elapsed >= want
+}
+
+func (s *Signer) spareRetireWaitEntry(def store.Key, k *store.DNSSECKey, all []store.SecureZone, z *store.SecureZone, fallbackTotal time.Duration, mayExpand bool) wait {
+	pub := anyViewPublishesKey(all, z, k)
+	s.mu.Lock()
+	old, known := s.waits[waitKey{def, spareRetireWait(k)}]
+	s.mu.Unlock()
+	total := old.total
+	if !known || pub || mayExpand {
+		total = max(total, fallbackTotal)
+	}
+	return wait{total: total, counting: !pub}
+}
+
+// isAlgRollover reports whether d is actively rolling across algorithms (excluding outgoing keys
+// known withdrawn across the entire cluster before being marked DSRemoved).
+func (s *Signer) isAlgRollover(zone store.Key, d *store.DNSSEC) bool {
+	if d == nil || d.State != store.DNSSECRolling || len(d.Keys) < 2 {
+		return false
+	}
+	inAlg := d.Keys[0].Algorithm
+	for i := range d.Keys[1:] {
+		k := &d.Keys[i+1]
+		if k.Role == store.KeyOutgoing && k.Algorithm != inAlg && !s.isClusterWithdrawnOutgoing(zone, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// isAlgRolloverLocked is like isAlgRollover, assuming s.mu is already held and def is the default zone key.
+func (s *Signer) isAlgRolloverLocked(def store.Key, d *store.DNSSEC) bool {
+	if d == nil || d.State != store.DNSSECRolling || len(d.Keys) < 2 {
+		return false
+	}
+	inAlg := d.Keys[0].Algorithm
+	for i := range d.Keys[1:] {
+		k := &d.Keys[i+1]
+		if k.Role != store.KeyOutgoing || k.Algorithm == inAlg {
+			continue
+		}
+		if k.DS.State == store.DSRemoved {
+			if k.DS.Withdrawn || k.PrivateLost {
+				continue
+			}
+			if s.group == nil {
+				if _, withdrawn := s.waits[waitKey{def, spareRetireWait(k)}]; withdrawn {
+					continue
+				}
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // dsWaitTotal returns how long wait_ds_ttl lasts for a key whose DS was confirmed removed.
 // During disabling, resolvers may still hold DNSKEY records for the SOA TTL (current or remembered).
 // During key/algorithm rollover (RFC 6781 / RFC 7583), I_ret = TTL_DS + D_prop (specs/006).
-func (s *Signer) dsWaitTotal(zone store.Key, d *store.DNSSEC, k *store.DNSSECKey, served *dns.Zone) time.Duration {
+func (s *Signer) dsWaitTotal(zone store.Key, d *store.DNSSEC, k *store.DNSSECKey, all []store.SecureZone, extra ...*dns.Zone) time.Duration {
 	zone = defaultZoneKey(zone)
 	fact := k.DS
 	if d != nil && d.State == store.DNSSECDisabling {
-		_, remSOA := s.store.RememberedTTL(zone)
-		var curSOA uint32
-		if served != nil {
-			curSOA = min(soaTTL(served), dnssec.MaxTTL)
-		}
-		return duration(fact.TTL) + max(duration(fact.KeyTTL), duration(curSOA), remSOA)
+		return duration(fact.TTL) + max(duration(fact.KeyTTL), s.zoneDNSKEYTTL(zone, all, extra...))
 	}
 	if d != nil && d.State == store.DNSSECRolling {
 		return fact.Lasts() + s.propDelay()
@@ -130,26 +457,31 @@ func (s *Signer) dsWaitTotal(zone store.Key, d *store.DNSSEC, k *store.DNSSECKey
 }
 
 // algSigDone reports whether step 1 (pre-signing with the new algorithm before publishing its DNSKEY)
-// has completed for k.
+// has completed for k across the default zone and every named view on this server and all peers.
 func (s *Signer) algSigDone(zone store.Key, d *store.DNSSEC, k *store.DNSSECKey) bool {
 	def := defaultZoneKey(zone)
-	if s.isShown(def, k) {
+	if s.isShown(def, k) || s.hasWait(def, algPubWait(k)) {
 		return true
 	}
 	elapsed, total := s.waitProgress(def, algSigWait(k))
 	want := max(duration(k.ZoneTTL)+s.propDelay(), total)
 	if s.group != nil {
 		elapsed = min(elapsed, s.group.Served(def, k.ID))
+		for _, v := range s.store.SecureZones() {
+			if v.Key.View != "" && v.Key.Zone.Equal(def.Zone) {
+				elapsed = min(elapsed, s.group.Served(v.Key, k.ID))
+			}
+		}
 	}
 	return elapsed >= want
 }
 
 // dsRetireReady reports whether step 3 (wait_ds_ttl = TTL_DS + D_prop) has completed for outgoing key k,
 // authorizing withdrawal of the old DNSKEY in step 4 of Algorithm Rollover (RFC 6781 §4.1.4).
-func (s *Signer) dsRetireReady(zone store.Key, d *store.DNSSEC, k *store.DNSSECKey, served *dns.Zone) bool {
+func (s *Signer) dsRetireReady(zone store.Key, d *store.DNSSEC, k *store.DNSSECKey, all []store.SecureZone, extra ...*dns.Zone) bool {
 	def := defaultZoneKey(zone)
 	elapsed, known := s.waitProgress(def, dsWait(k))
-	total := max(s.dsWaitTotal(def, d, k, served), known)
+	total := max(s.dsWaitTotal(def, d, k, all, extra...), known)
 	return elapsed >= total
 }
 
@@ -214,6 +546,102 @@ func allViewsUnpublishedKey(all []store.SecureZone, z *store.SecureZone, k *stor
 	return true
 }
 
+// anyViewPublishesKey reports whether z or any sibling view of the same zone currently publishes k in DNSKEY.
+func anyViewPublishesKey(all []store.SecureZone, z *store.SecureZone, k *store.DNSSECKey) bool {
+	if publishesKey(z.Served, k) {
+		return true
+	}
+	for i := range all {
+		v := &all[i]
+		if v.Key != z.Key && v.Key.Zone.Equal(z.Key.Zone) && publishesKey(v.Served, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasPublishedNonSpareAlgorithm reports whether d has any non-spare key with algorithm alg
+// whose DNSKEY is currently eligible for publication (excluding incoming keys still in
+// Step 1 wait_alg_sig, outgoing keys already withdrawn in Step 4 wait_alg_retire, and
+// previously withdrawn spares later marked DSRemoved).
+func (s *Signer) hasPublishedNonSpareAlgorithm(zone store.Key, d *store.DNSSEC, alg uint8, all []store.SecureZone, extra ...*dns.Zone) bool {
+	if d == nil {
+		return false
+	}
+	algRoll := s.isAlgRollover(zone, d)
+	for i := range d.Keys {
+		k := &d.Keys[i]
+		if k.Role == store.KeySpare || k.Algorithm != alg {
+			continue
+		}
+		if s.isOutgoingDNSKEYSuppressed(zone, d, k, nil, all) {
+			continue
+		}
+		if algRoll {
+			if d.Step == store.StepReplaceDS && i == 0 && !s.algSigDone(zone, d, k) {
+				continue
+			}
+			if d.Step == store.StepWaitDS && k.Role == store.KeyOutgoing && k.DS.State == store.DSRemoved &&
+				k.Algorithm != d.Keys[0].Algorithm && s.dsRetireReady(zone, d, k, all, extra...) {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// isDiffAlgSpare reports whether k is a spare key whose algorithm is not currently published
+// by any non-spare key (outside awaitingFirstDS). Per RFC 4035 §2.2 / RFC 6781 §4.1.4,
+// such a key must never remain published without signing; if its DS was already shown it stays
+// published and signing during spareSignDuration, then withdraws DNSKEY first and retains RRSIGs
+// through a latched TTL_DNSKEY + D_prop window.
+func (s *Signer) isDiffAlgSpare(zone store.Key, d *store.DNSSEC, k *store.DNSSECKey, all []store.SecureZone, extra ...*dns.Zone) bool {
+	return k != nil && k.Role == store.KeySpare &&
+		!awaitingFirstDS(d) &&
+		!s.hasPublishedNonSpareAlgorithm(zone, d, k.Algorithm, all, extra...)
+}
+
+// diffAlgSpareNeedsDNSKEY reports whether a different-algorithm spare key k must still keep its
+// DNSKEY published (and signing) because its DS may still be cached by resolvers (specs/006).
+// Local DS display (isShown) always takes precedence. In a P2P group (s.group != nil), if this
+// node already published k (or persisted pre-restart publication evidence without withdrawing k),
+// it stays in Phase A through spareSignDuration(d).
+func (s *Signer) diffAlgSpareNeedsDNSKEY(zone store.Key, d *store.DNSSEC, k *store.DNSSECKey, currentlyPublished bool) bool {
+	if k == nil || k.Role != store.KeySpare || s.isSpareWithdrawn(zone, k) {
+		return false
+	}
+	def := defaultZoneKey(zone)
+	if s.waited(def, spareWait(k)) >= spareSignDuration(d) {
+		return false
+	}
+	if s.isShown(def, k) {
+		return true
+	}
+	if s.group != nil && currentlyPublished {
+		return true
+	}
+	return false
+}
+
+// peerMayBeInPhaseA reports whether in a P2P group another peer may still be publishing spare k
+// in Phase A (so an unpublished peer must cover spareSignDuration + TTL_DNSKEY + D_prop and track
+// any SOA TTL increase during Phase A).
+func (s *Signer) peerMayBeInPhaseA(zone store.Key, d *store.DNSSEC, k *store.DNSSECKey, curPublished bool) bool {
+	return s.group != nil && k != nil && k.Role == store.KeySpare && !curPublished &&
+		s.waited(defaultZoneKey(zone), spareWait(k)) < spareSignDuration(d)
+}
+
+// spareRetireTotal returns the initial or expanded duration for a different-algorithm spare key k's
+// retire wait. In a P2P group while another peer may still be in Phase A, cover
+// spareSignDuration(d) + TTL_DNSKEY + D_prop while keeping k unpublished in DNSKEY.
+func (s *Signer) spareRetireTotal(zone store.Key, d *store.DNSSEC, k *store.DNSSECKey, baseRetire time.Duration, curPublished bool) time.Duration {
+	if s.peerMayBeInPhaseA(zone, d, k, curPublished) {
+		return spareSignDuration(d) + baseRetire
+	}
+	return baseRetire
+}
+
 // waitsOf returns what a zone waits for.
 //
 // For the DS of a key, the time counts from when this server knew that its removal was confirmed. For what the zone
@@ -222,42 +650,68 @@ func allViewsUnpublishedKey(all []store.SecureZone, z *store.SecureZone, k *stor
 func (s *Signer) waitsOf(z *store.SecureZone, all []store.SecureZone) map[string]wait {
 	waits := map[string]wait{}
 	def := defaultZoneKey(z.Key)
-	remZone, remSOA := s.store.RememberedTTL(def)
+	remZone, _ := s.store.RememberedTTL(def)
 	for i := range all {
 		if all[i].Key.View != "" && all[i].Key.Zone.Equal(def.Zone) {
-			vz, vs := s.store.RememberedTTL(all[i].Key)
+			vz, _ := s.store.RememberedTTL(all[i].Key)
 			remZone = max(remZone, vz)
-			remSOA = max(remSOA, vs)
 		}
 	}
-	dnskeyTTL := max(s.dnskeyTTLOf(def, z.Served), remSOA)
+	dnskeyTTL := s.zoneDNSKEYTTL(def, all, z.Served)
 	prop := s.propDelay()
-	algRoll := z.DNSSEC.AlgorithmRollover()
-	spareTotal := max(spareKept, spareSignDuration(&z.DNSSEC))
+	algRoll := s.isAlgRollover(def, &z.DNSSEC)
 	for i := range z.DNSSEC.Keys {
 		k := &z.DNSSEC.Keys[i]
 		switch {
 		case k.DS.State == store.DSRemoved:
-			waits[dsWait(k)] = wait{total: s.dsWaitTotal(z.Key, &z.DNSSEC, k, z.Served), counting: true}
-			if algRoll && k.Role == store.KeyOutgoing && k.Algorithm != z.DNSSEC.Keys[0].Algorithm {
+			waits[dsWait(k)] = wait{total: s.dsWaitTotal(z.Key, &z.DNSSEC, k, all, z.Served), counting: true}
+			if !k.PrivateLost && (s.isSpareWithdrawn(def, k) || (k.DS.Withdrawn && (anyViewPublishesKey(all, z, k) || s.hadPublishedBeforeRestart(def, k)))) {
+				waits[spareRetireWait(k)] = s.spareRetireWaitEntry(def, k, all, z, dnskeyTTL+prop, false)
+			}
+			if !k.DS.Withdrawn && !k.PrivateLost && s.isOutgoingDNSKEYSuppressed(def, &z.DNSSEC, k, z.Served, all) {
+				waits[dsNoPubWait(k)] = wait{}
+			}
+			if !s.isClusterWithdrawnOutgoing(def, k) && algRoll && k.Role == store.KeyOutgoing && k.Algorithm != z.DNSSEC.Keys[0].Algorithm {
 				waits[algRetireWait(k)] = wait{
 					total:    dnskeyTTL + prop,
-					counting: s.dsRetireReady(def, &z.DNSSEC, k, z.Served) && allViewsUnpublishedKey(all, z, k),
+					counting: s.dsRetireReady(def, &z.DNSSEC, k, all, z.Served) && allViewsUnpublishedKey(all, z, k),
 				}
 			}
 		case k.Role == store.KeySpare:
-			waits[spareWait(k)] = wait{total: spareTotal, counting: true}
+			if awaitingFirstDS(&z.DNSSEC) {
+				waits[spareWait(k)] = wait{total: max(spareKept, spareSignDuration(&z.DNSSEC)), counting: false}
+				continue
+			}
+			waits[spareWait(k)] = wait{total: max(spareKept, spareSignDuration(&z.DNSSEC)), counting: true}
+			curPub := s.keyPublishedInZoneViews(def, k, z.Served, all)
+			if (s.isSpareWithdrawn(def, k) || s.isDiffAlgSpare(def, &z.DNSSEC, k, all, z.Served)) &&
+				!s.diffAlgSpareNeedsDNSKEY(def, &z.DNSSEC, k, curPub) {
+				retTotal := s.spareRetireTotal(def, &z.DNSSEC, k, dnskeyTTL+prop, curPub)
+				mayExpand := s.peerMayBeInPhaseA(def, &z.DNSSEC, k, curPub)
+				waits[spareRetireWait(k)] = s.spareRetireWaitEntry(def, k, all, z, retTotal, mayExpand)
+			}
 		}
 	}
 	if waitsForZone(&z.DNSSEC) {
 		k := &z.DNSSEC.Keys[0]
 		if algRoll {
 			// RFC 6781 §4.1.4 step 1: pre-sign without publishing new DNSKEY for I_sig = TTL_max + D_prop.
-			sigTotal := max(duration(k.ZoneTTL), remZone) + prop
+			// Once step 1 has completed (including latched algPubWait across P2P restarts) or any
+			// view already publishes the incoming DNSKEY, never inflate sigTotal with later remZone
+			// growth or freeze algPubWait counting.
+			sigDone := s.algSigDone(def, &z.DNSSEC, k) || anyViewPublishesKey(all, z, k)
+			sigTotal := duration(k.ZoneTTL) + prop
+			if !sigDone {
+				sigTotal = max(sigTotal, remZone+prop)
+			}
 			waits[algSigWait(k)] = wait{total: sigTotal, counting: allViewsSignWith(all, z, k)}
-			// RFC 6781 §4.1.4 step 2: publish new DNSKEY and wait I_pub = TTL_DNSKEY + D_prop.
-			pubCounting := s.algSigDone(def, &z.DNSSEC, k) && allViewsSignWith(all, z, k) && allViewsPublishKey(all, z, k)
-			waits[algPubWait(k)] = wait{total: dnskeyTTL + prop, counting: pubCounting}
+			// RFC 6781 §4.1.4 step 2: create/persist algPubWait only once step 1 actually completes
+			// (or DNSKEY is already published), and preserve an existing algPubWait across P2P
+			// restarts where Group.Served resets to 0 in memory before peers reconnect.
+			if sigDone {
+				pubCounting := allViewsSignWith(all, z, k) && allViewsPublishKey(all, z, k)
+				waits[algPubWait(k)] = wait{total: dnskeyTTL + prop, counting: pubCounting}
+			}
 		} else {
 			total := max(duration(k.ZoneTTL), remZone)
 			if z.DNSSEC.State == store.DNSSECRolling {
@@ -406,7 +860,7 @@ func (s *Signer) tend(ctx context.Context) {
 		// Algorithm Rollover automatic phase transitions (RFC 6781 §4.1.4):
 		//  - Step 1 -> Step 2: once pre-sign wait finishes, resign to publish the incoming DNSKEY.
 		//  - Step 3 -> Step 4: once DS TTL wait finishes, resign to withdraw the outgoing DNSKEY while keeping its RRSIGs.
-		if z.NotSigned == nil && z.DNSSEC.AlgorithmRollover() {
+		if z.NotSigned == nil && s.isAlgRollover(def, &z.DNSSEC) {
 			if z.DNSSEC.Step == store.StepReplaceDS {
 				in := &z.DNSSEC.Keys[0]
 				if s.algSigDone(def, &z.DNSSEC, in) && !publishesKey(z.Served, in) {
@@ -419,8 +873,9 @@ func (s *Signer) tend(ctx context.Context) {
 				for j := range z.DNSSEC.Keys[1:] {
 					old := &z.DNSSEC.Keys[j+1]
 					if old.Role == store.KeyOutgoing && old.DS.State == store.DSRemoved &&
+						!s.isClusterWithdrawnOutgoing(def, old) &&
 						old.Algorithm != z.DNSSEC.Keys[0].Algorithm &&
-						s.dsRetireReady(def, &z.DNSSEC, old, z.Served) && publishesKey(z.Served, old) {
+						s.dsRetireReady(def, &z.DNSSEC, old, zones) && publishesKey(z.Served, old) {
 						needRetire = true
 						break
 					}
@@ -431,9 +886,33 @@ func (s *Signer) tend(ctx context.Context) {
 				}
 			}
 		}
-		// A spare key that has signed for long enough (resign both default zone and named views).
+		// A spare key (or previously withdrawn spare marked DSRemoved) that needs DNSKEY withdrawal
+		// or has finished its signing window (resign both default zone and named views).
 		for j := range z.DNSSEC.Keys {
-			if k := &z.DNSSEC.Keys[j]; k.Role == store.KeySpare && z.NotSigned == nil && signsWith(z.Served, k) && !s.spareSigns(def, &z.DNSSEC, k) {
+			k := &z.DNSSEC.Keys[j]
+			if z.NotSigned != nil {
+				continue
+			}
+			needResign := false
+			switch {
+			case k.Role == store.KeySpare:
+				curPub := s.keyPublishedInZoneViews(def, k, z.Served, zones)
+				if signsWith(z.Served, k) && !s.spareSignsFor(def, &z.DNSSEC, k, curPub, zones) {
+					needResign = true
+				} else if (s.isSpareWithdrawn(def, k) || s.isDiffAlgSpare(def, &z.DNSSEC, k, zones)) &&
+					!s.diffAlgSpareNeedsDNSKEY(def, &z.DNSSEC, k, curPub) && publishesKey(z.Served, k) {
+					needResign = true
+				}
+			case s.isClusterWithdrawnOutgoing(def, k):
+				if publishesKey(z.Served, k) || (signsWith(z.Served, k) && (k.PrivateLost || !s.isSpareWithdrawn(def, k) || s.spareRetireDone(def, k, zones))) {
+					needResign = true
+				}
+			case s.isOutgoingDNSKEYSuppressed(def, &z.DNSSEC, k, z.Served, zones):
+				if publishesKey(z.Served, k) {
+					needResign = true
+				}
+			}
+			if needResign {
 				s.resign(ctx, z.Key)
 				break
 			}
@@ -446,11 +925,13 @@ func (s *Signer) tend(ctx context.Context) {
 func (s *Signer) count(zones []store.SecureZone) (changed, going bool) {
 	now := s.tuning.running()
 	zoneWaits := make([]map[string]wait, len(zones))
+	zoneAlgRoll := make([]bool, len(zones))
 	for i := range zones {
 		if zones[i].Key.View != "" {
 			continue
 		}
 		zoneWaits[i] = s.waitsOf(&zones[i], zones)
+		zoneAlgRoll[i] = s.isAlgRollover(zones[i].Key, &zones[i].DNSSEC)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -469,7 +950,7 @@ func (s *Signer) count(zones []store.SecureZone) (changed, going bool) {
 				liveShown[sk] = true
 			}
 		}
-		algRoll := z.DNSSEC.AlgorithmRollover()
+		algRoll := zoneAlgRoll[i]
 		for id, w := range zoneWaits[i] {
 			k := waitKey{z.Key, id}
 			old, known := s.waits[k]
@@ -481,7 +962,9 @@ func (s *Signer) count(zones []store.SecureZone) (changed, going bool) {
 			uncovTarget := ""
 			if waitsForZone(&z.DNSSEC) {
 				if algRoll {
-					uncovTarget = algSigWait(&z.DNSSEC.Keys[0])
+					if _, done := zoneWaits[i][algPubWait(&z.DNSSEC.Keys[0])]; !done {
+						uncovTarget = algSigWait(&z.DNSSEC.Keys[0])
+					}
 				} else {
 					uncovTarget = keyWait(&z.DNSSEC.Keys[0])
 				}
@@ -494,7 +977,7 @@ func (s *Signer) count(zones []store.SecureZone) (changed, going bool) {
 				w.elapsed, w.total = 0, max(w.total, ttl+extra)
 				changed = true
 			}
-			changed = changed || !known
+			changed = changed || !known || old.unsaved || w.total != old.total
 			going = going || (old.counting || w.counting) && w.elapsed < w.total
 			next[k] = w
 		}
@@ -506,6 +989,64 @@ func (s *Signer) count(zones []store.SecureZone) (changed, going bool) {
 		}
 		if cur, err := s.store.SecureZone(sk.zone); err == nil && slices.ContainsFunc(cur.DNSSEC.Keys, func(k store.DNSSECKey) bool { return k.ID == sk.id }) {
 			liveShown[sk] = true
+		}
+	}
+	// Keep any spareRetireWait or spareWait created concurrently after zones was snapshotted, as long
+	// as the key still exists in the store in the corresponding role (protects Phase A and latched
+	// retire windows from being erased by a concurrent tend() with a stale SecureZones snapshot).
+	for wk, old := range s.waits {
+		if _, kept := next[wk]; kept || wk.zone.View != "" {
+			continue
+		}
+		if id, ok := strings.CutPrefix(wk.id, "spareret/"); ok {
+			if cur, err := s.store.SecureZone(wk.zone); err == nil && slices.ContainsFunc(cur.DNSSEC.Keys, func(k store.DNSSECKey) bool {
+				return k.ID == id && !k.PrivateLost && (k.Role == store.KeySpare || (k.DS.State == store.DSRemoved && k.Role != store.KeyActive && k.Role != store.KeyIncoming))
+			}) {
+				if old.unsaved {
+					changed = true
+					old.unsaved = false
+				}
+				going = going || (old.counting && old.elapsed < old.total)
+				next[wk] = old
+			}
+			continue
+		}
+		if id, ok := strings.CutPrefix(wk.id, "spare/"); ok {
+			if cur, err := s.store.SecureZone(wk.zone); err == nil && slices.ContainsFunc(cur.DNSSEC.Keys, func(k store.DNSSECKey) bool {
+				return k.ID == id && k.Role == store.KeySpare
+			}) {
+				if old.unsaved {
+					changed = true
+					old.unsaved = false
+				}
+				going = going || (old.counting && old.elapsed < old.total)
+				next[wk] = old
+			}
+			continue
+		}
+		if id, ok := strings.CutPrefix(wk.id, "dsnopub/"); ok {
+			if cur, err := s.store.SecureZone(wk.zone); err == nil && slices.ContainsFunc(cur.DNSSEC.Keys, func(k store.DNSSECKey) bool {
+				return k.ID == id && k.DS.State == store.DSRemoved && k.Role != store.KeyActive && k.Role != store.KeyIncoming
+			}) {
+				if old.unsaved {
+					changed = true
+					old.unsaved = false
+				}
+				next[wk] = old
+			}
+			continue
+		}
+		if id, ok := strings.CutPrefix(wk.id, "algpub/"); ok {
+			if cur, err := s.store.SecureZone(wk.zone); err == nil &&
+				waitsForZone(&cur.DNSSEC) && s.isAlgRolloverLocked(wk.zone, &cur.DNSSEC) &&
+				len(cur.DNSSEC.Keys) > 0 && cur.DNSSEC.Keys[0].ID == id {
+				if old.unsaved {
+					changed = true
+					old.unsaved = false
+				}
+				going = going || (old.counting && old.elapsed < old.total)
+				next[wk] = old
+			}
 		}
 	}
 	clear(s.uncovered)
@@ -564,47 +1105,61 @@ func (s *Signer) fail(zone store.Key, text string, err error) {
 	s.log.Log(log.TypeService, log.LevelError, text, fields...)
 }
 
-// spareSigns reports whether a spare key still has to sign. While the zone waits for its first DS, one of any of
-// its keys may be on the way to the registrar.
-func (s *Signer) spareSigns(zone store.Key, d *store.DNSSEC, k *store.DNSSECKey) bool {
-	if d != nil && d.State == store.DNSSECAwaitingDS {
+// spareSignsFor reports whether a spare key still has to sign.
+// While awaiting the first DS (including disabling/remove_ds entered from awaiting_ds), any of
+// the zone's keys may have its DS at the registrar. For a different-algorithm spare (or an already
+// withdrawn spare), it signs throughout Phase A (while a DS may be cached) and throughout
+// Phase B (until its latched TTL_DNSKEY + D_prop retire wait completes).
+func (s *Signer) spareSignsFor(zone store.Key, d *store.DNSSEC, k *store.DNSSECKey, currentlyPublished bool, all []store.SecureZone, extra ...*dns.Zone) bool {
+	if awaitingFirstDS(d) {
 		return true
 	}
-	return s.waited(defaultZoneKey(zone), spareWait(k)) < spareSignDuration(d)
+	def := defaultZoneKey(zone)
+	if s.isSpareWithdrawn(def, k) || s.isDiffAlgSpare(def, d, k, all, extra...) {
+		if s.diffAlgSpareNeedsDNSKEY(def, d, k, currentlyPublished) {
+			return true
+		}
+		return !s.spareRetireDone(def, k, all, extra...)
+	}
+	return s.waited(def, spareWait(k)) < spareSignDuration(d)
 }
 
 func (s *Signer) waitStepAt(z *store.SecureZone, run time.Duration) (step Step, left time.Duration, counting bool) {
 	def := defaultZoneKey(z.Key)
-	algRoll := z.DNSSEC.AlgorithmRollover()
+	algRoll := s.isAlgRollover(def, &z.DNSSEC)
 	if waitsForZone(&z.DNSSEC) {
 		k := &z.DNSSEC.Keys[0]
 		all := s.store.SecureZones()
 		waits := s.waitsOf(z, all)
 		if algRoll {
-			// Step 1: pre-sign wait (wait_alg_sig)
-			ws := waits[algSigWait(k)]
-			s.mu.Lock()
-			known := s.waits[waitKey{def, algSigWait(k)}]
-			extra := max(0, run-s.counted)
-			ttl, again := s.uncovered[def]
-			s.mu.Unlock()
-			total, elapsed := max(ws.total, known.total, ttl+s.propDelay()), known.elapsed
-			if known.counting {
-				elapsed += extra
-			}
-			if again {
-				elapsed = 0
-			}
-			if s.group != nil {
-				elapsed = min(elapsed, s.group.Served(def, k.ID))
-				for i := range all {
-					if all[i].Key.View != "" && all[i].Key.Zone.Equal(def.Zone) {
-						elapsed = min(elapsed, s.group.Served(all[i].Key, k.ID))
+			// Step 1: pre-sign wait (wait_alg_sig). Once step 1 has completed and DNSKEY
+			// publication has begun (latched in algPubWait, already published in any view, or
+			// DS already shown), never regress back to StepWaitAlgSig.
+			if !s.isShown(def, k) && !s.hasWait(def, algPubWait(k)) && !anyViewPublishesKey(all, z, k) {
+				ws := waits[algSigWait(k)]
+				s.mu.Lock()
+				known := s.waits[waitKey{def, algSigWait(k)}]
+				extra := max(0, run-s.counted)
+				ttl, again := s.uncovered[def]
+				s.mu.Unlock()
+				total, elapsed := max(ws.total, known.total, ttl+s.propDelay()), known.elapsed
+				if known.counting {
+					elapsed += extra
+				}
+				if again {
+					elapsed = 0
+				}
+				if s.group != nil {
+					elapsed = min(elapsed, s.group.Served(def, k.ID))
+					for i := range all {
+						if all[i].Key.View != "" && all[i].Key.Zone.Equal(def.Zone) {
+							elapsed = min(elapsed, s.group.Served(all[i].Key, k.ID))
+						}
 					}
 				}
-			}
-			if elapsed < total {
-				return StepWaitAlgSig, total - elapsed, ws.counting
+				if elapsed < total {
+					return StepWaitAlgSig, total - elapsed, ws.counting
+				}
 			}
 			// Step 2: DNSKEY publication wait (wait_zone_ttl)
 			wp := waits[algPubWait(k)]
@@ -612,9 +1167,17 @@ func (s *Signer) waitStepAt(z *store.SecureZone, run time.Duration) (step Step, 
 			knownPub := s.waits[waitKey{def, algPubWait(k)}]
 			extraPub := max(0, run-s.counted)
 			s.mu.Unlock()
-			pubTotal, pubElapsed := max(wp.total, knownPub.total), knownPub.elapsed
+			pubTotal, pubElapsed := max(wp.total, knownPub.total, s.zoneDNSKEYTTL(def, all, z.Served)+s.propDelay()), knownPub.elapsed
 			if knownPub.counting {
 				pubElapsed += extraPub
+			}
+			if s.group != nil {
+				pubElapsed = min(pubElapsed, s.group.Published(def, k.ID))
+				for i := range all {
+					if all[i].Key.View != "" && all[i].Key.Zone.Equal(def.Zone) {
+						pubElapsed = min(pubElapsed, s.group.Published(all[i].Key, k.ID))
+					}
+				}
 			}
 			if pubElapsed < pubTotal || !wp.counting {
 				return StepWaitZone, max(0, pubTotal-pubElapsed), wp.counting
@@ -651,11 +1214,26 @@ func (s *Signer) waitStepAt(z *store.SecureZone, run time.Duration) (step Step, 
 	}
 	if z.DNSSEC.Step == store.StepWaitDS {
 		dsLeft := s.leftOfDSAt(z, run)
-		if dsLeft > 0 || !algRoll {
+		if dsLeft > 0 {
 			return StepWaitDS, max(0, dsLeft), true
 		}
-		retLeft, retCounting := s.leftOfAlgRetireAt(z, run)
-		return StepWaitAlgRetire, max(0, retLeft), retCounting
+		disablingNotSigned := z.DNSSEC.State == store.DNSSECDisabling && anyViewNotSigned(s.store.SecureZones(), z)
+		if algRoll {
+			retLeft, retCounting := s.leftOfAlgRetireAt(z, run)
+			if !disablingNotSigned {
+				if sRetLeft, sRetCounting, has := s.leftOfRemovedSpareRetireAt(z, run); has {
+					retLeft = max(retLeft, sRetLeft)
+					retCounting = retCounting && sRetCounting
+				}
+			}
+			return StepWaitAlgRetire, max(0, retLeft), retCounting
+		}
+		if !disablingNotSigned {
+			if sRetLeft, sRetCounting, has := s.leftOfRemovedSpareRetireAt(z, run); has && (sRetLeft > 0 || !sRetCounting) {
+				return StepWaitAlgRetire, max(0, sRetLeft), sRetCounting
+			}
+		}
+		return StepWaitDS, 0, true
 	}
 	return Step(z.DNSSEC.Step), 0, true
 }
@@ -665,7 +1243,7 @@ func (s *Signer) waitStepAt(z *store.SecureZone, run time.Duration) (step Step, 
 func (s *Signer) leftOfDSAt(z *store.SecureZone, run time.Duration) time.Duration {
 	def := defaultZoneKey(z.Key)
 	left := time.Duration(math.MinInt64)
-	waits := s.waitsOf(z, nil)
+	waits := s.waitsOf(z, s.store.SecureZones())
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	extra := max(0, run-s.counted)
@@ -681,37 +1259,122 @@ func (s *Signer) leftOfDSAt(z *store.SecureZone, run time.Duration) time.Duratio
 }
 
 // leftOfAlgRetireAt returns how long step 4 (retaining old-algorithm signatures after withdrawing the old DNSKEY)
-// still has to wait at monotonic instant run, or <= 0 once finished.
+// still has to wait at monotonic instant run across this server and all peers in all views, or <= 0 once finished.
 func (s *Signer) leftOfAlgRetireAt(z *store.SecureZone, run time.Duration) (left time.Duration, counting bool) {
 	def := defaultZoneKey(z.Key)
 	all := s.store.SecureZones()
 	waits := s.waitsOf(z, all)
-	left = time.Duration(math.MinInt64)
-	counting = true
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	extra := max(0, run-s.counted)
+	type retireEntry struct {
+		key      *store.DNSSECKey
+		w, known wait
+	}
+	var entries []retireEntry
 	inAlg := z.DNSSEC.Keys[0].Algorithm
+	s.mu.Lock()
+	extra := max(0, run-s.counted)
 	for _, k := range removedKeys(&z.DNSSEC) {
-		if k.Algorithm == inAlg {
+		if k.Algorithm == inAlg || k.DS.Withdrawn || k.PrivateLost {
 			continue
 		}
+		if s.group == nil {
+			if _, withdrawn := s.waits[waitKey{def, spareRetireWait(k)}]; withdrawn {
+				continue
+			}
+		}
 		id := algRetireWait(k)
-		w := waits[id]
-		known := s.waits[waitKey{def, id}]
-		elapsed := known.elapsed
-		if known.counting {
-			elapsed += extra
-		}
-		if !w.counting {
-			counting = false
-		}
-		left = max(left, max(w.total, known.total)-elapsed)
+		entries = append(entries, retireEntry{key: k, w: waits[id], known: s.waits[waitKey{def, id}]})
 	}
-	if left == time.Duration(math.MinInt64) {
+	s.mu.Unlock()
+
+	if len(entries) == 0 {
 		return 0, true
 	}
+	left = time.Duration(math.MinInt64)
+	counting = true
+	for _, e := range entries {
+		elapsed := e.known.elapsed
+		if e.known.counting {
+			elapsed += extra
+		}
+		if s.group != nil {
+			elapsed = min(elapsed, s.group.Unpublished(def, e.key.ID, e.key.Version))
+			for i := range all {
+				if all[i].Key.View != "" && all[i].Key.Zone.Equal(def.Zone) {
+					elapsed = min(elapsed, s.group.Unpublished(all[i].Key, e.key.ID, e.key.Version))
+				}
+			}
+		}
+		if !e.w.counting {
+			counting = false
+		}
+		left = max(left, max(e.w.total, e.known.total)-elapsed)
+	}
 	return left, counting
+}
+
+// leftOfRemovedSpareRetireAt returns remaining spareRetireWait time across removed keys that were
+// already withdrawn as different-algorithm spares prior to ConfirmDS / ConfirmDSRemoved, as well
+// as P2P Group.Unpublished time for cluster-withdrawn different-algorithm removed keys even on
+// nodes without local spareRetireWait state (e.g. after ImportSnapshot or reset-group).
+func (s *Signer) leftOfRemovedSpareRetireAt(z *store.SecureZone, run time.Duration) (left time.Duration, counting, has bool) {
+	def := defaultZoneKey(z.Key)
+	all := s.store.SecureZones()
+	waits := s.waitsOf(z, all)
+	type spareEntry struct {
+		key      *store.DNSSECKey
+		w, known wait
+		hasLocal bool
+	}
+	var entries []spareEntry
+	var inAlg uint8
+	if len(z.DNSSEC.Keys) > 0 {
+		inAlg = z.DNSSEC.Keys[0].Algorithm
+	}
+	s.mu.Lock()
+	extra := max(0, run-s.counted)
+	for _, k := range removedKeys(&z.DNSSEC) {
+		if k.Role == store.KeyActive || k.Role == store.KeyIncoming || k.PrivateLost {
+			continue
+		}
+		id := spareRetireWait(k)
+		known, withdrawn := s.waits[waitKey{def, id}]
+		peerWithdrawn := s.group != nil && len(z.DNSSEC.Keys) > 0 && k.DS.Withdrawn && k.Algorithm != inAlg
+		if !withdrawn && !peerWithdrawn {
+			continue
+		}
+		entries = append(entries, spareEntry{key: k, w: waits[id], known: known, hasLocal: withdrawn})
+	}
+	s.mu.Unlock()
+
+	if len(entries) == 0 {
+		return 0, true, false
+	}
+	left = time.Duration(math.MinInt64)
+	counting = true
+	peerNeed := s.zoneDNSKEYTTL(def, all, z.Served) + s.propDelay()
+	for _, e := range entries {
+		if e.hasLocal {
+			elapsed := e.known.elapsed
+			if e.known.counting {
+				elapsed += extra
+			}
+			if !e.w.counting {
+				counting = false
+			}
+			localLeft := max(e.w.total, e.known.total) - elapsed
+			left = max(left, localLeft)
+		}
+		if s.group != nil {
+			peerUnpub := s.group.Unpublished(def, e.key.ID, e.key.Version)
+			for i := range all {
+				if all[i].Key.View != "" && all[i].Key.Zone.Equal(def.Zone) {
+					peerUnpub = min(peerUnpub, s.group.Unpublished(all[i].Key, e.key.ID, e.key.Version))
+				}
+			}
+			left = max(left, peerNeed-peerUnpub)
+		}
+	}
+	return left, counting, true
 }
 
 // untilOf projects left at monotonic instant run onto wall clock time without jitter between
@@ -762,29 +1425,73 @@ func (s *Signer) finishable(z *store.SecureZone, all []store.SecureZone) (ok boo
 		if d.State != store.DNSSECDisabling && !allViewsSignWith(all, z, &d.Keys[0]) {
 			return false, nil
 		}
-		if d.AlgorithmRollover() {
+		if s.isAlgRollover(z.Key, d) {
 			retLeft, retCounting := s.leftOfAlgRetireAt(z, run)
 			if !retCounting {
 				return false, nil
 			}
 			since = min(since, -retLeft)
 		}
+		if d.State != store.DNSSECDisabling || !anyViewNotSigned(all, z) {
+			if sRetLeft, sRetCounting, has := s.leftOfRemovedSpareRetireAt(z, run); has {
+				if !sRetCounting {
+					return false, nil
+				}
+				since = min(since, -sRetLeft)
+			}
+		}
 		return since >= 0 && (s.group == nil || s.group.Received(since)), nil
 	}
-	spareTotal := max(spareKept, spareSignDuration(d))
+	allReady := true
 	for i := range d.Keys[1:] {
-		since = min(since, s.waited(z.Key, spareWait(&d.Keys[i+1]))-spareTotal)
+		k := &d.Keys[i+1]
+		spareTotal := max(spareKept, spareSignDuration(d))
+		since = min(since, s.waited(z.Key, spareWait(k))-spareTotal)
+		if s.isSpareWithdrawn(z.Key, k) || s.isDiffAlgSpare(z.Key, d, k, all) {
+			if !s.isSpareWithdrawn(z.Key, k) || anyViewPublishesKey(all, z, k) {
+				allReady = false
+				continue
+			}
+			elapsed, known := s.waitProgress(z.Key, spareRetireWait(k))
+			want := known
+			if want == 0 {
+				want = s.zoneDNSKEYTTL(z.Key, all) + s.propDelay()
+			}
+			since = min(since, elapsed-want)
+			if s.group != nil && !k.PrivateLost && k.Algorithm != d.Keys[0].Algorithm {
+				peerSince := d.PlanVersion()
+				if peerSince.IsZero() {
+					peerSince = k.Version
+				}
+				peerNeed := s.zoneDNSKEYTTL(z.Key, all, z.Served) + s.propDelay()
+				peerUnpub := s.group.Unpublished(z.Key, k.ID, peerSince)
+				for j := range all {
+					if all[j].Key.View != "" && all[j].Key.Zone.Equal(z.Key.Zone) {
+						peerUnpub = min(peerUnpub, s.group.Unpublished(all[j].Key, k.ID, peerSince))
+					}
+				}
+				since = min(since, peerUnpub-peerNeed)
+			}
+		}
 	}
-	if since >= 0 && (s.group == nil || s.group.Received(since)) {
+	if allReady && since >= 0 && (s.group == nil || s.group.Received(since)) {
 		return true, nil
 	}
 	// At the key limit on a standalone server, drop spare keys whose DS was never shown so
 	// roll-key is not blocked for 30 days by canceled rolls that never exposed a DS.
+	// Different-algorithm spares still finish withdrawing their DNSKEY and their retire signing window first.
 	if len(d.Keys) >= store.MaxDNSSECKeys && s.group == nil && allViewsSignWith(all, z, &d.Keys[0]) {
 		for i := range d.Keys[1:] {
-			if k := &d.Keys[i+1]; k.Role == store.KeySpare && !s.isShown(z.Key, k) {
-				deleteKeys = append(deleteKeys, k.ID)
+			k := &d.Keys[i+1]
+			if k.Role != store.KeySpare || s.isShown(z.Key, k) {
+				continue
 			}
+			if s.isSpareWithdrawn(z.Key, k) || s.isDiffAlgSpare(z.Key, d, k, all) {
+				if anyViewPublishesKey(all, z, k) || !s.spareRetireDone(z.Key, k, all) {
+					continue
+				}
+			}
+			deleteKeys = append(deleteKeys, k.ID)
 		}
 		if len(deleteKeys) > 0 {
 			return true, deleteKeys

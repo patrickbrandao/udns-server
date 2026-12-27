@@ -1,13 +1,112 @@
 package api
 
 import (
+	"container/list"
 	"errors"
 	"net/http"
+	"net/netip"
+	"sync"
+	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
 	"github.com/patrickbrandao/udns-server/internal/config"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 )
+
+const (
+	// refusedLogGlobalBurst and refusedLogGlobalRate bound refused-password TypeSecurity log entries
+	// globally (matching internal/sync preAuthLogBurst/Rate) so distributed brute-force floods cannot
+	// drown security logs while never blocking logins or dropping moderate bursts (specs/014).
+	refusedLogGlobalBurst = 64
+	refusedLogGlobalRate  = 16 // entries per second
+	// refusedLogNetworkBurst and refusedLogNetworkRate bound entries per client network (IPv4 / IPv6 /56).
+	refusedLogNetworkBurst = 32
+	refusedLogNetworkRate  = 4 // entries per second
+	refusedLogMaxNetworks  = 4096
+)
+
+type refusedNetBucket struct {
+	key    rateKey
+	tokens float64
+	last   time.Time
+}
+
+// refusedLogLimiter applies a global and per-network token bucket to refusedPassword security logs,
+// tracking suppressed entries so the next emitted record reports not_logged.
+type refusedLogLimiter struct {
+	now func() time.Time
+
+	mu           sync.Mutex
+	globalTokens float64
+	globalLast   time.Time
+	suppressed   int64
+	nets         map[rateKey]*list.Element
+	order        *list.List
+}
+
+func newRefusedLogLimiter(now func() time.Time) *refusedLogLimiter {
+	if now == nil {
+		now = time.Now
+	}
+	return &refusedLogLimiter{
+		now:          now,
+		globalTokens: refusedLogGlobalBurst,
+		nets:         make(map[rateKey]*list.Element),
+		order:        list.New(),
+	}
+}
+
+func (l *refusedLogLimiter) allow(addr netip.Addr) (ok bool, notLogged int64) {
+	now := l.now()
+	k := addressKey(addr)
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.globalLast.IsZero() {
+		l.globalTokens = refusedLogGlobalBurst
+		l.globalLast = now
+	} else if elapsed := now.Sub(l.globalLast); elapsed > 0 {
+		l.globalTokens = min(float64(refusedLogGlobalBurst), l.globalTokens+elapsed.Seconds()*refusedLogGlobalRate)
+		l.globalLast = now
+	} else if elapsed < 0 {
+		l.globalLast = now
+	}
+
+	e := l.nets[k]
+	var nb *refusedNetBucket
+	if e == nil {
+		if l.order.Len() >= refusedLogMaxNetworks {
+			if back := l.order.Back(); back != nil {
+				if evicted, _ := l.order.Remove(back).(*refusedNetBucket); evicted != nil {
+					delete(l.nets, evicted.key)
+				}
+			}
+		}
+		nb = &refusedNetBucket{key: k, tokens: refusedLogNetworkBurst, last: now}
+		e = l.order.PushFront(nb)
+		l.nets[k] = e
+	} else {
+		l.order.MoveToFront(e)
+		nb, _ = e.Value.(*refusedNetBucket)
+		if elapsed := now.Sub(nb.last); elapsed > 0 {
+			nb.tokens = min(float64(refusedLogNetworkBurst), nb.tokens+elapsed.Seconds()*refusedLogNetworkRate)
+			nb.last = now
+		} else if elapsed < 0 {
+			nb.last = now
+		}
+	}
+
+	if l.globalTokens < 1 || nb.tokens < 1 {
+		l.suppressed++
+		return false, 0
+	}
+	l.globalTokens--
+	nb.tokens--
+	skipped := l.suppressed
+	l.suppressed = 0
+	return true, skipped
+}
 
 // maxTyped is the most characters of a name or of a password in a request: well over the ones of an account, so that
 // what is too long gets the answer of what is wrong.
@@ -73,17 +172,31 @@ func (a *API) signIn(r *request) (reply, error) {
 }
 
 // refusedPassword records a password that was not accepted. What was typed as the name is there only when it is the one
-// of an account: otherwise it may be a password, in the wrong field.
+// of an account: otherwise it may be a password, in the wrong field. Emissions are rate-limited globally and per network
+// with a not_logged summary count so brute-force floods cannot drown TypeSecurity logs.
 func (a *API) refusedPassword(r *request, msg string, err error) {
+	var fields []ulog.Field
 	if e, ok := errors.AsType[*auth.LoginError](err); ok {
 		user := ulog.String("user", e.Account)
 		if e.Account == "" {
 			user = ulog.Bool("unknown_user", true)
 		}
-		a.security(r, ulog.LevelWarn, msg, ulog.String("reason", "wrong credentials"), user)
+		fields = []ulog.Field{ulog.String("reason", "wrong credentials"), user}
 	} else if _, ok := errors.AsType[*auth.WaitError](err); ok {
-		a.security(r, ulog.LevelWarn, msg, ulog.String("reason", "too many failed attempts"))
+		fields = []ulog.Field{ulog.String("reason", "too many failed attempts")}
+	} else {
+		return
 	}
+	if a.refusedLog != nil {
+		ok, skipped := a.refusedLog.allow(r.client.address)
+		if !ok {
+			return
+		}
+		if skipped > 0 {
+			fields = append(fields, ulog.Int64("not_logged", skipped))
+		}
+	}
+	a.security(r, ulog.LevelWarn, msg, fields...)
 }
 
 func (a *API) signOut(r *request) (reply, error) {

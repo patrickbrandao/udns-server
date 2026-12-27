@@ -1,7 +1,9 @@
 import type {
   AccessEntry,
   AuditEntry,
+  AutoPTRConfig,
   Batch,
+  CatalogMember,
   Dnssec,
   DnssecKey,
   HistoryChange,
@@ -16,6 +18,8 @@ import type {
   Token,
   TsigKey,
   User,
+  ZoneKind,
+  ZoneTransferConfig,
 } from "./shapes";
 
 /** Password of every simulated account. It opens nothing outside this prototype. */
@@ -28,10 +32,19 @@ export const simulatedAccounts = [
   { username: "newcomer", description: "first access, no zones" },
 ] as const;
 
+export interface StoredSetMeta {
+  disabled?: boolean;
+  comment?: string;
+  expires_at?: string | null;
+  auto_hints?: boolean;
+  weights?: number[];
+}
+
 export interface StoredSet {
   name: string;
   type: string;
   value: RRsetValue;
+  meta?: StoredSetMeta;
   /** Position in the order of changes: the greater, the newer. */
   order: number;
   version: string;
@@ -55,6 +68,7 @@ export interface StoredView {
 
 export interface StoredZone {
   name: string;
+  kind: ZoneKind;
   /** Of what is of the zone itself: its records are not. */
   version: string;
   /** Of the newest change of anything in the zone. */
@@ -65,8 +79,26 @@ export interface StoredZone {
   history: Batch[];
   queryLog: Switch;
   ecsEnabled: boolean;
+  disabled: boolean;
+  aliasOf: string | null;
+  template: string | null;
+  autoPtr: AutoPTRConfig | null;
   confineToZone: boolean | null;
   reportChannel: string | null;
+  transfer: ZoneTransferConfig | null;
+  transferState: "pending" | "active" | "expired" | "error";
+  lastRefresh: string | null;
+  lastAttempt: string | null;
+  nextRefresh: string | null;
+  expireAt: string | null;
+  lastError: string;
+  zonemdStatus: string;
+  notifyFailed: number;
+  ixfrDiffs: number;
+  ixfrOldestSerial: number;
+  ixfrNewestSerial: number;
+  catalogMembers: CatalogMember[];
+  catalogCoo: string;
   tsigKeys: TsigKey[];
   dnssec: Pick<Dnssec, "state" | "denial" | "next_step" | "wait_until" | "version"> & {
     keys: StoredKey[];
@@ -169,6 +201,7 @@ export interface StoredChange {
   name: string;
   type: string;
   value: RRsetValue | null;
+  meta?: StoredSetMeta | undefined;
 }
 
 /** Writes a batch that was already validated, and its history. */
@@ -182,13 +215,16 @@ export function applyBatch(
   const before = (c: StoredChange) => targetSets.get(setKey(c.name, c.type))?.value ?? null;
   const items = changes.map((c) => changeOfSet(c.name, c.type, before(c), c.value));
   const batch = record(state, zone, info, items);
-  for (const { name, type, value } of changes) {
+  for (const { name, type, value, meta } of changes) {
     if (value === null) targetSets.delete(setKey(name, type));
     else {
+      const prevMeta = targetSets.get(setKey(name, type))?.meta;
+      const mergedMeta = meta ?? prevMeta;
       targetSets.set(setKey(name, type), {
         name,
         type,
         value,
+        ...(mergedMeta !== undefined ? { meta: mergedMeta } : {}),
         order: state.order,
         version: batch.id,
         updated_at: info.time,
@@ -215,6 +251,7 @@ export function viewSetIn(sets: Map<string, StoredSet>, set: StoredSet): RRset {
     } else if (aliasWins) supersededBy = ["CNAME"];
     else supersedes = ["CNAME"];
   }
+  const meta = set.meta;
   return {
     name: set.name,
     type: set.type,
@@ -222,6 +259,11 @@ export function viewSetIn(sets: Map<string, StoredSet>, set: StoredSet): RRset {
     records: set.value.records,
     active: supersededBy.length === 0,
     editable: true,
+    ...(meta?.disabled ? { disabled: true } : {}),
+    ...(meta?.comment ? { comment: meta.comment } : {}),
+    ...(meta?.expires_at ? { expires_at: meta.expires_at } : {}),
+    ...(meta?.auto_hints ? { auto_hints: true } : {}),
+    ...(meta?.weights && meta.weights.length > 0 ? { weights: meta.weights } : {}),
     inactive_reason: supersededBy.length === 0 ? null : "superseded",
     version: set.version,
     updated_at: set.updated_at,
@@ -242,9 +284,13 @@ export function newZone(
   nameservers: string[],
   contact: string,
   info: BatchInfo,
+  kind: ZoneKind = "primary",
+  transfer: ZoneTransferConfig | null = null,
 ): StoredZone {
+  const isSecondary = kind === "secondary" || kind === "secondary_catalog";
   const zone: StoredZone = {
     name,
+    kind,
     version: "",
     content: "",
     updated_at: info.time,
@@ -253,8 +299,26 @@ export function newZone(
     history: [],
     queryLog: { enabled: false, until: null },
     ecsEnabled: false,
+    disabled: false,
+    aliasOf: null,
+    template: null,
+    autoPtr: null,
     confineToZone: null,
     reportChannel: null,
+    transfer,
+    transferState: isSecondary ? "pending" : "active",
+    lastRefresh: null,
+    lastAttempt: null,
+    nextRefresh: null,
+    expireAt: null,
+    lastError: "",
+    zonemdStatus: transfer?.zonemd_validation ?? "",
+    notifyFailed: 0,
+    ixfrDiffs: 0,
+    ixfrOldestSerial: 0,
+    ixfrNewestSerial: 0,
+    catalogMembers: [],
+    catalogCoo: "",
     tsigKeys: [],
     dnssec: {
       state: "unsigned",
@@ -265,16 +329,24 @@ export function newZone(
       version: "",
     },
   };
-  const primary = nameservers[0] ?? "ns1.example.net.";
-  applyBatch(state, zone, info, [
-    {
-      name: "@",
-      type: "SOA",
-      value: { ttl: 3600, records: [`${primary} ${contact} 0 7200 3600 1209600 300`] },
-    },
-    { name: "@", type: "NS", value: { ttl: 3600, records: nameservers } },
-  ]);
-  zone.history[0]?.changes.unshift(changeOf("zone", "created"));
+  if (isSecondary) {
+    record(state, zone, info, [changeOf("zone", "created")]);
+  } else {
+    const primary = nameservers[0] ?? "ns1.example.net.";
+    const initialSets: StoredChange[] = [
+      {
+        name: "@",
+        type: "SOA",
+        value: { ttl: 3600, records: [`${primary} ${contact} 0 7200 3600 1209600 300`] },
+      },
+      { name: "@", type: "NS", value: { ttl: 3600, records: nameservers } },
+      ...(kind === "catalog"
+        ? [{ name: "version", type: "TXT", value: { ttl: 0, records: ['"2"'] } }]
+        : []),
+    ];
+    applyBatch(state, zone, info, initialSets);
+    zone.history[0]?.changes.unshift(changeOf("zone", "created"));
+  }
   zone.version = nextVersion(state);
   zone.dnssec.version = nextVersion(state);
   state.zones.set(name, zone);

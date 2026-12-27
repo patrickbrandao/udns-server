@@ -202,6 +202,7 @@ const warningFallbacks: Record<Warning["code"], string> = {
   clock_skew: "The clock of a server differs from the rest of the group.",
   incompatible_version: "A server is running an incompatible version.",
   duplicate_identity: "Two servers share the same identity.",
+  snapshot_failed: "The latest synchronization snapshot failed.",
   writes_stopped: "The database is not accepting changes.",
   no_administrator: "There is no active administrator account.",
   certificate_not_renewed: "The HTTPS certificate could not be renewed.",

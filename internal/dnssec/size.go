@@ -35,7 +35,17 @@ func SizeOf(zone *dns.Zone, d Denial, keys int) Size {
 
 // SizeOfKeys is SizeOf with exact per-key signature sizes (for RSA, P-384, Ed448, etc.).
 func SizeOfKeys(zone *dns.Zone, d Denial, keys []PublicKey) Size {
+	return SizeOfKeysWeighted(zone, d, keys, nil)
+}
+
+// SizeOfKeysWeighted is SizeOfKeys including pre-signed weighted round-robin candidate RRsets.
+func SizeOfKeysWeighted(zone *dns.Zone, d Denial, keys []PublicKey, weighted []*dns.WeightedPool) Size {
 	s := SizeOf(zone, d, len(keys))
+	for _, p := range weighted {
+		if p != nil {
+			s.Sets += p.Len()
+		}
+	}
 	s.sigBytes = 0
 	for _, k := range keys {
 		s.sigBytes += 2 + signerAt + k.SignatureBytes()
@@ -45,7 +55,7 @@ func SizeOfKeys(zone *dns.Zone, d Denial, keys []PublicKey) Size {
 
 // Size returns the size of the zone.
 func (z *Zone) Size() Size {
-	s := Size{Sets: len(z.owned), Links: z.chain.len(), denial: z.chain.denial, keys: len(z.keys)}
+	s := Size{Sets: len(z.owned) + len(z.weightedCands), Links: z.chain.len(), denial: z.chain.denial, keys: len(z.keys)}
 	for _, k := range z.keys {
 		s.sigBytes += 2 + signerAt + k.SignatureBytes()
 	}
@@ -102,8 +112,15 @@ func ZoneMemoryBytes(z *dns.Zone) int64 {
 		return 0
 	}
 	total := z.EstimatedBytes()
-	if sz, ok := z.Attached().(*Zone); ok && sz != nil {
-		total += sz.Size().Memory()
+	switch att := z.Attached().(type) {
+	case *Zone:
+		if att != nil {
+			total += att.Size().Memory()
+		}
+	case *PresignedZone:
+		if att != nil {
+			total += att.EstimatedBytes()
+		}
 	}
 	return total
 }

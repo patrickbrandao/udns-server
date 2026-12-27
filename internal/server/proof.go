@@ -5,22 +5,42 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/dnssec"
 )
 
+// proofZone is the common read-only DNSSEC view implemented by both locally signed
+// *dnssec.Zone (Primary) and transferred *dnssec.PresignedZone (Secondary).
+type proofZone interface {
+	dns.Signatures
+	Denial() dnssec.Denial
+	HasChain() bool
+	HasOptOut() bool
+	FindProof(name dns.Name) (pos int, matches bool, ok bool)
+	LinkName(pos int) dns.Name
+	LinkType(pos int) dns.Type
+	LinkTTL(pos int) uint32
+	AppendLinkData(dst []byte, pos int) []byte
+}
+
 // proof is what an answer has of DNSSEC besides the signatures of its sets.
 type proof struct {
-	// zone is the signed zone, or nil when the client did not ask for DNSSEC or the zone is not signed.
-	zone *dnssec.Zone
+	// zone is the signed or presigned zone, or nil when the client did not ask for DNSSEC or the zone is not signed.
+	zone proofZone
 	// absent has the names that the answer has to prove that do not exist, because their records come
 	// from a wildcard. They wait here for the authority section.
 	absent  [dns.MaxAliases + 1]dns.Name
 	waiting int
-	// links are the records of the chain that are in the answer: each one goes only once.
-	links [dns.MaxAliases + 4]dnssec.Link
+	// links are the positions of chain records already added to the answer: each one goes only once.
+	links [dns.MaxAliases + 4]int
 	count int
 }
 
-// signedZone returns the signatures of a zone, or nil when it has none.
+// signedZone returns the locally signed DNSSEC state of a zone, or nil when it is not locally signed.
 func signedZone(zone *dns.Zone) *dnssec.Zone {
 	z, _ := zone.Attached().(*dnssec.Zone)
+	return z
+}
+
+// proofZoneOf returns the DNSSEC proof/signature view of a locally signed or presigned zone, or nil.
+func proofZoneOf(zone *dns.Zone) proofZone {
+	z, _ := zone.Attached().(proofZone)
 	return z
 }
 
@@ -40,7 +60,7 @@ func isWithheld(zone *dns.Zone) bool {
 // record, and an alias takes the place of that type as of any other: the proof of "no data" at an alias
 // is refused, because it says that the name is one. No name has a set of type NSEC3 either.
 func lookedUp(zone *dns.Zone, t dns.Type) dns.Type {
-	if z := signedZone(zone); t == dns.TypeNSEC && z != nil && z.Denial() == dnssec.NSEC3 {
+	if z := proofZoneOf(zone); t == dns.TypeNSEC && z != nil && z.HasChain() && z.Denial() == dnssec.NSEC3 {
 		return dns.TypeNSEC3
 	}
 	return t
@@ -88,17 +108,32 @@ func (a *answer) proveExpanded() (full bool) {
 
 // proveNegative adds the proof of a NoData or of a NoName (RFC 4035, sections 3.1.3.1, 3.1.3.2 and
 // 3.1.3.4; RFC 5155, sections 7.2.2 to 7.2.5), and reports whether it did not fit.
-func (a *answer) proveNegative(name dns.Name, r *dns.Result) (full bool) {
+func (a *answer) proveNegative(zoneName, name dns.Name, r *dns.Result) (full bool) {
 	exists := r.Encloser.Len() == name.Len()
 	switch {
-	case a.proof.zone == nil:
+	case a.proof.zone == nil || !a.proof.zone.HasChain():
 		return false
 	case exists:
+		if a.proof.zone.Denial() == dnssec.NSEC3 {
+			pos, matches, ok := a.proof.zone.FindProof(name)
+			if !ok {
+				return false
+			}
+			if matches {
+				return a.provePos(pos)
+			}
+			// Opt-Out NODATA (e.g. DS query at an opted-out delegation or opted-out ENT,
+			// RFC 5155 §7.2.3, §7.2.4, §7.2.7): emit closest provable encloser + covering next closer.
+			return a.proveClosestEncloser(zoneName, name, pos, true, false)
+		}
 		return a.prove(name)
 	case a.proof.zone.Denial() == dnssec.NSEC:
 		return a.prove(name) || a.prove(wildcardOf(r))
 	default:
-		return a.prove(r.Encloser) || a.prove(nextCloser(name, r)) || a.prove(wildcardOf(r))
+		// NSEC3 NXDOMAIN or Wildcard NODATA (RFC 5155 §7.2.2, §7.2.5): start at nextCloser(name, r)
+		// so non-Opt-Out zones match r.Encloser on the first step, while Opt-Out zones walk up past
+		// any opted-out empty non-terminals to the closest provable encloser.
+		return a.proveClosestEncloser(zoneName, nextCloser(name, r), 0, false, true)
 	}
 }
 
@@ -111,30 +146,153 @@ func (a *answer) proveDelegation(zone *dns.Zone, name dns.Name) (full bool) {
 	if ds := zone.Lookup(name, dns.TypeDS); ds.Kind == dns.Found {
 		return a.add(dns.SectionAuthority, &ds)
 	}
+	if !a.proof.zone.HasChain() {
+		return false
+	}
+	if a.proof.zone.Denial() == dnssec.NSEC3 {
+		pos, matches, ok := a.proof.zone.FindProof(name)
+		if !ok {
+			return false
+		}
+		if matches {
+			return a.provePos(pos)
+		}
+		// Opt-Out unsigned delegation (RFC 5155 §7.2.7).
+		return a.proveClosestEncloser(zone.Name(), name, pos, true, false)
+	}
 	return a.prove(name)
+}
+
+// proveClosestEncloser emits the RFC 5155 §7.2.1 closest encloser proof for NSEC3 starting at
+// startNext (whose parent is the initial candidate closest encloser): matching NSEC3 for the
+// closest provable encloser, covering NSEC3 for the next closer name, and optionally the NSEC3
+// matching or covering the wildcard below the closest provable encloser.
+//
+// When hasStartNextPos is true, startNextPos is the chain link already returned by
+// FindProof(startNext) by the caller, avoiding a redundant iterated NSEC3 hash.
+func (a *answer) proveClosestEncloser(zoneName, startNext dns.Name, startNextPos int, hasStartNextPos, withWildcard bool) (full bool) {
+	if startNext.Len() <= zoneName.Len() {
+		if hasStartNextPos {
+			return a.provePos(startNextPos)
+		}
+		return a.prove(startNext)
+	}
+
+	// Fast path: test the immediate parent (matches on the first step for all non-Opt-Out zones
+	// and for any name directly below a provable encloser in Opt-Out zones).
+	ce := startNext.Parent()
+	cePos, matches, ok := a.proof.zone.FindProof(ce)
+	if !ok {
+		return false
+	}
+	if matches {
+		if a.provePos(cePos) {
+			return true
+		}
+		if hasStartNextPos {
+			if a.provePos(startNextPos) {
+				return true
+			}
+		} else if a.prove(startNext) {
+			return true
+		}
+		if withWildcard {
+			if wc, err := ce.Child("*"); err == nil && a.prove(wc) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Without Opt-Out, every existing ancestor has an NSEC3 record (RFC 5155 §7.1); if ce did not
+	// match, the chain is incomplete — stop immediately rather than hashing every ancestor.
+	// Likewise if ce is already the zone apex, there are no shallower ancestors to probe.
+	if !a.proof.zone.HasOptOut() || ce.Len() <= zoneName.Len() {
+		return false
+	}
+	return a.proveClosestEncloserOptOut(zoneName, startNext, cePos, withWildcard)
+}
+
+// proveClosestEncloserOptOut locates the closest provable encloser in an Opt-Out NSEC3 chain via
+// binary search over the ancestor chain in O(log D) FindProof calls and zero heap allocations
+// (RFC 5155 §7.1 monotonicity: every ancestor of a hashed name is also hashed).
+func (a *answer) proveClosestEncloserOptOut(zoneName, startNext dns.Name, cePos int, withWildcard bool) (full bool) {
+	var buf [dns.MaxNameLen/2 + 1]dns.Name
+	idx := len(buf)
+	for cur := startNext; ; cur = cur.Parent() {
+		idx--
+		buf[idx] = cur
+		if cur.Len() <= zoneName.Len() || idx == 0 {
+			break
+		}
+	}
+	chain := buf[idx:]
+	if len(chain) < 3 || !chain[0].Equal(zoneName) {
+		return false
+	}
+
+	loPos, loMatch, ok := a.proof.zone.FindProof(chain[0])
+	if !ok || !loMatch {
+		return false
+	}
+	lo, hi := 0, len(chain)-2
+	hiPos := cePos // chain[hi] == startNext.Parent() already failed FindProof; cePos covers it.
+	for hi-lo > 1 {
+		mid := lo + (hi-lo)/2
+		midPos, midMatch, ok := a.proof.zone.FindProof(chain[mid])
+		if !ok {
+			return false
+		}
+		if midMatch {
+			lo, loPos = mid, midPos
+		} else {
+			hi, hiPos = mid, midPos
+		}
+	}
+
+	if a.provePos(loPos) || a.provePos(hiPos) {
+		return true
+	}
+	if withWildcard {
+		if wc, err := chain[lo].Child("*"); err == nil && a.prove(wc) {
+			return true
+		}
+	}
+	return false
 }
 
 // prove adds the record of the chain that has a name, or the one that proves that none has it, with its
 // signatures, unless it is already there. It reports whether it did not fit.
 func (a *answer) prove(name dns.Name) (full bool) {
+	pos, _, ok := a.proof.zone.FindProof(name)
+	if !ok {
+		return false
+	}
+	return a.provePos(pos)
+}
+
+// provePos adds the chain record at pos with its signatures unless it was already added.
+func (a *answer) provePos(pos int) (full bool) {
 	p := &a.proof
-	link, _ := p.zone.Find(name)
 	for _, l := range p.links[:p.count] {
-		if l == link {
+		if l == pos {
 			return false
 		}
 	}
-	p.links[p.count] = link
-	p.count++
-	return a.addLink(dns.SectionAuthority, link, link.Name().InLettersOf(a.query.Question.Name), true)
+	if p.count < len(p.links) {
+		p.links[p.count] = pos
+		p.count++
+	}
+	return a.addLink(dns.SectionAuthority, p.zone, pos, p.zone.LinkName(pos).InLettersOf(a.query.Question.Name), true)
 }
 
 // addLink adds a record of the chain, with its signatures or not.
-func (a *answer) addLink(s dns.Section, link dnssec.Link, name dns.Name, signed bool) (full bool) {
+func (a *answer) addLink(s dns.Section, z proofZone, pos int, name dns.Name, signed bool) (full bool) {
 	var buf [512]byte
-	err := a.b.AddRecord(s, dns.Record{Name: name, Type: link.Type(), Class: dns.ClassIN, TTL: link.TTL(), Data: link.AppendData(buf[:0])})
+	ttl := z.LinkTTL(pos)
+	err := a.b.AddRecord(s, dns.Record{Name: name, Type: z.LinkType(pos), Class: dns.ClassIN, TTL: ttl, Data: z.AppendLinkData(buf[:0], pos)})
 	if err == nil && signed {
-		err = a.b.AddSignatures(s, name, link.TTL(), link.Position(), a.proof.zone)
+		err = a.b.AddSignatures(s, name, ttl, pos, z)
 	}
 	return a.isFull(err)
 }
@@ -146,7 +304,7 @@ func (a *answer) addLink(s dns.Section, link dnssec.Link, name dns.Name, signed 
 // All the signatures of a name could be a lot: there are the ones of a single set, the one that answers
 // ANY (RFC 8482, section 7).
 func (a *answer) resolveOwn(zone *dns.Zone, r *dns.Result) (reply Reply, ok bool) {
-	q, z := &a.query.Question, signedZone(zone)
+	q, z := &a.query.Question, proofZoneOf(zone)
 	if z == nil || r.Kind != dns.NoData {
 		return Reply{}, false
 	}
@@ -157,17 +315,23 @@ func (a *answer) resolveOwn(zone *dns.Zone, r *dns.Result) (reply Reply, ok bool
 		if set.Kind != dns.Found || z.NumSignatures(set.Position) == 0 {
 			return Reply{}, false
 		}
+		a.reply.category = rrlRRSIG
 		full = a.isFull(a.b.AddSignatures(dns.SectionAnswer, set.Set.Name, set.Set.TTL, set.Position, z))
 	case dns.TypeNSEC:
 		owner := q.Name
 		if r.Wildcard {
 			owner = wildcardOf(r)
 		}
-		link, matches := z.Find(owner)
-		if z.Denial() != dnssec.NSEC || !matches {
+		pos, matches, found := z.FindProof(owner)
+		if !found || z.Denial() != dnssec.NSEC || !matches {
 			return Reply{}, false
 		}
-		full = a.addLink(dns.SectionAnswer, link, q.Name, a.proof.zone != nil)
+		if r.Wildcard {
+			a.reply.category = rrlWildcard
+		} else {
+			a.reply.category = rrlPositive
+		}
+		full = a.addLink(dns.SectionAnswer, z, pos, q.Name, a.proof.zone != nil)
 	default:
 		return Reply{}, false
 	}

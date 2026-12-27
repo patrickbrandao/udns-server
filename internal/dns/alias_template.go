@@ -3,12 +3,21 @@ package dns
 import "strings"
 
 // ApplyZoneTemplate merges default template RRsets into existing RRsets of origin without
-// overriding any (owner, type) already present in existing (F11, D-0057).
+// overriding any (owner, type) already present in existing or violating CNAME exclusivity
+// (RFC 1034, section 3.6.2; existing records take precedence in both directions) (F11, D-0057).
 func ApplyZoneTemplate(origin Name, existing []RRset, templateOrigin Name, defaults []RRset) ([]RRset, error) {
 	present := make(map[rrsetKey]bool, len(existing))
+	hasCNAME := make(map[string]bool)
+	hasNonCNAME := make(map[string]bool)
 	out := make([]RRset, 0, len(existing)+len(defaults))
 	for _, s := range existing {
-		present[rrsetKey{owner: s.Name.Lower().String(), typ: s.Type}] = true
+		owner := s.Name.Lower().String()
+		present[rrsetKey{owner: owner, typ: s.Type}] = true
+		if s.Type == TypeCNAME {
+			hasCNAME[owner] = true
+		} else if !besideCNAME(s.Type) {
+			hasNonCNAME[owner] = true
+		}
 		out = append(out, s)
 	}
 	for _, d := range defaults {
@@ -19,8 +28,12 @@ func ApplyZoneTemplate(origin Name, existing []RRset, templateOrigin Name, defau
 		if err != nil {
 			return nil, err
 		}
-		k := rrsetKey{owner: newOwner.Lower().String(), typ: d.Type}
+		owner := newOwner.Lower().String()
+		k := rrsetKey{owner: owner, typ: d.Type}
 		if present[k] {
+			continue
+		}
+		if (hasCNAME[owner] && !besideCNAME(d.Type)) || (d.Type == TypeCNAME && hasNonCNAME[owner]) {
 			continue
 		}
 		var recs []string
@@ -32,6 +45,11 @@ func ApplyZoneTemplate(origin Name, existing []RRset, templateOrigin Name, defau
 			return nil, err
 		}
 		present[k] = true
+		if d.Type == TypeCNAME {
+			hasCNAME[owner] = true
+		} else if !besideCNAME(d.Type) {
+			hasNonCNAME[owner] = true
+		}
 		out = append(out, rr)
 	}
 	return out, nil

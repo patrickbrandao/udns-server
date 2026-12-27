@@ -99,7 +99,7 @@ export function reverseZones(block: Block): string[] {
 }
 
 /** Formats 16 masked IPv6 bytes in canonical RFC 5952 compressed form. */
-function formatIPv6(bytes: number[]): string {
+function formatIPv6(bytes: readonly number[]): string {
   const words = Array.from(
     { length: 8 },
     (_, i) => ((bytes[i * 2] ?? 0) << 8) | (bytes[i * 2 + 1] ?? 0),
@@ -127,6 +127,48 @@ function formatIPv6(bytes: number[]): string {
     .map(hex)
     .join(":");
   return `${head}::${tail}`;
+}
+
+/** Parses RFC 3597 generic RDATA (`\# <len> <hex...>`) when it matches the expected byte count. */
+function parseGenericBytes(text: string, expectedLength: number): number[] | undefined {
+  const match = /^\\#\s+(0|[1-9]\d*)(?:\s+([0-9a-fA-F\s]+))?$/.exec(text);
+  if (match === null || Number(match[1]) !== expectedLength) return undefined;
+  const hex = (match[2] ?? "").replace(/\s+/g, "");
+  if (hex.length !== expectedLength * 2) return undefined;
+  return Array.from({ length: expectedLength }, (_, i) =>
+    parseInt(hex.slice(i * 2, i * 2 + 2), 16),
+  );
+}
+
+/**
+ * Parses an A or AAAA record text (standard or RFC 3597 generic `\#`) into canonical big-endian
+ * bytes (4 bytes for A, 16 bytes for AAAA), matching backend `dns.ParseData`.
+ */
+export function parseIPRecord(type: string, text: string): number[] | undefined {
+  if (type !== "A" && type !== "AAAA") return undefined;
+  const trimmed = text.trim();
+  if (trimmed.startsWith("\\#")) return parseGenericBytes(trimmed, type === "A" ? 4 : 16);
+  return type === "A" ? parseIPv4(trimmed) : parseIPv6(trimmed);
+}
+
+/** Compares two big-endian byte arrays in unsigned lexicographic order (matching Go bytes.Compare). */
+export function compareIPBytes(a: readonly number[], b: readonly number[]): number {
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (a[i] ?? 0) - (b[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return a.length - b.length;
+}
+
+/** Fixed-width lowercase hexadecimal key for canonical IP bytes (8 chars IPv4, 32 chars IPv6). */
+export function ipBytesKey(bytes: readonly number[]): string {
+  return bytes.map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Formats canonical IP bytes into presentation form (dotted IPv4 or RFC 5952 IPv6). */
+export function formatIPBytes(type: "A" | "AAAA", bytes: readonly number[]): string {
+  return type === "A" ? bytes.join(".") : formatIPv6(bytes);
 }
 
 /**

@@ -2585,7 +2585,7 @@ func TestFirstCopyDoneLogsWarningsOnErrors(t *testing.T) {
 		logger: logger,
 	}
 	s.health.SetWaiting(true)
-	s.tsigKeys.Store(newTSIGKeyLookup(st, &s.health, time.Now, logger))
+	s.tsigKeys.Store(newTSIGKeyLookup(st, nil, &s.health, time.Now, logger))
 
 	s.firstCopyDone()
 	must(t, logger.Shutdown(context.Background()))
@@ -2686,6 +2686,349 @@ func TestCheckSwitchExpiryWithoutResponder(t *testing.T) {
 	}
 	if apiDebugActive("after-expiry") {
 		t.Fatal("expected apiSrv debug logging disabled after checkSwitchExpiry without responder")
+	}
+}
+
+// TestMetricsScrapeConcurrentWithOpenDatabase verifies that concurrent GET /metrics scrapes
+// running while openDatabase initializes s.db complete without data races, always return
+// HTTP 200, and expose udns_edits_total, udns_conflicts_total and udns_inactive_rrsets once
+// openDatabase completes (task 075).
+func TestMetricsScrapeConcurrentWithOpenDatabase(t *testing.T) {
+	e := newTestEnv(t, nil)
+	cfg, err := e.sys.load(e.sys.configOptions(""))
+	must(t, err)
+	logger, err := ulog.New(ulog.Options{
+		Server:  "ns1.test",
+		Service: []ulog.Destination{ulog.DestStdout},
+		Stdout:  &syncBuffer{},
+	})
+	must(t, err)
+	defer func() { _ = logger.Shutdown(context.Background()) }()
+
+	e.listenAnywhere()
+	s := &server{sys: e.sys, cfg: cfg, logger: logger, start: time.Now()}
+	must(t, s.startMetrics(t.Context()))
+	defer s.stop(context.Background())
+
+	metricsURL := "http://" + s.metricsAddr + "/metrics"
+	transport := &http.Transport{MaxIdleConnsPerHost: 8}
+	client := &http.Client{Transport: transport, Timeout: startTimeout}
+	defer transport.CloseIdleConnections()
+
+	scrape := func() (int, string, error) {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, metricsURL, http.NoBody)
+		if err != nil {
+			return 0, "", err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, "", err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, err := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(body), err
+	}
+
+	// Before openDatabase, /metrics already answers 200 and does not emit edit metrics yet.
+	code, preBody, err := scrape()
+	must(t, err)
+	if code != http.StatusOK {
+		t.Fatalf("GET /metrics before openDatabase: status=%d, want 200", code)
+	}
+	if strings.Contains(preBody, "udns_edits_total") {
+		t.Errorf("GET /metrics before openDatabase unexpectedly contained udns_edits_total:\n%s", preBody)
+	}
+
+	const workers = 4
+	var readyWG sync.WaitGroup
+	readyWG.Add(workers)
+	var workersWG sync.WaitGroup
+	stopScrapers := make(chan struct{})
+	var errMu sync.Mutex
+	var firstErr error
+	recordErr := func(err error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+	}
+
+	var opened atomic.Bool
+	var postOpenScrapes atomic.Int64
+	for range workers {
+		workersWG.Go(func() {
+			signaled := false
+			for {
+				status, _, err := scrape()
+				if err != nil {
+					recordErr(err)
+				} else if status != http.StatusOK {
+					recordErr(fmt.Errorf("GET /metrics returned status %d, want 200", status))
+				}
+				if !signaled {
+					signaled = true
+					readyWG.Done()
+				}
+				if opened.Load() {
+					postOpenScrapes.Add(1)
+				}
+				select {
+				case <-stopScrapers:
+					return
+				default:
+				}
+			}
+		})
+	}
+
+	// Ensure all scraper goroutines are actively hitting /metrics before openDatabase runs.
+	readyWG.Wait()
+	must(t, s.openDatabase(t.Context()))
+	opened.Store(true)
+	waitFor(t, startTimeout, "post-openDatabase /metrics scrapes", func() bool {
+		return postOpenScrapes.Load() >= workers
+	})
+	close(stopScrapers)
+	workersWG.Wait()
+
+	if firstErr != nil {
+		t.Fatalf("concurrent GET /metrics failed: %v", firstErr)
+	}
+
+	code, postBody, err := scrape()
+	must(t, err)
+	if code != http.StatusOK {
+		t.Fatalf("GET /metrics after openDatabase: status=%d, want 200", code)
+	}
+	for _, src := range metrics.EditSources {
+		want := `udns_edits_total{source="` + src + `"} 0`
+		if !strings.Contains(postBody, want) {
+			t.Errorf("GET /metrics after openDatabase missing %q:\n%s", want, postBody)
+		}
+	}
+	for _, want := range []string{
+		"udns_conflicts_total 0\n",
+		"udns_inactive_rrsets 0\n",
+	} {
+		if !strings.Contains(postBody, want) {
+			t.Errorf("GET /metrics after openDatabase missing %q:\n%s", want, postBody)
+		}
+	}
+}
+
+type slowMaintenanceDB struct {
+	database
+	purgeStarted  chan struct{}
+	purgeCanceled chan struct{}
+	switchStarted chan struct{}
+	switchCancel  chan struct{}
+}
+
+func (d *slowMaintenanceDB) PurgeExpiredRRsets(ctx context.Context, _ time.Time) (int, error) {
+	select {
+	case d.purgeStarted <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	select {
+	case d.purgeCanceled <- struct{}{}:
+	default:
+	}
+	return 0, ctx.Err()
+}
+
+func (d *slowMaintenanceDB) GetSwitch(ctx context.Context, _ store.SwitchName) (store.SwitchState, error) {
+	select {
+	case d.switchStarted <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	select {
+	case d.switchCancel <- struct{}{}:
+	default:
+	}
+	return store.SwitchState{}, ctx.Err()
+}
+
+// TestAudit080WaitDoesNotBlockSIGTERMOnSlowMaintenance verifies that slow PurgeExpiredRRsets
+// and checkSwitchExpiry DB operations never block s.wait from returning immediately on SIGTERM
+// and have their contexts canceled as soon as shutdown starts (V22).
+func TestAudit080WaitDoesNotBlockSIGTERMOnSlowMaintenance(t *testing.T) {
+	st, err := store.Open(t.Context(), t.TempDir())
+	must(t, err)
+	defer func() { _ = st.Close() }()
+
+	slowDB := &slowMaintenanceDB{
+		database:      st,
+		purgeStarted:  make(chan struct{}, 1),
+		purgeCanceled: make(chan struct{}, 1),
+		switchStarted: make(chan struct{}, 1),
+		switchCancel:  make(chan struct{}, 1),
+	}
+
+	logger, err := ulog.New(ulog.Options{
+		Server:  "ns1",
+		Level:   ulog.LevelInfo,
+		Stdout:  io.Discard,
+		Service: []ulog.Destination{ulog.DestStdout},
+	})
+	must(t, err)
+	defer func() { _ = logger.Shutdown(t.Context()) }()
+
+	sys := newSystem(io.Discard, io.Discard)
+	sys.expiryCheckInterval = 20 * time.Millisecond
+	pastDeadline := time.Now().UTC().Add(-time.Minute)
+	sigs := &signals{
+		stop:   make(chan os.Signal, 1),
+		reload: make(chan os.Signal, 1),
+	}
+	srv := &server{
+		sys:           sys,
+		logger:        logger,
+		sigs:          sigs,
+		db:            slowDB,
+		queryLogUntil: &pastDeadline,
+	}
+
+	waitDone := make(chan os.Signal, 1)
+	go func() {
+		waitDone <- srv.wait(context.Background())
+	}()
+
+	// Wait until purgeExpiredRRsets is actively blocked in SQLite.
+	select {
+	case <-slowDB.purgeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for purgeExpiredRRsets to start")
+	}
+
+	// Send SIGTERM while purgeExpiredRRsets is still blocked: s.wait must return immediately
+	// (well below the 5s expiryPurgeTimeout) and cancel the background context.
+	t0 := time.Now()
+	sigs.stop <- syscall.SIGTERM
+	select {
+	case sig := <-waitDone:
+		if sig != syscall.SIGTERM {
+			t.Fatalf("wait returned %v, want SIGTERM", sig)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("s.wait blocked on slow purgeExpiredRRsets instead of exiting promptly on SIGTERM")
+	}
+	if elapsed := time.Since(t0); elapsed > 500*time.Millisecond {
+		t.Fatalf("s.wait took %v to return on SIGTERM, want < 500ms", elapsed)
+	}
+	select {
+	case <-slowDB.purgeCanceled:
+	case <-time.After(1 * time.Second):
+		t.Fatal("purgeExpiredRRsets context was not canceled on SIGTERM")
+	}
+	srv.waitBgWG.Wait()
+}
+
+// TestTrackedDatabaseTransferAndCatalogMetrics verifies that SetZoneTransferConfig and
+// SetCatalogMembers record udns_edits_total and udns_conflicts_total (C-05).
+func TestTrackedDatabaseTransferAndCatalogMetrics(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(ctx, t.TempDir())
+	must(t, err)
+	defer func() { _ = st.Close() }()
+
+	var edits metrics.EditCounters
+	td := &trackedDatabase{database: st, edits: &edits}
+
+	// Create a primary zone and a catalog zone via underlying store so counters start at zero.
+	primZone, err := dns.ParseName("xfr-metrics.example.")
+	must(t, err)
+	primSOA, err := dns.ParseRRset(primZone, dns.TypeSOA, 3600, []string{"ns1.xfr-metrics.example. hostmaster.xfr-metrics.example. 1 7200 3600 1209600 300"}, primZone)
+	must(t, err)
+	primNS, err := dns.ParseRRset(primZone, dns.TypeNS, 3600, []string{"ns1.xfr-metrics.example."}, primZone)
+	must(t, err)
+	catZone, err := dns.ParseName("cat-metrics.example.")
+	must(t, err)
+	catSets, err := store.BuildCatalogRRsets(catZone, nil, "", "ns1.cat-metrics.example.", "hostmaster.cat-metrics.example.")
+	must(t, err)
+	seed := []store.EditItem{
+		{Key: store.ZoneKey(primZone), Value: store.Value{Data: store.EncodeZoneData(store.ZoneData{})}},
+		{Key: store.RRsetKey(primZone, primZone, dns.TypeSOA), Value: store.Value{RRset: &primSOA}},
+		{Key: store.RRsetKey(primZone, primZone, dns.TypeNS), Value: store.Value{RRset: &primNS}},
+		{Key: store.ZoneKey(catZone), Value: store.Value{Data: store.EncodeZoneData(store.ZoneData{Kind: store.ZoneKindCatalog})}},
+	}
+	for _, cs := range catSets {
+		cp := cs
+		seed = append(seed, store.EditItem{Key: store.RRsetKey(catZone, cs.Name, cs.Type), Value: store.Value{RRset: &cp}})
+	}
+	_, err = st.Commit(ctx, store.Edit{Source: store.SourceCLI, Author: "test", Items: seed})
+	must(t, err)
+
+	primZI, ok := st.ZoneInfo(store.ZoneKey(primZone))
+	if !ok {
+		t.Fatal("primary zone missing")
+	}
+	catZI, ok := st.ZoneInfo(store.ZoneKey(catZone))
+	if !ok {
+		t.Fatal("catalog zone missing")
+	}
+
+	// 1. SetZoneTransferConfig success -> udns_edits_total{source="api"} +1.
+	_, err = td.SetZoneTransferConfig(ctx, store.ZoneTransferChange{
+		Zone:   store.ZoneKey(primZone),
+		Base:   primZI.Version,
+		Kind:   store.ZoneKindPrimary,
+		Author: "admin",
+		Source: store.SourceAPI,
+		Transfer: &store.ZoneTransferConfig{
+			AllowTransfer: []store.TransferACLRule{{CIDRs: []string{"192.0.2.0/24"}, Transports: []string{"tcp"}}},
+		},
+	})
+	must(t, err)
+
+	// 2. SetZoneTransferConfig stale Base -> ConflictError and udns_conflicts_total +1.
+	if _, err := td.SetZoneTransferConfig(ctx, store.ZoneTransferChange{
+		Zone:   store.ZoneKey(primZone),
+		Base:   primZI.Version,
+		Kind:   store.ZoneKindPrimary,
+		Author: "admin",
+		Source: store.SourceAPI,
+	}); err == nil {
+		t.Fatal("expected ConflictError on stale SetZoneTransferConfig")
+	}
+
+	// 3. SetCatalogMembers success -> udns_edits_total{source="web"} +1.
+	_, err = td.SetCatalogMembers(ctx, store.CatalogMembersChange{
+		Zone:    store.ZoneKey(catZone),
+		Base:    catZI.Version,
+		Members: []store.CatalogMember{{Zone: "m1.example", Group: "eu"}},
+		Author:  "admin",
+		Source:  store.SourceWeb,
+	})
+	must(t, err)
+
+	// 4. SetCatalogMembers stale Base -> ConflictError and udns_conflicts_total +1.
+	if _, err := td.SetCatalogMembers(ctx, store.CatalogMembersChange{
+		Zone:    store.ZoneKey(catZone),
+		Base:    catZI.Version,
+		Members: []store.CatalogMember{{Zone: "m2.example"}},
+		Author:  "admin",
+		Source:  store.SourceWeb,
+	}); err == nil {
+		t.Fatal("expected ConflictError on stale SetCatalogMembers")
+	}
+
+	var reg metrics.Registry
+	reg.Register(metrics.EditsCollector(func() metrics.EditStats { return edits.Snapshot(0) }))
+	var buf bytes.Buffer
+	_, err = reg.WriteTo(&buf)
+	must(t, err)
+	text := buf.String()
+	for _, want := range []string{
+		`udns_edits_total{source="api"} 1`,
+		`udns_edits_total{source="web"} 1`,
+		`udns_conflicts_total 2`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("metrics output missing %q:\n%s", want, text)
+		}
 	}
 }
 

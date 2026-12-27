@@ -2674,7 +2674,7 @@ func TestUpdateQueuePerSourceLimitAndZeroLeak(t *testing.T) {
 		var workerWG sync.WaitGroup
 		for range tun.updateWorkers {
 			udpTally := l.newTally(UDP)
-			workerWG.Go(func() { l.workUpdates(nil, nil, udpTally) })
+			workerWG.Go(func() { l.workUpdates(nil, nil, udpTally, nil) })
 		}
 		fakeConn := &fakeUDPUpdateConn{
 			in:  make(chan fakeUDPUpdatePacket, 32),
@@ -3676,4 +3676,168 @@ func TestCommittedUpdateNeverDroppedTCPAndUDP(t *testing.T) {
 			return l.limiter.truncated.Load() == 2 && l.limiter.dropped.Load() == 2
 		})
 	})
+}
+
+// TestAudit035UpdateRespectsDisabledAndNoPhantomMeta verifies that RFC 2136 DNS UPDATE treats
+// disabled RRsets as absent in prerequisites (YXDOMAIN/YXRRSET/NXDOMAIN/NXRRSET) and never leaves
+// or inherits phantom disabled/weights/expires_at/comment metadata across deletes and updates.
+func TestAudit035UpdateRespectsDisabledAndNoPhantomMeta(t *testing.T) {
+	ctx := t.Context()
+	env := newUpdateEnv(t)
+	cli := env.addKey("admin.example", "example", "admin", dns.TSIGHMACSHA256, false, "")
+	zone := name(t, "example.")
+
+	disName := name(t, "dis.example.")
+	disRR, err := dns.ParseRRset(disName, dns.TypeA, 300, []string{"192.0.2.10"}, zone)
+	must(t, err)
+	wName := name(t, "weighted.example.")
+	wRR, err := dns.ParseRRset(wName, dns.TypeA, 300, []string{"192.0.2.20", "192.0.2.21"}, zone)
+	must(t, err)
+	sameName := name(t, "same.example.")
+	sameRR, err := dns.ParseRRset(sameName, dns.TypeA, 300, []string{"192.0.2.30"}, zone)
+	must(t, err)
+	delAllName := name(t, "delall.example.")
+	delAllRR, err := dns.ParseRRset(delAllName, dns.TypeA, 300, []string{"192.0.2.40"}, zone)
+	must(t, err)
+	mixedName := name(t, "www.example.")
+	mixedDisA, err := dns.ParseRRset(mixedName, dns.TypeA, 300, []string{"192.0.2.50"}, zone)
+	must(t, err)
+	mixedTXT, err := dns.ParseRRset(mixedName, dns.TypeTXT, 300, []string{`"alive"`}, zone)
+	must(t, err)
+	var mixedABase, mixedTXTBase store.Version
+	if it, ierr := env.store.Item(ctx, store.RRsetKey(zone, mixedName, dns.TypeA)); ierr == nil {
+		mixedABase = it.Version
+	}
+	if it, ierr := env.store.Item(ctx, store.RRsetKey(zone, mixedName, dns.TypeTXT)); ierr == nil {
+		mixedTXTBase = it.Version
+	}
+
+	future := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	_, err = env.store.CommitRRsets(ctx, "admin", store.SourceAPI, false, []store.RRsetEdit{
+		{
+			EditItem: store.EditItem{Key: store.RRsetKey(zone, disName, dns.TypeA), Value: store.Value{RRset: &disRR}},
+			Meta:     &store.RRsetMetaPatch{SetDisabled: true, Disabled: true, SetComment: true, Comment: "off", SetExpiresAt: true, ExpiresAt: &future},
+		},
+		{
+			EditItem: store.EditItem{Key: store.RRsetKey(zone, wName, dns.TypeA), Value: store.Value{RRset: &wRR}},
+			Meta:     &store.RRsetMetaPatch{SetWeights: true, Weights: []uint32{1, 9}, SetComment: true, Comment: "lb", SetExpiresAt: true, ExpiresAt: &future},
+		},
+		{
+			EditItem: store.EditItem{Key: store.RRsetKey(zone, sameName, dns.TypeA), Value: store.Value{RRset: &sameRR}},
+			Meta:     &store.RRsetMetaPatch{SetComment: true, Comment: "old", SetExpiresAt: true, ExpiresAt: &future},
+		},
+		{
+			EditItem: store.EditItem{Key: store.RRsetKey(zone, delAllName, dns.TypeA), Value: store.Value{RRset: &delAllRR}},
+			Meta:     &store.RRsetMetaPatch{SetDisabled: true, Disabled: true},
+		},
+		{
+			EditItem: store.EditItem{Key: store.RRsetKey(zone, mixedName, dns.TypeA), Base: mixedABase, Value: store.Value{RRset: &mixedDisA}},
+			Meta:     &store.RRsetMetaPatch{SetDisabled: true, Disabled: true},
+		},
+		{
+			EditItem: store.EditItem{Key: store.RRsetKey(zone, mixedName, dns.TypeTXT), Base: mixedTXTBase, Value: store.Value{RRset: &mixedTXT}},
+		},
+	}, nil, nil)
+	must(t, err)
+
+	send := func(id uint16, prereqs, updates []dns.Record) dns.RCode {
+		t.Helper()
+		raw := buildUpdate(t, id, "example", dns.TypeSOA, dns.ClassIN, nil, prereqs, updates)
+		signed, reqMAC := cli.sign(t, raw, env.tick())
+		rep := respond(t, env.resp, signed, TCP)
+		cli.verifyAnswer(t, rep.Message, reqMAC, 0)
+		return rep.RCode
+	}
+
+	// 1. Disabled RRset is invisible to RFC 2136 prerequisites.
+	if rc := send(1, []dns.Record{{Name: disName, Type: dns.TypeANY, Class: dns.ClassANY}}, nil); rc != dns.RCodeNXDomain {
+		t.Fatalf("YXDOMAIN on disabled name = %s, want NXDOMAIN", rc)
+	}
+	if rc := send(2, []dns.Record{{Name: disName, Type: dns.TypeA, Class: dns.ClassANY}}, nil); rc != dns.RCodeNXRRSet {
+		t.Fatalf("YXRRSET on disabled RRset = %s, want NXRRSET", rc)
+	}
+	if rc := send(3, []dns.Record{{Name: disName, Type: dns.TypeANY, Class: dns.ClassNONE}}, nil); rc != dns.RCodeNoError {
+		t.Fatalf("NXDOMAIN on disabled name = %s, want NOERROR", rc)
+	}
+	if rc := send(4, []dns.Record{{Name: disName, Type: dns.TypeA, Class: dns.ClassNONE}}, nil); rc != dns.RCodeNoError {
+		t.Fatalf("NXRRSET on disabled RRset = %s, want NOERROR", rc)
+	}
+
+	// 1b. Mixed owner name (www.example. A disabled + www.example. TXT active):
+	// YXDOMAIN succeeds (TXT is active), YXRRSET A returns NXRRSET, YXRRSET TXT & NXRRSET A succeed.
+	if rc := send(10, []dns.Record{{Name: mixedName, Type: dns.TypeANY, Class: dns.ClassANY}}, nil); rc != dns.RCodeNoError {
+		t.Fatalf("YXDOMAIN on mixed name (active TXT + disabled A) = %s, want NOERROR", rc)
+	}
+	if rc := send(11, []dns.Record{{Name: mixedName, Type: dns.TypeA, Class: dns.ClassANY}}, nil); rc != dns.RCodeNXRRSet {
+		t.Fatalf("YXRRSET A on mixed name with disabled A = %s, want NXRRSET", rc)
+	}
+	if rc := send(12, []dns.Record{{Name: mixedName, Type: dns.TypeTXT, Class: dns.ClassANY}}, nil); rc != dns.RCodeNoError {
+		t.Fatalf("YXRRSET TXT on mixed name with active TXT = %s, want NOERROR", rc)
+	}
+	if rc := send(13, []dns.Record{{Name: mixedName, Type: dns.TypeA, Class: dns.ClassNONE}}, nil); rc != dns.RCodeNoError {
+		t.Fatalf("NXRRSET A on mixed name with disabled A = %s, want NOERROR", rc)
+	}
+
+	// 2. Adding an A record over a disabled RRset replaces it cleanly (no merge of disabled IP, no phantom disabled/comment/expires_at).
+	if rc := send(5,
+		[]dns.Record{{Name: disName, Type: dns.TypeA, Class: dns.ClassNONE}},
+		[]dns.Record{{Name: disName, Type: dns.TypeA, Class: dns.ClassIN, TTL: 120, Data: mustParseData(t, dns.TypeA, "192.0.2.99", "example")}},
+	); rc != dns.RCodeNoError {
+		t.Fatalf("UpdateAdd over disabled RRset = %s, want NOERROR", rc)
+	}
+	disItem, err := env.store.Item(ctx, store.RRsetKey(zone, disName, dns.TypeA))
+	must(t, err)
+	if disItem.Value.Meta != nil && !disItem.Value.Meta.IsZero() {
+		t.Fatalf("phantom metadata inherited after UpdateAdd over disabled RRset: %+v", disItem.Value.Meta)
+	}
+	if disItem.Value.RRset.Len() != 1 {
+		t.Fatalf("expected 1 record (not merged with disabled IP), got %d", disItem.Value.RRset.Len())
+	}
+	if r := env.store.Zones().Find(zone, dns.TypeA).Lookup(disName, dns.TypeA); r.Kind != dns.Found {
+		t.Fatalf("recreated RRset not visible in DNS answers: %v", r.Kind)
+	}
+
+	// 3. Delete + recreate weighted RRset via RFC 2136 leaves zero phantom weights/comment/expires_at.
+	if rc := send(6, nil, []dns.Record{{Name: wName, Type: dns.TypeA, Class: dns.ClassANY}}); rc != dns.RCodeNoError {
+		t.Fatalf("UpdateDeleteRRset weighted = %s, want NOERROR", rc)
+	}
+	if rc := send(7, nil, []dns.Record{
+		{Name: wName, Type: dns.TypeA, Class: dns.ClassIN, TTL: 300, Data: mustParseData(t, dns.TypeA, "192.0.2.20", "example")},
+		{Name: wName, Type: dns.TypeA, Class: dns.ClassIN, TTL: 300, Data: mustParseData(t, dns.TypeA, "192.0.2.21", "example")},
+	}); rc != dns.RCodeNoError {
+		t.Fatalf("UpdateAdd recreated weighted = %s, want NOERROR", rc)
+	}
+	wItem, err := env.store.Item(ctx, store.RRsetKey(zone, wName, dns.TypeA))
+	must(t, err)
+	if wItem.Value.Meta != nil && !wItem.Value.Meta.IsZero() {
+		t.Fatalf("phantom metadata inherited after delete+recreate: %+v", wItem.Value.Meta)
+	}
+	snap := env.store.ServedSnapshot()
+	if pool := snap.WeightedPool(snap.Zones.Find(zone, dns.TypeA), wName, dns.TypeA); pool != nil {
+		t.Fatalf("phantom WeightedPool remained after delete+recreate: %v", pool)
+	}
+
+	// 4. Single-packet DeleteRRset + Add with identical RDATA clears old metadata cleanly.
+	if rc := send(8, nil, []dns.Record{
+		{Name: sameName, Type: dns.TypeA, Class: dns.ClassANY},
+		{Name: sameName, Type: dns.TypeA, Class: dns.ClassIN, TTL: 300, Data: mustParseData(t, dns.TypeA, "192.0.2.30", "example")},
+	}); rc != dns.RCodeNoError {
+		t.Fatalf("same-packet delete+add = %s, want NOERROR", rc)
+	}
+	sameItem, err := env.store.Item(ctx, store.RRsetKey(zone, sameName, dns.TypeA))
+	must(t, err)
+	if sameItem.Value.Meta != nil && !sameItem.Value.Meta.IsZero() {
+		t.Fatalf("phantom metadata survived same-packet delete+add: %+v", sameItem.Value.Meta)
+	}
+
+	// 5. DeleteAll clears disabled RRsets at a name so adding a CNAME succeeds.
+	if rc := send(9, nil, []dns.Record{
+		{Name: delAllName, Type: dns.TypeANY, Class: dns.ClassANY},
+		{Name: delAllName, Type: dns.TypeCNAME, Class: dns.ClassIN, TTL: 300, Data: mustParseData(t, dns.TypeCNAME, "target.example.", "example")},
+	}); rc != dns.RCodeNoError {
+		t.Fatalf("DeleteAll + Add CNAME over disabled A = %s, want NOERROR", rc)
+	}
+	if r := env.store.Zones().Find(zone, dns.TypeCNAME).Lookup(delAllName, dns.TypeCNAME); r.Kind != dns.Found {
+		t.Fatalf("CNAME not active after DeleteAll over disabled A: %v", r.Kind)
+	}
 }

@@ -1,7 +1,9 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -129,6 +131,7 @@ func (s *Store) edit(ctx context.Context, author string, source Source, dry bool
 			return fmt.Errorf("this server has used its last number of batch: %w", ErrIdentity)
 		}
 		ed := editor{applier: s.newApplier(t, version), store: s}
+		defer ed.clearOpenedPrivate()
 		e := Edit{Author: author, Source: source}
 		if e.Items, err = items(&ed); err != nil {
 			return err
@@ -169,7 +172,8 @@ func (s *Store) edit(ctx context.Context, author string, source Source, dry bool
 		if result.NotSigned, err = s.sign(ctx, next, true); err != nil {
 			return err
 		}
-		t.confirmed = func() { s.publish(next.copies(), result.Changed) }
+		published := next.publishedKeys(result.Changed)
+		t.confirmed = func() { s.publish(next.copies(), published) }
 		return ed.record(batch.BatchInfo, changes, state)
 	})
 	var invalid *InvalidError
@@ -216,7 +220,15 @@ func (e *Edit) check() error {
 // editor applies an edit of this server.
 type editor struct {
 	*applier
-	store *Store
+	store         *Store
+	openedPrivate [][]byte // plaintext private buffers opened by keys.open; zeroed on edit exit (D-0064)
+}
+
+func (e *editor) clearOpenedPrivate() {
+	for _, buf := range e.openedPrivate {
+		clear(buf)
+	}
+	e.openedPrivate = nil
 }
 
 // changes compares the versions read with the current ones, and makes the changes of the batch.
@@ -341,6 +353,25 @@ func (e *editor) changes(items []EditItem) ([]Change, error) {
 			}
 		}
 		c := Change{Key: key, Op: OpPut, Value: item.Value, Private: item.Private, PreviousVersion: r.known(knownFloor)}
+		if key.Kind == KindRRset && key.View == "" && !item.Value.IsZero() &&
+			(item.Value.Meta == nil || item.Value.Meta.IsZero()) &&
+			(item.Value.Raw == nil || len(item.Value.Raw.Meta) == 0) {
+			if zRow, zerr := e.load(key.zoneKey()); zerr == nil && len(zRow.value) > 0 && bytes.Contains(zRow.value, []byte(`"rrset_meta"`)) {
+				if _, hasLegacy := ParseZoneData(zRow.value).RRsetMeta[RRsetMetaKey(key.Name, key.Type)]; hasLegacy {
+					c.Value.Meta = nil
+					switch {
+					case c.Value.RRset != nil:
+						rawCopy := rawOf(c.Value.RRset)
+						rawCopy.Meta = json.RawMessage(`{}`)
+						c.Value.Raw = rawCopy
+					case c.Value.Raw != nil:
+						rawCopy := *c.Value.Raw
+						rawCopy.Meta = json.RawMessage(`{}`)
+						c.Value.Raw = &rawCopy
+					}
+				}
+			}
+		}
 		if c.Created.Zone, err = created(kinds[key.Kind].zone, key.zoneKey()); err != nil {
 			return nil, err
 		}
@@ -366,9 +397,10 @@ func (e *editor) changes(items []EditItem) ([]Change, error) {
 			if c.Private, err = e.keys.open(key.privateRef(), r.private); err != nil {
 				return nil, err
 			}
+			e.openedPrivate = append(e.openedPrivate, c.Private)
 		}
 		if decodePrevious {
-			if c.Previous, err = e.store.decode(key, r.value); err != nil {
+			if c.Previous, err = e.store.decodeWithMeta(key, r.value, r.meta); err != nil {
 				return nil, err
 			}
 		}
@@ -462,11 +494,12 @@ func (e *editor) run(changes []preparedChange) error {
 // judge tells the problems that an edit is refused for from the ones that it returns as warnings.
 func judge(a *applier, changes []preparedChange, problems []foundProblem) (warnings []ZoneProblem, err error) {
 	var errs itemErrors
-	b := blamer{applier: a, byName: map[Key][]preparedChange{}}
+	b := blamer{applier: a, byName: map[Key][]preparedChange{}, editedZones: map[dns.Name]bool{}}
 	for _, c := range changes {
 		name := c.Key
 		name.Type = 0
 		b.byName[name] = append(b.byName[name], c)
+		b.editedZones[c.Key.Zone.Lower()] = true
 	}
 	for _, p := range problems {
 		edited := errors.Is(p.Err, dns.ErrWildcardNS) && b.edited(p)
@@ -490,15 +523,20 @@ func (b *blamer) edited(p foundProblem) bool {
 // blamer finds the items of an edit that made a problem.
 type blamer struct {
 	*applier
-	byName map[Key][]preparedChange // by the key of a set without the type
+	byName      map[Key][]preparedChange // by the key of a set without the type
+	editedZones map[dns.Name]bool        // lower-case zones directly touched by changes
 }
 
 // blame adds the error of a new problem to each item that made it: the set that has it, or the
 // deletion that brought that set back, and the ones at the name that it leads to. When there are
 // none, as when the deletion of a delegation or a new wildcard uncovers an alias, the error is of
-// the edit as a whole. It returns false if the zone was created over sets that were waiting for it,
-// and the problem was already in them.
+// the edit as a whole. It returns false if the problem belongs to a dependent zone not directly
+// edited by this batch (degrading it to a warning per D-0017), or if the zone was created over
+// sets that were waiting for it and the problem was already in them.
 func (b *blamer) blame(errs *itemErrors, p foundProblem) bool {
+	if !b.editedZones[p.Zone.Zone.Lower()] {
+		return false
+	}
 	before := len(*errs)
 	at := Key{Kind: KindRRset, Zone: p.Zone.Zone, View: p.Zone.View, Name: p.Name}
 	for _, c := range b.byName[at] {

@@ -129,9 +129,9 @@ func TestF15TSIGRequestAndChain(t *testing.T) {
 		t.Fatalf("KeyName = %s, want %s", ts.KeyName(), keyName)
 	}
 
-	// Server signs two chained response messages; client verifies chain.
-	prevMAC := reqMAC
-	for i := range 2 {
+	// Server signs three chained response messages; client verifies RFC 8945 §5.3.1 chain.
+	verifier := key.NewResponseVerifier(reqMAC)
+	for i := range 3 {
 		b.Reset(buf, Header{ID: 0x1234, Response: true, Authoritative: true})
 		_ = b.AddQuestion(Question{Name: qname, Type: TypeAXFR, Class: ClassIN})
 		rawResp, err := b.Finish()
@@ -142,11 +142,12 @@ func TestF15TSIGRequestAndChain(t *testing.T) {
 		if err != nil {
 			t.Fatalf("SignChain[%d]: %v", i, err)
 		}
-		nextMAC, err := key.VerifyResponse(signedResp, prevMAC, now)
-		if err != nil {
-			t.Fatalf("VerifyResponse[%d]: %v", i, err)
+		if err := verifier.Verify(signedResp, now); err != nil {
+			t.Fatalf("verifier.Verify[%d]: %v", i, err)
 		}
-		prevMAC = nextMAC
+	}
+	if err := verifier.Finish(); err != nil {
+		t.Fatalf("verifier.Finish: %v", err)
 	}
 }
 

@@ -7,12 +7,13 @@ credential.
 
 ## Where it listens
 
-The API is on `http.listen` and, with a certificate, on `https.listen`:
+The API is on `http.listen`, optionally on a local Unix domain socket (`http.unix_socket`, `0600`), and, with a
+certificate, on `https.listen`:
 
 | Installation | Configuration |
 |---|---|
 | HTTPS in the server itself | `https.cert_file` and `https.key_file` (checked every minute and immediately on `SIGHUP`; a new certificate needs no restart, and a wrong one leaves the one in use), or automatic ACME with `https.acme.enabled: true` and `https.acme.accept_terms: true` (HTTP-01 on `http.listen` and/or TLS-ALPN-01 on `https.listen`) |
-| Behind a reverse proxy | `http.trusted_proxies` with the addresses of the proxy, which sends `X-Forwarded-For` and `X-Forwarded-Proto` |
+| Behind a reverse proxy | `http.trusted_proxies` with the addresses of the proxy, which sends `X-Forwarded-For` and `X-Forwarded-Proto` (or `http.unix_socket` for a local reverse proxy over a Unix domain socket) |
 | HTTP only | for the machine itself |
 
 **Passwords, sessions and tokens need a connection that nobody can read.** Over HTTP they are refused with 403 and the
@@ -122,7 +123,7 @@ Named views serve different answers for a zone depending on client IP networks o
 - `PUT /zones/{zone}/views/{view}` updates `priority`, `networks` and `countries` with `If-Match` (`412 version_conflict` with `current` if changed; editor or administrator).
 - `DELETE /zones/{zone}/views/{view}` deletes the view and all of its record overrides with `If-Match` (editor or administrator).
 - Record routes (`GET /zones/{zone}/rrsets`, `GET/PUT/DELETE /zones/{zone}/rrsets/{name}/{type}`, `POST /zones/{zone}/batches`) accept an optional `?view=<name>` query parameter to read or edit only the overrides of that named view. Omitting `view` operates on the default view. Overriding `SOA` or DNSSEC record types in a named view is refused with `422 invalid_request`.
-- Tokens restricted to ACME challenges (`acme_only`) are refused with `403 credential_not_accepted` on all `/views` routes and whenever `?view=` is passed.
+- Tokens restricted to ACME challenges (`acme_only`) are refused with `403 credential_not_accepted` on all `/views` routes and whenever `?view=` is passed; tokens restricted by granular `rules` (F11) operate only on the default view and are refused with `403 forbidden` on all `/views` routes and whenever `?view=` is passed (before checking view existence, preventing enumeration of named or `private` views).
 - `GET /status` always includes `geoip` (`{ configured, loaded, updated_at }`) and emits the `geoip_unavailable` warning to administrators when at least one zone has a country-based view while no GeoIP database is loaded.
 
 ### History and restoration
@@ -156,7 +157,15 @@ or a non-ACME token) and never includes secrets. Creating (`POST /zones/{zone}/t
 The server generates a random secret (32 bytes for `hmac-sha256`, 64 bytes for `hmac-sha512`) and returns it in Base64 once.
 Key names are single DNS labels unique within the zone (409 `name_in_use`, at most 100 keys per zone with 409 `limit_reached`);
 the full DNS UPDATE key name is `<name>.<zone>`. Setting `acme_only: true` restricts the key to `_acme-challenge` TXT records,
-optionally narrowed to `acme_name` within the zone. See [ACME DNS-01 and DNS UPDATE](acme.md) for client examples.
+optionally narrowed to `acme_name` within the zone, and prevents the key from being used for zone transfers (`AXFR`/`IXFR`/`XoT`/`XoQ`),
+`EDNS EXPIRE`, or `DNS NOTIFY`; setting granular `rules` (F11) likewise restricts the key to DNS UPDATE records matching its rules
+and prevents its use for zone transfers, `EDNS EXPIRE`, or `DNS NOTIFY`. `POST /zones` refuses any TSIG key references (`D-0067`) —
+create the zone first, create an unrestricted TSIG key (`acme_only: false` and without `rules`), and then attach it via
+`PUT /zones/{zone}/transfer`. `PUT /zones/{zone}/transfer` only accepts unrestricted TSIG keys (`acme_only: false` and without
+`rules`) belonging to the target zone (or, for catalog-managed `secondary` zones, to their existing `owner_catalog`
+`secondary_catalog` zone), returning `422 invalid_request` without revealing keys of other zones. Deactivating a key's owner
+account or revoking/downgrading its `Editor` permission on the zone immediately invalidates the key across all DNS operations.
+See [ACME DNS-01 and DNS UPDATE](acme.md) and [Zone transfers](transfers.md) for client examples.
 
 ### Servers
 
@@ -182,6 +191,9 @@ All operational logging routes require an administrator (session or non-ACME adm
   warnings (`backup_disabled`, `backup_failed`, `certificate_not_renewed`, `geoip_unavailable`).
 - **Logged queries** (`GET /query-log/entries`): reads DNS query log files on this server from newest to oldest with
   optional `zone`, `cursor`, and `limit` filters. Answers 409 `log_unavailable` when `log.query` does not write to files.
+- **Export logged queries** (`GET /query-log/export`): exports DNS query log entries in NDJSON (`format=ndjson`, default)
+  or CSV (`format=csv`), with optional `zone`, `name`, `type`, `rcode`, `transport`, `since`, `until`, and `limit`
+  (1–1000) filters. Answers 409 `log_unavailable` when `log.query` does not write to files.
 - **Audit and access logs** (`GET /audit`, `GET /access-log`): list local administrative audit records (accounts,
   passwords, permissions, tokens, TSIG keys, zones, DNSSEC, servers, query-log, and debug changes) and HTTP API access
   records (method, parameterized route, account or `null`, resolved client IP, and HTTP status, without bodies or web UI
@@ -257,20 +269,21 @@ curl -H "Authorization: Bearer $UDNS_TOKEN" 'https://ns1.example.net/api/v1/zone
 
 | What | Limit |
 |---|---|
-| body of a request | 1 MB; 32 KB in `POST /session` and `PUT /me/password` |
+| body of a request | 1 MB; 128 KB in `POST /tools/tlsa-from-pem`; 32 KB in `POST /session`, `PUT /me/password` and `POST /tokens` |
+| in-flight body memory budget | 16 MB global / 4 MB per account (authenticated) and 4 MB global / 64 KB per source (unauthenticated), charged incrementally as bytes arrive |
 | headers of a request | 16 KB |
-| time to send the headers, and the whole request | 10 and 30 seconds |
+| time to send the headers, and the whole request | 10 and 30 seconds (5 seconds for the body of `POST /session`) |
 | time for the answer | 50 seconds |
-| time until the client has the whole answer | 60 seconds, from the headers of the request; then it is cut |
+| time until the client has the whole answer | 60 seconds, from the headers of the request (reduced to 5 seconds when the listener exceeds 50% of its connection limit); then it is cut |
 | connection without a request | 60 seconds |
-| connections to each service | 256, and 64 of the same address, except a proxy of the list. At 256, a new one takes the place of a quiet one; at 64, it is refused |
+| connections to each service | 256, and 64 per client prefix (/32 IPv4 or /56 IPv6), except a proxy of the list. At 256, a new one takes the place of the oldest quiet connection, or—when all are busy—fairly preempts the oldest active connection of the untrusted peer with the highest count (strictly above 1 and above the incoming peer's count; trusted proxies are never preempted while busy); at 64, it is refused |
 | requests at the same time | 20 for each token, session or address |
 | requests | 20 per second for each token or session, or for each address without a credential |
 | items in a page | 1000, or about 1 MB (zone history: about 128 KB or 500 changes, always at least one complete batch) |
 | lists of sets, histories, batches and restorations at the same time | 4 in the whole server; the others wait |
 | `conflicts` of a batch that was refused | the first ones, up to about 1 MB |
 | changes in a batch, and in a restoration | 1000 |
-| zones created at once | 256 |
+| zones created at once | 256 (up to 250 for `catalog` zones, which create 4 items per zone within the 1000-item batch limit) |
 | tokens of an account, TSIG keys of a zone | 100 |
 | named views of a zone | 32 (up to 1000 networks and 256 countries per view) |
 | query logging of the server, debug mode | up to 72 hours |
@@ -303,7 +316,15 @@ These fields of the contract are for programs, such as the tests that check ever
 
 In a path that starts with `/zones/{zone}`, the role is the one in that zone. In the others, `administrator` is an
 administrator, or a token of one with that role and without a list of zones. `GET /zones` is open to any account,
-which gets only the zones that it sees.
+which gets only the zones that it sees. Cross-zone references in `PUT /zones/{zone}/options` (`alias_of` and
+`template`) also require read access (`ReadRecords`) on the target zone and every zone along its transitive
+`alias_of`/`template` chain — answering `404 not_found` when any referenced zone is outside the credential's scope or
+the target does not exist, without revealing existence or cycles — and only accept active (`disabled: false`) `primary`
+target zones. Similarly, `sync_ptr: true` on `A`/`AAAA` edits (`PUT /zones/{zone}/rrsets/{name}/{type}` and
+`POST /zones/{zone}/batches`) only targets active (`disabled: false`), non-alias `primary` reverse zones: reverse zones
+outside the caller's scope are silently skipped without reading or modifying them (indistinguishable from an unhosted
+reverse zone), while a caller that can see the reverse zone without edit permission (such as a `viewer`) receives
+`403 forbidden` before any existing `PTR` record is inspected.
 
 ## Changing the contract
 

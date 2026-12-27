@@ -164,10 +164,96 @@ describe("views page", () => {
     // Typed value is preserved.
     expect(dialog.getByLabelText<HTMLInputElement>("Priority").value).toBe("5");
 
-    // Read what is there now updates version so saving again succeeds.
+    // Read what is there now updates version and untouched fields while keeping touched priority.
+    expect(dialog.getByText("Current private")).toBeDefined();
     await user.click(dialog.getByRole("button", { name: "Read what is there now" }));
+    expect(dialog.getByLabelText<HTMLInputElement>("Priority").value).toBe("5");
+    expect(dialog.getByLabelText<HTMLInputElement>("Countries (ISO alpha-2)").value).toBe("AR, BR");
+    expect(dialog.getByText(/Current value on the server:/)).toBeDefined();
     await user.click(dialog.getByRole("button", { name: "Save view" }));
     expect(await screen.findByText(/View brazil saved\./)).toBeDefined();
+    const afterFirstConflict = await api.getView(
+      "example.net",
+      "brazil",
+      new AbortController().signal,
+    );
+    expect(afterFirstConflict.priority).toBe(5);
+    expect(afterFirstConflict.countries).toEqual(["AR", "BR"]);
+
+    // 412 without `current` (conflict === undefined) resyncs base and untouched fields after onReload
+    // so save succeeds without clobbering concurrent changes to countries/private,
+    // and 422 field error on `private` renders inline on the checkbox.
+    await user.click(await button("Edit view brazil"));
+    dialog = await inDialog("Edit view brazil");
+    await user.clear(dialog.getByLabelText("Priority"));
+    await paste(user, dialog.getByLabelText("Priority"), "7");
+    const cur2 = await api.getView("example.net", "brazil", new AbortController().signal);
+    await api.updateView("example.net", cur2, {
+      priority: 25,
+      networks: ["198.51.100.0/24"],
+      countries: ["BR", "CL"],
+      private: true,
+    });
+    const { transport } = transportModule;
+    let stripCurrentOnce = true;
+    let failPrivateOnce = true;
+    const spy = vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      if (init.method === "PUT" && !stripCurrentOnce && failPrivateOnce) {
+        failPrivateOnce = false;
+        return Response.json(
+          {
+            type: "about:blank",
+            title: "Unprocessable Entity",
+            status: 422,
+            code: "invalid_request",
+            detail: "Private setting refused.",
+            errors: [
+              {
+                index: null,
+                field: "private",
+                name: null,
+                type: null,
+                detail: "Private flag not allowed here.",
+              },
+            ],
+          },
+          { status: 422, headers: { "Content-Type": "application/problem+json" } },
+        );
+      }
+      const response = await transport(path, init);
+      if (init.method === "PUT" && response.status === 412 && stripCurrentOnce) {
+        stripCurrentOnce = false;
+        const body = (await response.json()) as Record<string, unknown>;
+        return Response.json({ ...body, current: undefined }, { status: 412 });
+      }
+      return response;
+    });
+    await user.click(dialog.getByRole("button", { name: "Save view" }));
+    await dialog.findByText("Could not save the view");
+    await user.click(dialog.getByRole("button", { name: "Read what is there now" }));
+    await waitFor(() => {
+      expect(dialog.queryByText("Could not save the view")).toBeNull();
+      expect(dialog.getByLabelText<HTMLInputElement>("Countries (ISO alpha-2)").value).toBe(
+        "BR, CL",
+      );
+      expect(
+        dialog.getByLabelText<HTMLInputElement>("Private view (ignore EDNS Client Subnet)").checked,
+      ).toBe(true);
+    });
+    expect(dialog.getByLabelText<HTMLInputElement>("Priority").value).toBe("7");
+    await user.click(dialog.getByRole("button", { name: "Save view" }));
+    expect(await dialog.findByText("Private flag not allowed here.")).toBeDefined();
+    spy.mockRestore();
+    await user.click(dialog.getByRole("button", { name: "Save view" }));
+    expect(await screen.findByText(/View brazil saved\./)).toBeDefined();
+    const afterSecondConflict = await api.getView(
+      "example.net",
+      "brazil",
+      new AbortController().signal,
+    );
+    expect(afterSecondConflict.priority).toBe(7);
+    expect(afterSecondConflict.countries).toEqual(["BR", "CL"]);
+    expect(afterSecondConflict.private).toBe(true);
 
     // Delete view via ConfirmDialog.
     await user.click(await button("Delete view brazil"));

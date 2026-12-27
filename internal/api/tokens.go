@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
@@ -11,6 +12,87 @@ import (
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
+
+// ruleView is the schema UpdateRule of the contract (F11, D-0057).
+type ruleView struct {
+	Pattern string   `json:"pattern"`
+	Types   []string `json:"types"`
+}
+
+func viewRules(rules []auth.Rule) []ruleView {
+	if len(rules) == 0 {
+		return nil
+	}
+	out := make([]ruleView, len(rules))
+	for i, r := range rules {
+		types := make([]string, len(r.Types))
+		for j, t := range r.Types {
+			types[j] = t.String()
+		}
+		out[i] = ruleView{Pattern: r.Pattern, Types: types}
+	}
+	return out
+}
+
+// readRules reads and validates the optional granular rules field of NewToken or NewTsigKey (F11, D-0057).
+// When singleZone is non-nil (TSIG key), every rule pattern must fall within that zone.
+func readRules(f *form, acmeOnly bool, singleZone *dns.Name) []auth.Rule {
+	if !f.has("rules") {
+		return nil
+	}
+	if f.fields["rules"].Kind() == 'n' {
+		return nil
+	}
+	ruleForms := f.objects("rules", auth.MaxRules)
+	if acmeOnly {
+		f.fail("rules", "Cannot be combined with acme_only.")
+		return nil
+	}
+	out := make([]auth.Rule, 0, len(ruleForms))
+	for i, rf := range ruleForms {
+		idx := i
+		beforePat := len(rf.findings)
+		rawPat := rf.text("pattern", maxNameText)
+		var canon string
+		if len(rf.findings) == beforePat {
+			var base dns.Name
+			var err error
+			canon, base, _, err = auth.ParseRulePattern(rawPat)
+			switch {
+			case err != nil:
+				rf.fail("pattern", "Must be a complete DNS name or a wildcard such as *.sub.example.com.")
+			case singleZone != nil && !base.IsSubdomainOf(*singleZone):
+				rf.fail("pattern", "The pattern is not in this zone.")
+			}
+		}
+		beforeTypes := len(rf.findings)
+		rawTypes := rf.texts("types", auth.MaxRuleTypes)
+		var parsedTypes []dns.Type
+		if len(rf.findings) == beforeTypes {
+			for _, rawType := range rawTypes {
+				t, wrong := readType(rawType)
+				switch {
+				case wrong != "":
+					rf.fail("types", "%s", wrong)
+				case !auth.ValidRuleType(t):
+					rf.fail("types", "Must be a DNS record type, not a meta-type.")
+				default:
+					if !slices.Contains(parsedTypes, t) {
+						parsedTypes = append(parsedTypes, t)
+					}
+				}
+			}
+		}
+		for _, found := range rf.all() {
+			found.Index = &idx
+			f.findings = append(f.findings, found)
+		}
+		if len(rf.findings) == 0 && canon != "" && len(parsedTypes) > 0 {
+			out = append(out, auth.Rule{Pattern: canon, Types: parsedTypes})
+		}
+	}
+	return out
+}
 
 // tokenView is the schema Token of the contract.
 type tokenView struct {
@@ -20,6 +102,7 @@ type tokenView struct {
 	Zones      []string   `json:"zones"` // null is all of them
 	ACMEOnly   bool       `json:"acme_only"`
 	ACMEName   *string    `json:"acme_name"`
+	Rules      []ruleView `json:"rules,omitempty"`
 	CreatedAt  time.Time  `json:"created_at"`
 	ExpiresAt  *time.Time `json:"expires_at"`
 	LastUsedAt *time.Time `json:"last_used_at"`
@@ -27,8 +110,8 @@ type tokenView struct {
 }
 
 func viewToken(t auth.Token) any {
-	v := tokenView{ID: t.ID, Name: t.Name, Role: string(t.Scope.Role), ACMEOnly: t.Scope.ACMEOnly, CreatedAt: t.Created.UTC(),
-		ExpiresAt: instantOrNull(t.Expires), LastUsedAt: instantOrNull(t.LastUsed), Version: t.Version.String()}
+	v := tokenView{ID: t.ID, Name: t.Name, Role: string(t.Scope.Role), ACMEOnly: t.Scope.ACMEOnly, Rules: viewRules(t.Scope.Rules),
+		CreatedAt: t.Created.UTC(), ExpiresAt: instantOrNull(t.Expires), LastUsedAt: instantOrNull(t.LastUsed), Version: t.Version.String()}
 	if !t.Scope.AllZones {
 		v.Zones = make([]string, 0, len(t.Scope.Zones))
 		for _, zone := range t.Scope.Zones {
@@ -88,7 +171,14 @@ func (a *API) createToken(r *request) (reply, error) {
 	if n.Scope.ACMEOnly && n.Scope.Role != auth.Editor && n.Scope.Role != "" {
 		f.fail("role", "A token restricted to ACME challenges has the role editor.")
 	}
-	f.orNull("expires_at", func() { n.Expires = f.instant("expires_at") })
+	n.Scope.Rules = readRules(f, n.Scope.ACMEOnly, nil)
+	f.orNull("expires_at", func() {
+		before := len(f.findings)
+		n.Expires = f.instant("expires_at")
+		if len(f.findings) == before && n.Expires.IsZero() {
+			f.fail("expires_at", "%s", sentence(auth.ErrExpired))
+		}
+	})
 	if err := f.done(); err != nil {
 		return reply{}, err
 	}
@@ -100,7 +190,7 @@ func (a *API) createToken(r *request) (reply, error) {
 		return reply{}, err
 	}
 	a.security(r, ulog.LevelInfo, "token created", ulog.String("id", t.ID), ulog.String("label", t.Name), ulog.String("role", string(t.Scope.Role)))
-	a.audit(r, "token.create", t.ID, fmt.Sprintf("name=%s role=%s acme_only=%t", t.Name, t.Scope.Role, t.Scope.ACMEOnly))
+	a.audit(r, "token.create", t.ID, fmt.Sprintf("name=%s role=%s acme_only=%t rules=%d", t.Name, t.Scope.Role, t.Scope.ACMEOnly, len(t.Scope.Rules)))
 	return reply{status: http.StatusCreated, body: map[string]any{"token": viewToken(t), "secret": value.Reveal()}}, nil
 }
 

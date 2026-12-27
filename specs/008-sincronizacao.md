@@ -39,7 +39,10 @@ tem efeito.
   sessão TLS e o seu papel (quem conecta ou quem aceita). Nenhum dado é aceito antes disso.
 - Se dois servidores se conectarem um ao outro ao mesmo tempo, fica a conexão aberta pelo de menor identidade.
 - Sinal de vida a cada 5 segundos; a conexão cai após 15 segundos sem resposta.
-- Nova tentativa após 1 segundo, dobrando até 30 segundos, com variação aleatória.
+- Nova tentativa após 1 segundo, dobrando até 30 segundos, com variação aleatória. O contador de tentativas só volta a
+  zero após uma conexão com progresso real (troca válida de dados ou cópia concluída) sem erro de protocolo, falha de
+  cópia completa ou remoção do servidor; em caso de falha de protocolo ou rejeição/erro na cópia completa, o backoff
+  exponencial é preservado.
 
 ### Troca do segredo
 
@@ -59,6 +62,21 @@ Durante a troca, uma conexão é aceita com qualquer um dos dois.
 - Após gravar, o servidor confirma enviando o resumo atualizado.
 - Se os lotes necessários já foram apagados, o servidor envia uma cópia completa: itens vigentes, marcas de
   exclusão, histórico disponível e resumo.
+- O envio e a recepção da cópia completa operam em *streaming* bloco a bloco, sem acumular a cópia inteira em memória:
+  no emissor, a exportação paginada do SQLite (limitada a no máximo 2 exportações concorrentes para preservar conexões
+  de leitura livres para a API, sincronização e gestão local) grava os blocos em arquivo temporário `0600` em
+  `data_dir/tmp/`, cifrados por bloco com chave efêmera AES-256-GCM mantida apenas em RAM, encerrando a transação de
+  leitura SQLite WAL e liberando a conexão de leitura antes de iniciar o envio pela rede sob contrapressão pelo teto
+  agregado de bytes da fila de saída (8 MiB por par, com reserva dedicada para quadros de controle); no receptor, os
+  blocos recebidos também são gravados em arquivo temporário `0600` cifrado com chave efêmera AES-256-GCM em RAM e
+  importados em uma única transação SQLite atômica lendo um bloco por vez. Em ambos os lados, a chave efêmera é zerada
+  e o arquivo temporário é removido imediatamente ao concluir, falhar ou desconectar (e sobras de queda são limpas na
+  partida seguinte), sem jamais gravar chaves privadas em texto plano em disco (`D-0035`/`D-0064`). O fluxo de cópia
+  completa P2P tem teto de segurança em disco de 65.536 blocos / 4 GiB (não limitado aos 128 MiB do arquivo de backup
+  de [015](015-backup.md)), permitindo o ingresso e a recuperação de nós mesmo quando o histórico de 90 dias excede
+  128 MiB dentro do contêiner de 256 MB. Se uma cópia completa falhar ou for rejeitada no receptor, o servidor registra
+  erro no log de serviço e expõe o aviso operacional `snapshot_failed` em `GET /api/v1/status` e `GET /api/v1/servers`,
+  limpo automaticamente assim que uma cópia completa posterior for concluída ou o par convergir.
 
 ### Quem vence
 
@@ -109,8 +127,9 @@ edições.
 
 ### Servidor lento
 
-Cada conexão tem uma fila de saída limitada. Se ela encher, a conexão é encerrada e o outro lado recupera o que
-faltou ao reconectar. A gravação local nunca espera por outro servidor.
+Cada conexão tem uma fila de saída limitada em número de quadros e em bytes agregados (256 quadros / 8 MiB), e uma fila
+de aplicação limitada em bytes agregados (8 MiB) com contrapressão TCP. Se a fila de saída encher, a conexão é
+encerrada e o outro lado recupera o que faltou ao reconectar. A gravação local nunca espera por outro servidor.
 
 ### Retirada de um servidor
 
@@ -118,10 +137,38 @@ faltou ao reconectar. A gravação local nunca espera por outro servidor.
 2. Como ele ainda conhece o segredo, a interface orienta a trocá-lo em todos, se houver suspeita de
    comprometimento.
 
+### Rollback de versão em grupo (`D-0066`)
+
+Para reverter um servidor de um grupo multi-nó à versão minor anterior (`D-0034`), nunca restaure `udns.db.schema-<n>`
+(que preserva `ServerID` e `origin.highest` pré-migração, reutilizando sequências já replicadas — inclusive o lote de
+registro automático `ensureSelfRegistered` — e causando `ErrSequence`/`WarningDuplicateIdentity` e perda de edições).
+Em vez disso: pare o servidor, remova `udns.db`, `udns.db-wal` e `udns.db-shm` (ou use pasta de dados limpa mantendo a
+configuração e `sync.group_secret`), remova a identidade antiga da lista de servidores nos pares ativos e inicie o
+binário da versão anterior. Ele sorteará uma nova identidade e sincronizará a cópia completa dos pares sem perda de
+dados. Restaurar `udns.db.schema-<n>` aplica-se apenas a servidor isolado (nó único) ou rollback simultâneo do grupo
+inteiro.
+
 ### Compatibilidade
 
 O início da conversa informa a versão do protocolo. Cada versão do software fala a atual e a da minor anterior. Sem
 versão em comum, a conexão é recusada com mensagem clara nos dois lados.
+
+No formato JSON de `batch` e `snapshot`, cada conjunto de registros (`wireRRset`) transporta opcionalmente o objeto
+`"meta"` (omitido quando vazio) com os metadados sincronizados por conjunto (`disabled`, `comment`, `expires_at`,
+`auto_hints` e `weights`, `D-0008`). Nós da versão minor anterior ignoram o campo desconhecido sem rejeitar o lote; nós
+atuais preservam campos desconhecidos dentro de `"meta"` ao retransmitir e mantêm leitura retrocompatível de
+`ZoneData.RRsetMeta` legado quando recebem lotes ou cópias completas de um par da versão minor anterior (`D-0034`).
+
+Na mensagem `have`, o campo aditivo opcional `"published"` informa explicitamente (inclusive como lista vazia `[]`) as
+chaves `(zona, view, chave)` efetivamente publicadas no conjunto `DNSKEY` do ápice servido em cada view assinada
+(inclusive zonas desatualizadas que ainda respondam com o `DNSKEY` anterior), distinguindo publicação de `DNSKEY` da
+mera assinatura em pré-publicação (`"served"`). O motor acompanha de forma monotônica, pausando durante desconexões, o
+tempo de publicação (`Published`) e o tempo de retirada após confirmação do lote de remoção do DS (`Unpublished`, apenas
+com o par sincronizado e fora do estado `waiting`). Pares da versão minor anterior ignoram `"published"` ao receber e
+omitem o campo ao enviar (`null`/ausente): a sincronização normal segue sem avisos, mas transições de *Algorithm
+Rollover* dependentes de confirmação de `DNSKEY` (passos 2→3 e 4→5 de [006](006-dnssec.md)) permanecem retidas com aviso
+operacional (`incompatible_version` em `/status` e `/servers` e aviso na tela/API de DNSSEC) até todos os pares serem
+atualizados (`D-0034`).
 
 ## Interfaces e contratos
 
@@ -131,7 +178,7 @@ Mensagens em JSON UTF-8, cada uma precedida do tamanho em 4 bytes, com limite de
 |---|---|
 | `hello` | versões do protocolo, identidade do grupo e do servidor, versão do software, hora |
 | `auth` | HMAC da sessão |
-| `have` | resumo (maior sequência por origem) e lotes com parte sigilosa ausente |
+| `have` | resumo (maior sequência por origem), lotes com parte sigilosa ausente, chaves DNSSEC assinantes (`served`) e publicadas no `DNSKEY` (`published`, opcional/aditivo `D-0034`) |
 | `batch` | um lote |
 | `snapshot` | parte de uma cópia completa, com marca de início e de fim |
 | `ping` | hora local |
@@ -160,4 +207,4 @@ Lotes e marcas de exclusão ficam até todos os servidores da lista confirmarem 
 
 ## Decisões relacionadas
 
-D-0005, D-0008, D-0009, D-0010, D-0011, D-0012, D-0017, D-0034
+D-0005, D-0008, D-0009, D-0010, D-0011, D-0012, D-0017, D-0034, D-0066, D-0068

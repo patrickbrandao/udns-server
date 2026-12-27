@@ -16,7 +16,7 @@ import (
 )
 
 // pendingOperations lists future-phase OpenAPI operations not yet implemented.
-// All 48 operations of openapi.yaml are now active in activeOperations.
+// All 62 operations of openapi.yaml are now active in activeOperations.
 var pendingOperations = map[string]string{}
 
 // loadContractYAML reads openapi.yaml directly and parses it with internal/api/contract.
@@ -770,7 +770,7 @@ func (r *runner) setupActors(ctx context.Context) error {
 	return nil
 }
 
-// activeOperations maps every operationId in openapi.yaml (48/48) to a request builder.
+// activeOperations maps every operationId in openapi.yaml (62/62) to a request builder.
 var activeOperations = map[string]opBuilder{
 	"getContract": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
 		return callSpec{path: "/openapi.json"}, nil

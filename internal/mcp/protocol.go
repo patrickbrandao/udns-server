@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
+	"errors"
 	"net/http"
 )
 
@@ -66,15 +67,25 @@ func rpcOKReply(id json.RawMessage, result any) httpReply {
 // dispatch decodes a JSON-RPC 2.0 message and routes it to the matching MCP method.
 func (s *Server) dispatch(r *request) httpReply {
 	raw := jsontext.Value(r.body)
-	if len(raw) == 0 || !raw.IsValid() {
+	if len(raw) == 0 {
+		return rpcErrReply(http.StatusBadRequest, nil, codeParseError, "Parse error: invalid JSON.")
+	}
+	tooManyDepth, err := validateJSON(raw, maxObjectFields)
+	if err != nil && !errors.Is(err, errTooManyFields) {
 		return rpcErrReply(http.StatusBadRequest, nil, codeParseError, "Parse error: invalid JSON.")
 	}
 	if raw.Kind() != '{' {
 		return rpcErrReply(http.StatusBadRequest, nil, codeInvalidRequest, "Invalid Request: body must be a JSON-RPC 2.0 object.")
 	}
+	if tooManyDepth == 1 {
+		return rpcErrReply(http.StatusBadRequest, nil, codeInvalidRequest, "Invalid Request: too many top-level fields.")
+	}
 
-	var envelope map[string]jsontext.Value
-	if err := jsonv2.Unmarshal(raw, &envelope); err != nil {
+	envelope, err := readJSONObject(raw, maxObjectFields, true)
+	if err != nil {
+		if errors.Is(err, errTooManyFields) {
+			return rpcErrReply(http.StatusBadRequest, nil, codeInvalidRequest, "Invalid Request: too many top-level fields.")
+		}
 		return rpcErrReply(http.StatusBadRequest, nil, codeParseError, "Parse error: invalid JSON object.")
 	}
 	for k := range envelope {
@@ -113,6 +124,12 @@ func (s *Server) dispatch(r *request) httpReply {
 		}
 		return rpcErrReply(http.StatusOK, id, codeInvalidParams, "Invalid params: params must be an object.")
 	}
+	if tooManyDepth >= 2 {
+		if !hasID {
+			return rpcErrReply(http.StatusBadRequest, nil, codeInvalidParams, "Invalid params: object has too many fields.")
+		}
+		return rpcErrReply(http.StatusOK, id, codeInvalidParams, "Invalid params: object has too many fields.")
+	}
 
 	// Handle notifications (no id): Streamable HTTP returns 202 Accepted with no body.
 	if !hasID {
@@ -142,8 +159,8 @@ func (s *Server) handleInitialize(id json.RawMessage, params jsontext.Value) htt
 	if len(params) == 0 || params.Kind() != '{' {
 		return rpcErrReply(http.StatusOK, id, codeInvalidParams, "Invalid params: initialize requires an object with protocolVersion.")
 	}
-	var fields map[string]jsontext.Value
-	if err := jsonv2.Unmarshal(params, &fields); err != nil {
+	fields, err := readJSONObject(params, maxObjectFields, true)
+	if err != nil {
 		return rpcErrReply(http.StatusOK, id, codeInvalidParams, "Invalid params.")
 	}
 	pv, ok := fields["protocolVersion"]
@@ -156,6 +173,9 @@ func (s *Server) handleInitialize(id json.RawMessage, params jsontext.Value) htt
 	}
 	if infoVal, exists := fields["clientInfo"]; exists && infoVal.Kind() != '{' && infoVal.Kind() != 'n' {
 		return rpcErrReply(http.StatusOK, id, codeInvalidParams, "Invalid params: clientInfo must be an object.")
+	}
+	if metaVal, exists := fields["_meta"]; exists && metaVal.Kind() != '{' && metaVal.Kind() != 'n' {
+		return rpcErrReply(http.StatusOK, id, codeInvalidParams, "Invalid params: _meta must be an object.")
 	}
 
 	negotiated := ProtocolVersion
@@ -182,12 +202,17 @@ func (s *Server) handleInitialize(id json.RawMessage, params jsontext.Value) htt
 
 func handlePing(id json.RawMessage, params jsontext.Value) httpReply {
 	if len(params) > 0 && params.Kind() == '{' {
-		var fields map[string]jsontext.Value
-		if err := jsonv2.Unmarshal(params, &fields); err != nil {
+		fields, err := readJSONObject(params, maxObjectFields, true)
+		if err != nil {
 			return rpcErrReply(http.StatusOK, id, codeInvalidParams, "Invalid params.")
 		}
-		if len(fields) > 0 {
-			return rpcErrReply(http.StatusOK, id, codeInvalidParams, "Invalid params: ping takes no parameters.")
+		for k, v := range fields {
+			if k != "_meta" {
+				return rpcErrReply(http.StatusOK, id, codeInvalidParams, "Invalid params: ping takes no parameters.")
+			}
+			if v.Kind() != '{' && v.Kind() != 'n' {
+				return rpcErrReply(http.StatusOK, id, codeInvalidParams, "Invalid params: _meta must be an object.")
+			}
 		}
 	}
 	return rpcOKReply(id, map[string]any{})
@@ -195,19 +220,25 @@ func handlePing(id json.RawMessage, params jsontext.Value) httpReply {
 
 func (s *Server) handleToolsList(r *request, id json.RawMessage, params jsontext.Value) httpReply {
 	if len(params) > 0 && params.Kind() == '{' {
-		var fields map[string]jsontext.Value
-		if err := jsonv2.Unmarshal(params, &fields); err != nil {
+		fields, err := readJSONObject(params, maxObjectFields, true)
+		if err != nil {
 			return rpcErrReply(http.StatusOK, id, codeInvalidParams, "Invalid params.")
 		}
 		for k, v := range fields {
-			if k != "cursor" {
-				return rpcErrReply(http.StatusOK, id, codeInvalidParams, "Invalid params: unknown field.")
-			}
-			if v.Kind() != 'n' {
-				var cur string
-				if v.Kind() != '"' || jsonv2.Unmarshal(v, &cur) != nil || cur != "" {
-					return rpcErrReply(http.StatusOK, id, codeInvalidParams, "Invalid params: invalid cursor.")
+			switch k {
+			case "_meta":
+				if v.Kind() != '{' && v.Kind() != 'n' {
+					return rpcErrReply(http.StatusOK, id, codeInvalidParams, "Invalid params: _meta must be an object.")
 				}
+			case "cursor":
+				if v.Kind() != 'n' {
+					var cur string
+					if v.Kind() != '"' || jsonv2.Unmarshal(v, &cur) != nil || cur != "" {
+						return rpcErrReply(http.StatusOK, id, codeInvalidParams, "Invalid params: invalid cursor.")
+					}
+				}
+			default:
+				return rpcErrReply(http.StatusOK, id, codeInvalidParams, "Invalid params: unknown field.")
 			}
 		}
 	}
@@ -225,12 +256,18 @@ func (s *Server) handleToolsCall(r *request, id json.RawMessage, params jsontext
 	if len(params) == 0 || params.Kind() != '{' {
 		return rpcErrReply(http.StatusOK, id, codeInvalidParams, "Invalid params: tools/call requires an object with name.")
 	}
-	var fields map[string]jsontext.Value
-	if err := jsonv2.Unmarshal(params, &fields); err != nil {
+	fields, err := readJSONObject(params, maxObjectFields, true)
+	if err != nil {
 		return rpcErrReply(http.StatusOK, id, codeInvalidParams, "Invalid params.")
 	}
-	for k := range fields {
-		if k != "name" && k != "arguments" {
+	for k, v := range fields {
+		switch k {
+		case "name", "arguments":
+		case "_meta":
+			if v.Kind() != '{' && v.Kind() != 'n' {
+				return rpcErrReply(http.StatusOK, id, codeInvalidParams, "Invalid params: _meta must be an object.")
+			}
+		default:
 			return rpcErrReply(http.StatusOK, id, codeInvalidParams, "Invalid params: unknown field.")
 		}
 	}

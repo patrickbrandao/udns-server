@@ -42,7 +42,7 @@ Regras:
 | Item | Identificado por |
 |---|---|
 | Zona | nome e view |
-| Conjunto de registros | zona, view, nome e tipo |
+| Conjunto de registros | zona, view, nome e tipo (inclui metadados opcionais por conjunto: `disabled`, `comment`, `expires_at`, `auto_hints` e `weights`, `D-0008`) |
 | Conta | nome de usuário |
 | Permissão | conta e zona |
 | Token de API, chave TSIG | identificador próprio |
@@ -51,6 +51,7 @@ Regras:
 | Servidor do grupo | identidade do servidor |
 
 - No MVP, a view é sempre a padrão.
+- Os metadados por conjunto de registros (`disabled`, `comment`, `expires_at`, `auto_hints` e `weights`, F10/F11) residem na própria unidade `KindRRset` (`rrset.meta`, `change.meta`/`previous_meta`, `reserve.meta` e `dropped_rrset.meta`, introduzidas na migração 0008), nunca no item único `KindZone` (`D-0008`). Editar registros ou seus metadados não altera a versão de `KindZone`, não consome item extra no limite de 1000 itens por lote, não sujeita a zona ao teto agregado de 511 KB em `KindZone`, restaura e limpa metadados atomicamente em `Store.Restore` e `DNS UPDATE`, e mantém atualização incremental (`patchZone`) e histórico `IXFR`. A migração 0008 transfere automaticamente `ZoneData.RRsetMeta` legado para `rrset.meta`, e a leitura mantém fallback retrocompatível para lotes/cópias de nós da versão minor anterior (`D-0034`).
 - Excluir grava uma marca de exclusão com versão nova.
 - Excluir uma zona ou conta torna sem efeito todos os itens dela. Recriá-la não traz de volta os antigos, nem os que
   outro servidor gravar depois sem saber da exclusão: cada alteração leva a versão de criação da zona ou conta que a
@@ -69,7 +70,7 @@ Regras:
 - Os segredos não ficam no histórico. Um lote antigo repassado sem o segredo diz isso, e o item fica marcado até chegar a
   versão mais nova, ou o mesmo lote vindo de quem o tem inteiro. Enquanto isso, ele não é usado para assinar nem
   autenticar, e só é editado informando o segredo.
-- Um item ocupa no máximo 511 KB.
+- Um item ocupa no máximo 511 KB (contando o valor, os metadados opcionais `meta` de `KindRRset` e a parte sigilosa).
 - Uma alteração que perdeu, mas que uma exclusão ainda não recebida tornaria vencedora, fica guardada em reserva. Sem ela,
   o resultado dependeria da ordem de chegada. São até 256 por item; servidores corretos precisam de no máximo uma por
   servidor. Passar do limite gera aviso e indica servidor com defeito: a mais antiga sai, e volta a partir dos lotes
@@ -99,6 +100,7 @@ um instante do histórico.
 ### Dados locais de zonas Secondary e histórico IXFR (F15, `D-0062`)
 
 - A configuração da zona `secondary` ou `secondary_catalog` é um item versionado sincronizado via P2P; os **RRsets transferidos** e o **estado operacional** (`serial`, `last_refresh`, `expire_at`, `last_error`, validação ZONEMD) residem em tabelas locais do SQLite (`local_secondary_*`), fora da replicação HLC, para que cada nó puxe independentemente do Primary externo ([019](019-transferencias-secundarias-e-catalogo.md)).
+- A tabela `local_secondary_rrset` usa chave primária `(zone, owner, rrtype, covered_type)` (migração `0009`), onde `covered_type` identifica o `type covered` (RFC 4034 §3.1) para registros `RRSIG` (`0` nos demais tipos), preservando TTLs distintos por tipo coberto e evitando colapso ou estouro do teto de 32 KB em `owner` com múltiplos `RRSIG`s. A migração `0009` desmembra automaticamente linhas `RRSIG` legadas por `covered_type`.
 - O histórico de diffs IXFR por serial SOA de zonas Primary/Catalog é mantido localmente a partir dos lotes aplicados, com retenção configurável em [004](004-dados-e-retencao.md). Quando um serial solicitado não estiver no histórico local, o servidor responde com fallback automático para AXFR.
 
 ### Zonas em memória
@@ -131,7 +133,12 @@ um instante do histórico.
 - Numeradas e aplicadas no início, cada uma em uma transação.
 - Antes de aplicar, o servidor copia o banco para `udns.db.schema-<n>`, com `<n>` da versão de origem. As duas cópias
   mais novas ficam.
-- Banco de versão mais nova que o programa impede o início.
+- Banco de versão mais nova que o programa impede o início (`ErrNewerSchema`).
+- **Volta de versão (`D-0066`):** em grupo multi-nó com pares saudáveis, o rollback de um servidor deve ser feito por
+  **reingresso limpo** (remover `udns.db*` ou usar pasta limpa, remover a identidade antiga nos pares e iniciar o binário
+  anterior para receber a cópia completa via `D-0034`, sem perda de edições nem reutilização de sequência); restaurar
+  `udns.db.schema-<n>` (removendo `udns.db-wal` e `udns.db-shm`) só se aplica a **servidor isolado (nó único)** ou a
+  **rollback simultâneo de todo o grupo**, pois a cópia preserva `ServerID` e `origin.highest` pré-migração.
 
 ## Interfaces e contratos
 
@@ -156,4 +163,4 @@ Todos os itens acima, mais registros de acesso e auditoria, que não são versio
 
 ## Decisões relacionadas
 
-D-0008, D-0009, D-0017, D-0019, D-0025, D-0035, D-0043, D-0062, D-0063, D-0064
+D-0008, D-0009, D-0017, D-0019, D-0025, D-0035, D-0043, D-0062, D-0063, D-0064, D-0066, D-0068

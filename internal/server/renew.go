@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/dnssec"
@@ -29,11 +30,29 @@ const (
 	renewLeast = 400
 )
 
+type renewalContextKey struct{}
+
+func withRenewal(ctx context.Context, r *renewal) context.Context {
+	return context.WithValue(ctx, renewalContextKey{}, r)
+}
+
+func renewalFromContext(ctx context.Context, zone store.Key) *renewal {
+	if ctx == nil {
+		return nil
+	}
+	r, _ := ctx.Value(renewalContextKey{}).(*renewal)
+	if r != nil && r.zone == zone {
+		return r
+	}
+	return nil
+}
+
 // renewal is a part of the signatures of a zone to be made again: see renew.
 type renewal struct {
-	zone  store.Key
-	limit int
-	made  int // what sign made of them
+	zone     store.Key
+	limit    int
+	made     atomic.Int64 // what sign made synchronously
+	deferred atomic.Int64 // what pure renewal deferred to s.apart
 }
 
 // renew makes again some signatures of the zone that has the ones that end first, if it is time. It reports
@@ -52,7 +71,7 @@ func (s *Signer) renew(ctx context.Context) (again bool) {
 		}
 		n := signed.Size().Signatures()
 		total += n
-		if begin < s.retry[z.Key] {
+		if begin < s.retry[z.Key] || s.isRenewingApart(z.Key) {
 			continue
 		}
 		delete(s.retry, z.Key)
@@ -69,38 +88,30 @@ func (s *Signer) renew(ctx context.Context) (again bool) {
 	if !urgent {
 		r.limit = min(r.limit, max(renewLeast, size/renewPart))
 	}
-	s.mu.Lock()
-	s.renewal = r
-	s.mu.Unlock()
-	s.resign(ctx, zone)
-	s.mu.Lock()
-	s.renewal = nil
-	s.mu.Unlock()
+	s.resign(withRenewal(ctx, r), zone)
 	took := s.tuning.running() - begin
-	if r.made == 0 {
+	work := r.made.Load() + r.deferred.Load()
+	if work == 0 {
 		// It could not be, and the reason is in the log (report). Meanwhile, the other zones go on.
 		s.retry[zone] = begin + s.tuning.check
 		return urgent
 	}
-	s.nextRenewal = begin + max(renewSpread*time.Duration(r.made)/time.Duration(total), took*renewCost)
+	s.nextRenewal = begin + max(renewSpread*time.Duration(work)/time.Duration(total), took*renewCost)
 	// The edits and the queries have as much time as it took.
 	return urgent && s.tuning.sleep(took, ctx.Done())
-}
-
-// renewing returns the renewal that a zone is being signed for, or nil.
-func (s *Signer) renewing(zone store.Key) *renewal {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.renewal != nil && s.renewal.zone == zone {
-		return s.renewal
-	}
-	return nil
 }
 
 // done takes note of what was made. Nil has no use for it.
 func (r *renewal) done(n int) {
 	if r != nil {
-		r.made += n
+		r.made.Add(int64(n))
+	}
+}
+
+// deferWork records a pure renewal that exceeded tuning.wait and was handed off to s.apart.
+func (r *renewal) deferWork(n int) {
+	if r != nil {
+		r.deferred.Add(int64(n))
 	}
 }
 

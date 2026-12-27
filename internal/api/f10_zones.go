@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -25,9 +26,25 @@ func (a *API) importZone(r *request) (reply, error) {
 	if err := a.requireWritableZone(r); err != nil {
 		return reply{}, err
 	}
+	req := auth.Request{Action: auth.EditRecords, Zone: r.zone}
+	if err := r.caller.Check(r, req); err != nil {
+		return reply{}, err
+	}
 	f, err := readForm(r.body)
 	if err != nil {
 		return reply{}, err
+	}
+	free, err := a.hold(r)
+	if err != nil {
+		return reply{}, err
+	}
+	defer free()
+	zi, ok := a.Store.ZoneInfo(store.ZoneKey(r.zone))
+	if !ok {
+		return reply{}, notFound()
+	}
+	if store.NormalizeZoneKind(zi.Kind) != store.ZoneKindPrimary {
+		return reply{}, zoneReadOnlyProblem(zi.Kind)
 	}
 	content := f.text("content", maxBody)
 	if strings.TrimSpace(content) == "" && f.fields["content"].Kind() == '"' {
@@ -45,13 +62,9 @@ func (a *API) importZone(r *request) (reply, error) {
 		return reply{}, err
 	}
 
-	req := auth.Request{Action: auth.EditRecords, Zone: r.zone}
-	if err := r.caller.Check(r, req); err != nil {
-		return reply{}, err
-	}
 	res, err := dns.ImportZone(r.zone, []byte(content), format)
 	if err != nil {
-		return reply{}, invalid("invalid_request", fieldFinding("content", err.Error()))
+		return reply{}, invalid("invalid_request", fieldFinding("content", cut(err.Error())))
 	}
 	warnings := res.Warnings
 	if warnings == nil {
@@ -69,18 +82,12 @@ func (a *API) importZone(r *request) (reply, error) {
 		}
 	}
 
-	importedKeys := map[store.Key]bool{}
-	var edits []store.EditItem
+	importedKeys := make(map[store.Key]bool, len(res.RRsets))
 	for _, item := range res.RRsets {
-		rr := item.RRset
-		k := store.RRsetKey(r.zone, rr.Name, rr.Type)
-		importedKeys[k] = true
-		edits = append(edits, store.EditItem{
-			Key:   k,
-			Base:  existing[k],
-			Value: store.Value{RRset: &rr},
-		})
+		importedKeys[store.RRsetKey(r.zone, item.RRset.Name, item.RRset.Type)] = true
 	}
+
+	var edits []store.RRsetEdit
 	if overwrite {
 		for k, ver := range existing {
 			if importedKeys[k] {
@@ -89,43 +96,65 @@ func (a *API) importZone(r *request) (reply, error) {
 			if k.Name.Equal(r.zone) && (k.Type == dns.TypeSOA || k.Type == dns.TypeNS) {
 				continue
 			}
-			edits = append(edits, store.EditItem{Key: k, Base: ver})
+			edits = append(edits, store.RRsetEdit{EditItem: store.EditItem{Key: k, Base: ver}})
 		}
 	}
+	for _, item := range res.RRsets {
+		if len(item.Comment) > maxCommentLen {
+			return reply{}, invalid("invalid_request", fieldFinding("content",
+				fmt.Sprintf("Comment for %s %s exceeds the maximum length of %d bytes.", item.RRset.Name, item.RRset.Type, maxCommentLen)))
+		}
+		rr := item.RRset
+		k := store.RRsetKey(r.zone, rr.Name, rr.Type)
+		disabled := item.Disabled
+		if disabled && rr.Name.Equal(r.zone) && (rr.Type == dns.TypeSOA || rr.Type == dns.TypeNS) {
+			disabled = false
+			warnings = append(warnings, dns.ImportWarning{
+				Name:    rr.Name.String(),
+				Type:    rr.Type.String(),
+				Message: "apex SOA and NS records cannot be disabled; imported as enabled",
+			})
+		}
+		edits = append(edits, store.RRsetEdit{
+			EditItem: store.EditItem{
+				Key:   k,
+				Base:  existing[k],
+				Value: store.Value{RRset: &rr},
+			},
+			Meta: &store.RRsetMetaPatch{
+				SetDisabled: true,
+				Disabled:    disabled,
+				SetComment:  true,
+				Comment:     item.Comment,
+			},
+		})
+	}
 
-	const maxChunk = 900
+	if len(edits) > store.MaxBatchItems {
+		return reply{}, invalid("invalid_request", fieldFinding("content",
+			fmt.Sprintf("The import produces %d changes, exceeding the atomic limit of %d per operation.", len(edits), store.MaxBatchItems)))
+	}
+
 	if len(edits) == 0 {
 		// Ensure permission is still valid even on an empty import (e.g. all skipped).
 		if err := r.caller.Check(r, req); err != nil {
 			return reply{}, err
 		}
 	} else {
-		for start := 0; start < len(edits); start += maxChunk {
-			end := min(start+maxChunk, len(edits))
-			edit := r.caller.Edit(edits[start:end]...)
-			baseAllowed := edit.Allowed
-			edit.Allowed = func(ctx context.Context) error {
-				if err := r.caller.Check(ctx, req); err != nil {
-					return err
-				}
-				return baseAllowed(ctx)
+		by := r.caller.Edit()
+		allowed := func(ctx context.Context) error {
+			return r.caller.Check(ctx, req)
+		}
+		if r.dryRun {
+			previewRes, perr := a.Store.CommitRRsets(r, by.Author, by.Source, true, edits, allowed, nil)
+			if perr != nil {
+				return reply{}, a.importCommitProblem(r, perr)
 			}
-			var commitErr error
-			if r.dryRun {
-				_, commitErr = a.Store.Preview(r, edit)
-			} else {
-				_, commitErr = a.Store.Commit(r, edit)
+			if len(previewRes.Problems) > 0 {
+				return reply{}, importInvalidProblem(r.zone, previewRes.Problems)
 			}
-			if commitErr != nil {
-				if e, ok := errors.AsType[*store.InvalidError](commitErr); ok {
-					var findings []finding
-					for _, item := range e.Items {
-						findings = append(findings, fieldFinding("content", detailOf(item)))
-					}
-					return reply{}, invalid("invalid_request", findings...)
-				}
-				return reply{}, commitErr
-			}
+		} else if _, err := a.Store.CommitRRsets(r, by.Author, by.Source, false, edits, allowed, nil); err != nil {
+			return reply{}, a.importCommitProblem(r, err)
 		}
 	}
 	if !r.dryRun {
@@ -140,26 +169,78 @@ func (a *API) importZone(r *request) (reply, error) {
 	}}, nil
 }
 
-// exportZone exports r.zone as an RFC 1035 BIND Zone File (D-0055).
+func importInvalidProblem(zone dns.Name, items []*store.ItemError) error {
+	findings := make([]finding, 0, len(items))
+	for _, item := range items {
+		if errors.Is(item.Err, store.ErrNoOwner) {
+			return notFound()
+		}
+		if otherZone(item.Key, zone) {
+			findings = append(findings, fieldFinding("content", "The change would affect another zone."))
+			continue
+		}
+		findings = append(findings, fieldFinding("content", detailOf(item)))
+	}
+	return invalid("invalid_request", findings...)
+}
+
+func (a *API) importCommitProblem(r *request, err error) error {
+	if e, ok := errors.AsType[*store.InvalidError](err); ok {
+		return importInvalidProblem(r.zone, e.Items)
+	}
+	if _, ok := errors.AsType[*store.ConflictError](err); ok {
+		return a.zoneConflict(r)
+	}
+	return err
+}
+
+// exportZone exports active records of r.zone as an RFC 1035 BIND Zone File (D-0055).
 func (a *API) exportZone(r *request) (reply, error) {
 	if err := r.caller.Check(r, auth.Request{Action: auth.ReadRecords, Zone: r.zone}); err != nil {
 		return reply{}, err
 	}
-	if _, ok := a.Store.ZoneInfo(store.ZoneKey(r.zone)); !ok {
-		return reply{}, notFound()
-	}
-	items, err := a.Store.Items(r, store.Query{Kind: store.KindRRset, Zone: &r.zone})
+	free, err := a.hold(r)
 	if err != nil {
 		return reply{}, err
 	}
-	var sets []dns.RRset
-	for _, it := range items {
-		if it.Key.Kind == store.KindRRset && it.Key.View == "" && it.Value.RRset != nil {
-			sets = append(sets, *it.Value.RRset)
-		}
+	defer free()
+
+	zi, ok := a.Store.ZoneInfo(store.ZoneKey(r.zone))
+	if !ok {
+		return reply{}, notFound()
 	}
-	z, _ := dns.NewZone(r.zone, sets)
-	data := dns.ExportBIND(z)
+	var data []byte
+	if zi.Kind.IsSecondary() {
+		sets, err := a.Store.SecondaryRRsets(r, r.zone)
+		if err != nil {
+			return reply{}, err
+		}
+		exported := make([]dns.ImportedRRset, 0, len(sets))
+		for _, rr := range sets {
+			exported = append(exported, dns.ImportedRRset{RRset: rr})
+		}
+		data = dns.ExportBINDWithMeta(r.zone, exported)
+	} else {
+		items, err := a.Store.Items(r, store.Query{Kind: store.KindRRset, Zone: &r.zone})
+		if err != nil {
+			return reply{}, err
+		}
+		exported := make([]dns.ImportedRRset, 0, len(items))
+		for _, it := range items {
+			if it.Key.Kind == store.KindRRset && it.Key.View == "" && it.Active && it.Value.RRset != nil {
+				var m store.RRsetMeta
+				if it.Value.Meta != nil {
+					m = *it.Value.Meta
+				}
+				exported = append(exported, dns.ImportedRRset{
+					RRset:    *it.Value.RRset,
+					Disabled: m.Disabled,
+					Comment:  m.Comment,
+				})
+			}
+		}
+		data = dns.ExportBINDWithMeta(r.zone, exported)
+	}
 	return reply{
 		body:        data,
 		contentType: "text/plain; charset=utf-8",
@@ -167,7 +248,7 @@ func (a *API) exportZone(r *request) (reply, error) {
 	}, nil
 }
 
-// cloneZone creates a new zone copying all active RRsets from r.zone without DNSSEC keys (D-0057).
+// cloneZone creates a new primary zone copying all active editable RRsets from r.zone without DNSSEC keys (D-0057).
 func (a *API) cloneZone(r *request) (reply, error) {
 	f, err := readForm(r.body)
 	if err != nil {
@@ -195,42 +276,93 @@ func (a *API) cloneZone(r *request) (reply, error) {
 	if err := r.caller.Check(r, reqs...); err != nil {
 		return reply{}, err
 	}
-	if _, ok := a.Store.ZoneInfo(store.ZoneKey(r.zone)); !ok {
-		return reply{}, notFound()
-	}
-	srcItems, err := a.Store.Items(r, store.Query{Kind: store.KindRRset, Zone: &r.zone})
+	free, err := a.hold(r)
 	if err != nil {
 		return reply{}, err
 	}
-	if len(srcItems) == 0 {
+	defer free()
+
+	zi, ok := a.Store.ZoneInfo(store.ZoneKey(r.zone))
+	if !ok {
 		return reply{}, notFound()
 	}
-	edits := []store.EditItem{
-		{Key: store.ZoneKey(target), Value: store.Value{Data: []byte(`{}`)}},
+
+	type clonedSet struct {
+		rr   dns.RRset
+		meta *store.RRsetMeta
 	}
-	for _, it := range srcItems {
-		if it.Key.Kind != store.KindRRset || it.Key.View != "" || it.Value.RRset == nil {
-			continue
+	var srcSets []clonedSet
+	if zi.Kind.IsSecondary() {
+		secSets, err := a.Store.SecondaryRRsets(r, r.zone)
+		if err != nil {
+			return reply{}, err
 		}
-		if !it.Key.Type.Editable() {
-			continue
+		if len(secSets) == 0 {
+			if _, ok := a.Store.ZoneInfo(store.ZoneKey(r.zone)); !ok {
+				return reply{}, notFound()
+			}
+			return reply{}, invalid("invalid_request", fieldFinding("target",
+				"The source secondary zone has not been transferred yet and has no records to clone."))
 		}
-		rel := relativeText(it.Key.Name, r.zone)
+		for _, s := range secSets {
+			if s.Type.Editable() {
+				srcSets = append(srcSets, clonedSet{rr: s})
+			}
+		}
+	} else {
+		srcItems, err := a.Store.Items(r, store.Query{Kind: store.KindRRset, Zone: &r.zone})
+		if err != nil {
+			return reply{}, err
+		}
+		if len(srcItems) == 0 {
+			return reply{}, notFound()
+		}
+		for _, it := range srcItems {
+			if it.Key.Kind != store.KindRRset || it.Key.View != "" || !it.Active || it.Value.RRset == nil {
+				continue
+			}
+			if !it.Key.Type.Editable() {
+				continue
+			}
+			srcSets = append(srcSets, clonedSet{rr: *it.Value.RRset, meta: it.Value.Meta})
+		}
+	}
+
+	if len(srcSets)+1 > store.MaxBatchItems {
+		return reply{}, invalid("invalid_request", fieldFinding("target",
+			fmt.Sprintf("The source zone has %d items to clone, exceeding the atomic limit of %d per operation.", len(srcSets)+1, store.MaxBatchItems)))
+	}
+
+	edits := make([]store.EditItem, 0, len(srcSets)+1)
+	edits = append(edits, store.EditItem{
+		Key:   store.ZoneKey(target),
+		Value: store.Value{Data: []byte(`{}`)},
+	})
+	for _, entry := range srcSets {
+		s := entry.rr
+		rel := relativeText(s.Name, r.zone)
 		newOwner, err := dns.ParseRelativeName(rel, target)
 		if err != nil {
-			continue
+			return reply{}, invalid("invalid_request", fieldFinding("target",
+				cut(fmt.Sprintf("Cannot clone %s %s to %s: %v.", nameText(s.Name), s.Type, nameText(target), err))))
 		}
 		var recs []string
-		for rec := range it.Value.RRset.Records() {
+		for rec := range s.Records() {
 			recs = append(recs, recordText(rec.Type, rec.Data))
 		}
-		rr, err := dns.ParseRRset(newOwner, it.Key.Type, it.Value.RRset.TTL, recs, target)
+		rr, err := dns.ParseRRset(newOwner, s.Type, s.TTL, recs, target)
 		if err != nil {
-			continue
+			return reply{}, invalid("invalid_request", fieldFinding("target",
+				cut(fmt.Sprintf("Cannot clone %s %s: %v.", nameText(s.Name), s.Type, err))))
+		}
+		var metaCopy *store.RRsetMeta
+		if entry.meta != nil && !entry.meta.IsZero() {
+			cp := *entry.meta
+			metaCopy = &cp
 		}
 		edits = append(edits, store.EditItem{
-			Key:   store.RRsetKey(target, newOwner, it.Key.Type),
-			Value: store.Value{RRset: &rr},
+			Key:   store.RRsetKey(target, newOwner, s.Type),
+			Value: store.Value{RRset: &rr, Meta: metaCopy},
 		})
 	}
 	edit := r.caller.Edit(edits...)
@@ -243,7 +375,7 @@ func (a *API) cloneZone(r *request) (reply, error) {
 	}
 	result, err := a.Store.Commit(r, edit)
 	if err != nil {
-		return reply{}, creationProblem(err, []dns.Name{target})
+		return reply{}, cloneProblem(err, target)
 	}
 	z, ok := a.Store.ZoneInfo(store.ZoneKey(target))
 	if !ok {
@@ -253,6 +385,26 @@ func (a *API) cloneZone(r *request) (reply, error) {
 	a.security(r, ulog.LevelInfo, "zone cloned", ulog.String("source", nameText(r.zone)), ulog.String("target", view.Name))
 	a.audit(r, "zone.clone", view.Name, nameText(r.zone))
 	return reply{status: http.StatusCreated, body: view}, nil
+}
+
+func cloneProblem(err error, target dns.Name) error {
+	if _, ok := errors.AsType[*store.ConflictError](err); ok {
+		p := invalid("zone_exists", fieldFinding("target", "The zone "+nameText(target)+" already exists."))
+		p.detail = "The target zone already exists."
+		return p
+	}
+	if e, ok := errors.AsType[*store.InvalidError](err); ok {
+		findings := make([]finding, 0, len(e.Items))
+		for _, item := range e.Items {
+			if otherZone(item.Key, target) {
+				findings = append(findings, fieldFinding("target", "The change would affect another zone."))
+				continue
+			}
+			findings = append(findings, fieldFinding("target", detailOf(item)))
+		}
+		return invalid("invalid_request", findings...)
+	}
+	return err
 }
 
 type tlsaFromPEMResponse struct {

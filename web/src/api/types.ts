@@ -4,11 +4,39 @@
  * in shapes.ts: the compiler asks for it.
  */
 
-import type { Untrusted } from "../untrusted";
+import type { Sent, Untrusted } from "../untrusted";
 import type { Conflict, DeleteChange, Finding, PutChange } from "./contract";
 
 export type * from "./contract";
 export type { Sent } from "../untrusted";
+
+export type ImportZoneFormat =
+  "auto" | "bind" | "route53" | "cloudflare" | "gcp" | "azure" | "technitium";
+
+export interface ImportZoneInput {
+  format?: ImportZoneFormat;
+  content: Sent;
+  overwrite?: boolean;
+}
+
+export interface ImportZoneWarning {
+  line?: number;
+  name?: Untrusted;
+  type?: Untrusted;
+  message: Untrusted;
+}
+
+export interface ImportZoneResult {
+  format: string;
+  imported: number;
+  skipped: number;
+  dry_run: boolean;
+  warnings: ImportZoneWarning[];
+}
+
+export interface CloneZoneInput {
+  target: Sent;
+}
 
 /** A page of a list (cursor pagination). */
 export interface Page<T> {

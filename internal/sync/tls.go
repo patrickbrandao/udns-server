@@ -58,6 +58,8 @@ func newSecretRing(current, previous []byte) *secretRing {
 func (r *secretRing) set(current, previous []byte) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	clear(r.current)
+	clear(r.previous)
 	if len(current) > 0 {
 		r.current = bytes.Clone(current)
 		r.curHash = sha256.Sum256(r.current)
@@ -76,6 +78,19 @@ func (r *secretRing) set(current, previous []byte) {
 		r.prevHash = secretDigest{}
 		r.hasPrev = false
 	}
+}
+
+func (r *secretRing) zero() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	clear(r.current)
+	r.current = nil
+	r.curHash = secretDigest{}
+	r.hasCur = false
+	clear(r.previous)
+	r.previous = nil
+	r.prevHash = secretDigest{}
+	r.hasPrev = false
 }
 
 // snapshot returns defensive copies of current and previous secrets and their digests.
@@ -109,6 +124,8 @@ func (r *secretRing) acceptsDigest(d secretDigest) bool {
 // buildAuth creates the outgoing auth message for localRole using the exported TLS keying material.
 func (r *secretRing) buildAuth(ekm []byte, localRole string) (msgAuth, error) {
 	cur, _, prev, _ := r.snapshot()
+	defer clear(cur)
+	defer clear(prev)
 	if len(cur) == 0 {
 		return msgAuth{}, errNoSecret
 	}
@@ -132,6 +149,8 @@ func (r *secretRing) verifyAuth(ekm []byte, peerRole string, msg msgAuth) (secre
 		return secretDigest{}, errInvalidAuth
 	}
 	cur, curHash, prev, prevHash := r.snapshot()
+	defer clear(cur)
+	defer clear(prev)
 	if len(cur) == 0 {
 		return secretDigest{}, errNoSecret
 	}

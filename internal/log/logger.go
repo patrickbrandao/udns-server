@@ -664,11 +664,7 @@ func (l *Logger) LogDNSTAP(ev DNSTAPEvent) {
 	if l == nil || l.dnstap == nil {
 		return
 	}
-	if l.closed.Load() {
-		l.dnstap.dropped.Add(1)
-		return
-	}
-	l.dnstap.enqueue(ev)
+	l.dnstap.logEvent(ev)
 }
 
 // Log queues a record. It never blocks: with the queue full, in records or in memory,
@@ -860,6 +856,9 @@ func (l *Logger) Shutdown(ctx context.Context) error {
 	}
 	l.shutdownOnce.Do(func() {
 		l.closed.Store(true)
+		if l.dnstap != nil {
+			l.dnstap.closeIngress()
+		}
 		close(l.stop)
 		go l.finish()
 	})

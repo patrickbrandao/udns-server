@@ -714,6 +714,122 @@ func TestDNSSECLostPrivate(t *testing.T) {
 	if private, err := c.Private(t.Context(), d.Keys[0].Item(testZoneKey)); err != nil || len(private) == 0 {
 		t.Errorf("the other key lost its private part too: %v", err)
 	}
+	after := c.dnssec(t)
+	if after.Keys[0].PrivateMissing || after.Keys[0].PrivateLost || after.Keys[0].DS.Withdrawn {
+		t.Errorf("incoming key unexpectedly marked missing/lost/withdrawn: %+v", after.Keys[0])
+	}
+	if after.Keys[1].PrivateMissing || !after.Keys[1].PrivateLost || !after.Keys[1].DS.Withdrawn {
+		t.Errorf("discarded outgoing key flags = {PrivateMissing:%v PrivateLost:%v Withdrawn:%v}, want {false true true}",
+			after.Keys[1].PrivateMissing, after.Keys[1].PrivateLost, after.Keys[1].DS.Withdrawn)
+	}
+	// Verify PrivateLost is preserved through SecureZone (public()) and across restart.
+	if sz, err := c.SecureZone(testZoneKey); err != nil || !sz.DNSSEC.Keys[1].PrivateLost || sz.DNSSEC.Keys[0].PrivateLost {
+		t.Errorf("SecureZone PrivateLost mismatch: err=%v keys=%+v", err, sz.DNSSEC.Keys)
+	}
+	dir := c.dir.path
+	closeTest(t, c.Store)
+	reopened, err := Open(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTest(t, reopened)
+	if got, err := reopened.DNSSEC(testZoneKey); err != nil || !got.Keys[1].PrivateLost || got.Keys[1].PrivateMissing || !got.Keys[1].DS.Withdrawn {
+		t.Errorf("after restart: err=%v key=%+v", err, got.Keys)
+	}
+}
+
+// TestDNSSECPrivateLostSelectiveWithdrawn verifies that LostPrivate marks DSFact.Withdrawn and
+// clears the private part ONLY on keys whose private part is missing or already PrivateLost,
+// never on intact keys (preserving task 009 invariant 15i for Phase-A spares), and that
+// AlgorithmRollover excludes DSRemoved keys with PrivateLost even when DS.Withdrawn is false.
+func TestDNSSECPrivateLostSelectiveWithdrawn(t *testing.T) {
+	a, b := newServer(t), newServer(t)
+	a.commit(t, newZone(testZone)...)
+	// Active K1 (alg 13), then canceled spare K2 (alg 15) with intact private, then roll K3 (alg 13).
+	a.step(t, EnableDNSSEC, ConfirmDS)
+	if _, err := a.tryStep(t, RollDNSSECKey, func(c *DNSSECChange) { c.NewKey.Algorithm = 15 }); err != nil {
+		t.Fatalf("roll alg 15: %v", err)
+	}
+	a.step(t, CancelDNSSEC)
+	a.step(t, RollDNSSECKey)
+	k1ID := ""
+	k2ID := ""
+	for _, k := range a.dnssec(t).Keys {
+		switch k.Role {
+		case KeyOutgoing:
+			k1ID = k.ID
+		case KeySpare:
+			k2ID = k.ID
+		}
+	}
+	if k1ID == "" || k2ID == "" {
+		t.Fatalf("expected outgoing K1 and spare K2, got %+v", a.dnssec(t).Keys)
+	}
+
+	// Replicate batches to B, omitting ONLY K1's private part (leaving K2 spare and K3 incoming intact).
+	for _, batch := range allBatchesOf(t, a) {
+		batch.Changes = slices.Clone(batch.Changes)
+		for i := range batch.Changes {
+			ch := &batch.Changes[i]
+			if ch.Key.Kind == KindDNSSECKey && ch.Key.ID == k1ID && len(ch.Private) > 0 {
+				ch.Private = nil
+				ch.PrivateOmitted = true
+			}
+		}
+		b.receive(t, batch)
+	}
+	before := b.dnssec(t)
+	for _, k := range before.Keys {
+		if k.ID == k1ID && (!k.PrivateMissing || k.PrivateLost) {
+			t.Fatalf("K1 before ConfirmDS: PrivateMissing=%v PrivateLost=%v, want true/false", k.PrivateMissing, k.PrivateLost)
+		}
+		if k.ID == k2ID && (k.PrivateMissing || k.PrivateLost) {
+			t.Fatalf("K2 before ConfirmDS: PrivateMissing=%v PrivateLost=%v, want false/false", k.PrivateMissing, k.PrivateLost)
+		}
+	}
+
+	if _, err := b.tryStep(t, ConfirmDS, func(c *DNSSECChange) { c.LostPrivate = true }); err != nil {
+		t.Fatalf("ConfirmDS(LostPrivate): %v", err)
+	}
+	after := b.dnssec(t)
+	for _, k := range after.Keys {
+		switch k.ID {
+		case k1ID:
+			if !k.PrivateLost || k.PrivateMissing || !k.DS.Withdrawn {
+				t.Errorf("lost K1 after ConfirmDS(LostPrivate) = {PrivateLost:%v PrivateMissing:%v Withdrawn:%v}, want {true false true}",
+					k.PrivateLost, k.PrivateMissing, k.DS.Withdrawn)
+			}
+		case k2ID:
+			if k.PrivateLost || k.PrivateMissing || k.DS.Withdrawn || k.DS.FromSpare {
+				t.Errorf("intact spare K2 after ConfirmDS(LostPrivate) = {PrivateLost:%v PrivateMissing:%v Withdrawn:%v FromSpare:%v}, want all false",
+					k.PrivateLost, k.PrivateMissing, k.DS.Withdrawn, k.DS.FromSpare)
+			}
+		default:
+			if k.PrivateLost || k.PrivateMissing || k.DS.Withdrawn {
+				t.Errorf("incoming K3 after ConfirmDS(LostPrivate) = %+v, want intact/not withdrawn", k)
+			}
+		}
+	}
+
+	// AlgorithmRollover must exclude DSRemoved keys with PrivateLost even when Withdrawn is false (legacy on-disk state).
+	if (&DNSSEC{
+		State: DNSSECRolling,
+		Keys: []DNSSECKey{
+			{Role: KeyIncoming, Algorithm: 15, DS: DSFact{State: DSPublished}},
+			{Role: KeyOutgoing, Algorithm: 13, DS: DSFact{State: DSRemoved, Withdrawn: false}, PrivateLost: true},
+		},
+	}).AlgorithmRollover() {
+		t.Fatal("DSRemoved outgoing key with PrivateLost=true must not report AlgorithmRollover")
+	}
+	if !(&DNSSEC{
+		State: DNSSECRolling,
+		Keys: []DNSSECKey{
+			{Role: KeyIncoming, Algorithm: 15, DS: DSFact{State: DSPublished}},
+			{Role: KeyOutgoing, Algorithm: 13, DS: DSFact{State: DSRemoved, Withdrawn: false}, PrivateMissing: true},
+		},
+	}).AlgorithmRollover() {
+		t.Fatal("DSRemoved outgoing key with PrivateMissing=true (still awaiting sync) must still report AlgorithmRollover")
+	}
 }
 
 // Criterion of the task: the private part of a key only leaves the database through Store.Private, and
@@ -844,5 +960,66 @@ func TestDNSSECAlgorithmRolloverAndAddWait(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("expected wait %+v in %+v", w, waits)
+	}
+}
+
+func TestBatchOriginSeq(t *testing.T) {
+	s := newServer(t)
+	if orig, seq, ok, err := s.BatchOriginSeq(t.Context(), Version{}); err != nil || ok || orig != 0 || seq != 0 {
+		t.Fatalf("zero version = (%v, %d, %v, %v), want (0, 0, false, nil)", orig, seq, ok, err)
+	}
+	res := s.commit(t, newZone(testZone, rr(testZone, "www", dns.TypeA, "192.0.2.1"))...)
+	orig, seq, ok, err := s.BatchOriginSeq(t.Context(), res.Version)
+	if err != nil || !ok || orig != s.ServerID() || seq != 1 {
+		t.Fatalf("committed version = (%v, %d, %v, %v), want (%v, 1, true, nil)", orig, seq, ok, err, s.ServerID())
+	}
+	unknown := Version{Time: res.Version.Time + 1234, Server: s.ServerID()}
+	if orig, seq, ok, err := s.BatchOriginSeq(t.Context(), unknown); err != nil || ok || orig != 0 || seq != 0 {
+		t.Fatalf("unknown version = (%v, %d, %v, %v), want (0, 0, false, nil)", orig, seq, ok, err)
+	}
+}
+
+func TestDNSSECPlanVersion(t *testing.T) {
+	s := newServer(t)
+	s.commit(t, newZone(testZone, rr(testZone, "www", dns.TypeA, "192.0.2.1"))...)
+	if d := s.dnssec(t); !d.PlanVersion().IsZero() {
+		t.Fatalf("unsigned PlanVersion = %v, want zero", d.PlanVersion())
+	}
+
+	s.step(t, EnableDNSSEC)
+	en := s.dnssec(t)
+	if en.PlanVersion().IsZero() {
+		t.Fatal("after EnableDNSSEC PlanVersion is zero")
+	}
+	s.step(t, ConfirmDS)
+	// ConfirmDS modifies the key item, not dnssec/plan.
+	if afterConfirm := s.dnssec(t); afterConfirm.PlanVersion() != en.PlanVersion() {
+		t.Fatalf("ConfirmDS changed PlanVersion: got %v, want %v", afterConfirm.PlanVersion(), en.PlanVersion())
+	}
+
+	if _, err := s.tryStep(t, RollDNSSECKey, func(c *DNSSECChange) { c.NewKey.Algorithm = 15 }); err != nil {
+		t.Fatalf("RollDNSSECKey: %v", err)
+	}
+	rolled := s.dnssec(t)
+	k2Ver := rolled.Keys[0].Version
+	if rolled.PlanVersion() != k2Ver || rolled.PlanVersion() == en.PlanVersion() {
+		t.Fatalf("after RollDNSSECKey PlanVersion = %v, k2.Version = %v, enable = %v", rolled.PlanVersion(), k2Ver, en.PlanVersion())
+	}
+
+	s.step(t, CancelDNSSEC)
+	canceled := s.dnssec(t)
+	if canceled.State != DNSSECActive || len(canceled.Keys) != 2 || canceled.Keys[1].Role != KeySpare {
+		t.Fatalf("unexpected state after CancelDNSSEC: %+v", canceled)
+	}
+	if canceled.PlanVersion().IsZero() || canceled.PlanVersion() == k2Ver {
+		t.Fatalf("after CancelDNSSEC PlanVersion = %v, want distinct non-zero version != k2.Version (%v)", canceled.PlanVersion(), k2Ver)
+	}
+	// PlanVersion is preserved through SecureZone snapshots as well.
+	sz, err := s.SecureZone(testZoneKey)
+	if err != nil {
+		t.Fatalf("SecureZone: %v", err)
+	}
+	if sz.DNSSEC.PlanVersion() != canceled.PlanVersion() {
+		t.Fatalf("SecureZone PlanVersion = %v, want %v", sz.DNSSEC.PlanVersion(), canceled.PlanVersion())
 	}
 }

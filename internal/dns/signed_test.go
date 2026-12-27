@@ -18,6 +18,24 @@ func (m marks) AppendSignature(dst []byte, position, i int) []byte {
 	return append(dst, fmt.Sprintf("%-*s", m.size, fmt.Sprintf("%d/%d", position, i))...)
 }
 
+// fixedSignatures is a zero-allocation Signatures implementation that writes each signature
+// across two appends (mirroring dnssec.Signature.AppendData) to verify capacity bounds and
+// happy-path allocation counts.
+type fixedSignatures struct {
+	count int
+	data  []byte
+}
+
+func (f fixedSignatures) NumSignatures(int) int { return f.count }
+
+func (f fixedSignatures) AppendSignature(dst []byte, _, _ int) []byte {
+	if len(f.data) > 18 {
+		dst = append(dst, f.data[:18]...)
+		return append(dst, f.data[18:]...)
+	}
+	return append(dst, f.data...)
+}
+
 func TestAttached(t *testing.T) {
 	z, _ := zoneOf(t, "example", apex+"www A 192.0.2.1")
 	with := z.With("a").With("b")
@@ -210,4 +228,161 @@ func TestAdditionalSignatures(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestAddSignaturesSlabBounds(t *testing.T) {
+	const (
+		udpLimit = 1232
+		slabSize = 2048
+		sentinel = byte(0xAA)
+	)
+	owner := mustName(t, "www.example")
+	q := Question{Name: owner, Type: TypeTXT, Class: ClassIN}
+	sigBytes := bytes.Repeat([]byte{0x5A}, 128)
+	var from Signatures = fixedSignatures{count: 1, data: sigBytes}
+
+	assertSentinel := func(t *testing.T, label string, region []byte) {
+		t.Helper()
+		for i, v := range region {
+			if v != sentinel {
+				t.Fatalf("%s corrupted at offset %d: got 0x%02x, want 0x%02x", label, i, v, sentinel)
+			}
+		}
+	}
+
+	// fillToRemaining appends compressed TXT records so that b.free() equals wantFree.
+	// Each TXT RR using a compressed owner pointer takes 2 + 10 + (1 + textLen) = 13 + textLen bytes.
+	fillToRemaining := func(t *testing.T, b *Builder, sec Section, wantFree int) {
+		t.Helper()
+		for b.free() > wantFree {
+			diff := b.free() - wantFree
+			if diff < 13 {
+				t.Fatalf("cannot pad remaining diff %d bytes with a TXT RR", diff)
+			}
+			// Keep at least 13 bytes left if another record is needed.
+			recLen := min(diff, 268) // 13 + 255
+			if rem := diff - recLen; rem > 0 && rem < 13 {
+				recLen = diff - 13
+			}
+			txtLen := recLen - 13
+			rdata := make([]byte, 1+txtLen)
+			rdata[0] = byte(txtLen & 0xff)
+			for i := 1; i < len(rdata); i++ {
+				rdata[i] = 'x'
+			}
+			must(t, b.AddRecord(sec, Record{Name: owner, Type: TypeTXT, Class: ClassIN, TTL: 60, Data: rdata}))
+		}
+		if b.free() != wantFree {
+			t.Fatalf("b.free() = %d, want %d", b.free(), wantFree)
+		}
+	}
+
+	t.Run("oversized signature never touches OPT/TSIG area or bytes past len(buf)", func(t *testing.T) {
+		for _, sec := range []Section{SectionAnswer, SectionAuthority, SectionAdditional} {
+			for _, reserved := range []int{0, 64} {
+				// 2-byte compressed owner + 10-byte RR fixed header = 12 bytes before AppendSignature.
+				// Cover: 0 free bytes for RDATA (b.pos == 1221 when reserved == 0), <18 bytes,
+				// >18 bytes (first append in fixedSignatures fits, second overflows), and 127 (off-by-one).
+				for _, wantFree := range []int{12, 16, 35, 139} {
+					slab := bytes.Repeat([]byte{sentinel}, slabSize)
+					var b Builder
+					// Pass a 2-index subslice with cap == slabSize to test Builder.Reset clipping.
+					b.Reset(slab[:udpLimit], Header{Response: true})
+					if cap(b.buf) != udpLimit || len(b.buf) != udpLimit {
+						t.Fatalf("Reset buf len=%d cap=%d, want %d/%d", len(b.buf), cap(b.buf), udpLimit, udpLimit)
+					}
+					must(t, b.SetEDNS(EDNS{UDPSize: udpLimit, DO: true}))
+					if reserved > 0 {
+						must(t, b.Reserve(reserved))
+					}
+					must(t, b.AddQuestion(q))
+					fillToRemaining(t, &b, sec, wantFree)
+
+					reservedStart := udpLimit - b.ednsLen - b.reserved
+					err := b.AddSignatures(sec, owner, 60, 0, from)
+					if !errors.Is(err, ErrNoSpace) {
+						t.Fatalf("sec=%v reserved=%d free=%d: got err=%v, want ErrNoSpace", sec, reserved, wantFree, err)
+					}
+					if wantTC := sec != SectionAdditional; b.Header.Truncated != wantTC {
+						t.Fatalf("sec=%v reserved=%d free=%d: TC=%v, want %v", sec, reserved, wantFree, b.Header.Truncated, wantTC)
+					}
+					assertSentinel(t, fmt.Sprintf("pre-Finish reserved OPT/TSIG (sec=%v reserved=%d free=%d)", sec, reserved, wantFree), slab[reservedStart:udpLimit])
+					assertSentinel(t, fmt.Sprintf("pre-Finish slab tail (sec=%v reserved=%d free=%d)", sec, reserved, wantFree), slab[udpLimit:])
+
+					msg, ferr := b.Finish()
+					must(t, ferr)
+					var m Message
+					must(t, m.Unpack(msg))
+					if !m.HasEDNS || !m.EDNS.DO {
+						t.Fatalf("sec=%v reserved=%d free=%d: missing EDNS DO after Finish", sec, reserved, wantFree)
+					}
+					if reserved > 0 {
+						assertSentinel(t, fmt.Sprintf("post-Finish TSIG reserved (sec=%v free=%d)", sec, wantFree), slab[udpLimit-reserved:udpLimit])
+					}
+					assertSentinel(t, fmt.Sprintf("post-Finish slab tail (sec=%v reserved=%d free=%d)", sec, reserved, wantFree), slab[udpLimit:])
+				}
+			}
+		}
+	})
+
+	t.Run("exact fit succeeds without touching reserved area or slab tail", func(t *testing.T) {
+		slab := bytes.Repeat([]byte{sentinel}, slabSize)
+		var b Builder
+		b.Reset(slab[:udpLimit], Header{Response: true})
+		must(t, b.SetEDNS(EDNS{UDPSize: udpLimit, DO: true}))
+		must(t, b.Reserve(48))
+		must(t, b.AddQuestion(q))
+		// Exact room for 2-byte compressed owner + 10-byte fixed header + 128-byte RRSIG RDATA.
+		fillToRemaining(t, &b, SectionAnswer, 2+recordFixedLen+len(sigBytes))
+
+		reservedStart := udpLimit - b.ednsLen - b.reserved
+		must(t, b.AddSignatures(SectionAnswer, owner, 60, 0, from))
+		if b.Header.Truncated {
+			t.Fatal("exact fit unexpectedly set TC")
+		}
+		assertSentinel(t, "pre-Finish reserved OPT/TSIG", slab[reservedStart:udpLimit])
+		assertSentinel(t, "pre-Finish slab tail", slab[udpLimit:])
+
+		msg, err := b.Finish()
+		must(t, err)
+		var m Message
+		must(t, m.Unpack(msg))
+		var sawSig bool
+		for r := range m.Records(SectionAnswer) {
+			if r.Type == TypeRRSIG {
+				if !bytes.Equal(r.Data, sigBytes) {
+					t.Fatalf("RRSIG data mismatch: got %d bytes", len(r.Data))
+				}
+				sawSig = true
+			}
+		}
+		if !sawSig {
+			t.Fatal("expected RRSIG record in answer section")
+		}
+		assertSentinel(t, "post-Finish TSIG reserved", slab[udpLimit-48:udpLimit])
+		assertSentinel(t, "post-Finish slab tail", slab[udpLimit:])
+	})
+
+	t.Run("happy path zero allocations", func(t *testing.T) {
+		slab := make([]byte, slabSize)
+		var b Builder
+		allocs := testing.AllocsPerRun(100, func() {
+			b.Reset(slab[:udpLimit], Header{Response: true})
+			if err := b.SetEDNS(EDNS{UDPSize: udpLimit, DO: true}); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.AddQuestion(q); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.AddSignatures(SectionAnswer, owner, 60, 0, from); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := b.Finish(); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("AddSignatures happy path allocated %v times, want 0", allocs)
+		}
+	})
 }

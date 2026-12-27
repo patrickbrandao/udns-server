@@ -122,17 +122,44 @@ const operations: Record<string, () => Promise<() => Promise<unknown>>> = {
     const read = await api.zone(zone, signal);
     return () => api.setZoneOptions(read, { confine_to_zone: true, report_channel: null });
   },
+  importZone: () =>
+    Promise.resolve(() =>
+      api.importZone(zone, { format: "bind", content: "imp 300 IN A 192.0.2.99\n" }, true),
+    ),
+  cloneZone: () => Promise.resolve(() => api.cloneZone(zone, "clone-shape.example")),
   setZoneTransfer: async () => {
     const read = await api.zone(zone, signal);
     return () => api.setZoneTransfer(read, { transfer: null });
   },
   transferStatus: () => Promise.resolve(() => api.transferStatus(zone, signal)),
-  resyncZone: () => Promise.resolve(() => api.resyncZone(zone)),
+  resyncZone: async () => {
+    await api.createZones({
+      names: ["sec-shape.example"],
+      kind: "secondary",
+      transfer: { primaries: [{ address: "192.0.2.10", transport: "tcp" }] },
+    });
+    return () => api.resyncZone("sec-shape.example");
+  },
   notifyZone: () => Promise.resolve(() => api.notifyZone(zone)),
-  catalogMembers: () => Promise.resolve(() => api.catalogMembers(zone, signal)),
+  catalogMembers: async () => {
+    await api.createZones({
+      names: ["cat-shape.example"],
+      kind: "catalog",
+      nameservers: ["ns1.example.net."],
+      contact: "hostmaster.example.net.",
+    });
+    return () => api.catalogMembers("cat-shape.example", signal);
+  },
   addCatalogMember: async () => {
-    const read = await api.zone(zone, signal);
-    return () => api.addCatalogMember(read, { zone: "m.example" });
+    const { items } = await api.createZones({
+      names: ["cat-add-shape.example"],
+      kind: "catalog",
+      nameservers: ["ns1.example.net."],
+      contact: "hostmaster.example.net.",
+    });
+    const catZone = items[0];
+    if (catZone === undefined) throw new Error("catalog zone not created");
+    return () => api.addCatalogMember(catZone, { zone: "m.example" });
   },
   tsigKeys: () => Promise.resolve(() => api.tsigKeys(zone, null, signal)),
   createTsigKey: () =>
@@ -195,8 +222,17 @@ const silent: Record<string, () => Promise<() => Promise<unknown>>> = {
     return () => api.deleteTsigKey(zone, key);
   },
   deleteCatalogMember: async () => {
-    const read = await api.zone(zone, signal);
-    return () => api.deleteCatalogMember(read, "m.example");
+    const { items } = await api.createZones({
+      names: ["cat-del-shape.example"],
+      kind: "catalog",
+      nameservers: ["ns1.example.net."],
+      contact: "hostmaster.example.net.",
+    });
+    const catZone = items[0];
+    if (catZone === undefined) throw new Error("catalog zone not created");
+    await api.addCatalogMember(catZone, { zone: "m.example" });
+    const latest = await api.zone("cat-del-shape.example", signal);
+    return () => api.deleteCatalogMember(latest, "m.example");
   },
   deleteToken: async () => {
     const { token } = await api.createToken(newToken);
@@ -215,6 +251,23 @@ const silent: Record<string, () => Promise<() => Promise<unknown>>> = {
     const server = items.find(({ self }) => !self);
     if (server === undefined) throw new Error("no other server");
     return () => api.retireServer(server);
+  },
+};
+
+/** Operations that answer with a non-JSON text media type. */
+const plainText: Record<
+  string,
+  { media: string; sample: string; prepare: () => Promise<() => Promise<unknown>> }
+> = {
+  exportZone: {
+    media: "text/plain; charset=utf-8",
+    sample: "$ORIGIN example.net.\n",
+    prepare: () => Promise.resolve(() => api.exportZone(zone, signal)),
+  },
+  exportQueries: {
+    media: "application/x-ndjson; charset=utf-8",
+    sample: '{"time":"2026-01-31T12:00:00Z"}\n',
+    prepare: () => Promise.resolve(() => api.exportQueries({ format: "ndjson" }, signal)),
   },
 };
 
@@ -309,10 +362,19 @@ const instants = [
 ];
 
 /** Values that cannot be in the place of this one. */
-function wrongOnes(value: unknown, key?: string | number): unknown[] {
+function wrongOnes(value: unknown, path: Step[]): unknown[] {
+  const key = path.at(-1);
+  const full = path.join(".");
   const always = [undefined, {}, [null], true, 7, "x", [{}], null];
   if (key === "confine_to_zone") return [{}, [null], 7, "x"];
-  if (key === "report_channel") return [{}, [null], true, 7];
+  if (key === "report_channel" || key === "alias_of" || key === "template") {
+    return [{}, [null], true, 7];
+  }
+  if (key === "disabled") return [{}, [null], 7, "x", null];
+  if (key === "auto_ptr") return [{}, [null], true, 7, "x"];
+  if (key === "transfer") return [[null], true, 7, "x"];
+  if (key === "primaries") return [{}, [null], true, 7, "x", [{}], null];
+  if (full === "transfer.primaries.0.transport") return [{}, [null], true, 7, "x", null];
   if (value === null) return [undefined, {}, [null], true];
   if (typeof value === "string") {
     // A null may be right, as in a date that does not exist yet: the types say so.
@@ -329,9 +391,9 @@ describe("the answer of every operation", () => {
   });
 
   it("is checked", () => {
-    expect([...Object.keys(operations), ...Object.keys(silent)].sort()).toEqual(
-      Object.keys(api).sort(),
-    );
+    expect(
+      [...Object.keys(operations), ...Object.keys(silent), ...Object.keys(plainText)].sort(),
+    ).toEqual(Object.keys(api).sort());
   });
 
   it.each(Object.keys(operations))("has a form that is not any other: %s", async (name) => {
@@ -347,7 +409,7 @@ describe("the answer of every operation", () => {
     const found = places(right);
     expect(found.length).toBeGreaterThan(0);
     for (const place of found) {
-      for (const other of wrongOnes(at(right, place), place.at(-1))) {
+      for (const other of wrongOnes(at(right, place), place)) {
         const where = `${place.join(".")}: ${JSON.stringify(other)}`;
         expect(await codeOf(run, Response.json(altered(right, place, other))), where).toMatch(
           unread,
@@ -363,6 +425,28 @@ describe("the answer of every operation", () => {
     for (const body of [null, {}, { items: [] }]) {
       expect(await codeOf(run, Response.json(body))).toMatch(unread);
     }
+  });
+
+  it.each(Object.keys(plainText))("is plain text when expected: %s", async (name) => {
+    const spec = plainText[name];
+    if (spec === undefined) throw new Error("no operation");
+    const run = await spec.prepare();
+    expect(
+      await codeOf(
+        run,
+        new Response(spec.sample, {
+          headers: { "Content-Type": spec.media },
+        }),
+      ),
+    ).toBeUndefined();
+    expect(await codeOf(run, new Response(null, { status: 204 }))).toMatch(unread);
+    expect(await codeOf(run, Response.json({ ok: true }))).toMatch(unread);
+    expect(
+      await codeOf(
+        run,
+        new Response("<html>login</html>", { headers: { "Content-Type": "text/html" } }),
+      ),
+    ).toMatch(unread);
   });
 
   it("has a role in a zone that can be given, which the one of an administrator is not", async () => {
@@ -437,4 +521,26 @@ it("goes to the same address for a name with half of a pair, which no address ca
     .mockResolvedValue(new Response(null, { status: 204 }));
   await api.zone(untrusted("a\ud800/b"), signal).catch(() => undefined);
   expect(spy.mock.calls[0]?.[0]).toBe("/api/v1/zones/a%EF%BF%BD%2Fb");
+});
+
+it("accepts non-ASCII UTF-8 in ImportZoneWarning.type as free text", async () => {
+  await api.login("admin", simulatedPassword);
+  vi.spyOn(transportModule, "transport").mockResolvedValue(
+    Response.json({
+      format: "bind",
+      imported: 0,
+      skipped: 1,
+      dry_run: true,
+      warnings: [
+        { line: 2, name: "bad.example.net", type: "TIPO-Ç\u200b", message: "Unknown type." },
+      ],
+    }),
+  );
+  const res = await api.importZone(
+    zone,
+    { format: "bind", content: "bad 300 IN TIPO-Ç x\n" },
+    true,
+  );
+  expect(res.warnings).toHaveLength(1);
+  expect(res.warnings[0]?.type).toBe("TIPO-Ç\u200b");
 });

@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { api, fieldError } from "../../api/client";
-import type { CreatedTsigKey, TsigKey } from "../../api/types";
+import type { CreatedTsigKey, TsigKey, UpdateRule } from "../../api/types";
 import { unsureOf, useAction } from "../../hooks/useAction";
 import { usePages, type Pages } from "../../hooks/usePages";
 import { ChangeError, PagesView } from "../../ui/Async";
@@ -8,7 +8,7 @@ import { Button } from "../../ui/Button";
 import { Data } from "../../ui/Data";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { Dialog } from "../../ui/Dialog";
-import { endOfDay, expiryHint } from "../../ui/expiry";
+import { endOfDay, expiryError, expiryHint } from "../../ui/expiry";
 import { Checkbox, SelectField, TextField } from "../../ui/fields";
 import { useNotify } from "../../ui/notifications";
 import { OnTheList } from "../../ui/OnTheList";
@@ -61,7 +61,7 @@ export function TsigKeysPage() {
                   {key.algorithm}
                 </Cell>
                 <Cell label="Can change">
-                  <Reach acmeOnly={key.acme_only} acmeName={key.acme_name} />
+                  <Reach acmeOnly={key.acme_only} acmeName={key.acme_name} rules={key.rules} />
                 </Cell>
                 <Cell label="Created by">
                   <Data value={key.owner} />
@@ -146,8 +146,35 @@ export function TsigKeysPage() {
   );
 }
 
-/** What a key or token may change. */
-export function Reach({ acmeOnly, acmeName }: { acmeOnly: boolean; acmeName: Untrusted | null }) {
+/** What a key or token may change (or read, when a viewer token has granular rules). */
+export function Reach({
+  acmeOnly,
+  acmeName,
+  rules,
+  readOnly = false,
+}: {
+  acmeOnly: boolean;
+  acmeName: Untrusted | null;
+  rules?: UpdateRule[] | null | undefined;
+  readOnly?: boolean;
+}) {
+  if (rules && rules.length > 0) {
+    return (
+      <>
+        {readOnly ? "Nothing, only reads rules: " : "Rules: "}
+        {rules.map((r, i) => (
+          <Fragment key={i}>
+            {i > 0 && "; "}
+            <code>
+              <Data value={r.pattern} />
+            </code>
+            {r.types.length > 0 && ` (${r.types.join(", ")})`}
+          </Fragment>
+        ))}
+      </>
+    );
+  }
+  if (readOnly) return <>Nothing, only reads</>;
   if (!acmeOnly) return <>Every record</>;
   return (
     <>
@@ -180,6 +207,7 @@ function NewKeyDialog({ zone, onCreated, onClose, pages }: NewKeyDialogProps) {
   const [acmeOnly, setAcmeOnly] = useState(true);
   const [acmeName, setAcmeName] = useState("");
   const [expires, setExpires] = useState("");
+  const [badExpiry, setBadExpiry] = useState<string>();
   const typed = [name, acmeName, expires].some((text) => text !== "");
   const chosen = algorithm !== "hmac-sha256" || !acmeOnly;
   const { guard } = useUnsaved(typed || chosen ? "The new key" : undefined);
@@ -212,7 +240,9 @@ function NewKeyDialog({ zone, onCreated, onClose, pages }: NewKeyDialogProps) {
         className="stack"
         onSubmit={(e) => {
           e.preventDefault();
-          create.run();
+          const dateProblem = expiryError(expires);
+          setBadExpiry(dateProblem);
+          if (dateProblem === undefined) create.run();
         }}
       >
         <TextField
@@ -250,10 +280,14 @@ function NewKeyDialog({ zone, onCreated, onClose, pages }: NewKeyDialogProps) {
         <TextField
           label="Expires"
           type="date"
+          max="9999-12-31"
           hint={expiryHint}
           value={expires}
-          onChange={setExpires}
-          error={problem("expires_at")}
+          onChange={(value) => {
+            setExpires(value);
+            if (badExpiry !== undefined) setBadExpiry(undefined);
+          }}
+          error={badExpiry ?? problem("expires_at")}
         />
         <ChangeError
           title="Could not create the key"

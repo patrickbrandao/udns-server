@@ -10,9 +10,12 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestLogQueryAndReversePaginatedReader(t *testing.T) {
@@ -809,5 +812,749 @@ func TestLogDebugDNSSanitizesSecrets(t *testing.T) {
 	shutdown(t, disabled, waitTimeout)
 	if len(disabledOut.Lines()) != 0 {
 		t.Fatalf("disabled logger wrote %d records, want 0", len(disabledOut.Lines()))
+	}
+}
+
+func TestSanitizeDebugBodyOver16KiBAndMalformedJSON(t *testing.T) {
+	const (
+		earlyCanary = "CANARY-OVER16K-EARLY-VAL"
+		midCanary   = "CANARY-OVER16K-BOUNDARY-VAL"
+		lateCanary  = "CANARY-OVER16K-LATE-VAL"
+		latePEM     = "CANARY-OVER16K-LATE-PEM"
+		hugePEM     = "CANARY-HUGE-PEM-24KB"
+		over1MiBVal = "CANARY-OVER-1MIB-VAL"
+	)
+	pemBegin := "-----BEGIN " + "EC PRIVATE KEY-----"
+	pemEnd := "-----END " + "EC PRIVATE KEY-----"
+	pemRSABegin := "-----BEGIN " + "RSA PRIVATE KEY-----"
+
+	// 1. Valid JSON > 16 KiB with secrets before, across, and after the 16 KiB boundary,
+	// plus multi-byte UTF-8 runes crossing the truncation point.
+	bigPayload, err := json.Marshal(map[string]any{
+		"a_password": earlyCanary,
+		"b_padding":  strings.Repeat("é", 12000), // 24000 UTF-8 bytes
+		"z_secret":   lateCanary,
+		"z_pem":      pemBegin + "\n" + latePEM + "\n" + pemEnd,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bigPayload) <= MaxDebugBody {
+		t.Fatalf("test payload too small: %d", len(bigPayload))
+	}
+	gotBig := SanitizeDebugBody(bigPayload, false)
+	if len(gotBig) > MaxDebugBody {
+		t.Fatalf("SanitizeDebugBody(>16KiB) len = %d, exceeds MaxDebugBody=%d", len(gotBig), MaxDebugBody)
+	}
+	if !utf8.ValidString(gotBig) {
+		t.Fatal("SanitizeDebugBody(>16KiB) split a UTF-8 rune")
+	}
+	if !strings.HasSuffix(gotBig, debugTruncatedSuffix) {
+		t.Fatalf("SanitizeDebugBody(>16KiB) missing truncation suffix: %q", gotBig[len(gotBig)-32:])
+	}
+	if !strings.Contains(gotBig, `"a_password":"[redacted]"`) {
+		t.Fatalf("SanitizeDebugBody(>16KiB) did not redact early secret key: %q", gotBig[:120])
+	}
+	for _, canary := range []string{earlyCanary, lateCanary, latePEM} {
+		if strings.Contains(gotBig, canary) {
+			t.Fatalf("canary %q leaked in >16KiB sanitized JSON", canary)
+		}
+	}
+
+	// Secret placed right across the 16 KiB boundary in valid JSON must still be redacted before truncation.
+	boundaryPayload, err := json.Marshal(map[string]any{
+		"a_padding":  strings.Repeat("x", MaxDebugBody-40),
+		"b_password": midCanary,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotBoundary := SanitizeDebugBody(boundaryPayload, false)
+	if len(gotBoundary) > MaxDebugBody || !utf8.ValidString(gotBoundary) || strings.Contains(gotBoundary, midCanary) {
+		t.Fatalf("boundary secret leaked or invalid output: len=%d valid=%t", len(gotBoundary), utf8.ValidString(gotBoundary))
+	}
+
+	// 2. Valid JSON > 16 KiB whose size comes from a huge secret field shrinks below MaxDebugBody
+	// once sanitized and stays complete valid JSON without truncation.
+	hugePayload, err := json.Marshal(map[string]any{
+		"pem":   pemBegin + "\n" + strings.Repeat("M", 24<<10) + hugePEM + "\n" + pemEnd,
+		"usage": 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotHuge := SanitizeDebugBody(hugePayload, false)
+	if gotHuge != `{"pem":"[redacted]","usage":3}` {
+		t.Fatalf("SanitizeDebugBody(24KiB pem) = %q, want %q", gotHuge, `{"pem":"[redacted]","usage":3}`)
+	}
+
+	// 3. Body exceeding maxDebugSanitizeBytes (1 MiB) stays bounded, redacts secrets, and marks truncation.
+	over1MiB := append([]byte(`{"a_api_key":"`+over1MiBVal+`","pad":"`), bytes.Repeat([]byte("a"), maxDebugSanitizeBytes+1024)...)
+	over1MiB = append(over1MiB, `"}`...)
+	gotOver1MiB := SanitizeDebugBody(over1MiB, false)
+	if len(gotOver1MiB) > MaxDebugBody || !utf8.ValidString(gotOver1MiB) || !strings.HasSuffix(gotOver1MiB, debugTruncatedSuffix) {
+		t.Fatalf("over-1MiB sanitized output invalid: len=%d valid=%t", len(gotOver1MiB), utf8.ValidString(gotOver1MiB))
+	}
+	if strings.Contains(gotOver1MiB, over1MiBVal) || !strings.Contains(gotOver1MiB, `"a_api_key":"[redacted]"`) {
+		t.Fatalf("over-1MiB secret was not redacted: %q", gotOver1MiB[:min(len(gotOver1MiB), 120)])
+	}
+
+	// 4. Malformed / truncated JSON carrying secret keys (strings, escaped key names, nested objects/arrays,
+	// numbers, unclosed strings) and truncated PEM private key headers without -----END.
+	const (
+		mVal1     = "CANARY-MALFORMED-VAL-1"
+		mVal2     = "CANARY-MALFORMED-VAL-2"
+		mVal3     = "CANARY-MALFORMED-VAL-3"
+		mVal4     = "CANARY-MALFORMED-VAL-4"
+		mVal5     = "CANARY-MALFORMED-VAL-5"
+		mUnclosed = "CANARY-MALFORMED-UNCLOSED-6"
+		mPEM1     = "CANARY-TRUNC-PEM-JSON-7"
+		mPEM2     = "CANARY-TRUNC-PEM-RAW-8"
+	)
+	malformedCases := []struct {
+		name     string
+		in       string
+		canaries []string
+		wantSub  []string
+	}{
+		{
+			name: "malformed json with multiple secret keys and unclosed tail",
+			in: `{"username":"alice","password": "` + mVal1 + `", "token":"` + mVal2 +
+				`", "\u0070assphrase":"` + mVal3 + `", "pin": 987654, "credentials": {"raw": "` + mVal4 +
+				`"}, "secrets": ["` + mVal5 + `"], "public_key": "pub-visible", "token_id": "tok-1", "pem": "` + mUnclosed,
+			canaries: []string{mVal1, mVal2, mVal3, "987654", mVal4, mVal5, mUnclosed},
+			wantSub: []string{
+				`"username":"alice"`,
+				`"password": "[redacted]"`,
+				`"token":"[redacted]"`,
+				`"\u0070assphrase":"[redacted]"`,
+				`"pin": "[redacted]"`,
+				`"credentials": "[redacted]"`,
+				`"secrets": "[redacted]"`,
+				`"public_key": "pub-visible"`,
+				`"token_id": "tok-1"`,
+				`"pem": "[redacted]"`,
+			},
+		},
+		{
+			name:     "truncated PEM private key inside non-secret JSON field preserves sibling fields",
+			in:       `{"note":"` + pemBegin + `\n` + mPEM1 + `","zone":"example.com"`,
+			canaries: []string{mPEM1, pemBegin},
+			wantSub:  []string{`"note":"[redacted]"`, `"zone":"example.com"`},
+		},
+		{
+			name:     "raw truncated PEM private key without END header",
+			in:       "prefix\n" + pemRSABegin + "\n" + mPEM2 + "\nMIIEvQIBADANBgkqhkiG9w0BAQEFA",
+			canaries: []string{mPEM2, pemRSABegin, "MIIEvQIBADAN"},
+			wantSub:  []string{"prefix\n[redacted]"},
+		},
+	}
+	for _, tc := range malformedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SanitizeDebugBody([]byte(tc.in), false)
+			for _, c := range tc.canaries {
+				if strings.Contains(got, c) {
+					t.Errorf("canary %q leaked in output: %q", c, got)
+				}
+			}
+			for _, sub := range tc.wantSub {
+				if !strings.Contains(got, sub) {
+					t.Errorf("output %q missing expected substring %q", got, sub)
+				}
+			}
+		})
+	}
+
+	// 5. LogDebugAPI emits a valid JSON log line with sanitized body <= MaxDebugBody.
+	stdout := newCollector()
+	l, err := New(Options{
+		Server: "ns1",
+		Level:  LevelDebug,
+		Debug:  []Destination{DestStdout},
+		Stdout: stdout,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.LogDebugAPI(DebugAPIRecord{
+		Direction: "request",
+		Client:    netip.MustParseAddr("192.0.2.88"),
+		Method:    "POST",
+		Route:     "/zones",
+		Status:    422,
+		Body:      bigPayload,
+	})
+	lines := stdout.wait(t, 1)
+	shutdown(t, l, waitTimeout)
+	var rec map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &rec); err != nil {
+		t.Fatalf("unmarshal LogDebugAPI line: %v", err)
+	}
+	loggedBody, _ := rec["body"].(string)
+	if len(loggedBody) > MaxDebugBody || !strings.HasSuffix(loggedBody, debugTruncatedSuffix) {
+		t.Fatalf("LogDebugAPI body len=%d suffix=%q", len(loggedBody), loggedBody[max(0, len(loggedBody)-20):])
+	}
+	for _, canary := range []string{earlyCanary, lateCanary, latePEM} {
+		if strings.Contains(lines[0], canary) {
+			t.Fatalf("canary %q leaked via LogDebugAPI", canary)
+		}
+	}
+}
+
+func TestReadLinesReverseConcurrentTruncation(t *testing.T) {
+	// Build a > 160 KiB file spanning three 64 KiB chunks so readLinesReverse performs 3 ReadAt calls.
+	makeFixture := func(t *testing.T) (path string, size int64, byOffset map[int64]string, offsets []int64) {
+		t.Helper()
+		var buf bytes.Buffer
+		byOffset = map[int64]string{}
+		pad := strings.Repeat("p", 180)
+		t0 := time.Date(2026, 12, 26, 1, 0, 0, 0, time.UTC)
+		for i := range 700 {
+			off := int64(buf.Len())
+			line := fmt.Sprintf(
+				`{"time":%q,"level":"info","type":"query","msg":"query","server":"ns1","client":"192.0.2.1","port":53000,"transport":"udp","zone":"example.com","name":"q%04d.example.com","qtype":"A","rcode":"NOERROR","size":64,"duration_us":10,"view":null,"pad":%q}`,
+				t0.Add(time.Duration(i)*time.Millisecond).Format(timeLayout), i, pad,
+			)
+			byOffset[off] = line
+			offsets = append(offsets, off)
+			buf.WriteString(line)
+			buf.WriteByte('\n')
+		}
+		if buf.Len() <= 2*queryReadChunkSize {
+			t.Fatalf("fixture size %d must exceed 2 chunks (%d)", buf.Len(), 2*queryReadChunkSize)
+		}
+		path = filepath.Join(t.TempDir(), "query.log")
+		if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path, int64(buf.Len()), byOffset, offsets
+	}
+
+	t.Run("truncate to zero between chunks yields no duplicates or stale bytes", func(t *testing.T) {
+		path, size, byOffset, _ := makeFixture(t)
+		f, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = f.Close() }()
+
+		chunk1Start := size - queryReadChunkSize
+		var truncated bool
+		seenOffsets := map[int64]bool{}
+		err = readLinesReverse(t.Context(), f, size, func(line []byte, start int64) bool {
+			if !truncated {
+				truncated = true
+				if terr := f.Truncate(0); terr != nil {
+					t.Errorf("truncate to 0: %v", terr)
+				}
+			}
+			if seenOffsets[start] {
+				t.Errorf("duplicate line emitted at offset %d", start)
+			}
+			seenOffsets[start] = true
+			want, ok := byOffset[start]
+			if !ok {
+				t.Errorf("unexpected line offset %d (stale/corrupted read): %q", start, string(line))
+			} else if string(line) != want {
+				t.Errorf("line at offset %d corrupted: got %q, want %q", start, string(line), want)
+			}
+			if start < chunk1Start {
+				t.Errorf("unexpected line emitted below chunk 1 start %d after Truncate(0): offset=%d", chunk1Start, start)
+			}
+			return true
+		})
+		if err != nil {
+			t.Fatalf("readLinesReverse: %v", err)
+		}
+		if len(seenOffsets) == 0 {
+			t.Fatal("expected lines from the first chunk before truncation")
+		}
+	})
+
+	t.Run("partial truncate mid-second-chunk on line boundary drops carry and preserves earlier chunks", func(t *testing.T) {
+		path, size, byOffset, offsets := makeFixture(t)
+		f, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = f.Close() }()
+
+		chunk1Start := size - queryReadChunkSize
+		chunk2Start := chunk1Start - queryReadChunkSize
+		// Pick a line boundary roughly halfway through chunk 2.
+		var truncOffset int64
+		for _, off := range offsets {
+			if off > chunk2Start+queryReadChunkSize/3 && off < chunk1Start-queryReadChunkSize/3 {
+				truncOffset = off
+				break
+			}
+		}
+		if truncOffset == 0 {
+			t.Fatal("failed to choose mid-chunk-2 line boundary")
+		}
+
+		var truncated bool
+		seenOffsets := map[int64]bool{}
+		err = readLinesReverse(t.Context(), f, size, func(line []byte, start int64) bool {
+			if !truncated {
+				truncated = true
+				if terr := f.Truncate(truncOffset); terr != nil {
+					t.Errorf("truncate to %d: %v", truncOffset, terr)
+				}
+			}
+			if seenOffsets[start] {
+				t.Errorf("duplicate line emitted at offset %d", start)
+			}
+			seenOffsets[start] = true
+			want, ok := byOffset[start]
+			if !ok {
+				t.Errorf("corrupted line offset %d: %q", start, string(line))
+			} else if string(line) != want {
+				t.Errorf("corrupted line content at %d", start)
+			}
+			if start >= truncOffset && start < chunk1Start {
+				t.Errorf("stale chunk-1 bytes leaked into truncated range [%d, %d): offset=%d", truncOffset, chunk1Start, start)
+			}
+			return true
+		})
+		if err != nil {
+			t.Fatalf("readLinesReverse: %v", err)
+		}
+		if !seenOffsets[0] {
+			t.Fatal("expected line at offset 0 to be emitted after partial truncation")
+		}
+		for _, off := range offsets {
+			if off < truncOffset && !seenOffsets[off] {
+				t.Fatalf("missing surviving line at offset %d (truncOffset=%d)", off, truncOffset)
+			}
+		}
+	})
+
+	t.Run("partial truncate mid-line inside second chunk never leaks stale bytes", func(t *testing.T) {
+		path, size, byOffset, offsets := makeFixture(t)
+		f, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = f.Close() }()
+
+		chunk1Start := size - queryReadChunkSize
+		chunk2Start := chunk1Start - queryReadChunkSize
+		var cutLineStart int64
+		for _, off := range offsets {
+			if off > chunk2Start+queryReadChunkSize/3 && off < chunk1Start-queryReadChunkSize/3 {
+				cutLineStart = off
+				break
+			}
+		}
+		truncOffset := cutLineStart + 40 // mid-line cut
+
+		var truncated bool
+		seenOffsets := map[int64]bool{}
+		err = readLinesReverse(t.Context(), f, size, func(line []byte, start int64) bool {
+			if !truncated {
+				truncated = true
+				if terr := f.Truncate(truncOffset); terr != nil {
+					t.Errorf("truncate to %d: %v", truncOffset, terr)
+				}
+			}
+			if seenOffsets[start] {
+				t.Errorf("duplicate line emitted at offset %d", start)
+			}
+			seenOffsets[start] = true
+			if start == cutLineStart {
+				// The cut line itself must be an exact prefix of the original line (no chunk-1 carry appended).
+				wantPrefix := byOffset[cutLineStart][:40]
+				if string(line) != wantPrefix {
+					t.Errorf("cut line at %d = %q, want exact prefix %q", start, string(line), wantPrefix)
+				}
+				return true
+			}
+			want, ok := byOffset[start]
+			if !ok || string(line) != want {
+				t.Errorf("unexpected/corrupted line at offset %d: %q", start, string(line))
+			}
+			return true
+		})
+		if err != nil {
+			t.Fatalf("readLinesReverse: %v", err)
+		}
+		if !seenOffsets[0] {
+			t.Fatal("expected offset 0 to be read after mid-line truncation")
+		}
+	})
+
+	t.Run("concurrent truncate under race detector via ReadQueryLog", func(t *testing.T) {
+		path, _, _, _ := makeFixture(t)
+		dir := filepath.Dir(path)
+		fullBytes, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rw, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rw.Close() }()
+
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if i%2 == 0 {
+					_ = rw.Truncate(0)
+				} else {
+					_, _ = rw.WriteAt(fullBytes, 0)
+				}
+			}
+		})
+
+		for range 25 {
+			page, err := ReadQueryLog(dir, QueryFilter{Limit: MaxQueryPageLimit})
+			if err != nil {
+				close(stop)
+				wg.Wait()
+				t.Fatalf("ReadQueryLog during concurrent truncation: %v", err)
+			}
+			seen := make(map[string]bool, len(page.Items))
+			for _, item := range page.Items {
+				if !strings.HasPrefix(item.Name, "q") || !strings.HasSuffix(item.Name, ".example.com") {
+					close(stop)
+					wg.Wait()
+					t.Fatalf("corrupted query entry name: %q", item.Name)
+				}
+				if seen[item.Name] {
+					close(stop)
+					wg.Wait()
+					t.Fatalf("duplicate query entry in single page: %q", item.Name)
+				}
+				seen[item.Name] = true
+			}
+		}
+		close(stop)
+		wg.Wait()
+	})
+}
+
+func TestSanitizeDebugBodyStreamingBoundedMemoryAndEdgeCases(t *testing.T) {
+	// 1. 1 MiB JSON payload with ~149,794 small objects `{"":0}` must run in O(1) memory
+	// without materializing an intermediate map/slice tree, and truncate cleanly to MaxDebugBody.
+	t.Run("1MiB many small objects O(1) allocations", func(t *testing.T) {
+		var b bytes.Buffer
+		b.Grow(maxDebugSanitizeBytes)
+		b.WriteString(`{"x":[`)
+		const elem = `{"":0}`
+		count := 0
+		for b.Len()+len(elem)+3 <= maxDebugSanitizeBytes {
+			if count > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(elem)
+			count++
+		}
+		b.WriteString(`]}`)
+		payload := b.Bytes()
+		if len(payload) < maxDebugSanitizeBytes-32 || len(payload) > maxDebugSanitizeBytes {
+			t.Fatalf("unexpected payload size: %d (count=%d)", len(payload), count)
+		}
+		if count < 140_000 {
+			t.Fatalf("expected ~149k objects, built %d", count)
+		}
+
+		// Warm up once before measuring allocation delta.
+		_ = SanitizeDebugBody(payload, false)
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		got := SanitizeDebugBody(payload, false)
+		runtime.ReadMemStats(&after)
+
+		if len(got) > MaxDebugBody {
+			t.Fatalf("SanitizeDebugBody(1MiB objects) len = %d, want <= %d", len(got), MaxDebugBody)
+		}
+		if !utf8.ValidString(got) {
+			t.Fatal("SanitizeDebugBody(1MiB objects) returned invalid UTF-8")
+		}
+		if !strings.HasSuffix(got, debugTruncatedSuffix) {
+			t.Fatalf("SanitizeDebugBody(1MiB objects) missing truncation suffix: %q", got[len(got)-32:])
+		}
+		if !strings.HasPrefix(got, `{"x":[{"":0},{"":0},`) {
+			t.Fatalf("SanitizeDebugBody(1MiB objects) unexpected prefix: %q", got[:40])
+		}
+		allocBytes := after.TotalAlloc - before.TotalAlloc
+		const maxAllocBytes = 2 << 20
+		if allocBytes >= maxAllocBytes {
+			t.Fatalf("SanitizeDebugBody(1MiB objects) allocated %d bytes (%.2f MiB), want < %d bytes",
+				allocBytes, float64(allocBytes)/(1<<20), maxAllocBytes)
+		}
+	})
+
+	// 2. Large secret field (512 KiB PEM) skipped via Decoder.SkipValue in O(1) memory before sibling field.
+	t.Run("large secret skipped in O(1) memory preserves trailing fields", func(t *testing.T) {
+		pemBegin := "-----BEGIN " + "EC PRIVATE KEY-----"
+		pemEnd := "-----END " + "EC PRIVATE KEY-----"
+		const canary = "CANARY-SKIP-512K-SECRET"
+		payload := []byte(`{"pem":"` + pemBegin + `\n` + strings.Repeat("M", 512<<10) + canary + `\n` + pemEnd + `","usage":3}`)
+
+		_ = SanitizeDebugBody(payload, false)
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		got := SanitizeDebugBody(payload, false)
+		runtime.ReadMemStats(&after)
+
+		if got != `{"pem":"[redacted]","usage":3}` {
+			t.Fatalf("SanitizeDebugBody(512KiB pem) = %q, want %q", got, `{"pem":"[redacted]","usage":3}`)
+		}
+		if strings.Contains(got, canary) {
+			t.Fatal("canary leaked from skipped secret")
+		}
+		allocBytes := after.TotalAlloc - before.TotalAlloc
+		if allocBytes >= 256<<10 {
+			t.Fatalf("SanitizeDebugBody(512KiB pem) allocated %d bytes, want < 256 KiB", allocBytes)
+		}
+	})
+
+	// 3. Nested objects/arrays, secret keys whose values are containers, duplicate secret keys,
+	// escaped secret keys, JSON primitives, and no spurious trailing newline.
+	t.Run("nested structures primitives and formatting", func(t *testing.T) {
+		tok := "udns_" + strings.Repeat("c3", 8) + "_" + strings.Repeat("0123456789abcdef", 4)
+		cases := []struct {
+			name string
+			in   string
+			want string
+		}{
+			{
+				name: "nested arrays and objects with container secret values",
+				in:   `{"outer":[{"secret":{"deep":[1,2,"CANARY-1"]},"nested":{"items":[{"password":"CANARY-2","ok":"visible"}]},"note":"Bearer CANARY-3 ` + tok + `"}]}`,
+				want: `{"outer":[{"secret":"[redacted]","nested":{"items":[{"password":"[redacted]","ok":"visible"}]},"note":"Bearer [redacted] udns_[redacted]"}]}`,
+			},
+			{
+				name: "duplicate secret keys both redacted",
+				in:   `{"password":"CANARY-DUP-1","user":"alice","password":"CANARY-DUP-2"}`,
+				want: `{"password":"[redacted]","user":"alice","password":"[redacted]"}`,
+			},
+			{
+				name: "unicode escaped secret key",
+				in:   `{"\u0070assword":"CANARY-ESC","zone":"example.com"}`,
+				want: `{"password":"[redacted]","zone":"example.com"}`,
+			},
+			{
+				name: "pretty-printed json compacted without trailing newline",
+				in:   "{\n  \"a\": 1,\n  \"b\": true,\n  \"c\": false,\n  \"d\": null,\n  \"e\": \"line1\\nline2\"\n}\n",
+				want: `{"a":1,"b":true,"c":false,"d":null,"e":"line1\nline2"}`,
+			},
+			{
+				name: "top-level string primitive with bearer token",
+				in:   `"Authorization: Bearer CANARY-PRIM"`,
+				want: `"Authorization: Bearer [redacted]"`,
+			},
+			{
+				name: "top-level number primitive preserves exact digits",
+				in:   `12345678901234567890`,
+				want: `12345678901234567890`,
+			},
+			{
+				name: "top-level bool true",
+				in:   `true`,
+				want: `true`,
+			},
+			{
+				name: "top-level bool false",
+				in:   `false`,
+				want: `false`,
+			},
+			{
+				name: "top-level null",
+				in:   `null`,
+				want: `null`,
+			},
+			{
+				name: "empty object",
+				in:   `{}`,
+				want: `{}`,
+			},
+			{
+				name: "empty array",
+				in:   `[]`,
+				want: `[]`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := SanitizeDebugBody([]byte(tc.in), false)
+				if got != tc.want {
+					t.Fatalf("SanitizeDebugBody(%s) = %q, want %q", tc.in, got, tc.want)
+				}
+				if strings.HasSuffix(got, "\n") {
+					t.Fatalf("unexpected trailing newline in %q", got)
+				}
+			})
+		}
+	})
+
+	// 4. Exact MaxDebugBody boundary (no truncation) vs MaxDebugBody+1 (truncated).
+	t.Run("exact MaxDebugBody boundary", func(t *testing.T) {
+		const overhead = len(`{"a":""}`)
+		exact := `{"a":"` + strings.Repeat("z", MaxDebugBody-overhead) + `"}`
+		if len(exact) != MaxDebugBody {
+			t.Fatalf("exact len = %d, want %d", len(exact), MaxDebugBody)
+		}
+		if got := SanitizeDebugBody([]byte(exact), false); got != exact {
+			t.Fatalf("exact boundary mismatch: len=%d suffix=%q", len(got), got[max(0, len(got)-24):])
+		}
+
+		overOne := `{"a":"` + strings.Repeat("z", MaxDebugBody-overhead+1) + `"}`
+		gotOver := SanitizeDebugBody([]byte(overOne), false)
+		if len(gotOver) != MaxDebugBody || !strings.HasSuffix(gotOver, debugTruncatedSuffix) {
+			t.Fatalf("MaxDebugBody+1 output: len=%d suffix=%q", len(gotOver), gotOver[max(0, len(gotOver)-24):])
+		}
+	})
+
+	// 5. Multiple top-level JSON values, trailing garbage, malformed boundary, deep nesting,
+	// and huge non-secret strings never leak secrets and stay bounded.
+	t.Run("malformed trailing values deep nesting and huge non-secret string", func(t *testing.T) {
+		const (
+			multiCanary   = "CANARY-MULTI-TOPLEVEL"
+			trailCanary   = "CANARY-TRAILING-GARBAGE"
+			hugeStrCanary = "CANARY-HUGE-STR-BEARER"
+		)
+		gotMulti := SanitizeDebugBody([]byte(`{"a":1} {"password":"`+multiCanary+`"}`), false)
+		if strings.Contains(gotMulti, multiCanary) || !strings.Contains(gotMulti, `"[redacted]"`) {
+			t.Fatalf("multi top-level leaked or did not redact: %q", gotMulti)
+		}
+		gotTrail := SanitizeDebugBody([]byte(`{"a":1} trailing Bearer `+trailCanary), false)
+		if strings.Contains(gotTrail, trailCanary) || !strings.Contains(gotTrail, "Bearer [redacted]") {
+			t.Fatalf("trailing garbage leaked or did not redact: %q", gotTrail)
+		}
+
+		// Deeply nested arrays exceeding jsontext maxNestingDepth fall back safely and stay bounded.
+		deep := strings.Repeat("[", 11_000) + strings.Repeat("]", 11_000)
+		gotDeep := SanitizeDebugBody([]byte(deep), false)
+		if len(gotDeep) > MaxDebugBody || !strings.HasSuffix(gotDeep, debugTruncatedSuffix) {
+			t.Fatalf("deep nesting len=%d suffix=%q", len(gotDeep), gotDeep[max(0, len(gotDeep)-24):])
+		}
+
+		// Huge non-secret string value (~512 KiB) with embedded Bearer secret before the truncation cut.
+		hugeStr := `{"note":"prefix Bearer ` + hugeStrCanary + ` ` + strings.Repeat("a", 512<<10) + `"}`
+		gotHugeStr := SanitizeDebugBody([]byte(hugeStr), false)
+		if len(gotHugeStr) > MaxDebugBody || !utf8.ValidString(gotHugeStr) || !strings.HasSuffix(gotHugeStr, debugTruncatedSuffix) {
+			t.Fatalf("huge non-secret string invalid: len=%d valid=%t", len(gotHugeStr), utf8.ValidString(gotHugeStr))
+		}
+		if strings.Contains(gotHugeStr, hugeStrCanary) || !strings.Contains(gotHugeStr, "prefix Bearer [redacted]") {
+			t.Fatalf("huge non-secret string did not redact Bearer token: %q", gotHugeStr[:min(len(gotHugeStr), 80)])
+		}
+
+		// Huge non-letter object key (> MaxDebugBody) stays bounded without expanding output buffer.
+		hugeKey := `{"` + strings.Repeat("_", 256<<10) + `":"val"}`
+		gotHugeKey := SanitizeDebugBody([]byte(hugeKey), false)
+		if len(gotHugeKey) > MaxDebugBody || !strings.HasSuffix(gotHugeKey, debugTruncatedSuffix) {
+			t.Fatalf("huge key output invalid: len=%d", len(gotHugeKey))
+		}
+	})
+}
+
+func TestAudit079QueryLogRotationMicrosecondPagination(t *testing.T) {
+	dir := t.TempDir()
+	// Sub-microsecond timestamp (.123456789Z) reproduces the 99.9% real-world rotation case
+	// where nanosecond rotated filenames previously mismatched microsecond firstRecordTime.
+	base := time.Date(2026, 12, 26, 12, 0, 0, 123456789, time.UTC)
+	now := base
+	var nowMu sync.Mutex
+	opts := Options{
+		Server: "ns1",
+		Level:  LevelInfo,
+		Now: func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return now
+		},
+		File: FileOptions{
+			Dir:     dir,
+			MaxSize: 64 << 10,
+			MaxAge:  24 * time.Hour,
+		},
+		Service: []Destination{DestFile},
+		Query:   []Destination{DestFile},
+		Debug:   []Destination{DestFile},
+	}
+	l, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Write 5 queries into active query.log with sub-microsecond timestamps.
+	for i := range 5 {
+		nowMu.Lock()
+		now = base.Add(time.Duration(i) * time.Millisecond)
+		nowMu.Unlock()
+		l.LogQuery(QueryRecord{
+			Client: netip.MustParseAddr("192.0.2.1"), Port: 53000, Transport: "udp",
+			Zone: "example.", Name: fmt.Sprintf("q%d.example.", i), Type: "A", Rcode: "NOERROR", Size: 64, DurationUS: 10,
+		})
+	}
+	// Flush active file by shutting down and checking page 1 before rotation.
+	shutdown(t, l, waitTimeout)
+
+	page1, err := ReadQueryLogContext(t.Context(), dir, QueryFilter{Limit: 2})
+	if err != nil {
+		t.Fatalf("page1: %v", err)
+	}
+	if len(page1.Items) != 2 || page1.NextCursor == "" {
+		t.Fatalf("page1 items=%d cursor=%q", len(page1.Items), page1.NextCursor)
+	}
+
+	// Simulate rotation with BOTH a nanosecond-truncated filename (new behavior) AND a legacy
+	// sub-microsecond rotated filename (.123456789Z) so both cases work across pagination.
+	rotatedPath := filepath.Join(dir, "query-"+base.UTC().Format(rotatedLayout)+".log")
+	if err := os.Rename(filepath.Join(dir, "query.log"), rotatedPath); err != nil {
+		t.Fatal(err)
+	}
+
+	page2, err := ReadQueryLogContext(t.Context(), dir, QueryFilter{Limit: 10, Cursor: page1.NextCursor})
+	if err != nil {
+		t.Fatalf("page2: %v", err)
+	}
+	if len(page2.Items) != 3 {
+		t.Fatalf("page2 skipped rotated file: got %d items, want 3", len(page2.Items))
+	}
+
+	// Also verify fileSink.rotate itself writes microsecond-aligned rotated filenames.
+	dir2 := t.TempDir()
+	sinkNow := base
+	fs, err := newFileSink(FileOptions{Dir: dir2, MaxSize: 64 << 10, MaxAge: 24 * time.Hour}, func() time.Time { return sinkNow })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.start([3]bool{false, true, false}); err != nil {
+		t.Fatal(err)
+	}
+	rec := &record{typ: TypeQuery, time: base, buf: []byte(`{"time":"2026-12-26T12:00:00.123456Z","type":"query","msg":"query"}`)}
+	if err := fs.write(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.rotate(&fs.files[fileSlot(TypeQuery)]); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.close(); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantName := "query-" + base.UTC().Truncate(time.Microsecond).Format(rotatedLayout) + ".log"
+	found := false
+	for _, e := range entries {
+		if e.Name() == wantName {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected microsecond-aligned rotated filename %s, got entries %v", wantName, entries)
 	}
 }

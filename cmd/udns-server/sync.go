@@ -1,15 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/api"
+	"github.com/patrickbrandao/udns-server/internal/auth"
 	"github.com/patrickbrandao/udns-server/internal/config"
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
@@ -211,9 +215,15 @@ func convertSyncWarnings(in []usync.Warning) []api.SyncWarning {
 // tsigSnapshot is an immutable in-memory index of active, decrypted TSIG keys keyed by lowercased
 // full DNS name ("<label>.<zone>"). Multiple entries per name preserve store ordering so lookups
 // can skip keys that expire after the snapshot was built and fall through to a valid duplicate.
+// knownNames records every syntactically valid local TSIG key name present in the store (including
+// expired, revoked, or private-missing keys) so Update Forwarding never falls back to unauthenticated
+// passthrough for a local key.
 type tsigSnapshot struct {
-	byName map[string][]dnsserver.TSIGKey
+	byName     map[string][]dnsserver.TSIGKey
+	knownNames map[string]struct{}
 }
+
+var _ dnsserver.TSIGKeyStatus = (*tsigKeyLookup)(nil)
 
 // tsigKeyLookup serves TSIG key lookups for signed DNS QUERY and UPDATE messages strictly from an
 // atomic in-memory snapshot (specs/001 RF-03, specs/013), never touching SQLite on the DNS query
@@ -221,6 +231,7 @@ type tsigSnapshot struct {
 // and store subscriptions from sync), and when the initial group copy finishes.
 type tsigKeyLookup struct {
 	db     database
+	auth   dnsserver.KeyAuthorizer
 	health *metrics.Health
 	now    func() time.Time
 	logger *ulog.Logger
@@ -239,12 +250,13 @@ type tsigKeyLookup struct {
 	stopOnce sync.Once
 }
 
-func newTSIGKeyLookup(db database, health *metrics.Health, now func() time.Time, logger *ulog.Logger) *tsigKeyLookup {
+func newTSIGKeyLookup(db database, authorizer dnsserver.KeyAuthorizer, health *metrics.Health, now func() time.Time, logger *ulog.Logger) *tsigKeyLookup {
 	if now == nil {
 		now = time.Now
 	}
 	return &tsigKeyLookup{
 		db:     db,
+		auth:   authorizer,
 		health: health,
 		now:    now,
 		logger: logger,
@@ -438,7 +450,7 @@ func tsigChangeRelevant(ch store.Changes) bool {
 func tsigKeysChanged(keys []store.Key) bool {
 	for _, k := range keys {
 		switch k.Kind {
-		case store.KindTSIGKey, store.KindZone, store.KindAccount:
+		case store.KindTSIGKey, store.KindZone, store.KindAccount, store.KindPermission:
 			return true
 		}
 	}
@@ -460,22 +472,54 @@ func (l *tsigKeyLookup) Refresh(ctx context.Context) error {
 	}
 	now := l.nowFn()
 	byName := make(map[string][]dnsserver.TSIGKey, len(items))
+	knownNames := make(map[string]struct{}, len(items))
 	for _, item := range items {
 		zone := item.Key.Zone.Lower()
 		if zone.NumLabels() < 1 {
 			continue
 		}
-		var data api.TSIGKeyData
-		if err := json.Unmarshal(item.Value.Data, &data); err != nil || data.Name == "" {
+		var head struct {
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(item.Value.Data, &head); err != nil || head.Name == "" {
 			continue
 		}
-		fullName, err := dns.ParseName(data.Name + "." + zone.String())
+		fullName, err := dns.ParseName(head.Name + "." + zone.String())
 		if err != nil {
 			continue
 		}
 		fullName = fullName.Lower()
 		if fullName.NumLabels() < 2 || !fullName.Parent().Equal(zone) {
 			continue
+		}
+		keyName := fullName.String()
+		knownNames[keyName] = struct{}{}
+
+		// Fail closed on unknown JSON fields from newer server versions (D-0034): a newer
+		// version may carry a restriction this binary does not know how to enforce.
+		// knownNames already recorded keyName above so UpdateForwarding stays blocked (D-0067).
+		var data api.TSIGKeyData
+		dec := json.NewDecoder(bytes.NewReader(item.Value.Data))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&data); err != nil || data.Name == "" {
+			continue
+		}
+		if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+			continue
+		}
+		if l.auth != nil {
+			caller := l.auth.Key(item.Key.Account, auth.Scope{Role: auth.Editor, Zones: []dns.Name{zone}})
+			role, rerr := caller.Role(ctx, zone)
+			if rerr != nil {
+				if errors.Is(rerr, auth.ErrUnauthenticated) || errors.Is(rerr, auth.ErrForbidden) ||
+					errors.Is(rerr, auth.ErrNotFound) || errors.Is(rerr, auth.ErrPasswordChange) {
+					continue
+				}
+				return rerr
+			}
+			if !role.AtLeast(auth.Editor) {
+				continue
+			}
 		}
 		if item.PrivateMissing {
 			continue
@@ -516,7 +560,40 @@ func (l *tsigKeyLookup) Refresh(ctx context.Context) error {
 			}
 			acmeName = parsed.Lower()
 		}
-		keyName := fullName.String()
+		var updateRules []dnsserver.UpdateRule
+		if len(data.Rules) > 0 {
+			if data.ACMEOnly || len(data.Rules) > auth.MaxRules {
+				continue
+			}
+			validRules := true
+			updateRules = make([]dnsserver.UpdateRule, 0, len(data.Rules))
+			for _, rule := range data.Rules {
+				canon, base, _, rerr := auth.ParseRulePattern(rule.Pattern)
+				if rerr != nil || !base.IsSubdomainOf(zone) || len(rule.Types) == 0 || len(rule.Types) > auth.MaxRuleTypes {
+					validRules = false
+					break
+				}
+				types := make([]dns.Type, 0, len(rule.Types))
+				for _, ts := range rule.Types {
+					t, terr := dns.ParseType(ts)
+					if terr != nil || !auth.ValidRuleType(t) {
+						validRules = false
+						break
+					}
+					if !slices.Contains(types, t) {
+						types = append(types, t)
+					}
+				}
+				if !validRules || len(types) == 0 {
+					validRules = false
+					break
+				}
+				updateRules = append(updateRules, dnsserver.UpdateRule{Pattern: canon, Types: types})
+			}
+			if !validRules {
+				continue
+			}
+		}
 		byName[keyName] = append(byName[keyName], dnsserver.TSIGKey{
 			Key:      dnsKey,
 			Zone:     zone,
@@ -525,10 +602,33 @@ func (l *tsigKeyLookup) Refresh(ctx context.Context) error {
 			ACMEOnly: data.ACMEOnly,
 			ACMEName: acmeName,
 			Expires:  expires,
+			Rules:    updateRules,
 		})
 	}
-	l.snap.Store(&tsigSnapshot{byName: byName})
+	l.snap.Store(&tsigSnapshot{byName: byName, knownNames: knownNames})
 	return nil
+}
+
+// HasLocalTSIGKey reports whether name exists as a local TSIG key in the store (including
+// expired, revoked, or private-missing keys) and whether the server is still waiting for its
+// initial group copy. Performs zero database reads (specs/001 RF-03, specs/019).
+func (l *tsigKeyLookup) HasLocalTSIGKey(name dns.Name) (known, waiting bool) {
+	if l == nil {
+		return false, false
+	}
+	if l.health != nil && l.health.Waiting() {
+		return false, true
+	}
+	snap := l.snap.Load()
+	if snap == nil {
+		return false, true
+	}
+	n := name.Lower()
+	if n.NumLabels() < 2 {
+		return false, false
+	}
+	_, known = snap.knownNames[n.String()]
+	return known, false
 }
 
 // LookupTSIGKey performs a lock-free in-memory lookup with zero database access (specs/001 RF-03).
