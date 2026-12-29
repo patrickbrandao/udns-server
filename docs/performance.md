@@ -15,6 +15,20 @@ edit alone, and [dns.md](dns.md#time-and-memory) the one of DNSSEC.
 | Encrypted backup generation at reference scale | Meets all DNS goals, ≤ 256 MiB | `specs/015` |
 | Split-horizon views (5 views/zone + GeoIP MMDB) | ≥ 10,000 DNS queries/s, ≤ 5 ms | `specs/017` RNF-01 |
 | Reusable record groups (500 linked zones, reactive compile) | ≤ 256 MiB RAM, zero hot-path overhead | `specs/021` RNF-01 |
+| Multi-tenancy & `v0.15.0 ↔ v0.16.0` fail-closed rolling upgrade | ≤ 256 MiB RAM, `0` leaks, `0` invalid batches | `specs/022` / `D-0034` / `D-0070` |
+
+## Phase F19 multi-tenancy and rolling-upgrade E2E verification (`v0.16.0`)
+
+Measured on Phase F19 (`task 119`, macOS `Darwin 27.2.0 arm64`, Docker Engine `linux/arm64`, Go `go1.27.5`,
+`2026-12-29`) in read-only, non-root `1 CPU / 256 MB` containers (`specs/003`):
+
+| Suite | Workload & container limits | Measured result (`v0.16.0` F19) |
+|---|---|---|
+| `make multitenancy` (`specs/022`, `D-0034`, `D-0070`) | Part 1 HTTP+MCP multi-tenant matrix (`1a` view isolation, `1b` `KindGroupPermission`, `1c` tenants/quotas/`tenant_admin`, `1d` extended tokens) + Part 2 real 2-node P2P rolling upgrade (`ns-new` `v0.16.0` ↔ `ns-old` `tmsoftbrasil/udns-server:0.15.0` → in-place upgrade to `v0.16.0` on same volume) | Passed in `15 s`; fail-closed `404` proven on `v0.15.0` for `alice` and `bob` behind `v3` tenant `t1` with continuous DNS replication and `0` `invalid_batches`; 100% `v3` convergence and `incompatible_version` cleared after upgrade; `cgroup memory.peak` = `145.2 MiB` (`mt`), `97.6 MiB` (`ns-old v0.15.0`), `114.0 MiB` (`ns-new`), `90.2 MiB` (`ns-old v0.16.0`); `14` secrets scanned across `4` logs with `0` leaks |
+| `make mcp` (`specs/012`, `specs/021`, `specs/022`) | Independent Streamable HTTP JSON-RPC 2.0 client across all 24 tools (including `list_views` and 11 record-group tools) and 6 token roles (`viewer`, `editor`, `scoped_admin`, `global_admin`, `view_editor`, `acme_only`) | Passed in `16 s`; all `24` tools verified with `origin="mcp"`, prompt-injection isolation verified, `148` role-matrix checks passed (`0` failures) |
+| `make groups` (`specs/021`, `specs/022`, `D-0067`) | 3-node P2P cluster (`1 CPU / 256 MB` each), `std-site-01` attached to 200 zones (20 DNSSEC-signed `NSEC3`/`NSEC`), precedence, `D-0067` + `KindGroupPermission` isolation, zero-downtime `materialize: true` detach | Passed in `39 s`; single-batch `www A` edit propagated to 200 zones × 3 nodes in `181 ms`; `1,260` `unbound` + `315` `delv` DNSSEC validations passed; `193` continuous `DO=1` detach probes with `0` failures; `cgroup memory.peak` = `138.6 / 54.7 / 54.4 MiB`; `0` secret leaks |
+| `make sync` (`specs/008`, `D-0012`, `D-0034`) | 5-node mesh behind 100 ms one-way latency proxy (200 ms RTT), chaos + 6 `SIGKILL` cycles + snapshot recovery, slow-peer drop, `SIGHUP` secret rotation, bidirectional `v2 <-> v3` compatibility, and `D-0012` channel attacks | Passed in `39 s`; all-4-peers propagation (`n=200`): `p50=134 ms`, `p95=150 ms`, `p99=154 ms`, `max=156 ms`, `100.00% ≤ 1 s`; `SIGHUP` rotation `max_disconnect=0 s`; bidirectional `v2 <-> v3` verified (`v99` refused with `incompatible_version`) |
+| `make roles` (`specs/009`, `specs/010`, `specs/022`) | 1 CPU / 256 MB behind HTTPS reverse proxy: 90 active `openapi.yaml` operations × 12 actors + 100 simultaneous logins under DNS load | Passed in `47 s`; `1,080` live matrix checks (`0` pending routes); 100 logins: `33` checked, `67` shed `503 overloaded`, `0` other (`1.148 s`), `227` DNS queries (`0` errors, `p99=1.578 ms`); `VmHWM=141.8 MiB`, `cgroup memory.peak=164.9 MiB` |
 
 ## Version `0.3.10` post-F7 verification (`1a7d458` / `dabe726`)
 
@@ -280,9 +294,12 @@ Run the full containerized end-to-end suites (part of `make check-full`, Docker 
 make roles
 make load
 make sync
+make mcp
 make mvp
 make views
 make dot-doh
+make groups
+make multitenancy
 ```
 
 The cost of each request in a large zone, and of each edit in memory, without the network:

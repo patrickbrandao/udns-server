@@ -570,8 +570,8 @@ func connectStalledPeer(ctx context.Context, targetAddr string, secret, groupID 
 	inst := make([]byte, 16)
 	_, _ = rand.Read(inst)
 	hello := wireHello{
-		ProtocolMin: 1,
-		ProtocolMax: 2,
+		ProtocolMin: usync.PreviousProtocolVersion,
+		ProtocolMax: usync.ProtocolVersion,
 		GroupID:     bytes.Clone(groupID),
 		ServerID:    serverID,
 		InstanceID:  inst,

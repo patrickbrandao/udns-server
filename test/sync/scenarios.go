@@ -1218,7 +1218,8 @@ func (r *runner) runVersionCompatScenario(ctx context.Context, adminTok string) 
 		return err
 	}
 
-	r.logf("sync [5/6 version-compat]: passed (bidirectional v1<->v2 verified; v99 refused with incompatible_version)")
+	r.logf("sync [5/6 version-compat]: passed (bidirectional v%d<->v%d verified; v99 refused with incompatible_version)",
+		usync.PreviousProtocolVersion, usync.ProtocolVersion)
 	return nil
 }
 
@@ -1262,7 +1263,7 @@ func (r *runner) runSecurityD0012Scenario(ctx context.Context, adminTok, removed
 		if err != nil {
 			return err
 		}
-		f, _ := encodeWireFrame("hello", wireHello{ProtocolMin: 1, ProtocolMax: 2, ServerID: "0000000000000001"})
+		f, _ := encodeWireFrame("hello", wireHello{ProtocolMin: usync.PreviousProtocolVersion, ProtocolMax: usync.ProtocolVersion, ServerID: "0000000000000001"})
 		_ = writeAllBytes(tc, f)
 		_, err = expectWireError(tc, "auth_required")
 		_ = tc.Close()
@@ -1367,8 +1368,8 @@ func (r *runner) runSecurityD0012Scenario(ctx context.Context, adminTok, removed
 		inst := make([]byte, 16)
 		_, _ = rand.Read(inst)
 		hf, _ := encodeWireFrame("hello", wireHello{
-			ProtocolMin: 1,
-			ProtocolMax: 2,
+			ProtocolMin: usync.PreviousProtocolVersion,
+			ProtocolMax: usync.ProtocolVersion,
 			GroupID:     groupID,
 			ServerID:    removedServerID,
 			InstanceID:  inst,
@@ -1471,8 +1472,8 @@ func discoverGroupID(ctx context.Context, addr string, secret []byte) ([]byte, e
 	_, _ = rand.Read(inst)
 	// Connect as a waiting peer so the server replies with its hello carrying GroupID.
 	hf, err := encodeWireFrame("hello", wireHello{
-		ProtocolMin: 1,
-		ProtocolMax: 2,
+		ProtocolMin: usync.PreviousProtocolVersion,
+		ProtocolMax: usync.ProtocolVersion,
 		ServerID:    store.ServerID(0x0d15c00000000001).String(),
 		InstanceID:  inst,
 		ServerName:  "discover.sync.test",

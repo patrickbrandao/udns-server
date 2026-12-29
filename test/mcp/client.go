@@ -335,48 +335,66 @@ type restClient struct {
 }
 
 func (c *restClient) doJSON(ctx context.Context, method, pathStr, cookie, token, ifMatch, ifNoneMatch string, body any) (int, []byte, http.Header, error) {
-	var br io.Reader
+	var payload []byte
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
 			return 0, nil, nil, err
 		}
-		br = bytes.NewReader(b)
+		payload = b
 	}
-	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.base, "/")+pathStr, br)
-	if err != nil {
-		return 0, nil, nil, err
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	switch {
-	case token != "":
-		req.Header.Set("Authorization", "Bearer "+token)
-	case cookie != "":
-		req.Header.Set("Cookie", sessionCookieName+"="+cookie)
-		if method != http.MethodGet {
+	for attempt := range 20 {
+		var br io.Reader
+		if payload != nil {
+			br = bytes.NewReader(payload)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.base, "/")+pathStr, br)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		switch {
+		case token != "":
+			req.Header.Set("Authorization", "Bearer "+token)
+		case cookie != "":
+			req.Header.Set("Cookie", sessionCookieName+"="+cookie)
+			if method != http.MethodGet {
+				req.Header.Set("X-UDNS-Request", "web")
+			}
+		case method != http.MethodGet:
 			req.Header.Set("X-UDNS-Request", "web")
 		}
-	case method != http.MethodGet:
-		req.Header.Set("X-UDNS-Request", "web")
-	}
-	if ifMatch != "" {
-		if !strings.HasPrefix(ifMatch, `"`) {
-			ifMatch = `"` + ifMatch + `"`
+		if ifMatch != "" {
+			if !strings.HasPrefix(ifMatch, `"`) {
+				ifMatch = `"` + ifMatch + `"`
+			}
+			req.Header.Set("If-Match", ifMatch)
 		}
-		req.Header.Set("If-Match", ifMatch)
+		if ifNoneMatch != "" {
+			req.Header.Set("If-None-Match", ifNoneMatch)
+		}
+		resp, err := c.http.Do(req)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		raw, rerr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if rerr != nil {
+			return resp.StatusCode, nil, resp.Header, rerr
+		}
+		if resp.StatusCode == http.StatusTooManyRequests && attempt < 19 {
+			select {
+			case <-ctx.Done():
+				return resp.StatusCode, raw, resp.Header, ctx.Err()
+			case <-time.After(120 * time.Millisecond):
+				continue
+			}
+		}
+		return resp.StatusCode, raw, resp.Header, nil
 	}
-	if ifNoneMatch != "" {
-		req.Header.Set("If-None-Match", ifNoneMatch)
-	}
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return 0, nil, nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(resp.Body)
-	return resp.StatusCode, raw, resp.Header, err
+	return 0, nil, nil, fmt.Errorf("request %s %s exhausted 429 retries", method, pathStr)
 }
 
 func (c *restClient) signInPermanent(ctx context.Context, user, initPass, permPass string) (string, error) {
@@ -412,15 +430,19 @@ func (c *restClient) signInPermanent(ctx context.Context, user, initPass, permPa
 	return cookie, nil
 }
 
-func (c *restClient) createToken(ctx context.Context, cookie, name, role string, zones []string, acmeOnly bool, acmeName any) (id, secret, version string, err error) {
-	code, raw, _, err := c.doJSON(ctx, http.MethodPost, "/api/v1/tokens", cookie, "", "", "", map[string]any{
+func (c *restClient) createToken(ctx context.Context, cookie, name, role string, zones []string, acmeOnly bool, acmeName any, recordGroups ...string) (id, secret, version string, err error) {
+	payload := map[string]any{
 		"name":       name,
 		"role":       role,
 		"zones":      zones,
 		"acme_only":  acmeOnly,
 		"acme_name":  acmeName,
 		"expires_at": nil,
-	})
+	}
+	if len(recordGroups) > 0 {
+		payload["record_groups"] = recordGroups
+	}
+	code, raw, _, err := c.doJSON(ctx, http.MethodPost, "/api/v1/tokens", cookie, "", "", "", payload)
 	if err != nil || code != http.StatusCreated {
 		return "", "", "", fmt.Errorf("create token %s: status=%d err=%w body=%s", name, code, err, raw)
 	}

@@ -29,16 +29,28 @@ import (
 // mockDNSResponder starts a local UDP+TCP DNS server answering queries via handler.
 func startMockDNS(t *testing.T, handler func(q dns.Question, do bool) (dns.RCode, bool, []dns.Record)) string {
 	t.Helper()
-	var lc net.ListenConfig
-	pc, err := lc.ListenPacket(t.Context(), "udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := pc.LocalAddr().String()
-	ln, err := lc.Listen(t.Context(), "tcp", addr)
-	if err != nil {
+	var (
+		lc   net.ListenConfig
+		pc   net.PacketConn
+		ln   net.Listener
+		addr string
+		err  error
+	)
+	for range 16 {
+		pc, err = lc.ListenPacket(t.Context(), "udp", "127.0.0.1:0")
+		if err != nil {
+			continue
+		}
+		addr = pc.LocalAddr().String()
+		ln, err = lc.Listen(t.Context(), "tcp", addr)
+		if err == nil {
+			break
+		}
 		_ = pc.Close()
-		t.Fatal(err)
+		pc = nil
+	}
+	if err != nil || pc == nil || ln == nil {
+		t.Fatalf("bind mock UDP+TCP DNS port: %v", err)
 	}
 	t.Cleanup(func() {
 		_ = pc.Close()
@@ -533,7 +545,7 @@ func TestScenariosEndToEndAgainstMockCluster(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/users":
 			w.WriteHeader(http.StatusCreated)
 			_, _ = io.WriteString(w, `{}`)
-		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/permissions/"):
+		case r.Method == http.MethodPut && (strings.Contains(r.URL.Path, "/permissions/") || strings.Contains(r.URL.Path, "/group-permissions/")):
 			w.WriteHeader(http.StatusCreated)
 			_, _ = io.WriteString(w, `{}`)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/record-groups":
@@ -542,9 +554,13 @@ func TestScenariosEndToEndAgainstMockCluster(t *testing.T) {
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/record-groups/") && strings.HasSuffix(r.URL.Path, "/rrsets"):
 			_, _ = io.WriteString(w, `{"items":[{"name":"www","type":"A","version":"v1"}]}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/record-groups/shared-promo/zones":
-			if user == "alice" {
+			switch user {
+			case "bob":
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"code":"not_found"}`)
+			case "alice":
 				_, _ = io.WriteString(w, `{"items":[{"zone":"tenant-a.example","position":0}]}`)
-			} else {
+			default:
 				_, _ = io.WriteString(w, `{"items":[{"zone":"tenant-a.example","position":0},{"zone":"tenant-b.example","position":0}]}`)
 			}
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/record-groups/shared-promo":

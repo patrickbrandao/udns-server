@@ -787,9 +787,10 @@ func TestScenariosWithInProcessMocks(t *testing.T) {
 	if err := runMain(ctx, []string{"stall"}, io.Discard); err == nil {
 		t.Fatal("expected error for missing stall flags")
 	}
-	stallCtx, stallCancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	stallCtx, stallCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer stallCancel()
-	if err := runMain(stallCtx, []string{"stall", "-target", engRot.Addr(), "-secret", secret2}, io.Discard); err != nil {
+	stallOut := cancelOnWrite{cancel: stallCancel}
+	if err := runMain(stallCtx, []string{"stall", "-target", engRot.Addr(), "-secret", secret2}, stallOut); err != nil {
 		t.Fatalf("cmdStall: %v", err)
 	}
 	badCfg := filepath.Join(t.TempDir(), "bad.json")
@@ -800,6 +801,17 @@ func TestScenariosWithInProcessMocks(t *testing.T) {
 	if err := runMain(ctx, []string{"proxy", "-routes", ""}, io.Discard); err == nil {
 		t.Fatal("expected error for empty proxy routes")
 	}
+}
+
+type cancelOnWrite struct {
+	cancel context.CancelFunc
+}
+
+func (w cancelOnWrite) Write(p []byte) (int, error) {
+	if w.cancel != nil {
+		w.cancel()
+	}
+	return len(p), nil
 }
 
 func TestVerifyExactConvergenceDetectsSecondDNSSECKeyDivergence(t *testing.T) {

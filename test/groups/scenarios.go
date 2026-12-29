@@ -762,7 +762,23 @@ func runCNAMEIsolation(ctx context.Context, baseURL string, dnsNodes []string, p
 		return err
 	}
 
-	// 1. Alice (tenant-a only) calls GET /record-groups/shared-promo/zones -> must see ONLY tenant-a, ZERO leak of tenant-b!
+	// 0. Bob (before KindGroupPermission) receives 404 anti-oracle on GET /record-groups/shared-promo/zones (F19).
+	code, _, _, err = cli.doJSON(ctx, http.MethodGet, baseURL+"/api/v1/record-groups/"+promoGroup+"/zones", bobCookie, "", nil, nil)
+	if err != nil || code != http.StatusNotFound {
+		return fmt.Errorf("bob GET group zones without group permission: status=%d err=%w (want 404)", code, err)
+	}
+
+	// Grant both alice and bob explicit viewer permission on shared-promo (F19 specs/022: groups are fail-closed)
+	// so each sees ONLY their own zone's link and warnings without cross-tenant leakage (D-0067).
+	for _, u := range []string{"alice", "bob"} {
+		code, raw, _, err = cli.doJSON(ctx, http.MethodPut, baseURL+"/api/v1/users/"+u+"/group-permissions/"+promoGroup, adminCookie, "",
+			map[string]string{"If-None-Match": "*"}, map[string]any{"role": "viewer"})
+		if err != nil || (code != http.StatusOK && code != http.StatusCreated) {
+			return fmt.Errorf("grant viewer on %s to %s: status=%d err=%w body=%s", promoGroup, u, code, err, raw)
+		}
+	}
+
+	// 1. Alice (tenant-a + group viewer) calls GET /record-groups/shared-promo/zones -> must see ONLY tenant-a, ZERO leak of tenant-b!
 	code, raw, _, err = cli.doJSON(ctx, http.MethodGet, baseURL+"/api/v1/record-groups/"+promoGroup+"/zones", aliceCookie, "", nil, nil)
 	if err != nil || code != http.StatusOK {
 		return fmt.Errorf("alice GET group zones: status=%d err=%w body=%s", code, err, raw)

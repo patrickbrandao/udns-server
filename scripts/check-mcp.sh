@@ -1,15 +1,15 @@
 #!/bin/sh
-# Step [mcp] of `make check-full` (specs/010, specs/012, specs/021; tasks 180, 115):
+# Step [mcp] of `make check-full` (specs/010, specs/012, specs/021, specs/022; tasks 180, 115, 119):
 # runs an independent Streamable HTTP JSON-RPC 2.0 MCP client against a real udns-server
 # container to verify end-to-end:
 #   1. Transport & auth enforcement: anonymous, web session cookie, Basic auth, revoked token,
 #      unencrypted HTTP (403 insecure_connection), and GET /mcp (405) are all refused;
 #   2. Full MCP protocol lifecycle (initialize 2025-03-26 & 2024-11-05, notifications/initialized,
-#      ping, tools/list, tools/call across all 23 tools including all 11 record group tools) with
-#      origin="mcp" verified in REST zone and record-group history, confirm guards enforced;
+#      ping, tools/list, tools/call across all 24 tools including list_views and all 11 record
+#      group tools) with origin="mcp" verified in REST zone and record-group history, confirm guards;
 #   3. Prompt-injection isolation: inserting an adversarial TXT record never alters tools/list;
-#   4. Complete role matrix across all 5 token roles (viewer, editor, scoped_admin, global_admin,
-#      acme_only) x all 23 tools + cross-zone/group isolation (D-0067) + acme_only scope refusal.
+#   4. Complete role matrix across all 6 token roles (viewer, editor, scoped_admin, global_admin,
+#      view_editor, acme_only) x all 24 tools + explicit KindGroupPermission & view isolation (D-0067, D-0070).
 #
 # Usage: scripts/check-mcp.sh <output dir>
 set -eu

@@ -109,12 +109,13 @@ The `web-*` steps run only when `web/package.json` exists. The npm dependencies 
 | `sync` | Runs 5 real servers behind a TCP latency/partition proxy (100 ms simulated latency, 99% <= 1 s propagation), chaos with partitions, `SIGKILL` and full snapshot recovery, slow-peer isolation, zero-downtime `SIGHUP` secret rotation on 3 servers, minor version compatibility and D-0012 channel security proofs ([below](#synchronization-chaos-and-acme-dns-01)) |
 | `acme` | Runs a 2-node synchronized group and Pebble ACME CA querying `ns2` while two independent clients (Certbot via HTTP API `acme_only` token and `lego` via RFC 2136 DNS UPDATE + `acme_only` TSIG) issue verified certificates via `ns1`, plus negative scope/replay/clock/MAC tests ([below](#synchronization-chaos-and-acme-dns-01)) |
 | `backup` | Runs VersityGW (S3), Pebble ACME CA and `udns-server` containers to verify local+S3 encrypted backups, tamper/wrong-key zero-write rejection, full `--new-group` restoration without old `master.key` (same DS records + empty 2nd node sync), `--zone` restoration, and self-ACME HTTPS via HTTP-01 and TLS-ALPN-01 ([below](#backup-mcp-and-retention-e2e)) |
-| `mcp` | Runs an independent Streamable HTTP JSON-RPC 2.0 MCP client against `udns-server` verifying auth/transport refusals, all 23 tools (including all 11 record-group tools) with `origin="mcp"`, prompt-injection TXT isolation, and the full role matrix across all token roles ([below](#backup-mcp-and-retention-e2e)) |
+| `mcp` | Runs an independent Streamable HTTP JSON-RPC 2.0 MCP client against `udns-server` verifying auth/transport refusals, all 24 tools (including `list_views` and all 11 record-group tools) with `origin="mcp"`, prompt-injection TXT isolation, and the full role matrix across all token roles ([below](#backup-mcp-and-retention-e2e)) |
 | `retention` | Verifies every `specs/004` retention period (including 30d S3 rotation on VersityGW), timed `query-log`/`debug` auto-expiry across real process restart, stuck log destinations (FIFO + non-reading TCP syslog) with zero security-log loss under DNS flood, and zero secret leaks in debug mode ([below](#backup-mcp-and-retention-e2e)) |
 | `mvp` | Proves the Phase F5 MVP exit criteria end-to-end: 5 synchronized 1 CPU / 256 MB servers with 500 DNSSEC-signed zones (50,000 records) at 10,000+ qps/server (`DO=1`, >= 99% <= 5 ms), concurrent API reads/writes + <= 1 s 4-peer propagation in 99% and crash/recovery convergence; 3-node rolling upgrade with 0 lost DNS queries; and defensive HTTP security / page-vs-API separation ([below](#mvp-scale-rolling-upgrade-and-http-security)) |
 | `views` | Proves Phase F6 (Views & GeoIP) end-to-end: `0.1.0` SQLite upgrade without data loss, 5 named views/zone (CIDR, MMDB country, mixed, priority/name ties) across `NSEC3` and `NSEC` independently validated by BIND `delv` and NLnet Labs `unbound` with the same default-zone DS anchor, live atomic MMDB reload + corrupt MMDB resilience + no-GeoIP warnings, 3-node sync with independent MMDBs, and `RNF-01` load (>= 10,000 qps `DO=1`, >= 99% <= 5 ms in 1 CPU / 256 MB) ([below](#views-geoip-dot-and-doh-e2e)) |
 | `dot-doh` | Proves Phase F7 (DoT & DoH) end-to-end: two independent clients (BIND `dig` and Knot `kdig`) over UDP, TCP, DoT, DoH `POST` and DoH `GET` (identical signed answers + `REFUSED`), TLS 1.1 rejection, plain-HTTP `403`, DoH behind trusted TLS proxy with CIDR and MMDB views via `X-Forwarded-For`, live cert rotation without dropping persistent DoT/HTTPS connections, rate/connection limits, `query.log`, and `/metrics` ([below](#views-geoip-dot-and-doh-e2e)) |
 | `groups` | Proves Phase F18 (Reusable Record Groups) end-to-end: `std-site-01` attached to 200 zones (20 DNSSEC-signed across `NSEC3` and `NSEC`) in a 3-node P2P cluster (1 CPU / 256 MB each), single-batch `www A` propagation with SOA serial advancement and independent BIND `delv` + NLnet Labs `unbound` validation, precedence (`zone > g1 > g2 > template`), `merge: true` deduplication, `override_groups: true`, reordering `[g1, g2] -> [g2, g1]`, non-blocking cross-zone `CNAME` conflict without cross-tenant leaks (`D-0067`), and zero-downtime `detach` with `materialize: true` ([below](#record-groups-e2e)) |
+| `multitenancy` | Proves Phase F19 (Multi-tenancy & Granular Permissions) end-to-end: full HTTP API + MCP multi-tenant matrix (explicit single-view isolation, anti-hijack, `KindGroupPermission`, tenants/quotas/`tenant_admin`, extended token scopes) and real `v0.15.0 <-> v0.16.0` fail-closed P2P rolling upgrade with `v3` convergence ([below](#multi-tenancy-and-rolling-upgrade-e2e)) |
 | `fuzz` | Runs every fuzz target of the repository, for 15 minutes in all, looking for an input that breaks one ([below](#long-fuzzing)) |
 
 and prints `check-full: all steps passed`.
@@ -1067,15 +1068,17 @@ importing `internal/mcp`) against a real `udns-server` container:
 
 1. **Transport & auth security (`specs/012:21`):** refuses anonymous requests, web session cookies, HTTP Basic auth,
    revoked tokens, unencrypted HTTP (`403 insecure_connection`), and `GET /mcp` (`405`).
-2. **Protocol & all 23 tools (`specs/012`, `specs/021`):** exercises `initialize` (`2025-03-26` and `2024-11-05`),
-   `notifications/initialized`, `ping`, `tools/list`, and `tools/call` across all 23 tools (12 zone/server tools plus
-   all 11 reusable record-group tools), verifying `origin="mcp"` in REST zone and record-group history, `confirm_zone`
-   and `confirm` guards on `delete_zone` and `delete_record_group`, and absence of private keys in `get_dnssec`.
+2. **Protocol & all 24 tools (`specs/012`, `specs/021`, `specs/022`):** exercises `initialize` (`2025-03-26` and
+   `2024-11-05`), `notifications/initialized`, `ping`, `tools/list`, and `tools/call` across all 24 tools (13
+   zone/view/server tools including `list_views`, plus all 11 reusable record-group tools), verifying `origin="mcp"` in
+   REST zone and record-group history, `confirm_zone` and `confirm` guards on `delete_zone` and `delete_record_group`,
+   and absence of private keys in `get_dnssec`.
 3. **Prompt-injection isolation (`specs/012:51`):** writes an adversarial TXT payload and proves `tools/list` stays
    byte-for-byte identical while `list_records` returns the TXT text strictly as data.
-4. **Complete role matrix (`specs/010`, `specs/012:50`, `specs/021`):** verifies exact `tools/list` visibility and
-   every `tools/call` across `viewer`, `editor`, `scoped_admin`, `global_admin`, and `acme_only` tokens plus
-   cross-zone/group isolation (`D-0067`).
+4. **Complete role matrix (`specs/010`, `specs/012:50`, `specs/021`, `specs/022`):** verifies exact `tools/list`
+   visibility and every `tools/call` across `viewer`, `editor`, `scoped_admin`, `global_admin`, `view_editor`, and
+   `acme_only` tokens plus explicit `KindGroupPermission`, explicit single-view isolation, and cross-zone/group
+   isolation (`D-0067`, `D-0070`).
 
 `make retention` (`scripts/check-retention.sh`, `test/retention`) verifies `specs/004` and `specs/014` in Linux
 containers:
@@ -1201,6 +1204,40 @@ pinned Debian Trixie (`20261201T000000Z`) independent DNSSEC validators (`delv` 
    probes, full materialization of all 5 RRsets, isolation from subsequent group edits, `cgroup memory.peak <= 256 MiB`,
    and `0` leaked secrets across container logs.
 
+## Multi-tenancy and rolling upgrade E2E
+
+`make multitenancy` (`scripts/check-multitenancy.sh`, `test/multitenancy`) proves Phase F19 (`specs/022`, `D-0034`,
+`D-0070`) end-to-end against real read-only, non-root `udns-server` containers (`1 CPU / 256 MB` each):
+
+1. **Full multi-tenant HTTP API + MCP matrix (`v0.16.0`):**
+   - **Strict single-view isolation (`views_mode: "explicit"`):** proves a view-only editor (`@default: none`,
+     `internal: editor`, `external: none`) edits `internal` on HTTP and MCP (`200`), receives `404 not_found` on
+     `external`, receives `403 view_access_denied` on `@default` across RRsets, batches, export, import, restore, and
+     MCP, sees only `internal` in `/views` and MCP `list_views`, sees zero inherited `@default` records on
+     `?view=internal&include_inherited=true`, sees filtered history, and receives `403 forbidden` when trying to modify
+     `networks`/`priority`/`countries`/`private` or create/delete views without `manage_views`, plus `zone_admin`
+     delegation.
+   - **Record-group permissions (`KindGroupPermission`):** proves `none` receives `404 not_found` across all HTTP and
+     MCP group endpoints, `viewer` attaches `std-site-01` to its own zone while receiving `403` on edits and zero
+     cross-tenant zone leakage (`D-0067`), `editor` edits records without metadata/delete rights, `group_admin` updates
+     and deletes groups, and a restricted Global Admin token never leaks out-of-scope zones or views.
+   - **Tenants, quotas, and `tenant_admin` (`D-0070`):** enforces `max_zones`, `max_record_groups`, and
+     `max_views_per_zone` (`409 quota_exceeded`), `allowed_zone_suffixes` (`403 zone_suffix_forbidden`), delegated
+     within-tenant zone/view/group permissions, `403` on global user creation, `404` on outsiders, Global Admin, and
+     other tenants' resources, and hides/refuses MCP `get_servers`.
+   - **Extended token scopes (`views`, `record_groups`, `capabilities`):** proves view-scoped tokens on HTTP and MCP
+     (with `manage_views` blocked), `record_groups: []` hiding and blocking group tools in MCP, and capability-restricted
+     tokens.
+2. **Real P2P rolling upgrade `v0.15.0 <-> v0.16.0` (`D-0034`, `D-0070`):** runs a real 2-node synchronized cluster
+   (`ns-new` on `v0.16.0` + `ns-old` on `tmsoftbrasil/udns-server:0.15.0`, with an offline reproducible fallback built
+   from git tag `v0.15.0`), confirming legacy `KindPermission` works on both nodes, creating `v3` tenant `t1` before
+   restricting `alice` to `views_mode: "explicit"` and creating `bob` directly with `views_mode: "explicit"` +
+   `KindGroupPermission`, proving **fail-closed `404 not_found`** for both `alice` and `bob` on `ns-old` (`v0.15.0`)
+   with zero head-of-line blocking (normal `www A` DNS edits keep replicating with `0` `invalid_batches`), then upgrading
+   `ns-old` in place on the **same data volume** to `v0.16.0` and proving `v3` convergence (`synchronized`, `0 pending`,
+   `incompatible_version` cleared, `KindScopedPermission`/`KindTenant`/`KindGroupPermission` active, bidirectional sync),
+   `cgroup memory.peak <= 256 MiB`, and `0` leaked secrets across all container logs.
+
 ## Pinned tools
 
 The versions are set at the top of the `Makefile`. Changing one makes the next run install it.
@@ -1261,9 +1298,10 @@ pinned in `web/package-lock.json`.
 - **backup:** prints S3 backup create/list/verify, tamper/wrong-key zero-write rejection, `--new-group` restoration
   (new `ServerID`, identical DS records and `new2` sync), `--zone` recovery, and Pebble HTTP-01 / TLS-ALPN-01 self-ACME
   HTTPS verification. To run the step alone: `make backup`.
-- **mcp:** prints transport/auth refusal checks, all 23 tool calls (including all 11 record-group tools) with
-  `origin="mcp"` zone and group history verification, prompt-injection TXT isolation, and the 5-role × 23-tool matrix
-  plus `D-0067` cross-tenant checks. To run the step alone: `make mcp`.
+- **mcp:** prints transport/auth refusal checks, all 24 tool calls (including `list_views` and all 11 record-group
+  tools) with `origin="mcp"` zone and group history verification, prompt-injection TXT isolation, and the 6-role ×
+  24-tool matrix plus `D-0067`/`D-0070` cross-tenant and explicit-view isolation checks. To run the step alone:
+  `make mcp`.
 - **retention:** prints all `specs/004` purge counts, restart-safe `query-log`/`debug` auto-expiry, stuck-log DNS flood
   p99 latency and security-log preservation, and the zero-leak debug log scan. To run the step alone: `make retention`.
 - **mvp:** prints per-node and simultaneous 5-node scale metrics (QPS, server p99, API p99, 4-peer propagation
@@ -1280,6 +1318,10 @@ pinned in `web/package-lock.json`.
   counts before/after edits and post-detach, precedence/`merge:true`/`override_groups:true`/reordering checks, `D-0067`
   CNAME conflict isolation, zero-downtime `materialize:true` probe counts, `cgroup memory.peak`, and zero-leak log scan
   results. To run the step alone: `make groups`.
+- **multitenancy:** prints Part 1 multi-tenant HTTP+MCP matrix results (1a view isolation, 1b group permissions, 1c
+  tenants/quotas/`tenant_admin`, 1d extended token scopes), Part 2 real `v0.15.0 <-> v0.16.0` fail-closed P2P rolling
+  upgrade and in-place volume upgrade convergence, `cgroup memory.peak`, and zero-leak log scan results. To run the
+  step alone: `make multitenancy`.
 - **fuzz:** the output shows the input, which is now a file in `testdata/fuzz/<target>/` of the package: `go test` fails
   with it until the code is fixed. Commit the file together with the fix. If nothing ran at the end, run that target
   for longer, as the message says, so that the go command finds which input it is. When it keeps memory, the output has the

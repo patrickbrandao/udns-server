@@ -8,7 +8,7 @@
 #      conflicts (LWW + CNAME vs A), and full snapshot recovery (ns6) -> exact convergence;
 #   3. Slow/stalled peer isolation: stalled TCP peer dropped without delaying local writes;
 #   4. Zero-downtime secret rotation via SIGHUP across 3 real servers (disconnect <= 5 s);
-#   5. Protocol version compatibility: bidirectional v1 <-> v2 and incompatible version refusal;
+#   5. Protocol version compatibility: bidirectional previous <-> current minor version and incompatible refusal;
 #   6. Channel security proofs (D-0012): TLS < 1.3, pre-auth message, wrong secret, cross-session
 #      HMAC replay, role reflection, active MITM with own cert, removed server, >4 MiB & malformed frames.
 #

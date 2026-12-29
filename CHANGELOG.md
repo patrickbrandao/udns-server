@@ -7,6 +7,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Added
 
+- **Add F19 multi-tenancy and real `v0.15.0 <-> v0.16.0` fail-closed P2P rolling-upgrade E2E (`make multitenancy`), and update MCP, record-groups, and sync E2E suites (`test/multitenancy`, `scripts/check-multitenancy.sh`, `test/mcp`, `test/groups`, `test/sync`, `Makefile`, `docs/development.md`, `docs/performance.md`):**
+  (1) added the `make multitenancy` (`CHECK_FULL_STEPS`) containerized E2E suite proving the complete Phase F19 HTTP API
+  and MCP multi-tenant matrix (`views_mode: "explicit"` single-view isolation with `404` on hidden views, `403
+  view_access_denied` on `@default`, zero `@default` inheritance/history leakage, anti-hijack `403` without
+  `manage_views`, and `zone_admin`; explicit `KindGroupPermission` roles `none`/`viewer`/`editor`/`group_admin` plus
+  restricted Global Admin token zero-leak checks; Tenants, `max_zones`/`max_record_groups`/`max_views_per_zone` quotas,
+  `allowed_zone_suffixes`, delegated permissions, and `D-0070` `tenant_admin` global-account/cross-tenant boundaries;
+  extended token scopes `views`, `record_groups: []`, and `capabilities`) and a real 2-node P2P rolling upgrade
+  (`v0.16.0` ↔ `tmsoftbrasil/udns-server:0.15.0`, with an offline fallback built from git tag `v0.15.0`) proving
+  fail-closed `404` on `v0.15.0` behind `v3` writes with continuous DNS replication, `0` `invalid_batches`, in-place
+  volume upgrade to `v0.16.0`, full `v3` convergence clearing `incompatible_version`, `cgroup memory.peak <= 256 MiB`,
+  and `0` secret leaks;
+  (2) updated `test/mcp/` (`make mcp`) to exercise all 24 MCP tools (adding `list_views`), explicit `KindGroupPermission`
+  provisioning, `scoped_admin` group hiding, and an explicit single-view `view_editor` actor (`148` matrix checks);
+  (3) updated `test/groups/` (`make groups`) for F19 fail-closed `KindGroupPermission` enforcement and `test/sync/`
+  (`make sync`) for dynamic `PreviousProtocolVersion <-> ProtocolVersion` (`v2 <-> v3`) wire handshakes (task `119`).
 - **Add F19 multi-tenancy authorization engine, HTTP API, OpenAPI contract, and MCP `list_views` (`internal/auth`, `internal/api`, `internal/mcp`, `openapi.yaml`, `test/roles`, `web/src/api`, `docs/`):**
   (1) extended `internal/auth` with granular per-zone roles (`none`, `viewer`, `editor`, `zone_admin`, `administrator`),
   customizable `ZoneCapabilities` (`manage_dnssec`, `manage_views`, `manage_transfers`, `manage_tsig`,

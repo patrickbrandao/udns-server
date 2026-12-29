@@ -27,6 +27,7 @@ type actorSet struct {
 	scopedAdmin  string
 	editor       string
 	viewer       string
+	viewEditor   string
 	acmeOnly     string
 	revokedToken string
 }
@@ -54,6 +55,32 @@ func provisionActors(ctx context.Context, rest *restClient, adminUser, adminInit
 		})
 		if err != nil || (code != http.StatusCreated && code != http.StatusOK) {
 			return actorSet{}, fmt.Errorf("seed www A in %s: status=%d err=%w body=%s", z, code, err, raw)
+		}
+	}
+
+	// Create named views on zoneA (internal & external) so list_views and F19 explicit-view isolation
+	// can be verified end-to-end through MCP.
+	for _, v := range []struct {
+		name, cidr, owner, ip string
+		prio                  int
+	}{
+		{"internal", "10.0.0.0/8", "intrec", "10.0.0.10", 10},
+		{"external", "198.51.100.0/24", "extrec", "198.51.100.10", 20},
+	} {
+		code, raw, _, err := rest.doJSON(ctx, http.MethodPost, "/api/v1/zones/"+zoneA+"/views", adminCookie, "", "", "", map[string]any{
+			"name":     v.name,
+			"priority": v.prio,
+			"networks": []string{v.cidr},
+		})
+		if err != nil || code != http.StatusCreated {
+			return actorSet{}, fmt.Errorf("create view %s on %s: status=%d err=%w body=%s", v.name, zoneA, code, err, raw)
+		}
+		code, raw, _, err = rest.doJSON(ctx, http.MethodPut, "/api/v1/zones/"+zoneA+"/rrsets/"+v.owner+"/A?view="+v.name, adminCookie, "", "", "*", map[string]any{
+			"ttl":     300,
+			"records": []string{v.ip},
+		})
+		if err != nil || (code != http.StatusCreated && code != http.StatusOK) {
+			return actorSet{}, fmt.Errorf("seed %s A in %s/%s: status=%d err=%w body=%s", v.owner, zoneA, v.name, code, err, raw)
 		}
 	}
 
@@ -103,7 +130,8 @@ func provisionActors(ctx context.Context, rest *restClient, adminUser, adminInit
 		return actorSet{}, fmt.Errorf("revoke token: status=%d err=%w body=%s", code, err, raw)
 	}
 
-	// Create editor and viewer accounts with permissions ONLY on zoneA.
+	// Create editor and viewer accounts with permissions ONLY on zoneA and explicit KindGroupPermission
+	// (viewer) on matrixGroup (F19 specs/022: record groups are fail-closed).
 	mkUserToken := func(user, role string) (string, error) {
 		initPass := "InitRolePass-2026!"
 		permPass := "PermRolePass-2026!"
@@ -122,11 +150,17 @@ func provisionActors(ctx context.Context, rest *restClient, adminUser, adminInit
 		if err != nil || (code != http.StatusOK && code != http.StatusCreated) {
 			return "", fmt.Errorf("grant %s to %s on %s: status=%d err=%w body=%s", role, user, zoneA, code, err, raw)
 		}
+		code, raw, _, err = rest.doJSON(ctx, http.MethodPut, "/api/v1/users/"+user+"/group-permissions/"+matrixGroup, adminCookie, "", "", "*", map[string]any{
+			"role": "viewer",
+		})
+		if err != nil || (code != http.StatusOK && code != http.StatusCreated) {
+			return "", fmt.Errorf("grant group viewer to %s on %s: status=%d err=%w body=%s", user, matrixGroup, code, err, raw)
+		}
 		uCookie, err := rest.signInPermanent(ctx, user, initPass, permPass)
 		if err != nil {
 			return "", err
 		}
-		_, tok, _, err := rest.createToken(ctx, uCookie, "mcp-"+user, role, []string{zoneA}, false, nil)
+		_, tok, _, err := rest.createToken(ctx, uCookie, "mcp-"+user, role, []string{zoneA}, false, nil, matrixGroup)
 		return tok, err
 	}
 
@@ -139,16 +173,52 @@ func provisionActors(ctx context.Context, rest *restClient, adminUser, adminInit
 		return actorSet{}, err
 	}
 
-	return actorSet{
-		adminCookie:  adminCookie,
-		adminPass:    permAdminPass,
-		globalAdmin:  globalTok,
-		scopedAdmin:  scopedAdminTok,
-		editor:       editorTok,
-		viewer:       viewerTok,
-		acmeOnly:     acmeTok,
-		revokedToken: revTok,
-	}, nil
+	// Create a multi-tenant explicit-view editor (internal only on zoneA, @default: none, external: none,
+	// no KindGroupPermission) to verify F19 view isolation and list_views through MCP.
+	{
+		const veUser = "mcp-view-editor"
+		initPass := "InitRolePass-2026!"
+		permPass := "PermRolePass-2026!"
+		code, raw, _, err = rest.doJSON(ctx, http.MethodPost, "/api/v1/users", adminCookie, "", "", "", map[string]any{
+			"username":      veUser,
+			"email":         veUser + "@mcp.test",
+			"administrator": false,
+			"password":      initPass,
+		})
+		if err != nil || code != http.StatusCreated {
+			return actorSet{}, fmt.Errorf("create user %s: status=%d err=%w body=%s", veUser, code, err, raw)
+		}
+		code, raw, _, err = rest.doJSON(ctx, http.MethodPut, "/api/v1/users/"+veUser+"/permissions/"+zoneA, adminCookie, "", "", "*", map[string]any{
+			"role":       "none",
+			"views_mode": "explicit",
+			"views": []map[string]any{
+				{"view": "@default", "role": "none"},
+				{"view": "internal", "role": "editor"},
+			},
+		})
+		if err != nil || (code != http.StatusOK && code != http.StatusCreated) {
+			return actorSet{}, fmt.Errorf("grant explicit view editor to %s on %s: status=%d err=%w body=%s", veUser, zoneA, code, err, raw)
+		}
+		veCookie, err := rest.signInPermanent(ctx, veUser, initPass, permPass)
+		if err != nil {
+			return actorSet{}, err
+		}
+		_, veTok, _, err := rest.createToken(ctx, veCookie, "mcp-view-editor", "editor", []string{zoneA}, false, nil)
+		if err != nil {
+			return actorSet{}, err
+		}
+		return actorSet{
+			adminCookie:  adminCookie,
+			adminPass:    permAdminPass,
+			globalAdmin:  globalTok,
+			scopedAdmin:  scopedAdminTok,
+			editor:       editorTok,
+			viewer:       viewerTok,
+			viewEditor:   veTok,
+			acmeOnly:     acmeTok,
+			revokedToken: revTok,
+		}, nil
+	}
 }
 
 func checkTransportAndAuth(ctx context.Context, httpMCPURL, httpsMCPURL string, hc *http.Client, actors actorSet, out io.Writer) error {
@@ -225,7 +295,8 @@ func checkAllToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, hc *
 		return err
 	}
 
-	// Verify exact 23 tools and destructiveHint on delete_zone & delete_record_group (specs/012, specs/021, D-0055, D-0069).
+	// Verify exact 24 tools (including list_views) and destructiveHint on delete_zone & delete_record_group
+	// (specs/012, specs/021, specs/022, D-0055, D-0069, D-0070).
 	tools, _, err := cli.listTools(ctx)
 	if err != nil {
 		return err
@@ -235,7 +306,7 @@ func checkAllToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, hc *
 		"create_zone", "delete_record_group", "delete_zone", "detach_record_group",
 		"export_zone", "get_dnssec", "get_group_history", "get_history",
 		"get_record_group", "get_servers", "get_zone", "import_zone",
-		"list_group_records", "list_record_groups", "list_records", "list_zones",
+		"list_group_records", "list_record_groups", "list_records", "list_views", "list_zones",
 		"restore", "restore_group", "update_record_group",
 	}
 	if err := assertToolNames("global_admin", tools, wantAll); err != nil {
@@ -269,6 +340,20 @@ func checkAllToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, hc *
 	res, err = cli.callTool(ctx, "get_zone", map[string]any{"zone": lifeZone})
 	if err != nil || res.IsError || res.Data == nil {
 		return fmt.Errorf("get_zone failed: %+v err=%w", res, err)
+	}
+
+	// 3b. list_views (create a named view via REST and list it through MCP)
+	code, raw, _, err := rest.doJSON(ctx, http.MethodPost, "/api/v1/zones/"+lifeZone+"/views", actors.adminCookie, "", "", "", map[string]any{
+		"name":     "internal",
+		"priority": 10,
+		"networks": []string{"10.0.0.0/8"},
+	})
+	if err != nil || code != http.StatusCreated {
+		return fmt.Errorf("REST create view on %s: status=%d err=%w body=%s", lifeZone, code, err, raw)
+	}
+	res, err = cli.callTool(ctx, "list_views", map[string]any{"zone": lifeZone})
+	if err != nil || res.IsError || !strings.Contains(res.Text, `"internal"`) {
+		return fmt.Errorf("list_views failed: %+v err=%w", res, err)
 	}
 
 	// 4. apply_changes (dry_run=true, then real put of A + TXT, then update TXT)
@@ -402,7 +487,7 @@ func checkAllToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, hc *
 		return fmt.Errorf("REST get dnssec %s: status=%d err=%w", lifeZone, code, err)
 	}
 	etag := strings.Trim(hdr.Get("ETag"), `"`)
-	code, raw, _, err := rest.doJSON(ctx, http.MethodPost, "/api/v1/zones/"+lifeZone+"/dnssec/enable", actors.adminCookie, "", etag, "", map[string]any{})
+	code, raw, _, err = rest.doJSON(ctx, http.MethodPost, "/api/v1/zones/"+lifeZone+"/dnssec/enable", actors.adminCookie, "", etag, "", map[string]any{})
 	if err != nil || code != http.StatusOK {
 		return fmt.Errorf("REST enable dnssec %s: status=%d err=%w body=%s", lifeZone, code, err, raw)
 	}
@@ -613,7 +698,7 @@ func checkAllToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, hc *
 		return fmt.Errorf("delete_zone with exact confirm_zone failed: %+v err=%w", okDel, err)
 	}
 
-	_, _ = fmt.Fprintf(out, "mcp: all 23 tools passed end-to-end (origin=\"mcp\" verified on %d zone batches + group history, confirm guards enforced)\n", mcpOriginCount)
+	_, _ = fmt.Fprintf(out, "mcp: all 24 tools passed end-to-end (including list_views, origin=\"mcp\" verified on %d zone batches + group history, confirm guards enforced)\n", mcpOriginCount)
 	return nil
 }
 
@@ -690,10 +775,10 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL string, hc *http.Clien
 			token: actors.viewer,
 			wantTools: []string{
 				"export_zone", "get_dnssec", "get_group_history", "get_history", "get_record_group",
-				"get_zone", "list_group_records", "list_record_groups", "list_records", "list_zones",
+				"get_zone", "list_group_records", "list_record_groups", "list_records", "list_views", "list_zones",
 			},
 			allowed: map[string]bool{
-				"list_zones": true, "get_zone": true, "list_records": true, "get_history": true, "get_dnssec": true, "export_zone": true,
+				"list_zones": true, "get_zone": true, "list_views": true, "list_records": true, "get_history": true, "get_dnssec": true, "export_zone": true,
 				"list_record_groups": true, "get_record_group": true, "list_group_records": true, "get_group_history": true,
 				"apply_changes": false, "restore": false, "create_zone": false, "delete_zone": false, "get_servers": false, "import_zone": false,
 				"create_record_group": false, "update_record_group": false, "delete_record_group": false,
@@ -706,10 +791,10 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL string, hc *http.Clien
 			wantTools: []string{
 				"apply_changes", "attach_record_group", "detach_record_group", "export_zone",
 				"get_dnssec", "get_group_history", "get_history", "get_record_group", "get_zone",
-				"import_zone", "list_group_records", "list_record_groups", "list_records", "list_zones", "restore",
+				"import_zone", "list_group_records", "list_record_groups", "list_records", "list_views", "list_zones", "restore",
 			},
 			allowed: map[string]bool{
-				"list_zones": true, "get_zone": true, "list_records": true, "apply_changes": true, "get_history": true, "restore": true, "get_dnssec": true,
+				"list_zones": true, "get_zone": true, "list_views": true, "list_records": true, "apply_changes": true, "get_history": true, "restore": true, "get_dnssec": true,
 				"import_zone": true, "export_zone": true,
 				"list_record_groups": true, "get_record_group": true, "list_group_records": true, "get_group_history": true,
 				"attach_record_group": true, "detach_record_group": true,
@@ -722,15 +807,14 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL string, hc *http.Clien
 			name:  "scoped_admin",
 			token: actors.scopedAdmin,
 			wantTools: []string{
-				"apply_changes", "attach_record_group", "detach_record_group", "export_zone",
-				"get_dnssec", "get_group_history", "get_history", "get_record_group", "get_zone",
-				"import_zone", "list_group_records", "list_record_groups", "list_records", "list_zones", "restore",
+				"apply_changes", "export_zone", "get_dnssec", "get_history", "get_zone",
+				"import_zone", "list_records", "list_views", "list_zones", "restore",
 			},
 			allowed: map[string]bool{
-				"list_zones": true, "get_zone": true, "list_records": true, "apply_changes": true, "get_history": true, "restore": true, "get_dnssec": true,
+				"list_zones": true, "get_zone": true, "list_views": true, "list_records": true, "apply_changes": true, "get_history": true, "restore": true, "get_dnssec": true,
 				"import_zone": true, "export_zone": true,
-				"list_record_groups": true, "get_record_group": true, "list_group_records": true, "get_group_history": true,
-				"attach_record_group": true, "detach_record_group": true,
+				"list_record_groups": true, "get_record_group": false, "list_group_records": false, "get_group_history": false,
+				"attach_record_group": false, "detach_record_group": false,
 				"create_zone": false, "delete_zone": false, "get_servers": false,
 				"create_record_group": false, "update_record_group": false, "delete_record_group": false,
 				"apply_group_changes": false, "restore_group": false,
@@ -744,11 +828,11 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL string, hc *http.Clien
 				"create_zone", "delete_record_group", "delete_zone", "detach_record_group",
 				"export_zone", "get_dnssec", "get_group_history", "get_history",
 				"get_record_group", "get_servers", "get_zone", "import_zone",
-				"list_group_records", "list_record_groups", "list_records", "list_zones",
+				"list_group_records", "list_record_groups", "list_records", "list_views", "list_zones",
 				"restore", "restore_group", "update_record_group",
 			},
 			allowed: map[string]bool{
-				"list_zones": true, "get_zone": true, "list_records": true, "apply_changes": true, "get_history": true, "restore": true, "get_dnssec": true,
+				"list_zones": true, "get_zone": true, "list_views": true, "list_records": true, "apply_changes": true, "get_history": true, "restore": true, "get_dnssec": true,
 				"create_zone": true, "delete_zone": true, "get_servers": true, "import_zone": true, "export_zone": true,
 				"list_record_groups": true, "get_record_group": true, "create_record_group": true, "update_record_group": true,
 				"delete_record_group": true, "list_group_records": true, "apply_group_changes": true,
@@ -761,7 +845,7 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL string, hc *http.Clien
 			token:     actors.acmeOnly,
 			wantTools: []string{"apply_changes", "get_zone", "list_records", "list_zones"},
 			allowed: map[string]bool{
-				"list_zones": true, "get_zone": true, "list_records": true, "apply_changes": true,
+				"list_zones": true, "get_zone": true, "list_views": false, "list_records": true, "apply_changes": true,
 				"get_history": false, "restore": false, "create_zone": false, "delete_zone": false, "get_dnssec": false, "get_servers": false,
 				"import_zone": false, "export_zone": false,
 				"list_record_groups": false, "get_record_group": false, "create_record_group": false, "update_record_group": false,
@@ -782,9 +866,9 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL string, hc *http.Clien
 			return err
 		}
 
-		// Test every one of the 23 tools against the real server.
+		// Test every one of the 24 tools against the real server.
 		allTools := []string{
-			"list_zones", "get_zone", "list_records", "apply_changes", "get_history",
+			"list_zones", "get_zone", "list_views", "list_records", "apply_changes", "get_history",
 			"restore", "create_zone", "delete_zone", "get_dnssec", "get_servers",
 			"import_zone", "export_zone",
 			"list_record_groups", "get_record_group", "create_record_group", "update_record_group",
@@ -797,6 +881,8 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL string, hc *http.Clien
 			case "list_zones":
 				args = map[string]any{}
 			case "get_zone":
+				args = map[string]any{"zone": zoneA}
+			case "list_views":
 				args = map[string]any{"zone": zoneA}
 			case "list_records":
 				args = map[string]any{"zone": zoneA}
@@ -891,6 +977,9 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL string, hc *http.Clien
 				return fmt.Errorf("role matrix mismatch: role=%s tool=%s allowed=%t (want %t) outcome=%+v",
 					rc.name, tool, gotAllow, wantAllow, res)
 			}
+			if tool == "list_record_groups" && gotAllow && rc.name == "scoped_admin" && strings.Contains(res.Text, matrixGroup) {
+				return fmt.Errorf("scoped_admin list_record_groups leaked ungranted group %s: %s", matrixGroup, res.Text)
+			}
 			if tool == "get_record_group" && gotAllow && !rc.canSeeB && strings.Contains(res.Text, zoneB) {
 				return fmt.Errorf("role %s get_record_group leaked out-of-scope zone %s: %s", rc.name, zoneB, res.Text)
 			}
@@ -902,11 +991,15 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL string, hc *http.Clien
 			checks++
 		}
 
-		// Cross-zone isolation: non-global actors must NOT see, access, or attach/detach zoneB.
+		// Cross-zone isolation: non-global actors must NOT see, access, list views, or attach/detach zoneB.
 		if !rc.canSeeB {
 			resB, err := cli.callTool(ctx, "get_zone", map[string]any{"zone": zoneB})
 			if err != nil || !resB.IsError {
 				return fmt.Errorf("role %s unexpectedly accessed %s: %+v err=%w", rc.name, zoneB, resB, err)
+			}
+			lvB, err := cli.callTool(ctx, "list_views", map[string]any{"zone": zoneB})
+			if err != nil || !lvB.IsError {
+				return fmt.Errorf("role %s unexpectedly listed views of %s: %+v err=%w", rc.name, zoneB, lvB, err)
 			}
 			lz, err := cli.callTool(ctx, "list_zones", map[string]any{})
 			if err != nil || lz.IsError || strings.Contains(lz.Text, zoneB) {
@@ -924,7 +1017,7 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL string, hc *http.Clien
 			if err != nil || !detB.IsError {
 				return fmt.Errorf("role %s unexpectedly detached group from %s: %+v err=%w", rc.name, zoneB, detB, err)
 			}
-			checks += 4
+			checks += 5
 		}
 
 		// acme_only must refuse non-ACME record edits in zoneA (specs/013, specs/012).
@@ -943,7 +1036,54 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL string, hc *http.Clien
 		}
 	}
 
-	_, _ = fmt.Fprintf(out, "mcp: full role matrix passed (%d checks across 5 token roles x 23 tools + cross-zone/group & acme_only scope)\n", checks)
+	// Verify F19 multi-tenant explicit-view isolation (view_editor: internal only on zoneA, @default: none,
+	// external: none, zero record group access) through MCP!
+	veCli := &mcpClient{endpoint: httpsMCPURL, http: hc, token: actors.viewEditor, pace: mcpClientPace}
+	veTools, _, err := veCli.listTools(ctx)
+	if err != nil {
+		return fmt.Errorf("view_editor tools/list: %w", err)
+	}
+	if err := assertToolNames("view_editor", veTools, []string{
+		"apply_changes", "export_zone", "get_dnssec", "get_history", "get_zone",
+		"import_zone", "list_records", "list_views", "list_zones", "restore",
+	}); err != nil {
+		return err
+	}
+	veLV, err := veCli.callTool(ctx, "list_views", map[string]any{"zone": zoneA})
+	if err != nil || veLV.IsError || !strings.Contains(veLV.Text, `"internal"`) || strings.Contains(veLV.Text, "external") {
+		return fmt.Errorf("view_editor list_views leaked or failed: %+v err=%w", veLV, err)
+	}
+	veDef, err := veCli.callTool(ctx, "list_records", map[string]any{"zone": zoneA})
+	if err != nil || !veDef.IsError || !strings.Contains(veDef.Text, "view_access_denied") {
+		return fmt.Errorf("view_editor @default list_records want view_access_denied: %+v err=%w", veDef, err)
+	}
+	veExt, err := veCli.callTool(ctx, "list_records", map[string]any{"zone": zoneA, "view": "external"})
+	if err != nil || !veExt.IsError || !strings.Contains(veExt.Text, "not_found") {
+		return fmt.Errorf("view_editor external list_records want not_found: %+v err=%w", veExt, err)
+	}
+	veInt, err := veCli.callTool(ctx, "list_records", map[string]any{"zone": zoneA, "view": "internal", "include_inherited": true})
+	if err != nil || veInt.IsError || !strings.Contains(veInt.Text, "intrec") ||
+		strings.Contains(veInt.Text, `"www"`) || strings.Contains(veInt.Text, `"SOA"`) || strings.Contains(veInt.Text, "extrec") {
+		return fmt.Errorf("view_editor internal include_inherited leaked @default/external: %+v err=%w", veInt, err)
+	}
+	veEdit, err := veCli.callTool(ctx, "apply_changes", map[string]any{
+		"zone":    zoneA,
+		"view":    "internal",
+		"dry_run": true,
+		"changes": []map[string]any{
+			{"op": "put", "name": "ve-ok", "type": "A", "version": nil, "ttl": 60, "records": []string{"10.0.0.55"}},
+		},
+	})
+	if err != nil || veEdit.IsError {
+		return fmt.Errorf("view_editor apply_changes internal failed: %+v err=%w", veEdit, err)
+	}
+	veGrp, err := veCli.callTool(ctx, "get_record_group", map[string]any{"name": matrixGroup})
+	if err != nil || !veGrp.IsError || !strings.Contains(veGrp.Text, "not_found") {
+		return fmt.Errorf("view_editor get_record_group without permission want not_found: %+v err=%w", veGrp, err)
+	}
+	checks += 7
+
+	_, _ = fmt.Fprintf(out, "mcp: full role matrix passed (%d checks across 6 token roles x 24 tools + view/group isolation & acme_only scope)\n", checks)
 	return nil
 }
 
