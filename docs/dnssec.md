@@ -56,6 +56,46 @@ refused. Pass `algorithm` (and `key_bits` for RSA) to `enable` or `roll-key`. Ro
 five-step conservative Algorithm Rollover procedure (RFC 6781 §4.1.4) with formal RFC 7583 windows including propagation
 delay `D_prop` (minimum 60 seconds).
 
+## Private key import and export formats
+
+DNSSEC keys can be imported from external DNS servers (to migrate a signed zone while preserving its `DNSKEY`, `key_tag`,
+and registrar `DS` records) or exported for backup and interoperability (`D-0071`). Only the six active algorithms listed
+above are accepted; obsolete RFC 8624 algorithms (`1`, `5`, `7`) and RSA keys other than `2048`, `3072`, or `4096` bits
+are refused. Every imported key undergoes mathematical validation (`rsa.PrivateKey.Validate()` for RSA, curve/seed checks
+for ECDSA/EdDSA) and a sign-and-verify cryptographic self-test before use, and all temporary key buffers are explicitly
+zeroed in memory (`D-0064`).
+
+### Accepted import formats
+
+- **PKCS#8 PEM (`PRIVATE KEY`):** unencrypted RFC 5958 `PrivateKeyInfo` for ECDSA P-256, ECDSA P-384, RSA
+  (`2048`/`3072`/`4096`), Ed25519, and Ed448 (RFC 8410 OID `1.3.101.113`).
+- **Encrypted PKCS#8 PEM (`ENCRYPTED PRIVATE KEY`):** RFC 8018 PBES2 encrypted keys decrypted with the supplied
+  `passphrase`. Supports `PBKDF2` with `HMAC-SHA256`, `HMAC-SHA512`, or `HMAC-SHA1` (OpenSSL default interoperability)
+  and `AES-256-GCM`, `AES-256-CBC`, or `AES-128-CBC`. Legacy RFC 1421 `Proc-Type: 4,ENCRYPTED` PEM headers are refused.
+- **SEC1 PEM (`EC PRIVATE KEY`):** raw ECDSA P-256 or P-384 private keys.
+- **PKCS#1 PEM (`RSA PRIVATE KEY`):** raw RSA private keys (`2048`, `3072`, or `4096` bits).
+- **BIND 9 v1.3 (`Private-key-format: v1.3`):** standard `.private` files for all six algorithms (`PrivateKey:` for
+  ECDSA P-256/P-384, Ed25519, and Ed448; all eight RSA CRT fields `Modulus`, `PublicExponent`, `PrivateExponent`,
+  `Prime1`, `Prime2`, `Exponent1`, `Exponent2`, and `Coefficient` for `RSASHA256`/`RSASHA512`). BIND lifecycle metadata
+  lines (`Created`, `Publish`, `Activate`, etc.) are ignored.
+
+For ECDSA P-256/P-384, Ed25519, Ed448, and BIND v1.3 inputs, the DNSSEC algorithm is inferred automatically when omitted
+and cross-checked when provided. For RSA PEM inputs (which are ambiguous between `8` `RSASHA256` and `10` `RSASHA512`),
+the DNSSEC algorithm must be specified explicitly. An optional expected public key (either a BIND `.key` record line,
+DNSKEY RDATA text, or DNSKEY wire bytes with flags `257`) can be supplied to verify an exact match against the derived
+`DNSKEY` and `key_tag`.
+
+### Export formats
+
+| Format | Contents | Notes |
+|---|---|---|
+| `pkcs8_encrypted_pem` *(recommended)* | PEM `ENCRYPTED PRIVATE KEY` (PBES2 `PBKDF2-HMAC-SHA256` 210,000 iterations, 16-byte random salt, `AES-256-GCM` OID `2.16.840.1.101.3.4.1.46`, 12-byte random nonce) | Requires a passphrase of at least 12 bytes |
+| `pkcs8_pem` | Unencrypted PEM `PRIVATE KEY` (RFC 5958; includes Ed448 OID `1.3.101.113`) | Plaintext private key material |
+| `bind_private` | BIND 9 v1.3 `.private` text, `.key` line (`<zone> IN DNSKEY 257 3 <alg> <base64>`), and canonical filename base `K<zone>+<alg>+<tag>` | Compatible with BIND 9 for all six algorithms |
+
+All three export formats round-trip cleanly through import, preserving the exact `DNSKEY`, `key_tag`, and SHA-256 /
+SHA-384 `DS` records.
+
 ## With the API
 
 Read the state, and send its `version` with each action. Only an administrator, or a token of one with that role, takes a
