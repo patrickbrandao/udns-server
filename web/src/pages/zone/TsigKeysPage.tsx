@@ -1,25 +1,29 @@
-import { Fragment, useState } from "react";
-import { api, fieldError } from "../../api/client";
-import type { CreatedTsigKey, TsigKey, UpdateRule } from "../../api/types";
-import { unsureOf, useAction } from "../../hooks/useAction";
-import { usePages, type Pages } from "../../hooks/usePages";
-import { ChangeError, PagesView } from "../../ui/Async";
+import { Fragment, useMemo, useState } from "react";
+import { api } from "../../api/client";
+import type { CreatedTsigKey, RotatedTsigKey, TsigKey, UpdateRule } from "../../api/types";
+import { moment } from "../../hooks/moment";
+import { usePages } from "../../hooks/usePages";
+import { PagesView } from "../../ui/Async";
+import { Badge } from "../../ui/Badge";
 import { Button } from "../../ui/Button";
-import { Data } from "../../ui/Data";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
-import { Dialog } from "../../ui/Dialog";
-import { endOfDay, expiryError, expiryHint } from "../../ui/expiry";
-import { Checkbox, SelectField, TextField } from "../../ui/fields";
+import { Data } from "../../ui/Data";
+import { Checkbox, TextField } from "../../ui/fields";
 import { useNotify } from "../../ui/notifications";
-import { OnTheList } from "../../ui/OnTheList";
-import { useUnsaved } from "../../ui/unsaved";
 import { SecretDialog } from "../../ui/SecretDialog";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { Time } from "../../ui/Timestamp";
-import { joined, keyOf, plain, type Untrusted } from "../../untrusted";
+import { keyOf, plain, type Untrusted } from "../../untrusted";
+import { PrivateStatusBadge } from "../keys/DnssecKeyDialogs";
+import {
+  EditTsigScopeDialog,
+  ExportTsigDialog,
+  RotateTsigDialog,
+  TsigKeyFormDialog,
+} from "../keys/TsigKeyDialogs";
 import { useZone } from "./context";
 
-/** Keys that sign DNS UPDATE messages to this zone (specs/013). */
+/** Keys that sign DNS UPDATE messages and zone transfers for this zone (specs/013, specs/020). */
 export function TsigKeysPage() {
   const { zone, canManageTsig } = useZone();
   const notify = useNotify();
@@ -27,13 +31,45 @@ export function TsigKeysPage() {
     api.tsigKeys(zone.name, cursor, signal),
   );
   const [creating, setCreating] = useState(false);
-  const [created, setCreated] = useState<CreatedTsigKey>();
-  const [deleting, setDeleting] = useState<TsigKey>();
+  const [revealed, setRevealed] = useState<{
+    keyName: Untrusted;
+    secret: Untrusted;
+    kind: "created" | "rotated";
+  }>();
+  const [editingTarget, setEditingTarget] = useState<TsigKey>();
+  const [rotatingTarget, setRotatingTarget] = useState<TsigKey>();
+  const [exporting, setExporting] = useState<TsigKey>();
+  const [deletingTarget, setDeletingTarget] = useState<TsigKey>();
+  const [fresh, setFresh] = useState<Record<string, { key: TsigKey; at: number }>>({});
+
+  const remember = (updated: TsigKey) => {
+    setFresh((prev) => ({ ...prev, [updated.id]: { key: updated, at: moment() } }));
+  };
+
+  const resolvedKeys = useMemo(
+    () =>
+      (pages.items ?? []).map((rawKey) => {
+        const latest = fresh[rawKey.id];
+        return latest !== undefined && latest.at > pages.at ? latest.key : rawKey;
+      }),
+    [pages.items, pages.at, fresh],
+  );
+
+  const resolveCurrent = (target: TsigKey | undefined): TsigKey | undefined => {
+    if (target === undefined) return undefined;
+    return resolvedKeys.find((k) => k.id === target.id) ?? target;
+  };
+
+  const editing = resolveCurrent(editingTarget);
+  const rotating = resolveCurrent(rotatingTarget);
+  const deleting = resolveCurrent(deletingTarget);
+
   return (
     <>
       <div className="toolbar">
         <p className="toolbar-text">
-          Keys for programs that change this zone by DNS UPDATE (RFC 2136), such as ACME clients.
+          Keys for programs that change this zone by DNS UPDATE (RFC 2136) or authenticate zone
+          transfers.
         </p>
         {canManageTsig && pages.items !== undefined && (
           <Button
@@ -47,12 +83,20 @@ export function TsigKeysPage() {
         )}
       </div>
       <PagesView what="keys" pages={pages} empty={<p>This zone has no TSIG keys.</p>}>
-        {(keys) => (
+        {() => (
           <Table
             label="TSIG keys"
-            columns={["Name", "Algorithm", "Can change", "Created by", "Expires", "Actions"]}
+            columns={[
+              "Name",
+              "Algorithm",
+              "Can change",
+              "Private key",
+              "Created by",
+              "Expires",
+              "Actions",
+            ]}
           >
-            {keys.map((key) => (
+            {resolvedKeys.map((key) => (
               <Row key={key.id}>
                 <HeaderCell className="code">
                   <Data value={key.key_name} />
@@ -62,6 +106,14 @@ export function TsigKeysPage() {
                 </Cell>
                 <Cell label="Can change">
                   <Reach acmeOnly={key.acme_only} acmeName={key.acme_name} rules={key.rules} />
+                  {key.allow_transfer_eligible && (
+                    <div className="row-note">
+                      <Badge tone="info">Transfer-eligible</Badge>
+                    </div>
+                  )}
+                </Cell>
+                <Cell label="Private key">
+                  <PrivateStatusBadge status={key.private_status} />
                 </Cell>
                 <Cell label="Created by">
                   <Data value={key.owner} />
@@ -71,15 +123,46 @@ export function TsigKeysPage() {
                 </Cell>
                 <Cell className="cell-actions">
                   {canManageTsig && (
-                    <Button
-                      small
-                      aria-label={`Delete ${plain(key.name)}`}
-                      onPress={() => {
-                        setDeleting(key);
-                      }}
-                    >
-                      Delete
-                    </Button>
+                    <>
+                      <Button
+                        small
+                        aria-label={`Edit scope of ${plain(key.name)}`}
+                        onPress={() => {
+                          setEditingTarget(key);
+                        }}
+                      >
+                        Edit scope
+                      </Button>
+                      <Button
+                        small
+                        aria-label={`Rotate ${plain(key.name)}`}
+                        onPress={() => {
+                          setRotatingTarget(key);
+                        }}
+                      >
+                        Rotate
+                      </Button>
+                      {key.private_status !== "missing" && (
+                        <Button
+                          small
+                          aria-label={`Export ${plain(key.name)}`}
+                          onPress={() => {
+                            setExporting(key);
+                          }}
+                        >
+                          Export
+                        </Button>
+                      )}
+                      <Button
+                        small
+                        aria-label={`Delete ${plain(key.name)}`}
+                        onPress={() => {
+                          setDeletingTarget(key);
+                        }}
+                      >
+                        Delete
+                      </Button>
+                    </>
                   )}
                 </Cell>
               </Row>
@@ -88,45 +171,105 @@ export function TsigKeysPage() {
         )}
       </PagesView>
       {creating && (
-        <NewKeyDialog
+        <TsigKeyFormDialog
           zone={zone.name}
+          pages={pages}
           onClose={() => {
             setCreating(false);
           }}
-          pages={pages}
-          onCreated={(key) => {
+          onCreated={(created: CreatedTsigKey) => {
             setCreating(false);
-            setCreated(key);
+            setRevealed({
+              keyName: created.tsig_key.key_name,
+              secret: created.secret,
+              kind: "created",
+            });
             pages.reload();
           }}
         />
       )}
-      {created && (
+      {revealed !== undefined && (
         <SecretDialog
           title={
-            <>
-              Key <Data value={created.tsig_key.key_name} /> created
-            </>
+            revealed.kind === "rotated" ? (
+              <>
+                Key <Data value={revealed.keyName} /> rotated
+              </>
+            ) : (
+              <>
+                Key <Data value={revealed.keyName} /> created
+              </>
+            )
           }
           what="secret"
-          value={created.secret}
+          value={revealed.secret}
           onClose={() => {
-            setCreated(undefined);
+            setRevealed(undefined);
           }}
         />
       )}
-      {deleting && (
+      {editing !== undefined && (
+        <EditTsigScopeDialog
+          zone={zone.name}
+          tsigKey={editing}
+          onUpdated={(updated) => {
+            const name = updated.name;
+            remember(updated);
+            setEditingTarget(undefined);
+            notify(
+              <>
+                Scope of <Data value={name} /> updated.
+              </>,
+            );
+            pages.reload();
+          }}
+          onClose={() => {
+            setEditingTarget(undefined);
+          }}
+          onRead={pages.reload}
+        />
+      )}
+      {rotating !== undefined && (
+        <RotateTsigDialog
+          zone={zone.name}
+          tsigKey={rotating}
+          onRotated={(rotated: RotatedTsigKey) => {
+            remember(rotated.tsig_key);
+            setRotatingTarget(undefined);
+            setRevealed({
+              keyName: rotated.tsig_key.key_name,
+              secret: rotated.secret,
+              kind: "rotated",
+            });
+            pages.reload();
+          }}
+          onClose={() => {
+            setRotatingTarget(undefined);
+          }}
+          onRead={pages.reload}
+        />
+      )}
+      {exporting !== undefined && (
+        <ExportTsigDialog
+          zone={zone.name}
+          tsigKey={exporting}
+          onClose={() => {
+            setExporting(undefined);
+          }}
+        />
+      )}
+      {deleting !== undefined && (
         <ConfirmDialog
           title="Delete TSIG key"
           action="Delete key"
           failure="Could not delete the key"
           onClose={() => {
-            setDeleting(undefined);
+            setDeletingTarget(undefined);
           }}
           onRead={pages.reload}
           onConfirm={async () => {
             await api.deleteTsigKey(zone.name, deleting);
-            setDeleting(undefined);
+            setDeletingTarget(undefined);
             notify(
               <>
                 Key <Data value={deleting.name} /> deleted.
@@ -191,121 +334,6 @@ export function Reach({
         </>
       )}
     </>
-  );
-}
-
-interface NewKeyDialogProps {
-  zone: Untrusted;
-  onCreated: (key: CreatedTsigKey) => void;
-  onClose: () => void;
-  /** The list where it will be. */
-  pages: Pages<TsigKey>;
-}
-
-function NewKeyDialog({ zone, onCreated, onClose, pages }: NewKeyDialogProps) {
-  const [name, setName] = useState("");
-  const [sent, setSent] = useState("");
-  const [algorithm, setAlgorithm] = useState<TsigKey["algorithm"]>("hmac-sha256");
-  const [acmeOnly, setAcmeOnly] = useState(true);
-  const [acmeName, setAcmeName] = useState("");
-  const [expires, setExpires] = useState("");
-  const [badExpiry, setBadExpiry] = useState<string>();
-  const typed = [name, acmeName, expires].some((text) => text !== "");
-  const chosen = algorithm !== "hmac-sha256" || !acmeOnly;
-  const { guard } = useUnsaved(typed || chosen ? "The new key" : undefined);
-  const close = () => {
-    guard(onClose);
-  };
-  const create = useAction(async () => {
-    const label = name.trim();
-    const below = acmeName.trim();
-    setSent(label);
-    onCreated(
-      await unsureOf(
-        api.createTsigKey(zone, {
-          name: label,
-          algorithm,
-          acme_only: acmeOnly,
-          acme_name: acmeOnly && below !== "" ? below : null,
-          expires_at: endOfDay(expires),
-        }),
-        pages.reload,
-      ),
-    );
-  });
-  const problem = (field: string) => fieldError(create.error, field);
-  const known = ["name", "acme_name", "expires_at"].some((f) => problem(f) !== undefined);
-  return (
-    <Dialog title="New TSIG key" onClose={close}>
-      <form
-        noValidate
-        className="stack"
-        onSubmit={(e) => {
-          e.preventDefault();
-          const dateProblem = expiryError(expires);
-          setBadExpiry(dateProblem);
-          if (dateProblem === undefined) create.run();
-        }}
-      >
-        <TextField
-          code
-          autoFocus
-          label="Name"
-          hint={
-            <>
-              Small letters, digits and hyphens. For the client, the name of the key is this one
-              followed by <Data value={joined`.${zone}`} />.
-            </>
-          }
-          value={name}
-          onChange={setName}
-          error={problem("name")}
-        />
-        <SelectField
-          label="Algorithm"
-          value={algorithm}
-          options={[
-            { value: "hmac-sha256", label: "HMAC-SHA-256" },
-            { value: "hmac-sha512", label: "HMAC-SHA-512" },
-          ]}
-          onChange={(value) => {
-            setAlgorithm(value as TsigKey["algorithm"]);
-          }}
-        />
-        <AcmeFields
-          acmeOnly={acmeOnly}
-          acmeName={acmeName}
-          onAcmeOnly={setAcmeOnly}
-          onAcmeName={setAcmeName}
-          error={problem("acme_name")}
-        />
-        <TextField
-          label="Expires"
-          type="date"
-          max="9999-12-31"
-          hint={expiryHint}
-          value={expires}
-          onChange={(value) => {
-            setExpires(value);
-            if (badExpiry !== undefined) setBadExpiry(undefined);
-          }}
-          error={badExpiry ?? problem("expires_at")}
-        />
-        <ChangeError
-          title="Could not create the key"
-          change={create}
-          known={known}
-          advice={<OnTheList what="key" name={sent} pages={pages} />}
-          onRead={pages.reload}
-        />
-        <div className="dialog-actions">
-          <Button onPress={close}>Cancel</Button>
-          <Button type="submit" look="primary" isPending={create.pending}>
-            Create key
-          </Button>
-        </div>
-      </form>
-    </Dialog>
   );
 }
 

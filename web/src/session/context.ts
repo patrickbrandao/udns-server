@@ -15,6 +15,17 @@ export interface SessionValue {
    * that is known here: what a page knows of it is read again.
    */
   refusals: number;
+  /**
+   * In-memory expiration epoch (ms) of the recent password confirmation window for sensitive key
+   * operations (`POST /session/reauthenticate`, specs/020). Never stored in browser storage.
+   */
+  reauthenticatedUntil: number | null;
+  /** Whether the session currently holds a valid recent password confirmation window. */
+  isRecentlyReauthenticated: () => boolean;
+  /** Records the expiration instant returned by `POST /session/reauthenticate` in memory only. */
+  markReauthenticated: (untilIso: string) => void;
+  /** Clears the in-memory reauthentication timestamp (e.g. after `403 reauth_required`). */
+  clearReauthenticated: () => void;
   /** Somebody signed in, or out. */
   setAccount: (account: Account | null) => void;
   /** The account in use changed, in the same session. */

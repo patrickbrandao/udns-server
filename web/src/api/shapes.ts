@@ -2,8 +2,11 @@ import type { Untrusted } from "../untrusted";
 import type {
   AccessEntry,
   Account,
+  AcmeAccountRollResponse,
+  AcmeAccountStatus,
   AuditEntry,
   AutoPTRConfig,
+  BackupKeyStatus,
   Batch,
   CapabilityName,
   CatalogGroupProfile,
@@ -16,11 +19,18 @@ import type {
   Denial,
   Dnssec,
   DnssecAction,
+  DnssecDsState,
+  DnssecExportFormat,
   DnssecKey,
+  DnssecKeyExportResponse,
+  DnssecKeyInventoryItem,
+  DnssecKeysSummary,
+  DnssecPrivateStatus,
   DnssecState,
   DsRecord,
   EditResult,
   Finding,
+  GeneratedSecretResponse,
   GeoipStatus,
   GroupCompositionWarning,
   GroupEditResult,
@@ -30,40 +40,61 @@ import type {
   GroupPermission,
   GroupRole,
   GroupRRset,
+  GroupSecretStatus,
   GroupTargetOutcome,
   GroupZoneImpact,
   GroupZoneLink,
   HistoryChange,
   ImportZoneResult,
   ImportZoneWarning,
+  KeysSummary,
+  MasterKeyRotateResponse,
+  MasterKeyStatus,
   MeTenant,
   NotifyACLRule,
   NotifyResult,
   NotifyTarget,
   Origin,
   Page,
+  PendingCsr,
   Permission,
   PrimaryEndpoint,
   QueryEntry,
+  ReauthenticateResponse,
   RecordGroup,
   Role,
+  RotatedTsigKey,
   RRset,
   RRsetValue,
+  SecretSource,
   Server,
   ServerSwitch,
   Status,
   Switch,
   SyncState,
+  SystemKeysBrief,
+  SystemKeysStatus,
   Tenant,
   TenantMember,
   TenantQuotas,
   TenantRole,
+  TlsCertificateInstallResponse,
+  TlsExportFormat,
+  TlsExportTarget,
+  TlsKeyExportResponse,
+  TlsKeySummary,
+  TlsSource,
+  TlsStatus,
   Token,
   TokenZoneViews,
   TransferACLRule,
   TransferStatus,
   TsigAlgorithm,
+  TsigExportFormat,
   TsigKey,
+  TsigKeyExportResponse,
+  TsigKeyInventoryItem,
+  TsigKeysSummary,
   UpdateForwardingPolicy,
   UpdateRule,
   User,
@@ -709,6 +740,29 @@ export const isGroupLinkResult = objectOf<GroupLinkResult>({
 });
 
 const isDenial = oneOf<Denial>({ nsec3: true, nsec: true });
+const isDnssecPrivateStatus = oneOf<DnssecPrivateStatus>({
+  present: true,
+  missing: true,
+  lost: true,
+});
+const isDnssecDsState = oneOf<DnssecDsState>({
+  unpublished: true,
+  published: true,
+  removed: true,
+});
+const isDnssecExportFormat = oneOf<DnssecExportFormat>({
+  pkcs8_encrypted_pem: true,
+  pkcs8_pem: true,
+  bind_private: true,
+});
+const isDsRecord = objectOf<DsRecord>({
+  key_tag: isNumber,
+  algorithm: isNumber,
+  digest_type: isNumber,
+  digest: isText,
+  use: oneOf<DsRecord["use"]>({ current: true, new: true }),
+  record: isText,
+});
 export const isDnssec = objectOf<Dnssec>({
   state: isDnssecState,
   denial: orNull(isDenial),
@@ -747,31 +801,48 @@ export const isDnssec = objectOf<Dnssec>({
         outgoing: true,
         spare: true,
       }),
-      private_status: optional(
-        oneOf<NonNullable<DnssecKey["private_status"]>>({
-          present: true,
-          missing: true,
-          lost: true,
-        }),
-      ),
+      private_status: optional(isDnssecPrivateStatus),
       created_at: isInstant,
       dnskey: isText,
     }),
   ),
-  ds: listOf(
-    objectOf<DsRecord>({
-      key_tag: isNumber,
-      algorithm: isNumber,
-      digest_type: isNumber,
-      digest: isText,
-      use: oneOf<DsRecord["use"]>({ current: true, new: true }),
-      record: isText,
-    }),
-  ),
+  ds: listOf(isDsRecord),
   warnings: listOf(isFinding),
   wait_until: orNull(isInstant),
   version: isText,
 });
+
+export const isDnssecKeyExportResponse = objectOf<DnssecKeyExportResponse>({
+  id: isText,
+  zone: isFree,
+  key_tag: isNumber,
+  algorithm: isDnssecAlgorithm,
+  key_bits: isNumber,
+  format: isDnssecExportFormat,
+  filename_base: isText,
+  private_key: isFree,
+  public_key: orNull(isFree),
+});
+
+const isDnssecKeyInventoryItem = objectOf<DnssecKeyInventoryItem>({
+  id: isText,
+  zone: isFree,
+  key_tag: isNumber,
+  algorithm: isDnssecAlgorithm,
+  key_bits: isNumber,
+  role: oneOf<DnssecKeyInventoryItem["role"]>({
+    active: true,
+    incoming: true,
+    outgoing: true,
+    spare: true,
+  }),
+  ds_state: isDnssecDsState,
+  ds_records: listOf(isDsRecord),
+  dnskey: isText,
+  private_status: isDnssecPrivateStatus,
+  created_at: isInstant,
+});
+export const isDnssecKeyInventory = pageOf(isDnssecKeyInventoryItem);
 
 const isTokenZoneViews = objectOf<TokenZoneViews>({
   zone: isFree,
@@ -803,19 +874,174 @@ const isToken = objectOf<Token>({
 export const isTokens = pageOf(isToken);
 export const isCreatedToken = objectOf<CreatedToken>({ token: isToken, secret: isFree });
 
-const isTsigKey = objectOf<TsigKey>({
+const isTsigAlgorithm = oneOf<TsigAlgorithm>({ "hmac-sha256": true, "hmac-sha512": true });
+const isTsigExportFormat = oneOf<TsigExportFormat>({ base64: true, bind_conf: true });
+const tsigKeyFields = {
   ...credential,
   name: isText,
   key_name: isFree,
-  algorithm: oneOf<TsigAlgorithm>({ "hmac-sha256": true, "hmac-sha512": true }),
+  algorithm: isTsigAlgorithm,
   owner: isFree,
   allow_transfer_eligible: isFlag,
   private_status: optional(
     oneOf<NonNullable<TsigKey["private_status"]>>({ present: true, missing: true }),
   ),
-});
+};
+export const isTsigKey = objectOf<TsigKey>(tsigKeyFields);
 export const isTsigKeys = pageOf(isTsigKey);
 export const isCreatedTsigKey = objectOf<CreatedTsigKey>({ tsig_key: isTsigKey, secret: isFree });
+export const isRotatedTsigKey = objectOf<RotatedTsigKey>({ tsig_key: isTsigKey, secret: isFree });
+export const isTsigKeyExportResponse = objectOf<TsigKeyExportResponse>({
+  id: isText,
+  name: isText,
+  key_name: isFree,
+  zone: isFree,
+  algorithm: isTsigAlgorithm,
+  format: isTsigExportFormat,
+  secret: orNull(isFree),
+  bind_conf: orNull(isFree),
+});
+export const isTsigKeyInventory = pageOf(
+  objectOf<TsigKeyInventoryItem>({
+    ...tsigKeyFields,
+    zone: isFree,
+  }),
+);
+
+export const isReauthenticateResponse = objectOf<ReauthenticateResponse>({
+  reauthenticated_until: isInstant,
+});
+
+const isTlsSource = oneOf<TlsSource>({ none: true, file: true, acme: true, managed: true });
+const isSecretSource = oneOf<SecretSource>({ none: true, config: true, env: true, file: true });
+
+export const isPendingCsr = objectOf<PendingCsr>({
+  common_name: isFree,
+  sans: listOf(isFree),
+  key_algorithm: isText,
+  key_bits: isNumber,
+  created_at: isInstant,
+  csr_pem: isFree,
+});
+export const isTlsCsrResponse = isPendingCsr;
+
+const isAcmeAccountStatus = objectOf<AcmeAccountStatus>({
+  enabled: isFlag,
+  directory: isFree,
+  account_url: orNull(isFree),
+  email: orNull(isFree),
+  account_key_thumbprint: orNull(isText),
+});
+
+export const isTlsStatus = objectOf<TlsStatus>({
+  present: isFlag,
+  source: isTlsSource,
+  subject: orNull(isFree),
+  sans: listOf(isFree),
+  issuer: orNull(isFree),
+  not_before: orNull(isInstant),
+  not_after: orNull(isInstant),
+  key_algorithm: orNull(isText),
+  key_bits: orNull(isNumber),
+  sha256_fingerprint: orNull(isText),
+  chain_pem: orNull(isFree),
+  renewal_failing: isFlag,
+  last_error: orNull(isFree),
+  last_attempt: orNull(isInstant),
+  pending_csr: orNull(isPendingCsr),
+  acme: orNull(isAcmeAccountStatus),
+});
+
+export const isTlsCertificateInstallResponse = objectOf<TlsCertificateInstallResponse>({
+  tls: isTlsStatus,
+  warnings: listOf(isFree),
+});
+
+export const isTlsKeyExportResponse = objectOf<TlsKeyExportResponse>({
+  target: oneOf<TlsExportTarget>({ tls: true, acme: true }),
+  format: oneOf<TlsExportFormat>({ pkcs8_encrypted_pem: true, pkcs8_pem: true }),
+  private_key_pem: isFree,
+  chain_pem: orNull(isFree),
+});
+
+export const isAcmeAccountRollResponse = objectOf<AcmeAccountRollResponse>({
+  account_key_thumbprint: isText,
+  tls: isTlsStatus,
+});
+
+const isMasterKeyStatus = objectOf<MasterKeyStatus>({
+  fingerprint: isText,
+  rotated_at: isInstant,
+  encrypted_secrets: isNumber,
+  recent_backup: isFlag,
+  last_backup_at: orNull(isInstant),
+});
+const isBackupKeyStatus = objectOf<BackupKeyStatus>({
+  configured: isFlag,
+  source: isSecretSource,
+  fingerprint: orNull(isText),
+});
+const isGroupSecretStatus = objectOf<GroupSecretStatus>({
+  configured: isFlag,
+  source: isSecretSource,
+  has_previous: isFlag,
+  peers_current: isNumber,
+  peers_previous: isNumber,
+  writable: isFlag,
+});
+export const isSystemKeysStatus = objectOf<SystemKeysStatus>({
+  master_key: isMasterKeyStatus,
+  backup_key: isBackupKeyStatus,
+  group_secret: isGroupSecretStatus,
+});
+
+export const isGeneratedSecretResponse = objectOf<GeneratedSecretResponse>({
+  hex: isFree,
+  base64: isFree,
+  length_bytes: isNumber,
+});
+
+export const isMasterKeyRotateResponse = objectOf<MasterKeyRotateResponse>({
+  fingerprint: isText,
+  rotated_at: isInstant,
+  encrypted_secrets: isNumber,
+});
+
+const isDnssecKeysSummary = objectOf<DnssecKeysSummary>({
+  zones: isNumber,
+  keys: isNumber,
+  missing_private: isNumber,
+  lost_private: isNumber,
+});
+const isTsigKeysSummary = objectOf<TsigKeysSummary>({
+  accessible: isFlag,
+  zones: isNumber,
+  keys: isNumber,
+  missing_private: isNumber,
+  expiring_soon: isNumber,
+});
+const isTlsKeySummary = objectOf<TlsKeySummary>({
+  present: isFlag,
+  source: isTlsSource,
+  not_after: orNull(isInstant),
+  sha256_fingerprint: orNull(isText),
+  renewal_failing: isFlag,
+  has_pending_csr: isFlag,
+  acme_enabled: isFlag,
+});
+const isSystemKeysBrief = objectOf<SystemKeysBrief>({
+  master_key_fingerprint: isText,
+  encrypted_secrets: isNumber,
+  backup_key_configured: isFlag,
+  group_secret_configured: isFlag,
+  group_secret_rotating: isFlag,
+});
+export const isKeysSummary = objectOf<KeysSummary>({
+  dnssec: isDnssecKeysSummary,
+  tsig: isTsigKeysSummary,
+  tls: orNull(isTlsKeySummary),
+  system: orNull(isSystemKeysBrief),
+});
 
 export const isServers = pageOf(
   objectOf<Server>({

@@ -26,7 +26,7 @@ export const statusOf = (code: ProblemCode): number => codes[code].status;
 
 const isCode = (code: string): code is ProblemCode => Object.hasOwn(codes, code);
 
-/** Human-readable English explanations for Record Group and Multi-Tenancy problem codes (specs/021, specs/022). */
+/** Human-readable English explanations for contract problem codes (specs/020, specs/021, specs/022). */
 export const problemMessages: Partial<Record<ProblemCode, string>> = {
   group_in_use: "This record group is still attached to one or more zones or views.",
   duplicate_record_group: "This record group is already attached to the target zone or view.",
@@ -40,6 +40,13 @@ export const problemMessages: Partial<Record<ProblemCode, string>> = {
     "This zone name does not match any allowed suffix configured on the target tenant.",
   quota_exceeded: "This operation would exceed a resource quota configured on the tenant.",
   tenant_in_use: "This tenant still has assigned zones, record groups, or members.",
+  reauth_required: "Confirm your current password before performing this sensitive key operation.",
+  key_tag_collision: "A DNSSEC key with the same key tag already exists in this zone.",
+  read_only_secret_source:
+    "This secret comes from a read-only source and cannot be modified through the API.",
+  tls_not_configured: "No server TLS certificate is configured on this server.",
+  acme_not_configured: "ACME automatic certificate management is not configured on this server.",
+  no_pending_csr: "There is no pending TLS certificate signing request on this server.",
 };
 
 /** Default English explanation for a contract problem code, when one is defined. */

@@ -1395,6 +1395,29 @@ textarea.input {
   border-radius: var(--radius);
 }
 
+.pem-box {
+  max-height: 16rem;
+  overflow: auto;
+  padding: var(--space-2) var(--space-3);
+  background: var(--color-raised);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.key-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+  gap: var(--space-3);
+}
+
+.key-cards .card {
+  margin: 0;
+}
+
 /* Narrow screens: one card per row */
 
 /* Multi-tenancy & granular permissions (specs/022) */

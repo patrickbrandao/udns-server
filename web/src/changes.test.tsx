@@ -158,6 +158,35 @@ const changes: Record<string, Change> = {
     button: "Delete key",
     works: /^Key certbot-web1 deleted/,
   },
+  "the scope of a TSIG key": {
+    operation: "updateTsigKey",
+    path: "/zones/example.net/tsig-keys",
+    open: async (user) => {
+      await press(user, "Edit scope of certbot-web1");
+      const scope = await inDialog();
+      await user.click(scope.getByLabelText("Only ACME challenges"));
+      return scope;
+    },
+    button: "Save scope",
+    works: /^Scope of certbot-web1 updated/,
+  },
+  "the rotation of a TSIG key": {
+    operation: "rotateTsigKey",
+    path: "/zones/example.net/tsig-keys",
+    ...dialog("Rotate certbot-web1"),
+    button: "Rotate secret",
+    works: "Copy the secret now",
+  },
+  "importing a DNSSEC key": {
+    operation: "importDnssecKey",
+    path: "/zones/shop.example.com/dnssec",
+    ...dialog("Import key", {
+      "Private key (PEM or BIND v1.3)":
+        "Private-key-format: v1.3\nAlgorithm: 13 (ECDSAP256SHA256)\nPrivateKey: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n",
+    }),
+    button: "Import key",
+    works: /^DNSSEC key imported/,
+  },
   "a view": {
     operation: "createView",
     path: "/zones/example.net/views",
@@ -419,6 +448,24 @@ const others = [
     "getTenantMember",
   ],
   ...["servers", "queryLogEntries", "exportQueries", "audit", "accessLog", "serverSwitch"],
+  ...[
+    "reauthenticate",
+    "keysSummary",
+    "allDnssecKeys",
+    "allTsigKeys",
+    "exportDnssecKey",
+    "exportTsigKey",
+    "tlsStatus",
+    "installTlsCertificate",
+    "generateTlsCsr",
+    "cancelTlsCsr",
+    "exportTlsKey",
+    "renewAcmeCertificate",
+    "rollAcmeAccountKey",
+    "systemKeysStatus",
+    "generateSystemSecret",
+    "rotateMasterKey",
+  ],
 ];
 
 const { signal } = new AbortController();

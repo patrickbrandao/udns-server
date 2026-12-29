@@ -3,6 +3,7 @@ import { isInstant } from "../api/shapes";
 import type { Transport } from "../api/transport";
 import type {
   Account,
+  AcmeAccountRollResponse,
   CapabilityName,
   CatalogMembers,
   Change,
@@ -13,10 +14,15 @@ import type {
   Credentials,
   DefaultViewRole,
   DnssecAction,
+  DnssecKeyExportRequest,
+  DnssecKeyExportResponse,
+  DnssecKeyImportRequest,
+  DnssecKeyInventoryItem,
   DnssecOptions,
   Dnssec,
   EditResult,
   Finding,
+  GeneratedSecretResponse,
   GroupAttachRequest,
   GroupBatchRequest,
   GroupChange,
@@ -36,6 +42,9 @@ import type {
   HistoryChange,
   ImportZoneInput,
   ImportZoneResult,
+  KeysSummary,
+  MasterKeyRotateRequest,
+  MasterKeyRotateResponse,
   MeTenant,
   NewBatch,
   NewCatalogMember,
@@ -49,9 +58,11 @@ import type {
   Origin,
   Page,
   PasswordChange,
+  PendingCsr,
   Permission,
   PermissionInput,
   Problem,
+  ReauthenticateRequest,
   RecordGroup,
   RecordGroupCreateRequest,
   RecordGroupUpdateRequest,
@@ -63,14 +74,26 @@ import type {
   ServerSwitchChange,
   Status,
   Switch,
+  SystemKeysStatus,
   Tenant,
   TenantMember,
   TenantMemberInput,
   TenantRole,
   TenantUpdate,
+  TlsCertificateInstallRequest,
+  TlsCertificateInstallResponse,
+  TlsCsrRequest,
+  TlsKeyExportRequest,
+  TlsKeyExportResponse,
   Token,
   TransferStatus,
+  TsigAlgorithm,
   TsigKey,
+  TsigKeyExportRequest,
+  TsigKeyExportResponse,
+  TsigKeyInventoryItem,
+  TsigKeyRotateRequest,
+  TsigKeyUpdateRequest,
   User,
   UserChange,
   View,
@@ -110,6 +133,7 @@ import {
   record,
   recordGroupHistory,
   setKey,
+  syntheticPem,
   viewGroupSetIn,
   viewSet,
   viewSetIn,
@@ -1130,6 +1154,7 @@ const cookie = (value: string, seconds: number) => ({
 function session(ctx: Context): Answer {
   if (ctx.method === "DELETE") {
     state.session = null;
+    state.reauthenticatedUntil = null;
     return new Answer(204, undefined, cookie("", 0));
   }
   const { username, password } = ctx.body as Credentials;
@@ -1143,8 +1168,40 @@ function session(ctx: Context): Answer {
   }
   state.failures = 0;
   state.session = user.username;
+  state.reauthenticatedUntil = null;
   user.last_sign_in_at = isoAt(0);
   return new Answer(200, account(user), cookie("simulated", 86_400));
+}
+
+const noStoreHeaders = { "Cache-Control": "no-store", Pragma: "no-cache" };
+
+function reauthenticateSession(ctx: Context, user: StoredUser) {
+  if (ctx.method !== "POST") {
+    throw new Failure("method_not_allowed", "Method not allowed.");
+  }
+  if (state.failures >= 5) {
+    throw new Failure("too_many_attempts", "Too many failed attempts.", {}, 900);
+  }
+  const { password } = ctx.body as ReauthenticateRequest;
+  if (typeof password !== "string" || password === "") {
+    throw invalid("password", "Enter your current password.");
+  }
+  if (password !== user.password) {
+    state.failures += 1;
+    throw new Failure("invalid_credentials", "The user name or the password is wrong.");
+  }
+  state.failures = 0;
+  state.reauthenticatedUntil = Date.now() + 5 * 60_000;
+  return { reauthenticated_until: new Date(state.reauthenticatedUntil).toISOString() };
+}
+
+function requireReauth(): void {
+  if (state.reauthenticatedUntil === null || Date.now() >= state.reauthenticatedUntil) {
+    throw new Failure(
+      "reauth_required",
+      "Confirm your current password before performing this sensitive key operation.",
+    );
+  }
 }
 
 function me(ctx: Context, user: StoredUser): Account {
@@ -1160,6 +1217,7 @@ function me(ctx: Context, user: StoredUser): Account {
     }
     user.password = new_password;
     user.must_change_password = false;
+    state.reauthenticatedUntil = null;
     audit(user, "password.change", user.username);
     return account(user);
   }
@@ -1909,27 +1967,188 @@ function viewDnssec(zone: StoredZone): Dnssec {
     next_step,
     wait_until,
     allowed_actions: allowed,
-    keys: keys.map(({ id, key_tag, dnskey, state: keyState, created_at }) => ({
-      id,
+    keys: keys.map(
+      ({
+        id,
+        key_tag,
+        algorithm,
+        key_bits,
+        private_status,
+        dnskey,
+        state: keyState,
+        created_at,
+      }) => ({
+        id,
+        key_tag,
+        algorithm,
+        key_bits,
+        private_status,
+        dnskey,
+        state: keyState,
+        created_at,
+      }),
+    ),
+    ds: published.map(({ key: { key_tag, algorithm, digest }, use }) => ({
       key_tag,
-      dnskey,
-      state: keyState,
-      created_at,
-    })),
-    ds: published.map(({ key: { key_tag, digest }, use }) => ({
-      key_tag,
-      algorithm: 13,
+      algorithm,
       digest_type: 2,
       digest,
       use,
-      record: `${String(key_tag)} 13 2 ${digest}`,
+      record: `${String(key_tag)} ${String(algorithm)} 2 ${digest}`,
     })),
     warnings,
     version,
   };
 }
 
-function dnssec(ctx: Context, user: StoredUser, zone: StoredZone, action?: string) {
+function dnssecImportKey(ctx: Context, user: StoredUser, zone: StoredZone): Answer {
+  requireCapability(user, zone, "manage_dnssec");
+  if (zone.kind !== "primary") {
+    throw new Failure("zone_read_only", `DNSSEC does not apply to ${zone.kind} zones.`);
+  }
+  const view = viewDnssec(zone);
+  requireMatch(ctx, view, ownVersion);
+  const body = ctx.body as DnssecKeyImportRequest;
+  const rawKey = body.private_key.trim();
+  if (rawKey === "") throw invalid("private_key", "Must not be empty.");
+  const mode = body.mode ?? "import";
+  if (mode === "roll_import") {
+    if (body.ds_already_published) {
+      throw invalid("ds_already_published", "Only applies when mode is import.");
+    }
+    if (body.denial !== undefined) {
+      throw invalid("denial", "Only applies when mode is import.");
+    }
+  }
+  const isBind = rawKey.includes("Private-key-format:");
+  const isPem = rawKey.includes("BEGIN ");
+  if (!isBind && !isPem) {
+    throw invalid("private_key", "Key must be in PEM or BIND v1.3 .private format.");
+  }
+  if (isPem && rawKey.includes("ENCRYPTED") && (!body.passphrase || body.passphrase === "")) {
+    throw invalid("passphrase", "Passphrase is required to decrypt this encrypted PEM key.");
+  }
+  const current = zone.dnssec;
+  if (mode === "import" && current.state !== "unsigned") {
+    throw new Failure("dnssec_wrong_state", "Zone must be unsigned for initial key import.");
+  }
+  if (mode === "roll_import" && current.state !== "active") {
+    throw new Failure("dnssec_wrong_state", "Zone must be active to start a rollover import.");
+  }
+  const alg: 8 | 10 | 13 | 14 | 15 | 16 = body.algorithm ?? 13;
+  const bits = alg === 14 ? 384 : alg === 16 ? 456 : alg === 8 || alg === 10 ? 2048 : 256;
+  const imported = newKey(
+    zone.name,
+    `imp:${rawKey}`,
+    mode === "roll_import" ? "incoming" : "active",
+    isoAt(0),
+    {
+      algorithm: alg,
+      key_bits: bits,
+      private_status: "present",
+      ds_state: mode === "import" && body.ds_already_published ? "published" : "unpublished",
+    },
+  );
+  if (current.keys.some((k) => k.key_tag === imported.key_tag)) {
+    throw new Failure(
+      "key_tag_collision",
+      "A DNSSEC key with the same key tag already exists in this zone.",
+    );
+  }
+  if (mode === "import") {
+    current.denial = body.denial ?? "nsec3";
+    current.keys = [imported];
+    if (body.ds_already_published) {
+      current.state = "active";
+      current.next_step = null;
+      current.wait_until = null;
+    } else {
+      current.state = "awaiting_ds";
+      current.next_step = "publish_ds";
+      current.wait_until = null;
+    }
+  } else {
+    const longest = Math.max(300, ...[...zone.sets.values()].map((s) => s.value.ttl));
+    current.state = "rolling";
+    current.next_step = "wait_zone_ttl";
+    current.wait_until = isoAt(longest * 1000);
+    current.keys = [...current.keys.map((k) => ({ ...k, state: "outgoing" as const })), imported];
+  }
+  current.version = record(state, zone, byWeb(user), [
+    changeOf("dnssec", mode === "import" ? "created" : "changed"),
+  ]).id;
+  audit(user, "dnssec.import_key", zone.name, `mode=${mode} key_tag=${String(imported.key_tag)}`);
+  return withTag(viewDnssec(zone), 201);
+}
+
+function dnssecExportKey(ctx: Context, user: StoredUser, zone: StoredZone, keyId: string): Answer {
+  requireCapability(user, zone, "manage_dnssec");
+  requireReauth();
+  const key = zone.dnssec.keys.find((k) => k.id === keyId);
+  if (key === undefined) throw notFound();
+  if (key.private_status !== "present") {
+    throw new Failure(
+      "secret_missing",
+      "The private part of this DNSSEC key is not available on this server.",
+    );
+  }
+  const body = ctx.body as DnssecKeyExportRequest;
+  const format = body.format ?? "pkcs8_encrypted_pem";
+  const pass = body.passphrase ?? "";
+  if (format === "pkcs8_encrypted_pem") {
+    if (pass.length < 12) {
+      throw invalid(
+        "passphrase",
+        "Passphrase of at least 12 characters is required for pkcs8_encrypted_pem.",
+      );
+    }
+  } else if (pass !== "") {
+    throw invalid("passphrase", "Only applies when format is pkcs8_encrypted_pem.");
+  }
+  const filenameBase = `K${zone.name}.+${String(key.algorithm).padStart(3, "0")}+${String(key.key_tag).padStart(5, "0")}`;
+  const b64Body = `MIIBsimulated${fakeHex(`exp:${zone.name}:${key.id}:${format}`, 40)}==`;
+  let privateKey: string;
+  let publicKey: string | null = null;
+  if (format === "pkcs8_encrypted_pem") {
+    privateKey = syntheticPem(["ENCRYPTED", "PRIVATE", "KEY"], b64Body);
+  } else if (format === "pkcs8_pem") {
+    privateKey = syntheticPem(["PRIVATE", "KEY"], b64Body);
+  } else {
+    privateKey = `Private-key-format: v1.3\nAlgorithm: ${String(key.algorithm)} (ECDSAP256SHA256)\nPrivateKey: ${fakeHex(`bind:${key.id}`, 44)}=\n`;
+    publicKey = `${zone.name}. IN DNSKEY ${key.dnskey}\n`;
+  }
+  audit(user, "dnssec.export_key", zone.name, `key_tag=${String(key.key_tag)} format=${format}`);
+  const resp: DnssecKeyExportResponse = {
+    id: key.id,
+    zone: zone.name,
+    key_tag: key.key_tag,
+    algorithm: key.algorithm,
+    key_bits: key.key_bits,
+    format,
+    filename_base: filenameBase,
+    private_key: privateKey,
+    public_key: publicKey,
+  };
+  return new Answer(200, resp, noStoreHeaders);
+}
+
+function dnssec(
+  ctx: Context,
+  user: StoredUser,
+  zone: StoredZone,
+  action?: string,
+  extra?: string,
+  third?: string,
+) {
+  if (action === "keys") {
+    if (extra === "import" && third === undefined && ctx.method === "POST") {
+      return dnssecImportKey(ctx, user, zone);
+    }
+    if (extra !== undefined && third === "export" && ctx.method === "POST") {
+      return dnssecExportKey(ctx, user, zone, extra);
+    }
+    throw new Failure("route_not_found", "The API has no such path.");
+  }
   const view = viewDnssec(zone);
   if (action === undefined) return withTag(view);
   requireCapability(user, zone, "manage_dnssec");
@@ -1951,15 +2170,25 @@ function dnssec(ctx: Context, user: StoredUser, zone: StoredZone, action?: strin
       current.state = "awaiting_ds";
       current.next_step = "publish_ds";
       current.denial = body.denial ?? "nsec3";
-      current.keys = [newKey(zone.name, nextVersion(state), "active", isoAt(0))];
+      current.keys = [
+        newKey(zone.name, nextVersion(state), "active", isoAt(0), {
+          ...(body.algorithm !== undefined ? { algorithm: body.algorithm } : {}),
+          ...(body.key_bits !== undefined ? { key_bits: body.key_bits } : {}),
+          ds_state: "unpublished",
+        }),
+      ];
       break;
     case "confirm-ds":
       if (current.state === "awaiting_ds") {
         current.state = "active";
         current.next_step = null;
+        current.keys = current.keys.map((k) => ({ ...k, ds_state: "published" as const }));
       } else {
         current.next_step = "wait_ds_ttl";
         current.wait_until = wait;
+        current.keys = current.keys.map((k) =>
+          k.state === "incoming" ? { ...k, ds_state: "published" as const } : k,
+        );
       }
       break;
     case "roll-key": {
@@ -1969,7 +2198,11 @@ function dnssec(ctx: Context, user: StoredUser, zone: StoredZone, action?: strin
       current.wait_until = isoAt(longest * 1000);
       current.keys = [
         ...current.keys.map((k) => ({ ...k, state: "outgoing" as const })),
-        newKey(zone.name, nextVersion(state), "incoming", isoAt(0)),
+        newKey(zone.name, nextVersion(state), "incoming", isoAt(0), {
+          ...(body.algorithm !== undefined ? { algorithm: body.algorithm } : {}),
+          ...(body.key_bits !== undefined ? { key_bits: body.key_bits } : {}),
+          ds_state: "unpublished",
+        }),
       ];
       break;
     }
@@ -1986,6 +2219,7 @@ function dnssec(ctx: Context, user: StoredUser, zone: StoredZone, action?: strin
     case "confirm-ds-removed":
       current.next_step = "wait_ds_ttl";
       current.wait_until = wait;
+      current.keys = current.keys.map((k) => ({ ...k, ds_state: "removed" as const }));
       break;
     case "set-denial":
       if (body.denial === undefined) throw invalid("denial", "Choose nsec3 or nsec.");
@@ -2011,43 +2245,266 @@ function checkNewName(items: { name: string }[], name: string, taken: string): v
   }
 }
 
-function tsigKeys(ctx: Context, user: StoredUser, zone: StoredZone, id?: string) {
+function decodeB64Length(b64: string): number | null {
+  const clean = b64.trim();
+  if (clean === "" || clean.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) return null;
+  const pad = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0;
+  return (clean.length / 4) * 3 - pad;
+}
+
+function parseMockBindConf(
+  raw: string,
+  zoneName: string,
+): { label: string; algorithm: TsigAlgorithm; secret: string } {
+  const nameMatch = /key\s+"([^"]+)"\s*\{/i.exec(raw);
+  const algMatch = /algorithm\s+([a-z0-9-]+)\s*;/i.exec(raw);
+  const secretMatch = /secret\s+"([^"]+)"\s*;/i.exec(raw);
+  if (!nameMatch?.[1] || !algMatch?.[1] || !secretMatch?.[1]) {
+    throw invalid(
+      "bind_conf",
+      'Expected BIND stanza: key "<name>" { algorithm hmac-sha256; secret "<base64>"; };',
+    );
+  }
+  const full = nameMatch[1].trim().toLowerCase().replace(/\.$/, "");
+  const suffix = `.${zoneName.toLowerCase()}`;
+  const label = full.endsWith(suffix) ? full.slice(0, -suffix.length) : full;
+  if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(label)) {
+    throw invalid(
+      "bind_conf",
+      "Key name in bind_conf must be a single DNS label or belong directly to this zone.",
+    );
+  }
+  const algRaw = algMatch[1].toLowerCase();
+  if (algRaw !== "hmac-sha256" && algRaw !== "hmac-sha512") {
+    throw invalid("bind_conf", "Algorithm in bind_conf must be hmac-sha256 or hmac-sha512.");
+  }
+  const secret = secretMatch[1].trim();
+  const minBytes = algRaw === "hmac-sha512" ? 64 : 32;
+  const decodedLen = decodeB64Length(secret);
+  if (decodedLen === null || decodedLen < minBytes) {
+    throw invalid(
+      "bind_conf",
+      `TSIG secret for ${algRaw} must be valid Base64 of at least ${String(minBytes)} bytes.`,
+    );
+  }
+  return { label, algorithm: algRaw, secret };
+}
+
+function formatMockBindConf(keyName: string, algorithm: TsigAlgorithm, secret: string): string {
+  return `key "${keyName}." {\n\talgorithm ${algorithm};\n\tsecret "${secret}";\n};\n`;
+}
+
+function tsigTransferEligible(
+  acmeOnly: boolean,
+  rules: { pattern: string; types: string[] }[] | null | undefined,
+  expiresAt: string | null,
+): boolean {
+  if (acmeOnly || (rules?.length ?? 0) > 0) return false;
+  if (expiresAt !== null && Date.parse(expiresAt) <= Date.now()) return false;
+  return true;
+}
+
+function makeTsigSecret(seed: string, algorithm: TsigAlgorithm): string {
+  return algorithm === "hmac-sha512"
+    ? `simulated${fakeHex(seed, 77)}==`
+    : `simulated${fakeHex(seed, 34)}=`;
+}
+
+function tsigKeys(
+  ctx: Context,
+  user: StoredUser,
+  zone: StoredZone,
+  id?: string,
+  subAction?: string,
+) {
   requireCapability(user, zone, "manage_tsig");
-  if (ctx.method === "GET") return paginate(zone.tsigKeys, ctx);
-  if (ctx.method === "DELETE") {
+  if (ctx.method === "GET" && id === undefined) return paginate(zone.tsigKeys, ctx);
+  if (id !== undefined && subAction === "rotate" && ctx.method === "POST") {
+    const key = zone.tsigKeys.find((k) => k.id === id);
+    if (key === undefined) throw notFound();
+    requireMatch(ctx, key, ownVersion);
+    const body = ctx.body as TsigKeyRotateRequest;
+    const hasSecretField = "secret" in body;
+    const hasBindField = "bind_conf" in body;
+    if (!hasSecretField && !hasBindField) {
+      throw invalid("secret", "Provide secret (or null to generate) or bind_conf.");
+    }
+    const hasSecretVal = typeof body.secret === "string" && body.secret !== "";
+    const hasBindVal = typeof body.bind_conf === "string" && body.bind_conf !== "";
+    if (hasSecretVal && hasBindVal) {
+      throw invalid("bind_conf", "Cannot be combined with secret.");
+    }
+    let nextSecret: string;
+    if (hasBindVal) {
+      const parsed = parseMockBindConf(body.bind_conf ?? "", zone.name);
+      if (parsed.label !== key.name) {
+        throw invalid("bind_conf", "Key name in bind_conf does not match this TSIG key.");
+      }
+      if (parsed.algorithm !== key.algorithm) {
+        throw invalid("bind_conf", "Algorithm in bind_conf does not match this TSIG key.");
+      }
+      nextSecret = parsed.secret;
+    } else if (hasSecretVal) {
+      const minBytes = key.algorithm === "hmac-sha512" ? 64 : 32;
+      const decodedLen = decodeB64Length(body.secret ?? "");
+      if (decodedLen === null || decodedLen < minBytes) {
+        throw invalid(
+          "secret",
+          `TSIG secret for ${key.algorithm} must be valid Base64 of at least ${String(minBytes)} bytes.`,
+        );
+      }
+      nextSecret = (body.secret ?? "").trim();
+    } else {
+      nextSecret = makeTsigSecret(`rot:${key.id}:${nextVersion(state)}`, key.algorithm);
+    }
+    const updated: TsigKey = {
+      ...key,
+      private_status: "present",
+      version: nextVersion(state),
+    };
+    zone.tsigKeys = zone.tsigKeys.map((k) => (k.id === key.id ? updated : k));
+    state.tsigSecrets.set(`${zone.name}:${key.id}`, nextSecret);
+    audit(user, "tsig_key.rotate", key.name);
+    return new Answer(
+      200,
+      { tsig_key: updated, secret: nextSecret },
+      { ETag: `"${updated.version}"`, ...noStoreHeaders },
+    );
+  }
+  if (id !== undefined && subAction === "export" && ctx.method === "POST") {
+    requireReauth();
+    const key = zone.tsigKeys.find((k) => k.id === id);
+    if (key === undefined) throw notFound();
+    if (key.private_status === "missing") {
+      throw new Failure("secret_missing", "The secret of this TSIG key is missing on this server.");
+    }
+    const body = ctx.body as TsigKeyExportRequest;
+    const secret =
+      state.tsigSecrets.get(`${zone.name}:${key.id}`) ?? makeTsigSecret(key.id, key.algorithm);
+    audit(user, "tsig_key.export", key.name, `format=${body.format}`);
+    const resp: TsigKeyExportResponse = {
+      id: key.id,
+      name: key.name,
+      key_name: key.key_name,
+      zone: zone.name,
+      algorithm: key.algorithm,
+      format: body.format,
+      secret: body.format === "base64" ? secret : null,
+      bind_conf:
+        body.format === "bind_conf"
+          ? formatMockBindConf(key.key_name, key.algorithm, secret)
+          : null,
+    };
+    return new Answer(200, resp, noStoreHeaders);
+  }
+  if (id !== undefined && subAction === undefined && ctx.method === "PUT") {
+    const key = zone.tsigKeys.find((k) => k.id === id);
+    if (key === undefined) throw notFound();
+    requireMatch(ctx, key, ownVersion);
+    const body = ctx.body as TsigKeyUpdateRequest;
+    if (body.acme_only && (body.rules?.length ?? 0) > 0) {
+      throw invalid("rules", "Cannot combine acme_only with granular rules.");
+    }
+    if (body.acme_name !== null && (!body.acme_only || !isInside(body.acme_name, [zone.name]))) {
+      throw invalid("acme_name", "Must be a name of this zone, or null.");
+    }
+    if (body.expires_at !== null && Date.parse(body.expires_at) <= Date.now()) {
+      throw invalid("expires_at", "Must be in the future, or null.");
+    }
+    const updated: TsigKey = {
+      id: key.id,
+      name: key.name,
+      key_name: key.key_name,
+      algorithm: key.algorithm,
+      owner: key.owner,
+      acme_only: body.acme_only,
+      acme_name: body.acme_only ? body.acme_name : null,
+      ...(body.rules && body.rules.length > 0 ? { rules: body.rules } : {}),
+      allow_transfer_eligible: tsigTransferEligible(body.acme_only, body.rules, body.expires_at),
+      private_status: key.private_status ?? "present",
+      created_at: key.created_at,
+      expires_at: body.expires_at,
+      version: nextVersion(state),
+    };
+    zone.tsigKeys = zone.tsigKeys.map((k) => (k.id === key.id ? updated : k));
+    audit(user, "tsig_key.update", key.name);
+    return withTag(updated);
+  }
+  if (id !== undefined && subAction === undefined && ctx.method === "DELETE") {
     const key = zone.tsigKeys.find((k) => k.id === id);
     if (key === undefined) throw notFound();
     requireMatch(ctx, key, ownVersion);
     zone.tsigKeys = zone.tsigKeys.filter((k) => k !== key);
+    state.tsigSecrets.delete(`${zone.name}:${key.id}`);
     audit(user, "tsig_key.delete", key.name);
     return nothing;
   }
+  if (id !== undefined || ctx.method !== "POST") {
+    throw new Failure("route_not_found", "The API has no such path.");
+  }
   const body = ctx.body as NewTsigKey;
-  const keyName = body.name ?? "";
-  const algorithm = body.algorithm ?? "hmac-sha256";
+  const hasBindConf = typeof body.bind_conf === "string" && body.bind_conf.trim() !== "";
+  const hasSecret = typeof body.secret === "string" && body.secret.trim() !== "";
+  if (hasBindConf && hasSecret) {
+    throw invalid("bind_conf", "Cannot be combined with secret.");
+  }
+  if (body.acme_only && (body.rules?.length ?? 0) > 0) {
+    throw invalid("rules", "Cannot combine acme_only with granular rules.");
+  }
+  let keyName = (body.name ?? "").trim();
+  let algorithm: TsigAlgorithm = body.algorithm ?? "hmac-sha256";
+  let secretValue: string;
+  if (hasBindConf) {
+    const parsed = parseMockBindConf(body.bind_conf ?? "", zone.name);
+    if (keyName !== "" && keyName !== parsed.label) {
+      throw invalid("bind_conf", "Key name in bind_conf does not match name.");
+    }
+    if (body.algorithm !== undefined && body.algorithm !== parsed.algorithm) {
+      throw invalid("bind_conf", "Algorithm in bind_conf does not match algorithm.");
+    }
+    keyName = parsed.label;
+    algorithm = parsed.algorithm;
+    secretValue = parsed.secret;
+  } else if (hasSecret) {
+    const minBytes = algorithm === "hmac-sha512" ? 64 : 32;
+    const decodedLen = decodeB64Length(body.secret ?? "");
+    if (decodedLen === null || decodedLen < minBytes) {
+      throw invalid(
+        "secret",
+        `TSIG secret for ${algorithm} must be valid Base64 of at least ${String(minBytes)} bytes.`,
+      );
+    }
+    secretValue = (body.secret ?? "").trim();
+  } else {
+    secretValue = "";
+  }
   const problem = nameError(keyName);
   if (problem !== undefined) throw invalid("name", problem);
   checkNewName(zone.tsigKeys, keyName, "This zone already has a key with this name.");
-  if (body.acme_name !== null && !isInside(body.acme_name, [zone.name])) {
+  if (body.acme_name !== null && (!body.acme_only || !isInside(body.acme_name, [zone.name]))) {
     throw invalid("acme_name", "Must be a name of this zone, or null.");
   }
+  const newId = nextVersion(state);
+  if (secretValue === "") secretValue = makeTsigSecret(newId, algorithm);
   const key: TsigKey = {
-    id: nextVersion(state),
+    id: newId,
     name: keyName,
     key_name: `${keyName}.${zone.name}`,
     algorithm,
     owner: user.username,
     acme_only: body.acme_only,
-    acme_name: body.acme_name,
+    acme_name: body.acme_only ? body.acme_name : null,
     ...(body.rules && body.rules.length > 0 ? { rules: body.rules } : {}),
-    allow_transfer_eligible: !body.acme_only && (body.rules?.length ?? 0) === 0,
+    allow_transfer_eligible: tsigTransferEligible(body.acme_only, body.rules, body.expires_at),
+    private_status: "present",
     created_at: isoAt(0),
     expires_at: body.expires_at,
     version: nextVersion(state),
   };
   zone.tsigKeys = [...zone.tsigKeys, key];
+  state.tsigSecrets.set(`${zone.name}:${key.id}`, secretValue);
   audit(user, "tsig_key.create", key.name);
-  return created({ tsig_key: key, secret: body.secret ?? `simulated${fakeHex(key.id, 34)}=` });
+  return new Answer(201, { tsig_key: key, secret: secretValue }, noStoreHeaders);
 }
 
 /** Whether a complete name is of one of some zones. */
@@ -2090,6 +2547,21 @@ function tokens(ctx: Context, user: StoredUser, id?: string) {
       "acme_only",
       "Cannot combine acme_only with views, record_groups, capabilities, or rules.",
     );
+  }
+  if (body.manage_keys || body.export_private_keys) {
+    const keyField = body.manage_keys ? "manage_keys" : "export_private_keys";
+    if (body.acme_only) {
+      throw invalid(keyField, "Cannot combine key management scopes with acme_only.");
+    }
+    if ((body.rules?.length ?? 0) > 0) {
+      throw invalid(keyField, "Cannot combine key management scopes with granular record rules.");
+    }
+    if (explicitViews.length > 0) {
+      throw invalid(
+        keyField,
+        "Cannot combine key management scopes with explicit view restrictions.",
+      );
+    }
   }
   if (body.acme_only && body.role !== "editor") {
     throw invalid("role", "A token restricted to ACME challenges has the role editor.");
@@ -2800,9 +3272,9 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
     case "restore":
       return withTag(restore(ctx, user, zone));
     case "dnssec":
-      return dnssec(ctx, user, zone, extra);
+      return dnssec(ctx, user, zone, extra, third, rest[3]);
     case "tsig-keys":
-      return tsigKeys(ctx, user, zone, extra);
+      return tsigKeys(ctx, user, zone, extra, third);
     case "query-log": {
       requireCapability(user, zone, "manage_options");
       requireMatch(ctx, viewZone(user, zone), ownVersion);
@@ -4071,14 +4543,427 @@ function recordGroupRoutes(
   }
 }
 
+function countEncryptedSecrets(): number {
+  let total = state.tls.source === "managed" && state.tls.present ? 1 : 0;
+  if (state.tls.pending_csr !== null) total += 1;
+  for (const z of state.zones.values()) {
+    total += z.dnssec.keys.length + z.tsigKeys.length;
+  }
+  return total;
+}
+
+function keysSummary(user: StoredUser): KeysSummary {
+  let dnssecZones = 0;
+  let dnssecKeys = 0;
+  let dnssecMissing = 0;
+  let dnssecLost = 0;
+  let tsigAccessible = user.administrator;
+  let tsigZones = 0;
+  let tsigKeysCount = 0;
+  let tsigMissing = 0;
+  let tsigExpiringSoon = 0;
+  const soonCutoff = Date.now() + 30 * 24 * 60 * 60_000;
+
+  for (const z of state.zones.values()) {
+    const ev = evalZone(user, z);
+    if (ev.role === undefined) continue;
+    if (z.dnssec.keys.length > 0) {
+      dnssecZones += 1;
+      for (const k of z.dnssec.keys) {
+        dnssecKeys += 1;
+        if (k.private_status === "lost") dnssecLost += 1;
+        else if (k.private_status === "missing") dnssecMissing += 1;
+      }
+    }
+    if (ev.capabilities.manage_tsig) {
+      tsigAccessible = true;
+      if (z.tsigKeys.length > 0) {
+        tsigZones += 1;
+        for (const tk of z.tsigKeys) {
+          tsigKeysCount += 1;
+          if (tk.private_status === "missing") tsigMissing += 1;
+          if (tk.expires_at !== null && Date.parse(tk.expires_at) <= soonCutoff) {
+            tsigExpiringSoon += 1;
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    dnssec: {
+      zones: dnssecZones,
+      keys: dnssecKeys,
+      missing_private: dnssecMissing,
+      lost_private: dnssecLost,
+    },
+    tsig: {
+      accessible: tsigAccessible,
+      zones: tsigZones,
+      keys: tsigKeysCount,
+      missing_private: tsigMissing,
+      expiring_soon: tsigExpiringSoon,
+    },
+    tls: user.administrator
+      ? {
+          present: state.tls.present,
+          source: state.tls.source,
+          not_after: state.tls.not_after,
+          sha256_fingerprint: state.tls.sha256_fingerprint,
+          renewal_failing: state.tls.renewal_failing,
+          has_pending_csr: state.tls.pending_csr !== null,
+          acme_enabled: Boolean(state.tls.acme?.enabled),
+        }
+      : null,
+    system: user.administrator
+      ? {
+          master_key_fingerprint: state.systemKeys.masterFingerprint,
+          encrypted_secrets: countEncryptedSecrets(),
+          backup_key_configured: state.systemKeys.backupKeyConfigured,
+          group_secret_configured: state.systemKeys.groupSecretConfigured,
+          group_secret_rotating: state.systemKeys.groupSecretHasPrevious,
+        }
+      : null,
+  };
+}
+
+function keysRoutes(
+  ctx: Context,
+  user: StoredUser,
+  section?: string,
+  extra?: string,
+  third?: string,
+) {
+  if (section === undefined && ctx.method === "GET") {
+    return keysSummary(user);
+  }
+  if (section === "dnssec" && extra === undefined && ctx.method === "GET") {
+    const zoneFilter = (ctx.query.get("zone") ?? "").trim().toLowerCase();
+    const items: DnssecKeyInventoryItem[] = [];
+    const sortedZones = [...state.zones.values()].sort((a, b) =>
+      a.name.localeCompare(b.name, "en", { numeric: true }),
+    );
+    for (const z of sortedZones) {
+      if (evalZone(user, z).role === undefined) continue;
+      if (zoneFilter !== "" && z.name.toLowerCase() !== zoneFilter) continue;
+      for (const k of z.dnssec.keys) {
+        items.push({
+          id: k.id,
+          zone: z.name,
+          key_tag: k.key_tag,
+          algorithm: k.algorithm,
+          key_bits: k.key_bits,
+          role: k.state,
+          ds_state: k.ds_state,
+          ds_records: [
+            {
+              key_tag: k.key_tag,
+              algorithm: k.algorithm,
+              digest_type: 2,
+              digest: k.digest,
+              use: k.state === "incoming" ? "new" : "current",
+              record: `${String(k.key_tag)} ${String(k.algorithm)} 2 ${k.digest}`,
+            },
+          ],
+          dnskey: k.dnskey,
+          private_status: k.private_status,
+          created_at: k.created_at,
+        });
+      }
+    }
+    return paginate(items, ctx);
+  }
+  if (section === "tsig" && extra === undefined && ctx.method === "GET") {
+    const zoneFilter = (ctx.query.get("zone") ?? "").trim().toLowerCase();
+    const items: TsigKeyInventoryItem[] = [];
+    const sortedZones = [...state.zones.values()].sort((a, b) =>
+      a.name.localeCompare(b.name, "en", { numeric: true }),
+    );
+    for (const z of sortedZones) {
+      const ev = evalZone(user, z);
+      if (ev.role === undefined || !ev.capabilities.manage_tsig) continue;
+      if (zoneFilter !== "" && z.name.toLowerCase() !== zoneFilter) continue;
+      for (const k of z.tsigKeys) {
+        items.push({
+          ...k,
+          private_status: k.private_status ?? "present",
+          zone: z.name,
+        });
+      }
+    }
+    return paginate(items, ctx);
+  }
+  if (section === "tls") {
+    requireAdministrator(user);
+    if (extra === undefined && ctx.method === "GET") {
+      return state.tls;
+    }
+    if (extra === "certificate" && third === undefined && ctx.method === "PUT") {
+      const body = ctx.body as TlsCertificateInstallRequest;
+      const certPem = body.cert_pem.trim();
+      if (certPem === "") throw invalid("cert_pem", "Must not be empty.");
+      if (!certPem.includes("BEGIN CERTIFICATE")) {
+        throw invalid("cert_pem", "Certificate must be in PEM format.");
+      }
+      const hasKey = typeof body.key_pem === "string" && body.key_pem.trim() !== "";
+      if (body.complete_csr && hasKey) {
+        throw invalid("complete_csr", "Cannot be combined with key_pem.");
+      }
+      if (body.complete_csr || !hasKey) {
+        if (state.tls.pending_csr === null) {
+          throw new Failure("no_pending_csr", "There is no pending CSR on this server.");
+        }
+        const pending = state.tls.pending_csr;
+        state.tls = {
+          ...state.tls,
+          present: true,
+          source: "managed",
+          subject: `CN=${pending.common_name}`,
+          sans: pending.sans.length > 0 ? pending.sans : [pending.common_name],
+          issuer: "CN=Uploaded CA",
+          not_before: isoAt(0),
+          not_after: isoAt(365 * 24 * 60 * 60_000),
+          key_algorithm: pending.key_algorithm,
+          key_bits: pending.key_bits,
+          sha256_fingerprint: fakeHex(`csr-complete:${nextVersion(state)}:${certPem}`, 64),
+          chain_pem: certPem,
+          renewal_failing: false,
+          last_error: null,
+          last_attempt: isoAt(0),
+          pending_csr: null,
+        };
+      } else {
+        const keyPem = (body.key_pem ?? "").trim();
+        if (!keyPem.includes("BEGIN ")) {
+          throw invalid("key_pem", "Private key must be in PEM format.");
+        }
+        if (keyPem.includes("ENCRYPTED") && (!body.passphrase || body.passphrase === "")) {
+          throw invalid("passphrase", "Passphrase is required to decrypt this encrypted PEM key.");
+        }
+        state.tls = {
+          ...state.tls,
+          present: true,
+          source: "managed",
+          subject: "CN=managed.example.net",
+          sans: ["managed.example.net", "ns1.example.net"],
+          issuer: "CN=Managed CA",
+          not_before: isoAt(0),
+          not_after: isoAt(365 * 24 * 60 * 60_000),
+          key_algorithm: "ecdsa-p256",
+          key_bits: 256,
+          sha256_fingerprint: fakeHex(`tls-install:${nextVersion(state)}:${certPem}`, 64),
+          chain_pem: certPem,
+          renewal_failing: false,
+          last_error: null,
+          last_attempt: isoAt(0),
+          pending_csr: null,
+        };
+      }
+      audit(user, "tls.install", "server-tls");
+      const resp: TlsCertificateInstallResponse = { tls: state.tls, warnings: [] };
+      return resp;
+    }
+    if (extra === "csr" && third === undefined) {
+      if (ctx.method === "POST") {
+        const body = ctx.body as TlsCsrRequest;
+        const cn = (body.common_name ?? "").trim();
+        const sans = (body.sans ?? []).map((s) => s.trim()).filter((s) => s !== "");
+        if (cn === "" && sans.length === 0) {
+          throw invalid("common_name", "Provide common_name or at least one entry in sans.");
+        }
+        const alg = body.key_algorithm ?? "ecdsa-p256";
+        const bits =
+          alg === "ecdsa-p384"
+            ? 384
+            : alg === "rsa-2048"
+              ? 2048
+              : alg === "rsa-3072"
+                ? 3072
+                : alg === "rsa-4096"
+                  ? 4096
+                  : 256;
+        const pending: PendingCsr = {
+          common_name: cn !== "" ? cn : (sans[0] ?? "ns1.example.net"),
+          sans: sans.length > 0 ? sans : [cn],
+          key_algorithm: alg,
+          key_bits: bits,
+          created_at: isoAt(0),
+          csr_pem: syntheticPem(
+            ["CERTIFICATE", "REQUEST"],
+            `MIICsimulatedCSR${fakeHex(`csr:${cn}:${nextVersion(state)}`, 40)}==`,
+          ),
+        };
+        state.tls = { ...state.tls, pending_csr: pending };
+        audit(user, "tls.generate_csr", pending.common_name);
+        return new Answer(201, pending);
+      }
+      if (ctx.method === "DELETE") {
+        state.tls = { ...state.tls, pending_csr: null };
+        audit(user, "tls.cancel_csr", "server-tls");
+        return nothing;
+      }
+    }
+    if (extra === "export" && third === undefined && ctx.method === "POST") {
+      requireReauth();
+      const body = ctx.body as TlsKeyExportRequest;
+      const format = body.format ?? "pkcs8_encrypted_pem";
+      const pass = body.passphrase ?? "";
+      if (format === "pkcs8_encrypted_pem") {
+        if (pass.length < 12) {
+          throw invalid(
+            "passphrase",
+            "Passphrase of at least 12 characters is required for pkcs8_encrypted_pem.",
+          );
+        }
+      } else if (pass !== "") {
+        throw invalid("passphrase", "Only applies when format is pkcs8_encrypted_pem.");
+      }
+      if (body.target === "tls" && !state.tls.present) {
+        throw new Failure("tls_not_configured", "No TLS certificate is configured on this server.");
+      }
+      if (body.target === "acme" && !state.tls.acme?.enabled) {
+        throw new Failure(
+          "acme_not_configured",
+          "ACME automatic certificate management is not configured on this server.",
+        );
+      }
+      const pemWords =
+        format === "pkcs8_encrypted_pem" ? ["ENCRYPTED", "PRIVATE", "KEY"] : ["PRIVATE", "KEY"];
+      const resp: TlsKeyExportResponse = {
+        target: body.target,
+        format,
+        private_key_pem: syntheticPem(
+          pemWords,
+          `MIIBsimulated${fakeHex(`tlsexp:${body.target}:${format}`, 40)}==`,
+        ),
+        chain_pem: body.target === "tls" ? state.tls.chain_pem : null,
+      };
+      audit(user, "tls.export", body.target, `format=${format}`);
+      return new Answer(200, resp, noStoreHeaders);
+    }
+    if (extra === "acme" && third === "renew" && ctx.method === "POST") {
+      if (!state.tls.acme?.enabled) {
+        throw new Failure(
+          "acme_not_configured",
+          "ACME automatic certificate management is not configured on this server.",
+        );
+      }
+      state.tls = {
+        ...state.tls,
+        present: true,
+        source: "acme",
+        not_before: isoAt(0),
+        not_after: isoAt(90 * 24 * 60 * 60_000),
+        sha256_fingerprint: fakeHex(`acme-renew:${nextVersion(state)}`, 64),
+        renewal_failing: false,
+        last_error: null,
+        last_attempt: isoAt(0),
+      };
+      audit(user, "tls.acme_renew", "acme");
+      return state.tls;
+    }
+    if (extra === "acme" && third === "roll-account-key" && ctx.method === "POST") {
+      if (!state.tls.acme?.enabled) {
+        throw new Failure(
+          "acme_not_configured",
+          "ACME automatic certificate management is not configured on this server.",
+        );
+      }
+      const nextThumb = fakeHex(`acme-roll:${nextVersion(state)}`, 32);
+      state.tls = {
+        ...state.tls,
+        acme: { ...state.tls.acme, account_key_thumbprint: nextThumb },
+      };
+      audit(user, "tls.acme_roll_account_key", "acme");
+      const resp: AcmeAccountRollResponse = {
+        account_key_thumbprint: nextThumb,
+        tls: state.tls,
+      };
+      return resp;
+    }
+    throw new Failure("route_not_found", "The API has no such path.");
+  }
+  if (section === "system") {
+    requireAdministrator(user);
+    if (extra === undefined && ctx.method === "GET") {
+      const peersCurrent = state.servers.filter((s) => !s.self && s.connected).length;
+      const resp: SystemKeysStatus = {
+        master_key: {
+          fingerprint: state.systemKeys.masterFingerprint,
+          rotated_at: state.systemKeys.masterRotatedAt,
+          encrypted_secrets: countEncryptedSecrets(),
+          recent_backup: state.systemKeys.recentBackup,
+          last_backup_at: state.systemKeys.lastBackupAt,
+        },
+        backup_key: {
+          configured: state.systemKeys.backupKeyConfigured,
+          source: state.systemKeys.backupKeySource,
+          fingerprint: state.systemKeys.backupKeyFingerprint,
+        },
+        group_secret: {
+          configured: state.systemKeys.groupSecretConfigured,
+          source: state.systemKeys.groupSecretSource,
+          has_previous: state.systemKeys.groupSecretHasPrevious,
+          peers_current: peersCurrent,
+          peers_previous: state.systemKeys.groupSecretHasPrevious ? 1 : 0,
+          writable: state.systemKeys.groupSecretWritable,
+        },
+      };
+      return resp;
+    }
+    if (extra === "generate-secret" && third === undefined && ctx.method === "POST") {
+      const seed = nextVersion(state);
+      const hex = fakeHex(`gen-secret:${seed}`, 64);
+      const base64 = `simulated${fakeHex(`gen-b64:${seed}`, 34)}=`;
+      audit(user, "system.generate_secret", "operational-secret");
+      const resp: GeneratedSecretResponse = { hex, base64, length_bytes: 32 };
+      return new Answer(200, resp, noStoreHeaders);
+    }
+    if (extra === "rotate-master-key" && third === undefined && ctx.method === "POST") {
+      requireReauth();
+      const body = ctx.body as MasterKeyRotateRequest;
+      if (!body.confirm) {
+        throw invalid("confirm", "Must be true to confirm master key rotation.");
+      }
+      if (body.new_key !== undefined && body.new_key !== null) {
+        if (!/^[0-9a-fA-F]{64}$/.test(body.new_key)) {
+          throw invalid("new_key", "Must be exactly 64 hexadecimal digits.");
+        }
+      }
+      if (!body.force && !state.systemKeys.recentBackup) {
+        throw invalid(
+          "force",
+          "No recent backup (within 24 hours) was found. Create a backup first or set force to true.",
+        );
+      }
+      const nextFp = fakeHex(`master-rot:${nextVersion(state)}:${body.new_key ?? "auto"}`, 16);
+      const rotatedAt = isoAt(0);
+      state.systemKeys.masterFingerprint = nextFp;
+      state.systemKeys.masterRotatedAt = rotatedAt;
+      audit(user, "system.rotate_master_key", "master.key");
+      const resp: MasterKeyRotateResponse = {
+        fingerprint: nextFp,
+        rotated_at: rotatedAt,
+        encrypted_secrets: countEncryptedSecrets(),
+      };
+      return resp;
+    }
+    throw new Failure("route_not_found", "The API has no such path.");
+  }
+  throw new Failure("route_not_found", "The API has no such path.");
+}
+
 function route(ctx: Context): unknown {
   const [first, second, ...rest] = ctx.path;
   if (ctx.method !== "GET" && !ctx.fromInterface) {
     throw new Failure("forged_request", "This request did not come from the interface.");
   }
-  if (first === "session") return session(ctx);
+  if (first === "session" && second === undefined) return session(ctx);
   const user = currentUser();
   checkAccount(ctx, user);
+  if (first === "session" && second === "reauthenticate" && rest.length === 0) {
+    return reauthenticateSession(ctx, user);
+  }
   if (first === "me") return me(ctx, user);
   if (user.must_change_password) {
     throw new Failure("password_change_required", "Change your password first.");
@@ -4091,6 +4976,8 @@ function route(ctx: Context): unknown {
   switch (first) {
     case "zones":
       return second === undefined ? zones(ctx, user) : zoneRoutes(ctx, user, second, rest);
+    case "keys":
+      return keysRoutes(ctx, user, second, rest[0], rest[1]);
     case "record-groups":
       return recordGroupRoutes(ctx, user, second, rest);
     case "tokens":
@@ -4165,12 +5052,15 @@ function answer(path: string, init: RequestInit): Response {
   }
 }
 
-/** Neither a reading, nor a session, nor the plan of a restoration. */
+/** Neither a reading, nor a session, nor an export, nor the plan of a restoration. */
 function isChange(path: string, { method = "GET" }: RequestInit): boolean {
   const url = new URL(path, "http://simulated.invalid");
   return (
     method !== "GET" &&
     !url.pathname.endsWith("/session") &&
+    !url.pathname.endsWith("/session/reauthenticate") &&
+    !url.pathname.endsWith("/export") &&
+    !url.pathname.endsWith("/generate-secret") &&
     url.searchParams.get("dry_run") !== "true"
   );
 }

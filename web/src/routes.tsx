@@ -12,6 +12,11 @@ import { GroupSettingsPage } from "./pages/groups/GroupSettingsPage";
 import { GroupZonesPage } from "./pages/groups/GroupZonesPage";
 import { RecordGroupLayout } from "./pages/groups/RecordGroupLayout";
 import { RecordGroupsPage } from "./pages/groups/RecordGroupsPage";
+import { DnssecKeysInventoryPage } from "./pages/keys/DnssecKeysInventoryPage";
+import { KeysLayout } from "./pages/keys/KeysLayout";
+import { SystemKeysPage } from "./pages/keys/SystemKeysPage";
+import { TlsKeysPage } from "./pages/keys/TlsKeysPage";
+import { TsigKeysInventoryPage } from "./pages/keys/TsigKeysInventoryPage";
 import { LoggingPage } from "./pages/LoggingPage";
 import { LoginPage } from "./pages/LoginPage";
 import { LogsLayout } from "./pages/LogsLayout";
@@ -100,6 +105,18 @@ export const routes: RouteObject[] = [
             },
             page("tenants", "tenant-member", <TenantsPage />),
             page("tenants/:tenant", "tenant-member", <TenantPage />),
+            {
+              path: "keys",
+              element: <KeysLayout />,
+              children: [
+                contained(<SectionError />, [
+                  page("", "account", <DnssecKeysInventoryPage />),
+                  page("tsig", "account", <TsigKeysInventoryPage />),
+                  page("tls", "administrator", <TlsKeysPage />),
+                  page("system", "administrator", <SystemKeysPage />),
+                ]),
+              ],
+            },
             page("account", "account", <AccountPage />),
             page("users", "administrator", <UsersPage />),
             page("users/:user", "administrator", <UserPage />),

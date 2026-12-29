@@ -3,6 +3,7 @@ import {
   api,
   ApiError,
   currentRecordGroup,
+  currentTsigKey,
   currentUser,
   currentView,
   currentZone,
@@ -756,5 +757,51 @@ describe("request timeouts and query export", () => {
     expect(spy.mock.calls[1]?.[0]).toBe(
       "/api/v1/zones/shop.example.com/rrsets/www/A?view=internal",
     );
+  });
+
+  it("reads currentTsigKey on 412 conflict and keeps reauth_required out of forbidden()", async () => {
+    const forbidden = vi.fn();
+    setSessionListener({ ended: vi.fn(), forbidden });
+    vi.spyOn(transportModule, "transport").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          type: "about:blank",
+          title: "Forbidden",
+          status: 403,
+          code: "reauth_required",
+          detail: "Confirm your current password.",
+        }),
+        { status: 403, headers: { "Content-Type": "application/problem+json" } },
+      ),
+    );
+    await expect(
+      api.exportTsigKey("example.net", "tsig1", { format: "base64" }),
+    ).rejects.toMatchObject({ status: 403, code: "reauth_required" });
+    expect(forbidden).not.toHaveBeenCalled();
+
+    const conflictErr = new ApiError({
+      type: "about:blank",
+      title: untrusted("Precondition Failed"),
+      status: 412,
+      code: "version_conflict",
+      detail: untrusted("The key changed."),
+      current: {
+        id: "tsig1",
+        name: "certbot-web1",
+        key_name: "certbot-web1.example.net",
+        algorithm: "hmac-sha256",
+        owner: "editor",
+        acme_only: true,
+        acme_name: null,
+        allow_transfer_eligible: false,
+        private_status: "present",
+        created_at: "2026-01-31T12:00:00Z",
+        expires_at: null,
+        version: "v2",
+      },
+    });
+    expect(currentTsigKey(conflictErr)?.version).toBe("v2");
+    expect(currentTsigKey(new Error("other"))).toBeUndefined();
+    setSessionListener(undefined);
   });
 });

@@ -631,4 +631,64 @@ describe("lists and errors", () => {
     const resyncBody = (await resyncResp.json()) as { code: string };
     expect(resyncBody.code).toBe("invalid_request");
   });
+
+  it("enforces reauth_required, admin-only TLS/system routes, and token key-scope restrictions (F20)", async () => {
+    await signIn("admin");
+    // Export without reauthentication fails with 403 reauth_required.
+    const noReauth = await transport("/api/v1/keys/tls/export", {
+      method: "POST",
+      headers: { ...fromInterface, "Content-Type": "application/json" },
+      body: JSON.stringify({ target: "tls", format: "pkcs8_pem" }),
+    });
+    expect(noReauth.status).toBe(403);
+    expect(((await noReauth.json()) as { code: string }).code).toBe("reauth_required");
+
+    // Reauthenticate with valid password enables export and master-key rotation.
+    const reauth = await transport("/api/v1/session/reauthenticate", {
+      method: "POST",
+      headers: { ...fromInterface, "Content-Type": "application/json" },
+      body: JSON.stringify({ password: simulatedPassword }),
+    });
+    expect(reauth.status).toBe(200);
+
+    const exportedTls = await transport("/api/v1/keys/tls/export", {
+      method: "POST",
+      headers: { ...fromInterface, "Content-Type": "application/json" },
+      body: JSON.stringify({ target: "tls", format: "pkcs8_pem" }),
+    });
+    expect(exportedTls.status).toBe(200);
+    expect(exportedTls.headers.get("Cache-Control")).toBe("no-store");
+
+    // Token creation rejects manage_keys combined with acme_only.
+    const badTok = await transport("/api/v1/tokens", {
+      method: "POST",
+      headers: { ...fromInterface, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "bad-key-token",
+        role: "editor",
+        zones: ["example.net"],
+        acme_only: true,
+        acme_name: null,
+        manage_keys: true,
+        expires_at: null,
+      }),
+    });
+    expect(badTok.status).toBe(422);
+
+    // Non-admin viewer cannot read /keys/tls or /keys/system and gets tls:null, system:null, tsig.accessible:false on /keys.
+    await signIn("viewer");
+    const summaryResp = await transport("/api/v1/keys", {});
+    expect(summaryResp.status).toBe(200);
+    const summary = (await summaryResp.json()) as {
+      tls: unknown;
+      system: unknown;
+      tsig: { accessible: boolean };
+    };
+    expect(summary.tls).toBeNull();
+    expect(summary.system).toBeNull();
+    expect(summary.tsig.accessible).toBe(false);
+
+    expect((await transport("/api/v1/keys/tls", {})).status).toBe(403);
+    expect((await transport("/api/v1/keys/system", {})).status).toBe(403);
+  });
 });

@@ -4,8 +4,11 @@ import type { Trusted } from "../untrusted";
 /** The shapes of the API as who answers sees them: every text is its own, a plain string. */
 export type AccessEntry = Trusted<api.AccessEntry>;
 export type Account = Trusted<api.Account>;
+export type AcmeAccountRollResponse = Trusted<api.AcmeAccountRollResponse>;
+export type AcmeAccountStatus = Trusted<api.AcmeAccountStatus>;
 export type AuditEntry = Trusted<api.AuditEntry>;
 export type AutoPTRConfig = Trusted<api.AutoPTRConfig>;
+export type BackupKeyStatus = Trusted<api.BackupKeyStatus>;
 export type Batch = Trusted<api.Batch>;
 export type CatalogMember = Trusted<api.CatalogMember>;
 export type CatalogMembers = Trusted<api.CatalogMembers>;
@@ -16,8 +19,13 @@ export type CreatedTsigKey = Trusted<api.CreatedTsigKey>;
 export type CreatedZones = Trusted<api.CreatedZones>;
 export type Credentials = Trusted<api.Credentials>;
 export type Dnssec = Trusted<api.Dnssec>;
+export type DnssecKeyExportRequest = Trusted<api.DnssecKeyExportRequest>;
+export type DnssecKeyExportResponse = Trusted<api.DnssecKeyExportResponse>;
+export type DnssecKeyImportRequest = Trusted<api.DnssecKeyImportRequest>;
+export type DnssecKeyInventoryItem = Trusted<api.DnssecKeyInventoryItem>;
 export type EditResult = Trusted<api.EditResult>;
 export type Finding = Trusted<api.Finding>;
+export type GeneratedSecretResponse = Trusted<api.GeneratedSecretResponse>;
 export type GroupAttachRequest = Trusted<api.GroupAttachRequest>;
 export type GroupBatchRequest = Trusted<api.GroupBatchRequest>;
 export type GroupChange = Trusted<api.GroupChange>;
@@ -30,12 +38,17 @@ export type GroupLinkResult = Trusted<api.GroupLinkResult>;
 export type GroupPermission = Trusted<api.GroupPermission>;
 export type GroupRRset = Trusted<api.GroupRRset>;
 export type GroupRRsetPutRequest = Trusted<api.GroupRRsetPutRequest>;
+export type GroupSecretStatus = Trusted<api.GroupSecretStatus>;
 export type GroupTargetOutcome = Trusted<api.GroupTargetOutcome>;
 export type GroupZoneImpact = Trusted<api.GroupZoneImpact>;
 export type GroupZoneLink = Trusted<api.GroupZoneLink>;
 export type HistoryChange = Trusted<api.HistoryChange>;
 export type ImportZoneInput = Trusted<api.ImportZoneInput>;
 export type ImportZoneResult = Trusted<api.ImportZoneResult>;
+export type KeysSummary = Trusted<api.KeysSummary>;
+export type MasterKeyRotateRequest = Trusted<api.MasterKeyRotateRequest>;
+export type MasterKeyRotateResponse = Trusted<api.MasterKeyRotateResponse>;
+export type MasterKeyStatus = Trusted<api.MasterKeyStatus>;
 export type MeTenant = Trusted<api.MeTenant>;
 export type NewBatch = Trusted<api.NewBatch>;
 export type NewCatalogMember = Trusted<api.NewCatalogMember>;
@@ -46,26 +59,43 @@ export type NewUser = Trusted<api.NewUser>;
 export type NewZones = Trusted<api.NewZones>;
 export type NotifyResult = Trusted<api.NotifyResult>;
 export type PasswordChange = Trusted<api.PasswordChange>;
+export type PendingCsr = Trusted<api.PendingCsr>;
 export type Permission = Trusted<api.Permission>;
 export type PermissionInput = Trusted<api.PermissionInput>;
 export type Problem = Trusted<api.Problem>;
 export type QueryEntry = Trusted<api.QueryEntry>;
+export type ReauthenticateRequest = Trusted<api.ReauthenticateRequest>;
+export type ReauthenticateResponse = Trusted<api.ReauthenticateResponse>;
 export type RecordGroup = Trusted<api.RecordGroup>;
 export type RecordGroupCreateRequest = Trusted<api.RecordGroupCreateRequest>;
 export type RecordGroupUpdateRequest = Trusted<api.RecordGroupUpdateRequest>;
 export type RestoreTarget = Trusted<api.RestoreTarget>;
+export type RotatedTsigKey = Trusted<api.RotatedTsigKey>;
 export type RRset = Trusted<api.RRset>;
 export type RRsetInput = Trusted<api.RRsetInput>;
 export type RRsetValue = Trusted<api.RRsetValue>;
 export type Server = Trusted<api.Server>;
 export type Status = Trusted<api.Status>;
+export type SystemKeysStatus = Trusted<api.SystemKeysStatus>;
 export type Tenant = Trusted<api.Tenant>;
 export type TenantMember = Trusted<api.TenantMember>;
 export type TenantUpdate = Trusted<api.TenantUpdate>;
+export type TlsCertificateInstallRequest = Trusted<api.TlsCertificateInstallRequest>;
+export type TlsCertificateInstallResponse = Trusted<api.TlsCertificateInstallResponse>;
+export type TlsCsrRequest = Trusted<api.TlsCsrRequest>;
+export type TlsCsrResponse = Trusted<api.TlsCsrResponse>;
+export type TlsKeyExportRequest = Trusted<api.TlsKeyExportRequest>;
+export type TlsKeyExportResponse = Trusted<api.TlsKeyExportResponse>;
+export type TlsStatus = Trusted<api.TlsStatus>;
 export type Token = Trusted<api.Token>;
 export type TokenZoneViews = Trusted<api.TokenZoneViews>;
 export type TransferStatus = Trusted<api.TransferStatus>;
 export type TsigKey = Trusted<api.TsigKey>;
+export type TsigKeyExportRequest = Trusted<api.TsigKeyExportRequest>;
+export type TsigKeyExportResponse = Trusted<api.TsigKeyExportResponse>;
+export type TsigKeyInventoryItem = Trusted<api.TsigKeyInventoryItem>;
+export type TsigKeyRotateRequest = Trusted<api.TsigKeyRotateRequest>;
+export type TsigKeyUpdateRequest = Trusted<api.TsigKeyUpdateRequest>;
 export type UpdateRule = Trusted<api.UpdateRule>;
 export type UserChange = Trusted<api.UserChange>;
 export type User = Trusted<api.User>;
@@ -80,8 +110,11 @@ export type {
   DefaultViewRole,
   Denial,
   DnssecAction,
+  DnssecDsState,
+  DnssecExportFormat,
   DnssecKey,
   DnssecOptions,
+  DnssecPrivateStatus,
   DnssecState,
   GroupPermissionInput,
   GroupRole,
@@ -89,6 +122,7 @@ export type {
   Origin,
   Page,
   Role,
+  SecretSource,
   ServerSwitch,
   ServerSwitchChange,
   Switch,
@@ -96,6 +130,12 @@ export type {
   TenantMemberInput,
   TenantQuotas,
   TenantRole,
+  TlsCsrAlgorithm,
+  TlsExportFormat,
+  TlsExportTarget,
+  TlsSource,
+  TsigAlgorithm,
+  TsigExportFormat,
   ViewPermission,
   ViewRole,
   ViewsMode,

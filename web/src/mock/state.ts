@@ -5,7 +5,9 @@ import type {
   Batch,
   CatalogMember,
   Dnssec,
+  DnssecDsState,
   DnssecKey,
+  DnssecPrivateStatus,
   GroupHistoryBatch,
   GroupHistoryChange,
   GroupPermission,
@@ -17,12 +19,14 @@ import type {
   QueryEntry,
   RRset,
   RRsetValue,
+  SecretSource,
   Server,
   ServerSwitch,
   Switch,
   TenantMember,
   TenantQuotas,
   TenantRole,
+  TlsStatus,
   Token,
   TsigKey,
   User,
@@ -137,7 +141,25 @@ export interface StoredSet {
 }
 
 export interface StoredKey extends DnssecKey {
+  algorithm: 8 | 10 | 13 | 14 | 15 | 16;
+  key_bits: number;
+  private_status: DnssecPrivateStatus;
+  ds_state: DnssecDsState;
   digest: string;
+}
+
+export interface StoredSystemKeys {
+  masterFingerprint: string;
+  masterRotatedAt: string;
+  recentBackup: boolean;
+  lastBackupAt: string | null;
+  backupKeyConfigured: boolean;
+  backupKeySource: SecretSource;
+  backupKeyFingerprint: string | null;
+  groupSecretConfigured: boolean;
+  groupSecretSource: SecretSource;
+  groupSecretHasPrevious: boolean;
+  groupSecretWritable: boolean;
 }
 
 export interface StoredView {
@@ -204,6 +226,8 @@ export interface StoredUser extends User {
 export interface State {
   order: number;
   session: string | null;
+  /** In-memory recent password confirmation window (epoch ms) for F20 sensitive operations. */
+  reauthenticatedUntil: number | null;
   failures: number;
   zones: Map<string, StoredZone>;
   recordGroups: Map<string, StoredRecordGroup>;
@@ -215,6 +239,12 @@ export interface State {
   queries: QueryEntry[];
   queryLog: ServerSwitch;
   debug: ServerSwitch;
+  /** Simulated Base64 secrets keyed by `${zone}:${tsigKeyId}`. */
+  tsigSecrets: Map<string, string>;
+  /** Simulated local TLS certificate, pending CSR, and ACME account status. */
+  tls: TlsStatus;
+  /** Simulated local operational keys metadata (`master.key`, `backup.key`, `sync.group_secret`). */
+  systemKeys: StoredSystemKeys;
 }
 
 const minute = 60_000;
@@ -570,17 +600,46 @@ export function newZone(
   return zone;
 }
 
+/** Synthesizes a PEM envelope dynamically without embedding literal private-key headers in source. */
+export function syntheticPem(words: readonly string[], body: string): string {
+  const dashes = "-".repeat(5);
+  const label = words.join(" ");
+  return `${dashes}BEGIN ${label}${dashes}\n${body}\n${dashes}END ${label}${dashes}\n`;
+}
+
 export function newKey(
   zone: string,
   seed: string,
   state: DnssecKey["state"],
   time: string,
+  options: {
+    algorithm?: 8 | 10 | 13 | 14 | 15 | 16;
+    key_bits?: number;
+    private_status?: DnssecPrivateStatus;
+    ds_state?: DnssecDsState;
+  } = {},
 ): StoredKey {
+  const algorithm = options.algorithm ?? 13;
+  const key_bits =
+    options.key_bits ??
+    (algorithm === 14
+      ? 384
+      : algorithm === 16
+        ? 456
+        : algorithm === 8 || algorithm === 10
+          ? 2048
+          : 256);
+  const ds_state =
+    options.ds_state ?? (state === "incoming" || state === "spare" ? "unpublished" : "published");
   return {
     id: fakeHex(`id${zone}${seed}`, 16),
     key_tag: parseInt(fakeHex(`${zone}${seed}`, 4), 16),
+    algorithm,
+    key_bits,
+    private_status: options.private_status ?? "present",
+    ds_state,
     digest: fakeHex(`${seed}${zone}`, 64),
-    dnskey: `257 3 13 ${fakeHex(`key${seed}${zone}`, 84)}==`,
+    dnskey: `257 3 ${String(algorithm)} ${fakeHex(`key${seed}${zone}`, 84)}==`,
     state,
     created_at: time,
   };
@@ -707,6 +766,7 @@ function seedMainZone(state: State): void {
       acme_only: true,
       acme_name: null,
       allow_transfer_eligible: false,
+      private_status: "present",
       created_at: isoAt(-40 * day),
       expires_at: null,
       version: "1",
@@ -720,11 +780,14 @@ function seedMainZone(state: State): void {
       acme_only: false,
       acme_name: null,
       allow_transfer_eligible: true,
+      private_status: "present",
       created_at: isoAt(-20 * day),
       expires_at: isoAt(70 * day),
       version: "1",
     },
   ];
+  state.tsigSecrets.set("example.net:tsig1", `simulated${fakeHex("tsig1", 34)}=`);
+  state.tsigSecrets.set("example.net:tsig2", `simulated${fakeHex("tsig2", 77)}==`);
   const internalSets = new Map<string, StoredSet>();
   const internalVersion = nextVersion(state);
   internalSets.set(setKey("www", "A"), {
@@ -761,7 +824,9 @@ function seedOtherZones(state: State): void {
   waiting.dnssec.state = "awaiting_ds";
   waiting.dnssec.denial = "nsec3";
   waiting.dnssec.next_step = "publish_ds";
-  waiting.dnssec.keys = [newKey(waiting.name, "k1", "active", isoAt(-4 * hour))];
+  waiting.dnssec.keys = [
+    newKey(waiting.name, "k1", "active", isoAt(-4 * hour), { ds_state: "unpublished" }),
+  ];
 
   const rolling = add("example.com", 70 * day);
   Object.assign(rolling.dnssec, {
@@ -1218,6 +1283,7 @@ export function createState(): State {
   const state: State = {
     order: 0,
     session: null,
+    reauthenticatedUntil: null,
     failures: 0,
     zones: new Map(),
     recordGroups: new Map(),
@@ -1229,6 +1295,44 @@ export function createState(): State {
     queries: [],
     queryLog: { enabled: false, until: null, version: "v0" },
     debug: { enabled: false, until: null, version: "v0" },
+    tsigSecrets: new Map(),
+    tls: {
+      present: true,
+      source: "acme",
+      subject: "CN=ns1.example.net",
+      sans: ["ns1.example.net", "dns.example.net"],
+      issuer: "CN=Simulated ACME CA",
+      not_before: isoAt(-15 * day),
+      not_after: isoAt(75 * day),
+      key_algorithm: "ecdsa-p256",
+      key_bits: 256,
+      sha256_fingerprint: fakeHex("server-tls-cert", 64),
+      chain_pem: syntheticPem(["CERTIFICATE"], "MIIBsimulatedCertificatePayloadExample"),
+      renewal_failing: false,
+      last_error: null,
+      last_attempt: isoAt(-6 * hour),
+      pending_csr: null,
+      acme: {
+        enabled: true,
+        directory: "https://acme.example.net/directory",
+        account_url: "https://acme.example.net/acme/acct/101",
+        email: "ops@example.net",
+        account_key_thumbprint: fakeHex("acme-thumb", 32),
+      },
+    },
+    systemKeys: {
+      masterFingerprint: fakeHex("master-key-v1", 16),
+      masterRotatedAt: isoAt(-45 * day),
+      recentBackup: false,
+      lastBackupAt: null,
+      backupKeyConfigured: true,
+      backupKeySource: "env",
+      backupKeyFingerprint: fakeHex("backup-key-v1", 16),
+      groupSecretConfigured: true,
+      groupSecretSource: "config",
+      groupSecretHasPrevious: false,
+      groupSecretWritable: false,
+    },
   };
   seedMainZone(state);
   seedOtherZones(state);

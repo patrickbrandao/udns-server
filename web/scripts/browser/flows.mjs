@@ -1049,6 +1049,139 @@ async function tenantsAndMatrix({ context, base, check, label }) {
   await page.getByText(/Granular permissions for editor in example\.net saved\./).waitFor();
 }
 
+async function privateKeys({ context, base, check, label }) {
+  const page = await openAs(context, base, "admin", "/keys", label);
+  await heading(page, "DNSSEC Keys");
+  await page.getByRole("link", { name: "example.net", exact: true }).waitFor();
+  await check(page, "DNSSEC keys inventory");
+
+  // Import a DNSSEC key (BIND v1.3) on an unsigned zone from /zones/shop.example.com/dnssec.
+  await goTo(page, "/zones/shop.example.com/dnssec", "shop.example.com DNSSEC");
+  await button(page, "Import key").click();
+  const impDlg = dialogOf(page, "Import DNSSEC key for shop.example.com");
+  await impDlg
+    .getByLabel("Private key (PEM or BIND v1.3)")
+    .fill(
+      "Private-key-format: v1.3\nAlgorithm: 13 (ECDSAP256SHA256)\nPrivateKey: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n",
+    );
+  await impDlg.getByLabel("DS is already published at the registrar").check();
+  await check(page, "DNSSEC import dialog");
+  await button(impDlg, "Import key").click();
+  await page.getByText("DNSSEC key imported and activated.").waitFor();
+
+  // Export DNSSEC private key -> reauth prompt (wrong password error first, then valid password).
+  await page.getByRole("button", { name: /^Export private key \d+$/ }).click();
+  const reauthDlg = dialogOf(page, "Confirm your password");
+  await reauthDlg.getByLabel("Current password").fill("wrong-password");
+  await button(reauthDlg, "Confirm password").click();
+  await reauthDlg.getByText("The current password is wrong.").waitFor();
+  await check(page, "reauth wrong password");
+  await reauthDlg.getByLabel("Current password").fill("prototype-only");
+  await button(reauthDlg, "Confirm password").click();
+
+  const expDlg = page.getByRole("dialog", { name: /^Export DNSSEC private key / });
+  await expDlg.waitFor();
+  await expDlg.getByLabel("Encryption passphrase", { exact: true }).fill("browser-passphrase-1234");
+  await expDlg
+    .getByLabel("Repeat encryption passphrase", { exact: true })
+    .fill("browser-passphrase-1234");
+  await check(page, "DNSSEC export dialog");
+  await button(expDlg, "Export private key").click();
+  await expDlg.getByText("Copy or download this private key now").waitFor();
+  await check(page, "DNSSEC exported key shown");
+  await button(expDlg, "I have saved it").click();
+
+  // Global TSIG Keys tab: import Base64 secret, edit scope, rotate, and export.
+  await goTo(page, "/keys/tsig", "TSIG Keys");
+  await check(page, "TSIG keys inventory");
+  await button(page, "New TSIG key").click();
+  const tsigDlg = dialogOf(page, "New TSIG key");
+  await tsigDlg.getByLabel("Zone", { exact: true }).selectOption("example.net");
+  await tsigDlg.getByLabel("Import existing Base64 secret").check();
+  await tsigDlg.getByLabel("Name", { exact: true }).fill("xfr-sync");
+  await tsigDlg
+    .getByLabel("Existing secret (Base64)")
+    .fill("QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=");
+  await check(page, "TSIG import dialog");
+  await button(tsigDlg, "Create key").click();
+  await button(dialogOf(page, "Key xfr-sync.example.net created"), "I have copied it").click();
+
+  await button(page, "Edit scope of xfr-sync.example.net").click();
+  const editDlg = dialogOf(page, "Edit scope of xfr-sync.example.net");
+  await editDlg.getByLabel("Only ACME challenges").uncheck();
+  await button(editDlg, "Save scope").click();
+  await page.getByText("Scope of xfr-sync.example.net updated.").waitFor();
+
+  await button(page, "Rotate xfr-sync.example.net").click();
+  const rotDlg = dialogOf(page, "Rotate TSIG key xfr-sync.example.net");
+  await button(rotDlg, "Rotate secret").click();
+  await button(dialogOf(page, "Key xfr-sync.example.net rotated"), "I have copied it").click();
+
+  await button(page, "Export xfr-sync.example.net").click();
+  const expTsigDlg = dialogOf(page, "Export TSIG key xfr-sync.example.net");
+  await expTsigDlg.getByLabel("BIND key configuration stanza").check();
+  await button(expTsigDlg, "Export secret").click();
+  await expTsigDlg.getByText(/algorithm hmac-sha256;/).waitFor();
+  await check(page, "TSIG exported BIND conf");
+  await button(expTsigDlg, "I have saved it").click();
+
+  // Server TLS & ACME tab: copy SHA-256, CSR generate + complete, ACME renew & roll.
+  await goTo(page, "/keys/tls", "Server TLS & ACME");
+  await check(page, "Server TLS & ACME");
+  await button(page, "Copy SHA-256 fingerprint for XoT/XoQ pinning").click();
+  await page.getByText("Copied: SHA-256 fingerprint for XoT/XoQ pinning.").waitFor();
+
+  await page.getByLabel("Common name (CN)").fill("doh.example.net");
+  await button(page, "Generate CSR").click();
+  await page.getByText("Pending CSR awaiting signed certificate").waitFor();
+  await check(page, "Server TLS pending CSR");
+  const fakeCert = `${"-".repeat(5)}BEGIN CERTIFICATE${"-".repeat(5)}\nMIIBbrowserFlowCert==\n${"-".repeat(5)}END CERTIFICATE${"-".repeat(5)}\n`;
+  await page.getByLabel("Signed certificate chain (PEM)").fill(fakeCert);
+  await button(page, "Complete CSR").click();
+  await page.getByText("Pending CSR completed and TLS certificate activated.").waitFor();
+
+  await button(page, "Renew certificate").click();
+  await page.getByText("ACME certificate renewal completed.").waitFor();
+  await button(page, "Roll ACME account key").click();
+  await button(dialogOf(page, "Roll ACME account key"), "Roll account key").click();
+  await page.getByText("ACME account key rolled successfully.").waitFor();
+
+  // System Keys tab: generate 32-byte secret and rotate master.key with force.
+  await goTo(page, "/keys/system", "System Keys");
+  await check(page, "System Keys");
+  await button(page, "Generate secret").click();
+  const genDlg = dialogOf(page, "Generated 32-byte secret");
+  await check(page, "System generated secret dialog");
+  await button(genDlg, "I have copied it").click();
+
+  await button(page, "Rotate master key").click();
+  const rotMasterDlg = dialogOf(page, "Rotate master key");
+  await rotMasterDlg
+    .getByLabel(
+      "I understand this atomically re-encrypts all secrets on this node under the new master key",
+    )
+    .check();
+  await rotMasterDlg.getByLabel("Force rotation without recent backup").check();
+  await check(page, "Rotate master key dialog");
+  await button(rotMasterDlg, "Rotate master key").click();
+  await page.getByText(/Master key rotated \(new fingerprint [0-9a-f]{16}\)\./).waitFor();
+
+  // AccountPage: opt-in manage_keys / export_private_keys token scopes.
+  await goTo(page, "/account", "Your account");
+  await button(page, "New token").click();
+  const tokDlg = dialogOf(page, "New API token");
+  await tokDlg.getByLabel("Name", { exact: true }).fill("key-mgr-bot");
+  await tokDlg.getByLabel("Role").selectOption("administrator");
+  await tokDlg.getByLabel("All of yours").check();
+  await tokDlg.getByLabel("Manage private keys (manage_keys)").check();
+  await tokDlg.getByLabel("Export private keys (export_private_keys)").check();
+  await check(page, "Token dialog with opt-in key scopes");
+  await button(tokDlg, "Create token").click();
+  await button(dialogOf(page, "Token key-mgr-bot created"), "I have copied it").click();
+  await page.getByText("Manage keys").waitFor();
+  await page.getByText("Export private keys").waitFor();
+}
+
 export const flows = {
   "sign-in and password": signInAndPassword,
   zones,
@@ -1058,6 +1191,7 @@ export const flows = {
   transfers,
   "record groups": recordGroups,
   "tenants and permissions matrix": tenantsAndMatrix,
+  "private keys": privateKeys,
   history,
   accounts,
   "tokens and TSIG keys": tokensAndKeys,

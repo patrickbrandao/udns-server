@@ -52,6 +52,8 @@ const refusals = [
   "409 DELETE /api/v1/record-groups/std-real",
   // F19 Tenants error flows.
   "409 DELETE /api/v1/tenants/real-tenant",
+  // F20 Keys error flows (wrong password during reauth).
+  "401 POST /api/v1/session/reauthenticate",
   "503 GET /api/v1/servers",
   // F4 query logging, debug mode, audit and access error flows.
   `412 PUT /api/v1/zones/${zone}/query-log`,
@@ -169,7 +171,7 @@ const rest = (page) => page.waitForTimeout(1000);
 /** Zones, new zone, reverse zone, settings (delete) and full admin menu visibility (no hidden screens). */
 async function zonesAndReverse({ page, ask, check, label }) {
   // All administrator screens are visible in the real product build (zero hidden screens).
-  for (const item of ["Record groups", "Tenants", "Accounts", "Servers", "Logs"]) {
+  for (const item of ["Record groups", "Tenants", "Keys", "Accounts", "Servers", "Logs"]) {
     if (!(await page.getByRole("link", { name: item, exact: true }).isVisible())) {
       fail(`${label}: main menu hides "${item}" from administrator`);
     }
@@ -1342,14 +1344,21 @@ async function roleMatrixReal({ page, base, check, label }, { mine }) {
   await mustHide("editor on views", [/^(New view|Edit view |Delete view |Settings)$/]);
   await goTo(page, `/zones/${zone}/dnssec`, `${zone} DNSSEC`);
   await mustHide("editor on DNSSEC", [
-    /^(Turn DNSSEC|Confirm |Change the |Cancel the key|Keep DNSSEC|Settings)/,
+    /^(Turn DNSSEC|Confirm |Change the |Cancel the key|Keep DNSSEC|Import key|Export private key|Settings)/,
   ]);
   await check(page, "editor on DNSSEC");
+  await goTo(page, "/keys", "DNSSEC Keys");
+  await mustHide("editor on /keys", [
+    /^(Import DNSSEC key|Export DNSSEC key|Server TLS & ACME|System Keys)$/,
+  ]);
+  await goTo(page, "/keys/tsig", "TSIG Keys");
   await goTo(page, `/zones/${zone}/history`, `${zone} History`);
   if ((await page.getByRole("button", { name: /^Undo this batch/ }).count()) === 0) {
     fail(`${label} (editor on history): missing Undo this batch`);
   }
   for (const denied of [
+    "/keys/tls",
+    "/keys/system",
     "/users",
     "/servers",
     "/logs",
@@ -1374,7 +1383,11 @@ async function roleMatrixReal({ page, base, check, label }, { mine }) {
   await check(page, "viewer on records");
   await goTo(page, `/zones/${zone}/dnssec`, `${zone} DNSSEC`);
   await mustHide("viewer on DNSSEC", [
-    /^(Turn DNSSEC|Confirm |Change the |Cancel the key|Keep DNSSEC|Settings|TSIG keys)/,
+    /^(Turn DNSSEC|Confirm |Change the |Cancel the key|Keep DNSSEC|Import key|Export private key|Settings|TSIG keys)/,
+  ]);
+  await goTo(page, "/keys", "DNSSEC Keys");
+  await mustHide("viewer on /keys", [
+    /^(TSIG Keys|Server TLS & ACME|System Keys|Import DNSSEC key|Export DNSSEC key)/,
   ]);
   await goTo(page, `/zones/${zone}/history`, `${zone} History`);
   await mustHide("viewer on history", [/^(Undo this batch|Compare with now|Restore )/]);
@@ -1383,6 +1396,9 @@ async function roleMatrixReal({ page, base, check, label }, { mine }) {
   await mustHide("viewer on views", [/^(New view|Edit view |Delete view |Settings|TSIG keys)/]);
   await check(page, "viewer on views", { buttons: false });
   for (const denied of [
+    "/keys/tsig",
+    "/keys/tls",
+    "/keys/system",
     `/zones/${zone}/tsig-keys`,
     `/zones/${zone}/settings`,
     "/servers",
@@ -1597,6 +1613,182 @@ async function tenantsRealFlow({ page, check }) {
   await settle(page);
 }
 
+/** F20 Private Keys management against the real Go server: /keys 4 tabs, TSIG Base64 & BIND-conf import/edit/rotate/export + reauth, DNSSEC export, CSR, System secret & master.key rotation, and opt-in token scopes. */
+async function keysRealFlow({ context, page, ask, check, label, mine, temporary }) {
+  await rest(page);
+  await goTo(page, "/keys", "DNSSEC Keys");
+  await check(page, "F20 DNSSEC Keys inventory");
+
+  // TSIG Keys inventory: import Base64 secret, edit scope, rotate, export (with reauth error + success), delete.
+  await goTo(page, "/keys/tsig", "TSIG Keys");
+  await check(page, "F20 TSIG Keys inventory");
+  const tsigSecret = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=";
+  await button(page, "New TSIG key").click();
+  const createDlg = dialogOf(page, "New TSIG key");
+  await createDlg.getByLabel("Zone", { exact: true }).selectOption(zone);
+  await createDlg.getByLabel("Import existing Base64 secret").check();
+  await createDlg.getByLabel("Name", { exact: true }).fill("real-xfr");
+  await createDlg.getByLabel("Existing secret (Base64)").fill(tsigSecret);
+  await button(createDlg, "Create key").click();
+  const createdDlg = dialogOf(page, `Key real-xfr.${zone} created`);
+  await createdDlg.waitFor();
+  await button(createdDlg, "I have copied it").click();
+
+  await button(page, `Edit scope of real-xfr.${zone}`).click();
+  const editDlg = dialogOf(page, `Edit scope of real-xfr.${zone}`);
+  await editDlg.getByLabel("Only ACME challenges").uncheck();
+  await button(editDlg, "Save scope").click();
+  await page.getByText(`Scope of real-xfr.${zone} updated.`).waitFor();
+  await page.getByText("Transfer-eligible").waitFor();
+
+  await button(page, `Rotate real-xfr.${zone}`).click();
+  const rotDlg = dialogOf(page, `Rotate TSIG key real-xfr.${zone}`);
+  await button(rotDlg, "Rotate secret").click();
+  const rotatedDlg = dialogOf(page, `Key real-xfr.${zone} rotated`);
+  await rotatedDlg.waitFor();
+  const rotatedSecret = await rotatedDlg.locator(".secret code").innerText();
+  await button(rotatedDlg, "I have copied it").click();
+
+  // Export requires reauth: test wrong password error first, then valid password.
+  await button(page, `Export real-xfr.${zone}`).click();
+  const reauthDlg = dialogOf(page, "Confirm your password");
+  await reauthDlg.getByLabel("Current password").fill("wrong-password");
+  await button(reauthDlg, "Confirm password").click();
+  await reauthDlg.getByText("The current password is wrong.").waitFor();
+  await check(page, "F20 reauth wrong password");
+  await reauthDlg.getByLabel("Current password").fill(mine);
+  await button(reauthDlg, "Confirm password").click();
+
+  const expDlg = dialogOf(page, `Export TSIG key real-xfr.${zone}`);
+  await expDlg.waitFor();
+  await expDlg.getByLabel("BIND key configuration stanza").check();
+  await button(expDlg, "Export secret").click();
+  await expDlg.getByText(/algorithm hmac-sha256;/).waitFor();
+  await check(page, "F20 exported TSIG BIND conf");
+  await button(expDlg, "I have saved it").click();
+  await checkKept(context, page, [mine, temporary, tsigSecret, rotatedSecret], label);
+
+  await button(page, `Delete real-xfr.${zone}`).click();
+  await button(dialogOf(page, "Delete TSIG key"), "Delete key").click();
+  await page.getByText(`Key real-xfr.${zone} deleted.`).waitFor();
+
+  // Import TSIG via BIND conf with hmac-sha512 and explicit Name filled (verifies algorithm is inferred from stanza).
+  await rest(page);
+  const tsig512Secret = "QUFB".repeat(22);
+  await button(page, "New TSIG key").click();
+  const bindDlg = dialogOf(page, "New TSIG key");
+  await bindDlg.getByLabel("Zone", { exact: true }).selectOption(zone);
+  await bindDlg.getByLabel("Import BIND key stanza").check();
+  if ((await bindDlg.getByLabel("Algorithm", { exact: true }).count()) !== 0) {
+    fail(`${label}: Algorithm field should be hidden in bind_conf mode`);
+  }
+  await bindDlg.getByLabel("Name", { exact: true }).fill("real-sha512");
+  await bindDlg
+    .getByLabel("BIND key configuration")
+    .fill(`key "real-sha512.${zone}." { algorithm hmac-sha512; secret "${tsig512Secret}"; };`);
+  await button(bindDlg, "Create key").click();
+  const created512Dlg = dialogOf(page, `Key real-sha512.${zone} created`);
+  await created512Dlg.waitFor();
+  await button(created512Dlg, "I have copied it").click();
+  const sha512Row = page.getByRole("row", { name: new RegExp(`real-sha512\\.${zone}`) });
+  await sha512Row.getByText("hmac-sha512").waitFor();
+  await check(page, "F20 TSIG bind_conf hmac-sha512 imported");
+  await button(page, `Delete real-sha512.${zone}`).click();
+  await button(dialogOf(page, "Delete TSIG key"), "Delete key").click();
+  await page.getByText(`Key real-sha512.${zone} deleted.`).waitFor();
+  await checkKept(context, page, [mine, temporary, tsig512Secret], label);
+
+  // DNSSEC private key export against real server on a temporary signed primary zone.
+  await rest(page);
+  const dnssecTestZone = "dnssec-f20.example";
+  await ask("POST", "/zones", {
+    names: [dnssecTestZone],
+    nameservers: ["ns1.invalid."],
+    contact: "hostmaster.invalid.",
+  });
+  await goTo(page, `/zones/${dnssecTestZone}/dnssec`, `${dnssecTestZone} DNSSEC`);
+  await button(page, "Turn DNSSEC on").click();
+  await button(dialogOf(page, "Turn DNSSEC on"), "Sign the zone").click();
+  await page.getByText("Signed, waiting before showing the DS").waitFor();
+
+  const exportDnssecBtn = page.getByRole("button", { name: /^Export private key \d+$/ });
+  await exportDnssecBtn.waitFor();
+  await exportDnssecBtn.click();
+  const dnssecExpDlg = page.getByRole("dialog", {
+    name: /^Export DNSSEC private key \d+ \(dnssec-f20\.example\)$/,
+  });
+  await dnssecExpDlg.waitFor();
+  const exportPass = "real-dnssec-passphrase-123";
+  await dnssecExpDlg.getByLabel("Encryption passphrase", { exact: true }).fill(exportPass);
+  await dnssecExpDlg.getByLabel("Repeat encryption passphrase", { exact: true }).fill(exportPass);
+  await button(dnssecExpDlg, "Export private key").click();
+  await dnssecExpDlg.getByText("Copy or download this private key now").waitFor();
+  const exportedPem = await dnssecExpDlg.locator(".pem-box code").innerText();
+  if (!exportedPem.includes("ENCRYPTED") || exportedPem.length < 100) {
+    fail(`${label}: exported DNSSEC key did not return encrypted PKCS#8 PEM`);
+  }
+  await check(page, "F20 exported DNSSEC private key");
+  await button(dnssecExpDlg, "I have saved it").click();
+  await checkKept(context, page, [mine, temporary, exportPass, exportedPem], label);
+  const tempZone = await ask("GET", `/zones/${dnssecTestZone}`);
+  await ask("DELETE", `/zones/${dnssecTestZone}`, undefined, tempZone.version);
+
+  // Server TLS & ACME: generate real CSR on server and cancel it cleanly.
+  await rest(page);
+  await goTo(page, "/keys/tls", "Server TLS & ACME");
+  await check(page, "F20 Server TLS & ACME");
+  await page.getByLabel("Common name (CN)").fill("ns1.example.net");
+  await button(page, "Generate CSR").click();
+  await page.getByText("Pending CSR awaiting signed certificate").waitFor();
+  await check(page, "F20 real server pending CSR");
+  await button(page, "Cancel pending CSR").click();
+  await button(dialogOf(page, "Cancel pending CSR"), "Cancel CSR").click();
+  await page.getByText("Pending CSR cancelled and private key removed.").waitFor();
+
+  // System Keys: generate 32-byte secret and rotate master.key with force (already reauthenticated).
+  await rest(page);
+  await goTo(page, "/keys/system", "System Keys");
+  await check(page, "F20 System Keys");
+  await button(page, "Generate secret").click();
+  const genDlg = dialogOf(page, "Generated 32-byte secret");
+  await genDlg.waitFor();
+  const generatedHex = await genDlg.locator(".secret code").first().innerText();
+  await check(page, "F20 generated system secret");
+  await button(genDlg, "I have copied it").click();
+  await checkKept(context, page, [mine, temporary, generatedHex], label);
+
+  await button(page, "Rotate master key").click();
+  const rotMasterDlg = dialogOf(page, "Rotate master key");
+  await rotMasterDlg
+    .getByLabel(
+      "I understand this atomically re-encrypts all secrets on this node under the new master key",
+    )
+    .check();
+  await rotMasterDlg.getByLabel("Force rotation without recent backup").check();
+  await button(rotMasterDlg, "Rotate master key").click();
+  await page.getByText(/Master key rotated \(new fingerprint [0-9a-f]{16}\)\./).waitFor();
+  await check(page, "F20 master key rotated");
+
+  // AccountPage opt-in token scopes against real server (both manage_keys and export_private_keys).
+  await rest(page);
+  await goTo(page, "/account", "Your account");
+  await button(page, "New token").click();
+  const tokDlg = dialogOf(page, "New API token");
+  await tokDlg.getByLabel("Name", { exact: true }).fill("real-key-ops");
+  await tokDlg.getByLabel("Role").selectOption("administrator");
+  await tokDlg.getByLabel("All of yours").check();
+  await tokDlg.getByLabel("Manage private keys (manage_keys)").check();
+  await tokDlg.getByLabel("Export private keys (export_private_keys)").check();
+  await button(tokDlg, "Create token").click();
+  await button(dialogOf(page, "Token real-key-ops created"), "I have copied it").click();
+  await page.getByText("Manage keys").waitFor();
+  await page.getByText("Export private keys").waitFor();
+  await check(page, "F20 opt-in key token created");
+  await button(page, "Revoke real-key-ops").click();
+  await button(dialogOf(page, "Revoke token"), "Revoke token").click();
+  await page.getByText("Token real-key-ops revoked.").waitFor();
+}
+
 /** Runs the whole flow in a server of its own. */
 export async function realFlow(browser, prepared, theme, width) {
   const label = `real server (${theme}, ${width}px)`;
@@ -1626,6 +1818,7 @@ export async function realFlow(browser, prepared, theme, width) {
     await viewsFlow(admin);
     await recordGroupsFlow(admin);
     await tenantsRealFlow(admin);
+    await keysRealFlow(admin);
     await serversFlow(admin);
     await historyAndRestore(admin);
     await logsAndQueryLoggingFlow(admin);

@@ -22,6 +22,7 @@ import { Data, DataList } from "../ui/Data";
 import { Dialog } from "../ui/Dialog";
 import { endOfDay, expiryError, expiryHint } from "../ui/expiry";
 import { Checkbox, Radios, SelectField, TextAreaField, TextField } from "../ui/fields";
+import { Notice } from "../ui/Notice";
 import { useNotify } from "../ui/notifications";
 import { OnTheList } from "../ui/OnTheList";
 import { SecretDialog } from "../ui/SecretDialog";
@@ -154,6 +155,14 @@ export function AccountPage() {
                       )}
                     {token.capabilities != null && token.capabilities.length > 0 && (
                       <div className="muted">Capabilities: {token.capabilities.join(", ")}</div>
+                    )}
+                    {(token.manage_keys || token.export_private_keys) && (
+                      <div className="row row-note">
+                        {token.manage_keys && <Badge tone="info">Manage keys</Badge>}
+                        {token.export_private_keys && (
+                          <Badge tone="warning">Export private keys</Badge>
+                        )}
+                      </div>
                     )}
                   </Cell>
                   <Cell label="Last used">
@@ -307,6 +316,8 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
   const [recordGroupsText, setRecordGroupsText] = useState("");
   const [selectedCaps, setSelectedCaps] = useState<CapabilityName[]>([]);
   const [ruleDrafts, setRuleDrafts] = useState<RuleDraft[]>([]);
+  const [manageKeys, setManageKeys] = useState(false);
+  const [exportPrivateKeys, setExportPrivateKeys] = useState(false);
   const [expires, setExpires] = useState("");
   const [noZones, setNoZones] = useState(false);
   const [localError, setLocalError] = useState<string>();
@@ -317,6 +328,12 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
     !acmeActive &&
     scope !== "none" &&
     viewRows.some((r) => r.zone.trim() !== "" || r.views.trim() !== "");
+  const hasRules =
+    !acmeActive &&
+    scope !== "none" &&
+    ruleDrafts.some((r) => r.pattern.trim() !== "" || r.types.trim() !== "");
+  const keysBlocked =
+    role === "viewer" || scope === "none" || acmeActive || hasExplicitViews || hasRules;
 
   const typed =
     [name, zones, acmeName, recordGroupsText, expires].some((text) => text !== "") ||
@@ -327,7 +344,9 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
     scope !== "some" ||
     acmeOnly ||
     groupScope !== "default" ||
-    selectedCaps.length > 0;
+    selectedCaps.length > 0 ||
+    manageKeys ||
+    exportPrivateKeys;
   const { guard } = useUnsaved(typed || chosen ? "The new token" : undefined);
   const close = () => {
     guard(onClose);
@@ -339,6 +358,10 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
     setSelectedCaps((prev) =>
       checked ? [...new Set([...prev, cap])] : prev.filter((c) => c !== cap),
     );
+  };
+  const clearKeyScopes = () => {
+    setManageKeys(false);
+    setExportPrivateKeys(false);
   };
 
   const create = useAction(async (token: NewToken) => {
@@ -355,6 +378,8 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
     "capabilities",
     "rules",
     "acme_name",
+    "manage_keys",
+    "export_private_keys",
     "expires_at",
   ].some((f) => problem(f) !== undefined);
 
@@ -433,6 +458,8 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
             ...(!acmeActive && groupScope === "some" ? { record_groups: groupList } : {}),
             ...(effectiveCaps.length > 0 ? { capabilities: effectiveCaps } : {}),
             ...(parsedRules.rules.length > 0 ? { rules: parsedRules.rules } : {}),
+            ...(!keysBlocked && manageKeys ? { manage_keys: true } : {}),
+            ...(!keysBlocked && exportPrivateKeys ? { export_private_keys: true } : {}),
           };
           create.run(token);
         }}
@@ -451,7 +478,11 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
           value={role}
           options={allowed.map((r) => ({ value: r, label: roles[r] }))}
           onChange={(value) => {
-            setRole(value as Role);
+            const nextRole = value as Role;
+            setRole(nextRole);
+            if (nextRole === "viewer" || (nextRole === "editor" && acmeOnly)) {
+              clearKeyScopes();
+            }
           }}
           error={problem("role")}
         />
@@ -469,7 +500,10 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
           ]}
           onChange={(value) => {
             setScope(value);
-            if (value === "none" && groupScope === "default") setGroupScope("some");
+            if (value === "none") {
+              clearKeyScopes();
+              if (groupScope === "default") setGroupScope("some");
+            }
           }}
         />
         {scope === "some" && (
@@ -487,7 +521,10 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
           <AcmeFields
             acmeOnly={acmeOnly}
             acmeName={acmeName}
-            onAcmeOnly={setAcmeOnly}
+            onAcmeOnly={(checked) => {
+              setAcmeOnly(checked);
+              if (checked) clearKeyScopes();
+            }}
             onAcmeName={setAcmeName}
             error={problem("acme_name")}
           />
@@ -506,6 +543,7 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
                   placeholder="example.net"
                   value={row.zone}
                   onChange={(value) => {
+                    if (value.trim() !== "") clearKeyScopes();
                     setViewRows((prev) =>
                       prev.map((r, i) => (i === index ? { ...r, zone: value } : r)),
                     );
@@ -517,6 +555,7 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
                   placeholder="@default, corp-internal"
                   value={row.views}
                   onChange={(value) => {
+                    if (value.trim() !== "") clearKeyScopes();
                     setViewRows((prev) =>
                       prev.map((r, i) => (i === index ? { ...r, views: value } : r)),
                     );
@@ -622,11 +661,49 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
         {!acmeActive && scope !== "none" && (
           <RecordRulesEditor
             drafts={ruleDrafts}
-            onChange={setRuleDrafts}
+            onChange={(next) => {
+              setRuleDrafts(next);
+              if (next.some((r) => r.pattern.trim() !== "" || r.types.trim() !== "")) {
+                clearKeyScopes();
+              }
+            }}
             legend="Record rules (optional)"
             error={problem("rules")}
           />
         )}
+        <fieldset className="caps-grid">
+          <legend>Private key access (opt-in)</legend>
+          <Notice tone="warning" title="Sensitive key scopes are disabled by default">
+            <p>
+              Only grant these opt-in permissions to trusted automation or MCP clients (D-0071).
+              Private key export allows reading raw DNSSEC, TSIG, and server TLS private keys.
+            </p>
+          </Notice>
+          {keysBlocked && (
+            <p className="hint">
+              Unavailable for viewer or record-group-only tokens, or while ACME-only mode, explicit
+              view restrictions, or record rules are active.
+            </p>
+          )}
+          <div className="stack-tight">
+            <Checkbox
+              label="Manage private keys (manage_keys)"
+              hint="Allows creating, importing, updating, rotating, and deleting keys within this token's zones and role."
+              disabled={keysBlocked}
+              checked={!keysBlocked && manageKeys}
+              onChange={setManageKeys}
+              error={problem("manage_keys")}
+            />
+            <Checkbox
+              label="Export private keys (export_private_keys)"
+              hint="Allows exporting raw private key material via API and MCP (when mcp.key_management is full). Disabled even for administrator tokens unless checked."
+              disabled={keysBlocked}
+              checked={!keysBlocked && exportPrivateKeys}
+              onChange={setExportPrivateKeys}
+              error={problem("export_private_keys")}
+            />
+          </div>
+        </fieldset>
         <TextField
           label="Expires"
           type="date"

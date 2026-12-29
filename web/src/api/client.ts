@@ -15,6 +15,8 @@ import type {
   CloneZoneInput,
   Credentials,
   DnssecAction,
+  DnssecKeyExportRequest,
+  DnssecKeyImportRequest,
   DnssecOptions,
   GroupAttachRequest,
   GroupBatchRequest,
@@ -25,6 +27,7 @@ import type {
   GroupRole,
   GroupRRsetPutRequest,
   ImportZoneInput,
+  MasterKeyRotateRequest,
   NewBatch,
   NewCatalogMember,
   NewTenant,
@@ -37,6 +40,7 @@ import type {
   Permission,
   PermissionInput,
   Problem,
+  ReauthenticateRequest,
   RecordGroup,
   RecordGroupCreateRequest,
   RecordGroupUpdateRequest,
@@ -51,8 +55,14 @@ import type {
   TenantMemberInput,
   TenantRole,
   TenantUpdate,
+  TlsCertificateInstallRequest,
+  TlsCsrRequest,
+  TlsKeyExportRequest,
   Token,
   TsigKey,
+  TsigKeyExportRequest,
+  TsigKeyRotateRequest,
+  TsigKeyUpdateRequest,
   User,
   UserChange,
   View,
@@ -197,6 +207,15 @@ export function currentGroupPermission(error: unknown): GroupPermission | undefi
   }
   const { current } = error.problem;
   return shapes.isGroupPermission(current) ? current : undefined;
+}
+
+/** The TSIG key as it is now, when a change of it was refused because it is not as it was read. */
+export function currentTsigKey(error: unknown): TsigKey | undefined {
+  if (!(error instanceof ApiError) || !isProblem(error.problem, "version_conflict")) {
+    return undefined;
+  }
+  const { current } = error.problem;
+  return shapes.isTsigKey(current) ? current : undefined;
 }
 
 /** Message of the first error of a 422 about the given field. */
@@ -616,6 +635,11 @@ export const api = {
     return account;
   },
   logout: () => call(shapes.isNothing, "DELETE", "/session", { harmless: true, session: false }),
+  reauthenticate: (password: string) =>
+    call(shapes.isReauthenticateResponse, "POST", "/session/reauthenticate", {
+      body: { password } satisfies ReauthenticateRequest,
+      harmless: true,
+    }),
   me: (signal?: AbortSignal) => call(shapes.isAccount, "GET", "/me", signal ? { signal } : {}),
   changePassword: (change: PasswordChange) =>
     call(shapes.isAccount, "PUT", "/me/password", { body: change }),
@@ -836,6 +860,15 @@ export const api = {
     call(shapes.isDnssec, "GET", `${zonePath(zone)}/dnssec`, { signal }),
   dnssecAction: (zone: AnyText, action: DnssecAction, version: string, body: DnssecOptions = {}) =>
     call(shapes.isDnssec, "POST", `${zonePath(zone)}/dnssec/${action}`, { body, version }),
+  importDnssecKey: (zone: AnyText, version: string, body: DnssecKeyImportRequest) =>
+    call(shapes.isDnssec, "POST", `${zonePath(zone)}/dnssec/keys/import`, { body, version }),
+  exportDnssecKey: (zone: AnyText, keyId: string, body: DnssecKeyExportRequest) =>
+    call(
+      shapes.isDnssecKeyExportResponse,
+      "POST",
+      `${zonePath(zone)}/dnssec/keys/${addressPart(keyId)}/export`,
+      { body, harmless: true },
+    ),
 
   setZoneQueryLog: (zone: Zone, change: ZoneSwitchChange) =>
     call(shapes.isZone, "PUT", `${zonePath(zone.name)}/query-log`, {
@@ -896,10 +929,58 @@ export const api = {
       body: key,
       secret: "key",
     }),
+  updateTsigKey: (zone: AnyText, key: TsigKey, body: TsigKeyUpdateRequest) =>
+    call(shapes.isTsigKey, "PUT", `${zonePath(zone)}/tsig-keys/${addressPart(key.id)}`, {
+      body,
+      version: key.version,
+    }),
+  rotateTsigKey: (zone: AnyText, key: TsigKey, body: TsigKeyRotateRequest) =>
+    call(
+      shapes.isRotatedTsigKey,
+      "POST",
+      `${zonePath(zone)}/tsig-keys/${addressPart(key.id)}/rotate`,
+      {
+        body,
+        version: key.version,
+        secret: "key",
+      },
+    ),
+  exportTsigKey: (zone: AnyText, keyId: string, body: TsigKeyExportRequest) =>
+    call(
+      shapes.isTsigKeyExportResponse,
+      "POST",
+      `${zonePath(zone)}/tsig-keys/${addressPart(keyId)}/export`,
+      { body, harmless: true },
+    ),
   deleteTsigKey: (zone: AnyText, key: TsigKey) =>
     call(shapes.isNothing, "DELETE", `${zonePath(zone)}/tsig-keys/${addressPart(key.id)}`, {
       version: key.version,
     }),
+
+  keysSummary: (signal: AbortSignal) => call(shapes.isKeysSummary, "GET", "/keys", { signal }),
+  allDnssecKeys: (zone: string, cursor: string | null, signal: AbortSignal) =>
+    call(shapes.isDnssecKeyInventory, "GET", query("/keys/dnssec", { zone, cursor }), { signal }),
+  allTsigKeys: (zone: string, cursor: string | null, signal: AbortSignal) =>
+    call(shapes.isTsigKeyInventory, "GET", query("/keys/tsig", { zone, cursor }), { signal }),
+  tlsStatus: (signal: AbortSignal) => call(shapes.isTlsStatus, "GET", "/keys/tls", { signal }),
+  installTlsCertificate: (body: TlsCertificateInstallRequest) =>
+    call(shapes.isTlsCertificateInstallResponse, "PUT", "/keys/tls/certificate", { body }),
+  generateTlsCsr: (body: TlsCsrRequest) =>
+    call(shapes.isTlsCsrResponse, "POST", "/keys/tls/csr", { body }),
+  cancelTlsCsr: () => call(shapes.isNothing, "DELETE", "/keys/tls/csr"),
+  exportTlsKey: (body: TlsKeyExportRequest) =>
+    call(shapes.isTlsKeyExportResponse, "POST", "/keys/tls/export", { body, harmless: true }),
+  renewAcmeCertificate: () => call(shapes.isTlsStatus, "POST", "/keys/tls/acme/renew"),
+  rollAcmeAccountKey: () =>
+    call(shapes.isAcmeAccountRollResponse, "POST", "/keys/tls/acme/roll-account-key"),
+  systemKeysStatus: (signal: AbortSignal) =>
+    call(shapes.isSystemKeysStatus, "GET", "/keys/system", { signal }),
+  generateSystemSecret: () =>
+    call(shapes.isGeneratedSecretResponse, "POST", "/keys/system/generate-secret", {
+      harmless: true,
+    }),
+  rotateMasterKey: (body: MasterKeyRotateRequest) =>
+    call(shapes.isMasterKeyRotateResponse, "POST", "/keys/system/rotate-master-key", { body }),
 
   tokens: (cursor: string | null, signal: AbortSignal) =>
     call(shapes.isTokens, "GET", query("/tokens", { cursor }), { signal }),

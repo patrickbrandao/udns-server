@@ -146,6 +146,11 @@ describe("who each page is for", () => {
     ["viewer", "/logs/queries"],
     ["viewer", "/logs/audit"],
     ["viewer", "/logs/access"],
+    ["editor", "/keys/tls"],
+    ["editor", "/keys/system"],
+    ["viewer", "/keys/tsig"],
+    ["viewer", "/keys/tls"],
+    ["viewer", "/keys/system"],
   ] as const)("hides what the API would refuse: %s in %s", async (username, path) => {
     const { container } = await renderAs(username, path);
     await screen.findByRole("heading", { level: 1, name: "Page not found" });
@@ -169,6 +174,13 @@ describe("who each page is for", () => {
     ["editor", "/record-groups/std-site-01/zones", "std-site-01 Linked zones"],
     ["viewer", "/record-groups/std-site-01/history", "std-site-01 History"],
     ["admin", "/record-groups/std-site-01/settings", "std-site-01 Settings"],
+    ["admin", "/keys", "DNSSEC Keys"],
+    ["admin", "/keys/tsig", "TSIG Keys"],
+    ["admin", "/keys/tls", "Server TLS & ACME"],
+    ["admin", "/keys/system", "System Keys"],
+    ["editor", "/keys", "DNSSEC Keys"],
+    ["editor", "/keys/tsig", "TSIG Keys"],
+    ["viewer", "/keys", "DNSSEC Keys"],
   ] as const)("opens what the role allows: %s in %s", async (username, path, name) => {
     await renderAs(username, path);
     await screen.findByRole("heading", { level: 1, name });
@@ -185,6 +197,10 @@ describe("the section of the page", () => {
     ["/logs/Queries/", "Logged queries", "Logged queries"],
     ["/logs/Audit/", "Audit", "Audit"],
     ["/LOGS/", "Query logging and debug", "Query logging and debug"],
+    ["/KEYS/", "DNSSEC Keys", "DNSSEC Keys"],
+    ["/keys/TSIG/", "TSIG Keys", "TSIG Keys"],
+    ["/keys/TLS/", "Server TLS & ACME", "Server TLS & ACME"],
+    ["/keys/System/", "System Keys", "System Keys"],
   ])("is the one that the router opens: %s", async (path, name, tab) => {
     await renderAs("admin", path);
     await screen.findByRole("heading", { level: 1, name });

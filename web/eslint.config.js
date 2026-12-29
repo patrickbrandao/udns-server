@@ -133,6 +133,7 @@ export default defineConfig([
     files: [
       "src/ui/AccountName.tsx",
       "src/ui/CopyButton.tsx",
+      "src/ui/DownloadButton.tsx",
       "src/pages/PermissionsMatrix.tsx",
       "src/pages/RecordRulesEditor.tsx",
       "src/pages/TenantPage.tsx",
@@ -141,6 +142,7 @@ export default defineConfig([
       "src/pages/zone/SettingsPage.tsx",
       "src/pages/zone/TransfersPage.tsx",
       "src/pages/groups/GroupSettingsPage.tsx",
+      "src/pages/keys/TsigKeyDialogs.tsx",
     ],
     rules: {
       "@typescript-eslint/no-restricted-imports": [

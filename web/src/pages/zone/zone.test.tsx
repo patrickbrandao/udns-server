@@ -1794,6 +1794,10 @@ describe("history", () => {
     const session = { account: null, error: undefined, epoch: 0, expired: false };
     const actions = {
       refusals: 0,
+      reauthenticatedUntil: null,
+      isRecentlyReauthenticated: () => false,
+      markReauthenticated: vi.fn(),
+      clearReauthenticated: vi.fn(),
       setAccount: vi.fn(),
       update: vi.fn(),
       refresh: vi.fn(),

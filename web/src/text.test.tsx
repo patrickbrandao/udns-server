@@ -22,6 +22,8 @@ const codes = new Set(
     "dnssec denial next_denial next_step allowed_actions use digest dnskey record",
     "record_groups source_group merged_from group view",
     "slug tenant tenant_id views_mode default_view_role accessible_views capabilities",
+    "private_status ds_state source format sha256_fingerprint fingerprint",
+    "master_key_fingerprint account_key_thumbprint key_algorithm filename_base",
   ].flatMap((names) => names.split(" ")),
 );
 
@@ -124,6 +126,10 @@ describe("data is shown as text, never as HTML", () => {
     ["/account", 2],
     ["/tenants", 4],
     ["/tenants/acme", 4],
+    ["/keys", 4],
+    ["/keys/tsig", 2],
+    ["/keys/tls", 4],
+    ["/keys/system", 1],
     ["/users", 8],
     ["/users/editor", 4],
     ["/servers", 8],

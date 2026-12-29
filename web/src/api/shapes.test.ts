@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { scenario } from "../mock/scenario";
-import { simulatedPassword } from "../mock/state";
+import { simulatedPassword, syntheticPem } from "../mock/state";
 import { untrusted } from "../untrusted";
 import { api, ApiError, type ServerSwitchName } from "./client";
 import * as transportModule from "./transport";
@@ -35,6 +35,7 @@ async function turnOn(name: ServerSwitchName) {
 /** Every operation that answers with something, and what has to be read before it. */
 const operations: Record<string, () => Promise<() => Promise<unknown>>> = {
   login: () => Promise.resolve(() => api.login("admin", simulatedPassword)),
+  reauthenticate: () => Promise.resolve(() => api.reauthenticate(simulatedPassword)),
   me: () => Promise.resolve(() => api.me(signal)),
   changePassword: () =>
     Promise.resolve(() =>
@@ -164,6 +165,26 @@ const operations: Record<string, () => Promise<() => Promise<unknown>>> = {
     const { version } = await api.dnssec("example.org", signal);
     return () => api.dnssecAction("example.org", "confirm-ds", version);
   },
+  importDnssecKey: async () => {
+    const current = await api.dnssec("shop.example.com", signal);
+    return () =>
+      api.importDnssecKey("shop.example.com", current.version, {
+        private_key: syntheticPem(["PRIVATE", "KEY"], "MIIBshapeImportSampleKeyPayload=="),
+        mode: "import",
+        denial: "nsec3",
+      });
+  },
+  exportDnssecKey: async () => {
+    await api.reauthenticate(simulatedPassword);
+    const current = await api.dnssec(zone, signal);
+    const key = current.keys[0];
+    if (key === undefined) throw new Error("no dnssec key");
+    return () =>
+      api.exportDnssecKey(zone, key.id, {
+        format: "pkcs8_encrypted_pem",
+        passphrase: "shape-test-passphrase-123",
+      });
+  },
   setZoneQueryLog: async () => {
     const read = await api.zone(zone, signal);
     return () => api.setZoneQueryLog(read, { enabled: true, hours: 24 });
@@ -226,6 +247,60 @@ const operations: Record<string, () => Promise<() => Promise<unknown>>> = {
         expires_at: null,
       }),
     ),
+  updateTsigKey: async () => {
+    const key = first(await api.tsigKeys(zone, null, signal));
+    return () =>
+      api.updateTsigKey(zone, key, {
+        acme_only: false,
+        acme_name: null,
+        expires_at: null,
+      });
+  },
+  rotateTsigKey: async () => {
+    const key = first(await api.tsigKeys(zone, null, signal));
+    return () => api.rotateTsigKey(zone, key, { secret: null });
+  },
+  exportTsigKey: async () => {
+    await api.reauthenticate(simulatedPassword);
+    const key = first(await api.tsigKeys(zone, null, signal));
+    return () => api.exportTsigKey(zone, key.id, { format: "base64" });
+  },
+  keysSummary: () => Promise.resolve(() => api.keysSummary(signal)),
+  allDnssecKeys: () => Promise.resolve(() => api.allDnssecKeys("", null, signal)),
+  allTsigKeys: () => Promise.resolve(() => api.allTsigKeys("", null, signal)),
+  tlsStatus: () => Promise.resolve(() => api.tlsStatus(signal)),
+  installTlsCertificate: () =>
+    Promise.resolve(() =>
+      api.installTlsCertificate({
+        cert_pem: syntheticPem(["CERTIFICATE"], "MIIBshapeCertPayload=="),
+        key_pem: syntheticPem(["PRIVATE", "KEY"], "MIIBshapeTlsKeyPayload=="),
+      }),
+    ),
+  generateTlsCsr: () =>
+    Promise.resolve(() =>
+      api.generateTlsCsr({
+        common_name: "ns1.example.net",
+        sans: ["ns1.example.net"],
+        key_algorithm: "ecdsa-p256",
+      }),
+    ),
+  exportTlsKey: async () => {
+    await api.reauthenticate(simulatedPassword);
+    return () =>
+      api.exportTlsKey({
+        target: "tls",
+        format: "pkcs8_encrypted_pem",
+        passphrase: "shape-tls-passphrase-123",
+      });
+  },
+  renewAcmeCertificate: () => Promise.resolve(() => api.renewAcmeCertificate()),
+  rollAcmeAccountKey: () => Promise.resolve(() => api.rollAcmeAccountKey()),
+  systemKeysStatus: () => Promise.resolve(() => api.systemKeysStatus(signal)),
+  generateSystemSecret: () => Promise.resolve(() => api.generateSystemSecret()),
+  rotateMasterKey: async () => {
+    await api.reauthenticate(simulatedPassword);
+    return () => api.rotateMasterKey({ confirm: true, force: true });
+  },
   tokens: async () => {
     await api.createToken(newToken);
     return () => api.tokens(null, signal);
@@ -311,6 +386,7 @@ const silent: Record<string, () => Promise<() => Promise<unknown>>> = {
     const key = first(await api.tsigKeys(zone, null, signal));
     return () => api.deleteTsigKey(zone, key);
   },
+  cancelTlsCsr: () => Promise.resolve(() => api.cancelTlsCsr()),
   deleteCatalogMember: async () => {
     const { items } = await api.createZones({
       names: ["cat-del-shape.example"],
@@ -480,6 +556,26 @@ function wrongOnes(value: unknown, path: Step[], root?: unknown): unknown[] {
     return [{}, [null], true, 7];
   }
   if (key === "disabled" || key === "materialized") return [{}, [null], 7, "x", null];
+  if (
+    key === "private_status" &&
+    typeof parent === "object" &&
+    parent !== null &&
+    !("ds_state" in parent)
+  ) {
+    return [{}, [null], true, 7, "x", null];
+  }
+  if (
+    (key === "algorithm" || key === "key_bits") &&
+    typeof parent === "object" &&
+    parent !== null &&
+    "dnskey" in parent &&
+    !("ds_state" in parent)
+  ) {
+    return [{}, [null], true, "x", null];
+  }
+  if (key === "key_bits" && typeof value === "number") {
+    return [{}, [null], true, "x", [{}]];
+  }
   if (key === "accessible_group_count") return [{}, [null], true, "x", [{}], null];
   if (
     key === "tenants" ||

@@ -14,6 +14,12 @@ import { useNotify } from "../../ui/notifications";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { Time } from "../../ui/Timestamp";
 import { joined, keyOf, type Untrusted } from "../../untrusted";
+import {
+  dnssecAlgorithmLabels,
+  DnssecExportDialog,
+  DnssecImportDialog,
+  PrivateStatusBadge,
+} from "../keys/DnssecKeyDialogs";
 import { useZone } from "./context";
 
 const steps = [
@@ -104,6 +110,8 @@ export function DnssecPage() {
   const [dsTtl, setDsTtl] = useState("86400");
   const [secretMissing, setSecretMissing] = useState(false);
   const [lostPrivate, setLostPrivate] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [exportingKey, setExportingKey] = useState<DnssecKey>();
 
   const ask = (next: Question) => {
     setDenial(resource.data?.denial === "nsec3" && next.action === "set-denial" ? "nsec" : "nsec3");
@@ -131,7 +139,9 @@ export function DnssecPage() {
           : state.state === "unsigned"
             ? []
             : state.allowed_actions.filter((action) => cleanupActions.has(action));
-        const canAct = canManageDnssec && visibleActions.length > 0;
+        const canImport =
+          canManageDnssec && isPrimary && (state.state === "unsigned" || state.state === "active");
+        const canAct = canManageDnssec && (visibleActions.length > 0 || canImport);
         const canConfirm =
           question !== undefined &&
           canManageDnssec &&
@@ -149,18 +159,57 @@ export function DnssecPage() {
               </Notice>
             )}
             {canAct && (
-              <Actions state={{ ...state, allowed_actions: visibleActions }} onAsk={ask} />
+              <Actions
+                state={{ ...state, allowed_actions: visibleActions }}
+                onAsk={ask}
+                onImport={
+                  canImport
+                    ? () => {
+                        setImporting(true);
+                      }
+                    : undefined
+                }
+              />
             )}
             {state.state === "rolling" && <Steps state={state} />}
             {state.ds.length > 0 && <DsSection state={state} zone={zone.name} />}
             {state.keys.length > 0 && (
               <section aria-labelledby="keys">
                 <h2 id="keys">Keys</h2>
-                <Table label="Keys" columns={["Key tag", "State", "Created", "DNSKEY data"]}>
+                <Table
+                  label="Keys"
+                  columns={[
+                    "Key tag",
+                    "Algorithm",
+                    "State",
+                    "Private key",
+                    "Created",
+                    "DNSKEY data",
+                    ...(canManageDnssec ? ["Actions"] : []),
+                  ]}
+                >
                   {state.keys.map((key) => (
                     <Row key={`${String(key.key_tag)}-${key.dnskey}`}>
                       <HeaderCell className="code">{key.key_tag}</HeaderCell>
+                      <Cell label="Algorithm">
+                        {key.algorithm !== undefined ? (
+                          <>
+                            {key.algorithm} ({dnssecAlgorithmLabels[key.algorithm] ?? "Unknown"})
+                            {key.key_bits !== undefined && (
+                              <>
+                                {" "}
+                                <span className="muted">{key.key_bits} bits</span>
+                              </>
+                            )}
+                          </>
+                        ) : (
+                          "—"
+                        )}
+                      </Cell>
                       <Cell label="State">{keyStates[key.state]}</Cell>
+                      <Cell label="Private key">
+                        <PrivateStatusBadge status={key.private_status} />
+                      </Cell>
                       <Cell label="Created">
                         <Time value={key.created_at} />
                       </Cell>
@@ -173,6 +222,21 @@ export function DnssecPage() {
                           text={key.dnskey}
                         />
                       </Cell>
+                      {canManageDnssec && (
+                        <Cell className="cell-actions">
+                          {(key.private_status ?? "present") === "present" && (
+                            <Button
+                              small
+                              aria-label={`Export private key ${String(key.key_tag)}`}
+                              onPress={() => {
+                                setExportingKey(key);
+                              }}
+                            >
+                              Export private key
+                            </Button>
+                          )}
+                        </Cell>
+                      )}
                     </Row>
                   ))}
                 </Table>
@@ -183,6 +247,42 @@ export function DnssecPage() {
                   . Some registrars ask for the DNSKEY data of a key instead of the DS.
                 </p>
               </section>
+            )}
+            {importing && (
+              <DnssecImportDialog
+                zone={zone.name}
+                dnssecVersion={state.version}
+                dnssecState={state.state}
+                onImported={(next) => {
+                  setImporting(false);
+                  resource.replace(next);
+                  reload();
+                  notify(
+                    next.state === "active"
+                      ? "DNSSEC key imported and activated."
+                      : next.state === "rolling"
+                        ? "DNSSEC rollover key imported."
+                        : "DNSSEC key imported. Now add the DS at the registrar.",
+                  );
+                }}
+                onClose={() => {
+                  setImporting(false);
+                }}
+                onRead={() => {
+                  resource.reload();
+                  reload();
+                }}
+              />
+            )}
+            {exportingKey !== undefined && (
+              <DnssecExportDialog
+                zone={zone.name}
+                keyId={exportingKey.id}
+                keyTag={exportingKey.key_tag}
+                onClose={() => {
+                  setExportingKey(undefined);
+                }}
+              />
             )}
             {question && (
               <ConfirmDialog
@@ -533,9 +633,17 @@ function questionFor(action: DnssecAction, { state }: Dnssec): keyof typeof ques
   }
 }
 
-function Actions({ state, onAsk }: { state: Dnssec; onAsk: (question: Question) => void }) {
+function Actions({
+  state,
+  onAsk,
+  onImport,
+}: {
+  state: Dnssec;
+  onAsk: (question: Question) => void;
+  onImport?: (() => void) | undefined;
+}) {
   const available = state.allowed_actions.map((action) => questionFor(action, state));
-  if (available.length === 0) return null;
+  if (available.length === 0 && onImport === undefined) return null;
   return (
     <div className="row">
       {available.map((id, i) => (
@@ -549,6 +657,11 @@ function Actions({ state, onAsk }: { state: Dnssec; onAsk: (question: Question) 
           {questions[id].title}
         </Button>
       ))}
+      {onImport !== undefined && (
+        <Button look="plain" onPress={onImport}>
+          Import key
+        </Button>
+      )}
     </div>
   );
 }

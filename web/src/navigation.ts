@@ -17,6 +17,7 @@ export const navItems: readonly NavItem[] = [
   { label: "Zones", to: "/zones" },
   { label: "Record groups", to: "/record-groups", visible: canSeeRecordGroups },
   { label: "Tenants", to: "/tenants", visible: canSeeTenants },
+  { label: "Keys", to: "/keys" },
   { label: "Accounts", to: "/users", administrator: true },
   { label: "Servers", to: "/servers", administrator: true },
   { label: "Logs", to: "/logs", administrator: true },

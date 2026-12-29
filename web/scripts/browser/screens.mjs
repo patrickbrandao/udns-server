@@ -22,18 +22,23 @@ export const people = {
 /** Actions and pages that not everybody has, by the names of their controls. */
 const restricted = {
   administration:
-    /^(Tenants|Accounts|Servers|Logs|Query logging and debug|Logged queries|Audit|Access|Go to the accounts|See the servers|Change (query logging|debug mode))$/,
+    /^(Tenants|Accounts|Servers|Logs|Query logging and debug|Logged queries|Audit|Access|Server TLS & ACME|System Keys|Go to the accounts|See the servers|Change (query logging|debug mode))$/,
   "TSIG keys": /^TSIG keys$/,
+  "keys TSIG tab": /^TSIG Keys$/,
   settings: /^(Settings|Change it)$/,
   "create zones": /^(New zone|New reverse zone|Create (the first one|zone|\d+ zones|only .+))$/,
   "delete the zone": /^Delete zone…$/,
   "change records":
     /^(Add record set|(Edit|Delete|Select) \S+ [A-Z0-9]+|Override locally \S+ [A-Z0-9]+)$/,
   "restore records": /^(Undo this batch|Restore|Compare with now) /,
-  "change TSIG keys": /^(New key|Delete [a-z0-9-]+)$/,
+  "change TSIG keys":
+    /^(New( TSIG)? key|(Edit scope of|Rotate|Delete) [a-z0-9-]+(\.[a-z0-9-]+)*|Export (?!queries$)[a-z0-9-]+(\.[a-z0-9-]+)*)$/,
   "change views": /^(New view|(Edit|Delete) view [a-z0-9][a-z0-9_-]*)$/,
   "change DNSSEC":
-    /^(Turn DNSSEC (on|off)|Confirm (the|that)|Change the (key|proof)|Cancel the key|Keep DNSSEC on).*$/,
+    /^(Turn DNSSEC (on|off)|Confirm (the|that)|Change the (key|proof)|Cancel the key|Keep DNSSEC on|Import (DNSSEC )?key|Export (private key \d+|DNSSEC key \d+ of \S+)).*$/,
+  "manage server TLS":
+    /^(Export (TLS private|ACME account) key|Download .+ PEM|Allow expired certificate.*|Install certificate|Generate CSR|Cancel pending CSR|Complete CSR|Renew certificate|Roll ACME account key)$/,
+  "manage system keys": /^(Rotate master key|Generate secret)$/,
   "turn logs on and off": /^Turn (query logging|debug mode) (on|off)$/,
   "export queries": /^Export queries$/,
   "send notify": /^Send NOTIFY$/,
@@ -55,7 +60,7 @@ const restricted = {
 
 /** Controls for whoever sees the page: reading, moving around and the own account. */
 const free = [
-  /^(udns-server|Zones|Record groups|Sign in|Sign out|Cancel|Your account, \w+|Go to the zones|Go to record groups|Go to tenants)$/,
+  /^(udns-server|Zones|Record groups|Keys|DNSSEC Keys|Sign in|Sign out|Cancel|Your account, \w+|Go to the zones|Go to record groups|Go to tenants)$/,
   /^(Records|Views|DNSSEC|Transfers|History|Linked zones)$/,
   /^Records in [a-z0-9][a-z0-9_-]*$/,
   /^(Manage views|Switch to Default view|Show inherited)$/,
@@ -170,6 +175,28 @@ export const rules = {
   "/tenants/:tenant": {
     heading: "Tenant acme",
     ...administratorOnly(["manage tenants", "create zones"]),
+  },
+  "/keys": {
+    heading: "DNSSEC Keys",
+    administrator: ["change DNSSEC", "keys TSIG tab"],
+    editor: ["keys TSIG tab"],
+    reader: [],
+    "editor of another zone": ["keys TSIG tab"],
+  },
+  "/keys/tsig": {
+    heading: "TSIG Keys",
+    administrator: ["change TSIG keys", "keys TSIG tab"],
+    editor: ["change TSIG keys", "keys TSIG tab"],
+    reader: refused,
+    "editor of another zone": ["change TSIG keys", "keys TSIG tab"],
+  },
+  "/keys/tls": {
+    heading: "Server TLS & ACME",
+    ...administratorOnly(["keys TSIG tab", "manage server TLS"]),
+  },
+  "/keys/system": {
+    heading: "System Keys",
+    ...administratorOnly(["keys TSIG tab", "manage system keys"]),
   },
   "/account": { heading: "Your account", ...everybody([]) },
   "/password": { heading: "Change password", bare: true, ...everybody([]) },
