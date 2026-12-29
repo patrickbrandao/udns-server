@@ -1380,3 +1380,200 @@ func TestRetentionPurgeOrphanZoneViewsWithItemsRRsetsAndReserves(t *testing.T) {
 		t.Fatalf("remaining orphan view items = %d, want 0", got)
 	}
 }
+
+func TestRetentionPendingCSRFiles(t *testing.T) {
+	ctx := t.Context()
+	t0 := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
+	srv := newServer(t)
+	srv.clock = t0
+	s := srv.Store
+	dataDir := s.dir.path
+
+	outsideDir := t.TempDir()
+	outsideTarget := filepath.Join(outsideDir, "precious-key.enc")
+	if err := os.WriteFile(outsideTarget, []byte("keep-me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	veryOld := t0.Add(-60 * 24 * time.Hour)
+	if err := os.Chtimes(outsideTarget, veryOld, veryOld); err != nil {
+		t.Fatal(err)
+	}
+
+	tlsDir := filepath.Join(dataDir, "tls")
+	if err := os.MkdirAll(tlsDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	writeAt := func(path string, mt time.Time) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte("encrypted-material"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pendingKey := filepath.Join(tlsDir, "pending-csr.key.enc")
+	pendingMeta := filepath.Join(tlsDir, "pending-csr.json")
+	managedCert := filepath.Join(tlsDir, "managed.pem")
+	managedKey := filepath.Join(tlsDir, "managed.key.enc")
+	orphanTmp := filepath.Join(tlsDir, ".managed.pem.tmp.deadbeef")
+
+	writeAt(pendingKey, t0)
+	writeAt(pendingMeta, t0)
+	writeAt(managedCert, t0.Add(-120*24*time.Hour))
+	writeAt(managedKey, t0.Add(-120*24*time.Hour))
+	writeAt(orphanTmp, t0)
+
+	// 1. Before 30 days (29d 23h) and exactly at 30 days (now.Sub(mtime) == PendingCSRMaxAge):
+	// pending CSR files MUST be preserved while orphan temp file (> 24h) is purged.
+	srv.clock = t0.Add(PendingCSRMaxAge - time.Hour)
+	rep, err := s.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("Purge before 30d: %v", err)
+	}
+	if rep.PendingCSRFiles != 0 || rep.TempFiles != 1 {
+		t.Fatalf("Purge before 30d counts = (pendingCSR=%d, temp=%d), want (0, 1)", rep.PendingCSRFiles, rep.TempFiles)
+	}
+	for _, kept := range []string{pendingKey, pendingMeta, managedCert, managedKey} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Errorf("%s should be preserved before 30d (err=%v)", kept, err)
+		}
+	}
+	if _, err := os.Lstat(orphanTmp); !os.IsNotExist(err) {
+		t.Errorf("%s should have been removed as temp file (err=%v)", orphanTmp, err)
+	}
+
+	// Exactly at 30 days boundary (not strictly greater than PendingCSRMaxAge): still preserved.
+	srv.clock = t0.Add(PendingCSRMaxAge)
+	rep, err = s.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("Purge at exact 30d boundary: %v", err)
+	}
+	if rep.PendingCSRFiles != 0 {
+		t.Fatalf("Purge at exact 30d boundary removed %d files, want 0", rep.PendingCSRFiles)
+	}
+
+	// 2. Advance clock beyond 30 days: pending-csr.key.enc and pending-csr.json MUST be purged,
+	// while vital managed.pem and managed.key.enc remain untouched!
+	srv.clock = t0.Add(PendingCSRMaxAge + time.Second)
+	rep, err = s.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("Purge past 30d: %v", err)
+	}
+	if rep.PendingCSRFiles != 2 || rep.Total() < 2 {
+		t.Fatalf("Purge past 30d counts = (pendingCSR=%d, total=%d), want (2, >=2)", rep.PendingCSRFiles, rep.Total())
+	}
+	for _, gone := range []string{pendingKey, pendingMeta} {
+		if _, err := os.Lstat(gone); !os.IsNotExist(err) {
+			t.Errorf("%s should have been removed past 30d (err=%v)", gone, err)
+		}
+	}
+	for _, kept := range []string{managedCert, managedKey} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Errorf("vital TLS file %s should be preserved (err=%v)", kept, err)
+		}
+	}
+
+	// 3. Symlink files at tls/pending-csr.key.enc and tls/pending-csr.json are never followed or removed.
+	for _, link := range []string{pendingKey, pendingMeta} {
+		if err := os.Symlink(outsideTarget, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rep, err = s.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("Purge with symlink pending-csr files: %v", err)
+	}
+	if rep.PendingCSRFiles != 0 {
+		t.Fatalf("symlink pending-csr files removed %d, want 0", rep.PendingCSRFiles)
+	}
+	for _, kept := range []string{pendingKey, pendingMeta, outsideTarget} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Errorf("symlink or outside target %s unexpectedly removed (err=%v)", kept, err)
+		}
+	}
+
+	// 4. Symlink directory in place of tls/ is never followed.
+	outsidePending := filepath.Join(outsideDir, "pending-csr.key.enc")
+	writeAt(outsidePending, veryOld)
+	if err := os.RemoveAll(tlsDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, tlsDir); err != nil {
+		t.Fatal(err)
+	}
+	rep, err = s.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("Purge with symlink tls dir: %v", err)
+	}
+	if rep.PendingCSRFiles != 0 {
+		t.Fatalf("symlink tls dir removed %d pending CSR files, want 0", rep.PendingCSRFiles)
+	}
+	if _, err := os.Stat(outsidePending); err != nil {
+		t.Fatalf("outside pending-csr file removed through symlink tls dir: %v", err)
+	}
+}
+
+func TestRetentionMasterKeyTmpProtection(t *testing.T) {
+	ctx := t.Context()
+	t0 := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	srv := newServer(t)
+	srv.clock = t0
+	s := srv.Store
+	dataDir := s.dir.path
+
+	masterPath := filepath.Join(dataDir, masterKeyFile)
+	tmpPath := filepath.Join(dataDir, masterKeyFile+tmpSuffix)
+	currentKeyBytes := readFile(t, masterPath)
+
+	writeOld := func(content []byte) {
+		t.Helper()
+		writeFile(t, tmpPath, content)
+		mt := t0.Add(-48 * time.Hour)
+		if err := os.Chtimes(tmpPath, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. master.key.tmp matching server.key_check MUST be preserved by Purge even past 24h!
+	writeOld(currentKeyBytes)
+	rep, err := s.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("Purge with matching master.key.tmp: %v", err)
+	}
+	if rep.TempFiles != 0 || !exists(t, tmpPath) {
+		t.Fatalf("Purge deleted matching master.key.tmp: rep=%+v exists=%v", rep, exists(t, tmpPath))
+	}
+
+	// 2. While WritesStopped() != nil, even an unmatched master.key.tmp MUST be preserved by purgeFiles!
+	writeOld(hexKey())
+	stoppedErr := ErrWritesStopped
+	s.stopped.Store(&stoppedErr)
+	var stoppedRep RetentionReport
+	if err := s.purgeFiles(ctx, t0, RetentionOptions{TempFiles: DefaultRetentionTempFiles}, &stoppedRep); err != nil {
+		t.Fatalf("purgeFiles while stopped: %v", err)
+	}
+	if stoppedRep.TempFiles != 0 || !exists(t, tmpPath) {
+		t.Fatalf("purgeFiles deleted master.key.tmp while WritesStopped: rep=%+v exists=%v", stoppedRep, exists(t, tmpPath))
+	}
+	s.stopped.Store(nil)
+
+	// 3. Stale pre-commit master.key.tmp (mismatched key or truncated bytes) older than 24h IS purged!
+	rep, err = s.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("Purge with mismatched pre-commit master.key.tmp: %v", err)
+	}
+	if rep.TempFiles != 1 || exists(t, tmpPath) {
+		t.Fatalf("Purge did not remove stale pre-commit master.key.tmp: rep=%+v exists=%v", rep, exists(t, tmpPath))
+	}
+
+	writeOld([]byte("truncated-pre-commit"))
+	rep, err = s.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("Purge with truncated pre-commit master.key.tmp: %v", err)
+	}
+	if rep.TempFiles != 1 || exists(t, tmpPath) {
+		t.Fatalf("Purge did not remove truncated pre-commit master.key.tmp: rep=%+v exists=%v", rep, exists(t, tmpPath))
+	}
+}

@@ -27,6 +27,10 @@ const (
 	DefaultRetentionTempFiles   = 24 * time.Hour
 	DefaultRetentionIXFRMin     = 24 * time.Hour
 
+	// PendingCSRMaxAge is the fixed retention period for unconcluded pending TLS CSR
+	// private keys and metadata in <data_dir>/tls/ (specs/004, specs/020).
+	PendingCSRMaxAge = 30 * 24 * time.Hour
+
 	defaultRetentionInterval = 24 * time.Hour
 
 	// defaultAccessLogMaxRows enforces a FIFO safety cap on access_log rows without
@@ -119,13 +123,14 @@ type RetentionReport struct {
 	IXFRDiffs          int64
 	Profiles           int64
 	TempFiles          int64
+	PendingCSRFiles    int64
 }
 
 // Total returns the total number of database rows and files deleted by the purge.
 func (r RetentionReport) Total() int64 {
 	return r.HistoryBatches + r.DroppedRRsets + r.ACMEHistoryChanges +
 		r.AuditEntries + r.AccessEntries + r.SyncBatches +
-		r.Tombstones + r.Reserves + r.IXFRDiffs + r.Profiles + r.TempFiles
+		r.Tombstones + r.Reserves + r.IXFRDiffs + r.Profiles + r.TempFiles + r.PendingCSRFiles
 }
 
 type batchMeta struct {
@@ -156,7 +161,7 @@ func (s *Store) Purge(ctx context.Context, opts RetentionOptions) (RetentionRepo
 	}
 	defer done()
 
-	if err := s.purgeFiles(started, cfg, &report); err != nil {
+	if err := s.purgeFiles(ctx, started, cfg, &report); err != nil {
 		return RetentionReport{}, err
 	}
 	report.Duration = max(s.now().UTC().Sub(started), 0)
@@ -1227,7 +1232,7 @@ func isRestoreStageDir(name string) bool {
 	return strings.HasPrefix(name, restoreStagePrefix) && len(name) > len(restoreStagePrefix)
 }
 
-func (s *Store) purgeFiles(now time.Time, cfg RetentionOptions, report *RetentionReport) error {
+func (s *Store) purgeFiles(ctx context.Context, now time.Time, cfg RetentionOptions, report *RetentionReport) error {
 	profilesDeleted, err := purgeDirRegularFiles(s.dir.root, "profiles", now.Add(-cfg.Profiles), nil)
 	if err != nil {
 		return err
@@ -1241,15 +1246,24 @@ func (s *Store) purgeFiles(now time.Time, cfg RetentionOptions, report *Retentio
 	}
 	report.TempFiles += tmpSubDeleted
 
-	// Clean stale orphan temporary files (*.tmp and .*.tmp.*) in acme/, backups/, and profiles/
-	// without following symlinks or touching real account, certificate, backup, or profile files.
-	for _, subdir := range []string{"acme", "backups", "profiles"} {
+	// Clean stale orphan temporary files (*.tmp and .*.tmp.*) in acme/, backups/, profiles/, and tls/
+	// without following symlinks or touching real account, certificate, key, backup, or profile files.
+	for _, subdir := range []string{"acme", "backups", "profiles", "tls"} {
 		deleted, err := purgeDirRegularFiles(s.dir.root, subdir, tmpCutoff, isTempFileName)
 		if err != nil {
 			return err
 		}
 		report.TempFiles += deleted
 	}
+
+	// Purge unconcluded pending TLS CSR files (<data_dir>/tls/pending-csr.key.enc and
+	// <data_dir>/tls/pending-csr.json) older than PendingCSRMaxAge (30 days, specs/004, specs/020)
+	// without following symbolic links.
+	pendingCSRDeleted, err := purgePendingCSRFiles(s.dir.root, now)
+	if err != nil {
+		return err
+	}
+	report.PendingCSRFiles = pendingCSRDeleted
 
 	// Also clean stale temporary regular files and orphan .udns-restore-* staging directories
 	// directly in data_dir without following symlinks.
@@ -1289,6 +1303,16 @@ func (s *Store) purgeFiles(now time.Time, cfg RetentionOptions, report *Retentio
 			continue
 		}
 		if !info.ModTime().After(tmpCutoff) {
+			if name == masterKeyFile+tmpSuffix {
+				removed, err := s.purgeStaleMasterKeyTmp(ctx, tmpCutoff)
+				if err != nil {
+					return err
+				}
+				if removed {
+					report.TempFiles++
+				}
+				continue
+			}
 			if err := s.dir.root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return fileError("remove temporary file", err)
 			}
@@ -1298,26 +1322,77 @@ func (s *Store) purgeFiles(now time.Time, cfg RetentionOptions, report *Retentio
 	return nil
 }
 
+// purgeStaleMasterKeyTmp removes master.key.tmp only when it is a pre-commit leftover older than
+// tmpCutoff. It preserves master.key.tmp whenever writes are stopped or when the file's key
+// matches the active keyring or server.key_check in SQLite (failing closed on read errors).
+func (s *Store) purgeStaleMasterKeyTmp(ctx context.Context, tmpCutoff time.Time) (bool, error) {
+	const name = masterKeyFile + tmpSuffix
+	if s.WritesStopped() != nil {
+		return false, nil
+	}
+	var dbCheck []byte
+	if err := s.view(ctx, func(t *txn) error {
+		_, err := t.get("SELECT key_check FROM server WHERE one = 1", nil, &dbCheck)
+		return err
+	}); err != nil {
+		return false, nil
+	}
+	s.keyMu.RLock()
+	defer s.keyMu.RUnlock()
+	if s.WritesStopped() != nil {
+		return false, nil
+	}
+	if s.keys != nil && s.dir.masterKeyFileMatchesCheck(name, s.keys.check[:]) {
+		return false, nil
+	}
+	if s.dir.masterKeyFileMatchesCheck(name, dbCheck) {
+		return false, nil
+	}
+	info, err := s.dir.root.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fileError("inspect temporary file", err)
+	}
+	if !info.Mode().IsRegular() || info.ModTime().After(tmpCutoff) {
+		return false, nil
+	}
+	if err := s.dir.root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, fileError("remove temporary file", err)
+	}
+	return true, nil
+}
+
+// openSubRoot opens a non-symlink child directory inside root, returning (nil, nil) if absent or not a real directory.
+func openSubRoot(root *os.Root, subdir string) (*os.Root, error) {
+	info, err := root.Lstat(subdir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fileError("inspect "+subdir, err)
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, nil
+	}
+	sub, err := root.OpenRoot(subdir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fileError("open "+subdir, err)
+	}
+	return sub, nil
+}
+
 // purgeDirRegularFiles removes regular files older than or equal to cutoff inside subdir of root.
 // If match is non-nil, only entries where match(name) is true are considered.
 // Neither subdir nor any entry inside it is ever followed if it is a symbolic link.
 func purgeDirRegularFiles(root *os.Root, subdir string, cutoff time.Time, match func(string) bool) (int64, error) {
-	info, err := root.Lstat(subdir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, fileError("inspect "+subdir, err)
-	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return 0, nil
-	}
-	sub, err := root.OpenRoot(subdir)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return 0, nil
-		}
-		return 0, fileError("open "+subdir, err)
+	sub, err := openSubRoot(root, subdir)
+	if err != nil || sub == nil {
+		return 0, err
 	}
 	defer func() { _ = sub.Close() }()
 
@@ -1344,6 +1419,38 @@ func purgeDirRegularFiles(root *os.Root, subdir string, cutoff time.Time, match 
 		if !einfo.ModTime().After(cutoff) {
 			if err := sub.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return removed, fileError("remove "+subdir+"/"+name, err)
+			}
+			removed++
+		}
+	}
+	return removed, nil
+}
+
+// purgePendingCSRFiles removes <data_dir>/tls/pending-csr.key.enc and
+// <data_dir>/tls/pending-csr.json when their modification time exceeds PendingCSRMaxAge (30d).
+// Neither tls/ nor the files inside it are ever followed if they are symbolic links.
+func purgePendingCSRFiles(root *os.Root, now time.Time) (int64, error) {
+	sub, err := openSubRoot(root, "tls")
+	if err != nil || sub == nil {
+		return 0, err
+	}
+	defer func() { _ = sub.Close() }()
+
+	var removed int64
+	for _, name := range []string{"pending-csr.key.enc", "pending-csr.json"} {
+		einfo, err := sub.Lstat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return removed, fileError("inspect tls/"+name, err)
+		}
+		if !einfo.Mode().IsRegular() {
+			continue
+		}
+		if now.Sub(einfo.ModTime()) > PendingCSRMaxAge {
+			if err := sub.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return removed, fileError("remove tls/"+name, err)
 			}
 			removed++
 		}

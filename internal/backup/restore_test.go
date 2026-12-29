@@ -2168,3 +2168,95 @@ func TestRestoreZoneOverLegacyRRsetMetaPreservesDisabled(t *testing.T) {
 	}
 	verifyMigratedLiveZone(t, "multi-batch over legacy", liveMulti)
 }
+
+func TestBackupAndRestoreAfterMasterKeyRotationAndDNSSECImport(t *testing.T) {
+	ctx := t.Context()
+	key := testKey(t, 0x73)
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+
+	srcDir := t.TempDir()
+	src, err := store.Open(ctx, srcDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = src.Close() }()
+
+	zn := mustName(t, "imported.test.")
+	zk := store.ZoneKey(zn)
+	soa := mustRRset(t, "imported.test.", dns.TypeSOA, 300, "ns1.imported.test. hostmaster.imported.test. 0 3600 600 86400 300")
+	ns := mustRRset(t, "imported.test.", dns.TypeNS, 300, "ns1.imported.test.")
+	if _, err := src.Commit(ctx, store.Edit{
+		Author: "admin", Source: store.SourceWeb,
+		Items: []store.EditItem{
+			{Key: zk, Value: store.Value{Data: []byte(`{}`)}},
+			{Key: store.RRsetKey(zn, zn, dns.TypeSOA), Value: store.Value{RRset: soa}},
+			{Key: store.RRsetKey(zn, zn, dns.TypeNS), Value: store.Value{RRset: ns}},
+		},
+	}); err != nil {
+		t.Fatalf("seed zone: %v", err)
+	}
+
+	importedKey, err := dnssec.GenerateKeyWithAlgorithm(dnssec.AlgED25519, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer importedKey.Clear()
+	wantDS := importedKey.Public().DS(zn)
+
+	d0, err := src.DNSSEC(zk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.ChangeDNSSEC(ctx, store.DNSSECChange{
+		Author:             "admin",
+		Source:             store.SourceAPI,
+		Zone:               zk,
+		Base:               d0.Version,
+		Action:             store.ImportDNSSEC,
+		ImportedKey:        importedKey,
+		DSAlreadyPublished: true,
+	}); err != nil {
+		t.Fatalf("ImportDNSSEC: %v", err)
+	}
+
+	if _, err := src.RotateMasterKey(ctx, nil, nil); err != nil {
+		t.Fatalf("RotateMasterKey: %v", err)
+	}
+
+	blob, hdr, err := CreateBytes(ctx, src, "ns1", key, now)
+	if err != nil {
+		t.Fatalf("CreateBytes after RotateMasterKey: %v", err)
+	}
+	bakPath := filepath.Join(t.TempDir(), formatBackupFilename(hdr.CreatedAt, "ns1"))
+	if err := os.WriteFile(bakPath, blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	targetDir := t.TempDir()
+	if _, err := RestoreNewGroup(ctx, bakPath, key, targetDir, false); err != nil {
+		t.Fatalf("RestoreNewGroup: %v", err)
+	}
+	restored, err := store.Open(ctx, targetDir)
+	if err != nil {
+		t.Fatalf("Open restored store: %v", err)
+	}
+	defer func() { _ = restored.Close() }()
+
+	dAfter, err := restored.DNSSEC(zk)
+	if err != nil || dAfter.State != store.DNSSECActive || len(dAfter.Keys) != 1 {
+		t.Fatalf("restored DNSSEC = (%+v, %v), want Active with 1 key", dAfter, err)
+	}
+	meta, priv, err := restored.DNSSECKeyPrivate(ctx, zk, dAfter.Keys[0].ID)
+	if err != nil {
+		t.Fatalf("restored DNSSECKeyPrivate: %v", err)
+	}
+	defer clear(priv)
+	parsed, err := dnssec.ParsePrivateKeyWithAlgorithm(meta.Algorithm, priv.Reveal())
+	if err != nil {
+		t.Fatalf("ParsePrivateKeyWithAlgorithm: %v", err)
+	}
+	defer parsed.Clear()
+	if !bytes.Equal(parsed.Public().DS(zn), wantDS) {
+		t.Fatal("restored imported DNSSEC key DS mismatch")
+	}
+}

@@ -3,6 +3,7 @@ package store
 import (
 	"cmp"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/dnssec"
 )
 
 // What the zone has of DNSSEC (specs/006) is in several items, so that simultaneous steps in different servers
@@ -206,6 +208,79 @@ func (s *Store) DNSSEC(zone Key) (DNSSEC, error) {
 	return c.dnssec.public(), nil
 }
 
+// ZoneDNSSEC pairs a default-view zone key with its public DNSSEC state (specs/020 §2).
+type ZoneDNSSEC struct {
+	Zone   Key
+	DNSSEC DNSSEC
+}
+
+// AllDNSSEC returns the DNSSEC state of every default-view zone that currently has DNSSEC keys,
+// sorted canonically by zone name. It does not read the database and never exposes private key bytes.
+func (s *Store) AllDNSSEC() []ZoneDNSSEC {
+	var out []ZoneDNSSEC
+	for k, c := range s.copies.Load().zones {
+		if k.View != "" || len(c.dnssec.Keys) == 0 {
+			continue
+		}
+		out = append(out, ZoneDNSSEC{Zone: k, DNSSEC: c.dnssec.public()})
+	}
+	slices.SortFunc(out, func(a, b ZoneDNSSEC) int { return compareZones(a.Zone, b.Zone) })
+	return out
+}
+
+// DNSSECKeyPrivate atomically reads the metadata and decrypted private key bytes of keyID in zone
+// from a single database read snapshot (specs/020 §2). It returns ErrNotFound if the zone or key
+// does not exist, and ErrPrivateMissing if the key's private part has not arrived or was lost.
+func (s *Store) DNSSECKeyPrivate(ctx context.Context, zone Key, keyID string) (meta DNSSECKey, priv Private, err error) {
+	zone = zone.normalized()
+	if _, err := zone.check(); err != nil || zone.Kind != KindZone {
+		return DNSSECKey{}, nil, errors.Join(ErrKind, err)
+	}
+	if zone.View != "" {
+		return DNSSECKey{}, nil, errors.Join(ErrKind, ErrViewForbiddenType)
+	}
+	itemKey := Key{Kind: KindDNSSECKey, Zone: zone.Zone, ID: keyID}
+	if _, err := itemKey.check(); err != nil {
+		return DNSSECKey{}, nil, err
+	}
+	err = s.view(ctx, func(t *txn) error {
+		_, _, found, err := activeZoneState(t, zone)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("%s: %w", zone, ErrNotFound)
+		}
+		d, err := loadDNSSEC(t, zone)
+		if err != nil {
+			return err
+		}
+		i := slices.IndexFunc(d.Keys, func(k DNSSECKey) bool { return k.ID == keyID })
+		if i < 0 {
+			return fmt.Errorf("%s: %w", itemKey, ErrNotFound)
+		}
+		k := d.Keys[i]
+		meta = k
+		meta.sealed = nil
+		if k.PrivateMissing {
+			return fmt.Errorf("%s: %w", itemKey, ErrPrivateMissing)
+		}
+		if len(k.sealed) == 0 {
+			return fmt.Errorf("private part of %s was lost: %w", itemKey, ErrPrivateMissing)
+		}
+		plain, err := s.txnKeys(t).open(itemKey.privateRef(), k.sealed)
+		if err != nil {
+			return err
+		}
+		priv = Private(plain)
+		return nil
+	})
+	if err != nil {
+		return meta, nil, err
+	}
+	return meta, priv, nil
+}
+
 // public returns a copy without the private parts.
 func (d *DNSSEC) public() DNSSEC {
 	out := *d
@@ -362,8 +437,10 @@ type DNSSECAction string
 // Actions. All but the last one are of an administrator, with the names of the API.
 const (
 	EnableDNSSEC     DNSSECAction = "enable"
+	ImportDNSSEC     DNSSECAction = "import"
 	ConfirmDS        DNSSECAction = "confirm-ds"
 	RollDNSSECKey    DNSSECAction = "roll-key"
+	RollImportDNSSEC DNSSECAction = "roll_import"
 	CancelDNSSEC     DNSSECAction = "cancel"
 	DisableDNSSEC    DNSSECAction = "disable"
 	ConfirmDSRemoved DNSSECAction = "confirm-ds-removed"
@@ -397,11 +474,11 @@ func (d *DNSSEC) AlgorithmRollover() bool {
 // Allows reports whether an action applies to the state. It does not look at NotBefore.
 func (d *DNSSEC) Allows(action DNSSECAction) bool {
 	switch action {
-	case EnableDNSSEC:
+	case EnableDNSSEC, ImportDNSSEC:
 		return d.State == DNSSECUnsigned
 	case ConfirmDS:
 		return d.Step == StepPublishDS || d.Step == StepReplaceDS
-	case RollDNSSECKey:
+	case RollDNSSECKey, RollImportDNSSEC:
 		return d.State == DNSSECActive
 	case CancelDNSSEC:
 		return d.Step == StepRemoveDS || d.Step == StepReplaceDS && d.Keys[0].never()
@@ -428,6 +505,11 @@ type DNSSECChange struct {
 	// NewKey is only for EnableDNSSEC and RollDNSSECKey. It is not a pointer: fmt would write the bytes of the
 	// private part of one in an error about the verb, without asking Private.
 	NewKey NewDNSSECKey
+	// ImportedKey is a pre-existing private key supplied for ImportDNSSEC and RollImportDNSSEC (specs/020 §2).
+	ImportedKey *dnssec.PrivateKey `json:"-"`
+	// DSAlreadyPublished, when true with ImportDNSSEC, records the imported key's DS as already published
+	// at the registrar so the zone transitions directly to DNSSECActive after pre-signing (specs/020 §2).
+	DSAlreadyPublished bool
 	// Algorithm and KeyBits are optional key generation parameters used by server.Signer.Change for
 	// EnableDNSSEC and RollDNSSECKey (F12, D-0059). Zero selects the default algorithm (13 on enable,
 	// or the active key's algorithm on roll-key) and default RSA size (2048).
@@ -473,11 +555,68 @@ var (
 	ErrDNSSECState  = errors.New("the action does not apply now")
 	ErrDNSSECAction = errors.New("unknown action, or one without what it needs")
 	ErrTooManyKeys  = fmt.Errorf("the zone already has %d DNSSEC keys; wait until the old ones are deleted", MaxDNSSECKeys)
+	// ErrKeyTagCollision: a DNSSEC key with the same RFC 4034 key tag already exists in the zone.
+	ErrKeyTagCollision = errors.New("a DNSSEC key with the same key tag already exists in this zone")
 )
+
+// prepareImportedDNSSECKey validates an imported DNSSEC private key against active algorithms (D-0059)
+// and RSA bit bounds, returning a NewDNSSECKey and the caller-owned secret buffer to clear after commit.
+func prepareImportedDNSSECKey(key *dnssec.PrivateKey) (NewDNSSECKey, []byte, error) {
+	if key == nil {
+		return NewDNSSECKey{}, nil, ErrDNSSECAction
+	}
+	pub := key.Public()
+	alg := pub.Algorithm()
+	if !dnssec.SupportedAlgorithm(alg) {
+		return NewDNSSECKey{}, nil, fmt.Errorf("%w: %w", ErrDNSSECAction, dnssec.ErrUnsupportedAlgorithm)
+	}
+	pubData := pub.AppendData(nil)
+	parsedPub, err := dnssec.ParsePublicKey(pubData)
+	if err != nil {
+		return NewDNSSECKey{}, nil, fmt.Errorf("%w: %w", ErrDNSSECAction, err)
+	}
+	if dnssec.IsRSA(alg) {
+		if _, err := dnssec.ValidateKeyParams(alg, parsedPub.KeyBits()); err != nil {
+			return NewDNSSECKey{}, nil, fmt.Errorf("%w: %w", ErrDNSSECAction, err)
+		}
+	}
+	secret := key.Secret()
+	parsedPriv, err := dnssec.ParsePrivateKeyWithAlgorithm(alg, secret)
+	if err != nil {
+		clear(secret)
+		return NewDNSSECKey{}, nil, fmt.Errorf("%w: %w", ErrDNSSECAction, err)
+	}
+	defer parsedPriv.Clear()
+	if parsedPriv.Public() != parsedPub {
+		clear(secret)
+		return NewDNSSECKey{}, nil, fmt.Errorf("%w: %w", ErrDNSSECAction, dnssec.ErrPrivateKey)
+	}
+	return NewDNSSECKey{Algorithm: alg, PublicKey: pubData, Private: Private(secret)}, secret, nil
+}
+
+// dnskeyTag returns the RFC 4034 Appendix B key tag of raw DNSKEY RDATA when valid.
+func dnskeyTag(raw []byte) (uint16, bool) {
+	if pub, err := dnssec.ParsePublicKey(raw); err == nil {
+		return pub.Tag(), true
+	}
+	if len(raw) >= 5 && binary.BigEndian.Uint16(raw[0:2]) == 257 && raw[2] == 3 && raw[3] != 1 {
+		var sum uint32
+		for i, b := range raw {
+			if i%2 == 0 {
+				sum += uint32(b) << 8
+			} else {
+				sum += uint32(b)
+			}
+		}
+		sum += sum >> 16
+		return uint16(sum & 0xffff), true
+	}
+	return 0, false
+}
 
 // ChangeDNSSEC takes a step of DNSSEC in a zone. It is an edit like the others, and its errors are the ones of
 // Commit. A *ConflictError has the zone, with the index -1, when Base is not the current version; the caller reads
-// Store.DNSSEC again. The others are ErrDNSSECState, ErrDNSSECAction, ErrTooManyKeys and ErrNotFound.
+// Store.DNSSEC again. The others are ErrDNSSECState, ErrDNSSECAction, ErrTooManyKeys, ErrKeyTagCollision and ErrNotFound.
 func (s *Store) ChangeDNSSEC(ctx context.Context, c DNSSECChange) (Result, error) {
 	zone := c.Zone.normalized()
 	if _, err := zone.check(); err != nil || zone.Kind != KindZone {
@@ -486,6 +625,8 @@ func (s *Store) ChangeDNSSEC(ctx context.Context, c DNSSECChange) (Result, error
 	if zone.View != "" {
 		return Result{}, errors.Join(ErrKind, ErrViewForbiddenType)
 	}
+	var importedSecret []byte
+	defer func() { clear(importedSecret) }()
 	return s.edit(ctx, c.Author, c.Source, false, func(e *editor) ([]EditItem, error) {
 		if err := s.permitted(ctx, c.Allowed); err != nil {
 			return nil, err
@@ -499,7 +640,8 @@ func (s *Store) ChangeDNSSEC(ctx context.Context, c DNSSECChange) (Result, error
 		}
 		zd := ParseZoneData(r.value)
 		if kind := NormalizeZoneKind(zd.Kind); kind != ZoneKindPrimary &&
-			(c.Action == EnableDNSSEC || c.Action == ConfirmDS || c.Action == RollDNSSECKey || c.Action == SetDenial) {
+			(c.Action == EnableDNSSEC || c.Action == ImportDNSSEC || c.Action == ConfirmDS ||
+				c.Action == RollDNSSECKey || c.Action == RollImportDNSSEC || c.Action == SetDenial) {
 			return nil, fmt.Errorf("%s: DNSSEC %s is not allowed on %s zone: %w", zone, c.Action, kind, ErrDNSSECState)
 		}
 		d, err := loadDNSSEC(e.t, zone)
@@ -512,10 +654,21 @@ func (s *Store) ChangeDNSSEC(ctx context.Context, c DNSSECChange) (Result, error
 		if !d.Allows(c.Action) {
 			return nil, fmt.Errorf("%s: %s in the state %s, step %q: %w", zone, c.Action, d.State, d.Step, ErrDNSSECState)
 		}
-		if c.Action == EnableDNSSEC {
+		if c.Action == EnableDNSSEC || c.Action == ImportDNSSEC {
 			if zd.AutoPTR != nil && zd.AutoPTR.Enabled {
 				return nil, fmt.Errorf("%s: %w", zone, ErrAutoPTRWithDNSSEC)
 			}
+		}
+		if c.Action == RollImportDNSSEC && c.DSAlreadyPublished {
+			return nil, fmt.Errorf("%s: ds_already_published is not valid for %s: %w", zone, c.Action, ErrDNSSECAction)
+		}
+		if c.Action == ImportDNSSEC || c.Action == RollImportDNSSEC {
+			nk, secret, err := prepareImportedDNSSECKey(c.ImportedKey)
+			if err != nil {
+				return nil, err
+			}
+			importedSecret = secret
+			c.NewKey = nk
 		}
 		if c.At.IsZero() {
 			c.At = s.now()
@@ -524,7 +677,7 @@ func (s *Store) ChangeDNSSEC(ctx context.Context, c DNSSECChange) (Result, error
 		copies := s.copies.Load()
 		zcopy := copies.zones[zone] // the zone is there: nobody else writes now
 		records := zcopy.zone
-		capTTL := c.Action != EnableDNSSEC // zones with DNSSEC already serve at most maxSignedTTL
+		capTTL := c.Action != EnableDNSSEC && c.Action != ImportDNSSEC // zones with DNSSEC already serve at most maxSignedTTL
 		scanMaxTTL := func(z *dns.Zone) {
 			if z == nil {
 				return
@@ -558,7 +711,7 @@ func (s *Store) ChangeDNSSEC(ctx context.Context, c DNSSECChange) (Result, error
 			}
 		}
 		switch c.Action {
-		case EnableDNSSEC, RollDNSSECKey:
+		case EnableDNSSEC, ImportDNSSEC, RollDNSSECKey, RollImportDNSSEC:
 			c.ZoneTTL = max(c.ZoneTTL, ceilSeconds(remZone))
 		case ConfirmDSRemoved:
 			// The DNSKEY records have the TTL of the SOA one (capped when signed).
@@ -608,14 +761,21 @@ func (d *DNSSEC) edit(zone Key, c DNSSECChange, id string) (items []EditItem, er
 		put(KindDNSSEC, dnssecDenial, d.denial, denialValue{c.Denial}, nil)
 		return nil
 	}
-	newKey := func() error {
+	newKeyWithDS := func(fact DSFact) error {
 		if c.NewKey.Algorithm == 0 || len(c.NewKey.PublicKey) == 0 || len(c.NewKey.Private) == 0 {
 			return ErrDNSSECAction
 		}
 		if len(d.Keys) >= MaxDNSSECKeys {
 			return ErrTooManyKeys
 		}
-		put(KindDNSSECKey, id, Version{}, keyValue{Algorithm: c.NewKey.Algorithm, PublicKey: c.NewKey.PublicKey, Created: c.At, ZoneTTL: c.ZoneTTL},
+		if newTag, ok := dnskeyTag(c.NewKey.PublicKey); ok {
+			for i := range d.Keys {
+				if existingTag, ok := dnskeyTag(d.Keys[i].PublicKey); ok && existingTag == newTag {
+					return fmt.Errorf("key tag %d: %w", newTag, ErrKeyTagCollision)
+				}
+			}
+		}
+		put(KindDNSSECKey, id, Version{}, keyValue{Algorithm: c.NewKey.Algorithm, PublicKey: c.NewKey.PublicKey, Created: c.At, ZoneTTL: c.ZoneTTL, DS: fact},
 			c.NewKey.Private)
 		plan(id, false)
 		return nil
@@ -635,14 +795,24 @@ func (d *DNSSEC) edit(zone Key, c DNSSECChange, id string) (items []EditItem, er
 	switch c.Action {
 	case EnableDNSSEC:
 		c.Denial = cmp.Or(c.Denial, DenialNSEC3)
-		if err := newKey(); err != nil {
+		if err := newKeyWithDS(DSFact{}); err != nil {
+			return nil, err
+		}
+		err = denial()
+	case ImportDNSSEC:
+		c.Denial = cmp.Or(c.Denial, DenialNSEC3)
+		var initialDS DSFact
+		if c.DSAlreadyPublished {
+			initialDS = DSFact{State: DSPublished, At: c.At}
+		}
+		if err := newKeyWithDS(initialDS); err != nil {
 			return nil, err
 		}
 		err = denial()
 	case SetDenial:
 		err = denial()
-	case RollDNSSECKey:
-		err = newKey()
+	case RollDNSSECKey, RollImportDNSSEC:
+		err = newKeyWithDS(DSFact{})
 	case DisableDNSSEC:
 		plan(d.Keys[0].ID, true)
 	case CancelDNSSEC:

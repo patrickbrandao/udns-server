@@ -65,6 +65,7 @@ func ParseServerID(s string) (ServerID, error) {
 type Store struct {
 	dir      *folder // holds the data folder for this process
 	id       ServerID
+	keyMu    sync.RWMutex // protects keys (always acquired after s.writer when both are held)
 	keys     *keyring
 	warnings []string
 
@@ -73,6 +74,7 @@ type Store struct {
 	now                     func() time.Time
 	running                 func() time.Duration
 	accept                  func(Key, RawRRset) (dns.RRset, error)
+	replaceMasterKey        func(tmp, dst string) error
 	maxReserve              int
 	signLimit               time.Duration
 	snapshotBudget          int
@@ -412,7 +414,7 @@ func (s *Store) loadServer(ctx context.Context, db *sql.DB) (bool, error) {
 	if err := s.useKey(master, opened); err != nil {
 		return false, err
 	}
-	switch err := s.keys.verify(check); {
+	switch err := s.currentKeys().verify(check); {
 	case errors.Is(err, ErrKeyMismatch):
 		return false, fmt.Errorf("%w: %s belongs to another database; restore the key file that goes with %s. "+
 			"The database is not damaged, and no data was changed", err, masterKeyFile, databaseFile)
@@ -445,14 +447,35 @@ func (s *Store) obtainKey(version int) error {
 	return s.useKey(master, opened)
 }
 
-func (s *Store) useKey(master []byte, opened bool) (err error) {
+func (s *Store) useKey(master []byte, opened bool) error {
 	defer clear(master)
 	if opened {
 		s.warn("%s could be read by other users; its mode is now 0600. If someone may have read it, "+
 			"replace the secrets of this server", masterKeyFile)
 	}
-	s.keys, err = newKeyring(master)
-	return err
+	kr, err := newKeyring(master)
+	if err != nil {
+		return err
+	}
+	s.keyMu.Lock()
+	s.keys = kr
+	s.keyMu.Unlock()
+	return nil
+}
+
+// currentKeys returns the active keyring under s.keyMu.RLock().
+func (s *Store) currentKeys() *keyring {
+	s.keyMu.RLock()
+	defer s.keyMu.RUnlock()
+	return s.keys
+}
+
+// txnKeys returns the keyring bound to t, falling back to the store's current keyring.
+func (s *Store) txnKeys(t *txn) *keyring {
+	if t != nil && t.keys != nil {
+		return t.keys
+	}
+	return s.currentKeys()
 }
 
 // createServer draws the identity of a new server and ties the database to the master key.
@@ -462,8 +485,9 @@ func (s *Store) createServer(ctx context.Context) error {
 		_, _ = rand.Read(identity) // never fails: the program ends if the system has no random source
 		s.id = ServerID(binary.BigEndian.Uint64(identity))
 	}
+	check := s.currentKeys().check
 	return s.write(ctx, func(t *txn) error {
-		_, err := t.exec("INSERT INTO server (one, identity, key_check) VALUES (1, ?, ?)", identity, s.keys.check[:])
+		_, err := t.exec("INSERT INTO server (one, identity, key_check) VALUES (1, ?, ?)", identity, check[:])
 		return err
 	})
 }
@@ -708,7 +732,7 @@ func (s *Store) view(ctx context.Context, fn func(*txn) error) error {
 		return err
 	}
 	defer done()
-	return view(ctx, s.reader, s.inTurn(fn))
+	return s.viewTx(ctx, s.inTurn(fn))
 }
 
 // inTurn makes fn wait for its turn. A transaction at work keeps a processor busy, and Go gives none the preference: an
@@ -771,7 +795,13 @@ func (s *Store) rehearse(ctx context.Context, fn func(*txn) error) error {
 		return err
 	}
 	defer done()
-	return transact(ctx, s.writer, s.WritesStopped, s.inTurn(fn), func(*sql.Tx) error { return nil })
+	return transactWith(ctx, s.writer, s.WritesStopped, func(own context.Context, conn *sql.Conn) (*keyring, *sql.Tx, error) {
+		tx, err := conn.BeginTx(own, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		return s.currentKeys(), tx, nil
+	}, s.inTurn(fn), func(*sql.Tx) error { return nil })
 }
 
 // WALCheckpoint runs a SQLite WAL truncate checkpoint on the writer connection and reports

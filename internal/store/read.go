@@ -128,7 +128,7 @@ func (s *Store) Private(ctx context.Context, k Key) (private Private, err error)
 			return fmt.Errorf("%s: %w", k, ErrPrivateMissing)
 		}
 		if r.private != nil {
-			private, err = s.keys.open(k.privateRef(), r.private)
+			private, err = s.txnKeys(t).open(k.privateRef(), r.private)
 		}
 		return err
 	})
@@ -999,7 +999,7 @@ func (s *Store) readBatch(a *applier, version Version) (b Batch, err error) {
 		}
 		if private != nil {
 			c.PrivateOmitted = false
-			if c.Private, err = s.keys.open(c.Key.privateRef(), private); err != nil {
+			if c.Private, err = a.keys.open(c.Key.privateRef(), private); err != nil {
 				return Batch{}, err
 			}
 		}

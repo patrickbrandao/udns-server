@@ -407,7 +407,7 @@ type displaced struct {
 }
 
 func (s *Store) newApplier(t *txn, version Version) *applier {
-	return &applier{t: t, keys: s.keys, version: version, maxReserve: s.maxReserve,
+	return &applier{t: t, keys: s.txnKeys(t), version: version, maxReserve: s.maxReserve,
 		hasRRsetMeta: s.hasRRsetMeta, hasRecordGroups: s.hasRecordGroups,
 		owners: map[Key]*row{}, names: map[Key]struct{}{}, seen: map[Key]struct{}{}, voided: map[Key]struct{}{}}
 }

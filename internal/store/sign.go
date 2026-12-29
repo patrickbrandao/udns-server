@@ -131,7 +131,7 @@ func (s *Store) signZone(ctx context.Context, signer Signer, z renewedZone) erro
 	if signer == nil || len(after.dnssec.Keys) == 0 {
 		return nil
 	}
-	in := ZoneToSign{Key: z.key, Zone: after.zone, DNSSEC: after.dnssec, Whole: true, Weighted: orderedWeightedPools(after.weighted), keys: s.keys}
+	in := ZoneToSign{Key: z.key, Zone: after.zone, DNSSEC: after.dnssec, Whole: true, Weighted: orderedWeightedPools(after.weighted), keys: s.currentKeys()}
 	if z.before != nil && z.before.signed {
 		in.Signed, in.Before = z.before.served, z.before.signedAs
 		if in.Whole = z.whole || z.before.notSigned != nil; !in.Whole {

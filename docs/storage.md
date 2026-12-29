@@ -17,6 +17,8 @@ accounts and group membership.
 | `master.key` | master key: 64 hexadecimal digits and a line feed |
 | `udns.sock` | local administration socket for [CLI](cli.md) commands (`status`, `healthcheck`, `admin reset-password`, `server remove`, `query-log`, `debug`, `backup create`, `backup restore --zone`, `zone import`, `zone export`, `zone mem`, `zone resync`, `zone notify`), only while the server runs; not part of a backup |
 | `udns.db.schema-<n>` | copy of the database made before a migration from schema version `n` |
+| `tls/managed.pem`, `tls/managed.key.enc` | server-local managed TLS certificate chain and private key encrypted under `master.key` (`SealLocal`/`OpenLocal`); vital until replaced or removed |
+| `tls/pending-csr.key.enc`, `tls/pending-csr.json` | server-local pending CSR private key (encrypted under `master.key`) and CSR metadata; removed on completion/cancellation or after 30 days by the daily purge |
 
 All of them belong to the service user, with mode 0600. When the server starts and finds one of them open to other
 users, it sets the mode to 0600 and reports a warning. `udns.db` and `master.key` may not be symbolic links; the data
@@ -374,15 +376,45 @@ If `udns.db` is missing or empty and `udns.db-wal` is there, the server refuses 
 
 ## Master key
 
-Secrets in the database (DNSSEC and TSIG keys, hashes of passwords and tokens) are encrypted with AES-256-GCM and a key
-derived from `master.key`, which is drawn on the first start. A copy of the database without `master.key` reveals none
-of them; it does show everything else, such as zones and account names.
+Secrets in the database (DNSSEC and TSIG keys, hashes of passwords and tokens) and server-local managed TLS private
+keys (`tls/managed.key.enc`, `tls/pending-csr.key.enc`, sealed via `SealLocal` / `OpenLocal`) are encrypted with
+AES-256-GCM and a key derived from `master.key`, which is drawn on the first start. A copy of the database or `tls/`
+folder without `master.key` reveals none of them; the database still shows non-secret metadata such as zones and account
+names.
 
-Each encrypted secret is tied to its item: copied to another item, it does not open.
+Each encrypted secret is tied to its item (or local file purpose via AAD): copied to another item or purpose, it does
+not open.
 
-Keep a copy of `master.key` apart from the copies of the database: without it, the secrets are lost. The server never
-replaces the key of a database that has data. It refuses to start, changes neither `udns.db` nor `udns.db-wal`, and says
-which case it is.
+### Status and atomic rotation
+
+`Store.MasterKeyStatus` reports non-sensitive metadata about the active master key:
+
+- `Fingerprint`: the first 16 lowercase hexadecimal digits of `SHA-256(key_check)`, derived solely from the database
+  verifier and never from the raw key bytes;
+- `RotatedAt`: the UTC modification time of `master.key` on disk;
+- `EncryptedSecrets`: the total number of rows with `private IS NOT NULL` across the `item` and `reserve` tables.
+
+`Store.RotateMasterKey` rotates `master.key` locally and atomically without blocking DNS queries:
+
+1. Accepts a caller-supplied 32-byte key (rejecting invalid sizes or the current key with `ErrKeyInvalid`) or generates
+   32 random bytes with `crypto/rand`.
+2. Inside an exclusive SQLite write transaction and keyring lock, decrypts every encrypted secret in `item` and
+   `reserve` with the old key, re-encrypts it with the new key (immediately zeroing each plaintext buffer with `clear()`),
+   and updates `server.key_check`.
+3. Writes `master.key.tmp` (mode `0600` + `fsync`, removing any stale pre-commit leftover whose key does not match the
+   current `server.key_check`), runs the optional two-phase local re-encryption callback (`prepare` -> `commit` /
+   `abort`) to stage re-encrypted `tls/managed.key.enc` and `tls/pending-csr.key.enc` temporary files without
+   overwriting live files, commits the SQLite transaction, swaps the active keyring and in-memory sealed DNSSEC copies,
+   atomically renames `master.key.tmp` over `master.key` (plus directory `fsync`), invokes `commit()` to activate the
+   prepared local files, and clears all temporary key buffers (`D-0064`). Any error or cancellation before SQLite
+   commit calls `abort()` to discard staged local temporary files, rolls back SQLite cleanly, and removes
+   `master.key.tmp`. If the post-commit rename of `master.key.tmp` fails, in-memory state and local files remain
+   coherent with the committed database, `master.key.tmp` is preserved on disk holding the committed key, and further
+   writes are stopped (`ErrWritesStopped`) until recovery.
+
+Keep an up-to-date backup of `master.key` apart from copies of the database (and refresh that copy after every
+rotation): without it, the secrets are lost. On startup, the server never replaces the key of a database that has data.
+It refuses to start, changes neither `udns.db` nor `udns.db-wal`, and says which case it is.
 
 | Message | What to do |
 |---|---|
@@ -471,4 +503,5 @@ Each server runs a local retention purge once per day at a startup-drawn random 
 | Local IXFR diff history (`local_ixfr_diff`) | `max(SOA.Refresh + SOA.Retry + 300s, retention.ixfr_min)` (`retention.ixfr_min` default `24h`) | Local only |
 | Sync batches, deletion markers (tombstones) and reserves | 7 days (`retention.sync_min`) | Only removed after all active peers in `KindServer` confirm (and reserves never outlive their owner's deletion marker) |
 | Diagnostic profiles (`profiles/`) | 7 days (`retention.profiles`) | Regular files only; symbolic links are never followed |
-| Temporary files (`tmp/`, `profiles/`, `acme/`, `backups/` and `data_dir` root; `*.tmp` and `.*.tmp.*`) | 24 hours (fixed) | Regular files only; symbolic links are never followed |
+| Pending TLS CSR files (`tls/pending-csr.key.enc`, `tls/pending-csr.json`) | 30 days (fixed, `PendingCSRMaxAge`) | Regular files only (`now - mtime > 30d`); symbolic links are never followed; `tls/managed.pem` and `tls/managed.key.enc` are vital and never purged |
+| Temporary files (`tmp/`, `profiles/`, `acme/`, `backups/`, `tls/` and `data_dir` root; `*.tmp` and `.*.tmp.*`) | 24 hours (fixed) | Regular files only; symbolic links are never followed; `master.key.tmp` is preserved whenever writes are stopped or its key matches `server.key_check` |

@@ -60,6 +60,7 @@ func openPool(path string, conns int, writer bool) (*sql.DB, error) {
 type txn struct {
 	ctx    context.Context
 	tx     *sql.Tx
+	keys   *keyring
 	failed error
 	// statements has the queries already run. From the second time on, each one is kept
 	// prepared until the transaction ends: reading its text takes as long as running it.
@@ -172,11 +173,36 @@ func view(ctx context.Context, db *sql.DB, fn func(*txn) error) error {
 	return transact(ctx, db, func() error { return nil }, fn, func(*sql.Tx) error { return nil })
 }
 
+// viewTx runs fn in a read transaction whose WAL snapshot is bound atomically to the active
+// keyring under s.keyMu.RLock(), so concurrent RotateMasterKey never causes a key/snapshot mismatch.
+func (s *Store) viewTx(ctx context.Context, fn func(*txn) error) error {
+	return transactWith(ctx, s.reader, func() error { return nil }, func(own context.Context, conn *sql.Conn) (*keyring, *sql.Tx, error) {
+		s.keyMu.RLock()
+		defer s.keyMu.RUnlock()
+		tx, err := conn.BeginTx(own, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		var dummy int
+		if qerr := tx.QueryRowContext(own, "SELECT 1 FROM sqlite_master LIMIT 1").Scan(&dummy); qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+			_ = tx.Rollback()
+			return nil, nil, qerr
+		}
+		return s.keys, tx, nil
+	}, fn, func(*sql.Tx) error { return nil })
+}
+
 // write runs fn in a transaction and commits it. When it returns nil, all the changes are on
 // disk. When it returns an error, none of them is visible, and none will be after a restart,
 // except when the error wraps ErrCommitUnknown: then they may come back, always all together.
 func (s *Store) write(ctx context.Context, fn func(*txn) error) error {
-	return transact(ctx, s.writer, s.WritesStopped, fn, func(tx *sql.Tx) error {
+	return transactWith(ctx, s.writer, s.WritesStopped, func(own context.Context, conn *sql.Conn) (*keyring, *sql.Tx, error) {
+		tx, err := conn.BeginTx(own, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		return s.currentKeys(), tx, nil
+	}, fn, func(tx *sql.Tx) error {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("undone before the commit: %w", err)
 		}
@@ -216,6 +242,17 @@ func (s *Store) commit(tx *sql.Tx) error {
 // does not say why; and the driver would give the error of ctx in place of the one of a commit that
 // failed meanwhile.
 func transact(ctx context.Context, db *sql.DB, ready func() error, fn func(*txn) error, commit func(*sql.Tx) error) error {
+	return transactWith(ctx, db, ready, nil, fn, commit)
+}
+
+func transactWith(
+	ctx context.Context,
+	db *sql.DB,
+	ready func() error,
+	begin func(own context.Context, conn *sql.Conn) (*keyring, *sql.Tx, error),
+	fn func(*txn) error,
+	commit func(*sql.Tx) error,
+) error {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return dbError("connect to the database", err)
@@ -228,7 +265,13 @@ func transact(ctx context.Context, db *sql.DB, ready func() error, fn func(*txn)
 	own, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel() // after the transaction ended
 	unlink := context.AfterFunc(ctx, cancel)
-	tx, err := conn.BeginTx(own, nil)
+	var keys *keyring
+	var tx *sql.Tx
+	if begin != nil {
+		keys, tx, err = begin(own, conn)
+	} else {
+		tx, err = conn.BeginTx(own, nil)
+	}
 	if !unlink() && (err == nil || errors.Is(err, context.Canceled)) {
 		if err == nil { // ctx ended right after it began
 			_ = tx.Rollback()
@@ -242,7 +285,7 @@ func transact(ctx context.Context, db *sql.DB, ready func() error, fn func(*txn)
 	// SQLite roll back by itself, it fails, with nothing left to undo.
 	defer func() { _ = tx.Rollback() }()
 
-	t := &txn{ctx: ctx, tx: tx}
+	t := &txn{ctx: ctx, tx: tx, keys: keys}
 	if err := fn(t); err != nil {
 		return err
 	}

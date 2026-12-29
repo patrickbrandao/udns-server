@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/dnssec"
 )
 
 var testZoneKey = ZoneKey(name(testZone))
@@ -1021,5 +1022,475 @@ func TestDNSSECPlanVersion(t *testing.T) {
 	}
 	if sz.DNSSEC.PlanVersion() != canceled.PlanVersion() {
 		t.Fatalf("SecureZone PlanVersion = %v, want %v", sz.DNSSEC.PlanVersion(), canceled.PlanVersion())
+	}
+}
+
+func TestDNSSECImportAndRollImport(t *testing.T) {
+	ctx := t.Context()
+	s := newServer(t)
+	s.commit(t, newZone(testZone, rr(testZone, "www", dns.TypeA, "192.0.2.1"))...)
+	// Also create a second zone and a named view to verify AllDNSSEC filtering & ordering.
+	z2 := ZoneKey(name("alpha.test."))
+	s.commit(t, newZone("alpha.test.", rr("alpha.test.", "www", dns.TypeA, "192.0.2.2"))...)
+	s.commit(t, EditItem{Key: ZoneViewKey(testZoneKey.Zone, "eu"), Value: Value{Data: []byte(`{"priority":10,"networks":["192.0.2.0/24"]}`)}})
+
+	var signedZones []Key
+	var sawKeyTags []uint16
+	if _, err := s.SetSigner(ctx, func(_ context.Context, z ZoneToSign) (*dns.Zone, error) {
+		signedZones = append(signedZones, z.Key)
+		for _, k := range z.DNSSEC.Keys {
+			priv, err := z.Private(k.ID)
+			if err != nil {
+				return nil, err
+			}
+			parsed, err := dnssec.ParsePrivateKeyWithAlgorithm(k.Algorithm, priv.Reveal())
+			clear(priv)
+			if err != nil {
+				return nil, err
+			}
+			sawKeyTags = append(sawKeyTags, parsed.Public().Tag())
+			parsed.Clear()
+		}
+		return z.Zone, nil
+	}); err != nil {
+		t.Fatalf("SetSigner: %v", err)
+	}
+
+	// 1. ImportDNSSEC with DSAlreadyPublished=false enters DNSSECAwaitingDS (StepPublishDS).
+	k1, err := dnssec.GenerateKeyWithAlgorithm(dnssec.AlgECDSAP256SHA256, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k1.Clear()
+
+	d0, err := s.DNSSEC(testZoneKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !d0.Allows(ImportDNSSEC) || d0.Allows(RollImportDNSSEC) {
+		t.Fatalf("unsigned Allows(import)=%v Allows(roll_import)=%v, want true/false", d0.Allows(ImportDNSSEC), d0.Allows(RollImportDNSSEC))
+	}
+	at1 := testStart.Add(time.Minute)
+	if _, err := s.ChangeDNSSEC(ctx, DNSSECChange{
+		Author:      "ana",
+		Source:      SourceWeb,
+		Zone:        testZoneKey,
+		Base:        d0.Version,
+		Action:      ImportDNSSEC,
+		At:          at1,
+		ImportedKey: k1,
+	}); err != nil {
+		t.Fatalf("ImportDNSSEC(DSAlreadyPublished=false): %v", err)
+	}
+	d1 := s.dnssec(t)
+	if d1.State != DNSSECAwaitingDS || d1.Step != StepPublishDS || d1.Denial != DenialNSEC3 || len(d1.Keys) != 1 {
+		t.Fatalf("unexpected state after ImportDNSSEC(false): %+v", d1)
+	}
+	if d1.Keys[0].Algorithm != dnssec.AlgECDSAP256SHA256 || d1.Keys[0].PrivateMissing || d1.Keys[0].PrivateLost {
+		t.Fatalf("unexpected key metadata: %+v", d1.Keys[0])
+	}
+	if !slices.Contains(sawKeyTags, k1.Public().Tag()) {
+		t.Fatalf("signer did not observe imported key tag %d (saw %v)", k1.Public().Tag(), sawKeyTags)
+	}
+	// Verify DNSSECKeyPrivate returns exact metadata + decrypted key matching k1.
+	meta1, priv1, err := s.DNSSECKeyPrivate(ctx, testZoneKey, d1.Keys[0].ID)
+	if err != nil {
+		t.Fatalf("DNSSECKeyPrivate: %v", err)
+	}
+	defer clear(priv1)
+	if meta1.ID != d1.Keys[0].ID || meta1.Role != KeyActive || meta1.sealed != nil || meta1.PrivateMissing {
+		t.Fatalf("unexpected meta1: %+v", meta1)
+	}
+	parsed1, err := dnssec.ParsePrivateKeyWithAlgorithm(meta1.Algorithm, priv1.Reveal())
+	if err != nil {
+		t.Fatalf("ParsePrivateKeyWithAlgorithm: %v", err)
+	}
+	defer parsed1.Clear()
+	if parsed1.Public() != k1.Public() {
+		t.Fatalf("re-parsed public key mismatch: got %v, want %v", parsed1.Public(), k1.Public())
+	}
+
+	// 2. ImportDNSSEC with DSAlreadyPublished=true enters DNSSECActive directly with DenialNSEC.
+	k2, err := dnssec.GenerateKeyWithAlgorithm(dnssec.AlgED25519, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k2.Clear()
+
+	d2Init, err := s.DNSSEC(z2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at2 := testStart.Add(2 * time.Minute)
+	if _, err := s.ChangeDNSSEC(ctx, DNSSECChange{
+		Author:             "ana",
+		Source:             SourceAPI,
+		Zone:               z2,
+		Base:               d2Init.Version,
+		Action:             ImportDNSSEC,
+		At:                 at2,
+		Denial:             DenialNSEC,
+		ImportedKey:        k2,
+		DSAlreadyPublished: true,
+	}); err != nil {
+		t.Fatalf("ImportDNSSEC(DSAlreadyPublished=true): %v", err)
+	}
+	d2, err := s.DNSSEC(z2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d2.State != DNSSECActive || d2.Step != StepNone || !d2.NotBefore.IsZero() || d2.Denial != DenialNSEC || len(d2.Keys) != 1 {
+		t.Fatalf("unexpected state after ImportDNSSEC(true): %+v", d2)
+	}
+	if d2.Keys[0].DS.State != DSPublished || !d2.Keys[0].DS.At.Equal(at2) || d2.Keys[0].Role != KeyActive {
+		t.Fatalf("unexpected DS fact after ImportDNSSEC(true): %+v", d2.Keys[0])
+	}
+	if !d2.Allows(RollImportDNSSEC) || d2.Allows(ImportDNSSEC) {
+		t.Fatalf("active Allows(roll_import)=%v Allows(import)=%v, want true/false", d2.Allows(RollImportDNSSEC), d2.Allows(ImportDNSSEC))
+	}
+
+	// Verify AllDNSSEC returns both default-view zones sorted in canonical DNS order (.com before .test), excluding named views.
+	all := s.AllDNSSEC()
+	if len(all) != 2 || all[0].Zone != testZoneKey || all[1].Zone != z2 {
+		t.Fatalf("AllDNSSEC = %+v, want [%s, %s]", all, testZoneKey, z2)
+	}
+	for _, entry := range all {
+		for _, k := range entry.DNSSEC.Keys {
+			if k.sealed != nil {
+				t.Fatalf("AllDNSSEC leaked sealed bytes on %s key %s", entry.Zone, k.ID)
+			}
+		}
+	}
+
+	// Verify P2P sync (D-0034) and snapshot sync propagate DSAlreadyPublished=true cleanly.
+	peer := newServer(t)
+	peer.pull(t, s)
+	pd2, err := peer.DNSSEC(z2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pd2.State != DNSSECActive || pd2.Denial != DenialNSEC || len(pd2.Keys) != 1 || pd2.Keys[0].DS.State != DSPublished {
+		t.Fatalf("peer state after P2P sync mismatch: %+v", pd2)
+	}
+	_, ppriv2, err := peer.DNSSECKeyPrivate(ctx, z2, pd2.Keys[0].ID)
+	if err != nil {
+		t.Fatalf("peer DNSSECKeyPrivate: %v", err)
+	}
+	defer clear(ppriv2)
+	k2Sec := k2.Secret()
+	defer clear(k2Sec)
+	if string(ppriv2.Reveal()) != string(k2Sec) {
+		t.Fatal("peer decrypted imported key mismatch")
+	}
+
+	// 3. RollImportDNSSEC: key_tag collision against active key returns ErrKeyTagCollision.
+	if _, err := s.ChangeDNSSEC(ctx, DNSSECChange{
+		Author:      "ana",
+		Source:      SourceAPI,
+		Zone:        z2,
+		Base:        d2.Version,
+		Action:      RollImportDNSSEC,
+		ImportedKey: k2, // exact same key -> guaranteed key_tag collision
+	}); !errors.Is(err, ErrKeyTagCollision) {
+		t.Fatalf("RollImportDNSSEC colliding active key = %v, want ErrKeyTagCollision", err)
+	}
+
+	// 4. RollImportDNSSEC with a fresh ECDSA P-384 key triggers algorithm rollover.
+	k3, err := dnssec.GenerateKeyWithAlgorithm(dnssec.AlgECDSAP384SHA384, 0, k2.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k3.Clear()
+	if _, err := s.ChangeDNSSEC(ctx, DNSSECChange{
+		Author:      "ana",
+		Source:      SourceAPI,
+		Zone:        z2,
+		Base:        d2.Version,
+		Action:      RollImportDNSSEC,
+		ImportedKey: k3,
+	}); err != nil {
+		t.Fatalf("RollImportDNSSEC: %v", err)
+	}
+	d2Roll, err := s.DNSSEC(z2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d2Roll.State != DNSSECRolling || d2Roll.Step != StepReplaceDS || len(d2Roll.Keys) != 2 || !d2Roll.AlgorithmRollover() {
+		t.Fatalf("unexpected state after RollImportDNSSEC: %+v", d2Roll)
+	}
+	if d2Roll.Keys[0].Role != KeyIncoming || d2Roll.Keys[1].Role != KeyOutgoing {
+		t.Fatalf("unexpected key roles after RollImportDNSSEC: %+v", d2Roll.Keys)
+	}
+
+	// Cancel rollover so k3 becomes KeySpare, then verify RollImportDNSSEC rejects key_tag collision with KeySpare too!
+	if _, err := s.ChangeDNSSEC(ctx, DNSSECChange{
+		Author: "ana",
+		Source: SourceAPI,
+		Zone:   z2,
+		Base:   d2Roll.Version,
+		Action: CancelDNSSEC,
+	}); err != nil {
+		t.Fatalf("CancelDNSSEC: %v", err)
+	}
+	d2Spare, err := s.DNSSEC(z2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ChangeDNSSEC(ctx, DNSSECChange{
+		Author:      "ana",
+		Source:      SourceAPI,
+		Zone:        z2,
+		Base:        d2Spare.Version,
+		Action:      RollImportDNSSEC,
+		ImportedKey: k3, // collides with KeySpare k3
+	}); !errors.Is(err, ErrKeyTagCollision) {
+		t.Fatalf("RollImportDNSSEC colliding spare key = %v, want ErrKeyTagCollision", err)
+	}
+
+	// Also verify Ed448 and RSA-2048 active D-0059 algorithms work on ImportDNSSEC.
+	for _, tc := range []struct {
+		zone string
+		alg  uint8
+		bits int
+	}{
+		{"ed448.test.", dnssec.AlgED448, 0},
+		{"rsa2048.test.", dnssec.AlgRSASHA256, 2048},
+	} {
+		zk := ZoneKey(name(tc.zone))
+		s.commit(t, newZone(tc.zone, rr(tc.zone, "www", dns.TypeA, "192.0.2.9"))...)
+		k, err := dnssec.GenerateKeyWithAlgorithm(tc.alg, tc.bits)
+		if err != nil {
+			t.Fatalf("GenerateKey(%d): %v", tc.alg, err)
+		}
+		dInit, _ := s.DNSSEC(zk)
+		if _, err := s.ChangeDNSSEC(ctx, DNSSECChange{
+			Author:             "ana",
+			Source:             SourceWeb,
+			Zone:               zk,
+			Base:               dInit.Version,
+			Action:             ImportDNSSEC,
+			ImportedKey:        k,
+			DSAlreadyPublished: true,
+		}); err != nil {
+			k.Clear()
+			t.Fatalf("ImportDNSSEC(alg=%d): %v", tc.alg, err)
+		}
+		k.Clear()
+		dGot, _ := s.DNSSEC(zk)
+		if dGot.State != DNSSECActive || len(dGot.Keys) != 1 || dGot.Keys[0].Algorithm != tc.alg {
+			t.Fatalf("alg=%d state=%+v", tc.alg, dGot)
+		}
+	}
+}
+
+func TestDNSSECImportValidationAndErrors(t *testing.T) {
+	ctx := t.Context()
+	s := newServer(t)
+	s.commit(t, newZone(testZone, rr(testZone, "www", dns.TypeA, "192.0.2.1"))...)
+
+	kValid, err := dnssec.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kValid.Clear()
+
+	// Cleared ECDSA and Ed25519 keys must be rejected without panicking.
+	kClearedEC, err := dnssec.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	kClearedEC.Clear()
+	kClearedEd, err := dnssec.GenerateKeyWithAlgorithm(dnssec.AlgED25519, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kClearedEd.Clear()
+
+	d0, _ := s.DNSSEC(testZoneKey)
+	for what, change := range map[string]struct {
+		c    DNSSECChange
+		want error
+	}{
+		"nil ImportedKey":      {DNSSECChange{Action: ImportDNSSEC}, ErrDNSSECAction},
+		"zero PrivateKey":      {DNSSECChange{Action: ImportDNSSEC, ImportedKey: &dnssec.PrivateKey{}}, ErrDNSSECAction},
+		"cleared ECDSA key":    {DNSSECChange{Action: ImportDNSSEC, ImportedKey: kClearedEC}, ErrDNSSECAction},
+		"cleared Ed25519 key":  {DNSSECChange{Action: ImportDNSSEC, ImportedKey: kClearedEd}, ErrDNSSECAction},
+		"invalid denial":       {DNSSECChange{Action: ImportDNSSEC, ImportedKey: kValid, Denial: "bogus"}, ErrDNSSECAction},
+		"roll_import unsigned": {DNSSECChange{Action: RollImportDNSSEC, ImportedKey: kValid}, ErrDNSSECState},
+	} {
+		c := change.c
+		c.Author, c.Source, c.Zone, c.Base = "ana", SourceWeb, testZoneKey, d0.Version
+		if _, err := s.ChangeDNSSEC(ctx, c); !errors.Is(err, change.want) {
+			t.Errorf("%s: got %v, want %v", what, err, change.want)
+		}
+	}
+
+	// Secondary zone refuses ImportDNSSEC and RollImportDNSSEC.
+	secKey := ZoneKey(name("sec.test."))
+	s.commit(t, EditItem{Key: secKey, Value: Value{Data: []byte(`{"kind":"secondary","primaries":["192.0.2.53"]}`)}})
+	dSec, _ := s.DNSSEC(secKey)
+	if _, err := s.ChangeDNSSEC(ctx, DNSSECChange{
+		Author: "ana", Source: SourceWeb, Zone: secKey, Base: dSec.Version,
+		Action: ImportDNSSEC, ImportedKey: kValid,
+	}); !errors.Is(err, ErrDNSSECState) {
+		t.Errorf("secondary ImportDNSSEC = %v, want ErrDNSSECState", err)
+	}
+
+	// Auto-PTR zone refuses ImportDNSSEC with ErrAutoPTRWithDNSSEC.
+	ptrZone := "2.0.192.in-addr.arpa."
+	ptrKey := ZoneKey(name(ptrZone))
+	ptrItems := newZone(ptrZone)
+	ptrItems[0].Value = Value{Data: []byte(`{"auto_ptr":{"enabled":true,"pattern":"host-{ip4}.example.test."}}`)}
+	s.commit(t, ptrItems...)
+	dPTR, _ := s.DNSSEC(ptrKey)
+	if _, err := s.ChangeDNSSEC(ctx, DNSSECChange{
+		Author: "ana", Source: SourceWeb, Zone: ptrKey, Base: dPTR.Version,
+		Action: ImportDNSSEC, ImportedKey: kValid,
+	}); !errors.Is(err, ErrAutoPTRWithDNSSEC) {
+		t.Errorf("auto-PTR ImportDNSSEC = %v, want ErrAutoPTRWithDNSSEC", err)
+	}
+
+	// MaxDNSSECKeys limit enforced on RollImportDNSSEC.
+	if _, err := s.ChangeDNSSEC(ctx, DNSSECChange{
+		Author: "ana", Source: SourceWeb, Zone: testZoneKey, Base: d0.Version,
+		Action: ImportDNSSEC, ImportedKey: kValid, DSAlreadyPublished: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// ImportDNSSEC on already active zone fails with ErrDNSSECState.
+	dAct, _ := s.DNSSEC(testZoneKey)
+	if _, err := s.ChangeDNSSEC(ctx, DNSSECChange{
+		Author: "ana", Source: SourceWeb, Zone: testZoneKey, Base: dAct.Version,
+		Action: ImportDNSSEC, ImportedKey: kValid,
+	}); !errors.Is(err, ErrDNSSECState) {
+		t.Errorf("ImportDNSSEC on active zone = %v, want ErrDNSSECState", err)
+	}
+	// RollImportDNSSEC with DSAlreadyPublished=true must fail with ErrDNSSECAction (leaving zone untouched).
+	kRollBad, err := dnssec.GenerateKey(kValid.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kRollBad.Clear()
+	if _, err := s.ChangeDNSSEC(ctx, DNSSECChange{
+		Author: "ana", Source: SourceWeb, Zone: testZoneKey, Base: dAct.Version,
+		Action: RollImportDNSSEC, ImportedKey: kRollBad, DSAlreadyPublished: true,
+	}); !errors.Is(err, ErrDNSSECAction) {
+		t.Errorf("RollImportDNSSEC(DSAlreadyPublished=true) = %v, want ErrDNSSECAction", err)
+	}
+	if gotAct, _ := s.DNSSEC(testZoneKey); gotAct.Version != dAct.Version || len(gotAct.Keys) != 1 {
+		t.Errorf("zone mutated after RollImportDNSSEC(DSAlreadyPublished=true): %+v", gotAct)
+	}
+	others := []dnssec.PublicKey{kValid.Public()}
+	for range MaxDNSSECKeys - 1 {
+		kNext, err := dnssec.GenerateKey(others...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		others = append(others, kNext.Public())
+		cur, _ := s.DNSSEC(testZoneKey)
+		if _, err := s.ChangeDNSSEC(ctx, DNSSECChange{
+			Author: "ana", Source: SourceWeb, Zone: testZoneKey, Base: cur.Version,
+			Action: RollImportDNSSEC, ImportedKey: kNext,
+		}); err != nil {
+			kNext.Clear()
+			t.Fatalf("RollImportDNSSEC: %v", err)
+		}
+		kNext.Clear()
+		s.step(t, CancelDNSSEC)
+	}
+	kExtra, err := dnssec.GenerateKey(others...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kExtra.Clear()
+	cur, _ := s.DNSSEC(testZoneKey)
+	if _, err := s.ChangeDNSSEC(ctx, DNSSECChange{
+		Author: "ana", Source: SourceWeb, Zone: testZoneKey, Base: cur.Version,
+		Action: RollImportDNSSEC, ImportedKey: kExtra,
+	}); !errors.Is(err, ErrTooManyKeys) {
+		t.Errorf("11th key RollImportDNSSEC = %v, want ErrTooManyKeys", err)
+	}
+
+	// Verify dnskeyTag fallback for unknown future algorithms (D-0034) and invalid bytes.
+	if _, ok := dnskeyTag([]byte("public 1 2")); ok {
+		t.Error("dnskeyTag unexpectedly accepted synthetic public string")
+	}
+	futureDNSKEY := []byte{0x01, 0x01, 0x03, 99, 0xaa, 0xbb, 0xcc, 0xdd}
+	if tag, ok := dnskeyTag(futureDNSKEY); !ok || tag == 0 {
+		t.Errorf("dnskeyTag(future alg 99) = (%d, %v), want valid tag", tag, ok)
+	}
+}
+
+func TestDNSSECKeyPrivateMissingAndLost(t *testing.T) {
+	ctx := t.Context()
+	a, b, c := newServer(t), newServer(t), newServer(t)
+	a.commit(t, newZone(testZone, rr(testZone, "www", dns.TypeA, "192.0.2.1"))...)
+	a.step(t, EnableDNSSEC, ConfirmDS)
+	// Roll and confirm on b so a's first key loses its private part when forwarded through b to c.
+	b.pull(t, a)
+	b.step(t, RollDNSSECKey)
+	bBatches := b.passed(t, a)
+	// Send zone creation from a, then enable batch WITHOUT private part (simulated via PrivateOmitted).
+	aBatches := allBatchesOf(t, a)
+	// Batch 0 creates zone; batch 1 enables DNSSEC (has KindDNSSECKey with private); batch 2 confirms DS.
+	b1 := aBatches[1]
+	b1.Changes = slices.Clone(b1.Changes)
+	for i := range b1.Changes {
+		if b1.Changes[i].Key.Kind == KindDNSSECKey {
+			b1.Changes[i].Private = nil
+			b1.Changes[i].PrivateOmitted = true
+		}
+	}
+	_ = bBatches
+	c.receive(t, aBatches[0], b1)
+
+	dMissing, err := c.DNSSEC(testZoneKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dMissing.Keys) != 1 || !dMissing.Keys[0].PrivateMissing {
+		t.Fatalf("expected PrivateMissing=true on c, got %+v", dMissing.Keys)
+	}
+	// AllDNSSEC also reports PrivateMissing=true.
+	allC := c.AllDNSSEC()
+	if len(allC) != 1 || !allC[0].DNSSEC.Keys[0].PrivateMissing {
+		t.Fatalf("AllDNSSEC on c did not report PrivateMissing: %+v", allC)
+	}
+	// DNSSECKeyPrivate returns ErrPrivateMissing with meta.PrivateMissing=true.
+	metaMiss, privMiss, err := c.DNSSECKeyPrivate(ctx, testZoneKey, dMissing.Keys[0].ID)
+	if !errors.Is(err, ErrPrivateMissing) || privMiss != nil || !metaMiss.PrivateMissing {
+		t.Fatalf("DNSSECKeyPrivate(missing) = (%+v, %v, %v), want ErrPrivateMissing", metaMiss, privMiss, err)
+	}
+
+	// Recover via LostPrivate=true -> PrivateLost=true, PrivateMissing=false, DNSSECKeyPrivate still returns ErrPrivateMissing.
+	if _, err := c.tryStep(t, ConfirmDS, func(ch *DNSSECChange) { ch.LostPrivate = true }); err != nil {
+		t.Fatalf("ConfirmDS(LostPrivate): %v", err)
+	}
+	metaLost, privLost, err := c.DNSSECKeyPrivate(ctx, testZoneKey, dMissing.Keys[0].ID)
+	if !errors.Is(err, ErrPrivateMissing) || privLost != nil || !metaLost.PrivateLost || metaLost.PrivateMissing {
+		t.Fatalf("DNSSECKeyPrivate(lost) = (%+v, %v, %v), want ErrPrivateMissing + PrivateLost", metaLost, privLost, err)
+	}
+
+	// Validation & NotFound errors on DNSSECKeyPrivate.
+	if _, _, err := c.DNSSECKeyPrivate(ctx, Key{Kind: KindServer, ID: "x"}, "k1"); !errors.Is(err, ErrKind) {
+		t.Errorf("wrong kind = %v, want ErrKind", err)
+	}
+	if _, _, err := c.DNSSECKeyPrivate(ctx, ZoneViewKey(testZoneKey.Zone, "eu"), "k1"); !errors.Is(err, ErrViewForbiddenType) {
+		t.Errorf("named view = %v, want ErrViewForbiddenType", err)
+	}
+	if _, _, err := c.DNSSECKeyPrivate(ctx, testZoneKey, "bad/id"); !errors.Is(err, ErrText) {
+		t.Errorf("bad keyID = %v, want ErrText", err)
+	}
+	if _, _, err := c.DNSSECKeyPrivate(ctx, ZoneKey(name("missing.test.")), "k1"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown zone = %v, want ErrNotFound", err)
+	}
+	if _, _, err := c.DNSSECKeyPrivate(ctx, testZoneKey, "no-such-key"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown keyID = %v, want ErrNotFound", err)
+	}
+	// Corrupted sealed key bytes in DB return ErrSecretDamaged.
+	aKeyID := a.dnssec(t).Keys[0].ID
+	mustExec(t, a.Store, "UPDATE item SET private = x'010203' WHERE kind = 'dnssec-key' AND id = ?", aKeyID)
+	if _, _, err := a.DNSSECKeyPrivate(ctx, testZoneKey, aKeyID); !errors.Is(err, ErrSecretDamaged) {
+		t.Errorf("damaged private bytes = %v, want ErrSecretDamaged", err)
 	}
 }

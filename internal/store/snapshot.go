@@ -908,7 +908,7 @@ func (s *Store) exportSnapshot(ctx context.Context, maxProtoVersion int, wantClo
 				it.Value = Value{Data: bytes.Clone(val)}
 			}
 			if sealed != nil {
-				plain, err := s.keys.open(it.Key.privateRef(), sealed)
+				plain, err := s.txnKeys(t).open(it.Key.privateRef(), sealed)
 				if err != nil {
 					return err
 				}
@@ -1012,7 +1012,7 @@ func (s *Store) exportSnapshot(ctx context.Context, maxProtoVersion int, wantClo
 				res.Value = v
 			}
 			if sealed != nil {
-				plain, err := s.keys.open(res.Key.privateRef(), sealed)
+				plain, err := s.txnKeys(t).open(res.Key.privateRef(), sealed)
 				if err != nil {
 					return err
 				}
@@ -1237,6 +1237,7 @@ type preparedSnapshotBatch struct {
 }
 
 type preparedSnapshotMeta struct {
+	prepKeys       *keyring
 	clock          Version
 	maxVersion     Version
 	received       map[ServerID]uint64
@@ -1387,7 +1388,9 @@ func (s *Store) prepareSnapshot(chunks []SnapshotChunk) (*preparedSnapshotMeta, 
 }
 
 func (s *Store) prepareSnapshotStream(iter snapshotIter, backup, newGroup bool) (*preparedSnapshotMeta, error) {
+	prepKeys := s.currentKeys()
 	meta := &preparedSnapshotMeta{
+		prepKeys:       prepKeys,
 		received:       map[ServerID]uint64{},
 		batchOrigins:   map[ServerID]struct{}{},
 		owners:         map[Key]preparedSnapshotItem{},
@@ -1519,7 +1522,7 @@ func (s *Store) prepareSnapshotStream(iter snapshotIter, backup, newGroup bool) 
 				}
 				var sealed []byte
 				if len(it.Private) > 0 {
-					sealed = s.keys.seal(k.privateRef(), it.Private.Reveal())
+					sealed = prepKeys.seal(k.privateRef(), it.Private.Reveal())
 				}
 				if err := chargeOwner(int64(len(val)+len(sealed)) + 128); err != nil {
 					return err
@@ -1671,7 +1674,7 @@ func (s *Store) prepareSnapshotStream(iter snapshotIter, backup, newGroup bool) 
 			if fields.owner {
 				var sealed []byte
 				if len(res.Private) > 0 {
-					sealed = s.keys.seal(k.privateRef(), res.Private.Reveal())
+					sealed = prepKeys.seal(k.privateRef(), res.Private.Reveal())
 				}
 				if err := chargeOwner(int64(len(val)+len(resMeta)+len(sealed)) + 128); err != nil {
 					return err
@@ -1811,6 +1814,13 @@ func (s *Store) importSnapshotIter(ctx context.Context, iter snapshotIter, backu
 		return err
 	}
 	return s.update(ctx, func(t *txn) error {
+		curKeys := s.txnKeys(t)
+		if meta.prepKeys != nil && curKeys != meta.prepKeys {
+			if err := reencryptPreparedSnapshot(meta, meta.prepKeys, curKeys); err != nil {
+				return err
+			}
+			meta.prepKeys = curKeys
+		}
 		now := s.now()
 		if !backup && meta.maxVersion.Time > milliseconds(now)+maxAhead {
 			return fmt.Errorf("snapshot %s ahead: %w", ahead(meta.maxVersion, now), ErrTooFarAhead)
@@ -2124,7 +2134,7 @@ func (s *Store) importSnapshotIter(ctx context.Context, iter snapshotIter, backu
 				if meta.nonOwnerResCnt[k] > 0 {
 					capLimit = math.MaxInt
 				}
-				cand := s.snapshotContent(k, it.Version, it.Created, val, "", it.Private, it.PrivateMissing)
+				cand := snapshotContent(curKeys, k, it.Version, it.Created, val, "", it.Private, it.PrivateMissing)
 				if err := mergeNonOwner(k, []content{cand}, capLimit); err != nil {
 					return err
 				}
@@ -2220,7 +2230,7 @@ func (s *Store) importSnapshotIter(ctx context.Context, iter snapshotIter, backu
 						}
 					}
 				}
-				cand := s.snapshotContent(k, res.Version, res.Created, val, resMeta, res.Private, res.PrivateMissing)
+				cand := snapshotContent(curKeys, k, res.Version, res.Created, val, resMeta, res.Private, res.PrivateMissing)
 				if err := mergeNonOwner(k, []content{cand}, math.MaxInt); err != nil {
 					return err
 				}
@@ -2649,7 +2659,7 @@ func (s *Store) reconcileSnapshotTransferTables(t *txn, current *zoneCopies, cha
 	return nil
 }
 
-func (s *Store) snapshotContent(k Key, version Version, created Creations, value []byte, meta string, priv Private, missing bool) content {
+func snapshotContent(keys *keyring, k Key, version Version, created Creations, value []byte, meta string, priv Private, missing bool) content {
 	c := content{
 		version: version,
 		on:      created,
@@ -2658,9 +2668,40 @@ func (s *Store) snapshotContent(k Key, version Version, created Creations, value
 		missing: missing,
 	}
 	if len(priv) > 0 {
-		c.private = s.keys.seal(k.privateRef(), priv.Reveal())
+		c.private = keys.seal(k.privateRef(), priv.Reveal())
 	}
 	return c
+}
+
+func reencryptPreparedSnapshot(meta *preparedSnapshotMeta, oldKeys, newKeys *keyring) error {
+	for k, it := range meta.owners {
+		if len(it.sealedPrivate) == 0 {
+			continue
+		}
+		ref := k.privateRef()
+		plain, err := oldKeys.open(ref, it.sealedPrivate)
+		if err != nil {
+			return err
+		}
+		it.sealedPrivate = newKeys.seal(ref, plain)
+		clear(plain)
+		meta.owners[k] = it
+	}
+	for k, list := range meta.ownerReserves {
+		ref := k.privateRef()
+		for i := range list {
+			if len(list[i].sealedPrivate) == 0 {
+				continue
+			}
+			plain, err := oldKeys.open(ref, list[i].sealedPrivate)
+			if err != nil {
+				return err
+			}
+			list[i].sealedPrivate = newKeys.seal(ref, plain)
+			clear(plain)
+		}
+	}
+	return nil
 }
 
 func (s *Store) voidLocalUnderFloor(t *txn, owner Key, newFloor Version, addName func(Key), promote, affectedViews map[Key]struct{}) error {
