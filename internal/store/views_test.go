@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -2167,4 +2168,312 @@ func TestView4In6PrefixNormalizationAndLegacyLoad(t *testing.T) {
 	if bits, ok := rules[0].MatchECSPrefix(netip.MustParseAddr("198.51.100.0"), 24); !ok || bits != 24 {
 		t.Fatalf("reopened MatchECSPrefix = (%d, %v), want (24, true)", bits, ok)
 	}
+}
+
+func TestListViewsIndex(t *testing.T) {
+	viewNames := func(list []ViewInfo) []string {
+		if list == nil {
+			return nil
+		}
+		out := make([]string, len(list))
+		for i, v := range list {
+			out[i] = v.View
+		}
+		return out
+	}
+
+	t.Run("active-disabled-invalid-and-incremental-fast-path", func(t *testing.T) {
+		ctx := t.Context()
+		dir := t.TempDir()
+		s, err := Open(ctx, dir)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() {
+			if s != nil {
+				_ = s.Close()
+			}
+		}()
+
+		plain := name("plain.test.")
+		active := name("active.test.")
+		disabled := name("disabled.test.")
+		invalid := name("invalid-view.test.")
+
+		if _, err := s.Commit(ctx, Edit{
+			Author: "admin", Source: SourceAPI,
+			Items: slices.Concat(
+				newZone("plain.test.", rr("plain.test.", "www", dns.TypeA, "192.0.2.1")),
+				newZone("active.test.", rr("active.test.", "www", dns.TypeA, "192.0.2.2")),
+				newZone("disabled.test.", rr("disabled.test.", "www", dns.TypeA, "192.0.2.3")),
+				newZone("invalid-view.test.", rr("invalid-view.test.", "www", dns.TypeA, "192.0.2.4")),
+			),
+		}); err != nil {
+			t.Fatalf("create zones: %v", err)
+		}
+
+		// (a) Zone without views returns nil, nil.
+		if got, err := s.ListViews(ctx, plain); err != nil || got != nil {
+			t.Fatalf("ListViews(plain) = (%#v, %v), want (nil, nil)", got, err)
+		}
+
+		// Create views on active (with tied and distinct priorities), disabled, and invalid zones.
+		if _, err := s.Commit(ctx, Edit{
+			Author: "admin", Source: SourceAPI,
+			Items: []EditItem{
+				{Key: ZoneViewKey(active, "zeta"), Value: mustEncodeView(t, ViewData{Priority: 20, Networks: []string{"10.0.1.0/24"}})},
+				{Key: ZoneViewKey(active, "beta"), Value: mustEncodeView(t, ViewData{Priority: 10, Networks: []string{"10.0.2.0/24"}})},
+				{Key: ZoneViewKey(active, "alpha"), Value: mustEncodeView(t, ViewData{Priority: 10, Networks: []string{"10.0.3.0/24"}})},
+				{Key: ZoneViewKey(active, "gamma"), Value: mustEncodeView(t, ViewData{Priority: 30, Countries: []string{"BR"}})},
+				{Key: ZoneViewKey(disabled, "eu"), Value: mustEncodeView(t, ViewData{Priority: 20, Countries: []string{"DE"}})},
+				{Key: ZoneViewKey(disabled, "br"), Value: mustEncodeView(t, ViewData{Priority: 10, Countries: []string{"BR"}})},
+				{Key: ZoneViewKey(invalid, "bad"), Value: mustEncodeView(t, ViewData{Priority: 10, Networks: []string{"10.9.0.0/24"}})},
+			},
+		}); err != nil {
+			t.Fatalf("create views: %v", err)
+		}
+
+		// (b) Active zone lists multiple views sorted by (Priority ASC, View ASC), case-insensitively.
+		gotActive, err := s.ListViews(ctx, name("ACTIVE.TEST."))
+		if err != nil {
+			t.Fatalf("ListViews(active): %v", err)
+		}
+		wantActive := []string{"alpha", "beta", "zeta", "gamma"}
+		if !slices.Equal(viewNames(gotActive), wantActive) {
+			t.Fatalf("ListViews(active) = %v, want %v", viewNames(gotActive), wantActive)
+		}
+		if gotActive[0].Priority != 10 || gotActive[1].Priority != 10 || gotActive[2].Priority != 20 || gotActive[3].Priority != 30 {
+			t.Fatalf("ListViews(active) priorities = %+v", gotActive)
+		}
+
+		// (c1) Disabling a zone hides it from ServedSnapshot().Views but preserves ListViews.
+		disItem, err := s.Item(ctx, ZoneKey(disabled))
+		if err != nil {
+			t.Fatalf("Item(disabled): %v", err)
+		}
+		if _, err := s.Commit(ctx, Edit{
+			Author: "admin", Source: SourceAPI,
+			Items: []EditItem{{
+				Key:   ZoneKey(disabled),
+				Base:  disItem.Version,
+				Value: Value{Data: []byte(`{"disabled":true}`)},
+			}},
+		}); err != nil {
+			t.Fatalf("disable zone: %v", err)
+		}
+		if snapViews := s.ServedSnapshot().Views(disabled); len(snapViews) != 0 {
+			t.Fatalf("ServedSnapshot.Views(disabled) = %+v, want empty", snapViews)
+		}
+		gotDisabled, err := s.ListViews(ctx, disabled)
+		if err != nil {
+			t.Fatalf("ListViews(disabled): %v", err)
+		}
+		if !slices.Equal(viewNames(gotDisabled), []string{"br", "eu"}) {
+			t.Fatalf("ListViews(disabled) = %v, want [br eu]", viewNames(gotDisabled))
+		}
+
+		// (c2) A view with !viewValid (e.g. unknown/invalid payload on reopen) remains visible in ListViews.
+		if err := s.update(ctx, func(tx *txn) error {
+			_, err := tx.exec(`UPDATE item SET value = ? WHERE kind = 'zone' AND zone = ? AND view = 'bad'`,
+				[]byte(`{"priority":0}`), nameKey(invalid))
+			return err
+		}); err != nil {
+			t.Fatalf("plant invalid view payload: %v", err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		s = nil
+		s, err = Open(ctx, dir)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		if snapViews := s.ServedSnapshot().Views(invalid); len(snapViews) != 0 {
+			t.Fatalf("ServedSnapshot.Views(invalid) = %+v, want empty", snapViews)
+		}
+		gotInvalid, err := s.ListViews(ctx, invalid)
+		if err != nil || !slices.Equal(viewNames(gotInvalid), []string{"bad"}) {
+			t.Fatalf("ListViews(invalid) = (%v, %v), want [bad]", viewNames(gotInvalid), err)
+		}
+
+		// (d) Incremental fast-path in (*renewal).copies(): editing an RRset on plain.test.
+		// must reuse the existing allViews map pointer while preserving all view listings.
+		editPlainWWW := func(ip string) {
+			t.Helper()
+			cur, err := s.Item(ctx, RRsetKey(plain, name("www.plain.test."), dns.TypeA))
+			if err != nil {
+				t.Fatalf("Item(plain www): %v", err)
+			}
+			upd := rr("plain.test.", "www", dns.TypeA, ip)
+			upd.Base = cur.Version
+			beforePtr := reflect.ValueOf(s.copies.Load().allViews).Pointer()
+			if _, err := s.Commit(ctx, Edit{Author: "admin", Source: SourceAPI, Items: []EditItem{upd}}); err != nil {
+				t.Fatalf("Commit plain www %s: %v", ip, err)
+			}
+			afterPtr := reflect.ValueOf(s.copies.Load().allViews).Pointer()
+			if beforePtr == 0 || afterPtr != beforePtr {
+				t.Fatalf("incremental RRset edit did not preserve allViews map (before=%#x after=%#x)", beforePtr, afterPtr)
+			}
+		}
+
+		editPlainWWW("192.0.2.11")
+		if got, err := s.ListViews(ctx, plain); err != nil || got != nil {
+			t.Fatalf("after fast-path ListViews(plain) = (%#v, %v), want (nil, nil)", got, err)
+		}
+		if got, err := s.ListViews(ctx, active); err != nil || !slices.Equal(viewNames(got), wantActive) {
+			t.Fatalf("after fast-path ListViews(active) = (%v, %v), want %v", viewNames(got), err, wantActive)
+		}
+		if got, err := s.ListViews(ctx, disabled); err != nil || !slices.Equal(viewNames(got), []string{"br", "eu"}) {
+			t.Fatalf("after fast-path ListViews(disabled) = (%v, %v), want [br eu]", viewNames(got), err)
+		}
+
+		// Create a new view -> allViews rebuilt -> subsequent fast-path preserves it.
+		if _, err := s.Commit(ctx, Edit{
+			Author: "admin", Source: SourceAPI,
+			Items: []EditItem{{
+				Key:   ZoneViewKey(active, "delta"),
+				Value: mustEncodeView(t, ViewData{Priority: 15, Networks: []string{"10.0.4.0/24"}}),
+			}},
+		}); err != nil {
+			t.Fatalf("create delta view: %v", err)
+		}
+		wantAfterAdd := []string{"alpha", "beta", "delta", "zeta", "gamma"}
+		if got, err := s.ListViews(ctx, active); err != nil || !slices.Equal(viewNames(got), wantAfterAdd) {
+			t.Fatalf("after add ListViews(active) = (%v, %v), want %v", viewNames(got), err, wantAfterAdd)
+		}
+		editPlainWWW("192.0.2.12")
+		if got, err := s.ListViews(ctx, active); err != nil || !slices.Equal(viewNames(got), wantAfterAdd) {
+			t.Fatalf("after add+fast-path ListViews(active) = (%v, %v), want %v", viewNames(got), err, wantAfterAdd)
+		}
+
+		// Remove a view -> allViews rebuilt (never stale) -> subsequent fast-path preserves removal.
+		betaItem, err := s.Item(ctx, ZoneViewKey(active, "beta"))
+		if err != nil {
+			t.Fatalf("Item(beta): %v", err)
+		}
+		if _, err := s.Commit(ctx, Edit{
+			Author: "admin", Source: SourceAPI,
+			Items: []EditItem{{Key: ZoneViewKey(active, "beta"), Base: betaItem.Version}},
+		}); err != nil {
+			t.Fatalf("delete beta view: %v", err)
+		}
+		wantAfterDel := []string{"alpha", "delta", "zeta", "gamma"}
+		if got, err := s.ListViews(ctx, active); err != nil || !slices.Equal(viewNames(got), wantAfterDel) {
+			t.Fatalf("after delete ListViews(active) = (%v, %v), want %v", viewNames(got), err, wantAfterDel)
+		}
+		editPlainWWW("192.0.2.13")
+		if got, err := s.ListViews(ctx, active); err != nil || !slices.Equal(viewNames(got), wantAfterDel) {
+			t.Fatalf("after delete+fast-path ListViews(active) = (%v, %v), want %v", viewNames(got), err, wantAfterDel)
+		}
+
+		// Same-batch delete + create view (same len(r.zones) as len(r.current.zones), different keys).
+		zetaItem, err := s.Item(ctx, ZoneViewKey(active, "zeta"))
+		if err != nil {
+			t.Fatalf("Item(zeta): %v", err)
+		}
+		if _, err := s.Commit(ctx, Edit{
+			Author: "admin", Source: SourceAPI,
+			Items: []EditItem{
+				{Key: ZoneViewKey(active, "zeta"), Base: zetaItem.Version},
+				{Key: ZoneViewKey(active, "omega"), Value: mustEncodeView(t, ViewData{Priority: 5, Networks: []string{"10.0.5.0/24"}})},
+			},
+		}); err != nil {
+			t.Fatalf("replace zeta with omega: %v", err)
+		}
+		wantAfterSwap := []string{"omega", "alpha", "delta", "gamma"}
+		if got, err := s.ListViews(ctx, active); err != nil || !slices.Equal(viewNames(got), wantAfterSwap) {
+			t.Fatalf("after swap ListViews(active) = (%v, %v), want %v", viewNames(got), err, wantAfterSwap)
+		}
+		editPlainWWW("192.0.2.14")
+		if got, err := s.ListViews(ctx, active); err != nil || !slices.Equal(viewNames(got), wantAfterSwap) {
+			t.Fatalf("after swap+fast-path ListViews(active) = (%v, %v), want %v", viewNames(got), err, wantAfterSwap)
+		}
+
+		// Removing all remaining views of active returns ListViews to nil, nil.
+		var delAll []EditItem
+		for _, vn := range wantAfterSwap {
+			it, err := s.Item(ctx, ZoneViewKey(active, vn))
+			if err != nil {
+				t.Fatalf("Item(%s): %v", vn, err)
+			}
+			delAll = append(delAll, EditItem{Key: it.Key, Base: it.Version})
+		}
+		if _, err := s.Commit(ctx, Edit{Author: "admin", Source: SourceAPI, Items: delAll}); err != nil {
+			t.Fatalf("delete all active views: %v", err)
+		}
+		if got, err := s.ListViews(ctx, active); err != nil || got != nil {
+			t.Fatalf("after deleting all views ListViews(active) = (%#v, %v), want (nil, nil)", got, err)
+		}
+	})
+
+	t.Run("500-zones-in-memory", func(t *testing.T) {
+		const totalZones = 500
+		s := newServer(t)
+
+		zoneNames := make([]dns.Name, totalZones)
+		var batch []EditItem
+		flush := func() {
+			if len(batch) == 0 {
+				return
+			}
+			s.commit(t, batch...)
+			batch = batch[:0]
+		}
+		for i := range totalZones {
+			zn := fmt.Sprintf("z%03d.scale.test.", i)
+			z := name(zn)
+			zoneNames[i] = z
+			items := newZone(zn, rr(zn, "www", dns.TypeA, fmt.Sprintf("192.0.2.%d", (i%250)+1)))
+			if i == 0 {
+				items[0].Value = Value{Data: []byte(`{"disabled":true}`)}
+			}
+			if i < 10 {
+				items = append(items,
+					EditItem{Key: ZoneViewKey(z, "v2"), Value: mustEncodeView(t, ViewData{Priority: 20, Networks: []string{fmt.Sprintf("10.%d.2.0/24", i)}})},
+					EditItem{Key: ZoneViewKey(z, "v1"), Value: mustEncodeView(t, ViewData{Priority: 10, Networks: []string{fmt.Sprintf("10.%d.1.0/24", i)}})},
+				)
+			}
+			if len(batch)+len(items) > MaxBatchItems {
+				flush()
+			}
+			batch = append(batch, items...)
+		}
+		flush()
+
+		checkAll := func(stage string) {
+			t.Helper()
+			for i, z := range zoneNames {
+				got, err := s.ListViews(t.Context(), z)
+				if err != nil {
+					t.Fatalf("%s: ListViews(%s): %v", stage, z, err)
+				}
+				if i < 10 {
+					if !slices.Equal(viewNames(got), []string{"v1", "v2"}) {
+						t.Fatalf("%s: ListViews(%s) = %v, want [v1 v2]", stage, z, viewNames(got))
+					}
+				} else if got != nil {
+					t.Fatalf("%s: ListViews(%s) = %#v, want nil", stage, z, got)
+				}
+			}
+		}
+
+		checkAll("initial")
+
+		// Incremental RRset edit on a plain zone among 500 zones reuses allViews cleanly.
+		target := zoneNames[250]
+		wwwKey := RRsetKey(target, name("www."+target.String()), dns.TypeA)
+		cur, err := s.Item(t.Context(), wwwKey)
+		if err != nil {
+			t.Fatalf("Item(%s): %v", wwwKey, err)
+		}
+		upd := rr(target.String(), "www", dns.TypeA, "198.51.100.250")
+		upd.Base = cur.Version
+		beforePtr := reflect.ValueOf(s.copies.Load().allViews).Pointer()
+		s.commit(t, upd)
+		afterPtr := reflect.ValueOf(s.copies.Load().allViews).Pointer()
+		if beforePtr == 0 || afterPtr != beforePtr {
+			t.Fatalf("500-zone fast-path did not preserve allViews map (before=%#x after=%#x)", beforePtr, afterPtr)
+		}
+		checkAll("after-fast-path-edit")
+	})
 }

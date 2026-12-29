@@ -585,10 +585,14 @@ func (s *Store) ListViews(ctx context.Context, zone dns.Name) ([]ViewInfo, error
 	if NormalizeZoneKind(def.head.kind) != ZoneKindPrimary {
 		return nil, nil
 	}
-	var out []ViewInfo
-	for k, vc := range c.zones {
-		if k.View != "" && k.Zone == lower {
-			out = append(out, vc.viewInfo(lower, k.View))
+	names := c.allViews[lower]
+	if len(names) == 0 {
+		return nil, nil
+	}
+	out := make([]ViewInfo, 0, len(names))
+	for _, vn := range names {
+		if vc := c.zones[Key{Kind: KindZone, Zone: lower, View: vn}]; vc != nil {
+			out = append(out, vc.viewInfo(lower, vn))
 		}
 	}
 	slices.SortFunc(out, func(a, b ViewInfo) int {

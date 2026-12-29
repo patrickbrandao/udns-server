@@ -27,6 +27,7 @@ type zoneCopies struct {
 	served          *dns.Zones                                // the ones of the default view
 	catalogs        map[dns.Name]*dns.Zone                    // lower-case zone name -> served producer catalog zone (RFC 9432 §4/§7)
 	views           map[dns.Name][]ViewRule                   // lower-case zone name -> active named views sorted by (Priority ASC, Name ASC)
+	allViews        map[dns.Name][]string                     // lower-case zone name -> all named view names in zones (including disabled zones and invalid views)
 	ecsZones        map[dns.Name]bool                         // lower-case zone name -> true when ecs_enabled=true (D-0060)
 	confineZones    map[dns.Name]bool                         // lower-case zone name -> per-zone confine_to_zone override (F16, D-0063)
 	reportChannels  map[dns.Name]dns.Name                     // lower-case zone name -> per-zone RFC 9567 agent domain override (root=disabled, F16)
@@ -138,6 +139,7 @@ func newZoneCopiesWithGroups(zones map[Key]*zoneCopy, groups map[string]*recordG
 	var served []*dns.Zone
 	var catalogs map[dns.Name]*dns.Zone
 	var views map[dns.Name][]ViewRule
+	var allViews map[dns.Name][]string
 	var ecsZones map[dns.Name]bool
 	var confineZones map[dns.Name]bool
 	var reportChannels map[dns.Name]dns.Name
@@ -239,6 +241,10 @@ func newZoneCopiesWithGroups(zones map[Key]*zoneCopy, groups map[string]*recordG
 			}
 			continue
 		}
+		if allViews == nil {
+			allViews = map[dns.Name][]string{}
+		}
+		allViews[k.Zone] = append(allViews[k.Zone], k.View)
 		if parent := zones[ZoneKey(k.Zone)]; parent == nil || NormalizeZoneKind(parent.head.kind) != ZoneKindPrimary || !c.viewValid {
 			continue
 		}
@@ -282,6 +288,7 @@ func newZoneCopiesWithGroups(zones map[Key]*zoneCopy, groups map[string]*recordG
 		served:          dns.NewZones(served),
 		catalogs:        catalogs,
 		views:           views,
+		allViews:        allViews,
 		ecsZones:        ecsZones,
 		confineZones:    confineZones,
 		reportChannels:  reportChannels,
@@ -958,6 +965,7 @@ func (r *renewal) copies() *zoneCopies {
 			served:          r.current.served,
 			catalogs:        r.current.catalogs,
 			views:           r.current.views,
+			allViews:        r.current.allViews,
 			ecsZones:        r.current.ecsZones,
 			confineZones:    r.current.confineZones,
 			reportChannels:  r.current.reportChannels,
