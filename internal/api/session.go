@@ -112,16 +112,30 @@ func (l *refusedLogLimiter) allow(addr netip.Addr) (ok bool, notLogged int64) {
 // what is too long gets the answer of what is wrong.
 const maxTyped = 1000
 
+// meTenantView is the schema MeTenant of the contract (F19).
+type meTenantView struct {
+	Slug string `json:"slug"`
+	Name string `json:"name"`
+	Role string `json:"role"`
+}
+
 // account is the schema Account of the contract.
 type account struct {
-	Username           string  `json:"username"`
-	Email              *string `json:"email"`
-	Administrator      bool    `json:"administrator"`
-	MustChangePassword bool    `json:"must_change_password"`
+	Username             string         `json:"username"`
+	Email                *string        `json:"email"`
+	Administrator        bool           `json:"administrator"`
+	MustChangePassword   bool           `json:"must_change_password"`
+	Tenants              []meTenantView `json:"tenants,omitempty"`
+	AccessibleGroupCount *int           `json:"accessible_group_count,omitempty"`
 }
 
 func viewAccount(a auth.Account) account {
-	return account{a.Name, orNull(a.Email), a.Administrator, a.MustChangePassword}
+	return account{
+		Username:           a.Name,
+		Email:              orNull(a.Email),
+		Administrator:      a.Administrator,
+		MustChangePassword: a.MustChangePassword,
+	}
 }
 
 // orNull returns nil for an empty text.
@@ -206,7 +220,23 @@ func (a *API) signOut(r *request) (reply, error) {
 	return reply{status: http.StatusNoContent, cookie: cookie("", -1)}, nil
 }
 
-func getMe(r *request) (reply, error) { return reply{body: viewAccount(r.identity.Account)}, nil }
+func (a *API) getMe(r *request) (reply, error) {
+	v := viewAccount(r.identity.Account)
+	tenants, err := r.caller.Tenants(r)
+	if err != nil {
+		return reply{}, err
+	}
+	v.Tenants = make([]meTenantView, len(tenants))
+	for i, t := range tenants {
+		v.Tenants[i] = meTenantView{Slug: t.Slug, Name: t.Name, Role: string(t.Role)}
+	}
+	groupCount, err := r.caller.AccessibleGroupCount(r)
+	if err != nil {
+		return reply{}, err
+	}
+	v.AccessibleGroupCount = &groupCount
+	return reply{body: v}, nil
+}
 
 func (a *API) changeOwnPassword(r *request) (reply, error) {
 	f, err := readForm(r.body)

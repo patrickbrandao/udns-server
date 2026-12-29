@@ -133,29 +133,78 @@ func toTransferConfigView(cfg *store.ZoneTransferConfig) *transferConfigView {
 	return v
 }
 
+type zoneCapabilitiesView struct {
+	ManageDNSSEC        bool `json:"manage_dnssec"`
+	ManageViews         bool `json:"manage_views"`
+	ManageTransfers     bool `json:"manage_transfers"`
+	ManageTSIG          bool `json:"manage_tsig"`
+	ManageGroupsBinding bool `json:"manage_groups_binding"`
+	ManageGenerate      bool `json:"manage_generate"`
+	ManageOptions       bool `json:"manage_options"`
+}
+
+func viewCapabilities(c auth.ZoneCapabilities) zoneCapabilitiesView {
+	return zoneCapabilitiesView{
+		ManageDNSSEC:        c.ManageDNSSEC,
+		ManageViews:         c.ManageViews,
+		ManageTransfers:     c.ManageTransfers,
+		ManageTSIG:          c.ManageTSIG,
+		ManageGroupsBinding: c.ManageGroupsBinding,
+		ManageGenerate:      c.ManageGenerate,
+		ManageOptions:       c.ManageOptions,
+	}
+}
+
+func defaultViewRolePtr(role auth.Role) *string {
+	switch role {
+	case auth.Administrator, auth.ZoneAdmin:
+		s := string(auth.ZoneAdmin)
+		return &s
+	case auth.Editor, auth.Viewer:
+		s := string(role)
+		return &s
+	default:
+		return nil
+	}
+}
+
 type zoneView struct {
-	Name            string              `json:"name"`
-	Kind            string              `json:"kind"`
-	Role            string              `json:"role"`
-	Sets            int                 `json:"rrset_count"`
-	Inactive        int                 `json:"inactive_rrset_count"`
-	Serial          uint32              `json:"serial"`
-	UpdatedAt       time.Time           `json:"updated_at"`
-	DNSSEC          string              `json:"dnssec"`
-	QueryLog        toggle              `json:"query_log"`
-	ECSEnabled      bool                `json:"ecs_enabled"`
-	Disabled        bool                `json:"disabled"`
-	AliasOf         *string             `json:"alias_of"`
-	Template        *string             `json:"template"`
-	AutoPTR         *autoPTRView        `json:"auto_ptr"`
-	ConfineToZone   *bool               `json:"confine_to_zone"`
-	ReportChannel   *string             `json:"report_channel"`
-	RecordGroups    []string            `json:"record_groups,omitempty"`
-	GroupWarnings   []groupWarningView  `json:"group_warnings,omitempty"`
-	StaleChallenges []string            `json:"stale_challenges"`
-	ContentVersion  string              `json:"content_version"`
-	Version         string              `json:"version"`
-	Transfer        *transferConfigView `json:"transfer,omitempty"`
+	Name            string               `json:"name"`
+	Kind            string               `json:"kind"`
+	Role            string               `json:"role"`
+	Sets            int                  `json:"rrset_count"`
+	Inactive        int                  `json:"inactive_rrset_count"`
+	Serial          uint32               `json:"serial"`
+	UpdatedAt       time.Time            `json:"updated_at"`
+	DNSSEC          string               `json:"dnssec"`
+	QueryLog        toggle               `json:"query_log"`
+	ECSEnabled      bool                 `json:"ecs_enabled"`
+	Disabled        bool                 `json:"disabled"`
+	AliasOf         *string              `json:"alias_of"`
+	Template        *string              `json:"template"`
+	AutoPTR         *autoPTRView         `json:"auto_ptr"`
+	ConfineToZone   *bool                `json:"confine_to_zone"`
+	ReportChannel   *string              `json:"report_channel"`
+	RecordGroups    []string             `json:"record_groups,omitempty"`
+	GroupWarnings   []groupWarningView   `json:"group_warnings,omitempty"`
+	StaleChallenges []string             `json:"stale_challenges"`
+	ContentVersion  string               `json:"content_version"`
+	Version         string               `json:"version"`
+	Transfer        *transferConfigView  `json:"transfer,omitempty"`
+	TenantID        *string              `json:"tenant_id"`
+	DefaultViewRole *string              `json:"default_view_role"`
+	AccessibleViews []string             `json:"accessible_views"`
+	Capabilities    zoneCapabilitiesView `json:"capabilities"`
+}
+
+type mcpViewItem struct {
+	Name         string   `json:"name"`
+	Priority     int      `json:"priority"`
+	Networks     []string `json:"networks"`
+	Countries    []string `json:"countries"`
+	Private      bool     `json:"private"`
+	RecordGroups []string `json:"record_groups"`
+	Role         string   `json:"role"`
 }
 
 type seenZone struct {
@@ -302,27 +351,81 @@ func viewZone(z store.ZoneInfo, role auth.Role, stale []string) zoneView {
 		ContentVersion:  z.Newest.String(),
 		Version:         z.Version.String(),
 		Transfer:        toTransferConfigView(z.Transfer),
+		TenantID:        nonEmptyStrPtr(z.TenantID),
+		DefaultViewRole: defaultViewRolePtr(role),
+		AccessibleViews: []string{},
+		Capabilities:    viewCapabilities(auth.DefaultZoneCapabilities(role)),
 	}
 }
 
 func (s *Server) zoneOf(r *request, z store.ZoneInfo, role auth.Role) (zoneView, error) {
+	views, err := s.Store.ListViews(r, z.Zone)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return zoneView{}, err
+	}
+	viewNames := make([]string, len(views))
+	viewInactive := make(map[string]int, len(views))
+	for i, v := range views {
+		viewNames[i] = v.View
+		viewInactive[v.View] = v.Inactive
+	}
+	_, defRole, accessibleViews, caps, err := r.caller.ZoneSummary(r, z.Zone, viewNames)
+	if err != nil {
+		return zoneView{}, err
+	}
+	if accessibleViews == nil {
+		accessibleViews = []string{}
+	}
 	var stale []string
-	for name, version := range z.Challenges() {
-		if s.now().Sub(instantOf(version)) <= staleAfter {
-			continue
+	var warns []dns.CompositionWarning
+	if defRole == "" {
+		sets, inactive := 0, 0
+		for _, vn := range accessibleViews {
+			sets += s.Store.ZoneViewRRsetCount(store.ZoneViewKey(z.Zone, vn))
+			inactive += viewInactive[vn]
 		}
-		err := r.caller.Check(r, auth.Request{Action: auth.ReadRecords, Zone: z.Zone, Name: name, Type: dns.TypeTXT})
-		if errors.Is(err, auth.ErrForbidden) {
-			continue
-		} else if err != nil {
-			return zoneView{}, err
+		z.Sets = sets
+		z.Inactive = inactive
+		z.RecordGroups = nil
+		z.Transfer = nil
+		z.AliasOf = ""
+		z.Template = ""
+		z.ReportChannel = nil
+	} else {
+		for name, version := range z.Challenges() {
+			if s.now().Sub(instantOf(version)) <= staleAfter {
+				continue
+			}
+			err := r.caller.Check(r, auth.Request{Action: auth.ReadRecords, Zone: z.Zone, Name: name, Type: dns.TypeTXT})
+			if errors.Is(err, auth.ErrForbidden) || errors.Is(err, auth.ErrViewAccessDenied) {
+				continue
+			} else if err != nil {
+				return zoneView{}, err
+			}
+			if stale = append(stale, relativeText(name, z.Zone)); len(stale) == maxStale {
+				break
+			}
 		}
-		if stale = append(stale, relativeText(name, z.Zone)); len(stale) == maxStale {
-			break
+		if len(z.RecordGroups) > 0 {
+			visGroups := make([]string, 0, len(z.RecordGroups))
+			for _, g := range z.RecordGroups {
+				if r.caller.CanSeeGroup(r, g) {
+					visGroups = append(visGroups, g)
+				}
+			}
+			z.RecordGroups = visGroups
+		}
+		for _, w := range s.Store.ZoneGroupWarnings(store.ZoneKey(z.Zone)) {
+			if w.SourceGroup == "" || r.caller.CanSeeGroup(r, w.SourceGroup) {
+				warns = append(warns, w)
+			}
 		}
 	}
 	v := viewZone(z, role, stale)
-	if warns := s.Store.ZoneGroupWarnings(store.ZoneKey(z.Zone)); len(warns) > 0 {
+	v.DefaultViewRole = defaultViewRolePtr(defRole)
+	v.AccessibleViews = accessibleViews
+	v.Capabilities = viewCapabilities(caps)
+	if len(warns) > 0 {
 		v.GroupWarnings = toGroupWarnings(z.Zone, warns)
 	}
 	return v, nil
@@ -343,6 +446,23 @@ func (s *Server) findZone(r *request, rawZone string, minRole auth.Role) (dns.Na
 	}
 	if _, err := s.Store.Item(r, store.ZoneKey(zone)); err != nil {
 		return dns.Name{}, "", err
+	}
+	if role != auth.Administrator {
+		views, err := s.Store.ListViews(r, zone)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return dns.Name{}, "", err
+		}
+		names := make([]string, len(views))
+		for i, v := range views {
+			names[i] = v.View
+		}
+		visible, _, _, _, err := r.caller.ZoneSummary(r, zone, names)
+		if err != nil {
+			return dns.Name{}, "", err
+		}
+		if !visible {
+			return dns.Name{}, "", notFound()
+		}
 	}
 	if !role.AtLeast(minRole) {
 		return dns.Name{}, "", newProblem("forbidden", "Your role in this zone does not allow this.")
@@ -405,7 +525,27 @@ func (s *Server) toolListZones(r *request, args jsontext.Value) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if role != "" && strings.Contains(nameText(z.Zone), search) && (logged == nil || z.QueryLogEnabled == *logged) {
+		if role == "" {
+			continue
+		}
+		if role != auth.Administrator {
+			views, err := s.Store.ListViews(r, z.Zone)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return nil, err
+			}
+			names := make([]string, len(views))
+			for i, v := range views {
+				names[i] = v.View
+			}
+			visible, _, _, _, err := r.caller.ZoneSummary(r, z.Zone, names)
+			if err != nil {
+				return nil, err
+			}
+			if !visible {
+				continue
+			}
+		}
+		if strings.Contains(nameText(z.Zone), search) && (logged == nil || z.QueryLogEnabled == *logged) {
 			zones = append(zones, seenZone{z, role})
 		}
 	}
@@ -440,6 +580,62 @@ func (s *Server) toolGetZone(r *request, args jsontext.Value) (any, error) {
 		return nil, notFound()
 	}
 	return s.zoneOf(r, z, role)
+}
+
+func (s *Server) toolListViews(r *request, args jsontext.Value) (any, error) {
+	f, err := readForm(args)
+	if err != nil {
+		return nil, err
+	}
+	rawZone := f.text("zone", maxNameText)
+	if err := f.done(); err != nil {
+		return nil, err
+	}
+	zone, _, err := s.findZone(r, rawZone, auth.Viewer)
+	if err != nil {
+		return nil, err
+	}
+	views, err := s.Store.ListViews(r, zone)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]mcpViewItem, 0, len(views))
+	for _, v := range views {
+		vrole, err := r.caller.ViewRole(r, zone, v.View)
+		if err != nil {
+			return nil, err
+		}
+		if !vrole.AtLeast(auth.Viewer) {
+			continue
+		}
+		nets := slices.Clone(v.Networks)
+		if nets == nil {
+			nets = []string{}
+		}
+		countries := slices.Clone(v.Countries)
+		if countries == nil {
+			countries = []string{}
+		}
+		groups := make([]string, 0, len(v.RecordGroups))
+		for _, g := range v.RecordGroups {
+			if r.caller.CanSeeGroup(r, g) {
+				groups = append(groups, g)
+			}
+		}
+		items = append(items, mcpViewItem{
+			Name:         v.View,
+			Priority:     v.Priority,
+			Networks:     nets,
+			Countries:    countries,
+			Private:      v.Private,
+			RecordGroups: groups,
+			Role:         string(vrole),
+		})
+	}
+	return map[string]any{
+		"zone":  nameText(zone),
+		"items": items,
+	}, nil
 }
 
 func recordName(text string) (dns.Name, string) {
@@ -490,11 +686,19 @@ func (s *Server) toolCreateZone(r *request, args jsontext.Value) (any, error) {
 	if wrong != "" && f.fields["contact"].Kind() == '"' {
 		f.fail("contact", "%s", wrong)
 	}
+	beforeTenant := len(f.findings)
+	tenantID, hasTenant := f.optionalText("tenant_id", 63)
+	if hasTenant && len(f.findings) == beforeTenant && !store.ValidTenantSlug(tenantID) {
+		f.fail("tenant_id", "Must be a valid tenant slug.")
+	}
 	if err := f.done(); err != nil {
 		return nil, err
 	}
 
 	if err := s.checkWritesStopped(); err != nil {
+		return nil, err
+	}
+	if err := r.caller.CheckTenantZoneCreate(r, tenantID, []dns.Name{zone}, setsOfZone-1); err != nil {
 		return nil, err
 	}
 
@@ -504,35 +708,55 @@ func (s *Server) toolCreateZone(r *request, args jsontext.Value) (any, error) {
 		return nil, err
 	}
 
+	zonePayload := []byte(`{}`)
+	if tenantID != "" {
+		var merr error
+		zonePayload, merr = json.Marshal(store.ZoneData{TenantID: tenantID})
+		if merr != nil {
+			return nil, merr
+		}
+	}
 	items := []store.EditItem{
-		{Key: store.ZoneKey(zone), Value: store.Value{Data: []byte(`{}`)}},
+		{Key: store.ZoneKey(zone), Value: store.Value{Data: zonePayload}},
 		{Key: store.RRsetKey(zone, zone, dns.TypeSOA), Value: store.Value{RRset: &soa}},
 		{Key: store.RRsetKey(zone, zone, dns.TypeNS), Value: store.Value{RRset: &ns}},
 	}
-	if err := r.caller.Check(r, auth.Request{Action: auth.ManageServer}, auth.Request{Action: auth.CreateZone, Zone: zone}); err != nil {
-		return nil, err
-	}
-
-	edit := r.caller.Edit(items...)
-	baseAllowed := edit.Allowed
-	edit.Allowed = func(ctx context.Context) error {
-		if err := r.caller.Check(ctx, auth.Request{Action: auth.ManageServer}); err != nil {
-			return err
-		}
-		return baseAllowed(ctx)
+	by := r.caller.Edit()
+	edit := store.Edit{
+		Author: by.Author,
+		Source: by.Source,
+		Allowed: func(ctx context.Context) error {
+			return r.caller.CheckTenantZoneCreate(ctx, tenantID, []dns.Name{zone}, setsOfZone-1)
+		},
+		Items: items,
 	}
 
 	result, err := s.Store.Commit(r, edit)
 	if err != nil {
 		return nil, creationProblem(err, zone)
 	}
-	z, ok := s.Store.ZoneInfo(store.ZoneKey(zone))
-	if !ok {
-		z = store.ZoneInfo{Zone: zone, Version: result.Version, Newest: result.Version, Sets: setsOfZone - 1, DNSSEC: store.DNSSECUnsigned}
+	role, err := r.caller.Role(r, zone)
+	if err != nil || role == "" {
+		role = auth.ZoneAdmin
+		if r.identity.Account.Administrator {
+			role = auth.Administrator
+		}
 	}
-	view := viewZone(z, auth.Administrator, nil)
+	var view zoneView
+	if z, ok := s.Store.ZoneInfo(store.ZoneKey(zone)); ok {
+		view, err = s.zoneOf(r, z, role)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		view = viewZone(store.ZoneInfo{Zone: zone, TenantID: tenantID, Version: result.Version, Newest: result.Version, Sets: setsOfZone - 1, DNSSEC: store.DNSSECUnsigned}, role, nil)
+	}
 	s.security(r, ulog.LevelInfo, "zone created", ulog.String("zone", view.Name))
-	s.audit(r, "zone.create", view.Name, "")
+	detail := ""
+	if tenantID != "" {
+		detail = "tenant=" + tenantID
+	}
+	s.audit(r, "zone.create", view.Name, detail)
 	return view, nil
 }
 
@@ -573,6 +797,26 @@ func (s *Server) toolDeleteZone(r *request, args jsontext.Value) (any, error) {
 		return nil, invalid("invalid_request", fieldFinding("version", "Must be a version, as it was read."))
 	}
 
+	checkDeleteRole := func(ctx context.Context) error {
+		if err := r.caller.Check(ctx, auth.Request{Action: auth.ManageServer}); errors.Is(err, auth.ErrForbidden) {
+			isTA, taErr := r.caller.IsAnyTenantAdmin(ctx)
+			if taErr != nil {
+				return taErr
+			}
+			if !isTA {
+				return auth.ErrForbidden
+			}
+			return nil
+		} else if err != nil {
+			return err
+		}
+		return nil
+	}
+	// Non-admin callers without any tenant_admin role are always forbidden before inspecting zone existence.
+	if err := checkDeleteRole(r); err != nil {
+		return nil, err
+	}
+
 	zone, err := dns.ParseName(rawZone)
 	if err != nil || zone.IsRoot() {
 		return nil, notFound()
@@ -582,6 +826,10 @@ func (s *Server) toolDeleteZone(r *request, args jsontext.Value) (any, error) {
 		return nil, invalid("invalid_request", fieldFinding("confirm_zone", "Must match the exact zone name to confirm deletion."))
 	}
 
+	zone = zone.Lower()
+	if err := r.caller.Check(r, auth.Request{Action: auth.ManageZone, Zone: zone}); err != nil {
+		return nil, err
+	}
 	if _, err := s.Store.Item(r, store.ZoneKey(zone)); err != nil {
 		return nil, err
 	}
@@ -589,15 +837,17 @@ func (s *Server) toolDeleteZone(r *request, args jsontext.Value) (any, error) {
 		return nil, err
 	}
 
-	zone = zone.Lower()
-	if err := r.caller.Check(r, auth.Request{Action: auth.ManageServer}, auth.Request{Action: auth.ManageZone, Zone: zone}); err != nil {
-		return nil, err
+	role, err := r.caller.Role(r, zone)
+	if err != nil || role == "" {
+		role = auth.Administrator
 	}
-
 	edit := r.caller.Edit(store.EditItem{Key: store.ZoneKey(zone), Base: versionOf(rawVersion)})
 	baseAllowed := edit.Allowed
 	edit.Allowed = func(ctx context.Context) error {
-		if err := r.caller.Check(ctx, auth.Request{Action: auth.ManageServer}); err != nil {
+		if err := checkDeleteRole(ctx); err != nil {
+			return err
+		}
+		if err := r.caller.Check(ctx, auth.Request{Action: auth.ManageZone, Zone: zone}); err != nil {
 			return err
 		}
 		return baseAllowed(ctx)
@@ -605,7 +855,7 @@ func (s *Server) toolDeleteZone(r *request, args jsontext.Value) (any, error) {
 
 	_, err = s.Store.Commit(r, edit)
 	if _, ok := errors.AsType[*store.ConflictError](err); ok {
-		return nil, s.zoneConflict(r, zone, auth.Administrator)
+		return nil, s.zoneConflict(r, zone, role)
 	}
 	if err != nil {
 		return nil, err
@@ -630,6 +880,11 @@ func (s *Server) toolImportZone(r *request, args jsontext.Value) (any, error) {
 		return nil, err
 	}
 	rawZone := f.text("zone", maxNameText)
+	beforeView := len(f.findings)
+	rawView, hasView := f.optionalText("view", 63)
+	if hasView && len(f.findings) == beforeView && !store.ValidViewName(rawView) {
+		f.fail("view", "Must be a valid named view identifier.")
+	}
 	format := dns.FormatAuto
 	if f.has("format") {
 		format = dns.ImportFormat(f.word("format", "auto", "bind", "route53", "cloudflare", "gcp", "azure", "technitium"))
@@ -651,7 +906,15 @@ func (s *Server) toolImportZone(r *request, args jsontext.Value) (any, error) {
 	if zi, ok := s.Store.ZoneInfo(store.ZoneKey(zone)); ok && store.NormalizeZoneKind(zi.Kind) != store.ZoneKindPrimary {
 		return nil, zoneReadOnlyProblem(zi.Kind)
 	}
-	req := auth.Request{Action: auth.EditRecords, Zone: zone}
+	if err := r.caller.CheckView(r, zone, rawView, auth.Editor); err != nil {
+		return nil, err
+	}
+	if rawView != "" {
+		if _, ok := s.Store.ViewInfo(zone, rawView); !ok {
+			return nil, notFound()
+		}
+	}
+	req := auth.Request{Action: auth.EditRecords, Zone: zone, View: rawView}
 	if err := r.caller.Check(r, req); err != nil {
 		return nil, err
 	}
@@ -669,6 +932,11 @@ func (s *Server) toolImportZone(r *request, args jsontext.Value) (any, error) {
 	}
 	if store.NormalizeZoneKind(zi.Kind) != store.ZoneKindPrimary {
 		return nil, zoneReadOnlyProblem(zi.Kind)
+	}
+	if rawView != "" {
+		if _, ok := s.Store.ViewInfo(zone, rawView); !ok {
+			return nil, notFound()
+		}
 	}
 	content := f.text("content", maxBody)
 	if strings.TrimSpace(content) == "" && f.fields["content"].Kind() == '"' {
@@ -692,55 +960,80 @@ func (s *Server) toolImportZone(r *request, args jsontext.Value) (any, error) {
 	}
 
 	existing := map[store.Key]store.Version{}
-	items, err := s.Store.Items(r, store.Query{Kind: store.KindRRset, Zone: &zone})
+	items, err := s.Store.Items(r, store.Query{Kind: store.KindRRset, Zone: &zone, View: rawView})
 	if err != nil {
 		return nil, err
 	}
 	for _, it := range items {
-		if it.Key.Kind == store.KindRRset && it.Key.View == "" {
+		if it.Key.Kind == store.KindRRset && it.Key.View == rawView {
 			existing[it.Key] = it.Version
 		}
 	}
+	imported := 0
+	skipped := res.Skipped
 	importedKeys := make(map[store.Key]bool, len(res.RRsets))
 	for _, item := range res.RRsets {
-		importedKeys[store.RRsetKey(zone, item.RRset.Name, item.RRset.Type)] = true
+		if rawView != "" && isViewForbiddenType(item.RRset.Type) {
+			continue
+		}
+		importedKeys[store.RRsetViewKey(zone, rawView, item.RRset.Name, item.RRset.Type)] = true
 	}
 	var edits []store.RRsetEdit
+	netAdded := 0
 	if overwrite {
 		for k, ver := range existing {
 			if importedKeys[k] {
 				continue
 			}
-			if k.Name.Equal(zone) && (k.Type == dns.TypeSOA || k.Type == dns.TypeNS) {
+			if rawView == "" && k.Name.Equal(zone) && (k.Type == dns.TypeSOA || k.Type == dns.TypeNS) {
 				continue
 			}
 			edits = append(edits, store.RRsetEdit{EditItem: store.EditItem{Key: k, Base: ver}})
+			netAdded--
 		}
 	}
 	for _, item := range res.RRsets {
+		rr := item.RRset
+		if rawView != "" && isViewForbiddenType(rr.Type) {
+			skipped++
+			warnings = append(warnings, dns.ImportWarning{
+				Name:    rr.Name.String(),
+				Type:    rr.Type.String(),
+				Message: "skipped record type not permitted in named views",
+			})
+			continue
+		}
 		if len(item.Comment) > maxCommentLen {
 			return nil, invalid("invalid_request", fieldFinding("content",
 				fmt.Sprintf("Comment for %s %s exceeds the maximum length of %d bytes.", item.RRset.Name, item.RRset.Type, maxCommentLen)))
 		}
-		rr := item.RRset
-		k := store.RRsetKey(zone, rr.Name, rr.Type)
-		disabled := item.Disabled
-		if disabled && rr.Name.Equal(zone) && (rr.Type == dns.TypeSOA || rr.Type == dns.TypeNS) {
-			disabled = false
-			warnings = append(warnings, dns.ImportWarning{
-				Name:    rr.Name.String(),
-				Type:    rr.Type.String(),
-				Message: "apex SOA and NS records cannot be disabled; imported as enabled",
-			})
+		k := store.RRsetViewKey(zone, rawView, rr.Name, rr.Type)
+		base := existing[k]
+		if base.IsZero() {
+			netAdded++
 		}
-		edits = append(edits, store.RRsetEdit{
-			EditItem: store.EditItem{Key: k, Base: existing[k], Value: store.Value{RRset: &rr}},
-			Meta: &store.RRsetMetaPatch{
+		imported++
+		var meta *store.RRsetMetaPatch
+		if rawView == "" {
+			disabled := item.Disabled
+			if disabled && rr.Name.Equal(zone) && (rr.Type == dns.TypeSOA || rr.Type == dns.TypeNS) {
+				disabled = false
+				warnings = append(warnings, dns.ImportWarning{
+					Name:    rr.Name.String(),
+					Type:    rr.Type.String(),
+					Message: "apex SOA and NS records cannot be disabled; imported as enabled",
+				})
+			}
+			meta = &store.RRsetMetaPatch{
 				SetDisabled: true,
 				Disabled:    disabled,
 				SetComment:  true,
 				Comment:     item.Comment,
-			},
+			}
+		}
+		edits = append(edits, store.RRsetEdit{
+			EditItem: store.EditItem{Key: k, Base: base, Value: store.Value{RRset: &rr}},
+			Meta:     meta,
 		})
 	}
 	if len(edits) > store.MaxBatchItems {
@@ -750,7 +1043,15 @@ func (s *Server) toolImportZone(r *request, args jsontext.Value) (any, error) {
 	if len(edits) > 0 {
 		by := r.caller.Edit()
 		allowed := func(ctx context.Context) error {
-			return r.caller.Check(ctx, req)
+			if err := r.caller.Check(ctx, req); err != nil {
+				return err
+			}
+			if netAdded > 0 && zi.TenantID != "" {
+				if err := r.caller.CheckTenantRRsetQuota(ctx, zi.TenantID, netAdded); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
 		if dryRun {
 			previewRes, perr := s.Store.CommitRRsets(r, by.Author, by.Source, true, edits, allowed, nil)
@@ -759,31 +1060,35 @@ func (s *Server) toolImportZone(r *request, args jsontext.Value) (any, error) {
 					return nil, s.zoneConflict(r, zone, role)
 				}
 				if e, ok := errors.AsType[*store.InvalidError](perr); ok {
-					return nil, r.refusal(zone, e.Items, false, len(edits))
+					return nil, r.refusal(zone, rawView, e.Items, false, len(edits))
 				}
 				return nil, perr
 			}
 			if len(previewRes.Problems) > 0 {
-				return nil, r.refusal(zone, previewRes.Problems, false, len(edits))
+				return nil, r.refusal(zone, rawView, previewRes.Problems, false, len(edits))
 			}
 		} else if _, err := s.Store.CommitRRsets(r, by.Author, by.Source, false, edits, allowed, nil); err != nil {
 			if _, ok := errors.AsType[*store.ConflictError](err); ok {
 				return nil, s.zoneConflict(r, zone, role)
 			}
 			if e, ok := errors.AsType[*store.InvalidError](err); ok {
-				return nil, r.refusal(zone, e.Items, false, len(edits))
+				return nil, r.refusal(zone, rawView, e.Items, false, len(edits))
 			}
 			return nil, err
 		}
 		if !dryRun {
-			s.audit(r, "zone.import", nameText(zone), string(res.Format))
+			target := nameText(zone)
+			if rawView != "" {
+				target += "/" + rawView
+			}
+			s.audit(r, "zone.import", target, string(res.Format))
 		}
 	}
 	return importZoneResult{
 		Zone:     nameText(zone),
 		Format:   string(res.Format),
-		Imported: len(res.RRsets),
-		Skipped:  res.Skipped,
+		Imported: imported,
+		Skipped:  skipped,
 		DryRun:   dryRun,
 		Warnings: warnings,
 	}, nil
@@ -795,6 +1100,11 @@ func (s *Server) toolExportZone(r *request, args jsontext.Value) (any, error) {
 		return nil, err
 	}
 	rawZone := f.text("zone", maxNameText)
+	beforeView := len(f.findings)
+	rawView, hasView := f.optionalText("view", 63)
+	if hasView && len(f.findings) == beforeView && !store.ValidViewName(rawView) {
+		f.fail("view", "Must be a valid named view identifier.")
+	}
 	if err := f.done(); err != nil {
 		return nil, err
 	}
@@ -802,7 +1112,15 @@ func (s *Server) toolExportZone(r *request, args jsontext.Value) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := r.caller.Check(r, auth.Request{Action: auth.ReadRecords, Zone: zone}); err != nil {
+	if err := r.caller.CheckView(r, zone, rawView, auth.Viewer); err != nil {
+		return nil, err
+	}
+	if rawView != "" {
+		if _, ok := s.Store.ViewInfo(zone, rawView); !ok {
+			return nil, notFound()
+		}
+	}
+	if err := r.caller.Check(r, auth.Request{Action: auth.ReadRecords, Zone: zone, View: rawView}); err != nil {
 		return nil, err
 	}
 	var free func()
@@ -816,6 +1134,14 @@ func (s *Server) toolExportZone(r *request, args jsontext.Value) (any, error) {
 	if !ok {
 		return nil, notFound()
 	}
+	if rawView != "" {
+		if zi.Kind.IsSecondary() {
+			return nil, notFound()
+		}
+		if _, ok := s.Store.ViewInfo(zone, rawView); !ok {
+			return nil, notFound()
+		}
+	}
 	var data []byte
 	if zi.Kind.IsSecondary() {
 		sets, err := s.Store.SecondaryRRsets(r, zone)
@@ -824,17 +1150,31 @@ func (s *Server) toolExportZone(r *request, args jsontext.Value) (any, error) {
 		}
 		exported := make([]dns.ImportedRRset, 0, len(sets))
 		for _, rr := range sets {
+			ok, err := r.sees(zone, rawView, store.SetID{Name: rr.Name.Lower(), Type: rr.Type})
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
 			exported = append(exported, dns.ImportedRRset{RRset: rr})
 		}
 		data = dns.ExportBINDWithMeta(zone, exported)
 	} else {
-		items, err := s.Store.Items(r, store.Query{Kind: store.KindRRset, Zone: &zone})
+		items, err := s.Store.Items(r, store.Query{Kind: store.KindRRset, Zone: &zone, View: rawView})
 		if err != nil {
 			return nil, err
 		}
 		exported := make([]dns.ImportedRRset, 0, len(items))
 		for _, it := range items {
-			if it.Key.Kind == store.KindRRset && it.Key.View == "" && it.Active && it.Value.RRset != nil {
+			if it.Key.Kind == store.KindRRset && it.Key.View == rawView && it.Active && it.Value.RRset != nil {
+				ok, err := r.sees(zone, rawView, store.SetID{Name: it.Key.Name.Lower(), Type: it.Key.Type})
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					continue
+				}
 				var m store.RRsetMeta
 				if it.Value.Meta != nil {
 					m = *it.Value.Meta

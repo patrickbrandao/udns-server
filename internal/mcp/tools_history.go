@@ -118,13 +118,18 @@ func above(b store.HistoryBatch, floor store.Version) store.HistoryBatch {
 	return b
 }
 
-func hasVisible(b store.HistoryBatch, floor store.Version) bool {
-	if floor.IsZero() {
-		return len(b.Changes) > 0
+func filterBatchRules(r *request, zone dns.Name, b store.HistoryBatch, hasRules bool) store.HistoryBatch {
+	if !hasRules {
+		return b
 	}
-	return slices.ContainsFunc(b.Changes, func(c store.HistoryChange) bool {
-		return !c.Created.Zone.Less(floor)
+	b.Changes = slices.DeleteFunc(b.Changes, func(c store.HistoryChange) bool {
+		if c.Key.Kind != store.KindRRset {
+			return true
+		}
+		ok, err := r.sees(zone, c.Key.View, store.SetID{Name: c.Key.Name.Lower(), Type: c.Key.Type})
+		return err != nil || !ok
 	})
+	return b
 }
 
 func (s *Server) toolGetHistory(r *request, args jsontext.Value) (any, error) {
@@ -133,6 +138,11 @@ func (s *Server) toolGetHistory(r *request, args jsontext.Value) (any, error) {
 		return nil, err
 	}
 	rawZone := f.text("zone", maxNameText)
+	beforeView := len(f.findings)
+	rawView, hasView := f.optionalText("view", 63)
+	if hasView && len(f.findings) == beforeView && !store.ValidViewName(rawView) {
+		f.fail("view", "Must be a valid named view identifier.")
+	}
 	rawName, hasName := f.optionalText("name", maxNameText)
 	rawType, hasType := f.optionalText("type", 16)
 	cursorStr, _ := f.optionalText("cursor", 1024)
@@ -145,11 +155,32 @@ func (s *Server) toolGetHistory(r *request, args jsontext.Value) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := r.caller.Check(r, auth.Request{Action: auth.ReadRecords, Zone: zone}); err != nil {
+	if hasView {
+		if err := r.caller.CheckView(r, zone, rawView, auth.Viewer); err != nil {
+			return nil, err
+		}
+		if _, ok := s.Store.ViewInfo(zone, rawView); !ok {
+			return nil, notFound()
+		}
+	}
+	allowedView, err := r.caller.AllowedViewFunc(r, zone)
+	if err != nil {
+		return nil, err
+	}
+	if hasView {
+		targetView := rawView
+		allowedView = func(v string) bool { return v == targetView }
+	}
+	hasRules, err := r.caller.HasRecordRules(r, zone)
+	if err != nil {
 		return nil, err
 	}
 
-	q := store.HistoryQuery{Kinds: contentKinds, Zone: zone, Limit: limit + 1, Size: historyChunkSize}
+	kinds := contentKinds
+	if !allowedView("") {
+		kinds = []store.Kind{store.KindRRset}
+	}
+	q := store.HistoryQuery{Kinds: kinds, Zone: zone, AllowedView: allowedView, Limit: limit + 1, Size: historyChunkSize}
 	if hasName {
 		n, wrong := relativeName(rawName, zone)
 		if wrong != "" {
@@ -168,7 +199,7 @@ func (s *Server) toolGetHistory(r *request, args jsontext.Value) (any, error) {
 		q.Kinds = []store.Kind{store.KindRRset}
 	}
 
-	mark := listMark("get_history", nameText(zone), rawName, rawType)
+	mark := listMark("get_history", nameText(zone), rawView, rawName, rawType)
 	last, err := decodeCursor(mark, cursorStr)
 	if err != nil {
 		return nil, err
@@ -196,7 +227,7 @@ func (s *Server) toolGetHistory(r *request, args jsontext.Value) (any, error) {
 		return len(out.Items) == limit || size >= historyPageSize || changes >= historyPageChanges
 	}
 	for {
-		if full() && floor.IsZero() {
+		if full() && floor.IsZero() && !hasRules {
 			q.Limit = 1
 		} else if !full() {
 			q.Limit = limit - len(out.Items) + 1
@@ -212,8 +243,9 @@ func (s *Server) toolGetHistory(r *request, args jsontext.Value) (any, error) {
 			if b.Version.Less(floor) {
 				return out, nil
 			}
+			filtered := filterBatchRules(r, zone, above(b, floor), hasRules)
 			if full() {
-				if !hasVisible(b, floor) {
+				if len(filtered.Changes) == 0 {
 					q.Before = b.Version
 					continue
 				}
@@ -221,7 +253,7 @@ func (s *Server) toolGetHistory(r *request, args jsontext.Value) (any, error) {
 				out.NextCursor = &next
 				return out, nil
 			}
-			view := s.viewBatch(above(b, floor))
+			view := s.viewBatch(filtered)
 			if view == nil {
 				q.Before = b.Version
 				continue
@@ -238,7 +270,7 @@ func (s *Server) toolGetHistory(r *request, args jsontext.Value) (any, error) {
 	}
 }
 
-func (s *Server) visible(r *request, zone dns.Name, role auth.Role, batch store.Version) error {
+func (s *Server) visible(r *request, zone dns.Name, view string, role auth.Role, batch store.Version) error {
 	floor, err := s.floor(zone, role)
 	if err != nil {
 		return err
@@ -247,7 +279,17 @@ func (s *Server) visible(r *request, zone dns.Name, role auth.Role, batch store.
 	if next.Server++; next.Server == 0 {
 		next.Time++
 	}
-	found, err := s.Store.History(r, store.HistoryQuery{Kinds: contentKinds, Zone: zone, Before: next, Limit: 1})
+	kinds := contentKinds
+	if view != "" {
+		kinds = []store.Kind{store.KindRRset, store.KindZone}
+	}
+	found, err := s.Store.History(r, store.HistoryQuery{
+		Kinds:       kinds,
+		Zone:        zone,
+		AllowedView: func(v string) bool { return v == view },
+		Before:      next,
+		Limit:       1,
+	})
 	if err != nil {
 		return err
 	}
@@ -264,10 +306,15 @@ func (s *Server) toolRestore(r *request, args jsontext.Value) (any, error) {
 	}
 	rawZone := f.text("zone", maxNameText)
 	if rawZone == "" && len(f.findings) > 0 {
-		for _, k := range []string{"scope", "batch", "name", "type", "value", "version", "dry_run"} {
+		for _, k := range []string{"view", "scope", "batch", "name", "type", "value", "version", "dry_run"} {
 			f.known[k] = true
 		}
 		return nil, f.done()
+	}
+	beforeView := len(f.findings)
+	rawView, hasView := f.optionalText("view", 63)
+	if hasView && len(f.findings) == beforeView && !store.ValidViewName(rawView) {
+		f.fail("view", "Must be a valid named view identifier.")
 	}
 	zone, role, err := s.findZone(r, rawZone, auth.Editor)
 	if err != nil {
@@ -276,6 +323,20 @@ func (s *Server) toolRestore(r *request, args jsontext.Value) (any, error) {
 	if zi, ok := s.Store.ZoneInfo(store.ZoneKey(zone)); ok && store.NormalizeZoneKind(zi.Kind) != store.ZoneKindPrimary {
 		return nil, zoneReadOnlyProblem(zi.Kind)
 	}
+	if len(f.findings) > 0 {
+		for _, k := range []string{"scope", "batch", "name", "type", "value", "version", "dry_run"} {
+			f.known[k] = true
+		}
+		return nil, f.done()
+	}
+	if err := r.caller.CheckView(r, zone, rawView, auth.Editor); err != nil {
+		return nil, err
+	}
+	if rawView != "" {
+		if _, ok := s.Store.ViewInfo(zone, rawView); !ok {
+			return nil, notFound()
+		}
+	}
 
 	dryRunPtr := f.optionalBool("dry_run")
 	dryRun := dryRunPtr != nil && *dryRunPtr
@@ -283,7 +344,10 @@ func (s *Server) toolRestore(r *request, args jsontext.Value) (any, error) {
 
 	by := r.caller.Edit()
 	mayRestore := func(ctx context.Context) error {
-		if err := r.caller.Check(ctx, auth.Request{Action: auth.EditRecords, Zone: zone}); err != nil {
+		if err := r.caller.CheckView(ctx, zone, rawView, auth.Editor); err != nil {
+			return err
+		}
+		if err := r.caller.Check(ctx, auth.Request{Action: auth.EditRecords, Zone: zone, View: rawView}); err != nil {
 			return err
 		}
 		cur, err := r.caller.Role(ctx, zone)
@@ -296,7 +360,7 @@ func (s *Server) toolRestore(r *request, args jsontext.Value) (any, error) {
 	target := store.Restore{
 		Author:  by.Author,
 		Source:  by.Source,
-		Zone:    store.ZoneKey(zone),
+		Zone:    store.ZoneViewKey(zone, rawView),
 		Allowed: mayRestore,
 	}
 	target.Scope = store.RestoreScope(f.word("scope", string(store.RestoreSet), string(store.RestoreBatch), string(store.RestoreInstant)))
@@ -304,6 +368,9 @@ func (s *Server) toolRestore(r *request, args jsontext.Value) (any, error) {
 	if target.Scope == store.RestoreSet {
 		id := readSetID(f, zone)
 		target.Name, target.Type = id.Name, id.Type
+		if rawView != "" && target.Type != 0 && isViewForbiddenType(target.Type) {
+			f.fail("type", "%s", sentence(store.ErrViewForbiddenType))
+		}
 	}
 	if target.Scope != store.RestoreInstant && f.has("value") {
 		target.After = f.word("value", "before", "after") == "after"
@@ -335,11 +402,35 @@ func (s *Server) toolRestore(r *request, args jsontext.Value) (any, error) {
 	}
 	defer free()
 
-	if err := s.visible(r, zone, role, target.Batch); err != nil {
+	if err := s.visible(r, zone, rawView, role, target.Batch); err != nil {
 		return nil, err
 	}
 	if err := mayRestore(r); err != nil {
 		return nil, err
+	}
+	if !dryRun {
+		if zi, ok := s.Store.ZoneInfo(store.ZoneKey(zone)); ok && zi.TenantID != "" {
+			if preview, perr := s.Store.PreviewRestore(r, target); perr == nil {
+				netAdded := 0
+				for _, c := range preview.Changes {
+					if c.Key.Kind == store.KindRRset {
+						if c.Previous.IsZero() && !c.Value.IsZero() {
+							netAdded++
+						} else if !c.Previous.IsZero() && c.Value.IsZero() {
+							netAdded--
+						}
+					}
+				}
+				if netAdded > 0 {
+					target.Allowed = func(ctx context.Context) error {
+						if err := mayRestore(ctx); err != nil {
+							return err
+						}
+						return r.caller.CheckTenantRRsetQuota(ctx, zi.TenantID, netAdded)
+					}
+				}
+			}
+		}
 	}
 
 	run := s.Store.Restore
@@ -351,17 +442,17 @@ func (s *Server) toolRestore(r *request, args jsontext.Value) (any, error) {
 		return nil, s.zoneConflict(r, zone, role)
 	}
 	if e, ok := errors.AsType[*store.InvalidError](err); ok {
-		return nil, r.refusal(zone, e.Items, false, -1)
+		return nil, r.refusal(zone, rawView, e.Items, false, -1)
 	}
 	if err != nil {
 		return nil, err
 	}
 	if dryRun {
-		if err := s.visible(r, zone, role, target.Batch); err != nil {
+		if err := s.visible(r, zone, rawView, role, target.Batch); err != nil {
 			return nil, err
 		}
 	}
-	body, err := s.viewResult(r, zone, done.Result, restoreWarnings(zone, role, done), -1)
+	body, err := s.viewResult(r, zone, rawView, done.Result, restoreWarnings(zone, role, done), -1)
 	if err != nil {
 		return nil, err
 	}

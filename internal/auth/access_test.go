@@ -413,20 +413,32 @@ func TestRecordGroupAccess(t *testing.T) {
 		return val
 	}
 
+	// Create std-site record group and assign explicit F19 group permissions (specs/022 §1.C).
+	if _, err := x.store.CreateRecordGroup(ctx, store.CreateRecordGroupRequest{
+		Author: "admin", Source: store.SourceAPI, Name: "std-site",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	must[GroupPermission](t)(x.SetGroupPermission(ctx, x.Operator(), "editor", "std-site", GroupEditor, store.Version{}))
+	must[GroupPermission](t)(x.SetGroupPermission(ctx, x.Operator(), "viewer", "std-site", GroupViewer, store.Version{}))
+
 	adminGlobalTok := makeTok(adminSess, NewToken{
 		Name: "admin-global", Scope: Scope{Role: Administrator, AllZones: true},
 	})
 	adminScopedTok := makeTok(adminSess, NewToken{
-		Name: "admin-scoped", Scope: Scope{Role: Administrator, Zones: []dns.Name{zoneA}},
+		Name: "admin-scoped", Scope: Scope{Role: Administrator, Zones: []dns.Name{zoneA}, RecordGroups: []string{"std-site"}},
+	})
+	adminNoGroupTok := makeTok(adminSess, NewToken{
+		Name: "admin-nogrp", Scope: Scope{Role: Administrator, Zones: []dns.Name{zoneA}},
 	})
 	editorAllTok := makeTok(editorSess, NewToken{
 		Name: "ed-all", Scope: Scope{Role: Editor, AllZones: true},
 	})
 	editorZoneATok := makeTok(editorSess, NewToken{
-		Name: "ed-zonea", Scope: Scope{Role: Editor, Zones: []dns.Name{zoneA}},
+		Name: "ed-zonea", Scope: Scope{Role: Editor, Zones: []dns.Name{zoneA}, RecordGroups: []string{"std-site"}},
 	})
 	viewerZoneATok := makeTok(viewerSess, NewToken{
-		Name: "vw-zonea", Scope: Scope{Role: Viewer, Zones: []dns.Name{zoneA}},
+		Name: "vw-zonea", Scope: Scope{Role: Viewer, Zones: []dns.Name{zoneA}, RecordGroups: []string{"std-site"}},
 	})
 	acmeTok := makeTok(editorSess, NewToken{
 		Name: "ed-acme", Scope: Scope{Role: Editor, Zones: []dns.Name{zoneA}, ACMEOnly: true},
@@ -435,7 +447,7 @@ func TestRecordGroupAccess(t *testing.T) {
 		Name: "ed-rules", Scope: Scope{Role: Editor, Zones: []dns.Name{zoneA}, Rules: []Rule{{Pattern: "www.a.example", Types: []dns.Type{dns.TypeA}}}},
 	})
 
-	// Token whose explicit zone permission was later revoked must lose ReadRecordGroup / HasAnyZoneRole.
+	// Token whose explicit zone permission was later revoked must lose HasAnyZoneRole and receive ErrNotFound on std-site (no group perm).
 	x.addAccount("revoked", false)
 	x.permit("revoked", zoneA, Editor)
 	revSess := x.login("revoked")
@@ -463,14 +475,15 @@ func TestRecordGroupAccess(t *testing.T) {
 		{"operator", x.Operator(), nil, nil, nil, true, true, true, true},
 		{"admin-session", x.caller(adminSess), nil, nil, nil, true, true, true, true},
 		{"admin-global-token", tokCaller(adminGlobalTok), nil, nil, nil, true, true, true, true},
-		{"admin-scoped-token", tokCaller(adminScopedTok), nil, ErrForbidden, ErrForbidden, true, true, true, false},
-		{"editor-session", x.caller(editorSess), nil, ErrForbidden, ErrForbidden, true, true, true, false},
-		{"editor-all-token", tokCaller(editorAllTok), nil, ErrForbidden, ErrForbidden, true, true, true, false},
-		{"editor-zoneA-token", tokCaller(editorZoneATok), nil, ErrForbidden, ErrForbidden, true, true, true, false},
+		{"admin-scoped-token", tokCaller(adminScopedTok), nil, nil, nil, true, true, true, false},
+		{"admin-nogrp-token", tokCaller(adminNoGroupTok), ErrNotFound, ErrNotFound, ErrNotFound, true, true, true, false},
+		{"editor-session", x.caller(editorSess), nil, nil, ErrForbidden, true, true, true, false},
+		{"editor-all-token", tokCaller(editorAllTok), nil, nil, ErrForbidden, true, true, true, false},
+		{"editor-zoneA-token", tokCaller(editorZoneATok), nil, nil, ErrForbidden, true, true, true, false},
 		{"viewer-session", x.caller(viewerSess), nil, ErrForbidden, ErrForbidden, true, false, true, false},
 		{"viewer-zoneA-token", tokCaller(viewerZoneATok), nil, ErrForbidden, ErrForbidden, true, false, true, false},
-		{"none-session", x.caller(noneSess), ErrForbidden, ErrForbidden, ErrForbidden, false, false, false, false},
-		{"revoked-scoped-token", tokCaller(revokedScopedTok), ErrForbidden, ErrForbidden, ErrForbidden, false, false, false, false},
+		{"none-session", x.caller(noneSess), ErrNotFound, ErrNotFound, ErrNotFound, false, false, false, false},
+		{"revoked-scoped-token", tokCaller(revokedScopedTok), ErrNotFound, ErrNotFound, ErrNotFound, false, false, false, false},
 		{"acme-token", tokCaller(acmeTok), ErrForbidden, ErrForbidden, ErrForbidden, false, false, true, false},
 		{"rules-token", tokCaller(rulesTok), ErrForbidden, ErrForbidden, ErrForbidden, false, false, true, false},
 	}
@@ -524,7 +537,7 @@ func TestRecordGroupAccess(t *testing.T) {
 	if got := requestOf(store.EditItem{Key: store.RecordGroupKey("g1"), Value: store.Value{Data: json.RawMessage(`{}`)}}); got.Action != ManageRecordGroup || got.Group != "g1" {
 		t.Errorf("requestOf(create group) = %+v", got)
 	}
-	if got := requestOf(store.EditItem{Key: store.RecordGroupKey("g1"), Base: ver, Value: store.Value{Data: json.RawMessage(`{}`)}}); got.Action != EditRecordGroup || got.Group != "g1" {
+	if got := requestOf(store.EditItem{Key: store.RecordGroupKey("g1"), Base: ver, Value: store.Value{Data: json.RawMessage(`{}`)}}); got.Action != ManageRecordGroup || got.Group != "g1" {
 		t.Errorf("requestOf(update group) = %+v", got)
 	}
 	if got := requestOf(store.EditItem{Key: store.RecordGroupKey("g1"), Base: ver}); got.Action != ManageRecordGroup || got.Group != "g1" {

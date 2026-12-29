@@ -202,6 +202,15 @@ func (s *nonBatchAccessStore) ZoneInfo(z store.Key) (store.ZoneInfo, bool) {
 	return s.inner.ZoneInfo(z)
 }
 func (s *nonBatchAccessStore) ZoneInfos() []store.ZoneInfo { return s.inner.ZoneInfos() }
+func (s *nonBatchAccessStore) ZoneViewRRsetCount(zoneKey store.Key) int {
+	return s.inner.ZoneViewRRsetCount(zoneKey)
+}
+func (s *nonBatchAccessStore) TenantResourceCounts(tenantSlug string) (zones, rrsets, groups int) {
+	return s.inner.TenantResourceCounts(tenantSlug)
+}
+func (s *nonBatchAccessStore) ListViews(ctx context.Context, zone dns.Name) ([]store.ViewInfo, error) {
+	return s.inner.ListViews(ctx, zone)
+}
 func (s *nonBatchAccessStore) SetDetails(ctx context.Context, zone store.Key, sets []store.SetID, size int) ([]store.SetDetails, int, error) {
 	return s.inner.SetDetails(ctx, zone, sets, size)
 }
@@ -276,6 +285,9 @@ func (s *nonBatchAccessStore) DetachRecordGroup(ctx context.Context, req store.D
 }
 func (s *nonBatchAccessStore) ZoneEffectiveRRsets(ctx context.Context, zoneKey store.Key, includeInherited bool) ([]store.EffectiveRRset, error) {
 	return s.inner.ZoneEffectiveRRsets(ctx, zoneKey, includeInherited)
+}
+func (s *nonBatchAccessStore) ZoneEffectiveRRsetsWithOptions(ctx context.Context, zoneKey store.Key, opts store.EffectiveRRsetOptions) ([]store.EffectiveRRset, error) {
+	return s.inner.ZoneEffectiveRRsetsWithOptions(ctx, zoneKey, opts)
 }
 func (s *nonBatchAccessStore) GroupHistory(ctx context.Context, q store.GroupHistoryQuery) ([]store.HistoryBatch, error) {
 	return s.inner.GroupHistory(ctx, q)

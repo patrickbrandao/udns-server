@@ -50,6 +50,8 @@ func TestStatusDoesNotRenewTheSession(t *testing.T) {
 func TestLimitOfTheBody(t *testing.T) {
 	x := newTester(t)
 	x.addZone("example.com")
+	x.addGroup("shared-group")
+	x.addTenant(auth.TenantInput{Slug: "shared-tenant", Name: "Shared Tenant"})
 	admin := x.signedIn("admin", true, false)
 	found := 0
 	for _, r := range x.routes {
@@ -64,7 +66,7 @@ func TestLimitOfTheBody(t *testing.T) {
 		case "/tools/tlsa-from-pem":
 			limit = 131072
 		}
-		path := strings.NewReplacer("{zone}", "example.com", "{name}", "www", "{type}", "A", "{user}", "nobody", "{action}", "enable").Replace(r.path)
+		path := strings.NewReplacer("{zone}", "example.com", "{group}", "shared-group", "{tenant}", "shared-tenant", "{name}", "www", "{type}", "A", "{user}", "nobody", "{action}", "enable").Replace(r.path)
 		for _, c := range []struct {
 			size    int
 			unknown bool

@@ -83,7 +83,12 @@ When DNSSEC is enabled on a zone, every named view is signed with the **same zon
 
 ## Managing views through the API
 
-View management follows the same zone permissions as records: `viewer` reads views and overrides, `editor` and `administrator` create, update, and delete them. Tokens restricted to ACME challenges (`acme_only`) are refused with `403 credential_not_accepted`, and tokens restricted by granular `rules` are refused with `403 forbidden`, on all view routes and whenever `?view=` is specified, because both operate only on the default view.
+View management and per-view record access support granular multi-tenant permissions (`specs/022`, `D-0070`):
+
+- **View definitions (`POST/PUT/DELETE /zones/{zone}/views*`):** require the `manage_views` capability (enabled by default for Global Administrators, `tenant_admin`, and `zone_admin`, or opted in explicitly on an `editor`). An account that only has `editor` on a specific view (without `manage_views`) can edit records and record-group bindings inside that view, but **cannot** create, delete, or change `priority`, `networks`, `countries`, or `private` on any view (`403 forbidden`), preventing traffic hijacking between views.
+- **Per-view visibility (`views_mode: "explicit"`):** `GET /zones/{zone}/views` returns only views where the caller has at least `viewer`; accessing a hidden named view (`GET /views/{view}` or `?view={view}`) always answers `404 not_found` (zero oracle).
+- **Default-view isolation (`@default: "none"`):** when an account has `none` on `@default` and access to one or more named views, requests targeting the default view answer `403 view_access_denied`, `GET /zones` sums `rrset_count` strictly across accessible views, `GET /rrsets?view=<name>&include_inherited=true` never leaks records or record groups inherited from the default view, and `GET /history` omits batches from hidden views, `@default`, and DNSSEC.
+- **Restricted tokens:** tokens with `acme_only: true` are refused with `403 credential_not_accepted` on all view routes and `?view=`; tokens with granular `rules` without explicit `views` are refused with `403 forbidden`. Tokens with an explicit `views` map can only read/edit their permitted views.
 
 Create a view for an internal network:
 

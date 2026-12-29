@@ -647,7 +647,7 @@ func (a *API) setZoneTransfer(r *request) (reply, error) {
 		return reply{}, invalid("invalid_request", fieldFinding("transfer", cut(err.Error())))
 	}
 	allowed := func(ctx context.Context) error {
-		if err := r.caller.Check(ctx, auth.Request{Action: auth.ManageZone, Zone: r.zone}); err != nil {
+		if err := r.caller.Check(ctx, auth.Request{Action: auth.ManageTransfers, Zone: r.zone}); err != nil {
 			return err
 		}
 		curZI, exists := a.Store.ZoneInfo(store.ZoneKey(r.zone))
@@ -690,7 +690,7 @@ func (a *API) setZoneTransfer(r *request) (reply, error) {
 }
 
 func (a *API) resyncZone(r *request) (reply, error) {
-	if err := r.caller.Check(r, auth.Request{Action: auth.ManageZone, Zone: r.zone}); err != nil {
+	if err := r.caller.Check(r, auth.Request{Action: auth.ManageTransfers, Zone: r.zone}); err != nil {
 		return reply{}, err
 	}
 	zi, ok := a.Store.ZoneInfo(store.ZoneKey(r.zone))
@@ -713,7 +713,7 @@ func (a *API) resyncZone(r *request) (reply, error) {
 }
 
 func (a *API) notifyZone(r *request) (reply, error) {
-	if err := r.caller.Check(r, auth.Request{Action: auth.EditRecords, Zone: r.zone}); err != nil {
+	if err := r.caller.Check(r, auth.Request{Action: auth.ManageTransfers, Zone: r.zone}); err != nil {
 		return reply{}, err
 	}
 	zi, ok := a.Store.ZoneInfo(store.ZoneKey(r.zone))
@@ -743,6 +743,9 @@ func (a *API) notifyZone(r *request) (reply, error) {
 }
 
 func (a *API) listCatalogMembers(r *request) (reply, error) {
+	if err := r.caller.CheckView(r, r.zone, "", auth.Viewer); err != nil {
+		return reply{}, err
+	}
 	zi, ok := a.Store.ZoneInfo(store.ZoneKey(r.zone))
 	if !ok {
 		return reply{}, notFound()

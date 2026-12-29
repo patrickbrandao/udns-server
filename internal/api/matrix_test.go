@@ -15,7 +15,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
-// pending has the operations of the contract that the server does not have yet. All 76 operations of the
+// pending has the operations of the contract that the server does not have yet. All 90 operations of the
 // contract are now active.
 var pending = map[string]string{}
 
@@ -24,6 +24,13 @@ func ensureSharedGroup(x *tester) store.RecordGroupInfo {
 		return g
 	}
 	return x.addGroup("shared-group")
+}
+
+func ensureSharedTenant(x *tester) auth.Tenant {
+	if t, _, err := x.Auth.Tenant(x.t.Context(), x.Auth.Operator(), "shared-tenant"); err == nil {
+		return t
+	}
+	return x.addTenant(auth.TenantInput{Slug: "shared-tenant", Name: "Shared Tenant"})
 }
 
 func ensureCatalogZone(x *tester, who actor) {
@@ -135,7 +142,7 @@ var samples = map[string]func(x *tester, who actor, n int) call{
 	"deleteView": func(x *tester, who actor, n int) call {
 		name, ver := "shared-view", store.Version{Time: 1}.String()
 		if who.Credential != contract.NoCredential && who.Credential != contract.AcmeTokenCredential &&
-			!who.TemporaryPassword && auth.Role(who.Role).AtLeast(auth.Editor) {
+			!who.TemporaryPassword && who.Role == contract.Administrator {
 			name = fmt.Sprintf("del-view-%d", n)
 			ver = x.addView("example.com", name, 20, []string{"192.0.2.0/24"}, nil).String()
 		} else if v, ok := x.store.ViewInfo(mustName("example.com"), name); ok {
@@ -442,6 +449,103 @@ var samples = map[string]func(x *tester, who actor, n int) call{
 			body:    map[string]any{"scope": "batch", "batch": ver.String()},
 		}
 	},
+	"getPermission": func(x *tester, _ actor, _ int) call {
+		if _, err := x.Auth.Permission(x.t.Context(), x.Auth.Operator(), "target", mustName("example.com")); err != nil {
+			x.permit("target", "example.com", auth.Viewer)
+		}
+		return call{path: "/users/target/permissions/example.com"}
+	},
+	"listGroupPermissions": func(*tester, actor, int) call {
+		return call{path: "/users/target/group-permissions"}
+	},
+	"getGroupPermission": func(x *tester, _ actor, _ int) call {
+		ensureSharedGroup(x)
+		if _, err := x.Auth.GroupPermission(x.t.Context(), x.Auth.Operator(), "target", "shared-group"); err != nil {
+			x.permitGroup("target", "shared-group", auth.GroupViewer)
+		}
+		return call{path: "/users/target/group-permissions/shared-group"}
+	},
+	"setGroupPermission": func(x *tester, _ actor, n int) call {
+		grp := fmt.Sprintf("gperm-%d", n)
+		x.addGroup(grp)
+		return call{
+			path:   "/users/target/group-permissions/" + grp,
+			header: http.Header{"If-None-Match": {"*"}},
+			body:   map[string]any{"role": "editor"},
+		}
+	},
+	"deleteGroupPermission": func(x *tester, who actor, n int) call {
+		ensureSharedGroup(x)
+		grp := "shared-group"
+		ver := store.Version{Time: 1}.String()
+		if who.Credential == contract.SessionCredential && who.Role == contract.Administrator && !who.TemporaryPassword {
+			grp = fmt.Sprintf("gdel-%d", n)
+			x.addGroup(grp)
+			ver = x.permitGroup("target", grp, auth.GroupViewer).Version.String()
+		}
+		return call{path: "/users/target/group-permissions/" + grp, ifMatch: ver}
+	},
+	"listTenants": func(x *tester, _ actor, _ int) call {
+		ensureSharedTenant(x)
+		return call{path: "/tenants"}
+	},
+	"createTenant": func(_ *tester, _ actor, n int) call {
+		return call{
+			path: "/tenants",
+			body: map[string]any{"slug": fmt.Sprintf("ten-%d", n), "name": fmt.Sprintf("Tenant %d", n)},
+		}
+	},
+	"getTenant": func(x *tester, _ actor, _ int) call {
+		ensureSharedTenant(x)
+		return call{path: "/tenants/shared-tenant"}
+	},
+	"updateTenant": func(x *tester, _ actor, n int) call {
+		t := ensureSharedTenant(x)
+		return call{
+			path:    "/tenants/shared-tenant",
+			ifMatch: t.Version.String(),
+			body:    map[string]any{"name": fmt.Sprintf("Shared Tenant %d", n)},
+		}
+	},
+	"deleteTenant": func(x *tester, who actor, n int) call {
+		slug, ver := "shared-tenant", ensureSharedTenant(x).Version.String()
+		if who.Credential == contract.SessionCredential && who.Role == contract.Administrator && !who.TemporaryPassword {
+			slug = fmt.Sprintf("tdel-%d", n)
+			ver = x.addTenant(auth.TenantInput{Slug: slug, Name: "Del Tenant"}).Version.String()
+		}
+		return call{path: "/tenants/" + slug, ifMatch: ver}
+	},
+	"listTenantMembers": func(x *tester, _ actor, _ int) call {
+		ensureSharedTenant(x)
+		return call{path: "/tenants/shared-tenant/members"}
+	},
+	"getTenantMember": func(x *tester, _ actor, _ int) call {
+		ensureSharedTenant(x)
+		if _, err := x.Auth.TenantMember(x.t.Context(), x.Auth.Operator(), "shared-tenant", "target"); err != nil {
+			x.addTenantMember("shared-tenant", "target", auth.TenantViewer)
+		}
+		return call{path: "/tenants/shared-tenant/members/target"}
+	},
+	"setTenantMember": func(x *tester, _ actor, n int) call {
+		ensureSharedTenant(x)
+		u := fmt.Sprintf("tm-%d", n)
+		x.addAccount(u, false)
+		return call{
+			path:   "/tenants/shared-tenant/members/" + u,
+			header: http.Header{"If-None-Match": {"*"}},
+			body:   map[string]any{"role": "tenant_viewer"},
+		}
+	},
+	"deleteTenantMember": func(x *tester, who actor, n int) call {
+		ensureSharedTenant(x)
+		u, ver := "target", store.Version{Time: 1}.String()
+		if who.Credential == contract.SessionCredential && who.Role == contract.Administrator && !who.TemporaryPassword {
+			u = fmt.Sprintf("tmdel-%d", n)
+			x.addAccount(u, false)
+			ver = x.addTenantMember("shared-tenant", u, auth.TenantViewer).Version.String()
+		}
+		return call{path: "/tenants/shared-tenant/members/" + u, ifMatch: ver}
+	},
 }
 
 // actor is somebody who makes requests.
@@ -465,6 +569,8 @@ func actors(x *tester) []actor {
 	x.t.Helper()
 	x.addZone("example.com", "other.example")
 	x.addAccount("target", false)
+	ensureSharedGroup(x)
+	ensureSharedTenant(x)
 	out := []actor{{name: "nobody"}}
 	for _, role := range []auth.Role{auth.Administrator, auth.Editor, auth.Viewer, ""} {
 		name := "has-no-role"
@@ -479,6 +585,8 @@ func actors(x *tester) []actor {
 		}
 		if role != auth.Administrator {
 			x.permit(name, "example.com", role)
+			x.permitGroup(name, "shared-group", auth.GroupViewer)
+			x.addTenantMember("shared-tenant", name, auth.TenantViewer)
 		}
 		_, value := x.addToken(session, auth.NewToken{Name: "of " + name, Scope: auth.Scope{Role: role, AllZones: true}})
 		out = append(out, actor{contract.Actor{Credential: contract.TokenCredential, Role: contract.Role(role)}, "token of " + name, "", value})
@@ -648,6 +756,7 @@ func TestRefusals(t *testing.T) {
 	_, token := x.addToken(admin.session, auth.NewToken{Name: "t", Scope: auth.Scope{Role: auth.Administrator, AllZones: true}})
 	editor := x.signedIn("editor", false, false)
 	permitted := map[string]bool{}
+	permittedGroups := map[string]bool{}
 	n := 100
 	for i := range x.routes {
 		route := &x.routes[i]
@@ -696,6 +805,13 @@ func TestRefusals(t *testing.T) {
 				if !permitted[z] {
 					x.permit("editor", z, auth.Editor)
 					permitted[z] = true
+				}
+			}
+			if route.ofRecordGroupItem() {
+				g := strings.Split(good.path, "/")[2]
+				if !permittedGroups[g] {
+					x.permitGroup("editor", g, auth.GroupViewer)
+					permittedGroups[g] = true
 				}
 			}
 			// The role comes before what is wrong in the rest of the request.

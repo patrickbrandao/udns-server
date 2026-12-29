@@ -71,11 +71,11 @@ func TestF13ZoneECSAndPrivateViewAPI(t *testing.T) {
 		body:    map[string]any{"enabled": false},
 	}).want(412, "version_conflict")
 
-	// Create private view and toggle private via PUT.
+	// Create private view and toggle private via PUT (requires manage_views capability).
 	got = x.do(call{
 		method:  http.MethodPost,
 		path:    "/zones/example.com/views",
-		session: editor,
+		session: admin,
 		body: map[string]any{
 			"name":     "corp",
 			"priority": 10,
@@ -96,7 +96,7 @@ func TestF13ZoneECSAndPrivateViewAPI(t *testing.T) {
 	got = x.do(call{
 		method:  http.MethodPut,
 		path:    "/zones/example.com/views/corp",
-		session: editor,
+		session: admin,
 		ifMatch: viewVer,
 		body: map[string]any{
 			"priority": 15,
@@ -115,7 +115,7 @@ func TestF13ZoneECSAndPrivateViewAPI(t *testing.T) {
 	got = x.do(call{
 		method:  http.MethodPut,
 		path:    "/zones/example.com/views/corp",
-		session: editor,
+		session: admin,
 		ifMatch: viewVer2,
 		body: map[string]any{
 			"priority": 15,

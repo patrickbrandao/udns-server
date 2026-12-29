@@ -79,6 +79,7 @@ tags:
   - { name: TSIG keys, description: "Keys of a zone for DNS UPDATE." }
   - { name: Tokens, description: "API tokens of the own account." }
   - { name: Accounts, description: "Accounts and their roles in each zone." }
+  - { name: Tenants, description: "Multi-tenant workspaces, resource quotas, and memberships." }
   - { name: Servers, description: "Servers of the group." }
   - { name: Logs, description: "Query logging, debug mode, audit and accesses." }
 
@@ -129,6 +130,14 @@ x-problem-codes:
     status: 403
     done: nothing
     meaning: Signing in, a session and a token are refused over HTTP without encryption, except from the machine of the server or through a trusted proxy that reports HTTPS. The credential was not looked at; if it was sent through a network, change it.
+  - code: view_access_denied
+    status: 403
+    done: nothing
+    meaning: The account or token has access to one or more named views of this zone, but not to its default view.
+  - code: zone_suffix_forbidden
+    status: 403
+    done: nothing
+    meaning: The zone name does not match any allowed suffix configured on the target tenant.
   - code: not_found
     status: 404
     done: nothing
@@ -204,6 +213,14 @@ x-problem-codes:
     done: nothing
     meaning: The record group is already attached to the target zone or view, or listed more than once.
     fields: [errors]
+  - code: quota_exceeded
+    status: 409
+    done: nothing
+    meaning: The tenant quota for zones, RRsets, record groups, or named views per zone would be exceeded.
+  - code: tenant_in_use
+    status: 409
+    done: nothing
+    meaning: The tenant still has assigned zones, record groups, or members. Reassign or remove zones and record groups first, or pass force=true to detach members.
   - code: version_conflict
     status: 412
     done: nothing
@@ -637,11 +654,11 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/ForbiddenWrite" }
         "409":
-          description: One of the zones exists. None was created.
-          x-codes: [zone_exists]
+          description: One of the zones already exists, or the tenant quota would be exceeded. None was created.
+          x-codes: [zone_exists, quota_exceeded]
           content:
             application/problem+json:
-              schema: { $ref: "#/components/schemas/ProblemWithErrors" }
+              schema: { $ref: "#/components/schemas/ZoneCreateConflict" }
               example:
                 type: about:blank
                 title: Conflict
@@ -738,6 +755,7 @@ paths:
           in: query
           description: When true, validates and returns the import preview without modifying the zone.
           schema: { type: boolean }
+        - $ref: "#/components/parameters/ViewQuery"
         - $ref: "#/components/parameters/RequestOrigin"
         - $ref: "#/components/parameters/ExpectedAccount"
       requestBody:
@@ -812,11 +830,12 @@ paths:
       operationId: exportZone
       tags: [Zones]
       summary: Export a zone as a BIND Zone File
-      description: Exports the active records of the zone (including locally transferred records of secondary zones) in RFC 1035 BIND Zone File format.
+      description: Exports the active records of the zone (or of a named view when `view` is given, including locally transferred records of secondary zones) in RFC 1035 BIND Zone File format.
       security: [{ session: [] }, { token: [] }]
       x-minimum-role: viewer
       x-phase: F10
       parameters:
+        - $ref: "#/components/parameters/ViewQuery"
         - $ref: "#/components/parameters/ExpectedAccount"
       responses:
         "200":
@@ -884,11 +903,11 @@ paths:
         "403": { $ref: "#/components/responses/ForbiddenWrite" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409":
-          description: The target zone already exists.
-          x-codes: [zone_exists]
+          description: The target zone already exists, or the tenant quota would be exceeded.
+          x-codes: [zone_exists, quota_exceeded]
           content:
             application/problem+json:
-              schema: { $ref: "#/components/schemas/ProblemWithErrors" }
+              schema: { $ref: "#/components/schemas/ZoneCreateConflict" }
               example:
                 type: about:blank
                 title: Conflict
@@ -1006,11 +1025,11 @@ paths:
       tags: [Views]
       summary: Create a named view
       description: |
-        Creates a named view in the zone, with up to 32 named views per zone. At least one CIDR network or ISO 3166-1
-        alpha-2 country code is required. A view inherits all records from the default view except the record sets
-        explicitly overridden in it.
+        Creates a named view in the zone, with up to 32 named views per zone (and within any tenant `max_views_per_zone` quota).
+        Requires `manage_views` capability (`administrator`, `zone_admin`, `tenant_admin`, or `editor` with `manage_views`).
+        At least one CIDR network or ISO 3166-1 alpha-2 country code is required.
       security: [{ session: [] }, { token: [] }]
-      x-minimum-role: editor
+      x-minimum-role: administrator
       x-phase: F6
       parameters:
         - $ref: "#/components/parameters/RequestOrigin"
@@ -1095,9 +1114,9 @@ paths:
       operationId: putView
       tags: [Views]
       summary: Update a named view
-      description: Replaces the priority, networks and countries of an existing named view. Send its current version in `If-Match`.
+      description: Replaces the priority, networks, countries, private flag, and attached groups of an existing named view. Requires `manage_views` capability. Send its current version in `If-Match`.
       security: [{ session: [] }, { token: [] }]
-      x-minimum-role: editor
+      x-minimum-role: administrator
       x-phase: F6
       parameters:
         - $ref: "#/components/parameters/IfMatch"
@@ -1146,9 +1165,9 @@ paths:
       operationId: deleteView
       tags: [Views]
       summary: Delete a named view
-      description: Deletes the named view and all record overrides stored in it, in all servers.
+      description: Deletes the named view and all record overrides stored in it, in all servers. Requires `manage_views` capability.
       security: [{ session: [] }, { token: [] }]
-      x-minimum-role: editor
+      x-minimum-role: administrator
       x-phase: F6
       parameters:
         - $ref: "#/components/parameters/IfMatch"
@@ -1479,6 +1498,7 @@ paths:
           in: query
           description: Only the changes of the sets of this type.
           schema: { $ref: "#/components/schemas/RRType" }
+        - $ref: "#/components/parameters/ViewQuery"
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"
         - $ref: "#/components/parameters/ExpectedAccount"
@@ -1530,6 +1550,7 @@ paths:
       x-phase: F2
       parameters:
         - $ref: "#/components/parameters/DryRun"
+        - $ref: "#/components/parameters/ViewQuery"
         - $ref: "#/components/parameters/IfMatchUnlessDryRun"
         - $ref: "#/components/parameters/RequestOrigin"
         - $ref: "#/components/parameters/ExpectedAccount"
@@ -2170,8 +2191,9 @@ paths:
       operationId: notifyZone
       tags: [Zones]
       summary: Send a manual DNS NOTIFY (RFC 1996) for a Primary or Catalog zone
+      description: Requires `manage_transfers` capability (`administrator`, `zone_admin`, `tenant_admin`, or `editor` with `manage_transfers`).
       security: [{ session: [] }, { token: [] }]
-      x-minimum-role: editor
+      x-minimum-role: administrator
       x-phase: F15
       parameters:
         - $ref: "#/components/parameters/RequestOrigin"
@@ -2948,11 +2970,51 @@ paths:
     parameters:
       - $ref: "#/components/parameters/User"
       - $ref: "#/components/parameters/Zone"
+    get:
+      operationId: getPermission
+      tags: [Accounts]
+      summary: Read one zone permission of an account
+      description: Returns the granular zone permission (`role`, `views_mode`, `views`, `capabilities`, `record_rules`). Accessible to Global Administrators and to `tenant_admin` accounts for members and zones of their tenant.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F19
+      parameters:
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: The zone permission.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Permission" }
+              example:
+                zone: example.com
+                role: editor
+                views_mode: all
+                views: []
+                capabilities:
+                  manage_dnssec: false
+                  manage_views: false
+                  manage_transfers: false
+                  manage_tsig: true
+                  manage_groups_binding: true
+                  manage_generate: false
+                  manage_options: false
+                record_rules: []
+                version: 019c14182c00000000a1b2c3d4e5f607
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
     put:
       operationId: putPermission
       tags: [Accounts]
       summary: Give a role in a zone
-      description: "`If-Match` to change the permission that was read, or `If-None-Match: *` to give a new one."
+      description: "`If-Match` to change the permission that was read, or `If-None-Match: *` to give a new one. Supports granular `views_mode`, per-view `views`, `capabilities`, and `record_rules` (F19)."
       security: [{ session: [] }]
       x-minimum-role: administrator
       x-phase: F2
@@ -3007,6 +3069,497 @@ paths:
         "403": { $ref: "#/components/responses/ForbiddenWrite" }
         "404": { $ref: "#/components/responses/NotFound" }
         "412": { $ref: "#/components/responses/PermissionChanged" }
+        "428": { $ref: "#/components/responses/VersionRequired" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /users/{user}/group-permissions:
+    parameters:
+      - $ref: "#/components/parameters/User"
+    get:
+      operationId: listGroupPermissions
+      tags: [Accounts]
+      summary: Record Group permissions of an account
+      description: Lists explicit Record Group roles assigned to the account in canonical group name order. Accessible to Global Administrators and to `tenant_admin` accounts for members and groups of their tenant.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F19
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: A page of Record Group permissions.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GroupPermissionPage" }
+              example:
+                items: [{ group: std-site-01, role: viewer, version: 019c14182c00000000a1b2c3d4e5f607 }]
+                next_cursor: null
+        "400": { $ref: "#/components/responses/BadList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
+  /users/{user}/group-permissions/{group}:
+    parameters:
+      - $ref: "#/components/parameters/User"
+      - $ref: "#/components/parameters/RecordGroup"
+    get:
+      operationId: getGroupPermission
+      tags: [Accounts]
+      summary: Read one Record Group permission of an account
+      description: Returns the explicit Record Group role assigned to the account.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F19
+      parameters:
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: The Record Group permission.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GroupPermission" }
+              example: { group: std-site-01, role: editor, version: 019c14182c00000000a1b2c3d4e5f607 }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+    put:
+      operationId: setGroupPermission
+      tags: [Accounts]
+      summary: Give a role on a Record Group
+      description: "`If-Match` to update an existing Record Group permission, or `If-None-Match: *` to grant a new one. Session only."
+      security: [{ session: [] }]
+      x-minimum-role: administrator
+      x-phase: F19
+      parameters:
+        - $ref: "#/components/parameters/IfMatchOrNew"
+        - $ref: "#/components/parameters/IfNoneMatch"
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/GroupPermissionInput" }
+            example: { role: editor }
+      responses:
+        "200":
+          description: The Record Group permission.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GroupPermission" }
+              example: { group: std-site-01, role: editor, version: 019c14182c00000000a1b2c3d4e5f607 }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "412": { $ref: "#/components/responses/GroupPermissionChanged" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "428": { $ref: "#/components/responses/VersionRequired" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+    delete:
+      operationId: deleteGroupPermission
+      tags: [Accounts]
+      summary: Revoke a role on a Record Group
+      description: Removes the explicit Record Group role from the account. Session only.
+      security: [{ session: [] }]
+      x-minimum-role: administrator
+      x-phase: F19
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "204": { description: The Record Group permission is revoked. }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "412": { $ref: "#/components/responses/GroupPermissionChanged" }
+        "428": { $ref: "#/components/responses/VersionRequired" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /tenants:
+    get:
+      operationId: listTenants
+      tags: [Tenants]
+      summary: Tenants visible to the account
+      description: Returns all Tenants for Global Administrators, or only the Tenants the account belongs to, in slug order.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: viewer
+      x-phase: F19
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: A page of Tenants.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TenantPage" }
+              example:
+                items:
+                  - slug: acme
+                    name: Acme Corp
+                    description: Customer workspace
+                    quotas:
+                      max_zones: 50
+                      max_rrsets: 10000
+                      max_record_groups: 20
+                      max_views_per_zone: 8
+                    allowed_zone_suffixes: [acme.example]
+                    zone_count: 3
+                    rrset_count: 42
+                    record_group_count: 1
+                    member_count: 2
+                    created_at: "2026-01-31T12:00:00Z"
+                    version: 019c14182c00000000a1b2c3d4e5f607
+                next_cursor: null
+        "400": { $ref: "#/components/responses/BadList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+    post:
+      operationId: createTenant
+      tags: [Tenants]
+      summary: Create a Tenant
+      description: Creates a new multi-tenant workspace with optional quotas and allowed zone suffixes. Global Administrator with a session only.
+      security: [{ session: [] }]
+      x-minimum-role: administrator
+      x-phase: F19
+      parameters:
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NewTenant" }
+            example:
+              slug: acme
+              name: Acme Corp
+              description: Customer workspace
+              quotas:
+                max_zones: 50
+                max_rrsets: 10000
+                max_record_groups: 20
+                max_views_per_zone: 8
+              allowed_zone_suffixes: [acme.example]
+      responses:
+        "201":
+          description: The created Tenant.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Tenant" }
+              example:
+                slug: acme
+                name: Acme Corp
+                description: Customer workspace
+                quotas:
+                  max_zones: 50
+                  max_rrsets: 10000
+                  max_record_groups: 20
+                  max_views_per_zone: 8
+                allowed_zone_suffixes: [acme.example]
+                zone_count: 0
+                rrset_count: 0
+                record_group_count: 0
+                member_count: 0
+                created_at: "2026-01-31T12:00:00Z"
+                version: 019c14182c00000000a1b2c3d4e5f607
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "409": { $ref: "#/components/responses/NameInUse" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /tenants/{tenant}:
+    parameters:
+      - $ref: "#/components/parameters/Tenant"
+    get:
+      operationId: getTenant
+      tags: [Tenants]
+      summary: Read one Tenant
+      description: Returns a Tenant's settings, quotas, and live resource counts. Returns `404` when the Tenant does not exist or the account is not a member (except Global Administrators).
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: viewer
+      x-phase: F19
+      parameters:
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: The Tenant.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Tenant" }
+              example:
+                slug: acme
+                name: Acme Corp
+                description: Customer workspace
+                quotas:
+                  max_zones: 50
+                  max_rrsets: 10000
+                  max_record_groups: 20
+                  max_views_per_zone: 8
+                allowed_zone_suffixes: [acme.example]
+                zone_count: 3
+                rrset_count: 42
+                record_group_count: 1
+                member_count: 2
+                created_at: "2026-01-31T12:00:00Z"
+                version: 019c14182c00000000a1b2c3d4e5f607
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+    put:
+      operationId: updateTenant
+      tags: [Tenants]
+      summary: Update a Tenant
+      description: Replaces name, description, quotas, and allowed zone suffixes of a Tenant. Global Administrator with a session only.
+      security: [{ session: [] }]
+      x-minimum-role: administrator
+      x-phase: F19
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TenantUpdate" }
+            example:
+              name: Acme Corp
+              description: Updated workspace
+              quotas:
+                max_zones: 100
+                max_rrsets: 20000
+                max_record_groups: 20
+                max_views_per_zone: 16
+              allowed_zone_suffixes: [acme.example]
+      responses:
+        "200":
+          description: The updated Tenant.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Tenant" }
+              example:
+                slug: acme
+                name: Acme Corp
+                description: Updated workspace
+                quotas:
+                  max_zones: 100
+                  max_rrsets: 20000
+                  max_record_groups: 20
+                  max_views_per_zone: 16
+                allowed_zone_suffixes: [acme.example]
+                zone_count: 3
+                rrset_count: 42
+                record_group_count: 1
+                member_count: 2
+                created_at: "2026-01-31T12:00:00Z"
+                version: 019c14182d00000000a1b2c3d4e5f607
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "412": { $ref: "#/components/responses/TenantChanged" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "428": { $ref: "#/components/responses/VersionRequired" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+    delete:
+      operationId: deleteTenant
+      tags: [Tenants]
+      summary: Delete a Tenant
+      description: Deletes a Tenant. Refused with `409 tenant_in_use` when zones or record groups are still assigned to it, or when members remain without `force=true`. Global Administrator with a session only.
+      security: [{ session: [] }]
+      x-minimum-role: administrator
+      x-phase: F19
+      parameters:
+        - name: force
+          in: query
+          description: When true, removes remaining tenant memberships atomically (still refused when zones or record groups are assigned).
+          schema: { type: boolean, default: false }
+        - $ref: "#/components/parameters/IfMatch"
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "204": { description: The Tenant is deleted. }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/TenantInUse" }
+        "412": { $ref: "#/components/responses/TenantChanged" }
+        "428": { $ref: "#/components/responses/VersionRequired" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /tenants/{tenant}/members:
+    parameters:
+      - $ref: "#/components/parameters/Tenant"
+    get:
+      operationId: listTenantMembers
+      tags: [Tenants]
+      summary: Members of a Tenant
+      description: Lists accounts assigned to a Tenant in username order. Accessible to Global Administrators and to `tenant_admin` members of that Tenant.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F19
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: A page of Tenant members.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TenantMemberPage" }
+              example:
+                items: [{ tenant: acme, username: alice, role: tenant_admin, version: 019c14182c00000000a1b2c3d4e5f607 }]
+                next_cursor: null
+        "400": { $ref: "#/components/responses/BadList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
+  /tenants/{tenant}/members/{user}:
+    parameters:
+      - $ref: "#/components/parameters/Tenant"
+      - $ref: "#/components/parameters/User"
+    get:
+      operationId: getTenantMember
+      tags: [Tenants]
+      summary: Read one Tenant membership
+      description: Returns the membership role of an account in a Tenant. Accessible to Global Administrators and to `tenant_admin` members of that Tenant.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F19
+      parameters:
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: The Tenant membership.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TenantMember" }
+              example: { tenant: acme, username: alice, role: tenant_admin, version: 019c14182c00000000a1b2c3d4e5f607 }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+    put:
+      operationId: setTenantMember
+      tags: [Tenants]
+      summary: Assign or update a Tenant member
+      description: "`If-Match` to update an existing membership, or `If-None-Match: *` to add an existing account to the Tenant. Accessible to Global Administrators and `tenant_admin` members of that Tenant (never modifies Global Administrators). Session only."
+      security: [{ session: [] }]
+      x-minimum-role: administrator
+      x-phase: F19
+      parameters:
+        - $ref: "#/components/parameters/IfMatchOrNew"
+        - $ref: "#/components/parameters/IfNoneMatch"
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TenantMemberInput" }
+            example: { role: tenant_editor }
+      responses:
+        "200":
+          description: The Tenant membership.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TenantMember" }
+              example: { tenant: acme, username: alice, role: tenant_editor, version: 019c14182c00000000a1b2c3d4e5f607 }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "412": { $ref: "#/components/responses/TenantMemberChanged" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "428": { $ref: "#/components/responses/VersionRequired" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+    delete:
+      operationId: deleteTenantMember
+      tags: [Tenants]
+      summary: Remove a member from a Tenant
+      description: Removes an account's membership in the Tenant. Accessible to Global Administrators and `tenant_admin` members of that Tenant. Session only.
+      security: [{ session: [] }]
+      x-minimum-role: administrator
+      x-phase: F19
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "204": { description: The account is removed from the Tenant. }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "412": { $ref: "#/components/responses/TenantMemberChanged" }
         "428": { $ref: "#/components/responses/VersionRequired" }
         "429": { $ref: "#/components/responses/TooManyRequests" }
         "500": { $ref: "#/components/responses/WriteFailed" }
@@ -3563,7 +4116,7 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/ForbiddenWrite" }
-        "409": { $ref: "#/components/responses/NameInUse" }
+        "409": { $ref: "#/components/responses/GroupCreateConflict" }
         "413": { $ref: "#/components/responses/BodyTooLarge" }
         "415": { $ref: "#/components/responses/UnsupportedMediaType" }
         "422": { $ref: "#/components/responses/InvalidRequest" }
@@ -4230,6 +4783,12 @@ components:
       required: true
       description: User name of the account.
       schema: { $ref: "#/components/schemas/Username" }
+    Tenant:
+      name: tenant
+      in: path
+      required: true
+      description: Unique slug of a Tenant.
+      schema: { $ref: "#/components/schemas/TenantSlug" }
     Cursor:
       name: cursor
       in: query
@@ -4351,7 +4910,7 @@ components:
             detail: Your session has ended. Sign in again.
     ForbiddenRead:
       description: The credential is valid and does not allow this.
-      x-codes: [forbidden, credential_not_accepted, password_change_required, insecure_connection]
+      x-codes: [forbidden, credential_not_accepted, password_change_required, insecure_connection, view_access_denied]
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
@@ -4363,7 +4922,7 @@ components:
             detail: Change your temporary password first.
     ForbiddenWrite:
       description: The credential is valid and does not allow this, or the request may come from another site.
-      x-codes: [forbidden, credential_not_accepted, password_change_required, forged_request, insecure_connection]
+      x-codes: [forbidden, credential_not_accepted, password_change_required, forged_request, insecure_connection, view_access_denied, zone_suffix_forbidden]
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
@@ -4425,8 +4984,8 @@ components:
             detail: This name is already in use.
             errors: [{ index: null, field: name, name: null, type: null, detail: This name is already in use. }]
     ViewCreateConflict:
-      description: The view name is taken, the zone reached 32 views, a duplicate record group was supplied, the zone is read-only, or signatures do not fit in memory.
-      x-codes: [name_in_use, limit_reached, duplicate_record_group, not_enough_memory, zone_read_only]
+      description: The view name is taken, the zone reached 32 views or the tenant view quota, a duplicate record group was supplied, the zone is read-only, or signatures do not fit in memory.
+      x-codes: [name_in_use, limit_reached, duplicate_record_group, not_enough_memory, zone_read_only, quota_exceeded]
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/ViewCreateConflict" }
@@ -4437,6 +4996,31 @@ components:
             code: name_in_use
             detail: This zone already has a view with this name.
             errors: [{ index: null, field: name, name: null, type: null, detail: This zone already has a view with this name. }]
+    GroupCreateConflict:
+      description: The Record Group name is already in use, the limit was reached, or the tenant quota for Record Groups would be exceeded.
+      x-codes: [name_in_use, limit_reached, quota_exceeded]
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/GroupCreateConflictProblem" }
+          example:
+            type: about:blank
+            title: Conflict
+            status: 409
+            code: name_in_use
+            detail: This name is already in use.
+            errors: [{ index: null, field: name, name: null, type: null, detail: This name is already in use. }]
+    TenantInUse:
+      description: The Tenant still has zones, record groups, or members assigned.
+      x-codes: [tenant_in_use]
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+          example:
+            type: about:blank
+            title: Conflict
+            status: 409
+            code: tenant_in_use
+            detail: The tenant still has zones, record groups, or members assigned.
     GroupInUse:
       description: The Record Group is still attached to one or more zones or views, or signatures do not fit in memory.
       x-codes: [group_in_use, not_enough_memory]
@@ -4657,6 +5241,56 @@ components:
             code: version_conflict
             detail: The permission changed after it was read.
             current: { zone: example.com, role: viewer, version: 019c14182c00000000a1b2c3d4e5f607 }
+    GroupPermissionChanged:
+      description: The Record Group permission changed after it was read, already exists, or does not exist any more.
+      x-codes: [version_conflict]
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/GroupPermissionConflict" }
+          example:
+            type: about:blank
+            title: Precondition Failed
+            status: 412
+            code: version_conflict
+            detail: The permission changed after it was read.
+            current: { group: std-site-01, role: viewer, version: 019c14182c00000000a1b2c3d4e5f607 }
+    TenantChanged:
+      description: The Tenant changed after it was read.
+      x-codes: [version_conflict]
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/TenantConflict" }
+          example:
+            type: about:blank
+            title: Precondition Failed
+            status: 412
+            code: version_conflict
+            detail: The tenant changed after it was read.
+            current:
+              slug: acme
+              name: Acme Corp
+              description: ""
+              quotas: { max_zones: 0, max_rrsets: 0, max_record_groups: 0, max_views_per_zone: 0 }
+              allowed_zone_suffixes: []
+              zone_count: 0
+              rrset_count: 0
+              record_group_count: 0
+              member_count: 0
+              created_at: "2026-01-31T12:00:00Z"
+              version: 019c14182c00000000a1b2c3d4e5f607
+    TenantMemberChanged:
+      description: The Tenant membership changed after it was read, already exists, or does not exist any more.
+      x-codes: [version_conflict]
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/TenantMemberConflict" }
+          example:
+            type: about:blank
+            title: Precondition Failed
+            status: 412
+            code: version_conflict
+            detail: The membership changed after it was read.
+            current: { tenant: acme, username: alice, role: tenant_viewer, version: 019c14182c00000000a1b2c3d4e5f607 }
     SwitchChanged:
       description: Somebody turned it on or off after it was read.
       x-codes: [version_conflict]
@@ -4671,8 +5305,8 @@ components:
             detail: The state changed after it was read.
             current: { enabled: true, until: "2026-01-31T18:00:00Z", version: "1" }
     NotEnoughMemory:
-      description: The signatures of the zone would not fit in the memory of the server, or the zone does not accept direct edits (secondary, secondary_catalog, or catalog).
-      x-codes: [not_enough_memory, zone_read_only]
+      description: The signatures of the zone would not fit in the memory of the server, the zone does not accept direct edits (secondary, secondary_catalog, or catalog), or a tenant quota would be exceeded.
+      x-codes: [not_enough_memory, zone_read_only, quota_exceeded]
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
@@ -4949,10 +5583,51 @@ components:
       maximum: 9007199254740991
     Role:
       type: string
-      enum: [administrator, editor, viewer]
+      enum: [administrator, zone_admin, editor, viewer]
     ZoneRole:
       type: string
-      enum: [editor, viewer]
+      enum: [none, viewer, editor, zone_admin]
+    DefaultViewRole:
+      type: string
+      enum: [viewer, editor, zone_admin]
+    ViewRole:
+      type: string
+      enum: [none, viewer, editor]
+    ViewsMode:
+      type: string
+      enum: [all, explicit]
+    CapabilityName:
+      type: string
+      enum: [manage_dnssec, manage_views, manage_transfers, manage_tsig, manage_groups_binding, manage_generate, manage_options]
+    GroupRole:
+      type: string
+      enum: [viewer, editor, group_admin]
+    TenantRole:
+      type: string
+      enum: [tenant_viewer, tenant_editor, tenant_admin]
+    TenantSlug:
+      description: Unique identifier of a Tenant (1 to 63 lowercase ASCII letters, digits, hyphens, or underscores, starting with a letter or digit).
+      type: string
+      minLength: 1
+      maxLength: 63
+      pattern: "^[a-z0-9][a-z0-9_-]{0,62}$"
+    TenantName:
+      description: Display name of a Tenant.
+      type: string
+      minLength: 1
+      maxLength: 128
+      x-free-text: true
+    TenantDescription:
+      description: Optional operator description for a Tenant (up to 500 bytes, no control characters).
+      type: string
+      maxLength: 500
+      x-free-text: true
+    ViewScopeName:
+      description: Target view identifier in a permission or token scope (`@default` for the default view, or a named view identifier).
+      type: string
+      minLength: 1
+      maxLength: 63
+      pattern: "^(@default|[a-z0-9][a-z0-9_-]{0,62})$"
     SyncState:
       description: |
         `waiting`: the first copy is not complete, and the server does not answer queries. `synchronized`: it has the same as all
@@ -4998,6 +5673,8 @@ components:
         - password_change_required
         - forged_request
         - insecure_connection
+        - view_access_denied
+        - zone_suffix_forbidden
         - not_found
         - route_not_found
         - method_not_allowed
@@ -5015,6 +5692,8 @@ components:
         - zone_read_only
         - group_in_use
         - duplicate_record_group
+        - quota_exceeded
+        - tenant_in_use
         - version_conflict
         - body_too_large
         - unsupported_media_type
@@ -5111,6 +5790,53 @@ components:
             current:
               description: The permission as it is now, or `null` when it does not exist.
               oneOf: [{ $ref: "#/components/schemas/Permission" }, { type: "null" }]
+    GroupPermissionConflict:
+      allOf:
+        - $ref: "#/components/schemas/Problem"
+        - type: object
+          required: [current]
+          properties:
+            current:
+              description: The Record Group permission as it is now, or `null` when it does not exist.
+              oneOf: [{ $ref: "#/components/schemas/GroupPermission" }, { type: "null" }]
+    TenantConflict:
+      allOf:
+        - $ref: "#/components/schemas/Problem"
+        - type: object
+          required: [current]
+          properties:
+            current: { $ref: "#/components/schemas/Tenant" }
+    TenantMemberConflict:
+      allOf:
+        - $ref: "#/components/schemas/Problem"
+        - type: object
+          required: [current]
+          properties:
+            current:
+              description: The Tenant membership as it is now, or `null` when it does not exist.
+              oneOf: [{ $ref: "#/components/schemas/TenantMember" }, { type: "null" }]
+    ZoneCreateConflict:
+      allOf:
+        - $ref: "#/components/schemas/Problem"
+        - type: object
+          properties:
+            errors:
+              description: What is wrong, item by item; present with `zone_exists`.
+              type: array
+              minItems: 1
+              maxItems: 1000
+              items: { $ref: "#/components/schemas/Finding" }
+    GroupCreateConflictProblem:
+      allOf:
+        - $ref: "#/components/schemas/Problem"
+        - type: object
+          properties:
+            errors:
+              description: What is wrong, item by item; present with `name_in_use` or `limit_reached`.
+              type: array
+              minItems: 1
+              maxItems: 1000
+              items: { $ref: "#/components/schemas/Finding" }
     ZoneConflict:
       allOf:
         - $ref: "#/components/schemas/Problem"
@@ -5221,6 +5947,14 @@ components:
       properties:
         current_password: { type: string, maxLength: 1000, x-free-text: true, x-secret: true }
         new_password: { $ref: "#/components/schemas/Password" }
+    MeTenant:
+      description: Summary of a Tenant membership of the current account (F19).
+      type: object
+      required: [slug, name, role]
+      properties:
+        slug: { $ref: "#/components/schemas/TenantSlug" }
+        name: { $ref: "#/components/schemas/TenantName" }
+        role: { $ref: "#/components/schemas/TenantRole" }
     Account:
       type: object
       required: [username, email, administrator, must_change_password]
@@ -5232,6 +5966,14 @@ components:
         must_change_password:
           description: The password is temporary.
           type: boolean
+        tenants:
+          description: Tenants the account belongs to and its role in each (F19).
+          type: array
+          maxItems: 1000
+          items: { $ref: "#/components/schemas/MeTenant" }
+        accessible_group_count:
+          description: Number of Record Groups visible to the caller (F19).
+          $ref: "#/components/schemas/Count"
     Status:
       type: object
       required:
@@ -5696,6 +6438,11 @@ components:
             Mailbox of the SOA record, as a name: `first.last@example.net` is `first\.last.example.net.`. An address with `@` is
             refused. Required for primary zones.
           $ref: "#/components/schemas/RecordName"
+        tenant_id:
+          description: Optional Tenant slug to assign the new zones to (F19). Required when called by a `tenant_admin`.
+          oneOf:
+            - $ref: "#/components/schemas/TenantSlug"
+            - type: "null"
     CreatedZones:
       type: object
       required: [items]
@@ -5791,6 +6538,24 @@ components:
           type: array
           maxItems: 1000
           items: { $ref: "#/components/schemas/GroupCompositionWarning" }
+        tenant_id:
+          description: Optional Tenant slug owning this zone, or `null` for global zones (F19).
+          oneOf:
+            - $ref: "#/components/schemas/TenantSlug"
+            - type: "null"
+        default_view_role:
+          description: Effective role of the caller in the default view (`@default`), or `null` when only named views are accessible (F19).
+          oneOf:
+            - $ref: "#/components/schemas/DefaultViewRole"
+            - type: "null"
+        accessible_views:
+          description: Named views of this zone visible to the caller (F19).
+          type: array
+          maxItems: 32
+          items: { $ref: "#/components/schemas/ViewName" }
+        capabilities:
+          description: Effective fine-grained capabilities of the caller on this zone (F19).
+          $ref: "#/components/schemas/ZoneCapabilities"
     ZoneEcsChange:
       type: object
       additionalProperties: false
@@ -5891,6 +6656,13 @@ components:
           type: [array, "null"]
           maxItems: 32
           items: { $ref: "#/components/schemas/RecordGroupName" }
+        tenant_id:
+          description: Optional Tenant slug assignment for this zone (Global Administrator only; empty string or null clears; F19).
+          oneOf:
+            - type: string
+              maxLength: 63
+              x-free-text: true
+            - type: "null"
     ZonePage:
       type: object
       required: [items, next_cursor]
@@ -6541,6 +7313,29 @@ components:
           minItems: 1
           maxItems: 64
           items: { $ref: "#/components/schemas/RRType" }
+    TokenZoneViews:
+      description: Allowed views of one zone in a Token scope (F19).
+      type: object
+      required: [zone, views]
+      properties:
+        zone: { $ref: "#/components/schemas/DnsName" }
+        views:
+          type: array
+          minItems: 1
+          maxItems: 33
+          items: { $ref: "#/components/schemas/ViewScopeName" }
+    TokenZoneViewsInput:
+      description: Input restricting a Token to specific views of one zone (F19).
+      type: object
+      additionalProperties: false
+      required: [zone, views]
+      properties:
+        zone: { $ref: "#/components/schemas/DnsName" }
+        views:
+          type: array
+          minItems: 1
+          maxItems: 33
+          items: { $ref: "#/components/schemas/ViewScopeName" }
     Token:
       type: object
       required: [id, name, role, zones, acme_only, acme_name, created_at, expires_at, last_used_at, version]
@@ -6553,6 +7348,24 @@ components:
           type: [array, "null"]
           maxItems: 1000
           items: { $ref: "#/components/schemas/DnsName" }
+        views:
+          description: Optional per-zone view restrictions (`@default` or named views; F19).
+          type: [array, "null"]
+          maxItems: 1000
+          items: { $ref: "#/components/schemas/TokenZoneViews" }
+        all_record_groups:
+          description: Whether the token reaches all Record Groups visible to the account (F19).
+          type: boolean
+        record_groups:
+          description: Optional explicit list of Record Group names accessible to the token (F19).
+          type: [array, "null"]
+          maxItems: 1000
+          items: { $ref: "#/components/schemas/RecordGroupName" }
+        capabilities:
+          description: Optional opt-in capability subset granted to the token (F19).
+          type: [array, "null"]
+          maxItems: 32
+          items: { $ref: "#/components/schemas/CapabilityName" }
         acme_only:
           description: It only reads and changes the TXT records of `_acme-challenge`.
           type: boolean
@@ -6588,12 +7401,29 @@ components:
           $ref: "#/components/schemas/Role"
         zones:
           description: |
-            `null` for every zone of the account. A zone that the account does not see is refused with the same error as one that
-            does not exist.
+            `null` for every zone of the account, or a list of zones (may be empty when `record_groups` or `all_record_groups` is set). A zone that the account does not see is refused with the same error as one that does not exist.
           type: [array, "null"]
-          minItems: 1
+          minItems: 0
           maxItems: 1000
           items: { $ref: "#/components/schemas/DnsName" }
+        views:
+          description: Optional per-zone view restrictions (`@default` or named views; F19).
+          type: [array, "null"]
+          maxItems: 1000
+          items: { $ref: "#/components/schemas/TokenZoneViewsInput" }
+        all_record_groups:
+          description: Grant access to all Record Groups visible to the account (F19).
+          type: boolean
+        record_groups:
+          description: Optional explicit list of Record Group names accessible to the token (F19).
+          type: [array, "null"]
+          maxItems: 1000
+          items: { $ref: "#/components/schemas/RecordGroupName" }
+        capabilities:
+          description: Optional opt-in capability subset granted to the token (F19).
+          type: [array, "null"]
+          maxItems: 32
+          items: { $ref: "#/components/schemas/CapabilityName" }
         acme_only: { type: boolean }
         acme_name: { $ref: "#/components/schemas/AcmeName" }
         rules:
@@ -6724,12 +7554,72 @@ components:
         administrator: { type: boolean }
         active: { type: boolean }
         password: { $ref: "#/components/schemas/Password" }
+    ZoneCapabilities:
+      description: Fine-grained administrative capabilities on a zone (F19, specs/022).
+      type: object
+      required:
+        - manage_dnssec
+        - manage_views
+        - manage_transfers
+        - manage_tsig
+        - manage_groups_binding
+        - manage_generate
+        - manage_options
+      properties:
+        manage_dnssec: { type: boolean }
+        manage_views: { type: boolean }
+        manage_transfers: { type: boolean }
+        manage_tsig: { type: boolean }
+        manage_groups_binding: { type: boolean }
+        manage_generate: { type: boolean }
+        manage_options: { type: boolean }
+    ZoneCapabilitiesInput:
+      description: Input for fine-grained administrative capabilities on a zone (F19, specs/022).
+      type: object
+      additionalProperties: false
+      properties:
+        manage_dnssec: { type: boolean }
+        manage_views: { type: boolean }
+        manage_transfers: { type: boolean }
+        manage_tsig: { type: boolean }
+        manage_groups_binding: { type: boolean }
+        manage_generate: { type: boolean }
+        manage_options: { type: boolean }
+    ViewPermission:
+      description: Per-view role entry in an explicit-views zone permission (F19).
+      type: object
+      required: [view, role]
+      properties:
+        view: { $ref: "#/components/schemas/ViewScopeName" }
+        role: { $ref: "#/components/schemas/ViewRole" }
+    ViewPermissionInput:
+      description: Input for a per-view role entry in an explicit-views zone permission (F19).
+      type: object
+      additionalProperties: false
+      required: [view, role]
+      properties:
+        view: { $ref: "#/components/schemas/ViewScopeName" }
+        role: { $ref: "#/components/schemas/ViewRole" }
     Permission:
       type: object
       required: [zone, role, version]
       properties:
         zone: { $ref: "#/components/schemas/DnsName" }
         role: { $ref: "#/components/schemas/ZoneRole" }
+        views_mode: { $ref: "#/components/schemas/ViewsMode" }
+        views:
+          description: Per-view roles when `views_mode` is `explicit` (`@default` and named views; F19).
+          type: array
+          maxItems: 65
+          items: { $ref: "#/components/schemas/ViewPermission" }
+        capabilities:
+          description: Effective capability flags stored on this zone permission (F19).
+          $ref: "#/components/schemas/ZoneCapabilities"
+        record_rules:
+          description: Optional per-account record pattern restrictions for this zone (F19).
+          type: array
+          maxItems: 64
+          items: { $ref: "#/components/schemas/UpdateRule" }
         version: { $ref: "#/components/schemas/Version" }
     PermissionPage:
       type: object
@@ -6743,6 +7633,145 @@ components:
       required: [role]
       properties:
         role: { $ref: "#/components/schemas/ZoneRole" }
+        views_mode: { $ref: "#/components/schemas/ViewsMode" }
+        views:
+          description: Per-view roles when `views_mode` is `explicit` (`@default` and named views; F19).
+          type: [array, "null"]
+          maxItems: 65
+          items: { $ref: "#/components/schemas/ViewPermissionInput" }
+        capabilities:
+          description: Optional custom capability flags (only for `editor` or `zone_admin`; omitted uses role defaults; F19).
+          oneOf:
+            - $ref: "#/components/schemas/ZoneCapabilitiesInput"
+            - type: "null"
+        record_rules:
+          description: Optional per-account record pattern restrictions for this zone (F19).
+          type: [array, "null"]
+          maxItems: 64
+          items: { $ref: "#/components/schemas/UpdateRuleInput" }
+    GroupPermission:
+      description: Explicit Record Group role assigned to an account (F19, specs/022).
+      type: object
+      required: [group, role, version]
+      properties:
+        group: { $ref: "#/components/schemas/RecordGroupName" }
+        role: { $ref: "#/components/schemas/GroupRole" }
+        version: { $ref: "#/components/schemas/Version" }
+    GroupPermissionPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, maxItems: 1000, items: { $ref: "#/components/schemas/GroupPermission" } }
+        next_cursor: { $ref: "#/components/schemas/NextCursor" }
+    GroupPermissionInput:
+      type: object
+      additionalProperties: false
+      required: [role]
+      properties:
+        role: { $ref: "#/components/schemas/GroupRole" }
+
+    # --- Tenants (F19, specs/022, D-0070) ------------------------------------------------------------------
+    TenantQuotas:
+      description: Resource quotas configured on a Tenant (`0` means unlimited).
+      type: object
+      required: [max_zones, max_rrsets, max_record_groups, max_views_per_zone]
+      properties:
+        max_zones: { $ref: "#/components/schemas/Count" }
+        max_rrsets: { $ref: "#/components/schemas/Count" }
+        max_record_groups: { $ref: "#/components/schemas/Count" }
+        max_views_per_zone: { $ref: "#/components/schemas/Count" }
+    TenantQuotasInput:
+      description: Input for Tenant resource quotas (`0` means unlimited).
+      type: object
+      additionalProperties: false
+      properties:
+        max_zones: { $ref: "#/components/schemas/Count" }
+        max_rrsets: { $ref: "#/components/schemas/Count" }
+        max_record_groups: { $ref: "#/components/schemas/Count" }
+        max_views_per_zone: { $ref: "#/components/schemas/Count" }
+    Tenant:
+      description: Multi-tenant workspace with quotas, allowed zone suffixes, and live resource counts (F19).
+      type: object
+      required:
+        - slug
+        - name
+        - description
+        - quotas
+        - allowed_zone_suffixes
+        - zone_count
+        - rrset_count
+        - record_group_count
+        - member_count
+        - created_at
+        - version
+      properties:
+        slug: { $ref: "#/components/schemas/TenantSlug" }
+        name: { $ref: "#/components/schemas/TenantName" }
+        description: { $ref: "#/components/schemas/TenantDescription" }
+        quotas: { $ref: "#/components/schemas/TenantQuotas" }
+        allowed_zone_suffixes:
+          description: Optional DNS suffixes that `tenant_admin` members are restricted to when creating zones (empty means unrestricted).
+          type: array
+          maxItems: 64
+          items: { $ref: "#/components/schemas/DnsName" }
+        zone_count: { $ref: "#/components/schemas/Count" }
+        rrset_count: { $ref: "#/components/schemas/Count" }
+        record_group_count: { $ref: "#/components/schemas/Count" }
+        member_count: { $ref: "#/components/schemas/Count" }
+        created_at: { $ref: "#/components/schemas/Instant" }
+        version: { $ref: "#/components/schemas/Version" }
+    TenantPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, maxItems: 1000, items: { $ref: "#/components/schemas/Tenant" } }
+        next_cursor: { $ref: "#/components/schemas/NextCursor" }
+    NewTenant:
+      type: object
+      additionalProperties: false
+      required: [slug, name]
+      properties:
+        slug: { $ref: "#/components/schemas/TenantSlug" }
+        name: { $ref: "#/components/schemas/TenantName" }
+        description: { $ref: "#/components/schemas/TenantDescription" }
+        quotas: { $ref: "#/components/schemas/TenantQuotasInput" }
+        allowed_zone_suffixes:
+          type: [array, "null"]
+          maxItems: 64
+          items: { $ref: "#/components/schemas/DnsName" }
+    TenantUpdate:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: { $ref: "#/components/schemas/TenantName" }
+        description: { $ref: "#/components/schemas/TenantDescription" }
+        quotas: { $ref: "#/components/schemas/TenantQuotasInput" }
+        allowed_zone_suffixes:
+          type: [array, "null"]
+          maxItems: 64
+          items: { $ref: "#/components/schemas/DnsName" }
+    TenantMember:
+      description: Membership of an account inside a Tenant (F19).
+      type: object
+      required: [tenant, username, role, version]
+      properties:
+        tenant: { $ref: "#/components/schemas/TenantSlug" }
+        username: { $ref: "#/components/schemas/Username" }
+        role: { $ref: "#/components/schemas/TenantRole" }
+        version: { $ref: "#/components/schemas/Version" }
+    TenantMemberPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, maxItems: 1000, items: { $ref: "#/components/schemas/TenantMember" } }
+        next_cursor: { $ref: "#/components/schemas/NextCursor" }
+    TenantMemberInput:
+      type: object
+      additionalProperties: false
+      required: [role]
+      properties:
+        role: { $ref: "#/components/schemas/TenantRole" }
 
     # --- Servers and logs ---------------------------------------------------------------------------------
     Server:
@@ -6965,6 +7994,11 @@ components:
         version:
           description: Version of the Record Group metadata; sent in `If-Match` on metadata update and delete.
           $ref: "#/components/schemas/Version"
+        tenant_id:
+          description: Optional Tenant slug owning this Record Group, or `null` for global groups (F19).
+          oneOf:
+            - $ref: "#/components/schemas/TenantSlug"
+            - type: "null"
     RecordGroupPage:
       type: object
       required: [items, next_cursor]
@@ -6984,6 +8018,11 @@ components:
         allow_apex_ns:
           type: boolean
           default: false
+        tenant_id:
+          description: Optional Tenant slug to assign the new Record Group to (F19). Required when called by a `tenant_admin`.
+          oneOf:
+            - $ref: "#/components/schemas/TenantSlug"
+            - type: "null"
     RecordGroupUpdateRequest:
       type: object
       additionalProperties: false
@@ -6992,6 +8031,13 @@ components:
         description: { $ref: "#/components/schemas/RecordGroupDescription" }
         disabled: { type: boolean }
         allow_apex_ns: { type: boolean }
+        tenant_id:
+          description: Optional Tenant slug assignment (Global Administrator only; empty string or null clears; F19).
+          oneOf:
+            - type: string
+              maxLength: 63
+              x-free-text: true
+            - type: "null"
     RecordGroupConflict:
       allOf:
         - $ref: "#/components/schemas/Problem"

@@ -285,7 +285,7 @@ func (a *API) setZoneQueryLog(r *request) (reply, error) {
 	}
 	until := a.switchDeadline(enabled, hours)
 	allowed := func(ctx context.Context) error {
-		return r.caller.Check(ctx, auth.Request{Action: auth.ManageZone, Zone: r.zone})
+		return r.caller.Check(ctx, auth.Request{Action: auth.ManageOptions, Zone: r.zone})
 	}
 	if err := allowed(r); err != nil {
 		return reply{}, err

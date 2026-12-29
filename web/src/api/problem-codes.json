@@ -119,6 +119,10 @@
     "status": 403,
     "done": "nothing"
   },
+  "quota_exceeded": {
+    "status": 409,
+    "done": "nothing"
+  },
   "rate_limited": {
     "status": 429,
     "done": "nothing"
@@ -141,6 +145,10 @@
   },
   "storage_unavailable": {
     "status": 503,
+    "done": "nothing"
+  },
+  "tenant_in_use": {
+    "status": 409,
     "done": "nothing"
   },
   "too_many_attempts": {
@@ -167,6 +175,10 @@
     "status": 428,
     "done": "nothing"
   },
+  "view_access_denied": {
+    "status": 403,
+    "done": "nothing"
+  },
   "writes_stopped": {
     "status": 503,
     "done": "nothing"
@@ -181,6 +193,10 @@
   },
   "zone_read_only": {
     "status": 409,
+    "done": "nothing"
+  },
+  "zone_suffix_forbidden": {
+    "status": 403,
     "done": "nothing"
   }
 }

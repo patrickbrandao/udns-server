@@ -196,25 +196,36 @@ func (r *request) setOfPath() (id store.SetID, badName, badType string) {
 	return id, badName, badType
 }
 
-// allow checks whether the caller may read or change a set. It has to be called right before that.
-func (r *request) allow(action auth.Action, id store.SetID) error {
-	err := r.caller.Check(r, auth.Request{Action: action, Zone: r.zone, Name: id.Name, Type: id.Type})
+// allow checks whether the caller may read or change a set in view. It has to be called right before that.
+func (r *request) allow(action auth.Action, view string, id store.SetID) error {
+	err := r.caller.Check(r, auth.Request{Action: action, Zone: r.zone, View: view, Name: id.Name, Type: id.Type})
 	if errors.Is(err, auth.ErrForbidden) && r.identity.ACMEOnly {
 		return newProblem("credential_not_accepted", "This token is only for the TXT records of ACME challenges, below the name that it has.")
 	}
 	return err
 }
 
-// sees reports whether the caller may read a set, for what is left out when it may not.
-func (r *request) sees(id store.SetID) (bool, error) {
-	if !r.identity.ACMEOnly && !r.identity.HasRules {
-		return true, nil // the base checked the zone
+// sees reports whether the caller may read a set in view, for what is left out when it may not.
+func (r *request) sees(view string, id store.SetID) (bool, error) {
+	if r.caller == nil {
+		return true, nil
+	}
+	hasRules, err := r.caller.HasRecordRules(r, r.zone)
+	if err != nil {
+		return false, err
+	}
+	if !hasRules {
+		vr, err := r.caller.ViewRole(r, r.zone, view)
+		if err != nil {
+			return false, err
+		}
+		return vr.AtLeast(auth.Viewer), nil
 	}
 	if r.identity.ACMEOnly && !id.IsChallenge() {
 		return false, nil
 	}
-	err := r.caller.Check(r, auth.Request{Action: auth.ReadRecords, Zone: r.zone, Name: id.Name, Type: id.Type})
-	if errors.Is(err, auth.ErrForbidden) {
+	err = r.caller.Check(r, auth.Request{Action: auth.ReadRecords, Zone: r.zone, View: view, Name: id.Name, Type: id.Type})
+	if errors.Is(err, auth.ErrForbidden) || errors.Is(err, auth.ErrViewAccessDenied) || errors.Is(err, auth.ErrNotFound) {
 		return false, nil
 	}
 	return err == nil, err
@@ -264,8 +275,8 @@ func setOfKey(key string) (id store.SetID, ok bool) {
 	return id, err == nil
 }
 
-// pick returns the first sets of the zone, up to limit, that come after one and pass the filter.
-func (r *request) pick(z store.ZoneInfo, after store.SetID, f setFilter, limit int) (out []store.SetID, err error) {
+// pick returns the first sets of the zone/view, up to limit, that come after one and pass the filter.
+func (r *request) pick(z store.ZoneInfo, view string, after store.SetID, f setFilter, limit int) (out []store.SetID, err error) {
 	if f.name != nil && after.Name.Compare(*f.name) < 0 {
 		after = store.SetID{Name: *f.name}
 	}
@@ -281,7 +292,7 @@ func (r *request) pick(z store.ZoneInfo, after store.SetID, f setFilter, limit i
 			f.search != "" && !bytes.Contains(text, []byte(f.search)):
 			continue
 		}
-		if ok, err := r.sees(id); err != nil {
+		if ok, err := r.sees(view, id); err != nil {
 			return nil, err
 		} else if !ok {
 			continue
@@ -371,6 +382,9 @@ func (a *API) listRRsets(r *request) (reply, error) {
 	if err != nil {
 		return reply{}, err
 	}
+	if err := r.caller.CheckView(r, r.zone, view, auth.Viewer); err != nil {
+		return reply{}, err
+	}
 	includeInherited, err := r.flag("include_inherited")
 	if err != nil {
 		return reply{}, err
@@ -396,7 +410,15 @@ func (a *API) listRRsets(r *request) (reply, error) {
 		if !ok {
 			return reply{}, notFound()
 		}
-		effective, err := a.Store.ZoneEffectiveRRsets(r, zoneKey, true)
+		defRole, err := r.caller.ViewRole(r, r.zone, "")
+		if err != nil {
+			return reply{}, err
+		}
+		effective, err := a.Store.ZoneEffectiveRRsetsWithOptions(r, zoneKey, store.EffectiveRRsetOptions{
+			IncludeInherited:   true,
+			IncludeDefaultView: defRole != "",
+			CanSeeGroup:        func(g string) bool { return r.caller.CanSeeGroup(r, g) },
+		})
 		if err != nil {
 			return reply{}, err
 		}
@@ -417,6 +439,11 @@ func (a *API) listRRsets(r *request) (reply, error) {
 				if !bytes.Contains(text, []byte(filter.search)) {
 					continue
 				}
+			}
+			if ok, err := r.sees(view, store.SetID{Name: e.Owner, Type: e.Type}); err != nil {
+				return reply{}, err
+			} else if !ok {
+				continue
 			}
 			filtered = append(filtered, e)
 		}
@@ -452,7 +479,7 @@ func (a *API) listRRsets(r *request) (reply, error) {
 	if !ok {
 		return reply{}, notFound()
 	}
-	ids, err := r.pick(z, after, filter, limit+1)
+	ids, err := r.pick(z, view, after, filter, limit+1)
 	if err != nil {
 		return reply{}, err
 	}
@@ -498,6 +525,9 @@ func (a *API) getRRset(r *request) (reply, error) {
 	if err != nil {
 		return reply{}, err
 	}
+	if err := r.caller.CheckView(r, r.zone, view, auth.Viewer); err != nil {
+		return reply{}, err
+	}
 	if view != "" {
 		if _, ok := a.Store.ViewInfo(r.zone, view); !ok {
 			return reply{}, notFound()
@@ -507,7 +537,7 @@ func (a *API) getRRset(r *request) (reply, error) {
 	if badName != "" || badType != "" {
 		return reply{}, notFound()
 	}
-	if err := r.allow(auth.ReadRecords, id); err != nil {
+	if err := r.allow(auth.ReadRecords, view, id); err != nil {
 		return reply{}, err
 	}
 	d, err := a.currentSet(r, view, id)
@@ -721,6 +751,9 @@ func (a *API) putRRset(r *request) (reply, error) {
 	if err != nil {
 		return reply{}, err
 	}
+	if err := r.caller.CheckView(r, r.zone, view, auth.Editor); err != nil {
+		return reply{}, err
+	}
 	if view != "" {
 		if _, ok := a.Store.ViewInfo(r.zone, view); !ok {
 			return reply{}, notFound()
@@ -740,8 +773,8 @@ func (a *API) putRRset(r *request) (reply, error) {
 		f.fail("type", "%s", sentence(store.ErrViewForbiddenType))
 	}
 	if len(f.findings) == 0 {
-		// What an ACME token may not change is refused as such, whatever is wrong in the rest.
-		if err := r.allow(auth.EditRecords, id); err != nil {
+		// What an ACME or rule-scoped caller may not change is refused as such, whatever is wrong in the rest.
+		if err := r.allow(auth.EditRecords, view, id); err != nil {
 			return reply{}, err
 		}
 	}
@@ -749,7 +782,7 @@ func (a *API) putRRset(r *request) (reply, error) {
 	if err := f.done(); err != nil {
 		return reply{}, err
 	}
-	result, err := a.editRRsets(r, []store.RRsetEdit{{
+	result, err := a.editRRsets(r, view, []store.RRsetEdit{{
 		EditItem: store.EditItem{Key: store.RRsetViewKey(r.zone, view, id.Name, id.Type), Base: r.base, Value: value},
 		Meta:     meta,
 	}})
@@ -772,6 +805,9 @@ func (a *API) deleteRRset(r *request) (reply, error) {
 	if err != nil {
 		return reply{}, err
 	}
+	if err := r.caller.CheckView(r, r.zone, view, auth.Editor); err != nil {
+		return reply{}, err
+	}
 	if view != "" {
 		if _, ok := a.Store.ViewInfo(r.zone, view); !ok {
 			return reply{}, notFound()
@@ -784,7 +820,7 @@ func (a *API) deleteRRset(r *request) (reply, error) {
 	if view != "" && isViewForbiddenType(id.Type) {
 		return reply{}, invalid("invalid_request", fieldFinding("type", sentence(store.ErrViewForbiddenType)))
 	}
-	if _, err := a.editRRsets(r, []store.RRsetEdit{{EditItem: store.EditItem{Key: store.RRsetViewKey(r.zone, view, id.Name, id.Type), Base: r.base}}}); err != nil {
+	if _, err := a.editRRsets(r, view, []store.RRsetEdit{{EditItem: store.EditItem{Key: store.RRsetViewKey(r.zone, view, id.Name, id.Type), Base: r.base}}}); err != nil {
 		p := a.setProblem(r, view, id, err)
 		if e, ok := errors.AsType[*problem](p); ok && e.code == "version_conflict" && e.extra["current"] == nil {
 			return reply{}, notFound() // as for any other item that is to be deleted
@@ -795,36 +831,56 @@ func (a *API) deleteRRset(r *request) (reply, error) {
 }
 
 // editRRsets makes a batch (or previews it on dry_run) with optional F10/F11 metadata, auto-hints,
-// and reverse PTR sync. Permissions are verified before and inside the store write turn.
-func (a *API) editRRsets(r *request, edits []store.RRsetEdit) (store.Result, error) {
+// and reverse PTR sync. Permissions and tenant RRset quotas are verified before and inside the store write turn.
+func (a *API) editRRsets(r *request, view string, edits []store.RRsetEdit) (store.Result, error) {
 	plain := make([]store.EditItem, len(edits))
+	netAdded := 0
 	for i, item := range edits {
-		if err := r.allow(auth.EditRecords, store.SetID{Name: item.Key.Name, Type: item.Key.Type}); err != nil {
+		if err := r.allow(auth.EditRecords, item.Key.View, store.SetID{Name: item.Key.Name, Type: item.Key.Type}); err != nil {
 			return store.Result{}, err
 		}
 		plain[i] = item.EditItem
+		if !item.Value.IsZero() && item.Base.IsZero() {
+			netAdded++
+		} else if item.Value.IsZero() {
+			netAdded--
+		}
 	}
 	baseEdit := r.caller.Edit(plain...)
+	allowed := func(ctx context.Context) error {
+		if err := baseEdit.Allowed(ctx); err != nil {
+			return err
+		}
+		if netAdded > 0 {
+			if zi, ok := a.Store.ZoneInfo(store.ZoneKey(r.zone)); ok && zi.TenantID != "" {
+				if err := r.caller.CheckTenantRRsetQuota(ctx, zi.TenantID, netAdded); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
 	checkPTR := func(ctx context.Context, revZone, ptrName dns.Name) error {
 		err := r.caller.Check(ctx, auth.Request{Action: auth.EditRecords, Zone: revZone, Name: ptrName, Type: dns.TypePTR})
-		if errors.Is(err, auth.ErrNotFound) {
+		if errors.Is(err, auth.ErrNotFound) || errors.Is(err, auth.ErrViewAccessDenied) {
 			return store.ErrSkipPTR
 		}
 		return err
 	}
 	var opts []store.RRsetCommitOptions
-	if r.identity.HasRules || r.identity.ACMEOnly {
+	hasRules, _ := r.caller.HasRecordRules(r, r.zone)
+	if hasRules {
 		opts = append(opts, store.RRsetCommitOptions{
 			CheckAutoHintTarget: func(target dns.Name) error {
 				t := target.Lower()
-				okA, err := r.sees(store.SetID{Name: t, Type: dns.TypeA})
+				okA, err := r.sees(view, store.SetID{Name: t, Type: dns.TypeA})
 				if err != nil {
 					return err
 				}
 				if !okA {
 					return auth.ErrForbidden
 				}
-				okAAAA, err := r.sees(store.SetID{Name: t, Type: dns.TypeAAAA})
+				okAAAA, err := r.sees(view, store.SetID{Name: t, Type: dns.TypeAAAA})
 				if err != nil {
 					return err
 				}
@@ -835,7 +891,7 @@ func (a *API) editRRsets(r *request, edits []store.RRsetEdit) (store.Result, err
 			},
 		})
 	}
-	return a.Store.CommitRRsets(r, baseEdit.Author, baseEdit.Source, r.dryRun, edits, baseEdit.Allowed, checkPTR, opts...)
+	return a.Store.CommitRRsets(r, baseEdit.Author, baseEdit.Source, r.dryRun, edits, allowed, checkPTR, opts...)
 }
 
 // setProblem returns what the client gets for a change of one set that was refused.
@@ -871,6 +927,9 @@ func (a *API) createBatch(r *request) (reply, error) {
 	if err != nil {
 		return reply{}, err
 	}
+	if err := r.caller.CheckView(r, r.zone, view, auth.Editor); err != nil {
+		return reply{}, err
+	}
 	if view != "" {
 		if _, ok := a.Store.ViewInfo(r.zone, view); !ok {
 			return reply{}, notFound()
@@ -885,14 +944,18 @@ func (a *API) createBatch(r *request) (reply, error) {
 		return reply{}, err
 	}
 	defer free()
+	hasRules, err := r.caller.HasRecordRules(r, r.zone)
+	if err != nil {
+		return reply{}, err
+	}
 	var items []store.RRsetEdit
 	var warnings []finding
 	for i, change := range f.objects("changes", maxBatch) {
 		item, notes := r.readChange(change, view)
 		id := store.SetID{Name: item.Key.Name, Type: item.Key.Type}
-		if (r.identity.ACMEOnly || r.identity.HasRules) && id.Type != 0 {
-			// What an ACME or rule-scoped token may not change is refused as such, whatever is wrong in the rest.
-			if err := r.allow(auth.EditRecords, id); err != nil {
+		if hasRules && id.Type != 0 {
+			// What an ACME or rule-scoped caller may not change is refused as such, whatever is wrong in the rest.
+			if err := r.allow(auth.EditRecords, view, id); err != nil {
 				return reply{}, err
 			}
 		}
@@ -915,7 +978,7 @@ func (a *API) createBatch(r *request) (reply, error) {
 	if err := f.done(); err != nil {
 		return reply{}, err
 	}
-	result, err := a.editRRsets(r, items)
+	result, err := a.editRRsets(r, view, items)
 	if e, ok := errors.AsType[*store.ConflictError](err); ok {
 		return reply{}, a.batchConflict(r, view, e)
 	}
@@ -1057,7 +1120,7 @@ func (a *API) viewResult(r *request, result store.Result, warnings []finding, us
 		}
 		if c.Key.Kind == store.KindRRset {
 			id := store.SetID{Name: c.Key.Name.Lower(), Type: c.Key.Type}
-			if ok, err := r.sees(id); err != nil && out.Batch == nil {
+			if ok, err := r.sees(c.Key.View, id); err != nil && out.Batch == nil {
 				return nil, err
 			} else if !ok {
 				continue
@@ -1082,7 +1145,7 @@ func (a *API) viewResult(r *request, result store.Result, warnings []finding, us
 		id := store.SetID{Name: w.Name.Lower(), Type: w.Type}
 		// What was there before may be of sets that an ACME token does not see. Once the change is written, not knowing
 		// it only leaves the warning out: an error would say that nothing was done.
-		if ok, err := r.sees(id); err != nil && out.Batch == nil {
+		if ok, err := r.sees(w.Zone.View, id); err != nil && out.Batch == nil {
 			return nil, err
 		} else if ok {
 			warnings = append(warnings, finding{Detail: problemText(&w.Problem)}.about(id, r.zone))
@@ -1142,8 +1205,12 @@ func (r *request) findingOf(e *store.ItemError, list bool, userEditCount int) fi
 	p, ofSet := errors.AsType[*dns.Problem](e.Err)
 	hidden := false
 	keyHidden := false
+	v := e.Key.View
+	if v == "" {
+		v = r.view
+	}
 	if e.Key.Kind == store.KindRRset {
-		if ok, err := r.sees(store.SetID{Name: e.Key.Name.Lower(), Type: e.Key.Type}); err != nil || !ok {
+		if ok, err := r.sees(v, store.SetID{Name: e.Key.Name.Lower(), Type: e.Key.Type}); err != nil || !ok {
 			hidden = true
 			keyHidden = true
 			f.Detail = "The change would make wrong another set of the zone, which this token does not see."
@@ -1152,7 +1219,7 @@ func (r *request) findingOf(e *store.ItemError, list bool, userEditCount int) fi
 	if !hidden && ofSet && (!errors.Is(p, dns.ErrCNAMEAlone) || !p.Name.Equal(e.Key.Name)) {
 		// A change of a challenge may make another set wrong, such as an MX that leads to it. Only that the name of the challenge
 		// is an alias is said to whoever asked to change that name, and could not do it without knowing why.
-		if ok, err := r.sees(store.SetID{Name: p.Name.Lower(), Type: p.Type}); err != nil || !ok {
+		if ok, err := r.sees(v, store.SetID{Name: p.Name.Lower(), Type: p.Type}); err != nil || !ok {
 			hidden = true
 			f.Detail = "The change would make wrong another set of the zone, which this token does not see."
 		}

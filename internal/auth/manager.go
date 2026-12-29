@@ -30,6 +30,11 @@ type Store interface {
 	Private(ctx context.Context, k store.Key) (store.Private, error)
 	Commit(ctx context.Context, e store.Edit) (store.Result, error)
 	Subscribe() *store.Subscription
+	ZoneInfo(zone store.Key) (store.ZoneInfo, bool)
+	ZoneInfos() []store.ZoneInfo
+	RecordGroup(name string) (store.RecordGroupInfo, bool)
+	RecordGroups(search string) []store.RecordGroupInfo
+	TenantResourceCounts(tenantSlug string) (zones, rrsets, groups int)
 }
 
 // Manager has the accounts of a store and the sessions of this server. Its methods may be called
@@ -237,7 +242,7 @@ func (m *Manager) session(ctx context.Context, value config.Secret, use bool) (*
 		if use { // only now: a caller that is kept does not keep the session alive
 			s.used, use = m.now(), false
 		}
-		return &grant{account: a, scope: Scope{Role: Administrator, AllZones: true}, session: true}, d, nil
+		return &grant{account: a, scope: Scope{Role: Administrator, AllZones: true, AllRecordGroups: true}, session: true, dir: d, store: m.store}, d, nil
 	}
 	g, _, err := resolve(ctx)
 	if err != nil {
@@ -297,7 +302,7 @@ func (m *Manager) Token(ctx context.Context, value config.Secret, source store.S
 		if t == nil || !t.digest.Equal(config.NewSecret(string(digest[:]))) || !t.Expires.IsZero() && !m.now().Before(t.Expires) {
 			return nil, nil, ErrUnauthenticated
 		}
-		return grantOf(d, t.account, t.Scope)
+		return grantOf(d, m.store, t.account, t.Scope)
 	}
 	g, d, err := resolve(ctx)
 	if err != nil {
@@ -308,12 +313,12 @@ func (m *Manager) Token(ctx context.Context, value config.Secret, source store.S
 }
 
 // grantOf returns what an account has within a scope.
-func grantOf(d *directory, name string, scope Scope) (*grant, *directory, error) {
+func grantOf(d *directory, s Store, name string, scope Scope) (*grant, *directory, error) {
 	a := d.accounts[name]
 	if a == nil || !a.Active {
 		return nil, nil, ErrUnauthenticated
 	}
-	return &grant{account: a, scope: scope}, d, nil
+	return &grant{account: a, scope: scope, dir: d, store: s}, d, nil
 }
 
 // Key returns the caller of a TSIG key: whoever checked the signature says which account made
@@ -324,7 +329,7 @@ func (m *Manager) Key(account string, scope Scope) *Caller {
 		if err != nil {
 			return nil, nil, err
 		}
-		return grantOf(d, account, scope)
+		return grantOf(d, m.store, account, scope)
 	}}
 }
 
@@ -335,9 +340,18 @@ func (m *Manager) Operator() *Caller { return m.local(store.SourceCLI, "local op
 // local returns a caller that is of this server and has no account. The names of accounts have no
 // spaces: the history cannot take one for the other.
 func (m *Manager) local(source store.Source, author string) *Caller {
-	g := &grant{account: &account{Account: Account{Administrator: true, Active: true}}, scope: Scope{Role: Administrator, AllZones: true}, operator: true}
 	return &Caller{manager: m, source: source, author: author, resolve: func(ctx context.Context) (*grant, *directory, error) {
 		d, err := m.reader.get(ctx)
-		return g, d, err
+		if err != nil {
+			return nil, nil, err
+		}
+		g := &grant{
+			account:  &account{Account: Account{Administrator: true, Active: true}},
+			scope:    Scope{Role: Administrator, AllZones: true, AllRecordGroups: true},
+			operator: true,
+			dir:      d,
+			store:    m.store,
+		}
+		return g, d, nil
 	}}
 }

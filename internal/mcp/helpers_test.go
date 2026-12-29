@@ -122,7 +122,10 @@ func (s *failingStore) Item(ctx context.Context, k store.Key) (store.Item, error
 }
 
 func (s *failingStore) Items(ctx context.Context, q store.Query) ([]store.Item, error) {
-	if q.Kind != store.KindAccount && q.Kind != store.KindPermission && q.Kind != store.KindToken {
+	switch q.Kind {
+	case store.KindAccount, store.KindPermission, store.KindScopedPermission, store.KindGroupPermission,
+		store.KindTenant, store.KindTenantMember, store.KindToken:
+	default:
 		if err, _ := s.fails(); err != nil {
 			return nil, err
 		}
@@ -377,6 +380,84 @@ func (x *tester) setPermission(account, zone string, role auth.Role) {
 	if _, err := x.Auth.SetPermission(x.t.Context(), x.operator(), account, mustName(zone), role, store.Version{}); err != nil {
 		x.t.Fatal(err)
 	}
+}
+
+func (x *tester) setZonePermission(account, zone string, in auth.PermissionInput) auth.Permission {
+	x.t.Helper()
+	p, err := x.Auth.SetZonePermission(x.t.Context(), x.operator(), account, mustName(zone), in, store.Version{})
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	return p
+}
+
+func (x *tester) setGroupPermission(account, group string, role auth.GroupRole) auth.GroupPermission {
+	x.t.Helper()
+	gp, err := x.Auth.SetGroupPermission(x.t.Context(), x.operator(), account, group, role, store.Version{})
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	return gp
+}
+
+func (x *tester) addTenant(in auth.TenantInput) auth.Tenant {
+	x.t.Helper()
+	tn, err := x.Auth.CreateTenant(x.t.Context(), x.operator(), in)
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	return tn
+}
+
+func (x *tester) setTenantMember(slug, account string, role auth.TenantRole) auth.TenantMember {
+	x.t.Helper()
+	tm, err := x.Auth.SetTenantMember(x.t.Context(), x.operator(), slug, account, role, store.Version{})
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	return tm
+}
+
+func (x *tester) addView(zoneName, viewName string, priority int, networks []string) {
+	x.t.Helper()
+	zone := mustName(zoneName)
+	data, err := json.Marshal(store.ViewData{Priority: priority, Networks: networks})
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	if _, err := x.store.Commit(x.t.Context(), x.operator().Edit(
+		store.EditItem{Key: store.ZoneViewKey(zone, viewName), Value: store.Value{Data: data}},
+	)); err != nil {
+		x.t.Fatal(err)
+	}
+}
+
+func (x *tester) putViewRecord(zoneName, viewName, relName, typStr string, records ...string) store.Version {
+	x.t.Helper()
+	zone := mustName(zoneName)
+	owner, err := dns.ParseRelativeName(relName, zone)
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	typ, err := dns.ParseType(typStr)
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	rr, err := dns.ParseRRset(owner, typ, 300, records, zone)
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	var base store.Version
+	if det, _, err := x.store.SetDetails(x.t.Context(), store.ZoneViewKey(zone, viewName), []store.SetID{{Name: owner.Lower(), Type: typ}}, 1); err == nil && len(det) == 1 {
+		base = det[0].Version
+	}
+	res, err := x.store.Commit(x.t.Context(), x.operator().Edit(
+		store.EditItem{Key: store.RRsetViewKey(zone, viewName, owner.Lower(), typ), Base: base, Value: store.Value{RRset: &rr}},
+	))
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	return res.Version
 }
 
 func (x *tester) deletePermission(account, zone string) {

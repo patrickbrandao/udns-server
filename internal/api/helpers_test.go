@@ -87,7 +87,10 @@ func (s *failingStore) Item(ctx context.Context, k store.Key) (store.Item, error
 }
 
 func (s *failingStore) Items(ctx context.Context, q store.Query) ([]store.Item, error) {
-	if q.Kind != store.KindAccount && q.Kind != store.KindPermission && q.Kind != store.KindToken {
+	switch q.Kind {
+	case store.KindAccount, store.KindPermission, store.KindScopedPermission,
+		store.KindGroupPermission, store.KindTenant, store.KindTenantMember, store.KindToken:
+	default:
 		s.reads.Add(1)
 	}
 	if err, _ := s.fails(); err != nil {
@@ -905,6 +908,26 @@ func (x *tester) zone(name string) store.ZoneInfo {
 func (x *tester) permit(name, zone string, role auth.Role) auth.Permission {
 	x.t.Helper()
 	return must[auth.Permission](x.t)(x.Auth.SetPermission(x.t.Context(), x.Auth.Operator(), name, mustName(zone), role, store.Version{}))
+}
+
+func (x *tester) permitScoped(name, zone string, in auth.PermissionInput) auth.Permission {
+	x.t.Helper()
+	return must[auth.Permission](x.t)(x.Auth.SetZonePermission(x.t.Context(), x.Auth.Operator(), name, mustName(zone), in, store.Version{}))
+}
+
+func (x *tester) permitGroup(name, group string, role auth.GroupRole) auth.GroupPermission {
+	x.t.Helper()
+	return must[auth.GroupPermission](x.t)(x.Auth.SetGroupPermission(x.t.Context(), x.Auth.Operator(), name, group, role, store.Version{}))
+}
+
+func (x *tester) addTenant(in auth.TenantInput) auth.Tenant {
+	x.t.Helper()
+	return must[auth.Tenant](x.t)(x.Auth.CreateTenant(x.t.Context(), x.Auth.Operator(), in))
+}
+
+func (x *tester) addTenantMember(slug, name string, role auth.TenantRole) auth.TenantMember {
+	x.t.Helper()
+	return must[auth.TenantMember](x.t)(x.Auth.SetTenantMember(x.t.Context(), x.Auth.Operator(), slug, name, role, store.Version{}))
 }
 
 func (x *tester) addGroup(name string, opts ...func(*store.CreateRecordGroupRequest)) store.RecordGroupInfo {

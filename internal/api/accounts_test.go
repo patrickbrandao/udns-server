@@ -289,7 +289,7 @@ func TestPermissions(t *testing.T) {
 		t.Errorf("current: %v", current)
 	}
 	for _, role := range []any{"administrator", "", nil, 1} {
-		if got := do(put, "example.com", changed.text("version"), role).want(422, "invalid_request").field(); got != "role: Must be one of: editor, viewer." {
+		if got := do(put, "example.com", changed.text("version"), role).want(422, "invalid_request").field(); got != "role: Must be one of: none, viewer, editor, zone_admin." {
 			t.Errorf("role %v: %s", role, got)
 		}
 	}
@@ -335,10 +335,10 @@ func TestTokens(t *testing.T) {
 		want   string
 	}{
 		{object{"name": ""}, "name: A name has from 1 to 64 visible characters."},
-		{object{"role": "owner"}, "role: Must be one of: administrator, editor, viewer."},
+		{object{"role": "owner"}, "role: Must be one of: administrator, zone_admin, editor, viewer."},
 		{object{"role": "administrator"}, "role: A token cannot do more than its account in these zones."},
-		{object{"zones": []string{}}, "zones: Must be a list of 1 to 1000 items."},
-		{object{"zones": "example.com"}, "zones: Must be a list of 1 to 1000 items."},
+		{object{"zones": []string{}}, "zones: Choose at least one zone, or all of them."},
+		{object{"zones": "example.com"}, "zones: Must be a list of at most 1000 items."},
 		{object{"zones": []any{"example.com", 1}}, "zones[1]: Must be a text."},
 		{object{"zones": []string{"example.com", "example.org"}}, "zones[1]: There is no such zone, or it is not visible to this account."},
 		{object{"zones": []string{"example.com", "nowhere.example"}}, "zones[1]: There is no such zone, or it is not visible to this account."},

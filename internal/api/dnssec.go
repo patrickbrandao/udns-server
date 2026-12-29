@@ -250,7 +250,7 @@ func (a *API) actOnDNSSEC(r *request) (reply, error) {
 		return reply{}, err
 	}
 	allowed := func(ctx context.Context) error {
-		return r.caller.Check(ctx, auth.Request{Action: auth.ManageZone, Zone: r.zone})
+		return r.caller.Check(ctx, auth.Request{Action: auth.ManageDNSSEC, Zone: r.zone})
 	}
 	if err := allowed(r); err != nil {
 		return reply{}, err

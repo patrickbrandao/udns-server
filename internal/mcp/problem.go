@@ -23,6 +23,8 @@ var statuses = map[string]int{
 	"authentication_required": http.StatusUnauthorized,
 	"invalid_token":           http.StatusUnauthorized,
 	"forbidden":               http.StatusForbidden,
+	"view_access_denied":      http.StatusForbidden,
+	"zone_suffix_forbidden":   http.StatusForbidden,
 	"credential_not_accepted": http.StatusForbidden,
 	"insecure_connection":     http.StatusForbidden,
 	"not_found":               http.StatusNotFound,
@@ -34,6 +36,8 @@ var statuses = map[string]int{
 	"zone_read_only":          http.StatusConflict,
 	"group_in_use":            http.StatusConflict,
 	"duplicate_record_group":  http.StatusConflict,
+	"quota_exceeded":          http.StatusConflict,
+	"tenant_in_use":           http.StatusConflict,
 	"version_conflict":        http.StatusPreconditionFailed,
 	"body_too_large":          http.StatusRequestEntityTooLarge,
 	"unsupported_media_type":  http.StatusUnsupportedMediaType,
@@ -155,6 +159,11 @@ func problemOf(err error, write bool) *problem {
 	if p, ok := errors.AsType[*problem](err); ok {
 		return p
 	}
+	if fe, ok := errors.AsType[*auth.FieldError](err); ok {
+		p := invalid("invalid_request", fieldFinding(fe.Field, sentence(fe)))
+		p.cause = err
+		return p
+	}
 	if inUse, ok := errors.AsType[*store.GroupInUseError](err); ok {
 		limit := min(len(inUse.Zones), maxFindings)
 		zones := make([]groupZoneRefView, 0, limit)
@@ -200,6 +209,10 @@ func problemOf(err error, write bool) *problem {
 		{store.ErrNotSigned, "overloaded", "The zone could not be signed with this change in time, so nothing changed. Try again in a " +
 			"few seconds. If it goes on, the log of the server has the cause."},
 		{auth.ErrUnauthenticated, "invalid_token", "The token is not valid."},
+		{auth.ErrViewAccessDenied, "view_access_denied", "Your account does not have access to the default view of this zone. Specify an accessible named view."},
+		{auth.ErrZoneSuffixForbidden, "zone_suffix_forbidden", "This zone name is not allowed by the tenant's permitted zone suffixes."},
+		{auth.ErrQuotaExceeded, "quota_exceeded", "This operation would exceed the tenant's configured quota."},
+		{auth.ErrTenantInUse, "tenant_in_use", "The tenant is still referenced by zones, record groups, or members."},
 		{auth.ErrForbidden, "forbidden", "Your role does not allow this."},
 		{auth.ErrNotFound, "not_found", notFound().detail},
 		{store.ErrNotFound, "not_found", notFound().detail},

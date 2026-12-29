@@ -41,7 +41,9 @@ func TestViewsCRUDAndOrdering(t *testing.T) {
 	viewer := x.signedIn("viewer", false, false)
 	outsider := x.signedIn("outsider", false, false)
 	x.addZone("example.com")
-	x.permit("editor", "example.com", auth.Editor)
+	caps := auth.DefaultZoneCapabilities(auth.Editor)
+	caps.ManageViews = true
+	x.permitScoped("editor", "example.com", auth.PermissionInput{Role: auth.Editor, Capabilities: &caps})
 	x.permit("viewer", "example.com", auth.Viewer)
 
 	// Empty list initially.
@@ -374,7 +376,9 @@ func TestRRsetsAndBatchesWithViewQuery(t *testing.T) {
 	editor := x.signedIn("editor", false, false)
 	viewer := x.signedIn("viewer", false, false)
 	x.addZone("example.com")
-	x.permit("editor", "example.com", auth.Editor)
+	caps := auth.DefaultZoneCapabilities(auth.Editor)
+	caps.ManageViews = true
+	x.permitScoped("editor", "example.com", auth.PermissionInput{Role: auth.Editor, Capabilities: &caps})
 	x.permit("viewer", "example.com", auth.Viewer)
 
 	// Default view has www A -> 203.0.113.1 and api A -> 203.0.113.2.
@@ -571,7 +575,9 @@ func TestStatusGeoIPAndUnavailableWarning(t *testing.T) {
 	editor := x.signedIn("editor", false, false)
 	viewer := x.signedIn("viewer", false, false)
 	x.addZone("example.com")
-	x.permit("editor", "example.com", auth.Editor)
+	caps := auth.DefaultZoneCapabilities(auth.Editor)
+	caps.ManageViews = true
+	x.permitScoped("editor", "example.com", auth.PermissionInput{Role: auth.Editor, Capabilities: &caps})
 	x.permit("viewer", "example.com", auth.Viewer)
 
 	hasGeoWarning := func(ans *answer) (bool, string) {

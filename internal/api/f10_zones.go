@@ -21,12 +21,24 @@ type importZoneResponse struct {
 	Warnings []dns.ImportWarning `json:"warnings"`
 }
 
-// importZone imports records into r.zone from BIND RFC 1035 or cloud JSON formats (D-0055).
+// importZone imports records into r.zone (or an optional named view) from BIND RFC 1035 or cloud JSON formats (D-0055, specs/022).
 func (a *API) importZone(r *request) (reply, error) {
 	if err := a.requireWritableZone(r); err != nil {
 		return reply{}, err
 	}
-	req := auth.Request{Action: auth.EditRecords, Zone: r.zone}
+	view, err := r.viewParam()
+	if err != nil {
+		return reply{}, err
+	}
+	if err := r.caller.CheckView(r, r.zone, view, auth.Editor); err != nil {
+		return reply{}, err
+	}
+	if view != "" {
+		if _, ok := a.Store.ViewInfo(r.zone, view); !ok {
+			return reply{}, notFound()
+		}
+	}
+	req := auth.Request{Action: auth.EditRecords, Zone: r.zone, View: view}
 	if err := r.caller.Check(r, req); err != nil {
 		return reply{}, err
 	}
@@ -72,61 +84,86 @@ func (a *API) importZone(r *request) (reply, error) {
 	}
 
 	existing := map[store.Key]store.Version{}
-	items, err := a.Store.Items(r, store.Query{Kind: store.KindRRset, Zone: &r.zone})
+	items, err := a.Store.Items(r, store.Query{Kind: store.KindRRset, Zone: &r.zone, View: view})
 	if err != nil {
 		return reply{}, err
 	}
 	for _, it := range items {
-		if it.Key.Kind == store.KindRRset && it.Key.View == "" {
+		if it.Key.Kind == store.KindRRset && it.Key.View == view {
 			existing[it.Key] = it.Version
 		}
 	}
 
+	imported := 0
+	skipped := res.Skipped
 	importedKeys := make(map[store.Key]bool, len(res.RRsets))
 	for _, item := range res.RRsets {
-		importedKeys[store.RRsetKey(r.zone, item.RRset.Name, item.RRset.Type)] = true
+		if view != "" && isViewForbiddenType(item.RRset.Type) {
+			continue
+		}
+		importedKeys[store.RRsetViewKey(r.zone, view, item.RRset.Name, item.RRset.Type)] = true
 	}
 
 	var edits []store.RRsetEdit
+	netAdded := 0
 	if overwrite {
 		for k, ver := range existing {
 			if importedKeys[k] {
 				continue
 			}
-			if k.Name.Equal(r.zone) && (k.Type == dns.TypeSOA || k.Type == dns.TypeNS) {
+			if view == "" && k.Name.Equal(r.zone) && (k.Type == dns.TypeSOA || k.Type == dns.TypeNS) {
 				continue
 			}
 			edits = append(edits, store.RRsetEdit{EditItem: store.EditItem{Key: k, Base: ver}})
+			netAdded--
 		}
 	}
 	for _, item := range res.RRsets {
+		rr := item.RRset
+		if view != "" && isViewForbiddenType(rr.Type) {
+			skipped++
+			warnings = append(warnings, dns.ImportWarning{
+				Name:    rr.Name.String(),
+				Type:    rr.Type.String(),
+				Message: "skipped record type not permitted in named views",
+			})
+			continue
+		}
 		if len(item.Comment) > maxCommentLen {
 			return reply{}, invalid("invalid_request", fieldFinding("content",
 				fmt.Sprintf("Comment for %s %s exceeds the maximum length of %d bytes.", item.RRset.Name, item.RRset.Type, maxCommentLen)))
 		}
-		rr := item.RRset
-		k := store.RRsetKey(r.zone, rr.Name, rr.Type)
-		disabled := item.Disabled
-		if disabled && rr.Name.Equal(r.zone) && (rr.Type == dns.TypeSOA || rr.Type == dns.TypeNS) {
-			disabled = false
-			warnings = append(warnings, dns.ImportWarning{
-				Name:    rr.Name.String(),
-				Type:    rr.Type.String(),
-				Message: "apex SOA and NS records cannot be disabled; imported as enabled",
-			})
+		k := store.RRsetViewKey(r.zone, view, rr.Name, rr.Type)
+		base := existing[k]
+		if base.IsZero() {
+			netAdded++
 		}
-		edits = append(edits, store.RRsetEdit{
-			EditItem: store.EditItem{
-				Key:   k,
-				Base:  existing[k],
-				Value: store.Value{RRset: &rr},
-			},
-			Meta: &store.RRsetMetaPatch{
+		imported++
+		var meta *store.RRsetMetaPatch
+		if view == "" {
+			disabled := item.Disabled
+			if disabled && rr.Name.Equal(r.zone) && (rr.Type == dns.TypeSOA || rr.Type == dns.TypeNS) {
+				disabled = false
+				warnings = append(warnings, dns.ImportWarning{
+					Name:    rr.Name.String(),
+					Type:    rr.Type.String(),
+					Message: "apex SOA and NS records cannot be disabled; imported as enabled",
+				})
+			}
+			meta = &store.RRsetMetaPatch{
 				SetDisabled: true,
 				Disabled:    disabled,
 				SetComment:  true,
 				Comment:     item.Comment,
+			}
+		}
+		edits = append(edits, store.RRsetEdit{
+			EditItem: store.EditItem{
+				Key:   k,
+				Base:  base,
+				Value: store.Value{RRset: &rr},
 			},
+			Meta: meta,
 		})
 	}
 
@@ -143,7 +180,15 @@ func (a *API) importZone(r *request) (reply, error) {
 	} else {
 		by := r.caller.Edit()
 		allowed := func(ctx context.Context) error {
-			return r.caller.Check(ctx, req)
+			if err := r.caller.Check(ctx, req); err != nil {
+				return err
+			}
+			if netAdded > 0 && zi.TenantID != "" {
+				if err := r.caller.CheckTenantRRsetQuota(ctx, zi.TenantID, netAdded); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
 		if r.dryRun {
 			previewRes, perr := a.Store.CommitRRsets(r, by.Author, by.Source, true, edits, allowed, nil)
@@ -158,12 +203,16 @@ func (a *API) importZone(r *request) (reply, error) {
 		}
 	}
 	if !r.dryRun {
-		a.audit(r, "zone.import", nameText(r.zone), string(res.Format))
+		target := nameText(r.zone)
+		if view != "" {
+			target += "/" + view
+		}
+		a.audit(r, "zone.import", target, string(res.Format))
 	}
 	return reply{body: importZoneResponse{
 		Format:   string(res.Format),
-		Imported: len(res.RRsets),
-		Skipped:  res.Skipped,
+		Imported: imported,
+		Skipped:  skipped,
 		DryRun:   r.dryRun,
 		Warnings: warnings,
 	}}, nil
@@ -194,10 +243,19 @@ func (a *API) importCommitProblem(r *request, err error) error {
 	return err
 }
 
-// exportZone exports active records of r.zone as an RFC 1035 BIND Zone File (D-0055).
+// exportZone exports active records of r.zone (or an optional named view) as an RFC 1035 BIND Zone File (D-0055, specs/022).
 func (a *API) exportZone(r *request) (reply, error) {
-	if err := r.caller.Check(r, auth.Request{Action: auth.ReadRecords, Zone: r.zone}); err != nil {
+	view, err := r.viewParam()
+	if err != nil {
 		return reply{}, err
+	}
+	if err := r.caller.CheckView(r, r.zone, view, auth.Viewer); err != nil {
+		return reply{}, err
+	}
+	if view != "" {
+		if _, ok := a.Store.ViewInfo(r.zone, view); !ok {
+			return reply{}, notFound()
+		}
 	}
 	free, err := a.hold(r)
 	if err != nil {
@@ -210,24 +268,34 @@ func (a *API) exportZone(r *request) (reply, error) {
 		return reply{}, notFound()
 	}
 	var data []byte
-	if zi.Kind.IsSecondary() {
+	if zi.Kind.IsSecondary() && view == "" {
 		sets, err := a.Store.SecondaryRRsets(r, r.zone)
 		if err != nil {
 			return reply{}, err
 		}
 		exported := make([]dns.ImportedRRset, 0, len(sets))
 		for _, rr := range sets {
+			if ok, err := r.sees("", store.SetID{Name: rr.Name.Lower(), Type: rr.Type}); err != nil {
+				return reply{}, err
+			} else if !ok {
+				continue
+			}
 			exported = append(exported, dns.ImportedRRset{RRset: rr})
 		}
 		data = dns.ExportBINDWithMeta(r.zone, exported)
 	} else {
-		items, err := a.Store.Items(r, store.Query{Kind: store.KindRRset, Zone: &r.zone})
+		items, err := a.Store.Items(r, store.Query{Kind: store.KindRRset, Zone: &r.zone, View: view})
 		if err != nil {
 			return reply{}, err
 		}
 		exported := make([]dns.ImportedRRset, 0, len(items))
 		for _, it := range items {
-			if it.Key.Kind == store.KindRRset && it.Key.View == "" && it.Active && it.Value.RRset != nil {
+			if it.Key.Kind == store.KindRRset && it.Key.View == view && it.Active && it.Value.RRset != nil {
+				if ok, err := r.sees(view, store.SetID{Name: it.Key.Name.Lower(), Type: it.Key.Type}); err != nil {
+					return reply{}, err
+				} else if !ok {
+					continue
+				}
 				var m store.RRsetMeta
 				if it.Value.Meta != nil {
 					m = *it.Value.Meta
@@ -241,14 +309,18 @@ func (a *API) exportZone(r *request) (reply, error) {
 		}
 		data = dns.ExportBINDWithMeta(r.zone, exported)
 	}
+	filename := nameText(r.zone)
+	if view != "" {
+		filename += "-" + view
+	}
 	return reply{
 		body:        data,
 		contentType: "text/plain; charset=utf-8",
-		disposition: `attachment; filename="` + nameText(r.zone) + `.zone"`,
+		disposition: `attachment; filename="` + filename + `.zone"`,
 	}, nil
 }
 
-// cloneZone creates a new primary zone copying all active editable RRsets from r.zone without DNSSEC keys (D-0057).
+// cloneZone creates a new primary zone copying all active editable RRsets from r.zone without DNSSEC keys (D-0057, specs/022).
 func (a *API) cloneZone(r *request) (reply, error) {
 	f, err := readForm(r.body)
 	if err != nil {
@@ -268,14 +340,6 @@ func (a *API) cloneZone(r *request) (reply, error) {
 		return reply{}, err
 	}
 
-	reqs := []auth.Request{
-		{Action: auth.ManageZone, Zone: r.zone},
-		{Action: auth.ManageServer},
-		{Action: auth.CreateZone, Zone: target},
-	}
-	if err := r.caller.Check(r, reqs...); err != nil {
-		return reply{}, err
-	}
 	free, err := a.hold(r)
 	if err != nil {
 		return reply{}, err
@@ -285,6 +349,17 @@ func (a *API) cloneZone(r *request) (reply, error) {
 	zi, ok := a.Store.ZoneInfo(store.ZoneKey(r.zone))
 	if !ok {
 		return reply{}, notFound()
+	}
+	tenantID := zi.TenantID
+	srcReqs := []auth.Request{
+		{Action: auth.ManageZone, Zone: r.zone},
+		{Action: auth.ReadRecords, Zone: r.zone},
+	}
+	if err := r.caller.Check(r, srcReqs...); err != nil {
+		return reply{}, err
+	}
+	if err := r.caller.CheckTenantZoneCreate(r, tenantID, []dns.Name{target}, 0); err != nil {
+		return reply{}, err
 	}
 
 	type clonedSet struct {
@@ -336,7 +411,7 @@ func (a *API) cloneZone(r *request) (reply, error) {
 	edits := make([]store.EditItem, 0, len(srcSets)+1)
 	edits = append(edits, store.EditItem{
 		Key:   store.ZoneKey(target),
-		Value: store.Value{Data: []byte(`{}`)},
+		Value: store.Value{Data: store.EncodeZoneData(store.ZoneData{TenantID: tenantID})},
 	})
 	for _, entry := range srcSets {
 		s := entry.rr
@@ -365,23 +440,42 @@ func (a *API) cloneZone(r *request) (reply, error) {
 			Value: store.Value{RRset: &rr, Meta: metaCopy},
 		})
 	}
-	edit := r.caller.Edit(edits...)
-	baseAllowed := edit.Allowed
-	edit.Allowed = func(ctx context.Context) error {
-		if err := r.caller.Check(ctx, reqs...); err != nil {
+	allowed := func(ctx context.Context) error {
+		if err := r.caller.Check(ctx, srcReqs...); err != nil {
 			return err
 		}
-		return baseAllowed(ctx)
+		return r.caller.CheckTenantZoneCreate(ctx, tenantID, []dns.Name{target}, len(srcSets))
 	}
-	result, err := a.Store.Commit(r, edit)
+	if err := allowed(r); err != nil {
+		return reply{}, err
+	}
+	by := r.caller.Edit()
+	result, err := a.Store.Commit(r, store.Edit{
+		Author:  by.Author,
+		Source:  by.Source,
+		Allowed: allowed,
+		Items:   edits,
+	})
 	if err != nil {
 		return reply{}, cloneProblem(err, target)
 	}
 	z, ok := a.Store.ZoneInfo(store.ZoneKey(target))
-	if !ok {
-		z = store.ZoneInfo{Zone: target, Version: result.Version, Newest: result.Version, Sets: len(edits) - 1, DNSSEC: store.DNSSECUnsigned}
+	role, rerr := r.caller.Role(r, target)
+	if rerr != nil || role == "" {
+		role = auth.Administrator
+		if tenantID != "" && !r.identity.Account.Administrator {
+			role = auth.ZoneAdmin
+		}
 	}
-	view := viewZone(z, auth.Administrator, nil)
+	var view zoneView
+	if !ok {
+		z = store.ZoneInfo{Zone: target, TenantID: tenantID, Version: result.Version, Newest: result.Version, Sets: len(edits) - 1, DNSSEC: store.DNSSECUnsigned}
+		view = viewZone(z, role, nil)
+	} else if v, verr := a.zoneOf(r, z, role); verr == nil {
+		view = v
+	} else {
+		view = viewZone(z, role, nil)
+	}
 	a.security(r, ulog.LevelInfo, "zone cloned", ulog.String("source", nameText(r.zone)), ulog.String("target", view.Name))
 	a.audit(r, "zone.clone", view.Name, nameText(r.zone))
 	return reply{status: http.StatusCreated, body: view}, nil

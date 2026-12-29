@@ -527,7 +527,48 @@ func (r *runner) grantPermission(ctx context.Context, username, zonePath, role s
 	return res.etag, nil
 }
 
-func (r *runner) createToken(ctx context.Context, sessionCookieVal, name, role string, zones []string, acmeOnly bool) (id, secret, version string, err error) {
+func (r *runner) grantGroupPermission(ctx context.Context, username, group, role string) (string, error) {
+	res, err := r.adminCall(ctx, http.MethodPut, "/users/"+username+"/group-permissions/"+group,
+		map[string]any{"role": role}, "", http.Header{"If-None-Match": {"*"}})
+	if err != nil || (res.status != http.StatusOK && res.status != http.StatusCreated) {
+		return "", fmt.Errorf("grant group %s on %s to %s: err=%w status=%d body=%s", role, group, username, err, res.status, res.body)
+	}
+	return res.etag, nil
+}
+
+func (r *runner) createTenant(ctx context.Context, slug, name string) (string, error) {
+	res, err := r.adminCall(ctx, http.MethodPost, "/tenants", map[string]any{
+		"slug":        slug,
+		"name":        name,
+		"description": "roles matrix tenant",
+	}, "", nil)
+	if err != nil || res.status != http.StatusCreated {
+		return "", fmt.Errorf("create tenant %s: err=%w status=%d body=%s", slug, err, res.status, res.body)
+	}
+	return res.etag, nil
+}
+
+func (r *runner) ensureTenant(ctx context.Context, slug string) (string, error) {
+	res, err := r.adminCall(ctx, http.MethodGet, "/tenants/"+slug, nil, "", nil)
+	if err != nil {
+		return "", err
+	}
+	if res.status == http.StatusOK {
+		return res.etag, nil
+	}
+	return r.createTenant(ctx, slug, "Shared Tenant")
+}
+
+func (r *runner) grantTenantMember(ctx context.Context, slug, username, role string) (string, error) {
+	res, err := r.adminCall(ctx, http.MethodPut, "/tenants/"+slug+"/members/"+username,
+		map[string]any{"role": role}, "", http.Header{"If-None-Match": {"*"}})
+	if err != nil || (res.status != http.StatusOK && res.status != http.StatusCreated) {
+		return "", fmt.Errorf("grant tenant %s %s to %s: err=%w status=%d body=%s", role, slug, username, err, res.status, res.body)
+	}
+	return res.etag, nil
+}
+
+func (r *runner) createToken(ctx context.Context, sessionCookieVal, name, role string, zones []string, acmeOnly bool, allRecordGroups ...bool) (id, secret, version string, err error) {
 	body := map[string]any{
 		"name":       name,
 		"role":       role,
@@ -535,6 +576,9 @@ func (r *runner) createToken(ctx context.Context, sessionCookieVal, name, role s
 		"acme_only":  acmeOnly,
 		"acme_name":  nil,
 		"expires_at": nil,
+	}
+	if len(allRecordGroups) > 0 && allRecordGroups[0] {
+		body["all_record_groups"] = true
 	}
 	res, err := doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
 		method:   http.MethodPost,
@@ -729,6 +773,21 @@ func (r *runner) setupActors(ctx context.Context) error {
 	if _, err := r.createUser(ctx, "target", tempPassword, false); err != nil {
 		return err
 	}
+	if _, err := r.ensureRecordGroup(ctx, "shared-group"); err != nil {
+		return err
+	}
+	if _, err := r.ensureTenant(ctx, "shared-tenant"); err != nil {
+		return err
+	}
+	if _, err := r.grantPermission(ctx, "target", "example.com", "viewer"); err != nil {
+		return err
+	}
+	if _, err := r.grantGroupPermission(ctx, "target", "shared-group", "viewer"); err != nil {
+		return err
+	}
+	if _, err := r.grantTenantMember(ctx, "shared-tenant", "target", "tenant_viewer"); err != nil {
+		return err
+	}
 
 	// Admin token (administrator role, all zones: zones=null).
 	_, adminTok, _, err := r.createToken(ctx, r.adminSession, "matrix-admin-tok", "administrator", nil, false)
@@ -761,11 +820,17 @@ func (r *runner) setupActors(ctx context.Context) error {
 			return err
 		}
 	}
+	if _, err := r.grantGroupPermission(ctx, "mat-editor", "shared-group", "viewer"); err != nil {
+		return err
+	}
+	if _, err := r.grantTenantMember(ctx, "shared-tenant", "mat-editor", "tenant_viewer"); err != nil {
+		return err
+	}
 	editorSess, err := r.signInPermanent(ctx, "mat-editor", tempPassword, rolePassword)
 	if err != nil {
 		return err
 	}
-	_, editorTok, _, err := r.createToken(ctx, editorSess, "matrix-editor-tok", "editor", []string{"example.com", "cat.example", "sec.example"}, false)
+	_, editorTok, _, err := r.createToken(ctx, editorSess, "matrix-editor-tok", "editor", []string{"example.com", "cat.example", "sec.example"}, false, true)
 	if err != nil {
 		return err
 	}
@@ -783,11 +848,17 @@ func (r *runner) setupActors(ctx context.Context) error {
 			return err
 		}
 	}
+	if _, err := r.grantGroupPermission(ctx, "mat-viewer", "shared-group", "viewer"); err != nil {
+		return err
+	}
+	if _, err := r.grantTenantMember(ctx, "shared-tenant", "mat-viewer", "tenant_viewer"); err != nil {
+		return err
+	}
 	viewerSess, err := r.signInPermanent(ctx, "mat-viewer", tempPassword, rolePassword)
 	if err != nil {
 		return err
 	}
-	_, viewerTok, _, err := r.createToken(ctx, viewerSess, "matrix-viewer-tok", "viewer", []string{"example.com", "cat.example", "sec.example"}, false)
+	_, viewerTok, _, err := r.createToken(ctx, viewerSess, "matrix-viewer-tok", "viewer", []string{"example.com", "cat.example", "sec.example"}, false, true)
 	if err != nil {
 		return err
 	}
@@ -993,7 +1064,7 @@ var activeOperations = map[string]opBuilder{
 	"deleteView": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
 		name, ver := "mat-shared", "00000000000000010000000000000001"
 		if who.ca.Credential != contract.NoCredential && who.ca.Credential != contract.AcmeTokenCredential &&
-			!who.ca.TemporaryPassword && (who.ca.Role == contract.Administrator || who.ca.Role == contract.Editor) {
+			!who.ca.TemporaryPassword && who.ca.Role == contract.Administrator {
 			name = fmt.Sprintf("mat-del-view-%d", n)
 			var err error
 			ver, err = r.createView(ctx, "example.com", name, 20, []string{"192.0.2.0/24"})
@@ -1297,6 +1368,9 @@ var activeOperations = map[string]opBuilder{
 	"listPermissions": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
 		return callSpec{path: "/users/target/permissions"}, nil
 	},
+	"getPermission": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/users/target/permissions/example.com"}, nil
+	},
 	"putPermission": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
 		zone := "other.example"
 		if who.ca.Credential == contract.SessionCredential && who.ca.Role == contract.Administrator && !who.ca.TemporaryPassword {
@@ -1324,6 +1398,122 @@ var activeOperations = map[string]opBuilder{
 			return callSpec{}, err
 		}
 		return callSpec{path: "/users/target/permissions/" + zone, ifMatch: v}, nil
+	},
+	"listGroupPermissions": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/users/target/group-permissions"}, nil
+	},
+	"getGroupPermission": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/users/target/group-permissions/shared-group"}, nil
+	},
+	"setGroupPermission": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
+		group := "shared-group"
+		if who.ca.Credential == contract.SessionCredential && who.ca.Role == contract.Administrator && !who.ca.TemporaryPassword {
+			group = fmt.Sprintf("gperm-put-%d", n)
+			if _, err := r.createRecordGroup(ctx, group); err != nil {
+				return callSpec{}, err
+			}
+		}
+		return callSpec{
+			path:    "/users/target/group-permissions/" + group,
+			headers: http.Header{"If-None-Match": {"*"}},
+			body:    map[string]any{"role": "viewer"},
+		}, nil
+	},
+	"deleteGroupPermission": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
+		if who.ca.Credential != contract.SessionCredential || who.ca.Role != contract.Administrator || who.ca.TemporaryPassword {
+			return callSpec{path: "/users/target/group-permissions/shared-group", ifMatch: "00000000000000010000000000000001"}, nil
+		}
+		group := fmt.Sprintf("gperm-del-%d", n)
+		if _, err := r.createRecordGroup(ctx, group); err != nil {
+			return callSpec{}, err
+		}
+		v, err := r.grantGroupPermission(ctx, "target", group, "viewer")
+		if err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/users/target/group-permissions/" + group, ifMatch: v}, nil
+	},
+	"listTenants": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/tenants"}, nil
+	},
+	"createTenant": func(_ context.Context, _ *runner, _ *actor, n int) (callSpec, error) {
+		return callSpec{
+			path: "/tenants",
+			body: map[string]any{
+				"slug":        fmt.Sprintf("mat-t-%d", n),
+				"name":        fmt.Sprintf("Matrix Tenant %d", n),
+				"description": "roles matrix",
+			},
+		}, nil
+	},
+	"getTenant": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if _, err := r.ensureTenant(ctx, "shared-tenant"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/tenants/shared-tenant"}, nil
+	},
+	"updateTenant": func(ctx context.Context, r *runner, _ *actor, n int) (callSpec, error) {
+		v, err := r.ensureTenant(ctx, "shared-tenant")
+		if err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{
+			path:    "/tenants/shared-tenant",
+			ifMatch: v,
+			body: map[string]any{
+				"name":        fmt.Sprintf("Shared Tenant %d", n),
+				"description": "updated",
+			},
+		}, nil
+	},
+	"deleteTenant": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
+		if who.ca.Credential != contract.SessionCredential || who.ca.Role != contract.Administrator || who.ca.TemporaryPassword {
+			v, err := r.ensureTenant(ctx, "shared-tenant")
+			if err != nil {
+				return callSpec{}, err
+			}
+			return callSpec{path: "/tenants/shared-tenant", ifMatch: v}, nil
+		}
+		slug := fmt.Sprintf("del-t-%d", n)
+		v, err := r.createTenant(ctx, slug, "Delete Tenant")
+		if err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/tenants/" + slug, ifMatch: v}, nil
+	},
+	"listTenantMembers": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/tenants/shared-tenant/members"}, nil
+	},
+	"getTenantMember": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/tenants/shared-tenant/members/target"}, nil
+	},
+	"setTenantMember": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
+		user := "target"
+		if who.ca.Credential == contract.SessionCredential && who.ca.Role == contract.Administrator && !who.ca.TemporaryPassword {
+			user = fmt.Sprintf("tmem-put-%d", n)
+			if _, err := r.createUser(ctx, user, tempPassword, false); err != nil {
+				return callSpec{}, err
+			}
+		}
+		return callSpec{
+			path:    "/tenants/shared-tenant/members/" + user,
+			headers: http.Header{"If-None-Match": {"*"}},
+			body:    map[string]any{"role": "tenant_viewer"},
+		}, nil
+	},
+	"deleteTenantMember": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
+		if who.ca.Credential != contract.SessionCredential || who.ca.Role != contract.Administrator || who.ca.TemporaryPassword {
+			return callSpec{path: "/tenants/shared-tenant/members/target", ifMatch: "00000000000000010000000000000001"}, nil
+		}
+		user := fmt.Sprintf("tmem-del-%d", n)
+		if _, err := r.createUser(ctx, user, tempPassword, false); err != nil {
+			return callSpec{}, err
+		}
+		v, err := r.grantTenantMember(ctx, "shared-tenant", user, "tenant_viewer")
+		if err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/tenants/shared-tenant/members/" + user, ifMatch: v}, nil
 	},
 	"listServers": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
 		return callSpec{path: "/servers"}, nil

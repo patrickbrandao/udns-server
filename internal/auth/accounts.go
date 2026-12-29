@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -395,54 +394,6 @@ func (m *Manager) CreateFirstAdministrator(ctx context.Context, username string,
 	return err == nil, err
 }
 
-// Permissions returns the permissions of an account, in the canonical order of the names of the zones.
-func (m *Manager) Permissions(ctx context.Context, c *Caller, name string) ([]Permission, error) {
-	a, err := m.account(ctx, c, ManageServer, name)
-	if err != nil {
-		return nil, err
-	}
-	return slices.SortedFunc(maps.Values(a.permissions), func(a, b Permission) int {
-		return a.Zone.Compare(b.Zone)
-	}), nil
-}
-
-func permissionKey(name string, zone dns.Name) store.Key {
-	return store.Key{Kind: store.KindPermission, Zone: zone.Lower(), Account: name}
-}
-
-// SetPermission gives an account the role of editor or viewer in a zone. The version base is the one
-// of the permission that it had there, or zero.
-func (m *Manager) SetPermission(ctx context.Context, c *Caller, name string, zone dns.Name, role Role, base store.Version) (Permission, error) {
-	if role != Editor && role != Viewer {
-		return Permission{}, field("role", ErrRole)
-	}
-	data, err := json.Marshal(permissionData{Role: role})
-	if err != nil {
-		return Permission{}, err
-	}
-	a, err := m.account(ctx, c, ManageAccounts, name)
-	if err != nil {
-		return Permission{}, err
-	}
-	result, err := m.store.Commit(ctx, c.Edit(store.EditItem{Key: permissionKey(a.Name, zone), Base: base, Value: store.Value{Data: data}}))
-	if errors.Is(err, store.ErrNoOwner) {
-		return Permission{}, field("zone", ErrNoZone)
-	}
-	if err != nil {
-		return Permission{}, err
-	}
-	return Permission{Zone: zone.Lower(), Role: role, Version: result.Version}, nil
-}
-
-// DeletePermission takes from an account the permission that it has in a zone, read in the version base.
-func (m *Manager) DeletePermission(ctx context.Context, c *Caller, name string, zone dns.Name, base store.Version) error {
-	a, err := m.account(ctx, c, ManageAccounts, name)
-	if err != nil {
-		return err
-	}
-	return m.remove(ctx, c, permissionKey(a.Name, zone), base)
-}
-
 // remove deletes an item. One that does not exist is ErrNotFound, whatever the version.
 func (m *Manager) remove(ctx context.Context, c *Caller, k store.Key, base store.Version) error {
 	_, err := m.store.Commit(ctx, c.Edit(store.EditItem{Key: k, Base: base}))
@@ -519,7 +470,7 @@ func (m *Manager) createToken(ctx context.Context, c *Caller, n NewToken) (t Tok
 			return t, value, field("name", ErrExists)
 		}
 	}
-	if err := m.checkScope(ctx, a, n.Scope); err != nil {
+	if err := m.checkScope(ctx, a, d, n.Scope); err != nil {
 		return t, value, err
 	}
 	now := m.now().UTC().Truncate(time.Millisecond)
@@ -529,22 +480,51 @@ func (m *Manager) createToken(ctx context.Context, c *Caller, n NewToken) (t Tok
 			data.Zones = append(data.Zones, zone.Lower().String())
 		}
 	}
+	if len(n.Scope.Views) > 0 {
+		data.Views = make(map[string][]string, len(n.Scope.Views))
+		for z, vs := range n.Scope.Views {
+			clean := make([]string, 0, len(vs))
+			for _, v := range vs {
+				if !slices.Contains(clean, v) {
+					clean = append(clean, v)
+				}
+			}
+			slices.Sort(clean)
+			data.Views[z.Lower().String()] = clean
+		}
+	}
+	if n.Scope.AllRecordGroups {
+		tr := true
+		data.AllRecordGroups = &tr
+	} else if n.Scope.RecordGroups != nil {
+		fa := false
+		data.AllRecordGroups = &fa
+		if len(n.Scope.RecordGroups) > 0 {
+			groups := make([]string, 0, len(n.Scope.RecordGroups))
+			for _, g := range n.Scope.RecordGroups {
+				if !slices.Contains(groups, g) {
+					groups = append(groups, g)
+				}
+			}
+			slices.Sort(groups)
+			data.RecordGroups = groups
+		}
+	}
+	if len(n.Scope.Capabilities) > 0 {
+		caps := make([]string, 0, len(n.Scope.Capabilities))
+		for _, c := range n.Scope.Capabilities {
+			if !slices.Contains(caps, c) {
+				caps = append(caps, c)
+			}
+		}
+		slices.Sort(caps)
+		data.Capabilities = caps
+	}
 	if n.Scope.ACMEOnly && !n.Scope.ACMEName.IsRoot() {
 		data.ACMEName = n.Scope.ACMEName.Lower().String()
 	}
 	if len(n.Scope.Rules) > 0 {
-		data.Rules = make([]tokenRuleData, 0, len(n.Scope.Rules))
-		for _, r := range n.Scope.Rules {
-			canon, _, _, _ := ParseRulePattern(r.Pattern)
-			types := make([]string, 0, len(r.Types))
-			for _, t := range r.Types {
-				ts := t.String()
-				if !slices.Contains(types, ts) {
-					types = append(types, ts)
-				}
-			}
-			data.Rules = append(data.Rules, tokenRuleData{Pattern: canon, Types: types})
-		}
+		data.Rules = encodeRules(n.Scope.Rules)
 	}
 	if !n.Expires.IsZero() {
 		expires := n.Expires.UTC().Truncate(time.Millisecond)
@@ -574,49 +554,221 @@ func tokenKey(name, id string) store.Key {
 }
 
 // checkScope refuses a token that could do more than its account, or nothing at all.
-func (m *Manager) checkScope(ctx context.Context, a *account, s Scope) error {
-	all := grant{account: a, scope: Scope{Role: Administrator, AllZones: true}}
-	switch {
-	case s.Role.rank() == 0:
+func (m *Manager) checkScope(ctx context.Context, a *account, d *directory, s Scope) error {
+	all := grant{account: a, scope: Scope{Role: Administrator, AllZones: true, AllRecordGroups: true}, session: true, dir: d, store: m.store}
+	if s.Role.rank() == 0 {
 		return field("role", ErrRole)
+	}
+	if s.AllRecordGroups && len(s.RecordGroups) > 0 {
+		return field("record_groups", ErrGroupConflict)
+	}
+	hasGroups := s.AllRecordGroups || len(s.RecordGroups) > 0
+	if s.ACMEOnly && (len(s.Views) > 0 || hasGroups || len(s.Capabilities) > 0) {
+		return field("acme_only", ErrRulesWithACME)
+	}
+
+	switch {
 	case s.AllZones:
-		best := Role("")
-		if a.Administrator {
-			best = Administrator
-		}
-		for _, p := range a.permissions {
-			if p.Role.rank() > best.rank() {
-				best = p.Role
-			}
-		}
+		best := m.accountBestRole(&all)
 		if best.rank() < s.Role.rank() {
 			return field("role", ErrRoleAbove)
 		}
-		return checkScopeRules(s)
 	case len(s.Zones) == 0:
-		return field("zones", ErrZones)
-	}
-	named := !s.ACMEOnly || s.ACMEName.IsRoot()
-	for i, zone := range s.Zones {
-		role := all.role(zone)
-		if role == "" {
-			return &FieldError{Field: "zones", Err: ErrNoZone, Index: i}
+		if !hasGroups {
+			return field("zones", ErrZones)
 		}
-		// An administrator has a role also in the zones that do not exist.
-		if _, err := m.store.Item(ctx, store.ZoneKey(zone)); errors.Is(err, store.ErrNotFound) {
-			return &FieldError{Field: "zones", Err: ErrNoZone, Index: i}
+		if s.ACMEOnly && !s.ACMEName.IsRoot() {
+			return field("acme_name", ErrACMEName)
+		}
+	default:
+		named := !s.ACMEOnly || s.ACMEName.IsRoot()
+		for i, zone := range s.Zones {
+			role := all.role(zone)
+			if role == "" {
+				return &FieldError{Field: "zones", Err: ErrNoZone, Index: i}
+			}
+			// An administrator has a role also in the zones that do not exist.
+			if _, err := m.store.Item(ctx, store.ZoneKey(zone)); errors.Is(err, store.ErrNotFound) {
+				return &FieldError{Field: "zones", Err: ErrNoZone, Index: i}
+			} else if err != nil {
+				return err
+			}
+			if role.rank() < s.Role.rank() {
+				return field("role", ErrRoleAbove)
+			}
+			named = named || s.ACMEName.IsSubdomainOf(zone)
+		}
+		if !named {
+			return field("acme_name", ErrACMEName)
+		}
+	}
+
+	if err := m.checkScopeViews(ctx, &all, s); err != nil {
+		return err
+	}
+	if err := m.checkScopeGroups(&all, s); err != nil {
+		return err
+	}
+	if err := m.checkScopeCapabilities(&all, s); err != nil {
+		return err
+	}
+	return checkScopeRules(s)
+}
+
+func (m *Manager) accountBestRole(all *grant) Role {
+	a := all.account
+	if a.Administrator {
+		return Administrator
+	}
+	best := Role("")
+	for z := range a.permissions {
+		if r := all.role(z); r.rank() > best.rank() {
+			best = r
+		}
+	}
+	for slug, tm := range a.tenants {
+		if all.dir != nil && all.dir.tenants[slug] != nil {
+			if r := tm.Role.ZoneRole(); r.rank() > best.rank() {
+				best = r
+			}
+		}
+	}
+	for _, gp := range a.groupPerms {
+		var r Role
+		switch gp.Role {
+		case GroupAdmin:
+			r = ZoneAdmin
+		case GroupEditor:
+			r = Editor
+		case GroupViewer:
+			r = Viewer
+		}
+		if r.rank() > best.rank() {
+			best = r
+		}
+	}
+	return best
+}
+
+func (m *Manager) checkScopeViews(ctx context.Context, all *grant, s Scope) error {
+	if len(s.Views) == 0 {
+		return nil
+	}
+	for z, vs := range s.Views {
+		zl := z.Lower()
+		if !s.hasZone(zl) {
+			return field("views", ErrNoZone)
+		}
+		if len(vs) == 0 || len(vs) > store.MaxViewsPerZone+1 {
+			return field("views", ErrViewName)
+		}
+		if _, err := m.store.Item(ctx, store.ZoneKey(zl)); errors.Is(err, store.ErrNotFound) {
+			return field("views", ErrNoZone)
 		} else if err != nil {
 			return err
 		}
-		if role.rank() < s.Role.rank() {
+		for _, v := range vs {
+			if v != DefaultViewKey && !store.ValidViewName(v) {
+				return field("views", ErrViewName)
+			}
+			actual := v
+			if actual == DefaultViewKey {
+				actual = ""
+			}
+			vr := all.viewRole(zl, actual)
+			if vr.rank() == 0 {
+				return field("views", ErrNoZone)
+			}
+			if vr.rank() < s.Role.rank() {
+				return field("role", ErrRoleAbove)
+			}
+		}
+	}
+	return nil
+}
+
+func (m *Manager) checkScopeGroups(all *grant, s Scope) error {
+	if s.AllRecordGroups {
+		if !s.AllZones && len(s.Zones) == 0 {
+			want := roleToGroupRole(s.Role)
+			if !all.hasAnyGroupRole(want) {
+				return field("role", ErrRoleAbove)
+			}
+		}
+		return nil
+	}
+	if len(s.RecordGroups) == 0 {
+		return nil
+	}
+	onlyGroups := !s.AllZones && len(s.Zones) == 0
+	wantGroupRole := roleToGroupRole(s.Role)
+	for i, grp := range s.RecordGroups {
+		if !dns.ValidRecordGroupName(grp) {
+			return &FieldError{Field: "record_groups", Err: ErrGroupName, Index: i}
+		}
+		if _, exists := m.store.RecordGroup(grp); !exists {
+			return &FieldError{Field: "record_groups", Err: ErrNoGroup, Index: i}
+		}
+		gr := all.groupRole(grp)
+		if gr == GroupNone {
+			return &FieldError{Field: "record_groups", Err: ErrNoGroup, Index: i}
+		}
+		if onlyGroups && !gr.AtLeast(wantGroupRole) {
 			return field("role", ErrRoleAbove)
 		}
-		named = named || s.ACMEName.IsSubdomainOf(zone)
 	}
-	if !named {
-		return field("acme_name", ErrACMEName)
+	return nil
+}
+
+func (m *Manager) checkScopeCapabilities(all *grant, s Scope) error {
+	if len(s.Capabilities) == 0 {
+		return nil
 	}
-	return checkScopeRules(s)
+	if !s.Role.AtLeast(Editor) {
+		return field("capabilities", ErrCapabilitiesRole)
+	}
+	for i, capName := range s.Capabilities {
+		if !ValidCapabilityName(capName) {
+			return &FieldError{Field: "capabilities", Err: ErrCapability, Index: i}
+		}
+		if len(s.Views) > 0 && capName != "manage_groups_binding" {
+			return &FieldError{Field: "capabilities", Err: ErrCapabilityViews, Index: i}
+		}
+	}
+	if all.account.Administrator {
+		return nil
+	}
+	for i, capName := range s.Capabilities {
+		ok := false
+		if s.AllZones {
+			for z := range all.account.permissions {
+				if all.zoneCapabilities(z).Has(capName) {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				for _, zi := range m.store.ZoneInfos() {
+					if all.zoneCapabilities(zi.Zone).Has(capName) {
+						ok = true
+						break
+					}
+				}
+			}
+		} else {
+			ok = len(s.Zones) > 0
+			for _, z := range s.Zones {
+				if !all.zoneCapabilities(z).Has(capName) {
+					ok = false
+					break
+				}
+			}
+		}
+		if !ok {
+			return &FieldError{Field: "capabilities", Err: ErrCapabilityAbove, Index: i}
+		}
+	}
+	return nil
 }
 
 func checkScopeRules(s Scope) error {

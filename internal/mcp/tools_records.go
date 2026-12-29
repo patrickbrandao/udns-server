@@ -273,8 +273,8 @@ func readType(text string) (dns.Type, string) {
 	return t, ""
 }
 
-func (r *request) allow(zone dns.Name, action auth.Action, id store.SetID) error {
-	err := r.caller.Check(r, auth.Request{Action: action, Zone: zone, Name: id.Name, Type: id.Type})
+func (r *request) allow(zone dns.Name, view string, action auth.Action, id store.SetID) error {
+	err := r.caller.Check(r, auth.Request{Action: action, Zone: zone, View: view, Name: id.Name, Type: id.Type})
 	if errors.Is(err, auth.ErrForbidden) && r.identity.ACMEOnly {
 		return newProblem("credential_not_accepted", "This token is only for the TXT records of ACME challenges, below the name that it has.")
 	}
@@ -289,15 +289,25 @@ func isViewForbiddenType(t dns.Type) bool {
 	return false
 }
 
-func (r *request) sees(zone dns.Name, id store.SetID) (bool, error) {
+func (r *request) sees(zone dns.Name, view string, id store.SetID) (bool, error) {
 	if !r.identity.ACMEOnly && !r.identity.HasRules {
-		return true, nil
+		hasRules, err := r.caller.HasRecordRules(r, zone)
+		if err != nil {
+			return false, err
+		}
+		if !hasRules {
+			vr, err := r.caller.ViewRole(r, zone, view)
+			if err != nil {
+				return false, err
+			}
+			return vr.AtLeast(auth.Viewer), nil
+		}
 	}
 	if r.identity.ACMEOnly && !id.IsChallenge() {
 		return false, nil
 	}
-	err := r.caller.Check(r, auth.Request{Action: auth.ReadRecords, Zone: zone, Name: id.Name, Type: id.Type})
-	if errors.Is(err, auth.ErrForbidden) {
+	err := r.caller.Check(r, auth.Request{Action: auth.ReadRecords, Zone: zone, View: view, Name: id.Name, Type: id.Type})
+	if errors.Is(err, auth.ErrForbidden) || errors.Is(err, auth.ErrViewAccessDenied) || errors.Is(err, auth.ErrNotFound) {
 		return false, nil
 	}
 	return err == nil, err
@@ -317,7 +327,7 @@ func setOfKey(key string) (id store.SetID, ok bool) {
 	return id, err == nil
 }
 
-func (r *request) pick(zone dns.Name, z store.ZoneInfo, after store.SetID, f setFilter, limit int) (out []store.SetID, err error) {
+func (r *request) pick(zone dns.Name, view string, z store.ZoneInfo, after store.SetID, f setFilter, limit int) (out []store.SetID, err error) {
 	if f.name != nil && after.Name.Compare(*f.name) < 0 {
 		after = store.SetID{Name: *f.name}
 	}
@@ -333,7 +343,7 @@ func (r *request) pick(zone dns.Name, z store.ZoneInfo, after store.SetID, f set
 			f.search != "" && !bytes.Contains(text, []byte(f.search)):
 			continue
 		}
-		if ok, err := r.sees(zone, id); err != nil {
+		if ok, err := r.sees(zone, view, id); err != nil {
 			return nil, err
 		} else if !ok {
 			continue
@@ -357,7 +367,7 @@ func (s *Server) toolListRecords(r *request, args jsontext.Value) (any, error) {
 		if r.identity.ACMEOnly {
 			return nil, newProblem("credential_not_accepted", "A token restricted to ACME challenges can only access the default view.")
 		}
-		if r.identity.HasRules {
+		if r.identity.HasRules && !r.identity.HasViews {
 			return nil, newProblem("forbidden", "A token restricted by granular rules can only access the default view.")
 		}
 		if !store.ValidViewName(rawView) {
@@ -389,6 +399,9 @@ func (s *Server) toolListRecords(r *request, args jsontext.Value) (any, error) {
 
 	zone, role, err := s.findZone(r, rawZone, auth.Viewer)
 	if err != nil {
+		return nil, err
+	}
+	if err := r.caller.CheckView(r, zone, rawView, auth.Viewer); err != nil {
 		return nil, err
 	}
 
@@ -430,11 +443,22 @@ func (s *Server) toolListRecords(r *request, args jsontext.Value) (any, error) {
 			return nil, err
 		}
 		defer free()
+		if err := r.caller.CheckView(r, zone, rawView, auth.Viewer); err != nil {
+			return nil, err
+		}
 		zoneKey := store.ZoneViewKey(zone, rawView)
 		if _, ok := s.Store.ZoneInfo(zoneKey); !ok {
 			return nil, notFound()
 		}
-		all, err := s.Store.ZoneEffectiveRRsets(r, zoneKey, true)
+		defRole, err := r.caller.ViewRole(r, zone, "")
+		if err != nil {
+			return nil, err
+		}
+		all, err := s.Store.ZoneEffectiveRRsetsWithOptions(r, zoneKey, store.EffectiveRRsetOptions{
+			IncludeInherited:   true,
+			IncludeDefaultView: defRole != "",
+			CanSeeGroup:        func(g string) bool { return r.caller.CanSeeGroup(r, g) },
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -450,6 +474,11 @@ func (s *Server) toolListRecords(r *request, args jsontext.Value) (any, error) {
 				continue
 			}
 			if filter.search != "" && !strings.Contains(strings.ToLower(relativeText(e.Owner, zone)), filter.search) {
+				continue
+			}
+			if ok, err := r.sees(zone, rawView, store.SetID{Name: e.Owner.Lower(), Type: e.Type}); err != nil {
+				return nil, err
+			} else if !ok {
 				continue
 			}
 			filtered = append(filtered, e)
@@ -475,13 +504,16 @@ func (s *Server) toolListRecords(r *request, args jsontext.Value) (any, error) {
 		return nil, err
 	}
 	defer free()
+	if err := r.caller.CheckView(r, zone, rawView, auth.Viewer); err != nil {
+		return nil, err
+	}
 
 	zoneKey := store.ZoneViewKey(zone, rawView)
 	z, ok := s.Store.ZoneInfo(zoneKey)
 	if !ok {
 		return nil, notFound()
 	}
-	ids, err := r.pick(zone, z, after, filter, limit+1)
+	ids, err := r.pick(zone, rawView, z, after, filter, limit+1)
 	if err != nil {
 		return nil, err
 	}
@@ -730,7 +762,7 @@ func (s *Server) toolApplyChanges(r *request, args jsontext.Value) (any, error) 
 		if r.identity.ACMEOnly {
 			return nil, newProblem("credential_not_accepted", "A token restricted to ACME challenges can only access the default view.")
 		}
-		if r.identity.HasRules {
+		if r.identity.HasRules && !r.identity.HasViews {
 			return nil, newProblem("forbidden", "A token restricted by granular rules can only access the default view.")
 		}
 		if !store.ValidViewName(rawView) {
@@ -756,6 +788,9 @@ func (s *Server) toolApplyChanges(r *request, args jsontext.Value) (any, error) 
 		f.known["changes"] = true
 		return nil, f.done()
 	}
+	if err := r.caller.CheckView(r, zone, rawView, auth.Editor); err != nil {
+		return nil, err
+	}
 
 	var free func()
 	zone, _, free, err = s.hold(r, rawZone, auth.Editor, zone, role)
@@ -763,10 +798,15 @@ func (s *Server) toolApplyChanges(r *request, args jsontext.Value) (any, error) 
 		return nil, err
 	}
 	defer free()
-	if zi, ok := s.Store.ZoneInfo(store.ZoneKey(zone)); !ok {
+	zi, ok := s.Store.ZoneInfo(store.ZoneKey(zone))
+	if !ok {
 		return nil, notFound()
-	} else if store.NormalizeZoneKind(zi.Kind) != store.ZoneKindPrimary {
+	}
+	if store.NormalizeZoneKind(zi.Kind) != store.ZoneKindPrimary {
 		return nil, zoneReadOnlyProblem(zi.Kind)
+	}
+	if err := r.caller.CheckView(r, zone, rawView, auth.Editor); err != nil {
+		return nil, err
 	}
 	if rawView != "" {
 		if _, ok := s.Store.ZoneInfo(store.ZoneViewKey(zone, rawView)); !ok {
@@ -777,15 +817,16 @@ func (s *Server) toolApplyChanges(r *request, args jsontext.Value) (any, error) 
 
 	var items []store.RRsetEdit
 	var warnings []finding
+	netAdded := 0
 	for i, change := range changesForms {
 		op := change.word("op", "put", "delete")
 		id := readSetID(change, zone)
 		if rawView != "" && id.Type != 0 && isViewForbiddenType(id.Type) {
 			change.fail("type", "%s", sentence(store.ErrViewForbiddenType))
 		}
-		// Enforce ACME or granular rule scope immediately when a valid set target is outside scope.
+		// Enforce ACME, view, or granular rule scope immediately when a valid set target is outside scope.
 		if id.Type != 0 {
-			if err := r.allow(zone, auth.EditRecords, id); err != nil {
+			if err := r.allow(zone, rawView, auth.EditRecords, id); err != nil {
 				return nil, err
 			}
 		}
@@ -796,11 +837,13 @@ func (s *Server) toolApplyChanges(r *request, args jsontext.Value) (any, error) 
 		case "put":
 			if change.orNull("version", func() { item.Base = change.version("version") }) {
 				item.Base = store.Version{}
+				netAdded++
 			}
 			item.Value, item.Meta, notes = readSet(change, id, rawView, zone)
 		case "delete":
 			item.Base = change.version("version")
 			item.Meta = readSetMeta(change, id, rawView, zone, nil, true)
+			netAdded--
 		default:
 			change.known["ttl"], change.known["records"] = true, true
 			for _, extra := range []string{"disabled", "comment", "expires_at", "auto_hints", "sync_ptr", "weights", "override_groups"} {
@@ -836,33 +879,49 @@ func (s *Server) toolApplyChanges(r *request, args jsontext.Value) (any, error) 
 
 	plain := make([]store.EditItem, len(items))
 	for i, item := range items {
-		if err := r.allow(zone, auth.EditRecords, store.SetID{Name: item.Key.Name, Type: item.Key.Type}); err != nil {
+		if err := r.allow(zone, rawView, auth.EditRecords, store.SetID{Name: item.Key.Name, Type: item.Key.Type}); err != nil {
 			return nil, err
 		}
 		plain[i] = item.EditItem
 	}
 
 	baseEdit := r.caller.Edit(plain...)
+	baseAllowed := baseEdit.Allowed
+	allowed := func(ctx context.Context) error {
+		if err := baseAllowed(ctx); err != nil {
+			return err
+		}
+		if netAdded > 0 && zi.TenantID != "" {
+			if err := r.caller.CheckTenantRRsetQuota(ctx, zi.TenantID, netAdded); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	checkPTR := func(ctx context.Context, revZone, ptrName dns.Name) error {
 		err := r.caller.Check(ctx, auth.Request{Action: auth.EditRecords, Zone: revZone, Name: ptrName, Type: dns.TypePTR})
-		if errors.Is(err, auth.ErrNotFound) {
+		if errors.Is(err, auth.ErrNotFound) || errors.Is(err, auth.ErrViewAccessDenied) {
 			return store.ErrSkipPTR
 		}
 		return err
 	}
+	hasAcctRules, err := r.caller.HasRecordRules(r, zone)
+	if err != nil {
+		return nil, err
+	}
 	var opts []store.RRsetCommitOptions
-	if r.identity.HasRules || r.identity.ACMEOnly {
+	if r.identity.HasRules || r.identity.ACMEOnly || hasAcctRules {
 		opts = append(opts, store.RRsetCommitOptions{
 			CheckAutoHintTarget: func(target dns.Name) error {
 				t := target.Lower()
-				okA, err := r.sees(zone, store.SetID{Name: t, Type: dns.TypeA})
+				okA, err := r.sees(zone, rawView, store.SetID{Name: t, Type: dns.TypeA})
 				if err != nil {
 					return err
 				}
 				if !okA {
 					return auth.ErrForbidden
 				}
-				okAAAA, err := r.sees(zone, store.SetID{Name: t, Type: dns.TypeAAAA})
+				okAAAA, err := r.sees(zone, rawView, store.SetID{Name: t, Type: dns.TypeAAAA})
 				if err != nil {
 					return err
 				}
@@ -873,7 +932,7 @@ func (s *Server) toolApplyChanges(r *request, args jsontext.Value) (any, error) 
 			},
 		})
 	}
-	result, err := s.Store.CommitRRsets(r, baseEdit.Author, baseEdit.Source, dryRun, items, baseEdit.Allowed, checkPTR, opts...)
+	result, err := s.Store.CommitRRsets(r, baseEdit.Author, baseEdit.Source, dryRun, items, allowed, checkPTR, opts...)
 	if errors.Is(err, auth.ErrForbidden) && r.identity.ACMEOnly {
 		return nil, newProblem("credential_not_accepted", "This token is only for the TXT records of ACME challenges, below the name that it has.")
 	}
@@ -881,12 +940,12 @@ func (s *Server) toolApplyChanges(r *request, args jsontext.Value) (any, error) 
 		return nil, s.batchConflict(r, zone, rawView, e)
 	}
 	if e, ok := errors.AsType[*store.InvalidError](err); ok {
-		return nil, r.refusal(zone, e.Items, true, len(items))
+		return nil, r.refusal(zone, rawView, e.Items, true, len(items))
 	}
 	if err != nil {
 		return nil, err
 	}
-	return s.viewResult(r, zone, result, warnings, len(items))
+	return s.viewResult(r, zone, rawView, result, warnings, len(items))
 }
 
 func (s *Server) batchConflict(r *request, zone dns.Name, viewName string, e *store.ConflictError) error {
@@ -908,7 +967,7 @@ func (s *Server) batchConflict(r *request, zone dns.Name, viewName string, e *st
 			break
 		}
 		id := store.SetID{Name: c.Key.Name, Type: c.Key.Type}
-		ok, err := r.sees(zone, id)
+		ok, err := r.sees(zone, viewName, id)
 		if err != nil {
 			return err
 		}
@@ -933,9 +992,9 @@ func (s *Server) batchConflict(r *request, zone dns.Name, viewName string, e *st
 	return p
 }
 
-func (s *Server) viewResult(r *request, zone dns.Name, result store.Result, warnings []finding, userEditCount int) (*editResult, error) {
+func (s *Server) viewResult(r *request, zone dns.Name, viewName string, result store.Result, warnings []finding, userEditCount int) (*editResult, error) {
 	if slices.ContainsFunc(result.Problems, func(e *store.ItemError) bool { return !ofZone(e.Err) }) {
-		return nil, r.refusal(zone, result.Problems, true, userEditCount)
+		return nil, r.refusal(zone, viewName, result.Problems, true, userEditCount)
 	}
 	out := &editResult{Changes: []*changeView{}, Problems: []finding{}, ContentVersion: result.Version.String()}
 	if !result.Version.IsZero() {
@@ -952,7 +1011,7 @@ func (s *Server) viewResult(r *request, zone dns.Name, result store.Result, warn
 		}
 		if c.Key.Kind == store.KindRRset {
 			id := store.SetID{Name: c.Key.Name.Lower(), Type: c.Key.Type}
-			if ok, err := r.sees(zone, id); err != nil && out.Batch == nil {
+			if ok, err := r.sees(zone, c.Key.View, id); err != nil && out.Batch == nil {
 				return nil, err
 			} else if !ok {
 				continue
@@ -964,7 +1023,7 @@ func (s *Server) viewResult(r *request, zone dns.Name, result store.Result, warn
 		if otherZone(e.Key, zone) {
 			continue
 		}
-		out.Problems = append(out.Problems, r.findingOf(zone, e, true, userEditCount))
+		out.Problems = append(out.Problems, r.findingOf(zone, viewName, e, true, userEditCount))
 		if len(out.Problems) == maxFindings {
 			break
 		}
@@ -975,7 +1034,7 @@ func (s *Server) viewResult(r *request, zone dns.Name, result store.Result, warn
 			continue
 		}
 		id := store.SetID{Name: w.Name.Lower(), Type: w.Type}
-		if ok, err := r.sees(zone, id); err != nil && out.Batch == nil {
+		if ok, err := r.sees(zone, w.Zone.View, id); err != nil && out.Batch == nil {
 			return nil, err
 		} else if ok {
 			warnings = append(warnings, finding{Detail: problemText(&w.Problem)}.about(id, zone))
@@ -999,14 +1058,14 @@ func ofZone(err error) bool {
 	return slices.ContainsFunc([]error{store.ErrZoneNeeds, dns.ErrSOAPlace, dns.ErrApexCNAME}, func(of error) bool { return errors.Is(err, of) })
 }
 
-func (r *request) refusal(zone dns.Name, items []*store.ItemError, list bool, userEditCount int) error {
+func (r *request) refusal(zone dns.Name, viewName string, items []*store.ItemError, list bool, userEditCount int) error {
 	code := "invalid_zone"
 	findings := make([]finding, len(items))
 	for i, e := range items {
 		if errors.Is(e.Err, store.ErrNoOwner) {
 			return notFound()
 		}
-		findings[i] = r.findingOf(zone, e, list, userEditCount)
+		findings[i] = r.findingOf(zone, viewName, e, list, userEditCount)
 		if !ofZone(e.Err) {
 			code = "invalid_request"
 		}
@@ -1018,7 +1077,7 @@ func otherZone(key store.Key, zone dns.Name) bool {
 	return (key.Kind != "" || !key.Zone.IsRoot()) && !key.Zone.Equal(zone)
 }
 
-func (r *request) findingOf(zone dns.Name, e *store.ItemError, list bool, userEditCount int) finding {
+func (r *request) findingOf(zone dns.Name, viewName string, e *store.ItemError, list bool, userEditCount int) finding {
 	if otherZone(e.Key, zone) {
 		return finding{Detail: "The change would affect another zone."}
 	}
@@ -1026,15 +1085,19 @@ func (r *request) findingOf(zone dns.Name, e *store.ItemError, list bool, userEd
 	p, ofSet := errors.AsType[*dns.Problem](e.Err)
 	hidden := false
 	keyHidden := false
+	v := e.Key.View
+	if v == "" {
+		v = viewName
+	}
 	if e.Key.Kind == store.KindRRset {
-		if ok, err := r.sees(zone, store.SetID{Name: e.Key.Name.Lower(), Type: e.Key.Type}); err != nil || !ok {
+		if ok, err := r.sees(zone, v, store.SetID{Name: e.Key.Name.Lower(), Type: e.Key.Type}); err != nil || !ok {
 			hidden = true
 			keyHidden = true
 			f.Detail = "The change would make wrong another set of the zone, which this token does not see."
 		}
 	}
 	if !hidden && ofSet && (!errors.Is(p, dns.ErrCNAMEAlone) || !p.Name.Equal(e.Key.Name)) {
-		if ok, err := r.sees(zone, store.SetID{Name: p.Name.Lower(), Type: p.Type}); err != nil || !ok {
+		if ok, err := r.sees(zone, v, store.SetID{Name: p.Name.Lower(), Type: p.Type}); err != nil || !ok {
 			hidden = true
 			f.Detail = "The change would make wrong another set of the zone, which this token does not see."
 		}

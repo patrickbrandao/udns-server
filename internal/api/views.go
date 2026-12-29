@@ -59,6 +59,31 @@ func formatView(v store.ViewInfo) viewResponse {
 	}
 }
 
+func formatViewFor(r *request, v store.ViewInfo) viewResponse {
+	res := formatView(v)
+	if r != nil && r.caller != nil {
+		if len(res.RecordGroups) > 0 {
+			vis := make([]string, 0, len(res.RecordGroups))
+			for _, g := range res.RecordGroups {
+				if r.caller.CanSeeGroup(r, g) {
+					vis = append(vis, g)
+				}
+			}
+			res.RecordGroups = vis
+		}
+		if len(res.GroupWarnings) > 0 {
+			vis := make([]groupWarningView, 0, len(res.GroupWarnings))
+			for _, w := range res.GroupWarnings {
+				if w.SourceGroup == "" || r.caller.CanSeeGroup(r, w.SourceGroup) {
+					vis = append(vis, w)
+				}
+			}
+			res.GroupWarnings = vis
+		}
+	}
+	return res
+}
+
 // isViewForbiddenType reports whether a record type cannot be overridden in a named view (specs/017, D-0053).
 func isViewForbiddenType(t dns.Type) bool {
 	switch t {
@@ -68,9 +93,9 @@ func isViewForbiddenType(t dns.Type) bool {
 	return false
 }
 
-// viewParam reads the optional query parameter ?view=<name> on RRset and batch routes.
-// An omitted parameter selects the default view (""). ACME-only tokens and tokens restricted
-// by granular rules cannot access named views.
+// viewParam reads the optional query parameter ?view=<name> on RRset, batch, history, restore, import and export routes.
+// An omitted parameter selects the default view (""). ACME-only tokens and tokens restricted by granular rules
+// without explicit view grants cannot access named views (specs/022 §3).
 func (r *request) viewParam() (string, error) {
 	if !r.query.Has("view") {
 		return "", nil
@@ -78,26 +103,31 @@ func (r *request) viewParam() (string, error) {
 	if r.identity.ACMEOnly {
 		return "", newProblem("credential_not_accepted", "A token restricted to ACME challenges can only access the default view.")
 	}
-	if r.identity.HasRules {
+	if r.identity.HasRules && !r.identity.HasViews {
 		return "", newProblem("forbidden", "A token restricted by granular rules can only access the default view.")
 	}
 	view := r.query.Get("view")
 	if !store.ValidViewName(view) {
 		return "", malformed("The parameter view must be a valid named view identifier.")
 	}
+	r.view = view
 	return view, nil
 }
 
-// viewEdit builds a store.Edit for creating, updating or deleting a named view item,
-// re-checking Editor (or Administrator) permission and writable ZoneKind in the write turn (specs/010, specs/019).
+// viewEdit builds a store.Edit for deleting a named view item, re-checking ManageViews capability
+// and writable ZoneKind in the write turn (specs/010, specs/019, specs/022).
 func (a *API) viewEdit(r *request, item store.EditItem) store.Edit {
 	edit := r.caller.Edit(item)
 	zone := r.zone
+	viewName := item.Key.View
 	edit.Allowed = func(ctx context.Context) error {
 		if err := a.requireWritableZone(r); err != nil {
 			return err
 		}
-		return r.caller.Check(ctx, auth.Request{Action: auth.EditRecords, Zone: zone})
+		if err := r.caller.Check(ctx, auth.Request{Action: auth.ManageViews, Zone: zone, View: viewName}); err != nil {
+			return err
+		}
+		return r.caller.CheckView(ctx, zone, viewName, auth.Viewer)
 	}
 	return edit
 }
@@ -252,9 +282,16 @@ func (a *API) listViews(r *request) (reply, error) {
 	if err != nil {
 		return reply{}, err
 	}
-	items := make([]viewResponse, len(views))
-	for i, v := range views {
-		items[i] = formatView(v)
+	items := make([]viewResponse, 0, len(views))
+	for _, v := range views {
+		vr, err := r.caller.ViewRole(r, r.zone, v.View)
+		if err != nil {
+			return reply{}, err
+		}
+		if !vr.AtLeast(auth.Viewer) {
+			continue
+		}
+		items = append(items, formatViewFor(r, v))
 	}
 	return reply{body: map[string]any{"items": items}}, nil
 }
@@ -264,11 +301,14 @@ func (a *API) getView(r *request) (reply, error) {
 	if !store.ValidViewName(name) {
 		return reply{}, notFound()
 	}
+	if err := r.caller.CheckView(r, r.zone, name, auth.Viewer); err != nil {
+		return reply{}, err
+	}
 	v, ok := a.Store.ViewInfo(r.zone, name)
 	if !ok {
 		return reply{}, notFound()
 	}
-	return reply{body: formatView(v), version: v.Version}, nil
+	return reply{body: formatViewFor(r, v), version: v.Version}, nil
 }
 
 func (a *API) createView(r *request) (reply, error) {
@@ -293,22 +333,34 @@ func (a *API) createView(r *request) (reply, error) {
 		}
 		return reply{}, invalid("invalid_request", finding{Detail: sentence(err)})
 	}
-	if err := r.caller.Check(r, auth.Request{Action: auth.EditRecords, Zone: r.zone}); err != nil {
+	checkCreate := func(ctx context.Context) error {
+		if err := a.requireWritableZone(r); err != nil {
+			return err
+		}
+		reqs := []auth.Request{{Action: auth.ManageViews, Zone: r.zone, View: name}}
+		if len(data.RecordGroups) > 0 {
+			reqs = append(reqs, auth.Request{Action: auth.ManageGroupsBinding, Zone: r.zone, View: name})
+		}
+		if err := r.caller.Check(ctx, reqs...); err != nil {
+			return err
+		}
+		existing, err := a.Store.ListViews(ctx, r.zone)
+		if err != nil {
+			return err
+		}
+		return r.caller.CheckTenantViewCreate(ctx, r.zone, len(existing))
+	}
+	if err := checkCreate(r); err != nil {
 		return reply{}, err
 	}
 	by := r.caller.Edit()
 	result, err := a.Store.SetViewOptions(r, store.ViewOptionsChange{
-		Author: by.Author,
-		Source: by.Source,
-		Zone:   r.zone,
-		View:   name,
-		Data:   data,
-		Allowed: func(ctx context.Context) error {
-			if err := a.requireWritableZone(r); err != nil {
-				return err
-			}
-			return r.caller.Check(ctx, auth.Request{Action: auth.EditRecords, Zone: r.zone})
-		},
+		Author:  by.Author,
+		Source:  by.Source,
+		Zone:    r.zone,
+		View:    name,
+		Data:    data,
+		Allowed: checkCreate,
 		CheckGroup: func(ctx context.Context, group string) error {
 			return r.caller.Check(ctx, auth.Request{Action: auth.ReadRecordGroup, Group: group})
 		},
@@ -337,7 +389,7 @@ func (a *API) createView(r *request) (reply, error) {
 	)
 	a.audit(r, "view.create", nameText(r.zone)+"/"+name,
 		fmt.Sprintf("priority=%d networks=%d countries=%d groups=%d", v.Priority, len(v.Networks), len(v.Countries), len(v.RecordGroups)))
-	return reply{status: http.StatusCreated, body: formatView(v), version: v.Version}, nil
+	return reply{status: http.StatusCreated, body: formatViewFor(r, v), version: v.Version}, nil
 }
 
 func viewCreateProblem(zone dns.Name, err error) error {
@@ -374,6 +426,9 @@ func (a *API) putView(r *request) (reply, error) {
 	if !store.ValidViewName(name) {
 		return reply{}, notFound()
 	}
+	if err := r.caller.CheckView(r, r.zone, name, auth.Viewer); err != nil {
+		return reply{}, err
+	}
 	f, err := readForm(r.body)
 	if err != nil {
 		return reply{}, err
@@ -397,23 +452,31 @@ func (a *API) putView(r *request) (reply, error) {
 		}
 		return reply{}, invalid("invalid_request", finding{Detail: sentence(err)})
 	}
-	if err := r.caller.Check(r, auth.Request{Action: auth.EditRecords, Zone: r.zone}); err != nil {
+	checkPut := func(ctx context.Context) error {
+		if err := a.requireWritableZone(r); err != nil {
+			return err
+		}
+		reqs := []auth.Request{{Action: auth.ManageViews, Zone: r.zone, View: name}}
+		if hasRecordGroups {
+			reqs = append(reqs, auth.Request{Action: auth.ManageGroupsBinding, Zone: r.zone, View: name})
+		}
+		if err := r.caller.Check(ctx, reqs...); err != nil {
+			return err
+		}
+		return r.caller.CheckView(ctx, r.zone, name, auth.Viewer)
+	}
+	if err := checkPut(r); err != nil {
 		return reply{}, err
 	}
 	by := r.caller.Edit()
 	result, err := a.Store.SetViewOptions(r, store.ViewOptionsChange{
-		Author: by.Author,
-		Source: by.Source,
-		Zone:   r.zone,
-		View:   name,
-		Base:   r.base,
-		Data:   data,
-		Allowed: func(ctx context.Context) error {
-			if err := a.requireWritableZone(r); err != nil {
-				return err
-			}
-			return r.caller.Check(ctx, auth.Request{Action: auth.EditRecords, Zone: r.zone})
-		},
+		Author:  by.Author,
+		Source:  by.Source,
+		Zone:    r.zone,
+		View:    name,
+		Base:    r.base,
+		Data:    data,
+		Allowed: checkPut,
 		CheckGroup: func(ctx context.Context, group string) error {
 			return r.caller.Check(ctx, auth.Request{Action: auth.ReadRecordGroup, Group: group})
 		},
@@ -442,7 +505,7 @@ func (a *API) putView(r *request) (reply, error) {
 	)
 	a.audit(r, "view.update", nameText(r.zone)+"/"+name,
 		fmt.Sprintf("priority=%d networks=%d countries=%d groups=%d", v.Priority, len(v.Networks), len(v.Countries), len(v.RecordGroups)))
-	return reply{body: formatView(v), version: v.Version}, nil
+	return reply{body: formatViewFor(r, v), version: v.Version}, nil
 }
 
 func (a *API) deleteView(r *request) (reply, error) {
@@ -453,7 +516,10 @@ func (a *API) deleteView(r *request) (reply, error) {
 	if !store.ValidViewName(name) {
 		return reply{}, notFound()
 	}
-	if err := r.caller.Check(r, auth.Request{Action: auth.EditRecords, Zone: r.zone}); err != nil {
+	if err := r.caller.CheckView(r, r.zone, name, auth.Viewer); err != nil {
+		return reply{}, err
+	}
+	if err := r.caller.Check(r, auth.Request{Action: auth.ManageViews, Zone: r.zone, View: name}); err != nil {
 		return reply{}, err
 	}
 	_, err := a.Store.Commit(r, a.viewEdit(r, store.EditItem{
@@ -477,7 +543,7 @@ func (a *API) viewWriteProblem(r *request, name string, err error) error {
 		if !exists {
 			return notFound()
 		}
-		return conflict("view", formatView(cur))
+		return conflict("view", formatViewFor(r, cur))
 	}
 	if errors.Is(err, store.ErrNotExist) {
 		return notFound()

@@ -42,6 +42,8 @@ type Store interface {
 
 	ZoneInfo(zone store.Key) (store.ZoneInfo, bool)
 	ZoneInfos() []store.ZoneInfo
+	ZoneViewRRsetCount(zoneKey store.Key) int
+	TenantResourceCounts(tenantSlug string) (zones, rrsets, groups int)
 	ViewInfo(zone dns.Name, view string) (store.ViewInfo, bool)
 	ListViews(ctx context.Context, zone dns.Name) ([]store.ViewInfo, error)
 	HasCountryViews() bool
@@ -83,6 +85,7 @@ type Store interface {
 	DetachRecordGroup(ctx context.Context, req store.DetachGroupRequest) (store.Result, error)
 	SetViewOptions(ctx context.Context, c store.ViewOptionsChange) (store.Result, error)
 	ZoneEffectiveRRsets(ctx context.Context, zoneKey store.Key, includeInherited bool) ([]store.EffectiveRRset, error)
+	ZoneEffectiveRRsetsWithOptions(ctx context.Context, zoneKey store.Key, opts store.EffectiveRRsetOptions) ([]store.EffectiveRRset, error)
 	GroupHistory(ctx context.Context, q store.GroupHistoryQuery) ([]store.HistoryBatch, error)
 	RestoreGroup(ctx context.Context, r store.GroupRestore) (store.Restoration, error)
 	PreviewRestoreGroup(ctx context.Context, r store.GroupRestore) (store.Restoration, error)

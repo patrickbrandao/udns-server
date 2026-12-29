@@ -6,19 +6,59 @@ are of each server.
 
 ## Roles
 
-An administrator has that role in the whole server. An editor or a viewer has it in each zone, with a permission.
+A **Global Administrator** has unrestricted access to the whole server (global accounts, P2P cluster, backups, global logs,
+system keys, and every zone, view, record group, and tenant). For every other account, access is **denied by default**
+(*fail-closed*) and granted explicitly across three dimensions (`specs/022`, `D-0070`):
 
-| Action | Administrator | Editor of the zone | Viewer of the zone |
-|---|---|---|---|
-| See records and history | yes | yes | yes |
-| Change records and restore | yes | yes | no |
-| Create TSIG keys of the zone | yes | yes | no |
-| Create tokens of their own | yes | yes, up to what the account may do | yes, only to read |
-| Create and delete zones | yes | no | no |
-| DNSSEC and query log | yes | no | no |
-| Accounts, permissions, servers, audit | yes | no | no |
+### Zone permissions, capabilities, and views
 
-A zone without a permission does not exist for who asks: the answer is the same as for a zone that is not there.
+Each `(account, zone)` permission defines:
+
+- **Base zone role (`role`):** `viewer`, `editor`, `zone_admin`, or `none` (when the account only accesses specific named views).
+- **Per-zone capabilities (`capabilities`, for `editor` and `zone_admin`):**
+  - `manage_dnssec` — enable/disable DNSSEC, roll keys, confirm DS, change NSEC/NSEC3 on the zone.
+  - `manage_views` — create, update (`priority`, `networks`, `countries`, `private`), and delete named views of the zone.
+  - `manage_transfers` — configure `allow_transfer`, `also_notify`, `primaries`, `allow_notify`, `zonemd_validation`, `update_forwarding`, and trigger `resync`/`notify`.
+  - `manage_tsig` — create, list, and delete TSIG keys of the zone.
+  - `manage_groups_binding` — attach, reorder, and detach record groups on the zone (also requires at least `viewer` on the group).
+  - `manage_generate` — manage `$GENERATE` rules on the zone.
+  - `manage_options` — change `disabled`, `alias_of`, `template`, `auto_ptr`, `ecs_enabled`, `confine_to_zone`, `report_channel`, and `query_log`.
+  - Defaults: `zone_admin` enables all seven capabilities; `editor` enables `manage_tsig` and `manage_groups_binding`; `viewer` and `none` enable none. Individual flags may be customized on `editor` and `zone_admin`.
+- **Account-level record rules (`record_rules`):** optional `(pattern, types)` rules (same syntax as F11 token/TSIG rules) restricting which records within the zone the account can read and edit.
+- **View mode (`views_mode`):**
+  - `all` (legacy compatible default): the zone `role` applies to the default view (`@default`) and all named views.
+  - `explicit`: specifies a list of `(view, role)` entries (`@default` or named view -> `none`, `viewer`, or `editor`). Any unlisted view — including future views — evaluates to `none` (*fail-closed*).
+  - **Fail-closed rolling upgrade storage (`D-0034`, `D-0070`):** simple `views_mode: "all"` `viewer`/`editor` permissions with default capabilities and no `record_rules` remain in `KindPermission`; any explicit view restriction, `zone_admin`/`none` role, custom capability, or `record_rules` first revokes any legacy `KindPermission` and persists `KindScopedPermission`, so older `v0.15.0` peers immediately fail closed (`404`) until upgraded.
+
+| Action | Global Admin | Tenant Admin (own tenant) | Zone Admin | Editor | Viewer |
+|---|---|---|---|---|---|
+| See records and history | yes | yes | yes | yes | yes |
+| Change records and restore | yes | yes | yes | yes | no |
+| Manage TSIG keys (session only) | yes | yes | yes | yes (default) | no |
+| Bind record groups | yes | yes | yes | yes (default) | no |
+| Manage views, DNSSEC, transfers, options | yes | yes | yes | opt-in capability | no |
+| Create and delete zones | yes | yes (within quotas & suffixes) | no | no | no |
+| Manage tenant members & tenant zone/group permissions | yes | yes (existing non-admin accounts in own tenant) | no | no | no |
+| Create/edit/delete global accounts, tenants, servers, audit | yes | no | no | no | no |
+
+### Record group permissions
+
+Each `(account, group)` permission (`KindGroupPermission`) grants an independent role:
+
+- absent (`none`): invisible (`404 not_found`); zone access alone never grants implicit access to a record group.
+- `viewer`: read group metadata, RRsets, history, and visible linked zones; attach/detach on zones where the caller holds `manage_groups_binding`.
+- `editor`: also edit group RRsets, apply batches, and restore group history.
+- `group_admin`: also update group metadata (`description`, `disabled`, `allow_apex_ns`) and delete the group.
+
+### Tenants
+
+An optional **Tenant** (`KindTenant`, slug `^[a-z0-9][a-z0-9_-]{0,62}$`) groups zones (`tenant_id`), record groups (`tenant_id`), members (`KindTenantMember` with `tenant_viewer`, `tenant_editor`, or `tenant_admin`), optional resource quotas (`max_zones`, `max_rrsets`, `max_record_groups`, `max_views_per_zone`, where `0` means unlimited), and optional `allowed_zone_suffixes`.
+
+- A `tenant_admin` can create and delete zones and record groups inside their own tenant (within configured quotas and allowed zone suffixes), manage views/DNSSEC/TSIG/transfers/options on their tenant's zones, and assign tenant memberships and zone/group permissions exclusively to **existing non-administrator accounts** within their own tenant.
+- A `tenant_admin` can **never** create, edit, deactivate, or delete global accounts, modify Global Administrators, manage tenants themselves, or access resources outside their tenant (`403`/`404`).
+- Effective permissions are the union of direct account permissions and inherited tenant roles (`tenant_viewer` -> `viewer`/`group_viewer`, `tenant_editor` -> `editor`/`group_editor`, `tenant_admin` -> `zone_admin`/`group_admin`), except that a direct `views_mode: "explicit"` or `record_rules` restriction on a zone strictly narrows access.
+
+A zone, named view, or record group without a permission does not exist for who asks: the answer is the same as for one that is not there (`404 not_found`). When an account can see named views of a zone but has `none` on `@default`, default-view requests answer `403 view_access_denied`.
 
 Everything is checked at each use. A permission taken away, an account deactivated or deleted, a token deleted or
 expired stop counting at once, in the middle of a session too. What another server of the group does counts here as
@@ -148,15 +188,18 @@ The last login of an account, and the last use of a token, are also of each serv
 
 ## Tokens
 
-A token belongs to an account, and does what the account may do or less:
+A token belongs to an account, and always applies the **intersection** (lowest role and narrowest scope) of the account's effective permissions and the token's `scope`:
 
-- a role: in each zone, the lower of the one of the token and the one of the account counts;
-- the zones, or all the ones of the account, also the ones that it gets later;
+- a `role` (`viewer`, `editor`, `zone_admin`, or `administrator`);
+- `zones`: explicit list of zones, `null` for all zones of the account, or `[]` for group-only tokens;
+- optional `views`: per-zone list of allowed views (including `"@default"`), restricting the token to specific views even when the account can access others;
+- optional `all_record_groups: true` or `record_groups: [...]`: restricts which reusable record groups the token can access (when omitted, a token with `zones: null` inherits the account's record groups, while a zone-scoped token has no record group access unless explicitly granted);
+- optional `capabilities`: opt-in subset of per-zone capabilities (`manage_dnssec`, `manage_views`, `manage_transfers`, `manage_tsig`, `manage_groups_binding`, `manage_generate`, `manage_options`);
 - optionally, only TXT records whose first label is `_acme-challenge`, also below one name alone. Such a token reads and
   changes only these records: the list of a zone has the ones that it reaches, and no other. Of its zones it also sees what
   is about the whole zone, such as the number of sets, the serial and the state of DNSSEC;
 - optionally (mutually exclusive with `_acme-challenge`), granular `rules` (F11) restricting record reads and edits to
-  matching `(pattern, types)` entries on the default view only;
+  matching `(pattern, types)` entries (default view only unless paired with explicit `views`);
 - optionally, an expiration.
 
 The value appears once, when the token is created: `udns_`, 16 digits that identify the token, `_` and 64 random

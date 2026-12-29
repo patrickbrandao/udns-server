@@ -107,8 +107,10 @@ func testDNSSECLife(t *testing.T) {
 	admin, editor, stranger := x.signedIn("admin", true, false), x.signedIn("editor", false, false), x.signedIn("stranger", false, false)
 	x.permit("editor", "example.com", auth.Editor)
 	x.permit("stranger", "other.example", auth.Viewer)
+	tokSeq := 0
 	token := func(session string, s auth.Scope) string {
-		_, value := x.addToken(session, auth.NewToken{Name: fmt.Sprint(s), Scope: s})
+		tokSeq++
+		_, value := x.addToken(session, auth.NewToken{Name: fmt.Sprintf("dnssec-tok-%d", tokSeq), Scope: s})
 		return value
 	}
 	root := token(admin, auth.Scope{Role: auth.Administrator, AllZones: true})

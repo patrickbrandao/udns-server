@@ -123,25 +123,56 @@ const (
 	historyChunkSize = 64 << 10
 )
 
-// hasVisible reports whether a batch at or after floor has at least one change visible above floor.
-func hasVisible(b store.HistoryBatch, floor store.Version) bool {
-	if floor.IsZero() {
-		return len(b.Changes) > 0
+// filterBatchRules removes RRset changes outside the caller's record_rules scope.
+func filterBatchRules(r *request, b store.HistoryBatch, hasRules bool) store.HistoryBatch {
+	if !hasRules {
+		return b
 	}
-	return slices.ContainsFunc(b.Changes, func(c store.HistoryChange) bool {
-		return !c.Created.Zone.Less(floor)
+	b.Changes = slices.DeleteFunc(b.Changes, func(c store.HistoryChange) bool {
+		if c.Key.Kind != store.KindRRset {
+			return true
+		}
+		ok, err := r.sees(c.Key.View, store.SetID{Name: c.Key.Name.Lower(), Type: c.Key.Type})
+		return err != nil || !ok
 	})
+	return b
 }
 
 func (a *API) listHistory(r *request) (reply, error) {
-	if err := r.caller.Check(r, auth.Request{Action: auth.ReadRecords, Zone: r.zone}); err != nil {
+	view, err := r.viewParam()
+	if err != nil {
+		return reply{}, err
+	}
+	if view != "" {
+		if err := r.caller.CheckView(r, r.zone, view, auth.Viewer); err != nil {
+			return reply{}, err
+		}
+		if _, ok := a.Store.ViewInfo(r.zone, view); !ok {
+			return reply{}, notFound()
+		}
+	}
+	allowedView, err := r.caller.AllowedViewFunc(r, r.zone)
+	if err != nil {
+		return reply{}, err
+	}
+	if view != "" {
+		targetView := view
+		allowedView = func(v string) bool { return v == targetView }
+	}
+	hasRules, err := r.caller.HasRecordRules(r, r.zone)
+	if err != nil {
 		return reply{}, err
 	}
 	limit, last, err := r.pageOf()
 	if err != nil {
 		return reply{}, err
 	}
-	q := store.HistoryQuery{Kinds: contentKinds, Zone: r.zone, Limit: limit + 1, Size: historyChunkSize}
+	kinds := contentKinds
+	if !allowedView("") {
+		// Hide default-view zone/DNSSEC changes when the caller only views named views.
+		kinds = []store.Kind{store.KindRRset}
+	}
+	q := store.HistoryQuery{Kinds: kinds, Zone: r.zone, AllowedView: allowedView, Limit: limit + 1, Size: historyChunkSize}
 	if last != "" {
 		if q.Before, err = store.ParseVersion(last); err != nil || q.Before.IsZero() {
 			return reply{}, newProblem("invalid_cursor", "The cursor is not of this list. Read it from the start.")
@@ -168,7 +199,7 @@ func (a *API) listHistory(r *request) (reply, error) {
 		return len(out.Items) == limit || size >= historyPageSize || changes >= historyPageChanges
 	}
 	for {
-		if full() && floor.IsZero() {
+		if full() && floor.IsZero() && !hasRules {
 			q.Limit = 1
 		} else if !full() {
 			q.Limit = limit - len(out.Items) + 1
@@ -184,8 +215,9 @@ func (a *API) listHistory(r *request) (reply, error) {
 			if b.Version.Less(floor) {
 				return reply{body: out}, nil // so is everything after it, which may be a long past
 			}
+			filtered := filterBatchRules(r, above(b, floor), hasRules)
 			if full() {
-				if !hasVisible(b, floor) {
+				if len(filtered.Changes) == 0 {
 					q.Before = b.Version
 					continue
 				}
@@ -193,25 +225,25 @@ func (a *API) listHistory(r *request) (reply, error) {
 				out.NextCursor = &next
 				return reply{body: out}, nil
 			}
-			view := a.viewBatch(above(b, floor))
-			if view == nil {
+			viewBatch := a.viewBatch(filtered)
+			if viewBatch == nil {
 				q.Before = b.Version
 				continue
 			}
-			data, err := json.Marshal(view)
+			data, err := json.Marshal(viewBatch)
 			if err != nil {
 				return reply{}, err
 			}
 			size += len(data)
-			changes += len(view.Changes)
+			changes += len(viewBatch.Changes)
 			out.Items = append(out.Items, data)
 			q.Before = b.Version
 		}
 	}
 }
 
-// visible checks that a batch is in the history that the caller sees. For the others, it does not exist.
-func (a *API) visible(r *request, batch store.Version) error {
+// visible checks that a batch is in the history that the caller sees for view. For the others, it does not exist.
+func (a *API) visible(r *request, view string, batch store.Version) error {
 	floor, err := a.floor(r)
 	if err != nil {
 		return err
@@ -220,7 +252,17 @@ func (a *API) visible(r *request, batch store.Version) error {
 	if next.Server++; next.Server == 0 {
 		next.Time++
 	}
-	found, err := a.Store.History(r, store.HistoryQuery{Kinds: contentKinds, Zone: r.zone, Before: next, Limit: 1})
+	kinds := contentKinds
+	if view != "" {
+		kinds = []store.Kind{store.KindRRset, store.KindZone}
+	}
+	found, err := a.Store.History(r, store.HistoryQuery{
+		Kinds:       kinds,
+		Zone:        r.zone,
+		AllowedView: func(v string) bool { return v == view },
+		Before:      next,
+		Limit:       1,
+	})
 	if err != nil {
 		return err
 	}
@@ -234,17 +276,35 @@ func (a *API) restoreZone(r *request) (reply, error) {
 	if err := a.requireWritableZone(r); err != nil {
 		return reply{}, err
 	}
+	view, err := r.viewParam()
+	if err != nil {
+		return reply{}, err
+	}
+	if err := r.caller.CheckView(r, r.zone, view, auth.Editor); err != nil {
+		return reply{}, err
+	}
+	if view != "" {
+		if _, ok := a.Store.ViewInfo(r.zone, view); !ok {
+			return reply{}, notFound()
+		}
+	}
 	f, err := readForm(r.body)
 	if err != nil {
 		return reply{}, err
 	}
 	by := r.caller.Edit()
-	target := store.Restore{Author: by.Author, Source: by.Source, Zone: store.ZoneKey(r.zone), Newest: r.base, Allowed: r.mayRestore}
+	mayRestore := func(ctx context.Context) error {
+		return r.mayRestoreView(ctx, view)
+	}
+	target := store.Restore{Author: by.Author, Source: by.Source, Zone: store.ZoneViewKey(r.zone, view), Newest: r.base, Allowed: mayRestore}
 	target.Scope = store.RestoreScope(f.word("scope", string(store.RestoreSet), string(store.RestoreBatch), string(store.RestoreInstant)))
 	target.Batch = f.version("batch")
 	if target.Scope == store.RestoreSet {
 		id := r.readSetID(f)
 		target.Name, target.Type = id.Name, id.Type
+		if view != "" && target.Type != 0 && isViewForbiddenType(target.Type) {
+			f.fail("type", "%s", sentence(store.ErrViewForbiddenType))
+		}
 	}
 	if target.Scope != store.RestoreInstant && f.has("value") {
 		target.After = f.word("value", "before", "after") == "after"
@@ -260,11 +320,35 @@ func (a *API) restoreZone(r *request) (reply, error) {
 		return reply{}, err
 	}
 	defer free()
-	if err := a.visible(r, target.Batch); err != nil {
+	if err := a.visible(r, view, target.Batch); err != nil {
 		return reply{}, err
 	}
-	if err := r.mayRestore(r); err != nil {
+	if err := mayRestore(r); err != nil {
 		return reply{}, err
+	}
+	if !r.dryRun {
+		if zi, ok := a.Store.ZoneInfo(store.ZoneKey(r.zone)); ok && zi.TenantID != "" {
+			if preview, perr := a.Store.PreviewRestore(r, target); perr == nil {
+				netAdded := 0
+				for _, c := range preview.Changes {
+					if c.Key.Kind == store.KindRRset {
+						if c.Previous.IsZero() && !c.Value.IsZero() {
+							netAdded++
+						} else if !c.Previous.IsZero() && c.Value.IsZero() {
+							netAdded--
+						}
+					}
+				}
+				if netAdded > 0 {
+					target.Allowed = func(ctx context.Context) error {
+						if err := mayRestore(ctx); err != nil {
+							return err
+						}
+						return r.caller.CheckTenantRRsetQuota(ctx, zi.TenantID, netAdded)
+					}
+				}
+			}
+		}
 	}
 	run := a.Store.Restore
 	if r.dryRun {
@@ -282,7 +366,7 @@ func (a *API) restoreZone(r *request) (reply, error) {
 	}
 	if r.dryRun {
 		// If the zone was created again meanwhile, the answer may have what the old one had.
-		if err := a.visible(r, target.Batch); err != nil {
+		if err := a.visible(r, view, target.Batch); err != nil {
 			return reply{}, err
 		}
 	}
@@ -294,10 +378,10 @@ func (a *API) restoreZone(r *request) (reply, error) {
 	return reply{body: body, version: done.Newest}, nil
 }
 
-// mayRestore checks the permission to restore, also in the turn of the restoration to be written. The role has to be at least
-// the one that the request began with: what visible let through depends on it.
-func (r *request) mayRestore(ctx context.Context) error {
-	if err := r.caller.Check(ctx, auth.Request{Action: auth.EditRecords, Zone: r.zone}); err != nil {
+// mayRestoreView checks the permission to restore view, also in the turn of the restoration to be written.
+// The role has to be at least the one that the request began with: what visible let through depends on it.
+func (r *request) mayRestoreView(ctx context.Context, view string) error {
+	if err := r.caller.Check(ctx, auth.Request{Action: auth.EditRecords, Zone: r.zone, View: view}); err != nil {
 		return err
 	}
 	role, err := r.caller.Role(ctx, r.zone)

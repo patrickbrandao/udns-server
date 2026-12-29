@@ -358,22 +358,32 @@ func TestRecordGroupsCrossTenantIsolationAndAttachDetach(t *testing.T) {
 	x.attachGroup("shared", "visible.example", "")
 	x.attachGroup("shared", "secret.example", "")
 
-	// Account with zero zone permissions is refused on ALL record-group endpoints.
+	// Under F19 (specs/022 §1.C), accounts without explicit KindGroupPermission see zero groups
+	// in GET /record-groups and receive 404 not_found (anti-oracle) on group item routes.
+	noList := x.do(call{method: http.MethodGet, path: "/record-groups", session: noZones}).want(200, "")
+	if len(noList.items()) != 0 {
+		t.Fatalf("noZones should see 0 record groups, got %s", noList.raw)
+	}
 	for _, path := range []string{
-		"/record-groups",
 		"/record-groups/shared",
 		"/record-groups/shared/rrsets",
 		"/record-groups/shared/zones",
 		"/record-groups/shared/history",
 	} {
-		x.do(call{method: http.MethodGet, path: path, session: noZones}).want(403, "forbidden")
+		x.do(call{method: http.MethodGet, path: path, session: noZones}).want(404, "not_found")
+		// Even a zone viewer without explicit KindGroupPermission gets 404 (no implicit group access!).
+		x.do(call{method: http.MethodGet, path: path, session: viewer}).want(404, "not_found")
 	}
 	x.do(call{
 		method:  http.MethodPost,
 		path:    "/record-groups/shared/attach",
 		session: noZones,
 		body:    map[string]any{"targets": []any{map[string]any{"zone": "visible.example"}}},
-	}).want(403, "forbidden")
+	}).want(404, "not_found")
+
+	// Grant explicit F19 GroupViewer permissions on "shared" to editor and viewer.
+	x.permitGroup("editor", "shared", auth.GroupViewer)
+	x.permitGroup("viewer", "shared", auth.GroupViewer)
 
 	// Granular rules token is refused on record-group routes and on include_inherited=true.
 	_, rulesTok := x.addToken(admin, auth.NewToken{
@@ -414,8 +424,16 @@ func TestRecordGroupsCrossTenantIsolationAndAttachDetach(t *testing.T) {
 	}
 
 	// Editor attach/detach checks:
-	// 1. Invisible zone -> 404 not_found (anti-oracle).
+	// 0. Without group permission on "extra" -> 404 not_found (anti-oracle).
 	x.addGroup("extra")
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/record-groups/extra/attach",
+		session: editor,
+		body:    map[string]any{"targets": []any{map[string]any{"zone": "visible.example"}}},
+	}).want(404, "not_found")
+	x.permitGroup("editor", "extra", auth.GroupViewer)
+	// 1. Invisible zone -> 404 not_found (anti-oracle).
 	x.do(call{
 		method:  http.MethodPost,
 		path:    "/record-groups/extra/attach",
@@ -893,7 +911,7 @@ func TestRecordGroupTruncationAtMaxFindings(t *testing.T) {
 	}
 
 	// 2. viewGroupBatchResult truncates impacted_zones, warnings, and problems to maxFindings while preserving ImpactedZonesCount.
-	res, err := x.viewGroupBatchResult("big-grp", store.GroupBatchResult{
+	res, err := x.viewGroupBatchResult(nil, "big-grp", store.GroupBatchResult{
 		Result:             store.Result{Version: b1},
 		ImpactedZonesCount: total,
 		ImpactedZones:      impacts,
@@ -939,6 +957,7 @@ func TestRecordGroupAtomicityAndMissingIfMatch(t *testing.T) {
 	x.permit("editor", "visible.example", auth.Editor)
 	x.permit("editor", "readonly.example", auth.Viewer)
 	x.addGroup("atomic-grp")
+	x.permitGroup("editor", "atomic-grp", auth.GroupViewer)
 
 	// Missing If-Match -> 428 version_required on PUT and DELETE /record-groups/{group}.
 	x.do(call{

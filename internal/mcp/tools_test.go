@@ -1512,14 +1512,14 @@ func TestAudit062MCPTemplateCNAMEAndCrossZoneIsolation(t *testing.T) {
 			Err:    dns.ErrTargetAlias,
 		},
 	}
-	resView, err := x.viewResult(req, mustName("tpl.example"), store.Result{Problems: []*store.ItemError{crossZoneErr}}, nil, 1)
+	resView, err := x.viewResult(req, mustName("tpl.example"), "", store.Result{Problems: []*store.ItemError{crossZoneErr}}, nil, 1)
 	if err != nil {
 		t.Fatalf("MCP viewResult(cross-zone problem): %v", err)
 	}
 	if len(resView.Problems) != 0 {
 		t.Fatalf("MCP viewResult leaked cross-zone problem: %+v", resView.Problems)
 	}
-	f := req.findingOf(mustName("tpl.example"), crossZoneErr, true, 1)
+	f := req.findingOf(mustName("tpl.example"), "", crossZoneErr, true, 1)
 	if f.Name != nil || f.Type != nil || f.Field != nil || f.Index != nil ||
 		f.Detail != "The change would affect another zone." || strings.Contains(strings.ToLower(f.Detail), "child") {
 		t.Fatalf("MCP findingOf leaked cross-zone details: %+v", f)

@@ -5,12 +5,14 @@ import type {
   AuditEntry,
   AutoPTRConfig,
   Batch,
+  CapabilityName,
   CatalogGroupProfile,
   CatalogMember,
   CatalogMembers,
   CreatedToken,
   CreatedTsigKey,
   CreatedZones,
+  DefaultViewRole,
   Denial,
   Dnssec,
   DnssecAction,
@@ -25,6 +27,8 @@ import type {
   GroupHistoryBatch,
   GroupHistoryChange,
   GroupLinkResult,
+  GroupPermission,
+  GroupRole,
   GroupRRset,
   GroupTargetOutcome,
   GroupZoneImpact,
@@ -32,6 +36,7 @@ import type {
   HistoryChange,
   ImportZoneResult,
   ImportZoneWarning,
+  MeTenant,
   NotifyACLRule,
   NotifyResult,
   NotifyTarget,
@@ -49,7 +54,12 @@ import type {
   Status,
   Switch,
   SyncState,
+  Tenant,
+  TenantMember,
+  TenantQuotas,
+  TenantRole,
   Token,
+  TokenZoneViews,
   TransferACLRule,
   TransferStatus,
   TsigAlgorithm,
@@ -59,8 +69,12 @@ import type {
   User,
   View,
   ViewList,
+  ViewPermission,
+  ViewRole,
+  ViewsMode,
   Warning,
   Zone,
+  ZoneCapabilities,
   ZoneKind,
   ZoneRole,
   ZoneTransferConfig,
@@ -142,7 +156,56 @@ function objectOf<T>(fields: { [K in keyof T]-?: Check<T[K]> }): Check<T> {
 const pageOf = <T>(item: Check<T>): Check<Page<T>> =>
   objectOf<Page<T>>({ items: listOf(item), next_cursor: orNull(isText) });
 
-const isRole = oneOf<Role>({ administrator: true, editor: true, viewer: true });
+const isRole = oneOf<Role>({
+  administrator: true,
+  zone_admin: true,
+  editor: true,
+  viewer: true,
+});
+const isDefaultViewRole = oneOf<DefaultViewRole>({
+  viewer: true,
+  editor: true,
+  zone_admin: true,
+});
+const isViewRole = oneOf<ViewRole>({ none: true, viewer: true, editor: true });
+const isViewsMode = oneOf<ViewsMode>({ all: true, explicit: true });
+const isCapabilityName = oneOf<CapabilityName>({
+  manage_dnssec: true,
+  manage_views: true,
+  manage_transfers: true,
+  manage_tsig: true,
+  manage_groups_binding: true,
+  manage_generate: true,
+  manage_options: true,
+});
+const isGroupRole = oneOf<GroupRole>({ viewer: true, editor: true, group_admin: true });
+const isTenantRole = oneOf<TenantRole>({
+  tenant_viewer: true,
+  tenant_editor: true,
+  tenant_admin: true,
+});
+const isZoneCapabilities = objectOf<ZoneCapabilities>({
+  manage_dnssec: isFlag,
+  manage_views: isFlag,
+  manage_transfers: isFlag,
+  manage_tsig: isFlag,
+  manage_groups_binding: isFlag,
+  manage_generate: isFlag,
+  manage_options: isFlag,
+});
+const isViewPermission = objectOf<ViewPermission>({
+  view: isText,
+  role: isViewRole,
+});
+const isUpdateRule = objectOf<UpdateRule>({
+  pattern: isFree,
+  types: listOf(isText),
+});
+const isMeTenant = objectOf<MeTenant>({
+  slug: isText,
+  name: isFree,
+  role: isTenantRole,
+});
 const isSyncState = oneOf<SyncState>({
   waiting: true,
   synchronized: true,
@@ -171,6 +234,8 @@ const account = {
   email: orNull(isFree),
   administrator: isFlag,
   must_change_password: isFlag,
+  tenants: optional(listOf(isMeTenant)),
+  accessible_group_count: optional(isNumber),
 };
 export const isAccount = objectOf<Account>(account);
 export const isUser = objectOf<User>({
@@ -184,10 +249,50 @@ export const isUsers = pageOf(isUser);
 
 export const isPermission = objectOf<Permission>({
   zone: isFree,
-  role: oneOf<ZoneRole>({ editor: true, viewer: true }),
+  role: oneOf<ZoneRole>({ none: true, viewer: true, editor: true, zone_admin: true }),
+  views_mode: optional(isViewsMode),
+  views: optional(listOf(isViewPermission)),
+  capabilities: optional(isZoneCapabilities),
+  record_rules: optional(listOf(isUpdateRule)),
   version: isText,
 });
 export const isPermissions = pageOf(isPermission);
+
+export const isGroupPermission = objectOf<GroupPermission>({
+  group: isText,
+  role: isGroupRole,
+  version: isText,
+});
+export const isGroupPermissions = pageOf(isGroupPermission);
+
+const isTenantQuotas = objectOf<TenantQuotas>({
+  max_zones: isNumber,
+  max_rrsets: isNumber,
+  max_record_groups: isNumber,
+  max_views_per_zone: isNumber,
+});
+export const isTenant = objectOf<Tenant>({
+  slug: isText,
+  name: isFree,
+  description: isFree,
+  quotas: isTenantQuotas,
+  allowed_zone_suffixes: listOf(isFree),
+  zone_count: isNumber,
+  rrset_count: isNumber,
+  record_group_count: isNumber,
+  member_count: isNumber,
+  created_at: isInstant,
+  version: isText,
+});
+export const isTenants = pageOf(isTenant);
+
+export const isTenantMember = objectOf<TenantMember>({
+  tenant: isText,
+  username: isFree,
+  role: isTenantRole,
+  version: isText,
+});
+export const isTenantMembers = pageOf(isTenantMember);
 
 const onOff = { enabled: isFlag, until: orNull(isInstant) };
 const isSwitch = objectOf<Switch>(onOff);
@@ -421,6 +526,10 @@ export const isZone = objectOf<Zone>({
   transfer: optional(orNull(isZoneTransferConfig)),
   record_groups: optional(listOf(isText)),
   group_warnings: optional(listOf(isGroupCompositionWarning)),
+  tenant_id: optional(orNull(isText)),
+  default_view_role: optional(orNull(isDefaultViewRole)),
+  accessible_views: optional(listOf(isText)),
+  capabilities: optional(isZoneCapabilities),
 });
 export const isZones = pageOf(isZone);
 export const isCreatedZones = objectOf<CreatedZones>({ items: listOf(isZone) });
@@ -516,6 +625,7 @@ export const isRecordGroup = objectOf<RecordGroup>({
   updated_at: isInstant,
   content_version: isText,
   version: isText,
+  tenant_id: optional(orNull(isText)),
 });
 export const isRecordGroups = pageOf(isRecordGroup);
 
@@ -653,9 +763,9 @@ export const isDnssec = objectOf<Dnssec>({
   version: isText,
 });
 
-const isUpdateRule = objectOf<UpdateRule>({
-  pattern: isFree,
-  types: listOf(isText),
+const isTokenZoneViews = objectOf<TokenZoneViews>({
+  zone: isFree,
+  views: listOf(isText),
 });
 
 const credential = {
@@ -672,6 +782,10 @@ const isToken = objectOf<Token>({
   name: isFree,
   role: isRole,
   zones: orNull(listOf(isFree)),
+  views: optional(orNull(listOf(isTokenZoneViews))),
+  all_record_groups: optional(isFlag),
+  record_groups: optional(orNull(listOf(isText))),
+  capabilities: optional(orNull(listOf(isCapabilityName))),
   last_used_at: orNull(isInstant),
 });
 export const isTokens = pageOf(isToken);

@@ -189,6 +189,7 @@ export function AccountPage() {
 const roles: Record<Role, string> = {
   viewer: "Viewer: only reads",
   editor: "Editor: changes records",
+  zone_admin: "Zone administrator: manages zone settings",
   administrator: "Administrator: everything",
 };
 

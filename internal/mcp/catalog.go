@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
 // ToolAnnotations communicates safety hints to MCP clients (MCP 2025-03-26).
@@ -26,16 +27,20 @@ type Tool struct {
 }
 
 type toolSpec struct {
-	def          Tool
-	minRole      auth.Role
-	globalAdmin  bool // requires auth.ManageServer (all-zones administrator token)
-	acmeAllowed  bool // usable by an acme_only token
-	requiresZone bool // tool targets a single zone (requires at least one accessible zone in tools/list unless globalAdmin)
-	write        bool
-	run          func(s *Server, r *request, args jsontext.Value) (any, error)
+	def                Tool
+	minRole            auth.Role
+	minGroupRole       auth.GroupRole
+	globalAdmin        bool // requires auth.ManageServer (all-zones administrator token)
+	tenantAdminAllowed bool // usable by globalAdmin or tenant_admin (specs/022 §2)
+	acmeAllowed        bool // usable by an acme_only or rules-restricted token
+	viewsRuleAllowed   bool // usable by a rules-restricted token that also has explicit views
+	requiresZone       bool // tool targets a single zone (requires at least one accessible zone in tools/list unless globalAdmin)
+	requiresGroupBind  bool // tool attaches/detaches groups on zones (requires ManageGroupsBinding capability)
+	write              bool
+	run                func(s *Server, r *request, args jsontext.Value) (any, error)
 }
 
-// catalog holds the 23 tools defined in specs/012, specs/021, D-0055, and D-0069.
+// catalog holds the 24 tools defined in specs/012, specs/021, specs/022, D-0055, D-0069, and D-0070.
 // Accounts, passwords, tokens, permissions, TSIG keys, and DNSSEC key changes are strictly excluded (specs/012:36-37).
 var catalog = []toolSpec{
 	{
@@ -89,6 +94,32 @@ var catalog = []toolSpec{
 		acmeAllowed:  true,
 		requiresZone: true,
 		run:          (*Server).toolGetZone,
+	},
+	{
+		def: Tool{
+			Name:        "list_views",
+			Description: "List named views of a zone accessible to the authenticated token in priority order, along with the effective role in each view.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone"},
+				"properties": map[string]any{
+					"zone": map[string]any{"type": "string", "description": "Complete DNS zone name, such as example.com."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "List zone views",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:          auth.Viewer,
+		acmeAllowed:      false,
+		viewsRuleAllowed: true,
+		requiresZone:     true,
+		run:              (*Server).toolListViews,
 	},
 	{
 		def: Tool{
@@ -185,6 +216,7 @@ var catalog = []toolSpec{
 				"required": []string{"zone"},
 				"properties": map[string]any{
 					"zone":   map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"view":   map[string]any{"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9][a-z0-9_-]*$", "description": "Optional named view identifier (omit for all accessible views)."},
 					"name":   map[string]any{"type": "string", "description": "Filter by relative record name."},
 					"type":   map[string]any{"type": "string", "description": "Filter by uppercase record type."},
 					"cursor": map[string]any{"type": "string", "description": "Opaque pagination cursor."},
@@ -214,6 +246,7 @@ var catalog = []toolSpec{
 				"required": []string{"zone", "scope", "batch"},
 				"properties": map[string]any{
 					"zone":    map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"view":    map[string]any{"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9][a-z0-9_-]*$", "description": "Optional named view identifier (omit for the default view)."},
 					"scope":   map[string]any{"type": "string", "enum": []string{"rrset", "batch", "instant"}},
 					"batch":   map[string]any{"type": "string", "description": "History batch ID to restore from."},
 					"name":    map[string]any{"type": "string", "description": "Relative record name (required when scope is rrset)."},
@@ -241,7 +274,7 @@ var catalog = []toolSpec{
 	{
 		def: Tool{
 			Name:        "create_zone",
-			Description: "Create a new authoritative DNS zone with initial SOA and NS records. Requires a global administrator token.",
+			Description: "Create a new authoritative DNS zone with initial SOA and NS records. Requires a global administrator or tenant administrator token.",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"name", "nameservers", "contact"},
@@ -249,6 +282,7 @@ var catalog = []toolSpec{
 					"name":        map[string]any{"type": "string", "description": "Complete DNS zone name to create, such as example.com."},
 					"nameservers": map[string]any{"type": "array", "minItems": 1, "maxItems": 20, "items": map[string]any{"type": "string"}, "description": "Authoritative nameserver hostnames, each ending in a dot."},
 					"contact":     map[string]any{"type": "string", "description": "SOA contact mailbox in DNS format ending in a dot, such as hostmaster.example.net."},
+					"tenant_id":   map[string]any{"type": []string{"string", "null"}, "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9][a-z0-9_-]*$", "description": "Optional tenant slug for the new zone (required for tenant administrators)."},
 				},
 				"additionalProperties": false,
 			},
@@ -260,17 +294,17 @@ var catalog = []toolSpec{
 				OpenWorldHint:   false,
 			},
 		},
-		minRole:      auth.Administrator,
-		globalAdmin:  true,
-		acmeAllowed:  false,
-		requiresZone: false,
-		write:        true,
-		run:          (*Server).toolCreateZone,
+		minRole:            auth.Administrator,
+		tenantAdminAllowed: true,
+		acmeAllowed:        false,
+		requiresZone:       false,
+		write:              true,
+		run:                (*Server).toolCreateZone,
 	},
 	{
 		def: Tool{
 			Name:        "delete_zone",
-			Description: "Permanently delete a DNS zone and all of its records. Requires a global administrator token, the read version, and confirm_zone matching the exact zone name.",
+			Description: "Permanently delete a DNS zone and all of its records. Requires a global administrator or tenant administrator token, the read version, and confirm_zone matching the exact zone name.",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"zone", "confirm_zone", "version"},
@@ -289,12 +323,12 @@ var catalog = []toolSpec{
 				OpenWorldHint:   false,
 			},
 		},
-		minRole:      auth.Administrator,
-		globalAdmin:  true,
-		acmeAllowed:  false,
-		requiresZone: false,
-		write:        true,
-		run:          (*Server).toolDeleteZone,
+		minRole:            auth.Administrator,
+		tenantAdminAllowed: true,
+		acmeAllowed:        false,
+		requiresZone:       false,
+		write:              true,
+		run:                (*Server).toolDeleteZone,
 	},
 	{
 		def: Tool{
@@ -305,6 +339,7 @@ var catalog = []toolSpec{
 				"required": []string{"zone"},
 				"properties": map[string]any{
 					"zone": map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"view": map[string]any{"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9][a-z0-9_-]*$", "description": "Optional named view identifier (omit for the default view)."},
 				},
 				"additionalProperties": false,
 			},
@@ -356,6 +391,7 @@ var catalog = []toolSpec{
 				"required": []string{"zone", "content"},
 				"properties": map[string]any{
 					"zone":      map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"view":      map[string]any{"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9][a-z0-9_-]*$", "description": "Optional named view identifier (omit for the default view)."},
 					"content":   map[string]any{"type": "string", "description": "Zone file or cloud JSON content to import."},
 					"format":    map[string]any{"type": "string", "enum": []string{"auto", "bind", "route53", "cloudflare", "gcp", "azure", "technitium"}, "description": "Input format (default auto)."},
 					"overwrite": map[string]any{"type": "boolean", "description": "When true, remove existing non-apex records absent from the import."},
@@ -386,6 +422,7 @@ var catalog = []toolSpec{
 				"required": []string{"zone"},
 				"properties": map[string]any{
 					"zone": map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"view": map[string]any{"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9][a-z0-9_-]*$", "description": "Optional named view identifier (omit for the default view)."},
 				},
 				"additionalProperties": false,
 			},
@@ -423,9 +460,9 @@ var catalog = []toolSpec{
 				OpenWorldHint:   false,
 			},
 		},
-		minRole:      auth.Viewer,
+		minGroupRole: auth.GroupViewer,
 		acmeAllowed:  false,
-		requiresZone: true,
+		requiresZone: false,
 		run:          (*Server).toolListRecordGroups,
 	},
 	{
@@ -448,15 +485,15 @@ var catalog = []toolSpec{
 				OpenWorldHint:   false,
 			},
 		},
-		minRole:      auth.Viewer,
+		minGroupRole: auth.GroupViewer,
 		acmeAllowed:  false,
-		requiresZone: true,
+		requiresZone: false,
 		run:          (*Server).toolGetRecordGroup,
 	},
 	{
 		def: Tool{
 			Name:        "create_record_group",
-			Description: "Create a new reusable record group. Requires a global administrator token.",
+			Description: "Create a new reusable record group. Requires a global administrator or tenant administrator token.",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"name"},
@@ -465,6 +502,7 @@ var catalog = []toolSpec{
 					"description":   map[string]any{"type": "string", "maxLength": 500, "description": "Optional human-readable description."},
 					"disabled":      map[string]any{"type": "boolean", "description": "When true, pause serving records from this group without detaching it."},
 					"allow_apex_ns": map[string]any{"type": "boolean", "description": "When true, allow apex (@) NS record sets inside this group."},
+					"tenant_id":     map[string]any{"type": []string{"string", "null"}, "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9][a-z0-9_-]*$", "description": "Optional tenant slug for the new record group (required for tenant administrators)."},
 				},
 				"additionalProperties": false,
 			},
@@ -476,17 +514,17 @@ var catalog = []toolSpec{
 				OpenWorldHint:   false,
 			},
 		},
-		minRole:      auth.Administrator,
-		globalAdmin:  true,
-		acmeAllowed:  false,
-		requiresZone: false,
-		write:        true,
-		run:          (*Server).toolCreateRecordGroup,
+		minRole:            auth.Administrator,
+		tenantAdminAllowed: true,
+		acmeAllowed:        false,
+		requiresZone:       false,
+		write:              true,
+		run:                (*Server).toolCreateRecordGroup,
 	},
 	{
 		def: Tool{
 			Name:        "update_record_group",
-			Description: "Update metadata (description, disabled, allow_apex_ns) of a reusable record group with optimistic version checking. Requires a global administrator token.",
+			Description: "Update metadata (description, disabled, allow_apex_ns) of a reusable record group with optimistic version checking. Requires group_admin, tenant_admin, or global administrator permission.",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"name", "version"},
@@ -507,8 +545,7 @@ var catalog = []toolSpec{
 				OpenWorldHint:   false,
 			},
 		},
-		minRole:      auth.Administrator,
-		globalAdmin:  true,
+		minGroupRole: auth.GroupAdmin,
 		acmeAllowed:  false,
 		requiresZone: false,
 		write:        true,
@@ -517,7 +554,7 @@ var catalog = []toolSpec{
 	{
 		def: Tool{
 			Name:        "delete_record_group",
-			Description: "Permanently delete a reusable record group. Requires a global administrator token, the read version, and confirm matching the exact group name. Refuses when attached to zones unless force is true.",
+			Description: "Permanently delete a reusable record group. Requires group_admin, tenant_admin, or global administrator permission, the read version, and confirm matching the exact group name. Refuses when attached to zones unless force is true.",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"name", "confirm", "version"},
@@ -537,8 +574,7 @@ var catalog = []toolSpec{
 				OpenWorldHint:   false,
 			},
 		},
-		minRole:      auth.Administrator,
-		globalAdmin:  true,
+		minGroupRole: auth.GroupAdmin,
 		acmeAllowed:  false,
 		requiresZone: false,
 		write:        true,
@@ -568,15 +604,15 @@ var catalog = []toolSpec{
 				OpenWorldHint:   false,
 			},
 		},
-		minRole:      auth.Viewer,
+		minGroupRole: auth.GroupViewer,
 		acmeAllowed:  false,
-		requiresZone: true,
+		requiresZone: false,
 		run:          (*Server).toolListGroupRecords,
 	},
 	{
 		def: Tool{
 			Name:        "apply_group_changes",
-			Description: "Apply an atomic batch of record set puts and deletes to a reusable record group with optimistic version checking, optional dry_run, and linked-zone impact summary. Requires a global administrator token.",
+			Description: "Apply an atomic batch of record set puts and deletes to a reusable record group with optimistic version checking, optional dry_run, and linked-zone impact summary. Requires group editor, group_admin, tenant_admin, or global administrator permission.",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"name", "changes"},
@@ -618,8 +654,7 @@ var catalog = []toolSpec{
 				OpenWorldHint:   false,
 			},
 		},
-		minRole:      auth.Administrator,
-		globalAdmin:  true,
+		minGroupRole: auth.GroupEditor,
 		acmeAllowed:  false,
 		requiresZone: false,
 		write:        true,
@@ -660,11 +695,13 @@ var catalog = []toolSpec{
 				OpenWorldHint:   false,
 			},
 		},
-		minRole:      auth.Editor,
-		acmeAllowed:  false,
-		requiresZone: true,
-		write:        true,
-		run:          (*Server).toolAttachRecordGroup,
+		minRole:           auth.Editor,
+		minGroupRole:      auth.GroupViewer,
+		acmeAllowed:       false,
+		requiresZone:      true,
+		requiresGroupBind: true,
+		write:             true,
+		run:               (*Server).toolAttachRecordGroup,
 	},
 	{
 		def: Tool{
@@ -701,11 +738,13 @@ var catalog = []toolSpec{
 				OpenWorldHint:   false,
 			},
 		},
-		minRole:      auth.Editor,
-		acmeAllowed:  false,
-		requiresZone: true,
-		write:        true,
-		run:          (*Server).toolDetachRecordGroup,
+		minRole:           auth.Editor,
+		minGroupRole:      auth.GroupViewer,
+		acmeAllowed:       false,
+		requiresZone:      true,
+		requiresGroupBind: true,
+		write:             true,
+		run:               (*Server).toolDetachRecordGroup,
 	},
 	{
 		def: Tool{
@@ -731,15 +770,15 @@ var catalog = []toolSpec{
 				OpenWorldHint:   false,
 			},
 		},
-		minRole:      auth.Viewer,
+		minGroupRole: auth.GroupViewer,
 		acmeAllowed:  false,
-		requiresZone: true,
+		requiresZone: false,
 		run:          (*Server).toolGetGroupHistory,
 	},
 	{
 		def: Tool{
 			Name:        "restore_group",
-			Description: "Restore a record set, batch, or whole record group to an earlier state from history. Requires a global administrator token and content_version unless dry_run is true.",
+			Description: "Restore a record set, batch, or whole record group to an earlier state from history. Requires group editor, group_admin, tenant_admin, or global administrator permission and content_version unless dry_run is true.",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"name", "scope", "batch"},
@@ -763,8 +802,7 @@ var catalog = []toolSpec{
 				OpenWorldHint:   false,
 			},
 		},
-		minRole:      auth.Administrator,
-		globalAdmin:  true,
+		minGroupRole: auth.GroupEditor,
 		acmeAllowed:  false,
 		requiresZone: false,
 		write:        true,
@@ -781,8 +819,8 @@ func toolByName(name string) (toolSpec, bool) {
 	return toolSpec{}, false
 }
 
-// allowedTools returns only the tools the authenticated token is permitted to invoke (specs/012:22).
-// It inspects only auth roles and zone names; record data is never consulted (specs/012:51).
+// allowedTools returns only the tools the authenticated token is permitted to invoke (specs/012:22, specs/022).
+// It inspects only auth roles, tenant/group grants, and zone/view names; record data is never consulted (specs/012:51).
 func (s *Server) allowedTools(r *request) ([]Tool, error) {
 	globalAdmin := false
 	err := r.caller.Check(r, auth.Request{Action: auth.ManageServer})
@@ -794,30 +832,92 @@ func (s *Server) allowedTools(r *request) ([]Tool, error) {
 		return nil, err
 	}
 
+	isTenantAdmin := false
+	if !globalAdmin {
+		isTenantAdmin, err = r.caller.IsAnyTenantAdmin(r)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	var maxRole auth.Role
+	var maxGroupRole auth.GroupRole
+	anyCanBindGroup := false
 	if globalAdmin {
 		maxRole = auth.Administrator
+		maxGroupRole = auth.GroupAdmin
+		anyCanBindGroup = true
 	} else {
 		for _, z := range s.Store.ZoneInfos() {
 			role, err := r.caller.Role(r, z.Zone)
 			if err != nil {
 				return nil, err
 			}
-			if role.AtLeast(auth.Administrator) {
-				maxRole = auth.Administrator
-				break
+			if role == "" {
+				continue
 			}
-			if role.AtLeast(auth.Editor) && !maxRole.AtLeast(auth.Editor) {
+			views, err := s.Store.ListViews(r, z.Zone)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return nil, err
+			}
+			names := make([]string, len(views))
+			for i, v := range views {
+				names[i] = v.View
+			}
+			visible, defRole, accessibleViews, caps, err := r.caller.ZoneSummary(r, z.Zone, names)
+			if err != nil {
+				return nil, err
+			}
+			if !visible {
+				continue
+			}
+			if !anyCanBindGroup {
+				if caps.ManageGroupsBinding && defRole.AtLeast(auth.Editor) {
+					anyCanBindGroup = true
+				} else {
+					for _, vn := range accessibleViews {
+						if r.caller.Check(r, auth.Request{Action: auth.ManageGroupsBinding, Zone: z.Zone, View: vn}) == nil {
+							anyCanBindGroup = true
+							break
+						}
+					}
+				}
+			}
+			switch {
+			case role.AtLeast(auth.Administrator):
+				maxRole = auth.Administrator
+			case role.AtLeast(auth.ZoneAdmin) && !maxRole.AtLeast(auth.ZoneAdmin):
+				maxRole = auth.ZoneAdmin
+			case role.AtLeast(auth.Editor) && !maxRole.AtLeast(auth.Editor):
 				maxRole = auth.Editor
-			} else if role.AtLeast(auth.Viewer) && !maxRole.AtLeast(auth.Viewer) {
+			case role.AtLeast(auth.Viewer) && !maxRole.AtLeast(auth.Viewer):
 				maxRole = auth.Viewer
 			}
+		}
+		if ok, err := r.caller.HasAnyGroupRole(r, auth.GroupAdmin); err != nil {
+			return nil, err
+		} else if ok {
+			maxGroupRole = auth.GroupAdmin
+		} else if ok, err := r.caller.HasAnyGroupRole(r, auth.GroupEditor); err != nil {
+			return nil, err
+		} else if ok {
+			maxGroupRole = auth.GroupEditor
+		} else if ok, err := r.caller.HasAnyGroupRole(r, auth.GroupViewer); err != nil {
+			return nil, err
+		} else if ok {
+			maxGroupRole = auth.GroupViewer
 		}
 	}
 
 	out := make([]Tool, 0, len(catalog))
 	for _, t := range catalog {
-		if (r.identity.ACMEOnly || r.identity.HasRules) && !t.acmeAllowed {
+		if r.identity.ACMEOnly && !t.acmeAllowed {
+			continue
+		}
+		if r.identity.HasRules && !t.acmeAllowed && (!r.identity.HasViews || !t.viewsRuleAllowed) {
+			continue
+		}
+		if r.identity.NoRecordGroups && (t.minGroupRole != "" || t.def.Name == "create_record_group") {
 			continue
 		}
 		if t.globalAdmin {
@@ -827,7 +927,26 @@ func (s *Server) allowedTools(r *request) ([]Tool, error) {
 			out = append(out, t.def)
 			continue
 		}
+		if t.tenantAdminAllowed {
+			if !globalAdmin && !isTenantAdmin {
+				continue
+			}
+			out = append(out, t.def)
+			continue
+		}
+		if t.minGroupRole != "" && !globalAdmin {
+			if t.def.Name == "list_record_groups" {
+				if !isTenantAdmin && !maxGroupRole.AtLeast(auth.GroupViewer) {
+					continue
+				}
+			} else if !maxGroupRole.AtLeast(t.minGroupRole) {
+				continue
+			}
+		}
 		if t.requiresZone && !globalAdmin && !maxRole.AtLeast(t.minRole) {
+			continue
+		}
+		if t.requiresGroupBind && !globalAdmin && !anyCanBindGroup {
 			continue
 		}
 		out = append(out, t.def)
@@ -839,7 +958,7 @@ func (s *Server) runTool(r *request, spec toolSpec, args jsontext.Value) (any, e
 	if r.identity.ACMEOnly && !spec.acmeAllowed {
 		return nil, newProblem("credential_not_accepted", "A token restricted to ACME challenges does not do this.")
 	}
-	if r.identity.HasRules && !spec.acmeAllowed {
+	if r.identity.HasRules && !spec.acmeAllowed && (!r.identity.HasViews || !spec.viewsRuleAllowed) {
 		return nil, newProblem("forbidden", "A token restricted by granular rules cannot perform this operation.")
 	}
 	if spec.globalAdmin {

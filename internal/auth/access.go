@@ -2,6 +2,7 @@ package auth
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -12,15 +13,22 @@ import (
 )
 
 const (
-	// MaxRules is the maximum number of granular access rules on a token or TSIG key (F11, D-0057).
+	// MaxRules is the maximum number of granular access rules on a token, TSIG key, or account permission (F11/F19).
 	MaxRules = 64
 	// MaxRuleTypes is the maximum number of DNS record types allowed in a single granular rule.
 	MaxRuleTypes = 64
 	// maxRulePatternLen matches maxNameText (RFC 1035 escaped form of a 255-byte DNS name).
 	maxRulePatternLen = 1010
+
+	// DefaultViewKey represents the default view ("") inside views_mode="explicit" permission maps and token scopes (specs/022).
+	DefaultViewKey = "@default"
+	// ViewsModeAll applies the zone role to @default and every named view (legacy compatible mode).
+	ViewsModeAll = "all"
+	// ViewsModeExplicit grants access only to views listed in Views (absent views are fail-closed none).
+	ViewsModeExplicit = "explicit"
 )
 
-// Rule restricts a token or TSIG key to records matching Pattern and Types (F11, specs/013, D-0057).
+// Rule restricts a token, TSIG key, or account zone permission to records matching Pattern and Types (F11/F19).
 // Pattern is an exact complete DNS name (e.g. "home.example.com") or a wildcard ("*.dyn.example.com").
 // Types must be non-empty; evaluation is fail-closed.
 type Rule struct {
@@ -102,17 +110,21 @@ func matchesAnyRule(rules []Rule, name dns.Name, typ dns.Type) bool {
 // Role is what an account may do in a zone, or the most that a token may do.
 type Role string
 
-// Roles (D-0021). An administrator has that role in every zone.
+// Roles (D-0021, amended by D-0070). An administrator has that role globally in every zone.
 const (
 	Administrator Role = "administrator"
+	ZoneAdmin     Role = "zone_admin"
 	Editor        Role = "editor"
 	Viewer        Role = "viewer"
+	None          Role = "none"
 )
 
-// rank orders the roles. Anything else has no access at all.
+// rank orders the roles. None and anything unknown have no access at all.
 func (r Role) rank() int {
 	switch r {
 	case Administrator:
+		return 4
+	case ZoneAdmin:
 		return 3
 	case Editor:
 		return 2
@@ -122,13 +134,20 @@ func (r Role) rank() int {
 	return 0
 }
 
-// AtLeast reports whether the role does all that the other one does. A role that is not one of the three does
-// nothing.
+// AtLeast reports whether the role does all that the other one does.
 func (r Role) AtLeast(other Role) bool { return r.rank() > 0 && r.rank() >= other.rank() }
 
 // lower returns the role that does less.
 func lower(a, b Role) Role {
 	if a.rank() < b.rank() {
+		return a
+	}
+	return b
+}
+
+// higher returns the role that does more.
+func higher(a, b Role) Role {
+	if a.rank() >= b.rank() {
 		return a
 	}
 	return b
@@ -141,6 +160,16 @@ type Scope struct {
 	// AllZones means every zone of the account, also the ones that it gets later. Otherwise, Zones has them.
 	AllZones bool
 	Zones    []dns.Name
+	// Views optionally restricts token access to specific views per zone (including "@default", specs/022).
+	Views map[dns.Name][]string
+	// AllRecordGroups grants access to every record group accessible to the account.
+	AllRecordGroups bool
+	// RecordGroups restricts access to specific record groups. A nil slice with AllZones==true and
+	// AllRecordGroups==false preserves legacy pre-F19 all-zones token compatibility; a non-nil empty
+	// slice explicitly denies all record groups.
+	RecordGroups []string
+	// Capabilities optionally limits a token to an explicit opt-in subset of zone capabilities (specs/022).
+	Capabilities []string
 	// ACMEOnly leaves only the TXT records whose first label is _acme-challenge (specs/013), below
 	// ACMEName. The root, which is the zero value, sets no limit.
 	ACMEOnly bool
@@ -152,6 +181,40 @@ type Scope struct {
 
 func (s *Scope) hasZone(zone dns.Name) bool {
 	return s.AllZones || slices.ContainsFunc(s.Zones, zone.Equal)
+}
+
+func (s *Scope) hasView(zone dns.Name, view string) bool {
+	if !s.hasZone(zone) {
+		return false
+	}
+	if len(s.Views) == 0 {
+		if (s.ACMEOnly || len(s.Rules) > 0) && view != "" {
+			return false
+		}
+		return true
+	}
+	allowed, ok := s.Views[zone.Lower()]
+	if !ok || len(allowed) == 0 {
+		return false
+	}
+	vk := view
+	if vk == "" {
+		vk = DefaultViewKey
+	}
+	return slices.Contains(allowed, vk)
+}
+
+func (s *Scope) hasGroup(group string) bool {
+	if s.ACMEOnly || len(s.Rules) > 0 {
+		return false
+	}
+	if s.AllRecordGroups {
+		return true
+	}
+	if s.RecordGroups != nil {
+		return slices.Contains(s.RecordGroups, group)
+	}
+	return s.AllZones
 }
 
 // hasRecords reports whether ACMEOnly or granular Rules let a set of records pass. Without a type (t == 0),
@@ -174,44 +237,65 @@ func (s *Scope) hasRecords(name dns.Name, t dns.Type) bool {
 // Action is something that a Caller may or may not do.
 type Action uint8
 
-// Actions, from the table of specs/010.
+// Actions, from specs/010, specs/021, and specs/022.
 const (
 	_ Action = iota
-	// SeeZone: the zone in lists, its state and its DS records. Viewer.
+	// SeeZone: the zone in lists, its state and its DS records. Viewer (on @default or any named view).
 	SeeZone
-	// ReadRecords: records and history. Viewer.
+	// ReadRecords: records and history in Request.View ("" = @default).
 	ReadRecords
-	// EditRecords: also restoring. Editor.
+	// EditRecords: editing records and restoring in Request.View ("" = @default).
 	EditRecords
-	// ManageTSIGKeys: creating and deleting TSIG keys of the zone. Editor, and only with a session: see ManageAccounts.
+	// ManageTSIGKeys: creating and deleting TSIG keys of the zone. Requires ManageTSIG capability + session.
 	ManageTSIGKeys
-	// ManageZone: deleting it, DNSSEC and query log. Administrator.
+	// ReadTSIGKeys: listing TSIG keys of the zone. Requires ManageTSIG capability.
+	ReadTSIGKeys
+	// ManageZone: deleting a zone (Global Admin or Tenant Admin of the zone's tenant).
 	ManageZone
-	// CreateZone is apart because who may not is told so, and not that the zone does not exist.
+	// CreateZone: creating a zone (Global Admin, or Tenant Admin with Request.TenantID).
 	CreateZone
-	// ManageServer: reading the accounts and their permissions, and all that is of no zone. Administrator.
+	// ManageServer: reading global server state, accounts, logs, servers. Global Administrator only.
 	ManageServer
-	// ManageAccounts: creating, changing and deleting accounts and permissions. Administrator, and only with a session:
-	// a token that leaks must not be good for anything that outlives it (D-0053). The command line may too.
+	// ManageAccounts: creating, changing and deleting global accounts and global permissions. Global Admin + session.
 	ManageAccounts
-	// OwnAccount: the password and the tokens of the account itself. Only with a session, for the same reason.
+	// OwnAccount: the password and the tokens of the account itself. Session only.
 	OwnAccount
-	// ReadRecordGroup: read Record Groups, their RRsets, history, and visible linked zones (specs/021, F18; prepared for F19).
+	// ReadRecordGroup: read a Record Group, its RRsets, history, and visible linked zones (specs/022 §1.C).
 	ReadRecordGroup
-	// EditRecordGroup: edit Record Group metadata, RRsets, batches, and restore (specs/021, F18; prepared for F19).
+	// EditRecordGroup: edit Record Group RRsets, batches, and restore (GroupEditor+).
 	EditRecordGroup
-	// ManageRecordGroup: create and delete Record Groups (specs/021, F18; prepared for F19).
+	// ManageRecordGroup: create, update metadata, or delete a Record Group (GroupAdmin / TenantAdmin / GlobalAdmin).
 	ManageRecordGroup
+	// ManageDNSSEC: DNSSEC actions on a zone (specs/022 §1.A).
+	ManageDNSSEC
+	// ManageViews: create, edit definition, and delete named views of a zone (specs/022 §1.A/B).
+	ManageViews
+	// ManageTransfers: transfer config, resync, and notify on a zone (specs/022 §1.A).
+	ManageTransfers
+	// ManageGroupsBinding: bind/unbind record groups on a zone or named view (specs/022 §1.A/B).
+	ManageGroupsBinding
+	// ManageGenerate: manage $GENERATE rules on a zone (specs/022 §1.A, F21).
+	ManageGenerate
+	// ManageOptions: update zone options, query-log, and ecs settings (specs/022 §1.A).
+	ManageOptions
+	// ManageTenants: create, update, delete Tenants (Global Admin + session).
+	ManageTenants
+	// ManageTenantMembers: read/manage members of Request.TenantID (Global Admin or Tenant Admin of that tenant).
+	ManageTenantMembers
 )
 
 // Request is something that a Caller wants to do.
 type Request struct {
 	Action Action
-	Zone   dns.Name // for the actions on a zone
-	// Group identifies the Record Group for ReadRecordGroup, EditRecordGroup, and ManageRecordGroup (F18/F19).
+	Zone   dns.Name // for actions on a zone
+	// View selects the view within Zone: "" means the default view (@default); non-empty is a named view.
+	View string
+	// Group identifies the Record Group for ReadRecordGroup, EditRecordGroup, and ManageRecordGroup.
 	Group string
+	// TenantID identifies the Tenant for CreateZone, ManageRecordGroup (create), and ManageTenantMembers.
+	TenantID string
 	// Name and Type say which set of records, in ReadRecords and EditRecords. Without a type, the
-	// request is for the whole zone. An edit of several sets takes a request for each.
+	// request is for the whole zone/view.
 	Name dns.Name
 	Type dns.Type
 	// Account says whose token it is, in OwnAccount. "" is the one of the caller.
@@ -225,20 +309,260 @@ type grant struct {
 	session bool // signed in with the password
 	// operator: the command line, which is of no account.
 	operator bool
+	dir      *directory
+	store    Store
 }
 
-// role returns what the grant gives in a zone.
+type zoneEval struct {
+	baseRole    Role
+	viewsMode   string
+	views       map[string]Role
+	caps        ZoneCapabilities
+	recordRules []Rule
+	tenantID    string
+	isTenantAdm bool
+}
+
+// evalAccountZone computes the account's effective zone permission by combining direct permissions
+// with inherited tenant permissions (specs/022 §2), before token scope intersection.
+func (g *grant) evalAccountZone(zone dns.Name) zoneEval {
+	z := zone.Lower()
+	var tenantID string
+	if g.store != nil && !z.IsRoot() {
+		if zi, ok := g.store.ZoneInfo(store.ZoneKey(z)); ok {
+			tenantID = zi.TenantID
+		}
+	}
+	if g.operator || g.account.Administrator {
+		return zoneEval{
+			baseRole:  Administrator,
+			viewsMode: ViewsModeAll,
+			caps:      DefaultZoneCapabilities(Administrator),
+			tenantID:  tenantID,
+		}
+	}
+	dp, hasDirect := g.account.permissions[z]
+	if !hasDirect && (!g.account.scopedPermVer[z].IsZero() || !g.account.legacyPermVer[z].IsZero()) {
+		// Fail-closed: a direct permission item exists in storage for (account, zone)
+		// but was rejected/corrupt or contains unknown future fields; never fall back to tenantRole (D-0034, D-0070).
+		return zoneEval{tenantID: tenantID}
+	}
+	var tenantRole Role
+	var isTenantAdm bool
+	if tenantID != "" && g.dir != nil && g.dir.tenants[tenantID] != nil {
+		if tm, ok := g.account.tenants[tenantID]; ok {
+			tenantRole = tm.Role.ZoneRole()
+			isTenantAdm = tm.Role == TenantAdmin
+		}
+	}
+	switch {
+	case !hasDirect && tenantRole == "":
+		return zoneEval{tenantID: tenantID}
+	case hasDirect && tenantRole == "":
+		mode := dp.ViewsMode
+		if mode == "" {
+			mode = ViewsModeAll
+		}
+		return zoneEval{
+			baseRole:    dp.Role,
+			viewsMode:   mode,
+			views:       dp.Views,
+			caps:        dp.Capabilities,
+			recordRules: dp.RecordRules,
+			tenantID:    tenantID,
+		}
+	case !hasDirect && tenantRole != "":
+		return zoneEval{
+			baseRole:    tenantRole,
+			viewsMode:   ViewsModeAll,
+			caps:        DefaultZoneCapabilities(tenantRole),
+			tenantID:    tenantID,
+			isTenantAdm: isTenantAdm,
+		}
+	default:
+		// Both direct permission and tenant membership exist.
+		// Explicit view restriction on the direct permission strictly bounds view access and capabilities.
+		if dp.ViewsMode == ViewsModeExplicit {
+			return zoneEval{
+				baseRole:    dp.Role,
+				viewsMode:   ViewsModeExplicit,
+				views:       dp.Views,
+				caps:        dp.Capabilities,
+				recordRules: dp.RecordRules,
+				tenantID:    tenantID,
+			}
+		}
+		return zoneEval{
+			baseRole:    higher(dp.Role, tenantRole),
+			viewsMode:   ViewsModeAll,
+			caps:        dp.Capabilities.Union(DefaultZoneCapabilities(tenantRole)),
+			recordRules: dp.RecordRules,
+			tenantID:    tenantID,
+			isTenantAdm: isTenantAdm,
+		}
+	}
+}
+
+// viewRole returns the effective role of g on (zone, view), where view=="" is @default.
+func (g *grant) viewRole(zone dns.Name, view string) Role {
+	if !g.scope.hasView(zone, view) {
+		return ""
+	}
+	ev := g.evalAccountZone(zone)
+	var acctRole Role
+	if ev.viewsMode == ViewsModeExplicit {
+		vk := view
+		if vk == "" {
+			vk = DefaultViewKey
+		}
+		acctRole = ev.views[vk]
+	} else {
+		acctRole = ev.baseRole
+	}
+	if acctRole.rank() == 0 {
+		return ""
+	}
+	return lower(acctRole, g.scope.Role)
+}
+
+// role returns the highest effective role of g across @default and any permitted views in zone,
+// or "" if g cannot see the zone at all.
 func (g *grant) role(zone dns.Name) Role {
 	if !g.scope.hasZone(zone) {
 		return ""
 	}
-	if g.account.Administrator {
-		return lower(Administrator, g.scope.Role)
+	ev := g.evalAccountZone(zone)
+	if len(g.scope.Views) > 0 {
+		allowed := g.scope.Views[zone.Lower()]
+		var best Role
+		for _, vk := range allowed {
+			v := vk
+			if v == DefaultViewKey {
+				v = ""
+			}
+			if r := g.viewRole(zone, v); r.rank() > best.rank() {
+				best = r
+			}
+		}
+		return best
 	}
-	return lower(g.account.permissions[zone.Lower()].Role, g.scope.Role)
+	if ev.viewsMode == ViewsModeExplicit {
+		var best Role
+		for vk := range ev.views {
+			v := vk
+			if v == DefaultViewKey {
+				v = ""
+			}
+			if r := g.viewRole(zone, v); r.rank() > best.rank() {
+				best = r
+			}
+		}
+		return best
+	}
+	if ev.baseRole.rank() == 0 {
+		return ""
+	}
+	return lower(ev.baseRole, g.scope.Role)
 }
 
-// hasAnyZoneRole reports whether g grants at least minRole in at least one zone
+// zoneCapabilities returns the effective per-zone capabilities after token intersection.
+func (g *grant) zoneCapabilities(zone dns.Name) ZoneCapabilities {
+	if !g.scope.hasZone(zone) || g.scope.ACMEOnly || len(g.scope.Rules) > 0 {
+		return ZoneCapabilities{}
+	}
+	ev := g.evalAccountZone(zone)
+	if g.session || g.operator {
+		return ev.caps
+	}
+	if !g.scope.Role.AtLeast(Editor) {
+		return ZoneCapabilities{}
+	}
+	var allowed ZoneCapabilities
+	if len(g.scope.Capabilities) > 0 {
+		allowed = ev.caps.Intersect(CapabilitiesFromNames(g.scope.Capabilities))
+	} else {
+		eff := lower(ev.baseRole, g.scope.Role)
+		allowed = ev.caps.Intersect(DefaultZoneCapabilities(eff))
+	}
+	if len(g.scope.Views) > 0 {
+		return ZoneCapabilities{ManageGroupsBinding: allowed.ManageGroupsBinding}
+	}
+	return allowed
+}
+
+func (g *grant) isGlobalAdmin() bool {
+	return g.operator || (g.account.Administrator && g.scope.Role == Administrator && g.scope.AllZones &&
+		!g.scope.ACMEOnly && len(g.scope.Rules) == 0 && len(g.scope.Views) == 0)
+}
+
+func (g *grant) isTenantAdmin(slug string) bool {
+	if slug == "" || g.scope.ACMEOnly || len(g.scope.Rules) > 0 {
+		return false
+	}
+	if g.dir == nil || g.dir.tenants[slug] == nil {
+		return false
+	}
+	tm, ok := g.account.tenants[slug]
+	if !ok || tm.Role != TenantAdmin {
+		return false
+	}
+	if g.session || g.operator {
+		return true
+	}
+	return g.scope.Role.AtLeast(ZoneAdmin) && len(g.scope.Views) == 0
+}
+
+func (g *grant) isAnyTenantAdmin() bool {
+	if g.scope.ACMEOnly || len(g.scope.Rules) > 0 || g.dir == nil {
+		return false
+	}
+	if !g.session && !g.operator && (!g.scope.Role.AtLeast(ZoneAdmin) || len(g.scope.Views) > 0) {
+		return false
+	}
+	for slug, tm := range g.account.tenants {
+		if tm.Role == TenantAdmin && g.dir.tenants[slug] != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// groupRole returns the effective GroupRole of g on group (specs/022 §1.C/§2).
+func (g *grant) groupRole(group string) GroupRole {
+	if g.operator {
+		return GroupAdmin
+	}
+	if g.scope.ACMEOnly || len(g.scope.Rules) > 0 {
+		return GroupNone
+	}
+	if !g.session && !g.scope.hasGroup(group) {
+		return GroupNone
+	}
+	var acctRole GroupRole
+	if g.account.Administrator {
+		acctRole = GroupAdmin
+	} else {
+		if gp, ok := g.account.groupPerms[group]; ok {
+			acctRole = gp.Role
+		}
+		if g.store != nil && g.dir != nil {
+			if gi, ok := g.store.RecordGroup(group); ok && gi.TenantID != "" && g.dir.tenants[gi.TenantID] != nil {
+				if tm, ok := g.account.tenants[gi.TenantID]; ok {
+					acctRole = higherGroup(acctRole, tm.Role.GroupRole())
+				}
+			}
+		}
+	}
+	if acctRole.rank() == 0 {
+		return GroupNone
+	}
+	if g.session {
+		return acctRole
+	}
+	return lowerGroup(acctRole, roleToGroupRole(g.scope.Role))
+}
+
+// hasAnyZoneRole reports whether g grants at least minRole in at least one zone (or view)
 // without ACMEOnly or granular Rules restrictions.
 func (g *grant) hasAnyZoneRole(minRole Role) bool {
 	if g.operator {
@@ -248,31 +572,99 @@ func (g *grant) hasAnyZoneRole(minRole Role) bool {
 		return false
 	}
 	if g.account.Administrator {
+		if len(g.scope.Views) > 0 {
+			for z, vs := range g.scope.Views {
+				if g.scope.hasZone(z) && len(vs) > 0 {
+					return true
+				}
+			}
+			return false
+		}
 		return g.scope.AllZones || len(g.scope.Zones) > 0
 	}
-	if g.scope.AllZones {
-		for _, p := range g.account.permissions {
-			if p.Role.AtLeast(minRole) {
+	if g.store != nil {
+		for _, zi := range g.store.ZoneInfos() {
+			if g.role(zi.Zone).AtLeast(minRole) {
 				return true
 			}
 		}
-		return false
 	}
-	for _, z := range g.scope.Zones {
-		if p, ok := g.account.permissions[z.Lower()]; ok && p.Role.AtLeast(minRole) {
+	for z := range g.account.permissions {
+		if g.role(z).AtLeast(minRole) {
 			return true
 		}
 	}
 	return false
 }
 
-// check decides everything that anyone may do (specs/010). Nothing else in the server does.
+// hasAnyGroupRole reports whether g holds at least minRole on at least one existing Record Group.
+func (g *grant) hasAnyGroupRole(minRole GroupRole) bool {
+	if g.operator {
+		return true
+	}
+	if g.scope.ACMEOnly || len(g.scope.Rules) > 0 {
+		return false
+	}
+	if !g.session && !roleToGroupRole(g.scope.Role).AtLeast(minRole) {
+		return false
+	}
+	if g.store != nil {
+		for _, grp := range g.store.RecordGroups("") {
+			if g.groupRole(grp.Name).AtLeast(minRole) {
+				return true
+			}
+		}
+		return false
+	}
+	if g.account.Administrator {
+		return g.session || g.scope.AllRecordGroups || len(g.scope.RecordGroups) > 0 || (g.scope.RecordGroups == nil && g.scope.AllZones)
+	}
+	for grp := range g.account.groupPerms {
+		if g.groupRole(grp).AtLeast(minRole) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *grant) checkAccountRecordRules(ev zoneEval, name dns.Name, typ dns.Type) bool {
+	if len(ev.recordRules) == 0 {
+		return true
+	}
+	if typ == 0 {
+		return false
+	}
+	return matchesAnyRule(ev.recordRules, name, typ)
+}
+
+func (g *grant) checkView(zone dns.Name, view string, minRole Role) error {
+	if g.session && g.account.MustChangePassword {
+		return ErrPasswordChange
+	}
+	if g.role(zone).rank() == 0 {
+		return ErrNotFound
+	}
+	if view != "" && (g.scope.ACMEOnly || len(g.scope.Rules) > 0) && len(g.scope.Views) == 0 {
+		return ErrForbidden
+	}
+	vr := g.viewRole(zone, view)
+	if vr.rank() == 0 {
+		if view == "" {
+			return ErrViewAccessDenied
+		}
+		return ErrNotFound
+	}
+	if !vr.AtLeast(minRole) {
+		return ErrForbidden
+	}
+	return nil
+}
+
+// check decides everything that anyone may do (specs/010, specs/021, specs/022).
 func (g *grant) check(r Request) error {
 	if g.session && g.account.MustChangePassword {
 		return ErrPasswordChange
 	}
-	role := g.role(r.Zone)
-	need := Administrator
 	person := g.session || g.operator // and not a token or a key
 	switch r.Action {
 	case OwnAccount:
@@ -280,42 +672,220 @@ func (g *grant) check(r Request) error {
 			return nil
 		}
 		return ErrForbidden
-	case ManageServer, ManageAccounts:
-		if r.Action == ManageAccounts && !person {
+	case ManageServer, ManageAccounts, ManageTenants:
+		if (r.Action == ManageAccounts || r.Action == ManageTenants) && !person {
 			return ErrForbidden
 		}
-		if !g.account.Administrator || g.scope.Role != Administrator || !g.scope.AllZones || g.scope.ACMEOnly || len(g.scope.Rules) > 0 {
+		if !g.isGlobalAdmin() {
 			return ErrForbidden
 		}
 		return nil
+	case ManageTenantMembers:
+		if !person {
+			return ErrForbidden
+		}
+		if g.isGlobalAdmin() {
+			return nil
+		}
+		if r.TenantID != "" && g.isTenantAdmin(r.TenantID) {
+			return nil
+		}
+		if r.TenantID == "" && g.isAnyTenantAdmin() {
+			return nil
+		}
+		return ErrForbidden
 	case ReadRecordGroup:
-		if !g.hasAnyZoneRole(Viewer) {
+		if g.scope.ACMEOnly || len(g.scope.Rules) > 0 {
+			return ErrForbidden
+		}
+		if r.Group == "" {
+			return nil
+		}
+		if !g.groupRole(r.Group).AtLeast(GroupViewer) {
+			return ErrNotFound
+		}
+		return nil
+	case EditRecordGroup:
+		if g.scope.ACMEOnly || len(g.scope.Rules) > 0 {
+			return ErrForbidden
+		}
+		if r.Group == "" {
+			if (g.isGlobalAdmin() && !g.noRecordGroups()) || g.hasAnyGroupRole(GroupEditor) {
+				return nil
+			}
+			return ErrForbidden
+		}
+		gr := g.groupRole(r.Group)
+		if gr == GroupNone {
+			return ErrNotFound
+		}
+		if !gr.AtLeast(GroupEditor) {
 			return ErrForbidden
 		}
 		return nil
-	case EditRecordGroup, ManageRecordGroup:
-		if !g.account.Administrator || g.scope.Role != Administrator || !g.scope.AllZones || g.scope.ACMEOnly || len(g.scope.Rules) > 0 {
+	case ManageRecordGroup:
+		if g.scope.ACMEOnly || len(g.scope.Rules) > 0 {
+			return ErrForbidden
+		}
+		if g.isGlobalAdmin() {
+			if !g.session && !g.operator {
+				if r.Group != "" && !g.scope.hasGroup(r.Group) {
+					if r.TenantID == "" && g.store != nil {
+						if _, exists := g.store.RecordGroup(r.Group); exists {
+							return ErrNotFound
+						}
+					}
+					return ErrForbidden
+				}
+				if r.Group == "" && g.noRecordGroups() {
+					return ErrForbidden
+				}
+			}
+			return nil
+		}
+		// Creating a new group in a tenant:
+		if r.TenantID != "" {
+			if !g.isTenantAdmin(r.TenantID) {
+				return ErrForbidden
+			}
+			if !g.session && !g.operator {
+				if r.Group != "" && !g.scope.hasGroup(r.Group) {
+					return ErrForbidden
+				}
+				if r.Group == "" && !g.scope.AllRecordGroups && (g.scope.RecordGroups != nil || !g.scope.AllZones) {
+					return ErrForbidden
+				}
+			}
+			return nil
+		}
+		if r.Group == "" {
+			if g.isAnyTenantAdmin() && !g.noRecordGroups() {
+				return nil
+			}
+			return ErrForbidden
+		}
+		// Updating or deleting an existing group:
+		gr := g.groupRole(r.Group)
+		if gr == GroupNone {
+			if g.store != nil {
+				if _, exists := g.store.RecordGroup(r.Group); !exists {
+					// Creating a group without tenant_id is Global Admin only.
+					return ErrForbidden
+				}
+			}
+			return ErrNotFound
+		}
+		if !gr.AtLeast(GroupAdmin) {
 			return ErrForbidden
 		}
 		return nil
 	case CreateZone:
-		if role != Administrator || g.scope.ACMEOnly || len(g.scope.Rules) > 0 {
+		if g.scope.ACMEOnly || len(g.scope.Rules) > 0 || len(g.scope.Views) > 0 {
+			return ErrForbidden
+		}
+		if g.isGlobalAdmin() || (g.account.Administrator && g.role(r.Zone) == Administrator) {
+			return nil
+		}
+		if r.TenantID != "" && g.isTenantAdmin(r.TenantID) && g.scope.hasZone(r.Zone) {
+			return nil
+		}
+		return ErrForbidden
+	case SeeZone:
+		if g.role(r.Zone).rank() == 0 {
+			return ErrNotFound
+		}
+		return nil
+	case ReadRecords, EditRecords:
+		need := Viewer
+		if r.Action == EditRecords {
+			need = Editor
+		}
+		if err := g.checkView(r.Zone, r.View, need); err != nil {
+			return err
+		}
+		if !g.scope.hasRecords(r.Name, r.Type) {
+			return ErrForbidden
+		}
+		ev := g.evalAccountZone(r.Zone)
+		if !g.checkAccountRecordRules(ev, r.Name, r.Type) {
 			return ErrForbidden
 		}
 		return nil
-	case SeeZone, ReadRecords:
-		need = Viewer
-	case EditRecords, ManageTSIGKeys:
-		need = Editor
+	case ReadTSIGKeys, ManageTSIGKeys:
+		if g.role(r.Zone).rank() == 0 {
+			return ErrNotFound
+		}
+		if g.scope.ACMEOnly || len(g.scope.Rules) > 0 || (r.Action == ManageTSIGKeys && !person) {
+			return ErrForbidden
+		}
+		ev := g.evalAccountZone(r.Zone)
+		if len(ev.recordRules) > 0 {
+			return ErrForbidden
+		}
+		if !g.zoneCapabilities(r.Zone).ManageTSIG {
+			return ErrForbidden
+		}
+		return nil
+	case ManageDNSSEC:
+		return g.checkZoneCap(r.Zone, func(c ZoneCapabilities) bool { return c.ManageDNSSEC })
+	case ManageViews:
+		return g.checkZoneCap(r.Zone, func(c ZoneCapabilities) bool { return c.ManageViews })
+	case ManageTransfers:
+		return g.checkZoneCap(r.Zone, func(c ZoneCapabilities) bool { return c.ManageTransfers })
+	case ManageGenerate:
+		return g.checkZoneCap(r.Zone, func(c ZoneCapabilities) bool { return c.ManageGenerate })
+	case ManageOptions:
+		return g.checkZoneCap(r.Zone, func(c ZoneCapabilities) bool { return c.ManageOptions })
+	case ManageGroupsBinding:
+		if g.role(r.Zone).rank() == 0 {
+			return ErrNotFound
+		}
+		if g.scope.ACMEOnly || len(g.scope.Rules) > 0 {
+			return ErrForbidden
+		}
+		ev := g.evalAccountZone(r.Zone)
+		if len(ev.recordRules) > 0 {
+			return ErrForbidden
+		}
+		if err := g.checkView(r.Zone, r.View, Editor); err != nil {
+			return err
+		}
+		if ev.baseRole.AtLeast(Editor) {
+			if !g.zoneCapabilities(r.Zone).ManageGroupsBinding {
+				return ErrForbidden
+			}
+		} else if !g.session && !g.operator && len(g.scope.Capabilities) > 0 && !CapabilitiesFromNames(g.scope.Capabilities).ManageGroupsBinding {
+			return ErrForbidden
+		}
+		return nil
 	case ManageZone:
+		if g.role(r.Zone).rank() == 0 {
+			return ErrNotFound
+		}
+		if g.scope.ACMEOnly || len(g.scope.Rules) > 0 || len(g.scope.Views) > 0 {
+			return ErrForbidden
+		}
+		if g.role(r.Zone) == Administrator {
+			return nil
+		}
+		ev := g.evalAccountZone(r.Zone)
+		if ev.isTenantAdm && g.isTenantAdmin(ev.tenantID) {
+			return nil
+		}
+		return ErrForbidden
 	default:
 		return ErrForbidden
 	}
-	switch records := r.Action == ReadRecords || r.Action == EditRecords; {
-	case role.rank() == 0:
+}
+
+func (g *grant) checkZoneCap(zone dns.Name, has func(ZoneCapabilities) bool) error {
+	if g.role(zone).rank() == 0 {
 		return ErrNotFound
-	case role.rank() < need.rank(), records && !g.scope.hasRecords(r.Name, r.Type),
-		!records && r.Action != SeeZone && (g.scope.ACMEOnly || len(g.scope.Rules) > 0), r.Action == ManageTSIGKeys && !person:
+	}
+	if g.scope.ACMEOnly || len(g.scope.Rules) > 0 {
+		return ErrForbidden
+	}
+	if !has(g.zoneCapabilities(zone)) {
 		return ErrForbidden
 	}
 	return nil
@@ -341,13 +911,10 @@ func (c *Caller) grant(ctx context.Context) (*grant, error) {
 //   - ErrUnauthenticated: the session ended, the token expired or was deleted, the account is gone or is
 //     not active;
 //   - ErrPasswordChange: the password has to be changed first;
-//   - ErrNotFound: the zone does not exist for this caller. For an administrator, it returns nil also
-//     for a zone that does not exist;
-//   - ErrForbidden: the caller may know of the zone, and not do this;
+//   - ErrNotFound: the zone/view/group does not exist for this caller;
+//   - ErrViewAccessDenied: the caller can see named views of the zone, but has no access to @default;
+//   - ErrForbidden: the caller may know of the resource, and not do this;
 //   - any other: the accounts could not be read.
-//
-// It has to be called right before what it allows is done, and with each set of records of a change. A change is checked
-// again in its turn to be written: see Edit.
 func (c *Caller) Check(ctx context.Context, requests ...Request) error {
 	g, err := c.grant(ctx)
 	if err != nil {
@@ -364,7 +931,18 @@ func (c *Caller) Check(ctx context.Context, requests ...Request) error {
 	return nil
 }
 
-// Role returns the role of the caller in a zone, or "" if it may not know that the zone exists.
+// CheckView checks access to a specific view ("" = @default) in zone at minRole, returning
+// ErrNotFound for hidden zones/named views, ErrViewAccessDenied when @default is denied on a
+// visible zone, and ErrForbidden when role is below minRole.
+func (c *Caller) CheckView(ctx context.Context, zone dns.Name, view string, minRole Role) error {
+	g, err := c.grant(ctx)
+	if err != nil {
+		return err
+	}
+	return g.checkView(zone, view, minRole)
+}
+
+// Role returns the highest effective role of the caller in a zone, or "" if it may not know that the zone exists.
 func (c *Caller) Role(ctx context.Context, zone dns.Name) (Role, error) {
 	g, err := c.grant(ctx)
 	if err != nil {
@@ -377,6 +955,46 @@ func (c *Caller) Role(ctx context.Context, zone dns.Name) (Role, error) {
 		return "", err
 	}
 	return g.role(zone), nil
+}
+
+// ViewRole returns the effective role of the caller on (zone, view) ("" = @default), or "" if denied.
+func (c *Caller) ViewRole(ctx context.Context, zone dns.Name, view string) (Role, error) {
+	g, err := c.grant(ctx)
+	if err != nil {
+		return "", err
+	}
+	if g.session && g.account.MustChangePassword {
+		return "", ErrPasswordChange
+	}
+	return g.viewRole(zone, view), nil
+}
+
+// ZoneSummary returns the caller's visibility, default-view role ("" if @default == none),
+// sorted subset of views accessible at >= Viewer, and effective ZoneCapabilities on zone.
+// When views is non-nil and defaultRole == "" and no named view in views is accessible, visible is false.
+func (c *Caller) ZoneSummary(ctx context.Context, zone dns.Name, views []string) (visible bool, defaultRole Role, accessibleViews []string, caps ZoneCapabilities, err error) {
+	g, err := c.grant(ctx)
+	if err != nil {
+		return false, "", nil, ZoneCapabilities{}, err
+	}
+	if g.session && g.account.MustChangePassword {
+		return false, "", nil, ZoneCapabilities{}, ErrPasswordChange
+	}
+	if g.role(zone).rank() == 0 {
+		return false, "", nil, ZoneCapabilities{}, nil
+	}
+	defaultRole = g.viewRole(zone, "")
+	accessibleViews = make([]string, 0, len(views))
+	for _, v := range views {
+		if g.viewRole(zone, v).AtLeast(Viewer) {
+			accessibleViews = append(accessibleViews, v)
+		}
+	}
+	slices.Sort(accessibleViews)
+	if defaultRole == "" && len(accessibleViews) == 0 && views != nil {
+		return false, "", nil, ZoneCapabilities{}, nil
+	}
+	return true, defaultRole, accessibleViews, g.zoneCapabilities(zone), nil
 }
 
 // HasAnyZoneRole reports whether the caller holds at least minRole in at least one zone
@@ -398,6 +1016,129 @@ func (c *Caller) CanSeeZone(ctx context.Context, zone dns.Name) bool {
 	return err == nil && role != ""
 }
 
+// CanSeeGroup reports whether the caller has at least GroupViewer access on group.
+func (c *Caller) CanSeeGroup(ctx context.Context, group string) bool {
+	role, err := c.GroupRole(ctx, group)
+	return err == nil && role.AtLeast(GroupViewer)
+}
+
+// GroupRole returns the caller's effective GroupRole on group (GroupNone when not visible).
+func (c *Caller) GroupRole(ctx context.Context, group string) (GroupRole, error) {
+	g, err := c.grant(ctx)
+	if err != nil {
+		return GroupNone, err
+	}
+	if g.session && g.account.MustChangePassword {
+		return GroupNone, ErrPasswordChange
+	}
+	return g.groupRole(group), nil
+}
+
+// HasAnyGroupRole reports whether the caller holds at least minRole on at least one Record Group.
+func (c *Caller) HasAnyGroupRole(ctx context.Context, minRole GroupRole) (bool, error) {
+	g, err := c.grant(ctx)
+	if err != nil {
+		return false, err
+	}
+	if g.session && g.account.MustChangePassword {
+		return false, ErrPasswordChange
+	}
+	return g.hasAnyGroupRole(minRole), nil
+}
+
+// AllowedViewFunc returns a view predicate for store.HistoryQuery.AllowedView that evaluates
+// whether the caller can read each view ("" = @default) of zone.
+func (c *Caller) AllowedViewFunc(ctx context.Context, zone dns.Name) (func(string) bool, error) {
+	g, err := c.grant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if g.session && g.account.MustChangePassword {
+		return nil, ErrPasswordChange
+	}
+	z := zone.Lower()
+	return func(view string) bool {
+		return g.viewRole(z, view).AtLeast(Viewer)
+	}, nil
+}
+
+// HasRecordRules reports whether the account's direct permission or token scope applies
+// record-level pattern/type rules on zone.
+func (c *Caller) HasRecordRules(ctx context.Context, zone dns.Name) (bool, error) {
+	g, err := c.grant(ctx)
+	if err != nil {
+		return false, err
+	}
+	if g.scope.ACMEOnly || len(g.scope.Rules) > 0 {
+		return true, nil
+	}
+	ev := g.evalAccountZone(zone)
+	return len(ev.recordRules) > 0, nil
+}
+
+// Tenants returns the caller's tenant memberships sorted by slug (safe for temporary-password GET /me).
+func (c *Caller) Tenants(ctx context.Context) ([]MeTenant, error) {
+	g, d, err := c.resolve(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]MeTenant, 0, len(g.account.tenants))
+	for slug, tm := range g.account.tenants {
+		t := d.tenants[slug]
+		if t == nil {
+			continue
+		}
+		out = append(out, MeTenant{Slug: t.Slug, Name: t.Name, Role: tm.Role})
+	}
+	slices.SortFunc(out, func(a, b MeTenant) int { return cmp.Compare(a.Slug, b.Slug) })
+	return out, nil
+}
+
+// AccessibleGroupCount returns how many existing Record Groups are visible to the caller.
+func (c *Caller) AccessibleGroupCount(ctx context.Context) (int, error) {
+	g, _, err := c.resolve(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if g.session && g.account.MustChangePassword {
+		return 0, nil
+	}
+	if g.store == nil {
+		return 0, nil
+	}
+	n := 0
+	for _, grp := range g.store.RecordGroups("") {
+		if g.groupRole(grp.Name).AtLeast(GroupViewer) {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// IsAnyTenantAdmin reports whether the caller is a tenant_admin of at least one existing tenant.
+func (c *Caller) IsAnyTenantAdmin(ctx context.Context) (bool, error) {
+	g, err := c.grant(ctx)
+	if err != nil {
+		return false, err
+	}
+	if g.session && g.account.MustChangePassword {
+		return false, ErrPasswordChange
+	}
+	return g.isAnyTenantAdmin(), nil
+}
+
+// IsTenantAdmin reports whether the caller is a tenant_admin of tenantSlug.
+func (c *Caller) IsTenantAdmin(ctx context.Context, tenantSlug string) (bool, error) {
+	g, err := c.grant(ctx)
+	if err != nil {
+		return false, err
+	}
+	if g.session && g.account.MustChangePassword {
+		return false, ErrPasswordChange
+	}
+	return g.isTenantAdmin(tenantSlug), nil
+}
+
 // Account returns the account of the caller, also when its password has to be changed first.
 func (c *Caller) Account(ctx context.Context) (Account, error) {
 	g, err := c.grant(ctx)
@@ -416,6 +1157,15 @@ type Identity struct {
 	ACMEOnly bool
 	// HasRules: limited to specific domain patterns and record types (Scope.Rules, F11).
 	HasRules bool
+	// HasViews: token restricts access to explicit views (Scope.Views, F19).
+	HasViews bool
+	// NoRecordGroups: token explicitly excludes all record groups (e.g. record_groups: [] or zone-scoped without all_record_groups).
+	NoRecordGroups bool
+}
+
+func (g *grant) noRecordGroups() bool {
+	return !g.session && !g.operator && !g.scope.AllRecordGroups &&
+		((g.scope.RecordGroups != nil && len(g.scope.RecordGroups) == 0) || (g.scope.RecordGroups == nil && !g.scope.AllZones))
 }
 
 // Identity returns who the caller is, also when its password has to be changed first.
@@ -424,7 +1174,14 @@ func (c *Caller) Identity(ctx context.Context) (Identity, error) {
 	if err != nil {
 		return Identity{}, err
 	}
-	return Identity{Account: g.account.public(), Session: g.session, ACMEOnly: g.scope.ACMEOnly, HasRules: len(g.scope.Rules) > 0}, nil
+	return Identity{
+		Account:        g.account.public(),
+		Session:        g.session,
+		ACMEOnly:       g.scope.ACMEOnly,
+		HasRules:       len(g.scope.Rules) > 0,
+		HasViews:       len(g.scope.Views) > 0,
+		NoRecordGroups: g.noRecordGroups(),
+	}, nil
 }
 
 // Edit returns an edit of the store with the author and the source of the caller. The store asks in its turn to write,
@@ -444,27 +1201,37 @@ func requestOf(item store.EditItem) Request {
 	k := item.Key
 	switch k.Kind {
 	case store.KindRRset:
-		return Request{Action: EditRecords, Zone: k.Zone, Name: k.Name, Type: k.Type}
+		return Request{Action: EditRecords, Zone: k.Zone, View: k.View, Name: k.Name, Type: k.Type}
 	case store.KindZone:
-		if item.Base.IsZero() && !item.Value.IsZero() {
-			return Request{Action: CreateZone, Zone: k.Zone}
+		if k.View != "" {
+			return Request{Action: ManageViews, Zone: k.Zone, View: k.View}
 		}
-		return Request{Action: ManageZone, Zone: k.Zone}
+		if item.Base.IsZero() && !item.Value.IsZero() {
+			return Request{Action: CreateZone, Zone: k.Zone, TenantID: store.ParseZoneData(item.Value.Data).TenantID}
+		}
+		if item.Value.IsZero() {
+			return Request{Action: ManageZone, Zone: k.Zone}
+		}
+		return Request{Action: ManageOptions, Zone: k.Zone}
 	case store.KindDNSSEC, store.KindDNSSECKey:
-		return Request{Action: ManageZone, Zone: k.Zone}
+		return Request{Action: ManageDNSSEC, Zone: k.Zone}
 	case store.KindTSIGKey:
 		return Request{Action: ManageTSIGKeys, Zone: k.Zone}
-	case store.KindAccount, store.KindPermission:
+	case store.KindAccount, store.KindPermission, store.KindScopedPermission, store.KindGroupPermission:
 		return Request{Action: ManageAccounts}
+	case store.KindTenant:
+		return Request{Action: ManageTenants}
+	case store.KindTenantMember:
+		return Request{Action: ManageTenantMembers, TenantID: k.ID}
 	case store.KindToken:
 		return Request{Action: OwnAccount, Account: k.Account}
 	case store.KindServer:
 		return Request{Action: ManageServer}
 	case store.KindRecordGroup:
-		if item.Base.IsZero() || item.Value.IsZero() {
-			return Request{Action: ManageRecordGroup, Group: k.ID}
+		if item.Base.IsZero() && !item.Value.IsZero() {
+			return Request{Action: ManageRecordGroup, Group: k.ID, TenantID: store.ParseRecordGroupData(item.Value.Data).TenantID}
 		}
-		return Request{Action: EditRecordGroup, Group: k.ID}
+		return Request{Action: ManageRecordGroup, Group: k.ID}
 	case store.KindGroupRRset:
 		return Request{Action: EditRecordGroup, Group: k.ID}
 	}

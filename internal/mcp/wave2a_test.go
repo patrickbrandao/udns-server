@@ -521,7 +521,7 @@ func TestAudit101MCPHasRulesViewsFindingOfAndZeroExpiresAt(t *testing.T) {
 		Field: "value",
 		Err:   store.ErrItemSize,
 	}
-	f1 := req.findingOf(z, hiddenExtra, true, 1)
+	f1 := req.findingOf(z, "", hiddenExtra, true, 1)
 	if f1.Detail != genericHidden || f1.Index != nil || f1.Name != nil || f1.Type != nil || f1.Field != nil {
 		t.Fatalf("MCP findingOf leaked hidden extra edit: %+v", f1)
 	}
@@ -536,7 +536,7 @@ func TestAudit101MCPHasRulesViewsFindingOfAndZeroExpiresAt(t *testing.T) {
 			Err:  dns.ErrTargetAlias,
 		},
 	}
-	f2 := req.findingOf(z, hiddenProbExtra, true, 1)
+	f2 := req.findingOf(z, "", hiddenProbExtra, true, 1)
 	if f2.Detail != genericHidden || f2.Index != nil || f2.Name != nil || f2.Type != nil || f2.Field != nil {
 		t.Fatalf("MCP findingOf leaked hidden problem on extra edit: %+v", f2)
 	}
@@ -547,12 +547,12 @@ func TestAudit101MCPHasRulesViewsFindingOfAndZeroExpiresAt(t *testing.T) {
 		Field: "value",
 		Err:   store.ErrItemSize,
 	}
-	f3 := req.findingOf(z, visibleExtra, true, 1)
+	f3 := req.findingOf(z, "", visibleExtra, true, 1)
 	if f3.Index != nil || f3.Name == nil || *f3.Name != "home" || f3.Type == nil || *f3.Type != "A" {
 		t.Fatalf("MCP findingOf on visible extra edit should omit Index and keep Name/Type: %+v", f3)
 	}
 
-	vr, err := x.viewResult(req, z, store.Result{Problems: []*store.ItemError{hiddenProbExtra}}, nil, 1)
+	vr, err := x.viewResult(req, z, "", store.Result{Problems: []*store.ItemError{hiddenProbExtra}}, nil, 1)
 	if err != nil {
 		t.Fatalf("MCP viewResult failed: %v", err)
 	}

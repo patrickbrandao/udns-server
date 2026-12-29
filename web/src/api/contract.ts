@@ -27,10 +27,14 @@ export interface AccessPage {
 }
 
 export interface Account {
+  /** Number of Record Groups visible to the caller (F19). */
+  accessible_group_count?: number;
   administrator: boolean;
   email: Untrusted | null;
   /** The password is temporary. */
   must_change_password: boolean;
+  /** Tenants the account belongs to and its role in each (F19). */
+  tenants?: MeTenant[];
   username: Untrusted;
 }
 
@@ -100,6 +104,8 @@ export interface BatchPage {
   items: Batch[];
   next_cursor: string | null;
 }
+
+export type CapabilityName = "manage_dnssec" | "manage_views" | "manage_transfers" | "manage_tsig" | "manage_groups_binding" | "manage_generate" | "manage_options";
 
 export interface CatalogGroupProfile {
   allow_notify?: NotifyACLRule[];
@@ -172,6 +178,8 @@ export interface Credentials {
   password: Sent;
   username: Sent;
 }
+
+export type DefaultViewRole = "viewer" | "editor" | "zone_admin";
 
 export interface DeleteChange {
   name: Sent;
@@ -322,6 +330,11 @@ export interface GroupConflictItem {
   type: string;
 }
 
+export interface GroupCreateConflictProblem extends Problem {
+  /** What is wrong, item by item; present with `name_in_use` or `limit_reached`. */
+  errors?: Finding[];
+}
+
 export interface GroupDeleteChange {
   name: Sent;
   op: "delete";
@@ -391,6 +404,27 @@ export interface GroupLinkResult {
   targets: GroupTargetOutcome[];
 }
 
+/** Explicit Record Group role assigned to an account (F19, specs/022). */
+export interface GroupPermission {
+  group: string;
+  role: GroupRole;
+  version: string;
+}
+
+export interface GroupPermissionConflict extends Problem {
+  /** The Record Group permission as it is now, or `null` when it does not exist. */
+  current: GroupPermission | null;
+}
+
+export interface GroupPermissionInput {
+  role: GroupRole;
+}
+
+export interface GroupPermissionPage {
+  items: GroupPermission[];
+  next_cursor: string | null;
+}
+
 export interface GroupPutChange {
   auto_hints?: boolean;
   comment?: Sent | null;
@@ -451,6 +485,8 @@ export interface GroupRRsetPutRequest {
   weights?: number[] | null;
 }
 
+export type GroupRole = "viewer" | "editor" | "group_admin";
+
 export interface GroupTargetInput {
   /** Optional named view identifier; omit or pass null for the zone default view. */
   view?: string | null;
@@ -495,6 +531,13 @@ export interface HistoryChange {
   type: string | null;
 }
 
+/** Summary of a Tenant membership of the current account (F19). */
+export interface MeTenant {
+  name: Untrusted;
+  role: TenantRole;
+  slug: string;
+}
+
 export interface NewBatch {
   /** At most one change for each set. Together, with the values before them, they have up to 1 MB. */
   changes: (PutChange | DeleteChange)[];
@@ -507,18 +550,34 @@ export interface NewCatalogMember {
   zone: Sent;
 }
 
+export interface NewTenant {
+  allowed_zone_suffixes?: Sent[] | null;
+  description?: Sent;
+  name: Sent;
+  quotas?: TenantQuotasInput;
+  slug: string;
+}
+
 export interface NewToken {
   acme_name: Sent | null;
   acme_only: boolean;
+  /** Grant access to all Record Groups visible to the account (F19). */
+  all_record_groups?: boolean;
+  /** Optional opt-in capability subset granted to the token (F19). */
+  capabilities?: CapabilityName[] | null;
   /** In the future, or `null` for no end. */
   expires_at: string | null;
   /** Unique among the tokens of the account. */
   name: Sent;
+  /** Optional explicit list of Record Group names accessible to the token (F19). */
+  record_groups?: string[] | null;
   /** At most the one of the account in each zone of the list. `acme_only` takes `editor`. */
   role: Role;
   /** Optional granular record rules restricting operations by domain pattern and record types (F11, mutually exclusive with `acme_only`). */
   rules?: UpdateRuleInput[] | null;
-  /** `null` for every zone of the account. A zone that the account does not see is refused with the same error as one that does not exist. */
+  /** Optional per-zone view restrictions (`@default` or named views; F19). */
+  views?: TokenZoneViewsInput[] | null;
+  /** `null` for every zone of the account, or a list of zones (may be empty when `record_groups` or `all_record_groups` is set). A zone that the account does not see is refused with the same error as one that does not exist. */
   zones: Sent[] | null;
 }
 
@@ -560,6 +619,8 @@ export interface NewZones {
   names: Sent[];
   /** Targets of the NS records. The first one is also the primary server of the SOA record. Required for primary zones. */
   nameservers?: Sent[];
+  /** Optional Tenant slug to assign the new zones to (F19). Required when called by a `tenant_admin`. */
+  tenant_id?: string | null;
   transfer?: ZoneTransferConfigInput | null;
 }
 
@@ -603,8 +664,15 @@ export interface PasswordChange {
 }
 
 export interface Permission {
+  /** Effective capability flags stored on this zone permission (F19). */
+  capabilities?: ZoneCapabilities;
+  /** Optional per-account record pattern restrictions for this zone (F19). */
+  record_rules?: UpdateRule[];
   role: ZoneRole;
   version: string;
+  /** Per-view roles when `views_mode` is `explicit` (`@default` and named views; F19). */
+  views?: ViewPermission[];
+  views_mode?: ViewsMode;
   zone: Untrusted;
 }
 
@@ -614,7 +682,14 @@ export interface PermissionConflict extends Problem {
 }
 
 export interface PermissionInput {
+  /** Optional custom capability flags (only for `editor` or `zone_admin`; omitted uses role defaults; F19). */
+  capabilities?: ZoneCapabilitiesInput | null;
+  /** Optional per-account record pattern restrictions for this zone (F19). */
+  record_rules?: UpdateRuleInput[] | null;
   role: ZoneRole;
+  /** Per-view roles when `views_mode` is `explicit` (`@default` and named views; F19). */
+  views?: ViewPermissionInput[] | null;
+  views_mode?: ViewsMode;
 }
 
 export interface PermissionPage {
@@ -651,7 +726,7 @@ export interface Problem {
 }
 
 /** Stable code for programs. x-problem-codes has the meaning of each one. */
-export type ProblemCode = "malformed_request" | "invalid_cursor" | "authentication_required" | "invalid_token" | "invalid_credentials" | "wrong_account" | "forbidden" | "credential_not_accepted" | "password_change_required" | "forged_request" | "insecure_connection" | "not_found" | "route_not_found" | "method_not_allowed" | "zone_exists" | "user_exists" | "name_in_use" | "limit_reached" | "last_administrator" | "own_server" | "dnssec_wrong_state" | "dnssec_waiting" | "not_enough_memory" | "secret_missing" | "log_unavailable" | "zone_read_only" | "group_in_use" | "duplicate_record_group" | "version_conflict" | "body_too_large" | "unsupported_media_type" | "invalid_request" | "invalid_zone" | "group_apex_ns_forbidden" | "group_merge_singleton" | "too_many_record_groups" | "version_required" | "rate_limited" | "too_many_attempts" | "internal_error" | "result_unknown" | "not_ready" | "overloaded" | "storage_unavailable" | "storage_full" | "writes_stopped";
+export type ProblemCode = "malformed_request" | "invalid_cursor" | "authentication_required" | "invalid_token" | "invalid_credentials" | "wrong_account" | "forbidden" | "credential_not_accepted" | "password_change_required" | "forged_request" | "insecure_connection" | "view_access_denied" | "zone_suffix_forbidden" | "not_found" | "route_not_found" | "method_not_allowed" | "zone_exists" | "user_exists" | "name_in_use" | "limit_reached" | "last_administrator" | "own_server" | "dnssec_wrong_state" | "dnssec_waiting" | "not_enough_memory" | "secret_missing" | "log_unavailable" | "zone_read_only" | "group_in_use" | "duplicate_record_group" | "quota_exceeded" | "tenant_in_use" | "version_conflict" | "body_too_large" | "unsupported_media_type" | "invalid_request" | "invalid_zone" | "group_apex_ns_forbidden" | "group_merge_singleton" | "too_many_record_groups" | "version_required" | "rate_limited" | "too_many_attempts" | "internal_error" | "result_unknown" | "not_ready" | "overloaded" | "storage_unavailable" | "storage_full" | "writes_stopped";
 
 export interface ProblemWithErrors extends Problem {
   /** What is wrong, item by item and field by field; the first 1000. */
@@ -799,6 +874,8 @@ export interface RecordGroup {
   inactive_rrset_count: number;
   name: string;
   rrset_count: number;
+  /** Optional Tenant slug owning this Record Group, or `null` for global groups (F19). */
+  tenant_id?: string | null;
   updated_at: string;
   /** Version of the Record Group metadata; sent in `If-Match` on metadata update and delete. */
   version: string;
@@ -815,6 +892,8 @@ export interface RecordGroupCreateRequest {
   description?: Sent;
   disabled?: boolean;
   name: string;
+  /** Optional Tenant slug to assign the new Record Group to (F19). Required when called by a `tenant_admin`. */
+  tenant_id?: string | null;
 }
 
 export interface RecordGroupPage {
@@ -826,6 +905,8 @@ export interface RecordGroupUpdateRequest {
   allow_apex_ns?: boolean;
   description?: Sent;
   disabled?: boolean;
+  /** Optional Tenant slug assignment (Global Administrator only; empty string or null clears; F19). */
+  tenant_id?: Sent | null;
 }
 
 /** All the sets that a batch changed. */
@@ -855,7 +936,7 @@ export type RestoreTarget = RestoreRRset | RestoreBatch | RestoreInstant;
 /** The value from before the batch, or the one that the batch wrote, for what lost to another change. */
 export type RestoreValue = "before" | "after";
 
-export type Role = "administrator" | "editor" | "viewer";
+export type Role = "administrator" | "zone_admin" | "editor" | "viewer";
 
 export interface Server {
   /** Where the others reach it, with the port. */
@@ -935,20 +1016,100 @@ export interface SwitchConflict extends Problem {
 /** `waiting`: the first copy is not complete, and the server does not answer queries. `synchronized`: it has the same as all the others. `delayed`: connected, with batches to receive or to send. `partial`: without connection to some servers. `isolated`: without connection to any. */
 export type SyncState = "waiting" | "synchronized" | "delayed" | "partial" | "isolated";
 
+/** Multi-tenant workspace with quotas, allowed zone suffixes, and live resource counts (F19). */
+export interface Tenant {
+  /** Optional DNS suffixes that `tenant_admin` members are restricted to when creating zones (empty means unrestricted). */
+  allowed_zone_suffixes: Untrusted[];
+  created_at: string;
+  description: Untrusted;
+  member_count: number;
+  name: Untrusted;
+  quotas: TenantQuotas;
+  record_group_count: number;
+  rrset_count: number;
+  slug: string;
+  version: string;
+  zone_count: number;
+}
+
+export interface TenantConflict extends Problem {
+  current: Tenant;
+}
+
+/** Membership of an account inside a Tenant (F19). */
+export interface TenantMember {
+  role: TenantRole;
+  tenant: string;
+  username: Untrusted;
+  version: string;
+}
+
+export interface TenantMemberConflict extends Problem {
+  /** The Tenant membership as it is now, or `null` when it does not exist. */
+  current: TenantMember | null;
+}
+
+export interface TenantMemberInput {
+  role: TenantRole;
+}
+
+export interface TenantMemberPage {
+  items: TenantMember[];
+  next_cursor: string | null;
+}
+
+export interface TenantPage {
+  items: Tenant[];
+  next_cursor: string | null;
+}
+
+/** Resource quotas configured on a Tenant (`0` means unlimited). */
+export interface TenantQuotas {
+  max_record_groups: number;
+  max_rrsets: number;
+  max_views_per_zone: number;
+  max_zones: number;
+}
+
+/** Input for Tenant resource quotas (`0` means unlimited). */
+export interface TenantQuotasInput {
+  max_record_groups?: number;
+  max_rrsets?: number;
+  max_views_per_zone?: number;
+  max_zones?: number;
+}
+
+export type TenantRole = "tenant_viewer" | "tenant_editor" | "tenant_admin";
+
+export interface TenantUpdate {
+  allowed_zone_suffixes?: Sent[] | null;
+  description?: Sent;
+  name: Sent;
+  quotas?: TenantQuotasInput;
+}
+
 export interface Token {
   acme_name: Untrusted | null;
   /** It only reads and changes the TXT records of `_acme-challenge`. */
   acme_only: boolean;
+  /** Whether the token reaches all Record Groups visible to the account (F19). */
+  all_record_groups?: boolean;
+  /** Optional opt-in capability subset granted to the token (F19). */
+  capabilities?: CapabilityName[] | null;
   created_at: string;
   expires_at: string | null;
   id: string;
   /** Last use in this server since it started, or `null`. */
   last_used_at: string | null;
   name: Untrusted;
+  /** Optional explicit list of Record Group names accessible to the token (F19). */
+  record_groups?: string[] | null;
   role: Role;
   /** Optional granular record rules restricting operations by domain pattern and record types (F11, mutually exclusive with `acme_only`). */
   rules?: UpdateRule[] | null;
   version: string;
+  /** Optional per-zone view restrictions (`@default` or named views; F19). */
+  views?: TokenZoneViews[] | null;
   /** The zones that it reaches, or `null` for every zone of the account, also the ones to come. */
   zones: Untrusted[] | null;
 }
@@ -960,6 +1121,18 @@ export interface TokenConflict extends Problem {
 export interface TokenPage {
   items: Token[];
   next_cursor: string | null;
+}
+
+/** Allowed views of one zone in a Token scope (F19). */
+export interface TokenZoneViews {
+  views: string[];
+  zone: Untrusted;
+}
+
+/** Input restricting a Token to specific views of one zone (F19). */
+export interface TokenZoneViewsInput {
+  views: string[];
+  zone: Sent;
 }
 
 export interface TransferACLRule {
@@ -1119,6 +1292,20 @@ export interface ViewList {
   items: View[];
 }
 
+/** Per-view role entry in an explicit-views zone permission (F19). */
+export interface ViewPermission {
+  role: ViewRole;
+  view: string;
+}
+
+/** Input for a per-view role entry in an explicit-views zone permission (F19). */
+export interface ViewPermissionInput {
+  role: ViewRole;
+  view: string;
+}
+
+export type ViewRole = "none" | "viewer" | "editor";
+
 export interface ViewUpdate {
   /** ISO 3166-1 alpha-2 country codes matched via the local GeoIP database. At least one network or country is required. */
   countries?: string[];
@@ -1130,6 +1317,8 @@ export interface ViewUpdate {
   /** Ordered list of Record Group names attached specifically to this named view (up to 32; empty array or null detaches all; omit to preserve existing; F18). */
   record_groups?: string[] | null;
 }
+
+export type ViewsMode = "all" | "explicit";
 
 export interface WaitingProblem extends Problem {
   /** When the action starts to apply, or `null` while the wait for it has not begun: the zone is still being signed. Only with the code `dnssec_waiting`. */
@@ -1143,14 +1332,20 @@ export interface Warning {
 }
 
 export interface Zone {
+  /** Named views of this zone visible to the caller (F19). */
+  accessible_views?: string[];
   /** Target zone mirrored by this Zone Alias, or null when not an alias (F11). */
   alias_of?: Untrusted | null;
   /** Dynamic PTR synthesis settings for unsigned reverse zones, or null (F11). */
   auto_ptr?: AutoPTRConfig | null;
+  /** Effective fine-grained capabilities of the caller on this zone (F19). */
+  capabilities?: ZoneCapabilities;
   /** Optional per-zone override for local zone isolation (F16). Null inherits server dns.confine_to_zone. */
   confine_to_zone?: boolean | null;
   /** Version of the newest change of anything in the zone. It is what a restoration sends in `If-Match`. */
   content_version: string;
+  /** Effective role of the caller in the default view (`@default`), or `null` when only named views are accessible (F19). */
+  default_view_role?: DefaultViewRole | null;
   /** Whether this zone is administratively disabled from answering DNS queries (F10, default false). */
   disabled?: boolean;
   dnssec: DnssecState;
@@ -1177,6 +1372,8 @@ export interface Zone {
   stale_challenges: Untrusted[];
   /** Template zone supplying default records for this zone, or null (F11). */
   template?: Untrusted | null;
+  /** Optional Tenant slug owning this zone, or `null` for global zones (F19). */
+  tenant_id?: string | null;
   transfer?: ZoneTransferConfig | null;
   /** When anything in the zone last changed. */
   updated_at: string;
@@ -1184,8 +1381,35 @@ export interface Zone {
   version: string;
 }
 
+/** Fine-grained administrative capabilities on a zone (F19, specs/022). */
+export interface ZoneCapabilities {
+  manage_dnssec: boolean;
+  manage_generate: boolean;
+  manage_groups_binding: boolean;
+  manage_options: boolean;
+  manage_transfers: boolean;
+  manage_tsig: boolean;
+  manage_views: boolean;
+}
+
+/** Input for fine-grained administrative capabilities on a zone (F19, specs/022). */
+export interface ZoneCapabilitiesInput {
+  manage_dnssec?: boolean;
+  manage_generate?: boolean;
+  manage_groups_binding?: boolean;
+  manage_options?: boolean;
+  manage_transfers?: boolean;
+  manage_tsig?: boolean;
+  manage_views?: boolean;
+}
+
 export interface ZoneConflict extends Problem {
   current: Zone;
+}
+
+export interface ZoneCreateConflict extends Problem {
+  /** What is wrong, item by item; present with `zone_exists`. */
+  errors?: Finding[];
 }
 
 export interface ZoneEcsChange {
@@ -1210,6 +1434,8 @@ export interface ZoneOptionsChange {
   report_channel?: Sent | null;
   /** Active primary template zone supplying default records (F11). Requires read access to the target zone; empty string or null clears the template. */
   template?: Sent | null;
+  /** Optional Tenant slug assignment for this zone (Global Administrator only; empty string or null clears; F19). */
+  tenant_id?: Sent | null;
 }
 
 export interface ZonePage {
@@ -1217,7 +1443,7 @@ export interface ZonePage {
   next_cursor: string | null;
 }
 
-export type ZoneRole = "editor" | "viewer";
+export type ZoneRole = "none" | "viewer" | "editor" | "zone_admin";
 
 export interface ZoneSwitchChange {
   enabled: boolean;

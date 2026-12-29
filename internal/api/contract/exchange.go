@@ -35,7 +35,9 @@ type Actor struct {
 // Refusal returns the status and the code that an operation answers to somebody who may not do it, or
 // zero and "" when the role and the credential allow it. Whatever else is wrong in the request comes after.
 func (o *Operation) Refusal(a Actor) (status int, code string) {
-	inZone := strings.HasPrefix(o.Path, "/zones/{zone}")
+	inScoped := strings.HasPrefix(o.Path, "/zones/{zone}") ||
+		strings.HasPrefix(o.Path, "/record-groups/{group}") ||
+		(o.Path == "/tenants/{tenant}" && o.Method == http.MethodGet)
 	switch {
 	case o.MinimumRole == None:
 		return 0, ""
@@ -47,9 +49,9 @@ func (o *Operation) Refusal(a Actor) (status int, code string) {
 		a.Credential == TokenCredential && !o.Token,
 		a.Credential == AcmeTokenCredential && !o.AcmeToken:
 		return http.StatusForbidden, "credential_not_accepted"
-	case o.MinimumRole == Any, o.MinimumRole == Viewer && !inZone: // the list of zones, of those that each one sees
+	case o.MinimumRole == Any, o.MinimumRole == Viewer && !inScoped: // list of zones, groups, or tenants visible to caller
 		return 0, ""
-	case inZone && slices.Index(roles, a.Role) < slices.Index(roles, Viewer):
+	case inScoped && slices.Index(roles, a.Role) < slices.Index(roles, Viewer):
 		return http.StatusNotFound, "not_found"
 	case slices.Index(roles, a.Role) < slices.Index(roles, o.MinimumRole):
 		return http.StatusForbidden, "forbidden"

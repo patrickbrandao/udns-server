@@ -26,7 +26,7 @@ export const statusOf = (code: ProblemCode): number => codes[code].status;
 
 const isCode = (code: string): code is ProblemCode => Object.hasOwn(codes, code);
 
-/** Human-readable English explanations for Record Group problem codes (specs/021). */
+/** Human-readable English explanations for Record Group and Multi-Tenancy problem codes (specs/021, specs/022). */
 export const problemMessages: Partial<Record<ProblemCode, string>> = {
   group_in_use: "This record group is still attached to one or more zones or views.",
   duplicate_record_group: "This record group is already attached to the target zone or view.",
@@ -34,6 +34,12 @@ export const problemMessages: Partial<Record<ProblemCode, string>> = {
     "Apex NS records (@ NS) are not allowed unless Allow apex NS is enabled in group settings.",
   group_merge_singleton: "Merge cannot be enabled on singleton record types (CNAME, DNAME, SOA).",
   too_many_record_groups: "A zone or named view can have at most 32 attached record groups.",
+  view_access_denied:
+    "Your account or token has access to specific named views of this zone, not the default view.",
+  zone_suffix_forbidden:
+    "This zone name does not match any allowed suffix configured on the target tenant.",
+  quota_exceeded: "This operation would exceed a resource quota configured on the tenant.",
+  tenant_in_use: "This tenant still has assigned zones, record groups, or members.",
 };
 
 /** Default English explanation for a contract problem code, when one is defined. */

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
@@ -35,17 +36,22 @@ func viewRules(rules []auth.Rule) []ruleView {
 }
 
 // readRules reads and validates the optional granular rules field of NewToken or NewTsigKey (F11, D-0057).
-// When singleZone is non-nil (TSIG key), every rule pattern must fall within that zone.
 func readRules(f *form, acmeOnly bool, singleZone *dns.Name) []auth.Rule {
-	if !f.has("rules") {
+	return readRulesField(f, "rules", acmeOnly, singleZone)
+}
+
+// readRulesField reads and validates an optional array of UpdateRuleInput from fieldName.
+// When singleZone is non-nil, every rule pattern must fall within that zone.
+func readRulesField(f *form, fieldName string, acmeOnly bool, singleZone *dns.Name) []auth.Rule {
+	if !f.has(fieldName) {
 		return nil
 	}
-	if f.fields["rules"].Kind() == 'n' {
+	if f.fields[fieldName].Kind() == 'n' {
 		return nil
 	}
-	ruleForms := f.objects("rules", auth.MaxRules)
+	ruleForms := f.objects(fieldName, auth.MaxRules)
 	if acmeOnly {
-		f.fail("rules", "Cannot be combined with acme_only.")
+		f.fail(fieldName, "Cannot be combined with acme_only.")
 		return nil
 	}
 	out := make([]auth.Rule, 0, len(ruleForms))
@@ -94,29 +100,66 @@ func readRules(f *form, acmeOnly bool, singleZone *dns.Name) []auth.Rule {
 	return out
 }
 
+// tokenZoneViewsView is the schema TokenZoneViews of the contract (F19).
+type tokenZoneViewsView struct {
+	Zone  string   `json:"zone"`
+	Views []string `json:"views"`
+}
+
 // tokenView is the schema Token of the contract.
 type tokenView struct {
-	ID         string     `json:"id"`
-	Name       string     `json:"name"`
-	Role       string     `json:"role"`
-	Zones      []string   `json:"zones"` // null is all of them
-	ACMEOnly   bool       `json:"acme_only"`
-	ACMEName   *string    `json:"acme_name"`
-	Rules      []ruleView `json:"rules,omitempty"`
-	CreatedAt  time.Time  `json:"created_at"`
-	ExpiresAt  *time.Time `json:"expires_at"`
-	LastUsedAt *time.Time `json:"last_used_at"`
-	Version    string     `json:"version"`
+	ID              string               `json:"id"`
+	Name            string               `json:"name"`
+	Role            string               `json:"role"`
+	Zones           []string             `json:"zones"` // null is all of them
+	Views           []tokenZoneViewsView `json:"views,omitempty"`
+	AllRecordGroups bool                 `json:"all_record_groups,omitempty"`
+	RecordGroups    []string             `json:"record_groups,omitempty"`
+	Capabilities    []string             `json:"capabilities,omitempty"`
+	ACMEOnly        bool                 `json:"acme_only"`
+	ACMEName        *string              `json:"acme_name"`
+	Rules           []ruleView           `json:"rules,omitempty"`
+	CreatedAt       time.Time            `json:"created_at"`
+	ExpiresAt       *time.Time           `json:"expires_at"`
+	LastUsedAt      *time.Time           `json:"last_used_at"`
+	Version         string               `json:"version"`
 }
 
 func viewToken(t auth.Token) any {
-	v := tokenView{ID: t.ID, Name: t.Name, Role: string(t.Scope.Role), ACMEOnly: t.Scope.ACMEOnly, Rules: viewRules(t.Scope.Rules),
-		CreatedAt: t.Created.UTC(), ExpiresAt: instantOrNull(t.Expires), LastUsedAt: instantOrNull(t.LastUsed), Version: t.Version.String()}
+	v := tokenView{
+		ID:              t.ID,
+		Name:            t.Name,
+		Role:            string(t.Scope.Role),
+		AllRecordGroups: t.Scope.AllRecordGroups,
+		ACMEOnly:        t.Scope.ACMEOnly,
+		Rules:           viewRules(t.Scope.Rules),
+		CreatedAt:       t.Created.UTC(),
+		ExpiresAt:       instantOrNull(t.Expires),
+		LastUsedAt:      instantOrNull(t.LastUsed),
+		Version:         t.Version.String(),
+	}
 	if !t.Scope.AllZones {
 		v.Zones = make([]string, 0, len(t.Scope.Zones))
 		for _, zone := range t.Scope.Zones {
 			v.Zones = append(v.Zones, nameText(zone))
 		}
+	}
+	if len(t.Scope.Views) > 0 {
+		v.Views = make([]tokenZoneViewsView, 0, len(t.Scope.Views))
+		for z, vs := range t.Scope.Views {
+			sorted := slices.Clone(vs)
+			slices.Sort(sorted)
+			v.Views = append(v.Views, tokenZoneViewsView{Zone: nameText(z), Views: sorted})
+		}
+		slices.SortFunc(v.Views, func(a, b tokenZoneViewsView) int {
+			return strings.Compare(a.Zone, b.Zone)
+		})
+	}
+	if len(t.Scope.RecordGroups) > 0 {
+		v.RecordGroups = slices.Clone(t.Scope.RecordGroups)
+	}
+	if len(t.Scope.Capabilities) > 0 {
+		v.Capabilities = slices.Clone(t.Scope.Capabilities)
 	}
 	if t.Scope.ACMEOnly && !t.Scope.ACMEName.IsRoot() {
 		name := nameText(t.Scope.ACMEName)
@@ -149,16 +192,95 @@ func (a *API) createToken(r *request) (reply, error) {
 		return reply{}, err
 	}
 	n := auth.NewToken{Name: f.text("name", maxTyped)}
-	n.Scope.Role = auth.Role(f.word("role", string(auth.Administrator), string(auth.Editor), string(auth.Viewer)))
+	n.Scope.Role = auth.Role(f.word("role", string(auth.Administrator), string(auth.ZoneAdmin), string(auth.Editor), string(auth.Viewer)))
 	n.Scope.AllZones = f.orNull("zones", func() {
-		for i, text := range f.texts("zones", maxPage) {
-			zone, ok := readName(text)
+		raw := f.optionalTexts("zones", maxPage)
+		for i, item := range raw {
+			if !item.ok {
+				continue
+			}
+			zone, ok := readName(item.value)
 			if !ok {
 				f.item("zones", i, sentence(auth.ErrNoZone))
 			}
 			n.Scope.Zones = append(n.Scope.Zones, zone)
 		}
 	})
+	if f.has("views") && f.fields["views"].Kind() != 'n' {
+		objs := f.objects("views", maxPage)
+		n.Scope.Views = make(map[dns.Name][]string, len(objs))
+		for i, obj := range objs {
+			idx := i
+			var z dns.Name
+			beforeZ := len(obj.findings)
+			if rawZ := obj.text("zone", maxNameText); len(obj.findings) == beforeZ {
+				var ok bool
+				if z, ok = readName(rawZ); !ok {
+					obj.fail("zone", "%s", sentence(auth.ErrNoZone))
+				}
+			}
+			beforeV := len(obj.findings)
+			rawViews := obj.texts("views", 33)
+			var parsedViews []string
+			if len(obj.findings) == beforeV {
+				for _, vk := range rawViews {
+					if vk != auth.DefaultViewKey && !store.ValidViewName(vk) {
+						obj.fail("views", "%s", sentence(auth.ErrViewName))
+					} else if !slices.Contains(parsedViews, vk) {
+						parsedViews = append(parsedViews, vk)
+					}
+				}
+			}
+			for _, fd := range obj.all() {
+				fd.Index = &idx
+				f.findings = append(f.findings, fd)
+			}
+			if len(obj.findings) == 0 && !z.IsRoot() {
+				zl := z.Lower()
+				if _, dup := n.Scope.Views[zl]; dup {
+					fd := fieldFinding("views", "Duplicate zone entry in views.")
+					fd.Index = &idx
+					f.findings = append(f.findings, fd)
+					continue
+				}
+				n.Scope.Views[zl] = parsedViews
+			}
+		}
+	}
+	if f.has("all_record_groups") {
+		n.Scope.AllRecordGroups = f.boolean("all_record_groups")
+	}
+	if f.has("record_groups") && f.fields["record_groups"].Kind() != 'n' {
+		raw := f.optionalTexts("record_groups", maxPage)
+		n.Scope.RecordGroups = make([]string, 0, len(raw))
+		for i, item := range raw {
+			if !item.ok {
+				continue
+			}
+			if !dns.ValidRecordGroupName(item.value) {
+				f.item("record_groups", i, sentence(auth.ErrGroupName))
+				continue
+			}
+			if !slices.Contains(n.Scope.RecordGroups, item.value) {
+				n.Scope.RecordGroups = append(n.Scope.RecordGroups, item.value)
+			}
+		}
+	}
+	if f.has("capabilities") && f.fields["capabilities"].Kind() != 'n' {
+		raw := f.optionalTexts("capabilities", 32)
+		for i, item := range raw {
+			if !item.ok {
+				continue
+			}
+			if !auth.ValidCapabilityName(item.value) {
+				f.item("capabilities", i, sentence(auth.ErrCapability))
+				continue
+			}
+			if !slices.Contains(n.Scope.Capabilities, item.value) {
+				n.Scope.Capabilities = append(n.Scope.Capabilities, item.value)
+			}
+		}
+	}
 	n.Scope.ACMEOnly = f.boolean("acme_only")
 	f.orNull("acme_name", func() {
 		var ok bool
@@ -190,7 +312,8 @@ func (a *API) createToken(r *request) (reply, error) {
 		return reply{}, err
 	}
 	a.security(r, ulog.LevelInfo, "token created", ulog.String("id", t.ID), ulog.String("label", t.Name), ulog.String("role", string(t.Scope.Role)))
-	a.audit(r, "token.create", t.ID, fmt.Sprintf("name=%s role=%s acme_only=%t rules=%d", t.Name, t.Scope.Role, t.Scope.ACMEOnly, len(t.Scope.Rules)))
+	a.audit(r, "token.create", t.ID, fmt.Sprintf("name=%s role=%s acme_only=%t rules=%d views=%d groups=%d",
+		t.Name, t.Scope.Role, t.Scope.ACMEOnly, len(t.Scope.Rules), len(t.Scope.Views), len(t.Scope.RecordGroups)))
 	return reply{status: http.StatusCreated, body: map[string]any{"token": viewToken(t), "secret": value.Reveal()}}, nil
 }
 

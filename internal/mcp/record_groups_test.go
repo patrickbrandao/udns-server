@@ -130,7 +130,14 @@ func TestMCPRecordGroupsLifecycleAndIsolation(t *testing.T) {
 		t.Fatalf("missing batch id: %s", applied.text)
 	}
 
-	// 4. List group records with filter.
+	// 4. F19: without explicit group permission, non-admin viewer/editor receive not_found (anti-oracle).
+	if hidden := x.callTool(viewerTok, "get_record_group", map[string]any{"name": "web-tier"}); !hidden.isError || hidden.errCode != "not_found" {
+		t.Fatalf("viewer without group permission expected not_found, got %v %q", hidden.isError, hidden.errCode)
+	}
+	x.setGroupPermission("viewer", "web-tier", auth.GroupViewer)
+	x.setGroupPermission("editor", "web-tier", auth.GroupViewer)
+
+	// List group records with filter.
 	recs := x.callTool(viewerTok, "list_group_records", map[string]any{"name": "web-tier", "type": "A", "search": "www"})
 	if recs.isError {
 		t.Fatalf("list_group_records failed: %s", recs.text)
@@ -167,10 +174,13 @@ func TestMCPRecordGroupsLifecycleAndIsolation(t *testing.T) {
 		t.Fatalf("admin attach secret.example failed: %s", okSec.text)
 	}
 
-	// Cross-tenant isolation: viewer calling get_record_group sees zone_count=2 but ONLY visible.example in zones!
+	// Cross-tenant isolation: viewer calling get_record_group sees zone_count=1 and ONLY visible.example in zones!
 	vGrp := x.callTool(viewerTok, "get_record_group", map[string]any{"name": "web-tier"})
 	if vGrp.isError {
 		t.Fatalf("viewer get_record_group failed: %s", vGrp.text)
+	}
+	if zc, _ := vGrp.data["zone_count"].(float64); int(zc) != 1 {
+		t.Fatalf("viewer get_record_group zone_count = %v, want 1 (cross-tenant count leak: %s)", vGrp.data["zone_count"], vGrp.text)
 	}
 	if strings.Contains(vGrp.text, "secret.example") {
 		t.Fatalf("cross-tenant leak in MCP get_record_group: %s", vGrp.text)
@@ -339,6 +349,7 @@ func TestMCPRecordGroupTruncationAndAtomicity(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	x.setGroupPermission("editor", "big-mcp-grp", auth.GroupViewer)
 	br, err := x.store.CommitGroupRRsets(t.Context(), store.GroupBatchRequest{
 		Author: "test", Source: store.SourceCLI, Group: "big-mcp-grp",
 		Edits: []store.GroupRRsetEdit{{Owner: "www", Type: dns.TypeA, TTL: 300, Records: []string{"192.0.2.1"}}},
@@ -430,7 +441,7 @@ func TestMCPRecordGroupTruncationAndAtomicity(t *testing.T) {
 		t.Fatalf("len(zones) = %d, want %d", len(zs), maxFindings)
 	}
 
-	res, err := x.viewGroupBatchResult("big-mcp-grp", store.GroupBatchResult{
+	res, err := x.viewGroupBatchResult(nil, "big-mcp-grp", store.GroupBatchResult{
 		Result:             store.Result{Version: br.Version},
 		ImpactedZonesCount: total,
 		ImpactedZones:      impacts,

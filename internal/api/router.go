@@ -78,8 +78,13 @@ type route struct {
 	// answers 404 for the zones that the caller does not see.
 	path string
 	// role is the least one: in the zone, or of the whole server. "" is any account.
-	role        auth.Role
-	credentials credentials
+	role auth.Role
+	// action optionally selects a fine-grained F19 auth.Action checked in findZone / findRecordGroup.
+	action auth.Action
+	// tenantAdminAllowed permits tenant_admin accounts past the pre-query global-admin gate
+	// so handlers can enforce strict tenant-scoped access (specs/022 §2, D-0070).
+	tenantAdminAllowed bool
+	credentials        credentials
 	// temporary: open to a session whose password has to be changed.
 	temporary bool
 	// quiet: asked by the page by itself, so it does not keep the session alive.
@@ -104,6 +109,14 @@ func (t *route) ofRecordGroup() bool {
 	return t.path == "/record-groups" || strings.HasPrefix(t.path, "/record-groups/")
 }
 
+func (t *route) ofRecordGroupItem() bool {
+	return t.path == "/record-groups/{group}" || strings.HasPrefix(t.path, "/record-groups/{group}/")
+}
+
+func (t *route) ofTenantItem() bool {
+	return t.path == "/tenants/{tenant}" && t.method == http.MethodGet
+}
+
 // request is a request on its way through the base. A handler finds in it only what was checked.
 type request struct {
 	// Never replaced: the goroutines of the database go on reading it for a while.
@@ -124,8 +137,9 @@ type request struct {
 	caller        *auth.Caller
 	identity      auth.Identity
 	accessAccount string // set by POST /session on successful sign-in for access_log
-	// zone and role are the ones of an operation on a zone.
+	// zone, view, and role are the ones of an operation on a zone.
 	zone dns.Name
+	view string
 	role auth.Role
 
 	// base is the version of If-Match; zero with create, which is If-None-Match: *.
@@ -449,28 +463,79 @@ func (a *API) authorize(r *request) error {
 	if t.ofZone() {
 		return a.findZone(r)
 	}
+	if t.ofRecordGroupItem() {
+		return a.findRecordGroup(r)
+	}
 	if t.ofRecordGroup() {
-		switch t.role {
-		case auth.Viewer:
+		if t.role == auth.Viewer {
 			return r.caller.Check(r, auth.Request{Action: auth.ReadRecordGroup})
-		case auth.Editor:
-			ok, err := r.caller.HasAnyZoneRole(r, auth.Editor)
+		}
+		if t.tenantAdminAllowed {
+			ok, err := r.caller.IsAnyTenantAdmin(r)
 			if err != nil {
 				return err
 			}
-			if !ok {
-				return auth.ErrForbidden
+			if ok {
+				return nil
 			}
-			return nil
-		case auth.Administrator:
-			return r.caller.Check(r, auth.Request{Action: auth.ManageRecordGroup})
 		}
+		return r.caller.Check(r, auth.Request{Action: auth.ManageRecordGroup})
 	}
-	// Each one sees the list of its own zones: anybody who signed in has the role of viewer, for that.
+	if t.ofTenantItem() {
+		if r.identity.HasRules {
+			return newProblem("forbidden", "A token restricted by granular rules cannot perform this operation.")
+		}
+		slug := r.params[0]
+		if !store.ValidTenantSlug(slug) {
+			return notFound()
+		}
+		if _, _, err := a.Auth.Tenant(r, r.caller, slug); err != nil {
+			return err
+		}
+		return nil
+	}
+	// Each one sees the list of its own zones or tenants: anybody who signed in has the role of viewer, for that.
 	if t.role == "" || t.role == auth.Viewer {
 		return nil
 	}
+	if t.tenantAdminAllowed {
+		ok, err := r.caller.IsAnyTenantAdmin(r)
+		if err != nil {
+			return err
+		}
+		if ok {
+			return nil
+		}
+	}
 	return r.caller.Check(r, auth.Request{Action: auth.ManageServer})
+}
+
+// findRecordGroup checks anti-oracle group visibility (404 when hidden or missing) and required group action.
+func (a *API) findRecordGroup(r *request) error {
+	group := r.params[0]
+	if !dns.ValidRecordGroupName(group) {
+		return notFound()
+	}
+	if err := r.caller.Check(r, auth.Request{Action: auth.ReadRecordGroup, Group: group}); err != nil {
+		return err
+	}
+	if _, ok := a.Store.RecordGroup(group); !ok {
+		return notFound()
+	}
+	switch r.route.action {
+	case auth.EditRecordGroup, auth.ManageRecordGroup:
+		return r.caller.Check(r, auth.Request{Action: r.route.action, Group: group})
+	}
+	if r.route.role == auth.Editor {
+		ok, err := r.caller.HasAnyZoneRole(r, auth.Editor)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return auth.ErrForbidden
+		}
+	}
+	return nil
 }
 
 // findZone finds the zone of the path, which is the first parameter. One that does not exist, one that the caller
@@ -490,7 +555,28 @@ func (a *API) findZone(r *request) error {
 	if _, err := a.Store.Item(r, store.ZoneKey(zone)); err != nil {
 		return err
 	}
-	if !role.AtLeast(r.route.role) {
+	if role != auth.Administrator {
+		views, err := a.Store.ListViews(r, zone)
+		if err != nil {
+			return err
+		}
+		names := make([]string, len(views))
+		for i, v := range views {
+			names[i] = v.View
+		}
+		visible, _, _, _, err := r.caller.ZoneSummary(r, zone, names)
+		if err != nil {
+			return err
+		}
+		if !visible {
+			return notFound()
+		}
+	}
+	if r.route.action != 0 {
+		if err := r.caller.Check(r, auth.Request{Action: r.route.action, Zone: zone}); err != nil {
+			return err
+		}
+	} else if !role.AtLeast(r.route.role) {
 		return newProblem("forbidden", "Your role in this zone does not allow this.")
 	}
 	r.zone, r.role = zone.Lower(), role

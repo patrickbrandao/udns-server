@@ -63,6 +63,7 @@ import type {
   ViewUpdate,
   Zone,
   ZoneEcsChange,
+  ZoneRole,
   ZoneKind,
   ZoneOptionsChange,
   ZoneSwitchChange,
@@ -266,7 +267,8 @@ function hasAnyZoneEditor(user: StoredUser): boolean {
 
 function roleIn(user: StoredUser, zone: string): Role | undefined {
   if (user.administrator) return "administrator";
-  return user.permissions.find((p) => p.zone === zone)?.role;
+  const r = user.permissions.find((p) => p.zone === zone)?.role;
+  return r === undefined || r === "none" ? undefined : r;
 }
 
 function visibleZone(user: StoredUser, name: string | undefined): StoredZone {
@@ -1650,7 +1652,7 @@ function isInside(name: string, zoneNames: string[]): boolean {
   return zoneNames.some((zone) => relative(full, zone) !== undefined);
 }
 
-const rank: Record<Role, number> = { viewer: 0, editor: 1, administrator: 2 };
+const rank: Record<Role, number> = { viewer: 0, editor: 1, zone_admin: 2, administrator: 3 };
 
 function tokens(ctx: Context, user: StoredUser, id?: string) {
   if (ctx.method === "GET") return paginate(user.tokens, ctx);
@@ -1679,8 +1681,13 @@ function tokens(ctx: Context, user: StoredUser, id?: string) {
     body.zones === null
       ? [user.administrator ? ("administrator" as const) : undefined]
       : body.zones.map((z) => roleIn(user, z));
-  const own = body.zones === null && !user.administrator ? user.permissions.map((p) => p.role) : [];
-  const best = [...reach, ...own].filter((r) => r !== undefined);
+  const own: Role[] =
+    body.zones === null && !user.administrator
+      ? user.permissions
+          .map((p) => p.role)
+          .filter((r): r is Exclude<ZoneRole, "none"> => r !== "none")
+      : [];
+  const best = [...reach, ...own].filter((r): r is Role => r !== undefined);
   if (best.length === 0 || best.every((r) => rank[r] < rank[body.role])) {
     throw invalid("role", "A token cannot do more than your account in these zones.");
   }

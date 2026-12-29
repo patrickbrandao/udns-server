@@ -81,6 +81,7 @@ type recordGroupView struct {
 	UpdatedAt          time.Time           `json:"updated_at"`
 	ContentVersion     string              `json:"content_version"`
 	Version            string              `json:"version"`
+	TenantID           *string             `json:"tenant_id"`
 }
 
 func viewRecordGroup(g store.RecordGroupInfo, visibleZones []groupZoneLinkView) recordGroupView {
@@ -109,7 +110,26 @@ func viewRecordGroup(g store.RecordGroupInfo, visibleZones []groupZoneLinkView) 
 		UpdatedAt:          updatedAt.UTC(),
 		ContentVersion:     contentVer.String(),
 		Version:            g.Version.String(),
+		TenantID:           nonEmptyStrPtr(g.TenantID),
 	}
+}
+
+func (s *Server) viewRecordGroupFor(r *request, g store.RecordGroupInfo, visibleZones []groupZoneLinkView) recordGroupView {
+	v := viewRecordGroup(g, visibleZones)
+	if r != nil && r.caller != nil && !r.isGlobalAdminCaller() {
+		if visibleZones != nil {
+			v.ZoneCount = len(visibleZones)
+		} else {
+			count := 0
+			for _, ref := range s.Store.GroupZones(g.Name) {
+				if r.canSeeZoneView(ref.Zone, ref.View) {
+					count++
+				}
+			}
+			v.ZoneCount = count
+		}
+	}
+	return v
 }
 
 type groupRRsetView struct {
@@ -233,6 +253,15 @@ func (r *request) canSeeZoneFn() func(dns.Name) bool {
 	}
 }
 
+func (r *request) canSeeZoneView(zone dns.Name, view string) bool {
+	role, err := r.caller.ViewRole(r, zone, view)
+	return err == nil && role.AtLeast(auth.Viewer)
+}
+
+func (r *request) isGlobalAdminCaller() bool {
+	return r != nil && r.caller != nil && r.caller.Check(r, auth.Request{Action: auth.ManageServer}) == nil
+}
+
 func validateGroupDescription(f *form, desc string) {
 	if len(desc) > store.MaxRecordGroupDescriptionLen || !utf8.ValidString(desc) || strings.IndexFunc(desc, unicode.IsControl) >= 0 {
 		f.fail("description", "Must be valid UTF-8 up to %d bytes without control characters.", store.MaxRecordGroupDescriptionLen)
@@ -248,19 +277,19 @@ func (s *Server) holdGroup(r *request) (func(), error) {
 	}
 }
 
-func (s *Server) groupConflict(group string) error {
+func (s *Server) groupConflict(r *request, group string) error {
 	g, ok := s.Store.RecordGroup(group)
 	if !ok {
 		return notFound()
 	}
-	return conflict("record group", viewRecordGroup(g, nil))
+	return conflict("record group", s.viewRecordGroupFor(r, g, nil))
 }
 
 func (s *Server) visibleGroupZones(r *request, group string) []groupZoneLinkView {
 	all := s.Store.GroupZones(group)
 	visible := make([]store.GroupZoneRef, 0, len(all))
 	for _, ref := range all {
-		if r.caller.CanSeeZone(r, ref.Zone) {
+		if r.canSeeZoneView(ref.Zone, ref.View) {
 			visible = append(visible, ref)
 		}
 	}
@@ -301,10 +330,16 @@ func (s *Server) toolListRecordGroups(r *request, args jsontext.Value) (any, err
 	if err != nil {
 		return nil, err
 	}
-	groups := s.Store.RecordGroups(search)
+	allGroups := s.Store.RecordGroups(search)
+	groups := make([]store.RecordGroupInfo, 0, len(allGroups))
+	for _, g := range allGroups {
+		if r.caller.CanSeeGroup(r, g.Name) {
+			groups = append(groups, g)
+		}
+	}
 	return listPage(groups, limit, mark, last,
 		func(g store.RecordGroupInfo) string { return g.Name },
-		func(g store.RecordGroupInfo) any { return viewRecordGroup(g, nil) },
+		func(g store.RecordGroupInfo) any { return s.viewRecordGroupFor(r, g, nil) },
 	)
 }
 
@@ -327,7 +362,7 @@ func (s *Server) toolGetRecordGroup(r *request, args jsontext.Value) (any, error
 	if !ok {
 		return nil, notFound()
 	}
-	return viewRecordGroup(g, s.visibleGroupZones(r, name)), nil
+	return s.viewRecordGroupFor(r, g, s.visibleGroupZones(r, name)), nil
 }
 
 func (s *Server) toolCreateRecordGroup(r *request, args jsontext.Value) (any, error) {
@@ -348,6 +383,11 @@ func (s *Server) toolCreateRecordGroup(r *request, args jsontext.Value) (any, er
 	disabled := disabledPtr != nil && *disabledPtr
 	allowApexPtr := f.optionalBool("allow_apex_ns")
 	allowApexNS := allowApexPtr != nil && *allowApexPtr
+	beforeTenant := len(f.findings)
+	tenantID, hasTenant := f.optionalText("tenant_id", 63)
+	if hasTenant && len(f.findings) == beforeTenant && !store.ValidTenantSlug(tenantID) {
+		f.fail("tenant_id", "Must be a valid tenant slug.")
+	}
 	if err := f.done(); err != nil {
 		return nil, err
 	}
@@ -355,7 +395,7 @@ func (s *Server) toolCreateRecordGroup(r *request, args jsontext.Value) (any, er
 		return nil, err
 	}
 	allowed := func(ctx context.Context) error {
-		return r.caller.Check(ctx, auth.Request{Action: auth.ManageServer}, auth.Request{Action: auth.ManageRecordGroup, Group: name})
+		return r.caller.CheckTenantGroupCreate(ctx, tenantID, name)
 	}
 	if err := allowed(r); err != nil {
 		return nil, err
@@ -368,6 +408,7 @@ func (s *Server) toolCreateRecordGroup(r *request, args jsontext.Value) (any, er
 		Description: desc,
 		Disabled:    disabled,
 		AllowApexNS: allowApexNS,
+		TenantID:    tenantID,
 		Allowed:     allowed,
 	})
 	if err != nil {
@@ -387,6 +428,7 @@ func (s *Server) toolCreateRecordGroup(r *request, args jsontext.Value) (any, er
 			Description: desc,
 			Disabled:    disabled,
 			AllowApexNS: allowApexNS,
+			TenantID:    tenantID,
 			Version:     result.Version,
 			Newest:      result.Version,
 			Created:     result.Version,
@@ -395,8 +437,12 @@ func (s *Server) toolCreateRecordGroup(r *request, args jsontext.Value) (any, er
 		}
 	}
 	s.security(r, ulog.LevelInfo, "record group created", ulog.String("group", name))
-	s.audit(r, "record_group.create", name, fmt.Sprintf("disabled=%t allow_apex_ns=%t", disabled, allowApexNS))
-	return viewRecordGroup(g, nil), nil
+	detail := fmt.Sprintf("disabled=%t allow_apex_ns=%t", disabled, allowApexNS)
+	if tenantID != "" {
+		detail += " tenant=" + tenantID
+	}
+	s.audit(r, "record_group.create", name, detail)
+	return s.viewRecordGroupFor(r, g, nil), nil
 }
 
 func (s *Server) toolUpdateRecordGroup(r *request, args jsontext.Value) (any, error) {
@@ -449,7 +495,7 @@ func (s *Server) toolUpdateRecordGroup(r *request, args jsontext.Value) (any, er
 	}
 	req.Base = versionOf(rawVersion)
 	req.Allowed = func(ctx context.Context) error {
-		return r.caller.Check(ctx, auth.Request{Action: auth.ManageServer}, auth.Request{Action: auth.EditRecordGroup, Group: name})
+		return r.caller.Check(ctx, auth.Request{Action: auth.ManageRecordGroup, Group: name})
 	}
 	if err := req.Allowed(r); err != nil {
 		return nil, err
@@ -457,7 +503,7 @@ func (s *Server) toolUpdateRecordGroup(r *request, args jsontext.Value) (any, er
 	result, err := s.Store.UpdateRecordGroup(r, req)
 	if err != nil {
 		if _, ok := errors.AsType[*store.ConflictError](err); ok {
-			return nil, s.groupConflict(name)
+			return nil, s.groupConflict(r, name)
 		}
 		if errors.Is(err, store.ErrInvalidInput) {
 			return nil, invalid("invalid_request", fieldFinding("description", cut(sentence(err))))
@@ -490,7 +536,7 @@ func (s *Server) toolUpdateRecordGroup(r *request, args jsontext.Value) (any, er
 	}
 	s.security(r, ulog.LevelInfo, "record group updated", ulog.String("group", name))
 	s.audit(r, "record_group.update", name, strings.Join(parts, " "))
-	return viewRecordGroup(g, nil), nil
+	return s.viewRecordGroupFor(r, g, nil), nil
 }
 
 func (s *Server) toolDeleteRecordGroup(r *request, args jsontext.Value) (any, error) {
@@ -522,7 +568,7 @@ func (s *Server) toolDeleteRecordGroup(r *request, args jsontext.Value) (any, er
 		return nil, err
 	}
 	allowed := func(ctx context.Context) error {
-		return r.caller.Check(ctx, auth.Request{Action: auth.ManageServer}, auth.Request{Action: auth.ManageRecordGroup, Group: name})
+		return r.caller.Check(ctx, auth.Request{Action: auth.ManageRecordGroup, Group: name})
 	}
 	if err := allowed(r); err != nil {
 		return nil, err
@@ -537,12 +583,21 @@ func (s *Server) toolDeleteRecordGroup(r *request, args jsontext.Value) (any, er
 		Allowed:    allowed,
 		CanSeeZone: r.canSeeZoneFn(),
 		CanEditZone: func(k store.Key) error {
-			return r.caller.Check(r, auth.Request{Action: auth.EditRecords, Zone: k.Zone})
+			return r.caller.Check(r, auth.Request{Action: auth.ManageGroupsBinding, Zone: k.Zone, View: k.View})
 		},
 	})
 	if err != nil {
+		if inUse, ok := errors.AsType[*store.GroupInUseError](err); ok && !r.isGlobalAdminCaller() {
+			vis := make([]store.Key, 0, len(inUse.Zones))
+			for _, k := range inUse.Zones {
+				if r.canSeeZoneView(k.Zone, k.View) {
+					vis = append(vis, k)
+				}
+			}
+			err = &store.GroupInUseError{Group: inUse.Group, TotalZones: len(vis), Zones: vis}
+		}
 		if _, ok := errors.AsType[*store.ConflictError](err); ok {
-			return nil, s.groupConflict(name)
+			return nil, s.groupConflict(r, name)
 		}
 		return nil, err
 	}
@@ -769,7 +824,7 @@ func viewGroupHistoryChange(c store.HistoryChange) *groupHistoryChangeView {
 	return v
 }
 
-func (s *Server) viewGroupBatchResult(group string, br store.GroupBatchResult, notes []finding) (*groupEditResultView, error) {
+func (s *Server) viewGroupBatchResult(r *request, group string, br store.GroupBatchResult, notes []finding) (*groupEditResultView, error) {
 	if len(br.Problems) > 0 {
 		return nil, groupRefusal(br.Problems, true)
 	}
@@ -794,9 +849,22 @@ func (s *Server) viewGroupBatchResult(group string, br store.GroupBatchResult, n
 		}
 		changes = append(changes, viewGroupHistoryChange(store.HistoryChange{Change: c}))
 	}
-	impactLimit := min(len(br.ImpactedZones), maxFindings)
+	filterByView := r != nil && r.caller != nil && !r.isGlobalAdminCaller()
+	rawImpacts := br.ImpactedZones
+	impactedCount := br.ImpactedZonesCount
+	if filterByView {
+		vis := make([]store.GroupZoneImpact, 0, len(br.ImpactedZones))
+		for _, imp := range br.ImpactedZones {
+			if r.canSeeZoneView(imp.Zone, imp.View) {
+				vis = append(vis, imp)
+			}
+		}
+		rawImpacts = vis
+		impactedCount = len(vis)
+	}
+	impactLimit := min(len(rawImpacts), maxFindings)
 	impacts := make([]groupZoneImpactView, 0, impactLimit)
-	for _, imp := range br.ImpactedZones[:impactLimit] {
+	for _, imp := range rawImpacts[:impactLimit] {
 		warns := toGroupWarnings(imp.Zone, imp.Warnings)
 		if warns == nil {
 			warns = []groupWarningView{}
@@ -817,10 +885,18 @@ func (s *Server) viewGroupBatchResult(group string, br store.GroupBatchResult, n
 	warnings := append([]finding{}, notes...)
 	for i := range br.Warnings {
 		w := &br.Warnings[i]
+		if filterByView && !r.canSeeZoneView(w.Zone.Zone, w.Zone.View) {
+			continue
+		}
 		warnings = append(warnings, finding{Detail: cut(nameText(w.Zone.Zone) + ": " + problemText(&w.Problem))})
 	}
-	if len(br.NotSigned) > 0 {
-		warnings = append(warnings, finding{Detail: "The change is recorded. " + notSignedText(br.NotSigned[0].Err)})
+	for i := range br.NotSigned {
+		ns := &br.NotSigned[i]
+		if filterByView && !r.canSeeZoneView(ns.Zone.Zone, ns.Zone.View) {
+			continue
+		}
+		warnings = append(warnings, finding{Detail: "The change is recorded. " + notSignedText(ns.Err)})
+		break
 	}
 	if br.Ahead > aheadLimit {
 		warnings = append(warnings, finding{Detail: "The clock of this server is, or was, more than 24 hours ahead: the other servers only take this change when their clocks get there."})
@@ -836,7 +912,7 @@ func (s *Server) viewGroupBatchResult(group string, br store.GroupBatchResult, n
 		Changes:            changes,
 		Problems:           []finding{},
 		Warnings:           warnings,
-		ImpactedZonesCount: br.ImpactedZonesCount,
+		ImpactedZonesCount: impactedCount,
 		ImpactedZones:      impacts,
 		ContentVersion:     contentVer,
 	}, nil
@@ -888,6 +964,9 @@ func (s *Server) toolApplyGroupChanges(r *request, args jsontext.Value) (any, er
 	if !dns.ValidRecordGroupName(group) {
 		return nil, notFound()
 	}
+	if err := r.caller.Check(r, auth.Request{Action: auth.EditRecordGroup, Group: group}); err != nil {
+		return nil, err
+	}
 	if _, ok := s.Store.RecordGroup(group); !ok {
 		return nil, notFound()
 	}
@@ -898,6 +977,7 @@ func (s *Server) toolApplyGroupChanges(r *request, args jsontext.Value) (any, er
 	defer free()
 	var edits []store.GroupRRsetEdit
 	var warnings []finding
+	netAdded := 0
 	for i, ch := range f.objects("changes", maxBatch) {
 		op := ch.word("op", "put", "delete")
 		var owner string
@@ -928,11 +1008,13 @@ func (s *Server) toolApplyGroupChanges(r *request, args jsontext.Value) (any, er
 		case "put":
 			if ch.orNull("version", func() { ed.Base = ch.version("version") }) {
 				ed.Base = store.Version{}
+				netAdded++
 			}
 			ed.TTL, ed.Records, ed.Meta, notes = readGroupRRsetFields(ch, typ)
 		case "delete":
 			ed.Delete = true
 			ed.Base = ch.version("version")
+			netAdded--
 		default:
 			for _, extra := range []string{"ttl", "records", "merge", "disabled", "comment", "expires_at", "auto_hints", "weights"} {
 				ch.known[extra] = true
@@ -964,7 +1046,17 @@ func (s *Server) toolApplyGroupChanges(r *request, args jsontext.Value) (any, er
 		}
 	}
 	allowed := func(ctx context.Context) error {
-		return r.caller.Check(ctx, auth.Request{Action: auth.ManageServer}, auth.Request{Action: auth.EditRecordGroup, Group: group})
+		if err := r.caller.Check(ctx, auth.Request{Action: auth.EditRecordGroup, Group: group}); err != nil {
+			return err
+		}
+		if netAdded > 0 {
+			if gi, ok := s.Store.RecordGroup(group); ok && gi.TenantID != "" {
+				if err := r.caller.CheckTenantRRsetQuota(ctx, gi.TenantID, netAdded); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	}
 	if err := allowed(r); err != nil {
 		return nil, err
@@ -988,7 +1080,7 @@ func (s *Server) toolApplyGroupChanges(r *request, args jsontext.Value) (any, er
 		}
 		return nil, err
 	}
-	body, err := s.viewGroupBatchResult(group, br, warnings)
+	body, err := s.viewGroupBatchResult(r, group, br, warnings)
 	if err != nil {
 		return nil, err
 	}
@@ -1042,21 +1134,24 @@ func readGroupTargetsForm(f *form) []store.GroupTarget {
 	return targets
 }
 
-func (s *Server) buildTargetOutcomes(targets []store.GroupTarget) []groupTargetOutcomeView {
+func (s *Server) buildTargetOutcomes(r *request, targets []store.GroupTarget) []groupTargetOutcomeView {
 	out := make([]groupTargetOutcomeView, 0, len(targets))
 	for _, t := range targets {
-		var groups []string
+		var rawGroups []string
 		if t.View == "" {
 			if zi, ok := s.Store.ZoneInfo(store.ZoneKey(t.Zone)); ok {
-				groups = slices.Clone(zi.RecordGroups)
+				rawGroups = zi.RecordGroups
 			}
 		} else {
 			if vi, ok := s.Store.ViewInfo(t.Zone, t.View); ok {
-				groups = slices.Clone(vi.RecordGroups)
+				rawGroups = vi.RecordGroups
 			}
 		}
-		if groups == nil {
-			groups = []string{}
+		groups := make([]string, 0, len(rawGroups))
+		for _, g := range rawGroups {
+			if r == nil || r.caller == nil || r.caller.CanSeeGroup(r, g) {
+				groups = append(groups, g)
+			}
 		}
 		out = append(out, groupTargetOutcomeView{
 			Zone:         nameText(t.Zone),
@@ -1087,30 +1182,20 @@ func (s *Server) toolAttachRecordGroup(r *request, args jsontext.Value) (any, er
 	if err := f.done(); err != nil {
 		return nil, err
 	}
+	if !dns.ValidRecordGroupName(group) {
+		return nil, notFound()
+	}
 	allowed := func(ctx context.Context) error {
-		if err := r.caller.Check(ctx, auth.Request{Action: auth.ReadRecordGroup, Group: group}); err != nil {
-			return err
-		}
-		ok, err := r.caller.HasAnyZoneRole(ctx, auth.Editor)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return auth.ErrForbidden
-		}
-		return nil
+		return r.caller.Check(ctx, auth.Request{Action: auth.ReadRecordGroup, Group: group})
 	}
 	if err := allowed(r); err != nil {
 		return nil, err
-	}
-	if !dns.ValidRecordGroupName(group) {
-		return nil, notFound()
 	}
 	if err := s.checkWritesStopped(); err != nil {
 		return nil, err
 	}
 	canEditTarget := func(k store.Key) error {
-		return r.caller.Check(r, auth.Request{Action: auth.EditRecords, Zone: k.Zone})
+		return r.caller.Check(r, auth.Request{Action: auth.ManageGroupsBinding, Zone: k.Zone, View: k.View})
 	}
 	by := r.caller.Edit()
 	result, err := s.Store.AttachRecordGroup(r, store.AttachGroupRequest{
@@ -1133,7 +1218,7 @@ func (s *Server) toolAttachRecordGroup(r *request, args jsontext.Value) (any, er
 	return groupLinkResultView{
 		Group:   group,
 		Batch:   result.Version.String(),
-		Targets: s.buildTargetOutcomes(targets),
+		Targets: s.buildTargetOutcomes(r, targets),
 	}, nil
 }
 
@@ -1149,27 +1234,20 @@ func (s *Server) toolDetachRecordGroup(r *request, args jsontext.Value) (any, er
 	if err := f.done(); err != nil {
 		return nil, err
 	}
+	if !dns.ValidRecordGroupName(group) {
+		return nil, notFound()
+	}
 	allowed := func(ctx context.Context) error {
-		ok, err := r.caller.HasAnyZoneRole(ctx, auth.Editor)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return auth.ErrForbidden
-		}
-		return nil
+		return r.caller.Check(ctx, auth.Request{Action: auth.ReadRecordGroup, Group: group})
 	}
 	if err := allowed(r); err != nil {
 		return nil, err
-	}
-	if !dns.ValidRecordGroupName(group) {
-		return nil, notFound()
 	}
 	if err := s.checkWritesStopped(); err != nil {
 		return nil, err
 	}
 	canEditTarget := func(k store.Key) error {
-		return r.caller.Check(r, auth.Request{Action: auth.EditRecords, Zone: k.Zone})
+		return r.caller.Check(r, auth.Request{Action: auth.ManageGroupsBinding, Zone: k.Zone, View: k.View})
 	}
 	by := r.caller.Edit()
 	result, err := s.Store.DetachRecordGroup(r, store.DetachGroupRequest{
@@ -1196,7 +1274,7 @@ func (s *Server) toolDetachRecordGroup(r *request, args jsontext.Value) (any, er
 		Group:        group,
 		Batch:        result.Version.String(),
 		Materialized: &materialize,
-		Targets:      s.buildTargetOutcomes(targets),
+		Targets:      s.buildTargetOutcomes(r, targets),
 	}, nil
 }
 
@@ -1251,7 +1329,7 @@ func (s *Server) groupFloor(r *request, group string) (store.Version, error) {
 	if !ok {
 		return store.Version{}, notFound()
 	}
-	if r.caller.Check(r, auth.Request{Action: auth.ManageServer}) == nil {
+	if r.caller.Check(r, auth.Request{Action: auth.ManageRecordGroup, Group: group}) == nil {
 		return store.Version{}, nil
 	}
 	return g.Floor, nil
@@ -1388,7 +1466,7 @@ func (s *Server) toolRestoreGroup(r *request, args jsontext.Value) (any, error) 
 	rawVersion, hasVersion := f.optionalText("version", 64)
 	by := r.caller.Edit()
 	allowed := func(ctx context.Context) error {
-		return r.caller.Check(ctx, auth.Request{Action: auth.ManageServer}, auth.Request{Action: auth.EditRecordGroup, Group: group})
+		return r.caller.Check(ctx, auth.Request{Action: auth.EditRecordGroup, Group: group})
 	}
 	target := store.GroupRestore{
 		Author:     by.Author,
@@ -1428,7 +1506,11 @@ func (s *Server) toolRestoreGroup(r *request, args jsontext.Value) (any, error) 
 	if !dns.ValidRecordGroupName(group) {
 		return nil, notFound()
 	}
-	if _, ok := s.Store.RecordGroup(group); !ok {
+	if err := allowed(r); err != nil {
+		return nil, err
+	}
+	gi, ok := s.Store.RecordGroup(group)
+	if !ok {
 		return nil, notFound()
 	}
 	if !dryRun {
@@ -1454,6 +1536,28 @@ func (s *Server) toolRestoreGroup(r *request, args jsontext.Value) (any, error) 
 	if err := allowed(r); err != nil {
 		return nil, err
 	}
+	if !dryRun && gi.TenantID != "" {
+		if preview, perr := s.Store.PreviewRestoreGroup(r, target); perr == nil {
+			netAdded := 0
+			for _, c := range preview.Changes {
+				if c.Key.Kind == store.KindGroupRRset {
+					if c.Previous.IsZero() && !c.Value.IsZero() {
+						netAdded++
+					} else if !c.Previous.IsZero() && c.Value.IsZero() {
+						netAdded--
+					}
+				}
+			}
+			if netAdded > 0 {
+				target.Allowed = func(ctx context.Context) error {
+					if err := allowed(ctx); err != nil {
+						return err
+					}
+					return r.caller.CheckTenantRRsetQuota(ctx, gi.TenantID, netAdded)
+				}
+			}
+		}
+	}
 	run := s.Store.RestoreGroup
 	if dryRun {
 		run = s.Store.PreviewRestoreGroup
@@ -1461,7 +1565,7 @@ func (s *Server) toolRestoreGroup(r *request, args jsontext.Value) (any, error) 
 	done, err := run(r, target)
 	if err != nil {
 		if _, ok := errors.AsType[*store.ConflictError](err); ok {
-			return nil, s.groupConflict(group)
+			return nil, s.groupConflict(r, group)
 		}
 		if e, ok := errors.AsType[*store.InvalidError](err); ok {
 			return nil, groupRefusal(e.Items, false)
@@ -1474,16 +1578,17 @@ func (s *Server) toolRestoreGroup(r *request, args jsontext.Value) (any, error) 
 		}
 	}
 	linked := s.Store.GroupZones(group)
-	impacts := make([]store.GroupZoneImpact, 0, min(len(linked), maxFindings))
+	impacts := make([]store.GroupZoneImpact, 0, len(linked))
+	isGlobalAdmin := r.isGlobalAdminCaller()
 	for _, ref := range linked {
-		if len(impacts) >= maxFindings {
+		if isGlobalAdmin && len(impacts) >= maxFindings {
 			break
 		}
-		if r.caller.CanSeeZone(r, ref.Zone) {
+		if isGlobalAdmin || r.canSeeZoneView(ref.Zone, ref.View) {
 			impacts = append(impacts, store.GroupZoneImpact{Zone: ref.Zone, View: ref.View})
 		}
 	}
-	body, err := s.viewGroupBatchResult(group, store.GroupBatchResult{
+	body, err := s.viewGroupBatchResult(r, group, store.GroupBatchResult{
 		Result:             done.Result,
 		ImpactedZonesCount: len(linked),
 		ImpactedZones:      impacts,

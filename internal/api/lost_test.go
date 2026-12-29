@@ -140,11 +140,13 @@ func TestPermissionInTheTurn(t *testing.T) {
 				t.Run(o.ID+query+"/"+l.name, func(t *testing.T) {
 					x := newTester(t)
 					x.addZone("example.com")
+					x.addGroup("shared-group")
 					x.addAccount("target", false)
 					x.addAccount("another", true)
 					who := actor{credential, lostAccount, x.signedIn(lostAccount, l.role == auth.Administrator, false), ""}
 					if l.role != auth.Administrator {
 						x.permit(lostAccount, "example.com", l.role)
+						x.permitGroup(lostAccount, "shared-group", auth.GroupViewer)
 					}
 					if l.token {
 						_, who.token = x.addToken(who.session, auth.NewToken{Name: "t", Scope: auth.Scope{Role: l.role, AllZones: true}})

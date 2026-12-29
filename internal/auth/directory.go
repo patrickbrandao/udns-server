@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,11 +31,87 @@ type Account struct {
 	Version store.Version
 }
 
-// Permission is the role of an account in a zone.
+// Permission is the permission of an account in a zone (legacy KindPermission or F19 KindScopedPermission).
 type Permission struct {
-	Zone    dns.Name
-	Role    Role
+	Zone         dns.Name
+	Role         Role
+	ViewsMode    string
+	Views        map[string]Role
+	Capabilities ZoneCapabilities
+	RecordRules  []Rule
+	Version      store.Version
+	scoped       bool
+}
+
+// ZoneCapabilities holds granular per-zone administrative capabilities (specs/022 §1.A, D-0070).
+type ZoneCapabilities struct {
+	ManageDNSSEC        bool `json:"manage_dnssec"`
+	ManageViews         bool `json:"manage_views"`
+	ManageTransfers     bool `json:"manage_transfers"`
+	ManageTSIG          bool `json:"manage_tsig"`
+	ManageGroupsBinding bool `json:"manage_groups_binding"`
+	ManageGenerate      bool `json:"manage_generate"`
+	ManageOptions       bool `json:"manage_options"`
+}
+
+// GroupRole is the permission level of an account on a Record Group (specs/022 §1.C, D-0070).
+type GroupRole string
+
+const (
+	GroupNone   GroupRole = "none"
+	GroupViewer GroupRole = "viewer"
+	GroupEditor GroupRole = "editor"
+	GroupAdmin  GroupRole = "group_admin"
+)
+
+// GroupPermission is the direct permission of an account on a Record Group.
+type GroupPermission struct {
+	Group   string
+	Role    GroupRole
 	Version store.Version
+}
+
+// TenantRole is the role of an account within a Tenant (specs/022 §2, D-0070).
+type TenantRole string
+
+const (
+	TenantViewer TenantRole = "tenant_viewer"
+	TenantEditor TenantRole = "tenant_editor"
+	TenantAdmin  TenantRole = "tenant_admin"
+)
+
+// TenantQuotas holds optional resource limits for a Tenant (0 means unlimited).
+type TenantQuotas struct {
+	MaxZones        int `json:"max_zones"`
+	MaxRRsets       int `json:"max_rrsets"`
+	MaxRecordGroups int `json:"max_record_groups"`
+	MaxViewsPerZone int `json:"max_views_per_zone"`
+}
+
+// Tenant is an optional multi-tenant logical grouping of zones, record groups, and members (specs/022 §2).
+type Tenant struct {
+	Slug                string
+	Name                string
+	Description         string
+	Quotas              TenantQuotas
+	AllowedZoneSuffixes []string
+	Created             time.Time
+	Version             store.Version
+}
+
+// TenantMember associates an account with a Tenant and a TenantRole.
+type TenantMember struct {
+	Tenant  string
+	Account string
+	Role    TenantRole
+	Version store.Version
+}
+
+// MeTenant summarizes one tenant membership for GET /me.
+type MeTenant struct {
+	Slug string
+	Name string
+	Role TenantRole
 }
 
 // Token is an API token, without its value, which nobody has any more.
@@ -71,7 +148,31 @@ type permissionData struct {
 	Role Role `json:"role"`
 }
 
-// tokenRuleData is the persisted JSON form of one granular access rule on a token (F11, D-0057).
+type scopedPermissionData struct {
+	Role         Role              `json:"role"`
+	ViewsMode    string            `json:"views_mode"`
+	Views        map[string]Role   `json:"views,omitempty"`
+	Capabilities *ZoneCapabilities `json:"capabilities,omitempty"`
+	RecordRules  []tokenRuleData   `json:"record_rules,omitempty"`
+}
+
+type groupPermissionData struct {
+	Role GroupRole `json:"role"`
+}
+
+type tenantData struct {
+	Name                string       `json:"name"`
+	Description         string       `json:"description,omitempty"`
+	Quotas              TenantQuotas `json:"quotas"`
+	AllowedZoneSuffixes []string     `json:"allowed_zone_suffixes,omitempty"`
+	CreatedAt           time.Time    `json:"created_at"`
+}
+
+type tenantMemberData struct {
+	Role TenantRole `json:"role"`
+}
+
+// tokenRuleData is the persisted JSON form of one granular access rule on a token or account (F11/F19).
 type tokenRuleData struct {
 	Pattern string   `json:"pattern"`
 	Types   []string `json:"types"`
@@ -80,15 +181,19 @@ type tokenRuleData struct {
 // tokenData is the value of a token in the store. Its private part is the SHA-256 of its value, which
 // has 256 random bits: a slow hash would add nothing.
 type tokenData struct {
-	Name      string          `json:"name"`
-	Role      Role            `json:"role"`
-	AllZones  bool            `json:"all_zones"` // apart from Zones, so that a list that is missing is not all of them
-	Zones     []string        `json:"zones"`
-	ACMEOnly  bool            `json:"acme_only"`
-	ACMEName  string          `json:"acme_name"`
-	Rules     []tokenRuleData `json:"rules,omitempty"`
-	CreatedAt time.Time       `json:"created_at"`
-	ExpiresAt *time.Time      `json:"expires_at"`
+	Name            string              `json:"name"`
+	Role            Role                `json:"role"`
+	AllZones        bool                `json:"all_zones"` // apart from Zones, so that a list that is missing is not all of them
+	Zones           []string            `json:"zones"`
+	Views           map[string][]string `json:"views,omitempty"`
+	AllRecordGroups *bool               `json:"all_record_groups,omitempty"`
+	RecordGroups    []string            `json:"record_groups,omitempty"`
+	Capabilities    []string            `json:"capabilities,omitempty"`
+	ACMEOnly        bool                `json:"acme_only"`
+	ACMEName        string              `json:"acme_name"`
+	Rules           []tokenRuleData     `json:"rules,omitempty"`
+	CreatedAt       time.Time           `json:"created_at"`
+	ExpiresAt       *time.Time          `json:"expires_at"`
 }
 
 // account is an account as the store has it. What is secret is in config.Secret here too: fmt goes
@@ -96,17 +201,28 @@ type tokenData struct {
 // methods of what it finds in fields that are not exported, such as store.Private.
 type account struct {
 	Account
-	epoch       string
-	password    config.Secret // see verifier.encode; a later version may have another form
-	usable      bool          // this version can check the password
-	permissions map[dns.Name]Permission
-	tokens      int
-	used        *lastUse // the last time that it signed in; nil in an account that is not written yet
+	epoch         string
+	password      config.Secret // see verifier.encode; a later version may have another form
+	usable        bool          // this version can check the password
+	permissions   map[dns.Name]Permission
+	legacyPermVer map[dns.Name]store.Version
+	scopedPermVer map[dns.Name]store.Version
+	groupPerms    map[string]GroupPermission
+	tenants       map[string]TenantMember
+	tokens        int
+	used          *lastUse // the last time that it signed in; nil in an account that is not written yet
 
 	// What an edit has to keep, with the fields that only later versions of the program know.
 	data    json.RawMessage
 	private config.Secret
 	missing bool // the private part has not arrived yet
+}
+
+type tenant struct {
+	Tenant
+	members         map[string]TenantMember
+	data            json.RawMessage
+	invalidSuffixes bool
 }
 
 type token struct {
@@ -145,10 +261,11 @@ func (t *token) public() Token {
 	return out
 }
 
-// directory has the accounts, the permissions and the tokens of one moment. It never changes.
+// directory has the accounts, permissions, tenants, and tokens of one moment. It never changes.
 type directory struct {
 	accounts map[string]*account
 	tokens   map[string]*token
+	tenants  map[string]*tenant
 }
 
 // administrators returns how many accounts other than the one given, if there is one, can be used to
@@ -223,7 +340,9 @@ func (r *reader) get(ctx context.Context) (*directory, error) {
 
 func concerns(k store.Key) bool {
 	switch k.Kind {
-	case store.KindAccount, store.KindPermission, store.KindToken, store.KindZone:
+	case store.KindAccount, store.KindPermission, store.KindScopedPermission,
+		store.KindGroupPermission, store.KindTenant, store.KindTenantMember,
+		store.KindToken, store.KindZone, store.KindRecordGroup:
 		return true
 	}
 	return false
@@ -233,7 +352,11 @@ func concerns(k store.Key) bool {
 // server, gives access to nobody, and the others go on.
 func (r *reader) read(ctx context.Context) (*directory, error) {
 	privates, uses := map[store.Key]privatePart{}, map[store.Key]*lastUse{}
-	d := &directory{accounts: map[string]*account{}, tokens: map[string]*token{}}
+	d := &directory{
+		accounts: map[string]*account{},
+		tokens:   map[string]*token{},
+		tenants:  map[string]*tenant{},
+	}
 	accounts, err := r.store.Items(ctx, store.Query{Kind: store.KindAccount})
 	if err != nil {
 		return nil, err
@@ -254,10 +377,98 @@ func (r *reader) read(ctx context.Context) (*directory, error) {
 	for _, item := range permissions {
 		var data permissionData
 		a := d.accounts[item.Key.Account]
-		if a == nil || item.Key.View != "" || !decodeStrict(item.Value.Data, &data) || data.Role != Editor && data.Role != Viewer {
+		if a == nil || item.Key.View != "" {
 			continue
 		}
-		a.permissions[item.Key.Zone] = Permission{Zone: item.Key.Zone, Role: data.Role, Version: item.Version}
+		a.legacyPermVer[item.Key.Zone] = item.Version
+		if !decodeStrict(item.Value.Data, &data) || data.Role != Editor && data.Role != Viewer {
+			continue
+		}
+		a.permissions[item.Key.Zone] = Permission{
+			Zone:         item.Key.Zone,
+			Role:         data.Role,
+			ViewsMode:    ViewsModeAll,
+			Capabilities: DefaultZoneCapabilities(data.Role),
+			Version:      item.Version,
+			scoped:       false,
+		}
+	}
+	scopedPerms, err := r.store.Items(ctx, store.Query{Kind: store.KindScopedPermission})
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range scopedPerms {
+		a := d.accounts[item.Key.Account]
+		if a == nil || item.Key.View != "" {
+			continue
+		}
+		a.scopedPermVer[item.Key.Zone] = item.Version
+		// Fail-closed: whenever a KindScopedPermission item exists for (account, zone),
+		// any legacy KindPermission entry is superseded immediately even if this payload
+		// contains fields only understood by a newer server version (D-0034, D-0070).
+		delete(a.permissions, item.Key.Zone)
+		p, ok := readScopedPermission(item)
+		if !ok {
+			continue
+		}
+		a.permissions[item.Key.Zone] = p
+	}
+	groupPerms, err := r.store.Items(ctx, store.Query{Kind: store.KindGroupPermission})
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range groupPerms {
+		var data groupPermissionData
+		a := d.accounts[item.Key.Account]
+		if a == nil || !dns.ValidRecordGroupName(item.Key.ID) || !decodeStrict(item.Value.Data, &data) {
+			continue
+		}
+		if data.Role != GroupViewer && data.Role != GroupEditor && data.Role != GroupAdmin {
+			continue
+		}
+		a.groupPerms[item.Key.ID] = GroupPermission{
+			Group:   item.Key.ID,
+			Role:    data.Role,
+			Version: item.Version,
+		}
+	}
+	tenants, err := r.store.Items(ctx, store.Query{Kind: store.KindTenant})
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range tenants {
+		if !store.ValidTenantSlug(item.Key.ID) {
+			continue
+		}
+		t, ok := readTenant(item)
+		if !ok {
+			continue
+		}
+		d.tenants[item.Key.ID] = t
+	}
+	members, err := r.store.Items(ctx, store.Query{Kind: store.KindTenantMember})
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range members {
+		var data tenantMemberData
+		a := d.accounts[item.Key.Account]
+		if a == nil || !store.ValidTenantSlug(item.Key.ID) || !decodeStrict(item.Value.Data, &data) {
+			continue
+		}
+		if data.Role != TenantViewer && data.Role != TenantEditor && data.Role != TenantAdmin {
+			continue
+		}
+		tm := TenantMember{
+			Tenant:  item.Key.ID,
+			Account: item.Key.Account,
+			Role:    data.Role,
+			Version: item.Version,
+		}
+		a.tenants[item.Key.ID] = tm
+		if t := d.tenants[item.Key.ID]; t != nil {
+			t.members[item.Key.Account] = tm
+		}
 	}
 	tokens, err := r.store.Items(ctx, store.Query{Kind: store.KindToken})
 	if err != nil {
@@ -304,7 +515,16 @@ func (r *reader) private(ctx context.Context, item store.Item, read map[store.Ke
 }
 
 func readAccount(item store.Item, private config.Secret) *account {
-	a := &account{permissions: map[dns.Name]Permission{}, data: item.Value.Data, private: private, missing: item.PrivateMissing}
+	a := &account{
+		permissions:   map[dns.Name]Permission{},
+		legacyPermVer: map[dns.Name]store.Version{},
+		scopedPermVer: map[dns.Name]store.Version{},
+		groupPerms:    map[string]GroupPermission{},
+		tenants:       map[string]TenantMember{},
+		data:          item.Value.Data,
+		private:       private,
+		missing:       item.PrivateMissing,
+	}
 	a.Name, a.Version = item.Key.Account, item.Version
 	var data accountData
 	if json.Unmarshal(item.Value.Data, &data) != nil || data.Epoch == "" {
@@ -317,6 +537,149 @@ func readAccount(item store.Item, private config.Secret) *account {
 		a.Email, a.password, a.usable = secret.Email, config.NewSecret(secret.Password), parseVerifier(secret.Password) != nil
 	}
 	return a
+}
+
+func readScopedPermission(item store.Item) (Permission, bool) {
+	var data scopedPermissionData
+	if !decodeStrict(item.Value.Data, &data) {
+		return Permission{}, false
+	}
+	if data.Role != None && data.Role != Viewer && data.Role != Editor && data.Role != ZoneAdmin {
+		return Permission{}, false
+	}
+	mode := data.ViewsMode
+	if mode == "" {
+		mode = ViewsModeAll
+	}
+	if mode != ViewsModeAll && mode != ViewsModeExplicit {
+		return Permission{}, false
+	}
+	if data.Role == None && mode != ViewsModeExplicit {
+		return Permission{}, false
+	}
+	var views map[string]Role
+	if mode == ViewsModeExplicit {
+		if len(data.Views) == 0 || len(data.Views) > store.MaxViewsPerZone+1 {
+			return Permission{}, false
+		}
+		views = make(map[string]Role, len(data.Views))
+		for k, v := range data.Views {
+			if k != DefaultViewKey && !store.ValidViewName(k) {
+				return Permission{}, false
+			}
+			if v != None && v != Viewer && v != Editor {
+				return Permission{}, false
+			}
+			views[k] = v
+		}
+	} else if len(data.Views) > 0 {
+		return Permission{}, false
+	}
+	caps := DefaultZoneCapabilities(data.Role)
+	if data.Capabilities != nil {
+		if data.Role == None || data.Role == Viewer {
+			if data.Capabilities.Any() {
+				return Permission{}, false
+			}
+			caps = ZoneCapabilities{}
+		} else {
+			caps = *data.Capabilities
+		}
+	}
+	var parsedRules []Rule
+	if len(data.RecordRules) > 0 {
+		var ok bool
+		parsedRules, ok = parseTokenRules(data.RecordRules)
+		if !ok {
+			return Permission{}, false
+		}
+		for _, r := range parsedRules {
+			_, base, _, err := ParseRulePattern(r.Pattern)
+			if err != nil || !base.IsSubdomainOf(item.Key.Zone) {
+				return Permission{}, false
+			}
+		}
+		if data.Capabilities == nil {
+			caps.ManageTSIG = false
+			caps.ManageGroupsBinding = false
+		}
+	}
+	return Permission{
+		Zone:         item.Key.Zone,
+		Role:         data.Role,
+		ViewsMode:    mode,
+		Views:        views,
+		Capabilities: caps,
+		RecordRules:  parsedRules,
+		Version:      item.Version,
+		scoped:       true,
+	}, true
+}
+
+func readTenant(item store.Item) (*tenant, bool) {
+	var data tenantData
+	if json.Unmarshal(item.Value.Data, &data) != nil {
+		return nil, false
+	}
+	invalidSuffixes := len(data.AllowedZoneSuffixes) > MaxTenantAllowedSuffixes
+	suffixes := make([]string, 0, len(data.AllowedZoneSuffixes))
+	for _, s := range data.AllowedZoneSuffixes {
+		n, err := dns.ParseName(s)
+		if err != nil || n.IsRoot() {
+			invalidSuffixes = true
+			continue
+		}
+		clean := strings.TrimSuffix(n.Lower().String(), ".")
+		if !slices.Contains(suffixes, clean) {
+			suffixes = append(suffixes, clean)
+		}
+	}
+	created := data.CreatedAt
+	if created.IsZero() {
+		created = time.UnixMilli(int64(item.Version.Time)).UTC() //nolint:gosec // G115: 48-bit timestamp
+	}
+	return &tenant{
+		Tenant: Tenant{
+			Slug:                item.Key.ID,
+			Name:                data.Name,
+			Description:         data.Description,
+			Quotas:              data.Quotas,
+			AllowedZoneSuffixes: suffixes,
+			Created:             created.UTC(),
+			Version:             item.Version,
+		},
+		members:         map[string]TenantMember{},
+		data:            item.Value.Data,
+		invalidSuffixes: invalidSuffixes,
+	}, true
+}
+
+func parseTokenRules(raw []tokenRuleData) ([]Rule, bool) {
+	if len(raw) > MaxRules {
+		return nil, false
+	}
+	out := make([]Rule, 0, len(raw))
+	for _, r := range raw {
+		canon, _, _, err := ParseRulePattern(r.Pattern)
+		if err != nil || len(r.Types) == 0 || len(r.Types) > MaxRuleTypes {
+			return nil, false
+		}
+		types := make([]dns.Type, 0, len(r.Types))
+		for _, ts := range r.Types {
+			t, err := dns.ParseType(ts)
+			if err != nil || !ValidRuleType(t) {
+				return nil, false
+			}
+			if !slices.Contains(types, t) {
+				types = append(types, t)
+			}
+		}
+		if len(types) == 0 {
+			return nil, false
+		}
+		out = append(out, Rule{Pattern: canon, Types: types})
+	}
+	return out, true
 }
 
 func readToken(item store.Item, digest config.Secret) *token {
@@ -341,10 +704,77 @@ func (data *tokenData) scope() (Scope, bool) {
 	s := Scope{Role: data.Role, AllZones: data.AllZones, ACMEOnly: data.ACMEOnly}
 	for _, text := range data.Zones {
 		zone, err := dns.ParseName(text)
-		if err != nil {
+		if err != nil || zone.IsRoot() {
 			return Scope{}, false
 		}
 		s.Zones = append(s.Zones, zone.Lower())
+	}
+	if len(data.Views) > 0 {
+		if data.ACMEOnly {
+			return Scope{}, false
+		}
+		s.Views = make(map[dns.Name][]string, len(data.Views))
+		for zText, vs := range data.Views {
+			z, err := dns.ParseName(zText)
+			if err != nil || z.IsRoot() || len(vs) == 0 || len(vs) > store.MaxViewsPerZone+1 {
+				return Scope{}, false
+			}
+			cleanViews := make([]string, 0, len(vs))
+			for _, v := range vs {
+				if v != DefaultViewKey && !store.ValidViewName(v) {
+					return Scope{}, false
+				}
+				if !slices.Contains(cleanViews, v) {
+					cleanViews = append(cleanViews, v)
+				}
+			}
+			s.Views[z.Lower()] = cleanViews
+		}
+	}
+	if data.AllRecordGroups != nil {
+		if data.ACMEOnly && *data.AllRecordGroups {
+			return Scope{}, false
+		}
+		if *data.AllRecordGroups && len(data.RecordGroups) > 0 {
+			return Scope{}, false
+		}
+		s.AllRecordGroups = *data.AllRecordGroups
+		if !*data.AllRecordGroups && len(data.RecordGroups) == 0 {
+			s.RecordGroups = []string{} // explicitly zero record groups
+		}
+	}
+	if len(data.RecordGroups) > 0 {
+		if data.ACMEOnly {
+			return Scope{}, false
+		}
+		groups := make([]string, 0, len(data.RecordGroups))
+		for _, g := range data.RecordGroups {
+			if !dns.ValidRecordGroupName(g) {
+				return Scope{}, false
+			}
+			if !slices.Contains(groups, g) {
+				groups = append(groups, g)
+			}
+		}
+		s.RecordGroups = groups
+	}
+	if len(data.Capabilities) > 0 {
+		if data.ACMEOnly {
+			return Scope{}, false
+		}
+		// Preserve capability names (including future opt-in flags such as F20 manage_keys)
+		// without failing closed on unknown names inside capabilities; unknown names simply
+		// grant no F19 capability.
+		caps := make([]string, 0, len(data.Capabilities))
+		for _, c := range data.Capabilities {
+			if c == "" {
+				return Scope{}, false
+			}
+			if !slices.Contains(caps, c) {
+				caps = append(caps, c)
+			}
+		}
+		s.Capabilities = caps
 	}
 	if data.ACMEName != "" {
 		name, err := dns.ParseName(data.ACMEName)
@@ -354,29 +784,12 @@ func (data *tokenData) scope() (Scope, bool) {
 		s.ACMEName = name.Lower()
 	}
 	if len(data.Rules) > 0 {
-		if data.ACMEOnly || len(data.Rules) > MaxRules {
+		if data.ACMEOnly {
 			return Scope{}, false
 		}
-		rules := make([]Rule, 0, len(data.Rules))
-		for _, r := range data.Rules {
-			canon, _, _, err := ParseRulePattern(r.Pattern)
-			if err != nil || len(r.Types) == 0 || len(r.Types) > MaxRuleTypes {
-				return Scope{}, false
-			}
-			types := make([]dns.Type, 0, len(r.Types))
-			for _, ts := range r.Types {
-				t, err := dns.ParseType(ts)
-				if err != nil || !ValidRuleType(t) {
-					return Scope{}, false
-				}
-				if !slices.Contains(types, t) {
-					types = append(types, t)
-				}
-			}
-			if len(types) == 0 {
-				return Scope{}, false
-			}
-			rules = append(rules, Rule{Pattern: canon, Types: types})
+		rules, ok := parseTokenRules(data.Rules)
+		if !ok {
+			return Scope{}, false
 		}
 		s.Rules = rules
 	}

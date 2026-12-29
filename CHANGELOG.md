@@ -7,6 +7,27 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Added
 
+- **Add F19 multi-tenancy authorization engine, HTTP API, OpenAPI contract, and MCP `list_views` (`internal/auth`, `internal/api`, `internal/mcp`, `openapi.yaml`, `test/roles`, `web/src/api`, `docs/`):**
+  (1) extended `internal/auth` with granular per-zone roles (`none`, `viewer`, `editor`, `zone_admin`, `administrator`),
+  customizable `ZoneCapabilities` (`manage_dnssec`, `manage_views`, `manage_transfers`, `manage_tsig`,
+  `manage_groups_binding`, `manage_generate`, `manage_options`), account-level `record_rules`, per-view permissions
+  (`views_mode: "all"|"explicit"` with `@default` and fail-closed absent views, `ErrViewAccessDenied` vs `ErrNotFound`
+  anti-oracle), segregated fail-closed rolling-upgrade persistence (`KindPermission` revoked in a v2 batch before
+  writing `KindScopedPermission`, `D-0034`, `D-0070`), explicit per-group permissions (`KindGroupPermission`:
+  `viewer`/`editor`/`group_admin`, ending implicit zone-to-group access), Tenants and Tenant Members (`KindTenant`,
+  `KindTenantMember`: `tenant_viewer`/`tenant_editor`/`tenant_admin` with strict `D-0070` boundaries preventing global
+  account mutations, resource quotas `ErrQuotaExceeded`, `allowed_zone_suffixes` `ErrZoneSuffixForbidden`, and
+  `ErrTenantInUse`), effective union with explicit-view/rule overrides, and extended token scopes (`views`,
+  `all_record_groups`, `record_groups`, `capabilities` with forward-compatible preservation of unknown capabilities);
+  (2) extended `openapi.yaml` to 90 operations and 50 problem codes (adding 14 endpoints for granular zone permissions,
+  group permissions, tenants, and tenant members plus `view_access_denied`, `zone_suffix_forbidden`, `quota_exceeded`,
+  and `tenant_in_use`, `?view=` on history/restore/import/export, and multi-tenant fields on `/me`, `/zones`,
+  `/record-groups`, and `/tokens`), regenerated `internal/api/openapi.json`, `web/src/api/contract.ts`, and
+  `web/src/api/problem-codes.json`, updated `internal/api` with zero default-view leakage (`ZoneViewRRsetCount`,
+  `ZoneEffectiveRRsetsWithOptions`, `HistoryQuery.AllowedView`), granular capability guards, and `audit_log` entries,
+  and updated `test/roles/matrix.go` to 100% live coverage across all 90 operations;
+  (3) added the 24th static MCP tool `list_views` and enforced the full multi-tenant zone/view/group/tenant/quota model
+  across all 24 tools and `tools/list` in `internal/mcp` (task `117`).
 - **Add F19 multi-tenancy storage kinds, strict view/history isolation, backup support, and fail-closed P2P sync (`internal/store`, `internal/sync`, `internal/backup`, `docs/storage.md`, `docs/sync.md`):**
   (1) added four versioned synchronized item kinds in the existing `item` table without a new SQLite migration:
   `KindScopedPermission` (`scoped-permission`, owned by zone and account, forbidding non-empty `Key.View`),
