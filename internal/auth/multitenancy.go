@@ -1424,6 +1424,74 @@ func (m *Manager) TenantExists(ctx context.Context, slug string) (bool, error) {
 	return d.tenants[slug] != nil, nil
 }
 
+// isRestrictedToken reports whether g is a token carrying any scope restriction
+// (ACMEOnly, granular Rules, Views, Capabilities, non-AllZones, or explicit RecordGroups).
+func (g *grant) isRestrictedToken() bool {
+	if g.session || g.operator {
+		return false
+	}
+	return g.scope.ACMEOnly ||
+		len(g.scope.Rules) > 0 ||
+		len(g.scope.Views) > 0 ||
+		len(g.scope.Capabilities) > 0 ||
+		!g.scope.AllZones ||
+		g.scope.RecordGroups != nil
+}
+
+// AccountTenants returns the tenant memberships of account name visible to caller c, sorted by slug.
+// Global Administrators (ManageServer) receive all existing tenants of the target account.
+// A tenant_admin (without ManageServer) receives exclusively the tenants they administer in which the
+// non-administrator target account is a member, returning ErrNotFound indistinguishably for unknown
+// accounts, Global Administrators, or accounts outside their administered tenants (zero oracle).
+// Any restricted token (ACMEOnly, granular Rules, Views, Capabilities, non-AllZones, explicit
+// RecordGroups, or without ManageServer / tenant_admin privilege) receives ErrForbidden.
+func (m *Manager) AccountTenants(ctx context.Context, c *Caller, name string) ([]MeTenant, error) {
+	g, d, err := c.resolve(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if g.session && g.account.MustChangePassword {
+		return nil, ErrPasswordChange
+	}
+	if g.isRestrictedToken() {
+		return nil, ErrForbidden
+	}
+	if g.isGlobalAdmin() {
+		a := d.accounts[rules.Fold(name)]
+		if a == nil {
+			return nil, ErrNotFound
+		}
+		out := make([]MeTenant, 0, len(a.tenants))
+		for slug, tm := range a.tenants {
+			if t := d.tenants[slug]; t != nil {
+				out = append(out, MeTenant{Slug: t.Slug, Name: t.Name, Role: tm.Role})
+			}
+		}
+		slices.SortFunc(out, func(a, b MeTenant) int { return cmp.Compare(a.Slug, b.Slug) })
+		return out, nil
+	}
+	if !g.isAnyTenantAdmin() {
+		return nil, ErrForbidden
+	}
+	a := d.accounts[rules.Fold(name)]
+	if a == nil || a.Administrator {
+		return nil, ErrNotFound
+	}
+	out := make([]MeTenant, 0, len(a.tenants))
+	for slug, tm := range a.tenants {
+		if !g.isTenantAdmin(slug) {
+			continue
+		}
+		t := d.tenants[slug]
+		out = append(out, MeTenant{Slug: t.Slug, Name: t.Name, Role: tm.Role})
+	}
+	if len(out) == 0 {
+		return nil, ErrNotFound
+	}
+	slices.SortFunc(out, func(a, b MeTenant) int { return cmp.Compare(a.Slug, b.Slug) })
+	return out, nil
+}
+
 // CheckTenantZoneCreate validates authorization, tenant existence, allowed_zone_suffixes,
 // MaxZones, and MaxRRsets when creating zones in tenantSlug (specs/022 §2, D-0070).
 func (c *Caller) CheckTenantZoneCreate(ctx context.Context, tenantSlug string, zones []dns.Name, addRRsets int) error {

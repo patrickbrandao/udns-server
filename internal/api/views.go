@@ -29,6 +29,7 @@ type viewResponse struct {
 	Inactive      int                `json:"inactive"`
 	RecordGroups  []string           `json:"record_groups"`
 	GroupWarnings []groupWarningView `json:"group_warnings,omitempty"`
+	Role          string             `json:"role,omitempty"`
 	Version       string             `json:"version"`
 }
 
@@ -62,6 +63,11 @@ func formatView(v store.ViewInfo) viewResponse {
 func formatViewFor(r *request, v store.ViewInfo) viewResponse {
 	res := formatView(v)
 	if r != nil && r.caller != nil {
+		if role, err := r.caller.ViewRole(r, v.Zone, v.View); err == nil {
+			if p := defaultViewRolePtr(role); p != nil {
+				res.Role = *p
+			}
+		}
 		if len(res.RecordGroups) > 0 {
 			vis := make([]string, 0, len(res.RecordGroups))
 			for _, g := range res.RecordGroups {

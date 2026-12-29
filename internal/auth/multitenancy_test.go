@@ -1631,3 +1631,179 @@ func TestF19SecurityReviewRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestAccountTenantsIsolation(t *testing.T) {
+	x := newTester(t)
+	ctx := t.Context()
+	x.addZone(zoneA)
+	x.addView(zoneA, "internal", 10)
+
+	x.addAccount("admin", true)
+	x.addAccount("admin2", true)
+	x.addAccount("multi", false)
+	x.addAccount("ta-alpha", false)
+	x.addAccount("ta-both", false)
+	x.addAccount("beta-only", false)
+	x.addAccount("tviewer", false)
+	x.addAccount("solo", false)
+	must[Account](t)(x.CreateAccount(ctx, x.Operator(), NewAccount{Name: "tempadmin", Administrator: true, Password: secret(testPassword)}))
+
+	admin := x.caller(x.login("admin"))
+	op := x.Operator()
+
+	// Create tenants out of alphabetical order to verify slug sorting.
+	must[Tenant](t)(x.CreateTenant(ctx, admin, TenantInput{Slug: "t-zebra", Name: "Zebra Corp"}))
+	must[Tenant](t)(x.CreateTenant(ctx, admin, TenantInput{Slug: "t-alpha", Name: "Alpha Inc"}))
+	must[Tenant](t)(x.CreateTenant(ctx, admin, TenantInput{Slug: "t-beta", Name: "Beta LLC"}))
+	x.addGroup("grp-a", "t-alpha")
+
+	// Populate memberships.
+	must[TenantMember](t)(x.SetTenantMember(ctx, admin, "t-zebra", "multi", TenantEditor, store.Version{}))
+	must[TenantMember](t)(x.SetTenantMember(ctx, admin, "t-alpha", "multi", TenantViewer, store.Version{}))
+	must[TenantMember](t)(x.SetTenantMember(ctx, admin, "t-beta", "multi", TenantAdmin, store.Version{}))
+
+	must[TenantMember](t)(x.SetTenantMember(ctx, admin, "t-alpha", "ta-alpha", TenantAdmin, store.Version{}))
+	must[TenantMember](t)(x.SetTenantMember(ctx, admin, "t-beta", "ta-alpha", TenantViewer, store.Version{}))
+
+	must[TenantMember](t)(x.SetTenantMember(ctx, admin, "t-alpha", "ta-both", TenantAdmin, store.Version{}))
+	must[TenantMember](t)(x.SetTenantMember(ctx, admin, "t-zebra", "ta-both", TenantAdmin, store.Version{}))
+
+	must[TenantMember](t)(x.SetTenantMember(ctx, admin, "t-beta", "beta-only", TenantViewer, store.Version{}))
+	must[TenantMember](t)(x.SetTenantMember(ctx, admin, "t-alpha", "tviewer", TenantViewer, store.Version{}))
+	must[TenantMember](t)(x.SetTenantMember(ctx, admin, "t-alpha", "admin2", TenantAdmin, store.Version{}))
+
+	// 1. Global Admin (session, operator, unrestricted full admin token) receives all tenants sorted by slug.
+	fullAdmTok, _, _ := x.token("admin", NewToken{Name: "full-adm", Scope: Scope{Role: Administrator, AllZones: true}})
+	fullAdmAllGroupsTok, _, _ := x.token("admin", NewToken{Name: "full-adm-allgrp", Scope: Scope{Role: Administrator, AllZones: true, AllRecordGroups: true}})
+	wantAll := []MeTenant{
+		{Slug: "t-alpha", Name: "Alpha Inc", Role: TenantViewer},
+		{Slug: "t-beta", Name: "Beta LLC", Role: TenantAdmin},
+		{Slug: "t-zebra", Name: "Zebra Corp", Role: TenantEditor},
+	}
+	for label, caller := range map[string]*Caller{
+		"session":            admin,
+		"operator":           op,
+		"full-token":         fullAdmTok,
+		"full-token-allgrps": fullAdmAllGroupsTok,
+	} {
+		t.Run("global-admin/"+label, func(t *testing.T) {
+			got := must[[]MeTenant](t)(x.AccountTenants(ctx, caller, "MULTI"))
+			if !slices.Equal(got, wantAll) {
+				t.Fatalf("%s AccountTenants(multi) = %+v, want %+v", label, got, wantAll)
+			}
+		})
+	}
+	if empty := must[[]MeTenant](t)(x.AccountTenants(ctx, admin, "solo")); len(empty) != 0 {
+		t.Fatalf("admin AccountTenants(solo) = %+v, want empty", empty)
+	}
+	wantError(t, second(x.AccountTenants(ctx, admin, "ghost")), ErrNotFound)
+
+	// 2. tenant_admin (ta-alpha: admin of t-alpha, viewer of t-beta) sees ONLY t-alpha, never t-beta or t-zebra.
+	taAlpha := x.caller(x.login("ta-alpha"))
+	gotAlpha := must[[]MeTenant](t)(x.AccountTenants(ctx, taAlpha, "multi"))
+	wantAlpha := []MeTenant{{Slug: "t-alpha", Name: "Alpha Inc", Role: TenantViewer}}
+	if !slices.Equal(gotAlpha, wantAlpha) {
+		t.Fatalf("ta-alpha AccountTenants(multi) = %+v, want %+v", gotAlpha, wantAlpha)
+	}
+	// Anti-oracle: nonexistent, outside-tenant, no-tenant, and Global Admin (even in t-alpha) all return ErrNotFound.
+	for _, target := range []string{"ghost", "beta-only", "solo", "admin2", "admin"} {
+		t.Run("ta-alpha-anti-oracle/"+target, func(t *testing.T) {
+			wantError(t, second(x.AccountTenants(ctx, taAlpha, target)), ErrNotFound)
+		})
+	}
+
+	// ta-both (admin of t-alpha and t-zebra) sees both sorted by slug, never t-beta.
+	taBoth := x.caller(x.login("ta-both"))
+	gotBoth := must[[]MeTenant](t)(x.AccountTenants(ctx, taBoth, "multi"))
+	wantBoth := []MeTenant{
+		{Slug: "t-alpha", Name: "Alpha Inc", Role: TenantViewer},
+		{Slug: "t-zebra", Name: "Zebra Corp", Role: TenantEditor},
+	}
+	if !slices.Equal(gotBoth, wantBoth) {
+		t.Fatalf("ta-both AccountTenants(multi) = %+v, want %+v", gotBoth, wantBoth)
+	}
+
+	// 3. Unrestricted tenant_admin token (Role: ZoneAdmin, AllZones: true) works (scoped to administered tenants),
+	//    while any restricted token (Role < ZoneAdmin, non-AllZones, Views, RecordGroups, Capabilities) is refused.
+	must[Permission](t)(x.SetZonePermission(ctx, admin, "ta-alpha", zoneA, PermissionInput{Role: ZoneAdmin}, store.Version{}))
+	taZATok, _, _ := x.token("ta-alpha", NewToken{Name: "ta-za", Scope: Scope{Role: ZoneAdmin, AllZones: true}})
+	if got := must[[]MeTenant](t)(x.AccountTenants(ctx, taZATok, "multi")); !slices.Equal(got, wantAlpha) {
+		t.Fatalf("ta-za token AccountTenants(multi) = %+v, want %+v", got, wantAlpha)
+	}
+
+	// Unrestricted dual-role admin2 token downgraded to ZoneAdmin stays strictly capped to t-alpha only.
+	adm2UnrestrZATok, _, _ := x.token("admin2", NewToken{Name: "adm2-unrestr-za", Scope: Scope{Role: ZoneAdmin, AllZones: true}})
+	if got := must[[]MeTenant](t)(x.AccountTenants(ctx, adm2UnrestrZATok, "multi")); !slices.Equal(got, wantAlpha) {
+		t.Fatalf("adm2 unrestricted ZoneAdmin token AccountTenants(multi) = %+v, want %+v", got, wantAlpha)
+	}
+	wantError(t, second(x.AccountTenants(ctx, adm2UnrestrZATok, "beta-only")), ErrNotFound)
+
+	// 4. Non-privileged accounts and ALL restricted tokens (for admin, admin2 dual-role, and tenant_admin) are refused ErrForbidden.
+	tviewer := x.caller(x.login("tviewer"))
+	solo := x.caller(x.login("solo"))
+	wantError(t, second(x.AccountTenants(ctx, tviewer, "multi")), ErrForbidden)
+	wantError(t, second(x.AccountTenants(ctx, solo, "multi")), ErrForbidden)
+
+	taEdTok, _, _ := x.token("ta-alpha", NewToken{Name: "ta-ed", Scope: Scope{Role: Editor, AllZones: true}})
+	taZoneTok, _, _ := x.token("ta-alpha", NewToken{Name: "ta-zone", Scope: Scope{Role: ZoneAdmin, Zones: []dns.Name{zoneA}}})
+	taViewTok, _, _ := x.token("ta-alpha", NewToken{
+		Name:  "ta-view",
+		Scope: Scope{Role: ZoneAdmin, Zones: []dns.Name{zoneA}, Views: map[dns.Name][]string{zoneA: {"internal"}}},
+	})
+	taGrpOnlyTok, _, _ := x.token("ta-alpha", NewToken{Name: "ta-grp-only", Scope: Scope{Role: ZoneAdmin, RecordGroups: []string{"grp-a"}}})
+	taAllZonesGrpTok, _, _ := x.token("ta-alpha", NewToken{Name: "ta-allzones-grp", Scope: Scope{Role: ZoneAdmin, AllZones: true, RecordGroups: []string{"grp-a"}}})
+	taEmptyGrpTok, _, _ := x.token("ta-alpha", NewToken{Name: "ta-empty-grp", Scope: Scope{Role: ZoneAdmin, AllZones: true, RecordGroups: []string{}}})
+	taCapTok, _, _ := x.token("ta-alpha", NewToken{Name: "ta-cap", Scope: Scope{Role: ZoneAdmin, AllZones: true, Capabilities: []string{"manage_options"}}})
+
+	admEditorTok, _, _ := x.token("admin", NewToken{Name: "adm-ed", Scope: Scope{Role: Editor, AllZones: true}})
+	admZoneTok, _, _ := x.token("admin", NewToken{Name: "adm-zone", Scope: Scope{Role: Administrator, Zones: []dns.Name{zoneA}}})
+	admViewTok, _, _ := x.token("admin", NewToken{
+		Name:  "adm-view",
+		Scope: Scope{Role: Administrator, AllZones: true, Views: map[dns.Name][]string{zoneA: {"internal"}}},
+	})
+	admGrpTok, _, _ := x.token("admin", NewToken{Name: "adm-grp", Scope: Scope{Role: Administrator, AllZones: true, RecordGroups: []string{"grp-a"}}})
+	admEmptyGrpTok, _, _ := x.token("admin", NewToken{Name: "adm-empty-grp", Scope: Scope{Role: Administrator, AllZones: true, RecordGroups: []string{}}})
+	admCapTok, _, _ := x.token("admin", NewToken{Name: "adm-cap", Scope: Scope{Role: Administrator, AllZones: true, Capabilities: []string{"manage_options"}}})
+	admACMETok, _, _ := x.token("admin", NewToken{Name: "adm-acme", Scope: Scope{Role: Editor, AllZones: true, ACMEOnly: true}})
+	admRulesTok, _, _ := x.token("admin", NewToken{
+		Name:  "adm-rules",
+		Scope: Scope{Role: Editor, Zones: []dns.Name{zoneA}, Rules: []Rule{{Pattern: "app.a.example", Types: []dns.Type{dns.TypeA}}}},
+	})
+
+	// Dual-role admin2 restricted tokens (single global zone, group-only, reduced capabilities) must all return ErrForbidden!
+	adm2ZATok, _, _ := x.token("admin2", NewToken{Name: "adm2-za-zone", Scope: Scope{Role: ZoneAdmin, Zones: []dns.Name{zoneA}}})
+	adm2GrpTok, _, _ := x.token("admin2", NewToken{Name: "adm2-grp-only", Scope: Scope{Role: ZoneAdmin, RecordGroups: []string{"grp-a"}}})
+	adm2CapTok, _, _ := x.token("admin2", NewToken{Name: "adm2-cap", Scope: Scope{Role: ZoneAdmin, AllZones: true, Capabilities: []string{"manage_options"}}})
+
+	for label, tok := range map[string]*Caller{
+		"ta-editor":       taEdTok,
+		"ta-zone":         taZoneTok,
+		"ta-view":         taViewTok,
+		"ta-grp-only":     taGrpOnlyTok,
+		"ta-allzones-grp": taAllZonesGrpTok,
+		"ta-empty-grp":    taEmptyGrpTok,
+		"ta-cap":          taCapTok,
+		"adm-editor":      admEditorTok,
+		"adm-zone":        admZoneTok,
+		"adm-view":        admViewTok,
+		"adm-grp":         admGrpTok,
+		"adm-empty-grp":   admEmptyGrpTok,
+		"adm-cap":         admCapTok,
+		"adm-acme":        admACMETok,
+		"adm-rules":       admRulesTok,
+		"adm2-za-zone":    adm2ZATok,
+		"adm2-grp-only":   adm2GrpTok,
+		"adm2-cap":        adm2CapTok,
+	} {
+		t.Run("restricted-token/"+label, func(t *testing.T) {
+			wantError(t, second(x.AccountTenants(ctx, tok, "multi")), ErrForbidden)
+		})
+	}
+
+	// 5. Temporary password session -> ErrPasswordChange; revoked session -> ErrUnauthenticated.
+	tempSess := must[Session](t)(x.Login(ctx, "tempadmin", secret(testPassword), someone))
+	tempCaller := must[*Caller](t)(x.Session(ctx, tempSess.Value))
+	wantError(t, second(x.AccountTenants(ctx, tempCaller, "multi")), ErrPasswordChange)
+	x.EndSession(tempSess.Value)
+	wantError(t, second(x.AccountTenants(ctx, tempCaller, "multi")), ErrUnauthenticated)
+}

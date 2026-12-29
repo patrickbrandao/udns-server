@@ -6735,6 +6735,9 @@ components:
           type: array
           maxItems: 1000
           items: { $ref: "#/components/schemas/GroupCompositionWarning" }
+        role:
+          description: Effective role of the caller on this named view (F19).
+          $ref: "#/components/schemas/DefaultViewRole"
         version: { $ref: "#/components/schemas/Version" }
     ViewList:
       type: object
@@ -7999,6 +8002,9 @@ components:
           oneOf:
             - $ref: "#/components/schemas/TenantSlug"
             - type: "null"
+        role:
+          description: Effective role of the caller on this Record Group (F19).
+          $ref: "#/components/schemas/GroupRole"
     RecordGroupPage:
       type: object
       required: [items, next_cursor]

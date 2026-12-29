@@ -954,3 +954,507 @@ func TestF19SecurityReviewRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestF19RoleFieldsAndUserTenants(t *testing.T) {
+	t.Run("record-group-role", func(t *testing.T) {
+		x := newTester(t)
+		admin := x.signedIn("admin", true, false)
+		gAdmin := x.signedIn("gadmin", false, false)
+		gEditor := x.signedIn("geditor", false, false)
+		tViewer := x.signedIn("tviewer", false, false)
+		tAdmin := x.signedIn("tadmin", false, false)
+
+		x.do(call{
+			method: "POST", path: "/tenants", session: admin,
+			body: map[string]any{"slug": "t-acme", "name": "Acme"},
+		}).want(http.StatusCreated, "")
+		x.do(call{
+			method: "PUT", path: "/tenants/t-acme/members/tviewer", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body:   map[string]any{"role": "tenant_viewer"},
+		}).want(http.StatusOK, "")
+		x.do(call{
+			method: "PUT", path: "/tenants/t-acme/members/tadmin", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body:   map[string]any{"role": "tenant_admin"},
+		}).want(http.StatusOK, "")
+
+		// Global Admin POST / PUT / GET / list / 412 -> role == "group_admin".
+		created := x.do(call{
+			method: "POST", path: "/record-groups", session: admin,
+			body: map[string]any{"name": "grp-shared", "description": "shared", "tenant_id": "t-acme"},
+		}).want(http.StatusCreated, "")
+		if created.body["role"] != "group_admin" {
+			t.Fatalf("POST /record-groups admin role = %v, want group_admin", created.body["role"])
+		}
+		staleVer := etagOf(created)
+		updated := x.do(call{
+			method: "PUT", path: "/record-groups/grp-shared", session: admin, ifMatch: staleVer,
+			body: map[string]any{"description": "shared v2"},
+		}).want(http.StatusOK, "")
+		if updated.body["role"] != "group_admin" {
+			t.Fatalf("PUT /record-groups/grp-shared admin role = %v, want group_admin", updated.body["role"])
+		}
+		conf := x.do(call{
+			method: "PUT", path: "/record-groups/grp-shared", session: admin, ifMatch: staleVer,
+			body: map[string]any{"description": "conflict"},
+		}).want(http.StatusPreconditionFailed, "version_conflict")
+		if cur, _ := conf.body["current"].(map[string]any); cur["role"] != "group_admin" {
+			t.Fatalf("412 current.role = %v, want group_admin", cur["role"])
+		}
+
+		// tenant_admin creating a new group in own tenant -> role == "group_admin".
+		taCreated := x.do(call{
+			method: "POST", path: "/record-groups", session: tAdmin,
+			body: map[string]any{"name": "grp-ta", "description": "by ta", "tenant_id": "t-acme"},
+		}).want(http.StatusCreated, "")
+		if taCreated.body["role"] != "group_admin" {
+			t.Fatalf("POST /record-groups tenant_admin role = %v, want group_admin", taCreated.body["role"])
+		}
+
+		// Direct group_admin and direct editor permissions on grp-shared.
+		x.do(call{
+			method: "PUT", path: "/users/gadmin/group-permissions/grp-shared", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body:   map[string]any{"role": "group_admin"},
+		}).want(http.StatusOK, "")
+		x.do(call{
+			method: "PUT", path: "/users/geditor/group-permissions/grp-shared", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body:   map[string]any{"role": "editor"},
+		}).want(http.StatusOK, "")
+
+		// Reduced-scope tokens from Global Admin (administrator/group-only, editor) and direct group_admin (viewer),
+		// plus tenant_admin token with explicit record_groups: [] (zero groups visible).
+		tokAdmGrpAns := x.do(call{
+			method: "POST", path: "/tokens", session: admin,
+			body: map[string]any{
+				"name": "grp-adm-tok", "role": "administrator", "zones": []string{},
+				"record_groups": []string{"grp-shared"},
+				"acme_only":     false, "acme_name": nil, "expires_at": nil,
+			},
+		}).want(http.StatusCreated, "")
+		tokAdmGrp, _ := tokAdmGrpAns.body["secret"].(string)
+
+		tokEdAns := x.do(call{
+			method: "POST", path: "/tokens", session: admin,
+			body: map[string]any{
+				"name": "grp-ed-tok", "role": "editor", "zones": []string{},
+				"record_groups": []string{"grp-shared"},
+				"acme_only":     false, "acme_name": nil, "expires_at": nil,
+			},
+		}).want(http.StatusCreated, "")
+		tokEd, _ := tokEdAns.body["secret"].(string)
+
+		tokViewAns := x.do(call{
+			method: "POST", path: "/tokens", session: gAdmin,
+			body: map[string]any{
+				"name": "grp-view-tok", "role": "viewer", "zones": []string{},
+				"record_groups": []string{"grp-shared"},
+				"acme_only":     false, "acme_name": nil, "expires_at": nil,
+			},
+		}).want(http.StatusCreated, "")
+		tokView, _ := tokViewAns.body["secret"].(string)
+
+		taNoGrpTokAns := x.do(call{
+			method: "POST", path: "/tokens", session: tAdmin,
+			body: map[string]any{
+				"name": "ta-nogrp-tok", "role": "zone_admin", "zones": nil,
+				"record_groups": []string{},
+				"acme_only":     false, "acme_name": nil, "expires_at": nil,
+			},
+		}).want(http.StatusCreated, "")
+		taNoGrpTok, _ := taNoGrpTokAns.body["secret"].(string)
+
+		checkGroupRole := func(label string, sess, tok, want string) {
+			t.Helper()
+			got := x.do(call{method: "GET", path: "/record-groups/grp-shared", session: sess, token: tok}).want(http.StatusOK, "")
+			if got.body["role"] != want {
+				t.Fatalf("%s GET /record-groups/grp-shared role = %v, want %q", label, got.body["role"], want)
+			}
+			list := x.do(call{method: "GET", path: "/record-groups", session: sess, token: tok}).want(http.StatusOK, "")
+			items, _ := list.body["items"].([]any)
+			found := false
+			for _, it := range items {
+				m, _ := it.(map[string]any)
+				if m["name"] == "grp-shared" {
+					found = true
+					if m["role"] != want {
+						t.Fatalf("%s GET /record-groups item role = %v, want %q", label, m["role"], want)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("%s GET /record-groups missing grp-shared", label)
+			}
+		}
+
+		checkGroupRole("global-admin", admin, "", "group_admin")
+		checkGroupRole("direct-group-admin", gAdmin, "", "group_admin")
+		checkGroupRole("direct-editor", gEditor, "", "editor")
+		checkGroupRole("tenant-viewer", tViewer, "", "viewer")
+		checkGroupRole("token-admin-group-only", "", tokAdmGrp, "group_admin")
+		checkGroupRole("token-editor", "", tokEd, "editor")
+		checkGroupRole("token-viewer", "", tokView, "viewer")
+
+		// tenant_admin token with explicit record_groups: [] sees zero groups and gets 404 anti-oracle.
+		noGrpList := x.do(call{method: "GET", path: "/record-groups", token: taNoGrpTok}).want(http.StatusOK, "")
+		if items, _ := noGrpList.body["items"].([]any); len(items) != 0 {
+			t.Fatalf("ta-nogrp-tok GET /record-groups = %v, want empty", items)
+		}
+		x.do(call{method: "GET", path: "/record-groups/grp-shared", token: taNoGrpTok}).want(http.StatusNotFound, "not_found")
+
+		// Direct group_admin PUT /record-groups/grp-shared also returns role == "group_admin".
+		gaPut := x.do(call{
+			method: "PUT", path: "/record-groups/grp-shared", session: gAdmin, ifMatch: etagOf(updated),
+			body: map[string]any{"description": "by gadmin"},
+		}).want(http.StatusOK, "")
+		if gaPut.body["role"] != "group_admin" {
+			t.Fatalf("PUT /record-groups/grp-shared gadmin role = %v, want group_admin", gaPut.body["role"])
+		}
+	})
+
+	t.Run("view-role", func(t *testing.T) {
+		x := newTester(t)
+		admin := x.signedIn("admin", true, false)
+		zAdmin := x.signedIn("zadmin", false, false)
+		edViews := x.signedIn("edviews", false, false)
+		mixed := x.signedIn("mixed", false, false)
+		x.addZone("example.com")
+
+		// Global Admin POST / PUT / GET / 412 -> role == "zone_admin" (maps Administrator -> DefaultViewRole zone_admin).
+		vInt := x.do(call{
+			method: "POST", path: "/zones/example.com/views", session: admin,
+			body: map[string]any{"name": "internal", "priority": 10, "networks": []string{"10.0.0.0/8"}},
+		}).want(http.StatusCreated, "")
+		if vInt.body["role"] != "zone_admin" {
+			t.Fatalf("POST /views admin role = %v, want zone_admin", vInt.body["role"])
+		}
+		staleVer := etagOf(vInt)
+		vIntUpd := x.do(call{
+			method: "PUT", path: "/zones/example.com/views/internal", session: admin, ifMatch: staleVer,
+			body: map[string]any{"priority": 11, "networks": []string{"10.0.0.0/8"}},
+		}).want(http.StatusOK, "")
+		if vIntUpd.body["role"] != "zone_admin" {
+			t.Fatalf("PUT /views/internal admin role = %v, want zone_admin", vIntUpd.body["role"])
+		}
+		vConf := x.do(call{
+			method: "PUT", path: "/zones/example.com/views/internal", session: admin, ifMatch: staleVer,
+			body: map[string]any{"priority": 12, "networks": []string{"10.0.0.0/8"}},
+		}).want(http.StatusPreconditionFailed, "version_conflict")
+		if cur, _ := vConf.body["current"].(map[string]any); cur["role"] != "zone_admin" {
+			t.Fatalf("412 view current.role = %v, want zone_admin", cur["role"])
+		}
+
+		// zone_admin creates staging view and sees role == "zone_admin" on POST/PUT/GET/list.
+		x.do(call{
+			method: "PUT", path: "/users/zadmin/permissions/example.com", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body:   map[string]any{"role": "zone_admin"},
+		}).want(http.StatusOK, "")
+		vStg := x.do(call{
+			method: "POST", path: "/zones/example.com/views", session: zAdmin,
+			body: map[string]any{"name": "staging", "priority": 20, "networks": []string{"172.16.0.0/12"}},
+		}).want(http.StatusCreated, "")
+		if vStg.body["role"] != "zone_admin" {
+			t.Fatalf("POST /views zadmin role = %v, want zone_admin", vStg.body["role"])
+		}
+		vStg = x.do(call{
+			method: "PUT", path: "/zones/example.com/views/staging", session: zAdmin, ifMatch: etagOf(vStg),
+			body: map[string]any{"priority": 21, "networks": []string{"172.16.0.0/12"}},
+		}).want(http.StatusOK, "")
+		if vStg.body["role"] != "zone_admin" {
+			t.Fatalf("PUT /views/staging zadmin role = %v, want zone_admin", vStg.body["role"])
+		}
+		// Third hidden view to verify isolation.
+		x.do(call{
+			method: "POST", path: "/zones/example.com/views", session: admin,
+			body: map[string]any{"name": "secret", "priority": 30, "networks": []string{"198.51.100.0/24"}},
+		}).want(http.StatusCreated, "")
+
+		// mixed has distinct per-view roles: internal=viewer, staging=editor, @default=none, secret omitted.
+		x.do(call{
+			method: "PUT", path: "/users/mixed/permissions/example.com", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body: map[string]any{
+				"role":       "none",
+				"views_mode": "explicit",
+				"views": []any{
+					map[string]any{"view": "@default", "role": "none"},
+					map[string]any{"view": "internal", "role": "viewer"},
+					map[string]any{"view": "staging", "role": "editor"},
+				},
+			},
+		}).want(http.StatusOK, "")
+
+		lvMixed := x.do(call{method: "GET", path: "/zones/example.com/views", session: mixed}).want(http.StatusOK, "")
+		items, _ := lvMixed.body["items"].([]any)
+		if len(items) != 2 {
+			t.Fatalf("mixed GET /views returned %d items, want 2: %s", len(items), lvMixed.raw)
+		}
+		gotRoles := map[string]any{}
+		for _, it := range items {
+			m, _ := it.(map[string]any)
+			name, _ := m["name"].(string)
+			gotRoles[name] = m["role"]
+		}
+		if gotRoles["internal"] != "viewer" || gotRoles["staging"] != "editor" {
+			t.Fatalf("mixed GET /views roles = %v, want internal=viewer staging=editor", gotRoles)
+		}
+		if g := x.do(call{method: "GET", path: "/zones/example.com/views/internal", session: mixed}).want(http.StatusOK, ""); g.body["role"] != "viewer" {
+			t.Fatalf("mixed GET /views/internal role = %v, want viewer", g.body["role"])
+		}
+		if g := x.do(call{method: "GET", path: "/zones/example.com/views/staging", session: mixed}).want(http.StatusOK, ""); g.body["role"] != "editor" {
+			t.Fatalf("mixed GET /views/staging role = %v, want editor", g.body["role"])
+		}
+		x.do(call{method: "GET", path: "/zones/example.com/views/secret", session: mixed}).want(http.StatusNotFound, "not_found")
+
+		// Token restricted to a single view with reduced role (zone_admin -> viewer on staging only).
+		tokAns := x.do(call{
+			method: "POST", path: "/tokens", session: zAdmin,
+			body: map[string]any{
+				"name":      "staging-ro",
+				"role":      "viewer",
+				"zones":     []string{"example.com"},
+				"views":     []any{map[string]any{"zone": "example.com", "views": []string{"staging"}}},
+				"acme_only": false, "acme_name": nil, "expires_at": nil,
+			},
+		}).want(http.StatusCreated, "")
+		tok, _ := tokAns.body["secret"].(string)
+		lvTok := x.do(call{method: "GET", path: "/zones/example.com/views", token: tok}).want(http.StatusOK, "")
+		tokItems, _ := lvTok.body["items"].([]any)
+		if len(tokItems) != 1 {
+			t.Fatalf("view-restricted token GET /views returned %d items, want 1: %s", len(tokItems), lvTok.raw)
+		}
+		if m, _ := tokItems[0].(map[string]any); m["name"] != "staging" || m["role"] != "viewer" {
+			t.Fatalf("view-restricted token view item = %v, want staging/viewer", m)
+		}
+		if g := x.do(call{method: "GET", path: "/zones/example.com/views/staging", token: tok}).want(http.StatusOK, ""); g.body["role"] != "viewer" {
+			t.Fatalf("view-restricted token GET /views/staging role = %v, want viewer", g.body["role"])
+		}
+		x.do(call{method: "GET", path: "/zones/example.com/views/internal", token: tok}).want(http.StatusNotFound, "not_found")
+
+		// Editor with manage_views capability creating and updating a view receives role == "editor".
+		x.do(call{
+			method: "PUT", path: "/users/edviews/permissions/example.com", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body: map[string]any{
+				"role":         "editor",
+				"capabilities": map[string]any{"manage_views": true},
+			},
+		}).want(http.StatusOK, "")
+		vEd := x.do(call{
+			method: "POST", path: "/zones/example.com/views", session: edViews,
+			body: map[string]any{"name": "edview", "priority": 40, "networks": []string{"203.0.113.0/24"}},
+		}).want(http.StatusCreated, "")
+		if vEd.body["role"] != "editor" {
+			t.Fatalf("POST /views editor+manage_views role = %v, want editor", vEd.body["role"])
+		}
+		vEdUpd := x.do(call{
+			method: "PUT", path: "/zones/example.com/views/edview", session: edViews, ifMatch: etagOf(vEd),
+			body: map[string]any{"priority": 41, "networks": []string{"203.0.113.0/24"}},
+		}).want(http.StatusOK, "")
+		if vEdUpd.body["role"] != "editor" {
+			t.Fatalf("PUT /views/edview editor+manage_views role = %v, want editor", vEdUpd.body["role"])
+		}
+
+		// Global Admin token restricted to a single view still maps Administrator -> DefaultViewRole "zone_admin".
+		admViewTokAns := x.do(call{
+			method: "POST", path: "/tokens", session: admin,
+			body: map[string]any{
+				"name":      "adm-int-only",
+				"role":      "administrator",
+				"zones":     []string{"example.com"},
+				"views":     []any{map[string]any{"zone": "example.com", "views": []string{"internal"}}},
+				"acme_only": false, "acme_name": nil, "expires_at": nil,
+			},
+		}).want(http.StatusCreated, "")
+		admViewTok, _ := admViewTokAns.body["secret"].(string)
+		lvAdmTok := x.do(call{method: "GET", path: "/zones/example.com/views", token: admViewTok}).want(http.StatusOK, "")
+		admTokItems, _ := lvAdmTok.body["items"].([]any)
+		if len(admTokItems) != 1 {
+			t.Fatalf("admin view-restricted token GET /views returned %d items, want 1: %s", len(admTokItems), lvAdmTok.raw)
+		}
+		if m, _ := admTokItems[0].(map[string]any); m["name"] != "internal" || m["role"] != "zone_admin" {
+			t.Fatalf("admin view-restricted token item = %v, want internal/zone_admin", m)
+		}
+		if g := x.do(call{method: "GET", path: "/zones/example.com/views/internal", token: admViewTok}).want(http.StatusOK, ""); g.body["role"] != "zone_admin" {
+			t.Fatalf("admin view-restricted token GET /views/internal role = %v, want zone_admin", g.body["role"])
+		}
+		x.do(call{method: "GET", path: "/zones/example.com/views/staging", token: admViewTok}).want(http.StatusNotFound, "not_found")
+	})
+
+	t.Run("user-tenants-and-isolation", func(t *testing.T) {
+		x := newTester(t)
+		admin := x.signedIn("admin", true, false)
+		_ = x.signedIn("admin2", true, false)
+		taAlpha := x.signedIn("taalpha", false, false)
+		_ = x.signedIn("multi", false, false)
+		_ = x.signedIn("betaonly", false, false)
+		_ = x.signedIn("solo", false, false)
+		x.addZone("example.com")
+
+		x.do(call{
+			method: "POST", path: "/tenants", session: admin,
+			body: map[string]any{"slug": "t-beta", "name": "Tenant Beta"},
+		}).want(http.StatusCreated, "")
+		x.do(call{
+			method: "POST", path: "/tenants", session: admin,
+			body: map[string]any{"slug": "t-alpha", "name": "Tenant Alpha"},
+		}).want(http.StatusCreated, "")
+
+		x.do(call{
+			method: "PUT", path: "/tenants/t-beta/members/multi", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body:   map[string]any{"role": "tenant_editor"},
+		}).want(http.StatusOK, "")
+		x.do(call{
+			method: "PUT", path: "/tenants/t-alpha/members/multi", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body:   map[string]any{"role": "tenant_viewer"},
+		}).want(http.StatusOK, "")
+		x.do(call{
+			method: "PUT", path: "/tenants/t-alpha/members/taalpha", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body:   map[string]any{"role": "tenant_admin"},
+		}).want(http.StatusOK, "")
+		x.do(call{
+			method: "PUT", path: "/tenants/t-alpha/members/admin2", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body:   map[string]any{"role": "tenant_admin"},
+		}).want(http.StatusOK, "")
+		x.do(call{
+			method: "PUT", path: "/tenants/t-beta/members/betaonly", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body:   map[string]any{"role": "tenant_viewer"},
+		}).want(http.StatusOK, "")
+
+		checkMultiTenants := func(label string, obj map[string]any) {
+			t.Helper()
+			ts, _ := obj["tenants"].([]any)
+			if len(ts) != 2 {
+				t.Fatalf("%s tenants = %v, want 2 entries", label, obj["tenants"])
+			}
+			first, _ := ts[0].(map[string]any)
+			second, _ := ts[1].(map[string]any)
+			if first["slug"] != "t-alpha" || first["name"] != "Tenant Alpha" || first["role"] != "tenant_viewer" ||
+				second["slug"] != "t-beta" || second["name"] != "Tenant Beta" || second["role"] != "tenant_editor" {
+				t.Fatalf("%s tenants mismatch (want sorted t-alpha, t-beta): %v", label, ts)
+			}
+		}
+
+		// Global Admin GET /users/{user}, GET /users, POST /users, PATCH /users/{user}, and 412 conflict.
+		gotMulti := x.do(call{method: "GET", path: "/users/multi", session: admin}).want(http.StatusOK, "")
+		checkMultiTenants("GET /users/multi", gotMulti.body)
+
+		gotSolo := x.do(call{method: "GET", path: "/users/solo", session: admin}).want(http.StatusOK, "")
+		if _, has := gotSolo.body["tenants"]; has {
+			t.Fatalf("GET /users/solo expected tenants omitted when empty, got %v", gotSolo.body["tenants"])
+		}
+
+		listAns := x.do(call{method: "GET", path: "/users", session: admin}).want(http.StatusOK, "")
+		listItems, _ := listAns.body["items"].([]any)
+		for _, it := range listItems {
+			m, _ := it.(map[string]any)
+			switch m["username"] {
+			case "multi":
+				checkMultiTenants("GET /users [multi]", m)
+			case "solo":
+				if _, has := m["tenants"]; has {
+					t.Fatalf("GET /users [solo] expected tenants omitted, got %v", m["tenants"])
+				}
+			}
+		}
+
+		createdUser := x.do(call{
+			method: "POST", path: "/users", session: admin,
+			body: map[string]any{"username": "fresh", "email": nil, "administrator": false, "password": testPassword},
+		}).want(http.StatusCreated, "")
+		if _, has := createdUser.body["tenants"]; has {
+			t.Fatalf("POST /users expected tenants omitted, got %v", createdUser.body["tenants"])
+		}
+
+		staleMultiVer := etagOf(gotMulti)
+		patchedMulti := x.do(call{
+			method: "PATCH", path: "/users/multi", session: admin, ifMatch: staleMultiVer,
+			body: map[string]any{"email": "multi@example.com"},
+		}).want(http.StatusOK, "")
+		checkMultiTenants("PATCH /users/multi", patchedMulti.body)
+
+		confMulti := x.do(call{
+			method: "PATCH", path: "/users/multi", session: admin, ifMatch: staleMultiVer,
+			body: map[string]any{"active": false},
+		}).want(http.StatusPreconditionFailed, "version_conflict")
+		curMulti, _ := confMulti.body["current"].(map[string]any)
+		checkMultiTenants("412 PATCH /users/multi current", curMulti)
+
+		// Full Global Admin token also sees tenants on GET /users and GET /users/multi.
+		fullTokAns := x.do(call{
+			method: "POST", path: "/tokens", session: admin,
+			body: map[string]any{
+				"name": "full-adm", "role": "administrator", "zones": nil,
+				"acme_only": false, "acme_name": nil, "expires_at": nil,
+			},
+		}).want(http.StatusCreated, "")
+		fullTok, _ := fullTokAns.body["secret"].(string)
+		checkMultiTenants("GET /users/multi full token", x.do(call{method: "GET", path: "/users/multi", token: fullTok}).want(http.StatusOK, "").body)
+
+		// tenant_admin and restricted Global Admin tokens (without ManageServer) are refused 403 on GET /users*.
+		x.do(call{method: "GET", path: "/users", session: taAlpha}).want(http.StatusForbidden, "forbidden")
+		x.do(call{method: "GET", path: "/users/multi", session: taAlpha}).want(http.StatusForbidden, "forbidden")
+
+		restrTokAns := x.do(call{
+			method: "POST", path: "/tokens", session: admin,
+			body: map[string]any{
+				"name": "restr-adm", "role": "administrator", "zones": []string{"example.com"},
+				"acme_only": false, "acme_name": nil, "expires_at": nil,
+			},
+		}).want(http.StatusCreated, "")
+		restrTok, _ := restrTokAns.body["secret"].(string)
+		x.do(call{method: "GET", path: "/users", token: restrTok}).want(http.StatusForbidden, "forbidden")
+		x.do(call{method: "GET", path: "/users/multi", token: restrTok}).want(http.StatusForbidden, "forbidden")
+
+		// Defense in depth: viewUserFor called with tenant_admin of t-alpha NEVER leaks t-beta,
+		// and called with restricted Global Admin token leaks zero tenants.
+		multiAcc, err := x.Auth.Account(t.Context(), x.Auth.Operator(), "multi")
+		if err != nil {
+			t.Fatalf("Account(multi): %v", err)
+		}
+		taCaller, err := x.Auth.Session(t.Context(), secretOf(taAlpha))
+		if err != nil {
+			t.Fatalf("Session(taalpha): %v", err)
+		}
+		uForTA, err := x.viewUserFor(&request{Context: t.Context(), caller: taCaller}, multiAcc)
+		if err != nil {
+			t.Fatalf("viewUserFor(taalpha): %v", err)
+		}
+		if len(uForTA.Tenants) != 1 || uForTA.Tenants[0].Slug != "t-alpha" || uForTA.Tenants[0].Role != "tenant_viewer" {
+			t.Fatalf("viewUserFor(taalpha) leaked or missed tenants: %+v", uForTA.Tenants)
+		}
+		// Anti-oracle in viewUserFor: taAlpha sees zero tenants for Global Admin (even in t-alpha) and for betaonly.
+		for _, target := range []string{"admin2", "betaonly"} {
+			acc, err := x.Auth.Account(t.Context(), x.Auth.Operator(), target)
+			if err != nil {
+				t.Fatalf("Account(%s): %v", target, err)
+			}
+			u, err := x.viewUserFor(&request{Context: t.Context(), caller: taCaller}, acc)
+			if err != nil {
+				t.Fatalf("viewUserFor(taalpha, %s): %v", target, err)
+			}
+			if len(u.Tenants) != 0 {
+				t.Fatalf("viewUserFor(taalpha, %s) leaked tenants: %+v", target, u.Tenants)
+			}
+		}
+		restrCaller, err := x.Auth.Token(t.Context(), secretOf(restrTok), store.SourceAPI)
+		if err != nil {
+			t.Fatalf("Token(restrTok): %v", err)
+		}
+		uForRestr, err := x.viewUserFor(&request{Context: t.Context(), caller: restrCaller}, multiAcc)
+		if err != nil {
+			t.Fatalf("viewUserFor(restrTok): %v", err)
+		}
+		if len(uForRestr.Tenants) != 0 {
+			t.Fatalf("viewUserFor(restrTok) leaked tenants: %+v", uForRestr.Tenants)
+		}
+	})
+}

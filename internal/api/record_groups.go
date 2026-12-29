@@ -75,6 +75,7 @@ type recordGroupView struct {
 	ContentVersion     string    `json:"content_version"`
 	Version            string    `json:"version"`
 	TenantID           *string   `json:"tenant_id"`
+	Role               string    `json:"role,omitempty"`
 }
 
 func viewRecordGroup(g store.RecordGroupInfo) recordGroupView {
@@ -106,16 +107,30 @@ func viewRecordGroup(g store.RecordGroupInfo) recordGroupView {
 	}
 }
 
+func groupRoleString(role auth.GroupRole) string {
+	switch role {
+	case auth.GroupViewer, auth.GroupEditor, auth.GroupAdmin:
+		return string(role)
+	default:
+		return ""
+	}
+}
+
 func (a *API) viewRecordGroupFor(r *request, g store.RecordGroupInfo) recordGroupView {
 	v := viewRecordGroup(g)
-	if r != nil && r.caller != nil && !r.isGlobalAdminCaller() {
-		count := 0
-		for _, ref := range a.Store.GroupZones(g.Name) {
-			if r.canSeeZoneView(ref.Zone, ref.View) {
-				count++
-			}
+	if r != nil && r.caller != nil {
+		if role, err := r.caller.GroupRole(r, g.Name); err == nil {
+			v.Role = groupRoleString(role)
 		}
-		v.ZoneCount = count
+		if !r.isGlobalAdminCaller() {
+			count := 0
+			for _, ref := range a.Store.GroupZones(g.Name) {
+				if r.canSeeZoneView(ref.Zone, ref.View) {
+					count++
+				}
+			}
+			v.ZoneCount = count
+		}
 	}
 	return v
 }

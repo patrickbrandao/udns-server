@@ -575,6 +575,7 @@ export const isView = objectOf<View>({
   inactive: isNumber,
   record_groups: optional(listOf(isText)),
   group_warnings: optional(listOf(isGroupCompositionWarning)),
+  role: optional(isDefaultViewRole),
   version: isText,
 });
 export const isViewList = objectOf<ViewList>({ items: listOf(isView) });
@@ -626,6 +627,7 @@ export const isRecordGroup = objectOf<RecordGroup>({
   content_version: isText,
   version: isText,
   tenant_id: optional(orNull(isText)),
+  role: optional(isGroupRole),
 });
 export const isRecordGroups = pageOf(isRecordGroup);
 

@@ -873,6 +873,8 @@ export interface RecordGroup {
   disabled: boolean;
   inactive_rrset_count: number;
   name: string;
+  /** Effective role of the caller on this Record Group (F19). */
+  role?: GroupRole;
   rrset_count: number;
   /** Optional Tenant slug owning this Record Group, or `null` for global groups (F19). */
   tenant_id?: string | null;
@@ -1273,6 +1275,8 @@ export interface View {
   private: boolean;
   /** Ordered list of Record Group names attached specifically to this named view (up to 32; F18). */
   record_groups?: string[];
+  /** Effective role of the caller on this named view (F19). */
+  role?: DefaultViewRole;
   /** Number of overridden record sets stored in this view. */
   sets: number;
   version: string;

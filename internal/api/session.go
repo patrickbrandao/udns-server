@@ -119,6 +119,17 @@ type meTenantView struct {
 	Role string `json:"role"`
 }
 
+func meTenantViews(tenants []auth.MeTenant) []meTenantView {
+	if len(tenants) == 0 {
+		return nil
+	}
+	out := make([]meTenantView, len(tenants))
+	for i, t := range tenants {
+		out[i] = meTenantView{Slug: t.Slug, Name: t.Name, Role: string(t.Role)}
+	}
+	return out
+}
+
 // account is the schema Account of the contract.
 type account struct {
 	Username             string         `json:"username"`
@@ -226,10 +237,7 @@ func (a *API) getMe(r *request) (reply, error) {
 	if err != nil {
 		return reply{}, err
 	}
-	v.Tenants = make([]meTenantView, len(tenants))
-	for i, t := range tenants {
-		v.Tenants[i] = meTenantView{Slug: t.Slug, Name: t.Name, Role: string(t.Role)}
-	}
+	v.Tenants = meTenantViews(tenants)
 	groupCount, err := r.caller.AccessibleGroupCount(r)
 	if err != nil {
 		return reply{}, err

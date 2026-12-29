@@ -25,8 +25,19 @@ type user struct {
 	Version      string     `json:"version"`
 }
 
-func viewUser(a auth.Account) any {
-	return user{viewAccount(a), a.Active, a.Created.UTC(), instantOrNull(a.LastSignIn), a.Version.String()}
+func (a *API) viewUserFor(r *request, acc auth.Account) (user, error) {
+	u := user{viewAccount(acc), acc.Active, acc.Created.UTC(), instantOrNull(acc.LastSignIn), acc.Version.String()}
+	if r != nil && r.caller != nil {
+		tenants, err := a.Auth.AccountTenants(r, r.caller, acc.Name)
+		if err != nil {
+			if !errors.Is(err, auth.ErrNotFound) && !errors.Is(err, auth.ErrForbidden) {
+				return user{}, err
+			}
+		} else {
+			u.Tenants = meTenantViews(tenants)
+		}
+	}
+	return u, nil
 }
 
 func instantOrNull(t time.Time) *time.Time {
@@ -42,7 +53,16 @@ func (a *API) listUsers(r *request) (reply, error) {
 	if err != nil {
 		return reply{}, err
 	}
-	return listPage(r, accounts, func(a auth.Account) string { return a.Name }, viewUser)
+	var failed error
+	page, err := listPage(r, accounts, func(acc auth.Account) string { return acc.Name }, func(acc auth.Account) any {
+		if failed != nil {
+			return user{}
+		}
+		u, uerr := a.viewUserFor(r, acc)
+		failed = errors.Join(failed, uerr)
+		return u
+	})
+	return page, errors.Join(failed, err)
 }
 
 func (a *API) getUser(r *request) (reply, error) {
@@ -54,7 +74,11 @@ func (a *API) getUser(r *request) (reply, error) {
 	if err != nil {
 		return reply{}, err
 	}
-	return reply{body: viewUser(found), version: found.Version}, nil
+	body, err := a.viewUserFor(r, found)
+	if err != nil {
+		return reply{}, err
+	}
+	return reply{body: body, version: found.Version}, nil
 }
 
 // userOf returns the name of the account of the path. What no account can have is not found, and not corrected:
@@ -97,7 +121,11 @@ func (a *API) createUser(r *request) (reply, error) {
 	}
 	a.security(r, ulog.LevelInfo, "account created", ulog.String("user", created.Name), ulog.Bool("administrator", created.Administrator))
 	a.audit(r, "user.create", created.Name, fmt.Sprintf("administrator=%t", created.Administrator))
-	return reply{status: http.StatusCreated, body: viewUser(created), version: created.Version}, nil
+	body, err := a.viewUserFor(r, created)
+	if err != nil {
+		return reply{}, err
+	}
+	return reply{status: http.StatusCreated, body: body, version: created.Version}, nil
 }
 
 func (a *API) updateUser(r *request) (reply, error) {
@@ -148,7 +176,11 @@ func (a *API) updateUser(r *request) (reply, error) {
 	}
 	a.security(r, ulog.LevelInfo, "account changed", append(what, ulog.String("user", changed.Name))...)
 	a.audit(r, "user.update", changed.Name, strings.Join(auditParts, ", "))
-	return reply{body: viewUser(changed), version: changed.Version}, nil
+	body, err := a.viewUserFor(r, changed)
+	if err != nil {
+		return reply{}, err
+	}
+	return reply{body: body, version: changed.Version}, nil
 }
 
 // changedUser gives to the error of a conflict the account as it is now.
@@ -160,7 +192,11 @@ func (a *API) changedUser(r *request, name string, err error) error {
 	if err != nil {
 		return err
 	}
-	return conflict("account", viewUser(current))
+	body, err := a.viewUserFor(r, current)
+	if err != nil {
+		return err
+	}
+	return conflict("account", body)
 }
 
 func (a *API) deleteUser(r *request) (reply, error) {
