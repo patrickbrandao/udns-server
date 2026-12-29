@@ -7,6 +7,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Added
 
+- **Add F18 Record Groups E2E verification (`make groups`), MCP 23-tool E2E suite, and schema-10 crash parity (`test/groups`, `scripts/check-groups.sh`, `test/mcp`, `test/crash`, `Makefile`, `docs/development.md`):**
+  (1) added the `make groups` (`CHECK_FULL_STEPS`) Docker E2E suite proving `std-site-01` across 200 zones (20
+  DNSSEC-signed across `NSEC3` and `NSEC` plus 180 unsigned) in a 3-node synchronized P2P cluster (1 CPU / 256 MB
+  each), single-batch `www A` propagation with SOA serial advancement and independent BIND `delv` + NLnet Labs
+  `unbound` DNSSEC validation, precedence (`zone > g1 > g2 > template`), `merge: true` deduplication,
+  `override_groups: true`, reordering `[g1, g2]` → `[g2, g1]`, non-blocking cross-zone `CNAME` conflict without
+  cross-tenant leaks (`D-0067`), zero-downtime `detach` with `materialize: true`, `cgroup memory.peak <= 256 MiB`, and
+  zero secret leaks;
+  (2) updated `test/mcp/` (`make mcp`) to exercise all 23 MCP tools (including all 11 record-group tools with
+  `origin="mcp"` history, `confirm` guards, and `include_inherited`/`override_groups`) and the full 5-role × 23-tool
+  matrix with `D-0067` cross-tenant non-leakage;
+  (3) extended `test/crash/` (`make crash`) with full schema-10 modeling (`group_rrset`, `dropped_group_rrset`,
+  `reserve.group_created`, and `KindRecordGroup` lineage/newest/dropped/reserve invariants and defect tests) (task `115`).
 - **Add Record Groups HTTP API, OpenAPI contract, authorization, MCP tools, and CLI subcommands (`openapi.yaml`, `internal/auth`, `internal/api`, `internal/mcp`, `cmd/udns-server`, `test/roles`, `web/src/api`, `docs/`):**
   (1) added `ReadRecordGroup`, `EditRecordGroup`, `ManageRecordGroup`, `HasAnyZoneRole`, and `CanSeeZone` to
   `internal/auth` (prepared for F19 multi-tenancy) while blocking zero-zone accounts, `acme_only` tokens, and granular

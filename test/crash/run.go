@@ -404,14 +404,14 @@ func (m *model) has() (out []path) {
 		out = append(out, withMissing)
 	}
 	for id := range m.dropped {
-		if id.key.Zone != crowdSet.Zone {
+		if id.table == "dropped_rrset" && id.key.Zone != crowdSet.Zone {
 			out = append(out, withDropped)
 			break
 		}
 	}
 	lost, top := false, false
 	for k := range m.facts {
-		if k.Type == dns.TypeCNAME && !m.allActive(k) {
+		if k.Kind == store.KindRRset && k.Type == dns.TypeCNAME && !m.allActive(k) {
 			lost, top = lost || k.Name != k.Zone, top || k.Name == k.Zone
 		}
 	}

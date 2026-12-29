@@ -18,6 +18,8 @@ const (
 	zoneCount    = 5
 	namesPerZone = 160
 	accountCount = 3
+	groupCount   = 2
+	groupNames   = 4
 	serverCount  = 3
 	bigSet       = 1400 // bytes of data of a set in a big step
 	// clashNames are the names where the other servers put a CNAME with other sets, of which only one of the
@@ -57,22 +59,49 @@ func zoneKey(i int) key { return key{Kind: store.KindZone, Zone: fmt.Sprintf("z%
 
 func accountKey(i int) key { return key{Kind: store.KindAccount, Account: fmt.Sprintf("user%d", i)} }
 
+func groupKey(i int) key { return key{Kind: store.KindRecordGroup, ID: fmt.Sprintf("grp-%d", i)} }
+
 func (k key) set(name string, t dns.Type) key {
 	return key{Kind: store.KindRRset, Zone: k.Zone, Name: name + k.Zone, Type: t}
 }
 
-// owner reports whether other items belong to this one.
-func (k key) owner() bool { return k.Kind == store.KindZone || k.Kind == store.KindAccount }
+func (k key) groupSet(relName string, t dns.Type) key {
+	return key{Kind: store.KindGroupRRset, ID: k.ID, Name: relName, Type: t}
+}
 
-// zone and account return the keys of what the item belongs to, or is; see the fields for which of
-// the two it has.
+// owner reports whether other items belong to this one.
+func (k key) owner() bool {
+	return k.Kind == store.KindZone || k.Kind == store.KindAccount || k.Kind == store.KindRecordGroup
+}
+
+// hasGroup reports whether k is a record group or belongs to one.
+func (k key) hasGroup() bool {
+	return k.Kind == store.KindRecordGroup || k.Kind == store.KindGroupRRset
+}
+
+// zone, account, and group return the keys of what the item belongs to, or is; see the fields for which
+// of them it has.
 func (k key) zone() key { return key{Kind: store.KindZone, Zone: k.Zone} }
 
 func (k key) account() key { return key{Kind: store.KindAccount, Account: k.Account} }
 
+func (k key) group() key {
+	if !k.hasGroup() {
+		return key{}
+	}
+	return key{Kind: store.KindRecordGroup, ID: k.ID}
+}
+
 func (k key) String() string {
-	if k.Kind == store.KindRRset {
+	switch k.Kind {
+	case store.KindRRset:
 		return fmt.Sprintf("%s %s of zone %s", k.Name, k.Type, k.Zone)
+	case store.KindGroupRRset:
+		owner := "@"
+		if k.Name != "" {
+			owner = strings.TrimSuffix(k.Name, ".")
+		}
+		return fmt.Sprintf("%s %s of group %s", owner, k.Type, k.ID)
 	}
 	return strings.Join(strings.Fields(strings.Join([]string{string(k.Kind), k.Zone, k.Account, k.ID}, " ")), " ")
 }
@@ -259,7 +288,7 @@ func (a *author) next() *step {
 		return s
 	}
 	zones := a.m.keys(func(k key) bool { return k.Kind == store.KindZone })
-	kind := a.IntN(43)
+	kind := a.IntN(46)
 	switch {
 	case len(zones) == 0:
 		return a.batch(0, nil, a.createZone)
@@ -293,6 +322,8 @@ func (a *author) next() *step {
 			return s
 		}
 		return a.refused(zones)
+	case kind < 42:
+		return a.batch(a.origin(a.IntN(2) == 0), nil, a.groups)
 	default:
 		return a.refused(zones)
 	}
@@ -336,6 +367,9 @@ func (a *author) batch(origin store.ServerID, known map[key]store.Version, write
 			c.Previous, c.PreviousVersion = previous, version
 		}
 		if seen := a.m.newest[c.Key.Zone]; c.Key.Kind == store.KindZone && c.Op == store.OpDelete && seen.Less(s.Version) {
+			c.Seen = seen
+		}
+		if seen := a.m.newestGroup[c.Key.ID]; c.Key.Kind == store.KindRecordGroup && c.Op == store.OpDelete && seen.Less(s.Version) {
 			c.Seen = seen
 		}
 	}
@@ -389,6 +423,9 @@ func (a *author) creations(k key, known map[key]store.Version) (c store.Creation
 	}
 	if k.Account != "" {
 		c.Account = created(k.account())
+	}
+	if k.hasGroup() {
+		c.Group = created(k.group())
 	}
 	return c
 }
@@ -522,8 +559,71 @@ func (a *author) content(k key) value {
 	switch k.Kind {
 	case store.KindZone, store.KindPermission, store.KindServer:
 		return value{Object: a.object()}
+	case store.KindRecordGroup:
+		return value{Object: a.groupObject()}
+	case store.KindGroupRRset:
+		return a.groupRRsetValue(k.Type)
 	}
 	return a.secret()
+}
+
+func (a *author) groupObject() string {
+	return fmt.Sprintf(`{"description":"desc-%x"}`, a.bytes(4))
+}
+
+func (a *author) groupRRsetValue(t dns.Type) value {
+	switch t {
+	case dns.TypeA:
+		return value{Object: fmt.Sprintf(`{"ttl":300,"records":["192.0.2.%d"]}`, 1+a.IntN(250))}
+	case dns.TypeAAAA:
+		return value{Object: fmt.Sprintf(`{"ttl":300,"records":["2001:db8::%x"]}`, 1+a.IntN(0xffff))}
+	case dns.TypeCNAME:
+		return value{Object: fmt.Sprintf(`{"ttl":120,"records":["target%d.example."]}`, a.IntN(1000))}
+	default:
+		return value{Object: fmt.Sprintf(`{"ttl":300,"records":["\"grp-%x\""]}`, a.bytes(4))}
+	}
+}
+
+func (a *author) group(grp key, op store.Op) {
+	a.put(grp, op, value{Object: a.groupObject()})
+	for i := range 1 + a.IntN(groupNames) {
+		rel := fmt.Sprintf("g%d.", i)
+		if i == 0 && a.IntN(3) == 0 {
+			rel = ""
+		}
+		t := pick(a, setTypes)
+		a.put(grp.groupSet(rel, t), store.OpPut, a.groupRRsetValue(t))
+	}
+}
+
+func (a *author) groups() {
+	grp := groupKey(a.IntN(groupCount))
+	switch exists := a.m.exists(grp); {
+	case exists && a.IntN(3) == 0:
+		a.put(grp, store.OpDelete, value{})
+		return
+	case !exists:
+		a.group(grp, a.creation(grp))
+		return
+	default:
+		if a.IntN(2) == 0 {
+			a.put(grp, store.OpPut, value{Object: a.groupObject()})
+		}
+		for range 1 + a.IntN(3) {
+			idx := a.IntN(groupNames)
+			rel := fmt.Sprintf("g%d.", idx)
+			if idx == 0 && a.IntN(3) == 0 {
+				rel = ""
+			}
+			t := pick(a, setTypes)
+			k := grp.groupSet(rel, t)
+			if a.m.exists(k) && a.IntN(4) == 0 {
+				a.put(k, store.OpDelete, value{})
+			} else {
+				a.put(k, store.OpPut, a.groupRRsetValue(t))
+			}
+		}
+	}
 }
 
 // servers changes the list of the servers of the group, which belong to nothing.
@@ -588,10 +688,14 @@ func (a *author) oneOf(owners []key) key {
 	return pick(a, owners)
 }
 
-// create creates a zone or an account with what it needs.
+// create creates a zone, an account, or a record group with what it needs.
 func (a *author) create(owner key, op store.Op) {
-	if owner.Kind == store.KindZone {
+	switch owner.Kind {
+	case store.KindZone:
 		a.zone(owner, op)
+		return
+	case store.KindRecordGroup:
+		a.group(owner, op)
 		return
 	}
 	a.put(owner, op, a.secret())
@@ -673,7 +777,7 @@ func (a *author) twins() *step {
 		for _, c := range creation.Changes {
 			switch {
 			case c.Key.Type == dns.TypeSOA || c.Key.Type == dns.TypeNS || a.IntN(4) == 0:
-			case c.Key.Type != 0 && strings.HasPrefix(c.Key.Name, "c"):
+			case c.Key.Kind == store.KindRRset && c.Key.Type != 0 && strings.HasPrefix(c.Key.Name, "c"):
 				// A set that cannot be with the one of ahead, which the deletion brings back.
 				k := c.Key
 				if k.Type = dns.TypeCNAME; c.Key.Type == dns.TypeCNAME {
@@ -684,13 +788,19 @@ func (a *author) twins() *step {
 				a.put(c.Key, store.OpDelete, value{})
 			case c.Key.Kind == store.KindRRset:
 				a.put(c.Key, store.OpPut, value{TTL: 60, Data: a.records(c.Key.Type, 60)})
+			case c.Key.Kind == store.KindGroupRRset:
+				a.put(c.Key, store.OpPut, a.groupRRsetValue(c.Key.Type))
 			default:
 				a.put(c.Key, store.OpPut, a.content(c.Key))
 			}
 		}
-		if owner.Kind == store.KindZone {
+		switch owner.Kind {
+		case store.KindZone:
 			a.set(owner, a.IntN(namesPerZone), dns.TypeA, 0)
-		} else {
+		case store.KindRecordGroup:
+			t := pick(a, setTypes)
+			a.put(owner.groupSet(fmt.Sprintf("g%d.", a.IntN(groupNames)), t), store.OpPut, a.groupRRsetValue(t))
+		default:
 			a.put(owner, store.OpPut, a.secret())
 		}
 	})

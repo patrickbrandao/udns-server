@@ -109,11 +109,12 @@ The `web-*` steps run only when `web/package.json` exists. The npm dependencies 
 | `sync` | Runs 5 real servers behind a TCP latency/partition proxy (100 ms simulated latency, 99% <= 1 s propagation), chaos with partitions, `SIGKILL` and full snapshot recovery, slow-peer isolation, zero-downtime `SIGHUP` secret rotation on 3 servers, minor version compatibility and D-0012 channel security proofs ([below](#synchronization-chaos-and-acme-dns-01)) |
 | `acme` | Runs a 2-node synchronized group and Pebble ACME CA querying `ns2` while two independent clients (Certbot via HTTP API `acme_only` token and `lego` via RFC 2136 DNS UPDATE + `acme_only` TSIG) issue verified certificates via `ns1`, plus negative scope/replay/clock/MAC tests ([below](#synchronization-chaos-and-acme-dns-01)) |
 | `backup` | Runs VersityGW (S3), Pebble ACME CA and `udns-server` containers to verify local+S3 encrypted backups, tamper/wrong-key zero-write rejection, full `--new-group` restoration without old `master.key` (same DS records + empty 2nd node sync), `--zone` restoration, and self-ACME HTTPS via HTTP-01 and TLS-ALPN-01 ([below](#backup-mcp-and-retention-e2e)) |
-| `mcp` | Runs an independent Streamable HTTP JSON-RPC 2.0 MCP client against `udns-server` verifying auth/transport refusals, all 12 tools with `origin="mcp"`, prompt-injection TXT isolation, and the full role matrix across all token roles ([below](#backup-mcp-and-retention-e2e)) |
+| `mcp` | Runs an independent Streamable HTTP JSON-RPC 2.0 MCP client against `udns-server` verifying auth/transport refusals, all 23 tools (including all 11 record-group tools) with `origin="mcp"`, prompt-injection TXT isolation, and the full role matrix across all token roles ([below](#backup-mcp-and-retention-e2e)) |
 | `retention` | Verifies every `specs/004` retention period (including 30d S3 rotation on VersityGW), timed `query-log`/`debug` auto-expiry across real process restart, stuck log destinations (FIFO + non-reading TCP syslog) with zero security-log loss under DNS flood, and zero secret leaks in debug mode ([below](#backup-mcp-and-retention-e2e)) |
 | `mvp` | Proves the Phase F5 MVP exit criteria end-to-end: 5 synchronized 1 CPU / 256 MB servers with 500 DNSSEC-signed zones (50,000 records) at 10,000+ qps/server (`DO=1`, >= 99% <= 5 ms), concurrent API reads/writes + <= 1 s 4-peer propagation in 99% and crash/recovery convergence; 3-node rolling upgrade with 0 lost DNS queries; and defensive HTTP security / page-vs-API separation ([below](#mvp-scale-rolling-upgrade-and-http-security)) |
 | `views` | Proves Phase F6 (Views & GeoIP) end-to-end: `0.1.0` SQLite upgrade without data loss, 5 named views/zone (CIDR, MMDB country, mixed, priority/name ties) across `NSEC3` and `NSEC` independently validated by BIND `delv` and NLnet Labs `unbound` with the same default-zone DS anchor, live atomic MMDB reload + corrupt MMDB resilience + no-GeoIP warnings, 3-node sync with independent MMDBs, and `RNF-01` load (>= 10,000 qps `DO=1`, >= 99% <= 5 ms in 1 CPU / 256 MB) ([below](#views-geoip-dot-and-doh-e2e)) |
 | `dot-doh` | Proves Phase F7 (DoT & DoH) end-to-end: two independent clients (BIND `dig` and Knot `kdig`) over UDP, TCP, DoT, DoH `POST` and DoH `GET` (identical signed answers + `REFUSED`), TLS 1.1 rejection, plain-HTTP `403`, DoH behind trusted TLS proxy with CIDR and MMDB views via `X-Forwarded-For`, live cert rotation without dropping persistent DoT/HTTPS connections, rate/connection limits, `query.log`, and `/metrics` ([below](#views-geoip-dot-and-doh-e2e)) |
+| `groups` | Proves Phase F18 (Reusable Record Groups) end-to-end: `std-site-01` attached to 200 zones (20 DNSSEC-signed across `NSEC3` and `NSEC`) in a 3-node P2P cluster (1 CPU / 256 MB each), single-batch `www A` propagation with SOA serial advancement and independent BIND `delv` + NLnet Labs `unbound` validation, precedence (`zone > g1 > g2 > template`), `merge: true` deduplication, `override_groups: true`, reordering `[g1, g2] -> [g2, g1]`, non-blocking cross-zone `CNAME` conflict without cross-tenant leaks (`D-0067`), and zero-downtime `detach` with `materialize: true` ([below](#record-groups-e2e)) |
 | `fuzz` | Runs every fuzz target of the repository, for 15 minutes in all, looking for an input that breaks one ([below](#long-fuzzing)) |
 
 and prints `check-full: all steps passed`.
@@ -1066,13 +1067,15 @@ importing `internal/mcp`) against a real `udns-server` container:
 
 1. **Transport & auth security (`specs/012:21`):** refuses anonymous requests, web session cookies, HTTP Basic auth,
    revoked tokens, unencrypted HTTP (`403 insecure_connection`), and `GET /mcp` (`405`).
-2. **Protocol & all 12 tools (`specs/012`):** exercises `initialize` (`2025-03-26` and `2024-11-05`),
-   `notifications/initialized`, `ping`, `tools/list`, and `tools/call` across all 12 tools, verifying `origin="mcp"` in
-   REST zone history, `delete_zone` `confirm_zone` enforcement, and absence of private keys in `get_dnssec`.
+2. **Protocol & all 23 tools (`specs/012`, `specs/021`):** exercises `initialize` (`2025-03-26` and `2024-11-05`),
+   `notifications/initialized`, `ping`, `tools/list`, and `tools/call` across all 23 tools (12 zone/server tools plus
+   all 11 reusable record-group tools), verifying `origin="mcp"` in REST zone and record-group history, `confirm_zone`
+   and `confirm` guards on `delete_zone` and `delete_record_group`, and absence of private keys in `get_dnssec`.
 3. **Prompt-injection isolation (`specs/012:51`):** writes an adversarial TXT payload and proves `tools/list` stays
    byte-for-byte identical while `list_records` returns the TXT text strictly as data.
-4. **Complete role matrix (`specs/010`, `specs/012:50`):** verifies exact `tools/list` visibility and every `tools/call`
-   across `viewer`, `editor`, `scoped_admin`, `global_admin`, and `acme_only` tokens plus cross-zone isolation.
+4. **Complete role matrix (`specs/010`, `specs/012:50`, `specs/021`):** verifies exact `tools/list` visibility and
+   every `tools/call` across `viewer`, `editor`, `scoped_admin`, `global_admin`, and `acme_only` tokens plus
+   cross-zone/group isolation (`D-0067`).
 
 `make retention` (`scripts/check-retention.sh`, `test/retention`) verifies `specs/004` and `specs/014` in Linux
 containers:
@@ -1172,6 +1175,32 @@ containers:
    isolated from UDP, DoH HTTP `429` with `Retry-After`, DoT per-source connection limit (`50`), `query.log` entries
    with `"transport":"dot"`/`"doh"` and `"view"`, and `/metrics` counters/histograms for `dot` and `doh`.
 
+## Record groups E2E
+
+`make groups` (`scripts/check-groups.sh`, `test/groups`) proves Phase F18 (`specs/021`, `D-0069`) end-to-end against a
+real 3-node synchronized P2P cluster of `udns-server` containers (`1 CPU / 256 MB` each, read-only, non-root) and
+pinned Debian Trixie (`20261201T000000Z`) independent DNSSEC validators (`delv` 9.20.30 and `unbound` 1.26.2 in
+`test/groups/Dockerfile`):
+
+1. **200 zones + DNSSEC in P2P (`specs/021`):** creates `std-site-01` (`www A`, relative `@ MX`, absolute
+   `blog CNAME`, `@ TXT` with `{{zone}}`, and `_dmarc TXT` with `{{zone}}`, escaped literal `\{{zone}}`, and
+   `{{zone_fqdn}}`), attaches it to 200 zones (20 DNSSEC-signed across `NSEC3` and `NSEC` plus 180 unsigned) in a
+   single batch, verifies all 5 expanded RRsets across all 200 zones × 3 P2P nodes, edits `www A` in a single batch on
+   `ns1`, and verifies propagation to all 200 zones × 3 P2P nodes with SOA serial advancement and independent `delv`
+   and `unbound` DNSSEC validation using real DS trust anchors.
+2. **Precedence, `merge: true`, `override_groups: true`, and reordering (`specs/021` §3):** verifies explicit zone
+   override without duplication and immediate group restoration on delete, `zone > g1 > g2 > template`, reordering
+   `[g1, g2]` → `[g2, g1]`, `merge: true` summation and deduplication across groups and zone, and complete replacement
+   by `override_groups: true`.
+3. **Cross-zone CNAME conflict and tenant isolation (`D-0067`):** verifies adding `promo CNAME` to a shared group
+   while `tenant-b.example` holds an explicit `promo A` succeeds without blocking the edit, warns
+   `cname_conflict_suppressed` only on `tenant-b.example`, never leaks `tenant-b.example` to a `tenant-a.example`-only
+   user on `GET /record-groups/{group}/zones` or `dry_run`, and rejects deleting an attached group with `409 group_in_use`.
+4. **Zero-downtime `detach` with `materialize: true` (`specs/021` §5):** runs continuous `DO=1` DNS probes across all 3
+   nodes while detaching `std-site-01` from signed `z001.groups.test` with `materialize: true`, proving `0` failed
+   probes, full materialization of all 5 RRsets, isolation from subsequent group edits, `cgroup memory.peak <= 256 MiB`,
+   and `0` leaked secrets across container logs.
+
 ## Pinned tools
 
 The versions are set at the top of the `Makefile`. Changing one makes the next run install it.
@@ -1184,7 +1213,7 @@ The versions are set at the top of the `Makefile`. Changing one makes the next r
 | Linux test image | `golang:1.27.5-trixie`, pinned by digest |
 | BIND, Knot and NSD (`compare`) | 9.20.30, 3.4.6 and 4.12.0, the packages of Debian 13 in `test/compare/Dockerfile`, on an image pinned by digest |
 | unbound and ldns (`validate`) | 1.26.2 and 1.8.4, the packages of Debian 13 in the same file. The other validators are the ones of BIND and Knot |
-| BIND `dig`/`delv`, Knot `kdig` and `unbound` (`views`, `dot-doh`) | 9.20.30, 3.4.6 and 1.26.2, pinned Debian 13 snapshot `20261201T000000Z` packages in `test/views/Dockerfile` and `test/dotdoh/Dockerfile` |
+| BIND `dig`/`delv`, Knot `kdig` and `unbound` (`views`, `dot-doh`, `groups`) | 9.20.30, 3.4.6 and 1.26.2, pinned Debian 13 snapshot `20261201T000000Z` packages in `test/views/Dockerfile`, `test/dotdoh/Dockerfile`, and `test/groups/Dockerfile` |
 | Pebble, Certbot and `lego` (`acme`, `backup`) | `v2.10.3`, `5.12.0` and `v5.10.3`, multi-arch images pinned by digest in `scripts/check-acme.sh` and `scripts/check-backup.sh` |
 | VersityGW (`backup`, `retention`) | `v1.12.0`, multi-arch S3-compatible server image pinned by digest in `scripts/check-backup.sh` and `scripts/check-retention.sh` |
 
@@ -1232,8 +1261,9 @@ pinned in `web/package-lock.json`.
 - **backup:** prints S3 backup create/list/verify, tamper/wrong-key zero-write rejection, `--new-group` restoration
   (new `ServerID`, identical DS records and `new2` sync), `--zone` recovery, and Pebble HTTP-01 / TLS-ALPN-01 self-ACME
   HTTPS verification. To run the step alone: `make backup`.
-- **mcp:** prints transport/auth refusal checks, all 12 tool calls with `origin="mcp"` history verification,
-  prompt-injection TXT isolation, and the 5-role × 12-tool matrix. To run the step alone: `make mcp`.
+- **mcp:** prints transport/auth refusal checks, all 23 tool calls (including all 11 record-group tools) with
+  `origin="mcp"` zone and group history verification, prompt-injection TXT isolation, and the 5-role × 23-tool matrix
+  plus `D-0067` cross-tenant checks. To run the step alone: `make mcp`.
 - **retention:** prints all `specs/004` purge counts, restart-safe `query-log`/`debug` auto-expiry, stuck-log DNS flood
   p99 latency and security-log preservation, and the zero-leak debug log scan. To run the step alone: `make retention`.
 - **mvp:** prints per-node and simultaneous 5-node scale metrics (QPS, server p99, API p99, 4-peer propagation
@@ -1246,6 +1276,10 @@ pinned in `web/package-lock.json`.
 - **dot-doh:** prints `dig`/`kdig` equivalence across UDP/TCP/DoT/DoH GET+POST, TLS 1.1 and plain-HTTP refusals,
   trusted-proxy `X-Forwarded-For` view selection, zero-drop live certificate rotation (`1001` -> `2002`), `/metrics`,
   `query.log`, and DoT/DoH rate and connection limits. To run the step alone: `make dot-doh`.
+- **groups:** prints 200-zone P2P record-group provisioning and propagation times, `delv`/`unbound` DNSSEC validation
+  counts before/after edits and post-detach, precedence/`merge:true`/`override_groups:true`/reordering checks, `D-0067`
+  CNAME conflict isolation, zero-downtime `materialize:true` probe counts, `cgroup memory.peak`, and zero-leak log scan
+  results. To run the step alone: `make groups`.
 - **fuzz:** the output shows the input, which is now a file in `testdata/fuzz/<target>/` of the package: `go test` fails
   with it until the code is fixed. Commit the file together with the fix. If nothing ran at the end, run that target
   for longer, as the message says, so that the go command finds which input it is. When it keeps memory, the output has the

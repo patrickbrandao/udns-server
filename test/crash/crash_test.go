@@ -356,7 +356,7 @@ func defectsFit(m *model) bool {
 		missing["item"] = missing["item"] || m.current(k).missing
 	}
 	there := func(kind store.Kind) bool { return len(m.keys(func(k key) bool { return k.Kind == kind })) > 0 }
-	lost := m.keys(func(k key) bool { return k.Kind == store.KindRRset && !m.active(k) })
+	lost := m.keys(func(k key) bool { return k.Kind == store.KindRRset && k.Name != k.Zone && !m.active(k) })
 	changed := m.keys(func(k key) bool { return k.Kind == store.KindZone && m.current(k).version != m.created[k] })
 	saw := slices.ContainsFunc(m.done, func(s applied) bool { // the deletion of a zone
 		return slices.ContainsFunc(s.Changes, func(c change) bool { return !c.Seen.IsZero() })
@@ -1114,5 +1114,131 @@ func TestTooFewInterruptionsInAPoint(t *testing.T) {
 	start := time.Now()
 	if pause(3 * time.Millisecond); time.Since(start) < 3*time.Millisecond {
 		t.Error("the pause was too short")
+	}
+}
+
+// TestRecordGroupTablesAndDefects verifies schema 10 (group_rrset, dropped_group_rrset,
+// reserve.group_created, and KindRecordGroup item columns) end-to-end against store.Store
+// and proves that compareTables / check catch planted defects in every new table and column.
+func TestRecordGroupTablesAndDefects(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	s, err := store.Open(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := s.ServerID()
+	m := newModel()
+
+	at := func(ms uint64, srv store.ServerID) store.Version {
+		return store.Version{Time: ms, Server: srv}
+	}
+	grp := groupKey(0)
+	setA := grp.groupSet("www.", dns.TypeA)
+	setApexCNAME := grp.groupSet("", dns.TypeCNAME)
+
+	// 1. Create grp-0 with www A and an apex CNAME (active=0), then delete & recreate with
+	// out-of-order batches so group_rrset, dropped_group_rrset, and reserve.group_created are all populated.
+	vCreate1 := at(1000, ahead)
+	vSet1 := at(1010, ahead)
+	vApexCNAME := at(1015, ahead)
+	vDelete1 := at(1020, gone)
+	vCreate2 := at(1030, ahead)
+	vSet2 := at(1040, ahead)
+	vCreate3 := at(1050, ahead)
+	vSet3 := at(1060, ahead)
+	vSetOldCreation := at(1070, apart)
+
+	steps := []*step{
+		{
+			Author: "grp create 1", Origin: ahead, Seq: 1, Version: vCreate1, Time: 999, Source: store.SourceAPI,
+			Changes: []change{{Key: grp, Op: store.OpCreate, Value: value{Object: `{"description":"v1"}`}, Created: store.Creations{Group: vCreate1}}},
+		},
+		{
+			Author: "grp set 1", Origin: ahead, Seq: 2, Version: vSet1, Time: 1009, Source: store.SourceAPI,
+			Changes: []change{
+				{Key: setA, Op: store.OpPut, Value: value{Object: `{"ttl":300,"records":["198.51.100.1"]}`}, Created: store.Creations{Group: vCreate1}},
+				{Key: setApexCNAME, Op: store.OpPut, Value: value{Object: `{"ttl":300,"records":["bad.example."]}`}, Created: store.Creations{Group: vCreate1}},
+			},
+		},
+		{
+			Author: "grp delete 1", Origin: gone, Seq: 1, Version: vDelete1, Time: 1019, Source: store.SourceAPI,
+			Changes: []change{{Key: grp, Op: store.OpDelete, Created: store.Creations{Group: vCreate1}, Previous: value{Object: `{"description":"v1"}`}, PreviousVersion: vCreate1, Seen: vApexCNAME}},
+		},
+		{
+			Author: "grp recreate 2", Origin: ahead, Seq: 3, Version: vCreate2, Time: 1029, Source: store.SourceAPI,
+			Changes: []change{{Key: grp, Op: store.OpRecreate, Value: value{Object: `{"description":"v2"}`}, Created: store.Creations{Group: vCreate2}, PreviousVersion: vDelete1}},
+		},
+		{
+			Author: "grp set 2", Origin: ahead, Seq: 4, Version: vSet2, Time: 1039, Source: store.SourceAPI,
+			Changes: []change{
+				{Key: setA, Op: store.OpPut, Value: value{Object: `{"ttl":300,"records":["198.51.100.2"]}`}, Created: store.Creations{Group: vCreate2}, PreviousVersion: vDelete1},
+				{Key: setApexCNAME, Op: store.OpPut, Value: value{Object: `{"ttl":300,"records":["apex.example."]}`}, Created: store.Creations{Group: vCreate2}, PreviousVersion: vDelete1},
+			},
+		},
+		// Concurrent creation vCreate3 (no deletion of vCreate2 yet) + vSet3 under vCreate3, followed by
+		// vSetOldCreation (newer timestamp, older creation vCreate2): vSetOldCreation wins and vSet3 stays
+		// in reserve with group_created=vCreate3!
+		{
+			Author: "grp create 3", Origin: ahead, Seq: 5, Version: vCreate3, Time: 1049, Source: store.SourceAPI,
+			Changes: []change{{Key: grp, Op: store.OpCreate, Value: value{Object: `{"description":"v3"}`}, Created: store.Creations{Group: vCreate3}, Previous: value{Object: `{"description":"v2"}`}, PreviousVersion: vCreate2}},
+		},
+		{
+			Author: "grp set 3", Origin: ahead, Seq: 6, Version: vSet3, Time: 1059, Source: store.SourceAPI,
+			Changes: []change{{Key: setA, Op: store.OpPut, Value: value{Object: `{"ttl":300,"records":["198.51.100.3"]}`}, Created: store.Creations{Group: vCreate3}, Previous: value{Object: `{"ttl":300,"records":["198.51.100.2"]}`}, PreviousVersion: vSet2}},
+		},
+		{
+			Author: "grp set older creation", Origin: apart, Seq: 1, Version: vSetOldCreation, Time: 1069, Source: store.SourceAPI,
+			Changes: []change{{Key: setA, Op: store.OpPut, Value: value{Object: `{"ttl":300,"records":["198.51.100.4"]}`}, Created: store.Creations{Group: vCreate2}, Previous: value{Object: `{"ttl":300,"records":["198.51.100.2"]}`}, PreviousVersion: vSet2}},
+		},
+	}
+
+	for _, st := range steps {
+		if _, err := st.run(t.Context(), s); err != nil {
+			_ = s.Close()
+			t.Fatalf("%s: %v", st.Author, err)
+		}
+		m.apply(st, st.Version, local)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Clean DB must pass check() completely.
+	if _, err := check(t.Context(), dir, m, local, nil, 0); err != nil {
+		t.Fatalf("clean schema-10 DB failed check: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		query    string
+		want     string
+		database bool
+	}{
+		{"group_rrset missing row", "DELETE FROM group_rrset WHERE type = 1", "does not exist", false},
+		{"group_rrset wrong group_created", "UPDATE group_rrset SET group_created = zeroblob(16) WHERE type = 1", "the table group_rrset has another group_created", true},
+		{"group_rrset wrong active", "UPDATE group_rrset SET active = 0 WHERE type = 1", "is in use: false, not true", false},
+		{"group_rrset wrong value", "UPDATE group_rrset SET value = CAST('{}' AS BLOB) WHERE type = 1", "has {}, not", false},
+		{"dropped_group_rrset missing row", "DELETE FROM dropped_group_rrset", "the table dropped_group_rrset does not have", true},
+		{"dropped_group_rrset wrong dropped", "UPDATE dropped_group_rrset SET dropped = zeroblob(16)", "the table dropped_group_rrset has another dropped", true},
+		{"reserve wrong group_created", "UPDATE reserve SET group_created = zeroblob(16) WHERE kind = 'group-rrset'", "the table reserve has another group_created", true},
+		{"record-group wrong newest", "UPDATE item SET newest = created WHERE kind = 'record-group'", "newest version is", false},
+		{"record-group wrong zone_created", "UPDATE item SET zone_created = zeroblob(16) WHERE kind = 'record-group'", "the table item has another zone_created for record-group", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			copyDir := filepath.Join(t.TempDir(), "data")
+			if err := copyFolder(dir, copyDir); err != nil {
+				t.Fatal(err)
+			}
+			execute(t, copyDir, tc.query)
+			var cerr error
+			if tc.database {
+				cerr = checkDatabase(t.Context(), filepath.Join(copyDir, databaseFile), m)
+			} else {
+				_, cerr = check(t.Context(), copyDir, m, local, nil, 0)
+			}
+			if cerr == nil || !strings.Contains(cerr.Error(), tc.want) {
+				t.Errorf("got err=%v, want substring %q", cerr, tc.want)
+			}
+		})
 	}
 }

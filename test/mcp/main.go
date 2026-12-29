@@ -80,7 +80,7 @@ func cmdRun(ctx context.Context, args []string, out io.Writer) error {
 	if err := checkTransportAndAuth(ctx, httpMCP, httpsMCP, hc, actors, out); err != nil {
 		return err
 	}
-	if err := checkAllTenToolsAndHistoryOrigin(ctx, httpsMCP, hc, rest, actors, out); err != nil {
+	if err := checkAllToolsAndHistoryOrigin(ctx, httpsMCP, hc, rest, actors, out); err != nil {
 		return err
 	}
 	if err := checkPromptInjectionIsolation(ctx, httpsMCP, hc, actors, out); err != nil {

@@ -248,7 +248,7 @@ func contentOf(v store.Value) string {
 func compareItems(ctx context.Context, s *store.Store, m *model) error {
 	var items []store.Item
 	for _, kind := range []store.Kind{store.KindZone, store.KindDNSSECKey, store.KindAccount, store.KindToken,
-		store.KindPermission, store.KindTSIGKey, store.KindServer} {
+		store.KindPermission, store.KindTSIGKey, store.KindServer, store.KindRecordGroup, store.KindGroupRRset} {
 		found, err := s.Items(ctx, store.Query{Kind: kind})
 		if err != nil {
 			return err
@@ -284,11 +284,14 @@ func compareItems(ctx context.Context, s *store.Store, m *model) error {
 		if got, want := contentOf(item.Value), want.Value.content(serial, k); got != want {
 			return fmt.Errorf("%s has %s, not %s", k, short(got), short(want))
 		}
-		if want := k.Kind != store.KindRRset || m.active(k); item.Active != want {
+		if want := (k.Kind != store.KindRRset && k.Kind != store.KindGroupRRset) || m.active(k); item.Active != want {
 			return fmt.Errorf("%s is in use: %t, not %t", k, item.Active, want)
 		}
 		if k.Kind == store.KindZone && item.Newest != m.newest[k.Zone] {
 			return fmt.Errorf("%s: its newest version is %s, not %s", k, item.Newest, m.newest[k.Zone])
+		}
+		if k.Kind == store.KindRecordGroup && item.Newest != m.newestGroup[k.ID] {
+			return fmt.Errorf("%s: its newest version is %s, not %s", k, item.Newest, m.newestGroup[k.ID])
 		}
 		if item.PrivateMissing != want.missing {
 			return fmt.Errorf("%s: its private part has still to arrive: %t, not %t", k, item.PrivateMissing, want.missing)

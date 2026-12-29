@@ -193,6 +193,14 @@ func memoryMatches(ctx context.Context, s *store.Store) error {
 	if found != len(stored) {
 		return fmt.Errorf("the zones in memory have %d sets, and the database %d", found, len(stored))
 	}
+	storedGroups, err := s.Items(ctx, store.Query{Kind: store.KindRecordGroup})
+	if err != nil {
+		return err
+	}
+	memGroups := s.RecordGroups("")
+	if len(memGroups) != len(storedGroups) {
+		return fmt.Errorf("memory has %d record groups, and the database %d", len(memGroups), len(storedGroups))
+	}
 	return nil
 }
 

@@ -28,9 +28,11 @@ var tables = []table{
 	{"item", "kind, zone, x'', 0, account, id", false,
 		[]string{"version", "value", "private_missing", "private IS NOT NULL", "zone_created", "account_created", "floor", "created", "newest"}},
 	{"rrset", "'rrset', zone, name, type, '', ''", false, []string{"version", "value", "zone_created", "active"}},
+	{"group_rrset", "'group-rrset', x'', name, type, '', id", false, []string{"version", "value", "group_created", "active"}},
 	{"reserve", "kind, zone, name, type, account, id", true,
-		[]string{"value", "private_missing", "private IS NOT NULL", "zone_created", "account_created"}},
+		[]string{"value", "private_missing", "private IS NOT NULL", "zone_created", "account_created", "group_created"}},
 	{"dropped_rrset", "'rrset', zone, name, type, '', ''", true, []string{"value", "zone_created", "dropped"}},
+	{"dropped_group_rrset", "'group-rrset', x'', name, type, '', id", true, []string{"value", "group_created", "dropped"}},
 }
 
 // marks reads the changes of the history with the mark of checkDisplaced.
@@ -59,37 +61,54 @@ func (m *model) rows() map[rowID][]string {
 		}
 		return "0"
 	}
-	parts := func(f *fact) []string {
-		return []string{f.Value.stored(), flag(f.missing), flag(f.Value.Private != nil && !f.missing), f.Created.Zone.String(), f.Created.Account.String()}
+	itemParts := func(k key, f *fact) []string {
+		zoneCreated := f.Created.Zone
+		if k.Kind == store.KindRecordGroup {
+			// KindRecordGroup has no zone lineage; its own group_created lineage is stored in item.zone_created.
+			zoneCreated = f.Created.Group
+		}
+		return []string{f.Value.stored(), flag(f.missing), flag(f.Value.Private != nil && !f.missing), zoneCreated.String(), f.Created.Account.String()}
+	}
+	reserveParts := func(f *fact) []string {
+		return []string{f.Value.stored(), flag(f.missing), flag(f.Value.Private != nil && !f.missing), f.Created.Zone.String(), f.Created.Account.String(), f.Created.Group.String()}
 	}
 	items := map[key]bool{}
 	for k := range m.facts {
 		f := m.current(k)
-		if k.Kind == store.KindRRset {
+		switch k.Kind {
+		case store.KindRRset:
 			out[rowID{"rrset", k, ""}] = []string{f.version.String(), f.Value.stored(), f.Created.Zone.String(), flag(m.active(k))}
-		} else {
+		case store.KindGroupRRset:
+			out[rowID{"group_rrset", k, ""}] = []string{f.version.String(), f.Value.stored(), f.Created.Group.String(), flag(m.active(k))}
+		default:
 			items[k] = true
 		}
 		for _, f := range m.reserve(k) {
-			out[rowID{"reserve", k, f.version.String()}] = parts(&f)
+			out[rowID{"reserve", k, f.version.String()}] = reserveParts(&f)
 		}
 	}
-	// A zone or an account has a row as soon as something is known of it.
+	// A zone, an account, or a record group has a row as soon as something is known of it.
 	for k := range m.floor {
 		items[k] = true
 	}
 	for zone := range m.newest {
 		items[key{Kind: store.KindZone, Zone: zone}] = true
 	}
+	for grp := range m.newestGroup {
+		items[key{Kind: store.KindRecordGroup, ID: grp}] = true
+	}
 	for k := range items {
 		f := m.current(k)
 		if f == nil {
 			f = &fact{change: &change{}}
 		}
-		row := append([]string{f.version.String()}, parts(f)...)
+		row := append([]string{f.version.String()}, itemParts(k, f)...)
 		newest := store.Version{}
-		if k.Kind == store.KindZone {
+		switch k.Kind {
+		case store.KindZone:
 			newest = m.newest[k.Zone]
+		case store.KindRecordGroup:
+			newest = m.newestGroup[k.ID]
 		}
 		out[rowID{"item", k, ""}] = append(row, m.floor[k].String(), m.created[k].String(), newest.String())
 	}

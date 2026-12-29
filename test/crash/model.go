@@ -25,11 +25,12 @@ type fact struct {
 // product never has all of them at hand: it decides as each batch arrives.
 type model struct {
 	facts map[key][]fact // oldest first; of a zone or an account, without its deletions
-	// Of the zones and accounts: the version of the last deletion, or creation after one, and the one
-	// of the creation in effect, for the ones that exist.
+	// Of the zones, accounts, and record groups: the version of the last deletion, or creation after one,
+	// and the one of the creation in effect, for the ones that exist.
 	floor, created map[key]store.Version
 	newest         map[string]store.Version // of the content of each zone
-	dropped        map[rowID][]string       // the rows of the table dropped_rrset
+	newestGroup    map[string]store.Version // of the content of each record group
+	dropped        map[rowID][]string       // the rows of dropped_rrset and dropped_group_rrset
 	last           store.Version            // the newest of all that arrived
 	lastOf         map[store.ServerID]store.Version
 	made           map[store.ServerID]uint64 // how many batches each server made, with the ones in later
@@ -54,8 +55,9 @@ type applied struct{ *step }
 
 func newModel() *model {
 	return &model{facts: map[key][]fact{}, floor: map[key]store.Version{}, created: map[key]store.Version{},
-		newest: map[string]store.Version{}, dropped: map[rowID][]string{}, lastOf: map[store.ServerID]store.Version{},
-		made: map[store.ServerID]uint64{}, received: map[store.ServerID]map[uint64]bool{}, crowded: map[key]bool{}}
+		newest: map[string]store.Version{}, newestGroup: map[string]store.Version{}, dropped: map[rowID][]string{},
+		lastOf: map[store.ServerID]store.Version{}, made: map[store.ServerID]uint64{},
+		received: map[store.ServerID]map[uint64]bool{}, crowded: map[key]bool{}}
 }
 
 func newer(a, b store.Version) store.Version {
@@ -67,7 +69,7 @@ func newer(a, b store.Version) store.Version {
 
 // void reports whether what was made under the creations c has no effect any more.
 func (m *model) void(k key, c store.Creations) bool {
-	return c.Zone.Less(m.floor[k.zone()]) || c.Account.Less(m.floor[k.account()])
+	return c.Zone.Less(m.floor[k.zone()]) || c.Account.Less(m.floor[k.account()]) || (k.hasGroup() && c.Group.Less(m.floor[k.group()]))
 }
 
 // current returns the change that counts for an item: the newest one. It is nil when there is none, and
@@ -98,7 +100,7 @@ func (m *model) candidates(k key) []fact {
 	facts := m.facts[k]
 	for i, f := range facts {
 		if i < len(facts)-1 && !slices.ContainsFunc(facts[i+1:], func(n fact) bool {
-			return !n.Created.Zone.Less(f.Created.Zone) && !n.Created.Account.Less(f.Created.Account)
+			return !n.Created.Zone.Less(f.Created.Zone) && !n.Created.Account.Less(f.Created.Account) && !n.Created.Group.Less(f.Created.Group)
 		}) {
 			out = append(out, f)
 		}
@@ -106,7 +108,7 @@ func (m *model) candidates(k key) []fact {
 	return out
 }
 
-// reserved returns the zones and accounts with changes in reserve, of their own or of what belongs to them. The
+// reserved returns the zones, accounts, and record groups with changes in reserve, of their own or of what belongs to them. The
 // zone of crowd is apart.
 func (m *model) reserved() []key {
 	found := map[key]bool{}
@@ -114,8 +116,8 @@ func (m *model) reserved() []key {
 		if k.Zone == crowdSet.Zone || len(m.reserve(k)) == 0 {
 			continue
 		}
-		for _, owner := range []key{k.zone(), k.account()} {
-			if owner.Zone != "" || owner.Account != "" {
+		for _, owner := range []key{k.zone(), k.account(), k.group()} {
+			if owner.Zone != "" || owner.Account != "" || owner.ID != "" {
 				found[owner] = true
 			}
 		}
@@ -124,13 +126,15 @@ func (m *model) reserved() []key {
 }
 
 // active reports whether a set is in use (specs/008, "Quem vence"): a CNAME only when it is newer than every other
-// set of its name, and the others only when it is not. At the top of a zone no CNAME is valid, so it never is. A
-// deletion counts as in use.
+// set of its name, and the others only when it is not. At the top of a zone (or "@" of a record group) no CNAME is
+// valid, so it never is. A deletion counts as in use.
 func (m *model) active(k key) bool {
 	switch {
 	case m.current(k).Op == store.OpDelete:
 		return true
-	case k.Name == k.Zone:
+	case k.Kind == store.KindGroupRRset && k.Name == "":
+		return k.Type != dns.TypeCNAME
+	case k.Kind == store.KindRRset && k.Name == k.Zone:
 		return k.Type != dns.TypeCNAME
 	}
 	var cname, others store.Version
@@ -173,6 +177,9 @@ func (m *model) allActive(k key) bool {
 // the last version that says something of it, also when that one deleted it or what it belonged to.
 func (m *model) knew(k key) (previous value, version store.Version) {
 	version = newer(m.floor[k.zone()], m.floor[k.account()])
+	if k.hasGroup() {
+		version = newer(version, m.floor[k.group()])
+	}
 	if k.owner() {
 		version = newer(version, m.created[k])
 	}
@@ -190,7 +197,8 @@ func (m *model) exists(k key) bool {
 	}
 	f := m.current(k)
 	return f != nil && f.Op != store.OpDelete &&
-		(k.Zone == "" || m.exists(k.zone())) && (k.Account == "" || m.exists(k.account()))
+		(k.Zone == "" || m.exists(k.zone())) && (k.Account == "" || m.exists(k.account())) &&
+		(!k.hasGroup() || m.exists(k.group()))
 }
 
 // base is the version that an edit of an item says that it read.
@@ -351,6 +359,8 @@ func (m *model) apply(s *step, version store.Version, local store.ServerID) {
 			switch c.Key.Kind {
 			case store.KindZone, store.KindRRset, store.KindDNSSECKey: // the serial counts also what lost
 				m.newest[c.Key.Zone] = newer(m.newest[c.Key.Zone], version)
+			case store.KindRecordGroup, store.KindGroupRRset:
+				m.newestGroup[c.Key.ID] = newer(m.newestGroup[c.Key.ID], version)
 			}
 		}
 	}
@@ -387,7 +397,11 @@ func (m *model) resolve(s *step, version store.Version, local store.ServerID) *s
 	}
 	for i := range b.Changes {
 		c := &b.Changes[i]
-		c.Created = store.Creations{Zone: creation(c.Key.Zone != "", c.Key.zone()), Account: creation(c.Key.Account != "", c.Key.account())}
+		c.Created = store.Creations{
+			Zone:    creation(c.Key.Zone != "", c.Key.zone()),
+			Account: creation(c.Key.Account != "", c.Key.account()),
+			Group:   creation(c.Key.hasGroup(), c.Key.group()),
+		}
 		switch {
 		case c.Op == store.OpDelete:
 		case !c.Key.owner(), m.exists(c.Key):
@@ -397,8 +411,13 @@ func (m *model) resolve(s *step, version store.Version, local store.ServerID) *s
 		default:
 			c.Op = store.OpRecreate
 		}
-		if c.Previous, c.PreviousVersion = m.knew(c.Key); c.Op == store.OpDelete && c.Key.Kind == store.KindZone {
-			c.Seen = m.newest[c.Key.Zone]
+		if c.Previous, c.PreviousVersion = m.knew(c.Key); c.Op == store.OpDelete {
+			switch c.Key.Kind {
+			case store.KindZone:
+				c.Seen = m.newest[c.Key.Zone]
+			case store.KindRecordGroup:
+				c.Seen = m.newestGroup[c.Key.ID]
+			}
 		}
 		if c.Op == store.OpPut && c.Value.Private == nil && m.exists(c.Key) {
 			c.Value.Private = m.current(c.Key).Value.Private // it stays
@@ -407,17 +426,19 @@ func (m *model) resolve(s *step, version store.Version, local store.ServerID) *s
 	return &b
 }
 
-// raise voids what was made under a creation of a zone or an account older than the version, which is
-// the one of its deletion or of its new creation.
+// raise voids what was made under a creation of a zone, an account, or a record group older than
+// the version, which is the one of its deletion or of its new creation.
 func (m *model) raise(owner key, version store.Version) {
 	links, reserved, room := false, false, false // what goes away
 	for k := range m.facts {
-		if k.zone() != owner && k.account() != owner {
+		if k.zone() != owner && k.account() != owner && (!k.hasGroup() || k.group() != owner) {
 			continue
 		}
 		links = links || (k.Kind == store.KindTSIGKey || k.Kind == store.KindPermission) && m.exists(k)
 		gone := func(f fact) bool {
-			return k.zone() == owner && f.Created.Zone.Less(version) || k.account() == owner && f.Created.Account.Less(version)
+			return k.zone() == owner && f.Created.Zone.Less(version) ||
+				k.account() == owner && f.Created.Account.Less(version) ||
+				k.hasGroup() && k.group() == owner && f.Created.Group.Less(version)
 		}
 		if slices.ContainsFunc(m.reserve(k), gone) {
 			reserved, room = true, room || len(m.displaced(k)) > 0
@@ -431,8 +452,10 @@ func (m *model) raise(owner key, version store.Version) {
 		case !p.taken:
 		case owner.Kind == store.KindZone:
 			m.paths[p.zone]++
-		default:
+		case owner.Kind == store.KindAccount:
 			m.paths[p.account]++
+		case p.zone == refilling:
+			m.paths[refilling]++
 		}
 	}
 
@@ -442,15 +465,22 @@ func (m *model) raise(owner key, version store.Version) {
 		delete(m.created, owner)
 	}
 	for k, facts := range m.facts {
-		if k.zone() != owner && k.account() != owner {
+		if k.zone() != owner && k.account() != owner && (!k.hasGroup() || k.group() != owner) {
 			continue
 		}
 		// The history keeps the sets that the deletion took away. One newer than the deletion was
-		// never in the zone.
-		if k.Kind == store.KindRRset {
+		// never in the zone or group.
+		switch k.Kind {
+		case store.KindRRset:
 			for _, f := range append(m.reserve(k), *m.current(k)) {
 				if m.void(k, f.Created) && f.version.Less(version) && f.Op != store.OpDelete {
 					m.dropped[rowID{"dropped_rrset", k, f.version.String()}] = []string{f.Value.stored(), f.Created.Zone.String(), version.String()}
+				}
+			}
+		case store.KindGroupRRset:
+			for _, f := range append(m.reserve(k), *m.current(k)) {
+				if m.void(k, f.Created) && f.version.Less(version) && f.Op != store.OpDelete {
+					m.dropped[rowID{"dropped_group_rrset", k, f.version.String()}] = []string{f.Value.stored(), f.Created.Group.String(), version.String()}
 				}
 			}
 		}

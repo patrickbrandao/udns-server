@@ -14,6 +14,7 @@ edit alone, and [dns.md](dns.md#time-and-memory) the one of DNSSEC.
 | Multi-master propagation across peers (200 ms RTT) | ≤ 1 s | `specs/008` RNF-01 / `D-0005` |
 | Encrypted backup generation at reference scale | Meets all DNS goals, ≤ 256 MiB | `specs/015` |
 | Split-horizon views (5 views/zone + GeoIP MMDB) | ≥ 10,000 DNS queries/s, ≤ 5 ms | `specs/017` RNF-01 |
+| Reusable record groups (500 linked zones, reactive compile) | ≤ 256 MiB RAM, zero hot-path overhead | `specs/021` RNF-01 |
 
 ## Version `0.3.10` post-F7 verification (`1a7d458` / `dabe726`)
 

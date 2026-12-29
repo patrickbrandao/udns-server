@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	zoneA = "zone-a.mcp.test"
-	zoneB = "zone-b.mcp.test"
+	zoneA       = "zone-a.mcp.test"
+	zoneB       = "zone-b.mcp.test"
+	matrixGroup = "matrix-group"
 )
 
 // mcpClientPace keeps per-token MCP request rates below the server's 20 req/s limit (specs/009, specs/012).
@@ -56,6 +57,29 @@ func provisionActors(ctx context.Context, rest *restClient, adminUser, adminInit
 		}
 	}
 
+	// Provision a shared record group linked ONLY to zoneB so role-matrix tests verify both
+	// group visibility and cross-tenant non-leakage of zoneB (D-0067).
+	code, raw, _, err := rest.doJSON(ctx, http.MethodPost, "/api/v1/record-groups", adminCookie, "", "", "", map[string]any{
+		"name":        matrixGroup,
+		"description": "Shared group for MCP role matrix",
+	})
+	if err != nil || code != http.StatusCreated {
+		return actorSet{}, fmt.Errorf("create record group %s: status=%d err=%w body=%s", matrixGroup, code, err, raw)
+	}
+	code, raw, _, err = rest.doJSON(ctx, http.MethodPut, "/api/v1/record-groups/"+matrixGroup+"/rrsets/app/A", adminCookie, "", "", "*", map[string]any{
+		"ttl":     300,
+		"records": []string{"198.51.100.1"},
+	})
+	if err != nil || (code != http.StatusCreated && code != http.StatusOK) {
+		return actorSet{}, fmt.Errorf("seed app A in group %s: status=%d err=%w body=%s", matrixGroup, code, err, raw)
+	}
+	code, raw, _, err = rest.doJSON(ctx, http.MethodPost, "/api/v1/record-groups/"+matrixGroup+"/attach", adminCookie, "", "", "", map[string]any{
+		"targets": []map[string]any{{"zone": zoneB}},
+	})
+	if err != nil || code != http.StatusOK {
+		return actorSet{}, fmt.Errorf("attach group %s to %s: status=%d err=%w body=%s", matrixGroup, zoneB, code, err, raw)
+	}
+
 	// Create tokens for global_admin (all zones), scoped_admin (admin token restricted to zoneA),
 	// acme_only (restricted to app.zoneA), and a revoked token.
 	_, globalTok, _, err := rest.createToken(ctx, adminCookie, "mcp-global-admin", "administrator", nil, false, nil)
@@ -74,7 +98,7 @@ func provisionActors(ctx context.Context, rest *restClient, adminUser, adminInit
 	if err != nil {
 		return actorSet{}, err
 	}
-	code, raw, _, err := rest.doJSON(ctx, http.MethodDelete, "/api/v1/tokens/"+revID, adminCookie, "", revVer, "", nil)
+	code, raw, _, err = rest.doJSON(ctx, http.MethodDelete, "/api/v1/tokens/"+revID, adminCookie, "", revVer, "", nil)
 	if err != nil || code != http.StatusNoContent {
 		return actorSet{}, fmt.Errorf("revoke token: status=%d err=%w body=%s", code, err, raw)
 	}
@@ -184,7 +208,7 @@ func checkTransportAndAuth(ctx context.Context, httpMCPURL, httpsMCPURL string, 
 	return nil
 }
 
-func checkAllTenToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, hc *http.Client, rest *restClient, actors actorSet, out io.Writer) error {
+func checkAllToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, hc *http.Client, rest *restClient, actors actorSet, out io.Writer) error {
 	cli := &mcpClient{endpoint: httpsMCPURL, http: hc, token: actors.globalAdmin, pace: mcpClientPace}
 
 	// Protocol handshake: 2025-03-26, 2024-11-05 negotiation, notifications/initialized, ping.
@@ -201,21 +225,25 @@ func checkAllTenToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, h
 		return err
 	}
 
-	// Verify exact 12 tools and destructiveHint on delete_zone (specs/012, D-0055).
+	// Verify exact 23 tools and destructiveHint on delete_zone & delete_record_group (specs/012, specs/021, D-0055, D-0069).
 	tools, _, err := cli.listTools(ctx)
 	if err != nil {
 		return err
 	}
 	wantAll := []string{
-		"apply_changes", "create_zone", "delete_zone", "export_zone", "get_dnssec", "get_history",
-		"get_servers", "get_zone", "import_zone", "list_records", "list_zones", "restore",
+		"apply_changes", "apply_group_changes", "attach_record_group", "create_record_group",
+		"create_zone", "delete_record_group", "delete_zone", "detach_record_group",
+		"export_zone", "get_dnssec", "get_group_history", "get_history",
+		"get_record_group", "get_servers", "get_zone", "import_zone",
+		"list_group_records", "list_record_groups", "list_records", "list_zones",
+		"restore", "restore_group", "update_record_group",
 	}
 	if err := assertToolNames("global_admin", tools, wantAll); err != nil {
 		return err
 	}
 	for _, t := range tools {
-		if t.Name == "delete_zone" && !t.Annotations.DestructiveHint {
-			return fmt.Errorf("delete_zone must have destructiveHint=true")
+		if (t.Name == "delete_zone" || t.Name == "delete_record_group") && !t.Annotations.DestructiveHint {
+			return fmt.Errorf("%s must have destructiveHint=true", t.Name)
 		}
 	}
 
@@ -389,7 +417,183 @@ func checkAllTenToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, h
 		return fmt.Errorf("get_servers failed: %+v err=%w", res, err)
 	}
 
-	// 12. delete_zone: must refuse missing confirm_zone and mismatched confirm_zone, then succeed with exact match.
+	// 12..22. Record Group MCP tools lifecycle (specs/021, D-0069).
+	const lifeGroup = "mcp-std-group"
+
+	// 12. create_record_group
+	res, err = cli.callTool(ctx, "create_record_group", map[string]any{
+		"name":        lifeGroup,
+		"description": "MCP lifecycle group",
+	})
+	if err != nil || res.IsError {
+		return fmt.Errorf("create_record_group failed: %+v err=%w", res, err)
+	}
+
+	// 13. list_record_groups
+	res, err = cli.callTool(ctx, "list_record_groups", map[string]any{"search": "mcp-std"})
+	if err != nil || res.IsError || !strings.Contains(res.Text, lifeGroup) {
+		return fmt.Errorf("list_record_groups failed: %+v err=%w", res, err)
+	}
+
+	// 14. get_record_group
+	res, err = cli.callTool(ctx, "get_record_group", map[string]any{"name": lifeGroup})
+	if err != nil || res.IsError || res.Data == nil {
+		return fmt.Errorf("get_record_group failed: %+v err=%w", res, err)
+	}
+	grpVer, _ := res.Data["version"].(string)
+
+	// 15. update_record_group
+	res, err = cli.callTool(ctx, "update_record_group", map[string]any{
+		"name":        lifeGroup,
+		"version":     grpVer,
+		"description": "MCP updated lifecycle group",
+	})
+	if err != nil || res.IsError {
+		return fmt.Errorf("update_record_group failed: %+v err=%w", res, err)
+	}
+
+	// 16. apply_group_changes (dry_run=true, then real put of A + merged TXT)
+	res, err = cli.callTool(ctx, "apply_group_changes", map[string]any{
+		"name":    lifeGroup,
+		"dry_run": true,
+		"changes": []map[string]any{
+			{"op": "put", "name": "grpwww", "type": "A", "version": nil, "ttl": 300, "records": []string{"198.51.100.10"}},
+		},
+	})
+	if err != nil || res.IsError {
+		return fmt.Errorf("apply_group_changes dry_run failed: %+v err=%w", res, err)
+	}
+	res, err = cli.callTool(ctx, "apply_group_changes", map[string]any{
+		"name": lifeGroup,
+		"changes": []map[string]any{
+			{"op": "put", "name": "grpwww", "type": "A", "version": nil, "ttl": 300, "records": []string{"198.51.100.10"}},
+			{"op": "put", "name": "@", "type": "TXT", "version": nil, "ttl": 300, "merge": true, "records": []string{`"v=spf1 include:_spf.{{zone}} ~all"`}},
+		},
+	})
+	if err != nil || res.IsError {
+		return fmt.Errorf("apply_group_changes put failed: %+v err=%w", res, err)
+	}
+
+	// 17. list_group_records
+	res, err = cli.callTool(ctx, "list_group_records", map[string]any{"name": lifeGroup, "type": "A"})
+	if err != nil || res.IsError || !strings.Contains(res.Text, "198.51.100.10") {
+		return fmt.Errorf("list_group_records failed: %+v err=%w", res, err)
+	}
+	grpRecVer := extractFirstRecordVersion(res.Data)
+	if grpRecVer == "" {
+		return fmt.Errorf("list_group_records missing version: %s", res.Text)
+	}
+
+	// Update grpwww A so group history has a revision to restore.
+	res, err = cli.callTool(ctx, "apply_group_changes", map[string]any{
+		"name": lifeGroup,
+		"changes": []map[string]any{
+			{"op": "put", "name": "grpwww", "type": "A", "version": grpRecVer, "ttl": 300, "records": []string{"198.51.100.20"}},
+		},
+	})
+	if err != nil || res.IsError {
+		return fmt.Errorf("apply_group_changes update failed: %+v err=%w", res, err)
+	}
+
+	// 18. attach_record_group + verify list_records(include_inherited=true) & apply_changes(override_groups=true)
+	res, err = cli.callTool(ctx, "attach_record_group", map[string]any{
+		"name":    lifeGroup,
+		"targets": []map[string]any{{"zone": lifeZone}},
+	})
+	if err != nil || res.IsError {
+		return fmt.Errorf("attach_record_group failed: %+v err=%w", res, err)
+	}
+	res, err = cli.callTool(ctx, "list_records", map[string]any{
+		"zone": lifeZone, "name": "grpwww", "type": "A", "include_inherited": true,
+	})
+	if err != nil || res.IsError || !strings.Contains(res.Text, "198.51.100.20") || !strings.Contains(res.Text, lifeGroup) {
+		return fmt.Errorf("list_records include_inherited=true failed: %+v err=%w", res, err)
+	}
+	res, err = cli.callTool(ctx, "apply_changes", map[string]any{
+		"zone": lifeZone,
+		"changes": []map[string]any{
+			{"op": "put", "name": "@", "type": "TXT", "version": nil, "ttl": 300, "override_groups": true, "records": []string{`"zone-override-only"`}},
+		},
+	})
+	if err != nil || res.IsError {
+		return fmt.Errorf("apply_changes override_groups=true failed: %+v err=%w", res, err)
+	}
+
+	// 19. get_group_history + verify REST origin="mcp"
+	res, err = cli.callTool(ctx, "get_group_history", map[string]any{
+		"name": lifeGroup, "record_name": "grpwww", "type": "A",
+	})
+	if err != nil || res.IsError {
+		return fmt.Errorf("get_group_history failed: %+v err=%w", res, err)
+	}
+	latestGroupBatch := extractFirstHistoryBatch(res.Data)
+	if latestGroupBatch == "" {
+		return fmt.Errorf("get_group_history missing batch ID: %s", res.Text)
+	}
+	code, grpHistRaw, _, err := rest.doJSON(ctx, http.MethodGet, "/api/v1/record-groups/"+lifeGroup+"/history", "", actors.globalAdmin, "", "", nil)
+	if err != nil || code != http.StatusOK || !strings.Contains(string(grpHistRaw), `"origin":"mcp"`) {
+		return fmt.Errorf("REST group history %s: status=%d err=%w body=%s", lifeGroup, code, err, grpHistRaw)
+	}
+
+	// 20. restore_group (dry_run=true, then real restore of grpwww A back to 198.51.100.10)
+	gRes, err := cli.callTool(ctx, "get_record_group", map[string]any{"name": lifeGroup})
+	if err != nil || gRes.IsError {
+		return fmt.Errorf("get_record_group before restore: %+v err=%w", gRes, err)
+	}
+	grpContentVer, _ := gRes.Data["content_version"].(string)
+	res, err = cli.callTool(ctx, "restore_group", map[string]any{
+		"name": lifeGroup, "scope": "rrset", "batch": latestGroupBatch,
+		"record_name": "grpwww", "type": "A", "value": "before", "dry_run": true,
+	})
+	if err != nil || res.IsError {
+		return fmt.Errorf("restore_group dry_run failed: %+v err=%w", res, err)
+	}
+	res, err = cli.callTool(ctx, "restore_group", map[string]any{
+		"name": lifeGroup, "scope": "rrset", "batch": latestGroupBatch,
+		"record_name": "grpwww", "type": "A", "value": "before", "version": grpContentVer,
+	})
+	if err != nil || res.IsError {
+		return fmt.Errorf("restore_group failed: %+v err=%w", res, err)
+	}
+	res, err = cli.callTool(ctx, "list_group_records", map[string]any{"name": lifeGroup, "type": "A"})
+	if err != nil || res.IsError || !strings.Contains(res.Text, "198.51.100.10") {
+		return fmt.Errorf("list_group_records after restore_group: %+v err=%w", res, err)
+	}
+
+	// 21. detach_record_group (materialize=true)
+	res, err = cli.callTool(ctx, "detach_record_group", map[string]any{
+		"name":        lifeGroup,
+		"materialize": true,
+		"targets":     []map[string]any{{"zone": lifeZone}},
+	})
+	if err != nil || res.IsError {
+		return fmt.Errorf("detach_record_group materialize=true failed: %+v err=%w", res, err)
+	}
+	res, err = cli.callTool(ctx, "list_records", map[string]any{"zone": lifeZone, "name": "grpwww", "type": "A"})
+	if err != nil || res.IsError || !strings.Contains(res.Text, "198.51.100.10") {
+		return fmt.Errorf("list_records after detach materialize=true missing grpwww: %+v err=%w", res, err)
+	}
+
+	// 22. delete_record_group: refuse missing/wrong confirm, then succeed with exact match.
+	gRes, err = cli.callTool(ctx, "get_record_group", map[string]any{"name": lifeGroup})
+	if err != nil || gRes.IsError {
+		return fmt.Errorf("get_record_group before delete: %+v err=%w", gRes, err)
+	}
+	grpVer, _ = gRes.Data["version"].(string)
+	badGrpDel1, err := cli.callTool(ctx, "delete_record_group", map[string]any{"name": lifeGroup, "version": grpVer})
+	if err != nil || badGrpDel1.HTTPStatus != http.StatusOK || (!badGrpDel1.IsError && badGrpDel1.RPCError == nil) {
+		return fmt.Errorf("delete_record_group without confirm did not fail: %+v err=%w", badGrpDel1, err)
+	}
+	badGrpDel2, err := cli.callTool(ctx, "delete_record_group", map[string]any{"name": lifeGroup, "confirm": "wrong-group", "version": grpVer})
+	if err != nil || badGrpDel2.HTTPStatus != http.StatusOK || (!badGrpDel2.IsError && badGrpDel2.RPCError == nil) {
+		return fmt.Errorf("delete_record_group with wrong confirm did not fail: %+v err=%w", badGrpDel2, err)
+	}
+	okGrpDel, err := cli.callTool(ctx, "delete_record_group", map[string]any{"name": lifeGroup, "confirm": lifeGroup, "version": grpVer})
+	if err != nil || okGrpDel.HTTPStatus != http.StatusOK || okGrpDel.IsError || okGrpDel.RPCError != nil {
+		return fmt.Errorf("delete_record_group with exact confirm failed: %+v err=%w", okGrpDel, err)
+	}
+
+	// 23. delete_zone: must refuse missing confirm_zone and mismatched confirm_zone, then succeed with exact match.
 	zRes, err = cli.callTool(ctx, "get_zone", map[string]any{"zone": lifeZone})
 	if err != nil || zRes.IsError {
 		return fmt.Errorf("get_zone before delete: %+v err=%w", zRes, err)
@@ -409,7 +613,7 @@ func checkAllTenToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, h
 		return fmt.Errorf("delete_zone with exact confirm_zone failed: %+v err=%w", okDel, err)
 	}
 
-	_, _ = fmt.Fprintf(out, "mcp: all 12 tools passed end-to-end (origin=\"mcp\" verified on %d history batches, delete_zone confirm_zone enforced)\n", mcpOriginCount)
+	_, _ = fmt.Fprintf(out, "mcp: all 23 tools passed end-to-end (origin=\"mcp\" verified on %d zone batches + group history, confirm guards enforced)\n", mcpOriginCount)
 	return nil
 }
 
@@ -449,7 +653,7 @@ func checkPromptInjectionIsolation(ctx context.Context, httpsMCPURL string, hc *
 }
 
 func checkFullRoleMatrix(ctx context.Context, httpsMCPURL string, hc *http.Client, actors actorSet, out io.Writer) error {
-	// Fetch a valid history batch ID and zone version on zoneA for restore / delete_zone calls.
+	// Fetch valid history batch IDs and versions on zoneA and matrixGroup for restore / delete / update calls.
 	adminCli := &mcpClient{endpoint: httpsMCPURL, http: hc, token: actors.globalAdmin, pace: mcpClientPace}
 	histRes, err := adminCli.callTool(ctx, "get_history", map[string]any{"zone": zoneA})
 	if err != nil || histRes.IsError {
@@ -462,50 +666,93 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL string, hc *http.Clien
 	}
 	zoneAVer, _ := zARes.Data["version"].(string)
 
+	gHistRes, err := adminCli.callTool(ctx, "get_group_history", map[string]any{"name": matrixGroup})
+	if err != nil || gHistRes.IsError {
+		return fmt.Errorf("seed get_group_history on %s: %+v err=%w", matrixGroup, gHistRes, err)
+	}
+	batchG := extractFirstHistoryBatch(gHistRes.Data)
+	gMetaRes, err := adminCli.callTool(ctx, "get_record_group", map[string]any{"name": matrixGroup})
+	if err != nil || gMetaRes.IsError {
+		return fmt.Errorf("seed get_record_group on %s: %+v err=%w", matrixGroup, gMetaRes, err)
+	}
+	groupVer, _ := gMetaRes.Data["version"].(string)
+
 	type roleCase struct {
 		name      string
 		token     string
 		wantTools []string
-		allowed   map[string]bool // tool -> allowed on zoneA (with dry_run where destructive/mutating)
+		allowed   map[string]bool // tool -> allowed on zoneA/matrixGroup (with dry_run where destructive/mutating)
 		canSeeB   bool
 	}
 	roles := []roleCase{
 		{
-			name:      "viewer",
-			token:     actors.viewer,
-			wantTools: []string{"export_zone", "get_dnssec", "get_history", "get_zone", "list_records", "list_zones"},
+			name:  "viewer",
+			token: actors.viewer,
+			wantTools: []string{
+				"export_zone", "get_dnssec", "get_group_history", "get_history", "get_record_group",
+				"get_zone", "list_group_records", "list_record_groups", "list_records", "list_zones",
+			},
 			allowed: map[string]bool{
 				"list_zones": true, "get_zone": true, "list_records": true, "get_history": true, "get_dnssec": true, "export_zone": true,
+				"list_record_groups": true, "get_record_group": true, "list_group_records": true, "get_group_history": true,
 				"apply_changes": false, "restore": false, "create_zone": false, "delete_zone": false, "get_servers": false, "import_zone": false,
+				"create_record_group": false, "update_record_group": false, "delete_record_group": false,
+				"apply_group_changes": false, "attach_record_group": false, "detach_record_group": false, "restore_group": false,
 			},
 		},
 		{
-			name:      "editor",
-			token:     actors.editor,
-			wantTools: []string{"apply_changes", "export_zone", "get_dnssec", "get_history", "get_zone", "import_zone", "list_records", "list_zones", "restore"},
+			name:  "editor",
+			token: actors.editor,
+			wantTools: []string{
+				"apply_changes", "attach_record_group", "detach_record_group", "export_zone",
+				"get_dnssec", "get_group_history", "get_history", "get_record_group", "get_zone",
+				"import_zone", "list_group_records", "list_record_groups", "list_records", "list_zones", "restore",
+			},
 			allowed: map[string]bool{
 				"list_zones": true, "get_zone": true, "list_records": true, "apply_changes": true, "get_history": true, "restore": true, "get_dnssec": true,
 				"import_zone": true, "export_zone": true,
+				"list_record_groups": true, "get_record_group": true, "list_group_records": true, "get_group_history": true,
+				"attach_record_group": true, "detach_record_group": true,
 				"create_zone": false, "delete_zone": false, "get_servers": false,
+				"create_record_group": false, "update_record_group": false, "delete_record_group": false,
+				"apply_group_changes": false, "restore_group": false,
 			},
 		},
 		{
-			name:      "scoped_admin",
-			token:     actors.scopedAdmin,
-			wantTools: []string{"apply_changes", "export_zone", "get_dnssec", "get_history", "get_zone", "import_zone", "list_records", "list_zones", "restore"},
+			name:  "scoped_admin",
+			token: actors.scopedAdmin,
+			wantTools: []string{
+				"apply_changes", "attach_record_group", "detach_record_group", "export_zone",
+				"get_dnssec", "get_group_history", "get_history", "get_record_group", "get_zone",
+				"import_zone", "list_group_records", "list_record_groups", "list_records", "list_zones", "restore",
+			},
 			allowed: map[string]bool{
 				"list_zones": true, "get_zone": true, "list_records": true, "apply_changes": true, "get_history": true, "restore": true, "get_dnssec": true,
 				"import_zone": true, "export_zone": true,
+				"list_record_groups": true, "get_record_group": true, "list_group_records": true, "get_group_history": true,
+				"attach_record_group": true, "detach_record_group": true,
 				"create_zone": false, "delete_zone": false, "get_servers": false,
+				"create_record_group": false, "update_record_group": false, "delete_record_group": false,
+				"apply_group_changes": false, "restore_group": false,
 			},
 		},
 		{
-			name:      "global_admin",
-			token:     actors.globalAdmin,
-			wantTools: []string{"apply_changes", "create_zone", "delete_zone", "export_zone", "get_dnssec", "get_history", "get_servers", "get_zone", "import_zone", "list_records", "list_zones", "restore"},
+			name:  "global_admin",
+			token: actors.globalAdmin,
+			wantTools: []string{
+				"apply_changes", "apply_group_changes", "attach_record_group", "create_record_group",
+				"create_zone", "delete_record_group", "delete_zone", "detach_record_group",
+				"export_zone", "get_dnssec", "get_group_history", "get_history",
+				"get_record_group", "get_servers", "get_zone", "import_zone",
+				"list_group_records", "list_record_groups", "list_records", "list_zones",
+				"restore", "restore_group", "update_record_group",
+			},
 			allowed: map[string]bool{
 				"list_zones": true, "get_zone": true, "list_records": true, "apply_changes": true, "get_history": true, "restore": true, "get_dnssec": true,
 				"create_zone": true, "delete_zone": true, "get_servers": true, "import_zone": true, "export_zone": true,
+				"list_record_groups": true, "get_record_group": true, "create_record_group": true, "update_record_group": true,
+				"delete_record_group": true, "list_group_records": true, "apply_group_changes": true,
+				"attach_record_group": true, "detach_record_group": true, "get_group_history": true, "restore_group": true,
 			},
 			canSeeB: true,
 		},
@@ -517,6 +764,9 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL string, hc *http.Clien
 				"list_zones": true, "get_zone": true, "list_records": true, "apply_changes": true,
 				"get_history": false, "restore": false, "create_zone": false, "delete_zone": false, "get_dnssec": false, "get_servers": false,
 				"import_zone": false, "export_zone": false,
+				"list_record_groups": false, "get_record_group": false, "create_record_group": false, "update_record_group": false,
+				"delete_record_group": false, "list_group_records": false, "apply_group_changes": false,
+				"attach_record_group": false, "detach_record_group": false, "get_group_history": false, "restore_group": false,
 			},
 		},
 	}
@@ -532,11 +782,14 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL string, hc *http.Clien
 			return err
 		}
 
-		// Test every one of the 12 tools against the real server.
+		// Test every one of the 23 tools against the real server.
 		allTools := []string{
 			"list_zones", "get_zone", "list_records", "apply_changes", "get_history",
 			"restore", "create_zone", "delete_zone", "get_dnssec", "get_servers",
 			"import_zone", "export_zone",
+			"list_record_groups", "get_record_group", "create_record_group", "update_record_group",
+			"delete_record_group", "list_group_records", "apply_group_changes",
+			"attach_record_group", "detach_record_group", "get_group_history", "restore_group",
 		}
 		for _, tool := range allTools {
 			var args map[string]any
@@ -589,6 +842,43 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL string, hc *http.Clien
 				args = map[string]any{"zone": zoneA}
 			case "get_servers":
 				args = map[string]any{}
+			case "list_record_groups":
+				args = map[string]any{}
+			case "get_record_group":
+				args = map[string]any{"name": matrixGroup}
+			case "create_record_group":
+				args = map[string]any{"name": "mat-grp-" + strings.ReplaceAll(rc.name, "_", "-"), "description": "matrix"}
+			case "update_record_group":
+				args = map[string]any{"name": matrixGroup, "version": groupVer, "description": "updated-" + rc.name}
+			case "delete_record_group":
+				targetG, targetGV := matrixGroup, groupVer
+				if rc.name == "global_admin" {
+					targetG = "mat-grp-" + strings.ReplaceAll(rc.name, "_", "-")
+					gr, gerr := cli.callTool(ctx, "get_record_group", map[string]any{"name": targetG})
+					if gerr != nil || gr.IsError {
+						return fmt.Errorf("role %s get temp group %s: %+v err=%w", rc.name, targetG, gr, gerr)
+					}
+					targetGV, _ = gr.Data["version"].(string)
+				}
+				args = map[string]any{"name": targetG, "confirm": targetG, "version": targetGV}
+			case "list_group_records":
+				args = map[string]any{"name": matrixGroup}
+			case "apply_group_changes":
+				args = map[string]any{
+					"name":    matrixGroup,
+					"dry_run": true,
+					"changes": []map[string]any{
+						{"op": "put", "name": "dry-" + strings.ReplaceAll(rc.name, "_", "-"), "type": "A", "version": nil, "ttl": 60, "records": []string{"198.51.100.88"}},
+					},
+				}
+			case "attach_record_group":
+				args = map[string]any{"name": matrixGroup, "targets": []map[string]any{{"zone": zoneA}}}
+			case "detach_record_group":
+				args = map[string]any{"name": matrixGroup, "targets": []map[string]any{{"zone": zoneA}}}
+			case "get_group_history":
+				args = map[string]any{"name": matrixGroup}
+			case "restore_group":
+				args = map[string]any{"name": matrixGroup, "scope": "batch", "batch": batchG, "dry_run": true}
 			}
 
 			res, err := cli.callTool(ctx, tool, args)
@@ -601,10 +891,18 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL string, hc *http.Clien
 				return fmt.Errorf("role matrix mismatch: role=%s tool=%s allowed=%t (want %t) outcome=%+v",
 					rc.name, tool, gotAllow, wantAllow, res)
 			}
+			if tool == "get_record_group" && gotAllow && !rc.canSeeB && strings.Contains(res.Text, zoneB) {
+				return fmt.Errorf("role %s get_record_group leaked out-of-scope zone %s: %s", rc.name, zoneB, res.Text)
+			}
+			if tool == "update_record_group" && gotAllow && res.Data != nil {
+				if v, ok := res.Data["version"].(string); ok && v != "" {
+					groupVer = v
+				}
+			}
 			checks++
 		}
 
-		// Cross-zone isolation: non-global actors must NOT see or access zoneB.
+		// Cross-zone isolation: non-global actors must NOT see, access, or attach/detach zoneB.
 		if !rc.canSeeB {
 			resB, err := cli.callTool(ctx, "get_zone", map[string]any{"zone": zoneB})
 			if err != nil || !resB.IsError {
@@ -614,7 +912,19 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL string, hc *http.Clien
 			if err != nil || lz.IsError || strings.Contains(lz.Text, zoneB) {
 				return fmt.Errorf("role %s list_zones leaked %s: %+v err=%w", rc.name, zoneB, lz, err)
 			}
-			checks += 2
+			attB, err := cli.callTool(ctx, "attach_record_group", map[string]any{
+				"name": matrixGroup, "targets": []map[string]any{{"zone": zoneB}},
+			})
+			if err != nil || !attB.IsError {
+				return fmt.Errorf("role %s unexpectedly attached group to %s: %+v err=%w", rc.name, zoneB, attB, err)
+			}
+			detB, err := cli.callTool(ctx, "detach_record_group", map[string]any{
+				"name": matrixGroup, "targets": []map[string]any{{"zone": zoneB}},
+			})
+			if err != nil || !detB.IsError {
+				return fmt.Errorf("role %s unexpectedly detached group from %s: %+v err=%w", rc.name, zoneB, detB, err)
+			}
+			checks += 4
 		}
 
 		// acme_only must refuse non-ACME record edits in zoneA (specs/013, specs/012).
@@ -633,7 +943,7 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL string, hc *http.Clien
 		}
 	}
 
-	_, _ = fmt.Fprintf(out, "mcp: full role matrix passed (%d checks across 5 token roles x 12 tools + cross-zone & acme_only scope)\n", checks)
+	_, _ = fmt.Fprintf(out, "mcp: full role matrix passed (%d checks across 5 token roles x 23 tools + cross-zone/group & acme_only scope)\n", checks)
 	return nil
 }
 
