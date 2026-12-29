@@ -59,6 +59,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Fixed
 
+- **Eliminate O(N²) view scanning and per-RRset auth lock contention on large zone listings (`internal/store`, `internal/api`):**
+  indexed named views per zone (`allViews`) in `zoneCopies` for O(1) `Store.ListViews`, avoided empty view/map
+  allocations in `zoneOf`/`listZones`/`findZone`, and hoisted `HasRecordRules`/`ViewRole` checks out of per-RRset loops
+  in `r.pick`, `listRRsets`, `viewResult`, and `exportZone` (restoring `zones500-1g-mixed` `api_read_ratio` to `54.19`,
+  tasks `122` and `123`).
 - **Scope zone history without `?view=` to `@default` when accessible (`internal/api/history.go`, `internal/mcp/tools_history.go`):**
   prevented `GET /zones/{zone}/history` and MCP `get_history` without an explicit `view` parameter from mixing named-view
   batches into default-view history for callers with `@default` access, restoring parity with `POST /zones/{zone}/restore`
