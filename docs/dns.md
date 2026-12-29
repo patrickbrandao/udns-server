@@ -737,3 +737,61 @@ at random needs a container of 384 MB with NSEC3, or 640 MB to change its key to
   unhosted reverse zone), while a caller that can see the reverse zone without edit permission receives `403 forbidden`
   before any existing `PTR` record is inspected.
   RRsets with `expires_at` are purged automatically every 60 seconds via synchronized batches recorded in history.
+
+## Record Groups composition and precedence
+
+Reusable **Record Groups** allow multiple `primary` zones (and named views) to share modular record profiles without
+duplicating RRsets in storage or performing group lookups on the DNS query hot path. Up to `32` Record Groups may be
+attached in explicit priority order to each primary zone and to each named view; group names match
+`^[a-z0-9][a-z0-9_-]{0,62}$`.
+
+### Owners, relative names, and placeholders
+
+- **Relative owners:** Every RRset in a Record Group uses a relative owner name without a trailing dot (`@` for the
+  linked zone apex, `www`, `_dmarc`, `*`, `*.sub`, etc.). `SOA` and non-editable types (DNSSEC-generated, meta, and
+  obsolete types) are refused; apex `NS` (`@`) requires `allow_apex_ns: true` on the group. Group RRsets are validated
+  at write time against the synthetic RFC 2606 origin `example.invalid.`.
+- **Relative and absolute DNS targets:** In DNS name fields (`CNAME`, `MX`, `SRV`, `PTR`, `NS`, `DNAME`, `SVCB`,
+  `HTTPS`, `NAPTR`, `KX`, `AFSDB`, `RP`), names without a trailing dot (including `@`) resolve against each linked zone
+  origin, while names ending in `.` remain absolute.
+- **Zone placeholders:** In text-bearing record values (`TXT`, `CAA`, `URI`, `RESINFO`, and `SVCB`/`HTTPS` parameters),
+  `{{zone}}` expands to the linked zone name in lowercase without the trailing dot (for example `cliente1.com`), and
+  `{{zone_fqdn}}` expands to the lowercase FQDN with the trailing dot (`cliente1.com.`). Expansion runs in a single
+  linear pass (no recursive re-expansion). Prefixing a placeholder with an odd number of backslashes suppresses
+  expansion and consumes only the final backslash (`\{{zone}}` -> literal `{{zone}}`, `\\\{{zone}}` -> `\\{{zone}}`),
+  while an even number preserves all backslashes for DNS string decoding and expands the placeholder (`\\{{zone}}` ->
+  `\\cliente1.com`, which decodes to `\cliente1.com`).
+
+### Precedence, merging, and conflict handling
+
+Zones and views are pre-compiled in strict precedence order (highest to lowest):
+
+1. Explicit RRsets of the named view (`view_own`), when compiling a named view.
+2. Record Groups attached to the named view (`view_group`), in list order (index `0` beats index `1`).
+3. Explicit RRsets of the zone (`zone_own`).
+4. Record Groups attached to the zone (`zone_group`), in list order (index `0` beats index `1`).
+5. Legacy `template` zone defaults (`template`).
+
+Composition rules:
+
+- **Default override (`merge: false`):** The highest-precedence active layer defining `(owner, type)` wins without
+  duplication; lower definitions are marked `overridden` in composition entries for inspection (`include_inherited`)
+  and atomic `detach?materialize=true`.
+- **Explicit merge (`merge: true`):** Allowed on multi-value record types in a group (refused on singleton types
+  `CNAME`, `DNAME`, and `SOA`). Incoming records are appended and deduplicated by canonical wire RDATA against the
+  already accumulated higher-precedence RRset, keeping the highest-precedence TTL (RFC 2181, section 5.2). If merging
+  exceeds the 32 KB RRset limit, excess records are omitted with a local `group_record_invalid` warning.
+- **`override_groups: true` and `disabled: true`:** An explicit zone/view RRset with `override_groups: true` blocks
+  even `merge: true` group RRsets for that `(owner, type)`. A disabled explicit RRset (`disabled: true`) is excluded
+  from DNS answers; if `override_groups: true` is also set, it suppresses lower groups for that `(owner, type)` instead
+  of falling back to them. Disabled groups and disabled group RRsets are skipped.
+- **Weighted Round Robin (`weights`):** Merged `A`/`AAAA` RRsets retain aligned positive weights only when all
+  contributing records declare valid positive weights (higher precedence wins the weight of duplicate addresses). If
+  weighted and unweighted sets are combined, weighted routing is disabled for the merged RRset with a
+  `group_weights_conflict` warning.
+- **Bidirectional `CNAME` exclusivity (RFC 1034, section 3.6.2):** A higher-precedence `CNAME` suppresses incompatible
+  non-DNSSEC records from lower layers at the same owner (`shadowed_by_cname`), and any higher-precedence non-DNSSEC
+  record suppresses a lower-layer `CNAME` at that owner (`cname_conflict_suppressed`).
+- **Dependent-zone isolation:** If placeholder expansion or owner resolution fails on a specific linked zone (for
+  example, an expanded owner exceeding 255 wire bytes or a `TXT` string exceeding 255 bytes), only that RRset is
+  omitted on that zone with a `group_record_invalid` warning without breaking the zone or blocking group edits.
