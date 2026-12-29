@@ -155,10 +155,6 @@ func (a *API) listHistory(r *request) (reply, error) {
 	if err != nil {
 		return reply{}, err
 	}
-	if view != "" {
-		targetView := view
-		allowedView = func(v string) bool { return v == targetView }
-	}
 	hasRules, err := r.caller.HasRecordRules(r, r.zone)
 	if err != nil {
 		return reply{}, err
@@ -168,11 +164,18 @@ func (a *API) listHistory(r *request) (reply, error) {
 		return reply{}, err
 	}
 	kinds := contentKinds
-	if !allowedView("") {
-		// Hide default-view zone/DNSSEC changes when the caller only views named views.
+	var historyAllowedView func(string) bool
+	if view != "" {
+		// Explicit named view: filter strictly in SQL by View and hide default-view zone/DNSSEC changes.
 		kinds = []store.Kind{store.KindRRset}
+	} else if !allowedView("") {
+		// Caller has @default: none — scan only permitted named views and hide default-view zone/DNSSEC changes.
+		kinds = []store.Kind{store.KindRRset}
+		historyAllowedView = allowedView
 	}
-	q := store.HistoryQuery{Kinds: kinds, Zone: r.zone, AllowedView: allowedView, Limit: limit + 1, Size: historyChunkSize}
+	// When view == "" and allowedView("") is true, leave View="" and AllowedView=nil so store.History
+	// scopes strictly to the default view (matching ViewQuery in openapi.yaml and POST /restore).
+	q := store.HistoryQuery{Kinds: kinds, Zone: r.zone, View: view, AllowedView: historyAllowedView, Limit: limit + 1, Size: historyChunkSize}
 	if last != "" {
 		if q.Before, err = store.ParseVersion(last); err != nil || q.Before.IsZero() {
 			return reply{}, newProblem("invalid_cursor", "The cursor is not of this list. Read it from the start.")

@@ -1458,3 +1458,191 @@ func TestF19RoleFieldsAndUserTenants(t *testing.T) {
 		}
 	})
 }
+
+func TestF19HistoryDefaultViewScopeAndRestore(t *testing.T) {
+	x := newTester(t)
+	admin := x.signedIn("admin", true, false)
+	edAll := x.signedIn("edall", false, false)
+	viewop := x.signedIn("viewop", false, false)
+	x.addZone("example.com")
+
+	x.do(call{
+		method: "POST", path: "/zones/example.com/views", session: admin,
+		body: map[string]any{"name": "internal", "priority": 10, "networks": []string{"10.0.0.0/8"}},
+	}).want(http.StatusCreated, "")
+	x.do(call{
+		method: "POST", path: "/zones/example.com/views", session: admin,
+		body: map[string]any{"name": "external", "priority": 20, "networks": []string{"198.51.100.0/24"}},
+	}).want(http.StatusCreated, "")
+
+	// edAll has access to @default + all named views (views_mode: all).
+	x.do(call{
+		method: "PUT", path: "/users/edall/permissions/example.com", session: admin,
+		header: http.Header{"If-None-Match": {"*"}},
+		body:   map[string]any{"role": "editor", "views_mode": "all"},
+	}).want(http.StatusOK, "")
+
+	// viewop has @default: none, internal: editor, external omitted (fail-closed).
+	x.do(call{
+		method: "PUT", path: "/users/viewop/permissions/example.com", session: admin,
+		header: http.Header{"If-None-Match": {"*"}},
+		body: map[string]any{
+			"role":       "none",
+			"views_mode": "explicit",
+			"views": []any{
+				map[string]any{"view": "@default", "role": "none"},
+				map[string]any{"view": "internal", "role": "editor"},
+			},
+		},
+	}).want(http.StatusOK, "")
+
+	// Edit www A twice in @default, then twice in internal, then once in external.
+	def1 := x.do(call{
+		method: "PUT", path: "/zones/example.com/rrsets/www/A", session: admin,
+		header: http.Header{"If-None-Match": {"*"}},
+		body:   map[string]any{"records": []string{"192.0.2.1"}},
+	}).want(http.StatusOK, "")
+	def2 := x.do(call{
+		method: "PUT", path: "/zones/example.com/rrsets/www/A", session: admin,
+		ifMatch: etagOf(def1),
+		body:    map[string]any{"records": []string{"192.0.2.2"}},
+	}).want(http.StatusOK, "")
+	int1 := x.do(call{
+		method: "PUT", path: "/zones/example.com/rrsets/www/A?view=internal", session: admin,
+		header: http.Header{"If-None-Match": {"*"}},
+		body:   map[string]any{"records": []string{"10.0.0.1"}},
+	}).want(http.StatusOK, "")
+	int2 := x.do(call{
+		method: "PUT", path: "/zones/example.com/rrsets/www/A?view=internal", session: admin,
+		ifMatch: etagOf(int1),
+		body:    map[string]any{"records": []string{"10.0.0.2"}},
+	}).want(http.StatusOK, "")
+	ext1 := x.do(call{
+		method: "PUT", path: "/zones/example.com/rrsets/www/A?view=external", session: admin,
+		header: http.Header{"If-None-Match": {"*"}},
+		body:   map[string]any{"records": []string{"198.51.100.1"}},
+	}).want(http.StatusOK, "")
+
+	defBatch1, defBatch2 := def1.text("batch"), def2.text("batch")
+	intBatch1, intBatch2 := int1.text("batch"), int2.text("batch")
+	extBatch1 := ext1.text("batch")
+
+	batchIDs := func(a *answer) []string {
+		var ids []string
+		for _, it := range a.items() {
+			id, _ := it["id"].(string)
+			ids = append(ids, id)
+		}
+		return ids
+	}
+
+	// 1. Accounts with access to @default + named views (admin & edAll) see ONLY @default when view is omitted,
+	//    and ONLY internal when ?view=internal is supplied.
+	for _, actor := range []struct {
+		name string
+		sess string
+	}{
+		{"admin", admin},
+		{"edall", edAll},
+	} {
+		defHist := x.do(call{method: "GET", path: "/zones/example.com/history?name=www", session: actor.sess}).want(http.StatusOK, "")
+		defIDs := batchIDs(defHist)
+		if len(defIDs) != 2 || defIDs[0] != defBatch2 || defIDs[1] != defBatch1 {
+			t.Fatalf("%s GET /history?name=www ids = %v, want [%s %s] (raw=%s)", actor.name, defIDs, defBatch2, defBatch1, defHist.raw)
+		}
+		if strings.Contains(string(defHist.raw), "10.0.0.") || strings.Contains(string(defHist.raw), "198.51.100.") {
+			t.Fatalf("%s GET /history?name=www leaked named view records: %s", actor.name, defHist.raw)
+		}
+
+		allDefHist := x.do(call{method: "GET", path: "/zones/example.com/history", session: actor.sess}).want(http.StatusOK, "")
+		if strings.Contains(string(allDefHist.raw), intBatch1) || strings.Contains(string(allDefHist.raw), intBatch2) ||
+			strings.Contains(string(allDefHist.raw), extBatch1) || strings.Contains(string(allDefHist.raw), "10.0.0.") ||
+			strings.Contains(string(allDefHist.raw), "198.51.100.") {
+			t.Fatalf("%s GET /history (no view) leaked named view batches: %s", actor.name, allDefHist.raw)
+		}
+		if !strings.Contains(string(allDefHist.raw), defBatch2) || !strings.Contains(string(allDefHist.raw), defBatch1) {
+			t.Fatalf("%s GET /history (no view) missing default batches: %s", actor.name, allDefHist.raw)
+		}
+
+		intHist := x.do(call{method: "GET", path: "/zones/example.com/history?view=internal&name=www", session: actor.sess}).want(http.StatusOK, "")
+		intIDs := batchIDs(intHist)
+		if len(intIDs) != 2 || intIDs[0] != intBatch2 || intIDs[1] != intBatch1 {
+			t.Fatalf("%s GET /history?view=internal&name=www ids = %v, want [%s %s] (raw=%s)", actor.name, intIDs, intBatch2, intBatch1, intHist.raw)
+		}
+		if strings.Contains(string(intHist.raw), "192.0.2.") || strings.Contains(string(intHist.raw), "198.51.100.") {
+			t.Fatalf("%s GET /history?view=internal&name=www leaked other views: %s", actor.name, intHist.raw)
+		}
+
+		intAllHist := x.do(call{method: "GET", path: "/zones/example.com/history?view=internal", session: actor.sess}).want(http.StatusOK, "")
+		intAllIDs := batchIDs(intAllHist)
+		if len(intAllIDs) != 2 || intAllIDs[0] != intBatch2 || intAllIDs[1] != intBatch1 {
+			t.Fatalf("%s GET /history?view=internal ids = %v, want [%s %s]", actor.name, intAllIDs, intBatch2, intBatch1)
+		}
+	}
+
+	// 2. Restoring the first batch returned by GET /history (default and ?view=internal) succeeds in both dry-run and real mode,
+	//    while cross-view batch IDs are rejected with 404 not_found.
+	defHist := x.do(call{method: "GET", path: "/zones/example.com/history?name=www", session: admin}).want(http.StatusOK, "")
+	firstDefBatch := batchIDs(defHist)[0]
+	prevDef := x.do(call{
+		method: "POST", path: "/zones/example.com/restore?dry_run=true", session: admin,
+		body: map[string]any{"scope": "batch", "batch": firstDefBatch},
+	}).want(http.StatusOK, "")
+	x.do(call{
+		method: "POST", path: "/zones/example.com/restore", session: admin, ifMatch: prevDef.text("content_version"),
+		body: map[string]any{"scope": "batch", "batch": firstDefBatch},
+	}).want(http.StatusOK, "")
+
+	defRec := x.do(call{method: "GET", path: "/zones/example.com/rrsets/www/A", session: admin}).want(http.StatusOK, "")
+	if !strings.Contains(string(defRec.raw), "192.0.2.1") || strings.Contains(string(defRec.raw), "192.0.2.2") {
+		t.Fatalf("default www A after restore = %s, want 192.0.2.1", defRec.raw)
+	}
+	intRecStill := x.do(call{method: "GET", path: "/zones/example.com/rrsets/www/A?view=internal", session: admin}).want(http.StatusOK, "")
+	if !strings.Contains(string(intRecStill.raw), "10.0.0.2") {
+		t.Fatalf("internal www A unexpectedly altered by default restore: %s", intRecStill.raw)
+	}
+
+	// Cross-view batch restore returns 404 not_found.
+	x.do(call{
+		method: "POST", path: "/zones/example.com/restore?dry_run=true", session: admin,
+		body: map[string]any{"scope": "batch", "batch": intBatch2},
+	}).want(http.StatusNotFound, "not_found")
+	x.do(call{
+		method: "POST", path: "/zones/example.com/restore?view=internal&dry_run=true", session: admin,
+		body: map[string]any{"scope": "batch", "batch": defBatch2},
+	}).want(http.StatusNotFound, "not_found")
+
+	intHist := x.do(call{method: "GET", path: "/zones/example.com/history?view=internal&name=www", session: admin}).want(http.StatusOK, "")
+	firstIntBatch := batchIDs(intHist)[0]
+	prevInt := x.do(call{
+		method: "POST", path: "/zones/example.com/restore?view=internal&dry_run=true", session: admin,
+		body: map[string]any{"scope": "batch", "batch": firstIntBatch},
+	}).want(http.StatusOK, "")
+	x.do(call{
+		method: "POST", path: "/zones/example.com/restore?view=internal", session: admin, ifMatch: prevInt.text("content_version"),
+		body: map[string]any{"scope": "batch", "batch": firstIntBatch},
+	}).want(http.StatusOK, "")
+
+	intRecAfter := x.do(call{method: "GET", path: "/zones/example.com/rrsets/www/A?view=internal", session: admin}).want(http.StatusOK, "")
+	if !strings.Contains(string(intRecAfter.raw), "10.0.0.1") || strings.Contains(string(intRecAfter.raw), "10.0.0.2") {
+		t.Fatalf("internal www A after restore = %s, want 10.0.0.1", intRecAfter.raw)
+	}
+
+	// 3. viewop (@default: none, internal: editor) without ?view= continues seeing ONLY internal (zero @default/external/zone leak).
+	for _, path := range []string{
+		"/zones/example.com/history",
+		"/zones/example.com/history?name=www",
+		"/zones/example.com/history?view=internal&name=www",
+	} {
+		vh := x.do(call{method: "GET", path: path, session: viewop}).want(http.StatusOK, "")
+		if strings.Contains(string(vh.raw), defBatch1) || strings.Contains(string(vh.raw), defBatch2) ||
+			strings.Contains(string(vh.raw), extBatch1) || strings.Contains(string(vh.raw), "192.0.2.") ||
+			strings.Contains(string(vh.raw), "198.51.100.") || strings.Contains(string(vh.raw), `"zone"`) {
+			t.Fatalf("viewop GET %s leaked @default/external/zone: %s", path, vh.raw)
+		}
+		if !strings.Contains(string(vh.raw), intBatch1) || !strings.Contains(string(vh.raw), intBatch2) {
+			t.Fatalf("viewop GET %s missing internal batches: %s", path, vh.raw)
+		}
+	}
+	x.do(call{method: "GET", path: "/zones/example.com/history?view=external", session: viewop}).want(http.StatusNotFound, "not_found")
+}

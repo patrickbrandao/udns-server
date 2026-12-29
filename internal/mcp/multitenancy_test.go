@@ -766,3 +766,234 @@ func TestF19MCPSecurityReviewRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestF19MCPHistoryDefaultViewScopeAndRestore(t *testing.T) {
+	x := newTester(t)
+	x.addZone("example.com")
+	x.addView("example.com", "internal", 10, []string{"10.0.0.0/8"})
+	x.addView("example.com", "external", 20, []string{"198.51.100.0/24"})
+
+	x.addAccount("edall", false)
+	x.setZonePermission("edall", "example.com", auth.PermissionInput{
+		Role:      auth.Editor,
+		ViewsMode: auth.ViewsModeAll,
+	})
+	x.addAccount("viewop", false)
+	x.setZonePermission("viewop", "example.com", auth.PermissionInput{
+		Role:      auth.None,
+		ViewsMode: auth.ViewsModeExplicit,
+		Views: map[string]auth.Role{
+			auth.DefaultViewKey: auth.None,
+			"internal":          auth.Editor,
+		},
+	})
+
+	admTok, _, _ := x.createToken("admin", auth.NewToken{
+		Name:  "adm-hist-tok",
+		Scope: auth.Scope{Role: auth.Administrator, AllZones: true},
+	})
+	edAllTok, _, _ := x.createToken("edall", auth.NewToken{
+		Name:  "edall-hist-tok",
+		Scope: auth.Scope{Role: auth.Editor, Zones: []dns.Name{mustName("example.com")}},
+	})
+	viewopTok, _, _ := x.createToken("viewop", auth.NewToken{
+		Name:  "viewop-hist-tok",
+		Scope: auth.Scope{Role: auth.Editor, Zones: []dns.Name{mustName("example.com")}},
+	})
+
+	// Edit www A twice in @default, then twice in internal, then once in external.
+	def1 := x.callTool(admTok, "apply_changes", map[string]any{
+		"zone":    "example.com",
+		"changes": []map[string]any{{"op": "put", "name": "www", "type": "A", "records": []string{"192.0.2.1"}, "version": nil}},
+	})
+	if def1.isError {
+		t.Fatalf("apply_changes def1: %s", def1.text)
+	}
+	defBatch1, _ := def1.data["batch"].(string)
+	def2 := x.callTool(admTok, "apply_changes", map[string]any{
+		"zone":    "example.com",
+		"changes": []map[string]any{{"op": "put", "name": "www", "type": "A", "records": []string{"192.0.2.2"}, "version": defBatch1}},
+	})
+	if def2.isError {
+		t.Fatalf("apply_changes def2: %s", def2.text)
+	}
+	defBatch2, _ := def2.data["batch"].(string)
+
+	int1 := x.callTool(admTok, "apply_changes", map[string]any{
+		"zone":    "example.com",
+		"view":    "internal",
+		"changes": []map[string]any{{"op": "put", "name": "www", "type": "A", "records": []string{"10.0.0.1"}, "version": nil}},
+	})
+	if int1.isError {
+		t.Fatalf("apply_changes int1: %s", int1.text)
+	}
+	intBatch1, _ := int1.data["batch"].(string)
+	int2 := x.callTool(admTok, "apply_changes", map[string]any{
+		"zone":    "example.com",
+		"view":    "internal",
+		"changes": []map[string]any{{"op": "put", "name": "www", "type": "A", "records": []string{"10.0.0.2"}, "version": intBatch1}},
+	})
+	if int2.isError {
+		t.Fatalf("apply_changes int2: %s", int2.text)
+	}
+	intBatch2, _ := int2.data["batch"].(string)
+
+	ext1 := x.callTool(admTok, "apply_changes", map[string]any{
+		"zone":    "example.com",
+		"view":    "external",
+		"changes": []map[string]any{{"op": "put", "name": "www", "type": "A", "records": []string{"198.51.100.1"}, "version": nil}},
+	})
+	if ext1.isError {
+		t.Fatalf("apply_changes ext1: %s", ext1.text)
+	}
+	extBatch1, _ := ext1.data["batch"].(string)
+
+	batchIDs := func(res parsedToolCall) []string {
+		items, _ := res.data["items"].([]any)
+		ids := make([]string, 0, len(items))
+		for _, it := range items {
+			m, _ := it.(map[string]any)
+			id, _ := m["id"].(string)
+			ids = append(ids, id)
+		}
+		return ids
+	}
+
+	// 1. Accounts with access to @default + named views (admin & edAll) see ONLY @default when view is omitted,
+	//    and ONLY internal when view="internal" is supplied.
+	for _, actor := range []struct {
+		name string
+		tok  string
+	}{
+		{"admin", admTok},
+		{"edall", edAllTok},
+	} {
+		defHist := x.callTool(actor.tok, "get_history", map[string]any{"zone": "example.com", "name": "www"})
+		if defHist.isError {
+			t.Fatalf("%s get_history(name=www) failed: %s", actor.name, defHist.text)
+		}
+		defIDs := batchIDs(defHist)
+		if !slices.Equal(defIDs, []string{defBatch2, defBatch1}) {
+			t.Fatalf("%s get_history(name=www) ids = %v, want [%s %s] (%s)", actor.name, defIDs, defBatch2, defBatch1, defHist.text)
+		}
+		if strings.Contains(defHist.text, "10.0.0.") || strings.Contains(defHist.text, "198.51.100.") {
+			t.Fatalf("%s get_history(name=www) leaked named view records: %s", actor.name, defHist.text)
+		}
+
+		allDefHist := x.callTool(actor.tok, "get_history", map[string]any{"zone": "example.com"})
+		if allDefHist.isError {
+			t.Fatalf("%s get_history() failed: %s", actor.name, allDefHist.text)
+		}
+		if strings.Contains(allDefHist.text, intBatch1) || strings.Contains(allDefHist.text, intBatch2) ||
+			strings.Contains(allDefHist.text, extBatch1) || strings.Contains(allDefHist.text, "10.0.0.") ||
+			strings.Contains(allDefHist.text, "198.51.100.") {
+			t.Fatalf("%s get_history() without view leaked named view batches: %s", actor.name, allDefHist.text)
+		}
+		if !strings.Contains(allDefHist.text, defBatch2) || !strings.Contains(allDefHist.text, defBatch1) {
+			t.Fatalf("%s get_history() missing default batches: %s", actor.name, allDefHist.text)
+		}
+
+		intHist := x.callTool(actor.tok, "get_history", map[string]any{"zone": "example.com", "view": "internal", "name": "www"})
+		if intHist.isError {
+			t.Fatalf("%s get_history(view=internal,name=www) failed: %s", actor.name, intHist.text)
+		}
+		intIDs := batchIDs(intHist)
+		if !slices.Equal(intIDs, []string{intBatch2, intBatch1}) {
+			t.Fatalf("%s get_history(view=internal,name=www) ids = %v, want [%s %s] (%s)", actor.name, intIDs, intBatch2, intBatch1, intHist.text)
+		}
+		if strings.Contains(intHist.text, "192.0.2.") || strings.Contains(intHist.text, "198.51.100.") {
+			t.Fatalf("%s get_history(view=internal,name=www) leaked other views: %s", actor.name, intHist.text)
+		}
+
+		intAllHist := x.callTool(actor.tok, "get_history", map[string]any{"zone": "example.com", "view": "internal"})
+		if intAllHist.isError {
+			t.Fatalf("%s get_history(view=internal) failed: %s", actor.name, intAllHist.text)
+		}
+		if !slices.Equal(batchIDs(intAllHist), []string{intBatch2, intBatch1}) {
+			t.Fatalf("%s get_history(view=internal) ids = %v, want [%s %s]", actor.name, batchIDs(intAllHist), intBatch2, intBatch1)
+		}
+	}
+
+	// 2. Restoring the first batch returned by get_history (default and view="internal") succeeds in dry-run and real mode,
+	//    while cross-view batch IDs are rejected with not_found.
+	defHist := x.callTool(admTok, "get_history", map[string]any{"zone": "example.com", "name": "www"})
+	firstDefBatch := batchIDs(defHist)[0]
+	prevDef := x.callTool(admTok, "restore", map[string]any{
+		"zone": "example.com", "scope": "batch", "batch": firstDefBatch, "dry_run": true,
+	})
+	if prevDef.isError {
+		t.Fatalf("restore default dry_run failed: %s", prevDef.text)
+	}
+	defCV, _ := prevDef.data["content_version"].(string)
+	realDef := x.callTool(admTok, "restore", map[string]any{
+		"zone": "example.com", "scope": "batch", "batch": firstDefBatch, "version": defCV,
+	})
+	if realDef.isError {
+		t.Fatalf("restore default real failed: %s", realDef.text)
+	}
+	defRec := x.callTool(admTok, "list_records", map[string]any{"zone": "example.com", "name": "www"})
+	if defRec.isError || !strings.Contains(defRec.text, "192.0.2.1") || strings.Contains(defRec.text, "192.0.2.2") {
+		t.Fatalf("default www A after restore = %s, want 192.0.2.1", defRec.text)
+	}
+	intRecStill := x.callTool(admTok, "list_records", map[string]any{"zone": "example.com", "view": "internal", "name": "www"})
+	if intRecStill.isError || !strings.Contains(intRecStill.text, "10.0.0.2") {
+		t.Fatalf("internal www A unexpectedly altered by default restore: %s", intRecStill.text)
+	}
+
+	if crossDef := x.callTool(admTok, "restore", map[string]any{
+		"zone": "example.com", "scope": "batch", "batch": intBatch2, "dry_run": true,
+	}); !crossDef.isError || crossDef.errCode != "not_found" {
+		t.Fatalf("restore default with internal batch: got %v %q (%s)", crossDef.isError, crossDef.errCode, crossDef.text)
+	}
+	if crossInt := x.callTool(admTok, "restore", map[string]any{
+		"zone": "example.com", "view": "internal", "scope": "batch", "batch": defBatch2, "dry_run": true,
+	}); !crossInt.isError || crossInt.errCode != "not_found" {
+		t.Fatalf("restore internal with default batch: got %v %q (%s)", crossInt.isError, crossInt.errCode, crossInt.text)
+	}
+
+	intHist := x.callTool(admTok, "get_history", map[string]any{"zone": "example.com", "view": "internal", "name": "www"})
+	firstIntBatch := batchIDs(intHist)[0]
+	prevInt := x.callTool(admTok, "restore", map[string]any{
+		"zone": "example.com", "view": "internal", "scope": "batch", "batch": firstIntBatch, "dry_run": true,
+	})
+	if prevInt.isError {
+		t.Fatalf("restore internal dry_run failed: %s", prevInt.text)
+	}
+	intCV, _ := prevInt.data["content_version"].(string)
+	realInt := x.callTool(admTok, "restore", map[string]any{
+		"zone": "example.com", "view": "internal", "scope": "batch", "batch": firstIntBatch, "version": intCV,
+	})
+	if realInt.isError {
+		t.Fatalf("restore internal real failed: %s", realInt.text)
+	}
+	intRecAfter := x.callTool(admTok, "list_records", map[string]any{"zone": "example.com", "view": "internal", "name": "www"})
+	if intRecAfter.isError || !strings.Contains(intRecAfter.text, "10.0.0.1") || strings.Contains(intRecAfter.text, "10.0.0.2") {
+		t.Fatalf("internal www A after restore = %s, want 10.0.0.1", intRecAfter.text)
+	}
+
+	// 3. viewop (@default: none, internal: editor) without view continues seeing ONLY internal (zero @default/external/zone leak).
+	for _, tc := range []struct {
+		label string
+		args  map[string]any
+	}{
+		{"no-view", map[string]any{"zone": "example.com"}},
+		{"no-view-name", map[string]any{"zone": "example.com", "name": "www"}},
+		{"view-internal-name", map[string]any{"zone": "example.com", "view": "internal", "name": "www"}},
+	} {
+		vh := x.callTool(viewopTok, "get_history", tc.args)
+		if vh.isError {
+			t.Fatalf("viewop get_history(%s) failed: %s", tc.label, vh.text)
+		}
+		if strings.Contains(vh.text, defBatch1) || strings.Contains(vh.text, defBatch2) ||
+			strings.Contains(vh.text, extBatch1) || strings.Contains(vh.text, "192.0.2.") ||
+			strings.Contains(vh.text, "198.51.100.") || strings.Contains(vh.text, `"zone"`) {
+			t.Fatalf("viewop get_history(%s) leaked @default/external/zone: %s", tc.label, vh.text)
+		}
+		if !strings.Contains(vh.text, intBatch1) || !strings.Contains(vh.text, intBatch2) {
+			t.Fatalf("viewop get_history(%s) missing internal batches: %s", tc.label, vh.text)
+		}
+	}
+	if vhExt := x.callTool(viewopTok, "get_history", map[string]any{"zone": "example.com", "view": "external"}); !vhExt.isError || vhExt.errCode != "not_found" {
+		t.Fatalf("viewop get_history(view=external): got %v %q", vhExt.isError, vhExt.errCode)
+	}
+}

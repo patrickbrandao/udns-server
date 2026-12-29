@@ -167,20 +167,24 @@ func (s *Server) toolGetHistory(r *request, args jsontext.Value) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if hasView {
-		targetView := rawView
-		allowedView = func(v string) bool { return v == targetView }
-	}
 	hasRules, err := r.caller.HasRecordRules(r, zone)
 	if err != nil {
 		return nil, err
 	}
 
 	kinds := contentKinds
-	if !allowedView("") {
+	var historyAllowedView func(string) bool
+	if hasView {
+		// Explicit named view: filter strictly in SQL by View and hide default-view zone/DNSSEC changes.
 		kinds = []store.Kind{store.KindRRset}
+	} else if !allowedView("") {
+		// Caller has @default: none — scan only permitted named views and hide default-view zone/DNSSEC changes.
+		kinds = []store.Kind{store.KindRRset}
+		historyAllowedView = allowedView
 	}
-	q := store.HistoryQuery{Kinds: kinds, Zone: zone, AllowedView: allowedView, Limit: limit + 1, Size: historyChunkSize}
+	// When !hasView and allowedView("") is true, leave View="" and AllowedView=nil so store.History
+	// scopes strictly to the default view (matching restore without view).
+	q := store.HistoryQuery{Kinds: kinds, Zone: zone, View: rawView, AllowedView: historyAllowedView, Limit: limit + 1, Size: historyChunkSize}
 	if hasName {
 		n, wrong := relativeName(rawName, zone)
 		if wrong != "" {
