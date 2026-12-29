@@ -47,17 +47,45 @@ func viewCapabilities(c auth.ZoneCapabilities) *zoneCapabilitiesView {
 	}
 }
 
+var (
+	// emptyViewNames is a shared non-nil empty slice passed to ZoneSummary when a zone has no named views
+	// (and reused for empty zoneView slices), avoiding per-zone allocations while preserving ZoneSummary's
+	// non-nil views contract and JSON [] encoding. Never mutate it.
+	emptyViewNames = []string{}
+	roleZoneAdmin  = string(auth.ZoneAdmin)
+	roleEditor     = string(auth.Editor)
+	roleViewer     = string(auth.Viewer)
+)
+
 func defaultViewRolePtr(role auth.Role) *string {
 	switch role {
-	case auth.Administrator:
-		s := string(auth.ZoneAdmin)
-		return &s
-	case auth.ZoneAdmin, auth.Editor, auth.Viewer:
-		s := string(role)
-		return &s
+	case auth.Administrator, auth.ZoneAdmin:
+		return &roleZoneAdmin
+	case auth.Editor:
+		return &roleEditor
+	case auth.Viewer:
+		return &roleViewer
 	default:
 		return nil
 	}
+}
+
+func viewNamesOf(views []store.ViewInfo) []string {
+	if len(views) == 0 {
+		return emptyViewNames
+	}
+	names := make([]string, len(views))
+	for i, v := range views {
+		names[i] = v.View
+	}
+	return names
+}
+
+func cloneOrEmpty(s []string) []string {
+	if len(s) == 0 {
+		return emptyViewNames
+	}
+	return slices.Clone(s)
 }
 
 // zoneView is the schema Zone of the contract.
@@ -122,8 +150,10 @@ func nonEmptyStrPtr(s string) *string {
 	return &v
 }
 
-// viewZone returns a zone as a caller with a role sees it.
-func viewZone(z store.ZoneInfo, role auth.Role, stale []string) zoneView {
+func buildZoneView(z store.ZoneInfo, role, defRole auth.Role, accessibleViews []string, caps auth.ZoneCapabilities, stale []string) zoneView {
+	if len(accessibleViews) == 0 {
+		accessibleViews = emptyViewNames
+	}
 	return zoneView{
 		Name: nameText(z.Zone), Kind: string(store.NormalizeZoneKind(z.Kind)), Role: string(role), Sets: z.Sets, Inactive: z.Inactive, Serial: z.Serial,
 		UpdatedAt: instantOf(z.Newest), DNSSEC: string(z.DNSSEC),
@@ -135,16 +165,21 @@ func viewZone(z store.ZoneInfo, role auth.Role, stale []string) zoneView {
 		AutoPTR:         toAutoPTRView(z.AutoPTR),
 		ConfineToZone:   z.ConfineToZone,
 		ReportChannel:   z.ReportChannel,
-		StaleChallenges: append([]string{}, stale...),
+		StaleChallenges: cloneOrEmpty(stale),
 		ContentVersion:  z.Newest.String(), Version: z.Version.String(),
 		Transfer:        toTransferConfigView(z.Transfer),
-		RecordGroups:    append([]string{}, z.RecordGroups...),
+		RecordGroups:    cloneOrEmpty(z.RecordGroups),
 		GroupWarnings:   toGroupWarnings(z.Zone, z.GroupWarnings),
 		TenantID:        nonEmptyStrPtr(z.TenantID),
-		DefaultViewRole: defaultViewRolePtr(role),
-		AccessibleViews: []string{},
-		Capabilities:    viewCapabilities(auth.DefaultZoneCapabilities(role)),
+		DefaultViewRole: defaultViewRolePtr(defRole),
+		AccessibleViews: accessibleViews,
+		Capabilities:    viewCapabilities(caps),
 	}
+}
+
+// viewZone returns a zone as a caller with a role sees it.
+func viewZone(z store.ZoneInfo, role auth.Role, stale []string) zoneView {
+	return buildZoneView(z, role, role, emptyViewNames, auth.DefaultZoneCapabilities(role), stale)
 }
 
 // zoneOf returns a zone as the caller sees it, enforcing F19 default-view isolation.
@@ -153,26 +188,26 @@ func (a *API) zoneOf(r *request, z store.ZoneInfo, role auth.Role) (zoneView, er
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return zoneView{}, err
 	}
-	viewNames := make([]string, len(views))
-	viewInactive := make(map[string]int, len(views))
-	for i, v := range views {
-		viewNames[i] = v.View
-		viewInactive[v.View] = v.Inactive
-	}
-	_, defRole, accessibleViews, caps, err := r.caller.ZoneSummary(r, z.Zone, viewNames)
+	_, defRole, accessibleViews, caps, err := r.caller.ZoneSummary(r, z.Zone, viewNamesOf(views))
 	if err != nil {
 		return zoneView{}, err
 	}
-	if accessibleViews == nil {
-		accessibleViews = []string{}
+	if len(accessibleViews) == 0 {
+		accessibleViews = emptyViewNames
 	}
 	var stale []string
 	if defRole == "" {
 		// Caller cannot see @default: count only accessible named views and never leak default-view data.
 		sets, inactive := 0, 0
-		for _, vn := range accessibleViews {
-			sets += a.Store.ZoneViewRRsetCount(store.ZoneViewKey(z.Zone, vn))
-			inactive += viewInactive[vn]
+		if len(views) > 0 && len(accessibleViews) > 0 {
+			viewInactive := make(map[string]int, len(views))
+			for _, v := range views {
+				viewInactive[v.View] = v.Inactive
+			}
+			for _, vn := range accessibleViews {
+				sets += a.Store.ZoneViewRRsetCount(store.ZoneViewKey(z.Zone, vn))
+				inactive += viewInactive[vn]
+			}
 		}
 		z.Sets = sets
 		z.Inactive = inactive
@@ -217,11 +252,7 @@ func (a *API) zoneOf(r *request, z store.ZoneInfo, role auth.Role) (zoneView, er
 			z.GroupWarnings = visWarns
 		}
 	}
-	out := viewZone(z, role, stale)
-	out.DefaultViewRole = defaultViewRolePtr(defRole)
-	out.AccessibleViews = accessibleViews
-	out.Capabilities = viewCapabilities(caps)
-	return out, nil
+	return buildZoneView(z, role, defRole, accessibleViews, caps, stale), nil
 }
 
 // seenZone is a zone of a list, with the role of who sees it.
@@ -254,11 +285,7 @@ func (a *API) listZones(r *request) (reply, error) {
 			if err != nil && !errors.Is(err, store.ErrNotFound) {
 				return reply{}, err
 			}
-			names := make([]string, len(views))
-			for i, v := range views {
-				names[i] = v.View
-			}
-			visible, _, _, _, err := r.caller.ZoneSummary(r, z.Zone, names)
+			visible, _, _, _, err := r.caller.ZoneSummary(r, z.Zone, viewNamesOf(views))
 			if err != nil {
 				return reply{}, err
 			}

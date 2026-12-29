@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/patrickbrandao/udns-server/internal/auth"
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
@@ -1645,4 +1646,420 @@ func TestF19HistoryDefaultViewScopeAndRestore(t *testing.T) {
 		}
 	}
 	x.do(call{method: "GET", path: "/zones/example.com/history?view=external", session: viewop}).want(http.StatusNotFound, "not_found")
+}
+
+func TestF19HotpathZoneOfAndPickRegressions(t *testing.T) {
+	t.Run("listZones-and-zoneOf-empty-vs-named-views", func(t *testing.T) {
+		x := newTester(t)
+		admin := x.signedIn("admin", true, false)
+		viewer := x.signedIn("viewer", false, false)
+		viewonly := x.signedIn("viewonly", false, false)
+
+		x.addZone("plain.example")
+		x.addZone("viewed.example")
+
+		// Seed viewed.example with @default RRsets and two named views (internal & external).
+		x.do(call{
+			method: "PUT", path: "/zones/viewed.example/rrsets/defrec/A", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body:   map[string]any{"records": []string{"192.0.2.1"}},
+		}).want(http.StatusOK, "")
+		x.do(call{
+			method: "POST", path: "/zones/viewed.example/views", session: admin,
+			body: map[string]any{"name": "internal", "priority": 10, "networks": []string{"10.0.0.0/8"}},
+		}).want(http.StatusCreated, "")
+		x.do(call{
+			method: "POST", path: "/zones/viewed.example/views", session: admin,
+			body: map[string]any{"name": "external", "priority": 20, "networks": []string{"198.51.100.0/24"}},
+		}).want(http.StatusCreated, "")
+		x.do(call{
+			method: "PUT", path: "/zones/viewed.example/rrsets/int1/A?view=internal", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body:   map[string]any{"records": []string{"10.0.0.1"}},
+		}).want(http.StatusOK, "")
+		x.do(call{
+			method: "PUT", path: "/zones/viewed.example/rrsets/int2/A?view=internal", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body:   map[string]any{"records": []string{"10.0.0.2"}},
+		}).want(http.StatusOK, "")
+		x.do(call{
+			method: "PUT", path: "/zones/viewed.example/rrsets/ext1/A?view=external", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body:   map[string]any{"records": []string{"198.51.100.1"}},
+		}).want(http.StatusOK, "")
+
+		// viewer sees @default on both zones.
+		for _, zn := range []string{"plain.example", "viewed.example"} {
+			x.do(call{
+				method: "PUT", path: "/users/viewer/permissions/" + zn, session: admin,
+				header: http.Header{"If-None-Match": {"*"}},
+				body:   map[string]any{"role": "viewer"},
+			}).want(http.StatusOK, "")
+		}
+		// viewonly has @default: none, internal: viewer on BOTH zones (plain.example has NO views at all!).
+		for _, zn := range []string{"plain.example", "viewed.example"} {
+			x.do(call{
+				method: "PUT", path: "/users/viewonly/permissions/" + zn, session: admin,
+				header: http.Header{"If-None-Match": {"*"}},
+				body: map[string]any{
+					"role":       "none",
+					"views_mode": "explicit",
+					"views": []any{
+						map[string]any{"view": "@default", "role": "none"},
+						map[string]any{"view": "internal", "role": "viewer"},
+					},
+				},
+			}).want(http.StatusOK, "")
+		}
+
+		// Admin and normal viewer see both zones; plain.example has non-null empty accessible_views [].
+		for _, actor := range []struct {
+			name    string
+			sess    string
+			defRole string
+		}{
+			{"admin", admin, "zone_admin"},
+			{"viewer", viewer, "viewer"},
+		} {
+			lz := x.do(call{method: "GET", path: "/zones", session: actor.sess}).want(http.StatusOK, "")
+			items := lz.items()
+			if len(items) != 2 {
+				t.Fatalf("%s GET /zones returned %d items, want 2: %s", actor.name, len(items), lz.raw)
+			}
+			byName := map[string]map[string]any{}
+			for _, it := range items {
+				name, _ := it["name"].(string)
+				byName[name] = it
+			}
+			plain := byName["plain.example"]
+			if plain == nil {
+				t.Fatalf("%s GET /zones missing plain.example", actor.name)
+			}
+			accPlain, ok := plain["accessible_views"].([]any)
+			if !ok || len(accPlain) != 0 {
+				t.Fatalf("%s plain.example accessible_views = %#v, want non-nil empty []", actor.name, plain["accessible_views"])
+			}
+			if plain["default_view_role"] != actor.defRole {
+				t.Fatalf("%s plain.example default_view_role = %v, want %s", actor.name, plain["default_view_role"], actor.defRole)
+			}
+			viewed := byName["viewed.example"]
+			accViewed, _ := viewed["accessible_views"].([]any)
+			if len(accViewed) != 2 || accViewed[0] != "external" || accViewed[1] != "internal" {
+				t.Fatalf("%s viewed.example accessible_views = %v, want [external internal]", actor.name, accViewed)
+			}
+		}
+
+		// viewonly (@default: none) MUST NOT see plain.example (no views -> ZoneSummary non-nil emptyViewNames -> visible=false)
+		// and MUST see ONLY viewed.example with rrset_count=2 (internal only) and accessible_views=["internal"].
+		lzVO := x.do(call{method: "GET", path: "/zones", session: viewonly}).want(http.StatusOK, "")
+		voItems := lzVO.items()
+		if len(voItems) != 1 || voItems[0]["name"] != "viewed.example" {
+			t.Fatalf("viewonly GET /zones = %s, want only viewed.example", lzVO.raw)
+		}
+		if voItems[0]["default_view_role"] != nil {
+			t.Fatalf("viewonly default_view_role = %v, want nil", voItems[0]["default_view_role"])
+		}
+		if rc, _ := voItems[0]["rrset_count"].(float64); int(rc) != 2 {
+			t.Fatalf("viewonly rrset_count = %v, want 2 (internal only)", voItems[0]["rrset_count"])
+		}
+		voAcc, _ := voItems[0]["accessible_views"].([]any)
+		if len(voAcc) != 1 || voAcc[0] != "internal" {
+			t.Fatalf("viewonly accessible_views = %v, want [internal]", voAcc)
+		}
+		x.do(call{method: "GET", path: "/zones/plain.example", session: viewonly}).want(http.StatusNotFound, "not_found")
+
+		// Direct unit verification of zoneOf when len(views)==0 and defRole=="" (zero viewInactive allocation path).
+		voCaller, err := x.Auth.Session(t.Context(), secretOf(viewonly))
+		if err != nil {
+			t.Fatalf("Session(viewonly): %v", err)
+		}
+		plainZI, ok := x.store.ZoneInfo(store.ZoneKey(mustName("plain.example")))
+		if !ok {
+			t.Fatal("missing plain.example ZoneInfo")
+		}
+		zv, err := x.zoneOf(&request{Context: t.Context(), caller: voCaller}, plainZI, auth.Viewer)
+		if err != nil {
+			t.Fatalf("zoneOf(plain.example, viewonly): %v", err)
+		}
+		if zv.DefaultViewRole != nil || zv.Sets != 0 || zv.Inactive != 0 || zv.AccessibleViews == nil || len(zv.AccessibleViews) != 0 {
+			t.Fatalf("zoneOf(plain.example, viewonly) = %+v, want nil DefaultViewRole, 0 sets/inactive, non-nil empty AccessibleViews", zv)
+		}
+	})
+
+	t.Run("pick-listRRsets-export-without-and-with-record-rules", func(t *testing.T) {
+		x := newTester(t)
+		admin := x.signedIn("admin", true, false)
+		viewer := x.signedIn("viewer", false, false)
+		viewonly := x.signedIn("viewonly", false, false)
+		ruleuser := x.signedIn("ruleuser", false, false)
+		x.addZone("example.com")
+
+		// Seed @default RRsets including ACME challenges and non-matching records.
+		for _, rec := range []struct {
+			name, typ, val string
+		}{
+			{"www", "A", "192.0.2.1"},
+			{"secret", "A", "192.0.2.2"},
+			{"web.sub", "A", "192.0.2.3"},
+			{"_acme-challenge.app", "TXT", `"tok-app"`},
+			{"_acme-challenge.other", "TXT", `"tok-other"`},
+		} {
+			x.do(call{
+				method: "PUT", path: "/zones/example.com/rrsets/" + rec.name + "/" + rec.typ, session: admin,
+				header: http.Header{"If-None-Match": {"*"}},
+				body:   map[string]any{"records": []string{rec.val}},
+			}).want(http.StatusOK, "")
+		}
+
+		// Named views: internal and external.
+		x.do(call{
+			method: "POST", path: "/zones/example.com/views", session: admin,
+			body: map[string]any{"name": "internal", "priority": 10, "networks": []string{"10.0.0.0/8"}},
+		}).want(http.StatusCreated, "")
+		x.do(call{
+			method: "POST", path: "/zones/example.com/views", session: admin,
+			body: map[string]any{"name": "external", "priority": 20, "networks": []string{"198.51.100.0/24"}},
+		}).want(http.StatusCreated, "")
+		x.do(call{
+			method: "PUT", path: "/zones/example.com/rrsets/int1/A?view=internal", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body:   map[string]any{"records": []string{"10.0.0.1"}},
+		}).want(http.StatusOK, "")
+		x.do(call{
+			method: "PUT", path: "/zones/example.com/rrsets/ext1/A?view=external", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body:   map[string]any{"records": []string{"198.51.100.1"}},
+		}).want(http.StatusOK, "")
+
+		// Record group attached to default view and internal view to exercise include_inherited.
+		x.do(call{
+			method: "POST", path: "/record-groups", session: admin,
+			body: map[string]any{"name": "g-pub", "description": "shared"},
+		}).want(http.StatusCreated, "")
+		x.do(call{
+			method: "PUT", path: "/record-groups/g-pub/rrsets/grp.sub/A", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body:   map[string]any{"records": []string{"192.0.2.50"}},
+		}).want(http.StatusOK, "")
+		x.do(call{
+			method: "PUT", path: "/record-groups/g-pub/rrsets/grphidden/A", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body:   map[string]any{"records": []string{"192.0.2.51"}},
+		}).want(http.StatusOK, "")
+		x.do(call{
+			method: "POST", path: "/record-groups/g-pub/attach", session: admin,
+			body: map[string]any{"targets": []any{
+				map[string]any{"zone": "example.com"},
+				map[string]any{"zone": "example.com", "view": "internal"},
+			}},
+		}).want(http.StatusOK, "")
+
+		// Permissions:
+		// - viewer: plain viewer on @default + views (no record_rules)
+		// - viewonly: @default: none, internal: viewer, external omitted (no record_rules)
+		// - ruleuser: editor with account-level record_rules (*.sub.example.com A) + viewer on g-pub
+		x.do(call{
+			method: "PUT", path: "/users/viewer/permissions/example.com", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body:   map[string]any{"role": "viewer"},
+		}).want(http.StatusOK, "")
+		x.do(call{
+			method: "PUT", path: "/users/viewonly/permissions/example.com", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body: map[string]any{
+				"role":       "none",
+				"views_mode": "explicit",
+				"views": []any{
+					map[string]any{"view": "@default", "role": "none"},
+					map[string]any{"view": "internal", "role": "viewer"},
+				},
+			},
+		}).want(http.StatusOK, "")
+		x.do(call{
+			method: "PUT", path: "/users/viewonly/group-permissions/g-pub", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body:   map[string]any{"role": "viewer"},
+		}).want(http.StatusOK, "")
+		x.do(call{
+			method: "PUT", path: "/users/ruleuser/permissions/example.com", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body: map[string]any{
+				"role": "editor",
+				"record_rules": []any{
+					map[string]any{"pattern": "*.sub.example.com", "types": []string{"A"}},
+				},
+			},
+		}).want(http.StatusOK, "")
+		x.do(call{
+			method: "PUT", path: "/users/ruleuser/group-permissions/g-pub", session: admin,
+			header: http.Header{"If-None-Match": {"*"}},
+			body:   map[string]any{"role": "viewer"},
+		}).want(http.StatusOK, "")
+
+		// ACMEOnly token scoped to app.example.com, and granular rule token scoped to www.example.com A.
+		acmeTok := x.do(call{
+			method: "POST", path: "/tokens", session: admin,
+			body: map[string]any{
+				"name": "acme-app", "role": "editor", "zones": []string{"example.com"},
+				"acme_only": true, "acme_name": "app.example.com", "expires_at": nil,
+			},
+		}).want(http.StatusCreated, "").text("secret")
+		ruleTok := x.do(call{
+			method: "POST", path: "/tokens", session: admin,
+			body: map[string]any{
+				"name": "www-only", "role": "viewer", "zones": []string{"example.com"},
+				"acme_only": false, "acme_name": nil, "expires_at": nil,
+				"rules": []any{map[string]any{"pattern": "www.example.com", "types": []string{"A"}}},
+			},
+		}).want(http.StatusCreated, "").text("secret")
+
+		zName := mustName("example.com")
+		defZI, ok := x.store.ZoneInfo(store.ZoneKey(zName))
+		if !ok {
+			t.Fatal("missing default ZoneInfo")
+		}
+		intZI, ok := x.store.ZoneInfo(store.ZoneViewKey(zName, "internal"))
+		if !ok {
+			t.Fatal("missing internal ZoneInfo")
+		}
+		extZI, ok := x.store.ZoneInfo(store.ZoneViewKey(zName, "external"))
+		if !ok {
+			t.Fatal("missing external ZoneInfo")
+		}
+
+		// 1. Direct r.pick with nil caller returns all default sets.
+		nilReq := &request{Context: t.Context(), zone: zName}
+		allIDs, err := nilReq.pick(defZI, "", store.SetID{}, setFilter{}, 100)
+		if err != nil || len(allIDs) < 7 {
+			t.Fatalf("r.pick(nil caller) = %d items (err=%v), want >= 7", len(allIDs), err)
+		}
+
+		// 2. Direct r.pick without record_rules: allowed view returns sets, denied view returns empty immediately.
+		viewerCaller, err := x.Auth.Session(t.Context(), secretOf(viewer))
+		if err != nil {
+			t.Fatalf("Session(viewer): %v", err)
+		}
+		voCaller, err := x.Auth.Session(t.Context(), secretOf(viewonly))
+		if err != nil {
+			t.Fatalf("Session(viewonly): %v", err)
+		}
+		viewerReq := &request{Context: t.Context(), zone: zName, caller: viewerCaller}
+		vIDs, err := viewerReq.pick(defZI, "", store.SetID{}, setFilter{}, 100)
+		if err != nil || len(vIDs) != len(allIDs) {
+			t.Fatalf("r.pick(viewer, default) = %d (err=%v), want %d", len(vIDs), err, len(allIDs))
+		}
+		voReq := &request{Context: t.Context(), zone: zName, caller: voCaller}
+		voIntIDs, err := voReq.pick(intZI, "internal", store.SetID{}, setFilter{}, 100)
+		if err != nil || len(voIntIDs) != 1 || relativeText(voIntIDs[0].Name, zName) != "int1" {
+			t.Fatalf("r.pick(viewonly, internal) = %v (err=%v), want [int1 A]", voIntIDs, err)
+		}
+		voDefIDs, err := voReq.pick(defZI, "", store.SetID{}, setFilter{}, 100)
+		if err != nil || len(voDefIDs) != 0 {
+			t.Fatalf("r.pick(viewonly, default) = %v (err=%v), want empty (denied view)", voDefIDs, err)
+		}
+		voExtIDs, err := voReq.pick(extZI, "external", store.SetID{}, setFilter{}, 100)
+		if err != nil || len(voExtIDs) != 0 {
+			t.Fatalf("r.pick(viewonly, external) = %v (err=%v), want empty (denied view)", voExtIDs, err)
+		}
+
+		// 3. Direct r.pick WITH record_rules (account-level, ACMEOnly token, granular rule token).
+		ruleCaller, err := x.Auth.Session(t.Context(), secretOf(ruleuser))
+		if err != nil {
+			t.Fatalf("Session(ruleuser): %v", err)
+		}
+		ruleIdent, err := ruleCaller.Identity(t.Context())
+		if err != nil {
+			t.Fatalf("Identity(ruleuser): %v", err)
+		}
+		ruleIDs, err := (&request{Context: t.Context(), zone: zName, caller: ruleCaller, identity: ruleIdent}).pick(defZI, "", store.SetID{}, setFilter{}, 100)
+		if err != nil || len(ruleIDs) != 1 || relativeText(ruleIDs[0].Name, zName) != "web.sub" || ruleIDs[0].Type != dns.TypeA {
+			t.Fatalf("r.pick(ruleuser) = %v (err=%v), want [web.sub A]", ruleIDs, err)
+		}
+
+		acmeCaller, err := x.Auth.Token(t.Context(), secretOf(acmeTok), store.SourceAPI)
+		if err != nil {
+			t.Fatalf("Token(acmeTok): %v", err)
+		}
+		acmeIdent, err := acmeCaller.Identity(t.Context())
+		if err != nil {
+			t.Fatalf("Identity(acmeTok): %v", err)
+		}
+		acmeIDs, err := (&request{Context: t.Context(), zone: zName, caller: acmeCaller, identity: acmeIdent}).pick(defZI, "", store.SetID{}, setFilter{}, 100)
+		if err != nil || len(acmeIDs) != 1 || relativeText(acmeIDs[0].Name, zName) != "_acme-challenge.app" || acmeIDs[0].Type != dns.TypeTXT {
+			t.Fatalf("r.pick(acmeTok) = %v (err=%v), want [_acme-challenge.app TXT]", acmeIDs, err)
+		}
+
+		rtokCaller, err := x.Auth.Token(t.Context(), secretOf(ruleTok), store.SourceAPI)
+		if err != nil {
+			t.Fatalf("Token(ruleTok): %v", err)
+		}
+		rtokIdent, err := rtokCaller.Identity(t.Context())
+		if err != nil {
+			t.Fatalf("Identity(ruleTok): %v", err)
+		}
+		rtokIDs, err := (&request{Context: t.Context(), zone: zName, caller: rtokCaller, identity: rtokIdent}).pick(defZI, "", store.SetID{}, setFilter{}, 100)
+		if err != nil || len(rtokIDs) != 1 || relativeText(rtokIDs[0].Name, zName) != "www" || rtokIDs[0].Type != dns.TypeA {
+			t.Fatalf("r.pick(ruleTok) = %v (err=%v), want [www A]", rtokIDs, err)
+		}
+
+		// 4. HTTP GET /rrsets & include_inherited=true & export preserve exact rule & view isolation.
+		acmeList := x.do(call{method: "GET", path: "/zones/example.com/rrsets", token: acmeTok}).want(http.StatusOK, "")
+		if !strings.Contains(string(acmeList.raw), "_acme-challenge.app") ||
+			strings.Contains(string(acmeList.raw), "_acme-challenge.other") ||
+			strings.Contains(string(acmeList.raw), `"secret"`) ||
+			strings.Contains(string(acmeList.raw), `"www"`) {
+			t.Fatalf("ACMEOnly GET /rrsets leaked records: %s", acmeList.raw)
+		}
+
+		rtokList := x.do(call{method: "GET", path: "/zones/example.com/rrsets", token: ruleTok}).want(http.StatusOK, "")
+		if !strings.Contains(string(rtokList.raw), `"www"`) || strings.Contains(string(rtokList.raw), `"secret"`) {
+			t.Fatalf("ruleTok GET /rrsets leaked records: %s", rtokList.raw)
+		}
+
+		// Account-level record_rules with include_inherited=true keeps per-RRset rule filtering!
+		ruleInh := x.do(call{method: "GET", path: "/zones/example.com/rrsets?include_inherited=true", session: ruleuser}).want(http.StatusOK, "")
+		if !strings.Contains(string(ruleInh.raw), `"web.sub"`) || !strings.Contains(string(ruleInh.raw), `"grp.sub"`) ||
+			strings.Contains(string(ruleInh.raw), `"secret"`) || strings.Contains(string(ruleInh.raw), `"grphidden"`) {
+			t.Fatalf("ruleuser include_inherited leaked or missed records: %s", ruleInh.raw)
+		}
+
+		// viewonly (!hasRules) with include_inherited=true on internal view sees int1 + g-pub without @default leak.
+		voInh := x.do(call{method: "GET", path: "/zones/example.com/rrsets?view=internal&include_inherited=true", session: viewonly}).want(http.StatusOK, "")
+		if !strings.Contains(string(voInh.raw), `"int1"`) || !strings.Contains(string(voInh.raw), `"grp.sub"`) ||
+			strings.Contains(string(voInh.raw), `"secret"`) || strings.Contains(string(voInh.raw), `"ext1"`) {
+			t.Fatalf("viewonly include_inherited unexpected: %s", voInh.raw)
+		}
+
+		// Export without rules (admin & viewonly) vs with account record_rules (ruleuser).
+		expRule := x.do(call{method: "GET", path: "/zones/example.com/export", session: ruleuser}).want(http.StatusOK, "")
+		if !strings.Contains(string(expRule.raw), "web.sub") || strings.Contains(string(expRule.raw), "secret") {
+			t.Fatalf("ruleuser GET /export leaked records: %s", expRule.raw)
+		}
+		expVO := x.do(call{method: "GET", path: "/zones/example.com/export?view=internal", session: viewonly}).want(http.StatusOK, "")
+		if !strings.Contains(string(expVO.raw), "int1") || strings.Contains(string(expVO.raw), "secret") {
+			t.Fatalf("viewonly GET /export?view=internal unexpected: %s", expVO.raw)
+		}
+
+		// Multi-item batch exercises viewResult canSee hoist (!hasRules for admin, hasRules for ruleuser).
+		batchAdm := x.do(call{
+			method: "POST", path: "/zones/example.com/batches", session: admin,
+			body: map[string]any{"changes": []any{
+				map[string]any{"op": "put", "name": "b1", "type": "A", "records": []string{"192.0.2.101"}, "version": nil},
+				map[string]any{"op": "put", "name": "b2", "type": "A", "records": []string{"192.0.2.102"}, "version": nil},
+			}},
+		}).want(http.StatusOK, "")
+		if ch, _ := batchAdm.body["changes"].([]any); len(ch) != 2 {
+			t.Fatalf("admin batch changes len = %d, want 2: %s", len(ch), batchAdm.raw)
+		}
+		batchRule := x.do(call{
+			method: "POST", path: "/zones/example.com/batches", session: ruleuser,
+			body: map[string]any{"changes": []any{
+				map[string]any{"op": "put", "name": "r1.sub", "type": "A", "records": []string{"192.0.2.103"}, "version": nil},
+				map[string]any{"op": "put", "name": "r2.sub", "type": "A", "records": []string{"192.0.2.104"}, "version": nil},
+			}},
+		}).want(http.StatusOK, "")
+		if ch, _ := batchRule.body["changes"].([]any); len(ch) != 2 {
+			t.Fatalf("ruleuser batch changes len = %d, want 2: %s", len(ch), batchRule.raw)
+		}
+	})
 }

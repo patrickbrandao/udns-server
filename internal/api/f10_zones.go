@@ -267,44 +267,66 @@ func (a *API) exportZone(r *request) (reply, error) {
 	if !ok {
 		return reply{}, notFound()
 	}
-	var data []byte
-	if zi.Kind.IsSecondary() && view == "" {
-		sets, err := a.Store.SecondaryRRsets(r, r.zone)
+	hasRules, err := r.caller.HasRecordRules(r, r.zone)
+	if err != nil {
+		return reply{}, err
+	}
+	viewAllowed := true
+	if !hasRules {
+		vr, err := r.caller.ViewRole(r, r.zone, view)
 		if err != nil {
 			return reply{}, err
 		}
-		exported := make([]dns.ImportedRRset, 0, len(sets))
-		for _, rr := range sets {
-			if ok, err := r.sees("", store.SetID{Name: rr.Name.Lower(), Type: rr.Type}); err != nil {
+		viewAllowed = vr.AtLeast(auth.Viewer)
+	}
+	var data []byte
+	if zi.Kind.IsSecondary() && view == "" {
+		var exported []dns.ImportedRRset
+		if viewAllowed {
+			sets, err := a.Store.SecondaryRRsets(r, r.zone)
+			if err != nil {
 				return reply{}, err
-			} else if !ok {
-				continue
 			}
-			exported = append(exported, dns.ImportedRRset{RRset: rr})
+			exported = make([]dns.ImportedRRset, 0, len(sets))
+			for _, rr := range sets {
+				if hasRules {
+					if ok, err := r.sees("", store.SetID{Name: rr.Name.Lower(), Type: rr.Type}); err != nil {
+						return reply{}, err
+					} else if !ok {
+						continue
+					}
+				}
+				exported = append(exported, dns.ImportedRRset{RRset: rr})
+			}
 		}
 		data = dns.ExportBINDWithMeta(r.zone, exported)
 	} else {
-		items, err := a.Store.Items(r, store.Query{Kind: store.KindRRset, Zone: &r.zone, View: view})
-		if err != nil {
-			return reply{}, err
-		}
-		exported := make([]dns.ImportedRRset, 0, len(items))
-		for _, it := range items {
-			if it.Key.Kind == store.KindRRset && it.Key.View == view && it.Active && it.Value.RRset != nil {
-				if ok, err := r.sees(view, store.SetID{Name: it.Key.Name.Lower(), Type: it.Key.Type}); err != nil {
-					return reply{}, err
-				} else if !ok {
-					continue
+		var exported []dns.ImportedRRset
+		if viewAllowed {
+			items, err := a.Store.Items(r, store.Query{Kind: store.KindRRset, Zone: &r.zone, View: view})
+			if err != nil {
+				return reply{}, err
+			}
+			exported = make([]dns.ImportedRRset, 0, len(items))
+			for _, it := range items {
+				if it.Key.Kind == store.KindRRset && it.Key.View == view && it.Active && it.Value.RRset != nil {
+					if hasRules {
+						if ok, err := r.sees(view, store.SetID{Name: it.Key.Name.Lower(), Type: it.Key.Type}); err != nil {
+							return reply{}, err
+						} else if !ok {
+							continue
+						}
+					}
+					var m store.RRsetMeta
+					if it.Value.Meta != nil {
+						m = *it.Value.Meta
+					}
+					exported = append(exported, dns.ImportedRRset{
+						RRset:    *it.Value.RRset,
+						Disabled: m.Disabled,
+						Comment:  m.Comment,
+					})
 				}
-				var m store.RRsetMeta
-				if it.Value.Meta != nil {
-					m = *it.Value.Meta
-				}
-				exported = append(exported, dns.ImportedRRset{
-					RRset:    *it.Value.RRset,
-					Disabled: m.Disabled,
-					Comment:  m.Comment,
-				})
 			}
 		}
 		data = dns.ExportBINDWithMeta(r.zone, exported)

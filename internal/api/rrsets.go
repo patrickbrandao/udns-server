@@ -277,6 +277,22 @@ func setOfKey(key string) (id store.SetID, ok bool) {
 
 // pick returns the first sets of the zone/view, up to limit, that come after one and pass the filter.
 func (r *request) pick(z store.ZoneInfo, view string, after store.SetID, f setFilter, limit int) (out []store.SetID, err error) {
+	hasRules := false
+	if r.caller != nil {
+		hasRules, err = r.caller.HasRecordRules(r, r.zone)
+		if err != nil {
+			return nil, err
+		}
+		if !hasRules {
+			vr, err := r.caller.ViewRole(r, r.zone, view)
+			if err != nil {
+				return nil, err
+			}
+			if !vr.AtLeast(auth.Viewer) {
+				return nil, nil
+			}
+		}
+	}
 	if f.name != nil && after.Name.Compare(*f.name) < 0 {
 		after = store.SetID{Name: *f.name}
 	}
@@ -292,10 +308,12 @@ func (r *request) pick(z store.ZoneInfo, view string, after store.SetID, f setFi
 			f.search != "" && !bytes.Contains(text, []byte(f.search)):
 			continue
 		}
-		if ok, err := r.sees(view, id); err != nil {
-			return nil, err
-		} else if !ok {
-			continue
+		if hasRules {
+			if ok, err := r.sees(view, id); err != nil {
+				return nil, err
+			} else if !ok {
+				continue
+			}
 		}
 		if out = append(out, id); len(out) == limit {
 			break
@@ -422,6 +440,19 @@ func (a *API) listRRsets(r *request) (reply, error) {
 		if err != nil {
 			return reply{}, err
 		}
+		hasRules, err := r.caller.HasRecordRules(r, r.zone)
+		if err != nil {
+			return reply{}, err
+		}
+		if !hasRules {
+			vr, err := r.caller.ViewRole(r, r.zone, view)
+			if err != nil {
+				return reply{}, err
+			}
+			if !vr.AtLeast(auth.Viewer) {
+				effective = nil
+			}
+		}
 		var text []byte
 		filtered := make([]store.EffectiveRRset, 0, len(effective))
 		for _, e := range effective {
@@ -440,10 +471,12 @@ func (a *API) listRRsets(r *request) (reply, error) {
 					continue
 				}
 			}
-			if ok, err := r.sees(view, store.SetID{Name: e.Owner, Type: e.Type}); err != nil {
-				return reply{}, err
-			} else if !ok {
-				continue
+			if hasRules {
+				if ok, err := r.sees(view, store.SetID{Name: e.Owner, Type: e.Type}); err != nil {
+					return reply{}, err
+				} else if !ok {
+					continue
+				}
 			}
 			filtered = append(filtered, e)
 		}
@@ -1114,13 +1147,46 @@ func (a *API) viewResult(r *request, result store.Result, warnings []finding, us
 	} else {
 		return nil, notFound()
 	}
+	var (
+		hasRulesChecked bool
+		hasRules        bool
+		viewRoleChecked bool
+		checkedView     string
+		checkedViewOK   bool
+	)
+	canSee := func(view string, id store.SetID) (bool, error) {
+		if r.caller == nil {
+			return true, nil
+		}
+		if !hasRulesChecked {
+			var err error
+			hasRules, err = r.caller.HasRecordRules(r, r.zone)
+			if err != nil {
+				return false, err
+			}
+			hasRulesChecked = true
+		}
+		if !hasRules {
+			if !viewRoleChecked || checkedView != view {
+				vr, err := r.caller.ViewRole(r, r.zone, view)
+				if err != nil {
+					return false, err
+				}
+				checkedView = view
+				checkedViewOK = vr.AtLeast(auth.Viewer)
+				viewRoleChecked = true
+			}
+			return checkedViewOK, nil
+		}
+		return r.sees(view, id)
+	}
 	for _, c := range result.Changes {
 		if !c.Key.Zone.Equal(r.zone) {
 			continue
 		}
 		if c.Key.Kind == store.KindRRset {
 			id := store.SetID{Name: c.Key.Name.Lower(), Type: c.Key.Type}
-			if ok, err := r.sees(c.Key.View, id); err != nil && out.Batch == nil {
+			if ok, err := canSee(c.Key.View, id); err != nil && out.Batch == nil {
 				return nil, err
 			} else if !ok {
 				continue
@@ -1145,7 +1211,7 @@ func (a *API) viewResult(r *request, result store.Result, warnings []finding, us
 		id := store.SetID{Name: w.Name.Lower(), Type: w.Type}
 		// What was there before may be of sets that an ACME token does not see. Once the change is written, not knowing
 		// it only leaves the warning out: an error would say that nothing was done.
-		if ok, err := r.sees(w.Zone.View, id); err != nil && out.Batch == nil {
+		if ok, err := canSee(w.Zone.View, id); err != nil && out.Batch == nil {
 			return nil, err
 		} else if ok {
 			warnings = append(warnings, finding{Detail: problemText(&w.Problem)}.about(id, r.zone))

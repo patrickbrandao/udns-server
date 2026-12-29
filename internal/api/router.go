@@ -560,11 +560,7 @@ func (a *API) findZone(r *request) error {
 		if err != nil {
 			return err
 		}
-		names := make([]string, len(views))
-		for i, v := range views {
-			names[i] = v.View
-		}
-		visible, _, _, _, err := r.caller.ZoneSummary(r, zone, names)
+		visible, _, _, _, err := r.caller.ZoneSummary(r, zone, viewNamesOf(views))
 		if err != nil {
 			return err
 		}
