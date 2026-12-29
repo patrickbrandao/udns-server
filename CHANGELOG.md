@@ -5,8 +5,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-29
+
 ### Added
 
+- **Add DNS Record Group composition, placeholder expansion, and merge engine (`internal/dns`, `docs/dns.md`):**
+  implemented `ValidRecordGroupName`, `ParseGroupOwner`/`FormatGroupOwner`/`ResolveGroupOwner`, linear single-pass
+  `ExpandGroupPlaceholders` (`{{zone}}`, `{{zone_fqdn}}`, and backslash escapes `\{{zone}}`/`\{{zone_fqdn}}`),
+  `ValidateGroupRRset`/`CompileGroupRRset` (forbidding `SOA`, non-editable types, `@ NS` without `allow_apex_ns`,
+  and `merge: true` on singletons `CNAME`/`DNAME`/`SOA`), and `ComposeZoneLayers` (strict 5-layer precedence
+  `view_own > view_groups > zone_own > zone_groups > template`, canonical deduplicating `merge: true` with 32 KB cap,
+  `override_groups: true`, bidirectional CNAME exclusivity warnings, per-zone dependent error isolation, and fuzz
+  targets `FuzzExpandGroupPlaceholders`/`FuzzComposeZoneLayers`) with zero external DNS libraries (`D-0024`,
+  `D-0069`) (task `111`).
 - **Add Record Groups Web UI and Zone/Views integration (`web/`, `docs/web-interface.md`):**
   (1) extended `web/src/api` (`client.ts`, `shapes.ts`, `problem.ts`, `types.ts`) with full support for all 14
   `/record-groups*` endpoints, `getRRset` (`GET /zones/{zone}/rrsets/{name}/{type}`), `include_inherited` on `rrsets`,

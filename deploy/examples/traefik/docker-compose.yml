@@ -73,7 +73,7 @@ services:
       - proxy
 
   udns:
-    image: tmsoftbrasil/udns-server:${CONTAINER_VERSION:-0.14.0}
+    image: tmsoftbrasil/udns-server:${CONTAINER_VERSION:-0.15.0}
     restart: unless-stopped
     # Resource limits required by specs/003: CPU, memory without swap, processes and open files.
     cpus: ${CONTAINER_CPUS:-1}

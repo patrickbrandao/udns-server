@@ -4,6 +4,18 @@ Mantido pela sessão principal (D-0048). Atualizado a cada passo, para retomar d
 
 ## Fase atual
 
+**EM EXECUÇÃO AUTÔNOMA DAS FASES F18–F22 (`v0.15.0`–`v0.19.0`, `D-0069`–`D-0073`)**
+- **Passo 0 concluído (`b612fd5`):** especificações `020`–`024` e decisões `D-0069`–`D-0073` aprovadas e enviadas para `main`.
+- **F18 (`v0.15.0` — Grupos de registros reutilizáveis, `specs/021`, `D-0069`) implementada e revisada independentemente (`D-0048`), pronta para `make check-full` e publicação completa (`D-0058`):**
+  - Tarefa `111` (`dns`, `67247f0`): motor de composição determinística, `{{zone}}`/`{{zone_fqdn}}`, `merge: true`, `override_groups: true` e fuzzing (`internal/dns` `92,4%` Linux; `100%` em `record_group.go`) — APROVADA.
+  - Tarefa `112` (`dados`, `eab5200`): migração `0010_record_groups.sql`, `KindRecordGroup`/`KindGroupRRset`, compilação reativa em lote (DNSSEC pré-assinado, serial SOA monotônico, IXFR, NOTIFY), histórico/restauração, `attach`/`detach` com `materialize: true`, `dry_run` com `CanSeeZone`, expiração, retenção 90d, snapshots P2P e backup (`internal/store` `90,1%`, `internal/sync` `91,2%`, `internal/backup` `86,6%`) — APROVADA na 2ª rodada após remediar todos os 10 achados da 1ª revisão.
+  - Tarefa `113` (`api`, `52c9459`): OpenAPI `76` operações / `46` códigos de erro, 14 novas rotas `/api/v1/record-groups*`, extensões em zonas/views/rrsets (`include_inherited`, `override_groups`, `record_groups`), matriz `76×12` em `test/roles`, 11 ferramentas MCP (`23` totais), CLI `udns-server group list|show|create|delete|attach|detach` (`internal/auth` `97,4%`, `internal/api` `90,3%`, `internal/mcp` `81,1%`, `cmd/udns-server` `84,3%`) — APROVADA na 2ª rodada após corrigir truncamento `maxFindings = 1000`.
+  - Tarefa `114` (`web`, `d5ff10c`): telas `/record-groups` e `/record-groups/:group` (Records, Linked zones, History, Settings), integração em Zonas/Views (`Show inherited`, **Override locally**, `override_groups`, `materialize`), bundle `222.054 B` gzip (`<= 500 KB`), Vitest `90,95%` (`1.473` testes), Chrome real `No problems found.` (`0` violações `axe` WCAG 2.2 AA) — APROVADA na 2ª rodada após remediar todos os 10 achados da 1ª revisão.
+  - Tarefa `115` (`revisor`, `182d6ce`): suíte E2E `make groups` (`std-site-01` em `200` zonas / `20` DNSSEC NSEC3+NSEC em 3 nós P2P Docker, propagação em `166 ms`, `1.260` provas `unbound` + `315` `delv`, `196` sondas `DO=1` sem falhas no `detach materialize`, pico cgroup `141,0 MiB / 256 MiB`, `0` vazamentos), `make mcp` (23 ferramentas / 132 checagens) e `make crash` schema 10 (`test/groups` `72,9%`, `test/mcp` `75,5%`, `test/crash` `91,8%`) — APROVADA por instância independente de `revisor`.
+- **Próximas fases na fila:** F19 (`v0.16.0`), F20 (`v0.17.0`), F21 (`v0.18.0`), F22 (`v0.19.0`) e auditoria final.
+
+## Histórico anterior
+
 **PROJETO E CICLO DE AUDITORIA PÓS-F7 (`D-0052`) 100% CONCLUÍDOS!**
 Todas as fases **F0 (`v0.0.1`) a F7 (`v0.3.0`)** e o **ciclo completo de auditoria pós-F7 (`D-0052`, 14 rodadas, releases `v0.3.1` a `v0.3.11`)** foram concluídos e publicados no GitHub com artefatos `linux/amd64` e `linux/arm64` bit-a-bit reprodutíveis e verificação integral `make check-full` em máquina ociosa (`39/39` etapas + `21/21` alvos de fuzz). A release final **`v0.3.11`** (`53455e1`) passou por **duas auditorias independentes completas consecutivas (Rodadas 13 e 14, 8 auditores cegos `Gemini 4 Carbon` nas 4 frentes A/B/C/D)** sem nenhuma alteração de código entre elas, ambas encerrando com **`0` Críticos / `0` Altos / `0` Médios** em todas as 4 frentes. Permanecem abertos apenas os itens externos que dependem exclusivamente do usuário em `tasks/PENDENCIAS.md` (`P-01`–`P-09`).
 
