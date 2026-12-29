@@ -37,6 +37,9 @@ var (
 	ErrZoneSuffixForbidden = errors.New("zone name does not match any allowed suffix for this tenant")
 	// ErrTenantInUse: the tenant still has assigned zones, record groups, or members (specs/022, D-0070).
 	ErrTenantInUse = errors.New("tenant is still in use by zones, record groups, or members")
+	// ErrReauthRequired: the web session requires recent password confirmation (within ReauthWindow)
+	// before exporting private keys or rotating master.key (specs/020, D-0071).
+	ErrReauthRequired = errors.New("recent password confirmation required")
 )
 
 // Reasons of a FieldError.
@@ -80,6 +83,8 @@ var (
 	ErrQuota             = errors.New("must be a non-negative whole number within allowed limits")
 	ErrZoneSuffix        = errors.New("must be a valid non-root DNS domain name")
 	ErrTooManySuffixes   = errors.New("a tenant has at most 64 allowed zone suffixes")
+	ErrKeyScopeRules     = errors.New("cannot be combined with granular rules")
+	ErrKeyScopeViews     = errors.New("cannot be combined with view restrictions")
 )
 
 // FieldError says which of the values given is not accepted, and why.

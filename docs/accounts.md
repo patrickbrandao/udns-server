@@ -34,9 +34,11 @@ Each `(account, zone)` permission defines:
 |---|---|---|---|---|---|
 | See records and history | yes | yes | yes | yes | yes |
 | Change records and restore | yes | yes | yes | yes | no |
-| Manage TSIG keys (session only) | yes | yes | yes | yes (default) | no |
+| Manage TSIG keys (session, or token with `manage_keys`) | yes | yes | yes | yes (default) | no |
 | Bind record groups | yes | yes | yes | yes (default) | no |
 | Manage views, DNSSEC, transfers, options | yes | yes | yes | opt-in capability | no |
+| Export DNSSEC / TSIG private keys (recent password or `export_private_keys`) | yes | yes | per zone capability | TSIG only (default) | no |
+| Manage server TLS/ACME and system keys | yes | no | no | no | no |
 | Create and delete zones | yes | yes (within quotas & suffixes) | no | no | no |
 | Manage tenant members & tenant zone/group permissions | yes | yes (existing non-admin accounts in own tenant) | no | no | no |
 | Create/edit/delete global accounts, tenants, servers, audit | yes | no | no | no | no |
@@ -67,8 +69,9 @@ soon as it arrives. A server that is apart from the others does not know, and go
 A change is checked twice: when it arrives, and in its turn to be written, when nothing else is written. A permission
 that is taken away while the change waits is gone for it too: it is refused as usual, and nothing of it is written.
 
-Accounts, permissions, TSIG keys, tokens and passwords change only from a session, or from the command line. A token
-[only reads them](#tokens).
+Accounts, permissions, tenants, tokens, and passwords change only from a session or from the command line. A regular
+token [only reads them](#tokens) and cannot manage or export private keys unless created with explicit opt-in key
+capabilities (`manage_keys` / `export_private_keys`).
 
 The last active administrator cannot be deleted, deactivated or made something else. Only who has a password that this
 server can check counts as another one.
@@ -124,7 +127,8 @@ It shows a temporary password and ends the sessions of the account, with the ser
 | 50 in 1 hour | the same address, whatever the accounts | 1 hour after the last one |
 
 - An IPv6 address counts as its /56 network, which is what one client usually gets.
-- A wrong current password, when changing the password, counts as a failed login.
+- A wrong current password, when changing the password or confirming recent password re-authentication, counts as a
+  failed login.
 - A success does not erase the failures before it.
 - The answer is the same, and takes the same time, for an account that does not exist, a wrong password and an account
   that is not active. During the wait, nothing is checked, not even a right password.
@@ -184,6 +188,13 @@ A session ends after 30 minutes without use (`auth.session_idle`) and 24 hours a
 What a page asks for by itself is no use. It is good only in the server where it began, and ends when that server
 restarts. An account has at most 100 in each server: one more ends the one that was used the longest time ago.
 
+Sensitive key operations from a web session — exporting DNSSEC, TSIG, or server TLS/ACME private keys, and rotating
+`master.key` — require an explicit **recent password confirmation** within a 5-minute window (`ReauthWindow`). A new
+login starts without recent confirmation so an unattended browser session cannot export private keys or rotate
+`master.key` until the current password is confirmed again. Changing the password clears recent confirmation on the
+current session and ends all other sessions of the account. Failed password confirmations apply the same rate limits
+and constant-time Argon2id queue as logins.
+
 The last login of an account, and the last use of a token, are also of each server, and only since it started.
 
 ## Tokens
@@ -195,6 +206,12 @@ A token belongs to an account, and always applies the **intersection** (lowest r
 - optional `views`: per-zone list of allowed views (including `"@default"`), restricting the token to specific views even when the account can access others;
 - optional `all_record_groups: true` or `record_groups: [...]`: restricts which reusable record groups the token can access (when omitted, a token with `zones: null` inherits the account's record groups, while a zone-scoped token has no record group access unless explicitly granted);
 - optional `capabilities`: opt-in subset of per-zone capabilities (`manage_dnssec`, `manage_views`, `manage_transfers`, `manage_tsig`, `manage_groups_binding`, `manage_generate`, `manage_options`);
+- optional `manage_keys: true` (default `false`): explicit opt-in capability authorizing key lifecycle operations
+  (DNSSEC key import/lifecycle, TSIG key create/import/update/rotate/delete, server TLS/ACME installation and renewal,
+  system secret generation, and `master.key` rotation) within the account's role, zone capabilities, and scope;
+- optional `export_private_keys: true` (default `false`): explicit opt-in capability authorizing export of private key
+  material (DNSSEC, TSIG, and server TLS/ACME) within the account's role, zone capabilities, and scope. Even a Global
+  Administrator token cannot export private keys without `export_private_keys: true`;
 - optionally, only TXT records whose first label is `_acme-challenge`, also below one name alone. Such a token reads and
   changes only these records: the list of a zone has the ones that it reaches, and no other. Of its zones it also sees what
   is about the whole zone, such as the number of sets, the serial and the state of DNSSEC;
@@ -202,13 +219,20 @@ A token belongs to an account, and always applies the **intersection** (lowest r
   matching `(pattern, types)` entries (default view only unless paired with explicit `views`);
 - optionally, an expiration.
 
+`manage_keys` and `export_private_keys` cannot be combined with `acme_only`, granular `rules`, or explicit `views`.
+Server-wide TLS/ACME and system key actions further require an unrestricted Global Administrator token (role
+`administrator`, `zones: null`, and no `views`, `rules`, `acme_only`, `capabilities`, or `record_groups` restrictions).
+When both flags are omitted (`false`), tokens remain backward-compatible with older peers and keep the default
+restriction against key operations (`D-0053`, amended by `D-0071`).
+
 The value appears once, when the token is created: `udns_`, 16 digits that identify the token, `_` and 64 random
 digits. The servers keep only its SHA-256. If a token leaks, the first digits say which one to delete.
 
 A token does not change who has access, whatever its role: it cannot create, list or delete tokens, create, change or
-delete accounts, permissions and TSIG keys, nor change a password. One that leaked would leave behind what goes on after
-it was deleted. A token of an administrator for all the zones reads the accounts and does the rest that the account does:
-prefer a lower role and a list of zones.
+delete accounts, permissions, or tenants, nor change a password. One that leaked would leave behind what goes on after
+it was deleted. A token of an administrator for all the zones reads the accounts and does the rest that the account does
+(except key lifecycle/export unless explicitly granted `manage_keys` / `export_private_keys`): prefer a lower role and
+a list of zones.
 
 An account has at most 100 tokens, each with its own name.
 

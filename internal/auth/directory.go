@@ -181,19 +181,21 @@ type tokenRuleData struct {
 // tokenData is the value of a token in the store. Its private part is the SHA-256 of its value, which
 // has 256 random bits: a slow hash would add nothing.
 type tokenData struct {
-	Name            string              `json:"name"`
-	Role            Role                `json:"role"`
-	AllZones        bool                `json:"all_zones"` // apart from Zones, so that a list that is missing is not all of them
-	Zones           []string            `json:"zones"`
-	Views           map[string][]string `json:"views,omitempty"`
-	AllRecordGroups *bool               `json:"all_record_groups,omitempty"`
-	RecordGroups    []string            `json:"record_groups,omitempty"`
-	Capabilities    []string            `json:"capabilities,omitempty"`
-	ACMEOnly        bool                `json:"acme_only"`
-	ACMEName        string              `json:"acme_name"`
-	Rules           []tokenRuleData     `json:"rules,omitempty"`
-	CreatedAt       time.Time           `json:"created_at"`
-	ExpiresAt       *time.Time          `json:"expires_at"`
+	Name              string              `json:"name"`
+	Role              Role                `json:"role"`
+	AllZones          bool                `json:"all_zones"` // apart from Zones, so that a list that is missing is not all of them
+	Zones             []string            `json:"zones"`
+	Views             map[string][]string `json:"views,omitempty"`
+	AllRecordGroups   *bool               `json:"all_record_groups,omitempty"`
+	RecordGroups      []string            `json:"record_groups,omitempty"`
+	Capabilities      []string            `json:"capabilities,omitempty"`
+	ACMEOnly          bool                `json:"acme_only"`
+	ACMEName          string              `json:"acme_name"`
+	Rules             []tokenRuleData     `json:"rules,omitempty"`
+	ManageKeys        bool                `json:"manage_keys,omitempty"`
+	ExportPrivateKeys bool                `json:"export_private_keys,omitempty"`
+	CreatedAt         time.Time           `json:"created_at"`
+	ExpiresAt         *time.Time          `json:"expires_at"`
 }
 
 // account is an account as the store has it. What is secret is in config.Secret here too: fmt goes
@@ -792,6 +794,13 @@ func (data *tokenData) scope() (Scope, bool) {
 			return Scope{}, false
 		}
 		s.Rules = rules
+	}
+	if data.ManageKeys || data.ExportPrivateKeys {
+		if data.ACMEOnly || len(data.Rules) > 0 || len(data.Views) > 0 {
+			return Scope{}, false
+		}
+		s.ManageKeys = data.ManageKeys
+		s.ExportPrivateKeys = data.ExportPrivateKeys
 	}
 	return s, true
 }

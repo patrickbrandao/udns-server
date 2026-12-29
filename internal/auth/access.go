@@ -7,6 +7,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/store"
@@ -177,6 +178,14 @@ type Scope struct {
 	// Rules optionally restricts record access to specific domain patterns and record types (F11, D-0057).
 	// When non-empty, access is fail-closed and mutually exclusive with ACMEOnly.
 	Rules []Rule
+	// ManageKeys is an explicit opt-in token capability allowing key lifecycle operations
+	// (DNSSEC, TSIG, TLS/ACME, system) within the account's role and scope (specs/020 §6, D-0071).
+	// Defaults to false, preserving D-0053 for regular tokens.
+	ManageKeys bool `json:"manage_keys,omitempty"`
+	// ExportPrivateKeys is an explicit opt-in token capability allowing private key export
+	// (DNSSEC, TSIG, TLS/ACME) within the account's role and scope (specs/020 §6, D-0071).
+	// Defaults to false, preserving D-0053 for regular tokens.
+	ExportPrivateKeys bool `json:"export_private_keys,omitempty"`
 }
 
 func (s *Scope) hasZone(zone dns.Name) bool {
@@ -246,7 +255,8 @@ const (
 	ReadRecords
 	// EditRecords: editing records and restoring in Request.View ("" = @default).
 	EditRecords
-	// ManageTSIGKeys: creating and deleting TSIG keys of the zone. Requires ManageTSIG capability + session.
+	// ManageTSIGKeys: creating, importing, updating, rotating, and deleting TSIG keys of the zone.
+	// Requires ManageTSIG capability; tokens additionally require opt-in ManageKeys without ACME/Rules/Views (specs/020, D-0071).
 	ManageTSIGKeys
 	// ReadTSIGKeys: listing TSIG keys of the zone. Requires ManageTSIG capability.
 	ReadTSIGKeys
@@ -282,6 +292,24 @@ const (
 	ManageTenants
 	// ManageTenantMembers: read/manage members of Request.TenantID (Global Admin or Tenant Admin of that tenant).
 	ManageTenantMembers
+	// ManageDNSSECKeys: manage DNSSEC key lifecycle/import on Request.Zone (ManageDNSSEC + opt-in ManageKeys for tokens, specs/020).
+	ManageDNSSECKeys
+	// ExportDNSSECKey: export private DNSSEC key material on Request.Zone (ManageDNSSEC + recent reauth on session or ExportPrivateKeys on token, specs/020).
+	ExportDNSSECKey
+	// ExportTSIGKey: export private TSIG key secret on Request.Zone (ManageTSIG + recent reauth on session or ExportPrivateKeys on token, specs/020).
+	ExportTSIGKey
+	// ReadServerTLS: inspect server TLS certificate, chain, fingerprint, and ACME account status (unrestricted Global Admin, specs/020).
+	ReadServerTLS
+	// ManageServerTLS: install/update TLS certificate, generate CSR, trigger ACME renewal or account key roll (unrestricted Global Admin + ManageKeys for tokens, specs/020).
+	ManageServerTLS
+	// ExportTLSKey: export server TLS or ACME account private key (unrestricted Global Admin + recent reauth on session or ExportPrivateKeys on token, specs/020).
+	ExportTLSKey
+	// ReadSystemKeys: inspect local system keys status and fingerprints (unrestricted Global Admin, specs/020).
+	ReadSystemKeys
+	// ManageSystemKeys: generate operational secrets or manage cluster secrets (unrestricted Global Admin + ManageKeys for tokens, specs/020).
+	ManageSystemKeys
+	// RotateMasterKey: re-encrypt local SQLite secrets under a new master.key (unrestricted Global Admin + recent reauth on session or ManageKeys on token, specs/020).
+	RotateMasterKey
 )
 
 // Request is something that a Caller wants to do.
@@ -304,9 +332,12 @@ type Request struct {
 
 // grant is what a Caller has when it asks for something.
 type grant struct {
-	account *account
-	scope   Scope
-	session bool // signed in with the password
+	account       *account
+	scope         Scope
+	session       bool // signed in with the password
+	reauthValid   bool // web session confirmed current password within ReauthWindow
+	reauthExpires time.Time
+	tsigKey       bool // authenticated by a TSIG key for DNS UPDATE / XFR
 	// operator: the command line, which is of no account.
 	operator bool
 	dir      *directory
@@ -493,6 +524,30 @@ func (g *grant) zoneCapabilities(zone dns.Name) ZoneCapabilities {
 func (g *grant) isGlobalAdmin() bool {
 	return g.operator || (g.account.Administrator && g.scope.Role == Administrator && g.scope.AllZones &&
 		!g.scope.ACMEOnly && len(g.scope.Rules) == 0 && len(g.scope.Views) == 0)
+}
+
+func (g *grant) isUnrestrictedGlobalAdmin() bool {
+	return !g.tsigKey && g.isGlobalAdmin() && !g.isRestrictedToken()
+}
+
+func (g *grant) hasManageKeys() bool {
+	if g.session || g.operator {
+		return true
+	}
+	if g.tsigKey {
+		return false
+	}
+	return g.scope.ManageKeys && !g.scope.ACMEOnly && len(g.scope.Rules) == 0 && len(g.scope.Views) == 0
+}
+
+func (g *grant) hasExportPrivateKeys() bool {
+	if g.session || g.operator {
+		return true
+	}
+	if g.tsigKey {
+		return false
+	}
+	return g.scope.ExportPrivateKeys && !g.scope.ACMEOnly && len(g.scope.Rules) == 0 && len(g.scope.Views) == 0
 }
 
 func (g *grant) isTenantAdmin(slug string) bool {
@@ -811,11 +866,11 @@ func (g *grant) check(r Request) error {
 			return ErrForbidden
 		}
 		return nil
-	case ReadTSIGKeys, ManageTSIGKeys:
+	case ReadTSIGKeys:
 		if g.role(r.Zone).rank() == 0 {
 			return ErrNotFound
 		}
-		if g.scope.ACMEOnly || len(g.scope.Rules) > 0 || (r.Action == ManageTSIGKeys && !person) {
+		if g.scope.ACMEOnly || len(g.scope.Rules) > 0 {
 			return ErrForbidden
 		}
 		ev := g.evalAccountZone(r.Zone)
@@ -824,6 +879,90 @@ func (g *grant) check(r Request) error {
 		}
 		if !g.zoneCapabilities(r.Zone).ManageTSIG {
 			return ErrForbidden
+		}
+		return nil
+	case ManageTSIGKeys:
+		if g.role(r.Zone).rank() == 0 {
+			return ErrNotFound
+		}
+		if !g.hasManageKeys() {
+			return ErrForbidden
+		}
+		ev := g.evalAccountZone(r.Zone)
+		if len(ev.recordRules) > 0 {
+			return ErrForbidden
+		}
+		if !g.zoneCapabilities(r.Zone).ManageTSIG {
+			return ErrForbidden
+		}
+		return nil
+	case ExportTSIGKey:
+		if g.role(r.Zone).rank() == 0 {
+			return ErrNotFound
+		}
+		if !g.hasExportPrivateKeys() {
+			return ErrForbidden
+		}
+		ev := g.evalAccountZone(r.Zone)
+		if len(ev.recordRules) > 0 {
+			return ErrForbidden
+		}
+		if !g.zoneCapabilities(r.Zone).ManageTSIG {
+			return ErrForbidden
+		}
+		if g.session && !g.reauthValid {
+			return ErrReauthRequired
+		}
+		return nil
+	case ManageDNSSECKeys:
+		if g.role(r.Zone).rank() == 0 {
+			return ErrNotFound
+		}
+		if !g.hasManageKeys() {
+			return ErrForbidden
+		}
+		if !g.zoneCapabilities(r.Zone).ManageDNSSEC {
+			return ErrForbidden
+		}
+		return nil
+	case ExportDNSSECKey:
+		if g.role(r.Zone).rank() == 0 {
+			return ErrNotFound
+		}
+		if !g.hasExportPrivateKeys() {
+			return ErrForbidden
+		}
+		if !g.zoneCapabilities(r.Zone).ManageDNSSEC {
+			return ErrForbidden
+		}
+		if g.session && !g.reauthValid {
+			return ErrReauthRequired
+		}
+		return nil
+	case ReadServerTLS, ReadSystemKeys:
+		if !g.isUnrestrictedGlobalAdmin() {
+			return ErrForbidden
+		}
+		return nil
+	case ManageServerTLS, ManageSystemKeys:
+		if !g.isUnrestrictedGlobalAdmin() || !g.hasManageKeys() {
+			return ErrForbidden
+		}
+		return nil
+	case ExportTLSKey:
+		if !g.isUnrestrictedGlobalAdmin() || !g.hasExportPrivateKeys() {
+			return ErrForbidden
+		}
+		if g.session && !g.reauthValid {
+			return ErrReauthRequired
+		}
+		return nil
+	case RotateMasterKey:
+		if !g.isUnrestrictedGlobalAdmin() || !g.hasManageKeys() {
+			return ErrForbidden
+		}
+		if g.session && !g.reauthValid {
+			return ErrReauthRequired
 		}
 		return nil
 	case ManageDNSSEC:
@@ -899,6 +1038,9 @@ type Caller struct {
 	author  string
 	// resolve returns what the caller has now, with the accounts that say it, or ErrUnauthenticated.
 	resolve func(context.Context) (*grant, *directory, error)
+	// markReauth records a recent password confirmation on a web session under sessions.mu.
+	// Nil for non-session callers (tokens, TSIG keys, local operator).
+	markReauth func(ctx context.Context, expectedEpoch string) (time.Time, error)
 }
 
 func (c *Caller) grant(ctx context.Context) (*grant, error) {
@@ -1161,6 +1303,10 @@ type Identity struct {
 	HasViews bool
 	// NoRecordGroups: token explicitly excludes all record groups (e.g. record_groups: [] or zone-scoped without all_record_groups).
 	NoRecordGroups bool
+	// ManageKeys: credential carries key lifecycle management capability (sessions/operator: true; tokens: opt-in Scope.ManageKeys, specs/020).
+	ManageKeys bool
+	// ExportPrivateKeys: credential carries private key export capability (sessions/operator: true; tokens: opt-in Scope.ExportPrivateKeys, specs/020).
+	ExportPrivateKeys bool
 }
 
 func (g *grant) noRecordGroups() bool {
@@ -1175,13 +1321,58 @@ func (c *Caller) Identity(ctx context.Context) (Identity, error) {
 		return Identity{}, err
 	}
 	return Identity{
-		Account:        g.account.public(),
-		Session:        g.session,
-		ACMEOnly:       g.scope.ACMEOnly,
-		HasRules:       len(g.scope.Rules) > 0,
-		HasViews:       len(g.scope.Views) > 0,
-		NoRecordGroups: g.noRecordGroups(),
+		Account:           g.account.public(),
+		Session:           g.session,
+		ACMEOnly:          g.scope.ACMEOnly,
+		HasRules:          len(g.scope.Rules) > 0,
+		HasViews:          len(g.scope.Views) > 0,
+		NoRecordGroups:    g.noRecordGroups(),
+		ManageKeys:        g.hasManageKeys(),
+		ExportPrivateKeys: g.hasExportPrivateKeys(),
 	}, nil
+}
+
+// HasManageKeys reports whether the caller's credential allows key lifecycle management
+// (true for web sessions and local operator; opt-in Scope.ManageKeys for API/MCP tokens, specs/020).
+func (c *Caller) HasManageKeys(ctx context.Context) (bool, error) {
+	g, err := c.grant(ctx)
+	if err != nil {
+		return false, err
+	}
+	if g.session && g.account.MustChangePassword {
+		return false, ErrPasswordChange
+	}
+	return g.hasManageKeys(), nil
+}
+
+// HasExportPrivateKeys reports whether the caller's credential allows private key export
+// (true for web sessions and local operator; opt-in Scope.ExportPrivateKeys for API/MCP tokens, specs/020).
+// Web sessions still require recent password confirmation (ErrReauthRequired) on export checks.
+func (c *Caller) HasExportPrivateKeys(ctx context.Context) (bool, error) {
+	g, err := c.grant(ctx)
+	if err != nil {
+		return false, err
+	}
+	if g.session && g.account.MustChangePassword {
+		return false, ErrPasswordChange
+	}
+	return g.hasExportPrivateKeys(), nil
+}
+
+// RecentReauth reports whether the caller is an active web session with a password confirmation
+// within ReauthWindow, returning its expiration timestamp when valid (specs/020 §2).
+func (c *Caller) RecentReauth(ctx context.Context) (ok bool, expiresAt time.Time, err error) {
+	g, err := c.grant(ctx)
+	if err != nil {
+		return false, time.Time{}, err
+	}
+	if g.session && g.account.MustChangePassword {
+		return false, time.Time{}, ErrPasswordChange
+	}
+	if !g.session || !g.reauthValid {
+		return false, time.Time{}, nil
+	}
+	return true, g.reauthExpires, nil
 }
 
 // Edit returns an edit of the store with the author and the source of the caller. The store asks in its turn to write,

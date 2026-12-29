@@ -334,6 +334,7 @@ func (m *Manager) ChangePassword(ctx context.Context, value config.Secret, addre
 	m.moveSession(value, func(s *session) {
 		if err == nil {
 			s.epoch = s.next
+			s.reauthAt = time.Time{}
 		}
 		s.next = ""
 	})
@@ -474,7 +475,16 @@ func (m *Manager) createToken(ctx context.Context, c *Caller, n NewToken) (t Tok
 		return t, value, err
 	}
 	now := m.now().UTC().Truncate(time.Millisecond)
-	data := tokenData{Name: n.Name, Role: n.Scope.Role, AllZones: n.Scope.AllZones, Zones: []string{}, ACMEOnly: n.Scope.ACMEOnly, CreatedAt: now}
+	data := tokenData{
+		Name:              n.Name,
+		Role:              n.Scope.Role,
+		AllZones:          n.Scope.AllZones,
+		Zones:             []string{},
+		ACMEOnly:          n.Scope.ACMEOnly,
+		ManageKeys:        n.Scope.ManageKeys,
+		ExportPrivateKeys: n.Scope.ExportPrivateKeys,
+		CreatedAt:         now,
+	}
 	if !n.Scope.AllZones {
 		for _, zone := range n.Scope.Zones {
 			data.Zones = append(data.Zones, zone.Lower().String())
@@ -566,6 +576,9 @@ func (m *Manager) checkScope(ctx context.Context, a *account, d *directory, s Sc
 	if s.ACMEOnly && (len(s.Views) > 0 || hasGroups || len(s.Capabilities) > 0) {
 		return field("acme_only", ErrRulesWithACME)
 	}
+	if err := checkScopeKeys(s); err != nil {
+		return err
+	}
 
 	switch {
 	case s.AllZones:
@@ -613,6 +626,26 @@ func (m *Manager) checkScope(ctx context.Context, a *account, d *directory, s Sc
 		return err
 	}
 	return checkScopeRules(s)
+}
+
+func checkScopeKeys(s Scope) error {
+	if !s.ManageKeys && !s.ExportPrivateKeys {
+		return nil
+	}
+	keyField := "manage_keys"
+	if !s.ManageKeys {
+		keyField = "export_private_keys"
+	}
+	if s.ACMEOnly {
+		return field(keyField, ErrRulesWithACME)
+	}
+	if len(s.Rules) > 0 {
+		return field(keyField, ErrKeyScopeRules)
+	}
+	if len(s.Views) > 0 {
+		return field(keyField, ErrKeyScopeViews)
+	}
+	return nil
 }
 
 func (m *Manager) accountBestRole(all *grant) Role {

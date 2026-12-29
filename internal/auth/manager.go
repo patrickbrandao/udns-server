@@ -84,6 +84,10 @@ func (m *Manager) Close() { m.reader.changes.Close() }
 // that has been without use for the longest time.
 const sessionsOfAccount = 100
 
+// ReauthWindow is the maximum time a recent password confirmation remains valid on a web
+// session before exporting private keys or rotating master.key (specs/020 §2, D-0071).
+const ReauthWindow = 5 * time.Minute
+
 // sessions are the web sessions of this server, by the SHA-256 of their values.
 type sessions struct {
 	mu   sync.Mutex
@@ -93,6 +97,10 @@ type sessions struct {
 type session struct {
 	account       string
 	created, used time.Time
+	// reauthAt records when the user explicitly confirmed the current password in this session.
+	// It is zero on initial Login so an unattended browser session cannot export private keys
+	// or rotate master.key without confirming the password first (specs/020 §2).
+	reauthAt time.Time
 	// epoch is the one of the account when the session began. While the session changes the password,
 	// next is the one that the account will have.
 	epoch, next string
@@ -239,16 +247,91 @@ func (m *Manager) session(ctx context.Context, value config.Secret, use bool) (*
 			delete(m.sessions.live, key)
 			return nil, nil, ErrUnauthenticated
 		}
+		now := m.now()
 		if use { // only now: a caller that is kept does not keep the session alive
-			s.used, use = m.now(), false
+			s.used, use = now, false
 		}
-		return &grant{account: a, scope: Scope{Role: Administrator, AllZones: true, AllRecordGroups: true}, session: true, dir: d, store: m.store}, d, nil
+		var reauthValid bool
+		var reauthExpires time.Time
+		if !s.reauthAt.IsZero() {
+			if elapsed := now.Sub(s.reauthAt); elapsed >= 0 && elapsed <= ReauthWindow {
+				reauthValid = true
+				reauthExpires = s.reauthAt.Add(ReauthWindow)
+			}
+		}
+		return &grant{
+			account:       a,
+			scope:         Scope{Role: Administrator, AllZones: true, AllRecordGroups: true},
+			session:       true,
+			reauthValid:   reauthValid,
+			reauthExpires: reauthExpires,
+			dir:           d,
+			store:         m.store,
+		}, d, nil
+	}
+	markReauth := func(ctx context.Context, expectedEpoch string) (time.Time, error) {
+		m.sessions.mu.Lock()
+		defer m.sessions.mu.Unlock()
+		s := m.sessions.live[key]
+		if s == nil {
+			return time.Time{}, ErrUnauthenticated
+		}
+		d, err := m.reader.get(ctx)
+		if err != nil {
+			return time.Time{}, err
+		}
+		a := d.accounts[s.account]
+		if m.over(s, a) {
+			delete(m.sessions.live, key)
+			return time.Time{}, ErrUnauthenticated
+		}
+		if a.epoch != expectedEpoch {
+			return time.Time{}, ErrUnauthenticated
+		}
+		if a.MustChangePassword {
+			return time.Time{}, ErrPasswordChange
+		}
+		now := m.now()
+		s.used = now
+		s.reauthAt = now
+		return now.Add(ReauthWindow), nil
 	}
 	g, _, err := resolve(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &Caller{manager: m, source: store.SourceWeb, author: g.account.Name, resolve: resolve}, nil
+	return &Caller{manager: m, source: store.SourceWeb, author: g.account.Name, resolve: resolve, markReauth: markReauth}, nil
+}
+
+// Reauthenticate confirms the current password of an active web session and enables recent
+// password confirmation for ReauthWindow, returning its expiration timestamp (specs/020 §2).
+//
+// The errors:
+//   - ErrUnauthenticated: caller is nil, or the session/token is no longer active;
+//   - ErrForbidden: caller is not a web session (token, TSIG key, or local operator);
+//   - ErrPasswordChange: the account must change its temporary password first;
+//   - *LoginError: wrong password, or account deactivated/epoch changed during verification;
+//   - *WaitError, ErrBusy: rate limit or password queue full;
+//   - the error of ctx or of the store.
+func (m *Manager) Reauthenticate(ctx context.Context, caller *Caller, password config.Secret, address netip.Addr) (time.Time, error) {
+	if caller == nil || caller.manager != m {
+		return time.Time{}, ErrUnauthenticated
+	}
+	g, err := caller.grant(ctx)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if !g.session || caller.markReauth == nil {
+		return time.Time{}, ErrForbidden
+	}
+	if g.account.MustChangePassword {
+		return time.Time{}, ErrPasswordChange
+	}
+	checked, err := m.checkPassword(ctx, g.account.Name, password, address)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return caller.markReauth(ctx, checked.epoch)
 }
 
 // EndSession ends a session, if it exists.
@@ -324,12 +407,19 @@ func grantOf(d *directory, s Store, name string, scope Scope) (*grant, *director
 // Key returns the caller of a TSIG key: whoever checked the signature says which account made
 // the key, and its scope, with the zone of the key alone (specs/013).
 func (m *Manager) Key(account string, scope Scope) *Caller {
+	scope.ManageKeys = false
+	scope.ExportPrivateKeys = false
 	return &Caller{manager: m, source: store.SourceDNSUpdate, author: account, resolve: func(ctx context.Context) (*grant, *directory, error) {
 		d, err := m.reader.get(ctx)
 		if err != nil {
 			return nil, nil, err
 		}
-		return grantOf(d, m.store, account, scope)
+		g, d, err := grantOf(d, m.store, account, scope)
+		if err != nil {
+			return nil, nil, err
+		}
+		g.tsigKey = true
+		return g, d, nil
 	}}
 }
 
