@@ -77,6 +77,7 @@ type VerifyResult struct {
 	RRsets        int       `json:"rrsets"`
 	RecordGroups  int       `json:"record_groups,omitempty"`
 	GroupRRsets   int       `json:"group_rrsets,omitempty"`
+	Tenants       int       `json:"tenants,omitempty"`
 	Accounts      int       `json:"accounts"`
 	Batches       int       `json:"batches"`
 }
@@ -534,6 +535,8 @@ func validateAndDeliverChunk(
 				summary.Accounts++
 			case store.KindRecordGroup:
 				summary.RecordGroups++
+			case store.KindTenant:
+				summary.Tenants++
 			}
 		}
 	}

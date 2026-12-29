@@ -15,9 +15,9 @@ const (
 
 	// ProtocolVersion is the current synchronization wire protocol version.
 	// Each release speaks ProtocolVersion and PreviousProtocolVersion (specs/008, D-0034).
-	ProtocolVersion = 2
+	ProtocolVersion = 3
 	// PreviousProtocolVersion is the previous minor release wire protocol version.
-	PreviousProtocolVersion = 1
+	PreviousProtocolVersion = 2
 )
 
 // State is the synchronization state of a server, matching SyncState in openapi.yaml

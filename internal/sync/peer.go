@@ -97,28 +97,30 @@ type peerConn struct {
 	dropOnce  sync.Once
 	wg        sync.WaitGroup
 
-	mu               sync.Mutex
-	hasPeerHave      bool
-	peerWaiting      bool
-	peerHave         map[store.ServerID]uint64
-	peerMissing      []store.Version
-	peerMissingPrev  map[store.Version]struct{}
-	peerMissingCycle map[store.Version]struct{}
-	peerMissingLast  store.Version
-	missingCursor    store.Version
-	sentSeq          map[store.ServerID]uint64
-	sentAt           map[sentBatchKey]time.Duration
-	resentPrivate    map[store.Version]bool
-	snapshotSent     bool
-	snapshotTarget   map[store.ServerID]uint64
-	pendingPings     map[int64]time.Duration
-	lastServed       []servedKey
-	lastPublished    []servedKey
-	closed           bool
-	closedForAuth    atomic.Bool
-	peerRemovedUs    atomic.Bool
-	hadProgress      atomic.Bool
-	protocolFailure  atomic.Bool
+	mu                  sync.Mutex
+	hasPeerHave         bool
+	peerWaiting         bool
+	peerHave            map[store.ServerID]uint64
+	peerMissing         []store.Version
+	peerMissingPrev     map[store.Version]struct{}
+	peerMissingCycle    map[store.Version]struct{}
+	peerMissingLast     store.Version
+	missingCursor       store.Version
+	sentSeq             map[store.ServerID]uint64
+	sentAt              map[sentBatchKey]time.Duration
+	resentPrivate       map[store.Version]bool
+	snapshotSent        bool
+	snapOmittedForProto bool
+	compatSnapClocks    map[store.ServerID]store.Version
+	snapshotTarget      map[store.ServerID]uint64
+	pendingPings        map[int64]time.Duration
+	lastServed          []servedKey
+	lastPublished       []servedKey
+	closed              bool
+	closedForAuth       atomic.Bool
+	peerRemovedUs       atomic.Bool
+	hadProgress         atomic.Bool
+	protocolFailure     atomic.Bool
 }
 
 func newPeerConn(
@@ -1355,8 +1357,10 @@ func (c *peerConn) pushNeeded() bool {
 	hasPeerHave := c.hasPeerHave
 	peerWaiting := c.peerWaiting
 	snapSent := c.snapshotSent
+	snapOmitted := c.snapOmittedForProto
 	peerHave := maps.Clone(c.peerHave)
 	peerMissing := slices.Clone(c.peerMissing)
+	snapClocks := maps.Clone(c.compatSnapClocks)
 	c.mu.Unlock()
 
 	// Wait for the peer's initial have before pushing batches or a snapshot.
@@ -1377,6 +1381,8 @@ func (c *peerConn) pushNeeded() bool {
 	if err != nil {
 		return c.ctx.Err() == nil
 	}
+	heldForProto := false
+	heldOrigins := map[store.ServerID]store.Version{}
 	origins := slices.Sorted(maps.Keys(localHave))
 	for _, orig := range origins {
 		localSeq := localHave[orig]
@@ -1404,6 +1410,14 @@ func (c *peerConn) pushNeeded() bool {
 				}()
 				// If required batches were purged (empty or gap at the start of the page), fall back to snapshot.
 				if len(batches) == 0 || batches[0].Seq > after+1 {
+					if snapOmitted && c.protoVersion > 0 && c.protoVersion < ProtocolVersion {
+						// A protocol-filtered snapshot already omitted pruned higher-version state;
+						// record this origin as held so newer compatible changes still flow via
+						// protocol-filtered snapshots without resend loops.
+						heldForProto = true
+						heldOrigins[orig] = store.Version{}
+						return true, false, true
+					}
 					if !snapSent {
 						return c.sendSnapshot(), true, true
 					}
@@ -1418,9 +1432,27 @@ func (c *peerConn) pushNeeded() bool {
 						// skipping expected or advancing sentSeq past the last contiguous batch.
 						// Otherwise expected > localSeq (e.g. an out-of-order batch stored above
 						// continuous localHave), so stop this origin without sending past localHave.
-						if expected <= localSeq && !snapSent {
-							return c.sendSnapshot(), true, true
+						if expected <= localSeq {
+							if snapOmitted && c.protoVersion > 0 && c.protoVersion < ProtocolVersion {
+								heldForProto = true
+								heldOrigins[orig] = store.Version{}
+								return true, false, true
+							}
+							if !snapSent {
+								return c.sendSnapshot(), true, true
+							}
 						}
+						return true, false, true
+					}
+					if c.protoVersion > 0 && c.protoVersion < ProtocolVersion && store.BatchMinProtocolVersion(b) > c.protoVersion {
+						// Fail-closed rolling upgrade (D-0034, D-0070): withhold batches containing
+						// newer multi-tenant kinds from older peers without dropping the connection
+						// or advancing sentSeq past this sequence, preserving origin.have contiguity.
+						// Any compatible v2 state at or after b.Version is delivered below via a
+						// protocol-filtered snapshot so OpDelete KindPermission and DNS edits are
+						// never head-of-line blocked.
+						heldForProto = true
+						heldOrigins[orig] = b.Version
 						return true, false, true
 					}
 					raw, err := c.engine.marshalWireBatch(b)
@@ -1478,6 +1510,7 @@ func (c *peerConn) pushNeeded() bool {
 	}
 
 	// 3. Honor missing-private requests at most once per batch per connection (specs/008:81-85).
+	var mixedMissingPrivate []store.Version
 	for _, ver := range peerMissing {
 		if c.ctx.Err() != nil {
 			return false
@@ -1492,6 +1525,12 @@ func (c *peerConn) pushNeeded() bool {
 		b, err := c.engine.store.BatchWithPrivate(c.ctx, ver)
 		if err != nil {
 			// Ignore when we do not have the private part (specs/008:82).
+			continue
+		}
+		if c.protoVersion > 0 && c.protoVersion < ProtocolVersion && store.BatchMinProtocolVersion(b) > c.protoVersion {
+			clearSyncBatchPrivate(&b)
+			heldForProto = true
+			mixedMissingPrivate = append(mixedMissingPrivate, ver)
 			continue
 		}
 		raw, err := c.engine.marshalWireBatch(b)
@@ -1516,6 +1555,43 @@ func (c *peerConn) pushNeeded() bool {
 		c.engine.batchesSent.Add(1)
 	}
 
+	c.engine.setPeerHeldV3(c.peerID, heldForProto || snapOmitted)
+
+	// 3b. Deliver protocol-compatible state (such as OpDelete KindPermission revocations and DNS
+	// edits) that sits behind or inside a withheld higher-protocol batch via a protocol-filtered
+	// snapshot, once per compatible clock advance, avoiding head-of-line blocking and loops.
+	if c.protoVersion > 0 && c.protoVersion < ProtocolVersion && !snapSent && (len(heldOrigins) > 0 || len(mixedMissingPrivate) > 0) {
+		needCompatSnap := len(mixedMissingPrivate) > 0
+		if !needCompatSnap {
+			clocks, err := c.engine.store.ProtocolClocks(c.ctx, c.protoVersion)
+			if err != nil {
+				return c.ctx.Err() == nil
+			}
+			for orig, heldVer := range heldOrigins {
+				cur := clocks[orig]
+				if !cur.IsZero() && !cur.Less(heldVer) && snapClocks[orig].Less(cur) {
+					needCompatSnap = true
+					break
+				}
+			}
+		}
+		if needCompatSnap {
+			if !c.sendSnapshot() {
+				return false
+			}
+			if len(mixedMissingPrivate) > 0 {
+				c.mu.Lock()
+				for _, ver := range mixedMissingPrivate {
+					if len(c.resentPrivate) >= maxResentPrivatePerConn {
+						break
+					}
+					c.resentPrivate[ver] = true
+				}
+				c.mu.Unlock()
+			}
+		}
+	}
+
 	// 4. Notify peer promptly when local DNSSEC signing or apex DNSKEY publication changed.
 	served := c.engine.localServedKeys()
 	published := c.engine.localPublishedKeys()
@@ -1533,21 +1609,21 @@ func (c *peerConn) pushNeeded() bool {
 // the store snapshot at local SQLite->disk speed into an encrypted SnapshotSpool, and
 // releases both the SQLite WAL read transaction and the export semaphore before any network
 // I/O begins (specs/008 RF-06, D-0035, D-0064).
-func (c *peerConn) stageOutboundSnapshot() (*store.SnapshotSpool, map[store.ServerID]uint64, error) {
+func (c *peerConn) stageOutboundSnapshot() (*store.SnapshotSpool, map[store.ServerID]uint64, store.ProtocolSnapshotResult, error) {
 	if !c.engine.acquireOutboundSnapshotExport(c.ctx) {
-		return nil, nil, c.ctx.Err()
+		return nil, nil, store.ProtocolSnapshotResult{}, c.ctx.Err()
 	}
 	defer c.engine.releaseOutboundSnapshotExport()
 
 	spool, err := c.engine.store.NewSnapshotSpool()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, store.ProtocolSnapshotResult{}, err
 	}
 
 	maxChunks := c.engine.snapshotMaxChunks()
 	maxBytes := c.engine.snapshotMaxBytes()
 	var target map[store.ServerID]uint64
-	err = c.engine.store.ExportSnapshot(c.ctx, func(chunk store.SnapshotChunk) error {
+	emit := func(chunk store.SnapshotChunk) error {
 		defer store.ClearSnapshotChunk(&chunk)
 		if chunk.Start {
 			target = maps.Clone(chunk.Received)
@@ -1561,12 +1637,18 @@ func (c *peerConn) stageOutboundSnapshot() (*store.SnapshotSpool, map[store.Serv
 			return fmt.Errorf("outbound snapshot exceeds safety limit (%d chunks, %d bytes)", maxChunks, maxBytes)
 		}
 		return spool.WriteWire(raw)
-	})
+	}
+	var snapRes store.ProtocolSnapshotResult
+	if c.protoVersion > 0 && c.protoVersion < ProtocolVersion {
+		snapRes, err = c.engine.store.ExportSnapshotForProtocolWithClocks(c.ctx, c.protoVersion, emit)
+	} else {
+		err = c.engine.store.ExportSnapshot(c.ctx, emit)
+	}
 	if err != nil {
 		_ = spool.Close()
-		return nil, nil, err
+		return nil, nil, store.ProtocolSnapshotResult{}, err
 	}
-	return spool, target, nil
+	return spool, target, snapRes, nil
 }
 
 func (c *peerConn) sendSnapshot() bool {
@@ -1577,7 +1659,7 @@ func (c *peerConn) sendSnapshot() bool {
 
 	// Phase 1: export locally from SQLite into an encrypted SnapshotSpool so s.reader and the
 	// SQLite WAL read-mark are released before entering network backpressure.
-	spool, target, err := c.stageOutboundSnapshot()
+	spool, target, snapRes, err := c.stageOutboundSnapshot()
 	if err != nil {
 		if c.ctx.Err() == nil {
 			c.protocolFailure.Store(true)
@@ -1621,6 +1703,12 @@ func (c *peerConn) sendSnapshot() bool {
 		target = map[store.ServerID]uint64{}
 	}
 	c.mu.Lock()
+	if snapRes.Omitted {
+		c.snapOmittedForProto = true
+	}
+	if c.protoVersion > 0 && c.protoVersion < ProtocolVersion {
+		c.compatSnapClocks = snapRes.Clocks
+	}
 	if c.hasPeerHave && !c.peerWaiting && summaryReached(c.peerHave, target) {
 		c.snapshotSent = false
 		c.snapshotTarget = nil
@@ -1628,6 +1716,9 @@ func (c *peerConn) sendSnapshot() bool {
 		c.snapshotTarget = target
 	}
 	c.mu.Unlock()
+	if snapRes.Omitted {
+		c.engine.setPeerHeldV3(c.peerID, true)
+	}
 
 	c.engine.snapshotsSent.Add(1)
 	c.engine.logInfo("sent synchronization snapshot",

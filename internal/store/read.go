@@ -177,6 +177,8 @@ const (
 		"AND d.account = '' AND d.id = '' AND d.created <> zeroblob(16) AND o.created >= d.floor)))"
 	accountExists = "EXISTS (SELECT 1 FROM item AS o WHERE o.kind = 'account' AND o.zone = x'' AND o.view = '' " +
 		"AND o.account = i.account AND o.id = '' AND o.created <> zeroblob(16))"
+	groupExists = "EXISTS (SELECT 1 FROM item AS o WHERE o.kind = 'record-group' AND o.zone = x'' AND o.view = '' " +
+		"AND o.account = '' AND o.id = i.id AND o.created <> zeroblob(16))"
 )
 
 // activeZoneState returns the newest version and raw JSON value of zone (for default view)
@@ -243,6 +245,9 @@ func (s *Store) listItems(t *txn, q Query) ([]Item, error) {
 		}
 		if fields.account {
 			where.and(accountExists)
+		}
+		if fields.group {
+			where.and(groupExists)
 		}
 	}
 	if q.Zone != nil && fields.zone {
@@ -394,6 +399,12 @@ type HistoryQuery struct {
 	// Size, when not zero, ends the list with the batch whose changes take it past so many bytes, about as many as
 	// they have in memory: there may be more after it, and only an empty list is the end.
 	Size int
+	// AllowedView, when non-nil, restricts returned changes to views for which AllowedView(view)
+	// returns true ("" for the default view, non-empty for named views). When View is empty and
+	// AllowedView is set, all views of Zone are scanned and filtered; batches with zero remaining
+	// visible changes are omitted completely while continuing pagination until Limit is satisfied
+	// or history is exhausted (specs/022 §1.B, D-0070).
+	AllowedView func(view string) bool
 }
 
 // HistoryBatch is a batch in the history, with only the changes that the query asks for.
@@ -417,10 +428,14 @@ func (s *Store) History(ctx context.Context, q HistoryQuery) (batches []HistoryB
 	if len(q.Kinds) == 0 {
 		return nil, ErrKind
 	}
+	if q.AllowedView != nil && q.View != "" && !q.AllowedView(q.View) {
+		return nil, nil
+	}
 	var where condition
 	groupIndex := q.ID != "" && s.hasRecordGroups && !slices.ContainsFunc(q.Kinds, func(k Kind) bool {
 		return k != KindRecordGroup && k != KindGroupRRset
 	})
+	allZoneViews := !groupIndex && q.AllowedView != nil && q.View == ""
 	if groupIndex {
 		where.and("id = ?", q.ID)
 		// Match the exact WHERE clause of partial index change_by_group statically so SQLite can use it.
@@ -433,7 +448,11 @@ func (s *Store) History(ctx context.Context, q HistoryQuery) (batches []HistoryB
 			where.and("kind = 'group-rrset'")
 		}
 	} else {
-		where.and("zone = ? AND view = ?", nameKey(q.Zone), q.View)
+		if allZoneViews {
+			where.and("zone = ?", nameKey(q.Zone))
+		} else {
+			where.and("zone = ? AND view = ?", nameKey(q.Zone), q.View)
+		}
 		if q.ID != "" {
 			where.and("id = ?", q.ID)
 		}
@@ -450,16 +469,92 @@ func (s *Store) History(ctx context.Context, q HistoryQuery) (batches []HistoryB
 		where.and("type = "+typeParam, int64(q.Type))
 	}
 	// The changes of each batch have the same conditions, less the ones that follow.
-	filter, filterArgs := where.text.String(), where.args
-	if !q.Before.IsZero() {
-		where.and("version < ?", q.Before.bytes())
-	}
+	filter, filterArgs := where.text.String(), slices.Clone(where.args)
 	selection := "SELECT DISTINCT version FROM change"
-	if q.Name != nil && !groupIndex {
+	if q.Name != nil && !groupIndex && !allZoneViews {
 		// SQLite would go through the whole history of the zone to have it in order.
 		selection += " INDEXED BY change_by_item"
 	} else if groupIndex {
 		selection += " INDEXED BY change_by_group"
+	}
+
+	if q.AllowedView != nil {
+		scanLimit := 64
+		if q.Limit > 32 {
+			scanLimit = min(q.Limit*2, 256)
+		}
+		err = s.view(ctx, func(t *txn) error {
+			o := overriding{t: t, voids: map[Key][]voiding{}}
+			cursor := q.Before
+			size := 0
+			for {
+				var pageWhere condition
+				pageWhere.and(filter, filterArgs...)
+				if !cursor.IsZero() {
+					pageWhere.and("version < ?", cursor.bytes())
+				}
+				pageQuery := pageWhere.limited(selection, "version DESC", scanLimit)
+				var versions []Version
+				if err := t.each(pageQuery, pageWhere.args, func(scan func(...any) error) error {
+					var v Version
+					err := scan(&v)
+					versions = append(versions, v)
+					return err
+				}); err != nil {
+					return err
+				}
+				if len(versions) == 0 {
+					return nil
+				}
+				for _, ver := range versions {
+					if (q.Limit > 0 && len(batches) >= q.Limit) || (q.Size > 0 && size > q.Size) {
+						return nil
+					}
+					cursor = ver
+					changes, err := s.readChanges(t, ver, filter, filterArgs)
+					if err != nil {
+						return err
+					}
+					var visible []Change
+					for _, c := range changes {
+						if q.AllowedView(c.Key.View) {
+							visible = append(visible, c)
+						}
+					}
+					if len(visible) == 0 {
+						continue
+					}
+					info, err := readInfo(t, ver)
+					if err != nil {
+						return err
+					}
+					b := HistoryBatch{
+						BatchInfo: info,
+						Changes:   make([]HistoryChange, 0, len(visible)),
+					}
+					for _, c := range visible {
+						overridden, err := o.overridden(ver, c)
+						if err != nil {
+							return err
+						}
+						b.Changes = append(b.Changes, HistoryChange{Change: c, Overridden: overridden})
+						size += changeFixedSize + c.Key.Name.Len() + c.Value.size() + c.Previous.size()
+					}
+					batches = append(batches, b)
+				}
+				if len(versions) < scanLimit || (q.Limit > 0 && len(batches) >= q.Limit) || (q.Size > 0 && size > q.Size) {
+					return nil
+				}
+			}
+		})
+		if err != nil {
+			return nil, err
+		}
+		return batches, nil
+	}
+
+	if !q.Before.IsZero() {
+		where.and("version < ?", q.Before.bytes())
 	}
 	query := where.limited(selection, "version DESC", q.Limit)
 
@@ -597,7 +692,7 @@ func (o *overriding) overridden(version Version, c Change) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	content := kinds[c.Key.Kind].content || kinds[c.Key.Kind].group
+	content := kinds[c.Key.Kind].content || kinds[c.Key.Kind].groupContent
 	// A deletion of a zone, account, or record group has an effect whatever the creation it was made under.
 	always := func(op Op) bool { return op == OpDelete && kinds[c.Key.Kind].owner }
 	if !always(c.Op) {

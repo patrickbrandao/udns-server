@@ -235,6 +235,7 @@ type peerRecord struct {
 	pendingTargetAt   time.Duration
 	hasPublished      bool
 	legacyNoPublished bool
+	heldV3Batches     bool
 	served            map[servedKey]servedTracking
 	published         map[servedKey]servedTracking
 	unpublished       map[servedKey]unpublishedTracking
@@ -1101,6 +1102,12 @@ func (e *Engine) peerStatusLocked(p *peerRecord, hasAlgRoll bool) PeerStatus {
 			Detail: formatLegacyPublishedDetail(p.id, p.name),
 		})
 	}
+	if !p.removed && p.conn != nil && p.heldV3Batches && len(warnings) < maxWarningsKept {
+		warnings = append(warnings, Warning{
+			Code:   WarningIncompatibleVersion,
+			Detail: formatHeldV3Detail(p.id, p.name),
+		})
+	}
 	return PeerStatus{
 		ID:              p.id.String(),
 		Name:            p.name,
@@ -1160,7 +1167,52 @@ func (e *Engine) collectGlobalWarningsLocked(hasAlgRoll bool) []Warning {
 			})
 		}
 	}
+	if len(out) < maxWarningsKept {
+		for _, id := range slices.Sorted(maps.Keys(e.peers)) {
+			if len(out) >= maxWarningsKept {
+				break
+			}
+			p := e.peers[id]
+			if p == nil || p.removed || p.conn == nil || !p.heldV3Batches {
+				continue
+			}
+			out = append(out, Warning{
+				Code:   WarningIncompatibleVersion,
+				Detail: formatHeldV3Detail(p.id, p.name),
+			})
+		}
+	}
 	return out
+}
+
+func formatHeldV3Detail(id store.ServerID, peerName string) string {
+	label := peerName
+	if label == "" {
+		label = id.String()
+	}
+	return fmt.Sprintf("Peer %s is running an older protocol version; multi-tenant permission and tenant batches are held back (fail-closed) until it is upgraded.", label)
+}
+
+func (e *Engine) setPeerHeldV3(peerID store.ServerID, held bool) {
+	var warnLabel string
+	e.mu.Lock()
+	if p := e.peers[peerID]; p != nil && p.conn != nil {
+		prev := p.heldV3Batches
+		p.heldV3Batches = held
+		if !prev && held {
+			warnLabel = p.name
+			if warnLabel == "" {
+				warnLabel = peerID.String()
+			}
+		}
+	}
+	e.mu.Unlock()
+	if warnLabel != "" {
+		e.logWarn("withholding multi-tenant sync batches from peer on older protocol version until upgrade",
+			ulog.String("peer_id", peerID.String()),
+			ulog.String("peer", warnLabel),
+		)
+	}
 }
 
 func formatLegacyPublishedDetail(id store.ServerID, peerName string) string {
@@ -1347,6 +1399,7 @@ func (e *Engine) attachConn(pc *peerConn, hello *msgHello) (ok bool, rejectCode,
 		e.addrToPeer[a] = pc.peerID
 	}
 	// Clear incompatible_version warning on successful compatible connection.
+	p.heldV3Batches = false
 	delete(p.warnings, WarningIncompatibleVersion)
 	delete(e.incompatAddrs, incompatPeerKey(pc.peerID))
 	if pc.dialedAddr != "" {
@@ -1414,6 +1467,7 @@ func (e *Engine) detachConn(pc *peerConn) {
 		p.lagMS = nil
 		p.peerState = ""
 		p.hasHave = false
+		p.heldV3Batches = false
 		pausePeerServedLocked(p)
 		if pc.closedForAuth.Load() {
 			if h, ok := e.peerDialers[pc.peerID]; ok {
@@ -1681,6 +1735,7 @@ func (e *Engine) refreshServerList(ctx context.Context) error {
 			p.removed = true
 			p.hasPublished = false
 			p.legacyNoPublished = false
+			p.heldV3Batches = false
 			clear(p.served)
 			clear(p.published)
 			clear(p.unpublished)

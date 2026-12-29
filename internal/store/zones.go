@@ -988,7 +988,7 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 	for _, k := range a.changed {
 		if k.Kind == KindRRset {
 			changedSets[k.zoneKey()] = append(changedSets[k.zoneKey()], k)
-		} else if kinds[k.Kind].group {
+		} else if kinds[k.Kind].groupContent {
 			touchedGroups[k.ID] = struct{}{}
 		}
 	}
@@ -1003,7 +1003,7 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 		}
 	}
 	for _, c := range changes {
-		if kinds[c.Key.Kind].group {
+		if kinds[c.Key.Kind].groupContent {
 			touchedGroups[c.Key.ID] = struct{}{}
 			continue
 		}

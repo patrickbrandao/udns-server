@@ -607,6 +607,8 @@ type ZoneOptionsChange struct {
 	AutoPTR          *AutoPTRConfig
 	SetRecordGroups  bool
 	RecordGroups     []string
+	SetTenantID      bool
+	TenantID         string
 	Allowed          func(context.Context) error
 	CheckTarget      func(ctx context.Context, target dns.Name) error
 	CheckGroup       func(ctx context.Context, group string) error
@@ -679,6 +681,9 @@ func (s *Store) SetZoneOptions(ctx context.Context, c ZoneOptionsChange) (Result
 			return Result{}, err
 		}
 		normalizedGroups = append([]string(nil), c.RecordGroups...)
+	}
+	if c.SetTenantID && c.TenantID != "" && !ValidTenantSlug(c.TenantID) {
+		return Result{}, fmt.Errorf("invalid tenant_id %q: %w", c.TenantID, ErrInvalidInput)
 	}
 	return s.edit(ctx, c.Author, c.Source, false, func(ed *editor) ([]EditItem, error) {
 		if err := s.permitted(ctx, c.Allowed); err != nil {
@@ -829,6 +834,17 @@ func (s *Store) SetZoneOptions(ctx context.Context, c ZoneOptionsChange) (Result
 					return nil, merr
 				}
 				obj["record_groups"] = encoded
+			}
+		}
+		if c.SetTenantID {
+			if c.TenantID == "" {
+				delete(obj, "tenant_id")
+			} else {
+				encoded, merr := json.Marshal(c.TenantID)
+				if merr != nil {
+					return nil, merr
+				}
+				obj["tenant_id"] = encoded
 			}
 		}
 		data, err := json.Marshal(obj)

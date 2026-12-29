@@ -12,6 +12,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
@@ -589,18 +590,136 @@ func UnmarshalWireSnapshot(data []byte) (SnapshotChunk, error) {
 	return out, nil
 }
 
+func incompatibleKindsForProtocol(maxProtoVersion int) []Kind {
+	if maxProtoVersion <= 0 {
+		return nil
+	}
+	var out []Kind
+	for k := range kinds {
+		if KindMinProtocolVersion(k) > maxProtoVersion {
+			out = append(out, k)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// ProtocolSnapshotResult reports filtering metadata computed inside the same read transaction
+// as ExportSnapshotForProtocolWithClocks (specs/008, specs/022, D-0034, D-0070).
+type ProtocolSnapshotResult struct {
+	// Omitted is true when at least one item, reserve, or batch was withheld because it
+	// requires a protocol version newer than maxProtoVersion.
+	Omitted bool
+	// Clocks maps each origin ServerID to the newest protocol-compatible Version present in the
+	// store at the snapshot read point (matching Store.ProtocolClocks for maxProtoVersion).
+	Clocks map[ServerID]Version
+}
+
+// ProtocolClocks returns, for each origin ServerID, the newest Version present across
+// synchronized tables whose kind is supported by maxProtoVersion (specs/008, specs/022, D-0034, D-0070).
+// When maxProtoVersion <= 0, all kinds are included.
+func (s *Store) ProtocolClocks(ctx context.Context, maxProtoVersion int) (map[ServerID]Version, error) {
+	incompatKinds := incompatibleKindsForProtocol(maxProtoVersion)
+	var clocks map[ServerID]Version
+	err := s.view(ctx, func(t *txn) error {
+		var err error
+		clocks, err = protocolClocksInTxn(t, incompatKinds)
+		return err
+	})
+	return clocks, err
+}
+
+func protocolClocksInTxn(t *txn, incompatKinds []Kind) (map[ServerID]Version, error) {
+	clocks := map[ServerID]Version{}
+	mergeQuery := func(query string, args []any) error {
+		return t.each(query, args, func(scan func(...any) error) error {
+			var v Version
+			if err := scan(&v); err != nil {
+				return dbError("protocol clocks", err)
+			}
+			if v.Server != 0 && clocks[v.Server].Less(v) {
+				clocks[v.Server] = v
+			}
+			return nil
+		})
+	}
+
+	var kindWhere string
+	var kindArgs []any
+	if len(incompatKinds) > 0 {
+		placeholders := "?" + strings.Repeat(", ?", len(incompatKinds)-1)
+		kindWhere = "kind NOT IN (" + placeholders + ") AND "
+		kindArgs = make([]any, len(incompatKinds))
+		for i, k := range incompatKinds {
+			kindArgs[i] = string(k)
+		}
+	}
+
+	for _, col := range []string{"version", "floor", "created", "newest"} {
+		q := "SELECT max(" + col + ") FROM item WHERE " + kindWhere + col + " <> zeroblob(16) GROUP BY substr(" + col + ", 9, 8)"
+		if err := mergeQuery(q, kindArgs); err != nil {
+			return nil, err
+		}
+	}
+	if err := mergeQuery("SELECT max(version) FROM reserve WHERE "+kindWhere+"version <> zeroblob(16) GROUP BY substr(version, 9, 8)", kindArgs); err != nil {
+		return nil, err
+	}
+	for _, tc := range []struct{ table, col string }{
+		{"rrset", "version"},
+		{"group_rrset", "version"},
+		{"dropped_rrset", "dropped"},
+		{"dropped_rrset", "version"},
+		{"dropped_group_rrset", "dropped"},
+		{"dropped_group_rrset", "version"},
+	} {
+		q := "SELECT max(" + tc.col + ") FROM " + tc.table + " WHERE " + tc.col + " <> zeroblob(16) GROUP BY substr(" + tc.col + ", 9, 8)"
+		if err := mergeQuery(q, nil); err != nil {
+			return nil, err
+		}
+	}
+	return clocks, nil
+}
+
 // ExportSnapshot streams a consistent snapshot of the entire synchronized store state in chunks
 // bounded well below MaxWireMessageSize (4 MB). It runs inside a single read transaction so all
 // chunks reflect the exact same point in time while never blocking concurrent writes.
 func (s *Store) ExportSnapshot(ctx context.Context, emit func(SnapshotChunk) error) error {
+	_, err := s.exportSnapshot(ctx, 0, false, emit)
+	return err
+}
+
+// ExportSnapshotForProtocol streams a consistent snapshot filtered to items, reserves, and
+// history batches understood by peers speaking maxProtoVersion (specs/008, specs/022, D-0034, D-0070).
+// When maxProtoVersion <= 0, all items and batches are exported without filtering.
+// Legacy KindPermission rows (including deletion tombstones) are always preserved so older peers
+// fail closed when permissions are migrated to KindScopedPermission. It returns omitted=true when
+// at least one item, reserve, or batch was withheld because it requires a newer protocol version.
+func (s *Store) ExportSnapshotForProtocol(ctx context.Context, maxProtoVersion int, emit func(SnapshotChunk) error) (omitted bool, err error) {
+	res, err := s.exportSnapshot(ctx, maxProtoVersion, false, emit)
+	return res.Omitted, err
+}
+
+// ExportSnapshotForProtocolWithClocks behaves like ExportSnapshotForProtocol and additionally
+// computes per-origin protocol-compatible clocks inside the exact same read transaction, so sync
+// peers can deliver newer compatible state behind withheld higher-protocol batches without
+// head-of-line blocking or snapshot resend loops (specs/008, specs/022, D-0034, D-0070).
+func (s *Store) ExportSnapshotForProtocolWithClocks(ctx context.Context, maxProtoVersion int, emit func(SnapshotChunk) error) (ProtocolSnapshotResult, error) {
+	return s.exportSnapshot(ctx, maxProtoVersion, true, emit)
+}
+
+func (s *Store) exportSnapshot(ctx context.Context, maxProtoVersion int, wantClocks bool, emit func(SnapshotChunk) error) (out ProtocolSnapshotResult, err error) {
 	if emit == nil {
-		return fmt.Errorf("%w: emit callback is nil", ErrSnapshot)
+		return ProtocolSnapshotResult{}, fmt.Errorf("%w: emit callback is nil", ErrSnapshot)
 	}
 	budget := s.snapshotBudget
 	if budget <= 0 {
 		budget = snapshotChunkBudget
 	}
-	return s.view(ctx, func(t *txn) error {
+	incompatKinds := incompatibleKindsForProtocol(maxProtoVersion)
+	kindAllowed := func(k Kind) bool {
+		return len(incompatKinds) == 0 || KindMinProtocolVersion(k) <= maxProtoVersion
+	}
+	err = s.view(ctx, func(t *txn) error {
 		var clock Version
 		if _, err := t.get("SELECT last FROM clock", nil, &clock); err != nil {
 			return err
@@ -608,6 +727,81 @@ func (s *Store) ExportSnapshot(ctx context.Context, emit func(SnapshotChunk) err
 		rec, err := received(t)
 		if err != nil {
 			return err
+		}
+		if wantClocks {
+			clocks, err := protocolClocksInTxn(t, incompatKinds)
+			if err != nil {
+				return err
+			}
+			out.Clocks = clocks
+		}
+
+		// When exporting for an older protocol version, cap Received[origin] below the first
+		// incompatible batch sequence — or 0 if ANY incompatible item/reserve's specific batch
+		// version is no longer present in batch (including partial retention pruning!) — so the
+		// peer automatically receives all withheld state via replay or full snapshot once upgraded.
+		var incompatMinSeq map[ServerID]uint64
+		var prunedIncompatOrigin map[ServerID]bool
+		if len(incompatKinds) > 0 {
+			incompatMinSeq = map[ServerID]uint64{}
+			prunedIncompatOrigin = map[ServerID]bool{}
+			presentIncompatBatches := map[Version]struct{}{}
+			placeholders := "?" + strings.Repeat(", ?", len(incompatKinds)-1)
+			kindArgs := make([]any, len(incompatKinds))
+			for i, k := range incompatKinds {
+				kindArgs[i] = string(k)
+			}
+			if err := t.each(
+				`SELECT b.origin, b.seq, b.version FROM batch AS b
+				 WHERE EXISTS (SELECT 1 FROM change AS c WHERE c.version = b.version AND c.kind IN (`+placeholders+`))`,
+				kindArgs,
+				func(scan func(...any) error) error {
+					var orig ServerID
+					var seq uint64
+					var ver Version
+					if err := scan(&orig, &seq, &ver); err != nil {
+						return dbError("export incompatible batches", err)
+					}
+					presentIncompatBatches[ver] = struct{}{}
+					out.Omitted = true
+					if cur, ok := incompatMinSeq[orig]; !ok || seq < cur {
+						incompatMinSeq[orig] = seq
+					}
+					return nil
+				},
+			); err != nil {
+				return err
+			}
+			for orig, minSeq := range incompatMinSeq {
+				if rec[orig] >= minSeq && minSeq > 0 {
+					rec[orig] = minSeq - 1
+				}
+			}
+			bothArgs := append(slices.Clone(kindArgs), kindArgs...)
+			if err := t.each(
+				`SELECT version FROM item WHERE kind IN (`+placeholders+`)
+				 UNION ALL
+				 SELECT version FROM reserve WHERE kind IN (`+placeholders+`)`,
+				bothArgs,
+				func(scan func(...any) error) error {
+					var v Version
+					if err := scan(&v); err != nil {
+						return dbError("export incompatible items", err)
+					}
+					out.Omitted = true
+					if v.Server != 0 {
+						if _, inBatch := presentIncompatBatches[v]; !inBatch {
+							prunedIncompatOrigin[v.Server] = true
+							if rec[v.Server] > 0 {
+								rec[v.Server] = 0
+							}
+						}
+					}
+					return nil
+				},
+			); err != nil {
+				return err
+			}
 		}
 
 		seq := 0
@@ -682,7 +876,11 @@ func (s *Store) ExportSnapshot(ctx context.Context, emit func(SnapshotChunk) err
 				&it.Created.Zone, &it.Created.Account, &it.Floor, &it.OwnerCreated, &it.Newest); err != nil {
 				return dbError("export item", err)
 			}
-			if it.Key.Kind == KindRecordGroup {
+			if !kindAllowed(it.Key.Kind) {
+				out.Omitted = true
+				return nil
+			}
+			if kinds[it.Key.Kind].group {
 				it.Created.Group, it.Created.Zone = it.Created.Zone, Version{}
 			}
 			if it.Key.View != "" {
@@ -797,6 +995,10 @@ func (s *Store) ExportSnapshot(ctx context.Context, emit func(SnapshotChunk) err
 				&res.Created.Zone, &res.Created.Account, &res.Created.Group); err != nil {
 				return dbError("export reserve", err)
 			}
+			if !kindAllowed(res.Key.Kind) {
+				out.Omitted = true
+				return nil
+			}
 			if res.Key.View != "" {
 				if df := defFloors[res.Key.Zone]; !df.IsZero() && res.Created.Zone.Less(df) {
 					return nil
@@ -908,17 +1110,31 @@ func (s *Store) ExportSnapshot(ctx context.Context, emit func(SnapshotChunk) err
 				break
 			}
 			for _, info := range infos {
+				lastVersion = info.Version
+				if len(incompatKinds) > 0 {
+					if prunedIncompatOrigin[info.Origin] {
+						out.Omitted = true
+						continue
+					}
+					if minSeq, ok := incompatMinSeq[info.Origin]; ok && info.Seq >= minSeq {
+						out.Omitted = true
+						continue
+					}
+				}
 				changes, err := s.readChanges(t, info.Version, "TRUE", nil)
 				if err != nil {
 					return err
 				}
 				b := Batch{BatchInfo: info, Changes: changes}
+				if len(incompatKinds) > 0 && BatchMinProtocolVersion(b) > maxProtoVersion {
+					out.Omitted = true
+					continue
+				}
 				est := estimateBatchBytes(b)
 				if err := makeRoom(est); err != nil {
 					return err
 				}
 				pending.Batches = append(pending.Batches, b)
-				lastVersion = info.Version
 			}
 			if len(infos) < exportBatchPageSize {
 				break
@@ -931,6 +1147,7 @@ func (s *Store) ExportSnapshot(ctx context.Context, emit func(SnapshotChunk) err
 		flushedFinal = true
 		return nil
 	})
+	return out, err
 }
 
 func base64Bytes(n int) int {
@@ -1690,7 +1907,7 @@ func (s *Store) importSnapshotIter(ctx context.Context, iter snapshotIter, backu
 		markDefaultChanged := func(k Key) {
 			if k.View == "" && kinds[k.Kind].content {
 				changedDefaultZones[k.Zone] = true
-			} else if kinds[k.Kind].group {
+			} else if kinds[k.Kind].groupContent {
 				changedGroups[k.ID] = true
 			}
 		}
@@ -2461,7 +2678,7 @@ func (s *Store) voidLocalUnderFloor(t *txn, owner Key, newFloor Version, addName
 			return err
 		}
 	case owner.Kind == KindRecordGroup:
-		scope, args = "kind IN ('record-group', 'group-rrset') AND id = ?", []any{owner.ID}
+		scope, args = "kind IN ('record-group', 'group-rrset', 'group-permission') AND id = ?", []any{owner.ID}
 		for _, from := range []string{"group_rrset WHERE", "reserve WHERE kind = 'group-rrset' AND"} {
 			if _, err := t.exec("INSERT OR IGNORE INTO dropped_group_rrset (id, name, type, version, value, group_created, dropped) "+
 				"SELECT id, name, type, version, value, group_created, ?2 FROM "+from+
@@ -2475,6 +2692,10 @@ func (s *Store) voidLocalUnderFloor(t *txn, owner Key, newFloor Version, addName
 		if _, err := t.exec("DELETE FROM group_rrset WHERE id = ? AND group_created < ?", owner.ID, floor); err != nil {
 			return err
 		}
+		// KindGroupPermission stores its group_created lineage in item.zone_created.
+		if _, err := t.exec("DELETE FROM item WHERE kind = 'group-permission' AND id = ? AND zone_created < ?", owner.ID, floor); err != nil {
+			return err
+		}
 		if err := t.each("SELECT DISTINCT name FROM group_rrset WHERE id = ? AND active = 0", []any{owner.ID},
 			func(scan func(...any) error) error {
 				set := Key{Kind: KindGroupRRset, ID: owner.ID}
@@ -2486,7 +2707,7 @@ func (s *Store) voidLocalUnderFloor(t *txn, owner Key, newFloor Version, addName
 		}
 	case owner.View == "":
 		zone := nameKey(owner.Zone)
-		scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission') AND zone = ?", []any{zone}
+		scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission', 'scoped-permission') AND zone = ?", []any{zone}
 		for _, from := range []string{"rrset WHERE", "reserve WHERE kind = 'rrset' AND"} {
 			if _, err := t.exec("INSERT OR IGNORE INTO dropped_rrset (zone, view, name, type, version, value, meta, zone_created, dropped) "+
 				"SELECT zone, view, name, type, version, value, meta, zone_created, ?2 FROM "+from+
@@ -2500,7 +2721,7 @@ func (s *Store) voidLocalUnderFloor(t *txn, owner Key, newFloor Version, addName
 		if _, err := t.exec("DELETE FROM rrset WHERE zone = ? AND zone_created < ?", zone, floor); err != nil {
 			return err
 		}
-		if _, err := t.exec("DELETE FROM item WHERE kind IN ('dnssec-key', 'dnssec', 'tsig-key', 'permission') "+
+		if _, err := t.exec("DELETE FROM item WHERE kind IN ('dnssec-key', 'dnssec', 'tsig-key', 'permission', 'scoped-permission') "+
 			"AND zone = ? AND zone_created < ?", zone, floor); err != nil {
 			return err
 		}
@@ -2534,7 +2755,7 @@ func (s *Store) voidLocalUnderFloor(t *txn, owner Key, newFloor Version, addName
 		}
 	default:
 		zone := nameKey(owner.Zone)
-		scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission') AND zone = ? AND view = ?", []any{zone, owner.View}
+		scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission', 'scoped-permission') AND zone = ? AND view = ?", []any{zone, owner.View}
 		for _, from := range []string{"rrset WHERE", "reserve WHERE kind = 'rrset' AND"} {
 			if _, err := t.exec("INSERT OR IGNORE INTO dropped_rrset (zone, view, name, type, version, value, meta, zone_created, dropped) "+
 				"SELECT zone, view, name, type, version, value, meta, zone_created, ?3 FROM "+from+
@@ -2548,7 +2769,7 @@ func (s *Store) voidLocalUnderFloor(t *txn, owner Key, newFloor Version, addName
 		if _, err := t.exec("DELETE FROM rrset WHERE zone = ? AND view = ? AND zone_created < ?", zone, owner.View, floor); err != nil {
 			return err
 		}
-		if _, err := t.exec("DELETE FROM item WHERE kind IN ('dnssec-key', 'dnssec', 'tsig-key', 'permission') "+
+		if _, err := t.exec("DELETE FROM item WHERE kind IN ('dnssec-key', 'dnssec', 'tsig-key', 'permission', 'scoped-permission') "+
 			"AND zone = ? AND view = ? AND zone_created < ?", zone, owner.View, floor); err != nil {
 			return err
 		}
@@ -2586,7 +2807,7 @@ func (s *Store) loadRowDirect(t *txn, k Key) (*row, error) {
 	_, err := t.get("SELECT version, value, private, private_missing, zone_created, account_created, floor, created, newest FROM item "+
 		"WHERE kind = ? AND zone = ? AND view = ? AND account = ? AND id = ?",
 		k.itemArgs(), &r.version, &r.value, &r.private, &r.missing, &r.on.Zone, &r.on.Account, &r.floor, &r.created, &r.newest)
-	if k.Kind == KindRecordGroup {
+	if kinds[k.Kind].group {
 		r.on.Group, r.on.Zone = r.on.Zone, Version{}
 	}
 	return r, err

@@ -24,6 +24,7 @@ type RecordGroupData struct {
 	Description string `json:"description,omitempty"`
 	Disabled    bool   `json:"disabled,omitempty"`
 	AllowApexNS bool   `json:"allow_apex_ns,omitempty"`
+	TenantID    string `json:"tenant_id,omitempty"`
 }
 
 // ParseRecordGroupData decodes the JSON object value of a KindRecordGroup item.
@@ -83,6 +84,15 @@ func mergeRecordGroupDataJSON(raw []byte, cur RecordGroupData) (json.RawMessage,
 		obj["allow_apex_ns"] = json.RawMessage("true")
 	} else {
 		delete(obj, "allow_apex_ns")
+	}
+	if cur.TenantID != "" {
+		b, err := encodeCompactNoEscape(cur.TenantID)
+		if err != nil {
+			return nil, err
+		}
+		obj["tenant_id"] = b
+	} else {
+		delete(obj, "tenant_id")
 	}
 	if len(obj) == 0 {
 		return json.RawMessage(`{}`), nil
@@ -178,11 +188,14 @@ func filterResultByCanSeeZone(res *Result, canSee func(dns.Name) bool) {
 	}
 }
 
-// ValidateRecordGroupData validates RecordGroupData fields on local writes (specs/021 §1).
+// ValidateRecordGroupData validates RecordGroupData fields on local writes (specs/021 §1, specs/022 §2).
 func ValidateRecordGroupData(d RecordGroupData) error {
 	if len(d.Description) > MaxRecordGroupDescriptionLen || !utf8.ValidString(d.Description) ||
 		strings.IndexFunc(d.Description, unicode.IsControl) >= 0 {
 		return fmt.Errorf("description must be valid UTF-8 up to %d bytes without control characters: %w", MaxRecordGroupDescriptionLen, ErrInvalidInput)
+	}
+	if d.TenantID != "" && !ValidTenantSlug(d.TenantID) {
+		return fmt.Errorf("invalid tenant_id %q: %w", d.TenantID, ErrInvalidInput)
 	}
 	return nil
 }
@@ -192,7 +205,7 @@ func EncodeRecordGroupData(d RecordGroupData) (json.RawMessage, error) {
 	if err := ValidateRecordGroupData(d); err != nil {
 		return nil, err
 	}
-	if d.Description == "" && !d.Disabled && !d.AllowApexNS {
+	if d.Description == "" && !d.Disabled && !d.AllowApexNS && d.TenantID == "" {
 		return json.RawMessage(`{}`), nil
 	}
 	var buf bytes.Buffer
@@ -528,6 +541,7 @@ type RecordGroupInfo struct {
 	Description string
 	Disabled    bool
 	AllowApexNS bool
+	TenantID    string
 	Version     Version
 	Newest      Version
 	Floor       Version
@@ -552,6 +566,7 @@ func (g *recordGroupCopy) info(zonesCount int) RecordGroupInfo {
 		Description: g.data.Description,
 		Disabled:    g.data.Disabled,
 		AllowApexNS: g.data.AllowApexNS,
+		TenantID:    g.data.TenantID,
 		Version:     g.version,
 		Newest:      g.newest,
 		Floor:       g.floor,
@@ -839,7 +854,7 @@ func (s *Store) GroupRRsets(ctx context.Context, group, search string, typ dns.T
 	return out, nil
 }
 
-// CreateRecordGroupRequest creates a new Record Group (specs/021 §1).
+// CreateRecordGroupRequest creates a new Record Group (specs/021 §1, specs/022 §2).
 type CreateRecordGroupRequest struct {
 	Author      string
 	Source      Source
@@ -847,6 +862,7 @@ type CreateRecordGroupRequest struct {
 	Description string
 	Disabled    bool
 	AllowApexNS bool
+	TenantID    string
 	Allowed     func(context.Context) error
 }
 
@@ -859,6 +875,7 @@ func (s *Store) CreateRecordGroup(ctx context.Context, req CreateRecordGroupRequ
 		Description: req.Description,
 		Disabled:    req.Disabled,
 		AllowApexNS: req.AllowApexNS,
+		TenantID:    req.TenantID,
 	})
 	if err != nil {
 		return Result{}, err
@@ -887,6 +904,8 @@ type UpdateRecordGroupRequest struct {
 	Disabled       bool
 	SetAllowApexNS bool
 	AllowApexNS    bool
+	SetTenantID    bool
+	TenantID       string
 	Allowed        func(context.Context) error
 	CanSeeZone     func(dns.Name) bool
 }
@@ -919,6 +938,9 @@ func (s *Store) UpdateRecordGroup(ctx context.Context, req UpdateRecordGroupRequ
 		}
 		if req.SetAllowApexNS {
 			cur.AllowApexNS = req.AllowApexNS
+		}
+		if req.SetTenantID {
+			cur.TenantID = req.TenantID
 		}
 		encoded, err := mergeRecordGroupDataJSON(r.value, cur)
 		if err != nil {
@@ -1912,14 +1934,52 @@ type EffectiveRRset struct {
 	Supersedes     []dns.Type
 }
 
+// EffectiveRRsetOptions controls inheritance and multi-tenant view/group visibility
+// when listing effective RRsets of a zone or named view (specs/021, specs/022 §1.B, D-0070).
+type EffectiveRRsetOptions struct {
+	// IncludeInherited includes RRsets inherited from attached Record Groups, default view
+	// (when IncludeDefaultView is true), and legacy template/alias sources.
+	IncludeInherited bool
+	// IncludeDefaultView controls whether a named view (zoneKey.View != "") may include
+	// RRsets inherited from the default view (LayerZoneOwn, LayerZoneGroup, LayerTemplate).
+	// When false (caller has role "none" on @default per specs/022 §1.B), NO records from
+	// the default view, default-view groups, or default-view template are ever included.
+	IncludeDefaultView bool
+	// CanSeeGroup, when non-nil, filters which attached Record Groups are visible to the
+	// caller. Groups for which CanSeeGroup returns false are omitted from inherited results.
+	CanSeeGroup func(group string) bool
+}
+
 // ZoneEffectiveRRsets returns the direct RRsets of zoneKey (a default zone or named view) and,
 // when includeInherited is true, also all RRsets inherited from attached Record Groups and any
 // legacy template, annotated with origin, source_group, merged_from, and overridden status.
 // Composed entries are computed on demand without retaining per-zone entry slices in RAM (RNF-01).
 func (s *Store) ZoneEffectiveRRsets(ctx context.Context, zoneKey Key, includeInherited bool) ([]EffectiveRRset, error) {
+	return s.ZoneEffectiveRRsetsWithOptions(ctx, zoneKey, EffectiveRRsetOptions{
+		IncludeInherited:   includeInherited,
+		IncludeDefaultView: true,
+	})
+}
+
+// ZoneEffectiveRRsetsWithOptions returns the effective RRsets of zoneKey subject to opts,
+// enforcing strict named-view isolation when opts.IncludeDefaultView is false (specs/022 §1.B)
+// and Record Group visibility filtering when opts.CanSeeGroup is non-nil.
+func (s *Store) ZoneEffectiveRRsetsWithOptions(ctx context.Context, zoneKey Key, opts EffectiveRRsetOptions) ([]EffectiveRRset, error) {
 	zoneKey = zoneKey.normalized()
 	if _, err := zoneKey.check(); err != nil || zoneKey.Kind != KindZone {
 		return nil, errors.Join(ErrKind, err)
+	}
+	filterVisibleGroups := func(names []string) []string {
+		if opts.CanSeeGroup == nil || len(names) == 0 {
+			return names
+		}
+		visible := make([]string, 0, len(names))
+		for _, g := range names {
+			if opts.CanSeeGroup(g) {
+				visible = append(visible, g)
+			}
+		}
+		return visible
 	}
 	var out []EffectiveRRset
 	err := s.view(ctx, func(t *txn) error {
@@ -2052,7 +2112,7 @@ func (s *Store) ZoneEffectiveRRsets(ctx context.Context, zoneKey Key, includeInh
 			return e
 		}
 
-		if !includeInherited {
+		if !opts.IncludeInherited {
 			for _, rr := range targetSets {
 				id := SetID{Name: rr.Name.Lower(), Type: rr.Type}
 				out = append(out, makeDirectEntry(targetByID[id], false))
@@ -2064,7 +2124,7 @@ func (s *Store) ZoneEffectiveRRsets(ctx context.Context, zoneKey Key, includeInh
 			return nil
 		}
 
-		// includeInherited == true: compose full layers on demand.
+		// opts.IncludeInherited == true: compose layers on demand respecting view/group visibility.
 		var groups map[string]*recordGroupCopy
 		var allZones map[Key]*zoneCopy
 		if copies != nil {
@@ -2103,7 +2163,8 @@ func (s *Store) ZoneEffectiveRRsets(ctx context.Context, zoneKey Key, includeInh
 				sortEffectiveRRsets(out)
 				return nil
 			}
-			layers = buildDefaultZoneLayers(zoneKey.Zone, targetSets, targetMeta, dedupKeepOrder(defZD.RecordGroups), defZD.Template, allZones, groups, serial)
+			visibleZoneGroups := filterVisibleGroups(dedupKeepOrder(defZD.RecordGroups))
+			layers = buildDefaultZoneLayers(zoneKey.Zone, targetSets, targetMeta, visibleZoneGroups, defZD.Template, allZones, groups, serial)
 			zoneByID = targetByID
 		} else {
 			var viewDataBytes []byte
@@ -2116,17 +2177,31 @@ func (s *Store) ZoneEffectiveRRsets(ctx context.Context, zoneKey Key, includeInh
 			if verr != nil {
 				return verr
 			}
-			zSets, zMeta, zByID, _, err := readDirect(ZoneKey(zoneKey.Zone))
-			if err != nil {
-				return err
+			visibleViewGroups := filterVisibleGroups(dedupKeepOrder(vd.RecordGroups))
+			if !opts.IncludeDefaultView {
+				// Strict view isolation (specs/022 §1.B): never expose default-view own records,
+				// default-view Record Groups, or default-view templates when @default == none.
+				layers = make([]dns.CompositionLayer, 0, 1+len(visibleViewGroups))
+				layers = append(layers, buildDirectLayer(dns.LayerViewOwn, zoneKey.Zone, targetSets, targetMeta, 0))
+				for _, gName := range visibleViewGroups {
+					if g := groups[gName]; g != nil {
+						layers = append(layers, buildGroupLayer(dns.LayerViewGroup, g))
+					}
+				}
+			} else {
+				zSets, zMeta, zByID, _, err := readDirect(ZoneKey(zoneKey.Zone))
+				if err != nil {
+					return err
+				}
+				zoneByID = zByID
+				visibleZoneGroups := filterVisibleGroups(dedupKeepOrder(defZD.RecordGroups))
+				layers = buildNamedViewLayers(
+					zoneKey.Zone,
+					targetSets, targetMeta, visibleViewGroups,
+					zSets, zMeta, visibleZoneGroups,
+					defZD.Template, allZones, groups, serial,
+				)
 			}
-			zoneByID = zByID
-			layers = buildNamedViewLayers(
-				zoneKey.Zone,
-				targetSets, targetMeta, dedupKeepOrder(vd.RecordGroups),
-				zSets, zMeta, dedupKeepOrder(defZD.RecordGroups),
-				defZD.Template, allZones, groups, serial,
-			)
 		}
 
 		composed := dns.ComposeZoneLayers(zoneKey.Zone, layers)

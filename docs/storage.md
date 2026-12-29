@@ -66,7 +66,17 @@ of it always fits. All of a batch is written, or nothing. Each item has a versio
 [view](views.md)), a set of records with the same name and type (per view, together with its optional `disabled`,
 `comment`, `expires_at`, `auto_hints`, `weights` and `override_groups` metadata), a reusable record group
 (`record-group`, schema version 10) and its relative record sets (`group-rrset` in `group_rrset`, with deleted-group
-history in `dropped_group_rrset` and `group_created` lineage), an account, a permission, a token, a key, a server.
+history in `dropped_group_rrset` and `group_created` lineage), an account, a permission (`permission`), a granular
+zone/view permission (`scoped-permission`, with view rules inside its JSON payload and both zone and account owners),
+a record-group permission (`group-permission`, owned by both its account and record group — storing its `group_created`
+lineage in `item.zone_created` so deleting or recreating either owner voids it automatically), a tenant (`tenant`,
+keyed by slug `^[a-z0-9][a-z0-9_-]{0,62}$`), a tenant membership (`tenant-member`, owned by its account), a token, a
+key, a server. Primary zones (`ZoneData`) and record groups (`RecordGroupData`) also carry an additive optional
+`tenant_id` slug (`D-0034`), with lock-free in-memory resource quota counting (`TenantResourceCounts`) and per-view
+own-RRset counting (`ZoneViewRRsetCount`). For named views where the caller has no access to `@default`,
+`ZoneEffectiveRRsetsWithOptions` (`IncludeDefaultView: false`, optional `CanSeeGroup`) composes strictly the view's own
+RRsets and visible view-attached groups without leaking default-view records, groups, or templates, and
+`HistoryQuery.AllowedView` filters individual changes and completely omits batches with zero visible changes.
 Because per-RRset metadata lives on its own `KindRRset` item (`rrset.meta`, schema version 8) rather than inside
 `KindZone`, concurrent edits to different records or zone options never overwrite each other, record edits never change
 `Zone.version`, batches and zone imports keep the full 1000-RRset capacity, zones with thousands of annotated records

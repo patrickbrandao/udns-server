@@ -248,6 +248,7 @@ type ZoneData struct {
 	CatalogMembers  []CatalogMember      `json:"catalog_members,omitempty"`
 	CatalogCOO      string               `json:"catalog_coo,omitempty"`
 	RecordGroups    []string             `json:"record_groups,omitempty"`
+	TenantID        string               `json:"tenant_id,omitempty"`
 }
 
 // ParseZoneData decodes the JSON value of a KindZone item. Unknown fields are ignored
@@ -288,7 +289,7 @@ func EncodeZoneData(z ZoneData) json.RawMessage {
 		clean.AliasOf == "" && clean.AutoPTR == nil && clean.Template == "" && !clean.ECSEnabled &&
 		clean.ConfineToZone == nil && clean.ReportChannel == nil &&
 		clean.Kind == "" && clean.Transfer == nil && len(clean.CatalogMembers) == 0 && clean.CatalogCOO == "" &&
-		len(clean.RecordGroups) == 0 {
+		len(clean.RecordGroups) == 0 && clean.TenantID == "" {
 		return json.RawMessage(`{}`)
 	}
 	b, err := json.Marshal(clean)
@@ -313,6 +314,7 @@ type zoneHead struct {
 	kind                            ZoneKind
 	ownerCatalog                    string
 	catalogUID                      string
+	tenantID                        string
 	rawValue                        string
 }
 
@@ -327,6 +329,7 @@ func headFromZoneData(version, newest, floor, created Version, value []byte) zon
 		disabled:        zd.Disabled,
 		ecsEnabled:      zd.ECSEnabled,
 		kind:            NormalizeZoneKind(zd.Kind),
+		tenantID:        zd.TenantID,
 		rawValue:        string(value),
 	}
 	if zd.Transfer != nil {
@@ -419,13 +422,14 @@ type ZoneInfo struct {
 	// CatalogMembers and CatalogCOO hold RFC 9432 v2 Producer metadata when Kind == ZoneKindCatalog.
 	CatalogMembers []CatalogMember
 	CatalogCOO     string
-	// Disabled, AliasOf, Template, AutoPTR, RecordGroups, and GroupWarnings hold F10/F11/F18 synchronized zone metadata.
+	// Disabled, AliasOf, Template, AutoPTR, RecordGroups, GroupWarnings, and TenantID hold F10/F11/F18/F19 synchronized zone metadata.
 	Disabled      bool
 	AliasOf       string
 	Template      string
 	AutoPTR       *AutoPTRConfig
 	RecordGroups  []string
 	GroupWarnings []dns.CompositionWarning
+	TenantID      string
 
 	copy *zoneCopy
 }
@@ -482,19 +486,93 @@ func (c *zoneCopy) info(zone dns.Name, now time.Time) ZoneInfo {
 		AutoPTR:         cloneAutoPTRConfig(zd.AutoPTR),
 		RecordGroups:    slices.Clone(c.recordGroups),
 		GroupWarnings:   slices.Clone(c.groupWarnings),
+		TenantID:        zd.TenantID,
 		copy:            c,
 	}
+	i.Sets, i.Inactive = c.ownRRsetCounts()
+	return i
+}
+
+// ownRRsetCounts returns the total own RRsets (active + disabled + inactive) and inactive count
+// stored directly in this zone or named view (never counting inherited records).
+func (c *zoneCopy) ownRRsetCounts() (sets, inactive int) {
 	for j := range c.marked {
 		if !c.marked[j].active {
-			i.Inactive++
+			inactive++
 		}
 	}
-	if c.isView || c.hasOwnSets {
-		i.Sets = len(c.ownSets) + len(c.disabled) + i.Inactive
-	} else if c.zone != nil {
-		i.Sets = c.zone.NumSets() + len(c.disabled) + i.Inactive
+	switch {
+	case c.isView || c.hasOwnSets:
+		sets = len(c.ownSets) + len(c.disabled) + inactive
+	case c.zone != nil:
+		sets = c.zone.NumSets() + len(c.disabled) + inactive
+	default:
+		sets = inactive
 	}
-	return i
+	return sets, inactive
+}
+
+// ZoneViewRRsetCount returns the number of direct own RRsets stored in zoneKey (either a
+// named view or a default zone), without reading the database and without counting inherited
+// records from the default view, Record Groups, or templates (specs/022 §1.B, D-0070).
+func (s *Store) ZoneViewRRsetCount(zoneKey Key) int {
+	zoneKey = zoneKey.normalized()
+	if zoneKey.Kind != KindZone {
+		return 0
+	}
+	c := s.copies.Load()
+	if c == nil {
+		return 0
+	}
+	if zoneKey.View != "" {
+		def := c.zones[ZoneKey(zoneKey.Zone)]
+		if def == nil || NormalizeZoneKind(def.head.kind) != ZoneKindPrimary {
+			return 0
+		}
+	}
+	zc := c.zones[zoneKey]
+	if zc == nil {
+		return 0
+	}
+	sets, _ := zc.ownRRsetCounts()
+	return sets
+}
+
+// TenantResourceCounts returns the in-memory counts of default zones, direct RRsets (across
+// the tenant's default zones, their named views, and the tenant's Record Groups), and Record
+// Groups belonging to tenantSlug in O(Z + G) without querying SQLite (specs/022 §2, D-0070).
+func (s *Store) TenantResourceCounts(tenantSlug string) (zones, rrsets, groups int) {
+	if tenantSlug == "" {
+		return 0, 0, 0
+	}
+	c := s.copies.Load()
+	if c == nil {
+		return 0, 0, 0
+	}
+	for k, zc := range c.zones {
+		if k.View == "" {
+			if zc.head.tenantID != tenantSlug {
+				continue
+			}
+			zones++
+			sets, _ := zc.ownRRsetCounts()
+			rrsets += sets
+			continue
+		}
+		def := c.zones[ZoneKey(k.Zone)]
+		if def == nil || def.head.tenantID != tenantSlug || NormalizeZoneKind(def.head.kind) != ZoneKindPrimary {
+			continue
+		}
+		sets, _ := zc.ownRRsetCounts()
+		rrsets += sets
+	}
+	for _, g := range c.groups {
+		if g.data.TenantID == tenantSlug {
+			groups++
+			rrsets += g.totalSets
+		}
+	}
+	return zones, rrsets, groups
 }
 
 // ZoneInfo returns a zone, and whether it exists. It does not read the database.

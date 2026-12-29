@@ -199,8 +199,33 @@ Step 2→3 and Step 4→5 transitions pause with an `incompatible_version` warni
 peers are upgraded.
 
 Record group fields on the wire (`creations.group`, snapshot `group_rrsets` and `dropped_group_rrsets`,
-`record_groups` in zone/view metadata, and `override_groups` in RRset metadata) are strictly additive and omitted when
-empty, preserving wire compatibility with peers running the previous minor release during rolling upgrades.
+`record_groups` in zone/view metadata, and `override_groups` in RRset metadata) and additive `tenant_id` fields on
+zones and record groups are strictly additive and omitted when empty, preserving wire compatibility with peers running
+the previous minor release during rolling upgrades.
+
+Multi-tenant item kinds (`scoped-permission`, `group-permission`, `tenant`, and `tenant-member`) require wire protocol
+version `3` (`ProtocolVersion = 3`, `PreviousProtocolVersion = 2`, `D-0034`, `D-0070`). During a rolling upgrade from
+`v0.15.0` (protocol `2`) to `v0.16.0` (protocol `3`), synchronization operates **fail-closed**:
+
+- All protocol-`2` batches — including zones, records, record groups, and `OpDelete` revocations of legacy
+  `KindPermission` — replicate immediately in both directions, so an older node immediately revokes open permissions
+  when an account transitions to `KindScopedPermission` (answering `404` fail-closed).
+- Any batch containing a protocol-`3` item (`BatchMinProtocolVersion(b) > peerProtoVersion`) is withheld for that
+  origin on the older peer without dropping the connection or recording `invalid_batches`, preserving `origin.have`
+  contiguity and exposing an `incompatible_version` operational warning on that peer and in `GET /api/v1/status`.
+- To prevent head-of-line blocking behind a withheld protocol-`3` batch — including when an `OpDelete KindPermission`
+  or DNS edit occurs after a protocol-`3` batch, or inside a mixed batch alongside `KindScopedPermission` — the sender
+  tracks the newest protocol-`2`-compatible per-origin version (`Store.ProtocolClocks` /
+  `Store.ExportSnapshotForProtocolWithClocks`) and streams a single protocol-filtered snapshot whenever a held origin
+  advances with protocol-`2`-visible state, without looping on idle ticks or subsequent protocol-`3`-only writes.
+- Full snapshots sent to a protocol-`2` peer (`ExportSnapshotForProtocol` / `ExportSnapshotForProtocolWithClocks`) omit
+  protocol-`3` items, reserves, and batches while preserving `KindPermission` deletion tombstones. `Received[origin]` is
+  capped below the first withheld sequence — or to `0` whenever any withheld protocol-`3` item or reserve no longer has
+  its specific batch row in `batch` (including after partial retention pruning) — so an upgraded peer never loses
+  withheld state permanently.
+- As soon as the peer is upgraded to `v0.16.0` and negotiates protocol `3`, the `incompatible_version` warning clears
+  automatically and all withheld multi-tenant items and batches replicate (or trigger a full protocol-`3` snapshot when
+  earlier batches were pruned) until full convergence.
 
 ## Limits
 

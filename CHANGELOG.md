@@ -5,6 +5,33 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+### Added
+
+- **Add F19 multi-tenancy storage kinds, strict view/history isolation, backup support, and fail-closed P2P sync (`internal/store`, `internal/sync`, `internal/backup`, `docs/storage.md`, `docs/sync.md`):**
+  (1) added four versioned synchronized item kinds in the existing `item` table without a new SQLite migration:
+  `KindScopedPermission` (`scoped-permission`, owned by zone and account, forbidding non-empty `Key.View`),
+  `KindGroupPermission` (`group-permission`, owned by account and record group, mapping `group_created` to
+  `item.zone_created` so deleting or recreating either owner voids it across live edits, HLC reserves, snapshots, and
+  retention), `KindTenant` (`tenant`, validated by `ValidTenantSlug` `^[a-z0-9][a-z0-9_-]{0,62}$`), and
+  `KindTenantMember` (`tenant-member`, owned by account), with key constructors (`ScopedPermissionKey`,
+  `GroupPermissionKey`, `TenantKey`, `TenantMemberKey`) and strict UTF-8 JSON object / no-`Private` validation;
+  (2) added additive `TenantID` (`tenant_id,omitempty`, `D-0034`) to `ZoneData`/`ZoneInfo`/`ZoneOptionsChange` and
+  `RecordGroupData`/`RecordGroupInfo`/`CreateRecordGroupRequest`/`UpdateRecordGroupRequest` preserving unknown JSON
+  keys, plus lock-free in-memory `TenantResourceCounts` and `ZoneViewRRsetCount`;
+  (3) added `EffectiveRRsetOptions` and `ZoneEffectiveRRsetsWithOptions` enforcing strict named-view isolation when
+  `IncludeDefaultView == false` (never leaking default-view records, default-view groups, or templates) and optional
+  `CanSeeGroup` filtering, while keeping `ZoneEffectiveRRsets` retrocompatible;
+  (4) added `HistoryQuery.AllowedView` filtering per-change views across all views of a zone and omitting empty batches
+  completely while paginating until `Limit` visible batches are collected;
+  (5) bumped P2P sync wire protocol to `ProtocolVersion = 3` (`PreviousProtocolVersion = 2`, `D-0034`, `D-0070`) with
+  `KindMinProtocolVersion`, `BatchMinProtocolVersion`, `ProtocolClocks`, and `ExportSnapshotForProtocol` /
+  `ExportSnapshotForProtocolWithClocks` so `v0.15.0` (`v2`) peers apply legacy `KindPermission` revocations and DNS
+  edits immediately (fail-closed, even behind or inside a mixed `v3` batch via loop-free filtered snapshots) while
+  withholding `v3` multi-tenant batches/items with an `incompatible_version` warning, zero `invalid_batches`, and
+  partial-pruning-safe `Received` capping until upgrade, then converging automatically on `v3`;
+  (6) added full `Create`/`Verify`/`RestoreNewGroup` support (`VerifyResult.Tenants`) and regression tests in
+  `internal/backup` (task `116`).
+
 ## [0.15.0] - 2026-12-29
 
 ### Added

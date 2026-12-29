@@ -819,7 +819,7 @@ func deleteOwnerPreFloorReserves(t *txn, kind Kind, zone []byte, view, account, 
 		}
 		return execRowsAffected(t, "DELETE FROM reserve WHERE zone = ? AND view = ? AND zone_created < ?", zone, view, floor.bytes())
 	case KindRecordGroup:
-		return execRowsAffected(t, "DELETE FROM reserve WHERE id = ? AND kind IN ('record-group', 'group-rrset') AND group_created < ?", id, floor.bytes())
+		return execRowsAffected(t, "DELETE FROM reserve WHERE id = ? AND kind IN ('record-group', 'group-rrset', 'group-permission') AND group_created < ?", id, floor.bytes())
 	default:
 		return execRowsAffected(t, "DELETE FROM reserve WHERE account = ? AND account_created < ?", account, floor.bytes())
 	}
@@ -1068,8 +1068,15 @@ func (s *Store) hasFutureOwnerData(t *txn, kind Kind, zone []byte, view, account
 		); err != nil || found {
 			return found, err
 		}
+		// KindGroupPermission stores its group_created lineage in item.zone_created.
+		if found, err := t.get(
+			`SELECT 1 FROM item WHERE kind = 'group-permission' AND id = ? AND zone_created >= ? AND zone_created <> zeroblob(16) LIMIT 1`,
+			[]any{id, floorBytes}, new(int),
+		); err != nil || found {
+			return found, err
+		}
 		return t.get(
-			`SELECT 1 FROM reserve WHERE id = ? AND kind IN ('record-group', 'group-rrset') AND group_created >= ? AND group_created <> zeroblob(16) LIMIT 1`,
+			`SELECT 1 FROM reserve WHERE id = ? AND kind IN ('record-group', 'group-rrset', 'group-permission') AND group_created >= ? AND group_created <> zeroblob(16) LIMIT 1`,
 			[]any{id, floorBytes}, new(int),
 		)
 	}
@@ -1201,7 +1208,7 @@ func inspectBatchChanges(t *txn, version Version) (remaining int, hasZoneHistory
 			return err
 		}
 		remaining++
-		if kinds[kind].content || kinds[kind].group {
+		if kinds[kind].content || kinds[kind].groupContent {
 			hasZoneHistory = true
 		}
 		return nil

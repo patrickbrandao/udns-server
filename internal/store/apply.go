@@ -154,7 +154,7 @@ func (s *Store) ApplyBatches(ctx context.Context, batches []Batch) ([]Result, er
 			for _, c := range prepared[i] {
 				if kinds[c.Key.Kind].content {
 					lastZoneBatch[c.Key.zoneKey()] = i
-				} else if kinds[c.Key.Kind].group {
+				} else if kinds[c.Key.Kind].groupContent {
 					lastGroupBatch[c.Key.ID] = i
 				}
 			}
@@ -446,8 +446,9 @@ func (a *applier) load(k Key) (*row, error) {
 	_, err := a.t.get("SELECT version, value, private, private_missing, zone_created, account_created, floor, created, newest FROM item "+
 		"WHERE kind = ? AND zone = ? AND view = ? AND account = ? AND id = ?",
 		k.itemArgs(), &r.version, &r.value, &r.private, &r.missing, &r.on.Zone, &r.on.Account, &r.floor, &r.created, &r.newest)
-	if k.Kind == KindRecordGroup {
-		// KindRecordGroup has no zone lineage; its own group_created lineage is stored in item.zone_created.
+	if kinds[k.Kind].group {
+		// Group-scoped items in table item (KindRecordGroup, KindGroupPermission) have no zone lineage;
+		// their group_created lineage is stored in item.zone_created.
 		r.on.Group, r.on.Zone = r.on.Zone, Version{}
 	}
 	if kinds[k.Kind].owner {
@@ -602,7 +603,7 @@ func (a *applier) touchZone(k Key) error {
 
 // touchGroup counts the batch for the newest version of the record group, also when the change itself loses.
 func (a *applier) touchGroup(k Key) error {
-	if !kinds[k.Kind].group {
+	if !kinds[k.Kind].groupContent {
 		return nil
 	}
 	grp, err := a.load(k.groupKey())
@@ -877,12 +878,12 @@ func (a *applier) void(k Key) error {
 	switch k.Kind {
 	case KindZone:
 		if k.View == "" {
-			scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission') AND zone = ?", []any{nameKey(k.Zone)}
+			scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission', 'scoped-permission') AND zone = ?", []any{nameKey(k.Zone)}
 		} else {
-			scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission') AND zone = ? AND view = ?", []any{nameKey(k.Zone), k.View}
+			scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission', 'scoped-permission') AND zone = ? AND view = ?", []any{nameKey(k.Zone), k.View}
 		}
 	case KindRecordGroup:
-		scope, args = "kind IN ('record-group', 'group-rrset') AND id = ?", []any{k.ID}
+		scope, args = "kind IN ('record-group', 'group-rrset', 'group-permission') AND id = ?", []any{k.ID}
 	}
 	full, err := a.reserved(scope, args, a.maxReserve)
 	if err != nil {
@@ -908,6 +909,10 @@ func (a *applier) void(k Key) error {
 				return err
 			}
 			if _, err := a.t.exec("DELETE FROM group_rrset WHERE id = ? AND group_created < ?", k.ID, floor); err != nil {
+				return err
+			}
+			// KindGroupPermission stores its group_created lineage in item.zone_created.
+			if _, err := a.t.exec("DELETE FROM item WHERE kind = 'group-permission' AND id = ? AND zone_created < ?", k.ID, floor); err != nil {
 				return err
 			}
 			err := a.t.each("SELECT DISTINCT name FROM group_rrset WHERE id = ? AND active = 0", []any{k.ID},
@@ -937,7 +942,7 @@ func (a *applier) void(k Key) error {
 		}
 		_, _ = a.t.exec("DELETE FROM reserve WHERE "+scope+" AND zone_created < ?", zone, floor)
 		_, _ = a.t.exec("DELETE FROM rrset WHERE zone = ? AND zone_created < ?", zone, floor)
-		if _, err := a.t.exec("DELETE FROM item WHERE kind IN ('dnssec-key', 'dnssec', 'tsig-key', 'permission') "+
+		if _, err := a.t.exec("DELETE FROM item WHERE kind IN ('dnssec-key', 'dnssec', 'tsig-key', 'permission', 'scoped-permission') "+
 			"AND zone = ? AND zone_created < ?", zone, floor); err != nil {
 			return err
 		}
@@ -968,7 +973,7 @@ func (a *applier) void(k Key) error {
 		}
 		_, _ = a.t.exec("DELETE FROM reserve WHERE "+scope+" AND zone_created < ?", zone, k.View, floor)
 		_, _ = a.t.exec("DELETE FROM rrset WHERE zone = ? AND view = ? AND zone_created < ?", zone, k.View, floor)
-		if _, err := a.t.exec("DELETE FROM item WHERE kind IN ('dnssec-key', 'dnssec', 'tsig-key', 'permission') "+
+		if _, err := a.t.exec("DELETE FROM item WHERE kind IN ('dnssec-key', 'dnssec', 'tsig-key', 'permission', 'scoped-permission') "+
 			"AND zone = ? AND view = ? AND zone_created < ?", zone, k.View, floor); err != nil {
 			return err
 		}
@@ -1182,8 +1187,9 @@ func (a *applier) put(k Key, r *row) error {
 		return err
 	}
 	zoneCreated := r.on.Zone
-	if k.Kind == KindRecordGroup {
-		// KindRecordGroup has no zone lineage; store its own group_created lineage in item.zone_created.
+	if kinds[k.Kind].group {
+		// Group-scoped items in table item (KindRecordGroup, KindGroupPermission) have no zone lineage;
+		// store their group_created lineage in item.zone_created.
 		zoneCreated = r.on.Group
 	}
 	_, err := a.t.exec("INSERT INTO item (kind, zone, view, account, id, version, value, private, private_missing, "+

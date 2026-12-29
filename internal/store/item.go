@@ -21,17 +21,21 @@ type Kind string
 
 // Kinds of items, with the fields of Key that identify each one.
 const (
-	KindZone        Kind = "zone"         // Zone, View
-	KindRRset       Kind = "rrset"        // Zone, View, Name, Type
-	KindDNSSECKey   Kind = "dnssec-key"   // Zone, View, ID
-	KindDNSSEC      Kind = "dnssec"       // Zone, View, ID: what is wanted of DNSSEC in the zone; see Store.ChangeDNSSEC
-	KindTSIGKey     Kind = "tsig-key"     // Zone, View, Account (who created it), ID
-	KindPermission  Kind = "permission"   // Zone, View, Account
-	KindAccount     Kind = "account"      // Account
-	KindToken       Kind = "token"        // Account, ID
-	KindServer      Kind = "server"       // ID
-	KindRecordGroup Kind = "record-group" // ID (group name, specs/021)
-	KindGroupRRset  Kind = "group-rrset"  // ID (group name), Name (relative owner), Type (specs/021)
+	KindZone             Kind = "zone"              // Zone, View
+	KindRRset            Kind = "rrset"             // Zone, View, Name, Type
+	KindDNSSECKey        Kind = "dnssec-key"        // Zone, View, ID
+	KindDNSSEC           Kind = "dnssec"            // Zone, View, ID: what is wanted of DNSSEC in the zone; see Store.ChangeDNSSEC
+	KindTSIGKey          Kind = "tsig-key"          // Zone, View, Account (who created it), ID
+	KindPermission       Kind = "permission"        // Zone, View, Account
+	KindScopedPermission Kind = "scoped-permission" // Zone, Account (views live inside JSON payload; View == "", specs/022)
+	KindAccount          Kind = "account"           // Account
+	KindToken            Kind = "token"             // Account, ID
+	KindServer           Kind = "server"            // ID
+	KindRecordGroup      Kind = "record-group"      // ID (group name, specs/021)
+	KindGroupRRset       Kind = "group-rrset"       // ID (group name), Name (relative owner), Type (specs/021)
+	KindGroupPermission  Kind = "group-permission"  // Account, ID (group name, specs/022)
+	KindTenant           Kind = "tenant"            // ID (tenant slug, specs/022)
+	KindTenantMember     Kind = "tenant-member"     // Account, ID (tenant slug, specs/022)
 )
 
 // kindFields says which fields of Key a kind has, and what else is particular to it.
@@ -41,23 +45,52 @@ type kindFields struct {
 	owner bool
 	// content: it changes what the zone answers, and so its serial.
 	content bool
+	// groupContent: it changes what a record group answers, and so its newest version and linked zones.
+	groupContent bool
 	// private: it may have a private part. If a later version gave one to another kind, the servers of
 	// the version before would refuse its batches.
 	private bool
 }
 
 var kinds = map[Kind]kindFields{
-	KindZone:        {zone: true, owner: true, content: true},
-	KindRRset:       {zone: true, content: true},
-	KindDNSSECKey:   {zone: true, id: true, content: true, private: true},
-	KindDNSSEC:      {zone: true, id: true, content: true},
-	KindTSIGKey:     {zone: true, account: true, id: true, private: true},
-	KindPermission:  {zone: true, account: true},
-	KindAccount:     {account: true, owner: true, private: true},
-	KindToken:       {account: true, id: true, private: true},
-	KindServer:      {id: true},
-	KindRecordGroup: {id: true, group: true, owner: true},
-	KindGroupRRset:  {id: true, group: true},
+	KindZone:             {zone: true, owner: true, content: true},
+	KindRRset:            {zone: true, content: true},
+	KindDNSSECKey:        {zone: true, id: true, content: true, private: true},
+	KindDNSSEC:           {zone: true, id: true, content: true},
+	KindTSIGKey:          {zone: true, account: true, id: true, private: true},
+	KindPermission:       {zone: true, account: true},
+	KindScopedPermission: {zone: true, account: true},
+	KindAccount:          {account: true, owner: true, private: true},
+	KindToken:            {account: true, id: true, private: true},
+	KindServer:           {id: true},
+	KindRecordGroup:      {id: true, group: true, owner: true, groupContent: true},
+	KindGroupRRset:       {id: true, group: true, groupContent: true},
+	KindGroupPermission:  {account: true, id: true, group: true},
+	KindTenant:           {id: true},
+	KindTenantMember:     {account: true, id: true},
+}
+
+// KindMinProtocolVersion returns the minimum P2P synchronization wire protocol version
+// required to receive and apply items of kind k (specs/008, specs/022, D-0034, D-0070).
+func KindMinProtocolVersion(k Kind) int {
+	switch k {
+	case KindScopedPermission, KindGroupPermission, KindTenant, KindTenantMember:
+		return 3
+	default:
+		return 2
+	}
+}
+
+// BatchMinProtocolVersion returns the minimum P2P synchronization wire protocol version
+// required to receive and apply all changes in b (specs/008, specs/022, D-0034, D-0070).
+func BatchMinProtocolVersion(b Batch) int {
+	minVer := 2
+	for _, c := range b.Changes {
+		if v := KindMinProtocolVersion(c.Key.Kind); v > minVer {
+			minVer = v
+		}
+	}
+	return minVer
 }
 
 // Key identifies an item. Only the fields of its kind are set; see the kinds. Two keys of the
@@ -87,6 +120,46 @@ func RecordGroupKey(name string) Key { return Key{Kind: KindRecordGroup, ID: nam
 // relOwner is the relative owner produced by dns.ParseGroupOwner (dns.Name{} for "@").
 func GroupRRsetKey(group string, relOwner dns.Name, t dns.Type) Key {
 	return Key{Kind: KindGroupRRset, ID: group, Name: relOwner.Lower(), Type: t}
+}
+
+// ValidTenantSlug reports whether s is a valid Tenant slug identifier matching
+// ^[a-z0-9][a-z0-9_-]{0,62}$ (specs/022 §2, D-0070).
+func ValidTenantSlug(s string) bool {
+	if len(s) == 0 || len(s) > 63 {
+		return false
+	}
+	c0 := s[0]
+	if (c0 < 'a' || c0 > 'z') && (c0 < '0' || c0 > '9') {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// ScopedPermissionKey returns the key of a granular zone/view permission (specs/022, D-0070).
+// Views are stored inside the JSON payload; Key.View is always empty.
+func ScopedPermissionKey(zone dns.Name, account string) Key {
+	return Key{Kind: KindScopedPermission, Zone: zone.Lower(), Account: account}
+}
+
+// GroupPermissionKey returns the key of a per-Record-Group permission (specs/022, D-0070).
+func GroupPermissionKey(account, group string) Key {
+	return Key{Kind: KindGroupPermission, Account: account, ID: group}
+}
+
+// TenantKey returns the key of a Tenant definition (specs/022, D-0070).
+func TenantKey(slug string) Key {
+	return Key{Kind: KindTenant, ID: slug}
+}
+
+// TenantMemberKey returns the key of a Tenant membership for account (specs/022, D-0070).
+func TenantMemberKey(account, tenant string) Key {
+	return Key{Kind: KindTenantMember, Account: account, ID: tenant}
 }
 
 // String describes the item, for messages.
@@ -178,13 +251,17 @@ func (k Key) check() (field string, err error) {
 	case !f.zone && !k.Zone.IsRoot(), !hasNameType && (!k.Name.IsRoot() || k.Type != 0),
 		!f.account && k.Account != "", !f.id && k.ID != "", !f.zone && k.View != "":
 		return "", ErrKeyFields
+	case k.Kind == KindScopedPermission && k.View != "":
+		return "view", ErrKeyFields
 	case k.View != "" && !ValidViewName(k.View):
 		return "view", ErrText
 	case f.account && !plainText(k.Account):
 		return "account", ErrText
 	case f.group && !dns.ValidRecordGroupName(k.ID):
 		return "id", dns.ErrGroupName
-	case f.id && !f.group && !idPattern.MatchString(k.ID):
+	case (k.Kind == KindTenant || k.Kind == KindTenantMember) && !ValidTenantSlug(k.ID):
+		return "id", ErrText
+	case f.id && !f.group && k.Kind != KindTenant && k.Kind != KindTenantMember && !idPattern.MatchString(k.ID):
 		return "id", ErrText
 	case k.Kind == KindRRset:
 		if !k.Name.IsSubdomainOf(k.Zone) {
@@ -416,6 +493,9 @@ func (s *Store) edited(k Key, v Value) (Value, error) {
 			return Value{Data: enc}, nil
 		case k.Kind == KindZone && k.View == "":
 			zd := ParseZoneData(b)
+			if zd.TenantID != "" && !ValidTenantSlug(zd.TenantID) {
+				return Value{}, fmt.Errorf("invalid tenant_id %q: %w", zd.TenantID, ErrInvalidInput)
+			}
 			if len(zd.RecordGroups) > 0 {
 				if err := validateRecordGroupList(zd.RecordGroups); err != nil {
 					return Value{}, err
