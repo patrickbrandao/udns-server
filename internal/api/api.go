@@ -68,6 +68,24 @@ type Store interface {
 	SecondaryState(ctx context.Context, zone dns.Name) (store.SecondaryState, bool, error)
 	SecondaryRRsets(ctx context.Context, zone dns.Name) ([]dns.RRset, error)
 	IXFRHistorySummary(ctx context.Context, zone dns.Name) (count int, oldest, newest uint32, err error)
+
+	RecordGroup(name string) (store.RecordGroupInfo, bool)
+	RecordGroups(search string) []store.RecordGroupInfo
+	GroupZones(group string) []store.GroupZoneRef
+	ZoneGroupWarnings(zone store.Key) []dns.CompositionWarning
+	GroupRRset(ctx context.Context, group, relOwner string, typ dns.Type) (store.GroupRRsetItem, error)
+	GroupRRsets(ctx context.Context, group, search string, typ dns.Type) ([]store.GroupRRsetItem, error)
+	CreateRecordGroup(ctx context.Context, req store.CreateRecordGroupRequest) (store.Result, error)
+	UpdateRecordGroup(ctx context.Context, req store.UpdateRecordGroupRequest) (store.Result, error)
+	DeleteRecordGroup(ctx context.Context, req store.DeleteRecordGroupRequest) (store.Result, error)
+	CommitGroupRRsets(ctx context.Context, req store.GroupBatchRequest) (store.GroupBatchResult, error)
+	AttachRecordGroup(ctx context.Context, req store.AttachGroupRequest) (store.Result, error)
+	DetachRecordGroup(ctx context.Context, req store.DetachGroupRequest) (store.Result, error)
+	SetViewOptions(ctx context.Context, c store.ViewOptionsChange) (store.Result, error)
+	ZoneEffectiveRRsets(ctx context.Context, zoneKey store.Key, includeInherited bool) ([]store.EffectiveRRset, error)
+	GroupHistory(ctx context.Context, q store.GroupHistoryQuery) ([]store.HistoryBatch, error)
+	RestoreGroup(ctx context.Context, r store.GroupRestore) (store.Restoration, error)
+	PreviewRestoreGroup(ctx context.Context, r store.GroupRestore) (store.Restoration, error)
 }
 
 // QueryLogReader reads logged DNS queries from newest to oldest for GET /query-log/entries.

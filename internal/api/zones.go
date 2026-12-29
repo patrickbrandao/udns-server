@@ -46,6 +46,8 @@ type zoneView struct {
 	ContentVersion  string              `json:"content_version"`
 	Version         string              `json:"version"`
 	Transfer        *transferConfigView `json:"transfer,omitempty"`
+	RecordGroups    []string            `json:"record_groups"`
+	GroupWarnings   []groupWarningView  `json:"group_warnings,omitempty"`
 }
 
 const (
@@ -95,7 +97,9 @@ func viewZone(z store.ZoneInfo, role auth.Role, stale []string) zoneView {
 		ReportChannel:   z.ReportChannel,
 		StaleChallenges: append([]string{}, stale...),
 		ContentVersion:  z.Newest.String(), Version: z.Version.String(),
-		Transfer: toTransferConfigView(z.Transfer),
+		Transfer:      toTransferConfigView(z.Transfer),
+		RecordGroups:  append([]string{}, z.RecordGroups...),
+		GroupWarnings: toGroupWarnings(z.Zone, z.GroupWarnings),
 	}
 }
 
@@ -622,16 +626,24 @@ func (a *API) setZoneOptions(r *request) (reply, error) {
 		change.SetAutoPTR = true
 		change.AutoPTR = parseAutoPTRForm(f.fields["auto_ptr"], f)
 	}
+	var groupErr *problem
+	if f.has("record_groups") {
+		change.SetRecordGroups = true
+		change.RecordGroups, groupErr = readRecordGroupList(f, "record_groups")
+	}
 	if change.SetAliasOf && change.SetTemplate &&
 		change.AliasOf != nil && *change.AliasOf != "" &&
 		change.Template != nil && *change.Template != "" {
 		f.fail("alias_of", "Cannot set both alias_of and template at the same time.")
 	}
-	if !change.SetConfine && !change.SetReportChannel && !change.SetDisabled && !change.SetAliasOf && !change.SetTemplate && !change.SetAutoPTR {
+	if !change.SetConfine && !change.SetReportChannel && !change.SetDisabled && !change.SetAliasOf && !change.SetTemplate && !change.SetAutoPTR && !change.SetRecordGroups {
 		f.fail("confine_to_zone", "At least one zone option must be provided.")
 	}
 	if err := f.done(); err != nil {
 		return reply{}, err
+	}
+	if groupErr != nil {
+		return reply{}, groupErr
 	}
 	reqs := []auth.Request{{Action: auth.ManageZone, Zone: r.zone}}
 	if !aliasTarget.IsRoot() {
@@ -654,6 +666,9 @@ func (a *API) setZoneOptions(r *request) (reply, error) {
 	change.Allowed = allowed
 	change.CheckTarget = func(ctx context.Context, target dns.Name) error {
 		return r.caller.Check(ctx, auth.Request{Action: auth.ReadRecords, Zone: target})
+	}
+	change.CheckGroup = func(ctx context.Context, group string) error {
+		return r.caller.Check(ctx, auth.Request{Action: auth.ReadRecordGroup, Group: group})
 	}
 
 	result, err := a.Store.SetZoneOptions(r, change)
@@ -680,6 +695,9 @@ func (a *API) setZoneOptions(r *request) (reply, error) {
 				field = "template"
 			}
 			return reply{}, invalid("invalid_request", fieldFinding(field, sentence(err)))
+		}
+		if errors.Is(err, dns.ErrGroupName) {
+			return reply{}, invalid("invalid_request", fieldFinding("record_groups", cut(sentence(err))))
 		}
 		if errors.Is(err, store.ErrInvalidInput) {
 			msg := err.Error()
@@ -745,6 +763,13 @@ func (a *API) setZoneOptions(r *request) (reply, error) {
 			details = append(details, "auto_ptr=on")
 		}
 	}
+	if change.SetRecordGroups {
+		if len(change.RecordGroups) == 0 {
+			details = append(details, "record_groups=none")
+		} else {
+			details = append(details, "record_groups="+strings.Join(change.RecordGroups, ","))
+		}
+	}
 	a.audit(r, "zone.options", zoneName, strings.Join(details, " "))
 
 	z, ok := a.Store.ZoneInfo(store.ZoneKey(r.zone))
@@ -758,6 +783,7 @@ func (a *API) setZoneOptions(r *request) (reply, error) {
 			ConfineToZone: change.ConfineToZone,
 			ReportChannel: change.ReportChannel,
 			AutoPTR:       change.AutoPTR,
+			RecordGroups:  change.RecordGroups,
 		}
 		return reply{body: viewZone(z, r.role, nil), version: z.Version}, nil
 	}

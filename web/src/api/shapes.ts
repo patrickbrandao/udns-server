@@ -20,6 +20,7 @@ import type {
   EditResult,
   Finding,
   GeoipStatus,
+  GroupCompositionWarning,
   HistoryChange,
   ImportZoneResult,
   ImportZoneWarning,
@@ -375,6 +376,19 @@ export const isImportZoneResult = objectOf<ImportZoneResult>({
   warnings: listOf(isImportZoneWarning),
 });
 
+const isGroupCompositionWarning = objectOf<GroupCompositionWarning>({
+  code: oneOf<GroupCompositionWarning["code"]>({
+    shadowed_by_cname: true,
+    cname_conflict_suppressed: true,
+    group_record_invalid: true,
+    group_weights_conflict: true,
+  }),
+  owner: isFree,
+  type: isText,
+  source_group: isFree,
+  message: isFree,
+});
+
 export const isZone = objectOf<Zone>({
   name: isFree,
   kind: isZoneKind,
@@ -396,6 +410,8 @@ export const isZone = objectOf<Zone>({
   content_version: isText,
   version: isText,
   transfer: optional(orNull(isZoneTransferConfig)),
+  record_groups: optional(listOf(isText)),
+  group_warnings: optional(listOf(isGroupCompositionWarning)),
 });
 export const isZones = pageOf(isZone);
 export const isCreatedZones = objectOf<CreatedZones>({ items: listOf(isZone) });
@@ -412,6 +428,14 @@ export const isRRset = objectOf<RRset>({
   expires_at: optional(orNull(isInstant)),
   auto_hints: optional(isFlag),
   weights: optional(listOf(isNumber)),
+  origin: optional(
+    oneOf<NonNullable<RRset["origin"]>>({ direct: true, group: true, template: true }),
+  ),
+  source_group: optional(isText),
+  merged_from: optional(listOf(isText)),
+  overridden: optional(isFlag),
+  merge: optional(isFlag),
+  override_groups: optional(isFlag),
   inactive_reason: orNull(
     oneOf<NonNullable<RRset["inactive_reason"]>>({ superseded: true, not_accepted: true }),
   ),
@@ -431,6 +455,8 @@ export const isView = objectOf<View>({
   private: isFlag,
   sets: isNumber,
   inactive: isNumber,
+  record_groups: optional(listOf(isText)),
+  group_warnings: optional(listOf(isGroupCompositionWarning)),
   version: isText,
 });
 export const isViewList = objectOf<ViewList>({ items: listOf(isView) });

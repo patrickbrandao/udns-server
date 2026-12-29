@@ -235,6 +235,57 @@ func (s *nonBatchAccessStore) RecordAccess(_ context.Context, entry store.Access
 	s.mu.Unlock()
 	return entry, nil
 }
+func (s *nonBatchAccessStore) RecordGroup(name string) (store.RecordGroupInfo, bool) {
+	return s.inner.RecordGroup(name)
+}
+func (s *nonBatchAccessStore) RecordGroups(search string) []store.RecordGroupInfo {
+	return s.inner.RecordGroups(search)
+}
+func (s *nonBatchAccessStore) GroupZones(group string) []store.GroupZoneRef {
+	return s.inner.GroupZones(group)
+}
+func (s *nonBatchAccessStore) ZoneGroupWarnings(zone store.Key) []dns.CompositionWarning {
+	return s.inner.ZoneGroupWarnings(zone)
+}
+func (s *nonBatchAccessStore) ViewInfo(zone dns.Name, view string) (store.ViewInfo, bool) {
+	return s.inner.ViewInfo(zone, view)
+}
+func (s *nonBatchAccessStore) GroupRRset(ctx context.Context, group, relOwner string, typ dns.Type) (store.GroupRRsetItem, error) {
+	return s.inner.GroupRRset(ctx, group, relOwner, typ)
+}
+func (s *nonBatchAccessStore) GroupRRsets(ctx context.Context, group, search string, typ dns.Type) ([]store.GroupRRsetItem, error) {
+	return s.inner.GroupRRsets(ctx, group, search, typ)
+}
+func (s *nonBatchAccessStore) CreateRecordGroup(ctx context.Context, req store.CreateRecordGroupRequest) (store.Result, error) {
+	return s.inner.CreateRecordGroup(ctx, req)
+}
+func (s *nonBatchAccessStore) UpdateRecordGroup(ctx context.Context, req store.UpdateRecordGroupRequest) (store.Result, error) {
+	return s.inner.UpdateRecordGroup(ctx, req)
+}
+func (s *nonBatchAccessStore) DeleteRecordGroup(ctx context.Context, req store.DeleteRecordGroupRequest) (store.Result, error) {
+	return s.inner.DeleteRecordGroup(ctx, req)
+}
+func (s *nonBatchAccessStore) CommitGroupRRsets(ctx context.Context, req store.GroupBatchRequest) (store.GroupBatchResult, error) {
+	return s.inner.CommitGroupRRsets(ctx, req)
+}
+func (s *nonBatchAccessStore) AttachRecordGroup(ctx context.Context, req store.AttachGroupRequest) (store.Result, error) {
+	return s.inner.AttachRecordGroup(ctx, req)
+}
+func (s *nonBatchAccessStore) DetachRecordGroup(ctx context.Context, req store.DetachGroupRequest) (store.Result, error) {
+	return s.inner.DetachRecordGroup(ctx, req)
+}
+func (s *nonBatchAccessStore) ZoneEffectiveRRsets(ctx context.Context, zoneKey store.Key, includeInherited bool) ([]store.EffectiveRRset, error) {
+	return s.inner.ZoneEffectiveRRsets(ctx, zoneKey, includeInherited)
+}
+func (s *nonBatchAccessStore) GroupHistory(ctx context.Context, q store.GroupHistoryQuery) ([]store.HistoryBatch, error) {
+	return s.inner.GroupHistory(ctx, q)
+}
+func (s *nonBatchAccessStore) RestoreGroup(ctx context.Context, r store.GroupRestore) (store.Restoration, error) {
+	return s.inner.RestoreGroup(ctx, r)
+}
+func (s *nonBatchAccessStore) PreviewRestoreGroup(ctx context.Context, r store.GroupRestore) (store.Restoration, error) {
+	return s.inner.PreviewRestoreGroup(ctx, r)
+}
 
 func TestMCPAccessLogAsyncBatching(t *testing.T) {
 	t.Run("batches multiple requests into fewer RecordAccessBatch calls", func(t *testing.T) {

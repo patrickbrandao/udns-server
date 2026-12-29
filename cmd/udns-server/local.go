@@ -49,6 +49,12 @@ const (
 	localZoneImport        = "/zone/import"
 	localZoneExport        = "/zone/export"
 	localZoneMem           = "/zone/mem"
+	localGroupList         = "/group/list"
+	localGroupShow         = "/group/show"
+	localGroupCreate       = "/group/create"
+	localGroupDelete       = "/group/delete"
+	localGroupAttach       = "/group/attach"
+	localGroupDetach       = "/group/detach"
 	localTime              = 30 * time.Second
 	backupLocalTime        = 5 * time.Minute
 	maxZoneActionTimeout   = 10 * time.Minute
@@ -282,6 +288,60 @@ func (s *server) startLocal(context.Context) error {
 		}
 		res := zoneMemFromStore(s.db, req)
 		writeLocalJSON(w, s.logger, "zone mem", res)
+	})
+	mux.HandleFunc("POST "+localGroupList, func(w http.ResponseWriter, r *http.Request) {
+		var req groupListRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxLocal)).Decode(&req); err != nil {
+			http.Error(w, "invalid group list request", http.StatusBadRequest)
+			return
+		}
+		res := listRecordGroupsLocal(s.db, req)
+		writeLocalJSON(w, s.logger, "group list", res)
+	})
+	mux.HandleFunc("POST "+localGroupShow, func(w http.ResponseWriter, r *http.Request) {
+		var req groupShowRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxLocal)).Decode(&req); err != nil {
+			http.Error(w, "invalid group show request", http.StatusBadRequest)
+			return
+		}
+		res := showRecordGroupLocal(r.Context(), s.db, req)
+		writeLocalJSON(w, s.logger, "group show", res)
+	})
+	mux.HandleFunc("POST "+localGroupCreate, func(w http.ResponseWriter, r *http.Request) {
+		var req groupCreateRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxLocal)).Decode(&req); err != nil {
+			http.Error(w, "invalid group create request", http.StatusBadRequest)
+			return
+		}
+		res := createRecordGroupLocal(r.Context(), s.db, s.logger, req)
+		writeLocalJSON(w, s.logger, "group create", res)
+	})
+	mux.HandleFunc("POST "+localGroupDelete, func(w http.ResponseWriter, r *http.Request) {
+		var req groupDeleteRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxLocal)).Decode(&req); err != nil {
+			http.Error(w, "invalid group delete request", http.StatusBadRequest)
+			return
+		}
+		res := deleteRecordGroupLocal(r.Context(), s.db, s.logger, req)
+		writeLocalJSON(w, s.logger, "group delete", res)
+	})
+	mux.HandleFunc("POST "+localGroupAttach, func(w http.ResponseWriter, r *http.Request) {
+		var req groupAttachRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxLocal)).Decode(&req); err != nil {
+			http.Error(w, "invalid group attach request", http.StatusBadRequest)
+			return
+		}
+		res := attachRecordGroupLocal(r.Context(), s.db, s.logger, req)
+		writeLocalJSON(w, s.logger, "group attach", res)
+	})
+	mux.HandleFunc("POST "+localGroupDetach, func(w http.ResponseWriter, r *http.Request) {
+		var req groupDetachRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxLocal)).Decode(&req); err != nil {
+			http.Error(w, "invalid group detach request", http.StatusBadRequest)
+			return
+		}
+		res := detachRecordGroupLocal(r.Context(), s.db, s.logger, req)
+		writeLocalJSON(w, s.logger, "group detach", res)
 	})
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: localTime, ReadTimeout: localTime, WriteTimeout: localTime, MaxHeaderBytes: maxLocal,
 		ErrorLog: stdlog.New(newHTTPErrorLog(s.logger, "local socket"), "", 0)}

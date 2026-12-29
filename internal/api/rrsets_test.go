@@ -192,7 +192,7 @@ func TestRRsetRefused(t *testing.T) {
 		{"www/AAAA", object{"records": []string{"2001:db8::1"}, "ttl": 1.5}, "invalid_request", "ttl: Must be a whole number from 0 to 2147483647."},
 		{"www/AAAA", object{"records": []string{"2001:db8::1"}, "ttl": "300"}, "invalid_request", "ttl: Must be a whole number from 0 to 2147483647."},
 		{"www/AAAA", object{"records": []string{"2001:db8::1"}, "ttl": nil}, "invalid_request", "ttl: Must be a whole number from 0 to 2147483647."},
-		{"www/AAAA", object{"records": []string{"2001:db8::1"}, "name": "x"}, "invalid_request", "<nil>: There is a field that does not exist. This request has: auto_hints, comment, disabled, expires_at, records, sync_ptr, ttl, weights."},
+		{"www/AAAA", object{"records": []string{"2001:db8::1"}, "name": "x"}, "invalid_request", "<nil>: There is a field that does not exist. This request has: auto_hints, comment, disabled, expires_at, override_groups, records, sync_ptr, ttl, weights."},
 		{"www/NOTHING", object{"records": []string{"x"}}, "invalid_request", "type: Unknown record type; a type without a name is written as TYPE and its number."},
 		{"www/aaaa", object{"records": []string{"x"}}, "invalid_request", "type: Must be in capital letters, such as AAAA."},
 		{"www/ANY", object{"records": []string{"x"}}, "invalid_request", "type: Records of this type cannot be created."},

@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/dnssec"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/server"
@@ -44,11 +45,16 @@ var statuses = map[string]int{
 	"secret_missing":           http.StatusConflict,
 	"log_unavailable":          http.StatusConflict,
 	"zone_read_only":           http.StatusConflict,
+	"group_in_use":             http.StatusConflict,
+	"duplicate_record_group":   http.StatusConflict,
 	"version_conflict":         http.StatusPreconditionFailed,
 	"body_too_large":           http.StatusRequestEntityTooLarge,
 	"unsupported_media_type":   http.StatusUnsupportedMediaType,
 	"invalid_request":          http.StatusUnprocessableEntity,
 	"invalid_zone":             http.StatusUnprocessableEntity,
+	"group_apex_ns_forbidden":  http.StatusUnprocessableEntity,
+	"group_merge_singleton":    http.StatusUnprocessableEntity,
+	"too_many_record_groups":   http.StatusUnprocessableEntity,
 	"version_required":         http.StatusPreconditionRequired,
 	"rate_limited":             http.StatusTooManyRequests,
 	"too_many_attempts":        http.StatusTooManyRequests,
@@ -165,6 +171,40 @@ func problemOf(err error, write bool) *problem {
 			"NSEC3 cannot sign a zone whose name exceeds 222 bytes. Use denial \"nsec\" instead."))
 		p.cause = err
 		return p
+	}
+	if e, ok := errors.AsType[*store.GroupInUseError](err); ok {
+		limit := min(len(e.Zones), maxFindings)
+		zones := make([]groupZoneRefView, 0, limit)
+		for _, k := range e.Zones[:limit] {
+			zones = append(zones, groupZoneRefView{Zone: nameText(k.Zone), View: nonEmptyStrPtr(k.View)})
+		}
+		p := newProblem("group_in_use", sentence(store.ErrGroupInUse))
+		p.extra = map[string]any{"zone_count": e.TotalZones, "zones": zones}
+		p.cause = err
+		return p
+	}
+	if errors.Is(err, dns.ErrGroupApexNSForbidden) {
+		p := invalid("group_apex_ns_forbidden", fieldFinding("type", sentence(err)))
+		p.cause = err
+		return p
+	}
+	if errors.Is(err, dns.ErrGroupMergeSingleton) {
+		p := invalid("group_merge_singleton", fieldFinding("merge", sentence(err)))
+		p.cause = err
+		return p
+	}
+	if errors.Is(err, store.ErrTooManyRecordGroups) {
+		p := invalid("too_many_record_groups", fieldFinding("record_groups", sentence(err)))
+		p.cause = err
+		return p
+	}
+	if errors.Is(err, store.ErrDuplicateRecordGroup) {
+		p := invalid("duplicate_record_group", fieldFinding("record_groups", sentence(err)))
+		p.cause = err
+		return p
+	}
+	if errors.Is(err, store.ErrAliasReadOnly) {
+		return &problem{code: "zone_read_only", detail: sentence(err), cause: err}
 	}
 	for _, c := range []struct {
 		err          error

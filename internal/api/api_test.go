@@ -75,6 +75,20 @@ POST /zones/{zone}/import editor
 GET /zones/{zone}/export viewer
 POST /zones/{zone}/clone administrator
 POST /tools/tlsa-from-pem any
+GET /record-groups viewer
+POST /record-groups administrator
+GET /record-groups/{group} viewer
+PUT /record-groups/{group} administrator
+DELETE /record-groups/{group} administrator
+GET /record-groups/{group}/rrsets viewer
+PUT /record-groups/{group}/rrsets/{name}/{type} administrator
+DELETE /record-groups/{group}/rrsets/{name}/{type} administrator
+POST /record-groups/{group}/batches administrator
+GET /record-groups/{group}/zones viewer
+POST /record-groups/{group}/attach editor
+POST /record-groups/{group}/detach editor
+GET /record-groups/{group}/history viewer
+POST /record-groups/{group}/restore administrator
 `
 
 func TestContractHasTheRoutesOfTheSpec(t *testing.T) {

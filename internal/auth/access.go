@@ -196,12 +196,20 @@ const (
 	ManageAccounts
 	// OwnAccount: the password and the tokens of the account itself. Only with a session, for the same reason.
 	OwnAccount
+	// ReadRecordGroup: read Record Groups, their RRsets, history, and visible linked zones (specs/021, F18; prepared for F19).
+	ReadRecordGroup
+	// EditRecordGroup: edit Record Group metadata, RRsets, batches, and restore (specs/021, F18; prepared for F19).
+	EditRecordGroup
+	// ManageRecordGroup: create and delete Record Groups (specs/021, F18; prepared for F19).
+	ManageRecordGroup
 )
 
 // Request is something that a Caller wants to do.
 type Request struct {
 	Action Action
 	Zone   dns.Name // for the actions on a zone
+	// Group identifies the Record Group for ReadRecordGroup, EditRecordGroup, and ManageRecordGroup (F18/F19).
+	Group string
 	// Name and Type say which set of records, in ReadRecords and EditRecords. Without a type, the
 	// request is for the whole zone. An edit of several sets takes a request for each.
 	Name dns.Name
@@ -230,6 +238,34 @@ func (g *grant) role(zone dns.Name) Role {
 	return lower(g.account.permissions[zone.Lower()].Role, g.scope.Role)
 }
 
+// hasAnyZoneRole reports whether g grants at least minRole in at least one zone
+// without ACMEOnly or granular Rules restrictions.
+func (g *grant) hasAnyZoneRole(minRole Role) bool {
+	if g.operator {
+		return true
+	}
+	if g.scope.ACMEOnly || len(g.scope.Rules) > 0 || !g.scope.Role.AtLeast(minRole) {
+		return false
+	}
+	if g.account.Administrator {
+		return g.scope.AllZones || len(g.scope.Zones) > 0
+	}
+	if g.scope.AllZones {
+		for _, p := range g.account.permissions {
+			if p.Role.AtLeast(minRole) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, z := range g.scope.Zones {
+		if p, ok := g.account.permissions[z.Lower()]; ok && p.Role.AtLeast(minRole) {
+			return true
+		}
+	}
+	return false
+}
+
 // check decides everything that anyone may do (specs/010). Nothing else in the server does.
 func (g *grant) check(r Request) error {
 	if g.session && g.account.MustChangePassword {
@@ -248,6 +284,16 @@ func (g *grant) check(r Request) error {
 		if r.Action == ManageAccounts && !person {
 			return ErrForbidden
 		}
+		if !g.account.Administrator || g.scope.Role != Administrator || !g.scope.AllZones || g.scope.ACMEOnly || len(g.scope.Rules) > 0 {
+			return ErrForbidden
+		}
+		return nil
+	case ReadRecordGroup:
+		if !g.hasAnyZoneRole(Viewer) {
+			return ErrForbidden
+		}
+		return nil
+	case EditRecordGroup, ManageRecordGroup:
 		if !g.account.Administrator || g.scope.Role != Administrator || !g.scope.AllZones || g.scope.ACMEOnly || len(g.scope.Rules) > 0 {
 			return ErrForbidden
 		}
@@ -333,6 +379,25 @@ func (c *Caller) Role(ctx context.Context, zone dns.Name) (Role, error) {
 	return g.role(zone), nil
 }
 
+// HasAnyZoneRole reports whether the caller holds at least minRole in at least one zone
+// without ACMEOnly or granular Rules restrictions.
+func (c *Caller) HasAnyZoneRole(ctx context.Context, minRole Role) (bool, error) {
+	g, err := c.grant(ctx)
+	if err != nil {
+		return false, err
+	}
+	if g.session && g.account.MustChangePassword {
+		return false, ErrPasswordChange
+	}
+	return g.hasAnyZoneRole(minRole), nil
+}
+
+// CanSeeZone reports whether the caller has SeeZone access on zone.
+func (c *Caller) CanSeeZone(ctx context.Context, zone dns.Name) bool {
+	role, err := c.Role(ctx, zone)
+	return err == nil && role != ""
+}
+
 // Account returns the account of the caller, also when its password has to be changed first.
 func (c *Caller) Account(ctx context.Context) (Account, error) {
 	g, err := c.grant(ctx)
@@ -395,6 +460,13 @@ func requestOf(item store.EditItem) Request {
 		return Request{Action: OwnAccount, Account: k.Account}
 	case store.KindServer:
 		return Request{Action: ManageServer}
+	case store.KindRecordGroup:
+		if item.Base.IsZero() || item.Value.IsZero() {
+			return Request{Action: ManageRecordGroup, Group: k.ID}
+		}
+		return Request{Action: EditRecordGroup, Group: k.ID}
+	case store.KindGroupRRset:
+		return Request{Action: EditRecordGroup, Group: k.ID}
 	}
 	return Request{}
 }

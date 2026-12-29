@@ -105,6 +105,56 @@ func (d *trackedDatabase) SetCatalogMembers(ctx context.Context, c store.Catalog
 	return res, err
 }
 
+func (d *trackedDatabase) SetViewOptions(ctx context.Context, c store.ViewOptionsChange) (store.Result, error) {
+	res, err := d.database.SetViewOptions(ctx, c)
+	d.recordResult(c.Source, err)
+	return res, err
+}
+
+func (d *trackedDatabase) CreateRecordGroup(ctx context.Context, req store.CreateRecordGroupRequest) (store.Result, error) {
+	res, err := d.database.CreateRecordGroup(ctx, req)
+	d.recordResult(req.Source, err)
+	return res, err
+}
+
+func (d *trackedDatabase) UpdateRecordGroup(ctx context.Context, req store.UpdateRecordGroupRequest) (store.Result, error) {
+	res, err := d.database.UpdateRecordGroup(ctx, req)
+	d.recordResult(req.Source, err)
+	return res, err
+}
+
+func (d *trackedDatabase) DeleteRecordGroup(ctx context.Context, req store.DeleteRecordGroupRequest) (store.Result, error) {
+	res, err := d.database.DeleteRecordGroup(ctx, req)
+	d.recordResult(req.Source, err)
+	return res, err
+}
+
+func (d *trackedDatabase) CommitGroupRRsets(ctx context.Context, req store.GroupBatchRequest) (store.GroupBatchResult, error) {
+	res, err := d.database.CommitGroupRRsets(ctx, req)
+	if !req.DryRun {
+		d.recordResult(req.Source, err)
+	}
+	return res, err
+}
+
+func (d *trackedDatabase) AttachRecordGroup(ctx context.Context, req store.AttachGroupRequest) (store.Result, error) {
+	res, err := d.database.AttachRecordGroup(ctx, req)
+	d.recordResult(req.Source, err)
+	return res, err
+}
+
+func (d *trackedDatabase) DetachRecordGroup(ctx context.Context, req store.DetachGroupRequest) (store.Result, error) {
+	res, err := d.database.DetachRecordGroup(ctx, req)
+	d.recordResult(req.Source, err)
+	return res, err
+}
+
+func (d *trackedDatabase) RestoreGroup(ctx context.Context, r store.GroupRestore) (store.Restoration, error) {
+	res, err := d.database.RestoreGroup(ctx, r)
+	d.recordResult(r.Source, err)
+	return res, err
+}
+
 func (d *trackedDatabase) SetSwitch(ctx context.Context, name store.SwitchName, expectedVersion uint64, enabled bool, until *time.Time) (store.SwitchState, error) {
 	st, err := d.database.SetSwitch(ctx, name, expectedVersion, enabled, until)
 	if _, ok := errors.AsType[*store.SwitchConflictError](err); ok && d.edits != nil {

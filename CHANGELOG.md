@@ -7,6 +7,25 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Added
 
+- **Add Record Groups HTTP API, OpenAPI contract, authorization, MCP tools, and CLI subcommands (`openapi.yaml`, `internal/auth`, `internal/api`, `internal/mcp`, `cmd/udns-server`, `test/roles`, `web/src/api`, `docs/`):**
+  (1) added `ReadRecordGroup`, `EditRecordGroup`, `ManageRecordGroup`, `HasAnyZoneRole`, and `CanSeeZone` to
+  `internal/auth` (prepared for F19 multi-tenancy) while blocking zero-zone accounts, `acme_only` tokens, and granular
+  `rules` tokens from record groups;
+  (2) extended `openapi.yaml` to 76 operations and 46 problem codes (adding `group_in_use`, `duplicate_record_group`,
+  `group_apex_ns_forbidden`, `group_merge_singleton`, `too_many_record_groups`, all 14 `/record-groups*` routes,
+  `record_groups`/`group_warnings` on zones and views, `?include_inherited=true|false` on `GET /zones/{zone}/rrsets`,
+  and `override_groups` on RRset/batch edits), regenerated `internal/api/openapi.json`, `web/src/api/contract.ts`, and
+  `web/src/api/problem-codes.json`, and updated `test/roles/matrix.go` to 100% live coverage across all 76 operations;
+  (3) implemented all 14 HTTP handlers in `internal/api` with optimistic concurrency (`ETag`/`If-Match`), `dry_run`,
+  `materialize`, strict cross-tenant `CanSeeZone` filtering (`D-0067`), and `audit_log` entries;
+  (4) added all 11 static MCP tools (`list_record_groups`, `get_record_group`, `create_record_group`,
+  `update_record_group`, `delete_record_group` with `DestructiveHint` and `confirm`, `list_group_records`,
+  `apply_group_changes`, `attach_record_group`, `detach_record_group`, `get_group_history`, `restore_group`) plus
+  `include_inherited` on `list_records` and `override_groups` on `apply_changes` in `internal/mcp` (23 tools total)
+  with full role-matrix tests;
+  (5) extended `udns-server group` CLI with `list`, `show`, `create`, `delete`, `attach`, and `detach` (online via
+  `udns.sock` and offline DB fallback, preserving `group secret`), `trackedDatabase` edit metrics, bash/zsh completion,
+  and end-to-end live DNS + DNSSEC + NOTIFY integration tests (task `113`).
 - **Add Record Groups storage, SQLite migration 0010, reactive compilation, P2P sync, and encrypted backup/restore (`internal/store`, `internal/sync`, `internal/backup`, `docs/`):**
   added schema migration `0010_record_groups.sql` (`group_rrset`, `dropped_group_rrset`, `group_created` lineage column
   on `change`/`reserve`, and partial index `change_by_group`), new synchronized item kinds `KindRecordGroup` and

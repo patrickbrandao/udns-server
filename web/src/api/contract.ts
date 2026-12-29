@@ -287,6 +287,202 @@ export interface GeoipStatus {
   updated_at: string | null;
 }
 
+export interface GroupAttachConflictProblem extends Problem {
+  /** Field details; present with `duplicate_record_group`. */
+  errors?: Finding[];
+}
+
+export interface GroupAttachRequest {
+  /** Optional 0-based insertion index (0..31); omit or pass null to append at the end. */
+  position?: number | null;
+  targets: GroupTargetInput[];
+}
+
+export interface GroupBatchConflict extends Problem {
+  conflicts: GroupConflictItem[];
+}
+
+export interface GroupBatchRequest {
+  changes: (GroupPutChange | GroupDeleteChange)[];
+}
+
+/** Non-fatal warning emitted while composing Record Group or template layers onto a zone or named view (specs/021 §3). */
+export interface GroupCompositionWarning {
+  code: "shadowed_by_cname" | "cname_conflict_suppressed" | "group_record_invalid" | "group_weights_conflict";
+  message: Untrusted;
+  owner: Untrusted;
+  source_group: Untrusted;
+  type: string;
+}
+
+export interface GroupConflictItem {
+  current: GroupRRset | null;
+  index: number;
+  name: Untrusted;
+  type: string;
+}
+
+export interface GroupDeleteChange {
+  name: Sent;
+  op: "delete";
+  type: string;
+  version: string;
+}
+
+export interface GroupDetachRequest {
+  /** When true, copies effective records supplied by this group into direct RRsets of each target in the same atomic batch. */
+  materialize?: boolean;
+  targets: GroupTargetInput[];
+}
+
+export interface GroupEditResult {
+  batch: string | null;
+  changes: GroupHistoryChange[];
+  content_version: string;
+  /** Detailed impact on linked zones and named views visible to the caller (D-0067). */
+  impacted_zones: GroupZoneImpact[];
+  /** Total number of linked zones and named views impacted by this change. */
+  impacted_zones_count: number;
+  problems: Finding[];
+  warnings: Finding[];
+}
+
+export interface GroupHistoryBatch {
+  author: Untrusted;
+  changes: GroupHistoryChange[];
+  id: string;
+  origin: Origin;
+  server: Untrusted;
+  time: string;
+}
+
+export interface GroupHistoryChange {
+  action: "created" | "changed" | "deleted";
+  after: RRsetValue | null;
+  applied: boolean;
+  before: RRsetValue | null;
+  item: "record_group" | "group_rrset";
+  name: Untrusted | null;
+  type: string | null;
+}
+
+export interface GroupHistoryPage {
+  items: GroupHistoryBatch[];
+  next_cursor: string | null;
+}
+
+export interface GroupInUseProblem extends Problem {
+  /** Total number of zones and named views still attached to this Record Group (only with `group_in_use`). */
+  zone_count?: number;
+  /** Linked zones and named views visible to the caller (only with `group_in_use`). */
+  zones?: GroupInUseZoneRef[];
+}
+
+/** A zone or named view currently linked to a Record Group and visible to the caller. */
+export interface GroupInUseZoneRef {
+  view: string | null;
+  zone: Untrusted;
+}
+
+export interface GroupLinkResult {
+  batch: string;
+  group: string;
+  materialized?: boolean;
+  targets: GroupTargetOutcome[];
+}
+
+export interface GroupPutChange {
+  auto_hints?: boolean;
+  comment?: Sent | null;
+  disabled?: boolean;
+  expires_at?: string | null;
+  merge?: boolean;
+  name: Sent;
+  op: "put";
+  records: Sent[];
+  ttl?: number;
+  type: string;
+  version: string | null;
+  weights?: number[] | null;
+}
+
+/** One relative RRset stored inside a Record Group (F18, specs/021). */
+export interface GroupRRset {
+  active: boolean;
+  auto_hints?: boolean;
+  comment?: Untrusted;
+  /** When true, omitted from zone composition without deleting the set. */
+  disabled: boolean;
+  editable: boolean;
+  expires_at?: string | null;
+  inactive_reason: "superseded" | "not_accepted" | null;
+  /** When true on multi-value types, combines and deduplicates records with higher-precedence layers. */
+  merge: boolean;
+  name: Untrusted;
+  records: Untrusted[];
+  superseded_by: string[];
+  supersedes: string[];
+  ttl: number;
+  type: string;
+  updated_at: string;
+  updated_by: Untrusted | null;
+  version: string;
+  weights?: number[];
+}
+
+export interface GroupRRsetConflict extends Problem {
+  current: GroupRRset | null;
+}
+
+export interface GroupRRsetPage {
+  items: GroupRRset[];
+  next_cursor: string | null;
+}
+
+export interface GroupRRsetPutRequest {
+  auto_hints?: boolean;
+  comment?: Sent | null;
+  disabled?: boolean;
+  expires_at?: string | null;
+  /** Combine and deduplicate with higher-precedence layers (multi-value types only). */
+  merge?: boolean;
+  records: Sent[];
+  ttl?: number;
+  weights?: number[] | null;
+}
+
+export interface GroupTargetInput {
+  /** Optional named view identifier; omit or pass null for the zone default view. */
+  view?: string | null;
+  zone: Sent;
+}
+
+export interface GroupTargetOutcome {
+  record_groups: string[];
+  view: string | null;
+  zone: Untrusted;
+}
+
+/** Impact summary on one linked zone or named view visible to the caller. */
+export interface GroupZoneImpact {
+  problems: Finding[];
+  view: string | null;
+  warnings: GroupCompositionWarning[];
+  zone: Untrusted;
+}
+
+/** Attachment of a Record Group to a zone or named view with its 0-based precedence position. */
+export interface GroupZoneLink {
+  position: number;
+  view: string | null;
+  zone: Untrusted;
+}
+
+export interface GroupZonePage {
+  items: GroupZoneLink[];
+  next_cursor: string | null;
+}
+
 export interface HistoryChange {
   action: "created" | "changed" | "deleted";
   after: RRsetValue | null;
@@ -353,6 +549,8 @@ export interface NewView {
   priority: number;
   /** Mark this view as private/internal so it never evaluates EDNS Client Subnet (default false). */
   private?: boolean;
+  /** Ordered list of Record Group names attached specifically to this named view (up to 32; F18). */
+  record_groups?: string[] | null;
 }
 
 export interface NewZones {
@@ -453,7 +651,7 @@ export interface Problem {
 }
 
 /** Stable code for programs. x-problem-codes has the meaning of each one. */
-export type ProblemCode = "malformed_request" | "invalid_cursor" | "authentication_required" | "invalid_token" | "invalid_credentials" | "wrong_account" | "forbidden" | "credential_not_accepted" | "password_change_required" | "forged_request" | "insecure_connection" | "not_found" | "route_not_found" | "method_not_allowed" | "zone_exists" | "user_exists" | "name_in_use" | "limit_reached" | "last_administrator" | "own_server" | "dnssec_wrong_state" | "dnssec_waiting" | "not_enough_memory" | "secret_missing" | "log_unavailable" | "zone_read_only" | "version_conflict" | "body_too_large" | "unsupported_media_type" | "invalid_request" | "invalid_zone" | "version_required" | "rate_limited" | "too_many_attempts" | "internal_error" | "result_unknown" | "not_ready" | "overloaded" | "storage_unavailable" | "storage_full" | "writes_stopped";
+export type ProblemCode = "malformed_request" | "invalid_cursor" | "authentication_required" | "invalid_token" | "invalid_credentials" | "wrong_account" | "forbidden" | "credential_not_accepted" | "password_change_required" | "forged_request" | "insecure_connection" | "not_found" | "route_not_found" | "method_not_allowed" | "zone_exists" | "user_exists" | "name_in_use" | "limit_reached" | "last_administrator" | "own_server" | "dnssec_wrong_state" | "dnssec_waiting" | "not_enough_memory" | "secret_missing" | "log_unavailable" | "zone_read_only" | "group_in_use" | "duplicate_record_group" | "version_conflict" | "body_too_large" | "unsupported_media_type" | "invalid_request" | "invalid_zone" | "group_apex_ns_forbidden" | "group_merge_singleton" | "too_many_record_groups" | "version_required" | "rate_limited" | "too_many_attempts" | "internal_error" | "result_unknown" | "not_ready" | "overloaded" | "storage_unavailable" | "storage_full" | "writes_stopped";
 
 export interface ProblemWithErrors extends Problem {
   /** What is wrong, item by item and field by field; the first 1000. */
@@ -471,6 +669,8 @@ export interface PutChange {
   expires_at?: string | null;
   name: Sent;
   op: "put";
+  /** Block lower-precedence Record Group RRsets for this (owner, type), even when merge=true (F18). */
+  override_groups?: boolean;
   records: Sent[];
   /** Synchronize PTR records in hosted reverse zones for A/AAAA records (F10). */
   sync_ptr?: boolean;
@@ -524,8 +724,20 @@ export interface RRset {
   expires_at?: string | null;
   /** `superseded`: a CNAME and other types were created at this name in different servers, and the newest stays. `not_accepted`: it came from a server of another version, and this one does not know how to use it. */
   inactive_reason: "superseded" | "not_accepted" | null;
+  /** Whether this inherited group record set has merge enabled (F18). */
+  merge?: boolean;
+  /** Record Group names whose merge=true RRsets were combined into this effective record set (F18). */
+  merged_from?: string[];
   name: Untrusted;
+  /** Provenance of this record set when include_inherited=true (`direct`, `group`, or `template`; F18). */
+  origin?: "direct" | "group" | "template";
+  /** Whether this inherited record set is shadowed by a higher-precedence definition (F18). */
+  overridden?: boolean;
+  /** Whether this direct record set blocks lower-precedence group RRsets even when merge=true (F18). */
+  override_groups?: boolean;
   records: Untrusted[];
+  /** Record Group name that supplied this inherited record set (F18). */
+  source_group?: string;
   /** Types of the sets of the same name that took the place of this one. */
   superseded_by: string[];
   /** Types of the sets of the same name that become active again if this one is deleted. */
@@ -554,6 +766,8 @@ export interface RRsetInput {
   disabled?: boolean;
   /** Optional UTC instant for automatic removal, or null to clear (F10). */
   expires_at?: string | null;
+  /** Block lower-precedence Record Group RRsets for this (owner, type), even when merge=true (F18). */
+  override_groups?: boolean;
   records: Sent[];
   /** Synchronize PTR records in hosted reverse zones for A/AAAA records (F10). */
   sync_ptr?: boolean;
@@ -570,6 +784,48 @@ export interface RRsetPage {
 export interface RRsetValue {
   records: Untrusted[];
   ttl: number;
+}
+
+/** A reusable Record Group synchronized across the server cluster (F18, specs/021). */
+export interface RecordGroup {
+  /** Whether NS records at `@` are permitted inside this group. */
+  allow_apex_ns: boolean;
+  /** Version of the newest change to this group or its RRsets; sent in `If-Match` on restore. */
+  content_version: string;
+  created_at: string;
+  description: Untrusted;
+  /** When true, the group stops supplying records to linked zones without losing attachments. */
+  disabled: boolean;
+  inactive_rrset_count: number;
+  name: string;
+  rrset_count: number;
+  updated_at: string;
+  /** Version of the Record Group metadata; sent in `If-Match` on metadata update and delete. */
+  version: string;
+  /** Total number of zones and named views currently linked to this group. */
+  zone_count: number;
+}
+
+export interface RecordGroupConflict extends Problem {
+  current: RecordGroup;
+}
+
+export interface RecordGroupCreateRequest {
+  allow_apex_ns?: boolean;
+  description?: Sent;
+  disabled?: boolean;
+  name: string;
+}
+
+export interface RecordGroupPage {
+  items: RecordGroup[];
+  next_cursor: string | null;
+}
+
+export interface RecordGroupUpdateRequest {
+  allow_apex_ns?: boolean;
+  description?: Sent;
+  disabled?: boolean;
 }
 
 /** All the sets that a batch changed. */
@@ -832,6 +1088,8 @@ export interface UserPage {
 export interface View {
   /** Uppercase ISO 3166-1 alpha-2 country codes matched via the local GeoIP database. */
   countries: string[];
+  /** Non-fatal Record Group composition warnings currently active on this named view (F18). */
+  group_warnings?: GroupCompositionWarning[];
   /** Overridden record sets in this view that are not in the answers. */
   inactive: number;
   name: string;
@@ -840,6 +1098,8 @@ export interface View {
   priority: number;
   /** Private split-horizon view; never evaluates EDNS Client Subnet (RFC 7871, D-0060). */
   private: boolean;
+  /** Ordered list of Record Group names attached specifically to this named view (up to 32; F18). */
+  record_groups?: string[];
   /** Number of overridden record sets stored in this view. */
   sets: number;
   version: string;
@@ -867,6 +1127,8 @@ export interface ViewUpdate {
   priority: number;
   /** Mark this view as private/internal so it never evaluates EDNS Client Subnet (default false). */
   private?: boolean;
+  /** Ordered list of Record Group names attached specifically to this named view (up to 32; empty array or null detaches all; omit to preserve existing; F18). */
+  record_groups?: string[] | null;
 }
 
 export interface WaitingProblem extends Problem {
@@ -894,12 +1156,16 @@ export interface Zone {
   dnssec: DnssecState;
   /** Whether EDNS Client Subnet (RFC 7871) is opted in for public views of this zone (F13, default false). */
   ecs_enabled: boolean;
+  /** Non-fatal Record Group composition warnings currently active on this zone (F18). */
+  group_warnings?: GroupCompositionWarning[];
   /** Sets that are not in the answers. */
   inactive_rrset_count: number;
   kind: ZoneKind;
   name: Untrusted;
   /** Logging of the queries for this zone, in all the servers. */
   query_log: Switch;
+  /** Ordered list of Record Group names attached to this primary zone (up to 32; F18). */
+  record_groups?: string[];
   /** Optional per-zone override for RFC 9567 DNS Error Reporting agent domain (F16). Null inherits dns.report_channel; empty string disables. */
   report_channel?: Untrusted | null;
   /** Role of the account in this zone, or of the token when it is less. */
@@ -938,6 +1204,8 @@ export interface ZoneOptionsChange {
   confine_to_zone?: boolean | null;
   /** Administratively disable or enable DNS answers for this zone (F10). */
   disabled?: boolean;
+  /** Ordered list of Record Group names attached to this primary zone (up to 32; empty array or null detaches all; F18). */
+  record_groups?: string[] | null;
   /** Optional per-zone override for RFC 9567 monitoring agent domain (F16). Empty string disables; null clears override to inherit server default. */
   report_channel?: Sent | null;
   /** Active primary template zone supplying default records (F11). Requires read access to the target zone; empty string or null clears the template. */

@@ -11,9 +11,10 @@ import (
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
 	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
-var allTwelveTools = []string{
+var allTools = []string{
 	"list_zones",
 	"get_zone",
 	"list_records",
@@ -26,10 +27,21 @@ var allTwelveTools = []string{
 	"get_servers",
 	"import_zone",
 	"export_zone",
+	"list_record_groups",
+	"get_record_group",
+	"create_record_group",
+	"update_record_group",
+	"delete_record_group",
+	"list_group_records",
+	"apply_group_changes",
+	"attach_record_group",
+	"detach_record_group",
+	"get_group_history",
+	"restore_group",
 }
 
-// TestRoleMatrix verifies every actor from specs/010 and specs/012:50 against both
-// tools/list and tools/call across all 12 tools.
+// TestRoleMatrix verifies every actor from specs/010, specs/012, and specs/021 against both
+// tools/list and tools/call across all 23 tools.
 func TestRoleMatrix(t *testing.T) {
 	x := newTester(t)
 
@@ -41,6 +53,11 @@ func TestRoleMatrix(t *testing.T) {
 	x.putRecord("example.com", "_acme-challenge.sub", "TXT", `"toksub"`)
 	x.putRecord("other.example", "www", "A", "198.51.100.1")
 	x.addServerRecord(x.store.ServerID().String(), "ns1", []string{"192.0.2.1:2054"}, "0.0.5")
+	if _, err := x.store.CreateRecordGroup(t.Context(), store.CreateRecordGroupRequest{
+		Author: "test", Source: store.SourceCLI, Name: "shared-group", Description: "matrix",
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	// Accounts & permissions.
 	x.addAccount("viewer", false)
@@ -138,7 +155,7 @@ func TestRoleMatrix(t *testing.T) {
 			o.body = map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
 			assertHTTPProblem(t, x.doHTTP(o), bc.wantStatus, bc.wantCode)
 
-			for _, tool := range allTwelveTools {
+			for _, tool := range allTools {
 				o := bc.opts
 				o.body = map[string]any{
 					"jsonrpc": "2.0",
@@ -170,61 +187,90 @@ func TestRoleMatrix(t *testing.T) {
 		{
 			name:       "global_admin",
 			token:      adminGlobalTok,
-			wantListed: allTwelveTools,
+			wantListed: allTools,
 			inZone: map[string]outcome{
 				"list_zones": allow, "get_zone": allow, "list_records": allow, "apply_changes": allow,
 				"get_history": allow, "restore": allow, "create_zone": allow, "delete_zone": allow,
 				"get_dnssec": allow, "get_servers": allow, "import_zone": allow, "export_zone": allow,
+				"list_record_groups": allow, "get_record_group": allow, "create_record_group": allow,
+				"update_record_group": allow, "delete_record_group": allow, "list_group_records": allow,
+				"apply_group_changes": allow, "attach_record_group": allow, "detach_record_group": allow,
+				"get_group_history": allow, "restore_group": allow,
 			},
 			outZone: map[string]outcome{
 				"get_zone": allow, "list_records": allow, "apply_changes": allow,
 				"get_history": allow, "restore": allow, "get_dnssec": allow,
 				"import_zone": allow, "export_zone": allow,
+				"attach_record_group": allow, "detach_record_group": allow,
 			},
 		},
 		{
-			name:       "scoped_admin",
-			token:      adminScopedTok,
-			wantListed: []string{"list_zones", "get_zone", "list_records", "apply_changes", "get_history", "restore", "get_dnssec", "import_zone", "export_zone"},
+			name:  "scoped_admin",
+			token: adminScopedTok,
+			wantListed: []string{
+				"list_zones", "get_zone", "list_records", "apply_changes", "get_history", "restore", "get_dnssec", "import_zone", "export_zone",
+				"list_record_groups", "get_record_group", "list_group_records", "attach_record_group", "detach_record_group", "get_group_history",
+			},
 			inZone: map[string]outcome{
 				"list_zones": allow, "get_zone": allow, "list_records": allow, "apply_changes": allow,
 				"get_history": allow, "restore": allow, "create_zone": forbid, "delete_zone": forbid,
 				"get_dnssec": allow, "get_servers": forbid, "import_zone": allow, "export_zone": allow,
+				"list_record_groups": allow, "get_record_group": allow, "create_record_group": forbid,
+				"update_record_group": forbid, "delete_record_group": forbid, "list_group_records": allow,
+				"apply_group_changes": forbid, "attach_record_group": allow, "detach_record_group": allow,
+				"get_group_history": allow, "restore_group": forbid,
 			},
 			outZone: map[string]outcome{
 				"get_zone": miss, "list_records": miss, "apply_changes": miss,
 				"get_history": miss, "restore": miss, "get_dnssec": miss,
 				"import_zone": miss, "export_zone": miss,
+				"attach_record_group": miss, "detach_record_group": miss,
 			},
 		},
 		{
-			name:       "editor",
-			token:      editorTok,
-			wantListed: []string{"list_zones", "get_zone", "list_records", "apply_changes", "get_history", "restore", "get_dnssec", "import_zone", "export_zone"},
+			name:  "editor",
+			token: editorTok,
+			wantListed: []string{
+				"list_zones", "get_zone", "list_records", "apply_changes", "get_history", "restore", "get_dnssec", "import_zone", "export_zone",
+				"list_record_groups", "get_record_group", "list_group_records", "attach_record_group", "detach_record_group", "get_group_history",
+			},
 			inZone: map[string]outcome{
 				"list_zones": allow, "get_zone": allow, "list_records": allow, "apply_changes": allow,
 				"get_history": allow, "restore": allow, "create_zone": forbid, "delete_zone": forbid,
 				"get_dnssec": allow, "get_servers": forbid, "import_zone": allow, "export_zone": allow,
+				"list_record_groups": allow, "get_record_group": allow, "create_record_group": forbid,
+				"update_record_group": forbid, "delete_record_group": forbid, "list_group_records": allow,
+				"apply_group_changes": forbid, "attach_record_group": allow, "detach_record_group": allow,
+				"get_group_history": allow, "restore_group": forbid,
 			},
 			outZone: map[string]outcome{
 				"get_zone": miss, "list_records": miss, "apply_changes": miss,
 				"get_history": miss, "restore": miss, "get_dnssec": miss,
 				"import_zone": miss, "export_zone": miss,
+				"attach_record_group": miss, "detach_record_group": miss,
 			},
 		},
 		{
-			name:       "viewer",
-			token:      viewerTok,
-			wantListed: []string{"list_zones", "get_zone", "list_records", "get_history", "get_dnssec", "export_zone"},
+			name:  "viewer",
+			token: viewerTok,
+			wantListed: []string{
+				"list_zones", "get_zone", "list_records", "get_history", "get_dnssec", "export_zone",
+				"list_record_groups", "get_record_group", "list_group_records", "get_group_history",
+			},
 			inZone: map[string]outcome{
 				"list_zones": allow, "get_zone": allow, "list_records": allow, "apply_changes": forbid,
 				"get_history": allow, "restore": forbid, "create_zone": forbid, "delete_zone": forbid,
 				"get_dnssec": allow, "get_servers": forbid, "import_zone": forbid, "export_zone": allow,
+				"list_record_groups": allow, "get_record_group": allow, "create_record_group": forbid,
+				"update_record_group": forbid, "delete_record_group": forbid, "list_group_records": allow,
+				"apply_group_changes": forbid, "attach_record_group": forbid, "detach_record_group": forbid,
+				"get_group_history": allow, "restore_group": forbid,
 			},
 			outZone: map[string]outcome{
 				"get_zone": miss, "list_records": miss, "apply_changes": miss,
 				"get_history": miss, "restore": miss, "get_dnssec": miss,
 				"import_zone": miss, "export_zone": miss,
+				"attach_record_group": forbid, "detach_record_group": forbid,
 			},
 		},
 		{
@@ -235,11 +281,16 @@ func TestRoleMatrix(t *testing.T) {
 				"list_zones": allow, "get_zone": allow, "list_records": allow, "apply_changes": allow,
 				"get_history": notAccepted, "restore": notAccepted, "create_zone": notAccepted, "delete_zone": notAccepted,
 				"get_dnssec": notAccepted, "get_servers": notAccepted, "import_zone": notAccepted, "export_zone": notAccepted,
+				"list_record_groups": notAccepted, "get_record_group": notAccepted, "create_record_group": notAccepted,
+				"update_record_group": notAccepted, "delete_record_group": notAccepted, "list_group_records": notAccepted,
+				"apply_group_changes": notAccepted, "attach_record_group": notAccepted, "detach_record_group": notAccepted,
+				"get_group_history": notAccepted, "restore_group": notAccepted,
 			},
 			outZone: map[string]outcome{
 				"get_zone": miss, "list_records": miss, "apply_changes": miss,
 				"get_history": notAccepted, "restore": notAccepted, "get_dnssec": notAccepted,
 				"import_zone": notAccepted, "export_zone": notAccepted,
+				"attach_record_group": notAccepted, "detach_record_group": notAccepted,
 			},
 		},
 		{
@@ -250,11 +301,16 @@ func TestRoleMatrix(t *testing.T) {
 				"list_zones": allow, "get_zone": allow, "list_records": allow, "apply_changes": forbid,
 				"get_history": notAccepted, "restore": notAccepted, "create_zone": notAccepted, "delete_zone": notAccepted,
 				"get_dnssec": notAccepted, "get_servers": notAccepted, "import_zone": notAccepted, "export_zone": notAccepted,
+				"list_record_groups": notAccepted, "get_record_group": notAccepted, "create_record_group": notAccepted,
+				"update_record_group": notAccepted, "delete_record_group": notAccepted, "list_group_records": notAccepted,
+				"apply_group_changes": notAccepted, "attach_record_group": notAccepted, "detach_record_group": notAccepted,
+				"get_group_history": notAccepted, "restore_group": notAccepted,
 			},
 			outZone: map[string]outcome{
 				"get_zone": miss, "list_records": miss, "apply_changes": miss,
 				"get_history": notAccepted, "restore": notAccepted, "get_dnssec": notAccepted,
 				"import_zone": notAccepted, "export_zone": notAccepted,
+				"attach_record_group": notAccepted, "detach_record_group": notAccepted,
 			},
 		},
 		{
@@ -265,6 +321,10 @@ func TestRoleMatrix(t *testing.T) {
 				"list_zones": allow, "get_zone": miss, "list_records": miss, "apply_changes": miss,
 				"get_history": miss, "restore": miss, "create_zone": forbid, "delete_zone": forbid,
 				"get_dnssec": miss, "get_servers": forbid, "import_zone": miss, "export_zone": miss,
+				"list_record_groups": forbid, "get_record_group": forbid, "create_record_group": forbid,
+				"update_record_group": forbid, "delete_record_group": forbid, "list_group_records": forbid,
+				"apply_group_changes": forbid, "attach_record_group": forbid, "detach_record_group": forbid,
+				"get_group_history": forbid, "restore_group": forbid,
 			},
 		},
 	}
@@ -321,6 +381,67 @@ func TestRoleMatrix(t *testing.T) {
 				"confirm_zone": zName,
 				"version":      z.Version.String(),
 			}
+		case "list_record_groups":
+			return map[string]any{}
+		case "get_record_group", "list_group_records", "get_group_history":
+			return map[string]any{"name": "shared-group"}
+		case "create_record_group":
+			return map[string]any{"name": fmt.Sprintf("mcpgrp-%d", seq), "description": "matrix"}
+		case "update_record_group":
+			g, _ := x.store.RecordGroup("shared-group")
+			return map[string]any{"name": "shared-group", "version": g.Version.String(), "description": fmt.Sprintf("u%d", seq)}
+		case "delete_record_group":
+			gName := fmt.Sprintf("delgrp-%d", seq)
+			if _, err := x.store.CreateRecordGroup(t.Context(), store.CreateRecordGroupRequest{
+				Author: "test", Source: store.SourceCLI, Name: gName,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			g, _ := x.store.RecordGroup(gName)
+			return map[string]any{"name": gName, "confirm": gName, "version": g.Version.String()}
+		case "apply_group_changes":
+			return map[string]any{
+				"name": "shared-group",
+				"changes": []map[string]any{
+					{"op": "put", "name": fmt.Sprintf("grec%d", seq), "type": "TXT", "ttl": 300, "records": []string{`"ok"`}, "version": nil},
+				},
+			}
+		case "attach_record_group":
+			if zi, ok := x.store.ZoneInfo(store.ZoneKey(mustName(zone))); ok && slices.Contains(zi.RecordGroups, "shared-group") {
+				_, _ = x.store.DetachRecordGroup(t.Context(), store.DetachGroupRequest{
+					Author: "test", Source: store.SourceCLI, Group: "shared-group",
+					Targets: []store.GroupTarget{{Zone: mustName(zone)}},
+				})
+			}
+			return map[string]any{
+				"name":    "shared-group",
+				"targets": []map[string]any{{"zone": zone}},
+			}
+		case "detach_record_group":
+			if zi, ok := x.store.ZoneInfo(store.ZoneKey(mustName(zone))); ok && !slices.Contains(zi.RecordGroups, "shared-group") {
+				_, _ = x.store.AttachRecordGroup(t.Context(), store.AttachGroupRequest{
+					Author: "test", Source: store.SourceCLI, Group: "shared-group",
+					Targets: []store.GroupTarget{{Zone: mustName(zone)}},
+				})
+			}
+			return map[string]any{
+				"name":    "shared-group",
+				"targets": []map[string]any{{"zone": zone}},
+			}
+		case "restore_group":
+			br, err := x.store.CommitGroupRRsets(t.Context(), store.GroupBatchRequest{
+				Author: "test", Source: store.SourceCLI, Group: "shared-group",
+				Edits: []store.GroupRRsetEdit{{Owner: fmt.Sprintf("grst%d", seq), Type: dns.TypeA, TTL: 300, Records: []string{"192.0.2.88"}}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return map[string]any{
+				"name":    "shared-group",
+				"scope":   "batch",
+				"batch":   br.Version.String(),
+				"version": br.Version.String(),
+			}
 		default:
 			t.Fatalf("unhandled tool %q", tool)
 			return nil
@@ -335,15 +456,15 @@ func TestRoleMatrix(t *testing.T) {
 				t.Fatalf("tools/list = %v, want %v", got, actor.wantListed)
 			}
 			for _, td := range tools {
-				if td.Name == "delete_zone" {
+				if td.Name == "delete_zone" || td.Name == "delete_record_group" {
 					if !td.Annotations.DestructiveHint || td.Annotations.ReadOnlyHint {
-						t.Fatalf("delete_zone annotations = %+v, want destructiveHint=true readOnlyHint=false", td.Annotations)
+						t.Fatalf("%s annotations = %+v, want destructiveHint=true readOnlyHint=false", td.Name, td.Annotations)
 					}
 				}
 			}
 
 			acmeStyle := strings.HasPrefix(actor.name, "acme_")
-			for _, tool := range allTwelveTools {
+			for _, tool := range allTools {
 				want := actor.inZone[tool]
 				args := makeArgs(tool, "example.com", acmeStyle)
 				res := x.callTool(actor.token, tool, args)

@@ -904,8 +904,8 @@ func TestPaginationAndConcurrentCallsRace(t *testing.T) {
 			defer wg.Done()
 			for range 3 {
 				tools := x.listTools(tok)
-				if len(tools) != 12 {
-					t.Errorf("goroutine %d: got %d tools", idx, len(tools))
+				if len(tools) != len(catalog) {
+					t.Errorf("goroutine %d: got %d tools, want %d", idx, len(tools), len(catalog))
 				}
 				r := x.callTool(tok, "list_records", map[string]any{"zone": "a.example"})
 				if r.isError {

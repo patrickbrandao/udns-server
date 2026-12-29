@@ -181,6 +181,12 @@ var commands = []command{
 	}},
 	{name: "group", sub: []command{
 		{name: "secret", summary: "generate a new group secret", run: runGroupSecret},
+		{name: "list", summary: "list reusable record groups", run: runGroupList},
+		{name: "show", summary: "show details, records and linked zones of a record group", run: runGroupShow},
+		{name: "create", summary: "create a reusable record group", run: runGroupCreate},
+		{name: "delete", summary: "delete a reusable record group", run: runGroupDelete},
+		{name: "attach", summary: "attach a record group to a primary zone or view", run: runGroupAttach},
+		{name: "detach", summary: "detach a record group from a primary zone or view", run: runGroupDetach},
 	}},
 	{name: "healthcheck", summary: "exit with 0 if the running server is ready", run: runHealthcheck},
 	{name: "licenses", summary: "show third-party licenses and notices", run: runLicenses},

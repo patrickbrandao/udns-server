@@ -20,14 +20,16 @@ import (
 
 // viewResponse is the schema View of the contract.
 type viewResponse struct {
-	Name      string   `json:"name"`
-	Priority  int      `json:"priority"`
-	Networks  []string `json:"networks"`
-	Countries []string `json:"countries"`
-	Private   bool     `json:"private"`
-	Sets      int      `json:"sets"`
-	Inactive  int      `json:"inactive"`
-	Version   string   `json:"version"`
+	Name          string             `json:"name"`
+	Priority      int                `json:"priority"`
+	Networks      []string           `json:"networks"`
+	Countries     []string           `json:"countries"`
+	Private       bool               `json:"private"`
+	Sets          int                `json:"sets"`
+	Inactive      int                `json:"inactive"`
+	RecordGroups  []string           `json:"record_groups"`
+	GroupWarnings []groupWarningView `json:"group_warnings,omitempty"`
+	Version       string             `json:"version"`
 }
 
 func formatView(v store.ViewInfo) viewResponse {
@@ -39,15 +41,21 @@ func formatView(v store.ViewInfo) viewResponse {
 	if countries == nil {
 		countries = []string{}
 	}
+	groups := slices.Clone(v.RecordGroups)
+	if groups == nil {
+		groups = []string{}
+	}
 	return viewResponse{
-		Name:      v.View,
-		Priority:  v.Priority,
-		Networks:  nets,
-		Countries: countries,
-		Private:   v.Private,
-		Sets:      v.Sets,
-		Inactive:  v.Inactive,
-		Version:   v.Version.String(),
+		Name:          v.View,
+		Priority:      v.Priority,
+		Networks:      nets,
+		Countries:     countries,
+		Private:       v.Private,
+		Sets:          v.Sets,
+		Inactive:      v.Inactive,
+		RecordGroups:  groups,
+		GroupWarnings: toGroupWarnings(v.Zone, v.GroupWarnings),
+		Version:       v.Version.String(),
 	}
 }
 
@@ -94,7 +102,7 @@ func (a *API) viewEdit(r *request, item store.EditItem) store.Edit {
 	return edit
 }
 
-func readViewInput(f *form, needName bool) (string, store.ViewData) {
+func readViewInput(f *form, needName bool) (string, store.ViewData, bool, *problem) {
 	var name string
 	if needName {
 		before := len(f.findings)
@@ -160,12 +168,21 @@ func readViewInput(f *form, needName bool) (string, store.ViewData) {
 		private = f.boolean("private")
 	}
 
-	return name, store.ViewData{
-		Priority:  priority,
-		Networks:  networks,
-		Countries: countries,
-		Private:   private,
+	var recordGroups []string
+	var hasRecordGroups bool
+	var groupErr *problem
+	if f.has("record_groups") {
+		hasRecordGroups = true
+		recordGroups, groupErr = readRecordGroupList(f, "record_groups")
 	}
+
+	return name, store.ViewData{
+		Priority:     priority,
+		Networks:     networks,
+		Countries:    countries,
+		Private:      private,
+		RecordGroups: recordGroups,
+	}, hasRecordGroups, groupErr
 }
 
 type optionalText struct {
@@ -262,21 +279,40 @@ func (a *API) createView(r *request) (reply, error) {
 	if err != nil {
 		return reply{}, err
 	}
-	name, data := readViewInput(f, true)
+	name, data, _, groupErr := readViewInput(f, true)
 	if err := f.done(); err != nil {
 		return reply{}, err
 	}
+	if groupErr != nil {
+		return reply{}, groupErr
+	}
 	encoded, err := store.EncodeViewData(data)
 	if err != nil {
+		if errors.Is(err, store.ErrTooManyRecordGroups) || errors.Is(err, store.ErrDuplicateRecordGroup) {
+			return reply{}, err
+		}
 		return reply{}, invalid("invalid_request", finding{Detail: sentence(err)})
 	}
 	if err := r.caller.Check(r, auth.Request{Action: auth.EditRecords, Zone: r.zone}); err != nil {
 		return reply{}, err
 	}
-	result, err := a.Store.Commit(r, a.viewEdit(r, store.EditItem{
-		Key:   store.ZoneViewKey(r.zone, name),
-		Value: store.Value{Data: encoded},
-	}))
+	by := r.caller.Edit()
+	result, err := a.Store.SetViewOptions(r, store.ViewOptionsChange{
+		Author: by.Author,
+		Source: by.Source,
+		Zone:   r.zone,
+		View:   name,
+		Data:   data,
+		Allowed: func(ctx context.Context) error {
+			if err := a.requireWritableZone(r); err != nil {
+				return err
+			}
+			return r.caller.Check(ctx, auth.Request{Action: auth.EditRecords, Zone: r.zone})
+		},
+		CheckGroup: func(ctx context.Context, group string) error {
+			return r.caller.Check(ctx, auth.Request{Action: auth.ReadRecordGroup, Group: group})
+		},
+	})
 	if err != nil {
 		return reply{}, viewCreateProblem(r.zone, err)
 	}
@@ -284,13 +320,14 @@ func (a *API) createView(r *request) (reply, error) {
 	if !ok {
 		parsed, _ := store.ParseViewData(encoded)
 		v = store.ViewInfo{
-			Zone:      r.zone,
-			View:      name,
-			Version:   result.Version,
-			Priority:  parsed.Priority,
-			Networks:  parsed.Networks,
-			Countries: parsed.Countries,
-			Private:   parsed.Private,
+			Zone:         r.zone,
+			View:         name,
+			Version:      result.Version,
+			Priority:     parsed.Priority,
+			Networks:     parsed.Networks,
+			Countries:    parsed.Countries,
+			Private:      parsed.Private,
+			RecordGroups: parsed.RecordGroups,
 		}
 	}
 	a.security(r, ulog.LevelInfo, "view created",
@@ -299,7 +336,7 @@ func (a *API) createView(r *request) (reply, error) {
 		ulog.Int("priority", v.Priority),
 	)
 	a.audit(r, "view.create", nameText(r.zone)+"/"+name,
-		fmt.Sprintf("priority=%d networks=%d countries=%d", v.Priority, len(v.Networks), len(v.Countries)))
+		fmt.Sprintf("priority=%d networks=%d countries=%d groups=%d", v.Priority, len(v.Networks), len(v.Countries), len(v.RecordGroups)))
 	return reply{status: http.StatusCreated, body: formatView(v), version: v.Version}, nil
 }
 
@@ -341,22 +378,46 @@ func (a *API) putView(r *request) (reply, error) {
 	if err != nil {
 		return reply{}, err
 	}
-	_, data := readViewInput(f, false)
+	_, data, hasRecordGroups, groupErr := readViewInput(f, false)
 	if err := f.done(); err != nil {
 		return reply{}, err
 	}
+	if groupErr != nil {
+		return reply{}, groupErr
+	}
+	if !hasRecordGroups {
+		if cur, ok := a.Store.ViewInfo(r.zone, name); ok {
+			data.RecordGroups = slices.Clone(cur.RecordGroups)
+		}
+	}
 	encoded, err := store.EncodeViewData(data)
 	if err != nil {
+		if errors.Is(err, store.ErrTooManyRecordGroups) || errors.Is(err, store.ErrDuplicateRecordGroup) {
+			return reply{}, err
+		}
 		return reply{}, invalid("invalid_request", finding{Detail: sentence(err)})
 	}
 	if err := r.caller.Check(r, auth.Request{Action: auth.EditRecords, Zone: r.zone}); err != nil {
 		return reply{}, err
 	}
-	result, err := a.Store.Commit(r, a.viewEdit(r, store.EditItem{
-		Key:   store.ZoneViewKey(r.zone, name),
-		Base:  r.base,
-		Value: store.Value{Data: encoded},
-	}))
+	by := r.caller.Edit()
+	result, err := a.Store.SetViewOptions(r, store.ViewOptionsChange{
+		Author: by.Author,
+		Source: by.Source,
+		Zone:   r.zone,
+		View:   name,
+		Base:   r.base,
+		Data:   data,
+		Allowed: func(ctx context.Context) error {
+			if err := a.requireWritableZone(r); err != nil {
+				return err
+			}
+			return r.caller.Check(ctx, auth.Request{Action: auth.EditRecords, Zone: r.zone})
+		},
+		CheckGroup: func(ctx context.Context, group string) error {
+			return r.caller.Check(ctx, auth.Request{Action: auth.ReadRecordGroup, Group: group})
+		},
+	})
 	if err != nil {
 		return reply{}, a.viewWriteProblem(r, name, err)
 	}
@@ -364,13 +425,14 @@ func (a *API) putView(r *request) (reply, error) {
 	if !ok {
 		parsed, _ := store.ParseViewData(encoded)
 		v = store.ViewInfo{
-			Zone:      r.zone,
-			View:      name,
-			Version:   result.Version,
-			Priority:  parsed.Priority,
-			Networks:  parsed.Networks,
-			Countries: parsed.Countries,
-			Private:   parsed.Private,
+			Zone:         r.zone,
+			View:         name,
+			Version:      result.Version,
+			Priority:     parsed.Priority,
+			Networks:     parsed.Networks,
+			Countries:    parsed.Countries,
+			Private:      parsed.Private,
+			RecordGroups: parsed.RecordGroups,
 		}
 	}
 	a.security(r, ulog.LevelInfo, "view updated",
@@ -379,7 +441,7 @@ func (a *API) putView(r *request) (reply, error) {
 		ulog.Int("priority", v.Priority),
 	)
 	a.audit(r, "view.update", nameText(r.zone)+"/"+name,
-		fmt.Sprintf("priority=%d networks=%d countries=%d", v.Priority, len(v.Networks), len(v.Countries)))
+		fmt.Sprintf("priority=%d networks=%d countries=%d groups=%d", v.Priority, len(v.Networks), len(v.Countries), len(v.RecordGroups)))
 	return reply{body: formatView(v), version: v.Version}, nil
 }
 

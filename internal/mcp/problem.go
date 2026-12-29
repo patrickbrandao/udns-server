@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/server"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
@@ -27,14 +28,20 @@ var statuses = map[string]int{
 	"not_found":               http.StatusNotFound,
 	"method_not_allowed":      http.StatusMethodNotAllowed,
 	"zone_exists":             http.StatusConflict,
+	"name_in_use":             http.StatusConflict,
 	"not_enough_memory":       http.StatusConflict,
 	"secret_missing":          http.StatusConflict,
 	"zone_read_only":          http.StatusConflict,
+	"group_in_use":            http.StatusConflict,
+	"duplicate_record_group":  http.StatusConflict,
 	"version_conflict":        http.StatusPreconditionFailed,
 	"body_too_large":          http.StatusRequestEntityTooLarge,
 	"unsupported_media_type":  http.StatusUnsupportedMediaType,
 	"invalid_request":         http.StatusUnprocessableEntity,
 	"invalid_zone":            http.StatusUnprocessableEntity,
+	"group_apex_ns_forbidden": http.StatusUnprocessableEntity,
+	"group_merge_singleton":   http.StatusUnprocessableEntity,
+	"too_many_record_groups":  http.StatusUnprocessableEntity,
 	"version_required":        http.StatusPreconditionRequired,
 	"rate_limited":            http.StatusTooManyRequests,
 	"internal_error":          http.StatusInternalServerError,
@@ -148,6 +155,40 @@ func problemOf(err error, write bool) *problem {
 	if p, ok := errors.AsType[*problem](err); ok {
 		return p
 	}
+	if inUse, ok := errors.AsType[*store.GroupInUseError](err); ok {
+		limit := min(len(inUse.Zones), maxFindings)
+		zones := make([]groupZoneRefView, 0, limit)
+		for _, ref := range inUse.Zones[:limit] {
+			zones = append(zones, groupZoneRefView{Zone: nameText(ref.Zone), View: nonEmptyStrPtr(ref.View)})
+		}
+		p := &problem{
+			code:   "group_in_use",
+			detail: sentence(store.ErrGroupInUse),
+			extra:  map[string]any{"zone_count": inUse.TotalZones, "zones": zones},
+			cause:  err,
+		}
+		return p
+	}
+	if errors.Is(err, dns.ErrGroupApexNSForbidden) {
+		p := invalid("group_apex_ns_forbidden", fieldFinding("type", sentence(dns.ErrGroupApexNSForbidden)))
+		p.cause = err
+		return p
+	}
+	if errors.Is(err, dns.ErrGroupMergeSingleton) {
+		p := invalid("group_merge_singleton", fieldFinding("merge", sentence(dns.ErrGroupMergeSingleton)))
+		p.cause = err
+		return p
+	}
+	if errors.Is(err, store.ErrTooManyRecordGroups) {
+		p := invalid("too_many_record_groups", fieldFinding("record_groups", sentence(store.ErrTooManyRecordGroups)))
+		p.cause = err
+		return p
+	}
+	if errors.Is(err, store.ErrDuplicateRecordGroup) {
+		p := invalid("duplicate_record_group", fieldFinding("record_groups", sentence(store.ErrDuplicateRecordGroup)))
+		p.cause = err
+		return p
+	}
 	for _, c := range []struct {
 		err          error
 		code, detail string
@@ -165,6 +206,7 @@ func problemOf(err error, write bool) *problem {
 		{store.ErrPrivateMissing, "secret_missing", "The secret part of this item has not arrived from the other servers yet. " +
 			"Wait, or give a new one."},
 		{store.ErrZoneReadOnly, "zone_read_only", "This zone is read-only and cannot be edited directly."},
+		{store.ErrAliasReadOnly, "zone_read_only", "An alias zone cannot have record groups attached."},
 	} {
 		if errors.Is(err, c.err) {
 			return &problem{code: c.code, detail: c.detail, cause: err}

@@ -150,6 +150,8 @@ type zoneView struct {
 	AutoPTR         *autoPTRView        `json:"auto_ptr"`
 	ConfineToZone   *bool               `json:"confine_to_zone"`
 	ReportChannel   *string             `json:"report_channel"`
+	RecordGroups    []string            `json:"record_groups,omitempty"`
+	GroupWarnings   []groupWarningView  `json:"group_warnings,omitempty"`
 	StaleChallenges []string            `json:"stale_challenges"`
 	ContentVersion  string              `json:"content_version"`
 	Version         string              `json:"version"`
@@ -274,6 +276,10 @@ func toAutoPTRView(cfg *store.AutoPTRConfig) *autoPTRView {
 }
 
 func viewZone(z store.ZoneInfo, role auth.Role, stale []string) zoneView {
+	var recordGroups []string
+	if len(z.RecordGroups) > 0 {
+		recordGroups = slices.Clone(z.RecordGroups)
+	}
 	return zoneView{
 		Name:            nameText(z.Zone),
 		Kind:            string(store.NormalizeZoneKind(z.Kind)),
@@ -291,6 +297,7 @@ func viewZone(z store.ZoneInfo, role auth.Role, stale []string) zoneView {
 		AutoPTR:         toAutoPTRView(z.AutoPTR),
 		ConfineToZone:   z.ConfineToZone,
 		ReportChannel:   z.ReportChannel,
+		RecordGroups:    recordGroups,
 		StaleChallenges: append([]string{}, stale...),
 		ContentVersion:  z.Newest.String(),
 		Version:         z.Version.String(),
@@ -314,7 +321,11 @@ func (s *Server) zoneOf(r *request, z store.ZoneInfo, role auth.Role) (zoneView,
 			break
 		}
 	}
-	return viewZone(z, role, stale), nil
+	v := viewZone(z, role, stale)
+	if warns := s.Store.ZoneGroupWarnings(store.ZoneKey(z.Zone)); len(warns) > 0 {
+		v.GroupWarnings = toGroupWarnings(z.Zone, warns)
+	}
+	return v, nil
 }
 
 // findZone validates zone access and role. Missing or inaccessible zones always return not_found.

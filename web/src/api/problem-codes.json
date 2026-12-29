@@ -19,12 +19,28 @@
     "status": 409,
     "done": "nothing"
   },
+  "duplicate_record_group": {
+    "status": 409,
+    "done": "nothing"
+  },
   "forbidden": {
     "status": 403,
     "done": "nothing"
   },
   "forged_request": {
     "status": 403,
+    "done": "nothing"
+  },
+  "group_apex_ns_forbidden": {
+    "status": 422,
+    "done": "nothing"
+  },
+  "group_in_use": {
+    "status": 409,
+    "done": "nothing"
+  },
+  "group_merge_singleton": {
+    "status": 422,
     "done": "nothing"
   },
   "insecure_connection": {
@@ -129,6 +145,10 @@
   },
   "too_many_attempts": {
     "status": 429,
+    "done": "nothing"
+  },
+  "too_many_record_groups": {
+    "status": 422,
     "done": "nothing"
   },
   "unsupported_media_type": {

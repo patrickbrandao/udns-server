@@ -331,6 +331,126 @@ func (s *failingStore) SetCatalogMembers(ctx context.Context, c store.CatalogMem
 	return result, err
 }
 
+func (s *failingStore) SetViewOptions(ctx context.Context, c store.ViewOptionsChange) (store.Result, error) {
+	s.commits.Add(1)
+	s.wait()
+	if _, err := s.fails(); err != nil {
+		return store.Result{}, err
+	}
+	result, err := s.Store.SetViewOptions(ctx, c)
+	if f := s.afterCommit; f != nil {
+		s.afterCommit = nil
+		f()
+	}
+	return result, err
+}
+
+func (s *failingStore) GroupRRsets(ctx context.Context, group, search string, typ dns.Type) ([]store.GroupRRsetItem, error) {
+	s.reads.Add(1)
+	if err, _ := s.fails(); err != nil {
+		return nil, err
+	}
+	return s.Store.GroupRRsets(ctx, group, search, typ)
+}
+
+func (s *failingStore) GroupRRset(ctx context.Context, group, relOwner string, typ dns.Type) (store.GroupRRsetItem, error) {
+	s.reads.Add(1)
+	if err, _ := s.fails(); err != nil {
+		return store.GroupRRsetItem{}, err
+	}
+	return s.Store.GroupRRset(ctx, group, relOwner, typ)
+}
+
+func (s *failingStore) ZoneEffectiveRRsets(ctx context.Context, zoneKey store.Key, includeInherited bool) ([]store.EffectiveRRset, error) {
+	s.reads.Add(1)
+	if err, _ := s.fails(); err != nil {
+		return nil, err
+	}
+	return s.Store.ZoneEffectiveRRsets(ctx, zoneKey, includeInherited)
+}
+
+func (s *failingStore) CreateRecordGroup(ctx context.Context, req store.CreateRecordGroupRequest) (store.Result, error) {
+	s.commits.Add(1)
+	s.wait()
+	if _, err := s.fails(); err != nil {
+		return store.Result{}, err
+	}
+	return s.Store.CreateRecordGroup(ctx, req)
+}
+
+func (s *failingStore) UpdateRecordGroup(ctx context.Context, req store.UpdateRecordGroupRequest) (store.Result, error) {
+	s.commits.Add(1)
+	s.wait()
+	if _, err := s.fails(); err != nil {
+		return store.Result{}, err
+	}
+	return s.Store.UpdateRecordGroup(ctx, req)
+}
+
+func (s *failingStore) DeleteRecordGroup(ctx context.Context, req store.DeleteRecordGroupRequest) (store.Result, error) {
+	s.commits.Add(1)
+	s.wait()
+	if _, err := s.fails(); err != nil {
+		return store.Result{}, err
+	}
+	return s.Store.DeleteRecordGroup(ctx, req)
+}
+
+func (s *failingStore) CommitGroupRRsets(ctx context.Context, req store.GroupBatchRequest) (store.GroupBatchResult, error) {
+	if req.DryRun {
+		s.wait()
+		return s.Store.CommitGroupRRsets(ctx, req)
+	}
+	s.commits.Add(1)
+	s.wait()
+	if _, err := s.fails(); err != nil {
+		return store.GroupBatchResult{}, err
+	}
+	return s.Store.CommitGroupRRsets(ctx, req)
+}
+
+func (s *failingStore) AttachRecordGroup(ctx context.Context, req store.AttachGroupRequest) (store.Result, error) {
+	s.commits.Add(1)
+	s.wait()
+	if _, err := s.fails(); err != nil {
+		return store.Result{}, err
+	}
+	return s.Store.AttachRecordGroup(ctx, req)
+}
+
+func (s *failingStore) DetachRecordGroup(ctx context.Context, req store.DetachGroupRequest) (store.Result, error) {
+	s.commits.Add(1)
+	s.wait()
+	if _, err := s.fails(); err != nil {
+		return store.Result{}, err
+	}
+	return s.Store.DetachRecordGroup(ctx, req)
+}
+
+func (s *failingStore) GroupHistory(ctx context.Context, q store.GroupHistoryQuery) ([]store.HistoryBatch, error) {
+	if err, _ := s.fails(); err != nil {
+		return nil, err
+	}
+	return s.Store.GroupHistory(ctx, q)
+}
+
+func (s *failingStore) PreviewRestoreGroup(ctx context.Context, r store.GroupRestore) (store.Restoration, error) {
+	s.wait()
+	if err, _ := s.fails(); err != nil {
+		return store.Restoration{}, err
+	}
+	return s.Store.PreviewRestoreGroup(ctx, r)
+}
+
+func (s *failingStore) RestoreGroup(ctx context.Context, r store.GroupRestore) (store.Restoration, error) {
+	s.commits.Add(1)
+	s.wait()
+	if _, err := s.fails(); err != nil {
+		return store.Restoration{}, err
+	}
+	return s.Store.RestoreGroup(ctx, r)
+}
+
 type fakeTransferController struct{}
 
 func (fakeTransferController) TriggerResync(dns.Name)                            {}
@@ -785,6 +905,61 @@ func (x *tester) zone(name string) store.ZoneInfo {
 func (x *tester) permit(name, zone string, role auth.Role) auth.Permission {
 	x.t.Helper()
 	return must[auth.Permission](x.t)(x.Auth.SetPermission(x.t.Context(), x.Auth.Operator(), name, mustName(zone), role, store.Version{}))
+}
+
+func (x *tester) addGroup(name string, opts ...func(*store.CreateRecordGroupRequest)) store.RecordGroupInfo {
+	x.t.Helper()
+	req := store.CreateRecordGroupRequest{
+		Author: "test",
+		Source: store.SourceCLI,
+		Name:   name,
+	}
+	for _, opt := range opts {
+		opt(&req)
+	}
+	must[store.Result](x.t)(x.store.Store.CreateRecordGroup(x.t.Context(), req))
+	return x.groupInfo(name)
+}
+
+func (x *tester) groupInfo(name string) store.RecordGroupInfo {
+	x.t.Helper()
+	g, ok := x.store.RecordGroup(name)
+	if !ok {
+		x.t.Fatalf("there is no record group %s", name)
+	}
+	return g
+}
+
+func (x *tester) putGroupRRset(group, owner, typ string, records ...string) store.Version {
+	x.t.Helper()
+	t := must[dns.Type](x.t)(dns.ParseType(typ))
+	var base store.Version
+	if it, err := x.store.Store.GroupRRset(x.t.Context(), group, owner, t); err == nil {
+		base = it.Version
+	}
+	br := must[store.GroupBatchResult](x.t)(x.store.Store.CommitGroupRRsets(x.t.Context(), store.GroupBatchRequest{
+		Author: "test",
+		Source: store.SourceCLI,
+		Group:  group,
+		Edits: []store.GroupRRsetEdit{{
+			Owner:   owner,
+			Type:    t,
+			Base:    base,
+			TTL:     300,
+			Records: records,
+		}},
+	}))
+	return br.Version
+}
+
+func (x *tester) attachGroup(group, zone string, view string) store.Version {
+	x.t.Helper()
+	return must[store.Result](x.t)(x.store.Store.AttachRecordGroup(x.t.Context(), store.AttachGroupRequest{
+		Author:  "test",
+		Source:  store.SourceCLI,
+		Group:   group,
+		Targets: []store.GroupTarget{{Zone: mustName(zone), View: view}},
+	})).Version
 }
 
 var errBroken = errors.New("broken by the test")

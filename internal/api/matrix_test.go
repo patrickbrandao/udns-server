@@ -15,9 +15,16 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
-// pending has the operations of the contract that the server does not have yet. All 48 operations of the
+// pending has the operations of the contract that the server does not have yet. All 76 operations of the
 // contract are now active.
 var pending = map[string]string{}
+
+func ensureSharedGroup(x *tester) store.RecordGroupInfo {
+	if g, ok := x.store.RecordGroup("shared-group"); ok {
+		return g
+	}
+	return x.addGroup("shared-group")
+}
 
 func ensureCatalogZone(x *tester, who actor) {
 	cat := mustName("cat.example")
@@ -333,6 +340,108 @@ var samples = map[string]func(x *tester, who actor, n int) call{
 	},
 	"listAudit":    func(*tester, actor, int) call { return call{path: "/audit"} },
 	"listAccesses": func(*tester, actor, int) call { return call{path: "/access-log"} },
+	"listRecordGroups": func(*tester, actor, int) call {
+		return call{path: "/record-groups"}
+	},
+	"createRecordGroup": func(_ *tester, _ actor, n int) call {
+		return call{
+			path: "/record-groups",
+			body: map[string]any{"name": fmt.Sprintf("grp-%d", n), "description": "matrix group"},
+		}
+	},
+	"getRecordGroup": func(x *tester, _ actor, _ int) call {
+		ensureSharedGroup(x)
+		return call{path: "/record-groups/shared-group"}
+	},
+	"updateRecordGroup": func(x *tester, _ actor, n int) call {
+		g := ensureSharedGroup(x)
+		return call{
+			path:    "/record-groups/shared-group",
+			ifMatch: g.Version.String(),
+			body:    map[string]any{"description": fmt.Sprintf("updated %d", n)},
+		}
+	},
+	"deleteRecordGroup": func(x *tester, who actor, n int) call {
+		if who.Role != contract.Administrator || who.TemporaryPassword || who.Credential == contract.NoCredential || who.Credential == contract.AcmeTokenCredential {
+			g := ensureSharedGroup(x)
+			return call{path: "/record-groups/shared-group", ifMatch: g.Version.String()}
+		}
+		name := fmt.Sprintf("del-grp-%d", n)
+		g := x.addGroup(name)
+		return call{path: "/record-groups/" + name, ifMatch: g.Version.String()}
+	},
+	"listGroupRRsets": func(x *tester, _ actor, _ int) call {
+		ensureSharedGroup(x)
+		return call{path: "/record-groups/shared-group/rrsets"}
+	},
+	"putGroupRRset": func(x *tester, _ actor, n int) call {
+		ensureSharedGroup(x)
+		return call{
+			path:   fmt.Sprintf("/record-groups/shared-group/rrsets/rec%d/TXT", n),
+			header: http.Header{"If-None-Match": {"*"}},
+			body:   map[string]any{"records": []string{"x"}},
+		}
+	},
+	"deleteGroupRRset": func(x *tester, _ actor, n int) call {
+		ensureSharedGroup(x)
+		owner := fmt.Sprintf("delrec%d", n)
+		ver := x.putGroupRRset("shared-group", owner, "TXT", "x")
+		return call{
+			path:    "/record-groups/shared-group/rrsets/" + owner + "/TXT",
+			ifMatch: ver.String(),
+		}
+	},
+	"createGroupBatch": func(x *tester, _ actor, n int) call {
+		ensureSharedGroup(x)
+		return call{
+			path: "/record-groups/shared-group/batches",
+			body: map[string]any{"changes": []any{map[string]any{
+				"op": "put", "name": fmt.Sprintf("batch%d", n), "type": "TXT", "records": []string{"x"}, "version": nil,
+			}}},
+		}
+	},
+	"listGroupZones": func(x *tester, _ actor, _ int) call {
+		ensureSharedGroup(x)
+		return call{path: "/record-groups/shared-group/zones"}
+	},
+	"attachRecordGroup": func(x *tester, _ actor, _ int) call {
+		ensureSharedGroup(x)
+		if z := x.zone("example.com"); slices.Contains(z.RecordGroups, "shared-group") {
+			must[store.Result](x.t)(x.store.Store.DetachRecordGroup(x.t.Context(), store.DetachGroupRequest{
+				Author:  "test",
+				Source:  store.SourceCLI,
+				Group:   "shared-group",
+				Targets: []store.GroupTarget{{Zone: mustName("example.com")}},
+			}))
+		}
+		return call{
+			path: "/record-groups/shared-group/attach",
+			body: map[string]any{"targets": []any{map[string]any{"zone": "example.com"}}},
+		}
+	},
+	"detachRecordGroup": func(x *tester, _ actor, _ int) call {
+		ensureSharedGroup(x)
+		if z := x.zone("example.com"); !slices.Contains(z.RecordGroups, "shared-group") {
+			x.attachGroup("shared-group", "example.com", "")
+		}
+		return call{
+			path: "/record-groups/shared-group/detach",
+			body: map[string]any{"targets": []any{map[string]any{"zone": "example.com"}}},
+		}
+	},
+	"listGroupHistory": func(x *tester, _ actor, _ int) call {
+		ensureSharedGroup(x)
+		return call{path: "/record-groups/shared-group/history"}
+	},
+	"restoreRecordGroup": func(x *tester, _ actor, n int) call {
+		ensureSharedGroup(x)
+		ver := x.putGroupRRset("shared-group", fmt.Sprintf("rst%d", n), "A", "192.0.2.1")
+		return call{
+			path:    "/record-groups/shared-group/restore",
+			ifMatch: ver.String(),
+			body:    map[string]any{"scope": "batch", "batch": ver.String()},
+		}
+	},
 }
 
 // actor is somebody who makes requests.
@@ -601,7 +710,7 @@ func TestRefusals(t *testing.T) {
 		for _, name := range route.query {
 			refused(400, "malformed_request", func(c *call) { c.path += "?" + name + "=1&" + name + "=1" })
 		}
-		for _, name := range []string{"dry_run", "active", "query_log"} {
+		for _, name := range []string{"dry_run", "active", "query_log", "include_inherited", "force"} {
 			if slices.Contains(route.query, name) {
 				for _, value := range []string{"", "1", "True", "yes"} {
 					refused(400, "malformed_request", func(c *call) { c.path += "?" + name + "=" + value })

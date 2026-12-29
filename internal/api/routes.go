@@ -7,7 +7,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/auth"
 )
 
-// allRoutes returns all 62 operations of the contract.
+// allRoutes returns all 76 operations of the contract.
 func (a *API) allRoutes() []route {
 	const get, post, put, patch, del = http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete
 	const admin = auth.Administrator
@@ -35,7 +35,7 @@ func (a *API) allRoutes() []route {
 		{method: put, path: "/zones/{zone}/views/{view}", role: auth.Editor, version: needsVersion, body: maxBody, handle: a.putView},
 		{method: del, path: "/zones/{zone}/views/{view}", role: auth.Editor, version: needsVersion, handle: a.deleteView},
 		{method: get, path: "/zones/{zone}/rrsets", role: auth.Viewer, credentials: anyCredential,
-			query: lists("name", "type", "search", "active", "view"), handle: a.listRRsets},
+			query: lists("name", "type", "search", "active", "view", "include_inherited"), handle: a.listRRsets},
 		{method: get, path: "/zones/{zone}/rrsets/{name}/{type}", role: auth.Viewer, credentials: anyCredential,
 			query: []string{"view"}, handle: a.getRRset},
 		{method: put, path: "/zones/{zone}/rrsets/{name}/{type}", role: auth.Editor, credentials: anyCredential,
@@ -89,6 +89,21 @@ func (a *API) allRoutes() []route {
 		{method: put, path: "/debug", role: admin, version: needsVersion, body: maxBody, handle: a.setDebug},
 		{method: get, path: "/audit", role: admin, query: lists("account"), handle: a.listAudit},
 		{method: get, path: "/access-log", role: admin, query: lists("account"), handle: a.listAccesses},
+
+		{method: get, path: "/record-groups", role: auth.Viewer, query: lists("search"), handle: a.listRecordGroups},
+		{method: post, path: "/record-groups", role: admin, body: maxBody, handle: a.createRecordGroup},
+		{method: get, path: "/record-groups/{group}", role: auth.Viewer, handle: a.getRecordGroup},
+		{method: put, path: "/record-groups/{group}", role: admin, version: needsVersion, body: maxBody, handle: a.updateRecordGroup},
+		{method: del, path: "/record-groups/{group}", role: admin, query: []string{"force"}, version: needsVersion, handle: a.deleteRecordGroup},
+		{method: get, path: "/record-groups/{group}/rrsets", role: auth.Viewer, query: lists("search", "type"), handle: a.listGroupRRsets},
+		{method: put, path: "/record-groups/{group}/rrsets/{name}/{type}", role: admin, version: versionOrNew, body: maxBody, handle: a.putGroupRRset},
+		{method: del, path: "/record-groups/{group}/rrsets/{name}/{type}", role: admin, version: needsVersion, handle: a.deleteGroupRRset},
+		{method: post, path: "/record-groups/{group}/batches", role: admin, query: []string{"dry_run"}, body: maxBody, handle: a.createGroupBatch},
+		{method: get, path: "/record-groups/{group}/zones", role: auth.Viewer, query: pageQuery, handle: a.listGroupZones},
+		{method: post, path: "/record-groups/{group}/attach", role: auth.Editor, body: maxBody, handle: a.attachRecordGroup},
+		{method: post, path: "/record-groups/{group}/detach", role: auth.Editor, body: maxBody, handle: a.detachRecordGroup},
+		{method: get, path: "/record-groups/{group}/history", role: auth.Viewer, query: lists("name", "type"), handle: a.listGroupHistory},
+		{method: post, path: "/record-groups/{group}/restore", role: admin, query: []string{"dry_run"}, version: unlessDryRun, body: maxBody, handle: a.restoreRecordGroup},
 	}
 	for i := range routes {
 		routes[i].segments = strings.Split(routes[i].path[1:], "/")

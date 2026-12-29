@@ -51,7 +51,7 @@ _udns_server() {
             completion) COMPREPLY=( $(compgen -W "bash zsh" -- "${cur}") ); return 0 ;;
             config)     COMPREPLY=( $(compgen -W "check" -- "${cur}") ); return 0 ;;
             debug)      COMPREPLY=( $(compgen -W "on off" -- "${cur}") ); return 0 ;;
-            group)      COMPREPLY=( $(compgen -W "secret" -- "${cur}") ); return 0 ;;
+            group)      COMPREPLY=( $(compgen -W "secret list show create delete attach detach" -- "${cur}") ); return 0 ;;
             query-log)  COMPREPLY=( $(compgen -W "on off" -- "${cur}") ); return 0 ;;
             server)     COMPREPLY=( $(compgen -W "remove" -- "${cur}") ); return 0 ;;
             zone)       COMPREPLY=( $(compgen -W "import export check mem resync notify" -- "${cur}") ); return 0 ;;
@@ -130,6 +130,24 @@ _udns_server() {
         group:secret)
             COMPREPLY=( $(compgen -W "--json -h --help" -- "${cur}") )
             ;;
+        group:list)
+            COMPREPLY=( $(compgen -W "--config --search --json -h --help" -- "${cur}") )
+            ;;
+        group:show)
+            COMPREPLY=( $(compgen -W "--config --json -h --help" -- "${cur}") )
+            ;;
+        group:create)
+            COMPREPLY=( $(compgen -W "--config --description --disabled --allow-apex-ns --json -h --help" -- "${cur}") )
+            ;;
+        group:delete)
+            COMPREPLY=( $(compgen -W "--config --force --json -h --help" -- "${cur}") )
+            ;;
+        group:attach)
+            COMPREPLY=( $(compgen -W "--config --view --position --json -h --help" -- "${cur}") )
+            ;;
+        group:detach)
+            COMPREPLY=( $(compgen -W "--config --view --materialize --json -h --help" -- "${cur}") )
+            ;;
         backup:create|backup:list)
             COMPREPLY=( $(compgen -W "--config --json -h --help" -- "${cur}") )
             ;;
@@ -182,7 +200,7 @@ _udns_server() {
         'completion:generate shell completion script'
         'config:configuration utilities'
         'debug:toggle DNS and API debug logging'
-        'group:group secret management'
+        'group:group secret and reusable record group management'
         'healthcheck:exit with 0 if the running server is ready'
         'licenses:show third-party licenses and notices'
         'query-log:toggle DNS query logging'
@@ -251,11 +269,53 @@ _udns_server() {
             esac
             ;;
         group)
-            local -a subcmds=('secret:generate a new group secret')
+            local -a subcmds=(
+                'secret:generate a new group secret'
+                'list:list reusable record groups'
+                'show:show details, records and linked zones of a record group'
+                'create:create a reusable record group'
+                'delete:delete a reusable record group'
+                'attach:attach a record group to a primary zone or view'
+                'detach:detach a record group from a primary zone or view'
+            )
             if (( CURRENT == 3 )); then _describe -t commands 'group subcommand' subcmds; return; fi
             case "$words[3]" in
                 secret)
                     _arguments '--json[print as JSON]'
+                    ;;
+                list)
+                    _arguments '--config[configuration file]:file:_files' '--search[filter by name or description]:text:' '--json[print as JSON]'
+                    ;;
+                show)
+                    _arguments '--config[configuration file]:file:_files' '--json[print as JSON]' '*:group:'
+                    ;;
+                create)
+                    _arguments \
+                        '--config[configuration file]:file:_files' \
+                        '--description[optional description]:text:' \
+                        '--disabled[create group in disabled state]' \
+                        '--allow-apex-ns[allow apex NS records in this group]' \
+                        '--json[print as JSON]' \
+                        '*:group:'
+                    ;;
+                delete)
+                    _arguments '--config[configuration file]:file:_files' '--force[detach from all linked zones/views before deleting]' '--json[print as JSON]' '*:group:'
+                    ;;
+                attach)
+                    _arguments \
+                        '--config[configuration file]:file:_files' \
+                        '--view[named view identifier]:view:' \
+                        '--position[0-based priority index]:position:' \
+                        '--json[print as JSON]' \
+                        '1:group:' '2:zone:'
+                    ;;
+                detach)
+                    _arguments \
+                        '--config[configuration file]:file:_files' \
+                        '--view[named view identifier]:view:' \
+                        '--materialize[copy effective records into zone/view own records]' \
+                        '--json[print as JSON]' \
+                        '1:group:' '2:zone:'
                     ;;
             esac
             ;;

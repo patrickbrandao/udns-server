@@ -43,6 +43,12 @@ type rrsetView struct {
 	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
 	AutoHints      bool       `json:"auto_hints,omitempty"`
 	Weights        []uint32   `json:"weights,omitempty"`
+	OverrideGroups bool       `json:"override_groups,omitempty"`
+	Origin         string     `json:"origin,omitempty"`
+	SourceGroup    *string    `json:"source_group,omitempty"`
+	MergedFrom     []string   `json:"merged_from,omitempty"`
+	Overridden     bool       `json:"overridden,omitempty"`
+	Merge          bool       `json:"merge,omitempty"`
 	InactiveReason *string    `json:"inactive_reason"`
 	SupersededBy   []string   `json:"superseded_by"`
 	Supersedes     []string   `json:"supersedes"`
@@ -132,17 +138,18 @@ func typeTexts(types []dns.Type) []string {
 
 func viewRRset(d store.SetDetails) rrsetView {
 	v := rrsetView{
-		Name:         relativeText(d.Key.Name, d.Key.Zone),
-		Type:         d.Key.Type.String(),
-		valueView:    *viewValue(d.Key.Type, d.Value),
-		Active:       d.Active,
-		Editable:     d.Key.Type.Editable(),
-		Disabled:     d.Meta.Disabled,
-		AutoHints:    d.Meta.AutoHints,
-		SupersededBy: typeTexts(d.SupersededBy),
-		Supersedes:   typeTexts(d.Supersedes),
-		UpdatedAt:    instantOf(d.Version),
-		Version:      d.Version.String(),
+		Name:           relativeText(d.Key.Name, d.Key.Zone),
+		Type:           d.Key.Type.String(),
+		valueView:      *viewValue(d.Key.Type, d.Value),
+		Active:         d.Active,
+		Editable:       d.Key.Type.Editable(),
+		Disabled:       d.Meta.Disabled,
+		AutoHints:      d.Meta.AutoHints,
+		OverrideGroups: d.Meta.OverrideGroups,
+		SupersededBy:   typeTexts(d.SupersededBy),
+		Supersedes:     typeTexts(d.Supersedes),
+		UpdatedAt:      instantOf(d.Version),
+		Version:        d.Version.String(),
 	}
 	if d.Meta.Comment != "" {
 		c := d.Meta.Comment
@@ -166,6 +173,78 @@ func viewRRset(d store.SetDetails) rrsetView {
 		v.UpdatedBy = &d.Author
 	}
 	return v
+}
+
+func viewEffectiveRRset(zone dns.Name, e store.EffectiveRRset) rrsetView {
+	recs := make([]string, 0, e.RRset.Len())
+	for rec := range e.RRset.Records() {
+		recs = append(recs, recordText(e.Type, rec.Data))
+	}
+	v := rrsetView{
+		Name:           relativeText(e.Owner, zone),
+		Type:           e.Type.String(),
+		valueView:      valueView{TTL: e.RRset.TTL, Records: recs},
+		Active:         e.Active,
+		Editable:       e.Origin == dns.OriginDirect && e.Type.Editable(),
+		Disabled:       e.Meta.Disabled,
+		AutoHints:      e.Meta.AutoHints,
+		OverrideGroups: e.OverrideGroups,
+		Origin:         string(e.Origin),
+		SourceGroup:    nonEmptyStrPtr(e.SourceGroup),
+		Overridden:     e.Overridden,
+		Merge:          e.Merge,
+		SupersededBy:   typeTexts(e.SupersededBy),
+		Supersedes:     typeTexts(e.Supersedes),
+		UpdatedAt:      instantOf(e.Version),
+		Version:        e.Version.String(),
+	}
+	if len(e.MergedFrom) > 0 {
+		v.MergedFrom = slices.Clone(e.MergedFrom)
+	}
+	if e.Meta.Comment != "" {
+		c := e.Meta.Comment
+		v.Comment = &c
+	}
+	if e.Meta.ExpiresAt != nil {
+		t := e.Meta.ExpiresAt.UTC()
+		v.ExpiresAt = &t
+	}
+	if len(e.Meta.Weights) > 0 {
+		v.Weights = slices.Clone(e.Meta.Weights)
+	}
+	if !e.Active {
+		reason := "not_accepted"
+		if e.Superseded {
+			reason = "superseded"
+		}
+		v.InactiveReason = &reason
+	}
+	if e.Author != "" {
+		a := e.Author
+		v.UpdatedBy = &a
+	}
+	return v
+}
+
+func effectiveSetKey(e store.EffectiveRRset) string {
+	ov := byte('0')
+	if e.Overridden {
+		ov = '1'
+	}
+	act := byte('0')
+	if !e.Active {
+		act = '1'
+	}
+	var b strings.Builder
+	b.WriteString(nameKey(e.Owner))
+	b.WriteByte(0)
+	b.Write(binary.BigEndian.AppendUint16(nil, uint16(e.Type)))
+	b.WriteByte(ov)
+	b.WriteByte(act)
+	b.WriteString(string(e.Origin))
+	b.WriteByte(0)
+	b.WriteString(e.SourceGroup)
+	return b.String()
 }
 
 func relativeName(text string, zone dns.Name) (dns.Name, string) {
@@ -292,6 +371,16 @@ func (s *Server) toolListRecords(r *request, args jsontext.Value) (any, error) {
 		f.fail("search", "Must have from 1 to 255 characters.")
 	}
 	active := f.optionalBool("active")
+	includeInheritedPtr := f.optionalBool("include_inherited")
+	includeInherited := includeInheritedPtr != nil && *includeInheritedPtr
+	if includeInherited {
+		if r.identity.ACMEOnly {
+			return nil, newProblem("credential_not_accepted", "A token restricted to ACME challenges cannot read inherited record group entries.")
+		}
+		if r.identity.HasRules {
+			return nil, newProblem("forbidden", "A token restricted by granular rules cannot read inherited record group entries.")
+		}
+	}
 	cursorStr, _ := f.optionalText("cursor", 1024)
 	limit := f.optionalIntRange("limit", 1, maxPage, defaultPage)
 	if err := f.done(); err != nil {
@@ -325,10 +414,52 @@ func (s *Server) toolListRecords(r *request, args jsontext.Value) (any, error) {
 	if active != nil {
 		activeMark = strconv.FormatBool(*active)
 	}
-	mark := listMark("list_records", nameText(zone), rawView, rawName, rawType, filter.search, activeMark)
+	inheritedMark := ""
+	if includeInherited {
+		inheritedMark = "true"
+	}
+	mark := listMark("list_records", nameText(zone), rawView, rawName, rawType, filter.search, activeMark, inheritedMark)
 	last, err := decodeCursor(mark, cursorStr)
 	if err != nil {
 		return nil, err
+	}
+	if includeInherited {
+		var free func()
+		zone, _, free, err = s.hold(r, rawZone, auth.Viewer, zone, role)
+		if err != nil {
+			return nil, err
+		}
+		defer free()
+		zoneKey := store.ZoneViewKey(zone, rawView)
+		if _, ok := s.Store.ZoneInfo(zoneKey); !ok {
+			return nil, notFound()
+		}
+		all, err := s.Store.ZoneEffectiveRRsets(r, zoneKey, true)
+		if err != nil {
+			return nil, err
+		}
+		filtered := make([]store.EffectiveRRset, 0, len(all))
+		for _, e := range all {
+			if filter.name != nil && !e.Owner.Equal(*filter.name) {
+				continue
+			}
+			if filter.typ != 0 && e.Type != filter.typ {
+				continue
+			}
+			if filter.active != nil && e.Active != *filter.active {
+				continue
+			}
+			if filter.search != "" && !strings.Contains(strings.ToLower(relativeText(e.Owner, zone)), filter.search) {
+				continue
+			}
+			filtered = append(filtered, e)
+		}
+		slices.SortFunc(filtered, func(a, b store.EffectiveRRset) int {
+			return strings.Compare(effectiveSetKey(a), effectiveSetKey(b))
+		})
+		return listPage(filtered, limit, mark, last, effectiveSetKey, func(e store.EffectiveRRset) any {
+			return viewEffectiveRRset(zone, e)
+		})
 	}
 	var after store.SetID
 	if last != "" {
@@ -541,6 +672,11 @@ func readSetMeta(f *form, id store.SetID, view string, zone dns.Name, texts []st
 			f.fail("weights", "Must be a list of positive whole numbers or null.")
 		}
 	}
+	if b := f.optionalBool("override_groups"); b != nil {
+		hasAny = true
+		patch.SetOverrideGroups = true
+		patch.OverrideGroups = *b
+	}
 	if !hasAny {
 		return nil
 	}
@@ -667,7 +803,7 @@ func (s *Server) toolApplyChanges(r *request, args jsontext.Value) (any, error) 
 			item.Meta = readSetMeta(change, id, rawView, zone, nil, true)
 		default:
 			change.known["ttl"], change.known["records"] = true, true
-			for _, extra := range []string{"disabled", "comment", "expires_at", "auto_hints", "sync_ptr", "weights"} {
+			for _, extra := range []string{"disabled", "comment", "expires_at", "auto_hints", "sync_ptr", "weights", "override_groups"} {
 				change.known[extra] = true
 			}
 		}

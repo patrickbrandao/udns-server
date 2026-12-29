@@ -16,7 +16,7 @@ import (
 )
 
 // pendingOperations lists future-phase OpenAPI operations not yet implemented.
-// All 62 operations of openapi.yaml are now active in activeOperations.
+// All 76 operations of openapi.yaml are now active in activeOperations.
 var pendingOperations = map[string]string{}
 
 // loadContractYAML reads openapi.yaml directly and parses it with internal/api/contract.
@@ -593,6 +593,81 @@ func (r *runner) getViewVersion(ctx context.Context, zone, name string) (string,
 		return "", fmt.Errorf("get view %s in %s: status=%d body=%s", name, zone, res.status, res.body)
 	}
 	return res.etag, nil
+}
+
+func (r *runner) ensureRecordGroup(ctx context.Context, name string) (string, error) {
+	res, err := r.adminCall(ctx, http.MethodGet, "/record-groups/"+name, nil, "", nil)
+	if err != nil {
+		return "", err
+	}
+	if res.status == http.StatusOK {
+		return res.etag, nil
+	}
+	res, err = r.adminCall(ctx, http.MethodPost, "/record-groups", map[string]any{
+		"name":        name,
+		"description": "roles matrix group",
+	}, "", nil)
+	if err != nil {
+		return "", err
+	}
+	if res.status != http.StatusCreated {
+		return "", fmt.Errorf("create record group %s: status=%d body=%s", name, res.status, res.body)
+	}
+	return res.etag, nil
+}
+
+func (r *runner) createRecordGroup(ctx context.Context, name string) (string, error) {
+	res, err := r.adminCall(ctx, http.MethodPost, "/record-groups", map[string]any{
+		"name":        name,
+		"description": "roles matrix group",
+	}, "", nil)
+	if err != nil || res.status != http.StatusCreated {
+		return "", fmt.Errorf("create record group %s: err=%w status=%d body=%s", name, err, res.status, res.body)
+	}
+	return res.etag, nil
+}
+
+func (r *runner) putGroupRRset(ctx context.Context, group, owner, typ string, records []string) (string, error) {
+	res, err := r.adminCall(ctx, http.MethodPut, fmt.Sprintf("/record-groups/%s/rrsets/%s/%s", group, owner, typ),
+		map[string]any{"records": records}, "", http.Header{"If-None-Match": {"*"}})
+	if err != nil || res.status != http.StatusOK {
+		return "", fmt.Errorf("put group rrset %s/%s/%s: err=%w status=%d body=%s", group, owner, typ, err, res.status, res.body)
+	}
+	return res.etag, nil
+}
+
+func (r *runner) ensureGroupAttached(ctx context.Context, group, zone string, wantAttached bool) error {
+	res, err := r.adminCall(ctx, http.MethodGet, "/zones/"+zone, nil, "", nil)
+	if err != nil || res.status != http.StatusOK {
+		return fmt.Errorf("get zone %s: err=%w status=%d body=%s", zone, err, res.status, res.body)
+	}
+	m, err := decodeMap(res.body)
+	if err != nil {
+		return err
+	}
+	attached := false
+	if rawGroups, ok := m["record_groups"].([]any); ok {
+		for _, g := range rawGroups {
+			if gs, _ := g.(string); gs == group {
+				attached = true
+				break
+			}
+		}
+	}
+	if attached == wantAttached {
+		return nil
+	}
+	action := "/detach"
+	if wantAttached {
+		action = "/attach"
+	}
+	res, err = r.adminCall(ctx, http.MethodPost, "/record-groups/"+group+action, map[string]any{
+		"targets": []any{map[string]any{"zone": zone}},
+	}, "", nil)
+	if err != nil || res.status != http.StatusOK {
+		return fmt.Errorf("%s %s on %s: err=%w status=%d body=%s", action, group, zone, err, res.status, res.body)
+	}
+	return nil
 }
 
 func (r *runner) createTsigKey(ctx context.Context, zone, name string) (id, version string, err error) {
@@ -1333,6 +1408,154 @@ var activeOperations = map[string]opBuilder{
 	},
 	"listAccesses": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
 		return callSpec{path: "/access-log"}, nil
+	},
+	"listRecordGroups": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/record-groups"}, nil
+	},
+	"createRecordGroup": func(_ context.Context, _ *runner, _ *actor, n int) (callSpec, error) {
+		return callSpec{
+			path: "/record-groups",
+			body: map[string]any{
+				"name":        fmt.Sprintf("mgrp-%d", n),
+				"description": "matrix group",
+			},
+		}, nil
+	},
+	"getRecordGroup": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if _, err := r.ensureRecordGroup(ctx, "shared-group"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/record-groups/shared-group"}, nil
+	},
+	"updateRecordGroup": func(ctx context.Context, r *runner, _ *actor, n int) (callSpec, error) {
+		v, err := r.ensureRecordGroup(ctx, "shared-group")
+		if err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{
+			path:    "/record-groups/shared-group",
+			ifMatch: v,
+			body:    map[string]any{"description": fmt.Sprintf("updated-%d", n)},
+		}, nil
+	},
+	"deleteRecordGroup": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
+		if who.ca.Role != contract.Administrator || who.ca.TemporaryPassword ||
+			who.ca.Credential == contract.NoCredential || who.ca.Credential == contract.AcmeTokenCredential {
+			v, err := r.ensureRecordGroup(ctx, "shared-group")
+			if err != nil {
+				return callSpec{}, err
+			}
+			return callSpec{path: "/record-groups/shared-group", ifMatch: v}, nil
+		}
+		name := fmt.Sprintf("delgrp-%d", n)
+		v, err := r.createRecordGroup(ctx, name)
+		if err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/record-groups/" + name, ifMatch: v}, nil
+	},
+	"listGroupRRsets": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if _, err := r.ensureRecordGroup(ctx, "shared-group"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/record-groups/shared-group/rrsets"}, nil
+	},
+	"putGroupRRset": func(ctx context.Context, r *runner, _ *actor, n int) (callSpec, error) {
+		if _, err := r.ensureRecordGroup(ctx, "shared-group"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{
+			path:    fmt.Sprintf("/record-groups/shared-group/rrsets/rec%d/TXT", n),
+			headers: http.Header{"If-None-Match": {"*"}},
+			body:    map[string]any{"records": []string{"x"}},
+		}, nil
+	},
+	"deleteGroupRRset": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
+		if _, err := r.ensureRecordGroup(ctx, "shared-group"); err != nil {
+			return callSpec{}, err
+		}
+		owner, ver := "delrec0", "00000000000000010000000000000001"
+		if who.ca.Role == contract.Administrator && !who.ca.TemporaryPassword &&
+			who.ca.Credential != contract.NoCredential && who.ca.Credential != contract.AcmeTokenCredential {
+			owner = fmt.Sprintf("delrec%d", n)
+			var err error
+			ver, err = r.putGroupRRset(ctx, "shared-group", owner, "TXT", []string{"x"})
+			if err != nil {
+				return callSpec{}, err
+			}
+		}
+		return callSpec{
+			path:    "/record-groups/shared-group/rrsets/" + owner + "/TXT",
+			ifMatch: ver,
+		}, nil
+	},
+	"createGroupBatch": func(ctx context.Context, r *runner, _ *actor, n int) (callSpec, error) {
+		if _, err := r.ensureRecordGroup(ctx, "shared-group"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{
+			path: "/record-groups/shared-group/batches",
+			body: map[string]any{
+				"changes": []any{map[string]any{
+					"op": "put", "name": fmt.Sprintf("batch%d", n), "type": "TXT", "records": []string{"x"}, "version": nil,
+				}},
+			},
+		}, nil
+	},
+	"listGroupZones": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if _, err := r.ensureRecordGroup(ctx, "shared-group"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/record-groups/shared-group/zones"}, nil
+	},
+	"attachRecordGroup": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if _, err := r.ensureRecordGroup(ctx, "shared-group"); err != nil {
+			return callSpec{}, err
+		}
+		if err := r.ensureGroupAttached(ctx, "shared-group", "example.com", false); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{
+			path: "/record-groups/shared-group/attach",
+			body: map[string]any{"targets": []any{map[string]any{"zone": "example.com"}}},
+		}, nil
+	},
+	"detachRecordGroup": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if _, err := r.ensureRecordGroup(ctx, "shared-group"); err != nil {
+			return callSpec{}, err
+		}
+		if err := r.ensureGroupAttached(ctx, "shared-group", "example.com", true); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{
+			path: "/record-groups/shared-group/detach",
+			body: map[string]any{"targets": []any{map[string]any{"zone": "example.com"}}},
+		}, nil
+	},
+	"listGroupHistory": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if _, err := r.ensureRecordGroup(ctx, "shared-group"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/record-groups/shared-group/history"}, nil
+	},
+	"restoreRecordGroup": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
+		if _, err := r.ensureRecordGroup(ctx, "shared-group"); err != nil {
+			return callSpec{}, err
+		}
+		ver := "00000000000000010000000000000001"
+		if who.ca.Role == contract.Administrator && !who.ca.TemporaryPassword &&
+			who.ca.Credential != contract.NoCredential && who.ca.Credential != contract.AcmeTokenCredential {
+			var err error
+			ver, err = r.putGroupRRset(ctx, "shared-group", fmt.Sprintf("rst%d", n), "A", []string{"192.0.2.1"})
+			if err != nil {
+				return callSpec{}, err
+			}
+		}
+		return callSpec{
+			path:    "/record-groups/shared-group/restore",
+			ifMatch: ver,
+			body:    map[string]any{"scope": "batch", "batch": ver},
+		}, nil
 	},
 }
 

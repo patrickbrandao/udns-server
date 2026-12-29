@@ -100,6 +100,10 @@ func (t *route) ofZone() bool {
 	return t.path == "/zones/{zone}" || strings.HasPrefix(t.path, "/zones/{zone}/")
 }
 
+func (t *route) ofRecordGroup() bool {
+	return t.path == "/record-groups" || strings.HasPrefix(t.path, "/record-groups/")
+}
+
 // request is a request on its way through the base. A handler finds in it only what was checked.
 type request struct {
 	// Never replaced: the goroutines of the database go on reading it for a while.
@@ -439,11 +443,28 @@ func (a *API) authorize(r *request) error {
 		return newProblem("credential_not_accepted", "No token does this. Sign in, and use the session.")
 	case t.credentials == sessionOrToken && r.identity.ACMEOnly:
 		return newProblem("credential_not_accepted", "A token restricted to ACME challenges does not do this.")
-	case t.credentials == sessionOrToken && t.ofZone() && r.identity.HasRules:
-		return newProblem("forbidden", "A token restricted by granular rules cannot perform this zone-level operation.")
+	case t.credentials == sessionOrToken && (t.ofZone() || t.ofRecordGroup()) && r.identity.HasRules:
+		return newProblem("forbidden", "A token restricted by granular rules cannot perform this operation.")
 	}
 	if t.ofZone() {
 		return a.findZone(r)
+	}
+	if t.ofRecordGroup() {
+		switch t.role {
+		case auth.Viewer:
+			return r.caller.Check(r, auth.Request{Action: auth.ReadRecordGroup})
+		case auth.Editor:
+			ok, err := r.caller.HasAnyZoneRole(r, auth.Editor)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return auth.ErrForbidden
+			}
+			return nil
+		case auth.Administrator:
+			return r.caller.Check(r, auth.Request{Action: auth.ManageRecordGroup})
+		}
 	}
 	// Each one sees the list of its own zones: anybody who signed in has the role of viewer, for that.
 	if t.role == "" || t.role == auth.Viewer {

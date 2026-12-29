@@ -353,15 +353,21 @@ With `--json`, the result is one line of JSON on the standard output, valid or n
 | `warnings` | warnings, as text; empty when invalid |
 | `keys` | every key as `key`, `env`, `value`, `source` and `secret`, in the order of the configuration reference; empty when invalid |
 
-## group secret
+## group
 
 ```text
 udns-server group secret [--json]
+udns-server group list   [--config <file>] [--search <text>] [--json]
+udns-server group show   [--config <file>] [--json] <name>
+udns-server group create [--config <file>] [--description <text>] [--disabled] [--allow-apex-ns] [--json] <name>
+udns-server group delete [--config <file>] [--force] [--json] <name>
+udns-server group attach [--config <file>] [--view <view>] [--position <n>] [--json] <group> <zone>
+udns-server group detach [--config <file>] [--view <view>] [--materialize] [--json] <group> <zone>
 ```
 
-Generates a new group secret: 32 random bytes from the system random generator, printed as 64 lowercase hexadecimal
-digits on one line. Set the same value as `sync.group_secret` on every server of the group. Keep it in a file
-readable only by the service user:
+- **`group secret`** generates a new cluster synchronization group secret: 32 random bytes from the system random
+  generator, printed as 64 lowercase hexadecimal digits on one line. Set the same value as `sync.group_secret` on every
+  server of the group. Keep it in a file readable only by the service user:
 
 ```sh
 (umask 077 && udns-server group secret > /etc/udns/server/group.secret)
@@ -369,6 +375,21 @@ readable only by the service user:
 
 and point `sync.group_secret_file` (or `UDNS_SYNC_GROUP_SECRET_FILE`) to it. With `--json`, the output is
 `{"secret":"<64 hexadecimal digits>"}`.
+
+- **`group list`**, **`group show`**, **`group create`**, **`group delete`**, **`group attach`**, and **`group detach`**
+  manage reusable Record Groups (`specs/021`, `D-0069`) online via `<data_dir>/udns.sock` when the server is running, or
+  offline against `<data_dir>/udns.db` when stopped, recording CLI audit entries for every write:
+  - `group list` lists record groups with status (`active`/`disabled`), RRset count, linked-zone count, and description
+    (optionally filtered by `--search`).
+  - `group show <name>` prints group metadata, stored RRsets, and linked zones/views.
+  - `group create <name>` creates a new record group (optional `--description`, `--disabled`, `--allow-apex-ns`).
+  - `group delete <name>` deletes a record group; refuses if still linked to any zone or view unless `--force` is passed
+    to detach it atomically before deleting.
+  - `group attach <group> <zone>` attaches `<group>` to primary `<zone>` (or named view `--view <view>`) at optional
+    0-based priority index `--position <0..31>` (appends by default).
+  - `group detach <group> <zone>` detaches `<group>` from `<zone>` (or `--view <view>`); passing `--materialize` copies
+    the group's effective records into the target's own RRsets in the same atomic batch so DNS answers continue without
+    interruption.
 
 ## status
 

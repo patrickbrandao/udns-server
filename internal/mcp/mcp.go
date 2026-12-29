@@ -86,6 +86,24 @@ type Store interface {
 	PreviewRestore(ctx context.Context, r store.Restore) (store.Restoration, error)
 	RecordAudit(ctx context.Context, entry store.AuditEntry) (store.AuditEntry, error)
 	RecordAccess(ctx context.Context, entry store.AccessEntry) (store.AccessEntry, error)
+
+	RecordGroup(name string) (store.RecordGroupInfo, bool)
+	RecordGroups(search string) []store.RecordGroupInfo
+	GroupZones(group string) []store.GroupZoneRef
+	ZoneGroupWarnings(zone store.Key) []dns.CompositionWarning
+	ViewInfo(zone dns.Name, view string) (store.ViewInfo, bool)
+	GroupRRset(ctx context.Context, group, relOwner string, typ dns.Type) (store.GroupRRsetItem, error)
+	GroupRRsets(ctx context.Context, group, search string, typ dns.Type) ([]store.GroupRRsetItem, error)
+	CreateRecordGroup(ctx context.Context, req store.CreateRecordGroupRequest) (store.Result, error)
+	UpdateRecordGroup(ctx context.Context, req store.UpdateRecordGroupRequest) (store.Result, error)
+	DeleteRecordGroup(ctx context.Context, req store.DeleteRecordGroupRequest) (store.Result, error)
+	CommitGroupRRsets(ctx context.Context, req store.GroupBatchRequest) (store.GroupBatchResult, error)
+	AttachRecordGroup(ctx context.Context, req store.AttachGroupRequest) (store.Result, error)
+	DetachRecordGroup(ctx context.Context, req store.DetachGroupRequest) (store.Result, error)
+	ZoneEffectiveRRsets(ctx context.Context, zoneKey store.Key, includeInherited bool) ([]store.EffectiveRRset, error)
+	GroupHistory(ctx context.Context, q store.GroupHistoryQuery) ([]store.HistoryBatch, error)
+	RestoreGroup(ctx context.Context, r store.GroupRestore) (store.Restoration, error)
+	PreviewRestoreGroup(ctx context.Context, r store.GroupRestore) (store.Restoration, error)
 }
 
 // Signer reads DNSSEC state for a zone. Key-changing methods are intentionally absent (specs/012).

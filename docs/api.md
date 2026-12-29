@@ -126,6 +126,21 @@ Named views serve different answers for a zone depending on client IP networks o
 - Tokens restricted to ACME challenges (`acme_only`) are refused with `403 credential_not_accepted` on all `/views` routes and whenever `?view=` is passed; tokens restricted by granular `rules` (F11) operate only on the default view and are refused with `403 forbidden` on all `/views` routes and whenever `?view=` is passed (before checking view existence, preventing enumeration of named or `private` views).
 - `GET /status` always includes `geoip` (`{ configured, loaded, updated_at }`) and emits the `geoip_unavailable` warning to administrators when at least one zone has a country-based view while no GeoIP database is loaded.
 
+### Record groups
+
+Reusable Record Groups (`specs/021`, `D-0069`) store normalized sets of relative DNS records (`@`, `www`, `_dmarc`, `*`) once and compose them dynamically into up to 32 ordered groups per primary zone or named view (with `{{zone}}` and `{{zone_fqdn}}` placeholder expansion, optional multi-value `merge: true`, and per-RRset `override_groups: true`):
+
+- `GET /record-groups` lists reusable record groups (`search`, `cursor`, `limit`) for any account or non-ACME, non-rules token with access to at least one zone (`viewer` minimum).
+- `POST /record-groups` creates a record group (`name`, optional `description`, `disabled`, `allow_apex_ns`; global `administrator`, returns `201 Created` with `ETag` or `409 name_in_use`).
+- `GET /record-groups/{group}` returns metadata, `rrset_count`, `inactive_rrset_count`, `zone_count`, `version`, `content_version`, and `ETag` (`viewer`).
+- `PUT /record-groups/{group}` updates `description`, `disabled`, and/or `allow_apex_ns` with `If-Match` (`412 version_conflict` with `current`; global `administrator`).
+- `DELETE /record-groups/{group}` deletes a group with `If-Match` (global `administrator`). Refuses with `409 group_in_use` (returning `zone_count` and visible linked `zones`) when attached unless `?force=true` is passed to detach from all linked zones/views atomically.
+- `GET /record-groups/{group}/rrsets`, `PUT /record-groups/{group}/rrsets/{name}/{type}`, `DELETE /record-groups/{group}/rrsets/{name}/{type}`, and `POST /record-groups/{group}/batches` (supporting `?dry_run=true`) manage group RRsets (`SOA` is forbidden; apex `@` `NS` requires `allow_apex_ns: true`, otherwise `422 group_apex_ns_forbidden`; `merge: true` on `CNAME`/`DNAME`/`SOA` returns `422 group_merge_singleton`). Batch and single-RRset responses report `impacted_zones_count` and filter `impacted_zones` and warnings strictly to zones visible to the caller (`D-0067`).
+- `GET /record-groups/{group}/zones` lists linked zones and named views filtered strictly to zones visible to the caller (`viewer`).
+- `POST /record-groups/{group}/attach` and `POST /record-groups/{group}/detach` attach (with optional `position` `0..31`) or detach (with optional `materialize: true` to copy effective records into each target's own RRsets atomically) one or more primary zones/views (`editor` on each target; returns `404 not_found` for invisible zones, `403 forbidden` for read-only zones, `409 zone_read_only` for secondary/catalog/alias zones, `409 duplicate_record_group` on duplicates, `422 too_many_record_groups` above 32).
+- `GET /record-groups/{group}/history` and `POST /record-groups/{group}/restore` (with `?dry_run=true` and `If-Match` against `content_version`) expose full group history and point-in-time restoration.
+- `GET /zones/{zone}` and `GET/POST/PUT /zones/{zone}/views*` expose `record_groups` and `group_warnings`; `PUT /zones/{zone}/options` and `POST/PUT /zones/{zone}/views*` accept `record_groups` (preserving existing `record_groups` on `PUT /zones/{zone}/views/{view}` when omitted); `GET /zones/{zone}/rrsets?include_inherited=true` returns composed direct, inherited, merged, and overridden records with `origin`, `source_group`, `merged_from`, `overridden`, `merge`, and `override_groups` (default `false` for backward compatibility; refused for `acme_only` and granular `rules` tokens); `PUT /zones/{zone}/rrsets/{name}/{type}` and `POST /zones/{zone}/batches` accept `override_groups: true`.
+
 ### History and restoration
 
 `GET /zones/{zone}/history` has who changed what, from where and when, with the values before and after. A change with
@@ -247,7 +262,7 @@ Read the item again, or repeat the same request:
 | `DELETE` | 404 if the first one worked |
 | `POST /zones`, `POST /users` | 409 (`zone_exists`, `user_exists`) if the first one worked |
 | `POST /tokens`, `POST` of a TSIG key | 409 (`name_in_use`) if the first one worked. Its secret is lost: delete it and create another one |
-| `POST /zones/{zone}/views` | 409 (`name_in_use`) if the first one worked |
+| `POST /zones/{zone}/views`, `POST /record-groups` | 409 (`name_in_use`) if the first one worked |
 | `POST /zones/{zone}/dnssec/{action}` | 412 if the first one worked: `current` has the new state |
 | `PUT /me/password` | 422 in the field `current_password` if the first one worked |
 
@@ -286,6 +301,7 @@ curl -H "Authorization: Bearer $UDNS_TOKEN" 'https://ns1.example.net/api/v1/zone
 | zones created at once | 256 (up to 250 for `catalog` zones, which create 4 items per zone within the 1000-item batch limit) |
 | tokens of an account, TSIG keys of a zone | 100 |
 | named views of a zone | 32 (up to 1000 networks and 256 countries per view) |
+| record groups per zone or named view | 32 |
 | query logging of the server, debug mode | up to 72 hours |
 
 ## How long it takes

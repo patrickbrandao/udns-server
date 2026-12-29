@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/patrickbrandao/udns-server/internal/config"
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
@@ -379,5 +380,157 @@ func TestMalformedTokenSkipsStoreAndHash(t *testing.T) {
 	_, wellFormed := newTokenValue()
 	if _, err := x.Token(ctx, wellFormed, store.SourceAPI); !errors.Is(err, store.ErrClosed) {
 		t.Errorf("well-formed Token against closed store = %v, want store.ErrClosed", err)
+	}
+}
+
+func TestRecordGroupAccess(t *testing.T) {
+	x := newTester(t)
+	x.addZone(zoneA)
+	x.addZone(zoneB)
+	x.addAccount("admin", true)
+	x.addAccount("editor", false)
+	x.addAccount("viewer", false)
+	x.addAccount("none", false)
+	x.permit("editor", zoneA, Editor)
+	x.permit("viewer", zoneA, Viewer)
+	ctx := t.Context()
+
+	adminSess := x.login("admin")
+	editorSess := x.login("editor")
+	viewerSess := x.login("viewer")
+	noneSess := x.login("none")
+
+	makeTok := func(sess config.Secret, nt NewToken) config.Secret {
+		t.Helper()
+		c, err := x.Session(ctx, sess)
+		if err != nil {
+			t.Fatalf("Session(%s): %v", nt.Name, err)
+		}
+		_, val, err := x.CreateToken(ctx, c, nt)
+		if err != nil {
+			t.Fatalf("CreateToken(%s): %v", nt.Name, err)
+		}
+		return val
+	}
+
+	adminGlobalTok := makeTok(adminSess, NewToken{
+		Name: "admin-global", Scope: Scope{Role: Administrator, AllZones: true},
+	})
+	adminScopedTok := makeTok(adminSess, NewToken{
+		Name: "admin-scoped", Scope: Scope{Role: Administrator, Zones: []dns.Name{zoneA}},
+	})
+	editorAllTok := makeTok(editorSess, NewToken{
+		Name: "ed-all", Scope: Scope{Role: Editor, AllZones: true},
+	})
+	editorZoneATok := makeTok(editorSess, NewToken{
+		Name: "ed-zonea", Scope: Scope{Role: Editor, Zones: []dns.Name{zoneA}},
+	})
+	viewerZoneATok := makeTok(viewerSess, NewToken{
+		Name: "vw-zonea", Scope: Scope{Role: Viewer, Zones: []dns.Name{zoneA}},
+	})
+	acmeTok := makeTok(editorSess, NewToken{
+		Name: "ed-acme", Scope: Scope{Role: Editor, Zones: []dns.Name{zoneA}, ACMEOnly: true},
+	})
+	rulesTok := makeTok(editorSess, NewToken{
+		Name: "ed-rules", Scope: Scope{Role: Editor, Zones: []dns.Name{zoneA}, Rules: []Rule{{Pattern: "www.a.example", Types: []dns.Type{dns.TypeA}}}},
+	})
+
+	// Token whose explicit zone permission was later revoked must lose ReadRecordGroup / HasAnyZoneRole.
+	x.addAccount("revoked", false)
+	x.permit("revoked", zoneA, Editor)
+	revSess := x.login("revoked")
+	revokedScopedTok := makeTok(revSess, NewToken{
+		Name: "rev-scoped", Scope: Scope{Role: Editor, Zones: []dns.Name{zoneA}},
+	})
+	x.permit("revoked", zoneA, "")
+
+	tokCaller := func(v config.Secret) *Caller {
+		t.Helper()
+		return must[*Caller](t)(x.Token(ctx, v, store.SourceAPI))
+	}
+
+	cases := []struct {
+		name    string
+		caller  *Caller
+		read    error
+		edit    error
+		manage  error
+		anyView bool
+		anyEdit bool
+		seeA    bool
+		seeB    bool
+	}{
+		{"operator", x.Operator(), nil, nil, nil, true, true, true, true},
+		{"admin-session", x.caller(adminSess), nil, nil, nil, true, true, true, true},
+		{"admin-global-token", tokCaller(adminGlobalTok), nil, nil, nil, true, true, true, true},
+		{"admin-scoped-token", tokCaller(adminScopedTok), nil, ErrForbidden, ErrForbidden, true, true, true, false},
+		{"editor-session", x.caller(editorSess), nil, ErrForbidden, ErrForbidden, true, true, true, false},
+		{"editor-all-token", tokCaller(editorAllTok), nil, ErrForbidden, ErrForbidden, true, true, true, false},
+		{"editor-zoneA-token", tokCaller(editorZoneATok), nil, ErrForbidden, ErrForbidden, true, true, true, false},
+		{"viewer-session", x.caller(viewerSess), nil, ErrForbidden, ErrForbidden, true, false, true, false},
+		{"viewer-zoneA-token", tokCaller(viewerZoneATok), nil, ErrForbidden, ErrForbidden, true, false, true, false},
+		{"none-session", x.caller(noneSess), ErrForbidden, ErrForbidden, ErrForbidden, false, false, false, false},
+		{"revoked-scoped-token", tokCaller(revokedScopedTok), ErrForbidden, ErrForbidden, ErrForbidden, false, false, false, false},
+		{"acme-token", tokCaller(acmeTok), ErrForbidden, ErrForbidden, ErrForbidden, false, false, true, false},
+		{"rules-token", tokCaller(rulesTok), ErrForbidden, ErrForbidden, ErrForbidden, false, false, true, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wantError(t, tc.caller.Check(ctx, Request{Action: ReadRecordGroup, Group: "std-site"}), tc.read)
+			wantError(t, tc.caller.Check(ctx, Request{Action: EditRecordGroup, Group: "std-site"}), tc.edit)
+			wantError(t, tc.caller.Check(ctx, Request{Action: ManageRecordGroup, Group: "std-site"}), tc.manage)
+
+			gotView, err := tc.caller.HasAnyZoneRole(ctx, Viewer)
+			if err != nil || gotView != tc.anyView {
+				t.Errorf("HasAnyZoneRole(Viewer) = (%v, %v), want (%v, nil)", gotView, err, tc.anyView)
+			}
+			gotEdit, err := tc.caller.HasAnyZoneRole(ctx, Editor)
+			if err != nil || gotEdit != tc.anyEdit {
+				t.Errorf("HasAnyZoneRole(Editor) = (%v, %v), want (%v, nil)", gotEdit, err, tc.anyEdit)
+			}
+			if got := tc.caller.CanSeeZone(ctx, zoneA); got != tc.seeA {
+				t.Errorf("CanSeeZone(zoneA) = %v, want %v", got, tc.seeA)
+			}
+			if got := tc.caller.CanSeeZone(ctx, zoneB); got != tc.seeB {
+				t.Errorf("CanSeeZone(zoneB) = %v, want %v", got, tc.seeB)
+			}
+		})
+	}
+
+	// Temporary-password session must get ErrPasswordChange from HasAnyZoneRole and Check.
+	must[Account](t)(x.CreateAccount(ctx, x.Operator(), NewAccount{
+		Name:          "tempuser",
+		Administrator: true,
+		Password:      secret(testPassword + "!"),
+	}))
+	tempRes := must[Session](t)(x.Login(ctx, "tempuser", secret(testPassword+"!"), someone))
+	tempCaller := x.caller(tempRes.Value)
+	wantError(t, tempCaller.Check(ctx, Request{Action: ReadRecordGroup}), ErrPasswordChange)
+	if _, err := tempCaller.HasAnyZoneRole(ctx, Viewer); !errors.Is(err, ErrPasswordChange) {
+		t.Errorf("temp HasAnyZoneRole = %v, want ErrPasswordChange", err)
+	}
+	// Ended session returns ErrUnauthenticated from HasAnyZoneRole and false from CanSeeZone.
+	x.EndSession(tempRes.Value)
+	if _, err := tempCaller.HasAnyZoneRole(ctx, Viewer); !errors.Is(err, ErrUnauthenticated) {
+		t.Errorf("ended session HasAnyZoneRole = %v, want ErrUnauthenticated", err)
+	}
+	if tempCaller.CanSeeZone(ctx, zoneA) {
+		t.Error("ended session must not see zoneA")
+	}
+
+	// Verify requestOf mapping for KindRecordGroup (create, update, delete) and KindGroupRRset.
+	ver := store.Version{Time: 1, Server: 1}
+	if got := requestOf(store.EditItem{Key: store.RecordGroupKey("g1"), Value: store.Value{Data: json.RawMessage(`{}`)}}); got.Action != ManageRecordGroup || got.Group != "g1" {
+		t.Errorf("requestOf(create group) = %+v", got)
+	}
+	if got := requestOf(store.EditItem{Key: store.RecordGroupKey("g1"), Base: ver, Value: store.Value{Data: json.RawMessage(`{}`)}}); got.Action != EditRecordGroup || got.Group != "g1" {
+		t.Errorf("requestOf(update group) = %+v", got)
+	}
+	if got := requestOf(store.EditItem{Key: store.RecordGroupKey("g1"), Base: ver}); got.Action != ManageRecordGroup || got.Group != "g1" {
+		t.Errorf("requestOf(delete group) = %+v", got)
+	}
+	if got := requestOf(store.EditItem{Key: store.GroupRRsetKey("g1", mustName("www."), dns.TypeA)}); got.Action != EditRecordGroup || got.Group != "g1" {
+		t.Errorf("requestOf(group rrset) = %+v", got)
 	}
 }

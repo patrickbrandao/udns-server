@@ -29,6 +29,10 @@
    "description": "Zones that the account sees."
   },
   {
+   "name": "Record groups",
+   "description": "Reusable sets of records linked to primary zones and named views."
+  },
+  {
    "name": "Views",
    "description": "Named views of a zone, matched by client network or country."
   },
@@ -238,6 +242,25 @@
    "meaning": "This zone is read-only or managed via catalog-members and cannot be edited directly."
   },
   {
+   "code": "group_in_use",
+   "status": 409,
+   "done": "nothing",
+   "meaning": "The record group is still attached to one or more zones or views. Detach it first or pass force=true.",
+   "fields": [
+    "zone_count",
+    "zones"
+   ]
+  },
+  {
+   "code": "duplicate_record_group",
+   "status": 409,
+   "done": "nothing",
+   "meaning": "The record group is already attached to the target zone or view, or listed more than once.",
+   "fields": [
+    "errors"
+   ]
+  },
+  {
    "code": "version_conflict",
    "status": 412,
    "done": "nothing",
@@ -273,6 +296,33 @@
    "status": 422,
    "done": "nothing",
    "meaning": "The zone would break a rule of DNS with this change. errors says where.",
+   "fields": [
+    "errors"
+   ]
+  },
+  {
+   "code": "group_apex_ns_forbidden",
+   "status": 422,
+   "done": "nothing",
+   "meaning": "Apex NS records in a record group require allow_apex_ns to be enabled on the group.",
+   "fields": [
+    "errors"
+   ]
+  },
+  {
+   "code": "group_merge_singleton",
+   "status": 422,
+   "done": "nothing",
+   "meaning": "Merge cannot be enabled on singleton record types (CNAME, DNAME, SOA).",
+   "fields": [
+    "errors"
+   ]
+  },
+  {
+   "code": "too_many_record_groups",
+   "status": 422,
+   "done": "nothing",
+   "meaning": "A zone or named view can attach at most 32 record groups.",
    "fields": [
     "errors"
    ]
@@ -1965,7 +2015,7 @@
       "$ref": "#/components/responses/UnsupportedMediaType"
      },
      "422": {
-      "$ref": "#/components/responses/InvalidRequest"
+      "$ref": "#/components/responses/InvalidGroupLink"
      },
      "429": {
       "$ref": "#/components/responses/TooManyRequests"
@@ -2153,7 +2203,7 @@
       "$ref": "#/components/responses/NotFound"
      },
      "409": {
-      "$ref": "#/components/responses/NotEnoughMemory"
+      "$ref": "#/components/responses/GroupAttachConflict"
      },
      "412": {
       "$ref": "#/components/responses/ViewChanged"
@@ -2165,7 +2215,7 @@
       "$ref": "#/components/responses/UnsupportedMediaType"
      },
      "422": {
-      "$ref": "#/components/responses/InvalidRequest"
+      "$ref": "#/components/responses/InvalidGroupLink"
      },
      "428": {
       "$ref": "#/components/responses/VersionRequired"
@@ -2305,6 +2355,15 @@
      },
      {
       "$ref": "#/components/parameters/ViewQuery"
+     },
+     {
+      "name": "include_inherited",
+      "in": "query",
+      "description": "When true, includes records inherited from attached Record Groups and legacy templates annotated with origin, source_group, merged_from, and overridden (F18). Not accepted with ACME-only or granular-rules tokens.",
+      "schema": {
+       "type": "boolean",
+       "default": false
+      }
      },
      {
       "$ref": "#/components/parameters/Cursor"
@@ -3871,24 +3930,7 @@
       "$ref": "#/components/responses/NotFound"
      },
      "409": {
-      "description": "The signatures of the zone would not fit in the memory of the server.",
-      "x-codes": [
-       "not_enough_memory"
-      ],
-      "content": {
-       "application/problem+json": {
-        "schema": {
-         "$ref": "#/components/schemas/Problem"
-        },
-        "example": {
-         "type": "about:blank",
-         "title": "Conflict",
-         "status": 409,
-         "code": "not_enough_memory",
-         "detail": "The signatures of the zone do not fit in the memory of this server, so nothing changed. Give it more memory, or make the zone smaller."
-        }
-       }
-      }
+      "$ref": "#/components/responses/GroupAttachConflict"
      },
      "412": {
       "$ref": "#/components/responses/ZoneChanged"
@@ -3900,7 +3942,7 @@
       "$ref": "#/components/responses/UnsupportedMediaType"
      },
      "422": {
-      "$ref": "#/components/responses/InvalidRequest"
+      "$ref": "#/components/responses/InvalidGroupLink"
      },
      "428": {
       "$ref": "#/components/responses/VersionRequired"
@@ -6987,6 +7029,1517 @@
      }
     }
    }
+  },
+  "/record-groups": {
+   "get": {
+    "operationId": "listRecordGroups",
+    "tags": [
+     "Record groups"
+    ],
+    "summary": "List reusable Record Groups",
+    "description": "Lists Record Groups in alphabetical order, with optional search on name or description and cursor pagination.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "viewer",
+    "x-phase": "F18",
+    "parameters": [
+     {
+      "name": "search",
+      "in": "query",
+      "description": "Only Record Groups whose name or description contains this text (case-insensitive).",
+      "schema": {
+       "$ref": "#/components/schemas/SearchText"
+      }
+     },
+     {
+      "$ref": "#/components/parameters/Cursor"
+     },
+     {
+      "$ref": "#/components/parameters/Limit"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "A page of Record Groups.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/RecordGroupPage"
+        },
+        "example": {
+         "items": [
+          {
+           "name": "std-site-01",
+           "description": "Standard web hosting records",
+           "disabled": false,
+           "allow_apex_ns": false,
+           "rrset_count": 3,
+           "inactive_rrset_count": 0,
+           "zone_count": 12,
+           "created_at": "2026-01-31T12:00:00Z",
+           "updated_at": "2026-01-31T12:05:00Z",
+           "content_version": "019c14182c00000000a1b2c3d4e5f607",
+           "version": "019c14182c00000000a1b2c3d4e5f607"
+          }
+         ],
+         "next_cursor": null
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadList"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   },
+   "post": {
+    "operationId": "createRecordGroup",
+    "tags": [
+     "Record groups"
+    ],
+    "summary": "Create a Record Group",
+    "description": "Creates a new reusable Record Group that can be attached to primary zones and named views.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F18",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/RecordGroupCreateRequest"
+       },
+       "example": {
+        "name": "std-site-01",
+        "description": "Standard web hosting records",
+        "disabled": false,
+        "allow_apex_ns": false
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "The created Record Group.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/RecordGroup"
+        },
+        "example": {
+         "name": "std-site-01",
+         "description": "Standard web hosting records",
+         "disabled": false,
+         "allow_apex_ns": false,
+         "rrset_count": 0,
+         "inactive_rrset_count": 0,
+         "zone_count": 0,
+         "created_at": "2026-01-31T12:00:00Z",
+         "updated_at": "2026-01-31T12:00:00Z",
+         "content_version": "019c14182c00000000a1b2c3d4e5f607",
+         "version": "019c14182c00000000a1b2c3d4e5f607"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "409": {
+      "$ref": "#/components/responses/NameInUse"
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/record-groups/{group}": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/RecordGroup"
+    }
+   ],
+   "get": {
+    "operationId": "getRecordGroup",
+    "tags": [
+     "Record groups"
+    ],
+    "summary": "Read one Record Group",
+    "description": "Returns metadata, RRset count, and total linked zone count for a Record Group. `ETag` holds its `version`.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "viewer",
+    "x-phase": "F18",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The Record Group.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/RecordGroup"
+        },
+        "example": {
+         "name": "std-site-01",
+         "description": "Standard web hosting records",
+         "disabled": false,
+         "allow_apex_ns": false,
+         "rrset_count": 3,
+         "inactive_rrset_count": 0,
+         "zone_count": 12,
+         "created_at": "2026-01-31T12:00:00Z",
+         "updated_at": "2026-01-31T12:05:00Z",
+         "content_version": "019c14182c00000000a1b2c3d4e5f607",
+         "version": "019c14182c00000000a1b2c3d4e5f607"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   },
+   "put": {
+    "operationId": "updateRecordGroup",
+    "tags": [
+     "Record groups"
+    ],
+    "summary": "Update Record Group metadata",
+    "description": "Updates `description`, `disabled`, or `allow_apex_ns` of a Record Group and recompiles all attached zones/views. Send its current `version` in `If-Match`.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F18",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IfMatch"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/RecordGroupUpdateRequest"
+       },
+       "example": {
+        "description": "Updated standard web hosting records",
+        "disabled": false
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "The updated Record Group.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/RecordGroup"
+        },
+        "example": {
+         "name": "std-site-01",
+         "description": "Updated standard web hosting records",
+         "disabled": false,
+         "allow_apex_ns": false,
+         "rrset_count": 3,
+         "inactive_rrset_count": 0,
+         "zone_count": 12,
+         "created_at": "2026-01-31T12:00:00Z",
+         "updated_at": "2026-01-31T12:10:00Z",
+         "content_version": "019c14182d00000000a1b2c3d4e5f607",
+         "version": "019c14182d00000000a1b2c3d4e5f607"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "$ref": "#/components/responses/NotEnoughMemory"
+     },
+     "412": {
+      "$ref": "#/components/responses/RecordGroupChanged"
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   },
+   "delete": {
+    "operationId": "deleteRecordGroup",
+    "tags": [
+     "Record groups"
+    ],
+    "summary": "Delete a Record Group",
+    "description": "Deletes a Record Group. Refused with `409 group_in_use` if still attached to any zone or view unless `force=true` is specified.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F18",
+    "parameters": [
+     {
+      "name": "force",
+      "in": "query",
+      "description": "When true, atomically detaches the group from all linked zones/views before deleting it.",
+      "schema": {
+       "type": "boolean",
+       "default": false
+      }
+     },
+     {
+      "$ref": "#/components/parameters/IfMatch"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "responses": {
+     "204": {
+      "description": "The Record Group is deleted."
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "$ref": "#/components/responses/GroupInUse"
+     },
+     "412": {
+      "$ref": "#/components/responses/RecordGroupChanged"
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/record-groups/{group}/rrsets": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/RecordGroup"
+    }
+   ],
+   "get": {
+    "operationId": "listGroupRRsets",
+    "tags": [
+     "Record groups"
+    ],
+    "summary": "List record sets of a Record Group",
+    "description": "Lists all record sets stored in the Record Group in canonical `(name, type)` order, with optional search, type filter, and cursor pagination.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "viewer",
+    "x-phase": "F18",
+    "parameters": [
+     {
+      "name": "search",
+      "in": "query",
+      "description": "Case-insensitive substring filter matching owner name, record value, or comment.",
+      "schema": {
+       "$ref": "#/components/schemas/SearchText"
+      }
+     },
+     {
+      "name": "type",
+      "in": "query",
+      "description": "Only record sets of this uppercase DNS RRtype.",
+      "schema": {
+       "$ref": "#/components/schemas/RRType"
+      }
+     },
+     {
+      "$ref": "#/components/parameters/Cursor"
+     },
+     {
+      "$ref": "#/components/parameters/Limit"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "A page of Record Group RRsets.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/GroupRRsetPage"
+        },
+        "example": {
+         "items": [
+          {
+           "name": "www",
+           "type": "A",
+           "ttl": 300,
+           "records": [
+            "192.0.2.10"
+           ],
+           "merge": false,
+           "disabled": false,
+           "active": true,
+           "editable": true,
+           "inactive_reason": null,
+           "superseded_by": [],
+           "supersedes": [],
+           "updated_at": "2026-01-31T12:00:00Z",
+           "updated_by": "alice",
+           "version": "019c14182c00000000a1b2c3d4e5f607"
+          }
+         ],
+         "next_cursor": null
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadList"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   }
+  },
+  "/record-groups/{group}/rrsets/{name}/{type}": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/RecordGroup"
+    },
+    {
+     "$ref": "#/components/parameters/RRsetName"
+    },
+    {
+     "$ref": "#/components/parameters/RRsetType"
+    }
+   ],
+   "put": {
+    "operationId": "putGroupRRset",
+    "tags": [
+     "Record groups"
+    ],
+    "summary": "Create or replace a record set in a Record Group",
+    "description": "Creates or replaces one relative RRset in the Record Group and recompiles all attached zones/views. Send `If-Match` to update or `If-None-Match: *` to create.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F18",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IfMatchOrNew"
+     },
+     {
+      "$ref": "#/components/parameters/IfNoneMatch"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/GroupRRsetPutRequest"
+       },
+       "example": {
+        "ttl": 300,
+        "records": [
+         "192.0.2.10"
+        ],
+        "merge": false
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "The result of the Record Group edit. `ETag` has the new version.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/GroupEditResult"
+        },
+        "example": {
+         "batch": "019c14182c00000000a1b2c3d4e5f607",
+         "changes": [
+          {
+           "item": "group_rrset",
+           "action": "created",
+           "name": "www",
+           "type": "A",
+           "before": null,
+           "after": {
+            "ttl": 300,
+            "records": [
+             "192.0.2.10"
+            ]
+           },
+           "applied": true
+          }
+         ],
+         "problems": [],
+         "warnings": [],
+         "impacted_zones_count": 1,
+         "impacted_zones": [
+          {
+           "zone": "example.com",
+           "view": null,
+           "warnings": [],
+           "problems": []
+          }
+         ],
+         "content_version": "019c14182c00000000a1b2c3d4e5f607"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "$ref": "#/components/responses/NotEnoughMemory"
+     },
+     "412": {
+      "$ref": "#/components/responses/GroupRRsetChanged"
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidGroupRRset"
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   },
+   "delete": {
+    "operationId": "deleteGroupRRset",
+    "tags": [
+     "Record groups"
+    ],
+    "summary": "Delete a record set from a Record Group",
+    "description": "Deletes one relative RRset from the Record Group and recompiles all attached zones/views.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F18",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IfMatch"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "responses": {
+     "204": {
+      "description": "The record set is deleted from the group."
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "$ref": "#/components/responses/NotEnoughMemory"
+     },
+     "412": {
+      "$ref": "#/components/responses/GroupRRsetChanged"
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/record-groups/{group}/batches": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/RecordGroup"
+    }
+   ],
+   "post": {
+    "operationId": "createGroupBatch",
+    "tags": [
+     "Record groups"
+    ],
+    "summary": "Apply or preview a batch of changes to a Record Group",
+    "description": "Applies an atomic batch of RRset puts and deletes to the Record Group. With `dry_run=true`, validates changes and\nreturns impact across linked zones without writing; `impacted_zones` and `warnings` only include zones visible\nto the caller (D-0067).\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F18",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/DryRun"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/GroupBatchRequest"
+       },
+       "example": {
+        "changes": [
+         {
+          "op": "put",
+          "name": "www",
+          "type": "A",
+          "ttl": 300,
+          "records": [
+           "192.0.2.10"
+          ],
+          "merge": false,
+          "version": null
+         }
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "The batch result or dry-run impact preview.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/GroupEditResult"
+        },
+        "example": {
+         "batch": "019c14182c00000000a1b2c3d4e5f607",
+         "changes": [
+          {
+           "item": "group_rrset",
+           "action": "created",
+           "name": "www",
+           "type": "A",
+           "before": null,
+           "after": {
+            "ttl": 300,
+            "records": [
+             "192.0.2.10"
+            ]
+           },
+           "applied": true
+          }
+         ],
+         "problems": [],
+         "warnings": [],
+         "impacted_zones_count": 1,
+         "impacted_zones": [
+          {
+           "zone": "example.com",
+           "view": null,
+           "warnings": [],
+           "problems": []
+          }
+         ],
+         "content_version": "019c14182c00000000a1b2c3d4e5f607"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "$ref": "#/components/responses/NotEnoughMemory"
+     },
+     "412": {
+      "description": "Record sets in the group changed after they were read. Nothing was written.",
+      "x-codes": [
+       "version_conflict"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/GroupBatchConflict"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Precondition Failed",
+         "status": 412,
+         "code": "version_conflict",
+         "detail": "Some sets changed after they were read. Nothing was written.",
+         "conflicts": [
+          {
+           "index": 0,
+           "name": "www",
+           "type": "A",
+           "current": null
+          }
+         ]
+        }
+       }
+      }
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidGroupRRset"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/record-groups/{group}/zones": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/RecordGroup"
+    }
+   ],
+   "get": {
+    "operationId": "listGroupZones",
+    "tags": [
+     "Record groups"
+    ],
+    "summary": "List zones and views linked to a Record Group",
+    "description": "Returns zones and named views linked to this Record Group that are visible to the authenticated caller, in canonical `(zone, view)` order (D-0067).",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "viewer",
+    "x-phase": "F18",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/Cursor"
+     },
+     {
+      "$ref": "#/components/parameters/Limit"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "A page of linked zones and named views visible to the caller.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/GroupZonePage"
+        },
+        "example": {
+         "items": [
+          {
+           "zone": "example.com",
+           "view": null,
+           "position": 0
+          }
+         ],
+         "next_cursor": null
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadList"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   }
+  },
+  "/record-groups/{group}/attach": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/RecordGroup"
+    }
+   ],
+   "post": {
+    "operationId": "attachRecordGroup",
+    "tags": [
+     "Record groups"
+    ],
+    "summary": "Attach a Record Group to zones or named views",
+    "description": "Atomically attaches the Record Group to one or more primary zones or named views. Requires read access to the group and editor role on every target zone (`404` for invisible zones, `403` for read-only viewer zones).",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "editor",
+    "x-phase": "F18",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/GroupAttachRequest"
+       },
+       "example": {
+        "targets": [
+         {
+          "zone": "example.com",
+          "view": null
+         }
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Updated attachment lists for all target zones and views.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/GroupLinkResult"
+        },
+        "example": {
+         "group": "std-site-01",
+         "batch": "019c14182c00000000a1b2c3d4e5f607",
+         "targets": [
+          {
+           "zone": "example.com",
+           "view": null,
+           "record_groups": [
+            "std-site-01"
+           ]
+          }
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "$ref": "#/components/responses/GroupAttachConflict"
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidGroupLink"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/record-groups/{group}/detach": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/RecordGroup"
+    }
+   ],
+   "post": {
+    "operationId": "detachRecordGroup",
+    "tags": [
+     "Record groups"
+    ],
+    "summary": "Detach a Record Group from zones or named views",
+    "description": "Atomically detaches the Record Group from one or more zones or named views. When `materialize=true`, copies all effective records currently supplied by this group into direct RRsets of each target in the same atomic batch.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "editor",
+    "x-phase": "F18",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/GroupDetachRequest"
+       },
+       "example": {
+        "targets": [
+         {
+          "zone": "example.com",
+          "view": null
+         }
+        ],
+        "materialize": false
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Updated attachment lists after detaching the Record Group.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/GroupLinkResult"
+        },
+        "example": {
+         "group": "std-site-01",
+         "batch": "019c14182c00000000a1b2c3d4e5f607",
+         "materialized": false,
+         "targets": [
+          {
+           "zone": "example.com",
+           "view": null,
+           "record_groups": []
+          }
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "$ref": "#/components/responses/NotEnoughMemory"
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/record-groups/{group}/history": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/RecordGroup"
+    }
+   ],
+   "get": {
+    "operationId": "listGroupHistory",
+    "tags": [
+     "Record groups"
+    ],
+    "summary": "Change history of a Record Group",
+    "description": "Lists batches that modified this Record Group from newest to oldest, with optional owner name and RRtype filters and cursor pagination.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "viewer",
+    "x-phase": "F18",
+    "parameters": [
+     {
+      "name": "name",
+      "in": "query",
+      "description": "Filter by relative owner name inside the group (`@`, `www`, etc.).",
+      "schema": {
+       "$ref": "#/components/schemas/RelativeName"
+      }
+     },
+     {
+      "name": "type",
+      "in": "query",
+      "description": "Filter by uppercase DNS RRtype.",
+      "schema": {
+       "$ref": "#/components/schemas/RRType"
+      }
+     },
+     {
+      "$ref": "#/components/parameters/Cursor"
+     },
+     {
+      "$ref": "#/components/parameters/Limit"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "A page of Record Group history batches.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/GroupHistoryPage"
+        },
+        "example": {
+         "items": [
+          {
+           "id": "019c14182c00000000a1b2c3d4e5f607",
+           "time": "2026-01-31T12:00:00Z",
+           "author": "alice",
+           "origin": "web",
+           "server": "ns1",
+           "changes": [
+            {
+             "item": "group_rrset",
+             "action": "created",
+             "name": "www",
+             "type": "A",
+             "before": null,
+             "after": {
+              "ttl": 300,
+              "records": [
+               "192.0.2.10"
+              ]
+             },
+             "applied": true
+            }
+           ]
+          }
+         ],
+         "next_cursor": null
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadList"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   }
+  },
+  "/record-groups/{group}/restore": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/RecordGroup"
+    }
+   ],
+   "post": {
+    "operationId": "restoreRecordGroup",
+    "tags": [
+     "Record groups"
+    ],
+    "summary": "Restore Record Group RRsets from history",
+    "description": "Restores one RRset, a batch, or the full instant state of a Record Group in a new synchronized batch and\nrecompiles linked zones. Pass `dry_run=true` first to preview and obtain `content_version` in `ETag`, then\nsend that value in `If-Match` to apply.\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F18",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/DryRun"
+     },
+     {
+      "$ref": "#/components/parameters/IfMatchUnlessDryRun"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/RestoreTarget"
+       },
+       "examples": {
+        "rrset": {
+         "summary": "One group RRset as it was before a batch",
+         "value": {
+          "scope": "rrset",
+          "batch": "019c14182c00000000a1b2c3d4e5f607",
+          "name": "www",
+          "type": "A"
+         }
+        },
+        "batch": {
+         "summary": "Changes of a batch",
+         "value": {
+          "scope": "batch",
+          "batch": "019c14182c00000000a1b2c3d4e5f607",
+          "value": "before"
+         }
+        },
+        "instant": {
+         "summary": "Full group RRsets at a historical batch",
+         "value": {
+          "scope": "instant",
+          "batch": "019c14182c00000000a1b2c3d4e5f607"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "The restoration result or dry-run preview. `ETag` has `content_version`.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/GroupEditResult"
+        },
+        "example": {
+         "batch": null,
+         "changes": [
+          {
+           "item": "group_rrset",
+           "action": "changed",
+           "name": "www",
+           "type": "A",
+           "before": {
+            "ttl": 300,
+            "records": [
+             "192.0.2.20"
+            ]
+           },
+           "after": {
+            "ttl": 300,
+            "records": [
+             "192.0.2.10"
+            ]
+           },
+           "applied": true
+          }
+         ],
+         "problems": [],
+         "warnings": [],
+         "impacted_zones_count": 1,
+         "impacted_zones": [],
+         "content_version": "019c14182c00000000a1b2c3d4e5f607"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "$ref": "#/components/responses/NotEnoughMemory"
+     },
+     "412": {
+      "$ref": "#/components/responses/RecordGroupChanged"
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidGroupRRset"
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
   }
  },
  "components": {
@@ -7011,6 +8564,15 @@
     "description": "Name of the zone. The slash of a name such as `0/25.2.0.192.in-addr.arpa` (RFC 2317) goes as `%2F`, or as `%5C047` (the\nescape `\\047` of DNS) when a proxy on the way refuses `%2F`.\n",
     "schema": {
      "$ref": "#/components/schemas/DnsName"
+    }
+   },
+   "RecordGroup": {
+    "name": "group",
+    "in": "path",
+    "required": true,
+    "description": "Unique identifier of a Record Group.",
+    "schema": {
+     "$ref": "#/components/schemas/RecordGroupName"
     }
    },
    "CatalogMember": {
@@ -7410,10 +8972,11 @@
     }
    },
    "ViewCreateConflict": {
-    "description": "The view name is taken, the zone reached 32 views, the zone is read-only, or signatures do not fit in memory.",
+    "description": "The view name is taken, the zone reached 32 views, a duplicate record group was supplied, the zone is read-only, or signatures do not fit in memory.",
     "x-codes": [
      "name_in_use",
      "limit_reached",
+     "duplicate_record_group",
      "not_enough_memory",
      "zone_read_only"
     ],
@@ -7435,6 +8998,180 @@
          "name": null,
          "type": null,
          "detail": "This zone already has a view with this name."
+        }
+       ]
+      }
+     }
+    }
+   },
+   "GroupInUse": {
+    "description": "The Record Group is still attached to one or more zones or views, or signatures do not fit in memory.",
+    "x-codes": [
+     "group_in_use",
+     "not_enough_memory"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/GroupInUseProblem"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Conflict",
+       "status": 409,
+       "code": "group_in_use",
+       "detail": "The record group is still attached to 1 zone or view.",
+       "zone_count": 1,
+       "zones": [
+        {
+         "zone": "example.com",
+         "view": null
+        }
+       ]
+      }
+     }
+    }
+   },
+   "GroupAttachConflict": {
+    "description": "A Record Group is already attached or duplicated, the zone is read-only or an alias, or signatures do not fit in memory.",
+    "x-codes": [
+     "duplicate_record_group",
+     "zone_read_only",
+     "not_enough_memory"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/GroupAttachConflictProblem"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Conflict",
+       "status": 409,
+       "code": "duplicate_record_group",
+       "detail": "Duplicate record group in record_groups list.",
+       "errors": [
+        {
+         "index": null,
+         "field": "record_groups",
+         "name": null,
+         "type": null,
+         "detail": "Duplicate record group in record_groups list."
+        }
+       ]
+      }
+     }
+    }
+   },
+   "RecordGroupChanged": {
+    "description": "The Record Group changed after it was read.",
+    "x-codes": [
+     "version_conflict"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/RecordGroupConflict"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Precondition Failed",
+       "status": 412,
+       "code": "version_conflict",
+       "detail": "The record group changed after it was read.",
+       "current": {
+        "name": "std-site-01",
+        "description": "Standard web hosting records",
+        "disabled": false,
+        "allow_apex_ns": false,
+        "rrset_count": 3,
+        "inactive_rrset_count": 0,
+        "zone_count": 1,
+        "created_at": "2026-01-31T12:00:00Z",
+        "updated_at": "2026-01-31T12:05:00Z",
+        "content_version": "019c14182c00000000a1b2c3d4e5f607",
+        "version": "019c14182c00000000a1b2c3d4e5f607"
+       }
+      }
+     }
+    }
+   },
+   "GroupRRsetChanged": {
+    "description": "The group record set changed after it was read, already exists, or was deleted.",
+    "x-codes": [
+     "version_conflict"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/GroupRRsetConflict"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Precondition Failed",
+       "status": 412,
+       "code": "version_conflict",
+       "detail": "The set changed after it was read.",
+       "current": null
+      }
+     }
+    }
+   },
+   "InvalidGroupRRset": {
+    "description": "A group record set value is not accepted, violates apex NS protection, or enables merge on a singleton type.",
+    "x-codes": [
+     "invalid_request",
+     "group_apex_ns_forbidden",
+     "group_merge_singleton"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/ProblemWithErrors"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Unprocessable Entity",
+       "status": 422,
+       "code": "group_merge_singleton",
+       "detail": "Merge cannot be enabled on singleton record types (CNAME, DNAME, SOA).",
+       "errors": [
+        {
+         "index": null,
+         "field": "merge",
+         "name": "www",
+         "type": "CNAME",
+         "detail": "Merge cannot be enabled on singleton record types (CNAME, DNAME, SOA)."
+        }
+       ]
+      }
+     }
+    }
+   },
+   "InvalidGroupLink": {
+    "description": "A value is not accepted, or the zone/view exceeds the limit of 32 Record Groups.",
+    "x-codes": [
+     "invalid_request",
+     "too_many_record_groups"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/ProblemWithErrors"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Unprocessable Entity",
+       "status": 422,
+       "code": "too_many_record_groups",
+       "detail": "A zone or view may attach at most 32 record groups.",
+       "errors": [
+        {
+         "index": null,
+         "field": "record_groups",
+         "name": null,
+         "type": null,
+         "detail": "A zone or view may attach at most 32 record groups."
         }
        ]
       }
@@ -8185,11 +9922,16 @@
      "secret_missing",
      "log_unavailable",
      "zone_read_only",
+     "group_in_use",
+     "duplicate_record_group",
      "version_conflict",
      "body_too_large",
      "unsupported_media_type",
      "invalid_request",
      "invalid_zone",
+     "group_apex_ns_forbidden",
+     "group_merge_singleton",
+     "too_many_record_groups",
      "version_required",
      "rate_limited",
      "too_many_attempts",
@@ -10050,6 +11792,22 @@
         "type": "null"
        }
       ]
+     },
+     "record_groups": {
+      "description": "Ordered list of Record Group names attached to this primary zone (up to 32; F18).",
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+       "$ref": "#/components/schemas/RecordGroupName"
+      }
+     },
+     "group_warnings": {
+      "description": "Non-fatal Record Group composition warnings currently active on this zone (F18).",
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/GroupCompositionWarning"
+      }
      }
     }
    },
@@ -10203,6 +11961,17 @@
         "type": "null"
        }
       ]
+     },
+     "record_groups": {
+      "description": "Ordered list of Record Group names attached to this primary zone (up to 32; empty array or null detaches all; F18).",
+      "type": [
+       "array",
+       "null"
+      ],
+      "maxItems": 32,
+      "items": {
+       "$ref": "#/components/schemas/RecordGroupName"
+      }
      }
     }
    },
@@ -10308,6 +12077,22 @@
       "description": "Overridden record sets in this view that are not in the answers.",
       "$ref": "#/components/schemas/Count"
      },
+     "record_groups": {
+      "description": "Ordered list of Record Group names attached specifically to this named view (up to 32; F18).",
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+       "$ref": "#/components/schemas/RecordGroupName"
+      }
+     },
+     "group_warnings": {
+      "description": "Non-fatal Record Group composition warnings currently active on this named view (F18).",
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/GroupCompositionWarning"
+      }
+     },
      "version": {
       "$ref": "#/components/schemas/Version"
      }
@@ -10363,6 +12148,17 @@
       "description": "Mark this view as private/internal so it never evaluates EDNS Client Subnet (default false).",
       "type": "boolean",
       "default": false
+     },
+     "record_groups": {
+      "description": "Ordered list of Record Group names attached specifically to this named view (up to 32; F18).",
+      "type": [
+       "array",
+       "null"
+      ],
+      "maxItems": 32,
+      "items": {
+       "$ref": "#/components/schemas/RecordGroupName"
+      }
      }
     }
    },
@@ -10396,6 +12192,17 @@
       "description": "Mark this view as private/internal so it never evaluates EDNS Client Subnet (default false).",
       "type": "boolean",
       "default": false
+     },
+     "record_groups": {
+      "description": "Ordered list of Record Group names attached specifically to this named view (up to 32; empty array or null detaches all; omit to preserve existing; F18).",
+      "type": [
+       "array",
+       "null"
+      ],
+      "maxItems": 32,
+      "items": {
+       "$ref": "#/components/schemas/RecordGroupName"
+      }
      }
     }
    },
@@ -10482,6 +12289,42 @@
        "minimum": 1,
        "maximum": 4294967295
       }
+     },
+     "origin": {
+      "description": "Provenance of this record set when include_inherited=true (`direct`, `group`, or `template`; F18).",
+      "type": "string",
+      "enum": [
+       "direct",
+       "group",
+       "template"
+      ]
+     },
+     "source_group": {
+      "description": "Record Group name that supplied this inherited record set (F18).",
+      "$ref": "#/components/schemas/RecordGroupName"
+     },
+     "merged_from": {
+      "description": "Record Group names whose merge=true RRsets were combined into this effective record set (F18).",
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+       "$ref": "#/components/schemas/RecordGroupName"
+      }
+     },
+     "overridden": {
+      "description": "Whether this inherited record set is shadowed by a higher-precedence definition (F18).",
+      "type": "boolean",
+      "default": false
+     },
+     "merge": {
+      "description": "Whether this inherited group record set has merge enabled (F18).",
+      "type": "boolean",
+      "default": false
+     },
+     "override_groups": {
+      "description": "Whether this direct record set blocks lower-precedence group RRsets even when merge=true (F18).",
+      "type": "boolean",
+      "default": false
      },
      "inactive_reason": {
       "description": "`superseded`: a CNAME and other types were created at this name in different servers, and the newest stays.\n`not_accepted`: it came from a server of another version, and this one does not know how to use it.\n",
@@ -10613,6 +12456,10 @@
         "type": "null"
        }
       ]
+     },
+     "override_groups": {
+      "description": "Block lower-precedence Record Group RRsets for this (owner, type), even when merge=true (F18).",
+      "type": "boolean"
      }
     }
    },
@@ -10726,6 +12573,10 @@
         "type": "null"
        }
       ]
+     },
+     "override_groups": {
+      "description": "Block lower-precedence Record Group RRsets for this (owner, type), even when merge=true (F18).",
+      "type": "boolean"
      },
      "version": {
       "description": "The version that was read, or `null` to create the set.",
@@ -12245,6 +14096,1046 @@
       "maxItems": 1000,
       "items": {
        "$ref": "#/components/schemas/AccessEntry"
+      }
+     },
+     "next_cursor": {
+      "$ref": "#/components/schemas/NextCursor"
+     }
+    }
+   },
+   "RecordGroupName": {
+    "description": "Unique identifier of a Record Group (1 to 63 lowercase ASCII letters, digits, hyphens, or underscores, starting with a letter or digit).",
+    "type": "string",
+    "minLength": 1,
+    "maxLength": 63,
+    "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$"
+   },
+   "RecordGroupDescription": {
+    "description": "Optional operator description for a Record Group (up to 500 bytes, no control characters).",
+    "type": "string",
+    "maxLength": 500,
+    "x-free-text": true
+   },
+   "GroupCompositionWarning": {
+    "description": "Non-fatal warning emitted while composing Record Group or template layers onto a zone or named view (specs/021 §3).",
+    "type": "object",
+    "required": [
+     "code",
+     "owner",
+     "type",
+     "source_group",
+     "message"
+    ],
+    "properties": {
+     "code": {
+      "type": "string",
+      "enum": [
+       "shadowed_by_cname",
+       "cname_conflict_suppressed",
+       "group_record_invalid",
+       "group_weights_conflict"
+      ]
+     },
+     "owner": {
+      "$ref": "#/components/schemas/RelativeName"
+     },
+     "type": {
+      "$ref": "#/components/schemas/RRType"
+     },
+     "source_group": {
+      "type": "string",
+      "maxLength": 63,
+      "x-free-text": true
+     },
+     "message": {
+      "$ref": "#/components/schemas/Detail"
+     }
+    }
+   },
+   "RecordGroup": {
+    "description": "A reusable Record Group synchronized across the server cluster (F18, specs/021).",
+    "type": "object",
+    "required": [
+     "name",
+     "description",
+     "disabled",
+     "allow_apex_ns",
+     "rrset_count",
+     "inactive_rrset_count",
+     "zone_count",
+     "created_at",
+     "updated_at",
+     "content_version",
+     "version"
+    ],
+    "properties": {
+     "name": {
+      "$ref": "#/components/schemas/RecordGroupName"
+     },
+     "description": {
+      "$ref": "#/components/schemas/RecordGroupDescription"
+     },
+     "disabled": {
+      "description": "When true, the group stops supplying records to linked zones without losing attachments.",
+      "type": "boolean"
+     },
+     "allow_apex_ns": {
+      "description": "Whether NS records at `@` are permitted inside this group.",
+      "type": "boolean"
+     },
+     "rrset_count": {
+      "$ref": "#/components/schemas/Count"
+     },
+     "inactive_rrset_count": {
+      "$ref": "#/components/schemas/Count"
+     },
+     "zone_count": {
+      "description": "Total number of zones and named views currently linked to this group.",
+      "$ref": "#/components/schemas/Count"
+     },
+     "created_at": {
+      "$ref": "#/components/schemas/Instant"
+     },
+     "updated_at": {
+      "$ref": "#/components/schemas/Instant"
+     },
+     "content_version": {
+      "description": "Version of the newest change to this group or its RRsets; sent in `If-Match` on restore.",
+      "$ref": "#/components/schemas/Version"
+     },
+     "version": {
+      "description": "Version of the Record Group metadata; sent in `If-Match` on metadata update and delete.",
+      "$ref": "#/components/schemas/Version"
+     }
+    }
+   },
+   "RecordGroupPage": {
+    "type": "object",
+    "required": [
+     "items",
+     "next_cursor"
+    ],
+    "properties": {
+     "items": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/RecordGroup"
+      }
+     },
+     "next_cursor": {
+      "$ref": "#/components/schemas/NextCursor"
+     }
+    }
+   },
+   "RecordGroupCreateRequest": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "name"
+    ],
+    "properties": {
+     "name": {
+      "$ref": "#/components/schemas/RecordGroupName"
+     },
+     "description": {
+      "$ref": "#/components/schemas/RecordGroupDescription"
+     },
+     "disabled": {
+      "type": "boolean",
+      "default": false
+     },
+     "allow_apex_ns": {
+      "type": "boolean",
+      "default": false
+     }
+    }
+   },
+   "RecordGroupUpdateRequest": {
+    "type": "object",
+    "additionalProperties": false,
+    "minProperties": 1,
+    "properties": {
+     "description": {
+      "$ref": "#/components/schemas/RecordGroupDescription"
+     },
+     "disabled": {
+      "type": "boolean"
+     },
+     "allow_apex_ns": {
+      "type": "boolean"
+     }
+    }
+   },
+   "RecordGroupConflict": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/Problem"
+     },
+     {
+      "type": "object",
+      "required": [
+       "current"
+      ],
+      "properties": {
+       "current": {
+        "$ref": "#/components/schemas/RecordGroup"
+       }
+      }
+     }
+    ]
+   },
+   "GroupInUseZoneRef": {
+    "description": "A zone or named view currently linked to a Record Group and visible to the caller.",
+    "type": "object",
+    "required": [
+     "zone",
+     "view"
+    ],
+    "properties": {
+     "zone": {
+      "$ref": "#/components/schemas/DnsName"
+     },
+     "view": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/ViewName"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   },
+   "GroupInUseProblem": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/Problem"
+     },
+     {
+      "type": "object",
+      "properties": {
+       "zone_count": {
+        "description": "Total number of zones and named views still attached to this Record Group (only with `group_in_use`).",
+        "$ref": "#/components/schemas/Count"
+       },
+       "zones": {
+        "description": "Linked zones and named views visible to the caller (only with `group_in_use`).",
+        "type": "array",
+        "maxItems": 1000,
+        "items": {
+         "$ref": "#/components/schemas/GroupInUseZoneRef"
+        }
+       }
+      }
+     }
+    ]
+   },
+   "GroupAttachConflictProblem": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/Problem"
+     },
+     {
+      "type": "object",
+      "properties": {
+       "errors": {
+        "description": "Field details; present with `duplicate_record_group`.",
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 1000,
+        "items": {
+         "$ref": "#/components/schemas/Finding"
+        }
+       }
+      }
+     }
+    ]
+   },
+   "GroupRRset": {
+    "description": "One relative RRset stored inside a Record Group (F18, specs/021).",
+    "type": "object",
+    "required": [
+     "name",
+     "type",
+     "ttl",
+     "records",
+     "merge",
+     "disabled",
+     "active",
+     "editable",
+     "inactive_reason",
+     "superseded_by",
+     "supersedes",
+     "updated_at",
+     "updated_by",
+     "version"
+    ],
+    "properties": {
+     "name": {
+      "$ref": "#/components/schemas/RelativeName"
+     },
+     "type": {
+      "$ref": "#/components/schemas/RRType"
+     },
+     "ttl": {
+      "$ref": "#/components/schemas/Ttl"
+     },
+     "records": {
+      "$ref": "#/components/schemas/RecordList"
+     },
+     "merge": {
+      "description": "When true on multi-value types, combines and deduplicates records with higher-precedence layers.",
+      "type": "boolean"
+     },
+     "disabled": {
+      "description": "When true, omitted from zone composition without deleting the set.",
+      "type": "boolean"
+     },
+     "comment": {
+      "type": "string",
+      "maxLength": 500,
+      "x-free-text": true
+     },
+     "expires_at": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Instant"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "auto_hints": {
+      "type": "boolean",
+      "default": false
+     },
+     "weights": {
+      "type": "array",
+      "maxItems": 2500,
+      "items": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 4294967295
+      }
+     },
+     "active": {
+      "type": "boolean"
+     },
+     "editable": {
+      "type": "boolean"
+     },
+     "inactive_reason": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "superseded",
+       "not_accepted",
+       null
+      ]
+     },
+     "superseded_by": {
+      "$ref": "#/components/schemas/RRTypeList"
+     },
+     "supersedes": {
+      "$ref": "#/components/schemas/RRTypeList"
+     },
+     "updated_at": {
+      "$ref": "#/components/schemas/Instant"
+     },
+     "updated_by": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Author"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "version": {
+      "$ref": "#/components/schemas/Version"
+     }
+    }
+   },
+   "GroupRRsetPage": {
+    "type": "object",
+    "required": [
+     "items",
+     "next_cursor"
+    ],
+    "properties": {
+     "items": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/GroupRRset"
+      }
+     },
+     "next_cursor": {
+      "$ref": "#/components/schemas/NextCursor"
+     }
+    }
+   },
+   "GroupRRsetPutRequest": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "records"
+    ],
+    "properties": {
+     "ttl": {
+      "$ref": "#/components/schemas/InputTtl"
+     },
+     "records": {
+      "$ref": "#/components/schemas/RecordList"
+     },
+     "merge": {
+      "description": "Combine and deduplicate with higher-precedence layers (multi-value types only).",
+      "type": "boolean"
+     },
+     "disabled": {
+      "type": "boolean"
+     },
+     "comment": {
+      "oneOf": [
+       {
+        "type": "string",
+        "maxLength": 500,
+        "x-free-text": true
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "expires_at": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Instant"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "auto_hints": {
+      "type": "boolean"
+     },
+     "weights": {
+      "oneOf": [
+       {
+        "type": "array",
+        "maxItems": 2500,
+        "items": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 4294967295
+        }
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   },
+   "GroupRRsetConflict": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/Problem"
+     },
+     {
+      "type": "object",
+      "required": [
+       "current"
+      ],
+      "properties": {
+       "current": {
+        "oneOf": [
+         {
+          "$ref": "#/components/schemas/GroupRRset"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "GroupBatchRequest": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "changes"
+    ],
+    "properties": {
+     "changes": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1000,
+      "items": {
+       "oneOf": [
+        {
+         "$ref": "#/components/schemas/GroupPutChange"
+        },
+        {
+         "$ref": "#/components/schemas/GroupDeleteChange"
+        }
+       ]
+      }
+     }
+    }
+   },
+   "GroupPutChange": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "op",
+     "name",
+     "type",
+     "records",
+     "version"
+    ],
+    "properties": {
+     "op": {
+      "const": "put"
+     },
+     "name": {
+      "$ref": "#/components/schemas/RelativeName"
+     },
+     "type": {
+      "$ref": "#/components/schemas/RRType"
+     },
+     "ttl": {
+      "$ref": "#/components/schemas/InputTtl"
+     },
+     "records": {
+      "$ref": "#/components/schemas/RecordList"
+     },
+     "merge": {
+      "type": "boolean"
+     },
+     "disabled": {
+      "type": "boolean"
+     },
+     "comment": {
+      "oneOf": [
+       {
+        "type": "string",
+        "maxLength": 500,
+        "x-free-text": true
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "expires_at": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Instant"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "auto_hints": {
+      "type": "boolean"
+     },
+     "weights": {
+      "oneOf": [
+       {
+        "type": "array",
+        "maxItems": 2500,
+        "items": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 4294967295
+        }
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "version": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Version"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   },
+   "GroupDeleteChange": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "op",
+     "name",
+     "type",
+     "version"
+    ],
+    "properties": {
+     "op": {
+      "const": "delete"
+     },
+     "name": {
+      "$ref": "#/components/schemas/RelativeName"
+     },
+     "type": {
+      "$ref": "#/components/schemas/RRType"
+     },
+     "version": {
+      "$ref": "#/components/schemas/Version"
+     }
+    }
+   },
+   "GroupConflictItem": {
+    "type": "object",
+    "required": [
+     "index",
+     "name",
+     "type",
+     "current"
+    ],
+    "properties": {
+     "index": {
+      "$ref": "#/components/schemas/Index"
+     },
+     "name": {
+      "$ref": "#/components/schemas/RelativeName"
+     },
+     "type": {
+      "$ref": "#/components/schemas/RRType"
+     },
+     "current": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/GroupRRset"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   },
+   "GroupBatchConflict": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/Problem"
+     },
+     {
+      "type": "object",
+      "required": [
+       "conflicts"
+      ],
+      "properties": {
+       "conflicts": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 1000,
+        "items": {
+         "$ref": "#/components/schemas/GroupConflictItem"
+        }
+       }
+      }
+     }
+    ]
+   },
+   "GroupZoneImpact": {
+    "description": "Impact summary on one linked zone or named view visible to the caller.",
+    "type": "object",
+    "required": [
+     "zone",
+     "view",
+     "warnings",
+     "problems"
+    ],
+    "properties": {
+     "zone": {
+      "$ref": "#/components/schemas/DnsName"
+     },
+     "view": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/ViewName"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "warnings": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/GroupCompositionWarning"
+      }
+     },
+     "problems": {
+      "$ref": "#/components/schemas/FindingList"
+     }
+    }
+   },
+   "GroupHistoryChange": {
+    "type": "object",
+    "required": [
+     "item",
+     "action",
+     "name",
+     "type",
+     "before",
+     "after",
+     "applied"
+    ],
+    "properties": {
+     "item": {
+      "type": "string",
+      "enum": [
+       "record_group",
+       "group_rrset"
+      ]
+     },
+     "action": {
+      "type": "string",
+      "enum": [
+       "created",
+       "changed",
+       "deleted"
+      ]
+     },
+     "name": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/RelativeName"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "type": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/RRType"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "before": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/RRsetValue"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "after": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/RRsetValue"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "applied": {
+      "type": "boolean"
+     }
+    }
+   },
+   "GroupEditResult": {
+    "type": "object",
+    "required": [
+     "batch",
+     "changes",
+     "problems",
+     "warnings",
+     "impacted_zones_count",
+     "impacted_zones",
+     "content_version"
+    ],
+    "properties": {
+     "batch": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Version"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "changes": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/GroupHistoryChange"
+      }
+     },
+     "problems": {
+      "$ref": "#/components/schemas/FindingList"
+     },
+     "warnings": {
+      "$ref": "#/components/schemas/FindingList"
+     },
+     "impacted_zones_count": {
+      "description": "Total number of linked zones and named views impacted by this change.",
+      "$ref": "#/components/schemas/Count"
+     },
+     "impacted_zones": {
+      "description": "Detailed impact on linked zones and named views visible to the caller (D-0067).",
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/GroupZoneImpact"
+      }
+     },
+     "content_version": {
+      "$ref": "#/components/schemas/Version"
+     }
+    }
+   },
+   "GroupZoneLink": {
+    "description": "Attachment of a Record Group to a zone or named view with its 0-based precedence position.",
+    "type": "object",
+    "required": [
+     "zone",
+     "view",
+     "position"
+    ],
+    "properties": {
+     "zone": {
+      "$ref": "#/components/schemas/DnsName"
+     },
+     "view": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/ViewName"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "position": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 31
+     }
+    }
+   },
+   "GroupZonePage": {
+    "type": "object",
+    "required": [
+     "items",
+     "next_cursor"
+    ],
+    "properties": {
+     "items": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/GroupZoneLink"
+      }
+     },
+     "next_cursor": {
+      "$ref": "#/components/schemas/NextCursor"
+     }
+    }
+   },
+   "GroupTargetInput": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "zone"
+    ],
+    "properties": {
+     "zone": {
+      "$ref": "#/components/schemas/DnsName"
+     },
+     "view": {
+      "description": "Optional named view identifier; omit or pass null for the zone default view.",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/ViewName"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   },
+   "GroupAttachRequest": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "targets"
+    ],
+    "properties": {
+     "targets": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/GroupTargetInput"
+      }
+     },
+     "position": {
+      "description": "Optional 0-based insertion index (0..31); omit or pass null to append at the end.",
+      "type": [
+       "integer",
+       "null"
+      ],
+      "minimum": 0,
+      "maximum": 31
+     }
+    }
+   },
+   "GroupDetachRequest": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "targets"
+    ],
+    "properties": {
+     "targets": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/GroupTargetInput"
+      }
+     },
+     "materialize": {
+      "description": "When true, copies effective records supplied by this group into direct RRsets of each target in the same atomic batch.",
+      "type": "boolean",
+      "default": false
+     }
+    }
+   },
+   "GroupTargetOutcome": {
+    "type": "object",
+    "required": [
+     "zone",
+     "view",
+     "record_groups"
+    ],
+    "properties": {
+     "zone": {
+      "$ref": "#/components/schemas/DnsName"
+     },
+     "view": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/ViewName"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "record_groups": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+       "$ref": "#/components/schemas/RecordGroupName"
+      }
+     }
+    }
+   },
+   "GroupLinkResult": {
+    "type": "object",
+    "required": [
+     "group",
+     "batch",
+     "targets"
+    ],
+    "properties": {
+     "group": {
+      "$ref": "#/components/schemas/RecordGroupName"
+     },
+     "batch": {
+      "$ref": "#/components/schemas/Version"
+     },
+     "materialized": {
+      "type": "boolean"
+     },
+     "targets": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/GroupTargetOutcome"
+      }
+     }
+    }
+   },
+   "GroupHistoryBatch": {
+    "type": "object",
+    "required": [
+     "id",
+     "time",
+     "author",
+     "origin",
+     "server",
+     "changes"
+    ],
+    "properties": {
+     "id": {
+      "$ref": "#/components/schemas/Version"
+     },
+     "time": {
+      "$ref": "#/components/schemas/Instant"
+     },
+     "author": {
+      "$ref": "#/components/schemas/Author"
+     },
+     "origin": {
+      "$ref": "#/components/schemas/Origin"
+     },
+     "server": {
+      "$ref": "#/components/schemas/ServerName"
+     },
+     "changes": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/GroupHistoryChange"
+      }
+     }
+    }
+   },
+   "GroupHistoryPage": {
+    "type": "object",
+    "required": [
+     "items",
+     "next_cursor"
+    ],
+    "properties": {
+     "items": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/GroupHistoryBatch"
       }
      },
      "next_cursor": {
