@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -59,6 +60,13 @@ func generateTestPKI(dir string) error {
 	if err := os.WriteFile(filepath.Join(dir, "ca.crt"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o644); err != nil { //nolint:gosec // G306: public test CA cert
 		return err
 	}
+	caKeyDER, err := x509.MarshalECPrivateKey(caKey)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ca.key"), pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: caKeyDER}), 0o600); err != nil {
+		return err
+	}
 
 	srvKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -76,7 +84,7 @@ func generateTestPKI(dir string) error {
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
-		DNSNames:              []string{"mcp1", "localhost"},
+		DNSNames:              []string{"mcp1", "mcp-dis", "mcp-full", "localhost"},
 		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
 	}
 	srvDER, err := x509.CreateCertificate(rand.Reader, srvTmpl, caCert, &srvKey.PublicKey, caKey)
@@ -91,6 +99,65 @@ func generateTestPKI(dir string) error {
 		return err
 	}
 	return os.WriteFile(filepath.Join(dir, "server.key"), pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o644) //nolint:gosec // G306: ephemeral test key mounted read-only for container user 10001
+}
+
+// signTestCSR signs a PKCS#10 CSR PEM with the ephemeral test CA and returns leaf+CA PEM chain.
+func signTestCSR(caCertPath, caKeyPath, csrPEM string) (string, error) {
+	caCertRaw, err := os.ReadFile(caCertPath) //nolint:gosec // G304: ephemeral test CA cert
+	if err != nil {
+		return "", err
+	}
+	caKeyRaw, err := os.ReadFile(caKeyPath) //nolint:gosec // G304: ephemeral test CA key
+	if err != nil {
+		return "", err
+	}
+	caBlock, _ := pem.Decode(caCertRaw)
+	if caBlock == nil {
+		return "", errors.New("decode test CA cert PEM failed")
+	}
+	caCert, err := x509.ParseCertificate(caBlock.Bytes)
+	if err != nil {
+		return "", err
+	}
+	keyBlock, _ := pem.Decode(caKeyRaw)
+	if keyBlock == nil {
+		return "", errors.New("decode test CA key PEM failed")
+	}
+	caKey, err := x509.ParseECPrivateKey(keyBlock.Bytes)
+	if err != nil {
+		return "", err
+	}
+	csrBlock, _ := pem.Decode([]byte(csrPEM))
+	if csrBlock == nil || csrBlock.Type != "CERTIFICATE REQUEST" {
+		return "", errors.New("invalid CSR PEM")
+	}
+	csr, err := x509.ParseCertificateRequest(csrBlock.Bytes)
+	if err != nil {
+		return "", err
+	}
+	if err := csr.CheckSignature(); err != nil {
+		return "", fmt.Errorf("CSR signature invalid: %w", err)
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return "", err
+	}
+	leafTmpl := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               csr.Subject,
+		DNSNames:              csr.DNSNames,
+		IPAddresses:           csr.IPAddresses,
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(48 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, csr.PublicKey, caKey)
+	if err != nil {
+		return "", err
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})) + string(caCertRaw), nil
 }
 
 func newHTTPClient(caPath string, timeout time.Duration) (*http.Client, error) {
@@ -142,6 +209,7 @@ type mcpTool struct {
 
 type mcpCallOutcome struct {
 	HTTPStatus  int
+	Header      http.Header
 	ProblemCode string
 	RPCError    *rpcError
 	IsError     bool
@@ -149,12 +217,12 @@ type mcpCallOutcome struct {
 	Data        map[string]any
 }
 
-func (c *mcpClient) rawPost(ctx context.Context, payload []byte) (int, []byte, error) {
+func (c *mcpClient) rawPost(ctx context.Context, payload []byte) (int, http.Header, []byte, error) {
 	if c.pace > 0 && !c.lastCall.IsZero() {
 		if wait := c.pace - time.Since(c.lastCall); wait > 0 {
 			select {
 			case <-ctx.Done():
-				return 0, nil, ctx.Err()
+				return 0, nil, nil, ctx.Err()
 			case <-time.After(wait):
 			}
 		}
@@ -162,7 +230,7 @@ func (c *mcpClient) rawPost(ctx context.Context, payload []byte) (int, []byte, e
 	c.lastCall = time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
@@ -176,14 +244,14 @@ func (c *mcpClient) rawPost(ctx context.Context, payload []byte) (int, []byte, e
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(resp.Body)
-	return resp.StatusCode, raw, err
+	return resp.StatusCode, resp.Header, raw, err
 }
 
-func (c *mcpClient) callRPC(ctx context.Context, method string, params any) (int, json.RawMessage, *rpcError, string, error) {
+func (c *mcpClient) callRPC(ctx context.Context, method string, params any) (int, http.Header, json.RawMessage, *rpcError, string, error) {
 	id := c.nextID.Add(1)
 	reqObj := map[string]any{
 		"jsonrpc": "2.0",
@@ -195,18 +263,18 @@ func (c *mcpClient) callRPC(ctx context.Context, method string, params any) (int
 	}
 	payload, err := json.Marshal(reqObj)
 	if err != nil {
-		return 0, nil, nil, "", err
+		return 0, nil, nil, nil, "", err
 	}
-	status, raw, err := c.rawPost(ctx, payload)
+	status, hdr, raw, err := c.rawPost(ctx, payload)
 	if err != nil {
-		return 0, nil, nil, "", err
+		return 0, nil, nil, nil, "", err
 	}
 	if status != http.StatusOK {
 		var prob struct {
 			Code string `json:"code"`
 		}
 		_ = json.Unmarshal(raw, &prob)
-		return status, raw, nil, prob.Code, nil
+		return status, hdr, raw, nil, prob.Code, nil
 	}
 	var env struct {
 		JSONRPC string          `json:"jsonrpc"`
@@ -214,16 +282,16 @@ func (c *mcpClient) callRPC(ctx context.Context, method string, params any) (int
 		Error   *rpcError       `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return status, raw, nil, "", fmt.Errorf("decode JSON-RPC response for %s: %w (%s)", method, err, string(raw))
+		return status, hdr, raw, nil, "", fmt.Errorf("decode JSON-RPC response for %s: %w (%s)", method, err, string(raw))
 	}
 	if env.JSONRPC != "2.0" {
-		return status, raw, nil, "", fmt.Errorf("unexpected jsonrpc version %q", env.JSONRPC)
+		return status, hdr, raw, nil, "", fmt.Errorf("unexpected jsonrpc version %q", env.JSONRPC)
 	}
-	return status, env.Result, env.Error, "", nil
+	return status, hdr, env.Result, env.Error, "", nil
 }
 
 func (c *mcpClient) initialize(ctx context.Context, protoVer string) (string, error) {
-	status, res, rpcErr, prob, err := c.callRPC(ctx, "initialize", map[string]any{
+	status, _, res, rpcErr, prob, err := c.callRPC(ctx, "initialize", map[string]any{
 		"protocolVersion": protoVer,
 		"capabilities":    map[string]any{},
 		"clientInfo":      map[string]any{"name": "udns-independent-mcp-e2e", "version": "1.0.0"},
@@ -249,7 +317,7 @@ func (c *mcpClient) initialize(ctx context.Context, protoVer string) (string, er
 
 func (c *mcpClient) notifyInitialized(ctx context.Context) error {
 	payload := []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
-	status, raw, err := c.rawPost(ctx, payload)
+	status, _, raw, err := c.rawPost(ctx, payload)
 	if err != nil {
 		return err
 	}
@@ -260,7 +328,7 @@ func (c *mcpClient) notifyInitialized(ctx context.Context) error {
 }
 
 func (c *mcpClient) ping(ctx context.Context) error {
-	status, res, rpcErr, prob, err := c.callRPC(ctx, "ping", map[string]any{})
+	status, _, res, rpcErr, prob, err := c.callRPC(ctx, "ping", map[string]any{})
 	if err != nil {
 		return err
 	}
@@ -271,7 +339,7 @@ func (c *mcpClient) ping(ctx context.Context) error {
 }
 
 func (c *mcpClient) listTools(ctx context.Context) ([]mcpTool, string, error) {
-	status, res, rpcErr, prob, err := c.callRPC(ctx, "tools/list", map[string]any{})
+	status, _, res, rpcErr, prob, err := c.callRPC(ctx, "tools/list", map[string]any{})
 	if err != nil {
 		return nil, "", err
 	}
@@ -291,7 +359,7 @@ func (c *mcpClient) callTool(ctx context.Context, name string, args map[string]a
 	if args == nil {
 		args = map[string]any{}
 	}
-	status, res, rpcErr, prob, err := c.callRPC(ctx, "tools/call", map[string]any{
+	status, hdr, res, rpcErr, prob, err := c.callRPC(ctx, "tools/call", map[string]any{
 		"name":      name,
 		"arguments": args,
 	})
@@ -300,6 +368,7 @@ func (c *mcpClient) callTool(ctx context.Context, name string, args map[string]a
 	}
 	out := mcpCallOutcome{
 		HTTPStatus:  status,
+		Header:      hdr,
 		ProblemCode: prob,
 		RPCError:    rpcErr,
 	}
@@ -430,21 +499,34 @@ func (c *restClient) signInPermanent(ctx context.Context, user, initPass, permPa
 	return cookie, nil
 }
 
-func (c *restClient) createToken(ctx context.Context, cookie, name, role string, zones []string, acmeOnly bool, acmeName any, recordGroups ...string) (id, secret, version string, err error) {
+type tokenCreateOpts struct {
+	Name              string
+	Role              string
+	Zones             []string
+	ACMEOnly          bool
+	ACMEName          any
+	RecordGroups      []string
+	ManageKeys        bool
+	ExportPrivateKeys bool
+}
+
+func (c *restClient) createTokenOpts(ctx context.Context, cookie string, opts tokenCreateOpts) (id, secret, version string, err error) {
 	payload := map[string]any{
-		"name":       name,
-		"role":       role,
-		"zones":      zones,
-		"acme_only":  acmeOnly,
-		"acme_name":  acmeName,
-		"expires_at": nil,
+		"name":                opts.Name,
+		"role":                opts.Role,
+		"zones":               opts.Zones,
+		"acme_only":           opts.ACMEOnly,
+		"acme_name":           opts.ACMEName,
+		"manage_keys":         opts.ManageKeys,
+		"export_private_keys": opts.ExportPrivateKeys,
+		"expires_at":          nil,
 	}
-	if len(recordGroups) > 0 {
-		payload["record_groups"] = recordGroups
+	if len(opts.RecordGroups) > 0 {
+		payload["record_groups"] = opts.RecordGroups
 	}
 	code, raw, _, err := c.doJSON(ctx, http.MethodPost, "/api/v1/tokens", cookie, "", "", "", payload)
 	if err != nil || code != http.StatusCreated {
-		return "", "", "", fmt.Errorf("create token %s: status=%d err=%w body=%s", name, code, err, raw)
+		return "", "", "", fmt.Errorf("create token %s: status=%d err=%w body=%s", opts.Name, code, err, raw)
 	}
 	var resp struct {
 		Token struct {
@@ -454,7 +536,18 @@ func (c *restClient) createToken(ctx context.Context, cookie, name, role string,
 		Secret string `json:"secret"`
 	}
 	if err := json.Unmarshal(raw, &resp); err != nil || resp.Secret == "" {
-		return "", "", "", fmt.Errorf("create token %s: unexpected body %s", name, raw)
+		return "", "", "", fmt.Errorf("create token %s: unexpected body %s", opts.Name, raw)
 	}
 	return resp.Token.ID, resp.Secret, resp.Token.Version, nil
+}
+
+func (c *restClient) createToken(ctx context.Context, cookie, name, role string, zones []string, acmeOnly bool, acmeName any, recordGroups ...string) (id, secret, version string, err error) {
+	return c.createTokenOpts(ctx, cookie, tokenCreateOpts{
+		Name:         name,
+		Role:         role,
+		Zones:        zones,
+		ACMEOnly:     acmeOnly,
+		ACMEName:     acmeName,
+		RecordGroups: recordGroups,
+	})
 }

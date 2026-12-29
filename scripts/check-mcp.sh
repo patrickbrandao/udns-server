@@ -1,15 +1,18 @@
 #!/bin/sh
-# Step [mcp] of `make check-full` (specs/010, specs/012, specs/021, specs/022; tasks 180, 115, 119):
-# runs an independent Streamable HTTP JSON-RPC 2.0 MCP client against a real udns-server
-# container to verify end-to-end:
+# Step [mcp] of `make check-full` (specs/010, specs/012, specs/020, specs/021, specs/022; tasks 180, 115, 119, 130):
+# runs an independent Streamable HTTP JSON-RPC 2.0 MCP client against real udns-server
+# containers (across all 3 mcp.key_management modes: disabled, lifecycle default, and full)
+# to verify end-to-end:
 #   1. Transport & auth enforcement: anonymous, web session cookie, Basic auth, revoked token,
 #      unencrypted HTTP (403 insecure_connection), and GET /mcp (405) are all refused;
 #   2. Full MCP protocol lifecycle (initialize 2025-03-26 & 2024-11-05, notifications/initialized,
-#      ping, tools/list, tools/call across all 24 tools including list_views and all 11 record
-#      group tools) with origin="mcp" verified in REST zone and record-group history, confirm guards;
-#   3. Prompt-injection isolation: inserting an adversarial TXT record never alters tools/list;
-#   4. Complete role matrix across all 6 token roles (viewer, editor, scoped_admin, global_admin,
-#      view_editor, acme_only) x all 24 tools + explicit KindGroupPermission & view isolation (D-0067, D-0070).
+#      ping, tools/list, tools/call across all 44 tools: 24 core/view/record-group tools + all 20
+#      F20 private-key tools) with origin="mcp" verified in REST history/audit and confirm guards;
+#   3. All 3 mcp.key_management modes (disabled=28, lifecycle=41, full=44) and token capabilities
+#      (manage_keys / export_private_keys), DestructiveHint + confirm_target, and Pragma: no-cache;
+#   4. Prompt-injection isolation: inserting an adversarial TXT record never alters tools/list;
+#   5. Complete role matrix across all 6 regular token roles + 3 key-capable token roles x all 44
+#      tools + explicit KindGroupPermission & view isolation (D-0053, D-0067, D-0070, D-0071).
 #
 # Usage: scripts/check-mcp.sh <output dir>
 set -eu
@@ -99,11 +102,30 @@ if ! run docker_import; then
 fi
 
 docker network create "$net" >/dev/null
-docker volume create "$name-mcp1" >/dev/null
+for v in mcp1 mcp-dis mcp-full; do
+	docker volume create "$name-$v" >/dev/null
+done
 
 password="McpE2E-$(od -An -N 12 -tx1 /dev/urandom | tr -d ' \n')"
 group_secret=$(od -An -N 32 -tx1 /dev/urandom | tr -d ' \n')
 
+wait_ready() {
+	cname=$1
+	met_p=$(docker port "$cname" 2055/tcp | head -n 1)
+	i=0
+	while [ "$i" -lt 120 ]; do
+		if [ -n "$met_p" ] && curl -sf "http://$met_p/readyz" >/dev/null 2>&1; then
+			return 0
+		fi
+		sleep 0.25
+		i=$((i + 1))
+	done
+	docker logs "$cname" 2>&1 | tail -n 30 >&2
+	echo "mcp: $cname did not become ready" >&2
+	return 1
+}
+
+# mcp1: default mcp.key_management (lifecycle) + plain HTTP port for 403 insecure_connection proof.
 docker run -d --pull never --name "$name-mcp1" --network "$net" --network-alias mcp1 \
 	--user 10001:10001 --read-only --ipc none --cap-drop ALL --security-opt no-new-privileges \
 	--tmpfs /run:rw,noexec,nosuid,nodev,size=16m --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
@@ -126,38 +148,79 @@ docker run -d --pull never --name "$name-mcp1" --network "$net" --network-alias 
 	-e "UDNS_ADMIN_PASSWORD=$password" \
 	"$image" /udns-server serve >/dev/null
 
-met_p=$(docker port "$name-mcp1" 2055/tcp | head -n 1)
-i=0
-ready=0
-while [ "$i" -lt 120 ]; do
-	if [ -n "$met_p" ] && curl -sf "http://$met_p/readyz" >/dev/null 2>&1; then
-		ready=1
-		break
-	fi
-	sleep 0.25
-	i=$((i + 1))
-done
-if [ "$ready" -ne 1 ]; then
-	docker logs "$name-mcp1" 2>&1 | tail -n 30 >&2
-	echo "mcp: $name-mcp1 did not become ready" >&2
-	exit 1
-fi
+wait_ready "$name-mcp1"
+
+# mcp-dis: mcp.key_management=disabled peer synced with mcp1.
+docker run -d --pull never --name "$name-mcp-dis" --network "$net" --network-alias mcp-dis \
+	--user 10001:10001 --read-only --ipc none --cap-drop ALL --security-opt no-new-privileges \
+	--tmpfs /run:rw,noexec,nosuid,nodev,size=16m --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+	--cpus 1 --memory 256m --memory-swap 256m --pids-limit 256 --ulimit nofile=4096:8192 \
+	-v "$name-mcp-dis:/data" -v "$work/pki:/pki:ro" \
+	-p 127.0.0.1::2443/tcp -p 127.0.0.1::2055/tcp \
+	-e UDNS_SERVER_NAME=mcp-dis.mcp.test \
+	-e UDNS_DATA_DIR=/data \
+	-e UDNS_DNS_LISTEN=:2053 \
+	-e UDNS_HTTP_LISTEN= \
+	-e UDNS_HTTPS_LISTEN=:2443 \
+	-e UDNS_HTTPS_CERT_FILE=/pki/server.crt \
+	-e UDNS_HTTPS_KEY_FILE=/pki/server.key \
+	-e UDNS_MCP_KEY_MANAGEMENT=disabled \
+	-e UDNS_METRICS_LISTEN=:2055 \
+	-e UDNS_SYNC_LISTEN=:2054 \
+	-e UDNS_SYNC_ADVERTISE=mcp-dis:2054 \
+	-e UDNS_SYNC_PEERS=mcp1:2054 \
+	-e UDNS_SYNC_NEW_GROUP=false \
+	-e "UDNS_SYNC_GROUP_SECRET=$group_secret" \
+	"$image" /udns-server serve >/dev/null
+
+# mcp-full: mcp.key_management=full peer synced with mcp1.
+docker run -d --pull never --name "$name-mcp-full" --network "$net" --network-alias mcp-full \
+	--user 10001:10001 --read-only --ipc none --cap-drop ALL --security-opt no-new-privileges \
+	--tmpfs /run:rw,noexec,nosuid,nodev,size=16m --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+	--cpus 1 --memory 256m --memory-swap 256m --pids-limit 256 --ulimit nofile=4096:8192 \
+	-v "$name-mcp-full:/data" -v "$work/pki:/pki:ro" \
+	-p 127.0.0.1::2443/tcp -p 127.0.0.1::2055/tcp \
+	-e UDNS_SERVER_NAME=mcp-full.mcp.test \
+	-e UDNS_DATA_DIR=/data \
+	-e UDNS_DNS_LISTEN=:2053 \
+	-e UDNS_HTTP_LISTEN= \
+	-e UDNS_HTTPS_LISTEN=:2443 \
+	-e UDNS_HTTPS_CERT_FILE=/pki/server.crt \
+	-e UDNS_HTTPS_KEY_FILE=/pki/server.key \
+	-e UDNS_MCP_KEY_MANAGEMENT=full \
+	-e UDNS_METRICS_LISTEN=:2055 \
+	-e UDNS_SYNC_LISTEN=:2054 \
+	-e UDNS_SYNC_ADVERTISE=mcp-full:2054 \
+	-e UDNS_SYNC_PEERS=mcp1:2054 \
+	-e UDNS_SYNC_NEW_GROUP=false \
+	-e "UDNS_SYNC_GROUP_SECRET=$group_secret" \
+	"$image" /udns-server serve >/dev/null
+
+wait_ready "$name-mcp-dis"
+wait_ready "$name-mcp-full"
 
 mcp1_http=$(docker port "$name-mcp1" 2080/tcp | head -n 1)
 mcp1_https=$(docker port "$name-mcp1" 2443/tcp | head -n 1)
+mcp_dis_https=$(docker port "$name-mcp-dis" 2443/tcp | head -n 1)
+mcp_full_https=$(docker port "$name-mcp-full" 2443/tcp | head -n 1)
 
 run "$work/mcp-host" run \
 	-https "https://$mcp1_https" \
+	-https-disabled "https://$mcp_dis_https" \
+	-https-full "https://$mcp_full_https" \
 	-http "http://$mcp1_http" \
 	-ca "$work/pki/ca.crt" \
+	-ca-key "$work/pki/ca.key" \
 	-user admin \
 	-pass "$password"
 
-state=$(docker inspect --format '{{.State.Running}} {{.State.OOMKilled}}' "$name-mcp1")
-if [ "$state" != "true false" ]; then
-	docker logs "$name-mcp1" 2>&1 | tail -n 30 >&2
-	echo "mcp: $name-mcp1 state after run is '$state' (want 'true false')" >&2
-	exit 1
-fi
+for node in mcp1 mcp-dis mcp-full; do
+	state=$(docker inspect --format '{{.State.Running}} {{.State.OOMKilled}}' "$name-$node")
+	if [ "$state" != "true false" ]; then
+		docker logs "$name-$node" 2>&1 | tail -n 30 >&2
+		echo "mcp: $name-$node state after run is '$state' (want 'true false')" >&2
+		exit 1
+	fi
+done
 
 echo "mcp: passed"

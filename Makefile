@@ -112,10 +112,11 @@
 #                issuance via both HTTP-01 and TLS-ALPN-01 (specs/003, specs/015; test/backup);
 #                Docker must be running
 #   mcp          runs an independent Streamable HTTP JSON-RPC 2.0 MCP client against udns-server
-#                to verify transport/auth refusals, all 24 tools (including list_views and 11
-#                record-group tools) with origin="mcp" history, prompt-injection TXT isolation,
-#                and the complete role matrix across all token roles (specs/010, specs/012,
-#                specs/021, specs/022; test/mcp); Docker must be running
+#                across all 3 mcp.key_management modes (disabled, lifecycle, full) to verify
+#                transport/auth refusals, all 44 tools (24 core/view/record-group tools + 20 F20
+#                private-key tools) with origin="mcp" history/audit, prompt-injection TXT
+#                isolation, and the complete role + key-capability matrix (specs/010, specs/012,
+#                specs/020, specs/021, specs/022; test/mcp); Docker must be running
 #   retention    verifies every specs/004 retention period (including S3 30d rotation against
 #                VersityGW), timed query-log/debug auto-expiry across real process restart,
 #                stuck log destinations (FIFO + non-reading TCP syslog) with zero lost security
@@ -151,6 +152,13 @@
 #                record-group permissions, tenants/quotas/tenant_admin, extended token scopes) and
 #                real v0.15.0 <-> v0.16.0 fail-closed P2P rolling upgrade & v3 convergence
 #                (specs/022, D-0034, D-0070; test/multitenancy); Docker must be running
+#   keys         proves Phase F20 (Private Key Management) end-to-end: BIND dnssec-keygen v1.3
+#                import across all 5 algorithms (13, 14, 15, 16, 8) + encrypted PKCS#8 + P2P sync
+#                + delv/unbound validation, reauth & controlled export (3 formats), D-0053 &
+#                multi-tenant isolation, TSIG bind_conf/Base64/If-Match/rotate + live RFC 2136,
+#                TLS upload & CSR zero-drop hot-reload across HTTPS/DoH/DoT/DoQ + Pebble ACME
+#                renew/keyChange, atomic rotate-master-key across container stop/start, and
+#                mandatory zero-leak log scan (specs/020, D-0071; test/keys); Docker must be running
 #   fuzz         runs every fuzz target of the repository, FUZZ_SECONDS in all, and fails on an
 #                input that breaks one or that never ends (scripts/check-fuzz.sh)
 #
@@ -300,7 +308,7 @@ endif
 # the phases that create them (specs/PLAN.md).
 override CHECK_STEPS := fmt tidy orphans ignored contract web-format web-lint web-types web-build web-budget licenses compile lint \
 	test coverage image-test web-test vuln web-audit secrets build
-override CHECK_FULL_STEPS := vuln-full store-norace web-browser containers compare validate crash roles load sync acme backup mcp retention mvp views dot-doh groups multitenancy fuzz
+override CHECK_FULL_STEPS := vuln-full store-norace web-browser containers compare validate crash roles load sync acme backup mcp retention mvp views dot-doh groups multitenancy keys fuzz
 
 # check and check-full run their steps here, while make reads this file (see above). The
 # lines "check: all steps passed" and "check-full: all steps passed" come from
@@ -372,7 +380,7 @@ go_files = git ls-files -z --cached --others --exclude-standard -- '*.go' | \
 # The steps of check run one at a time, in the listed order, even with make -j.
 .NOTPARALLEL:
 
-.PHONY: help tools hooks check check-full check-selftest clean store-norace containers compare validate crash roles load sync acme backup mcp retention mvp views dot-doh groups multitenancy fuzz \
+.PHONY: help tools hooks check check-full check-selftest clean store-norace containers compare validate crash roles load sync acme backup mcp retention mvp views dot-doh groups multitenancy keys fuzz \
 	dist image dev-up dev-down fmt fmt-fix tidy orphans ignored contract contract-write licenses licenses-write compile lint test coverage image-test vuln vuln-full secrets build \
 	web-deps web-format web-lint web-types web-build web-budget web-test web-audit web-browser
 
@@ -589,7 +597,7 @@ backup:
 
 # Nothing of it enters the product. See scripts/check-mcp.sh.
 mcp:
-	@$(call banner,mcp: independent Streamable HTTP MCP client all 24 tools and role matrix)
+	@$(call banner,mcp: independent Streamable HTTP MCP client all 44 tools 3 key modes and role matrix)
 	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-mcp.sh' '$(subst ','\'',$(CACHE_DIR))' || \
 		$(call fail,mcp,MCP protocol tools or role matrix checks failed; see the output above)
 
@@ -628,6 +636,12 @@ multitenancy:
 	@$(call banner,multitenancy: F19 HTTP+MCP multi-tenant matrix and real v0.15.0 <-> v0.16.0 fail-closed P2P rolling upgrade)
 	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-multitenancy.sh' '$(subst ','\'',$(CACHE_DIR))' || \
 		$(call fail,multitenancy,multi-tenancy matrix or v0.15.0->v0.16.0 fail-closed P2P rolling upgrade failed; see the output above)
+
+# Nothing of it enters the product. See scripts/check-keys.sh.
+keys:
+	@$(call banner,keys: F20 BIND 5-alg import zero-drop TLS/DoQ/ACME keyChange master-key rotation and zero-leak scan)
+	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-keys.sh' '$(subst ','\'',$(CACHE_DIR))' || \
+		$(call fail,keys,F20 private key management E2E suite failed; see the output above)
 
 # Fixed here, for all the targets together: see "Long fuzzing" in docs/development.md for why it is
 # this long, and for how to run it longer.

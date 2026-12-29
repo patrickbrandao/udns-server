@@ -50,9 +50,12 @@ func cmdCert(args []string, out io.Writer) error {
 
 func cmdRun(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	httpsURL := fs.String("https", "", "server HTTPS base URL")
+	httpsURL := fs.String("https", "", "server HTTPS base URL (default lifecycle mode)")
+	httpsDisabledURL := fs.String("https-disabled", "", "server HTTPS base URL with mcp.key_management=disabled")
+	httpsFullURL := fs.String("https-full", "", "server HTTPS base URL with mcp.key_management=full")
 	httpURL := fs.String("http", "", "server plain HTTP base URL (published port)")
 	caPath := fs.String("ca", "", "test CA certificate path")
+	caKeyPath := fs.String("ca-key", "", "test CA private key path (used to sign CSRs)")
 	user := fs.String("user", "admin", "admin username")
 	pass := fs.String("pass", "", "initial admin password")
 	if err := fs.Parse(args); err != nil {
@@ -76,6 +79,22 @@ func cmdRun(ctx context.Context, args []string, out io.Writer) error {
 	if *httpURL != "" {
 		httpMCP = strings.TrimRight(*httpURL, "/") + "/mcp"
 	}
+	disabledMCP := ""
+	if *httpsDisabledURL != "" {
+		disabledMCP = strings.TrimRight(*httpsDisabledURL, "/") + "/mcp"
+		if err := waitPeerMCPReady(ctx, disabledMCP, hc, actors.globalAdmin); err != nil {
+			return fmt.Errorf("wait disabled MCP peer: %w", err)
+		}
+	}
+	fullMCP := ""
+	var fullRest *restClient
+	if *httpsFullURL != "" {
+		fullMCP = strings.TrimRight(*httpsFullURL, "/") + "/mcp"
+		fullRest = &restClient{base: *httpsFullURL, http: hc}
+		if err := waitPeerMCPReady(ctx, fullMCP, hc, actors.globalAdmin); err != nil {
+			return fmt.Errorf("wait full MCP peer: %w", err)
+		}
+	}
 
 	if err := checkTransportAndAuth(ctx, httpMCP, httpsMCP, hc, actors, out); err != nil {
 		return err
@@ -83,10 +102,20 @@ func cmdRun(ctx context.Context, args []string, out io.Writer) error {
 	if err := checkAllToolsAndHistoryOrigin(ctx, httpsMCP, hc, rest, actors, out); err != nil {
 		return err
 	}
-	if err := checkPromptInjectionIsolation(ctx, httpsMCP, hc, actors, out); err != nil {
+	if err := checkKeyManagementModesAnd20Tools(ctx, keyModesConfig{
+		lifecycleMCP: httpsMCP,
+		disabledMCP:  disabledMCP,
+		fullMCP:      fullMCP,
+		fullRest:     fullRest,
+		caCertPath:   *caPath,
+		caKeyPath:    *caKeyPath,
+	}, hc, actors, out); err != nil {
 		return err
 	}
-	if err := checkFullRoleMatrix(ctx, httpsMCP, hc, actors, out); err != nil {
+	if err := checkPromptInjectionIsolation(ctx, httpsMCP, fullMCP, hc, actors, out); err != nil {
+		return err
+	}
+	if err := checkFullRoleMatrix(ctx, httpsMCP, fullMCP, hc, actors, out); err != nil {
 		return err
 	}
 	return nil
