@@ -137,6 +137,7 @@ export default defineConfig([
       "src/pages/zone/RecordDialog.tsx",
       "src/pages/zone/SettingsPage.tsx",
       "src/pages/zone/TransfersPage.tsx",
+      "src/pages/groups/GroupSettingsPage.tsx",
     ],
     rules: {
       "@typescript-eslint/no-restricted-imports": [

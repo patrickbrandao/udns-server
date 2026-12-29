@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { Link } from "react-router";
 import { api, currentView, fieldError, mayBeDone } from "../../api/client";
 import type { View } from "../../api/types";
@@ -13,12 +13,14 @@ import { Button } from "../../ui/Button";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { Data } from "../../ui/Data";
 import { Dialog } from "../../ui/Dialog";
-import { Checkbox, TextAreaField, TextField } from "../../ui/fields";
+import { Checkbox, SelectField, TextAreaField, TextField } from "../../ui/fields";
 import { Notice } from "../../ui/Notice";
 import { useNotify } from "../../ui/notifications";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { useUnsaved } from "../../ui/unsaved";
 import { keyOf, plain, type Untrusted } from "../../untrusted";
+import { GroupWarningsNotice } from "../groups/GroupWarningsNotice";
+import { fetchRecordGroupOptions, groupPath } from "../groups/path";
 import { useZone } from "./context";
 import { OnlyReads } from "./OnlyReads";
 import { zonePath } from "./path";
@@ -119,87 +121,132 @@ export function ViewsPage() {
             );
           }
           return (
-            <Table
-              label="Named views"
-              columns={["Name", "Priority", "Networks", "Countries", "Overrides", "Actions"]}
-            >
-              {ordered.map((view) => {
-                const label = plain(view.name);
-                const to = recordsAddress(zone.name, view.name);
-                return (
-                  <Row key={keyOf(view.name)}>
-                    <HeaderCell className="code">
-                      <Data value={view.name} />
-                    </HeaderCell>
-                    <Cell label="Priority" className="code cell-short">
-                      {view.priority}
-                    </Cell>
-                    <Cell label="Networks">
-                      {view.networks.length === 0 ? (
-                        <span className="muted">None</span>
-                      ) : (
-                        <NetworkList networks={view.networks} />
-                      )}
-                    </Cell>
-                    <Cell label="Countries">
-                      {view.countries.length === 0 ? (
-                        <span className="muted">None</span>
-                      ) : (
-                        <span className="code">
-                          <Data value={view.countries.join(", ")} />
-                        </span>
-                      )}
-                    </Cell>
-                    <Cell label="Overrides">
-                      {view.sets === 1 ? "1 set" : `${String(view.sets)} sets`}
-                      {view.private && (
-                        <>
-                          {" "}
-                          <Badge tone="neutral">private</Badge>
-                        </>
-                      )}
-                      {view.inactive > 0 && (
-                        <>
-                          {" "}
-                          <Badge tone="warning">{view.inactive} inactive</Badge>
-                        </>
-                      )}
-                    </Cell>
-                    <Cell className="cell-actions">
-                      <Link
-                        className="button button-plain button-small"
-                        to={to}
-                        aria-label={`Records in ${label}`}
-                      >
-                        Records
-                      </Link>
-                      {canEdit && (
-                        <>
-                          <Button
-                            small
-                            aria-label={`Edit view ${label}`}
-                            onPress={() => {
-                              setEditing(view);
-                            }}
-                          >
-                            Edit
-                          </Button>
-                          <Button
-                            small
-                            aria-label={`Delete view ${label}`}
-                            onPress={() => {
-                              setDeleting(view);
-                            }}
-                          >
-                            Delete
-                          </Button>
-                        </>
-                      )}
-                    </Cell>
-                  </Row>
-                );
-              })}
-            </Table>
+            <>
+              {ordered
+                .filter((view) => (view.group_warnings?.length ?? 0) > 0)
+                .map((view) => (
+                  <GroupWarningsNotice
+                    key={`warn-${keyOf(view.name)}`}
+                    warnings={view.group_warnings}
+                    title={`Record group warnings in view ${plain(view.name)}`}
+                  />
+                ))}
+              <Table
+                label="Named views"
+                columns={[
+                  "Name",
+                  "Priority",
+                  "Networks",
+                  "Countries",
+                  "Record groups",
+                  "Overrides",
+                  "Actions",
+                ]}
+              >
+                {ordered.map((view) => {
+                  const label = plain(view.name);
+                  const to = recordsAddress(zone.name, view.name);
+                  const groups = view.record_groups ?? [];
+                  const warnCount = view.group_warnings?.length ?? 0;
+                  return (
+                    <Row key={keyOf(view.name)}>
+                      <HeaderCell className="code">
+                        <Data value={view.name} />
+                      </HeaderCell>
+                      <Cell label="Priority" className="code cell-short">
+                        {view.priority}
+                      </Cell>
+                      <Cell label="Networks">
+                        {view.networks.length === 0 ? (
+                          <span className="muted">None</span>
+                        ) : (
+                          <NetworkList networks={view.networks} />
+                        )}
+                      </Cell>
+                      <Cell label="Countries">
+                        {view.countries.length === 0 ? (
+                          <span className="muted">None</span>
+                        ) : (
+                          <span className="code">
+                            <Data value={view.countries.join(", ")} />
+                          </span>
+                        )}
+                      </Cell>
+                      <Cell label="Record groups">
+                        {groups.length === 0 ? (
+                          <span className="muted">None</span>
+                        ) : (
+                          <span className="code">
+                            {groups.map((g, i) => (
+                              <Fragment key={g}>
+                                {i > 0 && ", "}
+                                <Link to={groupPath(g)}>
+                                  <Data value={g} />
+                                </Link>
+                              </Fragment>
+                            ))}
+                          </span>
+                        )}
+                        {warnCount > 0 && (
+                          <>
+                            {" "}
+                            <Badge tone="warning">
+                              {warnCount} {warnCount === 1 ? "warning" : "warnings"}
+                            </Badge>
+                          </>
+                        )}
+                      </Cell>
+                      <Cell label="Overrides">
+                        {view.sets === 1 ? "1 set" : `${String(view.sets)} sets`}
+                        {view.private && (
+                          <>
+                            {" "}
+                            <Badge tone="neutral">private</Badge>
+                          </>
+                        )}
+                        {view.inactive > 0 && (
+                          <>
+                            {" "}
+                            <Badge tone="warning">{view.inactive} inactive</Badge>
+                          </>
+                        )}
+                      </Cell>
+                      <Cell className="cell-actions">
+                        <Link
+                          className="button button-plain button-small"
+                          to={to}
+                          aria-label={`Records in ${label}`}
+                        >
+                          Records
+                        </Link>
+                        {canEdit && (
+                          <>
+                            <Button
+                              small
+                              aria-label={`Edit view ${label}`}
+                              onPress={() => {
+                                setEditing(view);
+                              }}
+                            >
+                              Edit
+                            </Button>
+                            <Button
+                              small
+                              aria-label={`Delete view ${label}`}
+                              onPress={() => {
+                                setDeleting(view);
+                              }}
+                            >
+                              Delete
+                            </Button>
+                          </>
+                        )}
+                      </Cell>
+                    </Row>
+                  );
+                })}
+              </Table>
+            </>
           );
         }}
       </ResourceView>
@@ -321,6 +368,7 @@ interface ViewFormValues {
   networksText: string;
   countriesText: string;
   isPrivate: boolean;
+  recordGroupsJson: string;
 }
 
 const defaultViewValues: ViewFormValues = {
@@ -328,6 +376,7 @@ const defaultViewValues: ViewFormValues = {
   networksText: "",
   countriesText: "",
   isPrivate: false,
+  recordGroupsJson: "[]",
 };
 
 const emptyViewRead = {};
@@ -339,6 +388,7 @@ function viewValuesOf(view: View | undefined): ViewFormValues {
     networksText: view.networks.join("\n"),
     countriesText: view.countries.join(", "),
     isPrivate: view.private,
+    recordGroupsJson: JSON.stringify(view.record_groups ?? []),
   };
 }
 
@@ -355,12 +405,29 @@ function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDia
   const [base, setBase] = useState(view);
   const [pendingResync, setPendingResync] = useState(false);
   const [name, setName] = useState(base?.name ?? "");
+  const [groupToAdd, setGroupToAdd] = useState("");
   const [localErrors, setLocalErrors] = useState<Record<string, string>>({});
+
+  const groupsResource = useResource(
+    canEdit ? "record-groups-view-options" : "record-groups-view-options/readonly",
+    (signal) =>
+      canEdit ? fetchRecordGroupOptions(signal) : Promise.resolve({ items: [], truncated: false }),
+  );
 
   const editing = base !== undefined;
   const edits = useEdits(viewValuesOf(base), base ?? emptyViewRead);
   const { values, set, changes, isDisputed } = edits;
-  const { priority, networksText, countriesText, isPrivate } = values;
+  const { priority, networksText, countriesText, isPrivate, recordGroupsJson } = values;
+  const selectedGroups = JSON.parse(recordGroupsJson) as string[];
+  const setSelectedGroups = (next: string[]) => {
+    set("recordGroupsJson", JSON.stringify(next));
+  };
+  const availableGroups = (groupsResource.data?.items ?? [])
+    .map((g) => g.name)
+    .filter((g) => !selectedGroups.includes(g));
+  const chosenGroupToAdd = availableGroups.includes(groupToAdd)
+    ? groupToAdd
+    : (availableGroups[0] ?? "");
 
   const dirty = editing
     ? Object.keys(changes).length > 0
@@ -384,6 +451,7 @@ function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDia
               networks,
               countries,
               private: isPrivate,
+              ...(changes.recordGroupsJson !== undefined ? { record_groups: selectedGroups } : {}),
             })
           : api.createView(zone, {
               name: name.trim(),
@@ -391,6 +459,7 @@ function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDia
               networks,
               countries,
               private: isPrivate,
+              ...(selectedGroups.length > 0 ? { record_groups: selectedGroups } : {}),
             }),
         onReload,
       );
@@ -592,6 +661,7 @@ function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDia
         />
         <Checkbox
           label="Private view (ignore EDNS Client Subnet)"
+          disabled={!canEdit}
           hint={
             editing && isDisputed("isPrivate") ? (
               <>Current value on the server: {base.private ? "Yes" : "No"}</>
@@ -605,6 +675,105 @@ function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDia
           }}
           error={errorOf("private")}
         />
+        <fieldset className="record">
+          <legend>Record groups (up to 32)</legend>
+          {editing && <GroupWarningsNotice warnings={base.group_warnings} />}
+          {editing && isDisputed("recordGroupsJson") && (
+            <p className="field-hint">
+              Current value on the server:{" "}
+              {(base.record_groups?.length ?? 0) === 0
+                ? "None"
+                : (base.record_groups ?? []).join(", ")}
+            </p>
+          )}
+          {selectedGroups.length === 0 ? (
+            <p className="muted">No record groups attached specifically to this view.</p>
+          ) : (
+            <ol className="group-order-list" aria-label="View record groups">
+              {selectedGroups.map((g, index) => (
+                <li key={g} className="group-order-item">
+                  <span>
+                    <Badge tone="neutral">{index}</Badge>{" "}
+                    <code className="code">
+                      <Data value={g} />
+                    </code>
+                  </span>
+                  <div className="row">
+                    <Button
+                      small
+                      aria-label={`Move up view group ${plain(g)}`}
+                      isDisabled={!canEdit || index === 0}
+                      onPress={() => {
+                        const next = [...selectedGroups];
+                        const prev = next[index - 1];
+                        if (prev === undefined) return;
+                        next[index - 1] = g;
+                        next[index] = prev;
+                        setSelectedGroups(next);
+                      }}
+                    >
+                      Move up
+                    </Button>
+                    <Button
+                      small
+                      aria-label={`Move down view group ${plain(g)}`}
+                      isDisabled={!canEdit || index === selectedGroups.length - 1}
+                      onPress={() => {
+                        const next = [...selectedGroups];
+                        const after = next[index + 1];
+                        if (after === undefined) return;
+                        next[index + 1] = g;
+                        next[index] = after;
+                        setSelectedGroups(next);
+                      }}
+                    >
+                      Move down
+                    </Button>
+                    <Button
+                      small
+                      aria-label={`Remove view group ${plain(g)}`}
+                      isDisabled={!canEdit}
+                      onPress={() => {
+                        setSelectedGroups(selectedGroups.filter((item) => item !== g));
+                      }}
+                    >
+                      Remove
+                    </Button>
+                  </div>
+                </li>
+              ))}
+            </ol>
+          )}
+          {canEdit && selectedGroups.length < 32 && availableGroups.length > 0 && (
+            <div className="row">
+              <SelectField
+                label="Add record group"
+                value={chosenGroupToAdd}
+                options={availableGroups.map((g) => ({ value: g, label: g }))}
+                onChange={setGroupToAdd}
+              />
+              <Button
+                onPress={() => {
+                  if (chosenGroupToAdd === "") return;
+                  setSelectedGroups([...selectedGroups, chosenGroupToAdd]);
+                }}
+              >
+                Add group
+              </Button>
+            </div>
+          )}
+          {canEdit && groupsResource.data?.truncated === true && (
+            <p className="field-hint">
+              Showing the first {groupsResource.data.items.length} record groups. To attach another
+              group to this view, open it under Record groups and use Linked zones.
+            </p>
+          )}
+          {apiError("record_groups") !== undefined && (
+            <p className="field-error">
+              <Data sentence value={apiError("record_groups") ?? ""} />
+            </p>
+          )}
+        </fieldset>
         <ChangeError
           title={editing ? "Could not save the view" : "Could not create the view"}
           change={save}
@@ -657,6 +826,14 @@ function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDia
               <div>
                 <dt>Current private</dt>
                 <dd>{conflict.private ? "Yes" : "No"}</dd>
+              </div>
+              <div>
+                <dt>Current record groups</dt>
+                <dd className="code">
+                  {(conflict.record_groups?.length ?? 0) === 0
+                    ? "None"
+                    : (conflict.record_groups ?? []).join(", ")}
+                </dd>
               </div>
             </dl>
           )}

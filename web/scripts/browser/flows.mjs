@@ -897,6 +897,111 @@ async function transfers({ context, base, check, label }) {
   await page.getByText("Catalog member member1.example removed.").waitFor();
 }
 
+async function recordGroups({ context, base, check, label }) {
+  const page = await openAs(context, base, "admin", "/record-groups", label);
+  await heading(page, "Record groups");
+  await page.getByRole("link", { name: "std-site-01" }).waitFor();
+  await check(page, "record groups list");
+
+  // Create group with duplicate name error first, then valid new group.
+  await button(page, "New record group").click();
+  const createDialog = dialogOf(page, "New record group");
+  await createDialog.getByLabel("Name", { exact: true }).fill("std-site-01");
+  await button(createDialog, "Create record group").click();
+  await createDialog.getByText("A record group with this name already exists.").waitFor();
+  await check(page, "duplicate record group");
+  await createDialog.getByLabel("Name", { exact: true }).fill("edge-web");
+  await createDialog.getByLabel("Description", { exact: true }).fill("Edge web defaults");
+  await button(createDialog, "Create record group").click();
+  await heading(page, "edge-web Records");
+
+  // Add a TXT record with {{zone}} and merge=true plus an A record, preview impact, and save.
+  await button(page, "Add record set").click();
+  const txtDialog = dialogOf(page, "New record set");
+  await txtDialog.getByLabel("Name", { exact: true }).fill("@");
+  await txtDialog.getByLabel("Type", { exact: true }).selectOption("TXT");
+  await txtDialog.getByLabel("Text", { exact: true }).fill("v=spf1 a:{{zone}} ~all");
+  await txtDialog.getByLabel("Merge with higher-precedence records").check();
+  await check(page, "group TXT record form with {{zone}} and merge");
+  await button(txtDialog, "Add to pending changes").click();
+
+  await button(page, "Add record set").click();
+  const recDialog = dialogOf(page, "New record set");
+  await recDialog.getByLabel("Name", { exact: true }).fill("edge");
+  await recDialog.getByLabel("Type", { exact: true }).selectOption("A");
+  await recDialog.getByLabel("IPv4 address", { exact: true }).fill("192.0.2.77");
+  await recDialog.getByLabel("Merge with higher-precedence records").check();
+  await button(recDialog, "Add to pending changes").click();
+  await button(page, "Preview impact").click();
+  const preview = dialogOf(page, "Review & preview impact");
+  await preview.getByText("Impact preview: 0 linked zones").waitFor();
+  await check(page, "group impact preview");
+  await button(preview, "Save 2 changes").click();
+  await page.getByText("2 changes saved.").waitFor();
+
+  // Attach edge-web to example.net.
+  await page.getByRole("link", { name: "Linked zones", exact: true }).click();
+  await heading(page, "edge-web Linked zones");
+  await button(page, "Attach to zones").click();
+  const attachDialog = dialogOf(page, "Attach record group to zones");
+  await attachDialog.getByLabel("Filter zones", { exact: true }).fill("example.net");
+  await attachDialog.getByLabel("example.net", { exact: true }).check();
+  await check(page, "attach record group dialog");
+  await button(attachDialog, "Attach to zone").click();
+  await page.getByText("Attached record group to 1 target.").waitFor();
+  await check(page, "linked zones after attach");
+
+  // Verify expanded {{zone}} merged TXT and inherited A record on example.net, then override A locally.
+  await goTo(page, "/zones/example.net?type=TXT", "example.net Records");
+  await page.getByText('"v=spf1 a:example.net ~all"').waitFor();
+  await page.getByText("Merged").waitFor();
+  await goTo(page, "/zones/example.net?name=edge", "example.net Records");
+  await page.getByText("Group: edge-web").waitFor();
+  await check(page, "inherited group record on zone");
+  await button(page, "Override locally edge A").click();
+  const overrideDialog = dialogOf(page, "Override edge A locally");
+  await overrideDialog.getByLabel("IPv4 address", { exact: true }).fill("198.51.100.77");
+  await overrideDialog.getByLabel("Override groups (block group merge)").check();
+  await check(page, "override locally dialog");
+  await button(overrideDialog, "Add to pending changes").click();
+  await button(page, "Save changes").click();
+  await page.getByText("1 change saved.").waitFor();
+  await page.getByText("Overrides groups").waitFor();
+
+  // Detach with materialize from Linked zones.
+  await goTo(page, "/record-groups/edge-web/zones", "edge-web Linked zones");
+  await button(page, "Detach example.net").click();
+  const detachDialog = dialogOf(page, "Detach record group");
+  await detachDialog.getByLabel("Materialize records into target zones").check();
+  await check(page, "detach with materialize dialog");
+  await button(detachDialog, "Detach and materialize").click();
+  await page.getByText("Detached and materialized records into 1 target.").waitFor();
+
+  // Group history & restore preview.
+  await page.getByRole("link", { name: "History", exact: true }).click();
+  await heading(page, "edge-web History");
+  await page
+    .getByRole("button", { name: /^Show \d+ change/ })
+    .first()
+    .click();
+  await check(page, "group history");
+
+  // Group settings: update description and force-delete std-site-01 (409 group_in_use -> force=true).
+  await goTo(page, "/record-groups/std-site-01/settings", "std-site-01 Settings");
+  await page.getByLabel("Description", { exact: true }).fill("Updated standard profile");
+  await button(page, "Save settings").click();
+  await page.getByText("Record group settings saved.").waitFor();
+  await button(page, "Delete record group…").click();
+  const delDialog = dialogOf(page, "Delete record group");
+  await delDialog.getByLabel("Type std-site-01 to confirm").fill("std-site-01");
+  await button(delDialog, "Delete record group").click();
+  await delDialog.getByText("Could not delete the record group").waitFor();
+  await check(page, "group in use error");
+  await delDialog.getByLabel("Force detach and delete").check();
+  await button(delDialog, "Force detach and delete").click();
+  await heading(page, "Record groups");
+}
+
 export const flows = {
   "sign-in and password": signInAndPassword,
   zones,
@@ -904,6 +1009,7 @@ export const flows = {
   "reverse zone": reverseZone,
   DNSSEC: dnssec,
   transfers,
+  "record groups": recordGroups,
   history,
   accounts,
   "tokens and TSIG keys": tokensAndKeys,

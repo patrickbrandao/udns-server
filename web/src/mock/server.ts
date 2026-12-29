@@ -15,6 +15,19 @@ import type {
   Dnssec,
   EditResult,
   Finding,
+  GroupAttachRequest,
+  GroupBatchRequest,
+  GroupChange,
+  GroupCompositionWarning,
+  GroupDetachRequest,
+  GroupEditResult,
+  GroupHistoryChange,
+  GroupLinkResult,
+  GroupRRset,
+  GroupRRsetPutRequest,
+  GroupTargetOutcome,
+  GroupZoneImpact,
+  GroupZoneLink,
   HistoryChange,
   ImportZoneInput,
   ImportZoneResult,
@@ -31,8 +44,12 @@ import type {
   PasswordChange,
   PermissionInput,
   Problem,
+  RecordGroup,
+  RecordGroupCreateRequest,
+  RecordGroupUpdateRequest,
   RestoreTarget,
   Role,
+  RRset,
   RRsetInput,
   ServerSwitch,
   ServerSwitchChange,
@@ -56,25 +73,33 @@ import { canonicalCidr, compareIPBytes, formatIPBytes, parseIPRecord } from "../
 import { contactError, contactName } from "../dns/mailbox";
 import { absolute, compareNames, nameError, relative } from "../dns/names";
 import { canonicalType } from "../dns/records";
-import { checkZone, passwordProblem } from "./rules";
+import { checkGroupChanges, checkZone, passwordProblem } from "./rules";
 import { scenario } from "./scenario";
 import {
   applyBatch,
+  applyGroupBatchState,
   changeOf,
   changeOfSet,
   createState,
   fakeHex,
+  groupChangeOf,
+  groupChangeOfSet,
   isoAt,
   newKey,
   newZone,
   nextVersion,
   record,
+  recordGroupHistory,
   setKey,
+  viewGroupSetIn,
   viewSet,
   viewSetIn,
   type BatchInfo,
   type State,
   type StoredChange,
+  type StoredGroupChange,
+  type StoredGroupSet,
+  type StoredRecordGroup,
   type StoredSet,
   type StoredSetMeta,
   type StoredUser,
@@ -135,6 +160,8 @@ interface Extra {
   /** The item as it is now, or null when there is none. */
   current?: unknown;
   available_at?: string;
+  zone_count?: number;
+  zones?: { zone: string; view: string | null }[];
 }
 
 class Failure extends Error {
@@ -227,6 +254,16 @@ function requireAdministrator(user: StoredUser): void {
   }
 }
 
+function requireRecordGroupReader(user: StoredUser): void {
+  if (!user.administrator && user.permissions.length === 0) {
+    throw new Failure("forbidden", "You do not have access to record groups.");
+  }
+}
+
+function hasAnyZoneEditor(user: StoredUser): boolean {
+  return user.administrator || user.permissions.some((p) => p.role === "editor");
+}
+
 function roleIn(user: StoredUser, zone: string): Role | undefined {
   if (user.administrator) return "administrator";
   return user.permissions.find((p) => p.zone === zone)?.role;
@@ -303,6 +340,10 @@ function viewZone(user: StoredUser, zone: StoredZone): Zone {
       s.name.split(".")[0] === "_acme-challenge" &&
       Date.now() - Date.parse(s.updated_at) > day,
   );
+  const composed =
+    zone.kind === "primary" && zone.aliasOf === null
+      ? composeTarget(zone, undefined)
+      : { entries: [], warnings: [] };
   return {
     name: zone.name,
     kind: zone.kind,
@@ -324,6 +365,8 @@ function viewZone(user: StoredUser, zone: StoredZone): Zone {
     content_version: zone.content,
     version: zone.version,
     ...(zone.transfer !== null ? { transfer: structuredClone(zone.transfer) } : {}),
+    ...(zone.recordGroups.length > 0 ? { record_groups: [...zone.recordGroups] } : {}),
+    ...(composed.warnings.length > 0 ? { group_warnings: composed.warnings } : {}),
   };
 }
 
@@ -341,11 +384,240 @@ function viewRRsetIn(zone: StoredZone, sets: Map<string, StoredSet>, name: strin
 }
 
 const validViewName = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+const validGroupName = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 const maxViewsPerZone = 32;
+const maxGroupsPerTarget = 32;
 const maxViewNetworks = 1000;
 const maxViewCountries = 256;
 
-function formatStoredView(view: StoredView): View {
+const nameSuffixTypes = new Set(["CNAME", "MX", "SRV", "NS", "PTR", "DNAME"]);
+
+function expandGroupRecord(type: string, recordText: string, zoneName: string): string {
+  // Handle escaped placeholders first via sentinel tokens.
+  let out = recordText
+    .replaceAll("\\{{zone_fqdn}}", "\u0000ZF\u0000")
+    .replaceAll("\\{{zone}}", "\u0000Z\u0000")
+    .replaceAll("{{zone_fqdn}}", `${zoneName}.`)
+    .replaceAll("{{zone}}", zoneName)
+    .replaceAll("\u0000ZF\u0000", "{{zone_fqdn}}")
+    .replaceAll("\u0000Z\u0000", "{{zone}}");
+  if (nameSuffixTypes.has(type)) {
+    const parts = out.trim().split(/\s+/);
+    const last = parts.at(-1);
+    if (last !== undefined && last !== "." && !last.endsWith(".")) {
+      parts[parts.length - 1] = last === "@" ? `${zoneName}.` : `${last}.${zoneName}.`;
+      out = parts.join(" ");
+    }
+  }
+  return out;
+}
+
+interface ComposedTarget {
+  entries: RRset[];
+  warnings: GroupCompositionWarning[];
+}
+
+function composeTarget(
+  zone: StoredZone,
+  view: StoredView | undefined,
+  overrideGroup?: { name: string; sets: Map<string, StoredGroupSet> },
+): ComposedTarget {
+  const entries: RRset[] = [];
+  const warnings: GroupCompositionWarning[] = [];
+  const winning = new Map<string, RRset>();
+  const blocked = new Set<string>();
+  const cnameOwners = new Set<string>();
+  const nonCnameOwners = new Set<string>();
+
+  const addDirectLayer = (sets: Map<string, StoredSet>, sourceSets: Map<string, StoredSet>) => {
+    const ordered = [...sets.values()].sort(
+      (a, b) => compareNames(a.name, b.name) || order(a.type) - order(b.type),
+    );
+    for (const s of ordered) {
+      const rendered = viewRRsetIn(zone, sourceSets, s.name, s.type);
+      if (!rendered?.active) continue;
+      const key = setKey(rendered.name, rendered.type);
+      if (rendered.disabled) {
+        entries.push({ ...rendered, origin: "direct" });
+        if (rendered.override_groups) blocked.add(key);
+        continue;
+      }
+      if (winning.has(key)) {
+        entries.push({ ...rendered, editable: false, origin: "direct", overridden: true });
+        continue;
+      }
+      const entry: RRset = { ...rendered, origin: "direct" };
+      winning.set(key, entry);
+      entries.push(entry);
+      if (rendered.override_groups) blocked.add(key);
+      if (rendered.type === "CNAME") cnameOwners.add(rendered.name);
+      else nonCnameOwners.add(rendered.name);
+    }
+  };
+
+  const addGroupLayer = (groupName: string) => {
+    const g = state.recordGroups.get(groupName);
+    if (g?.disabled !== false) return;
+    const gSets = overrideGroup?.name === groupName ? overrideGroup.sets : g.sets;
+    const ordered = [...gSets.values()].sort(
+      (a, b) => compareNames(a.name, b.name) || order(a.type) - order(b.type),
+    );
+    for (const gs of ordered) {
+      const viewG = viewGroupSetIn(gSets, gs);
+      if (!viewG.active || viewG.disabled) continue;
+      if (gs.name === "@" && gs.type === "SOA") continue;
+      const key = setKey(gs.name, gs.type);
+      const expandedRecords = gs.value.records.map((r) => expandGroupRecord(gs.type, r, zone.name));
+      const baseEntry: RRset = {
+        name: gs.name,
+        type: gs.type,
+        ttl: gs.value.ttl,
+        records: expandedRecords,
+        active: true,
+        editable: false,
+        merge: gs.merge,
+        origin: "group",
+        source_group: groupName,
+        ...(gs.meta?.comment ? { comment: gs.meta.comment } : {}),
+        ...(gs.meta?.expires_at ? { expires_at: gs.meta.expires_at } : {}),
+        ...(gs.meta?.auto_hints ? { auto_hints: true } : {}),
+        ...(gs.meta?.weights && gs.meta.weights.length > 0 ? { weights: gs.meta.weights } : {}),
+        inactive_reason: null,
+        version: gs.version,
+        updated_at: gs.updated_at,
+        updated_by: gs.updated_by,
+        superseded_by: [],
+        supersedes: [],
+      };
+      if (gs.type === "CNAME" && nonCnameOwners.has(gs.name)) {
+        warnings.push({
+          code: "cname_conflict_suppressed",
+          owner: gs.name,
+          type: gs.type,
+          source_group: groupName,
+          message: `CNAME at ${gs.name} from group ${groupName} suppressed because other record types exist at this name.`,
+        });
+        continue;
+      }
+      if (gs.type !== "CNAME" && cnameOwners.has(gs.name)) {
+        warnings.push({
+          code: "shadowed_by_cname",
+          owner: gs.name,
+          type: gs.type,
+          source_group: groupName,
+          message: `${gs.type} at ${gs.name} from group ${groupName} shadowed by a higher-precedence CNAME.`,
+        });
+        continue;
+      }
+      const existing = winning.get(key);
+      if (existing !== undefined) {
+        if (gs.merge && !blocked.has(key) && gs.type !== "CNAME" && gs.type !== "DNAME") {
+          const dedup = [...new Set([...existing.records, ...expandedRecords])];
+          existing.records = dedup;
+          const prevFrom =
+            existing.merged_from ??
+            (existing.origin === "group" && existing.source_group !== undefined
+              ? [existing.source_group]
+              : []);
+          existing.merged_from = [...new Set([...prevFrom, groupName])];
+          existing.merge = true;
+        } else {
+          entries.push({ ...baseEntry, overridden: true });
+        }
+        continue;
+      }
+      if (blocked.has(key)) {
+        entries.push({ ...baseEntry, overridden: true });
+        continue;
+      }
+      winning.set(key, baseEntry);
+      entries.push(baseEntry);
+      if (gs.type === "CNAME") cnameOwners.add(gs.name);
+      else nonCnameOwners.add(gs.name);
+    }
+  };
+
+  if (view !== undefined) {
+    addDirectLayer(view.sets, view.sets);
+    for (const g of view.recordGroups) addGroupLayer(g);
+  }
+  addDirectLayer(zone.sets, zone.sets);
+  for (const g of zone.recordGroups) addGroupLayer(g);
+
+  // Legacy template zone fallback.
+  if (zone.template !== null) {
+    const tpl = state.zones.get(zone.template);
+    if (tpl?.kind === "primary" && !tpl.disabled) {
+      for (const s of tpl.sets.values()) {
+        if (s.name === "@" && (s.type === "SOA" || s.type === "NS")) continue;
+        const rendered = viewSet(tpl, s);
+        if (!rendered.active || rendered.disabled) continue;
+        const key = setKey(s.name, s.type);
+        const tplEntry: RRset = {
+          ...rendered,
+          editable: false,
+          origin: "template",
+        };
+        if (winning.has(key) || blocked.has(key)) {
+          entries.push({ ...tplEntry, overridden: true });
+        } else {
+          winning.set(key, tplEntry);
+          entries.push(tplEntry);
+        }
+      }
+    }
+  }
+
+  // Append inactive direct sets from target.
+  const targetDirect = view !== undefined ? view.sets : zone.sets;
+  for (const s of targetDirect.values()) {
+    const rendered = viewRRsetIn(zone, targetDirect, s.name, s.type);
+    if (rendered !== null && !rendered.active) {
+      entries.push({ ...rendered, origin: "direct" });
+    }
+  }
+
+  entries.sort(
+    (a, b) =>
+      compareNames(a.name, b.name) ||
+      order(a.type) - order(b.type) ||
+      Number(Boolean(a.overridden)) - Number(Boolean(b.overridden)),
+  );
+  return { entries, warnings };
+}
+
+function validateRecordGroupList(
+  raw: string[] | null | undefined,
+  field = "record_groups",
+): string[] {
+  if (raw === null || raw === undefined) return [];
+  if (raw.length > maxGroupsPerTarget) {
+    const detail = `At most ${String(maxGroupsPerTarget)} record groups can be attached.`;
+    throw new Failure("too_many_record_groups", detail, { errors: [finding(field, detail)] });
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const [i, item] of raw.entries()) {
+    if (!validGroupName.test(item)) {
+      throw invalid(
+        field,
+        "Must start with a lowercase letter or digit and contain only lowercase letters, digits, hyphens and underscores.",
+        i,
+      );
+    }
+    if (seen.has(item)) {
+      const detail = `Duplicate record group "${item}" in ${field}.`;
+      throw new Failure("duplicate_record_group", detail, { errors: [finding(field, detail, i)] });
+    }
+    if (!state.recordGroups.has(item)) throw notFound();
+    seen.add(item);
+    out.push(item);
+  }
+  return out;
+}
+
+function formatStoredView(zone: StoredZone, view: StoredView): View {
+  const composed = composeTarget(zone, view);
   return {
     name: view.name,
     priority: view.priority,
@@ -354,6 +626,8 @@ function formatStoredView(view: StoredView): View {
     private: view.private,
     sets: view.sets.size,
     inactive: [...view.sets.values()].filter((s) => !viewSetIn(view.sets, s).active).length,
+    ...(view.recordGroups.length > 0 ? { record_groups: [...view.recordGroups] } : {}),
+    ...(composed.warnings.length > 0 ? { group_warnings: composed.warnings } : {}),
     version: view.version,
   };
 }
@@ -437,7 +711,7 @@ function views(ctx: Context, user: StoredUser, zone: StoredZone, viewName?: stri
       if (scenario.get().responses === "empty") return { items: [] } satisfies ViewList;
       const items = [...zone.views.values()]
         .sort((a, b) => a.priority - b.priority || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-        .map(formatStoredView);
+        .map((v) => formatStoredView(zone, v));
       return { items } satisfies ViewList;
     }
     requireEditor(user, zone);
@@ -452,6 +726,9 @@ function views(ctx: Context, user: StoredUser, zone: StoredZone, viewName?: stri
       );
     }
     const validated = validateViewInput(body);
+    const recordGroups =
+      body.record_groups !== undefined ? validateRecordGroupList(body.record_groups) : [];
+    if (recordGroups.length > 0) requireRecordGroupReader(user);
     if (zone.views.has(body.name)) {
       const detail = "This zone already has a view with this name.";
       throw new Failure("name_in_use", detail, { errors: [finding("name", detail)] });
@@ -464,6 +741,7 @@ function views(ctx: Context, user: StoredUser, zone: StoredZone, viewName?: stri
       name: body.name,
       ...validated,
       private: body.private ?? false,
+      recordGroups,
       version: nextVersion(state),
       sets: new Map(),
     };
@@ -474,14 +752,14 @@ function views(ctx: Context, user: StoredUser, zone: StoredZone, viewName?: stri
       `${zone.name}/${createdView.name}`,
       `priority=${String(createdView.priority)} networks=${String(createdView.networks.length)} countries=${String(createdView.countries.length)}`,
     );
-    return withTag(formatStoredView(createdView), 201);
+    return withTag(formatStoredView(zone, createdView), 201);
   }
   if (viewName === "default" || !validViewName.test(viewName)) throw notFound();
   const existing = zone.views.get(viewName);
   if (existing === undefined) throw notFound();
-  if (ctx.method === "GET") return withTag(formatStoredView(existing));
+  if (ctx.method === "GET") return withTag(formatStoredView(zone, existing));
   requireEditor(user, zone);
-  requireMatch(ctx, formatStoredView(existing), ownVersion);
+  requireMatch(ctx, formatStoredView(zone, existing), ownVersion);
   if (ctx.method === "DELETE") {
     zone.views.delete(existing.name);
     audit(user, "view.delete", `${zone.name}/${existing.name}`, null);
@@ -489,6 +767,11 @@ function views(ctx: Context, user: StoredUser, zone: StoredZone, viewName?: stri
   }
   const body = ctx.body as ViewUpdate;
   const validated = validateViewInput(body);
+  if ("record_groups" in body) {
+    const nextGroups = validateRecordGroupList(body.record_groups);
+    if (nextGroups.length > 0) requireRecordGroupReader(user);
+    existing.recordGroups = nextGroups;
+  }
   existing.priority = validated.priority;
   existing.networks = validated.networks;
   existing.countries = validated.countries;
@@ -500,7 +783,7 @@ function views(ctx: Context, user: StoredUser, zone: StoredZone, viewName?: stri
     `${zone.name}/${existing.name}`,
     `priority=${String(existing.priority)} networks=${String(existing.networks.length)} countries=${String(existing.countries.length)}`,
   );
-  return withTag(formatStoredView(existing));
+  return withTag(formatStoredView(zone, existing));
 }
 
 /** The cookie of the session. A browser does not let a page read or write it. */
@@ -933,6 +1216,10 @@ function applyChanges(
     if (c.expires_at === null) delete nextMeta.expires_at;
     else if (c.expires_at !== undefined) nextMeta.expires_at = c.expires_at;
     if (c.auto_hints !== undefined) nextMeta.auto_hints = c.auto_hints;
+    if (c.override_groups !== undefined) {
+      if (c.override_groups) nextMeta.override_groups = true;
+      else delete nextMeta.override_groups;
+    }
     const explicitWeights =
       c.weights !== undefined && c.weights !== null && c.weights.length > 0 ? c.weights : undefined;
     const canonical = canonicalizeIPChange(c.type, c.records, explicitWeights);
@@ -1046,6 +1333,7 @@ function singleRrset(
       ...(body.auto_hints !== undefined ? { auto_hints: body.auto_hints } : {}),
       ...(body.sync_ptr !== undefined ? { sync_ptr: body.sync_ptr } : {}),
       ...(body.weights !== undefined ? { weights: body.weights } : {}),
+      ...(body.override_groups !== undefined ? { override_groups: body.override_groups } : {}),
     };
     validatePutMeta(change, view, null);
     return withTag(applyChanges(ctx, user, zone, view, sets, [change], true));
@@ -1054,10 +1342,19 @@ function singleRrset(
 }
 
 function rrsets(ctx: Context, zone: StoredZone) {
-  const { sets } = targetView(ctx, zone);
+  const { view, sets } = targetView(ctx, zone);
   const name = ctx.query.get("name")?.toLowerCase();
   const search = (ctx.query.get("search") ?? "").toLowerCase();
   const type = ctx.query.get("type") ?? "";
+  const includeInherited = ctx.query.get("include_inherited") === "true";
+  if (includeInherited) {
+    const composed = composeTarget(zone, view);
+    const list = composed.entries
+      .filter((s) => name === undefined || s.name === name)
+      .filter((s) => s.name.includes(search) && (type === "" || s.type === type))
+      .filter((v) => ctx.query.get("active") !== "false" || !v.active);
+    return paginate(list, ctx);
+  }
   const list = [...sets.values()]
     .filter((s) => name === undefined || s.name === name)
     .filter((s) => s.name.includes(search) && (type === "" || s.type === type))
@@ -1662,6 +1959,15 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
         const rc = body.report_channel ?? null;
         zone.reportChannel = rc === null ? null : rc.trim().replace(/\.$/, "");
       }
+      if ("record_groups" in body) {
+        if (zone.kind !== "primary" || zone.aliasOf !== null) {
+          throw new Failure(
+            "zone_read_only",
+            "Record groups can only be attached to primary non-alias zones.",
+          );
+        }
+        zone.recordGroups = validateRecordGroupList(body.record_groups);
+      }
       zone.version = record(state, zone, byWeb(user), [changeOf("zone", "changed")]).id;
       audit(user, "zone.options", zone.name);
       return withTag(viewZone(user, zone));
@@ -2088,6 +2394,705 @@ function logPage<T extends { account: string | null }>(ctx: Context, user: Store
   return paginate(name === "" ? all : all.filter((e) => e.account === name), ctx);
 }
 
+function groupLinks(
+  groupName: string,
+): { zone: StoredZone; view: StoredView | null; position: number }[] {
+  const out: { zone: StoredZone; view: StoredView | null; position: number }[] = [];
+  for (const zone of state.zones.values()) {
+    const pos = zone.recordGroups.indexOf(groupName);
+    if (pos >= 0) out.push({ zone, view: null, position: pos });
+    for (const view of zone.views.values()) {
+      const vpos = view.recordGroups.indexOf(groupName);
+      if (vpos >= 0) out.push({ zone, view, position: vpos });
+    }
+  }
+  out.sort((a, b) => {
+    const zc = a.zone.name.localeCompare(b.zone.name, "en", { numeric: true });
+    if (zc !== 0) return zc;
+    const av = a.view?.name ?? "";
+    const bv = b.view?.name ?? "";
+    return av < bv ? -1 : av > bv ? 1 : 0;
+  });
+  return out;
+}
+
+function viewRecordGroup(g: StoredRecordGroup): RecordGroup {
+  const inactive = [...g.sets.values()].filter((s) => !viewGroupSetIn(g.sets, s).active).length;
+  return {
+    name: g.name,
+    description: g.description,
+    disabled: g.disabled,
+    allow_apex_ns: g.allowApexNS,
+    rrset_count: g.sets.size,
+    inactive_rrset_count: inactive,
+    zone_count: groupLinks(g.name).length,
+    created_at: g.created_at,
+    updated_at: g.updated_at,
+    content_version: g.content,
+    version: g.version,
+  };
+}
+
+function groupRRsetIn(g: StoredRecordGroup, name: string, type: string): GroupRRset | null {
+  const set = g.sets.get(setKey(name, type));
+  return set === undefined ? null : viewGroupSetIn(g.sets, set);
+}
+
+function validateGroupDescriptionText(description: string): void {
+  if (description.length > 500 || /[\p{Cc}]/u.test(description)) {
+    throw invalid("description", "Must be valid UTF-8 up to 500 bytes without control characters.");
+  }
+}
+
+function validateGroupPutMeta(c: Extract<GroupChange, { op: "put" }>, index: number | null): void {
+  const at = (field: string, detail: string) =>
+    new Failure("invalid_request", detail, {
+      errors: [{ index, field, name: c.name, type: c.type, detail }],
+    });
+  if (c.expires_at !== undefined && c.expires_at !== null) {
+    if (
+      c.expires_at.length > 40 ||
+      !c.expires_at.endsWith("Z") ||
+      !isInstant(c.expires_at) ||
+      /^0001-01-01T00:00:00(\.0+)?Z$/.test(c.expires_at)
+    ) {
+      throw at("expires_at", "Must be an instant in UTC, such as 2026-01-31T12:00:00Z, or null.");
+    }
+  }
+  if (c.weights && c.weights.length > 0) {
+    if (c.type !== "A" && c.type !== "AAAA") {
+      throw at("weights", "Weighted round robin supports only A and AAAA.");
+    }
+    if (c.weights.length !== c.records.length) {
+      throw at("weights", "Weights count must match records count.");
+    }
+    if (c.weights.some((w) => !Number.isInteger(w) || w < 1 || w > 4294967295)) {
+      throw at("weights", "Candidate weight must be greater than zero.");
+    }
+  }
+}
+
+function computeGroupImpact(
+  user: StoredUser,
+  group: StoredRecordGroup,
+  simulatedSets: Map<string, StoredGroupSet>,
+): { count: number; visible: GroupZoneImpact[] } {
+  const links = groupLinks(group.name);
+  const visible: GroupZoneImpact[] = [];
+  for (const link of links) {
+    if (roleIn(user, link.zone.name) === undefined) continue;
+    const composed = composeTarget(link.zone, link.view ?? undefined, {
+      name: group.name,
+      sets: simulatedSets,
+    });
+    visible.push({
+      zone: link.zone.name,
+      view: link.view?.name ?? null,
+      warnings: composed.warnings,
+      problems: [],
+    });
+  }
+  return { count: links.length, visible };
+}
+
+function applyGroupChanges(
+  ctx: Context,
+  user: StoredUser,
+  group: StoredRecordGroup,
+  changes: GroupChange[],
+  singleSet = false,
+): GroupEditResult {
+  const wanted: StoredGroupChange[] = changes.map((c) => {
+    if (c.op === "delete") return { name: c.name, type: c.type, value: null };
+    const existing = group.sets.get(setKey(c.name, c.type));
+    const prev = existing?.meta ?? {};
+    const nextMeta: StoredSetMeta = { ...prev };
+    if (c.disabled !== undefined) nextMeta.disabled = c.disabled;
+    if (c.comment === null || c.comment === "") delete nextMeta.comment;
+    else if (c.comment !== undefined) nextMeta.comment = c.comment;
+    if (c.expires_at === null) delete nextMeta.expires_at;
+    else if (c.expires_at !== undefined) nextMeta.expires_at = c.expires_at;
+    if (c.auto_hints !== undefined) nextMeta.auto_hints = c.auto_hints;
+    const explicitWeights =
+      c.weights !== undefined && c.weights !== null && c.weights.length > 0 ? c.weights : undefined;
+    const canonical = canonicalizeIPChange(c.type, c.records, explicitWeights);
+    if (c.weights === null || c.weights?.length === 0) {
+      delete nextMeta.weights;
+    } else if (canonical.weights !== undefined) {
+      nextMeta.weights = canonical.weights;
+    } else if (
+      nextMeta.weights !== undefined &&
+      nextMeta.weights.length !== canonical.records.length
+    ) {
+      delete nextMeta.weights;
+    }
+    return {
+      name: c.name,
+      type: c.type,
+      value: { ttl: c.ttl ?? 3600, records: canonical.records },
+      merge: c.merge ?? existing?.merge ?? false,
+      meta: nextMeta,
+    };
+  });
+
+  const effectiveChanges: GroupHistoryChange[] = [];
+  const effectiveWanted: StoredGroupChange[] = [];
+  for (const w of wanted) {
+    const existing = group.sets.get(setKey(w.name, w.type));
+    const before = existing?.value ?? null;
+    const prevMeta = existing?.meta ?? {};
+    const prevMerge = existing?.merge ?? false;
+    const changed =
+      !wasEqual(before, w.value) ||
+      (w.value !== null && (prevMerge !== (w.merge ?? false) || !wasEqual(prevMeta, w.meta ?? {})));
+    if (changed) {
+      effectiveChanges.push(groupChangeOfSet(w.name, w.type, before, w.value));
+      effectiveWanted.push(w);
+    }
+  }
+
+  const checked = checkGroupChanges(group, changes);
+  const problems = singleSet
+    ? checked.problems.map((p) => ({ ...p, index: null }))
+    : checked.problems;
+
+  // Build simulated set collection for impact calculation.
+  const simulated = new Map(group.sets);
+  const now = isoAt(0);
+  for (const w of effectiveWanted) {
+    if (w.value === null) simulated.delete(setKey(w.name, w.type));
+    else {
+      simulated.set(setKey(w.name, w.type), {
+        name: w.name,
+        type: w.type,
+        value: w.value,
+        merge: w.merge ?? false,
+        ...(w.meta !== undefined ? { meta: w.meta } : {}),
+        order: state.order + 1,
+        version: group.content,
+        updated_at: now,
+        updated_by: user.username,
+      });
+    }
+  }
+  const impact = computeGroupImpact(user, group, simulated);
+
+  if (ctx.query.get("dry_run") === "true") {
+    return {
+      batch: null,
+      changes: effectiveChanges,
+      problems,
+      warnings: [],
+      impacted_zones_count: impact.count,
+      impacted_zones: impact.visible,
+      content_version: group.content,
+    };
+  }
+  if (problems.length > 0) {
+    throw new Failure(
+      checked.code ?? "invalid_request",
+      problems[0]?.detail ?? "Invalid record group change.",
+      { errors: problems },
+    );
+  }
+  if (effectiveWanted.length === 0) {
+    return {
+      batch: null,
+      changes: [],
+      problems: [],
+      warnings: [],
+      impacted_zones_count: impact.count,
+      impacted_zones: impact.visible,
+      content_version: group.content,
+    };
+  }
+  const batch = applyGroupBatchState(state, group, byWeb(user), effectiveWanted);
+  audit(user, "record_group.batch", group.name, `changes=${String(effectiveWanted.length)}`);
+  return {
+    batch: batch.id,
+    changes: effectiveChanges,
+    problems: [],
+    warnings: [],
+    impacted_zones_count: impact.count,
+    impacted_zones: impact.visible,
+    content_version: group.content,
+  };
+}
+
+function interfereGroup(user: StoredUser, group: StoredRecordGroup, changes: GroupChange[]): void {
+  const author = user.username === "admin" ? "editor" : "admin";
+  const info: BatchInfo = { time: isoAt(0), author, origin: "api", server: "ns2" };
+  applyGroupBatchState(
+    state,
+    group,
+    info,
+    changes.map((change) => {
+      const existing = group.sets.get(setKey(change.name, change.type));
+      const ttl = existing?.value.ttl === 900 ? 600 : 900;
+      const own = change.op === "put" ? change.records : [];
+      return {
+        name: change.name,
+        type: change.type,
+        value: { ttl, records: existing?.value.records ?? own },
+        merge: existing?.merge ?? false,
+      };
+    }),
+  );
+}
+
+function recordGroupRoutes(
+  ctx: Context,
+  user: StoredUser,
+  name: string | undefined,
+  rest: string[],
+) {
+  if (name === undefined) {
+    if (ctx.method === "GET") {
+      requireRecordGroupReader(user);
+      const search = (ctx.query.get("search") ?? "").trim().toLowerCase();
+      const visible = [...state.recordGroups.values()]
+        .filter(
+          (g) =>
+            search === "" ||
+            g.name.toLowerCase().includes(search) ||
+            g.description.toLowerCase().includes(search),
+        )
+        .sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true }));
+      const page = paginate(visible, ctx);
+      return { ...page, items: page.items.map(viewRecordGroup) };
+    }
+    if (ctx.method === "POST") {
+      requireAdministrator(user);
+      const body = ctx.body as RecordGroupCreateRequest;
+      const cleanName = body.name.trim();
+      if (!validGroupName.test(cleanName)) {
+        throw invalid(
+          "name",
+          "Must start with a lowercase letter or digit and contain only lowercase letters, digits, hyphens and underscores.",
+        );
+      }
+      const desc = body.description ?? "";
+      validateGroupDescriptionText(desc);
+      if (state.recordGroups.has(cleanName)) {
+        const detail = "A record group with this name already exists.";
+        throw new Failure("name_in_use", detail, { errors: [finding("name", detail)] });
+      }
+      const now = isoAt(0);
+      const ver = nextVersion(state);
+      const createdGroup: StoredRecordGroup = {
+        name: cleanName,
+        description: desc,
+        disabled: body.disabled ?? false,
+        allowApexNS: body.allow_apex_ns ?? false,
+        created_at: now,
+        updated_at: now,
+        version: ver,
+        content: ver,
+        sets: new Map(),
+        history: [
+          {
+            id: ver,
+            time: now,
+            author: user.username,
+            origin: "web",
+            server: "ns1",
+            changes: [groupChangeOf("created")],
+          },
+        ],
+      };
+      state.recordGroups.set(cleanName, createdGroup);
+      audit(
+        user,
+        "record_group.create",
+        cleanName,
+        `disabled=${String(createdGroup.disabled)} allow_apex_ns=${String(createdGroup.allowApexNS)}`,
+      );
+      return withTag(viewRecordGroup(createdGroup), 201);
+    }
+    throw new Failure("method_not_allowed", "Method not allowed.");
+  }
+
+  const [section, extra, third] = rest;
+  // Require reader permission before disclosing group existence for reads; admin/editor for writes.
+  if (section === "detach") {
+    if (!hasAnyZoneEditor(user)) {
+      throw new Failure("forbidden", "You do not have editor access to any zone.");
+    }
+  } else {
+    requireRecordGroupReader(user);
+  }
+  if (!validGroupName.test(name)) throw notFound();
+  const group = state.recordGroups.get(name);
+  if (group === undefined) throw notFound();
+
+  switch (section) {
+    case undefined: {
+      if (ctx.method === "GET") return withTag(viewRecordGroup(group));
+      requireAdministrator(user);
+      requireMatch(ctx, viewRecordGroup(group), ownVersion);
+      if (ctx.method === "PUT") {
+        const body = ctx.body as RecordGroupUpdateRequest;
+        if (
+          body.description === undefined &&
+          body.disabled === undefined &&
+          body.allow_apex_ns === undefined
+        ) {
+          throw invalid(
+            "description",
+            "At least one field (description, disabled, or allow_apex_ns) must be provided.",
+          );
+        }
+        if (body.description !== undefined) {
+          validateGroupDescriptionText(body.description);
+          group.description = body.description;
+        }
+        if (body.disabled !== undefined) group.disabled = body.disabled;
+        if (body.allow_apex_ns !== undefined) group.allowApexNS = body.allow_apex_ns;
+        const batch = recordGroupHistory(state, group, byWeb(user), [groupChangeOf("changed")]);
+        group.version = batch.id;
+        audit(user, "record_group.update", group.name);
+        return withTag(viewRecordGroup(group));
+      }
+      if (ctx.method === "DELETE") {
+        const force = ctx.query.get("force") === "true";
+        const links = groupLinks(group.name);
+        if (links.length > 0 && !force) {
+          const visible = links
+            .filter((l) => roleIn(user, l.zone.name) !== undefined)
+            .map((l) => ({ zone: l.zone.name, view: l.view?.name ?? null }));
+          throw new Failure(
+            "group_in_use",
+            `The record group is still attached to ${String(links.length)} ${links.length === 1 ? "zone or view" : "zones or views"}.`,
+            { zone_count: links.length, zones: visible },
+          );
+        }
+        if (force) {
+          for (const link of links) {
+            if (link.view !== null) {
+              link.view.recordGroups = link.view.recordGroups.filter((g) => g !== group.name);
+              link.view.version = nextVersion(state);
+            } else {
+              link.zone.recordGroups = link.zone.recordGroups.filter((g) => g !== group.name);
+              link.zone.version = nextVersion(state);
+            }
+          }
+        }
+        state.recordGroups.delete(group.name);
+        audit(user, "record_group.delete", group.name, `force=${String(force)}`);
+        return nothing;
+      }
+      throw new Failure("method_not_allowed", "Method not allowed.");
+    }
+    case "rrsets": {
+      if (extra !== undefined && third !== undefined && rest.length === 3) {
+        requireAdministrator(user);
+        const setName = extra.toLowerCase();
+        const setType = canonicalType(third);
+        const current = groupRRsetIn(group, setName, setType);
+        if (ctx.method === "DELETE") {
+          if (current === null) throw notFound();
+          requireMatch(ctx, current, ownVersion);
+          applyGroupChanges(
+            ctx,
+            user,
+            group,
+            [{ op: "delete", name: setName, type: setType, version: current.version }],
+            true,
+          );
+          return nothing;
+        }
+        if (ctx.method === "PUT") {
+          requireMatch(ctx, current, ownVersion);
+          const body = ctx.body as GroupRRsetPutRequest;
+          const change: Extract<GroupChange, { op: "put" }> = {
+            op: "put",
+            name: setName,
+            type: setType,
+            version: current?.version ?? null,
+            records: body.records,
+            ...(body.ttl !== undefined ? { ttl: body.ttl } : {}),
+            ...(body.merge !== undefined ? { merge: body.merge } : {}),
+            ...(body.disabled !== undefined ? { disabled: body.disabled } : {}),
+            ...(body.comment !== undefined ? { comment: body.comment } : {}),
+            ...(body.expires_at !== undefined ? { expires_at: body.expires_at } : {}),
+            ...(body.auto_hints !== undefined ? { auto_hints: body.auto_hints } : {}),
+            ...(body.weights !== undefined ? { weights: body.weights } : {}),
+          };
+          validateGroupPutMeta(change, null);
+          return withTag(applyGroupChanges(ctx, user, group, [change], true));
+        }
+        throw new Failure("route_not_found", "The API has no such path.");
+      }
+      const search = (ctx.query.get("search") ?? "").trim().toLowerCase();
+      const type = ctx.query.get("type") ?? "";
+      const list = [...group.sets.values()]
+        .filter((s) => type === "" || s.type === type)
+        .filter(
+          (s) =>
+            search === "" ||
+            s.name.toLowerCase().includes(search) ||
+            s.value.records.some((r) => r.toLowerCase().includes(search)) ||
+            (s.meta?.comment?.toLowerCase().includes(search) ?? false),
+        )
+        .sort((a, b) => compareNames(a.name, b.name) || order(a.type) - order(b.type))
+        .map((s) => viewGroupSetIn(group.sets, s));
+      return paginate(list, ctx);
+    }
+    case "batches": {
+      requireAdministrator(user);
+      const { changes } = ctx.body as GroupBatchRequest;
+      if (changes.length < 1 || changes.length > 1000) {
+        throw invalid("changes", "A batch has from 1 to 1000 changes.");
+      }
+      for (const [index, c] of changes.entries()) {
+        if (c.op === "put") validateGroupPutMeta(c, index);
+      }
+      if (scenario.get().conflictNext && ctx.query.get("dry_run") !== "true") {
+        scenario.set({ conflictNext: false });
+        interfereGroup(user, group, changes);
+      }
+      const conflicts = changes.flatMap((change, index) => {
+        const current = groupRRsetIn(group, change.name, change.type);
+        if ((current?.version ?? null) === change.version) return [];
+        return [{ index, name: change.name, type: change.type, current }];
+      });
+      if (conflicts.length > 0) {
+        throw new Failure("version_conflict", "Some records changed after you read them.", {
+          conflicts,
+        });
+      }
+      return applyGroupChanges(ctx, user, group, changes);
+    }
+    case "zones": {
+      const visible: GroupZoneLink[] = groupLinks(group.name)
+        .filter((l) => roleIn(user, l.zone.name) !== undefined)
+        .map((l) => ({
+          zone: l.zone.name,
+          view: l.view?.name ?? null,
+          position: l.position,
+        }));
+      return paginate(visible, ctx);
+    }
+    case "attach": {
+      if (!hasAnyZoneEditor(user)) {
+        throw new Failure("forbidden", "You do not have editor access to any zone.");
+      }
+      const body = ctx.body as GroupAttachRequest;
+      if (body.targets.length === 0) {
+        throw invalid("targets", "Provide at least one target zone or view.");
+      }
+      if (
+        body.position !== undefined &&
+        body.position !== null &&
+        (!Number.isInteger(body.position) ||
+          body.position < 0 ||
+          body.position >= maxGroupsPerTarget)
+      ) {
+        throw invalid(
+          "position",
+          `Must be a whole number from 0 to ${String(maxGroupsPerTarget - 1)}.`,
+        );
+      }
+      // Validate all targets before mutating any (atomic).
+      const resolvedTargets: { zone: StoredZone; view: StoredView | null }[] = [];
+      for (const t of body.targets) {
+        const zoneName = t.zone.trim().toLowerCase().replace(/\.$/, "");
+        const zone = visibleZone(user, zoneName);
+        requireEditor(user, zone);
+        if (zone.kind !== "primary" || zone.aliasOf !== null) {
+          throw new Failure(
+            "zone_read_only",
+            "Record groups can only be attached to primary non-alias zones.",
+          );
+        }
+        let view: StoredView | null = null;
+        if (t.view !== undefined && t.view !== null && t.view !== "") {
+          view = zone.views.get(t.view) ?? null;
+          if (view === null) throw notFound();
+        }
+        const list = view !== null ? view.recordGroups : zone.recordGroups;
+        if (list.includes(group.name)) {
+          const detail = `Record group "${group.name}" is already attached to ${zone.name}${view ? ` (${view.name})` : ""}.`;
+          throw new Failure("duplicate_record_group", detail, {
+            errors: [finding("record_groups", detail)],
+          });
+        }
+        if (list.length >= maxGroupsPerTarget) {
+          const detail = `At most ${String(maxGroupsPerTarget)} record groups can be attached.`;
+          throw new Failure("too_many_record_groups", detail, {
+            errors: [finding("record_groups", detail)],
+          });
+        }
+        resolvedTargets.push({ zone, view });
+      }
+      const batchId = nextVersion(state);
+      const outcomes: GroupTargetOutcome[] = [];
+      for (const { zone, view } of resolvedTargets) {
+        const list = view !== null ? [...view.recordGroups] : [...zone.recordGroups];
+        const pos =
+          body.position !== undefined && body.position !== null
+            ? Math.min(body.position, list.length)
+            : list.length;
+        list.splice(pos, 0, group.name);
+        if (view !== null) {
+          view.recordGroups = list;
+          view.version = nextVersion(state);
+        } else {
+          zone.recordGroups = list;
+          zone.version = record(state, zone, byWeb(user), [changeOf("zone", "changed")]).id;
+        }
+        outcomes.push({
+          zone: zone.name,
+          view: view?.name ?? null,
+          record_groups: list,
+        });
+      }
+      audit(user, "record_group.attach", group.name, `targets=${String(outcomes.length)}`);
+      return {
+        group: group.name,
+        batch: batchId,
+        targets: outcomes,
+      } satisfies GroupLinkResult;
+    }
+    case "detach": {
+      const body = ctx.body as GroupDetachRequest;
+      if (body.targets.length === 0) {
+        throw invalid("targets", "Provide at least one target zone or view.");
+      }
+      const materialize = Boolean(body.materialize);
+      const resolvedTargets: { zone: StoredZone; view: StoredView | null }[] = [];
+      for (const t of body.targets) {
+        const zoneName = t.zone.trim().toLowerCase().replace(/\.$/, "");
+        const zone = visibleZone(user, zoneName);
+        requireEditor(user, zone);
+        let view: StoredView | null = null;
+        if (t.view !== undefined && t.view !== null && t.view !== "") {
+          view = zone.views.get(t.view) ?? null;
+          if (view === null) throw notFound();
+        }
+        resolvedTargets.push({ zone, view });
+      }
+      const batchId = nextVersion(state);
+      const outcomes: GroupTargetOutcome[] = [];
+      for (const { zone, view } of resolvedTargets) {
+        if (materialize) {
+          const composed = composeTarget(zone, view ?? undefined);
+          const targetSets = view !== null ? view.sets : zone.sets;
+          const matChanges: StoredChange[] = [];
+          for (const entry of composed.entries) {
+            if (entry.overridden) continue;
+            if (entry.origin === "group" && entry.source_group === group.name) {
+              matChanges.push({
+                name: entry.name,
+                type: entry.type,
+                value: { ttl: entry.ttl, records: [...entry.records] },
+                meta: {
+                  ...(entry.comment ? { comment: entry.comment } : {}),
+                  ...(entry.expires_at ? { expires_at: entry.expires_at } : {}),
+                  ...(entry.auto_hints ? { auto_hints: true } : {}),
+                  ...(entry.weights ? { weights: [...entry.weights] } : {}),
+                },
+              });
+            } else if (
+              entry.origin === "direct" &&
+              (entry.merged_from?.includes(group.name) ?? false)
+            ) {
+              const existing = targetSets.get(setKey(entry.name, entry.type));
+              if (existing !== undefined) {
+                matChanges.push({
+                  name: entry.name,
+                  type: entry.type,
+                  value: { ttl: entry.ttl, records: [...entry.records] },
+                  ...(existing.meta !== undefined ? { meta: { ...existing.meta } } : {}),
+                });
+              }
+            }
+          }
+          if (matChanges.length > 0) {
+            applyBatch(state, zone, byWeb(user), matChanges, targetSets);
+          }
+        }
+        const list = (view !== null ? view.recordGroups : zone.recordGroups).filter(
+          (g) => g !== group.name,
+        );
+        if (view !== null) {
+          view.recordGroups = list;
+          view.version = nextVersion(state);
+        } else {
+          zone.recordGroups = list;
+          zone.version = record(state, zone, byWeb(user), [changeOf("zone", "changed")]).id;
+        }
+        outcomes.push({
+          zone: zone.name,
+          view: view?.name ?? null,
+          record_groups: list,
+        });
+      }
+      audit(
+        user,
+        "record_group.detach",
+        group.name,
+        `targets=${String(outcomes.length)} materialize=${String(materialize)}`,
+      );
+      return {
+        group: group.name,
+        batch: batchId,
+        materialized: materialize,
+        targets: outcomes,
+      } satisfies GroupLinkResult;
+    }
+    case "history": {
+      const nameFilter = ctx.query.get("name")?.trim().toLowerCase();
+      const typeFilter = ctx.query.get("type");
+      const items = group.history.flatMap((batch) => {
+        const changes = batch.changes.filter(
+          (c) =>
+            (nameFilter === undefined || c.name === nameFilter) &&
+            (typeFilter === null || c.type === typeFilter),
+        );
+        return changes.length === 0 ? [] : [{ ...batch, changes }];
+      });
+      return paginate(items, ctx);
+    }
+    case "restore": {
+      requireAdministrator(user);
+      const body = ctx.body as RestoreTarget;
+      const dryRun = ctx.query.get("dry_run") === "true";
+      if (!dryRun) {
+        requireMatch(ctx, viewRecordGroup(group), (g) => g.content_version);
+      }
+      const pos = group.history.findIndex((b) => b.id === body.batch);
+      const batch = group.history[pos];
+      if (batch === undefined) throw notFound();
+      const wanted = new Map<string, StoredGroupChange>();
+      const want = (c: GroupHistoryChange, value: StoredGroupChange["value"]) => {
+        if (c.name !== null && c.type !== null) {
+          wanted.set(setKey(c.name, c.type), { name: c.name, type: c.type, value });
+        }
+      };
+      if (body.scope === "instant") {
+        for (const later of group.history.slice(0, pos)) {
+          for (const c of later.changes.filter((item) => item.applied)) want(c, c.before);
+        }
+      } else {
+        for (const c of batch.changes) {
+          if (body.scope === "rrset" && (c.name !== body.name || c.type !== body.type)) continue;
+          want(c, body.value === "after" ? c.after : c.before);
+        }
+        if (wanted.size === 0) throw notFound();
+      }
+      const asChanges: GroupChange[] = [...wanted.values()].map((w) =>
+        w.value === null
+          ? { op: "delete", name: w.name, type: w.type, version: "" }
+          : { op: "put", name: w.name, type: w.type, version: null, ...w.value },
+      );
+      return withTag(applyGroupChanges(ctx, user, group, asChanges));
+    }
+    default:
+      throw new Failure("route_not_found", "The API has no such path.");
+  }
+}
+
 function route(ctx: Context): unknown {
   const [first, second, ...rest] = ctx.path;
   if (ctx.method !== "GET" && !ctx.fromInterface) {
@@ -2108,6 +3113,8 @@ function route(ctx: Context): unknown {
   switch (first) {
     case "zones":
       return second === undefined ? zones(ctx, user) : zoneRoutes(ctx, user, second, rest);
+    case "record-groups":
+      return recordGroupRoutes(ctx, user, second, rest);
     case "tokens":
       return tokens(ctx, user, second);
     case "users":

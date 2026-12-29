@@ -21,6 +21,14 @@ import type {
   Finding,
   GeoipStatus,
   GroupCompositionWarning,
+  GroupEditResult,
+  GroupHistoryBatch,
+  GroupHistoryChange,
+  GroupLinkResult,
+  GroupRRset,
+  GroupTargetOutcome,
+  GroupZoneImpact,
+  GroupZoneLink,
   HistoryChange,
   ImportZoneResult,
   ImportZoneWarning,
@@ -32,6 +40,7 @@ import type {
   Permission,
   PrimaryEndpoint,
   QueryEntry,
+  RecordGroup,
   Role,
   RRset,
   RRsetValue,
@@ -493,6 +502,98 @@ export const isEditResult = objectOf<EditResult>({
   problems: listOf(isFinding),
   warnings: listOf(isFinding),
   content_version: isText,
+});
+
+export const isRecordGroup = objectOf<RecordGroup>({
+  name: isText,
+  description: isFree,
+  disabled: isFlag,
+  allow_apex_ns: isFlag,
+  rrset_count: isNumber,
+  inactive_rrset_count: isNumber,
+  zone_count: isNumber,
+  created_at: isInstant,
+  updated_at: isInstant,
+  content_version: isText,
+  version: isText,
+});
+export const isRecordGroups = pageOf(isRecordGroup);
+
+export const isGroupRRset = objectOf<GroupRRset>({
+  ...value,
+  name: isFree,
+  type: isText,
+  merge: isFlag,
+  disabled: isFlag,
+  active: isFlag,
+  editable: isFlag,
+  comment: optional(isFree),
+  expires_at: optional(orNull(isInstant)),
+  auto_hints: optional(isFlag),
+  weights: optional(listOf(isNumber)),
+  inactive_reason: orNull(
+    oneOf<NonNullable<GroupRRset["inactive_reason"]>>({ superseded: true, not_accepted: true }),
+  ),
+  version: isText,
+  updated_at: isInstant,
+  updated_by: orNull(isFree),
+  superseded_by: listOf(isText),
+  supersedes: listOf(isText),
+});
+export const isGroupRRsets = pageOf(isGroupRRset);
+
+const isGroupHistoryChange = objectOf<GroupHistoryChange>({
+  item: oneOf<GroupHistoryChange["item"]>({ record_group: true, group_rrset: true }),
+  action: oneOf<GroupHistoryChange["action"]>({ created: true, changed: true, deleted: true }),
+  name: orNull(isFree),
+  type: orNull(isText),
+  before: orNull(isValue),
+  after: orNull(isValue),
+  applied: isFlag,
+});
+const isGroupHistoryBatch = objectOf<GroupHistoryBatch>({
+  id: isText,
+  time: isInstant,
+  author: isFree,
+  origin: isOrigin,
+  server: isFree,
+  changes: listOf(isGroupHistoryChange),
+});
+export const isGroupHistory = pageOf(isGroupHistoryBatch);
+
+const isGroupZoneImpact = objectOf<GroupZoneImpact>({
+  zone: isFree,
+  view: orNull(isText),
+  warnings: listOf(isGroupCompositionWarning),
+  problems: listOf(isFinding),
+});
+export const isGroupEditResult = objectOf<GroupEditResult>({
+  batch: orNull(isText),
+  changes: listOf(isGroupHistoryChange),
+  problems: listOf(isFinding),
+  warnings: listOf(isFinding),
+  impacted_zones_count: isNumber,
+  impacted_zones: listOf(isGroupZoneImpact),
+  content_version: isText,
+});
+
+const isGroupZoneLink = objectOf<GroupZoneLink>({
+  zone: isFree,
+  view: orNull(isText),
+  position: isNumber,
+});
+export const isGroupZones = pageOf(isGroupZoneLink);
+
+const isGroupTargetOutcome = objectOf<GroupTargetOutcome>({
+  zone: isFree,
+  view: orNull(isText),
+  record_groups: listOf(isText),
+});
+export const isGroupLinkResult = objectOf<GroupLinkResult>({
+  group: isText,
+  batch: isText,
+  materialized: optional(isFlag),
+  targets: listOf(isGroupTargetOutcome),
 });
 
 const isDenial = oneOf<Denial>({ nsec3: true, nsec: true });

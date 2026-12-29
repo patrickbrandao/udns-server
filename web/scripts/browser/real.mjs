@@ -47,6 +47,9 @@ const refusals = [
   // F6 Views error flows.
   `409 POST /api/v1/zones/${zone}/views`,
   `412 PUT /api/v1/zones/${zone}/views/internal`,
+  // F18 Record Groups error flows.
+  "409 POST /api/v1/record-groups",
+  "409 DELETE /api/v1/record-groups/std-real",
   "503 GET /api/v1/servers",
   // F4 query logging, debug mode, audit and access error flows.
   `412 PUT /api/v1/zones/${zone}/query-log`,
@@ -164,7 +167,7 @@ const rest = (page) => page.waitForTimeout(1000);
 /** Zones, new zone, reverse zone, settings (delete) and full admin menu visibility (no hidden screens). */
 async function zonesAndReverse({ page, ask, check, label }) {
   // All administrator screens are visible in the real product build (zero hidden screens).
-  for (const item of ["Accounts", "Servers", "Logs"]) {
+  for (const item of ["Record groups", "Accounts", "Servers", "Logs"]) {
     if (!(await page.getByRole("link", { name: item, exact: true }).isVisible())) {
       fail(`${label}: main menu hides "${item}" from administrator`);
     }
@@ -773,6 +776,83 @@ async function viewsFlow({ page, ask, check, label }) {
   await button(confirm, "Delete view").click();
   await page.getByText("View internal deleted.").waitFor();
   await page.getByText("GeoIP database unavailable").waitFor({ state: "detached" });
+}
+
+/** F18 Record Groups screen against the real server: create, dry-run impact, attach, override locally, 409 group_in_use -> force delete. */
+async function recordGroupsFlow({ page, check }) {
+  await rest(page);
+  await page.getByRole("link", { name: "Record groups", exact: true }).click();
+  await page.getByRole("heading", { level: 1, name: "Record groups", exact: true }).waitFor();
+  await settle(page);
+
+  await button(page, "New record group").click();
+  const createForm = dialogOf(page, "New record group");
+  await createForm.getByLabel("Name", { exact: true }).fill("std-real");
+  await createForm.getByLabel("Description", { exact: true }).fill("Real server group");
+  await button(createForm, "Create record group").click();
+  await page.getByRole("heading", { level: 1, name: "std-real Records", exact: true }).waitFor();
+  await settle(page);
+
+  // Add a relative A record, preview impact (dry_run), and save.
+  await button(page, "Add record set").click();
+  const recForm = dialogOf(page, "New record set");
+  await recForm.getByLabel("Name", { exact: true }).fill("cdn");
+  await recForm.getByLabel("IPv4 address", { exact: true }).fill("192.0.2.88");
+  await button(recForm, "Add to pending changes").click();
+  await button(page, "Preview impact").click();
+  const preview = dialogOf(page, "Review & preview impact");
+  await preview.getByText("Impact preview: 0 linked zones").waitFor();
+  await check(page, "F18 group impact preview");
+  await button(preview, "Save 1 change").click();
+  await preview.waitFor({ state: "detached" });
+  await page.getByText("1 change saved.").waitFor();
+
+  // Attach std-real to example.net.
+  await rest(page);
+  await page.getByRole("link", { name: "Linked zones", exact: true }).click();
+  await page
+    .getByRole("heading", { level: 1, name: "std-real Linked zones", exact: true })
+    .waitFor();
+  await settle(page);
+  await button(page, "Attach to zones").click();
+  const attachForm = dialogOf(page, "Attach record group to zones");
+  await attachForm.getByLabel("Filter zones", { exact: true }).fill(zone);
+  await attachForm.getByLabel(zone, { exact: true }).check();
+  await button(attachForm, "Attach to zone").click();
+  await page.getByText("Attached record group to 1 target.").waitFor();
+  await check(page, "F18 group attached to real zone");
+
+  // Inspect inherited record on example.net and create a local override.
+  await rest(page);
+  await goTo(page, `/zones/${zone}?name=cdn`, `${zone} Records`);
+  await page.getByText("Group: std-real").waitFor();
+  await check(page, "F18 inherited record on real zone");
+  await button(page, "Override locally cdn A").click();
+  const ovForm = dialogOf(page, "Override cdn A locally");
+  await ovForm.getByLabel("IPv4 address", { exact: true }).fill("198.51.100.88");
+  await ovForm.getByLabel("Override groups (block group merge)").check();
+  await button(ovForm, "Add to pending changes").click();
+  await button(page, "Save changes").click();
+  await page.getByText("1 change saved.").waitFor();
+  await page.getByText("Overrides groups").waitFor();
+  // Clean up direct override so example.net remains tidy for subsequent flows.
+  await button(page, "Delete cdn A").click();
+  await button(page, "Save changes").click();
+  await page.getByText("1 change saved.").waitFor();
+
+  // Settings: try delete without force -> real 409 group_in_use, then force detach and delete!
+  await rest(page);
+  await goTo(page, "/record-groups/std-real/settings", "std-real Settings");
+  await button(page, "Delete record group…").click();
+  const delForm = dialogOf(page, "Delete record group");
+  await delForm.getByLabel("Type std-real to confirm").fill("std-real");
+  await button(delForm, "Delete record group").click();
+  await delForm.getByText("Could not delete the record group").waitFor();
+  await check(page, "F18 real 409 group_in_use");
+  await delForm.getByLabel("Force detach and delete").check();
+  await button(delForm, "Force detach and delete").click();
+  await page.getByRole("heading", { level: 1, name: "Record groups", exact: true }).waitFor();
+  await settle(page);
 }
 
 /** Servers screen against the real server: navigation, list, reload and error recovery. */
@@ -1498,6 +1578,7 @@ export async function realFlow(browser, prepared, theme, width) {
     await dnssecFlow(admin);
     await tsigKeysFlow(admin);
     await viewsFlow(admin);
+    await recordGroupsFlow(admin);
     await serversFlow(admin);
     await historyAndRestore(admin);
     await logsAndQueryLoggingFlow(admin);

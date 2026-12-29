@@ -16,6 +16,11 @@ import type {
   Credentials,
   DnssecAction,
   DnssecOptions,
+  GroupAttachRequest,
+  GroupBatchRequest,
+  GroupChange,
+  GroupDetachRequest,
+  GroupRRsetPutRequest,
   ImportZoneInput,
   NewBatch,
   NewCatalogMember,
@@ -28,7 +33,11 @@ import type {
   Permission,
   PermissionInput,
   Problem,
+  RecordGroup,
+  RecordGroupCreateRequest,
+  RecordGroupUpdateRequest,
   RestoreTarget,
+  RRsetInput,
   Sent,
   Server,
   ServerSwitch,
@@ -134,6 +143,15 @@ export function currentZone(error: unknown): Zone | undefined {
   }
   const { current } = error.problem;
   return shapes.isZone(current) ? current : undefined;
+}
+
+/** The record group as it is now, when a change of it was refused because it is not as it was read. */
+export function currentRecordGroup(error: unknown): RecordGroup | undefined {
+  if (!(error instanceof ApiError) || !isProblem(error.problem, "version_conflict")) {
+    return undefined;
+  }
+  const { current } = error.problem;
+  return shapes.isRecordGroup(current) ? current : undefined;
 }
 
 /** Message of the first error of a 422 about the given field. */
@@ -515,6 +533,13 @@ export interface RRsetFilter {
   inactive?: boolean;
   /** Named view, or empty for the default view. */
   view?: string;
+  /** Include records inherited from attached Record Groups and legacy templates (F18). */
+  includeInherited?: boolean;
+}
+
+export interface GroupRRsetFilter {
+  search?: string;
+  type?: string;
 }
 
 export interface QueryExportFilter {
@@ -530,6 +555,7 @@ export interface QueryExportFilter {
 }
 
 const zonePath = (zone: AnyText) => `/zones/${addressPart(zone)}`;
+const groupPath = (group: AnyText) => `/record-groups/${addressPart(group)}`;
 const userPath = (username: AnyText) => `/users/${addressPart(username)}`;
 
 /** Every operation of the interface, by route of specs/009. */
@@ -576,9 +602,31 @@ export const api = {
         type: filter.type,
         active: filter.inactive ? "false" : undefined,
         view: filter.view,
+        include_inherited: filter.includeInherited ? "true" : undefined,
         cursor,
       }),
       { signal },
+    ),
+  getRRset: (zone: AnyText, name: AnyText, type: string, view?: string, signal?: AbortSignal) =>
+    call(
+      shapes.isRRset,
+      "GET",
+      query(`${zonePath(zone)}/rrsets/${addressPart(name)}/${addressPart(type)}`, { view }),
+      signal ? { signal } : {},
+    ),
+  putRRset: (
+    zone: AnyText,
+    name: AnyText,
+    type: string,
+    body: RRsetInput,
+    version: string | null,
+    view?: string,
+  ) =>
+    call(
+      shapes.isEditResult,
+      "PUT",
+      query(`${zonePath(zone)}/rrsets/${addressPart(name)}/${addressPart(type)}`, { view }),
+      { body, version },
     ),
   planBatch: (zone: AnyText, changes: Change[], signal: AbortSignal, view?: string) =>
     call(
@@ -595,6 +643,103 @@ export const api = {
     call(shapes.isEditResult, "POST", query(`${zonePath(zone)}/batches`, { view }), {
       body: { changes } satisfies NewBatch,
     }),
+
+  listRecordGroups: (search: string, cursor: string | null, signal: AbortSignal) =>
+    call(shapes.isRecordGroups, "GET", query("/record-groups", { search, cursor }), { signal }),
+  getRecordGroup: (group: AnyText, signal: AbortSignal) =>
+    call(shapes.isRecordGroup, "GET", groupPath(group), { signal }),
+  createRecordGroup: (group: RecordGroupCreateRequest) =>
+    call(shapes.isRecordGroup, "POST", "/record-groups", { body: group }),
+  updateRecordGroup: (group: RecordGroup, change: RecordGroupUpdateRequest) =>
+    call(shapes.isRecordGroup, "PUT", groupPath(group.name), {
+      body: change,
+      version: group.version,
+    }),
+  deleteRecordGroup: (group: RecordGroup, force = false) =>
+    call(
+      shapes.isNothing,
+      "DELETE",
+      query(groupPath(group.name), { force: force ? "true" : undefined }),
+      { version: group.version },
+    ),
+  listGroupRRsets: (
+    group: AnyText,
+    filter: GroupRRsetFilter,
+    cursor: string | null,
+    signal: AbortSignal,
+  ) =>
+    call(
+      shapes.isGroupRRsets,
+      "GET",
+      query(`${groupPath(group)}/rrsets`, {
+        search: filter.search,
+        type: filter.type,
+        cursor,
+      }),
+      { signal },
+    ),
+  putGroupRRset: (
+    group: AnyText,
+    name: AnyText,
+    type: string,
+    body: GroupRRsetPutRequest,
+    version: string | null,
+  ) =>
+    call(
+      shapes.isGroupEditResult,
+      "PUT",
+      `${groupPath(group)}/rrsets/${addressPart(name)}/${addressPart(type)}`,
+      { body, version },
+    ),
+  deleteGroupRRset: (group: AnyText, name: AnyText, type: string, version: string) =>
+    call(
+      shapes.isNothing,
+      "DELETE",
+      `${groupPath(group)}/rrsets/${addressPart(name)}/${addressPart(type)}`,
+      { version },
+    ),
+  applyGroupBatch: (
+    group: AnyText,
+    changes: GroupChange[],
+    options: { dryRun?: boolean; signal?: AbortSignal } = {},
+  ) =>
+    call(
+      shapes.isGroupEditResult,
+      "POST",
+      query(`${groupPath(group)}/batches`, { dry_run: options.dryRun ? "true" : undefined }),
+      {
+        body: { changes } satisfies GroupBatchRequest,
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+        ...(options.dryRun ? { harmless: true } : {}),
+      },
+    ),
+  listGroupZones: (group: AnyText, cursor: string | null, signal: AbortSignal) =>
+    call(shapes.isGroupZones, "GET", query(`${groupPath(group)}/zones`, { cursor }), { signal }),
+  attachRecordGroup: (group: AnyText, body: GroupAttachRequest) =>
+    call(shapes.isGroupLinkResult, "POST", `${groupPath(group)}/attach`, { body }),
+  detachRecordGroup: (group: AnyText, body: GroupDetachRequest) =>
+    call(shapes.isGroupLinkResult, "POST", `${groupPath(group)}/detach`, { body }),
+  listGroupHistory: (group: AnyText, name: string, cursor: string | null, signal: AbortSignal) =>
+    call(shapes.isGroupHistory, "GET", query(`${groupPath(group)}/history`, { name, cursor }), {
+      signal,
+    }),
+  restoreGroup: (
+    group: AnyText,
+    target: RestoreTarget,
+    options:
+      | { dryRun: true; signal?: AbortSignal }
+      | { dryRun?: false; version: string; signal?: AbortSignal },
+  ) =>
+    call(
+      shapes.isGroupEditResult,
+      "POST",
+      query(`${groupPath(group)}/restore`, { dry_run: options.dryRun ? "true" : undefined }),
+      {
+        body: target,
+        ...(options.dryRun ? { harmless: true } : { version: options.version }),
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      },
+    ),
 
   listViews: (zone: AnyText, signal: AbortSignal) =>
     call(shapes.isViewList, "GET", `${zonePath(zone)}/views`, { signal }),

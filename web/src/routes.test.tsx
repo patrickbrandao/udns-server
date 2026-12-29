@@ -134,6 +134,8 @@ describe("who each page is for", () => {
     ["editor", "/zones/example.org/tsig-keys"],
     ["viewer", "/zones/example.net/settings"],
     ["viewer", "/zones/example.net/tsig-keys"],
+    ["editor", "/record-groups/std-site-01/settings"],
+    ["viewer", "/record-groups/std-site-01/settings"],
     ["viewer", "/users/editor"],
     ["editor", "/zones/new"],
     ["editor", "/logs"],
@@ -160,6 +162,13 @@ describe("who each page is for", () => {
     ["admin", "/zones/example.net/views", "example.net Views"],
     ["editor", "/zones/example.net/views", "example.net Views"],
     ["viewer", "/zones/example.net/views", "example.net Views"],
+    ["admin", "/record-groups", "Record groups"],
+    ["editor", "/record-groups", "Record groups"],
+    ["viewer", "/record-groups", "Record groups"],
+    ["admin", "/record-groups/std-site-01", "std-site-01 Records"],
+    ["editor", "/record-groups/std-site-01/zones", "std-site-01 Linked zones"],
+    ["viewer", "/record-groups/std-site-01/history", "std-site-01 History"],
+    ["admin", "/record-groups/std-site-01/settings", "std-site-01 Settings"],
   ] as const)("opens what the role allows: %s in %s", async (username, path, name) => {
     await renderAs(username, path);
     await screen.findByRole("heading", { level: 1, name });

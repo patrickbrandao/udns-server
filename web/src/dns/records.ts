@@ -1,6 +1,6 @@
 import { parseIPv4, parseIPv6 } from "./ip";
 import { contactAddress, contactError, contactName } from "./mailbox";
-import { absolute, nameErrorIn } from "./names";
+import { absolute, nameError, nameErrorIn } from "./names";
 
 /**
  * Record types that can be edited (D-0054) and their form. The 15 core types have structured
@@ -54,7 +54,8 @@ function nameField(key: string, label: string, hint?: string): Field {
     label,
     kind: "name",
     ...(hint ? { hint } : {}),
-    check: (v, zone) => (v === "@" || v === "." ? undefined : nameErrorIn(zone, v)),
+    check: (v, zone) =>
+      v === "@" || v === "." ? undefined : zone === "" ? nameError(v) : nameErrorIn(zone, v),
   };
 }
 
@@ -735,7 +736,10 @@ export function formatRecord(
       const stored = untouched[field.key];
       if (stored !== undefined) return stored;
       const value = (values[field.key] ?? "").trim();
-      if (field.kind === "name") return value === "." ? "." : absolute(value, zone);
+      if (field.kind === "name") {
+        if (value === ".") return ".";
+        return zone === "" ? value.toLowerCase() : absolute(value, zone);
+      }
       if (field.kind === "mailbox") return contactName(value, zone);
       if (field.key === "value") return quoteSingle(value);
       if (field.kind === "long") return value.replace(/\s+/g, "").toLowerCase();

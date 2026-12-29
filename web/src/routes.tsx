@@ -6,6 +6,12 @@ import { Root } from "./layout/Root";
 import { AccountPage } from "./pages/AccountPage";
 import { AccessPage, AuditPage } from "./pages/AuditPage";
 import { ErrorPage } from "./pages/ErrorPage";
+import { GroupHistoryPage } from "./pages/groups/GroupHistoryPage";
+import { GroupRecordsPage } from "./pages/groups/GroupRecordsPage";
+import { GroupSettingsPage } from "./pages/groups/GroupSettingsPage";
+import { GroupZonesPage } from "./pages/groups/GroupZonesPage";
+import { RecordGroupLayout } from "./pages/groups/RecordGroupLayout";
+import { RecordGroupsPage } from "./pages/groups/RecordGroupsPage";
 import { LoggingPage } from "./pages/LoggingPage";
 import { LoginPage } from "./pages/LoginPage";
 import { LogsLayout } from "./pages/LogsLayout";
@@ -74,6 +80,19 @@ export const routes: RouteObject[] = [
                   page("history", "zone-viewer", <HistoryPage />),
                   page("tsig-keys", "zone-editor", <TsigKeysPage />),
                   page("settings", "zone-administrator", <SettingsPage />),
+                ]),
+              ],
+            },
+            page("record-groups", "account", <RecordGroupsPage />),
+            {
+              path: "record-groups/:group",
+              element: <RecordGroupLayout />,
+              children: [
+                contained(<SectionError />, [
+                  page("", "account", <GroupRecordsPage />),
+                  page("zones", "account", <GroupZonesPage />),
+                  page("history", "account", <GroupHistoryPage />),
+                  page("settings", "administrator", <GroupSettingsPage />),
                 ]),
               ],
             },

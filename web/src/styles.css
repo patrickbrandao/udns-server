@@ -891,9 +891,40 @@ textarea.input {
   box-shadow: inset 3px 0 0 var(--color-warning);
 }
 
+.table tr[data-mark="overridden"] {
+  box-shadow: inset 3px 0 0 var(--color-control);
+}
+
 .table tr[data-mark="deleted"] .code-list,
-.table tr[data-mark="inactive"] .code-list {
+.table tr[data-mark="inactive"] .code-list,
+.table tr[data-mark="overridden"] .code-list {
   text-decoration: line-through;
+}
+
+.zone-checklist {
+  display: grid;
+  gap: var(--space-1);
+  max-height: 15rem;
+  overflow-y: auto;
+  padding: var(--space-1) 0;
+}
+
+.group-order-list {
+  display: grid;
+  gap: var(--space-2);
+  list-style: none;
+}
+
+.group-order-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
 }
 
 .row-note {

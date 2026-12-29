@@ -10,6 +10,7 @@ export interface NavItem {
 
 export const navItems: readonly NavItem[] = [
   { label: "Zones", to: "/zones" },
+  { label: "Record groups", to: "/record-groups" },
   { label: "Accounts", to: "/users", administrator: true },
   { label: "Servers", to: "/servers", administrator: true },
   { label: "Logs", to: "/logs", administrator: true },

@@ -50,13 +50,14 @@ end of your session.
 | Sign in, change password | everybody | the first access requires a new password; when a session ends, the page asks for the password again and keeps what you typed, unless you choose another account |
 | Zones | everybody, only their zones | search, zone kind (`primary`, `secondary`, `catalog`, `secondary_catalog`), disabled state, DNSSEC state, inactive records; administrators create zones of any kind |
 | New reverse zone | administrators | creates the zones that cover a block such as `192.0.2.0/23`; explains the delegation of blocks smaller than /24 (RFC 2317) |
-| Records | everybody; editors change them | filter by name and type, view selector when the zone has named views, a form for each record type or text, record metadata (`disabled`, `comment`, `expires_at`, `auto_hints`, `sync_ptr`, `weights`), read-only notice on `secondary`/`catalog`/`secondary_catalog` zones, several changes saved together |
-| Views | everybody; editors change them | named views by IP network (CIDR) and country code, evaluation priority, `private` split-horizon toggle (ignores ECS), zone ECS opt-in status, GeoIP warning and links to each view's record overrides |
+| Records | everybody; editors change them | filter by name, type and origin (`All` / `Direct` / `Inherited`), **Show inherited** toggle (with graceful fallback for restricted tokens), view selector when the zone has named views, inherited badges (`Group: <name>`, `Template`, `Default view`, `Merged`, `Overridden`) and one-click **Override locally**, safe editing of merged direct records without materializing group values, a form for each record type or text, record metadata (`disabled`, `comment`, `expires_at`, `auto_hints`, `sync_ptr`, `weights`, `override_groups`), read-only notice on `secondary`/`catalog`/`secondary_catalog` zones, several changes saved together |
+| Views | everybody; editors change them | named views by IP network (CIDR) and country code, evaluation priority, `private` split-horizon toggle (ignores ECS), per-view ordered `record_groups` (up to 32) and `group_warnings`, zone ECS opt-in status, GeoIP warning and links to each view's record overrides |
 | DNSSEC | everybody; administrators change it | state, DS to copy, guided key change (including algorithm selection and conservative algorithm rollover across `ECDSAP256SHA256`, `ECDSAP384SHA384`, `ED25519`, `ED448`, `RSASHA256` and `RSASHA512`) and deactivation |
 | Transfers (`/zones/:zone/transfers`) | everybody; editors notify and manage catalog members; administrators configure transfers and resync | transfer status, `allow_transfer` / `also_notify` / `allow_notify` ACLs, primaries, `ZONEMD` validation, update forwarding, SOA timer bounds, Catalog Producer members/groups/`coo`, and `secondary_catalog` `group_profiles` |
 | History | everybody; editors compare and restore | who changed what and by which means, comparison with now, restoration of a set, a batch or the whole zone |
 | TSIG keys | editors of the zone | keys for DNS UPDATE and zone transfers, with optional `acme_only` preset or granular `rules` (name pattern and allowed record types); the secret appears once |
-| Settings of a zone | administrators | disabled state, query logging, ECS opt-in, `confine_to_zone`, `report_channel`, routing options (`alias_of`, `template`, `auto_ptr`), zone import/export/clone and deletion, which asks for the name of the zone |
+| Settings of a zone | administrators | disabled state, query logging, ECS opt-in, ordered `record_groups` (add, reorder, detach with optional materialization and `group_warnings`), `confine_to_zone`, `report_channel`, routing options (`alias_of`, `template`, `auto_ptr`), zone import/export/clone and deletion, which asks for the name of the zone |
+| Record groups (`/record-groups`, `/record-groups/:group`) | accounts with zone access; editors attach/detach on their editable zones; administrators create, edit, restore and delete | searchable list with record/zone counts and `Disabled`/`Allow apex NS` badges; group detail tabs **Records** (relative owners, `{{zone}}`/`{{zone_fqdn}}`, `merge`, metadata and dry-run impact preview), **Linked zones** (bulk attach and detach with `materialize`), **History** (diff and impact-previewed restore) and **Settings** (metadata and name-confirmed delete with `409 group_in_use` / `force`) |
 | Your account | everybody | password and API tokens (including optional `acme_only` preset or granular `rules`); a token appears once |
 | Accounts | administrators | accounts, roles by zone, password reset, deactivation |
 | Servers | administrators | state, delay, connection and warnings of each server; retirement |
@@ -217,9 +218,39 @@ in the server status banner.
 
 When a zone has named views (or when `?view=<name>` is in the address), the **Records** screen shows a **View**
 selector (`Default` plus every named view in priority order). Switching views asks before discarding any unsaved
-changes. Inside a named view, only overridden record sets are listed and saved (everything else, including `SOA` and
-managed DNSSEC records, is inherited from the Default view and cannot be overridden in the form). If `?view=` names a
-view that does not exist, the page offers to switch back to the Default view or open the **Views** tab.
+changes. Inside a named view, only overridden record sets are listed and saved by default (unless **Show inherited** is
+enabled or the view has attached record groups); `SOA` and managed DNSSEC records cannot be overridden in the form. If
+`?view=` names a view that does not exist, the page offers to switch back to the Default view or open the **Views** tab.
+
+### Managing record groups
+
+The **Record groups** screen (`/record-groups`) lists reusable Record Groups visible to accounts with zone access,
+showing record set counts, linked zone counts and `Disabled` / `Allow apex NS` badges. Administrators can create groups
+and open every tab of `/record-groups/:group`:
+
+- **Records**: edit relative record sets (`@`, `www`, `*`, `_dmarc`) in atomic batches using the same record form as
+  zones, with guidance for relative targets and `{{zone}}` / `{{zone_fqdn}}` placeholders, `Merge with higher-precedence
+  records` (`merge`, disabled on singleton types `CNAME`/`DNAME`/`SOA`), and full metadata (`disabled`, `comment`,
+  `expires_at`, `auto_hints`, `weights`). **Preview impact** simulates the batch (`dry_run=true`) before saving and
+  shows the total count of impacted zones and views together with per-zone composition warnings only for zones visible
+  to the account (`D-0067`).
+- **Linked zones**: inspect visible zones and named views attached to the group; editors and administrators can bulk
+  attach the group to multiple editable primary zones (with optional view and 0-based position) and bulk detach with the
+  **Materialize records into target zones** (`materialize=true`) option to copy effective records into direct zone
+  RRsets atomically.
+- **History**: inspect the timeline and restore a single set, a batch or an instant with dry-run impact preview.
+- **Settings** (administrators only): edit `description`, `disabled` and `allow_apex_ns` with optimistic concurrency
+  (`If-Match`), or delete the group by typing its exact name (with a `409 group_in_use` warning and explicit **Force
+  detach and delete** option when zones or views are still attached).
+
+Inside a zone's **Settings** (for primary non-alias zones) and **Views** screens, operators can attach, reorder
+(**Move up** / **Move down**) and detach `record_groups` (up to 32) and inspect `group_warnings`. On the zone's
+**Records** screen, **Show inherited** (`include_inherited=true`) displays direct and inherited records together with an
+**Origin** filter (`All`, `Direct`, `Inherited`), badges (`Group: <name>`, `Template`, `Default view`, `Merged`,
+`Overridden`, `Overrides groups`), graceful fallback when a restricted token cannot read inherited entries, safe editing
+of merged direct RRsets (fetching only the stored direct values via `GET /zones/{zone}/rrsets/{name}/{type}` so group
+records are never materialized accidentally), one-click **Override locally** to open a pre-filled local override form,
+and the **Override groups (block group merge)** option on direct record sets.
 
 ## Building the interface
 
@@ -262,7 +293,8 @@ together), with a data folder of its own that is deleted at the end: every scree
 an error flow (first access and password change, zones and deletion, reverse zones including partial overlap and
 classless blocks, records with dry-run validation and version conflicts, DNSSEC including `ip6.arpa` warnings and
 `lost_private` recovery, TSIG keys, views with GeoIP unavailable warnings, 412 edit conflicts and view-scoped record
-overrides, servers, history and restoration, per-zone and server query logging, logged queries
+overrides, record groups with dry-run impact previews, attachments, local overrides and `409 group_in_use` force
+deletion, servers, history and restoration, per-zone and server query logging, logged queries
 including `409 log_unavailable`, debug mode with version conflicts, audit and access logs, operational status warnings,
 accounts, permissions and API tokens), the role matrix for administrators, editors and viewers, two administrators
 changing the same account, changes undone while being saved, a change made right after another save before the list is

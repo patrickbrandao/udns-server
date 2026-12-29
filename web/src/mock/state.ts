@@ -6,6 +6,9 @@ import type {
   CatalogMember,
   Dnssec,
   DnssecKey,
+  GroupHistoryBatch,
+  GroupHistoryChange,
+  GroupRRset,
   HistoryChange,
   Origin,
   Permission,
@@ -38,6 +41,32 @@ export interface StoredSetMeta {
   expires_at?: string | null;
   auto_hints?: boolean;
   weights?: number[];
+  override_groups?: boolean;
+}
+
+export interface StoredGroupSet {
+  name: string;
+  type: string;
+  value: RRsetValue;
+  merge: boolean;
+  meta?: StoredSetMeta;
+  order: number;
+  version: string;
+  updated_at: string;
+  updated_by: string;
+}
+
+export interface StoredRecordGroup {
+  name: string;
+  description: string;
+  disabled: boolean;
+  allowApexNS: boolean;
+  created_at: string;
+  updated_at: string;
+  version: string;
+  content: string;
+  sets: Map<string, StoredGroupSet>;
+  history: GroupHistoryBatch[];
 }
 
 export interface StoredSet {
@@ -62,6 +91,7 @@ export interface StoredView {
   networks: string[];
   countries: string[];
   private: boolean;
+  recordGroups: string[];
   version: string;
   sets: Map<string, StoredSet>;
 }
@@ -76,6 +106,7 @@ export interface StoredZone {
   updated_at: string;
   sets: Map<string, StoredSet>;
   views: Map<string, StoredView>;
+  recordGroups: string[];
   history: Batch[];
   queryLog: Switch;
   ecsEnabled: boolean;
@@ -116,6 +147,7 @@ export interface State {
   session: string | null;
   failures: number;
   zones: Map<string, StoredZone>;
+  recordGroups: Map<string, StoredRecordGroup>;
   users: Map<string, StoredUser>;
   servers: Server[];
   audit: AuditEntry[];
@@ -264,6 +296,7 @@ export function viewSetIn(sets: Map<string, StoredSet>, set: StoredSet): RRset {
     ...(meta?.expires_at ? { expires_at: meta.expires_at } : {}),
     ...(meta?.auto_hints ? { auto_hints: true } : {}),
     ...(meta?.weights && meta.weights.length > 0 ? { weights: meta.weights } : {}),
+    ...(meta?.override_groups ? { override_groups: true } : {}),
     inactive_reason: supersededBy.length === 0 ? null : "superseded",
     version: set.version,
     updated_at: set.updated_at,
@@ -271,6 +304,123 @@ export function viewSetIn(sets: Map<string, StoredSet>, set: StoredSet): RRset {
     superseded_by: supersededBy,
     supersedes,
   };
+}
+
+/** A group RRset as the API shows it, with CNAME superseding rules inside the group. */
+export function viewGroupSetIn(sets: Map<string, StoredGroupSet>, set: StoredGroupSet): GroupRRset {
+  const peers = [...sets.values()].filter((s) => s.name === set.name);
+  const alias = peers.find((s) => s.type === "CNAME");
+  const others = peers.filter((s) => s.type !== "CNAME");
+  let supersededBy: string[] = [];
+  let supersedes: string[] = [];
+  if (alias !== undefined && others.length > 0) {
+    const aliasWins = alias.order > Math.max(...others.map((s) => s.order));
+    const otherTypes = others.map((s) => s.type).sort();
+    if (set.type === "CNAME") {
+      if (aliasWins) supersedes = otherTypes;
+      else supersededBy = otherTypes;
+    } else if (aliasWins) supersededBy = ["CNAME"];
+    else supersedes = ["CNAME"];
+  }
+  const meta = set.meta;
+  return {
+    name: set.name,
+    type: set.type,
+    ttl: set.value.ttl,
+    records: set.value.records,
+    merge: set.merge,
+    disabled: Boolean(meta?.disabled),
+    active: supersededBy.length === 0,
+    editable: true,
+    ...(meta?.comment ? { comment: meta.comment } : {}),
+    ...(meta?.expires_at ? { expires_at: meta.expires_at } : {}),
+    ...(meta?.auto_hints ? { auto_hints: true } : {}),
+    ...(meta?.weights && meta.weights.length > 0 ? { weights: meta.weights } : {}),
+    inactive_reason: supersededBy.length === 0 ? null : "superseded",
+    version: set.version,
+    updated_at: set.updated_at,
+    updated_by: set.updated_by,
+    superseded_by: supersededBy,
+    supersedes,
+  };
+}
+
+export interface StoredGroupChange {
+  name: string;
+  type: string;
+  value: RRsetValue | null;
+  merge?: boolean;
+  meta?: StoredSetMeta | undefined;
+}
+
+export function groupChangeOf(action: GroupHistoryChange["action"]): GroupHistoryChange {
+  return {
+    item: "record_group",
+    action,
+    name: null,
+    type: null,
+    before: null,
+    after: null,
+    applied: true,
+  };
+}
+
+export function groupChangeOfSet(
+  name: string,
+  type: string,
+  before: RRsetValue | null,
+  after: RRsetValue | null,
+  applied = true,
+): GroupHistoryChange {
+  const action = before === null ? "created" : after === null ? "deleted" : "changed";
+  return { item: "group_rrset", action, name, type, before, after, applied };
+}
+
+export function recordGroupHistory(
+  state: State,
+  group: StoredRecordGroup,
+  info: BatchInfo,
+  changes: GroupHistoryChange[],
+): GroupHistoryBatch {
+  const id = nextVersion(state);
+  const batch: GroupHistoryBatch = { id, ...info, changes };
+  group.history.unshift(batch);
+  group.content = id;
+  group.updated_at = info.time;
+  return batch;
+}
+
+export function applyGroupBatchState(
+  state: State,
+  group: StoredRecordGroup,
+  info: BatchInfo,
+  changes: StoredGroupChange[],
+): GroupHistoryBatch {
+  const items = changes.map((c) => {
+    const before = group.sets.get(setKey(c.name, c.type))?.value ?? null;
+    return groupChangeOfSet(c.name, c.type, before, c.value);
+  });
+  const batch = recordGroupHistory(state, group, info, items);
+  for (const { name, type, value, merge, meta } of changes) {
+    if (value === null) {
+      group.sets.delete(setKey(name, type));
+    } else {
+      const prev = group.sets.get(setKey(name, type));
+      const mergedMeta = meta ?? prev?.meta;
+      group.sets.set(setKey(name, type), {
+        name,
+        type,
+        value,
+        merge: merge ?? prev?.merge ?? false,
+        ...(mergedMeta !== undefined ? { meta: mergedMeta } : {}),
+        order: state.order,
+        version: batch.id,
+        updated_at: info.time,
+        updated_by: info.author,
+      });
+    }
+  }
+  return batch;
 }
 
 /** The sets of a zone as the API shows them, with the incompatibility rule of specs/008. */
@@ -296,6 +446,7 @@ export function newZone(
     updated_at: info.time,
     sets: new Map(),
     views: new Map(),
+    recordGroups: [],
     history: [],
     queryLog: { enabled: false, until: null },
     ecsEnabled: false,
@@ -522,6 +673,7 @@ function seedMainZone(state: State): void {
     networks: ["192.0.2.0/24"],
     countries: [],
     private: true,
+    recordGroups: [],
     version: internalVersion,
     sets: internalSets,
   });
@@ -802,12 +954,120 @@ function seedLogs(state: State): void {
   });
 }
 
+function seedRecordGroups(state: State): void {
+  const createdAt = isoAt(-15 * day);
+  const v1 = nextVersion(state);
+  const std: StoredRecordGroup = {
+    name: "std-site-01",
+    description: "Standard web hosting profile",
+    disabled: false,
+    allowApexNS: false,
+    created_at: createdAt,
+    updated_at: createdAt,
+    version: v1,
+    content: v1,
+    sets: new Map(),
+    history: [
+      {
+        id: v1,
+        time: createdAt,
+        author: "admin",
+        origin: "web",
+        server: "ns1",
+        changes: [groupChangeOf("created")],
+      },
+    ],
+  };
+  applyGroupBatchState(
+    state,
+    std,
+    { time: isoAt(-14 * day), author: "admin", origin: "web", server: "ns1" },
+    [
+      { name: "www", type: "A", value: { ttl: 300, records: ["192.0.2.50"] }, merge: false },
+      { name: "@", type: "MX", value: { ttl: 3600, records: ["10 mail"] }, merge: false },
+      {
+        name: "@",
+        type: "TXT",
+        value: { ttl: 3600, records: ['"v=spf1 include:_spf.{{zone}} ~all"'] },
+        merge: true,
+        meta: { comment: "Shared SPF record" },
+      },
+      {
+        name: "_dmarc",
+        type: "TXT",
+        value: {
+          ttl: 3600,
+          records: ['"v=DMARC1; p=quarantine; rua=mailto:dmarc@{{zone}}"'],
+        },
+        merge: false,
+      },
+    ],
+  );
+  applyGroupBatchState(
+    state,
+    std,
+    { time: isoAt(-2 * day), author: "admin", origin: "web", server: "ns1" },
+    [{ name: "www", type: "A", value: { ttl: 300, records: ["192.0.2.51"] }, merge: false }],
+  );
+  state.recordGroups.set(std.name, std);
+
+  const v2 = nextVersion(state);
+  const mail: StoredRecordGroup = {
+    name: "mail-common",
+    description: "Shared email verification TXT and CAA records",
+    disabled: false,
+    allowApexNS: false,
+    created_at: isoAt(-10 * day),
+    updated_at: isoAt(-10 * day),
+    version: v2,
+    content: v2,
+    sets: new Map(),
+    history: [
+      {
+        id: v2,
+        time: isoAt(-10 * day),
+        author: "admin",
+        origin: "web",
+        server: "ns1",
+        changes: [groupChangeOf("created")],
+      },
+    ],
+  };
+  applyGroupBatchState(
+    state,
+    mail,
+    { time: isoAt(-9 * day), author: "admin", origin: "web", server: "ns1" },
+    [
+      {
+        name: "@",
+        type: "TXT",
+        value: { ttl: 3600, records: ['"v=spf1 include:mail.example.net ~all"'] },
+        merge: true,
+      },
+      {
+        name: "@",
+        type: "CAA",
+        value: { ttl: 3600, records: ['0 issue "letsencrypt.org"'] },
+        merge: true,
+      },
+    ],
+  );
+  state.recordGroups.set(mail.name, mail);
+
+  // Attach std-site-01 to shop.example.com (visible to admin & editor) and tenant-001.example.net (admin only).
+  const shop = state.zones.get("shop.example.com");
+  if (shop) shop.recordGroups = ["std-site-01"];
+  const tenant1 = state.zones.get("tenant-001.example.net");
+  if (tenant1) tenant1.recordGroups = ["std-site-01"];
+}
+
 export function createState(): State {
   const state: State = {
     order: 0,
     session: null,
     failures: 0,
     zones: new Map(),
+    recordGroups: new Map(),
     users: new Map(),
     servers: [],
     audit: [],
@@ -818,6 +1078,7 @@ export function createState(): State {
   };
   seedMainZone(state);
   seedOtherZones(state);
+  seedRecordGroups(state);
   seedUsers(state);
   seedServers(state);
   seedLogs(state);

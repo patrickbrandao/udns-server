@@ -2,6 +2,7 @@ import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   api,
   ApiError,
+  currentRecordGroup,
   currentUser,
   currentView,
   currentZone,
@@ -11,6 +12,7 @@ import {
   setExpectedAccount,
   setSessionListener,
 } from "./client";
+import { problemMessage, problemMessages } from "./problem";
 import { plain, untrusted } from "../untrusted";
 import * as transportModule from "./transport";
 import type { NewToken, NewTsigKey } from "./types";
@@ -218,6 +220,57 @@ describe("an answer that is an error", () => {
     ]) {
       expect(currentZone(error)).toBeUndefined();
     }
+  });
+
+  it("has the record group as it is now, and reads Record Group problem codes", async () => {
+    const group = {
+      name: "std-site-01",
+      description: "Web",
+      disabled: false,
+      allow_apex_ns: false,
+      rrset_count: 3,
+      inactive_rrset_count: 0,
+      zone_count: 2,
+      created_at: "2026-12-13T10:00:00Z",
+      updated_at: "2026-12-13T10:00:00Z",
+      content_version: "v1",
+      version: "v2",
+    };
+    const refusal = (status: number, current: unknown, code = "version_conflict") =>
+      failure(status, JSON.stringify({ title: "Changed", code, current }));
+    expect(currentRecordGroup(await refusal(412, group))).toEqual(group);
+    expect(currentRecordGroup(await refusal(412, null))).toBeUndefined();
+    expect(currentRecordGroup(new Error("x"))).toBeUndefined();
+
+    for (const code of [
+      "group_in_use",
+      "duplicate_record_group",
+      "group_apex_ns_forbidden",
+      "group_merge_singleton",
+      "too_many_record_groups",
+    ] as const) {
+      expect(problemMessage(code)).toBe(problemMessages[code]);
+      expect(problemMessage(code)?.length).toBeGreaterThan(10);
+    }
+    const inUse = await failure(
+      409,
+      JSON.stringify({
+        title: "Conflict",
+        code: "group_in_use",
+        detail: "In use.",
+        zone_count: 2,
+        zones: [
+          { zone: "shop.example.com", view: null },
+          { zone: "example.net", view: "internal" },
+          { zone: 123, view: null },
+        ],
+      }),
+    );
+    expect(inUse.problem.zone_count).toBe(2);
+    expect(inUse.problem.zones).toEqual([
+      { zone: "shop.example.com", view: null },
+      { zone: "example.net", view: "internal" },
+    ]);
   });
 
   it.each([
@@ -679,5 +732,29 @@ describe("request timeouts and query export", () => {
     const csv = await api.exportQueries({ format: "csv", transport: "udp" });
     expect(csv).toContain("time,zone");
     expect(spy.mock.calls[1]?.[0]).toBe("/api/v1/query-log/export?format=csv&transport=udp");
+  });
+
+  it("fetches a single stored RRset with optional view via getRRset", async () => {
+    const spy = vi
+      .spyOn(transportModule, "transport")
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(set), {
+          status: 200,
+          headers: { "Content-Type": "application/json", ETag: '"7"' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(set), {
+          status: 200,
+          headers: { "Content-Type": "application/json", ETag: '"7"' },
+        }),
+      );
+    const direct = await api.getRRset("shop.example.com", "@", "TXT");
+    expect(direct.version).toBe("7");
+    expect(spy.mock.calls[0]?.[0]).toBe("/api/v1/zones/shop.example.com/rrsets/%40/TXT");
+    await api.getRRset("shop.example.com", "www", "A", "internal", new AbortController().signal);
+    expect(spy.mock.calls[1]?.[0]).toBe(
+      "/api/v1/zones/shop.example.com/rrsets/www/A?view=internal",
+    );
   });
 });

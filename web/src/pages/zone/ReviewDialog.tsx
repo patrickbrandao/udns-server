@@ -26,7 +26,7 @@ import {
 } from "./drafts";
 import { OnlyReads } from "./OnlyReads";
 
-function draftSignature(draft: Draft): string {
+export function draftSignature(draft: Draft): string {
   const version = draft.base?.version ?? "";
   const value =
     draft.value === null ? "delete" : `${String(draft.value.ttl)}:${keyOf(...draft.value.records)}`;
@@ -41,12 +41,12 @@ function draftSignature(draft: Draft): string {
   return `${draftKey(draft)}@${version}=${value}${meta}`;
 }
 
-function listSignature(drafts: Draft[]): string {
+export function listSignature(drafts: Draft[]): string {
   return drafts.map(draftSignature).join("\n");
 }
 
 /** Key of the draft in `sent` that `finding` is about, or undefined when it is about the whole zone. */
-function findingTarget(finding: Finding, sent: Draft[]): string | undefined {
+export function findingTarget(finding: Finding, sent: Draft[]): string | undefined {
   const byIndex = sent[finding.index ?? -1];
   if (byIndex !== undefined) return draftKey(byIndex);
   if (finding.name !== null && finding.type !== null) {
@@ -56,19 +56,22 @@ function findingTarget(finding: Finding, sent: Draft[]): string | undefined {
   return undefined;
 }
 
-function isValidationError(error: unknown): error is ApiError {
+export function isValidationError(error: unknown): error is ApiError {
   return (
     error instanceof ApiError &&
-    (isProblem(error.problem, "invalid_request") || isProblem(error.problem, "invalid_zone"))
+    (isProblem(error.problem, "invalid_request") ||
+      isProblem(error.problem, "invalid_zone") ||
+      isProblem(error.problem, "group_apex_ns_forbidden") ||
+      isProblem(error.problem, "group_merge_singleton"))
   );
 }
 
 /** Whether the API said which changes are in conflict: each one explains itself on the list. */
-function hasConflicts({ error }: SaveFailure): boolean {
+export function hasConflicts({ error }: SaveFailure): boolean {
   return error instanceof ApiError && (error.problem.conflicts ?? []).length > 0;
 }
 
-function titleOf({ error, unsure }: SaveFailure): string {
+export function titleOf({ error, unsure }: SaveFailure): string {
   if (mayBeDone(error)) return "The changes may have been saved";
   return unsure
     ? "Nothing was saved now, but the attempt before may have saved the changes"
@@ -108,13 +111,15 @@ export interface MetadataView {
   auto_hints?: boolean | undefined;
   sync_ptr?: boolean | undefined;
   weights?: number[] | null | undefined;
+  override_groups?: boolean | undefined;
+  merge?: boolean | undefined;
 }
 
 function hasText(text: AnyText | undefined): text is AnyText {
   return text !== undefined && raw(text) !== raw("");
 }
 
-function resolvedMetaOf(draft: Draft): MetadataView {
+export function resolvedMetaOf(draft: Draft): MetadataView {
   const { base, meta } = draft;
   const weights =
     meta?.weights !== undefined
@@ -129,12 +134,20 @@ function resolvedMetaOf(draft: Draft): MetadataView {
     auto_hints: meta?.auto_hints ?? Boolean(base?.auto_hints),
     sync_ptr: meta?.sync_ptr === true,
     weights,
+    override_groups: meta?.override_groups ?? Boolean(base?.override_groups),
+    merge: meta?.merge ?? Boolean(base?.merge),
   };
 }
 
-/** Displays active F10/F11 metadata on a single side (e.g. current value or conflict side). */
+/** Displays active F10/F11/F18 metadata on a single side (e.g. current value or conflict side). */
 export function MetadataSummary({ meta }: { meta: MetadataView }) {
   const items: ReactNode[] = [];
+  if (meta.merge === true) {
+    items.push(<li key="merge">Merge with higher-precedence records: on</li>);
+  }
+  if (meta.override_groups === true) {
+    items.push(<li key="override_groups">Override groups: on</li>);
+  }
   if (meta.disabled === true) {
     items.push(
       <li key="disabled">
@@ -169,8 +182,8 @@ export function MetadataSummary({ meta }: { meta: MetadataView }) {
   return <ul className="row-note">{items}</ul>;
 }
 
-/** Displays F10/F11 metadata changes (and active metadata) for a pending draft. */
-function MetadataDiff({ draft }: { draft: Draft }) {
+/** Displays F10/F11/F18 metadata changes (and active metadata) for a pending draft. */
+export function MetadataDiff({ draft }: { draft: Draft }) {
   const { base, value, meta } = draft;
   if (value === null) {
     return (
@@ -183,6 +196,34 @@ function MetadataDiff({ draft }: { draft: Draft }) {
     );
   }
   const items: ReactNode[] = [];
+  if (meta?.merge !== undefined) {
+    items.push(
+      <li key="merge">
+        Merge:{" "}
+        {base !== null
+          ? `${base.merge ? "on" : "off"} → ${meta.merge ? "on" : "off"}`
+          : meta.merge
+            ? "on"
+            : "off"}
+      </li>,
+    );
+  } else if (base?.merge === true) {
+    items.push(<li key="merge">Merge: on</li>);
+  }
+  if (meta?.override_groups !== undefined) {
+    items.push(
+      <li key="override_groups">
+        Override groups:{" "}
+        {base !== null
+          ? `${base.override_groups ? "on" : "off"} → ${meta.override_groups ? "on" : "off"}`
+          : meta.override_groups
+            ? "on"
+            : "off"}
+      </li>,
+    );
+  } else if (base?.override_groups === true) {
+    items.push(<li key="override_groups">Override groups: on</li>);
+  }
   if (meta?.disabled !== undefined) {
     items.push(
       <li key="disabled">

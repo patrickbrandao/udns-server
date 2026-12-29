@@ -7,6 +7,28 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Added
 
+- **Add Record Groups Web UI and Zone/Views integration (`web/`, `docs/web-interface.md`):**
+  (1) extended `web/src/api` (`client.ts`, `shapes.ts`, `problem.ts`, `types.ts`) with full support for all 14
+  `/record-groups*` endpoints, `getRRset` (`GET /zones/{zone}/rrsets/{name}/{type}`), `include_inherited` on `rrsets`,
+  `override_groups` on `putRRset`/`saveBatch`, `record_groups` on zones and views, `GroupInUseProblem`
+  (`zone_count`/`zones`) parsing, and English messages for the 5 Record Group problem codes (`group_in_use`,
+  `duplicate_record_group`, `group_apex_ns_forbidden`, `group_merge_singleton`, `too_many_record_groups`);
+  (2) added the **Record groups** navigation entry (`/record-groups`) with searchable list, record/zone counts,
+  `Disabled`/`Allow apex NS` badges, and administrator-only creation, plus `/record-groups/:group` tabs **Records**
+  (relative owners, `{{zone}}`/`{{zone_fqdn}}` hints, `merge` flag disabled on `CNAME`/`DNAME`/`SOA`, full metadata,
+  `dry_run` impact preview with `impacted_zones_count` and visible zone warnings, and `412` conflict resolution),
+  **Linked zones** (D-0067 tenant-filtered list, server-side zone search and bulk `attach` with optional view/position,
+  and bulk `detach` with `materialize: true`), **History** (timeline, diff, and impact-previewed restore), and
+  **Settings** (concurrent-safe `useEdits` metadata updates and exact-name deletion handling `409 group_in_use` with
+  explicit `Force detach and delete`);
+  (3) integrated Record Groups into Zone **Settings** (add, reorder, detach with materialization, and `group_warnings`),
+  **Views** (display/edit/reorder per-view `record_groups` up to 32 and `group_warnings`), and **Records**
+  (`Show inherited` toggle with graceful `403` fallback, `Origin` filter `All`/`Direct`/`Inherited`, XSS/Bidi-safe
+  `<Data />` provenance badges `Group: <name>`/`Template`/`Default view`/`Merged`/`Overridden`/`Overrides groups`,
+  safe editing of merged direct RRsets without materializing group values, one-click **Override locally**, and
+  `override_groups` in `RecordDialog`);
+  (4) updated the simulated server (`web/src/mock/`), Vitest unit/accessibility/XSS/contract tests, and Google Chrome
+  E2E suites (`web/scripts/browser/` including real-server and simulated light/dark 360px/1280px runs) (task `114`).
 - **Add F18 Record Groups E2E verification (`make groups`), MCP 23-tool E2E suite, and schema-10 crash parity (`test/groups`, `scripts/check-groups.sh`, `test/mcp`, `test/crash`, `Makefile`, `docs/development.md`):**
   (1) added the `make groups` (`CHECK_FULL_STEPS`) Docker E2E suite proving `std-site-01` across 200 zones (20
   DNSSEC-signed across `NSEC3` and `NSEC` plus 180 unsigned) in a 3-node synchronized P2P cluster (1 CPU / 256 MB

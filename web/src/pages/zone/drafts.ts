@@ -1,12 +1,20 @@
 import { useMemo, useRef, useState } from "react";
 import { ApiError, mayBeDone } from "../../api/client";
-import type { Change, Conflict, EditResult, RRset, RRsetValue } from "../../api/types";
+import type {
+  Change,
+  Conflict,
+  EditResult,
+  GroupChange,
+  GroupEditResult,
+  RRset,
+  RRsetValue,
+} from "../../api/types";
 import { ipBytesKey, parseIPRecord } from "../../dns/ip";
 import { compareNames } from "../../dns/names";
 import { moment } from "../../hooks/moment";
 import { keyOf, raw, untrusted, type AnyText, type Untrusted } from "../../untrusted";
 
-/** Optional F10/F11 metadata changes carried by a pending record draft. */
+/** Optional F10/F11/F18 metadata changes carried by a pending record draft. */
 export interface DraftMeta {
   disabled?: boolean;
   comment?: AnyText;
@@ -14,6 +22,8 @@ export interface DraftMeta {
   auto_hints?: boolean;
   sync_ptr?: boolean;
   weights?: number[] | null;
+  override_groups?: boolean;
+  merge?: boolean;
 }
 
 /** A change to a record set that was not sent yet. */
@@ -66,6 +76,13 @@ function sameMetaFields(base: RRset | null, meta: DraftMeta | undefined): boolea
   }
   if (meta.expires_at !== undefined && meta.expires_at !== (base?.expires_at ?? null)) return false;
   if (meta.auto_hints !== undefined && meta.auto_hints !== Boolean(base?.auto_hints)) return false;
+  if (
+    meta.override_groups !== undefined &&
+    meta.override_groups !== Boolean(base?.override_groups)
+  ) {
+    return false;
+  }
+  if (meta.merge !== undefined && meta.merge !== Boolean(base?.merge)) return false;
   return true;
 }
 
@@ -82,6 +99,8 @@ interface ResolvedMeta {
   auto_hints: boolean;
   sync_ptr: boolean;
   weights: number[] | null;
+  override_groups: boolean;
+  merge: boolean;
 }
 
 function resolvedMeta(base: RRset | null, meta: DraftMeta | undefined): ResolvedMeta {
@@ -99,6 +118,8 @@ function resolvedMeta(base: RRset | null, meta: DraftMeta | undefined): Resolved
     auto_hints: meta?.auto_hints ?? Boolean(base?.auto_hints),
     sync_ptr: meta?.sync_ptr === true,
     weights,
+    override_groups: meta?.override_groups ?? Boolean(base?.override_groups),
+    merge: meta?.merge ?? Boolean(base?.merge),
   };
 }
 
@@ -113,6 +134,10 @@ function diffMeta(
   if (target.expires_at !== (base?.expires_at ?? null)) m.expires_at = target.expires_at;
   if (target.auto_hints !== Boolean(base?.auto_hints)) m.auto_hints = target.auto_hints;
   if (target.sync_ptr) m.sync_ptr = true;
+  if (target.override_groups !== Boolean(base?.override_groups)) {
+    m.override_groups = target.override_groups;
+  }
+  if (target.merge !== Boolean(base?.merge)) m.merge = target.merge;
   const recordsDiffer =
     base?.records.length !== value.records.length ||
     base.records.some((r, i) => r !== value.records[i]);
@@ -129,6 +154,8 @@ function sameResolvedMeta(a: ResolvedMeta, b: ResolvedMeta): boolean {
     a.expires_at === b.expires_at &&
     a.auto_hints === b.auto_hints &&
     a.sync_ptr === b.sync_ptr &&
+    a.override_groups === b.override_groups &&
+    a.merge === b.merge &&
     sameWeights(a.weights, b.weights)
   );
 }
@@ -270,6 +297,7 @@ export function toChange({ name, type, base, value, meta }: Draft): Change {
       ...(meta?.auto_hints !== undefined ? { auto_hints: meta.auto_hints } : {}),
       ...(meta?.sync_ptr === true ? { sync_ptr: true } : {}),
       ...(meta?.weights !== undefined ? { weights: meta.weights } : {}),
+      ...(meta?.override_groups !== undefined ? { override_groups: meta.override_groups } : {}),
     };
   }
   return {
@@ -280,10 +308,35 @@ export function toChange({ name, type, base, value, meta }: Draft): Change {
   };
 }
 
+export function toGroupChange({ name, type, base, value, meta }: Draft): GroupChange {
+  const set = { name: raw(name), type };
+  if (value !== null) {
+    const { ttl, records } = value;
+    return {
+      op: "put",
+      ...set,
+      version: base?.version ?? null,
+      ttl,
+      records: records.map(raw),
+      ...(meta?.merge !== undefined ? { merge: meta.merge } : {}),
+      ...(meta?.disabled !== undefined ? { disabled: meta.disabled } : {}),
+      ...(meta?.comment !== undefined ? { comment: raw(meta.comment) } : {}),
+      ...(meta?.expires_at !== undefined ? { expires_at: meta.expires_at } : {}),
+      ...(meta?.auto_hints !== undefined ? { auto_hints: meta.auto_hints } : {}),
+      ...(meta?.weights !== undefined ? { weights: meta.weights } : {}),
+    };
+  }
+  return {
+    op: "delete",
+    ...set,
+    version: base?.version ?? noVersion,
+  };
+}
+
 /** The set as it is after a save that had the change `sent`, or null when it was deleted. */
 export function setAfter(
   { name, type, base, value, meta }: Draft,
-  result: EditResult,
+  result: Pick<EditResult | GroupEditResult, "batch" | "changes">,
 ): RRset | null {
   const change = result.changes.find((c) => raw(c.name ?? "") === raw(name) && c.type === type);
   // The set already had this value: its version is still the one that was read.
@@ -302,6 +355,8 @@ export function setAfter(
       : base?.comment;
   const nextExpiresAt = meta?.expires_at !== undefined ? meta.expires_at : base?.expires_at;
   const nextAutoHints = meta?.auto_hints ?? base?.auto_hints;
+  const nextOverrideGroups = meta?.override_groups ?? base?.override_groups;
+  const nextMerge = meta?.merge ?? base?.merge;
   const rawWeights =
     meta?.weights !== undefined
       ? meta.weights && meta.weights.length > 0
@@ -335,6 +390,10 @@ export function setAfter(
   else delete out.expires_at;
   if (nextAutoHints !== undefined) out.auto_hints = nextAutoHints;
   else delete out.auto_hints;
+  if (nextOverrideGroups !== undefined) out.override_groups = nextOverrideGroups;
+  else delete out.override_groups;
+  if (nextMerge !== undefined) out.merge = nextMerge;
+  else delete out.merge;
   if (nextWeights !== undefined) out.weights = nextWeights;
   else delete out.weights;
   return out;
@@ -423,7 +482,13 @@ export interface Drafts {
    * what is not there anymore would undo what was saved. `shows` says whether the list would have a
    * set that is not on it, and `whole` whether it is all of it.
    */
-  current: (sets: RRset[], at: number, shows: (set: RRset) => boolean, whole: boolean) => RRset[];
+  current: (
+    sets: RRset[],
+    at: number,
+    shows: (set: RRset) => boolean,
+    whole: boolean,
+    isDirect?: (set: RRset) => boolean,
+  ) => RRset[];
   /** Changes when something was saved: the lists are read again. */
   saves: number;
   get: (key: string) => Draft | undefined;
@@ -607,10 +672,15 @@ function fail(previous: Pending, sent: Draft[], error: unknown, at: number): Pen
 
 /** See `Drafts.current`. */
 function current(known: Pending["known"], ...args: Parameters<Drafts["current"]>): RRset[] {
-  const [sets, at, shows, whole] = args;
+  const [sets, at, shows, whole, isDirect] = args;
   const newer = new Map([...known].filter(([, each]) => each.at > at));
   if (newer.size === 0) return sets;
   const list = sets.flatMap((set) => {
+    const own =
+      isDirect !== undefined
+        ? isDirect(set)
+        : set.overridden !== true && (set.origin === undefined || set.origin === "direct");
+    if (!own) return [set];
     const key = draftKey(set);
     const found = newer.get(key);
     newer.delete(key);

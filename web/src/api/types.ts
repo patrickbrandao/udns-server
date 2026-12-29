@@ -5,7 +5,15 @@
  */
 
 import type { Sent, Untrusted } from "../untrusted";
-import type { Conflict, DeleteChange, Finding, PutChange } from "./contract";
+import type {
+  Conflict,
+  DeleteChange,
+  Finding,
+  GroupDeleteChange,
+  GroupInUseZoneRef,
+  GroupPutChange,
+  PutChange,
+} from "./contract";
 
 export type * from "./contract";
 export type { Sent } from "../untrusted";
@@ -48,6 +56,9 @@ export interface Page<T> {
 /** One change of a batch. */
 export type Change = PutChange | DeleteChange;
 
+/** One change of a Record Group batch. */
+export type GroupChange = GroupPutChange | GroupDeleteChange;
+
 /**
  * An error as it could be read. It may come from who is in the middle, or have been made here, so
  * it has less than the one of the contract, and its code may be another one.
@@ -67,4 +78,8 @@ export interface Problem {
   current?: unknown;
   /** 409 `dnssec_waiting`: when the action applies, or null while the wait has not begun. */
   available_at?: string | null;
+  /** 409 `group_in_use`: total number of linked zones and named views. */
+  zone_count?: number;
+  /** 409 `group_in_use`: linked zones and named views visible to the caller. */
+  zones?: GroupInUseZoneRef[];
 }

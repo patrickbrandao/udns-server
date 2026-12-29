@@ -27,7 +27,8 @@ const restricted = {
   settings: /^(Settings|Change it)$/,
   "create zones": /^(New zone|New reverse zone|Create (the first one|zone|\d+ zones|only .+))$/,
   "delete the zone": /^Delete zone…$/,
-  "change records": /^(Add record set|(Edit|Delete|Select) \S+ [A-Z0-9]+)$/,
+  "change records":
+    /^(Add record set|(Edit|Delete|Select) \S+ [A-Z0-9]+|Override locally \S+ [A-Z0-9]+)$/,
   "restore records": /^(Undo this batch|Restore|Compare with now) /,
   "change TSIG keys": /^(New key|Delete [a-z0-9-]+)$/,
   "change views": /^(New view|(Edit|Delete) view [a-z0-9][a-z0-9_-]*)$/,
@@ -39,7 +40,12 @@ const restricted = {
   "change transfers":
     /^(Resync now|Add (transfer rule|NOTIFY target|primary|NOTIFY rule|group profile)|Remove (transfer rule|NOTIFY target|primary|NOTIFY rule|group profile) \d+|Rule \d+ (TCP|XoT|XoQ)|Notify zone NS records|Enable DNS UPDATE forwarding|Require TSIG|Save transfer configuration|Add member|Update COO|Remove member .+)$/,
   "change zone settings":
-    /^(Enable zone|Disable zone|Turn ECS (on|off)|Save routing options|Enable dynamic Auto-PTR synthesis.*|Save protocol options|Export BIND zone file|Overwrite existing non-apex records|Validate import \(dry run\)|Import records|Clone zone|Resync now)$/,
+    /^(Enable zone|Disable zone|Turn ECS (on|off)|Save routing options|Enable dynamic Auto-PTR synthesis.*|Save protocol options|Export BIND zone file|Overwrite existing non-apex records|Validate import \(dry run\)|Import records|Clone zone|Resync now|Add group|Save record groups|Move (up|down) [a-z0-9][a-z0-9_-]*|Detach [a-z0-9][a-z0-9_-]*|Remove [a-z0-9][a-z0-9_-]*)$/,
+  "manage record groups": /^(New record group|Delete record group…)$/,
+  "attach record groups":
+    /^(Attach to zones|(Select|Detach) [a-z0-9-]+(\.[a-z0-9-]+)+( \([a-z0-9_-]+\))?)$/,
+  "change record group settings":
+    /^(Disable record group|Allow apex NS records \(@ NS\)|Save settings)$/,
   "change accounts":
     /^(New account|Save|Administrator|Give access|Make (editor|viewer) in .+|Remove access to .+|Reset password…|Deactivate|Activate|Delete account…)$/,
   "change the group": /^(Read again|Retire .+)$/,
@@ -47,17 +53,17 @@ const restricted = {
 
 /** Controls for whoever sees the page: reading, moving around and the own account. */
 const free = [
-  /^(udns-server|Zones|Sign in|Sign out|Cancel|Your account, \w+|Go to the zones)$/,
-  /^(Records|Views|DNSSEC|Transfers|History)$/,
+  /^(udns-server|Zones|Record groups|Sign in|Sign out|Cancel|Your account, \w+|Go to the zones|Go to record groups)$/,
+  /^(Records|Views|DNSSEC|Transfers|History|Linked zones)$/,
   /^Records in [a-z0-9][a-z0-9_-]*$/,
-  /^(Manage views|Switch to Default view)$/,
+  /^(Manage views|Switch to Default view|Show inherited)$/,
   /^(Load more|Show all \d+|Show (?:it|them)|Only inactive \(\d+\)|Copy .+)$/,
   /^(Show|Hide) \d+ changes? of .+$/,
   /^(Change password|change it here|New token|Revoke .+)$/,
   // A zone in a list, which always has a dot: a single word may be an action without a rule.
   /^[a-z0-9-]+(\.[a-z0-9-]+)+$/,
-  // An account in a list, by the names of src/mock/state.ts.
-  /^(admin|editor|viewer|newcomer|former)$/,
+  // Seeded accounts and record groups of src/mock/state.ts.
+  /^(admin|editor|viewer|newcomer|former|std-site-01|mail-common)$/,
 ];
 
 /** The groups of `restricted` that a control belongs to, or undefined when it has no rule. */
@@ -132,6 +138,32 @@ export const rules = {
       "delete the zone",
     ]),
   },
+  "/record-groups": {
+    heading: "Record groups",
+    ...everybody([]),
+    administrator: ["manage record groups"],
+  },
+  "/record-groups/:group": {
+    heading: "std-site-01 Records",
+    ...everybody([]),
+    administrator: ["change records"],
+  },
+  "/record-groups/:group/zones": {
+    heading: "std-site-01 Linked zones",
+    administrator: ["attach record groups"],
+    editor: ["attach record groups"],
+    reader: [],
+    "editor of another zone": ["attach record groups"],
+  },
+  "/record-groups/:group/history": {
+    heading: "std-site-01 History",
+    ...everybody([]),
+    administrator: ["restore records"],
+  },
+  "/record-groups/:group/settings": {
+    heading: "std-site-01 Settings",
+    ...administratorOnly(["change record group settings", "manage record groups"]),
+  },
   "/account": { heading: "Your account", ...everybody([]) },
   "/password": { heading: "Change password", bare: true, ...everybody([]) },
   "/users": { heading: "Accounts", ...administratorOnly(["change accounts"]) },
@@ -168,6 +200,7 @@ export const states = [
     can: ["turn logs on and off", "change zone settings", "send notify", "delete the zone"],
   },
   { path: "/zones/nothing.example", heading: "Zone not found", can: [] },
+  { path: "/record-groups/no-such-group", heading: "Record group not found", can: [] },
   { path: "/users/admin", heading: "Account admin", can: ["change accounts"] },
   { path: "/users/nobody", heading: "Account not found", can: [] },
   { as: "editor", path: "/zones/shop.example.com", can: ["change records"] },
@@ -181,12 +214,17 @@ export const states = [
 
 /** Address to open for a route: every parameter has data that exists. */
 export function addressOf(route, zone) {
-  return route.replace(":zone", zone).replace(":user", "editor").replace("*", "no/such");
+  return route
+    .replace(":zone", zone)
+    .replace(":group", "std-site-01")
+    .replace(":user", "editor")
+    .replace("*", "no/such");
 }
 
 /** Every address that a person opens, in order, with what must be there. */
 export function visits(name, routes) {
   const { zone, menu, tabs } = people[name];
+  const groupTabs = name === "administrator" ? ["settings"] : [];
   const list = [];
   for (const route of routes) {
     const rule = rules[route];
@@ -198,14 +236,24 @@ export function visits(name, routes) {
       list.push({
         path,
         heading: rule.heading.replace("{zone}", zone),
-        can: [...can, ...(rule.bare ? [] : menu), ...(route.includes(":zone") ? tabs : [])],
+        can: [
+          ...can,
+          ...(rule.bare ? [] : menu),
+          ...(route.includes(":zone") ? tabs : []),
+          ...(route.includes(":group") ? groupTabs : []),
+        ],
       });
     }
   }
   for (const { as, path, heading, can } of states) {
     if (as !== name) continue;
     const inZone = path.startsWith("/zones/") && !heading.endsWith("not found");
-    list.push({ path, heading, can: [...can, ...menu, ...(inZone ? tabs : [])] });
+    const inGroup = path.startsWith("/record-groups/") && !heading.endsWith("not found");
+    list.push({
+      path,
+      heading,
+      can: [...can, ...menu, ...(inZone ? tabs : []), ...(inGroup ? groupTabs : [])],
+    });
   }
   const last = ({ path }) => (path === "/sign-out" ? 1 : 0);
   return list.sort((a, b) => last(a) - last(b));

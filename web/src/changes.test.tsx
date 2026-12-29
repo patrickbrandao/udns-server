@@ -274,6 +274,64 @@ const changes: Record<string, Change> = {
     button: "Turn debug mode on",
     works: "Turned debug mode on.",
   },
+  "a record group": {
+    operation: "createRecordGroup",
+    path: "/record-groups",
+    ...dialog("New record group", { Name: "web-shared", Description: "Shared web records" }),
+    button: "Create record group",
+    works: /^Record group web-shared created/,
+    again: "A record group with this name already exists.",
+  },
+  "record group settings": {
+    operation: "updateRecordGroup",
+    path: "/record-groups/std-site-01/settings",
+    ...page({ Description: "Updated profile description" }),
+    button: "Save settings",
+    works: "Record group settings saved.",
+  },
+  "the deletion of a record group": {
+    operation: "deleteRecordGroup",
+    path: "/record-groups/mail-common/settings",
+    ...dialog("Delete record group…", { "Type mail-common to confirm": "mail-common" }),
+    button: "Delete record group",
+    works: /^Record group mail-common deleted/,
+  },
+  "group records, from the bar": {
+    operation: "applyGroupBatch",
+    path: "/record-groups/std-site-01",
+    open: async (user) => {
+      await press(user, "Delete www A");
+      return screen;
+    },
+    button: /^Save (changes|1 change)$/,
+    works: "1 change saved.",
+    again: "The change was already saved.",
+  },
+  "attaching a record group": {
+    operation: "attachRecordGroup",
+    path: "/record-groups/mail-common/zones",
+    open: async (user) => {
+      await press(user, "Attach to zones");
+      const scope = await inDialog();
+      await user.click(await scope.findByLabelText("example.net"));
+      return scope;
+    },
+    button: "Attach to zone",
+    works: "Attached record group to 1 target.",
+    again: /already attached/,
+  },
+  "a group restoration": {
+    operation: "restoreGroup",
+    path: "/record-groups/std-site-01/history",
+    open: async (user) => {
+      const [show] = await screen.findAllByRole("button", { name: /^Show \d+ change/ });
+      await user.click(show as Element);
+      await press(user, /^Restore the previous value of www A/);
+      return inDialog();
+    },
+    button: "Restore 1 set",
+    works: "Restored as a new change.",
+  },
   "a password": {
     operation: "changePassword",
     path: "/password",
@@ -290,7 +348,15 @@ const changes: Record<string, Change> = {
 
 /** What changes nothing of the zones or of the accounts. */
 const others = [
-  ...["login", "logout", "me", "status", "zones", "zonesLogging", "zone", "rrsets", "history"],
+  ...["login", "logout", "me", "status", "zones", "zonesLogging", "zone", "rrsets", "getRRset"],
+  ...["putRRset", "history", "listRecordGroups", "getRecordGroup", "listGroupRRsets"],
+  ...[
+    "putGroupRRset",
+    "deleteGroupRRset",
+    "listGroupZones",
+    "detachRecordGroup",
+    "listGroupHistory",
+  ],
   ...["listViews", "getView", "transferStatus", "catalogMembers", "importZone", "exportZone"],
   ...["setZoneTransfer", "resyncZone", "notifyZone", "addCatalogMember", "deleteCatalogMember"],
   ...["planBatch", "planRestore", "dnssec", "tsigKeys", "tokens", "users", "user", "permissions"],
@@ -315,7 +381,10 @@ async function start({ path, open }: Change) {
 
 /** The button, where it is now: the review of the records opens after the first attempt. */
 async function pressIn(user: UserEvent, scope: Scope, { button, operation }: Change) {
-  const at = operation === "saveBatch" && screen.queryByRole("dialog") ? await inDialog() : scope;
+  const at =
+    (operation === "saveBatch" || operation === "applyGroupBatch") && screen.queryByRole("dialog")
+      ? await inDialog()
+      : scope;
   await press(user, button, at);
 }
 

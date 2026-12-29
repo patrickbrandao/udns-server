@@ -20,6 +20,7 @@ const codes = new Set(
     "id version content_version batch next_cursor superseded_by supersedes role state code type kind",
     "item action inactive_reason origin ip method field algorithm",
     "dnssec denial next_denial next_step allowed_actions use digest dnskey record",
+    "record_groups source_group merged_from group view",
   ].flatMap((names) => names.split(" ")),
 );
 
@@ -28,8 +29,9 @@ function poison(value: unknown, key = ""): unknown {
   if (typeof value === "object" && value !== null) {
     return Object.fromEntries(
       Object.entries(value).map(([k, v]) => {
-        // A TSIG key has the label that somebody chose, of few letters, and its name in DNS.
-        const label = k === "name" && "key_name" in value;
+        // A TSIG key, named view, or record group identifier is ASCII-only in the contract.
+        const label =
+          k === "name" && ("key_name" in value || "allow_apex_ns" in value || "networks" in value);
         return [k, label ? v : poison(v, k)];
       }),
     );
@@ -113,6 +115,11 @@ describe("data is shown as text, never as HTML", () => {
     ["/zones/example.org/dnssec", 2],
     ["/zones/example.net/history", 20],
     ["/zones/example.net/tsig-keys", 4],
+    ["/record-groups", 2],
+    ["/record-groups/std-site-01", 4],
+    ["/record-groups/std-site-01/zones", 2],
+    ["/record-groups/std-site-01/history", 6],
+    ["/record-groups/std-site-01/settings", 1],
     ["/account", 2],
     ["/users", 8],
     ["/users/editor", 4],

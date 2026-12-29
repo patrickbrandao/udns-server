@@ -98,7 +98,15 @@ type TextAreaProps = FieldProps &
     onChange: (value: string) => void;
   };
 
-export function TextAreaField({ label, hint, error, value, onChange, ...input }: TextAreaProps) {
+export function TextAreaField({
+  label,
+  hint,
+  error,
+  value,
+  onChange,
+  onFocus,
+  ...input
+}: TextAreaProps) {
   return (
     <Frame label={label} hint={hint} error={error} value={value}>
       {(ids) => (
@@ -109,6 +117,12 @@ export function TextAreaField({ label, hint, error, value, onChange, ...input }:
           {...ids}
           className="input input-code"
           value={value}
+          onFocus={(e) => {
+            if (typeof e.currentTarget.scrollIntoView === "function") {
+              e.currentTarget.scrollIntoView({ block: "nearest" });
+            }
+            onFocus?.(e);
+          }}
           onChange={(e) => {
             onChange(e.target.value);
           }}

@@ -1,6 +1,7 @@
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router";
-import { api, ApiError, isStale, mayBeDone } from "../../api/client";
+import { api, ApiError, errorMessage, isStale, mayBeDone } from "../../api/client";
+import { isProblem } from "../../api/problem";
 import type { RRset } from "../../api/types";
 import { displayName } from "../../dns/names";
 import {
@@ -16,7 +17,7 @@ import { useResource } from "../../hooks/useResource";
 import { PagesView } from "../../ui/Async";
 import { Badge } from "../../ui/Badge";
 import { Button } from "../../ui/Button";
-import { Data } from "../../ui/Data";
+import { Data, DataList } from "../../ui/Data";
 import { Dialog } from "../../ui/Dialog";
 import { Diff } from "../../ui/Diff";
 import { Checkbox, SelectField, TextField } from "../../ui/fields";
@@ -28,12 +29,13 @@ import { SearchField } from "../../ui/SearchField";
 import { useUnsaved } from "../../ui/unsaved";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { Time } from "../../ui/Timestamp";
-import { keyOf, plain, raw, type Untrusted } from "../../untrusted";
+import { keyOf, plain, raw, type AnyText, type Untrusted } from "../../untrusted";
+import { GroupWarningsNotice } from "../groups/GroupWarningsNotice";
 import { useZone } from "./context";
 import { alreadyThere, draftKey, openConflict, setAfter, toChange, type Draft } from "./drafts";
 import { OnlyReads } from "./OnlyReads";
 import { zonePath } from "./path";
-import { RecordDialog } from "./RecordDialog";
+import { RecordDialog, type OverrideSeed } from "./RecordDialog";
 import { ChangeBadge, reactivated, ReviewDialog } from "./ReviewDialog";
 
 /** Whether the API accepts deleting the set: a zone always keeps its SOA and NS records. */
@@ -59,34 +61,78 @@ const deletion = (set: RRset, draft: Draft | undefined): Draft => ({
 
 const CUSTOM_FILTER_TYPE = "__custom__";
 
+function rowKeyOf(set: RRset, ownDirect: boolean): string {
+  const key = draftKey(set);
+  if (ownDirect) return key;
+  return `${key}:${set.origin ?? "default"}:${set.source_group ?? ""}:${set.overridden ? "1" : "0"}`;
+}
+
+/** Fetches the keys of record sets stored directly in a named view (excluding Default-view fallbacks). */
+async function fetchViewDirectKeys(
+  zone: Untrusted,
+  view: string,
+  signal: AbortSignal,
+): Promise<ReadonlySet<string>> {
+  const keys = new Set<string>();
+  let cursor: string | null = null;
+  for (let page = 0; page < 100; page++) {
+    const res = await api.rrsets(zone, { view, includeInherited: false }, cursor, signal);
+    for (const item of res.items) {
+      keys.add(draftKey(item));
+    }
+    if (res.next_cursor === null) break;
+    cursor = res.next_cursor;
+  }
+  return keys;
+}
+
 /** Records of a zone, with filters. Changes wait on the screen and are saved as one batch. */
 export function RecordsPage() {
   const { zone, reload, drafts, draftView, syncView, discardDrafts, canEdit } = useZone();
   const notify = useNotify();
   const [params, setParams] = useSearchParams();
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
-  const [editing, setEditing] = useState<{ draft: Draft | undefined }>();
+  const [editing, setEditing] = useState<{
+    draft: Draft | undefined;
+    overrideSeed?: OverrideSeed | undefined;
+    mergedFrom?: readonly AnyText[] | undefined;
+  }>();
+  const [loadingEditKey, setLoadingEditKey] = useState<string>();
+  const [editLoadError, setEditLoadError] = useState<unknown>();
+  const editFetchRef = useRef<AbortController | null>(null);
   const [reviewing, setReviewing] = useState(false);
   const [bulkTtl, setBulkTtl] = useState(false);
   const [customFilterOpen, setCustomFilterOpen] = useState(false);
   const [customFilterValue, setCustomFilterValue] = useState("");
   const [customFilterError, setCustomFilterError] = useState<string>();
+  const [inheritedFallback, setInheritedFallback] = useState(false);
   const view = (params.get("view") ?? "").trim();
   const [shownView, setShownView] = useState(view);
   if (shownView !== view) {
     setShownView(view);
     setSelected(new Set());
     setEditing(undefined);
+    setLoadingEditKey(undefined);
+    setEditLoadError(undefined);
     setReviewing(false);
     setBulkTtl(false);
     setCustomFilterOpen(false);
     setCustomFilterValue("");
     setCustomFilterError(undefined);
+    setInheritedFallback(false);
   }
+  useEffect(() => {
+    return () => {
+      editFetchRef.current?.abort();
+      editFetchRef.current = null;
+    };
+  }, [view]);
   const namedView = view !== "";
   const name = (params.get("name") ?? "").trim();
   const type = canonicalType(params.get("type") ?? "");
   const inactive = params.get("inactive") === "true";
+  const inheritedParam = params.get("inherited");
+  const originParam = params.get("origin") ?? "";
 
   const viewsResource = useResource(`views/${keyOf(zone.name)}`, (signal) =>
     api.listViews(zone.name, signal),
@@ -97,6 +143,16 @@ export function RecordsPage() {
       )
     : [];
   const activeViewInfo = namedView ? namedViews.find((v) => v.name === view) : undefined;
+  const viewHasGroups = (activeViewInfo?.record_groups?.length ?? 0) > 0;
+  const showInherited =
+    !inheritedFallback &&
+    !inactive &&
+    (inheritedParam === "true"
+      ? true
+      : inheritedParam === "false"
+        ? false
+        : !namedView || viewHasGroups);
+
   const hasUnsaved = drafts.list.length > 0 || drafts.undone > 0 || drafts.saving;
   const draftsMatch = draftView === view;
 
@@ -105,16 +161,67 @@ export function RecordsPage() {
   }, [hasUnsaved, syncView, view]);
 
   const pages = usePages(
-    `rrsets/${keyOf(zone.name)}/${keyOf(view)}/${type}/${String(inactive)}/${name}`,
+    `rrsets/${keyOf(zone.name)}/${keyOf(view)}/${type}/${String(inactive)}/${String(showInherited)}/${name}`,
     (cursor, signal) =>
-      api.rrsets(
-        zone.name,
-        { search: name, type, inactive, ...(namedView ? { view } : {}) },
-        cursor,
-        signal,
-      ),
+      api
+        .rrsets(
+          zone.name,
+          {
+            search: name,
+            type,
+            inactive,
+            ...(namedView ? { view } : {}),
+            ...(showInherited ? { includeInherited: true } : {}),
+          },
+          cursor,
+          signal,
+        )
+        .catch((error: unknown) => {
+          if (
+            showInherited &&
+            error instanceof ApiError &&
+            (isProblem(error.problem, "forbidden") ||
+              isProblem(error.problem, "credential_not_accepted"))
+          ) {
+            setInheritedFallback(true);
+          }
+          throw error;
+        }),
     drafts.saves,
   );
+
+  const needViewDirectKeys = namedView && showInherited;
+  const viewDirectKeysResource = useResource(
+    needViewDirectKeys
+      ? `view-direct-keys/${keyOf(zone.name)}/${keyOf(view)}/${String(drafts.saves)}`
+      : "view-direct-keys/none",
+    (signal) =>
+      needViewDirectKeys
+        ? fetchViewDirectKeys(zone.name, view, signal)
+        : Promise.resolve<ReadonlySet<string>>(new Set()),
+  );
+  const viewDirectKeys = viewDirectKeysResource.data;
+
+  const isOwnDirect = useCallback(
+    (set: RRset): boolean => {
+      if (set.overridden === true) return false;
+      if (set.origin !== undefined && set.origin !== "direct") return false;
+      if (needViewDirectKeys) {
+        return viewDirectKeys?.has(draftKey(set)) ?? false;
+      }
+      return true;
+    },
+    [needViewDirectKeys, viewDirectKeys],
+  );
+
+  const isFromDefaultView = useCallback(
+    (set: RRset): boolean =>
+      needViewDirectKeys &&
+      (set.origin === undefined || set.origin === "direct") &&
+      !isOwnDirect(set),
+    [needViewDirectKeys, isOwnDirect],
+  );
+
   const missingView =
     namedView &&
     pages.error instanceof ApiError &&
@@ -125,9 +232,22 @@ export function RecordsPage() {
     (type === "" || set.type === type) &&
     !inactive &&
     keyOf(set.name).includes(keyOf(name.toLowerCase()));
-  const items =
+  const allItems =
     pages.items &&
-    (draftsMatch ? drafts.current(pages.items, pages.at, shows, !pages.hasMore) : pages.items);
+    (draftsMatch
+      ? drafts.current(pages.items, pages.at, shows, !pages.hasMore, isOwnDirect)
+      : pages.items);
+  const directKeys = useMemo(
+    () => new Set((allItems ?? []).filter(isOwnDirect).map(draftKey)),
+    [allItems, isOwnDirect],
+  );
+  const items = useMemo(() => {
+    if (allItems === undefined) return undefined;
+    if (!showInherited || originParam === "") return allItems;
+    if (originParam === "direct") return allItems.filter(isOwnDirect);
+    if (originParam === "inherited") return allItems.filter((s) => !isOwnDirect(s));
+    return allItems;
+  }, [allItems, showInherited, originParam, isOwnDirect]);
 
   /** Ends a save that worked. */
   const ended = (sent: Draft[], text: string, targetView: string) => {
@@ -230,13 +350,62 @@ export function RecordsPage() {
       return next;
     });
   }, []);
-  const edit = useCallback((draft: Draft) => {
-    setEditing({ draft });
-  }, []);
+  const editSet = useCallback(
+    (set: RRset, existingDraft: Draft | undefined) => {
+      editFetchRef.current?.abort();
+      editFetchRef.current = null;
+      setEditLoadError(undefined);
+      const merged =
+        set.merged_from !== undefined && set.merged_from.length > 0 ? set.merged_from : undefined;
+      if (existingDraft !== undefined || merged === undefined) {
+        setLoadingEditKey(undefined);
+        setEditing({ draft: existingDraft ?? unchanged(set), mergedFrom: merged });
+        return;
+      }
+      const key = draftKey(set);
+      const controller = new AbortController();
+      editFetchRef.current = controller;
+      setLoadingEditKey(key);
+      api
+        .getRRset(zone.name, set.name, set.type, namedView ? view : undefined, controller.signal)
+        .then(
+          (directSet) => {
+            if (controller.signal.aborted) return;
+            setLoadingEditKey(undefined);
+            setEditing({ draft: unchanged(directSet), mergedFrom: merged });
+          },
+          (error: unknown) => {
+            if (controller.signal.aborted) return;
+            setLoadingEditKey(undefined);
+            setEditLoadError(error);
+          },
+        );
+    },
+    [namedView, view, zone.name],
+  );
+  const overrideLocally = useCallback(
+    (set: RRset) => {
+      setEditing({
+        draft: undefined,
+        overrideSeed: {
+          name: set.name,
+          type: set.type,
+          ttl: set.ttl,
+          records: set.records,
+          sourceGroup: set.source_group,
+          fromDefaultView: isFromDefaultView(set),
+          merge: set.merge,
+        },
+      });
+    },
+    [isFromDefaultView],
+  );
 
   const added = viewDrafts.filter((d) => d.base === null);
-  const chosen = (items ?? []).filter((s) => selected.has(draftKey(s)));
-  const filtered = name !== "" || type !== "" || inactive;
+  const chosen = (items ?? []).filter(
+    (s) => isOwnDirect(s) && (s.merged_from?.length ?? 0) === 0 && selected.has(draftKey(s)),
+  );
+  const filtered = name !== "" || type !== "" || inactive || originParam !== "";
   const pending = viewDrafts.length;
   const pendingUndone = draftsMatch ? drafts.undone : 0;
   const availableTypes = useMemo(() => {
@@ -335,6 +504,37 @@ export function RecordsPage() {
               </Button>
             </div>
           )}
+          {!missingView && !inactive && !inheritedFallback && (
+            <Checkbox
+              label="Show inherited"
+              checked={showInherited}
+              onChange={(checked) => {
+                setParams(
+                  (previous) => {
+                    const next = new URLSearchParams(previous);
+                    next.set("inherited", checked ? "true" : "false");
+                    if (!checked) next.delete("origin");
+                    return next;
+                  },
+                  { replace: true },
+                );
+              }}
+            />
+          )}
+          {!missingView && showInherited && (
+            <SelectField
+              label="Origin"
+              value={originParam}
+              options={[
+                { value: "", label: "All" },
+                { value: "direct", label: "Direct" },
+                { value: "inherited", label: "Inherited" },
+              ]}
+              onChange={(value) => {
+                setFilter("origin", value);
+              }}
+            />
+          )}
           {!missingView && (inactiveCount > 0 || inactive) && (
             <Checkbox
               label={`Only inactive (${String(inactiveCount)})`}
@@ -356,6 +556,39 @@ export function RecordsPage() {
           </Button>
         )}
       </div>
+
+      {inheritedFallback && (
+        <Notice tone="info" title="Inherited records hidden">
+          <p>
+            Your current credential cannot read inherited record group entries. Showing direct
+            records only.
+          </p>
+        </Notice>
+      )}
+
+      {editLoadError !== undefined && (
+        <Notice tone="danger" alert title="Could not load direct records for editing">
+          <p>
+            <Data sentence value={errorMessage(editLoadError)} />
+          </p>
+          <p>
+            <Button
+              small
+              onPress={() => {
+                setEditLoadError(undefined);
+              }}
+            >
+              Dismiss
+            </Button>
+          </p>
+        </Notice>
+      )}
+
+      {!missingView && (
+        <GroupWarningsNotice
+          warnings={namedView ? activeViewInfo?.group_warnings : zone.group_warnings}
+        />
+      )}
 
       {missingView && (
         <Notice tone="warning" title="View not found">
@@ -491,7 +724,16 @@ export function RecordsPage() {
       {!missingView && (
         <PagesView
           what="records"
-          pages={{ ...pages, items }}
+          pages={{
+            ...pages,
+            items: needViewDirectKeys && viewDirectKeys === undefined ? undefined : items,
+            loading: pages.loading || (needViewDirectKeys && viewDirectKeysResource.loading),
+            error: pages.error ?? (needViewDirectKeys ? viewDirectKeysResource.error : undefined),
+            reload: () => {
+              pages.reload();
+              if (needViewDirectKeys) viewDirectKeysResource.reload();
+            },
+          }}
           empty={
             <p>
               {filtered
@@ -516,17 +758,25 @@ export function RecordsPage() {
             >
               {sets.map((set) => {
                 const key = draftKey(set);
+                const direct = isOwnDirect(set);
+                const fromDefaultView = isFromDefaultView(set);
                 return (
                   <SetRow
-                    key={key}
+                    key={rowKeyOf(set, direct)}
                     set={set}
                     zone={zone.name}
                     namedView={namedView}
-                    draft={viewGet(key)}
-                    selected={selected.has(key)}
+                    direct={direct}
+                    fromDefaultView={fromDefaultView}
+                    draft={direct ? viewGet(key) : undefined}
+                    hasDirect={direct || directKeys.has(key)}
+                    pendingOverride={!direct && viewGet(key) !== undefined}
+                    loadingEdit={direct && loadingEditKey === key}
+                    selected={direct && (set.merged_from?.length ?? 0) === 0 && selected.has(key)}
                     canEdit={canEdit}
                     onSelect={select}
-                    onEdit={edit}
+                    onEdit={editSet}
+                    onOverride={overrideLocally}
                     onPut={viewPut}
                     onUndo={remove}
                   />
@@ -580,14 +830,14 @@ export function RecordsPage() {
         <RecordDialog
           zoneName={zone.name}
           view={namedView ? view : undefined}
+          overrideSeed={editing.overrideSeed}
+          mergedFrom={editing.mergedFrom}
           draft={editing.draft}
           canEdit={canEdit}
           conflict={
             draftsMatch && editing.draft ? openConflict(drafts.failure, editing.draft) : undefined
           }
-          isTaken={(key) =>
-            viewGet(key) !== undefined || (items ?? []).some((s) => draftKey(s) === key)
-          }
+          isTaken={(key) => viewGet(key) !== undefined || directKeys.has(key)}
           onApply={(draft) => {
             viewPut(draft);
             setEditing(undefined);
@@ -605,7 +855,16 @@ export function RecordsPage() {
           saving={drafts.saving}
           canEdit={canEdit}
           onEdit={(draft) => {
-            setEditing({ draft });
+            const matching = (allItems ?? []).find(
+              (s) => isOwnDirect(s) && draftKey(s) === draftKey(draft),
+            );
+            setEditing({
+              draft,
+              mergedFrom:
+                matching?.merged_from !== undefined && matching.merged_from.length > 0
+                  ? matching.merged_from
+                  : undefined,
+            });
           }}
           onSave={startSave}
           onConflict={(sent, error) => {
@@ -657,33 +916,86 @@ interface SetRowProps {
   set: RRset;
   zone: Untrusted;
   namedView: boolean;
-  /** The change to it that was not saved yet. */
+  /** Whether this row is stored directly in the currently viewed target (zone or named view). */
+  direct: boolean;
+  /** Whether this row is inherited from the Default view while inspecting a named view. */
+  fromDefaultView: boolean;
+  /** The change to it that was not saved yet (direct sets only). */
   draft: Draft | undefined;
+  /** Whether a direct record already exists at this (name, type). */
+  hasDirect: boolean;
+  /** Whether a pending local override draft exists for this inherited (name, type). */
+  pendingOverride: boolean;
+  /** Whether direct records are being loaded from the API before opening RecordDialog. */
+  loadingEdit: boolean;
   selected: boolean;
   canEdit: boolean;
   onSelect: (key: string, on: boolean) => void;
-  onEdit: (draft: Draft) => void;
+  onEdit: (set: RRset, draft: Draft | undefined) => void;
+  onOverride: (set: RRset) => void;
   onPut: (draft: Draft) => void;
   onUndo: (key: string) => void;
 }
 
 const SetRow = memo(function SetRow(props: SetRowProps) {
-  const { set, zone, namedView, draft, selected, canEdit, onSelect, onEdit, onPut, onUndo } = props;
+  const {
+    set,
+    zone,
+    namedView,
+    direct,
+    fromDefaultView,
+    draft,
+    hasDirect,
+    pendingOverride,
+    loadingEdit,
+    selected,
+    canEdit,
+    onSelect,
+    onEdit,
+    onOverride,
+    onPut,
+    onUndo,
+  } = props;
   const key = draftKey(set);
   const label = `${plain(set.name)} ${set.type}`;
-  const editable = set.editable && (!namedView || !viewForbiddenTypes.has(set.type));
+  const isMergedDirect = direct && (set.merged_from?.length ?? 0) > 0;
+  const editable = direct && set.editable && (!namedView || !viewForbiddenTypes.has(set.type));
+  const canOverride =
+    !direct &&
+    !hasDirect &&
+    !pendingOverride &&
+    set.type !== "SOA" &&
+    (!namedView || !viewForbiddenTypes.has(set.type));
+  const rowMark = draft
+    ? draft.value
+      ? "changed"
+      : "deleted"
+    : !set.active
+      ? "inactive"
+      : set.overridden === true
+        ? "overridden"
+        : "";
+
   return (
-    <Row mark={draft ? (draft.value ? "changed" : "deleted") : set.active ? "" : "inactive"}>
+    <Row mark={rowMark}>
       {canEdit && (
         <Cell className="cell-check">
-          <input
-            type="checkbox"
-            aria-label={`Select ${label}`}
-            checked={selected}
-            onChange={(e) => {
-              onSelect(key, e.target.checked);
-            }}
-          />
+          {direct && (
+            <input
+              type="checkbox"
+              aria-label={`Select ${label}`}
+              disabled={isMergedDirect}
+              title={
+                isMergedDirect
+                  ? "Merged record sets must be edited individually to avoid materializing group records."
+                  : undefined
+              }
+              checked={selected}
+              onChange={(e) => {
+                onSelect(key, e.target.checked);
+              }}
+            />
+          )}
         </Cell>
       )}
       <HeaderCell className="code">
@@ -704,6 +1016,52 @@ const SetRow = memo(function SetRow(props: SetRowProps) {
           <Diff before={draft.base} after={draft.value} />
         ) : (
           <RecordList records={set.records} />
+        )}
+        {(!direct ||
+          (set.merged_from !== undefined && set.merged_from.length > 0) ||
+          set.overridden === true ||
+          (draft?.meta?.override_groups ?? set.override_groups) === true) && (
+          <p className="row-note">
+            {set.origin === "group" && set.source_group !== undefined && (
+              <>
+                <Badge tone="info">
+                  Group: <Data value={set.source_group} />
+                </Badge>{" "}
+              </>
+            )}
+            {set.origin === "template" && (
+              <>
+                <Badge tone="neutral">Template</Badge>{" "}
+              </>
+            )}
+            {fromDefaultView && (
+              <>
+                <Badge tone="neutral">Default view</Badge>{" "}
+              </>
+            )}
+            {set.merged_from !== undefined && set.merged_from.length > 0 && (
+              <>
+                <Badge tone="info">Merged</Badge>{" "}
+                <span className="muted">
+                  from <DataList values={set.merged_from} />
+                </span>{" "}
+              </>
+            )}
+            {set.overridden === true && (
+              <>
+                <Badge tone="neutral">Overridden</Badge>{" "}
+                <span className="muted">Shadowed by a higher-precedence record.</span>{" "}
+              </>
+            )}
+            {set.origin === "group" && set.merge === true && (
+              <>
+                <Badge tone="neutral">Merge</Badge>{" "}
+              </>
+            )}
+            {direct && (draft?.meta?.override_groups ?? set.override_groups) === true && (
+              <Badge tone="info">Overrides groups</Badge>
+            )}
+          </p>
         )}
         {!set.active && (
           <p className="row-note">
@@ -752,40 +1110,57 @@ const SetRow = memo(function SetRow(props: SetRowProps) {
       </Cell>
       {canEdit && (
         <Cell className="cell-actions">
-          {editable && draft?.value !== null && (
+          {direct ? (
+            <>
+              {editable && draft?.value !== null && (
+                <Button
+                  small
+                  aria-label={`Edit ${label}`}
+                  isPending={loadingEdit}
+                  onPress={() => {
+                    onEdit(set, draft);
+                  }}
+                >
+                  Edit
+                </Button>
+              )}
+              {draft ? (
+                <Button
+                  small
+                  aria-label={`Undo the change to ${label}`}
+                  onPress={() => {
+                    onUndo(key);
+                  }}
+                >
+                  Undo
+                </Button>
+              ) : (
+                canDelete(set, namedView) && (
+                  <Button
+                    small
+                    aria-label={`Delete ${label}`}
+                    onPress={() => {
+                      onPut(deletion(set, undefined));
+                    }}
+                  >
+                    Delete
+                  </Button>
+                )
+              )}
+            </>
+          ) : canOverride ? (
             <Button
               small
-              aria-label={`Edit ${label}`}
+              aria-label={`Override locally ${label}`}
               onPress={() => {
-                onEdit(draft ?? unchanged(set));
+                onOverride(set);
               }}
             >
-              Edit
+              Override locally
             </Button>
-          )}
-          {draft ? (
-            <Button
-              small
-              aria-label={`Undo the change to ${label}`}
-              onPress={() => {
-                onUndo(key);
-              }}
-            >
-              Undo
-            </Button>
-          ) : (
-            canDelete(set, namedView) && (
-              <Button
-                small
-                aria-label={`Delete ${label}`}
-                onPress={() => {
-                  onPut(deletion(set, undefined));
-                }}
-              >
-                Delete
-              </Button>
-            )
-          )}
+          ) : pendingOverride ? (
+            <span className="muted">Pending local override</span>
+          ) : null}
         </Cell>
       )}
     </Row>

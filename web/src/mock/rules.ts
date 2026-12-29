@@ -1,4 +1,4 @@
-import type { Change, Finding } from "./shapes";
+import type { Change, Finding, GroupChange } from "./shapes";
 import { ipBytesKey, parseIPRecord } from "../dns/ip";
 import { absolute, nameError, relative } from "../dns/names";
 import {
@@ -10,7 +10,15 @@ import {
   ttlError,
   viewForbiddenTypes,
 } from "../dns/records";
-import { setKey, viewSet, viewSetIn, type StoredView, type StoredZone } from "./state";
+import {
+  setKey,
+  viewGroupSetIn,
+  viewSet,
+  viewSetIn,
+  type StoredRecordGroup,
+  type StoredView,
+  type StoredZone,
+} from "./state";
 
 function checkChange(zone: string, change: Change, index: number, namedView: boolean): Finding[] {
   const { name, type } = change;
@@ -145,6 +153,135 @@ export function checkZone(zone: StoredZone, changes: Change[], view?: StoredView
     }
   }
   return problems;
+}
+
+const singletonTypes = new Set(["CNAME", "DNAME", "SOA"]);
+
+export interface GroupCheckResult {
+  code?: "group_apex_ns_forbidden" | "group_merge_singleton" | "invalid_request";
+  problems: Finding[];
+}
+
+/** Validates Record Group RRset changes (specs/021 §1 and §3). */
+export function checkGroupChanges(
+  group: StoredRecordGroup,
+  changes: GroupChange[],
+): GroupCheckResult {
+  const problems: Finding[] = [];
+  let code: GroupCheckResult["code"];
+
+  const setCode = (next: NonNullable<GroupCheckResult["code"]>) => {
+    code ??= next;
+  };
+
+  for (const [index, change] of changes.entries()) {
+    const { name, type } = change;
+    const canon = canonicalType(type);
+    const at = (field: string, detail: string): Finding => ({ index, field, name, type, detail });
+    if (canon === "SOA") {
+      setCode("invalid_request");
+      problems.push(at("type", "SOA records are not allowed in a record group."));
+      continue;
+    }
+    if (!isEditableType(canon)) {
+      setCode("invalid_request");
+      problems.push(at("type", `${change.type} cannot be edited.`));
+      continue;
+    }
+    if (name !== "@") {
+      if (name.endsWith(".")) {
+        setCode("invalid_request");
+        problems.push(at("name", "Must be a relative owner name without a final dot, or @."));
+      } else {
+        const badName = nameError(name, { wildcard: true });
+        if (badName !== undefined) {
+          setCode("invalid_request");
+          problems.push(at("name", badName));
+        }
+      }
+    }
+    if (change.op === "delete") continue;
+    if (name === "@" && canon === "NS" && !group.allowApexNS) {
+      setCode("group_apex_ns_forbidden");
+      problems.push(
+        at(
+          "type",
+          "Apex NS records (@ NS) are forbidden unless allow_apex_ns is enabled on this group.",
+        ),
+      );
+      continue;
+    }
+    if (change.merge === true && singletonTypes.has(canon)) {
+      setCode("group_merge_singleton");
+      problems.push(
+        at("merge", "Merge cannot be enabled on singleton record types (CNAME, DNAME, SOA)."),
+      );
+      continue;
+    }
+    const badTtl = ttlError(String(change.ttl ?? 3600));
+    if (badTtl !== undefined) {
+      setCode("invalid_request");
+      problems.push(at("ttl", badTtl));
+    }
+    if (change.records.length === 0) {
+      setCode("invalid_request");
+      problems.push(at("records", "A record set has at least one record."));
+      continue;
+    }
+    if (canon === "CNAME" && name === "@") {
+      setCode("invalid_request");
+      problems.push(at("type", "A CNAME is not allowed at the apex (@)."));
+    }
+    const canonicalRecords = change.records.map((r) => {
+      const bytes = parseIPRecord(canon, r);
+      return bytes === undefined ? r : ipBytesKey(bytes);
+    });
+    if (new Set(canonicalRecords).size !== canonicalRecords.length) {
+      setCode("invalid_request");
+      problems.push(at("records", "The same record appears twice."));
+    }
+    for (const record of change.records) {
+      if (isGenericRData(record)) continue;
+      const values = parseRecord(canon, record);
+      const problem =
+        values === undefined ? "incomplete" : Object.values(checkValues(canon, values, ""))[0];
+      if (problem !== undefined) {
+        setCode("invalid_request");
+        problems.push(at("records", `"${record}": ${problem}`));
+      }
+    }
+  }
+  if (problems.length > 0) return { ...(code ? { code } : {}), problems };
+
+  // Check intra-group CNAME exclusivity.
+  const active = new Map<string, { name: string; type: string; index: number }>();
+  for (const set of group.sets.values()) {
+    if (viewGroupSetIn(group.sets, set).active) {
+      active.set(setKey(set.name, set.type), { name: set.name, type: set.type, index: -1 });
+    }
+  }
+  for (const [index, change] of changes.entries()) {
+    const key = setKey(change.name, change.type);
+    if (change.op === "delete") active.delete(key);
+    else active.set(key, { name: change.name, type: change.type, index });
+  }
+  const aliases = new Set(
+    [...active.values()].filter((s) => s.type === "CNAME").map((s) => s.name),
+  );
+  for (const set of active.values()) {
+    const touched = [...active.values()].filter((s) => s.name === set.name && s.index >= 0);
+    if (set.type !== "CNAME" && aliases.has(set.name) && touched.length > 0) {
+      setCode("invalid_request");
+      problems.push({
+        index: touched[0]?.index ?? null,
+        field: "type",
+        name: set.name,
+        type: set.type,
+        detail: `"${set.name}" cannot have CNAME and ${set.type} at the same time in a record group.`,
+      });
+    }
+  }
+  return { ...(code ? { code } : {}), problems };
 }
 
 const commonPasswords = new Set(["password1234", "123456789012", "qwertyuiop12", "administrator"]);

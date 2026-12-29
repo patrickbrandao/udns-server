@@ -18,6 +18,20 @@ export type Credentials = Trusted<api.Credentials>;
 export type Dnssec = Trusted<api.Dnssec>;
 export type EditResult = Trusted<api.EditResult>;
 export type Finding = Trusted<api.Finding>;
+export type GroupAttachRequest = Trusted<api.GroupAttachRequest>;
+export type GroupBatchRequest = Trusted<api.GroupBatchRequest>;
+export type GroupChange = Trusted<api.GroupChange>;
+export type GroupCompositionWarning = Trusted<api.GroupCompositionWarning>;
+export type GroupDetachRequest = Trusted<api.GroupDetachRequest>;
+export type GroupEditResult = Trusted<api.GroupEditResult>;
+export type GroupHistoryBatch = Trusted<api.GroupHistoryBatch>;
+export type GroupHistoryChange = Trusted<api.GroupHistoryChange>;
+export type GroupLinkResult = Trusted<api.GroupLinkResult>;
+export type GroupRRset = Trusted<api.GroupRRset>;
+export type GroupRRsetPutRequest = Trusted<api.GroupRRsetPutRequest>;
+export type GroupTargetOutcome = Trusted<api.GroupTargetOutcome>;
+export type GroupZoneImpact = Trusted<api.GroupZoneImpact>;
+export type GroupZoneLink = Trusted<api.GroupZoneLink>;
 export type HistoryChange = Trusted<api.HistoryChange>;
 export type ImportZoneInput = Trusted<api.ImportZoneInput>;
 export type ImportZoneResult = Trusted<api.ImportZoneResult>;
@@ -32,6 +46,9 @@ export type PasswordChange = Trusted<api.PasswordChange>;
 export type Permission = Trusted<api.Permission>;
 export type Problem = Trusted<api.Problem>;
 export type QueryEntry = Trusted<api.QueryEntry>;
+export type RecordGroup = Trusted<api.RecordGroup>;
+export type RecordGroupCreateRequest = Trusted<api.RecordGroupCreateRequest>;
+export type RecordGroupUpdateRequest = Trusted<api.RecordGroupUpdateRequest>;
 export type RestoreTarget = Trusted<api.RestoreTarget>;
 export type RRset = Trusted<api.RRset>;
 export type RRsetInput = Trusted<api.RRsetInput>;
@@ -43,6 +60,8 @@ export type TransferStatus = Trusted<api.TransferStatus>;
 export type TsigKey = Trusted<api.TsigKey>;
 export type UserChange = Trusted<api.UserChange>;
 export type User = Trusted<api.User>;
+export type View = Trusted<api.View>;
+export type ViewList = Trusted<api.ViewList>;
 export type Zone = Trusted<api.Zone>;
 export type ZoneOptionsChange = Trusted<api.ZoneOptionsChange>;
 export type ZoneTransferChange = Trusted<api.ZoneTransferChange>;
@@ -62,8 +81,6 @@ export type {
   ServerSwitchChange,
   Switch,
   SyncState,
-  View,
-  ViewList,
   ViewUpdate,
   ZoneEcsChange,
   ZoneKind,

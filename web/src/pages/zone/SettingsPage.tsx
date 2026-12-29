@@ -1,20 +1,24 @@
 import { useState, type ReactNode } from "react";
-import { useNavigate } from "react-router";
+import { Link, useNavigate } from "react-router";
 import { api, currentZone, fieldError, mayBeDone } from "../../api/client";
 import type { ImportZoneFormat, ImportZoneResult, Zone } from "../../api/types";
 import { useAction } from "../../hooks/useAction";
 import { useEdits } from "../../hooks/useEdits";
+import { useResource } from "../../hooks/useResource";
 import { ChangeError } from "../../ui/Async";
 import { Badge } from "../../ui/Badge";
 import { Button } from "../../ui/Button";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { Data } from "../../ui/Data";
+import { Dialog } from "../../ui/Dialog";
 import { Checkbox, SelectField, TextAreaField, TextField } from "../../ui/fields";
 import { Notice } from "../../ui/Notice";
 import { useNotify } from "../../ui/notifications";
 import { Time } from "../../ui/Timestamp";
 import { useUnsaved, useUnsavedRegistry } from "../../ui/unsaved";
 import { exact, plain, raw, type AnyText, type Untrusted } from "../../untrusted";
+import { GroupWarningsNotice } from "../groups/GroupWarningsNotice";
+import { fetchRecordGroupOptions, groupPath } from "../groups/path";
 import { useZone } from "./context";
 import { zonePath } from "./path";
 
@@ -96,6 +100,14 @@ interface ProtocolValues {
   reportChoice: string;
 }
 
+interface RecordGroupsValues {
+  groupsJson: string;
+}
+
+function recordGroupsOf(zone: Zone): RecordGroupsValues {
+  return { groupsJson: JSON.stringify(zone.record_groups ?? []) };
+}
+
 function autoPtrOf(zone: Zone): AutoPtrDraft {
   return {
     enabled: Boolean(zone.auto_ptr?.enabled),
@@ -142,9 +154,12 @@ export function SettingsPage() {
   const [importResult, setImportResult] = useState<ImportZoneResult | null>(null);
   const [exportedText, setExportedText] = useState<string | null>(null);
   const [cloneTarget, setCloneTarget] = useState("");
+  const [groupToAdd, setGroupToAdd] = useState("");
+  const [detachingGroup, setDetachingGroup] = useState<string>();
 
   const routingEdits = useEdits(routingOf(zone), zone);
   const protocolEdits = useEdits(protocolOf(zone), zone);
+  const groupEdits = useEdits(recordGroupsOf(zone), zone);
   const {
     values: routingValues,
     set: setRouting,
@@ -157,11 +172,29 @@ export function SettingsPage() {
     changes: protocolChanges,
     isDisputed: isProtocolDisputed,
   } = protocolEdits;
+  const {
+    values: groupValues,
+    set: setGroupValues,
+    changes: groupChanges,
+    isDisputed: isGroupsDisputed,
+  } = groupEdits;
 
   const autoPtrDraft = JSON.parse(routingValues.autoPtr) as AutoPtrDraft;
   const setAutoPtr = (patch: Partial<AutoPtrDraft>) => {
     setRouting("autoPtr", JSON.stringify({ ...autoPtrDraft, ...patch }));
   };
+  const currentRecordGroups = JSON.parse(groupValues.groupsJson) as string[];
+  const setCurrentRecordGroups = (next: string[]) => {
+    setGroupValues("groupsJson", JSON.stringify(next));
+  };
+  const savedRecordGroups = new Set(zone.record_groups ?? []);
+  const groupsResource = useResource("record-groups-options", fetchRecordGroupOptions);
+  const availableGroupsToAdd = (groupsResource.data?.items ?? [])
+    .map((g) => g.name)
+    .filter((name) => !currentRecordGroups.includes(name));
+  const selectedGroupToAdd = availableGroupsToAdd.includes(groupToAdd)
+    ? groupToAdd
+    : (availableGroupsToAdd[0] ?? "");
 
   const confineChoice = protocolValues.confineChoice;
   const reportMode =
@@ -174,7 +207,11 @@ export function SettingsPage() {
     ? protocolValues.reportChoice.slice(7)
     : "";
 
-  const unsaved = Object.keys(routingChanges).length > 0 || Object.keys(protocolChanges).length > 0;
+  const groupsDirty = Object.keys(groupChanges).length > 0;
+  const unsaved =
+    Object.keys(routingChanges).length > 0 ||
+    Object.keys(protocolChanges).length > 0 ||
+    groupsDirty;
   useUnsaved(unsaved ? `Settings for ${plain(zone.name)}` : undefined);
 
   const [submittedDisabled, setSubmittedDisabled] = useState<boolean>();
@@ -343,6 +380,21 @@ export function SettingsPage() {
     routingEdits.settle(sent, routingOf(next));
     notify("Zone routing options saved.");
   });
+  const saveRecordGroups = useAction(async () => {
+    const sent: Partial<RecordGroupsValues> = { groupsJson: groupValues.groupsJson };
+    groupEdits.start();
+    let next: Zone;
+    try {
+      next = await api.setZoneOptions(zone, { record_groups: currentRecordGroups });
+    } catch (error) {
+      if (mayBeDone(error)) drop();
+      groupEdits.fail(mayBeDone(error));
+      throw error;
+    }
+    replace(next);
+    groupEdits.settle(sent, recordGroupsOf(next));
+    notify("Zone record groups saved.");
+  });
   const runImport = useAction(async (dryRun: boolean) => {
     const res = await api.importZone(
       zone.name,
@@ -377,6 +429,8 @@ export function SettingsPage() {
   const ecsConflict = currentZone(toggleEcs.error);
   const routingConflict = currentZone(saveRoutingOptions.error);
   const protocolConflict = currentZone(saveProtocolOptions.error);
+  const groupsConflict = currentZone(saveRecordGroups.error);
+  const isAlias = zone.alias_of !== null && zone.alias_of !== undefined;
   const protocolKnown =
     fieldError(saveProtocolOptions.error, "report_channel") !== undefined ||
     fieldError(saveProtocolOptions.error, "confine_to_zone") !== undefined;
@@ -536,6 +590,167 @@ export function SettingsPage() {
           </Button>
         </p>
       </section>
+      {isPrimary && !isAlias && (
+        <section aria-labelledby="zone-record-groups">
+          <h2 id="zone-record-groups">Record groups</h2>
+          <p>
+            Attached record groups are evaluated in order (position 0 wins over position 1). Direct
+            zone records take precedence over group records unless a group record uses{" "}
+            <code>merge</code> and the direct record does not block group merging. Up to 32 groups
+            can be attached.
+          </p>
+          <GroupWarningsNotice warnings={zone.group_warnings} />
+          {isGroupsDisputed("groupsJson") && (
+            <p className="field-hint">
+              Current value on the server:{" "}
+              {(zone.record_groups?.length ?? 0) === 0
+                ? "None"
+                : (zone.record_groups ?? []).join(", ")}
+            </p>
+          )}
+          {currentRecordGroups.length === 0 ? (
+            <p className="muted">No record groups are attached to this zone.</p>
+          ) : (
+            <ol className="group-order-list" aria-label="Attached record groups">
+              {currentRecordGroups.map((groupName, index) => (
+                <li key={groupName} className="group-order-item">
+                  <span>
+                    <Badge tone="neutral">{index}</Badge>{" "}
+                    <Link className="code" to={groupPath(groupName)}>
+                      <Data value={groupName} />
+                    </Link>
+                  </span>
+                  <div className="row">
+                    <Button
+                      small
+                      aria-label={`Move up ${plain(groupName)}`}
+                      isDisabled={index === 0}
+                      onPress={() => {
+                        const next = [...currentRecordGroups];
+                        const prev = next[index - 1];
+                        if (prev === undefined) return;
+                        next[index - 1] = groupName;
+                        next[index] = prev;
+                        setCurrentRecordGroups(next);
+                      }}
+                    >
+                      Move up
+                    </Button>
+                    <Button
+                      small
+                      aria-label={`Move down ${plain(groupName)}`}
+                      isDisabled={index === currentRecordGroups.length - 1}
+                      onPress={() => {
+                        const next = [...currentRecordGroups];
+                        const after = next[index + 1];
+                        if (after === undefined) return;
+                        next[index + 1] = groupName;
+                        next[index] = after;
+                        setCurrentRecordGroups(next);
+                      }}
+                    >
+                      Move down
+                    </Button>
+                    {savedRecordGroups.has(groupName) ? (
+                      <Button
+                        small
+                        aria-label={`Detach ${plain(groupName)}`}
+                        isDisabled={groupsDirty}
+                        onPress={() => {
+                          setDetachingGroup(groupName);
+                        }}
+                      >
+                        Detach…
+                      </Button>
+                    ) : (
+                      <Button
+                        small
+                        aria-label={`Remove ${plain(groupName)}`}
+                        onPress={() => {
+                          setCurrentRecordGroups(
+                            currentRecordGroups.filter((g) => g !== groupName),
+                          );
+                        }}
+                      >
+                        Remove
+                      </Button>
+                    )}
+                  </div>
+                </li>
+              ))}
+            </ol>
+          )}
+          {groupsDirty && savedRecordGroups.size > 0 && (
+            <p className="field-hint">
+              Save or discard record group order changes before detaching.
+            </p>
+          )}
+          {currentRecordGroups.length < 32 && availableGroupsToAdd.length > 0 && (
+            <div className="row">
+              <SelectField
+                label="Add record group"
+                value={selectedGroupToAdd}
+                options={availableGroupsToAdd.map((g) => ({ value: g, label: g }))}
+                onChange={setGroupToAdd}
+              />
+              <Button
+                onPress={() => {
+                  if (selectedGroupToAdd === "") return;
+                  setCurrentRecordGroups([...currentRecordGroups, selectedGroupToAdd]);
+                }}
+              >
+                Add group
+              </Button>
+            </div>
+          )}
+          {groupsResource.data?.truncated === true && (
+            <p className="field-hint">
+              Showing the first {groupsResource.data.items.length} record groups. To attach another
+              group, open it under Record groups and use Linked zones.
+            </p>
+          )}
+          <ChangeError
+            title="Could not change record groups"
+            change={saveRecordGroups}
+            advice="Read the zone before you try again."
+            onRead={() => {
+              readCurrent(saveRecordGroups.error, saveRecordGroups.settle);
+            }}
+          >
+            {groupsConflict !== undefined && (
+              <dl className="facts">
+                <div>
+                  <dt>Current record groups</dt>
+                  <dd className="code">
+                    {(groupsConflict.record_groups?.length ?? 0) === 0
+                      ? "None"
+                      : (groupsConflict.record_groups ?? []).join(", ")}
+                  </dd>
+                </div>
+              </dl>
+            )}
+          </ChangeError>
+          <div className="row">
+            <Button
+              isDisabled={!groupsDirty}
+              isPending={saveRecordGroups.pending}
+              onPress={saveRecordGroups.run}
+            >
+              Save record groups
+            </Button>
+            {groupsDirty && (
+              <Button
+                look="quiet"
+                onPress={() => {
+                  setCurrentRecordGroups(zone.record_groups ?? []);
+                }}
+              >
+                Discard order changes
+              </Button>
+            )}
+          </div>
+        </section>
+      )}
       {isPrimary && (
         <section aria-labelledby="zone-routing">
           <h2 id="zone-routing">Routing, templates and Auto-PTR</h2>
@@ -1091,6 +1306,105 @@ export function SettingsPage() {
           </p>
         </ConfirmDialog>
       )}
+      {detachingGroup !== undefined && (
+        <DetachZoneGroupDialog
+          zoneName={zone.name}
+          groupName={detachingGroup}
+          onClose={() => {
+            setDetachingGroup(undefined);
+          }}
+          onRead={reload}
+          onDetached={(materialized) => {
+            const detachedName = detachingGroup;
+            setDetachingGroup(undefined);
+            notify(
+              materialized ? (
+                <>
+                  Detached <Data value={detachedName} /> and materialized its records into this
+                  zone.
+                </>
+              ) : (
+                <>
+                  Detached <Data value={detachedName} /> from this zone.
+                </>
+              ),
+            );
+            reload();
+          }}
+        />
+      )}
     </div>
+  );
+}
+
+function DetachZoneGroupDialog({
+  zoneName,
+  groupName,
+  onClose,
+  onRead,
+  onDetached,
+}: {
+  zoneName: Untrusted;
+  groupName: string;
+  onClose: () => void;
+  onRead: () => void;
+  onDetached: (materialized: boolean) => void;
+}) {
+  const [materialize, setMaterialize] = useState(false);
+  const detach = useAction(async () => {
+    const res = await api.detachRecordGroup(groupName, {
+      targets: [{ zone: raw(zoneName) }],
+      materialize,
+    });
+    onDetached(Boolean(res.materialized));
+  });
+  const close = () => {
+    onClose();
+    if (detach.error !== undefined) onRead();
+  };
+  return (
+    <Dialog title="Detach record group" onClose={close}>
+      <form
+        noValidate
+        className="stack"
+        onSubmit={(e) => {
+          e.preventDefault();
+          detach.run();
+        }}
+      >
+        <p>
+          Detach{" "}
+          <code>
+            <Data value={groupName} />
+          </code>{" "}
+          from{" "}
+          <code>
+            <Data value={zoneName} />
+          </code>
+          ?
+        </p>
+        <Checkbox
+          label="Materialize records into this zone"
+          hint="Copies the effective records currently supplied by this group into direct record sets on this zone in the same atomic batch."
+          checked={materialize}
+          onChange={setMaterialize}
+        />
+        <ChangeError
+          title="Could not detach record group"
+          change={detach}
+          advice="Read the zone to see whether the group is still attached, or try again."
+        />
+        <div className="dialog-actions">
+          <Button onPress={close}>Cancel</Button>
+          <Button
+            type="submit"
+            look={materialize ? "primary" : "danger"}
+            isPending={detach.pending}
+          >
+            {materialize ? "Detach and materialize" : "Detach"}
+          </Button>
+        </div>
+      </form>
+    </Dialog>
   );
 }

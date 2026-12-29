@@ -64,6 +64,60 @@ const operations: Record<string, () => Promise<() => Promise<unknown>>> = {
       }),
     ),
   rrsets: () => Promise.resolve(() => api.rrsets(zone, {}, null, signal)),
+  getRRset: () => Promise.resolve(() => api.getRRset(zone, "www", "AAAA", undefined, signal)),
+  putRRset: async () => {
+    const { version } = await www();
+    return () => api.putRRset(zone, "www", "AAAA", { ttl: 60, records: ["2001:db8::9"] }, version);
+  },
+  listRecordGroups: () => Promise.resolve(() => api.listRecordGroups("", null, signal)),
+  getRecordGroup: () => Promise.resolve(() => api.getRecordGroup("std-site-01", signal)),
+  createRecordGroup: () =>
+    Promise.resolve(() =>
+      api.createRecordGroup({
+        name: "shape-group",
+        description: "Test group",
+        allow_apex_ns: false,
+        disabled: false,
+      }),
+    ),
+  updateRecordGroup: async () => {
+    const group = await api.getRecordGroup("std-site-01", signal);
+    return () => api.updateRecordGroup(group, { description: "Updated" });
+  },
+  listGroupRRsets: () =>
+    Promise.resolve(() => api.listGroupRRsets("std-site-01", {}, null, signal)),
+  putGroupRRset: () =>
+    Promise.resolve(() =>
+      api.putGroupRRset("std-site-01", "cdn", "A", { ttl: 300, records: ["192.0.2.77"] }, null),
+    ),
+  applyGroupBatch: () =>
+    Promise.resolve(() =>
+      api.applyGroupBatch(
+        "std-site-01",
+        [{ op: "put", name: "cdn", type: "A", version: null, ttl: 300, records: ["192.0.2.77"] }],
+        { dryRun: true, signal },
+      ),
+    ),
+  listGroupZones: () => Promise.resolve(() => api.listGroupZones("std-site-01", null, signal)),
+  attachRecordGroup: () =>
+    Promise.resolve(() =>
+      api.attachRecordGroup("mail-common", { targets: [{ zone: "example.net" }] }),
+    ),
+  detachRecordGroup: () =>
+    Promise.resolve(() =>
+      api.detachRecordGroup("std-site-01", {
+        targets: [{ zone: "shop.example.com" }],
+        materialize: false,
+      }),
+    ),
+  listGroupHistory: () =>
+    Promise.resolve(() => api.listGroupHistory("std-site-01", "", null, signal)),
+  restoreGroup: async () => {
+    const { items } = await api.listGroupHistory("std-site-01", "", null, signal);
+    const batch = items[0]?.id ?? "";
+    return () =>
+      api.restoreGroup("std-site-01", { scope: "batch", batch }, { dryRun: true, signal });
+  },
   listViews: () => Promise.resolve(() => api.listViews(zone, signal)),
   getView: () => Promise.resolve(() => api.getView(zone, "internal", signal)),
   createView: () =>
@@ -212,6 +266,15 @@ const silent: Record<string, () => Promise<() => Promise<unknown>>> = {
   deleteZone: async () => {
     const read = await api.zone(zone, signal);
     return () => api.deleteZone(read);
+  },
+  deleteRecordGroup: async () => {
+    const read = await api.getRecordGroup("mail-common", signal);
+    return () => api.deleteRecordGroup(read);
+  },
+  deleteGroupRRset: async () => {
+    const { items } = await api.listGroupRRsets("std-site-01", { search: "www" }, null, signal);
+    const rr = first({ items });
+    return () => api.deleteGroupRRset("std-site-01", rr.name, rr.type, rr.version);
   },
   deleteView: async () => {
     const view = await api.getView(zone, "internal", signal);
@@ -370,7 +433,7 @@ function wrongOnes(value: unknown, path: Step[]): unknown[] {
   if (key === "report_channel" || key === "alias_of" || key === "template") {
     return [{}, [null], true, 7];
   }
-  if (key === "disabled") return [{}, [null], 7, "x", null];
+  if (key === "disabled" || key === "materialized") return [{}, [null], 7, "x", null];
   if (key === "auto_ptr") return [{}, [null], true, 7, "x"];
   if (key === "transfer") return [[null], true, 7, "x"];
   if (key === "primaries") return [{}, [null], true, 7, "x", [{}], null];

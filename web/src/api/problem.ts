@@ -1,7 +1,7 @@
 import { untrusted, type Untrusted } from "../untrusted";
 import codes from "./problem-codes.json";
 import { isInstant, isNumber, isObject, isRRset, isString, isText } from "./shapes";
-import type { Conflict, Finding, Problem } from "./types";
+import type { Conflict, Finding, GroupInUseZoneRef, Problem } from "./types";
 
 /*
  * Reads the body of an error. What does not have the right form is left out: an error is
@@ -25,6 +25,21 @@ export type ProblemCode = keyof typeof codes;
 export const statusOf = (code: ProblemCode): number => codes[code].status;
 
 const isCode = (code: string): code is ProblemCode => Object.hasOwn(codes, code);
+
+/** Human-readable English explanations for Record Group problem codes (specs/021). */
+export const problemMessages: Partial<Record<ProblemCode, string>> = {
+  group_in_use: "This record group is still attached to one or more zones or views.",
+  duplicate_record_group: "This record group is already attached to the target zone or view.",
+  group_apex_ns_forbidden:
+    "Apex NS records (@ NS) are not allowed unless Allow apex NS is enabled in group settings.",
+  group_merge_singleton: "Merge cannot be enabled on singleton record types (CNAME, DNAME, SOA).",
+  too_many_record_groups: "A zone or named view can have at most 32 attached record groups.",
+};
+
+/** Default English explanation for a contract problem code, when one is defined. */
+export function problemMessage(code: string): string | undefined {
+  return isCode(code) ? problemMessages[code] : undefined;
+}
 
 /** Whether it is this problem of the API, and not one of somebody else with the same code. */
 export function isProblem({ code, status }: Problem, wanted: ProblemCode): boolean {
@@ -85,6 +100,13 @@ function readConflict(value: unknown): Conflict[] {
   return [{ index, name: untrusted(name), type, current }];
 }
 
+function readInUseZone(value: unknown): GroupInUseZoneRef[] {
+  if (!isObject(value)) return [];
+  const { zone, view } = value;
+  if (!isString(zone) || !(view === null || isText(view))) return [];
+  return [{ zone: untrusted(zone), view }];
+}
+
 /**
  * The problem in the body of an answer with this HTTP status, or undefined when the body is not
  * one. The status is always the one of the answer: the copy in the body may be wrong.
@@ -92,6 +114,7 @@ function readConflict(value: unknown): Conflict[] {
 export function readProblem(body: unknown, status: number): Problem | undefined {
   if (!isObject(body) || !(isString(body.detail) || isString(body.title))) return undefined;
   const { type, code, errors, conflicts } = body;
+  const parsedCode = isText(code) && code !== "" ? code : unknownCode;
   const detail = readText(body.detail);
   return {
     type: isText(type) ? type : "about:blank",
@@ -102,12 +125,16 @@ export function readProblem(body: unknown, status: number): Problem | undefined 
       ),
     ...(detail === undefined ? {} : { detail }),
     status,
-    code: isText(code) && code !== "" ? code : unknownCode,
+    code: parsedCode,
     ...(Array.isArray(errors) ? { errors: readItems(errors) } : {}),
     ...(Array.isArray(conflicts) ? { conflicts: conflicts.flatMap(readConflict) } : {}),
     ...(isObject(body.current) ? { current: body.current } : {}),
     ...(body.available_at === null || isInstant(body.available_at)
       ? { available_at: body.available_at }
+      : {}),
+    ...(isNumber(body.zone_count) ? { zone_count: body.zone_count } : {}),
+    ...(Array.isArray(body.zones)
+      ? { zones: body.zones.slice(0, most).flatMap(readInUseZone) }
       : {}),
   };
 }
