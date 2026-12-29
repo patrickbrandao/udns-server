@@ -461,6 +461,19 @@ var fields = []field{
 	boolFieldDefault("doh.http3", "UDNS_DOH_HTTP3", "true",
 		func(c *Config) *bool { return &c.DoH.HTTP3 }),
 
+	{
+		key: "mcp.key_management", env: "UDNS_MCP_KEY_MANAGEMENT", def: constant(MCPKeyManagementLifecycle),
+		set: func(c *Config, v string) error {
+			switch m := strings.ToLower(v); m {
+			case MCPKeyManagementDisabled, MCPKeyManagementLifecycle, MCPKeyManagementFull:
+				c.MCP.KeyManagement = m
+				return nil
+			}
+			return errors.New("unknown mcp.key_management mode; use disabled, lifecycle or full")
+		},
+		show: func(c *Config) string { return c.MCP.KeyManagement },
+	},
+
 	intField("transfer.max_concurrent", "UDNS_TRANSFER_MAX_CONCURRENT", "16", 1, 1024,
 		func(c *Config) *int { return &c.Transfer.MaxConcurrent }),
 	durationField("transfer.timeout", "UDNS_TRANSFER_TIMEOUT", "30s",

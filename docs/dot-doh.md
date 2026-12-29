@@ -1,6 +1,6 @@
 # DNS over TLS (DoT), DNS over HTTPS (DoH) and DNS over QUIC (DoQ)
 
-`udns-server` supports encrypted authoritative DNS queries natively over **DNS over TLS (DoT, RFC 7858)**, **DNS over HTTPS (DoH, RFC 8484 over HTTP/1.1, HTTP/2 and HTTP/3 RFC 9114)**, and **DNS over QUIC (DoQ, RFC 9250)**. All reuse the server's existing TLS certificate (PEM files or ACME) with zero-downtime hot-reload.
+`udns-server` supports encrypted authoritative DNS queries natively over **DNS over TLS (DoT, RFC 7858)**, **DNS over HTTPS (DoH, RFC 8484 over HTTP/1.1, HTTP/2 and HTTP/3 RFC 9114)**, and **DNS over QUIC (DoQ, RFC 9250)**. All reuse the server's existing TLS certificate (managed in `<data_dir>/tls/`, PEM files, or ACME) with zero-downtime hot-reload.
 
 Answers over DoT, DoH (H1/H2/H3) and DoQ are identical to UDP and TCP — including DNSSEC signatures, EDNS(0)/ECS, TSIG, named views, and `REFUSED` for unhosted zones. When a client sends an EDNS(0) Padding option (RFC 7830 / RFC 8467, option code `12`) over an encrypted transport (DoT, DoH, or DoQ), `udns-server` pads responses to multiples of `468` bytes; plain UDP and TCP never apply padding.
 
@@ -28,7 +28,7 @@ Key properties:
 
 - **Direct TLS only:** DoT is always served directly by `udns-server`, without a reverse proxy in front of it.
 - **TLS 1.2+ and ALPN `dot`:** Connections require TLS 1.2 or newer and advertise the `dot` ALPN protocol.
-- **Zero-downtime certificate rotation:** Certificates are served dynamically via `GetCertificate`. Reloading or renewing the certificate does not drop in-flight DoT connections.
+- **Zero-downtime certificate rotation:** Certificates are served dynamically via `GetCertificate` (backed by `<data_dir>/tls/` managed certificates, ACME, or PEM files). Uploading a new certificate, completing a server-generated CSR, reloading files, or renewing via ACME takes effect immediately for new connections without dropping in-flight DoT, DoH, DoQ, XoT, or XoQ sessions.
 - **Limits:** DoT shares the same TCP connection (`1000` global, `50` per source, LRU eviction, `500ms` overload idle timeout), buffer, and idle timeout limits as plain DNS over TCP, plus a concurrent TLS handshake gate (`dotHandshakeGate`) allowing up to `8` handshakes per client network (`/32` for IPv4, `/56` for IPv6) and `64` globally. Connections must send the initial 5-byte TLS handshake record header before acquiring a `dotHandshakeGate` slot, so silent 0-byte TCP connections and non-TLS payloads never consume handshake slots or TLS state. TLS handshakes use an explicit `5s` timeout that drops adaptively to `1s` when `dotHandshakeGate` exceeds 50% capacity (`> 32` concurrent handshakes), and under global saturation a brand-new source with `0` active slots fairly preempts the oldest pending handshake from a source holding more than `1` slot (aborting the evicted connection before starting the new handshake); excess connections from already-active sources or when every active source holds only `1` slot are closed immediately. Unlike plain DNS over TCP — which does not rate-limit `QUERY` lookups and only rate-limits `DNS UPDATE` messages through a dedicated `UPDATE` limiter — DoT applies an independent per-network rate limit to all messages (`QUERY` and `UPDATE`), honoring `dns.rate_limit_exempt`.
 
 ## DNS over HTTPS (DoH — RFC 8484)

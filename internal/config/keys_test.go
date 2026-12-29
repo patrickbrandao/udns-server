@@ -114,6 +114,8 @@ var keyCases = []keyCase{
 		invalid: "maybe", invalidMsg: "invalid boolean"},
 	{key: "doh.http3", def: "true", fileYAML: "false", fileWant: "false", envVal: "FALSE", envWant: "false",
 		invalid: "maybe", invalidMsg: "invalid boolean"},
+	{key: "mcp.key_management", def: "lifecycle", fileYAML: "disabled", fileWant: "disabled", envVal: "FULL", envWant: "full",
+		invalid: "unsafe", invalidMsg: "unknown mcp.key_management mode"},
 	{key: "transfer.max_concurrent", def: "16", fileYAML: "32", fileWant: "32", envVal: "8", envWant: "8",
 		invalid: "0", invalidMsg: "out of range"},
 	{key: "transfer.timeout", def: "30s", fileYAML: "1m", fileWant: "1m", envVal: "45s", envWant: "45s",
@@ -386,5 +388,55 @@ func TestACMEDirectoryRequiresHTTPS(t *testing.T) {
 	c := mustLoad(t, "", env{"UDNS_HTTPS_ACME_DIRECTORY": "http://pebble:14000/dir"})
 	if c.HTTPS.ACME.Directory != "http://pebble:14000/dir" {
 		t.Errorf("disabled ACME directory = %q", c.HTTPS.ACME.Directory)
+	}
+}
+
+func TestMCPKeyManagement(t *testing.T) {
+	// Default must be "lifecycle" (specs/016, specs/020 §6, D-0071).
+	c := mustLoad(t, "", nil)
+	if c.MCP.KeyManagement != MCPKeyManagementLifecycle {
+		t.Fatalf("default mcp.key_management = %q, want %q", c.MCP.KeyManagement, MCPKeyManagementLifecycle)
+	}
+
+	// All documented values work via YAML and environment variable (case-insensitive).
+	for _, mode := range []string{MCPKeyManagementDisabled, MCPKeyManagementLifecycle, MCPKeyManagementFull} {
+		cf := mustLoad(t, "mcp:\n  key_management: "+mode+"\n", nil)
+		if cf.MCP.KeyManagement != mode {
+			t.Errorf("yaml mcp.key_management = %q, want %q", cf.MCP.KeyManagement, mode)
+		}
+		ce := mustLoad(t, "", env{"UDNS_MCP_KEY_MANAGEMENT": strings.ToUpper(mode)})
+		if ce.MCP.KeyManagement != mode {
+			t.Errorf("env UDNS_MCP_KEY_MANAGEMENT = %q, want %q", ce.MCP.KeyManagement, mode)
+		}
+	}
+
+	// Environment variable overrides YAML.
+	c = mustLoad(t, "mcp:\n  key_management: disabled\n", env{"UDNS_MCP_KEY_MANAGEMENT": "full"})
+	if c.MCP.KeyManagement != MCPKeyManagementFull {
+		t.Errorf("env over yaml = %q, want %q", c.MCP.KeyManagement, MCPKeyManagementFull)
+	}
+
+	// Unknown values are refused without echoing the invalid value.
+	badVal := "super-secret-invalid-mode"
+	_, err := load(t, "mcp:\n  key_management: "+badVal+"\n", nil)
+	wantProblem(t, err, "config.yaml:", "mcp.key_management", "use disabled, lifecycle or full")
+	if strings.Contains(err.Error(), badVal) {
+		t.Errorf("error leaked invalid value: %v", err)
+	}
+
+	_, err = load(t, "", env{"UDNS_MCP_KEY_MANAGEMENT": badVal})
+	wantProblem(t, err, "UDNS_MCP_KEY_MANAGEMENT", "mcp.key_management", "use disabled, lifecycle or full")
+	if strings.Contains(err.Error(), badVal) {
+		t.Errorf("error leaked invalid value: %v", err)
+	}
+
+	// Changing mcp.key_management requires a restart (not in SIGHUP reloadableKeys).
+	if IsReloadable("mcp.key_management") {
+		t.Error("mcp.key_management must require restart, not SIGHUP reload")
+	}
+	base := mustLoad(t, "mcp:\n  key_management: lifecycle\n", nil)
+	next := mustLoad(t, "mcp:\n  key_management: full\n", nil)
+	if req := RestartRequired(base, next); !strings.Contains(strings.Join(req, ","), "mcp.key_management") {
+		t.Errorf("RestartRequired = %v, want mcp.key_management", req)
 	}
 }

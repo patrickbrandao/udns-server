@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/patrickbrandao/udns-server/internal/dnssec"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 )
 
@@ -26,10 +27,12 @@ const maxFile = 1 << 20
 // defaultWatchInterval is the default polling interval for automatic file reload.
 const defaultWatchInterval = time.Minute
 
-// Certificate source values reported in Status.Source.
+// Certificate source values reported in Status.Source and TLSInspect.Source.
 const (
-	SourceFile = "file"
-	SourceACME = "acme"
+	SourceFile    = "file"
+	SourceACME    = "acme"
+	SourceManaged = "managed"
+	SourceNone    = "none"
 )
 
 // Status describes the observable state of the server's HTTPS certificate
@@ -168,6 +171,7 @@ func (f *File) reload() (changed bool, err error) {
 		f.recordError(attempt, err)
 		return false, err
 	}
+	defer clear(keyPEM)
 
 	digest := sha256.Sum256(bytes.Join([][]byte{certPEM, keyPEM}, []byte{0}))
 	if cur := f.current.Load(); cur != nil && digest == f.digest {
@@ -352,4 +356,14 @@ func (f *File) Status() Status {
 		return *st
 	}
 	return Status{Source: SourceFile}
+}
+
+// ExportPrivateKeyDER serializes the currently loaded private key as unencrypted
+// PKCS#8 DER bytes. Callers must zero the returned slice with clear() (D-0064).
+func (f *File) ExportPrivateKeyDER() ([]byte, error) {
+	c := f.current.Load()
+	if c == nil || c.PrivateKey == nil {
+		return nil, ErrNoCertificate
+	}
+	return dnssec.MarshalAnyPrivateKeyPKCS8(c.PrivateKey)
 }

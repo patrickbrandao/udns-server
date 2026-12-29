@@ -135,6 +135,12 @@ doh:
   # and announce Alt-Svc on H1/H2 responses when HTTPS and DoH are active.
   http3: true
 
+mcp:
+  # Private-key management tools exposed over MCP (/mcp):
+  # disabled, lifecycle (default), or full (also enables private-key export
+  # tools for tokens with export_private_keys: true).
+  key_management: lifecycle
+
 transfer:
   # Maximum concurrent AXFR/IXFR/XoT/XoQ transfers (specs/019, D-0062).
   max_concurrent: 16

@@ -223,7 +223,8 @@ without restarting the server (see [Command line](cli.md#serve)):
 | `https.cert_file`, `https.key_file` | reloaded when TLS is already enabled (`https.listen`, `dot.listen` or `doq.listen` is active; the certificate files are also re-read even if the paths did not change); turning HTTPS, DoT or DoQ on or off requires a restart |
 | `sync.group_secret`, `sync.group_secret_previous` | applied at once when synchronization is already running (see [Synchronization](sync.md#rotating-the-group-secret-without-downtime)); enabling or disabling synchronization requires a restart |
 
-Changes to any other key — including `dot.listen`, `doq.listen`, `doh.enabled`, `doh.http3` and `http.unix_socket` —
+Changes to any other key — including `dot.listen`, `doq.listen`, `doh.enabled`, `doh.http3`, `http.unix_socket`
+and `mcp.key_management` —
 are logged by name as needing a restart. If the new configuration is invalid, the server logs the reason and keeps the
 running configuration.
 
@@ -265,6 +266,7 @@ Defaults marked "image" apply in the Docker image.
 | `doq.listen` | `UDNS_DOQ_LISTEN` | empty (opt-in) | UDP address of DNS over QUIC (RFC 9250) and XoQ, such as `:853` (host) or `:2853` (image; may share port `853`/`2853` with TCP `dot.listen`); empty turns DoQ off; requires a TLS certificate; changing requires restart |
 | `doh.enabled` | `UDNS_DOH_ENABLED` | `false` | serve DNS over HTTPS (RFC 8484) at `/dns-query` on the HTTP/HTTPS server; requires `http.listen`, `http.unix_socket` or `https.listen`; changing requires restart |
 | `doh.http3` | `UDNS_DOH_HTTP3` | `true` | serve DoH over HTTP/3 (QUIC/UDP on `https.listen`) and advertise `Alt-Svc` when `doh.enabled` and `https.listen` are active |
+| `mcp.key_management` | `UDNS_MCP_KEY_MANAGEMENT` | `lifecycle` | private-key management tools exposed over MCP (`/mcp`): `disabled`, `lifecycle` (default, omits raw private-key export tools), or `full` (also exposes export tools for tokens with `export_private_keys: true`); changing requires restart |
 | `transfer.max_concurrent` | `UDNS_TRANSFER_MAX_CONCURRENT` | `16` | maximum simultaneous inbound/outbound zone transfers and forwarded updates |
 | `transfer.timeout` | `UDNS_TRANSFER_TIMEOUT` | `30s` | timeout for a single zone transfer exchange |
 | `transfer.max_zone_size` | `UDNS_TRANSFER_MAX_ZONE_SIZE` | `64MB` | maximum size accepted during an inbound Secondary zone transfer, capping received wire bytes, uncompressed record bytes during transfer, cumulative IXFR state, and the resulting in-memory zone footprint |

@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/patrickbrandao/udns-server/internal/dnssec"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 )
 
@@ -83,6 +84,15 @@ type ACMEConfig struct {
 	PollInterval time.Duration
 }
 
+// ACMEAccountInfo describes non-sensitive ACME configuration and account metadata (specs/020 §4).
+type ACMEAccountInfo struct {
+	Enabled              bool   `json:"enabled"`
+	Directory            string `json:"directory"`
+	AccountURL           string `json:"account_url,omitempty"`
+	Email                string `json:"email,omitempty"`
+	AccountKeyThumbprint string `json:"account_key_thumbprint,omitempty"`
+}
+
 // ACME manages automatic issuance, persistence, serving and renewal of the server's
 // HTTPS certificate using RFC 8555 (HTTP-01) and RFC 8737 (TLS-ALPN-01).
 type ACME struct {
@@ -103,7 +113,8 @@ type ACME struct {
 	current atomic.Pointer[tls.Certificate]
 	status  atomic.Pointer[Status]
 
-	renewMu    sync.Mutex // serializes Ensure/renewal operations
+	renewMu    sync.Mutex   // serializes Ensure/RenewNow/RollAccountKey operations
+	accountMu  sync.RWMutex // guards accountKey and accountURL for concurrent reads
 	accountKey *ecdsa.PrivateKey
 	accountURL string
 
@@ -234,6 +245,7 @@ func (m *ACME) loadPersisted() error {
 	if !ok {
 		return nil
 	}
+	defer clear(keyPEM)
 
 	pair, verr := validateCertChain(certPEM, keyPEM, m.domain, m.now(), false)
 	if verr != nil {
@@ -318,7 +330,19 @@ func (m *ACME) Ensure(ctx context.Context) error {
 	if !m.NeedsRenewal() {
 		return nil
 	}
+	return m.issueAndActivateLocked(ctx)
+}
 
+// RenewNow forces immediate ACME certificate issuance or renewal regardless of the
+// remaining validity window, serialized with Ensure and RollAccountKey. On failure,
+// any previously active certificate remains in use.
+func (m *ACME) RenewNow(ctx context.Context) error {
+	m.renewMu.Lock()
+	defer m.renewMu.Unlock()
+	return m.issueAndActivateLocked(ctx)
+}
+
+func (m *ACME) issueAndActivateLocked(ctx context.Context) error {
 	attempt := m.now().UTC()
 	pair, err := m.issueCertificate(ctx)
 	if err != nil {
@@ -345,6 +369,109 @@ func (m *ACME) Ensure(ctx context.Context) error {
 			ulog.Time("not_after", pair.Leaf.NotAfter.UTC()))
 	}
 	return nil
+}
+
+// RollAccountKey rotates the ACME account key with the CA using RFC 8555 §7.3.5
+// (keyChange with nested JWS). The new account key is persisted to disk and activated
+// in memory only after the CA responds with HTTP 200 OK; on any CA error the previous
+// account key remains intact. Returns the new RFC 7638 JWK thumbprint.
+func (m *ACME) RollAccountKey(ctx context.Context) (string, error) {
+	m.renewMu.Lock()
+	defer m.renewMu.Unlock()
+
+	m.accountMu.RLock()
+	oldKey := m.accountKey
+	accURL := m.accountURL
+	m.accountMu.RUnlock()
+
+	if oldKey == nil || accURL == "" {
+		return "", ErrNoACMEAccount
+	}
+
+	dir, err := m.client.fetchDirectory(ctx)
+	if err != nil {
+		return "", err
+	}
+	if dir.KeyChange == "" {
+		return "", errors.New("cert: ACME directory does not advertise a keyChange endpoint")
+	}
+
+	newKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return "", fmt.Errorf("cert: generate new ACME account key: %w", err)
+	}
+	newThumbprint, err := jwkThumbprint(&newKey.PublicKey)
+	if err != nil {
+		clearPrivateKey(newKey)
+		return "", err
+	}
+
+	if err := m.client.changeAccountKey(ctx, dir, oldKey, newKey, accURL); err != nil {
+		clearPrivateKey(newKey)
+		return "", err
+	}
+
+	if err := m.store.saveAccountKey(newKey); err != nil {
+		// CA already accepted newKey; activate it in memory so subsequent calls match CA state,
+		// while surfacing the persistence failure to the operator.
+		m.accountMu.Lock()
+		m.accountKey = newKey
+		m.accountMu.Unlock()
+		return "", fmt.Errorf("cert: ACME CA accepted keyChange but saving new account key failed: %w", err)
+	}
+
+	m.accountMu.Lock()
+	m.accountKey = newKey
+	m.accountMu.Unlock()
+
+	if m.logger != nil {
+		m.logger.Info("ACME account key rolled",
+			ulog.String("thumbprint", newThumbprint))
+	}
+	return newThumbprint, nil
+}
+
+// AccountInfo returns non-sensitive ACME configuration and account metadata (specs/020 §4).
+func (m *ACME) AccountInfo() ACMEAccountInfo {
+	m.accountMu.RLock()
+	key := m.accountKey
+	accURL := m.accountURL
+	m.accountMu.RUnlock()
+
+	info := ACMEAccountInfo{
+		Enabled:    true,
+		Directory:  m.directory,
+		AccountURL: accURL,
+		Email:      m.email,
+	}
+	if key != nil {
+		if thumb, err := jwkThumbprint(&key.PublicKey); err == nil {
+			info.AccountKeyThumbprint = thumb
+		}
+	}
+	return info
+}
+
+// ExportAccountKeyDER serializes the ACME account private key as unencrypted PKCS#8 DER.
+// Callers must zero the returned slice with clear() (D-0064).
+func (m *ACME) ExportAccountKeyDER() ([]byte, error) {
+	m.accountMu.RLock()
+	key := m.accountKey
+	m.accountMu.RUnlock()
+	if key == nil {
+		return nil, ErrNoACMEAccount
+	}
+	return dnssec.MarshalAnyPrivateKeyPKCS8(key)
+}
+
+// ExportCertKeyDER serializes the active ACME-issued certificate's private key as
+// unencrypted PKCS#8 DER. Callers must zero the returned slice with clear() (D-0064).
+func (m *ACME) ExportCertKeyDER() ([]byte, error) {
+	c := m.current.Load()
+	if c == nil || c.PrivateKey == nil {
+		return nil, ErrNoCertificate
+	}
+	return dnssec.MarshalAnyPrivateKeyPKCS8(c.PrivateKey)
 }
 
 // Run monitors the certificate in the background and automatically renews it
@@ -418,18 +545,28 @@ func (m *ACME) preferredChallenges() []string {
 }
 
 func (m *ACME) ensureAccount(ctx context.Context, dir acmeDirectory) (*ecdsa.PrivateKey, string, error) {
-	if m.accountKey == nil {
-		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	m.accountMu.RLock()
+	key := m.accountKey
+	accURL := m.accountURL
+	m.accountMu.RUnlock()
+
+	if key == nil {
+		var err error
+		key, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
 			return nil, "", fmt.Errorf("cert: generate ACME account key: %w", err)
 		}
 		if err := m.store.saveAccountKey(key); err != nil {
+			clearPrivateKey(key)
 			return nil, "", err
 		}
+		m.accountMu.Lock()
 		m.accountKey = key
+		m.accountMu.Unlock()
 	}
-	if m.accountURL == "" {
-		accURL, err := m.client.registerAccount(ctx, dir, m.accountKey, m.email)
+	if accURL == "" {
+		var err error
+		accURL, err = m.client.registerAccount(ctx, dir, key, m.email)
 		if err != nil {
 			return nil, "", err
 		}
@@ -441,9 +578,11 @@ func (m *ACME) ensureAccount(ctx context.Context, dir acmeDirectory) (*ecdsa.Pri
 		if err := m.store.saveAccountMeta(meta); err != nil {
 			return nil, "", err
 		}
+		m.accountMu.Lock()
 		m.accountURL = accURL
+		m.accountMu.Unlock()
 	}
-	return m.accountKey, m.accountURL, nil
+	return key, accURL, nil
 }
 
 func (m *ACME) issueCertificate(ctx context.Context) (*tls.Certificate, error) {
@@ -541,6 +680,7 @@ func (m *ACME) issueWithChallenge(ctx context.Context, dir acmeDirectory, accKey
 	if err != nil {
 		return nil, err
 	}
+	defer clear(keyPEM)
 
 	pair, err := validateCertChain(certPEM, keyPEM, m.domain, m.now(), true)
 	if err != nil {

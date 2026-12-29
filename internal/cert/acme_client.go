@@ -39,6 +39,7 @@ type acmeDirectory struct {
 	NewNonce   string `json:"newNonce"`
 	NewAccount string `json:"newAccount"`
 	NewOrder   string `json:"newOrder"`
+	KeyChange  string `json:"keyChange,omitempty"`
 }
 
 type acmeProblem struct {
@@ -128,7 +129,7 @@ type jwsProtectedHeader struct {
 	Alg   string `json:"alg"`
 	JWK   *ecJWK `json:"jwk,omitempty"`
 	KID   string `json:"kid,omitempty"`
-	Nonce string `json:"nonce"`
+	Nonce string `json:"nonce,omitempty"`
 	URL   string `json:"url"`
 }
 
@@ -420,6 +421,11 @@ func (c *acmeClient) fetchDirectory(ctx context.Context) (acmeDirectory, error) 
 	} {
 		if err := c.validateURL(endpoint, true); err != nil {
 			return acmeDirectory{}, fmt.Errorf("cert: invalid directory %s endpoint: %w", name, err)
+		}
+	}
+	if dir.KeyChange != "" {
+		if err := c.validateURL(dir.KeyChange, true); err != nil {
+			return acmeDirectory{}, fmt.Errorf("cert: invalid directory keyChange endpoint: %w", err)
 		}
 	}
 	return dir, nil
@@ -721,6 +727,49 @@ func (c *acmeClient) downloadCertificate(ctx context.Context, dir acmeDirectory,
 		return nil, parseACMEProblem(resp.statusCode, resp.body)
 	}
 	return resp.body, nil
+}
+
+// changeAccountKey performs an RFC 8555 §7.3.5 account key rollover using nested JWS:
+// the inner JWS is signed by newKey with its JWK, url=dir.KeyChange, and NO nonce;
+// the outer JWS is signed by oldKey with kid=accountURL, a fresh nonce, and url=dir.KeyChange.
+func (c *acmeClient) changeAccountKey(ctx context.Context, dir acmeDirectory, oldKey, newKey *ecdsa.PrivateKey, accountURL string) error {
+	if dir.KeyChange == "" {
+		return errors.New("cert: ACME directory does not advertise a keyChange endpoint")
+	}
+	if err := c.validateURL(dir.KeyChange, true); err != nil {
+		return fmt.Errorf("cert: invalid ACME keyChange URL: %w", err)
+	}
+	if oldKey == nil || newKey == nil || accountURL == "" {
+		return errors.New("cert: keyChange requires registered account and both keys")
+	}
+	oldJWK, err := makeECJWK(&oldKey.PublicKey)
+	if err != nil {
+		return err
+	}
+	innerObj := struct {
+		Account string `json:"account"`
+		OldKey  ecJWK  `json:"oldKey"`
+	}{
+		Account: accountURL,
+		OldKey:  oldJWK,
+	}
+	innerPayload, err := json.Marshal(innerObj)
+	if err != nil {
+		return fmt.Errorf("cert: marshal keyChange payload: %w", err)
+	}
+	// RFC 8555 §7.3.5: inner JWS carries jwk (newKey), url=keyChange, and MUST NOT carry nonce.
+	innerJWS, err := signJWS(newKey, "", "", dir.KeyChange, innerPayload)
+	if err != nil {
+		return fmt.Errorf("cert: sign inner keyChange JWS: %w", err)
+	}
+	resp, err := c.postSigned(ctx, dir.NewNonce, dir.KeyChange, oldKey, accountURL, innerJWS, "application/json")
+	if err != nil {
+		return fmt.Errorf("cert: ACME keyChange failed: %w", err)
+	}
+	if resp.statusCode != http.StatusOK {
+		return parseACMEProblem(resp.statusCode, resp.body)
+	}
+	return nil
 }
 
 func readLimitedBody(r io.Reader) ([]byte, error) {

@@ -42,26 +42,29 @@ type fakeACMEServer struct {
 	caCert *x509.Certificate
 	caPEM  []byte
 
-	mu                 sync.Mutex
-	nowFn              func() time.Time
-	nonces             map[string]bool
-	accounts           map[string]*ecdsa.PublicKey
-	orders             map[string]*fakeOrder
-	authzs             map[string]*fakeAuthz
-	certs              map[string][]byte
-	nextID             int
-	offeredChallenges  []string
-	forceBadNonceCount int
-	failOrders         bool
-	failHTTP01         bool
-	issueWrongDomain   string
-	issueExpired       bool
-	issueCorruptPEM    bool
-	http01Target       string // base URL of client's HTTP-01 server (e.g. http://127.0.0.1:xxxx)
-	alpnTargetAddr     string // host:port of client's HTTPS/TLS-ALPN-01 listener
-	ordersCreated      int
-	badNonceReturned   int
-	accountsRegistered int
+	mu                  sync.Mutex
+	nowFn               func() time.Time
+	nonces              map[string]bool
+	accounts            map[string]*ecdsa.PublicKey
+	orders              map[string]*fakeOrder
+	authzs              map[string]*fakeAuthz
+	certs               map[string][]byte
+	nextID              int
+	offeredChallenges   []string
+	forceBadNonceCount  int
+	failOrders          bool
+	failHTTP01          bool
+	issueWrongDomain    string
+	issueExpired        bool
+	issueCorruptPEM     bool
+	http01Target        string // base URL of client's HTTP-01 server (e.g. http://127.0.0.1:xxxx)
+	alpnTargetAddr      string // host:port of client's HTTPS/TLS-ALPN-01 listener
+	ordersCreated       int
+	badNonceReturned    int
+	accountsRegistered  int
+	omitKeyChange       bool
+	failKeyChange       bool
+	keyChangesCompleted int
 }
 
 type fakeOrder struct {
@@ -163,11 +166,18 @@ func (s *fakeACMEServer) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		writeTestJSON(s.t, w, acmeDirectory{
+		s.mu.Lock()
+		omitKC := s.omitKeyChange
+		s.mu.Unlock()
+		dir := acmeDirectory{
 			NewNonce:   s.srv.URL + "/new-nonce",
 			NewAccount: s.srv.URL + "/new-account",
 			NewOrder:   s.srv.URL + "/new-order",
-		})
+		}
+		if !omitKC {
+			dir.KeyChange = s.srv.URL + "/key-change"
+		}
+		writeTestJSON(s.t, w, dir)
 		return
 
 	case "/new-nonce":
@@ -284,6 +294,8 @@ func (s *fakeACMEServer) handle(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/new-account":
 		s.handleNewAccount(w, pub, payload)
+	case r.URL.Path == "/key-change":
+		s.handleKeyChange(w, hdr.KID, pub, payload)
 	case r.URL.Path == "/new-order":
 		s.handleNewOrder(w, payload)
 	case strings.HasPrefix(r.URL.Path, "/authz/"):
@@ -336,6 +348,91 @@ func (s *fakeACMEServer) handleNewAccount(w http.ResponseWriter, pub *ecdsa.Publ
 		Status  string   `json:"status"`
 		Contact []string `json:"contact,omitempty"`
 	}{Status: "valid", Contact: req.Contact})
+}
+
+func (s *fakeACMEServer) handleKeyChange(w http.ResponseWriter, accountURL string, oldPub *ecdsa.PublicKey, payload []byte) {
+	// Parse inner flattened JWS (RFC 8555 §7.3.5).
+	var inner jwsBody
+	if err := json.Unmarshal(payload, &inner); err != nil {
+		s.writeProblem(w, http.StatusBadRequest, "urn:ietf:params:acme:error:malformed", "invalid inner JWS JSON")
+		return
+	}
+	innerHdrBytes, err := base64.RawURLEncoding.DecodeString(inner.Protected)
+	if err != nil {
+		s.writeProblem(w, http.StatusBadRequest, "urn:ietf:params:acme:error:malformed", "invalid inner protected header")
+		return
+	}
+	// RFC 8555 §7.3.5: inner JWS MUST NOT contain a "nonce" header parameter.
+	var rawHdr map[string]json.RawMessage
+	if err := json.Unmarshal(innerHdrBytes, &rawHdr); err != nil {
+		s.writeProblem(w, http.StatusBadRequest, "urn:ietf:params:acme:error:malformed", "invalid inner protected JSON")
+		return
+	}
+	if _, hasNonce := rawHdr["nonce"]; hasNonce {
+		s.writeProblem(w, http.StatusBadRequest, "urn:ietf:params:acme:error:malformed", "inner JWS MUST NOT contain nonce")
+		return
+	}
+	var innerHdr jwsProtectedHeader
+	if err := json.Unmarshal(innerHdrBytes, &innerHdr); err != nil {
+		s.writeProblem(w, http.StatusBadRequest, "urn:ietf:params:acme:error:malformed", "invalid inner protected fields")
+		return
+	}
+	if innerHdr.Alg != "ES256" || innerHdr.JWK == nil || innerHdr.KID != "" {
+		s.writeProblem(w, http.StatusBadRequest, "urn:ietf:params:acme:error:malformed", "inner JWS requires ES256 and jwk without kid")
+		return
+	}
+	wantURL := s.srv.URL + "/key-change"
+	if innerHdr.URL != wantURL {
+		s.writeProblem(w, http.StatusBadRequest, "urn:ietf:params:acme:error:malformed", "inner JWS url mismatch")
+		return
+	}
+	newPub, err := parseECJWK(innerHdr.JWK)
+	if err != nil {
+		s.writeProblem(w, http.StatusBadRequest, "urn:ietf:params:acme:error:malformed", err.Error())
+		return
+	}
+	if !verifyJWSES256(newPub, inner.Protected, inner.Payload, inner.Signature) {
+		s.writeProblem(w, http.StatusForbidden, "urn:ietf:params:acme:error:unauthorized", "invalid inner JWS signature")
+		return
+	}
+	innerPayloadBytes, err := base64.RawURLEncoding.DecodeString(inner.Payload)
+	if err != nil {
+		s.writeProblem(w, http.StatusBadRequest, "urn:ietf:params:acme:error:malformed", "invalid inner payload base64")
+		return
+	}
+	var innerReq struct {
+		Account string `json:"account"`
+		OldKey  ecJWK  `json:"oldKey"`
+	}
+	if err := json.Unmarshal(innerPayloadBytes, &innerReq); err != nil {
+		s.writeProblem(w, http.StatusBadRequest, "urn:ietf:params:acme:error:malformed", "invalid inner payload JSON")
+		return
+	}
+	if innerReq.Account != accountURL {
+		s.writeProblem(w, http.StatusBadRequest, "urn:ietf:params:acme:error:malformed", "inner account URL does not match outer kid")
+		return
+	}
+	oldJWK, err := makeECJWK(oldPub)
+	if err != nil || innerReq.OldKey != oldJWK {
+		s.writeProblem(w, http.StatusBadRequest, "urn:ietf:params:acme:error:malformed", "inner oldKey does not match current account key")
+		return
+	}
+
+	s.mu.Lock()
+	if s.failKeyChange {
+		s.mu.Unlock()
+		s.writeProblem(w, http.StatusInternalServerError, "urn:ietf:params:acme:error:serverInternal", "simulated CA keyChange failure")
+		return
+	}
+	s.accounts[accountURL] = newPub
+	s.keyChangesCompleted++
+	s.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	writeTestJSON(s.t, w, struct {
+		Status string `json:"status"`
+	}{Status: "valid"})
 }
 
 func (s *fakeACMEServer) handleNewOrder(w http.ResponseWriter, payload []byte) {
@@ -2358,4 +2455,246 @@ func TestACMEOrderTooManyAuthorizationsAndCrossOriginAuthz(t *testing.T) {
 			t.Fatalf("Ensure with cross-origin authz = %v, want origin mismatch error", err)
 		}
 	})
+}
+
+func TestACMERenewNowAndAccountKeyRollover(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+
+	ca := newFakeACMEServer(t, nowFn)
+	dataDir := t.TempDir()
+
+	var logBuf bytes.Buffer
+	logger, err := ulog.New(ulog.Options{
+		Server:  "ns1.example.net",
+		Level:   ulog.LevelInfo,
+		Service: []ulog.Destination{ulog.DestStdout},
+		Stdout:  &logBuf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = logger.Shutdown(context.Background()) }()
+
+	mgr, err := NewACME(ACMEConfig{
+		Domain:         "ns1.example.net",
+		Email:          "ops@example.net",
+		Directory:      ca.directoryURL(),
+		AcceptTerms:    true,
+		DataDir:        dataDir,
+		HTTPPortActive: true,
+		Challenge:      ChallengeHTTP01,
+		HTTPClient:     ca.httpClient(),
+		Logger:         logger,
+		Now:            nowFn,
+		PollInterval:   time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Before any registration, RollAccountKey and ExportAccountKeyDER must report ErrNoACMEAccount,
+	// and ExportCertKeyDER must report ErrNoCertificate.
+	if _, err := mgr.RollAccountKey(context.Background()); !errors.Is(err, ErrNoACMEAccount) {
+		t.Fatalf("RollAccountKey before registration = %v, want ErrNoACMEAccount", err)
+	}
+	if _, err := mgr.ExportAccountKeyDER(); !errors.Is(err, ErrNoACMEAccount) {
+		t.Fatalf("ExportAccountKeyDER before registration = %v, want ErrNoACMEAccount", err)
+	}
+	if _, err := mgr.ExportCertKeyDER(); !errors.Is(err, ErrNoCertificate) {
+		t.Fatalf("ExportCertKeyDER before issuance = %v, want ErrNoCertificate", err)
+	}
+
+	httpSrv := httptest.NewServer(mgr.HTTPHandler())
+	t.Cleanup(httpSrv.Close)
+	ca.mu.Lock()
+	ca.http01Target = httpSrv.URL
+	ca.mu.Unlock()
+
+	// Issue initial certificate via Ensure.
+	if err := mgr.Ensure(context.Background()); err != nil {
+		t.Fatalf("initial Ensure failed: %v", err)
+	}
+	if mgr.NeedsRenewal() {
+		t.Fatal("freshly issued certificate should not need renewal")
+	}
+	cert1, err := mgr.GetCertificate(nil)
+	if err != nil {
+		t.Fatalf("GetCertificate: %v", err)
+	}
+
+	info1 := mgr.AccountInfo()
+	if !info1.Enabled || info1.Directory != ca.directoryURL() || info1.Email != "ops@example.net" || info1.AccountURL == "" || info1.AccountKeyThumbprint == "" {
+		t.Fatalf("unexpected AccountInfo after registration: %+v", info1)
+	}
+
+	// RenewNow must force immediate renewal even when NeedsRenewal() is false.
+	mu.Lock()
+	now = now.Add(2 * time.Hour)
+	mu.Unlock()
+	if err := mgr.RenewNow(context.Background()); err != nil {
+		t.Fatalf("RenewNow failed: %v", err)
+	}
+	cert2, err := mgr.GetCertificate(nil)
+	if err != nil {
+		t.Fatalf("GetCertificate after RenewNow: %v", err)
+	}
+	if bytes.Equal(cert1.Certificate[0], cert2.Certificate[0]) {
+		t.Fatal("RenewNow did not replace the active certificate")
+	}
+	ca.mu.Lock()
+	ordersAfterRenew := ca.ordersCreated
+	ca.mu.Unlock()
+	if ordersAfterRenew != 2 {
+		t.Fatalf("ordersCreated = %d, want 2", ordersAfterRenew)
+	}
+
+	// RenewNow failure must preserve cert2 and report RenewalFailing=true.
+	ca.mu.Lock()
+	ca.failOrders = true
+	ca.mu.Unlock()
+	if err := mgr.RenewNow(context.Background()); err == nil {
+		t.Fatal("expected RenewNow failure when CA fails orders")
+	}
+	if got, _ := mgr.GetCertificate(nil); got == nil || !bytes.Equal(got.Certificate[0], cert2.Certificate[0]) {
+		t.Fatal("failed RenewNow did not preserve current certificate")
+	}
+	if st := mgr.Status(); !st.RenewalFailing || st.LastError == "" {
+		t.Fatalf("expected RenewalFailing=true after failed RenewNow, got %+v", st)
+	}
+	ca.mu.Lock()
+	ca.failOrders = false
+	ca.mu.Unlock()
+
+	// Export account key and cert key DER.
+	accDER1, err := mgr.ExportAccountKeyDER()
+	if err != nil || len(accDER1) == 0 {
+		t.Fatalf("ExportAccountKeyDER: err=%v len=%d", err, len(accDER1))
+	}
+	defer clear(accDER1)
+	certKeyDER, err := mgr.ExportCertKeyDER()
+	if err != nil || len(certKeyDER) == 0 {
+		t.Fatalf("ExportCertKeyDER: err=%v len=%d", err, len(certKeyDER))
+	}
+	defer clear(certKeyDER)
+
+	// Snapshot account.key bytes on disk before failed keyChange.
+	accKeyPath := filepath.Join(dataDir, "acme", accountKeyFile)
+	origDiskKey, err := os.ReadFile(accKeyPath)
+	if err != nil {
+		t.Fatalf("read account.key: %v", err)
+	}
+
+	// 1. CA failure during keyChange MUST keep old key intact on disk and in memory.
+	ca.mu.Lock()
+	ca.failKeyChange = true
+	ca.mu.Unlock()
+	if _, err := mgr.RollAccountKey(context.Background()); err == nil {
+		t.Fatal("expected RollAccountKey to fail when CA rejects keyChange")
+	}
+	if got := mgr.AccountInfo().AccountKeyThumbprint; got != info1.AccountKeyThumbprint {
+		t.Fatalf("thumbprint changed after failed keyChange: got %q want %q", got, info1.AccountKeyThumbprint)
+	}
+	afterFailDiskKey, err := os.ReadFile(accKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(origDiskKey, afterFailDiskKey) {
+		t.Fatal("account.key on disk was modified despite CA failure")
+	}
+	ca.mu.Lock()
+	ca.failKeyChange = false
+	// Also force a badNonce on the first keyChange attempt to test retry.
+	ca.forceBadNonceCount = 1
+	ca.mu.Unlock()
+
+	// 2. Successful RFC 8555 §7.3.5 keyChange (with badNonce retry).
+	newThumb, err := mgr.RollAccountKey(context.Background())
+	if err != nil {
+		t.Fatalf("RollAccountKey failed: %v", err)
+	}
+	if newThumb == "" || newThumb == info1.AccountKeyThumbprint {
+		t.Fatalf("unexpected new thumbprint %q (old %q)", newThumb, info1.AccountKeyThumbprint)
+	}
+	if got := mgr.AccountInfo().AccountKeyThumbprint; got != newThumb {
+		t.Fatalf("AccountInfo thumbprint = %q, want %q", got, newThumb)
+	}
+	ca.mu.Lock()
+	kcCount := ca.keyChangesCompleted
+	bnCount := ca.badNonceReturned
+	ca.mu.Unlock()
+	if kcCount != 1 {
+		t.Fatalf("keyChangesCompleted = %d, want 1", kcCount)
+	}
+	if bnCount < 1 {
+		t.Fatalf("expected badNonce retry during keyChange, badNonceReturned = %d", bnCount)
+	}
+
+	// Verify account.key on disk changed and reloads with the new thumbprint.
+	newDiskKey, err := os.ReadFile(accKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(origDiskKey, newDiskKey) {
+		t.Fatal("account.key on disk was not updated after successful keyChange")
+	}
+	reloaded, err := NewACME(ACMEConfig{
+		Domain:         "ns1.example.net",
+		Email:          "ops@example.net",
+		Directory:      ca.directoryURL(),
+		AcceptTerms:    true,
+		DataDir:        dataDir,
+		HTTPPortActive: true,
+		Challenge:      ChallengeHTTP01,
+		HTTPClient:     ca.httpClient(),
+		Now:            nowFn,
+		PollInterval:   time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("reload ACME after keyChange: %v", err)
+	}
+	if got := reloaded.AccountInfo().AccountKeyThumbprint; got != newThumb {
+		t.Fatalf("reloaded AccountInfo thumbprint = %q, want %q", got, newThumb)
+	}
+
+	// Subsequent RenewNow must authenticate cleanly with the new account key against the CA.
+	if err := mgr.RenewNow(context.Background()); err != nil {
+		t.Fatalf("RenewNow after keyChange failed: %v", err)
+	}
+
+	// 3. Directory without keyChange endpoint must return a clear error.
+	ca.mu.Lock()
+	ca.omitKeyChange = true
+	ca.mu.Unlock()
+	if _, err := mgr.RollAccountKey(context.Background()); err == nil || !strings.Contains(err.Error(), "keyChange") {
+		t.Fatalf("RollAccountKey without keyChange endpoint = %v, want keyChange error", err)
+	}
+	ca.mu.Lock()
+	ca.omitKeyChange = false
+	ca.mu.Unlock()
+}
+
+func TestACMEDirectoryInvalidKeyChangeURL(t *testing.T) {
+	var srv *httptest.Server
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/directory" {
+			writeTestJSON(t, w, acmeDirectory{
+				NewNonce:   srv.URL + "/new-nonce",
+				NewAccount: srv.URL + "/new-account",
+				NewOrder:   srv.URL + "/new-order",
+				KeyChange:  "https://evil.example.net/key-change",
+			})
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	c := newACMEClient(srv.URL+"/directory", srv.Client(), time.Millisecond)
+	if _, err := c.fetchDirectory(context.Background()); err == nil || !strings.Contains(err.Error(), "keyChange") {
+		t.Fatalf("fetchDirectory with cross-origin keyChange = %v, want keyChange error", err)
+	}
 }

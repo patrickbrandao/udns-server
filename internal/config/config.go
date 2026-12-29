@@ -28,6 +28,7 @@ type Config struct {
 	DoT       DoT
 	DoQ       DoQ
 	DoH       DoH
+	MCP       MCPConfig
 	Transfer  Transfer
 	Sync      Sync
 	Admin     Admin
@@ -168,6 +169,21 @@ type DoH struct {
 	// HTTP3 enables DoH over HTTP/3 (RFC 9114) on UDP of https.listen with Alt-Svc when
 	// HTTPS and DoH are active (default true, D-0061).
 	HTTP3 bool
+}
+
+// MCPKeyManagement modes for mcp.key_management (specs/016, specs/020 §6, D-0071).
+const (
+	MCPKeyManagementDisabled  = "disabled"
+	MCPKeyManagementLifecycle = "lifecycle"
+	MCPKeyManagementFull      = "full"
+)
+
+// MCPConfig configures the Model Context Protocol server (specs/016, specs/020 §6, D-0071).
+type MCPConfig struct {
+	// KeyManagement controls which private-key tools are exposed over MCP (/mcp):
+	// "disabled", "lifecycle" (default), or "full" (includes private key export tools
+	// for tokens with export_private_keys: true).
+	KeyManagement string
 }
 
 // Transfer configures zone transfers (AXFR/IXFR/XoT/XoQ) for Primary and Secondary zones (specs/019, D-0062, D-0063).
