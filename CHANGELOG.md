@@ -5,8 +5,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-29
+
 ### Added
 
+- **Expose effective caller roles on `RecordGroup`/`View` and `User.tenants` in `/api/v1` (`internal/auth`, `internal/api`, `openapi.yaml`, `web/src/api`):**
+  added optional `RecordGroup.role` (`GroupRole`), `View.role` (`DefaultViewRole`, mapping `administrator -> zone_admin`),
+  and Global Admin `User.tenants` backed by `Auth.AccountTenants` with strict restricted-token refusal and anti-oracle
+  isolation (task `120`).
 - **Add F19 multi-tenancy web UI, granular zone/view/group permissions matrix, Tenants pages, extended token scopes, and strict view/capability isolation (`web/`, `docs/web-interface.md`):**
   (1) extended `web/src/api/client.ts` and the simulated mock server (`web/src/mock/`) with all 14 new multi-tenancy
   and granular permission endpoints (`getPermission`, `setPermission` with `views_mode`/`views`/`capabilities`/`record_rules`,
@@ -50,6 +56,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   provisioning, `scoped_admin` group hiding, and an explicit single-view `view_editor` actor (`148` matrix checks);
   (3) updated `test/groups/` (`make groups`) for F19 fail-closed `KindGroupPermission` enforcement and `test/sync/`
   (`make sync`) for dynamic `PreviousProtocolVersion <-> ProtocolVersion` (`v2 <-> v3`) wire handshakes (task `119`).
+
+### Fixed
+
+- **Scope zone history without `?view=` to `@default` when accessible (`internal/api/history.go`, `internal/mcp/tools_history.go`):**
+  prevented `GET /zones/{zone}/history` and MCP `get_history` without an explicit `view` parameter from mixing named-view
+  batches into default-view history for callers with `@default` access, restoring parity with `POST /zones/{zone}/restore`
+  and `ViewQuery` while preserving named-view-only history filtering when `@default == none` (task `121`).
 - **Add F19 multi-tenancy authorization engine, HTTP API, OpenAPI contract, and MCP `list_views` (`internal/auth`, `internal/api`, `internal/mcp`, `openapi.yaml`, `test/roles`, `web/src/api`, `docs/`):**
   (1) extended `internal/auth` with granular per-zone roles (`none`, `viewer`, `editor`, `zone_admin`, `administrator`),
   customizable `ZoneCapabilities` (`manage_dnssec`, `manage_views`, `manage_transfers`, `manage_tsig`,
