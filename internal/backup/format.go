@@ -75,6 +75,8 @@ type VerifyResult struct {
 	ChunkCount    int       `json:"chunk_count"`
 	Zones         int       `json:"zones"`
 	RRsets        int       `json:"rrsets"`
+	RecordGroups  int       `json:"record_groups,omitempty"`
+	GroupRRsets   int       `json:"group_rrsets,omitempty"`
 	Accounts      int       `json:"accounts"`
 	Batches       int       `json:"batches"`
 }
@@ -486,7 +488,7 @@ func validateAndDeliverChunk(
 	i, count int,
 	chunk *store.SnapshotChunk,
 	summary *VerifyResult,
-	seenItems, seenRRsets map[[32]byte]struct{},
+	seenItems, seenRRsets, seenGroupRRsets map[[32]byte]struct{},
 	clearAfter bool,
 	onChunk func(store.SnapshotChunk) error,
 ) error {
@@ -530,6 +532,8 @@ func validateAndDeliverChunk(
 				summary.Zones++
 			case store.KindAccount:
 				summary.Accounts++
+			case store.KindRecordGroup:
+				summary.RecordGroups++
 			}
 		}
 	}
@@ -548,6 +552,22 @@ func validateAndDeliverChunk(
 		seenRRsets[d] = struct{}{}
 		if !rr.Value.IsZero() {
 			summary.RRsets++
+		}
+	}
+	for _, gr := range chunk.GroupRRsets {
+		k := store.Key{
+			Kind: gr.Key.Kind,
+			ID:   gr.Key.ID,
+			Name: gr.Key.Name.Lower(),
+			Type: gr.Key.Type,
+		}
+		d := backupKeyDigest(k)
+		if _, dup := seenGroupRRsets[d]; dup {
+			return fmt.Errorf("%w: duplicate group rrset %s", ErrCorruptPayload, k)
+		}
+		seenGroupRRsets[d] = struct{}{}
+		if !gr.Value.IsZero() {
+			summary.GroupRRsets++
 		}
 	}
 	summary.Batches += len(chunk.Batches)
@@ -572,6 +592,7 @@ func decodeChunksStreamInternal(r io.Reader, knownLen int64, clearAfter bool, on
 	var summary VerifyResult
 	seenItems := make(map[[32]byte]struct{})
 	seenRRsets := make(map[[32]byte]struct{})
+	seenGroupRRsets := make(map[[32]byte]struct{})
 
 	count, err := walkRawFrames(r, knownLen, func(i, total int, frame []byte) error {
 		chunk, uerr := store.UnmarshalWireSnapshot(frame)
@@ -579,7 +600,7 @@ func decodeChunksStreamInternal(r io.Reader, knownLen int64, clearAfter bool, on
 		if uerr != nil {
 			return fmt.Errorf("%w: chunk %d: %w", ErrCorruptPayload, i, uerr)
 		}
-		return validateAndDeliverChunk(i, total, &chunk, &summary, seenItems, seenRRsets, clearAfter, onChunk)
+		return validateAndDeliverChunk(i, total, &chunk, &summary, seenItems, seenRRsets, seenGroupRRsets, clearAfter, onChunk)
 	})
 	if err != nil {
 		return VerifyResult{}, err

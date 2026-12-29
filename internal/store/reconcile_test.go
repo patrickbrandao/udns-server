@@ -1022,7 +1022,7 @@ func TestUndone(t *testing.T) {
 	newest = create(newServer(t).after(time.Minute))
 	f.receive(t, newest)
 	check("a deletion older than the creation", f.receive(t, remove(g.after(time.Second))), "")
-	if got := f.created(t, Key{Kind: KindPermission, Zone: zone.Zone, Account: "ana"}); got != (Creations{newest.Version, newest.Version}) {
+	if got := f.created(t, Key{Kind: KindPermission, Zone: zone.Zone, Account: "ana"}); got != (Creations{Zone: newest.Version, Account: newest.Version}) {
 		t.Errorf("the creations after it: %v", got)
 	}
 }

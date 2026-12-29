@@ -100,20 +100,21 @@ func (v *Version) Scan(src any) error {
 	return nil
 }
 
-// Creations has the version of the creation of the zone, and the one of the account, that an item
-// belongs to, or is. The one that its kind does not have is "never". Who made a change did it on
-// the zone and the account of these creations: on another one of the same name, it has no effect.
-type Creations struct{ Zone, Account Version }
+// Creations has the version of the creation of the zone, the account, and the record group that
+// an item belongs to, or is. Any dimension that its kind does not have is "never". Who made a
+// change did it on the zone, account, or group of these creations: on another one of the same
+// name, it has no effect.
+type Creations struct{ Zone, Account, Group Version }
 
-// void reports whether what was made under c has no effect, given the floors of its zone and of
-// its account.
+// void reports whether what was made under c has no effect, given the floors of its zone,
+// account, and record group.
 func (c Creations) void(floor Creations) bool {
-	return c.Zone.Less(floor.Zone) || c.Account.Less(floor.Account)
+	return c.Zone.Less(floor.Zone) || c.Account.Less(floor.Account) || c.Group.Less(floor.Group)
 }
 
 // within reports whether every floor that makes o void makes c void too.
 func (c Creations) within(o Creations) bool {
-	return !o.Zone.Less(c.Zone) && !o.Account.Less(c.Account)
+	return !o.Zone.Less(c.Zone) && !o.Account.Less(c.Account) && !o.Group.Less(c.Group)
 }
 
 func (id ServerID) bytes() []byte { return binary.BigEndian.AppendUint64(nil, uint64(id)) }

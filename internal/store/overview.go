@@ -53,18 +53,19 @@ func (a SetID) IsChallenge() bool {
 	return a.Type == dns.TypeTXT && bytes.HasPrefix(a.Name.Lower().AppendWire(nil), []byte(label))
 }
 
-// RRsetMeta stores optional synchronized metadata for one RRset in a zone (D-0008, D-0057).
+// RRsetMeta stores optional synchronized metadata for one RRset in a zone (D-0008, D-0057, D-0069).
 type RRsetMeta struct {
-	Disabled  bool       `json:"disabled,omitempty"`
-	Comment   string     `json:"comment,omitempty"`
-	ExpiresAt *time.Time `json:"expires_at,omitempty"`
-	AutoHints bool       `json:"auto_hints,omitempty"`
-	Weights   []uint32   `json:"weights,omitempty"`
+	Disabled       bool       `json:"disabled,omitempty"`
+	Comment        string     `json:"comment,omitempty"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+	AutoHints      bool       `json:"auto_hints,omitempty"`
+	Weights        []uint32   `json:"weights,omitempty"`
+	OverrideGroups bool       `json:"override_groups,omitempty"`
 }
 
-// IsZero reports whether m carries no persisted F10/F11 metadata.
+// IsZero reports whether m carries no persisted F10/F11/F18 metadata.
 func (m RRsetMeta) IsZero() bool {
-	return !m.Disabled && m.Comment == "" && m.ExpiresAt == nil && !m.AutoHints && len(m.Weights) == 0
+	return !m.Disabled && m.Comment == "" && m.ExpiresAt == nil && !m.AutoHints && len(m.Weights) == 0 && !m.OverrideGroups
 }
 
 // ParseRRsetMeta decodes the JSON value of KindRRset metadata. Unknown fields are ignored
@@ -114,7 +115,7 @@ func EqualRRsetMeta(a, b *RRsetMeta) bool {
 	if b != nil {
 		mb = *b
 	}
-	if ma.Disabled != mb.Disabled || ma.Comment != mb.Comment || ma.AutoHints != mb.AutoHints {
+	if ma.Disabled != mb.Disabled || ma.Comment != mb.Comment || ma.AutoHints != mb.AutoHints || ma.OverrideGroups != mb.OverrideGroups {
 		return false
 	}
 	if (ma.ExpiresAt == nil) != (mb.ExpiresAt == nil) {
@@ -160,7 +161,7 @@ func mergeRRsetMetaJSON(existing string, m RRsetMeta) (json.RawMessage, error) {
 	hasUnknown := false
 	for k := range obj {
 		switch k {
-		case "disabled", "comment", "expires_at", "auto_hints", "weights":
+		case "disabled", "comment", "expires_at", "auto_hints", "weights", "override_groups":
 		default:
 			hasUnknown = true
 		}
@@ -205,6 +206,11 @@ func mergeRRsetMetaJSON(existing string, m RRsetMeta) (json.RawMessage, error) {
 	} else {
 		delete(obj, "weights")
 	}
+	if clean.OverrideGroups {
+		obj["override_groups"] = json.RawMessage("true")
+	} else {
+		delete(obj, "override_groups")
+	}
 	if len(obj) == 0 {
 		return nil, nil
 	}
@@ -241,6 +247,7 @@ type ZoneData struct {
 	Transfer        *ZoneTransferConfig  `json:"transfer,omitempty"`
 	CatalogMembers  []CatalogMember      `json:"catalog_members,omitempty"`
 	CatalogCOO      string               `json:"catalog_coo,omitempty"`
+	RecordGroups    []string             `json:"record_groups,omitempty"`
 }
 
 // ParseZoneData decodes the JSON value of a KindZone item. Unknown fields are ignored
@@ -274,10 +281,14 @@ func EncodeZoneData(z ZoneData) json.RawMessage {
 	if len(clean.RRsetMeta) == 0 {
 		clean.RRsetMeta = nil
 	}
+	if len(clean.RecordGroups) == 0 {
+		clean.RecordGroups = nil
+	}
 	if !clean.QueryLogEnabled && !clean.Disabled && clean.RRsetMeta == nil &&
 		clean.AliasOf == "" && clean.AutoPTR == nil && clean.Template == "" && !clean.ECSEnabled &&
 		clean.ConfineToZone == nil && clean.ReportChannel == nil &&
-		clean.Kind == "" && clean.Transfer == nil && len(clean.CatalogMembers) == 0 && clean.CatalogCOO == "" {
+		clean.Kind == "" && clean.Transfer == nil && len(clean.CatalogMembers) == 0 && clean.CatalogCOO == "" &&
+		len(clean.RecordGroups) == 0 {
 		return json.RawMessage(`{}`)
 	}
 	b, err := json.Marshal(clean)
@@ -408,11 +419,13 @@ type ZoneInfo struct {
 	// CatalogMembers and CatalogCOO hold RFC 9432 v2 Producer metadata when Kind == ZoneKindCatalog.
 	CatalogMembers []CatalogMember
 	CatalogCOO     string
-	// Disabled, AliasOf, Template, and AutoPTR hold F10/F11 synchronized zone metadata (D-0057).
-	Disabled bool
-	AliasOf  string
-	Template string
-	AutoPTR  *AutoPTRConfig
+	// Disabled, AliasOf, Template, AutoPTR, RecordGroups, and GroupWarnings hold F10/F11/F18 synchronized zone metadata.
+	Disabled      bool
+	AliasOf       string
+	Template      string
+	AutoPTR       *AutoPTRConfig
+	RecordGroups  []string
+	GroupWarnings []dns.CompositionWarning
 
 	copy *zoneCopy
 }
@@ -467,6 +480,8 @@ func (c *zoneCopy) info(zone dns.Name, now time.Time) ZoneInfo {
 		AliasOf:         zd.AliasOf,
 		Template:        zd.Template,
 		AutoPTR:         cloneAutoPTRConfig(zd.AutoPTR),
+		RecordGroups:    slices.Clone(c.recordGroups),
+		GroupWarnings:   slices.Clone(c.groupWarnings),
 		copy:            c,
 	}
 	for j := range c.marked {

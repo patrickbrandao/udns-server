@@ -1266,7 +1266,7 @@ func (s *Store) swapCopies(mutate func(map[Key]*zoneCopy) bool) {
 	if !mutate(zones) {
 		return
 	}
-	s.copies.Store(newZoneCopies(zones))
+	s.copies.Store(newZoneCopiesWithGroups(zones, cur.groups))
 }
 
 // ZoneTransferChange updates a zone's transfer/secondary/catalog configuration.

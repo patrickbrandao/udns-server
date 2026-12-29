@@ -100,6 +100,9 @@ func (s *Store) sign(ctx context.Context, r *renewal, refuse bool) (failed []Not
 	limited, cancel := context.WithTimeoutCause(ctx, s.signLimit, errSignLimit)
 	defer cancel()
 	for _, z := range r.renewed {
+		if z.noResign {
+			continue
+		}
 		err := s.signZone(limited, s.signer, z)
 		if ctx.Err() != nil { // it is who asked that gave up
 			return nil, fmt.Errorf("undone before the commit: %w", ctx.Err())
@@ -232,7 +235,7 @@ func (s *Store) resign(ctx context.Context, what func(*zoneCopies) (Signer, []Ke
 	defer func() { _ = conn.Close() }()
 	current := s.copies.Load()
 	signer, zones := what(current)
-	next := &renewal{current: current, zones: maps.Clone(current.zones), changed: true}
+	next := &renewal{current: current, zones: maps.Clone(current.zones), groups: current.groups, changed: true}
 	for _, k := range zones {
 		k = k.normalized()
 		before := current.zones[k]

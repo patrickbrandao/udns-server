@@ -19,9 +19,11 @@ import (
 // after the database confirms it. This happens while the batch still holds the writing
 // connection, so the order is the one of the database, and the next batch starts from them.
 
-// zoneCopies has every zone that exists, of every view.
+// zoneCopies has every zone that exists, of every view, plus all Record Groups and their reverse index.
 type zoneCopies struct {
 	zones           map[Key]*zoneCopy
+	groups          map[string]*recordGroupCopy               // group name -> immutable record group copy (specs/021)
+	groupDeps       map[string][]Key                          // group name -> sorted distinct zone/view Keys referencing this group
 	served          *dns.Zones                                // the ones of the default view
 	catalogs        map[dns.Name]*dns.Zone                    // lower-case zone name -> served producer catalog zone (RFC 9432 §4/§7)
 	views           map[dns.Name][]ViewRule                   // lower-case zone name -> active named views sorted by (Priority ASC, Name ASC)
@@ -32,6 +34,27 @@ type zoneCopies struct {
 	autoPTR         map[dns.Name]*dns.AutoPTR                 // lower-case zone name -> pre-compiled AutoPTR for unsigned reverse zones (F11)
 	weighted        map[*dns.Zone]map[SetID]*dns.WeightedPool // served *dns.Zone -> pre-compiled weighted pools (F11)
 	hasCountryViews bool
+}
+
+type recordGroupRRset struct {
+	relOwner string
+	relName  dns.Name
+	typ      dns.Type
+	version  Version
+	data     GroupRRsetData
+	active   bool
+}
+
+type recordGroupCopy struct {
+	name      string
+	version   Version
+	newest    Version
+	floor     Version
+	created   Version
+	data      RecordGroupData
+	sets      []recordGroupRRset // active sets sorted canonically by (relName, typ)
+	totalSets int                // active + inactive sets
+	inactive  int                // inactive sets
 }
 
 // SecondaryStatus is the immutable in-memory status of a Secondary zone checked on DNS queries.
@@ -56,12 +79,14 @@ type zoneCopy struct {
 	disabled []SetID // active RRsets disabled via F10 RRsetMeta (excluded from zone/DNS/DNSSEC/AXFR)
 	head     zoneHead
 
-	// F11 pre-compiled routing and dependency metadata.
-	autoPTR    *dns.AutoPTR
-	weighted   map[SetID]*dns.WeightedPool
-	aliasOf    dns.Name
-	templateOf dns.Name
-	hasOwnSets bool // true for AliasOf/Template zones whose ownSets track SQLite-persisted active sets
+	// F11/F18 pre-compiled routing and dependency metadata.
+	autoPTR       *dns.AutoPTR
+	weighted      map[SetID]*dns.WeightedPool
+	aliasOf       dns.Name
+	templateOf    dns.Name
+	recordGroups  []string
+	groupWarnings []dns.CompositionWarning
+	hasOwnSets    bool // true for AliasOf/Template/RecordGroups zones whose ownSets track SQLite-persisted active sets
 
 	// Local secondary zone operational status (only when head.kind.IsSecondary()).
 	secondaryState    string
@@ -106,6 +131,10 @@ func (s *Store) Problems(zone Key) []dns.Problem {
 }
 
 func newZoneCopies(zones map[Key]*zoneCopy) *zoneCopies {
+	return newZoneCopiesWithGroups(zones, nil)
+}
+
+func newZoneCopiesWithGroups(zones map[Key]*zoneCopy, groups map[string]*recordGroupCopy) *zoneCopies {
 	var served []*dns.Zone
 	var catalogs map[dns.Name]*dns.Zone
 	var views map[dns.Name][]ViewRule
@@ -115,10 +144,35 @@ func newZoneCopies(zones map[Key]*zoneCopy) *zoneCopies {
 	var secStatus map[dns.Name]SecondaryStatus
 	var autoPTR map[dns.Name]*dns.AutoPTR
 	var weighted map[*dns.Zone]map[SetID]*dns.WeightedPool
+	var groupDeps map[string][]Key
 	hasCountryViews := false
+	addGroupDeps := func(k Key, list []string) {
+		if len(list) == 0 {
+			return
+		}
+		if groupDeps == nil {
+			groupDeps = make(map[string][]Key)
+		}
+		var seen map[string]struct{}
+		if len(list) > 1 {
+			seen = make(map[string]struct{}, len(list))
+		}
+		for _, g := range list {
+			if seen != nil {
+				if _, dup := seen[g]; dup {
+					continue
+				}
+				seen[g] = struct{}{}
+			}
+			groupDeps[g] = append(groupDeps[g], k)
+		}
+	}
 	for k, c := range zones {
 		if k.View == "" {
 			kind := NormalizeZoneKind(c.head.kind)
+			if kind == ZoneKindPrimary {
+				addGroupDeps(k, c.recordGroups)
+			}
 			switch {
 			case kind == ZoneKindSecondary:
 				if c.head.disabled {
@@ -185,7 +239,11 @@ func newZoneCopies(zones map[Key]*zoneCopy) *zoneCopies {
 			}
 			continue
 		}
-		if parent := zones[ZoneKey(k.Zone)]; parent == nil || parent.head.disabled || NormalizeZoneKind(parent.head.kind) != ZoneKindPrimary || !c.viewValid {
+		if parent := zones[ZoneKey(k.Zone)]; parent == nil || NormalizeZoneKind(parent.head.kind) != ZoneKindPrimary || !c.viewValid {
+			continue
+		}
+		addGroupDeps(k, c.recordGroups)
+		if parent := zones[ZoneKey(k.Zone)]; parent.head.disabled {
 			continue
 		}
 		if views == nil {
@@ -214,8 +272,13 @@ func newZoneCopies(zones map[Key]*zoneCopy) *zoneCopies {
 			return cmp.Or(cmp.Compare(a.Priority, b.Priority), cmp.Compare(a.Name, b.Name))
 		})
 	}
+	for _, list := range groupDeps {
+		slices.SortFunc(list, compareZones)
+	}
 	return &zoneCopies{
 		zones:           zones,
+		groups:          groups,
+		groupDeps:       groupDeps,
 		served:          dns.NewZones(served),
 		catalogs:        catalogs,
 		views:           views,
@@ -234,29 +297,169 @@ func newZoneCopy(name dns.Name, sets []dns.RRset, serial uint32) *zoneCopy {
 	return &zoneCopy{zone: zone, served: zone, serial: serial}
 }
 
-// loadZones makes the zones from the database, when the server starts, and warns of the sets that
-// this version of the program does not accept.
+// loadZones makes the zones and record groups from the database, when the server starts, and warns
+// of the sets that this version of the program does not accept.
 func (s *Store) loadZones(ctx context.Context) error {
 	var zones map[Key]*zoneCopy
+	var groups map[string]*recordGroupCopy
 	err := s.view(ctx, func(t *txn) error {
 		var err error
-		if zones, err = s.loadAllZones(t, true); err != nil {
+		if zones, groups, err = s.loadAllZones(t, true); err != nil {
 			return err
 		}
 		return s.loadServedTTLs(t)
 	})
 	if err == nil {
-		s.copies.Store(newZoneCopies(zones))
+		s.copies.Store(newZoneCopiesWithGroups(zones, groups))
 	}
 	return err
 }
 
-// loadAllZones loads every default zone first (materializing AliasOf/Template dependencies),
-// then every active named view merged over its default zone.
-func (s *Store) loadAllZones(t *txn, warnRejected bool) (map[Key]*zoneCopy, error) {
-	items, err := s.listItems(t, Query{Kind: KindZone})
+func (s *Store) loadAllRecordGroups(t *txn) (map[string]*recordGroupCopy, error) {
+	if !s.hasRecordGroups {
+		return nil, nil
+	}
+	var groups map[string]*recordGroupCopy
+	err := t.each(
+		`SELECT id, version, value, floor, created, newest FROM item
+		 WHERE kind = 'record-group' AND zone = x'' AND view = '' AND account = '' AND created <> zeroblob(16)
+		 ORDER BY id`,
+		nil,
+		func(scan func(...any) error) error {
+			var id string
+			var ver, floor, created, newest Version
+			var val []byte
+			if err := scan(&id, &ver, &val, &floor, &created, &newest); err != nil {
+				return dbError("load record groups", err)
+			}
+			if groups == nil {
+				groups = make(map[string]*recordGroupCopy)
+			}
+			groups[id] = &recordGroupCopy{
+				name:    id,
+				version: ver,
+				newest:  newest,
+				floor:   floor,
+				created: created,
+				data:    ParseRecordGroupData(val),
+			}
+			return nil
+		},
+	)
+	if err != nil || len(groups) == 0 {
+		return groups, err
+	}
+	err = t.each(
+		`SELECT id, name, type, version, value, active FROM group_rrset
+		 WHERE value IS NOT NULL ORDER BY id, name, type`,
+		nil,
+		func(scan func(...any) error) error {
+			var id string
+			var relName dns.Name
+			var typ dns.Type
+			var ver Version
+			var val []byte
+			var active bool
+			if err := scan(&id, nameColumn{&relName}, &typ, &ver, &val, &active); err != nil {
+				return dbError("load group rrsets", err)
+			}
+			g := groups[id]
+			if g == nil {
+				return nil
+			}
+			g.totalSets++
+			if !active {
+				g.inactive++
+				return nil
+			}
+			if gd, perr := ParseGroupRRsetData(val); perr == nil {
+				relLower := relName.Lower()
+				g.sets = append(g.sets, recordGroupRRset{
+					relOwner: dns.FormatGroupOwner(relLower),
+					relName:  relLower,
+					typ:      typ,
+					version:  ver,
+					data:     gd,
+					active:   true,
+				})
+			}
+			return nil
+		},
+	)
+	return groups, err
+}
+
+func (s *Store) loadRecordGroup(t *txn, name string) (*recordGroupCopy, error) {
+	if !s.hasRecordGroups {
+		return nil, nil
+	}
+	var ver, floor, created, newest Version
+	var val []byte
+	found, err := t.get(
+		`SELECT version, value, floor, created, newest FROM item
+		 WHERE kind = 'record-group' AND zone = x'' AND view = '' AND account = '' AND id = ? AND created <> zeroblob(16)`,
+		[]any{name}, &ver, &val, &floor, &created, &newest,
+	)
+	if err != nil || !found {
+		return nil, err
+	}
+	g := &recordGroupCopy{
+		name:    name,
+		version: ver,
+		newest:  newest,
+		floor:   floor,
+		created: created,
+		data:    ParseRecordGroupData(val),
+	}
+	err = t.each(
+		`SELECT name, type, version, value, active FROM group_rrset
+		 WHERE id = ? AND value IS NOT NULL ORDER BY name, type`,
+		[]any{name},
+		func(scan func(...any) error) error {
+			var relName dns.Name
+			var typ dns.Type
+			var rver Version
+			var rval []byte
+			var active bool
+			if err := scan(nameColumn{&relName}, &typ, &rver, &rval, &active); err != nil {
+				return dbError("load group rrsets", err)
+			}
+			g.totalSets++
+			if !active {
+				g.inactive++
+				return nil
+			}
+			if gd, perr := ParseGroupRRsetData(rval); perr == nil {
+				relLower := relName.Lower()
+				g.sets = append(g.sets, recordGroupRRset{
+					relOwner: dns.FormatGroupOwner(relLower),
+					relName:  relLower,
+					typ:      typ,
+					version:  rver,
+					data:     gd,
+					active:   true,
+				})
+			}
+			return nil
+		},
+	)
 	if err != nil {
 		return nil, err
+	}
+	return g, nil
+}
+
+// loadAllZones loads every Record Group first, then every default zone (materializing
+// Record Groups and AliasOf/Template dependencies), then every active named view merged over
+// its default zone and Record Groups.
+func (s *Store) loadAllZones(t *txn, warnRejected bool) (map[Key]*zoneCopy, map[string]*recordGroupCopy, error) {
+	groups, err := s.loadAllRecordGroups(t)
+	if err != nil {
+		return nil, nil, err
+	}
+	items, err := s.listItems(t, Query{Kind: KindZone})
+	if err != nil {
+		return nil, nil, err
 	}
 	zones := make(map[Key]*zoneCopy, len(items))
 	var viewItems []Item
@@ -266,9 +469,9 @@ func (s *Store) loadAllZones(t *txn, warnRejected bool) (map[Key]*zoneCopy, erro
 			viewItems = append(viewItems, item)
 			continue
 		}
-		zone, rejected, err := s.loadZone(t, item, nil)
+		zone, rejected, err := s.loadZone(t, item, nil, groups)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		zones[item.Key] = zone
 		if !zone.aliasOf.IsRoot() || !zone.templateOf.IsRoot() {
@@ -282,9 +485,9 @@ func (s *Store) loadAllZones(t *txn, warnRejected bool) (map[Key]*zoneCopy, erro
 	if len(depItems) > 0 {
 		orderedDeps := sortDepItemsTopo(depItems, zones)
 		for _, item := range orderedDeps {
-			zone, _, err := s.loadZone(t, item, zones)
+			zone, _, err := s.loadZone(t, item, zones, groups)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			zones[item.Key] = zone
 		}
@@ -296,26 +499,26 @@ func (s *Store) loadAllZones(t *txn, warnRejected bool) (map[Key]*zoneCopy, erro
 		}
 		head, err := loadHead(t, item.Key)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if head.created.Less(def.head.floor) {
 			continue
 		}
-		vc, rejected, err := s.loadViewZone(t, item, head, def)
+		vc, rejected, err := s.loadViewZone(t, item, head, def, zones, groups)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		zones[item.Key] = vc
 		if warnRejected {
 			s.warnRejected(item.Key, vc, rejected)
 		}
 	}
-	return zones, nil
+	return zones, groups, nil
 }
 
 // loadZone makes a zone from the sets that it has in the database. The other ones that it
 // returns are the ones that this version of the program does not accept.
-func (s *Store) loadZone(t *txn, zone Item, allZones map[Key]*zoneCopy) (c *zoneCopy, rejected []Item, err error) {
+func (s *Store) loadZone(t *txn, zone Item, allZones map[Key]*zoneCopy, allGroups map[string]*recordGroupCopy) (c *zoneCopy, rejected []Item, err error) {
 	head, err := loadHead(t, zone.Key)
 	if err != nil {
 		return nil, nil, err
@@ -375,6 +578,37 @@ func (s *Store) loadZone(t *txn, zone Item, allZones map[Key]*zoneCopy) (c *zone
 	}
 	zd := ParseZoneData([]byte(head.rawValue))
 	ownEnabled, ownDisabled := splitDisabledSets(zone.Key.Zone, sets, rrMeta)
+	attachedGroups := dedupKeepOrder(zd.RecordGroups)
+
+	if len(attachedGroups) > 0 && zd.AliasOf == "" && NormalizeZoneKind(head.kind) == ZoneKindPrimary {
+		layers := buildDefaultZoneLayers(zone.Key.Zone, sets, rrMeta, attachedGroups, zd.Template, allZones, allGroups, serial)
+		composed := dns.ComposeZoneLayers(zone.Key.Zone, layers)
+		c = newZoneCopy(zone.Key.Zone, composed.Sets, serial)
+		c.zone = applyComposedAutoHints(c.zone, composed.EffectiveAutoHints)
+		c.zone = recomputeUnsignedZONEMD(c.zone)
+		c.served = c.zone
+		c.marked = marked
+		c.disabled = ownDisabled
+		c.hasOwnSets = true
+		c.ownSets = make([]SetID, len(ownEnabled))
+		for i, rr := range ownEnabled {
+			c.ownSets[i] = SetID{Name: rr.Name.Lower(), Type: rr.Type}
+		}
+		slices.SortFunc(c.ownSets, func(a, b SetID) int { return a.compare(b) })
+		c.head = head
+		c.dnssec, err = loadDNSSEC(t, zone.Key)
+		if err != nil {
+			return nil, nil, err
+		}
+		c.weighted = compileWeightedPoolsFromComposed(c.zone, composed.EffectiveWeights)
+		c.autoPTR = compileAutoPTR(zone.Key.Zone, zd.AutoPTR, c.dnssec)
+		c.aliasOf = parseOptionalZoneRef(zd.AliasOf)
+		c.templateOf = parseOptionalZoneRef(zd.Template)
+		c.recordGroups = attachedGroups
+		c.groupWarnings = composed.Warnings
+		return c, rejected, nil
+	}
+
 	hasDep := zd.AliasOf != "" || zd.Template != ""
 	effectiveSets := applyAliasOrTemplate(zone.Key.Zone, zd, sets, allZones, serial)
 	enabledSets, _ := splitDisabledSets(zone.Key.Zone, effectiveSets, rrMeta)
@@ -403,10 +637,13 @@ func (s *Store) loadZone(t *txn, zone Item, allZones map[Key]*zoneCopy) (c *zone
 	return c, rejected, nil
 }
 
-// loadViewZone builds a named view's effective zone by merging its active override sets
-// on top of the default view's active sets, inheriting the default zone's DNSSEC state (specs/017).
-func (s *Store) loadViewZone(t *txn, viewItem Item, head zoneHead, def *zoneCopy) (c *zoneCopy, rejected []Item, err error) {
+// loadViewZone builds a named view's effective zone by merging its active override sets and
+// view-attached Record Groups on top of the default zone's own sets, Record Groups, and template
+// in strict specs/021 §3 precedence order, inheriting the default zone's DNSSEC state (specs/017).
+func (s *Store) loadViewZone(t *txn, viewItem Item, head zoneHead, def *zoneCopy, allZones map[Key]*zoneCopy, allGroups map[string]*recordGroupCopy) (c *zoneCopy, rejected []Item, err error) {
 	overrides := map[SetID]dns.RRset{}
+	var viewSets []dns.RRset
+	var viewMeta map[SetID]RRsetMeta
 	var ownSets []SetID
 	var marked []markedSet
 	err = s.eachRRset(t, viewItem.Key.setsQuery(), func(item Item) {
@@ -417,6 +654,13 @@ func (s *Store) loadViewZone(t *txn, viewItem Item, head zoneHead, def *zoneCopy
 		case item.Active:
 			id := SetID{item.Key.Name, item.Key.Type}
 			overrides[id] = *item.Value.RRset
+			viewSets = append(viewSets, *item.Value.RRset)
+			if item.Value.Meta != nil && !item.Value.Meta.IsZero() {
+				if viewMeta == nil {
+					viewMeta = make(map[SetID]RRsetMeta)
+				}
+				viewMeta[id] = *item.Value.Meta
+			}
 			ownSets = append(ownSets, id)
 		}
 	})
@@ -424,10 +668,76 @@ func (s *Store) loadViewZone(t *txn, viewItem Item, head zoneHead, def *zoneCopy
 		return nil, nil, err
 	}
 
+	vd, nets, countries, vdErr := compileViewData(viewItem.Value.Data)
+	viewGroups := dedupKeepOrder(vd.RecordGroups)
+
 	effectiveNewest := newer(def.head.newest, viewItem.Newest)
+	for _, gName := range viewGroups {
+		if g := allGroups[gName]; g != nil {
+			effectiveNewest = newer(effectiveNewest, g.newest)
+		}
+	}
+	for _, gName := range def.recordGroups {
+		if g := allGroups[gName]; g != nil {
+			effectiveNewest = newer(effectiveNewest, g.newest)
+		}
+	}
 	serial := effectiveNewest.Serial()
 	if def.serial != 0 && dns.SerialGreater(def.serial, serial) {
 		serial = def.serial
+	}
+
+	// Use full 5-tier composition whenever the view or default zone uses Record Groups
+	// (or the view carries RRsetMeta such as disabled/override_groups/weights/auto_hints).
+	if vdErr == nil && def.aliasOf.IsRoot() && (len(viewGroups) > 0 || len(def.recordGroups) > 0 || len(viewMeta) > 0) {
+		var zoneSets []dns.RRset
+		var zoneMeta map[SetID]RRsetMeta
+		err = s.eachRRset(t, ZoneKey(viewItem.Key.Zone).setsQuery(), func(item Item) {
+			if item.Value.Rejected == nil && item.Active {
+				zoneSets = append(zoneSets, *item.Value.RRset)
+				if item.Value.Meta != nil && !item.Value.Meta.IsZero() {
+					if zoneMeta == nil {
+						zoneMeta = make(map[SetID]RRsetMeta)
+					}
+					zoneMeta[SetID{Name: item.Key.Name, Type: item.Key.Type}] = *item.Value.Meta
+				}
+			}
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		defZD := ParseZoneData([]byte(def.head.rawValue))
+		layers := buildNamedViewLayers(
+			viewItem.Key.Zone,
+			viewSets, viewMeta, viewGroups,
+			zoneSets, zoneMeta, def.recordGroups,
+			defZD.Template, allZones, allGroups, serial,
+		)
+		composed := dns.ComposeZoneLayers(viewItem.Key.Zone, layers)
+		c = newZoneCopy(viewItem.Key.Zone, composed.Sets, serial)
+		c.zone = applyComposedAutoHints(c.zone, composed.EffectiveAutoHints)
+		c.zone = recomputeUnsignedZONEMD(c.zone)
+		c.served = c.zone
+		c.isView = true
+		viewEnabled, viewDisabled := splitDisabledSets(viewItem.Key.Zone, viewSets, viewMeta)
+		c.ownSets = make([]SetID, len(viewEnabled))
+		for i, rr := range viewEnabled {
+			c.ownSets[i] = SetID{Name: rr.Name.Lower(), Type: rr.Type}
+		}
+		slices.SortFunc(c.ownSets, func(a, b SetID) int { return a.compare(b) })
+		c.disabled = viewDisabled
+		c.marked = marked
+		c.head = head
+		c.head.kind = def.head.kind
+		c.dnssec = def.dnssec
+		c.weighted = compileWeightedPoolsFromComposed(c.zone, composed.EffectiveWeights)
+		c.viewData = vd
+		c.viewValid = true
+		c.viewNetworks = nets
+		c.viewCountries = countries
+		c.recordGroups = viewGroups
+		c.groupWarnings = composed.Warnings
+		return c, rejected, nil
 	}
 
 	merged := make([]dns.RRset, 0, def.zone.NumSets()+len(overrides))
@@ -480,11 +790,12 @@ func (s *Store) loadViewZone(t *txn, viewItem Item, head zoneHead, def *zoneCopy
 			c.weighted[id] = pool
 		}
 	}
-	if vd, nets, countries, err := compileViewData(viewItem.Value.Data); err == nil {
+	if vdErr == nil {
 		c.viewData = vd
 		c.viewValid = true
 		c.viewNetworks = nets
 		c.viewCountries = countries
+		c.recordGroups = viewGroups
 	}
 	return c, rejected, nil
 }
@@ -526,13 +837,15 @@ type foundProblem struct {
 	created bool // nor was the zone
 }
 
-// renewal has the zones as they are after a batch, before they take the place of the ones in memory.
+// renewal has the zones and record groups as they are after a batch, before they take the place of the ones in memory.
 type renewal struct {
-	current *zoneCopies
-	zones   map[Key]*zoneCopy
-	renewed []renewedZone // the ones that are not the same as before, less the ones deleted
-	changed bool
-	rebuild bool // forces full newZoneCopies rebuild (e.g. secondary/kind/voided/snapshot changes)
+	current       *zoneCopies
+	zones         map[Key]*zoneCopy
+	groups        map[string]*recordGroupCopy
+	renewed       []renewedZone // the ones that are not the same as before, less the ones deleted
+	changed       bool
+	groupsChanged bool
+	rebuild       bool // forces full newZoneCopiesWithGroups rebuild (e.g. secondary/kind/voided/snapshot changes)
 }
 
 type renewedZone struct {
@@ -540,29 +853,46 @@ type renewedZone struct {
 	before, after *zoneCopy // before is nil when the zone did not exist
 	sets          []Key     // that changed
 	whole         bool      // any set may have changed
+	noResign      bool      // true when only groupWarnings changed without altering served DNS records/weights
 }
 
-// publishedKeys returns changed plus the ZoneKeys of any renewed default zones not already
-// represented in changed (e.g. dependent alias_of/template zones rebuilt by renew), without
-// mutating changed.
+// publishedKeys returns changed plus the ZoneKeys of any renewed default zones (or view-only
+// group-impacted named views) not already represented in changed, without mutating changed.
 func (r *renewal) publishedKeys(changed []Key) []Key {
 	if len(r.renewed) == 0 {
 		return changed
 	}
 	var extra []Key
 	var seen map[Key]struct{}
+	ensureSeen := func() {
+		if seen != nil {
+			return
+		}
+		seen = make(map[Key]struct{}, len(changed)+len(r.renewed))
+		for _, k := range changed {
+			seen[k] = struct{}{}
+			if kinds[k.Kind].zone {
+				seen[k.zoneKey()] = struct{}{}
+			}
+		}
+	}
 	for _, z := range r.renewed {
-		if z.key.View != "" {
+		if z.noResign || z.key.View != "" {
 			continue
 		}
-		if seen == nil {
-			seen = make(map[Key]struct{}, len(changed)+len(r.renewed))
-			for _, k := range changed {
-				seen[k] = struct{}{}
-				if kinds[k.Kind].zone {
-					seen[k.zoneKey()] = struct{}{}
-				}
-			}
+		ensureSeen()
+		if _, ok := seen[z.key]; !ok {
+			seen[z.key] = struct{}{}
+			extra = append(extra, z.key)
+		}
+	}
+	for _, z := range r.renewed {
+		if z.noResign || z.key.View == "" {
+			continue
+		}
+		ensureSeen()
+		if _, hasDefault := seen[ZoneKey(z.key.Zone)]; hasDefault {
+			continue
 		}
 		if _, ok := seen[z.key]; !ok {
 			seen[z.key] = struct{}{}
@@ -583,8 +913,12 @@ func (r *renewal) copies() *zoneCopies {
 	if !r.changed {
 		return r.current
 	}
+	groups := r.groups
+	if !r.groupsChanged && groups == nil && r.current != nil {
+		groups = r.current.groups
+	}
 	viewsTouched := slices.ContainsFunc(r.renewed, func(z renewedZone) bool { return z.key.View != "" })
-	metaChanged := r.rebuild || r.current.served == nil
+	metaChanged := r.rebuild || r.groupsChanged || r.current.served == nil
 	if !metaChanged {
 		for k, after := range r.zones {
 			before := r.current.zones[k]
@@ -610,7 +944,7 @@ func (r *renewal) copies() *zoneCopies {
 		for _, z := range r.renewed {
 			if z.key.View == "" {
 				if z.after.head.disabled || z.after.head.kind.IsSecondary() || z.after.head.kind.IsCatalog() || z.before.served == nil || z.after.served == nil {
-					return newZoneCopies(r.zones)
+					return newZoneCopiesWithGroups(r.zones, groups)
 				}
 				if z.before.served != z.after.served {
 					served = append(served, z.after.served)
@@ -619,6 +953,8 @@ func (r *renewal) copies() *zoneCopies {
 		}
 		out := &zoneCopies{
 			zones:           r.zones,
+			groups:          groups,
+			groupDeps:       r.current.groupDeps,
 			served:          r.current.served,
 			catalogs:        r.current.catalogs,
 			views:           r.current.views,
@@ -633,24 +969,27 @@ func (r *renewal) copies() *zoneCopies {
 		if len(served) > 0 {
 			replaced := r.current.served.Replace(served...)
 			if replaced == nil {
-				return newZoneCopies(r.zones)
+				return newZoneCopiesWithGroups(r.zones, groups)
 			}
 			out.served = replaced
 		}
 		return out
 	}
-	return newZoneCopies(r.zones)
+	return newZoneCopiesWithGroups(r.zones, groups)
 }
 
-// renew returns the zones as they are after the batch that a has settled, and what is wrong with
-// the ones that it changed.
+// renew returns the zones and record groups as they are after the batch that a has settled,
+// and what is wrong with the zones that it changed.
 func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundProblem, error) {
 	current := s.copies.Load()
-	next := &renewal{current: current, zones: maps.Clone(current.zones)}
+	next := &renewal{current: current, zones: maps.Clone(current.zones), groups: maps.Clone(current.groups)}
 	changedSets := map[Key][]Key{} // of each zone
+	touchedGroups := map[string]struct{}{}
 	for _, k := range a.changed {
 		if k.Kind == KindRRset {
 			changedSets[k.zoneKey()] = append(changedSets[k.zoneKey()], k)
+		} else if kinds[k.Kind].group {
+			touchedGroups[k.ID] = struct{}{}
 		}
 	}
 	onlySets := map[Key]bool{} // the zones that the batch concerns
@@ -664,6 +1003,10 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 		}
 	}
 	for _, c := range changes {
+		if kinds[c.Key.Kind].group {
+			touchedGroups[c.Key.ID] = struct{}{}
+			continue
+		}
 		if !kinds[c.Key.Kind].content {
 			continue
 		}
@@ -677,6 +1020,42 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 			}
 		}
 		onlySets[k] = (only || !again) && c.Key.Kind == KindRRset
+	}
+
+	groupForced := map[Key]bool{}
+	if len(touchedGroups) > 0 {
+		next.groupsChanged = true
+		next.changed = true
+		if next.groups == nil {
+			next.groups = make(map[string]*recordGroupCopy, len(touchedGroups))
+		}
+		defaultEnqueued := make(map[Key]bool, len(defaultOrder))
+		for _, k := range defaultOrder {
+			defaultEnqueued[k] = true
+		}
+		for _, gName := range slices.Sorted(maps.Keys(touchedGroups)) {
+			gc, err := s.loadRecordGroup(a.t, gName)
+			if err != nil {
+				return nil, nil, err
+			}
+			if gc == nil {
+				delete(next.groups, gName)
+			} else {
+				next.groups[gName] = gc
+			}
+			for _, depKey := range current.groupDeps[gName] {
+				if depKey.View == "" {
+					groupForced[depKey] = true
+					if !defaultEnqueued[depKey] {
+						defaultEnqueued[depKey] = true
+						defaultOrder = append(defaultOrder, depKey)
+					}
+				} else {
+					groupForced[depKey] = true
+					addView(depKey)
+				}
+			}
+		}
 	}
 
 	var problems []foundProblem
@@ -793,7 +1172,7 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 				}
 			}
 			if transition {
-				if z.after, _, err = s.loadZone(a.t, Item{Key: k, Newest: r.newest}, next.zones); err != nil {
+				if z.after, _, err = s.loadZone(a.t, Item{Key: k, Newest: r.newest}, next.zones, next.groups); err != nil {
 					return nil, nil, err
 				}
 				next.rebuild = true
@@ -833,16 +1212,19 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 			beforeZD := ParseZoneData([]byte(origBefore.head.rawValue))
 			dnsMetaChanged = beforeZD.AliasOf != zd.AliasOf ||
 				beforeZD.Template != zd.Template ||
+				!slices.Equal(beforeZD.RecordGroups, zd.RecordGroups) ||
 				NormalizeZoneKind(beforeZD.Kind) != NormalizeZoneKind(zd.Kind) ||
 				!reflect.DeepEqual(beforeZD.RRsetMeta, zd.RRsetMeta)
 			autoPTRChanged = !reflect.DeepEqual(beforeZD.AutoPTR, zd.AutoPTR)
 		}
-		hasDep := zd.AliasOf != "" || zd.Template != "" || (origBefore != nil && (!origBefore.aliasOf.IsRoot() || !origBefore.templateOf.IsRoot()))
+		hasDep := zd.AliasOf != "" || zd.Template != "" || len(zd.RecordGroups) > 0 ||
+			(origBefore != nil && (!origBefore.aliasOf.IsRoot() || !origBefore.templateOf.IsRoot() || len(origBefore.recordGroups) > 0))
+		isGroupOnly := groupForced[k] && !depForced[k] && len(changedSets[k]) == 0 && !rawMetaChanged && !voided && !wasSecondary && origBefore != nil
 		z := renewedZone{
 			key:    k,
 			before: origBefore,
 			sets:   changedSets[k],
-			whole:  origBefore == nil || voided || wasSecondary || dnsMetaChanged || hasDep || depForced[k],
+			whole:  origBefore == nil || voided || wasSecondary || dnsMetaChanged || hasDep || depForced[k] || groupForced[k],
 		}
 		effVer := newer(r.newest, a.version)
 		effTimeSec := int64((effVer.Time / 1000) & 0x7fffffffffffffff)
@@ -852,7 +1234,7 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 		}
 
 		var found []dns.Finding
-		shouldBump := len(z.sets) > 0 || dnsMetaChanged || depForced[k] || voided || wasSecondary
+		shouldBump := len(z.sets) > 0 || dnsMetaChanged || depForced[k] || groupForced[k] || voided || wasSecondary
 		nextSerial := r.newest.Serial()
 		if origBefore != nil && !z.whole {
 			if shouldBump {
@@ -884,27 +1266,67 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 				} else if dns.SerialGreater(prevSerial, nextSerial) {
 					nextSerial = prevSerial
 				}
-			} else if shouldBump && depForced[k] && dns.SerialGreater(effVer.Serial(), nextSerial) {
+			} else if shouldBump && (depForced[k] || groupForced[k]) && dns.SerialGreater(effVer.Serial(), nextSerial) {
 				nextSerial = effVer.Serial()
 			}
 		}
 		visitedDefault[k] = true
-		if err = saveLocalSerial(a.t, k.Zone, nextSerial); err != nil {
-			return nil, nil, err
-		}
-		switch {
-		case z.whole:
-			if z.after, _, err = s.loadZone(a.t, Item{Key: k, Newest: r.newest}, next.zones); err == nil {
-				var zone *dns.Zone
-				if origBefore != nil {
-					zone = origBefore.zone
-				}
-				found = dns.NewProblems(zone, z.after.zone)
+		if isGroupOnly {
+			// When a zone is recompiled solely because an attached Record Group changed,
+			// only bump its serial, record IXFR, resign, and notify if its effective DNS data
+			// or weighted pools actually changed (specs/021 §4).
+			compiled, _, lerr := s.loadZone(a.t, Item{Key: k, Newest: r.newest}, next.zones, next.groups)
+			if lerr != nil {
+				return nil, nil, lerr
 			}
-		case len(z.sets) == 0 && origBefore.serial == nextSerial:
-			z.after, found = origBefore, dns.NewProblems(origBefore.zone, origBefore.zone)
-		default:
-			z.after, found, err = s.patchZone(a.t, k, origBefore, z.sets, nextSerial)
+			dnsChanged := !zonesEqualIgnoringSOASerial(origBefore.zone, compiled.zone) ||
+				!weightedPoolsEqual(origBefore.weighted, compiled.weighted)
+			warningsChanged := !slices.Equal(origBefore.groupWarnings, compiled.groupWarnings)
+			switch {
+			case !dnsChanged && !warningsChanged:
+				continue
+			case !dnsChanged && warningsChanged:
+				cp := *origBefore
+				cp.groupWarnings = compiled.groupWarnings
+				z.after = &cp
+				z.noResign = true
+				recordRenewed(z)
+				next.zones[k] = z.after
+				next.changed = true
+				continue
+			default:
+				if err = saveLocalSerial(a.t, k.Zone, nextSerial); err != nil {
+					return nil, nil, err
+				}
+				if soa, ok := compiled.zone.FindSet(k.Zone, dns.TypeSOA); ok {
+					updatedSOA := withSOASerial(soa, nextSerial)
+					if patched, _ := compiled.zone.Patch([]dns.RRset{updatedSOA}); patched != nil {
+						compiled.zone = recomputeUnsignedZONEMD(patched)
+						compiled.served = compiled.zone
+					}
+				}
+				compiled.serial = nextSerial
+				z.after = compiled
+				found = dns.NewProblems(origBefore.zone, z.after.zone)
+			}
+		} else {
+			if err = saveLocalSerial(a.t, k.Zone, nextSerial); err != nil {
+				return nil, nil, err
+			}
+			switch {
+			case z.whole:
+				if z.after, _, err = s.loadZone(a.t, Item{Key: k, Newest: r.newest}, next.zones, next.groups); err == nil {
+					var zone *dns.Zone
+					if origBefore != nil {
+						zone = origBefore.zone
+					}
+					found = dns.NewProblems(zone, z.after.zone)
+				}
+			case len(z.sets) == 0 && origBefore.serial == nextSerial:
+				z.after, found = origBefore, dns.NewProblems(origBefore.zone, origBefore.zone)
+			default:
+				z.after, found, err = s.patchZone(a.t, k, origBefore, z.sets, nextSerial)
+			}
 		}
 		if err == nil && !z.whole {
 			err = z.renewDNSSEC(a.t, onlySets[k])
@@ -1005,9 +1427,40 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 			continue
 		}
 		head := headFromZoneData(r.version, r.newest, r.floor, r.created, r.value)
-		after, _, err := s.loadViewZone(a.t, Item{Key: k, Newest: r.newest, Value: Value{Data: r.value}}, head, def)
+		after, _, err := s.loadViewZone(a.t, Item{Key: k, Newest: r.newest, Value: Value{Data: r.value}}, head, def, next.zones, next.groups)
 		if err != nil {
 			return nil, nil, err
+		}
+		isViewGroupOnly := groupForced[k] && len(changedSets[k]) == 0 && before != nil && before.head == head &&
+			def == next.current.zones[ZoneKey(k.Zone)]
+		if isViewGroupOnly {
+			dnsChanged := !zonesEqualIgnoringSOASerial(before.zone, after.zone) ||
+				!weightedPoolsEqual(before.weighted, after.weighted)
+			warningsChanged := !slices.Equal(before.groupWarnings, after.groupWarnings)
+			if !dnsChanged && !warningsChanged {
+				continue
+			}
+			if !dnsChanged && warningsChanged {
+				cp := *before
+				cp.groupWarnings = after.groupWarnings
+				z := renewedZone{key: k, before: before, after: &cp, whole: true, noResign: true}
+				recordRenewed(z)
+				next.zones[k] = &cp
+				next.changed = true
+				continue
+			}
+			if !dns.SerialGreater(after.serial, before.serial) {
+				effSec := int64((a.version.Time / 1000) & 0x7fffffffffffffff)
+				nextSer := dns.NextMonotonicSerial(before.serial, effSec)
+				if soa, ok := after.zone.FindSet(k.Zone, dns.TypeSOA); ok {
+					updatedSOA := withSOASerial(soa, nextSer)
+					if patched, _ := after.zone.Patch([]dns.RRset{updatedSOA}); patched != nil {
+						after.zone = recomputeUnsignedZONEMD(patched)
+						after.served = after.zone
+					}
+				}
+				after.serial = nextSer
+			}
 		}
 		var beforeZone *dns.Zone
 		if before != nil {

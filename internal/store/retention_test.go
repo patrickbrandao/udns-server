@@ -973,7 +973,7 @@ func TestRetentionProtectsFutureReservesAndData(t *testing.T) {
 
 		// Defense-in-depth: direct deleteOwnerPreFloorReserves with floor removes only zone_created < floor.
 		if err := s.update(ctx, func(tx *txn) error {
-			_, err := deleteOwnerPreFloorReserves(tx, KindZone, nameKey(zk.Zone), "", "", floor)
+			_, err := deleteOwnerPreFloorReserves(tx, KindZone, nameKey(zk.Zone), "", "", "", floor)
 			return err
 		}); err != nil {
 			t.Fatalf("deleteOwnerPreFloorReserves: %v", err)
@@ -1072,7 +1072,7 @@ func TestRetentionProtectsFutureReservesAndData(t *testing.T) {
 
 		// Defense-in-depth: direct deleteOwnerPreFloorReserves for view deletes only zone_created < floor.
 		if err := s.update(ctx, func(tx *txn) error {
-			_, err := deleteOwnerPreFloorReserves(tx, KindZone, nameKey(z), "eu", "", floor)
+			_, err := deleteOwnerPreFloorReserves(tx, KindZone, nameKey(z), "eu", "", "", floor)
 			return err
 		}); err != nil {
 			t.Fatalf("deleteOwnerPreFloorReserves(view): %v", err)
@@ -1150,7 +1150,7 @@ func TestRetentionProtectsFutureReservesAndData(t *testing.T) {
 
 		// Defense-in-depth: direct deleteOwnerPreFloorReserves for account deletes only account_created < floor.
 		if err := s.update(ctx, func(tx *txn) error {
-			_, err := deleteOwnerPreFloorReserves(tx, KindAccount, nil, "", "future-acc", floor)
+			_, err := deleteOwnerPreFloorReserves(tx, KindAccount, nil, "", "future-acc", "", floor)
 			return err
 		}); err != nil {
 			t.Fatalf("deleteOwnerPreFloorReserves(account): %v", err)

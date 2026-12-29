@@ -26,7 +26,7 @@ func same(a, b any) bool { return reflect.DeepEqual(a, b) }
 // staleZones returns an error unless the zones in memory, with their problems, are the ones that
 // a server that starts now makes from the database.
 func (s *Store) staleZones(ctx context.Context) error {
-	fresh := &Store{reader: s.reader, keys: s.keys, accept: s.accept, turns: s.turns, hasRRsetMeta: s.hasRRsetMeta}
+	fresh := &Store{reader: s.reader, keys: s.keys, accept: s.accept, turns: s.turns, hasRRsetMeta: s.hasRRsetMeta, hasRecordGroups: s.hasRecordGroups}
 	if err := fresh.loadZones(ctx); err != nil {
 		return err
 	}

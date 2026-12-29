@@ -19,19 +19,21 @@ import (
 // visibility and must be silently skipped as if not hosted, avoiding cross-tenant oracles.
 var ErrSkipPTR = errors.New("skip reverse ptr sync")
 
-// RRsetMetaPatch specifies optional F10/F11 metadata updates applied atomically with an RRset edit.
+// RRsetMetaPatch specifies optional F10/F11/F18 metadata updates applied atomically with an RRset edit.
 type RRsetMetaPatch struct {
-	SetDisabled  bool
-	Disabled     bool
-	SetComment   bool
-	Comment      string
-	SetExpiresAt bool
-	ExpiresAt    *time.Time
-	SetAutoHints bool
-	AutoHints    bool
-	SetWeights   bool
-	Weights      []uint32
-	SyncPTR      bool
+	SetDisabled       bool
+	Disabled          bool
+	SetComment        bool
+	Comment           string
+	SetExpiresAt      bool
+	ExpiresAt         *time.Time
+	SetAutoHints      bool
+	AutoHints         bool
+	SetWeights        bool
+	Weights           []uint32
+	SetOverrideGroups bool
+	OverrideGroups    bool
+	SyncPTR           bool
 }
 
 // RRsetEdit pairs a standard RRset EditItem with optional F10/F11 metadata updates.
@@ -116,6 +118,73 @@ func compileWeightedPools(z *dns.Zone, meta map[SetID]RRsetMeta) map[SetID]*dns.
 		out[SetID{Name: id.Name.Lower(), Type: id.Type}] = pool
 	}
 	return out
+}
+
+// compileWeightedPoolsFromComposed builds pre-compiled WeightedPools from the
+// EffectiveWeights map returned by dns.ComposeZoneLayers (specs/021 §4).
+func compileWeightedPoolsFromComposed(z *dns.Zone, effWeights map[dns.ComposedSetKey][]uint32) map[SetID]*dns.WeightedPool {
+	if z == nil || len(effWeights) == 0 {
+		return nil
+	}
+	var out map[SetID]*dns.WeightedPool
+	for key, weights := range effWeights {
+		if len(weights) == 0 || (key.Type != dns.TypeA && key.Type != dns.TypeAAAA) {
+			continue
+		}
+		set, found := z.FindSet(key.Owner, key.Type)
+		if !found {
+			continue
+		}
+		pool := compileWeightedPoolOne(set, weights)
+		if pool == nil {
+			continue
+		}
+		if out == nil {
+			out = make(map[SetID]*dns.WeightedPool)
+		}
+		out[SetID{Name: key.Owner.Lower(), Type: key.Type}] = pool
+	}
+	return out
+}
+
+// applyComposedAutoHints refreshes ipv4hint/ipv6hint on SVCB/HTTPS RRsets marked with
+// auto_hints in effAutoHints against the composed zone z (specs/021 §4).
+func applyComposedAutoHints(z *dns.Zone, effAutoHints map[dns.ComposedSetKey]bool) *dns.Zone {
+	if z == nil || len(effAutoHints) == 0 {
+		return z
+	}
+	keys := make([]dns.ComposedSetKey, 0, len(effAutoHints))
+	for k, on := range effAutoHints {
+		if on && (k.Type == dns.TypeSVCB || k.Type == dns.TypeHTTPS) {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return z
+	}
+	slices.SortFunc(keys, func(a, b dns.ComposedSetKey) int {
+		if c := a.Owner.Compare(b.Owner); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Type, b.Type)
+	})
+	var patches []dns.RRset
+	for _, k := range keys {
+		set, found := z.FindSet(k.Owner, k.Type)
+		if !found {
+			continue
+		}
+		if updated, changed, err := dns.UpdateSVCBHints(set, z); err == nil && changed {
+			patches = append(patches, updated)
+		}
+	}
+	if len(patches) == 0 {
+		return z
+	}
+	if patched, _ := z.Patch(patches); patched != nil {
+		return patched
+	}
+	return z
 }
 
 // orderedWeightedPools returns the pools of m sorted in canonical SetID order.
@@ -367,6 +436,7 @@ func (s *Store) CommitRRsets(
 		}
 		var groups []zoneGroup
 		groupIdx := map[dns.Name]int{}
+		var viewIndices []int
 		checkedKind := map[dns.Name]bool{}
 		for i, e := range edits {
 			k := e.Key.normalized()
@@ -387,6 +457,7 @@ func (s *Store) CommitRRsets(
 				}
 			}
 			if k.View != "" {
+				viewIndices = append(viewIndices, i)
 				continue
 			}
 			gi, ok := groupIdx[k.Zone]
@@ -401,6 +472,22 @@ func (s *Store) CommitRRsets(
 		var extraEdits []EditItem
 		var errs itemErrors
 		copies := s.copies.Load()
+
+		// Apply and preserve RRsetMeta on named-view RRsets (including override_groups, disabled,
+		// comment, expires_at, weights cleanup on record-count change, and D-0034 unknown fields).
+		for _, idx := range viewIndices {
+			e := edits[idx]
+			if e.Value.IsZero() {
+				continue
+			}
+			k := e.Key.normalized()
+			if _, err := applyRRsetEditMeta(ed, idx, k, e, nil, &out[idx], &errs); err != nil {
+				return nil, err
+			}
+		}
+		if len(errs) > 0 {
+			return nil, errs.err()
+		}
 
 		for _, g := range groups {
 			zKey := ZoneKey(g.zone)
@@ -428,105 +515,12 @@ func (s *Store) CommitRRsets(
 					editedMeta[id] = RRsetMeta{}
 					continue
 				}
-				rrRow, err := ed.load(k)
+				cur, err := applyRRsetEditMeta(ed, idx, k, e, legacyMeta, &out[idx], &errs)
 				if err != nil {
 					return nil, err
 				}
-				var cur RRsetMeta
-				var existingMetaJSON string
-				if rrRow.exists(k) {
-					existingMetaJSON = rrRow.meta
-					if rrRow.meta != "" {
-						cur = ParseRRsetMeta([]byte(rrRow.meta))
-					} else if len(legacyMeta) > 0 {
-						if lm, ok := legacyMeta[RRsetMetaKey(k.Name, k.Type)]; ok {
-							cur = cloneRRsetMeta(lm)
-						}
-					}
-				} else if e.Value.Meta != nil {
-					cur = cloneRRsetMeta(*e.Value.Meta)
-				}
-				if e.Meta != nil {
-					if e.Meta.SetDisabled {
-						if e.Meta.Disabled && isApexProtected(g.zone, k.Name, k.Type) {
-							errs.add(preparedChange{index: idx, Change: Change{Key: k}}, "disabled", ErrDisableApex)
-							continue
-						}
-						cur.Disabled = e.Meta.Disabled
-					}
-					if e.Meta.SetComment {
-						cur.Comment = e.Meta.Comment
-					}
-					if e.Meta.SetExpiresAt {
-						if e.Meta.ExpiresAt == nil {
-							cur.ExpiresAt = nil
-						} else {
-							t := e.Meta.ExpiresAt.UTC()
-							cur.ExpiresAt = &t
-						}
-					}
-					if e.Meta.SetAutoHints {
-						if e.Meta.AutoHints && k.Type != dns.TypeSVCB && k.Type != dns.TypeHTTPS {
-							errs.add(preparedChange{index: idx, Change: Change{Key: k}}, "auto_hints",
-								fmt.Errorf("auto_hints is only supported on SVCB and HTTPS records: %w", ErrInvalidInput))
-							continue
-						}
-						cur.AutoHints = e.Meta.AutoHints
-					}
-					if e.Meta.SetWeights {
-						if len(e.Meta.Weights) == 0 {
-							cur.Weights = nil
-						} else {
-							if k.Type != dns.TypeA && k.Type != dns.TypeAAAA {
-								errs.add(preparedChange{index: idx, Change: Change{Key: k}}, "weights", dns.ErrWeightedType)
-								continue
-							}
-							if e.Value.RRset == nil || len(e.Meta.Weights) != e.Value.RRset.Len() {
-								errs.add(preparedChange{index: idx, Change: Change{Key: k}}, "weights",
-									fmt.Errorf("weights count must match records count: %w", dns.ErrWeightedWeight))
-								continue
-							}
-							badW := false
-							for _, w := range e.Meta.Weights {
-								if w == 0 {
-									badW = true
-									break
-								}
-							}
-							if badW {
-								errs.add(preparedChange{index: idx, Change: Change{Key: k}}, "weights", dns.ErrWeightedWeight)
-								continue
-							}
-							cur.Weights = slices.Clone(e.Meta.Weights)
-						}
-					}
-				}
-				if (e.Meta == nil || !e.Meta.SetWeights) && len(cur.Weights) > 0 && e.Value.RRset != nil && len(cur.Weights) != e.Value.RRset.Len() {
-					// Record count changed without specifying new weights: clear stale weights.
-					cur.Weights = nil
-				}
-				mergedJSON, merr := mergeRRsetMetaJSON(existingMetaJSON, cur)
-				if merr != nil {
-					return nil, merr
-				}
-				if len(mergedJSON) == 0 {
-					out[idx].Value.Meta = nil
-				} else {
-					if !cur.IsZero() {
-						cp := cloneRRsetMeta(cur)
-						out[idx].Value.Meta = &cp
-					} else {
-						out[idx].Value.Meta = nil
-					}
-					if existingMetaJSON != "" && existingMetaJSON != "{}" && !bytes.Equal(mergedJSON, EncodeRRsetMeta(cur)) {
-						// Preserve unknown fields from newer versions (D-0034).
-						if out[idx].Value.Raw == nil && out[idx].Value.RRset != nil {
-							out[idx].Value.Raw = rawOf(out[idx].Value.RRset)
-						}
-						if out[idx].Value.Raw != nil {
-							out[idx].Value.Raw.Meta = mergedJSON
-						}
-					}
+				if len(errs) > 0 {
+					continue
 				}
 				editedMeta[id] = cur
 				if (k.Type == dns.TypeSVCB || k.Type == dns.TypeHTTPS) && cur.AutoHints && out[idx].Value.RRset != nil {
@@ -701,6 +695,118 @@ func (s *Store) CommitRRsets(
 		}
 		return out, nil
 	})
+}
+
+func applyRRsetMetaPatch(idx int, k Key, e RRsetEdit, cur *RRsetMeta, errs *itemErrors) error {
+	if e.Meta.SetDisabled {
+		if e.Meta.Disabled && isApexProtected(k.Zone, k.Name, k.Type) {
+			errs.add(preparedChange{index: idx, Change: Change{Key: k}}, "disabled", ErrDisableApex)
+			return nil
+		}
+		cur.Disabled = e.Meta.Disabled
+	}
+	if e.Meta.SetComment {
+		cur.Comment = e.Meta.Comment
+	}
+	if e.Meta.SetExpiresAt {
+		if e.Meta.ExpiresAt == nil {
+			cur.ExpiresAt = nil
+		} else {
+			t := e.Meta.ExpiresAt.UTC()
+			cur.ExpiresAt = &t
+		}
+	}
+	if e.Meta.SetAutoHints {
+		if e.Meta.AutoHints && k.Type != dns.TypeSVCB && k.Type != dns.TypeHTTPS {
+			errs.add(preparedChange{index: idx, Change: Change{Key: k}}, "auto_hints",
+				fmt.Errorf("auto_hints is only supported on SVCB and HTTPS records: %w", ErrInvalidInput))
+			return nil
+		}
+		cur.AutoHints = e.Meta.AutoHints
+	}
+	if e.Meta.SetWeights {
+		if len(e.Meta.Weights) == 0 {
+			cur.Weights = nil
+		} else {
+			if k.Type != dns.TypeA && k.Type != dns.TypeAAAA {
+				errs.add(preparedChange{index: idx, Change: Change{Key: k}}, "weights", dns.ErrWeightedType)
+				return nil
+			}
+			if e.Value.RRset == nil || len(e.Meta.Weights) != e.Value.RRset.Len() {
+				errs.add(preparedChange{index: idx, Change: Change{Key: k}}, "weights",
+					fmt.Errorf("weights count must match records count: %w", dns.ErrWeightedWeight))
+				return nil
+			}
+			for _, w := range e.Meta.Weights {
+				if w == 0 {
+					errs.add(preparedChange{index: idx, Change: Change{Key: k}}, "weights", dns.ErrWeightedWeight)
+					return nil
+				}
+			}
+			cur.Weights = slices.Clone(e.Meta.Weights)
+		}
+	}
+	if e.Meta.SetOverrideGroups {
+		cur.OverrideGroups = e.Meta.OverrideGroups
+	}
+	return nil
+}
+
+func applyRRsetEditMeta(ed *editor, idx int, k Key, e RRsetEdit, legacyMeta map[string]RRsetMeta, out *EditItem, errs *itemErrors) (RRsetMeta, error) {
+	rrRow, err := ed.load(k)
+	if err != nil {
+		return RRsetMeta{}, err
+	}
+	var cur RRsetMeta
+	var existingMetaJSON string
+	if rrRow.exists(k) {
+		existingMetaJSON = rrRow.meta
+		if rrRow.meta != "" {
+			cur = ParseRRsetMeta([]byte(rrRow.meta))
+		} else if len(legacyMeta) > 0 {
+			if lm, ok := legacyMeta[RRsetMetaKey(k.Name, k.Type)]; ok {
+				cur = cloneRRsetMeta(lm)
+			}
+		}
+	} else if e.Value.Meta != nil {
+		cur = cloneRRsetMeta(*e.Value.Meta)
+	}
+	if e.Meta != nil {
+		if err := applyRRsetMetaPatch(idx, k, e, &cur, errs); err != nil {
+			return RRsetMeta{}, err
+		}
+		if len(*errs) > 0 {
+			return cur, nil
+		}
+	}
+	if (e.Meta == nil || !e.Meta.SetWeights) && len(cur.Weights) > 0 && e.Value.RRset != nil && len(cur.Weights) != e.Value.RRset.Len() {
+		// Record count changed without specifying new weights: clear stale weights.
+		cur.Weights = nil
+	}
+	mergedJSON, merr := mergeRRsetMetaJSON(existingMetaJSON, cur)
+	if merr != nil {
+		return RRsetMeta{}, merr
+	}
+	if len(mergedJSON) == 0 {
+		out.Value.Meta = nil
+		return cur, nil
+	}
+	if !cur.IsZero() {
+		cp := cloneRRsetMeta(cur)
+		out.Value.Meta = &cp
+	} else {
+		out.Value.Meta = nil
+	}
+	if existingMetaJSON != "" && existingMetaJSON != "{}" && !bytes.Equal(mergedJSON, EncodeRRsetMeta(cur)) {
+		// Preserve unknown fields from newer versions (D-0034).
+		if out.Value.Raw == nil && out.Value.RRset != nil {
+			out.Value.Raw = rawOf(out.Value.RRset)
+		}
+		if out.Value.Raw != nil {
+			out.Value.Raw.Meta = mergedJSON
+		}
+	}
+	return cur, nil
 }
 
 func mergeZoneDataRRsetMeta(raw []byte, meta map[string]RRsetMeta) (json.RawMessage, error) {

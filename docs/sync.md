@@ -1,8 +1,8 @@
 # Synchronization
 
-Every server in a `udns-server` group is independent and holds a complete copy of all zones, records, accounts,
-permissions, tokens, DNSSEC keys, TSIG keys and history. All servers connect to all other servers in a full mesh and
-accept edits locally without forwarding to a primary node.
+Every server in a `udns-server` group is independent and holds a complete copy of all zones, records, reusable record
+groups, accounts, permissions, tokens, DNSSEC keys, TSIG keys and history. All servers connect to all other servers in a
+full mesh and accept edits locally without forwarding to a primary node.
 
 ## Group formation
 
@@ -140,8 +140,11 @@ and accepting edits locally and reconciles automatically once connectivity retur
 - On connect, peers exchange summaries (`have`) and stream every missing batch in per-origin order, including batches
   originated by third peers. New local batches are pushed immediately to all connected peers.
 - If old batches required by a lagging peer were already pruned, the peer receives a **full snapshot** (`snapshot`)
-  carrying active items, tombstones, available history, creation versions, reserved competing versions and missing-secret
-  markers. Snapshots stream chunk by chunk on both ends with O(1 chunk) memory:
+  carrying active items, zone RRsets, record group RRsets (`group_rrsets`), deleted-zone and deleted-group history
+  (`dropped_rrsets`, `dropped_group_rrsets`), tombstones, available history, creation versions (including
+  `creations.group`), reserved competing versions and missing-secret markers. Editing a record group produces a single
+  HLC batch that replicates once to every peer, where each server recompiles linked zones and named views locally from
+  its in-memory dependency index. Snapshots stream chunk by chunk on both ends with O(1 chunk) memory:
   - On the sender, paginated SQLite export (bounded to at most 2 concurrent exports so read connections remain available
     for API, synchronization, and local edits) stages chunks into a private `0600` file under `data_dir/tmp/` encrypted
     per frame with an ephemeral in-memory AES-256-GCM key, releasing the SQLite read connection and WAL read transaction
@@ -194,6 +197,10 @@ withdrawal) safely across restarts, disconnects, and named views. Peers running 
 `"published"` on receive and omit it on send; normal synchronization continues uninterrupted, while algorithm rollover
 Step 2→3 and Step 4→5 transitions pause with an `incompatible_version` warning (and a DNSSEC status warning) until all
 peers are upgraded.
+
+Record group fields on the wire (`creations.group`, snapshot `group_rrsets` and `dropped_group_rrsets`,
+`record_groups` in zone/view metadata, and `override_groups` in RRset metadata) are strictly additive and omitted when
+empty, preserving wire compatibility with peers running the previous minor release during rolling upgrades.
 
 ## Limits
 

@@ -271,6 +271,13 @@ type rrTombstoneCandidate struct {
 	version    Version
 }
 
+type groupRRTombstoneCandidate struct {
+	id      string
+	name    []byte
+	typ     int64
+	version Version
+}
+
 type itemTombstoneCandidate struct {
 	kind    Kind
 	zone    []byte
@@ -390,7 +397,7 @@ func (s *Store) purgeDatabase(ctx context.Context, now time.Time, cfg RetentionO
 		report.AccessEntries += n
 	}
 
-	// 2. Dropped RRsets from deleted zones (default 90 d after deletion) in short chunks.
+	// 2. Dropped RRsets from deleted zones and deleted record groups (default 90 d after deletion) in short chunks.
 	if n, err := s.purgeChunked(ctx,
 		`DELETE FROM dropped_rrset WHERE (zone, view, name, type, version) IN (
 			SELECT zone, view, name, type, version FROM dropped_rrset WHERE dropped <= ? LIMIT ?
@@ -400,6 +407,18 @@ func (s *Store) purgeDatabase(ctx context.Context, now time.Time, cfg RetentionO
 		return err
 	} else {
 		report.DroppedRRsets = n
+	}
+	if s.hasRecordGroups {
+		if n, err := s.purgeChunked(ctx,
+			`DELETE FROM dropped_group_rrset WHERE (id, name, type, version) IN (
+				SELECT id, name, type, version FROM dropped_group_rrset WHERE dropped <= ? LIMIT ?
+			)`,
+			historyCutoffVer.bytes(), purgeChunkSize,
+		); err != nil {
+			return err
+		} else {
+			report.DroppedRRsets += n
+		}
 	}
 
 	// 3. Snapshot sync-bound metadata and candidate tombstones/reserves/batches in a read transaction
@@ -417,6 +436,7 @@ func (s *Store) purgeDatabase(ctx context.Context, now time.Time, cfg RetentionO
 	}
 
 	var rrCandidates []rrTombstoneCandidate
+	var groupRRCandidates []groupRRTombstoneCandidate
 	var nonOwnerCandidates []itemTombstoneCandidate
 	var ownerCandidates []itemTombstoneCandidate
 	var reserveCandidates []reserveCandidate
@@ -466,9 +486,27 @@ func (s *Store) purgeDatabase(ctx context.Context, now time.Time, cfg RetentionO
 			return err
 		}
 
+		if s.hasRecordGroups {
+			if err := t.each("SELECT id, name, type, version FROM group_rrset WHERE value IS NULL AND version <= ?",
+				[]any{syncCutoffVer.bytes()}, func(scan func(...any) error) error {
+					var r groupRRTombstoneCandidate
+					if err := scan(&r.id, &r.name, &r.typ, &r.version); err != nil {
+						return err
+					}
+					if st.isProtected(r.version) || !st.versionConfirmedAll(r.version) {
+						return nil
+					}
+					r.name = cloneBlob(r.name)
+					groupRRCandidates = append(groupRRCandidates, r)
+					return nil
+				}); err != nil {
+				return err
+			}
+		}
+
 		var viewOwners, defaultAndAccountOwners []itemTombstoneCandidate
 		if err := t.each(`SELECT kind, zone, view, account, id, version, floor, newest FROM item
-			WHERE value IS NULL AND private_missing = 0 AND (kind NOT IN ('zone', 'account') OR created = zeroblob(16))`,
+			WHERE value IS NULL AND private_missing = 0 AND (kind NOT IN ('zone', 'account', 'record-group') OR created = zeroblob(16))`,
 			nil, func(scan func(...any) error) error {
 				var it itemTombstoneCandidate
 				if err := scan(&it.kind, &it.zone, &it.view, &it.account, &it.id, &it.version, &it.floor, &it.newest); err != nil {
@@ -484,7 +522,7 @@ func (s *Store) purgeDatabase(ctx context.Context, now time.Time, cfg RetentionO
 					}
 					it.zone = cloneBlob(it.zone)
 					viewOwners = append(viewOwners, it)
-				case it.kind == KindZone || it.kind == KindAccount:
+				case it.kind == KindZone || it.kind == KindAccount || it.kind == KindRecordGroup:
 					marker := newer(newer(it.version, it.floor), it.newest)
 					if marker.IsZero() || syncCutoffVer.Less(marker) ||
 						st.isProtected(it.version) || st.isProtected(it.floor) || st.isProtected(it.newest) ||
@@ -529,8 +567,11 @@ func (s *Store) purgeDatabase(ctx context.Context, now time.Time, cfg RetentionO
 		return err
 	}
 
-	// 4. Tombstones in rrset and item (sync_min + confirmed by all active peers) in short chunks.
+	// 4. Tombstones in rrset, group_rrset, and item (sync_min + confirmed by all active peers) in short chunks.
 	if err := s.purgeRRsetTombstonesChunked(ctx, st, rrCandidates, report); err != nil {
+		return err
+	}
+	if err := s.purgeGroupRRsetTombstonesChunked(ctx, st, groupRRCandidates, report); err != nil {
 		return err
 	}
 	if err := s.purgeItemTombstonesChunked(ctx, st, syncCutoffVer, nonOwnerCandidates, ownerCandidates, report); err != nil {
@@ -593,6 +634,44 @@ func (s *Store) purgeRRsetTombstonesChunked(
 				n, err := execRowsAffected(t,
 					"DELETE FROM rrset WHERE zone = ? AND view = ? AND name = ? AND type = ? AND value IS NULL AND version = ?",
 					r.zone, r.view, r.name, r.typ, r.version.bytes(),
+				)
+				if err != nil {
+					return err
+				}
+				chunkDeleted += n
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		report.Tombstones += chunkDeleted
+	}
+	return nil
+}
+
+func (s *Store) purgeGroupRRsetTombstonesChunked(
+	ctx context.Context,
+	st *syncPurgeState,
+	candidates []groupRRTombstoneCandidate,
+	report *RetentionReport,
+) error {
+	for start := 0; start < len(candidates); start += purgeChunkSize {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		chunk := candidates[start:min(start+purgeChunkSize, len(candidates))]
+		var chunkDeleted int64
+		if err := s.update(ctx, func(t *txn) error {
+			if err := st.refreshPeersAndProtected(t); err != nil {
+				return err
+			}
+			for _, r := range chunk {
+				if st.isProtected(r.version) || !st.versionConfirmedAll(r.version) {
+					continue
+				}
+				n, err := execRowsAffected(t,
+					"DELETE FROM group_rrset WHERE id = ? AND name = ? AND type = ? AND value IS NULL AND version = ?",
+					r.id, r.name, r.typ, r.version.bytes(),
 				)
 				if err != nil {
 					return err
@@ -677,7 +756,7 @@ func (s *Store) purgeItemTombstonesChunked(
 				if !stillTombstoned {
 					continue
 				}
-				hasFuture, err := hasFutureOwnerData(t, it.kind, it.zone, it.view, it.account, it.floor)
+				hasFuture, err := s.hasFutureOwnerData(t, it.kind, it.zone, it.view, it.account, it.id, it.floor)
 				if err != nil {
 					return err
 				}
@@ -711,9 +790,9 @@ func (s *Store) purgeItemTombstonesChunked(
 				}
 				chunkTombstones += n
 				ops += n
-				// Reserves are never kept beyond the deletion marker of their zone or account (specs/004),
+				// Reserves are never kept beyond the deletion marker of their zone, account, or record group (specs/004),
 				// but reserves belonging to a newer recreation (created >= floor) must never be deleted.
-				rn, err := deleteOwnerPreFloorReserves(t, it.kind, it.zone, it.view, it.account, it.floor)
+				rn, err := deleteOwnerPreFloorReserves(t, it.kind, it.zone, it.view, it.account, it.id, it.floor)
 				if err != nil {
 					return err
 				}
@@ -730,16 +809,20 @@ func (s *Store) purgeItemTombstonesChunked(
 	return nil
 }
 
-// deleteOwnerPreFloorReserves deletes reserves strictly older than floor for a purged zone or
-// account owner, preserving any reserves belonging to a newer recreation (created >= floor).
-func deleteOwnerPreFloorReserves(t *txn, kind Kind, zone []byte, view, account string, floor Version) (int64, error) {
-	if kind == KindZone {
+// deleteOwnerPreFloorReserves deletes reserves strictly older than floor for a purged zone,
+// account, or record group owner, preserving any reserves belonging to a newer recreation (created >= floor).
+func deleteOwnerPreFloorReserves(t *txn, kind Kind, zone []byte, view, account, id string, floor Version) (int64, error) {
+	switch kind {
+	case KindZone:
 		if view == "" {
 			return execRowsAffected(t, "DELETE FROM reserve WHERE zone = ? AND zone_created < ?", zone, floor.bytes())
 		}
 		return execRowsAffected(t, "DELETE FROM reserve WHERE zone = ? AND view = ? AND zone_created < ?", zone, view, floor.bytes())
+	case KindRecordGroup:
+		return execRowsAffected(t, "DELETE FROM reserve WHERE id = ? AND kind IN ('record-group', 'group-rrset') AND group_created < ?", id, floor.bytes())
+	default:
+		return execRowsAffected(t, "DELETE FROM reserve WHERE account = ? AND account_created < ?", account, floor.bytes())
 	}
-	return execRowsAffected(t, "DELETE FROM reserve WHERE account = ? AND account_created < ?", account, floor.bytes())
 }
 
 func (s *Store) purgeReservesChunked(
@@ -766,10 +849,16 @@ func (s *Store) purgeReservesChunked(
 				var winner Version
 				var found bool
 				var err error
-				if r.kind == KindRRset {
+				switch r.kind {
+				case KindRRset:
 					found, err = t.get("SELECT version FROM rrset WHERE zone = ? AND view = ? AND name = ? AND type = ?",
 						[]any{r.zone, r.view, r.name, r.typ}, &winner)
-				} else {
+				case KindGroupRRset:
+					if s.hasRecordGroups {
+						found, err = t.get("SELECT version FROM group_rrset WHERE id = ? AND name = ? AND type = ?",
+							[]any{r.id, r.name, r.typ}, &winner)
+					}
+				default:
 					found, err = t.get("SELECT version FROM item WHERE kind = ? AND zone = ? AND view = ? AND account = ? AND id = ?",
 						[]any{string(r.kind), r.zone, r.view, r.account, r.id}, &winner)
 				}
@@ -912,10 +1001,10 @@ func cloneBlob(b []byte) []byte {
 	return out
 }
 
-// hasFutureOwnerData reports whether any rrset, child item, or reserve row exists for a future
-// generation (created >= floor) of the deleted owner. While such out-of-order rows exist, the
-// owner tombstone must not be removed and its future reserves must remain untouched.
-func hasFutureOwnerData(t *txn, kind Kind, zone []byte, view, account string, floor Version) (bool, error) {
+// hasFutureOwnerData reports whether any rrset, group_rrset, child item, or reserve row exists
+// for a future generation (created >= floor) of the deleted owner. While such out-of-order rows
+// exist, the owner tombstone must not be removed and its future reserves must remain untouched.
+func (s *Store) hasFutureOwnerData(t *txn, kind Kind, zone []byte, view, account, id string, floor Version) (bool, error) {
 	floorBytes := floor.bytes()
 	switch {
 	case kind == KindZone && view == "":
@@ -967,6 +1056,21 @@ func hasFutureOwnerData(t *txn, kind Kind, zone []byte, view, account string, fl
 		return t.get(
 			`SELECT 1 FROM reserve WHERE account = ? AND account_created >= ? AND account_created <> zeroblob(16) LIMIT 1`,
 			[]any{account, floorBytes}, new(int),
+		)
+
+	case kind == KindRecordGroup:
+		if !s.hasRecordGroups {
+			return false, nil
+		}
+		if found, err := t.get(
+			`SELECT 1 FROM group_rrset WHERE id = ? AND group_created >= ? AND group_created <> zeroblob(16) LIMIT 1`,
+			[]any{id, floorBytes}, new(int),
+		); err != nil || found {
+			return found, err
+		}
+		return t.get(
+			`SELECT 1 FROM reserve WHERE id = ? AND kind IN ('record-group', 'group-rrset') AND group_created >= ? AND group_created <> zeroblob(16) LIMIT 1`,
+			[]any{id, floorBytes}, new(int),
 		)
 	}
 	return false, nil
@@ -1097,7 +1201,7 @@ func inspectBatchChanges(t *txn, version Version) (remaining int, hasZoneHistory
 			return err
 		}
 		remaining++
-		if kinds[kind].content {
+		if kinds[kind].content || kinds[kind].group {
 			hasZoneHistory = true
 		}
 		return nil

@@ -7,6 +7,8 @@ import (
 
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
+
+	"github.com/patrickbrandao/udns-server/internal/dns"
 )
 
 // Errors of the store, for errors.Is. The errors returned wrap one of these and say which
@@ -61,7 +63,29 @@ var (
 	ErrZoneAliasCycle = errors.New("zone alias or template cannot reference itself or form a cycle")
 	// ErrStaleSecondary: the secondary zone was deleted, changed kind, or rotated its catalog UID before a refresh completed.
 	ErrStaleSecondary = errors.New("secondary zone configuration changed or was removed")
+	// ErrGroupInUse: deleting a Record Group still attached to one or more zones or views without force (specs/021 §5).
+	ErrGroupInUse = errors.New("record group is still attached to one or more zones")
+	// ErrTooManyRecordGroups: a zone or named view lists more than dns.MaxRecordGroupsPerTarget Record Groups (specs/021 §2).
+	ErrTooManyRecordGroups = fmt.Errorf("a zone or view may attach at most %d record groups", dns.MaxRecordGroupsPerTarget)
+	// ErrDuplicateRecordGroup: a zone or named view lists the same Record Group more than once.
+	ErrDuplicateRecordGroup = errors.New("duplicate record group in record_groups list")
+	// ErrAliasReadOnly: alias_of zones cannot attach Record Groups (specs/021 §2).
+	ErrAliasReadOnly = errors.New("alias zones cannot attach record groups")
 )
+
+// GroupInUseError wraps ErrGroupInUse and reports the total number of attached zones/views
+// together with the subset visible to the caller (specs/021 §5, D-0067).
+type GroupInUseError struct {
+	Group      string
+	TotalZones int
+	Zones      []Key
+}
+
+func (e *GroupInUseError) Error() string {
+	return fmt.Sprintf("record group %q is attached to %d zone(s)/view(s): %v", e.Group, e.TotalZones, ErrGroupInUse)
+}
+
+func (e *GroupInUseError) Unwrap() error { return ErrGroupInUse }
 
 // dbError says what was being done when err happened, and adds the kind of the error when
 // SQLite gave a code that has one. A nil err stays nil.

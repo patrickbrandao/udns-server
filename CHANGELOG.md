@@ -5,6 +5,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+### Added
+
+- **Add Record Groups storage, SQLite migration 0010, reactive compilation, P2P sync, and encrypted backup/restore (`internal/store`, `internal/sync`, `internal/backup`, `docs/`):**
+  added schema migration `0010_record_groups.sql` (`group_rrset`, `dropped_group_rrset`, `group_created` lineage column
+  on `change`/`reserve`, and partial index `change_by_group`), new synchronized item kinds `KindRecordGroup` and
+  `KindGroupRRset`, `RRsetMeta.OverrideGroups`, ordered `RecordGroups` lists (up to 32) on primary `ZoneData` and
+  `ViewData`, reactive in-memory zone/view composition (`groupDeps` reverse index, `dns.ComposeZoneLayers`,
+  `auto_hints`, weighted pools, unsigned `ZONEMD`, monotonic SOA serials, IXFR diffs, DNSSEC re-signing, and
+  `Subscribe` notifications without duplicating RRsets in SQLite or retaining per-zone composed entries in RAM),
+  high-level CRUD, `CommitGroupRRsets` (with `DryRun` and `CanSeeZone` tenant isolation), `AttachRecordGroup`,
+  `DetachRecordGroup` (with atomic `Materialize`), `DeleteRecordGroup` (with `ErrGroupInUse` and `Force`),
+  `SetViewOptions`, `ZoneEffectiveRRsets`, `GroupHistory`/`GroupAt`/`RestoreGroup`/`PreviewRestoreGroup`, automatic
+  expiry of `expires_at` group RRsets, 90-day retention cleanup, additive `D-0034`-compatible streaming P2P snapshots,
+  and encrypted backup/verify/restore support (task `112`).
+
 ## [0.14.0] - 2026-12-27
 
 ### Added

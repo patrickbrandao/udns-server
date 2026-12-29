@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -68,6 +69,8 @@ type ViewData struct {
 	Countries []string `json:"countries,omitempty"`
 	// Private marks a split-horizon/internal view that NEVER evaluates EDNS Client Subnet (D-0060).
 	Private bool `json:"private,omitempty"`
+	// RecordGroups lists ordered Record Group names attached specifically to this view (specs/021, D-0069).
+	RecordGroups []string `json:"record_groups,omitempty"`
 }
 
 // ParseViewData decodes, validates, and canonically normalizes a ViewData JSON object.
@@ -87,6 +90,46 @@ func EncodeViewData(v ViewData) (json.RawMessage, error) {
 		return nil, fmt.Errorf("%w: %w", ErrViewData, err)
 	}
 	return json.RawMessage(b), nil
+}
+
+// mergeViewDataJSON validates and normalizes v while preserving unknown top-level JSON fields
+// from existing raw bytes (D-0034 forward compatibility).
+func mergeViewDataJSON(raw []byte, v ViewData) (json.RawMessage, error) {
+	clean, _, _, err := normalizeViewData(v)
+	if err != nil {
+		return nil, err
+	}
+	var obj map[string]json.RawMessage
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrViewData, err)
+		}
+	}
+	if obj == nil {
+		obj = make(map[string]json.RawMessage, 5)
+	}
+	knownBytes, err := json.Marshal(clean)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrViewData, err)
+	}
+	var known map[string]json.RawMessage
+	if err := json.Unmarshal(knownBytes, &known); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrViewData, err)
+	}
+	for _, field := range []string{"priority", "networks", "countries", "private", "record_groups"} {
+		if val, ok := known[field]; ok {
+			obj[field] = val
+		} else {
+			delete(obj, field)
+		}
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(obj); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrViewData, err)
+	}
+	return json.RawMessage(bytes.TrimSuffix(buf.Bytes(), []byte("\n"))), nil
 }
 
 func compileViewData(data json.RawMessage) (ViewData, []netip.Prefix, map[string]struct{}, error) {
@@ -171,11 +214,21 @@ func normalizeViewData(raw ViewData) (ViewData, []netip.Prefix, map[string]struc
 		return ViewData{}, nil, nil, fmt.Errorf("%w: a view requires at least one network or country", ErrViewData)
 	}
 
+	var normGroups []string
+	if len(raw.RecordGroups) > 0 {
+		if err := validateRecordGroupList(raw.RecordGroups); err != nil {
+			return ViewData{}, nil, nil, fmt.Errorf("%w: %w", ErrViewData, err)
+		}
+		// Preserve exact order: index 0 has highest precedence (specs/021 §3).
+		normGroups = slices.Clone(raw.RecordGroups)
+	}
+
 	return ViewData{
-		Priority:  raw.Priority,
-		Networks:  normNets,
-		Countries: normCountries,
-		Private:   raw.Private,
+		Priority:     raw.Priority,
+		Networks:     normNets,
+		Countries:    normCountries,
+		Private:      raw.Private,
+		RecordGroups: normGroups,
 	}, prefixes, countrySet, nil
 }
 
@@ -445,15 +498,17 @@ func (s *Store) HasCountryViews() bool {
 
 // ViewInfo describes an active named view of a zone.
 type ViewInfo struct {
-	Zone      dns.Name
-	View      string
-	Version   Version
-	Newest    Version
-	Floor     Version
-	Priority  int
-	Networks  []string
-	Countries []string
-	Private   bool
+	Zone          dns.Name
+	View          string
+	Version       Version
+	Newest        Version
+	Floor         Version
+	Priority      int
+	Networks      []string
+	Countries     []string
+	Private       bool
+	RecordGroups  []string
+	GroupWarnings []dns.CompositionWarning
 	// Sets is the number of overridden RRsets stored in this view (active + inactive),
 	// and Inactive is how many of those overridden RRsets are not active.
 	Sets     int
@@ -468,17 +523,19 @@ func (c *zoneCopy) viewInfo(zone dns.Name, view string) ViewInfo {
 		}
 	}
 	return ViewInfo{
-		Zone:      zone,
-		View:      view,
-		Version:   c.head.version,
-		Newest:    c.head.newest,
-		Floor:     c.head.floor,
-		Priority:  c.viewData.Priority,
-		Networks:  slices.Clone(c.viewData.Networks),
-		Countries: slices.Clone(c.viewData.Countries),
-		Private:   c.viewData.Private,
-		Sets:      len(c.ownSets) + inactive,
-		Inactive:  inactive,
+		Zone:          zone,
+		View:          view,
+		Version:       c.head.version,
+		Newest:        c.head.newest,
+		Floor:         c.head.floor,
+		Priority:      c.viewData.Priority,
+		Networks:      slices.Clone(c.viewData.Networks),
+		Countries:     slices.Clone(c.viewData.Countries),
+		Private:       c.viewData.Private,
+		RecordGroups:  slices.Clone(c.viewData.RecordGroups),
+		GroupWarnings: slices.Clone(c.groupWarnings),
+		Sets:          len(c.ownSets) + len(c.disabled) + inactive,
+		Inactive:      inactive,
 	}
 }
 

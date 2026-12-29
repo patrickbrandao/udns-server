@@ -187,6 +187,7 @@ func productRules() *rules {
 			"internal/store/migrations/0007_transfers_and_secondary.sql",
 			"internal/store/migrations/0008_rrset_meta.sql",
 			"internal/store/migrations/0009_secondary_rrsig.sql",
+			"internal/store/migrations/0010_record_groups.sql",
 			"web/dist-missing/index.html",
 			"web/public/favicon.svg",
 			"web/src/api/problem-codes.json",

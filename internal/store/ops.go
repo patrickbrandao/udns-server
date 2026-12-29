@@ -605,8 +605,11 @@ type ZoneOptionsChange struct {
 	Template         *string
 	SetAutoPTR       bool
 	AutoPTR          *AutoPTRConfig
+	SetRecordGroups  bool
+	RecordGroups     []string
 	Allowed          func(context.Context) error
 	CheckTarget      func(ctx context.Context, target dns.Name) error
+	CheckGroup       func(ctx context.Context, group string) error
 }
 
 // SetZoneOptions atomically updates per-zone protocol overrides and F10/F11 options
@@ -670,6 +673,13 @@ func (s *Store) SetZoneOptions(ctx context.Context, c ZoneOptionsChange) (Result
 			TTL:       ap.TTL,
 		}
 	}
+	var normalizedGroups []string
+	if c.SetRecordGroups && len(c.RecordGroups) > 0 {
+		if err := validateRecordGroupList(c.RecordGroups); err != nil {
+			return Result{}, err
+		}
+		normalizedGroups = append([]string(nil), c.RecordGroups...)
+	}
 	return s.edit(ctx, c.Author, c.Source, false, func(ed *editor) ([]EditItem, error) {
 		if err := s.permitted(ctx, c.Allowed); err != nil {
 			return nil, err
@@ -683,6 +693,9 @@ func (s *Store) SetZoneOptions(ctx context.Context, c ZoneOptionsChange) (Result
 		}
 		curZD := ParseZoneData(r.value)
 		kind := NormalizeZoneKind(curZD.Kind)
+		if kind != ZoneKindPrimary && c.SetRecordGroups && len(normalizedGroups) > 0 {
+			return nil, fmt.Errorf("%s (%s): %w", zone, kind, ErrZoneReadOnly)
+		}
 		if kind != ZoneKindPrimary && ((c.SetAliasOf && normalizedAlias != "") || (c.SetTemplate && normalizedTemplate != "") || (c.SetAutoPTR && normalizedAutoPTR != nil)) {
 			return nil, fmt.Errorf("%s zones cannot configure alias_of, template, or auto_ptr: %w", kind, ErrInvalidInput)
 		}
@@ -693,6 +706,30 @@ func (s *Store) SetZoneOptions(ctx context.Context, c ZoneOptionsChange) (Result
 		nextTemplate := curZD.Template
 		if c.SetTemplate {
 			nextTemplate = normalizedTemplate
+		}
+		nextGroups := curZD.RecordGroups
+		if c.SetRecordGroups {
+			nextGroups = normalizedGroups
+		}
+		if nextAlias != "" && len(nextGroups) > 0 {
+			return nil, ErrAliasReadOnly
+		}
+		if c.SetRecordGroups && len(normalizedGroups) > 0 {
+			for _, g := range normalizedGroups {
+				if c.CheckGroup != nil {
+					if err := s.permitted(ctx, func(pctx context.Context) error { return c.CheckGroup(pctx, g) }); err != nil {
+						return nil, err
+					}
+				}
+				gk := RecordGroupKey(g)
+				gr, gerr := ed.load(gk)
+				if gerr != nil {
+					return nil, gerr
+				}
+				if !gr.exists(gk) {
+					return nil, fmt.Errorf("record group %q: %w", g, ErrNotFound)
+				}
+			}
 		}
 		settingRef := (c.SetAliasOf && normalizedAlias != "") || (c.SetTemplate && normalizedTemplate != "")
 		var checkTarget func(dns.Name) error
@@ -781,6 +818,17 @@ func (s *Store) SetZoneOptions(ctx context.Context, c ZoneOptionsChange) (Result
 					return nil, merr
 				}
 				obj["auto_ptr"] = encoded
+			}
+		}
+		if c.SetRecordGroups {
+			if len(normalizedGroups) == 0 {
+				delete(obj, "record_groups")
+			} else {
+				encoded, merr := json.Marshal(normalizedGroups)
+				if merr != nil {
+					return nil, merr
+				}
+				obj["record_groups"] = encoded
 			}
 		}
 		data, err := json.Marshal(obj)

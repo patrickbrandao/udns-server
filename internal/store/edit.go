@@ -107,6 +107,10 @@ func (s *Store) Preview(ctx context.Context, e Edit) (Result, error) {
 // edit makes a batch with the items that the function returns, which sees the database as the batch will find
 // it. With dry, it undoes everything at the end.
 func (s *Store) edit(ctx context.Context, author string, source Source, dry bool, items func(*editor) ([]EditItem, error)) (Result, error) {
+	return s.editWithOptions(ctx, author, source, dry, true, items, nil)
+}
+
+func (s *Store) editWithOptions(ctx context.Context, author string, source Source, dry, refuseSign bool, items func(*editor) ([]EditItem, error), onRenewed func(*renewal, []foundProblem)) (Result, error) {
 	var result Result
 	run := s.update
 	if dry {
@@ -162,6 +166,9 @@ func (s *Store) edit(ctx context.Context, author string, source Source, dry bool
 		if err != nil {
 			return err
 		}
+		if onRenewed != nil {
+			onRenewed(next, problems)
+		}
 		// Rejected and Undone have nothing: an edit has no value that this version does not accept, and
 		// is made on the creations that are here.
 		result.Changed, result.Crowded = ed.changed, ed.crowded
@@ -169,7 +176,7 @@ func (s *Store) edit(ctx context.Context, author string, source Source, dry bool
 			return err
 		}
 		result.BatchInfo, result.Ahead = batch.BatchInfo, ahead(version, now)
-		if result.NotSigned, err = s.sign(ctx, next, true); err != nil {
+		if result.NotSigned, err = s.sign(ctx, next, refuseSign); err != nil {
 			return err
 		}
 		published := next.publishedKeys(result.Changed)
@@ -212,6 +219,8 @@ func (e *Edit) check() error {
 			errs.add(p, field, err)
 		} else if item.Key.Kind == KindRRset && !item.Value.IsZero() && !item.Key.Type.Editable() {
 			errs.add(p, "type", ErrNotEditable)
+		} else if item.Key.Kind == KindGroupRRset && !item.Value.IsZero() && (item.Key.Type == dns.TypeSOA || !item.Key.Type.Editable()) {
+			errs.add(p, "type", dns.ErrGroupTypeForbidden)
 		}
 	}
 	return errs.err()
@@ -339,7 +348,7 @@ func (e *editor) changes(items []EditItem) ([]Change, error) {
 		}
 		exists := ownersExist && itemExists
 
-		knownFloor := newer(floor.Zone, floor.Account)
+		knownFloor := newer(newer(floor.Zone, floor.Account), floor.Group)
 		decodePrevious := true
 		if key.View != "" && kinds[key.Kind].zone {
 			defKey := ZoneKey(key.Zone)
@@ -378,10 +387,13 @@ func (e *editor) changes(items []EditItem) ([]Change, error) {
 		if c.Created.Account, err = created(kinds[key.Kind].account, key.accountKey()); err != nil {
 			return nil, err
 		}
+		if c.Created.Group, err = created(kinds[key.Kind].group, key.groupKey()); err != nil {
+			return nil, err
+		}
 		switch {
 		case item.Value.IsZero():
 			c.Op = OpDelete
-			if key.Kind == KindZone {
+			if key.Kind == KindZone || key.Kind == KindRecordGroup {
 				c.Seen = r.newest
 			}
 			if !exists {
@@ -440,6 +452,23 @@ func (e *editor) run(changes []preparedChange) error {
 				errs.add(c, "", ErrViewNoDefaultZone)
 			} else {
 				checkViewZones[c.Key.Zone] = struct{}{}
+				if vd, verr := ParseViewData(c.Value.Data); verr == nil && len(vd.RecordGroups) > 0 {
+					defZD := ParseZoneData(def.value)
+					if kind := NormalizeZoneKind(defZD.Kind); kind != ZoneKindPrimary {
+						errs.add(c, "value", fmt.Errorf("%s (%s): %w", defKey, kind, ErrZoneReadOnly))
+					} else if defZD.AliasOf != "" {
+						errs.add(c, "value", ErrAliasReadOnly)
+					}
+				}
+			}
+		}
+		if c.Key.Kind == KindGroupRRset && c.Op != OpDelete && c.Key.Name.IsRoot() && c.Key.Type == dns.TypeNS {
+			grp, err := e.load(c.Key.groupKey())
+			if err != nil {
+				return err
+			}
+			if grp.exists(c.Key.groupKey()) && !ParseRecordGroupData(grp.value).AllowApexNS {
+				errs.add(c, "type", dns.ErrGroupApexNSForbidden)
 			}
 		}
 	}
@@ -448,6 +477,23 @@ func (e *editor) run(changes []preparedChange) error {
 	}
 	if err := e.settle(); err != nil {
 		return err
+	}
+	// Refuse disabling allow_apex_ns on a Record Group while an apex NS RRset still exists in it.
+	if e.hasRecordGroups {
+		for _, c := range changes {
+			if c.Key.Kind == KindRecordGroup && c.Op != OpDelete && !ParseRecordGroupData(c.Value.Data).AllowApexNS {
+				hasApexNS, err := e.t.get(
+					"SELECT 1 FROM group_rrset WHERE id = ? AND name = x'' AND type = ? AND value IS NOT NULL LIMIT 1",
+					[]any{c.Key.ID, int64(dns.TypeNS)}, new(int),
+				)
+				if err != nil {
+					return err
+				}
+				if hasApexNS {
+					errs.add(c, "value", dns.ErrGroupApexNSForbidden)
+				}
+			}
+		}
 	}
 	// Enforce MaxViewsPerZone after settle has persisted updated owner rows in the transaction.
 	for z := range checkViewZones {
@@ -499,7 +545,9 @@ func judge(a *applier, changes []preparedChange, problems []foundProblem) (warni
 		name := c.Key
 		name.Type = 0
 		b.byName[name] = append(b.byName[name], c)
-		b.editedZones[c.Key.Zone.Lower()] = true
+		if kinds[c.Key.Kind].zone {
+			b.editedZones[c.Key.Zone.Lower()] = true
+		}
 	}
 	for _, p := range problems {
 		edited := errors.Is(p.Err, dns.ErrWildcardNS) && b.edited(p)

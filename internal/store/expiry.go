@@ -51,14 +51,10 @@ func isBatchLimitError(err error) bool {
 	return false
 }
 
-// commitExpiredChunked commits expired-RRset edits in bounded chunks with adaptive bisection
-// whenever auto_hints expansions or large RDATA push a chunk past MaxBatchItems or MaxBatchSize.
-// Returns the number of actually deleted RRsets (excluding apex expires_at strips), the keys
-// whose edits succeeded, and any non-conflict error encountered.
-func (s *Store) commitExpiredChunked(ctx context.Context, edits []RRsetEdit, isDelete []bool) (deleted int, committed []bool, err error) {
-	committed = make([]bool, len(edits))
+// commitExpiredRange commits edits in [lo, hi) via commitFn, bisecting on batch-limit or conflict
+// errors so a single oversized/conflicting item never blocks other expired items in the same batch.
+func commitExpiredRange(ctx context.Context, lo, hi int, commitFn func(lo, hi int) error, onOK func(lo, hi int)) error {
 	var firstErr error
-
 	var runSlice func(lo, hi int) error
 	runSlice = func(lo, hi int) error {
 		if lo >= hi {
@@ -67,18 +63,12 @@ func (s *Store) commitExpiredChunked(ctx context.Context, edits []RRsetEdit, isD
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		sub := edits[lo:hi]
-		_, cerr := s.CommitRRsets(ctx, "", SourceServer, false, sub, nil, nil)
+		cerr := commitFn(lo, hi)
 		if cerr == nil {
-			for i := lo; i < hi; i++ {
-				committed[i] = true
-				if isDelete[i] {
-					deleted++
-				}
-			}
+			onOK(lo, hi)
 			return nil
 		}
-		if isBatchLimitError(cerr) && hi-lo > 1 {
+		if (isBatchLimitError(cerr) || errors.As(cerr, new(*ConflictError))) && hi-lo > 1 {
 			mid := lo + (hi-lo)/2
 			if err1 := runSlice(lo, mid); err1 != nil {
 				return err1
@@ -86,21 +76,38 @@ func (s *Store) commitExpiredChunked(ctx context.Context, edits []RRsetEdit, isD
 			return runSlice(mid, hi)
 		}
 		if _, ok := errors.AsType[*ConflictError](cerr); ok {
-			if hi-lo > 1 {
-				// Isolate the conflicting RRset so other expired RRsets in the same zone still purge.
-				mid := lo + (hi-lo)/2
-				if err1 := runSlice(lo, mid); err1 != nil {
-					return err1
-				}
-				return runSlice(mid, hi)
-			}
-			return nil // concurrent edit on single RRset; retry on next tick
+			return nil // concurrent edit on single item; retry on next tick
 		}
 		if errors.Is(cerr, context.Canceled) || errors.Is(cerr, context.DeadlineExceeded) || errors.Is(cerr, ErrClosed) {
 			return cerr
 		}
 		firstErr = errors.Join(firstErr, cerr)
 		return nil
+	}
+	if fatal := runSlice(lo, hi); fatal != nil {
+		return fatal
+	}
+	return firstErr
+}
+
+// commitExpiredChunked commits expired-RRset edits in bounded chunks with adaptive bisection
+// whenever auto_hints expansions or large RDATA push a chunk past MaxBatchItems or MaxBatchSize.
+// Returns the number of actually deleted RRsets (excluding apex expires_at strips), the keys
+// whose edits succeeded, and any non-conflict error encountered.
+func (s *Store) commitExpiredChunked(ctx context.Context, edits []RRsetEdit, isDelete []bool) (deleted int, committed []bool, err error) {
+	committed = make([]bool, len(edits))
+	var firstErr error
+	commitFn := func(lo, hi int) error {
+		_, cerr := s.CommitRRsets(ctx, "", SourceServer, false, edits[lo:hi], nil, nil)
+		return cerr
+	}
+	onOK := func(lo, hi int) {
+		for i := lo; i < hi; i++ {
+			committed[i] = true
+			if isDelete[i] {
+				deleted++
+			}
+		}
 	}
 
 	// Partition into initial size-bounded chunks before invoking CommitRRsets.
@@ -115,8 +122,11 @@ func (s *Store) commitExpiredChunked(ctx context.Context, edits []RRsetEdit, isD
 			estBytes += itemEst
 			end++
 		}
-		if fatal := runSlice(start, end); fatal != nil {
-			return deleted, committed, fatal
+		if cerr := commitExpiredRange(ctx, start, end, commitFn, onOK); cerr != nil {
+			if errors.Is(cerr, context.Canceled) || errors.Is(cerr, context.DeadlineExceeded) || errors.Is(cerr, ErrClosed) {
+				return deleted, committed, cerr
+			}
+			firstErr = errors.Join(firstErr, cerr)
 		}
 		start = end
 	}
@@ -362,5 +372,97 @@ func (s *Store) PurgeExpiredRRsets(ctx context.Context, now time.Time) (int, err
 			}
 		}
 	}
+	// 3. Record Group RRsets with expires_at <= now (specs/021, specs/004).
+	if s.hasRecordGroups {
+		if ctx.Err() != nil {
+			return removed, ctx.Err()
+		}
+		type expiredGroupRow struct {
+			group   string
+			relName dns.Name
+			typ     dns.Type
+			version Version
+		}
+		var byGroup map[string][]expiredGroupRow
+		var groupOrder []string
+		err := s.view(ctx, func(t *txn) error {
+			return t.each(
+				`SELECT g.id, g.name, g.type, g.version, g.value
+				 FROM group_rrset AS g
+				 JOIN item AS o ON o.kind = 'record-group' AND o.zone = x'' AND o.view = '' AND o.account = '' AND o.id = g.id AND o.created <> zeroblob(16)
+				 WHERE g.value IS NOT NULL AND instr(CAST(g.value AS TEXT), '"expires_at"') > 0
+				 ORDER BY g.id, g.name, g.type`,
+				nil,
+				func(scan func(...any) error) error {
+					var id string
+					var relName dns.Name
+					var typ dns.Type
+					var ver Version
+					var val []byte
+					if err := scan(&id, nameColumn{&relName}, &typ, &ver, &val); err != nil {
+						return err
+					}
+					gd, derr := ParseGroupRRsetData(val)
+					if derr == nil && gd.Meta != nil && gd.Meta.ExpiresAt != nil && !now.Before(*gd.Meta.ExpiresAt) {
+						if byGroup == nil {
+							byGroup = make(map[string][]expiredGroupRow)
+						}
+						if _, seen := byGroup[id]; !seen {
+							groupOrder = append(groupOrder, id)
+						}
+						byGroup[id] = append(byGroup[id], expiredGroupRow{
+							group:   id,
+							relName: relName.Lower(),
+							typ:     typ,
+							version: ver,
+						})
+					}
+					return nil
+				},
+			)
+		})
+		if err != nil {
+			return removed, err
+		}
+		for _, gName := range groupOrder {
+			if ctx.Err() != nil {
+				return removed, ctx.Err()
+			}
+			rows := byGroup[gName]
+			edits := make([]EditItem, len(rows))
+			for i, r := range rows {
+				edits[i] = EditItem{Key: GroupRRsetKey(r.group, r.relName, r.typ), Base: r.version}
+			}
+			delCount, cerr := s.commitExpiredGroupChunked(ctx, edits)
+			removed += delCount
+			if cerr != nil {
+				if errors.Is(cerr, context.Canceled) || errors.Is(cerr, context.DeadlineExceeded) || errors.Is(cerr, ErrClosed) {
+					return removed, cerr
+				}
+				zoneErrors = errors.Join(zoneErrors, cerr)
+			}
+		}
+	}
+
 	return removed, zoneErrors
+}
+
+func (s *Store) commitExpiredGroupChunked(ctx context.Context, edits []EditItem) (int, error) {
+	deleted := 0
+	var firstErr error
+	commitFn := func(lo, hi int) error {
+		_, cerr := s.Commit(ctx, Edit{Source: SourceServer, Items: edits[lo:hi]})
+		return cerr
+	}
+	onOK := func(lo, hi int) { deleted += hi - lo }
+	for start := 0; start < len(edits); start += purgeChunkMaxItems {
+		end := min(start+purgeChunkMaxItems, len(edits))
+		if cerr := commitExpiredRange(ctx, start, end, commitFn, onOK); cerr != nil {
+			if errors.Is(cerr, context.Canceled) || errors.Is(cerr, context.DeadlineExceeded) || errors.Is(cerr, ErrClosed) {
+				return deleted, cerr
+			}
+			firstErr = errors.Join(firstErr, cerr)
+		}
+	}
+	return deleted, firstErr
 }

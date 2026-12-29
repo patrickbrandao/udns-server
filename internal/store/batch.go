@@ -193,11 +193,12 @@ type Change struct {
 	Seen Version
 }
 
-// knew returns the newest creation of a zone or an account that the origin of a change that voids it,
-// an OpDelete or an OpRecreate, knew, or a later version: it did not know of any creation after it.
+// knew returns the newest creation of a zone, an account, or a record group that the origin of a
+// change that voids it (an OpDelete or an OpRecreate) knew, or a later version: it did not know of
+// any creation after it.
 func (c *Change) knew() Version {
 	if c.Op == OpDelete {
-		return newer(c.Created.Zone, c.Created.Account) // the kind has only one of them
+		return newer(newer(c.Created.Zone, c.Created.Account), c.Created.Group)
 	}
 	return c.PreviousVersion
 }
@@ -312,7 +313,9 @@ func (c Creations) valid(k Key, op Op, version Version, ops map[Key]Op) bool {
 			return !created.IsZero() && created.Less(version)
 		}
 	}
-	return one(kinds[k.Kind].zone, c.Zone, k.zoneKey()) && one(kinds[k.Kind].account, c.Account, k.accountKey())
+	return one(kinds[k.Kind].zone, c.Zone, k.zoneKey()) &&
+		one(kinds[k.Kind].account, c.Account, k.accountKey()) &&
+		one(kinds[k.Kind].group, c.Group, k.groupKey())
 }
 
 // changeFixedSize stands for the fields of a change that are always there.
@@ -341,7 +344,7 @@ func (s *Store) prepareChange(p *preparedChange, version Version, edit bool) (fi
 		return "private", ErrPrivate
 	}
 	if !p.PreviousVersion.Less(version) || !p.Seen.Less(version) ||
-		!p.Seen.IsZero() && (p.Op != OpDelete || p.Key.Kind != KindZone) {
+		!p.Seen.IsZero() && (p.Op != OpDelete || (p.Key.Kind != KindZone && p.Key.Kind != KindRecordGroup)) {
 		return "", ErrHeader
 	}
 	if edit && p.Key.View != "" && p.Key.Kind != KindZone && p.Key.Kind != KindRRset {
@@ -378,8 +381,12 @@ func (s *Store) prepareChange(p *preparedChange, version Version, edit bool) (fi
 // fieldOf returns the field of an item that is wrong, given why its value is refused.
 func fieldOf(err error) string {
 	switch {
-	case errors.Is(err, ErrTypeOfServer), errors.Is(err, ErrViewForbiddenType), errors.Is(err, dns.ErrSOAPlace), errors.Is(err, dns.ErrApexCNAME), errors.Is(err, dns.ErrRRsetType):
+	case errors.Is(err, ErrTypeOfServer), errors.Is(err, ErrViewForbiddenType),
+		errors.Is(err, dns.ErrSOAPlace), errors.Is(err, dns.ErrApexCNAME), errors.Is(err, dns.ErrRRsetType),
+		errors.Is(err, dns.ErrGroupTypeForbidden), errors.Is(err, dns.ErrGroupApexNSForbidden):
 		return "type"
+	case errors.Is(err, dns.ErrGroupOwner):
+		return "name"
 	default:
 		return "value"
 	}
@@ -417,6 +424,7 @@ type wireKey struct {
 type wireCreations struct {
 	Zone    string `json:"zone,omitempty"`
 	Account string `json:"account,omitempty"`
+	Group   string `json:"group,omitempty"`
 }
 
 type wireRRset struct {
@@ -513,12 +521,13 @@ func fromWireKey(w wireKey) (Key, error) {
 }
 
 func toWireCreations(c Creations) *wireCreations {
-	if c.Zone.IsZero() && c.Account.IsZero() {
+	if c.Zone.IsZero() && c.Account.IsZero() && c.Group.IsZero() {
 		return nil
 	}
 	return &wireCreations{
 		Zone:    toWireVersion(c.Zone),
 		Account: toWireVersion(c.Account),
+		Group:   toWireVersion(c.Group),
 	}
 }
 
@@ -534,7 +543,11 @@ func fromWireCreations(w *wireCreations) (Creations, error) {
 	if err != nil {
 		return Creations{}, fmt.Errorf("account creation: %w", err)
 	}
-	return Creations{Zone: z, Account: a}, nil
+	g, err := fromWireVersion(w.Group)
+	if err != nil {
+		return Creations{}, fmt.Errorf("group creation: %w", err)
+	}
+	return Creations{Zone: z, Account: a, Group: g}, nil
 }
 
 func toWireValue(v Value) (*wireValue, error) {

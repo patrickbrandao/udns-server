@@ -21,20 +21,22 @@ type Kind string
 
 // Kinds of items, with the fields of Key that identify each one.
 const (
-	KindZone       Kind = "zone"       // Zone, View
-	KindRRset      Kind = "rrset"      // Zone, View, Name, Type
-	KindDNSSECKey  Kind = "dnssec-key" // Zone, View, ID
-	KindDNSSEC     Kind = "dnssec"     // Zone, View, ID: what is wanted of DNSSEC in the zone; see Store.ChangeDNSSEC
-	KindTSIGKey    Kind = "tsig-key"   // Zone, View, Account (who created it), ID
-	KindPermission Kind = "permission" // Zone, View, Account
-	KindAccount    Kind = "account"    // Account
-	KindToken      Kind = "token"      // Account, ID
-	KindServer     Kind = "server"     // ID
+	KindZone        Kind = "zone"         // Zone, View
+	KindRRset       Kind = "rrset"        // Zone, View, Name, Type
+	KindDNSSECKey   Kind = "dnssec-key"   // Zone, View, ID
+	KindDNSSEC      Kind = "dnssec"       // Zone, View, ID: what is wanted of DNSSEC in the zone; see Store.ChangeDNSSEC
+	KindTSIGKey     Kind = "tsig-key"     // Zone, View, Account (who created it), ID
+	KindPermission  Kind = "permission"   // Zone, View, Account
+	KindAccount     Kind = "account"      // Account
+	KindToken       Kind = "token"        // Account, ID
+	KindServer      Kind = "server"       // ID
+	KindRecordGroup Kind = "record-group" // ID (group name, specs/021)
+	KindGroupRRset  Kind = "group-rrset"  // ID (group name), Name (relative owner), Type (specs/021)
 )
 
 // kindFields says which fields of Key a kind has, and what else is particular to it.
 type kindFields struct {
-	zone, account, id bool
+	zone, account, id, group bool
 	// owner: other items belong to it, and deleting it deletes them.
 	owner bool
 	// content: it changes what the zone answers, and so its serial.
@@ -45,15 +47,17 @@ type kindFields struct {
 }
 
 var kinds = map[Kind]kindFields{
-	KindZone:       {zone: true, owner: true, content: true},
-	KindRRset:      {zone: true, content: true},
-	KindDNSSECKey:  {zone: true, id: true, content: true, private: true},
-	KindDNSSEC:     {zone: true, id: true, content: true},
-	KindTSIGKey:    {zone: true, account: true, id: true, private: true},
-	KindPermission: {zone: true, account: true},
-	KindAccount:    {account: true, owner: true, private: true},
-	KindToken:      {account: true, id: true, private: true},
-	KindServer:     {id: true},
+	KindZone:        {zone: true, owner: true, content: true},
+	KindRRset:       {zone: true, content: true},
+	KindDNSSECKey:   {zone: true, id: true, content: true, private: true},
+	KindDNSSEC:      {zone: true, id: true, content: true},
+	KindTSIGKey:     {zone: true, account: true, id: true, private: true},
+	KindPermission:  {zone: true, account: true},
+	KindAccount:     {account: true, owner: true, private: true},
+	KindToken:       {account: true, id: true, private: true},
+	KindServer:      {id: true},
+	KindRecordGroup: {id: true, group: true, owner: true},
+	KindGroupRRset:  {id: true, group: true},
 }
 
 // Key identifies an item. Only the fields of its kind are set; see the kinds. Two keys of the
@@ -76,12 +80,24 @@ func RRsetKey(zone, name dns.Name, t dns.Type) Key {
 	return Key{Kind: KindRRset, Zone: zone.Lower(), Name: name.Lower(), Type: t}
 }
 
+// RecordGroupKey returns the key of a Record Group (specs/021, D-0069).
+func RecordGroupKey(name string) Key { return Key{Kind: KindRecordGroup, ID: name} }
+
+// GroupRRsetKey returns the key of an RRset belonging to a Record Group (specs/021, D-0069).
+// relOwner is the relative owner produced by dns.ParseGroupOwner (dns.Name{} for "@").
+func GroupRRsetKey(group string, relOwner dns.Name, t dns.Type) Key {
+	return Key{Kind: KindGroupRRset, ID: group, Name: relOwner.Lower(), Type: t}
+}
+
 // String describes the item, for messages.
 func (k Key) String() string {
 	parts := []string{string(k.Kind)}
 	f := kinds[k.Kind]
 	if k.Kind == KindRRset {
 		parts = append(parts, k.Name.String(), k.Type.String(), "of zone")
+	}
+	if k.Kind == KindGroupRRset {
+		parts = append(parts, dns.FormatGroupOwner(k.Name), k.Type.String(), "of group")
 	}
 	if f.zone {
 		parts = append(parts, k.Zone.String())
@@ -98,11 +114,13 @@ func (k Key) String() string {
 	return strings.Join(parts, " ")
 }
 
-// zoneKey returns the key of the zone that the item belongs to, or is, and accountKey the one of
-// the account.
+// zoneKey returns the key of the zone that the item belongs to, or is; accountKey the one of
+// the account; groupKey the one of the record group.
 func (k Key) zoneKey() Key { return Key{Kind: KindZone, Zone: k.Zone, View: k.View} }
 
 func (k Key) accountKey() Key { return Key{Kind: KindAccount, Account: k.Account} }
+
+func (k Key) groupKey() Key { return Key{Kind: KindRecordGroup, ID: k.ID} }
 
 // owners returns the keys of the items that this one belongs to.
 func (k Key) owners() []Key {
@@ -117,6 +135,9 @@ func (k Key) owners() []Key {
 	if f.account {
 		out = append(out, k.accountKey())
 	}
+	if f.group {
+		out = append(out, k.groupKey())
+	}
 	return out
 }
 
@@ -125,14 +146,18 @@ func (k Key) normalized() Key {
 	return k
 }
 
-// itemArgs are the columns of the key in the table item, rrsetArgs in the table rrset, and
-// changeArgs in the table change.
+// itemArgs are the columns of the key in the table item, rrsetArgs in the table rrset,
+// groupRRsetArgs in the table group_rrset, and changeArgs in the table change.
 func (k Key) itemArgs() []any {
 	return []any{string(k.Kind), nameKey(k.Zone), k.View, k.Account, k.ID}
 }
 
 func (k Key) rrsetArgs() []any {
 	return []any{nameKey(k.Zone), k.View, nameKey(k.Name), int64(k.Type)}
+}
+
+func (k Key) groupRRsetArgs() []any {
+	return []any{k.ID, nameKey(k.Name), int64(k.Type)}
 }
 
 func (k Key) changeArgs() []any {
@@ -146,25 +171,34 @@ var (
 // check returns which field of the key is wrong, and why. It looks at nothing but the key.
 func (k Key) check() (field string, err error) {
 	f, known := kinds[k.Kind]
-	rrset := k.Kind == KindRRset
+	hasNameType := k.Kind == KindRRset || k.Kind == KindGroupRRset
 	switch {
 	case !known:
 		return "kind", ErrKind
-	case !f.zone && !k.Zone.IsRoot(), !rrset && (!k.Name.IsRoot() || k.Type != 0),
+	case !f.zone && !k.Zone.IsRoot(), !hasNameType && (!k.Name.IsRoot() || k.Type != 0),
 		!f.account && k.Account != "", !f.id && k.ID != "", !f.zone && k.View != "":
 		return "", ErrKeyFields
 	case k.View != "" && !ValidViewName(k.View):
 		return "view", ErrText
 	case f.account && !plainText(k.Account):
 		return "account", ErrText
-	case f.id && !idPattern.MatchString(k.ID):
+	case f.group && !dns.ValidRecordGroupName(k.ID):
+		return "id", dns.ErrGroupName
+	case f.id && !f.group && !idPattern.MatchString(k.ID):
 		return "id", ErrText
-	case !rrset:
+	case k.Kind == KindRRset:
+		if !k.Name.IsSubdomainOf(k.Zone) {
+			return "name", dns.ErrOutOfZone
+		}
+		if k.Type == 0 { // reserved; in Query, it means any type
+			return "type", dns.ErrRRsetType
+		}
 		return "", nil
-	case !k.Name.IsSubdomainOf(k.Zone):
-		return "name", dns.ErrOutOfZone
-	case k.Type == 0: // reserved; in Query, it means any type
-		return "type", dns.ErrRRsetType
+	case k.Kind == KindGroupRRset:
+		if k.Type == 0 {
+			return "type", dns.ErrRRsetType
+		}
+		return "", nil
 	}
 	return "", nil
 }
@@ -369,16 +403,52 @@ func (s *Store) edited(k Key, v Value) (Value, error) {
 		return Value{}, err
 	}
 	if k.Kind != KindRRset {
-		if k.Kind == KindZone && k.View != "" {
+		switch {
+		case k.Kind == KindZone && k.View != "":
 			vd, err := ParseViewData(b)
 			if err != nil {
 				return Value{}, err
 			}
-			enc, err := EncodeViewData(vd)
+			enc, err := mergeViewDataJSON(b, vd)
 			if err != nil {
 				return Value{}, err
 			}
 			return Value{Data: enc}, nil
+		case k.Kind == KindZone && k.View == "":
+			zd := ParseZoneData(b)
+			if len(zd.RecordGroups) > 0 {
+				if err := validateRecordGroupList(zd.RecordGroups); err != nil {
+					return Value{}, err
+				}
+				if kind := NormalizeZoneKind(zd.Kind); kind != ZoneKindPrimary {
+					return Value{}, fmt.Errorf("%s (%s): %w", k, kind, ErrZoneReadOnly)
+				}
+				if zd.AliasOf != "" {
+					return Value{}, ErrAliasReadOnly
+				}
+			}
+		case k.Kind == KindRecordGroup:
+			trimmed := bytes.TrimLeft(b, " \t\r\n")
+			if len(trimmed) == 0 || trimmed[0] != '{' || !utf8.Valid(b) {
+				return Value{}, ErrData
+			}
+			var gd RecordGroupData
+			if err := json.Unmarshal(b, &gd); err != nil {
+				return Value{}, ErrData
+			}
+			if err := ValidateRecordGroupData(gd); err != nil {
+				return Value{}, err
+			}
+		case k.Kind == KindGroupRRset:
+			gd, err := ParseGroupRRsetData(b)
+			if err != nil {
+				return Value{}, err
+			}
+			// AllowApexNS is enforced against the owning Record Group in editor.run
+			// (where the group's resulting metadata in the same transaction is known).
+			if err := validateGroupRRsetData(k.Name, k.Type, gd, true); err != nil {
+				return Value{}, err
+			}
 		}
 		var out bytes.Buffer
 		err := json.Compact(&out, b)

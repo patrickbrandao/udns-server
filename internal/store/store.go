@@ -79,10 +79,11 @@ type Store struct {
 	maxSnapshotOwnerBytes   int64
 	maxSnapshotTrackEntries int
 
-	syncStateMu   sync.RWMutex
-	groupID       []byte
-	firstCopyDone atomic.Bool
-	hasRRsetMeta  bool
+	syncStateMu     sync.RWMutex
+	groupID         []byte
+	firstCopyDone   atomic.Bool
+	hasRRsetMeta    bool
+	hasRecordGroups bool
 
 	ttl *ttlTracker
 
@@ -200,6 +201,10 @@ func (s *Store) start(ctx context.Context, migrations []migration) error {
 	if err := view(ctx, s.writer, func(t *txn) error {
 		var err error
 		s.hasRRsetMeta, err = t.get("SELECT 1 FROM pragma_table_info('rrset') WHERE name = 'meta'", nil, new(int))
+		if err != nil {
+			return err
+		}
+		s.hasRecordGroups, err = t.get("SELECT 1 FROM pragma_table_info('change') WHERE name = 'group_created'", nil, new(int))
 		return err
 	}); err != nil {
 		return err

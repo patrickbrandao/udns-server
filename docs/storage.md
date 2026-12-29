@@ -64,7 +64,9 @@ Every change, from any interface, is made in a batch: from 1 to 1000 items and a
 values. An item alone has at most 511 KB (including any optional per-RRset metadata and private part), so that an edit
 of it always fits. All of a batch is written, or nothing. Each item has a version of its own: a zone (or named
 [view](views.md)), a set of records with the same name and type (per view, together with its optional `disabled`,
-`comment`, `expires_at`, `auto_hints` and `weights` metadata), an account, a permission, a token, a key, a server.
+`comment`, `expires_at`, `auto_hints`, `weights` and `override_groups` metadata), a reusable record group
+(`record-group`, schema version 10) and its relative record sets (`group-rrset` in `group_rrset`, with deleted-group
+history in `dropped_group_rrset` and `group_created` lineage), an account, a permission, a token, a key, a server.
 Because per-RRset metadata lives on its own `KindRRset` item (`rrset.meta`, schema version 8) rather than inside
 `KindZone`, concurrent edits to different records or zone options never overwrite each other, record edits never change
 `Zone.version`, batches and zone imports keep the full 1000-RRset capacity, zones with thousands of annotated records
@@ -72,6 +74,14 @@ never hit the 511 KB item cap, history restores and `DNS UPDATE` never leave pha
 changes keep incremental zone patching and IXFR diff chains intact. Existing databases migrate legacy
 `ZoneData.RRsetMeta` entries automatically on startup, and peers running the previous minor release remain
 wire-compatible during rolling upgrades.
+
+Reusable record groups are stored once in SQLite (`item` + `group_rrset`) and referenced by ordered name lists
+(`record_groups`, up to 32 per primary zone and 32 per named view) without duplicating RRsets into each zone. Editing a
+record group writes a single HLC batch; the store consults an in-memory reverse dependency index (`group -> zones/views`),
+recompiles all affected zones and named views in strict precedence order (`view own > view groups > zone own > zone
+groups > legacy template`), re-resolves `auto_hints` and weighted round-robin pools, advances monotonic SOA serials,
+records IXFR diffs, re-signs DNSSEC-enabled zones, and triggers `DNS NOTIFY`. Expired group RRsets (`expires_at`) are
+removed automatically by the server expiry loop, generating normal synchronized batches and recompiling linked zones.
 
 A version is the time of the change, a counter and the identity of the server that made it, and it is always newer than
 any version that this server has seen. So a server whose clock is wrong does not make later changes be ignored, but keep
@@ -288,14 +298,15 @@ unless the administrator says that no server has it any more.
 
 The batches kept are the history: who made each change, where from, when, the value before and the one after. A change
 that lost to one made elsewhere at the same time is marked, also when that one is the deletion, or the new creation, of
-its zone or account. The deletion of a zone says what was the newest change of its content (the zone itself, its sets of
-records, its DNSSEC keys and their state) that its server knew, and the content that is newer than that is marked. An older change
+its zone, record group or account. The deletion of a zone or record group says what was the newest change of its content
+(the zone itself, its sets of records, its DNSSEC keys and their state; or the record group and its group RRsets) that
+its server knew, and the content that is newer than that is marked. An older change
 that had not reached that server either is not: the history cannot tell it from the ones that it knew. Nor can it for
 TSIG keys and permissions, which are not content and so have no such mark: if a zone was deleted while other servers
 were apart, look in the history for the ones made in them. They are marked when the zone or the account that they were
 made in was created without that server knowing of it, or deleted before. [Restoring](#restoring) is a new change with
-an old value, so the history is never rewritten. The sets of a deleted zone are kept too, to show or restore the zone as
-it was.
+an old value, so the history is never rewritten. The sets of a deleted zone (`dropped_rrset`) and deleted record group
+(`dropped_group_rrset`) are kept too, to show or restore them as they were.
 
 Keys, hashes of passwords and tokens, and e-mail addresses are never in the history, not even encrypted: they are only
 in the item, encrypted with the master key, and go away with it. They cannot be restored from the history.
@@ -305,10 +316,10 @@ servers (see [Retention and local operational logs](#retention-and-local-operati
 
 ### Restoring
 
-The records of a zone can be restored from the history: one set of a batch, all the ones that a batch changed, or the
-whole zone as it was at an instant. Of a batch, the values are the ones from before it or, for what lost to another
-change, the ones that it wrote. The result is one new batch, checked as any other edit, and restoring that batch in turn
-undoes it.
+The records of a zone or record group can be restored from the history: one set of a batch, all the ones that a batch
+changed, or the whole zone or record group as it was at an instant. Of a batch, the values are the ones from before it
+or, for what lost to another change, the ones that it wrote. The result is one new batch, checked as any other edit,
+and restoring that batch in turn undoes it (for record groups, restoring also recompiles and re-signs all linked zones).
 
 - **A preview comes first.** It does the same and then undoes it: it says what would change, and what is wrong with it.
   The restoration is refused if anything of the zone changed since the preview, so that nobody writes what nobody saw.
@@ -442,8 +453,8 @@ Each server runs a local retention purge once per day at a startup-drawn random 
 
 | Data | Default retention | Notes |
 |---|---|---|
-| Zone history batches | 90 days (`retention.history`) | Preserved while any active peer in `KindServer` has not confirmed them or while requested via `MissingPrivate` |
-| Dropped RRsets of deleted zones | 90 days after deletion (`retention.history`) | Local history table `dropped_rrset` |
+| Zone and record group history batches | 90 days (`retention.history`) | Preserved while any active peer in `KindServer` has not confirmed them or while requested via `MissingPrivate` |
+| Dropped RRsets of deleted zones and record groups | 90 days after deletion (`retention.history`) | Local history tables `dropped_rrset` and `dropped_group_rrset` |
 | `_acme-challenge` TXT history changes | 7 days (`retention.acme_history`) | Removed from history after peer confirmation and `retention.sync_min`; live records stay |
 | Audit log (`audit_log`) | 365 days (`retention.audit`) | Local only |
 | Access log (`access_log`) | 365 days (`retention.access`) or `1,000,000` rows (FIFO) | Local only; fixed `1,000,000`-row safety cap purges oldest rows first |

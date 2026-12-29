@@ -56,7 +56,7 @@ type Query struct {
 // query returns the query that finds only k, whose fields must be right.
 func (k Key) query() Query {
 	q := Query{Kind: k.Kind, Zone: &k.Zone, View: k.View, Type: k.Type, Account: k.Account, ID: k.ID}
-	if k.Kind == KindRRset {
+	if k.Kind == KindRRset || k.Kind == KindGroupRRset {
 		q.Name = &k.Name
 	}
 	return q
@@ -225,6 +225,9 @@ func (s *Store) listItems(t *txn, q Query) ([]Item, error) {
 	if q.Kind == KindRRset {
 		return s.listRRsets(t, q)
 	}
+	if q.Kind == KindGroupRRset {
+		return s.listGroupRRsets(t, q)
+	}
 	fields := kinds[q.Kind]
 	var where condition
 	where.and("i.kind = ?", string(q.Kind))
@@ -242,7 +245,7 @@ func (s *Store) listItems(t *txn, q Query) ([]Item, error) {
 			where.and(accountExists)
 		}
 	}
-	if q.Zone != nil {
+	if q.Zone != nil && fields.zone {
 		where.and("i.zone = ? AND i.view = ?", nameKey(*q.Zone), q.View)
 	}
 	if q.Account != "" {
@@ -264,6 +267,9 @@ func (s *Store) listItems(t *txn, q Query) ([]Item, error) {
 		if err := scan(nameColumn{&k.Zone}, &k.View, &k.Account, &k.ID, &item.Version, &value, &item.Newest, &item.PrivateMissing); err != nil {
 			return dbError("read an item", err)
 		}
+		if kinds[k.Kind].group {
+			k.Zone = dns.Name{}
+		}
 		item.Value = Value{Data: value}
 		items = append(items, item)
 		return nil
@@ -273,6 +279,38 @@ func (s *Store) listItems(t *txn, q Query) ([]Item, error) {
 
 func (s *Store) listRRsets(t *txn, q Query) (items []Item, err error) {
 	err = s.eachRRset(t, q, func(item Item) { items = append(items, item) })
+	return items, err
+}
+
+func (s *Store) listGroupRRsets(t *txn, q Query) ([]Item, error) {
+	var where condition
+	where.and("g.value IS NOT NULL")
+	where.and("EXISTS (SELECT 1 FROM item AS o WHERE o.kind = 'record-group' AND o.zone = x'' AND o.view = '' AND o.account = '' AND o.id = g.id AND o.created <> zeroblob(16))")
+	if q.ID != "" {
+		where.and("g.id = ?", q.ID)
+	}
+	if q.Name != nil {
+		where.and("g.name = ?", nameKey(*q.Name))
+	}
+	if q.Type != 0 {
+		where.and("g.type = "+typeParam, int64(q.Type))
+	}
+	if q.After != nil {
+		where.and("(g.id, g.name, g.type) > (?, ?, ?)", q.After.groupRRsetArgs()...)
+	}
+	query := where.limited("SELECT g.id, g.name, g.type, g.version, g.value, g.active FROM group_rrset AS g",
+		"g.id, g.name, g.type", q.Limit)
+	var items []Item
+	err := t.each(query, where.args, func(scan func(...any) error) error {
+		item := Item{Key: Key{Kind: KindGroupRRset}}
+		var value []byte
+		if err := scan(&item.Key.ID, nameColumn{&item.Key.Name}, &item.Key.Type, &item.Version, &value, &item.Active); err != nil {
+			return dbError("read a group rrset", err)
+		}
+		item.Value = Value{Data: value}
+		items = append(items, item)
+		return nil
+	})
 	return items, err
 }
 
@@ -343,6 +381,8 @@ type HistoryQuery struct {
 	// Zone and View, for the kinds that belong to a zone. For the others, leave them zero.
 	Zone dns.Name
 	View string
+	// ID, when non-empty, filters changes by item ID (such as a Record Group name).
+	ID string
 	// Name and Type, when not zero, list only the changes of these sets of records.
 	Name *dns.Name
 	Type dns.Type
@@ -378,27 +418,48 @@ func (s *Store) History(ctx context.Context, q HistoryQuery) (batches []HistoryB
 		return nil, ErrKind
 	}
 	var where condition
-	where.and("zone = ? AND view = ?", nameKey(q.Zone), q.View)
+	groupIndex := q.ID != "" && s.hasRecordGroups && !slices.ContainsFunc(q.Kinds, func(k Kind) bool {
+		return k != KindRecordGroup && k != KindGroupRRset
+	})
+	if groupIndex {
+		where.and("id = ?", q.ID)
+		// Match the exact WHERE clause of partial index change_by_group statically so SQLite can use it.
+		where.and("kind IN ('record-group', 'group-rrset')")
+		hasRG := slices.Contains(q.Kinds, KindRecordGroup)
+		hasGRR := slices.Contains(q.Kinds, KindGroupRRset)
+		if hasRG && !hasGRR {
+			where.and("kind = 'record-group'")
+		} else if !hasRG && hasGRR {
+			where.and("kind = 'group-rrset'")
+		}
+	} else {
+		where.and("zone = ? AND view = ?", nameKey(q.Zone), q.View)
+		if q.ID != "" {
+			where.and("id = ?", q.ID)
+		}
+		args := make([]any, len(q.Kinds))
+		for i, kind := range q.Kinds {
+			args[i] = string(kind)
+		}
+		where.and("kind IN (?"+strings.Repeat(", ?", len(q.Kinds)-1)+")", args...)
+	}
 	if q.Name != nil {
 		where.and("name = ?", nameKey(*q.Name))
 	}
 	if q.Type != 0 {
 		where.and("type = "+typeParam, int64(q.Type))
 	}
-	args := make([]any, len(q.Kinds))
-	for i, kind := range q.Kinds {
-		args[i] = string(kind)
-	}
-	where.and("kind IN (?"+strings.Repeat(", ?", len(q.Kinds)-1)+")", args...)
 	// The changes of each batch have the same conditions, less the ones that follow.
 	filter, filterArgs := where.text.String(), where.args
 	if !q.Before.IsZero() {
 		where.and("version < ?", q.Before.bytes())
 	}
 	selection := "SELECT DISTINCT version FROM change"
-	if q.Name != nil {
+	if q.Name != nil && !groupIndex {
 		// SQLite would go through the whole history of the zone to have it in order.
 		selection += " INDEXED BY change_by_item"
+	} else if groupIndex {
+		selection += " INDEXED BY change_by_group"
 	}
 	query := where.limited(selection, "version DESC", q.Limit)
 
@@ -455,7 +516,7 @@ type voiding struct {
 // the same answers.
 type overriding struct {
 	t     *txn
-	voids map[Key][]voiding // of each zone and account, once read
+	voids map[Key][]voiding // of each zone, account, and record group, once read
 }
 
 func (o *overriding) voidsOf(owner Key) ([]voiding, error) {
@@ -463,12 +524,12 @@ func (o *overriding) voidsOf(owner Key) ([]voiding, error) {
 		return out, nil
 	}
 	var out []voiding
-	err := o.t.each("SELECT version, op, previous_version, zone_created, account_created, seen"+fromChange+
+	err := o.t.each("SELECT version, op, previous_version, zone_created, account_created, group_created, seen"+fromChange+
 		" AND op IN ('delete', 'recreate')", owner.changeArgs(),
 		func(scan func(...any) error) error {
 			var c Change
 			var v voiding
-			err := scan(&v.version, &c.Op, &c.PreviousVersion, &c.Created.Zone, &c.Created.Account, &v.seen)
+			err := scan(&v.version, &c.Op, &c.PreviousVersion, &c.Created.Zone, &c.Created.Account, &c.Created.Group, &v.seen)
 			v.knew = c.knew()
 			out = append(out, v)
 			return err
@@ -492,15 +553,15 @@ func (o *overriding) voidsOf(owner Key) ([]voiding, error) {
 // ofOwners returns the deletions and new creations of what an item belongs to, or is.
 // For items in a named view, it also includes the default zone's voids so that deleting
 // or recreating the default zone is reflected in HistoryChange.Overridden.
-func (o *overriding) ofOwners(k Key) (zone, account []voiding, err error) {
+func (o *overriding) ofOwners(k Key) (zone, account, group []voiding, err error) {
 	if kinds[k.Kind].zone {
 		if zone, err = o.voidsOf(k.zoneKey()); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if k.View != "" {
 			defVoids, err := o.voidsOf(ZoneKey(k.Zone))
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			if len(defVoids) > 0 {
 				zone = slices.Concat(zone, defVoids)
@@ -508,14 +569,19 @@ func (o *overriding) ofOwners(k Key) (zone, account []voiding, err error) {
 		}
 	}
 	if kinds[k.Kind].account {
-		account, err = o.voidsOf(k.accountKey())
+		if account, err = o.voidsOf(k.accountKey()); err != nil {
+			return nil, nil, nil, err
+		}
 	}
-	return zone, account, err
+	if kinds[k.Kind].group {
+		group, err = o.voidsOf(k.groupKey())
+	}
+	return zone, account, group, err
 }
 
 // late reports whether a change was made under a creation that was already void, so that it never
 // had an effect, and blind whether who voided the creation did not know of it, or of the change.
-// content says that the change is one of the content of the zone, the only ones that voiding.seen counts.
+// content says that the change is one of the content of the zone or group, the only ones that voiding.seen counts.
 func late(version, created Version, voids []voiding, content bool) (late, blind bool) {
 	for _, v := range voids {
 		if created.Less(v.version) {
@@ -527,35 +593,37 @@ func late(version, created Version, voids []voiding, content bool) (late, blind 
 }
 
 func (o *overriding) overridden(version Version, c Change) (bool, error) {
-	zone, account, err := o.ofOwners(c.Key)
+	zone, account, group, err := o.ofOwners(c.Key)
 	if err != nil {
 		return false, err
 	}
-	content := kinds[c.Key.Kind].content
-	// A deletion of a zone or an account has an effect whatever the creation it was made under.
+	content := kinds[c.Key.Kind].content || kinds[c.Key.Kind].group
+	// A deletion of a zone, account, or record group has an effect whatever the creation it was made under.
 	always := func(op Op) bool { return op == OpDelete && kinds[c.Key.Kind].owner }
 	if !always(c.Op) {
 		zoneLate, zoneBlind := late(version, c.Created.Zone, zone, content)
 		accountLate, accountBlind := late(version, c.Created.Account, account, content)
-		if zoneLate || zoneBlind || accountLate || accountBlind {
+		groupLate, groupBlind := late(version, c.Created.Group, group, content)
+		if zoneLate || zoneBlind || accountLate || accountBlind || groupLate || groupBlind {
 			return true, nil
 		}
 	}
 	// Whoever made the next change of the same item that had an effect knew, or not, of this one.
 	var known Version
 	found := false
-	err = o.t.each("SELECT version, previous_version, zone_created, account_created, op FROM change WHERE zone = ? AND view = ? "+
+	err = o.t.each("SELECT version, previous_version, zone_created, account_created, group_created, op FROM change WHERE zone = ? AND view = ? "+
 		"AND name = ? AND type = "+typeParam+" AND kind = ? AND account = ? AND id = ? AND version > ? ORDER BY version",
 		append(c.Key.changeArgs(), version.bytes()), func(scan func(...any) error) error {
 			var next Version
 			var on Creations
 			var op Op
-			if err := scan(&next, &known, &on.Zone, &on.Account, &op); err != nil {
+			if err := scan(&next, &known, &on.Zone, &on.Account, &on.Group, &op); err != nil {
 				return err
 			}
 			zoneLate, _ := late(next, on.Zone, zone, content)
 			accountLate, _ := late(next, on.Account, account, content)
-			if (zoneLate || accountLate) && !always(op) {
+			groupLate, _ := late(next, on.Group, group, content)
+			if (zoneLate || accountLate || groupLate) && !always(op) {
 				return nil
 			}
 			found = true
@@ -593,9 +661,14 @@ func readInfo(t *txn, version Version) (b BatchInfo, err error) {
 // readChanges reads the changes of a batch that fit the filter, without the private parts.
 func (s *Store) readChanges(t *txn, version Version, filter string, args []any) ([]Change, error) {
 	var changes []Change
-	cols := "op, kind, zone, view, name, type, account, id, value, meta, previous, previous_meta, previous_version, zone_created, account_created, private, seen"
-	if !s.hasRRsetMeta {
-		cols = "op, kind, zone, view, name, type, account, id, value, '', previous, '', previous_version, zone_created, account_created, private, seen"
+	var cols string
+	switch {
+	case s.hasRecordGroups:
+		cols = "op, kind, zone, view, name, type, account, id, value, meta, previous, previous_meta, previous_version, zone_created, account_created, group_created, private, seen"
+	case s.hasRRsetMeta:
+		cols = "op, kind, zone, view, name, type, account, id, value, meta, previous, previous_meta, previous_version, zone_created, account_created, zeroblob(16), private, seen"
+	default:
+		cols = "op, kind, zone, view, name, type, account, id, value, '', previous, '', previous_version, zone_created, account_created, zeroblob(16), private, seen"
 	}
 	err := t.each("SELECT "+cols+" FROM change WHERE "+filter+" AND version = ? ORDER BY position", append(args[:len(args):len(args)], version.bytes()),
 		func(scan func(...any) error) error {
@@ -604,9 +677,15 @@ func (s *Store) readChanges(t *txn, version Version, filter string, args []any) 
 			var value, previous []byte
 			var metaStr, prevMetaStr string
 			err := scan(&c.Op, &k.Kind, nameColumn{&k.Zone}, &k.View, nameColumn{&k.Name}, &k.Type, &k.Account, &k.ID,
-				&value, &metaStr, &previous, &prevMetaStr, &c.PreviousVersion, &c.Created.Zone, &c.Created.Account, &c.PrivateOmitted, &c.Seen)
+				&value, &metaStr, &previous, &prevMetaStr, &c.PreviousVersion, &c.Created.Zone, &c.Created.Account, &c.Created.Group, &c.PrivateOmitted, &c.Seen)
 			if err != nil {
 				return dbError("read a change", err)
+			}
+			if kinds[k.Kind].group {
+				k.Zone = dns.Name{}
+				if k.Kind == KindRecordGroup {
+					k.Name = dns.Name{}
+				}
 			}
 			if c.Value, err = s.decodeWithMeta(*k, value, metaStr); err != nil {
 				return err

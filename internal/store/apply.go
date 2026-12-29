@@ -132,6 +132,7 @@ func (s *Store) ApplyBatches(ctx context.Context, batches []Batch) ([]Result, er
 		combined := s.newApplier(t, Version{})
 		var allChanges []preparedChange
 		lastZoneBatch := map[Key]int{}
+		lastGroupBatch := map[string]int{}
 		anyEffective := false
 		for i, b := range batches {
 			res, a, err := s.applyBatch(t, b.BatchInfo, prepared[i])
@@ -153,6 +154,8 @@ func (s *Store) ApplyBatches(ctx context.Context, batches []Batch) ([]Result, er
 			for _, c := range prepared[i] {
 				if kinds[c.Key.Kind].content {
 					lastZoneBatch[c.Key.zoneKey()] = i
+				} else if kinds[c.Key.Kind].group {
+					lastGroupBatch[c.Key.ID] = i
 				}
 			}
 			allChanges = append(allChanges, prepared[i]...)
@@ -164,12 +167,36 @@ func (s *Store) ApplyBatches(ctx context.Context, batches []Batch) ([]Result, er
 		if err != nil {
 			return err
 		}
+		batchIdxForZone := func(zk Key) int {
+			if idx, ok := lastZoneBatch[zk]; ok {
+				return idx
+			}
+			if zk.View != "" {
+				if idx, ok := lastZoneBatch[ZoneKey(zk.Zone)]; ok {
+					return idx
+				}
+			}
+			if c := next.zones[zk]; c != nil {
+				for _, g := range c.recordGroups {
+					if idx, ok := lastGroupBatch[g]; ok {
+						return idx
+					}
+				}
+			}
+			if zk.View != "" {
+				if def := next.zones[ZoneKey(zk.Zone)]; def != nil {
+					for _, g := range def.recordGroups {
+						if idx, ok := lastGroupBatch[g]; ok {
+							return idx
+						}
+					}
+				}
+			}
+			return 0
+		}
 		for _, p := range problems {
 			if p.isNew {
-				idx, ok := lastZoneBatch[p.Zone]
-				if !ok && p.Zone.View != "" {
-					idx = lastZoneBatch[ZoneKey(p.Zone.Zone)]
-				}
+				idx := batchIdxForZone(p.Zone)
 				results[idx].Warnings = append(results[idx].Warnings, p.ZoneProblem)
 			}
 		}
@@ -178,10 +205,7 @@ func (s *Store) ApplyBatches(ctx context.Context, batches []Batch) ([]Result, er
 			return err
 		}
 		for _, ns := range notSigned {
-			idx, ok := lastZoneBatch[ns.Zone]
-			if !ok && ns.Zone.View != "" {
-				idx = lastZoneBatch[ZoneKey(ns.Zone.Zone)]
-			}
+			idx := batchIdxForZone(ns.Zone)
 			results[idx].NotSigned = append(results[idx].NotSigned, ns)
 		}
 		published := next.publishedKeys(combined.changed)
@@ -272,13 +296,21 @@ func (a *applier) record(b BatchInfo, changes []preparedChange, state originStat
 		version, b.Origin.bytes(), int64(b.Seq), b.Author, string(b.Source), b.Time.UnixMilli()) //nolint:gosec // G115: at most maxSequence
 	for _, c := range changes {
 		args := append([]any{version, c.index, string(c.Op)}, c.Key.changeArgs()...)
-		if a.hasRRsetMeta {
+		switch {
+		case a.hasRecordGroups:
+			_, _ = t.exec(`INSERT INTO change (version, position, op, zone, view, name, type, kind, account, id,
+				value, meta, previous, previous_meta, previous_version, zone_created, account_created, group_created, private, seen)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				append(args, c.value, c.meta, c.previous, c.previousMeta, c.PreviousVersion.bytes(),
+					c.Created.Zone.bytes(), c.Created.Account.bytes(), c.Created.Group.bytes(),
+					len(c.Private) > 0 || c.PrivateOmitted, c.Seen.bytes())...)
+		case a.hasRRsetMeta:
 			_, _ = t.exec(`INSERT INTO change (version, position, op, zone, view, name, type, kind, account, id,
 				value, meta, previous, previous_meta, previous_version, zone_created, account_created, private, seen)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				append(args, c.value, c.meta, c.previous, c.previousMeta, c.PreviousVersion.bytes(), c.Created.Zone.bytes(), c.Created.Account.bytes(),
 					len(c.Private) > 0 || c.PrivateOmitted, c.Seen.bytes())...)
-		} else {
+		default:
 			_, _ = t.exec(`INSERT INTO change (version, position, op, zone, view, name, type, kind, account, id,
 				value, previous, previous_version, zone_created, account_created, private, seen)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -366,6 +398,7 @@ type applier struct {
 	noReserve, reserveRead bool
 	maxReserve             int
 	hasRRsetMeta           bool
+	hasRecordGroups        bool
 }
 
 type displaced struct {
@@ -374,7 +407,8 @@ type displaced struct {
 }
 
 func (s *Store) newApplier(t *txn, version Version) *applier {
-	return &applier{t: t, keys: s.keys, version: version, maxReserve: s.maxReserve, hasRRsetMeta: s.hasRRsetMeta,
+	return &applier{t: t, keys: s.keys, version: version, maxReserve: s.maxReserve,
+		hasRRsetMeta: s.hasRRsetMeta, hasRecordGroups: s.hasRecordGroups,
 		owners: map[Key]*row{}, names: map[Key]struct{}{}, seen: map[Key]struct{}{}, voided: map[Key]struct{}{}}
 }
 
@@ -401,9 +435,21 @@ func (a *applier) load(k Key) (*row, error) {
 			k.rrsetArgs(), &r.version, &r.value, &r.on.Zone)
 		return r, err
 	}
+	if k.Kind == KindGroupRRset {
+		if !a.hasRecordGroups {
+			return r, nil
+		}
+		_, err := a.t.get("SELECT version, value, group_created FROM group_rrset WHERE id = ? AND name = ? AND type = ?",
+			k.groupRRsetArgs(), &r.version, &r.value, &r.on.Group)
+		return r, err
+	}
 	_, err := a.t.get("SELECT version, value, private, private_missing, zone_created, account_created, floor, created, newest FROM item "+
 		"WHERE kind = ? AND zone = ? AND view = ? AND account = ? AND id = ?",
 		k.itemArgs(), &r.version, &r.value, &r.private, &r.missing, &r.on.Zone, &r.on.Account, &r.floor, &r.created, &r.newest)
+	if k.Kind == KindRecordGroup {
+		// KindRecordGroup has no zone lineage; its own group_created lineage is stored in item.zone_created.
+		r.on.Group, r.on.Zone = r.on.Zone, Version{}
+	}
 	if kinds[k.Kind].owner {
 		a.owners[k] = r
 	}
@@ -422,7 +468,8 @@ func (a *applier) loadVersion(k Key) (version Version, exists bool, size int, er
 	}
 	var length sql.NullInt64
 	var metaLen int
-	if k.Kind == KindRRset {
+	switch k.Kind {
+	case KindRRset:
 		if a.hasRRsetMeta {
 			_, err = a.t.get("SELECT version, length(value), length(meta) FROM rrset WHERE zone = ? AND view = ? AND name = ? AND type = ?",
 				k.rrsetArgs(), &version, &length, &metaLen)
@@ -430,7 +477,12 @@ func (a *applier) loadVersion(k Key) (version Version, exists bool, size int, er
 			_, err = a.t.get("SELECT version, length(value) FROM rrset WHERE zone = ? AND view = ? AND name = ? AND type = ?",
 				k.rrsetArgs(), &version, &length)
 		}
-	} else {
+	case KindGroupRRset:
+		if a.hasRecordGroups {
+			_, err = a.t.get("SELECT version, length(value) FROM group_rrset WHERE id = ? AND name = ? AND type = ?",
+				k.groupRRsetArgs(), &version, &length)
+		}
+	default:
 		_, err = a.t.get("SELECT version, length(value) FROM item WHERE kind = ? AND zone = ? AND view = ? AND account = ? AND id = ?",
 			k.itemArgs(), &version, &length)
 	}
@@ -449,7 +501,8 @@ func (a *applier) ownersOf(k Key) (floor Creations, exist bool, err error) {
 		if err != nil {
 			return Creations{}, false, err
 		}
-		if owner.Kind == KindZone {
+		switch owner.Kind {
+		case KindZone:
 			floor.Zone = r.floor
 			if owner.View != "" {
 				def, err := a.load(ZoneKey(owner.Zone))
@@ -458,8 +511,10 @@ func (a *applier) ownersOf(k Key) (floor Creations, exist bool, err error) {
 				}
 				floor.Zone = newer(floor.Zone, def.floor)
 			}
-		} else {
+		case KindAccount:
 			floor.Account = r.floor
+		case KindRecordGroup:
+			floor.Group = r.floor
 		}
 		exist = exist && r.exists(owner)
 	}
@@ -516,6 +571,9 @@ func (a *applier) apply(changes []preparedChange) error {
 				}
 			}
 			err := a.touchZone(c.Key)
+			if err == nil {
+				err = a.touchGroup(c.Key)
+			}
 			if err == nil && isOwner {
 				err = a.applyOwner(c)
 			} else if err == nil {
@@ -542,7 +600,20 @@ func (a *applier) touchZone(k Key) error {
 	return err
 }
 
-// applyOwner changes a zone or an account. What remains is a function of the whole group of
+// touchGroup counts the batch for the newest version of the record group, also when the change itself loses.
+func (a *applier) touchGroup(k Key) error {
+	if !kinds[k.Kind].group {
+		return nil
+	}
+	grp, err := a.load(k.groupKey())
+	if err == nil && grp.newest.Less(a.version) {
+		grp.newest = a.version
+		a.dirty = append(a.dirty, k.groupKey())
+	}
+	return err
+}
+
+// applyOwner changes a zone, account, or record group. What remains is a function of the whole group of
 // changes of the item, in any order: floor is the newest deletion or OpRecreate; created is the
 // newest creation, unless it is older than floor; the value is the newest one that is not void.
 func (a *applier) applyOwner(c preparedChange) error {
@@ -560,18 +631,21 @@ func (a *applier) applyOwner(c preparedChange) error {
 			a.undone = append(a.undone, Undone{Key: c.Key, Created: r.created, By: c.Op})
 		}
 		r.floor = a.version
-		if c.Key.Kind == KindZone {
+		var effectiveFloor Version
+		switch c.Key.Kind {
+		case KindZone:
 			ownFloor.Zone = newer(ownFloor.Zone, r.floor)
-		} else {
+			effectiveFloor = ownFloor.Zone
+		case KindRecordGroup:
+			ownFloor.Group = r.floor
+			effectiveFloor = ownFloor.Group
+		default:
 			ownFloor.Account = r.floor
+			effectiveFloor = ownFloor.Account
 		}
 		a.voided[c.Key] = struct{}{}
 		if err := a.void(c.Key); err != nil {
 			return err
-		}
-		effectiveFloor := ownFloor.Account
-		if c.Key.Kind == KindZone {
-			effectiveFloor = ownFloor.Zone
 		}
 		if r.created.Less(effectiveFloor) {
 			r.created = Version{}
@@ -602,12 +676,16 @@ func (a *applier) applyOwner(c preparedChange) error {
 	return nil
 }
 
-// ownFloor returns what voids the changes of a zone or an account itself.
+// ownFloor returns what voids the changes of a zone, account, or record group itself.
 func (r *row) ownFloor(k Key) Creations {
-	if k.Kind == KindZone {
+	switch k.Kind {
+	case KindZone:
 		return Creations{Zone: r.floor}
+	case KindRecordGroup:
+		return Creations{Group: r.floor}
+	default:
+		return Creations{Account: r.floor}
 	}
-	return Creations{Account: r.floor}
 }
 
 // maxReserve is how many changes of one item are kept in reserve, at most. Servers that work well
@@ -636,11 +714,12 @@ func (a *applier) offer(c preparedChange, r *row) (won bool, err error) {
 	}
 	before, after := 0, 0 // how many are in reserve
 	if !empty {
-		const older = "version < ?8 AND zone_created <= ?9 AND account_created <= ?10"
-		args := append(c.Key.changeArgs(), a.version.bytes(), c.Created.Zone.bytes(), c.Created.Account.bytes())
+		const older = "version < ?8 AND zone_created <= ?9 AND account_created <= ?10 AND group_created <= ?11"
+		const newerFilter = "version > ?8 AND zone_created >= ?9 AND account_created >= ?10 AND group_created >= ?11"
+		args := append(c.Key.changeArgs(), a.version.bytes(), c.Created.Zone.bytes(), c.Created.Account.bytes(), c.Created.Group.bytes())
 		var replaced, newerOnes int
 		if _, err := a.t.get("SELECT count(*), count(*) FILTER (WHERE "+older+"), "+
-			"count(*) FILTER (WHERE version > ?8 AND zone_created >= ?9 AND account_created >= ?10)"+fromReserve,
+			"count(*) FILTER (WHERE "+newerFilter+")"+fromReserve,
 			args, &before, &replaced, &newerOnes); err != nil || newerOnes > 0 {
 			return false, err
 		}
@@ -686,8 +765,9 @@ const (
 	fromReserve = " FROM reserve" + ofItem
 	fromChange  = " FROM change" + ofItem
 
-	contentColumns        = "version, value, private, private_missing, zone_created, account_created"
-	reserveContentColumns = "version, value, meta, private, private_missing, zone_created, account_created"
+	contentColumns             = "version, value, private, private_missing, zone_created, account_created"
+	reserveContentColumns      = "version, value, meta, private, private_missing, zone_created, account_created"
+	reserveGroupContentColumns = "version, value, meta, private, private_missing, zone_created, account_created, group_created"
 )
 
 // reserveEmpty reports whether there is no reserve at all.
@@ -704,15 +784,10 @@ func (a *applier) reserveEmpty() (bool, error) {
 
 func (a *applier) keepReserve(k Key, c content) error {
 	a.reserveRead, a.noReserve = true, false
-	if a.hasRRsetMeta {
-		_, err := a.t.exec("INSERT INTO reserve (zone, view, name, type, kind, account, id, "+reserveContentColumns+") "+
-			"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-			append(k.changeArgs(), c.version.bytes(), c.value, c.meta, c.private, c.missing, c.on.Zone.bytes(), c.on.Account.bytes())...)
-		return err
-	}
-	_, err := a.t.exec("INSERT INTO reserve (zone, view, name, type, kind, account, id, "+contentColumns+") "+
-		"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		append(k.changeArgs(), c.version.bytes(), c.value, c.private, c.missing, c.on.Zone.bytes(), c.on.Account.bytes())...)
+	_, err := a.t.exec("INSERT INTO reserve (zone, view, name, type, kind, account, id, "+reserveGroupContentColumns+") "+
+		"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		append(k.changeArgs(), c.version.bytes(), c.value, c.meta, c.private, c.missing,
+			c.on.Zone.bytes(), c.on.Account.bytes(), c.on.Group.bytes())...)
 	return err
 }
 
@@ -721,14 +796,8 @@ func (a *applier) takeReserve(k Key) (c content, err error) {
 	if empty, err := a.reserveEmpty(); err != nil || empty {
 		return content{}, err
 	}
-	var found bool
-	if a.hasRRsetMeta {
-		found, err = a.t.get("SELECT "+reserveContentColumns+fromReserve+" ORDER BY version DESC LIMIT 1", k.changeArgs(),
-			&c.version, &c.value, &c.meta, &c.private, &c.missing, &c.on.Zone, &c.on.Account)
-	} else {
-		found, err = a.t.get("SELECT "+contentColumns+fromReserve+" ORDER BY version DESC LIMIT 1", k.changeArgs(),
-			&c.version, &c.value, &c.private, &c.missing, &c.on.Zone, &c.on.Account)
-	}
+	found, err := a.t.get("SELECT "+reserveGroupContentColumns+fromReserve+" ORDER BY version DESC LIMIT 1", k.changeArgs(),
+		&c.version, &c.value, &c.meta, &c.private, &c.missing, &c.on.Zone, &c.on.Account, &c.on.Group)
 	if err != nil || !found {
 		return content{}, err
 	}
@@ -758,24 +827,23 @@ func (a *applier) refill(k Key, r *row) error {
 	if !r.version.IsZero() && !r.on.void(floor) {
 		there = append(there, r.on)
 	}
-	err = a.t.each("SELECT zone_created, account_created"+fromReserve, k.changeArgs(), func(scan func(...any) error) error {
+	if err = a.t.each("SELECT zone_created, account_created, group_created"+fromReserve, k.changeArgs(), func(scan func(...any) error) error {
 		var on Creations
-		err := scan(&on.Zone, &on.Account)
+		err := scan(&on.Zone, &on.Account, &on.Group)
 		there = append(there, on)
 		return err
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 	var last Version // read
 	var back []Version
-	err = a.t.each("SELECT version, zone_created, account_created FROM change INDEXED BY change_displaced"+ofItem+
+	err = a.t.each("SELECT version, zone_created, account_created, group_created FROM change INDEXED BY change_displaced"+ofItem+
 		" AND displaced = 1 ORDER BY version DESC", k.changeArgs(), func(scan func(...any) error) error {
 		if len(there) > a.maxReserve {
 			return errStop
 		}
 		var on Creations
-		err := scan(&last, &on.Zone, &on.Account)
+		err := scan(&last, &on.Zone, &on.Account, &on.Group)
 		if err == nil && !on.void(floor) && !slices.ContainsFunc(there, on.within) {
 			there, back = append(there, on), append(back, last)
 		}
@@ -788,18 +856,10 @@ func (a *applier) refill(k Key, r *row) error {
 		return nil
 	}
 	for _, version := range back {
-		if a.hasRRsetMeta {
-			if _, err := a.t.exec("INSERT INTO reserve (zone, view, name, type, kind, account, id, "+reserveContentColumns+") "+
-				"SELECT zone, view, name, type, kind, account, id, version, value, meta, NULL, private, zone_created, account_created"+
-				fromChange+" AND version = ?8", append(k.changeArgs(), version.bytes())...); err != nil {
-				return err
-			}
-		} else {
-			if _, err := a.t.exec("INSERT INTO reserve (zone, view, name, type, kind, account, id, "+contentColumns+") "+
-				"SELECT zone, view, name, type, kind, account, id, version, value, NULL, private, zone_created, account_created"+
-				fromChange+" AND version = ?8", append(k.changeArgs(), version.bytes())...); err != nil {
-				return err
-			}
+		if _, err := a.t.exec("INSERT INTO reserve (zone, view, name, type, kind, account, id, "+reserveGroupContentColumns+") "+
+			"SELECT zone, view, name, type, kind, account, id, version, value, meta, NULL, private, zone_created, account_created, group_created"+
+			fromChange+" AND version = ?8", append(k.changeArgs(), version.bytes())...); err != nil {
+			return err
 		}
 	}
 	_, err = a.t.exec("UPDATE change INDEXED BY change_displaced SET displaced = 0"+ofItem+" AND displaced = 1 AND version >= ?8",
@@ -814,12 +874,15 @@ func (a *applier) refill(k Key, r *row) error {
 func (a *applier) void(k Key) error {
 	floor := a.version.bytes()
 	scope, args := "account = ?", []any{k.Account} // of the reserve
-	if k.Kind == KindZone {
+	switch k.Kind {
+	case KindZone:
 		if k.View == "" {
 			scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission') AND zone = ?", []any{nameKey(k.Zone)}
 		} else {
 			scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission') AND zone = ? AND view = ?", []any{nameKey(k.Zone), k.View}
 		}
+	case KindRecordGroup:
+		scope, args = "kind IN ('record-group', 'group-rrset') AND id = ?", []any{k.ID}
 	}
 	full, err := a.reserved(scope, args, a.maxReserve)
 	if err != nil {
@@ -831,6 +894,32 @@ func (a *applier) void(k Key) error {
 		if _, err := a.t.exec("DELETE FROM item WHERE account = ? AND account <> '' AND kind <> 'account' AND account_created < ?",
 			k.Account, floor); err != nil {
 			return err
+		}
+	case k.Kind == KindRecordGroup:
+		if a.hasRecordGroups {
+			for _, from := range []string{"group_rrset WHERE", "reserve WHERE kind = 'group-rrset' AND"} {
+				if _, err := a.t.exec("INSERT OR IGNORE INTO dropped_group_rrset (id, name, type, version, value, group_created, dropped) "+
+					"SELECT id, name, type, version, value, group_created, ?2 FROM "+from+
+					" id = ?1 AND group_created < ?2 AND version < ?2 AND value IS NOT NULL", k.ID, floor); err != nil {
+					return err
+				}
+			}
+			if _, err := a.t.exec("DELETE FROM reserve WHERE "+scope+" AND group_created < ?", k.ID, floor); err != nil {
+				return err
+			}
+			if _, err := a.t.exec("DELETE FROM group_rrset WHERE id = ? AND group_created < ?", k.ID, floor); err != nil {
+				return err
+			}
+			err := a.t.each("SELECT DISTINCT name FROM group_rrset WHERE id = ? AND active = 0", []any{k.ID},
+				func(scan func(...any) error) error {
+					set := Key{Kind: KindGroupRRset, ID: k.ID}
+					err := scan(nameColumn{&set.Name})
+					a.touchName(set)
+					return err
+				})
+			if err != nil {
+				return err
+			}
 		}
 	case k.View == "":
 		zone := args[0]
@@ -1084,12 +1173,25 @@ func (a *applier) put(k Key, r *row) error {
 			append(k.rrsetArgs(), r.version.bytes(), r.value, meta, r.on.Zone.bytes())...)
 		return err
 	}
+	if k.Kind == KindGroupRRset {
+		a.touchName(k)
+		_, err := a.t.exec("INSERT INTO group_rrset (id, name, type, version, value, group_created, active) "+
+			"VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1) "+
+			"ON CONFLICT (id, name, type) DO UPDATE SET version = ?4, value = ?5, group_created = ?6, active = 1",
+			append(k.groupRRsetArgs(), r.version.bytes(), r.value, r.on.Group.bytes())...)
+		return err
+	}
+	zoneCreated := r.on.Zone
+	if k.Kind == KindRecordGroup {
+		// KindRecordGroup has no zone lineage; store its own group_created lineage in item.zone_created.
+		zoneCreated = r.on.Group
+	}
 	_, err := a.t.exec("INSERT INTO item (kind, zone, view, account, id, version, value, private, private_missing, "+
 		"zone_created, account_created, floor, created, newest) "+
 		"VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) ON CONFLICT (kind, zone, view, account, id) "+
 		"DO UPDATE SET version = ?6, value = ?7, private = ?8, private_missing = ?9, zone_created = ?10, account_created = ?11, "+
 		"floor = ?12, created = ?13, newest = ?14",
-		append(k.itemArgs(), r.version.bytes(), r.value, r.private, r.missing, r.on.Zone.bytes(), r.on.Account.bytes(),
+		append(k.itemArgs(), r.version.bytes(), r.value, r.private, r.missing, zoneCreated.bytes(), r.on.Account.bytes(),
 			r.floor.bytes(), r.created.bytes(), r.newest.bytes())...)
 	return err
 }
@@ -1127,9 +1229,16 @@ func (a *applier) settleName(name Key) error {
 		if active == set.active {
 			continue
 		}
-		if _, err := a.t.exec("UPDATE rrset SET active = ? WHERE zone = ? AND view = ? AND name = ? AND type = ?",
-			append([]any{active}, set.key.rrsetArgs()...)...); err != nil {
-			return err
+		if set.key.Kind == KindGroupRRset {
+			if _, err := a.t.exec("UPDATE group_rrset SET active = ? WHERE id = ? AND name = ? AND type = ?",
+				append([]any{active}, set.key.groupRRsetArgs()...)...); err != nil {
+				return err
+			}
+		} else {
+			if _, err := a.t.exec("UPDATE rrset SET active = ? WHERE zone = ? AND view = ? AND name = ? AND type = ?",
+				append([]any{active}, set.key.rrsetArgs()...)...); err != nil {
+				return err
+			}
 		}
 		a.change(set.key)
 		if !active {
@@ -1141,11 +1250,15 @@ func (a *applier) settleName(name Key) error {
 
 // wins applies the conflict-resolution rule of specs/008 to a set, given the version of the CNAME of
 // its name and the newest one of the other types: the CNAME is the active one only when it is
-// newer than all the others. At the top of a zone, where no version accepts a CNAME, it never
-// wins: it would take the SOA and the NS away.
+// newer than all the others. At the top of a zone (or "@" of a record group), where no version
+// accepts a CNAME, it never wins: it would take the SOA and the NS away.
 func wins(k Key, cname, others Version) bool {
 	isCNAME := k.Type == dns.TypeCNAME
-	if k.Name == k.Zone {
+	if k.Kind == KindGroupRRset {
+		if k.Name.IsRoot() {
+			return !isCNAME
+		}
+	} else if k.Name == k.Zone {
 		return !isCNAME
 	}
 	return cname.IsZero() || others.IsZero() || isCNAME == others.Less(cname)
@@ -1161,6 +1274,22 @@ type setState struct {
 // setsOf returns the sets of a name: a key of a set, whose type does not matter.
 func (a *applier) setsOf(name Key) ([]setState, error) {
 	var sets []setState
+	if name.Kind == KindGroupRRset {
+		if !a.hasRecordGroups {
+			return nil, nil
+		}
+		args := name.groupRRsetArgs()
+		err := a.t.each("SELECT type, version, active FROM group_rrset WHERE id = ? AND name = ? AND value IS NOT NULL",
+			args[:2], func(scan func(...any) error) error {
+				set := setState{key: name}
+				if err := scan(&set.key.Type, &set.version, &set.active); err != nil {
+					return err
+				}
+				sets = append(sets, set)
+				return nil
+			})
+		return sets, err
+	}
 	args := name.rrsetArgs()
 	err := a.t.each("SELECT type, version, active FROM rrset WHERE zone = ? AND view = ? AND name = ? AND value IS NOT NULL",
 		args[:3], func(scan func(...any) error) error {
