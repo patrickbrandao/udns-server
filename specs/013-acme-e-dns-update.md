@@ -30,7 +30,7 @@ definindo um padrão de nome (exato ou curinga `*.sub`) e uma lista de tipos de 
 ### TSIG
 
 - Algoritmos: HMAC-SHA-256 (padrão) e HMAC-SHA-512. Tolerância de relógio de 300 segundos.
-- A chave é gerada pelo servidor com gerador criptográfico e mostrada uma única vez.
+- A chave é gerada pelo servidor com gerador criptográfico e mostrada uma única vez; a partir da F20 ([020](020-gestao-de-chaves-privadas.md), `D-0071`), também suporta importação de segredo existente (Base64/BIND), atualização de escopo/regras, rotação e exportação controlada sob reautenticação ou `export_private_keys: true`, além de gestão via API/MCP quando o token possuir `manage_keys: true`.
 - Cada chave pertence a uma zona e à conta que a criou. Se a conta for desativada (`active: false`) ou perder papel `Editor` (ou superior) na zona, a chave é imediatamente removida do cache TSIG em memória e para de valer em todas as operações autenticadas por TSIG (`DNS UPDATE`, `AXFR`/`IXFR`/`XoT`/`XoQ`, `EDNS EXPIRE`, `NOTIFY` e consultas DNS assinadas), respondendo `NOTAUTH` (`BADKEY`).
 - Chaves TSIG não podem ser usadas entre zonas diferentes (exceto a herança legítima de chaves sem restrição — `acme_only: false` e sem `rules` — da zona `owner_catalog` por membros `secondary` provisionados por um Catalog Consumer em [019](019-transferencias-secundarias-e-catalogo.md)).
 
@@ -85,4 +85,4 @@ Chaves TSIG cifradas no banco. Alterações em `_acme-challenge` ficam 7 dias no
 
 ## Decisões relacionadas
 
-D-0006, D-0020, D-0029, D-0057, D-0062, D-0067
+D-0006, D-0020, D-0029, D-0057, D-0062, D-0067, D-0071

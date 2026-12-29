@@ -27,6 +27,8 @@ reserva o campo desde a F1.
   avisa.
 - Cada servidor usa a própria base; versões diferentes podem levar a respostas diferentes.
 - Tokens restritos a desafios ACME (`acme_only`) e tokens restritos por regras granulares (`rules`, F11) operam exclusivamente na view padrão; pedidos com parâmetro `view` (API HTTP ou MCP) ou para rotas `/views` são recusados (`403 credential_not_accepted` para `acme_only`; `403 forbidden` para `rules`) antes de consultar a existência da view, impedindo acesso ou enumeração de views nomeadas e privadas.
+- **Permissões granulares por view (F19, [022](022-multi-tenancy-e-views-granulares.md), `D-0070`):** contas e tokens podem receber acesso independente por view específica (`@default` e cada view nomeada), com isolamento *fail-closed* (`404` em views ocultas, sem vazar registros herdados da view padrão quando o usuário não tem acesso a `@default`, sem permissão de alterar redes/países/prioridade sem `manage_views`, e segregação em `KindScopedPermission` durante rolling upgrade `D-0034`).
+- **Grupos de registros e `$GENERATE` por view (F18/F21):** views nomeadas também podem vincular grupos de registros ([021](021-grupos-de-registros.md)) e regras `$GENERATE` ([023](023-generate-dinamico-direto-e-reverso.md)).
 
 ## Interfaces e contratos
 
@@ -49,7 +51,7 @@ Views são sincronizadas como os demais itens. A base GeoIP é local e não é d
 
 ## Decisões relacionadas
 
-D-0003, D-0013, D-0043, D-0044, D-0057, D-0060, D-0068
+D-0003, D-0013, D-0043, D-0044, D-0057, D-0060, D-0068, D-0069, D-0070, D-0072
 
 ### Extensão F11 — Weighted Round Robin
 

@@ -22,8 +22,13 @@
 | [017-views-e-geoip.md](017-views-e-geoip.md) | Views por IP e por país | respostas conforme a origem (F6) | 005, 006, 007 | aprovada |
 | [018-dot-e-doh.md](018-dot-e-doh.md) | DNS sobre TLS e HTTPS | transportes criptografados (F7 e F14: DoT, DoH H1/H2/H3, DoQ) | 003, 005 | aprovada |
 | [019-transferencias-secundarias-e-catalogo.md](019-transferencias-secundarias-e-catalogo.md) | Transferências, secundárias e catálogo | AXFR, IXFR, NOTIFY, EDNS EXPIRE, XoT, XoQ, Update Forwarding e Catalog Zones (F15) | 005, 007, 013, 018 | aprovada |
+| [020-gestao-de-chaves-privadas.md](020-gestao-de-chaves-privadas.md) | Gestão completa de chaves privadas | gestão unificada Web/API/MCP de chaves DNSSEC, TSIG, TLS/ACME e sistema (F20) | 003, 006, 007, 009, 010, 011, 012, 013, 018 | aprovada |
+| [021-grupos-de-registros.md](021-grupos-de-registros.md) | Grupos de registros reutilizáveis | grupos N:N ordenados (`override` + `merge`), propagação automática e DNSSEC (F18) | 005, 006, 007, 008, 009, 011, 012, 017 | aprovada |
+| [022-multi-tenancy-e-views-granulares.md](022-multi-tenancy-e-views-granulares.md) | Multi-tenancy e permissões granulares | permissões por domínio, view específica, grupo de registros e tenants (F19) | 007, 009, 010, 011, 012, 017, 021 | aprovada |
+| [023-generate-dinamico-direto-e-reverso.md](023-generate-dinamico-direto-e-reverso.md) | Diretiva `$GENERATE` dinâmica | síntese O(1) direto/reverso, vínculo bidirecional, overrides e DNSSEC RFC 4470 (F21) | 005, 006, 007, 008, 009, 011, 012, 017, 019 | aprovada |
+| [024-navegacao-arvore-paginacao-e-busca-global.md](024-navegacao-arvore-paginacao-e-busca-global.md) | Navegação, árvore, paginação e busca global | listagem completa (`All`), paginação configurável, árvore de domínios/grupos e busca FQDN/wildcard/regex (F22) | 009, 010, 011, 012, 017, 021, 022, 023 | aprovada |
 
 Status possíveis: rascunho, aprovada, substituída. Uma spec em rascunho não autoriza implementação.
-Todas as specs foram aprovadas pelo usuário em 2026-12-11 (D-0047); a spec 019 e as atualizações das fases F12–F17 (D-0059 a D-0064) foram aprovadas pelo usuário em 2026-12-24.
+As specs 000–018 foram aprovadas pelo usuário em 2026-12-11 (D-0047); a spec 019 e as atualizações das fases F12–F17 (D-0059 a D-0064) foram aprovadas pelo usuário em 2026-12-24; as specs 020–024 e as atualizações das fases F18–F22 (D-0069 a D-0073) foram aprovadas pelo usuário em 2026-12-28.
 
 Complementos: [plano](PLAN.md) e [decisões travadas](decisions/HISTORY.md).

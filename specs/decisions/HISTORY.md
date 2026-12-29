@@ -25,12 +25,12 @@ Perguntas em aberto ficam nas specs até haver uma decisão.
 | [D-0013](0013-assinatura-dnssec.md) | Cada servidor assina com a mesma chave | aceita | chave própria por servidor; quem edita assina |
 | [D-0014](0014-chave-dnssec-unica.md) | Uma chave por zona, troca manual | aceita | KSK e ZSK com troca automática; KSK e ZSK com troca manual |
 | [D-0015](0015-algoritmo-dnssec.md) | ECDSA P-256 com SHA-256 | substituída por D-0059 | nenhuma alternativa avaliada |
-| [D-0016](0016-prova-de-inexistencia.md) | NSEC3 por padrão, NSEC opcional | aceita | só NSEC; negação gerada na hora |
+| [D-0016](0016-prova-de-inexistencia.md) | NSEC3 por padrão, NSEC opcional | aceita (zonas com `$GENERATE`/`Auto-PTR` dinâmico + DNSSEC usam RFC 4470 NSEC dinâmico por D-0072) | só NSEC; negação gerada na hora (reaberta apenas para síntese dinâmica por D-0072) |
 | [D-0017](0017-registros-incompativeis.md) | Vence o mais novo, com aviso | aceita | CNAME sempre perde; manter a última versão válida |
 | [D-0018](0018-interfaces.md) | Web, API, CLI e MCP | aceita | só web e API; CLI sem MCP; MCP depois do MVP |
 | [D-0019](0019-historico-com-restauracao.md) | Histórico com opção de restaurar | aceita | só auditoria; só o estado atual |
 | [D-0020](0020-login-so-com-senha.md) | Login só com senha | aceita | TOTP opcional; TOTP obrigatório; OIDC no MVP |
-| [D-0021](0021-papeis-por-zona.md) | Administrador, editor e leitor | aceita | um único operador; vários administradores; dono por zona; permissões detalhadas |
+| [D-0021](0021-papeis-por-zona.md) | Administrador, editor e leitor | aceita (ampliada para multi-tenancy por zona/view/grupo/tenant por D-0070) | um único operador; vários administradores; dono por zona; permissões detalhadas |
 | [D-0022](0022-primeiro-administrador.md) | Primeiro administrador por variável de ambiente | aceita | comando na CLI; código no log |
 | [D-0023](0023-linguagem-go.md) | Go como linguagem | aceita | Rust; C |
 | [D-0024](0024-protocolo-dns-proprio.md) | Protocolo DNS escrito neste projeto | aceita | biblioteca DNS pronta; nenhuma biblioteca externa |
@@ -62,11 +62,11 @@ Perguntas em aberto ficam nas specs até haver uma decisão.
 | [D-0050](0050-versoes-por-fase.md) | Uma versão 0.x.x por fase, com release no GitHub | aceita | publicar só a partir da 0.1.0; esperar a chave de assinatura |
 | [D-0051](0051-teste-com-dominio-real.md) | Teste com domínio real a cada versão, a partir da 0.1.0 | aceita | outros servidores ou domínios; agente publicar o DS |
 | [D-0052](0052-ciclo-de-auditoria.md) | Ciclo de auditoria depois da F7 | aceita | encerrar ao fim da F7; uma única auditoria limpa |
-| [D-0053](0053-decisoes-menores-da-sessao-autonoma.md) | Decisões menores da sessão autônoma | provisória (revisar quando o usuário ler a lista, ao fim da sessão autônoma) | nenhuma alternativa avaliada |
+| [D-0053](0053-decisoes-menores-da-sessao-autonoma.md) | Decisões menores da sessão autônoma | provisória (revisar quando o usuário ler a lista, ao fim da sessão autônoma; tokens/MCP para chaves emendado por D-0071) | nenhuma alternativa avaliada |
 | [D-0054](0054-todos-tipos-rfc-dname-zonemd-ede.md) | Todos os tipos de registro de RFCs ativas, DNAME, ZONEMD e EDE | aceita | aceitar tipos obsoletos; RRtypes sem semântica ativa de DNAME/ZONEMD |
 | [D-0055](0055-importacao-universal-de-zonas.md) | Importação e exportação universal de zonas | aceita | cliente AXFR; reabrir núcleo para recursor/health-check/ECS/KSK+ZSK; só BIND |
 | [D-0056](0056-rede-firewall-e-exportacao-logs.md) | PROXY Protocol, Unix Domain Sockets, Firewall DNS e exportação de query logs | aceita | PROXY Protocol no DoT; firewall sincronizado no banco/API |
-| [D-0057](0057-produtividade-automacao-e-roteamento.md) | Produtividade de zonas, DNS UPDATE granular, Weighted RR, Auto-PTR e Templates | aceita | DNSSEC on-the-fly para Auto-PTR |
+| [D-0057](0057-produtividade-automacao-e-roteamento.md) | Produtividade de zonas, DNS UPDATE granular, Weighted RR, Auto-PTR e Templates | aceita (DNSSEC on-the-fly para síntese dinâmica reaberta por D-0072) | DNSSEC on-the-fly para Auto-PTR (reaberta por D-0072) |
 | [D-0058](0058-publicacao-completa.md) | Publicação completa obrigatória a cada versão | aceita | implantar artefato local sem publicar; omitir `latest` no GitHub ou Docker Hub |
 | [D-0059](0059-algoritmos-dnssec-e-rollover-csk.md) | Algoritmos DNSSEC estendidos e formalização de rollover CSK | aceita | manter só P-256; excluir Ed448/RSASHA512; KSK+ZSK automático; RFC 5011; algoritmos RFC 8624 |
 | [D-0060](0060-edns-client-subnet.md) | EDNS Client Subnet (RFC 7871) opt-in para Views e GeoIP | aceita | manter ECS fora de escopo; ECS padrão em views privadas; aceitar `/32` e `/128` sem truncamento |
@@ -78,3 +78,8 @@ Perguntas em aberto ficam nas specs até haver uma decisão.
 | [D-0066](0066-rollback-de-migracao-e-reingresso-em-grupo.md) | Rollback de migração de esquema e reingresso limpo em grupo multi-nó (emenda `D-0043`) | aceita | restaurar `udns.db.schema-<n>` em nó individual de grupo; rotacionar `ServerID` na cópia; CLI `--rotate-identity`; apenas documentar |
 | [D-0067](0067-endurecimento-seguranca-escopo-e-multi-tenancy.md) | Endurecimento de segurança, escopo de credenciais e isolamento multi-tenant (`DEC-P01..P03`, `DEC-P09..P12`) | aceita | `ManageServer` em `alias_of`/`template`; TSIG cross-zone/`POST /zones`; passthrough sem `allow_cidrs`; `bodies` por credencial; catálogo público/SHA-256; bloqueio cross-zone; `404` em `sync_ptr` |
 | [D-0068](0068-armazenamento-sync-p2p-ecs-e-dnssec.md) | Armazenamento de metadados por RRset, streaming P2P cifrado, ECS RFC 7871 e DNSSEC (`DEC-P04..P08`) | aceita | ECS `<= effLen`; `RRsetMeta` em `KindZone`; snapshot 128 MiB/texto plano; `RRSIG`/`NSEC3` em `dns.Zone` sem `covered_type`; rollover sem `published` |
+| [D-0069](0069-grupos-de-registros.md) | Grupos de registros reutilizáveis (`override` padrão + `merge: true` por RRset, N:N ordenado) | aceita | sobrescrita rígida sem `merge`; mesclagem implícita automática; copiar RRsets para cada zona |
+| [D-0070](0070-multi-tenancy-e-views-granulares.md) | Multi-tenancy e permissões granulares por domínio, view, grupo e Tenants (emenda `D-0021`) | aceita | `tenant_admin` criar contas locais; omitir Tenants; vazar herança da view padrão ou manter nós antigos abertos em rolling upgrade |
+| [D-0071](0071-gestao-completa-chaves-privadas.md) | Gestão completa de chaves privadas em Web, API e MCP com flags opt-in e `mcp.key_management: lifecycle` padrão (emenda `D-0053`) | aceita | `mcp.key_management: full` padrão; vedar exportação em texto claro ou toda exportação; HSM/cofre externo |
+| [D-0072](0072-generate-dinamico-e-dnssec-on-the-fly.md) | Diretiva `$GENERATE` dinâmica direto ↔ reverso (`suppress_paired_override: true`) e DNSSEC on-the-fly RFC 4470 (emenda `D-0016` e `D-0057`) | aceita | restringir `$GENERATE` a zonas sem DNSSEC; limitar expansão estática a 4.096; `suppress_paired_override: false` padrão |
+| [D-0073](0073-navegacao-arvore-paginacao-e-busca-global.md) | Navegação avançada: listagem completa (`All`), paginação configurável, árvore de domínios/grupos e busca global RE2 | aceita | indexador externo; regex PCRE com backtracking; remover paginação por cursor |

@@ -30,7 +30,7 @@ torna as demais proteções obrigatórias.
 | DNSSEC e registro de consultas | sim | não | não |
 | Contas, permissões, servidores, auditoria | sim | não | não |
 
-O último administrador ativo não pode ser excluído, desativado nem rebaixado.
+O último administrador ativo não pode ser excluído, desativado nem rebaixado. A partir da F19 ([022](022-multi-tenancy-e-views-granulares.md), `D-0070`), este modelo base é estendido para multi-tenancy granular com capacidades por zona (`zone_admin`), permissões independentes por **view** dentro do mesmo domínio (`views_mode: "explicit"` com isolamento *fail-closed* inclusive em rolling upgrade `D-0034`), permissões por **grupo de registros** e entidade **Tenants** com cotas (mantendo a criação de contas locais exclusiva do Administrador Global).
 
 ### Senhas
 
@@ -59,8 +59,7 @@ O último administrador ativo não pode ser excluído, desativado nem rebaixado.
 - Podem ser restritos a registros TXT em `_acme-challenge` ([013](013-acme-e-dns-update.md)) ou a regras granulares (`rules`, F11) por padrão de nome e tipos de registro; em ambos os casos operam exclusivamente na view padrão da zona (rotas `/views` e consultas/edições com parâmetro `view` na API HTTP ou no MCP são recusadas com `403` antes de consultar a existência da view, sem revelar views nomeadas ou privadas).
 - O valor aparece uma única vez; o banco guarda só o resumo criptográfico.
 - Perder a permissão na zona reduz o token na mesma hora.
-- Um token não cria, altera nem exclui contas, permissões, tokens e chaves TSIG, nem muda senhas: só uma sessão faz isso. Assim, um token
-  vazado não deixa nada que sobreviva à exclusão dele (D-0053).
+- Um token não cria, altera nem exclui contas, permissões, tokens nem muda senhas: só uma sessão faz isso (D-0053). A partir da F20 ([020](020-gestao-de-chaves-privadas.md), `D-0071`), um token só pode gerenciar chaves (DNSSEC, TSIG, TLS/ACME ou sistema) quando criado explicitamente com a capacidade opt-in `manage_keys: true`, e só pode exportar material privado quando criado explicitamente com `export_private_keys: true`; sem essas flags (padrão `false`), mantém-se o bloqueio anterior. A partir da F19 ([022](022-multi-tenancy-e-views-granulares.md), `D-0070`), o escopo do token também pode restringir views específicas e grupos de registros específicos.
 
 ### Permissão na gravação
 
@@ -98,4 +97,4 @@ Contas, permissões e tokens são sincronizados. Sessões, contagem de falhas e 
 
 ## Decisões relacionadas
 
-D-0020, D-0021, D-0022, D-0067
+D-0020, D-0021 (emendada por D-0070), D-0022, D-0053 (emendada por D-0071), D-0067, D-0070, D-0071

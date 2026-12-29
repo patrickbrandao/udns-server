@@ -49,6 +49,9 @@ Regras:
 | Chave DNSSEC, com a situação do DS dela | zona e identificador próprio |
 | Estado do DNSSEC: o que foi pedido e NSEC ou NSEC3 | zona |
 | Servidor do grupo | identidade do servidor |
+| Grupo de registros e conjunto de registros de grupo (`KindRecordGroup`, `KindGroupRRset`, F18, [021](021-grupos-de-registros.md)) | nome do grupo; grupo, nome relativo e tipo (inclui `meta` e flag `merge`) |
+| Permissão granular por zona/view (`KindScopedPermission`), por grupo (`KindGroupPermission`), Tenant (`KindTenant`) e membro de Tenant (`KindTenantMember`, F19, [022](022-multi-tenancy-e-views-granulares.md)) | conta e zona; conta e grupo; slug do tenant; conta e tenant |
+| Regra `$GENERATE` dinâmica (`KindGenerateRule`, F21, [023](023-generate-dinamico-direto-e-reverso.md)) | zona, view e identificador próprio |
 
 - No MVP, a view é sempre a padrão.
 - Os metadados por conjunto de registros (`disabled`, `comment`, `expires_at`, `auto_hints` e `weights`, F10/F11) residem na própria unidade `KindRRset` (`rrset.meta`, `change.meta`/`previous_meta`, `reserve.meta` e `dropped_rrset.meta`, introduzidas na migração 0008), nunca no item único `KindZone` (`D-0008`). Editar registros ou seus metadados não altera a versão de `KindZone`, não consome item extra no limite de 1000 itens por lote, não sujeita a zona ao teto agregado de 511 KB em `KindZone`, restaura e limpa metadados atomicamente em `Store.Restore` e `DNS UPDATE`, e mantém atualização incremental (`patchZone`) e histórico `IXFR`. A migração 0008 transfere automaticamente `ZoneData.RRsetMeta` legado para `rrset.meta`, e a leitura mantém fallback retrocompatível para lotes/cópias de nós da versão minor anterior (`D-0034`).
@@ -163,4 +166,4 @@ Todos os itens acima, mais registros de acesso e auditoria, que não são versio
 
 ## Decisões relacionadas
 
-D-0008, D-0009, D-0017, D-0019, D-0025, D-0035, D-0043, D-0062, D-0063, D-0064, D-0066, D-0068
+D-0008, D-0009, D-0017, D-0019, D-0025, D-0035, D-0043, D-0062, D-0063, D-0064, D-0066, D-0068, D-0069, D-0070, D-0071, D-0072

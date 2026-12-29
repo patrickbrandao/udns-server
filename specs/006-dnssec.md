@@ -21,7 +21,7 @@ assina as próprias respostas com a mesma chave da zona.
 ### Chaves
 
 - Uma chave por zona (CSK, `D-0014`), gerada no servidor em que o administrador ativa o DNSSEC (ou inicia a troca) com gerador criptográfico e sincronizada.
-- Guardada cifrada no banco. Nunca aparece na API, na interface, no MCP nem em logs.
+- Guardada cifrada no banco (`master.key`, `D-0035`). Nunca aparece em logs, no histórico nem em listagens (`GET`). A partir da F20 ([020](020-gestao-de-chaves-privadas.md), `D-0071`), chaves privadas DNSSEC podem ser importadas (PEM/BIND) e exportadas exclusivamente por operação dedicada protegida (reautenticação recente na sessão ou token com flag opt-in `export_private_keys: true`, e `mcp.key_management: full` no MCP), sempre registradas em auditoria `security`.
 - **Algoritmos suportados (F12, `D-0059`):**
 
 | Código | Algoritmo | RFC | Parâmetros / Biblioteca |
@@ -40,7 +40,7 @@ assina as próprias respostas com a mesma chave da zona.
 
 - Validade de 14 dias, com início 1 hora no passado, para tolerar relógios diferentes.
 - Renovação quando faltarem 7 dias, espalhada ao longo do tempo para não assinar tudo de uma vez.
-- São geradas antes da consulta, na edição ou na renovação; a consulta só lê o resultado.
+- São geradas antes da consulta, na edição ou na renovação; a consulta só lê o resultado — **exceto** em zonas com síntese dinâmica (`$GENERATE` ou `Auto-PTR`, F21, [023](023-generate-dinamico-direto-e-reverso.md), `D-0072`), onde registros explícitos permanecem pré-assinados enquanto respostas sintetizadas e provas negativas usam assinatura *on-the-fly* com Minimally Covering NSEC (RFC 4470) protegida por cache LRU e limitador dedicado de taxa de CPU.
 - Não são sincronizadas: cada servidor gera as próprias.
 
 ### Negação
@@ -128,7 +128,7 @@ Chaves por zona, com algoritmo, estado e datas. A chave substituída é apagada 
 
 ## Decisões relacionadas
 
-D-0013, D-0014, D-0015 (substituída por D-0059), D-0016, D-0035, D-0054, D-0057, D-0059, D-0063, D-0064, D-0068
+D-0013, D-0014, D-0015 (substituída por D-0059), D-0016 (emendada por D-0072), D-0035, D-0054, D-0057 (reaberta por D-0072), D-0059, D-0063, D-0064, D-0068, D-0069, D-0071, D-0072
 
 ### Interação com recursos pós-F7 (F8–F15)
 
@@ -136,5 +136,6 @@ D-0013, D-0014, D-0015 (substituída por D-0059), D-0016, D-0035, D-0054, D-0057
 - **ZONEMD (F8):** quando habilitado em zona assinada, o `ZONEMD` do apex é calculado sobre a zona já assinada (excluindo o próprio `ZONEMD` e seu `RRSIG`, conforme RFC 8976 §3.1) e assinado em seguida.
 - **Registros desabilitados (F10):** registros ou conjuntos marcados como `disabled` são omitidos da zona antes da assinatura e da cadeia NSEC/NSEC3.
 - **Weighted Round Robin (F11):** cada candidato/pool de resposta ponderada é pré-assinado na carga/edição da zona, mantendo a regra de zero assinatura na consulta.
-- **Auto-PTR dinâmico (F11):** permitido apenas em zonas reversas sem DNSSEC ativo (D-0057).
+- **Auto-PTR dinâmico (F11) e `$GENERATE` dinâmico (F21, [023](023-generate-dinamico-direto-e-reverso.md), `D-0072`):** a partir da F21 (reabrindo `D-0057`), zonas com `$GENERATE` ou `Auto-PTR` dinâmico e DNSSEC ativo operam em modo híbrido: registros explícitos seguem pré-assinados, enquanto registros sintetizados e provas de inexistência usam assinatura *on-the-fly* com **Minimally Covering NSEC (RFC 4470 — White Lies)**, cache LRU limitado em memória (`dnssec.dynamic_cache_size`), limitador dedicado de assinaturas por segundo contra *water torture* e zeragem explícita da chave privada (`PrivateKey.Clear()`) ao desativar/trocar/encerrar.
+- **Grupos de registros (F18, [021](021-grupos-de-registros.md), `D-0069`):** os registros herdados/mesclados de grupos são compilados no snapshot imutável da zona e pré-assinados junto com os demais registros antes de entrar em resposta; editar um grupo re-assina automaticamente as zonas assinadas vinculadas.
 - **Zonas Secondary (F15, [019](019-transferencias-secundarias-e-catalogo.md)):** zonas Secondary não possuem CSK local e não são assinadas por este servidor; os registros DNSSEC transferidos do Primary externo são servidos fielmente.

@@ -93,6 +93,7 @@ consultas DNS; quem usar views deve usar a rede do host.
 - **Arquivo:** caminhos de certificado e chave; recarregados quando mudam, sem reiniciar.
 - **ACME:** emite para `server.name`, pelo desafio HTTP-01 ou TLS-ALPN-01, e renova quando faltar um terço da
   validade. Só ocorre depois que o operador aceita os termos do emissor na configuração.
+- **Gerenciado pela interface (F20, [020](020-gestao-de-chaves-privadas.md), `D-0071`):** par certificado + chave privada instalado via Web, API ou MCP (ou gerado via CSR local), armazenado em `<data_dir>/tls/` com chave privada cifrada pela `master.key` (ou `0600` sem symlinks) e recarregado a quente em HTTPS, DoH, DoT, DoQ, XoT e XoQ.
 - Se a renovação falhar, o certificado atual continua em uso, com sinal na tela, nas métricas e nos logs.
 
 ### Ambientes
@@ -176,4 +177,4 @@ Retenção de logs, backups e perfis em [004](004-dados-e-retencao.md).
 
 ## Decisões relacionadas
 
-D-0027, D-0028, D-0029, D-0033, D-0034, D-0035, D-0043, D-0050, D-0051, D-0058, D-0061, D-0062, D-0063, D-0064
+D-0027, D-0028, D-0029, D-0033, D-0034, D-0035, D-0043, D-0050, D-0051, D-0058, D-0061, D-0062, D-0063, D-0064, D-0071

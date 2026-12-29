@@ -29,7 +29,7 @@ possa ser testado contra outros servidores.
 | ANY | 8482 |
 | Registros | todos os RRtypes padronizados por RFCs ativas (D-0054), incluindo 1035, 1183 (AFSDB, RP), 1706, 1876 (LOC), 2230 (KX), 2782 (SRV), 2915/3403 (NAPTR), 3123 (APL), 3596 (AAAA), 3597 (`TYPEnnn` editável), 4025 (IPSECKEY), 4255/6594/7479/8709 (SSHFP), 4398 (CERT), 4408/7208, 4701 (DHCID), 5205/8005 (HIP), 6672 (DNAME), 6698/7218/7671 (TLSA), 6742 (NID, L32, L64, LP), 7043 (EUI48, EUI64), 7344 (CDS, CDNSKEY), 7477 (CSYNC), 7553 (URI), 7929 (OPENPGPKEY), 8162 (SMIMEA), 8482 (HINFO), 8659 (CAA), 8777 (AMTRELAY), 8976 (ZONEMD), 9460/9848 (SVCB e HTTPS, incluindo SvcParams `dohpath`, `ohttp`, `tls-supported-groups`, `docpath`, `pvd` e `oots` na F16), 9432/9460, 9606 (`RESINFO`), 9824 (`NXNAME` em bitmaps NSEC, F16), 9859 (`DSYNC`, F16) e 9886 (`HHIT`, `BRID`, F16). Recusam-se apenas tipos declarados obsoletos por RFC (D-0054). |
 | DNS reverso | 1035, 3596, 2317 |
-| DNSSEC | ver [006](006-dnssec.md) |
+| DNSSEC | ver [006](006-dnssec.md) e, para síntese dinâmica `$GENERATE`/`Auto-PTR` com RFC 4470, [023](023-generate-dinamico-direto-e-reverso.md) |
 | TSIG e DNS UPDATE | ver [013](013-acme-e-dns-update.md) |
 | DoT, DoH (H1/H2/H3) e DoQ | ver [018](018-dot-e-doh.md) |
 | Transferências (AXFR, IXFR, NOTIFY, XoT, XoQ, EDNS EXPIRE, Catalog Zones) | ver [019](019-transferencias-secundarias-e-catalogo.md) (F15: RFCs 1982, 1995, 1996, 5936, 7314, 9103, 9250, 9432) |
@@ -153,4 +153,4 @@ Zonas em memória, mantidas por [007](007-armazenamento.md). Contagens e registr
 
 ## Decisões relacionadas
 
-D-0003, D-0004, D-0005, D-0024, D-0032, D-0043, D-0054, D-0056, D-0060, D-0061, D-0062, D-0063
+D-0003, D-0004, D-0005, D-0024, D-0032, D-0043, D-0054, D-0056, D-0060, D-0061, D-0062, D-0063, D-0069, D-0072

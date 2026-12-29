@@ -28,6 +28,11 @@ Depende de: 009, 010
 | Contas e permissões | contas, papéis por zona, tokens e chaves TSIG | F2 e F3 |
 | Servidores | estado de cada um, atraso, conexões, avisos | F3 |
 | Logs e auditoria | registro de consultas por zona, modo debug, auditoria, acessos | F4 |
+| Grupos de registros | criação, edição, histórico, vínculo/desvínculo em massa e preview de impacto ([021](021-grupos-de-registros.md)) | F18 |
+| Multi-tenancy e views granulares | matriz de permissões por zona, view e grupo em `UserPage`, e tela de Tenants ([022](022-multi-tenancy-e-views-granulares.md)) | F19 |
+| Chaves privadas | painel unificado **Keys** (DNSSEC, TSIG, TLS/ACME com CSR/upload e System Keys, [020](020-gestao-de-chaves-privadas.md)) | F20 |
+| `$GENERATE` | aba **Generate** na zona (sintaxe BIND/CIDR, vínculo direto ↔ reverso, live preview e simulador de override, [023](023-generate-dinamico-direto-e-reverso.md)) | F21 |
+| Navegação, árvore e busca global | modo `All` virtualizado, paginação configurável, visão **Tree** (domínios + grupos) e busca global `/search` + atalho `/` ou `Ctrl+K` ([024](024-navegacao-arvore-paginacao-e-busca-global.md)) | F22 |
 
 Regras:
 
@@ -61,4 +66,4 @@ Guarda no navegador só preferências de exibição. Nenhum token ou dado de zon
 
 ## Decisões relacionadas
 
-D-0018, D-0026, D-0031, D-0054, D-0055, D-0057
+D-0018, D-0026, D-0031, D-0054, D-0055, D-0057, D-0069, D-0070, D-0071, D-0072, D-0073

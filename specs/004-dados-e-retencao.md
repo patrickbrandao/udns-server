@@ -22,11 +22,13 @@ Não têm prazo; só saem por ação de um usuário.
 | Conteúdo transferido (RRsets, `SOA`, DNSSEC recebido) e estado operacional local (`serial`, `last_refresh`, `expire_at`, `last_error`, status ZONEMD) de zonas `secondary` e `secondary_catalog` (F15, `019`) | não |
 | Serial SOA estritamente monotônico local por zona `primary`/`catalog` (`local_zone_serial`, F15, `019`) | não |
 | Estado sincronizado de registro de consultas por zona (`query_log` em `KindZone`) | sim |
-| Contas e permissões, com a data de criação e o valor aleatório que encerra as sessões da conta | sim |
+| Contas e permissões, com a data de criação e o valor aleatório que encerra as sessões da conta (incluindo permissões granulares por zona/view `KindScopedPermission`, por grupo `KindGroupPermission`, Tenants `KindTenant` e membros `KindTenantMember` na F19, `022`) | sim |
+| Grupos de registros reutilizáveis (`KindRecordGroup`, `KindGroupRRset`) e vínculos ordenados `record_groups` em zonas e views (F18, `021`) | sim |
+| Regras `$GENERATE` dinâmicas (`KindGenerateRule`) por zona/view e seus vínculos bidirecionais direto ↔ reverso (F21, `023`) | sim |
 | Chaves DNSSEC em uso e estado do DNSSEC da zona (incluindo marcações replicadas `withdrawn` — para chaves reserva de algoritmo diferente já retiradas ou chaves com parte privada descartada via `lost_private` — e `from_spare` em `DSRemoved`) | sim |
 | Lista de servidores do grupo | sim |
 | Configuração local e chave mestra | não |
-| Conta e certificado ACME do próprio servidor (`acme/`) | não |
+| Conta e certificado ACME do próprio servidor (`acme/`) e par certificado + chave privada TLS gerenciado pela interface (`tls/managed.pem`, `tls/managed.key.enc`, F20, `020`) | não |
 | Base GeoIP local (`.mmdb`) configurada em `geoip.file` e seu leitor em memória | não |
 | Estado local de registro de consultas e modo debug (`until`), no banco | não |
 | Identidade do próprio servidor, identidade do grupo, marca de primeira cópia concluída e verificador da chave mestra, no banco | não |
@@ -81,6 +83,10 @@ As variáveis e chaves da última coluna são descritas em [016](016-configuraca
 | Registro de falhas de envio de NOTIFY (`notify_failed`, F15, `019`) | até o próximo envio com sucesso ou reinício | memória do processo | fixo |
 | Cache negativo de fallback IXFR→AXFR por `(zona, primary)` (F16, `D-0063`, `019`) | 24 h (ou até reinício) | memória do processo | `transfer.ixfr_fallback_ttl` / `UDNS_TRANSFER_IXFR_FALLBACK_TTL` |
 | Mensagens DNSTAP (`AUTH_QUERY`/`AUTH_RESPONSE`) enviadas ao destino externo `dnstap` (F17, `D-0064`, `014`) | o do destino externo; envio sob demanda limitado a 72 h no modo global (`D-0038`) | fila não-bloqueante em memória com descarte contabilizado; retenção no coletor do operador | `log.query` (`dnstap`) e `log.dnstap.*` |
+| Histórico de grupos de registros (`021`, F18) e de regras `$GENERATE` (`023`, F21) | 90 dias | limpeza diária | `retention.history` / `UDNS_RETENTION_HISTORY` |
+| Chave privada TLS pendente de CSR (`tls/pending-csr.key.enc`, cifrada com `master.key`, F20, `020`) | 30 dias sem conclusão (ou remoção imediata ao concluir/cancelar o CSR) | conclusão/cancelamento ou limpeza diária | fixo |
+| Cache LRU de assinaturas DNSSEC *on-the-fly* e provas RFC 4470 de zonas com `$GENERATE`/`Auto-PTR` dinâmico (`023`, F21) | até metade de `dnssec.dynamic_sig_ttl` (padrão 3 h), edição/rollover ou reinício; teto de `dnssec.dynamic_cache_size` (padrão 16.384 entradas) | memória do processo (evicção LRU e invalidação em mudanças) | `dnssec.dynamic_cache_size`, `dnssec.dynamic_sig_ttl` |
+| Contadores de limite de taxa de assinaturas DNSSEC *on-the-fly* por origem (`/24` IPv4, `/56` IPv6, F21, `023`) | até o processo reiniciar (janela deslizante em memória) | memória do processo | `dnssec.dynamic_sign_rate`, `dnssec.dynamic_sign_rate_per_net` |
 
 O registro de consultas de uma **zona** pode ficar ligado por tempo indefinido, por escolha do administrador. Nesse
 caso, o limite de tamanho dos arquivos impede que o disco encha.
@@ -114,4 +120,4 @@ auditoria até o fim do prazo deles.
 
 ## Decisões relacionadas
 
-D-0037, D-0038, D-0039, D-0060, D-0062, D-0063, D-0064
+D-0037, D-0038, D-0039, D-0060, D-0062, D-0063, D-0064, D-0069, D-0070, D-0071, D-0072, D-0073

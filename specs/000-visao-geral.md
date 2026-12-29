@@ -40,6 +40,11 @@ Funcionais:
 - RF-12 (pós-F11): suportar algoritmos DNSSEC estendidos (RSA, ECDSA P-256/P-384, Ed25519, Ed448) e temporização formal de rollover CSK (F12, D-0059).
 - RF-13 (pós-F11): suportar EDNS Client Subnet (RFC 7871) opt-in para views públicas e GeoIP (F13, D-0060).
 - RF-14 (pós-F11): interoperar com servidores externos como Primary e Secondary (AXFR, IXFR, NOTIFY, EDNS EXPIRE, XoT, XoQ, Update Forwarding e Catalog Zones RFC 9432) mantendo o grupo multi-master P2P para zonas primárias (F15, D-0062).
+- RF-15 (F18): agrupar conjuntos reutilizáveis de registros em **Grupos de registros** vinculados a múltiplos domínios e views com propagação automática (`021`, D-0069).
+- RF-16 (F19): operar como plataforma **multi-tenant** com permissões granulares por domínio, view específica, grupo de registros e Tenants (`022`, D-0070).
+- RF-17 (F20): oferecer gestão completa de todas as chaves privadas (DNSSEC, TSIG, TLS/ACME e sistema) em Web, API e MCP sob controles explícitos de segurança e auditoria (`020`, D-0071).
+- RF-18 (F21): suportar regras `$GENERATE` dinâmicas direto ↔ reverso sem popular a zona, com precedência de overrides explícitos e assinatura DNSSEC *on-the-fly* RFC 4470 (`023`, D-0072).
+- RF-19 (F22): oferecer listagem completa (`All`), paginação configurável, árvore de domínios/grupos e busca global de registros por FQDN, wildcard ou regex (`024`, D-0073).
 
 Não funcionais:
 
@@ -88,4 +93,4 @@ Dono e retenção de cada dado em [004](004-dados-e-retencao.md).
 
 ## Decisões relacionadas
 
-D-0002, D-0003, D-0004, D-0005, D-0006, D-0007, D-0046, D-0054, D-0055, D-0056, D-0057, D-0059, D-0060, D-0061, D-0062
+D-0002, D-0003, D-0004, D-0005, D-0006, D-0007, D-0046, D-0054, D-0055, D-0056, D-0057, D-0059, D-0060, D-0061, D-0062, D-0069, D-0070, D-0071, D-0072, D-0073
