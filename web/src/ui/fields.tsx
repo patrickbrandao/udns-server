@@ -252,7 +252,7 @@ interface RadiosProps {
   legend: string;
   value: string;
   onChange: (value: string) => void;
-  options: readonly { value: string; label: string; hint?: string }[];
+  options: readonly { value: string; label: string; hint?: string; disabled?: boolean }[];
 }
 
 export function Radios({ legend, value, onChange, options }: RadiosProps) {
@@ -269,6 +269,7 @@ export function Radios({ legend, value, onChange, options }: RadiosProps) {
               id={id}
               name={name}
               checked={o.value === value}
+              disabled={o.disabled}
               aria-describedby={o.hint === undefined ? undefined : `${id}-hint`}
               onChange={() => {
                 onChange(o.value);

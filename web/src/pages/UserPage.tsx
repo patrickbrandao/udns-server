@@ -1,14 +1,22 @@
 import { useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
-import { api, ApiError, currentUser, fieldError, mayBeDone } from "../api/client";
-import type { Permission, User, ZoneRole } from "../api/types";
+import {
+  api,
+  ApiError,
+  currentTenantMember,
+  currentUser,
+  fieldError,
+  mayBeDone,
+} from "../api/client";
+import type { TenantRole, User } from "../api/types";
 import { useAction } from "../hooks/useAction";
 import { useEdits } from "../hooks/useEdits";
 import { usePages } from "../hooks/usePages";
 import { useResource, type Resource } from "../hooks/useResource";
 import { Page } from "../layout/Page";
 import { useAccount, useSession } from "../session/context";
-import { ChangeError, PagesView, ResourceView } from "../ui/Async";
+import { ChangeError, ResourceView } from "../ui/Async";
+import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
 import { Data } from "../ui/Data";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
@@ -18,8 +26,9 @@ import { Notice } from "../ui/Notice";
 import { useNotify } from "../ui/notifications";
 import { useUnsaved, useUnsavedRegistry } from "../ui/unsaved";
 import { Cell, HeaderCell, Row, Table } from "../ui/Table";
-import { exact, keyOf, plain, raw, type AnyText, type Untrusted } from "../untrusted";
-import { zonePath } from "./zone/path";
+import { exact, keyOf, plain, raw } from "../untrusted";
+import { GroupPermissionsSection, ZonePermissionsSection } from "./PermissionsMatrix";
+import { tenantPath } from "./tenants/path";
 
 /** One account: data, state, password and the zones it reaches. */
 export function UserPage() {
@@ -56,11 +65,15 @@ export function UserPage() {
             <Details key={keyOf(user.username)} user={user} resource={resource} />
             {user.administrator ? (
               <section aria-labelledby="permissions">
-                <h2 id="permissions">Zones</h2>
-                <p>An administrator reaches every zone.</p>
+                <h2 id="permissions">Zone &amp; view permissions</h2>
+                <p>An administrator reaches every zone, record group, and tenant.</p>
               </section>
             ) : (
-              <Permissions username={user.username} />
+              <>
+                <ZonePermissionsSection username={user.username} />
+                <GroupPermissionsSection username={user.username} />
+                <UserTenantsSection user={user} onChanged={resource.reload} />
+              </>
             )}
             <Danger user={user} resource={resource} />
           </div>
@@ -88,7 +101,8 @@ function Details({ user, resource }: { user: User; resource: Resource<User> }) {
   const navigate = useNavigate();
   const { update } = useSession();
   const { forget } = useUnsavedRegistry();
-  const self = raw(useAccount().username) === raw(user.username);
+  const ownAccount = useAccount();
+  const self = raw(ownAccount.username) === raw(user.username);
   const edits = useEdits(detailsOf(user), user);
   const { values, set, changes, isDisputed } = edits;
   const changed = Object.keys(changes).length > 0;
@@ -141,7 +155,13 @@ function Details({ user, resource }: { user: User; resource: Resource<User> }) {
     }
     if (self) {
       const { username, email: address, administrator, must_change_password } = next;
-      update({ username, email: address, administrator, must_change_password });
+      update({
+        ...ownAccount,
+        username,
+        email: address,
+        administrator,
+        must_change_password,
+      });
     }
   });
   const conflict = save.error instanceof ApiError && save.error.code === "version_conflict";
@@ -240,154 +260,165 @@ function Details({ user, resource }: { user: User; resource: Resource<User> }) {
   );
 }
 
-const zoneRoles = [
-  { value: "viewer", label: "Viewer: only reads" },
-  { value: "editor", label: "Editor: changes records" },
+const tenantRoleOptions = [
+  { value: "tenant_viewer", label: "Tenant viewer" },
+  { value: "tenant_editor", label: "Tenant editor" },
+  { value: "tenant_admin", label: "Tenant administrator" },
 ] as const;
 
-/** The name of a zone, as it is sent. */
-const nameOf = (typed: string) => raw(typed.trim().toLowerCase());
-
-function Permissions({ username }: { username: Untrusted }) {
+function UserTenantsSection({ user, onChanged }: { user: User; onChanged: () => void }) {
   const notify = useNotify();
-  const pages = usePages(`permissions/${keyOf(username)}`, (cursor, signal) =>
-    api.permissions(username, cursor, signal),
+  const tenantsPages = usePages("tenants-for-user", (cursor, signal) =>
+    api.listTenants(cursor, signal),
   );
-  const [zone, setZone] = useState("");
-  const [role, setRole] = useState<ZoneRole>("viewer");
-  const [empty, setEmpty] = useState(false);
-  useUnsaved(zone.trim() === "" ? undefined : `The access to ${plain(zone.trim())}`);
+  const memberships = user.tenants ?? [];
+  const memberSlugs = new Set(memberships.map((m) => m.slug));
+  const available = (tenantsPages.items ?? []).filter((t) => !memberSlugs.has(t.slug));
 
-  /** Whether the last change was of a zone that is not on the list. */
-  const [adding, setAdding] = useState(false);
-  const set = useAction(async (name: AnyText, next: ZoneRole, current: Permission | null) => {
-    setAdding(current === null);
-    await api.setPermission(username, name, next, current);
-    // Another one may have been typed since then.
-    if (current === null) setZone((typed) => (nameOf(typed) === raw(name) ? "" : typed));
+  const [selectedSlug, setSelectedSlug] = useState("");
+  const [role, setRole] = useState<TenantRole>("tenant_viewer");
+  const [missingSlug, setMissingSlug] = useState(false);
+
+  const addMember = useAction(async (slug: string, nextRole: TenantRole) => {
+    await api.setTenantMember(slug, user.username, nextRole, null);
+    setSelectedSlug("");
     notify(
       <>
-        <Data value={username} /> is now {next} in <Data value={name} />.
+        <Data value={user.username} /> added to tenant <code>{slug}</code> as {nextRole}.
       </>,
     );
-    pages.reload();
+    onChanged();
   });
-  const remove = useAction(async (permission: Permission) => {
-    await api.deletePermission(username, permission);
+
+  const changeRole = useAction(async (slug: string, nextRole: TenantRole) => {
+    const current = await api.getTenantMember(slug, user.username);
+    await api.setTenantMember(slug, user.username, nextRole, current);
     notify(
       <>
-        <Data value={username} /> no longer reaches <Data value={permission.zone} />.
+        Role of <Data value={user.username} /> in tenant <code>{slug}</code> changed to {nextRole}.
       </>,
     );
-    pages.reload();
+    onChanged();
   });
-  const readZones = pages.hasMore
-    ? "The list above may be old, and does not have every zone: read it before you try again."
-    : "The list above may be old: read it before you try again.";
-  const noZone = adding && set.error instanceof ApiError && set.error.code === "not_found";
-  const zoneProblem = empty
-    ? "Enter the name of a zone."
-    : noZone
-      ? "There is no zone with this name, or the account was deleted."
-      : undefined;
+
+  const removeMember = useAction(async (slug: string) => {
+    const current = await api.getTenantMember(slug, user.username);
+    await api.deleteTenantMember(slug, current);
+    notify(
+      <>
+        <Data value={user.username} /> removed from tenant <code>{slug}</code>.
+      </>,
+    );
+    onChanged();
+  });
+
+  const memberConflict = currentTenantMember(
+    addMember.error ?? changeRole.error ?? removeMember.error,
+  );
 
   return (
-    <section aria-labelledby="permissions">
-      <h2 id="permissions">Zones</h2>
-      <PagesView
-        what="permissions"
-        pages={pages}
-        empty={<p>This account reaches no zone yet. Give it one below.</p>}
+    <section aria-labelledby="user-tenants">
+      <h2 id="user-tenants">Tenants</h2>
+      {memberships.length === 0 ? (
+        <p>This account does not belong to any tenant yet.</p>
+      ) : (
+        <Table label="Tenant memberships" columns={["Tenant", "Name", "Role", "Actions"]}>
+          {memberships.map((m) => (
+            <Row key={m.slug}>
+              <HeaderCell className="code">
+                <Link to={tenantPath(m.slug)}>{m.slug}</Link>
+              </HeaderCell>
+              <Cell label="Name">
+                <Data value={m.name} />
+              </Cell>
+              <Cell label="Role">
+                <Badge tone="info">{m.role}</Badge>{" "}
+                <SelectField
+                  label={`Tenant role in ${m.slug}`}
+                  value={m.role}
+                  disabled={changeRole.pending || removeMember.pending}
+                  options={tenantRoleOptions}
+                  onChange={(value) => {
+                    changeRole.run(m.slug, value as TenantRole);
+                  }}
+                />
+              </Cell>
+              <Cell className="cell-actions">
+                <Button
+                  small
+                  aria-label={`Remove from tenant ${m.slug}`}
+                  onPress={() => {
+                    removeMember.run(m.slug);
+                  }}
+                >
+                  Remove
+                </Button>
+              </Cell>
+            </Row>
+          ))}
+        </Table>
+      )}
+      <ChangeError
+        title="Could not update tenant membership"
+        change={
+          addMember.error !== undefined
+            ? addMember
+            : changeRole.error !== undefined
+              ? changeRole
+              : removeMember
+        }
+        advice="Read the account again before retrying."
+        onRead={() => {
+          addMember.settle();
+          changeRole.settle();
+          removeMember.settle();
+          onChanged();
+        }}
       >
-        {(permissions) => (
-          <Table label="Permissions" columns={["Zone", "Role", "Actions"]}>
-            {permissions.map((permission) => {
-              const other = permission.role === "editor" ? "viewer" : "editor";
-              return (
-                <Row key={keyOf(permission.zone)}>
-                  <HeaderCell className="code">
-                    <Link to={zonePath(permission.zone)}>
-                      <Data value={permission.zone} />
-                    </Link>
-                  </HeaderCell>
-                  <Cell label="Role">{permission.role}</Cell>
-                  <Cell className="cell-actions">
-                    <Button
-                      small
-                      aria-label={`Make ${other} in ${plain(permission.zone)}`}
-                      onPress={() => {
-                        set.run(permission.zone, other, permission);
-                      }}
-                    >
-                      Make {other}
-                    </Button>
-                    <Button
-                      small
-                      aria-label={`Remove access to ${plain(permission.zone)}`}
-                      onPress={() => {
-                        remove.run(permission);
-                      }}
-                    >
-                      Remove
-                    </Button>
-                  </Cell>
-                </Row>
-              );
-            })}
-          </Table>
+        {memberConflict !== undefined && (
+          <p>
+            Current role on the server in <code>{memberConflict.tenant}</code>:{" "}
+            <strong>{memberConflict.role}</strong>.
+          </p>
         )}
-      </PagesView>
-      <ChangeError
-        title="Could not remove the access"
-        change={remove}
-        advice={readZones}
-        onRead={() => {
-          remove.settle();
-          pages.reload();
-        }}
-      />
-      <ChangeError
-        title="Could not change the access"
-        change={set}
-        known={zoneProblem !== undefined}
-        advice={readZones}
-        onRead={() => {
-          set.settle();
-          pages.reload();
-        }}
-      />
-      <form
-        noValidate
-        className="inline-form"
-        onSubmit={(e) => {
-          e.preventDefault();
-          const name = exact(nameOf(zone));
-          setEmpty(name === "");
-          if (name !== "") {
-            set.run(name, role, pages.items?.find((p) => raw(p.zone) === raw(name)) ?? null);
-          }
-        }}
-      >
-        <TextField
-          code
-          label="Give access to the zone"
-          placeholder="example.net"
-          value={zone}
-          onChange={setZone}
-          error={zoneProblem}
-        />
-        <SelectField
-          label="As"
-          value={role}
-          options={zoneRoles}
-          onChange={(value) => {
-            setRole(value as ZoneRole);
+      </ChangeError>
+      {available.length > 0 && (
+        <form
+          noValidate
+          className="inline-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const target = selectedSlug.trim();
+            setMissingSlug(target === "");
+            if (target !== "") addMember.run(target, role);
           }}
-        />
-        <Button type="submit" isPending={set.pending}>
-          Give access
-        </Button>
-      </form>
+        >
+          <SelectField
+            label="Add to tenant"
+            value={selectedSlug}
+            options={[
+              { value: "", label: "Select a tenant…" },
+              ...available.map((t) => ({ value: t.slug, label: `${t.slug} — ${plain(t.name)}` })),
+            ]}
+            onChange={(value) => {
+              setSelectedSlug(value);
+              if (missingSlug) setMissingSlug(false);
+            }}
+            error={missingSlug ? "Choose a tenant." : undefined}
+          />
+          <SelectField
+            label="Tenant role"
+            value={role}
+            options={tenantRoleOptions}
+            onChange={(value) => {
+              setRole(value as TenantRole);
+            }}
+          />
+          <Button type="submit" isPending={addMember.pending}>
+            Add to tenant
+          </Button>
+        </form>
+      )}
     </section>
   );
 }

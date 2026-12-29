@@ -52,7 +52,10 @@ function recordsAddress(zone: Untrusted, view: string): string {
 
 /** Named views of a zone, ordered by priority ascending and then name ascending (specs/017). */
 export function ViewsPage() {
-  const { zone, drafts, draftView, syncView, canEdit } = useZone();
+  const { zone, reload, drafts, draftView, syncView, canManageViews, canManageGroupsBinding } =
+    useZone();
+  const canEditViews = zone.kind === "primary" && canManageViews;
+  const canBindGroups = canEditViews && canManageGroupsBinding;
   const { status, refresh: refreshStatus } = useStatus();
   const notify = useNotify();
   const resource = useResource(`views/${keyOf(zone.name)}`, (signal) =>
@@ -75,6 +78,7 @@ export function ViewsPage() {
 
   const afterChange = () => {
     resource.reload();
+    reload();
     refreshStatus();
   };
 
@@ -88,7 +92,7 @@ export function ViewsPage() {
           view. Matching uses the query&rsquo;s source IP&mdash;usually the recursive resolver, not
           the end user.
         </p>
-        {canEdit && resource.data !== undefined && (
+        {canEditViews && resource.data !== undefined && (
           <Button
             look="primary"
             onPress={() => {
@@ -219,7 +223,7 @@ export function ViewsPage() {
                         >
                           Records
                         </Link>
-                        {canEdit && (
+                        {canEditViews && (
                           <>
                             <Button
                               small
@@ -254,7 +258,8 @@ export function ViewsPage() {
       {creating && (
         <ViewDialog
           zone={zone.name}
-          canEdit={canEdit}
+          canEdit={canEditViews}
+          canBindGroups={canBindGroups}
           onReload={afterChange}
           onClose={() => {
             setCreating(false);
@@ -276,7 +281,8 @@ export function ViewsPage() {
           key={keyOf(editingView.name)}
           zone={zone.name}
           view={editingView}
-          canEdit={canEdit}
+          canEdit={canEditViews}
+          canBindGroups={canBindGroups}
           onReload={afterChange}
           onClose={() => {
             setEditing(undefined);
@@ -298,7 +304,7 @@ export function ViewsPage() {
           title="Delete view"
           action="Delete view"
           failure="Could not delete the view"
-          allowed={canEdit}
+          allowed={canEditViews}
           onClose={() => {
             setDeleting(undefined);
           }}
@@ -396,12 +402,21 @@ interface ViewDialogProps {
   zone: Untrusted;
   view?: View;
   canEdit: boolean;
+  canBindGroups: boolean;
   onSaved: (view: View) => void;
   onReload: () => void;
   onClose: () => void;
 }
 
-function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDialogProps) {
+function ViewDialog({
+  zone,
+  view,
+  canEdit,
+  canBindGroups,
+  onSaved,
+  onReload,
+  onClose,
+}: ViewDialogProps) {
   const [base, setBase] = useState(view);
   const [pendingResync, setPendingResync] = useState(false);
   const [name, setName] = useState(base?.name ?? "");
@@ -409,9 +424,11 @@ function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDia
   const [localErrors, setLocalErrors] = useState<Record<string, string>>({});
 
   const groupsResource = useResource(
-    canEdit ? "record-groups-view-options" : "record-groups-view-options/readonly",
+    canBindGroups ? "record-groups-view-options" : "record-groups-view-options/readonly",
     (signal) =>
-      canEdit ? fetchRecordGroupOptions(signal) : Promise.resolve({ items: [], truncated: false }),
+      canBindGroups
+        ? fetchRecordGroupOptions(signal)
+        : Promise.resolve({ items: [], truncated: false }),
   );
 
   const editing = base !== undefined;
@@ -702,7 +719,7 @@ function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDia
                     <Button
                       small
                       aria-label={`Move up view group ${plain(g)}`}
-                      isDisabled={!canEdit || index === 0}
+                      isDisabled={!canBindGroups || index === 0}
                       onPress={() => {
                         const next = [...selectedGroups];
                         const prev = next[index - 1];
@@ -717,7 +734,7 @@ function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDia
                     <Button
                       small
                       aria-label={`Move down view group ${plain(g)}`}
-                      isDisabled={!canEdit || index === selectedGroups.length - 1}
+                      isDisabled={!canBindGroups || index === selectedGroups.length - 1}
                       onPress={() => {
                         const next = [...selectedGroups];
                         const after = next[index + 1];
@@ -732,7 +749,7 @@ function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDia
                     <Button
                       small
                       aria-label={`Remove view group ${plain(g)}`}
-                      isDisabled={!canEdit}
+                      isDisabled={!canBindGroups}
                       onPress={() => {
                         setSelectedGroups(selectedGroups.filter((item) => item !== g));
                       }}
@@ -744,7 +761,7 @@ function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDia
               ))}
             </ol>
           )}
-          {canEdit && selectedGroups.length < 32 && availableGroups.length > 0 && (
+          {canBindGroups && selectedGroups.length < 32 && availableGroups.length > 0 && (
             <div className="row">
               <SelectField
                 label="Add record group"
@@ -762,7 +779,7 @@ function ViewDialog({ zone, view, canEdit, onSaved, onReload, onClose }: ViewDia
               </Button>
             </div>
           )}
-          {canEdit && groupsResource.data?.truncated === true && (
+          {canBindGroups && groupsResource.data?.truncated === true && (
             <p className="field-hint">
               Showing the first {groupsResource.data.items.length} record groups. To attach another
               group to this view, open it under Record groups and use Linked zones.

@@ -5,11 +5,13 @@ import { isProblem } from "../../api/problem";
 import type { GroupInUseZoneRef, RecordGroup } from "../../api/types";
 import { useAction } from "../../hooks/useAction";
 import { useEdits } from "../../hooks/useEdits";
+import { usePages } from "../../hooks/usePages";
+import { useAccount } from "../../session/context";
 import { ChangeError } from "../../ui/Async";
 import { Button } from "../../ui/Button";
 import { Data } from "../../ui/Data";
 import { Dialog } from "../../ui/Dialog";
-import { Checkbox, TextField } from "../../ui/fields";
+import { Checkbox, SelectField, TextField } from "../../ui/fields";
 import { Notice } from "../../ui/Notice";
 import { useNotify } from "../../ui/notifications";
 import { useUnsaved, useUnsavedRegistry } from "../../ui/unsaved";
@@ -33,11 +35,40 @@ function valuesOf(group: RecordGroup): GroupSettingsValues {
 /** Administrator settings for a Record Group: metadata updates and deletion (specs/021). */
 export function GroupSettingsPage() {
   const { group, reload, replace, drop } = useRecordGroup();
+  const account = useAccount();
   const { forget } = useUnsavedRegistry();
   const navigate = useNavigate();
   const notify = useNotify();
   const [deleting, setDeleting] = useState(false);
   const [descError, setDescError] = useState<string>();
+  const [tenantId, setTenantId] = useState(() => group.tenant_id ?? "");
+  const [syncedTenantVersion, setSyncedTenantVersion] = useState(group.version);
+  if (syncedTenantVersion !== group.version) {
+    setSyncedTenantVersion(group.version);
+    setTenantId(group.tenant_id ?? "");
+  }
+
+  const allTenantsPages = usePages(
+    account.administrator ? "tenants-group-settings" : "tenants-group-settings/none",
+    (cursor, signal) =>
+      account.administrator
+        ? api.listTenants(cursor, signal)
+        : Promise.resolve({ items: [], next_cursor: null }),
+  );
+  const saveTenant = useAction(async () => {
+    const nextTenant = tenantId.trim() === "" ? null : tenantId.trim();
+    try {
+      replace(await api.updateRecordGroup(group, { tenant_id: nextTenant }));
+    } catch (error) {
+      if (mayBeDone(error)) drop();
+      throw error;
+    }
+    notify(
+      nextTenant === null
+        ? "Record group removed from tenant (now global)."
+        : `Record group assigned to tenant ${nextTenant}.`,
+    );
+  });
 
   const edits = useEdits(valuesOf(group), group);
   const { values, set, changes, isDisputed } = edits;
@@ -181,6 +212,54 @@ export function GroupSettingsPage() {
           </p>
         </form>
       </section>
+
+      {account.administrator && (
+        <section aria-labelledby="group-tenant">
+          <h2 id="group-tenant">Tenant assignment</h2>
+          <p>
+            Assign this record group to a tenant, or leave it unassigned as a global record group.
+          </p>
+          {allTenantsPages.loading ? (
+            <p className="loading" role="status">
+              Loading tenants…
+            </p>
+          ) : (
+            <SelectField
+              label="Tenant"
+              value={tenantId}
+              options={[
+                { value: "", label: "None (global record group)" },
+                ...(allTenantsPages.items ?? []).map((t) => ({
+                  value: t.slug,
+                  label: `${t.slug} — ${plain(t.name)}`,
+                })),
+              ]}
+              onChange={setTenantId}
+              error={fieldError(saveTenant.error, "tenant_id")}
+            />
+          )}
+          <ChangeError
+            title="Could not change tenant assignment"
+            change={saveTenant}
+            advice="Read the record group before trying again."
+            onRead={() => {
+              const latest = currentRecordGroup(saveTenant.error);
+              saveTenant.settle();
+              if (latest !== undefined) replace(latest);
+              else reload();
+            }}
+          />
+          <p>
+            <Button
+              isDisabled={tenantId === (group.tenant_id ?? "")}
+              isPending={saveTenant.pending}
+              onPress={saveTenant.run}
+            >
+              Save group tenant
+            </Button>
+          </p>
+        </section>
+      )}
 
       <section aria-labelledby="delete-group">
         <h2 id="delete-group">Delete record group</h2>

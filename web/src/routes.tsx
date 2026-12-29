@@ -23,6 +23,8 @@ import { PasswordPage } from "./pages/PasswordPage";
 import { QueriesPage } from "./pages/QueriesPage";
 import { ServersPage } from "./pages/ServersPage";
 import { SignOutPage } from "./pages/SignOutPage";
+import { TenantPage } from "./pages/TenantPage";
+import { TenantsPage } from "./pages/TenantsPage";
 import { UserPage } from "./pages/UserPage";
 import { UsersPage } from "./pages/UsersPage";
 import { DnssecPage } from "./pages/zone/DnssecPage";
@@ -66,8 +68,8 @@ export const routes: RouteObject[] = [
           contained(<PageError />, [
             page("", "account", <Navigate to="/zones" replace />),
             page("zones", "account", <ZonesPage />),
-            page("zones/new", "administrator", <NewZonePage />),
-            page("zones/new-reverse", "administrator", <NewReverseZonePage />),
+            page("zones/new", "tenant-admin", <NewZonePage />),
+            page("zones/new-reverse", "tenant-admin", <NewReverseZonePage />),
             {
               path: "zones/:zone",
               element: <ZoneLayout />,
@@ -92,10 +94,12 @@ export const routes: RouteObject[] = [
                   page("", "account", <GroupRecordsPage />),
                   page("zones", "account", <GroupZonesPage />),
                   page("history", "account", <GroupHistoryPage />),
-                  page("settings", "administrator", <GroupSettingsPage />),
+                  page("settings", "account", <GroupSettingsPage />),
                 ]),
               ],
             },
+            page("tenants", "tenant-member", <TenantsPage />),
+            page("tenants/:tenant", "tenant-member", <TenantPage />),
             page("account", "account", <AccountPage />),
             page("users", "administrator", <UsersPage />),
             page("users/:user", "administrator", <UserPage />),

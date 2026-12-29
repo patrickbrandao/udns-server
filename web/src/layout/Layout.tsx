@@ -35,7 +35,11 @@ export function Layout() {
         <nav aria-label="Main">
           <ul className="nav-list">
             {navItems
-              .filter((item) => !item.administrator || account.administrator)
+              .filter(
+                (item) =>
+                  (!item.administrator || account.administrator) &&
+                  (!item.visible || item.visible(account)),
+              )
               .map((item) => (
                 <li key={item.to}>
                   <NavLink to={item.to} className="nav-link">

@@ -1,16 +1,20 @@
 import { useState } from "react";
-import { Link, useNavigate } from "react-router";
+import { Link, useNavigate, useSearchParams } from "react-router";
 import { api, ApiError, fieldError } from "../api/client";
 import { isClassless, parseBlock, reverseZones } from "../dns/ip";
 import { contactName } from "../dns/mailbox";
 import { useAction } from "../hooks/useAction";
+import { usePages } from "../hooks/usePages";
+import { adminTenants } from "../layout/access";
 import { Page } from "../layout/Page";
+import { useAccount } from "../session/context";
 import { ChangeError } from "../ui/Async";
 import { Button } from "../ui/Button";
 import { Notice } from "../ui/Notice";
-import { TextField } from "../ui/fields";
+import { SelectField, TextField } from "../ui/fields";
 import { useNotify } from "../ui/notifications";
 import { useUnsaved } from "../ui/unsaved";
+import { plain } from "../untrusted";
 import { checkAuthority, splitNames } from "./authority";
 import { AuthorityFields } from "./AuthorityFields";
 import { zonePath } from "./zone/path";
@@ -23,8 +27,38 @@ function existingIn(error: unknown, sent: string[]): string[] {
 
 /** Creates the reverse zones that cover a block of addresses. */
 export function NewReverseZonePage() {
+  const account = useAccount();
   const navigate = useNavigate();
   const notify = useNotify();
+  const [params] = useSearchParams();
+  const initialTenantParam = (params.get("tenant") ?? "").trim().toLowerCase();
+  const myAdminTenants = adminTenants(account);
+  const allTenantsPages = usePages(
+    account.administrator ? "tenants-new-reverse" : "tenants-new-reverse/none",
+    (cursor, signal) =>
+      account.administrator
+        ? api.listTenants(cursor, signal)
+        : Promise.resolve({ items: [], next_cursor: null }),
+  );
+  const tenantOptions = account.administrator
+    ? [
+        { value: "", label: "None (global zone)" },
+        ...(allTenantsPages.items ?? []).map((t) => ({
+          value: t.slug,
+          label: `${t.slug} — ${plain(t.name)}`,
+        })),
+      ]
+    : myAdminTenants.map((t) => ({
+        value: t.slug,
+        label: `${t.slug} — ${plain(t.name)}`,
+      }));
+  const defaultTenant = account.administrator
+    ? initialTenantParam
+    : myAdminTenants.some((t) => t.slug === initialTenantParam)
+      ? initialTenantParam
+      : (myAdminTenants[0]?.slug ?? "");
+
+  const [tenantId, setTenantId] = useState(defaultTenant);
   const [text, setText] = useState("");
   const [nameservers, setNameservers] = useState("");
   const [contact, setContact] = useState("");
@@ -46,6 +80,7 @@ export function NewReverseZonePage() {
     try {
       await api.createZones({
         names: wanted,
+        ...(tenantId !== "" ? { tenant_id: tenantId } : {}),
         nameservers: splitNames(nameservers),
         contact: contactName(contact),
       });
@@ -88,6 +123,20 @@ export function NewReverseZonePage() {
           if (Object.keys(found).length === 0) create.run(create.unsure);
         }}
       >
+        {(tenantOptions.length > 1 || (!account.administrator && tenantOptions.length > 0)) && (
+          <SelectField
+            label="Tenant"
+            value={tenantId}
+            options={tenantOptions}
+            onChange={setTenantId}
+            error={problem("tenant_id")}
+            hint={
+              account.administrator
+                ? "Optional. Assign the created reverse zones to a tenant."
+                : "Reverse zones will belong to this tenant."
+            }
+          />
+        )}
         <TextField
           code
           label="Block of addresses"

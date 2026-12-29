@@ -90,7 +90,7 @@ describe("views page", () => {
   });
 
   it("validates fields, handles API 409/422 errors, creates, edits with 412 recovery, and deletes a view", async () => {
-    const { user, container } = await renderAs("editor", "/zones/example.net/views");
+    const { user, container } = await renderAs("admin", "/zones/example.net/views");
     await screen.findByRole("table", { name: "Named views" });
 
     // Open New view dialog and check client-side validations.
@@ -360,7 +360,7 @@ describe("views page", () => {
       return transport(path, init);
     });
 
-    const { user } = await renderAs("editor", "/zones/example.net/views");
+    const { user } = await renderAs("admin", "/zones/example.net/views");
     await user.click(await button("New view"));
     const dialog = await inDialog("New view");
     await paste(user, dialog.getByLabelText("Name"), "extra");
@@ -374,7 +374,7 @@ describe("views page", () => {
   });
 
   it("asks before discarding unsaved edits when closing New view dialog", async () => {
-    const { user } = await renderAs("editor", "/zones/example.net/views");
+    const { user } = await renderAs("admin", "/zones/example.net/views");
     await user.click(await button("New view"));
     const dialog = await inDialog("New view");
     await paste(user, dialog.getByLabelText("Name"), "draftview");
@@ -420,7 +420,7 @@ describe("views page", () => {
   });
 
   it("warns and discards pending drafts when deleting the view they belong to", async () => {
-    const { user, router } = await renderAs("editor", "/zones/example.net?view=internal");
+    const { user, router } = await renderAs("admin", "/zones/example.net?view=internal");
     await screen.findByText("192.0.2.99");
 
     // Create a pending change in internal view.
@@ -455,7 +455,7 @@ describe("views page", () => {
   });
 
   it("clears the mutual networks/countries error when typing either field, without hiding format errors", async () => {
-    const { user } = await renderAs("editor", "/zones/example.net/views");
+    const { user } = await renderAs("admin", "/zones/example.net/views");
     await screen.findByRole("table", { name: "Named views" });
     await user.click(await button("New view"));
     const dialog = await inDialog("New view");

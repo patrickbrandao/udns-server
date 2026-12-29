@@ -1,7 +1,7 @@
 import { Link, Outlet, useParams } from "react-router";
 import { api, ApiError } from "../../api/client";
 import { useResource } from "../../hooks/useResource";
-import { usePageHandle } from "../../layout/access";
+import { canSeeTenants, usePageHandle } from "../../layout/access";
 import { Page } from "../../layout/Page";
 import { useAccount } from "../../session/context";
 import { ResourceView } from "../../ui/Async";
@@ -12,6 +12,8 @@ import { Time } from "../../ui/Timestamp";
 import { useLost, useUnsaved } from "../../ui/unsaved";
 import { plain, raw } from "../../untrusted";
 import { LostNotice } from "../LostNotice";
+import { NotFoundPage } from "../NotFoundPage";
+import { tenantPath } from "../tenants/path";
 import { useDrafts } from "../zone/drafts";
 import { DraftList } from "../zone/ReviewDialog";
 import type { RecordGroupOutlet } from "./context";
@@ -31,7 +33,8 @@ export function RecordGroupLayout() {
 }
 
 function RecordGroupFrame({ name }: { name: string }) {
-  const { administrator } = useAccount();
+  const account = useAccount();
+  const { administrator } = account;
   const { path } = usePageHandle();
   const resource = useResource(`record-group/${name}`, (signal) =>
     api.getRecordGroup(name, signal),
@@ -53,7 +56,12 @@ function RecordGroupFrame({ name }: { name: string }) {
   );
 
   const gone = resource.error instanceof ApiError && resource.error.status === 404;
-  const lost = useLost(!gone);
+  const groupRole = resource.data?.role;
+  const canEdit = administrator || groupRole === "editor" || groupRole === "group_admin";
+  const canManage = administrator || groupRole === "group_admin";
+  const allowed =
+    !gone && (section.path !== "settings" || resource.data === undefined || canManage);
+  const lost = useLost(allowed);
 
   if (gone) {
     return (
@@ -85,19 +93,23 @@ function RecordGroupFrame({ name }: { name: string }) {
     );
   }
 
-  const visible = sections.filter((s) => !s.adminOnly || administrator);
-  const canEdit = administrator;
-  const canManage = administrator;
+  if (!allowed) {
+    return <NotFoundPage lost={lost} />;
+  }
+
+  const label =
+    resource.data === undefined && section.adminOnly && !administrator ? "" : section.label;
+  const visible = sections.filter((s) => !s.adminOnly || canManage);
 
   return (
     <Page
-      title={`${plain(name)} ${section.label}`}
+      title={label === "" ? plain(name) : `${plain(name)} ${label}`}
       heading={
         <>
           <span className="code">
             <Data value={name} />
           </span>{" "}
-          <span className="h1-section">{section.label}</span>
+          <span className="h1-section">{label}</span>
         </>
       }
     >
@@ -149,6 +161,26 @@ function RecordGroupFrame({ name }: { name: string }) {
                   <Time value={group.updated_at} />
                 </dd>
               </div>
+              {group.role !== undefined && (
+                <div>
+                  <dt>Your role</dt>
+                  <dd>{group.role}</dd>
+                </div>
+              )}
+              {group.tenant_id !== undefined &&
+                group.tenant_id !== null &&
+                group.tenant_id !== "" && (
+                  <div>
+                    <dt>Tenant</dt>
+                    <dd className="code">
+                      {canSeeTenants(account) ? (
+                        <Link to={tenantPath(group.tenant_id)}>{group.tenant_id}</Link>
+                      ) : (
+                        group.tenant_id
+                      )}
+                    </dd>
+                  </div>
+                )}
             </dl>
             {raw(group.description) !== raw("") && (
               <p className="muted">

@@ -50,6 +50,8 @@ const refusals = [
   // F18 Record Groups error flows.
   "409 POST /api/v1/record-groups",
   "409 DELETE /api/v1/record-groups/std-real",
+  // F19 Tenants error flows.
+  "409 DELETE /api/v1/tenants/real-tenant",
   "503 GET /api/v1/servers",
   // F4 query logging, debug mode, audit and access error flows.
   `412 PUT /api/v1/zones/${zone}/query-log`,
@@ -167,7 +169,7 @@ const rest = (page) => page.waitForTimeout(1000);
 /** Zones, new zone, reverse zone, settings (delete) and full admin menu visibility (no hidden screens). */
 async function zonesAndReverse({ page, ask, check, label }) {
   // All administrator screens are visible in the real product build (zero hidden screens).
-  for (const item of ["Record groups", "Accounts", "Servers", "Logs"]) {
+  for (const item of ["Record groups", "Tenants", "Accounts", "Servers", "Logs"]) {
     if (!(await page.getByRole("link", { name: item, exact: true }).isVisible())) {
       fail(`${label}: main menu hides "${item}" from administrator`);
     }
@@ -1336,9 +1338,8 @@ async function roleMatrixReal({ page, base, check, label }, { mine }) {
     fail(`${label} (editor on TSIG keys): missing New key`);
   }
   await goTo(page, `/zones/${zone}/views`, `${zone} Views`);
-  if (!(await button(page, "New view").isVisible())) {
-    fail(`${label} (editor on views): missing New view`);
-  }
+  // Under F19 (specs/022), plain editor does not hold manage_views by default.
+  await mustHide("editor on views", [/^(New view|Edit view |Delete view |Settings)$/]);
   await goTo(page, `/zones/${zone}/dnssec`, `${zone} DNSSEC`);
   await mustHide("editor on DNSSEC", [
     /^(Turn DNSSEC|Confirm |Change the |Cancel the key|Keep DNSSEC|Settings)/,
@@ -1551,6 +1552,51 @@ async function twoTabs({ browser, theme, width, base, check, label, mine, grace 
   }
 }
 
+/** F19 multi-tenancy and granular UserPage permissions matrix against the real Go server. */
+async function tenantsRealFlow({ page, check }) {
+  await rest(page);
+  await goTo(page, "/tenants", "Tenants");
+  await check(page, "tenants list");
+  await button(page, "New tenant").click();
+  const dialog = dialogOf(page, "New tenant");
+  await dialog.getByLabel("Slug", { exact: true }).fill("real-tenant");
+  await dialog.getByLabel("Name", { exact: true }).fill("Real Tenant");
+  await dialog.getByLabel("Max zones", { exact: true }).fill("2");
+  await dialog.getByLabel("Allowed zone suffixes", { exact: true }).fill("real-tenant.example");
+  await button(dialog, "Create tenant").click();
+  await page.getByRole("heading", { level: 1, name: "Tenant real-tenant", exact: true }).waitFor();
+  await settle(page);
+  await check(page, "tenant detail");
+
+  await page.getByLabel("Add existing account", { exact: true }).fill("grace");
+  await button(page, "Add tenant member").click();
+  await page.getByText(/grace is now tenant_viewer in tenant/).waitFor();
+
+  // Verify UserPage shows the 3 sections and Tenants membership.
+  await goTo(page, "/users/grace", "Account grace");
+  await page.getByRole("link", { name: "real-tenant", exact: true }).waitFor();
+  await button(page, `Configure ${zone}`).click();
+  const panel = page.getByRole("region", { name: `Configure ${zone}` });
+  await panel.waitFor();
+  await check(page, "user granular matrix");
+  await button(panel, "Close").click();
+
+  // Return to tenant, test 409 tenant_in_use and force-delete.
+  await goTo(page, "/tenants/real-tenant", "Tenant real-tenant");
+  await button(page, "Delete tenant…").click();
+  const delDialog = dialogOf(page, "Delete tenant");
+  await delDialog
+    .getByLabel("Type the tenant slug to confirm", { exact: true })
+    .fill("real-tenant");
+  await button(delDialog, "Delete tenant").click();
+  await delDialog.getByText("Could not delete the tenant").waitFor();
+  await check(page, "tenant in use error");
+  await delDialog.getByLabel("Force remove members and delete", { exact: true }).check();
+  await button(delDialog, "Delete tenant").click();
+  await page.getByRole("heading", { level: 1, name: "Tenants", exact: true }).waitFor();
+  await settle(page);
+}
+
 /** Runs the whole flow in a server of its own. */
 export async function realFlow(browser, prepared, theme, width) {
   const label = `real server (${theme}, ${width}px)`;
@@ -1579,6 +1625,7 @@ export async function realFlow(browser, prepared, theme, width) {
     await tsigKeysFlow(admin);
     await viewsFlow(admin);
     await recordGroupsFlow(admin);
+    await tenantsRealFlow(admin);
     await serversFlow(admin);
     await historyAndRestore(admin);
     await logsAndQueryLoggingFlow(admin);

@@ -17,6 +17,19 @@ export interface ZoneOutlet {
   discardDrafts: () => void;
   canEdit: boolean;
   canAdminister: boolean;
+  /** False when the caller has explicit named views only (`default_view_role === null`). */
+  hasDefaultView: boolean;
+  /** First accessible named view (used to redirect away from `@default` when `!hasDefaultView`). */
+  firstAllowedView: string;
+  canManageDnssec: boolean;
+  canManageViews: boolean;
+  canManageTransfers: boolean;
+  canManageTsig: boolean;
+  canManageGroupsBinding: boolean;
+  canManageGenerate: boolean;
+  canManageOptions: boolean;
+  /** Global Admin or `tenant_admin` of the zone's tenant (delete/clone). */
+  canManageZone: boolean;
 }
 
 export function useZone(): ZoneOutlet {

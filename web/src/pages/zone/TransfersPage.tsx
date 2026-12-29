@@ -726,7 +726,7 @@ function stateTone(state: TransferStatus["state"]): Tone {
 
 /** Zone transfers, SOA timer bounds (F16), and RFC 9432 catalog members (F15). */
 export function TransfersPage() {
-  const { zone, reload, replace, drop, canAdminister } = useZone();
+  const { zone, reload, replace, drop, hasDefaultView, canManageTransfers } = useZone();
   const notify = useNotify();
   const statusResource = useResource(`transfer-status/${keyOf(zone.name)}`, (signal) =>
     api.transferStatus(zone.name, signal),
@@ -735,9 +735,10 @@ export function TransfersPage() {
   const isSecondary = zone.kind === "secondary" || zone.kind === "secondary_catalog";
   const isCatalog = zone.kind === "catalog";
   const zoneDisabled = Boolean(zone.disabled);
-  const canNotify = !isSecondary && (canAdminister || zone.role === "editor");
-  const canResync = isSecondary && canAdminister;
-  const canManageCatalog = isCatalog && (canAdminister || zone.role === "editor");
+  const canNotify = !isSecondary && canManageTransfers;
+  const canResync = isSecondary && canManageTransfers;
+  const canManageCatalog =
+    isCatalog && (canManageTransfers || zone.role === "zone_admin" || zone.role === "editor");
 
   const [syncedVersion, setSyncedVersion] = useState(zone.version);
   const [draft, setDraft] = useState<TransferFormDraft>(() => draftFromConfig(zone.transfer));
@@ -758,7 +759,7 @@ export function TransfersPage() {
   };
 
   const currentSig = comparableDraft(draft);
-  const dirty = canAdminister && currentSig !== baselineSig;
+  const dirty = canManageTransfers && currentSig !== baselineSig;
 
   if (syncedVersion !== zone.version) {
     const serverDraft = draftFromConfig(zone.transfer);
@@ -967,7 +968,7 @@ export function TransfersPage() {
 
       <section aria-labelledby="transfer-config">
         <h2 id="transfer-config">Transfer configuration</h2>
-        {!canAdminister ? (
+        {!canManageTransfers ? (
           <TransferReadOnlySummary kind={zone.kind} config={transferConfig} />
         ) : (
           <form
@@ -1897,17 +1898,27 @@ export function TransfersPage() {
         )}
       </section>
 
-      {isCatalog && (
-        <CatalogMembersSection
-          key={keyOf(zone.name)}
-          zone={zone}
-          canManage={canManageCatalog}
-          onChanged={() => {
-            reload();
-            statusResource.reload();
-          }}
-        />
-      )}
+      {isCatalog &&
+        (hasDefaultView ? (
+          <CatalogMembersSection
+            key={keyOf(zone.name)}
+            zone={zone}
+            canManage={canManageCatalog}
+            onChanged={() => {
+              reload();
+              statusResource.reload();
+            }}
+          />
+        ) : (
+          <section aria-labelledby="catalog-members">
+            <h2 id="catalog-members">Catalog members</h2>
+            <Notice tone="info" title="Default view access required">
+              <p>
+                Viewing or managing catalog members requires access to the zone&apos;s default view.
+              </p>
+            </Notice>
+          </section>
+        ))}
     </div>
   );
 }

@@ -4,7 +4,10 @@ import { api, currentZone, fieldError, mayBeDone } from "../../api/client";
 import type { ImportZoneFormat, ImportZoneResult, Zone } from "../../api/types";
 import { useAction } from "../../hooks/useAction";
 import { useEdits } from "../../hooks/useEdits";
+import { usePages } from "../../hooks/usePages";
 import { useResource } from "../../hooks/useResource";
+import { effectiveViewRole } from "../../layout/access";
+import { useAccount } from "../../session/context";
 import { ChangeError } from "../../ui/Async";
 import { Badge } from "../../ui/Badge";
 import { Button } from "../../ui/Button";
@@ -16,7 +19,7 @@ import { Notice } from "../../ui/Notice";
 import { useNotify } from "../../ui/notifications";
 import { Time } from "../../ui/Timestamp";
 import { useUnsaved, useUnsavedRegistry } from "../../ui/unsaved";
-import { exact, plain, raw, type AnyText, type Untrusted } from "../../untrusted";
+import { exact, keyOf, plain, raw, type AnyText, type Untrusted } from "../../untrusted";
 import { GroupWarningsNotice } from "../groups/GroupWarningsNotice";
 import { fetchRecordGroupOptions, groupPath } from "../groups/path";
 import { useZone } from "./context";
@@ -140,7 +143,19 @@ function protocolOf(zone: Zone): ProtocolValues {
 
 /** What only administrators change in a zone: query logging, options, routing, import/export, and deletion. */
 export function SettingsPage() {
-  const { zone, reload, replace, drop } = useZone();
+  const {
+    zone,
+    reload,
+    replace,
+    drop,
+    hasDefaultView,
+    firstAllowedView,
+    canManageOptions,
+    canManageGroupsBinding,
+    canManageTransfers,
+    canManageZone,
+  } = useZone();
+  const account = useAccount();
   const { forget } = useUnsavedRegistry();
   const navigate = useNavigate();
   const notify = useNotify();
@@ -153,9 +168,44 @@ export function SettingsPage() {
   const [importOverwrite, setImportOverwrite] = useState(false);
   const [importResult, setImportResult] = useState<ImportZoneResult | null>(null);
   const [exportedText, setExportedText] = useState<string | null>(null);
+  const [importExportView, setImportExportView] = useState(() =>
+    hasDefaultView ? "" : firstAllowedView,
+  );
   const [cloneTarget, setCloneTarget] = useState("");
   const [groupToAdd, setGroupToAdd] = useState("");
   const [detachingGroup, setDetachingGroup] = useState<string>();
+  const [tenantId, setTenantId] = useState(() => zone.tenant_id ?? "");
+  const [syncedTenantVersion, setSyncedTenantVersion] = useState(zone.version);
+  if (syncedTenantVersion !== zone.version) {
+    setSyncedTenantVersion(zone.version);
+    setTenantId(zone.tenant_id ?? "");
+  }
+
+  const allTenantsPages = usePages(
+    account.administrator ? "tenants-zone-settings" : "tenants-zone-settings/none",
+    (cursor, signal) =>
+      account.administrator
+        ? api.listTenants(cursor, signal)
+        : Promise.resolve({ items: [], next_cursor: null }),
+  );
+  const viewsResource = useResource(`views/${keyOf(zone.name)}`, (signal) =>
+    api.listViews(zone.name, signal),
+  );
+  const namedViews = viewsResource.data?.items ?? [];
+  const effectiveTransferView =
+    !hasDefaultView && importExportView === "" ? firstAllowedView : importExportView;
+  const activeTransferViewInfo =
+    effectiveTransferView !== ""
+      ? namedViews.find((v) => v.name === effectiveTransferView)
+      : undefined;
+  const transferViewRole = effectiveViewRole(
+    zone,
+    effectiveTransferView,
+    activeTransferViewInfo?.role,
+  );
+  const canExportTargetView = hasDefaultView || effectiveTransferView !== "";
+  const canImportTargetView =
+    zone.kind === "primary" && (transferViewRole === "editor" || transferViewRole === "zone_admin");
 
   const routingEdits = useEdits(routingOf(zone), zone);
   const protocolEdits = useEdits(protocolOf(zone), zone);
@@ -188,7 +238,13 @@ export function SettingsPage() {
     setGroupValues("groupsJson", JSON.stringify(next));
   };
   const savedRecordGroups = new Set(zone.record_groups ?? []);
-  const groupsResource = useResource("record-groups-options", fetchRecordGroupOptions);
+  const groupsResource = useResource(
+    canManageGroupsBinding ? "record-groups-options" : "record-groups-options/none",
+    (signal) =>
+      canManageGroupsBinding
+        ? fetchRecordGroupOptions(signal)
+        : Promise.resolve({ items: [], truncated: false }),
+  );
   const availableGroupsToAdd = (groupsResource.data?.items ?? [])
     .map((g) => g.name)
     .filter((name) => !currentRecordGroups.includes(name));
@@ -395,11 +451,26 @@ export function SettingsPage() {
     groupEdits.settle(sent, recordGroupsOf(next));
     notify("Zone record groups saved.");
   });
+  const saveTenant = useAction(async () => {
+    const nextTenant = tenantId.trim() === "" ? null : tenantId.trim();
+    try {
+      replace(await api.setZoneOptions(zone, { tenant_id: nextTenant }));
+    } catch (error) {
+      if (mayBeDone(error)) drop();
+      throw error;
+    }
+    notify(
+      nextTenant === null
+        ? "Zone removed from tenant (now global)."
+        : `Zone assigned to tenant ${nextTenant}.`,
+    );
+  });
   const runImport = useAction(async (dryRun: boolean) => {
     const res = await api.importZone(
       zone.name,
       { format: importFormat, content: importContent, overwrite: importOverwrite },
       dryRun,
+      effectiveTransferView === "" ? undefined : effectiveTransferView,
     );
     setImportResult(res);
     if (dryRun) {
@@ -410,7 +481,11 @@ export function SettingsPage() {
     }
   });
   const runExport = useAction(async () => {
-    const text = await api.exportZone(zone.name);
+    const text = await api.exportZone(
+      zone.name,
+      undefined,
+      effectiveTransferView === "" ? undefined : effectiveTransferView,
+    );
     setExportedText(text);
     notify("Zone exported in BIND format.");
   });
@@ -590,7 +665,7 @@ export function SettingsPage() {
           </Button>
         </p>
       </section>
-      {isPrimary && !isAlias && (
+      {isPrimary && !isAlias && canManageOptions && canManageGroupsBinding && (
         <section aria-labelledby="zone-record-groups">
           <h2 id="zone-record-groups">Record groups</h2>
           <p>
@@ -685,23 +760,30 @@ export function SettingsPage() {
               Save or discard record group order changes before detaching.
             </p>
           )}
-          {currentRecordGroups.length < 32 && availableGroupsToAdd.length > 0 && (
-            <div className="row">
-              <SelectField
-                label="Add record group"
-                value={selectedGroupToAdd}
-                options={availableGroupsToAdd.map((g) => ({ value: g, label: g }))}
-                onChange={setGroupToAdd}
-              />
-              <Button
-                onPress={() => {
-                  if (selectedGroupToAdd === "") return;
-                  setCurrentRecordGroups([...currentRecordGroups, selectedGroupToAdd]);
-                }}
-              >
-                Add group
-              </Button>
-            </div>
+          {groupsResource.loading ? (
+            <p className="loading" role="status">
+              Loading available record groups…
+            </p>
+          ) : (
+            currentRecordGroups.length < 32 &&
+            availableGroupsToAdd.length > 0 && (
+              <div className="row">
+                <SelectField
+                  label="Add record group"
+                  value={selectedGroupToAdd}
+                  options={availableGroupsToAdd.map((g) => ({ value: g, label: g }))}
+                  onChange={setGroupToAdd}
+                />
+                <Button
+                  onPress={() => {
+                    if (selectedGroupToAdd === "") return;
+                    setCurrentRecordGroups([...currentRecordGroups, selectedGroupToAdd]);
+                  }}
+                >
+                  Add group
+                </Button>
+              </div>
+            )
           )}
           {groupsResource.data?.truncated === true && (
             <p className="field-hint">
@@ -1054,6 +1136,51 @@ export function SettingsPage() {
           </Button>
         </p>
       </section>
+      {account.administrator && (
+        <section aria-labelledby="zone-tenant">
+          <h2 id="zone-tenant">Tenant assignment</h2>
+          <p>
+            Assign this zone to a tenant to delegate management and enforce tenant quotas, or leave
+            it unassigned as a global zone.
+          </p>
+          {allTenantsPages.loading ? (
+            <p className="loading" role="status">
+              Loading tenants…
+            </p>
+          ) : (
+            <SelectField
+              label="Tenant"
+              value={tenantId}
+              options={[
+                { value: "", label: "None (global zone)" },
+                ...(allTenantsPages.items ?? []).map((t) => ({
+                  value: t.slug,
+                  label: `${t.slug} — ${plain(t.name)}`,
+                })),
+              ]}
+              onChange={setTenantId}
+              error={fieldError(saveTenant.error, "tenant_id")}
+            />
+          )}
+          <ChangeError
+            title="Could not change tenant assignment"
+            change={saveTenant}
+            advice="Read the zone before trying again."
+            onRead={() => {
+              readCurrent(saveTenant.error, saveTenant.settle);
+            }}
+          />
+          <p>
+            <Button
+              isDisabled={tenantId === (zone.tenant_id ?? "")}
+              isPending={saveTenant.pending}
+              onPress={saveTenant.run}
+            >
+              Save tenant
+            </Button>
+          </p>
+        </section>
+      )}
       <section aria-labelledby="zone-import-export">
         <h2 id="zone-import-export">Import, export and clone</h2>
         <p>
@@ -1061,26 +1188,47 @@ export function SettingsPage() {
             ? "Export this zone as a BIND zone file, clone it to a new zone, or import records."
             : "Export this zone as a BIND zone file or clone it to a new primary zone."}
         </p>
-        <ChangeError
-          title="Could not export zone"
-          change={runExport}
-          advice="Try exporting the zone again."
-        />
-        <p>
-          <Button isPending={runExport.pending} onPress={runExport.run}>
-            Export BIND zone file
-          </Button>
-        </p>
-        {exportedText !== null && (
-          <TextAreaField
-            label="Exported BIND zone file"
-            rows={8}
-            readOnly
-            value={exportedText}
-            onChange={() => undefined}
-          />
+        {viewsResource.loading ? (
+          <p className="loading" role="status">
+            Loading views…
+          </p>
+        ) : (
+          (namedViews.length > 0 || !hasDefaultView) && (
+            <SelectField
+              label="Target view for import and export"
+              value={effectiveTransferView}
+              options={[
+                ...(hasDefaultView ? [{ value: "", label: "Default" }] : []),
+                ...namedViews.map((v) => ({ value: v.name, label: v.name })),
+              ]}
+              onChange={setImportExportView}
+            />
+          )
         )}
-        {isPrimary && (
+        {canExportTargetView && (
+          <>
+            <ChangeError
+              title="Could not export zone"
+              change={runExport}
+              advice="Try exporting the zone again."
+            />
+            <p>
+              <Button isPending={runExport.pending} onPress={runExport.run}>
+                Export BIND zone file
+              </Button>
+            </p>
+            {exportedText !== null && (
+              <TextAreaField
+                label="Exported BIND zone file"
+                rows={8}
+                readOnly
+                value={exportedText}
+                onChange={() => undefined}
+              />
+            )}
+          </>
+        )}
+        {canImportTargetView && (
           <>
             <SelectField
               label="Import format"
@@ -1179,102 +1327,110 @@ export function SettingsPage() {
             )}
           </>
         )}
-        <TextField
-          code
-          label="Clone to new zone name"
-          placeholder="staging.example.net"
-          value={cloneTarget}
-          onChange={setCloneTarget}
-        />
-        <ChangeError
-          title="Could not clone zone"
-          change={runClone}
-          advice="Verify the target zone name and try again."
-        />
-        <p>
-          <Button
-            isPending={runClone.pending}
-            isDisabled={cloneTarget.trim() === ""}
-            onPress={runClone.run}
-          >
-            Clone zone
-          </Button>
-        </p>
-      </section>
-      <section aria-labelledby="zone-transfers">
-        <h2 id="zone-transfers">Zone transfers</h2>
-        <p>
-          Zone role: <code>{zone.kind}</code>.
-          {isSecondary
-            ? " Records are transferred from configured primary servers and are read-only locally."
-            : zone.kind === "catalog"
-              ? " Catalog zones are managed via catalog members. Outbound AXFR/IXFR/XoT/XoQ transfers are refused by default until allow_transfer rules are configured."
-              : " Outbound AXFR/IXFR/XoT/XoQ transfers are refused by default until allow_transfer rules are configured."}
-        </p>
-        {isSecondary ? (
+        {canManageZone && hasDefaultView && (
           <>
-            <ChangeError
-              title="Could not resynchronize zone"
-              change={triggerResync}
-              advice="Check the primary servers and try again."
+            <TextField
+              code
+              label="Clone to new zone name"
+              placeholder="staging.example.net"
+              value={cloneTarget}
+              onChange={setCloneTarget}
             />
-            {zoneDisabled && (
-              <p className="muted">This zone is disabled. Enable it before resynchronizing.</p>
-            )}
+            <ChangeError
+              title="Could not clone zone"
+              change={runClone}
+              advice="Verify the target zone name and try again."
+            />
             <p>
               <Button
-                isDisabled={zoneDisabled}
-                isPending={triggerResync.pending}
-                onPress={triggerResync.run}
+                isPending={runClone.pending}
+                isDisabled={cloneTarget.trim() === ""}
+                onPress={runClone.run}
               >
-                Resync now
-              </Button>
-            </p>
-          </>
-        ) : (
-          <>
-            <ChangeError
-              title="Could not send NOTIFY"
-              change={sendNotify}
-              advice="Check the NOTIFY targets and try again."
-            />
-            {notifyError !== undefined && (
-              <Notice tone="danger" alert title="Could not send NOTIFY">
-                <p>
-                  <Data sentence value={notifyError} />
-                </p>
-              </Notice>
-            )}
-            {zoneDisabled && (
-              <p className="muted">This zone is disabled. Enable it before sending NOTIFY.</p>
-            )}
-            <p>
-              <Button
-                isDisabled={zoneDisabled}
-                isPending={sendNotify.pending}
-                onPress={sendNotify.run}
-              >
-                Send NOTIFY
+                Clone zone
               </Button>
             </p>
           </>
         )}
       </section>
-      <section aria-labelledby="delete-zone">
-        <h2 id="delete-zone">Delete the zone</h2>
-        <p>
-          Every server stops answering for it, and its records, keys and history are lost. Creating
-          it again does not bring them back.
-        </p>
-        <Button
-          look="danger"
-          onPress={() => {
-            setDeleting(true);
-          }}
-        >
-          Delete zone…
-        </Button>
-      </section>
+      {canManageTransfers && (
+        <section aria-labelledby="zone-transfers">
+          <h2 id="zone-transfers">Zone transfers</h2>
+          <p>
+            Zone role: <code>{zone.kind}</code>.
+            {isSecondary
+              ? " Records are transferred from configured primary servers and are read-only locally."
+              : zone.kind === "catalog"
+                ? " Catalog zones are managed via catalog members. Outbound AXFR/IXFR/XoT/XoQ transfers are refused by default until allow_transfer rules are configured."
+                : " Outbound AXFR/IXFR/XoT/XoQ transfers are refused by default until allow_transfer rules are configured."}
+          </p>
+          {isSecondary ? (
+            <>
+              <ChangeError
+                title="Could not resynchronize zone"
+                change={triggerResync}
+                advice="Check the primary servers and try again."
+              />
+              {zoneDisabled && (
+                <p className="muted">This zone is disabled. Enable it before resynchronizing.</p>
+              )}
+              <p>
+                <Button
+                  isDisabled={zoneDisabled}
+                  isPending={triggerResync.pending}
+                  onPress={triggerResync.run}
+                >
+                  Resync now
+                </Button>
+              </p>
+            </>
+          ) : (
+            <>
+              <ChangeError
+                title="Could not send NOTIFY"
+                change={sendNotify}
+                advice="Check the NOTIFY targets and try again."
+              />
+              {notifyError !== undefined && (
+                <Notice tone="danger" alert title="Could not send NOTIFY">
+                  <p>
+                    <Data sentence value={notifyError} />
+                  </p>
+                </Notice>
+              )}
+              {zoneDisabled && (
+                <p className="muted">This zone is disabled. Enable it before sending NOTIFY.</p>
+              )}
+              <p>
+                <Button
+                  isDisabled={zoneDisabled}
+                  isPending={sendNotify.pending}
+                  onPress={sendNotify.run}
+                >
+                  Send NOTIFY
+                </Button>
+              </p>
+            </>
+          )}
+        </section>
+      )}
+      {canManageZone && (
+        <section aria-labelledby="delete-zone">
+          <h2 id="delete-zone">Delete the zone</h2>
+          <p>
+            Every server stops answering for it, and its records, keys and history are lost.
+            Creating it again does not bring them back.
+          </p>
+          <Button
+            look="danger"
+            onPress={() => {
+              setDeleting(true);
+            }}
+          >
+            Delete zone…
+          </Button>
+        </section>
+      )}
       {deleting && (
         <ConfirmDialog
           title="Delete zone"

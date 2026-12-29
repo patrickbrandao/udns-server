@@ -20,10 +20,14 @@ import type {
   GroupBatchRequest,
   GroupChange,
   GroupDetachRequest,
+  GroupPermission,
+  GroupPermissionInput,
+  GroupRole,
   GroupRRsetPutRequest,
   ImportZoneInput,
   NewBatch,
   NewCatalogMember,
+  NewTenant,
   NewToken,
   NewTsigKey,
   NewUser,
@@ -42,6 +46,11 @@ import type {
   Server,
   ServerSwitch,
   ServerSwitchChange,
+  Tenant,
+  TenantMember,
+  TenantMemberInput,
+  TenantRole,
+  TenantUpdate,
   Token,
   TsigKey,
   User,
@@ -152,6 +161,42 @@ export function currentRecordGroup(error: unknown): RecordGroup | undefined {
   }
   const { current } = error.problem;
   return shapes.isRecordGroup(current) ? current : undefined;
+}
+
+/** The tenant as it is now, when a change of it was refused because it is not as it was read. */
+export function currentTenant(error: unknown): Tenant | undefined {
+  if (!(error instanceof ApiError) || !isProblem(error.problem, "version_conflict")) {
+    return undefined;
+  }
+  const { current } = error.problem;
+  return shapes.isTenant(current) ? current : undefined;
+}
+
+/** The tenant membership as it is now, when a change of it was refused because it is not as it was read. */
+export function currentTenantMember(error: unknown): TenantMember | undefined {
+  if (!(error instanceof ApiError) || !isProblem(error.problem, "version_conflict")) {
+    return undefined;
+  }
+  const { current } = error.problem;
+  return shapes.isTenantMember(current) ? current : undefined;
+}
+
+/** The zone permission as it is now, when a change of it was refused because it is not as it was read. */
+export function currentPermission(error: unknown): Permission | undefined {
+  if (!(error instanceof ApiError) || !isProblem(error.problem, "version_conflict")) {
+    return undefined;
+  }
+  const { current } = error.problem;
+  return shapes.isPermission(current) ? current : undefined;
+}
+
+/** The record group permission as it is now, when a change of it was refused because it is not as it was read. */
+export function currentGroupPermission(error: unknown): GroupPermission | undefined {
+  if (!(error instanceof ApiError) || !isProblem(error.problem, "version_conflict")) {
+    return undefined;
+  }
+  const { current } = error.problem;
+  return shapes.isGroupPermission(current) ? current : undefined;
 }
 
 /** Message of the first error of a 422 about the given field. */
@@ -557,6 +602,7 @@ export interface QueryExportFilter {
 const zonePath = (zone: AnyText) => `/zones/${addressPart(zone)}`;
 const groupPath = (group: AnyText) => `/record-groups/${addressPart(group)}`;
 const userPath = (username: AnyText) => `/users/${addressPart(username)}`;
+const tenantPath = (slug: AnyText) => `/tenants/${addressPart(slug)}`;
 
 /** Every operation of the interface, by route of specs/009. */
 export const api = {
@@ -758,17 +804,33 @@ export const api = {
     }),
 
   /** `name` is a whole one, or "" for every name. */
-  history: (zone: AnyText, name: string, cursor: string | null, signal: AbortSignal) =>
-    call(shapes.isBatches, "GET", query(`${zonePath(zone)}/history`, { name, cursor }), { signal }),
-  planRestore: (zone: AnyText, target: RestoreTarget, signal: AbortSignal) =>
-    call(shapes.isEditResult, "POST", `${zonePath(zone)}/restore?dry_run=true`, {
-      body: target,
+  history: (
+    zone: AnyText,
+    name: string,
+    cursor: string | null,
+    signal: AbortSignal,
+    view?: string,
+  ) =>
+    call(shapes.isBatches, "GET", query(`${zonePath(zone)}/history`, { name, cursor, view }), {
       signal,
-      harmless: true,
     }),
+  planRestore: (zone: AnyText, target: RestoreTarget, signal: AbortSignal, view?: string) =>
+    call(
+      shapes.isEditResult,
+      "POST",
+      query(`${zonePath(zone)}/restore`, { dry_run: "true", view }),
+      {
+        body: target,
+        signal,
+        harmless: true,
+      },
+    ),
   /** `version` is the `content_version` of the plan. */
-  restore: (zone: AnyText, target: RestoreTarget, version: string) =>
-    call(shapes.isEditResult, "POST", `${zonePath(zone)}/restore`, { body: target, version }),
+  restore: (zone: AnyText, target: RestoreTarget, version: string, view?: string) =>
+    call(shapes.isEditResult, "POST", query(`${zonePath(zone)}/restore`, { view }), {
+      body: target,
+      version,
+    }),
 
   dnssec: (zone: AnyText, signal: AbortSignal) =>
     call(shapes.isDnssec, "GET", `${zonePath(zone)}/dnssec`, { signal }),
@@ -790,15 +852,15 @@ export const api = {
       body: change,
       version: zone.version,
     }),
-  importZone: (zone: AnyText, body: ImportZoneInput, dryRun = false) =>
+  importZone: (zone: AnyText, body: ImportZoneInput, dryRun = false, view?: string) =>
     call(
       shapes.isImportZoneResult,
       "POST",
-      query(`${zonePath(zone)}/import`, { dry_run: dryRun ? "true" : undefined }),
+      query(`${zonePath(zone)}/import`, { dry_run: dryRun ? "true" : undefined, view }),
       { body, harmless: dryRun },
     ),
-  exportZone: (zone: AnyText, signal?: AbortSignal) =>
-    callText(`${zonePath(zone)}/export`, "text/plain", signal),
+  exportZone: (zone: AnyText, signal?: AbortSignal, view?: string) =>
+    callText(query(`${zonePath(zone)}/export`, { view }), "text/plain", signal),
   cloneZone: (zone: AnyText, target: Sent) =>
     call(shapes.isZone, "POST", `${zonePath(zone)}/clone`, {
       body: { target } satisfies CloneZoneInput,
@@ -861,10 +923,22 @@ export const api = {
     call(shapes.isPermissions, "GET", query(`${userPath(username)}/permissions`, { cursor }), {
       signal,
     }),
+  getPermission: (username: AnyText, zone: AnyText, signal?: AbortSignal) =>
+    call(
+      shapes.isPermission,
+      "GET",
+      `${userPath(username)}/permissions/${addressPart(zone)}`,
+      signal ? { signal } : {},
+    ),
   /** `current` is the permission being replaced, or null for a new one. */
-  setPermission: (username: AnyText, zone: AnyText, role: ZoneRole, current: Permission | null) =>
+  setPermission: (
+    username: AnyText,
+    zone: AnyText,
+    input: ZoneRole | PermissionInput,
+    current: Permission | null,
+  ) =>
     call(shapes.isPermission, "PUT", `${userPath(username)}/permissions/${addressPart(zone)}`, {
-      body: { role } satisfies PermissionInput,
+      body: (typeof input === "string" ? { role: input } : input) satisfies PermissionInput,
       version: current?.version ?? null,
     }),
   deletePermission: (username: AnyText, permission: Permission) =>
@@ -873,6 +947,89 @@ export const api = {
       "DELETE",
       `${userPath(username)}/permissions/${addressPart(permission.zone)}`,
       { version: permission.version },
+    ),
+
+  listGroupPermissions: (username: AnyText, cursor: string | null, signal: AbortSignal) =>
+    call(
+      shapes.isGroupPermissions,
+      "GET",
+      query(`${userPath(username)}/group-permissions`, { cursor }),
+      { signal },
+    ),
+  getGroupPermission: (username: AnyText, group: AnyText, signal?: AbortSignal) =>
+    call(
+      shapes.isGroupPermission,
+      "GET",
+      `${userPath(username)}/group-permissions/${addressPart(group)}`,
+      signal ? { signal } : {},
+    ),
+  setGroupPermission: (
+    username: AnyText,
+    group: AnyText,
+    role: GroupRole,
+    current: GroupPermission | null,
+  ) =>
+    call(
+      shapes.isGroupPermission,
+      "PUT",
+      `${userPath(username)}/group-permissions/${addressPart(group)}`,
+      {
+        body: { role } satisfies GroupPermissionInput,
+        version: current?.version ?? null,
+      },
+    ),
+  deleteGroupPermission: (username: AnyText, permission: GroupPermission) =>
+    call(
+      shapes.isNothing,
+      "DELETE",
+      `${userPath(username)}/group-permissions/${addressPart(permission.group)}`,
+      { version: permission.version },
+    ),
+
+  listTenants: (cursor: string | null, signal: AbortSignal) =>
+    call(shapes.isTenants, "GET", query("/tenants", { cursor }), { signal }),
+  createTenant: (tenant: NewTenant) => call(shapes.isTenant, "POST", "/tenants", { body: tenant }),
+  getTenant: (slug: AnyText, signal: AbortSignal) =>
+    call(shapes.isTenant, "GET", tenantPath(slug), { signal }),
+  updateTenant: (tenant: Tenant, change: TenantUpdate) =>
+    call(shapes.isTenant, "PUT", tenantPath(tenant.slug), {
+      body: change,
+      version: tenant.version,
+    }),
+  deleteTenant: (tenant: Tenant, force = false) =>
+    call(
+      shapes.isNothing,
+      "DELETE",
+      query(tenantPath(tenant.slug), { force: force ? "true" : undefined }),
+      { version: tenant.version },
+    ),
+  listTenantMembers: (slug: AnyText, cursor: string | null, signal: AbortSignal) =>
+    call(shapes.isTenantMembers, "GET", query(`${tenantPath(slug)}/members`, { cursor }), {
+      signal,
+    }),
+  getTenantMember: (slug: AnyText, username: AnyText, signal?: AbortSignal) =>
+    call(
+      shapes.isTenantMember,
+      "GET",
+      `${tenantPath(slug)}/members/${addressPart(username)}`,
+      signal ? { signal } : {},
+    ),
+  setTenantMember: (
+    slug: AnyText,
+    username: AnyText,
+    role: TenantRole,
+    current: TenantMember | null,
+  ) =>
+    call(shapes.isTenantMember, "PUT", `${tenantPath(slug)}/members/${addressPart(username)}`, {
+      body: { role } satisfies TenantMemberInput,
+      version: current?.version ?? null,
+    }),
+  deleteTenantMember: (slug: AnyText, member: TenantMember) =>
+    call(
+      shapes.isNothing,
+      "DELETE",
+      `${tenantPath(slug)}/members/${addressPart(member.username)}`,
+      { version: member.version },
     ),
 
   servers: (cursor: string | null, signal: AbortSignal) =>

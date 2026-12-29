@@ -5,6 +5,7 @@ import type { GroupZoneLink, Zone } from "../../api/types";
 import { unsureOf, useAction } from "../../hooks/useAction";
 import { usePages } from "../../hooks/usePages";
 import { useResource } from "../../hooks/useResource";
+import { zoneCapabilities } from "../../layout/access";
 import { useAccount } from "../../session/context";
 import { ChangeError, LoadError, PagesView } from "../../ui/Async";
 import { Badge } from "../../ui/Badge";
@@ -12,7 +13,6 @@ import { Button } from "../../ui/Button";
 import { Data } from "../../ui/Data";
 import { Dialog } from "../../ui/Dialog";
 import { Checkbox, TextField } from "../../ui/fields";
-import { Notice } from "../../ui/Notice";
 import { useNotify } from "../../ui/notifications";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { useUnsaved } from "../../ui/unsaved";
@@ -39,7 +39,7 @@ async function fetchEditablePrimaryZones(signal: AbortSignal): Promise<Zone[]> {
       if (
         z.kind === "primary" &&
         (z.alias_of === null || z.alias_of === undefined) &&
-        (z.role === "editor" || z.role === "administrator")
+        zoneCapabilities(z).manage_groups_binding
       ) {
         found.push(z);
       }
@@ -82,10 +82,6 @@ export function GroupZonesPage() {
     (item) =>
       selected.has(linkKey(item)) && (administrator || editableZoneKeys.has(keyOf(item.zone))),
   );
-  const hiddenCount =
-    pages.items !== undefined && !pages.hasMore
-      ? Math.max(0, group.zone_count - pages.items.length)
-      : 0;
 
   const afterChange = () => {
     setSelected(new Set());
@@ -128,16 +124,6 @@ export function GroupZonesPage() {
           </Button>
         )}
       </div>
-
-      {hiddenCount > 0 && (
-        <Notice tone="info" title="Additional linked zones outside your scope">
-          <p>
-            This group is attached to {group.zone_count} total{" "}
-            {group.zone_count === 1 ? "zone or view" : "zones or views"} ({visibleItems.length}{" "}
-            visible to your account, {hiddenCount} in zones you cannot see).
-          </p>
-        </Notice>
-      )}
 
       {canAttach && chosen.length > 0 && (
         <div className="selection" role="group" aria-label="Selected linked zones">
@@ -339,7 +325,7 @@ function AttachZonesDialog({
         (z) =>
           z.kind === "primary" &&
           (z.alias_of === null || z.alias_of === undefined) &&
-          (administrator || z.role === "editor" || z.role === "administrator"),
+          (administrator || zoneCapabilities(z).manage_groups_binding),
       ),
     [zonePages.items, administrator],
   );

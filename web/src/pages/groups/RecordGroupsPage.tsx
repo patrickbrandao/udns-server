@@ -5,6 +5,7 @@ import { isProblem } from "../../api/problem";
 import type { RecordGroup } from "../../api/types";
 import { unsureOf, useAction } from "../../hooks/useAction";
 import { usePages } from "../../hooks/usePages";
+import { adminTenants, isTenantAdmin } from "../../layout/access";
 import { Page } from "../../layout/Page";
 import { useAccount } from "../../session/context";
 import { ChangeError, PagesView } from "../../ui/Async";
@@ -12,21 +13,22 @@ import { Badge } from "../../ui/Badge";
 import { Button } from "../../ui/Button";
 import { Data } from "../../ui/Data";
 import { Dialog } from "../../ui/Dialog";
-import { Checkbox, TextField } from "../../ui/fields";
+import { Checkbox, SelectField, TextField } from "../../ui/fields";
 import { Notice } from "../../ui/Notice";
 import { useNotify } from "../../ui/notifications";
 import { SearchField } from "../../ui/SearchField";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { Time } from "../../ui/Timestamp";
 import { useUnsaved } from "../../ui/unsaved";
-import { keyOf, raw } from "../../untrusted";
+import { keyOf, plain, raw } from "../../untrusted";
 import { groupPath } from "./path";
 
 const validGroupName = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 
 /** Reusable Record Groups visible to the account, with search and creation (specs/021). */
 export function RecordGroupsPage() {
-  const { administrator } = useAccount();
+  const account = useAccount();
+  const canCreate = account.administrator || isTenantAdmin(account);
   const navigate = useNavigate();
   const notify = useNotify();
   const [params] = useSearchParams();
@@ -43,7 +45,7 @@ export function RecordGroupsPage() {
     <Page
       title="Record groups"
       actions={
-        administrator && (
+        canCreate && (
           <Button
             look="primary"
             onPress={() => {
@@ -84,7 +86,7 @@ export function RecordGroupsPage() {
                 </code>
                 .
               </p>
-            ) : administrator ? (
+            ) : canCreate ? (
               <p>There are no record groups yet. Create one to share records across zones.</p>
             ) : (
               <p>There are no record groups yet.</p>
@@ -112,6 +114,20 @@ export function RecordGroupsPage() {
                       <>
                         {" "}
                         <Badge tone="info">Allow apex NS</Badge>
+                      </>
+                    )}
+                    {group.tenant_id !== undefined &&
+                      group.tenant_id !== null &&
+                      group.tenant_id !== "" && (
+                        <>
+                          {" "}
+                          <Badge tone="info">{group.tenant_id}</Badge>
+                        </>
+                      )}
+                    {group.role !== undefined && (
+                      <>
+                        {" "}
+                        <Badge tone="neutral">{group.role}</Badge>
                       </>
                     )}
                   </HeaderCell>
@@ -172,6 +188,30 @@ interface NewRecordGroupDialogProps {
 }
 
 function NewRecordGroupDialog({ onCreated, onReload, onClose }: NewRecordGroupDialogProps) {
+  const account = useAccount();
+  const myAdminTenants = adminTenants(account);
+  const allTenantsPages = usePages(
+    account.administrator ? "tenants-new-group" : "tenants-new-group/none",
+    (cursor, signal) =>
+      account.administrator
+        ? api.listTenants(cursor, signal)
+        : Promise.resolve({ items: [], next_cursor: null }),
+  );
+  const tenantOptions = account.administrator
+    ? [
+        { value: "", label: "None (global record group)" },
+        ...(allTenantsPages.items ?? []).map((t) => ({
+          value: t.slug,
+          label: `${t.slug} — ${plain(t.name)}`,
+        })),
+      ]
+    : myAdminTenants.map((t) => ({
+        value: t.slug,
+        label: `${t.slug} — ${plain(t.name)}`,
+      }));
+  const [tenantId, setTenantId] = useState(() =>
+    account.administrator ? "" : (myAdminTenants[0]?.slug ?? ""),
+  );
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [allowApexNS, setAllowApexNS] = useState(false);
@@ -188,6 +228,7 @@ function NewRecordGroupDialog({ onCreated, onReload, onClose }: NewRecordGroupDi
         description: description.trim(),
         allow_apex_ns: allowApexNS,
         disabled,
+        ...(tenantId !== "" ? { tenant_id: tenantId } : {}),
       }),
       onReload,
     );
@@ -240,6 +281,20 @@ function NewRecordGroupDialog({ onCreated, onReload, onClose }: NewRecordGroupDi
           create.run();
         }}
       >
+        {(tenantOptions.length > 1 || (!account.administrator && tenantOptions.length > 0)) && (
+          <SelectField
+            label="Tenant"
+            value={tenantId}
+            options={tenantOptions}
+            onChange={setTenantId}
+            error={fieldError(create.error, "tenant_id")}
+            hint={
+              account.administrator
+                ? "Optional. Assign this record group to a tenant."
+                : "New record groups belong to this tenant."
+            }
+          />
+        )}
         <TextField
           code
           autoFocus

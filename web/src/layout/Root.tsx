@@ -7,7 +7,7 @@ import { pageTarget, useFocusKeeper } from "../ui/focus";
 import { NotifyProvider } from "../ui/NotifyProvider";
 import { UnsavedProvider } from "../ui/UnsavedProvider";
 import { AccountWait } from "./AccountWait";
-import { useIsGuarded, usePageHandle } from "./access";
+import { accountMayOpen, useIsGuarded, usePageHandle } from "./access";
 import { useExtras } from "./extras";
 import { Notices } from "./Notices";
 import { StatusSlotContext } from "./status";
@@ -24,11 +24,11 @@ function Guard() {
   const { pathname, search } = useLocation();
   // The pages for any account are about the session itself, and know what to do without one.
   if (guarded || access === "anyone" || access === "account") return <Outlet />;
-  if (access === "administrator") {
+  if (access === "administrator" || access === "tenant-member" || access === "tenant-admin") {
     if (account === undefined) return <AccountWait />;
     if (account === null)
       return <Navigate to="/login" replace state={{ from: pathname + search }} />;
-    if (account.administrator) return <Outlet />;
+    if (accountMayOpen(access, account)) return <Outlet />;
   }
   return (
     <main id="main" tabIndex={-1} className="site-main">

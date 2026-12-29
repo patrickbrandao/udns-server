@@ -21,6 +21,7 @@ const codes = new Set(
     "item action inactive_reason origin ip method field algorithm",
     "dnssec denial next_denial next_step allowed_actions use digest dnskey record",
     "record_groups source_group merged_from group view",
+    "slug tenant tenant_id views_mode default_view_role accessible_views capabilities",
   ].flatMap((names) => names.split(" ")),
 );
 
@@ -121,6 +122,8 @@ describe("data is shown as text, never as HTML", () => {
     ["/record-groups/std-site-01/history", 6],
     ["/record-groups/std-site-01/settings", 1],
     ["/account", 2],
+    ["/tenants", 4],
+    ["/tenants/acme", 4],
     ["/users", 8],
     ["/users/editor", 4],
     ["/servers", 8],

@@ -1002,6 +1002,53 @@ async function recordGroups({ context, base, check, label }) {
   await heading(page, "Record groups");
 }
 
+async function tenantsAndMatrix({ context, base, check, label }) {
+  const page = await openAs(context, base, "admin", "/tenants", label);
+  await check(page, "tenants list");
+
+  await button(page, "New tenant").click();
+  const newDialog = dialogOf(page, "New tenant");
+  await newDialog.getByLabel("Slug", { exact: true }).fill("delta");
+  await newDialog.getByLabel("Name", { exact: true }).fill("Delta Hosting");
+  await newDialog.getByLabel("Max zones", { exact: true }).fill("4");
+  await newDialog.getByLabel("Allowed zone suffixes", { exact: true }).fill("delta.example");
+  await check(page, "new tenant dialog");
+  await button(newDialog, "Create tenant").click();
+  await heading(page, "Tenant delta");
+  await check(page, "tenant detail");
+
+  await page.getByLabel("Add existing account", { exact: true }).fill("viewer");
+  await button(page, "Add tenant member").click();
+  await page.getByText(/viewer is now tenant_viewer in tenant/).waitFor();
+  await button(page, "Permissions for viewer").click();
+  const permDialog = page.getByRole("dialog");
+  await permDialog.waitFor();
+  await check(page, "member permissions dialog");
+  await button(permDialog, "Done").click();
+
+  await button(page, "Delete tenant…").click();
+  const delDialog = dialogOf(page, "Delete tenant");
+  await delDialog.getByLabel("Type the tenant slug to confirm", { exact: true }).fill("delta");
+  await button(delDialog, "Delete tenant").click();
+  await delDialog.getByText("Could not delete the tenant").waitFor();
+  await check(page, "tenant in use error");
+  await delDialog.getByLabel("Force remove members and delete", { exact: true }).check();
+  await button(delDialog, "Delete tenant").click();
+  await heading(page, "Tenants");
+
+  // UserPage 3-section granular permissions matrix.
+  await goTo(page, "/users/editor", "Account editor");
+  await button(page, "Configure example.net").click();
+  const panel = page.getByRole("region", { name: "Configure example.net" });
+  await panel.waitFor();
+  await panel.getByLabel("Specific views", { exact: true }).check();
+  await panel.getByLabel("Default view role", { exact: true }).selectOption("viewer");
+  await panel.getByLabel("Manage views", { exact: true }).check();
+  await check(page, "granular zone permissions matrix");
+  await button(panel, "Save permissions").click();
+  await page.getByText(/Granular permissions for editor in example\.net saved\./).waitFor();
+}
+
 export const flows = {
   "sign-in and password": signInAndPassword,
   zones,
@@ -1010,6 +1057,7 @@ export const flows = {
   DNSSEC: dnssec,
   transfers,
   "record groups": recordGroups,
+  "tenants and permissions matrix": tenantsAndMatrix,
   history,
   accounts,
   "tokens and TSIG keys": tokensAndKeys,

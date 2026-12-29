@@ -17,6 +17,8 @@ import { FindingList } from "./ReviewDialog";
 interface RestoreDialogProps {
   target: RestoreTarget;
   batch: Batch;
+  view?: string | undefined;
+  canEdit?: boolean;
   onRestored: () => void;
   onClose: () => void;
 }
@@ -37,15 +39,24 @@ function targetKey(target: RestoreTarget): string {
 }
 
 /** Shows what a restoration changes before it is done. It is only for who edits: the API too. */
-export function RestoreDialog({ target, batch, onRestored, onClose }: RestoreDialogProps) {
-  const { zone, canEdit } = useZone();
-  const plan = useResource(`restore/${keyOf(zone.name)}/${targetKey(target)}`, (signal) =>
-    api.planRestore(zone.name, target, signal),
+export function RestoreDialog({
+  target,
+  batch,
+  view,
+  canEdit: canEditProp,
+  onRestored,
+  onClose,
+}: RestoreDialogProps) {
+  const { zone, canEdit: zoneCanEdit } = useZone();
+  const canEdit = canEditProp ?? zoneCanEdit;
+  const plan = useResource(
+    `restore/${keyOf(zone.name)}/${keyOf(view ?? "")}/${targetKey(target)}`,
+    (signal) => api.planRestore(zone.name, target, signal, view),
   );
   const version = plan.data?.content_version;
   const restore = useAction(async () => {
     if (version === undefined) return;
-    await api.restore(zone.name, target, version);
+    await api.restore(zone.name, target, version, view);
     onRestored();
   });
   const changes = plan.data?.changes ?? [];

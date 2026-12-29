@@ -22,7 +22,11 @@ export function renderAt(path: string) {
 }
 
 /** Renders the whole interface at the given address, with a simulated account signed in. */
-export async function renderAs(username: "admin" | "editor" | "viewer" | "newcomer", path: string) {
+export async function renderAs(
+  username:
+    "admin" | "editor" | "viewer" | "newcomer" | "acme-admin" | "acme-viewer" | (string & {}),
+  path: string,
+) {
   await api.login(username, simulatedPassword);
   const result = renderAt(path);
   await screen.findByRole("heading", { level: 1 });

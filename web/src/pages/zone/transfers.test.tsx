@@ -11,7 +11,7 @@ const button = (name: string | RegExp) => screen.findByRole("button", { name });
 const inDialog = async (name: string) => within(await screen.findByRole("dialog", { name }));
 
 describe("transfers page", () => {
-  it("enforces RBAC on primary zone transfers: viewer read-only, editor NOTIFY only, admin full edit", async () => {
+  it("enforces RBAC on primary zone transfers: viewer & plain editor read-only, manage_transfers & admin full edit", async () => {
     // Viewer sees status + read-only summary, no NOTIFY or config form.
     const viewer = await renderAs("viewer", "/zones/example.net/transfers");
     expect(
@@ -23,12 +23,38 @@ describe("transfers page", () => {
     expect(await seriousViolations(viewer.container)).toEqual([]);
     viewer.unmount();
 
-    // Editor can send NOTIFY, sees read-only summary, cannot edit transfer config.
-    const editor = await renderAs("editor", "/zones/example.net/transfers");
-    await editor.user.click(await button("Send NOTIFY"));
-    expect(await screen.findByText("NOTIFY sent to 0 target(s).")).toBeDefined();
+    // Under F19 (specs/022), plain editor does not have manage_transfers by default -> read-only.
+    const plainEditor = await renderAs("editor", "/zones/example.net/transfers");
+    expect(await screen.findByText("Primary")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Send NOTIFY" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Save transfer configuration" })).toBeNull();
-    editor.unmount();
+    plainEditor.unmount();
+
+    // Grant manage_transfers to editor -> can send NOTIFY and edit transfer configuration.
+    await api.login("admin", simulatedPassword);
+    const curPerm = await api.getPermission("editor", "example.net", new AbortController().signal);
+    await api.setPermission(
+      "editor",
+      "example.net",
+      {
+        role: "editor",
+        capabilities: {
+          manage_dnssec: false,
+          manage_views: false,
+          manage_transfers: true,
+          manage_tsig: true,
+          manage_groups_binding: true,
+          manage_generate: false,
+          manage_options: false,
+        },
+      },
+      curPerm,
+    );
+    const grantedEditor = await renderAs("editor", "/zones/example.net/transfers");
+    await grantedEditor.user.click(await button("Send NOTIFY"));
+    expect(await screen.findByText("NOTIFY sent to 0 target(s).")).toBeDefined();
+    expect(screen.getByRole("button", { name: "Save transfer configuration" })).toBeDefined();
+    grantedEditor.unmount();
   });
 
   it("edits primary transfer rules and NOTIFY targets, handles 412 conflict, and guards unsaved edits", async () => {
@@ -550,7 +576,7 @@ describe("transfers page", () => {
       notify_failed: 0,
       error: "zone example.net. is disabled" as never,
     });
-    const t1 = await renderAs("editor", "/zones/example.net/transfers");
+    const t1 = await renderAs("admin", "/zones/example.net/transfers");
     await t1.user.click(await button("Send NOTIFY"));
     expect(await screen.findByText("Could not send NOTIFY")).toBeDefined();
     expect(screen.getByText(/zone example\.net\. is disabled/)).toBeDefined();

@@ -22,7 +22,7 @@ export const people = {
 /** Actions and pages that not everybody has, by the names of their controls. */
 const restricted = {
   administration:
-    /^(Accounts|Servers|Logs|Query logging and debug|Logged queries|Audit|Access|Go to the accounts|See the servers|Change (query logging|debug mode))$/,
+    /^(Tenants|Accounts|Servers|Logs|Query logging and debug|Logged queries|Audit|Access|Go to the accounts|See the servers|Change (query logging|debug mode))$/,
   "TSIG keys": /^TSIG keys$/,
   settings: /^(Settings|Change it)$/,
   "create zones": /^(New zone|New reverse zone|Create (the first one|zone|\d+ zones|only .+))$/,
@@ -40,20 +40,22 @@ const restricted = {
   "change transfers":
     /^(Resync now|Add (transfer rule|NOTIFY target|primary|NOTIFY rule|group profile)|Remove (transfer rule|NOTIFY target|primary|NOTIFY rule|group profile) \d+|Rule \d+ (TCP|XoT|XoQ)|Notify zone NS records|Enable DNS UPDATE forwarding|Require TSIG|Save transfer configuration|Add member|Update COO|Remove member .+)$/,
   "change zone settings":
-    /^(Enable zone|Disable zone|Turn ECS (on|off)|Save routing options|Enable dynamic Auto-PTR synthesis.*|Save protocol options|Export BIND zone file|Overwrite existing non-apex records|Validate import \(dry run\)|Import records|Clone zone|Resync now|Add group|Save record groups|Move (up|down) [a-z0-9][a-z0-9_-]*|Detach [a-z0-9][a-z0-9_-]*|Remove [a-z0-9][a-z0-9_-]*)$/,
+    /^(Enable zone|Disable zone|Turn ECS (on|off)|Save routing options|Enable dynamic Auto-PTR synthesis.*|Save protocol options|Save tenant|Export BIND zone file|Overwrite existing non-apex records|Validate import \(dry run\)|Import records|Clone zone|Resync now|Add group|Save record groups|Move (up|down) [a-z0-9][a-z0-9_-]*|Detach [a-z0-9][a-z0-9_-]*|Remove [a-z0-9][a-z0-9_-]*)$/,
   "manage record groups": /^(New record group|Delete record group…)$/,
   "attach record groups":
     /^(Attach to zones|(Select|Detach) [a-z0-9-]+(\.[a-z0-9-]+)+( \([a-z0-9_-]+\))?)$/,
   "change record group settings":
-    /^(Disable record group|Allow apex NS records \(@ NS\)|Save settings)$/,
+    /^(Disable record group|Allow apex NS records \(@ NS\)|Save settings|Save group tenant)$/,
   "change accounts":
-    /^(New account|Save|Administrator|Give access|Make (editor|viewer) in .+|Remove access to .+|Reset password…|Deactivate|Activate|Delete account…)$/,
+    /^(New account|Save|Administrator|Give access|Give group access|Configure .+|Close .+|Make (editor|viewer) in .+|Remove access to .+|Add to tenant|Remove from tenant .+|Reset password…|Deactivate|Activate|Delete account…)$/,
+  "manage tenants":
+    /^(New tenant|Delete tenant…|Add tenant member|Save tenant settings|Permissions for .+|Remove .+ from .+|New zone in tenant)$/,
   "change the group": /^(Read again|Retire .+)$/,
 };
 
 /** Controls for whoever sees the page: reading, moving around and the own account. */
 const free = [
-  /^(udns-server|Zones|Record groups|Sign in|Sign out|Cancel|Your account, \w+|Go to the zones|Go to record groups)$/,
+  /^(udns-server|Zones|Record groups|Sign in|Sign out|Cancel|Your account, \w+|Go to the zones|Go to record groups|Go to tenants)$/,
   /^(Records|Views|DNSSEC|Transfers|History|Linked zones)$/,
   /^Records in [a-z0-9][a-z0-9_-]*$/,
   /^(Manage views|Switch to Default view|Show inherited)$/,
@@ -62,8 +64,8 @@ const free = [
   /^(Change password|change it here|New token|Revoke .+)$/,
   // A zone in a list, which always has a dot: a single word may be an action without a rule.
   /^[a-z0-9-]+(\.[a-z0-9-]+)+$/,
-  // Seeded accounts and record groups of src/mock/state.ts.
-  /^(admin|editor|viewer|newcomer|former|std-site-01|mail-common)$/,
+  // Seeded accounts, record groups, and tenants of src/mock/state.ts.
+  /^(admin|editor|viewer|newcomer|former|acme-admin|acme-viewer|std-site-01|mail-common|acme|beta)$/,
 ];
 
 /** The groups of `restricted` that a control belongs to, or undefined when it has no rule. */
@@ -97,7 +99,7 @@ export const rules = {
   "/zones/:zone/views": {
     heading: "{zone} Views",
     administrator: ["change views"],
-    editor: ["change views"],
+    editor: [],
     reader: [],
     "editor of another zone": [],
   },
@@ -111,7 +113,7 @@ export const rules = {
   "/zones/:zone/transfers": {
     heading: "{zone} Transfers",
     administrator: ["send notify", "change transfers"],
-    editor: ["send notify"],
+    editor: [],
     reader: [],
     "editor of another zone": [],
   },
@@ -164,6 +166,11 @@ export const rules = {
     heading: "std-site-01 Settings",
     ...administratorOnly(["change record group settings", "manage record groups"]),
   },
+  "/tenants": { heading: "Tenants", ...administratorOnly(["manage tenants"]) },
+  "/tenants/:tenant": {
+    heading: "Tenant acme",
+    ...administratorOnly(["manage tenants", "create zones"]),
+  },
   "/account": { heading: "Your account", ...everybody([]) },
   "/password": { heading: "Change password", bare: true, ...everybody([]) },
   "/users": { heading: "Accounts", ...administratorOnly(["change accounts"]) },
@@ -201,6 +208,7 @@ export const states = [
   },
   { path: "/zones/nothing.example", heading: "Zone not found", can: [] },
   { path: "/record-groups/no-such-group", heading: "Record group not found", can: [] },
+  { path: "/tenants/no-such-tenant", heading: "Tenant not found", can: [] },
   { path: "/users/admin", heading: "Account admin", can: ["change accounts"] },
   { path: "/users/nobody", heading: "Account not found", can: [] },
   { as: "editor", path: "/zones/shop.example.com", can: ["change records"] },
@@ -217,6 +225,7 @@ export function addressOf(route, zone) {
   return route
     .replace(":zone", zone)
     .replace(":group", "std-site-01")
+    .replace(":tenant", "acme")
     .replace(":user", "editor")
     .replace("*", "no/such");
 }

@@ -2,6 +2,7 @@ import { Link, useSearchParams } from "react-router";
 import { api } from "../api/client";
 import type { ZoneKind } from "../api/types";
 import { usePages } from "../hooks/usePages";
+import { isTenantAdmin } from "../layout/access";
 import { Page } from "../layout/Page";
 import { useAccount } from "../session/context";
 import { PagesView } from "../ui/Async";
@@ -22,7 +23,8 @@ const kindLabels: Record<Exclude<ZoneKind, "primary">, string> = {
 
 /** Zones the account can see, with search. */
 export function ZonesPage() {
-  const { administrator } = useAccount();
+  const account = useAccount();
+  const canCreate = account.administrator || isTenantAdmin(account);
   const [params] = useSearchParams();
   const search = params.get("search") ?? "";
   const pages = usePages(`zones/${search}`, (cursor, signal) => api.zones(search, cursor, signal));
@@ -31,7 +33,7 @@ export function ZonesPage() {
     <Page
       title="Zones"
       actions={
-        administrator && (
+        canCreate && (
           <>
             <Link className="button button-primary" to="/zones/new">
               New zone
@@ -58,7 +60,7 @@ export function ZonesPage() {
               </code>{" "}
               in its name.
             </p>
-          ) : administrator ? (
+          ) : canCreate ? (
             <p>
               There are no zones yet. <Link to="/zones/new">Create the first one</Link>.
             </p>
@@ -85,6 +87,20 @@ export function ZonesPage() {
                     <>
                       {" "}
                       <Badge tone="warning">Disabled</Badge>
+                    </>
+                  )}
+                  {zone.tenant_id !== undefined &&
+                    zone.tenant_id !== null &&
+                    zone.tenant_id !== "" && (
+                      <>
+                        {" "}
+                        <Badge tone="info">{zone.tenant_id}</Badge>
+                      </>
+                    )}
+                  {zone.default_view_role === null && (
+                    <>
+                      {" "}
+                      <Badge tone="neutral">Specific views</Badge>
                     </>
                   )}
                 </HeaderCell>

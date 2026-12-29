@@ -497,7 +497,15 @@ describe("account", () => {
   it.each([
     ["viewer", ["Viewer: only reads"]],
     ["editor", ["Viewer: only reads", "Editor: changes records"]],
-    ["admin", ["Viewer: only reads", "Editor: changes records", "Administrator: everything"]],
+    [
+      "admin",
+      [
+        "Viewer: only reads",
+        "Editor: changes records",
+        "Zone administrator: manages zone settings",
+        "Administrator: everything",
+      ],
+    ],
   ] as const)("offers the %s only the roles that a token of theirs may have", async (who, want) => {
     const { user } = await renderAs(who, "/account");
     await user.click(await button("New token"));

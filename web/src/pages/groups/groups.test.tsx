@@ -53,7 +53,7 @@ describe("record groups list page", () => {
     expect(
       await screen.findByRole("heading", { level: 1, name: "cdn-edge Records" }),
     ).toBeDefined();
-    expect(screen.getByText("This record group is disabled")).toBeDefined();
+    expect(await screen.findByText("This record group is disabled")).toBeDefined();
     expect(screen.getByText("Allowed")).toBeDefined();
   });
 
@@ -171,12 +171,12 @@ describe("record group detail tabs", () => {
     expect(await seriousViolations(container)).toEqual([]);
     unmount();
 
-    // Editor on Linked zones sees only shop.example.com (tenant-001.example.net is hidden per D-0067)
+    // Editor on Linked zones sees only shop.example.com (tenant-001.example.net is hidden per D-0067 / F19 non-leakage)
     // and CAN attach/detach editable zones.
     const edZones = await renderAs("editor", "/record-groups/std-site-01/zones");
     expect(await screen.findByRole("link", { name: "shop.example.com" })).toBeDefined();
     expect(screen.queryByRole("link", { name: "tenant-001.example.net" })).toBeNull();
-    expect(screen.getByText(/1 in zones you cannot see/)).toBeDefined();
+    expect(screen.queryByText(/in zones you cannot see/)).toBeNull();
     expect(screen.getByRole("button", { name: "Attach to zones" })).toBeDefined();
     expect(screen.getByRole("button", { name: "Detach shop.example.com" })).toBeDefined();
     expect(await seriousViolations(edZones.container)).toEqual([]);
@@ -409,7 +409,7 @@ describe("zone and views record group integration", () => {
   });
 
   it("attaches and reorders record groups on named views and shows group warnings in ViewsPage", async () => {
-    const { user, container } = await renderAs("editor", "/zones/example.net/views");
+    const { user, container } = await renderAs("admin", "/zones/example.net/views");
     await screen.findByRole("table", { name: "Named views" });
 
     await user.click(await button("Edit view internal"));

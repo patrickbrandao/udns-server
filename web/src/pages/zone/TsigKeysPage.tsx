@@ -21,7 +21,7 @@ import { useZone } from "./context";
 
 /** Keys that sign DNS UPDATE messages to this zone (specs/013). */
 export function TsigKeysPage() {
-  const { zone } = useZone();
+  const { zone, canManageTsig } = useZone();
   const notify = useNotify();
   const pages = usePages(`tsig/${keyOf(zone.name)}`, (cursor, signal) =>
     api.tsigKeys(zone.name, cursor, signal),
@@ -35,7 +35,7 @@ export function TsigKeysPage() {
         <p className="toolbar-text">
           Keys for programs that change this zone by DNS UPDATE (RFC 2136), such as ACME clients.
         </p>
-        {pages.items !== undefined && (
+        {canManageTsig && pages.items !== undefined && (
           <Button
             look="primary"
             onPress={() => {
@@ -70,15 +70,17 @@ export function TsigKeysPage() {
                   {key.expires_at === null ? "Never" : <Time value={key.expires_at} />}
                 </Cell>
                 <Cell className="cell-actions">
-                  <Button
-                    small
-                    aria-label={`Delete ${plain(key.name)}`}
-                    onPress={() => {
-                      setDeleting(key);
-                    }}
-                  >
-                    Delete
-                  </Button>
+                  {canManageTsig && (
+                    <Button
+                      small
+                      aria-label={`Delete ${plain(key.name)}`}
+                      onPress={() => {
+                        setDeleting(key);
+                      }}
+                    >
+                      Delete
+                    </Button>
+                  )}
                 </Cell>
               </Row>
             ))}

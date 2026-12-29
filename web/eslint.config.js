@@ -133,6 +133,9 @@ export default defineConfig([
     files: [
       "src/ui/AccountName.tsx",
       "src/ui/CopyButton.tsx",
+      "src/pages/PermissionsMatrix.tsx",
+      "src/pages/RecordRulesEditor.tsx",
+      "src/pages/TenantPage.tsx",
       "src/pages/UserPage.tsx",
       "src/pages/zone/RecordDialog.tsx",
       "src/pages/zone/SettingsPage.tsx",

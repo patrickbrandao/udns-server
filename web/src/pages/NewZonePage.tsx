@@ -1,17 +1,21 @@
 import { useState } from "react";
-import { Link, useNavigate } from "react-router";
+import { Link, useNavigate, useSearchParams } from "react-router";
 import { api, fieldError } from "../api/client";
 import type { NewZones, PrimaryEndpointInput, ZoneKind } from "../api/types";
 import { contactName } from "../dns/mailbox";
 import { nameError } from "../dns/names";
 import { useAction } from "../hooks/useAction";
+import { usePages } from "../hooks/usePages";
+import { adminTenants } from "../layout/access";
 import { Page } from "../layout/Page";
+import { useAccount } from "../session/context";
 import { ChangeError } from "../ui/Async";
 import { Button } from "../ui/Button";
 import { Data } from "../ui/Data";
 import { SelectField, TextField } from "../ui/fields";
 import { useNotify } from "../ui/notifications";
 import { useUnsaved } from "../ui/unsaved";
+import { plain } from "../untrusted";
 import { checkAuthority, splitNames } from "./authority";
 import { AuthorityFields } from "./AuthorityFields";
 import { zonePath } from "./zone/path";
@@ -64,8 +68,38 @@ const primaryTransportOptions = [
 ] as const;
 
 export function NewZonePage() {
+  const account = useAccount();
   const navigate = useNavigate();
   const notify = useNotify();
+  const [params] = useSearchParams();
+  const initialTenantParam = (params.get("tenant") ?? "").trim().toLowerCase();
+  const myAdminTenants = adminTenants(account);
+  const allTenantsPages = usePages(
+    account.administrator ? "tenants-new-zone" : "tenants-new-zone/none",
+    (cursor, signal) =>
+      account.administrator
+        ? api.listTenants(cursor, signal)
+        : Promise.resolve({ items: [], next_cursor: null }),
+  );
+  const tenantOptions = account.administrator
+    ? [
+        { value: "", label: "None (global zone)" },
+        ...(allTenantsPages.items ?? []).map((t) => ({
+          value: t.slug,
+          label: `${t.slug} — ${plain(t.name)}`,
+        })),
+      ]
+    : myAdminTenants.map((t) => ({
+        value: t.slug,
+        label: `${t.slug} — ${plain(t.name)}`,
+      }));
+  const defaultTenant = account.administrator
+    ? initialTenantParam
+    : myAdminTenants.some((t) => t.slug === initialTenantParam)
+      ? initialTenantParam
+      : (myAdminTenants[0]?.slug ?? "");
+
+  const [tenantId, setTenantId] = useState(defaultTenant);
   const [name, setName] = useState("");
   const [kind, setKind] = useState<ZoneKind>("primary");
   const [nameservers, setNameservers] = useState("");
@@ -118,11 +152,13 @@ export function NewZonePage() {
   const create = useAction(async () => {
     const zoneName = name.trim();
     let payload: NewZones;
+    const tenantField = tenantId !== "" ? { tenant_id: tenantId } : {};
     if (isSecondary) {
       const { endpoints } = buildPrimaries();
       payload = {
         names: [zoneName],
         kind,
+        ...tenantField,
         transfer: {
           primaries: endpoints,
           zonemd_validation: zonemdValidation,
@@ -132,6 +168,7 @@ export function NewZonePage() {
       payload = {
         names: [zoneName],
         kind,
+        ...tenantField,
         nameservers: splitNames(nameservers),
         contact: contactName(contact),
       };
@@ -167,6 +204,20 @@ export function NewZonePage() {
           if (Object.keys(found).length === 0) create.run();
         }}
       >
+        {(tenantOptions.length > 1 || (!account.administrator && tenantOptions.length > 0)) && (
+          <SelectField
+            label="Tenant"
+            value={tenantId}
+            options={tenantOptions}
+            onChange={setTenantId}
+            error={problem("tenant_id")}
+            hint={
+              account.administrator
+                ? "Optional. Assign this zone to a tenant subject to its quotas and allowed suffixes."
+                : "New zones are created inside this tenant and must match its allowed suffixes and quotas."
+            }
+          />
+        )}
         <TextField
           code
           label="Zone name"

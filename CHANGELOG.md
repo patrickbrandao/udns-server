@@ -7,6 +7,33 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Added
 
+- **Add F19 multi-tenancy web UI, granular zone/view/group permissions matrix, Tenants pages, extended token scopes, and strict view/capability isolation (`web/`, `docs/web-interface.md`):**
+  (1) extended `web/src/api/client.ts` and the simulated mock server (`web/src/mock/`) with all 14 new multi-tenancy
+  and granular permission endpoints (`getPermission`, `setPermission` with `views_mode`/`views`/`capabilities`/`record_rules`,
+  `listGroupPermissions`, `getGroupPermission`, `setGroupPermission`, `deleteGroupPermission`, `listTenants`,
+  `createTenant`, `getTenant`, `updateTenant`, `deleteTenant` with `force`, `listTenantMembers`, `getTenantMember`,
+  `setTenantMember`, `deleteTenantMember`) plus optional `tenant_id` on zone/group creation and updates, optional `?view=`
+  on history/restore/import/export, and extended API token scopes (`views`, `all_record_groups`, `record_groups`,
+  `capabilities`);
+  (2) redesigned `UserPage` with three accessible sections — **Zone & view permissions** (expandable per-zone matrix
+  supporting `none`/`viewer`/`editor`/`zone_admin`, `All views` vs `Specific views` for `@default` and named views,
+  granular capability checkboxes, and `record_rules`), **Record group permissions** (`viewer`/`editor`/`group_admin`),
+  and **Tenants** (displaying `user.tenants` with add/change/remove membership actions);
+  (3) added the **Tenants** navigation entry and `/tenants` + `/tenants/:tenant` pages for Global Administrators and
+  tenant members (quotas, `allowed_zone_suffixes`, slug-confirmed deletion with `409 tenant_in_use` and force member
+  removal, member role management and delegated member permissions dialog for `tenant_admin` without exposing external
+  accounts per `D-0070`, and read-only tenant detail without `/members` requests for `tenant_viewer`/`tenant_editor`);
+  (4) updated `AccountPage` token creation and listing with optional per-zone `views`, `all_record_groups`/`record_groups`,
+  `capabilities` (blocking whole-zone capabilities other than `manage_groups_binding` when explicit views are set), and
+  `rules`;
+  (5) enforced strict visual isolation across `ZonesPage`, `NewZonePage`, `NewReverseZonePage`, `ZoneLayout`,
+  `RecordsPage`, `ViewsPage`, `DnssecPage`, `TransfersPage`, `TsigKeysPage`, `HistoryPage`, `SettingsPage`, and
+  `pages/groups/*`: auto-opening the first permitted named view and omitting **Default** when `default_view_role` is
+  `null`, respecting `view.role` and `group.role`, gating all controls by `zone.capabilities`, and allowing `tenant_admin`
+  to create zones/record groups in administered tenants;
+  (6) fixed a pre-existing async assertion race in `web/src/pages/groups/groups.test.tsx`, added comprehensive Vitest +
+  `axe` tests (`web/src/pages/multitenancy.test.tsx`), updated real-browser checks (`web/scripts/browser/`), and
+  documented all screens in `docs/web-interface.md` (task `118`).
 - **Add F19 multi-tenancy and real `v0.15.0 <-> v0.16.0` fail-closed P2P rolling-upgrade E2E (`make multitenancy`), and update MCP, record-groups, and sync E2E suites (`test/multitenancy`, `scripts/check-multitenancy.sh`, `test/mcp`, `test/groups`, `test/sync`, `Makefile`, `docs/development.md`, `docs/performance.md`):**
   (1) added the `make multitenancy` (`CHECK_FULL_STEPS`) containerized E2E suite proving the complete Phase F19 HTTP API
   and MCP multi-tenant matrix (`views_mode: "explicit"` single-view isolation with `404` on hidden views, `403

@@ -247,8 +247,35 @@ const operations: Record<string, () => Promise<() => Promise<unknown>>> = {
     return () => api.updateUser(user, { email: "x@example.net" });
   },
   permissions: () => Promise.resolve(() => api.permissions("editor", null, signal)),
+  getPermission: () => Promise.resolve(() => api.getPermission("editor", "example.net", signal)),
   setPermission: () =>
     Promise.resolve(() => api.setPermission("viewer", "example.com", "editor", null)),
+  listGroupPermissions: () =>
+    Promise.resolve(() => api.listGroupPermissions("editor", null, signal)),
+  getGroupPermission: () =>
+    Promise.resolve(() => api.getGroupPermission("editor", "std-site-01", signal)),
+  setGroupPermission: () =>
+    Promise.resolve(() => api.setGroupPermission("viewer", "mail-common", "editor", null)),
+  listTenants: () => Promise.resolve(() => api.listTenants(null, signal)),
+  createTenant: () =>
+    Promise.resolve(() =>
+      api.createTenant({
+        slug: "gamma",
+        name: "Gamma Corp",
+        description: "Test tenant",
+        quotas: { max_zones: 5, max_rrsets: 100, max_record_groups: 5, max_views_per_zone: 4 },
+        allowed_zone_suffixes: ["gamma.example"],
+      }),
+    ),
+  getTenant: () => Promise.resolve(() => api.getTenant("acme", signal)),
+  updateTenant: async () => {
+    const t = await api.getTenant("acme", signal);
+    return () => api.updateTenant(t, { name: "Acme Updated" });
+  },
+  listTenantMembers: () => Promise.resolve(() => api.listTenantMembers("acme", null, signal)),
+  getTenantMember: () => Promise.resolve(() => api.getTenantMember("acme", "acme-viewer", signal)),
+  setTenantMember: () =>
+    Promise.resolve(() => api.setTenantMember("acme", "viewer", "tenant_viewer", null)),
   servers: () => Promise.resolve(() => api.servers(null, signal)),
   serverSwitch: () => Promise.resolve(() => api.serverSwitch("query-log", signal)),
   setServerSwitch: async () => {
@@ -308,6 +335,18 @@ const silent: Record<string, () => Promise<() => Promise<unknown>>> = {
   deletePermission: async () => {
     const permission = first(await api.permissions("editor", null, signal));
     return () => api.deletePermission("editor", permission);
+  },
+  deleteGroupPermission: async () => {
+    const gp = first(await api.listGroupPermissions("editor", null, signal));
+    return () => api.deleteGroupPermission("editor", gp);
+  },
+  deleteTenant: async () => {
+    const t = await api.getTenant("beta", signal);
+    return () => api.deleteTenant(t, false);
+  },
+  deleteTenantMember: async () => {
+    const m = await api.getTenantMember("acme", "acme-viewer", signal);
+    return () => api.deleteTenantMember("acme", m);
   },
   retireServer: async () => {
     const { items } = await api.servers(null, signal);
@@ -425,15 +464,45 @@ const instants = [
 ];
 
 /** Values that cannot be in the place of this one. */
-function wrongOnes(value: unknown, path: Step[]): unknown[] {
+function wrongOnes(value: unknown, path: Step[], root?: unknown): unknown[] {
   const key = path.at(-1);
   const full = path.join(".");
+  const parent = path.length > 1 && root !== undefined ? at(root, path.slice(0, -1)) : root;
   const always = [undefined, {}, [null], true, 7, "x", [{}], null];
   if (key === "confine_to_zone") return [{}, [null], 7, "x"];
-  if (key === "report_channel" || key === "alias_of" || key === "template") {
+  if (
+    key === "report_channel" ||
+    key === "alias_of" ||
+    key === "template" ||
+    key === "tenant_id" ||
+    key === "default_view_role"
+  ) {
     return [{}, [null], true, 7];
   }
   if (key === "disabled" || key === "materialized") return [{}, [null], 7, "x", null];
+  if (key === "accessible_group_count") return [{}, [null], true, "x", [{}], null];
+  if (
+    key === "tenants" ||
+    key === "accessible_views" ||
+    key === "views" ||
+    key === "record_rules"
+  ) {
+    return [{}, true, 7, "x", ...(key === "views" || key === "record_rules" ? [] : [null])];
+  }
+  if (key === "views_mode") return [{}, [null], true, 7, null];
+  if (key === "capabilities") {
+    return typeof value === "object" && value !== null && !Array.isArray(value)
+      ? [[null], true, 7, "x", [{}], null]
+      : [{}, true, 7, "x"];
+  }
+  if (
+    key === "role" &&
+    typeof parent === "object" &&
+    parent !== null &&
+    ("allow_apex_ns" in parent || "networks" in parent)
+  ) {
+    return [{}, [], true, 7, null];
+  }
   if (key === "auto_ptr") return [{}, [null], true, 7, "x"];
   if (key === "transfer") return [[null], true, 7, "x"];
   if (key === "primaries") return [{}, [null], true, 7, "x", [{}], null];
@@ -472,7 +541,7 @@ describe("the answer of every operation", () => {
     const found = places(right);
     expect(found.length).toBeGreaterThan(0);
     for (const place of found) {
-      for (const other of wrongOnes(at(right, place), place)) {
+      for (const other of wrongOnes(at(right, place), place, right)) {
         const where = `${place.join(".")}: ${JSON.stringify(other)}`;
         expect(await codeOf(run, Response.json(altered(right, place, other))), where).toMatch(
           unread,

@@ -91,7 +91,7 @@ const cleanupActions = new Set<DnssecAction>(["disable", "cancel", "confirm-ds-r
 
 /** State of the signatures of a zone, DS for the registrar and the guided processes. */
 export function DnssecPage() {
-  const { zone, canAdminister, reload } = useZone();
+  const { zone, canManageDnssec, reload } = useZone();
   const isPrimary = zone.kind === "primary";
   const notify = useNotify();
   const resource = useResource(`dnssec/${keyOf(zone.name)}`, (signal) =>
@@ -131,10 +131,10 @@ export function DnssecPage() {
           : state.state === "unsigned"
             ? []
             : state.allowed_actions.filter((action) => cleanupActions.has(action));
-        const canAct = canAdminister && visibleActions.length > 0;
+        const canAct = canManageDnssec && visibleActions.length > 0;
         const canConfirm =
           question !== undefined &&
-          canAdminister &&
+          canManageDnssec &&
           (isPrimary || (state.state !== "unsigned" && cleanupActions.has(question.action)));
         return (
           <div className="stack-wide">

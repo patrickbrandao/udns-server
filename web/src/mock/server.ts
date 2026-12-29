@@ -3,6 +3,7 @@ import { isInstant } from "../api/shapes";
 import type { Transport } from "../api/transport";
 import type {
   Account,
+  CapabilityName,
   CatalogMembers,
   Change,
   CloneZoneInput,
@@ -10,6 +11,7 @@ import type {
   CreatedTsigKey,
   CreatedZones,
   Credentials,
+  DefaultViewRole,
   DnssecAction,
   DnssecOptions,
   Dnssec,
@@ -23,6 +25,9 @@ import type {
   GroupEditResult,
   GroupHistoryChange,
   GroupLinkResult,
+  GroupPermission,
+  GroupPermissionInput,
+  GroupRole,
   GroupRRset,
   GroupRRsetPutRequest,
   GroupTargetOutcome,
@@ -31,8 +36,10 @@ import type {
   HistoryChange,
   ImportZoneInput,
   ImportZoneResult,
+  MeTenant,
   NewBatch,
   NewCatalogMember,
+  NewTenant,
   NewToken,
   NewTsigKey,
   NewUser,
@@ -42,6 +49,7 @@ import type {
   Origin,
   Page,
   PasswordChange,
+  Permission,
   PermissionInput,
   Problem,
   RecordGroup,
@@ -55,15 +63,23 @@ import type {
   ServerSwitchChange,
   Status,
   Switch,
+  Tenant,
+  TenantMember,
+  TenantMemberInput,
+  TenantRole,
+  TenantUpdate,
+  Token,
   TransferStatus,
   User,
   UserChange,
   View,
   ViewList,
+  ViewPermission,
+  ViewRole,
   ViewUpdate,
   Zone,
+  ZoneCapabilities,
   ZoneEcsChange,
-  ZoneRole,
   ZoneKind,
   ZoneOptionsChange,
   ZoneSwitchChange,
@@ -82,6 +98,7 @@ import {
   changeOf,
   changeOfSet,
   createState,
+  defaultZoneCapabilities,
   fakeHex,
   groupChangeOf,
   groupChangeOfSet,
@@ -103,6 +120,7 @@ import {
   type StoredRecordGroup,
   type StoredSet,
   type StoredSetMeta,
+  type StoredTenant,
   type StoredUser,
   type StoredView,
   type StoredZone,
@@ -249,38 +267,274 @@ function currentUser(): StoredUser {
   return user;
 }
 
+const validTenantSlug = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+const allCapabilityNames: readonly CapabilityName[] = [
+  "manage_dnssec",
+  "manage_views",
+  "manage_transfers",
+  "manage_tsig",
+  "manage_groups_binding",
+  "manage_generate",
+  "manage_options",
+];
+
+function unionCaps(a: ZoneCapabilities, b: ZoneCapabilities): ZoneCapabilities {
+  return {
+    manage_dnssec: a.manage_dnssec || b.manage_dnssec,
+    manage_views: a.manage_views || b.manage_views,
+    manage_transfers: a.manage_transfers || b.manage_transfers,
+    manage_tsig: a.manage_tsig || b.manage_tsig,
+    manage_groups_binding: a.manage_groups_binding || b.manage_groups_binding,
+    manage_generate: a.manage_generate || b.manage_generate,
+    manage_options: a.manage_options || b.manage_options,
+  };
+}
+
+function anyCap(c: ZoneCapabilities): boolean {
+  return (
+    c.manage_dnssec ||
+    c.manage_views ||
+    c.manage_transfers ||
+    c.manage_tsig ||
+    c.manage_groups_binding ||
+    c.manage_generate ||
+    c.manage_options
+  );
+}
+
+const groupRank: Record<GroupRole, number> = { viewer: 1, editor: 2, group_admin: 3 };
+
+function tenantRoleToZoneRole(role: TenantRole): Role {
+  if (role === "tenant_admin") return "zone_admin";
+  if (role === "tenant_editor") return "editor";
+  return "viewer";
+}
+
+function tenantRoleToGroupRole(role: TenantRole): GroupRole {
+  if (role === "tenant_admin") return "group_admin";
+  if (role === "tenant_editor") return "editor";
+  return "viewer";
+}
+
+function userTenantsOf(user: StoredUser): MeTenant[] {
+  const out: MeTenant[] = [];
+  for (const t of state.tenants.values()) {
+    const m = t.members.get(user.username);
+    if (m !== undefined) out.push({ slug: t.slug, name: t.name, role: m.role });
+  }
+  return out.sort((a, b) => a.slug.localeCompare(b.slug));
+}
+
+function isTenantAdminOf(user: StoredUser, slug: string | null): boolean {
+  if (slug === null || slug === "") return false;
+  return state.tenants.get(slug)?.members.get(user.username)?.role === "tenant_admin";
+}
+
+function isAnyTenantAdmin(user: StoredUser): boolean {
+  for (const t of state.tenants.values()) {
+    if (t.members.get(user.username)?.role === "tenant_admin") return true;
+  }
+  return false;
+}
+
+function tenantResourceCounts(slug: string): { zones: number; rrsets: number; groups: number } {
+  let zonesCount = 0;
+  let rrsetsCount = 0;
+  let groupsCount = 0;
+  for (const z of state.zones.values()) {
+    if (z.tenantId === slug) {
+      zonesCount += 1;
+      rrsetsCount += z.sets.size;
+      for (const v of z.views.values()) rrsetsCount += v.sets.size;
+    }
+  }
+  for (const g of state.recordGroups.values()) {
+    if (g.tenantId === slug) {
+      groupsCount += 1;
+      rrsetsCount += g.sets.size;
+    }
+  }
+  return { zones: zonesCount, rrsets: rrsetsCount, groups: groupsCount };
+}
+
+function zoneMatchesSuffixes(zoneName: string, suffixes: string[]): boolean {
+  if (suffixes.length === 0) return true;
+  const low = zoneName.toLowerCase();
+  return suffixes.some((s) => {
+    const clean = s.toLowerCase().replace(/\.$/, "");
+    return low === clean || low.endsWith(`.${clean}`);
+  });
+}
+
+function groupRoleOf(user: StoredUser, group: StoredRecordGroup): GroupRole | null {
+  if (user.administrator) return "group_admin";
+  let best: GroupRole | null = null;
+  const direct = user.groupPermissions.find((gp) => gp.group === group.name)?.role;
+  if (direct !== undefined) best = direct;
+  if (group.tenantId !== null) {
+    const tm = state.tenants.get(group.tenantId)?.members.get(user.username);
+    if (tm !== undefined) {
+      const inherited = tenantRoleToGroupRole(tm.role);
+      if (best === null || groupRank[inherited] > groupRank[best]) best = inherited;
+    }
+  }
+  return best;
+}
+
+function canSeeGroup(user: StoredUser, groupName: string): boolean {
+  const g = state.recordGroups.get(groupName);
+  return g !== undefined && groupRoleOf(user, g) !== null;
+}
+
+interface ZoneEval {
+  role: Role | undefined;
+  defaultViewRole: DefaultViewRole | null;
+  accessibleViews: string[];
+  capabilities: ZoneCapabilities;
+  viewRole: (view: string) => DefaultViewRole | null;
+  isTenantAdm: boolean;
+}
+
+function evalZone(user: StoredUser, zone: StoredZone): ZoneEval {
+  const sortedViewNames = [...zone.views.keys()].sort();
+  if (user.administrator) {
+    return {
+      role: "administrator",
+      defaultViewRole: "zone_admin",
+      accessibleViews: sortedViewNames,
+      capabilities: defaultZoneCapabilities("administrator"),
+      viewRole: () => "zone_admin",
+      isTenantAdm: false,
+    };
+  }
+  const dp = user.permissions.find((p) => p.zone === zone.name);
+  const tm =
+    zone.tenantId === null
+      ? undefined
+      : state.tenants.get(zone.tenantId)?.members.get(user.username);
+  const tenantRole = tm === undefined ? undefined : tenantRoleToZoneRole(tm.role);
+  const isTenantAdm = tm?.role === "tenant_admin";
+
+  if (dp?.views_mode === "explicit") {
+    const viewMap = new Map<string, ViewRole>();
+    for (const entry of dp.views ?? []) viewMap.set(entry.view, entry.role);
+    const roleFor = (v: string): DefaultViewRole | null => {
+      const r = viewMap.get(v === "" ? "@default" : v);
+      return r === "viewer" || r === "editor" ? r : null;
+    };
+    const defRole = roleFor("");
+    const accessible = sortedViewNames.filter((vn) => roleFor(vn) !== null);
+    let best: Role | undefined;
+    const consider = (r: DefaultViewRole | null) => {
+      if (r !== null && (best === undefined || rank[r] > rank[best])) best = r;
+    };
+    consider(defRole);
+    for (const vn of accessible) consider(roleFor(vn));
+    return {
+      role: best,
+      defaultViewRole: defRole,
+      accessibleViews: accessible,
+      capabilities: dp.capabilities ?? defaultZoneCapabilities(dp.role),
+      viewRole: roleFor,
+      isTenantAdm: false,
+    };
+  }
+
+  const dpRole = dp !== undefined && dp.role !== "none" ? dp.role : undefined;
+  let effRole: Role | undefined;
+  if (dpRole !== undefined && tenantRole !== undefined) {
+    effRole = rank[dpRole] >= rank[tenantRole] ? dpRole : tenantRole;
+  } else {
+    effRole = dpRole ?? tenantRole;
+  }
+  if (effRole === undefined) {
+    return {
+      role: undefined,
+      defaultViewRole: null,
+      accessibleViews: [],
+      capabilities: defaultZoneCapabilities("none"),
+      viewRole: () => null,
+      isTenantAdm: false,
+    };
+  }
+  const dpCaps =
+    dp !== undefined
+      ? (dp.capabilities ?? defaultZoneCapabilities(dp.role))
+      : defaultZoneCapabilities("none");
+  const tenantCaps =
+    tenantRole !== undefined
+      ? defaultZoneCapabilities(tenantRole)
+      : defaultZoneCapabilities("none");
+  const effViewRole: DefaultViewRole = effRole === "administrator" ? "zone_admin" : effRole;
+  return {
+    role: effRole,
+    defaultViewRole: effViewRole,
+    accessibleViews: sortedViewNames,
+    capabilities: unionCaps(dpCaps, tenantCaps),
+    viewRole: () => effViewRole,
+    isTenantAdm,
+  };
+}
+
 function requireAdministrator(user: StoredUser): void {
   if (!user.administrator) {
     throw new Failure("forbidden", "Only administrators can do this.");
   }
 }
 
-function requireRecordGroupReader(user: StoredUser): void {
-  if (!user.administrator && user.permissions.length === 0) {
-    throw new Failure("forbidden", "You do not have access to record groups.");
-  }
-}
-
 function hasAnyZoneEditor(user: StoredUser): boolean {
-  return user.administrator || user.permissions.some((p) => p.role === "editor");
+  if (user.administrator) return true;
+  for (const z of state.zones.values()) {
+    const r = evalZone(user, z).role;
+    if (r === "editor" || r === "zone_admin" || r === "administrator") return true;
+  }
+  return false;
 }
 
-function roleIn(user: StoredUser, zone: string): Role | undefined {
+function roleIn(user: StoredUser, zoneName: string): Role | undefined {
   if (user.administrator) return "administrator";
-  const r = user.permissions.find((p) => p.zone === zone)?.role;
-  return r === undefined || r === "none" ? undefined : r;
+  const z = state.zones.get(zoneName);
+  if (z === undefined) return undefined;
+  return evalZone(user, z).role;
 }
 
 function visibleZone(user: StoredUser, name: string | undefined): StoredZone {
   const zone = state.zones.get(name ?? "");
-  if (zone === undefined || roleIn(user, zone.name) === undefined) throw notFound();
+  if (zone === undefined || evalZone(user, zone).role === undefined) throw notFound();
   return zone;
 }
 
-function requireEditor(user: StoredUser, zone: StoredZone): void {
-  if (roleIn(user, zone.name) === "viewer") {
+function requireViewAccess(
+  user: StoredUser,
+  zone: StoredZone,
+  viewName: string,
+  minRole: "viewer" | "editor",
+): void {
+  const ev = evalZone(user, zone);
+  const vr = ev.viewRole(viewName);
+  if (vr === null) {
+    if (viewName === "") {
+      throw new Failure(
+        "view_access_denied",
+        "Your account does not have access to the default view of this zone.",
+      );
+    }
+    throw notFound();
+  }
+  if (minRole === "editor" && vr === "viewer") {
     throw new Failure("forbidden", "Your role in this zone only allows reading.");
   }
+}
+
+function requireCapability(user: StoredUser, zone: StoredZone, cap: CapabilityName): void {
+  if (!evalZone(user, zone).capabilities[cap]) {
+    throw new Failure("forbidden", "Your role in this zone does not allow this.");
+  }
+}
+
+function requireManageZone(user: StoredUser, zone: StoredZone): void {
+  if (user.administrator || isTenantAdminOf(user, zone.tenantId)) return;
+  throw new Failure("forbidden", "Your role in this zone does not allow this.");
 }
 
 /** Refuses a change of an item that is not the one that was read. `current` is null without one. */
@@ -324,51 +578,97 @@ const byWeb = (user: StoredUser): BatchInfo => ({
   server: "ns1",
 });
 
-function account(user: StoredUser): Account {
+function account(user: StoredUser, includeMeSummary = false): Account {
   const { username, email, administrator, must_change_password } = user;
-  return { username, email, administrator, must_change_password };
+  if (!includeMeSummary) {
+    return { username, email, administrator, must_change_password };
+  }
+  let groupCount = 0;
+  for (const g of state.recordGroups.values()) {
+    if (groupRoleOf(user, g) !== null) groupCount += 1;
+  }
+  return {
+    username,
+    email,
+    administrator,
+    must_change_password,
+    tenants: userTenantsOf(user),
+    accessible_group_count: groupCount,
+  };
 }
 
 function publicUser(user: StoredUser): User {
   const { active, created_at, last_sign_in_at, version } = user;
-  return { ...account(user), active, created_at, last_sign_in_at, version };
+  return {
+    ...account(user),
+    tenants: userTenantsOf(user),
+    active,
+    created_at,
+    last_sign_in_at,
+    version,
+  };
 }
 
 function viewZone(user: StoredUser, zone: StoredZone): Zone {
   advance(zone);
-  const stale = [...zone.sets.values()].filter(
-    (s) =>
-      s.type === "TXT" &&
-      s.name.split(".")[0] === "_acme-challenge" &&
-      Date.now() - Date.parse(s.updated_at) > day,
-  );
-  const composed =
-    zone.kind === "primary" && zone.aliasOf === null
-      ? composeTarget(zone, undefined)
-      : { entries: [], warnings: [] };
+  const ev = evalZone(user, zone);
+  const hasDefault = ev.defaultViewRole !== null;
+  let rrsetCount = zone.sets.size;
+  let inactiveCount = [...zone.sets.values()].filter((s) => !viewSet(zone, s).active).length;
+  let stale: string[] = [];
+  let recordGroups: string[] = [];
+  let groupWarnings: GroupCompositionWarning[] = [];
+  if (!hasDefault) {
+    rrsetCount = 0;
+    inactiveCount = 0;
+    for (const vn of ev.accessibleViews) {
+      const v = zone.views.get(vn);
+      if (v === undefined) continue;
+      rrsetCount += v.sets.size;
+      inactiveCount += [...v.sets.values()].filter((s) => !viewSetIn(v.sets, s).active).length;
+    }
+  } else {
+    stale = [...zone.sets.values()]
+      .filter(
+        (s) =>
+          s.type === "TXT" &&
+          s.name.split(".")[0] === "_acme-challenge" &&
+          Date.now() - Date.parse(s.updated_at) > day,
+      )
+      .map((s) => s.name);
+    recordGroups = zone.recordGroups.filter((g) => canSeeGroup(user, g));
+    if (zone.kind === "primary" && zone.aliasOf === null) {
+      const composed = composeTarget(zone, undefined, undefined, true, (g) => canSeeGroup(user, g));
+      groupWarnings = composed.warnings;
+    }
+  }
   return {
     name: zone.name,
     kind: zone.kind,
-    role: roleIn(user, zone.name) ?? "viewer",
-    rrset_count: zone.sets.size,
-    inactive_rrset_count: [...zone.sets.values()].filter((s) => !viewSet(zone, s).active).length,
+    role: ev.role ?? "viewer",
+    rrset_count: rrsetCount,
+    inactive_rrset_count: inactiveCount,
     serial: Math.floor(Date.parse(zone.updated_at) / 1000),
     updated_at: zone.updated_at,
     dnssec: zone.dnssec.state,
     query_log: zone.queryLog,
     ecs_enabled: zone.ecsEnabled,
     disabled: zone.disabled,
-    alias_of: zone.aliasOf,
-    template: zone.template,
-    auto_ptr: zone.autoPtr,
+    alias_of: hasDefault ? zone.aliasOf : null,
+    template: hasDefault ? zone.template : null,
+    auto_ptr: hasDefault ? zone.autoPtr : null,
     confine_to_zone: zone.confineToZone,
-    report_channel: zone.reportChannel,
-    stale_challenges: stale.map((s) => s.name),
+    report_channel: hasDefault ? zone.reportChannel : null,
+    stale_challenges: stale,
     content_version: zone.content,
     version: zone.version,
-    ...(zone.transfer !== null ? { transfer: structuredClone(zone.transfer) } : {}),
-    ...(zone.recordGroups.length > 0 ? { record_groups: [...zone.recordGroups] } : {}),
-    ...(composed.warnings.length > 0 ? { group_warnings: composed.warnings } : {}),
+    tenant_id: zone.tenantId,
+    default_view_role: ev.defaultViewRole,
+    accessible_views: ev.accessibleViews,
+    capabilities: ev.capabilities,
+    ...(hasDefault && zone.transfer !== null ? { transfer: structuredClone(zone.transfer) } : {}),
+    ...(recordGroups.length > 0 ? { record_groups: recordGroups } : {}),
+    ...(groupWarnings.length > 0 ? { group_warnings: groupWarnings } : {}),
   };
 }
 
@@ -423,6 +723,8 @@ function composeTarget(
   zone: StoredZone,
   view: StoredView | undefined,
   overrideGroup?: { name: string; sets: Map<string, StoredGroupSet> },
+  includeDefaultView = true,
+  canSeeGroupFn: (groupName: string) => boolean = () => true,
 ): ComposedTarget {
   const entries: RRset[] = [];
   const warnings: GroupCompositionWarning[] = [];
@@ -541,30 +843,36 @@ function composeTarget(
 
   if (view !== undefined) {
     addDirectLayer(view.sets, view.sets);
-    for (const g of view.recordGroups) addGroupLayer(g);
+    for (const g of view.recordGroups) {
+      if (canSeeGroupFn(g)) addGroupLayer(g);
+    }
   }
-  addDirectLayer(zone.sets, zone.sets);
-  for (const g of zone.recordGroups) addGroupLayer(g);
+  if (includeDefaultView) {
+    addDirectLayer(zone.sets, zone.sets);
+    for (const g of zone.recordGroups) {
+      if (canSeeGroupFn(g)) addGroupLayer(g);
+    }
 
-  // Legacy template zone fallback.
-  if (zone.template !== null) {
-    const tpl = state.zones.get(zone.template);
-    if (tpl?.kind === "primary" && !tpl.disabled) {
-      for (const s of tpl.sets.values()) {
-        if (s.name === "@" && (s.type === "SOA" || s.type === "NS")) continue;
-        const rendered = viewSet(tpl, s);
-        if (!rendered.active || rendered.disabled) continue;
-        const key = setKey(s.name, s.type);
-        const tplEntry: RRset = {
-          ...rendered,
-          editable: false,
-          origin: "template",
-        };
-        if (winning.has(key) || blocked.has(key)) {
-          entries.push({ ...tplEntry, overridden: true });
-        } else {
-          winning.set(key, tplEntry);
-          entries.push(tplEntry);
+    // Legacy template zone fallback.
+    if (zone.template !== null) {
+      const tpl = state.zones.get(zone.template);
+      if (tpl?.kind === "primary" && !tpl.disabled) {
+        for (const s of tpl.sets.values()) {
+          if (s.name === "@" && (s.type === "SOA" || s.type === "NS")) continue;
+          const rendered = viewSet(tpl, s);
+          if (!rendered.active || rendered.disabled) continue;
+          const key = setKey(s.name, s.type);
+          const tplEntry: RRset = {
+            ...rendered,
+            editable: false,
+            origin: "template",
+          };
+          if (winning.has(key) || blocked.has(key)) {
+            entries.push({ ...tplEntry, overridden: true });
+          } else {
+            winning.set(key, tplEntry);
+            entries.push(tplEntry);
+          }
         }
       }
     }
@@ -589,6 +897,7 @@ function composeTarget(
 }
 
 function validateRecordGroupList(
+  user: StoredUser,
   raw: string[] | null | undefined,
   field = "record_groups",
 ): string[] {
@@ -611,15 +920,20 @@ function validateRecordGroupList(
       const detail = `Duplicate record group "${item}" in ${field}.`;
       throw new Failure("duplicate_record_group", detail, { errors: [finding(field, detail, i)] });
     }
-    if (!state.recordGroups.has(item)) throw notFound();
+    if (!canSeeGroup(user, item)) throw notFound();
     seen.add(item);
     out.push(item);
   }
   return out;
 }
 
-function formatStoredView(zone: StoredZone, view: StoredView): View {
-  const composed = composeTarget(zone, view);
+function formatStoredView(user: StoredUser, zone: StoredZone, view: StoredView): View {
+  const ev = evalZone(user, zone);
+  const composed = composeTarget(zone, view, undefined, ev.defaultViewRole !== null, (g) =>
+    canSeeGroup(user, g),
+  );
+  const visibleGroups = view.recordGroups.filter((g) => canSeeGroup(user, g));
+  const vRole = ev.viewRole(view.name);
   return {
     name: view.name,
     priority: view.priority,
@@ -628,17 +942,23 @@ function formatStoredView(zone: StoredZone, view: StoredView): View {
     private: view.private,
     sets: view.sets.size,
     inactive: [...view.sets.values()].filter((s) => !viewSetIn(view.sets, s).active).length,
-    ...(view.recordGroups.length > 0 ? { record_groups: [...view.recordGroups] } : {}),
+    ...(visibleGroups.length > 0 ? { record_groups: visibleGroups } : {}),
     ...(composed.warnings.length > 0 ? { group_warnings: composed.warnings } : {}),
+    ...(vRole !== null ? { role: vRole } : {}),
     version: view.version,
   };
 }
 
 function targetView(
   ctx: Context,
+  user: StoredUser,
   zone: StoredZone,
-): { view?: StoredView; sets: Map<string, StoredSet> } {
-  if (!ctx.query.has("view")) return { sets: zone.sets };
+  minRole: "viewer" | "editor" = "viewer",
+): { view?: StoredView; sets: Map<string, StoredSet>; viewName: string } {
+  if (!ctx.query.has("view")) {
+    requireViewAccess(user, zone, "", minRole);
+    return { sets: zone.sets, viewName: "" };
+  }
   const name = ctx.query.get("view") ?? "";
   if (name === "default" || !validViewName.test(name)) {
     throw new Failure(
@@ -646,9 +966,10 @@ function targetView(
       "The parameter view must be a valid named view identifier.",
     );
   }
+  requireViewAccess(user, zone, name, minRole);
   const found = zone.views.get(name);
   if (found === undefined) throw notFound();
-  return { view: found, sets: found.sets };
+  return { view: found, sets: found.sets, viewName: found.name };
 }
 
 function validateViewInput(body: { priority: number; networks?: string[]; countries?: string[] }): {
@@ -708,15 +1029,17 @@ function validateViewInput(body: { priority: number; networks?: string[]; countr
 }
 
 function views(ctx: Context, user: StoredUser, zone: StoredZone, viewName?: string) {
+  const ev = evalZone(user, zone);
   if (viewName === undefined) {
     if (ctx.method === "GET") {
       if (scenario.get().responses === "empty") return { items: [] } satisfies ViewList;
       const items = [...zone.views.values()]
+        .filter((v) => ev.viewRole(v.name) !== null)
         .sort((a, b) => a.priority - b.priority || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-        .map((v) => formatStoredView(zone, v));
+        .map((v) => formatStoredView(user, zone, v));
       return { items } satisfies ViewList;
     }
-    requireEditor(user, zone);
+    requireCapability(user, zone, "manage_views");
     const body = ctx.body as NewView;
     if (body.name === "default") {
       throw invalid("name", "The name default is reserved for the default view.");
@@ -729,8 +1052,8 @@ function views(ctx: Context, user: StoredUser, zone: StoredZone, viewName?: stri
     }
     const validated = validateViewInput(body);
     const recordGroups =
-      body.record_groups !== undefined ? validateRecordGroupList(body.record_groups) : [];
-    if (recordGroups.length > 0) requireRecordGroupReader(user);
+      body.record_groups !== undefined ? validateRecordGroupList(user, body.record_groups) : [];
+    if (recordGroups.length > 0) requireCapability(user, zone, "manage_groups_binding");
     if (zone.views.has(body.name)) {
       const detail = "This zone already has a view with this name.";
       throw new Failure("name_in_use", detail, { errors: [finding("name", detail)] });
@@ -738,6 +1061,16 @@ function views(ctx: Context, user: StoredUser, zone: StoredZone, viewName?: stri
     if (zone.views.size >= maxViewsPerZone) {
       const detail = `A zone can have at most ${String(maxViewsPerZone)} named views.`;
       throw new Failure("limit_reached", detail, { errors: [finding(null, detail)] });
+    }
+    if (!user.administrator && zone.tenantId !== null) {
+      const t = state.tenants.get(zone.tenantId);
+      if (
+        t !== undefined &&
+        t.quotas.max_views_per_zone > 0 &&
+        zone.views.size + 1 > t.quotas.max_views_per_zone
+      ) {
+        throw new Failure("quota_exceeded", "Tenant max_views_per_zone quota exceeded.");
+      }
     }
     const createdView: StoredView = {
       name: body.name,
@@ -754,14 +1087,15 @@ function views(ctx: Context, user: StoredUser, zone: StoredZone, viewName?: stri
       `${zone.name}/${createdView.name}`,
       `priority=${String(createdView.priority)} networks=${String(createdView.networks.length)} countries=${String(createdView.countries.length)}`,
     );
-    return withTag(formatStoredView(zone, createdView), 201);
+    return withTag(formatStoredView(user, zone, createdView), 201);
   }
   if (viewName === "default" || !validViewName.test(viewName)) throw notFound();
+  if (ev.viewRole(viewName) === null) throw notFound();
   const existing = zone.views.get(viewName);
   if (existing === undefined) throw notFound();
-  if (ctx.method === "GET") return withTag(formatStoredView(zone, existing));
-  requireEditor(user, zone);
-  requireMatch(ctx, formatStoredView(zone, existing), ownVersion);
+  if (ctx.method === "GET") return withTag(formatStoredView(user, zone, existing));
+  requireCapability(user, zone, "manage_views");
+  requireMatch(ctx, formatStoredView(user, zone, existing), ownVersion);
   if (ctx.method === "DELETE") {
     zone.views.delete(existing.name);
     audit(user, "view.delete", `${zone.name}/${existing.name}`, null);
@@ -770,9 +1104,8 @@ function views(ctx: Context, user: StoredUser, zone: StoredZone, viewName?: stri
   const body = ctx.body as ViewUpdate;
   const validated = validateViewInput(body);
   if ("record_groups" in body) {
-    const nextGroups = validateRecordGroupList(body.record_groups);
-    if (nextGroups.length > 0) requireRecordGroupReader(user);
-    existing.recordGroups = nextGroups;
+    requireCapability(user, zone, "manage_groups_binding");
+    existing.recordGroups = validateRecordGroupList(user, body.record_groups);
   }
   existing.priority = validated.priority;
   existing.networks = validated.networks;
@@ -785,7 +1118,7 @@ function views(ctx: Context, user: StoredUser, zone: StoredZone, viewName?: stri
     `${zone.name}/${existing.name}`,
     `priority=${String(existing.priority)} networks=${String(existing.networks.length)} countries=${String(existing.countries.length)}`,
   );
-  return withTag(formatStoredView(zone, existing));
+  return withTag(formatStoredView(user, zone, existing));
 }
 
 /** The cookie of the session. A browser does not let a page read or write it. */
@@ -827,22 +1160,26 @@ function me(ctx: Context, user: StoredUser): Account {
     user.password = new_password;
     user.must_change_password = false;
     audit(user, "password.change", user.username);
+    return account(user);
   }
-  return account(user);
+  return account(user, true);
 }
 
 function zones(ctx: Context, user: StoredUser) {
   if (ctx.method === "GET") {
     const search = (ctx.query.get("search") ?? "").trim().toLowerCase();
     const visible = [...state.zones.values()]
-      .filter((z) => roleIn(user, z.name) !== undefined && z.name.includes(search))
+      .filter((z) => evalZone(user, z).role !== undefined && z.name.includes(search))
       .filter((z) => ctx.query.get("query_log") !== "true" || z.queryLog.enabled)
       .sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true }));
     const page = paginate(visible, ctx);
     return { ...page, items: page.items.map((z) => viewZone(user, z)) };
   }
-  requireAdministrator(user);
-  return created({ items: createZones(ctx.body as NewZones, user) });
+  const body = ctx.body as NewZones;
+  if (!user.administrator && !isAnyTenantAdmin(user)) {
+    throw new Failure("forbidden", "Only administrators or tenant admins can create zones.");
+  }
+  return created({ items: createZones(body, user) });
 }
 
 function validateTimerBounds(cfg: {
@@ -1035,6 +1372,40 @@ function createZones(body: NewZones, user: StoredUser): Zone[] {
     }
     validateTransferConfig(kind, body.transfer);
   }
+  const tenantId =
+    body.tenant_id !== undefined && body.tenant_id !== null && body.tenant_id.trim() !== ""
+      ? body.tenant_id.trim()
+      : null;
+  if (tenantId !== null && !validTenantSlug.test(tenantId)) {
+    throw invalid("tenant_id", "Must be a valid tenant slug.");
+  }
+  if (!user.administrator) {
+    if (tenantId === null || !isTenantAdminOf(user, tenantId)) {
+      throw new Failure("forbidden", "You can only create zones inside a tenant you administer.");
+    }
+    const tenant = state.tenants.get(tenantId);
+    if (tenant === undefined) {
+      throw new Failure("forbidden", "You can only create zones inside a tenant you administer.");
+    }
+    for (const zname of names) {
+      if (!zoneMatchesSuffixes(zname, tenant.allowedZoneSuffixes)) {
+        throw new Failure(
+          "zone_suffix_forbidden",
+          `Zone ${zname} does not match any allowed suffix on tenant ${tenant.slug}.`,
+        );
+      }
+    }
+    const counts = tenantResourceCounts(tenant.slug);
+    if (tenant.quotas.max_zones > 0 && counts.zones + names.length > tenant.quotas.max_zones) {
+      throw new Failure("quota_exceeded", "Tenant max_zones quota exceeded.");
+    }
+    const addSets = isSecondary ? 0 : names.length * 2;
+    if (tenant.quotas.max_rrsets > 0 && counts.rrsets + addSets > tenant.quotas.max_rrsets) {
+      throw new Failure("quota_exceeded", "Tenant max_rrsets quota exceeded.");
+    }
+  } else if (tenantId !== null && !state.tenants.has(tenantId)) {
+    throw invalid("tenant_id", "There is no tenant with this slug.");
+  }
   const existing = names.flatMap((name, i) =>
     state.zones.has(name) ? [finding("names", `The zone ${name} already exists.`, i)] : [],
   );
@@ -1050,8 +1421,9 @@ function createZones(body: NewZones, user: StoredUser): Zone[] {
       byWeb(user),
       kind,
       body.transfer === undefined || body.transfer === null ? null : structuredClone(body.transfer),
+      tenantId,
     );
-    audit(user, "zone.create", name);
+    audit(user, "zone.create", name, tenantId === null ? null : `tenant=${tenantId}`);
     return viewZone(user, zone);
   });
 }
@@ -1099,6 +1471,7 @@ function edit(
   problems: Finding[],
   sets: Map<string, StoredSet> = zone.sets,
   metaByKey?: Map<string, StoredSetMeta>,
+  viewName = "",
 ): EditResult {
   if (ctx.query.get("dry_run") === "true") {
     return { batch: null, changes, problems, warnings: [], content_version: zone.content };
@@ -1121,6 +1494,7 @@ function edit(
       return { name, type, value: c.after, ...(meta !== undefined ? { meta } : {}) };
     }),
     sets,
+    viewName,
   );
   return { batch: id, changes, problems, warnings: [], content_version: zone.content };
 }
@@ -1259,12 +1633,11 @@ function applyChanges(
   const problems = singleSet
     ? checkedProblems.map((p) => ({ ...p, index: null }))
     : checkedProblems;
-  return edit(ctx, user, zone, effectiveChanges, problems, sets, metaMap);
+  return edit(ctx, user, zone, effectiveChanges, problems, sets, metaMap, view?.name ?? "");
 }
 
 function batches(ctx: Context, user: StoredUser, zone: StoredZone): EditResult {
-  requireEditor(user, zone);
-  const { view, sets } = targetView(ctx, zone);
+  const { view, sets } = targetView(ctx, user, zone, "editor");
   const { changes } = ctx.body as NewBatch;
   if (changes.length < 1 || changes.length > 1000) {
     throw invalid("changes", "A batch has from 1 to 1000 changes.");
@@ -1296,7 +1669,7 @@ function singleRrset(
   rawName: string,
   rawType: string,
 ) {
-  const { view, sets } = targetView(ctx, zone);
+  const { view, sets } = targetView(ctx, user, zone, ctx.method === "GET" ? "viewer" : "editor");
   const setName = rawName.toLowerCase();
   const setType = canonicalType(rawType);
   const current = viewRRsetIn(zone, sets, setName, setType);
@@ -1304,7 +1677,6 @@ function singleRrset(
     if (current === null) throw notFound();
     return withTag(current);
   }
-  requireEditor(user, zone);
   if (ctx.method === "DELETE") {
     if (current === null) throw notFound();
     requireMatch(ctx, current, ownVersion);
@@ -1343,14 +1715,17 @@ function singleRrset(
   throw new Failure("route_not_found", "The API has no such path.");
 }
 
-function rrsets(ctx: Context, zone: StoredZone) {
-  const { view, sets } = targetView(ctx, zone);
+function rrsets(ctx: Context, user: StoredUser, zone: StoredZone) {
+  const { view, sets } = targetView(ctx, user, zone, "viewer");
+  const ev = evalZone(user, zone);
   const name = ctx.query.get("name")?.toLowerCase();
   const search = (ctx.query.get("search") ?? "").toLowerCase();
   const type = ctx.query.get("type") ?? "";
   const includeInherited = ctx.query.get("include_inherited") === "true";
   if (includeInherited) {
-    const composed = composeTarget(zone, view);
+    const composed = composeTarget(zone, view, undefined, ev.defaultViewRole !== null, (g) =>
+      canSeeGroup(user, g),
+    );
     const list = composed.entries
       .filter((s) => name === undefined || s.name === name)
       .filter((s) => s.name.includes(search) && (type === "" || s.type === type))
@@ -1378,12 +1753,28 @@ function withoutSerial<T extends StoredChange["value"]>(type: string | null, val
   return { ...value, records: value.records.map((r) => r.split(" ").with(2, "0").join(" ")) };
 }
 
-function history(ctx: Context, zone: StoredZone) {
+function history(ctx: Context, user: StoredUser, zone: StoredZone) {
+  const ev = evalZone(user, zone);
+  let requestedView: string | undefined;
+  if (ctx.query.has("view")) {
+    requestedView = targetView(ctx, user, zone, "viewer").viewName;
+  }
   const name = ctx.query.get("name")?.trim().toLowerCase();
   const type = ctx.query.get("type");
   const items = zone.history.flatMap((batch) => {
+    const batchView = zone.historyViews.get(batch.id) ?? "";
+    if (requestedView !== undefined) {
+      if (batchView !== requestedView) return [];
+    } else if (ev.defaultViewRole !== null) {
+      if (batchView !== "") return [];
+    } else if (ev.viewRole(batchView) === null) {
+      return [];
+    }
     const changes = batch.changes.filter(
-      (c) => (name === undefined || c.name === name) && (type === null || c.type === type),
+      (c) =>
+        (ev.defaultViewRole !== null || c.item === "rrset") &&
+        (name === undefined || c.name === name) &&
+        (type === null || c.type === type),
     );
     const shown = changes.map((c) => ({
       ...c,
@@ -1396,8 +1787,10 @@ function history(ctx: Context, zone: StoredZone) {
 }
 
 /** The values that a restoration asks for, by set. */
-function restored(zone: StoredZone, body: RestoreTarget): Map<string, StoredChange> {
-  const position = zone.history.findIndex((b) => b.id === body.batch);
+function restored(zone: StoredZone, body: RestoreTarget, viewName = ""): Map<string, StoredChange> {
+  const position = zone.history.findIndex(
+    (b) => b.id === body.batch && (zone.historyViews.get(b.id) ?? "") === viewName,
+  );
   const batch = zone.history[position];
   if (batch === undefined) throw notFound();
   const wanted = new Map<string, StoredChange>();
@@ -1405,8 +1798,9 @@ function restored(zone: StoredZone, body: RestoreTarget): Map<string, StoredChan
     if (name !== null && type !== null) wanted.set(setKey(name, type), { name, type, value });
   };
   if (body.scope === "instant") {
-    // Undo every later batch, from the newest to the oldest.
+    // Undo every later batch in the same view, from the newest to the oldest.
     for (const later of zone.history.slice(0, position)) {
+      if ((zone.historyViews.get(later.id) ?? "") !== viewName) continue;
       for (const c of later.changes.filter((item) => item.applied)) want(c, c.before);
     }
     return wanted;
@@ -1420,19 +1814,19 @@ function restored(zone: StoredZone, body: RestoreTarget): Map<string, StoredChan
 }
 
 function restore(ctx: Context, user: StoredUser, zone: StoredZone): EditResult {
-  requireEditor(user, zone);
+  const { view, sets, viewName } = targetView(ctx, user, zone, "editor");
   const body = ctx.body as RestoreTarget;
   if (ctx.query.get("dry_run") !== "true") {
     requireMatch(ctx, viewZone(user, zone), (z) => z.content_version);
   }
-  const changes = changesOf(zone.sets, restored(zone, body).values());
+  const changes = changesOf(sets, restored(zone, body, viewName).values());
   const asBatch = changes.map(({ name, type, after }): Change => {
     const set = { name: name ?? "", type: type ?? "" };
     return after === null
       ? { op: "delete", ...set, version: "" }
       : { op: "put", ...set, version: null, ...after };
   });
-  return edit(ctx, user, zone, changes, checkZone(zone, asBatch));
+  return edit(ctx, user, zone, changes, checkZone(zone, asBatch, view), sets, undefined, viewName);
 }
 
 /** Moves the DNSSEC process forward when a waiting period has ended (specs/006). */
@@ -1536,7 +1930,7 @@ function viewDnssec(zone: StoredZone): Dnssec {
 function dnssec(ctx: Context, user: StoredUser, zone: StoredZone, action?: string) {
   const view = viewDnssec(zone);
   if (action === undefined) return withTag(view);
-  requireAdministrator(user);
+  requireCapability(user, zone, "manage_dnssec");
   requireMatch(ctx, view, ownVersion);
   const body = ctx.body as DnssecOptions;
   const current = zone.dnssec;
@@ -1616,7 +2010,7 @@ function checkNewName(items: { name: string }[], name: string, taken: string): v
 }
 
 function tsigKeys(ctx: Context, user: StoredUser, zone: StoredZone, id?: string) {
-  requireEditor(user, zone);
+  requireCapability(user, zone, "manage_tsig");
   if (ctx.method === "GET") return paginate(zone.tsigKeys, ctx);
   if (ctx.method === "DELETE") {
     const key = zone.tsigKeys.find((k) => k.id === id);
@@ -1667,9 +2061,25 @@ function tokens(ctx: Context, user: StoredUser, id?: string) {
   const body = ctx.body as NewToken;
   if (body.name.trim() === "") throw invalid("name", "Enter a name.");
   checkNewName(user.tokens, body.name, "You already have a token with this name.");
-  const noZone = (body.zones ?? []).findIndex((zone) => roleIn(user, zone) === undefined);
-  if (noZone >= 0 || (body.zones ?? []).some((zone) => !state.zones.has(zone))) {
-    throw invalid("zones", "There is no such zone.", Math.max(noZone, 0));
+  const hasAllGroups = Boolean(body.all_record_groups);
+  const explicitGroups = body.record_groups ?? [];
+  const hasGroups = hasAllGroups || explicitGroups.length > 0;
+  if (hasAllGroups && explicitGroups.length > 0) {
+    throw invalid("record_groups", "Cannot set both all_record_groups and record_groups.");
+  }
+  const explicitViews = body.views ?? [];
+  const explicitCaps = body.capabilities ?? [];
+  if (
+    body.acme_only &&
+    (explicitViews.length > 0 ||
+      hasGroups ||
+      explicitCaps.length > 0 ||
+      (body.rules?.length ?? 0) > 0)
+  ) {
+    throw invalid(
+      "acme_only",
+      "Cannot combine acme_only with views, record_groups, capabilities, or rules.",
+    );
   }
   if (body.acme_only && body.role !== "editor") {
     throw invalid("role", "A token restricted to ACME challenges has the role editor.");
@@ -1677,24 +2087,120 @@ function tokens(ctx: Context, user: StoredUser, id?: string) {
   if (body.acme_name !== null && (!body.acme_only || nameError(body.acme_name) !== undefined)) {
     throw invalid("acme_name", "Must be a complete name, or null.");
   }
-  const reach =
-    body.zones === null
-      ? [user.administrator ? ("administrator" as const) : undefined]
-      : body.zones.map((z) => roleIn(user, z));
-  const own: Role[] =
-    body.zones === null && !user.administrator
-      ? user.permissions
-          .map((p) => p.role)
-          .filter((r): r is Exclude<ZoneRole, "none"> => r !== "none")
-      : [];
-  const best = [...reach, ...own].filter((r): r is Role => r !== undefined);
-  if (best.length === 0 || best.every((r) => rank[r] < rank[body.role])) {
+  const zonesList = body.zones;
+  if (zonesList !== null) {
+    if (zonesList.length === 0 && !hasGroups) {
+      throw invalid("zones", "Enter at least one zone.");
+    }
+    for (const [i, zoneName] of zonesList.entries()) {
+      const z = state.zones.get(zoneName);
+      if (z === undefined || evalZone(user, z).role === undefined) {
+        throw invalid("zones", "There is no such zone.", i);
+      }
+    }
+  }
+  for (const [i, gname] of explicitGroups.entries()) {
+    const g = state.recordGroups.get(gname);
+    if (g === undefined || groupRoleOf(user, g) === null) {
+      throw invalid("record_groups", "There is no such record group.", i);
+    }
+  }
+  for (const [i, entry] of explicitViews.entries()) {
+    const z = state.zones.get(entry.zone);
+    if (z === undefined) throw invalid("views", "There is no such zone.", i);
+    if (zonesList !== null && !zonesList.includes(entry.zone)) {
+      throw invalid("views", "Zone must be included in zones.", i);
+    }
+    const ev = evalZone(user, z);
+    if (entry.views.length === 0) throw invalid("views", "Select at least one view.", i);
+    for (const vn of entry.views) {
+      if (vn !== "@default" && !validViewName.test(vn)) {
+        throw invalid("views", "Invalid view name.", i);
+      }
+      const actual = vn === "@default" ? "" : vn;
+      const vr = ev.viewRole(actual);
+      if (vr === null) throw invalid("views", "There is no such view.", i);
+      if (rank[vr] < rank[body.role]) {
+        throw invalid("role", "A token cannot do more than your account in these views.");
+      }
+    }
+  }
+  if (explicitCaps.length > 0) {
+    if (body.role === "viewer") {
+      throw invalid(
+        "capabilities",
+        "Capabilities require role editor, zone_admin, or administrator.",
+      );
+    }
+    for (const [i, cap] of explicitCaps.entries()) {
+      if (!allCapabilityNames.includes(cap)) {
+        throw invalid("capabilities", "Unknown capability.", i);
+      }
+      if (explicitViews.length > 0 && cap !== "manage_groups_binding") {
+        throw invalid(
+          "capabilities",
+          "Whole-zone capabilities cannot be combined with explicit views (only manage_groups_binding is allowed).",
+          i,
+        );
+      }
+    }
+  }
+
+  const bestRoles: Role[] = [];
+  if (zonesList === null) {
+    if (user.administrator) bestRoles.push("administrator");
+    else {
+      for (const z of state.zones.values()) {
+        const r = evalZone(user, z).role;
+        if (r !== undefined) bestRoles.push(r);
+      }
+      for (const g of state.recordGroups.values()) {
+        const gr = groupRoleOf(user, g);
+        if (gr === "group_admin") bestRoles.push("zone_admin");
+        else if (gr === "editor") bestRoles.push("editor");
+        else if (gr === "viewer") bestRoles.push("viewer");
+      }
+    }
+  } else if (zonesList.length > 0) {
+    for (const zn of zonesList) {
+      const r = roleIn(user, zn);
+      if (r !== undefined) bestRoles.push(r);
+    }
+    if (bestRoles.some((r) => rank[r] < rank[body.role])) {
+      throw invalid("role", "A token cannot do more than your account in these zones.");
+    }
+  } else {
+    // Groups-only token
+    const targetGroups = hasAllGroups
+      ? [...state.recordGroups.values()].filter((g) => groupRoleOf(user, g) !== null)
+      : explicitGroups
+          .map((n) => state.recordGroups.get(n))
+          .filter((g): g is StoredRecordGroup => g !== undefined);
+    for (const g of targetGroups) {
+      const gr = groupRoleOf(user, g);
+      if (gr === "group_admin") bestRoles.push("zone_admin");
+      else if (gr === "editor") bestRoles.push("editor");
+      else if (gr === "viewer") bestRoles.push("viewer");
+    }
+  }
+  if (bestRoles.length === 0 || bestRoles.every((r) => rank[r] < rank[body.role])) {
     throw invalid("role", "A token cannot do more than your account in these zones.");
   }
-  const token = {
-    ...body,
+
+  const token: Token = {
     id: nextVersion(state),
+    name: body.name,
+    role: body.role,
+    zones: body.zones,
+    ...(explicitViews.length > 0 ? { views: explicitViews } : {}),
+    ...(body.all_record_groups ? { all_record_groups: true } : {}),
+    ...(explicitGroups.length > 0 ? { record_groups: [...explicitGroups].sort() } : {}),
+    ...(explicitCaps.length > 0 ? { capabilities: [...explicitCaps].sort() } : {}),
+    acme_only: body.acme_only,
+    acme_name: body.acme_name,
+    ...(body.rules && body.rules.length > 0 ? { rules: body.rules } : {}),
     created_at: isoAt(0),
+    expires_at: body.expires_at,
     last_used_at: null,
     version: nextVersion(state),
   };
@@ -1703,9 +2209,46 @@ function tokens(ctx: Context, user: StoredUser, id?: string) {
   return created({ token, secret: `simulated-${fakeHex(token.id, 40)}` });
 }
 
-function users(ctx: Context, admin: StoredUser, rest: string[]) {
-  requireAdministrator(admin);
-  const [username, section, zoneName] = rest;
+function checkTenantAdminTargetUser(
+  caller: StoredUser,
+  target: StoredUser,
+  resourceTenantId: string | null,
+  write: boolean,
+  collection: boolean,
+): void {
+  if (caller.administrator) return;
+  if (!isAnyTenantAdmin(caller)) {
+    throw new Failure("forbidden", "Only administrators or tenant admins can do this.");
+  }
+  if (!collection) {
+    if (resourceTenantId === null || !isTenantAdminOf(caller, resourceTenantId)) {
+      throw notFound();
+    }
+    const tenant = state.tenants.get(resourceTenantId);
+    if (!tenant?.members.has(target.username)) throw notFound();
+    if (write && target.administrator) throw notFound();
+    return;
+  }
+  for (const t of state.tenants.values()) {
+    if (isTenantAdminOf(caller, t.slug) && t.members.has(target.username)) return;
+  }
+  throw notFound();
+}
+
+function users(ctx: Context, caller: StoredUser, rest: string[]) {
+  const [username, section, targetName] = rest;
+  if (username !== undefined && (section === "permissions" || section === "group-permissions")) {
+    const target = state.users.get(username);
+    if (target === undefined) {
+      if (!caller.administrator && !isAnyTenantAdmin(caller)) {
+        throw new Failure("forbidden", "Only administrators can do this.");
+      }
+      throw notFound();
+    }
+    if (section === "permissions") return permissions(ctx, caller, target, targetName);
+    return groupPermissions(ctx, caller, target, targetName);
+  }
+  requireAdministrator(caller);
   if (username === undefined) {
     if (ctx.method === "GET") {
       const all = [...state.users.values()].sort((a, b) => a.username.localeCompare(b.username));
@@ -1733,15 +2276,15 @@ function users(ctx: Context, admin: StoredUser, rest: string[]) {
       version: nextVersion(state),
       password: body.password,
       permissions: [],
+      groupPermissions: [],
       tokens: [],
     };
     state.users.set(name, added);
-    audit(admin, "user.create", name);
+    audit(caller, "user.create", name);
     return withTag(publicUser(added), 201);
   }
   const user = state.users.get(username);
   if (user === undefined) throw notFound();
-  if (section === "permissions") return permissions(ctx, admin, user, zoneName);
   if (ctx.method === "GET") return withTag(publicUser(user));
 
   requireMatch(ctx, publicUser(user), ownVersion);
@@ -1757,44 +2300,370 @@ function users(ctx: Context, admin: StoredUser, rest: string[]) {
   }
   if (ctx.method === "DELETE") {
     state.users.delete(user.username);
-    audit(admin, "user.delete", user.username);
+    for (const t of state.tenants.values()) t.members.delete(user.username);
+    audit(caller, "user.delete", user.username);
     return nothing;
   }
   if (change.password !== undefined) {
-    if (user === admin) {
+    if (user === caller) {
       throw invalid("password", "Change your own password in your account, with the current one.");
     }
     const problem = passwordProblem(user.username, change.password);
     if (problem !== undefined) throw invalid("password", problem);
     user.password = change.password;
     user.must_change_password = true;
-    audit(admin, "user.password_reset", user.username);
+    audit(caller, "user.password_reset", user.username);
   } else {
     Object.assign(user, change);
-    audit(admin, "user.update", user.username);
+    audit(caller, "user.update", user.username);
   }
   user.version = nextVersion(state);
   return withTag(publicUser(user));
 }
 
-function permissions(ctx: Context, admin: StoredUser, user: StoredUser, zoneName?: string) {
-  if (ctx.method === "GET") return paginate(user.permissions, ctx);
-  if (zoneName === undefined || !state.zones.has(zoneName)) throw notFound();
+function permissions(ctx: Context, caller: StoredUser, user: StoredUser, zoneName?: string) {
+  if (zoneName === undefined) {
+    if (ctx.method !== "GET") throw new Failure("method_not_allowed", "Method not allowed.");
+    checkTenantAdminTargetUser(caller, user, null, false, true);
+    const list = caller.administrator
+      ? user.permissions
+      : user.permissions.filter((p) => {
+          const z = state.zones.get(p.zone);
+          return (
+            z !== undefined &&
+            z.tenantId !== null &&
+            isTenantAdminOf(caller, z.tenantId) &&
+            (state.tenants.get(z.tenantId)?.members.has(user.username) ?? false)
+          );
+        });
+    return paginate(list, ctx);
+  }
+  const zone = state.zones.get(zoneName);
+  if (zone === undefined) {
+    checkTenantAdminTargetUser(caller, user, null, ctx.method !== "GET", false);
+    throw notFound();
+  }
+  checkTenantAdminTargetUser(caller, user, zone.tenantId, ctx.method !== "GET", false);
   const current = user.permissions.find((p) => p.zone === zoneName) ?? null;
+  if (ctx.method === "GET") {
+    if (current === null) throw notFound();
+    return withTag(current);
+  }
   const others = user.permissions.filter((p) => p !== current);
   if (ctx.method === "DELETE") {
     if (current === null) throw notFound();
     requireMatch(ctx, current, ownVersion);
     user.permissions = others;
-    audit(admin, "permission.delete", user.username, current.zone);
+    audit(caller, "permission.delete", user.username, current.zone);
     return nothing;
   }
   requireMatch(ctx, current, ownVersion);
-  const { role } = ctx.body as PermissionInput;
-  const permission = { zone: zoneName, role, version: nextVersion(state) };
+  const body = ctx.body as PermissionInput;
+  const viewsMode = body.views_mode ?? "all";
+  if (body.role === "none" && viewsMode !== "explicit") {
+    throw invalid("views_mode", "Role none requires views_mode explicit.");
+  }
+  let viewsList: ViewPermission[] = [];
+  if (viewsMode === "all") {
+    if (body.views && body.views.length > 0) {
+      throw invalid("views", "Views map is only allowed when views_mode is explicit.");
+    }
+  } else {
+    const rawViews = body.views ?? [];
+    if (rawViews.length === 0) {
+      throw invalid("views", "At least one view entry is required when views_mode is explicit.");
+    }
+    const seen = new Set<string>();
+    for (const [i, entry] of rawViews.entries()) {
+      if (entry.view !== "@default" && !validViewName.test(entry.view)) {
+        throw invalid("views", "Invalid view name.", i);
+      }
+      if (seen.has(entry.view)) throw invalid("views", "Duplicate view entry.", i);
+      seen.add(entry.view);
+    }
+    if (body.role === "none" && !rawViews.some((v) => v.role === "viewer" || v.role === "editor")) {
+      throw invalid("views", "At least one view must allow viewer or editor when role is none.");
+    }
+    viewsList = [...rawViews].sort((a, b) =>
+      a.view === "@default" ? -1 : b.view === "@default" ? 1 : a.view.localeCompare(b.view),
+    );
+  }
+  let caps = defaultZoneCapabilities(body.role);
+  if (body.capabilities !== undefined && body.capabilities !== null) {
+    const merged: ZoneCapabilities = {
+      ...caps,
+      ...body.capabilities,
+    };
+    if ((body.role === "none" || body.role === "viewer") && anyCap(merged)) {
+      throw invalid("capabilities", "Capabilities require role editor or zone_admin.");
+    }
+    caps =
+      body.role === "none" || body.role === "viewer" ? defaultZoneCapabilities("none") : merged;
+  }
+  const recordRules = body.record_rules ?? [];
+  if (recordRules.length > 0 && (body.capabilities === undefined || body.capabilities === null)) {
+    caps = { ...caps, manage_tsig: false, manage_groups_binding: false };
+  }
+  const permission: Permission = {
+    zone: zoneName,
+    role: body.role,
+    views_mode: viewsMode,
+    views: viewsList,
+    capabilities: caps,
+    record_rules: recordRules,
+    version: nextVersion(state),
+  };
   user.permissions = [...others, permission].sort((a, b) => a.zone.localeCompare(b.zone));
-  audit(admin, "permission.set", user.username, `${role} in ${zoneName}`);
+  audit(caller, "permission.set", user.username, `${body.role} in ${zoneName}`);
   return withTag(permission);
+}
+
+function groupPermissions(ctx: Context, caller: StoredUser, user: StoredUser, groupName?: string) {
+  if (groupName === undefined) {
+    if (ctx.method !== "GET") throw new Failure("method_not_allowed", "Method not allowed.");
+    checkTenantAdminTargetUser(caller, user, null, false, true);
+    const list = caller.administrator
+      ? user.groupPermissions
+      : user.groupPermissions.filter((gp) => {
+          const g = state.recordGroups.get(gp.group);
+          return (
+            g !== undefined &&
+            g.tenantId !== null &&
+            isTenantAdminOf(caller, g.tenantId) &&
+            (state.tenants.get(g.tenantId)?.members.has(user.username) ?? false)
+          );
+        });
+    return paginate(list, ctx);
+  }
+  if (!validGroupName.test(groupName)) throw notFound();
+  const group = state.recordGroups.get(groupName);
+  if (group === undefined) {
+    checkTenantAdminTargetUser(caller, user, null, ctx.method !== "GET", false);
+    throw notFound();
+  }
+  checkTenantAdminTargetUser(caller, user, group.tenantId, ctx.method !== "GET", false);
+  const current = user.groupPermissions.find((gp) => gp.group === groupName) ?? null;
+  if (ctx.method === "GET") {
+    if (current === null) throw notFound();
+    return withTag(current);
+  }
+  const others = user.groupPermissions.filter((gp) => gp !== current);
+  if (ctx.method === "DELETE") {
+    if (current === null) throw notFound();
+    requireMatch(ctx, current, ownVersion);
+    user.groupPermissions = others;
+    audit(caller, "group_permission.delete", user.username, groupName);
+    return nothing;
+  }
+  requireMatch(ctx, current, ownVersion);
+  const { role } = ctx.body as GroupPermissionInput;
+  const gp: GroupPermission = { group: groupName, role, version: nextVersion(state) };
+  user.groupPermissions = [...others, gp].sort((a, b) => a.group.localeCompare(b.group));
+  audit(caller, "group_permission.set", user.username, `${role} on ${groupName}`);
+  return withTag(gp);
+}
+
+function viewTenant(t: StoredTenant): Tenant {
+  const counts = tenantResourceCounts(t.slug);
+  return {
+    slug: t.slug,
+    name: t.name,
+    description: t.description,
+    quotas: { ...t.quotas },
+    allowed_zone_suffixes: [...t.allowedZoneSuffixes],
+    zone_count: counts.zones,
+    rrset_count: counts.rrsets,
+    record_group_count: counts.groups,
+    member_count: t.members.size,
+    created_at: t.created_at,
+    version: t.version,
+  };
+}
+
+function validateTenantFields(
+  body: NewTenant | TenantUpdate,
+  needSlug: boolean,
+): {
+  slug: string;
+  name: string;
+  description: string;
+  quotas: Tenant["quotas"];
+  allowedZoneSuffixes: string[];
+} {
+  let slug = "";
+  if (needSlug) {
+    slug = (body as NewTenant).slug.trim();
+    if (!validTenantSlug.test(slug)) {
+      throw invalid(
+        "slug",
+        "Must start with a lowercase letter or digit and contain only lowercase letters, digits, hyphens and underscores.",
+      );
+    }
+  }
+  const name = body.name.trim();
+  if (name === "" || name.length > 128) {
+    throw invalid("name", "Must be from 1 to 128 characters.");
+  }
+  const description = body.description ?? "";
+  if (description.length > 500) {
+    throw invalid("description", "Description has at most 500 characters.");
+  }
+  const q = body.quotas ?? {};
+  const quotas = {
+    max_zones: q.max_zones ?? 0,
+    max_rrsets: q.max_rrsets ?? 0,
+    max_record_groups: q.max_record_groups ?? 0,
+    max_views_per_zone: q.max_views_per_zone ?? 0,
+  };
+  for (const [field, val, max] of [
+    ["max_zones", quotas.max_zones, 1_000_000],
+    ["max_rrsets", quotas.max_rrsets, 1_000_000],
+    ["max_record_groups", quotas.max_record_groups, 1_000_000],
+    ["max_views_per_zone", quotas.max_views_per_zone, 32],
+  ] as const) {
+    if (!Number.isInteger(val) || val < 0 || val > max) {
+      throw invalid("quotas", `${field} must be a whole number from 0 to ${String(max)}.`);
+    }
+  }
+  const rawSuffixes = body.allowed_zone_suffixes ?? [];
+  const allowedZoneSuffixes: string[] = [];
+  for (const [i, s] of rawSuffixes.entries()) {
+    const clean = s.trim().toLowerCase().replace(/\.$/, "");
+    if (clean === "" || nameError(clean) !== undefined) {
+      throw invalid("allowed_zone_suffixes", "Must be a valid DNS suffix.", i);
+    }
+    if (!allowedZoneSuffixes.includes(clean)) allowedZoneSuffixes.push(clean);
+  }
+  return { slug, name, description, quotas, allowedZoneSuffixes };
+}
+
+function tenants(ctx: Context, caller: StoredUser, rest: string[]) {
+  const [slug, section, memberName] = rest;
+  if (slug === undefined) {
+    if (ctx.method === "GET") {
+      const visible = [...state.tenants.values()]
+        .filter((t) => caller.administrator || t.members.has(caller.username))
+        .sort((a, b) => a.slug.localeCompare(b.slug));
+      return paginate(visible.map(viewTenant), ctx);
+    }
+    if (ctx.method === "POST") {
+      requireAdministrator(caller);
+      const parsed = validateTenantFields(ctx.body as NewTenant, true);
+      if (state.tenants.has(parsed.slug)) {
+        const detail = `The tenant ${parsed.slug} already exists.`;
+        throw new Failure("name_in_use", detail, { errors: [finding("slug", detail)] });
+      }
+      const createdTenant: StoredTenant = {
+        slug: parsed.slug,
+        name: parsed.name,
+        description: parsed.description,
+        quotas: parsed.quotas,
+        allowedZoneSuffixes: parsed.allowedZoneSuffixes,
+        created_at: isoAt(0),
+        version: nextVersion(state),
+        members: new Map(),
+      };
+      state.tenants.set(createdTenant.slug, createdTenant);
+      audit(caller, "tenant.create", createdTenant.slug);
+      return withTag(viewTenant(createdTenant), 201);
+    }
+    throw new Failure("method_not_allowed", "Method not allowed.");
+  }
+
+  if (!validTenantSlug.test(slug)) throw notFound();
+  const tenant = state.tenants.get(slug);
+
+  if (section === "members") {
+    if (!caller.administrator && !isAnyTenantAdmin(caller)) {
+      throw new Failure("forbidden", "Only administrators or tenant admins can manage members.");
+    }
+    if (tenant === undefined || (!caller.administrator && !isTenantAdminOf(caller, slug))) {
+      throw notFound();
+    }
+    if (memberName === undefined) {
+      if (ctx.method !== "GET") throw new Failure("method_not_allowed", "Method not allowed.");
+      const list = [...tenant.members.values()]
+        .filter((m) => {
+          if (caller.administrator) return true;
+          const u = state.users.get(m.username);
+          return u !== undefined && !u.administrator;
+        })
+        .sort((a, b) => a.username.localeCompare(b.username));
+      return paginate(list, ctx);
+    }
+    const target = state.users.get(memberName.toLowerCase());
+    const current = target === undefined ? null : (tenant.members.get(target.username) ?? null);
+    if (
+      !caller.administrator &&
+      (target === undefined || target.administrator || current === null)
+    ) {
+      throw notFound();
+    }
+    if (ctx.method === "GET") {
+      if (current === null) throw notFound();
+      return withTag(current);
+    }
+    if (ctx.method === "DELETE") {
+      if (current === null || target === undefined) throw notFound();
+      requireMatch(ctx, current, ownVersion);
+      tenant.members.delete(target.username);
+      audit(caller, "tenant_member.delete", `${slug}/${target.username}`);
+      return nothing;
+    }
+    if (ctx.method === "PUT") {
+      if (target === undefined) throw notFound();
+      requireMatch(ctx, current, ownVersion);
+      const { role } = ctx.body as TenantMemberInput;
+      const member: TenantMember = {
+        tenant: slug,
+        username: target.username,
+        role,
+        version: nextVersion(state),
+      };
+      tenant.members.set(target.username, member);
+      audit(caller, "tenant_member.set", `${slug}/${target.username}`, role);
+      return withTag(member);
+    }
+    throw new Failure("method_not_allowed", "Method not allowed.");
+  }
+
+  if (section !== undefined) throw new Failure("route_not_found", "The API has no such path.");
+  if (tenant === undefined || (!caller.administrator && !tenant.members.has(caller.username))) {
+    throw notFound();
+  }
+  if (ctx.method === "GET") return withTag(viewTenant(tenant));
+  requireAdministrator(caller);
+  requireMatch(ctx, viewTenant(tenant), ownVersion);
+  if (ctx.method === "PUT") {
+    const parsed = validateTenantFields(ctx.body as TenantUpdate, false);
+    tenant.name = parsed.name;
+    tenant.description = parsed.description;
+    tenant.quotas = parsed.quotas;
+    tenant.allowedZoneSuffixes = parsed.allowedZoneSuffixes;
+    tenant.version = nextVersion(state);
+    audit(caller, "tenant.update", tenant.slug);
+    return withTag(viewTenant(tenant));
+  }
+  if (ctx.method === "DELETE") {
+    const force = ctx.query.get("force") === "true";
+    const counts = tenantResourceCounts(tenant.slug);
+    if (counts.zones > 0 || counts.groups > 0) {
+      throw new Failure(
+        "tenant_in_use",
+        "This tenant still has assigned zones or record groups. Reassign or delete them first.",
+      );
+    }
+    if (tenant.members.size > 0 && !force) {
+      throw new Failure(
+        "tenant_in_use",
+        "This tenant still has members. Remove them or delete with force=true.",
+      );
+    }
+    state.tenants.delete(tenant.slug);
+    audit(caller, "tenant.delete", tenant.slug, `force=${String(force)}`);
+    return nothing;
+  }
+  throw new Failure("method_not_allowed", "Method not allowed.");
 }
 
 /** How something that turns itself off is now. */
@@ -1895,7 +2764,7 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
   switch (section) {
     case undefined:
       if (ctx.method === "DELETE") {
-        requireAdministrator(user);
+        requireManageZone(user, zone);
         requireMatch(ctx, viewZone(user, zone), ownVersion);
         state.zones.delete(zone.name);
         for (const u of state.users.values()) {
@@ -1909,13 +2778,13 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
       if (extra !== undefined && third !== undefined && rest.length === 3) {
         return singleRrset(ctx, user, zone, extra, third);
       }
-      return rrsets(ctx, zone);
+      return rrsets(ctx, user, zone);
     case "views":
       return views(ctx, user, zone, extra);
     case "batches":
       return batches(ctx, user, zone);
     case "history":
-      return history(ctx, zone);
+      return history(ctx, user, zone);
     case "restore":
       return withTag(restore(ctx, user, zone));
     case "dnssec":
@@ -1923,7 +2792,7 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
     case "tsig-keys":
       return tsigKeys(ctx, user, zone, extra);
     case "query-log": {
-      requireAdministrator(user);
+      requireCapability(user, zone, "manage_options");
       requireMatch(ctx, viewZone(user, zone), ownVersion);
       const { enabled, hours } = ctx.body as ZoneSwitchChange;
       zone.queryLog = { enabled, until: enabled ? until(hours) : null };
@@ -1932,7 +2801,7 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
       return withTag(viewZone(user, zone));
     }
     case "ecs": {
-      requireAdministrator(user);
+      requireCapability(user, zone, "manage_options");
       requireMatch(ctx, viewZone(user, zone), ownVersion);
       const { enabled } = ctx.body as ZoneEcsChange;
       zone.ecsEnabled = enabled;
@@ -1941,9 +2810,21 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
       return withTag(viewZone(user, zone));
     }
     case "options": {
-      requireAdministrator(user);
+      requireCapability(user, zone, "manage_options");
       requireMatch(ctx, viewZone(user, zone), ownVersion);
       const body = ctx.body as ZoneOptionsChange;
+      if ("tenant_id" in body) {
+        requireAdministrator(user);
+        const tid = body.tenant_id?.trim() ?? "";
+        if (tid === "") {
+          zone.tenantId = null;
+        } else {
+          if (!validTenantSlug.test(tid) || !state.tenants.has(tid)) {
+            throw invalid("tenant_id", "There is no tenant with this slug.");
+          }
+          zone.tenantId = tid;
+        }
+      }
       if (body.disabled !== undefined) {
         zone.disabled = body.disabled;
       }
@@ -1967,20 +2848,21 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
         zone.reportChannel = rc === null ? null : rc.trim().replace(/\.$/, "");
       }
       if ("record_groups" in body) {
+        requireCapability(user, zone, "manage_groups_binding");
         if (zone.kind !== "primary" || zone.aliasOf !== null) {
           throw new Failure(
             "zone_read_only",
             "Record groups can only be attached to primary non-alias zones.",
           );
         }
-        zone.recordGroups = validateRecordGroupList(body.record_groups);
+        zone.recordGroups = validateRecordGroupList(user, body.record_groups);
       }
       zone.version = record(state, zone, byWeb(user), [changeOf("zone", "changed")]).id;
       audit(user, "zone.options", zone.name);
       return withTag(viewZone(user, zone));
     }
     case "import": {
-      requireEditor(user, zone);
+      const { sets, viewName } = targetView(ctx, user, zone, "editor");
       const body = ctx.body as ImportZoneInput;
       const dryRun = ctx.query.get("dry_run") === "true";
       const lines = body.content
@@ -2019,13 +2901,13 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
         });
       }
       const effective = parsed.filter((p) => {
-        const cur = zone.sets.get(setKey(p.name, p.type));
+        const cur = sets.get(setKey(p.name, p.type));
         if (cur === undefined) return true;
         return !wasEqual(cur.value, p.value) || !wasEqual(cur.meta ?? {}, p.meta ?? {});
       });
       if (!dryRun && effective.length > 0) {
-        applyBatch(state, zone, byWeb(user), effective);
-        audit(user, "zone.import", zone.name);
+        applyBatch(state, zone, byWeb(user), effective, sets, viewName);
+        audit(user, "zone.import", viewName === "" ? zone.name : `${zone.name}/${viewName}`);
       }
       const res: ImportZoneResult = {
         format: body.format === undefined || body.format === "auto" ? "bind" : body.format,
@@ -2037,8 +2919,9 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
       return res;
     }
     case "export": {
+      const { sets } = targetView(ctx, user, zone, "viewer");
       const lines = [`$ORIGIN ${zone.name}.`, "$TTL 3600"];
-      for (const s of zone.sets.values()) {
+      for (const s of sets.values()) {
         const owner = s.name === "@" ? `${zone.name}.` : `${s.name}.${zone.name}.`;
         const parts: string[] = [];
         if (s.meta?.disabled) parts.push("disabled");
@@ -2053,7 +2936,8 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
       });
     }
     case "clone": {
-      requireAdministrator(user);
+      requireManageZone(user, zone);
+      requireViewAccess(user, zone, "", "viewer");
       const { target } = ctx.body as CloneZoneInput;
       const targetName = target.trim().toLowerCase().replace(/\.$/, "");
       const problem = nameError(targetName);
@@ -2069,6 +2953,9 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
         ["ns1.example.net."],
         "hostmaster.example.net.",
         byWeb(user),
+        "primary",
+        null,
+        zone.tenantId,
       );
       const copyChanges: StoredChange[] = [];
       for (const s of zone.sets.values()) {
@@ -2085,7 +2972,7 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
       return withTag(viewZone(user, cloned), 201);
     }
     case "transfer": {
-      requireAdministrator(user);
+      requireCapability(user, zone, "manage_transfers");
       requireMatch(ctx, viewZone(user, zone), ownVersion);
       const { transfer } = ctx.body as ZoneTransferChange;
       validateTransferConfig(zone.kind, transfer);
@@ -2111,7 +2998,7 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
     case "transfer-status":
       return new Answer(200, viewTransferStatus(zone), { ETag: `"${zone.version}"` });
     case "resync": {
-      requireAdministrator(user);
+      requireCapability(user, zone, "manage_transfers");
       if (zone.kind !== "secondary" && zone.kind !== "secondary_catalog") {
         throw new Failure(
           "invalid_request",
@@ -2141,9 +3028,7 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
       return new Answer(200, viewTransferStatus(zone), { ETag: `"${zone.version}"` });
     }
     case "notify": {
-      if (roleIn(user, zone.name) === "viewer") {
-        throw new Failure("forbidden", "Your role in this zone does not allow this.");
-      }
+      requireCapability(user, zone, "manage_transfers");
       if (zone.kind === "secondary" || zone.kind === "secondary_catalog") {
         throw new Failure(
           "zone_read_only",
@@ -2423,8 +3308,13 @@ function groupLinks(
   return out;
 }
 
-function viewRecordGroup(g: StoredRecordGroup): RecordGroup {
+function viewRecordGroup(user: StoredUser, g: StoredRecordGroup): RecordGroup {
   const inactive = [...g.sets.values()].filter((s) => !viewGroupSetIn(g.sets, s).active).length;
+  const links = groupLinks(g.name);
+  const visibleCount = user.administrator
+    ? links.length
+    : links.filter((l) => evalZone(user, l.zone).viewRole(l.view?.name ?? "") !== null).length;
+  const gr = groupRoleOf(user, g);
   return {
     name: g.name,
     description: g.description,
@@ -2432,11 +3322,13 @@ function viewRecordGroup(g: StoredRecordGroup): RecordGroup {
     allow_apex_ns: g.allowApexNS,
     rrset_count: g.sets.size,
     inactive_rrset_count: inactive,
-    zone_count: groupLinks(g.name).length,
+    zone_count: visibleCount,
     created_at: g.created_at,
     updated_at: g.updated_at,
     content_version: g.content,
     version: g.version,
+    tenant_id: g.tenantId,
+    ...(gr !== null ? { role: gr } : {}),
   };
 }
 
@@ -2655,9 +3547,9 @@ function recordGroupRoutes(
 ) {
   if (name === undefined) {
     if (ctx.method === "GET") {
-      requireRecordGroupReader(user);
       const search = (ctx.query.get("search") ?? "").trim().toLowerCase();
       const visible = [...state.recordGroups.values()]
+        .filter((g) => groupRoleOf(user, g) !== null)
         .filter(
           (g) =>
             search === "" ||
@@ -2666,11 +3558,34 @@ function recordGroupRoutes(
         )
         .sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true }));
       const page = paginate(visible, ctx);
-      return { ...page, items: page.items.map(viewRecordGroup) };
+      return { ...page, items: page.items.map((g) => viewRecordGroup(user, g)) };
     }
     if (ctx.method === "POST") {
-      requireAdministrator(user);
       const body = ctx.body as RecordGroupCreateRequest;
+      const tenantId =
+        body.tenant_id !== undefined && body.tenant_id !== null && body.tenant_id.trim() !== ""
+          ? body.tenant_id.trim()
+          : null;
+      if (tenantId !== null && !validTenantSlug.test(tenantId)) {
+        throw invalid("tenant_id", "Must be a valid tenant slug.");
+      }
+      if (!user.administrator) {
+        if (tenantId === null || !isTenantAdminOf(user, tenantId)) {
+          throw new Failure(
+            "forbidden",
+            "Only administrators or tenant admins can create record groups.",
+          );
+        }
+        const t = state.tenants.get(tenantId);
+        if (t !== undefined && t.quotas.max_record_groups > 0) {
+          const counts = tenantResourceCounts(t.slug);
+          if (counts.groups + 1 > t.quotas.max_record_groups) {
+            throw new Failure("quota_exceeded", "Tenant max_record_groups quota exceeded.");
+          }
+        }
+      } else if (tenantId !== null && !state.tenants.has(tenantId)) {
+        throw invalid("tenant_id", "There is no tenant with this slug.");
+      }
       const cleanName = body.name.trim();
       if (!validGroupName.test(cleanName)) {
         throw invalid(
@@ -2691,6 +3606,7 @@ function recordGroupRoutes(
         description: desc,
         disabled: body.disabled ?? false,
         allowApexNS: body.allow_apex_ns ?? false,
+        tenantId,
         created_at: now,
         updated_at: now,
         version: ver,
@@ -2714,40 +3630,57 @@ function recordGroupRoutes(
         cleanName,
         `disabled=${String(createdGroup.disabled)} allow_apex_ns=${String(createdGroup.allowApexNS)}`,
       );
-      return withTag(viewRecordGroup(createdGroup), 201);
+      return withTag(viewRecordGroup(user, createdGroup), 201);
     }
     throw new Failure("method_not_allowed", "Method not allowed.");
   }
 
   const [section, extra, third] = rest;
-  // Require reader permission before disclosing group existence for reads; admin/editor for writes.
-  if (section === "detach") {
-    if (!hasAnyZoneEditor(user)) {
-      throw new Failure("forbidden", "You do not have editor access to any zone.");
-    }
-  } else {
-    requireRecordGroupReader(user);
-  }
   if (!validGroupName.test(name)) throw notFound();
   const group = state.recordGroups.get(name);
   if (group === undefined) throw notFound();
+  const gr = groupRoleOf(user, group);
+  if (gr === null) throw notFound();
+  const requireGroupEdit = () => {
+    if (gr !== "editor" && gr !== "group_admin") {
+      throw new Failure("forbidden", "Your role on this record group only allows reading.");
+    }
+  };
+  const requireGroupAdmin = () => {
+    if (gr !== "group_admin") {
+      throw new Failure("forbidden", "Only group administrators can change record group settings.");
+    }
+  };
 
   switch (section) {
     case undefined: {
-      if (ctx.method === "GET") return withTag(viewRecordGroup(group));
-      requireAdministrator(user);
-      requireMatch(ctx, viewRecordGroup(group), ownVersion);
+      if (ctx.method === "GET") return withTag(viewRecordGroup(user, group));
+      requireGroupAdmin();
+      requireMatch(ctx, viewRecordGroup(user, group), ownVersion);
       if (ctx.method === "PUT") {
         const body = ctx.body as RecordGroupUpdateRequest;
         if (
           body.description === undefined &&
           body.disabled === undefined &&
-          body.allow_apex_ns === undefined
+          body.allow_apex_ns === undefined &&
+          !("tenant_id" in body)
         ) {
           throw invalid(
             "description",
-            "At least one field (description, disabled, or allow_apex_ns) must be provided.",
+            "At least one field (description, disabled, allow_apex_ns, or tenant_id) must be provided.",
           );
+        }
+        if ("tenant_id" in body) {
+          requireAdministrator(user);
+          const tid = body.tenant_id?.trim() ?? "";
+          if (tid === "") {
+            group.tenantId = null;
+          } else {
+            if (!validTenantSlug.test(tid) || !state.tenants.has(tid)) {
+              throw invalid("tenant_id", "There is no tenant with this slug.");
+            }
+            group.tenantId = tid;
+          }
         }
         if (body.description !== undefined) {
           validateGroupDescriptionText(body.description);
@@ -2758,22 +3691,31 @@ function recordGroupRoutes(
         const batch = recordGroupHistory(state, group, byWeb(user), [groupChangeOf("changed")]);
         group.version = batch.id;
         audit(user, "record_group.update", group.name);
-        return withTag(viewRecordGroup(group));
+        return withTag(viewRecordGroup(user, group));
       }
       if (ctx.method === "DELETE") {
         const force = ctx.query.get("force") === "true";
         const links = groupLinks(group.name);
         if (links.length > 0 && !force) {
           const visible = links
-            .filter((l) => roleIn(user, l.zone.name) !== undefined)
+            .filter((l) => evalZone(user, l.zone).viewRole(l.view?.name ?? "") !== null)
             .map((l) => ({ zone: l.zone.name, view: l.view?.name ?? null }));
+          const count = user.administrator ? links.length : visible.length;
           throw new Failure(
             "group_in_use",
-            `The record group is still attached to ${String(links.length)} ${links.length === 1 ? "zone or view" : "zones or views"}.`,
-            { zone_count: links.length, zones: visible },
+            `The record group is still attached to ${String(count)} ${count === 1 ? "zone or view" : "zones or views"}.`,
+            { zone_count: count, zones: visible },
           );
         }
         if (force) {
+          for (const link of links) {
+            if (!evalZone(user, link.zone).capabilities.manage_groups_binding) {
+              throw new Failure(
+                "forbidden",
+                "Cannot detach from a zone without manage_groups_binding.",
+              );
+            }
+          }
           for (const link of links) {
             if (link.view !== null) {
               link.view.recordGroups = link.view.recordGroups.filter((g) => g !== group.name);
@@ -2785,6 +3727,9 @@ function recordGroupRoutes(
           }
         }
         state.recordGroups.delete(group.name);
+        for (const u of state.users.values()) {
+          u.groupPermissions = u.groupPermissions.filter((gp) => gp.group !== group.name);
+        }
         audit(user, "record_group.delete", group.name, `force=${String(force)}`);
         return nothing;
       }
@@ -2792,7 +3737,7 @@ function recordGroupRoutes(
     }
     case "rrsets": {
       if (extra !== undefined && third !== undefined && rest.length === 3) {
-        requireAdministrator(user);
+        requireGroupEdit();
         const setName = extra.toLowerCase();
         const setType = canonicalType(third);
         const current = groupRRsetIn(group, setName, setType);
@@ -2846,7 +3791,7 @@ function recordGroupRoutes(
       return paginate(list, ctx);
     }
     case "batches": {
-      requireAdministrator(user);
+      requireGroupEdit();
       const { changes } = ctx.body as GroupBatchRequest;
       if (changes.length < 1 || changes.length > 1000) {
         throw invalid("changes", "A batch has from 1 to 1000 changes.");
@@ -2872,7 +3817,7 @@ function recordGroupRoutes(
     }
     case "zones": {
       const visible: GroupZoneLink[] = groupLinks(group.name)
-        .filter((l) => roleIn(user, l.zone.name) !== undefined)
+        .filter((l) => evalZone(user, l.zone).viewRole(l.view?.name ?? "") !== null)
         .map((l) => ({
           zone: l.zone.name,
           view: l.view?.name ?? null,
@@ -2905,7 +3850,9 @@ function recordGroupRoutes(
       for (const t of body.targets) {
         const zoneName = t.zone.trim().toLowerCase().replace(/\.$/, "");
         const zone = visibleZone(user, zoneName);
-        requireEditor(user, zone);
+        const viewName = t.view !== undefined && t.view !== null ? t.view.trim() : "";
+        requireViewAccess(user, zone, viewName, "editor");
+        requireCapability(user, zone, "manage_groups_binding");
         if (zone.kind !== "primary" || zone.aliasOf !== null) {
           throw new Failure(
             "zone_read_only",
@@ -2913,8 +3860,8 @@ function recordGroupRoutes(
           );
         }
         let view: StoredView | null = null;
-        if (t.view !== undefined && t.view !== null && t.view !== "") {
-          view = zone.views.get(t.view) ?? null;
+        if (viewName !== "") {
+          view = zone.views.get(viewName) ?? null;
           if (view === null) throw notFound();
         }
         const list = view !== null ? view.recordGroups : zone.recordGroups;
@@ -2962,6 +3909,9 @@ function recordGroupRoutes(
       } satisfies GroupLinkResult;
     }
     case "detach": {
+      if (!hasAnyZoneEditor(user)) {
+        throw new Failure("forbidden", "You do not have editor access to any zone.");
+      }
       const body = ctx.body as GroupDetachRequest;
       if (body.targets.length === 0) {
         throw invalid("targets", "Provide at least one target zone or view.");
@@ -2971,10 +3921,12 @@ function recordGroupRoutes(
       for (const t of body.targets) {
         const zoneName = t.zone.trim().toLowerCase().replace(/\.$/, "");
         const zone = visibleZone(user, zoneName);
-        requireEditor(user, zone);
+        const viewName = t.view !== undefined && t.view !== null ? t.view.trim() : "";
+        requireViewAccess(user, zone, viewName, "editor");
+        requireCapability(user, zone, "manage_groups_binding");
         let view: StoredView | null = null;
-        if (t.view !== undefined && t.view !== null && t.view !== "") {
-          view = zone.views.get(t.view) ?? null;
+        if (viewName !== "") {
+          view = zone.views.get(viewName) ?? null;
           if (view === null) throw notFound();
         }
         resolvedTargets.push({ zone, view });
@@ -2983,7 +3935,14 @@ function recordGroupRoutes(
       const outcomes: GroupTargetOutcome[] = [];
       for (const { zone, view } of resolvedTargets) {
         if (materialize) {
-          const composed = composeTarget(zone, view ?? undefined);
+          const ev = evalZone(user, zone);
+          const composed = composeTarget(
+            zone,
+            view ?? undefined,
+            undefined,
+            ev.defaultViewRole !== null,
+            (g) => canSeeGroup(user, g),
+          );
           const targetSets = view !== null ? view.sets : zone.sets;
           const matChanges: StoredChange[] = [];
           for (const entry of composed.entries) {
@@ -3016,7 +3975,7 @@ function recordGroupRoutes(
             }
           }
           if (matChanges.length > 0) {
-            applyBatch(state, zone, byWeb(user), matChanges, targetSets);
+            applyBatch(state, zone, byWeb(user), matChanges, targetSets, view?.name ?? "");
           }
         }
         const list = (view !== null ? view.recordGroups : zone.recordGroups).filter(
@@ -3062,11 +4021,11 @@ function recordGroupRoutes(
       return paginate(items, ctx);
     }
     case "restore": {
-      requireAdministrator(user);
+      requireGroupEdit();
       const body = ctx.body as RestoreTarget;
       const dryRun = ctx.query.get("dry_run") === "true";
       if (!dryRun) {
-        requireMatch(ctx, viewRecordGroup(group), (g) => g.content_version);
+        requireMatch(ctx, viewRecordGroup(user, group), (g) => g.content_version);
       }
       const pos = group.history.findIndex((b) => b.id === body.batch);
       const batch = group.history[pos];
@@ -3126,6 +4085,8 @@ function route(ctx: Context): unknown {
       return tokens(ctx, user, second);
     case "users":
       return users(ctx, user, ctx.path.slice(1));
+    case "tenants":
+      return tenants(ctx, user, ctx.path.slice(1));
     case "servers":
       return servers(ctx, user, second);
     case "debug":

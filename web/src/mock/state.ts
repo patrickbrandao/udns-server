@@ -8,6 +8,8 @@ import type {
   DnssecKey,
   GroupHistoryBatch,
   GroupHistoryChange,
+  GroupPermission,
+  GroupRole,
   GroupRRset,
   HistoryChange,
   Origin,
@@ -18,9 +20,13 @@ import type {
   Server,
   ServerSwitch,
   Switch,
+  TenantMember,
+  TenantQuotas,
+  TenantRole,
   Token,
   TsigKey,
   User,
+  ZoneCapabilities,
   ZoneKind,
   ZoneTransferConfig,
 } from "./shapes";
@@ -32,8 +38,45 @@ export const simulatedAccounts = [
   { username: "admin", description: "administrator" },
   { username: "editor", description: "edits some zones" },
   { username: "viewer", description: "only reads" },
+  { username: "acme-admin", description: "tenant admin for acme" },
   { username: "newcomer", description: "first access, no zones" },
 ] as const;
+
+export function defaultZoneCapabilities(
+  role: "none" | "viewer" | "editor" | "zone_admin" | "administrator",
+): ZoneCapabilities {
+  if (role === "administrator" || role === "zone_admin") {
+    return {
+      manage_dnssec: true,
+      manage_views: true,
+      manage_transfers: true,
+      manage_tsig: true,
+      manage_groups_binding: true,
+      manage_generate: true,
+      manage_options: true,
+    };
+  }
+  if (role === "editor") {
+    return {
+      manage_dnssec: false,
+      manage_views: false,
+      manage_transfers: false,
+      manage_tsig: true,
+      manage_groups_binding: true,
+      manage_generate: false,
+      manage_options: false,
+    };
+  }
+  return {
+    manage_dnssec: false,
+    manage_views: false,
+    manage_transfers: false,
+    manage_tsig: false,
+    manage_groups_binding: false,
+    manage_generate: false,
+    manage_options: false,
+  };
+}
 
 export interface StoredSetMeta {
   disabled?: boolean;
@@ -61,12 +104,24 @@ export interface StoredRecordGroup {
   description: string;
   disabled: boolean;
   allowApexNS: boolean;
+  tenantId: string | null;
   created_at: string;
   updated_at: string;
   version: string;
   content: string;
   sets: Map<string, StoredGroupSet>;
   history: GroupHistoryBatch[];
+}
+
+export interface StoredTenant {
+  slug: string;
+  name: string;
+  description: string;
+  quotas: TenantQuotas;
+  allowedZoneSuffixes: string[];
+  created_at: string;
+  version: string;
+  members: Map<string, TenantMember>;
 }
 
 export interface StoredSet {
@@ -107,7 +162,10 @@ export interface StoredZone {
   sets: Map<string, StoredSet>;
   views: Map<string, StoredView>;
   recordGroups: string[];
+  tenantId: string | null;
   history: Batch[];
+  /** Batch ID -> view name ("" for default view, or named view). */
+  historyViews: Map<string, string>;
   queryLog: Switch;
   ecsEnabled: boolean;
   disabled: boolean;
@@ -139,6 +197,7 @@ export interface StoredZone {
 export interface StoredUser extends User {
   password: string;
   permissions: Permission[];
+  groupPermissions: GroupPermission[];
   tokens: Token[];
 }
 
@@ -148,6 +207,7 @@ export interface State {
   failures: number;
   zones: Map<string, StoredZone>;
   recordGroups: Map<string, StoredRecordGroup>;
+  tenants: Map<string, StoredTenant>;
   users: Map<string, StoredUser>;
   servers: Server[];
   audit: AuditEntry[];
@@ -181,10 +241,12 @@ export function record(
   zone: StoredZone,
   info: BatchInfo,
   changes: HistoryChange[],
+  view = "",
 ): Batch {
   const id = nextVersion(state);
   const batch: Batch = { id, ...info, changes };
   zone.history.unshift(batch);
+  zone.historyViews.set(id, view);
   zone.content = id;
   zone.updated_at = info.time;
   return batch;
@@ -243,10 +305,11 @@ export function applyBatch(
   info: BatchInfo,
   changes: StoredChange[],
   targetSets: Map<string, StoredSet> = zone.sets,
+  viewName = "",
 ): Batch {
   const before = (c: StoredChange) => targetSets.get(setKey(c.name, c.type))?.value ?? null;
   const items = changes.map((c) => changeOfSet(c.name, c.type, before(c), c.value));
-  const batch = record(state, zone, info, items);
+  const batch = record(state, zone, info, items, viewName);
   for (const { name, type, value, meta } of changes) {
     if (value === null) targetSets.delete(setKey(name, type));
     else {
@@ -436,6 +499,7 @@ export function newZone(
   info: BatchInfo,
   kind: ZoneKind = "primary",
   transfer: ZoneTransferConfig | null = null,
+  tenantId: string | null = null,
 ): StoredZone {
   const isSecondary = kind === "secondary" || kind === "secondary_catalog";
   const zone: StoredZone = {
@@ -447,7 +511,9 @@ export function newZone(
     sets: new Map(),
     views: new Map(),
     recordGroups: [],
+    tenantId,
     history: [],
+    historyViews: new Map(),
     queryLog: { enabled: false, until: null },
     ecsEnabled: false,
     disabled: false,
@@ -766,6 +832,7 @@ function seedUsers(state: State): void {
     administrator: boolean,
     permissions: [string, "editor" | "viewer"][],
     extra: Partial<StoredUser> = {},
+    groupPermissions: [string, GroupRole][] = [],
   ) => {
     state.users.set(username, {
       username,
@@ -780,6 +847,15 @@ function seedUsers(state: State): void {
       permissions: permissions.map(([zone, role]) => ({
         zone,
         role,
+        views_mode: "all",
+        views: [],
+        capabilities: defaultZoneCapabilities(role),
+        record_rules: [],
+        version: nextVersion(state),
+      })),
+      groupPermissions: groupPermissions.map(([group, role]) => ({
+        group,
+        role,
         version: nextVersion(state),
       })),
       tokens: [],
@@ -787,16 +863,33 @@ function seedUsers(state: State): void {
     });
   };
   add("admin", true, []);
-  add("editor", false, [
-    ["example.net", "editor"],
-    ["example.org", "viewer"],
-    ["shop.example.com", "editor"],
-    ["2.0.192.in-addr.arpa", "editor"],
-  ]);
-  add("viewer", false, [
-    ["example.net", "viewer"],
-    ["example.org", "viewer"],
-  ]);
+  add(
+    "editor",
+    false,
+    [
+      ["example.net", "editor"],
+      ["example.org", "viewer"],
+      ["shop.example.com", "editor"],
+      ["2.0.192.in-addr.arpa", "editor"],
+    ],
+    {},
+    [
+      ["std-site-01", "viewer"],
+      ["mail-common", "viewer"],
+    ],
+  );
+  add(
+    "viewer",
+    false,
+    [
+      ["example.net", "viewer"],
+      ["example.org", "viewer"],
+    ],
+    {},
+    [["std-site-01", "viewer"]],
+  );
+  add("acme-admin", false, []);
+  add("acme-viewer", false, []);
   add("newcomer", false, [], { must_change_password: true, last_sign_in_at: null, email: null });
   add("former", false, [], { active: false, last_sign_in_at: isoAt(-58 * day) });
 
@@ -962,6 +1055,7 @@ function seedRecordGroups(state: State): void {
     description: "Standard web hosting profile",
     disabled: false,
     allowApexNS: false,
+    tenantId: null,
     created_at: createdAt,
     updated_at: createdAt,
     version: v1,
@@ -1017,6 +1111,7 @@ function seedRecordGroups(state: State): void {
     description: "Shared email verification TXT and CAA records",
     disabled: false,
     allowApexNS: false,
+    tenantId: null,
     created_at: isoAt(-10 * day),
     updated_at: isoAt(-10 * day),
     version: v2,
@@ -1061,6 +1156,57 @@ function seedRecordGroups(state: State): void {
   if (tenant1) tenant1.recordGroups = ["std-site-01"];
 }
 
+function seedTenants(state: State): void {
+  const addMember = (tenant: StoredTenant, username: string, role: TenantRole) => {
+    tenant.members.set(username, {
+      tenant: tenant.slug,
+      username,
+      role,
+      version: nextVersion(state),
+    });
+  };
+  const acme: StoredTenant = {
+    slug: "acme",
+    name: "Acme Corp",
+    description: "Enterprise DNS workspace",
+    quotas: {
+      max_zones: 20,
+      max_rrsets: 500,
+      max_record_groups: 10,
+      max_views_per_zone: 8,
+    },
+    allowedZoneSuffixes: ["example.net"],
+    created_at: isoAt(-60 * day),
+    version: nextVersion(state),
+    members: new Map(),
+  };
+  addMember(acme, "acme-admin", "tenant_admin");
+  addMember(acme, "acme-viewer", "tenant_viewer");
+  state.tenants.set(acme.slug, acme);
+
+  const z1 = state.zones.get("tenant-001.example.net");
+  if (z1) z1.tenantId = acme.slug;
+  const z2 = state.zones.get("tenant-002.example.net");
+  if (z2) z2.tenantId = acme.slug;
+
+  const beta: StoredTenant = {
+    slug: "beta",
+    name: "Beta Team",
+    description: "Sandbox workspace",
+    quotas: {
+      max_zones: 5,
+      max_rrsets: 100,
+      max_record_groups: 5,
+      max_views_per_zone: 4,
+    },
+    allowedZoneSuffixes: [],
+    created_at: isoAt(-20 * day),
+    version: nextVersion(state),
+    members: new Map(),
+  };
+  state.tenants.set(beta.slug, beta);
+}
+
 export function createState(): State {
   const state: State = {
     order: 0,
@@ -1068,6 +1214,7 @@ export function createState(): State {
     failures: 0,
     zones: new Map(),
     recordGroups: new Map(),
+    tenants: new Map(),
     users: new Map(),
     servers: [],
     audit: [],
@@ -1080,6 +1227,7 @@ export function createState(): State {
   seedOtherZones(state);
   seedRecordGroups(state);
   seedUsers(state);
+  seedTenants(state);
   seedServers(state);
   seedLogs(state);
   return state;

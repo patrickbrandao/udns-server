@@ -3,9 +3,16 @@ import { Link, Outlet, useLocation, useParams } from "react-router";
 import { api, ApiError } from "../../api/client";
 import { isProblem } from "../../api/problem";
 import { useResource } from "../../hooks/useResource";
-import { roleMayOpen, usePageHandle } from "../../layout/access";
+import {
+  canManageZoneLifecycle,
+  canSeeTenants,
+  roleMayOpen,
+  usePageHandle,
+  zoneCapabilities,
+  zoneMayOpen,
+} from "../../layout/access";
 import { Page } from "../../layout/Page";
-import { useSession } from "../../session/context";
+import { useAccount, useSession } from "../../session/context";
 import { ResourceView } from "../../ui/Async";
 import { Data } from "../../ui/Data";
 import { DnssecBadge } from "../../ui/DnssecBadge";
@@ -15,6 +22,7 @@ import { useLost, useUnsaved } from "../../ui/unsaved";
 import { plain } from "../../untrusted";
 import { LostNotice } from "../LostNotice";
 import { NotFoundPage } from "../NotFoundPage";
+import { tenantPath } from "../tenants/path";
 import type { ZoneOutlet } from "./context";
 import { useDrafts } from "./drafts";
 import { zonePath } from "./path";
@@ -42,6 +50,7 @@ function viewOf(search: string): string {
 }
 
 function ZoneFrame({ name }: { name: string }) {
+  const account = useAccount();
   const { access, path } = usePageHandle();
   const { refusals } = useSession();
   const location = useLocation();
@@ -114,7 +123,7 @@ function ZoneFrame({ name }: { name: string }) {
 
   const role = resource.data?.role;
   const gone = resource.error instanceof ApiError && resource.error.status === 404;
-  const allowed = !gone && (role === undefined || roleMayOpen(access, role));
+  const allowed = !gone && (resource.data === undefined || zoneMayOpen(access, resource.data));
   const lost = useLost(allowed);
 
   if (gone) {
@@ -148,8 +157,20 @@ function ZoneFrame({ name }: { name: string }) {
   }
 
   const isPrimary = resource.data?.kind === "primary";
-  const canAdminister = role === "administrator";
+  const caps = resource.data ? zoneCapabilities(resource.data) : undefined;
+  const canAdminister = role === "administrator" || role === "zone_admin";
   const canEdit = isPrimary && (canAdminister || role === "editor");
+  const hasDefaultView = resource.data?.default_view_role !== null;
+  const firstAllowedView = resource.data?.accessible_views?.[0] ?? "";
+  const canManageDnssec = Boolean(caps?.manage_dnssec);
+  const canManageViews = Boolean(caps?.manage_views);
+  const canManageTransfers = Boolean(caps?.manage_transfers);
+  const canManageTsig = Boolean(caps?.manage_tsig);
+  const canManageGroupsBinding = Boolean(caps?.manage_groups_binding);
+  const canManageGenerate = Boolean(caps?.manage_generate);
+  const canManageOptions = Boolean(caps?.manage_options);
+  const canManageZone =
+    resource.data !== undefined && canManageZoneLifecycle(account, resource.data);
   // Who types the address of a section sees the same as for one that does not exist.
   if (!allowed) {
     return (
@@ -168,7 +189,21 @@ function ZoneFrame({ name }: { name: string }) {
   }
   // Until the role is known, a section that not every role sees is not announced.
   const label = role === undefined && access !== "zone-viewer" ? "" : section.label;
-  const visible = sections.filter((s) => roleMayOpen(s.access, role ?? "viewer"));
+  const visible = sections.filter((s) =>
+    resource.data ? zoneMayOpen(s.access, resource.data) : roleMayOpen(s.access, "viewer"),
+  );
+  const sectionHref = (s: (typeof sections)[number]): string => {
+    if (s.path === "") {
+      if (hasUnsaved && draftView !== "") return `${base}?view=${encodeURIComponent(draftView)}`;
+      if (!hasDefaultView && firstAllowedView !== "") {
+        return `${base}?view=${encodeURIComponent(firstAllowedView)}`;
+      }
+    }
+    if (s.path === "history" && !hasDefaultView && firstAllowedView !== "") {
+      return `${zonePath(name, "history")}?view=${encodeURIComponent(firstAllowedView)}`;
+    }
+    return zonePath(name, s.path);
+  };
   return (
     <Page
       title={label === "" ? plain(name) : `${plain(name)} ${label}`}
@@ -186,11 +221,7 @@ function ZoneFrame({ name }: { name: string }) {
           {visible.map((s) => (
             <li key={s.path}>
               <Link
-                to={
-                  s.path === "" && hasUnsaved && draftView !== ""
-                    ? `${base}?view=${encodeURIComponent(draftView)}`
-                    : zonePath(name, s.path)
-                }
+                to={sectionHref(s)}
                 className="tab"
                 aria-current={s === section ? "page" : undefined}
               >
@@ -225,6 +256,18 @@ function ZoneFrame({ name }: { name: string }) {
                 <dt>Your role</dt>
                 <dd>{zone.role}</dd>
               </div>
+              {zone.tenant_id !== undefined && zone.tenant_id !== null && zone.tenant_id !== "" && (
+                <div>
+                  <dt>Tenant</dt>
+                  <dd className="code">
+                    {canSeeTenants(account) ? (
+                      <Link to={tenantPath(zone.tenant_id)}>{zone.tenant_id}</Link>
+                    ) : (
+                      zone.tenant_id
+                    )}
+                  </dd>
+                </div>
+              )}
             </dl>
             {zone.query_log.enabled && (
               <Notice tone="warning" title="The queries to this zone are being logged">
@@ -237,11 +280,11 @@ function ZoneFrame({ name }: { name: string }) {
                       , until <Time value={zone.query_log.until} />.
                     </>
                   )}{" "}
-                  {canAdminister && <Link to={zonePath(name, "settings")}>Change it</Link>}
+                  {canManageOptions && <Link to={zonePath(name, "settings")}>Change it</Link>}
                 </p>
               </Notice>
             )}
-            {section.path === "" && zone.stale_challenges.length > 0 && (
+            {section.path === "" && hasDefaultView && zone.stale_challenges.length > 0 && (
               <Notice tone="warning" title="ACME challenges left behind">
                 <p>
                   {zone.stale_challenges.length === 1
@@ -276,6 +319,16 @@ function ZoneFrame({ name }: { name: string }) {
                   },
                   canEdit,
                   canAdminister,
+                  hasDefaultView,
+                  firstAllowedView,
+                  canManageDnssec,
+                  canManageViews,
+                  canManageTransfers,
+                  canManageTsig,
+                  canManageGroupsBinding,
+                  canManageGenerate,
+                  canManageOptions,
+                  canManageZone,
                 } satisfies ZoneOutlet
               }
             />

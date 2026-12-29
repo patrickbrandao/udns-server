@@ -46,6 +46,8 @@ describe.each(malformed)("an answer that is not what was asked for, %s,", (_, ma
     "/zones/example.net/history",
     "/zones/example.net/tsig-keys",
     "/account",
+    "/tenants",
+    "/tenants/acme",
     "/users",
     "/users/editor",
     "/servers",

@@ -14,6 +14,7 @@ import {
 } from "../../dns/records";
 import { usePages } from "../../hooks/usePages";
 import { useResource } from "../../hooks/useResource";
+import { effectiveViewRole } from "../../layout/access";
 import { PagesView } from "../../ui/Async";
 import { Badge } from "../../ui/Badge";
 import { Button } from "../../ui/Button";
@@ -88,7 +89,16 @@ async function fetchViewDirectKeys(
 
 /** Records of a zone, with filters. Changes wait on the screen and are saved as one batch. */
 export function RecordsPage() {
-  const { zone, reload, drafts, draftView, syncView, discardDrafts, canEdit } = useZone();
+  const {
+    zone,
+    reload,
+    drafts,
+    draftView,
+    syncView,
+    discardDrafts,
+    hasDefaultView,
+    firstAllowedView,
+  } = useZone();
   const notify = useNotify();
   const [params, setParams] = useSearchParams();
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
@@ -106,7 +116,20 @@ export function RecordsPage() {
   const [customFilterValue, setCustomFilterValue] = useState("");
   const [customFilterError, setCustomFilterError] = useState<string>();
   const [inheritedFallback, setInheritedFallback] = useState(false);
-  const view = (params.get("view") ?? "").trim();
+  const rawView = (params.get("view") ?? "").trim();
+  const view = !hasDefaultView && rawView === "" ? firstAllowedView : rawView;
+  useEffect(() => {
+    if (!hasDefaultView && rawView === "" && firstAllowedView !== "") {
+      setParams(
+        (previous) => {
+          const next = new URLSearchParams(previous);
+          next.set("view", firstAllowedView);
+          return next;
+        },
+        { replace: true },
+      );
+    }
+  }, [hasDefaultView, rawView, firstAllowedView, setParams]);
   const [shownView, setShownView] = useState(view);
   if (shownView !== view) {
     setShownView(view);
@@ -143,15 +166,22 @@ export function RecordsPage() {
       )
     : [];
   const activeViewInfo = namedView ? namedViews.find((v) => v.name === view) : undefined;
+  const activeRole = effectiveViewRole(zone, view, activeViewInfo?.role);
+  const canEdit =
+    zone.kind === "primary" && (activeRole === "editor" || activeRole === "zone_admin");
+  const noAccessibleViews = !hasDefaultView && view === "";
   const viewHasGroups = (activeViewInfo?.record_groups?.length ?? 0) > 0;
+  const canShowInherited = hasDefaultView || viewHasGroups;
   const showInherited =
+    !noAccessibleViews &&
+    canShowInherited &&
     !inheritedFallback &&
     !inactive &&
     (inheritedParam === "true"
       ? true
       : inheritedParam === "false"
         ? false
-        : !namedView || viewHasGroups);
+        : (!namedView && hasDefaultView) || viewHasGroups);
 
   const hasUnsaved = drafts.list.length > 0 || drafts.undone > 0 || drafts.saving;
   const draftsMatch = draftView === view;
@@ -161,36 +191,40 @@ export function RecordsPage() {
   }, [hasUnsaved, syncView, view]);
 
   const pages = usePages(
-    `rrsets/${keyOf(zone.name)}/${keyOf(view)}/${type}/${String(inactive)}/${String(showInherited)}/${name}`,
+    noAccessibleViews
+      ? `rrsets/${keyOf(zone.name)}/no-accessible-views`
+      : `rrsets/${keyOf(zone.name)}/${keyOf(view)}/${type}/${String(inactive)}/${String(showInherited)}/${name}`,
     (cursor, signal) =>
-      api
-        .rrsets(
-          zone.name,
-          {
-            search: name,
-            type,
-            inactive,
-            ...(namedView ? { view } : {}),
-            ...(showInherited ? { includeInherited: true } : {}),
-          },
-          cursor,
-          signal,
-        )
-        .catch((error: unknown) => {
-          if (
-            showInherited &&
-            error instanceof ApiError &&
-            (isProblem(error.problem, "forbidden") ||
-              isProblem(error.problem, "credential_not_accepted"))
-          ) {
-            setInheritedFallback(true);
-          }
-          throw error;
-        }),
+      noAccessibleViews
+        ? Promise.resolve({ items: [], next_cursor: null })
+        : api
+            .rrsets(
+              zone.name,
+              {
+                search: name,
+                type,
+                inactive,
+                ...(namedView ? { view } : {}),
+                ...(showInherited ? { includeInherited: true } : {}),
+              },
+              cursor,
+              signal,
+            )
+            .catch((error: unknown) => {
+              if (
+                showInherited &&
+                error instanceof ApiError &&
+                (isProblem(error.problem, "forbidden") ||
+                  isProblem(error.problem, "credential_not_accepted"))
+              ) {
+                setInheritedFallback(true);
+              }
+              throw error;
+            }),
     drafts.saves,
   );
 
-  const needViewDirectKeys = namedView && showInherited;
+  const needViewDirectKeys = namedView && showInherited && hasDefaultView;
   const viewDirectKeysResource = useResource(
     needViewDirectKeys
       ? `view-direct-keys/${keyOf(zone.name)}/${keyOf(view)}/${String(drafts.saves)}`
@@ -450,7 +484,7 @@ export function RecordsPage() {
               value={view}
               disabled={drafts.saving}
               options={[
-                { value: "", label: "Default" },
+                ...(hasDefaultView ? [{ value: "", label: "Default" }] : []),
                 ...namedViews.map((v) => ({
                   value: v.name,
                   label: `${v.name} (priority ${String(v.priority)})`,
@@ -504,24 +538,28 @@ export function RecordsPage() {
               </Button>
             </div>
           )}
-          {!missingView && !inactive && !inheritedFallback && (
-            <Checkbox
-              label="Show inherited"
-              checked={showInherited}
-              onChange={(checked) => {
-                setParams(
-                  (previous) => {
-                    const next = new URLSearchParams(previous);
-                    next.set("inherited", checked ? "true" : "false");
-                    if (!checked) next.delete("origin");
-                    return next;
-                  },
-                  { replace: true },
-                );
-              }}
-            />
-          )}
-          {!missingView && showInherited && (
+          {!missingView &&
+            !noAccessibleViews &&
+            !inactive &&
+            !inheritedFallback &&
+            canShowInherited && (
+              <Checkbox
+                label="Show inherited"
+                checked={showInherited}
+                onChange={(checked) => {
+                  setParams(
+                    (previous) => {
+                      const next = new URLSearchParams(previous);
+                      next.set("inherited", checked ? "true" : "false");
+                      if (!checked) next.delete("origin");
+                      return next;
+                    },
+                    { replace: true },
+                  );
+                }}
+              />
+            )}
+          {!missingView && !noAccessibleViews && showInherited && (
             <SelectField
               label="Origin"
               value={originParam}
@@ -535,7 +573,7 @@ export function RecordsPage() {
               }}
             />
           )}
-          {!missingView && (inactiveCount > 0 || inactive) && (
+          {!missingView && !noAccessibleViews && (inactiveCount > 0 || inactive) && (
             <Checkbox
               label={`Only inactive (${String(inactiveCount)})`}
               checked={inactive}
@@ -545,7 +583,7 @@ export function RecordsPage() {
             />
           )}
         </div>
-        {canEdit && !missingView && (
+        {canEdit && !missingView && !noAccessibleViews && (
           <Button
             look="primary"
             onPress={() => {
@@ -600,16 +638,31 @@ export function RecordsPage() {
             in this zone.
           </p>
           <div className="row">
-            <Button
-              small
-              look="primary"
-              isDisabled={drafts.saving}
-              onPress={() => {
-                changeView("");
-              }}
-            >
-              Switch to Default view
-            </Button>
+            {hasDefaultView ? (
+              <Button
+                small
+                look="primary"
+                isDisabled={drafts.saving}
+                onPress={() => {
+                  changeView("");
+                }}
+              >
+                Switch to Default view
+              </Button>
+            ) : (
+              firstAllowedView !== "" && (
+                <Button
+                  small
+                  look="primary"
+                  isDisabled={drafts.saving}
+                  onPress={() => {
+                    changeView(firstAllowedView);
+                  }}
+                >
+                  Switch to <Data value={firstAllowedView} />
+                </Button>
+              )
+            )}
             <Link className="button button-plain button-small" to={zonePath(zone.name, "views")}>
               Manage views
             </Link>
@@ -626,11 +679,21 @@ export function RecordsPage() {
             </>
           }
         >
-          <p>
-            This view stores only overridden record sets. All other record sets, including{" "}
-            <code>SOA</code> and managed DNSSEC records, are inherited from the Default view.
-            Deleting a record set here removes the override so it falls back to Default.
-          </p>
+          {hasDefaultView ? (
+            <p>
+              This view stores only overridden record sets. All other record sets, including{" "}
+              <code>SOA</code> and managed DNSSEC records, are inherited from the Default view.
+              Deleting a record set here removes the override so it falls back to Default.
+            </p>
+          ) : (
+            <p>
+              Showing records in view{" "}
+              <code>
+                <Data value={view} />
+              </code>
+              .
+            </p>
+          )}
         </Notice>
       )}
 
@@ -736,11 +799,15 @@ export function RecordsPage() {
           }}
           empty={
             <p>
-              {filtered
-                ? "No record set matches this filter."
-                : namedView
-                  ? "No overridden record sets in this view. All queries matching this view inherit records from the Default view."
-                  : "No record sets."}
+              {noAccessibleViews
+                ? "No accessible views are configured for your account in this zone."
+                : filtered
+                  ? "No record set matches this filter."
+                  : namedView
+                    ? hasDefaultView
+                      ? "No overridden record sets in this view. All queries matching this view inherit records from the Default view."
+                      : "No record sets in this view."
+                    : "No record sets."}
             </p>
           }
         >
