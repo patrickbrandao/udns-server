@@ -7,7 +7,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/auth"
 )
 
-// allRoutes returns all 90 operations of the contract.
+// allRoutes returns all 109 operations of the contract.
 func (a *API) allRoutes() []route {
 	const get, post, put, patch, del = http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete
 	const admin = auth.Administrator
@@ -16,6 +16,7 @@ func (a *API) allRoutes() []route {
 
 		{method: post, path: "/session", credentials: noCredential, signIn: true, body: maxSignIn, handle: a.signIn},
 		{method: del, path: "/session", credentials: noCredential, handle: a.signOut},
+		{method: post, path: "/session/reauthenticate", credentials: sessionOnly, signIn: true, body: maxSignIn, handle: a.reauthenticateSession},
 		{method: get, path: "/me", temporary: true, handle: a.getMe},
 		{method: put, path: "/me/password", credentials: sessionOnly, temporary: true, body: maxSignIn, handle: a.changeOwnPassword},
 
@@ -49,6 +50,8 @@ func (a *API) allRoutes() []route {
 			body: maxBody, handle: a.restoreZone},
 		{method: get, path: "/zones/{zone}/dnssec", role: auth.Viewer, handle: a.getDNSSEC},
 		{method: post, path: "/zones/{zone}/dnssec/{action}", role: admin, action: auth.ManageDNSSEC, version: needsVersion, body: maxBody, handle: a.actOnDNSSEC},
+		{method: post, path: "/zones/{zone}/dnssec/keys/import", role: admin, action: auth.ManageDNSSECKeys, version: needsVersion, body: maxBody, handle: a.importDNSSECKey},
+		{method: post, path: "/zones/{zone}/dnssec/keys/{key}/export", role: admin, action: auth.ExportDNSSECKey, body: maxSignIn, handle: a.exportDNSSECKey},
 		{method: put, path: "/zones/{zone}/query-log", role: admin, action: auth.ManageOptions, version: needsVersion, body: maxBody, handle: a.setZoneQueryLog},
 		{method: put, path: "/zones/{zone}/ecs", role: admin, action: auth.ManageOptions, version: needsVersion, body: maxBody, handle: a.setZoneECS},
 		{method: put, path: "/zones/{zone}/options", role: admin, action: auth.ManageOptions, version: needsVersion, body: maxBody, handle: a.setZoneOptions},
@@ -60,8 +63,11 @@ func (a *API) allRoutes() []route {
 		{method: post, path: "/zones/{zone}/catalog-members", role: auth.Editor, version: needsVersion, body: maxBody, handle: a.addCatalogMember},
 		{method: del, path: "/zones/{zone}/catalog-members/{member}", role: auth.Editor, version: needsVersion, handle: a.deleteCatalogMember},
 		{method: get, path: "/zones/{zone}/tsig-keys", role: auth.Editor, action: auth.ReadTSIGKeys, query: pageQuery, handle: a.listTSIGKeys},
-		{method: post, path: "/zones/{zone}/tsig-keys", role: auth.Editor, action: auth.ManageTSIGKeys, credentials: sessionOnly, body: maxBody, handle: a.createTSIGKey},
-		{method: del, path: "/zones/{zone}/tsig-keys/{key}", role: auth.Editor, action: auth.ManageTSIGKeys, credentials: sessionOnly, version: needsVersion, handle: a.deleteTSIGKey},
+		{method: post, path: "/zones/{zone}/tsig-keys", role: auth.Editor, action: auth.ManageTSIGKeys, body: maxBody, handle: a.createTSIGKey},
+		{method: put, path: "/zones/{zone}/tsig-keys/{key}", role: auth.Editor, action: auth.ManageTSIGKeys, version: needsVersion, body: maxBody, handle: a.updateTSIGKey},
+		{method: del, path: "/zones/{zone}/tsig-keys/{key}", role: auth.Editor, action: auth.ManageTSIGKeys, version: needsVersion, handle: a.deleteTSIGKey},
+		{method: post, path: "/zones/{zone}/tsig-keys/{key}/rotate", role: auth.Editor, action: auth.ManageTSIGKeys, version: needsVersion, body: maxSignIn, handle: a.rotateTSIGKey},
+		{method: post, path: "/zones/{zone}/tsig-keys/{key}/export", role: auth.Editor, action: auth.ExportTSIGKey, body: maxSignIn, handle: a.exportTSIGKey},
 
 		{method: get, path: "/tokens", credentials: sessionOnly, query: pageQuery, handle: a.listTokens},
 		{method: post, path: "/tokens", credentials: sessionOnly, body: maxSignIn, handle: a.createToken},
@@ -121,6 +127,20 @@ func (a *API) allRoutes() []route {
 		{method: post, path: "/record-groups/{group}/detach", role: auth.Editor, action: auth.ReadRecordGroup, body: maxBody, handle: a.detachRecordGroup},
 		{method: get, path: "/record-groups/{group}/history", role: auth.Viewer, action: auth.ReadRecordGroup, query: lists("name", "type"), handle: a.listGroupHistory},
 		{method: post, path: "/record-groups/{group}/restore", role: admin, action: auth.EditRecordGroup, query: []string{"dry_run"}, version: unlessDryRun, body: maxBody, handle: a.restoreRecordGroup},
+
+		{method: get, path: "/keys", role: auth.Viewer, handle: a.getKeysSummary},
+		{method: get, path: "/keys/dnssec", role: auth.Viewer, query: lists("zone"), handle: a.listAllDNSSECKeys},
+		{method: get, path: "/keys/tsig", role: auth.Viewer, query: lists("zone"), handle: a.listAllTSIGKeys},
+		{method: get, path: "/keys/tls", role: admin, action: auth.ReadServerTLS, handle: a.getTLSStatus},
+		{method: put, path: "/keys/tls/certificate", role: admin, action: auth.ManageServerTLS, body: maxBody, handle: a.installTLSCertificate},
+		{method: post, path: "/keys/tls/csr", role: admin, action: auth.ManageServerTLS, body: maxSignIn, handle: a.generateTLSCSR},
+		{method: del, path: "/keys/tls/csr", role: admin, action: auth.ManageServerTLS, handle: a.cancelTLSCSR},
+		{method: post, path: "/keys/tls/export", role: admin, action: auth.ExportTLSKey, body: maxSignIn, handle: a.exportTLSKey},
+		{method: post, path: "/keys/tls/acme/renew", role: admin, action: auth.ManageServerTLS, handle: a.renewACMECertificate},
+		{method: post, path: "/keys/tls/acme/roll-account-key", role: admin, action: auth.ManageServerTLS, handle: a.rollACMEAccountKey},
+		{method: get, path: "/keys/system", role: admin, action: auth.ReadSystemKeys, handle: a.getSystemKeysStatus},
+		{method: post, path: "/keys/system/generate-secret", role: admin, action: auth.ManageSystemKeys, handle: a.generateSystemSecret},
+		{method: post, path: "/keys/system/rotate-master-key", role: admin, action: auth.RotateMasterKey, body: maxSignIn, handle: a.rotateMasterKey},
 	}
 	for i := range routes {
 		routes[i].segments = strings.Split(routes[i].path[1:], "/")

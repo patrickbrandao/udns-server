@@ -166,13 +166,17 @@ func TestTSIGKeysLifecycleAndSecrets(t *testing.T) {
 		t.Fatalf("page 2: %s", p2.raw)
 	}
 
-	// Token refusal on POST/DELETE; ACME token refusal on all; viewer forbidden; outsider not_found.
-	for _, tok := range []string{adminTok, editorTok, acmeTok} {
+	// Regular tokens without manage_keys:true get 403 forbidden on POST/DELETE; ACME token gets 403 credential_not_accepted on all; viewer forbidden; outsider not_found.
+	for _, tok := range []string{adminTok, editorTok} {
 		x.do(call{method: post, path: "/zones/example.com/tsig-keys", token: tok, body: object{
 			"name": "tok-key", "algorithm": "hmac-sha256", "acme_only": false, "acme_name": nil, "expires_at": nil,
-		}}).want(403, "credential_not_accepted")
-		x.do(call{method: del, path: "/zones/example.com/tsig-keys/" + fmt.Sprint(k256["id"]), token: tok, ifMatch: fmt.Sprint(k256["version"])}).want(403, "credential_not_accepted")
+		}}).want(403, "forbidden")
+		x.do(call{method: del, path: "/zones/example.com/tsig-keys/" + fmt.Sprint(k256["id"]), token: tok, ifMatch: fmt.Sprint(k256["version"])}).want(403, "forbidden")
 	}
+	x.do(call{method: post, path: "/zones/example.com/tsig-keys", token: acmeTok, body: object{
+		"name": "tok-key", "algorithm": "hmac-sha256", "acme_only": false, "acme_name": nil, "expires_at": nil,
+	}}).want(403, "credential_not_accepted")
+	x.do(call{method: del, path: "/zones/example.com/tsig-keys/" + fmt.Sprint(k256["id"]), token: acmeTok, ifMatch: fmt.Sprint(k256["version"])}).want(403, "credential_not_accepted")
 	x.do(call{method: get, path: "/zones/example.com/tsig-keys", token: acmeTok}).want(403, "credential_not_accepted")
 	x.do(call{method: get, path: "/zones/example.com/tsig-keys", session: viewer}).want(403, "forbidden")
 	x.do(call{method: get, path: "/zones/example.com/tsig-keys", session: outsider}).want(404, "not_found")
@@ -285,7 +289,7 @@ func TestTSIGKeyValidationAndLimit(t *testing.T) {
 		{"example.com", base(object{"expires_at": 123}), "", "expires_at: Must be a text."},
 		{"example.com", base(nil), "expires_at", "expires_at: Is missing."},
 		{"example.com", base(object{"expires_at": x.now().UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)}), "", "expires_at: The expiration is in the past."},
-		{"example.com", base(object{"extra": 1}), "", "<nil>: There is a field that does not exist. This request has: acme_name, acme_only, algorithm, expires_at, name, rules."},
+		{"example.com", base(object{"extra": 1}), "", "<nil>: There is a field that does not exist. This request has: acme_name, acme_only, algorithm, bind_conf, expires_at, name, rules, secret."},
 	} {
 		if tc.delete != "" {
 			delete(tc.body, tc.delete)

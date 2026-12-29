@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/cert"
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/dnssec"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
@@ -32,6 +33,7 @@ var statuses = map[string]int{
 	"insecure_connection":      http.StatusForbidden,
 	"view_access_denied":       http.StatusForbidden,
 	"zone_suffix_forbidden":    http.StatusForbidden,
+	"reauth_required":          http.StatusForbidden,
 	"not_found":                http.StatusNotFound,
 	"route_not_found":          http.StatusNotFound,
 	"method_not_allowed":       http.StatusMethodNotAllowed,
@@ -51,6 +53,11 @@ var statuses = map[string]int{
 	"duplicate_record_group":   http.StatusConflict,
 	"quota_exceeded":           http.StatusConflict,
 	"tenant_in_use":            http.StatusConflict,
+	"key_tag_collision":        http.StatusConflict,
+	"read_only_secret_source":  http.StatusConflict,
+	"tls_not_configured":       http.StatusConflict,
+	"acme_not_configured":      http.StatusConflict,
+	"no_pending_csr":           http.StatusConflict,
 	"version_conflict":         http.StatusPreconditionFailed,
 	"body_too_large":           http.StatusRequestEntityTooLarge,
 	"unsupported_media_type":   http.StatusUnsupportedMediaType,
@@ -222,10 +229,17 @@ func problemOf(err error, write bool) *problem {
 			"few seconds. If it goes on, the log of the server has the cause."},
 		{auth.ErrUnauthenticated, "authentication_required", "Your session has ended. Sign in again."},
 		{auth.ErrPasswordChange, "password_change_required", "Change your temporary password first."},
+		{auth.ErrReauthRequired, "reauth_required", "Recent password confirmation is required. Reauthenticate with your current password first."},
 		{auth.ErrViewAccessDenied, "view_access_denied", "Your account or token only has access to specific named views of this zone, not its default view."},
 		{auth.ErrZoneSuffixForbidden, "zone_suffix_forbidden", "The zone name does not match any allowed suffix configured on this tenant."},
 		{auth.ErrQuotaExceeded, "quota_exceeded", "This change would exceed a resource quota configured on the tenant."},
 		{auth.ErrTenantInUse, "tenant_in_use", "The tenant still has assigned zones, record groups, or members."},
+		{store.ErrKeyTagCollision, "key_tag_collision", "A DNSSEC key with the same key tag already exists in this zone."},
+		{ErrReadOnlySecretSource, "read_only_secret_source", "This operational secret comes from a read-only source and must be updated externally."},
+		{cert.ErrNoCertificate, "tls_not_configured", "No TLS certificate is configured or installed on this server."},
+		{cert.ErrACMENotConfigured, "acme_not_configured", "ACME automatic certificate management is not configured on this server."},
+		{cert.ErrNoACMEAccount, "acme_not_configured", "No ACME account is registered on this server."},
+		{cert.ErrNoPendingCSR, "no_pending_csr", "There is no pending CSR on this server."},
 		{auth.ErrForbidden, "forbidden", "Your role does not allow this."},
 		{auth.ErrNotFound, "not_found", notFound().detail},
 		{store.ErrNotFound, "not_found", notFound().detail},

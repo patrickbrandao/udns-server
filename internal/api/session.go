@@ -231,6 +231,80 @@ func (a *API) signOut(r *request) (reply, error) {
 	return reply{status: http.StatusNoContent, cookie: cookie("", -1)}, nil
 }
 
+func (a *API) reauthenticateSession(r *request) (reply, error) {
+	f, err := readForm(r.body)
+	if err != nil {
+		return reply{}, err
+	}
+	password := f.text("password", maxTyped)
+	if err := f.done(); err != nil {
+		return reply{}, err
+	}
+	passBuf := []byte(password)
+	defer clear(passBuf)
+	until, err := a.Auth.Reauthenticate(r, r.caller, config.NewSecret(password), r.client.address)
+	if err != nil {
+		a.refusedPassword(r, "reauthentication refused", err)
+		return reply{}, err
+	}
+	a.security(r, ulog.LevelInfo, "session reauthenticated", ulog.String("credential", "session"), ulog.String("result", "ok"))
+	a.audit(r, "session.reauthenticate", r.identity.Account.Name, "credential=session result=ok")
+	return reply{body: map[string]any{"reauthenticated_until": until.UTC()}}, nil
+}
+
+// credentialLabel returns "session" for web sessions and "token" for Bearer tokens.
+func (r *request) credentialLabel() string {
+	if r.identity.Session {
+		return "session"
+	}
+	return "token"
+}
+
+// keySecurityAudit records both a security log entry and a persistent audit_log entry for any
+// private-key lifecycle or export event without ever logging secret material or passphrases (specs/020 §6).
+func (a *API) keySecurityAudit(r *request, msg, category, action, target, result string, fields []ulog.Field, detailParts []string) {
+	cred := r.credentialLabel()
+	secFields := make([]ulog.Field, 0, len(fields)+4)
+	secFields = append(secFields,
+		ulog.String("credential", cred),
+		ulog.String("category", category),
+		ulog.String("result", result),
+	)
+	if r.tokenID != "" {
+		secFields = append(secFields, ulog.String("token_id", r.tokenID))
+	}
+	secFields = append(secFields, fields...)
+	level := ulog.LevelInfo
+	if result != "ok" {
+		level = ulog.LevelWarn
+	}
+	a.security(r, level, msg, secFields...)
+
+	parts := make([]string, 0, len(detailParts)+4)
+	parts = append(parts, "credential="+cred)
+	if r.tokenID != "" {
+		parts = append(parts, "token_id="+r.tokenID)
+	}
+	parts = append(parts, "category="+category)
+	parts = append(parts, detailParts...)
+	parts = append(parts, "result="+result)
+	a.audit(r, action, target, joinSpace(parts))
+}
+
+func joinSpace(parts []string) string {
+	var out []byte
+	for _, p := range parts {
+		if p == "" {
+			continue
+		}
+		if len(out) > 0 {
+			out = append(out, ' ')
+		}
+		out = append(out, p...)
+	}
+	return string(out)
+}
+
 func (a *API) getMe(r *request) (reply, error) {
 	v := viewAccount(r.identity.Account)
 	tenants, err := r.caller.Tenants(r)

@@ -76,7 +76,16 @@ func TestRefusal(t *testing.T) {
 		{"createZones", session(None), "403 forbidden"}, {"createZones", session(Administrator), ""},
 		{"putPermission", session(None), "403 forbidden"}, {"putPermission", session(Administrator), ""},
 		{"putPermission", token(Administrator), "403 credential_not_accepted"}, {"listPermissions", token(Administrator), ""},
-		{"deleteTsigKey", token(Editor), "403 credential_not_accepted"}, {"listTsigKeys", token(Editor), ""},
+		{"deleteTsigKey", token(Editor), "403 forbidden"}, {"listTsigKeys", token(Editor), ""},
+		{"deleteTsigKey", Actor{Credential: TokenCredential, Role: Editor, ManageKeys: true}, ""},
+		{"exportDnssecKey", session(Administrator), "403 reauth_required"},
+		{"exportDnssecKey", Actor{Credential: SessionCredential, Role: Administrator, Reauthenticated: true}, ""},
+		{"exportDnssecKey", Actor{Credential: TokenCredential, Role: Administrator, ManageKeys: true}, "403 forbidden"},
+		{"exportDnssecKey", Actor{Credential: TokenCredential, Role: Administrator, ExportPrivateKeys: true}, ""},
+		{"rotateMasterKey", session(Administrator), "403 reauth_required"},
+		{"rotateMasterKey", Actor{Credential: SessionCredential, Role: Administrator, Reauthenticated: true}, ""},
+		{"rotateMasterKey", token(Administrator), "403 forbidden"},
+		{"rotateMasterKey", Actor{Credential: TokenCredential, Role: Administrator, ManageKeys: true}, ""},
 	} {
 		status, code := find(t, c, r.id).Refusal(r.actor)
 		got := ""
@@ -95,9 +104,22 @@ func TestRefusalIsInTheContract(t *testing.T) {
 		for credential := NoCredential; credential <= AcmeTokenCredential; credential++ {
 			for _, role := range roles {
 				for _, temporary := range []bool{false, true} {
-					status, code := o.Refusal(Actor{credential, temporary, role})
-					if status != 0 && (o.responses[status] == nil || !slices.Contains(o.responses[status].codes, code)) {
-						t.Errorf("%s: %d %s is not one of its answers", o.ID, status, code)
+					for _, manageKeys := range []bool{false, true} {
+						for _, exportKeys := range []bool{false, true} {
+							for _, reauth := range []bool{false, true} {
+								status, code := o.Refusal(Actor{
+									Credential:        credential,
+									TemporaryPassword: temporary,
+									Role:              role,
+									ManageKeys:        manageKeys,
+									ExportPrivateKeys: exportKeys,
+									Reauthenticated:   reauth,
+								})
+								if status != 0 && (o.responses[status] == nil || !slices.Contains(o.responses[status].codes, code)) {
+									t.Errorf("%s: %d %s is not one of its answers", o.ID, status, code)
+								}
+							}
+						}
 					}
 				}
 			}

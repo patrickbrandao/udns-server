@@ -196,6 +196,19 @@ func (s *nonBatchAccessStore) Item(ctx context.Context, k store.Key) (store.Item
 func (s *nonBatchAccessStore) Items(ctx context.Context, q store.Query) ([]store.Item, error) {
 	return s.inner.Items(ctx, q)
 }
+func (s *nonBatchAccessStore) Private(ctx context.Context, k store.Key) (store.Private, error) {
+	return s.inner.Private(ctx, k)
+}
+func (s *nonBatchAccessStore) AllDNSSEC() []store.ZoneDNSSEC { return s.inner.AllDNSSEC() }
+func (s *nonBatchAccessStore) DNSSECKeyPrivate(ctx context.Context, zone store.Key, keyID string) (store.DNSSECKey, store.Private, error) {
+	return s.inner.DNSSECKeyPrivate(ctx, zone, keyID)
+}
+func (s *nonBatchAccessStore) MasterKeyStatus(ctx context.Context) (store.MasterKeyInfo, error) {
+	return s.inner.MasterKeyStatus(ctx)
+}
+func (s *nonBatchAccessStore) RotateMasterKey(ctx context.Context, newKey []byte, reencryptLocal func(open func(purpose string, sealed []byte) ([]byte, error), seal func(purpose string, plain []byte) ([]byte, error)) (commit func() error, abort func(), err error)) (store.MasterKeyInfo, error) {
+	return s.inner.RotateMasterKey(ctx, newKey, reencryptLocal)
+}
 func (s *nonBatchAccessStore) ServerID() store.ServerID { return s.inner.ServerID() }
 func (s *nonBatchAccessStore) WritesStopped() error     { return s.inner.WritesStopped() }
 func (s *nonBatchAccessStore) ZoneInfo(z store.Key) (store.ZoneInfo, bool) {

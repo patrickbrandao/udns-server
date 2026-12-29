@@ -50,7 +50,11 @@
   },
   {
    "name": "TSIG keys",
-   "description": "Keys of a zone for DNS UPDATE."
+   "description": "Keys of a zone for DNS UPDATE and zone transfers."
+  },
+  {
+   "name": "Keys",
+   "description": "Unified private key inventory, server TLS/ACME certificates, and local operational keys (F20)."
   },
   {
    "name": "Tokens",
@@ -151,6 +155,12 @@
    "status": 403,
    "done": "nothing",
    "meaning": "The zone name does not match any allowed suffix configured on the target tenant."
+  },
+  {
+   "code": "reauth_required",
+   "status": 403,
+   "done": "nothing",
+   "meaning": "Recent password confirmation via POST /session/reauthenticate (within 5 minutes) is required before exporting private keys or rotating master.key."
   },
   {
    "code": "not_found",
@@ -287,6 +297,36 @@
    "status": 409,
    "done": "nothing",
    "meaning": "The tenant still has assigned zones, record groups, or members. Reassign or remove zones and record groups first, or pass force=true to detach members."
+  },
+  {
+   "code": "key_tag_collision",
+   "status": 409,
+   "done": "nothing",
+   "meaning": "A DNSSEC key with the same RFC 4034 key tag already exists in this zone."
+  },
+  {
+   "code": "read_only_secret_source",
+   "status": 409,
+   "done": "nothing",
+   "meaning": "The operational secret comes from a read-only source (such as an environment variable or read-only configuration file) and must be updated externally."
+  },
+  {
+   "code": "tls_not_configured",
+   "status": 409,
+   "done": "nothing",
+   "meaning": "No TLS certificate is configured or installed on this server for this operation."
+  },
+  {
+   "code": "acme_not_configured",
+   "status": 409,
+   "done": "nothing",
+   "meaning": "Automatic ACME certificate management is not configured on this server."
+  },
+  {
+   "code": "no_pending_csr",
+   "status": 409,
+   "done": "nothing",
+   "meaning": "There is no pending server-generated CSR waiting for a signed certificate."
   },
   {
    "code": "version_conflict",
@@ -650,6 +690,134 @@
      },
      "429": {
       "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   }
+  },
+  "/session/reauthenticate": {
+   "post": {
+    "operationId": "reauthenticateSession",
+    "tags": [
+     "Session"
+    ],
+    "summary": "Confirm current password for sensitive key operations",
+    "description": "Confirms the current password of the active web session and enables recent password confirmation for\n5 minutes, required before exporting private keys or rotating `master.key` (specs/020, D-0071).\nThe password is never logged or echoed.\n",
+    "security": [
+     {
+      "session": []
+     }
+    ],
+    "x-minimum-role": "any",
+    "x-phase": "F20",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/ReauthenticateRequest"
+       },
+       "example": {
+        "password": "example-password"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Recent password confirmation recorded.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ReauthenticateResponse"
+        },
+        "example": {
+         "reauthenticated_until": "2026-01-31T12:05:00Z"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "description": "Not signed in, wrong account, or wrong password.",
+      "headers": {
+       "WWW-Authenticate": {
+        "$ref": "#/components/headers/WWWAuthenticate"
+       }
+      },
+      "x-codes": [
+       "authentication_required",
+       "invalid_token",
+       "wrong_account",
+       "invalid_credentials"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Unauthorized",
+         "status": 401,
+         "code": "invalid_credentials",
+         "detail": "The user name or the password is wrong."
+        }
+       }
+      }
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "429": {
+      "description": "Too many failed attempts or too many requests.",
+      "headers": {
+       "Retry-After": {
+        "$ref": "#/components/headers/RetryAfter"
+       }
+      },
+      "x-codes": [
+       "too_many_attempts",
+       "rate_limited"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Too Many Requests",
+         "status": 429,
+         "code": "too_many_attempts",
+         "detail": "Too many failed attempts."
+        }
+       }
+      }
      },
      "500": {
       "$ref": "#/components/responses/ReadFailed"
@@ -3295,18 +3463,22 @@
          ],
          "keys": [
           {
+           "id": "019c14182c00000000a1b2c3d4e5f601",
            "key_tag": 60485,
            "algorithm": 13,
            "key_bits": 256,
            "state": "outgoing",
+           "private_status": "present",
            "created_at": "2025-01-31T12:00:00Z",
            "dnskey": "257 3 13 ZXhhbXBsZQ=="
           },
           {
+           "id": "019c14182c00000000a1b2c3d4e5f602",
            "key_tag": 12345,
            "algorithm": 13,
            "key_bits": 256,
            "state": "incoming",
+           "private_status": "present",
            "created_at": "2026-01-31T12:00:00Z",
            "dnskey": "257 3 13 ZXhhbXBsZTI="
           }
@@ -3590,6 +3762,336 @@
      },
      "503": {
       "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/zones/{zone}/dnssec/keys/import": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/Zone"
+    }
+   ],
+   "post": {
+    "operationId": "importDnssecKey",
+    "tags": [
+     "DNSSEC"
+    ],
+    "summary": "Import an existing DNSSEC private key",
+    "description": "Imports an existing DNSSEC CSK private key in PEM (PKCS#8, PBES2 encrypted PKCS#8 with passphrase,\nSEC1, or PKCS#1) or BIND v1.3 `.private` format for active algorithms (8, 10, 13, 14, 15, 16; RSA 2048/3072/4096).\nSupports initial migration (`mode: import`, optionally with `ds_already_published: true`) and rollover import\n(`mode: roll_import`). Tokens require `manage_keys: true` (specs/020, D-0071).\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-manage-keys": true,
+    "x-phase": "F20",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IfMatch"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/DnssecKeyImportRequest"
+       },
+       "example": {
+        "private_key": "-----BEGIN PRIVATE KEY-----\nexample\n-----END PRIVATE KEY-----\n",
+        "mode": "import",
+        "ds_already_published": false,
+        "denial": "nsec3"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "The key was imported and the DNSSEC state updated.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Dnssec"
+        },
+        "example": {
+         "state": "awaiting_ds",
+         "denial": "nsec3",
+         "next_denial": null,
+         "next_step": "publish_ds",
+         "wait_until": null,
+         "allowed_actions": [
+          "confirm-ds",
+          "disable",
+          "set-denial"
+         ],
+         "keys": [
+          {
+           "id": "019c14182c00000000a1b2c3d4e5f603",
+           "key_tag": 12345,
+           "algorithm": 13,
+           "key_bits": 256,
+           "state": "active",
+           "private_status": "present",
+           "created_at": "2026-01-31T12:00:00Z",
+           "dnskey": "257 3 13 ZXhhbXBsZTI="
+          }
+         ],
+         "ds": [],
+         "warnings": [],
+         "version": "019c14182c00000000a1b2c3d4e5f607"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "description": "The zone state does not allow importing, or the key tag collides with an existing key.",
+      "x-codes": [
+       "dnssec_wrong_state",
+       "dnssec_waiting",
+       "key_tag_collision",
+       "secret_missing",
+       "not_enough_memory",
+       "zone_read_only"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/WaitingProblem"
+        },
+        "examples": {
+         "collision": {
+          "summary": "Key tag already exists in the zone",
+          "value": {
+           "type": "about:blank",
+           "title": "Conflict",
+           "status": 409,
+           "code": "key_tag_collision",
+           "detail": "A DNSSEC key with the same key tag already exists in this zone."
+          }
+         },
+         "state": {
+          "summary": "Zone state does not allow import",
+          "value": {
+           "type": "about:blank",
+           "title": "Conflict",
+           "status": 409,
+           "code": "dnssec_wrong_state",
+           "detail": "This action does not apply now."
+          }
+         }
+        }
+       }
+      }
+     },
+     "412": {
+      "description": "The state changed after it was read.",
+      "x-codes": [
+       "version_conflict"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/DnssecConflict"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Precondition Failed",
+         "status": 412,
+         "code": "version_conflict",
+         "detail": "The state changed after it was read.",
+         "current": {
+          "state": "unsigned",
+          "denial": null,
+          "next_denial": null,
+          "next_step": null,
+          "wait_until": null,
+          "allowed_actions": [
+           "enable"
+          ],
+          "keys": [],
+          "ds": [],
+          "warnings": [],
+          "version": "019c14182c00000000a1b2c3d4e5f607"
+         }
+        }
+       }
+      }
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/zones/{zone}/dnssec/keys/{key}/export": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/Zone"
+    },
+    {
+     "name": "key",
+     "in": "path",
+     "required": true,
+     "description": "The `id` of the DNSSEC key.",
+     "schema": {
+      "$ref": "#/components/schemas/Id"
+     }
+    }
+   ],
+   "post": {
+    "operationId": "exportDnssecKey",
+    "tags": [
+     "DNSSEC"
+    ],
+    "summary": "Export a DNSSEC private key",
+    "description": "Exports the private part of a DNSSEC key in `pkcs8_encrypted_pem` (default, requiring a passphrase of\nat least 12 characters), `pkcs8_pem`, or `bind_private` format. Requires recent password confirmation\n(`POST /session/reauthenticate`) on web sessions, or `export_private_keys: true` on API tokens.\nResponses always include `Cache-Control: no-store` and `Pragma: no-cache`, and the export is recorded\nin the security audit log without private material (specs/020, D-0071).\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-export-private-keys": true,
+    "x-reauth-required": true,
+    "x-shows-secret": true,
+    "x-phase": "F20",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/DnssecKeyExportRequest"
+       },
+       "examples": {
+        "encrypted": {
+         "summary": "Encrypted PKCS#8 PEM (recommended)",
+         "value": {
+          "format": "pkcs8_encrypted_pem",
+          "passphrase": "example-long-passphrase"
+         }
+        },
+        "bind": {
+         "summary": "BIND v1.3 key pair",
+         "value": {
+          "format": "bind_private"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Exported DNSSEC key material.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DnssecKeyExportResponse"
+        },
+        "example": {
+         "id": "019c14182c00000000a1b2c3d4e5f602",
+         "zone": "zone.example",
+         "key_tag": 12345,
+         "algorithm": 13,
+         "key_bits": 256,
+         "format": "pkcs8_encrypted_pem",
+         "filename_base": "Kzone.example.+013+12345",
+         "private_key": "-----BEGIN ENCRYPTED PRIVATE KEY-----\nexample\n-----END ENCRYPTED PRIVATE KEY-----\n",
+         "public_key": null
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenReauth"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "$ref": "#/components/responses/SecretMissing"
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
      }
     }
    }
@@ -4728,6 +5230,8 @@
            "owner": "alice",
            "acme_only": true,
            "acme_name": null,
+           "allow_transfer_eligible": false,
+           "private_status": "present",
            "created_at": "2026-01-31T12:00:00Z",
            "expires_at": null,
            "version": "019c14182c00000000a1b2c3d4e5f607"
@@ -4766,14 +5270,18 @@
     "tags": [
      "TSIG keys"
     ],
-    "summary": "Create a TSIG key",
-    "description": "The answer has the secret, which is shown only this time. Without an answer, look for the name in the list: if it is\nthere, delete that key and create another one.\n",
+    "summary": "Create or import a TSIG key",
+    "description": "Creates a TSIG key with a randomly generated secret, or imports an existing Base64 `secret` or BIND `bind_conf`\nkey block (validating RFC 8945 §8 minimum key sizes: >= 32 bytes for `hmac-sha256`, >= 64 bytes for `hmac-sha512`).\nThe answer includes the secret with `Cache-Control: no-store` and `Pragma: no-cache`.\nTokens require `manage_keys: true` (specs/020, D-0071).\n",
     "security": [
      {
       "session": []
+     },
+     {
+      "token": []
      }
     ],
     "x-minimum-role": "editor",
+    "x-manage-keys": true,
     "x-phase": "F3",
     "x-shows-secret": true,
     "parameters": [
@@ -4845,6 +5353,8 @@
             "owner": "alice",
             "acme_only": true,
             "acme_name": null,
+            "allow_transfer_eligible": false,
+            "private_status": "present",
             "created_at": "2026-01-31T12:00:00Z",
             "expires_at": null,
             "version": "019c14182c00000000a1b2c3d4e5f607"
@@ -4872,6 +5382,8 @@
               ]
              }
             ],
+            "allow_transfer_eligible": false,
+            "private_status": "present",
             "created_at": "2026-01-31T12:00:00Z",
             "expires_at": null,
             "version": "019c14182c00000000a1b2c3d4e5f608"
@@ -4934,18 +5446,169 @@
      }
     }
    ],
+   "put": {
+    "operationId": "updateTsigKey",
+    "tags": [
+     "TSIG keys"
+    ],
+    "summary": "Update scope and expiration of a TSIG key",
+    "description": "Updates `acme_only`, `acme_name`, `rules`, and `expires_at` of an existing TSIG key without changing its secret,\nusing `If-Match` optimistic locking and immediately refreshing the in-memory TSIG cache (specs/020, D-0067).\nTokens require `manage_keys: true`.\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "editor",
+    "x-manage-keys": true,
+    "x-phase": "F20",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IfMatch"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/TsigKeyUpdateRequest"
+       },
+       "example": {
+        "acme_only": false,
+        "acme_name": null,
+        "expires_at": "2027-01-31T12:00:00Z"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "The updated TSIG key metadata.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/TsigKey"
+        },
+        "example": {
+         "id": "k7f3a9",
+         "name": "certbot",
+         "key_name": "certbot.example.com",
+         "algorithm": "hmac-sha256",
+         "owner": "alice",
+         "acme_only": false,
+         "acme_name": null,
+         "allow_transfer_eligible": true,
+         "private_status": "present",
+         "created_at": "2026-01-31T12:00:00Z",
+         "expires_at": "2027-01-31T12:00:00Z",
+         "version": "019c14182c00000000a1b2c3d4e5f609"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "$ref": "#/components/responses/SecretMissing"
+     },
+     "412": {
+      "description": "The key changed after it was read.",
+      "x-codes": [
+       "version_conflict"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/TsigKeyConflict"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Precondition Failed",
+         "status": 412,
+         "code": "version_conflict",
+         "detail": "The key changed after it was read.",
+         "current": {
+          "id": "k7f3a9",
+          "name": "certbot",
+          "key_name": "certbot.example.com",
+          "algorithm": "hmac-sha256",
+          "owner": "alice",
+          "acme_only": true,
+          "acme_name": "app.example.com",
+          "allow_transfer_eligible": false,
+          "private_status": "present",
+          "created_at": "2026-01-31T12:00:00Z",
+          "expires_at": null,
+          "version": "019c14182c00000000a1b2c3d4e5f607"
+         }
+        }
+       }
+      }
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   },
    "delete": {
     "operationId": "deleteTsigKey",
     "tags": [
      "TSIG keys"
     ],
     "summary": "Delete a TSIG key",
+    "description": "Revokes and deletes a TSIG key. Tokens require `manage_keys: true` (specs/020, D-0071).",
     "security": [
      {
       "session": []
+     },
+     {
+      "token": []
      }
     ],
     "x-minimum-role": "editor",
+    "x-manage-keys": true,
     "x-phase": "F3",
     "parameters": [
      {
@@ -4998,6 +5661,8 @@
           "owner": "alice",
           "acme_only": true,
           "acme_name": "app.example.com",
+          "allow_transfer_eligible": false,
+          "private_status": "present",
           "created_at": "2026-01-31T12:00:00Z",
           "expires_at": null,
           "version": "019c14182c00000000a1b2c3d4e5f607"
@@ -5017,6 +5682,280 @@
      },
      "503": {
       "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/zones/{zone}/tsig-keys/{key}/rotate": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/Zone"
+    },
+    {
+     "name": "key",
+     "in": "path",
+     "required": true,
+     "description": "The `id` of the key.",
+     "schema": {
+      "$ref": "#/components/schemas/Id"
+     }
+    }
+   ],
+   "post": {
+    "operationId": "rotateTsigKey",
+    "tags": [
+     "TSIG keys"
+    ],
+    "summary": "Rotate a TSIG key secret",
+    "description": "Atomically replaces the secret of a TSIG key with a newly generated cryptographic secret (when `secret` is `null`)\nor an imported Base64 `secret` / BIND `bind_conf` block, refreshes the in-memory TSIG cache, and returns the\nnew secret once with `Cache-Control: no-store` and `Pragma: no-cache`. Tokens require `manage_keys: true` (specs/020).\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "editor",
+    "x-manage-keys": true,
+    "x-shows-secret": true,
+    "x-phase": "F20",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IfMatch"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/TsigKeyRotateRequest"
+       },
+       "example": {
+        "secret": null
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "The rotated key, with its new secret.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/RotatedTsigKey"
+        },
+        "example": {
+         "tsig_key": {
+          "id": "k7f3a9",
+          "name": "certbot",
+          "key_name": "certbot.example.com",
+          "algorithm": "hmac-sha256",
+          "owner": "alice",
+          "acme_only": true,
+          "acme_name": null,
+          "allow_transfer_eligible": false,
+          "private_status": "present",
+          "created_at": "2026-01-31T12:00:00Z",
+          "expires_at": null,
+          "version": "019c14182c00000000a1b2c3d4e5f609"
+         },
+         "secret": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "412": {
+      "description": "The key changed after it was read.",
+      "x-codes": [
+       "version_conflict"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/TsigKeyConflict"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Precondition Failed",
+         "status": 412,
+         "code": "version_conflict",
+         "detail": "The key changed after it was read.",
+         "current": {
+          "id": "k7f3a9",
+          "name": "certbot",
+          "key_name": "certbot.example.com",
+          "algorithm": "hmac-sha256",
+          "owner": "alice",
+          "acme_only": true,
+          "acme_name": "app.example.com",
+          "allow_transfer_eligible": false,
+          "private_status": "present",
+          "created_at": "2026-01-31T12:00:00Z",
+          "expires_at": null,
+          "version": "019c14182c00000000a1b2c3d4e5f607"
+         }
+        }
+       }
+      }
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/zones/{zone}/tsig-keys/{key}/export": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/Zone"
+    },
+    {
+     "name": "key",
+     "in": "path",
+     "required": true,
+     "description": "The `id` of the key.",
+     "schema": {
+      "$ref": "#/components/schemas/Id"
+     }
+    }
+   ],
+   "post": {
+    "operationId": "exportTsigKey",
+    "tags": [
+     "TSIG keys"
+    ],
+    "summary": "Export a TSIG key secret",
+    "description": "Exports the secret of a TSIG key as Base64 (`base64`) or as a BIND `key` stanza (`bind_conf`).\nRequires recent password confirmation on web sessions or `export_private_keys: true` on API tokens.\nResponses always include `Cache-Control: no-store` and `Pragma: no-cache`, and the export is audited (specs/020).\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "editor",
+    "x-export-private-keys": true,
+    "x-reauth-required": true,
+    "x-shows-secret": true,
+    "x-phase": "F20",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/TsigKeyExportRequest"
+       },
+       "example": {
+        "format": "base64"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Exported TSIG key secret.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/TsigKeyExportResponse"
+        },
+        "example": {
+         "id": "k7f3a9",
+         "name": "certbot",
+         "key_name": "certbot.example.com",
+         "zone": "example.com",
+         "algorithm": "hmac-sha256",
+         "format": "base64",
+         "secret": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+         "bind_conf": null
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenReauth"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "$ref": "#/components/responses/SecretMissing"
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
      }
     }
    }
@@ -5066,6 +6005,8 @@
            ],
            "acme_only": false,
            "acme_name": null,
+           "manage_keys": false,
+           "export_private_keys": false,
            "created_at": "2026-01-31T12:00:00Z",
            "expires_at": "2027-01-31T12:00:00Z",
            "last_used_at": null,
@@ -5188,6 +6129,8 @@
             ],
             "acme_only": false,
             "acme_name": null,
+            "manage_keys": false,
+            "export_private_keys": false,
             "created_at": "2026-01-31T12:00:00Z",
             "expires_at": "2027-01-31T12:00:00Z",
             "last_used_at": null,
@@ -5217,6 +6160,8 @@
               ]
              }
             ],
+            "manage_keys": false,
+            "export_private_keys": false,
             "created_at": "2026-01-31T12:00:00Z",
             "expires_at": null,
             "last_used_at": null,
@@ -5337,6 +6282,8 @@
           "zones": null,
           "acme_only": false,
           "acme_name": null,
+          "manage_keys": false,
+          "export_private_keys": false,
           "created_at": "2026-01-31T12:00:00Z",
           "expires_at": null,
           "last_used_at": "2026-01-31T12:30:00Z",
@@ -9770,6 +10717,1240 @@
      }
     }
    }
+  },
+  "/keys": {
+   "get": {
+    "operationId": "getKeysSummary",
+    "tags": [
+     "Keys"
+    ],
+    "summary": "Unified summary of private keys visible to the caller",
+    "description": "Returns aggregate counts and non-sensitive status for DNSSEC and TSIG keys across zones visible\nto the caller. Server TLS/ACME and local system key sections are included only for unrestricted\nglobal administrators and are `null` otherwise (specs/020, specs/022).\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "viewer",
+    "x-phase": "F20",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Unified keys summary.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/KeysSummary"
+        },
+        "example": {
+         "dnssec": {
+          "zones": 1,
+          "keys": 1,
+          "missing_private": 0,
+          "lost_private": 0
+         },
+         "tsig": {
+          "accessible": true,
+          "zones": 1,
+          "keys": 2,
+          "missing_private": 0,
+          "expiring_soon": 0
+         },
+         "tls": {
+          "present": true,
+          "source": "managed",
+          "not_after": "2027-01-31T12:00:00Z",
+          "sha256_fingerprint": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+          "renewal_failing": false,
+          "has_pending_csr": false,
+          "acme_enabled": false
+         },
+         "system": {
+          "master_key_fingerprint": "aaaaaaaaaaaaaaaa",
+          "encrypted_secrets": 5,
+          "backup_key_configured": true,
+          "group_secret_configured": true,
+          "group_secret_rotating": false
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   }
+  },
+  "/keys/dnssec": {
+   "get": {
+    "operationId": "listAllDnssecKeys",
+    "tags": [
+     "Keys"
+    ],
+    "summary": "Global inventory of DNSSEC keys across visible zones",
+    "description": "Lists public metadata for DNSSEC keys across all zones visible to the caller, never exposing private keys.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "viewer",
+    "x-phase": "F20",
+    "parameters": [
+     {
+      "name": "zone",
+      "in": "query",
+      "description": "Optional exact zone name filter.",
+      "schema": {
+       "$ref": "#/components/schemas/DnsName"
+      }
+     },
+     {
+      "$ref": "#/components/parameters/Cursor"
+     },
+     {
+      "$ref": "#/components/parameters/Limit"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "A page of DNSSEC keys.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DnssecKeyInventoryPage"
+        },
+        "example": {
+         "items": [
+          {
+           "id": "019c14182c00000000a1b2c3d4e5f602",
+           "zone": "example.com",
+           "key_tag": 12345,
+           "algorithm": 13,
+           "key_bits": 256,
+           "role": "active",
+           "ds_state": "published",
+           "ds_records": [
+            {
+             "key_tag": 12345,
+             "algorithm": 13,
+             "digest_type": 2,
+             "digest": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+             "use": "current",
+             "record": "12345 13 2 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+            }
+           ],
+           "dnskey": "257 3 13 ZXhhbXBsZTI=",
+           "private_status": "present",
+           "created_at": "2026-01-31T12:00:00Z"
+          }
+         ],
+         "next_cursor": null
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadList"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   }
+  },
+  "/keys/tsig": {
+   "get": {
+    "operationId": "listAllTsigKeys",
+    "tags": [
+     "Keys"
+    ],
+    "summary": "Global inventory of TSIG keys across authorized zones",
+    "description": "Lists public metadata for TSIG keys across zones where the caller holds TSIG read/management access\n(`manage_tsig` / editor or above). Never returns secrets (specs/020, specs/022).\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "viewer",
+    "x-phase": "F20",
+    "parameters": [
+     {
+      "name": "zone",
+      "in": "query",
+      "description": "Optional exact zone name filter.",
+      "schema": {
+       "$ref": "#/components/schemas/DnsName"
+      }
+     },
+     {
+      "$ref": "#/components/parameters/Cursor"
+     },
+     {
+      "$ref": "#/components/parameters/Limit"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "A page of TSIG keys.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/TsigKeyInventoryPage"
+        },
+        "example": {
+         "items": [
+          {
+           "id": "k7f3a9",
+           "zone": "example.com",
+           "name": "certbot",
+           "key_name": "certbot.example.com",
+           "algorithm": "hmac-sha256",
+           "owner": "alice",
+           "acme_only": true,
+           "acme_name": null,
+           "allow_transfer_eligible": false,
+           "private_status": "present",
+           "created_at": "2026-01-31T12:00:00Z",
+           "expires_at": null,
+           "version": "019c14182c00000000a1b2c3d4e5f607"
+          }
+         ],
+         "next_cursor": null
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadList"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   }
+  },
+  "/keys/tls": {
+   "get": {
+    "operationId": "getTlsStatus",
+    "tags": [
+     "Keys"
+    ],
+    "summary": "Inspect server TLS certificate, pending CSR, and ACME account status",
+    "description": "Returns public, non-sensitive metadata for this node's active TLS certificate (HTTPS, DoH, DoT, DoQ, XoT, XoQ),\npending CSR (if any), and ACME configuration/account. Restricted to unrestricted global administrators (specs/020).\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F20",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Current TLS certificate and ACME status.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/TlsStatus"
+        },
+        "example": {
+         "present": true,
+         "source": "managed",
+         "subject": "CN=ns1.example.net",
+         "sans": [
+          "ns1.example.net"
+         ],
+         "issuer": "CN=Example CA",
+         "not_before": "2026-01-01T00:00:00Z",
+         "not_after": "2027-01-01T00:00:00Z",
+         "key_algorithm": "ecdsa-p256",
+         "key_bits": 256,
+         "sha256_fingerprint": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+         "chain_pem": "-----BEGIN CERTIFICATE-----\nexample\n-----END CERTIFICATE-----\n",
+         "renewal_failing": false,
+         "last_error": null,
+         "last_attempt": "2026-01-31T12:00:00Z",
+         "pending_csr": null,
+         "acme": null
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   }
+  },
+  "/keys/tls/certificate": {
+   "put": {
+    "operationId": "installTlsCertificate",
+    "tags": [
+     "Keys"
+    ],
+    "summary": "Install or update the server managed TLS certificate",
+    "description": "Installs a certificate chain + private key PEM pair, or completes a pending server-generated CSR (`complete_csr: true`\nwith only `cert_pem`), sealing the private key under `master.key` and applying zero-drop hot-reload across HTTPS,\nDoH, DoT, DoQ, XoT, and XoQ. Restricted to unrestricted global administrators; tokens require `manage_keys: true` (specs/020).\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-manage-keys": true,
+    "x-phase": "F20",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/TlsCertificateInstallRequest"
+       },
+       "example": {
+        "cert_pem": "-----BEGIN CERTIFICATE-----\nexample\n-----END CERTIFICATE-----\n",
+        "key_pem": "-----BEGIN PRIVATE KEY-----\nexample\n-----END PRIVATE KEY-----\n"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "The managed TLS certificate was installed and activated.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/TlsCertificateInstallResponse"
+        },
+        "example": {
+         "tls": {
+          "present": true,
+          "source": "managed",
+          "subject": "CN=ns1.example.net",
+          "sans": [
+           "ns1.example.net"
+          ],
+          "issuer": "CN=Example CA",
+          "not_before": "2026-01-01T00:00:00Z",
+          "not_after": "2027-01-01T00:00:00Z",
+          "key_algorithm": "ecdsa-p256",
+          "key_bits": 256,
+          "sha256_fingerprint": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+          "chain_pem": "-----BEGIN CERTIFICATE-----\nexample\n-----END CERTIFICATE-----\n",
+          "renewal_failing": false,
+          "last_error": null,
+          "last_attempt": "2026-01-31T12:00:00Z",
+          "pending_csr": null,
+          "acme": null
+         },
+         "warnings": []
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "409": {
+      "description": "Managed TLS is unavailable or no pending CSR exists to complete.",
+      "x-codes": [
+       "tls_not_configured",
+       "no_pending_csr"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Conflict",
+         "status": 409,
+         "code": "no_pending_csr",
+         "detail": "There is no pending CSR on this server."
+        }
+       }
+      }
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/keys/tls/csr": {
+   "post": {
+    "operationId": "generateTlsCsr",
+    "tags": [
+     "Keys"
+    ],
+    "summary": "Generate a TLS private key and PKCS#10 CSR on the server",
+    "description": "Generates a new TLS private key locally, persists it sealed under `master.key` as a pending CSR key, and\nreturns the public PKCS#10 CSR PEM. Restricted to unrestricted global administrators; tokens require `manage_keys: true` (specs/020).\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-manage-keys": true,
+    "x-phase": "F20",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/TlsCsrRequest"
+       },
+       "example": {
+        "common_name": "ns1.example.net",
+        "sans": [
+         "ns1.example.net",
+         "dns.example.net"
+        ],
+        "key_algorithm": "ecdsa-p256"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "Pending CSR generated.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/TlsCsrResponse"
+        },
+        "example": {
+         "common_name": "ns1.example.net",
+         "sans": [
+          "ns1.example.net",
+          "dns.example.net"
+         ],
+         "key_algorithm": "ecdsa-p256",
+         "key_bits": 256,
+         "created_at": "2026-01-31T12:00:00Z",
+         "csr_pem": "-----BEGIN CERTIFICATE REQUEST-----\nexample\n-----END CERTIFICATE REQUEST-----\n"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "409": {
+      "description": "Managed TLS store is not available.",
+      "x-codes": [
+       "tls_not_configured"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Conflict",
+         "status": 409,
+         "code": "tls_not_configured",
+         "detail": "No TLS certificate manager is available on this server."
+        }
+       }
+      }
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   },
+   "delete": {
+    "operationId": "cancelTlsCsr",
+    "tags": [
+     "Keys"
+    ],
+    "summary": "Cancel and securely remove any pending TLS CSR",
+    "description": "Removes any pending CSR private key and metadata from disk and memory. Restricted to unrestricted global administrators; tokens require `manage_keys: true`.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-manage-keys": true,
+    "x-phase": "F20",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "responses": {
+     "204": {
+      "description": "Pending CSR removed."
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "409": {
+      "description": "Managed TLS store is not available.",
+      "x-codes": [
+       "tls_not_configured"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Conflict",
+         "status": 409,
+         "code": "tls_not_configured",
+         "detail": "No TLS certificate manager is available on this server."
+        }
+       }
+      }
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/keys/tls/export": {
+   "post": {
+    "operationId": "exportTlsKey",
+    "tags": [
+     "Keys"
+    ],
+    "summary": "Export the server TLS or ACME account private key",
+    "description": "Exports the active server TLS certificate private key (`target: tls`) or ACME account private key (`target: acme`)\nin `pkcs8_encrypted_pem` (default, requiring passphrase >= 12 chars) or `pkcs8_pem` format.\nRequires unrestricted global administrator access plus recent password confirmation on web sessions or\n`export_private_keys: true` on API tokens. Always returns `Cache-Control: no-store` and `Pragma: no-cache` (specs/020).\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-export-private-keys": true,
+    "x-reauth-required": true,
+    "x-shows-secret": true,
+    "x-phase": "F20",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/TlsKeyExportRequest"
+       },
+       "example": {
+        "target": "tls",
+        "format": "pkcs8_encrypted_pem",
+        "passphrase": "example-long-passphrase"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Exported TLS or ACME private key.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/TlsKeyExportResponse"
+        },
+        "example": {
+         "target": "tls",
+         "format": "pkcs8_encrypted_pem",
+         "private_key_pem": "-----BEGIN ENCRYPTED PRIVATE KEY-----\nexample\n-----END ENCRYPTED PRIVATE KEY-----\n",
+         "chain_pem": "-----BEGIN CERTIFICATE-----\nexample\n-----END CERTIFICATE-----\n"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenReauth"
+     },
+     "409": {
+      "description": "TLS certificate or ACME account is not configured.",
+      "x-codes": [
+       "tls_not_configured",
+       "acme_not_configured"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Conflict",
+         "status": 409,
+         "code": "tls_not_configured",
+         "detail": "No TLS certificate is configured on this server."
+        }
+       }
+      }
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   }
+  },
+  "/keys/tls/acme/renew": {
+   "post": {
+    "operationId": "renewAcmeCertificate",
+    "tags": [
+     "Keys"
+    ],
+    "summary": "Trigger immediate ACME certificate issuance or renewal",
+    "description": "Triggers an immediate ACME renewal attempt. Restricted to unrestricted global administrators; tokens require `manage_keys: true` (specs/020).",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-manage-keys": true,
+    "x-phase": "F20",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Updated TLS and ACME status after renewal.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/TlsStatus"
+        },
+        "example": {
+         "present": true,
+         "source": "acme",
+         "subject": "CN=ns1.example.net",
+         "sans": [
+          "ns1.example.net"
+         ],
+         "issuer": "CN=Example ACME CA",
+         "not_before": "2026-01-01T00:00:00Z",
+         "not_after": "2026-04-01T00:00:00Z",
+         "key_algorithm": "ecdsa-p256",
+         "key_bits": 256,
+         "sha256_fingerprint": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+         "chain_pem": "-----BEGIN CERTIFICATE-----\nexample\n-----END CERTIFICATE-----\n",
+         "renewal_failing": false,
+         "last_error": null,
+         "last_attempt": "2026-01-31T12:00:00Z",
+         "pending_csr": null,
+         "acme": {
+          "enabled": true,
+          "directory": "https://acme.example.net/directory",
+          "account_url": "https://acme.example.net/acme/acct/123",
+          "email": "ops@example.net",
+          "account_key_thumbprint": "aaaaaaaaaaaaaaaa"
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "409": {
+      "description": "ACME is not configured on this server.",
+      "x-codes": [
+       "acme_not_configured"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Conflict",
+         "status": 409,
+         "code": "acme_not_configured",
+         "detail": "ACME automatic certificate management is not configured on this server."
+        }
+       }
+      }
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/keys/tls/acme/roll-account-key": {
+   "post": {
+    "operationId": "rollAcmeAccountKey",
+    "tags": [
+     "Keys"
+    ],
+    "summary": "Roll the ACME account private key (RFC 8555 §7.3.5)",
+    "description": "Rotates the ACME account private key with the CA via RFC 8555 `keyChange`. Restricted to unrestricted global administrators; tokens require `manage_keys: true` (specs/020).",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-manage-keys": true,
+    "x-phase": "F20",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "ACME account key rotated.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/AcmeAccountRollResponse"
+        },
+        "example": {
+         "account_key_thumbprint": "bbbbbbbbbbbbbbbb",
+         "tls": {
+          "present": true,
+          "source": "acme",
+          "subject": "CN=ns1.example.net",
+          "sans": [
+           "ns1.example.net"
+          ],
+          "issuer": "CN=Example ACME CA",
+          "not_before": "2026-01-01T00:00:00Z",
+          "not_after": "2026-04-01T00:00:00Z",
+          "key_algorithm": "ecdsa-p256",
+          "key_bits": 256,
+          "sha256_fingerprint": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+          "chain_pem": "-----BEGIN CERTIFICATE-----\nexample\n-----END CERTIFICATE-----\n",
+          "renewal_failing": false,
+          "last_error": null,
+          "last_attempt": "2026-01-31T12:00:00Z",
+          "pending_csr": null,
+          "acme": {
+           "enabled": true,
+           "directory": "https://acme.example.net/directory",
+           "account_url": "https://acme.example.net/acme/acct/123",
+           "email": "ops@example.net",
+           "account_key_thumbprint": "bbbbbbbbbbbbbbbb"
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "409": {
+      "description": "ACME is not configured or no account is registered.",
+      "x-codes": [
+       "acme_not_configured"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Conflict",
+         "status": 409,
+         "code": "acme_not_configured",
+         "detail": "ACME automatic certificate management is not configured on this server."
+        }
+       }
+      }
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/keys/system": {
+   "get": {
+    "operationId": "getSystemKeysStatus",
+    "tags": [
+     "Keys"
+    ],
+    "summary": "Inspect local operational keys status and fingerprints",
+    "description": "Returns non-sensitive metadata (verifier fingerprints, timestamps, counts, and sources) for `master.key`,\n`backup.key`, and `sync.group_secret`. Raw secret values are never exposed. Restricted to unrestricted\nglobal administrators (specs/020).\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F20",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Local operational keys metadata.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/SystemKeysStatus"
+        },
+        "example": {
+         "master_key": {
+          "fingerprint": "0123456789abcdef",
+          "rotated_at": "2026-01-31T12:00:00Z",
+          "encrypted_secrets": 5,
+          "recent_backup": true,
+          "last_backup_at": "2026-01-31T11:00:00Z"
+         },
+         "backup_key": {
+          "configured": true,
+          "source": "env",
+          "fingerprint": "fedcba9876543210"
+         },
+         "group_secret": {
+          "configured": true,
+          "source": "config",
+          "has_previous": false,
+          "peers_current": 2,
+          "peers_previous": 0,
+          "writable": false
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   }
+  },
+  "/keys/system/generate-secret": {
+   "post": {
+    "operationId": "generateSystemSecret",
+    "tags": [
+     "Keys"
+    ],
+    "summary": "Generate a 32-byte cryptographic operational secret",
+    "description": "Generates 32 cryptographic random bytes and returns them once in hexadecimal and Base64 for use as\n`backup.key` or `sync.group_secret`. Never stored or logged; always returns `Cache-Control: no-store`\nand `Pragma: no-cache`. Restricted to unrestricted global administrators; tokens require `manage_keys: true` (specs/020).\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-manage-keys": true,
+    "x-shows-secret": true,
+    "x-phase": "F20",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Newly generated 32-byte secret.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/GeneratedSecretResponse"
+        },
+        "example": {
+         "hex": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+         "base64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+         "length_bytes": 32
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   }
+  },
+  "/keys/system/rotate-master-key": {
+   "post": {
+    "operationId": "rotateMasterKey",
+    "tags": [
+     "Keys"
+    ],
+    "summary": "Rotate local master.key and atomically re-encrypt all stored secrets",
+    "description": "Atomically re-encrypts all database secrets and local managed TLS key files under a new `master.key`\n(randomly generated or supplied as 64 hex digits in `new_key`), updates `master.key` with fsync + rename,\nand zeroes the previous key in memory. Requires `confirm: true`, a recent backup (or `force: true`),\nand recent password confirmation on web sessions or `manage_keys: true` on unrestricted global admin tokens (specs/020).\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-manage-keys": true,
+    "x-reauth-required": true,
+    "x-phase": "F20",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/MasterKeyRotateRequest"
+       },
+       "example": {
+        "confirm": true,
+        "force": true
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Master key rotated and all local secrets re-encrypted.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/MasterKeyRotateResponse"
+        },
+        "example": {
+         "fingerprint": "1122334455667788",
+         "rotated_at": "2026-01-31T12:00:00Z",
+         "encrypted_secrets": 5
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenReauth"
+     },
+     "409": {
+      "description": "The master key or secret storage is read-only.",
+      "x-codes": [
+       "read_only_secret_source"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Conflict",
+         "status": 409,
+         "code": "read_only_secret_source",
+         "detail": "The secret source is read-only and cannot be modified through the API."
+        }
+       }
+      }
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
   }
  },
  "components": {
@@ -10114,6 +12295,32 @@
        "status": 403,
        "code": "forbidden",
        "detail": "Your role in this zone only allows reading."
+      }
+     }
+    }
+   },
+   "ForbiddenReauth": {
+    "description": "The credential does not allow this operation, or the web session requires recent password confirmation.",
+    "x-codes": [
+     "forbidden",
+     "credential_not_accepted",
+     "password_change_required",
+     "forged_request",
+     "insecure_connection",
+     "view_access_denied",
+     "reauth_required"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/Problem"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Forbidden",
+       "status": 403,
+       "code": "reauth_required",
+       "detail": "Recent password confirmation is required. Reauthenticate with your current password first."
       }
      }
     }
@@ -11374,6 +13581,7 @@
      "insecure_connection",
      "view_access_denied",
      "zone_suffix_forbidden",
+     "reauth_required",
      "not_found",
      "route_not_found",
      "method_not_allowed",
@@ -11393,6 +13601,11 @@
      "duplicate_record_group",
      "quota_exceeded",
      "tenant_in_use",
+     "key_tag_collision",
+     "read_only_secret_source",
+     "tls_not_configured",
+     "acme_not_configured",
+     "no_pending_csr",
      "version_conflict",
      "body_too_large",
      "unsupported_media_type",
@@ -14682,16 +16895,38 @@
      }
     }
    },
+   "DnssecPrivateStatus": {
+    "description": "Availability of a DNSSEC key's private part on this server.",
+    "type": "string",
+    "enum": [
+     "present",
+     "missing",
+     "lost"
+    ]
+   },
+   "DnssecDsState": {
+    "description": "Confirmed registrar DS state for a DNSSEC key.",
+    "type": "string",
+    "enum": [
+     "unpublished",
+     "published",
+     "removed"
+    ]
+   },
    "DnssecKey": {
     "description": "A key, only with its public part.",
     "type": "object",
     "required": [
+     "id",
      "key_tag",
      "state",
      "created_at",
      "dnskey"
     ],
     "properties": {
+     "id": {
+      "$ref": "#/components/schemas/Id"
+     },
      "key_tag": {
       "$ref": "#/components/schemas/KeyTag"
      },
@@ -14722,6 +16957,9 @@
        "outgoing",
        "spare"
       ]
+     },
+     "private_status": {
+      "$ref": "#/components/schemas/DnssecPrivateStatus"
      },
      "created_at": {
       "$ref": "#/components/schemas/Instant"
@@ -14939,6 +17177,8 @@
      "zones",
      "acme_only",
      "acme_name",
+     "manage_keys",
+     "export_private_keys",
      "created_at",
      "expires_at",
      "last_used_at",
@@ -15019,6 +17259,14 @@
       "items": {
        "$ref": "#/components/schemas/UpdateRule"
       }
+     },
+     "manage_keys": {
+      "description": "Explicit opt-in capability allowing key lifecycle operations on API and MCP (F20, D-0071).",
+      "type": "boolean"
+     },
+     "export_private_keys": {
+      "description": "Explicit opt-in capability allowing private key export on API and MCP (F20, D-0071).",
+      "type": "boolean"
      },
      "created_at": {
       "$ref": "#/components/schemas/Instant"
@@ -15155,6 +17403,16 @@
        "$ref": "#/components/schemas/UpdateRuleInput"
       }
      },
+     "manage_keys": {
+      "description": "Explicit opt-in capability allowing key lifecycle operations on API and MCP (default false; F20, D-0071).",
+      "type": "boolean",
+      "default": false
+     },
+     "export_private_keys": {
+      "description": "Explicit opt-in capability allowing private key export on API and MCP (default false; F20, D-0071).",
+      "type": "boolean",
+      "default": false
+     },
      "expires_at": {
       "description": "In the future, or `null` for no end.",
       "oneOf": [
@@ -15187,6 +17445,14 @@
      }
     }
    },
+   "TsigPrivateStatus": {
+    "description": "Availability of a TSIG key's secret on this server.",
+    "type": "string",
+    "enum": [
+     "present",
+     "missing"
+    ]
+   },
    "TsigKey": {
     "type": "object",
     "required": [
@@ -15197,6 +17463,7 @@
      "owner",
      "acme_only",
      "acme_name",
+     "allow_transfer_eligible",
      "created_at",
      "expires_at",
      "version"
@@ -15236,6 +17503,13 @@
       "items": {
        "$ref": "#/components/schemas/UpdateRule"
       }
+     },
+     "allow_transfer_eligible": {
+      "description": "Whether this key is eligible for zone transfer ACLs (`!acme_only`, no granular rules, not expired; F20, D-0067).",
+      "type": "boolean"
+     },
+     "private_status": {
+      "$ref": "#/components/schemas/TsigPrivateStatus"
      },
      "created_at": {
       "$ref": "#/components/schemas/Instant"
@@ -15284,8 +17558,6 @@
     "type": "object",
     "additionalProperties": false,
     "required": [
-     "name",
-     "algorithm",
      "acme_only",
      "acme_name",
      "expires_at"
@@ -15325,6 +17597,26 @@
         "type": "null"
        }
       ]
+     },
+     "secret": {
+      "description": "Optional Base64 secret to import instead of generating one (RFC 8945 §8: >= 32 B for hmac-sha256, >= 64 B for hmac-sha512). Mutually exclusive with `bind_conf`.",
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 2048,
+      "x-free-text": true,
+      "x-secret": true
+     },
+     "bind_conf": {
+      "description": "Optional BIND `key \"<name>\" { algorithm <alg>; secret \"<b64>\"; };` stanza to import. Mutually exclusive with `secret`.",
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 8192,
+      "x-free-text": true,
+      "x-secret": true
      }
     }
    },
@@ -15341,7 +17633,7 @@
      "secret": {
       "description": "The secret in Base64, shown only now.",
       "type": "string",
-      "maxLength": 200,
+      "maxLength": 2048,
       "pattern": "^[0-9A-Za-z+/=]+$",
       "x-secret": true
      }
@@ -17412,6 +19704,1353 @@
      },
      "next_cursor": {
       "$ref": "#/components/schemas/NextCursor"
+     }
+    }
+   },
+   "ReauthenticateRequest": {
+    "description": "Current password to confirm an active web session for sensitive key operations.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "password"
+    ],
+    "properties": {
+     "password": {
+      "$ref": "#/components/schemas/Password"
+     }
+    }
+   },
+   "ReauthenticateResponse": {
+    "description": "Expiration timestamp of the recent password confirmation window.",
+    "type": "object",
+    "required": [
+     "reauthenticated_until"
+    ],
+    "properties": {
+     "reauthenticated_until": {
+      "$ref": "#/components/schemas/Instant"
+     }
+    }
+   },
+   "DnssecExportFormat": {
+    "type": "string",
+    "enum": [
+     "pkcs8_encrypted_pem",
+     "pkcs8_pem",
+     "bind_private"
+    ]
+   },
+   "TsigExportFormat": {
+    "type": "string",
+    "enum": [
+     "base64",
+     "bind_conf"
+    ]
+   },
+   "TlsExportTarget": {
+    "type": "string",
+    "enum": [
+     "tls",
+     "acme"
+    ]
+   },
+   "TlsExportFormat": {
+    "type": "string",
+    "enum": [
+     "pkcs8_encrypted_pem",
+     "pkcs8_pem"
+    ]
+   },
+   "TlsSource": {
+    "type": "string",
+    "enum": [
+     "none",
+     "file",
+     "acme",
+     "managed"
+    ]
+   },
+   "TlsCsrAlgorithm": {
+    "type": "string",
+    "enum": [
+     "ecdsa-p256",
+     "ecdsa-p384",
+     "ed25519",
+     "rsa-2048",
+     "rsa-3072",
+     "rsa-4096"
+    ]
+   },
+   "SecretSource": {
+    "type": "string",
+    "enum": [
+     "none",
+     "config",
+     "env",
+     "file"
+    ]
+   },
+   "DnssecKeyImportRequest": {
+    "description": "Request to import an existing DNSSEC private key in PEM or BIND v1.3 format.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "private_key"
+    ],
+    "properties": {
+     "private_key": {
+      "description": "Private key payload in PEM (PKCS#8, encrypted PKCS#8, SEC1, PKCS#1) or BIND v1.3 `.private` format.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 65536,
+      "x-free-text": true,
+      "x-secret": true
+     },
+     "public_key": {
+      "description": "Optional BIND `.key` record or DNSKEY RDATA to cross-check against the private key.",
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 8192,
+      "x-free-text": true
+     },
+     "passphrase": {
+      "description": "Optional passphrase for decrypting PBES2 encrypted PKCS#8 PEM inputs.",
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 1024,
+      "x-free-text": true,
+      "x-secret": true
+     },
+     "algorithm": {
+      "description": "Optional DNSSEC algorithm number (required as 8 or 10 for RSA PEM keys; inferred otherwise).",
+      "type": [
+       "integer",
+       "null"
+      ],
+      "enum": [
+       8,
+       10,
+       13,
+       14,
+       15,
+       16,
+       null
+      ]
+     },
+     "mode": {
+      "description": "`import` for initial zone migration, or `roll_import` to start a rollover with an imported incoming key.",
+      "type": "string",
+      "enum": [
+       "import",
+       "roll_import"
+      ],
+      "default": "import"
+     },
+     "ds_already_published": {
+      "description": "When true with `mode: import`, records the imported key's DS as already published at the registrar so the zone enters `active` directly.",
+      "type": "boolean",
+      "default": false
+     },
+     "denial": {
+      "description": "Authenticated denial of existence mode for `mode: import` (defaults to `nsec3`).",
+      "$ref": "#/components/schemas/Denial"
+     }
+    }
+   },
+   "DnssecKeyExportRequest": {
+    "description": "Parameters for exporting a DNSSEC private key.",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "format": {
+      "description": "Serialization format (default `pkcs8_encrypted_pem`).",
+      "$ref": "#/components/schemas/DnssecExportFormat"
+     },
+     "passphrase": {
+      "description": "Encryption passphrase (minimum 12 bytes, required when `format` is `pkcs8_encrypted_pem`).",
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 1024,
+      "x-free-text": true,
+      "x-secret": true
+     }
+    }
+   },
+   "DnssecKeyExportResponse": {
+    "description": "Exported DNSSEC private key material.",
+    "type": "object",
+    "required": [
+     "id",
+     "zone",
+     "key_tag",
+     "algorithm",
+     "key_bits",
+     "format",
+     "filename_base",
+     "private_key",
+     "public_key"
+    ],
+    "properties": {
+     "id": {
+      "$ref": "#/components/schemas/Id"
+     },
+     "zone": {
+      "$ref": "#/components/schemas/DnsName"
+     },
+     "key_tag": {
+      "$ref": "#/components/schemas/KeyTag"
+     },
+     "algorithm": {
+      "type": "integer",
+      "enum": [
+       8,
+       10,
+       13,
+       14,
+       15,
+       16
+      ]
+     },
+     "key_bits": {
+      "type": "integer",
+      "minimum": 256,
+      "maximum": 4096
+     },
+     "format": {
+      "$ref": "#/components/schemas/DnssecExportFormat"
+     },
+     "filename_base": {
+      "type": "string",
+      "maxLength": 320,
+      "pattern": "^[A-Za-z0-9._+-]+$"
+     },
+     "private_key": {
+      "type": "string",
+      "maxLength": 65536,
+      "x-free-text": true,
+      "x-secret": true
+     },
+     "public_key": {
+      "description": "Populated with the BIND `.key` DNSKEY line when `format` is `bind_private`; `null` otherwise.",
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 8192,
+      "x-free-text": true
+     }
+    }
+   },
+   "DnssecKeyInventoryItem": {
+    "description": "Public DNSSEC key entry in the global inventory (`GET /keys/dnssec`).",
+    "type": "object",
+    "required": [
+     "id",
+     "zone",
+     "key_tag",
+     "algorithm",
+     "key_bits",
+     "role",
+     "ds_state",
+     "ds_records",
+     "dnskey",
+     "private_status",
+     "created_at"
+    ],
+    "properties": {
+     "id": {
+      "$ref": "#/components/schemas/Id"
+     },
+     "zone": {
+      "$ref": "#/components/schemas/DnsName"
+     },
+     "key_tag": {
+      "$ref": "#/components/schemas/KeyTag"
+     },
+     "algorithm": {
+      "type": "integer",
+      "enum": [
+       8,
+       10,
+       13,
+       14,
+       15,
+       16
+      ]
+     },
+     "key_bits": {
+      "type": "integer",
+      "minimum": 256,
+      "maximum": 4096
+     },
+     "role": {
+      "type": "string",
+      "enum": [
+       "active",
+       "incoming",
+       "outgoing",
+       "spare"
+      ]
+     },
+     "ds_state": {
+      "$ref": "#/components/schemas/DnssecDsState"
+     },
+     "ds_records": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+       "$ref": "#/components/schemas/DsRecord"
+      }
+     },
+     "dnskey": {
+      "type": "string",
+      "maxLength": 1200,
+      "pattern": "^[0-9]+ [0-9]+ [0-9]+ [0-9A-Za-z+/=]+$"
+     },
+     "private_status": {
+      "$ref": "#/components/schemas/DnssecPrivateStatus"
+     },
+     "created_at": {
+      "$ref": "#/components/schemas/Instant"
+     }
+    }
+   },
+   "DnssecKeyInventoryPage": {
+    "type": "object",
+    "required": [
+     "items",
+     "next_cursor"
+    ],
+    "properties": {
+     "items": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/DnssecKeyInventoryItem"
+      }
+     },
+     "next_cursor": {
+      "$ref": "#/components/schemas/NextCursor"
+     }
+    }
+   },
+   "TsigKeyInventoryItem": {
+    "description": "Public TSIG key entry in the global inventory (`GET /keys/tsig`), never including the secret.",
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/TsigKey"
+     },
+     {
+      "type": "object",
+      "required": [
+       "zone"
+      ],
+      "properties": {
+       "zone": {
+        "$ref": "#/components/schemas/DnsName"
+       }
+      }
+     }
+    ]
+   },
+   "TsigKeyInventoryPage": {
+    "type": "object",
+    "required": [
+     "items",
+     "next_cursor"
+    ],
+    "properties": {
+     "items": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/TsigKeyInventoryItem"
+      }
+     },
+     "next_cursor": {
+      "$ref": "#/components/schemas/NextCursor"
+     }
+    }
+   },
+   "TsigKeyUpdateRequest": {
+    "description": "Scope and expiration update for an existing TSIG key.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "acme_only",
+     "acme_name",
+     "expires_at"
+    ],
+    "properties": {
+     "acme_only": {
+      "type": "boolean"
+     },
+     "acme_name": {
+      "$ref": "#/components/schemas/AcmeName"
+     },
+     "rules": {
+      "description": "Optional granular DNS UPDATE rules (mutually exclusive with `acme_only`).",
+      "type": [
+       "array",
+       "null"
+      ],
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+       "$ref": "#/components/schemas/UpdateRuleInput"
+      }
+     },
+     "expires_at": {
+      "description": "In the future, or `null` for no expiration.",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Instant"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   },
+   "TsigKeyRotateRequest": {
+    "description": "Rotate a TSIG key secret (`secret: null` generates a new random secret; otherwise imports Base64 `secret` or `bind_conf`).",
+    "type": "object",
+    "additionalProperties": false,
+    "minProperties": 1,
+    "properties": {
+     "secret": {
+      "description": "Optional Base64 secret to import, or `null` to generate a fresh random secret. Mutually exclusive with `bind_conf`.",
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 2048,
+      "x-free-text": true,
+      "x-secret": true
+     },
+     "bind_conf": {
+      "description": "Optional BIND `key` stanza to import as the rotated secret. Mutually exclusive with `secret`.",
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 8192,
+      "x-free-text": true,
+      "x-secret": true
+     }
+    }
+   },
+   "RotatedTsigKey": {
+    "description": "Updated TSIG key metadata along with its newly rotated Base64 secret.",
+    "type": "object",
+    "required": [
+     "tsig_key",
+     "secret"
+    ],
+    "properties": {
+     "tsig_key": {
+      "$ref": "#/components/schemas/TsigKey"
+     },
+     "secret": {
+      "description": "The new secret in Base64, shown only now.",
+      "type": "string",
+      "maxLength": 2048,
+      "pattern": "^[0-9A-Za-z+/=]+$",
+      "x-secret": true
+     }
+    }
+   },
+   "TsigKeyExportRequest": {
+    "description": "Export format selection for a TSIG key secret.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "format"
+    ],
+    "properties": {
+     "format": {
+      "$ref": "#/components/schemas/TsigExportFormat"
+     }
+    }
+   },
+   "TsigKeyExportResponse": {
+    "description": "Exported TSIG key secret in Base64 or BIND configuration format.",
+    "type": "object",
+    "required": [
+     "id",
+     "name",
+     "key_name",
+     "zone",
+     "algorithm",
+     "format",
+     "secret",
+     "bind_conf"
+    ],
+    "properties": {
+     "id": {
+      "$ref": "#/components/schemas/Id"
+     },
+     "name": {
+      "$ref": "#/components/schemas/KeyLabel"
+     },
+     "key_name": {
+      "$ref": "#/components/schemas/DnsName"
+     },
+     "zone": {
+      "$ref": "#/components/schemas/DnsName"
+     },
+     "algorithm": {
+      "$ref": "#/components/schemas/TsigAlgorithm"
+     },
+     "format": {
+      "$ref": "#/components/schemas/TsigExportFormat"
+     },
+     "secret": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 2048,
+      "x-free-text": true,
+      "x-secret": true
+     },
+     "bind_conf": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 8192,
+      "x-free-text": true,
+      "x-secret": true
+     }
+    }
+   },
+   "DnssecKeysSummary": {
+    "type": "object",
+    "required": [
+     "zones",
+     "keys",
+     "missing_private",
+     "lost_private"
+    ],
+    "properties": {
+     "zones": {
+      "$ref": "#/components/schemas/Count"
+     },
+     "keys": {
+      "$ref": "#/components/schemas/Count"
+     },
+     "missing_private": {
+      "$ref": "#/components/schemas/Count"
+     },
+     "lost_private": {
+      "$ref": "#/components/schemas/Count"
+     }
+    }
+   },
+   "TsigKeysSummary": {
+    "type": "object",
+    "required": [
+     "accessible",
+     "zones",
+     "keys",
+     "missing_private",
+     "expiring_soon"
+    ],
+    "properties": {
+     "accessible": {
+      "type": "boolean"
+     },
+     "zones": {
+      "$ref": "#/components/schemas/Count"
+     },
+     "keys": {
+      "$ref": "#/components/schemas/Count"
+     },
+     "missing_private": {
+      "$ref": "#/components/schemas/Count"
+     },
+     "expiring_soon": {
+      "$ref": "#/components/schemas/Count"
+     }
+    }
+   },
+   "TlsKeySummary": {
+    "type": "object",
+    "required": [
+     "present",
+     "source",
+     "not_after",
+     "sha256_fingerprint",
+     "renewal_failing",
+     "has_pending_csr",
+     "acme_enabled"
+    ],
+    "properties": {
+     "present": {
+      "type": "boolean"
+     },
+     "source": {
+      "$ref": "#/components/schemas/TlsSource"
+     },
+     "not_after": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Instant"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "sha256_fingerprint": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+     },
+     "renewal_failing": {
+      "type": "boolean"
+     },
+     "has_pending_csr": {
+      "type": "boolean"
+     },
+     "acme_enabled": {
+      "type": "boolean"
+     }
+    }
+   },
+   "SystemKeysBrief": {
+    "type": "object",
+    "required": [
+     "master_key_fingerprint",
+     "encrypted_secrets",
+     "backup_key_configured",
+     "group_secret_configured",
+     "group_secret_rotating"
+    ],
+    "properties": {
+     "master_key_fingerprint": {
+      "type": "string",
+      "maxLength": 16,
+      "pattern": "^[0-9a-f]{16}$"
+     },
+     "encrypted_secrets": {
+      "$ref": "#/components/schemas/Count"
+     },
+     "backup_key_configured": {
+      "type": "boolean"
+     },
+     "group_secret_configured": {
+      "type": "boolean"
+     },
+     "group_secret_rotating": {
+      "type": "boolean"
+     }
+    }
+   },
+   "KeysSummary": {
+    "description": "Unified summary of visible private keys across DNSSEC, TSIG, TLS, and local system categories.",
+    "type": "object",
+    "required": [
+     "dnssec",
+     "tsig",
+     "tls",
+     "system"
+    ],
+    "properties": {
+     "dnssec": {
+      "$ref": "#/components/schemas/DnssecKeysSummary"
+     },
+     "tsig": {
+      "$ref": "#/components/schemas/TsigKeysSummary"
+     },
+     "tls": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/TlsKeySummary"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "system": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/SystemKeysBrief"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   },
+   "PendingCsr": {
+    "description": "Public metadata and PEM of a server-generated pending CSR.",
+    "type": "object",
+    "required": [
+     "common_name",
+     "sans",
+     "key_algorithm",
+     "key_bits",
+     "created_at",
+     "csr_pem"
+    ],
+    "properties": {
+     "common_name": {
+      "type": "string",
+      "maxLength": 255,
+      "x-free-text": true
+     },
+     "sans": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+       "type": "string",
+       "maxLength": 255,
+       "x-free-text": true
+      }
+     },
+     "key_algorithm": {
+      "type": "string",
+      "maxLength": 32,
+      "pattern": "^[a-z0-9-]+$"
+     },
+     "key_bits": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 8192
+     },
+     "created_at": {
+      "$ref": "#/components/schemas/Instant"
+     },
+     "csr_pem": {
+      "type": "string",
+      "maxLength": 65536,
+      "x-free-text": true
+     }
+    }
+   },
+   "AcmeAccountStatus": {
+    "description": "Public non-sensitive ACME configuration and account metadata.",
+    "type": "object",
+    "required": [
+     "enabled",
+     "directory",
+     "account_url",
+     "email",
+     "account_key_thumbprint"
+    ],
+    "properties": {
+     "enabled": {
+      "type": "boolean"
+     },
+     "directory": {
+      "type": "string",
+      "maxLength": 1024,
+      "x-free-text": true
+     },
+     "account_url": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 1024,
+      "x-free-text": true
+     },
+     "email": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 320,
+      "x-free-text": true
+     },
+     "account_key_thumbprint": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_-]+$"
+     }
+    }
+   },
+   "TlsStatus": {
+    "description": "Public non-sensitive inspection of the server's active TLS certificate, pending CSR, and ACME account.",
+    "type": "object",
+    "required": [
+     "present",
+     "source",
+     "subject",
+     "sans",
+     "issuer",
+     "not_before",
+     "not_after",
+     "key_algorithm",
+     "key_bits",
+     "sha256_fingerprint",
+     "chain_pem",
+     "renewal_failing",
+     "last_error",
+     "last_attempt",
+     "pending_csr",
+     "acme"
+    ],
+    "properties": {
+     "present": {
+      "type": "boolean"
+     },
+     "source": {
+      "$ref": "#/components/schemas/TlsSource"
+     },
+     "subject": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 1024,
+      "x-free-text": true
+     },
+     "sans": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+       "type": "string",
+       "maxLength": 255,
+       "x-free-text": true
+      }
+     },
+     "issuer": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 1024,
+      "x-free-text": true
+     },
+     "not_before": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Instant"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "not_after": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Instant"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "key_algorithm": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 32,
+      "pattern": "^[a-z0-9-]+$"
+     },
+     "key_bits": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "minimum": 0,
+      "maximum": 8192
+     },
+     "sha256_fingerprint": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+     },
+     "chain_pem": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 524288,
+      "x-free-text": true
+     },
+     "renewal_failing": {
+      "type": "boolean"
+     },
+     "last_error": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 1000,
+      "x-free-text": true
+     },
+     "last_attempt": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Instant"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "pending_csr": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/PendingCsr"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "acme": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/AcmeAccountStatus"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   },
+   "TlsCertificateInstallRequest": {
+    "description": "Install a managed TLS certificate pair or complete a pending server-generated CSR.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "cert_pem"
+    ],
+    "properties": {
+     "cert_pem": {
+      "description": "Leaf X.509 certificate PEM followed by any intermediate CA certificates.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 524288,
+      "x-free-text": true
+     },
+     "key_pem": {
+      "description": "Private key PEM (PKCS#8, encrypted PKCS#8, SEC1, or PKCS#1). Omit or set `complete_csr: true` to match the pending CSR key.",
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 65536,
+      "x-free-text": true,
+      "x-secret": true
+     },
+     "passphrase": {
+      "description": "Optional passphrase to decrypt an encrypted PKCS#8 private key in `key_pem`.",
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 1024,
+      "x-free-text": true,
+      "x-secret": true
+     },
+     "complete_csr": {
+      "description": "Complete the server's pending CSR using `cert_pem`; mutually exclusive with `key_pem`.",
+      "type": "boolean",
+      "default": false
+     },
+     "allow_expired": {
+      "description": "Allow installing an already-expired certificate when explicitly confirmed.",
+      "type": "boolean",
+      "default": false
+     }
+    }
+   },
+   "TlsCertificateInstallResponse": {
+    "description": "Result of installing a managed TLS certificate, with any validity warnings.",
+    "type": "object",
+    "required": [
+     "tls",
+     "warnings"
+    ],
+    "properties": {
+     "tls": {
+      "$ref": "#/components/schemas/TlsStatus"
+     },
+     "warnings": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+       "type": "string",
+       "maxLength": 500,
+       "x-free-text": true
+      }
+     }
+    }
+   },
+   "TlsCsrRequest": {
+    "description": "Parameters for generating a local TLS private key and PKCS#10 CSR.",
+    "type": "object",
+    "additionalProperties": false,
+    "minProperties": 1,
+    "properties": {
+     "common_name": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "minLength": 1,
+      "maxLength": 255,
+      "x-free-text": true
+     },
+     "sans": {
+      "type": [
+       "array",
+       "null"
+      ],
+      "maxItems": 100,
+      "items": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 255,
+       "x-free-text": true
+      }
+     },
+     "key_algorithm": {
+      "$ref": "#/components/schemas/TlsCsrAlgorithm"
+     }
+    }
+   },
+   "TlsCsrResponse": {
+    "description": "Public metadata and PEM of the generated pending CSR.",
+    "type": "object",
+    "required": [
+     "common_name",
+     "sans",
+     "key_algorithm",
+     "key_bits",
+     "created_at",
+     "csr_pem"
+    ],
+    "properties": {
+     "common_name": {
+      "type": "string",
+      "maxLength": 255,
+      "x-free-text": true
+     },
+     "sans": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+       "type": "string",
+       "maxLength": 255,
+       "x-free-text": true
+      }
+     },
+     "key_algorithm": {
+      "type": "string",
+      "maxLength": 32,
+      "pattern": "^[a-z0-9-]+$"
+     },
+     "key_bits": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 8192
+     },
+     "created_at": {
+      "$ref": "#/components/schemas/Instant"
+     },
+     "csr_pem": {
+      "type": "string",
+      "maxLength": 65536,
+      "x-free-text": true
+     }
+    }
+   },
+   "TlsKeyExportRequest": {
+    "description": "Parameters for exporting the server TLS or ACME account private key.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "target"
+    ],
+    "properties": {
+     "target": {
+      "$ref": "#/components/schemas/TlsExportTarget"
+     },
+     "format": {
+      "$ref": "#/components/schemas/TlsExportFormat"
+     },
+     "passphrase": {
+      "description": "Encryption passphrase (minimum 12 bytes, required when `format` is `pkcs8_encrypted_pem`).",
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 1024,
+      "x-free-text": true,
+      "x-secret": true
+     }
+    }
+   },
+   "TlsKeyExportResponse": {
+    "description": "Exported server TLS or ACME account private key material.",
+    "type": "object",
+    "required": [
+     "target",
+     "format",
+     "private_key_pem",
+     "chain_pem"
+    ],
+    "properties": {
+     "target": {
+      "$ref": "#/components/schemas/TlsExportTarget"
+     },
+     "format": {
+      "$ref": "#/components/schemas/TlsExportFormat"
+     },
+     "private_key_pem": {
+      "type": "string",
+      "maxLength": 65536,
+      "x-free-text": true,
+      "x-secret": true
+     },
+     "chain_pem": {
+      "description": "Public certificate chain PEM when `target` is `tls`; `null` for `acme`.",
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 524288,
+      "x-free-text": true
+     }
+    }
+   },
+   "AcmeAccountRollResponse": {
+    "description": "Result of rolling the ACME account key via RFC 8555 `keyChange`.",
+    "type": "object",
+    "required": [
+     "account_key_thumbprint",
+     "tls"
+    ],
+    "properties": {
+     "account_key_thumbprint": {
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_-]+$"
+     },
+     "tls": {
+      "$ref": "#/components/schemas/TlsStatus"
+     }
+    }
+   },
+   "MasterKeyStatus": {
+    "description": "Non-sensitive metadata for the local database master key.",
+    "type": "object",
+    "required": [
+     "fingerprint",
+     "rotated_at",
+     "encrypted_secrets",
+     "recent_backup",
+     "last_backup_at"
+    ],
+    "properties": {
+     "fingerprint": {
+      "type": "string",
+      "maxLength": 16,
+      "pattern": "^[0-9a-f]{16}$"
+     },
+     "rotated_at": {
+      "$ref": "#/components/schemas/Instant"
+     },
+     "encrypted_secrets": {
+      "$ref": "#/components/schemas/Count"
+     },
+     "recent_backup": {
+      "type": "boolean"
+     },
+     "last_backup_at": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Instant"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   },
+   "BackupKeyStatus": {
+    "description": "Non-sensitive status and verifier fingerprint for `backup.key`.",
+    "type": "object",
+    "required": [
+     "configured",
+     "source",
+     "fingerprint"
+    ],
+    "properties": {
+     "configured": {
+      "type": "boolean"
+     },
+     "source": {
+      "$ref": "#/components/schemas/SecretSource"
+     },
+     "fingerprint": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 16,
+      "pattern": "^[0-9a-f]{16}$"
+     }
+    }
+   },
+   "GroupSecretStatus": {
+    "description": "Non-sensitive status of `sync.group_secret` and rotation progress across peers.",
+    "type": "object",
+    "required": [
+     "configured",
+     "source",
+     "has_previous",
+     "peers_current",
+     "peers_previous",
+     "writable"
+    ],
+    "properties": {
+     "configured": {
+      "type": "boolean"
+     },
+     "source": {
+      "$ref": "#/components/schemas/SecretSource"
+     },
+     "has_previous": {
+      "type": "boolean"
+     },
+     "peers_current": {
+      "$ref": "#/components/schemas/Count"
+     },
+     "peers_previous": {
+      "$ref": "#/components/schemas/Count"
+     },
+     "writable": {
+      "type": "boolean"
+     }
+    }
+   },
+   "SystemKeysStatus": {
+    "description": "Non-sensitive status of all local operational keys (`master.key`, `backup.key`, `sync.group_secret`).",
+    "type": "object",
+    "required": [
+     "master_key",
+     "backup_key",
+     "group_secret"
+    ],
+    "properties": {
+     "master_key": {
+      "$ref": "#/components/schemas/MasterKeyStatus"
+     },
+     "backup_key": {
+      "$ref": "#/components/schemas/BackupKeyStatus"
+     },
+     "group_secret": {
+      "$ref": "#/components/schemas/GroupSecretStatus"
+     }
+    }
+   },
+   "GeneratedSecretResponse": {
+    "description": "Cryptographically generated 32-byte operational secret returned once.",
+    "type": "object",
+    "required": [
+     "hex",
+     "base64",
+     "length_bytes"
+    ],
+    "properties": {
+     "hex": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "x-secret": true
+     },
+     "base64": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9A-Za-z+/=]+$",
+      "x-secret": true
+     },
+     "length_bytes": {
+      "type": "integer",
+      "minimum": 32,
+      "maximum": 32
+     }
+    }
+   },
+   "MasterKeyRotateRequest": {
+    "description": "Request to atomically rotate the local `master.key` and re-encrypt all stored secrets.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "confirm"
+    ],
+    "properties": {
+     "confirm": {
+      "description": "Must be `true` to confirm master key rotation.",
+      "type": "boolean"
+     },
+     "new_key": {
+      "description": "Optional replacement 32-byte master key as 64 hexadecimal digits; omit or pass `null` to generate one randomly.",
+      "type": [
+       "string",
+       "null"
+      ],
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-fA-F]{64}$",
+      "x-secret": true
+     },
+     "force": {
+      "description": "Proceed even when no recent backup (within 24 hours) is found.",
+      "type": "boolean",
+      "default": false
+     }
+    }
+   },
+   "MasterKeyRotateResponse": {
+    "description": "Non-sensitive metadata of the newly activated `master.key`.",
+    "type": "object",
+    "required": [
+     "fingerprint",
+     "rotated_at",
+     "encrypted_secrets"
+    ],
+    "properties": {
+     "fingerprint": {
+      "type": "string",
+      "maxLength": 16,
+      "pattern": "^[0-9a-f]{16}$"
+     },
+     "rotated_at": {
+      "$ref": "#/components/schemas/Instant"
+     },
+     "encrypted_secrets": {
+      "$ref": "#/components/schemas/Count"
      }
     }
    }

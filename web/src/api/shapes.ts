@@ -737,6 +737,7 @@ export const isDnssec = objectOf<Dnssec>({
   ),
   keys: listOf(
     objectOf<DnssecKey>({
+      id: isText,
       key_tag: isNumber,
       algorithm: optional(isDnssecAlgorithm),
       key_bits: optional(isNumber),
@@ -746,6 +747,13 @@ export const isDnssec = objectOf<Dnssec>({
         outgoing: true,
         spare: true,
       }),
+      private_status: optional(
+        oneOf<NonNullable<DnssecKey["private_status"]>>({
+          present: true,
+          missing: true,
+          lost: true,
+        }),
+      ),
       created_at: isInstant,
       dnskey: isText,
     }),
@@ -788,6 +796,8 @@ const isToken = objectOf<Token>({
   all_record_groups: optional(isFlag),
   record_groups: optional(orNull(listOf(isText))),
   capabilities: optional(orNull(listOf(isCapabilityName))),
+  manage_keys: isFlag,
+  export_private_keys: isFlag,
   last_used_at: orNull(isInstant),
 });
 export const isTokens = pageOf(isToken);
@@ -799,6 +809,10 @@ const isTsigKey = objectOf<TsigKey>({
   key_name: isFree,
   algorithm: oneOf<TsigAlgorithm>({ "hmac-sha256": true, "hmac-sha512": true }),
   owner: isFree,
+  allow_transfer_eligible: isFlag,
+  private_status: optional(
+    oneOf<NonNullable<TsigKey["private_status"]>>({ present: true, missing: true }),
+  ),
 });
 export const isTsigKeys = pageOf(isTsigKey);
 export const isCreatedTsigKey = objectOf<CreatedTsigKey>({ tsig_key: isTsigKey, secret: isFree });

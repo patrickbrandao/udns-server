@@ -105,8 +105,10 @@ func (s *server) initSync(ctx context.Context) error {
 	}
 	s.sync = engine
 	s.syncListener = ln
+	s.syncSecMu.Lock()
 	s.syncSecret = s.cfg.Sync.GroupSecret
 	s.syncSecretPrev = s.cfg.Sync.GroupSecretPrevious
+	s.syncSecMu.Unlock()
 	return nil
 }
 
@@ -146,7 +148,10 @@ func (s *server) reloadSync(cfg *config.Config) (restart []string) {
 	if !cfg.Sync.GroupSecret.IsSet() {
 		return []string{"sync.group_secret"}
 	}
-	if s.syncSecret.Equal(cfg.Sync.GroupSecret) && s.syncSecretPrev.Equal(cfg.Sync.GroupSecretPrevious) {
+	s.syncSecMu.RLock()
+	same := s.syncSecret.Equal(cfg.Sync.GroupSecret) && s.syncSecretPrev.Equal(cfg.Sync.GroupSecretPrevious)
+	s.syncSecMu.RUnlock()
+	if same {
 		return nil
 	}
 	var prev []byte
@@ -157,8 +162,10 @@ func (s *server) reloadSync(cfg *config.Config) (restart []string) {
 		s.logger.Error("sync group secrets not reloaded; keeping the current ones", ulog.String("error", s.reason(err)))
 		return nil
 	}
+	s.syncSecMu.Lock()
 	s.syncSecret = cfg.Sync.GroupSecret
 	s.syncSecretPrev = cfg.Sync.GroupSecretPrevious
+	s.syncSecMu.Unlock()
 	s.logger.Security(ulog.LevelInfo, "sync group secrets reloaded",
 		ulog.Bool("has_previous", cfg.Sync.GroupSecretPrevious.IsSet()))
 	return nil

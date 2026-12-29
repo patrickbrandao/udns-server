@@ -206,6 +206,10 @@ func (f *fakeSigner) Status(store.Key) (server.DNSSECStatus, error) {
 	return f.status, f.err
 }
 
+func (f *fakeSigner) Change(context.Context, store.DNSSECChange) (store.Result, error) {
+	return store.Result{}, f.err
+}
+
 func TestDNSSECViewsAndStorageProblems(t *testing.T) {
 	x := newTester(t)
 	x.addZone("example.com")

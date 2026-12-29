@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -19,6 +21,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/api"
 	"github.com/patrickbrandao/udns-server/internal/auth"
 	"github.com/patrickbrandao/udns-server/internal/auth/rules"
+	"github.com/patrickbrandao/udns-server/internal/backup"
 	"github.com/patrickbrandao/udns-server/internal/cert"
 	"github.com/patrickbrandao/udns-server/internal/config"
 	"github.com/patrickbrandao/udns-server/internal/dns"
@@ -153,68 +156,177 @@ type serviceFailure struct {
 	err     error
 }
 
-// initCertificate prepares the shared server TLS certificate provider (PEM files or ACME)
-// whenever https.listen or dot.listen is configured, before DoT, HTTP and HTTPS listeners
-// start so DoT can share the certificate, HTTP-01 challenges can be mounted on http.listen
-// and GET /status can report certificate status (specs/003, specs/018).
+// initCertificate prepares the unified server TLS certificate manager (managed <data_dir>/tls/,
+// ACME, and PEM files) before DoT, DoQ, HTTP and HTTPS listeners start so all TLS listeners share
+// zero-drop hot-reload, HTTP-01/TLS-ALPN-01 challenges work seamlessly, and GET /keys/tls +
+// GET /status report live certificate metadata (specs/003, specs/018, specs/020).
 func (s *server) initCertificate(context.Context) error {
-	if s.cfg.HTTPS.Listen == "" && s.cfg.DoT.Listen == "" && s.cfg.DoQ.Listen == "" {
-		return nil
-	}
-	if s.cfg.HTTPS.CertFile != "" {
-		certificate, err := cert.Load(s.cfg.HTTPS.CertFile, s.cfg.HTTPS.KeyFile)
-		if err != nil {
-			return fmt.Errorf("https.cert_file and https.key_file: %w", err)
+	tlsListeners := s.cfg.HTTPS.Listen != "" || s.cfg.DoT.Listen != "" || s.cfg.DoQ.Listen != ""
+	if tlsListeners {
+		if s.cfg.HTTPS.CertFile != "" {
+			certificate, err := cert.Load(s.cfg.HTTPS.CertFile, s.cfg.HTTPS.KeyFile)
+			if err != nil {
+				return fmt.Errorf("https.cert_file and https.key_file: %w", err)
+			}
+			s.certificate = certificate
+			s.certCheck = make(chan struct{}, 1)
+		} else if s.cfg.HTTPS.ACME.Enabled {
+			mgr, err := cert.NewACME(cert.ACMEConfig{
+				Domain:          s.cfg.Server.Name,
+				Email:           s.cfg.HTTPS.ACME.Email,
+				Directory:       s.cfg.HTTPS.ACME.Directory,
+				AcceptTerms:     s.cfg.HTTPS.ACME.AcceptTerms,
+				DataDir:         s.cfg.DataDir,
+				HTTPPortActive:  s.cfg.HTTP.Listen != "",
+				HTTPSPortActive: s.cfg.HTTPS.Listen != "",
+				Challenge:       s.sys.acmeChallenge,
+				HTTPClient:      s.sys.acmeHTTPClient,
+				Logger:          s.logger,
+				Now:             s.sys.now,
+				CheckInterval:   s.sys.acmeCheckInterval,
+				PollInterval:    s.sys.acmePollInterval,
+			})
+			if err != nil {
+				return fmt.Errorf("https.acme: %w", err)
+			}
+			s.acme = mgr
 		}
-		s.certificate = certificate
-		s.certProvider = certificate
-		s.certCheck = make(chan struct{}, 1)
-		return nil
 	}
-	if s.cfg.HTTPS.ACME.Enabled {
-		mgr, err := cert.NewACME(cert.ACMEConfig{
-			Domain:          s.cfg.Server.Name,
-			Email:           s.cfg.HTTPS.ACME.Email,
-			Directory:       s.cfg.HTTPS.ACME.Directory,
-			AcceptTerms:     s.cfg.HTTPS.ACME.AcceptTerms,
-			DataDir:         s.cfg.DataDir,
-			HTTPPortActive:  s.cfg.HTTP.Listen != "",
-			HTTPSPortActive: s.cfg.HTTPS.Listen != "",
-			Challenge:       s.sys.acmeChallenge,
-			HTTPClient:      s.sys.acmeHTTPClient,
-			Logger:          s.logger,
-			Now:             s.sys.now,
-			CheckInterval:   s.sys.acmeCheckInterval,
-			PollInterval:    s.sys.acmePollInterval,
-		})
-		if err != nil {
-			return fmt.Errorf("https.acme: %w", err)
-		}
-		s.acme = mgr
-		s.certProvider = mgr
+
+	mgrCfg := cert.ManagerConfig{
+		File:   s.certificate,
+		ACME:   s.acme,
+		Logger: s.logger,
+		Now:    s.sys.now,
+	}
+	if st := unwrapStore(s.db); st != nil && s.cfg.DataDir != "" {
+		mgrCfg.DataDir = s.cfg.DataDir
+		mgrCfg.Sealer = st
+	}
+	cm, err := cert.NewManager(mgrCfg)
+	if err != nil {
+		return fmt.Errorf("tls manager: %w", err)
+	}
+	s.certManager = cm
+	if tlsListeners && (s.certificate != nil || s.acme != nil || cm.Status().Source != cert.SourceNone) {
+		s.certProvider = cm
 	}
 	return nil
 }
 
-// dotTLSConfig builds the TLS configuration for DNS over TLS (RFC 7858) sharing the server's
-// dynamic certificate provider so live certificate rotations apply to new connections without
-// dropping established DoT sessions (specs/018).
+// dotTLSConfig builds the TLS configuration for DNS over TLS/QUIC (RFC 7858, RFC 9250) and
+// XoT/XoQ sharing the server's dynamic certificate provider so live rotations across managed,
+// ACME, and PEM-file certificates apply to new connections without dropping established sessions.
 func (s *server) dotTLSConfig() *tls.Config {
 	if s.certProvider == nil {
 		return nil
 	}
-	getCert := s.certProvider.GetCertificate
-	if s.acme != nil {
-		// Never serve TLS-ALPN-01 challenge certificates on the DoT port.
-		acme := s.acme
-		getCert = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-			return acme.GetCertificate(nil)
-		}
+	provider := s.certProvider
+	// Pass nil ClientHelloInfo so TLS-ALPN-01 challenge certificates are never served on DoT/DoQ/XoT/XoQ.
+	getCert := func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		return provider.GetCertificate(nil)
 	}
 	return &tls.Config{
 		MinVersion:     tls.VersionTLS12,
 		NextProtos:     []string{"dot"},
 		GetCertificate: getCert,
+	}
+}
+
+// systemKeysProvider supplies non-sensitive local operational key metadata and backup recency
+// for GET /keys, GET /keys/system, POST /keys/system/rotate-master-key, and MCP (specs/020 §5).
+type systemKeysProvider struct {
+	s *server
+}
+
+func secretSourceOf(cfg *config.Config, key string, configured bool) string {
+	if !configured || cfg == nil {
+		return "none"
+	}
+	for _, e := range cfg.Entries() {
+		if e.Key == key {
+			if strings.HasPrefix(e.Source, "env") {
+				return "env"
+			}
+			return "config"
+		}
+	}
+	return "config"
+}
+
+func (p *systemKeysProvider) BackupKeyInfo() api.SystemBackupKeyInfo {
+	cfg := p.s.cfg
+	if cfg == nil || !cfg.Backup.Key.IsSet() {
+		return api.SystemBackupKeyInfo{Source: "none"}
+	}
+	raw := []byte(cfg.Backup.Key.Reveal())
+	defer clear(raw)
+	h := sha256.New()
+	_, _ = h.Write([]byte("udns-backup-key-v1:"))
+	_, _ = h.Write(raw)
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return api.SystemBackupKeyInfo{
+		Configured:  true,
+		Source:      secretSourceOf(cfg, "backup.key", true),
+		Fingerprint: hex.EncodeToString(sum[:8]),
+	}
+}
+
+func (p *systemKeysProvider) GroupSecretInfo() api.SystemGroupSecretInfo {
+	s := p.s
+	s.syncSecMu.RLock()
+	configured := s.syncSecret.IsSet() || (s.cfg != nil && s.cfg.Sync.GroupSecret.IsSet())
+	hasPrev := s.syncSecretPrev.IsSet() || (s.cfg != nil && s.cfg.Sync.GroupSecretPrevious.IsSet())
+	s.syncSecMu.RUnlock()
+
+	var peersCur, peersPrev int
+	if s.sync != nil {
+		if counter, ok := any(s.sync).(interface{ SecretPeerCounts() (int, int) }); ok {
+			peersCur, peersPrev = counter.SecretPeerCounts()
+		} else {
+			peersCur = s.sync.Status().PeersConnected
+		}
+	}
+	return api.SystemGroupSecretInfo{
+		Configured:    configured,
+		Source:        secretSourceOf(s.cfg, "sync.group_secret", configured),
+		HasPrevious:   hasPrev,
+		PeersCurrent:  peersCur,
+		PeersPrevious: peersPrev,
+		Writable:      false,
+	}
+}
+
+func (p *systemKeysProvider) RecentBackup(context.Context) api.SystemBackupRecency {
+	s := p.s
+	var latest time.Time
+	if s.backup != nil {
+		st := s.backup.Status()
+		if st.Local.LastSuccess.After(latest) {
+			latest = st.Local.LastSuccess
+		}
+		if st.S3 != nil && st.S3.LastSuccess.After(latest) {
+			latest = st.S3.LastSuccess
+		}
+	}
+	if s.cfg != nil && s.cfg.DataDir != "" {
+		if entries, err := backup.ListLocal(s.cfg.DataDir); err == nil {
+			for _, e := range entries {
+				if e.Timestamp.After(latest) {
+					latest = e.Timestamp
+				}
+			}
+		}
+	}
+	if latest.IsZero() {
+		return api.SystemBackupRecency{}
+	}
+	latest = latest.UTC()
+	now := s.sys.now().UTC()
+	return api.SystemBackupRecency{
+		Recent:       now.Sub(latest) <= 24*time.Hour,
+		LastBackupAt: &latest,
 	}
 }
 
@@ -252,10 +364,17 @@ func (s *server) startHTTP(ctx context.Context) error {
 	if s.transfers != nil {
 		transfers = s.transfers
 	}
+	var tlsMgr api.TLSKeyManager
+	if s.certManager != nil {
+		tlsMgr = s.certManager
+	}
+	sysKeys := &systemKeysProvider{s: s}
+	onTSIGChange := func(ctx context.Context) { s.onStoreChange(ctx, nil) }
 	s.api = api.New(api.Options{
 		Store: s.db, Signer: s.signer, Auth: s.auth, Sync: syncProv, Logger: s.logger, Server: s.cfg.Server.Name, Started: s.start,
 		Peers: len(s.cfg.Sync.Peers), SessionMax: s.cfg.Auth.SessionMax, TrustedProxies: s.cfg.HTTP.TrustedProxies, Waiting: s.health.Waiting,
-		BackupStatus: s.apiBackupStatus, CertStatus: certStatus, GeoIP: s.geoip, DoH: doh, Transfers: transfers, OnSwitchChange: s.onSwitchChange,
+		BackupStatus: s.apiBackupStatus, CertStatus: certStatus, GeoIP: s.geoip, DoH: doh, Transfers: transfers,
+		TLSManager: tlsMgr, SystemKeys: sysKeys, OnTSIGChange: onTSIGChange, OnSwitchChange: s.onSwitchChange,
 		BeforeListAccess: func(ctx context.Context) {
 			if s.mcp != nil {
 				s.mcp.FlushAccess(ctx)
@@ -263,8 +382,9 @@ func (s *server) startHTTP(ctx context.Context) error {
 		},
 	})
 	s.mcp = mcp.New(mcp.Options{
-		Store: s.db, Signer: s.signer, Auth: s.auth, Sync: syncProv, Logger: s.logger,
-		Server: s.cfg.Server.Name, Version: currentVersion().Version, Started: s.start,
+		Store: s.db, Signer: s.signer, Auth: s.auth, Sync: syncProv,
+		TLSManager: tlsMgr, SystemKeys: sysKeys, OnTSIGChange: onTSIGChange, KeyManagement: s.cfg.MCP.KeyManagement,
+		Logger: s.logger, Server: s.cfg.Server.Name, Version: currentVersion().Version, Started: s.start,
 		Peers: len(s.cfg.Sync.Peers), TrustedProxies: s.cfg.HTTP.TrustedProxies, Waiting: s.health.Waiting,
 	})
 	s.failures = make(chan serviceFailure, 3) // http, http-unix, https
@@ -441,10 +561,16 @@ func (s *server) openHTTPS(ctx context.Context) error {
 	if s.cfg.HTTPS.Listen == "" || s.certProvider == nil {
 		return nil
 	}
-	if s.acme != nil {
-		return s.serveAPI(ctx, "https", s.cfg.HTTPS.Listen, s.acme.TLSConfig())
+	tlsCfg := &tls.Config{
+		MinVersion:     tls.VersionTLS12,
+		GetCertificate: s.certProvider.GetCertificate,
 	}
-	return s.serveAPI(ctx, "https", s.cfg.HTTPS.Listen, &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: s.certificate.GetCertificate})
+	if s.certManager != nil {
+		tlsCfg.NextProtos = s.certManager.NextProtos()
+	} else if s.acme != nil {
+		tlsCfg.NextProtos = s.acme.NextProtos()
+	}
+	return s.serveAPI(ctx, "https", s.cfg.HTTPS.Listen, tlsCfg)
 }
 
 func (s *server) startCertManager(ctx context.Context) {

@@ -102,8 +102,8 @@ func TestInitializeAndProtocolMethods(t *testing.T) {
 		t.Fatalf("expected -32601 for unknown method, got status=%d err=%v", r.status, r.resp.Error)
 	}
 
-	// Unknown tool (including forbidden account/token/TSIG/DNSSEC-change tools) -> -32602.
-	for _, forbidden := range []string{"delete_user", "create_token", "enable_dnssec", "create_tsig_key", "remove_server", "nonexistent"} {
+	// Unknown tool (including forbidden account/token/permission/server-removal tools) -> -32602.
+	for _, forbidden := range []string{"delete_user", "create_token", "enable_dnssec", "set_permission", "remove_server", "nonexistent"} {
 		r = x.rpc(tok, "tools/call", map[string]any{"name": forbidden, "arguments": map[string]any{}})
 		if r.status != http.StatusOK || r.resp.Error == nil || r.resp.Error.Code != codeInvalidParams {
 			t.Fatalf("tool %q: expected -32602, got status=%d err=%v", forbidden, r.status, r.resp.Error)

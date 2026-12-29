@@ -30,6 +30,12 @@ type Actor struct {
 	// Role, in a path that starts with /zones/{zone}, is the one in that zone, or None when the account, or
 	// the token, does not see it. In the other paths, it is Administrator or anything less.
 	Role Role
+	// ManageKeys: token carries opt-in manage_keys capability (specs/020, D-0071).
+	ManageKeys bool
+	// ExportPrivateKeys: token carries opt-in export_private_keys capability (specs/020, D-0071).
+	ExportPrivateKeys bool
+	// Reauthenticated: web session recently confirmed password via POST /session/reauthenticate (specs/020, D-0071).
+	Reauthenticated bool
 }
 
 // Refusal returns the status and the code that an operation answers to somebody who may not do it, or
@@ -55,6 +61,12 @@ func (o *Operation) Refusal(a Actor) (status int, code string) {
 		return http.StatusNotFound, "not_found"
 	case slices.Index(roles, a.Role) < slices.Index(roles, o.MinimumRole):
 		return http.StatusForbidden, "forbidden"
+	case a.Credential == TokenCredential && o.ManageKeys && !a.ManageKeys:
+		return http.StatusForbidden, "forbidden"
+	case a.Credential == TokenCredential && o.ExportPrivateKeys && !a.ExportPrivateKeys:
+		return http.StatusForbidden, "forbidden"
+	case a.Credential == SessionCredential && o.ReauthRequired && !a.Reauthenticated:
+		return http.StatusForbidden, "reauth_required"
 	}
 	return 0, ""
 }
@@ -241,7 +253,12 @@ const shortest = 6
 // checkSecrets looks for the secrets of the request in the answer.
 func checkSecrets(o *Operation, x Exchange, body any) error {
 	secrets := slices.Clone(x.Secrets)
-	if o != nil && o.request != nil {
+	// createTsigKey and rotateTsigKey intentionally return the key's Base64 secret in their 2xx response
+	// even when the caller imported a secret; all errors (>= 400), all other operations, and all x.Secrets
+	// (such as Bearer tokens or passwords) are still strictly checked.
+	allowTSIGEcho := x.Status < http.StatusBadRequest && o != nil && o.showSecret &&
+		(o.ID == "createTsigKey" || o.ID == "rotateTsigKey")
+	if o != nil && o.request != nil && !allowTSIGEcho {
 		if sent, err := decode(x.RequestBody); err == nil {
 			secrets = append(secrets, o.request.secrets(sent)...)
 		}

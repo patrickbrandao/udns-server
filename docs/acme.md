@@ -188,9 +188,10 @@ Every DNS UPDATE message **must** be signed with TSIG (RFC 8945).
 - **Clock tolerance:** 300 seconds (or the client's fudge, whichever is smaller).
 - **Replay protection:** Each server rejects repeated TSIG signatures within the clock window.
 
-### 1. Create a TSIG key
+### 1. Create or import a TSIG key
 
-Create a TSIG key for the zone while signed in with a **session** (API tokens are not accepted for key management):
+Create or import a TSIG key for the zone while signed in with a **session** or an API token granted `manage_keys: true`
+(tokens without `manage_keys: true` are refused with `403 forbidden`):
 
 ```sh
 curl -sS -X POST https://ns1.example.net/api/v1/zones/example.com/tsig-keys \
@@ -205,6 +206,23 @@ curl -sS -X POST https://ns1.example.net/api/v1/zones/example.com/tsig-keys \
     "expires_at": null
   }'
 ```
+
+To migrate an existing key instead of generating a new secret, pass either a Base64 `secret` or a BIND `bind_conf`
+stanza (`key "<name>" { algorithm <alg>; secret "<b64>"; };`, mutually exclusive; minimum RFC 8945 §8 sizes: 32 bytes
+for `hmac-sha256` and 64 bytes for `hmac-sha512`). All responses returning a TSIG secret set `Cache-Control: no-store`
+and `Pragma: no-cache`.
+
+TSIG keys can also be updated, rotated, and exported via the API (`/api/v1/zones/{zone}/tsig-keys/{key}*`) and MCP:
+
+- **Update scope (`PUT /zones/{zone}/tsig-keys/{key}`, `If-Match`):** updates `expires_at`, `acme_only`, `acme_name`,
+  and `rules` atomically and refreshes the in-memory TSIG cache immediately. Each key reports `allow_transfer_eligible`
+  (`true` only when unrestricted and not expired) and `private_status`.
+- **Rotate secret (`POST /zones/{zone}/tsig-keys/{key}/rotate`, `If-Match`):** replaces the secret atomically (random
+  when `secret` is `null`, or imported via `secret`/`bind_conf`), refreshes the in-memory TSIG cache, and returns the
+  new secret once.
+- **Controlled export (`POST /zones/{zone}/tsig-keys/{key}/export`):** exports the secret in `base64` (default) or BIND
+  `bind_conf` format. Requires recent session password confirmation (`POST /session/reauthenticate`) or an API token
+  with `export_private_keys: true`, and records a `security` audit event without logging the secret.
 
 The response includes the full DNS key name (`tsig_key.key_name`, here `acme-app.example.com`) and the Base64 `secret`
 (shown once):
@@ -329,3 +347,19 @@ lego --email admin@example.com --dns rfc2136 \
 ACME clients should delete their `_acme-challenge` TXT record once validation finishes. `udns-server` never deletes
 leftover TXT records automatically; any `_acme-challenge` TXT older than 24 hours triggers a warning in the zone view.
 Changes to `_acme-challenge` records are kept in history for `retention.acme_history` (`7d` by default).
+
+## Server TLS certificates and built-in ACME management
+
+Unrestricted Global Administrators can inspect and manage the server's own TLS certificate and built-in ACME client via
+`/api/v1/keys/tls*` (and MCP tools `get_tls_status`, `install_tls_certificate`, `generate_tls_csr`, `export_tls_key`,
+`renew_acme_certificate`, and `roll_acme_account_key`):
+
+- **Managed upload & CSR workflow:** `PUT /keys/tls/certificate` installs a PEM certificate chain and private key
+  (unencrypted or PBES2 encrypted with `passphrase`) or completes a server-generated CSR (`POST /keys/tls/csr`,
+  `complete_csr: true`), persisting under `<data_dir>/tls/` encrypted with `master.key` and hot-reloading HTTPS, DoH
+  (HTTP/1.1, HTTP/2, HTTP/3), DoT, DoQ, XoT, and XoQ with zero dropped connections.
+- **Built-in ACME operations:** `POST /keys/tls/acme/renew` triggers an immediate renewal attempt, and
+  `POST /keys/tls/acme/roll-account-key` rolls the ACME account private key with the CA via RFC 8555 §7.3.5 `keyChange`.
+- **Private key export:** `POST /keys/tls/export` exports the server TLS (`target: "tls"`) or ACME account
+  (`target: "acme"`) private key (default PBES2 encrypted PKCS#8 PEM) after recent password reauthentication or with an
+  `export_private_keys: true` token.

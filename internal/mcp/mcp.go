@@ -67,10 +67,22 @@ const (
 	SyncIsolated     = api.SyncIsolated
 )
 
-// Store is the subset of store.Store used by the MCP server. Private secrets are intentionally absent.
+// Store is the subset of store.Store used by the MCP server.
 type Store interface {
 	Item(ctx context.Context, k store.Key) (store.Item, error)
 	Items(ctx context.Context, q store.Query) ([]store.Item, error)
+	Private(ctx context.Context, k store.Key) (store.Private, error)
+	AllDNSSEC() []store.ZoneDNSSEC
+	DNSSECKeyPrivate(ctx context.Context, zone store.Key, keyID string) (store.DNSSECKey, store.Private, error)
+	MasterKeyStatus(ctx context.Context) (store.MasterKeyInfo, error)
+	RotateMasterKey(
+		ctx context.Context,
+		newKey []byte,
+		reencryptLocal func(
+			open func(purpose string, sealed []byte) ([]byte, error),
+			seal func(purpose string, plain []byte) ([]byte, error),
+		) (commit func() error, abort func(), err error),
+	) (store.MasterKeyInfo, error)
 	ServerID() store.ServerID
 	WritesStopped() error
 
@@ -110,9 +122,10 @@ type Store interface {
 	PreviewRestoreGroup(ctx context.Context, r store.GroupRestore) (store.Restoration, error)
 }
 
-// Signer reads DNSSEC state for a zone. Key-changing methods are intentionally absent (specs/012).
+// Signer reads and changes DNSSEC state for a zone (specs/012, specs/020).
 type Signer interface {
 	Status(zone store.Key) (server.DNSSECStatus, error)
+	Change(ctx context.Context, c store.DNSSECChange) (store.Result, error)
 }
 
 // Options configures an MCP Server.
@@ -121,6 +134,10 @@ type Options struct {
 	Signer         Signer
 	Auth           *auth.Manager
 	Sync           SyncProvider
+	TLSManager     api.TLSKeyManager
+	SystemKeys     api.SystemKeysProvider
+	OnTSIGChange   func(context.Context)
+	KeyManagement  string
 	Logger         *ulog.Logger
 	Server         string
 	Version        string
@@ -174,6 +191,16 @@ func (s *Server) waiting() bool {
 	return s.Waiting != nil && s.Waiting()
 }
 
+// keyManagementPolicy returns the effective mcp.key_management mode (default "lifecycle").
+func (s *Server) keyManagementPolicy() string {
+	switch strings.ToLower(strings.TrimSpace(s.KeyManagement)) {
+	case config.MCPKeyManagementDisabled, config.MCPKeyManagementLifecycle, config.MCPKeyManagementFull:
+		return strings.ToLower(strings.TrimSpace(s.KeyManagement))
+	default:
+		return config.MCPKeyManagementLifecycle
+	}
+}
+
 // request carries validated per-request state through the MCP handler.
 type request struct {
 	context.Context
@@ -184,6 +211,7 @@ type request struct {
 	body          []byte
 	caller        *auth.Caller
 	identity      auth.Identity
+	tokenID       string // non-secret 16-char token ID for security audit logs
 	method        string // JSON-RPC method for logging
 	tool          string // MCP tool name for logging
 	toolErrCode   string // problem code of a failed MCP tool call or tools/list error for logging
@@ -193,9 +221,10 @@ type request struct {
 }
 
 type httpReply struct {
-	status int
-	body   any
-	prob   *problem
+	status  int
+	body    any
+	prob    *problem
+	noCache bool // adds Pragma: no-cache alongside Cache-Control: no-store for secret responses
 }
 
 var securityHeaders = map[string]string{
@@ -311,8 +340,21 @@ func (s *Server) serve(r *request) (httpReply, bool) {
 		return httpReply{prob: problemOf(err, false)}, false
 	}
 	defer free()
+	defer clear(r.body)
 
 	return s.dispatch(r), false
+}
+
+// extractTokenID returns the public 16-character token identifier from a Bearer token
+// ("udns_<16-hex-id>_<64-hex-secret>"), never returning any bytes of the secret portion.
+func extractTokenID(raw string) string {
+	const prefix = "udns_"
+	const idLen = 16
+	const totalLen = len(prefix) + idLen + 1 + 64
+	if len(raw) != totalLen || !strings.HasPrefix(raw, prefix) || raw[len(prefix)+idLen] != '_' {
+		return ""
+	}
+	return raw[len(prefix) : len(prefix)+idLen]
 }
 
 // authenticate validates transport security and Authorization: Bearer <token>.
@@ -355,7 +397,7 @@ func (s *Server) authenticate(r *request) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	r.caller, r.identity = caller, identity
+	r.caller, r.identity, r.tokenID = caller, identity, extractTokenID(value)
 	return value, nil
 }
 
@@ -474,6 +516,10 @@ func (s *Server) writeHTTP(w http.ResponseWriter, r *request, rep httpReply) int
 	for name, val := range securityHeaders {
 		header.Set(name, val)
 	}
+	if rep.noCache {
+		header.Set("Pragma", "no-cache")
+		defer clear(data)
+	}
 	if r.http.ProtoMajor == 1 && r.http.ContentLength != 0 && r.body == nil {
 		header.Set("Connection", "close")
 		_ = http.NewResponseController(w).SetReadDeadline(time.Now())
@@ -572,6 +618,36 @@ func (s *Server) audit(r *request, action, target, detail string) {
 	}); err != nil && s.Logger != nil {
 		s.Logger.Warn("failed to record MCP audit entry", ulog.String("action", action), ulog.Err(err))
 	}
+}
+
+// keySecurityAudit records both a security log entry and a persistent audit_log entry for any
+// MCP private-key lifecycle or export event without ever logging secret material or passphrases (specs/020 §6).
+func (s *Server) keySecurityAudit(r *request, msg, category, action, target, result string, fields []ulog.Field, detailParts []string) {
+	secFields := make([]ulog.Field, 0, len(fields)+4)
+	secFields = append(secFields,
+		ulog.String("credential", "mcp"),
+		ulog.String("category", category),
+		ulog.String("result", result),
+	)
+	if r.tokenID != "" {
+		secFields = append(secFields, ulog.String("token_id", r.tokenID))
+	}
+	secFields = append(secFields, fields...)
+	level := ulog.LevelInfo
+	if result != "ok" {
+		level = ulog.LevelWarn
+	}
+	s.security(r, level, msg, secFields...)
+
+	parts := make([]string, 0, len(detailParts)+4)
+	parts = append(parts, "credential=mcp")
+	if r.tokenID != "" {
+		parts = append(parts, "token_id="+r.tokenID)
+	}
+	parts = append(parts, "category="+category)
+	parts = append(parts, detailParts...)
+	parts = append(parts, "result="+result)
+	s.audit(r, action, target, strings.Join(parts, " "))
 }
 
 func accessMethod(method string) string {

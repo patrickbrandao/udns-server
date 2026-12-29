@@ -226,6 +226,13 @@ func (s *server) startRetention(ctx context.Context) error {
 		InitialDelay: s.sys.retentionInitialDelay,
 		Options:      s.retentionOptions,
 		OnReport: func(rep store.RetentionReport, err error) {
+			if s.certManager != nil {
+				if removed, cerr := s.certManager.CleanupExpiredPendingCSR(30 * 24 * time.Hour); cerr != nil {
+					s.logger.Warn("pending CSR retention cleanup failed", ulog.String("error", s.reason(cerr)))
+				} else if removed {
+					s.logger.Info("expired pending TLS CSR removed")
+				}
+			}
 			if err != nil {
 				if !errors.Is(err, context.Canceled) && !errors.Is(err, store.ErrClosed) {
 					s.logger.Error("retention purge failed", ulog.String("error", s.reason(err)))

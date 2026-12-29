@@ -70,6 +70,7 @@ import type {
   TenantUpdate,
   Token,
   TransferStatus,
+  TsigKey,
   User,
   UserChange,
   View,
@@ -1908,7 +1909,8 @@ function viewDnssec(zone: StoredZone): Dnssec {
     next_step,
     wait_until,
     allowed_actions: allowed,
-    keys: keys.map(({ key_tag, dnskey, state: keyState, created_at }) => ({
+    keys: keys.map(({ id, key_tag, dnskey, state: keyState, created_at }) => ({
+      id,
       key_tag,
       dnskey,
       state: keyState,
@@ -2021,23 +2023,31 @@ function tsigKeys(ctx: Context, user: StoredUser, zone: StoredZone, id?: string)
     return nothing;
   }
   const body = ctx.body as NewTsigKey;
-  const problem = nameError(body.name);
+  const keyName = body.name ?? "";
+  const algorithm = body.algorithm ?? "hmac-sha256";
+  const problem = nameError(keyName);
   if (problem !== undefined) throw invalid("name", problem);
-  checkNewName(zone.tsigKeys, body.name, "This zone already has a key with this name.");
+  checkNewName(zone.tsigKeys, keyName, "This zone already has a key with this name.");
   if (body.acme_name !== null && !isInside(body.acme_name, [zone.name])) {
     throw invalid("acme_name", "Must be a name of this zone, or null.");
   }
-  const key = {
-    ...body,
+  const key: TsigKey = {
     id: nextVersion(state),
-    key_name: `${body.name}.${zone.name}`,
+    name: keyName,
+    key_name: `${keyName}.${zone.name}`,
+    algorithm,
     owner: user.username,
+    acme_only: body.acme_only,
+    acme_name: body.acme_name,
+    ...(body.rules && body.rules.length > 0 ? { rules: body.rules } : {}),
+    allow_transfer_eligible: !body.acme_only && (body.rules?.length ?? 0) === 0,
     created_at: isoAt(0),
+    expires_at: body.expires_at,
     version: nextVersion(state),
   };
   zone.tsigKeys = [...zone.tsigKeys, key];
   audit(user, "tsig_key.create", key.name);
-  return created({ tsig_key: key, secret: `simulated${fakeHex(key.id, 34)}=` });
+  return created({ tsig_key: key, secret: body.secret ?? `simulated${fakeHex(key.id, 34)}=` });
 }
 
 /** Whether a complete name is of one of some zones. */
@@ -2199,6 +2209,8 @@ function tokens(ctx: Context, user: StoredUser, id?: string) {
     acme_only: body.acme_only,
     acme_name: body.acme_name,
     ...(body.rules && body.rules.length > 0 ? { rules: body.rules } : {}),
+    manage_keys: Boolean(body.manage_keys),
+    export_private_keys: Boolean(body.export_private_keys),
     created_at: isoAt(0),
     expires_at: body.expires_at,
     last_used_at: null,

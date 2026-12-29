@@ -21,6 +21,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/api"
 	"github.com/patrickbrandao/udns-server/internal/auth"
 	"github.com/patrickbrandao/udns-server/internal/backup"
+	"github.com/patrickbrandao/udns-server/internal/cert"
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/geoip"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
@@ -607,23 +608,25 @@ func (s *server) buildCLIStatus(ctx context.Context) cliStatusResult {
 	}
 	if s.certProvider != nil {
 		cst := s.certProvider.Status()
-		res.Certificate = cliCertStatus{
-			Enabled:        true,
-			Source:         cst.Source,
-			Issuer:         cst.Issuer,
-			RenewalFailing: cst.RenewalFailing,
-			LastError:      cst.LastError,
-		}
-		if !cst.NotBefore.IsZero() {
-			t := cst.NotBefore.UTC()
-			res.Certificate.NotBefore = &t
-		}
-		if !cst.NotAfter.IsZero() {
-			t := cst.NotAfter.UTC()
-			res.Certificate.NotAfter = &t
-		}
-		if cst.RenewalFailing {
-			res.Warnings = append(res.Warnings, cliWarning{Code: "certificate_not_renewed", Detail: cst.LastError})
+		if cst.Source != cert.SourceNone {
+			res.Certificate = cliCertStatus{
+				Enabled:        true,
+				Source:         cst.Source,
+				Issuer:         cst.Issuer,
+				RenewalFailing: cst.RenewalFailing,
+				LastError:      cst.LastError,
+			}
+			if !cst.NotBefore.IsZero() {
+				t := cst.NotBefore.UTC()
+				res.Certificate.NotBefore = &t
+			}
+			if !cst.NotAfter.IsZero() {
+				t := cst.NotAfter.UTC()
+				res.Certificate.NotAfter = &t
+			}
+			if cst.RenewalFailing {
+				res.Warnings = append(res.Warnings, cliWarning{Code: "certificate_not_renewed", Detail: cst.LastError})
+			}
 		}
 	}
 	if s.backup != nil {

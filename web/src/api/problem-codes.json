@@ -1,4 +1,8 @@
 {
+  "acme_not_configured": {
+    "status": 409,
+    "done": "nothing"
+  },
   "authentication_required": {
     "status": 401,
     "done": "nothing"
@@ -71,6 +75,10 @@
     "status": 422,
     "done": "nothing"
   },
+  "key_tag_collision": {
+    "status": 409,
+    "done": "nothing"
+  },
   "last_administrator": {
     "status": 409,
     "done": "nothing"
@@ -92,6 +100,10 @@
     "done": "nothing"
   },
   "name_in_use": {
+    "status": 409,
+    "done": "nothing"
+  },
+  "no_pending_csr": {
     "status": 409,
     "done": "nothing"
   },
@@ -127,6 +139,14 @@
     "status": 429,
     "done": "nothing"
   },
+  "read_only_secret_source": {
+    "status": 409,
+    "done": "nothing"
+  },
+  "reauth_required": {
+    "status": 403,
+    "done": "nothing"
+  },
   "result_unknown": {
     "status": 500,
     "done": "unknown"
@@ -148,6 +168,10 @@
     "done": "nothing"
   },
   "tenant_in_use": {
+    "status": 409,
+    "done": "nothing"
+  },
+  "tls_not_configured": {
     "status": 409,
     "done": "nothing"
   },

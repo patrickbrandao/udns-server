@@ -407,7 +407,7 @@ func TestDNSSECAndServersAndHistoryPreRecreation(t *testing.T) {
 	if len(keys) == 0 {
 		t.Fatalf("expected public key in get_dnssec: %s", dsEnabled.text)
 	}
-	if strings.Contains(strings.ToLower(dsEnabled.text), "private") {
+	if strings.Contains(strings.ToLower(dsEnabled.text), "private_key") || strings.Contains(dsEnabled.text, "BEGIN PRIVATE KEY") {
 		t.Fatalf("get_dnssec must never expose private key material: %s", dsEnabled.text)
 	}
 
@@ -904,8 +904,8 @@ func TestPaginationAndConcurrentCallsRace(t *testing.T) {
 			defer wg.Done()
 			for range 3 {
 				tools := x.listTools(tok)
-				if len(tools) != len(catalog) {
-					t.Errorf("goroutine %d: got %d tools, want %d", idx, len(tools), len(catalog))
+				if len(tools) != 28 {
+					t.Errorf("goroutine %d: got %d tools, want 28", idx, len(tools))
 				}
 				r := x.callTool(tok, "list_records", map[string]any{"zone": "a.example"})
 				if r.isError {

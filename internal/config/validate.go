@@ -2,6 +2,8 @@ package config
 
 import (
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -168,13 +170,25 @@ func (l *loader) validateHTTPS() {
 	}
 }
 
+func hasManagedTLSCert(dataDir string) bool {
+	if dataDir == "" {
+		return false
+	}
+	certInfo, err := os.Stat(filepath.Join(dataDir, "tls", "managed.pem"))
+	if err != nil || !certInfo.Mode().IsRegular() {
+		return false
+	}
+	keyInfo, err := os.Stat(filepath.Join(dataDir, "tls", "managed.key.enc"))
+	return err == nil && keyInfo.Mode().IsRegular()
+}
+
 func (l *loader) validateDoT() {
 	if l.cfg.DoT.Listen == "" {
 		return
 	}
 	h := l.cfg.HTTPS
-	if (h.CertFile == "" || h.KeyFile == "") && !h.ACME.Enabled {
-		l.combination("DoT requires a TLS certificate; configure https.cert_file and https.key_file, or enable https.acme.enabled",
+	if (h.CertFile == "" || h.KeyFile == "") && !h.ACME.Enabled && !hasManagedTLSCert(l.cfg.DataDir) {
+		l.combination("DoT requires a TLS certificate; configure https.cert_file and https.key_file, enable https.acme.enabled, or install a managed TLS certificate",
 			[]string{"dot.listen"})
 	}
 }
@@ -184,8 +198,8 @@ func (l *loader) validateDoQ() {
 		return
 	}
 	h := l.cfg.HTTPS
-	if (h.CertFile == "" || h.KeyFile == "") && !h.ACME.Enabled {
-		l.combination("DoQ requires a TLS certificate; configure https.cert_file and https.key_file, or enable https.acme.enabled",
+	if (h.CertFile == "" || h.KeyFile == "") && !h.ACME.Enabled && !hasManagedTLSCert(l.cfg.DataDir) {
+		l.combination("DoQ requires a TLS certificate; configure https.cert_file and https.key_file, enable https.acme.enabled, or install a managed TLS certificate",
 			[]string{"doq.listen"})
 	}
 }

@@ -299,7 +299,9 @@ func (s *Server) handleToolsCall(r *request, id json.RawMessage, params jsontext
 		r.toolErrStatus = http.StatusInternalServerError
 		r.toolErrCause = err
 	}
-	return rpcOKReply(id, res)
+	rep := rpcOKReply(id, res)
+	rep.noCache = spec.noCache
+	return rep
 }
 
 func (r *request) setToolProblem(p *problem) {

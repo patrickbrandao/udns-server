@@ -190,7 +190,7 @@ func TestRoleMatrix(t *testing.T) {
 		{
 			name:       "global_admin",
 			token:      adminGlobalTok,
-			wantListed: allTools,
+			wantListed: append(slices.Clone(allTools), "list_dnssec_keys", "list_tsig_keys", "get_tls_status", "get_system_keys_status"),
 			inZone: map[string]outcome{
 				"list_zones": allow, "get_zone": allow, "list_views": allow, "list_records": allow, "apply_changes": allow,
 				"get_history": allow, "restore": allow, "create_zone": allow, "delete_zone": allow,
@@ -212,6 +212,7 @@ func TestRoleMatrix(t *testing.T) {
 			token: adminScopedTok,
 			wantListed: []string{
 				"list_zones", "get_zone", "list_views", "list_records", "apply_changes", "get_history", "restore", "get_dnssec", "import_zone", "export_zone",
+				"list_dnssec_keys", "list_tsig_keys",
 			},
 			inZone: map[string]outcome{
 				"list_zones": allow, "get_zone": allow, "list_views": allow, "list_records": allow, "apply_changes": allow,
@@ -235,6 +236,7 @@ func TestRoleMatrix(t *testing.T) {
 			wantListed: []string{
 				"list_zones", "get_zone", "list_views", "list_records", "apply_changes", "get_history", "restore", "get_dnssec", "import_zone", "export_zone",
 				"list_record_groups", "get_record_group", "list_group_records", "attach_record_group", "detach_record_group", "get_group_history",
+				"list_dnssec_keys", "list_tsig_keys",
 			},
 			inZone: map[string]outcome{
 				"list_zones": allow, "get_zone": allow, "list_views": allow, "list_records": allow, "apply_changes": allow,
@@ -258,6 +260,7 @@ func TestRoleMatrix(t *testing.T) {
 			wantListed: []string{
 				"list_zones", "get_zone", "list_views", "list_records", "get_history", "get_dnssec", "export_zone",
 				"list_record_groups", "get_record_group", "list_group_records", "get_group_history",
+				"list_dnssec_keys",
 			},
 			inZone: map[string]outcome{
 				"list_zones": allow, "get_zone": allow, "list_views": allow, "list_records": allow, "apply_changes": forbid,

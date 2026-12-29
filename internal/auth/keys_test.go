@@ -1051,3 +1051,68 @@ func TestKeyActionsMultiTenancy(t *testing.T) {
 	wantError(t, zaTokBoth.Check(ctx, Request{Action: ManageTSIGKeys, Zone: zoneA}), ErrNotFound)
 	wantError(t, zaTokBoth.Check(ctx, Request{Action: ExportTSIGKey, Zone: zoneA}), ErrNotFound)
 }
+
+func TestTSIGActionsRequireDefaultViewEditor(t *testing.T) {
+	x := newTester(t)
+	x.addZone(zoneA)
+	x.addAccount("admin", true)
+	x.addAccount("view-only-ed", false)
+	x.addAccount("default-vw-ed", false)
+	x.addAccount("default-ed", false)
+	ctx := t.Context()
+	admin := x.caller(x.login("admin"))
+
+	explicitTSIGCap := ZoneCapabilities{ManageTSIG: true, ManageGroupsBinding: true}
+	// 1. Account with views_mode=explicit, @default=none, internal=editor (even with explicit ManageTSIG: true).
+	must[Permission](t)(x.SetZonePermission(ctx, admin, "view-only-ed", zoneA, PermissionInput{
+		Role:         Editor,
+		ViewsMode:    ViewsModeExplicit,
+		Views:        map[string]Role{DefaultViewKey: None, "internal": Editor},
+		Capabilities: &explicitTSIGCap,
+	}, store.Version{}))
+
+	// 2. Account with views_mode=explicit, @default=viewer, internal=editor (read-only @default must not escalate via TSIG).
+	must[Permission](t)(x.SetZonePermission(ctx, admin, "default-vw-ed", zoneA, PermissionInput{
+		Role:         Editor,
+		ViewsMode:    ViewsModeExplicit,
+		Views:        map[string]Role{DefaultViewKey: Viewer, "internal": Editor},
+		Capabilities: &explicitTSIGCap,
+	}, store.Version{}))
+
+	// 3. Account with views_mode=explicit, @default=editor, internal=editor (has @default editor -> TSIG allowed).
+	must[Permission](t)(x.SetZonePermission(ctx, admin, "default-ed", zoneA, PermissionInput{
+		Role:         Editor,
+		ViewsMode:    ViewsModeExplicit,
+		Views:        map[string]Role{DefaultViewKey: Editor, "internal": Editor},
+		Capabilities: &explicitTSIGCap,
+	}, store.Version{}))
+
+	for _, acct := range []string{"view-only-ed", "default-vw-ed"} {
+		sess := x.caller(x.login(acct))
+		must[time.Time](t)(x.Reauthenticate(ctx, sess, secret(testPassword), someone))
+		tok, _, _ := x.token(acct, NewToken{
+			Name:  acct + "-keys",
+			Scope: Scope{Role: Editor, AllZones: true, ManageKeys: true, ExportPrivateKeys: true},
+		})
+		for _, c := range []*Caller{sess, tok} {
+			for _, act := range []Action{ReadTSIGKeys, ManageTSIGKeys, ExportTSIGKey} {
+				wantError(t, c.Check(ctx, Request{Action: act, Zone: zoneA}), ErrForbidden)
+			}
+		}
+	}
+
+	okSess := x.caller(x.login("default-ed"))
+	wantError(t, okSess.Check(ctx, Request{Action: ReadTSIGKeys, Zone: zoneA}), nil)
+	wantError(t, okSess.Check(ctx, Request{Action: ManageTSIGKeys, Zone: zoneA}), nil)
+	wantError(t, okSess.Check(ctx, Request{Action: ExportTSIGKey, Zone: zoneA}), ErrReauthRequired)
+	must[time.Time](t)(x.Reauthenticate(ctx, okSess, secret(testPassword), someone))
+	wantError(t, okSess.Check(ctx, Request{Action: ExportTSIGKey, Zone: zoneA}), nil)
+
+	okTok, _, _ := x.token("default-ed", NewToken{
+		Name:  "def-ed-keys",
+		Scope: Scope{Role: Editor, AllZones: true, ManageKeys: true, ExportPrivateKeys: true},
+	})
+	for _, act := range []Action{ReadTSIGKeys, ManageTSIGKeys, ExportTSIGKey} {
+		wantError(t, okTok.Check(ctx, Request{Action: act, Zone: zoneA}), nil)
+	}
+}

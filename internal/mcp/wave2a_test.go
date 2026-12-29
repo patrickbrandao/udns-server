@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"slices"
@@ -20,6 +21,10 @@ type stubPeerUnsupportedSigner struct {
 
 func (s stubPeerUnsupportedSigner) Status(store.Key) (server.DNSSECStatus, error) {
 	return s.st, nil
+}
+
+func (s stubPeerUnsupportedSigner) Change(context.Context, store.DNSSECChange) (store.Result, error) {
+	return store.Result{}, nil
 }
 
 func TestWave2AMCPDNSSECPeerPublishedUnsupported(t *testing.T) {

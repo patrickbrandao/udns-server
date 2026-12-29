@@ -3,12 +3,19 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -21,6 +28,7 @@ import (
 
 	"github.com/patrickbrandao/udns-server/internal/api/contract"
 	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/cert"
 	"github.com/patrickbrandao/udns-server/internal/config"
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
@@ -461,6 +469,77 @@ func (fakeTransferController) ResyncNow(context.Context, dns.Name) error        
 func (fakeTransferController) NotifyZone(context.Context, dns.Name) (int, error) { return 0, nil }
 func (fakeTransferController) NotifyFailed(dns.Name) int                         { return 0 }
 
+type testTLSManager struct {
+	*cert.Manager
+	acmeStub bool
+}
+
+func (m *testTLSManager) RenewACME(ctx context.Context) error {
+	if m.acmeStub {
+		return nil
+	}
+	return m.Manager.RenewACME(ctx)
+}
+
+func (m *testTLSManager) RollACMEAccountKey(ctx context.Context) (string, error) {
+	if m.acmeStub {
+		return "abcdef0123456789abcdef0123456789", nil
+	}
+	return m.Manager.RollACMEAccountKey(ctx)
+}
+
+type testSystemKeys struct {
+	backupKey    SystemBackupKeyInfo
+	groupSecret  SystemGroupSecretInfo
+	recentBackup SystemBackupRecency
+}
+
+func (s *testSystemKeys) BackupKeyInfo() SystemBackupKeyInfo               { return s.backupKey }
+func (s *testSystemKeys) GroupSecretInfo() SystemGroupSecretInfo           { return s.groupSecret }
+func (s *testSystemKeys) RecentBackup(context.Context) SystemBackupRecency { return s.recentBackup }
+
+var cachedTestTLSPair = sync.OnceValues(func() (string, string) {
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "ns1.example.net"},
+		DNSNames:              []string{"ns1.example.net"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+	if err != nil {
+		panic(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(k)
+	if err != nil {
+		panic(err)
+	}
+	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}))
+	return certPEM, keyPEM
+})
+
+func generateTestECDSAPEM(t testing.TB) string {
+	t.Helper()
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
+}
+
 func (s *failingStore) ListAudit(ctx context.Context, filter store.AuditFilter) (store.AuditPage, error) {
 	if err, _ := s.fails(); err != nil {
 		return store.AuditPage{}, err
@@ -520,9 +599,11 @@ func (d queryLogDirReader) ReadQueriesContext(ctx context.Context, filter ulog.Q
 type tester struct {
 	*API
 
-	t     testing.TB
-	store *failingStore
-	log   *syncBuffer
+	t          testing.TB
+	store      *failingStore
+	tlsManager *testTLSManager
+	sysKeys    *testSystemKeys
+	log        *syncBuffer
 	// clock is the one of the limit of requests. Each call of do moves it, so that only the tests of the limit
 	// find it.
 	clock time.Time
@@ -565,10 +646,21 @@ func newTester(t testing.TB) *tester {
 		return sum[:]
 	}})
 	x := &tester{t: t, store: s, log: out, clock: time.Now()}
+	tlsMgr, err := cert.NewManager(cert.ManagerConfig{DataDir: t.TempDir(), Sealer: db, Logger: logger})
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.tlsManager = &testTLSManager{Manager: tlsMgr}
+	lastBk := time.Now().UTC().Add(-time.Hour)
+	x.sysKeys = &testSystemKeys{
+		backupKey:    SystemBackupKeyInfo{Configured: true, Source: "env", Fingerprint: "0123456789abcdef"},
+		groupSecret:  SystemGroupSecretInfo{Configured: true, Source: "config", PeersCurrent: 1},
+		recentBackup: SystemBackupRecency{Recent: true, LastBackupAt: &lastBk},
+	}
 	x.sign(logger, 0)
 	x.API = New(Options{Store: s, Signer: x.signer, Auth: manager, Logger: logger, QueryLog: queryLogDirReader(t.TempDir()),
-		Transfers: fakeTransferController{},
-		Server:    "ns1", Started: time.Now(), SessionMax: 24 * time.Hour,
+		Transfers: fakeTransferController{}, TLSManager: x.tlsManager, SystemKeys: x.sysKeys,
+		Server: "ns1", Started: time.Now(), SessionMax: 24 * time.Hour,
 		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}, Waiting: x.waiting.Load})
 	x.now = func() time.Time { return x.clock }
 	x.onSwitchTurn = s.wait
@@ -835,6 +927,13 @@ func (x *tester) signedIn(name string, administrator, temporary bool) string {
 		must[auth.Account](x.t)(x.Auth.ChangePassword(ctx, s.Value, from, secretOf(testPassword), secretOf(newPassword)))
 	}
 	return s.Value.Reveal()
+}
+
+func (x *tester) reauth(session, password string) {
+	x.t.Helper()
+	ctx, from := x.t.Context(), netip.MustParseAddr("192.0.2.200")
+	caller := must[*auth.Caller](x.t)(x.Auth.Session(ctx, secretOf(session)))
+	must[time.Time](x.t)(x.Auth.Reauthenticate(ctx, caller, secretOf(password), from))
 }
 
 func (x *tester) version(name string) string {

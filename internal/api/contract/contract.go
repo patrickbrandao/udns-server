@@ -47,6 +47,12 @@ type Operation struct {
 	TemporaryPassword bool
 	// RenewsSession: the operation counts as use of the session.
 	RenewsSession bool
+	// ManageKeys: API/MCP tokens require the opt-in manage_keys capability (specs/020, D-0071).
+	ManageKeys bool
+	// ExportPrivateKeys: API/MCP tokens require the opt-in export_private_keys capability (specs/020, D-0071).
+	ExportPrivateKeys bool
+	// ReauthRequired: web sessions require recent password confirmation via POST /session/reauthenticate (specs/020, D-0071).
+	ReauthRequired bool
 
 	request    *schema
 	showSecret bool
@@ -566,7 +572,8 @@ func (l *loader) paths(tags map[string]bool) {
 
 func (l *loader) operation(o *Operation, raw map[string]any, shared any, at string) {
 	l.need(raw, at, []string{"operationId", "tags", "summary", "security", "x-minimum-role", "x-phase", "responses"},
-		"description", "parameters", "requestBody", "x-acme-token", "x-temporary-password", "x-renews-session", "x-shows-secret")
+		"description", "parameters", "requestBody", "x-acme-token", "x-temporary-password", "x-renews-session",
+		"x-shows-secret", "x-manage-keys", "x-export-private-keys", "x-reauth-required")
 	o.ID, _ = raw["operationId"].(string)
 	o.Phase, _ = raw["x-phase"].(string)
 	if !camelCase.MatchString(o.ID) || !phaseForm.MatchString(o.Phase) {
@@ -642,8 +649,17 @@ func (l *loader) access(o *Operation, raw map[string]any, at string) {
 	o.TemporaryPassword = l.flag(raw, at, "x-temporary-password", false)
 	o.RenewsSession = l.flag(raw, at, "x-renews-session", true)
 	o.showSecret = l.flag(raw, at, "x-shows-secret", false)
+	o.ManageKeys = l.flag(raw, at, "x-manage-keys", false)
+	o.ExportPrivateKeys = l.flag(raw, at, "x-export-private-keys", false)
+	o.ReauthRequired = l.flag(raw, at, "x-reauth-required", false)
 	if o.AcmeToken && !o.Token || o.TemporaryPassword && !o.Session {
 		l.fail(at, "x-acme-token needs token in security, and x-temporary-password needs session")
+	}
+	if (o.ManageKeys || o.ExportPrivateKeys) && !o.Token {
+		l.fail(at, "x-manage-keys and x-export-private-keys need token in security")
+	}
+	if o.ReauthRequired && !o.Session {
+		l.fail(at, "x-reauth-required needs session in security")
 	}
 }
 
@@ -710,8 +726,9 @@ func (l *loader) rules(o *Operation, at string) {
 			l.fail(at, "a GET has no body and no If-Match")
 		}
 	case http.MethodPut, http.MethodPatch, http.MethodDelete:
-		// The session has no version, and the current password takes its place in the change of the own one.
-		if match == nil && o.Path != "/session" && o.Path != "/me/password" {
+		// The session, own password, and node-local TLS certificate/CSR files have no store version.
+		if match == nil && o.Path != "/session" && o.Path != "/me/password" &&
+			o.Path != "/keys/tls/certificate" && o.Path != "/keys/tls/csr" {
 			l.fail(at, "a change of something that exists needs If-Match")
 		}
 	}

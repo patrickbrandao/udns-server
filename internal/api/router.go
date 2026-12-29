@@ -117,6 +117,25 @@ func (t *route) ofTenantItem() bool {
 	return t.path == "/tenants/{tenant}" && t.method == http.MethodGet
 }
 
+func (t *route) ofKeys() bool {
+	return t.path == "/keys" || strings.HasPrefix(t.path, "/keys/")
+}
+
+// keyFlags returns whether the route's auth action requires opt-in manage_keys,
+// export_private_keys, or recent web-session reauthentication (specs/020, D-0071).
+func (t *route) keyFlags() (manageKeys, exportPrivateKeys, reauthRequired bool) {
+	switch t.action {
+	case auth.ManageDNSSECKeys, auth.ManageTSIGKeys, auth.ManageServerTLS, auth.ManageSystemKeys:
+		return true, false, false
+	case auth.RotateMasterKey:
+		return true, false, true
+	case auth.ExportDNSSECKey, auth.ExportTSIGKey, auth.ExportTLSKey:
+		return false, true, true
+	default:
+		return false, false, false
+	}
+}
+
 // request is a request on its way through the base. A handler finds in it only what was checked.
 type request struct {
 	// Never replaced: the goroutines of the database go on reading it for a while.
@@ -136,6 +155,7 @@ type request struct {
 	// caller and identity are zero in an operation without credentials.
 	caller        *auth.Caller
 	identity      auth.Identity
+	tokenID       string // non-secret 16-char token ID when authenticated via Bearer token, for security audit logs
 	accessAccount string // set by POST /session on successful sign-in for access_log
 	// zone, view, and role are the ones of an operation on a zone.
 	zone dns.Name
@@ -177,6 +197,7 @@ type reply struct {
 	cookie      *http.Cookie
 	contentType string // defaults to application/json when empty
 	disposition string // optional Content-Disposition header
+	noCache     bool   // sets Pragma: no-cache in addition to Cache-Control: no-store on secret responses
 }
 
 // find returns the route of a request and the values of its parameters. The path is compared as it came, without
@@ -253,6 +274,9 @@ func (a *API) ServeHTTP(w http.ResponseWriter, h *http.Request) {
 		}
 	}
 	status, data := a.write(w, r, answer, p)
+	if isSensitiveDebugRoute(r) {
+		defer clear(data)
+	}
 	took := time.Since(start)
 	a.counts.add(status)
 	if !quiet {
@@ -324,6 +348,9 @@ func (a *API) serve(r *request) (answer reply, quiet bool, err error) {
 		return reply{}, false, err
 	}
 	r.bodyFree = free
+	if isSensitiveDebugRoute(r) {
+		defer clear(r.body)
+	}
 	answer, err = t.handle(r)
 	return answer, false, err
 }
@@ -363,6 +390,19 @@ func bearerOf(h *http.Request) (value string, ok bool) {
 	return strings.TrimSpace(value), strings.EqualFold(scheme, "Bearer")
 }
 
+// extractTokenID returns the public 16-character token identifier from a Bearer token
+// ("udns_<16-hex-id>_<64-hex-secret>"), or "" if the format does not match. It never returns
+// any bytes of the secret portion.
+func extractTokenID(raw string) string {
+	const prefix = "udns_"
+	const idLen = 16
+	const totalLen = len(prefix) + idLen + 1 + 64
+	if len(raw) != totalLen || !strings.HasPrefix(raw, prefix) || raw[len(prefix)+idLen] != '_' {
+		return ""
+	}
+	return raw[len(prefix) : len(prefix)+idLen]
+}
+
 // authenticate finds out who makes a request.
 func (a *API) authenticate(r *request) error {
 	if len(r.http.Header["Authorization"]) > 1 {
@@ -392,6 +432,9 @@ func (a *API) authenticate(r *request) error {
 		return err
 	}
 	r.caller, r.identity = caller, identity
+	if kind == token {
+		r.tokenID = extractTokenID(value.Reveal())
+	}
 	return checkAccount(r)
 }
 
@@ -457,7 +500,7 @@ func (a *API) authorize(r *request) error {
 		return newProblem("credential_not_accepted", "No token does this. Sign in, and use the session.")
 	case t.credentials == sessionOrToken && r.identity.ACMEOnly:
 		return newProblem("credential_not_accepted", "A token restricted to ACME challenges does not do this.")
-	case t.credentials == sessionOrToken && (t.ofZone() || t.ofRecordGroup()) && r.identity.HasRules:
+	case t.credentials == sessionOrToken && (t.ofZone() || t.ofRecordGroup() || t.ofKeys()) && r.identity.HasRules:
 		return newProblem("forbidden", "A token restricted by granular rules cannot perform this operation.")
 	}
 	if t.ofZone() {
@@ -493,6 +536,9 @@ func (a *API) authorize(r *request) error {
 			return err
 		}
 		return nil
+	}
+	if t.action != 0 {
+		return r.caller.Check(r, auth.Request{Action: t.action})
 	}
 	// Each one sees the list of its own zones or tenants: anybody who signed in has the role of viewer, for that.
 	if t.role == "" || t.role == auth.Viewer {
@@ -821,6 +867,9 @@ func (a *API) write(w http.ResponseWriter, r *request, answer reply, p *problem)
 	}
 	for name, value := range headers {
 		header.Set(name, value)
+	}
+	if p == nil && answer.noCache {
+		header.Set("Pragma", "no-cache")
 	}
 	if answer.cookie != nil {
 		http.SetCookie(w, answer.cookie)

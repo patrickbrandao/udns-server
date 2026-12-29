@@ -38,6 +38,21 @@ export interface Account {
   username: Untrusted;
 }
 
+/** Result of rolling the ACME account key via RFC 8555 `keyChange`. */
+export interface AcmeAccountRollResponse {
+  account_key_thumbprint: string;
+  tls: TlsStatus;
+}
+
+/** Public non-sensitive ACME configuration and account metadata. */
+export interface AcmeAccountStatus {
+  account_key_thumbprint: string | null;
+  account_url: Untrusted | null;
+  directory: Untrusted;
+  email: Untrusted | null;
+  enabled: boolean;
+}
+
 export interface AuditEntry {
   /** Who did it, or `null` when nobody was identified. */
   account: Untrusted | null;
@@ -82,6 +97,13 @@ export interface AutoPTRConfigInput {
   /** Domain suffix appended to the synthesized PTR hostname, e.g. `isp.example.net`. */
   suffix?: Sent;
   ttl?: number;
+}
+
+/** Non-sensitive status and verifier fingerprint for `backup.key`. */
+export interface BackupKeyStatus {
+  configured: boolean;
+  fingerprint: string | null;
+  source: SecretSource;
 }
 
 /** Changes made together. */
@@ -219,6 +241,11 @@ export interface DnssecConflict extends Problem {
   current: Dnssec;
 }
 
+/** Confirmed registrar DS state for a DNSSEC key. */
+export type DnssecDsState = "unpublished" | "published" | "removed";
+
+export type DnssecExportFormat = "pkcs8_encrypted_pem" | "pkcs8_pem" | "bind_private";
+
 /** A key, only with its public part. */
 export interface DnssecKey {
   /** DNSSEC algorithm number (8 RSASHA256, 10 RSASHA512, 13 ECDSAP256SHA256, 14 ECDSAP384SHA384, 15 ED25519, 16 ED448). */
@@ -226,11 +253,80 @@ export interface DnssecKey {
   created_at: string;
   /** Data of the DNSKEY record, for the registrars that ask for it instead of the DS. */
   dnskey: string;
+  id: string;
   /** Key size in bits (e.g. 256, 384, 456, 2048, 3072, 4096). */
   key_bits?: number;
   key_tag: number;
+  private_status?: DnssecPrivateStatus;
   /** `incoming` and `outgoing` are the new key and the old one during a change. `spare` is a key that is not wanted, and whose DS was never confirmed, such as the one of a change that was cancelled: the server deletes it by itself. */
   state: "active" | "incoming" | "outgoing" | "spare";
+}
+
+/** Parameters for exporting a DNSSEC private key. */
+export interface DnssecKeyExportRequest {
+  /** Serialization format (default `pkcs8_encrypted_pem`). */
+  format?: DnssecExportFormat;
+  /** Encryption passphrase (minimum 12 bytes, required when `format` is `pkcs8_encrypted_pem`). */
+  passphrase?: Sent | null;
+}
+
+/** Exported DNSSEC private key material. */
+export interface DnssecKeyExportResponse {
+  algorithm: 8 | 10 | 13 | 14 | 15 | 16;
+  filename_base: string;
+  format: DnssecExportFormat;
+  id: string;
+  key_bits: number;
+  key_tag: number;
+  private_key: Untrusted;
+  /** Populated with the BIND `.key` DNSKEY line when `format` is `bind_private`; `null` otherwise. */
+  public_key: Untrusted | null;
+  zone: Untrusted;
+}
+
+/** Request to import an existing DNSSEC private key in PEM or BIND v1.3 format. */
+export interface DnssecKeyImportRequest {
+  /** Optional DNSSEC algorithm number (required as 8 or 10 for RSA PEM keys; inferred otherwise). */
+  algorithm?: 8 | 10 | 13 | 14 | 15 | 16 | null;
+  /** Authenticated denial of existence mode for `mode: import` (defaults to `nsec3`). */
+  denial?: Denial;
+  /** When true with `mode: import`, records the imported key's DS as already published at the registrar so the zone enters `active` directly. */
+  ds_already_published?: boolean;
+  /** `import` for initial zone migration, or `roll_import` to start a rollover with an imported incoming key. */
+  mode?: "import" | "roll_import";
+  /** Optional passphrase for decrypting PBES2 encrypted PKCS#8 PEM inputs. */
+  passphrase?: Sent | null;
+  /** Private key payload in PEM (PKCS#8, encrypted PKCS#8, SEC1, PKCS#1) or BIND v1.3 `.private` format. */
+  private_key: Sent;
+  /** Optional BIND `.key` record or DNSKEY RDATA to cross-check against the private key. */
+  public_key?: Sent | null;
+}
+
+/** Public DNSSEC key entry in the global inventory (`GET /keys/dnssec`). */
+export interface DnssecKeyInventoryItem {
+  algorithm: 8 | 10 | 13 | 14 | 15 | 16;
+  created_at: string;
+  dnskey: string;
+  ds_records: DsRecord[];
+  ds_state: DnssecDsState;
+  id: string;
+  key_bits: number;
+  key_tag: number;
+  private_status: DnssecPrivateStatus;
+  role: "active" | "incoming" | "outgoing" | "spare";
+  zone: Untrusted;
+}
+
+export interface DnssecKeyInventoryPage {
+  items: DnssecKeyInventoryItem[];
+  next_cursor: string | null;
+}
+
+export interface DnssecKeysSummary {
+  keys: number;
+  lost_private: number;
+  missing_private: number;
+  zones: number;
 }
 
 export interface DnssecOptions {
@@ -245,6 +341,9 @@ export interface DnssecOptions {
   /** Only for `confirm-ds` and `confirm-ds-removed`, by an administrator. Confirms that the private part of a key with a DS is permanently lost in every server, so the action proceeds instead of returning `secret_missing`. Use only after verifying that the DS has already been replaced or removed at the registrar, or validating resolvers will refuse the zone. */
   lost_private?: boolean;
 }
+
+/** Availability of a DNSSEC key's private part on this server. */
+export type DnssecPrivateStatus = "present" | "missing" | "lost";
 
 /** `unsigned`: no DNSSEC. `awaiting_ds`: signed, and the DS is not at the registrar yet. `active`: complete. `rolling`: the key is being changed. `disabling`: still signed, until the DS is gone. */
 export type DnssecState = "unsigned" | "awaiting_ds" | "active" | "rolling" | "disabling";
@@ -283,6 +382,13 @@ export interface Finding {
   name: Untrusted | null;
   /** Type of the set that it is about, or `null`. */
   type: string | null;
+}
+
+/** Cryptographically generated 32-byte operational secret returned once. */
+export interface GeneratedSecretResponse {
+  base64: Untrusted;
+  hex: Untrusted;
+  length_bytes: number;
 }
 
 /** State of the local GeoIP MMDB database on this server. */
@@ -487,6 +593,16 @@ export interface GroupRRsetPutRequest {
 
 export type GroupRole = "viewer" | "editor" | "group_admin";
 
+/** Non-sensitive status of `sync.group_secret` and rotation progress across peers. */
+export interface GroupSecretStatus {
+  configured: boolean;
+  has_previous: boolean;
+  peers_current: number;
+  peers_previous: number;
+  source: SecretSource;
+  writable: boolean;
+}
+
 export interface GroupTargetInput {
   /** Optional named view identifier; omit or pass null for the zone default view. */
   view?: string | null;
@@ -531,6 +647,40 @@ export interface HistoryChange {
   type: string | null;
 }
 
+/** Unified summary of visible private keys across DNSSEC, TSIG, TLS, and local system categories. */
+export interface KeysSummary {
+  dnssec: DnssecKeysSummary;
+  system: SystemKeysBrief | null;
+  tls: TlsKeySummary | null;
+  tsig: TsigKeysSummary;
+}
+
+/** Request to atomically rotate the local `master.key` and re-encrypt all stored secrets. */
+export interface MasterKeyRotateRequest {
+  /** Must be `true` to confirm master key rotation. */
+  confirm: boolean;
+  /** Proceed even when no recent backup (within 24 hours) is found. */
+  force?: boolean;
+  /** Optional replacement 32-byte master key as 64 hexadecimal digits; omit or pass `null` to generate one randomly. */
+  new_key?: Sent | null;
+}
+
+/** Non-sensitive metadata of the newly activated `master.key`. */
+export interface MasterKeyRotateResponse {
+  encrypted_secrets: number;
+  fingerprint: string;
+  rotated_at: string;
+}
+
+/** Non-sensitive metadata for the local database master key. */
+export interface MasterKeyStatus {
+  encrypted_secrets: number;
+  fingerprint: string;
+  last_backup_at: string | null;
+  recent_backup: boolean;
+  rotated_at: string;
+}
+
 /** Summary of a Tenant membership of the current account (F19). */
 export interface MeTenant {
   name: Untrusted;
@@ -567,6 +717,10 @@ export interface NewToken {
   capabilities?: CapabilityName[] | null;
   /** In the future, or `null` for no end. */
   expires_at: string | null;
+  /** Explicit opt-in capability allowing private key export on API and MCP (default false; F20, D-0071). */
+  export_private_keys?: boolean;
+  /** Explicit opt-in capability allowing key lifecycle operations on API and MCP (default false; F20, D-0071). */
+  manage_keys?: boolean;
   /** Unique among the tokens of the account. */
   name: Sent;
   /** Optional explicit list of Record Group names accessible to the token (F19). */
@@ -584,12 +738,16 @@ export interface NewToken {
 export interface NewTsigKey {
   acme_name: Sent | null;
   acme_only: boolean;
-  algorithm: TsigAlgorithm;
+  algorithm?: TsigAlgorithm;
+  /** Optional BIND `key "<name>" { algorithm <alg>; secret "<b64>"; };` stanza to import. Mutually exclusive with `secret`. */
+  bind_conf?: Sent | null;
   /** In the future, or `null` for no end. */
   expires_at: string | null;
-  name: string;
+  name?: string;
   /** Optional granular DNS UPDATE rules restricting operations by domain pattern and record types (F11, mutually exclusive with `acme_only`). */
   rules?: UpdateRuleInput[] | null;
+  /** Optional Base64 secret to import instead of generating one (RFC 8945 §8: >= 32 B for hmac-sha256, >= 64 B for hmac-sha512). Mutually exclusive with `bind_conf`. */
+  secret?: Sent | null;
 }
 
 export interface NewUser {
@@ -663,6 +821,16 @@ export interface PasswordChange {
   new_password: Sent;
 }
 
+/** Public metadata and PEM of a server-generated pending CSR. */
+export interface PendingCsr {
+  common_name: Untrusted;
+  created_at: string;
+  csr_pem: Untrusted;
+  key_algorithm: string;
+  key_bits: number;
+  sans: Untrusted[];
+}
+
 export interface Permission {
   /** Effective capability flags stored on this zone permission (F19). */
   capabilities?: ZoneCapabilities;
@@ -726,7 +894,7 @@ export interface Problem {
 }
 
 /** Stable code for programs. x-problem-codes has the meaning of each one. */
-export type ProblemCode = "malformed_request" | "invalid_cursor" | "authentication_required" | "invalid_token" | "invalid_credentials" | "wrong_account" | "forbidden" | "credential_not_accepted" | "password_change_required" | "forged_request" | "insecure_connection" | "view_access_denied" | "zone_suffix_forbidden" | "not_found" | "route_not_found" | "method_not_allowed" | "zone_exists" | "user_exists" | "name_in_use" | "limit_reached" | "last_administrator" | "own_server" | "dnssec_wrong_state" | "dnssec_waiting" | "not_enough_memory" | "secret_missing" | "log_unavailable" | "zone_read_only" | "group_in_use" | "duplicate_record_group" | "quota_exceeded" | "tenant_in_use" | "version_conflict" | "body_too_large" | "unsupported_media_type" | "invalid_request" | "invalid_zone" | "group_apex_ns_forbidden" | "group_merge_singleton" | "too_many_record_groups" | "version_required" | "rate_limited" | "too_many_attempts" | "internal_error" | "result_unknown" | "not_ready" | "overloaded" | "storage_unavailable" | "storage_full" | "writes_stopped";
+export type ProblemCode = "malformed_request" | "invalid_cursor" | "authentication_required" | "invalid_token" | "invalid_credentials" | "wrong_account" | "forbidden" | "credential_not_accepted" | "password_change_required" | "forged_request" | "insecure_connection" | "view_access_denied" | "zone_suffix_forbidden" | "reauth_required" | "not_found" | "route_not_found" | "method_not_allowed" | "zone_exists" | "user_exists" | "name_in_use" | "limit_reached" | "last_administrator" | "own_server" | "dnssec_wrong_state" | "dnssec_waiting" | "not_enough_memory" | "secret_missing" | "log_unavailable" | "zone_read_only" | "group_in_use" | "duplicate_record_group" | "quota_exceeded" | "tenant_in_use" | "key_tag_collision" | "read_only_secret_source" | "tls_not_configured" | "acme_not_configured" | "no_pending_csr" | "version_conflict" | "body_too_large" | "unsupported_media_type" | "invalid_request" | "invalid_zone" | "group_apex_ns_forbidden" | "group_merge_singleton" | "too_many_record_groups" | "version_required" | "rate_limited" | "too_many_attempts" | "internal_error" | "result_unknown" | "not_ready" | "overloaded" | "storage_unavailable" | "storage_full" | "writes_stopped";
 
 export interface ProblemWithErrors extends Problem {
   /** What is wrong, item by item and field by field; the first 1000. */
@@ -861,6 +1029,16 @@ export interface RRsetValue {
   ttl: number;
 }
 
+/** Current password to confirm an active web session for sensitive key operations. */
+export interface ReauthenticateRequest {
+  password: Sent;
+}
+
+/** Expiration timestamp of the recent password confirmation window. */
+export interface ReauthenticateResponse {
+  reauthenticated_until: string;
+}
+
 /** A reusable Record Group synchronized across the server cluster (F18, specs/021). */
 export interface RecordGroup {
   /** Whether NS records at `@` are permitted inside this group. */
@@ -940,6 +1118,15 @@ export type RestoreValue = "before" | "after";
 
 export type Role = "administrator" | "zone_admin" | "editor" | "viewer";
 
+/** Updated TSIG key metadata along with its newly rotated Base64 secret. */
+export interface RotatedTsigKey {
+  /** The new secret in Base64, shown only now. */
+  secret: Untrusted;
+  tsig_key: TsigKey;
+}
+
+export type SecretSource = "none" | "config" | "env" | "file";
+
 export interface Server {
   /** Where the others reach it, with the port. */
   addresses: Untrusted[];
@@ -1018,6 +1205,21 @@ export interface SwitchConflict extends Problem {
 /** `waiting`: the first copy is not complete, and the server does not answer queries. `synchronized`: it has the same as all the others. `delayed`: connected, with batches to receive or to send. `partial`: without connection to some servers. `isolated`: without connection to any. */
 export type SyncState = "waiting" | "synchronized" | "delayed" | "partial" | "isolated";
 
+export interface SystemKeysBrief {
+  backup_key_configured: boolean;
+  encrypted_secrets: number;
+  group_secret_configured: boolean;
+  group_secret_rotating: boolean;
+  master_key_fingerprint: string;
+}
+
+/** Non-sensitive status of all local operational keys (`master.key`, `backup.key`, `sync.group_secret`). */
+export interface SystemKeysStatus {
+  backup_key: BackupKeyStatus;
+  group_secret: GroupSecretStatus;
+  master_key: MasterKeyStatus;
+}
+
 /** Multi-tenant workspace with quotas, allowed zone suffixes, and live resource counts (F19). */
 export interface Tenant {
   /** Optional DNS suffixes that `tenant_admin` members are restricted to when creating zones (empty means unrestricted). */
@@ -1090,6 +1292,98 @@ export interface TenantUpdate {
   quotas?: TenantQuotasInput;
 }
 
+/** Install a managed TLS certificate pair or complete a pending server-generated CSR. */
+export interface TlsCertificateInstallRequest {
+  /** Allow installing an already-expired certificate when explicitly confirmed. */
+  allow_expired?: boolean;
+  /** Leaf X.509 certificate PEM followed by any intermediate CA certificates. */
+  cert_pem: Sent;
+  /** Complete the server's pending CSR using `cert_pem`; mutually exclusive with `key_pem`. */
+  complete_csr?: boolean;
+  /** Private key PEM (PKCS#8, encrypted PKCS#8, SEC1, or PKCS#1). Omit or set `complete_csr: true` to match the pending CSR key. */
+  key_pem?: Sent | null;
+  /** Optional passphrase to decrypt an encrypted PKCS#8 private key in `key_pem`. */
+  passphrase?: Sent | null;
+}
+
+/** Result of installing a managed TLS certificate, with any validity warnings. */
+export interface TlsCertificateInstallResponse {
+  tls: TlsStatus;
+  warnings: Untrusted[];
+}
+
+export type TlsCsrAlgorithm = "ecdsa-p256" | "ecdsa-p384" | "ed25519" | "rsa-2048" | "rsa-3072" | "rsa-4096";
+
+/** Parameters for generating a local TLS private key and PKCS#10 CSR. */
+export interface TlsCsrRequest {
+  common_name?: Sent | null;
+  key_algorithm?: TlsCsrAlgorithm;
+  sans?: Sent[] | null;
+}
+
+/** Public metadata and PEM of the generated pending CSR. */
+export interface TlsCsrResponse {
+  common_name: Untrusted;
+  created_at: string;
+  csr_pem: Untrusted;
+  key_algorithm: string;
+  key_bits: number;
+  sans: Untrusted[];
+}
+
+export type TlsExportFormat = "pkcs8_encrypted_pem" | "pkcs8_pem";
+
+export type TlsExportTarget = "tls" | "acme";
+
+/** Parameters for exporting the server TLS or ACME account private key. */
+export interface TlsKeyExportRequest {
+  format?: TlsExportFormat;
+  /** Encryption passphrase (minimum 12 bytes, required when `format` is `pkcs8_encrypted_pem`). */
+  passphrase?: Sent | null;
+  target: TlsExportTarget;
+}
+
+/** Exported server TLS or ACME account private key material. */
+export interface TlsKeyExportResponse {
+  /** Public certificate chain PEM when `target` is `tls`; `null` for `acme`. */
+  chain_pem: Untrusted | null;
+  format: TlsExportFormat;
+  private_key_pem: Untrusted;
+  target: TlsExportTarget;
+}
+
+export interface TlsKeySummary {
+  acme_enabled: boolean;
+  has_pending_csr: boolean;
+  not_after: string | null;
+  present: boolean;
+  renewal_failing: boolean;
+  sha256_fingerprint: string | null;
+  source: TlsSource;
+}
+
+export type TlsSource = "none" | "file" | "acme" | "managed";
+
+/** Public non-sensitive inspection of the server's active TLS certificate, pending CSR, and ACME account. */
+export interface TlsStatus {
+  acme: AcmeAccountStatus | null;
+  chain_pem: Untrusted | null;
+  issuer: Untrusted | null;
+  key_algorithm: string | null;
+  key_bits: number | null;
+  last_attempt: string | null;
+  last_error: Untrusted | null;
+  not_after: string | null;
+  not_before: string | null;
+  pending_csr: PendingCsr | null;
+  present: boolean;
+  renewal_failing: boolean;
+  sans: Untrusted[];
+  sha256_fingerprint: string | null;
+  source: TlsSource;
+  subject: Untrusted | null;
+}
+
 export interface Token {
   acme_name: Untrusted | null;
   /** It only reads and changes the TXT records of `_acme-challenge`. */
@@ -1100,9 +1394,13 @@ export interface Token {
   capabilities?: CapabilityName[] | null;
   created_at: string;
   expires_at: string | null;
+  /** Explicit opt-in capability allowing private key export on API and MCP (F20, D-0071). */
+  export_private_keys: boolean;
   id: string;
   /** Last use in this server since it started, or `null`. */
   last_used_at: string | null;
+  /** Explicit opt-in capability allowing key lifecycle operations on API and MCP (F20, D-0071). */
+  manage_keys: boolean;
   name: Untrusted;
   /** Optional explicit list of Record Group names accessible to the token (F19). */
   record_groups?: string[] | null;
@@ -1171,11 +1469,15 @@ export interface TransferStatus {
 
 export type TsigAlgorithm = "hmac-sha256" | "hmac-sha512";
 
+export type TsigExportFormat = "base64" | "bind_conf";
+
 export interface TsigKey {
   acme_name: Untrusted | null;
   /** It only changes the TXT records of `_acme-challenge`. */
   acme_only: boolean;
   algorithm: TsigAlgorithm;
+  /** Whether this key is eligible for zone transfer ACLs (`!acme_only`, no granular rules, not expired; F20, D-0067). */
+  allow_transfer_eligible: boolean;
   created_at: string;
   expires_at: string | null;
   id: string;
@@ -1184,6 +1486,7 @@ export interface TsigKey {
   name: string;
   /** The account that created it. If it loses the role in the zone, the key stops working. */
   owner: Untrusted;
+  private_status?: TsigPrivateStatus;
   /** Optional granular DNS UPDATE rules restricting operations by domain pattern and record types (F11, mutually exclusive with `acme_only`). */
   rules?: UpdateRule[] | null;
   version: string;
@@ -1193,10 +1496,66 @@ export interface TsigKeyConflict extends Problem {
   current: TsigKey;
 }
 
+/** Export format selection for a TSIG key secret. */
+export interface TsigKeyExportRequest {
+  format: TsigExportFormat;
+}
+
+/** Exported TSIG key secret in Base64 or BIND configuration format. */
+export interface TsigKeyExportResponse {
+  algorithm: TsigAlgorithm;
+  bind_conf: Untrusted | null;
+  format: TsigExportFormat;
+  id: string;
+  key_name: Untrusted;
+  name: string;
+  secret: Untrusted | null;
+  zone: Untrusted;
+}
+
+/** Public TSIG key entry in the global inventory (`GET /keys/tsig`), never including the secret. */
+export interface TsigKeyInventoryItem extends TsigKey {
+  zone: Untrusted;
+}
+
+export interface TsigKeyInventoryPage {
+  items: TsigKeyInventoryItem[];
+  next_cursor: string | null;
+}
+
 export interface TsigKeyPage {
   items: TsigKey[];
   next_cursor: string | null;
 }
+
+/** Rotate a TSIG key secret (`secret: null` generates a new random secret; otherwise imports Base64 `secret` or `bind_conf`). */
+export interface TsigKeyRotateRequest {
+  /** Optional BIND `key` stanza to import as the rotated secret. Mutually exclusive with `secret`. */
+  bind_conf?: Sent | null;
+  /** Optional Base64 secret to import, or `null` to generate a fresh random secret. Mutually exclusive with `bind_conf`. */
+  secret?: Sent | null;
+}
+
+/** Scope and expiration update for an existing TSIG key. */
+export interface TsigKeyUpdateRequest {
+  acme_name: Sent | null;
+  acme_only: boolean;
+  /** In the future, or `null` for no expiration. */
+  expires_at: string | null;
+  /** Optional granular DNS UPDATE rules (mutually exclusive with `acme_only`). */
+  rules?: UpdateRuleInput[] | null;
+}
+
+export interface TsigKeysSummary {
+  accessible: boolean;
+  expiring_soon: number;
+  keys: number;
+  missing_private: number;
+  zones: number;
+}
+
+/** Availability of a TSIG key's secret on this server. */
+export type TsigPrivateStatus = "present" | "missing";
 
 /** RFC 2136 DNS UPDATE forwarding policy for a Secondary zone (on a secondary_catalog zone, inherited as a default template by provisioned secondary members; UPDATEs to the catalog zone itself are never forwarded). When enabled is true, at least one allow_cidrs entry or require_tsig=true is required; without allow_cidrs, require_tsig=true mandates local TSIG verification and full key-scope checks, while end-to-end TSIG passthrough for external keys requires allow_cidrs. */
 export interface UpdateForwardingPolicy {

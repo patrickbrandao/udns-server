@@ -34,14 +34,38 @@ type dnssecView struct {
 	Version    string     `json:"version"`
 }
 
-// keyView exposes only public key fields; private keys are never exposed (specs/012).
+// keyView exposes only public key fields; private keys are never exposed (specs/012, specs/020).
 type keyView struct {
-	Tag       uint16    `json:"key_tag"`
-	Algorithm uint8     `json:"algorithm,omitempty"`
-	KeyBits   int       `json:"key_bits,omitempty"`
-	State     string    `json:"state"`
-	Created   time.Time `json:"created_at"`
-	DNSKEY    string    `json:"dnskey"`
+	ID            string    `json:"id"`
+	Tag           uint16    `json:"key_tag"`
+	Algorithm     uint8     `json:"algorithm,omitempty"`
+	KeyBits       int       `json:"key_bits,omitempty"`
+	State         string    `json:"state"`
+	PrivateStatus string    `json:"private_status"`
+	Created       time.Time `json:"created_at"`
+	DNSKEY        string    `json:"dnskey"`
+}
+
+func dnssecPrivateStatus(missing, lost bool) string {
+	switch {
+	case lost:
+		return "lost"
+	case missing:
+		return "missing"
+	default:
+		return "present"
+	}
+}
+
+func dnssecDSState(state store.DSState) string {
+	switch state {
+	case store.DSPublished:
+		return "published"
+	case store.DSRemoved:
+		return "removed"
+	default:
+		return "unpublished"
+	}
 }
 
 type dsView struct {
@@ -171,12 +195,14 @@ func viewDNSSEC(zone dns.Name, st *server.DNSSECStatus) *dnssecView {
 			continue
 		}
 		v.Keys = append(v.Keys, keyView{
-			Tag:       k.Tag,
-			Algorithm: pub.Algorithm(),
-			KeyBits:   pub.KeyBits(),
-			State:     string(k.Role),
-			Created:   k.Created.UTC(),
-			DNSKEY:    string(dns.AppendData(nil, dns.TypeDNSKEY, k.DNSKEY)),
+			ID:            k.ID,
+			Tag:           k.Tag,
+			Algorithm:     pub.Algorithm(),
+			KeyBits:       pub.KeyBits(),
+			State:         string(k.Role),
+			PrivateStatus: dnssecPrivateStatus(k.PrivateMissing, k.PrivateLost),
+			Created:       k.Created.UTC(),
+			DNSKEY:        string(dns.AppendData(nil, dns.TypeDNSKEY, k.DNSKEY)),
 		})
 	}
 	for _, ds := range st.DS {

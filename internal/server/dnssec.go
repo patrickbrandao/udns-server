@@ -67,12 +67,16 @@ type DNSSECStatus struct {
 
 // KeyStatus is what is shown of a key.
 type KeyStatus struct {
-	Role      store.KeyRole
-	Tag       uint16
-	Algorithm uint8
-	KeyBits   int
-	Created   time.Time
-	DNSKEY    []byte // the data of the record
+	ID             string
+	Role           store.KeyRole
+	Tag            uint16
+	Algorithm      uint8
+	KeyBits        int
+	Created        time.Time
+	DNSKEY         []byte // the data of the record
+	DS             store.DSFact
+	PrivateMissing bool
+	PrivateLost    bool
 }
 
 // DSStatus is a DS record.
@@ -189,7 +193,16 @@ func (s *Signer) Status(zone store.Key) (DNSSECStatus, error) {
 	}
 	for i := range d.Keys {
 		k := &d.Keys[i]
-		status := KeyStatus{Role: k.Role, Algorithm: k.Algorithm, Created: k.Created, DNSKEY: slices.Clone(k.PublicKey)}
+		status := KeyStatus{
+			ID:             k.ID,
+			Role:           k.Role,
+			Algorithm:      k.Algorithm,
+			Created:        k.Created,
+			DNSKEY:         slices.Clone(k.PublicKey),
+			DS:             k.DS,
+			PrivateMissing: k.PrivateMissing,
+			PrivateLost:    k.PrivateLost,
+		}
 		public, err := dnssec.ParsePublicKey(k.PublicKey)
 		if err == nil {
 			status.Tag = public.Tag()
@@ -247,7 +260,9 @@ func (s *Signer) Change(ctx context.Context, c store.DNSSECChange) (store.Result
 		return store.Result{}, err
 	}
 	if z.Kind != "" && z.Kind != store.ZoneKindPrimary &&
-		(c.Action == store.EnableDNSSEC || c.Action == store.ConfirmDS || c.Action == store.RollDNSSECKey || c.Action == store.SetDenial) {
+		(c.Action == store.EnableDNSSEC || c.Action == store.ImportDNSSEC ||
+			c.Action == store.ConfirmDS || c.Action == store.RollDNSSECKey ||
+			c.Action == store.RollImportDNSSEC || c.Action == store.SetDenial) {
 		return store.Result{}, fmt.Errorf("%s: DNSSEC %s is not allowed on %s zone: %w", c.Zone, c.Action, z.Kind, store.ErrDNSSECState)
 	}
 	switch c.Action {

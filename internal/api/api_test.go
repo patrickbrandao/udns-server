@@ -103,6 +103,25 @@ POST /record-groups/{group}/attach editor
 POST /record-groups/{group}/detach editor
 GET /record-groups/{group}/history viewer
 POST /record-groups/{group}/restore administrator
+POST /session/reauthenticate any
+POST /zones/{zone}/dnssec/keys/import administrator
+POST /zones/{zone}/dnssec/keys/{key}/export administrator
+PUT /zones/{zone}/tsig-keys/{key} editor
+POST /zones/{zone}/tsig-keys/{key}/rotate editor
+POST /zones/{zone}/tsig-keys/{key}/export editor
+GET /keys viewer
+GET /keys/dnssec viewer
+GET /keys/tsig viewer
+GET /keys/tls administrator
+PUT /keys/tls/certificate administrator
+POST /keys/tls/csr administrator
+DELETE /keys/tls/csr administrator
+POST /keys/tls/export administrator
+POST /keys/tls/acme/renew administrator
+POST /keys/tls/acme/roll-account-key administrator
+GET /keys/system administrator
+POST /keys/system/generate-secret administrator
+POST /keys/system/rotate-master-key administrator
 `
 
 func TestContractHasTheRoutesOfTheSpec(t *testing.T) {

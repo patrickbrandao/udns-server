@@ -873,6 +873,9 @@ func (g *grant) check(r Request) error {
 		if g.scope.ACMEOnly || len(g.scope.Rules) > 0 {
 			return ErrForbidden
 		}
+		if !g.viewRole(r.Zone, "").AtLeast(Editor) {
+			return ErrForbidden
+		}
 		ev := g.evalAccountZone(r.Zone)
 		if len(ev.recordRules) > 0 {
 			return ErrForbidden
@@ -888,6 +891,9 @@ func (g *grant) check(r Request) error {
 		if !g.hasManageKeys() {
 			return ErrForbidden
 		}
+		if !g.viewRole(r.Zone, "").AtLeast(Editor) {
+			return ErrForbidden
+		}
 		ev := g.evalAccountZone(r.Zone)
 		if len(ev.recordRules) > 0 {
 			return ErrForbidden
@@ -901,6 +907,9 @@ func (g *grant) check(r Request) error {
 			return ErrNotFound
 		}
 		if !g.hasExportPrivateKeys() {
+			return ErrForbidden
+		}
+		if !g.viewRole(r.Zone, "").AtLeast(Editor) {
 			return ErrForbidden
 		}
 		ev := g.evalAccountZone(r.Zone)

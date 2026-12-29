@@ -108,35 +108,39 @@ type tokenZoneViewsView struct {
 
 // tokenView is the schema Token of the contract.
 type tokenView struct {
-	ID              string               `json:"id"`
-	Name            string               `json:"name"`
-	Role            string               `json:"role"`
-	Zones           []string             `json:"zones"` // null is all of them
-	Views           []tokenZoneViewsView `json:"views,omitempty"`
-	AllRecordGroups bool                 `json:"all_record_groups,omitempty"`
-	RecordGroups    []string             `json:"record_groups,omitempty"`
-	Capabilities    []string             `json:"capabilities,omitempty"`
-	ACMEOnly        bool                 `json:"acme_only"`
-	ACMEName        *string              `json:"acme_name"`
-	Rules           []ruleView           `json:"rules,omitempty"`
-	CreatedAt       time.Time            `json:"created_at"`
-	ExpiresAt       *time.Time           `json:"expires_at"`
-	LastUsedAt      *time.Time           `json:"last_used_at"`
-	Version         string               `json:"version"`
+	ID                string               `json:"id"`
+	Name              string               `json:"name"`
+	Role              string               `json:"role"`
+	Zones             []string             `json:"zones"` // null is all of them
+	Views             []tokenZoneViewsView `json:"views,omitempty"`
+	AllRecordGroups   bool                 `json:"all_record_groups,omitempty"`
+	RecordGroups      []string             `json:"record_groups,omitempty"`
+	Capabilities      []string             `json:"capabilities,omitempty"`
+	ACMEOnly          bool                 `json:"acme_only"`
+	ACMEName          *string              `json:"acme_name"`
+	Rules             []ruleView           `json:"rules,omitempty"`
+	ManageKeys        bool                 `json:"manage_keys"`
+	ExportPrivateKeys bool                 `json:"export_private_keys"`
+	CreatedAt         time.Time            `json:"created_at"`
+	ExpiresAt         *time.Time           `json:"expires_at"`
+	LastUsedAt        *time.Time           `json:"last_used_at"`
+	Version           string               `json:"version"`
 }
 
 func viewToken(t auth.Token) any {
 	v := tokenView{
-		ID:              t.ID,
-		Name:            t.Name,
-		Role:            string(t.Scope.Role),
-		AllRecordGroups: t.Scope.AllRecordGroups,
-		ACMEOnly:        t.Scope.ACMEOnly,
-		Rules:           viewRules(t.Scope.Rules),
-		CreatedAt:       t.Created.UTC(),
-		ExpiresAt:       instantOrNull(t.Expires),
-		LastUsedAt:      instantOrNull(t.LastUsed),
-		Version:         t.Version.String(),
+		ID:                t.ID,
+		Name:              t.Name,
+		Role:              string(t.Scope.Role),
+		AllRecordGroups:   t.Scope.AllRecordGroups,
+		ACMEOnly:          t.Scope.ACMEOnly,
+		Rules:             viewRules(t.Scope.Rules),
+		ManageKeys:        t.Scope.ManageKeys,
+		ExportPrivateKeys: t.Scope.ExportPrivateKeys,
+		CreatedAt:         t.Created.UTC(),
+		ExpiresAt:         instantOrNull(t.Expires),
+		LastUsedAt:        instantOrNull(t.LastUsed),
+		Version:           t.Version.String(),
 	}
 	if !t.Scope.AllZones {
 		v.Zones = make([]string, 0, len(t.Scope.Zones))
@@ -294,6 +298,12 @@ func (a *API) createToken(r *request) (reply, error) {
 		f.fail("role", "A token restricted to ACME challenges has the role editor.")
 	}
 	n.Scope.Rules = readRules(f, n.Scope.ACMEOnly, nil)
+	if f.has("manage_keys") {
+		n.Scope.ManageKeys = f.boolean("manage_keys")
+	}
+	if f.has("export_private_keys") {
+		n.Scope.ExportPrivateKeys = f.boolean("export_private_keys")
+	}
 	f.orNull("expires_at", func() {
 		before := len(f.findings)
 		n.Expires = f.instant("expires_at")
@@ -311,10 +321,11 @@ func (a *API) createToken(r *request) (reply, error) {
 	if err != nil {
 		return reply{}, err
 	}
-	a.security(r, ulog.LevelInfo, "token created", ulog.String("id", t.ID), ulog.String("label", t.Name), ulog.String("role", string(t.Scope.Role)))
-	a.audit(r, "token.create", t.ID, fmt.Sprintf("name=%s role=%s acme_only=%t rules=%d views=%d groups=%d",
-		t.Name, t.Scope.Role, t.Scope.ACMEOnly, len(t.Scope.Rules), len(t.Scope.Views), len(t.Scope.RecordGroups)))
-	return reply{status: http.StatusCreated, body: map[string]any{"token": viewToken(t), "secret": value.Reveal()}}, nil
+	a.security(r, ulog.LevelInfo, "token created", ulog.String("id", t.ID), ulog.String("label", t.Name), ulog.String("role", string(t.Scope.Role)),
+		ulog.Bool("manage_keys", t.Scope.ManageKeys), ulog.Bool("export_private_keys", t.Scope.ExportPrivateKeys))
+	a.audit(r, "token.create", t.ID, fmt.Sprintf("name=%s role=%s acme_only=%t rules=%d views=%d groups=%d manage_keys=%t export_private_keys=%t",
+		t.Name, t.Scope.Role, t.Scope.ACMEOnly, len(t.Scope.Rules), len(t.Scope.Views), len(t.Scope.RecordGroups), t.Scope.ManageKeys, t.Scope.ExportPrivateKeys))
+	return reply{status: http.StatusCreated, body: map[string]any{"token": viewToken(t), "secret": value.Reveal()}, noCache: true}, nil
 }
 
 func (a *API) deleteToken(r *request) (reply, error) {

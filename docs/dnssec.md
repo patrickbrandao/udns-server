@@ -235,6 +235,35 @@ Use a time service, such as `chrony` or `systemd-timesyncd`, and let the server 
 - **Auto-PTR mutual exclusion:** Dynamic `Auto-PTR` synthesis is restricted to unsigned reverse zones (`in-addr.arpa` /
   `ip6.arpa`). Enabling DNSSEC on a zone with `auto_ptr` enabled, or enabling `auto_ptr` on a signed zone, is refused.
 
+## Importing and exporting DNSSEC private keys
+
+Zones migrating from another authoritative DNS server (such as BIND, PowerDNS, Knot, or NSD) or adopting offline key
+backups can import and export CSK private keys through the HTTP API (`/api/v1/zones/{zone}/dnssec/keys/*`) and MCP
+(`import_dnssec_key`, `export_dnssec_key`):
+
+- **Supported algorithms:** active DNSSEC algorithms only — `8` (`RSASHA256`, 2048/3072/4096 bits), `10`
+  (`RSASHA512`, 2048/3072/4096 bits), `13` (`ECDSAP256SHA256`), `14` (`ECDSAP384SHA384`), `15` (`ED25519`), and `16`
+  (`ED448`). Deprecated SHA-1 algorithms (`5`, `7`), `DSA`, and weak RSA keys (`< 2048` bits) are refused.
+- **Import (`POST /zones/{zone}/dnssec/keys/import`, `If-Match`):** accepts PEM (`PRIVATE KEY` PKCS#8, PBES2
+  `ENCRYPTED PRIVATE KEY` with `passphrase`, `EC PRIVATE KEY` SEC1, or `RSA PRIVATE KEY` PKCS#1) and BIND v1.3
+  `.private` format (`Private-key-format: v1.3`, with optional matching `.key` file in `public_key` for verification).
+  - `mode: "import"`: imports into an unsigned zone. Set `ds_already_published: true` when the matching DS record is
+    already published at the parent registrar to transition straight to `active`; omit or leave `false` to enter
+    `awaiting_ds`.
+  - `mode: "roll_import"`: starts a standard zero-downtime key or algorithm rollover on an already-`active` zone using
+    the imported key as the incoming key. Collisions with an existing active/rolling `key_tag` are refused with
+    `409 key_tag_collision`.
+- **Controlled export (`POST /zones/{zone}/dnssec/keys/{key}/export`):** exports a zone's DNSSEC private key as
+  `pkcs8_encrypted_pem` (default; PBES2 AES-256-GCM / PBKDF2-SHA256 requiring a passphrase of at least 12 characters),
+  `pkcs8_pem`, or `bind_private` (returning BIND v1.3 `.private` text, matching `.key` DNSKEY record, and canonical
+  `K<zone>+<alg>+<tag>` filename).
+- **Security controls:** key import (`POST /zones/{zone}/dnssec/keys/import`) and MCP DNSSEC write tools
+  (`manage_dnssec`, `import_dnssec_key`) require `manage_dnssec` plus `manage_keys: true` on API tokens; export
+  additionally requires recent session password confirmation (`POST /session/reauthenticate`, `403 reauth_required`
+  otherwise) or a token with `export_private_keys: true` (and `mcp.key_management: full` on MCP). Export responses
+  always set `Cache-Control: no-store` and `Pragma: no-cache`, record a `security` audit event, clear temporary secret
+  buffers, and never log private key material or passphrases.
+
 ## What to watch
 
 - [Metrics](metrics.md#dnssec): `udns_dnssec_signatures_left_seconds` stays above 4 days in a server that is well. Below that, something

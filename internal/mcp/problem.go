@@ -9,8 +9,11 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/patrickbrandao/udns-server/internal/api"
 	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/cert"
 	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/dnssec"
 	"github.com/patrickbrandao/udns-server/internal/server"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
@@ -31,6 +34,9 @@ var statuses = map[string]int{
 	"method_not_allowed":      http.StatusMethodNotAllowed,
 	"zone_exists":             http.StatusConflict,
 	"name_in_use":             http.StatusConflict,
+	"limit_reached":           http.StatusConflict,
+	"dnssec_wrong_state":      http.StatusConflict,
+	"dnssec_waiting":          http.StatusConflict,
 	"not_enough_memory":       http.StatusConflict,
 	"secret_missing":          http.StatusConflict,
 	"zone_read_only":          http.StatusConflict,
@@ -38,6 +44,11 @@ var statuses = map[string]int{
 	"duplicate_record_group":  http.StatusConflict,
 	"quota_exceeded":          http.StatusConflict,
 	"tenant_in_use":           http.StatusConflict,
+	"key_tag_collision":       http.StatusConflict,
+	"read_only_secret_source": http.StatusConflict,
+	"tls_not_configured":      http.StatusConflict,
+	"acme_not_configured":     http.StatusConflict,
+	"no_pending_csr":          http.StatusConflict,
 	"version_conflict":        http.StatusPreconditionFailed,
 	"body_too_large":          http.StatusRequestEntityTooLarge,
 	"unsupported_media_type":  http.StatusUnsupportedMediaType,
@@ -193,6 +204,12 @@ func problemOf(err error, write bool) *problem {
 		p.cause = err
 		return p
 	}
+	if errors.Is(err, dnssec.ErrZoneName) {
+		p := invalid("invalid_request", fieldFinding("denial",
+			"NSEC3 cannot sign a zone whose name exceeds 222 bytes. Use denial \"nsec\" instead."))
+		p.cause = err
+		return p
+	}
 	if errors.Is(err, store.ErrDuplicateRecordGroup) {
 		p := invalid("duplicate_record_group", fieldFinding("record_groups", sentence(store.ErrDuplicateRecordGroup)))
 		p.cause = err
@@ -213,6 +230,12 @@ func problemOf(err error, write bool) *problem {
 		{auth.ErrZoneSuffixForbidden, "zone_suffix_forbidden", "This zone name is not allowed by the tenant's permitted zone suffixes."},
 		{auth.ErrQuotaExceeded, "quota_exceeded", "This operation would exceed the tenant's configured quota."},
 		{auth.ErrTenantInUse, "tenant_in_use", "The tenant is still referenced by zones, record groups, or members."},
+		{store.ErrKeyTagCollision, "key_tag_collision", "A DNSSEC key with the same key tag already exists in this zone."},
+		{api.ErrReadOnlySecretSource, "read_only_secret_source", "This operational secret comes from a read-only source and must be updated externally."},
+		{cert.ErrNoCertificate, "tls_not_configured", "No TLS certificate is configured or installed on this server."},
+		{cert.ErrACMENotConfigured, "acme_not_configured", "ACME automatic certificate management is not configured on this server."},
+		{cert.ErrNoACMEAccount, "acme_not_configured", "No ACME account is registered on this server."},
+		{cert.ErrNoPendingCSR, "no_pending_csr", "There is no pending CSR on this server."},
 		{auth.ErrForbidden, "forbidden", "Your role does not allow this."},
 		{auth.ErrNotFound, "not_found", notFound().detail},
 		{store.ErrNotFound, "not_found", notFound().detail},

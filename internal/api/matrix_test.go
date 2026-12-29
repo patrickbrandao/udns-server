@@ -11,13 +11,68 @@ import (
 
 	"github.com/patrickbrandao/udns-server/internal/api/contract"
 	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/cert"
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
-// pending has the operations of the contract that the server does not have yet. All 90 operations of the
+// pending has the operations of the contract that the server does not have yet. All 109 operations of the
 // contract are now active.
 var pending = map[string]string{}
+
+func actorAccountName(who actor) string {
+	acct := who.name
+	for _, prefix := range []string{"ACME token of ", "export token of ", "keys token of ", "token of ", "reauth "} {
+		acct = strings.TrimPrefix(acct, prefix)
+	}
+	return acct
+}
+
+func ensureSignedZone(x *tester, who actor) string {
+	const name = "signed.example"
+	if _, ok := x.store.ZoneInfo(store.ZoneKey(mustName(name))); !ok {
+		x.addZone(name)
+		x.act(name, store.EnableDNSSEC)
+	}
+	if who.name != "" && (who.Role == contract.Viewer || who.Role == contract.Editor) {
+		acct := actorAccountName(who)
+		pk := store.Key{Kind: store.KindPermission, Zone: mustName(name), Account: acct}
+		if _, err := x.store.Store.Item(x.t.Context(), pk); err != nil {
+			if _, aerr := x.store.Store.Item(x.t.Context(), store.Key{Kind: store.KindAccount, Account: acct}); aerr == nil {
+				x.permit(acct, name, auth.Role(who.Role))
+			}
+		}
+	}
+	st := x.dnssec(name)
+	if len(st.Keys) == 0 {
+		x.t.Fatalf("signed.example has no DNSSEC key")
+	}
+	return st.Keys[0].ID
+}
+
+func ensureSharedTSIGKey(x *tester) string {
+	zone := mustName("example.com")
+	items := must[[]store.Item](x.t)(x.store.Store.Items(x.t.Context(), store.Query{Kind: store.KindTSIGKey, Zone: &zone}))
+	for _, it := range items {
+		if decodeTSIGKeyData(it.Value.Data).Name == "shared-tsig" {
+			return it.Key.ID
+		}
+	}
+	id, _ := x.addTSIGKey("example.com", "target", "shared-tsig")
+	return id
+}
+
+func ensureInstalledTLS(x *tester) {
+	if !x.tlsManager.Inspect().Present {
+		certPEM, keyPEM := cachedTestTLSPair()
+		if _, _, err := x.tlsManager.InstallCertificate(cert.InstallCertRequest{
+			CertPEM: []byte(certPEM),
+			KeyPEM:  []byte(keyPEM),
+		}); err != nil {
+			x.t.Fatal(err)
+		}
+	}
+}
 
 func ensureSharedGroup(x *tester) store.RecordGroupInfo {
 	if g, ok := x.store.RecordGroup("shared-group"); ok {
@@ -45,7 +100,7 @@ func ensureCatalogZone(x *tester, who actor) {
 		must[store.Result](x.t)(x.store.Store.Commit(x.t.Context(), store.Edit{Author: "test", Source: store.SourceCLI, Items: items}))
 	}
 	if who.name != "" && (who.Role == contract.Viewer || who.Role == contract.Editor) {
-		acct := strings.TrimPrefix(strings.TrimPrefix(who.name, "ACME token of "), "token of ")
+		acct := actorAccountName(who)
 		pk := store.Key{Kind: store.KindPermission, Zone: cat, Account: acct}
 		if _, err := x.store.Store.Item(x.t.Context(), pk); err != nil {
 			if _, aerr := x.store.Store.Item(x.t.Context(), store.Key{Kind: store.KindAccount, Account: acct}); aerr == nil {
@@ -65,7 +120,14 @@ var samples = map[string]func(x *tester, who actor, n int) call{
 		return call{path: "/session", body: map[string]any{"username": name, "password": testPassword}, remote: fmt.Sprintf("192.0.3.%d:1", n)}
 	},
 	"signOut": func(*tester, actor, int) call { return call{path: "/session"} },
-	"getMe":   func(*tester, actor, int) call { return call{path: "/me"} },
+	"reauthenticateSession": func(_ *tester, who actor, _ int) call {
+		pw := newPassword
+		if who.TemporaryPassword {
+			pw = testPassword
+		}
+		return call{path: "/session/reauthenticate", body: map[string]any{"password": pw}}
+	},
+	"getMe": func(*tester, actor, int) call { return call{path: "/me"} },
 	"changeOwnPassword": func(_ *tester, who actor, n int) call {
 		current := newPassword
 		if who.TemporaryPassword {
@@ -183,6 +245,25 @@ var samples = map[string]func(x *tester, who actor, n int) call{
 		}
 		return call{path: "/zones/" + zone + "/dnssec/set-denial", ifMatch: x.dnssec(zone).DNSSEC.Version.String(), body: map[string]any{"denial": "nsec"}}
 	},
+	"importDnssecKey": func(x *tester, who actor, n int) call {
+		zone := "example.com"
+		if who.Role == contract.Administrator && !who.TemporaryPassword && (who.Credential == contract.SessionCredential || who.ManageKeys) {
+			zone = fmt.Sprintf("impdnssec%d.example", n)
+			x.addZone(zone)
+		}
+		return call{
+			path:    "/zones/" + zone + "/dnssec/keys/import",
+			ifMatch: x.dnssec(zone).DNSSEC.Version.String(),
+			body:    map[string]any{"private_key": generateTestECDSAPEM(x.t)},
+		}
+	},
+	"exportDnssecKey": func(x *tester, who actor, _ int) call {
+		keyID := ensureSignedZone(x, who)
+		return call{
+			path: "/zones/signed.example/dnssec/keys/" + keyID + "/export",
+			body: map[string]any{"format": "pkcs8_encrypted_pem", "passphrase": "matrix-export-passphrase"},
+		}
+	},
 	"setZoneQueryLog": func(x *tester, _ actor, n int) call {
 		return call{
 			path:    "/zones/example.com/query-log",
@@ -228,7 +309,7 @@ var samples = map[string]func(x *tester, who actor, n int) call{
 			}))
 		}
 		if who.name != "" && (who.Role == contract.Viewer || who.Role == contract.Editor) {
-			acct := strings.TrimPrefix(strings.TrimPrefix(who.name, "ACME token of "), "token of ")
+			acct := actorAccountName(who)
 			pk := store.Key{Kind: store.KindPermission, Zone: sec, Account: acct}
 			if _, err := x.store.Store.Item(x.t.Context(), pk); err != nil {
 				if _, aerr := x.store.Store.Item(x.t.Context(), store.Key{Kind: store.KindAccount, Account: acct}); aerr == nil {
@@ -273,12 +354,41 @@ var samples = map[string]func(x *tester, who actor, n int) call{
 			"name": fmt.Sprintf("key-%d", n), "algorithm": tsigAlgoSHA256, "acme_only": false, "acme_name": nil, "expires_at": nil,
 		}}
 	},
+	"updateTsigKey": func(x *tester, who actor, n int) call {
+		id, version := "0123456789abcdef", store.Version{Time: 1}.String()
+		if (who.Credential == contract.SessionCredential || who.ManageKeys) && !who.TemporaryPassword && auth.Role(who.Role).AtLeast(auth.Editor) {
+			id, version = x.addTSIGKey("example.com", "target", fmt.Sprintf("upd-%d", n))
+		}
+		return call{
+			path:    "/zones/example.com/tsig-keys/" + id,
+			ifMatch: version,
+			body:    map[string]any{"acme_only": false, "acme_name": nil, "expires_at": nil},
+		}
+	},
 	"deleteTsigKey": func(x *tester, who actor, n int) call {
 		id, version := "0123456789abcdef", store.Version{Time: 1}.String()
-		if who.Credential == contract.SessionCredential && !who.TemporaryPassword && auth.Role(who.Role).AtLeast(auth.Editor) {
+		if (who.Credential == contract.SessionCredential || who.ManageKeys) && !who.TemporaryPassword && auth.Role(who.Role).AtLeast(auth.Editor) {
 			id, version = x.addTSIGKey("example.com", "target", fmt.Sprintf("del-%d", n))
 		}
 		return call{path: "/zones/example.com/tsig-keys/" + id, ifMatch: version}
+	},
+	"rotateTsigKey": func(x *tester, who actor, n int) call {
+		id, version := "0123456789abcdef", store.Version{Time: 1}.String()
+		if (who.Credential == contract.SessionCredential || who.ManageKeys) && !who.TemporaryPassword && auth.Role(who.Role).AtLeast(auth.Editor) {
+			id, version = x.addTSIGKey("example.com", "target", fmt.Sprintf("rot-%d", n))
+		}
+		return call{
+			path:    "/zones/example.com/tsig-keys/" + id + "/rotate",
+			ifMatch: version,
+			body:    map[string]any{"secret": nil},
+		}
+	},
+	"exportTsigKey": func(x *tester, _ actor, _ int) call {
+		id := ensureSharedTSIGKey(x)
+		return call{
+			path: "/zones/example.com/tsig-keys/" + id + "/export",
+			body: map[string]any{"format": "base64"},
+		}
 	},
 	"listTokens": func(*tester, actor, int) call { return call{path: "/tokens"} },
 	"createToken": func(_ *tester, who actor, n int) call {
@@ -546,6 +656,41 @@ var samples = map[string]func(x *tester, who actor, n int) call{
 		}
 		return call{path: "/tenants/shared-tenant/members/" + u, ifMatch: ver}
 	},
+	"getKeysSummary":    func(*tester, actor, int) call { return call{path: "/keys"} },
+	"listAllDnssecKeys": func(*tester, actor, int) call { return call{path: "/keys/dnssec"} },
+	"listAllTsigKeys":   func(*tester, actor, int) call { return call{path: "/keys/tsig"} },
+	"getTlsStatus":      func(*tester, actor, int) call { return call{path: "/keys/tls"} },
+	"installTlsCertificate": func(*tester, actor, int) call {
+		certPEM, keyPEM := cachedTestTLSPair()
+		return call{
+			path: "/keys/tls/certificate",
+			body: map[string]any{"cert_pem": certPEM, "key_pem": keyPEM},
+		}
+	},
+	"generateTlsCsr": func(_ *tester, _ actor, n int) call {
+		return call{
+			path: "/keys/tls/csr",
+			body: map[string]any{"common_name": fmt.Sprintf("ns%d.example.net", n), "sans": []string{"ns1.example.net"}, "key_algorithm": "ecdsa-p256"},
+		}
+	},
+	"cancelTlsCsr": func(*tester, actor, int) call { return call{path: "/keys/tls/csr"} },
+	"exportTlsKey": func(x *tester, _ actor, _ int) call {
+		ensureInstalledTLS(x)
+		return call{
+			path: "/keys/tls/export",
+			body: map[string]any{"target": "tls", "format": "pkcs8_encrypted_pem", "passphrase": "matrix-export-passphrase"},
+		}
+	},
+	"renewAcmeCertificate": func(*tester, actor, int) call { return call{path: "/keys/tls/acme/renew"} },
+	"rollAcmeAccountKey":   func(*tester, actor, int) call { return call{path: "/keys/tls/acme/roll-account-key"} },
+	"getSystemKeysStatus":  func(*tester, actor, int) call { return call{path: "/keys/system"} },
+	"generateSystemSecret": func(*tester, actor, int) call { return call{path: "/keys/system/generate-secret"} },
+	"rotateMasterKey": func(*tester, actor, int) call {
+		return call{
+			path: "/keys/system/rotate-master-key",
+			body: map[string]any{"confirm": true, "force": true},
+		}
+	},
 }
 
 // actor is somebody who makes requests.
@@ -595,6 +740,23 @@ func actors(x *tester) []actor {
 		}
 		_, value = x.addToken(session, auth.NewToken{Name: "ACME of " + name, Scope: auth.Scope{Role: auth.Editor, AllZones: true, ACMEOnly: true}})
 		out = append(out, actor{contract.Actor{Credential: contract.AcmeTokenCredential, Role: contract.Editor}, "ACME token of " + name, "", value})
+
+		// Reauthenticated session for sensitive key export and master-key rotation checks (specs/020).
+		reauthName := "reauth-" + name
+		reauthSess := x.signedIn(reauthName, role == auth.Administrator, false)
+		if role != auth.Administrator {
+			x.permit(reauthName, "example.com", role)
+			x.permitGroup(reauthName, "shared-group", auth.GroupViewer)
+			x.addTenantMember("shared-tenant", reauthName, auth.TenantViewer)
+		}
+		x.reauth(reauthSess, newPassword)
+		out = append(out, actor{contract.Actor{Credential: contract.SessionCredential, Role: contract.Role(role), Reauthenticated: true}, "reauth " + reauthName, reauthSess, ""})
+
+		// Opt-in tokens with manage_keys and export_private_keys (D-0071).
+		_, keysTok := x.addToken(session, auth.NewToken{Name: "keys of " + name, Scope: auth.Scope{Role: role, AllZones: true, ManageKeys: true}})
+		out = append(out, actor{contract.Actor{Credential: contract.TokenCredential, Role: contract.Role(role), ManageKeys: true}, "keys token of " + name, "", keysTok})
+		_, exportTok := x.addToken(session, auth.NewToken{Name: "export of " + name, Scope: auth.Scope{Role: role, AllZones: true, ManageKeys: true, ExportPrivateKeys: true}})
+		out = append(out, actor{contract.Actor{Credential: contract.TokenCredential, Role: contract.Role(role), ManageKeys: true, ExportPrivateKeys: true}, "export token of " + name, "", exportTok})
 	}
 	// The password of the one of the matrix changes, so each request of changeOwnPassword has another account.
 	for _, administrator := range []bool{true, false} {
@@ -644,8 +806,9 @@ func TestRoutesOfContract(t *testing.T) {
 			role = contract.Any
 		}
 		open := route.credentials == noCredential
-		got := []any{role, !open, !open && route.credentials != sessionOnly, route.credentials == anyCredential, route.temporary, !route.quiet}
-		want := []any{o.MinimumRole, o.Session, o.Token, o.AcmeToken, o.TemporaryPassword, o.RenewsSession}
+		mk, ek, reauth := route.keyFlags()
+		got := []any{role, !open, !open && route.credentials != sessionOnly, route.credentials == anyCredential, route.temporary, !route.quiet, mk, ek, reauth}
+		want := []any{o.MinimumRole, o.Session, o.Token, o.AcmeToken, o.TemporaryPassword, o.RenewsSession, o.ManageKeys, o.ExportPrivateKeys, o.ReauthRequired}
 		if fmt.Sprint(got) != fmt.Sprint(want) {
 			t.Errorf("%s: role and credentials are %v, want %v", o.ID, got, want)
 		}
@@ -713,6 +876,7 @@ func withoutParametersOfPaths(t *testing.T) string {
 // is for them. A new route without a sample fails here.
 func TestRoles(t *testing.T) {
 	x := newTester(t)
+	x.tlsManager.acmeStub = true
 	everybody := actors(x)
 	all := must[*contract.Contract](t)(theContract())
 	n := 0
@@ -728,8 +892,8 @@ func TestRoles(t *testing.T) {
 		}
 		for _, who := range everybody {
 			n++
-			if o.ID == "changeOwnPassword" && who.session != "" {
-				// It changes the account, so it has one of its own.
+			if (o.ID == "changeOwnPassword" || o.ID == "reauthenticateSession") && who.session != "" {
+				// Avoid mutating the shared actor's password or reauth state across operations.
 				name := fmt.Sprint("changes", n)
 				who.session = x.signedIn(name, who.Role == contract.Administrator, who.TemporaryPassword)
 			}
@@ -750,9 +914,11 @@ func TestRoles(t *testing.T) {
 // TestRefusals breaks every request of the contract in the same ways.
 func TestRefusals(t *testing.T) {
 	x := newTester(t)
+	x.tlsManager.acmeStub = true
 	x.addZone("example.com")
 	x.addAccount("target", false)
-	admin := actor{contract.Actor{Credential: contract.SessionCredential, Role: contract.Administrator}, "admin", x.signedIn("admin", true, false), ""}
+	admin := actor{contract.Actor{Credential: contract.SessionCredential, Role: contract.Administrator, Reauthenticated: true}, "admin", x.signedIn("admin", true, false), ""}
+	x.reauth(admin.session, newPassword)
 	_, token := x.addToken(admin.session, auth.NewToken{Name: "t", Scope: auth.Scope{Role: auth.Administrator, AllZones: true}})
 	editor := x.signedIn("editor", false, false)
 	permitted := map[string]bool{}
@@ -927,9 +1093,11 @@ func TestPaths(t *testing.T) {
 // before temporary password, zone visibility and roles.
 func TestExpectedAccount(t *testing.T) {
 	x := newTester(t)
+	x.tlsManager.acmeStub = true
 	x.addZone("example.com")
 	x.addAccount("target", false)
-	admin := actor{contract.Actor{Credential: contract.SessionCredential, Role: contract.Administrator}, "admin", x.signedIn("admin", true, false), ""}
+	admin := actor{contract.Actor{Credential: contract.SessionCredential, Role: contract.Administrator, Reauthenticated: true}, "admin", x.signedIn("admin", true, false), ""}
+	x.reauth(admin.session, newPassword)
 	all := must[*contract.Contract](t)(theContract())
 
 	// Every write operation of the contract that takes a session refuses a wrong X-UDNS-Account and writes nothing.

@@ -2,9 +2,16 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/url"
 	"os"
@@ -16,7 +23,7 @@ import (
 )
 
 // pendingOperations lists future-phase OpenAPI operations not yet implemented.
-// All 76 operations of openapi.yaml are now active in activeOperations.
+// All 109 operations of openapi.yaml are now active in activeOperations.
 var pendingOperations = map[string]string{}
 
 // loadContractYAML reads openapi.yaml directly and parses it with internal/api/contract.
@@ -569,15 +576,22 @@ func (r *runner) grantTenantMember(ctx context.Context, slug, username, role str
 }
 
 func (r *runner) createToken(ctx context.Context, sessionCookieVal, name, role string, zones []string, acmeOnly bool, allRecordGroups ...bool) (id, secret, version string, err error) {
+	allGroups := len(allRecordGroups) > 0 && allRecordGroups[0]
+	return r.createTokenWithKeys(ctx, sessionCookieVal, name, role, zones, acmeOnly, allGroups, false, false)
+}
+
+func (r *runner) createTokenWithKeys(ctx context.Context, sessionCookieVal, name, role string, zones []string, acmeOnly, allRecordGroups, manageKeys, exportPrivateKeys bool) (id, secret, version string, err error) {
 	body := map[string]any{
-		"name":       name,
-		"role":       role,
-		"zones":      zones,
-		"acme_only":  acmeOnly,
-		"acme_name":  nil,
-		"expires_at": nil,
+		"name":                name,
+		"role":                role,
+		"zones":               zones,
+		"acme_only":           acmeOnly,
+		"acme_name":           nil,
+		"expires_at":          nil,
+		"manage_keys":         manageKeys,
+		"export_private_keys": exportPrivateKeys,
 	}
-	if len(allRecordGroups) > 0 && allRecordGroups[0] {
+	if allRecordGroups {
 		body["all_record_groups"] = true
 	}
 	res, err := doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
@@ -602,6 +616,113 @@ func (r *runner) createToken(ctx context.Context, sessionCookieVal, name, role s
 		return "", "", "", fmt.Errorf("create token %s: unexpected body %s", name, res.body)
 	}
 	return id, secret, version, nil
+}
+
+func (r *runner) reauthenticate(ctx context.Context, sessionCookieVal, password string) error {
+	res, err := doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method:   http.MethodPost,
+		path:     "/session/reauthenticate",
+		cookie:   sessionCookieVal,
+		clientIP: r.nextIP(),
+		body:     map[string]any{"password": password},
+	})
+	if err != nil || res.status != http.StatusOK {
+		return fmt.Errorf("reauthenticate session: err=%w status=%d body=%s", err, res.status, res.body)
+	}
+	return nil
+}
+
+func (r *runner) ensureSignedZone(ctx context.Context, zone string) (string, error) {
+	st, err := r.adminCall(ctx, http.MethodGet, "/zones/"+zone+"/dnssec", nil, "", nil)
+	if err != nil || st.status != http.StatusOK {
+		return "", fmt.Errorf("get dnssec %s: err=%w status=%d body=%s", zone, err, st.status, st.body)
+	}
+	firstKeyID := func(raw []byte) string {
+		m, derr := decodeMap(raw)
+		if derr != nil {
+			return ""
+		}
+		keys, _ := m["keys"].([]any)
+		for _, item := range keys {
+			km, _ := item.(map[string]any)
+			if id, _ := km["id"].(string); id != "" {
+				return id
+			}
+		}
+		return ""
+	}
+	if id := firstKeyID(st.body); id != "" {
+		return id, nil
+	}
+	en, err := r.adminCall(ctx, http.MethodPost, "/zones/"+zone+"/dnssec/enable", map[string]any{}, st.etag, nil)
+	if err != nil || en.status != http.StatusOK {
+		return "", fmt.Errorf("enable dnssec %s: err=%w status=%d body=%s", zone, err, en.status, en.body)
+	}
+	if id := firstKeyID(en.body); id != "" {
+		return id, nil
+	}
+	return "", fmt.Errorf("enable dnssec %s produced no key id: %s", zone, en.body)
+}
+
+func (r *runner) ensureSharedTSIGKey(ctx context.Context, zone, name string) (id, version string, err error) {
+	res, err := r.adminCall(ctx, http.MethodGet, "/zones/"+zone+"/tsig-keys", nil, "", nil)
+	if err != nil || res.status != http.StatusOK {
+		return "", "", fmt.Errorf("list tsig keys %s: err=%w status=%d body=%s", zone, err, res.status, res.body)
+	}
+	m, err := decodeMap(res.body)
+	if err != nil {
+		return "", "", err
+	}
+	items, _ := m["items"].([]any)
+	for _, raw := range items {
+		item, _ := raw.(map[string]any)
+		if itemName, _ := item["name"].(string); itemName == name {
+			kid, _ := item["id"].(string)
+			kver, _ := item["version"].(string)
+			if kid != "" && kver != "" {
+				return kid, kver, nil
+			}
+		}
+	}
+	return r.createTsigKey(ctx, zone, name)
+}
+
+func rolesTestSelfSignedPair() (certPEM, keyPEM string) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: "ns1.example.net"},
+		DNSNames:     []string{"ns1.example.net"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(48 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		panic(err)
+	}
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		panic(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
+		string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}))
+}
+
+func rolesTestECDSAPEM() string {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		panic(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}))
 }
 
 func (r *runner) putRRset(ctx context.Context, zone, name, typ string, records []string) (string, error) {
@@ -899,12 +1020,68 @@ func (r *runner) setupActors(ctx context.Context) error {
 		return fmt.Errorf("sign in mat-temp-viewer: err=%w status=%d", err, tmpViewerRes.status)
 	}
 
+	// Reauthenticated admin & editor sessions + opt-in key-capable tokens (F20, specs/020, D-0071).
+	if _, err := r.createUser(ctx, "mat-admin-reauth", tempPassword, true); err != nil {
+		return err
+	}
+	matAdminReauthSess, err := r.signInPermanent(ctx, "mat-admin-reauth", tempPassword, rolePassword)
+	if err != nil {
+		return err
+	}
+	if err := r.reauthenticate(ctx, matAdminReauthSess, rolePassword); err != nil {
+		return err
+	}
+	_, adminKeysTok, _, err := r.createTokenWithKeys(ctx, r.adminSession, "matrix-admin-keys-tok", "administrator", nil, false, false, true, false)
+	if err != nil {
+		return err
+	}
+	_, adminExportTok, _, err := r.createTokenWithKeys(ctx, r.adminSession, "matrix-admin-export-tok", "administrator", nil, false, false, true, true)
+	if err != nil {
+		return err
+	}
+
+	if _, err := r.createUser(ctx, "mat-editor-reauth", tempPassword, false); err != nil {
+		return err
+	}
+	for _, zn := range []string{"example.com", "cat.example", "sec.example"} {
+		if _, err := r.grantPermission(ctx, "mat-editor-reauth", zn, "editor"); err != nil {
+			return err
+		}
+	}
+	if _, err := r.grantGroupPermission(ctx, "mat-editor-reauth", "shared-group", "viewer"); err != nil {
+		return err
+	}
+	if _, err := r.grantTenantMember(ctx, "shared-tenant", "mat-editor-reauth", "tenant_viewer"); err != nil {
+		return err
+	}
+	editorReauthSess, err := r.signInPermanent(ctx, "mat-editor-reauth", tempPassword, rolePassword)
+	if err != nil {
+		return err
+	}
+	if err := r.reauthenticate(ctx, editorReauthSess, rolePassword); err != nil {
+		return err
+	}
+	_, editorKeysTok, _, err := r.createTokenWithKeys(ctx, editorSess, "matrix-editor-keys-tok", "editor", []string{"example.com", "cat.example", "sec.example"}, false, true, true, false)
+	if err != nil {
+		return err
+	}
+	_, editorExportTok, _, err := r.createTokenWithKeys(ctx, editorSess, "matrix-editor-export-tok", "editor", []string{"example.com", "cat.example", "sec.example"}, false, true, true, true)
+	if err != nil {
+		return err
+	}
+
 	r.actors = []*actor{
 		{name: "anonymous", ca: contract.Actor{Credential: contract.NoCredential, Role: contract.None}},
 		{name: "admin", username: "mat-admin", password: rolePassword, cookie: matAdminSess, ca: contract.Actor{Credential: contract.SessionCredential, Role: contract.Administrator}},
+		{name: "admin-reauth", username: "mat-admin-reauth", password: rolePassword, cookie: matAdminReauthSess, ca: contract.Actor{Credential: contract.SessionCredential, Role: contract.Administrator, Reauthenticated: true}},
 		{name: "admin-token", username: "admin", token: adminTok, ca: contract.Actor{Credential: contract.TokenCredential, Role: contract.Administrator}},
+		{name: "admin-keys-token", username: "admin", token: adminKeysTok, ca: contract.Actor{Credential: contract.TokenCredential, Role: contract.Administrator, ManageKeys: true}},
+		{name: "admin-export-token", username: "admin", token: adminExportTok, ca: contract.Actor{Credential: contract.TokenCredential, Role: contract.Administrator, ManageKeys: true, ExportPrivateKeys: true}},
 		{name: "editor", username: "mat-editor", password: rolePassword, cookie: editorSess, ca: contract.Actor{Credential: contract.SessionCredential, Role: contract.Editor}},
+		{name: "editor-reauth", username: "mat-editor-reauth", password: rolePassword, cookie: editorReauthSess, ca: contract.Actor{Credential: contract.SessionCredential, Role: contract.Editor, Reauthenticated: true}},
 		{name: "editor-token", username: "mat-editor", token: editorTok, ca: contract.Actor{Credential: contract.TokenCredential, Role: contract.Editor}},
+		{name: "editor-keys-token", username: "mat-editor", token: editorKeysTok, ca: contract.Actor{Credential: contract.TokenCredential, Role: contract.Editor, ManageKeys: true}},
+		{name: "editor-export-token", username: "mat-editor", token: editorExportTok, ca: contract.Actor{Credential: contract.TokenCredential, Role: contract.Editor, ManageKeys: true, ExportPrivateKeys: true}},
 		{name: "acme-token", username: "mat-editor", token: acmeTok, ca: contract.Actor{Credential: contract.AcmeTokenCredential, Role: contract.Editor}},
 		{name: "viewer", username: "mat-viewer", password: rolePassword, cookie: viewerSess, ca: contract.Actor{Credential: contract.SessionCredential, Role: contract.Viewer}},
 		{name: "viewer-token", username: "mat-viewer", token: viewerTok, ca: contract.Actor{Credential: contract.TokenCredential, Role: contract.Viewer}},
@@ -916,7 +1093,7 @@ func (r *runner) setupActors(ctx context.Context) error {
 	return nil
 }
 
-// activeOperations maps every operationId in openapi.yaml (62/62) to a request builder.
+// activeOperations maps every operationId in openapi.yaml (109/109) to a request builder.
 var activeOperations = map[string]opBuilder{
 	"getContract": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
 		return callSpec{path: "/openapi.json"}, nil
@@ -943,6 +1120,25 @@ var activeOperations = map[string]opBuilder{
 			return callSpec{path: "/session", cookie: res.cookie, headers: http.Header{"X-UDNS-Request": {"web"}}}, nil
 		}
 		return callSpec{path: "/session", headers: http.Header{"X-UDNS-Request": {"web"}}}, nil
+	},
+	"reauthenticateSession": func(ctx context.Context, r *runner, who *actor, _ int) (callSpec, error) {
+		// Use a fresh disposable session for permanent session actors so un-reauthenticated actors
+		// keep Reauthenticated=false for later export/rotate checks.
+		if who.cookie != "" && !who.ca.TemporaryPassword {
+			res, err := r.signIn(ctx, r.proxyHTTPS, who.username, who.password, r.nextIP(), nil)
+			if err != nil || res.status != http.StatusOK || res.cookie == "" {
+				return callSpec{}, fmt.Errorf("sign in disposable %s for reauth: err=%w status=%d", who.username, err, res.status)
+			}
+			return callSpec{
+				path:   "/session/reauthenticate",
+				cookie: res.cookie,
+				body:   map[string]any{"password": who.password},
+			}, nil
+		}
+		return callSpec{
+			path: "/session/reauthenticate",
+			body: map[string]any{"password": rolePassword},
+		}, nil
 	},
 	"getMe": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
 		return callSpec{path: "/me"}, nil
@@ -1159,6 +1355,44 @@ var activeOperations = map[string]opBuilder{
 			body:    map[string]any{"denial": "nsec"},
 		}, nil
 	},
+	"importDnssecKey": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
+		zone := "example.com"
+		canManage := who.ca.Role == contract.Administrator && !who.ca.TemporaryPassword &&
+			(who.ca.Credential == contract.SessionCredential || (who.ca.Credential == contract.TokenCredential && who.ca.ManageKeys))
+		if canManage {
+			zone = fmt.Sprintf("dnssec-imp-%d.example", n)
+			if _, err := r.createZone(ctx, zone); err != nil {
+				return callSpec{}, err
+			}
+		}
+		st, err := r.adminCall(ctx, http.MethodGet, "/zones/"+zone+"/dnssec", nil, "", nil)
+		if err != nil || st.status != http.StatusOK {
+			return callSpec{}, fmt.Errorf("get dnssec %s: err=%w status=%d", zone, err, st.status)
+		}
+		return callSpec{
+			path:    "/zones/" + zone + "/dnssec/keys/import",
+			ifMatch: st.etag,
+			body: map[string]any{
+				"private_key":          rolesTestECDSAPEM(),
+				"mode":                 "import",
+				"ds_already_published": false,
+				"denial":               "nsec3",
+			},
+		}, nil
+	},
+	"exportDnssecKey": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		keyID, err := r.ensureSignedZone(ctx, "example.com")
+		if err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{
+			path: "/zones/example.com/dnssec/keys/" + keyID + "/export",
+			body: map[string]any{
+				"format":     "pkcs8_encrypted_pem",
+				"passphrase": rolePassword,
+			},
+		}, nil
+	},
 	"setZoneQueryLog": func(ctx context.Context, r *runner, who *actor, _ int) (callSpec, error) {
 		v, err := r.zoneVersion(ctx, "example.com")
 		if err != nil {
@@ -1283,10 +1517,27 @@ var activeOperations = map[string]opBuilder{
 			},
 		}, nil
 	},
+	"updateTsigKey": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		id, version, err := r.ensureSharedTSIGKey(ctx, "example.com", "mat-shared-tsig")
+		if err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{
+			path:    "/zones/example.com/tsig-keys/" + id,
+			ifMatch: version,
+			body: map[string]any{
+				"acme_only":  false,
+				"acme_name":  nil,
+				"expires_at": nil,
+			},
+		}, nil
+	},
 	"deleteTsigKey": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
 		id, version := "0123456789abcdef", "00000000000000010000000000000001"
-		if who.ca.Credential == contract.SessionCredential && !who.ca.TemporaryPassword &&
-			(who.ca.Role == contract.Administrator || who.ca.Role == contract.Editor) {
+		canManage := !who.ca.TemporaryPassword &&
+			(who.ca.Role == contract.Administrator || who.ca.Role == contract.Editor) &&
+			(who.ca.Credential == contract.SessionCredential || (who.ca.Credential == contract.TokenCredential && who.ca.ManageKeys))
+		if canManage {
 			var err error
 			id, version, err = r.createTsigKey(ctx, "example.com", fmt.Sprintf("del-key-%d", n))
 			if err != nil {
@@ -1294,6 +1545,112 @@ var activeOperations = map[string]opBuilder{
 			}
 		}
 		return callSpec{path: "/zones/example.com/tsig-keys/" + id, ifMatch: version}, nil
+	},
+	"rotateTsigKey": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		id, version, err := r.ensureSharedTSIGKey(ctx, "example.com", "mat-shared-tsig")
+		if err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{
+			path:    "/zones/example.com/tsig-keys/" + id + "/rotate",
+			ifMatch: version,
+			body:    map[string]any{"secret": nil},
+		}, nil
+	},
+	"exportTsigKey": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		id, _, err := r.ensureSharedTSIGKey(ctx, "example.com", "mat-shared-tsig")
+		if err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{
+			path: "/zones/example.com/tsig-keys/" + id + "/export",
+			body: map[string]any{"format": "base64"},
+		}, nil
+	},
+	"getKeysSummary": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/keys"}, nil
+	},
+	"listAllDnssecKeys": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/keys/dnssec"}, nil
+	},
+	"listAllTsigKeys": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/keys/tsig"}, nil
+	},
+	"getTlsStatus": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/keys/tls"}, nil
+	},
+	"installTlsCertificate": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		certPEM, keyPEM := rolesTestSelfSignedPair()
+		return callSpec{
+			path: "/keys/tls/certificate",
+			body: map[string]any{
+				"cert_pem": certPEM,
+				"key_pem":  keyPEM,
+			},
+		}, nil
+	},
+	"generateTlsCsr": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{
+			path: "/keys/tls/csr",
+			body: map[string]any{
+				"common_name":   "ns1.example.net",
+				"sans":          []string{"ns1.example.net"},
+				"key_algorithm": "ecdsa-p256",
+			},
+		}, nil
+	},
+	"cancelTlsCsr": func(ctx context.Context, r *runner, who *actor, _ int) (callSpec, error) {
+		canManage := who.ca.Role == contract.Administrator && !who.ca.TemporaryPassword &&
+			(who.ca.Credential == contract.SessionCredential || (who.ca.Credential == contract.TokenCredential && who.ca.ManageKeys))
+		if canManage {
+			_, _ = r.adminCall(ctx, http.MethodPost, "/keys/tls/csr", map[string]any{
+				"common_name":   "ns1.example.net",
+				"sans":          []string{"ns1.example.net"},
+				"key_algorithm": "ecdsa-p256",
+			}, "", nil)
+		}
+		return callSpec{path: "/keys/tls/csr"}, nil
+	},
+	"exportTlsKey": func(ctx context.Context, r *runner, who *actor, _ int) (callSpec, error) {
+		canExport := who.ca.Role == contract.Administrator && !who.ca.TemporaryPassword &&
+			((who.ca.Credential == contract.SessionCredential && who.ca.Reauthenticated) ||
+				(who.ca.Credential == contract.TokenCredential && who.ca.ExportPrivateKeys))
+		if canExport {
+			certPEM, keyPEM := rolesTestSelfSignedPair()
+			_, _ = r.adminCall(ctx, http.MethodPut, "/keys/tls/certificate", map[string]any{
+				"cert_pem": certPEM,
+				"key_pem":  keyPEM,
+			}, "", nil)
+		}
+		return callSpec{
+			path: "/keys/tls/export",
+			body: map[string]any{
+				"target":     "tls",
+				"format":     "pkcs8_encrypted_pem",
+				"passphrase": rolePassword,
+			},
+		}, nil
+	},
+	"renewAcmeCertificate": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/keys/tls/acme/renew"}, nil
+	},
+	"rollAcmeAccountKey": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/keys/tls/acme/roll-account-key"}, nil
+	},
+	"getSystemKeysStatus": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/keys/system"}, nil
+	},
+	"generateSystemSecret": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/keys/system/generate-secret"}, nil
+	},
+	"rotateMasterKey": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{
+			path: "/keys/system/rotate-master-key",
+			body: map[string]any{
+				"confirm": true,
+				"force":   true,
+			},
+		}, nil
 	},
 	"listTokens": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
 		return callSpec{path: "/tokens"}, nil
@@ -1835,7 +2192,16 @@ func (r *runner) runMatrix(ctx context.Context) error {
 				// GET /query-log/entries answers 409 log_unavailable after authorization succeeds.
 				queryLogUnavailable := (op.ID == "listQueries" || op.ID == "exportQueries") &&
 					res.status == http.StatusConflict && res.problem.Code == "log_unavailable"
-				if !standaloneNoPeer && !queryLogUnavailable {
+				// In environments without a configured TLS manager (such as the in-process roles unit test),
+				// server TLS operations answer 409 tls_not_configured after authorization/reauth succeeds.
+				tlsNotConfigured := (op.ID == "installTlsCertificate" || op.ID == "generateTlsCsr" ||
+					op.ID == "cancelTlsCsr" || op.ID == "exportTlsKey") &&
+					res.status == http.StatusConflict && res.problem.Code == "tls_not_configured"
+				// On servers without ACME enabled (the default in both in-process and Docker matrix tests),
+				// ACME operations answer 409 acme_not_configured after authorization succeeds.
+				acmeNotConfigured := (op.ID == "renewAcmeCertificate" || op.ID == "rollAcmeAccountKey") &&
+					res.status == http.StatusConflict && res.problem.Code == "acme_not_configured"
+				if !standaloneNoPeer && !queryLogUnavailable && !tlsNotConfigured && !acmeNotConfigured {
 					return fmt.Errorf("%s (%s %s) as %s: allowed operation got status %d code %q\nbody: %s",
 						op.ID, op.Method, op.Path, who.name, res.status, res.problem.Code, res.body)
 				}

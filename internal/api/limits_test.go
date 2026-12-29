@@ -53,6 +53,7 @@ func TestLimitOfTheBody(t *testing.T) {
 	x.addGroup("shared-group")
 	x.addTenant(auth.TenantInput{Slug: "shared-tenant", Name: "Shared Tenant"})
 	admin := x.signedIn("admin", true, false)
+	x.reauth(admin, newPassword)
 	found := 0
 	for _, r := range x.routes {
 		if r.body == 0 {
@@ -61,12 +62,16 @@ func TestLimitOfTheBody(t *testing.T) {
 		found++
 		limit := 1048576
 		switch r.path {
-		case "/session", "/me/password", "/tokens":
+		case "/session", "/session/reauthenticate", "/me/password", "/tokens",
+			"/zones/{zone}/dnssec/keys/{key}/export",
+			"/zones/{zone}/tsig-keys/{key}/rotate",
+			"/zones/{zone}/tsig-keys/{key}/export",
+			"/keys/tls/csr", "/keys/tls/export", "/keys/system/rotate-master-key":
 			limit = 32768
 		case "/tools/tlsa-from-pem":
 			limit = 131072
 		}
-		path := strings.NewReplacer("{zone}", "example.com", "{group}", "shared-group", "{tenant}", "shared-tenant", "{name}", "www", "{type}", "A", "{user}", "nobody", "{action}", "enable").Replace(r.path)
+		path := strings.NewReplacer("{zone}", "example.com", "{group}", "shared-group", "{tenant}", "shared-tenant", "{name}", "www", "{type}", "A", "{user}", "nobody", "{action}", "enable", "{key}", "0123456789abcdef").Replace(r.path)
 		for _, c := range []struct {
 			size    int
 			unknown bool

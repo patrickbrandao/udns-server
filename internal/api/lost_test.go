@@ -114,8 +114,14 @@ func TestPermissionInTheTurn(t *testing.T) {
 	written := 0
 	for _, o := range all.Operations {
 		// Without a credential there is nothing to lose: signing in and out write only in the memory.
+		// Operations that do not commit via store.Commit/ChangeDNSSEC/Restore (read-like exports, secret generation,
+		// reauthentication, node-local TLS/ACME, and master-key rotation) are tested separately in keys_test.go.
 		if o.Method == http.MethodGet || pending[o.ID] != "" || o.MinimumRole == contract.None ||
-			o.ID == "tlsaFromPEM" || o.ID == "resyncZone" || o.ID == "notifyZone" {
+			o.ID == "tlsaFromPEM" || o.ID == "resyncZone" || o.ID == "notifyZone" ||
+			o.ID == "reauthenticateSession" || o.ID == "exportDnssecKey" || o.ID == "exportTsigKey" ||
+			o.ID == "installTlsCertificate" || o.ID == "generateTlsCsr" || o.ID == "cancelTlsCsr" ||
+			o.ID == "exportTlsKey" || o.ID == "renewAcmeCertificate" || o.ID == "rollAcmeAccountKey" ||
+			o.ID == "generateSystemSecret" || o.ID == "rotateMasterKey" {
 			continue
 		}
 		written++
@@ -128,9 +134,16 @@ func TestPermissionInTheTurn(t *testing.T) {
 		asked := 0
 		for _, l := range losses {
 			want := l.want(o)
-			credential := contract.Actor{Credential: contract.SessionCredential, Role: contract.Role(l.role)}
+			credential := contract.Actor{
+				Credential:        contract.SessionCredential,
+				Role:              contract.Role(l.role),
+				Reauthenticated:   true,
+				ManageKeys:        o.ManageKeys,
+				ExportPrivateKeys: o.ExportPrivateKeys,
+			}
 			if l.token {
 				credential.Credential = contract.TokenCredential
+				credential.Reauthenticated = false
 			}
 			if _, code := o.Refusal(credential); want == "" || code != "" {
 				continue // it does not stop this operation, or could not even begin it
@@ -149,8 +162,15 @@ func TestPermissionInTheTurn(t *testing.T) {
 						x.permitGroup(lostAccount, "shared-group", auth.GroupViewer)
 					}
 					if l.token {
-						_, who.token = x.addToken(who.session, auth.NewToken{Name: "t", Scope: auth.Scope{Role: l.role, AllZones: true}})
+						_, who.token = x.addToken(who.session, auth.NewToken{Name: "t", Scope: auth.Scope{
+							Role:              l.role,
+							AllZones:          true,
+							ManageKeys:        o.ManageKeys,
+							ExportPrivateKeys: o.ExportPrivateKeys,
+						}})
 						who.session = ""
+					} else if o.ReauthRequired {
+						x.reauth(who.session, newPassword)
 					}
 					c := samples[o.ID](x, who, 1)
 					c.method, c.session, c.token, c.path = o.Method, who.session, who.token, c.path+query

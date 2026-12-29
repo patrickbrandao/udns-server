@@ -158,11 +158,13 @@ type server struct {
 	failures             chan serviceFailure
 	certificate          *cert.File    // nil without file-backed HTTPS
 	acme                 *cert.ACME    // nil without ACME HTTPS
-	certProvider         cert.Provider // certificate or acme; nil without HTTPS
+	certManager          *cert.Manager // unified managed/ACME/file TLS manager (specs/020)
+	certProvider         cert.Provider // active certificate provider for TLS listeners; nil without cert
 	certCheck            chan struct{} // asks watchCertificate to look now
 	sync                 *usync.Engine // nil in standalone mode without sync.group_secret
 	syncListener         net.Listener  // bound by initSync, handed to sync.Start in startSync
 	syncAddr             string
+	syncSecMu            sync.RWMutex
 	syncSecret           config.Secret
 	syncSecretPrev       config.Secret
 	firstCopyOnce        sync.Once
@@ -367,7 +369,7 @@ func (s *server) run(ctx context.Context) int {
 			ulog.String("config", s.cfg.Path), ulog.String("defaults", s.opts.Profile.String()),
 			ulog.String("dns", strings.Join(s.dnsAddrs, ",")), ulog.String("dot", strings.Join(s.dotAddrs, ",")),
 			ulog.String("doq", strings.Join(s.doqAddrs, ",")), ulog.Bool("doh", s.cfg.DoH.Enabled),
-			ulog.Bool("doh_http3", s.cfg.DoH.Enabled && s.cfg.DoH.HTTP3 && s.cfg.HTTPS.Enabled()),
+			ulog.Bool("doh_http3", s.cfg.DoH.Enabled && s.cfg.DoH.HTTP3 && s.address("https") != ""),
 			ulog.String("http", s.address("http")),
 			ulog.String("https", s.address("https")), ulog.String("sync", s.syncAddr),
 			ulog.String("metrics", s.metricsAddr), ulog.Int64("memory_limit_bytes", memory),

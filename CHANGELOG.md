@@ -5,6 +5,34 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+### Added
+
+- **Add F20 private key management HTTP API, 20 MCP key tools, managed TLS/system wiring, and OpenAPI contract (`internal/server/dnssec.go`, `internal/api/`, `internal/mcp/`, `internal/config/`, `cmd/udns-server/`, `openapi.yaml`, `test/roles/matrix.go`, `web/src/api/`, `docs/`):**
+  (1) extended `openapi.yaml` to 109 operations and 56 RFC 9457 problem codes (19 new routes: `POST /session/reauthenticate`,
+  `POST /zones/{zone}/dnssec/keys/import`, `POST /zones/{zone}/dnssec/keys/{key}/export`, `PUT /zones/{zone}/tsig-keys/{key}`,
+  `POST /zones/{zone}/tsig-keys/{key}/rotate`, `POST /zones/{zone}/tsig-keys/{key}/export`, `GET /keys`, `GET /keys/dnssec`,
+  `GET /keys/tsig`, `GET /keys/tls`, `PUT /keys/tls/certificate`, `POST /keys/tls/csr`, `DELETE /keys/tls/csr`,
+  `POST /keys/tls/export`, `POST /keys/tls/acme/renew`, `POST /keys/tls/acme/roll-account-key`, `GET /keys/system`,
+  `POST /keys/system/generate-secret`, and `POST /keys/system/rotate-master-key`; 6 new error codes: `reauth_required`,
+  `key_tag_collision`, `read_only_secret_source`, `tls_not_configured`, `acme_not_configured`, `no_pending_csr`; opt-in
+  token capabilities `manage_keys` and `export_private_keys` defaulting to `false`; `id`/`private_status` on DNSSEC keys
+  and `allow_transfer_eligible`/`private_status` + `secret`/`bind_conf` import on TSIG keys), regenerated
+  `internal/api/openapi.json`, `web/src/api/contract.ts`, and `web/src/api/problem-codes.json`, and updated
+  `internal/api` with strict `D-0053`/`D-0071` opt-in token gating, 5-minute session reauthentication, multi-tenant
+  isolation, `Cache-Control: no-store` + `Pragma: no-cache`, temporary secret buffer `clear()`, and `security` audit
+  logging with zero secret leakage;
+  (2) expanded the MCP server (`internal/mcp`) to 44 tools by adding all 20 F20 key management tools across DNSSEC, TSIG,
+  TLS/ACME, and local system keys, enforcing `mcp.key_management` (`disabled` | `lifecycle` default | `full`),
+  `DestructiveHint: true` with explicit `confirm_target`, opt-in token flags, and `security` audit logging;
+  (3) wired unified `*cert.Manager` across HTTPS, DoH (H1/H2/H3), DoT, DoQ, XoT, and XoQ in `cmd/udns-server` for
+  zero-drop managed/CSR/ACME/file hot-reload and persisted managed TLS auto-start (including DoT/DoQ config validation),
+  daily 30-day pending CSR cleanup, `SystemKeysProvider` (`backup.key` verifier fingerprint, `sync.group_secret` status,
+  24-hour backup recency), atomic `master.key` + `managed.key.enc` re-encryption, immediate `OnTSIGChange` cache refresh,
+  and `mcp.key_management` configuration;
+  (4) expanded `test/roles/matrix.go` to 100% live coverage across all 109 OpenAPI operations and 18 actors (including
+  reauthenticated sessions, un-reauthenticated `403 reauth_required` checks, and `manage_keys` / `export_private_keys`
+  tokens) and updated English documentation (`docs/api.md`, `docs/mcp.md`, `docs/dnssec.md`, `docs/acme.md`) (task `128`).
+
 ## [0.16.0] - 2026-12-29
 
 ### Added

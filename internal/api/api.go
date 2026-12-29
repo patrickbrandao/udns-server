@@ -9,6 +9,7 @@ package api
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"net/netip"
 	"slices"
 	"sync"
@@ -16,7 +17,9 @@ import (
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/cert"
 	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/dnssec"
 	"github.com/patrickbrandao/udns-server/internal/geoip"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/store"
@@ -35,6 +38,18 @@ func Contract() []byte { return contractJSON }
 type Store interface {
 	Item(ctx context.Context, k store.Key) (store.Item, error)
 	Items(ctx context.Context, q store.Query) ([]store.Item, error)
+	Private(ctx context.Context, k store.Key) (store.Private, error)
+	AllDNSSEC() []store.ZoneDNSSEC
+	DNSSECKeyPrivate(ctx context.Context, zone store.Key, keyID string) (store.DNSSECKey, store.Private, error)
+	MasterKeyStatus(ctx context.Context) (store.MasterKeyInfo, error)
+	RotateMasterKey(
+		ctx context.Context,
+		newKey []byte,
+		reencryptLocal func(
+			open func(purpose string, sealed []byte) ([]byte, error),
+			seal func(purpose string, plain []byte) ([]byte, error),
+		) (commit func() error, abort func(), err error),
+	) (store.MasterKeyInfo, error)
 	Received(ctx context.Context) (map[store.ServerID]uint64, error)
 	CountMissingPrivate(ctx context.Context) (items, reserved int, err error)
 	ServerID() store.ServerID
@@ -128,6 +143,57 @@ type CertStatus struct {
 	LastError      string
 }
 
+// ErrReadOnlySecretSource indicates an operational secret comes from an immutable external source
+// (such as an environment variable or read-only file) and cannot be updated via the API (specs/020 §5).
+var ErrReadOnlySecretSource = errors.New("secret source is read-only")
+
+// TLSKeyManager manages server TLS certificates, pending CSRs, ACME renewal/key roll,
+// controlled private key export, and master-key re-encryption (specs/020 §4).
+// *cert.Manager implements this interface directly.
+type TLSKeyManager interface {
+	Inspect() cert.TLSInspect
+	InstallCertificate(req cert.InstallCertRequest) (cert.TLSInspect, []string, error)
+	GenerateCSR(req cert.GenerateCSRRequest) (cert.CSRResult, error)
+	CancelCSR() error
+	ExportPrivateKey(target string, format dnssec.ExportFormat, passphrase []byte) ([]byte, error)
+	RenewACME(ctx context.Context) error
+	RollACMEAccountKey(ctx context.Context) (string, error)
+	PrepareMasterKeyReencrypt(
+		open func(purpose string, sealed []byte) ([]byte, error),
+		seal func(purpose string, plain []byte) ([]byte, error),
+	) (commit func() error, abort func(), err error)
+}
+
+// SystemBackupKeyInfo holds non-sensitive metadata for backup.key (specs/020 §5).
+type SystemBackupKeyInfo struct {
+	Configured  bool
+	Source      string // "none", "config", "env", "file"
+	Fingerprint string // 16 hex digits of SHA-256 verifier, never the raw key
+}
+
+// SystemGroupSecretInfo holds non-sensitive metadata for sync.group_secret (specs/020 §5).
+type SystemGroupSecretInfo struct {
+	Configured    bool
+	Source        string // "none", "config", "env", "file"
+	HasPrevious   bool
+	PeersCurrent  int
+	PeersPrevious int
+	Writable      bool
+}
+
+// SystemBackupRecency reports whether a recent encrypted backup exists before rotating master.key.
+type SystemBackupRecency struct {
+	Recent       bool
+	LastBackupAt *time.Time
+}
+
+// SystemKeysProvider supplies non-sensitive metadata for local operational keys and backup recency (specs/020 §5).
+type SystemKeysProvider interface {
+	BackupKeyInfo() SystemBackupKeyInfo
+	GroupSecretInfo() SystemGroupSecretInfo
+	RecentBackup(ctx context.Context) SystemBackupRecency
+}
+
 // Options of an API.
 type Options struct {
 	Store  Store
@@ -152,6 +218,12 @@ type Options struct {
 	DoH DoHResponder
 	// Transfers handles manual resync/notify and notify failure reporting (specs/019, D-0062).
 	Transfers TransferController
+	// TLSManager manages server TLS certificates, CSRs, ACME actions, and master-key local re-encryption (specs/020).
+	TLSManager TLSKeyManager
+	// SystemKeys reports non-sensitive status for backup.key, sync.group_secret, and recent backups (specs/020).
+	SystemKeys SystemKeysProvider
+	// OnTSIGChange is called after TSIG keys are created, updated, rotated, or deleted so in-memory caches refresh immediately (D-0067).
+	OnTSIGChange func(context.Context)
 	// OnSwitchChange is called after a local switch (query_log or debug) is updated via PUT /query-log or PUT /debug.
 	OnSwitchChange func(store.SwitchName, store.SwitchState)
 	// BeforeListAccess is called before GET /access-log reads from Store so sibling handlers (such as MCP)

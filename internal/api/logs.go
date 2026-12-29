@@ -1139,11 +1139,15 @@ func isSensitiveDebugRoute(r *request) bool {
 	if r.route == nil {
 		return true
 	}
-	switch r.route.path {
-	case "/session", "/me", "/me/password", "/users", "/users/{user}", "/tokens", "/tokens/{token}",
-		"/tools/tlsa-from-pem",
-		"/zones/{zone}/tsig-keys", "/zones/{zone}/tsig-keys/{key}",
-		"/zones/{zone}/dnssec", "/zones/{zone}/dnssec/{action}":
+	p := r.route.path
+	if p == "/keys" || strings.HasPrefix(p, "/keys/") ||
+		strings.HasPrefix(p, "/zones/{zone}/tsig-keys") ||
+		strings.HasPrefix(p, "/zones/{zone}/dnssec") {
+		return true
+	}
+	switch p {
+	case "/session", "/session/reauthenticate", "/me", "/me/password", "/users", "/users/{user}", "/tokens", "/tokens/{token}",
+		"/tools/tlsa-from-pem":
 		return true
 	default:
 		return false

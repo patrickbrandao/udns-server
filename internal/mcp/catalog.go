@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/config"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
@@ -26,22 +27,36 @@ type Tool struct {
 	Annotations ToolAnnotations `json:"annotations"`
 }
 
+type keyPolicy uint8
+
+const (
+	keyPolicyNone keyPolicy = iota
+	keyPolicyRead
+	keyPolicyLifecycle
+	keyPolicyExport
+)
+
 type toolSpec struct {
-	def                Tool
-	minRole            auth.Role
-	minGroupRole       auth.GroupRole
-	globalAdmin        bool // requires auth.ManageServer (all-zones administrator token)
-	tenantAdminAllowed bool // usable by globalAdmin or tenant_admin (specs/022 §2)
-	acmeAllowed        bool // usable by an acme_only or rules-restricted token
-	viewsRuleAllowed   bool // usable by a rules-restricted token that also has explicit views
-	requiresZone       bool // tool targets a single zone (requires at least one accessible zone in tools/list unless globalAdmin)
-	requiresGroupBind  bool // tool attaches/detaches groups on zones (requires ManageGroupsBinding capability)
-	write              bool
-	run                func(s *Server, r *request, args jsontext.Value) (any, error)
+	def                  Tool
+	minRole              auth.Role
+	minGroupRole         auth.GroupRole
+	globalAdmin          bool // requires auth.ManageServer (all-zones administrator token)
+	tenantAdminAllowed   bool // usable by globalAdmin or tenant_admin (specs/022 §2)
+	acmeAllowed          bool // usable by an acme_only or rules-restricted token
+	viewsRuleAllowed     bool // usable by a rules-restricted token that also has explicit views
+	requiresZone         bool // tool targets a single zone (requires at least one accessible zone in tools/list unless globalAdmin)
+	requiresGroupBind    bool // tool attaches/detaches groups on zones (requires ManageGroupsBinding capability)
+	requiresDNSSECManage bool // requires ManageDNSSEC capability on at least one zone (or globalAdmin)
+	requiresTSIGRead     bool // requires ReadTSIGKeys on at least one zone (or globalAdmin)
+	requiresTSIGManage   bool // requires ManageTSIG capability on at least one zone (or globalAdmin)
+	keyPolicy            keyPolicy
+	write                bool
+	noCache              bool // sets Pragma: no-cache in addition to Cache-Control: no-store
+	run                  func(s *Server, r *request, args jsontext.Value) (any, error)
 }
 
-// catalog holds the 24 tools defined in specs/012, specs/021, specs/022, D-0055, D-0069, and D-0070.
-// Accounts, passwords, tokens, permissions, TSIG keys, and DNSSEC key changes are strictly excluded (specs/012:36-37).
+// catalog holds the 44 tools defined in specs/012, specs/020, specs/021, specs/022, D-0055, D-0069, D-0070, and D-0071.
+// Accounts, passwords, tokens, and permissions remain strictly excluded from MCP (specs/012:36-37).
 var catalog = []toolSpec{
 	{
 		def: Tool{
@@ -808,6 +823,600 @@ var catalog = []toolSpec{
 		write:        true,
 		run:          (*Server).toolRestoreGroup,
 	},
+	// --- Private key management tools (F20, specs/020, D-0071) -----------------------------------------
+	{
+		def: Tool{
+			Name:        "list_dnssec_keys",
+			Description: "List public DNSSEC key metadata (key_tag, algorithm, role, ds_state, DS records, DNSKEY, private_status) across visible zones. Never returns private keys.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"zone":   map[string]any{"type": "string", "description": "Optional exact DNS zone name filter."},
+					"cursor": map[string]any{"type": "string", "description": "Opaque pagination cursor."},
+					"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum number of keys to return (default 100)."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "List DNSSEC keys",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:      auth.Viewer,
+		requiresZone: true,
+		keyPolicy:    keyPolicyRead,
+		run:          (*Server).toolListDNSSECKeys,
+	},
+	{
+		def: Tool{
+			Name:        "manage_dnssec",
+			Description: "Execute a DNSSEC lifecycle action on a primary zone (enable, confirm-ds, roll-key, cancel, disable, confirm-ds-removed, set-denial). Requires manage_keys token capability, optimistic version, and confirm_target matching the zone name.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone", "action", "version", "confirm_target"},
+				"properties": map[string]any{
+					"zone":           map[string]any{"type": "string", "description": "Complete primary DNS zone name."},
+					"action":         map[string]any{"type": "string", "enum": []string{"enable", "confirm-ds", "roll-key", "cancel", "disable", "confirm-ds-removed", "set-denial"}},
+					"version":        map[string]any{"type": "string", "description": "Current DNSSEC state version read from get_dnssec."},
+					"confirm_target": map[string]any{"type": "string", "description": "Explicit confirmation matching the exact zone name."},
+					"denial":         map[string]any{"type": "string", "enum": []string{"nsec3", "nsec"}, "description": "Authenticated denial mode (enable or set-denial only)."},
+					"algorithm":      map[string]any{"type": "integer", "enum": []int{8, 10, 13, 14, 15, 16}, "description": "DNSSEC algorithm number (enable or roll-key only)."},
+					"key_bits":       map[string]any{"type": "integer", "enum": []int{2048, 3072, 4096}, "description": "RSA key size in bits for algorithms 8 or 10 (enable or roll-key only)."},
+					"ds_ttl":         map[string]any{"type": "integer", "minimum": 1, "maximum": 2592000, "description": "DS TTL at registrar in seconds (confirm-ds or confirm-ds-removed only)."},
+					"lost_private":   map[string]any{"type": "boolean", "description": "Acknowledge permanently lost private key during recovery (confirm-ds or confirm-ds-removed only)."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Manage DNSSEC lifecycle",
+				ReadOnlyHint:    false,
+				DestructiveHint: true,
+				IdempotentHint:  false,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:              auth.ZoneAdmin,
+		requiresZone:         true,
+		requiresDNSSECManage: true,
+		keyPolicy:            keyPolicyLifecycle,
+		write:                true,
+		run:                  (*Server).toolManageDNSSEC,
+	},
+	{
+		def: Tool{
+			Name:        "import_dnssec_key",
+			Description: "Import an existing DNSSEC private key (PEM PKCS#8/encrypted PKCS#8/SEC1/PKCS#1 or BIND v1.3) into a primary zone for initial migration or rollover. Requires manage_keys token capability and confirm_target matching the zone name.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone", "private_key", "version", "confirm_target"},
+				"properties": map[string]any{
+					"zone":                 map[string]any{"type": "string", "description": "Complete primary DNS zone name."},
+					"private_key":          map[string]any{"type": "string", "minLength": 1, "maxLength": 65536, "description": "Private key payload in PEM or BIND v1.3 format."},
+					"public_key":           map[string]any{"type": []string{"string", "null"}, "maxLength": 8192, "description": "Optional BIND .key record or DNSKEY RDATA to cross-check."},
+					"passphrase":           map[string]any{"type": []string{"string", "null"}, "maxLength": 1024, "description": "Optional passphrase for encrypted PKCS#8 PEM."},
+					"algorithm":            map[string]any{"type": []string{"integer", "null"}, "enum": []any{8, 10, 13, 14, 15, 16, nil}, "description": "Explicit DNSSEC algorithm (required as 8 or 10 for RSA PEM keys)."},
+					"mode":                 map[string]any{"type": "string", "enum": []string{"import", "roll_import"}, "description": "Import mode: import (initial migration, default) or roll_import (incoming rollover key)."},
+					"ds_already_published": map[string]any{"type": "boolean", "description": "With mode=import, mark DS as already published at registrar to enter active state directly."},
+					"denial":               map[string]any{"type": "string", "enum": []string{"nsec3", "nsec"}, "description": "Authenticated denial mode for mode=import (default nsec3)."},
+					"version":              map[string]any{"type": "string", "description": "Current DNSSEC state version read from get_dnssec."},
+					"confirm_target":       map[string]any{"type": "string", "description": "Explicit confirmation matching the exact zone name."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Import DNSSEC private key",
+				ReadOnlyHint:    false,
+				DestructiveHint: true,
+				IdempotentHint:  false,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:              auth.ZoneAdmin,
+		requiresZone:         true,
+		requiresDNSSECManage: true,
+		keyPolicy:            keyPolicyLifecycle,
+		write:                true,
+		run:                  (*Server).toolImportDNSSECKey,
+	},
+	{
+		def: Tool{
+			Name:        "export_dnssec_key",
+			Description: "Export a DNSSEC private key in encrypted PKCS#8 PEM (default), unencrypted PKCS#8 PEM, or BIND v1.3 format. Requires mcp.key_management=full, export_private_keys token capability, and confirm_target matching the zone name.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone", "key_id", "confirm_target"},
+				"properties": map[string]any{
+					"zone":           map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"key_id":         map[string]any{"type": "string", "description": "DNSSEC key ID from get_dnssec or list_dnssec_keys."},
+					"format":         map[string]any{"type": "string", "enum": []string{"pkcs8_encrypted_pem", "pkcs8_pem", "bind_private"}, "description": "Export format (default pkcs8_encrypted_pem)."},
+					"passphrase":     map[string]any{"type": []string{"string", "null"}, "maxLength": 1024, "description": "Passphrase (>= 12 chars), required when format is pkcs8_encrypted_pem."},
+					"confirm_target": map[string]any{"type": "string", "description": "Explicit confirmation matching the exact zone name."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Export DNSSEC private key",
+				ReadOnlyHint:    true,
+				DestructiveHint: true,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:              auth.ZoneAdmin,
+		requiresZone:         true,
+		requiresDNSSECManage: true,
+		keyPolicy:            keyPolicyExport,
+		noCache:              true,
+		run:                  (*Server).toolExportDNSSECKey,
+	},
+	{
+		def: Tool{
+			Name:        "list_tsig_keys",
+			Description: "List TSIG key metadata across zones where the token has TSIG access (or a specific zone). Never returns secrets.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"zone":   map[string]any{"type": "string", "description": "Optional exact DNS zone name filter."},
+					"cursor": map[string]any{"type": "string", "description": "Opaque pagination cursor."},
+					"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum number of TSIG keys to return (default 100)."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "List TSIG keys",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:          auth.Editor,
+		requiresZone:     true,
+		requiresTSIGRead: true,
+		keyPolicy:        keyPolicyRead,
+		run:              (*Server).toolListTSIGKeys,
+	},
+	{
+		def: Tool{
+			Name:        "create_tsig_key",
+			Description: "Create a new TSIG key with a randomly generated cryptographic secret. Requires manage_keys token capability and confirm_target matching the zone name.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone", "name", "algorithm", "confirm_target"},
+				"properties": map[string]any{
+					"zone":           map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"name":           map[string]any{"type": "string", "minLength": 1, "maxLength": 63, "description": "DNS label of the TSIG key."},
+					"algorithm":      map[string]any{"type": "string", "enum": []string{"hmac-sha256", "hmac-sha512"}},
+					"acme_only":      map[string]any{"type": "boolean", "description": "Restrict key to ACME DNS-01 _acme-challenge TXT updates (default false)."},
+					"acme_name":      map[string]any{"type": []string{"string", "null"}, "description": "Optional ACME domain restriction inside the zone (requires acme_only=true)."},
+					"rules":          map[string]any{"type": []string{"array", "null"}, "maxItems": 64, "description": "Optional granular DNS UPDATE rules (mutually exclusive with acme_only=true)."},
+					"expires_at":     map[string]any{"type": []string{"string", "null"}, "description": "Optional UTC RFC 3339 expiration timestamp."},
+					"confirm_target": map[string]any{"type": "string", "description": "Explicit confirmation matching the exact zone name."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Create TSIG key",
+				ReadOnlyHint:    false,
+				DestructiveHint: true,
+				IdempotentHint:  false,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:            auth.Editor,
+		requiresZone:       true,
+		requiresTSIGManage: true,
+		keyPolicy:          keyPolicyLifecycle,
+		write:              true,
+		noCache:            true,
+		run:                (*Server).toolCreateTSIGKey,
+	},
+	{
+		def: Tool{
+			Name:        "import_tsig_key",
+			Description: "Import an existing TSIG key from a Base64 secret (with name and algorithm) or a BIND key stanza (bind_conf), enforcing RFC 8945 minimum secret sizes. Requires manage_keys token capability and confirm_target matching the zone name.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone", "confirm_target"},
+				"properties": map[string]any{
+					"zone":           map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"name":           map[string]any{"type": "string", "minLength": 1, "maxLength": 63, "description": "Key DNS label (required with secret; optional cross-check with bind_conf)."},
+					"algorithm":      map[string]any{"type": "string", "enum": []string{"hmac-sha256", "hmac-sha512"}, "description": "TSIG algorithm (required with secret; optional cross-check with bind_conf)."},
+					"secret":         map[string]any{"type": []string{"string", "null"}, "maxLength": 2048, "description": "Base64 TSIG secret (mutually exclusive with bind_conf)."},
+					"bind_conf":      map[string]any{"type": []string{"string", "null"}, "maxLength": 8192, "description": "BIND key configuration stanza (mutually exclusive with secret)."},
+					"acme_only":      map[string]any{"type": "boolean", "description": "Restrict key to ACME DNS-01 updates (default false)."},
+					"acme_name":      map[string]any{"type": []string{"string", "null"}, "description": "Optional ACME domain restriction inside the zone."},
+					"rules":          map[string]any{"type": []string{"array", "null"}, "maxItems": 64, "description": "Optional granular DNS UPDATE rules."},
+					"expires_at":     map[string]any{"type": []string{"string", "null"}, "description": "Optional UTC RFC 3339 expiration timestamp."},
+					"confirm_target": map[string]any{"type": "string", "description": "Explicit confirmation matching the exact zone name."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Import TSIG key",
+				ReadOnlyHint:    false,
+				DestructiveHint: true,
+				IdempotentHint:  false,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:            auth.Editor,
+		requiresZone:       true,
+		requiresTSIGManage: true,
+		keyPolicy:          keyPolicyLifecycle,
+		write:              true,
+		noCache:            true,
+		run:                (*Server).toolImportTSIGKey,
+	},
+	{
+		def: Tool{
+			Name:        "update_tsig_key",
+			Description: "Update scope (acme_only, acme_name, rules) and expiration of an existing TSIG key with optimistic version checking and immediate cache refresh. Requires manage_keys token capability and confirm_target matching key_id.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone", "key_id", "version", "acme_only", "confirm_target"},
+				"properties": map[string]any{
+					"zone":           map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"key_id":         map[string]any{"type": "string", "description": "TSIG key ID."},
+					"version":        map[string]any{"type": "string", "description": "Current version read from list_tsig_keys."},
+					"acme_only":      map[string]any{"type": "boolean"},
+					"acme_name":      map[string]any{"type": []string{"string", "null"}},
+					"rules":          map[string]any{"type": []string{"array", "null"}, "maxItems": 64},
+					"expires_at":     map[string]any{"type": []string{"string", "null"}},
+					"confirm_target": map[string]any{"type": "string", "description": "Explicit confirmation matching key_id."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Update TSIG key scope",
+				ReadOnlyHint:    false,
+				DestructiveHint: true,
+				IdempotentHint:  false,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:            auth.Editor,
+		requiresZone:       true,
+		requiresTSIGManage: true,
+		keyPolicy:          keyPolicyLifecycle,
+		write:              true,
+		run:                (*Server).toolUpdateTSIGKey,
+	},
+	{
+		def: Tool{
+			Name:        "rotate_tsig_key",
+			Description: "Atomically rotate a TSIG key secret (generating a fresh random secret or importing secret/bind_conf) and refresh in-memory TSIG caches. Requires manage_keys token capability and confirm_target matching key_id.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone", "key_id", "version", "confirm_target"},
+				"properties": map[string]any{
+					"zone":           map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"key_id":         map[string]any{"type": "string", "description": "TSIG key ID."},
+					"version":        map[string]any{"type": "string", "description": "Current version read from list_tsig_keys."},
+					"secret":         map[string]any{"type": []string{"string", "null"}, "maxLength": 2048, "description": "Optional Base64 secret to import (omit or null to generate a random secret)."},
+					"bind_conf":      map[string]any{"type": []string{"string", "null"}, "maxLength": 8192, "description": "Optional BIND key stanza to import (mutually exclusive with secret)."},
+					"confirm_target": map[string]any{"type": "string", "description": "Explicit confirmation matching key_id."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Rotate TSIG key secret",
+				ReadOnlyHint:    false,
+				DestructiveHint: true,
+				IdempotentHint:  false,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:            auth.Editor,
+		requiresZone:       true,
+		requiresTSIGManage: true,
+		keyPolicy:          keyPolicyLifecycle,
+		write:              true,
+		noCache:            true,
+		run:                (*Server).toolRotateTSIGKey,
+	},
+	{
+		def: Tool{
+			Name:        "delete_tsig_key",
+			Description: "Revoke and permanently delete a TSIG key with optimistic version checking. Requires manage_keys token capability and confirm_target matching key_id.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone", "key_id", "version", "confirm_target"},
+				"properties": map[string]any{
+					"zone":           map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"key_id":         map[string]any{"type": "string", "description": "TSIG key ID to delete."},
+					"version":        map[string]any{"type": "string", "description": "Current version read from list_tsig_keys."},
+					"confirm_target": map[string]any{"type": "string", "description": "Explicit confirmation matching key_id."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Delete TSIG key",
+				ReadOnlyHint:    false,
+				DestructiveHint: true,
+				IdempotentHint:  false,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:            auth.Editor,
+		requiresZone:       true,
+		requiresTSIGManage: true,
+		keyPolicy:          keyPolicyLifecycle,
+		write:              true,
+		run:                (*Server).toolDeleteTSIGKey,
+	},
+	{
+		def: Tool{
+			Name:        "export_tsig_key",
+			Description: "Export a TSIG key secret in base64 or BIND configuration (bind_conf) format. Requires mcp.key_management=full, export_private_keys token capability, and confirm_target matching key_id.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone", "key_id", "confirm_target"},
+				"properties": map[string]any{
+					"zone":           map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"key_id":         map[string]any{"type": "string", "description": "TSIG key ID to export."},
+					"format":         map[string]any{"type": "string", "enum": []string{"base64", "bind_conf"}, "description": "Export format (default base64)."},
+					"confirm_target": map[string]any{"type": "string", "description": "Explicit confirmation matching key_id."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Export TSIG key secret",
+				ReadOnlyHint:    true,
+				DestructiveHint: true,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:            auth.Editor,
+		requiresZone:       true,
+		requiresTSIGManage: true,
+		keyPolicy:          keyPolicyExport,
+		noCache:            true,
+		run:                (*Server).toolExportTSIGKey,
+	},
+	{
+		def: Tool{
+			Name:        "get_tls_status",
+			Description: "Inspect this server's active TLS certificate, public chain, SHA-256 fingerprint, pending CSR, and ACME account status. Requires an unrestricted global administrator token.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"properties":           map[string]any{},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Get server TLS status",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:     auth.Administrator,
+		globalAdmin: true,
+		keyPolicy:   keyPolicyRead,
+		run:         (*Server).toolGetTLSStatus,
+	},
+	{
+		def: Tool{
+			Name:        "install_tls_certificate",
+			Description: "Install a managed TLS certificate chain and private key PEM (or complete the server's pending CSR) with zero-drop hot-reload. Requires an unrestricted global administrator token with manage_keys=true and confirm_target=\"tls\".",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"cert_pem", "confirm_target"},
+				"properties": map[string]any{
+					"cert_pem":       map[string]any{"type": "string", "minLength": 1, "maxLength": 524288, "description": "Leaf certificate PEM followed by intermediate CA certificates."},
+					"key_pem":        map[string]any{"type": []string{"string", "null"}, "maxLength": 65536, "description": "Private key PEM (omit or set complete_csr=true to match pending CSR key)."},
+					"passphrase":     map[string]any{"type": []string{"string", "null"}, "maxLength": 1024, "description": "Optional passphrase for encrypted PKCS#8 private key PEM."},
+					"complete_csr":   map[string]any{"type": "boolean", "description": "Complete the pending CSR using cert_pem."},
+					"allow_expired":  map[string]any{"type": "boolean", "description": "Allow installing an already-expired certificate."},
+					"confirm_target": map[string]any{"type": "string", "description": "Explicit confirmation, must equal \"tls\"."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Install managed TLS certificate",
+				ReadOnlyHint:    false,
+				DestructiveHint: true,
+				IdempotentHint:  false,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:     auth.Administrator,
+		globalAdmin: true,
+		keyPolicy:   keyPolicyLifecycle,
+		write:       true,
+		run:         (*Server).toolInstallTLSCertificate,
+	},
+	{
+		def: Tool{
+			Name:        "generate_tls_csr",
+			Description: "Generate a local TLS private key sealed under master.key and return a PKCS#10 CSR PEM. Requires an unrestricted global administrator token with manage_keys=true and confirm_target=\"tls\".",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"confirm_target"},
+				"properties": map[string]any{
+					"common_name":    map[string]any{"type": []string{"string", "null"}, "maxLength": 255},
+					"sans":           map[string]any{"type": []string{"array", "null"}, "maxItems": 100, "items": map[string]any{"type": "string"}},
+					"key_algorithm":  map[string]any{"type": "string", "enum": []string{"ecdsa-p256", "ecdsa-p384", "ed25519", "rsa-2048", "rsa-3072", "rsa-4096"}},
+					"confirm_target": map[string]any{"type": "string", "description": "Explicit confirmation, must equal \"tls\"."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Generate TLS CSR",
+				ReadOnlyHint:    false,
+				DestructiveHint: true,
+				IdempotentHint:  false,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:     auth.Administrator,
+		globalAdmin: true,
+		keyPolicy:   keyPolicyLifecycle,
+		write:       true,
+		run:         (*Server).toolGenerateTLSCSR,
+	},
+	{
+		def: Tool{
+			Name:        "export_tls_key",
+			Description: "Export the server TLS certificate private key (target=\"tls\") or ACME account private key (target=\"acme\"). Requires mcp.key_management=full, unrestricted global administrator token with export_private_keys=true, and confirm_target matching target.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"target", "confirm_target"},
+				"properties": map[string]any{
+					"target":         map[string]any{"type": "string", "enum": []string{"tls", "acme"}},
+					"format":         map[string]any{"type": "string", "enum": []string{"pkcs8_encrypted_pem", "pkcs8_pem"}, "description": "Export format (default pkcs8_encrypted_pem)."},
+					"passphrase":     map[string]any{"type": []string{"string", "null"}, "maxLength": 1024, "description": "Passphrase (>= 12 chars), required when format is pkcs8_encrypted_pem."},
+					"confirm_target": map[string]any{"type": "string", "description": "Explicit confirmation matching target (\"tls\" or \"acme\")."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Export server TLS or ACME key",
+				ReadOnlyHint:    true,
+				DestructiveHint: true,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:     auth.Administrator,
+		globalAdmin: true,
+		keyPolicy:   keyPolicyExport,
+		noCache:     true,
+		run:         (*Server).toolExportTLSKey,
+	},
+	{
+		def: Tool{
+			Name:        "renew_acme_certificate",
+			Description: "Trigger immediate ACME certificate issuance or renewal. Requires an unrestricted global administrator token with manage_keys=true and confirm_target=\"acme\".",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"confirm_target"},
+				"properties": map[string]any{
+					"confirm_target": map[string]any{"type": "string", "description": "Explicit confirmation, must equal \"acme\"."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Renew ACME certificate",
+				ReadOnlyHint:    false,
+				DestructiveHint: true,
+				IdempotentHint:  false,
+				OpenWorldHint:   true,
+			},
+		},
+		minRole:     auth.Administrator,
+		globalAdmin: true,
+		keyPolicy:   keyPolicyLifecycle,
+		write:       true,
+		run:         (*Server).toolRenewACMECertificate,
+	},
+	{
+		def: Tool{
+			Name:        "roll_acme_account_key",
+			Description: "Rotate the ACME account private key via RFC 8555 keyChange. Requires an unrestricted global administrator token with manage_keys=true and confirm_target=\"acme\".",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"confirm_target"},
+				"properties": map[string]any{
+					"confirm_target": map[string]any{"type": "string", "description": "Explicit confirmation, must equal \"acme\"."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Roll ACME account key",
+				ReadOnlyHint:    false,
+				DestructiveHint: true,
+				IdempotentHint:  false,
+				OpenWorldHint:   true,
+			},
+		},
+		minRole:     auth.Administrator,
+		globalAdmin: true,
+		keyPolicy:   keyPolicyLifecycle,
+		write:       true,
+		run:         (*Server).toolRollACMEAccountKey,
+	},
+	{
+		def: Tool{
+			Name:        "get_system_keys_status",
+			Description: "Inspect non-sensitive status and verifier fingerprints for master.key, backup.key, and sync.group_secret. Requires an unrestricted global administrator token.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"properties":           map[string]any{},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Get system keys status",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:     auth.Administrator,
+		globalAdmin: true,
+		keyPolicy:   keyPolicyRead,
+		run:         (*Server).toolGetSystemKeysStatus,
+	},
+	{
+		def: Tool{
+			Name:        "generate_secret",
+			Description: "Generate a cryptographically random 32-byte operational secret returned once in hex and base64. Requires an unrestricted global administrator token with manage_keys=true and confirm_target=\"system\".",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"confirm_target"},
+				"properties": map[string]any{
+					"confirm_target": map[string]any{"type": "string", "description": "Explicit confirmation, must equal \"system\"."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Generate operational secret",
+				ReadOnlyHint:    true,
+				DestructiveHint: true,
+				IdempotentHint:  false,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:     auth.Administrator,
+		globalAdmin: true,
+		keyPolicy:   keyPolicyLifecycle,
+		noCache:     true,
+		run:         (*Server).toolGenerateSecret,
+	},
+	{
+		def: Tool{
+			Name:        "rotate_master_key",
+			Description: "Atomically rotate this server's local master.key and re-encrypt all stored database and local TLS secrets. Requires an unrestricted global administrator token with manage_keys=true and confirm_target=\"master.key\".",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"confirm_target"},
+				"properties": map[string]any{
+					"new_key":        map[string]any{"type": []string{"string", "null"}, "minLength": 64, "maxLength": 64, "description": "Optional 64-hex-digit replacement master key; omit or null to generate randomly."},
+					"force":          map[string]any{"type": "boolean", "description": "Proceed even if no recent backup (within 24 hours) is found."},
+					"confirm_target": map[string]any{"type": "string", "description": "Explicit confirmation, must equal \"master.key\"."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Rotate local master key",
+				ReadOnlyHint:    false,
+				DestructiveHint: true,
+				IdempotentHint:  false,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:     auth.Administrator,
+		globalAdmin: true,
+		keyPolicy:   keyPolicyLifecycle,
+		write:       true,
+		run:         (*Server).toolRotateMasterKey,
+	},
 }
 
 func toolByName(name string) (toolSpec, bool) {
@@ -843,10 +1452,16 @@ func (s *Server) allowedTools(r *request) ([]Tool, error) {
 	var maxRole auth.Role
 	var maxGroupRole auth.GroupRole
 	anyCanBindGroup := false
+	anyCanManageDNSSEC := false
+	anyCanReadTSIG := false
+	anyCanManageTSIG := false
 	if globalAdmin {
 		maxRole = auth.Administrator
 		maxGroupRole = auth.GroupAdmin
 		anyCanBindGroup = true
+		anyCanManageDNSSEC = true
+		anyCanReadTSIG = true
+		anyCanManageTSIG = true
 	} else {
 		for _, z := range s.Store.ZoneInfos() {
 			role, err := r.caller.Role(r, z.Zone)
@@ -870,6 +1485,19 @@ func (s *Server) allowedTools(r *request) ([]Tool, error) {
 			}
 			if !visible {
 				continue
+			}
+			if defRole != "" {
+				if caps.ManageDNSSEC {
+					anyCanManageDNSSEC = true
+				}
+				if defRole.AtLeast(auth.Editor) && caps.ManageTSIG {
+					anyCanManageTSIG = true
+				}
+				if !anyCanReadTSIG {
+					if r.caller.Check(r, auth.Request{Action: auth.ReadTSIGKeys, Zone: z.Zone}) == nil {
+						anyCanReadTSIG = true
+					}
+				}
 			}
 			if !anyCanBindGroup {
 				if caps.ManageGroupsBinding && defRole.AtLeast(auth.Editor) {
@@ -917,6 +1545,9 @@ func (s *Server) allowedTools(r *request) ([]Tool, error) {
 		if r.identity.HasRules && !t.acmeAllowed && (!r.identity.HasViews || !t.viewsRuleAllowed) {
 			continue
 		}
+		if !s.keyToolAllowedByPolicy(r, t.keyPolicy) {
+			continue
+		}
 		if r.identity.NoRecordGroups && (t.minGroupRole != "" || t.def.Name == "create_record_group") {
 			continue
 		}
@@ -949,9 +1580,32 @@ func (s *Server) allowedTools(r *request) ([]Tool, error) {
 		if t.requiresGroupBind && !globalAdmin && !anyCanBindGroup {
 			continue
 		}
+		if t.requiresDNSSECManage && !globalAdmin && !anyCanManageDNSSEC {
+			continue
+		}
+		if t.requiresTSIGRead && !globalAdmin && !anyCanReadTSIG {
+			continue
+		}
+		if t.requiresTSIGManage && !globalAdmin && !anyCanManageTSIG {
+			continue
+		}
 		out = append(out, t.def)
 	}
 	return out, nil
+}
+
+func (s *Server) keyToolAllowedByPolicy(r *request, policy keyPolicy) bool {
+	mode := s.keyManagementPolicy()
+	switch policy {
+	case keyPolicyNone, keyPolicyRead:
+		return true
+	case keyPolicyLifecycle:
+		return mode != config.MCPKeyManagementDisabled && r.identity.ManageKeys && !r.identity.HasViews
+	case keyPolicyExport:
+		return mode == config.MCPKeyManagementFull && r.identity.ExportPrivateKeys && !r.identity.HasViews
+	default:
+		return false
+	}
 }
 
 func (s *Server) runTool(r *request, spec toolSpec, args jsontext.Value) (any, error) {
@@ -960,6 +1614,19 @@ func (s *Server) runTool(r *request, spec toolSpec, args jsontext.Value) (any, e
 	}
 	if r.identity.HasRules && !spec.acmeAllowed && (!r.identity.HasViews || !spec.viewsRuleAllowed) {
 		return nil, newProblem("forbidden", "A token restricted by granular rules cannot perform this operation.")
+	}
+	if !s.keyToolAllowedByPolicy(r, spec.keyPolicy) {
+		switch spec.keyPolicy {
+		case keyPolicyExport:
+			return nil, newProblem("forbidden", "Private key export via MCP requires mcp.key_management = full and a token with export_private_keys = true.")
+		case keyPolicyLifecycle:
+			if s.keyManagementPolicy() == config.MCPKeyManagementDisabled {
+				return nil, newProblem("forbidden", "Key management via MCP is disabled by server configuration.")
+			}
+			return nil, newProblem("forbidden", "This token does not have manage_keys enabled.")
+		default:
+			return nil, newProblem("forbidden", "Your token does not allow this key operation.")
+		}
 	}
 	if spec.globalAdmin {
 		if err := r.caller.Check(r, auth.Request{Action: auth.ManageServer}); err != nil {
