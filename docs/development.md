@@ -109,7 +109,7 @@ The `web-*` steps run only when `web/package.json` exists. The npm dependencies 
 | `sync` | Runs 5 real servers behind a TCP latency/partition proxy (100 ms simulated latency, 99% <= 1 s propagation), chaos with partitions, `SIGKILL` and full snapshot recovery, slow-peer isolation, zero-downtime `SIGHUP` secret rotation on 3 servers, minor version compatibility and D-0012 channel security proofs ([below](#synchronization-chaos-and-acme-dns-01)) |
 | `acme` | Runs a 2-node synchronized group and Pebble ACME CA querying `ns2` while two independent clients (Certbot via HTTP API `acme_only` token and `lego` via RFC 2136 DNS UPDATE + `acme_only` TSIG) issue verified certificates via `ns1`, plus negative scope/replay/clock/MAC tests ([below](#synchronization-chaos-and-acme-dns-01)) |
 | `backup` | Runs VersityGW (S3), Pebble ACME CA and `udns-server` containers to verify local+S3 encrypted backups, tamper/wrong-key zero-write rejection, full `--new-group` restoration without old `master.key` (same DS records + empty 2nd node sync), `--zone` restoration, and self-ACME HTTPS via HTTP-01 and TLS-ALPN-01 ([below](#backup-mcp-and-retention-e2e)) |
-| `mcp` | Runs an independent Streamable HTTP JSON-RPC 2.0 MCP client against `udns-server` across all 3 `mcp.key_management` modes (`disabled`, `lifecycle`, `full`) verifying auth/transport refusals, all 44 tools (24 core/view/record-group tools + 20 F20 private-key tools) with `origin="mcp"`, prompt-injection TXT isolation, and the full role + key-capability matrix ([below](#backup-mcp-and-retention-e2e)) |
+| `mcp` | Runs an independent Streamable HTTP JSON-RPC 2.0 MCP client against `udns-server` across all 3 `mcp.key_management` modes (`disabled`, `lifecycle`, `full`) verifying auth/transport refusals, all 49 tools (24 core/view/record-group tools + 20 F20 private-key tools + 5 F21 `$GENERATE` tools) with `origin="mcp"`, prompt-injection TXT isolation, and the full role + capability matrix ([below](#backup-mcp-and-retention-e2e)) |
 | `retention` | Verifies every `specs/004` retention period (including 30d S3 rotation on VersityGW), timed `query-log`/`debug` auto-expiry across real process restart, stuck log destinations (FIFO + non-reading TCP syslog) with zero security-log loss under DNS flood, and zero secret leaks in debug mode ([below](#backup-mcp-and-retention-e2e)) |
 | `mvp` | Proves the Phase F5 MVP exit criteria end-to-end: 5 synchronized 1 CPU / 256 MB servers with 500 DNSSEC-signed zones (50,000 records) at 10,000+ qps/server (`DO=1`, >= 99% <= 5 ms), concurrent API reads/writes + <= 1 s 4-peer propagation in 99% and crash/recovery convergence; 3-node rolling upgrade with 0 lost DNS queries; and defensive HTTP security / page-vs-API separation ([below](#mvp-scale-rolling-upgrade-and-http-security)) |
 | `views` | Proves Phase F6 (Views & GeoIP) end-to-end: `0.1.0` SQLite upgrade without data loss, 5 named views/zone (CIDR, MMDB country, mixed, priority/name ties) across `NSEC3` and `NSEC` independently validated by BIND `delv` and NLnet Labs `unbound` with the same default-zone DS anchor, live atomic MMDB reload + corrupt MMDB resilience + no-GeoIP warnings, 3-node sync with independent MMDBs, and `RNF-01` load (>= 10,000 qps `DO=1`, >= 99% <= 5 ms in 1 CPU / 256 MB) ([below](#views-geoip-dot-and-doh-e2e)) |
@@ -117,6 +117,7 @@ The `web-*` steps run only when `web/package.json` exists. The npm dependencies 
 | `groups` | Proves Phase F18 (Reusable Record Groups) end-to-end: `std-site-01` attached to 200 zones (20 DNSSEC-signed across `NSEC3` and `NSEC`) in a 3-node P2P cluster (1 CPU / 256 MB each), single-batch `www A` propagation with SOA serial advancement and independent BIND `delv` + NLnet Labs `unbound` validation, precedence (`zone > g1 > g2 > template`), `merge: true` deduplication, `override_groups: true`, reordering `[g1, g2] -> [g2, g1]`, non-blocking cross-zone `CNAME` conflict without cross-tenant leaks (`D-0067`), and zero-downtime `detach` with `materialize: true` ([below](#record-groups-e2e)) |
 | `multitenancy` | Proves Phase F19 (Multi-tenancy & Granular Permissions) end-to-end: full HTTP API + MCP multi-tenant matrix (explicit single-view isolation, anti-hijack, `KindGroupPermission`, tenants/quotas/`tenant_admin`, extended token scopes) and real `v0.15.0 <-> v0.16.0` fail-closed P2P rolling upgrade with `v3` convergence ([below](#multi-tenancy-and-rolling-upgrade-e2e)) |
 | `keys` | Proves Phase F20 (Private Key Management) end-to-end: BIND `dnssec-keygen` v1.3 import across all 5 algorithms (13, 14, 15 via MCP, 16, 8) + encrypted PKCS#8 + P2P sync + `delv`/`unbound` validation, controlled export with `reauthenticate`, strict `D-0053` & multi-tenant isolation, TSIG `bind_conf`/Base64/`If-Match`/`rotate` + live RFC 2136, TLS upload/CSR zero-drop hot-reload across HTTPS/DoH/DoT/DoQ + Pebble ACME `renew`/`keyChange`, atomic `rotate-master-key` across container restart, and mandatory zero-leak log scan ([below](#private-key-management-e2e)) |
+| `generate` | Proves Phase F21 (Dynamic `$GENERATE` & On-the-Fly RFC 4470 DNSSEC) end-to-end: real BIND 9.20 `named-checkzone -D` parity (`d`/`o`/`x`/`X`/`n`/`N`/offset/width/step/`$$`), bidirectional `linked_pair` with `suppress_paired_override` & `sync_ptr`, O(1) IPv6 `/64` <= 256 MB RAM & >= 10,000 QPS (>= 99% <= 5 ms), independent NLnet Labs `unbound` (`AD=1`) + BIND `delv +vtrace` validation on `ns1`/`ns2` (positives, overrides, NXDOMAIN, NODATA, ENT, wildcards, `Auto-PTR`, CSK & algorithm rollovers), *water torture* rate limiting vs pre-signed/LRU answers, BIND import/export + `expand_in_xfr` AXFR (incl. `dnssec-verify`), real `v0.17.0 (v3) <-> v0.18.0 (v4)` P2P rolling upgrade, and zero-leak log scan ([below](#dynamic-generate-and-rfc-4470-dnssec-e2e)) |
 | `fuzz` | Runs every fuzz target of the repository, for 15 minutes in all, looking for an input that breaks one ([below](#long-fuzzing)) |
 
 and prints `check-full: all steps passed`.
@@ -1070,24 +1071,26 @@ importing `internal/mcp`) against a 3-node synchronized `udns-server` group cove
 
 1. **Transport & auth security (`specs/012:21`):** refuses anonymous requests, web session cookies, HTTP Basic auth,
    revoked tokens, unencrypted HTTP (`403 insecure_connection`), and `GET /mcp` (`405`).
-2. **Protocol & all 44 tools (`specs/012`, `specs/020`, `specs/021`, `specs/022`, `D-0071`):** exercises `initialize`
-   (`2025-03-26` and `2024-11-05`), `notifications/initialized`, `ping`, `tools/list`, and `tools/call` across all 44
-   tools (13 zone/view/server tools including `list_views`, 11 reusable record-group tools, and all 20 F20 private-key
-   tools), verifying `origin="mcp"` in REST zone/group history and `audit_log`, `confirm_zone`/`confirm`/`confirm_target`
-   guards, `DestructiveHint=true`, `Cache-Control: no-store` + `Pragma: no-cache` on secret responses, and zero secret
-   leakage in `audit_log`.
-3. **Key management policy & token capability gates (`specs/020` §6):** verifies `disabled` exposes 28 tools and
-   forbids all 16 lifecycle/export key tools, `lifecycle` (default) exposes 41 tools for `manage_keys: true` tokens
-   while hiding/forbidding all 3 `export_*` tools even with `export_private_keys: true`, and `full` exposes 28/31/41/44
+2. **Protocol & all 49 tools (`specs/012`, `specs/020`, `specs/021`, `specs/022`, `specs/023`, `D-0071`, `D-0072`):**
+   exercises `initialize` (`2025-03-26` and `2024-11-05`), `notifications/initialized`, `ping`, `tools/list`, and
+   `tools/call` across all 49 tools (13 zone/view/server tools including `list_views`, 11 reusable record-group tools,
+   20 F20 private-key tools, and 5 F21 `$GENERATE` tools: `list_generate_rules`, `create_generate_rule`,
+   `update_generate_rule`, `delete_generate_rule`, `preview_generate_rule`), verifying `origin="mcp"` in REST
+   zone/group history and `audit_log`, `confirm_zone`/`confirm`/`confirm_target` guards, `DestructiveHint=true`,
+   `Cache-Control: no-store` + `Pragma: no-cache` on secret responses, and zero secret leakage in `audit_log`.
+3. **Key management policy & token capability gates (`specs/020` §6, `specs/023`):** verifies `disabled` exposes 33 tools
+   and forbids all 16 lifecycle/export key tools, `lifecycle` (default) exposes 46 tools for `manage_keys: true` tokens
+   while hiding/forbidding all 3 `export_*` tools even with `export_private_keys: true`, and `full` exposes 33/36/46/49
    tools strictly according to `manage_keys` and `export_private_keys`.
 4. **Prompt-injection isolation (`specs/012:51`):** writes an adversarial TXT payload and proves `tools/list` stays
    byte-for-byte identical across both `lifecycle` and `full` modes while `list_records` returns the TXT text strictly
    as data.
-5. **Complete role matrix (`specs/010`, `specs/012:50`, `specs/020`, `specs/021`, `specs/022`):** verifies exact
-   `tools/list` visibility and every `tools/call` across 6 regular roles (`viewer`, `editor`, `scoped_admin`,
-   `global_admin`, `view_editor`, `acme_only`) × 44 tools (proving `D-0053` blocks regular tokens on all 16 write/export
-   key tools) plus 3 key-capable roles (`editor_full`, `scoped_admin_full`, `view_editor_full`) with explicit
-   `KindGroupPermission`, explicit single-view isolation, and anti-oracle cross-zone isolation (`D-0067`, `D-0070`).
+5. **Complete role matrix (`specs/010`, `specs/012:50`, `specs/020`, `specs/021`, `specs/022`, `specs/023`):** verifies
+   exact `tools/list` visibility and every `tools/call` across 7 regular roles (`viewer`, `editor`, `editor_generate`,
+   `scoped_admin`, `global_admin`, `view_editor`, `acme_only`) × 49 tools (proving `D-0053` blocks regular tokens on all
+   16 write/export key tools and `manage_generate` gates `$GENERATE` mutations) plus 3 key-capable roles
+   (`editor_full`, `scoped_admin_full`, `view_editor_full`) with explicit `KindGroupPermission`, explicit single-view
+   isolation, and anti-oracle cross-zone isolation (`D-0067`, `D-0070`).
 
 `make retention` (`scripts/check-retention.sh`, `test/retention`) verifies `specs/004` and `specs/014` in Linux
 containers:
@@ -1287,6 +1290,44 @@ read-only, non-root `udns-server` containers (`1 CPU / 256 MB` each), pinned BIN
    and `acme1` against all private keys, TSIG secrets, passphrases, passwords, generated secrets, bearer tokens, and
    old/new `master.key` files, proving `0` leaks, full `security` audit trail coverage, and `cgroup memory.peak <= 256 MiB`.
 
+## Dynamic `$GENERATE` and RFC 4470 DNSSEC E2E
+
+`make generate` (`scripts/check-generate.sh`, `test/generate`) proves Phase F21 (`specs/023`, `D-0072`) end-to-end
+against real read-only, non-root `udns-server` containers (`1 CPU / 256 MB` each) and pinned Debian Trixie
+(`20261201T000000Z`) BIND 9.20 (`named-checkzone`, `dnssec-verify`, `delv`, `dig`) + NLnet Labs `unbound` (1.26.2) in
+`test/generate/Dockerfile`:
+
+1. **Real BIND 9.20 `named-checkzone -D` parity (`specs/023` §2):** imports a BIND zone with 10 `$GENERATE` directives
+   covering `${offset,width,base}` (`d`, `o`, `x`, `X`, `n`, `N`, positive/negative offsets, character-width padding
+   including `${0,5,n}`, `${0,7,n}`, `${0,7,N}`, `${0,8,n}v6dot`, step, optional TTL/class, and literal `$$`) in
+   `generate_mode: "dynamic"` (proving `0` synthetic RRsets materialized in SQLite), replicates to `ns2`, and verifies
+   100% byte-for-byte parity against real BIND `named-checkzone -D` across all expanded records on both `ns1` and `ns2`.
+2. **Bidirectional `linked_pair` + `suppress_paired_override` + `sync_ptr` (`specs/023` §3):** creates 1 IPv4 reverse
+   `$GENERATE` rule (`1-254`, `linked_pair: true`, `suppress_paired_override: true`), confirms `0` materialized RRsets
+   in SQLite, queries synthesized `PTR` and paired `A` on `ns1`/`ns2`, creates an explicit `PTR` override proving zero
+   duplication and automatic `NXDOMAIN` suppression of the paired forward name, deletes the override proving instant
+   restoration, and verifies `sync_ptr: true` on an explicit `A` record.
+3. **IPv6 `/64` CIDR linked in O(1) (`specs/023` §4, RNF-01):** provisions a single `cidr` rule covering a full `/64`
+   (`2^64` addresses) with `linked_pair: true`, queries arbitrary `PTR`/`AAAA` addresses, verifies `0` materialized
+   RRsets and `cgroup memory.peak <= 256 MiB`, and benchmarks `>= 10,000 QPS` (`>= 99% <= 5 ms`, `0` errors) for both
+   unsigned and DNSSEC-signed (warm LRU `DO=1`) IPv6 `/64` queries.
+4. **Independent RFC 4470 DNSSEC validation (`specs/023` §5, `D-0072`):** enables DNSSEC across IPv4 `linked_pair`
+   (including explicit `*` wildcard and explicit override), IPv6 `/64` `linked_pair` (including RFC 8020 multi-label
+   nibble ENT), `Auto-PTR` + DNSSEC, Ed25519 (alg 15) `$GENERATE`, active CSK rollover (`13 -> 13` validating both old
+   and new DS anchors), and Algorithm Rollover (`13 -> 15` Step 1 dual-RRSIG emission), proving **both** NLnet Labs
+   `unbound` (`AD=1`) and BIND 9 `delv +vtrace` validate every positive, override, `NXDOMAIN`, `NODATA`, ENT, and
+   wildcard proof on both `ns1` and P2P-replicated `ns2`.
+5. ***Water torture* resilience (`specs/023` §5):** floods random nonexistent subdomains against a signed `$GENERATE` zone
+   configured with `dnssec.dynamic_sign_rate` and `dnssec.dynamic_sign_rate_per_net`, proving
+   `udns_dnssec_dynamic_limited_total` fires (`SERVFAIL` + EDE `Other`) while concurrent pre-signed and LRU-cached
+   dynamic queries keep answering `NOERROR` with valid `RRSIG`s and `cgroup memory.peak <= 256 MiB`.
+6. **BIND import/export, `expand_in_xfr` AXFR, `v0.17.0 (v3) <-> v0.18.0 (v4)` P2P rolling upgrade, and zero-leak scan
+   (`specs/023` §6–§7, `D-0034`):** proves round-trip BIND export (`generate_mode=dynamic` & `expand`), outbound AXFR
+   with `expand_in_xfr: true` (both unsigned and DNSSEC-signed omitting explicit overrides, verified end-to-end by BIND
+   `dnssec-verify -z`), real 2-node P2P rolling upgrade `v0.17.0 (v3) <-> v0.18.0 (v4)` (proving zero head-of-line
+   blocking, `0` `invalid_batches`, `incompatible_version` reporting, and full `v4` convergence after in-place volume
+   upgrade), and zero leaked secrets across all container stdout/stderr and log files.
+
 ## Pinned tools
 
 The versions are set at the top of the `Makefile`. Changing one makes the next run install it.
@@ -1299,7 +1340,7 @@ The versions are set at the top of the `Makefile`. Changing one makes the next r
 | Linux test image | `golang:1.27.5-trixie`, pinned by digest |
 | BIND, Knot and NSD (`compare`) | 9.20.30, 3.4.6 and 4.12.0, the packages of Debian 13 in `test/compare/Dockerfile`, on an image pinned by digest |
 | unbound and ldns (`validate`) | 1.26.2 and 1.8.4, the packages of Debian 13 in the same file. The other validators are the ones of BIND and Knot |
-| BIND `dig`/`delv`/`dnssec-keygen`, Knot `kdig` and `unbound` (`views`, `dot-doh`, `groups`, `keys`) | 9.20.30, 3.4.6 and 1.26.2, pinned Debian 13 snapshot `20261201T000000Z` packages in `test/views/Dockerfile`, `test/dotdoh/Dockerfile`, `test/groups/Dockerfile`, and `test/keys/Dockerfile` |
+| BIND `dig`/`delv`/`dnssec-keygen`/`named-checkzone`/`dnssec-verify`, Knot `kdig` and `unbound` (`views`, `dot-doh`, `groups`, `keys`, `generate`) | 9.20.30, 3.4.6 and 1.26.2, pinned Debian 13 snapshot `20261201T000000Z` packages in `test/views/Dockerfile`, `test/dotdoh/Dockerfile`, `test/groups/Dockerfile`, `test/keys/Dockerfile`, and `test/generate/Dockerfile` |
 | Pebble, Certbot and `lego` (`acme`, `backup`, `keys`) | `v2.10.3`, `5.12.0` and `v5.10.3`, multi-arch images pinned by digest in `scripts/check-acme.sh`, `scripts/check-backup.sh`, and `scripts/check-keys.sh` |
 | VersityGW (`backup`, `retention`) | `v1.12.0`, multi-arch S3-compatible server image pinned by digest in `scripts/check-backup.sh` and `scripts/check-retention.sh` |
 
@@ -1347,10 +1388,11 @@ pinned in `web/package-lock.json`.
 - **backup:** prints S3 backup create/list/verify, tamper/wrong-key zero-write rejection, `--new-group` restoration
   (new `ServerID`, identical DS records and `new2` sync), `--zone` recovery, and Pebble HTTP-01 / TLS-ALPN-01 self-ACME
   HTTPS verification. To run the step alone: `make backup`.
-- **mcp:** prints transport/auth refusal checks, all 44 tool calls across all 3 `mcp.key_management` modes (`disabled`,
-  `lifecycle`, `full`) and token capability flags (`manage_keys`, `export_private_keys`) with `origin="mcp"` history
-  and audit verification, prompt-injection TXT isolation, and the 6 regular + 3 key-capable role matrix × 44 tools plus
-  `D-0053`/`D-0067`/`D-0070`/`D-0071` isolation checks. To run the step alone: `make mcp`.
+- **mcp:** prints transport/auth refusal checks, all 49 tool calls across all 3 `mcp.key_management` modes (`disabled`,
+  `lifecycle`, `full`) and token capability flags (`manage_keys`, `export_private_keys`, `manage_generate`) with
+  `origin="mcp"` history and audit verification, prompt-injection TXT isolation, and the 7 regular + 3 key-capable role
+  matrix × 49 tools plus `D-0053`/`D-0067`/`D-0070`/`D-0071`/`D-0072` isolation checks. To run the step alone:
+  `make mcp`.
 - **retention:** prints all `specs/004` purge counts, restart-safe `query-log`/`debug` auto-expiry, stuck-log DNS flood
   p99 latency and security-log preservation, and the zero-leak debug log scan. To run the step alone: `make retention`.
 - **mvp:** prints per-node and simultaneous 5-node scale metrics (QPS, server p99, API p99, 4-peer propagation
@@ -1376,6 +1418,12 @@ pinned in `web/package-lock.json`.
   zero-drop TLS upload/CSR hot-reload across HTTPS/DoH/DoT/DoQ + Pebble ACME `renew`/`keyChange`, atomic
   `rotate-master-key` across `docker stop`/`start`, `cgroup memory.peak`, and mandatory zero-leak log scan). To run the
   step alone: `make keys`.
+- **generate:** prints all 6 Phase F21 scenarios (BIND 9.20 `named-checkzone -D` parity, `linked_pair` +
+  `suppress_paired_override` + `sync_ptr`, IPv6 `/64` O(1) <= 256 MiB & >= 10,000 QPS benchmark, independent Unbound +
+  BIND `delv +vtrace` RFC 4470 DNSSEC validation on `ns1`/`ns2` incl. `Auto-PTR` and CSK/algorithm rollovers, *water
+  torture* rate limiting vs pre-signed/LRU answers, BIND import/export + `expand_in_xfr` AXFR `dnssec-verify`, real
+  `v0.17.0 (v3) <-> v0.18.0 (v4)` P2P rolling upgrade, `cgroup memory.peak`, and zero-leak log scan). To run the step
+  alone: `make generate`.
 - **fuzz:** the output shows the input, which is now a file in `testdata/fuzz/<target>/` of the package: `go test` fails
   with it until the code is fixed. Commit the file together with the fix. If nothing ran at the end, run that target
   for longer, as the message says, so that the go command finds which input it is. When it keeps memory, the output has the

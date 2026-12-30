@@ -506,6 +506,7 @@ type tokenCreateOpts struct {
 	ACMEOnly          bool
 	ACMEName          any
 	RecordGroups      []string
+	Capabilities      []string
 	ManageKeys        bool
 	ExportPrivateKeys bool
 }
@@ -523,6 +524,9 @@ func (c *restClient) createTokenOpts(ctx context.Context, cookie string, opts to
 	}
 	if len(opts.RecordGroups) > 0 {
 		payload["record_groups"] = opts.RecordGroups
+	}
+	if len(opts.Capabilities) > 0 {
+		payload["capabilities"] = opts.Capabilities
 	}
 	code, raw, _, err := c.doJSON(ctx, http.MethodPost, "/api/v1/tokens", cookie, "", "", "", payload)
 	if err != nil || code != http.StatusCreated {

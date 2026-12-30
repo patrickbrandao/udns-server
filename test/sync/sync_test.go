@@ -276,9 +276,9 @@ func TestWireSecurityAndVersionCompatAgainstInProcessEngine(t *testing.T) {
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/zones":
 			w.WriteHeader(http.StatusCreated)
-		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/rrsets/from-v2/TXT"):
-			fn, _ := dns.ParseName("from-v2.compat.sync.test")
-			rd, _ := dns.ParseData(dns.TypeTXT, `"hello-v1"`, zName)
+		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/rrsets/from-curr/TXT"):
+			fn, _ := dns.ParseName("from-curr.compat.sync.test")
+			rd, _ := dns.ParseData(dns.TypeTXT, `"hello-prev"`, zName)
 			rs, _ := dns.NewRRset(fn, dns.TypeTXT, 60, [][]byte{rd})
 			_, _ = st1.Commit(ctx, store.Edit{
 				Author: "unit",
@@ -357,7 +357,7 @@ func TestWireSecurityAndVersionCompatAgainstInProcessEngine(t *testing.T) {
 		GroupSecret: secret,
 	}, io.Discard)
 
-	// Exercise version compatibility (bidirectional v1 <-> v2 + v99 incompatible refusal).
+	// Exercise version compatibility (bidirectional PreviousProtocolVersion <-> ProtocolVersion + v99 incompatible refusal).
 	if err := r.runVersionCompatScenario(ctx, "tok"); err != nil {
 		t.Fatalf("runVersionCompatScenario: %v", err)
 	}

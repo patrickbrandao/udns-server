@@ -31,6 +31,7 @@ type actorSet struct {
 	scopedAdminFull   string
 	editor            string
 	editorFull        string
+	editorGenerate    string
 	viewer            string
 	viewEditor        string
 	viewEditorFull    string
@@ -217,6 +218,42 @@ func provisionActors(ctx context.Context, rest *restClient, adminUser, adminInit
 		return actorSet{}, err
 	}
 
+	// Create an editor with explicit manage_generate capability on zoneA (no record groups, no manage_tsig
+	// on token) to verify the manage_generate gate in tools/list and tools/call (specs/022, specs/023).
+	var editorGenTok string
+	{
+		const egUser = "mcp-editor-gen"
+		initPass := "InitRolePass-2026!"
+		permPass := "PermRolePass-2026!"
+		code, raw, _, err = rest.doJSON(ctx, http.MethodPost, "/api/v1/users", adminCookie, "", "", "", map[string]any{
+			"username":      egUser,
+			"email":         egUser + "@mcp.test",
+			"administrator": false,
+			"password":      initPass,
+		})
+		if err != nil || code != http.StatusCreated {
+			return actorSet{}, fmt.Errorf("create user %s: status=%d err=%w body=%s", egUser, code, err, raw)
+		}
+		code, raw, _, err = rest.doJSON(ctx, http.MethodPut, "/api/v1/users/"+egUser+"/permissions/"+zoneA, adminCookie, "", "", "*", map[string]any{
+			"role":         "editor",
+			"capabilities": map[string]any{"manage_generate": true},
+		})
+		if err != nil || (code != http.StatusOK && code != http.StatusCreated) {
+			return actorSet{}, fmt.Errorf("grant editor+manage_generate to %s on %s: status=%d err=%w body=%s", egUser, zoneA, code, err, raw)
+		}
+		egCookie, err := rest.signInPermanent(ctx, egUser, initPass, permPass)
+		if err != nil {
+			return actorSet{}, err
+		}
+		_, editorGenTok, _, err = rest.createTokenOpts(ctx, egCookie, tokenCreateOpts{
+			Name: "mcp-editor-gen", Role: "editor", Zones: []string{zoneA},
+			Capabilities: []string{"manage_generate"},
+		})
+		if err != nil {
+			return actorSet{}, err
+		}
+	}
+
 	// Create a multi-tenant explicit-view editor (internal only on zoneA, @default: none, external: none,
 	// no KindGroupPermission) to verify F19 view isolation and list_views through MCP.
 	{
@@ -269,6 +306,7 @@ func provisionActors(ctx context.Context, rest *restClient, adminUser, adminInit
 			scopedAdminFull:   scopedAdminFullTok,
 			editor:            editorTok,
 			editorFull:        editorFullTok,
+			editorGenerate:    editorGenTok,
 			viewer:            viewerTok,
 			viewEditor:        veTok,
 			viewEditorFull:    veFullTok,
@@ -352,25 +390,18 @@ func checkAllToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, hc *
 		return err
 	}
 
-	// Verify exact 28 tools for regular global_admin without manage_keys (24 core + 4 read-only key tools)
-	// and destructiveHint on delete_zone & delete_record_group (specs/012, specs/020, specs/021, specs/022).
+	// Verify exact 33 tools for regular global_admin without manage_keys (24 core + 4 read-only key + 5 generate tools)
+	// and destructiveHint on delete_zone, delete_record_group, and delete_generate_rule (specs/012, 020, 021, 022, 023).
 	tools, _, err := cli.listTools(ctx)
 	if err != nil {
 		return err
 	}
-	wantAll := []string{
-		"apply_changes", "apply_group_changes", "attach_record_group", "create_record_group",
-		"create_zone", "delete_record_group", "delete_zone", "detach_record_group",
-		"export_zone", "get_dnssec", "get_group_history", "get_history",
-		"get_record_group", "get_servers", "get_system_keys_status", "get_tls_status", "get_zone", "import_zone",
-		"list_dnssec_keys", "list_group_records", "list_record_groups", "list_records", "list_tsig_keys", "list_views", "list_zones",
-		"restore", "restore_group", "update_record_group",
-	}
+	wantAll := append(append(core24ToolNames(), readKeyToolNames()...), generate5ToolNames()...)
 	if err := assertToolNames("global_admin", tools, wantAll); err != nil {
 		return err
 	}
 	for _, t := range tools {
-		if (t.Name == "delete_zone" || t.Name == "delete_record_group") && !t.Annotations.DestructiveHint {
+		if (t.Name == "delete_zone" || t.Name == "delete_record_group" || t.Name == "delete_generate_rule") && !t.Annotations.DestructiveHint {
 			return fmt.Errorf("%s must have destructiveHint=true", t.Name)
 		}
 	}
@@ -739,6 +770,90 @@ func checkAllToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, hc *
 		return fmt.Errorf("delete_record_group with exact confirm failed: %+v err=%w", okGrpDel, err)
 	}
 
+	// 22b. $GENERATE MCP tools lifecycle (5 tools: create_generate_rule, list_generate_rules,
+	// preview_generate_rule, update_generate_rule, delete_generate_rule; specs/023, D-0072).
+	dryGen, err := cli.callTool(ctx, "create_generate_rule", map[string]any{
+		"zone":      lifeZone,
+		"dry_run":   true,
+		"directive": "$GENERATE 1-20 mcpgen-$ 300 IN A 192.0.2.$",
+	})
+	if err != nil || dryGen.IsError || dryGen.Data["dry_run"] != true {
+		return fmt.Errorf("create_generate_rule dry_run failed: %+v err=%w", dryGen, err)
+	}
+	if samples, _ := dryGen.Data["samples"].([]any); len(samples) != 10 {
+		return fmt.Errorf("create_generate_rule dry_run samples=%d, want 10 (%s)", len(samples), dryGen.Text)
+	}
+	lstGenEmpty, err := cli.callTool(ctx, "list_generate_rules", map[string]any{"zone": lifeZone})
+	if err != nil || lstGenEmpty.IsError {
+		return fmt.Errorf("list_generate_rules (empty) failed: %+v err=%w", lstGenEmpty, err)
+	}
+	if items, _ := lstGenEmpty.Data["items"].([]any); len(items) != 0 {
+		return fmt.Errorf("dry_run create_generate_rule persisted rules: %s", lstGenEmpty.Text)
+	}
+
+	crGen, err := cli.callTool(ctx, "create_generate_rule", map[string]any{
+		"zone":      lifeZone,
+		"directive": "$GENERATE 1-20 mcpgen-$ 300 IN A 192.0.2.$",
+	})
+	if err != nil || crGen.IsError {
+		return fmt.Errorf("create_generate_rule failed: %+v err=%w", crGen, err)
+	}
+	genRuleObj, _ := crGen.Data["rule"].(map[string]any)
+	genRuleID, _ := genRuleObj["id"].(string)
+	genRuleVer, _ := genRuleObj["version"].(string)
+	if genRuleID == "" || genRuleVer == "" {
+		return fmt.Errorf("create_generate_rule missing id/version: %s", crGen.Text)
+	}
+
+	lstGen, err := cli.callTool(ctx, "list_generate_rules", map[string]any{"zone": lifeZone})
+	if err != nil || lstGen.IsError || !strings.Contains(lstGen.Text, genRuleID) {
+		return fmt.Errorf("list_generate_rules failed: %+v err=%w", lstGen, err)
+	}
+
+	prevGen, err := cli.callTool(ctx, "preview_generate_rule", map[string]any{
+		"zone":  lifeZone,
+		"qname": "mcpgen-7." + lifeZone,
+		"type":  "A",
+	})
+	if err != nil || prevGen.IsError || prevGen.Data["source"] != "generate" || !strings.Contains(prevGen.Text, "192.0.2.7") {
+		return fmt.Errorf("preview_generate_rule failed: %+v err=%w", prevGen, err)
+	}
+
+	updGen, err := cli.callTool(ctx, "update_generate_rule", map[string]any{
+		"zone":      lifeZone,
+		"id":        genRuleID,
+		"version":   genRuleVer,
+		"directive": "$GENERATE 1-20 mcpgen-$ 600 IN A 192.0.2.$",
+	})
+	if err != nil || updGen.IsError {
+		return fmt.Errorf("update_generate_rule failed: %+v err=%w", updGen, err)
+	}
+	updGenVer, _ := updGen.Data["version"].(string)
+	if updGenVer == "" || updGenVer == genRuleVer {
+		return fmt.Errorf("update_generate_rule did not advance version: %s", updGen.Text)
+	}
+
+	// Verify export_zone emits the active $GENERATE directive before deletion.
+	expGen, err := cli.callTool(ctx, "export_zone", map[string]any{"zone": lifeZone})
+	if err != nil || expGen.IsError || !strings.Contains(expGen.Text, "$GENERATE 1-20 mcpgen-$") {
+		return fmt.Errorf("export_zone missing $GENERATE directive: %+v err=%w", expGen, err)
+	}
+
+	delGen, err := cli.callTool(ctx, "delete_generate_rule", map[string]any{
+		"zone":    lifeZone,
+		"id":      genRuleID,
+		"version": updGenVer,
+	})
+	if err != nil || delGen.IsError {
+		return fmt.Errorf("delete_generate_rule failed: %+v err=%w", delGen, err)
+	}
+
+	if err := verifyMCPKeyAuditEntries(ctx, rest, actors.globalAdmin, []string{
+		"generate.create", "generate.update", "generate.delete",
+	}, nil); err != nil {
+		return fmt.Errorf("verify MCP $GENERATE audit entries: %w", err)
+	}
+
 	// 23. delete_zone: must refuse missing confirm_zone and mismatched confirm_zone, then succeed with exact match.
 	zRes, err = cli.callTool(ctx, "get_zone", map[string]any{"zone": lifeZone})
 	if err != nil || zRes.IsError {
@@ -759,7 +874,7 @@ func checkAllToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, hc *
 		return fmt.Errorf("delete_zone with exact confirm_zone failed: %+v err=%w", okDel, err)
 	}
 
-	_, _ = fmt.Fprintf(out, "mcp: all 24 core + 4 read-only key tools passed end-to-end (origin=\"mcp\" verified on %d zone batches + group history, confirm guards enforced)\n", mcpOriginCount)
+	_, _ = fmt.Fprintf(out, "mcp: all 24 core + 4 read-only key + 5 $GENERATE tools passed end-to-end (origin=\"mcp\" verified on %d zone batches, group history, and generate audit, confirm guards enforced)\n", mcpOriginCount)
 	return nil
 }
 
@@ -841,6 +956,21 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 	}
 	groupVer, _ := gMetaRes.Data["version"].(string)
 
+	// Seed a shared $GENERATE rule on zoneA so update/preview/list can be exercised across all roles.
+	seedGenRes, err := adminCli.callTool(ctx, "create_generate_rule", map[string]any{
+		"zone":      zoneA,
+		"directive": "$GENERATE 1-5 mgen-$ 300 IN A 192.0.2.$",
+	})
+	if err != nil || seedGenRes.IsError {
+		return fmt.Errorf("seed create_generate_rule on %s: %+v err=%w", zoneA, seedGenRes, err)
+	}
+	seedGenObj, _ := seedGenRes.Data["rule"].(map[string]any)
+	sharedGenID, _ := seedGenObj["id"].(string)
+	sharedGenVer, _ := seedGenObj["version"].(string)
+	if sharedGenID == "" || sharedGenVer == "" {
+		return fmt.Errorf("seed create_generate_rule missing id/version: %s", seedGenRes.Text)
+	}
+
 	type roleCase struct {
 		name      string
 		token     string
@@ -854,12 +984,15 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 			token: actors.viewer,
 			wantTools: []string{
 				"export_zone", "get_dnssec", "get_group_history", "get_history", "get_record_group",
-				"get_zone", "list_dnssec_keys", "list_group_records", "list_record_groups", "list_records", "list_views", "list_zones",
+				"get_zone", "list_dnssec_keys", "list_generate_rules", "list_group_records", "list_record_groups",
+				"list_records", "list_views", "list_zones", "preview_generate_rule",
 			},
 			allowed: map[string]bool{
 				"list_zones": true, "get_zone": true, "list_views": true, "list_records": true, "get_history": true, "get_dnssec": true, "export_zone": true,
 				"list_record_groups": true, "get_record_group": true, "list_group_records": true, "get_group_history": true,
 				"list_dnssec_keys": true, "list_tsig_keys": true, "get_tls_status": false, "get_system_keys_status": false,
+				"list_generate_rules": true, "preview_generate_rule": true,
+				"create_generate_rule": false, "update_generate_rule": false, "delete_generate_rule": false,
 				"apply_changes": false, "restore": false, "create_zone": false, "delete_zone": false, "get_servers": false, "import_zone": false,
 				"create_record_group": false, "update_record_group": false, "delete_record_group": false,
 				"apply_group_changes": false, "attach_record_group": false, "detach_record_group": false, "restore_group": false,
@@ -871,7 +1004,8 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 			wantTools: []string{
 				"apply_changes", "attach_record_group", "detach_record_group", "export_zone",
 				"get_dnssec", "get_group_history", "get_history", "get_record_group", "get_zone",
-				"import_zone", "list_dnssec_keys", "list_group_records", "list_record_groups", "list_records", "list_tsig_keys", "list_views", "list_zones", "restore",
+				"import_zone", "list_dnssec_keys", "list_generate_rules", "list_group_records", "list_record_groups",
+				"list_records", "list_tsig_keys", "list_views", "list_zones", "preview_generate_rule", "restore",
 			},
 			allowed: map[string]bool{
 				"list_zones": true, "get_zone": true, "list_views": true, "list_records": true, "apply_changes": true, "get_history": true, "restore": true, "get_dnssec": true,
@@ -879,6 +1013,30 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 				"list_record_groups": true, "get_record_group": true, "list_group_records": true, "get_group_history": true,
 				"attach_record_group": true, "detach_record_group": true,
 				"list_dnssec_keys": true, "list_tsig_keys": true, "get_tls_status": false, "get_system_keys_status": false,
+				"list_generate_rules": true, "preview_generate_rule": true,
+				"create_generate_rule": false, "update_generate_rule": false, "delete_generate_rule": false,
+				"create_zone": false, "delete_zone": false, "get_servers": false,
+				"create_record_group": false, "update_record_group": false, "delete_record_group": false,
+				"apply_group_changes": false, "restore_group": false,
+			},
+		},
+		{
+			name:  "editor_generate",
+			token: actors.editorGenerate,
+			wantTools: []string{
+				"apply_changes", "create_generate_rule", "delete_generate_rule", "export_zone",
+				"get_dnssec", "get_history", "get_zone", "import_zone",
+				"list_dnssec_keys", "list_generate_rules", "list_records", "list_views", "list_zones",
+				"preview_generate_rule", "restore", "update_generate_rule",
+			},
+			allowed: map[string]bool{
+				"list_zones": true, "get_zone": true, "list_views": true, "list_records": true, "apply_changes": true, "get_history": true, "restore": true, "get_dnssec": true,
+				"import_zone": true, "export_zone": true,
+				"list_record_groups": true, "get_record_group": false, "list_group_records": false, "get_group_history": false,
+				"attach_record_group": false, "detach_record_group": false,
+				"list_dnssec_keys": true, "list_tsig_keys": true, "get_tls_status": false, "get_system_keys_status": false,
+				"list_generate_rules": true, "preview_generate_rule": true,
+				"create_generate_rule": true, "update_generate_rule": true, "delete_generate_rule": true,
 				"create_zone": false, "delete_zone": false, "get_servers": false,
 				"create_record_group": false, "update_record_group": false, "delete_record_group": false,
 				"apply_group_changes": false, "restore_group": false,
@@ -888,8 +1046,9 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 			name:  "scoped_admin",
 			token: actors.scopedAdmin,
 			wantTools: []string{
-				"apply_changes", "export_zone", "get_dnssec", "get_history", "get_zone",
-				"import_zone", "list_dnssec_keys", "list_records", "list_tsig_keys", "list_views", "list_zones", "restore",
+				"apply_changes", "create_generate_rule", "delete_generate_rule", "export_zone", "get_dnssec", "get_history", "get_zone",
+				"import_zone", "list_dnssec_keys", "list_generate_rules", "list_records", "list_tsig_keys", "list_views", "list_zones",
+				"preview_generate_rule", "restore", "update_generate_rule",
 			},
 			allowed: map[string]bool{
 				"list_zones": true, "get_zone": true, "list_views": true, "list_records": true, "apply_changes": true, "get_history": true, "restore": true, "get_dnssec": true,
@@ -897,22 +1056,17 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 				"list_record_groups": true, "get_record_group": false, "list_group_records": false, "get_group_history": false,
 				"attach_record_group": false, "detach_record_group": false,
 				"list_dnssec_keys": true, "list_tsig_keys": true, "get_tls_status": false, "get_system_keys_status": false,
+				"list_generate_rules": true, "preview_generate_rule": true,
+				"create_generate_rule": true, "update_generate_rule": true, "delete_generate_rule": true,
 				"create_zone": false, "delete_zone": false, "get_servers": false,
 				"create_record_group": false, "update_record_group": false, "delete_record_group": false,
 				"apply_group_changes": false, "restore_group": false,
 			},
 		},
 		{
-			name:  "global_admin",
-			token: actors.globalAdmin,
-			wantTools: []string{
-				"apply_changes", "apply_group_changes", "attach_record_group", "create_record_group",
-				"create_zone", "delete_record_group", "delete_zone", "detach_record_group",
-				"export_zone", "get_dnssec", "get_group_history", "get_history",
-				"get_record_group", "get_servers", "get_system_keys_status", "get_tls_status", "get_zone", "import_zone",
-				"list_dnssec_keys", "list_group_records", "list_record_groups", "list_records", "list_tsig_keys", "list_views", "list_zones",
-				"restore", "restore_group", "update_record_group",
-			},
+			name:      "global_admin",
+			token:     actors.globalAdmin,
+			wantTools: append(append(core24ToolNames(), readKeyToolNames()...), generate5ToolNames()...),
 			allowed: map[string]bool{
 				"list_zones": true, "get_zone": true, "list_views": true, "list_records": true, "apply_changes": true, "get_history": true, "restore": true, "get_dnssec": true,
 				"create_zone": true, "delete_zone": true, "get_servers": true, "import_zone": true, "export_zone": true,
@@ -920,6 +1074,8 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 				"delete_record_group": true, "list_group_records": true, "apply_group_changes": true,
 				"attach_record_group": true, "detach_record_group": true, "get_group_history": true, "restore_group": true,
 				"list_dnssec_keys": true, "list_tsig_keys": true, "get_tls_status": true, "get_system_keys_status": true,
+				"list_generate_rules": true, "create_generate_rule": true, "update_generate_rule": true,
+				"delete_generate_rule": true, "preview_generate_rule": true,
 			},
 			canSeeB: true,
 		},
@@ -935,11 +1091,14 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 				"delete_record_group": false, "list_group_records": false, "apply_group_changes": false,
 				"attach_record_group": false, "detach_record_group": false, "get_group_history": false, "restore_group": false,
 				"list_dnssec_keys": false, "list_tsig_keys": false, "get_tls_status": false, "get_system_keys_status": false,
+				"list_generate_rules": false, "create_generate_rule": false, "update_generate_rule": false,
+				"delete_generate_rule": false, "preview_generate_rule": false,
 			},
 		},
 	}
 
 	checks := 0
+	genUpdateSeq := 0
 	for _, rc := range roles {
 		cli := &mcpClient{endpoint: httpsMCPURL, http: hc, token: rc.token, pace: mcpClientPace}
 		tools, _, err := cli.listTools(ctx)
@@ -950,9 +1109,9 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 			return err
 		}
 
-		// Test ALL 44 tools against the real server (regular tokens without manage_keys are blocked
+		// Test ALL 49 tools against the real server (regular tokens without manage_keys are blocked
 		// on all 16 lifecycle/export key tools -> D-0053 regression).
-		allTools := all44ToolNames()
+		allTools := all49ToolNames()
 		for _, tool := range allTools {
 			var args map[string]any
 			switch tool {
@@ -1043,6 +1202,38 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 				args = map[string]any{"name": matrixGroup}
 			case "restore_group":
 				args = map[string]any{"name": matrixGroup, "scope": "batch", "batch": batchG, "dry_run": true}
+			case "list_generate_rules":
+				args = map[string]any{"zone": zoneA}
+			case "create_generate_rule":
+				args = map[string]any{
+					"zone":      zoneA,
+					"dry_run":   true,
+					"directive": "$GENERATE 1-3 matg-" + strings.ReplaceAll(rc.name, "_", "-") + "-$ 300 IN A 192.0.2.$",
+				}
+			case "update_generate_rule":
+				genUpdateSeq++
+				args = map[string]any{
+					"zone":      zoneA,
+					"id":        sharedGenID,
+					"version":   sharedGenVer,
+					"directive": fmt.Sprintf("$GENERATE 1-5 mgen-$ %d IN A 192.0.2.$", 300+genUpdateSeq),
+				}
+			case "delete_generate_rule":
+				targetID := sharedGenID
+				if rc.allowed[tool] {
+					tmpRes, terr := adminCli.callTool(ctx, "create_generate_rule", map[string]any{
+						"zone":      zoneA,
+						"directive": "$GENERATE 1-2 delg-" + strings.ReplaceAll(rc.name, "_", "-") + "-$ 300 IN A 192.0.2.$",
+					})
+					if terr != nil || tmpRes.IsError {
+						return fmt.Errorf("role %s seed temp generate rule: %+v err=%w", rc.name, tmpRes, terr)
+					}
+					rObj, _ := tmpRes.Data["rule"].(map[string]any)
+					targetID, _ = rObj["id"].(string)
+				}
+				args = map[string]any{"zone": zoneA, "id": targetID}
+			case "preview_generate_rule":
+				args = map[string]any{"zone": zoneA, "qname": "mgen-1." + zoneA, "type": "A"}
 			case "list_dnssec_keys", "list_tsig_keys", "get_tls_status", "get_system_keys_status":
 				args = map[string]any{}
 			default:
@@ -1060,8 +1251,8 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 				return fmt.Errorf("role matrix mismatch: role=%s tool=%s allowed=%t (want %t) outcome=%+v",
 					rc.name, tool, gotAllow, wantAllow, res)
 			}
-			if tool == "list_record_groups" && gotAllow && rc.name == "scoped_admin" && strings.Contains(res.Text, matrixGroup) {
-				return fmt.Errorf("scoped_admin list_record_groups leaked ungranted group %s: %s", matrixGroup, res.Text)
+			if tool == "list_record_groups" && gotAllow && (rc.name == "scoped_admin" || rc.name == "editor_generate") && strings.Contains(res.Text, matrixGroup) {
+				return fmt.Errorf("%s list_record_groups leaked ungranted group %s: %s", rc.name, matrixGroup, res.Text)
 			}
 			if tool == "get_record_group" && gotAllow && !rc.canSeeB && strings.Contains(res.Text, zoneB) {
 				return fmt.Errorf("role %s get_record_group leaked out-of-scope zone %s: %s", rc.name, zoneB, res.Text)
@@ -1071,10 +1262,15 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 					groupVer = v
 				}
 			}
+			if tool == "update_generate_rule" && gotAllow && res.Data != nil {
+				if v, ok := res.Data["version"].(string); ok && v != "" {
+					sharedGenVer = v
+				}
+			}
 			checks++
 		}
 
-		// Cross-zone isolation: non-global actors must NOT see, access, list views, or attach/detach zoneB.
+		// Cross-zone isolation: non-global actors must NOT see, access, list views, list generate rules, or attach/detach zoneB.
 		if !rc.canSeeB {
 			resB, err := cli.callTool(ctx, "get_zone", map[string]any{"zone": zoneB})
 			if err != nil || !resB.IsError {
@@ -1083,6 +1279,10 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 			lvB, err := cli.callTool(ctx, "list_views", map[string]any{"zone": zoneB})
 			if err != nil || !lvB.IsError {
 				return fmt.Errorf("role %s unexpectedly listed views of %s: %+v err=%w", rc.name, zoneB, lvB, err)
+			}
+			lgB, err := cli.callTool(ctx, "list_generate_rules", map[string]any{"zone": zoneB})
+			if err != nil || !lgB.IsError {
+				return fmt.Errorf("role %s unexpectedly listed generate rules of %s: %+v err=%w", rc.name, zoneB, lgB, err)
 			}
 			lz, err := cli.callTool(ctx, "list_zones", map[string]any{})
 			if err != nil || lz.IsError || strings.Contains(lz.Text, zoneB) {
@@ -1100,7 +1300,7 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 			if err != nil || !detB.IsError {
 				return fmt.Errorf("role %s unexpectedly detached group from %s: %+v err=%w", rc.name, zoneB, detB, err)
 			}
-			checks += 5
+			checks += 6
 		}
 
 		// acme_only must refuse non-ACME record edits in zoneA (specs/013, specs/012).
@@ -1120,7 +1320,7 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 	}
 
 	// Verify F19 multi-tenant explicit-view isolation (view_editor: internal only on zoneA, @default: none,
-	// external: none, zero record group access) through MCP!
+	// external: none, zero record group access, no manage_generate) through MCP!
 	veCli := &mcpClient{endpoint: httpsMCPURL, http: hc, token: actors.viewEditor, pace: mcpClientPace}
 	veTools, _, err := veCli.listTools(ctx)
 	if err != nil {
@@ -1128,7 +1328,7 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 	}
 	if err := assertToolNames("view_editor", veTools, []string{
 		"apply_changes", "export_zone", "get_dnssec", "get_history", "get_zone",
-		"import_zone", "list_dnssec_keys", "list_records", "list_views", "list_zones", "restore",
+		"import_zone", "list_dnssec_keys", "list_generate_rules", "list_records", "list_views", "list_zones", "preview_generate_rule", "restore",
 	}); err != nil {
 		return err
 	}
@@ -1143,6 +1343,18 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 	veExt, err := veCli.callTool(ctx, "list_records", map[string]any{"zone": zoneA, "view": "external"})
 	if err != nil || !veExt.IsError || !strings.Contains(veExt.Text, "not_found") {
 		return fmt.Errorf("view_editor external list_records want not_found: %+v err=%w", veExt, err)
+	}
+	veGenDef, err := veCli.callTool(ctx, "list_generate_rules", map[string]any{"zone": zoneA})
+	if err != nil || !veGenDef.IsError || !strings.Contains(veGenDef.Text, "view_access_denied") {
+		return fmt.Errorf("view_editor @default list_generate_rules want view_access_denied: %+v err=%w", veGenDef, err)
+	}
+	veGenExt, err := veCli.callTool(ctx, "list_generate_rules", map[string]any{"zone": zoneA, "view": "external"})
+	if err != nil || !veGenExt.IsError || !strings.Contains(veGenExt.Text, "not_found") {
+		return fmt.Errorf("view_editor external list_generate_rules want not_found: %+v err=%w", veGenExt, err)
+	}
+	veGenInt, err := veCli.callTool(ctx, "list_generate_rules", map[string]any{"zone": zoneA, "view": "internal"})
+	if err != nil || veGenInt.IsError {
+		return fmt.Errorf("view_editor internal list_generate_rules failed: %+v err=%w", veGenInt, err)
 	}
 	veInt, err := veCli.callTool(ctx, "list_records", map[string]any{"zone": zoneA, "view": "internal", "include_inherited": true})
 	if err != nil || veInt.IsError || !strings.Contains(veInt.Text, "intrec") ||
@@ -1164,7 +1376,7 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 	if err != nil || !veGrp.IsError || !strings.Contains(veGrp.Text, "not_found") {
 		return fmt.Errorf("view_editor get_record_group without permission want not_found: %+v err=%w", veGrp, err)
 	}
-	checks += 7
+	checks += 10
 
 	if fullMCPURL != "" {
 		extraChecks, err := checkKeyCapableRoleMatrix(ctx, fullMCPURL, hc, actors)
@@ -1174,7 +1386,7 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 		checks += extraChecks
 	}
 
-	_, _ = fmt.Fprintf(out, "mcp: full role matrix passed (%d checks across 6 regular roles + 3 key-capable roles x 44 tools + view/group/key isolation & acme_only scope)\n", checks)
+	_, _ = fmt.Fprintf(out, "mcp: full role matrix passed (%d checks across 7 regular roles + 3 key-capable roles x 49 tools + view/group/generate/key isolation & acme_only scope)\n", checks)
 	return nil
 }
 

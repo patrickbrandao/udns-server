@@ -92,6 +92,8 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 		rotatedTSIG     = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x22}, 32))
 		tlsSource       = "file"
 		masterFP        = "aaaa1111bbbb2222"
+		genRuleExists   = false
+		genRuleSeq      = 0
 	)
 
 	// Pre-generate an ephemeral ECDSA key for mock export_dnssec_key / export_tls_key decryption checks.
@@ -112,12 +114,12 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 	}
 	mockCSRPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: mockCSRDER}))
 
-	want28 := append(core24ToolNames(), readKeyToolNames()...)
-	want31 := append(slices.Clone(want28), exportKeyToolNames()...)
-	want41 := append(slices.Clone(want28), lifecycleKeyToolNames()...)
-	want44 := all44ToolNames()
+	want33 := append(append(core24ToolNames(), readKeyToolNames()...), generate5ToolNames()...)
+	want36 := append(slices.Clone(want33), exportKeyToolNames()...)
+	want46 := append(slices.Clone(want33), lifecycleKeyToolNames()...)
+	want49 := all49ToolNames()
 	all16 := append(lifecycleKeyToolNames(), exportKeyToolNames()...)
-	destructiveMap := map[string]bool{"delete_zone": true, "delete_record_group": true}
+	destructiveMap := map[string]bool{"delete_zone": true, "delete_record_group": true, "delete_generate_rule": true}
 	requireConfirmTarget := map[string]bool{}
 	for _, n := range all16 {
 		destructiveMap[n] = true
@@ -127,37 +129,38 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 	toolsFor := func(mode, tok string) ([]string, bool) {
 		switch tok {
 		case "tok-global":
-			return want28, true
+			return want33, true
 		case "tok-global-keys":
 			if mode == "disabled" {
-				return want28, true
+				return want33, true
 			}
-			return want41, true
+			return want46, true
 		case "tok-global-export":
 			if mode == "full" {
-				return want31, true
+				return want36, true
 			}
-			return want28, true
+			return want33, true
 		case "tok-global-full":
 			switch mode {
 			case "disabled":
-				return want28, true
+				return want33, true
 			case "full":
-				return want44, true
+				return want49, true
 			default:
-				return want41, true
+				return want46, true
 			}
 		case "tok-scoped":
 			return []string{
 				"list_zones", "get_zone", "list_views", "list_records", "apply_changes", "import_zone", "export_zone",
 				"get_history", "restore", "get_dnssec", "list_dnssec_keys", "list_tsig_keys",
+				"list_generate_rules", "create_generate_rule", "update_generate_rule", "delete_generate_rule", "preview_generate_rule",
 			}, true
 		case "tok-scoped-full":
 			return []string{
-				"apply_changes", "create_tsig_key", "delete_tsig_key", "export_dnssec_key", "export_tsig_key",
+				"apply_changes", "create_generate_rule", "create_tsig_key", "delete_generate_rule", "delete_tsig_key", "export_dnssec_key", "export_tsig_key",
 				"export_zone", "get_dnssec", "get_history", "get_zone", "import_dnssec_key", "import_tsig_key",
-				"import_zone", "list_dnssec_keys", "list_records", "list_tsig_keys", "list_views", "list_zones",
-				"manage_dnssec", "restore", "rotate_tsig_key", "update_tsig_key",
+				"import_zone", "list_dnssec_keys", "list_generate_rules", "list_records", "list_tsig_keys", "list_views", "list_zones",
+				"manage_dnssec", "preview_generate_rule", "restore", "rotate_tsig_key", "update_generate_rule", "update_tsig_key",
 			}, true
 		case "tok-editor":
 			return []string{
@@ -166,23 +169,33 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 				"list_record_groups", "get_record_group", "list_group_records",
 				"attach_record_group", "detach_record_group", "get_group_history",
 				"list_dnssec_keys", "list_tsig_keys",
+				"list_generate_rules", "preview_generate_rule",
+			}, true
+		case "tok-editor-gen":
+			return []string{
+				"apply_changes", "create_generate_rule", "delete_generate_rule", "export_zone",
+				"get_dnssec", "get_history", "get_zone", "import_zone",
+				"list_dnssec_keys", "list_generate_rules", "list_records", "list_views", "list_zones",
+				"preview_generate_rule", "restore", "update_generate_rule",
 			}, true
 		case "tok-editor-full":
 			return []string{
 				"apply_changes", "attach_record_group", "create_tsig_key", "delete_tsig_key", "detach_record_group",
 				"export_tsig_key", "export_zone", "get_dnssec", "get_group_history", "get_history", "get_record_group",
-				"get_zone", "import_tsig_key", "import_zone", "list_dnssec_keys", "list_group_records", "list_record_groups",
-				"list_records", "list_tsig_keys", "list_views", "list_zones", "restore", "rotate_tsig_key", "update_tsig_key",
+				"get_zone", "import_tsig_key", "import_zone", "list_dnssec_keys", "list_generate_rules", "list_group_records", "list_record_groups",
+				"list_records", "list_tsig_keys", "list_views", "list_zones", "preview_generate_rule", "restore", "rotate_tsig_key", "update_tsig_key",
 			}, true
 		case "tok-viewer":
 			return []string{
 				"list_zones", "get_zone", "list_views", "list_records", "export_zone", "get_history", "get_dnssec",
 				"list_record_groups", "get_record_group", "list_group_records", "get_group_history", "list_dnssec_keys",
+				"list_generate_rules", "preview_generate_rule",
 			}, true
 		case "tok-view-editor", "tok-view-editor-full":
 			return []string{
 				"list_zones", "get_zone", "list_views", "list_records", "apply_changes", "import_zone", "export_zone",
 				"get_history", "restore", "get_dnssec", "list_dnssec_keys",
+				"list_generate_rules", "preview_generate_rule",
 			}, true
 		case "tok-acme":
 			return []string{"list_zones", "get_zone", "list_records", "apply_changes"}, true
@@ -268,11 +281,11 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 				case "tools/call":
 					name, _ := req.Params["name"].(string)
 					args, _ := req.Params["arguments"].(map[string]any)
-					if name == "list_record_groups" && tok == "tok-scoped" {
+					if name == "list_record_groups" && (tok == "tok-scoped" || tok == "tok-editor-gen") {
 						writeToolResult(w, req.ID, false, false, `{"items":[]}`)
 						return
 					}
-					if name == "list_tsig_keys" && tok == "tok-viewer" {
+					if name == "list_tsig_keys" && (tok == "tok-viewer" || tok == "tok-editor-gen") {
 						writeToolResult(w, req.ID, false, false, `{"items":[]}`)
 						return
 					}
@@ -389,8 +402,12 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 					case "export_zone":
 						mu.Lock()
 						imp := importedContent
+						hasGen := genRuleExists
 						mu.Unlock()
 						exp := "$ORIGIN " + z + ".\n" + imp
+						if hasGen {
+							exp += "$GENERATE 1-20 mcpgen-$ 600 IN A 192.0.2.$\n"
+						}
 						expJSON, err := json.Marshal(map[string]string{"zone": z, "content": exp})
 						if err != nil {
 							t.Errorf("marshal export_zone: %v", err)
@@ -563,6 +580,73 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 						fp := masterFP
 						mu.Unlock()
 						writeToolResult(w, req.ID, false, false, fmt.Sprintf(`{"fingerprint":%q,"encrypted_secrets":4}`, fp))
+					// --- 5 F21 $GENERATE tools ---
+					case "list_generate_rules":
+						if tok == "tok-view-editor" || tok == "tok-view-editor-full" {
+							vw, _ := args["view"].(string)
+							switch vw {
+							case "":
+								writeToolResult(w, req.ID, true, false, `{"code":"view_access_denied"}`)
+							case "external":
+								writeToolResult(w, req.ID, true, false, `{"code":"not_found"}`)
+							default:
+								writeToolResult(w, req.ID, false, false, `{"items":[],"warnings":[]}`)
+							}
+							return
+						}
+						mu.Lock()
+						exists := genRuleExists
+						mu.Unlock()
+						if z == "lifecycle.mcp.test" && !exists {
+							writeToolResult(w, req.ID, false, false, `{"items":[],"warnings":[]}`)
+							return
+						}
+						writeToolResult(w, req.ID, false, false, `{"items":[{"id":"gen-1","zone":"`+z+`","version":"gv1"}],"warnings":[]}`)
+					case "create_generate_rule":
+						dry, _ := args["dry_run"].(bool)
+						if dry {
+							samples := make([]map[string]any, 10)
+							for i := range samples {
+								samples[i] = map[string]any{"position": "first", "name": fmt.Sprintf("mcpgen-%d.%s", i+1, z), "type": "A", "ttl": 300, "records": []string{fmt.Sprintf("192.0.2.%d", i+1)}}
+							}
+							b := mustJSON(t, map[string]any{
+								"dry_run":        true,
+								"rule":           map[string]any{"id": "", "zone": z, "mode": "range"},
+								"samples":        samples,
+								"paired_samples": []any{},
+								"warnings":       []any{},
+							})
+							writeToolResult(w, req.ID, false, false, string(b))
+							return
+						}
+						mu.Lock()
+						genRuleSeq++
+						ver := fmt.Sprintf("gen-v%d", genRuleSeq)
+						if z == "lifecycle.mcp.test" {
+							genRuleExists = true
+						}
+						mu.Unlock()
+						b := mustJSON(t, map[string]any{
+							"dry_run": false,
+							"rule":    map[string]any{"id": "gen-1", "zone": z, "version": ver},
+						})
+						writeToolResult(w, req.ID, false, false, string(b))
+					case "update_generate_rule":
+						mu.Lock()
+						genRuleSeq++
+						ver := fmt.Sprintf("gen-v%d", genRuleSeq)
+						mu.Unlock()
+						b := mustJSON(t, map[string]any{"id": "gen-1", "zone": z, "version": ver, "ttl": 600})
+						writeToolResult(w, req.ID, false, false, string(b))
+					case "delete_generate_rule":
+						if z == "lifecycle.mcp.test" {
+							mu.Lock()
+							genRuleExists = false
+							mu.Unlock()
+						}
+						writeToolResult(w, req.ID, false, false, `{"deleted":true}`)
+					case "preview_generate_rule":
+						writeToolResult(w, req.ID, false, false, `{"source":"generate","rrsets":[{"name":"mcpgen-7","type":"A","ttl":300,"records":["192.0.2.7"]}]}`)
 					}
 				}
 				return
@@ -618,6 +702,8 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 					tok = "tok-scoped-full"
 				case "mcp-mcp-editor":
 					tok = "tok-editor"
+				case "mcp-editor-gen":
+					tok = "tok-editor-gen"
 				case "mcp-mcp-editor-full":
 					tok = "tok-editor-full"
 				case "mcp-mcp-viewer":
@@ -635,9 +721,9 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 				_, _ = io.WriteString(w, `{"items":[{"origin":"mcp"},{"origin":"mcp"},{"origin":"mcp"},{"origin":"mcp"}]}`)
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/audit":
 				if r.URL.Query().Get("cursor") == "" {
-					_, _ = io.WriteString(w, `{"items":[{"action":"dnssec.import","origin":"mcp"},{"action":"dnssec.export","origin":"mcp"},{"action":"tsig_key.create","origin":"mcp"}],"next_cursor":"p2"}`)
+					_, _ = io.WriteString(w, `{"items":[{"action":"dnssec.import","origin":"mcp"},{"action":"dnssec.export","origin":"mcp"},{"action":"tsig_key.create","origin":"mcp"},{"action":"generate.create","origin":"mcp"}],"next_cursor":"p2"}`)
 				} else {
-					_, _ = io.WriteString(w, `{"items":[{"action":"tsig_key.rotate","origin":"mcp"},{"action":"tls.export","origin":"mcp"},{"action":"system.rotate_master_key","origin":"mcp"}],"next_cursor":null}`)
+					_, _ = io.WriteString(w, `{"items":[{"action":"tsig_key.rotate","origin":"mcp"},{"action":"tls.export","origin":"mcp"},{"action":"system.rotate_master_key","origin":"mcp"},{"action":"generate.update","origin":"mcp"},{"action":"generate.delete","origin":"mcp"}],"next_cursor":null}`)
 				}
 			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/dnssec"):
 				w.Header().Set("ETag", `"v1"`)

@@ -17,6 +17,18 @@ edit alone, and [dns.md](dns.md#time-and-memory) the one of DNSSEC.
 | Reusable record groups (500 linked zones, reactive compile) | ≤ 256 MiB RAM, zero hot-path overhead | `specs/021` RNF-01 |
 | Multi-tenancy & `v0.15.0 ↔ v0.16.0` fail-closed rolling upgrade | ≤ 256 MiB RAM, `0` leaks, `0` invalid batches | `specs/022` / `D-0034` / `D-0070` |
 | Private key management (BIND import, zero-drop TLS/CSR, ACME `keyChange`, `rotate-master-key`) | ≤ 256 MiB RAM, `0` dropped connections, `0` leaks | `specs/020` / `D-0071` |
+| Dynamic `$GENERATE` & on-the-fly RFC 4470 DNSSEC (IPv6 `/64` O(1), *water torture*, `v3 ↔ v4`) | ≥ 10,000 DNS queries/s, ≤ 5 ms, ≤ 256 MiB RAM, `0` leaks | `specs/023` / `D-0072` |
+
+## Phase F21 dynamic `$GENERATE` and RFC 4470 DNSSEC E2E verification (`v0.18.0`)
+
+Measured on Phase F21 (`task 140`, macOS `Darwin 27.2.0 arm64`, Docker Engine `linux/arm64`, Go `go1.27.5`,
+`2026-12-30`) in read-only, non-root `1 CPU / 256 MB` containers (`specs/003`):
+
+| Suite | Workload & container limits | Measured result (`v0.18.0` F21) |
+|---|---|---|
+| `make generate` (`specs/023`, `D-0034`, `D-0072`) | Real BIND 9.20 `named-checkzone -D` parity (10 directives across `d`/`o`/`x`/`X`/`n`/`N`/offsets/width/step/`$$`), bidirectional `linked_pair` + `suppress_paired_override` + `sync_ptr`, IPv6 `/64` CIDR O(1) benchmark (unsigned + DNSSEC warm-LRU `DO=1`), independent NLnet Labs `unbound` (`AD=1`) + BIND `delv +vtrace` validation on `ns1`/`ns2` (IPv4/IPv6 `/64`/nibble ENT/wildcards/`Auto-PTR`/Ed25519/CSK rollover `13→13`/Algorithm Rollover `13→15` Step 1), *water torture* rate-limit flood, BIND import/export + signed `expand_in_xfr` AXFR (`dnssec-verify -z`), real `v0.17.0 (v3) ↔ v0.18.0 (v4)` P2P rolling upgrade, and zero-leak scan | Passed in `40 s`; `66` exact BIND 9.20 record comparisons (`0` synthetic RRsets stored); IPv6 `/64` unsigned = **`11,498 qps`** (`99.99% ≤ 5 ms`, `server_p99_upper=0.05 ms`), DNSSEC warm-LRU `DO=1` = **`11,497 qps`** (`99.94% ≤ 5 ms`, `server_p99_upper=0.10 ms`, `69,000` LRU hits, `0` errors); `82` `unbound` `AD=1` + `82` `delv +vtrace` DNSSEC proofs passed; *water torture* (`1,600` flood): `1,583` rate-limited (`SERVFAIL` + EDE `Other`), `120/120` pre-signed & `120/120` LRU-cached `NOERROR`; signed AXFR (`90` RRs) passed `dnssec-verify -z`; `v0.17.0 ↔ v0.18.0` in-place upgrade converged (`0` `invalid_batches`); `cgroup memory.peak` = `85.4 MiB` (`ns1`), `58.1 MiB` (`ns2`), `90.6 MiB` (`wt`), `83.7 MiB` (`rollnew`), `41.2 / 32.7 MiB` (`rollold v0.17.0 / v0.18.0`); `35` log files scanned against `66` secret canaries with `0` leaks |
+| `make mcp` (`specs/012`, `specs/020`, `specs/021`, `specs/022`, `specs/023`) | Independent Streamable HTTP JSON-RPC 2.0 client across all 49 tools (24 core + 20 key management + 5 `$GENERATE` tools), `mcp.key_management` (`disabled=33`, `lifecycle=46`, `full=49`), `manage_generate`/`manage_keys`/`export_private_keys` scopes, prompt-injection invariance, and 10 token roles (7 regular + 3 key-capable) | Passed in `33 s`; all `49` tools verified with `origin="mcp"` in history and `audit_log`, prompt-injection byte-for-byte unchanged, `346` role-matrix checks passed (`0` failures) |
+| `make sync` (`specs/008`, `D-0012`, `D-0034`) | 5-node mesh behind 100 ms one-way latency proxy (200 ms RTT), chaos + 6 `SIGKILL` cycles + snapshot recovery, slow-peer drop, `SIGHUP` secret rotation, bidirectional `v3 ↔ v4` compatibility, and `D-0012` channel attacks | Passed in `41 s`; all-4-peers propagation (`n=200`): `p50=143 ms`, `p95=156 ms`, `p99=159 ms`, `max=165 ms`, `100.00% ≤ 1 s`; `SIGHUP` rotation `max_disconnect=0 s`; bidirectional `v3 ↔ v4` verified (`v99` refused with `incompatible_version`) |
 
 ## Phase F20 private key management E2E verification (`v0.17.0`)
 
@@ -312,6 +324,8 @@ make views
 make dot-doh
 make groups
 make multitenancy
+make keys
+make generate
 ```
 
 The cost of each request in a large zone, and of each edit in memory, without the network:

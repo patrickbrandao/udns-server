@@ -1029,7 +1029,7 @@ func (r *runner) runSecretRotationScenario(ctx context.Context) error {
 	return nil
 }
 
-// Scenario 5: Bidirectional compatibility with previous minor protocol version (v1 <-> v2)
+// Scenario 5: Bidirectional compatibility with previous minor protocol version (PreviousProtocolVersion <-> ProtocolVersion)
 // and clear refusal of incompatible protocol versions (specs/008:154).
 func (r *runner) runVersionCompatScenario(ctx context.Context, adminTok string) error {
 	r.logf("sync [5/6 version-compat]: testing bidirectional v%d <-> v%d sync and incompatible version refusal",
@@ -1043,23 +1043,23 @@ func (r *runner) runVersionCompatScenario(ctx context.Context, adminTok string) 
 		return err
 	}
 
-	// Start a real in-process sync.Engine speaking ONLY PreviousProtocolVersion (1).
-	tmpDir, err := os.MkdirTemp("", "udns-sync-v1-*")
+	// Start a real in-process sync.Engine speaking ONLY PreviousProtocolVersion (e.g. v3).
+	tmpDir, err := os.MkdirTemp("", "udns-sync-prev-*")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
-	v1Store, err := store.Open(ctx, tmpDir)
+	prevStore, err := store.Open(ctx, tmpDir)
 	if err != nil {
-		return fmt.Errorf("open v1 store: %w", err)
+		return fmt.Errorf("open v%d store: %w", usync.PreviousProtocolVersion, err)
 	}
-	defer func() { _ = v1Store.Close() }()
+	defer func() { _ = prevStore.Close() }()
 
-	v1Engine, err := usync.New(usync.Options{
-		Store:       v1Store,
-		ServerName:  "v1-compat-peer.sync.test",
-		Software:    "0.0.3-compat",
+	prevEngine, err := usync.New(usync.Options{
+		Store:       prevStore,
+		ServerName:  fmt.Sprintf("v%d-compat-peer.sync.test", usync.PreviousProtocolVersion),
+		Software:    "0.17.0-compat",
 		Listen:      "127.0.0.1:0",
 		Peers:       []string{r.nodes[0].SyncAddr},
 		GroupSecret: []byte(r.cfg.GroupSecret),
@@ -1067,107 +1067,109 @@ func (r *runner) runVersionCompatScenario(ctx context.Context, adminTok string) 
 		ProtocolMax: usync.PreviousProtocolVersion,
 	})
 	if err != nil {
-		return fmt.Errorf("create v1 engine: %w", err)
+		return fmt.Errorf("create v%d engine: %w", usync.PreviousProtocolVersion, err)
 	}
-	if err := v1Engine.Start(ctx); err != nil {
-		return fmt.Errorf("start v1 engine: %w", err)
+	if err := prevEngine.Start(ctx); err != nil {
+		return fmt.Errorf("start v%d engine: %w", usync.PreviousProtocolVersion, err)
 	}
-	v1Stopped := false
-	stopV1 := func() {
-		if !v1Stopped {
-			v1Stopped = true
+	prevStopped := false
+	stopPrev := func() {
+		if !prevStopped {
+			prevStopped = true
 			shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			_ = v1Engine.Stop(shutCtx)
+			_ = prevEngine.Stop(shutCtx)
 		}
 	}
-	defer stopV1()
+	defer stopPrev()
 
-	// Wait for v1 peer to complete initial copy from ns1 (v2).
+	// Wait for previous-version peer to complete initial copy from ns1 (current ProtocolVersion).
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
-		if v1Store.FirstCopyDone() && v1Engine.Status().PeersConnected >= 1 {
+		if prevStore.FirstCopyDone() && prevEngine.Status().PeersConnected >= 1 {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if !v1Store.FirstCopyDone() {
-		return fmt.Errorf("v1 peer did not complete initial copy from v2 server (status=%+v)", v1Engine.Status())
+	if !prevStore.FirstCopyDone() {
+		return fmt.Errorf("v%d peer did not complete initial copy from v%d server (status=%+v)",
+			usync.PreviousProtocolVersion, usync.ProtocolVersion, prevEngine.Status())
 	}
 
-	// Direction 1: v2 (ns1) -> v1 peer.
-	if _, err := r.api.putRRset(ctx, r.nodes[0].HTTPSURL, adminTok, zone, "from-v2", "TXT", 60, []string{`"hello-v1"`}, "*"); err != nil {
+	// Direction 1: current ProtocolVersion (ns1) -> previous-version peer.
+	if _, err := r.api.putRRset(ctx, r.nodes[0].HTTPSURL, adminTok, zone, "from-curr", "TXT", 60, []string{`"hello-prev"`}, "*"); err != nil {
 		return err
 	}
 	zName, err := dns.ParseName(zone)
 	if err != nil {
 		return err
 	}
-	fromV2Name, err := dns.ParseName("from-v2." + zone)
+	fromCurrName, err := dns.ParseName("from-curr." + zone)
 	if err != nil {
 		return err
 	}
-	v2ToV1OK := false
+	currToPrevOK := false
 	deadline = time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
-		it, gErr := v1Store.Item(ctx, store.Key{Kind: store.KindRRset, Zone: zName, Name: fromV2Name, Type: dns.TypeTXT})
+		it, gErr := prevStore.Item(ctx, store.Key{Kind: store.KindRRset, Zone: zName, Name: fromCurrName, Type: dns.TypeTXT})
 		if gErr == nil && it.Value.RRset != nil {
 			for rec := range it.Value.RRset.Records() {
-				if strings.Contains(string(dns.AppendData(nil, dns.TypeTXT, rec.Data)), "hello-v1") {
-					v2ToV1OK = true
+				if strings.Contains(string(dns.AppendData(nil, dns.TypeTXT, rec.Data)), "hello-prev") {
+					currToPrevOK = true
 					break
 				}
 			}
-			if v2ToV1OK {
+			if currToPrevOK {
 				break
 			}
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if !v2ToV1OK {
-		return errors.New("v2 -> v1 synchronization failed: from-v2 TXT not received by v1 peer")
+	if !currToPrevOK {
+		return fmt.Errorf("v%d -> v%d synchronization failed: from-curr TXT not received by v%d peer",
+			usync.ProtocolVersion, usync.PreviousProtocolVersion, usync.PreviousProtocolVersion)
 	}
 
-	// Direction 2: v1 peer -> v2 (ns1 and ns2).
-	fromV1Name, err := dns.ParseName("from-v1." + zone)
+	// Direction 2: previous-version peer -> current ProtocolVersion (ns1 and ns2).
+	fromPrevName, err := dns.ParseName("from-prev." + zone)
 	if err != nil {
 		return err
 	}
-	rdata, err := dns.ParseData(dns.TypeTXT, `"hello-v2"`, zName)
+	rdata, err := dns.ParseData(dns.TypeTXT, `"hello-curr"`, zName)
 	if err != nil {
 		return err
 	}
-	rrset, err := dns.NewRRset(fromV1Name, dns.TypeTXT, 60, [][]byte{rdata})
+	rrset, err := dns.NewRRset(fromPrevName, dns.TypeTXT, 60, [][]byte{rdata})
 	if err != nil {
 		return err
 	}
-	_, err = v1Store.Commit(ctx, store.Edit{
-		Author: "v1-compat",
+	_, err = prevStore.Commit(ctx, store.Edit{
+		Author: "prev-compat",
 		Source: store.SourceAPI,
 		Items: []store.EditItem{{
-			Key:   store.Key{Kind: store.KindRRset, Zone: zName, Name: fromV1Name, Type: dns.TypeTXT},
+			Key:   store.Key{Kind: store.KindRRset, Zone: zName, Name: fromPrevName, Type: dns.TypeTXT},
 			Value: store.Value{RRset: &rrset},
 		}},
 	})
 	if err != nil {
-		return fmt.Errorf("commit on v1 store: %w", err)
+		return fmt.Errorf("commit on v%d store: %w", usync.PreviousProtocolVersion, err)
 	}
 
-	if err := r.waitDNSRecordOnAll(ctx, r.nodes[:2], "from-v1."+zone+".", `"hello-v2"`, 15*time.Second); err != nil {
-		return fmt.Errorf("v1 -> v2 synchronization failed: %w", err)
+	if err := r.waitDNSRecordOnAll(ctx, r.nodes[:2], "from-prev."+zone+".", `"hello-curr"`, 15*time.Second); err != nil {
+		return fmt.Errorf("v%d -> v%d synchronization failed: %w", usync.PreviousProtocolVersion, usync.ProtocolVersion, err)
 	}
 
-	// Stop v1 peer and remove it from the server list so the 5-node mesh stays clean.
-	v1ID := v1Store.ServerID().String()
-	stopV1()
+	// Stop previous-version peer and remove it from the server list so the 5-node mesh stays clean.
+	prevID := prevStore.ServerID().String()
+	stopPrev()
 	servers, err := r.api.listServers(ctx, r.nodes[0].HTTPSURL, adminTok)
 	if err != nil {
 		return err
 	}
 	for _, s := range servers {
-		if s.ID == v1ID {
+		if s.ID == prevID {
 			if err := r.api.removeServer(ctx, r.nodes[0].HTTPSURL, adminTok, s.ID, s.Version); err != nil {
-				return fmt.Errorf("remove v1 peer: %w", err)
+				return fmt.Errorf("remove v%d peer: %w", usync.PreviousProtocolVersion, err)
 			}
 			break
 		}

@@ -113,10 +113,11 @@
 #                Docker must be running
 #   mcp          runs an independent Streamable HTTP JSON-RPC 2.0 MCP client against udns-server
 #                across all 3 mcp.key_management modes (disabled, lifecycle, full) to verify
-#                transport/auth refusals, all 44 tools (24 core/view/record-group tools + 20 F20
-#                private-key tools) with origin="mcp" history/audit, prompt-injection TXT
-#                isolation, and the complete role + key-capability matrix (specs/010, specs/012,
-#                specs/020, specs/021, specs/022; test/mcp); Docker must be running
+#                transport/auth refusals, all 49 tools (24 core/view/record-group tools + 20 F20
+#                private-key tools + 5 F21 $GENERATE tools) with origin="mcp" history/audit,
+#                prompt-injection TXT isolation, and the complete role + key-capability matrix
+#                (specs/010, specs/012, specs/020, specs/021, specs/022, specs/023; test/mcp);
+#                Docker must be running
 #   retention    verifies every specs/004 retention period (including S3 30d rotation against
 #                VersityGW), timed query-log/debug auto-expiry across real process restart,
 #                stuck log destinations (FIFO + non-reading TCP syslog) with zero lost security
@@ -159,6 +160,14 @@
 #                TLS upload & CSR zero-drop hot-reload across HTTPS/DoH/DoT/DoQ + Pebble ACME
 #                renew/keyChange, atomic rotate-master-key across container stop/start, and
 #                mandatory zero-leak log scan (specs/020, D-0071; test/keys); Docker must be running
+#   generate     proves Phase F21 (Dynamic $GENERATE & On-the-Fly RFC 4470 DNSSEC) end-to-end:
+#                real BIND named-checkzone -D parity (d/o/x/X/n/N/offset/width/step/$$), linked_pair
+#                with suppress_paired_override & sync_ptr, O(1) IPv6 /64 <= 256 MB RAM & >= 10k QPS
+#                (>= 99% <= 5 ms), independent Unbound (AD=1) + BIND delv +vtrace validation on ns1
+#                & ns2 (incl. Auto-PTR, wildcards, ENT, CSK & algorithm rollovers), water-torture
+#                rate limiting vs pre-signed/LRU answers, BIND import/export + expand_in_xfr AXFR
+#                (incl. dnssec-verify), real v0.17.0 (v3) <-> v0.18.0 (v4) P2P rolling upgrade, and
+#                zero-leak log scan (specs/023, D-0072; test/generate); Docker must be running
 #   fuzz         runs every fuzz target of the repository, FUZZ_SECONDS in all, and fails on an
 #                input that breaks one or that never ends (scripts/check-fuzz.sh)
 #
@@ -308,7 +317,7 @@ endif
 # the phases that create them (specs/PLAN.md).
 override CHECK_STEPS := fmt tidy orphans ignored contract web-format web-lint web-types web-build web-budget licenses compile lint \
 	test coverage image-test web-test vuln web-audit secrets build
-override CHECK_FULL_STEPS := vuln-full store-norace web-browser containers compare validate crash roles load sync acme backup mcp retention mvp views dot-doh groups multitenancy keys fuzz
+override CHECK_FULL_STEPS := vuln-full store-norace web-browser containers compare validate crash roles load sync acme backup mcp retention mvp views dot-doh groups multitenancy keys generate fuzz
 
 # check and check-full run their steps here, while make reads this file (see above). The
 # lines "check: all steps passed" and "check-full: all steps passed" come from
@@ -380,7 +389,7 @@ go_files = git ls-files -z --cached --others --exclude-standard -- '*.go' | \
 # The steps of check run one at a time, in the listed order, even with make -j.
 .NOTPARALLEL:
 
-.PHONY: help tools hooks check check-full check-selftest clean store-norace containers compare validate crash roles load sync acme backup mcp retention mvp views dot-doh groups multitenancy keys fuzz \
+.PHONY: help tools hooks check check-full check-selftest clean store-norace containers compare validate crash roles load sync acme backup mcp retention mvp views dot-doh groups multitenancy keys generate fuzz \
 	dist image dev-up dev-down fmt fmt-fix tidy orphans ignored contract contract-write licenses licenses-write compile lint test coverage image-test vuln vuln-full secrets build \
 	web-deps web-format web-lint web-types web-build web-budget web-test web-audit web-browser
 
@@ -597,7 +606,7 @@ backup:
 
 # Nothing of it enters the product. See scripts/check-mcp.sh.
 mcp:
-	@$(call banner,mcp: independent Streamable HTTP MCP client all 44 tools 3 key modes and role matrix)
+	@$(call banner,mcp: independent Streamable HTTP MCP client all 49 tools 3 key modes and role matrix)
 	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-mcp.sh' '$(subst ','\'',$(CACHE_DIR))' || \
 		$(call fail,mcp,MCP protocol tools or role matrix checks failed; see the output above)
 
@@ -642,6 +651,12 @@ keys:
 	@$(call banner,keys: F20 BIND 5-alg import zero-drop TLS/DoQ/ACME keyChange master-key rotation and zero-leak scan)
 	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-keys.sh' '$(subst ','\'',$(CACHE_DIR))' || \
 		$(call fail,keys,F20 private key management E2E suite failed; see the output above)
+
+# Nothing of it enters the product. See scripts/check-generate.sh.
+generate:
+	@$(call banner,generate: F21 BIND parity linked_pair IPv6 /64 O(1) RFC 4470 Unbound/delv water-torture XFR and v3-v4 sync)
+	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-generate.sh' '$(subst ','\'',$(CACHE_DIR))' || \
+		$(call fail,generate,F21 dynamic GENERATE and RFC 4470 DNSSEC E2E suite failed; see the output above)
 
 # Fixed here, for all the targets together: see "Long fuzzing" in docs/development.md for why it is
 # this long, and for how to run it longer.

@@ -63,10 +63,18 @@ func exportKeyToolNames() []string {
 	}
 }
 
-func all44ToolNames() []string {
-	out := make([]string, 0, 44)
+func generate5ToolNames() []string {
+	return []string{
+		"create_generate_rule", "delete_generate_rule", "list_generate_rules",
+		"preview_generate_rule", "update_generate_rule",
+	}
+}
+
+func all49ToolNames() []string {
+	out := make([]string, 0, 49)
 	out = append(out, core24ToolNames()...)
 	out = append(out, readKeyToolNames()...)
+	out = append(out, generate5ToolNames()...)
 	out = append(out, lifecycleKeyToolNames()...)
 	out = append(out, exportKeyToolNames()...)
 	return out
@@ -155,24 +163,24 @@ func assertNoCacheHeaders(label string, h http.Header) error {
 	return nil
 }
 
-// checkKeyManagementModesAnd20Tools verifies the 44-tool MCP catalog across all 3 mcp.key_management
+// checkKeyManagementModesAnd20Tools verifies the 49-tool MCP catalog across all 3 mcp.key_management
 // modes (disabled, lifecycle, full), all token capability combinations (manage_keys / export_private_keys),
-// and exercises every one of the 20 new private-key MCP tools end-to-end.
+// and exercises every one of the 20 private-key MCP tools end-to-end.
 func checkKeyManagementModesAnd20Tools(ctx context.Context, cfg keyModesConfig, hc *http.Client, actors actorSet, out io.Writer) error {
-	want28 := append(core24ToolNames(), readKeyToolNames()...)
-	want31 := append(slices.Clone(want28), exportKeyToolNames()...)
-	want41 := append(slices.Clone(want28), lifecycleKeyToolNames()...)
-	want44 := all44ToolNames()
+	want33 := append(append(core24ToolNames(), readKeyToolNames()...), generate5ToolNames()...)
+	want36 := append(slices.Clone(want33), exportKeyToolNames()...)
+	want46 := append(slices.Clone(want33), lifecycleKeyToolNames()...)
+	want49 := all49ToolNames()
 	all16WriteAndExport := append(lifecycleKeyToolNames(), exportKeyToolNames()...)
 
 	// 1. Default mode ("lifecycle") on cfg.lifecycleMCP:
-	// - regular globalAdmin -> 28 tools; all 16 lifecycle+export tools refused.
-	// - globalAdminKeys (manage_keys=true) -> 41 tools; all 3 export tools hidden & refused.
-	// - globalAdminFull (manage_keys=true, export_private_keys=true) -> STILL 41 tools; all 3 export tools hidden & refused.
+	// - regular globalAdmin -> 33 tools; all 16 lifecycle+export tools refused.
+	// - globalAdminKeys (manage_keys=true) -> 46 tools; all 3 export tools hidden & refused.
+	// - globalAdminFull (manage_keys=true, export_private_keys=true) -> STILL 46 tools; all 3 export tools hidden & refused.
 	lifeReg := &mcpClient{endpoint: cfg.lifecycleMCP, http: hc, token: actors.globalAdmin, pace: mcpClientPace}
 	if got, _, err := lifeReg.listTools(ctx); err != nil {
 		return err
-	} else if err := assertToolNames("lifecycle/global_admin", got, want28); err != nil {
+	} else if err := assertToolNames("lifecycle/global_admin", got, want33); err != nil {
 		return err
 	}
 	if err := assertMCPForbidden(ctx, lifeReg, "lifecycle/global_admin", all16WriteAndExport); err != nil {
@@ -182,7 +190,7 @@ func checkKeyManagementModesAnd20Tools(ctx context.Context, cfg keyModesConfig, 
 	lifeKeys := &mcpClient{endpoint: cfg.lifecycleMCP, http: hc, token: actors.globalAdminKeys, pace: mcpClientPace}
 	if got, _, err := lifeKeys.listTools(ctx); err != nil {
 		return err
-	} else if err := assertToolNames("lifecycle/global_admin_keys", got, want41); err != nil {
+	} else if err := assertToolNames("lifecycle/global_admin_keys", got, want46); err != nil {
 		return err
 	}
 	if err := assertMCPForbidden(ctx, lifeKeys, "lifecycle/global_admin_keys", exportKeyToolNames()); err != nil {
@@ -192,7 +200,7 @@ func checkKeyManagementModesAnd20Tools(ctx context.Context, cfg keyModesConfig, 
 	lifeFull := &mcpClient{endpoint: cfg.lifecycleMCP, http: hc, token: actors.globalAdminFull, pace: mcpClientPace}
 	if got, _, err := lifeFull.listTools(ctx); err != nil {
 		return err
-	} else if err := assertToolNames("lifecycle/global_admin_full", got, want41); err != nil {
+	} else if err := assertToolNames("lifecycle/global_admin_full", got, want46); err != nil {
 		return err
 	}
 	if err := assertMCPForbidden(ctx, lifeFull, "lifecycle/global_admin_full", exportKeyToolNames()); err != nil {
@@ -200,12 +208,12 @@ func checkKeyManagementModesAnd20Tools(ctx context.Context, cfg keyModesConfig, 
 	}
 
 	// 2. Disabled mode ("disabled") on cfg.disabledMCP:
-	// Even globalAdminFull sees ONLY 28 tools, and all 16 lifecycle+export tools return forbidden.
+	// Even globalAdminFull sees ONLY 33 tools, and all 16 lifecycle+export tools return forbidden.
 	if cfg.disabledMCP != "" {
 		disFull := &mcpClient{endpoint: cfg.disabledMCP, http: hc, token: actors.globalAdminFull, pace: mcpClientPace}
 		if got, _, err := disFull.listTools(ctx); err != nil {
 			return err
-		} else if err := assertToolNames("disabled/global_admin_full", got, want28); err != nil {
+		} else if err := assertToolNames("disabled/global_admin_full", got, want33); err != nil {
 			return err
 		}
 		if err := assertMCPForbidden(ctx, disFull, "disabled/global_admin_full", all16WriteAndExport); err != nil {
@@ -214,26 +222,26 @@ func checkKeyManagementModesAnd20Tools(ctx context.Context, cfg keyModesConfig, 
 	}
 
 	if cfg.fullMCP == "" {
-		_, _ = fmt.Fprintln(out, "mcp: key management lifecycle mode verified (28/41 tool gates)")
+		_, _ = fmt.Fprintln(out, "mcp: key management lifecycle mode verified (33/46 tool gates)")
 		return nil
 	}
 
 	// 3. Full mode ("full") on cfg.fullMCP:
-	// - globalAdmin (no flags) -> 28 tools
-	// - globalAdminKeys (manage_keys=true) -> 41 tools (export_* hidden & forbidden)
-	// - globalAdminExport (export_private_keys=true only) -> 31 tools (lifecycle tools hidden & forbidden)
-	// - globalAdminFull (both flags) -> ALL 44 tools with DestructiveHint & confirm_target!
+	// - globalAdmin (no flags) -> 33 tools
+	// - globalAdminKeys (manage_keys=true) -> 46 tools (export_* hidden & forbidden)
+	// - globalAdminExport (export_private_keys=true only) -> 36 tools (lifecycle tools hidden & forbidden)
+	// - globalAdminFull (both flags) -> ALL 49 tools with DestructiveHint & confirm_target!
 	fullReg := &mcpClient{endpoint: cfg.fullMCP, http: hc, token: actors.globalAdmin, pace: mcpClientPace}
 	if got, _, err := fullReg.listTools(ctx); err != nil {
 		return err
-	} else if err := assertToolNames("full/global_admin", got, want28); err != nil {
+	} else if err := assertToolNames("full/global_admin", got, want33); err != nil {
 		return err
 	}
 
 	fullKeys := &mcpClient{endpoint: cfg.fullMCP, http: hc, token: actors.globalAdminKeys, pace: mcpClientPace}
 	if got, _, err := fullKeys.listTools(ctx); err != nil {
 		return err
-	} else if err := assertToolNames("full/global_admin_keys", got, want41); err != nil {
+	} else if err := assertToolNames("full/global_admin_keys", got, want46); err != nil {
 		return err
 	}
 	if err := assertMCPForbidden(ctx, fullKeys, "full/global_admin_keys", exportKeyToolNames()); err != nil {
@@ -243,7 +251,7 @@ func checkKeyManagementModesAnd20Tools(ctx context.Context, cfg keyModesConfig, 
 	fullExpOnly := &mcpClient{endpoint: cfg.fullMCP, http: hc, token: actors.globalAdminExport, pace: mcpClientPace}
 	if got, _, err := fullExpOnly.listTools(ctx); err != nil {
 		return err
-	} else if err := assertToolNames("full/global_admin_export_only", got, want31); err != nil {
+	} else if err := assertToolNames("full/global_admin_export_only", got, want36); err != nil {
 		return err
 	}
 	if err := assertMCPForbidden(ctx, fullExpOnly, "full/global_admin_export_only", lifecycleKeyToolNames()); err != nil {
@@ -255,7 +263,7 @@ func checkKeyManagementModesAnd20Tools(ctx context.Context, cfg keyModesConfig, 
 	if err != nil {
 		return err
 	}
-	if err := assertToolNames("full/global_admin_full", fullTools, want44); err != nil {
+	if err := assertToolNames("full/global_admin_full", fullTools, want49); err != nil {
 		return err
 	}
 	if err := assertDestructiveAndConfirmTarget(fullTools, all16WriteAndExport); err != nil {
@@ -553,7 +561,7 @@ func checkKeyManagementModesAnd20Tools(ctx context.Context, cfg keyModesConfig, 
 		}
 	}
 
-	_, _ = fmt.Fprintln(out, "mcp: all 44 tools & 3 mcp.key_management modes (disabled=28, lifecycle=41, full=44) + all 20 key tools passed with zero audit leakage")
+	_, _ = fmt.Fprintln(out, "mcp: all 49 tools & 3 mcp.key_management modes (disabled=33, lifecycle=46, full=49) + all 20 key tools passed with zero audit leakage")
 	return nil
 }
 
@@ -609,7 +617,7 @@ func verifyMCPKeyAuditEntries(ctx context.Context, rest *restClient, token strin
 func checkKeyCapableRoleMatrix(ctx context.Context, fullMCPURL string, hc *http.Client, actors actorSet) (int, error) {
 	checks := 0
 
-	// 1. editorFull (zoneA editor + matrixGroup viewer + manage_keys + export_private_keys): 24 tools.
+	// 1. editorFull (zoneA editor without manage_generate + matrixGroup viewer + manage_keys + export_private_keys): 26 tools.
 	edCli := &mcpClient{endpoint: fullMCPURL, http: hc, token: actors.editorFull, pace: mcpClientPace}
 	edTools, _, err := edCli.listTools(ctx)
 	if err != nil {
@@ -618,8 +626,8 @@ func checkKeyCapableRoleMatrix(ctx context.Context, fullMCPURL string, hc *http.
 	wantEdFull := []string{
 		"apply_changes", "attach_record_group", "create_tsig_key", "delete_tsig_key", "detach_record_group",
 		"export_tsig_key", "export_zone", "get_dnssec", "get_group_history", "get_history", "get_record_group",
-		"get_zone", "import_tsig_key", "import_zone", "list_dnssec_keys", "list_group_records", "list_record_groups",
-		"list_records", "list_tsig_keys", "list_views", "list_zones", "restore", "rotate_tsig_key", "update_tsig_key",
+		"get_zone", "import_tsig_key", "import_zone", "list_dnssec_keys", "list_generate_rules", "list_group_records", "list_record_groups",
+		"list_records", "list_tsig_keys", "list_views", "list_zones", "preview_generate_rule", "restore", "rotate_tsig_key", "update_tsig_key",
 	}
 	if err := assertToolNames("editor_full", edTools, wantEdFull); err != nil {
 		return checks, err
@@ -639,17 +647,17 @@ func checkKeyCapableRoleMatrix(ctx context.Context, fullMCPURL string, hc *http.
 	}
 	checks += 6
 
-	// 2. scopedAdminFull (zoneA administrator + manage_keys + export_private_keys): 21 tools.
+	// 2. scopedAdminFull (zoneA administrator + manage_keys + export_private_keys): 26 tools.
 	saCli := &mcpClient{endpoint: fullMCPURL, http: hc, token: actors.scopedAdminFull, pace: mcpClientPace}
 	saTools, _, err := saCli.listTools(ctx)
 	if err != nil {
 		return checks, fmt.Errorf("scoped_admin_full tools/list: %w", err)
 	}
 	wantSAFull := []string{
-		"apply_changes", "create_tsig_key", "delete_tsig_key", "export_dnssec_key", "export_tsig_key",
+		"apply_changes", "create_generate_rule", "create_tsig_key", "delete_generate_rule", "delete_tsig_key", "export_dnssec_key", "export_tsig_key",
 		"export_zone", "get_dnssec", "get_history", "get_zone", "import_dnssec_key", "import_tsig_key",
-		"import_zone", "list_dnssec_keys", "list_records", "list_tsig_keys", "list_views", "list_zones",
-		"manage_dnssec", "restore", "rotate_tsig_key", "update_tsig_key",
+		"import_zone", "list_dnssec_keys", "list_generate_rules", "list_records", "list_tsig_keys", "list_views", "list_zones",
+		"manage_dnssec", "preview_generate_rule", "restore", "rotate_tsig_key", "update_generate_rule", "update_tsig_key",
 	}
 	if err := assertToolNames("scoped_admin_full", saTools, wantSAFull); err != nil {
 		return checks, err
@@ -668,7 +676,7 @@ func checkKeyCapableRoleMatrix(ctx context.Context, fullMCPURL string, hc *http.
 	checks += 3
 
 	// 3. viewEditorFull (@default: none, internal: editor + manage_keys + export_private_keys):
-	// STILL only 11 tools, zero TSIG/DNSSEC write/export tools!
+	// STILL only 13 tools (11 + 2 read generate tools), zero TSIG/DNSSEC write/export tools!
 	veCli := &mcpClient{endpoint: fullMCPURL, http: hc, token: actors.viewEditorFull, pace: mcpClientPace}
 	veTools, _, err := veCli.listTools(ctx)
 	if err != nil {
@@ -676,7 +684,7 @@ func checkKeyCapableRoleMatrix(ctx context.Context, fullMCPURL string, hc *http.
 	}
 	if err := assertToolNames("view_editor_full", veTools, []string{
 		"apply_changes", "export_zone", "get_dnssec", "get_history", "get_zone",
-		"import_zone", "list_dnssec_keys", "list_records", "list_views", "list_zones", "restore",
+		"import_zone", "list_dnssec_keys", "list_generate_rules", "list_records", "list_views", "list_zones", "preview_generate_rule", "restore",
 	}); err != nil {
 		return checks, err
 	}
