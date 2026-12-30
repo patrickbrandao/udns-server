@@ -390,13 +390,14 @@ func checkAllToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, hc *
 		return err
 	}
 
-	// Verify exact 33 tools for regular global_admin without manage_keys (24 core + 4 read-only key + 5 generate tools)
-	// and destructiveHint on delete_zone, delete_record_group, and delete_generate_rule (specs/012, 020, 021, 022, 023).
+	// Verify exact 35 tools for regular global_admin without manage_keys (24 core + 2 F22 navigation
+	// + 4 read-only key + 5 generate tools) and destructiveHint on delete_zone, delete_record_group,
+	// and delete_generate_rule (specs/012, 020, 021, 022, 023, 024).
 	tools, _, err := cli.listTools(ctx)
 	if err != nil {
 		return err
 	}
-	wantAll := append(append(core24ToolNames(), readKeyToolNames()...), generate5ToolNames()...)
+	wantAll := base35ToolNames()
 	if err := assertToolNames("global_admin", tools, wantAll); err != nil {
 		return err
 	}
@@ -418,10 +419,38 @@ func checkAllToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, hc *
 		return fmt.Errorf("create_zone failed: %+v err=%w", res, err)
 	}
 
-	// 2. list_zones
+	// 2. list_zones (search + F22 numbered pagination, compact fields, limit="all", and page+cursor refusal)
 	res, err = cli.callTool(ctx, "list_zones", map[string]any{"search": "lifecycle"})
 	if err != nil || res.IsError || !strings.Contains(res.Text, lifeZone) {
 		return fmt.Errorf("list_zones failed: %+v err=%w", res, err)
+	}
+	zPage, err := cli.callTool(ctx, "list_zones", map[string]any{"page": 1, "per_page": 2})
+	if err != nil || zPage.IsError {
+		return fmt.Errorf("list_zones page=1 per_page=2 failed: %+v err=%w", zPage, err)
+	}
+	zPageItems, _ := zPage.Data["items"].([]any)
+	zTotal := jsonIntField(zPage.Data, "total_count")
+	if len(zPageItems) != 2 || zTotal < 3 || jsonIntField(zPage.Data, "total_pages") < 2 || zPage.Data["truncated"] != false {
+		return fmt.Errorf("list_zones numbered pagination unexpected: %s", zPage.Text)
+	}
+	zAll, err := cli.callTool(ctx, "list_zones", map[string]any{"limit": "all", "fields": "compact"})
+	if err != nil || zAll.IsError {
+		return fmt.Errorf("list_zones limit=all fields=compact failed: %+v err=%w", zAll, err)
+	}
+	zAllItems, _ := zAll.Data["items"].([]any)
+	if len(zAllItems) != zTotal || jsonIntField(zAll.Data, "total_count") != zTotal || zAll.Data["truncated"] != false || zAll.Data["next_cursor"] != nil {
+		return fmt.Errorf("list_zones limit=all unexpected: %s", zAll.Text)
+	}
+	if len(zAllItems) > 0 {
+		if firstZ, ok := zAllItems[0].(map[string]any); ok {
+			if _, hasSerial := firstZ["serial"]; hasSerial {
+				return fmt.Errorf("list_zones fields=compact must omit serial: %s", zAll.Text)
+			}
+		}
+	}
+	zBadPC, err := cli.callTool(ctx, "list_zones", map[string]any{"page": 1, "cursor": "abc"})
+	if err != nil || !zBadPC.IsError || !strings.Contains(zBadPC.Text, "invalid_request") {
+		return fmt.Errorf("list_zones page+cursor must fail with invalid_request: %+v err=%w", zBadPC, err)
 	}
 
 	// 3. get_zone
@@ -466,7 +495,7 @@ func checkAllToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, hc *
 		return fmt.Errorf("apply_changes put failed: %+v err=%w", res, err)
 	}
 
-	// 5. list_records
+	// 5. list_records (filtered + F22 numbered pagination, limit="all", and page+cursor refusal)
 	res, err = cli.callTool(ctx, "list_records", map[string]any{"zone": lifeZone, "name": "note", "type": "TXT"})
 	if err != nil || res.IsError || !strings.Contains(res.Text, "initial-mcp") {
 		return fmt.Errorf("list_records failed: %+v err=%w", res, err)
@@ -474,6 +503,27 @@ func checkAllToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, hc *
 	noteVersion := extractFirstRecordVersion(res.Data)
 	if noteVersion == "" {
 		return fmt.Errorf("list_records did not return record version: %s", res.Text)
+	}
+	rPage, err := cli.callTool(ctx, "list_records", map[string]any{"zone": lifeZone, "page": 1, "per_page": 2})
+	if err != nil || rPage.IsError {
+		return fmt.Errorf("list_records page=1 per_page=2 failed: %+v err=%w", rPage, err)
+	}
+	rPageItems, _ := rPage.Data["items"].([]any)
+	rTotal := jsonIntField(rPage.Data, "total_count")
+	if len(rPageItems) != 2 || rTotal < 4 || jsonIntField(rPage.Data, "total_pages") < 2 || rPage.Data["truncated"] != false {
+		return fmt.Errorf("list_records numbered pagination unexpected: %s", rPage.Text)
+	}
+	rAll, err := cli.callTool(ctx, "list_records", map[string]any{"zone": lifeZone, "limit": "all"})
+	if err != nil || rAll.IsError {
+		return fmt.Errorf("list_records limit=all failed: %+v err=%w", rAll, err)
+	}
+	rAllItems, _ := rAll.Data["items"].([]any)
+	if len(rAllItems) != rTotal || jsonIntField(rAll.Data, "total_count") != rTotal || rAll.Data["truncated"] != false || rAll.Data["next_cursor"] != nil {
+		return fmt.Errorf("list_records limit=all unexpected: %s", rAll.Text)
+	}
+	rBadPC, err := cli.callTool(ctx, "list_records", map[string]any{"zone": lifeZone, "page": 1, "cursor": "abc"})
+	if err != nil || !rBadPC.IsError || !strings.Contains(rBadPC.Text, "invalid_request") {
+		return fmt.Errorf("list_records page+cursor must fail with invalid_request: %+v err=%w", rBadPC, err)
 	}
 
 	// Update note TXT via apply_changes so we have history to restore.
@@ -737,41 +787,10 @@ func checkAllToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, hc *
 		return fmt.Errorf("list_group_records after restore_group: %+v err=%w", res, err)
 	}
 
-	// 21. detach_record_group (materialize=true)
-	res, err = cli.callTool(ctx, "detach_record_group", map[string]any{
-		"name":        lifeGroup,
-		"materialize": true,
-		"targets":     []map[string]any{{"zone": lifeZone}},
-	})
-	if err != nil || res.IsError {
-		return fmt.Errorf("detach_record_group materialize=true failed: %+v err=%w", res, err)
-	}
-	res, err = cli.callTool(ctx, "list_records", map[string]any{"zone": lifeZone, "name": "grpwww", "type": "A"})
-	if err != nil || res.IsError || !strings.Contains(res.Text, "198.51.100.10") {
-		return fmt.Errorf("list_records after detach materialize=true missing grpwww: %+v err=%w", res, err)
-	}
-
-	// 22. delete_record_group: refuse missing/wrong confirm, then succeed with exact match.
-	gRes, err = cli.callTool(ctx, "get_record_group", map[string]any{"name": lifeGroup})
-	if err != nil || gRes.IsError {
-		return fmt.Errorf("get_record_group before delete: %+v err=%w", gRes, err)
-	}
-	grpVer, _ = gRes.Data["version"].(string)
-	badGrpDel1, err := cli.callTool(ctx, "delete_record_group", map[string]any{"name": lifeGroup, "version": grpVer})
-	if err != nil || badGrpDel1.HTTPStatus != http.StatusOK || (!badGrpDel1.IsError && badGrpDel1.RPCError == nil) {
-		return fmt.Errorf("delete_record_group without confirm did not fail: %+v err=%w", badGrpDel1, err)
-	}
-	badGrpDel2, err := cli.callTool(ctx, "delete_record_group", map[string]any{"name": lifeGroup, "confirm": "wrong-group", "version": grpVer})
-	if err != nil || badGrpDel2.HTTPStatus != http.StatusOK || (!badGrpDel2.IsError && badGrpDel2.RPCError == nil) {
-		return fmt.Errorf("delete_record_group with wrong confirm did not fail: %+v err=%w", badGrpDel2, err)
-	}
-	okGrpDel, err := cli.callTool(ctx, "delete_record_group", map[string]any{"name": lifeGroup, "confirm": lifeGroup, "version": grpVer})
-	if err != nil || okGrpDel.HTTPStatus != http.StatusOK || okGrpDel.IsError || okGrpDel.RPCError != nil {
-		return fmt.Errorf("delete_record_group with exact confirm failed: %+v err=%w", okGrpDel, err)
-	}
-
-	// 22b. $GENERATE MCP tools lifecycle (5 tools: create_generate_rule, list_generate_rules,
+	// 20b. $GENERATE MCP tools lifecycle (5 tools: create_generate_rule, list_generate_rules,
 	// preview_generate_rule, update_generate_rule, delete_generate_rule; specs/023, D-0072).
+	// Created while lifeGroup is still attached to lifeZone so F22 get_domain_tree and search_records
+	// can exercise direct records + inherited group records + $GENERATE together!
 	dryGen, err := cli.callTool(ctx, "create_generate_rule", map[string]any{
 		"zone":      lifeZone,
 		"dry_run":   true,
@@ -839,6 +858,114 @@ func checkAllToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, hc *
 		return fmt.Errorf("export_zone missing $GENERATE directive: %+v err=%w", expGen, err)
 	}
 
+	// 20c. F22 get_domain_tree (root, zone, group, and mutual exclusion; specs/024, D-0073).
+	trRoot, err := cli.callTool(ctx, "get_domain_tree", map[string]any{})
+	if err != nil || trRoot.IsError || jsonIntField(trRoot.Data, "total_zones") < 3 ||
+		jsonIntField(trRoot.Data, "total_groups") < 2 ||
+		!strings.Contains(trRoot.Text, lifeZone) || !strings.Contains(trRoot.Text, lifeGroup) {
+		return fmt.Errorf("get_domain_tree root failed: %+v err=%w", trRoot, err)
+	}
+	trZone, err := cli.callTool(ctx, "get_domain_tree", map[string]any{"zone": lifeZone, "include_inherited": true})
+	if err != nil || trZone.IsError || jsonIntField(trZone.Data, "generate_rule_count") < 1 ||
+		!strings.Contains(trZone.Text, `"internal"`) ||
+		!strings.Contains(trZone.Text, lifeGroup) ||
+		!strings.Contains(trZone.Text, "grpwww") || !strings.Contains(trZone.Text, "imported") {
+		return fmt.Errorf("get_domain_tree zone failed: %+v err=%w", trZone, err)
+	}
+	trGrp, err := cli.callTool(ctx, "get_domain_tree", map[string]any{"group": lifeGroup})
+	if err != nil || trGrp.IsError || jsonIntField(trGrp.Data, "total_records") < 2 ||
+		!strings.Contains(trGrp.Text, "grpwww") || !strings.Contains(trGrp.Text, lifeZone) {
+		return fmt.Errorf("get_domain_tree group failed: %+v err=%w", trGrp, err)
+	}
+	trBadBoth, err := cli.callTool(ctx, "get_domain_tree", map[string]any{"zone": lifeZone, "group": lifeGroup})
+	if err != nil || !trBadBoth.IsError || !strings.Contains(trBadBoth.Text, "invalid_request") {
+		return fmt.Errorf("get_domain_tree zone+group must fail with invalid_request: %+v err=%w", trBadBoth, err)
+	}
+
+	// 20d. F22 search_records (auto, exact, wildcard, regex, invalid_regex, scope=value, groups, $GENERATE, pagination).
+	srAuto, err := cli.callTool(ctx, "search_records", map[string]any{"q": "imported." + lifeZone})
+	if err != nil || srAuto.IsError || srAuto.Data["effective_match_mode"] != "auto" ||
+		jsonIntField(srAuto.Data, "total_count") < 1 || !strings.Contains(srAuto.Text, "192.0.2.77") {
+		return fmt.Errorf("search_records auto failed: %+v err=%w", srAuto, err)
+	}
+	srExact, err := cli.callTool(ctx, "search_records", map[string]any{"q": "www." + lifeZone, "match": "exact"})
+	if err != nil || srExact.IsError || srExact.Data["effective_match_mode"] != "exact" ||
+		jsonIntField(srExact.Data, "total_count") < 1 {
+		return fmt.Errorf("search_records exact failed: %+v err=%w", srExact, err)
+	}
+	srWild, err := cli.callTool(ctx, "search_records", map[string]any{"q": "imp*." + lifeZone, "match": "wildcard"})
+	if err != nil || srWild.IsError || srWild.Data["effective_match_mode"] != "wildcard" ||
+		!strings.Contains(srWild.Text, "imported") {
+		return fmt.Errorf("search_records wildcard failed: %+v err=%w", srWild, err)
+	}
+	srRe, err := cli.callTool(ctx, "search_records", map[string]any{"q": `^imported\.lifecycle\.mcp\.test$`, "match": "regex"})
+	if err != nil || srRe.IsError || srRe.Data["effective_match_mode"] != "regex" ||
+		jsonIntField(srRe.Data, "total_count") < 1 || !strings.Contains(srRe.Text, "192.0.2.77") {
+		return fmt.Errorf("search_records regex failed: %+v err=%w", srRe, err)
+	}
+	const badPattern = "(?=lookahead)"
+	srBadRe, err := cli.callTool(ctx, "search_records", map[string]any{"q": badPattern, "match": "regex"})
+	if err != nil || !srBadRe.IsError || !strings.Contains(srBadRe.Text, "invalid_regex") || strings.Contains(srBadRe.Text, badPattern) {
+		return fmt.Errorf("search_records invalid_regex failed or echoed input: %+v err=%w", srBadRe, err)
+	}
+	srVal, err := cli.callTool(ctx, "search_records", map[string]any{"q": "192.0.2.77", "scope": "value"})
+	if err != nil || srVal.IsError || jsonIntField(srVal.Data, "total_count") < 1 || !strings.Contains(srVal.Text, "imported") {
+		return fmt.Errorf("search_records scope=value failed: %+v err=%w", srVal, err)
+	}
+	srGrp, err := cli.callTool(ctx, "search_records", map[string]any{"q": "grpwww", "source": "group"})
+	if err != nil || srGrp.IsError || jsonIntField(srGrp.Data, "total_count") < 2 ||
+		!strings.Contains(srGrp.Text, `"origin":"group"`) || !strings.Contains(srGrp.Text, `"group_record"`) ||
+		!strings.Contains(srGrp.Text, lifeGroup) {
+		return fmt.Errorf("search_records source=group failed: %+v err=%w", srGrp, err)
+	}
+	srGen, err := cli.callTool(ctx, "search_records", map[string]any{"q": "mcpgen-7." + lifeZone, "source": "generate"})
+	if err != nil || srGen.IsError || jsonIntField(srGen.Data, "total_count") != 1 ||
+		!strings.Contains(srGen.Text, `"origin":"generate"`) || !strings.Contains(srGen.Text, genRuleID) ||
+		!strings.Contains(srGen.Text, "192.0.2.7") {
+		return fmt.Errorf("search_records source=generate failed: %+v err=%w", srGen, err)
+	}
+	srPage, err := cli.callTool(ctx, "search_records", map[string]any{"q": lifeZone, "page": 1, "per_page": 2})
+	if err != nil || srPage.IsError || jsonIntField(srPage.Data, "total_count") < 3 {
+		return fmt.Errorf("search_records pagination failed: %+v err=%w", srPage, err)
+	}
+	srBadPC, err := cli.callTool(ctx, "search_records", map[string]any{"q": lifeZone, "page": 1, "cursor": "abc"})
+	if err != nil || !srBadPC.IsError || !strings.Contains(srBadPC.Text, "invalid_request") {
+		return fmt.Errorf("search_records page+cursor must fail with invalid_request: %+v err=%w", srBadPC, err)
+	}
+
+	// 21. detach_record_group (materialize=true)
+	res, err = cli.callTool(ctx, "detach_record_group", map[string]any{
+		"name":        lifeGroup,
+		"materialize": true,
+		"targets":     []map[string]any{{"zone": lifeZone}},
+	})
+	if err != nil || res.IsError {
+		return fmt.Errorf("detach_record_group materialize=true failed: %+v err=%w", res, err)
+	}
+	res, err = cli.callTool(ctx, "list_records", map[string]any{"zone": lifeZone, "name": "grpwww", "type": "A"})
+	if err != nil || res.IsError || !strings.Contains(res.Text, "198.51.100.10") {
+		return fmt.Errorf("list_records after detach materialize=true missing grpwww: %+v err=%w", res, err)
+	}
+
+	// 22. delete_record_group: refuse missing/wrong confirm, then succeed with exact match.
+	gRes, err = cli.callTool(ctx, "get_record_group", map[string]any{"name": lifeGroup})
+	if err != nil || gRes.IsError {
+		return fmt.Errorf("get_record_group before delete: %+v err=%w", gRes, err)
+	}
+	grpVer, _ = gRes.Data["version"].(string)
+	badGrpDel1, err := cli.callTool(ctx, "delete_record_group", map[string]any{"name": lifeGroup, "version": grpVer})
+	if err != nil || badGrpDel1.HTTPStatus != http.StatusOK || (!badGrpDel1.IsError && badGrpDel1.RPCError == nil) {
+		return fmt.Errorf("delete_record_group without confirm did not fail: %+v err=%w", badGrpDel1, err)
+	}
+	badGrpDel2, err := cli.callTool(ctx, "delete_record_group", map[string]any{"name": lifeGroup, "confirm": "wrong-group", "version": grpVer})
+	if err != nil || badGrpDel2.HTTPStatus != http.StatusOK || (!badGrpDel2.IsError && badGrpDel2.RPCError == nil) {
+		return fmt.Errorf("delete_record_group with wrong confirm did not fail: %+v err=%w", badGrpDel2, err)
+	}
+	okGrpDel, err := cli.callTool(ctx, "delete_record_group", map[string]any{"name": lifeGroup, "confirm": lifeGroup, "version": grpVer})
+	if err != nil || okGrpDel.HTTPStatus != http.StatusOK || okGrpDel.IsError || okGrpDel.RPCError != nil {
+		return fmt.Errorf("delete_record_group with exact confirm failed: %+v err=%w", okGrpDel, err)
+	}
+
 	// delete_generate_rule must refuse missing or mismatched confirm_zone before succeeding with exact zone match (specs/012).
 	badDelGen1, err := cli.callTool(ctx, "delete_generate_rule", map[string]any{
 		"zone":    lifeZone,
@@ -894,7 +1021,7 @@ func checkAllToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, hc *
 		return fmt.Errorf("delete_zone with exact confirm_zone failed: %+v err=%w", okDel, err)
 	}
 
-	_, _ = fmt.Fprintf(out, "mcp: all 24 core + 4 read-only key + 5 $GENERATE tools passed end-to-end (origin=\"mcp\" verified on %d zone batches, group history, and generate audit, confirm guards enforced)\n", mcpOriginCount)
+	_, _ = fmt.Fprintf(out, "mcp: all 24 core + 2 F22 navigation + 4 read-only key + 5 $GENERATE tools passed end-to-end (origin=\"mcp\" verified on %d zone batches, group history, and generate audit, confirm guards enforced)\n", mcpOriginCount)
 	return nil
 }
 
@@ -1003,12 +1130,13 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 			name:  "viewer",
 			token: actors.viewer,
 			wantTools: []string{
-				"export_zone", "get_dnssec", "get_group_history", "get_history", "get_record_group",
+				"export_zone", "get_dnssec", "get_domain_tree", "get_group_history", "get_history", "get_record_group",
 				"get_zone", "list_dnssec_keys", "list_generate_rules", "list_group_records", "list_record_groups",
-				"list_records", "list_views", "list_zones", "preview_generate_rule",
+				"list_records", "list_views", "list_zones", "preview_generate_rule", "search_records",
 			},
 			allowed: map[string]bool{
 				"list_zones": true, "get_zone": true, "list_views": true, "list_records": true, "get_history": true, "get_dnssec": true, "export_zone": true,
+				"get_domain_tree": true, "search_records": true,
 				"list_record_groups": true, "get_record_group": true, "list_group_records": true, "get_group_history": true,
 				"list_dnssec_keys": true, "list_tsig_keys": true, "get_tls_status": false, "get_system_keys_status": false,
 				"list_generate_rules": true, "preview_generate_rule": true,
@@ -1023,12 +1151,13 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 			token: actors.editor,
 			wantTools: []string{
 				"apply_changes", "attach_record_group", "detach_record_group", "export_zone",
-				"get_dnssec", "get_group_history", "get_history", "get_record_group", "get_zone",
+				"get_dnssec", "get_domain_tree", "get_group_history", "get_history", "get_record_group", "get_zone",
 				"import_zone", "list_dnssec_keys", "list_generate_rules", "list_group_records", "list_record_groups",
-				"list_records", "list_tsig_keys", "list_views", "list_zones", "preview_generate_rule", "restore",
+				"list_records", "list_tsig_keys", "list_views", "list_zones", "preview_generate_rule", "restore", "search_records",
 			},
 			allowed: map[string]bool{
 				"list_zones": true, "get_zone": true, "list_views": true, "list_records": true, "apply_changes": true, "get_history": true, "restore": true, "get_dnssec": true,
+				"get_domain_tree": true, "search_records": true,
 				"import_zone": true, "export_zone": true,
 				"list_record_groups": true, "get_record_group": true, "list_group_records": true, "get_group_history": true,
 				"attach_record_group": true, "detach_record_group": true,
@@ -1045,12 +1174,13 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 			token: actors.editorGenerate,
 			wantTools: []string{
 				"apply_changes", "create_generate_rule", "delete_generate_rule", "export_zone",
-				"get_dnssec", "get_history", "get_zone", "import_zone",
+				"get_dnssec", "get_domain_tree", "get_history", "get_zone", "import_zone",
 				"list_dnssec_keys", "list_generate_rules", "list_records", "list_views", "list_zones",
-				"preview_generate_rule", "restore", "update_generate_rule",
+				"preview_generate_rule", "restore", "search_records", "update_generate_rule",
 			},
 			allowed: map[string]bool{
 				"list_zones": true, "get_zone": true, "list_views": true, "list_records": true, "apply_changes": true, "get_history": true, "restore": true, "get_dnssec": true,
+				"get_domain_tree": true, "search_records": true,
 				"import_zone": true, "export_zone": true,
 				"list_record_groups": true, "get_record_group": false, "list_group_records": false, "get_group_history": false,
 				"attach_record_group": false, "detach_record_group": false,
@@ -1066,12 +1196,13 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 			name:  "scoped_admin",
 			token: actors.scopedAdmin,
 			wantTools: []string{
-				"apply_changes", "create_generate_rule", "delete_generate_rule", "export_zone", "get_dnssec", "get_history", "get_zone",
+				"apply_changes", "create_generate_rule", "delete_generate_rule", "export_zone", "get_dnssec", "get_domain_tree", "get_history", "get_zone",
 				"import_zone", "list_dnssec_keys", "list_generate_rules", "list_records", "list_tsig_keys", "list_views", "list_zones",
-				"preview_generate_rule", "restore", "update_generate_rule",
+				"preview_generate_rule", "restore", "search_records", "update_generate_rule",
 			},
 			allowed: map[string]bool{
 				"list_zones": true, "get_zone": true, "list_views": true, "list_records": true, "apply_changes": true, "get_history": true, "restore": true, "get_dnssec": true,
+				"get_domain_tree": true, "search_records": true,
 				"import_zone": true, "export_zone": true,
 				"list_record_groups": true, "get_record_group": false, "list_group_records": false, "get_group_history": false,
 				"attach_record_group": false, "detach_record_group": false,
@@ -1086,9 +1217,10 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 		{
 			name:      "global_admin",
 			token:     actors.globalAdmin,
-			wantTools: append(append(core24ToolNames(), readKeyToolNames()...), generate5ToolNames()...),
+			wantTools: base35ToolNames(),
 			allowed: map[string]bool{
 				"list_zones": true, "get_zone": true, "list_views": true, "list_records": true, "apply_changes": true, "get_history": true, "restore": true, "get_dnssec": true,
+				"get_domain_tree": true, "search_records": true,
 				"create_zone": true, "delete_zone": true, "get_servers": true, "import_zone": true, "export_zone": true,
 				"list_record_groups": true, "get_record_group": true, "create_record_group": true, "update_record_group": true,
 				"delete_record_group": true, "list_group_records": true, "apply_group_changes": true,
@@ -1105,6 +1237,7 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 			wantTools: []string{"apply_changes", "get_zone", "list_records", "list_zones"},
 			allowed: map[string]bool{
 				"list_zones": true, "get_zone": true, "list_views": false, "list_records": true, "apply_changes": true,
+				"get_domain_tree": false, "search_records": false,
 				"get_history": false, "restore": false, "create_zone": false, "delete_zone": false, "get_dnssec": false, "get_servers": false,
 				"import_zone": false, "export_zone": false,
 				"list_record_groups": false, "get_record_group": false, "create_record_group": false, "update_record_group": false,
@@ -1129,9 +1262,9 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 			return err
 		}
 
-		// Test ALL 49 tools against the real server (regular tokens without manage_keys are blocked
+		// Test ALL 51 tools against the real server (regular tokens without manage_keys are blocked
 		// on all 16 lifecycle/export key tools -> D-0053 regression).
-		allTools := all49ToolNames()
+		allTools := all51ToolNames()
 		for _, tool := range allTools {
 			var args map[string]any
 			switch tool {
@@ -1145,6 +1278,10 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 				args = map[string]any{"zone": zoneA}
 			case "export_zone":
 				args = map[string]any{"zone": zoneA}
+			case "get_domain_tree":
+				args = map[string]any{}
+			case "search_records":
+				args = map[string]any{"q": "www"}
 			case "import_zone":
 				args = map[string]any{"zone": zoneA, "format": "bind", "dry_run": true, "content": "imp-" + rc.name + " 300 IN A 192.0.2.88\n"}
 			case "apply_changes":
@@ -1271,6 +1408,12 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 				return fmt.Errorf("role matrix mismatch: role=%s tool=%s allowed=%t (want %t) outcome=%+v",
 					rc.name, tool, gotAllow, wantAllow, res)
 			}
+			if tool == "get_domain_tree" && gotAllow && !rc.canSeeB && strings.Contains(res.Text, zoneB) {
+				return fmt.Errorf("role %s get_domain_tree leaked out-of-scope zone %s: %s", rc.name, zoneB, res.Text)
+			}
+			if tool == "search_records" && gotAllow && !rc.canSeeB && strings.Contains(res.Text, zoneB) {
+				return fmt.Errorf("role %s search_records leaked out-of-scope zone %s: %s", rc.name, zoneB, res.Text)
+			}
 			if tool == "list_record_groups" && gotAllow && (rc.name == "scoped_admin" || rc.name == "editor_generate") && strings.Contains(res.Text, matrixGroup) {
 				return fmt.Errorf("%s list_record_groups leaked ungranted group %s: %s", rc.name, matrixGroup, res.Text)
 			}
@@ -1321,9 +1464,27 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 				return fmt.Errorf("role %s unexpectedly detached group from %s: %+v err=%w", rc.name, zoneB, detB, err)
 			}
 			checks += 6
+			if rc.name != "acme_only" {
+				tb, err := cli.callTool(ctx, "get_domain_tree", map[string]any{"zone": zoneB})
+				if err != nil || !tb.IsError {
+					return fmt.Errorf("role %s get_domain_tree(%s) unexpectedly succeeded: %+v err=%w", rc.name, zoneB, tb, err)
+				}
+				sb, err := cli.callTool(ctx, "search_records", map[string]any{"q": "www", "zone": zoneB})
+				if err != nil || sb.IsError || jsonIntField(sb.Data, "total_count") != 0 || strings.Contains(sb.Text, zoneB) {
+					return fmt.Errorf("role %s search_records(%s) leaked or errored: %+v err=%w", rc.name, zoneB, sb, err)
+				}
+				checks += 2
+				if rc.name == "viewer" || rc.name == "editor" {
+					tg, err := cli.callTool(ctx, "get_domain_tree", map[string]any{"group": matrixGroup})
+					if err != nil || tg.IsError || strings.Contains(tg.Text, zoneB) {
+						return fmt.Errorf("role %s get_domain_tree(group=%s) leaked %s (D-0067): %+v err=%w", rc.name, matrixGroup, zoneB, tg, err)
+					}
+					checks++
+				}
+			}
 		}
 
-		// acme_only must refuse non-ACME record edits in zoneA (specs/013, specs/012).
+		// acme_only must refuse non-ACME record edits in zoneA and refuse F22 navigation tools (specs/013, specs/012, specs/024).
 		if rc.name == "acme_only" {
 			badAcme, err := cli.callTool(ctx, "apply_changes", map[string]any{
 				"zone":    zoneA,
@@ -1335,11 +1496,18 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 			if err != nil || !badAcme.IsError {
 				return fmt.Errorf("acme_only unexpectedly allowed non-ACME A record edit: %+v err=%w", badAcme, err)
 			}
+			for _, navTool := range []string{"get_domain_tree", "search_records"} {
+				rNav, err := cli.callTool(ctx, navTool, map[string]any{"q": "www"})
+				if err != nil || !rNav.IsError || !strings.Contains(rNav.Text, "credential_not_accepted") {
+					return fmt.Errorf("acme_only %s want credential_not_accepted, got %+v err=%w", navTool, rNav, err)
+				}
+				checks++
+			}
 			checks++
 		}
 	}
 
-	// Verify F19 multi-tenant explicit-view isolation (view_editor: internal only on zoneA, @default: none,
+	// Verify F19/F22 multi-tenant explicit-view isolation (view_editor: internal only on zoneA, @default: none,
 	// external: none, zero record group access, no manage_generate) through MCP!
 	veCli := &mcpClient{endpoint: httpsMCPURL, http: hc, token: actors.viewEditor, pace: mcpClientPace}
 	veTools, _, err := veCli.listTools(ctx)
@@ -1347,8 +1515,8 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 		return fmt.Errorf("view_editor tools/list: %w", err)
 	}
 	if err := assertToolNames("view_editor", veTools, []string{
-		"apply_changes", "export_zone", "get_dnssec", "get_history", "get_zone",
-		"import_zone", "list_dnssec_keys", "list_generate_rules", "list_records", "list_views", "list_zones", "preview_generate_rule", "restore",
+		"apply_changes", "export_zone", "get_dnssec", "get_domain_tree", "get_history", "get_zone",
+		"import_zone", "list_dnssec_keys", "list_generate_rules", "list_records", "list_views", "list_zones", "preview_generate_rule", "restore", "search_records",
 	}); err != nil {
 		return err
 	}
@@ -1396,7 +1564,46 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 	if err != nil || !veGrp.IsError || !strings.Contains(veGrp.Text, "not_found") {
 		return fmt.Errorf("view_editor get_record_group without permission want not_found: %+v err=%w", veGrp, err)
 	}
-	checks += 10
+	veTreeRoot, err := veCli.callTool(ctx, "get_domain_tree", map[string]any{})
+	if err != nil || veTreeRoot.IsError || !strings.Contains(veTreeRoot.Text, zoneA) ||
+		strings.Contains(veTreeRoot.Text, zoneB) || strings.Contains(veTreeRoot.Text, "external") ||
+		strings.Contains(veTreeRoot.Text, matrixGroup) {
+		return fmt.Errorf("view_editor get_domain_tree root leaked or failed: %+v err=%w", veTreeRoot, err)
+	}
+	veTreeDef, err := veCli.callTool(ctx, "get_domain_tree", map[string]any{"zone": zoneA, "view": "@default"})
+	if err != nil || !veTreeDef.IsError || !strings.Contains(veTreeDef.Text, "view_access_denied") {
+		return fmt.Errorf("view_editor get_domain_tree @default want view_access_denied: %+v err=%w", veTreeDef, err)
+	}
+	veTreeExt, err := veCli.callTool(ctx, "get_domain_tree", map[string]any{"zone": zoneA, "view": "external"})
+	if err != nil || !veTreeExt.IsError || !strings.Contains(veTreeExt.Text, "not_found") {
+		return fmt.Errorf("view_editor get_domain_tree external want not_found: %+v err=%w", veTreeExt, err)
+	}
+	veTreeInt, err := veCli.callTool(ctx, "get_domain_tree", map[string]any{"zone": zoneA, "view": "internal"})
+	if err != nil || veTreeInt.IsError || !strings.Contains(veTreeInt.Text, "intrec") ||
+		strings.Contains(veTreeInt.Text, `"www"`) || strings.Contains(veTreeInt.Text, "extrec") {
+		return fmt.Errorf("view_editor get_domain_tree internal leaked or failed: %+v err=%w", veTreeInt, err)
+	}
+	veTreeGrp, err := veCli.callTool(ctx, "get_domain_tree", map[string]any{"group": matrixGroup})
+	if err != nil || !veTreeGrp.IsError || !strings.Contains(veTreeGrp.Text, "not_found") {
+		return fmt.Errorf("view_editor get_domain_tree group want not_found: %+v err=%w", veTreeGrp, err)
+	}
+	for _, hiddenArgs := range []map[string]any{
+		{"q": "www", "zone": zoneA, "view": "@default"},
+		{"q": "extrec", "zone": zoneA, "view": "external"},
+		{"q": "www", "zone": zoneB},
+		{"q": "www"},
+	} {
+		srHid, err := veCli.callTool(ctx, "search_records", hiddenArgs)
+		if err != nil || srHid.IsError || jsonIntField(srHid.Data, "total_count") != 0 {
+			return fmt.Errorf("view_editor search_records(%v) leaked or errored: %+v err=%w", hiddenArgs, srHid, err)
+		}
+	}
+	veSrInt, err := veCli.callTool(ctx, "search_records", map[string]any{"q": "intrec"})
+	if err != nil || veSrInt.IsError || jsonIntField(veSrInt.Data, "total_count") != 1 ||
+		!strings.Contains(veSrInt.Text, "internal") || strings.Contains(veSrInt.Text, "extrec") {
+		return fmt.Errorf("view_editor search_records internal failed: %+v err=%w", veSrInt, err)
+	}
+	checks += 20
 
 	if fullMCPURL != "" {
 		extraChecks, err := checkKeyCapableRoleMatrix(ctx, fullMCPURL, hc, actors)
@@ -1406,8 +1613,19 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 		checks += extraChecks
 	}
 
-	_, _ = fmt.Fprintf(out, "mcp: full role matrix passed (%d checks across 7 regular roles + 3 key-capable roles x 49 tools + view/group/generate/key isolation & acme_only scope)\n", checks)
+	_, _ = fmt.Fprintf(out, "mcp: full role matrix passed (%d checks across 7 regular roles + 3 key-capable roles x 51 tools + F22 tree/search/view/group/generate/key isolation & acme_only scope)\n", checks)
 	return nil
+}
+
+func jsonIntField(data map[string]any, key string) int {
+	if data == nil {
+		return -1
+	}
+	v, ok := data[key].(float64)
+	if !ok {
+		return -1
+	}
+	return int(v)
 }
 
 func assertToolNames(role string, got []mcpTool, want []string) error {

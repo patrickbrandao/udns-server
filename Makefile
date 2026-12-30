@@ -113,11 +113,11 @@
 #                Docker must be running
 #   mcp          runs an independent Streamable HTTP JSON-RPC 2.0 MCP client against udns-server
 #                across all 3 mcp.key_management modes (disabled, lifecycle, full) to verify
-#                transport/auth refusals, all 49 tools (24 core/view/record-group tools + 20 F20
-#                private-key tools + 5 F21 $GENERATE tools) with origin="mcp" history/audit,
-#                prompt-injection TXT isolation, and the complete role + key-capability matrix
-#                (specs/010, specs/012, specs/020, specs/021, specs/022, specs/023; test/mcp);
-#                Docker must be running
+#                transport/auth refusals, all 51 tools (24 core/view/record-group tools + 2 F22
+#                navigation tools + 20 F20 private-key tools + 5 F21 $GENERATE tools) with
+#                origin="mcp" history/audit, prompt-injection TXT isolation, and the complete
+#                role + key-capability matrix (specs/010, specs/012, specs/020, specs/021,
+#                specs/022, specs/023, specs/024; test/mcp); Docker must be running
 #   retention    verifies every specs/004 retention period (including S3 30d rotation against
 #                VersityGW), timed query-log/debug auto-expiry across real process restart,
 #                stuck log destinations (FIFO + non-reading TCP syslog) with zero lost security
@@ -168,6 +168,15 @@
 #                rate limiting vs pre-signed/LRU answers, BIND import/export + expand_in_xfr AXFR
 #                (incl. dnssec-verify), real v0.17.0 (v3) <-> v0.18.0 (v4) P2P rolling upgrade, and
 #                zero-leak log scan (specs/023, D-0072; test/generate); Docker must be running
+#   navigation   proves Phase F22 (Advanced Navigation: All-mode listing, configurable pagination,
+#                lazy Domain Tree /tree*, global RE2 search /search/records <= 150 ms p99) end-to-end
+#                in 1 CPU / 256 MB containers: 505 primary zones / 50,000+ records in 1 All+compact
+#                call, 25/50/100/250/500/1000/all + UDNS_API_MAX_ALL_ITEMS=50 truncation + cursor
+#                compat, lazy /tree* with hosted subzone nesting and >50-sibling cursor pagination,
+#                global RE2/wildcard/FQDN/value/group/$GENERATE search with zero-dup overrides and
+#                linear ReDoS <= 150 ms p99, multi-tenant views_mode="explicit"/record_rules/D-0067/
+#                acme_only 403/zero-oracle isolation, and zero-leak log scan (specs/024, D-0073;
+#                test/navigation); Docker must be running
 #   fuzz         runs every fuzz target of the repository, FUZZ_SECONDS in all, and fails on an
 #                input that breaks one or that never ends (scripts/check-fuzz.sh)
 #
@@ -317,7 +326,7 @@ endif
 # the phases that create them (specs/PLAN.md).
 override CHECK_STEPS := fmt tidy orphans ignored contract web-format web-lint web-types web-build web-budget licenses compile lint \
 	test coverage image-test web-test vuln web-audit secrets build
-override CHECK_FULL_STEPS := vuln-full store-norace web-browser containers compare validate crash roles load sync acme backup mcp retention mvp views dot-doh groups multitenancy keys generate fuzz
+override CHECK_FULL_STEPS := vuln-full store-norace web-browser containers compare validate crash roles load sync acme backup mcp retention mvp views dot-doh groups multitenancy keys generate navigation fuzz
 
 # check and check-full run their steps here, while make reads this file (see above). The
 # lines "check: all steps passed" and "check-full: all steps passed" come from
@@ -389,7 +398,7 @@ go_files = git ls-files -z --cached --others --exclude-standard -- '*.go' | \
 # The steps of check run one at a time, in the listed order, even with make -j.
 .NOTPARALLEL:
 
-.PHONY: help tools hooks check check-full check-selftest clean store-norace containers compare validate crash roles load sync acme backup mcp retention mvp views dot-doh groups multitenancy keys generate fuzz \
+.PHONY: help tools hooks check check-full check-selftest clean store-norace containers compare validate crash roles load sync acme backup mcp retention mvp views dot-doh groups multitenancy keys generate navigation fuzz \
 	dist image dev-up dev-down fmt fmt-fix tidy orphans ignored contract contract-write licenses licenses-write compile lint test coverage image-test vuln vuln-full secrets build \
 	web-deps web-format web-lint web-types web-build web-budget web-test web-audit web-browser
 
@@ -606,7 +615,7 @@ backup:
 
 # Nothing of it enters the product. See scripts/check-mcp.sh.
 mcp:
-	@$(call banner,mcp: independent Streamable HTTP MCP client all 49 tools 3 key modes and role matrix)
+	@$(call banner,mcp: independent Streamable HTTP MCP client all 51 tools 3 key modes and role matrix)
 	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-mcp.sh' '$(subst ','\'',$(CACHE_DIR))' || \
 		$(call fail,mcp,MCP protocol tools or role matrix checks failed; see the output above)
 
@@ -657,6 +666,12 @@ generate:
 	@$(call banner,generate: F21 BIND parity linked_pair IPv6 /64 O(1) RFC 4470 Unbound/delv water-torture XFR and v3-v4 sync)
 	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-generate.sh' '$(subst ','\'',$(CACHE_DIR))' || \
 		$(call fail,generate,F21 dynamic GENERATE and RFC 4470 DNSSEC E2E suite failed; see the output above)
+
+# Nothing of it enters the product. See scripts/check-navigation.sh.
+navigation:
+	@$(call banner,navigation: F22 500-zone All pagination lazy /tree global RE2 search <= 150ms p99 isolation and zero-leak)
+	@$(CACHED) sh '$(subst ','\'',$(ROOT))/scripts/check-navigation.sh' '$(subst ','\'',$(CACHE_DIR))' || \
+		$(call fail,navigation,F22 advanced navigation pagination tree search or isolation E2E suite failed; see the output above)
 
 # Fixed here, for all the targets together: see "Long fuzzing" in docs/development.md for why it is
 # this long, and for how to run it longer.

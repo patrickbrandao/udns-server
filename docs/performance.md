@@ -18,6 +18,17 @@ edit alone, and [dns.md](dns.md#time-and-memory) the one of DNSSEC.
 | Multi-tenancy & `v0.15.0 ↔ v0.16.0` fail-closed rolling upgrade | ≤ 256 MiB RAM, `0` leaks, `0` invalid batches | `specs/022` / `D-0034` / `D-0070` |
 | Private key management (BIND import, zero-drop TLS/CSR, ACME `keyChange`, `rotate-master-key`) | ≤ 256 MiB RAM, `0` dropped connections, `0` leaks | `specs/020` / `D-0071` |
 | Dynamic `$GENERATE` & on-the-fly RFC 4470 DNSSEC (IPv6 `/64` O(1), *water torture*, `v3 ↔ v4`) | ≥ 10,000 DNS queries/s, ≤ 5 ms, ≤ 256 MiB RAM, `0` leaks | `specs/023` / `D-0072` |
+| Global record search across 500 zones / 50,000 records (RE2 linear, no ReDoS) | ≤ 150 ms p99, ≤ 256 MiB RAM, `0` leaks | `specs/024` RNF-02 / `D-0073` |
+
+## Phase F22 advanced navigation, tree, pagination, and global search E2E verification (`v0.19.0`)
+
+Measured on Phase F22 (`task 149`, macOS `Darwin 27.2.0 arm64`, Docker Engine `linux/aarch64`, Go `go1.27.5`,
+`2026-12-30`) in read-only, non-root `1 CPU / 256 MB` containers (`specs/003`):
+
+| Suite | Workload & container limits | Measured result (`v0.19.0` F22) |
+|---|---|---|
+| `make navigation` (`specs/024`, `D-0073`) | `505` primary zones / `50,027` records (`30` record groups, hosted subzone `api.z000.example.com`, views `internal`/`eu`, `$GENERATE` range + `linked_pair` with explicit override, disabled zone/records) in `1 CPU / 256 MB` + second container with `UDNS_API_MAX_ALL_ITEMS=50`: `All` + `fields=compact`, `25`/`50`/`100`/`250`/`500`/`1000`/`all` pagination, lazy `/tree*` (`131`-sibling cursor pagination + `k8s -> prod -> app`), global RE2/wildcard/FQDN/value/group/`$GENERATE` search, `200`-query RNF-02 benchmark (`40` × 5 classes), multi-tenant `views_mode="explicit"`/`record_rules`/`D-0067`/`acme_only`/zero-oracle isolation, and zero-leak log scan | Passed in `13 s`; all `505` zones returned in 1 `per_page=all&fields=compact` call (`truncated=false`); `UDNS_API_MAX_ALL_ITEMS=50` truncated cleanly (`50/65`, `truncated=true`); RNF-02 search benchmark over `505` zones / `50,027` records: `exact_fqdn` `p50=2.55 ms / p99=4.33 ms`, `substring` `p50=5.02 ms / p99=5.77 ms`, `wildcard` `p50=6.66 ms / p99=7.96 ms`, `regex_re2` `p50=6.40 ms / p99=7.06 ms`, `value_ip` `p50=9.20 ms / p99=14.09 ms`, **overall (`n=200`) `p50=6.27 ms / p95=9.52 ms / p99=10.63 ms / max=14.09 ms`** (goal `≤ 150 ms`); `cgroup memory.peak` = `183.3 MiB` (`main`), `89.2 MiB` (`cap50`); `12` log files scanned against `48` secret canaries with `0` leaks |
+| `make mcp` (`specs/012`, `specs/020`–`024`) | Independent Streamable HTTP JSON-RPC 2.0 client across all 51 tools (24 core + 2 F22 navigation [`get_domain_tree`, `search_records`] + 20 key management + 5 `$GENERATE` tools), `mcp.key_management` (`disabled=35`, `export_only=38`, `lifecycle=48`, `full=51`), `list_zones`/`list_records` pagination & `limit="all"`, prompt-injection invariance, and 10 token roles (7 regular + 3 key-capable) | Passed in `37 s`; all `51` tools verified with `origin="mcp"` in history and `audit_log`, prompt-injection byte-for-byte unchanged, `384` role-matrix checks passed (`0` failures) |
 
 ## Phase F21 dynamic `$GENERATE` and RFC 4470 DNSSEC E2E verification (`v0.18.0`)
 
@@ -326,6 +337,7 @@ make groups
 make multitenancy
 make keys
 make generate
+make navigation
 ```
 
 The cost of each request in a large zone, and of each edit in memory, without the network:

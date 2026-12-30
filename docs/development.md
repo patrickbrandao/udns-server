@@ -109,7 +109,7 @@ The `web-*` steps run only when `web/package.json` exists. The npm dependencies 
 | `sync` | Runs 5 real servers behind a TCP latency/partition proxy (100 ms simulated latency, 99% <= 1 s propagation), chaos with partitions, `SIGKILL` and full snapshot recovery, slow-peer isolation, zero-downtime `SIGHUP` secret rotation on 3 servers, minor version compatibility and D-0012 channel security proofs ([below](#synchronization-chaos-and-acme-dns-01)) |
 | `acme` | Runs a 2-node synchronized group and Pebble ACME CA querying `ns2` while two independent clients (Certbot via HTTP API `acme_only` token and `lego` via RFC 2136 DNS UPDATE + `acme_only` TSIG) issue verified certificates via `ns1`, plus negative scope/replay/clock/MAC tests ([below](#synchronization-chaos-and-acme-dns-01)) |
 | `backup` | Runs VersityGW (S3), Pebble ACME CA and `udns-server` containers to verify local+S3 encrypted backups, tamper/wrong-key zero-write rejection, full `--new-group` restoration without old `master.key` (same DS records + empty 2nd node sync), `--zone` restoration, and self-ACME HTTPS via HTTP-01 and TLS-ALPN-01 ([below](#backup-mcp-and-retention-e2e)) |
-| `mcp` | Runs an independent Streamable HTTP JSON-RPC 2.0 MCP client against `udns-server` across all 3 `mcp.key_management` modes (`disabled`, `lifecycle`, `full`) verifying auth/transport refusals, all 49 tools (24 core/view/record-group tools + 20 F20 private-key tools + 5 F21 `$GENERATE` tools) with `origin="mcp"`, prompt-injection TXT isolation, and the full role + capability matrix ([below](#backup-mcp-and-retention-e2e)) |
+| `mcp` | Runs an independent Streamable HTTP JSON-RPC 2.0 MCP client against `udns-server` across all 3 `mcp.key_management` modes (`disabled`, `lifecycle`, `full`) verifying auth/transport refusals, all 51 tools (24 core/view/record-group tools + 2 F22 navigation tools + 20 F20 private-key tools + 5 F21 `$GENERATE` tools) with `origin="mcp"`, prompt-injection TXT isolation, and the full role + capability matrix ([below](#backup-mcp-and-retention-e2e)) |
 | `retention` | Verifies every `specs/004` retention period (including 30d S3 rotation on VersityGW), timed `query-log`/`debug` auto-expiry across real process restart, stuck log destinations (FIFO + non-reading TCP syslog) with zero security-log loss under DNS flood, and zero secret leaks in debug mode ([below](#backup-mcp-and-retention-e2e)) |
 | `mvp` | Proves the Phase F5 MVP exit criteria end-to-end: 5 synchronized 1 CPU / 256 MB servers with 500 DNSSEC-signed zones (50,000 records) at 10,000+ qps/server (`DO=1`, >= 99% <= 5 ms), concurrent API reads/writes + <= 1 s 4-peer propagation in 99% and crash/recovery convergence; 3-node rolling upgrade with 0 lost DNS queries; and defensive HTTP security / page-vs-API separation ([below](#mvp-scale-rolling-upgrade-and-http-security)) |
 | `views` | Proves Phase F6 (Views & GeoIP) end-to-end: `0.1.0` SQLite upgrade without data loss, 5 named views/zone (CIDR, MMDB country, mixed, priority/name ties) across `NSEC3` and `NSEC` independently validated by BIND `delv` and NLnet Labs `unbound` with the same default-zone DS anchor, live atomic MMDB reload + corrupt MMDB resilience + no-GeoIP warnings, 3-node sync with independent MMDBs, and `RNF-01` load (>= 10,000 qps `DO=1`, >= 99% <= 5 ms in 1 CPU / 256 MB) ([below](#views-geoip-dot-and-doh-e2e)) |
@@ -118,6 +118,7 @@ The `web-*` steps run only when `web/package.json` exists. The npm dependencies 
 | `multitenancy` | Proves Phase F19 (Multi-tenancy & Granular Permissions) end-to-end: full HTTP API + MCP multi-tenant matrix (explicit single-view isolation, anti-hijack, `KindGroupPermission`, tenants/quotas/`tenant_admin`, extended token scopes) and real `v0.15.0 <-> v0.16.0` fail-closed P2P rolling upgrade with `v3` convergence ([below](#multi-tenancy-and-rolling-upgrade-e2e)) |
 | `keys` | Proves Phase F20 (Private Key Management) end-to-end: BIND `dnssec-keygen` v1.3 import across all 5 algorithms (13, 14, 15 via MCP, 16, 8) + encrypted PKCS#8 + P2P sync + `delv`/`unbound` validation, controlled export with `reauthenticate`, strict `D-0053` & multi-tenant isolation, TSIG `bind_conf`/Base64/`If-Match`/`rotate` + live RFC 2136, TLS upload/CSR zero-drop hot-reload across HTTPS/DoH/DoT/DoQ + Pebble ACME `renew`/`keyChange`, atomic `rotate-master-key` across container restart, and mandatory zero-leak log scan ([below](#private-key-management-e2e)) |
 | `generate` | Proves Phase F21 (Dynamic `$GENERATE` & On-the-Fly RFC 4470 DNSSEC) end-to-end: real BIND 9.20 `named-checkzone -D` parity (`d`/`o`/`x`/`X`/`n`/`N`/offset/width/step/`$$`), bidirectional `linked_pair` with `suppress_paired_override` & `sync_ptr`, O(1) IPv6 `/64` <= 256 MB RAM & >= 10,000 QPS (>= 99% <= 5 ms), independent NLnet Labs `unbound` (`AD=1`) + BIND `delv +vtrace` validation on `ns1`/`ns2` (positives, overrides, NXDOMAIN, NODATA, ENT, wildcards, `Auto-PTR`, CSK & algorithm rollovers), *water torture* rate limiting vs pre-signed/LRU answers, BIND import/export + `expand_in_xfr` AXFR (incl. `dnssec-verify`), real `v0.17.0 (v3) <-> v0.18.0 (v4)` P2P rolling upgrade, and zero-leak log scan ([below](#dynamic-generate-and-rfc-4470-dnssec-e2e)) |
+| `navigation` | Proves Phase F22 (Advanced Navigation: All-mode listing, configurable pagination, lazy Domain Tree `/tree*`, global RE2 search `/search/records` <= 150 ms p99) end-to-end in `1 CPU / 256 MB` containers: 505 primary zones / 50,000+ records in 1 `All` + `fields=compact` call, `25`/`50`/`100`/`250`/`500`/`1000`/`all` + `UDNS_API_MAX_ALL_ITEMS=50` truncation + cursor compatibility, lazy `/tree*` with hosted subzone nesting and >50-sibling cursor pagination, global RE2/wildcard/FQDN/value/group/`$GENERATE` search with zero-dup overrides and linear ReDoS <= 150 ms p99, multi-tenant `views_mode="explicit"`/`record_rules`/`D-0067`/`acme_only` 403/zero-oracle isolation, and zero-leak log scan ([below](#advanced-navigation-tree-pagination-and-global-search-e2e)) |
 | `fuzz` | Runs every fuzz target of the repository, for 15 minutes in all, looking for an input that breaks one ([below](#long-fuzzing)) |
 
 and prints `check-full: all steps passed`.
@@ -1071,26 +1072,29 @@ importing `internal/mcp`) against a 3-node synchronized `udns-server` group cove
 
 1. **Transport & auth security (`specs/012:21`):** refuses anonymous requests, web session cookies, HTTP Basic auth,
    revoked tokens, unencrypted HTTP (`403 insecure_connection`), and `GET /mcp` (`405`).
-2. **Protocol & all 49 tools (`specs/012`, `specs/020`, `specs/021`, `specs/022`, `specs/023`, `D-0071`, `D-0072`):**
-   exercises `initialize` (`2025-03-26` and `2024-11-05`), `notifications/initialized`, `ping`, `tools/list`, and
-   `tools/call` across all 49 tools (13 zone/view/server tools including `list_views`, 11 reusable record-group tools,
-   20 F20 private-key tools, and 5 F21 `$GENERATE` tools: `list_generate_rules`, `create_generate_rule`,
-   `update_generate_rule`, `delete_generate_rule`, `preview_generate_rule`), verifying `origin="mcp"` in REST
-   zone/group history and `audit_log`, `confirm_zone`/`confirm`/`confirm_target` guards, `DestructiveHint=true`,
-   `Cache-Control: no-store` + `Pragma: no-cache` on secret responses, and zero secret leakage in `audit_log`.
-3. **Key management policy & token capability gates (`specs/020` §6, `specs/023`):** verifies `disabled` exposes 33 tools
-   and forbids all 16 lifecycle/export key tools, `lifecycle` (default) exposes 46 tools for `manage_keys: true` tokens
-   while hiding/forbidding all 3 `export_*` tools even with `export_private_keys: true`, and `full` exposes 33/36/46/49
-   tools strictly according to `manage_keys` and `export_private_keys`.
+2. **Protocol & all 51 tools (`specs/012`, `specs/020`, `specs/021`, `specs/022`, `specs/023`, `specs/024`, `D-0071`,
+   `D-0072`, `D-0073`):** exercises `initialize` (`2025-03-26` and `2024-11-05`), `notifications/initialized`, `ping`,
+   `tools/list`, and `tools/call` across all 51 tools (13 zone/view/server tools including `list_views`, 11 reusable
+   record-group tools, 2 F22 navigation tools [`get_domain_tree`, `search_records`], 20 F20 private-key tools, and 5 F21
+   `$GENERATE` tools: `list_generate_rules`, `create_generate_rule`, `update_generate_rule`, `delete_generate_rule`,
+   `preview_generate_rule`), verifying numbered pagination and `limit="all"` with `total_count` in `list_zones` and
+   `list_records`, `origin="mcp"` in REST zone/group history and `audit_log`, `confirm_zone`/`confirm`/`confirm_target`
+   guards, `DestructiveHint=true`, `Cache-Control: no-store` + `Pragma: no-cache` on secret responses, and zero secret
+   leakage in `audit_log`.
+3. **Key management policy & token capability gates (`specs/020` §6, `specs/023`, `specs/024`):** verifies `disabled`
+   exposes 35 tools and forbids all 16 lifecycle/export key tools, `lifecycle` (default) exposes 48 tools for
+   `manage_keys: true` tokens while hiding/forbidding all 3 `export_*` tools even with `export_private_keys: true`, and
+   `full` exposes 35/38/48/51 tools strictly according to `manage_keys` and `export_private_keys`.
 4. **Prompt-injection isolation (`specs/012:51`):** writes an adversarial TXT payload and proves `tools/list` stays
    byte-for-byte identical across both `lifecycle` and `full` modes while `list_records` returns the TXT text strictly
    as data.
-5. **Complete role matrix (`specs/010`, `specs/012:50`, `specs/020`, `specs/021`, `specs/022`, `specs/023`):** verifies
-   exact `tools/list` visibility and every `tools/call` across 7 regular roles (`viewer`, `editor`, `editor_generate`,
-   `scoped_admin`, `global_admin`, `view_editor`, `acme_only`) × 49 tools (proving `D-0053` blocks regular tokens on all
-   16 write/export key tools and `manage_generate` gates `$GENERATE` mutations) plus 3 key-capable roles
-   (`editor_full`, `scoped_admin_full`, `view_editor_full`) with explicit `KindGroupPermission`, explicit single-view
-   isolation, and anti-oracle cross-zone isolation (`D-0067`, `D-0070`).
+5. **Complete role matrix (`specs/010`, `specs/012:50`, `specs/020`, `specs/021`, `specs/022`, `specs/023`,
+   `specs/024`):** verifies exact `tools/list` visibility and every `tools/call` across 7 regular roles (`viewer`,
+   `editor`, `editor_generate`, `scoped_admin`, `global_admin`, `view_editor`, `acme_only`) × 51 tools (proving `D-0053`
+   blocks regular tokens on all 16 write/export key tools, `manage_generate` gates `$GENERATE` mutations, and
+   `acme_only` is refused on `get_domain_tree` and `search_records`) plus 3 key-capable roles (`editor_full`,
+   `scoped_admin_full`, `view_editor_full`) with explicit `KindGroupPermission`, explicit single-view isolation, and
+   anti-oracle cross-zone isolation (`D-0067`, `D-0070`, `D-0073`).
 
 `make retention` (`scripts/check-retention.sh`, `test/retention`) verifies `specs/004` and `specs/014` in Linux
 containers:
@@ -1328,6 +1332,43 @@ against real read-only, non-root `udns-server` containers (`1 CPU / 256 MB` each
    blocking, `0` `invalid_batches`, `incompatible_version` reporting, and full `v4` convergence after in-place volume
    upgrade), and zero leaked secrets across all container stdout/stderr and log files.
 
+## Advanced navigation, tree, pagination, and global search E2E
+
+`make navigation` (`scripts/check-navigation.sh`, `test/navigation`) proves Phase F22 (`specs/024`, `D-0073`)
+end-to-end against real read-only, non-root `udns-server` Docker containers (`1 CPU / 256 MB` each):
+
+1. **505 primary zones / 50,000+ records `All` mode, configurable pagination & `api.max_all_items` (`specs/024` §1):**
+   seeds 505 primary zones (`50,027` records across `.com`, `.net`, `.org`, `.in-addr.arpa`, and `.navtest`, hosted
+   subzone `api.z000.example.com`, 30 record groups including `std-site-01`, named views `internal`/`eu`, `$GENERATE`
+   range and `linked_pair` CIDR rules with explicit override, and disabled zone/records); verifies
+   `GET /api/v1/zones?per_page=all&fields=compact` returns all 505 zones in 1 call (`total_count=505`,
+   `truncated=false`), verifies numbered pagination (`25`, `50`, `100`, `250`, `500`, `1000`, `all`) across `/zones`,
+   `/zones/{zone}/rrsets`, `/record-groups`, and `/record-groups/{group}/rrsets`, verifies `400 malformed_request` on
+   simultaneous `page` + `cursor` and invalid bounds, verifies cursor backward compatibility, and verifies on a second
+   lightweight container configured with `UDNS_API_MAX_ALL_ITEMS=50` that `per_page=all` / `limit=all` returns 50 items
+   with `truncated=true` and the exact `total_count`.
+2. **Lazy Domain Tree (`/api/v1/tree`, `/api/v1/tree/zone/{zone}`, `/api/v1/tree/group/{group}`; `specs/024` §2):**
+   proves virtual TLD grouping with 0 empty TLDs, hosted subzone nesting (`api.z000.example.com` under
+   `z000.example.com`), `include_disabled=false` filtering, cursor pagination across 131 root siblings (`limit=25`),
+   lazy multi-level expansion (`k8s` -> `prod.k8s` -> `app.prod.k8s`), direct vs `std-site-01` inherited vs view vs
+   `$GENERATE` metadata, and `/api/v1/tree/group/std-site-01` paginated records + linked zones.
+3. **Global Search `/api/v1/search/records` & RNF-02 benchmark (`<= 150 ms p99`; `specs/024` §3):** verifies `auto`
+   (exact FQDN prioritized at index 0, `/regex/`, wildcard), `exact`, `substring`, `wildcard`, `regex` (RE2
+   case-insensitive and `(?-i)` case-sensitive), `scope` (`name`, `value`, `both`), combinable filters (`type`, `zone`,
+   `view`, `source`: `direct`/`group`/`generate`, `include_disabled`), group records + `overridden: true`, `$GENERATE`
+   zero-duplication on explicit override (`dyn-5`), `422 invalid_regex` with zero input reflection, linear-time RE2
+   execution on catastrophic PCRE backtracking patterns (`(a+)+$`), and runs a 200-query benchmark across all 505 zones
+   / 50,027 records in `1 CPU / 256 MB` enforcing `p99 <= 150 ms` per class and overall plus `cgroup memory.peak <= 256 MiB`.
+4. **Multi-tenant isolation, `D-0067`, `acme_only`, zero-oracle & zero-leak scan (`specs/024` RF-05, `specs/022`):**
+   provisions Tenant B (`views_mode="explicit"` `@default == none` / `internal == viewer`, `record_rules` on Zone C,
+   reverse-only access on `100.51.198.in-addr.arpa`, `GroupViewer` on `std-site-01`, no access to `private-a-group` or
+   `hidden-merge-group`) and an `acme_only` token; proves zero leakage of Tenant A zones/TLDs/views/groups/records across
+   `/zones?per_page=all`, `/tree*`, and `/search/records` (including `*` and `.*`), zero-oracle `200 total_count: 0` on
+   foreign FQDNs/zones/views, `D-0067` redaction of `linked_zones`, `merged_from`, and inherited `linked_pair`
+   `generate_rule_id` (`paired-*`), `403` for `acme_only`, and scans all container stdout/stderr, `service.log`,
+   `debug.log`, `audit_log`, and `access_log` files against all runtime passwords, cookies, tokens, TLS key, and
+   `master.key` files with `0` leaks.
+
 ## Pinned tools
 
 The versions are set at the top of the `Makefile`. Changing one makes the next run install it.
@@ -1388,11 +1429,11 @@ pinned in `web/package-lock.json`.
 - **backup:** prints S3 backup create/list/verify, tamper/wrong-key zero-write rejection, `--new-group` restoration
   (new `ServerID`, identical DS records and `new2` sync), `--zone` recovery, and Pebble HTTP-01 / TLS-ALPN-01 self-ACME
   HTTPS verification. To run the step alone: `make backup`.
-- **mcp:** prints transport/auth refusal checks, all 49 tool calls across all 3 `mcp.key_management` modes (`disabled`,
-  `lifecycle`, `full`) and token capability flags (`manage_keys`, `export_private_keys`, `manage_generate`) with
-  `origin="mcp"` history and audit verification, prompt-injection TXT isolation, and the 7 regular + 3 key-capable role
-  matrix × 49 tools plus `D-0053`/`D-0067`/`D-0070`/`D-0071`/`D-0072` isolation checks. To run the step alone:
-  `make mcp`.
+- **mcp:** prints transport/auth refusal checks, all 51 tool calls across all 3 `mcp.key_management` modes (`disabled`,
+  `lifecycle`, `full`) and token capability flags (`manage_keys`, `export_private_keys`, `manage_generate`), F22
+  pagination/`get_domain_tree`/`search_records`, `origin="mcp"` history and audit verification, prompt-injection TXT
+  isolation, and the 7 regular + 3 key-capable role matrix × 51 tools plus `D-0053`/`D-0067`/`D-0070`/`D-0071`/`D-0072`/
+  `D-0073` isolation checks. To run the step alone: `make mcp`.
 - **retention:** prints all `specs/004` purge counts, restart-safe `query-log`/`debug` auto-expiry, stuck-log DNS flood
   p99 latency and security-log preservation, and the zero-leak debug log scan. To run the step alone: `make retention`.
 - **mvp:** prints per-node and simultaneous 5-node scale metrics (QPS, server p99, API p99, 4-peer propagation
@@ -1424,6 +1465,12 @@ pinned in `web/package-lock.json`.
   torture* rate limiting vs pre-signed/LRU answers, BIND import/export + `expand_in_xfr` AXFR `dnssec-verify`, real
   `v0.17.0 (v3) <-> v0.18.0 (v4)` P2P rolling upgrade, `cgroup memory.peak`, and zero-leak log scan). To run the step
   alone: `make generate`.
+- **navigation:** prints all 4 Phase F22 scenarios (505-zone `All`+`compact` listing, `25`/`50`/`100`/`250`/`500`/`1000`/`all`
+  pagination + `UDNS_API_MAX_ALL_ITEMS=50` truncation, lazy `/tree*` with hosted subzone nesting and sibling cursor
+  pagination, global RE2/wildcard/FQDN/value/group/`$GENERATE` search with zero-dup overrides, 422 no-echo, linear ReDoS
+  and `<= 150 ms p99` RNF-02 benchmark over 505 zones / 50k+ records, multi-tenant `views_mode="explicit"`/`record_rules`/
+  `D-0067`/`acme_only` 403/zero-oracle isolation, `cgroup memory.peak`, and zero-leak log scan). To run the step alone:
+  `make navigation`.
 - **fuzz:** the output shows the input, which is now a file in `testdata/fuzz/<target>/` of the package: `go test` fails
   with it until the code is fixed. Commit the file together with the fix. If nothing ran at the end, run that target
   for longer, as the message says, so that the go command finds which input it is. When it keeps memory, the output has the

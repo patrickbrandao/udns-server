@@ -1,18 +1,22 @@
 #!/bin/sh
-# Step [mcp] of `make check-full` (specs/010, specs/012, specs/020, specs/021, specs/022, specs/023; tasks 180, 115, 119, 130, 140):
+# Step [mcp] of `make check-full` (specs/010, specs/012, specs/020, specs/021, specs/022, specs/023, specs/024; tasks 180, 115, 119, 130, 140, 149):
 # runs an independent Streamable HTTP JSON-RPC 2.0 MCP client against real udns-server
 # containers (across all 3 mcp.key_management modes: disabled, lifecycle default, and full)
 # to verify end-to-end:
 #   1. Transport & auth enforcement: anonymous, web session cookie, Basic auth, revoked token,
 #      unencrypted HTTP (403 insecure_connection), and GET /mcp (405) are all refused;
 #   2. Full MCP protocol lifecycle (initialize 2025-03-26 & 2024-11-05, notifications/initialized,
-#      ping, tools/list, tools/call across all 49 tools: 24 core/view/record-group tools + 20 F20
-#      private-key tools + 5 F21 $GENERATE tools) with origin="mcp" verified in REST history/audit;
-#   3. All 3 mcp.key_management modes (disabled=33, lifecycle=46, full=49) and token capabilities
-#      (manage_keys / export_private_keys / manage_generate), DestructiveHint + confirm_target, and Pragma: no-cache;
+#      ping, tools/list, tools/call across all 51 tools: 24 core/view/record-group tools + 2 F22
+#      navigation tools [get_domain_tree, search_records] + 20 F20 private-key tools + 5 F21
+#      $GENERATE tools), numbered pagination & limit="all" in list_zones/list_records, and
+#      origin="mcp" verified in REST history/audit;
+#   3. All 3 mcp.key_management modes (disabled=35, lifecycle=48, full=51, export_only=38) and token
+#      capabilities (manage_keys / export_private_keys / manage_generate), DestructiveHint +
+#      confirm_target, and Pragma: no-cache;
 #   4. Prompt-injection isolation: inserting an adversarial TXT record never alters tools/list;
-#   5. Complete role matrix across all 7 regular token roles + 3 key-capable token roles x all 49
-#      tools + explicit KindGroupPermission, view isolation & manage_generate (D-0053, D-0067, D-0070, D-0071, D-0072).
+#   5. Complete role matrix across all 7 regular token roles + 3 key-capable token roles x all 51
+#      tools + explicit KindGroupPermission, view isolation, F22 tree/search isolation &
+#      manage_generate (D-0053, D-0067, D-0070, D-0071, D-0072, D-0073).
 #
 # Usage: scripts/check-mcp.sh <output dir>
 set -eu

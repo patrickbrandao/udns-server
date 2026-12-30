@@ -114,10 +114,10 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 	}
 	mockCSRPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: mockCSRDER}))
 
-	want33 := append(append(core24ToolNames(), readKeyToolNames()...), generate5ToolNames()...)
-	want36 := append(slices.Clone(want33), exportKeyToolNames()...)
-	want46 := append(slices.Clone(want33), lifecycleKeyToolNames()...)
-	want49 := all49ToolNames()
+	want35 := base35ToolNames()
+	want38 := append(slices.Clone(want35), exportKeyToolNames()...)
+	want48 := append(slices.Clone(want35), lifecycleKeyToolNames()...)
+	want51 := all51ToolNames()
 	all16 := append(lifecycleKeyToolNames(), exportKeyToolNames()...)
 	destructiveMap := map[string]bool{"delete_zone": true, "delete_record_group": true, "delete_generate_rule": true}
 	requireConfirmTarget := map[string]bool{}
@@ -129,43 +129,43 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 	toolsFor := func(mode, tok string) ([]string, bool) {
 		switch tok {
 		case "tok-global":
-			return want33, true
+			return want35, true
 		case "tok-global-keys":
 			if mode == "disabled" {
-				return want33, true
+				return want35, true
 			}
-			return want46, true
+			return want48, true
 		case "tok-global-export":
 			if mode == "full" {
-				return want36, true
+				return want38, true
 			}
-			return want33, true
+			return want35, true
 		case "tok-global-full":
 			switch mode {
 			case "disabled":
-				return want33, true
+				return want35, true
 			case "full":
-				return want49, true
+				return want51, true
 			default:
-				return want46, true
+				return want48, true
 			}
 		case "tok-scoped":
 			return []string{
 				"list_zones", "get_zone", "list_views", "list_records", "apply_changes", "import_zone", "export_zone",
-				"get_history", "restore", "get_dnssec", "list_dnssec_keys", "list_tsig_keys",
+				"get_history", "restore", "get_dnssec", "get_domain_tree", "search_records", "list_dnssec_keys", "list_tsig_keys",
 				"list_generate_rules", "create_generate_rule", "update_generate_rule", "delete_generate_rule", "preview_generate_rule",
 			}, true
 		case "tok-scoped-full":
 			return []string{
 				"apply_changes", "create_generate_rule", "create_tsig_key", "delete_generate_rule", "delete_tsig_key", "export_dnssec_key", "export_tsig_key",
-				"export_zone", "get_dnssec", "get_history", "get_zone", "import_dnssec_key", "import_tsig_key",
+				"export_zone", "get_dnssec", "get_domain_tree", "get_history", "get_zone", "import_dnssec_key", "import_tsig_key",
 				"import_zone", "list_dnssec_keys", "list_generate_rules", "list_records", "list_tsig_keys", "list_views", "list_zones",
-				"manage_dnssec", "preview_generate_rule", "restore", "rotate_tsig_key", "update_generate_rule", "update_tsig_key",
+				"manage_dnssec", "preview_generate_rule", "restore", "rotate_tsig_key", "search_records", "update_generate_rule", "update_tsig_key",
 			}, true
 		case "tok-editor":
 			return []string{
 				"list_zones", "get_zone", "list_views", "list_records", "apply_changes", "import_zone", "export_zone",
-				"get_history", "restore", "get_dnssec",
+				"get_history", "restore", "get_dnssec", "get_domain_tree", "search_records",
 				"list_record_groups", "get_record_group", "list_group_records",
 				"attach_record_group", "detach_record_group", "get_group_history",
 				"list_dnssec_keys", "list_tsig_keys",
@@ -174,27 +174,28 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 		case "tok-editor-gen":
 			return []string{
 				"apply_changes", "create_generate_rule", "delete_generate_rule", "export_zone",
-				"get_dnssec", "get_history", "get_zone", "import_zone",
+				"get_dnssec", "get_domain_tree", "get_history", "get_zone", "import_zone",
 				"list_dnssec_keys", "list_generate_rules", "list_records", "list_views", "list_zones",
-				"preview_generate_rule", "restore", "update_generate_rule",
+				"preview_generate_rule", "restore", "search_records", "update_generate_rule",
 			}, true
 		case "tok-editor-full":
 			return []string{
 				"apply_changes", "attach_record_group", "create_tsig_key", "delete_tsig_key", "detach_record_group",
-				"export_tsig_key", "export_zone", "get_dnssec", "get_group_history", "get_history", "get_record_group",
+				"export_tsig_key", "export_zone", "get_dnssec", "get_domain_tree", "get_group_history", "get_history", "get_record_group",
 				"get_zone", "import_tsig_key", "import_zone", "list_dnssec_keys", "list_generate_rules", "list_group_records", "list_record_groups",
-				"list_records", "list_tsig_keys", "list_views", "list_zones", "preview_generate_rule", "restore", "rotate_tsig_key", "update_tsig_key",
+				"list_records", "list_tsig_keys", "list_views", "list_zones", "preview_generate_rule", "restore", "rotate_tsig_key", "search_records", "update_tsig_key",
 			}, true
 		case "tok-viewer":
 			return []string{
 				"list_zones", "get_zone", "list_views", "list_records", "export_zone", "get_history", "get_dnssec",
+				"get_domain_tree", "search_records",
 				"list_record_groups", "get_record_group", "list_group_records", "get_group_history", "list_dnssec_keys",
 				"list_generate_rules", "preview_generate_rule",
 			}, true
 		case "tok-view-editor", "tok-view-editor-full":
 			return []string{
 				"list_zones", "get_zone", "list_views", "list_records", "apply_changes", "import_zone", "export_zone",
-				"get_history", "restore", "get_dnssec", "list_dnssec_keys",
+				"get_history", "restore", "get_dnssec", "get_domain_tree", "search_records", "list_dnssec_keys",
 				"list_generate_rules", "preview_generate_rule",
 			}, true
 		case "tok-acme":
@@ -294,12 +295,16 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 						return
 					}
 					if !slices.Contains(allowedList, name) {
+						if tok == "tok-acme" {
+							writeToolResult(w, req.ID, true, false, `{"code":"credential_not_accepted"}`)
+							return
+						}
 						writeToolResult(w, req.ID, true, false, `{"code":"forbidden"}`)
 						return
 					}
 					z, _ := args["zone"].(string)
 					isGlobal := strings.HasPrefix(tok, "tok-global")
-					if z == zoneB && !isGlobal {
+					if z == zoneB && !isGlobal && name != "search_records" {
 						writeToolResult(w, req.ID, true, false, `{"code":"not_found"}`)
 						return
 					}
@@ -307,10 +312,18 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 					case "create_zone":
 						writeToolResult(w, req.ID, false, false, `{"name":"created"}`)
 					case "list_zones":
+						if args["page"] != nil && args["cursor"] != nil {
+							writeToolResult(w, req.ID, true, false, `{"code":"invalid_request"}`)
+							return
+						}
 						if isGlobal {
-							writeToolResult(w, req.ID, false, false, `{"items":[{"name":"lifecycle.mcp.test"},{"name":"zone-a.mcp.test"},{"name":"zone-b.mcp.test"}]}`)
+							if args["per_page"] != nil {
+								writeToolResult(w, req.ID, false, false, `{"items":[{"name":"lifecycle.mcp.test"},{"name":"zone-a.mcp.test"}],"total_count":3,"page":1,"per_page":2,"total_pages":2,"truncated":false,"next_cursor":"c1"}`)
+								return
+							}
+							writeToolResult(w, req.ID, false, false, `{"items":[{"name":"lifecycle.mcp.test"},{"name":"zone-a.mcp.test"},{"name":"zone-b.mcp.test"}],"total_count":3,"page":1,"per_page":3,"total_pages":1,"truncated":false,"next_cursor":null}`)
 						} else {
-							writeToolResult(w, req.ID, false, false, `{"items":[{"name":"zone-a.mcp.test"}]}`)
+							writeToolResult(w, req.ID, false, false, `{"items":[{"name":"zone-a.mcp.test"}],"total_count":1,"page":1,"per_page":1,"total_pages":1,"truncated":false,"next_cursor":null}`)
 						}
 					case "get_zone":
 						writeToolResult(w, req.ID, false, false, `{"name":"`+z+`","version":"v1","content_version":"cv1"}`)
@@ -349,6 +362,10 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 						}
 						writeToolResult(w, req.ID, false, false, `{"applied":true}`)
 					case "list_records":
+						if args["page"] != nil && args["cursor"] != nil {
+							writeToolResult(w, req.ID, true, false, `{"code":"invalid_request"}`)
+							return
+						}
 						if tok == "tok-view-editor" || tok == "tok-view-editor-full" {
 							vw, _ := args["view"].(string)
 							switch vw {
@@ -357,8 +374,16 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 							case "external":
 								writeToolResult(w, req.ID, true, false, `{"code":"not_found"}`)
 							default:
-								writeToolResult(w, req.ID, false, false, `{"items":[{"name":"intrec","type":"A","version":"vi1","records":["10.0.0.10"]}]}`)
+								writeToolResult(w, req.ID, false, false, `{"items":[{"name":"intrec","type":"A","version":"vi1","records":["10.0.0.10"]}],"total_count":1,"truncated":false,"next_cursor":null}`)
 							}
+							return
+						}
+						if args["per_page"] != nil {
+							writeToolResult(w, req.ID, false, false, `{"items":[{"name":"@","type":"SOA","version":"v1","records":["s"]},{"name":"www","type":"A","version":"v2","records":["192.0.2.50"]}],"total_count":4,"page":1,"per_page":2,"total_pages":2,"truncated":false,"next_cursor":"r1"}`)
+							return
+						}
+						if args["limit"] == "all" {
+							writeToolResult(w, req.ID, false, false, `{"items":[{"name":"@","type":"SOA"},{"name":"@","type":"NS"},{"name":"www","type":"A"},{"name":"note","type":"TXT"}],"total_count":4,"page":1,"per_page":4,"total_pages":1,"truncated":false,"next_cursor":null}`)
 							return
 						}
 						if args["name"] == "inject" {
@@ -652,6 +677,90 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 						writeToolResult(w, req.ID, false, false, `{"deleted":true}`)
 					case "preview_generate_rule":
 						writeToolResult(w, req.ID, false, false, `{"source":"generate","rrsets":[{"name":"mcpgen-7","type":"A","ttl":300,"records":["192.0.2.7"]}]}`)
+					// --- 2 F22 navigation tools ---
+					case "get_domain_tree":
+						grpArg, hasGrp := args["group"].(string)
+						if z != "" && hasGrp && grpArg != "" {
+							writeToolResult(w, req.ID, true, false, `{"code":"invalid_request"}`)
+							return
+						}
+						if hasGrp && grpArg != "" {
+							if tok == "tok-view-editor" || tok == "tok-view-editor-full" {
+								writeToolResult(w, req.ID, true, false, `{"code":"not_found"}`)
+								return
+							}
+							if isGlobal {
+								writeToolResult(w, req.ID, false, false, `{"group":{"name":"`+grpArg+`"},"records":[{"name":"grpwww","type":"A","records":["198.51.100.10"]},{"name":"@","type":"TXT","records":["v=spf1"]}],"total_records":2,"next_cursor":null,"linked_zones":[{"zone":"lifecycle.mcp.test","position":0}]}`)
+							} else {
+								writeToolResult(w, req.ID, false, false, `{"group":{"name":"`+grpArg+`"},"records":[{"name":"app","type":"A","records":["198.51.100.1"]}],"total_records":1,"next_cursor":null,"linked_zones":[]}`)
+							}
+							return
+						}
+						if z != "" {
+							if tok == "tok-view-editor" || tok == "tok-view-editor-full" {
+								vw, _ := args["view"].(string)
+								switch vw {
+								case "@default":
+									writeToolResult(w, req.ID, true, false, `{"code":"view_access_denied"}`)
+								case "external":
+									writeToolResult(w, req.ID, true, false, `{"code":"not_found"}`)
+								default:
+									writeToolResult(w, req.ID, false, false, `{"zone":"`+z+`","views":[{"name":"internal","is_default":false,"role":"editor"}],"branch":{"view":"internal","children":[{"label":"intrec","relative_name":"intrec"}]}}`)
+								}
+								return
+							}
+							writeToolResult(w, req.ID, false, false, `{"zone":"`+z+`","views":[{"name":"@default","is_default":true,"role":"zone_admin"},{"name":"internal","is_default":false,"role":"zone_admin"}],"linked_groups":["mcp-std-group"],"generate_rule_count":1,"branch":{"children":[{"label":"grpwww"},{"label":"imported"}],"linked_groups":["mcp-std-group"],"generate_rule_count":1}}`)
+							return
+						}
+						switch {
+						case isGlobal:
+							writeToolResult(w, req.ID, false, false, `{"tlds":[{"tld":"test","zone_count":3,"zones":[{"name":"lifecycle.mcp.test"},{"name":"zone-a.mcp.test"},{"name":"zone-b.mcp.test"}]}],"record_groups":[{"name":"mcp-std-group"},{"name":"matrix-group"}],"total_zones":3,"total_groups":2}`)
+						case tok == "tok-view-editor" || tok == "tok-view-editor-full":
+							writeToolResult(w, req.ID, false, false, `{"tlds":[{"tld":"test","zone_count":1,"zones":[{"name":"zone-a.mcp.test","accessible_views":["internal"]}]}],"record_groups":[],"total_zones":1,"total_groups":0}`)
+						default:
+							writeToolResult(w, req.ID, false, false, `{"tlds":[{"tld":"test","zone_count":1,"zones":[{"name":"zone-a.mcp.test"}]}],"record_groups":[],"total_zones":1,"total_groups":0}`)
+						}
+					case "search_records":
+						if args["page"] != nil && args["cursor"] != nil {
+							writeToolResult(w, req.ID, true, false, `{"code":"invalid_request"}`)
+							return
+						}
+						q, _ := args["q"].(string)
+						matchMode, _ := args["match"].(string)
+						if matchMode == "" {
+							matchMode = "auto"
+						}
+						if matchMode == "regex" && strings.Contains(q, "(?=") {
+							writeToolResult(w, req.ID, true, false, `{"code":"invalid_regex","detail":"The regular expression is invalid."}`)
+							return
+						}
+						if !isGlobal && z == zoneB {
+							writeToolResult(w, req.ID, false, false, `{"items":[],"total_count":0,"truncated":false,"effective_match_mode":"`+matchMode+`"}`)
+							return
+						}
+						if tok == "tok-view-editor" || tok == "tok-view-editor-full" {
+							vw, _ := args["view"].(string)
+							if q == "intrec" && (vw == "" || vw == "internal") {
+								writeToolResult(w, req.ID, false, false, `{"items":[{"kind":"zone_record","name":"intrec","zone":"zone-a.mcp.test","view":"internal","origin":"direct","records":["10.0.0.10"]}],"total_count":1,"truncated":false,"effective_match_mode":"`+matchMode+`"}`)
+								return
+							}
+							writeToolResult(w, req.ID, false, false, `{"items":[],"total_count":0,"truncated":false,"effective_match_mode":"`+matchMode+`"}`)
+							return
+						}
+						src, _ := args["source"].(string)
+						scope, _ := args["scope"].(string)
+						switch {
+						case src == "group":
+							writeToolResult(w, req.ID, false, false, `{"items":[{"kind":"zone_record","name":"grpwww","origin":"group","source_group":"mcp-std-group","records":["198.51.100.10"]},{"kind":"group_record","name":"grpwww","origin":"group","source_group":"mcp-std-group","records":["198.51.100.10"]}],"total_count":2,"truncated":false,"effective_match_mode":"`+matchMode+`"}`)
+						case src == "generate":
+							writeToolResult(w, req.ID, false, false, `{"items":[{"kind":"zone_record","name":"mcpgen-7","origin":"generate","generate_rule_id":"gen-1","records":["192.0.2.7"]}],"total_count":1,"truncated":false,"effective_match_mode":"`+matchMode+`"}`)
+						case scope == "value":
+							writeToolResult(w, req.ID, false, false, `{"items":[{"kind":"zone_record","name":"imported","origin":"direct","matched_on":"value","records":["192.0.2.77"]}],"total_count":1,"truncated":false,"effective_match_mode":"`+matchMode+`"}`)
+						case args["per_page"] != nil:
+							writeToolResult(w, req.ID, false, false, `{"items":[{"kind":"zone_record","name":"www"},{"kind":"zone_record","name":"imported"}],"total_count":3,"page":1,"per_page":2,"total_pages":2,"truncated":false,"next_cursor":"s1","effective_match_mode":"`+matchMode+`"}`)
+						default:
+							writeToolResult(w, req.ID, false, false, `{"items":[{"kind":"zone_record","name":"imported","zone":"zone-a.mcp.test","origin":"direct","exact_match":true,"records":["192.0.2.77"]}],"total_count":1,"truncated":false,"effective_match_mode":"`+matchMode+`"}`)
+						}
 					}
 				}
 				return
