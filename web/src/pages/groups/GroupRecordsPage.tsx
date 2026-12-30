@@ -1,22 +1,26 @@
-import { memo, useCallback, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type Ref } from "react";
 import { useSearchParams } from "react-router";
 import { api, isStale, mayBeDone } from "../../api/client";
 import type { RRset } from "../../api/types";
 import { allRecordTypes, canonicalType, describeTtl } from "../../dns/records";
-import { usePages } from "../../hooks/usePages";
+import { useListPagination, usePaginated } from "../../hooks/useListPagination";
 import { followPending } from "../../layout/bars";
 import { ServerState } from "../../layout/StatusBanner";
-import { PagesView } from "../../ui/Async";
+import { LoadError, Loading } from "../../ui/Async";
 import { Badge } from "../../ui/Badge";
 import { Button } from "../../ui/Button";
 import { Data } from "../../ui/Data";
 import { Diff } from "../../ui/Diff";
 import { SelectField } from "../../ui/fields";
+import { Notice } from "../../ui/Notice";
 import { useNotify } from "../../ui/notifications";
+import { PaginationBar } from "../../ui/PaginationBar";
 import { SearchField } from "../../ui/SearchField";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { Time } from "../../ui/Timestamp";
+import { VirtualRows } from "../../ui/VirtualList";
 import { keyOf, plain, raw, type Untrusted } from "../../untrusted";
+import { parseHighlightParam } from "../navigationLinks";
 import {
   alreadyThere,
   draftKey,
@@ -54,17 +58,80 @@ export function GroupRecordsPage() {
 
   const search = (params.get("search") ?? "").trim();
   const type = canonicalType(params.get("type") ?? "");
+  const rawHighlight = params.get("highlight");
+  const highlight = useMemo(() => parseHighlightParam(rawHighlight), [rawHighlight]);
+  const highlightKey = highlight !== undefined ? draftKey(highlight) : "";
+  const { page, perPage, setPage, setPerPage } = useListPagination("records", 100);
+  const highlightedRowRef = useRef<HTMLTableRowElement | null>(null);
+  const autoLocatedRef = useRef("");
+  const scrolledHighlightRef = useRef("");
 
-  const pages = usePages(
-    `group-rrsets/${group.name}/${type}/${search}`,
-    (cursor, signal) => api.listGroupRRsets(group.name, { search, type }, cursor, signal),
+  const pages = usePaginated(
+    `group-rrsets/${group.name}/${type}/${search}/${String(page)}/${String(perPage)}`,
+    (signal) =>
+      api.listGroupRRsets(
+        group.name,
+        { search, type },
+        perPage === "all" ? { perPage: "all" } : { page, perPage },
+        signal,
+      ),
     drafts.saves,
   );
 
   const shows = (set: RRset) =>
     (type === "" || set.type === type) &&
     (search === "" || keyOf(set.name).includes(keyOf(search.toLowerCase())));
-  const items = pages.items && drafts.current(pages.items, pages.at, shows, !pages.hasMore);
+  const listComplete =
+    perPage === "all" ? !pages.truncated : pages.totalPages <= 1 || page >= pages.totalPages;
+  const items = pages.items && drafts.current(pages.items, pages.at, shows, listComplete);
+
+  const highlightedIndex = useMemo(() => {
+    if (items === undefined || highlightKey === "") return -1;
+    return items.findIndex((s) => draftKey(s) === highlightKey);
+  }, [items, highlightKey]);
+  const highlightedSet = highlightedIndex >= 0 ? items?.[highlightedIndex] : undefined;
+
+  useEffect(() => {
+    if (highlight === undefined || pages.loading || items === undefined || highlightedIndex >= 0) {
+      return;
+    }
+    const token = `${group.name}\0${rawHighlight ?? ""}\0${search}`;
+    if (autoLocatedRef.current === token) return;
+    autoLocatedRef.current = token;
+    if (search === "" && (pages.totalPages > 1 || page > 1 || pages.truncated)) {
+      setParams(
+        (previous) => {
+          const next = new URLSearchParams(previous);
+          next.set("search", highlight.name);
+          next.delete("page");
+          return next;
+        },
+        { replace: true },
+      );
+    }
+  }, [
+    group.name,
+    highlight,
+    highlightedIndex,
+    items,
+    page,
+    pages.loading,
+    pages.totalPages,
+    pages.truncated,
+    rawHighlight,
+    search,
+    setParams,
+  ]);
+
+  useEffect(() => {
+    if (highlightedIndex < 0 || highlightedRowRef.current === null) return;
+    const token = `${group.name}\0${rawHighlight ?? ""}`;
+    if (scrolledHighlightRef.current === token) return;
+    scrolledHighlightRef.current = token;
+    if (typeof highlightedRowRef.current.scrollIntoView === "function") {
+      highlightedRowRef.current.scrollIntoView({ block: "center" });
+    }
+  }, [group.name, highlightedIndex, rawHighlight]);
 
   const ended = (text: string) => {
     setReviewing(false);
@@ -114,6 +181,18 @@ export function GroupRecordsPage() {
         const next = new URLSearchParams(previous);
         if (value === "") next.delete(key);
         else next.set(key, value);
+        next.delete("page");
+        return next;
+      },
+      { replace: true },
+    );
+  };
+
+  const clearHighlight = () => {
+    setParams(
+      (previous) => {
+        const next = new URLSearchParams(previous);
+        next.delete("highlight");
         return next;
       },
       { replace: true },
@@ -258,39 +337,104 @@ export function GroupRecordsPage() {
         </section>
       )}
 
-      <PagesView
-        what="group records"
-        pages={{ ...pages, items }}
-        empty={
+      {highlight !== undefined && highlightedSet !== undefined && (
+        <Notice
+          tone="info"
+          title={
+            <>
+              Highlighted record:{" "}
+              <code>
+                <Data value={highlightedSet.name} /> {highlightedSet.type}
+              </code>
+            </>
+          }
+        >
+          <div className="row">
+            {canEdit && highlightedSet.editable && (
+              <Button
+                small
+                look="primary"
+                onPress={() => {
+                  edit(get(highlightKey) ?? unchanged(highlightedSet));
+                }}
+              >
+                Open editor
+              </Button>
+            )}
+            <Button small look="quiet" onPress={clearHighlight}>
+              Clear highlight
+            </Button>
+          </div>
+        </Notice>
+      )}
+
+      {pages.error !== undefined && !pages.loading && (
+        <LoadError what="group records" error={pages.error} onRetry={pages.reload} />
+      )}
+      {items === undefined && pages.loading && <Loading what="group records" />}
+      {items !== undefined && pages.totalCount === 0 && page === 1 && (
+        <div className="empty">
           <p>
             {filtered
               ? "No record set matches this filter."
               : "This record group has no record sets yet."}
           </p>
-        }
-      >
-        {(sets) => (
-          <Table
-            label="Group record sets"
-            columns={["Name", "Type", "TTL", "Records", ...(canEdit ? ["Actions"] : [])]}
-          >
-            {sets.map((set) => {
-              const key = draftKey(set);
-              return (
-                <GroupSetRow
-                  key={key}
-                  set={set}
-                  draft={get(key)}
-                  canEdit={canEdit}
-                  onEdit={edit}
-                  onPut={put}
-                  onUndo={remove}
-                />
-              );
-            })}
-          </Table>
-        )}
-      </PagesView>
+        </div>
+      )}
+      {items !== undefined && (pages.totalCount > 0 || page > 1) && (
+        <>
+          {items.length === 0 ? (
+            <div className="empty">
+              <p>This page has no record sets.</p>
+            </div>
+          ) : (
+            <Table
+              label="Group record sets"
+              columns={["Name", "Type", "TTL", "Records", ...(canEdit ? ["Actions"] : [])]}
+            >
+              <VirtualRows
+                items={items}
+                enabled={perPage === "all"}
+                colSpan={canEdit ? 5 : 4}
+                pinnedIndex={highlightedIndex >= 0 ? highlightedIndex : undefined}
+                renderRow={(set, idx) => {
+                  const key = draftKey(set);
+                  const isHighlighted = idx === highlightedIndex;
+                  return (
+                    <GroupSetRow
+                      key={key}
+                      set={set}
+                      draft={get(key)}
+                      canEdit={canEdit}
+                      highlighted={isHighlighted}
+                      rowRef={isHighlighted ? highlightedRowRef : undefined}
+                      onEdit={edit}
+                      onPut={put}
+                      onUndo={remove}
+                    />
+                  );
+                }}
+              />
+            </Table>
+          )}
+          <PaginationBar
+            what="record sets"
+            singular="record set"
+            shownCount={items.length}
+            totalCount={pages.totalCount}
+            page={page}
+            perPage={perPage}
+            totalPages={pages.totalPages}
+            truncated={pages.truncated}
+            loading={pages.loading}
+            onPageChange={setPage}
+            onPerPageChange={setPerPage}
+            onSwitchToPaginated={() => {
+              setPerPage(100);
+            }}
+          />
+        </>
+      )}
 
       {(pending > 0 || pendingUndone > 0) && (
         <section className="pending" aria-label="Pending changes">
@@ -378,6 +522,8 @@ interface GroupSetRowProps {
   set: RRset;
   draft: Draft | undefined;
   canEdit: boolean;
+  highlighted: boolean;
+  rowRef?: Ref<HTMLTableRowElement> | undefined;
   onEdit: (draft: Draft) => void;
   onPut: (draft: Draft) => void;
   onUndo: (key: string) => void;
@@ -387,6 +533,8 @@ const GroupSetRow = memo(function GroupSetRow({
   set,
   draft,
   canEdit,
+  highlighted,
+  rowRef,
   onEdit,
   onPut,
   onUndo,
@@ -402,9 +550,19 @@ const GroupSetRow = memo(function GroupSetRow({
     draft?.meta?.expires_at !== undefined ? draft.meta.expires_at : set.expires_at;
 
   return (
-    <Row mark={draft ? (draft.value ? "changed" : "deleted") : set.active ? "" : "inactive"}>
+    <Row
+      mark={draft ? (draft.value ? "changed" : "deleted") : set.active ? "" : "inactive"}
+      highlighted={highlighted}
+      rowRef={rowRef}
+    >
       <HeaderCell className="code">
         <Data value={set.name} />
+        {highlighted && (
+          <>
+            {" "}
+            <Badge tone="info">Highlighted</Badge>
+          </>
+        )}
       </HeaderCell>
       <Cell label="Type" className="code cell-short">
         {set.type}

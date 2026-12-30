@@ -23,6 +23,7 @@ export type DnssecKeyExportRequest = Trusted<api.DnssecKeyExportRequest>;
 export type DnssecKeyExportResponse = Trusted<api.DnssecKeyExportResponse>;
 export type DnssecKeyImportRequest = Trusted<api.DnssecKeyImportRequest>;
 export type DnssecKeyInventoryItem = Trusted<api.DnssecKeyInventoryItem>;
+export type DomainTree = Trusted<api.DomainTree>;
 export type EditResult = Trusted<api.EditResult>;
 export type Finding = Trusted<api.Finding>;
 export type GeneratedSecretResponse = Trusted<api.GeneratedSecretResponse>;
@@ -50,6 +51,8 @@ export type GroupRRset = Trusted<api.GroupRRset>;
 export type GroupRRsetPutRequest = Trusted<api.GroupRRsetPutRequest>;
 export type GroupSecretStatus = Trusted<api.GroupSecretStatus>;
 export type GroupTargetOutcome = Trusted<api.GroupTargetOutcome>;
+export type GroupTree = Trusted<api.GroupTree>;
+export type GroupTreeRecord = Trusted<api.GroupTreeRecord>;
 export type GroupZoneImpact = Trusted<api.GroupZoneImpact>;
 export type GroupZoneLink = Trusted<api.GroupZoneLink>;
 export type HistoryChange = Trusted<api.HistoryChange>;
@@ -84,6 +87,8 @@ export type RotatedTsigKey = Trusted<api.RotatedTsigKey>;
 export type RRset = Trusted<api.RRset>;
 export type RRsetInput = Trusted<api.RRsetInput>;
 export type RRsetValue = Trusted<api.RRsetValue>;
+export type SearchRecordMatch = Trusted<api.SearchRecordMatch>;
+export type SearchRecordsPage = Trusted<api.SearchRecordsPage>;
 export type Server = Trusted<api.Server>;
 export type Status = Trusted<api.Status>;
 export type SystemKeysStatus = Trusted<api.SystemKeysStatus>;
@@ -100,6 +105,12 @@ export type TlsStatus = Trusted<api.TlsStatus>;
 export type Token = Trusted<api.Token>;
 export type TokenZoneViews = Trusted<api.TokenZoneViews>;
 export type TransferStatus = Trusted<api.TransferStatus>;
+export type TreeRecordGroupNode = Trusted<api.TreeRecordGroupNode>;
+export type TreeRRsetSummary = Trusted<api.TreeRRsetSummary>;
+export type TreeTldNode = Trusted<api.TreeTldNode>;
+export type TreeViewSummary = Trusted<api.TreeViewSummary>;
+export type TreeZoneLeaf = Trusted<api.TreeZoneLeaf>;
+export type TreeZoneNode = Trusted<api.TreeZoneNode>;
 export type TsigKey = Trusted<api.TsigKey>;
 export type TsigKeyExportRequest = Trusted<api.TsigKeyExportRequest>;
 export type TsigKeyExportResponse = Trusted<api.TsigKeyExportResponse>;
@@ -112,9 +123,13 @@ export type User = Trusted<api.User>;
 export type View = Trusted<api.View>;
 export type ViewList = Trusted<api.ViewList>;
 export type Zone = Trusted<api.Zone>;
+export type ZoneCompact = Trusted<api.ZoneCompact>;
 export type ZoneOptionsChange = Trusted<api.ZoneOptionsChange>;
 export type ZoneTransferChange = Trusted<api.ZoneTransferChange>;
 export type ZoneTransferConfig = Trusted<api.ZoneTransferConfig>;
+export type ZoneTree = Trusted<api.ZoneTree>;
+export type ZoneTreeBranch = Trusted<api.ZoneTreeBranch>;
+export type ZoneTreeNode = Trusted<api.ZoneTreeNode>;
 export type {
   CapabilityName,
   DefaultViewRole,
@@ -135,10 +150,15 @@ export type {
   GroupPermissionInput,
   GroupRole,
   ImportGenerateMode,
+  NavigationOrigin,
   NewView,
   Origin,
   Page,
   Role,
+  SearchMatchMode,
+  SearchResultKind,
+  SearchScope,
+  SearchSource,
   SecretSource,
   ServerSwitch,
   ServerSwitchChange,

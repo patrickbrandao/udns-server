@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, vi } from "vitest";
 import { setExpectedAccount } from "../api/client";
 import { setTransport } from "../api/transport";
 import { simulatedTransport, simulation } from "../mock/server";
+import { ALLOWED_UI_PREFERENCE_KEYS } from "../ui/preferences";
 import { checked, takeViolations } from "./contract";
 
 /*
@@ -62,10 +63,11 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllEnvs();
-  // Nothing of the API, and least of all a token, stays in the browser (specs/011).
+  // Only allowlisted UI display preferences may touch localStorage; no API data or tokens stay
+  // in the browser (specs/011, specs/024).
   if (typeof document !== "undefined") {
     const kept = {
-      local: Object.keys(localStorage),
+      local: Object.keys(localStorage).filter((k) => !ALLOWED_UI_PREFERENCE_KEYS.has(k)),
       session: Object.keys(sessionStorage),
       cookie: document.cookie,
     };

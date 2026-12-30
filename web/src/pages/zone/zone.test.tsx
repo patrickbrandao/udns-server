@@ -51,7 +51,7 @@ describe("records", () => {
     expect(screen.queryByText("status.example.org.")).toBeNull();
     await user.selectOptions(screen.getByLabelText("Type"), "");
     await user.click(screen.getByLabelText("Only inactive (1)"));
-    await screen.findByText("1 in total.");
+    await screen.findByText("Showing 1–1 of 1 record set.");
     await user.click(screen.getByLabelText("Only inactive (1)"));
     await user.type(screen.getByLabelText("Name"), "zzz");
     await screen.findByText("No record set matches this filter.");
@@ -107,7 +107,7 @@ describe("records", () => {
 
     // 2. Inactive filter: hides newly saved active set.
     rendered = await renderAs("editor", "/zones/example.net?inactive=true");
-    await screen.findByText("1 in total.");
+    await screen.findByText("Showing 1–1 of 1 record set.");
     await addSet(rendered.user, "fresh-active", "A");
     release = holdNextList();
     await rendered.user.click(await button("Save changes"));

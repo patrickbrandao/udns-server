@@ -184,6 +184,12 @@ describe("who each page is for", () => {
     ["editor", "/keys", "DNSSEC Keys"],
     ["editor", "/keys/tsig", "TSIG Keys"],
     ["viewer", "/keys", "DNSSEC Keys"],
+    ["admin", "/tree", "Domain tree"],
+    ["editor", "/tree", "Domain tree"],
+    ["viewer", "/tree", "Domain tree"],
+    ["admin", "/search", "Search records"],
+    ["editor", "/search", "Search records"],
+    ["viewer", "/search", "Search records"],
   ] as const)("opens what the role allows: %s in %s", async (username, path, name) => {
     await renderAs(username, path);
     await screen.findByRole("heading", { level: 1, name });

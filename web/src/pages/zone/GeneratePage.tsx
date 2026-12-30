@@ -182,6 +182,10 @@ export function GeneratePage() {
   const [deleting, setDeleting] = useState<GenerateRule>();
 
   const rawView = (params.get("view") ?? "").trim();
+  const ruleParam = (params.get("rule") ?? "").trim();
+  const testParam = (params.get("test") ?? "").trim();
+  const matchedRuleRef = useRef<HTMLTableRowElement | null>(null);
+  const scrolledRuleRef = useRef("");
   const view = !hasDefaultView && rawView === "" ? firstAllowedView : rawView;
   useEffect(() => {
     if (!hasDefaultView && rawView === "" && firstAllowedView !== "") {
@@ -254,6 +258,16 @@ export function GeneratePage() {
     editing === undefined
       ? undefined
       : (resource.data?.items.find((r) => !r.inherited_pair && r.id === editing.id) ?? editing);
+
+  useEffect(() => {
+    if (ruleParam === "" || matchedRuleRef.current === null) return;
+    const token = `${keyOf(zone.name)}\0${view}\0${ruleParam}`;
+    if (scrolledRuleRef.current === token) return;
+    scrolledRuleRef.current = token;
+    if (typeof matchedRuleRef.current.scrollIntoView === "function") {
+      matchedRuleRef.current.scrollIntoView({ block: "center" });
+    }
+  }, [resource.data, ruleParam, view, zone.name]);
 
   if (!isPrimary) {
     return (
@@ -375,143 +389,159 @@ export function GeneratePage() {
                       ...(canEditGenerate ? ["Actions"] : []),
                     ]}
                   >
-                    {items.map((rule) => (
-                      <Row key={`${rule.inherited_pair ? "pair" : "own"}-${rule.id}`}>
-                        <HeaderCell className="code cell-short">{rule.priority}</HeaderCell>
-                        <Cell label="Mode">
-                          {rule.mode === "cidr" ? "CIDR" : "BIND range"}
-                          {rule.inherited_pair && (
-                            <>
-                              {" "}
-                              <Badge tone="info">Inherited pair</Badge>
-                            </>
-                          )}
-                        </Cell>
-                        <Cell label="Rule">
-                          {rule.directive !== undefined && raw(rule.directive) !== raw("") ? (
-                            <code>
-                              <Data value={rule.directive} />
-                            </code>
-                          ) : rule.mode === "cidr" ? (
-                            <code>
-                              {rule.cidr} → <Data value={rule.template ?? ""} />
-                            </code>
-                          ) : (
-                            <code>
-                              {rule.start}-{rule.stop} <Data value={rule.lhs ?? ""} /> →{" "}
-                              <Data value={rule.rhs ?? ""} />
-                            </code>
-                          )}
-                          <p className="row-note muted">
-                            {formatRangeSize(rule.range_count, rule.range_exact)} · TTL {rule.ttl}s
-                            {rule.override_mode === "owner" && " · Override: owner"}
-                            {rule.expand_in_xfr && " · Expand in XFR"}
-                          </p>
-                          {rule.comment !== undefined &&
-                            rule.comment !== null &&
-                            raw(rule.comment) !== raw("") && (
-                              <p className="row-note">
-                                Comment: <Data value={rule.comment} />
-                              </p>
-                            )}
-                        </Cell>
-                        <Cell label="Type" className="code cell-short">
-                          {rule.type}
-                        </Cell>
-                        <Cell label="Link">
-                          {rule.inherited_pair ? (
-                            <>
-                              <Badge tone="neutral">Read-only pair</Badge>
-                              <p className="row-note">
-                                {rule.source_zone !== undefined && rule.source_zone !== null ? (
-                                  <>
-                                    From{" "}
-                                    <Link
-                                      className="code"
-                                      to={generateHref(rule.source_zone, rule.source_view)}
-                                    >
-                                      <Data value={rule.source_zone} />
-                                    </Link>
-                                    {rule.source_view !== undefined &&
-                                      rule.source_view !== null && (
-                                        <>
-                                          {" "}
-                                          <span className="muted">(view {rule.source_view})</span>
-                                        </>
-                                      )}
-                                  </>
-                                ) : (
-                                  <span className="muted">From another zone (read-only)</span>
-                                )}
-                              </p>
-                            </>
-                          ) : rule.linked_pair ? (
-                            <>
-                              <Badge tone="info">Linked pair</Badge>
-                              {rule.linked_zone !== undefined && rule.linked_zone !== null && (
-                                <p className="row-note">
-                                  <Link
-                                    className="code"
-                                    to={generateHref(rule.linked_zone, rule.linked_view)}
-                                  >
-                                    <Data value={rule.linked_zone} />
-                                  </Link>
-                                  {rule.linked_view !== undefined && rule.linked_view !== null && (
-                                    <>
-                                      {" "}
-                                      <span className="muted">(view {rule.linked_view})</span>
-                                    </>
-                                  )}
-                                </p>
-                              )}
-                              {!rule.suppress_paired_override && (
-                                <p className="row-note muted">Keeps paired record on override</p>
-                              )}
-                            </>
-                          ) : (
-                            <span className="muted">Single zone</span>
-                          )}
-                        </Cell>
-                        <Cell label="Status">
-                          <Badge tone={statusTone[rule.status]}>{statusLabel[rule.status]}</Badge>
-                          {rule.warning !== undefined &&
-                            rule.warning !== null &&
-                            raw(rule.warning) !== raw("") && (
-                              <p className="row-note">
-                                <Data sentence value={rule.warning} />
-                              </p>
-                            )}
-                        </Cell>
-                        {canEditGenerate && (
-                          <Cell className="cell-actions">
-                            {rule.inherited_pair ? (
-                              <span className="muted">Read-only</span>
-                            ) : (
+                    {items.map((rule) => {
+                      const matched = ruleParam !== "" && rule.id === ruleParam;
+                      return (
+                        <Row
+                          key={`${rule.inherited_pair ? "pair" : "own"}-${rule.id}`}
+                          highlighted={matched}
+                          rowRef={matched ? matchedRuleRef : undefined}
+                        >
+                          <HeaderCell className="code cell-short">
+                            {rule.priority}
+                            {matched && (
                               <>
-                                <Button
-                                  small
-                                  aria-label={`Edit generate rule ${rule.id}`}
-                                  onPress={() => {
-                                    setEditing(rule);
-                                  }}
-                                >
-                                  Edit
-                                </Button>
-                                <Button
-                                  small
-                                  aria-label={`Delete generate rule ${rule.id}`}
-                                  onPress={() => {
-                                    setDeleting(rule);
-                                  }}
-                                >
-                                  Delete
-                                </Button>
+                                {" "}
+                                <Badge tone="info">Matched</Badge>
+                              </>
+                            )}
+                          </HeaderCell>
+                          <Cell label="Mode">
+                            {rule.mode === "cidr" ? "CIDR" : "BIND range"}
+                            {rule.inherited_pair && (
+                              <>
+                                {" "}
+                                <Badge tone="info">Inherited pair</Badge>
                               </>
                             )}
                           </Cell>
-                        )}
-                      </Row>
-                    ))}
+                          <Cell label="Rule">
+                            {rule.directive !== undefined && raw(rule.directive) !== raw("") ? (
+                              <code>
+                                <Data value={rule.directive} />
+                              </code>
+                            ) : rule.mode === "cidr" ? (
+                              <code>
+                                {rule.cidr} → <Data value={rule.template ?? ""} />
+                              </code>
+                            ) : (
+                              <code>
+                                {rule.start}-{rule.stop} <Data value={rule.lhs ?? ""} /> →{" "}
+                                <Data value={rule.rhs ?? ""} />
+                              </code>
+                            )}
+                            <p className="row-note muted">
+                              {formatRangeSize(rule.range_count, rule.range_exact)} · TTL {rule.ttl}
+                              s{rule.override_mode === "owner" && " · Override: owner"}
+                              {rule.expand_in_xfr && " · Expand in XFR"}
+                            </p>
+                            {rule.comment !== undefined &&
+                              rule.comment !== null &&
+                              raw(rule.comment) !== raw("") && (
+                                <p className="row-note">
+                                  Comment: <Data value={rule.comment} />
+                                </p>
+                              )}
+                          </Cell>
+                          <Cell label="Type" className="code cell-short">
+                            {rule.type}
+                          </Cell>
+                          <Cell label="Link">
+                            {rule.inherited_pair ? (
+                              <>
+                                <Badge tone="neutral">Read-only pair</Badge>
+                                <p className="row-note">
+                                  {rule.source_zone !== undefined && rule.source_zone !== null ? (
+                                    <>
+                                      From{" "}
+                                      <Link
+                                        className="code"
+                                        to={generateHref(rule.source_zone, rule.source_view)}
+                                      >
+                                        <Data value={rule.source_zone} />
+                                      </Link>
+                                      {rule.source_view !== undefined &&
+                                        rule.source_view !== null && (
+                                          <>
+                                            {" "}
+                                            <span className="muted">(view {rule.source_view})</span>
+                                          </>
+                                        )}
+                                    </>
+                                  ) : (
+                                    <span className="muted">From another zone (read-only)</span>
+                                  )}
+                                </p>
+                              </>
+                            ) : rule.linked_pair ? (
+                              <>
+                                <Badge tone="info">Linked pair</Badge>
+                                {rule.linked_zone !== undefined && rule.linked_zone !== null && (
+                                  <p className="row-note">
+                                    <Link
+                                      className="code"
+                                      to={generateHref(rule.linked_zone, rule.linked_view)}
+                                    >
+                                      <Data value={rule.linked_zone} />
+                                    </Link>
+                                    {rule.linked_view !== undefined &&
+                                      rule.linked_view !== null && (
+                                        <>
+                                          {" "}
+                                          <span className="muted">(view {rule.linked_view})</span>
+                                        </>
+                                      )}
+                                  </p>
+                                )}
+                                {!rule.suppress_paired_override && (
+                                  <p className="row-note muted">Keeps paired record on override</p>
+                                )}
+                              </>
+                            ) : (
+                              <span className="muted">Single zone</span>
+                            )}
+                          </Cell>
+                          <Cell label="Status">
+                            <Badge tone={statusTone[rule.status]}>{statusLabel[rule.status]}</Badge>
+                            {rule.warning !== undefined &&
+                              rule.warning !== null &&
+                              raw(rule.warning) !== raw("") && (
+                                <p className="row-note">
+                                  <Data sentence value={rule.warning} />
+                                </p>
+                              )}
+                          </Cell>
+                          {canEditGenerate && (
+                            <Cell className="cell-actions">
+                              {rule.inherited_pair ? (
+                                <span className="muted">Read-only</span>
+                              ) : (
+                                <>
+                                  <Button
+                                    small
+                                    aria-label={`Edit generate rule ${rule.id}`}
+                                    onPress={() => {
+                                      setEditing(rule);
+                                    }}
+                                  >
+                                    Edit
+                                  </Button>
+                                  <Button
+                                    small
+                                    aria-label={`Delete generate rule ${rule.id}`}
+                                    onPress={() => {
+                                      setDeleting(rule);
+                                    }}
+                                  >
+                                    Delete
+                                  </Button>
+                                </>
+                              )}
+                            </Cell>
+                          )}
+                        </Row>
+                      );
+                    })}
                   </Table>
                 )}
               </div>
@@ -519,10 +549,11 @@ export function GeneratePage() {
           </ResourceView>
 
           <GenerateSimulator
-            key={view}
+            key={`${view}\0${testParam}`}
             zone={zone}
             view={namedView ? view : undefined}
             canEditView={canEditView}
+            initialTest={testParam}
           />
         </>
       )}
@@ -630,24 +661,52 @@ function GenerateSimulator({
   zone,
   view,
   canEditView,
+  initialTest = "",
 }: {
   zone: Zone;
   view: string | undefined;
   canEditView: boolean;
+  initialTest?: string;
 }) {
   const navigate = useNavigate();
-  const [queryInput, setQueryInput] = useState("");
+  const [queryInput, setQueryInput] = useState(initialTest);
   const [queryType, setQueryType] = useState("");
   const [localError, setLocalError] = useState<string>();
+  const [autoError, setAutoError] = useState<unknown>();
   const [result, setResult] = useState<GeneratePreviewResult>();
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    const trimmed = initialTest.trim();
+    if (trimmed === "") {
+      return () => {
+        abortRef.current?.abort();
+        abortRef.current = null;
+      };
+    }
+    const controller = new AbortController();
+    abortRef.current?.abort();
+    abortRef.current = controller;
+    const isIp = parseIPv4(trimmed) !== undefined || parseIPv6(trimmed) !== undefined;
+    const req = isIp ? { ip: trimmed } : { qname: trimmed };
+    api.previewGenerateRule(zone.name, req, view, controller.signal).then(
+      (res) => {
+        if (!controller.signal.aborted) {
+          setAutoError(undefined);
+          setResult(res);
+        }
+      },
+      (err: unknown) => {
+        if (!controller.signal.aborted) {
+          setAutoError(err);
+        }
+      },
+    );
     return () => {
-      abortRef.current?.abort();
-      abortRef.current = null;
+      controller.abort();
+      if (abortRef.current === controller) abortRef.current = null;
     };
-  }, [zone.name, view]);
+  }, [initialTest, zone.name, view]);
 
   const reverse = isReverseZone(exact(zone.name));
 
@@ -655,6 +714,7 @@ function GenerateSimulator({
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    setAutoError(undefined);
     const trimmed = queryInput.trim();
     const isIp = parseIPv4(trimmed) !== undefined || parseIPv6(trimmed) !== undefined;
     const req = {
@@ -688,8 +748,8 @@ function GenerateSimulator({
     void navigate(`${zonePath(zone.name)}?${search.toString()}`);
   };
 
-  const simFieldError =
-    localError ?? fieldError(simulate.error, "qname") ?? fieldError(simulate.error, "ip");
+  const simError = simulate.error ?? autoError;
+  const simFieldError = localError ?? fieldError(simError, "qname") ?? fieldError(simError, "ip");
 
   return (
     <section className="card stack" aria-labelledby="generate-simulator">
@@ -735,10 +795,10 @@ function GenerateSimulator({
         </Button>
       </form>
 
-      {simulate.error !== undefined && simFieldError === undefined && (
+      {simError !== undefined && simFieldError === undefined && (
         <Notice tone="danger" alert title="Could not simulate lookup">
           <p>
-            <Data sentence value={errorMessage(simulate.error)} />
+            <Data sentence value={errorMessage(simError)} />
           </p>
         </Notice>
       )}

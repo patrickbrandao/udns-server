@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { ReactNode, Ref } from "react";
 
 /*
  * Tables become one card per row on narrow screens. The change of `display` would make some
@@ -31,9 +31,24 @@ export function Table({ label, columns, children }: TableProps) {
   );
 }
 
-export function Row({ children, mark }: { children: ReactNode; mark?: string | undefined }) {
+export function Row({
+  children,
+  mark,
+  highlighted,
+  rowRef,
+}: {
+  children: ReactNode;
+  mark?: string | undefined;
+  highlighted?: boolean | undefined;
+  rowRef?: Ref<HTMLTableRowElement> | undefined;
+}) {
   return (
-    <tr role="row" data-mark={mark}>
+    <tr
+      ref={rowRef}
+      role="row"
+      data-mark={mark}
+      data-highlighted={highlighted ? "true" : undefined}
+    >
       {children}
     </tr>
   );

@@ -29,7 +29,7 @@ const restricted = {
   "create zones": /^(New zone|New reverse zone|Create (the first one|zone|\d+ zones|only .+))$/,
   "delete the zone": /^Delete zone…$/,
   "change records":
-    /^(Add record set|(Edit|Delete|Select) \S+ [A-Z0-9]+|Override locally \S+ [A-Z0-9]+)$/,
+    /^(Add record set|Open editor|(Edit|Delete|Select) \S+ [A-Z0-9]+|Override locally \S+ [A-Z0-9]+)$/,
   "restore records": /^(Undo this batch|Restore|Compare with now) /,
   "change TSIG keys":
     /^(New( TSIG)? key|(Edit scope of|Rotate|Delete) [a-z0-9-]+(\.[a-z0-9-]+)*|Export (?!queries$)[a-z0-9-]+(\.[a-z0-9-]+)*)$/,
@@ -66,10 +66,13 @@ const free = [
   /^Records in [a-z0-9][a-z0-9_-]*$/,
   /^(Manage views|Manage \$GENERATE rules|Switch to Default view|Show inherited|Test)$/,
   /^(Load more|Show all \d+|Show (?:it|them)|Only inactive \(\d+\)|Copy .+)$/,
+  /^(List|Tree|Domain tree|Search|Search all records|Open full view|Open group record|Include disabled|Clear filter|Reset filters|Clear highlight)$/,
+  /^(First page|Previous page|Next page|Last page|Page \d+|Switch to paginated view|Load more children)$/,
+  /^Group: [a-z0-9][a-z0-9_-]*$/,
   /^(Show|Hide) \d+ changes? of .+$/,
   /^(Change password|change it here|New token|Revoke .+)$/,
-  // A zone in a list, which always has a dot: a single word may be an action without a rule.
-  /^[a-z0-9-]+(\.[a-z0-9-]+)+$/,
+  // A zone or FQDN in a list, which always has a dot: a single word may be an action without a rule.
+  /^[a-z0-9_-]+(\.[a-z0-9_-]+)+$/,
   // Seeded accounts, record groups, and tenants of src/mock/state.ts.
   /^(admin|editor|viewer|newcomer|former|acme-admin|acme-viewer|std-site-01|mail-common|acme|beta)$/,
 ];
@@ -93,6 +96,8 @@ export const rules = {
   "/login": { heading: "Zones", ...everybody([]), administrator: ["create zones"] },
   "/": { heading: "Zones", ...everybody([]), administrator: ["create zones"] },
   "/zones": { heading: "Zones", ...everybody([]), administrator: ["create zones"] },
+  "/tree": { heading: "Domain tree", ...everybody([]), administrator: ["create zones"] },
+  "/search": { heading: "Search records", ...everybody([]) },
   "/zones/new": { heading: "New zone", ...administratorOnly(["create zones"]) },
   "/zones/new-reverse": { heading: "New reverse zone", ...administratorOnly(["create zones"]) },
   "/zones/:zone": {
@@ -223,6 +228,12 @@ export const rules = {
 /** Other states of the same pages, with other data. */
 export const states = [
   { path: "/zones?search=nothing-like-this", heading: "Zones", can: ["create zones"] },
+  { path: "/search?q=www.example.net", heading: "Search records", can: [] },
+  {
+    path: "/zones/example.net?highlight=www:A",
+    heading: "example.net Records",
+    can: ["change records"],
+  },
   { path: "/zones/big.example.net", heading: "big.example.net Records", can: ["change records"] },
   {
     path: "/zones/example.net?view=internal",

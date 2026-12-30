@@ -57,6 +57,8 @@ const refusals = [
   // F21 $GENERATE error flows (invalid directive 422, stale PUT 412).
   "422 POST /api/v1/zones/0.18.198.in-addr.arpa/generate",
   /^412 PUT \/api\/v1\/zones\/0\.18\.198\.in-addr\.arpa\/generate\/[0-9A-Za-z_-]+$/,
+  // F22 global search error flow (invalid RE2 regex 422).
+  "422 GET /api/v1/search/records",
   "503 GET /api/v1/servers",
   // F4 query logging, debug mode, audit and access error flows.
   `412 PUT /api/v1/zones/${zone}/query-log`,
@@ -1907,6 +1909,76 @@ async function generateRealFlow({ page, ask, check }) {
   await page.getByText("$GENERATE rule deleted.").waitFor();
 }
 
+/** F22 configurable pagination + All mode, lazy WAI-ARIA Domain Tree (/tree), global header search, /search (including 422 invalid_regex), and deep-link highlight against the real Go server. */
+async function navigationRealFlow({ page, check, label }) {
+  await rest(page);
+  await goTo(page, "/zones", "Zones");
+  await page.getByLabel("Items per page").selectOption("25");
+  await page.getByText(/Showing 1–\d+ of \d+ zones\./).waitFor();
+  await page.getByLabel("Items per page").selectOption("all");
+  await page.getByText(/Showing all \d+ zones\./).waitFor();
+  await check(page, "F22 real zones All mode");
+
+  // Verify only allowlisted display preference key is in localStorage (no tokens or zone data).
+  const storedKeys = await page.evaluate(() => Object.keys(localStorage));
+  if (storedKeys.join(",") !== "udns.perPage.zones") {
+    fail(`${label}: unexpected localStorage keys after per_page change: ${storedKeys.join(",")}`);
+  }
+
+  // Switch to Domain Tree (/tree) via List | Tree toggle and lazily expand .net -> example.net.
+  await rest(page);
+  await button(page, "Tree").click();
+  await page.getByRole("heading", { level: 1, name: "Domain tree", exact: true }).waitFor();
+  await settle(page);
+  const tree = page.getByRole("tree", { name: "Domain tree" });
+  await tree.getByRole("treeitem", { name: /^\.net\b/ }).click();
+  await tree
+    .getByRole("treeitem", { name: new RegExp(`^${zone.replaceAll(".", "\\.")}\\b`) })
+    .click();
+  await tree.getByRole("treeitem", { name: /^www\b/ }).waitFor();
+  await check(page, "F22 real domain tree");
+
+  // Global header search shortcut "/" -> instant dropdown -> /search.
+  await rest(page);
+  await page.evaluate(() => document.activeElement?.blur());
+  await page.keyboard.press("/");
+  const globalInput = page.getByLabel("Search all records (shortcut / or Ctrl+K)");
+  await globalInput.fill(`www.${zone}`);
+  const dropdown = page.getByRole("region", { name: "Quick search results" });
+  await dropdown.getByRole("link", { name: /View all/ }).waitFor();
+  await check(page, "F22 real header search suggestions");
+  await dropdown.getByRole("link", { name: /View all/ }).click();
+  await page.getByRole("heading", { level: 1, name: "Search records", exact: true }).waitFor();
+  await settle(page);
+
+  // Error flow: real Go server refuses PCRE lookahead regex with 422 invalid_regex.
+  await rest(page);
+  await page.getByLabel("Match mode").selectOption("regex");
+  await page.getByLabel("Query").fill("(?=bad)");
+  await button(page, "Search").click();
+  await page.getByText("Invalid regular expression").waitFor();
+  await check(page, "F22 real search 422 invalid_regex");
+
+  // Main flow: exact FQDN search -> click result -> deep-link highlight on RecordsPage.
+  await rest(page);
+  await page.getByLabel("Match mode").selectOption("exact");
+  await page.getByLabel("Query").fill(`www.${zone}`);
+  await button(page, "Search").click();
+  const resTable = page.getByRole("table", { name: "Search results" });
+  await resTable
+    .getByRole("link", { name: `www.${zone}` })
+    .first()
+    .click();
+  await page.getByRole("heading", { level: 1, name: `${zone} Records`, exact: true }).waitFor();
+  await settle(page);
+  await page.getByText(/Highlighted record:/).waitFor();
+  await check(page, "F22 real deep-link highlight");
+  await button(page, "Clear highlight").click();
+
+  // Reset UI preferences so subsequent flows observe default /zones behavior.
+  await page.evaluate(() => localStorage.clear());
+}
+
 /** Runs the whole flow in a server of its own. */
 export async function realFlow(browser, prepared, theme, width) {
   const label = `real server (${theme}, ${width}px)`;
@@ -1938,6 +2010,7 @@ export async function realFlow(browser, prepared, theme, width) {
     await tenantsRealFlow(admin);
     await keysRealFlow(admin);
     await generateRealFlow(admin);
+    await navigationRealFlow(admin);
     await serversFlow(admin);
     await historyAndRestore(admin);
     await logsAndQueryLoggingFlow(admin);

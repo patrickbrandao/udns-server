@@ -62,6 +62,9 @@ const operations: Record<string, () => Promise<() => Promise<unknown>>> = {
     return () => api.status(signal);
   },
   zones: () => Promise.resolve(() => api.zones("", null, signal)),
+  listZones: () => Promise.resolve(() => api.listZones({ page: 1, perPage: 25 }, signal)),
+  listZonesCompact: () =>
+    Promise.resolve(() => api.listZonesCompact({ page: 1, perPage: 25 }, signal)),
   zonesLogging: async () => {
     await api.setZoneQueryLog(await api.zone(zone, signal), { enabled: true, hours: 24 });
     return () => api.zonesLogging(null, signal);
@@ -76,6 +79,12 @@ const operations: Record<string, () => Promise<() => Promise<unknown>>> = {
       }),
     ),
   rrsets: () => Promise.resolve(() => api.rrsets(zone, {}, null, signal)),
+  listRRsets: () =>
+    Promise.resolve(() => api.listRRsets(zone, {}, { page: 1, perPage: 25 }, signal)),
+  getDomainTree: () => Promise.resolve(() => api.getDomainTree(signal)),
+  getZoneTree: () => Promise.resolve(() => api.getZoneTree(zone, { depth: 1 }, signal)),
+  getGroupTree: () => Promise.resolve(() => api.getGroupTree("std-site-01", {}, signal)),
+  searchRecords: () => Promise.resolve(() => api.searchRecords({ q: "www.example.net" }, signal)),
   getRRset: () => Promise.resolve(() => api.getRRset(zone, "www", "AAAA", undefined, signal)),
   putRRset: async () => {
     const { version } = await www();
@@ -616,6 +625,46 @@ function wrongOnes(value: unknown, path: Step[], root?: unknown): unknown[] {
     return [{}, [null], true, 7];
   }
   if (key === "disabled" || key === "materialized") return [{}, [null], 7, "x", null];
+  if (
+    key === "page" ||
+    key === "per_page" ||
+    key === "total_pages" ||
+    (key === "total_count" &&
+      !(typeof parent === "object" && parent !== null && "effective_match_mode" in parent))
+  ) {
+    return [{}, [null], true, "x", [{}], null];
+  }
+  if (
+    key === "truncated" &&
+    !(typeof parent === "object" && parent !== null && "effective_match_mode" in parent)
+  ) {
+    return [{}, [null], 7, "x", [{}], null];
+  }
+  if (
+    key === "priority" &&
+    typeof parent === "object" &&
+    parent !== null &&
+    "is_default" in parent
+  ) {
+    return [{}, [null], true, "x", [{}], null];
+  }
+  if (key === "subzones" || key === "children" || key === "merged_from") {
+    return [{}, true, 7, "x", null];
+  }
+  if (key === "exact_match" || key === "inherited_pair") {
+    return [{}, [null], 7, "x", [{}], null];
+  }
+  if (key === "matched_on") return [{}, [null], true, 7, "x", null];
+  if (
+    key === "role" &&
+    typeof parent === "object" &&
+    parent !== null &&
+    "zone_count" in parent &&
+    "rrset_count" in parent &&
+    !("slug" in parent)
+  ) {
+    return [{}, [], true, 7, null];
+  }
   if (
     key === "private_status" &&
     typeof parent === "object" &&

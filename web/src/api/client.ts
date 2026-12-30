@@ -49,6 +49,9 @@ import type {
   RecordGroupUpdateRequest,
   RestoreTarget,
   RRsetInput,
+  SearchMatchMode,
+  SearchScope,
+  SearchSource,
   Sent,
   Server,
   ServerSwitch,
@@ -598,6 +601,79 @@ function query(path: string, params: Record<string, string | null | undefined>):
   return text === "" ? path : `${path}?${text}`;
 }
 
+/** Appends a single Untrusted/AnyText query parameter using RFC 3986 percent-encoding. */
+function appendAnyParam(path: string, key: string, value: AnyText | undefined): string {
+  if (value === undefined) return path;
+  const encoded = addressPart(value);
+  if (encoded === "") return path;
+  const sep = path.includes("?") ? "&" : "?";
+  return `${path}${sep}${encodeURIComponent(key)}=${encoded}`;
+}
+
+export interface ListPagination {
+  page?: number | undefined;
+  perPage?: number | "all" | undefined;
+  cursor?: string | null | undefined;
+  limit?: number | "all" | undefined;
+}
+
+export interface ZonesListOptions extends ListPagination {
+  search?: string | undefined;
+  queryLog?: boolean | undefined;
+}
+
+export interface ZoneTreeParams {
+  view?: string | undefined;
+  prefix?: AnyText | undefined;
+  depth?: number | undefined;
+  includeInherited?: boolean | undefined;
+  includeDisabled?: boolean | undefined;
+  limit?: number | undefined;
+  cursor?: string | null | undefined;
+}
+
+export interface GroupTreeParams {
+  includeDisabled?: boolean | undefined;
+  limit?: number | undefined;
+  cursor?: string | null | undefined;
+}
+
+export interface SearchRecordsParams {
+  q: string;
+  match?: SearchMatchMode | undefined;
+  scope?: SearchScope | undefined;
+  type?: string | undefined;
+  zone?: string | undefined;
+  view?: string | undefined;
+  source?: SearchSource | undefined;
+  includeDisabled?: boolean | undefined;
+  page?: number | undefined;
+  perPage?: number | undefined;
+  cursor?: string | null | undefined;
+  limit?: number | undefined;
+}
+
+function pageQueryParams(
+  pagination: string | null | ListPagination,
+): Record<string, string | null | undefined> {
+  if (pagination === null || typeof pagination === "string") {
+    return { cursor: pagination };
+  }
+  if (pagination.perPage === "all" || pagination.limit === "all") {
+    return { per_page: "all" };
+  }
+  if (pagination.page !== undefined || pagination.perPage !== undefined) {
+    return {
+      page: pagination.page !== undefined ? String(pagination.page) : undefined,
+      per_page: pagination.perPage !== undefined ? String(pagination.perPage) : undefined,
+    };
+  }
+  return {
+    cursor: pagination.cursor,
+    limit: pagination.limit !== undefined ? String(pagination.limit) : undefined,
+  };
+}
+
 /** The own switches of the server that answers, by their path: both work in the same way. */
 export type ServerSwitchName = "query-log" | "debug";
 
@@ -665,6 +741,29 @@ export const api = {
 
   zones: (search: string, cursor: string | null, signal: AbortSignal) =>
     call(shapes.isZones, "GET", query("/zones", { search, cursor }), { signal }),
+  listZones: (options: ZonesListOptions, signal: AbortSignal) =>
+    call(
+      shapes.isZones,
+      "GET",
+      query("/zones", {
+        search: options.search,
+        query_log: options.queryLog ? "true" : undefined,
+        ...pageQueryParams(options),
+      }),
+      { signal },
+    ),
+  listZonesCompact: (options: ZonesListOptions, signal: AbortSignal) =>
+    call(
+      shapes.isZonesCompact,
+      "GET",
+      query("/zones", {
+        search: options.search,
+        query_log: options.queryLog ? "true" : undefined,
+        fields: "compact",
+        ...pageQueryParams(options),
+      }),
+      { signal },
+    ),
   /** Zones with query logging on. */
   zonesLogging: (cursor: string | null, signal: AbortSignal) =>
     call(shapes.isZones, "GET", query("/zones", { query_log: "true", cursor }), { signal }),
@@ -686,6 +785,25 @@ export const api = {
         view: filter.view,
         include_inherited: filter.includeInherited ? "true" : undefined,
         cursor,
+      }),
+      { signal },
+    ),
+  listRRsets: (
+    zone: AnyText,
+    filter: RRsetFilter,
+    pagination: ListPagination,
+    signal: AbortSignal,
+  ) =>
+    call(
+      shapes.isRRsets,
+      "GET",
+      query(`${zonePath(zone)}/rrsets`, {
+        search: filter.search,
+        type: filter.type,
+        active: filter.inactive ? "false" : undefined,
+        view: filter.view,
+        include_inherited: filter.includeInherited ? "true" : undefined,
+        ...pageQueryParams(pagination),
       }),
       { signal },
     ),
@@ -726,8 +844,17 @@ export const api = {
       body: { changes } satisfies NewBatch,
     }),
 
-  listRecordGroups: (search: string, cursor: string | null, signal: AbortSignal) =>
-    call(shapes.isRecordGroups, "GET", query("/record-groups", { search, cursor }), { signal }),
+  listRecordGroups: (
+    search: string,
+    pagination: string | null | ListPagination,
+    signal: AbortSignal,
+  ) =>
+    call(
+      shapes.isRecordGroups,
+      "GET",
+      query("/record-groups", { search, ...pageQueryParams(pagination) }),
+      { signal },
+    ),
   getRecordGroup: (group: AnyText, signal: AbortSignal) =>
     call(shapes.isRecordGroup, "GET", groupPath(group), { signal }),
   createRecordGroup: (group: RecordGroupCreateRequest) =>
@@ -747,7 +874,7 @@ export const api = {
   listGroupRRsets: (
     group: AnyText,
     filter: GroupRRsetFilter,
-    cursor: string | null,
+    pagination: string | null | ListPagination,
     signal: AbortSignal,
   ) =>
     call(
@@ -756,7 +883,7 @@ export const api = {
       query(`${groupPath(group)}/rrsets`, {
         search: filter.search,
         type: filter.type,
-        cursor,
+        ...pageQueryParams(pagination),
       }),
       { signal },
     ),
@@ -1229,4 +1356,59 @@ export const api = {
     call(shapes.isAudit, "GET", query("/audit", { account, cursor }), { signal }),
   accessLog: (account: string, cursor: string | null, signal: AbortSignal) =>
     call(shapes.isAccessLog, "GET", query("/access-log", { account, cursor }), { signal }),
+
+  // --- F22 Navigation: Domain Tree and Global Search ---
+  getDomainTree: (signal: AbortSignal, options: { includeDisabled?: boolean } = {}) =>
+    call(
+      shapes.isDomainTree,
+      "GET",
+      query("/tree", {
+        include_disabled: options.includeDisabled === false ? "false" : undefined,
+      }),
+      { signal },
+    ),
+  getZoneTree: (zone: AnyText, params: ZoneTreeParams, signal: AbortSignal) => {
+    const base = query(`/tree/zone/${addressPart(zone)}`, {
+      view: params.view,
+      depth: params.depth !== undefined ? String(params.depth) : undefined,
+      include_inherited: params.includeInherited === false ? "false" : undefined,
+      include_disabled: params.includeDisabled === false ? "false" : undefined,
+      limit: params.limit !== undefined ? String(params.limit) : undefined,
+      cursor: params.cursor,
+    });
+    return call(shapes.isZoneTree, "GET", appendAnyParam(base, "prefix", params.prefix), {
+      signal,
+    });
+  },
+  getGroupTree: (group: AnyText, params: GroupTreeParams, signal: AbortSignal) =>
+    call(
+      shapes.isGroupTree,
+      "GET",
+      query(`/tree/group/${addressPart(group)}`, {
+        include_disabled: params.includeDisabled === false ? "false" : undefined,
+        limit: params.limit !== undefined ? String(params.limit) : undefined,
+        cursor: params.cursor,
+      }),
+      { signal },
+    ),
+  searchRecords: (params: SearchRecordsParams, signal: AbortSignal) =>
+    call(
+      shapes.isSearchRecordsPage,
+      "GET",
+      query("/search/records", {
+        q: params.q,
+        match: params.match !== undefined && params.match !== "auto" ? params.match : undefined,
+        scope: params.scope !== undefined && params.scope !== "name" ? params.scope : undefined,
+        type: params.type,
+        zone: params.zone,
+        view: params.view,
+        source: params.source !== undefined && params.source !== "all" ? params.source : undefined,
+        include_disabled: params.includeDisabled === false ? "false" : undefined,
+        page: params.page !== undefined ? String(params.page) : undefined,
+        per_page: params.perPage !== undefined ? String(params.perPage) : undefined,
+        cursor: params.cursor,
+        limit: params.limit !== undefined ? String(params.limit) : undefined,
+      }),
+      { signal },
+    ),
 };

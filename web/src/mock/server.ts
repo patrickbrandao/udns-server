@@ -20,6 +20,7 @@ import type {
   DnssecKeyInventoryItem,
   DnssecOptions,
   Dnssec,
+  DomainTree,
   EditResult,
   Finding,
   GeneratedSecretResponse,
@@ -50,6 +51,8 @@ import type {
   GroupRRset,
   GroupRRsetPutRequest,
   GroupTargetOutcome,
+  GroupTree,
+  GroupTreeRecord,
   GroupZoneImpact,
   GroupZoneLink,
   HistoryChange,
@@ -59,6 +62,7 @@ import type {
   MasterKeyRotateRequest,
   MasterKeyRotateResponse,
   MeTenant,
+  NavigationOrigin,
   NewBatch,
   NewCatalogMember,
   NewTenant,
@@ -83,6 +87,11 @@ import type {
   Role,
   RRset,
   RRsetInput,
+  SearchMatchMode,
+  SearchRecordMatch,
+  SearchRecordsPage,
+  SearchScope,
+  SearchSource,
   ServerSwitch,
   ServerSwitchChange,
   Status,
@@ -100,6 +109,12 @@ import type {
   TlsKeyExportResponse,
   Token,
   TransferStatus,
+  TreeRecordGroupNode,
+  TreeRRsetSummary,
+  TreeTldNode,
+  TreeViewSummary,
+  TreeZoneLeaf,
+  TreeZoneNode,
   TsigAlgorithm,
   TsigKey,
   TsigKeyExportRequest,
@@ -116,12 +131,16 @@ import type {
   ViewUpdate,
   Zone,
   ZoneCapabilities,
+  ZoneCompact,
   ZoneEcsChange,
   ZoneKind,
   ZoneOptionsChange,
   ZoneSwitchChange,
   ZoneTransferChange,
   ZoneTransferConfig,
+  ZoneTree,
+  ZoneTreeBranch,
+  ZoneTreeNode,
 } from "./shapes";
 import {
   canonicalCidr,
@@ -196,6 +215,19 @@ export const simulation = {
   finishWaits() {
     for (const zone of state.zones.values()) {
       if (zone.dnssec.wait_until !== null) zone.dnssec.wait_until = isoAt(-1);
+    }
+  },
+  /** Adds synthetic zones in memory for bulk virtualization and pagination tests. */
+  seedBulkZones(count: number, prefix = "bulk") {
+    for (let i = 1; i <= count; i++) {
+      const name = `${prefix}-${String(i).padStart(4, "0")}.example.net`;
+      if (state.zones.has(name)) continue;
+      newZone(state, name, ["ns1.example.net.", "ns2.example.net."], "hostmaster.example.net.", {
+        time: isoAt(-(i % 30) * day - hour),
+        author: "admin",
+        origin: "api",
+        server: "ns1",
+      });
     }
   },
 };
@@ -601,6 +633,156 @@ function paginate<T>(items: T[], ctx: Context): Page<T> {
   return {
     items: items.slice(start, end),
     next_cursor: end < items.length ? String(end) : null,
+  };
+}
+
+const maxAllItemsDefault = 10_000;
+
+function parsePageSizeParam(
+  name: string,
+  text: string,
+  maxLimit: number,
+  allowAll: boolean,
+): { value: number; isAll: boolean } {
+  if (allowAll && text === "all") return { value: 0, isAll: true };
+  if (!/^[1-9]\d{0,3}$/.test(text)) {
+    throw new Failure(
+      "malformed_request",
+      allowAll
+        ? `${name} must be from 1 to ${String(maxLimit)} or all.`
+        : `${name} must be from 1 to ${String(maxLimit)}.`,
+    );
+  }
+  const n = Number(text);
+  if (n < 1 || n > maxLimit) {
+    throw new Failure(
+      "malformed_request",
+      allowAll
+        ? `${name} must be from 1 to ${String(maxLimit)} or all.`
+        : `${name} must be from 1 to ${String(maxLimit)}.`,
+    );
+  }
+  return { value: n, isAll: false };
+}
+
+function paginateExtended<T>(
+  items: T[],
+  ctx: Context,
+  options: {
+    defaultLimit?: number;
+    maxLimit?: number;
+    allowAll?: boolean;
+    maxAllItems?: number;
+  } = {},
+): Page<T> {
+  const defaultLimit = options.defaultLimit ?? pageSize;
+  const maxLimit = options.maxLimit ?? 1000;
+  const allowAll = options.allowAll ?? true;
+  const maxAll = options.maxAllItems ?? maxAllItemsDefault;
+
+  const hasPage = ctx.query.has("page");
+  const hasPerPage = ctx.query.has("per_page");
+  const hasCursor = ctx.query.has("cursor");
+  const hasLimit = ctx.query.has("limit");
+
+  if (hasPage && hasCursor) {
+    throw new Failure("malformed_request", "page and cursor cannot be used together.");
+  }
+
+  let pageNum = 1;
+  if (hasPage) {
+    const rawPage = ctx.query.get("page") ?? "";
+    if (!/^[1-9]\d{0,6}$/.test(rawPage) || Number(rawPage) > 1_000_000) {
+      throw new Failure("malformed_request", "page must be from 1 to 1000000.");
+    }
+    pageNum = Number(rawPage);
+  }
+
+  const limitParsed = hasLimit
+    ? parsePageSizeParam("limit", ctx.query.get("limit") ?? "", maxLimit, allowAll)
+    : undefined;
+  const perPageParsed = hasPerPage
+    ? parsePageSizeParam("per_page", ctx.query.get("per_page") ?? "", maxLimit, allowAll)
+    : undefined;
+
+  if (
+    limitParsed !== undefined &&
+    perPageParsed !== undefined &&
+    (limitParsed.isAll !== perPageParsed.isAll || limitParsed.value !== perPageParsed.value)
+  ) {
+    throw new Failure("malformed_request", "limit and per_page cannot disagree.");
+  }
+
+  const effective = perPageParsed ?? limitParsed ?? { value: defaultLimit, isAll: false };
+  if (effective.isAll && hasCursor) {
+    throw new Failure("malformed_request", "cursor cannot be used when limit or per_page is all.");
+  }
+  if (effective.isAll && hasPage && pageNum > 1) {
+    throw new Failure("malformed_request", "page must be 1 when limit or per_page is all.");
+  }
+
+  if (scenario.get().responses === "empty") {
+    return {
+      items: [],
+      next_cursor: null,
+      total_count: 0,
+      page: pageNum,
+      per_page: effective.isAll ? 0 : effective.value,
+      total_pages: 0,
+      truncated: false,
+    };
+  }
+
+  const totalCount = items.length;
+  if (effective.isAll) {
+    const slice = items.slice(0, maxAll);
+    return {
+      items: slice,
+      next_cursor: null,
+      total_count: totalCount,
+      page: 1,
+      per_page: slice.length,
+      total_pages: totalCount > 0 ? 1 : 0,
+      truncated: totalCount > maxAll,
+    };
+  }
+
+  const limit = effective.value;
+  const numbered = hasPage || (hasPerPage && !hasCursor);
+  if (numbered) {
+    const totalPages = totalCount === 0 ? 0 : Math.ceil(totalCount / limit);
+    const offset = (pageNum - 1) * limit;
+    const slice = offset < totalCount ? items.slice(offset, offset + limit) : [];
+    const end = offset + slice.length;
+    return {
+      items: slice,
+      next_cursor: slice.length > 0 && end < totalCount ? String(end) : null,
+      total_count: totalCount,
+      page: pageNum,
+      per_page: limit,
+      total_pages: totalPages,
+      truncated: false,
+    };
+  }
+
+  const start = hasCursor ? Number(ctx.query.get("cursor") ?? "0") : 0;
+  if (!Number.isInteger(start) || start < 0) {
+    throw new Failure("invalid_cursor", "The cursor is not of this list. Read it from the start.");
+  }
+  const end = start + limit;
+  const slice = items.slice(start, end);
+  return {
+    items: slice,
+    next_cursor: end < totalCount ? String(end) : null,
+    total_count: totalCount,
+    ...(!hasCursor
+      ? {
+          page: 1,
+          per_page: limit,
+          total_pages: totalCount === 0 ? 0 : Math.ceil(totalCount / limit),
+        }
+      : {}),
+    truncated: false,
   };
 }
 
@@ -2980,15 +3162,44 @@ function me(ctx: Context, user: StoredUser): Account {
   return account(user, true);
 }
 
+function viewZoneCompact(user: StoredUser, zone: StoredZone): ZoneCompact {
+  const full = viewZone(user, zone);
+  return {
+    name: full.name,
+    kind: full.kind,
+    role: full.role,
+    rrset_count: full.rrset_count,
+    inactive_rrset_count: full.inactive_rrset_count,
+    dnssec: full.dnssec,
+    disabled: Boolean(full.disabled),
+    generate_rule_count: full.generate_rule_count ?? 0,
+    record_groups: full.record_groups ?? [],
+    tenant_id: full.tenant_id ?? null,
+    default_view_role: full.default_view_role ?? null,
+    accessible_views: full.accessible_views ?? [],
+    version: full.version,
+    updated_at: full.updated_at,
+  };
+}
+
 function zones(ctx: Context, user: StoredUser) {
   if (ctx.method === "GET") {
+    const fields = ctx.query.get("fields") ?? "full";
+    if (fields !== "full" && fields !== "compact") {
+      throw new Failure("malformed_request", "fields must be full or compact.");
+    }
     const search = (ctx.query.get("search") ?? "").trim().toLowerCase();
     const visible = [...state.zones.values()]
       .filter((z) => evalZone(user, z).role !== undefined && z.name.includes(search))
       .filter((z) => ctx.query.get("query_log") !== "true" || z.queryLog.enabled)
       .sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true }));
-    const page = paginate(visible, ctx);
-    return { ...page, items: page.items.map((z) => viewZone(user, z)) };
+    const page = paginateExtended(visible, ctx, { allowAll: true });
+    return {
+      ...page,
+      items: page.items.map((z) =>
+        fields === "compact" ? viewZoneCompact(user, z) : viewZone(user, z),
+      ),
+    };
   }
   const body = ctx.body as NewZones;
   if (!user.administrator && !isAnyTenantAdmin(user)) {
@@ -3545,7 +3756,7 @@ function rrsets(ctx: Context, user: StoredUser, zone: StoredZone) {
       .filter((s) => name === undefined || s.name === name)
       .filter((s) => s.name.includes(search) && (type === "" || s.type === type))
       .filter((v) => ctx.query.get("active") !== "false" || !v.active);
-    return paginate(list, ctx);
+    return paginateExtended(list, ctx, { allowAll: true });
   }
   const list = [...sets.values()]
     .filter((s) => name === undefined || s.name === name)
@@ -3553,7 +3764,7 @@ function rrsets(ctx: Context, user: StoredUser, zone: StoredZone) {
     .sort((a, b) => compareNames(a.name, b.name) || order(a.type) - order(b.type))
     .flatMap((s) => viewRRsetIn(zone, sets, s.name, s.type) ?? [])
     .filter((v) => ctx.query.get("active") !== "false" || !v.active);
-  return paginate(list, ctx);
+  return paginateExtended(list, ctx, { allowAll: true });
 }
 
 const typeOrder = ["SOA", "NS", "DS", "A", "AAAA", "CNAME", "MX", "TXT"];
@@ -5877,7 +6088,7 @@ function recordGroupRoutes(
             g.description.toLowerCase().includes(search),
         )
         .sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true }));
-      const page = paginate(visible, ctx);
+      const page = paginateExtended(visible, ctx, { allowAll: true });
       return { ...page, items: page.items.map((g) => viewRecordGroup(user, g)) };
     }
     if (ctx.method === "POST") {
@@ -6108,7 +6319,7 @@ function recordGroupRoutes(
         )
         .sort((a, b) => compareNames(a.name, b.name) || order(a.type) - order(b.type))
         .map((s) => viewGroupSetIn(group.sets, s));
-      return paginate(list, ctx);
+      return paginateExtended(list, ctx, { allowAll: true });
     }
     case "batches": {
       requireGroupEdit();
@@ -6789,6 +7000,878 @@ function keysRoutes(
   throw new Failure("route_not_found", "The API has no such path.");
 }
 
+// --- F22 Navigation: /tree, /tree/zone/{zone}, /tree/group/{group}, and /search/records ---
+
+function tldRootOf(zoneName: string): string {
+  const labels = zoneName.toLowerCase().replace(/\.$/, "").split(".").filter(Boolean);
+  if (labels.length === 0) return ".";
+  const last = labels[labels.length - 1] ?? "";
+  if (labels.length >= 2 && last === "arpa") {
+    const prev = labels[labels.length - 2] ?? "";
+    if (prev === "in-addr" || prev === "ip6") return `${prev}.arpa`;
+  }
+  return last;
+}
+
+function parseBoolParam(ctx: Context, key: string, defaultValue: boolean): boolean {
+  if (!ctx.query.has(key)) return defaultValue;
+  const val = ctx.query.get(key);
+  if (val === "true") return true;
+  if (val === "false") return false;
+  throw new Failure("malformed_request", `The parameter ${key} must be true or false.`);
+}
+
+function buildDomainTree(ctx: Context, user: StoredUser): DomainTree {
+  const includeDisabled = parseBoolParam(ctx, "include_disabled", true);
+  if (scenario.get().responses === "empty") {
+    return { tlds: [], record_groups: [], total_zones: 0, total_groups: 0 };
+  }
+
+  interface Entry {
+    name: string;
+    tld: string;
+    leaf: TreeZoneLeaf;
+  }
+
+  const entries: Entry[] = [];
+  for (const z of state.zones.values()) {
+    const ev = evalZone(user, z);
+    if (ev.role === undefined) continue;
+    if (!includeDisabled && z.disabled) continue;
+    const compact = viewZoneCompact(user, z);
+    const visGroups = includeDisabled
+      ? compact.record_groups
+      : compact.record_groups.filter((g) => !(state.recordGroups.get(g)?.disabled ?? false));
+    entries.push({
+      name: z.name.toLowerCase(),
+      tld: tldRootOf(z.name),
+      leaf: {
+        name: compact.name,
+        kind: compact.kind,
+        role: compact.role,
+        dnssec: compact.dnssec,
+        disabled: compact.disabled,
+        rrset_count: compact.rrset_count,
+        generate_rule_count: compact.generate_rule_count,
+        record_groups: visGroups,
+        default_view_role: compact.default_view_role,
+        accessible_views: compact.accessible_views,
+        tenant_id: compact.tenant_id,
+      },
+    });
+  }
+
+  entries.sort((a, b) => compareNames(a.name, b.name));
+  const byName = new Map<string, number>();
+  for (const [i, e] of entries.entries()) byName.set(e.name, i);
+
+  const children: number[][] = entries.map(() => []);
+  const rootsByTld = new Map<string, number[]>();
+  const countByTld = new Map<string, number>();
+  for (const [i, e] of entries.entries()) {
+    countByTld.set(e.tld, (countByTld.get(e.tld) ?? 0) + 1);
+    const parts = e.name.split(".");
+    let parentIdx = -1;
+    for (let cut = 1; cut < parts.length; cut++) {
+      const candidate = parts.slice(cut).join(".");
+      const idx = byName.get(candidate);
+      if (idx !== undefined && entries[idx]?.tld === e.tld) {
+        parentIdx = idx;
+        break;
+      }
+    }
+    if (parentIdx >= 0) {
+      children[parentIdx]?.push(i);
+    } else {
+      const arr = rootsByTld.get(e.tld) ?? [];
+      arr.push(i);
+      rootsByTld.set(e.tld, arr);
+    }
+  }
+
+  const materialize = (
+    idx: number,
+    depth: number,
+  ): { node: TreeZoneNode; extra: TreeZoneLeaf[] } => {
+    const entry = entries[idx];
+    if (entry === undefined) {
+      throw new Error("unreachable");
+    }
+    const kids = children[idx] ?? [];
+    if (depth >= 5) {
+      const extra: TreeZoneLeaf[] = [];
+      for (const c of kids) {
+        const sub = materialize(c, depth);
+        extra.push(sub.node, ...sub.extra);
+      }
+      return { node: { ...entry.leaf }, extra };
+    }
+    const subzones: TreeZoneNode[] = [];
+    for (const c of kids) {
+      const sub = materialize(c, depth + 1);
+      subzones.push(sub.node, ...sub.extra);
+    }
+    return { node: { ...entry.leaf, subzones }, extra: [] };
+  };
+
+  const tlds: TreeTldNode[] = [...rootsByTld.keys()].sort().map((tld) => ({
+    tld,
+    zone_count: countByTld.get(tld) ?? 0,
+    zones: (rootsByTld.get(tld) ?? []).map((idx) => materialize(idx, 1).node),
+  }));
+
+  const recordGroups: TreeRecordGroupNode[] = [...state.recordGroups.values()]
+    .filter((g) => groupRoleOf(user, g) !== null && (includeDisabled || !g.disabled))
+    .sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true }))
+    .map((g) => {
+      const role = groupRoleOf(user, g);
+      const visibleLinks = groupLinks(g.name).filter((l) => {
+        if (evalZone(user, l.zone).viewRole(l.view?.name ?? "") === null) return false;
+        return includeDisabled || !l.zone.disabled;
+      });
+      return {
+        name: g.name,
+        description: g.description,
+        disabled: g.disabled,
+        rrset_count: g.sets.size,
+        zone_count: visibleLinks.length,
+        ...(role !== null ? { role } : {}),
+        tenant_id: g.tenantId,
+      };
+    });
+
+  return {
+    tlds,
+    record_groups: recordGroups,
+    total_zones: entries.length,
+    total_groups: recordGroups.length,
+  };
+}
+
+function toTreeRRsetSummary(set: RRset): TreeRRsetSummary {
+  const origin: NavigationOrigin =
+    set.origin === "group" ? "group" : set.origin === "template" ? "template" : "direct";
+  return {
+    type: set.type,
+    ttl: set.ttl,
+    record_count: set.records.length,
+    preview: set.records.slice(0, 3),
+    active: set.active,
+    disabled: Boolean(set.disabled),
+    origin,
+    source_group: set.source_group ?? null,
+    ...(set.merged_from && set.merged_from.length > 0 ? { merged_from: set.merged_from } : {}),
+    overridden: Boolean(set.overridden),
+  };
+}
+
+function buildZoneTree(ctx: Context, user: StoredUser, zoneName: string): ZoneTree {
+  const zone = visibleZone(user, zoneName);
+  const ev = evalZone(user, zone);
+  const hasView = ctx.query.has("view");
+  const rawView = ctx.query.get("view") ?? "";
+  let wantDefault = false;
+  let reqView = "";
+  if (hasView) {
+    if (rawView === "@default") wantDefault = true;
+    else if (validViewName.test(rawView)) reqView = rawView;
+    else {
+      throw new Failure(
+        "malformed_request",
+        "The parameter view must be @default or a valid named view identifier.",
+      );
+    }
+  }
+
+  let prefix = "";
+  if (ctx.query.has("prefix")) {
+    const rawPrefix = (ctx.query.get("prefix") ?? "").trim().toLowerCase().replace(/\.$/, "");
+    if (rawPrefix === "" || rawPrefix.includes("..")) {
+      throw new Failure(
+        "malformed_request",
+        "The parameter prefix must be a valid relative subdomain name.",
+      );
+    }
+    prefix = rawPrefix;
+  }
+
+  let depth = 1;
+  if (ctx.query.has("depth")) {
+    const dText = ctx.query.get("depth") ?? "";
+    const dNum = Number(dText);
+    if (!/^[1-4]$/.test(dText) || !Number.isInteger(dNum)) {
+      throw new Failure("malformed_request", "depth must be from 1 to 4.");
+    }
+    depth = dNum;
+  }
+
+  let limit = 100;
+  if (ctx.query.has("limit")) {
+    const lText = ctx.query.get("limit") ?? "";
+    const lNum = Number(lText);
+    if (!/^[1-9]\d{0,3}$/.test(lText) || lNum < 1 || lNum > 1000) {
+      throw new Failure("malformed_request", "limit must be from 1 to 1000.");
+    }
+    limit = lNum;
+  }
+
+  const includeInherited = parseBoolParam(ctx, "include_inherited", true);
+  const includeDisabled = parseBoolParam(ctx, "include_disabled", true);
+
+  const visibleGroupsOf = (names: string[]) =>
+    names.filter(
+      (g) =>
+        canSeeGroup(user, g) &&
+        (includeDisabled || !(state.recordGroups.get(g)?.disabled ?? false)),
+    );
+
+  const viewSummaries: TreeViewSummary[] = [];
+  if (ev.defaultViewRole !== null) {
+    viewSummaries.push({
+      name: "@default",
+      is_default: true,
+      role: ev.defaultViewRole,
+      rrset_count: zone.sets.size,
+      generate_rule_count: zone.kind === "primary" ? collectZoneGenerateRules(zone, "").length : 0,
+      record_groups: visibleGroupsOf(zone.recordGroups),
+    });
+  }
+  const sortedViews = [...zone.views.values()].sort(
+    (a, b) => a.priority - b.priority || a.name.localeCompare(b.name),
+  );
+  for (const v of sortedViews) {
+    const vr = ev.viewRole(v.name);
+    if (vr === null) continue;
+    viewSummaries.push({
+      name: v.name,
+      is_default: false,
+      role: vr,
+      priority: v.priority,
+      rrset_count: v.sets.size,
+      generate_rule_count:
+        zone.kind === "primary" ? collectZoneGenerateRules(zone, v.name).length : 0,
+      record_groups: visibleGroupsOf(v.recordGroups),
+    });
+  }
+
+  let expandBranch = false;
+  let selectedView = "";
+  if (hasView && wantDefault) {
+    if (ev.defaultViewRole === null) {
+      throw new Failure("view_access_denied", "You do not have access to the default view.");
+    }
+    expandBranch = true;
+    selectedView = "";
+  } else if (hasView) {
+    if (!zone.views.has(reqView)) throw notFound();
+    if (ev.viewRole(reqView) === null) {
+      throw new Failure("view_access_denied", "You do not have access to this view.");
+    }
+    expandBranch = true;
+    selectedView = reqView;
+  } else if (ev.defaultViewRole !== null) {
+    expandBranch = true;
+    selectedView = "";
+  } else if (ev.accessibleViews.length === 1) {
+    expandBranch = true;
+    selectedView = ev.accessibleViews[0] ?? "";
+  } else if (ctx.query.has("prefix") || ctx.query.has("cursor")) {
+    throw new Failure("view_access_denied", "Specify an accessible view.");
+  }
+
+  const baseResp: ZoneTree = {
+    zone: zone.name,
+    kind: zone.kind,
+    role: ev.role ?? "viewer",
+    dnssec: zone.dnssec.state,
+    disabled: zone.disabled,
+    default_view_role: ev.defaultViewRole,
+    views: viewSummaries,
+    linked_groups: [],
+    generate_rule_count: 0,
+    branch: null,
+  };
+  if (!expandBranch) return baseResp;
+
+  const targetViewObj = selectedView === "" ? undefined : zone.views.get(selectedView);
+  const effectiveSets: RRset[] = includeInherited
+    ? composeTarget(zone, targetViewObj, undefined, ev.defaultViewRole !== null, (g) =>
+        canSeeGroup(user, g),
+      ).entries
+    : [...(targetViewObj?.sets ?? zone.sets).values()]
+        .sort((a, b) => compareNames(a.name, b.name) || order(a.type) - order(b.type))
+        .flatMap((s) => viewRRsetIn(zone, targetViewObj?.sets ?? zone.sets, s.name, s.type) ?? []);
+
+  const filteredSets = effectiveSets.filter((s) => includeDisabled || !s.disabled);
+  const linkedGroups = visibleGroupsOf(
+    targetViewObj !== undefined ? targetViewObj.recordGroups : zone.recordGroups,
+  );
+  const genCount =
+    zone.kind === "primary" ? collectZoneGenerateRules(zone, selectedView).length : 0;
+
+  interface TrieNode {
+    label: string;
+    rel: string;
+    records: TreeRRsetSummary[];
+    children: Map<string, TrieNode>;
+  }
+  const root: TrieNode = { label: "", rel: "@", records: [], children: new Map() };
+  for (const s of filteredSets) {
+    const summary = toTreeRRsetSummary(s);
+    const rel = s.name.toLowerCase();
+    if (rel === "@") {
+      root.records.push(summary);
+      continue;
+    }
+    const labels = rel.split(".").reverse();
+    let cur = root;
+    const acc: string[] = [];
+    for (const lbl of labels) {
+      acc.unshift(lbl);
+      const relPath = acc.join(".");
+      let child = cur.children.get(lbl);
+      if (child === undefined) {
+        child = { label: lbl, rel: relPath, records: [], children: new Map() };
+        cur.children.set(lbl, child);
+      }
+      cur = child;
+    }
+    cur.records.push(summary);
+  }
+
+  let anchor: TrieNode | undefined = root;
+  if (prefix !== "" && prefix !== "@") {
+    for (const lbl of prefix.split(".").reverse()) {
+      anchor = anchor?.children.get(lbl);
+    }
+  }
+
+  const countSubtree = (n: TrieNode): { total: number; own: number; group: number } => {
+    let total = n.records.length;
+    let own = n.records.filter((r) => r.origin === "direct").length;
+    let group = n.records.filter((r) => r.origin === "group").length;
+    for (const c of n.children.values()) {
+      const sub = countSubtree(c);
+      total += sub.total;
+      own += sub.own;
+      group += sub.group;
+    }
+    return { total, own, group };
+  };
+
+  const toNode = (n: TrieNode, remainingDepth: number): ZoneTreeNode => {
+    const counts = countSubtree(n);
+    const sortedKids = [...n.children.values()].sort((a, b) =>
+      a.label.localeCompare(b.label, "en", { numeric: true }),
+    );
+    let kids: ZoneTreeNode[] | undefined;
+    let nextCur: string | null = null;
+    if (remainingDepth > 1 && sortedKids.length > 0) {
+      const slice = sortedKids.slice(0, limit);
+      kids = slice.map((c) => toNode(c, remainingDepth - 1));
+      if (sortedKids.length > limit) nextCur = String(limit);
+    }
+    return {
+      label: n.label,
+      relative_name: n.rel,
+      fqdn: `${n.rel}.${zone.name}`,
+      has_children: sortedKids.length > 0,
+      child_count: sortedKids.length,
+      rrset_count: counts.total,
+      own_rrset_count: counts.own,
+      group_rrset_count: counts.group,
+      records: n.records,
+      ...(kids !== undefined ? { children: kids } : {}),
+      next_cursor: nextCur,
+    };
+  };
+
+  const start = ctx.query.has("cursor") ? Number(ctx.query.get("cursor") ?? "0") : 0;
+  if (!Number.isInteger(start) || start < 0) {
+    throw new Failure("invalid_cursor", "The cursor is not of this list. Read it from the start.");
+  }
+
+  const allChildren =
+    anchor === undefined || prefix === "@"
+      ? []
+      : [...anchor.children.values()].sort((a, b) =>
+          a.label.localeCompare(b.label, "en", { numeric: true }),
+        );
+  const pageKids = allChildren.slice(start, start + limit).map((c) => toNode(c, depth));
+  const nextCursor = start + limit < allChildren.length ? String(start + limit) : null;
+
+  const branch: ZoneTreeBranch = {
+    view: selectedView === "" ? null : selectedView,
+    prefix: prefix === "@" ? "@" : prefix,
+    disabled: zone.disabled,
+    total_children: allChildren.length,
+    next_cursor: nextCursor,
+    children: pageKids,
+    records: anchor?.records ?? [],
+    generate_rule_count: genCount,
+    linked_groups: linkedGroups,
+  };
+
+  return {
+    ...baseResp,
+    linked_groups: linkedGroups,
+    generate_rule_count: genCount,
+    branch,
+  };
+}
+
+function buildGroupTree(ctx: Context, user: StoredUser, groupName: string): GroupTree {
+  if (!validGroupName.test(groupName)) throw notFound();
+  const group = state.recordGroups.get(groupName);
+  if (group === undefined || groupRoleOf(user, group) === null) throw notFound();
+  const includeDisabled = parseBoolParam(ctx, "include_disabled", true);
+
+  let limit = 100;
+  if (ctx.query.has("limit")) {
+    const lText = ctx.query.get("limit") ?? "";
+    const lNum = Number(lText);
+    if (!/^[1-9]\d{0,3}$/.test(lText) || lNum < 1 || lNum > 1000) {
+      throw new Failure("malformed_request", "limit must be from 1 to 1000.");
+    }
+    limit = lNum;
+  }
+  const start = ctx.query.has("cursor") ? Number(ctx.query.get("cursor") ?? "0") : 0;
+  if (!Number.isInteger(start) || start < 0) {
+    throw new Failure("invalid_cursor", "The cursor is not of this list. Read it from the start.");
+  }
+
+  const allRecords: GroupTreeRecord[] =
+    !includeDisabled && group.disabled
+      ? []
+      : [...group.sets.values()]
+          .filter((s) => includeDisabled || !s.meta?.disabled)
+          .sort((a, b) => compareNames(a.name, b.name) || order(a.type) - order(b.type))
+          .map((s) => {
+            const view = viewGroupSetIn(group.sets, s);
+            return {
+              name: view.name,
+              type: view.type,
+              ttl: view.ttl,
+              records: view.records,
+              merge: view.merge,
+              disabled: view.disabled || group.disabled,
+              active: view.active,
+            };
+          });
+
+  const records = allRecords.slice(start, start + limit);
+  const nextCursor = start + limit < allRecords.length ? String(start + limit) : null;
+
+  const linkedZones: GroupZoneLink[] = groupLinks(group.name)
+    .filter((l) => {
+      if (evalZone(user, l.zone).viewRole(l.view?.name ?? "") === null) return false;
+      return includeDisabled || !l.zone.disabled;
+    })
+    .map((l) => ({
+      zone: l.zone.name,
+      view: l.view?.name ?? null,
+      position: l.position,
+    }));
+
+  const groupView = { ...viewRecordGroup(user, group), zone_count: linkedZones.length };
+  return {
+    group: groupView,
+    records,
+    total_records: allRecords.length,
+    next_cursor: nextCursor,
+    linked_zones: linkedZones,
+  };
+}
+
+function treeRoutes(ctx: Context, user: StoredUser, section: string | undefined, rest: string[]) {
+  if (ctx.method !== "GET") throw new Failure("method_not_allowed", "Method not allowed.");
+  if (section === undefined && rest.length === 0) {
+    return buildDomainTree(ctx, user);
+  }
+  if (section === "zone" && rest.length === 1 && rest[0] !== undefined) {
+    return buildZoneTree(ctx, user, rest[0]);
+  }
+  if (section === "group" && rest.length === 1 && rest[0] !== undefined) {
+    return buildGroupTree(ctx, user, rest[0]);
+  }
+  throw new Failure("route_not_found", "The API has no such path.");
+}
+
+function compileSearchMatcher(
+  q: string,
+  mode: SearchMatchMode,
+): {
+  effectiveMode: SearchMatchMode;
+  test: (candidate: string) => { hit: boolean; exact: boolean };
+} {
+  let effectiveMode = mode;
+  let pattern = q;
+  if (mode === "auto") {
+    if (q.length >= 2 && q.startsWith("/") && q.endsWith("/")) {
+      effectiveMode = "regex";
+      pattern = q.slice(1, -1);
+    } else if (q.includes("*") || q.includes("?")) {
+      effectiveMode = "wildcard";
+    }
+  }
+
+  if (effectiveMode === "regex") {
+    // Reject PCRE-only lookaround/backreference constructs rejected by Go RE2.
+    if (/\(\?[=!<]|\\[1-9]/.test(pattern)) {
+      throw new Failure("invalid_regex", "The regular expression is not valid RE2 syntax.");
+    }
+    let caseSensitive = false;
+    let body = pattern;
+    if (body.startsWith("(?-i)")) {
+      caseSensitive = true;
+      body = body.slice(5);
+    }
+    let re: RegExp;
+    try {
+      re = new RegExp(body, caseSensitive ? "" : "i");
+    } catch {
+      throw new Failure("invalid_regex", "The regular expression is not valid RE2 syntax.");
+    }
+    return {
+      effectiveMode,
+      test: (candidate) => ({ hit: re.test(candidate), exact: false }),
+    };
+  }
+
+  if (effectiveMode === "wildcard") {
+    const escaped = pattern
+      .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+      .replaceAll("*", ".*")
+      .replaceAll("?", ".");
+    const re = new RegExp(`^${escaped}$`, "i");
+    return {
+      effectiveMode,
+      test: (candidate) => ({ hit: re.test(candidate), exact: false }),
+    };
+  }
+
+  const needle = pattern.toLowerCase().replace(/\.$/, "");
+  if (effectiveMode === "exact") {
+    return {
+      effectiveMode,
+      test: (candidate) => {
+        const norm = candidate.toLowerCase().replace(/\.$/, "");
+        return { hit: norm === needle, exact: norm === needle };
+      },
+    };
+  }
+
+  if (effectiveMode === "substring") {
+    return {
+      effectiveMode,
+      test: (candidate) => {
+        const norm = candidate.toLowerCase();
+        return { hit: norm.includes(needle), exact: false };
+      },
+    };
+  }
+
+  // auto: exact match prioritized + substring fallback.
+  return {
+    effectiveMode: "auto",
+    test: (candidate) => {
+      const norm = candidate.toLowerCase().replace(/\.$/, "");
+      if (norm === needle) return { hit: true, exact: true };
+      return { hit: norm.includes(needle), exact: false };
+    },
+  };
+}
+
+function searchRecordsRoute(ctx: Context, user: StoredUser): SearchRecordsPage {
+  if (!ctx.query.has("q")) {
+    throw new Failure("malformed_request", "The parameter q is required.");
+  }
+  const q = ctx.query.get("q") ?? "";
+  if (q === "" || Array.from(q).length > 255) {
+    throw new Failure("malformed_request", "q must have from 1 to 255 characters.");
+  }
+
+  const matchParam = (ctx.query.get("match") ?? "auto") as SearchMatchMode;
+  if (!["auto", "exact", "substring", "wildcard", "regex"].includes(matchParam)) {
+    throw new Failure(
+      "malformed_request",
+      "match must be one of: auto, exact, substring, wildcard, regex.",
+    );
+  }
+  const scopeParam = (ctx.query.get("scope") ?? "name") as SearchScope;
+  if (!["name", "value", "both"].includes(scopeParam)) {
+    throw new Failure("malformed_request", "scope must be one of: name, value, both.");
+  }
+  const sourceParam = (ctx.query.get("source") ?? "all") as SearchSource;
+  if (!["all", "direct", "group", "generate"].includes(sourceParam)) {
+    throw new Failure("malformed_request", "source must be one of: all, direct, group, generate.");
+  }
+
+  const typeFilter = ctx.query.has("type") ? canonicalType(ctx.query.get("type") ?? "") : "";
+  const zoneFilter = ctx.query.has("zone")
+    ? (ctx.query.get("zone") ?? "").trim().toLowerCase().replace(/\.$/, "")
+    : null;
+  const hasViewFilter = ctx.query.has("view");
+  const rawViewFilter = ctx.query.get("view") ?? "";
+  let wantDefaultView = false;
+  let wantNamedView = "";
+  if (hasViewFilter) {
+    if (rawViewFilter === "@default") wantDefaultView = true;
+    else if (validViewName.test(rawViewFilter)) wantNamedView = rawViewFilter;
+    else {
+      throw new Failure(
+        "malformed_request",
+        "The parameter view must be @default or a valid named view identifier.",
+      );
+    }
+  }
+  const includeDisabled = parseBoolParam(ctx, "include_disabled", true);
+
+  const matcher = compileSearchMatcher(q, matchParam);
+
+  if (scenario.get().responses === "empty") {
+    const emptyPage = paginateExtended<SearchRecordMatch>([], ctx, {
+      defaultLimit: 50,
+      maxLimit: 500,
+      allowAll: false,
+    });
+    return {
+      ...emptyPage,
+      total_count: 0,
+      truncated: false,
+      effective_match_mode: matcher.effectiveMode,
+    };
+  }
+
+  const evaluateMatch = (
+    nameCandidate: string,
+    values: string[],
+  ): { hit: boolean; exact: boolean; matchedOn: "name" | "value" | "both" } => {
+    const nameRes =
+      scopeParam === "name" || scopeParam === "both"
+        ? matcher.test(nameCandidate)
+        : { hit: false, exact: false };
+    let valueHit = false;
+    let valueExact = false;
+    if (scopeParam === "value" || scopeParam === "both") {
+      for (const v of values) {
+        const vr = matcher.test(v);
+        if (vr.hit) {
+          valueHit = true;
+          if (vr.exact) valueExact = true;
+        }
+      }
+    }
+    if (!nameRes.hit && !valueHit) return { hit: false, exact: false, matchedOn: "name" };
+    return {
+      hit: true,
+      exact: nameRes.exact || valueExact,
+      matchedOn: nameRes.hit && valueHit ? "both" : nameRes.hit ? "name" : "value",
+    };
+  };
+
+  const results: SearchRecordMatch[] = [];
+  const seenKeys = new Set<string>();
+
+  const matchedZone = zoneFilter !== null ? state.zones.get(zoneFilter) : undefined;
+  const candidateZones =
+    zoneFilter !== null
+      ? matchedZone !== undefined
+        ? [matchedZone]
+        : []
+      : [...state.zones.values()].sort((a, b) => compareNames(a.name, b.name));
+
+  const trimmedQ = q.trim().toLowerCase().replace(/\.$/, "");
+  const qAsIP =
+    parseIPv4(trimmedQ) !== undefined || parseIPv6(trimmedQ) !== undefined
+      ? reverseNameOfIP(trimmedQ)
+      : undefined;
+
+  for (const z of candidateZones) {
+    const ev = evalZone(user, z);
+    if (ev.role === undefined) continue;
+    if (!includeDisabled && z.disabled) continue;
+
+    const viewsToScan: { viewName: string; viewObj: StoredView | undefined }[] = [];
+    if (!hasViewFilter) {
+      if (ev.defaultViewRole !== null) viewsToScan.push({ viewName: "", viewObj: undefined });
+      for (const vn of ev.accessibleViews) {
+        const vo = z.views.get(vn);
+        if (vo !== undefined) viewsToScan.push({ viewName: vn, viewObj: vo });
+      }
+    } else if (wantDefaultView) {
+      if (ev.defaultViewRole !== null) viewsToScan.push({ viewName: "", viewObj: undefined });
+    } else if (ev.accessibleViews.includes(wantNamedView)) {
+      const vo = z.views.get(wantNamedView);
+      if (vo !== undefined) viewsToScan.push({ viewName: wantNamedView, viewObj: vo });
+    }
+
+    for (const { viewName, viewObj } of viewsToScan) {
+      if (sourceParam !== "generate") {
+        const composed = composeTarget(z, viewObj, undefined, ev.defaultViewRole !== null, (g) =>
+          canSeeGroup(user, g),
+        );
+        for (const s of composed.entries) {
+          if (typeFilter !== "" && s.type !== typeFilter) continue;
+          const isDisabled = Boolean(s.disabled) || z.disabled;
+          if (!includeDisabled && isDisabled) continue;
+          const origin: NavigationOrigin =
+            s.origin === "group" ? "group" : s.origin === "template" ? "template" : "direct";
+          if (sourceParam === "direct" && origin !== "direct") continue;
+          if (sourceParam === "group" && origin !== "group") continue;
+
+          const fqdn = s.name === "@" ? z.name : `${s.name}.${z.name}`;
+          const m = evaluateMatch(fqdn, s.records);
+          if (!m.hit) continue;
+
+          const dedup = `${z.name}\0${viewName}\0${s.name}\0${s.type}\0${origin}\0${s.source_group ?? ""}`;
+          seenKeys.add(`${z.name}\0${viewName}\0${s.name}\0${s.type}`);
+          if (seenKeys.has(dedup)) continue;
+          seenKeys.add(dedup);
+
+          results.push({
+            kind: "zone_record",
+            fqdn,
+            name: s.name,
+            type: s.type,
+            ttl: s.ttl,
+            records: s.records,
+            zone: z.name,
+            view: viewName === "" ? null : viewName,
+            origin,
+            source_group: s.source_group ?? null,
+            ...(s.merged_from && s.merged_from.length > 0 ? { merged_from: s.merged_from } : {}),
+            overridden: Boolean(s.overridden),
+            generate_rule_id: null,
+            active: s.active,
+            disabled: isDisabled,
+            ...(m.exact ? { exact_match: true } : {}),
+            matched_on: m.matchedOn,
+          });
+        }
+      }
+
+      // Dynamic $GENERATE O(1) lookup for concrete FQDN or IP queries.
+      if (
+        z.kind === "primary" &&
+        (sourceParam === "all" || sourceParam === "generate") &&
+        (matcher.effectiveMode === "auto" || matcher.effectiveMode === "exact")
+      ) {
+        const genEntries = collectZoneGenerateRules(z, viewName);
+        if (genEntries.length > 0) {
+          const tryGenQname = (candidateQname: string, matchedOn: "name" | "value") => {
+            if (candidateQname !== z.name && !candidateQname.endsWith(`.${z.name}`)) {
+              return;
+            }
+            const preview = evalPreviewSingleZone(
+              z,
+              viewName,
+              candidateQname,
+              typeFilter,
+              genEntries,
+              user,
+              false,
+            );
+            if (preview.source !== "generate" || preview.rrsets.length === 0) return;
+            for (const rr of preview.rrsets) {
+              if (typeFilter !== "" && rr.type !== typeFilter) continue;
+              const fqdnClean = rr.name.replace(/\.$/, "");
+              const rel = relative(fqdnClean, z.name) ?? "@";
+              if (seenKeys.has(`${z.name}\0${viewName}\0${rel}\0${rr.type}`)) continue;
+              seenKeys.add(`${z.name}\0${viewName}\0${rel}\0${rr.type}`);
+              results.push({
+                kind: "zone_record",
+                fqdn: fqdnClean,
+                name: rel,
+                type: rr.type,
+                ttl: rr.ttl,
+                records: rr.records,
+                zone: z.name,
+                view: viewName === "" ? null : viewName,
+                origin: "generate",
+                source_group: null,
+                overridden: false,
+                generate_rule_id: preview.matched_rule_id ?? null,
+                ...(preview.inherited_pair ? { inherited_pair: true } : {}),
+                active: true,
+                disabled: z.disabled,
+                exact_match: true,
+                matched_on: matchedOn,
+              });
+            }
+          };
+
+          if (scopeParam !== "value" && trimmedQ !== "" && !trimmedQ.includes(" ")) {
+            tryGenQname(trimmedQ, "name");
+          }
+          if (scopeParam !== "name" && qAsIP !== undefined) {
+            tryGenQname(qAsIP.name.replace(/\.$/, ""), "value");
+          }
+        }
+      }
+    }
+  }
+
+  // Record Group definitions (only when zone and view filters are absent).
+  if (zoneFilter === null && !hasViewFilter && (sourceParam === "all" || sourceParam === "group")) {
+    const groups = [...state.recordGroups.values()].sort((a, b) =>
+      a.name.localeCompare(b.name, "en", { numeric: true }),
+    );
+    for (const g of groups) {
+      if (groupRoleOf(user, g) === null) continue;
+      if (!includeDisabled && g.disabled) continue;
+      for (const s of g.sets.values()) {
+        if (typeFilter !== "" && s.type !== typeFilter) continue;
+        const isDisabled = Boolean(s.meta?.disabled) || g.disabled;
+        if (!includeDisabled && isDisabled) continue;
+        const m = evaluateMatch(s.name, s.value.records);
+        if (!m.hit) continue;
+        const gv = viewGroupSetIn(g.sets, s);
+        results.push({
+          kind: "group_record",
+          fqdn: null,
+          name: gv.name,
+          type: gv.type,
+          ttl: gv.ttl,
+          records: gv.records,
+          zone: null,
+          view: null,
+          origin: "group",
+          source_group: g.name,
+          overridden: false,
+          generate_rule_id: null,
+          active: gv.active,
+          disabled: isDisabled,
+          ...(m.exact ? { exact_match: true } : {}),
+          matched_on: m.matchedOn,
+        });
+      }
+    }
+  }
+
+  // Prioritize exact matches first, then deterministic canonical order.
+  results.sort((a, b) => {
+    const ea = a.exact_match ? 0 : 1;
+    const eb = b.exact_match ? 0 : 1;
+    if (ea !== eb) return ea - eb;
+    const fa = a.fqdn ?? `${a.source_group ?? ""}:${a.name}`;
+    const fb = b.fqdn ?? `${b.source_group ?? ""}:${b.name}`;
+    return compareNames(fa, fb) || order(a.type) - order(b.type);
+  });
+
+  const paged = paginateExtended(results, ctx, {
+    defaultLimit: 50,
+    maxLimit: 500,
+    allowAll: false,
+  });
+  return {
+    ...paged,
+    total_count: results.length,
+    truncated: false,
+    effective_match_mode: matcher.effectiveMode,
+  };
+}
+
 function route(ctx: Context): unknown {
   const [first, second, ...rest] = ctx.path;
   if (ctx.method !== "GET" && !ctx.fromInterface) {
@@ -6839,6 +7922,13 @@ function route(ctx: Context): unknown {
       return logPage(ctx, user, state.audit);
     case "access-log":
       return logPage(ctx, user, state.access);
+    case "tree":
+      return treeRoutes(ctx, user, second, rest);
+    case "search":
+      if (second === "records" && rest.length === 0 && ctx.method === "GET") {
+        return searchRecordsRoute(ctx, user);
+      }
+      throw new Failure("route_not_found", "The API has no such path.");
     default:
       throw new Failure("route_not_found", "The API has no such path.");
   }

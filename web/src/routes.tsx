@@ -26,10 +26,12 @@ import { NotFoundPage } from "./pages/NotFoundPage";
 import { PageError, SectionError } from "./pages/PageError";
 import { PasswordPage } from "./pages/PasswordPage";
 import { QueriesPage } from "./pages/QueriesPage";
+import { SearchPage } from "./pages/SearchPage";
 import { ServersPage } from "./pages/ServersPage";
 import { SignOutPage } from "./pages/SignOutPage";
 import { TenantPage } from "./pages/TenantPage";
 import { TenantsPage } from "./pages/TenantsPage";
+import { TreePage } from "./pages/TreePage";
 import { UserPage } from "./pages/UserPage";
 import { UsersPage } from "./pages/UsersPage";
 import { DnssecPage } from "./pages/zone/DnssecPage";
@@ -74,6 +76,8 @@ export const routes: RouteObject[] = [
           contained(<PageError />, [
             page("", "account", <Navigate to="/zones" replace />),
             page("zones", "account", <ZonesPage />),
+            page("tree", "account", <TreePage />),
+            page("search", "account", <SearchPage />),
             page("zones/new", "tenant-admin", <NewZonePage />),
             page("zones/new-reverse", "tenant-admin", <NewReverseZonePage />),
             {

@@ -4,11 +4,12 @@ import { api, ApiError, fieldError } from "../../api/client";
 import { isProblem } from "../../api/problem";
 import type { RecordGroup } from "../../api/types";
 import { unsureOf, useAction } from "../../hooks/useAction";
+import { useListPagination, usePaginated } from "../../hooks/useListPagination";
 import { usePages } from "../../hooks/usePages";
 import { adminTenants, isTenantAdmin } from "../../layout/access";
 import { Page } from "../../layout/Page";
 import { useAccount } from "../../session/context";
-import { ChangeError, PagesView } from "../../ui/Async";
+import { ChangeError, LoadError, Loading } from "../../ui/Async";
 import { Badge } from "../../ui/Badge";
 import { Button } from "../../ui/Button";
 import { Data } from "../../ui/Data";
@@ -16,10 +17,12 @@ import { Dialog } from "../../ui/Dialog";
 import { Checkbox, SelectField, TextField } from "../../ui/fields";
 import { Notice } from "../../ui/Notice";
 import { useNotify } from "../../ui/notifications";
+import { PaginationBar } from "../../ui/PaginationBar";
 import { SearchField } from "../../ui/SearchField";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { Time } from "../../ui/Timestamp";
 import { useUnsaved } from "../../ui/unsaved";
+import { VirtualRows } from "../../ui/VirtualList";
 import { keyOf, plain, raw } from "../../untrusted";
 import { groupPath } from "./path";
 
@@ -33,13 +36,20 @@ export function RecordGroupsPage() {
   const notify = useNotify();
   const [params] = useSearchParams();
   const search = params.get("search") ?? "";
-  const pages = usePages(`record-groups/${search}`, (cursor, signal) =>
-    api.listRecordGroups(search, cursor, signal),
+  const { page, perPage, setPage, setPerPage } = useListPagination("groups", 100);
+  const list = usePaginated(
+    `record-groups/${search}/${String(page)}/${String(perPage)}`,
+    (signal) =>
+      api.listRecordGroups(
+        search,
+        perPage === "all" ? { perPage: "all" } : { page, perPage },
+        signal,
+      ),
   );
   const [creating, setCreating] = useState(false);
 
-  const noZoneAccess =
-    pages.error instanceof ApiError && isProblem(pages.error.problem, "forbidden");
+  const noZoneAccess = list.error instanceof ApiError && isProblem(list.error.problem, "forbidden");
+  const groups = list.items;
 
   return (
     <Page
@@ -74,90 +84,122 @@ export function RecordGroupsPage() {
           </p>
         </Notice>
       ) : (
-        <PagesView
-          what="record groups"
-          pages={pages}
-          empty={
-            search !== "" ? (
-              <p>
-                No record group matches{" "}
-                <code>
-                  <Data value={search} />
-                </code>
-                .
-              </p>
-            ) : canCreate ? (
-              <p>There are no record groups yet. Create one to share records across zones.</p>
-            ) : (
-              <p>There are no record groups yet.</p>
-            )
-          }
-        >
-          {(groups) => (
-            <Table
-              label="Record groups"
-              columns={["Group", "Description", "Record sets", "Linked zones", "Changed"]}
-            >
-              {groups.map((group) => (
-                <Row key={keyOf(group.name)}>
-                  <HeaderCell className="code">
-                    <Link to={groupPath(group.name)}>
-                      <Data value={group.name} />
-                    </Link>
-                    {group.disabled && (
-                      <>
-                        {" "}
-                        <Badge tone="warning">Disabled</Badge>
-                      </>
-                    )}
-                    {group.allow_apex_ns && (
-                      <>
-                        {" "}
-                        <Badge tone="info">Allow apex NS</Badge>
-                      </>
-                    )}
-                    {group.tenant_id !== undefined &&
-                      group.tenant_id !== null &&
-                      group.tenant_id !== "" && (
-                        <>
-                          {" "}
-                          <Badge tone="info">{group.tenant_id}</Badge>
-                        </>
-                      )}
-                    {group.role !== undefined && (
-                      <>
-                        {" "}
-                        <Badge tone="neutral">{group.role}</Badge>
-                      </>
-                    )}
-                  </HeaderCell>
-                  <Cell label="Description">
-                    {raw(group.description) === raw("") ? (
-                      <span className="muted">None</span>
-                    ) : (
-                      <Data value={group.description} />
-                    )}
-                  </Cell>
-                  <Cell label="Record sets" className="number">
-                    {group.rrset_count}
-                    {group.inactive_rrset_count > 0 && (
-                      <>
-                        {" "}
-                        <Badge tone="warning">{group.inactive_rrset_count} inactive</Badge>
-                      </>
-                    )}
-                  </Cell>
-                  <Cell label="Linked zones" className="number">
-                    {group.zone_count}
-                  </Cell>
-                  <Cell label="Changed">
-                    <Time value={group.updated_at} />
-                  </Cell>
-                </Row>
-              ))}
-            </Table>
+        <>
+          {list.error !== undefined && !list.loading && (
+            <LoadError what="record groups" error={list.error} onRetry={list.reload} />
           )}
-        </PagesView>
+          {groups === undefined && list.loading && <Loading what="record groups" />}
+          {groups !== undefined && list.totalCount === 0 && page === 1 && (
+            <div className="empty">
+              {search !== "" ? (
+                <p>
+                  No record group matches{" "}
+                  <code>
+                    <Data value={search} />
+                  </code>
+                  .
+                </p>
+              ) : canCreate ? (
+                <p>There are no record groups yet. Create one to share records across zones.</p>
+              ) : (
+                <p>There are no record groups yet.</p>
+              )}
+            </div>
+          )}
+          {groups !== undefined && (list.totalCount > 0 || page > 1) && (
+            <>
+              {groups.length === 0 ? (
+                <div className="empty">
+                  <p>This page has no record groups.</p>
+                </div>
+              ) : (
+                <Table
+                  label="Record groups"
+                  columns={["Group", "Description", "Record sets", "Linked zones", "Changed"]}
+                >
+                  <VirtualRows
+                    items={groups}
+                    enabled={perPage === "all"}
+                    colSpan={5}
+                    renderRow={(group) => (
+                      <Row key={keyOf(group.name)}>
+                        <HeaderCell className="code">
+                          <Link to={groupPath(group.name)}>
+                            <Data value={group.name} />
+                          </Link>
+                          {group.disabled && (
+                            <>
+                              {" "}
+                              <Badge tone="warning">Disabled</Badge>
+                            </>
+                          )}
+                          {group.allow_apex_ns && (
+                            <>
+                              {" "}
+                              <Badge tone="info">Allow apex NS</Badge>
+                            </>
+                          )}
+                          {group.tenant_id !== undefined &&
+                            group.tenant_id !== null &&
+                            group.tenant_id !== "" && (
+                              <>
+                                {" "}
+                                <Badge tone="info">{group.tenant_id}</Badge>
+                              </>
+                            )}
+                          {group.role !== undefined && (
+                            <>
+                              {" "}
+                              <Badge tone="neutral">{group.role}</Badge>
+                            </>
+                          )}
+                        </HeaderCell>
+                        <Cell label="Description">
+                          {raw(group.description) === raw("") ? (
+                            <span className="muted">None</span>
+                          ) : (
+                            <Data value={group.description} />
+                          )}
+                        </Cell>
+                        <Cell label="Record sets" className="number">
+                          {group.rrset_count}
+                          {group.inactive_rrset_count > 0 && (
+                            <>
+                              {" "}
+                              <Badge tone="warning">{group.inactive_rrset_count} inactive</Badge>
+                            </>
+                          )}
+                        </Cell>
+                        <Cell label="Linked zones" className="number">
+                          {group.zone_count}
+                        </Cell>
+                        <Cell label="Changed">
+                          <Time value={group.updated_at} />
+                        </Cell>
+                      </Row>
+                    )}
+                  />
+                </Table>
+              )}
+              <PaginationBar
+                what="record groups"
+                singular="record group"
+                shownCount={groups.length}
+                totalCount={list.totalCount}
+                page={page}
+                perPage={perPage}
+                totalPages={list.totalPages}
+                truncated={list.truncated}
+                loading={list.loading}
+                onPageChange={setPage}
+                onPerPageChange={setPerPage}
+                onSwitchToPaginated={() => {
+                  setPerPage(100);
+                }}
+              />
+            </>
+          )}
+        </>
       )}
 
       {creating && (
@@ -165,7 +207,7 @@ export function RecordGroupsPage() {
           onClose={() => {
             setCreating(false);
           }}
-          onReload={pages.reload}
+          onReload={list.reload}
           onCreated={(created) => {
             setCreating(false);
             notify(

@@ -97,10 +97,10 @@ async function signInAndPassword({ context, base, check, label }) {
 
 async function zones({ context, base, check, label }) {
   const page = await openAs(context, base, "admin", "/zones", label);
-  await button(page, "Load more").click();
+  await button(page, "Next page").click();
   await page.getByRole("link", { name: "tenant-110.example.net" }).waitFor();
   await page.getByLabel("Find a zone").fill("shop");
-  await page.getByText("1 in total.").waitFor();
+  await page.getByText("Showing 1–1 of 1 zone.").waitFor();
 
   await page.getByRole("link", { name: "New zone", exact: true }).click();
   await heading(page, "New zone");
@@ -545,7 +545,7 @@ async function smallScreens({ page, label }) {
   // The total of the whole list is there until the other one comes.
   const another = button(page, "Edit www AAAA").or(button(page, "Edit @ MX"));
   await another.first().waitFor({ state: "detached" });
-  await page.getByText(/in total\.$/).waitFor();
+  await page.getByText(/record sets?\.$/).waitFor();
   for (const [width, height, stay] of sizes) {
     const screen = `${label}, ${width} by ${height}`;
     await countBarMoves(page);
@@ -1255,6 +1255,78 @@ async function generateFlow({ context, base, check, label }) {
   await check(page, "simulator explicit override result");
 }
 
+async function navigationTreeAndSearch({ context, base, check, label }) {
+  const page = await openAs(context, base, "admin", "/zones", label);
+  await page.getByText(/Showing 1–100 of \d+ zones\./).waitFor();
+
+  // Configurable per_page + All mode virtualization on Zones.
+  await page.getByLabel("Items per page").selectOption("25");
+  await page.getByText(/Showing 1–25 of \d+ zones\./).waitFor();
+  await button(page, "Next page").click();
+  await page.getByText(/Showing 26–50 of \d+ zones\./).waitFor();
+  await page.getByLabel("Items per page").selectOption("all");
+  await page.getByText(/Showing all \d+ zones\./).waitFor();
+  await check(page, "F22 zones All mode virtualized");
+
+  // Switch to Domain Tree (/tree) via List | Tree toggle.
+  await button(page, "Tree").click();
+  await heading(page, "Domain tree");
+  const tree = page.getByRole("tree", { name: "Domain tree" });
+  await tree.getByRole("treeitem", { name: /^\.com\b/ }).click();
+  await tree.getByRole("treeitem", { name: /^example\.com\b/ }).click();
+  await tree.getByRole("treeitem", { name: /^shop\.example\.com\b/ }).click();
+  await tree.getByRole("treeitem", { name: /^www\b/ }).waitFor();
+  await check(page, "F22 domain tree expanded");
+
+  // Expand Record groups branch and verify quick filter.
+  await tree
+    .getByRole("treeitem", { name: /^std-site-01\b/ })
+    .last()
+    .click();
+  await tree.getByRole("treeitem", { name: /^Linked domains \(2\)/ }).waitFor();
+  await page.getByLabel("Filter tree").fill("corp.example.net");
+  await tree.getByRole("treeitem", { name: /^corp\.example\.net\b/ }).waitFor();
+  await button(page, "Clear filter").click();
+
+  // Global header search shortcut "/" + instant dropdown -> full /search page.
+  await page.evaluate(() => document.activeElement?.blur());
+  await page.keyboard.press("/");
+  const globalInput = page.getByLabel("Search all records (shortcut / or Ctrl+K)");
+  await globalInput.fill("www.example.net");
+  const dropdown = page.getByRole("region", { name: "Quick search results" });
+  await dropdown.getByText("192.0.2.10").first().waitFor();
+  await check(page, "F22 global header search suggestions");
+  await dropdown.getByRole("link", { name: /View all/ }).click();
+  await heading(page, "Search records");
+  await page.getByRole("table", { name: "Search results" }).waitFor();
+  await check(page, "F22 search results");
+
+  // Error flow: invalid RE2 regex (422 invalid_regex).
+  await page.getByLabel("Match mode").selectOption("regex");
+  await page.getByLabel("Query").fill("(?=bad)[unclosed");
+  await button(page, "Search").click();
+  await page.getByText("Invalid regular expression").waitFor();
+  await check(page, "F22 invalid regex error");
+
+  // $GENERATE deep-link from /search -> /zones/.../generate?rule=&test=.
+  await page.getByLabel("Match mode").selectOption("auto");
+  await page.getByLabel("Source").selectOption("generate");
+  await page.getByLabel("Query").fill("app-5.example.net");
+  await button(page, "Search").click();
+  await page
+    .getByRole("table", { name: "Search results" })
+    .getByRole("link", { name: "app-5.example.net" })
+    .click();
+  await heading(page, "example.net Generate ($GENERATE)");
+  await page.getByRole("region", { name: "Simulation result" }).waitFor();
+  await check(page, "F22 generate deep-link");
+
+  // Direct record deep-link highlighting (?highlight=host-250:A auto-locates across pages).
+  await goTo(page, "/zones/big.example.net?highlight=host-250:A", "big.example.net Records");
+  await page.getByText(/Highlighted record:/).waitFor();
+  await check(page, "F22 deep-link record highlight");
+}
+
 export const flows = {
   "sign-in and password": signInAndPassword,
   zones,
@@ -1266,6 +1338,7 @@ export const flows = {
   "tenants and permissions matrix": tenantsAndMatrix,
   "private keys": privateKeys,
   $GENERATE: generateFlow,
+  "navigation, tree and search": navigationTreeAndSearch,
   history,
   accounts,
   "tokens and TSIG keys": tokensAndKeys,

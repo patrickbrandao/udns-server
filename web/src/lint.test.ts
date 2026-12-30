@@ -64,6 +64,14 @@ describe("lint", () => {
   });
 
   it.each([
+    'window.sessionStorage.setItem("x", "1");\n',
+    'export const open = () => indexedDB.open("zones");\n',
+    'document.cookie = "token=x";\n',
+  ])("refuses non-preference browser storage even in preferences.ts: %s", async (code) => {
+    expect(await problems("src/ui/preferences.ts", code)).toEqual(["no-restricted-syntax"]);
+  });
+
+  it.each([
     'export const load = () => import("../mock/server");\n',
     'export const all = import.meta.glob("../mock/*.ts");\n',
     'export const all = import.meta["glob"]("../mock/*.ts");\n',

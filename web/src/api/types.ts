@@ -23,6 +23,10 @@ export type ImportZoneFormat =
 
 export type ImportGenerateMode = "dynamic" | "expand";
 
+export type SearchScope = "name" | "value" | "both";
+
+export type SearchSource = "all" | "direct" | "group" | "generate";
+
 export interface ImportZoneInput {
   format?: ImportZoneFormat;
   content: Sent;

@@ -25,6 +25,7 @@ const codes = new Set(
     "private_status ds_state source format sha256_fingerprint fingerprint",
     "master_key_fingerprint account_key_thumbprint key_algorithm filename_base",
     "mode override_mode status position cidr linked_view source_view rule_id matched_rule_id",
+    "effective_match_mode matched_on generate_rule_id linked_groups",
   ].flatMap((names) => names.split(" ")),
 );
 
@@ -35,7 +36,12 @@ function poison(value: unknown, key = ""): unknown {
       Object.entries(value).map(([k, v]) => {
         // A TSIG key, named view, or record group identifier is ASCII-only in the contract.
         const label =
-          k === "name" && ("key_name" in value || "allow_apex_ns" in value || "networks" in value);
+          k === "name" &&
+          ("key_name" in value ||
+            "allow_apex_ns" in value ||
+            "networks" in value ||
+            "is_default" in value ||
+            (!("slug" in value) && "zone_count" in value && "rrset_count" in value));
         return [k, label ? v : poison(v, k)];
       }),
     );
@@ -115,6 +121,8 @@ function expectText(minimum = 1, text = markup) {
 describe("data is shown as text, never as HTML", () => {
   it.each([
     ["/zones", 100],
+    ["/tree", 4],
+    ["/search?q=www", 4],
     ["/zones/example.net", 60],
     ["/zones/example.net/generate", 4],
     ["/zones/2.0.192.in-addr.arpa/generate", 3],

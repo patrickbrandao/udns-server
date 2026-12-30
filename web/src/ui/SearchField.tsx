@@ -41,6 +41,7 @@ export function SearchField({ param, ...field }: SearchFieldProps) {
         const next = new URLSearchParams(previous);
         if (text === "") next.delete(param);
         else next.set(param, text);
+        next.delete("page");
         return next;
       },
       { replace: true },

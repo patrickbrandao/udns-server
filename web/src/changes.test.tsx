@@ -455,7 +455,24 @@ const changes: Record<string, Change> = {
 
 /** What changes nothing of the zones or of the accounts. */
 const others = [
-  ...["login", "logout", "me", "status", "zones", "zonesLogging", "zone", "rrsets", "getRRset"],
+  ...[
+    "login",
+    "logout",
+    "me",
+    "status",
+    "zones",
+    "listZones",
+    "listZonesCompact",
+    "zonesLogging",
+    "zone",
+    "rrsets",
+    "listRRsets",
+    "getRRset",
+    "getDomainTree",
+    "getZoneTree",
+    "getGroupTree",
+    "searchRecords",
+  ],
   ...["putRRset", "history", "listRecordGroups", "getRecordGroup", "listGroupRRsets"],
   ...[
     "putGroupRRset",

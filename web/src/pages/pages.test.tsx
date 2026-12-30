@@ -142,9 +142,9 @@ describe("times", () => {
 });
 
 describe("zones", () => {
-  it("searches and loads more", async () => {
+  it("searches and paginates", async () => {
     const { user, router } = await renderAs("admin", "/zones");
-    await user.click(await button("Load more"));
+    await user.click(await button("Next page"));
     expect(await screen.findByRole("link", { name: "tenant-110.example.net" })).toBeDefined();
     await paste(user, await field("Find a zone"), "corp");
     await waitFor(() => {
@@ -364,7 +364,7 @@ describe("a filter", () => {
     await waitFor(() => {
       expect(router.state.location.search).toBe("?type=A&name=api");
     });
-    await screen.findByText("1 in total.");
+    await screen.findByText("Showing 1–1 of 1 record set.");
     expect(name.value).toBe("api");
   });
 

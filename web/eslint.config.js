@@ -60,9 +60,11 @@ const hiddenImports = [
 
 /** Everything where a page keeps data in the browser after it is closed. */
 const storeNames = "/^(localStorage|sessionStorage|indexedDB|caches|cookieStore)$/";
+const nonPrefStoreNames = "/^(sessionStorage|indexedDB|caches|cookieStore)$/";
 
 // Tokens and the data of zones never stay in the browser (specs/011). The session is in a cookie
-// that only the server writes.
+// that only the server writes. Only display preferences in src/ui/preferences.ts may read/write
+// localStorage (specs/011, specs/024).
 const keptInBrowser = {
   selector: [
     `Identifier[name=${storeNames}]`,
@@ -70,6 +72,15 @@ const keptInBrowser = {
     "MemberExpression[object.name='document'][property.name='cookie']",
   ].join(", "),
   message: "Nothing is kept in the browser: ask the server again.",
+};
+
+const keptInBrowserExceptPrefs = {
+  selector: [
+    `Identifier[name=${nonPrefStoreNames}]`,
+    `Literal[value=${nonPrefStoreNames}]`,
+    "MemberExpression[object.name='document'][property.name='cookie']",
+  ].join(", "),
+  message: "Only display preferences in localStorage are allowed here (specs/011, specs/024).",
 };
 
 // Handed to somebody else to call, as in `map(String)`, it is not seen by the rule about what
@@ -124,6 +135,19 @@ export default defineConfig([
         dataAsHtml,
         stringAsFunction,
         keptInBrowser,
+        ...hiddenImports,
+      ],
+    },
+  },
+  {
+    // Audited display-only UI preferences (per_page and List|Tree view mode; specs/011, specs/024).
+    files: ["src/ui/preferences.ts"],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        dataAsHtml,
+        stringAsFunction,
+        keptInBrowserExceptPrefs,
         ...hiddenImports,
       ],
     },

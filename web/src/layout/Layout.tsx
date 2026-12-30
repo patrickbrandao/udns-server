@@ -7,6 +7,7 @@ import { useLost } from "../ui/unsaved";
 import { plain } from "../untrusted";
 import { AccountWait } from "./AccountWait";
 import { accountMayOpen, usePageHandle } from "./access";
+import { GlobalSearch } from "./GlobalSearch";
 import { SessionExpired } from "./SessionExpired";
 import { StatusBanner } from "./StatusBanner";
 import { StatusProvider } from "./StatusProvider";
@@ -49,6 +50,7 @@ export function Layout() {
               ))}
           </ul>
         </nav>
+        <GlobalSearch />
         <div className="site-account">
           <NavLink
             to="/account"

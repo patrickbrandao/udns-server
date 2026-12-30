@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type Ref } from "react";
 import { Link, useSearchParams } from "react-router";
 import { api, ApiError, errorMessage, isStale, mayBeDone } from "../../api/client";
 import { isProblem } from "../../api/problem";
@@ -12,10 +12,10 @@ import {
   ttlError,
   viewForbiddenTypes,
 } from "../../dns/records";
-import { usePages } from "../../hooks/usePages";
+import { useListPagination, usePaginated } from "../../hooks/useListPagination";
 import { useResource } from "../../hooks/useResource";
 import { effectiveViewRole } from "../../layout/access";
-import { PagesView } from "../../ui/Async";
+import { LoadError, Loading } from "../../ui/Async";
 import { Badge } from "../../ui/Badge";
 import { Button } from "../../ui/Button";
 import { Data, DataList } from "../../ui/Data";
@@ -26,12 +26,15 @@ import { Notice } from "../../ui/Notice";
 import { followPending } from "../../layout/bars";
 import { ServerState } from "../../layout/StatusBanner";
 import { useNotify } from "../../ui/notifications";
+import { PaginationBar } from "../../ui/PaginationBar";
 import { SearchField } from "../../ui/SearchField";
 import { useUnsaved } from "../../ui/unsaved";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { Time } from "../../ui/Timestamp";
+import { VirtualRows } from "../../ui/VirtualList";
 import { keyOf, plain, raw, untrusted, type AnyText, type Untrusted } from "../../untrusted";
 import { GroupWarningsNotice } from "../groups/GroupWarningsNotice";
+import { parseHighlightParam } from "../navigationLinks";
 import { useZone } from "./context";
 import { alreadyThere, draftKey, openConflict, setAfter, toChange, type Draft } from "./drafts";
 import { OnlyReads } from "./OnlyReads";
@@ -161,6 +164,13 @@ export function RecordsPage() {
   const overrideTypeParam = canonicalType(params.get("override_type") ?? "");
   const overrideTtlParam = params.get("override_ttl");
   const overrideValueParam = params.get("override_value");
+  const rawHighlight = params.get("highlight");
+  const highlight = useMemo(() => parseHighlightParam(rawHighlight), [rawHighlight]);
+  const highlightKey = highlight !== undefined ? draftKey(highlight) : "";
+  const { page, perPage, setPage, setPerPage } = useListPagination("records", 100);
+  const highlightedRowRef = useRef<HTMLTableRowElement | null>(null);
+  const autoLocatedRef = useRef("");
+  const scrolledHighlightRef = useRef("");
 
   const viewsResource = useResource(`views/${keyOf(zone.name)}`, (signal) =>
     api.listViews(zone.name, signal),
@@ -195,15 +205,15 @@ export function RecordsPage() {
     if (!hasUnsaved) syncView(view);
   }, [hasUnsaved, syncView, view]);
 
-  const pages = usePages(
+  const pages = usePaginated(
     noAccessibleViews
       ? `rrsets/${keyOf(zone.name)}/no-accessible-views`
-      : `rrsets/${keyOf(zone.name)}/${keyOf(view)}/${type}/${String(inactive)}/${String(showInherited)}/${name}`,
-    (cursor, signal) =>
+      : `rrsets/${keyOf(zone.name)}/${keyOf(view)}/${type}/${String(inactive)}/${String(showInherited)}/${name}/${String(page)}/${String(perPage)}`,
+    (signal) =>
       noAccessibleViews
-        ? Promise.resolve({ items: [], next_cursor: null })
+        ? Promise.resolve({ items: [], next_cursor: null, total_count: 0 })
         : api
-            .rrsets(
+            .listRRsets(
               zone.name,
               {
                 search: name,
@@ -212,7 +222,7 @@ export function RecordsPage() {
                 ...(namedView ? { view } : {}),
                 ...(showInherited ? { includeInherited: true } : {}),
               },
-              cursor,
+              perPage === "all" ? { perPage: "all" } : { page, perPage },
               signal,
             )
             .catch((error: unknown) => {
@@ -271,10 +281,12 @@ export function RecordsPage() {
     (type === "" || set.type === type) &&
     !inactive &&
     keyOf(set.name).includes(keyOf(name.toLowerCase()));
+  const listComplete =
+    perPage === "all" ? !pages.truncated : pages.totalPages <= 1 || page >= pages.totalPages;
   const allItems =
     pages.items &&
     (draftsMatch
-      ? drafts.current(pages.items, pages.at, shows, !pages.hasMore, isOwnDirect)
+      ? drafts.current(pages.items, pages.at, shows, listComplete, isOwnDirect)
       : pages.items);
   const directKeys = useMemo(
     () => new Set((allItems ?? []).filter(isOwnDirect).map(draftKey)),
@@ -287,6 +299,73 @@ export function RecordsPage() {
     if (originParam === "inherited") return allItems.filter((s) => !isOwnDirect(s));
     return allItems;
   }, [allItems, showInherited, originParam, isOwnDirect]);
+
+  const highlightedIndex = useMemo(() => {
+    if (items === undefined || highlightKey === "") return -1;
+    const directIdx = items.findIndex((s) => isOwnDirect(s) && draftKey(s) === highlightKey);
+    if (directIdx >= 0) return directIdx;
+    return items.findIndex((s) => draftKey(s) === highlightKey);
+  }, [items, highlightKey, isOwnDirect]);
+  const highlightedSet = highlightedIndex >= 0 ? items?.[highlightedIndex] : undefined;
+
+  // Auto-locate a deep-linked ?highlight=<name>:<type> record if it is not on the current page.
+  useEffect(() => {
+    if (highlight === undefined || pages.loading || items === undefined || highlightedIndex >= 0) {
+      return;
+    }
+    const token = `${keyOf(zone.name)}\0${view}\0${rawHighlight ?? ""}\0${String(showInherited)}\0${name}`;
+    if (autoLocatedRef.current === token) return;
+    autoLocatedRef.current = token;
+    if (canShowInherited && !showInherited && inheritedParam === null) {
+      setParams(
+        (previous) => {
+          const next = new URLSearchParams(previous);
+          next.set("inherited", "true");
+          next.delete("page");
+          return next;
+        },
+        { replace: true },
+      );
+      return;
+    }
+    if (name === "" && (pages.totalPages > 1 || page > 1 || pages.truncated)) {
+      setParams(
+        (previous) => {
+          const next = new URLSearchParams(previous);
+          next.set("name", highlight.name);
+          next.delete("page");
+          return next;
+        },
+        { replace: true },
+      );
+    }
+  }, [
+    canShowInherited,
+    highlight,
+    highlightedIndex,
+    inheritedParam,
+    items,
+    name,
+    page,
+    pages.loading,
+    pages.totalPages,
+    pages.truncated,
+    rawHighlight,
+    setParams,
+    showInherited,
+    view,
+    zone.name,
+  ]);
+
+  useEffect(() => {
+    if (highlightedIndex < 0 || highlightedRowRef.current === null) return;
+    const token = `${keyOf(zone.name)}\0${view}\0${rawHighlight ?? ""}`;
+    if (scrolledHighlightRef.current === token) return;
+    scrolledHighlightRef.current = token;
+    if (typeof highlightedRowRef.current.scrollIntoView === "function") {
+      highlightedRowRef.current.scrollIntoView({ block: "center" });
+    }
+  }, [highlightedIndex, rawHighlight, view, zone.name]);
 
   /** Ends a save that worked. */
   const ended = (sent: Draft[], text: string, targetView: string) => {
@@ -357,6 +436,18 @@ export function RecordsPage() {
         const next = new URLSearchParams(previous);
         if (value === "") next.delete(key);
         else next.set(key, value);
+        next.delete("page");
+        return next;
+      },
+      { replace: true },
+    );
+  };
+
+  const clearHighlight = () => {
+    setParams(
+      (previous) => {
+        const next = new URLSearchParams(previous);
+        next.delete("highlight");
         return next;
       },
       { replace: true },
@@ -620,6 +711,7 @@ export function RecordsPage() {
                       const next = new URLSearchParams(previous);
                       next.set("inherited", checked ? "true" : "false");
                       if (!checked) next.delete("origin");
+                      next.delete("page");
                       return next;
                     },
                     { replace: true },
@@ -922,75 +1014,179 @@ export function RecordsPage() {
         </div>
       )}
 
-      {!missingView && (
-        <PagesView
-          what="records"
-          pages={{
-            ...pages,
-            items: needViewDirectKeys && viewDirectKeys === undefined ? undefined : items,
-            loading: pages.loading || (needViewDirectKeys && viewDirectKeysResource.loading),
-            error: pages.error ?? (needViewDirectKeys ? viewDirectKeysResource.error : undefined),
-            reload: () => {
-              pages.reload();
-              if (needViewDirectKeys) viewDirectKeysResource.reload();
-            },
-          }}
-          empty={
-            <p>
-              {noAccessibleViews
-                ? "No accessible views are configured for your account in this zone."
-                : filtered
-                  ? "No record set matches this filter."
-                  : namedView
-                    ? hasDefaultView
-                      ? "No overridden record sets in this view. All queries matching this view inherit records from the Default view."
-                      : "No record sets in this view."
-                    : "No record sets."}
-            </p>
+      {!missingView && highlight !== undefined && highlightedSet !== undefined && (
+        <Notice
+          tone="info"
+          title={
+            <>
+              Highlighted record:{" "}
+              <code>
+                <Data value={highlightedSet.name} /> {highlightedSet.type}
+              </code>
+            </>
           }
         >
-          {(sets) => (
-            <Table
-              label="Record sets"
-              columns={[
-                ...(canEdit ? [{ label: "Select", hidden: true } as const] : []),
-                "Name",
-                "Type",
-                "TTL",
-                "Records",
-                ...(canEdit ? ["Actions"] : []),
-              ]}
-            >
-              {sets.map((set) => {
-                const key = draftKey(set);
-                const direct = isOwnDirect(set);
-                const fromDefaultView = isFromDefaultView(set);
-                return (
-                  <SetRow
-                    key={rowKeyOf(set, direct)}
-                    set={set}
-                    zone={zone.name}
-                    namedView={namedView}
-                    direct={direct}
-                    fromDefaultView={fromDefaultView}
-                    draft={direct ? viewGet(key) : undefined}
-                    hasDirect={direct || directKeys.has(key)}
-                    pendingOverride={!direct && viewGet(key) !== undefined}
-                    loadingEdit={direct && loadingEditKey === key}
-                    selected={direct && (set.merged_from?.length ?? 0) === 0 && selected.has(key)}
-                    canEdit={canEdit}
-                    onSelect={select}
-                    onEdit={editSet}
-                    onOverride={overrideLocally}
-                    onPut={viewPut}
-                    onUndo={remove}
-                  />
-                );
-              })}
-            </Table>
+          {canEdit && !draftsMatch && hasUnsaved && (
+            <p>
+              Pending changes in another view are preserved. Save or discard them before editing in
+              this view.
+            </p>
           )}
-        </PagesView>
+          <div className="row">
+            {canEdit &&
+              draftsMatch &&
+              isOwnDirect(highlightedSet) &&
+              highlightedSet.editable &&
+              (!namedView || !viewForbiddenTypes.has(highlightedSet.type)) && (
+                <Button
+                  small
+                  look="primary"
+                  onPress={() => {
+                    editSet(highlightedSet, viewGet(highlightKey));
+                  }}
+                >
+                  Open editor
+                </Button>
+              )}
+            {canEdit &&
+              draftsMatch &&
+              !isOwnDirect(highlightedSet) &&
+              !directKeys.has(highlightKey) &&
+              viewGet(highlightKey) === undefined &&
+              highlightedSet.type !== "SOA" &&
+              (!namedView || !viewForbiddenTypes.has(highlightedSet.type)) && (
+                <Button
+                  small
+                  look="primary"
+                  onPress={() => {
+                    overrideLocally(highlightedSet);
+                  }}
+                >
+                  Override locally
+                </Button>
+              )}
+            <Button small look="quiet" onPress={clearHighlight}>
+              Clear highlight
+            </Button>
+          </div>
+        </Notice>
       )}
+
+      {!missingView &&
+        (() => {
+          const shownItems = needViewDirectKeys && viewDirectKeys === undefined ? undefined : items;
+          const listLoading =
+            pages.loading || (needViewDirectKeys && viewDirectKeysResource.loading);
+          const listError =
+            pages.error ?? (needViewDirectKeys ? viewDirectKeysResource.error : undefined);
+          const reloadAll = () => {
+            pages.reload();
+            if (needViewDirectKeys) viewDirectKeysResource.reload();
+          };
+          const colCount = canEdit ? 6 : 5;
+          return (
+            <>
+              {listError !== undefined && !listLoading && (
+                <LoadError what="records" error={listError} onRetry={reloadAll} />
+              )}
+              {shownItems === undefined && listLoading && <Loading what="records" />}
+              {shownItems?.length === 0 && page === 1 && (
+                <div className="empty">
+                  <p>
+                    {noAccessibleViews
+                      ? "No accessible views are configured for your account in this zone."
+                      : filtered
+                        ? "No record set matches this filter."
+                        : namedView
+                          ? hasDefaultView
+                            ? "No overridden record sets in this view. All queries matching this view inherit records from the Default view."
+                            : "No record sets in this view."
+                          : "No record sets."}
+                  </p>
+                </div>
+              )}
+              {shownItems !== undefined && (shownItems.length > 0 || page > 1) && (
+                <>
+                  {shownItems.length === 0 ? (
+                    <div className="empty">
+                      <p>This page has no record sets.</p>
+                    </div>
+                  ) : (
+                    <Table
+                      label="Record sets"
+                      columns={[
+                        ...(canEdit ? [{ label: "Select", hidden: true } as const] : []),
+                        "Name",
+                        "Type",
+                        "TTL",
+                        "Records",
+                        ...(canEdit ? ["Actions"] : []),
+                      ]}
+                    >
+                      <VirtualRows
+                        items={shownItems}
+                        enabled={perPage === "all"}
+                        colSpan={colCount}
+                        pinnedIndex={highlightedIndex >= 0 ? highlightedIndex : undefined}
+                        renderRow={(set, idx) => {
+                          const key = draftKey(set);
+                          const direct = isOwnDirect(set);
+                          const fromDefaultView = isFromDefaultView(set);
+                          const isHighlighted = idx === highlightedIndex;
+                          return (
+                            <SetRow
+                              key={rowKeyOf(set, direct)}
+                              set={set}
+                              zone={zone.name}
+                              namedView={namedView}
+                              direct={direct}
+                              fromDefaultView={fromDefaultView}
+                              draft={direct ? viewGet(key) : undefined}
+                              hasDirect={direct || directKeys.has(key)}
+                              pendingOverride={!direct && viewGet(key) !== undefined}
+                              loadingEdit={direct && loadingEditKey === key}
+                              selected={
+                                direct && (set.merged_from?.length ?? 0) === 0 && selected.has(key)
+                              }
+                              highlighted={isHighlighted}
+                              rowRef={isHighlighted ? highlightedRowRef : undefined}
+                              canEdit={canEdit}
+                              onSelect={select}
+                              onEdit={editSet}
+                              onOverride={overrideLocally}
+                              onPut={viewPut}
+                              onUndo={remove}
+                            />
+                          );
+                        }}
+                      />
+                    </Table>
+                  )}
+                  <PaginationBar
+                    what="record sets"
+                    singular="record set"
+                    shownCount={shownItems.length}
+                    totalCount={
+                      originParam !== "" && pages.totalPages <= 1
+                        ? shownItems.length
+                        : pages.totalCount
+                    }
+                    page={page}
+                    perPage={perPage}
+                    totalPages={pages.totalPages}
+                    truncated={pages.truncated}
+                    loading={listLoading}
+                    onPageChange={setPage}
+                    onPerPageChange={setPerPage}
+                    onSwitchToPaginated={() => {
+                      setPerPage(100);
+                    }}
+                  />
+                </>
+              )}
+            </>
+          );
+        })()}
 
       {(pending > 0 || pendingUndone > 0) && (
         <section className="pending" aria-label="Pending changes">
@@ -1140,6 +1336,8 @@ interface SetRowProps {
   /** Whether direct records are being loaded from the API before opening RecordDialog. */
   loadingEdit: boolean;
   selected: boolean;
+  highlighted: boolean;
+  rowRef?: Ref<HTMLTableRowElement> | undefined;
   canEdit: boolean;
   onSelect: (key: string, on: boolean) => void;
   onEdit: (set: RRset, draft: Draft | undefined) => void;
@@ -1160,6 +1358,8 @@ const SetRow = memo(function SetRow(props: SetRowProps) {
     pendingOverride,
     loadingEdit,
     selected,
+    highlighted,
+    rowRef,
     canEdit,
     onSelect,
     onEdit,
@@ -1188,7 +1388,7 @@ const SetRow = memo(function SetRow(props: SetRowProps) {
         : "";
 
   return (
-    <Row mark={rowMark}>
+    <Row mark={rowMark} highlighted={highlighted} rowRef={rowRef}>
       {canEdit && (
         <Cell className="cell-check">
           {direct && (
@@ -1213,6 +1413,12 @@ const SetRow = memo(function SetRow(props: SetRowProps) {
         <span title={plain(displayName(set.name, zone))}>
           <Data value={set.name} />
         </span>
+        {highlighted && (
+          <>
+            {" "}
+            <Badge tone="info">Highlighted</Badge>
+          </>
+        )}
       </HeaderCell>
       <Cell label="Type" className="code cell-short">
         {set.type}

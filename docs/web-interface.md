@@ -49,7 +49,9 @@ end of your session.
 | Screen | Who sees it | What it does |
 |---|---|---|
 | Sign in, change password | everybody | the first access requires a new password; when a session ends, the page asks for the password again and keeps what you typed, unless you choose another account |
-| Zones | everybody, only their zones | search, zone kind (`primary`, `secondary`, `catalog`, `secondary_catalog`), disabled state, tenant badge, view-scoped badge, DNSSEC state, inactive records; global administrators and `tenant_admin` accounts create zones (with optional or required tenant selection subject to `allowed_zone_suffixes` and quotas) |
+| Zones | everybody, only their zones | search, configurable pagination (`25`–`1000` or virtualized `All` via `fields=compact`, persisted in `localStorage` and synchronized with `?page=&per_page=`), **List \| Tree** switcher, zone kind (`primary`, `secondary`, `catalog`, `secondary_catalog`), disabled state, tenant badge, view-scoped badge, DNSSEC state, inactive records; global administrators and `tenant_admin` accounts create zones (with optional or required tenant selection subject to `allowed_zone_suffixes` and quotas) |
+| Domain tree (`/tree`) | everybody, only their zones, views and record groups | lazy hierarchical explorer (`GET /api/v1/tree`, `/tree/zone/{zone}`, `/tree/group/{group}`) grouping **DNS Domains** (TLDs → hosted zones and nested subzones → accessible views, skipping the view layer when only the default view is accessible → hierarchical subdomains/hosts → own, `Group`, and `$GENERATE` entries + `Linked record groups`) and **Record groups** (`Records` + visible `Linked domains`), quick filter, responsive split pane / stacked breadcrumb (`>= 360px`), and full WAI-ARIA `role="tree"` keyboard navigation |
+| Search records (`/search` & header bar) | everybody, scoped strictly to visible resources | global header search box available on every authenticated screen with `/` and `Ctrl+K` / `Cmd+K` shortcuts, debounced instant suggestions (cancelling in-flight requests via `AbortController`), and dedicated `/search` screen supporting `Auto`, `Exact FQDN`, `Substring`, `Wildcard`, and linear RE2 `Regex` (`422 invalid_regex`), `Name`/`Value`/`Both` scope, `Type`/`Zone`/`View`/`Source`/`Include disabled` filters, numbered pagination (`25`–`500`), origin badges (`Direct`, `Group: <name>`, `$GENERATE`), and highlighted deep-linking to zone records, group records, and `$GENERATE` rules |
 | New reverse zone | global administrators and `tenant_admin` | creates the zones that cover a block such as `192.0.2.0/23` (optionally or automatically assigned to a tenant); explains the delegation of blocks smaller than /24 (RFC 2317) |
 | Records | everybody; editors of the active view change them | filter by name, type and origin (`All` / `Direct` / `Inherited`), **Show inherited** toggle (with graceful fallback for restricted tokens), view selector when the zone has named views (automatically opens the first permitted view and omits **Default** when `default_view_role` is `null`), per-view editability (`view.role`), compact `$GENERATE` banner when dynamic rules are active, inherited badges (`Group: <name>`, `Template`, `Default view`, `Merged`, `Overridden`) and one-click **Override locally** (also deep-linked from the `$GENERATE` simulator), safe editing of merged direct records without materializing group values, a form for each record type or text, record metadata (`disabled`, `comment`, `expires_at`, `auto_hints`, `sync_ptr`, `weights`, `override_groups`), read-only notice on `secondary`/`catalog`/`secondary_catalog` zones, several changes saved together |
 | Generate (`$GENERATE`) (`/zones/:zone/generate`) | everybody on `primary` zones; editors of the active view with `manage_generate` create/edit/delete rules | dynamic O(1) `$GENERATE` rules without populating the zone ([023](../specs/023-generate-dinamico-direto-e-reverso.md), `D-0072`), view-scoped (`?view=` and `views_mode: "explicit"`), own rules + read-only inherited paired rules (with D-0067 cross-tenant redaction), **BIND syntax** (structured `range` or raw `$GENERATE` directive) ↔ **CIDR block** switcher, bidirectional **Auto-link forward/reverse zone** (`linked_pair`, paginated across all visible primary zones, `suppress_paired_override` enabled by default), `override_mode` (`rrtype` / `owner`), `expand_in_xfr`, **Live preview** (`POST ?dry_run=true`, first 5 + last 5 samples on both sides), optimistic concurrency (`If-Match` / `412` resync inside the open edit modal), and quick **"Test IP or FQDN"** lookup precedence simulator with 1-click **Create explicit override** |
@@ -315,6 +317,40 @@ password confirmation (`POST /session/reauthenticate`, valid for 5 minutes in me
 exported secrets are cleared immediately from form state upon submission or dialog dismissal and are never written to
 browser storage, URLs, or console logs.
 
+### Navigation, pagination, Domain Tree, and global search
+
+The interface provides four navigation features designed for installations with hundreds of zones and tens of thousands
+of records ([024](../specs/024-navegacao-arvore-paginacao-e-busca-global.md), `D-0073`):
+
+- **Configurable pagination and virtualized `All` mode**: **Zones**, **Records**, and **Record groups** replace
+  cursor-only loading with a pagination bar offering **Items per page** choices (`25`, `50`, `100`, `250`, `500`, `1000`,
+  and `All`), exact total counts, `First`/`Previous`/page-number/`Next`/`Last` controls, and a truncation warning if
+  `per_page=all` reaches the server's `api.max_all_items` ceiling. **Zones** uses `?fields=compact`, and selecting `All`
+  enables lightweight window virtualization so large tables stay responsive without adding third-party dependencies. The
+  selected page size per screen (`udns.perPage.zones`, `udns.perPage.records`, `udns.perPage.groups`) and the
+  **List | Tree** preference (`udns.zonesView`) are the only display preferences stored in `localStorage`; page and
+  filter parameters stay synchronized with the URL (`?page=&per_page=`).
+- **Domain Tree (`/tree`)**: reachable from the **List | Tree** switcher on **Zones** or directly at `/tree`, loading
+  branches lazily via `GET /api/v1/tree`, `GET /api/v1/tree/zone/{zone}` (including *"Load more children"* pagination on
+  large zones), and `GET /api/v1/tree/group/{group}`, aborting in-flight requests whenever a branch is collapsed. The
+  tree organizes **DNS Domains** (TLDs → hosted zones and nested subzones → accessible views, skipping the views layer
+  when only the default view is accessible → hierarchical hosts → records, linked record groups, and `$GENERATE`
+  indicators) alongside **Record groups** (`Records` and caller-visible `Linked domains`). Wide screens show a split
+  tree + inspector layout with **Open full view**; narrow screens (`>= 360px`) stack cleanly with a path breadcrumb. Full
+  WAI-ARIA TreeView keyboard navigation (`ArrowDown`, `ArrowUp`, `ArrowRight`, `ArrowLeft`, `Home`, `End`, `Enter`,
+  `Space`) and a quick tree filter are supported.
+- **Global search (header bar and `/search`)**: every authenticated screen includes a header search input focused with
+  `/` (outside text inputs) or `Ctrl+K` / `Cmd+K`, showing debounced instant suggestions (with `AbortController`
+  cancellation) and linking to `/search?q=...`. The dedicated `/search` screen supports `Auto` (automatic `/regex/` and
+  `*`/`?` wildcard detection), `Exact FQDN`, `Substring`, `Wildcard`, and linear Go RE2 `Regex` (displaying clear
+  `422 invalid_regex` feedback), `Name`/`Value`/`Both` scope, `Type`/`Zone`/`View`/`Source`/`Include disabled` filters,
+  and numbered pagination (`25`–`500`).
+- **Highlighted deep-linking**: clicking a search or tree result navigates directly to
+  `/zones/<zone>?view=<view>&highlight=<name>:<type>`, `/record-groups/<group>?highlight=<name>:<type>` (auto-locating
+  off-page entries, highlighting the row, preserving pending drafts, and offering one-click **Open editor** or
+  **Override locally**), or `/zones/<zone>/generate?view=<view>&rule=<id>&test=<fqdn>` (highlighting the matching rule
+  and auto-running the lookup simulator ready for **Create explicit override**).
+
 ## Building the interface
 
 The interface is a React and TypeScript application in the `web/` folder of the repository. Building it needs the
@@ -513,8 +549,10 @@ contract, and hands its notice and the list of accounts to the pages. Only this 
 tests. `web/simulated_test.go` looks for a text of each file of `web/src/mock/` in `web/dist/`, and fails if one is
 there: a new file needs its own.
 
-ESLint also refuses `localStorage`, `sessionStorage`, `indexedDB`, `caches` and `document.cookie`, and every unit test
-fails at its end if something was kept in the browser.
+ESLint refuses `localStorage` everywhere outside the audited display-only preference helper (`web/src/ui/preferences.ts`,
+which stores only `per_page` and `List | Tree` choices under `udns.*` keys), and refuses `sessionStorage`, `indexedDB`,
+`caches` and `document.cookie` everywhere. Every unit test fails at its end if anything outside those display-only
+preference keys was kept in the browser.
 
 The unit tests run with the simulated data. `web/src/test/contract.ts` checks every answer that it gives, and every
 request that it accepts, against the contract, with the same rules that `internal/api/contract` has for the real server:
@@ -560,5 +598,6 @@ Data, such as the text of a TXT record, is always shown as text and never as HTM
 
 It needs Chrome or Edge 112, Firefox 116, Safari 17 or a later version of them.
 
-The interface stores nothing in the browser: no token, no data of a zone. The tabs tell each other the name of the account
-that signs in, through a `BroadcastChannel`, which keeps nothing.
+The interface stores only non-sensitive display preferences (`per_page` per list and `List | Tree` view mode) in
+`localStorage`: never tokens, credentials, or zone data. The tabs tell each other the name of the account that signs in,
+through a `BroadcastChannel`, which keeps nothing.
