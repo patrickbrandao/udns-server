@@ -494,6 +494,23 @@ func buildNamedViewLayers(
 	return layers
 }
 
+func buildIsolatedViewLayers(
+	zoneName dns.Name,
+	viewSets []dns.RRset,
+	viewMeta map[SetID]RRsetMeta,
+	viewGroups []string,
+	allGroups map[string]*recordGroupCopy,
+) []dns.CompositionLayer {
+	layers := make([]dns.CompositionLayer, 0, 1+len(viewGroups))
+	layers = append(layers, buildDirectLayer(dns.LayerViewOwn, zoneName, viewSets, viewMeta, 0))
+	for _, gName := range viewGroups {
+		if g := allGroups[gName]; g != nil {
+			layers = append(layers, buildGroupLayer(dns.LayerViewGroup, g))
+		}
+	}
+	return layers
+}
+
 func zonesEqualIgnoringSOASerial(a, b *dns.Zone) bool {
 	if a == nil || b == nil {
 		return a == b
@@ -1337,6 +1354,12 @@ func (s *Store) CommitGroupRRsets(ctx context.Context, req GroupBatchRequest) (G
 type GroupTarget struct {
 	Zone dns.Name
 	View string
+	// DefaultViewReadable controls whether DetachRecordGroup with Materialize: true on a
+	// named view (View != "") may include @default zone records, @default groups, and the
+	// zone template layer during materialization composition. Nil or *true treats @default
+	// as readable (preserving backward compatibility for global/internal callers); *false
+	// enforces strict view isolation (specs/022 §1.B, D-0067).
+	DefaultViewReadable *bool
 }
 
 // AttachGroupRequest attaches a Record Group to one or more primary zones or named views atomically.
@@ -1516,6 +1539,11 @@ type DetachGroupRequest struct {
 	Materialize   bool
 	Allowed       func(context.Context) error
 	CanEditTarget func(Key) error
+	// CanSeeGroup optionally filters which Record Groups are visible to the caller when
+	// Materialize is true, preventing cross-group exfiltration of hidden groups (especially
+	// merge: true groups) into materialized direct RRsets (D-0067, specs/021, specs/022).
+	// When nil, all groups are visible.
+	CanSeeGroup func(group string) bool
 }
 
 // DetachRecordGroup removes req.Group from all target record_groups lists in one atomic batch.
@@ -1566,7 +1594,7 @@ func (s *Store) detachRecordGroup(ctx context.Context, req DetachGroupRequest, g
 
 		copies := s.copies.Load()
 		items := make([]EditItem, 0, len(targetKeys))
-		for _, k := range targetKeys {
+		for i, k := range targetKeys {
 			defKey := ZoneKey(k.Zone)
 			defRow, err := ed.load(defKey)
 			if err != nil {
@@ -1611,7 +1639,11 @@ func (s *Store) detachRecordGroup(ctx context.Context, req DetachGroupRequest, g
 			})
 
 			if req.Materialize {
-				matEdits, err := s.materializeDetachEdits(ed, k, defRow.value, targetRow.value, req.Group, copies)
+				defaultViewReadable := true
+				if req.Targets[i].DefaultViewReadable != nil {
+					defaultViewReadable = *req.Targets[i].DefaultViewReadable
+				}
+				matEdits, err := s.materializeDetachEdits(ed, k, defRow.value, targetRow.value, req.Group, copies, req.CanSeeGroup, defaultViewReadable)
 				if err != nil {
 					return nil, err
 				}
@@ -1627,15 +1659,22 @@ func (s *Store) detachRecordGroup(ctx context.Context, req DetachGroupRequest, g
 
 // materializeDetachEdits computes the exact own-RRset edits needed on target k so that removing
 // groupName from k's record_groups preserves identical effective DNS answers without overwriting
-// unrelated own records or introducing CNAME conflicts (specs/021 §5).
+// unrelated own records, introducing CNAME conflicts, or exfiltrating records from hidden groups
+// (canSeeGroup == false) or an unreadable @default view (!defaultViewReadable) (specs/021 §5,
+// specs/022 §1.B, D-0067).
 func (s *Store) materializeDetachEdits(
 	ed *editor,
 	target Key,
 	defVal, targetVal []byte,
 	groupName string,
 	copies *zoneCopies,
+	canSeeGroup func(string) bool,
+	defaultViewReadable bool,
 ) ([]EditItem, error) {
 	if copies == nil {
+		return nil, nil
+	}
+	if canSeeGroup != nil && !canSeeGroup(groupName) {
 		return nil, nil
 	}
 	g := copies.groups[groupName]
@@ -1671,18 +1710,30 @@ func (s *Store) materializeDetachEdits(
 		return sets, meta, byID, ownCNAME, ownNonCNAME, err
 	}
 
-	defZD := ParseZoneData(defVal)
-	zoneSets, zoneMeta, zoneByID, zoneCNAME, zoneNonCNAME, err := readDirect(ZoneKey(target.Zone))
-	if err != nil {
-		return nil, err
+	filterVisibleGroups := func(names []string) []string {
+		if canSeeGroup == nil {
+			return names
+		}
+		out := make([]string, 0, len(names))
+		for _, n := range names {
+			if canSeeGroup(n) {
+				out = append(out, n)
+			}
+		}
+		return out
 	}
 
+	defZD := ParseZoneData(defVal)
 	var beforeLayers, afterLayers []dns.CompositionLayer
 	var targetByID map[SetID]Item
 	var targetCNAME, targetNonCNAME map[dns.Name]bool
 
 	if target.View == "" {
-		groupsBefore := dedupKeepOrder(defZD.RecordGroups)
+		zoneSets, zoneMeta, zoneByID, zoneCNAME, zoneNonCNAME, err := readDirect(ZoneKey(target.Zone))
+		if err != nil {
+			return nil, err
+		}
+		groupsBefore := filterVisibleGroups(dedupKeepOrder(defZD.RecordGroups))
 		groupsAfter := slices.DeleteFunc(slices.Clone(groupsBefore), func(n string) bool { return n == groupName })
 		beforeLayers = buildDefaultZoneLayers(target.Zone, zoneSets, zoneMeta, groupsBefore, defZD.Template, copies.zones, copies.groups, 0)
 		afterLayers = buildDefaultZoneLayers(target.Zone, zoneSets, zoneMeta, groupsAfter, defZD.Template, copies.zones, copies.groups, 0)
@@ -1696,11 +1747,20 @@ func (s *Store) materializeDetachEdits(
 		if verr != nil {
 			return nil, verr
 		}
-		vBefore := dedupKeepOrder(vd.RecordGroups)
+		vBefore := filterVisibleGroups(dedupKeepOrder(vd.RecordGroups))
 		vAfter := slices.DeleteFunc(slices.Clone(vBefore), func(n string) bool { return n == groupName })
-		zGroups := dedupKeepOrder(defZD.RecordGroups)
-		beforeLayers = buildNamedViewLayers(target.Zone, viewSets, viewMeta, vBefore, zoneSets, zoneMeta, zGroups, defZD.Template, copies.zones, copies.groups, 0)
-		afterLayers = buildNamedViewLayers(target.Zone, viewSets, viewMeta, vAfter, zoneSets, zoneMeta, zGroups, defZD.Template, copies.zones, copies.groups, 0)
+		if defaultViewReadable {
+			zoneSets, zoneMeta, _, _, _, zerr := readDirect(ZoneKey(target.Zone))
+			if zerr != nil {
+				return nil, zerr
+			}
+			zGroups := filterVisibleGroups(dedupKeepOrder(defZD.RecordGroups))
+			beforeLayers = buildNamedViewLayers(target.Zone, viewSets, viewMeta, vBefore, zoneSets, zoneMeta, zGroups, defZD.Template, copies.zones, copies.groups, 0)
+			afterLayers = buildNamedViewLayers(target.Zone, viewSets, viewMeta, vAfter, zoneSets, zoneMeta, zGroups, defZD.Template, copies.zones, copies.groups, 0)
+		} else {
+			beforeLayers = buildIsolatedViewLayers(target.Zone, viewSets, viewMeta, vBefore, copies.groups)
+			afterLayers = buildIsolatedViewLayers(target.Zone, viewSets, viewMeta, vAfter, copies.groups)
+		}
 		targetByID, targetCNAME, targetNonCNAME = viewByID, viewCNAME, viewNonCNAME
 	}
 

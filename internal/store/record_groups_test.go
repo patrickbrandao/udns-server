@@ -3763,3 +3763,282 @@ func TestRecordGroupsReviewRegressions(t *testing.T) {
 		}
 	}
 }
+
+func TestDetachRecordGroupMaterializeIsolation(t *testing.T) {
+	ctx := t.Context()
+	s := openStore(t)
+
+	// Helper to read direct stored RRset values from SQLite (not composed served view).
+	directTexts := func(zone dns.Name, view string, owner dns.Name, typ dns.Type) []string {
+		t.Helper()
+		it, err := s.Item(ctx, RRsetViewKey(zone, view, owner, typ))
+		if err != nil {
+			t.Fatalf("Item(%s, %q, %s, %s): %v", zone, view, owner, typ, err)
+		}
+		if it.Value.RRset == nil {
+			return nil
+		}
+		out := formatRRsetRecords(*it.Value.RRset, 0)
+		slices.Sort(out)
+		return out
+	}
+
+	// Create groups for all 3 cases.
+	for _, gn := range []string{"g-pub", "g-secret", "g-secret-hi", "g-pub-lo", "g-def-secret", "g-view-pub", "g-view-secret"} {
+		if _, err := s.CreateRecordGroup(ctx, CreateRecordGroupRequest{Author: "admin", Source: SourceAPI, Name: gn}); err != nil {
+			t.Fatalf("CreateRecordGroup(%s): %v", gn, err)
+		}
+	}
+	if _, err := s.CommitGroupRRsets(ctx, GroupBatchRequest{
+		Author: "admin", Source: SourceAPI, Group: "g-pub",
+		Edits: []GroupRRsetEdit{
+			{Owner: "@", Type: dns.TypeTXT, TTL: 300, Records: []string{`"public"`}},
+			{Owner: "merged", Type: dns.TypeTXT, TTL: 300, Records: []string{`"pub-merge"`}, Meta: &GroupRRsetMetaPatch{SetMerge: true, Merge: true}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CommitGroupRRsets(ctx, GroupBatchRequest{
+		Author: "admin", Source: SourceAPI, Group: "g-secret",
+		Edits: []GroupRRsetEdit{
+			{Owner: "@", Type: dns.TypeTXT, TTL: 300, Records: []string{`"secret-token=xyz"`}, Meta: &GroupRRsetMetaPatch{SetMerge: true, Merge: true}},
+			{Owner: "merged", Type: dns.TypeTXT, TTL: 300, Records: []string{`"secret-own-merge"`}, Meta: &GroupRRsetMetaPatch{SetMerge: true, Merge: true}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CommitGroupRRsets(ctx, GroupBatchRequest{
+		Author: "admin", Source: SourceAPI, Group: "g-secret-hi",
+		Edits: []GroupRRsetEdit{
+			{Owner: "@", Type: dns.TypeTXT, TTL: 300, Records: []string{`"secret-hi=999"`}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CommitGroupRRsets(ctx, GroupBatchRequest{
+		Author: "admin", Source: SourceAPI, Group: "g-pub-lo",
+		Edits: []GroupRRsetEdit{
+			{Owner: "@", Type: dns.TypeTXT, TTL: 300, Records: []string{`"public-lo"`}, Meta: &GroupRRsetMetaPatch{SetMerge: true, Merge: true}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CommitGroupRRsets(ctx, GroupBatchRequest{
+		Author: "admin", Source: SourceAPI, Group: "g-def-secret",
+		Edits: []GroupRRsetEdit{
+			{Owner: "app", Type: dns.TypeTXT, TTL: 300, Records: []string{`"from-default-grp"`}, Meta: &GroupRRsetMetaPatch{SetMerge: true, Merge: true}},
+			{Owner: "defown", Type: dns.TypeTXT, TTL: 300, Records: []string{`"from-default-grp-2"`}, Meta: &GroupRRsetMetaPatch{SetMerge: true, Merge: true}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CommitGroupRRsets(ctx, GroupBatchRequest{
+		Author: "admin", Source: SourceAPI, Group: "g-view-pub",
+		Edits: []GroupRRsetEdit{
+			{Owner: "app", Type: dns.TypeTXT, TTL: 300, Records: []string{`"from-view-pub"`}},
+			{Owner: "defown", Type: dns.TypeTXT, TTL: 300, Records: []string{`"from-view-pub-own"`}, Meta: &GroupRRsetMetaPatch{SetMerge: true, Merge: true}},
+			{Owner: "same", Type: dns.TypeA, TTL: 300, Records: []string{"192.0.2.99"}},
+			{Owner: "tplhost", Type: dns.TypeA, TTL: 300, Records: []string{"192.0.2.88"}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CommitGroupRRsets(ctx, GroupBatchRequest{
+		Author: "admin", Source: SourceAPI, Group: "g-view-secret",
+		Edits: []GroupRRsetEdit{
+			{Owner: "app", Type: dns.TypeTXT, TTL: 300, Records: []string{`"from-view-secret"`}, Meta: &GroupRRsetMetaPatch{SetMerge: true, Merge: true}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// --- Case 1A: Hidden merge: true group in same zone MUST NOT be exfiltrated on detach(materialize: true). ---
+	z1 := name("iso1.example.")
+	createPrimaryZone(t, s, z1.String())
+	ownMerged := mustParseRR(t, name("merged.iso1.example."), dns.TypeTXT, 300, []string{`"own-val"`}, z1)
+	if _, err := s.CommitRRsets(ctx, "admin", SourceAPI, false, []RRsetEdit{{
+		EditItem: EditItem{Key: RRsetKey(z1, name("merged.iso1.example."), dns.TypeTXT), Value: Value{RRset: &ownMerged}},
+	}}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, gn := range []string{"g-pub", "g-secret"} {
+		if _, err := s.AttachRecordGroup(ctx, AttachGroupRequest{Author: "admin", Source: SourceAPI, Group: gn, Targets: []GroupTarget{{Zone: z1}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.DetachRecordGroup(ctx, DetachGroupRequest{
+		Author:      "editor",
+		Source:      SourceAPI,
+		Group:       "g-pub",
+		Targets:     []GroupTarget{{Zone: z1}},
+		Materialize: true,
+		CanSeeGroup: func(g string) bool { return g != "g-secret" },
+	}); err != nil {
+		t.Fatalf("DetachRecordGroup Case 1A: %v", err)
+	}
+	if got := directTexts(z1, "", z1, dns.TypeTXT); !slices.Equal(got, []string{`"public"`}) {
+		t.Fatalf("Case 1A direct @ TXT leaked hidden group: got %v, want [\"public\"]", got)
+	}
+	if got := directTexts(z1, "", name("merged.iso1.example."), dns.TypeTXT); !slices.Equal(got, []string{`"own-val"`, `"pub-merge"`}) {
+		t.Fatalf("Case 1A direct merged TXT leaked hidden group: got %v", got)
+	}
+	// DNS serving still composes direct + remaining g-secret with zero downtime!
+	if served := rrText(t, s.Zones().Find(z1, dns.TypeTXT), z1.String(), dns.TypeTXT); !slices.Equal(served, []string{`"public"`, `"secret-token=xyz"`}) {
+		t.Fatalf("Case 1A served @ TXT = %v, want merged public + secret-token=xyz", served)
+	}
+
+	// --- Case 1B: Reverse priority order ([g-secret-hi, g-pub-lo(merge:true)]) MUST NOT exfiltrate g-secret-hi. ---
+	z1Rev := name("iso1rev.example.")
+	createPrimaryZone(t, s, z1Rev.String())
+	for _, gn := range []string{"g-secret-hi", "g-pub-lo"} {
+		if _, err := s.AttachRecordGroup(ctx, AttachGroupRequest{Author: "admin", Source: SourceAPI, Group: gn, Targets: []GroupTarget{{Zone: z1Rev}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.DetachRecordGroup(ctx, DetachGroupRequest{
+		Author:      "editor",
+		Source:      SourceAPI,
+		Group:       "g-pub-lo",
+		Targets:     []GroupTarget{{Zone: z1Rev}},
+		Materialize: true,
+		CanSeeGroup: func(g string) bool { return g != "g-secret-hi" },
+	}); err != nil {
+		t.Fatalf("DetachRecordGroup Case 1B: %v", err)
+	}
+	if got := directTexts(z1Rev, "", z1Rev, dns.TypeTXT); !slices.Equal(got, []string{`"public-lo"`}) {
+		t.Fatalf("Case 1B direct @ TXT leaked g-secret-hi: got %v, want [\"public-lo\"]", got)
+	}
+
+	// --- Case 2: Named view with DefaultViewReadable = false MUST NOT leak @default own, @default groups, template, or hidden view groups. ---
+	zTpl := name("tpl-secret.example.")
+	createPrimaryZone(t, s, zTpl.String())
+	tplHost := mustParseRR(t, name("tplhost.tpl-secret.example."), dns.TypeA, 300, []string{"192.0.2.88"}, zTpl)
+	if _, err := s.CommitRRsets(ctx, "admin", SourceAPI, false, []RRsetEdit{{
+		EditItem: EditItem{Key: RRsetKey(zTpl, name("tplhost.tpl-secret.example."), dns.TypeA), Value: Value{RRset: &tplHost}},
+	}}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	z2 := name("iso2.example.")
+	z2Init := newZone(z2.String(),
+		rr(z2.String(), "defown", dns.TypeTXT, `"from-default-own"`),
+		rr(z2.String(), "same", dns.TypeA, "192.0.2.99"),
+	)
+	z2Init[0].Value = Value{Data: EncodeZoneData(ZoneData{
+		Template:     zTpl.String(),
+		RecordGroups: []string{"g-def-secret"},
+	})}
+	if _, err := s.Commit(ctx, Edit{Author: "admin", Source: SourceAPI, Items: z2Init}); err != nil {
+		t.Fatalf("seed iso2.example: %v", err)
+	}
+	if _, err := s.SetViewOptions(ctx, ViewOptionsChange{
+		Author: "admin", Source: SourceAPI, Zone: z2, View: "v-iso",
+		Data: ViewData{Priority: 10, Networks: []string{"10.10.0.0/16"}, RecordGroups: []string{"g-view-pub", "g-view-secret"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetViewOptions(ctx, ViewOptionsChange{
+		Author: "admin", Source: SourceAPI, Zone: z2, View: "v-open",
+		Data: ViewData{Priority: 20, Networks: []string{"10.20.0.0/16"}, RecordGroups: []string{"g-view-pub"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	falseVal := false
+	trueVal := true
+	if _, err := s.DetachRecordGroup(ctx, DetachGroupRequest{
+		Author: "view-editor",
+		Source: SourceAPI,
+		Group:  "g-view-pub",
+		Targets: []GroupTarget{{
+			Zone:                z2,
+			View:                "v-iso",
+			DefaultViewReadable: &falseVal,
+		}},
+		Materialize: true,
+		CanSeeGroup: func(g string) bool { return g == "g-view-pub" },
+	}); err != nil {
+		t.Fatalf("DetachRecordGroup Case 2 (v-iso): %v", err)
+	}
+	if got := directTexts(z2, "v-iso", name("app.iso2.example."), dns.TypeTXT); !slices.Equal(got, []string{`"from-view-pub"`}) {
+		t.Fatalf("Case 2 v-iso app TXT leaked hidden group/@default: got %v", got)
+	}
+	if got := directTexts(z2, "v-iso", name("defown.iso2.example."), dns.TypeTXT); !slices.Equal(got, []string{`"from-view-pub-own"`}) {
+		t.Fatalf("Case 2 v-iso defown TXT leaked @default own/group: got %v", got)
+	}
+	// Must materialize same A and tplhost A without existence oracle from @default or template!
+	if got := directTexts(z2, "v-iso", name("same.iso2.example."), dns.TypeA); !slices.Equal(got, []string{"192.0.2.99"}) {
+		t.Fatalf("Case 2 v-iso same A = %v, want [192.0.2.99] (no @default existence oracle)", got)
+	}
+	if got := directTexts(z2, "v-iso", name("tplhost.iso2.example."), dns.TypeA); !slices.Equal(got, []string{"192.0.2.88"}) {
+		t.Fatalf("Case 2 v-iso tplhost A = %v, want [192.0.2.88] (no template existence oracle)", got)
+	}
+
+	// Case 2B: Named view with DefaultViewReadable = true still filters hidden @default group g-def-secret via CanSeeGroup,
+	// while using readable @default to avoid redundant materialization of identical same A.
+	if _, err := s.DetachRecordGroup(ctx, DetachGroupRequest{
+		Author: "view-editor",
+		Source: SourceAPI,
+		Group:  "g-view-pub",
+		Targets: []GroupTarget{{
+			Zone:                z2,
+			View:                "v-open",
+			DefaultViewReadable: &trueVal,
+		}},
+		Materialize: true,
+		CanSeeGroup: func(g string) bool { return g == "g-view-pub" },
+	}); err != nil {
+		t.Fatalf("DetachRecordGroup Case 2B (v-open): %v", err)
+	}
+	if got := directTexts(z2, "v-open", name("app.iso2.example."), dns.TypeTXT); !slices.Equal(got, []string{`"from-view-pub"`}) {
+		t.Fatalf("Case 2B v-open app TXT leaked hidden @default group: got %v", got)
+	}
+	if _, err := s.Item(ctx, RRsetViewKey(z2, "v-open", name("same.iso2.example."), dns.TypeA)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Case 2B v-open same A err = %v, want ErrNotFound (already served by readable @default)", err)
+	}
+
+	// Case 2C: Fail-closed when CanSeeGroup returns false for the detached group itself.
+	zFC := name("iso-fc.example.")
+	createPrimaryZone(t, s, zFC.String())
+	if _, err := s.AttachRecordGroup(ctx, AttachGroupRequest{Author: "admin", Source: SourceAPI, Group: "g-view-pub", Targets: []GroupTarget{{Zone: zFC}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DetachRecordGroup(ctx, DetachGroupRequest{
+		Author:      "editor",
+		Source:      SourceAPI,
+		Group:       "g-view-pub",
+		Targets:     []GroupTarget{{Zone: zFC}},
+		Materialize: true,
+		CanSeeGroup: func(string) bool { return false },
+	}); err != nil {
+		t.Fatalf("DetachRecordGroup Case 2C: %v", err)
+	}
+	if _, err := s.Item(ctx, RRsetKey(zFC, name("app.iso-fc.example."), dns.TypeTXT)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Case 2C materialized hidden group RRset: err = %v, want ErrNotFound", err)
+	}
+
+	// --- Case 3: Global admin (CanSeeGroup == nil, DefaultViewReadable == nil) preserves full composition behavior. ---
+	z3 := name("iso3.example.")
+	createPrimaryZone(t, s, z3.String())
+	if _, err := s.AttachRecordGroup(ctx, AttachGroupRequest{Author: "admin", Source: SourceAPI, Group: "g-def-secret", Targets: []GroupTarget{{Zone: z3}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetViewOptions(ctx, ViewOptionsChange{
+		Author: "admin", Source: SourceAPI, Zone: z3, View: "v-admin",
+		Data: ViewData{Priority: 10, Networks: []string{"10.30.0.0/16"}, RecordGroups: []string{"g-view-pub", "g-view-secret"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DetachRecordGroup(ctx, DetachGroupRequest{
+		Author:      "admin",
+		Source:      SourceAPI,
+		Group:       "g-view-pub",
+		Targets:     []GroupTarget{{Zone: z3, View: "v-admin"}},
+		Materialize: true,
+	}); err != nil {
+		t.Fatalf("DetachRecordGroup Case 3 (admin): %v", err)
+	}
+	if got := directTexts(z3, "v-admin", name("app.iso3.example."), dns.TypeTXT); !slices.Equal(got, []string{`"from-default-grp"`, `"from-view-pub"`, `"from-view-secret"`}) {
+		t.Fatalf("Case 3 admin v-admin app TXT = %v, want full merged composition", got)
+	}
+}
