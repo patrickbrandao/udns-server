@@ -25,7 +25,7 @@ Copy `.env.example` to `.env` with `0600` permissions and generate the required 
 umask 077
 cp .env.example .env
 {
-  echo "UDNS_SYNC_GROUP_SECRET=$(docker run --rm tmsoftbrasil/udns-server:0.18.0 group secret)"
+  echo "UDNS_SYNC_GROUP_SECRET=$(docker run --rm tmsoftbrasil/udns-server:0.19.0 group secret)"
   echo "UDNS_BACKUP_KEY=$(openssl rand -hex 32)"
 } >> .env
 ```

@@ -3,14 +3,15 @@
 Open source, authoritative-only DNS server in a single Go binary. Every server is independent, accepts changes and
 keeps a synchronized copy of all zones.
 
-> **Status:** `0.18.0` (phases F1–F21 of the [plan](specs/PLAN.md) complete). Multi-master synchronization, multi-algorithm
+> **Status:** `0.19.0` (phases F1–F22 of the [plan](specs/PLAN.md) complete). Multi-master synchronization, multi-algorithm
 > DNSSEC (including on-the-fly RFC 4470 Minimally Covering NSEC for dynamic zones), full private key management
 > (DNSSEC, TSIG, managed TLS/CSR/ACME, and atomic `master.key` rotation), O(1) dynamic `$GENERATE` forward ↔ reverse
 > synthesis, ACME DNS-01, self-ACME HTTPS, source-IP/GeoIP/ECS views, Weighted Round Robin, reusable Record Groups,
 > multi-tenancy and granular per-zone/view/group permissions, DoT/DoH (HTTP/1.1, HTTP/2, HTTP/3)/DoQ, Primary/Secondary
-> zone transfers (AXFR/IXFR/NOTIFY/XoT/XoQ) and Catalog Zones, edge DNS firewall, universal zone import/export, web
-> interface, HTTP API, MCP server, CLI, pure-Go DNSTAP, encrypted backups and production deployment tooling (systemd
-> `Type=notify` and Docker Compose) are implemented.
+> zone transfers (AXFR/IXFR/NOTIFY/XoT/XoQ) and Catalog Zones, edge DNS firewall, universal zone import/export, advanced
+> web/API/MCP navigation (All-mode virtualized pagination, lazy WAI-ARIA Domain Tree, and global RE2 cross-zone search),
+> CLI, pure-Go DNSTAP, encrypted backups and production deployment tooling (systemd `Type=notify` and Docker Compose)
+> are implemented.
 
 ## Features
 
@@ -42,7 +43,11 @@ keeps a synchronized copy of all zones.
 - [Multi-server synchronization](docs/sync.md): full-mesh multi-master replication over TLS 1.3 with shared-secret authentication, hybrid logical clock ordering, zero-downtime secret rotation and rolling upgrades
 - [ACME DNS-01 and DNS UPDATE](docs/acme.md): automated `_acme-challenge` updates via scoped API tokens and RFC 2136 DNS UPDATE with TSIG
 - Server HTTPS/DoT/DoQ certificates by PEM file (auto-reloaded) or built-in ACME (HTTP-01 and TLS-ALPN-01)
-- [HTTP API](docs/api.md) (OpenAPI 3.1 contract, optional Unix domain socket), embedded [web interface](docs/web-interface.md), [MCP server](docs/mcp.md) and [command line](docs/cli.md) (`zone import/export/check/mem/resync/notify`, `completion bash|zsh`, pure-Go `sd_notify`)
+- [HTTP API](docs/api.md) (OpenAPI 3.1 contract with numbered/`All` pagination, lazy `/tree*` domain navigation, global
+  RE2 `/search/records`, and optional Unix domain socket), embedded [web interface](docs/web-interface.md) (virtualized
+  `All` mode, WAI-ARIA Domain Tree, `/` / `Ctrl+K` global search with deep-link highlighting), [MCP server](docs/mcp.md)
+  (51 tools) and [command line](docs/cli.md) (`zone import/export/check/mem/resync/notify/generate`, `group`,
+  `completion bash|zsh`, pure-Go `sd_notify`)
 - [Accounts and access](docs/accounts.md): global `administrator` and zone-scoped `editor` and `viewer` roles, Argon2id passwords, web sessions and scoped API tokens
 - Zone history with dry-run comparison and point-in-time restoration ([Storage](docs/storage.md))
 - [Encrypted backups and restoration](docs/backup.md): daily AES-256-GCM backups locally and to S3-compatible storage, with single-zone and full-group recovery

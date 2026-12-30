@@ -5,8 +5,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-30
+
 ### Added
 
+- **Add F22 `api.max_all_items` configuration key (`internal/config`, `deploy/examples/config.yaml`, `docs/configuration.md`):**
+  added `api.max_all_items` / `UDNS_API_MAX_ALL_ITEMS` (default `10000`, valid range `1..100000`, optional `api:` block
+  preserving backward compatibility `D-0034`) to bound full-list (`per_page=all` / `limit=all`) API and MCP responses
+  (task `145`).
+- **Add F22 zero-baseline-RAM in-memory cross-zone `SearchRecords` and lazy `ZoneTreeBranch` engine (`internal/store`, `docs/storage.md`):**
+  implemented `Store.SearchRecords` (supporting `auto`, `exact`, `substring`, `wildcard`, and linear Go RE2 `regex`
+  with `ErrInvalidRegex`, `name`/`value`/`both` scopes, `direct`/`group`/`generate` attribution without duplicates,
+  O(1) `$GENERATE` synthesis on FQDNs and IPs, on-demand SQLite hydration for disabled/inactive sets, UTF-8 rune query
+  validation `1..255` runes, and pre-count `CanSeeRecord` filtering for `record_rules`, `views_mode: "explicit"`
+  isolation, and `D-0067` redaction) and `Store.ZoneTreeBranch` (lazy right-to-left label hierarchy with cursor
+  pagination, `TotalRRsetCount`, and pre-node `CanSeeRecord` filtering), executing cross-zone searches over 500 zones /
+  50,000 records in 0.2–4.2 ms with zero additional idle memory (tasks `146`, `150`).
 - **Add F22 numbered pagination / `all` mode, lazy `/tree*` domain navigation, global RE2 `/search/records`, 2 MCP tools (`51` total), and OpenAPI contract (`internal/api/`, `internal/mcp/`, `cmd/udns-server/`, `openapi.yaml`, `test/roles/matrix.go`, `web/src/api/`, `docs/api.md`, `docs/mcp.md`):**
   (1) extended `openapi.yaml` to `118` operations and `57` RFC 9457 problem codes (adding `422 invalid_regex` across
   `openapi.yaml`, `internal/api/problem.go`, `internal/mcp/problem.go`, and `web/src/api/problem-codes.json`), added
@@ -16,14 +30,31 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   `GET /zones/{zone}/rrsets`, `GET /record-groups`, and `GET /record-groups/{group}/rrsets`, implemented lazy
   multi-tenant-isolated `GET /tree`, `GET /tree/zone/{zone}`, and `GET /tree/group/{group}`, and implemented global
   cross-zone/cross-group `GET /search/records` (`auto`/`exact`/`substring`/`wildcard`/RE2 `regex`, `name`/`value`/`both`
-  scope, `all`/`direct`/`group`/`generate` source, 2 s timeout, 5,000-match cap, zero-oracle out-of-scope filtering,
-  and `D-0067` rule ID sanitization);
+  scope, `all`/`direct`/`group`/`generate` source, 2 s timeout, 5,000-match cap, pre-count `record_rules`, zero-oracle
+  out-of-scope filtering, and `D-0067` rule ID sanitization);
   (2) expanded the MCP server (`internal/mcp`) to `51` tools (`disabled=35`, `lifecycle=48`, `full=51`) by adding
   `get_domain_tree` and `search_records` and upgrading `list_zones` and `list_records` with `page`/`per_page`/`limit: "all"`
   and `fields: "compact"`, wiring `cfg.API.MaxAllItems` into both `api.API` and `mcp.Server` in `cmd/udns-server/api.go`;
   (3) synchronized `internal/api/openapi.json` and `web/src/api/{contract.ts,problem-codes.json,types.ts,problem.ts,shapes.ts,shapes.test.ts}`,
   expanded `test/roles/matrix.go` to `118/118` operations with live F22 multi-tenant navigation and zero-oracle search
   checks, and updated `docs/api.md` and `docs/mcp.md` (task `147`).
+- **Add F22 Web UI `All`-mode virtualized pagination, lazy WAI-ARIA Domain Tree (`/tree`), global header/page search (`/search`), and deep-link highlighting (`web/`, `docs/web-interface.md`):**
+  added configurable `25`/`50`/`100`/`250`/`500`/`1000`/`All` pagination (`PaginationBar.tsx`, `useListPagination.ts`),
+  dependency-free CSP-safe row virtualization (`VirtualList.tsx`) for `All` mode, allowlisted UI-only `localStorage`
+  preferences (`preferences.ts` + ESLint guard), and URL `?page=&per_page=` sync on Zones (`?fields=compact` +
+  **List | Tree** toggle), Records, Record Groups, and Group Records; added lazy WAI-ARIA `role="tree"` Domain Tree
+  (`/tree`, keyboard navigation, TLDs → zones/subzones → visible views → hosts/records + Record groups, split-pane /
+  360 px breadcrumb, quick filter, abort-safe collapse); added global header search (`/` and `Ctrl+K`/`Cmd+K`) with
+  debounced abort-safe suggestions and `/search` page with deep-link highlighting (`?highlight=<rel>:<type>` on
+  `RecordsPage`/`GroupRecordsPage` and `?rule=<id>&test=<fqdn>` on `GeneratePage`); verified `TestFirstLoadBudget`
+  (`282.2 KB` <= `500 KB` gzip), Vitest (`38/38` files, `86.1%`, 0 WCAG 2.2 AA `axe` violations), and Chrome real-server
+  browser tests (`102` light + `102` dark states, `No problems found.`) (task `148`).
+- **Add F22 E2E `make navigation` suite and update `make mcp` to `51` tools (`test/navigation/`, `test/mcp/`, `scripts/`, `Makefile`, `docs/development.md`, `docs/performance.md`):**
+  registered `navigation` in `CHECK_FULL_STEPS` validating `505` zones / `50,027` records in a hardened `1 CPU / 256 MiB`
+  container (`per_page=all&fields=compact`, `25..1000/all`, `UDNS_API_MAX_ALL_ITEMS=50` truncation, lazy `/tree*`,
+  cross-zone RE2/wildcard/FQDN/value search at `p99 = 10.63 ms <= 150 ms`, `cgroup memory.peak = 183.3 MiB`, full
+  multi-tenant / `views_mode: "explicit"` / `record_rules` / `D-0067` / `acme_only` isolation, and 0 leaks across 48
+  secret canaries), and expanded `make mcp` to `51` tools (`384` role-matrix checks) (task `149`).
 
 ## [0.18.0] - 2026-12-30
 
