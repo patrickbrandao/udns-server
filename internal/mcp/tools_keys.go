@@ -239,6 +239,10 @@ func (s *Server) findZoneAction(r *request, rawZone string, action auth.Action) 
 	if err != nil {
 		return dns.Name{}, notFound()
 	}
+	zone = zone.Lower()
+	if !zone.IsRoot() {
+		r.keyTarget = nameText(zone)
+	}
 	role, err := r.caller.Role(r, zone)
 	if err != nil {
 		return dns.Name{}, err
@@ -531,6 +535,7 @@ func (s *Server) toolManageDNSSEC(r *request, args jsontext.Value) (any, error) 
 	if err := f.done(); err != nil {
 		return nil, err
 	}
+	r.keyAction = "dnssec." + strings.ReplaceAll(string(action), "-", "_")
 
 	zone, err := s.findZoneAction(r, rawZone, auth.ManageDNSSECKeys)
 	if err != nil {
@@ -638,6 +643,10 @@ func (s *Server) toolImportDNSSECKey(r *request, args jsontext.Value) (any, erro
 	}
 	if err := f.done(); err != nil {
 		return nil, err
+	}
+	r.keyMode = mode
+	if mode == "roll_import" {
+		r.keyAction = "dnssec.roll_import"
 	}
 
 	privBuf := []byte(privText)
@@ -777,6 +786,8 @@ func (s *Server) toolExportDNSSECKey(r *request, args jsontext.Value) (any, erro
 	if !isVersion(keyID) {
 		return nil, notFound()
 	}
+	r.keyID = keyID
+	r.keyFormat = string(format)
 	if err := confirmZoneTarget(confirmTarget, zone); err != nil {
 		return nil, err
 	}
@@ -1292,6 +1303,7 @@ func (s *Server) toolUpdateTSIGKey(r *request, args jsontext.Value) (any, error)
 	if !isVersion(keyID) {
 		return nil, notFound()
 	}
+	r.keyID = keyID
 	if err := confirmExactTarget(confirmTarget, keyID); err != nil {
 		return nil, err
 	}
@@ -1391,6 +1403,7 @@ func (s *Server) toolRotateTSIGKey(r *request, args jsontext.Value) (any, error)
 	if !isVersion(keyID) {
 		return nil, notFound()
 	}
+	r.keyID = keyID
 	if err := confirmExactTarget(confirmTarget, keyID); err != nil {
 		return nil, err
 	}
@@ -1500,6 +1513,7 @@ func (s *Server) toolDeleteTSIGKey(r *request, args jsontext.Value) (any, error)
 	if !isVersion(keyID) {
 		return nil, notFound()
 	}
+	r.keyID = keyID
 	if err := confirmExactTarget(confirmTarget, keyID); err != nil {
 		return nil, err
 	}
@@ -1563,10 +1577,12 @@ func (s *Server) toolExportTSIGKey(r *request, args jsontext.Value) (any, error)
 	if err := f.done(); err != nil {
 		return nil, err
 	}
+	r.keyFormat = format
 
 	if !isVersion(keyID) {
 		return nil, notFound()
 	}
+	r.keyID = keyID
 	if err := confirmExactTarget(confirmTarget, keyID); err != nil {
 		return nil, err
 	}
@@ -1911,6 +1927,8 @@ func (s *Server) toolExportTLSKey(r *request, args jsontext.Value) (any, error) 
 	if err := f.done(); err != nil {
 		return nil, err
 	}
+	r.keyTarget = target
+	r.keyFormat = string(format)
 	if err := r.caller.Check(r, auth.Request{Action: auth.ExportTLSKey}); err != nil {
 		return nil, err
 	}

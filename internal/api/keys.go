@@ -808,6 +808,8 @@ func (a *API) exportTLSKey(r *request) (reply, error) {
 	if err := f.done(); err != nil {
 		return reply{}, err
 	}
+	r.keyTarget = target
+	r.keyFormat = string(format)
 	if a.TLSManager == nil {
 		if target == "acme" {
 			return reply{}, cert.ErrACMENotConfigured

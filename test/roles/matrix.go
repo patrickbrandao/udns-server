@@ -1138,7 +1138,7 @@ func (r *runner) setupActors(ctx context.Context) error {
 	return nil
 }
 
-// activeOperations maps every operationId in openapi.yaml (109/109) to a request builder.
+// activeOperations maps every operationId in openapi.yaml (118/118) to a request builder.
 var activeOperations = map[string]opBuilder{
 	"getContract": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
 		return callSpec{path: "/openapi.json"}, nil

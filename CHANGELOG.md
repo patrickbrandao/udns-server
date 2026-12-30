@@ -5,6 +5,23 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+### Security
+
+- **Harden multi-tenant Record Group isolation, `@default` transfer-status gating, private-key failure auditing, and MCP destructive-tool authz ordering (`internal/api/`, `internal/mcp/`, `test/roles/matrix.go`):**
+  (1) wired caller-scoped `CanSeeGroup` (omitted only for unrestricted global administrators) and per-target
+  `DefaultViewReadable` (`CheckView(..., "", auth.Viewer) == nil`) into `DetachRecordGroup` with `materialize: true`
+  in both the HTTP API (`POST /record-groups/{group}/detach`) and MCP (`detach_record_group`), preventing cross-group
+  `merge: true` and unreadable `@default` exfiltration;
+  (2) filtered `impacted_zones[].warnings[]` in `viewGroupBatchResult` across both HTTP API (`PUT /record-groups/{g}/rrsets/...`,
+  `POST /record-groups/{g}/batches`) and MCP (`apply_group_changes`) by `w.SourceGroup == "" || caller.CanSeeGroup(w.SourceGroup)`;
+  (3) enforced `@default` view `Viewer` access (`403 view_access_denied` when `@default == none`) in
+  `GET /zones/{zone}/transfer-status` and updated the `activeOperations` comment in `test/roles/matrix.go` to `(118/118)`;
+  (4) recorded `TypeSecurity` (`level=warn`) and persistent `audit_log` events (`result=denied` / `result=error`) on
+  authorization denials and handler failures across all private-key lifecycle and export operations in both HTTP API
+  and MCP without logging any secret material, passphrases, PEMs, or tokens (`specs/020 §6.4`);
+  (5) reordered MCP `delete_record_group` and `delete_zone` to enforce authorization and anti-oracle resource visibility
+  before validating `version`, `confirm`/`confirm_zone`, or `writes_stopped` (task `153`).
+
 ## [0.19.0] - 2026-12-30
 
 ### Added

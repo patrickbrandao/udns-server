@@ -446,6 +446,9 @@ func parseTransferConfigJSON(raw []byte) (*store.ZoneTransferConfig, error) {
 }
 
 func (a *API) getZoneTransferStatus(r *request) (reply, error) {
+	if err := r.caller.CheckView(r, r.zone, "", auth.Viewer); err != nil {
+		return reply{}, err
+	}
 	zi, ok := a.Store.ZoneInfo(store.ZoneKey(r.zone))
 	if !ok {
 		return reply{}, notFound()

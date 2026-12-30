@@ -1838,6 +1838,14 @@ func (s *Server) keyToolAllowedByPolicy(r *request, policy keyPolicy) bool {
 }
 
 func (s *Server) runTool(r *request, spec toolSpec, args jsontext.Value) (any, error) {
+	out, err := s.execTool(r, spec, args)
+	if err != nil {
+		s.auditKeyFailure(r, spec, problemOf(err, spec.write))
+	}
+	return out, err
+}
+
+func (s *Server) execTool(r *request, spec toolSpec, args jsontext.Value) (any, error) {
 	if r.identity.ACMEOnly && !spec.acmeAllowed {
 		return nil, newProblem("credential_not_accepted", "A token restricted to ACME challenges does not do this.")
 	}

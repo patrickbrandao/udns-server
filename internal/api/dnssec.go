@@ -401,6 +401,10 @@ func (a *API) importDNSSECKey(r *request) (reply, error) {
 	if err := f.done(); err != nil {
 		return reply{}, err
 	}
+	r.keyMode = mode
+	if mode == "roll_import" {
+		r.keyAction = "dnssec.roll_import"
+	}
 
 	privBuf := []byte(privText)
 	defer clear(privBuf)
@@ -529,6 +533,8 @@ func (a *API) exportDNSSECKey(r *request) (reply, error) {
 	if err := f.done(); err != nil {
 		return reply{}, err
 	}
+	r.keyID = keyID
+	r.keyFormat = string(format)
 
 	if err := r.caller.Check(r, auth.Request{Action: auth.ExportDNSSECKey, Zone: r.zone}); err != nil {
 		return reply{}, err

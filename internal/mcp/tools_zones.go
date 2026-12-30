@@ -915,13 +915,6 @@ func (s *Server) toolDeleteZone(r *request, args jsontext.Value) (any, error) {
 		return nil, err
 	}
 
-	if !hasVersion || rawVersion == "" {
-		return nil, newProblem("version_required", "Send the version that you read from get_zone.")
-	}
-	if !isVersion(rawVersion) {
-		return nil, invalid("invalid_request", fieldFinding("version", "Must be a version, as it was read."))
-	}
-
 	checkDeleteRole := func(ctx context.Context) error {
 		if err := r.caller.Check(ctx, auth.Request{Action: auth.ManageServer}); errors.Is(err, auth.ErrForbidden) {
 			isTA, taErr := r.caller.IsAnyTenantAdmin(ctx)
@@ -946,17 +939,22 @@ func (s *Server) toolDeleteZone(r *request, args jsontext.Value) (any, error) {
 	if err != nil || zone.IsRoot() {
 		return nil, notFound()
 	}
-	confirm, err := dns.ParseName(confirmZone)
-	if !hasConfirm || confirmZone == "" || err != nil || confirm.IsRoot() || !confirm.Equal(zone) {
-		return nil, invalid("invalid_request", fieldFinding("confirm_zone", "Must match the exact zone name to confirm deletion."))
-	}
-
 	zone = zone.Lower()
 	if err := r.caller.Check(r, auth.Request{Action: auth.ManageZone, Zone: zone}); err != nil {
 		return nil, err
 	}
 	if _, err := s.Store.Item(r, store.ZoneKey(zone)); err != nil {
 		return nil, err
+	}
+	if !hasVersion || rawVersion == "" {
+		return nil, newProblem("version_required", "Send the version that you read from get_zone.")
+	}
+	if !isVersion(rawVersion) {
+		return nil, invalid("invalid_request", fieldFinding("version", "Must be a version, as it was read."))
+	}
+	confirm, err := dns.ParseName(confirmZone)
+	if !hasConfirm || confirmZone == "" || err != nil || confirm.IsRoot() || !confirm.Equal(zone) {
+		return nil, invalid("invalid_request", fieldFinding("confirm_zone", "Must match the exact zone name to confirm deletion."))
 	}
 	if err := s.checkWritesStopped(); err != nil {
 		return nil, err

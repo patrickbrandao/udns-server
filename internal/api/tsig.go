@@ -485,6 +485,9 @@ func (a *API) createTSIGKey(r *request) (reply, error) {
 	if hasSecret {
 		secretText = f.text("secret", maxTSIGSecretB64Len)
 	}
+	if hasBindConf || hasSecret {
+		r.keyAction = "tsig_key.import"
+	}
 	if hasBindConf && hasSecret {
 		f.fail("bind_conf", "Cannot be combined with secret.")
 	}
@@ -878,6 +881,8 @@ func (a *API) exportTSIGKey(r *request) (reply, error) {
 	if err := f.done(); err != nil {
 		return reply{}, err
 	}
+	r.keyID = id
+	r.keyFormat = format
 	if err := r.caller.Check(r, auth.Request{Action: auth.ExportTSIGKey, Zone: r.zone}); err != nil {
 		return reply{}, err
 	}

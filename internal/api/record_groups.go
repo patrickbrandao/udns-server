@@ -873,7 +873,17 @@ func (a *API) viewGroupBatchResult(r *request, group string, br store.GroupBatch
 	impactLimit := min(len(rawImpacts), maxFindings)
 	impacts := make([]groupZoneImpactView, 0, impactLimit)
 	for _, imp := range rawImpacts[:impactLimit] {
-		warns := toGroupWarnings(imp.Zone, imp.Warnings)
+		rawWarns := imp.Warnings
+		if r != nil && r.caller != nil && len(rawWarns) > 0 {
+			visWarns := make([]dns.CompositionWarning, 0, len(rawWarns))
+			for _, w := range rawWarns {
+				if w.SourceGroup == "" || r.caller.CanSeeGroup(r, w.SourceGroup) {
+					visWarns = append(visWarns, w)
+				}
+			}
+			rawWarns = visWarns
+		}
+		warns := toGroupWarnings(imp.Zone, rawWarns)
 		if warns == nil {
 			warns = []groupWarningView{}
 		}
@@ -1401,6 +1411,16 @@ func (a *API) detachRecordGroup(r *request) (reply, error) {
 	canEditTarget := func(k store.Key) error {
 		return r.caller.Check(r, auth.Request{Action: auth.ManageGroupsBinding, Zone: k.Zone, View: k.View})
 	}
+	for i := range targets {
+		if targets[i].View != "" {
+			defReadable := r.caller.CheckView(r, targets[i].Zone, "", auth.Viewer) == nil
+			targets[i].DefaultViewReadable = &defReadable
+		}
+	}
+	var canSeeGroup func(string) bool
+	if r.caller.Check(r, auth.Request{Action: auth.ReadSystemKeys}) != nil {
+		canSeeGroup = func(g string) bool { return r.caller.CanSeeGroup(r, g) }
+	}
 	by := r.caller.Edit()
 	result, err := a.Store.DetachRecordGroup(r, store.DetachGroupRequest{
 		Author:        by.Author,
@@ -1410,6 +1430,7 @@ func (a *API) detachRecordGroup(r *request) (reply, error) {
 		Materialize:   materialize,
 		Allowed:       allowed,
 		CanEditTarget: canEditTarget,
+		CanSeeGroup:   canSeeGroup,
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrInvalidInput) {

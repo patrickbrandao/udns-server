@@ -5,12 +5,15 @@ import (
 	"errors"
 	"net/http"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
 	"github.com/patrickbrandao/udns-server/internal/config"
+	"github.com/patrickbrandao/udns-server/internal/dns"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
+	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
 const (
@@ -263,6 +266,9 @@ func (r *request) credentialLabel() string {
 // keySecurityAudit records both a security log entry and a persistent audit_log entry for any
 // private-key lifecycle or export event without ever logging secret material or passphrases (specs/020 §6).
 func (a *API) keySecurityAudit(r *request, msg, category, action, target, result string, fields []ulog.Field, detailParts []string) {
+	if r != nil {
+		r.keyAudited = true
+	}
 	cred := r.credentialLabel()
 	secFields := make([]ulog.Field, 0, len(fields)+4)
 	secFields = append(secFields,
@@ -289,6 +295,132 @@ func (a *API) keySecurityAudit(r *request, msg, category, action, target, result
 	parts = append(parts, detailParts...)
 	parts = append(parts, "result="+result)
 	a.audit(r, action, target, joinSpace(parts))
+}
+
+func keyFailureResult(code string) string {
+	switch code {
+	case "forbidden", "reauth_required", "credential_not_accepted", "forged_request", "password_change_required", "view_access_denied":
+		return "denied"
+	default:
+		return "error"
+	}
+}
+
+func safeZoneAuditTarget(r *request) string {
+	if !r.zone.IsRoot() {
+		return nameText(r.zone)
+	}
+	if len(r.params) > 0 {
+		if z, err := dns.ParseName(r.params[0]); err == nil && !z.IsRoot() {
+			return nameText(z)
+		}
+	}
+	return ""
+}
+
+func routeKeyAuditMeta(r *request) (category, action, target, opLabel string, ok bool) {
+	t := r.route
+	if t == nil {
+		return "", "", "", "", false
+	}
+	switch {
+	case t.method == http.MethodPost && t.path == "/zones/{zone}/dnssec/{action}":
+		act := "dnssec.manage"
+		if len(r.params) > 1 {
+			if _, valid := dnssecActions[store.DNSSECAction(r.params[1])]; valid {
+				act = "dnssec." + strings.ReplaceAll(r.params[1], "-", "_")
+			}
+		}
+		return "dnssec", act, safeZoneAuditTarget(r), "DNSSEC operation", true
+	case t.method == http.MethodPost && t.path == "/zones/{zone}/dnssec/keys/import":
+		return "dnssec", "dnssec.import", safeZoneAuditTarget(r), "DNSSEC private key import", true
+	case t.method == http.MethodPost && t.path == "/zones/{zone}/dnssec/keys/{key}/export":
+		return "dnssec", "dnssec.export", safeZoneAuditTarget(r), "DNSSEC private key export", true
+	case t.method == http.MethodPost && t.path == "/zones/{zone}/tsig-keys":
+		return "tsig", "tsig_key.create", safeZoneAuditTarget(r), "TSIG key operation", true
+	case t.method == http.MethodPut && t.path == "/zones/{zone}/tsig-keys/{key}":
+		return "tsig", "tsig_key.update", safeZoneAuditTarget(r), "TSIG key update", true
+	case t.method == http.MethodDelete && t.path == "/zones/{zone}/tsig-keys/{key}":
+		return "tsig", "tsig_key.delete", safeZoneAuditTarget(r), "TSIG key deletion", true
+	case t.method == http.MethodPost && t.path == "/zones/{zone}/tsig-keys/{key}/rotate":
+		return "tsig", "tsig_key.rotate", safeZoneAuditTarget(r), "TSIG key rotation", true
+	case t.method == http.MethodPost && t.path == "/zones/{zone}/tsig-keys/{key}/export":
+		return "tsig", "tsig_key.export", safeZoneAuditTarget(r), "TSIG key export", true
+	case t.method == http.MethodPut && t.path == "/keys/tls/certificate":
+		return "tls", "tls.install", "server-tls", "TLS certificate installation", true
+	case t.method == http.MethodPost && t.path == "/keys/tls/csr":
+		return "tls", "tls.generate_csr", "server-tls", "TLS CSR generation", true
+	case t.method == http.MethodDelete && t.path == "/keys/tls/csr":
+		return "tls", "tls.cancel_csr", "server-tls", "TLS CSR cancellation", true
+	case t.method == http.MethodPost && t.path == "/keys/tls/export":
+		return "tls", "tls.export", "server-tls", "TLS private key export", true
+	case t.method == http.MethodPost && t.path == "/keys/tls/acme/renew":
+		return "tls", "tls.acme_renew", "acme", "ACME certificate renewal", true
+	case t.method == http.MethodPost && t.path == "/keys/tls/acme/roll-account-key":
+		return "tls", "tls.acme_roll_account_key", "acme", "ACME account key roll", true
+	case t.method == http.MethodPost && t.path == "/keys/system/generate-secret":
+		return "system", "system.generate_secret", "operational-secret", "Operational secret generation", true
+	case t.method == http.MethodPost && t.path == "/keys/system/rotate-master-key":
+		return "system", "system.rotate_master_key", "master.key", "Master key rotation", true
+	default:
+		return "", "", "", "", false
+	}
+}
+
+// auditKeyFailure records a TypeSecurity warning and persistent audit_log entry whenever an
+// authenticated private-key lifecycle or export request is refused or fails (specs/020 §6.4).
+// It inspects only validated route/problem metadata and never logs secret material or passphrases.
+func (a *API) auditKeyFailure(r *request, p *problem) {
+	if r == nil || r.caller == nil || r.route == nil || r.keyAudited || p == nil {
+		return
+	}
+	if p.code == "rate_limited" || p.code == "overloaded" {
+		return
+	}
+	category, action, target, opLabel, ok := routeKeyAuditMeta(r)
+	if !ok {
+		return
+	}
+	if r.keyAction != "" {
+		action = r.keyAction
+	}
+	if r.keyTarget != "" {
+		target = r.keyTarget
+	}
+	result := keyFailureResult(p.code)
+	msg := opLabel + " failed"
+	if result == "denied" {
+		msg = opLabel + " refused"
+	}
+
+	fields := make([]ulog.Field, 0, 5)
+	details := make([]string, 0, 5)
+	if category == "dnssec" || category == "tsig" {
+		zoneName := safeZoneAuditTarget(r)
+		if zoneName != "" {
+			fields = append(fields, ulog.String("zone", zoneName))
+		}
+	}
+	keyID := r.keyID
+	if keyID == "" && (category == "dnssec" || category == "tsig") && len(r.params) > 1 && isVersion(r.params[1]) {
+		keyID = r.params[1]
+	}
+	if keyID != "" {
+		fields = append(fields, ulog.String("id", keyID))
+		details = append(details, "id="+keyID)
+	}
+	if r.keyMode != "" {
+		fields = append(fields, ulog.String("mode", r.keyMode))
+		details = append(details, "mode="+r.keyMode)
+	}
+	if r.keyFormat != "" {
+		fields = append(fields, ulog.String("format", r.keyFormat))
+		details = append(details, "format="+r.keyFormat)
+	}
+	fields = append(fields, ulog.String("code", p.code))
+	details = append(details, "code="+p.code)
+
+	a.keySecurityAudit(r, msg, category, action, target, result, fields, details)
 }
 
 func joinSpace(parts []string) string {

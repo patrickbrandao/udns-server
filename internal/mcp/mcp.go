@@ -250,6 +250,16 @@ type request struct {
 	toolErrStatus int    // HTTP status equivalent of the failed MCP call for log severity
 	toolErrCause  error  // underlying cause of an internal MCP error for logging
 	rateDone      func() // releases the active-request slot once response + logging finish
+
+	// keyAudited and optional safe key audit metadata ensure every private-key lifecycle or export
+	// MCP tool call emits exactly one keySecurityAudit event (including refusals and failures)
+	// without ever reading or logging secret material or passphrases (specs/020 §6.4).
+	keyAudited bool
+	keyAction  string
+	keyTarget  string
+	keyID      string
+	keyFormat  string
+	keyMode    string
 }
 
 type httpReply struct {
@@ -655,6 +665,9 @@ func (s *Server) audit(r *request, action, target, detail string) {
 // keySecurityAudit records both a security log entry and a persistent audit_log entry for any
 // MCP private-key lifecycle or export event without ever logging secret material or passphrases (specs/020 §6).
 func (s *Server) keySecurityAudit(r *request, msg, category, action, target, result string, fields []ulog.Field, detailParts []string) {
+	if r != nil {
+		r.keyAudited = true
+	}
 	secFields := make([]ulog.Field, 0, len(fields)+4)
 	secFields = append(secFields,
 		ulog.String("credential", "mcp"),
@@ -680,6 +693,103 @@ func (s *Server) keySecurityAudit(r *request, msg, category, action, target, res
 	parts = append(parts, detailParts...)
 	parts = append(parts, "result="+result)
 	s.audit(r, action, target, strings.Join(parts, " "))
+}
+
+func keyFailureResult(code string) string {
+	switch code {
+	case "forbidden", "reauth_required", "credential_not_accepted", "forged_request", "password_change_required", "view_access_denied":
+		return "denied"
+	default:
+		return "error"
+	}
+}
+
+func toolKeyAuditMeta(toolName string) (category, action, target, opLabel string, ok bool) {
+	switch toolName {
+	case "manage_dnssec":
+		return "dnssec", "dnssec.manage", "", "DNSSEC operation", true
+	case "import_dnssec_key":
+		return "dnssec", "dnssec.import", "", "DNSSEC private key import", true
+	case "export_dnssec_key":
+		return "dnssec", "dnssec.export", "", "DNSSEC private key export", true
+	case "create_tsig_key":
+		return "tsig", "tsig_key.create", "", "TSIG key creation", true
+	case "import_tsig_key":
+		return "tsig", "tsig_key.import", "", "TSIG key import", true
+	case "update_tsig_key":
+		return "tsig", "tsig_key.update", "", "TSIG key update", true
+	case "rotate_tsig_key":
+		return "tsig", "tsig_key.rotate", "", "TSIG key rotation", true
+	case "delete_tsig_key":
+		return "tsig", "tsig_key.delete", "", "TSIG key deletion", true
+	case "export_tsig_key":
+		return "tsig", "tsig_key.export", "", "TSIG key export", true
+	case "install_tls_certificate":
+		return "tls", "tls.install", "server-tls", "TLS certificate installation", true
+	case "generate_tls_csr":
+		return "tls", "tls.generate_csr", "server-tls", "TLS CSR generation", true
+	case "export_tls_key":
+		return "tls", "tls.export", "server-tls", "TLS private key export", true
+	case "renew_acme_certificate":
+		return "tls", "tls.acme_renew", "acme", "ACME certificate renewal", true
+	case "roll_acme_account_key":
+		return "tls", "tls.acme_roll_account_key", "acme", "ACME account key roll", true
+	case "generate_secret":
+		return "system", "system.generate_secret", "operational-secret", "Operational secret generation", true
+	case "rotate_master_key":
+		return "system", "system.rotate_master_key", "master.key", "Master key rotation", true
+	default:
+		return "", "", "", "", false
+	}
+}
+
+// auditKeyFailure records a TypeSecurity warning and persistent audit_log entry whenever an
+// authenticated MCP private-key lifecycle or export tool call is refused or fails (specs/020 §6.4).
+// It inspects only validated tool/problem metadata and never logs secret material or passphrases.
+func (s *Server) auditKeyFailure(r *request, spec toolSpec, p *problem) {
+	if r == nil || r.caller == nil || r.keyAudited || p == nil {
+		return
+	}
+	if spec.keyPolicy != keyPolicyLifecycle && spec.keyPolicy != keyPolicyExport {
+		return
+	}
+	category, action, target, opLabel, ok := toolKeyAuditMeta(spec.def.Name)
+	if !ok {
+		return
+	}
+	if r.keyAction != "" {
+		action = r.keyAction
+	}
+	if r.keyTarget != "" {
+		target = r.keyTarget
+	}
+	result := keyFailureResult(p.code)
+	msg := opLabel + " failed"
+	if result == "denied" {
+		msg = opLabel + " refused"
+	}
+
+	fields := make([]ulog.Field, 0, 5)
+	details := make([]string, 0, 5)
+	if (category == "dnssec" || category == "tsig") && target != "" {
+		fields = append(fields, ulog.String("zone", target))
+	}
+	if r.keyID != "" {
+		fields = append(fields, ulog.String("id", r.keyID))
+		details = append(details, "id="+r.keyID)
+	}
+	if r.keyMode != "" {
+		fields = append(fields, ulog.String("mode", r.keyMode))
+		details = append(details, "mode="+r.keyMode)
+	}
+	if r.keyFormat != "" {
+		fields = append(fields, ulog.String("format", r.keyFormat))
+		details = append(details, "format="+r.keyFormat)
+	}
+	fields = append(fields, ulog.String("code", p.code))
+	details = append(details, "code="+p.code)
+
+	s.keySecurityAudit(r, msg, category, action, target, result, fields, details)
 }
 
 func accessMethod(method string) string {

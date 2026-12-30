@@ -178,6 +178,16 @@ type request struct {
 	// ServeHTTP finishes writing the response and recording debug logs.
 	rateDone func()
 	bodyFree func()
+
+	// keyAudited and optional safe key audit metadata ensure every private-key lifecycle or export
+	// request emits exactly one keySecurityAudit event (including refusals and failures) without
+	// ever reading or logging secret material or passphrases (specs/020 §6.4).
+	keyAudited bool
+	keyAction  string
+	keyTarget  string
+	keyID      string
+	keyFormat  string
+	keyMode    string
 }
 
 func (r *request) release() {
@@ -276,6 +286,7 @@ func (a *API) ServeHTTP(w http.ResponseWriter, h *http.Request) {
 		if _, ok := bearerOf(h); ok && p.code == "authentication_required" {
 			p.code, p.detail = "invalid_token", "The token is not valid."
 		}
+		a.auditKeyFailure(r, p) //nolint:contextcheck // a request is a context itself
 	}
 	status, data := a.write(w, r, answer, p)
 	if isSensitiveDebugRoute(r) {

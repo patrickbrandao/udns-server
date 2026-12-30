@@ -552,25 +552,31 @@ func (s *Server) toolDeleteRecordGroup(r *request, args jsontext.Value) (any, er
 	if err := f.done(); err != nil {
 		return nil, err
 	}
+	if !dns.ValidRecordGroupName(name) {
+		return nil, notFound()
+	}
+	if err := r.caller.Check(r, auth.Request{Action: auth.ReadRecordGroup, Group: name}); err != nil {
+		return nil, err
+	}
+	if _, ok := s.Store.RecordGroup(name); !ok {
+		return nil, notFound()
+	}
+	allowed := func(ctx context.Context) error {
+		return r.caller.Check(ctx, auth.Request{Action: auth.ManageRecordGroup, Group: name})
+	}
+	if err := allowed(r); err != nil {
+		return nil, err
+	}
 	if !hasVersion || rawVersion == "" {
 		return nil, newProblem("version_required", "Send the version that you read from get_record_group.")
 	}
 	if !isVersion(rawVersion) {
 		return nil, invalid("invalid_request", fieldFinding("version", "Must be a version, as it was read."))
 	}
-	if !dns.ValidRecordGroupName(name) {
-		return nil, notFound()
-	}
 	if !hasConfirm || confirm == "" || confirm != name {
 		return nil, invalid("invalid_request", fieldFinding("confirm", "Must match the exact record group name to confirm deletion."))
 	}
 	if err := s.checkWritesStopped(); err != nil {
-		return nil, err
-	}
-	allowed := func(ctx context.Context) error {
-		return r.caller.Check(ctx, auth.Request{Action: auth.ManageRecordGroup, Group: name})
-	}
-	if err := allowed(r); err != nil {
 		return nil, err
 	}
 	by := r.caller.Edit()
@@ -865,7 +871,17 @@ func (s *Server) viewGroupBatchResult(r *request, group string, br store.GroupBa
 	impactLimit := min(len(rawImpacts), maxFindings)
 	impacts := make([]groupZoneImpactView, 0, impactLimit)
 	for _, imp := range rawImpacts[:impactLimit] {
-		warns := toGroupWarnings(imp.Zone, imp.Warnings)
+		rawWarns := imp.Warnings
+		if r != nil && r.caller != nil && len(rawWarns) > 0 {
+			visWarns := make([]dns.CompositionWarning, 0, len(rawWarns))
+			for _, w := range rawWarns {
+				if w.SourceGroup == "" || r.caller.CanSeeGroup(r, w.SourceGroup) {
+					visWarns = append(visWarns, w)
+				}
+			}
+			rawWarns = visWarns
+		}
+		warns := toGroupWarnings(imp.Zone, rawWarns)
 		if warns == nil {
 			warns = []groupWarningView{}
 		}
@@ -1249,6 +1265,16 @@ func (s *Server) toolDetachRecordGroup(r *request, args jsontext.Value) (any, er
 	canEditTarget := func(k store.Key) error {
 		return r.caller.Check(r, auth.Request{Action: auth.ManageGroupsBinding, Zone: k.Zone, View: k.View})
 	}
+	for i := range targets {
+		if targets[i].View != "" {
+			defReadable := r.caller.CheckView(r, targets[i].Zone, "", auth.Viewer) == nil
+			targets[i].DefaultViewReadable = &defReadable
+		}
+	}
+	var canSeeGroup func(string) bool
+	if r.caller.Check(r, auth.Request{Action: auth.ReadSystemKeys}) != nil {
+		canSeeGroup = func(g string) bool { return r.caller.CanSeeGroup(r, g) }
+	}
 	by := r.caller.Edit()
 	result, err := s.Store.DetachRecordGroup(r, store.DetachGroupRequest{
 		Author:        by.Author,
@@ -1258,6 +1284,7 @@ func (s *Server) toolDetachRecordGroup(r *request, args jsontext.Value) (any, er
 		Materialize:   materialize,
 		Allowed:       allowed,
 		CanEditTarget: canEditTarget,
+		CanSeeGroup:   canSeeGroup,
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrInvalidInput) {
