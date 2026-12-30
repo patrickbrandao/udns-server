@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
 )
@@ -2661,5 +2662,799 @@ func TestNavigationReviewRegressions(t *testing.T) {
 	})
 	if err != nil || resR7.TotalCount != 1 || !resR7.Items[0].ExactMatch {
 		t.Fatalf("Regression 7 padded query = %+v, %v", resR7, err)
+	}
+}
+
+func TestZoneTreeBranchCanSeeRecordAndTotalRRsetCount(t *testing.T) {
+	s, err := Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	// Record group attached to isolated named view.
+	createTestGroup(t, s, "t150-vg", RecordGroupData{}, []GroupRRsetEdit{
+		{Owner: "vg-allow", Type: dns.TypeA, TTL: 300, Records: []string{"198.51.100.10"}},
+		{Owner: "vg-deny", Type: dns.TypeA, TTL: 300, Records: []string{"198.51.100.11"}},
+	})
+
+	// Primary zone with apex, allowed/denied subdomains, disabled sets, and superseded inactive sets.
+	mustCommitNav(t, s, newZone("t150.example.",
+		rr("t150.example.", "@", dns.TypeA, "192.0.2.1"),
+		rr("t150.example.", "www", dns.TypeA, "192.0.2.2"),
+		rr("t150.example.", "www", dns.TypeAAAA, "2001:db8::2"),
+		rr("t150.example.", "secret", dns.TypeA, "192.0.2.3"),
+		rr("t150.example.", "deep.hidden", dns.TypeA, "192.0.2.4"),
+		rr("t150.example.", "mix.branch", dns.TypeA, "192.0.2.5"),
+		rr("t150.example.", "mix.branch", dns.TypeTXT, `"hidden-txt"`),
+		rr("t150.example.", "onlybad.branch", dns.TypeA, "192.0.2.6"),
+		rrWithMeta("t150.example.", "dis-allow", dns.TypeA, RRsetMeta{Disabled: true}, "192.0.2.7"),
+		rrWithMeta("t150.example.", "dis-deny", dns.TypeA, RRsetMeta{Disabled: true}, "192.0.2.8"),
+		rr("t150.example.", "inact-allow", dns.TypeA, "192.0.2.9"),
+		rr("t150.example.", "inact-deny", dns.TypeA, "192.0.2.10"),
+	)...)
+
+	// Create inactive A RRsets via concurrent CNAME wins (non-disabled inactive entries in zc.marked).
+	zCopy := s.copies.Load().zones[ZoneKey(name("t150.example."))]
+	inactTime := time.Now().UTC().Add(2 * time.Second)
+	inactVer := Version{Time: milliseconds(inactTime), Server: s.ServerID() ^ 7}
+	cnAllow, _ := dns.ParseRRset(name("inact-allow.t150.example."), dns.TypeCNAME, 300, []string{"t.t150.example."}, name("t150.example."))
+	cnDeny, _ := dns.ParseRRset(name("inact-deny.t150.example."), dns.TypeCNAME, 300, []string{"t.t150.example."}, name("t150.example."))
+	if _, err := s.Apply(t.Context(), Batch{
+		BatchInfo: BatchInfo{Origin: inactVer.Server, Seq: 1, Version: inactVer, Time: inactTime, Author: "peer", Source: SourceAPI},
+		Changes: []Change{
+			{Key: RRsetKey(name("t150.example."), name("inact-allow.t150.example."), dns.TypeCNAME), Op: OpPut, Value: Value{RRset: &cnAllow}, Created: Creations{Zone: zCopy.head.created}},
+			{Key: RRsetKey(name("t150.example."), name("inact-deny.t150.example."), dns.TypeCNAME), Op: OpPut, Value: Value{RRset: &cnDeny}, Created: Creations{Zone: zCopy.head.created}},
+		},
+	}); err != nil {
+		t.Fatalf("Apply inactive sets: %v", err)
+	}
+
+	// Named view with own records + attached group.
+	createTestView(t, s, "t150.example.", "iso", ViewData{
+		Priority:     1,
+		Networks:     []string{"10.0.0.0/8"},
+		RecordGroups: []string{"t150-vg"},
+	})
+	mustCommitNav(t, s,
+		viewRR("t150.example.", "iso", "v-allow", dns.TypeA, "10.0.0.1"),
+		viewRR("t150.example.", "iso", "v-deny", dns.TypeA, "10.0.0.2"),
+	)
+
+	// 1. Restrict strictly to www.t150.example. A: zero forbidden nodes, zero inflated counts.
+	onlyWWWA := func(zone dns.Name, view string, owner dns.Name, typ dns.Type) (bool, error) {
+		return zone.Equal(name("t150.example.")) && view == "" && owner.Equal(name("www.t150.example.")) && typ == dns.TypeA, nil
+	}
+	res1, err := s.ZoneTreeBranch(t.Context(), ZoneTreeRequest{
+		Zone:                name("t150.example."),
+		Depth:               3,
+		DefaultViewReadable: true,
+		IncludeInherited:    true,
+		IncludeDisabled:     true,
+		CanSeeRecord:        onlyWWWA,
+	})
+	if err != nil {
+		t.Fatalf("ZoneTreeBranch onlyWWWA: %v", err)
+	}
+	if res1.TotalChildren != 1 || res1.TotalRRsetCount != 1 || len(res1.Children) != 1 {
+		t.Fatalf("onlyWWWA counts = TotalChildren:%d TotalRRsetCount:%d len:%d (%+v)",
+			res1.TotalChildren, res1.TotalRRsetCount, len(res1.Children), res1.Children)
+	}
+	wwwNode := res1.Children[0]
+	if wwwNode.Label != "www" || wwwNode.RRsetCount != 1 || wwwNode.OwnRRsetCount != 1 ||
+		wwwNode.GroupRRsetCount != 0 || wwwNode.ChildCount != 0 || wwwNode.HasChildren ||
+		len(wwwNode.Records) != 1 || wwwNode.Records[0].Type != dns.TypeA {
+		t.Fatalf("onlyWWWA wwwNode = %+v", wwwNode)
+	}
+
+	// 2. Mixed allowed records (active + nested branch + disabled + inactive), checking exact counts
+	//    on ancestors and TotalRRsetCount even under pagination Limit=1.
+	allowedSet := map[SetID]bool{
+		{Name: name("www.t150.example."), Type: dns.TypeA}:         true,
+		{Name: name("mix.branch.t150.example."), Type: dns.TypeA}:  true,
+		{Name: name("dis-allow.t150.example."), Type: dns.TypeA}:   true,
+		{Name: name("inact-allow.t150.example."), Type: dns.TypeA}: true,
+	}
+	canSeeMixed := func(_ dns.Name, _ string, owner dns.Name, typ dns.Type) (bool, error) {
+		return allowedSet[SetID{Name: owner.Lower(), Type: typ}], nil
+	}
+	res2, err := s.ZoneTreeBranch(t.Context(), ZoneTreeRequest{
+		Zone:                name("t150.example."),
+		Depth:               2,
+		DefaultViewReadable: true,
+		IncludeInherited:    true,
+		IncludeDisabled:     true,
+		CanSeeRecord:        canSeeMixed,
+	})
+	if err != nil {
+		t.Fatalf("ZoneTreeBranch mixed: %v", err)
+	}
+	if res2.TotalChildren != 4 || res2.TotalRRsetCount != 4 {
+		t.Fatalf("mixed counts = TotalChildren:%d TotalRRsetCount:%d", res2.TotalChildren, res2.TotalRRsetCount)
+	}
+	for _, ch := range res2.Children {
+		switch ch.Label {
+		case "branch":
+			if ch.ChildCount != 1 || !ch.HasChildren || ch.RRsetCount != 1 || ch.OwnRRsetCount != 1 ||
+				len(ch.Children) != 1 || ch.Children[0].Label != "mix" || ch.Children[0].RRsetCount != 1 ||
+				len(ch.Children[0].Records) != 1 || ch.Children[0].Records[0].Type != dns.TypeA {
+				t.Fatalf("mixed branch node leaked forbidden sibling/type: %+v", ch)
+			}
+		case "dis-allow", "inact-allow", "www":
+			if ch.RRsetCount != 1 || ch.OwnRRsetCount != 1 {
+				t.Fatalf("mixed node %s counts = %+v", ch.Label, ch)
+			}
+		default:
+			t.Fatalf("unexpected leaked child %q: %+v", ch.Label, ch)
+		}
+	}
+
+	// Pagination Limit=1 still reports exact unfiltered-by-page TotalRRsetCount=4 and TotalChildren=4.
+	res2Page, err := s.ZoneTreeBranch(t.Context(), ZoneTreeRequest{
+		Zone:                name("t150.example."),
+		Limit:               1,
+		DefaultViewReadable: true,
+		IncludeInherited:    true,
+		IncludeDisabled:     true,
+		CanSeeRecord:        canSeeMixed,
+	})
+	if err != nil || res2Page.TotalChildren != 4 || res2Page.TotalRRsetCount != 4 || len(res2Page.Children) != 1 || res2Page.NextCursor != "branch" {
+		t.Fatalf("mixed paginated Limit=1 = %+v, %v", res2Page, err)
+	}
+
+	// IncludeDisabled=false excludes dis-allow and keeps active + non-disabled inactive (3 visible).
+	res2NoDis, err := s.ZoneTreeBranch(t.Context(), ZoneTreeRequest{
+		Zone:                name("t150.example."),
+		Depth:               2,
+		DefaultViewReadable: true,
+		IncludeInherited:    true,
+		IncludeDisabled:     false,
+		CanSeeRecord:        canSeeMixed,
+	})
+	if err != nil || res2NoDis.TotalChildren != 3 || res2NoDis.TotalRRsetCount != 3 {
+		t.Fatalf("mixed IncludeDisabled=false = TotalChildren:%d TotalRRsetCount:%d, err=%v",
+			res2NoDis.TotalChildren, res2NoDis.TotalRRsetCount, err)
+	}
+
+	// 3. Prefix="@" skips non-apex owners before invoking CanSeeRecord.
+	resApex, err := s.ZoneTreeBranch(t.Context(), ZoneTreeRequest{
+		Zone:                name("t150.example."),
+		Prefix:              "@",
+		DefaultViewReadable: true,
+		IncludeInherited:    true,
+		IncludeDisabled:     true,
+		CanSeeRecord: func(_ dns.Name, _ string, owner dns.Name, typ dns.Type) (bool, error) {
+			if !owner.Equal(name("t150.example.")) {
+				return false, fmt.Errorf("unexpected CanSeeRecord call for non-apex %s", owner)
+			}
+			return typ == dns.TypeA, nil
+		},
+	})
+	if err != nil || resApex.TotalRRsetCount != 1 || len(resApex.Records) != 1 || resApex.Records[0].Type != dns.TypeA {
+		t.Fatalf("Prefix=@ CanSeeRecord = %+v, %v", resApex, err)
+	}
+
+	// 4. Isolated named view: IncludeInherited=false (own only) vs IncludeInherited=true (own + view group).
+	canSeeView := func(_ dns.Name, view string, owner dns.Name, typ dns.Type) (bool, error) {
+		if view != "iso" {
+			return false, fmt.Errorf("expected view iso, got %q", view)
+		}
+		return (owner.Equal(name("v-allow.t150.example.")) || owner.Equal(name("vg-allow.t150.example."))) && typ == dns.TypeA, nil
+	}
+	resIsoOwn, err := s.ZoneTreeBranch(t.Context(), ZoneTreeRequest{
+		Zone:                name("t150.example."),
+		View:                "iso",
+		DefaultViewReadable: false,
+		IncludeInherited:    false,
+		CanSeeRecord:        canSeeView,
+	})
+	if err != nil || resIsoOwn.TotalChildren != 1 || resIsoOwn.TotalRRsetCount != 1 || resIsoOwn.Children[0].Label != "v-allow" {
+		t.Fatalf("iso own CanSeeRecord = %+v, %v", resIsoOwn, err)
+	}
+	resIsoGrp, err := s.ZoneTreeBranch(t.Context(), ZoneTreeRequest{
+		Zone:                name("t150.example."),
+		View:                "iso",
+		DefaultViewReadable: false,
+		IncludeInherited:    true,
+		CanSeeRecord:        canSeeView,
+	})
+	if err != nil || resIsoGrp.TotalChildren != 2 || resIsoGrp.TotalRRsetCount != 2 {
+		t.Fatalf("iso own+group CanSeeRecord = %+v, %v", resIsoGrp, err)
+	}
+
+	// 5. Verify decrementOwn also decrements root.rrsetCount for TotalRRsetCount consistency.
+	rootB := &treeBucket{rrsetCount: 2, ownCount: 2}
+	childB := &treeBucket{parent: rootB, rrsetCount: 1, ownCount: 1}
+	childB.decrementOwn()
+	if childB.rrsetCount != 0 || rootB.rrsetCount != 1 {
+		t.Fatalf("decrementOwn root propagation: child=%d root=%d", childB.rrsetCount, rootB.rrsetCount)
+	}
+
+	// 6. Error propagation from CanSeeRecord across every ZoneTreeBranch path.
+	errBoom := errors.New("record rule eval failure")
+	errCases := []struct {
+		name string
+		req  ZoneTreeRequest
+	}{
+		{
+			name: "default-active",
+			req: ZoneTreeRequest{
+				Zone: name("t150.example."), DefaultViewReadable: true, IncludeInherited: true,
+				CanSeeRecord: func(_ dns.Name, _ string, owner dns.Name, _ dns.Type) (bool, error) {
+					if owner.Equal(name("www.t150.example.")) {
+						return false, errBoom
+					}
+					return true, nil
+				},
+			},
+		},
+		{
+			name: "view-own-only",
+			req: ZoneTreeRequest{
+				Zone: name("t150.example."), View: "iso", DefaultViewReadable: false, IncludeInherited: false,
+				CanSeeRecord: func(_ dns.Name, _ string, owner dns.Name, _ dns.Type) (bool, error) {
+					if owner.Equal(name("v-allow.t150.example.")) {
+						return false, errBoom
+					}
+					return true, nil
+				},
+			},
+		},
+		{
+			name: "view-isolated-own",
+			req: ZoneTreeRequest{
+				Zone: name("t150.example."), View: "iso", DefaultViewReadable: false, IncludeInherited: true,
+				CanSeeRecord: func(_ dns.Name, _ string, owner dns.Name, _ dns.Type) (bool, error) {
+					if owner.Equal(name("v-deny.t150.example.")) {
+						return false, errBoom
+					}
+					return true, nil
+				},
+			},
+		},
+		{
+			name: "view-isolated-group",
+			req: ZoneTreeRequest{
+				Zone: name("t150.example."), View: "iso", DefaultViewReadable: false, IncludeInherited: true,
+				CanSeeRecord: func(_ dns.Name, _ string, owner dns.Name, _ dns.Type) (bool, error) {
+					if owner.Equal(name("vg-allow.t150.example.")) {
+						return false, errBoom
+					}
+					return true, nil
+				},
+			},
+		},
+		{
+			name: "disabled-set",
+			req: ZoneTreeRequest{
+				Zone: name("t150.example."), DefaultViewReadable: true, IncludeInherited: true, IncludeDisabled: true,
+				CanSeeRecord: func(_ dns.Name, _ string, owner dns.Name, _ dns.Type) (bool, error) {
+					if owner.Equal(name("dis-allow.t150.example.")) {
+						return false, errBoom
+					}
+					return true, nil
+				},
+			},
+		},
+		{
+			name: "inactive-set",
+			req: ZoneTreeRequest{
+				Zone: name("t150.example."), DefaultViewReadable: true, IncludeInherited: true, IncludeDisabled: false,
+				CanSeeRecord: func(_ dns.Name, _ string, owner dns.Name, typ dns.Type) (bool, error) {
+					if owner.Equal(name("inact-allow.t150.example.")) && typ == dns.TypeA {
+						return false, errBoom
+					}
+					return true, nil
+				},
+			},
+		},
+	}
+	for _, tc := range errCases {
+		if _, err := s.ZoneTreeBranch(t.Context(), tc.req); !errors.Is(err, errBoom) {
+			t.Fatalf("ZoneTreeBranch error propagation [%s]: got %v, want %v", tc.name, err, errBoom)
+		}
+	}
+}
+
+func TestSearchRecordsCanSeeRecordPreCountAndErrors(t *testing.T) {
+	s, err := Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	// Hidden group merged onto direct RRsets to exercise attr.needSQLiteOwn paths.
+	createTestGroup(t, s, "t150-hidden-grp", RecordGroupData{}, []GroupRRsetEdit{
+		{Owner: "merge-allow", Type: dns.TypeA, TTL: 300, Records: []string{"198.51.101.1"}, Meta: &GroupRRsetMetaPatch{SetMerge: true, Merge: true}},
+		{Owner: "merge-deny", Type: dns.TypeA, TTL: 300, Records: []string{"198.51.101.2"}, Meta: &GroupRRsetMetaPatch{SetMerge: true, Merge: true}},
+	})
+	createTestGroup(t, s, "t150-iso-grp", RecordGroupData{}, []GroupRRsetEdit{
+		{Owner: "isogrp-allow", Type: dns.TypeA, TTL: 300, Records: []string{"10.20.0.1"}},
+		{Owner: "isogrp-deny", Type: dns.TypeA, TTL: 300, Records: []string{"10.20.0.2"}},
+	})
+
+	// Zone aaa-sr.example.: 10 forbidden active records sorted BEFORE 2 visible active records,
+	// plus forbidden records AFTER them, plus disabled, inactive, needSQLiteOwn, and $GENERATE.
+	z1Changes := newZone("aaa-sr.example.",
+		rr("aaa-sr.example.", "v01", dns.TypeA, "192.0.2.21"),
+		rr("aaa-sr.example.", "v02", dns.TypeA, "192.0.2.22"),
+		rrWithMeta("aaa-sr.example.", "dis-allow", dns.TypeA, RRsetMeta{Disabled: true}, "192.0.2.31"),
+		rrWithMeta("aaa-sr.example.", "dis-deny", dns.TypeA, RRsetMeta{Disabled: true}, "192.0.2.32"),
+		rr("aaa-sr.example.", "inact-allow", dns.TypeA, "192.0.2.33"),
+		rr("aaa-sr.example.", "inact-deny", dns.TypeA, "192.0.2.34"),
+		rr("aaa-sr.example.", "merge-allow", dns.TypeA, "192.0.2.41"),
+		rr("aaa-sr.example.", "merge-deny", dns.TypeA, "192.0.2.42"),
+	)
+	z1Changes[0].Value = Value{Data: EncodeZoneData(ZoneData{RecordGroups: []string{"t150-hidden-grp"}})}
+	for i := range 10 {
+		z1Changes = append(z1Changes,
+			rr("aaa-sr.example.", fmt.Sprintf("a%02d-hidden", i), dns.TypeA, fmt.Sprintf("192.0.2.%d", 100+i)),
+			rr("aaa-sr.example.", fmt.Sprintf("z%02d-hidden", i), dns.TypeA, fmt.Sprintf("192.0.2.%d", 120+i)),
+		)
+	}
+	mustCommitNav(t, s, z1Changes...)
+
+	// Supersede inact-allow and inact-deny A RRsets with CNAME so A becomes inactive in zc.marked.
+	z1Copy := s.copies.Load().zones[ZoneKey(name("aaa-sr.example."))]
+	inactTime := time.Now().UTC().Add(2 * time.Second)
+	inactVer := Version{Time: milliseconds(inactTime), Server: s.ServerID() ^ 9}
+	cn1, _ := dns.ParseRRset(name("inact-allow.aaa-sr.example."), dns.TypeCNAME, 300, []string{"t.aaa-sr.example."}, name("aaa-sr.example."))
+	cn2, _ := dns.ParseRRset(name("inact-deny.aaa-sr.example."), dns.TypeCNAME, 300, []string{"t.aaa-sr.example."}, name("aaa-sr.example."))
+	if _, err := s.Apply(t.Context(), Batch{
+		BatchInfo: BatchInfo{Origin: inactVer.Server, Seq: 1, Version: inactVer, Time: inactTime, Author: "peer", Source: SourceAPI},
+		Changes: []Change{
+			{Key: RRsetKey(name("aaa-sr.example."), name("inact-allow.aaa-sr.example."), dns.TypeCNAME), Op: OpPut, Value: Value{RRset: &cn1}, Created: Creations{Zone: z1Copy.head.created}},
+			{Key: RRsetKey(name("aaa-sr.example."), name("inact-deny.aaa-sr.example."), dns.TypeCNAME), Op: OpPut, Value: Value{RRset: &cn2}, Created: Creations{Zone: z1Copy.head.created}},
+		},
+	}); err != nil {
+		t.Fatalf("Apply inactive sets in aaa-sr.example: %v", err)
+	}
+
+	// $GENERATE rule on aaa-sr.example.
+	if _, _, err := s.CreateGenerateRule(t.Context(), name("aaa-sr.example."), "", GenerateRule{
+		ID: "sr-gen", Priority: 1, Mode: dns.GenerateModeRange,
+		Start: 1, Stop: 10, Step: 1, LHS: "gen-$", TTL: 300, Type: "A", RHS: "198.51.100.$",
+	}, GenerateWriteMeta{Author: "admin", Source: SourceAPI}); err != nil {
+		t.Fatalf("CreateGenerateRule sr-gen: %v", err)
+	}
+
+	// Named view iso (DefaultViewReadable: false) on aaa-sr.example.
+	createTestView(t, s, "aaa-sr.example.", "iso", ViewData{
+		Priority:     1,
+		Networks:     []string{"10.20.0.0/16"},
+		RecordGroups: []string{"t150-iso-grp"},
+	})
+	mustCommitNav(t, s,
+		viewRR("aaa-sr.example.", "iso", "v-allow", dns.TypeA, "10.20.1.1"),
+		viewRR("aaa-sr.example.", "iso", "v-deny", dns.TypeA, "10.20.1.2"),
+	)
+
+	// Second zone zzz-sr.example. to test collectMissingExactMatches under real truncation.
+	z2Changes := newZone("zzz-sr.example.",
+		rr("zzz-sr.example.", "target-active", dns.TypeA, "192.0.2.201"),
+		rr("zzz-sr.example.", "merge-allow", dns.TypeA, "192.0.2.202"),
+		rrWithMeta("zzz-sr.example.", "target-dis", dns.TypeA, RRsetMeta{Disabled: true}, "192.0.2.203"),
+		rr("zzz-sr.example.", "target-inact", dns.TypeA, "192.0.2.204"),
+	)
+	z2Changes[0].Value = Value{Data: EncodeZoneData(ZoneData{RecordGroups: []string{"t150-hidden-grp"}})}
+	mustCommitNav(t, s, z2Changes...)
+	// Create 3 visible substring matches in aaa-sr.example. for each exact target to force truncation before zzz-sr.example.
+	for i := range 3 {
+		for _, tok := range []string{"target-active", "merge-allow", "target-dis", "target-inact", "gen-7"} {
+			mustCommitNav(t, s, rr("aaa-sr.example.", fmt.Sprintf("p%d.%s.zzz-sr.example", i, tok), dns.TypeA, "192.0.2.250"))
+		}
+	}
+	z2Copy := s.copies.Load().zones[ZoneKey(name("zzz-sr.example."))]
+	inact2Ver := Version{Time: milliseconds(inactTime.Add(time.Second)), Server: s.ServerID() ^ 11}
+	cnTarget, _ := dns.ParseRRset(name("target-inact.zzz-sr.example."), dns.TypeCNAME, 300, []string{"t.zzz-sr.example."}, name("zzz-sr.example."))
+	if _, err := s.Apply(t.Context(), Batch{
+		BatchInfo: BatchInfo{Origin: inact2Ver.Server, Seq: 1, Version: inact2Ver, Time: inactTime.Add(time.Second), Author: "peer", Source: SourceAPI},
+		Changes: []Change{
+			{Key: RRsetKey(name("zzz-sr.example."), name("target-inact.zzz-sr.example."), dns.TypeCNAME), Op: OpPut, Value: Value{RRset: &cnTarget}, Created: Creations{Zone: z2Copy.head.created}},
+		},
+	}); err != nil {
+		t.Fatalf("Apply target-inact: %v", err)
+	}
+	if _, _, err := s.CreateGenerateRule(t.Context(), name("zzz-sr.example."), "", GenerateRule{
+		ID: "zzz-gen", Priority: 1, Mode: dns.GenerateModeRange,
+		Start: 1, Stop: 10, Step: 1, LHS: "gen-$", TTL: 300, Type: "A", RHS: "198.51.105.$",
+	}, GenerateWriteMeta{Author: "admin", Source: SourceAPI}); err != nil {
+		t.Fatalf("CreateGenerateRule zzz-gen: %v", err)
+	}
+
+	z1Scope := []SearchZoneScope{{Zone: name("aaa-sr.example."), DefaultViewReadable: true}}
+	bothScopes := []SearchZoneScope{
+		{Zone: name("aaa-sr.example."), DefaultViewReadable: true},
+		{Zone: name("zzz-sr.example."), DefaultViewReadable: true},
+	}
+
+	// 1. Pre-count filtering: 10 forbidden records before + 10 forbidden records after 2 visible records.
+	//    With MaxResults=3 AND MaxResults=2, both visible records are returned with Truncated=false!
+	onlyV01V02 := func(_ dns.Name, _ string, owner dns.Name, typ dns.Type) (bool, error) {
+		return typ == dns.TypeA && (owner.Equal(name("v01.aaa-sr.example.")) || owner.Equal(name("v02.aaa-sr.example."))), nil
+	}
+	for _, maxRes := range []int{3, 2} {
+		res, err := s.SearchRecords(t.Context(), SearchRecordsRequest{
+			Query:           "aaa-sr.example",
+			Type:            dns.TypeA,
+			IncludeDisabled: true,
+			MaxResults:      maxRes,
+			Zones:           z1Scope,
+			CanSeeRecord:    onlyV01V02,
+		})
+		if err != nil {
+			t.Fatalf("pre-count MaxResults=%d: %v", maxRes, err)
+		}
+		if res.Truncated || res.TotalCount != 2 || len(res.Items) != 2 ||
+			!res.Items[0].FQDN.Equal(name("v01.aaa-sr.example.")) ||
+			!res.Items[1].FQDN.Equal(name("v02.aaa-sr.example.")) {
+			t.Fatalf("pre-count MaxResults=%d leaked truncation oracle or wrong items: %+v", maxRes, res)
+		}
+	}
+
+	// MaxResults=1 with 2 visible records DOES legitimately set Truncated=true.
+	resRealTrunc, err := s.SearchRecords(t.Context(), SearchRecordsRequest{
+		Query:        "aaa-sr.example",
+		Type:         dns.TypeA,
+		MaxResults:   1,
+		Zones:        z1Scope,
+		CanSeeRecord: onlyV01V02,
+	})
+	if err != nil || !resRealTrunc.Truncated || resRealTrunc.TotalCount != 1 {
+		t.Fatalf("real truncation MaxResults=1 = %+v, %v", resRealTrunc, err)
+	}
+
+	// 2. Disabled, inactive, and needSQLiteOwn pre-count filtering.
+	hideHiddenGrp := func(g string) bool { return g != "t150-hidden-grp" }
+	allowThree := func(_ dns.Name, _ string, owner dns.Name, typ dns.Type) (bool, error) {
+		return typ == dns.TypeA && (owner.Equal(name("dis-allow.aaa-sr.example.")) ||
+			owner.Equal(name("inact-allow.aaa-sr.example.")) ||
+			owner.Equal(name("merge-allow.aaa-sr.example."))), nil
+	}
+	resSide, err := s.SearchRecords(t.Context(), SearchRecordsRequest{
+		Query:           "aaa-sr.example",
+		Type:            dns.TypeA,
+		IncludeDisabled: true,
+		MaxResults:      3,
+		Zones:           z1Scope,
+		CanSeeGroup:     hideHiddenGrp,
+		CanSeeRecord:    allowThree,
+	})
+	if err != nil || resSide.Truncated || resSide.TotalCount != 3 {
+		t.Fatalf("side+needSQLiteOwn CanSeeRecord = %+v, %v", resSide, err)
+	}
+
+	// 3. $GENERATE filtering by FQDN and by IP.
+	allowGen4 := func(_ dns.Name, _ string, owner dns.Name, typ dns.Type) (bool, error) {
+		return owner.Equal(name("gen-4.aaa-sr.example.")) && typ == dns.TypeA, nil
+	}
+	if res, err := s.SearchRecords(t.Context(), SearchRecordsRequest{
+		Query: "gen-3.aaa-sr.example", Zones: z1Scope, CanSeeRecord: allowGen4,
+	}); err != nil || res.TotalCount != 0 {
+		t.Fatalf("$GENERATE FQDN forbidden leaked: %+v, %v", res, err)
+	}
+	if res, err := s.SearchRecords(t.Context(), SearchRecordsRequest{
+		Query: "gen-4.aaa-sr.example", Zones: z1Scope, CanSeeRecord: allowGen4,
+	}); err != nil || res.TotalCount != 1 || res.Items[0].Origin != SearchOriginGenerate {
+		t.Fatalf("$GENERATE FQDN allowed = %+v, %v", res, err)
+	}
+	if res, err := s.SearchRecords(t.Context(), SearchRecordsRequest{
+		Query: "198.51.100.3", Scope: SearchScopeValue, Zones: z1Scope, CanSeeRecord: allowGen4,
+	}); err != nil || res.TotalCount != 0 {
+		t.Fatalf("$GENERATE IP forbidden leaked: %+v, %v", res, err)
+	}
+	if res, err := s.SearchRecords(t.Context(), SearchRecordsRequest{
+		Query: "198.51.100.4", Scope: SearchScopeValue, Zones: z1Scope, CanSeeRecord: allowGen4,
+	}); err != nil || res.TotalCount != 1 || res.Items[0].Origin != SearchOriginGenerate {
+		t.Fatalf("$GENERATE IP allowed = %+v, %v", res, err)
+	}
+
+	// 4. Isolated view (!DefaultViewReadable) filtering via CanSeeRecord.
+	resIso, err := s.SearchRecords(t.Context(), SearchRecordsRequest{
+		Query: "aaa-sr.example",
+		Zones: []SearchZoneScope{{Zone: name("aaa-sr.example."), View: "iso", DefaultViewReadable: false}},
+		CanSeeRecord: func(_ dns.Name, view string, owner dns.Name, _ dns.Type) (bool, error) {
+			return view == "iso" && (owner.Equal(name("v-allow.aaa-sr.example.")) || owner.Equal(name("isogrp-allow.aaa-sr.example."))), nil
+		},
+	})
+	if err != nil || resIso.TotalCount != 2 {
+		t.Fatalf("isolated view CanSeeRecord = %+v, %v", resIso, err)
+	}
+
+	// 5. collectMissingExactMatches respects CanSeeRecord (forbids hidden exact matches; surfaces visible ones).
+	exactCases := []struct {
+		name      string
+		query     string
+		exactFQDN dns.Name
+		hideGrp   func(string) bool
+	}{
+		{"active", "target-active.zzz-sr.example", name("target-active.zzz-sr.example."), nil},
+		{"needSQLiteOwn", "merge-allow.zzz-sr.example", name("merge-allow.zzz-sr.example."), hideHiddenGrp},
+		{"disabled", "target-dis.zzz-sr.example", name("target-dis.zzz-sr.example."), nil},
+		{"inactive", "target-inact.zzz-sr.example", name("target-inact.zzz-sr.example."), nil},
+		{"generate", "gen-7.zzz-sr.example", name("gen-7.zzz-sr.example."), nil},
+	}
+	for _, tc := range exactCases {
+		// Forbid exact match in zzz-sr.example while allowing the prefix matches in aaa-sr.example.
+		resDeny, err := s.SearchRecords(t.Context(), SearchRecordsRequest{
+			Query:           tc.query,
+			Type:            dns.TypeA,
+			IncludeDisabled: true,
+			MaxResults:      2,
+			Zones:           bothScopes,
+			CanSeeGroup:     tc.hideGrp,
+			CanSeeRecord: func(_ dns.Name, _ string, owner dns.Name, _ dns.Type) (bool, error) {
+				return !owner.Equal(tc.exactFQDN), nil
+			},
+		})
+		if err != nil || !resDeny.Truncated || len(resDeny.Items) != 2 {
+			t.Fatalf("collectMissingExactMatches [%s] deny = %+v, %v", tc.name, resDeny, err)
+		}
+		for _, it := range resDeny.Items {
+			if it.FQDN.Equal(tc.exactFQDN) {
+				t.Fatalf("collectMissingExactMatches [%s] leaked forbidden exact match: %+v", tc.name, it)
+			}
+		}
+
+		// Allow exact match -> surfaced at index 0.
+		resAllow, err := s.SearchRecords(t.Context(), SearchRecordsRequest{
+			Query:           tc.query,
+			Type:            dns.TypeA,
+			IncludeDisabled: true,
+			MaxResults:      2,
+			Zones:           bothScopes,
+			CanSeeGroup:     tc.hideGrp,
+			CanSeeRecord: func(_ dns.Name, _ string, _ dns.Name, _ dns.Type) (bool, error) {
+				return true, nil
+			},
+		})
+		if err != nil || !resAllow.Truncated || len(resAllow.Items) != 2 ||
+			!resAllow.Items[0].ExactMatch || !resAllow.Items[0].FQDN.Equal(tc.exactFQDN) {
+			t.Fatalf("collectMissingExactMatches [%s] allow = %+v, %v", tc.name, resAllow, err)
+		}
+	}
+
+	// 6. Error propagation across EVERY SearchRecords path.
+	errBoom := errors.New("search record rule failure")
+	errCases := []struct {
+		name string
+		req  SearchRecordsRequest
+	}{
+		{
+			name: "active-scan",
+			req: SearchRecordsRequest{
+				Query: "aaa-sr.example", Zones: z1Scope,
+				CanSeeRecord: func(_ dns.Name, _ string, owner dns.Name, _ dns.Type) (bool, error) {
+					if owner.Equal(name("v01.aaa-sr.example.")) {
+						return false, errBoom
+					}
+					return true, nil
+				},
+			},
+		},
+		{
+			name: "exact-fast-path",
+			req: SearchRecordsRequest{
+				Query: "v01.aaa-sr.example", MatchMode: SearchMatchExact, Zones: z1Scope,
+				CanSeeRecord: func(_ dns.Name, _ string, _ dns.Name, _ dns.Type) (bool, error) {
+					return false, errBoom
+				},
+			},
+		},
+		{
+			name: "isolated-own",
+			req: SearchRecordsRequest{
+				Query: "aaa-sr.example",
+				Zones: []SearchZoneScope{{Zone: name("aaa-sr.example."), View: "iso", DefaultViewReadable: false}},
+				CanSeeRecord: func(_ dns.Name, _ string, owner dns.Name, _ dns.Type) (bool, error) {
+					if owner.Equal(name("v-allow.aaa-sr.example.")) {
+						return false, errBoom
+					}
+					return true, nil
+				},
+			},
+		},
+		{
+			name: "isolated-group",
+			req: SearchRecordsRequest{
+				Query: "aaa-sr.example",
+				Zones: []SearchZoneScope{{Zone: name("aaa-sr.example."), View: "iso", DefaultViewReadable: false}},
+				CanSeeRecord: func(_ dns.Name, _ string, owner dns.Name, _ dns.Type) (bool, error) {
+					if owner.Equal(name("isogrp-allow.aaa-sr.example.")) {
+						return false, errBoom
+					}
+					return true, nil
+				},
+			},
+		},
+		{
+			name: "needSQLiteOwn",
+			req: SearchRecordsRequest{
+				Query: "merge-allow.aaa-sr.example", Zones: z1Scope, CanSeeGroup: hideHiddenGrp,
+				CanSeeRecord: func(_ dns.Name, _ string, owner dns.Name, _ dns.Type) (bool, error) {
+					if owner.Equal(name("merge-allow.aaa-sr.example.")) {
+						return false, errBoom
+					}
+					return true, nil
+				},
+			},
+		},
+		{
+			name: "disabled-side",
+			req: SearchRecordsRequest{
+				Query: "dis-allow.aaa-sr.example", IncludeDisabled: true, Zones: z1Scope,
+				CanSeeRecord: func(_ dns.Name, _ string, owner dns.Name, _ dns.Type) (bool, error) {
+					if owner.Equal(name("dis-allow.aaa-sr.example.")) {
+						return false, errBoom
+					}
+					return true, nil
+				},
+			},
+		},
+		{
+			name: "inactive-side",
+			req: SearchRecordsRequest{
+				Query: "inact-allow.aaa-sr.example", Type: dns.TypeA, Zones: z1Scope,
+				CanSeeRecord: func(_ dns.Name, _ string, owner dns.Name, typ dns.Type) (bool, error) {
+					if owner.Equal(name("inact-allow.aaa-sr.example.")) && typ == dns.TypeA {
+						return false, errBoom
+					}
+					return true, nil
+				},
+			},
+		},
+		{
+			name: "generate-fqdn",
+			req: SearchRecordsRequest{
+				Query: "gen-4.aaa-sr.example", Zones: z1Scope,
+				CanSeeRecord: func(_ dns.Name, _ string, owner dns.Name, _ dns.Type) (bool, error) {
+					if owner.Equal(name("gen-4.aaa-sr.example.")) {
+						return false, errBoom
+					}
+					return true, nil
+				},
+			},
+		},
+		{
+			name: "generate-ip",
+			req: SearchRecordsRequest{
+				Query: "198.51.100.4", Scope: SearchScopeValue, Zones: z1Scope,
+				CanSeeRecord: func(_ dns.Name, _ string, owner dns.Name, _ dns.Type) (bool, error) {
+					if owner.Equal(name("gen-4.aaa-sr.example.")) {
+						return false, errBoom
+					}
+					return true, nil
+				},
+			},
+		},
+		{
+			name: "missing-exact-active",
+			req: SearchRecordsRequest{
+				Query: "target-active.zzz-sr.example", Type: dns.TypeA, MaxResults: 2, Zones: bothScopes,
+				CanSeeRecord: func(_ dns.Name, _ string, owner dns.Name, _ dns.Type) (bool, error) {
+					if owner.Equal(name("target-active.zzz-sr.example.")) {
+						return false, errBoom
+					}
+					return true, nil
+				},
+			},
+		},
+		{
+			name: "missing-exact-needSQLiteOwn",
+			req: SearchRecordsRequest{
+				Query: "merge-allow.zzz-sr.example", Type: dns.TypeA, MaxResults: 2, Zones: bothScopes, CanSeeGroup: hideHiddenGrp,
+				CanSeeRecord: func(_ dns.Name, _ string, owner dns.Name, _ dns.Type) (bool, error) {
+					if owner.Equal(name("merge-allow.zzz-sr.example.")) {
+						return false, errBoom
+					}
+					return true, nil
+				},
+			},
+		},
+		{
+			name: "missing-exact-disabled",
+			req: SearchRecordsRequest{
+				Query: "target-dis.zzz-sr.example", Type: dns.TypeA, IncludeDisabled: true, MaxResults: 2, Zones: bothScopes,
+				CanSeeRecord: func(_ dns.Name, _ string, owner dns.Name, _ dns.Type) (bool, error) {
+					if owner.Equal(name("target-dis.zzz-sr.example.")) {
+						return false, errBoom
+					}
+					return true, nil
+				},
+			},
+		},
+		{
+			name: "missing-exact-inactive",
+			req: SearchRecordsRequest{
+				Query: "target-inact.zzz-sr.example", Type: dns.TypeA, MaxResults: 2, Zones: bothScopes,
+				CanSeeRecord: func(_ dns.Name, _ string, owner dns.Name, _ dns.Type) (bool, error) {
+					if owner.Equal(name("target-inact.zzz-sr.example.")) {
+						return false, errBoom
+					}
+					return true, nil
+				},
+			},
+		},
+		{
+			name: "missing-exact-generate",
+			req: SearchRecordsRequest{
+				Query: "gen-7.zzz-sr.example", Type: dns.TypeA, MaxResults: 2, Zones: bothScopes,
+				CanSeeRecord: func(_ dns.Name, _ string, owner dns.Name, _ dns.Type) (bool, error) {
+					if owner.Equal(name("gen-7.zzz-sr.example.")) {
+						return false, errBoom
+					}
+					return true, nil
+				},
+			},
+		},
+	}
+	for _, tc := range errCases {
+		if _, err := s.SearchRecords(t.Context(), tc.req); !errors.Is(err, errBoom) {
+			t.Fatalf("SearchRecords error propagation [%s]: got %v, want %v", tc.name, err, errBoom)
+		}
+	}
+}
+
+func TestSearchRecordsUTF8RuneQueryLimit(t *testing.T) {
+	s, err := Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	// Store a group TXT record containing 200 multibyte UTF-8 runes (split into two <=255B TXT strings
+	// so DNS TXT wire encoding is valid, while the formatted record text contains 200+ runes > 255 bytes).
+	utf8Chunk := strings.Repeat("é", 100)
+	utf8Val200 := `"` + utf8Chunk + `" "` + utf8Chunk + `"`
+	if len(utf8Val200) <= MaxSearchQueryLen || utf8.RuneCountInString(utf8Val200) > MaxSearchQueryLen {
+		t.Fatalf("unexpected UTF-8 query dimensions: bytes=%d runes=%d", len(utf8Val200), utf8.RuneCountInString(utf8Val200))
+	}
+	createTestGroup(t, s, "utf8-grp", RecordGroupData{}, []GroupRRsetEdit{
+		{Owner: "note", Type: dns.TypeTXT, TTL: 300, Records: []string{utf8Val200}},
+	})
+
+	// 200 multibyte runes (400 bytes > 255 bytes) MUST be accepted and match the group TXT value.
+	res, err := s.SearchRecords(t.Context(), SearchRecordsRequest{
+		Query:                   utf8Val200,
+		Scope:                   SearchScopeValue,
+		IncludeGroupDefinitions: true,
+		Groups:                  []string{"utf8-grp"},
+	})
+	if err != nil {
+		t.Fatalf("200-rune UTF-8 query rejected: %v", err)
+	}
+	if res.TotalCount != 1 || res.Items[0].Kind != SearchKindGroupRecord || res.Items[0].SourceGroup != "utf8-grp" {
+		t.Fatalf("200-rune UTF-8 query result = %+v", res)
+	}
+
+	// Exact upper bounds: 255 2-byte runes (510 bytes) and 255 4-byte runes (1020 bytes) MUST succeed.
+	for _, tc := range []struct {
+		name string
+		q    string
+		mode SearchMatchMode
+	}{
+		{"255-ascii", strings.Repeat("a", MaxSearchQueryLen), SearchMatchAuto},
+		{"255-2byte-runes", strings.Repeat("é", MaxSearchQueryLen), SearchMatchSubstring},
+		{"255-4byte-runes", strings.Repeat("🔥", MaxSearchQueryLen), SearchMatchSubstring},
+		{"200-utf8-wildcard", "*" + strings.Repeat("é", 198) + "*", SearchMatchAuto},
+		{"200-utf8-regex", "/" + strings.Repeat("é", 198) + "/", SearchMatchAuto},
+	} {
+		if _, err := compileSearchMatcher(tc.q, tc.mode, SearchScopeValue); err != nil {
+			t.Fatalf("compileSearchMatcher(%s) unexpected error: %v", tc.name, err)
+		}
+	}
+
+	// Over-limit queries (> 255 runes or > 1020 bytes) MUST fail with ErrInvalidInput.
+	for _, tc := range []struct {
+		name string
+		q    string
+	}{
+		{"256-ascii", strings.Repeat("a", MaxSearchQueryLen+1)},
+		{"256-2byte-runes", strings.Repeat("é", MaxSearchQueryLen+1)},
+		{"256-4byte-runes", strings.Repeat("🔥", MaxSearchQueryLen+1)},
+	} {
+		if _, err := s.SearchRecords(t.Context(), SearchRecordsRequest{Query: tc.q}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("SearchRecords(%s) error = %v, want ErrInvalidInput", tc.name, err)
+		}
 	}
 }

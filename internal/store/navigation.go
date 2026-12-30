@@ -109,6 +109,11 @@ type SearchRecordsRequest struct {
 	Groups         []string
 	CanSeeGroup    func(group string) bool
 	CanSeeZoneView func(zone dns.Name, view string) bool
+	// CanSeeRecord optionally enforces fine-grained record-level authorization (specs/022
+	// record_rules) before items are emitted or counted against MaxResults/Truncated.
+	// When nil, all records within the authorized (zone, view) scope are visible.
+	// Any non-nil error aborts SearchRecords immediately.
+	CanSeeRecord func(zone dns.Name, view string, owner dns.Name, typ dns.Type) (bool, error)
 }
 
 // SearchRecordMatch is one matching zone RRset, group definition RRset, or O(1) synthesized
@@ -154,6 +159,11 @@ type ZoneTreeRequest struct {
 	Limit               int    // 1..MaxZoneTreeLimit (default 100)
 	Cursor              string // canonical label key of last returned child
 	CanSeeGroup         func(group string) bool
+	// CanSeeRecord optionally enforces fine-grained record-level authorization (specs/022
+	// record_rules) before creating tree nodes or incrementing any node, ancestor, or total
+	// counters. When nil, all records within the authorized (zone, view) are visible.
+	// Any non-nil error aborts ZoneTreeBranch immediately.
+	CanSeeRecord func(zone dns.Name, view string, owner dns.Name, typ dns.Type) (bool, error)
 }
 
 // TreeRRsetSummary describes one RRset attached directly to a ZoneTreeNode.
@@ -192,6 +202,7 @@ type ZoneTreeResult struct {
 	Prefix            string             `json:"prefix,omitempty"`
 	Disabled          bool               `json:"disabled,omitempty"`
 	TotalChildren     int                `json:"total_children"`
+	TotalRRsetCount   int                `json:"total_rrset_count"`
 	NextCursor        string             `json:"next_cursor,omitempty"`
 	Children          []ZoneTreeNode     `json:"children,omitempty"`
 	Records           []TreeRRsetSummary `json:"records,omitempty"`
@@ -238,8 +249,8 @@ func compileSearchMatcher(q string, mode SearchMatchMode, scope SearchScope) (se
 		return searchMatcher{}, fmt.Errorf("invalid search match mode %q: %w", mode, ErrInvalidInput)
 	}
 
-	if len(q) > MaxSearchQueryLen {
-		return searchMatcher{}, fmt.Errorf("search query exceeds %d bytes: %w", MaxSearchQueryLen, ErrInvalidInput)
+	if len(q) > MaxSearchQueryLen*4 || utf8.RuneCountInString(q) > MaxSearchQueryLen {
+		return searchMatcher{}, fmt.Errorf("search query exceeds %d characters: %w", MaxSearchQueryLen, ErrInvalidInput)
 	}
 
 	resolvedMode := mode
@@ -1515,17 +1526,24 @@ func (s *Store) SearchRecords(ctx context.Context, req SearchRecordsRequest) (Se
 			attrIdx := newZoneAttrIndex(copies, zs.Zone, zs.View, zc, def, zs.DefaultViewReadable, req.CanSeeGroup)
 			zoneDisabled := def.head.disabled
 
-			emitActiveRRset := func(rr dns.RRset, nameMatched, nameExact bool) bool {
+			emitActiveRRset := func(rr dns.RRset, nameMatched, nameExact bool) (bool, error) {
 				if req.Type != 0 && rr.Type != req.Type {
-					return true
+					return true, nil
 				}
 				id := SetID{Name: rr.Name.Lower(), Type: rr.Type}
 				attr := attrIdx.attribute(id, rr)
 				if attr.hidden {
-					return true
+					return true, nil
 				}
 				if attr.needSQLiteOwn {
 					if allowDirect {
+						allowed, err := checkCanSeeRecord(req.CanSeeRecord, zs.Zone, zs.View, id.Name, id.Type)
+						if err != nil {
+							return false, err
+						}
+						if !allowed {
+							return true, nil
+						}
 						sqliteCands = append(sqliteCands, sqliteRRsetCandidate{
 							zoneKey:             ZoneViewKey(zs.Zone, zs.View),
 							zoneDisabled:        zoneDisabled,
@@ -1535,13 +1553,13 @@ func (s *Store) SearchRecords(ctx context.Context, req SearchRecordsRequest) (Se
 							fromDefOwn:          attr.fromDefOwn,
 						})
 					}
-					return true
+					return true, nil
 				}
 				if attr.cleanRRset != nil {
 					rr = *attr.cleanRRset
 				}
 				if !sourceAllowsOrigin(src, attr.origin) {
-					return true
+					return true, nil
 				}
 
 				valMatched := false
@@ -1560,7 +1578,14 @@ func (s *Store) SearchRecords(ctx context.Context, req SearchRecordsRequest) (Se
 					}
 				}
 				if !nameMatched && !valMatched {
-					return true
+					return true, nil
+				}
+				allowed, err := checkCanSeeRecord(req.CanSeeRecord, zs.Zone, zs.View, id.Name, rr.Type)
+				if err != nil {
+					return false, err
+				}
+				if !allowed {
+					return true, nil
 				}
 				matchedOn := matchedOnLabel(nameMatched, valMatched)
 				exact := nameExact || (valExact && (matcher.scope == SearchScopeValue || matcher.scope == SearchScopeBoth))
@@ -1582,23 +1607,25 @@ func (s *Store) SearchRecords(ctx context.Context, req SearchRecordsRequest) (Se
 					Overridden:   attr.overridden,
 					ExactMatch:   exact,
 					MatchedOn:    matchedOn,
-				})
+				}), nil
 			}
 
 			// Isolated named view (!DefaultViewReadable): iterate ONLY zc.ownSets + viewGroups.
 			switch {
 			case zs.View != "" && !zs.DefaultViewReadable:
-				if !scanIsolatedViewActive(ctx, zc, attrIdx, &matcher, &wireBuf, &fqdnBuf, emitActiveRRset) {
-					if err := ctx.Err(); err != nil {
-						return SearchRecordsResult{}, err
-					}
+				if _, err := scanIsolatedViewActive(ctx, zc, attrIdx, &matcher, &wireBuf, &fqdnBuf, emitActiveRRset); err != nil {
+					return SearchRecordsResult{}, err
 				}
 			case matcher.mode == SearchMatchExact && matcher.scope == SearchScopeName && matcher.hasConcreteFQDN:
 				// O(log N) exact-FQDN fast path.
 				if matcher.concreteFQDN.IsSubdomainOf(zs.Zone) && zc.zone != nil {
 					if zn, ok := findZoneNode(zc.zone, matcher.concreteFQDN); ok {
 						for j := range zn.NumSets() {
-							if !emitActiveRRset(zn.Set(j), true, true) {
+							keep, err := emitActiveRRset(zn.Set(j), true, true)
+							if err != nil {
+								return SearchRecordsResult{}, err
+							}
+							if !keep {
 								break
 							}
 						}
@@ -1626,7 +1653,11 @@ func (s *Store) SearchRecords(ctx context.Context, req SearchRecordsRequest) (Se
 					}
 					stop := false
 					for j := range zn.NumSets() {
-						if !emitActiveRRset(zn.Set(j), nameMatched, nameExact) {
+						keep, err := emitActiveRRset(zn.Set(j), nameMatched, nameExact)
+						if err != nil {
+							return SearchRecordsResult{}, err
+						}
+						if !keep {
 							stop = true
 							break
 						}
@@ -1639,18 +1670,21 @@ func (s *Store) SearchRecords(ctx context.Context, req SearchRecordsRequest) (Se
 
 			// Collect disabled and inactive direct candidates for single-txn SQLite hydration.
 			if !truncated && allowDirect && (len(zc.disabled) > 0 || len(zc.marked) > 0) {
-				collectZoneSideCandidates(
+				if err := collectZoneSideCandidates(
 					ZoneViewKey(zs.Zone, zs.View),
 					zoneDisabled,
 					zs.DefaultViewReadable,
 					zc,
 					req.Type,
 					req.IncludeDisabled,
+					req.CanSeeRecord,
 					&matcher,
 					&wireBuf,
 					&fqdnBuf,
 					&sqliteCands,
-				)
+				); err != nil {
+					return SearchRecordsResult{}, err
+				}
 			}
 		}
 	}
@@ -1794,7 +1828,7 @@ func (s *Store) SearchRecords(ctx context.Context, req SearchRecordsRequest) (Se
 				}
 
 				if tryFQDN && matcher.concreteFQDN.IsSubdomainOf(zs.Zone) {
-					if !searchGenerateAtFQDN(
+					keep, err := searchGenerateAtFQDN(
 						snap,
 						zc,
 						genSet,
@@ -1804,16 +1838,21 @@ func (s *Store) SearchRecords(ctx context.Context, req SearchRecordsRequest) (Se
 						req.Type,
 						"name",
 						req.CanSeeZoneView,
+						req.CanSeeRecord,
 						visibleZoneViews,
 						&emittedGen,
 						addItem,
-					) {
+					)
+					if err != nil {
+						return SearchRecordsResult{}, err
+					}
+					if !keep {
 						break
 					}
 				}
 
 				if tryIP && !revIPName.IsRoot() {
-					if !searchGenerateAtIP(
+					keep, err := searchGenerateAtIP(
 						copies,
 						snap,
 						zc,
@@ -1824,10 +1863,15 @@ func (s *Store) SearchRecords(ctx context.Context, req SearchRecordsRequest) (Se
 						revIPName,
 						wantIPType,
 						req.CanSeeZoneView,
+						req.CanSeeRecord,
 						visibleZoneViews,
 						&emittedGen,
 						addItem,
-					) {
+					)
+					if err != nil {
+						return SearchRecordsResult{}, err
+					}
+					if !keep {
 						break
 					}
 				}
@@ -1844,7 +1888,7 @@ func (s *Store) SearchRecords(ctx context.Context, req SearchRecordsRequest) (Se
 		exactExtras, err := s.collectMissingExactMatches(
 			ctx, copies, snap, zones, groups, &matcher, req.Type, src,
 			req.IncludeDisabled, req.IncludeGroupDefinitions,
-			req.CanSeeGroup, req.CanSeeZoneView, visibleZoneViews, items,
+			req.CanSeeGroup, req.CanSeeZoneView, req.CanSeeRecord, visibleZoneViews, items,
 		)
 		if err != nil {
 			return SearchRecordsResult{}, err
@@ -1878,6 +1922,19 @@ func hasViewOwnConflict(zc *zoneCopy, id SetID) bool {
 	return false
 }
 
+func checkCanSeeRecord(
+	canSee func(zone dns.Name, view string, owner dns.Name, typ dns.Type) (bool, error),
+	zone dns.Name,
+	view string,
+	owner dns.Name,
+	typ dns.Type,
+) (bool, error) {
+	if canSee == nil {
+		return true, nil
+	}
+	return canSee(zone, view, owner, typ)
+}
+
 func scanIsolatedViewActive(
 	ctx context.Context,
 	zc *zoneCopy,
@@ -1885,10 +1942,10 @@ func scanIsolatedViewActive(
 	matcher *searchMatcher,
 	wireBuf *[dns.MaxNameLen]byte,
 	fqdnBuf *[dns.MaxNameLen * 4]byte,
-	emit func(rr dns.RRset, nameMatched, nameExact bool) bool,
-) bool {
+	emit func(rr dns.RRset, nameMatched, nameExact bool) (bool, error),
+) (bool, error) {
 	seen := make(map[SetID]struct{}, len(zc.ownSets)+len(attrIdx.viewGroups))
-	checkAndEmit := func(id SetID, rr dns.RRset) bool {
+	checkAndEmit := func(id SetID, rr dns.RRset) (bool, error) {
 		nameMatched, nameExact := false, false
 		if matcher.scope == SearchScopeName || matcher.scope == SearchScopeBoth {
 			wire := id.Name.AppendWire(wireBuf[:0])
@@ -1896,15 +1953,17 @@ func scanIsolatedViewActive(
 			fqdnNoDot := fqdnWithDot[:len(fqdnWithDot)-1]
 			nameMatched, nameExact = matcher.matchFQDN(fqdnNoDot, fqdnWithDot)
 			if !nameMatched && matcher.scope == SearchScopeName {
-				return true
+				return true, nil
 			}
 		}
 		return emit(rr, nameMatched, nameExact)
 	}
 
 	for i, id := range zc.ownSets {
-		if i&0xff == 0 && ctx.Err() != nil {
-			return false
+		if i&0xff == 0 {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 		}
 		seen[id] = struct{}{}
 		if zc.zone == nil {
@@ -1914,8 +1973,12 @@ func scanIsolatedViewActive(
 		if !ok {
 			continue
 		}
-		if !checkAndEmit(id, rr) {
-			return false
+		keep, err := checkAndEmit(id, rr)
+		if err != nil {
+			return false, err
+		}
+		if !keep {
+			return false, nil
 		}
 	}
 
@@ -1928,8 +1991,10 @@ func scanIsolatedViewActive(
 		}
 		slices.SortFunc(groupIDs, func(a, b SetID) int { return a.compare(b) })
 		for i, id := range groupIDs {
-			if i&0xff == 0 && ctx.Err() != nil {
-				return false
+			if i&0xff == 0 {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
 			}
 			var rr dns.RRset
 			found := false
@@ -1942,12 +2007,16 @@ func scanIsolatedViewActive(
 				}
 				rr = dns.RRset{Name: id.Name, Type: id.Type}
 			}
-			if !checkAndEmit(id, rr) {
-				return false
+			keep, err := checkAndEmit(id, rr)
+			if err != nil {
+				return false, err
+			}
+			if !keep {
+				return false, nil
 			}
 		}
 	}
-	return true
+	return true, nil
 }
 
 func collectZoneSideCandidates(
@@ -1957,11 +2026,12 @@ func collectZoneSideCandidates(
 	zc *zoneCopy,
 	filterType dns.Type,
 	includeDisabled bool,
+	canSeeRecord func(dns.Name, string, dns.Name, dns.Type) (bool, error),
 	matcher *searchMatcher,
 	wireBuf *[dns.MaxNameLen]byte,
 	fqdnBuf *[dns.MaxNameLen * 4]byte,
 	out *[]sqliteRRsetCandidate,
-) {
+) error {
 	seen := map[SetID]struct{}{}
 	namePass := func(id SetID) bool {
 		if filterType != 0 && id.Type != filterType {
@@ -1976,12 +2046,20 @@ func collectZoneSideCandidates(
 		}
 		return true
 	}
+	var disabledLookup map[SetID]struct{}
 	if includeDisabled {
 		for _, id := range zc.disabled {
 			if !namePass(id) {
 				continue
 			}
 			seen[id] = struct{}{}
+			allowed, err := checkCanSeeRecord(canSeeRecord, zoneKey.Zone, zoneKey.View, id.Name.Lower(), id.Type)
+			if err != nil {
+				return err
+			}
+			if !allowed {
+				continue
+			}
 			*out = append(*out, sqliteRRsetCandidate{
 				zoneKey:             zoneKey,
 				zoneDisabled:        zoneDisabled,
@@ -1989,6 +2067,11 @@ func collectZoneSideCandidates(
 				setID:               id,
 				fromDisabled:        true,
 			})
+		}
+	} else if len(zc.disabled) > 0 {
+		disabledLookup = make(map[SetID]struct{}, len(zc.disabled))
+		for _, id := range zc.disabled {
+			disabledLookup[id] = struct{}{}
 		}
 	}
 	for _, m := range zc.marked {
@@ -1998,10 +2081,20 @@ func collectZoneSideCandidates(
 		if _, dup := seen[m.SetID]; dup {
 			continue
 		}
+		if _, isDis := disabledLookup[m.SetID]; isDis {
+			continue
+		}
 		if !namePass(m.SetID) {
 			continue
 		}
 		seen[m.SetID] = struct{}{}
+		allowed, err := checkCanSeeRecord(canSeeRecord, zoneKey.Zone, zoneKey.View, m.Name.Lower(), m.Type)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			continue
+		}
 		*out = append(*out, sqliteRRsetCandidate{
 			zoneKey:             zoneKey,
 			zoneDisabled:        zoneDisabled,
@@ -2010,6 +2103,7 @@ func collectZoneSideCandidates(
 			fromInactive:        true,
 		})
 	}
+	return nil
 }
 
 func (s *Store) readSideRRset(
@@ -2373,13 +2467,14 @@ func searchGenerateAtFQDN(
 	filterType dns.Type,
 	matchedOn string,
 	canSeeZoneView func(dns.Name, string) bool,
+	canSeeRecord func(dns.Name, string, dns.Name, dns.Type) (bool, error),
 	visibleZoneViews map[zoneViewID]bool,
 	emitted *map[genDedupKey]struct{},
 	addItem func(SearchRecordMatch) bool,
-) bool {
+) (bool, error) {
 	explicitTypes, blocked := explicitOwnerState(zc.zone, qname)
 	if blocked {
-		return true
+		return true, nil
 	}
 	hasExplicit := len(explicitTypes) > 0
 	hasNonCNAME := hasExplicit
@@ -2421,6 +2516,13 @@ func searchGenerateAtFQDN(
 		if filterType != 0 && rt != filterType {
 			continue
 		}
+		allowed, err := checkCanSeeRecord(canSeeRecord, zone, view, qname, rt)
+		if err != nil {
+			return false, err
+		}
+		if !allowed {
+			continue
+		}
 		dk := genDedupKey{zone: zone, view: view, fqdn: qname, typ: rt}
 		if *emitted == nil {
 			*emitted = make(map[genDedupKey]struct{})
@@ -2446,10 +2548,10 @@ func searchGenerateAtFQDN(
 			ExactMatch:     true,
 			MatchedOn:      matchedOn,
 		}) {
-			return false
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
 }
 
 func searchGenerateAtIP(
@@ -2463,10 +2565,11 @@ func searchGenerateAtIP(
 	revIPName dns.Name,
 	wantType dns.Type,
 	canSeeZoneView func(dns.Name, string) bool,
+	canSeeRecord func(dns.Name, string, dns.Name, dns.Type) (bool, error),
 	visibleZoneViews map[zoneViewID]bool,
 	emitted *map[genDedupKey]struct{},
 	addItem func(SearchRecordMatch) bool,
-) bool {
+) (bool, error) {
 	revRoot := navInAddrArpaRoot
 	if addr.Is6() {
 		revRoot = navIP6ArpaRoot
@@ -2593,6 +2696,13 @@ func searchGenerateAtIP(
 		if !ipMatches {
 			continue
 		}
+		allowed, err := checkCanSeeRecord(canSeeRecord, zone, view, targetOwner, wantType)
+		if err != nil {
+			return false, err
+		}
+		if !allowed {
+			continue
+		}
 
 		dk := genDedupKey{zone: zone, view: view, fqdn: targetOwner, typ: wantType}
 		if *emitted == nil {
@@ -2619,10 +2729,10 @@ func searchGenerateAtIP(
 			ExactMatch:     true,
 			MatchedOn:      "value",
 		}) {
-			return false
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
 }
 
 type exactMatchDedupKey struct {
@@ -2664,6 +2774,7 @@ func (s *Store) collectMissingExactMatches(
 	includeGroupDefs bool,
 	canSeeGroup func(string) bool,
 	canSeeZoneView func(dns.Name, string) bool,
+	canSeeRecord func(dns.Name, string, dns.Name, dns.Type) (bool, error),
 	visibleZoneViews map[zoneViewID]bool,
 	existing []SearchRecordMatch,
 ) ([]SearchRecordMatch, error) {
@@ -2733,6 +2844,13 @@ func (s *Store) collectMissingExactMatches(
 						}
 						if attr.needSQLiteOwn {
 							if allowDirect {
+								allowed, err := checkCanSeeRecord(canSeeRecord, zs.Zone, zs.View, exactFQDN, id.Type)
+								if err != nil {
+									return nil, err
+								}
+								if !allowed {
+									continue
+								}
 								sqliteCands = append(sqliteCands, sqliteRRsetCandidate{
 									zoneKey:             zoneKey,
 									zoneDisabled:        def.head.disabled,
@@ -2748,6 +2866,13 @@ func (s *Store) collectMissingExactMatches(
 							rr = *attr.cleanRRset
 						}
 						if !sourceAllowsOrigin(src, attr.origin) {
+							continue
+						}
+						allowed, err := checkCanSeeRecord(canSeeRecord, zs.Zone, zs.View, exactFQDN, rr.Type)
+						if err != nil {
+							return nil, err
+						}
+						if !allowed {
 							continue
 						}
 						m := SearchRecordMatch{
@@ -2781,12 +2906,20 @@ func (s *Store) collectMissingExactMatches(
 			// Exact-FQDN disabled and inactive direct RRsets.
 			if allowDirect && (len(zc.disabled) > 0 || len(zc.marked) > 0) {
 				seenSide := map[SetID]struct{}{}
+				var disabledLookup map[SetID]struct{}
 				if includeDisabled {
 					for _, id := range zc.disabled {
 						if !id.Name.Equal(exactFQDN) || (filterType != 0 && id.Type != filterType) {
 							continue
 						}
 						seenSide[id] = struct{}{}
+						allowed, err := checkCanSeeRecord(canSeeRecord, zs.Zone, zs.View, exactFQDN, id.Type)
+						if err != nil {
+							return nil, err
+						}
+						if !allowed {
+							continue
+						}
 						sqliteCands = append(sqliteCands, sqliteRRsetCandidate{
 							zoneKey:             zoneKey,
 							zoneDisabled:        def.head.disabled,
@@ -2794,6 +2927,11 @@ func (s *Store) collectMissingExactMatches(
 							setID:               id,
 							fromDisabled:        true,
 						})
+					}
+				} else if len(zc.disabled) > 0 {
+					disabledLookup = make(map[SetID]struct{}, len(zc.disabled))
+					for _, id := range zc.disabled {
+						disabledLookup[id] = struct{}{}
 					}
 				}
 				for _, mk := range zc.marked {
@@ -2803,7 +2941,17 @@ func (s *Store) collectMissingExactMatches(
 					if _, dup := seenSide[mk.SetID]; dup {
 						continue
 					}
+					if _, isDis := disabledLookup[mk.SetID]; isDis {
+						continue
+					}
 					seenSide[mk.SetID] = struct{}{}
+					allowed, err := checkCanSeeRecord(canSeeRecord, zs.Zone, zs.View, exactFQDN, mk.Type)
+					if err != nil {
+						return nil, err
+					}
+					if !allowed {
+						continue
+					}
 					sqliteCands = append(sqliteCands, sqliteRRsetCandidate{
 						zoneKey:             zoneKey,
 						zoneDisabled:        def.head.disabled,
@@ -2816,9 +2964,9 @@ func (s *Store) collectMissingExactMatches(
 
 			if allowGenerate && !def.head.disabled {
 				if genSet := snap.LookupGenerate(zs.Zone, zs.View); !genSet.Empty() {
-					searchGenerateAtFQDN(
+					if _, err := searchGenerateAtFQDN(
 						snap, zc, genSet, zs.Zone, zs.View, exactFQDN, filterType, "name",
-						canSeeZoneView, visibleZoneViews, &emittedGen,
+						canSeeZoneView, canSeeRecord, visibleZoneViews, &emittedGen,
 						func(m SearchRecordMatch) bool {
 							dk := exactDedupKeyOf(m)
 							if _, dup := seen[dk]; dup {
@@ -2828,7 +2976,9 @@ func (s *Store) collectMissingExactMatches(
 							extras = append(extras, m)
 							return true
 						},
-					)
+					); err != nil {
+						return nil, err
+					}
 				}
 			}
 		}
@@ -3047,7 +3197,7 @@ type treeBucket struct {
 }
 
 func (b *treeBucket) decrementOwn() {
-	for cur := b; cur != nil && cur.parent != nil; cur = cur.parent {
+	for cur := b; cur != nil; cur = cur.parent {
 		if cur.rrsetCount > 0 {
 			cur.rrsetCount--
 		}
@@ -3136,6 +3286,12 @@ func (s *Store) ZoneTreeBranch(ctx context.Context, req ZoneTreeRequest) (ZoneTr
 	}
 
 	var ownerWireBuf, prefixWireBuf [dns.MaxNameLen]byte
+	inPrefix := func(owner dns.Name) bool {
+		if prefixApexOnly {
+			return owner.Equal(prefixFQDN)
+		}
+		return owner.IsSubdomainOf(prefixFQDN)
+	}
 
 	addToTree := func(owner dns.Name, origin SearchOrigin, summary *TreeRRsetSummary, side *treeSideRef) {
 		if !owner.IsSubdomainOf(prefixFQDN) {
@@ -3143,6 +3299,7 @@ func (s *Store) ZoneTreeBranch(ctx context.Context, req ZoneTreeRequest) (ZoneTr
 		}
 		relLabels := relativeLabelsBelow(owner, prefixFQDN, &ownerWireBuf, &prefixWireBuf)
 		if len(relLabels) == 0 {
+			root.rrsetCount++
 			if prefixNorm == "" {
 				// Apex "@" node at zone root.
 				apex := root.children["@"]
@@ -3177,6 +3334,7 @@ func (s *Store) ZoneTreeBranch(ctx context.Context, req ZoneTreeRequest) (ZoneTr
 			return
 		}
 
+		root.rrsetCount++
 		// Right-to-left traversal from label closest to prefixFQDN outward to leaf.
 		cur := root
 		curRel := prefixNorm
@@ -3230,18 +3388,25 @@ func (s *Store) ZoneTreeBranch(ctx context.Context, req ZoneTreeRequest) (ZoneTr
 		}
 	}
 
-	addActiveRRset := func(rr dns.RRset) {
+	addActiveRRset := func(rr dns.RRset) error {
 		id := SetID{Name: rr.Name.Lower(), Type: rr.Type}
 		attr := attrIdx.attribute(id, rr)
 		if attr.hidden {
-			return
+			return nil
 		}
 		if !req.IncludeInherited && attr.origin != SearchOriginDirect {
-			return
+			return nil
+		}
+		allowed, err := checkCanSeeRecord(req.CanSeeRecord, zoneLow, req.View, id.Name, id.Type)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return nil
 		}
 		if attr.needSQLiteOwn || (!req.IncludeInherited && len(attr.mergedFrom) > 0) {
 			addToTree(id.Name, SearchOriginDirect, nil, &treeSideRef{id: id, cleanMerge: true, fromDefOwn: attr.fromDefOwn})
-			return
+			return nil
 		}
 		if attr.cleanRRset != nil {
 			rr = *attr.cleanRRset
@@ -3259,6 +3424,7 @@ func (s *Store) ZoneTreeBranch(ctx context.Context, req ZoneTreeRequest) (ZoneTr
 			Overridden:  attr.overridden,
 		}
 		addToTree(id.Name, attr.origin, &sum, nil)
+		return nil
 	}
 
 	// Feed active RRsets into treeBuilder respecting view isolation and IncludeInherited.
@@ -3271,11 +3437,13 @@ func (s *Store) ZoneTreeBranch(ctx context.Context, req ZoneTreeRequest) (ZoneTr
 					return ZoneTreeResult{}, err
 				}
 			}
-			if !id.Name.IsSubdomainOf(prefixFQDN) || zc.zone == nil {
+			if !inPrefix(id.Name) || zc.zone == nil {
 				continue
 			}
 			if rr, ok := zc.zone.FindSet(id.Name, id.Type); ok {
-				addActiveRRset(rr)
+				if err := addActiveRRset(rr); err != nil {
+					return ZoneTreeResult{}, err
+				}
 			}
 		}
 
@@ -3289,17 +3457,19 @@ func (s *Store) ZoneTreeBranch(ctx context.Context, req ZoneTreeRequest) (ZoneTr
 				}
 			}
 			seen[id] = struct{}{}
-			if !id.Name.IsSubdomainOf(prefixFQDN) || zc.zone == nil {
+			if !inPrefix(id.Name) || zc.zone == nil {
 				continue
 			}
 			if rr, ok := zc.zone.FindSet(id.Name, id.Type); ok {
-				addActiveRRset(rr)
+				if err := addActiveRRset(rr); err != nil {
+					return ZoneTreeResult{}, err
+				}
 			}
 		}
 		if len(attrIdx.viewGroups) > 0 {
 			groupIDs := make([]SetID, 0, len(attrIdx.viewGroups))
 			for id := range attrIdx.viewGroups {
-				if _, ok := seen[id]; !ok && id.Name.IsSubdomainOf(prefixFQDN) {
+				if _, ok := seen[id]; !ok && inPrefix(id.Name) {
 					groupIDs = append(groupIDs, id)
 				}
 			}
@@ -3321,7 +3491,9 @@ func (s *Store) ZoneTreeBranch(ctx context.Context, req ZoneTreeRequest) (ZoneTr
 					}
 					rr = dns.RRset{Name: id.Name, Type: id.Type}
 				}
-				addActiveRRset(rr)
+				if err := addActiveRRset(rr); err != nil {
+					return ZoneTreeResult{}, err
+				}
 			}
 		}
 
@@ -3335,11 +3507,13 @@ func (s *Store) ZoneTreeBranch(ctx context.Context, req ZoneTreeRequest) (ZoneTr
 					}
 				}
 				zn := zc.zone.NameAt(i)
-				if !zn.Name.IsSubdomainOf(prefixFQDN) {
+				if !inPrefix(zn.Name) {
 					continue
 				}
 				for j := range zn.NumSets() {
-					addActiveRRset(zn.Set(j))
+					if err := addActiveRRset(zn.Set(j)); err != nil {
+						return ZoneTreeResult{}, err
+					}
 				}
 			}
 		}
@@ -3352,10 +3526,17 @@ func (s *Store) ZoneTreeBranch(ctx context.Context, req ZoneTreeRequest) (ZoneTr
 	var disabledLookup map[SetID]struct{}
 	if req.IncludeDisabled {
 		for _, id := range zc.disabled {
-			if !id.Name.IsSubdomainOf(prefixFQDN) {
+			if !inPrefix(id.Name) {
 				continue
 			}
 			seenSide[id] = struct{}{}
+			allowed, err := checkCanSeeRecord(req.CanSeeRecord, zoneLow, req.View, id.Name.Lower(), id.Type)
+			if err != nil {
+				return ZoneTreeResult{}, err
+			}
+			if !allowed {
+				continue
+			}
 			addToTree(id.Name, SearchOriginDirect, nil, &treeSideRef{id: id, fromDisabled: true})
 		}
 	} else if len(zc.disabled) > 0 {
@@ -3375,10 +3556,17 @@ func (s *Store) ZoneTreeBranch(ctx context.Context, req ZoneTreeRequest) (ZoneTr
 		if _, isDis := disabledLookup[m.SetID]; isDis {
 			continue
 		}
-		if !m.Name.IsSubdomainOf(prefixFQDN) {
+		if !inPrefix(m.Name) {
 			continue
 		}
 		seenSide[m.SetID] = struct{}{}
+		allowed, err := checkCanSeeRecord(req.CanSeeRecord, zoneLow, req.View, m.Name.Lower(), m.Type)
+		if err != nil {
+			return ZoneTreeResult{}, err
+		}
+		if !allowed {
+			continue
+		}
 		if req.IncludeDisabled {
 			addToTree(m.Name, SearchOriginDirect, nil, &treeSideRef{id: m.SetID, fromInactive: true})
 		} else {
@@ -3429,6 +3617,7 @@ func (s *Store) ZoneTreeBranch(ctx context.Context, req ZoneTreeRequest) (ZoneTr
 			return ZoneTreeResult{}, err
 		}
 	}
+	res.TotalRRsetCount = root.rrsetCount
 
 	if len(root.records) > 0 {
 		sortTreeRecords(root.records)
