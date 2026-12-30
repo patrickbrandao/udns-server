@@ -62,6 +62,19 @@ func parseDuration(s string) (time.Duration, error) {
 	return total, nil
 }
 
+// parseDurationRange reads a duration between lo and hi, inclusive.
+func parseDurationRange(s string, lo, hi time.Duration) (time.Duration, error) {
+	d, err := parseDuration(s)
+	if err != nil {
+		return 0, err
+	}
+	if d < lo || d > hi {
+		return 0, fmt.Errorf("the duration is out of range; use a duration from %s to %s",
+			formatDuration(lo), formatDuration(hi))
+	}
+	return d, nil
+}
+
 // formatDuration writes a duration with the largest unit that divides it exactly;
 // days only from two days on, so that 24h stays 24h.
 func formatDuration(d time.Duration) string {

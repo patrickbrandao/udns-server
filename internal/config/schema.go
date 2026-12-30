@@ -143,6 +143,18 @@ func durationField(key, env, def string, p func(*Config) *time.Duration) field {
 	}
 }
 
+func durationRangeField(key, env, def string, lo, hi time.Duration, p func(*Config) *time.Duration) field {
+	return field{
+		key: key, env: env, def: constant(def),
+		set: func(c *Config, v string) error {
+			d, err := parseDurationRange(v, lo, hi)
+			*p(c) = d
+			return err
+		},
+		show: func(c *Config) string { return formatDuration(*p(c)) },
+	}
+}
+
 // secretField reads a secret. check validates the value and must not include it in
 // the error.
 func secretField(key, env string, p func(*Config) *Secret, check func(string) error) field {
@@ -428,6 +440,15 @@ var fields = []field{
 	durationField("dns.tcp_overload_timeout", "UDNS_DNS_TCP_OVERLOAD_TIMEOUT", "500ms",
 		func(c *Config) *time.Duration { return &c.DNS.TCPOverloadTimeout }),
 
+	intField("dnssec.dynamic_cache_size", "UDNS_DNSSEC_DYNAMIC_CACHE_SIZE", "16384", 0, 262144,
+		func(c *Config) *int { return &c.DNSSEC.DynamicCacheSize }),
+	durationRangeField("dnssec.dynamic_sig_ttl", "UDNS_DNSSEC_DYNAMIC_SIG_TTL", "6h", time.Hour, 24*time.Hour,
+		func(c *Config) *time.Duration { return &c.DNSSEC.DynamicSigTTL }),
+	intField("dnssec.dynamic_sign_rate", "UDNS_DNSSEC_DYNAMIC_SIGN_RATE", "2000", 0, 1000000,
+		func(c *Config) *int { return &c.DNSSEC.DynamicSignRate }),
+	intField("dnssec.dynamic_sign_rate_per_net", "UDNS_DNSSEC_DYNAMIC_SIGN_RATE_PER_NET", "50", 0, 1000000,
+		func(c *Config) *int { return &c.DNSSEC.DynamicSignRatePerNet }),
+
 	stringField("geoip.file", "UDNS_GEOIP_FILE", constant(""),
 		func(c *Config) *string { return &c.GeoIP.File }, cleanPath),
 
@@ -501,6 +522,8 @@ var fields = []field{
 		func(c *Config) *time.Duration { return &c.Transfer.MinExpire }),
 	durationField("transfer.max_expire", "UDNS_TRANSFER_MAX_EXPIRE", "30d",
 		func(c *Config) *time.Duration { return &c.Transfer.MaxExpire }),
+	intField("transfer.max_xfr_expand", "UDNS_TRANSFER_MAX_XFR_EXPAND", "4096", 0, 65536,
+		func(c *Config) *int { return &c.Transfer.MaxXFRExpand }),
 
 	listenField("sync.listen", "UDNS_SYNC_LISTEN", constant(":2054"), func(c *Config) *string { return &c.Sync.Listen }),
 	remoteListField("sync.advertise", "UDNS_SYNC_ADVERTISE", func(c *Config) *[]string { return &c.Sync.Advertise }),

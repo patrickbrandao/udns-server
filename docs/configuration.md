@@ -223,8 +223,8 @@ without restarting the server (see [Command line](cli.md#serve)):
 | `https.cert_file`, `https.key_file` | reloaded when TLS is already enabled (`https.listen`, `dot.listen` or `doq.listen` is active; the certificate files are also re-read even if the paths did not change); turning HTTPS, DoT or DoQ on or off requires a restart |
 | `sync.group_secret`, `sync.group_secret_previous` | applied at once when synchronization is already running (see [Synchronization](sync.md#rotating-the-group-secret-without-downtime)); enabling or disabling synchronization requires a restart |
 
-Changes to any other key — including `dot.listen`, `doq.listen`, `doh.enabled`, `doh.http3`, `http.unix_socket`
-and `mcp.key_management` —
+Changes to any other key — including `dot.listen`, `doq.listen`, `doh.enabled`, `doh.http3`, `http.unix_socket`,
+`mcp.key_management`, `dnssec.*` and `transfer.max_xfr_expand` —
 are logged by name as needing a restart. If the new configuration is invalid, the server logs the reason and keeps the
 running configuration.
 
@@ -251,6 +251,10 @@ Defaults marked "image" apply in the Docker image.
 | `dns.udp_sndbuf` | `UDNS_DNS_UDP_SNDBUF` | `0` (2 MiB default) | UDP socket `SO_SNDBUF` in bytes (`0` uses built-in 2 MiB default) |
 | `dns.tcp_fastopen` | `UDNS_DNS_TCP_FASTOPEN` | `false` | enable Linux `TCP_FASTOPEN` on TCP/DoT listeners |
 | `dns.tcp_overload_timeout` | `UDNS_DNS_TCP_OVERLOAD_TIMEOUT` | `500ms` | adaptive TCP/DoT idle timeout applied when active connections exceed 50% of the limit |
+| `dnssec.dynamic_cache_size` | `UDNS_DNSSEC_DYNAMIC_CACHE_SIZE` | `16384` | LRU cache capacity (`0`–`262144` entries; `0` disables caching) for on-the-fly DNSSEC signatures and RFC 4470 NSEC proofs on zones with dynamic `$GENERATE` or `Auto-PTR` rules; changing requires restart |
+| `dnssec.dynamic_sig_ttl` | `UDNS_DNSSEC_DYNAMIC_SIG_TTL` | `6h` | signature validity window (`1h`–`24h`) added to current time for on-the-fly DNSSEC signatures on dynamic zones; changing requires restart |
+| `dnssec.dynamic_sign_rate` | `UDNS_DNSSEC_DYNAMIC_SIGN_RATE` | `2000` | global rate limit (`0`–`1000000` signatures/s; `0` turns it off) for on-the-fly DNSSEC signing; changing requires restart |
+| `dnssec.dynamic_sign_rate_per_net` | `UDNS_DNSSEC_DYNAMIC_SIGN_RATE_PER_NET` | `50` | per-source-network (IPv4 `/24`, IPv6 `/56`) rate limit (`0`–`1000000` signatures/s; `0` turns it off) for on-the-fly DNSSEC signing; changing requires restart |
 | `geoip.file` | `UDNS_GEOIP_FILE` | empty | path to an operator-provided MaxMind DB (`.mmdb`) file for country-based views; empty turns country matching off; reloaded on `SIGHUP` |
 | `http.listen` | `UDNS_HTTP_LISTEN` | `:80`; image: `:2080` | HTTP address |
 | `http.trusted_proxies` | `UDNS_TRUSTED_PROXIES` | empty | proxies whose `X-Forwarded-*` headers are trusted |
@@ -277,6 +281,7 @@ Defaults marked "image" apply in the Docker image.
 | `transfer.max_retry` | `UDNS_TRANSFER_MAX_RETRY` | `1h` | maximum SOA `Retry` interval enforced on Secondary zones |
 | `transfer.min_expire` | `UDNS_TRANSFER_MIN_EXPIRE` | `1h` | minimum SOA `Expire` interval enforced on Secondary zones |
 | `transfer.max_expire` | `UDNS_TRANSFER_MAX_EXPIRE` | `30d` | maximum SOA `Expire` interval enforced on Secondary zones |
+| `transfer.max_xfr_expand` | `UDNS_TRANSFER_MAX_XFR_EXPAND` | `4096` | maximum synthetic `$GENERATE` records (`0`–`65536`; `0` refuses expansion) expanded in outbound AXFR when a rule sets `expand_in_xfr: true`; changing requires restart |
 | `sync.listen` | `UDNS_SYNC_LISTEN` | `:2054` | synchronization address |
 | `sync.advertise` | `UDNS_SYNC_ADVERTISE` | empty: detected | `host:port` addresses where others reach this one |
 | `sync.peers` | `UDNS_SYNC_PEERS` | empty | `host:port` addresses of servers already in the group |

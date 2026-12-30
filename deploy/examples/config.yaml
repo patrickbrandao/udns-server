@@ -71,6 +71,20 @@ dns:
   # Adaptive idle timeout used when active TCP/DoT connections exceed 50% of limit.
   tcp_overload_timeout: 500ms
 
+dnssec:
+  # LRU cache capacity (entries) for on-the-fly DNSSEC signatures and RFC 4470 NSEC
+  # proofs on zones with dynamic $GENERATE or Auto-PTR rules; 0 disables the cache
+  # (F21, specs/023, D-0072). Static zones remain fully pre-signed.
+  dynamic_cache_size: 16384
+  # Signature validity window added to now for on-the-fly DNSSEC signatures
+  # (valid range: 1h to 24h).
+  dynamic_sig_ttl: 6h
+  # Global rate limit in on-the-fly DNSSEC signatures per second; 0 turns it off.
+  dynamic_sign_rate: 2000
+  # Per-source-network (IPv4 /24, IPv6 /56) rate limit in on-the-fly DNSSEC
+  # signatures per second; 0 turns it off.
+  dynamic_sign_rate_per_net: 50
+
 geoip:
   # Optional MaxMind DB (.mmdb) file for country-based DNS views. Empty turns
   # country matching off. Reloaded automatically when the file changes and on
@@ -157,6 +171,9 @@ transfer:
   max_retry: 1h
   min_expire: 1h
   max_expire: 30d
+  # Maximum synthetic $GENERATE records expanded in outbound AXFR when a rule sets
+  # expand_in_xfr: true; 0 refuses expansion in AXFR (F21, specs/023, D-0072).
+  max_xfr_expand: 4096
 
 sync:
   # Address of the synchronization service. Restrict this port to the other

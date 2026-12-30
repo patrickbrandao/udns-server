@@ -22,6 +22,7 @@ type Config struct {
 	Server    Server
 	DataDir   string
 	DNS       DNS
+	DNSSEC    DNSSEC
 	GeoIP     GeoIP
 	HTTP      HTTP
 	HTTPS     HTTPS
@@ -87,6 +88,24 @@ type DNS struct {
 	// TCPOverloadTimeout is the adaptive idle timeout used when active TCP/DoT connections
 	// exceed 50% of the connection limit (default 500ms, F16).
 	TCPOverloadTimeout time.Duration
+}
+
+// DNSSEC configures DNSSEC on-the-fly signing for zones with dynamic $GENERATE or
+// Auto-PTR rules (specs/016, specs/023 §4.A, D-0072). Static zones remain fully
+// pre-signed and do not use these settings.
+type DNSSEC struct {
+	// DynamicCacheSize is the LRU cache capacity (entries) for on-the-fly RRSIGs and
+	// RFC 4470 NSEC proofs (default 16384; 0 disables the cache).
+	DynamicCacheSize int
+	// DynamicSigTTL is the signature validity window added to now for on-the-fly
+	// signatures (default 6h; valid range 1h..24h).
+	DynamicSigTTL time.Duration
+	// DynamicSignRate is the global rate limit in on-the-fly cryptographic signatures
+	// per second (default 2000; 0 turns the global limit off).
+	DynamicSignRate int
+	// DynamicSignRatePerNet is the per-source-network (IPv4 /24, IPv6 /56) rate limit
+	// in on-the-fly signatures per second (default 50; 0 turns the per-network limit off).
+	DynamicSignRatePerNet int
 }
 
 // GeoIP configures the optional GeoIP database used for country-based views
@@ -205,6 +224,10 @@ type Transfer struct {
 	MaxRetry   time.Duration
 	MinExpire  time.Duration
 	MaxExpire  time.Duration
+	// MaxXFRExpand caps the maximum number of synthetic $GENERATE records expanded
+	// during outbound AXFR when a rule sets expand_in_xfr: true (default 4096; 0 refuses
+	// expansion in AXFR; F21, specs/023 §4.B, D-0072).
+	MaxXFRExpand int
 }
 
 // Sync configures the synchronization with the other servers of the group (specs/008).

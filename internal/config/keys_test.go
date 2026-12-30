@@ -3,9 +3,11 @@ package config
 import (
 	"maps"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -80,6 +82,14 @@ var keyCases = []keyCase{
 		invalid: "maybe", invalidMsg: "invalid boolean"},
 	{key: "dns.tcp_overload_timeout", def: "500ms", fileYAML: "250ms", fileWant: "250ms", envVal: "1s", envWant: "1s",
 		invalid: "0s", invalidMsg: "greater than zero"},
+	{key: "dnssec.dynamic_cache_size", def: "16384", fileYAML: "32768", fileWant: "32768", envVal: "0", envWant: "0",
+		invalid: "-1", invalidMsg: "out of range"},
+	{key: "dnssec.dynamic_sig_ttl", def: "6h", fileYAML: "2h", fileWant: "2h", envVal: "24h", envWant: "24h",
+		invalid: "30m", invalidMsg: "out of range"},
+	{key: "dnssec.dynamic_sign_rate", def: "2000", fileYAML: "5000", fileWant: "5000", envVal: "0", envWant: "0",
+		invalid: "-1", invalidMsg: "out of range"},
+	{key: "dnssec.dynamic_sign_rate_per_net", def: "50", fileYAML: "100", fileWant: "100", envVal: "0", envWant: "0",
+		invalid: "-1", invalidMsg: "out of range"},
 	{key: "geoip.file", def: "", fileYAML: "/etc/udns/GeoLite2-Country.mmdb", fileWant: "/etc/udns/GeoLite2-Country.mmdb",
 		envVal: "/var/lib/udns/../geoip/country.mmdb", envWant: "/var/lib/geoip/country.mmdb", invalid: "a\x00b", invalidMsg: "control character"},
 	{key: "http.listen", def: ":80", defContainer: ":2080", fileYAML: `"[::1]:8080"`, fileWant: "[::1]:8080",
@@ -136,6 +146,8 @@ var keyCases = []keyCase{
 		invalid: "0s", invalidMsg: "greater than zero"},
 	{key: "transfer.max_expire", def: "30d", fileYAML: "14d", fileWant: "14d", envVal: "7d", envWant: "7d",
 		invalid: "0s", invalidMsg: "greater than zero"},
+	{key: "transfer.max_xfr_expand", def: "4096", fileYAML: "8192", fileWant: "8192", envVal: "0", envWant: "0",
+		invalid: "-1", invalidMsg: "out of range"},
 	{key: "sync.listen", def: ":2054", fileYAML: `"0.0.0.0:3054"`, fileWant: "0.0.0.0:3054", envVal: "[::]:3055", envWant: "[::]:3055",
 		invalid: ":0", invalidMsg: "port must be a number"},
 	{key: "sync.advertise", def: "", fileYAML: "[ns1.example.net:2054, \"192.0.2.1:2054\"]", fileWant: "ns1.example.net:2054,192.0.2.1:2054",
@@ -438,5 +450,171 @@ func TestMCPKeyManagement(t *testing.T) {
 	next := mustLoad(t, "mcp:\n  key_management: full\n", nil)
 	if req := RestartRequired(base, next); !strings.Contains(strings.Join(req, ","), "mcp.key_management") {
 		t.Errorf("RestartRequired = %v, want mcp.key_management", req)
+	}
+}
+
+func TestF21DynamicDNSSECAndTransferConfig(t *testing.T) {
+	// Defaults on both host and container profiles (specs/016, specs/023 §4, D-0072).
+	c := mustLoad(t, "", nil)
+	if c.DNSSEC.DynamicCacheSize != 16384 ||
+		c.DNSSEC.DynamicSigTTL != 6*time.Hour ||
+		c.DNSSEC.DynamicSignRate != 2000 ||
+		c.DNSSEC.DynamicSignRatePerNet != 50 ||
+		c.Transfer.MaxXFRExpand != 4096 {
+		t.Fatalf("unexpected defaults: dnssec=%+v max_xfr_expand=%d", c.DNSSEC, c.Transfer.MaxXFRExpand)
+	}
+
+	// Explicit 0 disables cache / rate limits / AXFR expansion, distinct from omitting the key.
+	zerosYAML := `
+dnssec:
+  dynamic_cache_size: 0
+  dynamic_sig_ttl: 1h
+  dynamic_sign_rate: 0
+  dynamic_sign_rate_per_net: 0
+transfer:
+  max_xfr_expand: 0
+`
+	cz := mustLoad(t, zerosYAML, nil)
+	if cz.DNSSEC.DynamicCacheSize != 0 ||
+		cz.DNSSEC.DynamicSigTTL != time.Hour ||
+		cz.DNSSEC.DynamicSignRate != 0 ||
+		cz.DNSSEC.DynamicSignRatePerNet != 0 ||
+		cz.Transfer.MaxXFRExpand != 0 {
+		t.Fatalf("explicit lower bounds failed: dnssec=%+v max_xfr_expand=%d", cz.DNSSEC, cz.Transfer.MaxXFRExpand)
+	}
+	for _, key := range []string{
+		"dnssec.dynamic_cache_size",
+		"dnssec.dynamic_sig_ttl",
+		"dnssec.dynamic_sign_rate",
+		"dnssec.dynamic_sign_rate_per_net",
+		"transfer.max_xfr_expand",
+	} {
+		if src := source(t, cz, key); !strings.HasPrefix(src, "file ") {
+			t.Errorf("%s source = %q, want file source", key, src)
+		}
+	}
+
+	// Upper inclusive bounds via YAML and env (including 1d == 24h and 60m == 1h).
+	maxYAML := `
+dnssec:
+  dynamic_cache_size: 262144
+  dynamic_sig_ttl: 1d
+  dynamic_sign_rate: 1000000
+  dynamic_sign_rate_per_net: 1000000
+transfer:
+  max_xfr_expand: 65536
+`
+	cmax := mustLoad(t, maxYAML, nil)
+	if cmax.DNSSEC.DynamicCacheSize != 262144 ||
+		cmax.DNSSEC.DynamicSigTTL != 24*time.Hour ||
+		cmax.DNSSEC.DynamicSignRate != 1000000 ||
+		cmax.DNSSEC.DynamicSignRatePerNet != 1000000 ||
+		cmax.Transfer.MaxXFRExpand != 65536 {
+		t.Fatalf("upper bounds YAML failed: dnssec=%+v max_xfr_expand=%d", cmax.DNSSEC, cmax.Transfer.MaxXFRExpand)
+	}
+
+	// Compound and minute forms within 1h..24h.
+	for _, tt := range []struct {
+		raw  string
+		want time.Duration
+	}{
+		{"60m", time.Hour},
+		{"3600s", time.Hour},
+		{"1h30m", 90 * time.Minute},
+		{"24h", 24 * time.Hour},
+		{"1d", 24 * time.Hour},
+	} {
+		cd := mustLoad(t, "", env{"UDNS_DNSSEC_DYNAMIC_SIG_TTL": tt.raw})
+		if cd.DNSSEC.DynamicSigTTL != tt.want {
+			t.Errorf("dynamic_sig_ttl=%q -> %v, want %v", tt.raw, cd.DNSSEC.DynamicSigTTL, tt.want)
+		}
+	}
+
+	// Env overrides YAML (including env "0" overriding non-zero YAML) while empty env does not override.
+	cov := mustLoad(t, maxYAML, env{
+		"UDNS_DNSSEC_DYNAMIC_CACHE_SIZE":        "0",
+		"UDNS_DNSSEC_DYNAMIC_SIG_TTL":           "12h",
+		"UDNS_DNSSEC_DYNAMIC_SIGN_RATE":         "0",
+		"UDNS_DNSSEC_DYNAMIC_SIGN_RATE_PER_NET": "",
+		"UDNS_TRANSFER_MAX_XFR_EXPAND":          "0",
+	})
+	if cov.DNSSEC.DynamicCacheSize != 0 ||
+		cov.DNSSEC.DynamicSigTTL != 12*time.Hour ||
+		cov.DNSSEC.DynamicSignRate != 0 ||
+		cov.DNSSEC.DynamicSignRatePerNet != 1000000 ||
+		cov.Transfer.MaxXFRExpand != 0 {
+		t.Fatalf("env precedence failed: dnssec=%+v max_xfr_expand=%d", cov.DNSSEC, cov.Transfer.MaxXFRExpand)
+	}
+	if src := source(t, cov, "dnssec.dynamic_sign_rate_per_net"); !strings.HasPrefix(src, "file ") {
+		t.Errorf("empty env overrode YAML source: %q", src)
+	}
+
+	// Invalid boundary and malformed values are refused in both YAML and env without echoing the value.
+	badCases := []struct {
+		key  string
+		envK string
+		val  string
+		msg  string
+	}{
+		{"dnssec.dynamic_cache_size", "UDNS_DNSSEC_DYNAMIC_CACHE_SIZE", "-1", "from 0 to 262144"},
+		{"dnssec.dynamic_cache_size", "UDNS_DNSSEC_DYNAMIC_CACHE_SIZE", "262145", "from 0 to 262144"},
+		{"dnssec.dynamic_cache_size", "UDNS_DNSSEC_DYNAMIC_CACHE_SIZE", "notanumber", "invalid number"},
+		{"dnssec.dynamic_sig_ttl", "UDNS_DNSSEC_DYNAMIC_SIG_TTL", "0s", "greater than zero"},
+		{"dnssec.dynamic_sig_ttl", "UDNS_DNSSEC_DYNAMIC_SIG_TTL", "30m", "from 1h to 24h"},
+		{"dnssec.dynamic_sig_ttl", "UDNS_DNSSEC_DYNAMIC_SIG_TTL", "59m59s", "from 1h to 24h"},
+		{"dnssec.dynamic_sig_ttl", "UDNS_DNSSEC_DYNAMIC_SIG_TTL", "24h1s", "from 1h to 24h"},
+		{"dnssec.dynamic_sig_ttl", "UDNS_DNSSEC_DYNAMIC_SIG_TTL", "25h", "from 1h to 24h"},
+		{"dnssec.dynamic_sig_ttl", "UDNS_DNSSEC_DYNAMIC_SIG_TTL", "2d", "from 1h to 24h"},
+		{"dnssec.dynamic_sig_ttl", "UDNS_DNSSEC_DYNAMIC_SIG_TTL", "-2h", "invalid duration"},
+		{"dnssec.dynamic_sig_ttl", "UDNS_DNSSEC_DYNAMIC_SIG_TTL", "1w", "unknown unit"},
+		{"dnssec.dynamic_sign_rate", "UDNS_DNSSEC_DYNAMIC_SIGN_RATE", "-1", "from 0 to 1000000"},
+		{"dnssec.dynamic_sign_rate", "UDNS_DNSSEC_DYNAMIC_SIGN_RATE", "1000001", "from 0 to 1000000"},
+		{"dnssec.dynamic_sign_rate", "UDNS_DNSSEC_DYNAMIC_SIGN_RATE", "fast", "invalid number"},
+		{"dnssec.dynamic_sign_rate_per_net", "UDNS_DNSSEC_DYNAMIC_SIGN_RATE_PER_NET", "-1", "from 0 to 1000000"},
+		{"dnssec.dynamic_sign_rate_per_net", "UDNS_DNSSEC_DYNAMIC_SIGN_RATE_PER_NET", "1000001", "from 0 to 1000000"},
+		{"dnssec.dynamic_sign_rate_per_net", "UDNS_DNSSEC_DYNAMIC_SIGN_RATE_PER_NET", "many", "invalid number"},
+		{"transfer.max_xfr_expand", "UDNS_TRANSFER_MAX_XFR_EXPAND", "-1", "from 0 to 65536"},
+		{"transfer.max_xfr_expand", "UDNS_TRANSFER_MAX_XFR_EXPAND", "65537", "from 0 to 65536"},
+		{"transfer.max_xfr_expand", "UDNS_TRANSFER_MAX_XFR_EXPAND", "huge", "invalid number"},
+	}
+	for _, bc := range badCases {
+		_, err := load(t, yamlFor(bc.key, strconv.Quote(bc.val)), nil)
+		wantProblem(t, err, "config.yaml:", bc.key, bc.msg)
+		if len(bc.val) >= 4 && strings.Contains(err.Error(), bc.val) {
+			t.Errorf("%s YAML error echoed %q: %v", bc.key, bc.val, err)
+		}
+
+		_, err = load(t, "", env{bc.envK: bc.val})
+		wantProblem(t, err, bc.envK, bc.key, bc.msg)
+		if len(bc.val) >= 4 && strings.Contains(err.Error(), bc.val) {
+			t.Errorf("%s env error echoed %q: %v", bc.envK, bc.val, err)
+		}
+	}
+
+	// An invalid YAML value (out-of-range duration) is still refused when overridden by a valid env value.
+	_, err := load(t, "dnssec:\n  dynamic_sig_ttl: 30m\n", env{"UDNS_DNSSEC_DYNAMIC_SIG_TTL": "6h"})
+	wantProblem(t, err, "config.yaml:2:3", "dnssec.dynamic_sig_ttl", "from 1h to 24h")
+
+	// Unknown key in dnssec section and unknown UDNS_DNSSEC_* env var are refused.
+	_, err = load(t, "dnssec:\n  unknown_key: 1\n", nil)
+	wantProblem(t, err, "config.yaml:2:3", "dnssec", "unknown key in this section")
+	_, err = load(t, "", env{"UDNS_DNSSEC_UNKNOWN_KEY": "1"})
+	wantProblem(t, err, "UDNS_DNSSEC_UNKNOWN_KEY", "", "unknown variable")
+
+	// All 5 keys require restart on change (not SIGHUP-reloadable).
+	f21Keys := []string{
+		"dnssec.dynamic_cache_size",
+		"dnssec.dynamic_sig_ttl",
+		"dnssec.dynamic_sign_rate",
+		"dnssec.dynamic_sign_rate_per_net",
+		"transfer.max_xfr_expand",
+	}
+	for _, k := range f21Keys {
+		if IsReloadable(k) {
+			t.Errorf("%s must require restart, not SIGHUP reload", k)
+		}
+	}
+	if req := RestartRequired(cz, cmax); !slices.Equal(req, f21Keys) {
+		t.Errorf("RestartRequired = %v, want %v", req, f21Keys)
 	}
 }

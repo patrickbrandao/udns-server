@@ -29,6 +29,28 @@ func TestParseDuration(t *testing.T) {
 	}
 }
 
+func TestParseDurationRange(t *testing.T) {
+	for in, want := range map[string]time.Duration{
+		"1h": time.Hour, "60m": time.Hour, "6h": 6 * time.Hour, "24h": 24 * time.Hour, "1d": 24 * time.Hour,
+	} {
+		got, err := parseDurationRange(in, time.Hour, 24*time.Hour)
+		if err != nil || got != want {
+			t.Errorf("parseDurationRange(%q) = %v, %v; want %v", in, got, err, want)
+		}
+	}
+	for in, msg := range map[string]string{
+		"0s":     "greater than zero",
+		"59m59s": "the duration is out of range; use a duration from 1h to 24h",
+		"24h1s":  "the duration is out of range; use a duration from 1h to 24h",
+		"2d":     "the duration is out of range; use a duration from 1h to 24h",
+		"bad":    "invalid duration",
+	} {
+		if _, err := parseDurationRange(in, time.Hour, 24*time.Hour); err == nil || !strings.Contains(err.Error(), msg) {
+			t.Errorf("parseDurationRange(%q) error = %v, want %q", in, err, msg)
+		}
+	}
+}
+
 func TestFormatDuration(t *testing.T) {
 	for d, want := range map[time.Duration]string{
 		0: "0s", time.Second: "1s", 90 * time.Second: "90s", time.Minute: "1m", time.Hour: "1h", day: "24h",
