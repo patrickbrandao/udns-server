@@ -2,11 +2,13 @@ package mcp
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -327,32 +329,75 @@ func setOfKey(key string) (id store.SetID, ok bool) {
 	return id, err == nil
 }
 
-func (r *request) pick(zone dns.Name, view string, z store.ZoneInfo, after store.SetID, f setFilter, limit int) (out []store.SetID, err error) {
-	if f.name != nil && after.Name.Compare(*f.name) < 0 {
-		after = store.SetID{Name: *f.name}
+func compareSetID(a, b store.SetID) int {
+	return cmp.Or(a.Name.Compare(b.Name), cmp.Compare(a.Type, b.Type))
+}
+
+func (r *request) pickPaginated(
+	zone dns.Name,
+	view string,
+	z store.ZoneInfo,
+	after store.SetID,
+	pArgs pageArgs,
+	maxAll int,
+	f setFilter,
+) (out []store.SetID, totalCount int, err error) {
+	var want int
+	var offset int
+	var skipOffset bool
+	switch {
+	case pArgs.all:
+		want = maxAll
+	case pArgs.hasCursor:
+		want = pArgs.limit + 1
+	case pArgs.numbered:
+		want = pArgs.limit
+		if pArgs.page-1 > math.MaxInt/pArgs.limit {
+			skipOffset = true
+		} else {
+			offset = (pArgs.page - 1) * pArgs.limit
+		}
+	default:
+		want = pArgs.limit + 1
 	}
+
+	var start store.SetID
+	if f.name != nil {
+		start = store.SetID{Name: *f.name}
+	}
+
 	var text []byte
-	for id, active := range z.SetsAfter(after) {
+	for id, active := range z.SetsAfter(start) {
 		if text = text[:0]; f.search != "" {
 			text = appendRelative(text, id.Name, zone)
 		}
 		switch {
 		case f.name != nil && !id.Name.Equal(*f.name):
-			return out, nil
+			return out, totalCount, nil
 		case f.typ != 0 && id.Type != f.typ, f.active != nil && active != *f.active,
 			f.search != "" && !bytes.Contains(text, []byte(f.search)):
 			continue
 		}
 		if ok, err := r.sees(zone, view, id); err != nil {
-			return nil, err
+			return nil, 0, err
 		} else if !ok {
 			continue
 		}
-		if out = append(out, id); len(out) == limit {
-			break
+		idx := totalCount
+		totalCount++
+		if skipOffset || len(out) >= want {
+			continue
 		}
+		if pArgs.hasCursor {
+			if compareSetID(id, after) <= 0 {
+				continue
+			}
+		} else if idx < offset {
+			continue
+		}
+		out = append(out, id)
 	}
-	return out, nil
+	return out, totalCount, nil
 }
 
 func (s *Server) toolListRecords(r *request, args jsontext.Value) (any, error) {
@@ -391,8 +436,7 @@ func (s *Server) toolListRecords(r *request, args jsontext.Value) (any, error) {
 			return nil, newProblem("forbidden", "A token restricted by granular rules cannot read inherited record group entries.")
 		}
 	}
-	cursorStr, _ := f.optionalText("cursor", 1024)
-	limit := f.optionalIntRange("limit", 1, maxPage, defaultPage)
+	pArgs := readPageArgs(f, defaultPage, maxPage, true)
 	if err := f.done(); err != nil {
 		return nil, err
 	}
@@ -432,7 +476,7 @@ func (s *Server) toolListRecords(r *request, args jsontext.Value) (any, error) {
 		inheritedMark = "true"
 	}
 	mark := listMark("list_records", nameText(zone), rawView, rawName, rawType, filter.search, activeMark, inheritedMark)
-	last, err := decodeCursor(mark, cursorStr)
+	last, err := decodeCursor(mark, pArgs.cursor)
 	if err != nil {
 		return nil, err
 	}
@@ -486,12 +530,12 @@ func (s *Server) toolListRecords(r *request, args jsontext.Value) (any, error) {
 		slices.SortFunc(filtered, func(a, b store.EffectiveRRset) int {
 			return strings.Compare(effectiveSetKey(a), effectiveSetKey(b))
 		})
-		return listPage(filtered, limit, mark, last, effectiveSetKey, func(e store.EffectiveRRset) any {
+		return listPaginated(s, filtered, pArgs, mark, last, effectiveSetKey, func(e store.EffectiveRRset) any {
 			return viewEffectiveRRset(zone, e)
 		})
 	}
 	var after store.SetID
-	if last != "" {
+	if pArgs.hasCursor {
 		var ok bool
 		if after, ok = setOfKey(last); !ok {
 			return nil, newProblem("invalid_cursor", "The cursor is not of this list. Read it from the start.")
@@ -513,37 +557,119 @@ func (s *Server) toolListRecords(r *request, args jsontext.Value) (any, error) {
 	if !ok {
 		return nil, notFound()
 	}
-	ids, err := r.pick(zone, rawView, z, after, filter, limit+1)
+	maxAll := s.maxAllItems()
+	ids, totalCount, err := r.pickPaginated(zone, rawView, z, after, pArgs, maxAll, filter)
 	if err != nil {
 		return nil, err
 	}
-	more := len(ids) > limit
-	ids = ids[:min(len(ids), limit)]
 
-	out, size := page{Items: []json.RawMessage{}}, 0
-	for len(ids) > 0 && size < pageSize {
-		details, read, err := s.Store.SetDetails(r, zoneKey, ids, min(detailsChunk, pageSize-size))
-		if err != nil {
-			return nil, err
-		}
-		for _, d := range details {
-			if filter.active != nil && d.Active != *filter.active {
-				continue
-			}
-			data, err := json.Marshal(viewRRset(d))
+	out := paginatedPage{Items: []json.RawMessage{}, TotalCount: totalCount}
+	switch {
+	case pArgs.all:
+		out.Truncated = totalCount > maxAll
+		for len(ids) > 0 {
+			details, read, err := s.Store.SetDetails(r, zoneKey, ids, detailsChunk)
 			if err != nil {
 				return nil, err
 			}
-			size += len(data)
-			out.Items = append(out.Items, data)
+			if read <= 0 {
+				break
+			}
+			for _, d := range details {
+				if filter.active != nil && d.Active != *filter.active {
+					continue
+				}
+				data, err := json.Marshal(viewRRset(d))
+				if err != nil {
+					return nil, err
+				}
+				out.Items = append(out.Items, data)
+			}
+			ids = ids[read:]
 		}
-		after, ids = ids[read-1], ids[read:]
+		p1 := 1
+		pp := len(out.Items)
+		tp := 0
+		if totalCount > 0 {
+			tp = 1
+		}
+		out.Page, out.PerPage, out.TotalPages = &p1, &pp, &tp
+		return out, nil
+
+	case pArgs.numbered:
+		p := pArgs.page
+		pp := pArgs.limit
+		tp := calcTotalPages(totalCount, pp)
+		out.Page, out.PerPage, out.TotalPages = &p, &pp, &tp
+		collected := len(ids)
+		var lastID store.SetID
+		for len(ids) > 0 {
+			details, read, err := s.Store.SetDetails(r, zoneKey, ids, detailsChunk)
+			if err != nil {
+				return nil, err
+			}
+			if read <= 0 {
+				break
+			}
+			for _, d := range details {
+				if filter.active != nil && d.Active != *filter.active {
+					continue
+				}
+				data, err := json.Marshal(viewRRset(d))
+				if err != nil {
+					return nil, err
+				}
+				out.Items = append(out.Items, data)
+			}
+			lastID, ids = ids[read-1], ids[read:]
+		}
+		if collected > 0 && pArgs.page-1 <= totalCount/pArgs.limit {
+			offset := (pArgs.page - 1) * pArgs.limit
+			if offset+collected < totalCount && len(out.Items) > 0 {
+				next := encodeCursor(mark, setKey(lastID))
+				out.NextCursor = &next
+			}
+		}
+		return out, nil
+
+	default:
+		more := len(ids) > pArgs.limit
+		ids = ids[:min(len(ids), pArgs.limit)]
+		size := 0
+		for len(ids) > 0 && size < pageSize {
+			details, read, err := s.Store.SetDetails(r, zoneKey, ids, min(detailsChunk, pageSize-size))
+			if err != nil {
+				return nil, err
+			}
+			if read <= 0 {
+				break
+			}
+			for _, d := range details {
+				if filter.active != nil && d.Active != *filter.active {
+					continue
+				}
+				data, err := json.Marshal(viewRRset(d))
+				if err != nil {
+					return nil, err
+				}
+				size += len(data)
+				out.Items = append(out.Items, data)
+			}
+			after, ids = ids[read-1], ids[read:]
+		}
+		cutBySize := len(ids) > 0
+		if more || cutBySize {
+			next := encodeCursor(mark, setKey(after))
+			out.NextCursor = &next
+		}
+		if !pArgs.hasCursor && !cutBySize {
+			p1 := 1
+			pp := pArgs.limit
+			tp := calcTotalPages(totalCount, pp)
+			out.Page, out.PerPage, out.TotalPages = &p1, &pp, &tp
+		}
+		return out, nil
 	}
-	if more || len(ids) > 0 {
-		next := encodeCursor(mark, setKey(after))
-		out.NextCursor = &next
-	}
-	return out, nil
 }
 
 func (s *Server) currentSet(r *request, zone dns.Name, view string, id store.SetID) (*store.SetDetails, error) {

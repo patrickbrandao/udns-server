@@ -43,6 +43,8 @@ type Actor struct {
 func (o *Operation) Refusal(a Actor) (status int, code string) {
 	inScoped := strings.HasPrefix(o.Path, "/zones/{zone}") ||
 		strings.HasPrefix(o.Path, "/record-groups/{group}") ||
+		strings.HasPrefix(o.Path, "/tree/zone/{zone}") ||
+		strings.HasPrefix(o.Path, "/tree/group/{group}") ||
 		(o.Path == "/tenants/{tenant}" && o.Method == http.MethodGet)
 	switch {
 	case o.MinimumRole == None:

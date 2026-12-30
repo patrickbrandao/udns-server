@@ -50,11 +50,21 @@ export interface CloneZoneInput {
   target: Sent;
 }
 
-/** A page of a list (cursor pagination). */
+/** A page of a list (cursor, numbered, or list-all pagination; F22). */
 export interface Page<T> {
   items: T[];
   /** Cursor of the next page, or null on the last one. */
   next_cursor: string | null;
+  /** Exact total number of matching items in the caller's visible scope (F22). */
+  total_count?: number;
+  /** Current 1-based page number in numbered or list-all mode (F22). */
+  page?: number;
+  /** Requested page size or returned count in list-all mode (F22). */
+  per_page?: number;
+  /** Total number of pages for the current page size (F22). */
+  total_pages?: number;
+  /** True when list-all was capped by api.max_all_items (F22). */
+  truncated?: boolean;
 }
 
 /** One change of a batch. */

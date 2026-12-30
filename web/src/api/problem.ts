@@ -47,6 +47,7 @@ export const problemMessages: Partial<Record<ProblemCode, string>> = {
   tls_not_configured: "No server TLS certificate is configured on this server.",
   acme_not_configured: "ACME automatic certificate management is not configured on this server.",
   no_pending_csr: "There is no pending TLS certificate signing request on this server.",
+  invalid_regex: "The regular expression in the search query is not valid RE2 syntax.",
 };
 
 /** Default English explanation for a contract problem code, when one is defined. */

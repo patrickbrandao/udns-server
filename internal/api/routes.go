@@ -7,7 +7,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/auth"
 )
 
-// allRoutes returns all 114 operations of the contract.
+// allRoutes returns all 118 operations of the contract.
 func (a *API) allRoutes() []route {
 	const get, post, put, patch, del = http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete
 	const admin = auth.Administrator
@@ -23,7 +23,7 @@ func (a *API) allRoutes() []route {
 		{method: get, path: "/status", quiet: true, handle: a.getStatus},
 		{method: post, path: "/tools/tlsa-from-pem", body: maxTLSABody, handle: a.tlsaFromPEM},
 
-		{method: get, path: "/zones", role: auth.Viewer, credentials: anyCredential, query: lists("search", "query_log"), handle: a.listZones},
+		{method: get, path: "/zones", role: auth.Viewer, credentials: anyCredential, query: listsExtended("search", "query_log", "fields"), handle: a.listZones},
 		{method: post, path: "/zones", role: admin, tenantAdminAllowed: true, body: maxBody, handle: a.createZones},
 		{method: get, path: "/zones/{zone}", role: auth.Viewer, credentials: anyCredential, handle: a.getZone},
 		{method: del, path: "/zones/{zone}", role: admin, action: auth.ManageZone, version: needsVersion, handle: a.deleteZone},
@@ -41,7 +41,7 @@ func (a *API) allRoutes() []route {
 		{method: put, path: "/zones/{zone}/generate/{id}", role: admin, action: auth.ManageGenerate, query: []string{"view"}, version: needsVersion, body: maxBody, handle: a.updateGenerateRule},
 		{method: del, path: "/zones/{zone}/generate/{id}", role: admin, action: auth.ManageGenerate, query: []string{"view"}, version: noVersion, handle: a.deleteGenerateRule},
 		{method: get, path: "/zones/{zone}/rrsets", role: auth.Viewer, credentials: anyCredential,
-			query: lists("name", "type", "search", "active", "view", "include_inherited"), handle: a.listRRsets},
+			query: listsExtended("name", "type", "search", "active", "view", "include_inherited"), handle: a.listRRsets},
 		{method: get, path: "/zones/{zone}/rrsets/{name}/{type}", role: auth.Viewer, credentials: anyCredential,
 			query: []string{"view"}, handle: a.getRRset},
 		{method: put, path: "/zones/{zone}/rrsets/{name}/{type}", role: auth.Editor, credentials: anyCredential,
@@ -118,12 +118,12 @@ func (a *API) allRoutes() []route {
 		{method: get, path: "/audit", role: admin, query: lists("account"), handle: a.listAudit},
 		{method: get, path: "/access-log", role: admin, query: lists("account"), handle: a.listAccesses},
 
-		{method: get, path: "/record-groups", role: auth.Viewer, query: lists("search"), handle: a.listRecordGroups},
+		{method: get, path: "/record-groups", role: auth.Viewer, query: listsExtended("search"), handle: a.listRecordGroups},
 		{method: post, path: "/record-groups", role: admin, tenantAdminAllowed: true, body: maxBody, handle: a.createRecordGroup},
 		{method: get, path: "/record-groups/{group}", role: auth.Viewer, action: auth.ReadRecordGroup, handle: a.getRecordGroup},
 		{method: put, path: "/record-groups/{group}", role: admin, action: auth.ManageRecordGroup, version: needsVersion, body: maxBody, handle: a.updateRecordGroup},
 		{method: del, path: "/record-groups/{group}", role: admin, action: auth.ManageRecordGroup, query: []string{"force"}, version: needsVersion, handle: a.deleteRecordGroup},
-		{method: get, path: "/record-groups/{group}/rrsets", role: auth.Viewer, action: auth.ReadRecordGroup, query: lists("search", "type"), handle: a.listGroupRRsets},
+		{method: get, path: "/record-groups/{group}/rrsets", role: auth.Viewer, action: auth.ReadRecordGroup, query: listsExtended("search", "type"), handle: a.listGroupRRsets},
 		{method: put, path: "/record-groups/{group}/rrsets/{name}/{type}", role: admin, action: auth.EditRecordGroup, version: versionOrNew, body: maxBody, handle: a.putGroupRRset},
 		{method: del, path: "/record-groups/{group}/rrsets/{name}/{type}", role: admin, action: auth.EditRecordGroup, version: needsVersion, handle: a.deleteGroupRRset},
 		{method: post, path: "/record-groups/{group}/batches", role: admin, action: auth.EditRecordGroup, query: []string{"dry_run"}, body: maxBody, handle: a.createGroupBatch},
@@ -146,6 +146,11 @@ func (a *API) allRoutes() []route {
 		{method: get, path: "/keys/system", role: admin, action: auth.ReadSystemKeys, handle: a.getSystemKeysStatus},
 		{method: post, path: "/keys/system/generate-secret", role: admin, action: auth.ManageSystemKeys, handle: a.generateSystemSecret},
 		{method: post, path: "/keys/system/rotate-master-key", role: admin, action: auth.RotateMasterKey, body: maxSignIn, handle: a.rotateMasterKey},
+
+		{method: get, path: "/tree", role: auth.Viewer, query: []string{"include_disabled"}, handle: a.getDomainTree},
+		{method: get, path: "/tree/zone/{zone}", role: auth.Viewer, query: lists("view", "prefix", "depth", "include_inherited", "include_disabled"), handle: a.getZoneTree},
+		{method: get, path: "/tree/group/{group}", role: auth.Viewer, action: auth.ReadRecordGroup, query: lists("include_disabled"), handle: a.getGroupTree},
+		{method: get, path: "/search/records", role: auth.Viewer, query: listsExtended("q", "match", "scope", "type", "zone", "view", "source", "include_disabled"), handle: a.searchRecords},
 	}
 	for i := range routes {
 		routes[i].segments = strings.Split(routes[i].path[1:], "/")
@@ -155,5 +160,8 @@ func (a *API) allRoutes() []route {
 
 func getContract(*request) (reply, error) { return reply{body: contractJSON}, nil }
 
-// lists returns the parameters of a list with filters.
+// lists returns the parameters of a cursor-only list with filters.
 func lists(filters ...string) []string { return append(filters, pageQuery...) }
+
+// listsExtended returns the parameters of an F22 list supporting page, per_page, cursor, and limit.
+func listsExtended(filters ...string) []string { return append(filters, pageQueryExtended...) }

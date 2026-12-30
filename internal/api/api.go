@@ -18,6 +18,7 @@ import (
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
 	"github.com/patrickbrandao/udns-server/internal/cert"
+	"github.com/patrickbrandao/udns-server/internal/config"
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/dnssec"
 	"github.com/patrickbrandao/udns-server/internal/geoip"
@@ -113,6 +114,9 @@ type Store interface {
 	DeleteGenerateRule(ctx context.Context, zone dns.Name, view, id string, meta store.GenerateWriteMeta) (store.Result, error)
 	CommitZoneImportWithGenerate(ctx context.Context, req store.ZoneImportWithGenerateRequest) (store.Result, error)
 	GenerateWarnings(zone dns.Name, view string, maxXFRExpand int) []store.GenerateWarning
+
+	SearchRecords(ctx context.Context, req store.SearchRecordsRequest) (store.SearchRecordsResult, error)
+	ZoneTreeBranch(ctx context.Context, req store.ZoneTreeRequest) (store.ZoneTreeResult, error)
 }
 
 // QueryLogReader reads logged DNS queries from newest to oldest for GET /query-log/entries.
@@ -254,6 +258,15 @@ type Options struct {
 	// MaxXFRExpand mirrors transfer.max_xfr_expand for $GENERATE AXFR/IXFR warnings (default 4096 when unset; 0 disables expansion when MaxXFRExpandSet is true; F21).
 	MaxXFRExpand    int
 	MaxXFRExpandSet bool
+	// MaxAllItems mirrors api.max_all_items and caps per_page=all / limit=all list responses (default 10000 when <= 0; F22).
+	MaxAllItems int
+}
+
+func (a *API) maxAllItems() int {
+	if a.MaxAllItems > 0 {
+		return a.MaxAllItems
+	}
+	return config.DefaultAPIMaxAllItems
 }
 
 func (a *API) effectiveMaxXFRExpand() int {

@@ -23,7 +23,7 @@ import (
 )
 
 // pendingOperations lists future-phase OpenAPI operations not yet implemented.
-// All 114 operations of openapi.yaml are now active in activeOperations.
+// All 118 operations of openapi.yaml are now active in activeOperations.
 var pendingOperations = map[string]string{}
 
 // loadContractYAML reads openapi.yaml directly and parses it with internal/api/contract.
@@ -2207,6 +2207,21 @@ var activeOperations = map[string]opBuilder{
 			body:    map[string]any{"scope": "batch", "batch": ver},
 		}, nil
 	},
+	"getDomainTree": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/tree"}, nil
+	},
+	"getZoneTree": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/tree/zone/example.com"}, nil
+	},
+	"getGroupTree": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if _, err := r.ensureRecordGroup(ctx, "shared-group"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/tree/group/shared-group"}, nil
+	},
+	"searchRecords": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/search/records?q=example"}, nil
+	},
 }
 
 // runMatrix executes every active F2 operation from openapi.yaml against every actor over the real
@@ -2727,6 +2742,167 @@ func (r *runner) checkGenerateMultiTenant(ctx context.Context) error {
 	return nil
 }
 
+// checkNavigationMultiTenant verifies F22 numbered pagination, compact zones, lazy /tree* isolation,
+// and /search/records zero-oracle & RE2 invalid_regex behavior across multi-tenant actors (specs/024).
+func (r *runner) checkNavigationMultiTenant(ctx context.Context) error {
+	const (
+		visZone = "nav-vis.example.com"
+		subZone = "api.nav-vis.example.com"
+		hidZone = "nav-hid.other-tld"
+		visGrp  = "nav-shared-grp"
+	)
+	for _, z := range []string{visZone, subZone, hidZone} {
+		if _, err := r.createZone(ctx, z); err != nil {
+			return err
+		}
+	}
+	if _, err := r.createRecordGroup(ctx, visGrp); err != nil {
+		return err
+	}
+	if _, err := r.putGroupRRset(ctx, visGrp, "cdn", "A", []string{"192.0.2.55"}); err != nil {
+		return err
+	}
+	// Attach visGrp to BOTH visZone and hidZone so linked_zones filtering is proven!
+	for _, target := range []string{visZone, hidZone} {
+		res, err := r.adminCall(ctx, http.MethodPost, "/record-groups/"+visGrp+"/attach",
+			map[string]any{"targets": []any{map[string]any{"zone": target}}}, "", nil)
+		if err != nil || res.status != http.StatusOK {
+			return fmt.Errorf("attach %s to %s: err=%w status=%d body=%s", visGrp, target, err, res.status, res.body)
+		}
+	}
+	// Put a direct record in hidZone and a named view on visZone.
+	res, err := r.adminCall(ctx, http.MethodPut, "/zones/"+hidZone+"/rrsets/secret/A",
+		map[string]any{"ttl": 300, "records": []string{"198.51.100.99"}}, "", http.Header{"If-None-Match": {"*"}})
+	if err != nil || res.status != http.StatusOK {
+		return fmt.Errorf("put secret record in %s: err=%w status=%d body=%s", hidZone, err, res.status, res.body)
+	}
+	for _, vn := range []string{"nav-allow", "nav-hidden"} {
+		vRes, err := r.adminCall(ctx, http.MethodPost, "/zones/"+visZone+"/views",
+			map[string]any{"name": vn, "priority": 10, "networks": []string{"192.0.2.0/24"}}, "", nil)
+		if err != nil || vRes.status != http.StatusCreated {
+			return fmt.Errorf("create view %s on %s: err=%w status=%d body=%s", vn, visZone, err, vRes.status, vRes.body)
+		}
+	}
+	res, err = r.adminCall(ctx, http.MethodPut, "/zones/"+visZone+"/rrsets/int/A?view=nav-allow",
+		map[string]any{"ttl": 300, "records": []string{"192.0.2.11"}}, "", http.Header{"If-None-Match": {"*"}})
+	if err != nil || res.status != http.StatusOK {
+		return fmt.Errorf("put nav-allow record: err=%w status=%d body=%s", err, res.status, res.body)
+	}
+
+	// Create scoped viewer with explicit view access (@default=none, nav-allow=viewer) on visZone,
+	// full viewer on subZone, viewer on visGrp, and ZERO access on hidZone.
+	if _, err := r.createUser(ctx, "nav-scoped", tempPassword, false); err != nil {
+		return err
+	}
+	scopedCookie, err := r.signInPermanent(ctx, "nav-scoped", tempPassword, rolePassword)
+	if err != nil {
+		return err
+	}
+	vpRes, err := r.adminCall(ctx, http.MethodPut, "/users/nav-scoped/permissions/"+visZone, map[string]any{
+		"role":       "viewer",
+		"views_mode": "explicit",
+		"views":      []any{map[string]any{"view": "@default", "role": "none"}, map[string]any{"view": "nav-allow", "role": "viewer"}},
+	}, "", http.Header{"If-None-Match": {"*"}})
+	if err != nil || (vpRes.status != http.StatusOK && vpRes.status != http.StatusCreated) {
+		return fmt.Errorf("grant explicit perm on %s: err=%w status=%d body=%s", visZone, err, vpRes.status, vpRes.body)
+	}
+	if _, err := r.grantPermission(ctx, "nav-scoped", subZone, "viewer"); err != nil {
+		return err
+	}
+	if _, err := r.grantGroupPermission(ctx, "nav-scoped", visGrp, "viewer"); err != nil {
+		return err
+	}
+
+	// 1. GET /zones?page=1&per_page=all&fields=compact: returns only visible zones, with exact total_count.
+	zCompact, err := doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method: http.MethodGet, path: "/zones?page=1&per_page=all&fields=compact", cookie: scopedCookie, clientIP: r.nextIP(),
+	})
+	if err != nil || zCompact.status != http.StatusOK {
+		return fmt.Errorf("scoped GET /zones compact all: err=%w status=%d body=%s", err, zCompact.status, zCompact.body)
+	}
+	if strings.Contains(string(zCompact.body), hidZone) || !strings.Contains(string(zCompact.body), visZone) {
+		return fmt.Errorf("scoped GET /zones compact leaked/missed zones: %s", zCompact.body)
+	}
+
+	// 2. GET /tree: hides other-tld and hidZone completely; shows visZone and subZone nested under com.
+	treeRes, err := doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method: http.MethodGet, path: "/tree", cookie: scopedCookie, clientIP: r.nextIP(),
+	})
+	if err != nil || treeRes.status != http.StatusOK {
+		return fmt.Errorf("scoped GET /tree: err=%w status=%d body=%s", err, treeRes.status, treeRes.body)
+	}
+	if strings.Contains(string(treeRes.body), hidZone) || strings.Contains(string(treeRes.body), "other-tld") {
+		return fmt.Errorf("scoped GET /tree leaked hidden zone/TLD: %s", treeRes.body)
+	}
+
+	// 3. GET /tree/zone/{zone}: 404 on hidZone, 403 view_access_denied on ?view=@default, 404 on ?view=nav-hidden, 200 on ?view=nav-allow.
+	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method: http.MethodGet, path: "/tree/zone/" + hidZone, cookie: scopedCookie, clientIP: r.nextIP(),
+	})
+	if err != nil || res.status != http.StatusNotFound || res.problem.Code != "not_found" {
+		return fmt.Errorf("scoped GET /tree/zone/%s: err=%w status=%d code=%q, want 404 not_found", hidZone, err, res.status, res.problem.Code)
+	}
+	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method: http.MethodGet, path: "/tree/zone/" + visZone + "?view=@default", cookie: scopedCookie, clientIP: r.nextIP(),
+	})
+	if err != nil || res.status != http.StatusForbidden || res.problem.Code != "view_access_denied" {
+		return fmt.Errorf("scoped GET /tree/zone/%s?view=@default: err=%w status=%d code=%q, want 403 view_access_denied", visZone, err, res.status, res.problem.Code)
+	}
+	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method: http.MethodGet, path: "/tree/zone/" + visZone + "?view=nav-hidden", cookie: scopedCookie, clientIP: r.nextIP(),
+	})
+	if err != nil || res.status != http.StatusNotFound || res.problem.Code != "not_found" {
+		return fmt.Errorf("scoped GET /tree/zone/%s?view=nav-hidden: err=%w status=%d code=%q, want 404 not_found", visZone, err, res.status, res.problem.Code)
+	}
+	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method: http.MethodGet, path: "/tree/zone/" + visZone + "?view=nav-allow", cookie: scopedCookie, clientIP: r.nextIP(),
+	})
+	if err != nil || res.status != http.StatusOK || strings.Contains(string(res.body), "nav-hidden") {
+		return fmt.Errorf("scoped GET /tree/zone/%s?view=nav-allow: err=%w status=%d body=%s", visZone, err, res.status, res.body)
+	}
+
+	// 4. GET /tree/group/{group}: linked_zones must NOT leak hidZone or inaccessible @default of visZone!
+	gTreeRes, err := doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method: http.MethodGet, path: "/tree/group/" + visGrp, cookie: scopedCookie, clientIP: r.nextIP(),
+	})
+	if err != nil || gTreeRes.status != http.StatusOK {
+		return fmt.Errorf("scoped GET /tree/group/%s: err=%w status=%d body=%s", visGrp, err, gTreeRes.status, gTreeRes.body)
+	}
+	if strings.Contains(string(gTreeRes.body), hidZone) || strings.Contains(string(gTreeRes.body), visZone) {
+		return fmt.Errorf("scoped GET /tree/group/%s leaked inaccessible linked zones: %s", visGrp, gTreeRes.body)
+	}
+
+	// 5. GET /search/records: zero-oracle empty 200 for hidZone & nav-hidden, 422 invalid_regex on malformed RE2.
+	for _, qPath := range []string{
+		"/search/records?q=secret&zone=" + hidZone,
+		"/search/records?q=int&zone=" + visZone + "&view=nav-hidden",
+		"/search/records?q=secret",
+	} {
+		sRes, err := doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+			method: http.MethodGet, path: qPath, cookie: scopedCookie, clientIP: r.nextIP(),
+		})
+		if err != nil || sRes.status != http.StatusOK {
+			return fmt.Errorf("scoped GET %s: err=%w status=%d body=%s", qPath, err, sRes.status, sRes.body)
+		}
+		m, err := decodeMap(sRes.body)
+		if err != nil {
+			return err
+		}
+		if tc, _ := m["total_count"].(float64); tc != 0 {
+			return fmt.Errorf("scoped GET %s leaked results: %s", qPath, sRes.body)
+		}
+	}
+	badRe, err := doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method: http.MethodGet, path: "/search/records?q=[invalid&match=regex", cookie: scopedCookie, clientIP: r.nextIP(),
+	})
+	if err != nil || badRe.status != http.StatusUnprocessableEntity || badRe.problem.Code != "invalid_regex" {
+		return fmt.Errorf("invalid regex GET /search/records: err=%w status=%d code=%q, want 422 invalid_regex", err, badRe.status, badRe.problem.Code)
+	}
+
+	_, _ = fmt.Fprintf(r.out, "roles: F22 navigation multi-tenant checks passed (compact/all pagination, /tree*, /search/records zero-oracle, 422 invalid_regex)\n")
+	return nil
+}
+
 // runAll executes the complete end-to-end roles, proxy, %2F, X-UDNS-Account, and 100-login burst suite.
 func (r *runner) runAll(ctx context.Context, runBurst bool) error {
 	if err := r.waitReady(ctx); err != nil {
@@ -2748,6 +2924,9 @@ func (r *runner) runAll(ctx context.Context, runBurst bool) error {
 		return err
 	}
 	if err := r.checkGenerateMultiTenant(ctx); err != nil {
+		return err
+	}
+	if err := r.checkNavigationMultiTenant(ctx); err != nil {
 		return err
 	}
 	if runBurst {

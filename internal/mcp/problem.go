@@ -57,6 +57,7 @@ var statuses = map[string]int{
 	"group_apex_ns_forbidden": http.StatusUnprocessableEntity,
 	"group_merge_singleton":   http.StatusUnprocessableEntity,
 	"too_many_record_groups":  http.StatusUnprocessableEntity,
+	"invalid_regex":           http.StatusUnprocessableEntity,
 	"version_required":        http.StatusPreconditionRequired,
 	"rate_limited":            http.StatusTooManyRequests,
 	"internal_error":          http.StatusInternalServerError,
@@ -219,6 +220,9 @@ func problemOf(err error, write bool) *problem {
 		p := invalid("duplicate_record_group", fieldFinding("record_groups", sentence(store.ErrDuplicateRecordGroup)))
 		p.cause = err
 		return p
+	}
+	if errors.Is(err, store.ErrInvalidRegex) {
+		return &problem{code: "invalid_regex", detail: "The regular expression is not valid RE2 syntax.", cause: err}
 	}
 	for _, c := range []struct {
 		err          error

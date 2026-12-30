@@ -79,6 +79,7 @@ tags:
   - { name: DNSSEC, description: "State, DS records and change of the key." }
   - { name: TSIG keys, description: "Keys of a zone for DNS UPDATE and zone transfers." }
   - { name: Keys, description: "Unified private key inventory, server TLS/ACME certificates, and local operational keys (F20)." }
+  - { name: Navigation, description: "Domain tree navigation and global cross-zone record search (F22)." }
   - { name: Tokens, description: "API tokens of the own account." }
   - { name: Accounts, description: "Accounts and their roles in each zone." }
   - { name: Tenants, description: "Multi-tenant workspaces, resource quotas, and memberships." }
@@ -285,6 +286,10 @@ x-problem-codes:
     done: nothing
     meaning: A zone or named view can attach at most 32 record groups.
     fields: [errors]
+  - code: invalid_regex
+    status: 422
+    done: nothing
+    meaning: The regular expression in a record search query is malformed or uses syntax outside Go RE2 linear expressions.
   - code: version_required
     status: 428
     done: nothing
@@ -656,8 +661,14 @@ paths:
           in: query
           description: Only the zones with the query logging on, or off.
           schema: { type: boolean }
+        - name: fields
+          in: query
+          description: Response detail level (`full` default, or `compact` for lightweight large zone lists; F22).
+          schema: { type: string, enum: [full, compact], default: full }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
         - $ref: "#/components/parameters/Cursor"
-        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/LimitOrAll"
         - $ref: "#/components/parameters/ExpectedAccount"
       responses:
         "200":
@@ -681,6 +692,11 @@ paths:
                     content_version: 019c14182c00000000a1b2c3d4e5f607
                     version: 019bf9c58800000000a1b2c3d4e5f607
                 next_cursor: null
+                total_count: 1
+                page: 1
+                per_page: 100
+                total_pages: 1
+                truncated: false
         "400": { $ref: "#/components/responses/BadList" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/ForbiddenRead" }
@@ -1637,8 +1653,10 @@ paths:
           in: query
           description: When true, includes records inherited from attached Record Groups and legacy templates annotated with origin, source_group, merged_from, and overridden (F18). Not accepted with ACME-only or granular-rules tokens.
           schema: { type: boolean, default: false }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
         - $ref: "#/components/parameters/Cursor"
-        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/LimitOrAll"
         - $ref: "#/components/parameters/ExpectedAccount"
       responses:
         "200":
@@ -1673,6 +1691,11 @@ paths:
                     updated_by: null
                     version: 019c0ef1d000000000a1b2c3d4e5f607
                 next_cursor: null
+                total_count: 2
+                page: 1
+                per_page: 100
+                total_pages: 1
+                truncated: false
         "400": { $ref: "#/components/responses/BadList" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/ForbiddenRead" }
@@ -4897,8 +4920,10 @@ paths:
           in: query
           description: Only Record Groups whose name or description contains this text (case-insensitive).
           schema: { $ref: "#/components/schemas/SearchText" }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
         - $ref: "#/components/parameters/Cursor"
-        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/LimitOrAll"
         - $ref: "#/components/parameters/ExpectedAccount"
       responses:
         "200":
@@ -4920,6 +4945,11 @@ paths:
                     content_version: 019c14182c00000000a1b2c3d4e5f607
                     version: 019c14182c00000000a1b2c3d4e5f607
                 next_cursor: null
+                total_count: 1
+                page: 1
+                per_page: 100
+                total_pages: 1
+                truncated: false
         "400": { $ref: "#/components/responses/BadList" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/ForbiddenRead" }
@@ -5120,8 +5150,10 @@ paths:
           in: query
           description: Only record sets of this uppercase DNS RRtype.
           schema: { $ref: "#/components/schemas/RRType" }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
         - $ref: "#/components/parameters/Cursor"
-        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/LimitOrAll"
         - $ref: "#/components/parameters/ExpectedAccount"
       responses:
         "200":
@@ -5146,6 +5178,11 @@ paths:
                     updated_by: alice
                     version: 019c14182c00000000a1b2c3d4e5f607
                 next_cursor: null
+                total_count: 1
+                page: 1
+                per_page: 100
+                total_pages: 1
+                truncated: false
         "400": { $ref: "#/components/responses/BadList" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/ForbiddenRead" }
@@ -6249,6 +6286,335 @@ paths:
         "500": { $ref: "#/components/responses/WriteFailed" }
         "503": { $ref: "#/components/responses/WriteUnavailable" }
 
+  /tree:
+    get:
+      operationId: getDomainTree
+      tags: [Navigation]
+      summary: Root of the Domain Tree
+      description: |
+        Returns the hierarchical top-level navigation tree visible to the caller: virtual TLD roots containing hosted
+        zones (with nested visible subzones) and visible Record Groups with visible-scoped counts (F22).
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: viewer
+      x-phase: F22
+      parameters:
+        - name: include_disabled
+          in: query
+          description: Whether to include administratively disabled zones and Record Groups (default true).
+          schema: { type: boolean, default: true }
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Domain tree root visible to the caller.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DomainTree" }
+              example:
+                tlds:
+                  - tld: com
+                    zone_count: 2
+                    zones:
+                      - name: example.com
+                        kind: primary
+                        role: editor
+                        dnssec: active
+                        disabled: false
+                        rrset_count: 12
+                        generate_rule_count: 1
+                        record_groups: [std-site-01]
+                        default_view_role: editor
+                        accessible_views: [internal]
+                        tenant_id: null
+                        subzones:
+                          - name: api.example.com
+                            kind: primary
+                            role: editor
+                            dnssec: unsigned
+                            disabled: false
+                            rrset_count: 4
+                            generate_rule_count: 0
+                            record_groups: []
+                            default_view_role: editor
+                            accessible_views: []
+                            tenant_id: null
+                            subzones: []
+                record_groups:
+                  - name: std-site-01
+                    description: Standard web hosting records
+                    disabled: false
+                    rrset_count: 3
+                    zone_count: 1
+                    role: viewer
+                    tenant_id: null
+                total_zones: 2
+                total_groups: 1
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
+  /tree/zone/{zone}:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+    get:
+      operationId: getZoneTree
+      tags: [Navigation]
+      summary: Lazy expansion of a zone in the Domain Tree
+      description: |
+        Expands accessible views and relative subdomain/host branches of a zone on demand (F22), enforcing strict
+        multi-tenant view and Record Group visibility (specs/022).
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: viewer
+      x-phase: F22
+      parameters:
+        - name: view
+          in: query
+          description: Optional view to expand (`@default` or a named view). When omitted, lists accessible views and expands `@default` (or the sole accessible named view).
+          schema: { $ref: "#/components/schemas/TreeViewSelector" }
+        - name: prefix
+          in: query
+          description: Optional relative subdomain path to expand from (omit for zone root, `@` for apex only).
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 1010
+            x-free-text: true
+        - name: depth
+          in: query
+          description: Number of relative label levels to expand (1 to 4, default 1).
+          schema: { type: integer, minimum: 1, maximum: 4, default: 1 }
+        - name: include_inherited
+          in: query
+          description: Whether to include records inherited from visible Record Groups and templates (default true).
+          schema: { type: boolean, default: true }
+        - name: include_disabled
+          in: query
+          description: Whether to include administratively disabled records (default true).
+          schema: { type: boolean, default: true }
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Accessible views and expanded host branch of the zone.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZoneTree" }
+              example:
+                zone: example.com
+                kind: primary
+                role: editor
+                dnssec: active
+                disabled: false
+                default_view_role: editor
+                views:
+                  - name: "@default"
+                    is_default: true
+                    role: editor
+                    rrset_count: 12
+                    generate_rule_count: 1
+                    record_groups: [std-site-01]
+                linked_groups: [std-site-01]
+                generate_rule_count: 1
+                branch:
+                  view: null
+                  prefix: ""
+                  disabled: false
+                  total_children: 1
+                  next_cursor: null
+                  children:
+                    - label: www
+                      relative_name: www
+                      fqdn: www.example.com
+                      has_children: false
+                      child_count: 0
+                      rrset_count: 1
+                      own_rrset_count: 1
+                      group_rrset_count: 0
+                      records:
+                        - type: A
+                          ttl: 300
+                          record_count: 1
+                          preview: [192.0.2.1]
+                          active: true
+                          disabled: false
+                          origin: direct
+                          source_group: null
+                          overridden: false
+                      next_cursor: null
+                  records: []
+                  generate_rule_count: 1
+                  linked_groups: [std-site-01]
+        "400": { $ref: "#/components/responses/BadList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
+  /tree/group/{group}:
+    parameters:
+      - $ref: "#/components/parameters/RecordGroup"
+    get:
+      operationId: getGroupTree
+      tags: [Navigation]
+      summary: Lazy expansion of a Record Group in the Domain Tree
+      description: |
+        Expands records and caller-visible linked zones of a Record Group on demand (F22), filtering linked zones by
+        caller view visibility (specs/022).
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: viewer
+      x-phase: F22
+      parameters:
+        - name: include_disabled
+          in: query
+          description: Whether to include administratively disabled records and disabled linked zones (default true).
+          schema: { type: boolean, default: true }
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Record Group metadata, paginated records, and visible linked zones.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GroupTree" }
+              example:
+                group:
+                  name: std-site-01
+                  description: Standard web hosting records
+                  disabled: false
+                  allow_apex_ns: false
+                  rrset_count: 1
+                  inactive_rrset_count: 0
+                  zone_count: 1
+                  created_at: "2026-01-31T12:00:00Z"
+                  updated_at: "2026-01-31T12:05:00Z"
+                  content_version: 019c14182c00000000a1b2c3d4e5f607
+                  version: 019c14182c00000000a1b2c3d4e5f607
+                  tenant_id: null
+                  role: viewer
+                records:
+                  - name: www
+                    type: A
+                    ttl: 300
+                    records: [192.0.2.10]
+                    merge: false
+                    disabled: false
+                    active: true
+                total_records: 1
+                next_cursor: null
+                linked_zones:
+                  - zone: example.com
+                    view: null
+                    position: 0
+        "400": { $ref: "#/components/responses/BadList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
+  /search/records:
+    get:
+      operationId: searchRecords
+      tags: [Navigation]
+      summary: Global cross-zone record search
+      description: |
+        Searches records across all zones, views, Record Groups, and O(1) `$GENERATE` rules visible to the caller using
+        exact, substring, wildcard, or linear RE2 regular expression matching (F22). Out-of-scope zone or view filters
+        return an empty list with no existence oracle.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: viewer
+      x-phase: F22
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: Search query (1 to 255 characters). In `auto` mode, `/pattern/` selects RE2 regex and `*`/`?` selects wildcard.
+          schema: { $ref: "#/components/schemas/SearchText" }
+        - name: match
+          in: query
+          description: Matching strategy (`auto` default, `exact`, `substring`, `wildcard`, or `regex`).
+          schema: { $ref: "#/components/schemas/SearchMatchMode" }
+        - name: scope
+          in: query
+          description: Fields evaluated (`name` default, `value`, or `both`).
+          schema: { $ref: "#/components/schemas/SearchScope" }
+        - name: type
+          in: query
+          description: Optional uppercase DNS record type filter.
+          schema: { $ref: "#/components/schemas/RRType" }
+        - name: zone
+          in: query
+          description: Optional zone name filter. Out-of-scope or unknown zones return empty results without revealing existence.
+          schema: { $ref: "#/components/schemas/DnsName" }
+        - name: view
+          in: query
+          description: Optional view filter (`@default` or named view). Out-of-scope views return empty results without revealing existence.
+          schema: { $ref: "#/components/schemas/TreeViewSelector" }
+        - name: source
+          in: query
+          description: Origin filter (`all` default, `direct`, `group`, or `generate`).
+          schema: { $ref: "#/components/schemas/SearchSource" }
+        - name: include_disabled
+          in: query
+          description: Whether to include administratively disabled records, zones, and Record Groups (default true).
+          schema: { type: boolean, default: true }
+        - $ref: "#/components/parameters/Page"
+        - name: per_page
+          in: query
+          description: Results per page (1 to 500, default 50). Mutually exclusive with conflicting `limit`.
+          schema: { type: integer, minimum: 1, maximum: 500, default: 50 }
+        - $ref: "#/components/parameters/Cursor"
+        - name: limit
+          in: query
+          description: Maximum results per page (1 to 500, default 50). Mutually exclusive with conflicting `per_page`.
+          schema: { type: integer, minimum: 1, maximum: 500, default: 50 }
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Matching records within the caller's visible scope.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SearchRecordsPage" }
+              example:
+                items:
+                  - kind: zone_record
+                    fqdn: www.example.com
+                    name: www
+                    type: A
+                    ttl: 300
+                    records: [192.0.2.1]
+                    zone: example.com
+                    view: null
+                    origin: direct
+                    source_group: null
+                    overridden: false
+                    generate_rule_id: null
+                    active: true
+                    disabled: false
+                    exact_match: true
+                    matched_on: name
+                total_count: 1
+                page: 1
+                per_page: 50
+                total_pages: 1
+                next_cursor: null
+                truncated: false
+                effective_match_mode: auto
+        "400": { $ref: "#/components/responses/BadList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "422": { $ref: "#/components/responses/InvalidRegex" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
 components:
   securitySchemes:
     session:
@@ -6333,6 +6699,29 @@ components:
       in: query
       description: The most items in the page.
       schema: { type: integer, minimum: 1, maximum: 1000, default: 100 }
+    Page:
+      name: page
+      in: query
+      description: 1-based page number for numbered pagination (mutually exclusive with `cursor`; F22).
+      schema: { type: integer, minimum: 1, maximum: 1000000, default: 1 }
+    PerPage:
+      name: per_page
+      in: query
+      description: Items per page (`1` to `1000`) or `all` (capped by `api.max_all_items`; F22).
+      schema:
+        type: string
+        maxLength: 4
+        pattern: "^(all|[1-9][0-9]{0,2}|1000)$"
+        default: "100"
+    LimitOrAll:
+      name: limit
+      in: query
+      description: Maximum items in the page (`1` to `1000`) or `all` (capped by `api.max_all_items`; F22).
+      schema:
+        type: string
+        maxLength: 4
+        pattern: "^(all|[1-9][0-9]{0,2}|1000)$"
+        default: "100"
     DryRun:
       name: dry_run
       in: query
@@ -7009,6 +7398,18 @@ components:
             status: 503
             code: not_ready
             detail: The server is still receiving its first copy of the data.
+    InvalidRegex:
+      description: The regular expression in the search query is malformed or not valid RE2 syntax.
+      x-codes: [invalid_regex]
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+          example:
+            type: about:blank
+            title: Unprocessable Entity
+            status: 422
+            code: invalid_regex
+            detail: The regular expression is not valid RE2 syntax.
     WriteUnavailable:
       description: The server cannot make the change now. Nothing was done.
       headers:
@@ -7285,6 +7686,7 @@ components:
         - group_apex_ns_forbidden
         - group_merge_singleton
         - too_many_record_groups
+        - invalid_regex
         - version_required
         - rate_limited
         - too_many_attempts
@@ -8254,12 +8656,95 @@ components:
               maxLength: 63
               x-free-text: true
             - type: "null"
+    ZoneCompact:
+      description: Lightweight zone summary returned by `GET /zones?fields=compact` for large zone lists (F22).
+      type: object
+      required:
+        - name
+        - kind
+        - role
+        - rrset_count
+        - inactive_rrset_count
+        - dnssec
+        - disabled
+        - generate_rule_count
+        - record_groups
+        - tenant_id
+        - default_view_role
+        - accessible_views
+        - version
+        - updated_at
+      properties:
+        name: { $ref: "#/components/schemas/DnsName" }
+        kind: { $ref: "#/components/schemas/ZoneKind" }
+        role:
+          description: Role of the account in this zone, or of the token when it is less.
+          $ref: "#/components/schemas/Role"
+        rrset_count: { $ref: "#/components/schemas/Count" }
+        inactive_rrset_count:
+          description: Sets that are not in the answers.
+          $ref: "#/components/schemas/Count"
+        dnssec: { $ref: "#/components/schemas/DnssecState" }
+        disabled:
+          description: Whether this zone is administratively disabled from answering DNS queries.
+          type: boolean
+        generate_rule_count:
+          description: Total number of own and active inherited paired `$GENERATE` rules on the default view of this zone.
+          $ref: "#/components/schemas/Count"
+        record_groups:
+          description: Ordered list of caller-visible Record Group names attached to this primary zone.
+          type: array
+          maxItems: 32
+          items: { $ref: "#/components/schemas/RecordGroupName" }
+        tenant_id:
+          description: Optional Tenant slug owning this zone, or `null` for global zones.
+          oneOf:
+            - $ref: "#/components/schemas/TenantSlug"
+            - type: "null"
+        default_view_role:
+          description: Effective role of the caller in the default view (`@default`), or `null` when only named views are accessible.
+          oneOf:
+            - $ref: "#/components/schemas/DefaultViewRole"
+            - type: "null"
+        accessible_views:
+          description: Named views of this zone visible to the caller.
+          type: array
+          maxItems: 32
+          items: { $ref: "#/components/schemas/ViewName" }
+        version: { $ref: "#/components/schemas/Version" }
+        updated_at: { $ref: "#/components/schemas/Instant" }
+    ZoneListItem:
+      description: A full Zone object (`fields=full`) or lightweight ZoneCompact summary (`fields=compact`).
+      oneOf:
+        - $ref: "#/components/schemas/Zone"
+        - $ref: "#/components/schemas/ZoneCompact"
     ZonePage:
       type: object
       required: [items, next_cursor]
       properties:
-        items: { type: array, maxItems: 1000, items: { $ref: "#/components/schemas/Zone" } }
+        items: { type: array, maxItems: 100000, items: { $ref: "#/components/schemas/ZoneListItem" } }
         next_cursor: { $ref: "#/components/schemas/NextCursor" }
+        total_count:
+          description: Exact total number of matching zones within the caller's visible scope.
+          $ref: "#/components/schemas/Count"
+        page:
+          description: Current 1-based page number (present in numbered and `all` pagination modes).
+          type: integer
+          minimum: 1
+          maximum: 1000000
+        per_page:
+          description: Requested page size, or returned item count in `all` mode.
+          type: integer
+          minimum: 0
+          maximum: 100000
+        total_pages:
+          description: Total number of pages for the current `per_page` (`0` when `total_count` is `0`, `1` in `all` mode when non-empty).
+          type: integer
+          minimum: 0
+          maximum: 1000000
+        truncated:
+          description: True when `limit=all` or `per_page=all` was capped by the server `api.max_all_items` ceiling.
+          type: boolean
     ViewName:
       description: Name of a named view in a zone, lowercase ASCII letters, digits, hyphens and underscores, never `default`.
       type: string
@@ -8505,8 +8990,29 @@ components:
       type: object
       required: [items, next_cursor]
       properties:
-        items: { type: array, maxItems: 1000, items: { $ref: "#/components/schemas/RRset" } }
+        items: { type: array, maxItems: 100000, items: { $ref: "#/components/schemas/RRset" } }
         next_cursor: { $ref: "#/components/schemas/NextCursor" }
+        total_count:
+          description: Exact total number of matching record sets within the caller's visible scope.
+          $ref: "#/components/schemas/Count"
+        page:
+          description: Current 1-based page number (present in numbered and `all` pagination modes).
+          type: integer
+          minimum: 1
+          maximum: 1000000
+        per_page:
+          description: Requested page size, or returned item count in `all` mode.
+          type: integer
+          minimum: 0
+          maximum: 100000
+        total_pages:
+          description: Total number of pages for the current `per_page` (`0` when `total_count` is `0`, `1` in `all` mode when non-empty).
+          type: integer
+          minimum: 0
+          maximum: 1000000
+        truncated:
+          description: True when `limit=all` or `per_page=all` was capped by the server `api.max_all_items` ceiling.
+          type: boolean
     RRsetInput:
       type: object
       additionalProperties: false
@@ -9652,8 +10158,29 @@ components:
       type: object
       required: [items, next_cursor]
       properties:
-        items: { type: array, maxItems: 1000, items: { $ref: "#/components/schemas/RecordGroup" } }
+        items: { type: array, maxItems: 100000, items: { $ref: "#/components/schemas/RecordGroup" } }
         next_cursor: { $ref: "#/components/schemas/NextCursor" }
+        total_count:
+          description: Exact total number of matching Record Groups within the caller's visible scope.
+          $ref: "#/components/schemas/Count"
+        page:
+          description: Current 1-based page number (present in numbered and `all` pagination modes).
+          type: integer
+          minimum: 1
+          maximum: 1000000
+        per_page:
+          description: Requested page size, or returned item count in `all` mode.
+          type: integer
+          minimum: 0
+          maximum: 100000
+        total_pages:
+          description: Total number of pages for the current `per_page` (`0` when `total_count` is `0`, `1` in `all` mode when non-empty).
+          type: integer
+          minimum: 0
+          maximum: 1000000
+        truncated:
+          description: True when `limit=all` or `per_page=all` was capped by the server `api.max_all_items` ceiling.
+          type: boolean
     RecordGroupCreateRequest:
       type: object
       additionalProperties: false
@@ -9786,8 +10313,29 @@ components:
       type: object
       required: [items, next_cursor]
       properties:
-        items: { type: array, maxItems: 1000, items: { $ref: "#/components/schemas/GroupRRset" } }
+        items: { type: array, maxItems: 100000, items: { $ref: "#/components/schemas/GroupRRset" } }
         next_cursor: { $ref: "#/components/schemas/NextCursor" }
+        total_count:
+          description: Exact total number of matching Record Group RRsets.
+          $ref: "#/components/schemas/Count"
+        page:
+          description: Current 1-based page number (present in numbered and `all` pagination modes).
+          type: integer
+          minimum: 1
+          maximum: 1000000
+        per_page:
+          description: Requested page size, or returned item count in `all` mode.
+          type: integer
+          minimum: 0
+          maximum: 100000
+        total_pages:
+          description: Total number of pages for the current `per_page` (`0` when `total_count` is `0`, `1` in `all` mode when non-empty).
+          type: integer
+          minimum: 0
+          maximum: 1000000
+        truncated:
+          description: True when `limit=all` or `per_page=all` was capped by the server `api.max_all_items` ceiling.
+          type: boolean
     GroupRRsetPutRequest:
       type: object
       additionalProperties: false
@@ -11071,3 +11619,421 @@ components:
           type: array
           maxItems: 1000
           items: { $ref: "#/components/schemas/GenerateWarning" }
+
+    # --- Navigation: Domain Tree & Global Search (F22) -----------------------------------
+    TreeViewSelector:
+      description: View selector (`@default` for the default view, or a named view identifier).
+      type: string
+      minLength: 1
+      maxLength: 63
+      pattern: "^(@default|[a-z0-9][a-z0-9_-]*)$"
+    SearchMatchMode:
+      description: Matching mode for global cross-zone record search (F22).
+      type: string
+      enum: [auto, exact, substring, wildcard, regex]
+      default: auto
+    SearchScope:
+      description: Fields evaluated by global cross-zone record search (F22).
+      type: string
+      enum: [name, value, both]
+      default: name
+    SearchSource:
+      description: Record origin filter for global cross-zone record search (F22).
+      type: string
+      enum: [all, direct, group, generate]
+      default: all
+    SearchResultKind:
+      description: Whether a search result belongs to a zone/view or a Record Group definition.
+      type: string
+      enum: [zone_record, group_record]
+    NavigationOrigin:
+      description: Provenance of a record in Domain Tree and global search responses.
+      type: string
+      enum: [direct, group, generate, template]
+    TreeZoneLeaf:
+      description: Zone summary fields shared across Domain Tree hierarchy levels.
+      type: object
+      required:
+        - name
+        - kind
+        - role
+        - dnssec
+        - disabled
+        - rrset_count
+        - generate_rule_count
+        - record_groups
+        - default_view_role
+        - accessible_views
+        - tenant_id
+      properties:
+        name: { $ref: "#/components/schemas/DnsName" }
+        kind: { $ref: "#/components/schemas/ZoneKind" }
+        role: { $ref: "#/components/schemas/Role" }
+        dnssec: { $ref: "#/components/schemas/DnssecState" }
+        disabled: { type: boolean }
+        rrset_count: { $ref: "#/components/schemas/Count" }
+        generate_rule_count: { $ref: "#/components/schemas/Count" }
+        record_groups:
+          type: array
+          maxItems: 32
+          items: { $ref: "#/components/schemas/RecordGroupName" }
+        default_view_role:
+          oneOf:
+            - $ref: "#/components/schemas/DefaultViewRole"
+            - type: "null"
+        accessible_views:
+          type: array
+          maxItems: 32
+          items: { $ref: "#/components/schemas/ViewName" }
+        tenant_id:
+          oneOf:
+            - $ref: "#/components/schemas/TenantSlug"
+            - type: "null"
+    TreeZoneNodeL4:
+      allOf:
+        - $ref: "#/components/schemas/TreeZoneLeaf"
+        - type: object
+          properties:
+            subzones:
+              type: array
+              maxItems: 100000
+              items: { $ref: "#/components/schemas/TreeZoneLeaf" }
+    TreeZoneNodeL3:
+      allOf:
+        - $ref: "#/components/schemas/TreeZoneLeaf"
+        - type: object
+          properties:
+            subzones:
+              type: array
+              maxItems: 100000
+              items: { $ref: "#/components/schemas/TreeZoneNodeL4" }
+    TreeZoneNodeL2:
+      allOf:
+        - $ref: "#/components/schemas/TreeZoneLeaf"
+        - type: object
+          properties:
+            subzones:
+              type: array
+              maxItems: 100000
+              items: { $ref: "#/components/schemas/TreeZoneNodeL3" }
+    TreeZoneNode:
+      description: Hosted zone node in the Domain Tree with nested visible subzones.
+      allOf:
+        - $ref: "#/components/schemas/TreeZoneLeaf"
+        - type: object
+          properties:
+            subzones:
+              type: array
+              maxItems: 100000
+              items: { $ref: "#/components/schemas/TreeZoneNodeL2" }
+    TreeTldNode:
+      description: Virtual TLD folder grouping visible hosted zones in the Domain Tree.
+      type: object
+      required: [tld, zone_count, zones]
+      properties:
+        tld:
+          type: string
+          minLength: 1
+          maxLength: 255
+          x-free-text: true
+        zone_count: { $ref: "#/components/schemas/Count" }
+        zones:
+          type: array
+          maxItems: 100000
+          items: { $ref: "#/components/schemas/TreeZoneNode" }
+    TreeRecordGroupNode:
+      description: Record Group summary node in the Domain Tree root.
+      type: object
+      required: [name, description, disabled, rrset_count, zone_count, tenant_id]
+      properties:
+        name: { $ref: "#/components/schemas/RecordGroupName" }
+        description: { $ref: "#/components/schemas/RecordGroupDescription" }
+        disabled: { type: boolean }
+        rrset_count: { $ref: "#/components/schemas/Count" }
+        zone_count:
+          description: Number of caller-visible zones and named views linked to this Record Group.
+          $ref: "#/components/schemas/Count"
+        role: { $ref: "#/components/schemas/GroupRole" }
+        tenant_id:
+          oneOf:
+            - $ref: "#/components/schemas/TenantSlug"
+            - type: "null"
+    DomainTree:
+      description: Top-level Domain Tree root containing visible TLDs, zones, and Record Groups (F22).
+      type: object
+      required: [tlds, record_groups, total_zones, total_groups]
+      properties:
+        tlds:
+          type: array
+          maxItems: 10000
+          items: { $ref: "#/components/schemas/TreeTldNode" }
+        record_groups:
+          type: array
+          maxItems: 100000
+          items: { $ref: "#/components/schemas/TreeRecordGroupNode" }
+        total_zones: { $ref: "#/components/schemas/Count" }
+        total_groups: { $ref: "#/components/schemas/Count" }
+    TreeViewSummary:
+      description: Accessible view entry of a zone in `GET /tree/zone/{zone}`.
+      type: object
+      required: [name, is_default, role, rrset_count, generate_rule_count, record_groups]
+      properties:
+        name: { $ref: "#/components/schemas/TreeViewSelector" }
+        is_default: { type: boolean }
+        role: { $ref: "#/components/schemas/DefaultViewRole" }
+        priority: { $ref: "#/components/schemas/ViewPriority" }
+        rrset_count: { $ref: "#/components/schemas/Count" }
+        generate_rule_count: { $ref: "#/components/schemas/Count" }
+        record_groups:
+          type: array
+          maxItems: 32
+          items: { $ref: "#/components/schemas/RecordGroupName" }
+    TreeRRsetSummary:
+      description: Compact RRset summary attached to a host node in `GET /tree/zone/{zone}`.
+      type: object
+      required: [type, ttl, record_count, preview, active, disabled, origin, source_group, overridden]
+      properties:
+        type: { $ref: "#/components/schemas/RRType" }
+        ttl: { $ref: "#/components/schemas/Ttl" }
+        record_count: { $ref: "#/components/schemas/Count" }
+        preview:
+          type: array
+          maxItems: 3
+          items: { $ref: "#/components/schemas/RecordData" }
+        active: { type: boolean }
+        disabled: { type: boolean }
+        origin: { $ref: "#/components/schemas/NavigationOrigin" }
+        source_group:
+          oneOf:
+            - $ref: "#/components/schemas/RecordGroupName"
+            - type: "null"
+        merged_from:
+          type: array
+          maxItems: 32
+          items: { $ref: "#/components/schemas/RecordGroupName" }
+        overridden: { type: boolean }
+    ZoneTreeNodeLeaf:
+      description: One hierarchical label node inside an expanded zone/view branch.
+      type: object
+      required:
+        - label
+        - relative_name
+        - fqdn
+        - has_children
+        - child_count
+        - rrset_count
+        - own_rrset_count
+        - group_rrset_count
+        - records
+        - next_cursor
+      properties:
+        label:
+          type: string
+          minLength: 1
+          maxLength: 255
+          x-free-text: true
+        relative_name: { $ref: "#/components/schemas/RelativeName" }
+        fqdn: { $ref: "#/components/schemas/DnsName" }
+        has_children: { type: boolean }
+        child_count: { $ref: "#/components/schemas/Count" }
+        rrset_count: { $ref: "#/components/schemas/Count" }
+        own_rrset_count: { $ref: "#/components/schemas/Count" }
+        group_rrset_count: { $ref: "#/components/schemas/Count" }
+        records:
+          type: array
+          maxItems: 1000
+          items: { $ref: "#/components/schemas/TreeRRsetSummary" }
+        next_cursor: { $ref: "#/components/schemas/NextCursor" }
+    ZoneTreeNodeL3:
+      allOf:
+        - $ref: "#/components/schemas/ZoneTreeNodeLeaf"
+        - type: object
+          properties:
+            children:
+              type: array
+              maxItems: 1000
+              items: { $ref: "#/components/schemas/ZoneTreeNodeLeaf" }
+    ZoneTreeNodeL2:
+      allOf:
+        - $ref: "#/components/schemas/ZoneTreeNodeLeaf"
+        - type: object
+          properties:
+            children:
+              type: array
+              maxItems: 1000
+              items: { $ref: "#/components/schemas/ZoneTreeNodeL3" }
+    ZoneTreeNode:
+      allOf:
+        - $ref: "#/components/schemas/ZoneTreeNodeLeaf"
+        - type: object
+          properties:
+            children:
+              type: array
+              maxItems: 1000
+              items: { $ref: "#/components/schemas/ZoneTreeNodeL2" }
+    ZoneTreeBranch:
+      description: Paginated lazy expansion of relative subdomain labels inside a zone or view.
+      type: object
+      required: [view, prefix, disabled, total_children, next_cursor, children, records, generate_rule_count, linked_groups]
+      properties:
+        view:
+          oneOf:
+            - $ref: "#/components/schemas/ViewName"
+            - type: "null"
+        prefix:
+          type: string
+          maxLength: 1010
+          x-free-text: true
+        disabled: { type: boolean }
+        total_children: { $ref: "#/components/schemas/Count" }
+        next_cursor: { $ref: "#/components/schemas/NextCursor" }
+        children:
+          type: array
+          maxItems: 1000
+          items: { $ref: "#/components/schemas/ZoneTreeNode" }
+        records:
+          type: array
+          maxItems: 1000
+          items: { $ref: "#/components/schemas/TreeRRsetSummary" }
+        generate_rule_count: { $ref: "#/components/schemas/Count" }
+        linked_groups:
+          type: array
+          maxItems: 32
+          items: { $ref: "#/components/schemas/RecordGroupName" }
+    ZoneTree:
+      description: Accessible views and optional expanded branch for a zone in the Domain Tree (F22).
+      type: object
+      required: [zone, kind, role, dnssec, disabled, default_view_role, views, linked_groups, generate_rule_count, branch]
+      properties:
+        zone: { $ref: "#/components/schemas/DnsName" }
+        kind: { $ref: "#/components/schemas/ZoneKind" }
+        role: { $ref: "#/components/schemas/Role" }
+        dnssec: { $ref: "#/components/schemas/DnssecState" }
+        disabled: { type: boolean }
+        default_view_role:
+          oneOf:
+            - $ref: "#/components/schemas/DefaultViewRole"
+            - type: "null"
+        views:
+          type: array
+          maxItems: 33
+          items: { $ref: "#/components/schemas/TreeViewSummary" }
+        linked_groups:
+          type: array
+          maxItems: 32
+          items: { $ref: "#/components/schemas/RecordGroupName" }
+        generate_rule_count: { $ref: "#/components/schemas/Count" }
+        branch:
+          oneOf:
+            - $ref: "#/components/schemas/ZoneTreeBranch"
+            - type: "null"
+    GroupTreeRecord:
+      description: Summary of one RRset inside an expanded Record Group tree node.
+      type: object
+      required: [name, type, ttl, records, merge, disabled, active]
+      properties:
+        name: { $ref: "#/components/schemas/RelativeName" }
+        type: { $ref: "#/components/schemas/RRType" }
+        ttl: { $ref: "#/components/schemas/Ttl" }
+        records: { $ref: "#/components/schemas/RecordList" }
+        merge: { type: boolean }
+        disabled: { type: boolean }
+        active: { type: boolean }
+    GroupTree:
+      description: Lazy expansion of a Record Group with its records and caller-visible linked zones (F22).
+      type: object
+      required: [group, records, total_records, next_cursor, linked_zones]
+      properties:
+        group: { $ref: "#/components/schemas/RecordGroup" }
+        records:
+          type: array
+          maxItems: 1000
+          items: { $ref: "#/components/schemas/GroupTreeRecord" }
+        total_records: { $ref: "#/components/schemas/Count" }
+        next_cursor: { $ref: "#/components/schemas/NextCursor" }
+        linked_zones:
+          type: array
+          maxItems: 100000
+          items: { $ref: "#/components/schemas/GroupZoneLink" }
+    SearchRecordMatch:
+      description: One record matching a global cross-zone search query (F22).
+      type: object
+      required:
+        - kind
+        - fqdn
+        - name
+        - type
+        - ttl
+        - records
+        - zone
+        - view
+        - origin
+        - source_group
+        - overridden
+        - generate_rule_id
+        - active
+        - disabled
+      properties:
+        kind: { $ref: "#/components/schemas/SearchResultKind" }
+        fqdn:
+          oneOf:
+            - $ref: "#/components/schemas/DnsName"
+            - type: "null"
+        name: { $ref: "#/components/schemas/RelativeName" }
+        type: { $ref: "#/components/schemas/RRType" }
+        ttl: { $ref: "#/components/schemas/Ttl" }
+        records: { $ref: "#/components/schemas/RecordList" }
+        zone:
+          oneOf:
+            - $ref: "#/components/schemas/DnsName"
+            - type: "null"
+        view:
+          oneOf:
+            - $ref: "#/components/schemas/ViewName"
+            - type: "null"
+        origin: { $ref: "#/components/schemas/NavigationOrigin" }
+        source_group:
+          oneOf:
+            - $ref: "#/components/schemas/RecordGroupName"
+            - type: "null"
+        merged_from:
+          type: array
+          maxItems: 32
+          items: { $ref: "#/components/schemas/RecordGroupName" }
+        overridden: { type: boolean }
+        generate_rule_id:
+          oneOf:
+            - $ref: "#/components/schemas/GenerateRuleId"
+            - type: "null"
+        inherited_pair: { type: boolean }
+        active: { type: boolean }
+        disabled: { type: boolean }
+        exact_match: { type: boolean }
+        matched_on:
+          type: string
+          enum: [name, value, both]
+    SearchRecordsPage:
+      description: Paginated global cross-zone record search response (F22).
+      type: object
+      required: [items, total_count, next_cursor, truncated, effective_match_mode]
+      properties:
+        items:
+          type: array
+          maxItems: 500
+          items: { $ref: "#/components/schemas/SearchRecordMatch" }
+        total_count: { $ref: "#/components/schemas/Count" }
+        page:
+          type: integer
+          minimum: 1
+          maximum: 1000000
+        per_page:
+          type: integer
+          minimum: 1
+          maximum: 500
+        total_pages:
+          type: integer
+          minimum: 0
+          maximum: 1000000
+        next_cursor: { $ref: "#/components/schemas/NextCursor" }
+        truncated: { type: boolean }
+        effective_match_mode: { $ref: "#/components/schemas/SearchMatchMode" }

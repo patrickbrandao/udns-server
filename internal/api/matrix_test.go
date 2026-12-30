@@ -16,7 +16,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
-// pending has the operations of the contract that the server does not have yet. All 114 operations of the
+// pending has the operations of the contract that the server does not have yet. All 118 operations of the
 // contract are now active.
 var pending = map[string]string{}
 
@@ -758,6 +758,19 @@ var samples = map[string]func(x *tester, who actor, n int) call{
 			body: map[string]any{"confirm": true, "force": true},
 		}
 	},
+	"getDomainTree": func(*tester, actor, int) call {
+		return call{path: "/tree"}
+	},
+	"getZoneTree": func(*tester, actor, int) call {
+		return call{path: "/tree/zone/example.com"}
+	},
+	"getGroupTree": func(x *tester, _ actor, _ int) call {
+		ensureSharedGroup(x)
+		return call{path: "/tree/group/shared-group"}
+	},
+	"searchRecords": func(*tester, actor, int) call {
+		return call{path: "/search/records?q=example"}
+	},
 }
 
 // actor is somebody who makes requests.
@@ -899,9 +912,13 @@ func TestRoutesOfContract(t *testing.T) {
 				query += "view "
 			case strings.HasSuffix(reference, "/AccountFilter<nil>"):
 				query += "account "
+			case strings.HasSuffix(reference, "/Page<nil>"):
+				query += "page "
+			case strings.HasSuffix(reference, "/PerPage<nil>"):
+				query += "per_page "
 			case strings.HasSuffix(reference, "/Cursor<nil>"):
 				query += "cursor "
-			case strings.HasSuffix(reference, "/Limit<nil>"):
+			case strings.HasSuffix(reference, "/Limit<nil>"), strings.HasSuffix(reference, "/LimitOrAll<nil>"):
 				query += "limit "
 			case p["in"] == "query":
 				query += fmt.Sprint(p["name"], " ")
@@ -1054,21 +1071,27 @@ func TestRefusals(t *testing.T) {
 			refused(403, "forged_request", func(c *call) { c.noOrigin = true })
 			refused(403, "forged_request", func(c *call) { c.header["X-Udns-Request"] = []string{"web", "web"} })
 		}
-		refused(400, "malformed_request", func(c *call) { c.path += "?nothing=1" })
-		refused(400, "malformed_request", func(c *call) { c.path += "?%zz" })
-		for _, name := range route.query {
-			refused(400, "malformed_request", func(c *call) { c.path += "?" + name + "=1&" + name + "=1" })
+		addQuery := func(path, kv string) string {
+			if strings.Contains(path, "?") {
+				return path + "&" + kv
+			}
+			return path + "?" + kv
 		}
-		for _, name := range []string{"dry_run", "active", "query_log", "include_inherited", "force"} {
+		refused(400, "malformed_request", func(c *call) { c.path = addQuery(c.path, "nothing=1") })
+		refused(400, "malformed_request", func(c *call) { c.path = addQuery(c.path, "%zz") })
+		for _, name := range route.query {
+			refused(400, "malformed_request", func(c *call) { c.path = addQuery(c.path, name+"=1&"+name+"=1") })
+		}
+		for _, name := range []string{"dry_run", "active", "query_log", "include_inherited", "include_disabled", "force"} {
 			if slices.Contains(route.query, name) {
 				for _, value := range []string{"", "1", "True", "yes"} {
-					refused(400, "malformed_request", func(c *call) { c.path += "?" + name + "=" + value })
+					refused(400, "malformed_request", func(c *call) { c.path = addQuery(c.path, name+"="+value) })
 				}
 			}
 		}
 		if slices.Contains(route.query, "search") {
-			refused(400, "malformed_request", func(c *call) { c.path += "?search=" })
-			refused(400, "malformed_request", func(c *call) { c.path += "?search=" + strings.Repeat("a", 256) })
+			refused(400, "malformed_request", func(c *call) { c.path = addQuery(c.path, "search=") })
+			refused(400, "malformed_request", func(c *call) { c.path = addQuery(c.path, "search="+strings.Repeat("a", 256)) })
 		}
 		if slices.Contains(route.query, "type") {
 			filters := []string{"type=", "type=nothing", "name=", "name=a..b"}
@@ -1078,32 +1101,40 @@ func TestRefusals(t *testing.T) {
 				filters = append(filters, "name=.")
 			}
 			for _, filter := range filters {
-				refused(400, "malformed_request", func(c *call) { c.path += "?" + filter })
+				refused(400, "malformed_request", func(c *call) { c.path = addQuery(c.path, filter) })
 			}
 		}
 		if slices.Contains(route.query, "zone") {
 			for _, z := range []string{"", ".", "a..b"} {
-				refused(400, "malformed_request", func(c *call) { c.path += "?zone=" + z })
+				refused(400, "malformed_request", func(c *call) { c.path = addQuery(c.path, "zone="+z) })
 			}
 		}
 		if slices.Contains(route.query, "view") {
 			for _, v := range []string{"", "default", "UPPER", "-bad", "a.b", strings.Repeat("a", 64)} {
-				refused(400, "malformed_request", func(c *call) { c.path += "?view=" + v })
+				refused(400, "malformed_request", func(c *call) { c.path = addQuery(c.path, "view="+v) })
 			}
 		}
 		if slices.Contains(route.query, "account") {
 			for _, acc := range []string{"", ".bad", "a%20b", strings.Repeat("a", 65)} {
-				refused(400, "malformed_request", func(c *call) { c.path += "?account=" + acc })
+				refused(400, "malformed_request", func(c *call) { c.path = addQuery(c.path, "account="+acc) })
 			}
 		}
 		if slices.Contains(route.query, "limit") {
 			for _, limit := range []string{"", "0", "1001", "01", "-1", "a", "+1"} {
-				refused(400, "malformed_request", func(c *call) { c.path += "?limit=" + strings.ReplaceAll(limit, "+", "%2B") })
+				refused(400, "malformed_request", func(c *call) { c.path = addQuery(c.path, "limit="+strings.ReplaceAll(limit, "+", "%2B")) })
 			}
 			if slices.Contains(route.query, "cursor") {
 				for _, cursor := range []string{"", "a", "AAAAAAAAAAAAAAAA", "%20"} {
-					refused(400, "invalid_cursor", func(c *call) { c.path += "?cursor=" + cursor })
+					refused(400, "invalid_cursor", func(c *call) { c.path = addQuery(c.path, "cursor="+cursor) })
 				}
+			}
+		}
+		if slices.Contains(route.query, "page") {
+			for _, p := range []string{"", "0", "-1", "01", "1000001", "a"} {
+				refused(400, "malformed_request", func(c *call) { c.path = addQuery(c.path, "page="+p) })
+			}
+			if slices.Contains(route.query, "cursor") {
+				refused(400, "malformed_request", func(c *call) { c.path = addQuery(c.path, "page=1&cursor=abc") })
 			}
 		}
 		if route.version != noVersion {

@@ -56,20 +56,23 @@ type toolSpec struct {
 	run                    func(s *Server, r *request, args jsontext.Value) (any, error)
 }
 
-// catalog holds the 49 tools defined in specs/012, specs/020, specs/021, specs/022, specs/023, D-0055, D-0069, D-0070, D-0071, and D-0072.
+// catalog holds the 51 tools defined in specs/012, specs/020, specs/021, specs/022, specs/023, specs/024, D-0055, D-0069, D-0070, D-0071, D-0072, and D-0073.
 // Accounts, passwords, tokens, and permissions remain strictly excluded from MCP (specs/012:36-37).
 var catalog = []toolSpec{
 	{
 		def: Tool{
 			Name:        "list_zones",
-			Description: "List DNS zones visible to the authenticated token in canonical order, with optional search and pagination.",
+			Description: "List DNS zones visible to the authenticated token in canonical order, with optional search, compact mode, numbered pagination, cursor pagination, or list-all mode (limit/per_page=\"all\").",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"search":    map[string]any{"type": "string", "minLength": 1, "maxLength": 255, "description": "Filter zones whose name contains this text."},
 					"query_log": map[string]any{"type": "boolean", "description": "Filter zones by query logging status."},
-					"cursor":    map[string]any{"type": "string", "description": "Opaque pagination cursor returned by a previous call."},
-					"limit":     map[string]any{"type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum number of zones to return (default 100)."},
+					"fields":    map[string]any{"type": "string", "enum": []string{"full", "compact"}, "description": "Response detail level: \"full\" (default) or \"compact\"."},
+					"page":      map[string]any{"type": "integer", "minimum": 1, "maximum": 1000000, "description": "1-based page number (mutually exclusive with cursor)."},
+					"per_page":  map[string]any{"oneOf": []any{map[string]any{"type": "integer", "minimum": 1, "maximum": 1000}, map[string]any{"const": "all"}}, "description": "Items per page (1-1000) or \"all\" (capped by api.max_all_items)."},
+					"cursor":    map[string]any{"type": "string", "description": "Opaque pagination cursor returned by a previous call (mutually exclusive with page and \"all\")."},
+					"limit":     map[string]any{"oneOf": []any{map[string]any{"type": "integer", "minimum": 1, "maximum": 1000}, map[string]any{"const": "all"}}, "description": "Maximum number of zones to return (1-1000, default 100) or \"all\" (capped by api.max_all_items)."},
 				},
 				"additionalProperties": false,
 			},
@@ -140,7 +143,7 @@ var catalog = []toolSpec{
 	{
 		def: Tool{
 			Name:        "list_records",
-			Description: "List record sets (RRsets) of a zone in canonical order, with optional name, type, search, active, and pagination filters.",
+			Description: "List record sets (RRsets) of a zone in canonical order, with optional name, type, search, active, numbered pagination, cursor pagination, or list-all mode (limit/per_page=\"all\").",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"zone"},
@@ -152,8 +155,10 @@ var catalog = []toolSpec{
 					"search":            map[string]any{"type": "string", "minLength": 1, "maxLength": 255, "description": "Filter records whose relative name contains this text."},
 					"active":            map[string]any{"type": "boolean", "description": "Filter by active or inactive status."},
 					"include_inherited": map[string]any{"type": "boolean", "description": "When true, include effective and overridden records inherited from attached record groups (default false)."},
-					"cursor":            map[string]any{"type": "string", "description": "Opaque pagination cursor."},
-					"limit":             map[string]any{"type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum number of record sets to return (default 100)."},
+					"page":              map[string]any{"type": "integer", "minimum": 1, "maximum": 1000000, "description": "1-based page number (mutually exclusive with cursor)."},
+					"per_page":          map[string]any{"oneOf": []any{map[string]any{"type": "integer", "minimum": 1, "maximum": 1000}, map[string]any{"const": "all"}}, "description": "Items per page (1-1000) or \"all\" (capped by api.max_all_items)."},
+					"cursor":            map[string]any{"type": "string", "description": "Opaque pagination cursor (mutually exclusive with page and \"all\")."},
+					"limit":             map[string]any{"oneOf": []any{map[string]any{"type": "integer", "minimum": 1, "maximum": 1000}, map[string]any{"const": "all"}}, "description": "Maximum number of record sets to return (1-1000, default 100) or \"all\" (capped by api.max_all_items)."},
 				},
 				"additionalProperties": false,
 			},
@@ -1555,6 +1560,74 @@ var catalog = []toolSpec{
 		acmeAllowed:  false,
 		requiresZone: true,
 		run:          (*Server).toolPreviewGenerateRule,
+	},
+	{
+		def: Tool{
+			Name:        "get_domain_tree",
+			Description: "Navigate the hierarchical Domain Tree on demand: omit zone and group for the root (TLDs, visible zones with nested subzones, and visible record groups), specify zone to lazily expand views and host branches, or specify group to inspect its records and caller-visible linked zones.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"zone":              map[string]any{"type": "string", "description": "Optional complete DNS zone name to expand (mutually exclusive with group)."},
+					"group":             map[string]any{"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9][a-z0-9_-]*$", "description": "Optional Record Group name to expand (mutually exclusive with zone)."},
+					"view":              map[string]any{"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^(@default|[a-z0-9][a-z0-9_-]*)$", "description": "Optional view selector (@default or named view) when expanding a zone."},
+					"prefix":            map[string]any{"type": "string", "minLength": 1, "maxLength": 1010, "description": "Optional relative subdomain path to expand from within a zone (@ for apex only)."},
+					"depth":             map[string]any{"type": "integer", "minimum": 1, "maximum": 4, "description": "Number of relative label levels to expand within a zone (1 to 4, default 1)."},
+					"include_inherited": map[string]any{"type": "boolean", "description": "When expanding a zone, include records inherited from visible record groups and templates (default true)."},
+					"include_disabled":  map[string]any{"type": "boolean", "description": "Include administratively disabled zones, groups, and records (default true)."},
+					"limit":             map[string]any{"type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum child nodes (zone) or records (group) per page (default 100)."},
+					"cursor":            map[string]any{"type": "string", "description": "Opaque pagination cursor returned by a previous zone or group tree call."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Get domain tree",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:      auth.Viewer,
+		acmeAllowed:  false,
+		requiresZone: false,
+		run:          (*Server).toolGetDomainTree,
+	},
+	{
+		def: Tool{
+			Name:        "search_records",
+			Description: "Search records across all zones, views, Record Groups, and O(1) $GENERATE rules visible to the token using exact, substring, wildcard, or linear RE2 regex matching (2s timeout, max 5000 results). Out-of-scope zone or view filters return an empty list without revealing existence.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"q"},
+				"properties": map[string]any{
+					"q":                map[string]any{"type": "string", "minLength": 1, "maxLength": 255, "description": "Search query (1-255 characters). In auto mode, /pattern/ selects RE2 regex and */? selects wildcard."},
+					"match":            map[string]any{"type": "string", "enum": []string{"auto", "exact", "substring", "wildcard", "regex"}, "description": "Matching mode (default auto)."},
+					"scope":            map[string]any{"type": "string", "enum": []string{"name", "value", "both"}, "description": "Fields evaluated: name (default), value, or both."},
+					"type":             map[string]any{"type": "string", "description": "Optional uppercase DNS record type filter."},
+					"zone":             map[string]any{"type": "string", "description": "Optional zone name filter."},
+					"view":             map[string]any{"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^(@default|[a-z0-9][a-z0-9_-]*)$", "description": "Optional view filter (@default or named view)."},
+					"source":           map[string]any{"type": "string", "enum": []string{"all", "direct", "group", "generate"}, "description": "Optional record origin filter (default all)."},
+					"include_disabled": map[string]any{"type": "boolean", "description": "Include administratively disabled zones, groups, and records (default true)."},
+					"page":             map[string]any{"type": "integer", "minimum": 1, "maximum": 1000000, "description": "1-based page number (mutually exclusive with cursor)."},
+					"per_page":         map[string]any{"type": "integer", "minimum": 1, "maximum": 500, "description": "Results per page (1-500, default 50)."},
+					"limit":            map[string]any{"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum results per page (1-500, default 50)."},
+					"cursor":           map[string]any{"type": "string", "description": "Opaque pagination cursor (mutually exclusive with page)."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Search records globally",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:      auth.Viewer,
+		acmeAllowed:  false,
+		requiresZone: false,
+		run:          (*Server).toolSearchRecords,
 	},
 }
 

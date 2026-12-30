@@ -348,6 +348,14 @@ export type DnssecPrivateStatus = "present" | "missing" | "lost";
 /** `unsigned`: no DNSSEC. `awaiting_ds`: signed, and the DS is not at the registrar yet. `active`: complete. `rolling`: the key is being changed. `disabling`: still signed, until the DS is gone. */
 export type DnssecState = "unsigned" | "awaiting_ds" | "active" | "rolling" | "disabling";
 
+/** Top-level Domain Tree root containing visible TLDs, zones, and Record Groups (F22). */
+export interface DomainTree {
+  record_groups: TreeRecordGroupNode[];
+  tlds: TreeTldNode[];
+  total_groups: number;
+  total_zones: number;
+}
+
 export interface DsRecord {
   algorithm: number;
   digest: string;
@@ -755,6 +763,16 @@ export interface GroupRRsetConflict extends Problem {
 export interface GroupRRsetPage {
   items: GroupRRset[];
   next_cursor: string | null;
+  /** Current 1-based page number (present in numbered and `all` pagination modes). */
+  page?: number;
+  /** Requested page size, or returned item count in `all` mode. */
+  per_page?: number;
+  /** Exact total number of matching Record Group RRsets. */
+  total_count?: number;
+  /** Total number of pages for the current `per_page` (`0` when `total_count` is `0`, `1` in `all` mode when non-empty). */
+  total_pages?: number;
+  /** True when `limit=all` or `per_page=all` was capped by the server `api.max_all_items` ceiling. */
+  truncated?: boolean;
 }
 
 export interface GroupRRsetPutRequest {
@@ -791,6 +809,26 @@ export interface GroupTargetOutcome {
   record_groups: string[];
   view: string | null;
   zone: Untrusted;
+}
+
+/** Lazy expansion of a Record Group with its records and caller-visible linked zones (F22). */
+export interface GroupTree {
+  group: RecordGroup;
+  linked_zones: GroupZoneLink[];
+  next_cursor: string | null;
+  records: GroupTreeRecord[];
+  total_records: number;
+}
+
+/** Summary of one RRset inside an expanded Record Group tree node. */
+export interface GroupTreeRecord {
+  active: boolean;
+  disabled: boolean;
+  merge: boolean;
+  name: Untrusted;
+  records: Untrusted[];
+  ttl: number;
+  type: string;
 }
 
 /** Impact summary on one linked zone or named view visible to the caller. */
@@ -865,6 +903,9 @@ export interface MeTenant {
   role: TenantRole;
   slug: string;
 }
+
+/** Provenance of a record in Domain Tree and global search responses. */
+export type NavigationOrigin = "direct" | "group" | "generate" | "template";
 
 export interface NewBatch {
   /** At most one change for each set. Together, with the values before them, they have up to 1 MB. */
@@ -1072,7 +1113,7 @@ export interface Problem {
 }
 
 /** Stable code for programs. x-problem-codes has the meaning of each one. */
-export type ProblemCode = "malformed_request" | "invalid_cursor" | "authentication_required" | "invalid_token" | "invalid_credentials" | "wrong_account" | "forbidden" | "credential_not_accepted" | "password_change_required" | "forged_request" | "insecure_connection" | "view_access_denied" | "zone_suffix_forbidden" | "reauth_required" | "not_found" | "route_not_found" | "method_not_allowed" | "zone_exists" | "user_exists" | "name_in_use" | "limit_reached" | "last_administrator" | "own_server" | "dnssec_wrong_state" | "dnssec_waiting" | "not_enough_memory" | "secret_missing" | "log_unavailable" | "zone_read_only" | "group_in_use" | "duplicate_record_group" | "quota_exceeded" | "tenant_in_use" | "key_tag_collision" | "read_only_secret_source" | "tls_not_configured" | "acme_not_configured" | "no_pending_csr" | "version_conflict" | "body_too_large" | "unsupported_media_type" | "invalid_request" | "invalid_zone" | "group_apex_ns_forbidden" | "group_merge_singleton" | "too_many_record_groups" | "version_required" | "rate_limited" | "too_many_attempts" | "internal_error" | "result_unknown" | "not_ready" | "overloaded" | "storage_unavailable" | "storage_full" | "writes_stopped";
+export type ProblemCode = "malformed_request" | "invalid_cursor" | "authentication_required" | "invalid_token" | "invalid_credentials" | "wrong_account" | "forbidden" | "credential_not_accepted" | "password_change_required" | "forged_request" | "insecure_connection" | "view_access_denied" | "zone_suffix_forbidden" | "reauth_required" | "not_found" | "route_not_found" | "method_not_allowed" | "zone_exists" | "user_exists" | "name_in_use" | "limit_reached" | "last_administrator" | "own_server" | "dnssec_wrong_state" | "dnssec_waiting" | "not_enough_memory" | "secret_missing" | "log_unavailable" | "zone_read_only" | "group_in_use" | "duplicate_record_group" | "quota_exceeded" | "tenant_in_use" | "key_tag_collision" | "read_only_secret_source" | "tls_not_configured" | "acme_not_configured" | "no_pending_csr" | "version_conflict" | "body_too_large" | "unsupported_media_type" | "invalid_request" | "invalid_zone" | "group_apex_ns_forbidden" | "group_merge_singleton" | "too_many_record_groups" | "invalid_regex" | "version_required" | "rate_limited" | "too_many_attempts" | "internal_error" | "result_unknown" | "not_ready" | "overloaded" | "storage_unavailable" | "storage_full" | "writes_stopped";
 
 export interface ProblemWithErrors extends Problem {
   /** What is wrong, item by item and field by field; the first 1000. */
@@ -1200,6 +1241,16 @@ export interface RRsetInput {
 export interface RRsetPage {
   items: RRset[];
   next_cursor: string | null;
+  /** Current 1-based page number (present in numbered and `all` pagination modes). */
+  page?: number;
+  /** Requested page size, or returned item count in `all` mode. */
+  per_page?: number;
+  /** Exact total number of matching record sets within the caller's visible scope. */
+  total_count?: number;
+  /** Total number of pages for the current `per_page` (`0` when `total_count` is `0`, `1` in `all` mode when non-empty). */
+  total_pages?: number;
+  /** True when `limit=all` or `per_page=all` was capped by the server `api.max_all_items` ceiling. */
+  truncated?: boolean;
 }
 
 export interface RRsetValue {
@@ -1257,6 +1308,16 @@ export interface RecordGroupCreateRequest {
 export interface RecordGroupPage {
   items: RecordGroup[];
   next_cursor: string | null;
+  /** Current 1-based page number (present in numbered and `all` pagination modes). */
+  page?: number;
+  /** Requested page size, or returned item count in `all` mode. */
+  per_page?: number;
+  /** Exact total number of matching Record Groups within the caller's visible scope. */
+  total_count?: number;
+  /** Total number of pages for the current `per_page` (`0` when `total_count` is `0`, `1` in `all` mode when non-empty). */
+  total_pages?: number;
+  /** True when `limit=all` or `per_page=all` was capped by the server `api.max_all_items` ceiling. */
+  truncated?: boolean;
 }
 
 export interface RecordGroupUpdateRequest {
@@ -1302,6 +1363,46 @@ export interface RotatedTsigKey {
   secret: Untrusted;
   tsig_key: TsigKey;
 }
+
+/** Matching mode for global cross-zone record search (F22). */
+export type SearchMatchMode = "auto" | "exact" | "substring" | "wildcard" | "regex";
+
+/** One record matching a global cross-zone search query (F22). */
+export interface SearchRecordMatch {
+  active: boolean;
+  disabled: boolean;
+  exact_match?: boolean;
+  fqdn: Untrusted | null;
+  generate_rule_id: string | null;
+  inherited_pair?: boolean;
+  kind: SearchResultKind;
+  matched_on?: "name" | "value" | "both";
+  merged_from?: string[];
+  name: Untrusted;
+  origin: NavigationOrigin;
+  overridden: boolean;
+  records: Untrusted[];
+  source_group: string | null;
+  ttl: number;
+  type: string;
+  view: string | null;
+  zone: Untrusted | null;
+}
+
+/** Paginated global cross-zone record search response (F22). */
+export interface SearchRecordsPage {
+  effective_match_mode: SearchMatchMode;
+  items: SearchRecordMatch[];
+  next_cursor: string | null;
+  page?: number;
+  per_page?: number;
+  total_count: number;
+  total_pages?: number;
+  truncated: boolean;
+}
+
+/** Whether a search result belongs to a zone/view or a Record Group definition. */
+export type SearchResultKind = "zone_record" | "group_record";
 
 export type SecretSource = "none" | "config" | "env" | "file";
 
@@ -1645,6 +1746,82 @@ export interface TransferStatus {
   zonemd_status: Untrusted;
 }
 
+/** Compact RRset summary attached to a host node in `GET /tree/zone/{zone}`. */
+export interface TreeRRsetSummary {
+  active: boolean;
+  disabled: boolean;
+  merged_from?: string[];
+  origin: NavigationOrigin;
+  overridden: boolean;
+  preview: Untrusted[];
+  record_count: number;
+  source_group: string | null;
+  ttl: number;
+  type: string;
+}
+
+/** Record Group summary node in the Domain Tree root. */
+export interface TreeRecordGroupNode {
+  description: Untrusted;
+  disabled: boolean;
+  name: string;
+  role?: GroupRole;
+  rrset_count: number;
+  tenant_id: string | null;
+  /** Number of caller-visible zones and named views linked to this Record Group. */
+  zone_count: number;
+}
+
+/** Virtual TLD folder grouping visible hosted zones in the Domain Tree. */
+export interface TreeTldNode {
+  tld: Untrusted;
+  zone_count: number;
+  zones: TreeZoneNode[];
+}
+
+/** Accessible view entry of a zone in `GET /tree/zone/{zone}`. */
+export interface TreeViewSummary {
+  generate_rule_count: number;
+  is_default: boolean;
+  name: string;
+  priority?: number;
+  record_groups: string[];
+  role: DefaultViewRole;
+  rrset_count: number;
+}
+
+/** Zone summary fields shared across Domain Tree hierarchy levels. */
+export interface TreeZoneLeaf {
+  accessible_views: string[];
+  default_view_role: DefaultViewRole | null;
+  disabled: boolean;
+  dnssec: DnssecState;
+  generate_rule_count: number;
+  kind: ZoneKind;
+  name: Untrusted;
+  record_groups: string[];
+  role: Role;
+  rrset_count: number;
+  tenant_id: string | null;
+}
+
+/** Hosted zone node in the Domain Tree with nested visible subzones. */
+export interface TreeZoneNode extends TreeZoneLeaf {
+  subzones?: TreeZoneNodeL2[];
+}
+
+export interface TreeZoneNodeL2 extends TreeZoneLeaf {
+  subzones?: TreeZoneNodeL3[];
+}
+
+export interface TreeZoneNodeL3 extends TreeZoneLeaf {
+  subzones?: TreeZoneNodeL4[];
+}
+
+export interface TreeZoneNodeL4 extends TreeZoneLeaf {
+  subzones?: TreeZoneLeaf[];
+}
+
 export type TsigAlgorithm = "hmac-sha256" | "hmac-sha512";
 
 export type TsigExportFormat = "base64" | "bind_conf";
@@ -1952,6 +2129,32 @@ export interface ZoneCapabilitiesInput {
   manage_views?: boolean;
 }
 
+/** Lightweight zone summary returned by `GET /zones?fields=compact` for large zone lists (F22). */
+export interface ZoneCompact {
+  /** Named views of this zone visible to the caller. */
+  accessible_views: string[];
+  /** Effective role of the caller in the default view (`@default`), or `null` when only named views are accessible. */
+  default_view_role: DefaultViewRole | null;
+  /** Whether this zone is administratively disabled from answering DNS queries. */
+  disabled: boolean;
+  dnssec: DnssecState;
+  /** Total number of own and active inherited paired `$GENERATE` rules on the default view of this zone. */
+  generate_rule_count: number;
+  /** Sets that are not in the answers. */
+  inactive_rrset_count: number;
+  kind: ZoneKind;
+  name: Untrusted;
+  /** Ordered list of caller-visible Record Group names attached to this primary zone. */
+  record_groups: string[];
+  /** Role of the account in this zone, or of the token when it is less. */
+  role: Role;
+  rrset_count: number;
+  /** Optional Tenant slug owning this zone, or `null` for global zones. */
+  tenant_id: string | null;
+  updated_at: string;
+  version: string;
+}
+
 export interface ZoneConflict extends Problem {
   current: Zone;
 }
@@ -1967,6 +2170,9 @@ export interface ZoneEcsChange {
 }
 
 export type ZoneKind = "primary" | "secondary" | "catalog" | "secondary_catalog";
+
+/** A full Zone object (`fields=full`) or lightweight ZoneCompact summary (`fields=compact`). */
+export type ZoneListItem = Zone | ZoneCompact;
 
 export interface ZoneOptionsChange {
   /** Active primary target zone to mirror as a Zone Alias (F11). Requires read access to the target zone; empty string or null clears the alias. */
@@ -1988,8 +2194,18 @@ export interface ZoneOptionsChange {
 }
 
 export interface ZonePage {
-  items: Zone[];
+  items: ZoneListItem[];
   next_cursor: string | null;
+  /** Current 1-based page number (present in numbered and `all` pagination modes). */
+  page?: number;
+  /** Requested page size, or returned item count in `all` mode. */
+  per_page?: number;
+  /** Exact total number of matching zones within the caller's visible scope. */
+  total_count?: number;
+  /** Total number of pages for the current `per_page` (`0` when `total_count` is `0`, `1` in `all` mode when non-empty). */
+  total_pages?: number;
+  /** True when `limit=all` or `per_page=all` was capped by the server `api.max_all_items` ceiling. */
+  truncated?: boolean;
 }
 
 export type ZoneRole = "none" | "viewer" | "editor" | "zone_admin";
@@ -2040,4 +2256,57 @@ export interface ZoneTransferConfigInput {
   primaries?: PrimaryEndpointInput[];
   update_forwarding?: UpdateForwardingPolicyInput;
   zonemd_validation?: "disabled" | "warn" | "enforce";
+}
+
+/** Accessible views and optional expanded branch for a zone in the Domain Tree (F22). */
+export interface ZoneTree {
+  branch: ZoneTreeBranch | null;
+  default_view_role: DefaultViewRole | null;
+  disabled: boolean;
+  dnssec: DnssecState;
+  generate_rule_count: number;
+  kind: ZoneKind;
+  linked_groups: string[];
+  role: Role;
+  views: TreeViewSummary[];
+  zone: Untrusted;
+}
+
+/** Paginated lazy expansion of relative subdomain labels inside a zone or view. */
+export interface ZoneTreeBranch {
+  children: ZoneTreeNode[];
+  disabled: boolean;
+  generate_rule_count: number;
+  linked_groups: string[];
+  next_cursor: string | null;
+  prefix: Untrusted;
+  records: TreeRRsetSummary[];
+  total_children: number;
+  view: string | null;
+}
+
+export interface ZoneTreeNode extends ZoneTreeNodeLeaf {
+  children?: ZoneTreeNodeL2[];
+}
+
+export interface ZoneTreeNodeL2 extends ZoneTreeNodeLeaf {
+  children?: ZoneTreeNodeL3[];
+}
+
+export interface ZoneTreeNodeL3 extends ZoneTreeNodeLeaf {
+  children?: ZoneTreeNodeLeaf[];
+}
+
+/** One hierarchical label node inside an expanded zone/view branch. */
+export interface ZoneTreeNodeLeaf {
+  child_count: number;
+  fqdn: Untrusted;
+  group_rrset_count: number;
+  has_children: boolean;
+  label: Untrusted;
+  next_cursor: string | null;
+  own_rrset_count: number;
+  records: TreeRRsetSummary[];
+  relative_name: Untrusted;
+  rrset_count: number;
 }

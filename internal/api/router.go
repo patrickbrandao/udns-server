@@ -102,7 +102,7 @@ type route struct {
 func (t *route) write() bool { return t.method != http.MethodGet }
 
 func (t *route) ofZone() bool {
-	return t.path == "/zones/{zone}" || strings.HasPrefix(t.path, "/zones/{zone}/")
+	return t.path == "/zones/{zone}" || strings.HasPrefix(t.path, "/zones/{zone}/") || t.path == "/tree/zone/{zone}"
 }
 
 func (t *route) ofRecordGroup() bool {
@@ -110,7 +110,7 @@ func (t *route) ofRecordGroup() bool {
 }
 
 func (t *route) ofRecordGroupItem() bool {
-	return t.path == "/record-groups/{group}" || strings.HasPrefix(t.path, "/record-groups/{group}/")
+	return t.path == "/record-groups/{group}" || strings.HasPrefix(t.path, "/record-groups/{group}/") || t.path == "/tree/group/{group}"
 }
 
 func (t *route) ofTenantItem() bool {
@@ -119,6 +119,10 @@ func (t *route) ofTenantItem() bool {
 
 func (t *route) ofKeys() bool {
 	return t.path == "/keys" || strings.HasPrefix(t.path, "/keys/")
+}
+
+func (t *route) ofNavigation() bool {
+	return t.path == "/tree" || strings.HasPrefix(t.path, "/tree/") || t.path == "/search/records"
 }
 
 // keyFlags returns whether the route's auth action requires opt-in manage_keys,
@@ -500,7 +504,7 @@ func (a *API) authorize(r *request) error {
 		return newProblem("credential_not_accepted", "No token does this. Sign in, and use the session.")
 	case t.credentials == sessionOrToken && r.identity.ACMEOnly:
 		return newProblem("credential_not_accepted", "A token restricted to ACME challenges does not do this.")
-	case t.credentials == sessionOrToken && (t.ofZone() || t.ofRecordGroup() || t.ofKeys()) && r.identity.HasRules:
+	case t.credentials == sessionOrToken && (t.ofZone() || t.ofRecordGroup() || t.ofKeys() || t.ofNavigation()) && r.identity.HasRules:
 		return newProblem("forbidden", "A token restricted by granular rules cannot perform this operation.")
 	}
 	if t.ofZone() {

@@ -127,6 +127,10 @@ POST /zones/{zone}/generate administrator
 POST /zones/{zone}/generate/preview viewer
 PUT /zones/{zone}/generate/{id} administrator
 DELETE /zones/{zone}/generate/{id} administrator
+GET /tree viewer
+GET /tree/zone/{zone} viewer
+GET /tree/group/{group} viewer
+GET /search/records viewer
 `
 
 func TestContractHasTheRoutesOfTheSpec(t *testing.T) {

@@ -4,10 +4,15 @@ import { simulatedPassword, syntheticPem } from "../mock/state";
 import { untrusted } from "../untrusted";
 import { api, ApiError, type ServerSwitchName } from "./client";
 import {
+  isDomainTree,
   isGeneratePreviewResult,
   isGenerateRule,
   isGenerateRuleCreateResult,
   isGenerateRuleList,
+  isGroupTree,
+  isSearchRecordsPage,
+  isZonesCompact,
+  isZoneTree,
 } from "./shapes";
 import * as transportModule from "./transport";
 import type { NewToken } from "./types";
@@ -942,6 +947,198 @@ it("validates F21 $GENERATE response shapes", () => {
       override_active: false,
       paired_override_suppressed: false,
       paired_preview: null,
+    }),
+  ).toBe(true);
+});
+
+it("validates F22 navigation, compact zone, tree, and search response shapes", () => {
+  expect(
+    isZonesCompact({
+      items: [
+        {
+          name: "example.com",
+          kind: "primary",
+          role: "editor",
+          rrset_count: 10,
+          inactive_rrset_count: 0,
+          dnssec: "active",
+          disabled: false,
+          generate_rule_count: 1,
+          record_groups: ["std-site-01"],
+          tenant_id: null,
+          default_view_role: "editor",
+          accessible_views: ["internal"],
+          version: "019c0ef1d000000000a1b2c3d4e5f607",
+          updated_at: "2026-01-31T12:00:00Z",
+        },
+      ],
+      next_cursor: null,
+      total_count: 1,
+      page: 1,
+      per_page: 100,
+      total_pages: 1,
+      truncated: false,
+    }),
+  ).toBe(true);
+  expect(
+    isDomainTree({
+      tlds: [
+        {
+          tld: "com",
+          zone_count: 1,
+          zones: [
+            {
+              name: "example.com",
+              kind: "primary",
+              role: "viewer",
+              dnssec: "unsigned",
+              disabled: false,
+              rrset_count: 4,
+              generate_rule_count: 0,
+              record_groups: [],
+              default_view_role: "viewer",
+              accessible_views: [],
+              tenant_id: null,
+              subzones: [],
+            },
+          ],
+        },
+      ],
+      record_groups: [
+        {
+          name: "std-site-01",
+          description: "Standard",
+          disabled: false,
+          rrset_count: 2,
+          zone_count: 1,
+          role: "viewer",
+          tenant_id: null,
+        },
+      ],
+      total_zones: 1,
+      total_groups: 1,
+    }),
+  ).toBe(true);
+  expect(
+    isZoneTree({
+      zone: "example.com",
+      kind: "primary",
+      role: "viewer",
+      dnssec: "unsigned",
+      disabled: false,
+      default_view_role: "viewer",
+      views: [
+        {
+          name: "@default",
+          is_default: true,
+          role: "viewer",
+          rrset_count: 4,
+          generate_rule_count: 0,
+          record_groups: [],
+        },
+      ],
+      linked_groups: [],
+      generate_rule_count: 0,
+      branch: {
+        view: null,
+        prefix: "",
+        disabled: false,
+        total_children: 1,
+        next_cursor: null,
+        children: [
+          {
+            label: "www",
+            relative_name: "www",
+            fqdn: "www.example.com",
+            has_children: false,
+            child_count: 0,
+            rrset_count: 1,
+            own_rrset_count: 1,
+            group_rrset_count: 0,
+            records: [
+              {
+                type: "A",
+                ttl: 300,
+                record_count: 1,
+                preview: ["192.0.2.1"],
+                active: true,
+                disabled: false,
+                origin: "direct",
+                source_group: null,
+                overridden: false,
+              },
+            ],
+            next_cursor: null,
+          },
+        ],
+        records: [],
+        generate_rule_count: 0,
+        linked_groups: [],
+      },
+    }),
+  ).toBe(true);
+  expect(
+    isGroupTree({
+      group: {
+        name: "std-site-01",
+        description: "Standard",
+        disabled: false,
+        allow_apex_ns: false,
+        rrset_count: 1,
+        inactive_rrset_count: 0,
+        zone_count: 1,
+        created_at: "2026-01-31T12:00:00Z",
+        updated_at: "2026-01-31T12:00:00Z",
+        content_version: "019c0ef1d000000000a1b2c3d4e5f607",
+        version: "019c0ef1d000000000a1b2c3d4e5f607",
+        tenant_id: null,
+        role: "viewer",
+      },
+      records: [
+        {
+          name: "www",
+          type: "A",
+          ttl: 300,
+          records: ["192.0.2.10"],
+          merge: false,
+          disabled: false,
+          active: true,
+        },
+      ],
+      total_records: 1,
+      next_cursor: null,
+      linked_zones: [{ zone: "example.com", view: null, position: 0 }],
+    }),
+  ).toBe(true);
+  expect(
+    isSearchRecordsPage({
+      items: [
+        {
+          kind: "zone_record",
+          fqdn: "www.example.com",
+          name: "www",
+          type: "A",
+          ttl: 300,
+          records: ["192.0.2.1"],
+          zone: "example.com",
+          view: null,
+          origin: "direct",
+          source_group: null,
+          overridden: false,
+          generate_rule_id: null,
+          active: true,
+          disabled: false,
+          exact_match: true,
+          matched_on: "name",
+        },
+      ],
+      total_count: 1,
+      page: 1,
+      per_page: 50,
+      total_pages: 1,
+      next_cursor: null,
+      truncated: false,
+      effective_match_mode: "auto",
     }),
   ).toBe(true);
 });

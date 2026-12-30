@@ -273,6 +273,81 @@ func (a *API) zoneOf(r *request, z store.ZoneInfo, role auth.Role) (zoneView, er
 	return buildZoneView(z, role, defRole, accessibleViews, caps, stale, genWarnings), nil
 }
 
+// zoneCompactView is the schema ZoneCompact of the contract (GET /zones?fields=compact, F22).
+type zoneCompactView struct {
+	Name              string    `json:"name"`
+	Kind              string    `json:"kind"`
+	Role              string    `json:"role"`
+	Sets              int       `json:"rrset_count"`
+	Inactive          int       `json:"inactive_rrset_count"`
+	DNSSEC            string    `json:"dnssec"`
+	Disabled          bool      `json:"disabled"`
+	GenerateRuleCount int       `json:"generate_rule_count"`
+	RecordGroups      []string  `json:"record_groups"`
+	TenantID          *string   `json:"tenant_id"`
+	DefaultViewRole   *string   `json:"default_view_role"`
+	AccessibleViews   []string  `json:"accessible_views"`
+	Version           string    `json:"version"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+func (a *API) zoneCompactOf(r *request, z store.ZoneInfo, role auth.Role) (zoneCompactView, error) {
+	views, err := a.Store.ListViews(r, z.Zone)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return zoneCompactView{}, err
+	}
+	_, defRole, accessibleViews, _, err := r.caller.ZoneSummary(r, z.Zone, viewNamesOf(views))
+	if err != nil {
+		return zoneCompactView{}, err
+	}
+	if len(accessibleViews) == 0 {
+		accessibleViews = emptyViewNames
+	}
+	sets := z.Sets
+	inactive := z.Inactive
+	genCount := z.GenerateRulesCount + z.PairedGenerateRulesCount
+	groups := emptyViewNames
+	if defRole == "" {
+		sets, inactive, genCount = 0, 0, 0
+		if len(views) > 0 && len(accessibleViews) > 0 {
+			viewInactive := make(map[string]int, len(views))
+			for _, v := range views {
+				viewInactive[v.View] = v.Inactive
+			}
+			for _, vn := range accessibleViews {
+				sets += a.Store.ZoneViewRRsetCount(store.ZoneViewKey(z.Zone, vn))
+				inactive += viewInactive[vn]
+			}
+		}
+	} else if len(z.RecordGroups) > 0 {
+		visGroups := make([]string, 0, len(z.RecordGroups))
+		for _, g := range z.RecordGroups {
+			if r.caller.CanSeeGroup(r, g) {
+				visGroups = append(visGroups, g)
+			}
+		}
+		if len(visGroups) > 0 {
+			groups = visGroups
+		}
+	}
+	return zoneCompactView{
+		Name:              nameText(z.Zone),
+		Kind:              string(store.NormalizeZoneKind(z.Kind)),
+		Role:              string(role),
+		Sets:              sets,
+		Inactive:          inactive,
+		DNSSEC:            string(z.DNSSEC),
+		Disabled:          z.Disabled,
+		GenerateRuleCount: genCount,
+		RecordGroups:      groups,
+		TenantID:          nonEmptyStrPtr(z.TenantID),
+		DefaultViewRole:   defaultViewRolePtr(defRole),
+		AccessibleViews:   accessibleViews,
+		Version:           z.Version.String(),
+		UpdatedAt:         instantOf(z.Newest),
+	}, nil
+}
+
 // seenZone is a zone of a list, with the role of who sees it.
 type seenZone struct {
 	store.ZoneInfo
@@ -287,6 +362,16 @@ func (a *API) listZones(r *request) (reply, error) {
 	logged, err := r.flag("query_log")
 	if err != nil {
 		return reply{}, err
+	}
+	compact := false
+	if r.query.Has("fields") {
+		switch r.query.Get("fields") {
+		case "full":
+		case "compact":
+			compact = true
+		default:
+			return reply{}, malformed("The parameter fields must be full or compact.")
+		}
 	}
 	var zones []seenZone
 	for _, z := range a.Store.ZoneInfos() {
@@ -316,7 +401,12 @@ func (a *API) listZones(r *request) (reply, error) {
 		}
 	}
 	var failed error
-	page, err := listPage(r, zones, func(z seenZone) string { return nameKey(z.Zone) }, func(z seenZone) any {
+	page, err := listPaginated(a, r, zones, func(z seenZone) string { return nameKey(z.Zone) }, func(z seenZone) any {
+		if compact {
+			view, err := a.zoneCompactOf(r, z.ZoneInfo, z.role)
+			failed = errors.Join(failed, err)
+			return view
+		}
 		view, err := a.zoneOf(r, z.ZoneInfo, z.role)
 		failed = errors.Join(failed, err)
 		return view

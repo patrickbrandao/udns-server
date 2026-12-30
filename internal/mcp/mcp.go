@@ -129,6 +129,9 @@ type Store interface {
 	DeleteGenerateRule(ctx context.Context, zone dns.Name, view, id string, meta store.GenerateWriteMeta) (store.Result, error)
 	CommitZoneImportWithGenerate(ctx context.Context, req store.ZoneImportWithGenerateRequest) (store.Result, error)
 	GenerateWarnings(zone dns.Name, view string, maxXFRExpand int) []store.GenerateWarning
+
+	SearchRecords(ctx context.Context, req store.SearchRecordsRequest) (store.SearchRecordsResult, error)
+	ZoneTreeBranch(ctx context.Context, req store.ZoneTreeRequest) (store.ZoneTreeResult, error)
 }
 
 // Signer reads and changes DNSSEC state for a zone (specs/012, specs/020).
@@ -156,6 +159,14 @@ type Options struct {
 	Waiting         func() bool
 	MaxXFRExpand    int
 	MaxXFRExpandSet bool
+	MaxAllItems     int
+}
+
+func (s *Server) maxAllItems() int {
+	if s.MaxAllItems > 0 {
+		return s.MaxAllItems
+	}
+	return config.DefaultAPIMaxAllItems
 }
 
 func (s *Server) effectiveMaxXFRExpand() int {

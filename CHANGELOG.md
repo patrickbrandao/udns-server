@@ -5,6 +5,26 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+### Added
+
+- **Add F22 numbered pagination / `all` mode, lazy `/tree*` domain navigation, global RE2 `/search/records`, 2 MCP tools (`51` total), and OpenAPI contract (`internal/api/`, `internal/mcp/`, `cmd/udns-server/`, `openapi.yaml`, `test/roles/matrix.go`, `web/src/api/`, `docs/api.md`, `docs/mcp.md`):**
+  (1) extended `openapi.yaml` to `118` operations and `57` RFC 9457 problem codes (adding `422 invalid_regex` across
+  `openapi.yaml`, `internal/api/problem.go`, `internal/mcp/problem.go`, and `web/src/api/problem-codes.json`), added
+  numbered pagination (`page`, `per_page`, `total_count`, `total_pages`, `truncated`) and `all` mode (`per_page=all` /
+  `limit=all`, capped by `api.max_all_items` default `10000` and bypassing the 1 MiB cursor split while preserving 100%
+  `cursor`/`limit`/`next_cursor` backward compatibility) to `GET /zones` (plus `?fields=compact|full`),
+  `GET /zones/{zone}/rrsets`, `GET /record-groups`, and `GET /record-groups/{group}/rrsets`, implemented lazy
+  multi-tenant-isolated `GET /tree`, `GET /tree/zone/{zone}`, and `GET /tree/group/{group}`, and implemented global
+  cross-zone/cross-group `GET /search/records` (`auto`/`exact`/`substring`/`wildcard`/RE2 `regex`, `name`/`value`/`both`
+  scope, `all`/`direct`/`group`/`generate` source, 2 s timeout, 5,000-match cap, zero-oracle out-of-scope filtering,
+  and `D-0067` rule ID sanitization);
+  (2) expanded the MCP server (`internal/mcp`) to `51` tools (`disabled=35`, `lifecycle=48`, `full=51`) by adding
+  `get_domain_tree` and `search_records` and upgrading `list_zones` and `list_records` with `page`/`per_page`/`limit: "all"`
+  and `fields: "compact"`, wiring `cfg.API.MaxAllItems` into both `api.API` and `mcp.Server` in `cmd/udns-server/api.go`;
+  (3) synchronized `internal/api/openapi.json` and `web/src/api/{contract.ts,problem-codes.json,types.ts,problem.ts,shapes.ts,shapes.test.ts}`,
+  expanded `test/roles/matrix.go` to `118/118` operations with live F22 multi-tenant navigation and zero-oracle search
+  checks, and updated `docs/api.md` and `docs/mcp.md` (task `147`).
+
 ## [0.18.0] - 2026-12-30
 
 ### Added

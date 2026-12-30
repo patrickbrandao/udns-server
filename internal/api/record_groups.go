@@ -350,7 +350,7 @@ func (a *API) listRecordGroups(r *request) (reply, error) {
 			groups = append(groups, g)
 		}
 	}
-	return listPage(r, groups,
+	return listPaginated(a, r, groups,
 		func(g store.RecordGroupInfo) string { return g.Name },
 		func(g store.RecordGroupInfo) any { return a.viewRecordGroupFor(r, g) },
 	)
@@ -664,7 +664,7 @@ func (a *API) listGroupRRsets(r *request) (reply, error) {
 	slices.SortFunc(items, func(a, b store.GroupRRsetItem) int {
 		return strings.Compare(groupRRsetKey(a), groupRRsetKey(b))
 	})
-	return listPage(r, items, groupRRsetKey, func(it store.GroupRRsetItem) any { return viewGroupRRset(it) })
+	return listPaginated(a, r, items, groupRRsetKey, func(it store.GroupRRsetItem) any { return viewGroupRRset(it) })
 }
 
 func readGroupRRsetFields(f *form, typ dns.Type) (uint32, []string, *store.GroupRRsetMetaPatch, []string) {

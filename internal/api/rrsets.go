@@ -2,10 +2,12 @@ package api
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -275,51 +277,109 @@ func setOfKey(key string) (id store.SetID, ok bool) {
 	return id, err == nil
 }
 
-// pick returns the first sets of the zone/view, up to limit, that come after one and pass the filter.
-func (r *request) pick(z store.ZoneInfo, view string, after store.SetID, f setFilter, limit int) (out []store.SetID, err error) {
+func compareSetID(a, b store.SetID) int {
+	return cmp.Or(a.Name.Compare(b.Name), cmp.Compare(a.Type, b.Type))
+}
+
+// pick returns up to limit matching sets in z strictly after after.
+func (r *request) pick(z store.ZoneInfo, view string, after store.SetID, f setFilter, limit int) ([]store.SetID, error) {
+	spec := pageSpec{
+		limit:     limit,
+		hasCursor: !after.Name.IsRoot() || after.Type != 0,
+		page:      1,
+	}
+	ids, _, err := r.pickPaginated(z, view, after, spec, limit, f)
+	if len(ids) > limit {
+		ids = ids[:limit]
+	}
+	return ids, err
+}
+
+// pickPaginated counts ALL matching visible sets in z (exact total_count) and collects the
+// requested page slice in a single in-memory pass over z.SetsAfter.
+func (r *request) pickPaginated(
+	z store.ZoneInfo,
+	view string,
+	after store.SetID,
+	spec pageSpec,
+	maxAll int,
+	f setFilter,
+) (out []store.SetID, totalCount int, err error) {
 	hasRules := false
 	if r.caller != nil {
 		hasRules, err = r.caller.HasRecordRules(r, r.zone)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if !hasRules {
 			vr, err := r.caller.ViewRole(r, r.zone, view)
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			if !vr.AtLeast(auth.Viewer) {
-				return nil, nil
+				return nil, 0, nil
 			}
 		}
 	}
-	if f.name != nil && after.Name.Compare(*f.name) < 0 {
-		after = store.SetID{Name: *f.name}
+
+	var want int
+	var offset int
+	var skipOffset bool
+	switch {
+	case spec.all:
+		want = maxAll
+	case spec.hasCursor:
+		want = spec.limit + 1
+	case spec.numbered:
+		want = spec.limit
+		if spec.page-1 > math.MaxInt/spec.limit {
+			skipOffset = true
+		} else {
+			offset = (spec.page - 1) * spec.limit
+		}
+	default:
+		want = spec.limit + 1
 	}
+
+	var start store.SetID
+	if f.name != nil {
+		start = store.SetID{Name: *f.name}
+	}
+
 	var text []byte // of a name: the same memory for all of them
-	for id, active := range z.SetsAfter(after) {
+	for id, active := range z.SetsAfter(start) {
 		if text = text[:0]; f.search != "" {
 			text = appendRelative(text, id.Name, r.zone)
 		}
 		switch {
 		case f.name != nil && !id.Name.Equal(*f.name): // they are in order
-			return out, nil
+			return out, totalCount, nil
 		case f.typ != 0 && id.Type != f.typ, f.active != nil && active != *f.active,
 			f.search != "" && !bytes.Contains(text, []byte(f.search)):
 			continue
 		}
 		if hasRules {
 			if ok, err := r.sees(view, id); err != nil {
-				return nil, err
+				return nil, 0, err
 			} else if !ok {
 				continue
 			}
 		}
-		if out = append(out, id); len(out) == limit {
-			break
+		idx := totalCount
+		totalCount++
+		if skipOffset || len(out) >= want {
+			continue
 		}
+		if spec.hasCursor {
+			if compareSetID(id, after) <= 0 {
+				continue
+			}
+		} else if idx < offset {
+			continue
+		}
+		out = append(out, id)
 	}
-	return out, nil
+	return out, totalCount, nil
 }
 
 // viewEffectiveRRset renders one EffectiveRRset for GET /zones/{zone}/rrsets?include_inherited=true.
@@ -483,18 +543,18 @@ func (a *API) listRRsets(r *request) (reply, error) {
 		slices.SortFunc(filtered, func(a, b store.EffectiveRRset) int {
 			return strings.Compare(effectiveSetKey(a), effectiveSetKey(b))
 		})
-		return listPage(r, filtered, effectiveSetKey, func(e store.EffectiveRRset) any {
+		return listPaginated(a, r, filtered, effectiveSetKey, func(e store.EffectiveRRset) any {
 			return viewEffectiveRRset(r.zone, e, z.Newest)
 		})
 	}
-	limit, last, err := r.pageOf()
+	spec, err := r.paginatedPageOf(defaultPage, maxPage, true)
 	if err != nil {
 		return reply{}, err
 	}
 	var after store.SetID
-	if last != "" {
+	if spec.hasCursor {
 		var ok bool
-		if after, ok = setOfKey(last); !ok {
+		if after, ok = setOfKey(spec.last); !ok {
 			return reply{}, newProblem("invalid_cursor", "The cursor is not of this list. Read it from the start.")
 		}
 	}
@@ -512,36 +572,119 @@ func (a *API) listRRsets(r *request) (reply, error) {
 	if !ok {
 		return reply{}, notFound()
 	}
-	ids, err := r.pick(z, view, after, filter, limit+1)
+	maxAll := a.maxAllItems()
+	ids, totalCount, err := r.pickPaginated(z, view, after, spec, maxAll, filter)
 	if err != nil {
 		return reply{}, err
 	}
-	more := len(ids) > limit
-	ids = ids[:min(len(ids), limit)]
-	out, size := page{Items: []json.RawMessage{}}, 0
-	for len(ids) > 0 && size < pageSize {
-		details, read, err := a.Store.SetDetails(r, zoneKey, ids, min(detailsChunk, pageSize-size))
-		if err != nil {
-			return reply{}, err
-		}
-		for _, d := range details {
-			if filter.active != nil && d.Active != *filter.active {
-				continue // it changed meanwhile
-			}
-			data, err := json.Marshal(viewRRset(d))
+
+	out := paginatedPage{Items: []json.RawMessage{}, TotalCount: totalCount}
+	switch {
+	case spec.all:
+		out.Truncated = totalCount > maxAll
+		for len(ids) > 0 {
+			details, read, err := a.Store.SetDetails(r, zoneKey, ids, detailsChunk)
 			if err != nil {
 				return reply{}, err
 			}
-			size += len(data)
-			out.Items = append(out.Items, data)
+			if read <= 0 {
+				break
+			}
+			for _, d := range details {
+				if filter.active != nil && d.Active != *filter.active {
+					continue
+				}
+				data, err := json.Marshal(viewRRset(d))
+				if err != nil {
+					return reply{}, err
+				}
+				out.Items = append(out.Items, data)
+			}
+			ids = ids[read:]
 		}
-		after, ids = ids[read-1], ids[read:]
+		p1 := 1
+		pp := len(out.Items)
+		tp := 0
+		if totalCount > 0 {
+			tp = 1
+		}
+		out.Page, out.PerPage, out.TotalPages = &p1, &pp, &tp
+		return reply{body: out}, nil
+
+	case spec.numbered:
+		p := spec.page
+		pp := spec.limit
+		tp := calcTotalPages(totalCount, pp)
+		out.Page, out.PerPage, out.TotalPages = &p, &pp, &tp
+		collected := len(ids)
+		var lastID store.SetID
+		for len(ids) > 0 {
+			details, read, err := a.Store.SetDetails(r, zoneKey, ids, detailsChunk)
+			if err != nil {
+				return reply{}, err
+			}
+			if read <= 0 {
+				break
+			}
+			for _, d := range details {
+				if filter.active != nil && d.Active != *filter.active {
+					continue
+				}
+				data, err := json.Marshal(viewRRset(d))
+				if err != nil {
+					return reply{}, err
+				}
+				out.Items = append(out.Items, data)
+			}
+			lastID, ids = ids[read-1], ids[read:]
+		}
+		if collected > 0 && spec.page-1 <= totalCount/spec.limit {
+			offset := (spec.page - 1) * spec.limit
+			if offset+collected < totalCount && len(out.Items) > 0 {
+				next := r.cursor(setKey(lastID))
+				out.NextCursor = &next
+			}
+		}
+		return reply{body: out}, nil
+
+	default:
+		more := len(ids) > spec.limit
+		ids = ids[:min(len(ids), spec.limit)]
+		size := 0
+		for len(ids) > 0 && size < pageSize {
+			details, read, err := a.Store.SetDetails(r, zoneKey, ids, min(detailsChunk, pageSize-size))
+			if err != nil {
+				return reply{}, err
+			}
+			if read <= 0 {
+				break
+			}
+			for _, d := range details {
+				if filter.active != nil && d.Active != *filter.active {
+					continue // it changed meanwhile
+				}
+				data, err := json.Marshal(viewRRset(d))
+				if err != nil {
+					return reply{}, err
+				}
+				size += len(data)
+				out.Items = append(out.Items, data)
+			}
+			after, ids = ids[read-1], ids[read:]
+		}
+		cutBySize := len(ids) > 0
+		if more || cutBySize {
+			next := r.cursor(setKey(after))
+			out.NextCursor = &next
+		}
+		if !spec.hasCursor && !cutBySize {
+			p1 := 1
+			pp := spec.limit
+			tp := calcTotalPages(totalCount, pp)
+			out.Page, out.PerPage, out.TotalPages = &p1, &pp, &tp
+		}
+		return reply{body: out}, nil
 	}
-	if more || len(ids) > 0 {
-		next := r.cursor(setKey(after))
-		out.NextCursor = &next
-	}
-	return reply{body: out}, nil
 }
 
 // currentSet returns a set as it is now, or nil when it does not exist.

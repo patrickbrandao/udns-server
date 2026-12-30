@@ -27,17 +27,17 @@ func TestMCPGenerateToolsCatalogCRUDAndAuditOrigin(t *testing.T) {
 		},
 	})
 
-	// 1. Total catalog count is 49 (46 in default lifecycle mode, 49 in full key_management mode) including all 5 F21 $GENERATE tools.
-	if len(catalog) != 49 {
-		t.Fatalf("catalog length = %d, want 49", len(catalog))
+	// 1. Total catalog count is 51 (48 in default lifecycle mode, 51 in full key_management mode) including all 5 F21 $GENERATE tools and 2 F22 navigation tools.
+	if len(catalog) != 51 {
+		t.Fatalf("catalog length = %d, want 51", len(catalog))
 	}
-	if got := len(x.listTools(fullAdminTok)); got != 46 {
-		t.Fatalf("full admin tool count (lifecycle mode) = %d, want 46", got)
+	if got := len(x.listTools(fullAdminTok)); got != 48 {
+		t.Fatalf("full admin tool count (lifecycle mode) = %d, want 48", got)
 	}
 	x.KeyManagement = config.MCPKeyManagementFull
 	allTools := toolNames(x.listTools(fullAdminTok))
-	if len(allTools) != 49 {
-		t.Fatalf("full admin tool count (full mode) = %d, want 49: %v", len(allTools), allTools)
+	if len(allTools) != 51 {
+		t.Fatalf("full admin tool count (full mode) = %d, want 51: %v", len(allTools), allTools)
 	}
 	for _, name := range []string{
 		"list_generate_rules",

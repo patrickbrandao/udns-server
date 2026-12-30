@@ -515,6 +515,76 @@ func (s *Server) checkWritesStopped() error {
 	return nil
 }
 
+type zoneCompactView struct {
+	Name              string    `json:"name"`
+	Kind              string    `json:"kind"`
+	Role              string    `json:"role"`
+	Sets              int       `json:"rrset_count"`
+	Inactive          int       `json:"inactive_rrset_count"`
+	DNSSEC            string    `json:"dnssec"`
+	Disabled          bool      `json:"disabled"`
+	GenerateRuleCount int       `json:"generate_rule_count"`
+	RecordGroups      []string  `json:"record_groups"`
+	TenantID          *string   `json:"tenant_id"`
+	DefaultViewRole   *string   `json:"default_view_role"`
+	AccessibleViews   []string  `json:"accessible_views"`
+	Version           string    `json:"version"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+func (s *Server) zoneCompactOf(r *request, z store.ZoneInfo, role auth.Role) (zoneCompactView, error) {
+	views, err := s.Store.ListViews(r, z.Zone)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return zoneCompactView{}, err
+	}
+	viewNames := make([]string, len(views))
+	viewInactive := make(map[string]int, len(views))
+	for i, v := range views {
+		viewNames[i] = v.View
+		viewInactive[v.View] = v.Inactive
+	}
+	_, defRole, accessibleViews, _, err := r.caller.ZoneSummary(r, z.Zone, viewNames)
+	if err != nil {
+		return zoneCompactView{}, err
+	}
+	if accessibleViews == nil {
+		accessibleViews = []string{}
+	}
+	sets := z.Sets
+	inactive := z.Inactive
+	genCount := z.GenerateRulesCount + z.PairedGenerateRulesCount
+	groups := []string{}
+	if defRole == "" {
+		sets, inactive, genCount = 0, 0, 0
+		for _, vn := range accessibleViews {
+			sets += s.Store.ZoneViewRRsetCount(store.ZoneViewKey(z.Zone, vn))
+			inactive += viewInactive[vn]
+		}
+	} else if len(z.RecordGroups) > 0 {
+		for _, g := range z.RecordGroups {
+			if r.caller.CanSeeGroup(r, g) {
+				groups = append(groups, g)
+			}
+		}
+	}
+	return zoneCompactView{
+		Name:              nameText(z.Zone),
+		Kind:              string(store.NormalizeZoneKind(z.Kind)),
+		Role:              string(role),
+		Sets:              sets,
+		Inactive:          inactive,
+		DNSSEC:            string(z.DNSSEC),
+		Disabled:          z.Disabled,
+		GenerateRuleCount: genCount,
+		RecordGroups:      groups,
+		TenantID:          nonEmptyStrPtr(z.TenantID),
+		DefaultViewRole:   defaultViewRolePtr(defRole),
+		AccessibleViews:   accessibleViews,
+		Version:           z.Version.String(),
+		UpdatedAt:         instantOf(z.Newest),
+	}, nil
+}
+
 func (s *Server) toolListZones(r *request, args jsontext.Value) (any, error) {
 	f, err := readForm(args)
 	if err != nil {
@@ -525,8 +595,17 @@ func (s *Server) toolListZones(r *request, args jsontext.Value) (any, error) {
 		f.fail("search", "Must have from 1 to 255 characters.")
 	}
 	logged := f.optionalBool("query_log")
-	cursorStr, _ := f.optionalText("cursor", 1024)
-	limit := f.optionalIntRange("limit", 1, maxPage, defaultPage)
+	compact := false
+	if fieldsText, hasFields := f.optionalText("fields", 16); hasFields {
+		switch fieldsText {
+		case "full":
+		case "compact":
+			compact = true
+		default:
+			f.fail("fields", "Must be one of: full, compact.")
+		}
+	}
+	pArgs := readPageArgs(f, defaultPage, maxPage, true)
 	if err := f.done(); err != nil {
 		return nil, err
 	}
@@ -536,8 +615,13 @@ func (s *Server) toolListZones(r *request, args jsontext.Value) (any, error) {
 	if logged != nil {
 		loggedMark = strconv.FormatBool(*logged)
 	}
-	mark := listMark("list_zones", search, loggedMark)
-	last, err := decodeCursor(mark, cursorStr)
+	var mark string
+	if compact {
+		mark = listMark("list_zones", search, loggedMark, "compact")
+	} else {
+		mark = listMark("list_zones", search, loggedMark)
+	}
+	last, err := decodeCursor(mark, pArgs.cursor)
 	if err != nil {
 		return nil, err
 	}
@@ -577,7 +661,12 @@ func (s *Server) toolListZones(r *request, args jsontext.Value) (any, error) {
 	})
 
 	var failed error
-	out, err := listPage(zones, limit, mark, last, func(z seenZone) string { return nameKey(z.Zone) }, func(z seenZone) any {
+	out, err := listPaginated(s, zones, pArgs, mark, last, func(z seenZone) string { return nameKey(z.Zone) }, func(z seenZone) any {
+		if compact {
+			view, err := s.zoneCompactOf(r, z.ZoneInfo, z.role)
+			failed = errors.Join(failed, err)
+			return view
+		}
 		view, err := s.zoneOf(r, z.ZoneInfo, z.role)
 		failed = errors.Join(failed, err)
 		return view

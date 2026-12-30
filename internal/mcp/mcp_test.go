@@ -335,6 +335,12 @@ func (s *nonBatchAccessStore) CommitZoneImportWithGenerate(ctx context.Context, 
 func (s *nonBatchAccessStore) GenerateWarnings(zone dns.Name, view string, maxXFRExpand int) []store.GenerateWarning {
 	return s.inner.GenerateWarnings(zone, view, maxXFRExpand)
 }
+func (s *nonBatchAccessStore) SearchRecords(ctx context.Context, req store.SearchRecordsRequest) (store.SearchRecordsResult, error) {
+	return s.inner.SearchRecords(ctx, req)
+}
+func (s *nonBatchAccessStore) ZoneTreeBranch(ctx context.Context, req store.ZoneTreeRequest) (store.ZoneTreeResult, error) {
+	return s.inner.ZoneTreeBranch(ctx, req)
+}
 
 func TestMCPAccessLogAsyncBatching(t *testing.T) {
 	t.Run("batches multiple requests into fewer RecordAccessBatch calls", func(t *testing.T) {

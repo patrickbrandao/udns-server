@@ -63,6 +63,10 @@
     "status": 400,
     "done": "nothing"
   },
+  "invalid_regex": {
+    "status": 422,
+    "done": "nothing"
+  },
   "invalid_request": {
     "status": 422,
     "done": "nothing"

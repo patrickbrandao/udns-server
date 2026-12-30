@@ -178,7 +178,7 @@ func TestCheck(t *testing.T) {
 		{"limit not a number", "listPermissions", 200, nil, "", `{"items": [], "next_cursor": null}`, url.Values{"limit": {"all"}}, "limit: is not integer"},
 		{"unknown parameter", "listPermissions", 200, nil, "", `{"items": [], "next_cursor": null}`, url.Values{"page": {"1"}}, "the server accepted the parameter page"},
 		{"repeated parameter", "listPermissions", 200, nil, "", `{"items": [], "next_cursor": null}`, url.Values{"limit": {"1", "2"}}, "the server accepted the parameter limit"},
-		{"true or false", "listZones", 200, nil, "", `{"items": [], "next_cursor": null}`, url.Values{"query_log": {"yes"}}, "query_log: is not boolean"},
+		{"true or false", "listZones", 200, nil, "", `{"items": [], "next_cursor": null, "total_count": 0, "truncated": false}`, url.Values{"query_log": {"yes"}}, "query_log: is not boolean"},
 		{"error of a wrong parameter", "listPermissions", 400, nil, "", problem(400, "malformed_request", ""), url.Values{"page": {"1"}}, ""},
 
 		{"error", "putPermission", 404, nil, input, problem(404, "not_found", ""), nil, ""},

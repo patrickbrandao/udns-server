@@ -66,6 +66,7 @@ var statuses = map[string]int{
 	"group_apex_ns_forbidden":  http.StatusUnprocessableEntity,
 	"group_merge_singleton":    http.StatusUnprocessableEntity,
 	"too_many_record_groups":   http.StatusUnprocessableEntity,
+	"invalid_regex":            http.StatusUnprocessableEntity,
 	"version_required":         http.StatusPreconditionRequired,
 	"rate_limited":             http.StatusTooManyRequests,
 	"too_many_attempts":        http.StatusTooManyRequests,
@@ -221,6 +222,9 @@ func problemOf(err error, write bool) *problem {
 	}
 	if errors.Is(err, store.ErrAliasReadOnly) {
 		return &problem{code: "zone_read_only", detail: sentence(err), cause: err}
+	}
+	if errors.Is(err, store.ErrInvalidRegex) {
+		return &problem{code: "invalid_regex", detail: "The regular expression is not valid RE2 syntax.", cause: err}
 	}
 	for _, c := range []struct {
 		err          error

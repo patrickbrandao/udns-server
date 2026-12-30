@@ -226,12 +226,12 @@ func TestF19MCPGroupRolesAndTenantAdmin(t *testing.T) {
 
 	// Check exact tools/list for group-only editor and group-only admin!
 	geTools := toolNames(x.listTools(geTok))
-	wantGE := []string{"list_zones", "list_record_groups", "get_record_group", "list_group_records", "apply_group_changes", "get_group_history", "restore_group"}
+	wantGE := []string{"list_zones", "list_record_groups", "get_record_group", "list_group_records", "apply_group_changes", "get_group_history", "restore_group", "get_domain_tree", "search_records"}
 	if !slices.Equal(geTools, wantGE) {
 		t.Fatalf("group_editor tools/list = %v, want %v", geTools, wantGE)
 	}
 	gaTools := toolNames(x.listTools(gaTok))
-	wantGA := []string{"list_zones", "list_record_groups", "get_record_group", "update_record_group", "delete_record_group", "list_group_records", "apply_group_changes", "get_group_history", "restore_group"}
+	wantGA := []string{"list_zones", "list_record_groups", "get_record_group", "update_record_group", "delete_record_group", "list_group_records", "apply_group_changes", "get_group_history", "restore_group", "get_domain_tree", "search_records"}
 	if !slices.Equal(gaTools, wantGA) {
 		t.Fatalf("group_admin tools/list = %v, want %v", gaTools, wantGA)
 	}

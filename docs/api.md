@@ -132,7 +132,7 @@ Named views serve different answers for a zone depending on client IP networks o
 
 ### Multi-tenancy, granular permissions, and tenants
 
-The contract (`openapi.yaml`, 114 operations and 56 problem codes) exposes granular zone/view permissions, per-group permissions, optional Tenants (`specs/022`, `D-0070`), unified private key management (`specs/020`, `D-0071`), and dynamic `$GENERATE` synthesis (`specs/023`, `D-0072`):
+The contract (`openapi.yaml`, 118 operations and 57 problem codes) exposes granular zone/view permissions, per-group permissions, optional Tenants (`specs/022`, `D-0070`), unified private key management (`specs/020`, `D-0071`), dynamic `$GENERATE` synthesis (`specs/023`, `D-0072`), and scalable domain tree navigation, numbered pagination / `all` mode, and global RE2 search (`specs/024`):
 
 - **Zone & view permissions:** `GET /users/{user}/permissions`, `GET /users/{user}/permissions/{zone}`, `PUT /users/{user}/permissions/{zone}`, and `DELETE /users/{user}/permissions/{zone}` manage `role` (`none`, `viewer`, `editor`, `zone_admin`), `views_mode` (`all` or `explicit`), `views` (`[{view, role}]`), `capabilities`, and `record_rules`. Accessible to Global Administrators and to `tenant_admin` callers exclusively for accounts and zones within their own tenant.
 - **Record group permissions:** `GET /users/{user}/group-permissions`, `GET /users/{user}/group-permissions/{group}`, `PUT /users/{user}/group-permissions/{group}`, and `DELETE /users/{user}/group-permissions/{group}` manage `viewer`, `editor`, and `group_admin` roles per record group.
@@ -167,6 +167,15 @@ Dynamic `$GENERATE` rules (`specs/023`, `D-0072`) synthesize forward (`A`, `AAAA
 - `POST /zones/{zone}/generate/preview` (optional `?view=`) simulates exact runtime lookup precedence against the live zone/view snapshot for a `qname` and/or `ip` (plus optional `type` and optional unsaved `candidate` rule), reporting `source` (`explicit`, `generate`, `auto_ptr`, `wildcard`, `ent`, `nxdomain`), `rrsets`, `matched_rule_id`, `inherited_pair`, `override_active`, `paired_override_suppressed`, and `paired_preview` (omitted when the paired zone/view is out of scope).
 - **BIND import & export:** `POST /zones/{zone}/import` accepts `generate_mode: "dynamic"` (default; commits `$GENERATE` directives atomically as dynamic rules and requires `manage_generate`) or `"expand"` (expands up to 4096 static records) and returns `generate_rules`. `GET /zones/{zone}/export` emits active own `$GENERATE` directives alongside explicit RRsets.
 - **`auto_ptr` + DNSSEC:** `auto_ptr` may be enabled and updated on DNSSEC-signed reverse zones (answers are signed on-the-fly with LRU caching); operational warnings appear in `generate_warnings`.
+
+### Domain tree navigation and global search
+
+Lazy domain tree routes and global cross-zone record search (`specs/024`) let operators and clients navigate large deployments without downloading entire zones up front:
+
+- **`GET /tree`** (optional `?include_disabled=true|false`): returns the lazy virtual TLD hierarchy (`tlds[]`, grouping reverse zones under `in-addr.arpa` / `ip6.arpa` and forward zones under their rightmost label, nesting hosted `subzones[]` under their visible parent zone up to 5 levels) together with visible `record_groups[]`, `total_zones`, and `total_groups`. Empty TLDs, hidden zones/views, and hidden record groups are omitted completely, and `zone_count` on each record group counts only `(zone, view)` targets visible to the caller. Refused for `acme_only` tokens (`403 credential_not_accepted`) and granular `rules` tokens (`403 forbidden`).
+- **`GET /tree/zone/{zone}`** (optional `?view=`, `?prefix=`, `?depth=1..4`, `?include_inherited=true|false`, `?include_disabled=true|false`, `?limit=1..1000`, `?cursor=`): returns caller-visible `views[]`, `linked_groups[]`, `generate_rule_count`, and the lazy subdomain `branch` (`children[]` up to depth 4, `records[]`, `total_children`, `next_cursor`) for a zone or named view. Returns `404 not_found` for hidden or missing zones/views and `403 view_access_denied` when `@default` is denied (`views_mode: "explicit"`), enforcing account-level `record_rules` and `D-0067` isolation.
+- **`GET /tree/group/{group}`** (optional `?include_disabled=true|false`, `?limit=1..1000`, `?cursor=`): returns group metadata, paginated `records[]` (`total_records`, `next_cursor`), and caller-visible `linked_zones[]` for a record group (`404 not_found` when missing or unauthorized).
+- **`GET /search/records`**: searches DNS records across all authorized zones, views, and record groups with `q` (`1..255` UTF-8 characters), `match` (`auto` default, `exact`, `substring`, `wildcard`, or RE2 `regex`), `scope` (`name` default, `value`, or `both`), and optional filters `type`, `zone`, `view` (`@default` or named view), `source` (`all` default, `direct`, `group`, or `generate`), `include_disabled` (`true` default or `false`), plus pagination (`page`/`per_page` `1..500`, default `50`, or `cursor`/`limit` mutually exclusive with `page`). Authorized `(zone, view)` pairs and record groups are pre-filtered before execution, so filtering by an out-of-scope or non-existent `zone` or `view` returns `200 OK` with `items: []` and `total_count: 0` (zero oracle). Matches are capped at `5,000` (`truncated: true`) with a 2-second execution timeout, apply `D-0067` rule ID sanitization, and return `422 invalid_regex` for invalid RE2 patterns without echoing the input. Refused for `acme_only` (`403 credential_not_accepted`) and granular `rules` tokens (`403 forbidden`).
 
 ### History and restoration
 
@@ -376,8 +385,14 @@ A list has `items` and `next_cursor`. Send the cursor back, with the same filter
 curl -H "Authorization: Bearer $UDNS_TOKEN" 'https://ns1.example.net/api/v1/zones/example.com/rrsets?limit=1000&cursor=...'
 ```
 
-- Pages have 100 items, or `limit`, up to 1000. A page ends before that at about 1 MB, or in zone history at about
-  128 KB or 500 changes (always at least one complete batch). **Only `next_cursor: null` is the end.**
+- Pages have 100 items, or `limit`, up to 1000. In legacy cursor mode, a page ends before that at about 1 MB, or in zone
+  history at about 128 KB or 500 changes (always at least one complete batch). **Only `next_cursor: null` is the end.**
+- `GET /zones` (which also accepts `?fields=compact|full`), `GET /zones/{zone}/rrsets`, `GET /record-groups`, and
+  `GET /record-groups/{group}/rrsets` additionally support numbered pagination (`page` >= 1 and `per_page` `1..1000`)
+  and `all` mode (`per_page=all` or `limit=all`), returning `total_count`, `page`, `per_page`, `total_pages`, and
+  `truncated` alongside `next_cursor`. `page` and `cursor` are mutually exclusive (`400 malformed_request`). In `all`
+  mode the 1 MB page split is bypassed and up to `api.max_all_items` items are returned (default `10000`, configurable
+  `1000..100000`), setting `truncated: true` when `total_count` exceeds the configured cap.
 - Pages are not of one instant: what changes between two of them may be missing, but nothing else is, and nothing comes
   twice.
 - Filters compare the whole value, without regard to the case of letters. Only `search` finds a part of a name.
@@ -396,7 +411,7 @@ curl -H "Authorization: Bearer $UDNS_TOKEN" 'https://ns1.example.net/api/v1/zone
 | connections to each service | 256, and 64 per client prefix (/32 IPv4 or /56 IPv6), except a proxy of the list. At 256, a new one takes the place of the oldest quiet connection, or—when all are busy—fairly preempts the oldest active connection of the untrusted peer with the highest count (strictly above 1 and above the incoming peer's count; trusted proxies are never preempted while busy); at 64, it is refused |
 | requests at the same time | 20 for each token, session or address |
 | requests | 20 per second for each token or session, or for each address without a credential |
-| items in a page | 1000, or about 1 MB (zone history: about 128 KB or 500 changes, always at least one complete batch) |
+| items in a page | 1000, or about 1 MB in cursor mode (zone history: about 128 KB or 500 changes, always at least one complete batch); up to `api.max_all_items` (default 10,000, max 100,000) in `per_page=all` / `limit=all` mode; up to 500 per page (5,000 total matches, 2 s timeout) in `GET /search/records` |
 | lists of sets, histories, batches and restorations at the same time | 4 in the whole server; the others wait |
 | `conflicts` of a batch that was refused | the first ones, up to about 1 MB |
 | changes in a batch, and in a restoration | 1000 |

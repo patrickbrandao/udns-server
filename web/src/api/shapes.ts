@@ -27,6 +27,7 @@ import type {
   DnssecKeysSummary,
   DnssecPrivateStatus,
   DnssecState,
+  DomainTree,
   DsRecord,
   EditResult,
   Finding,
@@ -56,6 +57,8 @@ import type {
   GroupRRset,
   GroupSecretStatus,
   GroupTargetOutcome,
+  GroupTree,
+  GroupTreeRecord,
   GroupZoneImpact,
   GroupZoneLink,
   HistoryChange,
@@ -65,6 +68,7 @@ import type {
   MasterKeyRotateResponse,
   MasterKeyStatus,
   MeTenant,
+  NavigationOrigin,
   NotifyACLRule,
   NotifyResult,
   NotifyTarget,
@@ -80,6 +84,10 @@ import type {
   RotatedTsigKey,
   RRset,
   RRsetValue,
+  SearchMatchMode,
+  SearchRecordMatch,
+  SearchRecordsPage,
+  SearchResultKind,
   SecretSource,
   Server,
   ServerSwitch,
@@ -103,6 +111,15 @@ import type {
   TokenZoneViews,
   TransferACLRule,
   TransferStatus,
+  TreeRecordGroupNode,
+  TreeRRsetSummary,
+  TreeTldNode,
+  TreeViewSummary,
+  TreeZoneLeaf,
+  TreeZoneNode,
+  TreeZoneNodeL2,
+  TreeZoneNodeL3,
+  TreeZoneNodeL4,
   TsigAlgorithm,
   TsigExportFormat,
   TsigKey,
@@ -120,9 +137,16 @@ import type {
   Warning,
   Zone,
   ZoneCapabilities,
+  ZoneCompact,
   ZoneKind,
   ZoneRole,
   ZoneTransferConfig,
+  ZoneTree,
+  ZoneTreeBranch,
+  ZoneTreeNode,
+  ZoneTreeNodeL2,
+  ZoneTreeNodeL3,
+  ZoneTreeNodeLeaf,
 } from "./types";
 
 /*
@@ -199,7 +223,15 @@ function objectOf<T>(fields: { [K in keyof T]-?: Check<T[K]> }): Check<T> {
 }
 
 const pageOf = <T>(item: Check<T>): Check<Page<T>> =>
-  objectOf<Page<T>>({ items: listOf(item), next_cursor: orNull(isText) });
+  objectOf<Page<T>>({
+    items: listOf(item),
+    next_cursor: orNull(isText),
+    total_count: optional(isNumber),
+    page: optional(isNumber),
+    per_page: optional(isNumber),
+    total_pages: optional(isNumber),
+    truncated: optional(isFlag),
+  });
 
 const isRole = oneOf<Role>({
   administrator: true,
@@ -1254,3 +1286,210 @@ export const isAccessLog = pageOf(
     status: isNumber,
   }),
 );
+
+// --- F22 Navigation: Compact zones, Domain Tree, and Global Search ---
+
+export const isZoneCompact = objectOf<ZoneCompact>({
+  name: isFree,
+  kind: isZoneKind,
+  role: isRole,
+  rrset_count: isNumber,
+  inactive_rrset_count: isNumber,
+  dnssec: isDnssecState,
+  disabled: isFlag,
+  generate_rule_count: isNumber,
+  record_groups: listOf(isText),
+  tenant_id: orNull(isText),
+  default_view_role: orNull(isDefaultViewRole),
+  accessible_views: listOf(isText),
+  version: isText,
+  updated_at: isInstant,
+});
+export const isZonesCompact = pageOf(isZoneCompact);
+
+const isNavigationOrigin = oneOf<NavigationOrigin>({
+  direct: true,
+  group: true,
+  generate: true,
+  template: true,
+});
+const isSearchMatchMode = oneOf<SearchMatchMode>({
+  auto: true,
+  exact: true,
+  substring: true,
+  wildcard: true,
+  regex: true,
+});
+const isSearchResultKind = oneOf<SearchResultKind>({
+  zone_record: true,
+  group_record: true,
+});
+
+const treeZoneLeafFields = {
+  name: isFree,
+  kind: isZoneKind,
+  role: isRole,
+  dnssec: isDnssecState,
+  disabled: isFlag,
+  rrset_count: isNumber,
+  generate_rule_count: isNumber,
+  record_groups: listOf(isText),
+  default_view_role: orNull(isDefaultViewRole),
+  accessible_views: listOf(isText),
+  tenant_id: orNull(isText),
+};
+const isTreeZoneLeaf = objectOf<TreeZoneLeaf>(treeZoneLeafFields);
+const isTreeZoneNodeL4 = objectOf<TreeZoneNodeL4>({
+  ...treeZoneLeafFields,
+  subzones: optional(listOf(isTreeZoneLeaf)),
+});
+const isTreeZoneNodeL3 = objectOf<TreeZoneNodeL3>({
+  ...treeZoneLeafFields,
+  subzones: optional(listOf(isTreeZoneNodeL4)),
+});
+const isTreeZoneNodeL2 = objectOf<TreeZoneNodeL2>({
+  ...treeZoneLeafFields,
+  subzones: optional(listOf(isTreeZoneNodeL3)),
+});
+const isTreeZoneNode = objectOf<TreeZoneNode>({
+  ...treeZoneLeafFields,
+  subzones: optional(listOf(isTreeZoneNodeL2)),
+});
+const isTreeTldNode = objectOf<TreeTldNode>({
+  tld: isFree,
+  zone_count: isNumber,
+  zones: listOf(isTreeZoneNode),
+});
+const isTreeRecordGroupNode = objectOf<TreeRecordGroupNode>({
+  name: isText,
+  description: isFree,
+  disabled: isFlag,
+  rrset_count: isNumber,
+  zone_count: isNumber,
+  role: optional(isGroupRole),
+  tenant_id: orNull(isText),
+});
+export const isDomainTree = objectOf<DomainTree>({
+  tlds: listOf(isTreeTldNode),
+  record_groups: listOf(isTreeRecordGroupNode),
+  total_zones: isNumber,
+  total_groups: isNumber,
+});
+
+const isTreeViewSummary = objectOf<TreeViewSummary>({
+  name: isText,
+  is_default: isFlag,
+  role: isDefaultViewRole,
+  priority: optional(isNumber),
+  rrset_count: isNumber,
+  generate_rule_count: isNumber,
+  record_groups: listOf(isText),
+});
+const isTreeRRsetSummary = objectOf<TreeRRsetSummary>({
+  type: isText,
+  ttl: isNumber,
+  record_count: isNumber,
+  preview: listOf(isFree),
+  active: isFlag,
+  disabled: isFlag,
+  origin: isNavigationOrigin,
+  source_group: orNull(isText),
+  merged_from: optional(listOf(isText)),
+  overridden: isFlag,
+});
+const zoneTreeNodeLeafFields = {
+  label: isFree,
+  relative_name: isFree,
+  fqdn: isFree,
+  has_children: isFlag,
+  child_count: isNumber,
+  rrset_count: isNumber,
+  own_rrset_count: isNumber,
+  group_rrset_count: isNumber,
+  records: listOf(isTreeRRsetSummary),
+  next_cursor: orNull(isText),
+};
+const isZoneTreeNodeLeaf = objectOf<ZoneTreeNodeLeaf>(zoneTreeNodeLeafFields);
+const isZoneTreeNodeL3 = objectOf<ZoneTreeNodeL3>({
+  ...zoneTreeNodeLeafFields,
+  children: optional(listOf(isZoneTreeNodeLeaf)),
+});
+const isZoneTreeNodeL2 = objectOf<ZoneTreeNodeL2>({
+  ...zoneTreeNodeLeafFields,
+  children: optional(listOf(isZoneTreeNodeL3)),
+});
+const isZoneTreeNode = objectOf<ZoneTreeNode>({
+  ...zoneTreeNodeLeafFields,
+  children: optional(listOf(isZoneTreeNodeL2)),
+});
+const isZoneTreeBranch = objectOf<ZoneTreeBranch>({
+  view: orNull(isText),
+  prefix: isFree,
+  disabled: isFlag,
+  total_children: isNumber,
+  next_cursor: orNull(isText),
+  children: listOf(isZoneTreeNode),
+  records: listOf(isTreeRRsetSummary),
+  generate_rule_count: isNumber,
+  linked_groups: listOf(isText),
+});
+export const isZoneTree = objectOf<ZoneTree>({
+  zone: isFree,
+  kind: isZoneKind,
+  role: isRole,
+  dnssec: isDnssecState,
+  disabled: isFlag,
+  default_view_role: orNull(isDefaultViewRole),
+  views: listOf(isTreeViewSummary),
+  linked_groups: listOf(isText),
+  generate_rule_count: isNumber,
+  branch: orNull(isZoneTreeBranch),
+});
+
+const isGroupTreeRecord = objectOf<GroupTreeRecord>({
+  name: isFree,
+  type: isText,
+  ttl: isNumber,
+  records: listOf(isFree),
+  merge: isFlag,
+  disabled: isFlag,
+  active: isFlag,
+});
+export const isGroupTree = objectOf<GroupTree>({
+  group: isRecordGroup,
+  records: listOf(isGroupTreeRecord),
+  total_records: isNumber,
+  next_cursor: orNull(isText),
+  linked_zones: listOf(isGroupZoneLink),
+});
+
+export const isSearchRecordMatch = objectOf<SearchRecordMatch>({
+  kind: isSearchResultKind,
+  fqdn: orNull(isFree),
+  name: isFree,
+  type: isText,
+  ttl: isNumber,
+  records: listOf(isFree),
+  zone: orNull(isFree),
+  view: orNull(isText),
+  origin: isNavigationOrigin,
+  source_group: orNull(isText),
+  merged_from: optional(listOf(isText)),
+  overridden: isFlag,
+  generate_rule_id: orNull(isText),
+  inherited_pair: optional(isFlag),
+  active: isFlag,
+  disabled: isFlag,
+  exact_match: optional(isFlag),
+  matched_on: optional(oneOf<"name" | "value" | "both">({ name: true, value: true, both: true })),
+});
+export const isSearchRecordsPage = objectOf<SearchRecordsPage>({
+  items: listOf(isSearchRecordMatch),
+  total_count: isNumber,
+  page: optional(isNumber),
+  per_page: optional(isNumber),
+  total_pages: optional(isNumber),
+  next_cursor: orNull(isText),
+  truncated: isFlag,
+  effective_match_mode: isSearchMatchMode,
+});

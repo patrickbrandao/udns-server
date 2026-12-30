@@ -300,6 +300,34 @@ func (f *form) optionalIntRange(name string, minVal, maxVal, def int) int {
 	return n
 }
 
+func (f *form) optionalPageSize(name string, maxVal int, allowAll bool) (val int, isAll, present bool) {
+	if !f.has(name) {
+		return 0, false, false
+	}
+	v := f.fields[name]
+	if v.Kind() == 'n' {
+		return 0, false, false
+	}
+	if allowAll && v.Kind() == '"' {
+		var text string
+		if json.Unmarshal(v, &text) == nil && text == "all" {
+			return 0, true, true
+		}
+		f.fail(name, "Must be a whole number from 1 to %d or \"all\".", maxVal)
+		return 0, false, true
+	}
+	var n int
+	if v.Kind() != '0' || json.Unmarshal(v, &n) != nil || n < 1 || n > maxVal {
+		if allowAll {
+			f.fail(name, "Must be a whole number from 1 to %d or \"all\".", maxVal)
+		} else {
+			f.fail(name, "Must be a whole number from 1 to %d.", maxVal)
+		}
+		return 0, false, true
+	}
+	return n, false, true
+}
+
 func (f *form) objects(name string, most int) []*form {
 	v := f.value(name)
 	if v == nil {

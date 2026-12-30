@@ -135,15 +135,15 @@ func TestMCPKeyManagementModesAndAnnotations(t *testing.T) {
 	readKeyTools := []string{"list_dnssec_keys", "list_tsig_keys", "get_tls_status", "get_system_keys_status"}
 
 	// 1. Default mode ("lifecycle"):
-	// - regTok sees only readKeyTools (33 total), never lifecycle or export.
-	// - mgrTok sees lifecycleTools + readKeyTools (46 total), never export.
-	// - fullTok STILL never sees exportTools under lifecycle mode (46 total) and export calls return forbidden!
-	if got := toolNames(x.listTools(regTok)); len(got) != 33 {
-		t.Fatalf("lifecycle regTok count = %d, want 33", len(got))
+	// - regTok sees only readKeyTools (35 total), never lifecycle or export.
+	// - mgrTok sees lifecycleTools + readKeyTools (48 total), never export.
+	// - fullTok STILL never sees exportTools under lifecycle mode (48 total) and export calls return forbidden!
+	if got := toolNames(x.listTools(regTok)); len(got) != 35 {
+		t.Fatalf("lifecycle regTok count = %d, want 35", len(got))
 	}
 	mgrListed := toolNames(x.listTools(mgrTok))
-	if len(mgrListed) != 46 {
-		t.Fatalf("lifecycle mgrTok count = %d, want 46", len(mgrListed))
+	if len(mgrListed) != 48 {
+		t.Fatalf("lifecycle mgrTok count = %d, want 48", len(mgrListed))
 	}
 	for _, name := range lifecycleTools {
 		if !slices.Contains(mgrListed, name) {
@@ -168,11 +168,11 @@ func TestMCPKeyManagementModesAndAnnotations(t *testing.T) {
 	}
 
 	// 2. Disabled mode ("disabled"):
-	// Even fullTok sees zero lifecycle/export tools (33 total) and calling any lifecycle/export returns forbidden.
+	// Even fullTok sees zero lifecycle/export tools (35 total) and calling any lifecycle/export returns forbidden.
 	x.KeyManagement = config.MCPKeyManagementDisabled
 	disabledListed := toolNames(x.listTools(fullTok))
-	if len(disabledListed) != 33 {
-		t.Fatalf("disabled fullTok count = %d, want 33: %v", len(disabledListed), disabledListed)
+	if len(disabledListed) != 35 {
+		t.Fatalf("disabled fullTok count = %d, want 35: %v", len(disabledListed), disabledListed)
 	}
 	for _, name := range append(slices.Clone(lifecycleTools), exportTools...) {
 		res := x.callTool(fullTok, name, map[string]any{})
@@ -187,16 +187,16 @@ func TestMCPKeyManagementModesAndAnnotations(t *testing.T) {
 	}
 
 	// 3. Full mode ("full"):
-	// - fullTok sees ALL 49 tools.
-	// - mgrTok (without export_private_keys) STILL does NOT see exportTools (46 tools) and gets forbidden!
+	// - fullTok sees ALL 51 tools.
+	// - mgrTok (without export_private_keys) STILL does NOT see exportTools (48 tools) and gets forbidden!
 	// - Every lifecycle and export tool has DestructiveHint=true and requires confirm_target!
 	x.KeyManagement = config.MCPKeyManagementFull
 	fullTools := x.listTools(fullTok)
-	if len(fullTools) != 49 {
-		t.Fatalf("full mode fullTok count = %d, want 49", len(fullTools))
+	if len(fullTools) != 51 {
+		t.Fatalf("full mode fullTok count = %d, want 51", len(fullTools))
 	}
-	if got := len(x.listTools(mgrTok)); got != 46 {
-		t.Fatalf("full mode mgrTok (no export_private_keys) count = %d, want 46", got)
+	if got := len(x.listTools(mgrTok)); got != 48 {
+		t.Fatalf("full mode mgrTok (no export_private_keys) count = %d, want 48", got)
 	}
 	destructiveSet := make(map[string]bool)
 	for _, n := range append(slices.Clone(lifecycleTools), exportTools...) {
