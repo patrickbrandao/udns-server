@@ -16,6 +16,18 @@ edit alone, and [dns.md](dns.md#time-and-memory) the one of DNSSEC.
 | Split-horizon views (5 views/zone + GeoIP MMDB) | ≥ 10,000 DNS queries/s, ≤ 5 ms | `specs/017` RNF-01 |
 | Reusable record groups (500 linked zones, reactive compile) | ≤ 256 MiB RAM, zero hot-path overhead | `specs/021` RNF-01 |
 | Multi-tenancy & `v0.15.0 ↔ v0.16.0` fail-closed rolling upgrade | ≤ 256 MiB RAM, `0` leaks, `0` invalid batches | `specs/022` / `D-0034` / `D-0070` |
+| Private key management (BIND import, zero-drop TLS/CSR, ACME `keyChange`, `rotate-master-key`) | ≤ 256 MiB RAM, `0` dropped connections, `0` leaks | `specs/020` / `D-0071` |
+
+## Phase F20 private key management E2E verification (`v0.17.0`)
+
+Measured on Phase F20 (`task 130`, macOS `Darwin 27.2.0 arm64`, Docker Engine `linux/arm64`, Go `go1.27.5`,
+`2026-12-29`) in read-only, non-root `1 CPU / 256 MB` containers (`specs/003`):
+
+| Suite | Workload & container limits | Measured result (`v0.17.0` F20) |
+|---|---|---|
+| `make keys` (`specs/020`, `D-0053`, `D-0071`) | BIND v1.3 `dnssec-keygen` import across all 5 algorithms (`8`, `13`, `14`, `15` via MCP, `16`) + P2P sync + `unbound`/`delv` validation, export hygiene, `D-0053`/multi-tenant isolation, TSIG rotate + live RFC 2136 UPDATE, zero-drop TLS/CSR hot-reload across HTTPS/DoH/DoT/DoQ, Pebble ACME `renew` + RFC 8555 §7.3.5 `keyChange`, atomic `rotate-master-key` surviving `docker stop`/`start` on same volume, and zero-leak log scan | Passed in `28 s`; `30` `unbound` + `30` `delv` pre-restart and `18` `unbound` + `18` `delv` post-restart DNSSEC proofs passed; zero-drop TLS/CSR hot-reload proven across HTTPS, DoH, DoT, and DoQ; `19` secrets re-encrypted across restart; `cgroup memory.peak` = `129.2 MiB` (`ns1` pre-restart), `51.8 MiB` (`ns1` post-restart), `81.4 MiB` (`ns2`), `74.5 MiB` (`acme1`); `21` log files scanned against `148` secret canaries with `0` leaks |
+| `make mcp` (`specs/012`, `specs/020`, `specs/021`, `specs/022`) | Independent Streamable HTTP JSON-RPC 2.0 client across all 44 tools (24 core + 20 key management tools), `mcp.key_management` (`disabled=28`, `lifecycle=41`, `full=44`), `manage_keys`/`export_private_keys` scopes, prompt-injection invariance, and 9 token roles | Passed in `32 s`; all `44` tools verified with `origin="mcp"` in paginated `audit_log`, prompt-injection byte-for-byte unchanged, `259` role-matrix checks passed (`0` failures) |
+| Web bundle & real Chrome (`specs/011`, `specs/020`) | Full Keys Web UI (4 tabs, import/export/rotate, CSR/TLS/ACME, system keys, re-auth, opt-in token scopes) | First access `252,105 B` gzip (budget `500,000 B`); Vitest `1,629` tests (`88.5%` statements, `0` WCAG 2.2 AA `axe` violations); real Google Chrome `88` states inspected (`No problems found.`) |
 
 ## Phase F19 multi-tenancy and rolling-upgrade E2E verification (`v0.16.0`)
 

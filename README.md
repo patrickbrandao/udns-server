@@ -3,8 +3,9 @@
 Open source, authoritative-only DNS server in a single Go binary. Every server is independent, accepts changes and
 keeps a synchronized copy of all zones.
 
-> **Status:** `0.16.0` (phases F1–F19 of the [plan](specs/PLAN.md) complete). Multi-master synchronization, multi-algorithm
-> DNSSEC, ACME DNS-01, self-ACME HTTPS, source-IP/GeoIP/ECS views, Weighted Round Robin, reusable Record Groups,
+> **Status:** `0.17.0` (phases F1–F20 of the [plan](specs/PLAN.md) complete). Multi-master synchronization, multi-algorithm
+> DNSSEC, full private key management (DNSSEC, TSIG, managed TLS/CSR/ACME, and atomic `master.key` rotation), ACME DNS-01,
+> self-ACME HTTPS, source-IP/GeoIP/ECS views, Weighted Round Robin, reusable Record Groups,
 > multi-tenancy and granular per-zone/view/group permissions, DoT/DoH (HTTP/1.1, HTTP/2, HTTP/3)/DoQ, Primary/Secondary
 > zone transfers (AXFR/IXFR/NOTIFY/XoT/XoQ) and Catalog Zones, edge DNS firewall, universal zone import/export, web
 > interface, HTTP API, MCP server, CLI, pure-Go DNSTAP, encrypted backups and production deployment tooling (systemd

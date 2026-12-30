@@ -3,10 +3,31 @@
 All notable changes to this project are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](https://semver.org/).
 
-## [Unreleased]
+## [0.17.0] - 2026-12-30
 
 ### Added
 
+- **Add F20 PEM/PKCS#8 encrypted and BIND v1.3 DNSSEC private key codec (`internal/dnssec`, `docs/dnssec.md`):**
+  implemented `ImportPrivateKey`/`ExportPrivateKey` and `EncryptPKCS8PEM`/`DecryptPKCS8PEM` (PBES2 PBKDF2-HMAC-SHA256
+  210,000 iterations + AES-256-GCM with 16-byte tag, plus AES-CBC OpenSSL interop) covering all six `D-0059` active
+  algorithms (`8`, `10`, `13`, `14`, `15`, `16` including Ed448 RFC 8410 OID `1.3.101.113`), PEM PKCS#8/SEC1/PKCS#1
+  and BIND v1.3 formats, anti-CPU-DoS RSA DER/BIND pre-validation, buffer zeroing (`D-0064`), and `FuzzImportPrivateKey`
+  (task `124`).
+- **Add F20 DNSSEC key import, atomic `master.key` rotation, local TLS sealing, and 30-day pending CSR purge (`internal/store`, `internal/backup`, `docs/storage.md`):**
+  implemented `ImportDNSSEC` (`ds_already_published: true|false`), `RollImportDNSSEC`, `ErrKeyTagCollision`, `AllDNSSEC`,
+  `DNSSECKeyPrivate`, `SealLocal`/`OpenLocal`, `MasterKeyStatus`, two-phase atomic `RotateMasterKey` with local TLS file
+  re-encryption (`prepare`/`commit`/`abort`) and post-commit rename safety, and 30-day non-symlink `pending-csr.key.enc`
+  daily retention purge (task `125`).
+- **Add F20 managed TLS/CSR zero-drop hot-reload, ACME RFC 8555 §7.3.5 `keyChange`, and `mcp.key_management` config (`internal/cert`, `internal/config`, `deploy/examples/config.yaml`, `docs/configuration.md`, `docs/dot-doh.md`):**
+  added `cert.Manager` (`atomic.Pointer` zero-drop hot-reload with ALPN `acme-tls/1` delegation, `secureDir` anti-symlink/FIFO
+  storage under `<data_dir>/tls/`, PEM upload and `GenerateCSR`/`CompleteCSR`/`CancelCSR`, SHA-256 fingerprint inspection,
+  controlled private key export with `clearPrivateKey`, two-phase master-key re-encryption), ACME `RenewNow` and RFC 8555
+  §7.3.5 `RollAccountKey`, and `mcp.key_management` / `UDNS_MCP_KEY_MANAGEMENT` (`disabled` | `lifecycle` default | `full`)
+  (task `126`).
+- **Add F20 opt-in token key capabilities, 5-minute session re-authentication, and 10 key authorization actions (`internal/auth`, `docs/accounts.md`):**
+  added `Scope.ManageKeys` and `Scope.ExportPrivateKeys` (both defaulting to `false`, preserving `D-0053`/`D-0034`),
+  `Manager.Reauthenticate` (`ReauthWindow = 5m`, `ErrReauthRequired`), and 10 key control/export actions enforcing
+  anti-oracle ordering and multi-tenant isolation including `@default >= Editor` for TSIG keys (task `127`).
 - **Add F20 private key management HTTP API, 20 MCP key tools, managed TLS/system wiring, and OpenAPI contract (`internal/server/dnssec.go`, `internal/api/`, `internal/mcp/`, `internal/config/`, `cmd/udns-server/`, `openapi.yaml`, `test/roles/matrix.go`, `web/src/api/`, `docs/`):**
   (1) extended `openapi.yaml` to 109 operations and 56 RFC 9457 problem codes (19 new routes: `POST /session/reauthenticate`,
   `POST /zones/{zone}/dnssec/keys/import`, `POST /zones/{zone}/dnssec/keys/{key}/export`, `PUT /zones/{zone}/tsig-keys/{key}`,
@@ -32,6 +53,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   (4) expanded `test/roles/matrix.go` to 100% live coverage across all 109 OpenAPI operations and 18 actors (including
   reauthenticated sessions, un-reauthenticated `403 reauth_required` checks, and `manage_keys` / `export_private_keys`
   tokens) and updated English documentation (`docs/api.md`, `docs/mcp.md`, `docs/dnssec.md`, `docs/acme.md`) (task `128`).
+- **Add F20 unified Keys Web UI, DNSSEC/TSIG import/export/rotate, Server TLS/CSR/ACME, System Keys, session re-authentication, and opt-in token key capabilities (`web/`, `docs/web-interface.md`):**
+  added the top-level **Keys** section (`/keys` with fail-closed tabs **DNSSEC Keys**, **TSIG Keys**, **Server TLS & ACME**,
+  and **System Keys**), in-memory session re-authentication (`ReauthDialog`), one-click SHA-256 fingerprint copy (XoT/XoQ),
+  PEM upload / server-side CSR generate-complete-cancel / ACME renew and account key roll, 32-byte secret generator and
+  atomic `master.key` rotation, DNSSEC/TSIG zone page import/export/edit-scope/rotate actions with live `412` `If-Match`
+  resync, opt-in `manage_keys`/`export_private_keys` token checkboxes defaulting to unchecked, full Vitest + `axe` WCAG 2.2 AA
+  coverage (`88.5%`, `252,105 B` gzip <= 500 KB), real Google Chrome flows (`88` states), and `docs/web-interface.md`
+  (task `129`).
+- **Add F20 `make keys` E2E verification suite and expand `make mcp` to 44 tools (`test/keys`, `test/mcp`, `scripts/check-keys.sh`, `scripts/check-mcp.sh`, `Makefile`, `docs/development.md`):**
+  registered `make keys` in `CHECK_FULL_STEPS` proving BIND v1.3 `dnssec-keygen` import across all 5 required algorithms
+  (`8`, `13`, `14`, `15`, `16`) with P2P sync and independent `unbound`/`delv` validation, controlled private key export
+  and `D-0053`/multi-tenant isolation, TSIG rotate + live RFC 2136 UPDATE, zero-drop TLS/CSR hot-reload across HTTPS,
+  DoH, DoT, and DoQ, Pebble ACME `renew` and RFC 8555 §7.3.5 `keyChange`, atomic `rotate-master-key` surviving container
+  restart on the same volume, and 0 secret leaks across 21 log files / 148 canaries; expanded `make mcp` across all 44
+  tools and `mcp.key_management` modes (`disabled`, `lifecycle`, `full`) (task `130`).
 
 ## [0.16.0] - 2026-12-29
 
