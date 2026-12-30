@@ -30,7 +30,7 @@ import { SearchField } from "../../ui/SearchField";
 import { useUnsaved } from "../../ui/unsaved";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { Time } from "../../ui/Timestamp";
-import { keyOf, plain, raw, type AnyText, type Untrusted } from "../../untrusted";
+import { keyOf, plain, raw, untrusted, type AnyText, type Untrusted } from "../../untrusted";
 import { GroupWarningsNotice } from "../groups/GroupWarningsNotice";
 import { useZone } from "./context";
 import { alreadyThere, draftKey, openConflict, setAfter, toChange, type Draft } from "./drafts";
@@ -116,6 +116,7 @@ export function RecordsPage() {
   const [customFilterValue, setCustomFilterValue] = useState("");
   const [customFilterError, setCustomFilterError] = useState<string>();
   const [inheritedFallback, setInheritedFallback] = useState(false);
+  const [consumedOverride, setConsumedOverride] = useState("");
   const rawView = (params.get("view") ?? "").trim();
   const view = !hasDefaultView && rawView === "" ? firstAllowedView : rawView;
   useEffect(() => {
@@ -156,6 +157,10 @@ export function RecordsPage() {
   const inactive = params.get("inactive") === "true";
   const inheritedParam = params.get("inherited");
   const originParam = params.get("origin") ?? "";
+  const overrideNameParam = (params.get("override_name") ?? "").trim();
+  const overrideTypeParam = canonicalType(params.get("override_type") ?? "");
+  const overrideTtlParam = params.get("override_ttl");
+  const overrideValueParam = params.get("override_value");
 
   const viewsResource = useResource(`views/${keyOf(zone.name)}`, (signal) =>
     api.listViews(zone.name, signal),
@@ -369,6 +374,66 @@ export function RecordsPage() {
     (key: string) => (draftsMatch ? get(key) : undefined),
     [draftsMatch, get],
   );
+  const overrideEligible =
+    canEdit &&
+    !missingView &&
+    !noAccessibleViews &&
+    (!namedView || !viewsResource.loading) &&
+    overrideNameParam !== "" &&
+    overrideTypeParam !== "" &&
+    overrideTypeParam !== "SOA" &&
+    (!namedView || !viewForbiddenTypes.has(overrideTypeParam));
+  const overrideBlockedByDrafts = overrideEligible && !draftsMatch && hasUnsaved;
+  const overrideReady = overrideEligible && draftsMatch;
+  const overrideToken = overrideReady
+    ? `${view}\0${overrideNameParam}\0${overrideTypeParam}\0${overrideTtlParam ?? ""}\0${overrideValueParam ?? ""}`
+    : "";
+  if (overrideToken !== "" && consumedOverride !== overrideToken) {
+    setConsumedOverride(overrideToken);
+    const parsedTtl =
+      overrideTtlParam !== null && /^\d{1,10}$/.test(overrideTtlParam.trim())
+        ? Number(overrideTtlParam.trim())
+        : 3600;
+    const existingDraft = viewGet(draftKey({ name: overrideNameParam, type: overrideTypeParam }));
+    setEditing(
+      existingDraft !== undefined
+        ? { draft: existingDraft }
+        : {
+            draft: undefined,
+            overrideSeed: {
+              name: untrusted(overrideNameParam),
+              type: overrideTypeParam,
+              ttl: parsedTtl,
+              records:
+                overrideValueParam !== null && overrideValueParam.trim() !== ""
+                  ? [untrusted(overrideValueParam.trim())]
+                  : [],
+              fromGenerate: true,
+            },
+          },
+    );
+  }
+  useEffect(() => {
+    if (
+      consumedOverride !== "" &&
+      (params.has("override_name") ||
+        params.has("override_type") ||
+        params.has("override_ttl") ||
+        params.has("override_value"))
+    ) {
+      setParams(
+        (previous) => {
+          const next = new URLSearchParams(previous);
+          next.delete("override_name");
+          next.delete("override_type");
+          next.delete("override_ttl");
+          next.delete("override_value");
+          return next;
+        },
+        { replace: true },
+      );
+    }
+  }, [consumedOverride, params, setParams]);
   const viewPut = useCallback(
     (...next: Draft[]) => {
       if (draftsMatch) put(...next);
@@ -473,6 +538,9 @@ export function RecordsPage() {
     setFilter("type", next);
   };
   const inactiveCount = namedView ? (activeViewInfo?.inactive ?? 0) : zone.inactive_rrset_count;
+  const generateRuleCount = namedView
+    ? (activeViewInfo?.generate_rule_count ?? 0)
+    : (zone.generate_rule_count ?? 0);
 
   return (
     <>
@@ -622,10 +690,80 @@ export function RecordsPage() {
         </Notice>
       )}
 
+      {overrideBlockedByDrafts && (
+        <Notice tone="warning" alert title="Pending changes in another view">
+          <p>
+            You have pending changes in{" "}
+            {draftView === "" ? (
+              "the Default view"
+            ) : (
+              <>
+                view{" "}
+                <code>
+                  <Data value={draftView} />
+                </code>
+              </>
+            )}
+            . Save or discard them before creating the explicit override for{" "}
+            <code>
+              <Data value={overrideNameParam} /> {overrideTypeParam}
+            </code>
+            .
+          </p>
+          <div className="row">
+            <Button
+              small
+              look="primary"
+              isDisabled={drafts.saving}
+              onPress={() => {
+                setParams(
+                  (previous) => {
+                    const next = new URLSearchParams(previous);
+                    if (draftView === "") next.delete("view");
+                    else next.set("view", draftView);
+                    next.delete("override_name");
+                    next.delete("override_type");
+                    next.delete("override_ttl");
+                    next.delete("override_value");
+                    return next;
+                  },
+                  { replace: true },
+                );
+              }}
+            >
+              Go to pending changes
+            </Button>
+            <Button small isDisabled={drafts.saving} onPress={discardDrafts}>
+              Discard pending changes
+            </Button>
+          </div>
+        </Notice>
+      )}
+
       {!missingView && (
         <GroupWarningsNotice
           warnings={namedView ? activeViewInfo?.group_warnings : zone.group_warnings}
         />
+      )}
+
+      {zone.kind === "primary" && !missingView && !noAccessibleViews && generateRuleCount > 0 && (
+        <Notice tone="info">
+          <p>
+            {generateRuleCount === 1
+              ? "1 dynamic $GENERATE rule is active"
+              : `${String(generateRuleCount)} dynamic $GENERATE rules are active`}{" "}
+            on this {namedView ? "view" : "zone"} (synthesized on demand, not listed in this table).{" "}
+            <Link
+              to={
+                namedView
+                  ? `${zonePath(zone.name, "generate")}?view=${encodeURIComponent(view)}`
+                  : zonePath(zone.name, "generate")
+              }
+            >
+              Manage $GENERATE rules
+            </Link>
+          </p>
+        </Notice>
       )}
 
       {missingView && (
@@ -906,6 +1044,12 @@ export function RecordsPage() {
           }
           isTaken={(key) => viewGet(key) !== undefined || directKeys.has(key)}
           onApply={(draft) => {
+            if (!draftsMatch) {
+              notify(
+                "Save or discard your pending changes in the other view before applying changes here.",
+              );
+              return;
+            }
             viewPut(draft);
             setEditing(undefined);
           }}

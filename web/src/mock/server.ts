@@ -23,6 +23,19 @@ import type {
   EditResult,
   Finding,
   GeneratedSecretResponse,
+  GenerateMode,
+  GenerateOverrideMode,
+  GeneratePairedPreview,
+  GeneratePreviewRequest,
+  GeneratePreviewResult,
+  GeneratePreviewRRset,
+  GenerateRule,
+  GenerateRuleCreateResult,
+  GenerateRuleInput,
+  GenerateRuleList,
+  GenerateRuleStatus,
+  GenerateSampleRecord,
+  GenerateWarning,
   GroupAttachRequest,
   GroupBatchRequest,
   GroupChange,
@@ -110,7 +123,14 @@ import type {
   ZoneTransferChange,
   ZoneTransferConfig,
 } from "./shapes";
-import { canonicalCidr, compareIPBytes, formatIPBytes, parseIPRecord } from "../dns/ip";
+import {
+  canonicalCidr,
+  compareIPBytes,
+  formatIPBytes,
+  parseIPRecord,
+  parseIPv4,
+  parseIPv6,
+} from "../dns/ip";
 import { contactError, contactName } from "../dns/mailbox";
 import { absolute, compareNames, nameError, relative } from "../dns/names";
 import { canonicalType } from "../dns/records";
@@ -140,6 +160,7 @@ import {
   type BatchInfo,
   type State,
   type StoredChange,
+  type StoredGenerateRule,
   type StoredGroupChange,
   type StoredGroupSet,
   type StoredRecordGroup,
@@ -643,6 +664,8 @@ function viewZone(user: StoredUser, zone: StoredZone): Zone {
   let stale: string[] = [];
   let recordGroups: string[] = [];
   let groupWarnings: GroupCompositionWarning[] = [];
+  let generateRuleCount = 0;
+  let generateWarnings: GenerateWarning[] = [];
   if (!hasDefault) {
     rrsetCount = 0;
     inactiveCount = 0;
@@ -665,6 +688,11 @@ function viewZone(user: StoredUser, zone: StoredZone): Zone {
     if (zone.kind === "primary" && zone.aliasOf === null) {
       const composed = composeTarget(zone, undefined, undefined, true, (g) => canSeeGroup(user, g));
       groupWarnings = composed.warnings;
+    }
+    if (zone.kind === "primary") {
+      const collected = collectZoneGenerateRules(zone, "");
+      generateRuleCount = collected.length;
+      generateWarnings = computeGenerateWarnings(zone, "", collected, user);
     }
   }
   return {
@@ -694,6 +722,8 @@ function viewZone(user: StoredUser, zone: StoredZone): Zone {
     ...(hasDefault && zone.transfer !== null ? { transfer: structuredClone(zone.transfer) } : {}),
     ...(recordGroups.length > 0 ? { record_groups: recordGroups } : {}),
     ...(groupWarnings.length > 0 ? { group_warnings: groupWarnings } : {}),
+    ...(hasDefault && generateRuleCount > 0 ? { generate_rule_count: generateRuleCount } : {}),
+    ...(hasDefault && generateWarnings.length > 0 ? { generate_warnings: generateWarnings } : {}),
   };
 }
 
@@ -959,6 +989,9 @@ function formatStoredView(user: StoredUser, zone: StoredZone, view: StoredView):
   );
   const visibleGroups = view.recordGroups.filter((g) => canSeeGroup(user, g));
   const vRole = ev.viewRole(view.name);
+  const collectedGen = zone.kind === "primary" ? collectZoneGenerateRules(zone, view.name) : [];
+  const genWarns =
+    zone.kind === "primary" ? computeGenerateWarnings(zone, view.name, collectedGen, user) : [];
   return {
     name: view.name,
     priority: view.priority,
@@ -969,6 +1002,8 @@ function formatStoredView(user: StoredUser, zone: StoredZone, view: StoredView):
     inactive: [...view.sets.values()].filter((s) => !viewSetIn(view.sets, s).active).length,
     ...(visibleGroups.length > 0 ? { record_groups: visibleGroups } : {}),
     ...(composed.warnings.length > 0 ? { group_warnings: composed.warnings } : {}),
+    ...(collectedGen.length > 0 ? { generate_rule_count: collectedGen.length } : {}),
+    ...(genWarns.length > 0 ? { generate_warnings: genWarns } : {}),
     ...(vRole !== null ? { role: vRole } : {}),
     version: view.version,
   };
@@ -1104,6 +1139,7 @@ function views(ctx: Context, user: StoredUser, zone: StoredZone, viewName?: stri
       recordGroups,
       version: nextVersion(state),
       sets: new Map(),
+      generateRules: new Map(),
     };
     zone.views.set(createdView.name, createdView);
     audit(
@@ -1144,6 +1180,1726 @@ function views(ctx: Context, user: StoredUser, zone: StoredZone, viewName?: stri
     `priority=${String(existing.priority)} networks=${String(existing.networks.length)} countries=${String(existing.countries.length)}`,
   );
   return withTag(formatStoredView(user, zone, existing));
+}
+
+const maxGenerateRules = 128;
+const maxGenerateSafeInt = 9007199254740991;
+const maxGenerateXfrExpand = 4096;
+const validGenerateId = /^[0-9A-Za-z_-]{1,64}$/;
+const generateSanitizedPairedMsg =
+  "Paired synthesis is suspended because the target zone or view is unavailable.";
+
+function isReverseZoneName(zoneName: string): boolean {
+  const low = zoneName.toLowerCase().replace(/\.$/, "");
+  return (
+    low === "in-addr.arpa" ||
+    low.endsWith(".in-addr.arpa") ||
+    low === "ip6.arpa" ||
+    low.endsWith(".ip6.arpa")
+  );
+}
+
+function reverseNameOfIP(addr: string): { name: string; version: 4 | 6 } | undefined {
+  const v4 = parseIPv4(addr.trim());
+  if (v4 !== undefined) {
+    return { name: `${[...v4].reverse().join(".")}.in-addr.arpa`, version: 4 };
+  }
+  const v6 = parseIPv6(addr.trim());
+  if (v6 !== undefined) {
+    const nibbles: string[] = [];
+    for (let i = 15; i >= 0; i--) {
+      const b = v6[i] ?? 0;
+      nibbles.push((b & 0xf).toString(16), ((b >> 4) & 0xf).toString(16));
+    }
+    return { name: `${nibbles.join(".")}.ip6.arpa`, version: 6 };
+  }
+  return undefined;
+}
+
+function parseReverseHostIPMock(fqdn: string): { ip: string; version: 4 | 6 } | undefined {
+  const low = fqdn.toLowerCase().replace(/\.$/, "");
+  if (low.endsWith(".in-addr.arpa")) {
+    const parts = low.slice(0, -".in-addr.arpa".length).split(".");
+    if (parts.length !== 4) return undefined;
+    const nums = parts.map((p) => (/^(0|[1-9]\d{0,2})$/.test(p) ? Number(p) : 256));
+    if (nums.some((n) => n > 255)) return undefined;
+    return { ip: [...nums].reverse().join("."), version: 4 };
+  }
+  if (low.endsWith(".ip6.arpa")) {
+    const parts = low.slice(0, -".ip6.arpa".length).split(".");
+    if (parts.length !== 32 || parts.some((p) => !/^[0-9a-f]$/.test(p))) return undefined;
+    const bytes: number[] = [];
+    for (let i = 0; i < 16; i++) {
+      const hi = parseInt(parts[31 - 2 * i] ?? "0", 16);
+      const lo = parseInt(parts[30 - 2 * i] ?? "0", 16);
+      bytes.push((hi << 4) | lo);
+    }
+    return { ip: formatIPBytes("AAAA", bytes), version: 6 };
+  }
+  return undefined;
+}
+
+function expandGenerateTemplate(tpl: string, val: number): string {
+  const sentinel = "\u0000DOLLAR\u0000";
+  let out = tpl.replaceAll("$$", sentinel);
+  out = out.replace(/\$\{([+-]?\d+)(?:,(\d+)(?:,([doxXnN]))?)?\}/g, (_m, off, w, base) => {
+    const n = val + Number(off ?? "0");
+    if (n < 0) return "0";
+    const width = Number(w ?? "0");
+    const b = typeof base === "string" ? base : "d";
+    if (b === "o") return n.toString(8).padStart(width, "0");
+    if (b === "x") return n.toString(16).padStart(width, "0");
+    if (b === "X") return n.toString(16).toUpperCase().padStart(width, "0");
+    if (b === "n" || b === "N") {
+      const rawHex = n.toString(16).padStart(Math.max(1, width), "0");
+      const chars: string[] = [];
+      for (let i = rawHex.length - 1; i >= 0; i--) {
+        chars.push(rawHex.charAt(i));
+      }
+      const rev = chars.join(".");
+      return b === "N" ? rev.toUpperCase() : rev;
+    }
+    return String(n).padStart(width, "0");
+  });
+  out = out.replaceAll("$", String(val));
+  return out.replaceAll(sentinel, "$");
+}
+
+interface CidrBigInt {
+  version: 4 | 6;
+  network: bigint;
+  bits: number;
+  prefix: number;
+  count: bigint;
+}
+
+function parseCidrBlockBigInt(cidr: string): CidrBigInt | undefined {
+  const [addr = "", lenStr, extra] = cidr.trim().split("/");
+  if (lenStr === undefined || extra !== undefined || !/^(0|[1-9]\d{0,2})$/.test(lenStr)) {
+    return undefined;
+  }
+  const v4 = parseIPv4(addr);
+  const bytes = v4 ?? parseIPv6(addr);
+  if (bytes === undefined) return undefined;
+  const version: 4 | 6 = v4 ? 4 : 6;
+  const bits = version === 4 ? 32 : 128;
+  const prefix = Number(lenStr);
+  if (prefix < 0 || prefix > bits) return undefined;
+  let num = 0n;
+  for (const b of bytes) num = (num << 8n) | BigInt(b);
+  const hostBits = BigInt(bits - prefix);
+  const network = hostBits === 0n ? num : (num >> hostBits) << hostBits;
+  const count = 1n << hostBits;
+  return { version, network, bits, prefix, count };
+}
+
+function bigIntToBytes(val: bigint, len: number): number[] {
+  const out = new Array<number>(len).fill(0);
+  let cur = val;
+  for (let i = len - 1; i >= 0; i--) {
+    out[i] = Number(cur & 0xffn);
+    cur >>= 8n;
+  }
+  return out;
+}
+
+function formatBigIntIP(version: 4 | 6, val: bigint): string {
+  const bytes = bigIntToBytes(val, version === 4 ? 4 : 16);
+  return version === 4 ? bytes.join(".") : formatIPBytes("AAAA", bytes);
+}
+
+function expandCidrHostname(
+  tpl: string,
+  version: 4 | 6,
+  ipVal: bigint,
+  sep: string,
+  zoneName: string,
+): string {
+  const s = sep === "" ? "-" : sep;
+  const bytes = bigIntToBytes(ipVal, version === 4 ? 4 : 16);
+  const ipStr = version === 4 ? bytes.join(".") : formatIPBytes("AAAA", bytes);
+  const ipHex = bytes.map((b) => b.toString(16).padStart(2, "0")).join("");
+  const ipDash =
+    version === 4
+      ? bytes.join(s)
+      : Array.from({ length: 8 }, (_, i) =>
+          (((bytes[i * 2] ?? 0) << 8) | (bytes[i * 2 + 1] ?? 0)).toString(16).padStart(4, "0"),
+        ).join(s);
+  let host = tpl
+    .replaceAll("{ip-dash}", ipDash)
+    .replaceAll("{ip-hex}", ipHex)
+    .replaceAll("{ip}", ipStr.replaceAll(".", s).replaceAll(":", s));
+  if (version === 4) {
+    host = host
+      .replaceAll("{oct1}", String(bytes[0] ?? 0))
+      .replaceAll("{oct2}", String(bytes[1] ?? 0))
+      .replaceAll("{oct3}", String(bytes[2] ?? 0))
+      .replaceAll("{oct4}", String(bytes[3] ?? 0));
+  }
+  const trimmed = host.trim().toLowerCase();
+  if (trimmed.endsWith(".")) return trimmed;
+  return `${trimmed}.${zoneName}.`;
+}
+
+function rangeCountOfRule(rule: StoredGenerateRule): { count: number; exact: boolean } {
+  if (rule.mode === "cidr") {
+    const blk = parseCidrBlockBigInt(rule.cidr);
+    if (blk === undefined) return { count: 0, exact: true };
+    if (blk.count > BigInt(maxGenerateSafeInt)) {
+      return { count: maxGenerateSafeInt, exact: false };
+    }
+    return { count: Number(blk.count), exact: true };
+  }
+  if (rule.stop < rule.start) return { count: 0, exact: true };
+  const step = Math.max(1, rule.step);
+  const count = Math.floor((rule.stop - rule.start) / step) + 1;
+  if (count > maxGenerateSafeInt) return { count: maxGenerateSafeInt, exact: false };
+  return { count, exact: true };
+}
+
+function formatGenerateDirective(rule: StoredGenerateRule): string {
+  if (rule.mode === "cidr") {
+    return `; $GENERATE-CIDR ${rule.cidr} ${String(rule.ttl)} IN ${rule.type} ${rule.template}`;
+  }
+  const rangePart =
+    rule.step > 1
+      ? `${String(rule.start)}-${String(rule.stop)}/${String(rule.step)}`
+      : `${String(rule.start)}-${String(rule.stop)}`;
+  return `$GENERATE ${rangePart} ${rule.lhs} ${String(rule.ttl)} IN ${rule.type} ${rule.rhs}`;
+}
+
+function normalizeRdataFqdn(type: string, val: string, zoneName: string): string {
+  if (!nameSuffixTypes.has(type)) return val;
+  const trimmed = val.trim();
+  if (trimmed === "." || trimmed.endsWith(".")) return trimmed.toLowerCase();
+  return trimmed === "@" ? `${zoneName}.` : `${trimmed.toLowerCase()}.${zoneName}.`;
+}
+
+function synthesizeEntryAt(
+  rule: StoredGenerateRule,
+  zoneName: string,
+  index: bigint,
+): { name: string; type: string; ttl: number; records: string[] } {
+  if (rule.mode === "cidr") {
+    const blk = parseCidrBlockBigInt(rule.cidr);
+    if (blk === undefined) {
+      return { name: `${zoneName}.`, type: rule.type, ttl: rule.ttl, records: [] };
+    }
+    const ipVal = blk.network + index;
+    const ipStr = formatBigIntIP(blk.version, ipVal);
+    const host = expandCidrHostname(rule.template, blk.version, ipVal, rule.separator, zoneName);
+    if (rule.type === "PTR") {
+      const rev = reverseNameOfIP(ipStr);
+      return {
+        name: `${rev?.name ?? zoneName}.`,
+        type: "PTR",
+        ttl: rule.ttl,
+        records: [host],
+      };
+    }
+    return { name: host, type: rule.type, ttl: rule.ttl, records: [ipStr] };
+  }
+  const iter = rule.start + Number(index) * Math.max(1, rule.step);
+  const lhsExp = expandGenerateTemplate(rule.lhs, iter);
+  const rhsExp = normalizeRdataFqdn(rule.type, expandGenerateTemplate(rule.rhs, iter), zoneName);
+  const name = absolute(lhsExp, zoneName);
+  return { name, type: rule.type, ttl: rule.ttl, records: [rhsExp] };
+}
+
+function pairedEntryOf(
+  primaryEntry: { name: string; type: string; ttl: number; records: string[] },
+  linkedZone: string,
+): { name: string; type: string; ttl: number; records: string[] } | undefined {
+  const firstRec = primaryEntry.records[0];
+  if (firstRec === undefined) return undefined;
+  if (primaryEntry.type === "PTR") {
+    const parsed = parseReverseHostIPMock(primaryEntry.name);
+    if (parsed === undefined) return undefined;
+    const targetFqdn = firstRec.toLowerCase().endsWith(".")
+      ? firstRec.toLowerCase()
+      : `${firstRec.toLowerCase()}.${linkedZone}.`;
+    return {
+      name: targetFqdn,
+      type: parsed.version === 4 ? "A" : "AAAA",
+      ttl: primaryEntry.ttl,
+      records: [parsed.ip],
+    };
+  }
+  if (primaryEntry.type === "A" || primaryEntry.type === "AAAA") {
+    const rev = reverseNameOfIP(firstRec);
+    if (rev === undefined) return undefined;
+    return {
+      name: `${rev.name}.`,
+      type: "PTR",
+      ttl: primaryEntry.ttl,
+      records: [primaryEntry.name],
+    };
+  }
+  return undefined;
+}
+
+function buildRuleSamples(
+  rule: StoredGenerateRule,
+  zoneName: string,
+  linkedZone: string | null,
+): { samples: GenerateSampleRecord[]; pairedSamples: GenerateSampleRecord[] } {
+  let total: bigint;
+  if (rule.mode === "cidr") {
+    total = parseCidrBlockBigInt(rule.cidr)?.count ?? 0n;
+  } else {
+    const rc = rangeCountOfRule(rule);
+    total = BigInt(rc.count);
+  }
+  const samples: GenerateSampleRecord[] = [];
+  const pairedSamples: GenerateSampleRecord[] = [];
+  if (total <= 0n) return { samples, pairedSamples };
+  const firstCount = total < 5n ? total : 5n;
+  for (let i = 0n; i < firstCount; i++) {
+    const entry = synthesizeEntryAt(rule, zoneName, i);
+    samples.push({ position: "first", ...entry });
+    if (rule.linked_pair && linkedZone !== null) {
+      const pe = pairedEntryOf(entry, linkedZone);
+      if (pe !== undefined) pairedSamples.push({ position: "first", ...pe });
+    }
+  }
+  const tailStart = total - 5n > firstCount ? total - 5n : firstCount;
+  for (let i = tailStart; i < total; i++) {
+    const entry = synthesizeEntryAt(rule, zoneName, i);
+    samples.push({ position: "last", ...entry });
+    if (rule.linked_pair && linkedZone !== null) {
+      const pe = pairedEntryOf(entry, linkedZone);
+      if (pe !== undefined) pairedSamples.push({ position: "last", ...pe });
+    }
+  }
+  return { samples, pairedSamples };
+}
+
+interface CollectedGenerateEntry {
+  rule: StoredGenerateRule;
+  inheritedPair: boolean;
+}
+
+function collectZoneGenerateRules(zone: StoredZone, viewName: string): CollectedGenerateEntry[] {
+  const ownMap = viewName === "" ? zone.generateRules : zone.views.get(viewName)?.generateRules;
+  const own: CollectedGenerateEntry[] = ownMap
+    ? [...ownMap.values()]
+        .sort((a, b) => a.priority - b.priority || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+        .map((rule) => ({ rule, inheritedPair: false }))
+    : [];
+  const inherited: CollectedGenerateEntry[] = [];
+  if (zone.kind === "primary" && !zone.disabled) {
+    for (const other of state.zones.values()) {
+      if (other.name === zone.name || other.kind !== "primary" || other.disabled) continue;
+      const scan = (rules: Map<string, StoredGenerateRule>) => {
+        for (const r of rules.values()) {
+          if (
+            !r.disabled &&
+            r.linked_pair &&
+            r.linked_zone === zone.name &&
+            (r.linked_view ?? "") === viewName
+          ) {
+            inherited.push({ rule: r, inheritedPair: true });
+          }
+        }
+      };
+      scan(other.generateRules);
+      for (const v of other.views.values()) scan(v.generateRules);
+    }
+    inherited.sort(
+      (a, b) =>
+        a.rule.priority - b.rule.priority ||
+        (a.rule.id < b.rule.id ? -1 : a.rule.id > b.rule.id ? 1 : 0),
+    );
+  }
+  return [...own, ...inherited];
+}
+
+function canReadZoneView(user: StoredUser, zoneName: string | null, viewName: string): boolean {
+  if (zoneName === null || zoneName === "") return false;
+  const z = state.zones.get(zoneName);
+  if (z === undefined) return false;
+  return evalZone(user, z).viewRole(viewName) !== null;
+}
+
+function ruleTargetAvailable(rule: StoredGenerateRule): { ok: boolean; reason?: string } {
+  if (!rule.linked_pair) return { ok: true };
+  if (rule.linked_zone === null || rule.linked_zone === "") {
+    return { ok: false, reason: "Paired target zone is not configured." };
+  }
+  const target = state.zones.get(rule.linked_zone);
+  if (target === undefined) {
+    return { ok: false, reason: `Paired target zone ${rule.linked_zone} does not exist.` };
+  }
+  if (target.kind !== "primary") {
+    return { ok: false, reason: `Paired target zone ${rule.linked_zone} is ${target.kind}.` };
+  }
+  if (target.disabled) {
+    return { ok: false, reason: `Paired target zone ${rule.linked_zone} is disabled.` };
+  }
+  if (rule.linked_view !== null && rule.linked_view !== "" && !target.views.has(rule.linked_view)) {
+    return {
+      ok: false,
+      reason: `Paired target view ${rule.linked_view} on ${rule.linked_zone} does not exist.`,
+    };
+  }
+  return { ok: true };
+}
+
+function formatGenerateRuleResp(
+  rule: StoredGenerateRule,
+  inheritedPair: boolean,
+  targetZone: string,
+  targetView: string,
+  user: StoredUser,
+): GenerateRule {
+  const canReadSource = inheritedPair ? canReadZoneView(user, rule.zone, rule.view) : true;
+  const canReadTarget =
+    !inheritedPair && rule.linked_pair
+      ? canReadZoneView(user, rule.linked_zone, rule.linked_view ?? "")
+      : true;
+  const avail = inheritedPair ? { ok: true } : ruleTargetAvailable(rule);
+  const status: GenerateRuleStatus = rule.disabled
+    ? "disabled"
+    : !avail.ok
+      ? "suspended"
+      : "active";
+  let warning: string | null = !avail.ok ? (avail.reason ?? generateSanitizedPairedMsg) : null;
+  if (!inheritedPair && rule.linked_pair && !canReadTarget && warning !== null) {
+    warning = generateSanitizedPairedMsg;
+  }
+  const rc = rangeCountOfRule(rule);
+  const effectiveType = inheritedPair
+    ? rule.type === "PTR"
+      ? rule.zone.endsWith("ip6.arpa")
+        ? "AAAA"
+        : "A"
+      : "PTR"
+    : rule.type;
+  const id =
+    inheritedPair && !canReadSource
+      ? `paired-${fakeHex(`${targetZone}:${targetView}:${rule.zone}:${rule.id}`, 12)}`
+      : rule.id;
+  return {
+    id,
+    zone: targetZone,
+    view: targetView === "" ? null : targetView,
+    priority: rule.priority,
+    disabled: rule.disabled,
+    comment: inheritedPair && !canReadSource ? null : rule.comment === "" ? null : rule.comment,
+    mode: rule.mode,
+    ...(rule.mode === "range"
+      ? {
+          start: rule.start,
+          stop: rule.stop,
+          step: rule.step,
+          lhs: rule.lhs,
+          rhs: rule.rhs,
+        }
+      : {
+          cidr: rule.cidr,
+          template: rule.template,
+          separator: rule.separator === "" ? "-" : rule.separator,
+        }),
+    directive: formatGenerateDirective(rule),
+    ttl: rule.ttl,
+    type: effectiveType,
+    linked_pair: rule.linked_pair,
+    linked_zone: inheritedPair
+      ? canReadSource
+        ? rule.zone
+        : null
+      : rule.linked_pair
+        ? rule.linked_zone
+        : null,
+    linked_view: inheritedPair
+      ? canReadSource
+        ? rule.view === ""
+          ? null
+          : rule.view
+        : null
+      : rule.linked_pair
+        ? rule.linked_view
+        : null,
+    suppress_paired_override: rule.suppress_paired_override,
+    override_mode: rule.override_mode,
+    expand_in_xfr: rule.expand_in_xfr,
+    inherited_pair: inheritedPair,
+    source_zone: inheritedPair ? (canReadSource ? rule.zone : null) : null,
+    source_view: inheritedPair
+      ? canReadSource
+        ? rule.view === ""
+          ? null
+          : rule.view
+        : null
+      : null,
+    status,
+    warning,
+    range_count: rc.count,
+    range_exact: rc.exact,
+    version: inheritedPair && !canReadSource ? null : rule.version,
+  };
+}
+
+function computeGenerateWarnings(
+  zone: StoredZone,
+  viewName: string,
+  collected: CollectedGenerateEntry[],
+  user: StoredUser,
+): GenerateWarning[] {
+  const activeRules = collected.filter((c) => !c.rule.disabled);
+  const hasAutoPtr = viewName === "" && Boolean(zone.autoPtr?.enabled);
+  const warnings: GenerateWarning[] = [];
+  if (activeRules.length === 0 && !hasAutoPtr) return warnings;
+
+  if (zone.dnssec.state !== "unsigned") {
+    if (zone.dnssec.keys.some((k) => k.algorithm === 8 || k.algorithm === 10)) {
+      warnings.push({
+        code: "generate_dnssec_rsa",
+        rule_id: null,
+        message:
+          "Zone combines dynamic synthesis ($GENERATE / Auto-PTR) with an RSA DNSSEC key; ECDSAP256SHA256 (13) or ED25519 (15) is recommended for on-the-fly signing performance.",
+      });
+    }
+    if (zone.dnssec.denial === "nsec3") {
+      warnings.push({
+        code: "generate_dnssec_nsec3_white_lies",
+        rule_id: null,
+        message:
+          "Zone is configured with NSEC3 and active dynamic synthesis ($GENERATE / Auto-PTR); on-the-fly RFC 4470 minimally covering NSEC is active while dynamic rules are present.",
+      });
+    }
+  }
+  const hasTransfer = (zone.transfer?.allow_transfer?.length ?? 0) > 0;
+  for (const { rule, inheritedPair } of activeRules) {
+    const canSrc = !inheritedPair || canReadZoneView(user, rule.zone, rule.view);
+    if (!inheritedPair && rule.linked_pair) {
+      const avail = ruleTargetAvailable(rule);
+      if (!avail.ok) {
+        const canTarget = canReadZoneView(user, rule.linked_zone, rule.linked_view ?? "");
+        warnings.push({
+          code: "generate_paired_target_unavailable",
+          rule_id: rule.id,
+          message: canTarget
+            ? (avail.reason ?? generateSanitizedPairedMsg)
+            : generateSanitizedPairedMsg,
+        });
+      }
+    }
+    if (hasTransfer) {
+      const rc = rangeCountOfRule(rule);
+      if (rule.expand_in_xfr && (!rc.exact || rc.count > maxGenerateXfrExpand)) {
+        warnings.push({
+          code: "generate_xfr_expand_limit",
+          rule_id: canSrc ? rule.id : null,
+          message: canSrc
+            ? `$GENERATE rule has expand_in_xfr enabled, but its range exceeds the AXFR expansion limit (${String(maxGenerateXfrExpand)} records).`
+            : "A $GENERATE rule has expand_in_xfr enabled, but its range exceeds the AXFR expansion limit.",
+        });
+      } else if (!rule.expand_in_xfr) {
+        warnings.push({
+          code: "generate_xfr_not_expanded",
+          rule_id: canSrc ? rule.id : null,
+          message:
+            "Zone has allow_transfer enabled, but a $GENERATE rule is not expanded in AXFR/IXFR transfers (expand_in_xfr is false).",
+        });
+      }
+    }
+  }
+  return warnings;
+}
+
+function parseGenerateDirectiveMock(
+  rawLine: string,
+  zoneName: string,
+  viewName: string,
+): StoredGenerateRule {
+  const [noComment = "", commentPart = ""] = rawLine.split(";", 2);
+  const parts = noComment.trim().split(/\s+/);
+  if (parts.length < 5 || parts[0]?.toUpperCase() !== "$GENERATE") {
+    throw invalid(
+      "directive",
+      "Must start with $GENERATE start-stop[/step] lhs [ttl] [IN] type rhs.",
+    );
+  }
+  const rangeMatch = /^(\d+)-(\d+)(?:\/(\d+))?$/.exec(parts[1] ?? "");
+  if (rangeMatch === null) {
+    throw invalid("directive", "Invalid range; expected start-stop or start-stop/step.");
+  }
+  const start = Number(rangeMatch[1]);
+  const stop = Number(rangeMatch[2]);
+  const step = rangeMatch[3] === undefined ? 1 : Number(rangeMatch[3]);
+  if (stop < start || step < 1) {
+    throw invalid("directive", "Range stop must be >= start and step must be >= 1.");
+  }
+  const lhs = parts[2] ?? "";
+  let idx = 3;
+  let ttl = 3600;
+  if (/^\d+$/.test(parts[idx] ?? "")) {
+    ttl = Number(parts[idx]);
+    idx += 1;
+  }
+  if ((parts[idx] ?? "").toUpperCase() === "IN") {
+    idx += 1;
+  }
+  const typeRaw = parts[idx];
+  const rhs = parts
+    .slice(idx + 1)
+    .join(" ")
+    .trim();
+  if (typeRaw === undefined || rhs === "") {
+    throw invalid("directive", "Missing record type or RDATA template in $GENERATE directive.");
+  }
+  const type = canonicalType(typeRaw);
+  if (!/^[A-Z][A-Z0-9-]*$/.test(type)) {
+    throw invalid("directive", "Must be a valid DNS record type.");
+  }
+  const lowC = commentPart.toLowerCase();
+  const cIdx = lowC.indexOf("comment:");
+  const comment = cIdx >= 0 ? commentPart.slice(cIdx + "comment:".length).trim() : "";
+  return {
+    id: "preview",
+    zone: zoneName,
+    view: viewName,
+    priority: 0,
+    disabled: false,
+    comment,
+    mode: "range",
+    start,
+    stop,
+    step,
+    lhs,
+    ttl,
+    type,
+    rhs,
+    cidr: "",
+    template: "",
+    separator: "-",
+    linked_pair: false,
+    linked_zone: null,
+    linked_view: null,
+    suppress_paired_override: true,
+    override_mode: "rrtype",
+    expand_in_xfr: false,
+    version: "v0",
+  };
+}
+
+function inferLinkedZoneMock(
+  rule: StoredGenerateRule,
+  zoneName: string,
+  user: StoredUser,
+  requireEditor: boolean,
+): string | null {
+  const first = synthesizeEntryAt(rule, zoneName, 0n);
+  const candidates = [...state.zones.values()].filter((z) => {
+    if (z.name === zoneName || z.kind !== "primary" || z.disabled) return false;
+    const ev = evalZone(user, z);
+    const vRole = ev.viewRole(rule.linked_view ?? "");
+    if (vRole === null) return false;
+    if (requireEditor && (vRole === "viewer" || !ev.capabilities.manage_generate)) return false;
+    if (rule.linked_view !== null && rule.linked_view !== "" && !z.views.has(rule.linked_view)) {
+      return false;
+    }
+    return true;
+  });
+  if (rule.type === "PTR") {
+    const target = (first.records[0] ?? "").toLowerCase().replace(/\.$/, "");
+    const matching = candidates
+      .filter((z) => target === z.name || target.endsWith(`.${z.name}`))
+      .sort((a, b) => b.name.length - a.name.length);
+    return matching[0]?.name ?? null;
+  }
+  if (rule.type === "A" || rule.type === "AAAA") {
+    const rev = reverseNameOfIP(first.records[0] ?? "");
+    if (rev === undefined) return null;
+    const matching = candidates
+      .filter((z) => rev.name === z.name || rev.name.endsWith(`.${z.name}`))
+      .sort((a, b) => b.name.length - a.name.length);
+    return matching[0]?.name ?? null;
+  }
+  return null;
+}
+
+function parseGenerateRuleInputMock(
+  body: GenerateRuleInput,
+  zone: StoredZone,
+  viewName: string,
+  user: StoredUser,
+  options: { allowViewDryRun: boolean; requireEditorLinked: boolean },
+): { rule: StoredGenerateRule; view: string; dryRun: boolean } {
+  let effectiveView = viewName;
+  if (body.view !== undefined && body.view !== null && body.view !== "") {
+    if (!options.allowViewDryRun) throw invalid("view", "Is not accepted here.");
+    if (!validViewName.test(body.view)) {
+      throw invalid("view", "Must be a valid named view identifier.");
+    }
+    if (viewName !== "" && body.view !== viewName) {
+      throw invalid("view", "Must match the view query parameter.");
+    }
+    effectiveView = body.view;
+  }
+  const dryRun = body.dry_run === true;
+  if (body.dry_run !== undefined && !options.allowViewDryRun) {
+    throw invalid("dry_run", "Only applies when creating a rule.");
+  }
+
+  const priority = body.priority ?? 0;
+  if (!Number.isInteger(priority) || priority < -1000000 || priority > 1000000) {
+    throw invalid("priority", "Must be a whole number from -1000000 to 1000000.");
+  }
+  const disabled = body.disabled ?? false;
+  const comment = body.comment ?? "";
+  const linkedPair = body.linked_pair ?? false;
+  const linkedView =
+    body.linked_view !== undefined && body.linked_view !== null && body.linked_view !== ""
+      ? body.linked_view
+      : null;
+  if (linkedView !== null && !validViewName.test(linkedView)) {
+    throw invalid("linked_view", "Must be a valid named view identifier.");
+  }
+  const suppressPaired = body.suppress_paired_override ?? true;
+  const overrideModeRaw: string = body.override_mode ?? "rrtype";
+  if (overrideModeRaw !== "rrtype" && overrideModeRaw !== "owner") {
+    throw invalid("override_mode", 'Must be "rrtype" or "owner".');
+  }
+  const overrideMode: GenerateOverrideMode = overrideModeRaw;
+  const expandInXfr = body.expand_in_xfr ?? false;
+
+  let rule: StoredGenerateRule;
+  if (body.directive !== undefined) {
+    if (body.mode === "cidr") {
+      throw invalid("mode", 'Cannot be "cidr" when directive is provided.');
+    }
+    if (
+      body.start !== undefined ||
+      body.stop !== undefined ||
+      body.step !== undefined ||
+      body.lhs !== undefined ||
+      body.rhs !== undefined ||
+      body.ttl !== undefined ||
+      body.type !== undefined ||
+      body.cidr !== undefined ||
+      body.template !== undefined ||
+      body.separator !== undefined
+    ) {
+      throw invalid("directive", "Cannot be combined with structured fields.");
+    }
+    rule = parseGenerateDirectiveMock(body.directive, zone.name, effectiveView);
+  } else {
+    const mode: GenerateMode =
+      body.mode ?? (body.cidr !== undefined || body.template !== undefined ? "cidr" : "range");
+    const type = canonicalType(body.type ?? "");
+    if (type === "" || !/^[A-Z][A-Z0-9-]*$/.test(type)) {
+      throw invalid("type", "Must be a valid DNS record type.");
+    }
+    const ttl = body.ttl ?? 3600;
+    if (!Number.isInteger(ttl) || ttl < 0 || ttl > 2147483647) {
+      throw invalid("ttl", "Must be a whole number from 0 to 2147483647.");
+    }
+    if (mode === "cidr") {
+      const cidrRaw = (body.cidr ?? "").trim();
+      const blk = parseCidrBlockBigInt(cidrRaw);
+      if (blk === undefined) {
+        throw invalid("cidr", "Must be a valid IPv4 or IPv6 CIDR prefix.");
+      }
+      const tpl = (body.template ?? "").trim();
+      if (tpl === "") throw invalid("template", "Must not be empty.");
+      if (type !== "PTR" && type !== "A" && type !== "AAAA") {
+        throw invalid("type", "CIDR mode supports PTR, A, or AAAA records.");
+      }
+      rule = {
+        id: "preview",
+        zone: zone.name,
+        view: effectiveView,
+        priority,
+        disabled,
+        comment,
+        mode: "cidr",
+        start: 0,
+        stop: 0,
+        step: 1,
+        lhs: "",
+        ttl,
+        type,
+        rhs: "",
+        cidr: canonicalCidr(cidrRaw) ?? cidrRaw,
+        template: tpl,
+        separator: body.separator === undefined || body.separator === "" ? "-" : body.separator,
+        linked_pair: linkedPair,
+        linked_zone: null,
+        linked_view: linkedPair ? linkedView : null,
+        suppress_paired_override: suppressPaired,
+        override_mode: overrideMode,
+        expand_in_xfr: expandInXfr,
+        version: "v0",
+      };
+    } else {
+      const start = body.start;
+      const stop = body.stop;
+      const step = body.step ?? 1;
+      if (start === undefined || !Number.isInteger(start) || start < 0) {
+        throw invalid("start", "Must be a non-negative integer.");
+      }
+      if (stop === undefined || !Number.isInteger(stop) || stop < start) {
+        throw invalid("stop", "Must be an integer greater than or equal to start.");
+      }
+      if (!Number.isInteger(step) || step < 1) {
+        throw invalid("step", "Must be at least 1.");
+      }
+      const lhs = (body.lhs ?? "").trim();
+      if (lhs === "") throw invalid("lhs", "Must not be empty.");
+      const rhs = (body.rhs ?? "").trim();
+      if (rhs === "") throw invalid("rhs", "Must not be empty.");
+      rule = {
+        id: "preview",
+        zone: zone.name,
+        view: effectiveView,
+        priority,
+        disabled,
+        comment,
+        mode: "range",
+        start,
+        stop,
+        step,
+        lhs,
+        ttl,
+        type,
+        rhs,
+        cidr: "",
+        template: "",
+        separator: "-",
+        linked_pair: linkedPair,
+        linked_zone: null,
+        linked_view: linkedPair ? linkedView : null,
+        suppress_paired_override: suppressPaired,
+        override_mode: overrideMode,
+        expand_in_xfr: expandInXfr,
+        version: "v0",
+      };
+    }
+  }
+  rule.priority = priority;
+  rule.disabled = disabled;
+  if (body.comment !== undefined) rule.comment = comment;
+  rule.linked_pair = linkedPair;
+  rule.linked_view = linkedPair ? linkedView : null;
+  rule.suppress_paired_override = suppressPaired;
+  rule.override_mode = overrideMode;
+  rule.expand_in_xfr = expandInXfr;
+
+  if (linkedPair) {
+    if (rule.type !== "PTR" && rule.type !== "A" && rule.type !== "AAAA") {
+      throw invalid("linked_pair", "Linked pair is only supported for PTR, A, and AAAA rules.");
+    }
+    const rawLz = body.linked_zone?.trim().toLowerCase().replace(/\.$/, "") ?? "";
+    if (rawLz !== "") {
+      if (rawLz === zone.name) {
+        throw invalid("linked_zone", "Linked zone cannot be the same as the source zone.");
+      }
+      const lz = state.zones.get(rawLz);
+      if (lz === undefined) throw notFound();
+      const ev = evalZone(user, lz);
+      const vRole = ev.viewRole(linkedView ?? "");
+      if (vRole === null) throw notFound();
+      if (options.requireEditorLinked) {
+        if (vRole === "viewer" || !ev.capabilities.manage_generate) {
+          throw new Failure(
+            "forbidden",
+            "Editor and manage_generate access required on linked zone.",
+          );
+        }
+      }
+      if (lz.kind !== "primary" || lz.disabled) {
+        throw invalid("linked_zone", "Linked zone must be an active primary zone.");
+      }
+      if (linkedView !== null && !lz.views.has(linkedView)) throw notFound();
+      rule.linked_zone = rawLz;
+    } else {
+      const inferred = inferLinkedZoneMock(rule, zone.name, user, options.requireEditorLinked);
+      if (inferred === null) {
+        throw invalid("linked_zone", "Could not infer complementary primary zone for linked_pair.");
+      }
+      rule.linked_zone = inferred;
+    }
+  }
+  return { rule, view: effectiveView, dryRun };
+}
+
+function matchRangeRuleToQname(
+  rule: StoredGenerateRule,
+  inheritedPair: boolean,
+  qnameNoDot: string,
+  targetZone: string,
+):
+  | { entry: { name: string; type: string; ttl: number; records: string[] }; index: bigint }
+  | undefined {
+  const rc = rangeCountOfRule(rule);
+  if (rc.count === 0) return undefined;
+  // Fast extraction: try extracting iterator from digits or hex in qname, plus check small scan fallback.
+  const wantFqdn = `${qnameNoDot.toLowerCase()}.`;
+  const checkIndex = (idx: number) => {
+    if (idx < 0 || idx >= rc.count) return undefined;
+    const primary = synthesizeEntryAt(rule, rule.zone, BigInt(idx));
+    if (!inheritedPair) {
+      if (primary.name.toLowerCase() === wantFqdn) return { entry: primary, index: BigInt(idx) };
+      return undefined;
+    }
+    const paired = pairedEntryOf(primary, targetZone);
+    if (paired?.name.toLowerCase() === wantFqdn) {
+      return { entry: paired, index: BigInt(idx) };
+    }
+    return undefined;
+  };
+
+  // Extract numeric candidates from qname labels to support huge ranges in O(1).
+  const nums = new Set<number>();
+  for (const m of qnameNoDot.matchAll(/\d+/g)) {
+    const val = Number(m[0]);
+    if (
+      val >= rule.start &&
+      val <= rule.stop &&
+      (val - rule.start) % Math.max(1, rule.step) === 0
+    ) {
+      nums.add((val - rule.start) / Math.max(1, rule.step));
+    }
+  }
+  for (const m of qnameNoDot.matchAll(/[0-9a-f]{2,8}/gi)) {
+    const val = parseInt(m[0], 16);
+    if (
+      val >= rule.start &&
+      val <= rule.stop &&
+      (val - rule.start) % Math.max(1, rule.step) === 0
+    ) {
+      nums.add((val - rule.start) / Math.max(1, rule.step));
+    }
+  }
+  for (const idx of nums) {
+    const hit = checkIndex(idx);
+    if (hit !== undefined) return hit;
+  }
+  const limit = Math.min(rc.count, 512);
+  for (let i = 0; i < limit; i++) {
+    const hit = checkIndex(i);
+    if (hit !== undefined) return hit;
+  }
+  return undefined;
+}
+
+function matchCidrRuleToQname(
+  rule: StoredGenerateRule,
+  inheritedPair: boolean,
+  qnameNoDot: string,
+  targetZone: string,
+):
+  | { entry: { name: string; type: string; ttl: number; records: string[] }; index: bigint }
+  | undefined {
+  const blk = parseCidrBlockBigInt(rule.cidr);
+  if (blk === undefined) return undefined;
+  const revInfo = parseReverseHostIPMock(qnameNoDot);
+  if (revInfo?.version === blk.version) {
+    const bytes = revInfo.version === 4 ? parseIPv4(revInfo.ip) : parseIPv6(revInfo.ip);
+    if (bytes === undefined) return undefined;
+    let val = 0n;
+    for (const b of bytes) val = (val << 8n) | BigInt(b);
+    if (val < blk.network || val >= blk.network + blk.count) return undefined;
+    const idx = val - blk.network;
+    const primary = synthesizeEntryAt(rule, rule.zone, idx);
+    if (!inheritedPair) {
+      if (primary.name.toLowerCase() === `${qnameNoDot.toLowerCase()}.`) {
+        return { entry: primary, index: idx };
+      }
+      return undefined;
+    }
+    const paired = pairedEntryOf(primary, targetZone);
+    if (paired?.name.toLowerCase() === `${qnameNoDot.toLowerCase()}.`) {
+      return { entry: paired, index: idx };
+    }
+    return undefined;
+  }
+  // Forward match: try extracting IPv4 4-octet pattern or small CIDR scan.
+  if (blk.version === 4) {
+    const sep = rule.separator === "" ? "-" : rule.separator;
+    const esc = sep.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const m = new RegExp(`(\\d{1,3})${esc}(\\d{1,3})${esc}(\\d{1,3})${esc}(\\d{1,3})`).exec(
+      qnameNoDot,
+    );
+    if (m !== null) {
+      const octs = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+      if (octs.every((o) => o >= 0 && o <= 255)) {
+        let val = 0n;
+        for (const o of octs) val = (val << 8n) | BigInt(o);
+        if (val >= blk.network && val < blk.network + blk.count) {
+          const idx = val - blk.network;
+          const primary = synthesizeEntryAt(rule, rule.zone, idx);
+          const candidate = inheritedPair ? pairedEntryOf(primary, targetZone) : primary;
+          if (candidate?.name.toLowerCase() === `${qnameNoDot.toLowerCase()}.`) {
+            return { entry: candidate, index: idx };
+          }
+        }
+      }
+    }
+  }
+  const limit = blk.count < 512n ? Number(blk.count) : 512;
+  for (let i = 0; i < limit; i++) {
+    const primary = synthesizeEntryAt(rule, rule.zone, BigInt(i));
+    const candidate = inheritedPair ? pairedEntryOf(primary, targetZone) : primary;
+    if (candidate?.name.toLowerCase() === `${qnameNoDot.toLowerCase()}.`) {
+      return { entry: candidate, index: BigInt(i) };
+    }
+  }
+  return undefined;
+}
+
+function matchGenerateRuleMock(
+  rule: StoredGenerateRule,
+  inheritedPair: boolean,
+  qnameNoDot: string,
+  targetZone: string,
+) {
+  return rule.mode === "cidr"
+    ? matchCidrRuleToQname(rule, inheritedPair, qnameNoDot, targetZone)
+    : matchRangeRuleToQname(rule, inheritedPair, qnameNoDot, targetZone);
+}
+
+function lookupExplicitSetsForQname(
+  zone: StoredZone,
+  viewName: string,
+  qnameNoDot: string,
+): StoredSet[] {
+  const rel = relative(qnameNoDot, zone.name);
+  if (rel === undefined) return [];
+  const sets = viewName === "" ? zone.sets : (zone.views.get(viewName)?.sets ?? zone.sets);
+  const found: StoredSet[] = [];
+  for (const s of sets.values()) {
+    if (
+      s.name.toLowerCase() === rel.toLowerCase() &&
+      !s.meta?.disabled &&
+      viewSetIn(sets, s).active
+    ) {
+      found.push(s);
+    }
+  }
+  if (found.length === 0 && viewName !== "") {
+    for (const s of zone.sets.values()) {
+      if (
+        s.name.toLowerCase() === rel.toLowerCase() &&
+        !s.meta?.disabled &&
+        viewSetIn(zone.sets, s).active
+      ) {
+        found.push(s);
+      }
+    }
+  }
+  return found;
+}
+
+function isSuppressedByPairedOverrideMock(
+  rule: StoredGenerateRule,
+  inheritedPair: boolean,
+  entry: { name: string; type: string; ttl: number; records: string[] },
+  targetZone: string,
+): boolean {
+  if (!rule.suppress_paired_override || !rule.linked_pair) return false;
+  const pairedZoneName = inheritedPair ? rule.zone : rule.linked_zone;
+  const pairedViewName = inheritedPair ? rule.view : (rule.linked_view ?? "");
+  if (pairedZoneName === null) return false;
+  const pairedZone = state.zones.get(pairedZoneName);
+  if (pairedZone === undefined) return false;
+  const pairedEntry = pairedEntryOf(entry, pairedZoneName);
+  if (pairedEntry === undefined) return false;
+  const pairedQname = pairedEntry.name.replace(/\.$/, "");
+  const explicit = lookupExplicitSetsForQname(pairedZone, pairedViewName, pairedQname);
+  if (explicit.length === 0) return false;
+  if (explicit.some((s) => s.type === "CNAME")) return true;
+  if (rule.override_mode === "owner") return true;
+  if (entry.type === "A" || entry.type === "AAAA") {
+    const ptr = explicit.find((s) => s.type === "PTR");
+    if (ptr === undefined) return false;
+    return !ptr.value.records.some((r) => r.toLowerCase() === entry.name.toLowerCase());
+  }
+  if (entry.type === "PTR") {
+    const wantIP = parseReverseHostIPMock(entry.name)?.ip;
+    const compType = targetZone.endsWith("ip6.arpa") ? "AAAA" : "A";
+    const addrSet = explicit.find((s) => s.type === compType);
+    if (addrSet === undefined || wantIP === undefined) return false;
+    return !addrSet.value.records.some((r) => r.toLowerCase() === wantIP.toLowerCase());
+  }
+  return false;
+}
+
+function evalPreviewSingleZone(
+  zone: StoredZone,
+  viewName: string,
+  qnameNoDot: string,
+  qtype: string,
+  entries: CollectedGenerateEntry[],
+  user: StoredUser,
+  includePaired: boolean,
+): GeneratePreviewResult {
+  const effectiveType = qtype === "" || qtype === "ANY" ? null : qtype;
+  const explicitSets = lookupExplicitSetsForQname(zone, viewName, qnameNoDot);
+  const toPreviewRRset = (s: StoredSet): GeneratePreviewRRset => ({
+    name: absolute(s.name, zone.name),
+    type: s.type,
+    ttl: s.value.ttl,
+    records: [...s.value.records],
+  });
+
+  // Check matching dynamic rule (and paired override suppression).
+  let matchedDyn:
+    | {
+        rule: StoredGenerateRule;
+        inheritedPair: boolean;
+        entry: { name: string; type: string; ttl: number; records: string[] };
+      }
+    | undefined;
+  let suppressedDyn:
+    | {
+        rule: StoredGenerateRule;
+        inheritedPair: boolean;
+        entry: { name: string; type: string; ttl: number; records: string[] };
+      }
+    | undefined;
+  for (const { rule, inheritedPair } of entries) {
+    if (rule.disabled) continue;
+    const hit = matchGenerateRuleMock(rule, inheritedPair, qnameNoDot, zone.name);
+    if (hit === undefined) continue;
+    if (isSuppressedByPairedOverrideMock(rule, inheritedPair, hit.entry, zone.name)) {
+      suppressedDyn ??= { rule, inheritedPair, entry: hit.entry };
+      continue;
+    }
+    matchedDyn ??= { rule, inheritedPair, entry: hit.entry };
+  }
+
+  // Legacy Auto-PTR check.
+  let autoPtrEntry: { name: string; type: string; ttl: number; records: string[] } | undefined;
+  if (zone.autoPtr?.enabled && isReverseZoneName(zone.name)) {
+    const rev = parseReverseHostIPMock(qnameNoDot);
+    if (rev !== undefined) {
+      const sep = zone.autoPtr.separator ?? "-";
+      const pref = zone.autoPtr.prefix ?? "";
+      const suf = (zone.autoPtr.suffix ?? zone.name).replace(/\.$/, "");
+      const body = rev.ip.replaceAll(".", sep).replaceAll(":", sep);
+      autoPtrEntry = {
+        name: `${qnameNoDot}.`,
+        type: "PTR",
+        ttl: zone.autoPtr.ttl ?? 3600,
+        records: [`${pref}${body}.${suf}.`],
+      };
+    }
+  }
+
+  const buildPaired = (
+    target:
+      | {
+          rule: StoredGenerateRule;
+          inheritedPair: boolean;
+          entry: { name: string; type: string; ttl: number; records: string[] };
+        }
+      | undefined,
+  ): GeneratePairedPreview | null => {
+    if (!includePaired || !target?.rule.linked_pair) return null;
+    const pairedZoneName = target.inheritedPair ? target.rule.zone : target.rule.linked_zone;
+    const pairedViewName = target.inheritedPair
+      ? target.rule.view
+      : (target.rule.linked_view ?? "");
+    if (pairedZoneName === null || !canReadZoneView(user, pairedZoneName, pairedViewName)) {
+      return null;
+    }
+    const pairedZone = state.zones.get(pairedZoneName);
+    if (pairedZone === undefined) return null;
+    const pe = pairedEntryOf(target.entry, pairedZoneName);
+    if (pe === undefined) return null;
+    const pairedQname = pe.name.replace(/\.$/, "");
+    const pairedCollected = collectZoneGenerateRules(pairedZone, pairedViewName);
+    const sub = evalPreviewSingleZone(
+      pairedZone,
+      pairedViewName,
+      pairedQname,
+      pe.type,
+      pairedCollected,
+      user,
+      false,
+    );
+    return {
+      zone: pairedZoneName,
+      view: pairedViewName === "" ? null : pairedViewName,
+      qname: pairedQname,
+      type: sub.type ?? pe.type,
+      source: sub.source,
+      nodata: sub.nodata,
+      rrsets: sub.rrsets,
+      override_active: sub.override_active,
+    };
+  };
+
+  const pairedTarget = matchedDyn ?? suppressedDyn;
+  const visibleMatchedId = (
+    m: { rule: StoredGenerateRule; inheritedPair: boolean } | undefined,
+  ): string | null => {
+    if (m === undefined) return null;
+    if (m.inheritedPair && !canReadZoneView(user, m.rule.zone, m.rule.view)) return null;
+    return m.rule.id;
+  };
+
+  // Layer 1: Explicit tree.
+  if (explicitSets.length > 0) {
+    const cname = explicitSets.find((s) => s.type === "CNAME");
+    if (cname !== undefined) {
+      return {
+        qname: qnameNoDot,
+        type: effectiveType,
+        source: "explicit",
+        nodata: false,
+        rrsets: [toPreviewRRset(cname)],
+        matched_rule_id: null,
+        inherited_pair: false,
+        override_active: matchedDyn !== undefined || autoPtrEntry !== undefined,
+        paired_override_suppressed: false,
+        paired_preview: buildPaired(pairedTarget),
+      };
+    }
+    if (effectiveType === null) {
+      const rrsets = explicitSets.map(toPreviewRRset);
+      const explicitTypes = new Set(explicitSets.map((s) => s.type));
+      let overrideActive = false;
+      let matchedRuleId: string | null = null;
+      let inh = false;
+      if (matchedDyn !== undefined) {
+        if (matchedDyn.rule.override_mode === "owner" || explicitTypes.has(matchedDyn.entry.type)) {
+          overrideActive = true;
+        } else {
+          rrsets.push(matchedDyn.entry);
+          matchedRuleId = visibleMatchedId(matchedDyn);
+          inh = matchedDyn.inheritedPair;
+        }
+      } else if (autoPtrEntry !== undefined && explicitTypes.has("PTR")) {
+        overrideActive = true;
+      }
+      return {
+        qname: qnameNoDot,
+        type: null,
+        source: "explicit",
+        nodata: false,
+        rrsets,
+        matched_rule_id: matchedRuleId,
+        inherited_pair: inh,
+        override_active: overrideActive,
+        paired_override_suppressed: suppressedDyn !== undefined && matchedDyn === undefined,
+        paired_preview: buildPaired(pairedTarget),
+      };
+    }
+    const exactSet = explicitSets.find((s) => s.type === effectiveType);
+    if (exactSet !== undefined) {
+      const overrideActive =
+        (matchedDyn !== undefined &&
+          (matchedDyn.rule.override_mode === "owner" || matchedDyn.entry.type === effectiveType)) ||
+        (autoPtrEntry !== undefined && effectiveType === "PTR");
+      return {
+        qname: qnameNoDot,
+        type: effectiveType,
+        source: "explicit",
+        nodata: false,
+        rrsets: [toPreviewRRset(exactSet)],
+        matched_rule_id: null,
+        inherited_pair: false,
+        override_active: overrideActive,
+        paired_override_suppressed: false,
+        paired_preview: buildPaired(pairedTarget),
+      };
+    }
+    if (matchedDyn?.rule.override_mode === "owner") {
+      return {
+        qname: qnameNoDot,
+        type: effectiveType,
+        source: "explicit",
+        nodata: true,
+        rrsets: [],
+        matched_rule_id: null,
+        inherited_pair: false,
+        override_active: true,
+        paired_override_suppressed: false,
+        paired_preview: buildPaired(pairedTarget),
+      };
+    }
+  }
+
+  // Layer 2: Active $GENERATE rules.
+  if (matchedDyn !== undefined) {
+    const typeMatches =
+      effectiveType === null ||
+      matchedDyn.entry.type === effectiveType ||
+      matchedDyn.entry.type === "CNAME";
+    return {
+      qname: qnameNoDot,
+      type: effectiveType ?? matchedDyn.entry.type,
+      source: "generate",
+      nodata: !typeMatches,
+      rrsets: typeMatches ? [matchedDyn.entry] : [],
+      matched_rule_id: visibleMatchedId(matchedDyn),
+      inherited_pair: matchedDyn.inheritedPair,
+      override_active: false,
+      paired_override_suppressed: false,
+      paired_preview: buildPaired(matchedDyn),
+    };
+  }
+
+  // Layer 3: Legacy Auto-PTR.
+  if (autoPtrEntry !== undefined) {
+    const typeMatches = effectiveType === null || effectiveType === "PTR";
+    return {
+      qname: qnameNoDot,
+      type: effectiveType ?? "PTR",
+      source: "auto_ptr",
+      nodata: !typeMatches,
+      rrsets: typeMatches ? [autoPtrEntry] : [],
+      matched_rule_id: null,
+      inherited_pair: false,
+      override_active: false,
+      paired_override_suppressed: false,
+      paired_preview: null,
+    };
+  }
+
+  if (explicitSets.length > 0) {
+    return {
+      qname: qnameNoDot,
+      type: effectiveType,
+      source: "explicit",
+      nodata: true,
+      rrsets: [],
+      matched_rule_id: null,
+      inherited_pair: false,
+      override_active: false,
+      paired_override_suppressed: suppressedDyn !== undefined,
+      paired_preview: buildPaired(pairedTarget),
+    };
+  }
+
+  // Layer 4: Wildcard check (one-label parent wildcard like *.apps).
+  const rel = relative(qnameNoDot, zone.name);
+  if (rel !== undefined && rel !== "@") {
+    const labels = rel.split(".");
+    for (let i = 1; i <= labels.length; i++) {
+      const wc = i === labels.length ? "*" : `*.${labels.slice(i).join(".")}`;
+      const wcSets = lookupExplicitSetsForQname(zone, viewName, `${wc}.${zone.name}`);
+      if (wcSets.length > 0) {
+        const hit =
+          effectiveType === null ? wcSets : wcSets.filter((s) => s.type === effectiveType);
+        return {
+          qname: qnameNoDot,
+          type: effectiveType,
+          source: "wildcard",
+          nodata: hit.length === 0,
+          rrsets: hit.map((s) => ({
+            name: `${qnameNoDot}.`,
+            type: s.type,
+            ttl: s.value.ttl,
+            records: [...s.value.records],
+          })),
+          matched_rule_id: null,
+          inherited_pair: false,
+          override_active: false,
+          paired_override_suppressed: false,
+          paired_preview: null,
+        };
+      }
+    }
+    // Check ENT against explicit records.
+    const prefix = `${rel}.`;
+    for (const s of zone.sets.values()) {
+      if (s.name.endsWith(`.${rel}`) || s.name.startsWith(prefix)) {
+        return {
+          qname: qnameNoDot,
+          type: effectiveType,
+          source: "ent",
+          nodata: true,
+          rrsets: [],
+          matched_rule_id: null,
+          inherited_pair: false,
+          override_active: false,
+          paired_override_suppressed: false,
+          paired_preview: null,
+        };
+      }
+    }
+  }
+
+  // Layer 5: NXDOMAIN.
+  return {
+    qname: qnameNoDot,
+    type: effectiveType,
+    source: "nxdomain",
+    nodata: false,
+    rrsets: [],
+    matched_rule_id: null,
+    inherited_pair: false,
+    override_active: false,
+    paired_override_suppressed: suppressedDyn !== undefined,
+    paired_preview: buildPaired(suppressedDyn),
+  };
+}
+
+function generateRules(ctx: Context, user: StoredUser, zone: StoredZone, extra?: string) {
+  if (extra === "preview") {
+    if (ctx.method !== "POST") {
+      throw new Failure("method_not_allowed", "Method not allowed.");
+    }
+    const body = ctx.body as GeneratePreviewRequest;
+    const reqView = ctx.query.get("view") ?? body.view ?? "";
+    if (reqView !== "" && (!validViewName.test(reqView) || !zone.views.has(reqView))) {
+      throw notFound();
+    }
+    requireViewAccess(user, zone, reqView, "viewer");
+
+    const collected = collectZoneGenerateRules(zone, reqView);
+    let candMeta:
+      | {
+          count: number;
+          exact: boolean;
+          samples: GenerateSampleRecord[];
+          pairedSamples: GenerateSampleRecord[];
+          warnings: GenerateWarning[];
+        }
+      | undefined;
+    if (body.candidate !== undefined) {
+      const parsed = parseGenerateRuleInputMock(body.candidate, zone, reqView, user, {
+        allowViewDryRun: false,
+        requireEditorLinked: false,
+      });
+      const rc = rangeCountOfRule(parsed.rule);
+      const { samples, pairedSamples } = buildRuleSamples(
+        parsed.rule,
+        zone.name,
+        parsed.rule.linked_zone,
+      );
+      const candWarns = computeGenerateWarnings(
+        zone,
+        reqView,
+        [{ rule: parsed.rule, inheritedPair: false }],
+        user,
+      );
+      candMeta = {
+        count: rc.count,
+        exact: rc.exact,
+        samples,
+        pairedSamples,
+        warnings: candWarns,
+      };
+      if (!parsed.rule.disabled) {
+        collected.unshift({ rule: parsed.rule, inheritedPair: false });
+      }
+    }
+
+    const qnameRaw = body.qname?.trim() ?? "";
+    const ipRaw = body.ip?.trim() ?? "";
+    const qtype = body.type ? canonicalType(body.type) : "";
+    if (qnameRaw === "" && ipRaw === "" && body.candidate === undefined) {
+      throw invalid("qname", "At least one of qname, ip, or candidate is required.");
+    }
+    if (qnameRaw === "" && ipRaw === "") {
+      const emptyRes: GeneratePreviewResult = {
+        qname: null,
+        type: null,
+        source: "nxdomain",
+        nodata: false,
+        rrsets: [],
+        matched_rule_id: null,
+        inherited_pair: false,
+        override_active: false,
+        paired_override_suppressed: false,
+        paired_preview: null,
+        ...(candMeta !== undefined
+          ? {
+              candidate_range_count: candMeta.count,
+              candidate_range_exact: candMeta.exact,
+              candidate_samples: candMeta.samples,
+              candidate_paired_samples: candMeta.pairedSamples,
+              candidate_warnings: candMeta.warnings,
+            }
+          : {}),
+      };
+      return emptyRes;
+    }
+
+    const isRev = isReverseZoneName(zone.name);
+    let qnameNoDot: string;
+    let resolvedType = qtype;
+    if (ipRaw !== "") {
+      const rev = reverseNameOfIP(ipRaw);
+      if (rev === undefined) throw invalid("ip", "Must be a valid IPv4 or IPv6 address.");
+      if (isRev) {
+        if (rev.name !== zone.name && !rev.name.endsWith(`.${zone.name}`)) {
+          throw invalid("ip", "IP address does not fall within this reverse zone.");
+        }
+        qnameNoDot = rev.name;
+        if (resolvedType === "") resolvedType = "PTR";
+      } else {
+        if (resolvedType === "") resolvedType = rev.version === 4 ? "A" : "AAAA";
+        if (qnameRaw !== "") {
+          const rel = relative(qnameRaw, zone.name);
+          if (rel === undefined) throw invalid("qname", "Must be inside this zone.");
+          qnameNoDot = rel === "@" ? zone.name : `${rel}.${zone.name}`;
+        } else {
+          // Find forward owner matching IP in explicit records or $GENERATE rules.
+          const wantType = resolvedType;
+          let foundOwner: string | undefined;
+          const sets = reqView === "" ? zone.sets : (zone.views.get(reqView)?.sets ?? zone.sets);
+          for (const s of sets.values()) {
+            if (
+              s.type === wantType &&
+              s.value.records.some((r) => r.toLowerCase() === ipRaw.toLowerCase())
+            ) {
+              foundOwner = s.name === "@" ? zone.name : `${s.name}.${zone.name}`;
+              break;
+            }
+          }
+          if (foundOwner === undefined) {
+            for (const { rule, inheritedPair } of collected) {
+              if (rule.disabled) continue;
+              const matchType = inheritedPair
+                ? rule.type === "PTR"
+                  ? rule.zone.endsWith("ip6.arpa")
+                    ? "AAAA"
+                    : "A"
+                  : "PTR"
+                : rule.type;
+              if (matchType !== wantType) continue;
+              if (inheritedPair) {
+                const hit = matchGenerateRuleMock(rule, false, rev.name, rule.zone);
+                const firstTarget = hit?.entry.records[0];
+                if (firstTarget !== undefined) {
+                  foundOwner = firstTarget.replace(/\.$/, "").toLowerCase();
+                  break;
+                }
+              } else {
+                const rc = rangeCountOfRule(rule);
+                const lim = Math.min(rc.count, 512);
+                for (let i = 0; i < lim; i++) {
+                  const e = synthesizeEntryAt(rule, zone.name, BigInt(i));
+                  if (e.records[0]?.toLowerCase() === ipRaw.toLowerCase()) {
+                    foundOwner = e.name.replace(/\.$/, "").toLowerCase();
+                    break;
+                  }
+                }
+                if (foundOwner !== undefined) break;
+              }
+            }
+          }
+          if (foundOwner === undefined) {
+            const miss: GeneratePreviewResult = {
+              qname: null,
+              type: resolvedType,
+              source: "nxdomain",
+              nodata: false,
+              rrsets: [],
+              matched_rule_id: null,
+              inherited_pair: false,
+              override_active: false,
+              paired_override_suppressed: false,
+              paired_preview: null,
+              ...(candMeta !== undefined
+                ? {
+                    candidate_range_count: candMeta.count,
+                    candidate_range_exact: candMeta.exact,
+                    candidate_samples: candMeta.samples,
+                    candidate_paired_samples: candMeta.pairedSamples,
+                    candidate_warnings: candMeta.warnings,
+                  }
+                : {}),
+            };
+            return miss;
+          }
+          qnameNoDot = foundOwner;
+        }
+      }
+    } else {
+      const rel = relative(qnameRaw, zone.name);
+      if (rel === undefined) throw invalid("qname", "Must be inside this zone.");
+      qnameNoDot = rel === "@" ? zone.name : `${rel}.${zone.name}`;
+      if (resolvedType === "") resolvedType = isRev ? "PTR" : "ANY";
+    }
+
+    const res = evalPreviewSingleZone(
+      zone,
+      reqView,
+      qnameNoDot,
+      resolvedType,
+      collected,
+      user,
+      true,
+    );
+    return {
+      ...res,
+      ...(candMeta !== undefined
+        ? {
+            candidate_range_count: candMeta.count,
+            candidate_range_exact: candMeta.exact,
+            candidate_samples: candMeta.samples,
+            candidate_paired_samples: candMeta.pairedSamples,
+            candidate_warnings: candMeta.warnings,
+          }
+        : {}),
+    } satisfies GeneratePreviewResult;
+  }
+
+  if (extra === undefined) {
+    if (ctx.method === "GET") {
+      const { viewName } = targetView(ctx, user, zone, "viewer");
+      if (scenario.get().responses === "empty") {
+        return { items: [], warnings: [] } satisfies GenerateRuleList;
+      }
+      const collected = collectZoneGenerateRules(zone, viewName);
+      const items = collected.map(({ rule, inheritedPair }) =>
+        formatGenerateRuleResp(rule, inheritedPair, zone.name, viewName, user),
+      );
+      const warnings = computeGenerateWarnings(zone, viewName, collected, user);
+      return { items, warnings } satisfies GenerateRuleList;
+    }
+    if (ctx.method !== "POST") {
+      throw new Failure("method_not_allowed", "Method not allowed.");
+    }
+    if (zone.kind !== "primary") {
+      throw new Failure("zone_read_only", "This zone is read-only and cannot be edited directly.");
+    }
+    const body = ctx.body as GenerateRuleInput;
+    const qView = ctx.query.get("view") ?? "";
+    const parsed = parseGenerateRuleInputMock(body, zone, qView, user, {
+      allowViewDryRun: true,
+      requireEditorLinked: true,
+    });
+    const viewName = parsed.view;
+    if (viewName !== "" && !zone.views.has(viewName)) throw notFound();
+    requireViewAccess(user, zone, viewName, "editor");
+    requireCapability(user, zone, "manage_generate");
+
+    const dryRun = ctx.query.get("dry_run") === "true" || parsed.dryRun;
+    const ruleMap = viewName === "" ? zone.generateRules : zone.views.get(viewName)?.generateRules;
+    if (ruleMap === undefined) throw notFound();
+    if (ruleMap.size >= maxGenerateRules) {
+      const detail = `A zone or view can have at most ${String(maxGenerateRules)} $GENERATE rules.`;
+      throw new Failure("limit_reached", detail, { errors: [finding(null, detail)] });
+    }
+    const { samples, pairedSamples } = buildRuleSamples(
+      parsed.rule,
+      zone.name,
+      parsed.rule.linked_zone,
+    );
+    if (dryRun) {
+      const warnings = computeGenerateWarnings(
+        zone,
+        viewName,
+        [{ rule: parsed.rule, inheritedPair: false }],
+        user,
+      );
+      return {
+        dry_run: true,
+        rule: formatGenerateRuleResp(parsed.rule, false, zone.name, viewName, user),
+        samples,
+        paired_samples: pairedSamples,
+        warnings,
+      } satisfies GenerateRuleCreateResult;
+    }
+    const id = `gen-${nextVersion(state)}`;
+    const version = nextVersion(state);
+    const created: StoredGenerateRule = { ...parsed.rule, id, version };
+    ruleMap.set(id, created);
+    zone.version = record(state, zone, byWeb(user), [changeOf("zone", "changed")], viewName).id;
+    const collected = collectZoneGenerateRules(zone, viewName);
+    const warnings = computeGenerateWarnings(zone, viewName, collected, user);
+    audit(
+      user,
+      "generate.create",
+      viewName === "" ? zone.name : `${zone.name}/${viewName}`,
+      `id=${id} mode=${created.mode} type=${created.type} linked_pair=${String(created.linked_pair)}`,
+    );
+    return {
+      dry_run: false,
+      rule: formatGenerateRuleResp(created, false, zone.name, viewName, user),
+      samples,
+      paired_samples: pairedSamples,
+      warnings,
+    } satisfies GenerateRuleCreateResult;
+  }
+
+  // PUT or DELETE /zones/{zone}/generate/{id}
+  if (!validGenerateId.test(extra)) throw notFound();
+  if (zone.kind !== "primary") {
+    throw new Failure("zone_read_only", "This zone is read-only and cannot be edited directly.");
+  }
+  const qView = ctx.query.get("view") ?? "";
+  if (ctx.method === "DELETE") {
+    if (qView !== "" && (!validViewName.test(qView) || !zone.views.has(qView))) throw notFound();
+    requireViewAccess(user, zone, qView, "editor");
+    requireCapability(user, zone, "manage_generate");
+    const ruleMap = qView === "" ? zone.generateRules : zone.views.get(qView)?.generateRules;
+    const existing = ruleMap?.get(extra);
+    if (existing === undefined || ruleMap === undefined) throw notFound();
+    if (ctx.ifMatch !== null) {
+      requireMatch(
+        ctx,
+        formatGenerateRuleResp(existing, false, zone.name, qView, user),
+        (r) => r.version ?? "",
+      );
+    }
+    ruleMap.delete(extra);
+    zone.version = record(state, zone, byWeb(user), [changeOf("zone", "changed")], qView).id;
+    audit(
+      user,
+      "generate.delete",
+      qView === "" ? zone.name : `${zone.name}/${qView}`,
+      `id=${extra}`,
+    );
+    return nothing;
+  }
+  if (ctx.method !== "PUT") {
+    throw new Failure("method_not_allowed", "Method not allowed.");
+  }
+  const body = ctx.body as GenerateRuleInput;
+  if (body.dry_run !== undefined) {
+    throw invalid("dry_run", "Only applies when creating a rule.");
+  }
+  const parsed = parseGenerateRuleInputMock(body, zone, qView, user, {
+    allowViewDryRun: true,
+    requireEditorLinked: true,
+  });
+  const viewName = parsed.view;
+  if (viewName !== "" && !zone.views.has(viewName)) throw notFound();
+  requireViewAccess(user, zone, viewName, "editor");
+  requireCapability(user, zone, "manage_generate");
+  const ruleMap = viewName === "" ? zone.generateRules : zone.views.get(viewName)?.generateRules;
+  const existing = ruleMap?.get(extra);
+  if (existing === undefined || ruleMap === undefined) {
+    if (ctx.ifMatch !== null) {
+      throw new Failure("version_conflict", "It was changed after you read it.", { current: null });
+    }
+    throw notFound();
+  }
+  if (scenario.get().conflictNext) {
+    scenario.set({ conflictNext: false });
+    existing.priority += 1;
+    existing.version = nextVersion(state);
+  }
+  requireMatch(
+    ctx,
+    formatGenerateRuleResp(existing, false, zone.name, viewName, user),
+    (r) => r.version ?? "",
+  );
+  const updated: StoredGenerateRule = {
+    ...parsed.rule,
+    id: existing.id,
+    version: nextVersion(state),
+  };
+  ruleMap.set(existing.id, updated);
+  zone.version = record(state, zone, byWeb(user), [changeOf("zone", "changed")], viewName).id;
+  audit(
+    user,
+    "generate.update",
+    viewName === "" ? zone.name : `${zone.name}/${viewName}`,
+    `id=${updated.id} mode=${updated.mode} type=${updated.type}`,
+  );
+  const resp = formatGenerateRuleResp(updated, false, zone.name, viewName, user);
+  return new Answer(200, resp, { ETag: `"${updated.version}"` });
 }
 
 /** The cookie of the session. A browser does not let a page read or write it. */
@@ -3265,6 +5021,8 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
       return rrsets(ctx, user, zone);
     case "views":
       return views(ctx, user, zone, extra);
+    case "generate":
+      return generateRules(ctx, user, zone, extra);
     case "batches":
       return batches(ctx, user, zone);
     case "history":
@@ -3346,15 +5104,50 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
       return withTag(viewZone(user, zone));
     }
     case "import": {
-      const { sets, viewName } = targetView(ctx, user, zone, "editor");
+      const { view: targetV, sets, viewName } = targetView(ctx, user, zone, "editor");
+      if (zone.kind !== "primary") {
+        throw new Failure(
+          "zone_read_only",
+          "This zone is read-only and cannot be edited directly.",
+        );
+      }
       const body = ctx.body as ImportZoneInput;
       const dryRun = ctx.query.get("dry_run") === "true";
-      const lines = body.content
-        .split("\n")
-        .map((l) => l.trim())
-        .filter((l) => l !== "" && !l.startsWith("$") && !l.startsWith(";"));
+      const genModeRaw: string = body.generate_mode ?? "dynamic";
+      if (genModeRaw !== "dynamic" && genModeRaw !== "expand") {
+        throw invalid("generate_mode", 'Must be "dynamic" or "expand".');
+      }
+      const genMode = genModeRaw;
+      const allLines = body.content.split("\n").map((l) => l.trim());
       const parsed: StoredChange[] = [];
-      for (const line of lines) {
+      const importedRules: StoredGenerateRule[] = [];
+      for (const line of allLines) {
+        if (line === "" || line.startsWith(";")) continue;
+        if (/^\$generate\b/i.test(line)) {
+          const parsedRule = parseGenerateDirectiveMock(line, zone.name, viewName);
+          if (genMode === "dynamic") {
+            importedRules.push(parsedRule);
+          } else {
+            const { count, exact } = rangeCountOfRule(parsedRule);
+            if (!exact || count > maxGenerateXfrExpand) {
+              throw invalid(
+                "content",
+                `$GENERATE expansion exceeds the maximum of ${String(maxGenerateXfrExpand)} records.`,
+              );
+            }
+            for (let i = 0; i < count; i++) {
+              const entry = synthesizeEntryAt(parsedRule, zone.name, BigInt(i));
+              const relOwner = relative(entry.name, zone.name) ?? "@";
+              parsed.push({
+                name: relOwner,
+                type: entry.type,
+                value: { ttl: entry.ttl, records: entry.records },
+              });
+            }
+          }
+          continue;
+        }
+        if (line.startsWith("$")) continue;
         const [recPart = "", commentPart = ""] = line.split(";", 2);
         const fields = recPart.trim().split(/\s+/);
         if (fields.length < 4) continue;
@@ -3384,18 +5177,56 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
           meta,
         });
       }
+      if (importedRules.length > 0) {
+        requireCapability(user, zone, "manage_generate");
+        const ruleMap = targetV ? targetV.generateRules : zone.generateRules;
+        const baseCount = body.overwrite ? 0 : ruleMap.size;
+        if (baseCount + importedRules.length > maxGenerateRules) {
+          throw new Failure(
+            "limit_reached",
+            `A zone or view can have at most ${String(maxGenerateRules)} $GENERATE rules.`,
+            {
+              errors: [
+                finding(
+                  null,
+                  `A zone or view can have at most ${String(maxGenerateRules)} $GENERATE rules.`,
+                ),
+              ],
+            },
+          );
+        }
+        if (!dryRun) {
+          if (body.overwrite) ruleMap.clear();
+          for (const rule of importedRules) {
+            const id = `gen-${nextVersion(state)}`;
+            rule.id = id;
+            rule.version = nextVersion(state);
+            ruleMap.set(id, rule);
+          }
+          zone.version = record(
+            state,
+            zone,
+            byWeb(user),
+            [changeOf("zone", "changed")],
+            viewName,
+          ).id;
+        }
+      }
       const effective = parsed.filter((p) => {
         const cur = sets.get(setKey(p.name, p.type));
         if (cur === undefined) return true;
         return !wasEqual(cur.value, p.value) || !wasEqual(cur.meta ?? {}, p.meta ?? {});
       });
-      if (!dryRun && effective.length > 0) {
-        applyBatch(state, zone, byWeb(user), effective, sets, viewName);
+      if (!dryRun && (effective.length > 0 || importedRules.length > 0)) {
+        if (effective.length > 0) {
+          applyBatch(state, zone, byWeb(user), effective, sets, viewName);
+        }
         audit(user, "zone.import", viewName === "" ? zone.name : `${zone.name}/${viewName}`);
       }
       const res: ImportZoneResult = {
         format: body.format === undefined || body.format === "auto" ? "bind" : body.format,
         imported: parsed.length,
+        generate_rules: importedRules.length,
         skipped: 0,
         dry_run: dryRun,
         warnings: [],
@@ -3403,7 +5234,7 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
       return res;
     }
     case "export": {
-      const { sets } = targetView(ctx, user, zone, "viewer");
+      const { view: targetV, sets } = targetView(ctx, user, zone, "viewer");
       const lines = [`$ORIGIN ${zone.name}.`, "$TTL 3600"];
       for (const s of sets.values()) {
         const owner = s.name === "@" ? `${zone.name}.` : `${s.name}.${zone.name}.`;
@@ -3414,6 +5245,11 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
         for (const rec of s.value.records) {
           lines.push(`${owner}\t${String(s.value.ttl)}\tIN\t${s.type}\t${rec}${suffix}`);
         }
+      }
+      const ruleMap = targetV ? targetV.generateRules : zone.generateRules;
+      for (const r of ruleMap.values()) {
+        if (r.disabled) continue;
+        lines.push(formatGenerateDirective(r));
       }
       return new Answer(200, `${lines.join("\n")}\n`, {
         "Content-Type": "text/plain; charset=utf-8",
@@ -5061,6 +6897,7 @@ function isChange(path: string, { method = "GET" }: RequestInit): boolean {
     !url.pathname.endsWith("/session/reauthenticate") &&
     !url.pathname.endsWith("/export") &&
     !url.pathname.endsWith("/generate-secret") &&
+    !url.pathname.endsWith("/generate/preview") &&
     url.searchParams.get("dry_run") !== "true"
   );
 }

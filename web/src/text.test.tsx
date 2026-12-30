@@ -24,6 +24,7 @@ const codes = new Set(
     "slug tenant tenant_id views_mode default_view_role accessible_views capabilities",
     "private_status ds_state source format sha256_fingerprint fingerprint",
     "master_key_fingerprint account_key_thumbprint key_algorithm filename_base",
+    "mode override_mode status position cidr linked_view source_view rule_id matched_rule_id",
   ].flatMap((names) => names.split(" ")),
 );
 
@@ -115,6 +116,8 @@ describe("data is shown as text, never as HTML", () => {
   it.each([
     ["/zones", 100],
     ["/zones/example.net", 60],
+    ["/zones/example.net/generate", 4],
+    ["/zones/2.0.192.in-addr.arpa/generate", 3],
     ["/zones/example.org/dnssec", 2],
     ["/zones/example.net/history", 20],
     ["/zones/example.net/tsig-keys", 4],

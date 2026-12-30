@@ -26,6 +26,16 @@ export type DnssecKeyInventoryItem = Trusted<api.DnssecKeyInventoryItem>;
 export type EditResult = Trusted<api.EditResult>;
 export type Finding = Trusted<api.Finding>;
 export type GeneratedSecretResponse = Trusted<api.GeneratedSecretResponse>;
+export type GeneratePairedPreview = Trusted<api.GeneratePairedPreview>;
+export type GeneratePreviewRequest = Trusted<api.GeneratePreviewRequest>;
+export type GeneratePreviewResult = Trusted<api.GeneratePreviewResult>;
+export type GeneratePreviewRRset = Trusted<api.GeneratePreviewRRset>;
+export type GenerateRule = Trusted<api.GenerateRule>;
+export type GenerateRuleCreateResult = Trusted<api.GenerateRuleCreateResult>;
+export type GenerateRuleInput = Trusted<api.GenerateRuleInput>;
+export type GenerateRuleList = Trusted<api.GenerateRuleList>;
+export type GenerateSampleRecord = Trusted<api.GenerateSampleRecord>;
+export type GenerateWarning = Trusted<api.GenerateWarning>;
 export type GroupAttachRequest = Trusted<api.GroupAttachRequest>;
 export type GroupBatchRequest = Trusted<api.GroupBatchRequest>;
 export type GroupChange = Trusted<api.GroupChange>;
@@ -116,8 +126,15 @@ export type {
   DnssecOptions,
   DnssecPrivateStatus,
   DnssecState,
+  GenerateMode,
+  GenerateOverrideMode,
+  GeneratePreviewSource,
+  GenerateRuleStatus,
+  GenerateSamplePosition,
+  GenerateWarningCode,
   GroupPermissionInput,
   GroupRole,
+  ImportGenerateMode,
   NewView,
   Origin,
   Page,

@@ -33,6 +33,7 @@ import { TenantsPage } from "./pages/TenantsPage";
 import { UserPage } from "./pages/UserPage";
 import { UsersPage } from "./pages/UsersPage";
 import { DnssecPage } from "./pages/zone/DnssecPage";
+import { GeneratePage } from "./pages/zone/GeneratePage";
 import { HistoryPage } from "./pages/zone/HistoryPage";
 import { RecordsPage } from "./pages/zone/RecordsPage";
 import { SettingsPage } from "./pages/zone/SettingsPage";
@@ -81,6 +82,7 @@ export const routes: RouteObject[] = [
               children: [
                 contained(<SectionError />, [
                   page("", "zone-viewer", <RecordsPage />),
+                  page("generate", "zone-viewer", <GeneratePage />),
                   page("views", "zone-viewer", <ViewsPage />),
                   page("dnssec", "zone-viewer", <DnssecPage />),
                   page("transfers", "zone-viewer", <TransfersPage />),

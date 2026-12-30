@@ -43,6 +43,7 @@ export interface OverrideSeed {
   records: Untrusted[];
   sourceGroup?: string | undefined;
   fromDefaultView?: boolean | undefined;
+  fromGenerate?: boolean | undefined;
   merge?: boolean | undefined;
 }
 
@@ -159,7 +160,9 @@ export function RecordDialog({
     [effectiveType, lockedIdentity, original],
   );
   const [entries, setEntries] = useState<Entry[]>(() =>
-    start === null ? [entry("A")] : original.map((r) => entry(initialType, r)),
+    start === null || original.length === 0
+      ? [entry(initialType)]
+      : original.map((r) => entry(initialType, r)),
   );
   const [text, setText] = useState<string | undefined>(() =>
     !hasStructuredForm(initialType) || original.some(isGenericRData)
@@ -511,6 +514,8 @@ export function RecordDialog({
                 </>
               ) : overrideSeed.fromDefaultView ? (
                 <>, overriding the record inherited from the Default view</>
+              ) : overrideSeed.fromGenerate ? (
+                <>, overriding the dynamic answer synthesized by $GENERATE / Auto-PTR</>
               ) : null}
               .
             </p>

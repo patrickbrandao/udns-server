@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router";
 import { api, currentZone, fieldError, mayBeDone } from "../../api/client";
-import type { ImportZoneFormat, ImportZoneResult, Zone } from "../../api/types";
+import type { ImportGenerateMode, ImportZoneFormat, ImportZoneResult, Zone } from "../../api/types";
 import { useAction } from "../../hooks/useAction";
 import { useEdits } from "../../hooks/useEdits";
 import { usePages } from "../../hooks/usePages";
@@ -164,6 +164,7 @@ export function SettingsPage() {
   const [autoPtrTtlError, setAutoPtrTtlError] = useState<string>();
   const [reportDomainError, setReportDomainError] = useState<string>();
   const [importFormat, setImportFormat] = useState<ImportZoneFormat>("auto");
+  const [importGenerateMode, setImportGenerateMode] = useState<ImportGenerateMode>("dynamic");
   const [importContent, setImportContent] = useState("");
   const [importOverwrite, setImportOverwrite] = useState(false);
   const [importResult, setImportResult] = useState<ImportZoneResult | null>(null);
@@ -466,17 +467,27 @@ export function SettingsPage() {
     );
   });
   const runImport = useAction(async (dryRun: boolean) => {
+    const useGenerateMode = importFormat === "auto" || importFormat === "bind";
     const res = await api.importZone(
       zone.name,
-      { format: importFormat, content: importContent, overwrite: importOverwrite },
+      {
+        format: importFormat,
+        content: importContent,
+        overwrite: importOverwrite,
+        ...(useGenerateMode ? { generate_mode: importGenerateMode } : {}),
+      },
       dryRun,
       effectiveTransferView === "" ? undefined : effectiveTransferView,
     );
     setImportResult(res);
+    const genSuffix =
+      res.generate_rules !== undefined && res.generate_rules > 0
+        ? ` and ${String(res.generate_rules)} $GENERATE rule(s)`
+        : "";
     if (dryRun) {
-      notify(`Validated ${String(res.imported)} record set(s) (${res.format}).`);
+      notify(`Validated ${String(res.imported)} record set(s)${genSuffix} (${res.format}).`);
     } else {
-      notify(`Imported ${String(res.imported)} record set(s) (${res.format}).`);
+      notify(`Imported ${String(res.imported)} record set(s)${genSuffix} (${res.format}).`);
       reload();
     }
   });
@@ -838,7 +849,8 @@ export function SettingsPage() {
           <h2 id="zone-routing">Routing, templates and Auto-PTR</h2>
           <p>
             Mirror another zone as a Zone Alias, inherit default records from a template zone, or
-            synthesize reverse PTR records on unsigned reverse zones.
+            synthesize reverse PTR records dynamically on reverse zones (including signed zones via
+            on-the-fly RFC 4470 DNSSEC).
           </p>
           <TextField
             code
@@ -883,10 +895,12 @@ export function SettingsPage() {
           {isReverseZone && (
             <>
               <Checkbox
-                label="Enable dynamic Auto-PTR synthesis (unsigned reverse zones only)"
+                label="Enable dynamic Auto-PTR synthesis"
                 hint={
                   isRoutingDisputed("autoPtr") ? (
                     <>Current value on the server: {formatAutoPtr(zone.auto_ptr)}</>
+                  ) : zone.dnssec !== "unsigned" ? (
+                    "DNSSEC is active on this reverse zone: Auto-PTR answers are signed on the fly with RFC 4470 minimally covering NSEC (White Lies)."
                   ) : undefined
                 }
                 checked={autoPtrDraft.enabled}
@@ -1246,12 +1260,26 @@ export function SettingsPage() {
                 setImportFormat(v as ImportZoneFormat);
               }}
             />
+            {(importFormat === "auto" || importFormat === "bind") && (
+              <SelectField
+                label="Generate directive handling"
+                value={importGenerateMode}
+                options={[
+                  { value: "dynamic", label: "Dynamic rules (default)" },
+                  { value: "expand", label: "Expand into static records (up to 4,096)" },
+                ]}
+                hint="Controls how BIND $GENERATE directives are imported. Dynamic rules require manage_generate and do not populate the zone."
+                onChange={(v) => {
+                  setImportGenerateMode(v as ImportGenerateMode);
+                }}
+              />
+            )}
             <TextAreaField
               label="Zone file or JSON content"
               rows={6}
               value={importContent}
               onChange={setImportContent}
-              hint="Supports ; disabled and ; comment: annotations in BIND format."
+              hint="Supports $GENERATE directives and ; disabled / ; comment: annotations in BIND format."
             />
             <Checkbox
               label="Overwrite existing non-apex records"
@@ -1288,7 +1316,11 @@ export function SettingsPage() {
               <>
                 <p className="muted">
                   {importResult.dry_run ? "Dry run" : "Imported"}: {importResult.imported} record
-                  set(s), {importResult.skipped} skipped ({importResult.format}).
+                  set(s)
+                  {importResult.generate_rules !== undefined && importResult.generate_rules > 0
+                    ? `, ${String(importResult.generate_rules)} $GENERATE rule(s)`
+                    : ""}
+                  , {importResult.skipped} skipped ({importResult.format}).
                 </p>
                 {importResult.warnings.length > 0 && (
                   <Notice

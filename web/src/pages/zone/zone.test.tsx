@@ -1,16 +1,31 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter, Outlet, Route, Routes } from "react-router";
+import userEvent from "@testing-library/user-event";
+import { useState } from "react";
+import {
+  createMemoryRouter,
+  MemoryRouter,
+  Outlet,
+  Route,
+  RouterProvider,
+  Routes,
+} from "react-router";
 import { describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
-import type { Change, RestoreTarget } from "../../api/types";
+import type { Change, RestoreTarget, Zone } from "../../api/types";
 import * as transportModule from "../../api/transport";
 import { scenario } from "../../mock/scenario";
 import { simulatedPassword } from "../../mock/state";
 import { SessionContext } from "../../session/context";
+import { SessionProvider } from "../../session/SessionProvider";
 import { seriousViolations } from "../../test/axe";
 import { paste, renderAs } from "../../test/render";
+import { NotifyProvider } from "../../ui/NotifyProvider";
+import { UnsavedProvider } from "../../ui/UnsavedProvider";
 import * as untrustedModule from "../../untrusted";
-import { raw, type Trusted } from "../../untrusted";
+import { raw, untrusted, type Trusted } from "../../untrusted";
+import type { ZoneOutlet } from "./context";
+import { useDrafts } from "./drafts";
+import { RecordsPage } from "./RecordsPage";
 import { RestoreDialog } from "./RestoreDialog";
 
 const button = (name: string | RegExp) => screen.findByRole("button", { name });
@@ -2605,11 +2620,7 @@ describe("settings", () => {
 
   it("renders Auto-PTR 412 conflict suffixes through <Data> and preserves Auto-PTR edits on read", async () => {
     const { user, container } = await renderAs("admin", "/zones/2.0.192.in-addr.arpa/settings");
-    await user.click(
-      await screen.findByLabelText(
-        "Enable dynamic Auto-PTR synthesis (unsigned reverse zones only)",
-      ),
-    );
+    await user.click(await screen.findByLabelText("Enable dynamic Auto-PTR synthesis"));
     await paste(user, screen.getByLabelText("Auto-PTR suffix domain"), "mine\u200b.example.net");
 
     const cur = await api.zone("2.0.192.in-addr.arpa", new AbortController().signal);
@@ -2646,11 +2657,7 @@ describe("settings", () => {
     });
 
     const { user, container } = await renderAs("admin", "/zones/2.0.192.in-addr.arpa/settings");
-    await user.click(
-      await screen.findByLabelText(
-        "Enable dynamic Auto-PTR synthesis (unsigned reverse zones only)",
-      ),
-    );
+    await user.click(await screen.findByLabelText("Enable dynamic Auto-PTR synthesis"));
     await paste(user, screen.getByLabelText("Auto-PTR suffix domain"), "isp.example.net");
 
     const ttlInput = screen.getByLabelText<HTMLInputElement>("Auto-PTR TTL");
@@ -2732,12 +2739,48 @@ describe("settings", () => {
     expect(
       screen.getByText("Auto-PTR TTL must be a whole number from 1 to 2147483647."),
     ).toBeDefined();
-    await user.click(
-      screen.getByLabelText("Enable dynamic Auto-PTR synthesis (unsigned reverse zones only)"),
-    );
+    await user.click(screen.getByLabelText("Enable dynamic Auto-PTR synthesis"));
     await user.click(await button("Save routing options"));
     expect(await screen.findByText("Zone routing options saved.")).toBeDefined();
     expect(sentOptions.at(-1)).toMatchObject({ auto_ptr: null });
+  });
+
+  it("supports BIND generate_mode (dynamic vs expand) and Auto-PTR on DNSSEC-signed reverse zones (F21)", async () => {
+    const { user, container } = await renderAs("admin", "/zones/2.0.192.in-addr.arpa/dnssec");
+    await user.click(await button("Turn DNSSEC on"));
+    const signDlg = await inDialog("Turn DNSSEC on");
+    await user.click(signDlg.getByRole("button", { name: "Sign the zone" }));
+    expect(
+      await screen.findByText("Dynamic synthesis with on-the-fly DNSSEC (RFC 4470)"),
+    ).toBeDefined();
+    expect(await seriousViolations(container)).toEqual([]);
+
+    await user.click(screen.getByRole("link", { name: "Settings" }));
+    expect(
+      await screen.findByText(/Auto-PTR answers are signed on the fly with RFC 4470/),
+    ).toBeDefined();
+    await user.click(await screen.findByLabelText("Enable dynamic Auto-PTR synthesis"));
+    await paste(user, screen.getByLabelText("Auto-PTR suffix domain"), "signed.example.net");
+    await user.click(await button("Save routing options"));
+    expect(await screen.findByText("Zone routing options saved.")).toBeDefined();
+
+    // Import BIND $GENERATE in dynamic mode, then expand mode.
+    const modeSelect = screen.getByLabelText("Generate directive handling");
+    expect((modeSelect as HTMLSelectElement).value).toBe("dynamic");
+    await paste(
+      user,
+      screen.getByLabelText("Zone file or JSON content"),
+      "$GENERATE 200-202 $ 3600 IN PTR dyn-$.example.net.\n",
+    );
+    await user.click(await button("Validate import (dry run)"));
+    expect(
+      await screen.findByText("Dry run: 0 record set(s), 1 $GENERATE rule(s), 0 skipped (bind)."),
+    ).toBeDefined();
+
+    await user.selectOptions(modeSelect, "expand");
+    await user.click(await button("Validate import (dry run)"));
+    expect(await screen.findByText("Dry run: 3 record set(s), 0 skipped (bind).")).toBeDefined();
+    expect(await seriousViolations(container)).toEqual([]);
   });
 
   it("includes weights in batch PUT when A/AAAA records change IP or reorder with identical weights (D2-01)", async () => {
@@ -2979,5 +3022,104 @@ describe("settings", () => {
       new AbortController().signal,
     );
     expect(items[0]?.records).toEqual([`0 issue "${longCaa}"`]);
+  });
+
+  it("blocks ?override_name deep-link and prevents silent discard when pending drafts exist in another view", async () => {
+    await api.login("admin", simulatedPassword);
+    const zoneData = await api.zone("example.net", new AbortController().signal);
+
+    function Harness({ zone }: { zone: Zone }) {
+      const drafts = useDrafts();
+      const [draftView, setDraftView] = useState("");
+      const [seeded, setSeeded] = useState(false);
+      if (!seeded) {
+        setSeeded(true);
+        drafts.put({
+          name: untrusted("www"),
+          type: "AAAA",
+          base: null,
+          value: { ttl: 300, records: [untrusted("2001:db8::99")] },
+        });
+      }
+      const ctx: ZoneOutlet = {
+        zone,
+        reload: () => undefined,
+        replace: () => undefined,
+        drop: () => undefined,
+        drafts,
+        draftView,
+        syncView: (next) => {
+          setDraftView(next);
+        },
+        discardDrafts: () => {
+          drafts.clear();
+        },
+        canEdit: true,
+        canAdminister: true,
+        hasDefaultView: true,
+        firstAllowedView: "internal",
+        canManageDnssec: true,
+        canManageViews: true,
+        canManageTransfers: true,
+        canManageTsig: true,
+        canManageGroupsBinding: true,
+        canManageGenerate: true,
+        canManageOptions: true,
+        canManageZone: true,
+      };
+      return (
+        <SessionProvider>
+          <NotifyProvider>
+            <UnsavedProvider>
+              <Outlet context={ctx} />
+            </UnsavedProvider>
+          </NotifyProvider>
+        </SessionProvider>
+      );
+    }
+
+    const router = createMemoryRouter(
+      [
+        {
+          path: "/zones/:zone",
+          element: <Harness zone={zoneData} />,
+          children: [{ index: true, element: <RecordsPage /> }],
+        },
+      ],
+      {
+        initialEntries: [
+          "/zones/example.net?view=internal&override_name=host-42&override_type=A&override_ttl=300&override_value=192.0.2.42",
+        ],
+      },
+    );
+    const user = userEvent.setup();
+    const { container } = render(<RouterProvider router={router} />);
+
+    // Must NOT silently open and discard the override; shows a clear warning notice instead.
+    expect(await screen.findByText("Pending changes in another view")).toBeDefined();
+    expect(screen.queryByRole("dialog", { name: "Override host-42 A locally" })).toBeNull();
+    expect(await seriousViolations(container)).toEqual([]);
+
+    // Opening Add record set while !draftsMatch must NOT close and silently discard on apply.
+    await user.click(await screen.findByRole("button", { name: "Add record set" }));
+    const addDlg = await inDialog("New record set");
+    await paste(user, addDlg.getByLabelText("Name"), "blocked-add");
+    await paste(user, addDlg.getByLabelText("IPv4 address"), "192.0.2.77");
+    await user.click(addDlg.getByRole("button", { name: "Add to pending changes" }));
+    expect(
+      await screen.findByText(
+        "Save or discard your pending changes in the other view before applying changes here.",
+      ),
+    ).toBeDefined();
+    expect(screen.getByRole("dialog", { name: "New record set" })).toBeDefined();
+    await user.click(addDlg.getByRole("button", { name: "Cancel" }));
+    await user.click(await screen.findByRole("button", { name: "Discard" }));
+
+    // Discarding pending drafts in Default view automatically opens the pre-filled override dialog.
+    await user.click(await screen.findByRole("button", { name: "Discard pending changes" }));
+    const recDlg = await inDialog("Override host-42 A locally");
+    expect(recDlg.getByLabelText<HTMLInputElement>("IPv4 address").value).toBe("192.0.2.42");
+    await user.click(recDlg.getByRole("button", { name: "Add to pending changes" }));
+    expect(await screen.findByText("1 pending change")).toBeDefined();
   });
 });

@@ -2,6 +2,7 @@ import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   api,
   ApiError,
+  currentGenerateRule,
   currentRecordGroup,
   currentTsigKey,
   currentUser,
@@ -803,5 +804,187 @@ describe("request timeouts and query export", () => {
     expect(currentTsigKey(conflictErr)?.version).toBe("v2");
     expect(currentTsigKey(new Error("other"))).toBeUndefined();
     setSessionListener(undefined);
+  });
+
+  it("handles F21 $GENERATE routes, dry_run, If-Match, currentGenerateRule, and importZone generate_mode", async () => {
+    const sampleRule = {
+      id: "gen-1",
+      zone: "example.net",
+      view: null,
+      priority: 10,
+      disabled: false,
+      comment: "Pool",
+      mode: "range",
+      start: 1,
+      stop: 10,
+      step: 1,
+      lhs: "host-$",
+      ttl: 3600,
+      type: "A",
+      rhs: "192.0.2.$",
+      directive: "$GENERATE 1-10 host-$ 3600 IN A 192.0.2.$",
+      linked_pair: false,
+      linked_zone: null,
+      linked_view: null,
+      suppress_paired_override: true,
+      override_mode: "rrtype",
+      expand_in_xfr: false,
+      inherited_pair: false,
+      source_zone: null,
+      source_view: null,
+      status: "active",
+      warning: null,
+      range_count: 10,
+      range_exact: true,
+      version: "v9",
+    };
+    const spy = vi
+      .spyOn(transportModule, "transport")
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ items: [sampleRule], warnings: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            dry_run: true,
+            rule: sampleRule,
+            samples: [
+              {
+                position: "first",
+                name: "host-1.example.net.",
+                type: "A",
+                ttl: 3600,
+                records: ["192.0.2.1"],
+              },
+            ],
+            paired_samples: [],
+            warnings: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(sampleRule), {
+          status: 200,
+          headers: { "Content-Type": "application/json", ETag: '"v9"' },
+        }),
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            qname: "host-1.example.net",
+            type: "A",
+            source: "generate",
+            nodata: false,
+            rrsets: [
+              {
+                name: "host-1.example.net.",
+                type: "A",
+                ttl: 3600,
+                records: ["192.0.2.1"],
+              },
+            ],
+            matched_rule_id: "gen-1",
+            inherited_pair: false,
+            override_active: false,
+            paired_override_suppressed: false,
+            paired_preview: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            format: "bind",
+            imported: 0,
+            generate_rules: 1,
+            skipped: 0,
+            dry_run: true,
+            warnings: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+
+    const listed = await api.listGenerateRules("example.net", "internal", signal);
+    expect(listed.items).toHaveLength(1);
+    expect(spy.mock.calls[0]?.[0]).toBe("/api/v1/zones/example.net/generate?view=internal");
+
+    const dry = await api.createGenerateRule(
+      "example.net",
+      { directive: "$GENERATE 1-10 host-$ 3600 IN A 192.0.2.$" },
+      { dryRun: true, view: "internal", signal },
+    );
+    expect(dry.dry_run).toBe(true);
+    expect(spy.mock.calls[1]?.[0]).toBe(
+      "/api/v1/zones/example.net/generate?dry_run=true&view=internal",
+    );
+
+    const updated = await api.updateGenerateRule(
+      "example.net",
+      "gen-1",
+      { directive: "$GENERATE 1-10 host-$ 3600 IN A 192.0.2.$" },
+      "v8",
+      "internal",
+    );
+    expect(updated.version).toBe("v9");
+    expect(spy.mock.calls[2]?.[0]).toBe("/api/v1/zones/example.net/generate/gen-1?view=internal");
+    expect(new Headers(spy.mock.calls[2]?.[1].headers).get("If-Match")).toBe('"v8"');
+
+    await api.deleteGenerateRule("example.net", "gen-1", "v9", "internal");
+    expect(spy.mock.calls[3]?.[0]).toBe("/api/v1/zones/example.net/generate/gen-1?view=internal");
+    expect(new Headers(spy.mock.calls[3]?.[1].headers).get("If-Match")).toBe('"v9"');
+
+    const prev = await api.previewGenerateRule(
+      "example.net",
+      { qname: "host-1.example.net", type: "A" },
+      "internal",
+      signal,
+    );
+    expect(prev.source).toBe("generate");
+    expect(spy.mock.calls[4]?.[0]).toBe("/api/v1/zones/example.net/generate/preview?view=internal");
+
+    const imp = await api.importZone(
+      "example.net",
+      {
+        format: "bind",
+        content: "$GENERATE 1-10 host-$ 3600 IN A 192.0.2.$\n",
+        generate_mode: "dynamic",
+      },
+      true,
+    );
+    expect(imp.generate_rules).toBe(1);
+    expect(JSON.parse(spy.mock.calls[5]?.[1].body as string)).toMatchObject({
+      generate_mode: "dynamic",
+    });
+
+    const genConflict = new ApiError({
+      type: "about:blank",
+      title: untrusted("Precondition Failed"),
+      status: 412,
+      code: "version_conflict",
+      detail: untrusted("The rule changed."),
+      current: sampleRule,
+    });
+    expect(currentGenerateRule(genConflict)?.version).toBe("v9");
+    expect(currentGenerateRule(new Error("other"))).toBeUndefined();
+    const deletedGenConflict = await failure(
+      412,
+      JSON.stringify({
+        type: "about:blank",
+        title: "Conflict",
+        status: 412,
+        code: "version_conflict",
+        detail: "The rule was deleted.",
+        current: null,
+      }),
+    );
+    expect(deletedGenConflict.problem.current).toBeNull();
+    expect(currentGenerateRule(deletedGenConflict)).toBeUndefined();
   });
 });

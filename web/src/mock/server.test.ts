@@ -691,4 +691,206 @@ describe("lists and errors", () => {
     expect((await transport("/api/v1/keys/tls", {})).status).toBe(403);
     expect((await transport("/api/v1/keys/system", {})).status).toBe(403);
   });
+
+  it("supports F21 $GENERATE routes, dry_run 5+5 samples, lookup precedence, 412 conflicts, BIND generate_mode, and Auto-PTR on DNSSEC zones", async () => {
+    await signIn("admin");
+
+    // 1. List rules on reverse zone and forward zone (inherited paired rule).
+    const revListResp = await transport("/api/v1/zones/2.0.192.in-addr.arpa/generate", {});
+    expect(revListResp.status).toBe(200);
+    const revList = (await revListResp.json()) as {
+      items: { id: string; linked_pair: boolean; linked_zone: string | null }[];
+    };
+    expect(revList.items.some((r) => r.id === "gen-rev-1" && r.linked_pair)).toBe(true);
+
+    // 2. Dry-run create returns 5 first + 5 last samples on both primary and paired zones without persisting.
+    const dryResp = await transport("/api/v1/zones/2.0.192.in-addr.arpa/generate?dry_run=true", {
+      method: "POST",
+      headers: { ...fromInterface, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        directive: "$GENERATE 1-20 $ 3600 IN PTR dyn-$.example.net.",
+        linked_pair: true,
+        linked_zone: "example.net",
+      }),
+    });
+    expect(dryResp.status).toBe(200);
+    const dry = (await dryResp.json()) as {
+      dry_run: boolean;
+      samples: { position: string }[];
+      paired_samples: { position: string }[];
+    };
+    expect(dry.dry_run).toBe(true);
+    expect(dry.samples.filter((s) => s.position === "first")).toHaveLength(5);
+    expect(dry.samples.filter((s) => s.position === "last")).toHaveLength(5);
+    expect(dry.paired_samples.filter((s) => s.position === "first")).toHaveLength(5);
+    expect(dry.paired_samples.filter((s) => s.position === "last")).toHaveLength(5);
+
+    // 3. Preview simulates explicit override vs $GENERATE vs paired override suppression.
+    const genPrev = await transport("/api/v1/zones/2.0.192.in-addr.arpa/generate/preview", {
+      method: "POST",
+      headers: { ...fromInterface, "Content-Type": "application/json" },
+      body: JSON.stringify({ ip: "192.0.2.42" }),
+    });
+    expect(genPrev.status).toBe(200);
+    const genPrevBody = (await genPrev.json()) as {
+      source: string;
+      rrsets: { records: string[] }[];
+      paired_preview: { zone: string; source: string; qname: string } | null;
+    };
+    expect(genPrevBody.source).toBe("generate");
+    expect(genPrevBody.rrsets[0]?.records[0]).toBe("host-42.example.net.");
+    expect(genPrevBody.paired_preview?.zone).toBe("example.net");
+    expect(genPrevBody.paired_preview?.qname).toBe("host-42.example.net");
+
+    // IP 192.0.2.10 has explicit PTR www.example.net. -> explicit override wins, paired host-10 is suppressed.
+    const expPrev = await transport("/api/v1/zones/2.0.192.in-addr.arpa/generate/preview", {
+      method: "POST",
+      headers: { ...fromInterface, "Content-Type": "application/json" },
+      body: JSON.stringify({ ip: "192.0.2.10" }),
+    });
+    expect(expPrev.status).toBe(200);
+    const expBody = (await expPrev.json()) as { source: string; override_active: boolean };
+    expect(expBody.source).toBe("explicit");
+    expect(expBody.override_active).toBe(true);
+
+    const suppressedPrev = await transport("/api/v1/zones/example.net/generate/preview", {
+      method: "POST",
+      headers: { ...fromInterface, "Content-Type": "application/json" },
+      body: JSON.stringify({ qname: "host-10", type: "A" }),
+    });
+    expect(suppressedPrev.status).toBe(200);
+    const suppressedBody = (await suppressedPrev.json()) as {
+      source: string;
+      paired_override_suppressed: boolean;
+    };
+    expect(suppressedBody.source).toBe("nxdomain");
+    expect(suppressedBody.paired_override_suppressed).toBe(true);
+
+    // 4. Create, 412 conflict update, and delete on example.net.
+    const createdResp = await transport("/api/v1/zones/example.net/generate", {
+      method: "POST",
+      headers: { ...fromInterface, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mode: "cidr",
+        cidr: "198.51.100.0/24",
+        type: "A",
+        ttl: 300,
+        template: "node-{ip-dash}.example.net.",
+        separator: "-",
+      }),
+    });
+    expect(createdResp.status).toBe(200);
+    const created = (await createdResp.json()) as { rule: { id: string; version: string } };
+
+    const conflictResp = await transport(`/api/v1/zones/example.net/generate/${created.rule.id}`, {
+      method: "PUT",
+      headers: {
+        ...fromInterface,
+        "Content-Type": "application/json",
+        "If-Match": '"wrong-version"',
+      },
+      body: JSON.stringify({
+        mode: "cidr",
+        cidr: "198.51.100.0/24",
+        type: "A",
+        ttl: 600,
+        template: "node-{ip-dash}.example.net.",
+      }),
+    });
+    expect(conflictResp.status).toBe(412);
+    expect(((await conflictResp.json()) as { current: { id: string } }).current.id).toBe(
+      created.rule.id,
+    );
+
+    const delResp = await transport(`/api/v1/zones/example.net/generate/${created.rule.id}`, {
+      method: "DELETE",
+      headers: { ...fromInterface, "If-Match": `"${created.rule.version}"` },
+    });
+    expect(delResp.status).toBe(204);
+
+    // 5. BIND import supports generate_mode dynamic and expand.
+    const impDyn = await transport("/api/v1/zones/example.org/import?dry_run=true", {
+      method: "POST",
+      headers: { ...fromInterface, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        format: "bind",
+        generate_mode: "dynamic",
+        content: "$GENERATE 1-3 web-$ 300 IN A 192.0.2.$\n",
+      }),
+    });
+    expect(impDyn.status).toBe(200);
+    expect((await impDyn.json()) as { imported: number; generate_rules: number }).toMatchObject({
+      imported: 0,
+      generate_rules: 1,
+    });
+
+    const impExp = await transport("/api/v1/zones/example.org/import?dry_run=true", {
+      method: "POST",
+      headers: { ...fromInterface, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        format: "bind",
+        generate_mode: "expand",
+        content: "$GENERATE 1-3 web-$ 300 IN A 192.0.2.$\n",
+      }),
+    });
+    expect(impExp.status).toBe(200);
+    expect((await impExp.json()) as { imported: number; generate_rules: number }).toMatchObject({
+      imported: 3,
+      generate_rules: 0,
+    });
+
+    // 6. Auto-PTR is allowed on DNSSEC-signed reverse zones (D-0072) and emits RFC 4470 warning for NSEC3.
+    const dnssecCur = (await (
+      await transport("/api/v1/zones/2.0.192.in-addr.arpa/dnssec", {})
+    ).json()) as {
+      version: string;
+    };
+    expect(
+      (
+        await transport("/api/v1/zones/2.0.192.in-addr.arpa/dnssec/enable", {
+          method: "POST",
+          headers: {
+            ...fromInterface,
+            "Content-Type": "application/json",
+            "If-Match": `"${dnssecCur.version}"`,
+          },
+          body: JSON.stringify({ denial: "nsec3" }),
+        })
+      ).status,
+    ).toBe(200);
+    const revZone = (await (await transport("/api/v1/zones/2.0.192.in-addr.arpa", {})).json()) as {
+      version: string;
+    };
+    const autoPtrResp = await transport("/api/v1/zones/2.0.192.in-addr.arpa/options", {
+      method: "PUT",
+      headers: {
+        ...fromInterface,
+        "Content-Type": "application/json",
+        "If-Match": `"${revZone.version}"`,
+      },
+      body: JSON.stringify({
+        auto_ptr: { enabled: true, suffix: "isp.example.net", ttl: 3600 },
+      }),
+    });
+    expect(autoPtrResp.status).toBe(200);
+    const revAfter = (await autoPtrResp.json()) as {
+      auto_ptr: { enabled: boolean } | null;
+      generate_warnings?: { code: string }[];
+    };
+    expect(revAfter.auto_ptr?.enabled).toBe(true);
+    expect(
+      revAfter.generate_warnings?.some((w) => w.code === "generate_dnssec_nsec3_white_lies"),
+    ).toBe(true);
+
+    // 7. Cross-tenant isolation (D-0067): viewer on example.net cannot see 2.0.192.in-addr.arpa source_zone.
+    await signIn("viewer");
+    const viewerList = (await (
+      await transport("/api/v1/zones/example.net/generate", {})
+    ).json()) as {
+      items: { id: string; inherited_pair: boolean; source_zone: string | null }[];
+    };
+    const inherited = viewerList.items.find((r) => r.inherited_pair);
+    expect(inherited?.source_zone).toBeNull();
+    expect(inherited?.id).toMatch(/^paired-/);
+  });
 });

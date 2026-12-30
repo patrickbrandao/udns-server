@@ -145,6 +145,49 @@ const operations: Record<string, () => Promise<() => Promise<unknown>>> = {
         countries: ["US"],
       });
   },
+  listGenerateRules: () => Promise.resolve(() => api.listGenerateRules(zone, undefined, signal)),
+  createGenerateRule: () =>
+    Promise.resolve(() =>
+      api.createGenerateRule(
+        zone,
+        {
+          mode: "range",
+          start: 1,
+          stop: 10,
+          step: 1,
+          lhs: "shape-$",
+          ttl: 300,
+          type: "A",
+          rhs: "192.0.2.$",
+        },
+        { dryRun: true, signal },
+      ),
+    ),
+  updateGenerateRule: async () => {
+    const { items } = await api.listGenerateRules(zone, undefined, signal);
+    const own = items.find((r) => !r.inherited_pair);
+    if (own === undefined) throw new Error("no own generate rule");
+    return () =>
+      api.updateGenerateRule(
+        zone,
+        own.id,
+        {
+          mode: "range",
+          start: 1,
+          stop: 20,
+          step: 1,
+          lhs: "app-$",
+          ttl: 300,
+          type: "CNAME",
+          rhs: "lb.example.net.",
+        },
+        own.version ?? "",
+      );
+  },
+  previewGenerateRule: () =>
+    Promise.resolve(() =>
+      api.previewGenerateRule(zone, { qname: "host-42.example.net" }, undefined, signal),
+    ),
   planBatch: async () => {
     const { version } = await www();
     const change = { op: "put", name: "www", type: "AAAA", version } as const;
@@ -388,6 +431,12 @@ const silent: Record<string, () => Promise<() => Promise<unknown>>> = {
     const view = await api.getView(zone, "internal", signal);
     return () => api.deleteView(zone, view);
   },
+  deleteGenerateRule: async () => {
+    const { items } = await api.listGenerateRules(zone, undefined, signal);
+    const own = items.find((r) => !r.inherited_pair);
+    if (own === undefined) throw new Error("no own generate rule");
+    return () => api.deleteGenerateRule(zone, own.id, own.version);
+  },
   deleteTsigKey: async () => {
     const key = first(await api.tsigKeys(zone, null, signal));
     return () => api.deleteTsigKey(zone, key);
@@ -583,6 +632,49 @@ function wrongOnes(value: unknown, path: Step[], root?: unknown): unknown[] {
     return [{}, [null], true, "x", [{}]];
   }
   if (key === "accessible_group_count") return [{}, [null], true, "x", [{}], null];
+  if (key === "generate_rule_count" || key === "generate_rules") {
+    return [{}, [null], true, "x", [{}], null];
+  }
+  if (key === "generate_warnings") return [{}, true, 7, "x", null];
+  if (
+    key === "view" ||
+    key === "comment" ||
+    key === "linked_zone" ||
+    key === "linked_view" ||
+    key === "source_zone" ||
+    key === "source_view" ||
+    key === "warning" ||
+    key === "rule_id" ||
+    key === "matched_rule_id" ||
+    key === "qname" ||
+    key === "paired_preview"
+  ) {
+    return [{}, [null], true, 7];
+  }
+  if (
+    key === "version" &&
+    typeof parent === "object" &&
+    parent !== null &&
+    "inherited_pair" in parent
+  ) {
+    return [{}, [null], true, 7];
+  }
+  if (key === "type" && typeof parent === "object" && parent !== null && "nodata" in parent) {
+    return [{}, [null], true, 7];
+  }
+  if (key === "start" || key === "stop" || key === "step") {
+    return [{}, [null], true, "x", [{}], null];
+  }
+  if (
+    key === "lhs" ||
+    key === "rhs" ||
+    key === "cidr" ||
+    key === "template" ||
+    key === "separator" ||
+    key === "directive"
+  ) {
+    return [{}, [null], true, 7, null];
+  }
   if (
     key === "tenants" ||
     key === "accessible_views" ||

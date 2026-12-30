@@ -167,6 +167,9 @@ describe("who each page is for", () => {
     ["admin", "/zones/example.net/views", "example.net Views"],
     ["editor", "/zones/example.net/views", "example.net Views"],
     ["viewer", "/zones/example.net/views", "example.net Views"],
+    ["admin", "/zones/example.net/generate", "example.net Generate ($GENERATE)"],
+    ["editor", "/zones/example.net/generate", "example.net Generate ($GENERATE)"],
+    ["viewer", "/zones/example.net/generate", "example.net Generate ($GENERATE)"],
     ["admin", "/record-groups", "Record groups"],
     ["editor", "/record-groups", "Record groups"],
     ["viewer", "/record-groups", "Record groups"],
@@ -190,6 +193,7 @@ describe("who each page is for", () => {
 describe("the section of the page", () => {
   it.each([
     ["/zones/example.net/settings/", "example.net Settings", "Settings"],
+    ["/Zones/example.net/Generate/", "example.net Generate ($GENERATE)", "Generate ($GENERATE)"],
     ["/Zones/example.net/Views/", "example.net Views", "Views"],
     ["/Zones/example.net/DNSSEC", "example.net DNSSEC", "DNSSEC"],
     ["/zones/example.net/TSIG-keys/", "example.net TSIG keys", "TSIG keys"],

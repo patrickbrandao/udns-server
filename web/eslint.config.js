@@ -138,6 +138,7 @@ export default defineConfig([
       "src/pages/RecordRulesEditor.tsx",
       "src/pages/TenantPage.tsx",
       "src/pages/UserPage.tsx",
+      "src/pages/zone/GeneratePage.tsx",
       "src/pages/zone/RecordDialog.tsx",
       "src/pages/zone/SettingsPage.tsx",
       "src/pages/zone/TransfersPage.tsx",

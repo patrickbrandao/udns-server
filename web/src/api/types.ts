@@ -21,10 +21,13 @@ export type { Sent } from "../untrusted";
 export type ImportZoneFormat =
   "auto" | "bind" | "route53" | "cloudflare" | "gcp" | "azure" | "technitium";
 
+export type ImportGenerateMode = "dynamic" | "expand";
+
 export interface ImportZoneInput {
   format?: ImportZoneFormat;
   content: Sent;
   overwrite?: boolean;
+  generate_mode?: ImportGenerateMode;
 }
 
 export interface ImportZoneWarning {
@@ -37,6 +40,7 @@ export interface ImportZoneWarning {
 export interface ImportZoneResult {
   format: string;
   imported: number;
+  generate_rules?: number;
   skipped: number;
   dry_run: boolean;
   warnings: ImportZoneWarning[];

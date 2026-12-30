@@ -8,6 +8,8 @@ import type {
   DnssecDsState,
   DnssecKey,
   DnssecPrivateStatus,
+  GenerateMode,
+  GenerateOverrideMode,
   GroupHistoryBatch,
   GroupHistoryChange,
   GroupPermission,
@@ -162,6 +164,33 @@ export interface StoredSystemKeys {
   groupSecretWritable: boolean;
 }
 
+export interface StoredGenerateRule {
+  id: string;
+  zone: string;
+  view: string;
+  priority: number;
+  disabled: boolean;
+  comment: string;
+  mode: GenerateMode;
+  start: number;
+  stop: number;
+  step: number;
+  lhs: string;
+  ttl: number;
+  type: string;
+  rhs: string;
+  cidr: string;
+  template: string;
+  separator: string;
+  linked_pair: boolean;
+  linked_zone: string | null;
+  linked_view: string | null;
+  suppress_paired_override: boolean;
+  override_mode: GenerateOverrideMode;
+  expand_in_xfr: boolean;
+  version: string;
+}
+
 export interface StoredView {
   name: string;
   priority: number;
@@ -171,6 +200,7 @@ export interface StoredView {
   recordGroups: string[];
   version: string;
   sets: Map<string, StoredSet>;
+  generateRules: Map<string, StoredGenerateRule>;
 }
 
 export interface StoredZone {
@@ -183,6 +213,7 @@ export interface StoredZone {
   updated_at: string;
   sets: Map<string, StoredSet>;
   views: Map<string, StoredView>;
+  generateRules: Map<string, StoredGenerateRule>;
   recordGroups: string[];
   tenantId: string | null;
   history: Batch[];
@@ -540,6 +571,7 @@ export function newZone(
     updated_at: info.time,
     sets: new Map(),
     views: new Map(),
+    generateRules: new Map(),
     recordGroups: [],
     tenantId,
     history: [],
@@ -808,6 +840,33 @@ function seedMainZone(state: State): void {
     recordGroups: [],
     version: internalVersion,
     sets: internalSets,
+    generateRules: new Map(),
+  });
+  zone.generateRules.set("gen-fwd-1", {
+    id: "gen-fwd-1",
+    zone: "example.net",
+    view: "",
+    priority: 10,
+    disabled: false,
+    comment: "App aliases",
+    mode: "range",
+    start: 1,
+    stop: 50,
+    step: 1,
+    lhs: "app-$",
+    ttl: 300,
+    type: "CNAME",
+    rhs: "lb.example.net.",
+    cidr: "",
+    template: "",
+    separator: "-",
+    linked_pair: false,
+    linked_zone: null,
+    linked_view: null,
+    suppress_paired_override: true,
+    override_mode: "rrtype",
+    expand_in_xfr: false,
+    version: nextVersion(state),
   });
 }
 
@@ -887,6 +946,32 @@ function seedOtherZones(state: State): void {
       value: { ttl: 3600, records: [target] },
     })),
   );
+  reverse.generateRules.set("gen-rev-1", {
+    id: "gen-rev-1",
+    zone: "2.0.192.in-addr.arpa",
+    view: "",
+    priority: 10,
+    disabled: false,
+    comment: "Dynamic reverse pool",
+    mode: "range",
+    start: 1,
+    stop: 254,
+    step: 1,
+    lhs: "$",
+    ttl: 3600,
+    type: "PTR",
+    rhs: "host-$.example.net.",
+    cidr: "",
+    template: "",
+    separator: "-",
+    linked_pair: true,
+    linked_zone: "example.net",
+    linked_view: null,
+    suppress_paired_override: true,
+    override_mode: "rrtype",
+    expand_in_xfr: false,
+    version: nextVersion(state),
+  });
   add("1.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa", 79 * day);
 
   for (let i = 1; i <= 110; i++) {

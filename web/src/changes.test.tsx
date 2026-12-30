@@ -216,6 +216,35 @@ const changes: Record<string, Change> = {
     button: "Delete view",
     works: /^View internal deleted/,
   },
+  "a $GENERATE rule": {
+    operation: "createGenerateRule",
+    path: "/zones/example.net/generate",
+    ...dialog("New rule", {
+      Start: "1",
+      Stop: "10",
+      "Owner template (LHS)": "dyn-$",
+      "RDATA template (RHS)": "192.0.2.$",
+    }),
+    button: "Create rule",
+    works: /^\$GENERATE rule created/,
+    again: "The rule was already created.",
+  },
+  "a $GENERATE rule change": {
+    operation: "updateGenerateRule",
+    path: "/zones/example.net/generate",
+    ...dialog("Edit generate rule gen-fwd-1", {
+      Priority: "25",
+    }),
+    button: "Save rule",
+    works: "$GENERATE rule saved.",
+  },
+  "the deletion of a $GENERATE rule": {
+    operation: "deleteGenerateRule",
+    path: "/zones/example.net/generate",
+    ...dialog("Delete generate rule gen-fwd-1"),
+    button: "Delete rule",
+    works: "$GENERATE rule deleted.",
+  },
   "a token": {
     operation: "createToken",
     path: "/account",
@@ -435,7 +464,16 @@ const others = [
     "detachRecordGroup",
     "listGroupHistory",
   ],
-  ...["listViews", "getView", "transferStatus", "catalogMembers", "importZone", "exportZone"],
+  ...[
+    "listViews",
+    "getView",
+    "listGenerateRules",
+    "previewGenerateRule",
+    "transferStatus",
+    "catalogMembers",
+    "importZone",
+    "exportZone",
+  ],
   ...["setZoneTransfer", "resyncZone", "notifyZone", "addCatalogMember", "deleteCatalogMember"],
   ...["planBatch", "planRestore", "dnssec", "tsigKeys", "tokens", "users", "user", "permissions"],
   ...[

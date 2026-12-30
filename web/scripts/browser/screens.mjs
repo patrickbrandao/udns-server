@@ -34,6 +34,7 @@ const restricted = {
   "change TSIG keys":
     /^(New( TSIG)? key|(Edit scope of|Rotate|Delete) [a-z0-9-]+(\.[a-z0-9-]+)*|Export (?!queries$)[a-z0-9-]+(\.[a-z0-9-]+)*)$/,
   "change views": /^(New view|(Edit|Delete) view [a-z0-9][a-z0-9_-]*)$/,
+  "change generate": /^(New rule|(Edit|Delete) generate rule [0-9A-Za-z_-]+)$/,
   "change DNSSEC":
     /^(Turn DNSSEC (on|off)|Confirm (the|that)|Change the (key|proof)|Cancel the key|Keep DNSSEC on|Import (DNSSEC )?key|Export (private key \d+|DNSSEC key \d+ of \S+)).*$/,
   "manage server TLS":
@@ -61,9 +62,9 @@ const restricted = {
 /** Controls for whoever sees the page: reading, moving around and the own account. */
 const free = [
   /^(udns-server|Zones|Record groups|Keys|DNSSEC Keys|Sign in|Sign out|Cancel|Your account, \w+|Go to the zones|Go to record groups|Go to tenants)$/,
-  /^(Records|Views|DNSSEC|Transfers|History|Linked zones)$/,
+  /^(Records|Generate \(\$GENERATE\)|Views|DNSSEC|Transfers|History|Linked zones)$/,
   /^Records in [a-z0-9][a-z0-9_-]*$/,
-  /^(Manage views|Switch to Default view|Show inherited)$/,
+  /^(Manage views|Manage \$GENERATE rules|Switch to Default view|Show inherited|Test)$/,
   /^(Load more|Show all \d+|Show (?:it|them)|Only inactive \(\d+\)|Copy .+)$/,
   /^(Show|Hide) \d+ changes? of .+$/,
   /^(Change password|change it here|New token|Revoke .+)$/,
@@ -98,6 +99,13 @@ export const rules = {
     heading: "{zone} Records",
     administrator: ["change records"],
     editor: ["change records"],
+    reader: [],
+    "editor of another zone": [],
+  },
+  "/zones/:zone/generate": {
+    heading: "{zone} Generate ($GENERATE)",
+    administrator: ["change generate"],
+    editor: [],
     reader: [],
     "editor of another zone": [],
   },
@@ -220,6 +228,11 @@ export const states = [
     path: "/zones/example.net?view=internal",
     heading: "example.net Records",
     can: ["change records"],
+  },
+  {
+    path: "/zones/2.0.192.in-addr.arpa/generate",
+    heading: "2.0.192.in-addr.arpa Generate ($GENERATE)",
+    can: ["change generate"],
   },
   ...["example.org", "example.com", "corp.example.net", "old.example.org", "shop.example.com"].map(
     (zone) => ({

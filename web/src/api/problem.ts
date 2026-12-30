@@ -141,7 +141,7 @@ export function readProblem(body: unknown, status: number): Problem | undefined 
     code: parsedCode,
     ...(Array.isArray(errors) ? { errors: readItems(errors) } : {}),
     ...(Array.isArray(conflicts) ? { conflicts: conflicts.flatMap(readConflict) } : {}),
-    ...(isObject(body.current) ? { current: body.current } : {}),
+    ...(body.current === null || isObject(body.current) ? { current: body.current } : {}),
     ...(body.available_at === null || isInstant(body.available_at)
       ? { available_at: body.available_at }
       : {}),

@@ -18,6 +18,9 @@ import type {
   DnssecKeyExportRequest,
   DnssecKeyImportRequest,
   DnssecOptions,
+  GeneratePreviewRequest,
+  GenerateRule,
+  GenerateRuleInput,
   GroupAttachRequest,
   GroupBatchRequest,
   GroupChange,
@@ -216,6 +219,15 @@ export function currentTsigKey(error: unknown): TsigKey | undefined {
   }
   const { current } = error.problem;
   return shapes.isTsigKey(current) ? current : undefined;
+}
+
+/** The $GENERATE rule as it is now, when a change of it was refused because it is not as it was read. */
+export function currentGenerateRule(error: unknown): GenerateRule | undefined {
+  if (!(error instanceof ApiError) || !isProblem(error.problem, "version_conflict")) {
+    return undefined;
+  }
+  const { current } = error.problem;
+  return shapes.isGenerateRule(current) ? current : undefined;
 }
 
 /** Message of the first error of a 422 about the given field. */
@@ -826,6 +838,72 @@ export const api = {
     call(shapes.isNothing, "DELETE", `${zonePath(zone)}/views/${addressPart(view.name)}`, {
       version: view.version,
     }),
+
+  listGenerateRules: (zone: AnyText, view?: string, signal?: AbortSignal) =>
+    call(
+      shapes.isGenerateRuleList,
+      "GET",
+      query(`${zonePath(zone)}/generate`, { view }),
+      signal ? { signal } : {},
+    ),
+  createGenerateRule: (
+    zone: AnyText,
+    input: GenerateRuleInput,
+    options: {
+      dryRun?: boolean | undefined;
+      view?: string | undefined;
+      signal?: AbortSignal | undefined;
+    } = {},
+  ) =>
+    call(
+      shapes.isGenerateRuleCreateResult,
+      "POST",
+      query(`${zonePath(zone)}/generate`, {
+        dry_run: options.dryRun ? "true" : undefined,
+        view: options.view,
+      }),
+      {
+        body: input,
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+        ...(options.dryRun ? { harmless: true } : {}),
+      },
+    ),
+  updateGenerateRule: (
+    zone: AnyText,
+    id: string,
+    input: GenerateRuleInput,
+    ifMatch: string,
+    view?: string,
+  ) =>
+    call(
+      shapes.isGenerateRule,
+      "PUT",
+      query(`${zonePath(zone)}/generate/${addressPart(id)}`, { view }),
+      { body: input, version: ifMatch },
+    ),
+  deleteGenerateRule: (zone: AnyText, id: string, ifMatch?: string | null, view?: string) =>
+    call(
+      shapes.isNothing,
+      "DELETE",
+      query(`${zonePath(zone)}/generate/${addressPart(id)}`, { view }),
+      ifMatch !== undefined && ifMatch !== null && ifMatch !== "" ? { version: ifMatch } : {},
+    ),
+  previewGenerateRule: (
+    zone: AnyText,
+    req: GeneratePreviewRequest,
+    view?: string,
+    signal?: AbortSignal,
+  ) =>
+    call(
+      shapes.isGeneratePreviewResult,
+      "POST",
+      query(`${zonePath(zone)}/generate/preview`, { view }),
+      {
+        body: req,
+        harmless: true,
+        ...(signal !== undefined ? { signal } : {}),
+      },
+    ),
 
   /** `name` is a whole one, or "" for every name. */
   history: (

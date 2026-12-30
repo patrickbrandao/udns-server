@@ -530,6 +530,7 @@ const isImportZoneWarning = objectOf<ImportZoneWarning>({
 export const isImportZoneResult = objectOf<ImportZoneResult>({
   format: isText,
   imported: isNumber,
+  generate_rules: optional(isNumber),
   skipped: isNumber,
   dry_run: isFlag,
   warnings: listOf(isImportZoneWarning),

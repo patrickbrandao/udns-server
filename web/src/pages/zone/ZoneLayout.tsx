@@ -30,6 +30,7 @@ import { DraftList } from "./ReviewDialog";
 
 const sections = [
   { path: "", label: "Records", access: "zone-viewer" },
+  { path: "generate", label: "Generate ($GENERATE)", access: "zone-viewer" },
   { path: "views", label: "Views", access: "zone-viewer" },
   { path: "dnssec", label: "DNSSEC", access: "zone-viewer" },
   { path: "transfers", label: "Transfers", access: "zone-viewer" },
@@ -189,14 +190,24 @@ function ZoneFrame({ name }: { name: string }) {
   }
   // Until the role is known, a section that not every role sees is not announced.
   const label = role === undefined && access !== "zone-viewer" ? "" : section.label;
-  const visible = sections.filter((s) =>
-    resource.data ? zoneMayOpen(s.access, resource.data) : roleMayOpen(s.access, "viewer"),
-  );
+  const visible = sections.filter((s) => {
+    if (s.path === "generate" && resource.data !== undefined && resource.data.kind !== "primary") {
+      return false;
+    }
+    return resource.data ? zoneMayOpen(s.access, resource.data) : roleMayOpen(s.access, "viewer");
+  });
   const sectionHref = (s: (typeof sections)[number]): string => {
     if (s.path === "") {
       if (hasUnsaved && draftView !== "") return `${base}?view=${encodeURIComponent(draftView)}`;
       if (!hasDefaultView && firstAllowedView !== "") {
         return `${base}?view=${encodeURIComponent(firstAllowedView)}`;
+      }
+    }
+    if (s.path === "generate") {
+      const activeView = viewOf(location.search);
+      const targetView = activeView !== "" ? activeView : !hasDefaultView ? firstAllowedView : "";
+      if (targetView !== "") {
+        return `${zonePath(name, "generate")}?view=${encodeURIComponent(targetView)}`;
       }
     }
     if (s.path === "history" && !hasDefaultView && firstAllowedView !== "") {

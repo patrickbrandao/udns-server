@@ -1182,6 +1182,79 @@ async function privateKeys({ context, base, check, label }) {
   await page.getByText("Export private keys").waitFor();
 }
 
+async function generateFlow({ context, base, check, label }) {
+  const page = await openAs(context, base, "admin", "/zones/2.0.192.in-addr.arpa/generate", label);
+  await heading(page, "2.0.192.in-addr.arpa Generate ($GENERATE)");
+  await page.getByText(/\$GENERATE 1-254 \$ 3600 IN PTR host-\$\.example\.net\./).waitFor();
+  await check(page, "reverse generate rules list");
+
+  // Open New rule modal: CIDR block + Auto-link + 5+5 Live Preview on both zones.
+  await button(page, "New rule").click();
+  const dlg = dialogOf(page, "New $GENERATE rule");
+  await dlg.getByLabel("CIDR block").check();
+  await dlg.getByLabel("CIDR prefix", { exact: true }).fill("192.0.2.0/26");
+  await dlg.getByLabel("Hostname template", { exact: true }).fill("pool-{ip-dash}.example.net.");
+  await dlg.getByLabel("Auto-link forward/reverse zone").check();
+  await dlg.getByLabel("Linked zone", { exact: true }).selectOption("example.net");
+  await button(dlg, "Preview samples").click();
+  await dlg.getByText(/64 entries/).waitFor();
+  await dlg.getByRole("table", { name: "Paired zone (example.net)" }).waitFor();
+  await check(page, "CIDR live preview 5+5");
+
+  // Switch to BIND raw directive, trigger validation error, then create valid rule.
+  await dlg.getByLabel("BIND syntax").check();
+  await dlg.getByLabel("Use raw BIND $GENERATE directive").check();
+  await dlg.getByLabel("BIND $GENERATE directive", { exact: true }).fill("not a directive");
+  await button(dlg, "Create rule").click();
+  await dlg.locator(".field-error").waitFor();
+  await check(page, "invalid directive error");
+
+  await dlg
+    .getByLabel("BIND $GENERATE directive", { exact: true })
+    .fill("$GENERATE 200-215 $ 600 IN PTR raw-$.example.net.");
+  await dlg.getByLabel("Auto-link forward/reverse zone").uncheck();
+  await button(dlg, "Create rule").click();
+  await page.getByText("$GENERATE rule created (16 entries).").waitFor();
+
+  // Edit with simulated 412 conflict + Read what is there now resync inside open modal.
+  await control(page, () => page.getByLabel(/^Somebody else changes/).check());
+  await button(page, "Edit generate rule gen-rev-1").click();
+  const editDlg = dialogOf(page, "Edit $GENERATE rule gen-rev-1");
+  await editDlg.getByLabel("Comment", { exact: true }).fill("Updated reverse pool");
+  await button(editDlg, "Save rule").click();
+  await editDlg.getByText("Could not save the rule").waitFor();
+  await editDlg.getByText("Current directive").waitFor();
+  await check(page, "generate rule 412 conflict");
+  await button(editDlg, "Read what is there now").click();
+  await button(editDlg, "Save rule").click();
+  await page.getByText("$GENERATE rule saved.").waitFor();
+
+  // Quick simulator ("Test IP or FQDN") -> 1-click Create explicit override -> RecordsPage.
+  await page.getByLabel("IP address or FQDN", { exact: true }).fill("192.0.2.42");
+  await button(page, "Test").click();
+  const sim = page.getByRole("region", { name: "Simulation result" });
+  await sim.getByText("$GENERATE").first().waitFor();
+  await sim.getByText("Paired zone:").waitFor();
+  await check(page, "simulator $GENERATE result with paired preview");
+
+  await button(sim, "Create explicit override").click();
+  const recDlg = dialogOf(page, "Override 42 PTR locally");
+  await recDlg.getByLabel("Name", { exact: true }).fill("mail.example.net.");
+  await check(page, "1-click explicit override dialog");
+  await button(recDlg, "Add to pending changes").click();
+  await button(page, "Save changes").click();
+  await page.getByText("1 change saved.").waitFor();
+  await page.getByRole("link", { name: "Manage $GENERATE rules" }).click();
+  await heading(page, "2.0.192.in-addr.arpa Generate ($GENERATE)");
+  await page.getByLabel("IP address or FQDN", { exact: true }).fill("192.0.2.42");
+  await button(page, "Test").click();
+  await page
+    .getByRole("region", { name: "Simulation result" })
+    .getByText("Explicit override")
+    .waitFor();
+  await check(page, "simulator explicit override result");
+}
+
 export const flows = {
   "sign-in and password": signInAndPassword,
   zones,
@@ -1192,6 +1265,7 @@ export const flows = {
   "record groups": recordGroups,
   "tenants and permissions matrix": tenantsAndMatrix,
   "private keys": privateKeys,
+  $GENERATE: generateFlow,
   history,
   accounts,
   "tokens and TSIG keys": tokensAndKeys,

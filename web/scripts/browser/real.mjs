@@ -54,6 +54,9 @@ const refusals = [
   "409 DELETE /api/v1/tenants/real-tenant",
   // F20 Keys error flows (wrong password during reauth).
   "401 POST /api/v1/session/reauthenticate",
+  // F21 $GENERATE error flows (invalid directive 422, stale PUT 412).
+  "422 POST /api/v1/zones/0.18.198.in-addr.arpa/generate",
+  /^412 PUT \/api\/v1\/zones\/0\.18\.198\.in-addr\.arpa\/generate\/[0-9A-Za-z_-]+$/,
   "503 GET /api/v1/servers",
   // F4 query logging, debug mode, audit and access error flows.
   `412 PUT /api/v1/zones/${zone}/query-log`,
@@ -1789,6 +1792,121 @@ async function keysRealFlow({ context, page, ask, check, label, mine, temporary 
   await page.getByText("Token real-key-ops revoked.").waitFor();
 }
 
+/** F21 $GENERATE tab, Live Preview 5+5, 412 conflict resync, IP/FQDN simulator + 1-click override, compact banner, and BIND generate_mode against the real Go server. */
+async function generateRealFlow({ page, ask, check }) {
+  const revZone = "0.18.198.in-addr.arpa";
+  await rest(page);
+  await goTo(page, `/zones/${revZone}/generate`, `${revZone} Generate ($GENERATE)`);
+  await check(page, "F21 empty generate rules");
+
+  // Error flow 1: invalid raw BIND directive (422).
+  await button(page, "New rule").click();
+  const dlg = dialogOf(page, "New $GENERATE rule");
+  await dlg.getByLabel("Use raw BIND $GENERATE directive").check();
+  await dlg.getByLabel("BIND $GENERATE directive", { exact: true }).fill("invalid-directive");
+  await button(dlg, "Create rule").click();
+  await dlg.locator(".field-error").waitFor();
+  await check(page, "F21 invalid directive error");
+
+  // Main flow: structured BIND range with Auto-link to example.net + Live Preview 5+5 on both zones.
+  await dlg.getByLabel("Use raw BIND $GENERATE directive").uncheck();
+  await dlg.getByLabel("Start", { exact: true }).fill("1");
+  await dlg.getByLabel("Stop", { exact: true }).fill("254");
+  await dlg.getByLabel("Owner template (LHS)", { exact: true }).fill("$");
+  await dlg.getByLabel("RDATA template (RHS)", { exact: true }).fill(`host-$.${zone}.`);
+  await dlg.getByLabel("Auto-link forward/reverse zone").check();
+  await dlg.getByLabel("Linked zone", { exact: true }).selectOption(zone);
+  await button(dlg, "Preview samples").click();
+  await dlg.getByText(/254 entries/).waitFor();
+  await dlg.getByRole("table", { name: `Primary zone (${revZone})` }).waitFor();
+  await dlg.getByRole("table", { name: `Paired zone (${zone})` }).waitFor();
+  await check(page, "F21 live preview 5+5 both sides");
+
+  await button(dlg, "Create rule").click();
+  await page.getByText("$GENERATE rule created (254 entries).").waitFor();
+  await page.getByText(/\$GENERATE 1-254 \$ 3600 IN PTR host-\$\.example\.net\./).waitFor();
+  await check(page, "F21 rule created");
+
+  // Verify inherited paired rule on example.net.
+  await rest(page);
+  await goTo(page, `/zones/${zone}/generate`, `${zone} Generate ($GENERATE)`);
+  await page.getByText("Inherited pair").waitFor();
+  await page.getByRole("link", { name: revZone, exact: true }).waitFor();
+  await check(page, "F21 inherited paired rule on forward zone");
+
+  // Return to reverse zone: real 412 conflict on PUT /generate/{id}, recovered with Read what is there now.
+  await rest(page);
+  await goTo(page, `/zones/${revZone}/generate`, `${revZone} Generate ($GENERATE)`);
+  const { items: genItems } = await ask("GET", `/zones/${revZone}/generate`);
+  const rule = genItems[0];
+  await button(page, `Edit generate rule ${rule.id}`).click();
+  const editDlg = dialogOf(page, `Edit $GENERATE rule ${rule.id}`);
+  await editDlg.getByLabel("Comment", { exact: true }).fill("Updated by browser");
+  await ask(
+    "PUT",
+    `/zones/${revZone}/generate/${rule.id}`,
+    {
+      mode: "range",
+      start: 1,
+      stop: 254,
+      step: 1,
+      lhs: "$",
+      ttl: 3600,
+      type: "PTR",
+      rhs: `host-$.${zone}.`,
+      linked_pair: true,
+      linked_zone: zone,
+      priority: 5,
+      comment: "Concurrent edit",
+    },
+    rule.version,
+  );
+  await button(editDlg, "Save rule").click();
+  await editDlg.getByText("Could not save the rule").waitFor();
+  await editDlg.getByText("Current directive").waitFor();
+  await check(page, "F21 real 412 edit conflict");
+  await button(editDlg, "Read what is there now").click();
+  await button(editDlg, "Save rule").click();
+  await page.getByText("$GENERATE rule saved.").waitFor();
+
+  // Quick simulator -> 1-click Create explicit override -> RecordsPage banner + override save -> re-test.
+  await rest(page);
+  await page.getByLabel("IP address or FQDN", { exact: true }).fill("198.18.0.42");
+  await button(page, "Test").click();
+  const sim = page.getByRole("region", { name: "Simulation result" });
+  await sim.getByText("$GENERATE").first().waitFor();
+  await sim.getByText(`host-42.${zone}.`).first().waitFor();
+  await sim.getByText("Paired zone:").waitFor();
+  await check(page, "F21 simulator synthesized result");
+
+  await button(sim, "Create explicit override").click();
+  const recDlg = dialogOf(page, "Override 42 PTR locally");
+  await recDlg.getByLabel("Name", { exact: true }).fill(`mail.${zone}.`);
+  await button(recDlg, "Add to pending changes").click();
+  await button(page, "Save changes").click();
+  await page.getByText("1 change saved.").waitFor();
+  await page.getByText("1 dynamic $GENERATE rule is active").waitFor();
+  await check(page, "F21 compact banner on RecordsPage");
+
+  await page.getByRole("link", { name: "Manage $GENERATE rules" }).click();
+  await page
+    .getByRole("heading", { level: 1, name: `${revZone} Generate ($GENERATE)`, exact: true })
+    .waitFor();
+  await settle(page);
+  await page.getByLabel("IP address or FQDN", { exact: true }).fill("198.18.0.42");
+  await button(page, "Test").click();
+  await page
+    .getByRole("region", { name: "Simulation result" })
+    .getByText("Explicit override")
+    .waitFor();
+  await check(page, "F21 simulator explicit override");
+
+  // Clean up test rule so subsequent flows start clean.
+  await button(page, `Delete generate rule ${rule.id}`).click();
+  await button(dialogOf(page, "Delete $GENERATE rule"), "Delete rule").click();
+  await page.getByText("$GENERATE rule deleted.").waitFor();
+}
+
 /** Runs the whole flow in a server of its own. */
 export async function realFlow(browser, prepared, theme, width) {
   const label = `real server (${theme}, ${width}px)`;
@@ -1819,6 +1937,7 @@ export async function realFlow(browser, prepared, theme, width) {
     await recordGroupsFlow(admin);
     await tenantsRealFlow(admin);
     await keysRealFlow(admin);
+    await generateRealFlow(admin);
     await serversFlow(admin);
     await historyAndRestore(admin);
     await logsAndQueryLoggingFlow(admin);

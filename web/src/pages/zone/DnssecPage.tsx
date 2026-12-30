@@ -21,6 +21,7 @@ import {
   PrivateStatusBadge,
 } from "../keys/DnssecKeyDialogs";
 import { useZone } from "./context";
+import { GenerateWarningsNotice } from "./GeneratePage";
 
 const steps = [
   "The new key is published, and the zone is signed by both keys.",
@@ -146,9 +147,28 @@ export function DnssecPage() {
           question !== undefined &&
           canManageDnssec &&
           (isPrimary || (state.state !== "unsigned" && cleanupActions.has(question.action)));
+        const dynamicDnssecWarnings = (zone.generate_warnings ?? []).filter(
+          (w) => w.code === "generate_dnssec_rsa" || w.code === "generate_dnssec_nsec3_white_lies",
+        );
+        const hasDynamicSynthesis =
+          Boolean(zone.auto_ptr?.enabled) || (zone.generate_rule_count ?? 0) > 0;
         return (
           <div className="stack-wide">
             <StateNotice state={state} kind={zone.kind} />
+            {isPrimary && hasDynamicSynthesis && (
+              <Notice tone="info" title="Dynamic synthesis with on-the-fly DNSSEC (RFC 4470)">
+                <p>
+                  This zone uses dynamic <code>$GENERATE</code> rules or <code>Auto-PTR</code>. When
+                  DNSSEC is active, explicit records stay pre-signed while synthesized answers are
+                  signed on the fly and negative responses use RFC 4470 minimally covering NSEC
+                  (White Lies). ECDSA P-256 (13) or Ed25519 (15) is recommended over RSA.
+                </p>
+              </Notice>
+            )}
+            <GenerateWarningsNotice
+              warnings={dynamicDnssecWarnings}
+              title="Dynamic DNSSEC warnings"
+            />
             {state.warnings.length > 0 && (
               <Notice tone="warning" title={state.warnings.length === 1 ? "Warning" : "Warnings"}>
                 {state.warnings.map((warning, i) => (
