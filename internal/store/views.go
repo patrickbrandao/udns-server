@@ -335,6 +335,7 @@ type ServedSnapshot struct {
 	secondaryStatus map[dns.Name]SecondaryStatus
 	autoPTR         map[dns.Name]*dns.AutoPTR
 	weighted        map[*dns.Zone]map[SetID]*dns.WeightedPool
+	generate        map[zoneViewID]*CompiledGenerateSet
 }
 
 // CatalogZone returns the served Catalog Producer zone matching name exactly, or nil.
@@ -425,13 +426,46 @@ func (s ServedSnapshot) SecondaryStatusFor(qname dns.Name) (zone dns.Name, st Se
 	}
 }
 
-// AutoPTR returns the pre-compiled AutoPTR synthesizer for an unsigned reverse zone, or nil.
-// Zero allocations.
+// AutoPTR returns the pre-compiled AutoPTR synthesizer for a reverse zone (including DNSSEC-enabled
+// zones under D-0072), or nil. Zero allocations.
 func (s ServedSnapshot) AutoPTR(zone dns.Name) *dns.AutoPTR {
 	if len(s.autoPTR) == 0 {
 		return nil
 	}
 	return s.autoPTR[zone.Lower()]
+}
+
+// LookupGenerate returns the immutable pre-compiled $GENERATE rule set (own rules sorted by
+// (Priority, ID) followed by active inherited paired rules) for (zone, view), or nil if none
+// are active. Lock-free and zero-allocation on the hot path (specs/023, D-0072).
+func (s ServedSnapshot) LookupGenerate(zone dns.Name, view string) *CompiledGenerateSet {
+	if len(s.generate) == 0 {
+		return nil
+	}
+	return s.generate[zoneViewID{zone: zone.Lower(), view: view}]
+}
+
+// ZoneForView returns the served *dns.Zone for exact (zone, view) in this atomic snapshot,
+// or nil if the zone or named view does not exist or is not served (e.g. disabled or secondary
+// pending). Used by internal/server to evaluate suppress_paired_override in O(log N) directly
+// against the paired zone's immutable tree in the same atomic snapshot with zero allocations.
+func (s ServedSnapshot) ZoneForView(zone dns.Name, view string) *dns.Zone {
+	if view == "" {
+		if s.Zones == nil {
+			return nil
+		}
+		z := s.Zones.Find(zone, dns.TypeSOA)
+		if z == nil || !z.Name().Equal(zone) {
+			return nil
+		}
+		return z
+	}
+	for _, vr := range s.Views(zone) {
+		if vr.Name == view {
+			return vr.Zone
+		}
+	}
+	return nil
 }
 
 // WeightedMap returns the pre-compiled weighted round-robin pools for served zone z, or nil.
@@ -469,6 +503,7 @@ func (s *Store) ServedSnapshot() ServedSnapshot {
 		secondaryStatus: c.secondaryStatus,
 		autoPTR:         c.autoPTR,
 		weighted:        c.weighted,
+		generate:        c.generate,
 	}
 }
 
@@ -498,44 +533,55 @@ func (s *Store) HasCountryViews() bool {
 
 // ViewInfo describes an active named view of a zone.
 type ViewInfo struct {
-	Zone          dns.Name
-	View          string
-	Version       Version
-	Newest        Version
-	Floor         Version
-	Priority      int
-	Networks      []string
-	Countries     []string
-	Private       bool
-	RecordGroups  []string
-	GroupWarnings []dns.CompositionWarning
+	Zone                     dns.Name
+	View                     string
+	Version                  Version
+	Newest                   Version
+	Floor                    Version
+	Priority                 int
+	Networks                 []string
+	Countries                []string
+	Private                  bool
+	RecordGroups             []string
+	GroupWarnings            []dns.CompositionWarning
+	GenerateWarnings         []GenerateWarning
+	GenerateRulesCount       int
+	PairedGenerateRulesCount int
 	// Sets is the number of overridden RRsets stored in this view (active + inactive),
 	// and Inactive is how many of those overridden RRsets are not active.
 	Sets     int
 	Inactive int
 }
 
-func (c *zoneCopy) viewInfo(zone dns.Name, view string) ViewInfo {
+func (c *zoneCopy) viewInfo(copies *zoneCopies, zone dns.Name, view string) ViewInfo {
 	inactive := 0
 	for j := range c.marked {
 		if !c.marked[j].active {
 			inactive++
 		}
 	}
+	zk := ZoneViewKey(zone, view)
+	pairedCount := 0
+	if copies != nil && copies.generate != nil {
+		pairedCount = copies.generate[zoneViewID{zone: zone.Lower(), view: view}].PairedCount()
+	}
 	return ViewInfo{
-		Zone:          zone,
-		View:          view,
-		Version:       c.head.version,
-		Newest:        c.head.newest,
-		Floor:         c.head.floor,
-		Priority:      c.viewData.Priority,
-		Networks:      slices.Clone(c.viewData.Networks),
-		Countries:     slices.Clone(c.viewData.Countries),
-		Private:       c.viewData.Private,
-		RecordGroups:  slices.Clone(c.viewData.RecordGroups),
-		GroupWarnings: slices.Clone(c.groupWarnings),
-		Sets:          len(c.ownSets) + len(c.disabled) + inactive,
-		Inactive:      inactive,
+		Zone:                     zone,
+		View:                     view,
+		Version:                  c.head.version,
+		Newest:                   c.head.newest,
+		Floor:                    c.head.floor,
+		Priority:                 c.viewData.Priority,
+		Networks:                 slices.Clone(c.viewData.Networks),
+		Countries:                slices.Clone(c.viewData.Countries),
+		Private:                  c.viewData.Private,
+		RecordGroups:             slices.Clone(c.viewData.RecordGroups),
+		GroupWarnings:            slices.Clone(c.groupWarnings),
+		GenerateWarnings:         zoneGenerateWarnings(copies, zk, c, dns.DefaultGenerateMaxExpand),
+		GenerateRulesCount:       len(c.ownGenerate),
+		PairedGenerateRulesCount: pairedCount,
+		Sets:                     len(c.ownSets) + len(c.disabled) + inactive,
+		Inactive:                 inactive,
 	}
 }
 
@@ -558,7 +604,7 @@ func (s *Store) ViewInfo(zone dns.Name, view string) (ViewInfo, bool) {
 	if vc == nil {
 		return ViewInfo{}, false
 	}
-	return vc.viewInfo(lower, view), true
+	return vc.viewInfo(c, lower, view), true
 }
 
 // ListViews returns all active named views of zone, ordered by (Priority ASC, View ASC).
@@ -592,7 +638,7 @@ func (s *Store) ListViews(ctx context.Context, zone dns.Name) ([]ViewInfo, error
 	out := make([]ViewInfo, 0, len(names))
 	for _, vn := range names {
 		if vc := c.zones[Key{Kind: KindZone, Zone: lower, View: vn}]; vc != nil {
-			out = append(out, vc.viewInfo(lower, vn))
+			out = append(out, vc.viewInfo(c, lower, vn))
 		}
 	}
 	slices.SortFunc(out, func(a, b ViewInfo) int {

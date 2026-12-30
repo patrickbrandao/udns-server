@@ -17,8 +17,8 @@ func TestMultitenancyRollingUpgradeFailClosedV2ToV3(t *testing.T) {
 	nodeA := startTestNode(t, nodeConfig{
 		name:        "node-a-v16",
 		newGroup:    true,
-		protocolMin: PreviousProtocolVersion, // 2
-		protocolMax: ProtocolVersion,         // 3
+		protocolMin: 2,
+		protocolMax: 3,
 		software:    "0.16.0-test",
 	})
 	nodeBDir := t.TempDir()
@@ -27,7 +27,7 @@ func TestMultitenancyRollingUpgradeFailClosedV2ToV3(t *testing.T) {
 		dir:         nodeBDir,
 		peers:       []string{nodeA.engine.Addr()},
 		protocolMin: 1,
-		protocolMax: PreviousProtocolVersion, // 2 (simulating v0.15.0)
+		protocolMax: 2, // simulating v0.15.0
 		software:    "0.15.0-test",
 	})
 	waitAllSynchronized(t, 10*time.Second, nodeA, nodeB)
@@ -151,8 +151,8 @@ func TestMultitenancyRollingUpgradeFailClosedV2ToV3(t *testing.T) {
 		name:        "node-b-v16",
 		dir:         nodeBDir,
 		peers:       []string{nodeA.engine.Addr()},
-		protocolMin: PreviousProtocolVersion, // 2
-		protocolMax: ProtocolVersion,         // 3
+		protocolMin: 2,
+		protocolMax: 3,
 		software:    "0.16.0-test",
 	})
 	waitAllSynchronized(t, 10*time.Second, nodeA, nodeBUpgraded)
@@ -195,8 +195,8 @@ func TestMultitenancySnapshotFilteringForV2JoiningPeerAndUpgrade(t *testing.T) {
 	nodeA := startTestNode(t, nodeConfig{
 		name:        "node-a-v16",
 		newGroup:    true,
-		protocolMin: PreviousProtocolVersion,
-		protocolMax: ProtocolVersion,
+		protocolMin: 2,
+		protocolMax: 3,
 		software:    "0.16.0-test",
 	})
 	z := mustName(t, "snap.example.")
@@ -253,7 +253,7 @@ func TestMultitenancySnapshotFilteringForV2JoiningPeerAndUpgrade(t *testing.T) {
 		dir:         nodeCDir,
 		peers:       []string{nodeA.engine.Addr()},
 		protocolMin: 1,
-		protocolMax: PreviousProtocolVersion,
+		protocolMax: 2,
 		software:    "0.15.0-test",
 	})
 	waitFor(t, 10*time.Second, "nodeC completes filtered snapshot and nodeA emits WarningIncompatibleVersion", func() bool {
@@ -282,8 +282,8 @@ func TestMultitenancySnapshotFilteringForV2JoiningPeerAndUpgrade(t *testing.T) {
 		name:        "node-c-v16",
 		dir:         nodeCDir,
 		peers:       []string{nodeA.engine.Addr()},
-		protocolMin: PreviousProtocolVersion,
-		protocolMax: ProtocolVersion,
+		protocolMin: 2,
+		protocolMax: 3,
 		software:    "0.16.0-test",
 	})
 	waitAllSynchronized(t, 10*time.Second, nodeA, nodeCUpgraded)
@@ -307,8 +307,8 @@ func TestMultitenancyPrunedV3SnapshotDoesNotLoopAndConvergesOnUpgrade(t *testing
 		name:        "node-a-pruned",
 		newGroup:    true,
 		clock:       clk,
-		protocolMin: PreviousProtocolVersion,
-		protocolMax: ProtocolVersion,
+		protocolMin: 2,
+		protocolMax: 3,
 		software:    "0.16.0-test",
 	})
 	nodeA.createZone("pruned.example.")
@@ -337,7 +337,7 @@ func TestMultitenancyPrunedV3SnapshotDoesNotLoopAndConvergesOnUpgrade(t *testing
 		clock:       clk,
 		peers:       []string{nodeA.engine.Addr()},
 		protocolMin: 1,
-		protocolMax: PreviousProtocolVersion,
+		protocolMax: 2,
 		software:    "0.15.0-test",
 	})
 	waitFor(t, 10*time.Second, "nodeD completes filtered snapshot with warning", func() bool {
@@ -360,8 +360,8 @@ func TestMultitenancyPrunedV3SnapshotDoesNotLoopAndConvergesOnUpgrade(t *testing
 		dir:         nodeDDir,
 		clock:       clk,
 		peers:       []string{nodeA.engine.Addr()},
-		protocolMin: PreviousProtocolVersion,
-		protocolMax: ProtocolVersion,
+		protocolMin: 2,
+		protocolMax: 3,
 		software:    "0.16.0-test",
 	})
 	waitAllSynchronized(t, 10*time.Second, nodeA, nodeDUpgraded)
@@ -383,8 +383,8 @@ func TestMultitenancyHeadOfLineV2AfterV3FailClosed(t *testing.T) {
 	nodeA := startTestNode(t, nodeConfig{
 		name:        "node-a-hol",
 		newGroup:    true,
-		protocolMin: PreviousProtocolVersion,
-		protocolMax: ProtocolVersion,
+		protocolMin: 2,
+		protocolMax: 3,
 		software:    "0.16.0-test",
 	})
 	nodeBDir := t.TempDir()
@@ -393,7 +393,7 @@ func TestMultitenancyHeadOfLineV2AfterV3FailClosed(t *testing.T) {
 		dir:         nodeBDir,
 		peers:       []string{nodeA.engine.Addr()},
 		protocolMin: 1,
-		protocolMax: PreviousProtocolVersion,
+		protocolMax: 2,
 		software:    "0.15.0-test",
 	})
 	waitAllSynchronized(t, 10*time.Second, nodeA, nodeB)
@@ -498,8 +498,8 @@ func TestMultitenancyHeadOfLineV2AfterV3FailClosed(t *testing.T) {
 		name:        "node-b-hol-v16",
 		dir:         nodeBDir,
 		peers:       []string{nodeA.engine.Addr()},
-		protocolMin: PreviousProtocolVersion,
-		protocolMax: ProtocolVersion,
+		protocolMin: 2,
+		protocolMax: 3,
 		software:    "0.16.0-test",
 	})
 	waitAllSynchronized(t, 10*time.Second, nodeA, nodeBUpgraded)
@@ -534,8 +534,8 @@ func TestMultitenancyMixedBatchAndPartialPruneFailClosed(t *testing.T) {
 		name:        "node-a-mixed",
 		newGroup:    true,
 		clock:       clk,
-		protocolMin: PreviousProtocolVersion,
-		protocolMax: ProtocolVersion,
+		protocolMin: 2,
+		protocolMax: 3,
 		software:    "0.16.0-test",
 	})
 	oldTenant := store.TenantKey("old-tenant")
@@ -592,7 +592,7 @@ func TestMultitenancyMixedBatchAndPartialPruneFailClosed(t *testing.T) {
 		clock:       clk,
 		peers:       []string{nodeA.engine.Addr()},
 		protocolMin: 1,
-		protocolMax: PreviousProtocolVersion,
+		protocolMax: 2,
 		software:    "0.15.0-test",
 	})
 	waitFor(t, 10*time.Second, "nodeB (v2) receives initial zone and legacy permission", func() bool {
@@ -644,8 +644,8 @@ func TestMultitenancyMixedBatchAndPartialPruneFailClosed(t *testing.T) {
 		dir:         nodeBDir,
 		clock:       clk,
 		peers:       []string{nodeA.engine.Addr()},
-		protocolMin: PreviousProtocolVersion,
-		protocolMax: ProtocolVersion,
+		protocolMin: 2,
+		protocolMax: 3,
 		software:    "0.16.0-test",
 	})
 	waitAllSynchronized(t, 10*time.Second, nodeA, nodeBUpgraded)
@@ -673,8 +673,8 @@ func TestMultitenancyMixedBatchSingleCommitFailClosed(t *testing.T) {
 	nodeA := startTestNode(t, nodeConfig{
 		name:        "node-a-single-mixed",
 		newGroup:    true,
-		protocolMin: PreviousProtocolVersion,
-		protocolMax: ProtocolVersion,
+		protocolMin: 2,
+		protocolMax: 3,
 		software:    "0.16.0-test",
 	})
 	nodeBDir := t.TempDir()
@@ -683,7 +683,7 @@ func TestMultitenancyMixedBatchSingleCommitFailClosed(t *testing.T) {
 		dir:         nodeBDir,
 		peers:       []string{nodeA.engine.Addr()},
 		protocolMin: 1,
-		protocolMax: PreviousProtocolVersion,
+		protocolMax: 2,
 		software:    "0.15.0-test",
 	})
 	waitAllSynchronized(t, 10*time.Second, nodeA, nodeB)
@@ -744,8 +744,8 @@ func TestMultitenancyMixedBatchSingleCommitFailClosed(t *testing.T) {
 		name:        "node-b-single-mixed-v16",
 		dir:         nodeBDir,
 		peers:       []string{nodeA.engine.Addr()},
-		protocolMin: PreviousProtocolVersion,
-		protocolMax: ProtocolVersion,
+		protocolMin: 2,
+		protocolMax: 3,
 		software:    "0.16.0-test",
 	})
 	waitAllSynchronized(t, 10*time.Second, nodeA, nodeBUpgraded)

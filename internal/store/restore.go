@@ -185,8 +185,9 @@ type restorer struct {
 	Restore
 	out Restoration
 
-	names map[dns.Name][]target
-	count int // of the items of the edit
+	names      map[dns.Name][]target
+	genTargets map[Key]Value
+	count      int // of the items of the edit
 }
 
 // target is what a set is to be.
@@ -212,6 +213,7 @@ func (r *restorer) sized(err error) error {
 
 func (r *restorer) items() ([]EditItem, error) {
 	r.names = map[dns.Name][]target{}
+	r.genTargets = map[Key]Value{}
 	var err error
 	if r.Scope == RestoreInstant {
 		err = r.instant(r.Batch)
@@ -228,6 +230,27 @@ func (r *restorer) items() ([]EditItem, error) {
 			return nil, err
 		}
 		items = append(items, found...)
+	}
+	for k, want := range r.genTargets {
+		cur, err := r.load(k)
+		if err != nil {
+			return nil, err
+		}
+		exists := cur.exists(k)
+		if want.IsZero() {
+			if exists {
+				items = append(items, EditItem{Key: k, Base: cur.version})
+			}
+			continue
+		}
+		if exists && bytes.Equal(want.Data, cur.value) {
+			continue
+		}
+		var base Version
+		if exists {
+			base = cur.version
+		}
+		items = append(items, EditItem{Key: k, Base: base, Value: want})
 	}
 	slices.SortFunc(items, func(a, b EditItem) int { return compareSets(a.Key, b.Key) })
 	slices.SortFunc(r.out.Later, func(a, b LaterChange) int { return compareSets(a.Key, b.Key) })
@@ -272,13 +295,90 @@ func (r *restorer) instant(at Version) error {
 	if err != nil {
 		return err
 	}
-	return r.t.each("SELECT DISTINCT kind, account, id FROM change WHERE zone = ? AND view = ? AND version > ? AND kind <> 'rrset'",
+	// Restore KindGenerateRule items belonging to (Zone, View) as they were at version at (specs/023).
+	pastGen, err := generateRulesAt(r.t, r.Zone, at)
+	if err != nil {
+		return err
+	}
+	genThere := make(map[Key]struct{}, len(pastGen))
+	for _, gr := range pastGen {
+		genThere[gr.Key] = struct{}{}
+		r.genTargets[gr.Key] = gr.Value
+	}
+	if err := r.t.each(
+		"SELECT id FROM item WHERE kind = 'generate-rule' AND zone = ? AND view = ? AND account = '' AND value IS NOT NULL",
+		[]any{nameKey(r.Zone.Zone), r.Zone.View},
+		func(scan func(...any) error) error {
+			var id string
+			if err := scan(&id); err != nil {
+				return err
+			}
+			k := GenerateRuleKey(r.Zone.Zone, r.Zone.View, id)
+			if _, ok := genThere[k]; !ok {
+				r.genTargets[k] = Value{}
+			}
+			return nil
+		},
+	); err != nil {
+		return err
+	}
+	return r.t.each("SELECT DISTINCT kind, account, id FROM change WHERE zone = ? AND view = ? AND version > ? AND kind NOT IN ('rrset', 'generate-rule')",
 		[]any{nameKey(r.Zone.Zone), r.Zone.View, at.bytes()}, func(scan func(...any) error) error {
 			k := Key{Zone: r.Zone.Zone, View: r.Zone.View}
 			err := scan(&k.Kind, &k.Account, &k.ID)
 			r.leave(k, ErrNotRestorable)
 			return err
 		})
+}
+
+func generateRulesAt(t *txn, zone Key, at Version) ([]Item, error) {
+	name := nameKey(zone.Zone)
+	var minFloor Version
+	if zone.View != "" {
+		defData, defCreated, defFloor, err := zoneStateAt(t, name, "", at, Version{})
+		if err != nil {
+			return nil, err
+		}
+		if defData == nil || defCreated.Less(defFloor) {
+			return nil, nil
+		}
+		minFloor = defFloor
+	}
+	data, created, floor, err := zoneStateAt(t, name, zone.View, at, minFloor)
+	if err != nil {
+		return nil, err
+	}
+	if data == nil || created.Less(floor) {
+		return nil, nil
+	}
+	var out []Item
+	err = t.each(`
+		WITH past (id, version, value, zone_created) AS (
+			SELECT id, version, value, zone_created FROM item WHERE kind = 'generate-rule' AND zone = ?1 AND view = ?2
+			UNION ALL SELECT id, version, value, zone_created FROM change WHERE kind = 'generate-rule' AND zone = ?1 AND view = ?2
+			UNION ALL SELECT id, previous_version, previous, min(previous_version, zone_created) FROM change
+				WHERE kind = 'generate-rule' AND zone = ?1 AND view = ?2
+		)
+		SELECT id, max(version), value FROM past WHERE version <= ?3 AND zone_created >= ?4
+		GROUP BY id ORDER BY id`,
+		[]any{name, zone.View, at.bytes(), floor.bytes()},
+		func(scan func(...any) error) error {
+			var id string
+			var ver Version
+			var b []byte
+			if err := scan(&id, &ver, &b); err != nil || b == nil {
+				return err
+			}
+			out = append(out, Item{
+				Key:     GenerateRuleKey(zone.Zone, zone.View, id),
+				Version: ver,
+				Value:   Value{Data: b},
+				Active:  true,
+			})
+			return nil
+		},
+	)
+	return out, err
 }
 
 // was returns the target of a set that was in the zone.
@@ -307,6 +407,16 @@ func (r *restorer) batch() error {
 		switch {
 		case r.Scope == RestoreSet && (c.Key.Kind != KindRRset || c.Key.Name != r.Name || c.Key.Type != r.Type):
 			continue
+		case c.Key.Kind == KindGenerateRule:
+			if err := r.later(c.Key); err != nil {
+				return err
+			}
+			if r.After {
+				r.genTargets[c.Key] = c.Value
+			} else {
+				r.genTargets[c.Key] = c.Previous
+			}
+			continue
 		case c.Key.Kind != KindRRset:
 			r.leave(c.Key, ErrNotRestorable)
 			continue
@@ -316,7 +426,7 @@ func (r *restorer) batch() error {
 		}
 		byName[c.Key.Name] = append(byName[c.Key.Name], c)
 	}
-	if len(byName) == 0 && len(r.out.NotRestored) == 0 {
+	if len(byName) == 0 && len(r.genTargets) == 0 && len(r.out.NotRestored) == 0 {
 		return fmt.Errorf("batch %s in %s: %w", r.Batch, r.Zone, ErrNotFound)
 	}
 	for name, changes := range byName {

@@ -273,7 +273,7 @@ func (s *Store) prepare(b Batch, edit bool) ([]preparedChange, error) {
 			}
 		}
 		if !ownerDeleted && p.Key.View != "" && ops[ZoneKey(p.Key.Zone)] == OpDelete {
-			if p.Key.Kind == KindRRset || (p.Key.Kind == KindZone && p.Op != OpDelete) {
+			if p.Key.Kind == KindRRset || p.Key.Kind == KindGenerateRule || (p.Key.Kind == KindZone && p.Op != OpDelete) {
 				ownerDeleted = true
 			}
 		}
@@ -347,7 +347,7 @@ func (s *Store) prepareChange(p *preparedChange, version Version, edit bool) (fi
 		!p.Seen.IsZero() && (p.Op != OpDelete || (p.Key.Kind != KindZone && p.Key.Kind != KindRecordGroup)) {
 		return "", ErrHeader
 	}
-	if edit && p.Key.View != "" && p.Key.Kind != KindZone && p.Key.Kind != KindRRset {
+	if edit && p.Key.View != "" && p.Key.Kind != KindZone && p.Key.Kind != KindRRset && p.Key.Kind != KindGenerateRule {
 		return "view", ErrKeyFields
 	}
 	if edit && p.Op == OpDelete && p.Key.Kind == KindRRset && p.Key.View == "" && p.Key.Name.Equal(p.Key.Zone) &&

@@ -1190,7 +1190,7 @@ func formatHeldV3Detail(id store.ServerID, peerName string) string {
 	if label == "" {
 		label = id.String()
 	}
-	return fmt.Sprintf("Peer %s is running an older protocol version; multi-tenant permission and tenant batches are held back (fail-closed) until it is upgraded.", label)
+	return fmt.Sprintf("Peer %s is running an older protocol version; higher-version sync batches (such as multi-tenant or $GENERATE rules) are held back until it is upgraded.", label)
 }
 
 func (e *Engine) setPeerHeldV3(peerID store.ServerID, held bool) {
@@ -1208,7 +1208,7 @@ func (e *Engine) setPeerHeldV3(peerID store.ServerID, held bool) {
 	}
 	e.mu.Unlock()
 	if warnLabel != "" {
-		e.logWarn("withholding multi-tenant sync batches from peer on older protocol version until upgrade",
+		e.logWarn("withholding higher-version sync batches from peer on older protocol version until upgrade",
 			ulog.String("peer_id", peerID.String()),
 			ulog.String("peer", warnLabel),
 		)

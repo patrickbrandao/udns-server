@@ -422,14 +422,17 @@ type ZoneInfo struct {
 	// CatalogMembers and CatalogCOO hold RFC 9432 v2 Producer metadata when Kind == ZoneKindCatalog.
 	CatalogMembers []CatalogMember
 	CatalogCOO     string
-	// Disabled, AliasOf, Template, AutoPTR, RecordGroups, GroupWarnings, and TenantID hold F10/F11/F18/F19 synchronized zone metadata.
-	Disabled      bool
-	AliasOf       string
-	Template      string
-	AutoPTR       *AutoPTRConfig
-	RecordGroups  []string
-	GroupWarnings []dns.CompositionWarning
-	TenantID      string
+	// Disabled, AliasOf, Template, AutoPTR, RecordGroups, GroupWarnings, GenerateWarnings, and TenantID hold F10/F11/F18/F19/F21 synchronized zone metadata.
+	Disabled                 bool
+	AliasOf                  string
+	Template                 string
+	AutoPTR                  *AutoPTRConfig
+	RecordGroups             []string
+	GroupWarnings            []dns.CompositionWarning
+	GenerateWarnings         []GenerateWarning
+	GenerateRulesCount       int
+	PairedGenerateRulesCount int
+	TenantID                 string
 
 	copy *zoneCopy
 }
@@ -453,7 +456,7 @@ func cloneRRsetMeta(m RRsetMeta) RRsetMeta {
 	return m
 }
 
-func (c *zoneCopy) info(zone dns.Name, now time.Time) ZoneInfo {
+func (c *zoneCopy) info(copies *zoneCopies, zk Key, now time.Time) ZoneInfo {
 	qlEnabled, qlUntil := c.head.queryLogAt(now)
 	zd := ParseZoneData([]byte(c.head.rawValue))
 	serial := c.serial
@@ -464,30 +467,37 @@ func (c *zoneCopy) info(zone dns.Name, now time.Time) ZoneInfo {
 	if dnssecState == "" {
 		dnssecState = DNSSECUnsigned
 	}
+	pairedCount := 0
+	if copies != nil && copies.generate != nil {
+		pairedCount = copies.generate[zoneViewID{zone: zk.Zone.Lower(), view: zk.View}].PairedCount()
+	}
 	i := ZoneInfo{
-		Zone:            zone,
-		Version:         c.head.version,
-		Newest:          c.head.newest,
-		Floor:           c.head.floor,
-		DNSSEC:          dnssecState,
-		QueryLogEnabled: qlEnabled,
-		QueryLogUntil:   qlUntil,
-		ECSEnabled:      c.head.ecsEnabled,
-		ConfineToZone:   zd.ConfineToZone,
-		ReportChannel:   zd.ReportChannel,
-		Kind:            NormalizeZoneKind(c.head.kind),
-		Serial:          serial,
-		Transfer:        zd.Transfer,
-		CatalogMembers:  zd.CatalogMembers,
-		CatalogCOO:      zd.CatalogCOO,
-		Disabled:        c.head.disabled,
-		AliasOf:         zd.AliasOf,
-		Template:        zd.Template,
-		AutoPTR:         cloneAutoPTRConfig(zd.AutoPTR),
-		RecordGroups:    slices.Clone(c.recordGroups),
-		GroupWarnings:   slices.Clone(c.groupWarnings),
-		TenantID:        zd.TenantID,
-		copy:            c,
+		Zone:                     zk.Zone.Lower(),
+		Version:                  c.head.version,
+		Newest:                   c.head.newest,
+		Floor:                    c.head.floor,
+		DNSSEC:                   dnssecState,
+		QueryLogEnabled:          qlEnabled,
+		QueryLogUntil:            qlUntil,
+		ECSEnabled:               c.head.ecsEnabled,
+		ConfineToZone:            zd.ConfineToZone,
+		ReportChannel:            zd.ReportChannel,
+		Kind:                     NormalizeZoneKind(c.head.kind),
+		Serial:                   serial,
+		Transfer:                 zd.Transfer,
+		CatalogMembers:           zd.CatalogMembers,
+		CatalogCOO:               zd.CatalogCOO,
+		Disabled:                 c.head.disabled,
+		AliasOf:                  zd.AliasOf,
+		Template:                 zd.Template,
+		AutoPTR:                  cloneAutoPTRConfig(zd.AutoPTR),
+		RecordGroups:             slices.Clone(c.recordGroups),
+		GroupWarnings:            slices.Clone(c.groupWarnings),
+		GenerateWarnings:         zoneGenerateWarnings(copies, zk, c, dns.DefaultGenerateMaxExpand),
+		GenerateRulesCount:       len(c.ownGenerate),
+		PairedGenerateRulesCount: pairedCount,
+		TenantID:                 zd.TenantID,
+		copy:                     c,
 	}
 	i.Sets, i.Inactive = c.ownRRsetCounts()
 	return i
@@ -577,11 +587,13 @@ func (s *Store) TenantResourceCounts(tenantSlug string) (zones, rrsets, groups i
 
 // ZoneInfo returns a zone, and whether it exists. It does not read the database.
 func (s *Store) ZoneInfo(zone Key) (ZoneInfo, bool) {
-	c := s.copies.Load().zones[zone.normalized()]
+	copies := s.copies.Load()
+	zk := zone.normalized()
+	c := copies.zones[zk]
 	if c == nil {
 		return ZoneInfo{}, false
 	}
-	return c.info(zone.Zone.Lower(), s.now()), true
+	return c.info(copies, zk, s.now()), true
 }
 
 // ZoneQueryLogActive reports whether synchronized per-zone query logging is currently active
@@ -599,10 +611,11 @@ func (s *Store) ZoneQueryLogActive(zone dns.Name) bool {
 // database.
 func (s *Store) ZoneInfos() []ZoneInfo {
 	now := s.now()
+	copies := s.copies.Load()
 	var out []ZoneInfo
-	for k, c := range s.copies.Load().zones {
+	for k, c := range copies.zones {
 		if k.View == "" {
-			out = append(out, c.info(k.Zone, now))
+			out = append(out, c.info(copies, k, now))
 		}
 	}
 	slices.SortFunc(out, func(a, b ZoneInfo) int { return a.Zone.Compare(b.Zone) })

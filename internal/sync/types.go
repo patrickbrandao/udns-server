@@ -15,9 +15,12 @@ const (
 
 	// ProtocolVersion is the current synchronization wire protocol version.
 	// Each release speaks ProtocolVersion and PreviousProtocolVersion (specs/008, D-0034).
-	ProtocolVersion = 3
+	ProtocolVersion = 4
 	// PreviousProtocolVersion is the previous minor release wire protocol version.
-	PreviousProtocolVersion = 2
+	PreviousProtocolVersion = 3
+	// MinProtocolVersion is the oldest wire protocol version still negotiated by default,
+	// preserving compatibility with both v0.17.0 (v3) and the v0.15.0 (v2) rolling-upgrade suite.
+	MinProtocolVersion = 2
 )
 
 // State is the synchronization state of a server, matching SyncState in openapi.yaml
@@ -227,7 +230,7 @@ func (o *Options) withDefaults() Options {
 		out.DeferredRetry = defaultDeferredRetry
 	}
 	if out.ProtocolMin <= 0 {
-		out.ProtocolMin = PreviousProtocolVersion
+		out.ProtocolMin = MinProtocolVersion
 	}
 	if out.ProtocolMax <= 0 {
 		out.ProtocolMax = ProtocolVersion

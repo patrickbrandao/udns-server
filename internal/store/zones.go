@@ -21,20 +21,22 @@ import (
 
 // zoneCopies has every zone that exists, of every view, plus all Record Groups and their reverse index.
 type zoneCopies struct {
-	zones           map[Key]*zoneCopy
-	groups          map[string]*recordGroupCopy               // group name -> immutable record group copy (specs/021)
-	groupDeps       map[string][]Key                          // group name -> sorted distinct zone/view Keys referencing this group
-	served          *dns.Zones                                // the ones of the default view
-	catalogs        map[dns.Name]*dns.Zone                    // lower-case zone name -> served producer catalog zone (RFC 9432 §4/§7)
-	views           map[dns.Name][]ViewRule                   // lower-case zone name -> active named views sorted by (Priority ASC, Name ASC)
-	allViews        map[dns.Name][]string                     // lower-case zone name -> all named view names in zones (including disabled zones and invalid views)
-	ecsZones        map[dns.Name]bool                         // lower-case zone name -> true when ecs_enabled=true (D-0060)
-	confineZones    map[dns.Name]bool                         // lower-case zone name -> per-zone confine_to_zone override (F16, D-0063)
-	reportChannels  map[dns.Name]dns.Name                     // lower-case zone name -> per-zone RFC 9567 agent domain override (root=disabled, F16)
-	secondaryStatus map[dns.Name]SecondaryStatus              // lower-case zone name -> operational state for secondary zones (D-0062)
-	autoPTR         map[dns.Name]*dns.AutoPTR                 // lower-case zone name -> pre-compiled AutoPTR for unsigned reverse zones (F11)
-	weighted        map[*dns.Zone]map[SetID]*dns.WeightedPool // served *dns.Zone -> pre-compiled weighted pools (F11)
-	hasCountryViews bool
+	zones                map[Key]*zoneCopy
+	groups               map[string]*recordGroupCopy               // group name -> immutable record group copy (specs/021)
+	groupDeps            map[string][]Key                          // group name -> sorted distinct zone/view Keys referencing this group
+	served               *dns.Zones                                // the ones of the default view
+	catalogs             map[dns.Name]*dns.Zone                    // lower-case zone name -> served producer catalog zone (RFC 9432 §4/§7)
+	views                map[dns.Name][]ViewRule                   // lower-case zone name -> active named views sorted by (Priority ASC, Name ASC)
+	allViews             map[dns.Name][]string                     // lower-case zone name -> all named view names in zones (including disabled zones and invalid views)
+	ecsZones             map[dns.Name]bool                         // lower-case zone name -> true when ecs_enabled=true (D-0060)
+	confineZones         map[dns.Name]bool                         // lower-case zone name -> per-zone confine_to_zone override (F16, D-0063)
+	reportChannels       map[dns.Name]dns.Name                     // lower-case zone name -> per-zone RFC 9567 agent domain override (root=disabled, F16)
+	secondaryStatus      map[dns.Name]SecondaryStatus              // lower-case zone name -> operational state for secondary zones (D-0062)
+	autoPTR              map[dns.Name]*dns.AutoPTR                 // lower-case zone name -> pre-compiled AutoPTR (F11, D-0072: also allowed with DNSSEC)
+	weighted             map[*dns.Zone]map[SetID]*dns.WeightedPool // served *dns.Zone -> pre-compiled weighted pools (F11)
+	generate             map[zoneViewID]*CompiledGenerateSet       // (zone, view) -> pre-compiled own + paired $GENERATE rules (F21, D-0072)
+	generatePairWarnings map[Key]string                            // KindGenerateRule key -> suspended paired target warning (F21)
+	hasCountryViews      bool
 }
 
 type recordGroupRRset struct {
@@ -80,14 +82,16 @@ type zoneCopy struct {
 	disabled []SetID // active RRsets disabled via F10 RRsetMeta (excluded from zone/DNS/DNSSEC/AXFR)
 	head     zoneHead
 
-	// F11/F18 pre-compiled routing and dependency metadata.
-	autoPTR       *dns.AutoPTR
-	weighted      map[SetID]*dns.WeightedPool
-	aliasOf       dns.Name
-	templateOf    dns.Name
-	recordGroups  []string
-	groupWarnings []dns.CompositionWarning
-	hasOwnSets    bool // true for AliasOf/Template/RecordGroups zones whose ownSets track SQLite-persisted active sets
+	// F11/F18/F21 pre-compiled routing, $GENERATE, and dependency metadata.
+	autoPTR           *dns.AutoPTR
+	ownGenerate       []storedGenerateRule // own KindGenerateRule items sorted by (Priority, ID)
+	hasPairedGenerate bool                 // true when >= 1 active paired $GENERATE rule targets this (zone, view)
+	weighted          map[SetID]*dns.WeightedPool
+	aliasOf           dns.Name
+	templateOf        dns.Name
+	recordGroups      []string
+	groupWarnings     []dns.CompositionWarning
+	hasOwnSets        bool // true for AliasOf/Template/RecordGroups zones whose ownSets track SQLite-persisted active sets
 
 	// Local secondary zone operational status (only when head.kind.IsSecondary()).
 	secondaryState    string
@@ -100,6 +104,22 @@ type zoneCopy struct {
 	viewValid     bool
 	viewNetworks  []netip.Prefix
 	viewCountries map[string]struct{}
+}
+
+func (c *zoneCopy) hasOwnActiveGenerate() bool {
+	if c == nil {
+		return false
+	}
+	for i := range c.ownGenerate {
+		if !c.ownGenerate[i].rule.Disabled && c.ownGenerate[i].compiled != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *zoneCopy) hasDynamicSynthesis() bool {
+	return c != nil && (c.autoPTR != nil || c.hasOwnActiveGenerate() || c.hasPairedGenerate)
 }
 
 // ZoneProblem is something wrong with a zone, or a warning about it.
@@ -204,7 +224,7 @@ func newZoneCopiesWithGroups(zones map[Key]*zoneCopy, groups map[string]*recordG
 				}
 			case !c.head.disabled && c.served != nil:
 				served = append(served, c.served)
-				if c.autoPTR != nil && len(c.dnssec.Keys) == 0 {
+				if c.autoPTR != nil {
 					if autoPTR == nil {
 						autoPTR = map[dns.Name]*dns.AutoPTR{}
 					}
@@ -281,21 +301,24 @@ func newZoneCopiesWithGroups(zones map[Key]*zoneCopy, groups map[string]*recordG
 	for _, list := range groupDeps {
 		slices.SortFunc(list, compareZones)
 	}
+	genComp := compileAllGenerateSets(zones)
 	return &zoneCopies{
-		zones:           zones,
-		groups:          groups,
-		groupDeps:       groupDeps,
-		served:          dns.NewZones(served),
-		catalogs:        catalogs,
-		views:           views,
-		allViews:        allViews,
-		ecsZones:        ecsZones,
-		confineZones:    confineZones,
-		reportChannels:  reportChannels,
-		secondaryStatus: secStatus,
-		autoPTR:         autoPTR,
-		weighted:        weighted,
-		hasCountryViews: hasCountryViews,
+		zones:                zones,
+		groups:               groups,
+		groupDeps:            groupDeps,
+		served:               dns.NewZones(served),
+		catalogs:             catalogs,
+		views:                views,
+		allViews:             allViews,
+		ecsZones:             ecsZones,
+		confineZones:         confineZones,
+		reportChannels:       reportChannels,
+		secondaryStatus:      secStatus,
+		autoPTR:              autoPTR,
+		weighted:             weighted,
+		generate:             genComp.sets,
+		generatePairWarnings: genComp.pairWarnings,
+		hasCountryViews:      hasCountryViews,
 	}
 }
 
@@ -520,6 +543,10 @@ func (s *Store) loadAllZones(t *txn, warnRejected bool) (map[Key]*zoneCopy, map[
 			s.warnRejected(item.Key, vc, rejected)
 		}
 	}
+	genComp := compileAllGenerateSets(zones)
+	for k, c := range zones {
+		c.hasPairedGenerate = genComp.pairedTarget[k]
+	}
 	return zones, groups, nil
 }
 
@@ -608,7 +635,11 @@ func (s *Store) loadZone(t *txn, zone Item, allZones map[Key]*zoneCopy, allGroup
 			return nil, nil, err
 		}
 		c.weighted = compileWeightedPoolsFromComposed(c.zone, composed.EffectiveWeights)
-		c.autoPTR = compileAutoPTR(zone.Key.Zone, zd.AutoPTR, c.dnssec)
+		c.autoPTR = compileAutoPTR(zone.Key.Zone, zd.AutoPTR)
+		c.ownGenerate, err = loadGenerateRules(t, zone.Key)
+		if err != nil {
+			return nil, nil, err
+		}
 		c.aliasOf = parseOptionalZoneRef(zd.AliasOf)
 		c.templateOf = parseOptionalZoneRef(zd.Template)
 		c.recordGroups = attachedGroups
@@ -638,7 +669,11 @@ func (s *Store) loadZone(t *txn, zone Item, allZones map[Key]*zoneCopy, allGroup
 		return nil, nil, err
 	}
 	c.weighted = compileWeightedPools(c.zone, rrMeta)
-	c.autoPTR = compileAutoPTR(zone.Key.Zone, zd.AutoPTR, c.dnssec)
+	c.autoPTR = compileAutoPTR(zone.Key.Zone, zd.AutoPTR)
+	c.ownGenerate, err = loadGenerateRules(t, zone.Key)
+	if err != nil {
+		return nil, nil, err
+	}
 	c.aliasOf = parseOptionalZoneRef(zd.AliasOf)
 	c.templateOf = parseOptionalZoneRef(zd.Template)
 	return c, rejected, nil
@@ -737,6 +772,11 @@ func (s *Store) loadViewZone(t *txn, viewItem Item, head zoneHead, def *zoneCopy
 		c.head = head
 		c.head.kind = def.head.kind
 		c.dnssec = def.dnssec
+		c.autoPTR = def.autoPTR
+		c.ownGenerate, err = loadGenerateRules(t, viewItem.Key)
+		if err != nil {
+			return nil, nil, err
+		}
 		c.weighted = compileWeightedPoolsFromComposed(c.zone, composed.EffectiveWeights)
 		c.viewData = vd
 		c.viewValid = true
@@ -779,6 +819,11 @@ func (s *Store) loadViewZone(t *txn, viewItem Item, head zoneHead, def *zoneCopy
 	c.head = head
 	c.head.kind = def.head.kind
 	c.dnssec = def.dnssec
+	c.autoPTR = def.autoPTR
+	c.ownGenerate, err = loadGenerateRules(t, viewItem.Key)
+	if err != nil {
+		return nil, nil, err
+	}
 	if len(def.weighted) > 0 {
 		ownSetLookup := make(map[SetID]bool, len(ownSets))
 		for _, id := range ownSets {
@@ -939,6 +984,8 @@ func (r *renewal) copies() *zoneCopies {
 				before.head.reportChannel != after.head.reportChannel ||
 				before.head.rawValue != after.head.rawValue ||
 				before.autoPTR != after.autoPTR ||
+				before.hasPairedGenerate != after.hasPairedGenerate ||
+				!storedGenerateRulesEqual(before.ownGenerate, after.ownGenerate) ||
 				len(before.weighted) > 0 ||
 				len(after.weighted) > 0 {
 				metaChanged = true
@@ -959,20 +1006,22 @@ func (r *renewal) copies() *zoneCopies {
 			}
 		}
 		out := &zoneCopies{
-			zones:           r.zones,
-			groups:          groups,
-			groupDeps:       r.current.groupDeps,
-			served:          r.current.served,
-			catalogs:        r.current.catalogs,
-			views:           r.current.views,
-			allViews:        r.current.allViews,
-			ecsZones:        r.current.ecsZones,
-			confineZones:    r.current.confineZones,
-			reportChannels:  r.current.reportChannels,
-			secondaryStatus: r.current.secondaryStatus,
-			autoPTR:         r.current.autoPTR,
-			weighted:        r.current.weighted,
-			hasCountryViews: r.current.hasCountryViews,
+			zones:                r.zones,
+			groups:               groups,
+			groupDeps:            r.current.groupDeps,
+			served:               r.current.served,
+			catalogs:             r.current.catalogs,
+			views:                r.current.views,
+			allViews:             r.current.allViews,
+			ecsZones:             r.current.ecsZones,
+			confineZones:         r.current.confineZones,
+			reportChannels:       r.current.reportChannels,
+			secondaryStatus:      r.current.secondaryStatus,
+			autoPTR:              r.current.autoPTR,
+			weighted:             r.current.weighted,
+			generate:             r.current.generate,
+			generatePairWarnings: r.current.generatePairWarnings,
+			hasCountryViews:      r.current.hasCountryViews,
 		}
 		if len(served) > 0 {
 			replaced := r.current.served.Replace(served...)
@@ -992,11 +1041,15 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 	current := s.copies.Load()
 	next := &renewal{current: current, zones: maps.Clone(current.zones), groups: maps.Clone(current.groups)}
 	changedSets := map[Key][]Key{} // of each zone
+	changedGenerate := map[Key]bool{}
 	touchedGroups := map[string]struct{}{}
 	for _, k := range a.changed {
-		if k.Kind == KindRRset {
+		switch {
+		case k.Kind == KindRRset:
 			changedSets[k.zoneKey()] = append(changedSets[k.zoneKey()], k)
-		} else if kinds[k.Kind].groupContent {
+		case k.Kind == KindGenerateRule:
+			changedGenerate[k.zoneKey()] = true
+		case kinds[k.Kind].groupContent:
 			touchedGroups[k.ID] = struct{}{}
 		}
 	}
@@ -1019,6 +1072,9 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 			continue
 		}
 		k := c.Key.zoneKey()
+		if c.Key.Kind == KindGenerateRule {
+			changedGenerate[k] = true
+		}
 		only, again := onlySets[k]
 		if !again {
 			if k.View == "" {
@@ -1225,9 +1281,10 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 				!reflect.DeepEqual(beforeZD.RRsetMeta, zd.RRsetMeta)
 			autoPTRChanged = !reflect.DeepEqual(beforeZD.AutoPTR, zd.AutoPTR)
 		}
+		genChanged := changedGenerate[k]
 		hasDep := zd.AliasOf != "" || zd.Template != "" || len(zd.RecordGroups) > 0 ||
 			(origBefore != nil && (!origBefore.aliasOf.IsRoot() || !origBefore.templateOf.IsRoot() || len(origBefore.recordGroups) > 0))
-		isGroupOnly := groupForced[k] && !depForced[k] && len(changedSets[k]) == 0 && !rawMetaChanged && !voided && !wasSecondary && origBefore != nil
+		isGroupOnly := groupForced[k] && !depForced[k] && len(changedSets[k]) == 0 && !genChanged && !rawMetaChanged && !voided && !wasSecondary && origBefore != nil
 		z := renewedZone{
 			key:    k,
 			before: origBefore,
@@ -1242,7 +1299,8 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 		}
 
 		var found []dns.Finding
-		shouldBump := len(z.sets) > 0 || dnsMetaChanged || depForced[k] || groupForced[k] || voided || wasSecondary
+		hasDNSSECBefore := origBefore != nil && len(origBefore.dnssec.Keys) > 0
+		shouldBump := len(z.sets) > 0 || genChanged || (autoPTRChanged && hasDNSSECBefore) || dnsMetaChanged || depForced[k] || groupForced[k] || voided || wasSecondary
 		nextSerial := r.newest.Serial()
 		if origBefore != nil && !z.whole {
 			if shouldBump {
@@ -1342,18 +1400,43 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 		if err != nil {
 			return nil, nil, err
 		}
-		hasDNSSEC := len(z.after.dnssec.Keys) > 0
-		if !z.whole && (autoPTRChanged ||
-			(!hasDNSSEC && zd.AutoPTR != nil && zd.AutoPTR.Enabled && z.after.autoPTR == nil) ||
-			(hasDNSSEC && z.after.autoPTR != nil)) {
-			compiled := compileAutoPTR(k.Zone, zd.AutoPTR, z.after.dnssec)
-			if compiled != z.after.autoPTR {
-				if z.after == origBefore {
-					cp := *origBefore
-					z.after = &cp
-				}
-				z.after.autoPTR = compiled
+		if !z.whole && genChanged {
+			ownGen, gerr := loadGenerateRules(a.t, k)
+			if gerr != nil {
+				return nil, nil, gerr
 			}
+			if z.after == origBefore {
+				cp := *origBefore
+				z.after = &cp
+			}
+			z.after.ownGenerate = ownGen
+		}
+		if !z.whole && autoPTRChanged {
+			compiled := compileAutoPTR(k.Zone, zd.AutoPTR)
+			if z.after == origBefore {
+				cp := *origBefore
+				z.after = &cp
+			}
+			z.after.autoPTR = compiled
+			if !hasDNSSECBefore && len(z.after.dnssec.Keys) > 0 && origBefore != nil && !dns.SerialGreater(z.after.serial, origBefore.serial) {
+				bumped := dns.NextMonotonicSerial(origBefore.serial, effTimeSec)
+				if err = saveLocalSerial(a.t, k.Zone, bumped); err != nil {
+					return nil, nil, err
+				}
+				if z.after.zone != nil {
+					if soa, ok := z.after.zone.FindSet(k.Zone, dns.TypeSOA); ok {
+						updatedSOA := withSOASerial(soa, bumped)
+						if patched, _ := z.after.zone.Patch([]dns.RRset{updatedSOA}); patched != nil {
+							z.after.zone = recomputeUnsignedZONEMD(patched)
+							z.after.served = z.after.zone
+						}
+					}
+				}
+				z.after.serial = bumped
+			}
+		}
+		if origBefore != nil && origBefore.hasDynamicSynthesis() != z.after.hasDynamicSynthesis() {
+			z.whole = true
 		}
 		if z.after != origBefore {
 			recordRenewed(z)
@@ -1369,7 +1452,7 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 			problems = append(problems, foundProblem{ZoneProblem: ZoneProblem{Zone: k, Problem: f.Problem}, isNew: f.New, created: origBefore == nil})
 		}
 
-		// Whenever a default zone's DNS data, availability, kind, DNSSEC, or weighted pools change,
+		// Whenever a default zone's DNS data, availability, kind, DNSSEC, AutoPTR, or weighted pools change,
 		// rebuild its named views; rebuild dependent AliasOf/Template zones when served DNS data,
 		// disabled state, or kind changes.
 		zoneDataChanged := origBefore == nil || voided ||
@@ -1377,6 +1460,7 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 			z.after.head.disabled != origBefore.head.disabled ||
 			z.after.head.kind != origBefore.head.kind
 		viewsNeedRebuild := zoneDataChanged ||
+			autoPTRChanged ||
 			z.after.serial != origBefore.serial ||
 			!reflect.DeepEqual(z.after.dnssec, origBefore.dnssec) ||
 			!maps.Equal(z.after.weighted, origBefore.weighted)
@@ -1439,7 +1523,7 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 		if err != nil {
 			return nil, nil, err
 		}
-		isViewGroupOnly := groupForced[k] && len(changedSets[k]) == 0 && before != nil && before.head == head &&
+		isViewGroupOnly := groupForced[k] && len(changedSets[k]) == 0 && !changedGenerate[k] && before != nil && before.head == head &&
 			def == next.current.zones[ZoneKey(k.Zone)]
 		if isViewGroupOnly {
 			dnsChanged := !zonesEqualIgnoringSOASerial(before.zone, after.zone) ||
@@ -1469,6 +1553,17 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 				}
 				after.serial = nextSer
 			}
+		} else if changedGenerate[k] && before != nil && !dns.SerialGreater(after.serial, before.serial) {
+			effSec := int64((a.version.Time / 1000) & 0x7fffffffffffffff)
+			nextSer := dns.NextMonotonicSerial(before.serial, effSec)
+			if soa, ok := after.zone.FindSet(k.Zone, dns.TypeSOA); ok {
+				updatedSOA := withSOASerial(soa, nextSer)
+				if patched, _ := after.zone.Patch([]dns.RRset{updatedSOA}); patched != nil {
+					after.zone = recomputeUnsignedZONEMD(patched)
+					after.served = after.zone
+				}
+			}
+			after.serial = nextSer
 		}
 		var beforeZone *dns.Zone
 		if before != nil {
@@ -1481,6 +1576,141 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 		next.changed = true
 		for _, f := range found {
 			problems = append(problems, foundProblem{ZoneProblem: ZoneProblem{Zone: k, Problem: f.Problem}, isNew: f.New, created: before == nil})
+		}
+	}
+
+	// Pass 3: synchronize bidirectional paired $GENERATE state across zones/views so changes to
+	// linked_pair rules (or source/target zone lifecycle) recompile paired snapshots and trigger
+	// DNSSEC DynamicSigner updates on paired target zones (specs/023 §2, D-0072).
+	hasAnyGenerate := len(changedGenerate) > 0 || len(current.generate) > 0 || len(current.generatePairWarnings) > 0
+	if !hasAnyGenerate {
+		for _, z := range next.renewed {
+			if z.after != nil && len(z.after.ownGenerate) > 0 {
+				hasAnyGenerate = true
+				break
+			}
+		}
+	}
+	if hasAnyGenerate {
+		beforeComp := compileAllGenerateSets(current.zones)
+		afterComp := compileAllGenerateSets(next.zones)
+		if !maps.Equal(current.generatePairWarnings, afterComp.pairWarnings) {
+			next.rebuild = true
+			next.changed = true
+		}
+
+		// Collect all candidate target zone/view keys whose paired rule set or hasPairedGenerate flag changed.
+		targetKeys := map[Key]struct{}{}
+		for zv := range beforeComp.sets {
+			targetKeys[ZoneViewKey(zv.zone, zv.view)] = struct{}{}
+		}
+		for zv := range afterComp.sets {
+			targetKeys[ZoneViewKey(zv.zone, zv.view)] = struct{}{}
+		}
+		for k, c := range next.zones {
+			if c.hasPairedGenerate != afterComp.pairedTarget[k] {
+				targetKeys[k] = struct{}{}
+			}
+		}
+		effTimeSecP3 := int64((a.version.Time / 1000) & 0x7fffffffffffffff)
+		effCreatedMSP3 := int64(a.version.Time & 0x7fffffffffffffff)
+		for _, tk := range slices.SortedFunc(maps.Keys(targetKeys), compareZones) {
+			curCopy := next.zones[tk]
+			if curCopy == nil {
+				continue
+			}
+			beforeEntries := pairedRulesForTarget(beforeComp, tk)
+			afterEntries := pairedRulesForTarget(afterComp, tk)
+			newHasPaired := afterComp.pairedTarget[tk]
+			entriesChanged := !compiledGenerateEntriesEqual(beforeEntries, afterEntries)
+			if !entriesChanged && curCopy.hasPairedGenerate == newHasPaired {
+				continue
+			}
+			next.rebuild = true
+			origCopy := current.zones[tk]
+			targetCopy := curCopy
+			if curCopy == origCopy {
+				cp := *curCopy
+				targetCopy = &cp
+				next.zones[tk] = targetCopy
+				next.changed = true
+			}
+			targetCopy.hasPairedGenerate = newHasPaired
+			dynToggled := origCopy != nil && origCopy.hasDynamicSynthesis() != targetCopy.hasDynamicSynthesis()
+
+			// Advance SOA serial monotonically on the paired primary zone/view when its effective
+			// paired $GENERATE set changed, so NOTIFY recipients observe a higher serial and pull AXFR/IXFR.
+			defCopy := targetCopy
+			if tk.View != "" {
+				defCopy = next.zones[ZoneKey(tk.Zone)]
+			}
+			if entriesChanged && defCopy != nil && NormalizeZoneKind(defCopy.head.kind) == ZoneKindPrimary &&
+				origCopy != nil && !dns.SerialGreater(targetCopy.serial, origCopy.serial) {
+				prevSer := origCopy.serial
+				if tk.View == "" {
+					if ls, ok, lerr := loadLocalSerial(a.t, tk.Zone); lerr != nil {
+						return nil, nil, lerr
+					} else if ok && dns.SerialGreater(ls, prevSer) {
+						prevSer = ls
+					}
+				}
+				nextSer := dns.NextMonotonicSerial(prevSer, effTimeSecP3)
+				if tk.View == "" {
+					if err := saveLocalSerial(a.t, tk.Zone, nextSer); err != nil {
+						return nil, nil, err
+					}
+				}
+				if targetCopy.zone != nil {
+					if soa, ok := targetCopy.zone.FindSet(tk.Zone, dns.TypeSOA); ok {
+						updatedSOA := withSOASerial(soa, nextSer)
+						if patched, _ := targetCopy.zone.Patch([]dns.RRset{updatedSOA}); patched != nil {
+							targetCopy.zone = recomputeUnsignedZONEMD(patched)
+							targetCopy.served = targetCopy.zone
+						}
+					}
+				}
+				targetCopy.serial = nextSer
+				if tk.View == "" && !resetIXFR[tk] && origCopy.zone != nil && targetCopy.zone != nil {
+					if err := recordWholeIXFRDiff(a.t, tk.Zone, origCopy.zone, targetCopy.zone, origCopy.serial, nextSer, effCreatedMSP3); err != nil {
+						return nil, nil, err
+					}
+				}
+			}
+
+			if curCopy == origCopy {
+				recordRenewed(renewedZone{key: tk, before: origCopy, after: targetCopy, whole: dynToggled})
+			} else if idx, ok := renewedIdx[tk]; ok {
+				next.renewed[idx].noResign = false
+				if dynToggled {
+					next.renewed[idx].whole = true
+				}
+			} else {
+				recordRenewed(renewedZone{key: tk, before: origCopy, after: targetCopy, whole: dynToggled})
+			}
+		}
+
+		// When an explicit RRset override changes on a source zone that projects a linked_pair rule
+		// with suppress_paired_override: true onto a DNSSEC-enabled paired zone, trigger an incremental
+		// signZone refresh on the paired zone so its on-the-fly DNSSEC cache is invalidated atomically.
+		initialRenewed := slices.Clone(next.renewed)
+		for _, z := range initialRenewed {
+			if z.after == nil || (len(z.sets) == 0 && !z.whole) {
+				continue
+			}
+			for _, tk := range suppressOverrideLinkedTargets(next.zones, afterComp, z.key) {
+				if _, already := renewedIdx[tk]; already {
+					continue
+				}
+				origCopy := current.zones[tk]
+				curCopy := next.zones[tk]
+				if curCopy == nil {
+					continue
+				}
+				cp := *curCopy
+				next.zones[tk] = &cp
+				next.changed = true
+				recordRenewed(renewedZone{key: tk, before: origCopy, after: &cp, whole: false})
+			}
 		}
 	}
 
@@ -1593,14 +1823,16 @@ func (s *Store) patchZone(t *txn, zone Key, before *zoneCopy, changed []Key, ser
 		}
 	}
 	after := &zoneCopy{
-		serial:     serial,
-		marked:     marked,
-		disabled:   disabled,
-		weighted:   weighted,
-		edited:     before.edited + len(sets),
-		autoPTR:    before.autoPTR,
-		aliasOf:    before.aliasOf,
-		templateOf: before.templateOf,
+		serial:            serial,
+		marked:            marked,
+		disabled:          disabled,
+		weighted:          weighted,
+		edited:            before.edited + len(sets),
+		autoPTR:           before.autoPTR,
+		ownGenerate:       before.ownGenerate,
+		hasPairedGenerate: before.hasPairedGenerate,
+		aliasOf:           before.aliasOf,
+		templateOf:        before.templateOf,
 	}
 	var found []dns.Finding
 	after.zone, found = before.zone.Patch(sets)

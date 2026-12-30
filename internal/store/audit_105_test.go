@@ -566,23 +566,24 @@ func TestAudit105B3L1AutoPTRRecompiledWhenDNSSECDisabled(t *testing.T) {
 		t.Fatal("expected AutoPTR active on nodeB before DNSSEC sync")
 	}
 
-	// Apply nodeB's Auto-PTR onto nodeA (which already has DNSSEC enabled): AutoPTR stays suppressed (autoPTR == nil).
+	// Apply nodeB's Auto-PTR onto nodeA (which already has DNSSEC enabled): under D-0072,
+	// AutoPTR coexists with DNSSEC via on-the-fly signing and is compiled immediately on nodeA.
 	if _, err := nodeA.Apply(ctx, nodeB.batch(t, resAutoPTR)); err != nil {
 		t.Fatalf("nodeA.Apply(auto_ptr): %v", err)
 	}
-	if nodeA.ServedSnapshot().AutoPTR(rev) != nil {
-		t.Fatal("AutoPTR must stay suppressed while DNSSEC is active on nodeA")
+	if ap := nodeA.ServedSnapshot().AutoPTR(rev); ap == nil || ap.TTL != 300 {
+		t.Fatalf("AutoPTR must be active alongside DNSSEC on nodeA (D-0072), got %+v", ap)
 	}
 	if ziA, ok := nodeA.ZoneInfo(ZoneKey(rev)); !ok || ziA.AutoPTR == nil || !ziA.AutoPTR.Enabled {
 		t.Fatalf("expected persisted AutoPTR enabled in nodeA zone metadata, got %+v", ziA)
 	}
 
-	// Apply nodeA's DNSSEC onto nodeB (which had AutoPTR active): AutoPTR must immediately become nil!
+	// Apply nodeA's DNSSEC onto nodeB (which had AutoPTR active): AutoPTR stays active alongside DNSSEC (D-0072)!
 	if _, err := nodeB.Apply(ctx, nodeA.batch(t, resDNSSEC)); err != nil {
 		t.Fatalf("nodeB.Apply(dnssec): %v", err)
 	}
-	if nodeB.ServedSnapshot().AutoPTR(rev) != nil {
-		t.Fatal("AutoPTR must be suppressed immediately on nodeB once DNSSEC arrives")
+	if ap := nodeB.ServedSnapshot().AutoPTR(rev); ap == nil || ap.TTL != 300 {
+		t.Fatalf("AutoPTR must remain active alongside DNSSEC on nodeB (D-0072), got %+v", ap)
 	}
 
 	// Disable and finish DNSSEC on nodeA (leaving zone metadata untouched: AutoPTR is still enabled in DB).

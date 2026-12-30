@@ -654,11 +654,6 @@ func (s *Store) ChangeDNSSEC(ctx context.Context, c DNSSECChange) (Result, error
 		if !d.Allows(c.Action) {
 			return nil, fmt.Errorf("%s: %s in the state %s, step %q: %w", zone, c.Action, d.State, d.Step, ErrDNSSECState)
 		}
-		if c.Action == EnableDNSSEC || c.Action == ImportDNSSEC {
-			if zd.AutoPTR != nil && zd.AutoPTR.Enabled {
-				return nil, fmt.Errorf("%s: %w", zone, ErrAutoPTRWithDNSSEC)
-			}
-		}
 		if c.Action == RollImportDNSSEC && c.DSAlreadyPublished {
 			return nil, fmt.Errorf("%s: ds_already_published is not valid for %s: %w", zone, c.Action, ErrDNSSECAction)
 		}

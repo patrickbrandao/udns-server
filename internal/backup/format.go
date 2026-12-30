@@ -78,6 +78,7 @@ type VerifyResult struct {
 	RecordGroups  int       `json:"record_groups,omitempty"`
 	GroupRRsets   int       `json:"group_rrsets,omitempty"`
 	Tenants       int       `json:"tenants,omitempty"`
+	GenerateRules int       `json:"generate_rules,omitempty"`
 	Accounts      int       `json:"accounts"`
 	Batches       int       `json:"batches"`
 }
@@ -537,6 +538,8 @@ func validateAndDeliverChunk(
 				summary.RecordGroups++
 			case store.KindTenant:
 				summary.Tenants++
+			case store.KindGenerateRule:
+				summary.GenerateRules++
 			}
 		}
 	}

@@ -688,13 +688,16 @@ func TestAudit021F10F11MetadataRoutingAndImport(t *testing.T) {
 			method: put, path: "/zones/base.example/options", session: admin, ifMatch: vBase3,
 			body: object{"auto_ptr": object{"enabled": true, "suffix": "isp.example"}},
 		}).want(422, "invalid_request")
-		// Enabling DNSSEC on a zone with auto_ptr must fail with dnssec_wrong_state!
+		// Enabling DNSSEC on a zone with auto_ptr now succeeds under D-0072, keeping AutoPTR active!
 		dnssecVer := version(x.do(call{method: get, path: "/zones/2.0.192.in-addr.arpa/dnssec", session: admin}).want(200, ""))
 		x.do(call{
 			method: post, path: "/zones/2.0.192.in-addr.arpa/dnssec/enable", session: admin,
 			ifMatch: dnssecVer,
 			body:    object{"denial": "nsec"},
-		}).want(409, "dnssec_wrong_state")
+		}).want(200, "")
+		if x.store.ServedSnapshot().AutoPTR(mustName("2.0.192.in-addr.arpa.")) == nil {
+			t.Fatal("AutoPTR must remain compiled into served snapshot alongside DNSSEC (D-0072)")
+		}
 	})
 
 	t.Run("review regressions: editor import with meta, empty expires_at, CNAME weights, alias pagination, cross-zone sync_ptr filter", func(t *testing.T) {

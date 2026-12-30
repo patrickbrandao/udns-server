@@ -47,6 +47,10 @@ type ZoneToSign struct {
 	// Weighted holds pre-compiled weighted round-robin pools (F11, D-0057) in canonical SetID order
 	// so the Signer pre-signs each candidate RRset alongside the zone (specs/006).
 	Weighted []*dns.WeightedPool
+	// HasDynamicSynthesis reports whether this zone/view currently has at least one active
+	// dynamic synthesizer ($GENERATE own or paired rule, or Auto-PTR), requiring on-the-fly
+	// DNSSEC signing and RFC 4470 minimally covering NSEC (specs/023, D-0072).
+	HasDynamicSynthesis bool
 
 	keys *keyring
 }
@@ -131,10 +135,19 @@ func (s *Store) signZone(ctx context.Context, signer Signer, z renewedZone) erro
 	if signer == nil || len(after.dnssec.Keys) == 0 {
 		return nil
 	}
-	in := ZoneToSign{Key: z.key, Zone: after.zone, DNSSEC: after.dnssec, Whole: true, Weighted: orderedWeightedPools(after.weighted), keys: s.currentKeys()}
+	in := ZoneToSign{
+		Key:                 z.key,
+		Zone:                after.zone,
+		DNSSEC:              after.dnssec,
+		Whole:               true,
+		Weighted:            orderedWeightedPools(after.weighted),
+		HasDynamicSynthesis: after.hasDynamicSynthesis(),
+		keys:                s.currentKeys(),
+	}
 	if z.before != nil && z.before.signed {
 		in.Signed, in.Before = z.before.served, z.before.signedAs
-		if in.Whole = z.whole || z.before.notSigned != nil; !in.Whole {
+		dynChanged := z.before.hasDynamicSynthesis() != after.hasDynamicSynthesis()
+		if in.Whole = z.whole || dynChanged || z.before.notSigned != nil; !in.Whole {
 			in.Changed = z.sets
 			soa := RRsetKey(z.key.Zone, z.key.Zone, dns.TypeSOA)
 			soa.View = z.key.View

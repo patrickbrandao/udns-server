@@ -748,15 +748,6 @@ func (s *Store) SetZoneOptions(ctx context.Context, c ZoneOptionsChange) (Result
 		if err := validateZoneOptionRefs(zone.Zone, nextAlias, nextTemplate, s.copies.Load(), settingRef, checkTarget); err != nil {
 			return nil, err
 		}
-		if c.SetAutoPTR && normalizedAutoPTR != nil {
-			d, derr := loadDNSSEC(ed.t, zone)
-			if derr != nil {
-				return nil, derr
-			}
-			if len(d.Keys) > 0 {
-				return nil, fmt.Errorf("%s: %w", zone, ErrAutoPTRWithDNSSEC)
-			}
-		}
 
 		obj := map[string]json.RawMessage{}
 		if len(r.value) > 0 {

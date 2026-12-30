@@ -36,11 +36,12 @@ type RestoreResult struct {
 
 // RestoreZoneResult summarizes a completed --zone restoration into a live store.
 type RestoreZoneResult struct {
-	Zone           string          `json:"zone"`
-	Created        bool            `json:"created"`
-	RRsetsRestored int             `json:"rrsets_restored"`
-	ChangesApplied int             `json:"changes_applied"`
-	Batches        []store.Version `json:"batches,omitempty"`
+	Zone                  string          `json:"zone"`
+	Created               bool            `json:"created"`
+	RRsetsRestored        int             `json:"rrsets_restored"`
+	GenerateRulesRestored int             `json:"generate_rules_restored,omitempty"`
+	ChangesApplied        int             `json:"changes_applied"`
+	Batches               []store.Version `json:"batches,omitempty"`
 }
 
 // RestoreNewGroup validates backupPath completely before touching targetDataDir, refuses
@@ -407,13 +408,16 @@ func RestoreZone(ctx context.Context, backupPath string, key []byte, liveStore *
 	}
 
 	totalRRsets := len(ez.rrsets)
+	totalGenerate := len(ez.generateRules)
 	for _, v := range ez.views {
 		totalRRsets += len(v.rrsets)
+		totalGenerate += len(v.generateRules)
 	}
 	res := &RestoreZoneResult{
-		Zone:           zname.String(),
-		Created:        !zoneExists,
-		RRsetsRestored: totalRRsets,
+		Zone:                  zname.String(),
+		Created:               !zoneExists,
+		RRsetsRestored:        totalRRsets,
+		GenerateRulesRestored: totalGenerate,
 	}
 
 	if !zoneExists {
@@ -426,11 +430,15 @@ func RestoreZone(ctx context.Context, backupPath string, key []byte, liveStore *
 		return res, nil
 	}
 
-	// Zone already exists: diff default zone, named views, and RRsets across all views,
-	// grouping RRsets per owner name so CNAME swaps stay atomic.
+	// Zone already exists: diff default zone, named views, RRsets, and $GENERATE rules
+	// across all views, grouping RRsets per owner name so CNAME swaps stay atomic.
 	curSets, err := liveStore.Items(ctx, store.Query{Kind: store.KindRRset, Zone: &zk.Zone, View: zk.View})
 	if err != nil {
 		return nil, fmt.Errorf("backup: list live rrsets of %s: %w", zname, err)
+	}
+	curGenRules, err := liveStore.Items(ctx, store.Query{Kind: store.KindGenerateRule, Zone: &zk.Zone, View: zk.View})
+	if err != nil {
+		return nil, fmt.Errorf("backup: list live generate rules of %s: %w", zname, err)
 	}
 	allZones, err := liveStore.Items(ctx, store.Query{Kind: store.KindZone})
 	if err != nil {
@@ -443,6 +451,7 @@ func RestoreZone(ctx context.Context, backupPath string, key []byte, liveStore *
 		}
 	}
 	curViewSets := make(map[string][]store.Item, len(ez.views))
+	curViewGenRules := make(map[string][]store.Item, len(ez.views))
 	for _, v := range ez.views {
 		vName := v.item.Key.View
 		if _, exists := curViews[vName]; !exists {
@@ -453,9 +462,14 @@ func RestoreZone(ctx context.Context, backupPath string, key []byte, liveStore *
 			return nil, fmt.Errorf("backup: list live rrsets of %s view %s: %w", zname, vName, err)
 		}
 		curViewSets[vName] = vSets
+		vGen, err := liveStore.Items(ctx, store.Query{Kind: store.KindGenerateRule, Zone: &zk.Zone, View: vName})
+		if err != nil {
+			return nil, fmt.Errorf("backup: list live generate rules of %s view %s: %w", zname, vName, err)
+		}
+		curViewGenRules[vName] = vGen
 	}
 
-	batches, applied, err := commitExistingZoneDiff(ctx, liveStore, zk, curZone, curSets, curViews, curViewSets, ez, author)
+	batches, applied, err := commitExistingZoneDiff(ctx, liveStore, zk, curZone, curSets, curGenRules, curViews, curViewSets, curViewGenRules, ez, author)
 	if err != nil {
 		return nil, err
 	}
@@ -465,46 +479,64 @@ func RestoreZone(ctx context.Context, backupPath string, key []byte, liveStore *
 }
 
 type extractedView struct {
-	item   store.SnapshotItem
-	rrsets []store.SnapshotRRset
+	item          store.SnapshotItem
+	rrsets        []store.SnapshotRRset
+	generateRules []store.SnapshotItem
 }
 
 type extractedZone struct {
-	zone   store.SnapshotItem
-	rrsets []store.SnapshotRRset
-	views  []extractedView // sorted by item.Key.View
+	zone          store.SnapshotItem
+	rrsets        []store.SnapshotRRset
+	generateRules []store.SnapshotItem
+	views         []extractedView // sorted by item.Key.View
 }
 
 type zoneExtractor struct {
-	zk             store.Key
-	zoneItem       store.SnapshotItem
-	foundZone      bool
-	rawViews       map[string]store.SnapshotItem
-	rawDefaultSets []store.SnapshotRRset
-	rawViewSets    map[string][]store.SnapshotRRset
+	zk                 store.Key
+	zoneItem           store.SnapshotItem
+	foundZone          bool
+	rawViews           map[string]store.SnapshotItem
+	rawDefaultSets     []store.SnapshotRRset
+	rawViewSets        map[string][]store.SnapshotRRset
+	rawDefaultGenRules []store.SnapshotItem
+	rawViewGenRules    map[string][]store.SnapshotItem
 }
 
 func newZoneExtractor(zk store.Key) *zoneExtractor {
 	return &zoneExtractor{
-		zk:          zk,
-		rawViews:    make(map[string]store.SnapshotItem),
-		rawViewSets: make(map[string][]store.SnapshotRRset),
+		zk:              zk,
+		rawViews:        make(map[string]store.SnapshotItem),
+		rawViewSets:     make(map[string][]store.SnapshotRRset),
+		rawViewGenRules: make(map[string][]store.SnapshotItem),
 	}
 }
 
-// addChunk filters a single streamed snapshot chunk, retaining only KindZone items and
-// live editable KindRRset entries belonging to e.zk.Zone.
+// addChunk filters a single streamed snapshot chunk, retaining only KindZone items,
+// KindGenerateRule items, and live editable KindRRset entries belonging to e.zk.Zone.
 func (e *zoneExtractor) addChunk(chunk store.SnapshotChunk) {
 	for _, it := range chunk.Items {
-		if it.Key.Kind != store.KindZone || !it.Key.Zone.Equal(e.zk.Zone) {
+		if !it.Key.Zone.Equal(e.zk.Zone) {
 			continue
 		}
-		it.Private = nil
-		if it.Key.View == "" {
-			e.zoneItem = it
-			e.foundZone = true
-		} else {
-			e.rawViews[it.Key.View] = it
+		switch it.Key.Kind {
+		case store.KindZone:
+			it.Private = nil
+			if it.Key.View == "" {
+				e.zoneItem = it
+				e.foundZone = true
+			} else {
+				e.rawViews[it.Key.View] = it
+			}
+		case store.KindGenerateRule:
+			if it.Value.IsZero() {
+				continue
+			}
+			it.Private = nil
+			if it.Key.View == "" {
+				e.rawDefaultGenRules = append(e.rawDefaultGenRules, it)
+			} else {
+				e.rawViewGenRules[it.Key.View] = append(e.rawViewGenRules[it.Key.View], it)
+			}
 		}
 	}
 	for _, rr := range chunk.RRsets {
@@ -522,8 +554,8 @@ func (e *zoneExtractor) addChunk(chunk store.SnapshotChunk) {
 	}
 }
 
-// finish settles the default KindZone metadata, all active named views, and active RRsets
-// for both default and named views of e.zk.
+// finish settles the default KindZone metadata, all active named views, active RRsets,
+// and active KindGenerateRule items for both default and named views of e.zk.
 func (e *zoneExtractor) finish() (extractedZone, error) {
 	zoneItem := e.zoneItem
 	if !e.foundZone || zoneItem.Value.IsZero() {
@@ -532,6 +564,7 @@ func (e *zoneExtractor) finish() (extractedZone, error) {
 
 	defaultFloor := zoneItem.Floor
 	defaultSets := filterAndSettleBackupRRsets(e.rawDefaultSets, defaultFloor, false)
+	defaultGenRules := filterBackupGenerateRules(e.rawDefaultGenRules, defaultFloor)
 
 	// Migrate legacy pre-0008 ZoneData.RRsetMeta entries onto the restored RRsets and
 	// strip rrset_meta from KindZone so restored zones use per-RRset metadata (D-0008).
@@ -581,8 +614,9 @@ func (e *zoneExtractor) finish() (extractedZone, error) {
 			viewFloor = defaultFloor
 		}
 		views = append(views, extractedView{
-			item:   vItem,
-			rrsets: filterAndSettleBackupRRsets(e.rawViewSets[vName], viewFloor, true),
+			item:          vItem,
+			rrsets:        filterAndSettleBackupRRsets(e.rawViewSets[vName], viewFloor, true),
+			generateRules: filterBackupGenerateRules(e.rawViewGenRules[vName], viewFloor),
 		})
 	}
 	slices.SortFunc(views, func(a, b extractedView) int {
@@ -590,10 +624,31 @@ func (e *zoneExtractor) finish() (extractedZone, error) {
 	})
 
 	return extractedZone{
-		zone:   zoneItem,
-		rrsets: defaultSets,
-		views:  views,
+		zone:          zoneItem,
+		rrsets:        defaultSets,
+		generateRules: defaultGenRules,
+		views:         views,
 	}, nil
+}
+
+// filterBackupGenerateRules keeps live KindGenerateRule items created at or above floor,
+// sorted canonically by ID.
+func filterBackupGenerateRules(raw []store.SnapshotItem, floor store.Version) []store.SnapshotItem {
+	var out []store.SnapshotItem
+	for _, it := range raw {
+		if it.Value.IsZero() {
+			continue
+		}
+		if !floor.IsZero() && it.Created.Zone.Less(floor) {
+			continue
+		}
+		it.Key.Zone = it.Key.Zone.Lower()
+		out = append(out, it)
+	}
+	slices.SortFunc(out, func(a, b store.SnapshotItem) int {
+		return cmp.Compare(a.Key.ID, b.Key.ID)
+	})
+	return out
 }
 
 // filterAndSettleBackupRRsets keeps only live editable RRsets belonging to the current
@@ -708,12 +763,18 @@ func commitNewZone(ctx context.Context, liveStore *store.Store, zk store.Key, ez
 			rest = append(rest, ei)
 		}
 	}
-	// Follow with each named view (KindZone before its overridden RRsets so every view exists
-	// before or within the same batch as its records).
+	for _, gr := range ez.generateRules {
+		rest = append(rest, store.EditItem{Key: gr.Key, Value: gr.Value})
+	}
+	// Follow with each named view (KindZone before its overridden RRsets and $GENERATE rules
+	// so every view exists before or within the same batch as its items).
 	for _, v := range ez.views {
 		rest = append(rest, store.EditItem{Key: v.item.Key, Value: v.item.Value})
 		for _, rr := range v.rrsets {
 			rest = append(rest, editItemForBackupRRset(rr, store.Version{}))
+		}
+		for _, gr := range v.generateRules {
+			rest = append(rest, store.EditItem{Key: gr.Key, Value: gr.Value})
 		}
 	}
 
@@ -756,8 +817,10 @@ func commitExistingZoneDiff(
 	zk store.Key,
 	curZone store.Item,
 	curSets []store.Item,
+	curGenRules []store.Item,
 	curViews map[string]store.Item,
 	curViewSets map[string][]store.Item,
+	curViewGenRules map[string][]store.Item,
 	ez extractedZone,
 	author string,
 ) ([]store.Version, int, error) {
@@ -992,6 +1055,46 @@ func commitExistingZoneDiff(
 		for _, vd := range perView {
 			appendDeletesThenPuts(vd.deletes, vd.puts, vd.size)
 		}
+	}
+
+	// 5. Diff KindGenerateRule items across default view and restored named views:
+	// emit deletes before puts so full 128-rule swaps never transiently exceed MaxGenerateRulesPerZone.
+	diffGenRules := func(live []store.Item, want []store.SnapshotItem) {
+		curByID := make(map[string]store.Item, len(live))
+		for _, it := range live {
+			curByID[it.Key.ID] = it
+		}
+		wantByID := make(map[string]store.SnapshotItem, len(want))
+		for _, it := range want {
+			wantByID[it.Key.ID] = it
+		}
+		var dels, puts []sizedEdit
+		for _, it := range live {
+			if _, keep := wantByID[it.Key.ID]; !keep {
+				ei := store.EditItem{Key: it.Key, Base: it.Version}
+				dels = append(dels, sizedEdit{item: ei, size: estimateEditItemSize(ei, it.Value)})
+			}
+		}
+		for _, it := range want {
+			cur, exists := curByID[it.Key.ID]
+			if exists && equalJSON(cur.Value.Data, it.Value.Data) {
+				continue
+			}
+			var base store.Version
+			var prev store.Value
+			if exists {
+				base = cur.Version
+				prev = cur.Value
+			}
+			ei := store.EditItem{Key: it.Key, Base: base, Value: it.Value}
+			puts = append(puts, sizedEdit{item: ei, size: estimateEditItemSize(ei, prev)})
+		}
+		appendChunked(dels)
+		appendChunked(puts)
+	}
+	diffGenRules(curGenRules, ez.generateRules)
+	for _, v := range ez.views {
+		diffGenRules(curViewGenRules[v.item.Key.View], v.generateRules)
 	}
 
 	if deferredZoneGroup != nil {

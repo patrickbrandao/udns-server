@@ -36,6 +36,7 @@ const (
 	KindGroupPermission  Kind = "group-permission"  // Account, ID (group name, specs/022)
 	KindTenant           Kind = "tenant"            // ID (tenant slug, specs/022)
 	KindTenantMember     Kind = "tenant-member"     // Account, ID (tenant slug, specs/022)
+	KindGenerateRule     Kind = "generate-rule"     // Zone, View, ID (specs/023, D-0072)
 )
 
 // kindFields says which fields of Key a kind has, and what else is particular to it.
@@ -68,12 +69,15 @@ var kinds = map[Kind]kindFields{
 	KindGroupPermission:  {account: true, id: true, group: true},
 	KindTenant:           {id: true},
 	KindTenantMember:     {account: true, id: true},
+	KindGenerateRule:     {zone: true, id: true, content: true},
 }
 
 // KindMinProtocolVersion returns the minimum P2P synchronization wire protocol version
-// required to receive and apply items of kind k (specs/008, specs/022, D-0034, D-0070).
+// required to receive and apply items of kind k (specs/008, specs/022, specs/023, D-0034, D-0070, D-0072).
 func KindMinProtocolVersion(k Kind) int {
 	switch k {
+	case KindGenerateRule:
+		return 4
 	case KindScopedPermission, KindGroupPermission, KindTenant, KindTenantMember:
 		return 3
 	default:
@@ -160,6 +164,12 @@ func TenantKey(slug string) Key {
 // TenantMemberKey returns the key of a Tenant membership for account (specs/022, D-0070).
 func TenantMemberKey(account, tenant string) Key {
 	return Key{Kind: KindTenantMember, Account: account, ID: tenant}
+}
+
+// GenerateRuleKey returns the key of a dynamic $GENERATE rule (specs/023, D-0072).
+// view is empty for the default view.
+func GenerateRuleKey(zone dns.Name, view, id string) Key {
+	return Key{Kind: KindGenerateRule, Zone: zone.Lower(), View: view, ID: id}
 }
 
 // String describes the item, for messages.
@@ -529,6 +539,20 @@ func (s *Store) edited(k Key, v Value) (Value, error) {
 			if err := validateGroupRRsetData(k.Name, k.Type, gd, true); err != nil {
 				return Value{}, err
 			}
+		case k.Kind == KindGenerateRule:
+			gr, err := ParseGenerateRule(b)
+			if err != nil {
+				return Value{}, err
+			}
+			norm, _, err := normalizeAndCompileGenerateRule(k.Zone, k.View, k.ID, gr)
+			if err != nil {
+				return Value{}, err
+			}
+			enc, err := mergeGenerateRuleJSON(b, norm)
+			if err != nil {
+				return Value{}, err
+			}
+			return Value{Data: enc}, nil
 		}
 		var out bytes.Buffer
 		err := json.Compact(&out, b)

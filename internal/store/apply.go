@@ -878,9 +878,9 @@ func (a *applier) void(k Key) error {
 	switch k.Kind {
 	case KindZone:
 		if k.View == "" {
-			scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission', 'scoped-permission') AND zone = ?", []any{nameKey(k.Zone)}
+			scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission', 'scoped-permission', 'generate-rule') AND zone = ?", []any{nameKey(k.Zone)}
 		} else {
-			scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission', 'scoped-permission') AND zone = ? AND view = ?", []any{nameKey(k.Zone), k.View}
+			scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission', 'scoped-permission', 'generate-rule') AND zone = ? AND view = ?", []any{nameKey(k.Zone), k.View}
 		}
 	case KindRecordGroup:
 		scope, args = "kind IN ('record-group', 'group-rrset', 'group-permission') AND id = ?", []any{k.ID}
@@ -942,7 +942,7 @@ func (a *applier) void(k Key) error {
 		}
 		_, _ = a.t.exec("DELETE FROM reserve WHERE "+scope+" AND zone_created < ?", zone, floor)
 		_, _ = a.t.exec("DELETE FROM rrset WHERE zone = ? AND zone_created < ?", zone, floor)
-		if _, err := a.t.exec("DELETE FROM item WHERE kind IN ('dnssec-key', 'dnssec', 'tsig-key', 'permission', 'scoped-permission') "+
+		if _, err := a.t.exec("DELETE FROM item WHERE kind IN ('dnssec-key', 'dnssec', 'tsig-key', 'permission', 'scoped-permission', 'generate-rule') "+
 			"AND zone = ? AND zone_created < ?", zone, floor); err != nil {
 			return err
 		}
@@ -973,7 +973,7 @@ func (a *applier) void(k Key) error {
 		}
 		_, _ = a.t.exec("DELETE FROM reserve WHERE "+scope+" AND zone_created < ?", zone, k.View, floor)
 		_, _ = a.t.exec("DELETE FROM rrset WHERE zone = ? AND view = ? AND zone_created < ?", zone, k.View, floor)
-		if _, err := a.t.exec("DELETE FROM item WHERE kind IN ('dnssec-key', 'dnssec', 'tsig-key', 'permission', 'scoped-permission') "+
+		if _, err := a.t.exec("DELETE FROM item WHERE kind IN ('dnssec-key', 'dnssec', 'tsig-key', 'permission', 'scoped-permission', 'generate-rule') "+
 			"AND zone = ? AND view = ? AND zone_created < ?", zone, k.View, floor); err != nil {
 			return err
 		}

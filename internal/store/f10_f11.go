@@ -347,8 +347,8 @@ func hasZoneDepCycle(origin, target dns.Name, allZones map[Key]*zoneCopy) bool {
 	return true
 }
 
-func compileAutoPTR(zoneName dns.Name, cfg *AutoPTRConfig, d DNSSEC) *dns.AutoPTR {
-	if cfg == nil || !cfg.Enabled || len(d.Keys) > 0 {
+func compileAutoPTR(zoneName dns.Name, cfg *AutoPTRConfig) *dns.AutoPTR {
+	if cfg == nil || !cfg.Enabled {
 		return nil
 	}
 	ap, err := dns.NewAutoPTR(zoneName, cfg.Prefix, cfg.Suffix, cfg.Separator, cfg.TTL)

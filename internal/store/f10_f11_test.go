@@ -385,7 +385,8 @@ func TestF11ZoneAliasTemplateAutoPTRAndDNSSECMutualExclusion(t *testing.T) {
 		t.Fatalf("ServedSnapshot.AutoPTR missing: %+v", ap)
 	}
 
-	// Mutual exclusion: enabling DNSSEC on a zone with Auto-PTR active MUST be refused!
+	// D-0072 (reopening D-0057): enabling DNSSEC on a zone with Auto-PTR active is now ALLOWED
+	// (on-the-fly DNSSEC signing + RFC 4470 NSEC), and AutoPTR remains compiled in ServedSnapshot!
 	dState, err := s.DNSSEC(ZoneKey(rev))
 	if err != nil {
 		t.Fatal(err)
@@ -394,11 +395,14 @@ func TestF11ZoneAliasTemplateAutoPTRAndDNSSECMutualExclusion(t *testing.T) {
 		Author: "admin", Source: SourceAPI, Zone: ZoneKey(rev), Base: dState.Version,
 		Action: EnableDNSSEC, Denial: DenialNSEC3,
 		NewKey: NewDNSSECKey{Algorithm: 13, PublicKey: make([]byte, 68), Private: Private("dummy-secret-material-32-bytes!!")},
-	}); !errors.Is(err, ErrAutoPTRWithDNSSEC) {
-		t.Fatalf("EnableDNSSEC with AutoPTR active: got %v, want ErrAutoPTRWithDNSSEC", err)
+	}); err != nil {
+		t.Fatalf("EnableDNSSEC with AutoPTR active: got %v, want nil (D-0072)", err)
+	}
+	if ap := s.ServedSnapshot().AutoPTR(rev); ap == nil || ap.TTL != 300 {
+		t.Fatalf("ServedSnapshot.AutoPTR must remain active with DNSSEC enabled: %+v", ap)
 	}
 
-	// Clearing Auto-PTR allows enabling DNSSEC, and then re-enabling Auto-PTR MUST be refused!
+	// Clearing and re-enabling Auto-PTR while DNSSEC is active is also allowed (D-0072)!
 	revZI2, _ := s.ZoneInfo(ZoneKey(rev))
 	if _, err := s.SetZoneOptions(ctx, ZoneOptionsChange{
 		Author: "admin", Source: SourceAPI, Zone: ZoneKey(rev), Base: revZI2.Version,
@@ -406,19 +410,18 @@ func TestF11ZoneAliasTemplateAutoPTRAndDNSSECMutualExclusion(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("clear auto_ptr: %v", err)
 	}
-	if _, err := s.ChangeDNSSEC(ctx, DNSSECChange{
-		Author: "admin", Source: SourceAPI, Zone: ZoneKey(rev), Base: dState.Version,
-		Action: EnableDNSSEC, Denial: DenialNSEC3,
-		NewKey: NewDNSSECKey{Algorithm: 13, PublicKey: make([]byte, 68), Private: Private("dummy-secret-material-32-bytes!!")},
-	}); err != nil {
-		t.Fatalf("EnableDNSSEC after clearing AutoPTR: %v", err)
+	if ap := s.ServedSnapshot().AutoPTR(rev); ap != nil {
+		t.Fatalf("ServedSnapshot.AutoPTR should be nil after clearing: %+v", ap)
 	}
 	revZI3, _ := s.ZoneInfo(ZoneKey(rev))
 	if _, err := s.SetZoneOptions(ctx, ZoneOptionsChange{
 		Author: "admin", Source: SourceAPI, Zone: ZoneKey(rev), Base: revZI3.Version,
 		SetAutoPTR: true, AutoPTR: &AutoPTRConfig{Enabled: true, Suffix: "isp.example.net"},
-	}); !errors.Is(err, ErrAutoPTRWithDNSSEC) {
-		t.Fatalf("SetZoneOptions auto_ptr with DNSSEC active: got %v, want ErrAutoPTRWithDNSSEC", err)
+	}); err != nil {
+		t.Fatalf("SetZoneOptions auto_ptr with DNSSEC active: got %v, want nil (D-0072)", err)
+	}
+	if ap := s.ServedSnapshot().AutoPTR(rev); ap == nil {
+		t.Fatal("ServedSnapshot.AutoPTR should be recompiled with DNSSEC active")
 	}
 
 	// SetZoneOptions validation edge cases & clearing disabled/alias_of/template.
@@ -657,10 +660,10 @@ func TestF10F11HelperBranchesAndEdgeCases(t *testing.T) {
 	if parseOptionalZoneRef("") != (dns.Name{}) || parseOptionalZoneRef(".") != (dns.Name{}) || parseOptionalZoneRef("bad..name") != (dns.Name{}) {
 		t.Fatal("parseOptionalZoneRef invalid inputs should return empty name")
 	}
-	if compileAutoPTR(name("2.0.192.in-addr.arpa."), &AutoPTRConfig{Enabled: true, Suffix: "isp.example."}, DNSSEC{Keys: []DNSSECKey{{ID: "k1"}}}) != nil {
-		t.Fatal("compileAutoPTR should return nil when DNSSEC keys are present")
+	if compileAutoPTR(name("2.0.192.in-addr.arpa."), &AutoPTRConfig{Enabled: true, Suffix: "isp.example."}) == nil {
+		t.Fatal("compileAutoPTR should compile valid reverse zone AutoPTR (D-0072)")
 	}
-	if compileAutoPTR(name("example.com."), &AutoPTRConfig{Enabled: true, Suffix: "isp.example."}, DNSSEC{}) != nil {
+	if compileAutoPTR(name("example.com."), &AutoPTRConfig{Enabled: true, Suffix: "isp.example."}) != nil {
 		t.Fatal("compileAutoPTR should return nil for forward zone")
 	}
 	if _, err := mergeZoneDataRRsetMeta([]byte(`not-json`), nil); !errors.Is(err, ErrCorrupt) {
@@ -1039,7 +1042,7 @@ func TestF10F11HelperBranchesAndEdgeCases(t *testing.T) {
 	if _, err := s.SetZoneOptions(ctx, ZoneOptionsChange{Author: "admin", Source: SourceAPI, Zone: ZoneKey(name("no-such.example.")), SetDisabled: true, Disabled: true}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing zone SetZoneOptions: got %v, want ErrNotFound", err)
 	}
-	// AutoPTR refused when DNSSEC is already active on a reverse zone.
+	// AutoPTR is allowed when DNSSEC is already active on a reverse zone (D-0072).
 	revDNSSEC := createTestPrimaryZone(t, s, "3.0.192.in-addr.arpa.")
 	revDZ, _ := s.ZoneInfo(ZoneKey(revDNSSEC))
 	if _, err := s.ChangeDNSSEC(ctx, DNSSECChange{
@@ -1053,8 +1056,11 @@ func TestF10F11HelperBranchesAndEdgeCases(t *testing.T) {
 	if _, err := s.SetZoneOptions(ctx, ZoneOptionsChange{
 		Author: "admin", Source: SourceAPI, Zone: ZoneKey(revDNSSEC), Base: revDZ2.Version,
 		SetAutoPTR: true, AutoPTR: &AutoPTRConfig{Enabled: true, Suffix: "isp.example."},
-	}); !errors.Is(err, ErrAutoPTRWithDNSSEC) {
-		t.Fatalf("AutoPTR on DNSSEC zone: got %v, want ErrAutoPTRWithDNSSEC", err)
+	}); err != nil {
+		t.Fatalf("AutoPTR on DNSSEC zone: got %v, want nil (D-0072)", err)
+	}
+	if s.ServedSnapshot().AutoPTR(revDNSSEC) == nil {
+		t.Fatal("ServedSnapshot.AutoPTR must be active on DNSSEC reverse zone (D-0072)")
 	}
 }
 

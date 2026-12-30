@@ -55,8 +55,11 @@ var (
 	ErrInvalidSwitch = errors.New("invalid switch setting")
 	// ErrInvalidInput: an operational log entry or filter parameter is invalid.
 	ErrInvalidInput = errors.New("invalid input")
-	// ErrAutoPTRWithDNSSEC: dynamic Auto-PTR cannot coexist with DNSSEC (specs/006, D-0057).
+	// ErrAutoPTRWithDNSSEC is retained for API compatibility while D-0072 allows Auto-PTR
+	// and $GENERATE to coexist with DNSSEC via on-the-fly signing and RFC 4470 NSEC.
 	ErrAutoPTRWithDNSSEC = errors.New("auto-PTR cannot be enabled on a zone with DNSSEC")
+	// ErrGenerateLimit: a zone or named view has reached dns.MaxGenerateRulesPerZone (128) rules (specs/023 §1).
+	ErrGenerateLimit = fmt.Errorf("a zone or view may have at most %d $GENERATE rules", dns.MaxGenerateRulesPerZone)
 	// ErrDisableApex: apex SOA and NS records cannot be disabled.
 	ErrDisableApex = errors.New("apex SOA and NS records cannot be disabled")
 	// ErrZoneAliasCycle: zone alias or template cannot reference itself or form a cycle.

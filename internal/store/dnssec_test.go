@@ -1336,18 +1336,21 @@ func TestDNSSECImportValidationAndErrors(t *testing.T) {
 		t.Errorf("secondary ImportDNSSEC = %v, want ErrDNSSECState", err)
 	}
 
-	// Auto-PTR zone refuses ImportDNSSEC with ErrAutoPTRWithDNSSEC.
+	// Auto-PTR zone allows ImportDNSSEC under D-0072 (on-the-fly DNSSEC + RFC 4470 NSEC).
 	ptrZone := "2.0.192.in-addr.arpa."
 	ptrKey := ZoneKey(name(ptrZone))
 	ptrItems := newZone(ptrZone)
-	ptrItems[0].Value = Value{Data: []byte(`{"auto_ptr":{"enabled":true,"pattern":"host-{ip4}.example.test."}}`)}
+	ptrItems[0].Value = Value{Data: []byte(`{"auto_ptr":{"enabled":true,"suffix":"example.test","prefix":"host-"}}`)}
 	s.commit(t, ptrItems...)
 	dPTR, _ := s.DNSSEC(ptrKey)
 	if _, err := s.ChangeDNSSEC(ctx, DNSSECChange{
 		Author: "ana", Source: SourceWeb, Zone: ptrKey, Base: dPTR.Version,
 		Action: ImportDNSSEC, ImportedKey: kValid,
-	}); !errors.Is(err, ErrAutoPTRWithDNSSEC) {
-		t.Errorf("auto-PTR ImportDNSSEC = %v, want ErrAutoPTRWithDNSSEC", err)
+	}); err != nil {
+		t.Errorf("auto-PTR ImportDNSSEC = %v, want nil (D-0072)", err)
+	}
+	if s.ServedSnapshot().AutoPTR(name(ptrZone)) == nil {
+		t.Errorf("AutoPTR should remain active after ImportDNSSEC (D-0072)")
 	}
 
 	// MaxDNSSECKeys limit enforced on RollImportDNSSEC.

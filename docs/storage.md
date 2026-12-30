@@ -72,8 +72,9 @@ history in `dropped_group_rrset` and `group_created` lineage), an account, a per
 zone/view permission (`scoped-permission`, with view rules inside its JSON payload and both zone and account owners),
 a record-group permission (`group-permission`, owned by both its account and record group — storing its `group_created`
 lineage in `item.zone_created` so deleting or recreating either owner voids it automatically), a tenant (`tenant`,
-keyed by slug `^[a-z0-9][a-z0-9_-]{0,62}$`), a tenant membership (`tenant-member`, owned by its account), a token, a
-key, a server. Primary zones (`ZoneData`) and record groups (`RecordGroupData`) also carry an additive optional
+keyed by slug `^[a-z0-9][a-z0-9_-]{0,62}$`), a tenant membership (`tenant-member`, owned by its account), a dynamic
+`$GENERATE` rule (`generate-rule`, keyed by zone, view, and rule ID, up to 128 per zone/view, `content: true`), a
+token, a key, a server. Primary zones (`ZoneData`) and record groups (`RecordGroupData`) also carry an additive optional
 `tenant_id` slug (`D-0034`), with lock-free in-memory resource quota counting (`TenantResourceCounts`) and per-view
 own-RRset counting (`ZoneViewRRsetCount`). For named views where the caller has no access to `@default`,
 `ZoneEffectiveRRsetsWithOptions` (`IncludeDefaultView: false`, optional `CanSeeGroup`) composes strictly the view's own
@@ -94,6 +95,21 @@ recompiles all affected zones and named views in strict precedence order (`view 
 groups > legacy template`), re-resolves `auto_hints` and weighted round-robin pools, advances monotonic SOA serials,
 records IXFR diffs, re-signs DNSSEC-enabled zones, and triggers `DNS NOTIFY`. Expired group RRsets (`expires_at`) are
 removed automatically by the server expiry loop, generating normal synchronized batches and recompiling linked zones.
+
+Dynamic `$GENERATE` rules (`KindGenerateRule`, specs/023, `D-0072`) are stored as compact JSON items (~200–500 bytes
+each, up to 128 per `(zone, view)`) without materializing their synthesized ranges into SQLite or the zone RRset tree.
+On startup and on every edit, the store pre-compiles own rules sorted by `(priority, id)` together with active
+bidirectional paired rules (`linked_pair: true`) inherited from other enabled primary zones into the immutable
+lock-free `ServedSnapshot` (`LookupGenerate` and `ZoneForView`, zero allocations on the hot path). Creating, updating,
+or deleting a `linked_pair` rule recompiles the complementary zone's snapshot atomically; if the target zone is later
+deleted, disabled, or changes `kind`, paired synthesis is suspended silently with an operational warning on the source
+rule without affecting the source zone. Both `$GENERATE` rules and `Auto-PTR` may coexist with DNSSEC (`D-0072`):
+`ZoneToSign.HasDynamicSynthesis` signals the signer whenever a zone/view has at least one active own/paired `$GENERATE`
+rule or `Auto-PTR`, triggering on-the-fly DNSSEC signer updates/invalidation (including cross-zone cache invalidation
+when `suppress_paired_override: true` overrides change on a paired zone). Operational warnings are exposed via
+`ZoneInfo.GenerateWarnings`, `ViewInfo.GenerateWarnings`, and `Store.GenerateWarnings` (covering RSA keys with dynamic
+synthesis, NSEC3 fallback to RFC 4470 dynamic NSEC, `allow_transfer` expansion advisories, and unavailable paired target
+zones).
 
 A version is the time of the change, a counter and the identity of the server that made it, and it is always newer than
 any version that this server has seen. So a server whose clock is wrong does not make later changes be ignored, but keep
@@ -337,8 +353,10 @@ and restoring that batch in turn undoes it (for record groups, restoring also re
   The restoration is refused if anything of the zone changed since the preview, so that nobody writes what nobody saw.
 - **Changes made after the batch are lost.** The preview has the sets that changed after it. The restoration of an
   instant takes away everything that came later.
-- **Only records come back,** as the zone had them in its answers. Keys, secrets, permissions and settings stay as they
-  are now, and the result lists them, with the sets that were [inactive](#changes-versions-and-batches) then.
+- **Only records and `$GENERATE` rules come back,** as the zone had them in its answers. Keys, secrets, permissions and
+  settings stay as they are now, and the result lists them, with the sets that were [inactive](#changes-versions-and-batches)
+  then. Both `Store.Restore` (batch and instant scopes) and `backup restore --new-group` / `--zone` preserve
+  `$GENERATE` rules across the default view and named views.
 - **A deleted zone has to be created again first.** Then restore the batch that deleted it, or an instant before it.
   If the deleted zone had more than 1000 sets (or more than 1 MB), restore individual sets from the deletion batch
   (scope `rrset`) until the rest fits in one batch; this works even after older history batches have expired, as long

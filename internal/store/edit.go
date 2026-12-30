@@ -256,7 +256,7 @@ func (e *editor) changes(items []EditItem) ([]Change, error) {
 		if err != nil {
 			return nil, err
 		}
-		if ownersExist && key.Kind == KindRRset && key.View != "" {
+		if ownersExist && (key.Kind == KindRRset || key.Kind == KindGenerateRule) && key.View != "" {
 			if ownersExist, err = e.viewActive(key.zoneKey()); err != nil {
 				return nil, err
 			}
@@ -335,7 +335,7 @@ func (e *editor) changes(items []EditItem) ([]Change, error) {
 		if err != nil {
 			return nil, err
 		}
-		if ownersExist && key.Kind == KindRRset && key.View != "" {
+		if ownersExist && (key.Kind == KindRRset || key.Kind == KindGenerateRule) && key.View != "" {
 			if ownersExist, err = e.viewActive(key.zoneKey()); err != nil {
 				return nil, err
 			}
@@ -429,18 +429,33 @@ func (e *editor) run(changes []preparedChange) error {
 	}
 	var errs itemErrors
 	checkViewZones := map[dns.Name]struct{}{}
+	checkGenerateZones := map[Key]struct{}{}
 	for _, c := range changes {
 		_, ownersExist, err := e.ownersOf(c.Key)
 		if err != nil {
 			return err
 		}
-		if ownersExist && c.Key.Kind == KindRRset && c.Key.View != "" {
+		if ownersExist && (c.Key.Kind == KindRRset || c.Key.Kind == KindGenerateRule) && c.Key.View != "" {
 			if ownersExist, err = e.viewActive(c.Key.zoneKey()); err != nil {
 				return err
 			}
 		}
 		if !ownersExist {
 			errs.add(c, "", ErrNoOwner)
+		}
+		if c.Key.Kind == KindGenerateRule && c.Op != OpDelete && ownersExist {
+			defKey := ZoneKey(c.Key.Zone)
+			def, err := e.load(defKey)
+			if err != nil {
+				return err
+			}
+			if !def.exists(defKey) {
+				errs.add(c, "", ErrNoOwner)
+			} else if kind := NormalizeZoneKind(ParseZoneData(def.value).Kind); kind != ZoneKindPrimary {
+				errs.add(c, "", fmt.Errorf("%s (%s): %w", defKey, kind, ErrZoneReadOnly))
+			} else {
+				checkGenerateZones[c.Key.zoneKey()] = struct{}{}
+			}
 		}
 		if c.Key.Kind == KindZone && c.Key.View != "" && c.Op != OpDelete {
 			defKey := ZoneKey(c.Key.Zone)
@@ -512,6 +527,23 @@ func (e *editor) run(changes []preparedChange) error {
 			for _, c := range changes {
 				if c.Key.Kind == KindZone && c.Key.Zone == z && c.Key.View != "" && c.Op.creates() {
 					errs.add(c, "", ErrTooManyViews)
+				}
+			}
+		}
+	}
+	// Enforce MaxGenerateRulesPerZone (128) per (zone, view) after settle (specs/023 §1).
+	for zk := range checkGenerateZones {
+		var count int
+		if _, err := e.t.get(
+			"SELECT count(*) FROM item WHERE kind = 'generate-rule' AND zone = ? AND view = ? AND value IS NOT NULL",
+			[]any{nameKey(zk.Zone), zk.View}, &count,
+		); err != nil {
+			return err
+		}
+		if count > MaxGenerateRulesPerZone {
+			for _, c := range changes {
+				if c.Key.Kind == KindGenerateRule && c.Key.zoneKey() == zk && c.Op != OpDelete {
+					errs.add(c, "", ErrGenerateLimit)
 				}
 			}
 		}
