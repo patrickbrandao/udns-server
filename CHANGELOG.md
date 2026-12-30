@@ -3,6 +3,33 @@
 All notable changes to this project are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **Add F21 `$GENERATE` HTTP API, 5 MCP tools (`49` total), CLI `zone generate`, OpenAPI contract, role matrix, and server wiring (`internal/api/`, `internal/mcp/`, `cmd/udns-server/`, `openapi.yaml`, `test/roles/matrix.go`, `web/src/api/`, `docs/`):**
+  (1) extended `openapi.yaml` to 114 operations and 56 problem codes by adding `GET /zones/{zone}/generate`,
+  `POST /zones/{zone}/generate` (structured `range`/`cidr` or raw BIND `directive`, `dry_run` 5-first/5-last samples,
+  `linked_pair` anti-oracle `404 not_found` check, and 128-rule `409 limit_reached`), `PUT /zones/{zone}/generate/{id}`
+  (`If-Match` required), `DELETE /zones/{zone}/generate/{id}` (`If-Match` optional), and
+  `POST /zones/{zone}/generate/preview` (live lookup precedence simulation across explicit, `$GENERATE`, `auto_ptr`,
+  wildcard, ENT, NXDOMAIN, overrides, paired preview, and unsaved candidate rules), added `generate_mode`
+  (`dynamic`|`expand`) and `generate_rules` to `POST /zones/{zone}/import`, exported active `$GENERATE` directives in
+  `GET /zones/{zone}/export`, exposed `D-0067`-sanitized `generate_rule_count` and `generate_warnings` on `Zone`/`View`,
+  removed the obsolete `ErrAutoPTRWithDNSSEC` rejection (`D-0072`), and synchronized `internal/api/openapi.json` and
+  `web/src/api/contract.ts`/`shapes.ts`;
+  (2) expanded the MCP server (`internal/mcp`) to 49 tools with `list_generate_rules`, `create_generate_rule`,
+  `update_generate_rule`, `delete_generate_rule`, and `preview_generate_rule` (plus `generate_mode` on `import_zone` and
+  `$GENERATE` export on `export_zone`), gating write tools on `manage_generate`, enforcing `views_mode: "explicit"` and
+  `D-0067` sanitization, and recording `origin="mcp"`;
+  (3) added CLI `udns-server zone generate list|add|delete|preview` (online over `udns.sock` and offline fallback, plus
+  bash/zsh completions), updated `zone import`/`export`/`check`/`mem` for BIND `$GENERATE` directives, wired
+  `dnssec.dynamic_*` into `SignerOptions.Dynamic`, `transfer.max_xfr_expand` into `TransferOptions`, and exposed
+  `udns_dnssec_dynamic_*` metrics on `/metrics`;
+  (4) expanded `test/roles/matrix.go` to 114/114 operations with F21 multi-tenant assertions (`manage_generate`,
+  `views_mode: "explicit"`, `linked_pair` `404` anti-oracle, and `D-0067` sanitization) and updated English docs
+  (`docs/api.md`, `docs/mcp.md`, `docs/cli.md`) (task `138`).
+
 ## [0.17.0] - 2026-12-30
 
 ### Added

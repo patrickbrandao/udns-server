@@ -122,6 +122,11 @@ POST /keys/tls/acme/roll-account-key administrator
 GET /keys/system administrator
 POST /keys/system/generate-secret administrator
 POST /keys/system/rotate-master-key administrator
+GET /zones/{zone}/generate viewer
+POST /zones/{zone}/generate administrator
+POST /zones/{zone}/generate/preview viewer
+PUT /zones/{zone}/generate/{id} administrator
+DELETE /zones/{zone}/generate/{id} administrator
 `
 
 func TestContractHasTheRoutesOfTheSpec(t *testing.T) {

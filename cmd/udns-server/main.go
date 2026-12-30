@@ -205,6 +205,7 @@ var commands = []command{
 		{name: "mem", summary: "estimate memory usage for a zone or file", run: runZoneMem},
 		{name: "resync", summary: "trigger an immediate refresh/AXFR for a secondary zone", run: runZoneResync},
 		{name: "notify", summary: "send a manual DNS NOTIFY for a primary or catalog zone", run: runZoneNotify},
+		{name: "generate", summary: "manage dynamic $GENERATE rules (list|add|delete|preview)", run: runZoneGenerate},
 	}},
 }
 

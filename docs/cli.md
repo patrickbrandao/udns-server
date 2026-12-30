@@ -31,7 +31,7 @@ Run `udns-server help` for the list of commands, and `udns-server <command> -h` 
 | `query-log on\|off` | enables or disables DNS query logging globally or per zone |
 | `server remove` | removes a server from the synchronization group |
 | `version` | shows version, commit and platform |
-| `zone import\|export\|check\|mem\|resync\|notify` | imports, exports, validates offline, estimates memory, resyncs or notifies zones |
+| `zone import\|export\|check\|mem\|resync\|notify\|generate` | imports, exports, validates offline, estimates memory, resyncs, notifies zones or manages dynamic `$GENERATE` rules |
 
 Options accept one or two dashes: `--json` and `-json` are the same. Commands that read the configuration take
 `--config <file>`; without it, the file is `UDNS_CONFIG`, then `/etc/udns/server/config.yaml` (`/data/config.yaml` in
@@ -74,7 +74,7 @@ Starts the server in the foreground, in this order:
 10. prepares the shared server TLS certificate from PEM files (`https.cert_file`/`key_file`, with automatic file watch reload) or ACME (`https.acme.enabled` with `accept_terms: true`, using HTTP-01 on `http.listen` and/or TLS-ALPN-01 on `https.listen`) whenever `https.listen`, `dot.listen` or `doq.listen` is configured;
 11. opens the [DNS service](dns.md) on `dns.listen` (UDP and TCP), `dot.listen` ([DoT](dot-doh.md), RFC 7858, TCP) and `doq.listen` ([DoQ](dot-doh.md), RFC 9250, UDP), restoring any persisted query-log or debug switch deadlines;
 12. opens the [web interface](web-interface.md#opening-it) (`/`), the [HTTP API](api.md) (`/api/v1`), the [MCP server](mcp.md) (`/mcp`) and, when `doh.enabled` is true, [DoH](dot-doh.md) (`/dns-query`, RFC 8484) on `http.listen`, `http.unix_socket` and, with a certificate or ACME, on `https.listen` (TCP, plus UDP/QUIC when `doh.http3` is true);
-13. opens the local administration socket `udns.sock` (`0600`) in `data_dir` for CLI commands (`status`, `healthcheck`, `admin reset-password`, `server remove`, `query-log`, `debug`, `backup create`, `backup restore --zone`, `zone import`, `zone export`, `zone mem`, `zone resync`, `zone notify`; `healthcheck` queries `udns.sock` first and falls back to `/readyz` on `metrics.listen`) and runs a 60-second background sweep that removes expired RRsets (`expires_at`) via synchronized batches;
+13. opens the local administration socket `udns.sock` (`0600`) in `data_dir` for CLI commands (`status`, `healthcheck`, `admin reset-password`, `server remove`, `query-log`, `debug`, `backup create`, `backup restore --zone`, `zone import`, `zone export`, `zone mem`, `zone resync`, `zone notify`, `zone generate`; `healthcheck` queries `udns.sock` first and falls back to `/readyz` on `metrics.listen`) and runs a 60-second background sweep that removes expired RRsets (`expires_at`) via synchronized batches;
 14. is ready, logs a `started` record, and sends `READY=1` over `NOTIFY_SOCKET` (`sd_notify`) when running under systemd `Type=notify`. A server that waits for its first copy logs `started` too, and is not ready until the first copy finishes: see below.
 
 A server without data does not know where they come from, and does not start without one of these:
@@ -542,15 +542,17 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false \
 ### `zone import`
 
 ```sh
-udns-server zone import [--config <file>] [--zone <name>] [--format auto|bind|route53|cloudflare|gcp|azure|technitium] [--overwrite] [--dry-run] [--json] <file>
+udns-server zone import [--config <file>] [--zone <name>] [--format auto|bind|route53|cloudflare|gcp|azure|technitium] [--generate-mode dynamic|expand] [--overwrite] [--dry-run] [--json] <file>
 ```
 
 Imports DNS records from a BIND RFC 1035 zone file or cloud JSON export (Route 53, Cloudflare, GCP, Azure, Technitium)
 into an existing primary zone. Works with the server running (over `udns.sock`) or stopped (opening the local database
 offline). Preserves `; disabled` and `; comment:` annotations (and Technitium `disabled`/`comments` fields) in zone
-metadata so disabled RRsets remain excluded from DNS answers, DNSSEC signing, and AXFR. Apex `SOA` and `NS` records are
-never imported disabled (a warning is emitted instead). Use `--dry-run` to validate without writing, and `--overwrite` to
-remove existing non-apex records absent from the import file.
+metadata so disabled RRsets remain excluded from DNS answers, DNSSEC signing, and AXFR. BIND `$GENERATE` directives are
+imported as dynamic rules by default (`--generate-mode dynamic`), or statically expanded up to 4096 records with
+`--generate-mode expand`. Apex `SOA` and `NS` records are never imported disabled (a warning is emitted instead). Use
+`--dry-run` to validate without writing, and `--overwrite` to remove existing non-apex records (and existing dynamic
+`$GENERATE` rules when importing dynamic rules) absent from the import file.
 
 ### `zone export`
 
@@ -561,7 +563,7 @@ udns-server zone export [--config <file>] [--output <file>] [--json] <zone>
 Exports a primary or secondary zone as a standards-compliant RFC 1035 BIND zone file, writing to standard output (or
 `--output <file>` with mode `0600`). Works with the server running (over `udns.sock`) or stopped (offline). Active and
 disabled RRsets are emitted (inactive superseded RRsets are excluded), round-tripping `; disabled` and `; comment:`
-annotations for primary zones.
+annotations plus active own `$GENERATE` directives for primary zones.
 
 ### `zone check`
 
@@ -569,9 +571,9 @@ annotations for primary zones.
 udns-server zone check [--zone <name>] [--format auto|bind|route53|cloudflare|gcp|azure|technitium] [--json] <file>
 ```
 
-Validates a BIND RFC 1035 or cloud JSON zone file offline without a running server. Infers the zone origin from
-`$ORIGIN`, the first `SOA` owner name, or the file basename when `--zone` is omitted. Exits `0` when valid (warnings do
-not fail validation), `1` on parse or zone validation errors, and `2` on usage errors.
+Validates a BIND RFC 1035 (including `$GENERATE` directives) or cloud JSON zone file offline without a running server.
+Infers the zone origin from `$ORIGIN`, the first `SOA` owner name, or the file basename when `--zone` is omitted. Exits
+`0` when valid (warnings do not fail validation), `1` on parse or zone validation errors, and `2` on usage errors.
 
 ### `zone mem`
 
@@ -579,13 +581,37 @@ not fail validation), `1` on parse or zone validation errors, and `2` on usage e
 udns-server zone mem [--config <file>] [--zone <name>] [--format <fmt>] [--denial nsec|nsec3] [--keys <n>] [--json] <zone|file>
 ```
 
-Estimates in-memory footprint for a zone, aligned with `specs/006` (`dnssec.SizeOf`):
+Estimates in-memory footprint for a zone, aligned with `specs/006` (`dnssec.SizeOf`), handling BIND `$GENERATE`
+directives cleanly and reporting active dynamic rule counts:
 
 - When `<zone|file>` is an existing file on disk, parses it offline and reports unsigned memory, DNSSEC estimate for the
-  chosen `--denial`/`--keys`, total bytes, and side-by-side NSEC vs NSEC3 estimates.
+  chosen `--denial`/`--keys`, total bytes, dynamic rule count, and side-by-side NSEC vs NSEC3 estimates.
 - Otherwise, queries the running server over `udns.sock` first (reporting the live served zone's unsigned memory,
-  attached DNSSEC footprint or projected estimate if unsigned, and active named views) and falls back to opening the
-  local database offline via `--config` when the server is stopped.
+  attached DNSSEC footprint or projected estimate if unsigned, active named views, and dynamic `$GENERATE` rule count)
+  and falls back to opening the local database offline via `--config` when the server is stopped.
+
+### `zone generate`
+
+```sh
+udns-server zone generate list [--config <file>] [--view <name>] [--json] <zone>
+udns-server zone generate add [--config <file>] [--view <name>] [--directive <bind> | --mode range|cidr ...] [--linked-pair] [--linked-zone <zone>] [--dry-run] [--json] <zone>
+udns-server zone generate delete [--config <file>] [--view <name>] [--id <rule-id>] [--json] <zone> [<rule-id>]
+udns-server zone generate preview [--config <file>] [--view <name>] [--qname <name>] [--ip <addr>] [--type <rrtype>] [--directive <bind> | --mode ...] [--json] <zone>
+```
+
+Manages dynamic `$GENERATE` rules on a primary zone or named view (works with the server running over `udns.sock` or
+stopped in offline mode; writes record `generate.create` and `generate.delete` entries in `audit_log` with origin `cli`):
+
+- `list`: shows own and inherited paired rules together with operational warnings.
+- `add`: creates a rule from a raw BIND directive (`--directive "$GENERATE 1-254 host-$ A 192.0.2.$"`) or structured
+  flags (`--mode range` with `--start`/`--stop`/`--step`/`--lhs`/`--ttl`/`--type`/`--rhs`, or `--mode cidr` with
+  `--cidr`/`--type`/`--template`/`--separator`), with optional `--priority`, `--disabled`, `--comment`, `--linked-pair`,
+  `--linked-zone`, `--linked-view`, `--suppress-paired-override`, `--override-mode`, `--expand-in-xfr`, and `--dry-run`
+  (validates and prints the first 5 and last 5 synthesized samples on both sides without writing).
+- `delete`: deletes an own rule by ID (either as a second positional argument `<rule-id>` or via `--id <rule-id>`).
+- `preview`: simulates runtime DNS lookup precedence (`explicit`, `generate`, `auto_ptr`, `wildcard`, `ent`, `nxdomain`),
+  override flags, and paired forward↔reverse output for `--qname` and/or `--ip` (optionally evaluating an unsaved
+  candidate rule).
 
 ### `zone resync` and `zone notify`
 

@@ -20,17 +20,19 @@ import (
 
 // viewResponse is the schema View of the contract.
 type viewResponse struct {
-	Name          string             `json:"name"`
-	Priority      int                `json:"priority"`
-	Networks      []string           `json:"networks"`
-	Countries     []string           `json:"countries"`
-	Private       bool               `json:"private"`
-	Sets          int                `json:"sets"`
-	Inactive      int                `json:"inactive"`
-	RecordGroups  []string           `json:"record_groups"`
-	GroupWarnings []groupWarningView `json:"group_warnings,omitempty"`
-	Role          string             `json:"role,omitempty"`
-	Version       string             `json:"version"`
+	Name              string                `json:"name"`
+	Priority          int                   `json:"priority"`
+	Networks          []string              `json:"networks"`
+	Countries         []string              `json:"countries"`
+	Private           bool                  `json:"private"`
+	Sets              int                   `json:"sets"`
+	Inactive          int                   `json:"inactive"`
+	RecordGroups      []string              `json:"record_groups"`
+	GroupWarnings     []groupWarningView    `json:"group_warnings,omitempty"`
+	GenerateRuleCount int                   `json:"generate_rule_count"`
+	GenerateWarnings  []GenerateWarningView `json:"generate_warnings,omitempty"`
+	Role              string                `json:"role,omitempty"`
+	Version           string                `json:"version"`
 }
 
 func formatView(v store.ViewInfo) viewResponse {
@@ -47,20 +49,22 @@ func formatView(v store.ViewInfo) viewResponse {
 		groups = []string{}
 	}
 	return viewResponse{
-		Name:          v.View,
-		Priority:      v.Priority,
-		Networks:      nets,
-		Countries:     countries,
-		Private:       v.Private,
-		Sets:          v.Sets,
-		Inactive:      v.Inactive,
-		RecordGroups:  groups,
-		GroupWarnings: toGroupWarnings(v.Zone, v.GroupWarnings),
-		Version:       v.Version.String(),
+		Name:              v.View,
+		Priority:          v.Priority,
+		Networks:          nets,
+		Countries:         countries,
+		Private:           v.Private,
+		Sets:              v.Sets,
+		Inactive:          v.Inactive,
+		RecordGroups:      groups,
+		GroupWarnings:     toGroupWarnings(v.Zone, v.GroupWarnings),
+		GenerateRuleCount: v.GenerateRulesCount + v.PairedGenerateRulesCount,
+		GenerateWarnings:  SanitizeGenerateWarnings(v.GenerateWarnings, nil, nil),
+		Version:           v.Version.String(),
 	}
 }
 
-func formatViewFor(r *request, v store.ViewInfo) viewResponse {
+func (a *API) formatViewFor(r *request, v store.ViewInfo) (viewResponse, error) {
 	res := formatView(v)
 	if r != nil && r.caller != nil {
 		if role, err := r.caller.ViewRole(r, v.Zone, v.View); err == nil {
@@ -86,8 +90,20 @@ func formatViewFor(r *request, v store.ViewInfo) viewResponse {
 			}
 			res.GroupWarnings = vis
 		}
+		rawGenWarns := a.Store.GenerateWarnings(v.Zone, v.View, a.effectiveMaxXFRExpand())
+		if len(rawGenWarns) > 0 {
+			rules, lerr := a.Store.ListGenerateRules(r, v.Zone, v.View)
+			if lerr != nil && !errors.Is(lerr, store.ErrNotFound) {
+				return viewResponse{}, lerr
+			}
+			res.GenerateWarnings = SanitizeGenerateWarnings(rawGenWarns, rules, func(targetZone dns.Name, targetView string) bool {
+				return canCallerReadZoneView(r, r.caller, targetZone, targetView)
+			})
+		} else {
+			res.GenerateWarnings = nil
+		}
 	}
-	return res
+	return res, nil
 }
 
 // isViewForbiddenType reports whether a record type cannot be overridden in a named view (specs/017, D-0053).
@@ -297,7 +313,11 @@ func (a *API) listViews(r *request) (reply, error) {
 		if !vr.AtLeast(auth.Viewer) {
 			continue
 		}
-		items = append(items, formatViewFor(r, v))
+		item, ferr := a.formatViewFor(r, v)
+		if ferr != nil {
+			return reply{}, ferr
+		}
+		items = append(items, item)
 	}
 	return reply{body: map[string]any{"items": items}}, nil
 }
@@ -314,7 +334,11 @@ func (a *API) getView(r *request) (reply, error) {
 	if !ok {
 		return reply{}, notFound()
 	}
-	return reply{body: formatViewFor(r, v), version: v.Version}, nil
+	body, ferr := a.formatViewFor(r, v)
+	if ferr != nil {
+		return reply{}, ferr
+	}
+	return reply{body: body, version: v.Version}, nil
 }
 
 func (a *API) createView(r *request) (reply, error) {
@@ -395,7 +419,11 @@ func (a *API) createView(r *request) (reply, error) {
 	)
 	a.audit(r, "view.create", nameText(r.zone)+"/"+name,
 		fmt.Sprintf("priority=%d networks=%d countries=%d groups=%d", v.Priority, len(v.Networks), len(v.Countries), len(v.RecordGroups)))
-	return reply{status: http.StatusCreated, body: formatViewFor(r, v), version: v.Version}, nil
+	body, ferr := a.formatViewFor(r, v)
+	if ferr != nil {
+		return reply{}, ferr
+	}
+	return reply{status: http.StatusCreated, body: body, version: v.Version}, nil
 }
 
 func viewCreateProblem(zone dns.Name, err error) error {
@@ -511,7 +539,11 @@ func (a *API) putView(r *request) (reply, error) {
 	)
 	a.audit(r, "view.update", nameText(r.zone)+"/"+name,
 		fmt.Sprintf("priority=%d networks=%d countries=%d groups=%d", v.Priority, len(v.Networks), len(v.Countries), len(v.RecordGroups)))
-	return reply{body: formatViewFor(r, v), version: v.Version}, nil
+	body, ferr := a.formatViewFor(r, v)
+	if ferr != nil {
+		return reply{}, ferr
+	}
+	return reply{body: body, version: v.Version}, nil
 }
 
 func (a *API) deleteView(r *request) (reply, error) {
@@ -549,7 +581,11 @@ func (a *API) viewWriteProblem(r *request, name string, err error) error {
 		if !exists {
 			return notFound()
 		}
-		return conflict("view", formatViewFor(r, cur))
+		body, ferr := a.formatViewFor(r, cur)
+		if ferr != nil {
+			return ferr
+		}
+		return conflict("view", body)
 	}
 	if errors.Is(err, store.ErrNotExist) {
 		return notFound()

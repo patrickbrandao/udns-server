@@ -54,7 +54,7 @@ _udns_server() {
             group)      COMPREPLY=( $(compgen -W "secret list show create delete attach detach" -- "${cur}") ); return 0 ;;
             query-log)  COMPREPLY=( $(compgen -W "on off" -- "${cur}") ); return 0 ;;
             server)     COMPREPLY=( $(compgen -W "remove" -- "${cur}") ); return 0 ;;
-            zone)       COMPREPLY=( $(compgen -W "import export check mem resync notify" -- "${cur}") ); return 0 ;;
+            zone)       COMPREPLY=( $(compgen -W "import export check mem resync notify generate" -- "${cur}") ); return 0 ;;
         esac
     fi
 
@@ -69,6 +69,18 @@ _udns_server() {
             ;;
         --denial)
             COMPREPLY=( $(compgen -W "nsec nsec3" -- "${cur}") )
+            return 0
+            ;;
+        --generate-mode)
+            COMPREPLY=( $(compgen -W "dynamic expand" -- "${cur}") )
+            return 0
+            ;;
+        --mode)
+            COMPREPLY=( $(compgen -W "range cidr" -- "${cur}") )
+            return 0
+            ;;
+        --override-mode)
+            COMPREPLY=( $(compgen -W "rrtype owner" -- "${cur}") )
             return 0
             ;;
     esac
@@ -99,7 +111,7 @@ _udns_server() {
     case "${cmd}:${sub}" in
         zone:import)
             if [[ "${cur}" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--config --zone --format --overwrite --dry-run --json -h --help" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "--config --zone --format --generate-mode --overwrite --dry-run --json -h --help" -- "${cur}") )
             else
                 COMPREPLY=( $(compgen -f -- "${cur}") )
             fi
@@ -123,6 +135,18 @@ _udns_server() {
             ;;
         zone:resync|zone:notify)
             COMPREPLY=( $(compgen -W "--config --timeout --json -h --help" -- "${cur}") )
+            ;;
+        zone:generate)
+            if [[ ${COMP_CWORD} -eq 3 ]]; then
+                COMPREPLY=( $(compgen -W "list add delete preview" -- "${cur}") )
+            else
+                case "${COMP_WORDS[3]}" in
+                    list)    COMPREPLY=( $(compgen -W "--config --view --json -h --help" -- "${cur}") ) ;;
+                    add)     COMPREPLY=( $(compgen -W "--config --view --directive --mode --start --stop --step --lhs --ttl --type --rhs --cidr --template --separator --priority --disabled --comment --linked-pair --linked-zone --linked-view --suppress-paired-override --override-mode --expand-in-xfr --dry-run --json -h --help" -- "${cur}") ) ;;
+                    delete)  COMPREPLY=( $(compgen -W "--config --view --id --json -h --help" -- "${cur}") ) ;;
+                    preview) COMPREPLY=( $(compgen -W "--config --view --qname --ip --type --directive --mode --start --stop --step --lhs --ttl --rule-type --rhs --cidr --template --separator --linked-pair --linked-zone --linked-view --suppress-paired-override --override-mode --json -h --help" -- "${cur}") ) ;;
+                esac
+            fi
             ;;
         config:check)
             COMPREPLY=( $(compgen -W "--config --json -h --help" -- "${cur}") )
@@ -344,6 +368,7 @@ _udns_server() {
                 'mem:estimate memory usage for a zone or file'
                 'resync:trigger an immediate refresh/AXFR for a secondary zone'
                 'notify:send a manual DNS NOTIFY for a primary or catalog zone'
+                'generate:manage dynamic $GENERATE rules (list|add|delete|preview)'
             )
             if (( CURRENT == 3 )); then _describe -t commands 'zone subcommand' subcmds; return; fi
             case "$words[3]" in
@@ -352,6 +377,7 @@ _udns_server() {
                         '--config[configuration file]:file:_files' \
                         '--zone[zone origin name]:zone:' \
                         '--format[input format]:format:(auto bind route53 cloudflare gcp azure technitium)' \
+                        '--generate-mode[how BIND $GENERATE directives are imported]:mode:(dynamic expand)' \
                         '--overwrite[replace all non-apex records with imported ones]' \
                         '--dry-run[validate without writing]' \
                         '--json[print as JSON]' \
@@ -383,6 +409,47 @@ _udns_server() {
                     ;;
                 resync|notify)
                     _arguments '--config[configuration file]:file:_files' '--timeout[operation timeout]:duration:' '--json[print as JSON]' '*:zone:'
+                    ;;
+                generate)
+                    local -a gencmds=(
+                        'list:list own and inherited $GENERATE rules'
+                        'add:add or dry-run a dynamic $GENERATE rule'
+                        'delete:delete an own $GENERATE rule by ID'
+                        'preview:simulate lookup precedence and pairing'
+                    )
+                    if (( CURRENT == 4 )); then _describe -t commands 'zone generate subcommand' gencmds; return; fi
+                    case "$words[4]" in
+                        list)
+                            _arguments '--config[configuration file]:file:_files' '--view[named view]:view:' '--json[print as JSON]' '*:zone:'
+                            ;;
+                        add)
+                            _arguments \
+                                '--config[configuration file]:file:_files' \
+                                '--view[named view]:view:' \
+                                '--directive[raw BIND $GENERATE directive]:directive:' \
+                                '--mode[rule mode]:mode:(range cidr)' \
+                                '--start[range start]:n:' '--stop[range stop]:n:' '--step[range step]:n:' \
+                                '--lhs[owner template]:lhs:' '--ttl[TTL in seconds]:ttl:' '--type[DNS record type]:type:' '--rhs[rdata template]:rhs:' \
+                                '--cidr[CIDR prefix]:cidr:' '--template[hostname template]:template:' '--separator[IP separator]:sep:' \
+                                '--priority[rule priority]:n:' '--disabled[create disabled]' '--comment[operator comment]:text:' \
+                                '--linked-pair[bidirectional pairing]' '--linked-zone[complementary zone]:zone:' '--linked-view[complementary view]:view:' \
+                                '--suppress-paired-override[suppress paired override]' '--override-mode[override mode]:mode:(rrtype owner)' \
+                                '--expand-in-xfr[expand in AXFR/IXFR]' '--dry-run[validate without writing]' '--json[print as JSON]' '*:zone:'
+                            ;;
+                        delete)
+                            _arguments '--config[configuration file]:file:_files' '--view[named view]:view:' '--id[rule ID]:id:' '--json[print as JSON]' '1:zone:' '2:rule-id:'
+                            ;;
+                        preview)
+                            _arguments \
+                                '--config[configuration file]:file:_files' \
+                                '--view[named view]:view:' \
+                                '--qname[owner name]:qname:' '--ip[IPv4 or IPv6 address]:ip:' '--type[query RR type]:type:' \
+                                '--directive[candidate BIND directive]:directive:' '--mode[candidate mode]:mode:(range cidr)' \
+                                '--cidr[candidate CIDR]:cidr:' '--template[candidate template]:template:' \
+                                '--linked-pair[candidate linked_pair]' '--linked-zone[candidate linked zone]:zone:' \
+                                '--json[print as JSON]' '*:zone:'
+                            ;;
+                    esac
                     ;;
             esac
             ;;

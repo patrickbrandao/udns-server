@@ -34,35 +34,39 @@ import (
 // same ones that could read and change the database. What goes over it is between two processes of the same version, and is
 // not a public contract.
 const (
-	localSocket            = "udns.sock"
-	localOperator          = "local operator"
-	localReset             = "/reset-password"
-	localHealthz           = "/healthz"
-	localReadyz            = "/readyz"
-	localStatus            = "/status"
-	localServerRemove      = "/server/remove"
-	localQueryLog          = "/query-log"
-	localDebug             = "/debug"
-	localBackupCreate      = "/backup/create"
-	localBackupRestoreZone = "/backup/restore-zone"
-	localZoneResync        = "/zone/resync"
-	localZoneNotify        = "/zone/notify"
-	localZoneImport        = "/zone/import"
-	localZoneExport        = "/zone/export"
-	localZoneMem           = "/zone/mem"
-	localGroupList         = "/group/list"
-	localGroupShow         = "/group/show"
-	localGroupCreate       = "/group/create"
-	localGroupDelete       = "/group/delete"
-	localGroupAttach       = "/group/attach"
-	localGroupDetach       = "/group/detach"
-	localTime              = 30 * time.Second
-	backupLocalTime        = 5 * time.Minute
-	maxZoneActionTimeout   = 10 * time.Minute
-	maxLocal               = 16 << 10
-	maxZoneLocal           = 4 << 20
-	maxLocalReply          = 4 << 20
-	maxSwitchHours         = 72
+	localSocket              = "udns.sock"
+	localOperator            = "local operator"
+	localReset               = "/reset-password"
+	localHealthz             = "/healthz"
+	localReadyz              = "/readyz"
+	localStatus              = "/status"
+	localServerRemove        = "/server/remove"
+	localQueryLog            = "/query-log"
+	localDebug               = "/debug"
+	localBackupCreate        = "/backup/create"
+	localBackupRestoreZone   = "/backup/restore-zone"
+	localZoneResync          = "/zone/resync"
+	localZoneNotify          = "/zone/notify"
+	localZoneImport          = "/zone/import"
+	localZoneExport          = "/zone/export"
+	localZoneMem             = "/zone/mem"
+	localZoneGenerateList    = "/zone/generate/list"
+	localZoneGenerateAdd     = "/zone/generate/add"
+	localZoneGenerateDelete  = "/zone/generate/delete"
+	localZoneGeneratePreview = "/zone/generate/preview"
+	localGroupList           = "/group/list"
+	localGroupShow           = "/group/show"
+	localGroupCreate         = "/group/create"
+	localGroupDelete         = "/group/delete"
+	localGroupAttach         = "/group/attach"
+	localGroupDetach         = "/group/detach"
+	localTime                = 30 * time.Second
+	backupLocalTime          = 5 * time.Minute
+	maxZoneActionTimeout     = 10 * time.Minute
+	maxLocal                 = 16 << 10
+	maxZoneLocal             = 4 << 20
+	maxLocalReply            = 4 << 20
+	maxSwitchHours           = 72
 )
 
 // resetResult is the output of admin reset-password --json, whose field names are part of the command line contract. It is
@@ -289,6 +293,42 @@ func (s *server) startLocal(context.Context) error {
 		}
 		res := zoneMemFromStore(s.db, req)
 		writeLocalJSON(w, s.logger, "zone mem", res)
+	})
+	mux.HandleFunc("POST "+localZoneGenerateList, func(w http.ResponseWriter, r *http.Request) {
+		var req zoneGenerateListRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxLocal)).Decode(&req); err != nil {
+			http.Error(w, "invalid zone generate list request", http.StatusBadRequest)
+			return
+		}
+		res := listZoneGenerateLocal(r.Context(), s.db, s.cfg.Transfer.MaxXFRExpand, req)
+		writeLocalJSON(w, s.logger, "zone generate list", res)
+	})
+	mux.HandleFunc("POST "+localZoneGenerateAdd, func(w http.ResponseWriter, r *http.Request) {
+		var req zoneGenerateAddRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxLocal)).Decode(&req); err != nil {
+			http.Error(w, "invalid zone generate add request", http.StatusBadRequest)
+			return
+		}
+		res := addZoneGenerateLocal(r.Context(), s.db, s.logger, s.cfg.Transfer.MaxXFRExpand, req)
+		writeLocalJSON(w, s.logger, "zone generate add", res)
+	})
+	mux.HandleFunc("POST "+localZoneGenerateDelete, func(w http.ResponseWriter, r *http.Request) {
+		var req zoneGenerateDeleteRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxLocal)).Decode(&req); err != nil {
+			http.Error(w, "invalid zone generate delete request", http.StatusBadRequest)
+			return
+		}
+		res := deleteZoneGenerateLocal(r.Context(), s.db, s.logger, req)
+		writeLocalJSON(w, s.logger, "zone generate delete", res)
+	})
+	mux.HandleFunc("POST "+localZoneGeneratePreview, func(w http.ResponseWriter, r *http.Request) {
+		var req zoneGeneratePreviewRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxLocal)).Decode(&req); err != nil {
+			http.Error(w, "invalid zone generate preview request", http.StatusBadRequest)
+			return
+		}
+		res := previewZoneGenerateLocal(s.db, req)
+		writeLocalJSON(w, s.logger, "zone generate preview", res)
 	})
 	mux.HandleFunc("POST "+localGroupList, func(w http.ResponseWriter, r *http.Request) {
 		var req groupListRequest

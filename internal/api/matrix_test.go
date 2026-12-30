@@ -16,7 +16,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
-// pending has the operations of the contract that the server does not have yet. All 109 operations of the
+// pending has the operations of the contract that the server does not have yet. All 114 operations of the
 // contract are now active.
 var pending = map[string]string{}
 
@@ -211,6 +211,73 @@ var samples = map[string]func(x *tester, who actor, n int) call{
 			ver = v.Version.String()
 		}
 		return call{path: "/zones/example.com/views/" + name, ifMatch: ver}
+	},
+	"listGenerateRules": func(*tester, actor, int) call {
+		return call{path: "/zones/example.com/generate"}
+	},
+	"createGenerateRule": func(_ *tester, _ actor, n int) call {
+		return call{
+			path: "/zones/example.com/generate",
+			body: map[string]any{
+				"directive": fmt.Sprintf("$GENERATE 1-5 host-%d-$ 300 IN A 192.0.2.$", n),
+			},
+		}
+	},
+	"previewGenerateRule": func(_ *tester, _ actor, _ int) call {
+		return call{
+			path: "/zones/example.com/generate/preview",
+			body: map[string]any{
+				"qname": "host-1",
+				"type":  "A",
+			},
+		}
+	},
+	"updateGenerateRule": func(x *tester, _ actor, n int) call {
+		gv, err := x.store.GetGenerateRule(x.t.Context(), mustName("example.com"), "", "shared-gen-rule")
+		if err != nil {
+			gv, _, err = x.store.CreateGenerateRule(x.t.Context(), mustName("example.com"), "", store.GenerateRule{
+				ID:    "shared-gen-rule",
+				Mode:  dns.GenerateModeRange,
+				Start: 1,
+				Stop:  5,
+				Step:  1,
+				LHS:   "gen-$",
+				TTL:   300,
+				Type:  "A",
+				RHS:   "192.0.2.$",
+			}, store.GenerateWriteMeta{Author: "test", Source: store.SourceCLI})
+			if err != nil {
+				x.t.Fatal(err)
+			}
+		}
+		return call{
+			path:    "/zones/example.com/generate/shared-gen-rule",
+			ifMatch: gv.Version.String(),
+			body: map[string]any{
+				"directive": fmt.Sprintf("$GENERATE 1-5 gen-$ %d IN A 192.0.2.$", 300+(n%60)),
+			},
+		}
+	},
+	"deleteGenerateRule": func(x *tester, who actor, n int) call {
+		id := "shared-gen-rule"
+		if who.Credential != contract.NoCredential && who.Credential != contract.AcmeTokenCredential &&
+			!who.TemporaryPassword && who.Role == contract.Administrator {
+			id = fmt.Sprintf("del-gen-%d", n)
+			if _, _, err := x.store.CreateGenerateRule(x.t.Context(), mustName("example.com"), "", store.GenerateRule{
+				ID:    id,
+				Mode:  dns.GenerateModeRange,
+				Start: 1,
+				Stop:  2,
+				Step:  1,
+				LHS:   fmt.Sprintf("del%d-$", n),
+				TTL:   300,
+				Type:  "A",
+				RHS:   "192.0.2.$",
+			}, store.GenerateWriteMeta{Author: "test", Source: store.SourceCLI}); err != nil {
+				x.t.Fatal(err)
+			}
+		}
+		return call{path: "/zones/example.com/generate/" + id}
 	},
 	"listRRsets": func(*tester, actor, int) call { return call{path: "/zones/example.com/rrsets"} },
 	// The records are the ones that a token for ACME challenges may use too.

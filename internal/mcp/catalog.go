@@ -37,25 +37,26 @@ const (
 )
 
 type toolSpec struct {
-	def                  Tool
-	minRole              auth.Role
-	minGroupRole         auth.GroupRole
-	globalAdmin          bool // requires auth.ManageServer (all-zones administrator token)
-	tenantAdminAllowed   bool // usable by globalAdmin or tenant_admin (specs/022 §2)
-	acmeAllowed          bool // usable by an acme_only or rules-restricted token
-	viewsRuleAllowed     bool // usable by a rules-restricted token that also has explicit views
-	requiresZone         bool // tool targets a single zone (requires at least one accessible zone in tools/list unless globalAdmin)
-	requiresGroupBind    bool // tool attaches/detaches groups on zones (requires ManageGroupsBinding capability)
-	requiresDNSSECManage bool // requires ManageDNSSEC capability on at least one zone (or globalAdmin)
-	requiresTSIGRead     bool // requires ReadTSIGKeys on at least one zone (or globalAdmin)
-	requiresTSIGManage   bool // requires ManageTSIG capability on at least one zone (or globalAdmin)
-	keyPolicy            keyPolicy
-	write                bool
-	noCache              bool // sets Pragma: no-cache in addition to Cache-Control: no-store
-	run                  func(s *Server, r *request, args jsontext.Value) (any, error)
+	def                    Tool
+	minRole                auth.Role
+	minGroupRole           auth.GroupRole
+	globalAdmin            bool // requires auth.ManageServer (all-zones administrator token)
+	tenantAdminAllowed     bool // usable by globalAdmin or tenant_admin (specs/022 §2)
+	acmeAllowed            bool // usable by an acme_only or rules-restricted token
+	viewsRuleAllowed       bool // usable by a rules-restricted token that also has explicit views
+	requiresZone           bool // tool targets a single zone (requires at least one accessible zone in tools/list unless globalAdmin)
+	requiresGroupBind      bool // tool attaches/detaches groups on zones (requires ManageGroupsBinding capability)
+	requiresDNSSECManage   bool // requires ManageDNSSEC capability on at least one zone (or globalAdmin)
+	requiresTSIGRead       bool // requires ReadTSIGKeys on at least one zone (or globalAdmin)
+	requiresTSIGManage     bool // requires ManageTSIG capability on at least one zone (or globalAdmin)
+	requiresGenerateManage bool // requires Editor + ManageGenerate capability on at least one zone/view (or globalAdmin)
+	keyPolicy              keyPolicy
+	write                  bool
+	noCache                bool // sets Pragma: no-cache in addition to Cache-Control: no-store
+	run                    func(s *Server, r *request, args jsontext.Value) (any, error)
 }
 
-// catalog holds the 44 tools defined in specs/012, specs/020, specs/021, specs/022, D-0055, D-0069, D-0070, and D-0071.
+// catalog holds the 49 tools defined in specs/012, specs/020, specs/021, specs/022, specs/023, D-0055, D-0069, D-0070, D-0071, and D-0072.
 // Accounts, passwords, tokens, and permissions remain strictly excluded from MCP (specs/012:36-37).
 var catalog = []toolSpec{
 	{
@@ -405,12 +406,13 @@ var catalog = []toolSpec{
 				"type":     "object",
 				"required": []string{"zone", "content"},
 				"properties": map[string]any{
-					"zone":      map[string]any{"type": "string", "description": "Complete DNS zone name."},
-					"view":      map[string]any{"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9][a-z0-9_-]*$", "description": "Optional named view identifier (omit for the default view)."},
-					"content":   map[string]any{"type": "string", "description": "Zone file or cloud JSON content to import."},
-					"format":    map[string]any{"type": "string", "enum": []string{"auto", "bind", "route53", "cloudflare", "gcp", "azure", "technitium"}, "description": "Input format (default auto)."},
-					"overwrite": map[string]any{"type": "boolean", "description": "When true, remove existing non-apex records absent from the import."},
-					"dry_run":   map[string]any{"type": "boolean", "description": "When true, validate and preview without writing."},
+					"zone":          map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"view":          map[string]any{"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9][a-z0-9_-]*$", "description": "Optional named view identifier (omit for the default view)."},
+					"content":       map[string]any{"type": "string", "description": "Zone file or cloud JSON content to import."},
+					"format":        map[string]any{"type": "string", "enum": []string{"auto", "bind", "route53", "cloudflare", "gcp", "azure", "technitium"}, "description": "Input format (default auto)."},
+					"overwrite":     map[string]any{"type": "boolean", "description": "When true, remove existing non-apex records absent from the import."},
+					"dry_run":       map[string]any{"type": "boolean", "description": "When true, validate and preview without writing."},
+					"generate_mode": map[string]any{"type": "string", "enum": []string{"dynamic", "expand"}, "description": "How BIND $GENERATE directives are imported: dynamic (default, requires manage_generate) or expand (up to 4096 records)."},
 				},
 				"additionalProperties": false,
 			},
@@ -431,7 +433,7 @@ var catalog = []toolSpec{
 	{
 		def: Tool{
 			Name:        "export_zone",
-			Description: "Export active records of a zone as an RFC 1035 BIND zone file (including disabled and comment metadata).",
+			Description: "Export active records and active $GENERATE directives of a zone as an RFC 1035 BIND zone file (including disabled and comment metadata).",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"zone"},
@@ -1417,6 +1419,142 @@ var catalog = []toolSpec{
 		write:       true,
 		run:         (*Server).toolRotateMasterKey,
 	},
+	{
+		def: Tool{
+			Name:        "list_generate_rules",
+			Description: "List own and active inherited paired $GENERATE rules and operational warnings for a zone or named view (sanitizing out-of-scope source zones per D-0067).",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone"},
+				"properties": map[string]any{
+					"zone": map[string]any{"type": "string", "description": "Complete DNS zone name, such as 0.2.192.in-addr.arpa or example.com."},
+					"view": map[string]any{"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9][a-z0-9_-]*$", "description": "Optional named view identifier (omit for the default view)."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "List $GENERATE rules",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:      auth.Viewer,
+		acmeAllowed:  false,
+		requiresZone: true,
+		run:          (*Server).toolListGenerateRules,
+	},
+	{
+		def: Tool{
+			Name:        "create_generate_rule",
+			Description: "Create or dry-run a dynamic $GENERATE rule (BIND syntax via directive or structured range/cidr mode) with optional bidirectional linked_pair synthesis. Requires Editor access plus manage_generate (and on the paired zone/view when linked_pair is true).",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"required":             []string{"zone"},
+				"properties":           generateRuleToolProperties(true, false),
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Create $GENERATE rule",
+				ReadOnlyHint:    false,
+				DestructiveHint: false,
+				IdempotentHint:  false,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:                auth.Editor,
+		acmeAllowed:            false,
+		requiresZone:           true,
+		requiresGenerateManage: true,
+		write:                  true,
+		run:                    (*Server).toolCreateGenerateRule,
+	},
+	{
+		def: Tool{
+			Name:        "update_generate_rule",
+			Description: "Update an existing own $GENERATE rule on a zone or named view with optimistic version checking. Requires Editor access plus manage_generate (and on the paired zone/view when linked_pair is true).",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"required":             []string{"zone", "id", "version"},
+				"properties":           generateRuleToolProperties(false, true),
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Update $GENERATE rule",
+				ReadOnlyHint:    false,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:                auth.Editor,
+		acmeAllowed:            false,
+		requiresZone:           true,
+		requiresGenerateManage: true,
+		write:                  true,
+		run:                    (*Server).toolUpdateGenerateRule,
+	},
+	{
+		def: Tool{
+			Name:        "delete_generate_rule",
+			Description: "Delete an existing own $GENERATE rule from a zone or named view and recompile owning and paired snapshots. Requires Editor access plus manage_generate; optional version enforces optimistic concurrency.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone", "id"},
+				"properties": map[string]any{
+					"zone":    map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"id":      map[string]any{"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[0-9A-Za-z_-]+$", "description": "Identifier of the own $GENERATE rule to delete."},
+					"view":    map[string]any{"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9][a-z0-9_-]*$", "description": "Optional named view identifier (omit for the default view)."},
+					"version": map[string]any{"type": "string", "minLength": 1, "maxLength": 64, "description": "Optional version read from list_generate_rules for optimistic concurrency."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Delete $GENERATE rule",
+				ReadOnlyHint:    false,
+				DestructiveHint: true,
+				IdempotentHint:  false,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:                auth.Editor,
+		acmeAllowed:            false,
+		requiresZone:           true,
+		requiresGenerateManage: true,
+		write:                  true,
+		run:                    (*Server).toolDeleteGenerateRule,
+	},
+	{
+		def: Tool{
+			Name:        "preview_generate_rule",
+			Description: "Simulate authoritative lookup precedence for a qname or IP against the served snapshot (and optional unsaved candidate rule), showing explicit vs $GENERATE vs Auto-PTR vs wildcard vs ENT vs NXDOMAIN, override status, cross-zone suppression, and paired preview.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone"},
+				"properties": map[string]any{
+					"zone":      map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"view":      map[string]any{"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9][a-z0-9_-]*$", "description": "Optional named view identifier (omit for the default view)."},
+					"qname":     map[string]any{"type": []string{"string", "null"}, "description": "Query name relative to the zone, @, or FQDN inside the zone."},
+					"ip":        map[string]any{"type": []string{"string", "null"}, "description": "IPv4 or IPv6 address to test against reverse or forward rules."},
+					"type":      map[string]any{"type": []string{"string", "null"}, "description": "Optional DNS record type (default PTR in reverse zones, A/AAAA for IP in forward zones, or ANY)."},
+					"candidate": map[string]any{"type": "object", "description": "Optional unsaved $GENERATE rule candidate to evaluate transiently.", "properties": generateRuleToolProperties(false, false), "additionalProperties": false},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Preview $GENERATE lookup",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:      auth.Viewer,
+		acmeAllowed:  false,
+		requiresZone: true,
+		run:          (*Server).toolPreviewGenerateRule,
+	},
 }
 
 func toolByName(name string) (toolSpec, bool) {
@@ -1455,6 +1593,7 @@ func (s *Server) allowedTools(r *request) ([]Tool, error) {
 	anyCanManageDNSSEC := false
 	anyCanReadTSIG := false
 	anyCanManageTSIG := false
+	anyCanManageGenerate := false
 	if globalAdmin {
 		maxRole = auth.Administrator
 		maxGroupRole = auth.GroupAdmin
@@ -1462,6 +1601,7 @@ func (s *Server) allowedTools(r *request) ([]Tool, error) {
 		anyCanManageDNSSEC = true
 		anyCanReadTSIG = true
 		anyCanManageTSIG = true
+		anyCanManageGenerate = true
 	} else {
 		for _, z := range s.Store.ZoneInfos() {
 			role, err := r.caller.Role(r, z.Zone)
@@ -1506,6 +1646,18 @@ func (s *Server) allowedTools(r *request) ([]Tool, error) {
 					for _, vn := range accessibleViews {
 						if r.caller.Check(r, auth.Request{Action: auth.ManageGroupsBinding, Zone: z.Zone, View: vn}) == nil {
 							anyCanBindGroup = true
+							break
+						}
+					}
+				}
+			}
+			if !anyCanManageGenerate && caps.ManageGenerate {
+				if defRole.AtLeast(auth.Editor) && r.caller.Check(r, auth.Request{Action: auth.EditRecords, Zone: z.Zone}, auth.Request{Action: auth.ManageGenerate, Zone: z.Zone}) == nil {
+					anyCanManageGenerate = true
+				} else {
+					for _, vn := range accessibleViews {
+						if r.caller.Check(r, auth.Request{Action: auth.EditRecords, Zone: z.Zone, View: vn}, auth.Request{Action: auth.ManageGenerate, Zone: z.Zone}) == nil {
+							anyCanManageGenerate = true
 							break
 						}
 					}
@@ -1587,6 +1739,9 @@ func (s *Server) allowedTools(r *request) ([]Tool, error) {
 			continue
 		}
 		if t.requiresTSIGManage && !globalAdmin && !anyCanManageTSIG {
+			continue
+		}
+		if t.requiresGenerateManage && !globalAdmin && !anyCanManageGenerate {
 			continue
 		}
 		out = append(out, t.def)

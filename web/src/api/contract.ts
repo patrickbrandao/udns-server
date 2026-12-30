@@ -73,9 +73,9 @@ export interface AuditPage {
   next_cursor: string | null;
 }
 
-/** Dynamic PTR synthesis settings for an unsigned reverse zone (F11, D-0057). */
+/** Dynamic PTR synthesis settings for a reverse zone (compatible with DNSSEC via on-the-fly RFC 4470 signing; F11, D-0072). */
 export interface AutoPTRConfig {
-  /** Whether dynamic PTR synthesis is active for this unsigned reverse zone. */
+  /** Whether dynamic PTR synthesis is active for this reverse zone. */
   enabled: boolean;
   /** Optional hostname prefix prepended to the formatted IP address. */
   prefix?: Untrusted;
@@ -86,9 +86,9 @@ export interface AutoPTRConfig {
   ttl?: number;
 }
 
-/** Input settings for dynamic PTR synthesis on an unsigned reverse zone (F11, D-0057). */
+/** Input settings for dynamic PTR synthesis on a reverse zone (compatible with DNSSEC via on-the-fly RFC 4470 signing; F11, D-0072). */
 export interface AutoPTRConfigInput {
-  /** Whether dynamic PTR synthesis is active for this unsigned reverse zone. */
+  /** Whether dynamic PTR synthesis is active for this reverse zone. */
   enabled: boolean;
   /** Optional hostname prefix prepended to the formatted IP address. */
   prefix?: Sent;
@@ -383,6 +383,184 @@ export interface Finding {
   /** Type of the set that it is about, or `null`. */
   type: string | null;
 }
+
+/** Syntax mode of a `$GENERATE` rule (`range` for BIND syntax or `cidr` for IPv4/IPv6 CIDR blocks). */
+export type GenerateMode = "range" | "cidr";
+
+/** How explicit records on the same owner suppress `$GENERATE` synthesis (`rrtype` default, or `owner` for any explicit type). */
+export type GenerateOverrideMode = "rrtype" | "owner";
+
+/** Simulated response of the paired complementary zone/view when visible to the caller (D-0067). */
+export interface GeneratePairedPreview {
+  nodata: boolean;
+  override_active: boolean;
+  qname: Untrusted;
+  rrsets: GeneratePreviewRRset[];
+  source: GeneratePreviewSource;
+  type?: string | null;
+  view?: string | null;
+  zone: Untrusted;
+}
+
+/** One explicit or synthesized RRset returned by `POST /zones/{zone}/generate/preview`. */
+export interface GeneratePreviewRRset {
+  name: Untrusted;
+  records: Untrusted[];
+  ttl: number;
+  type: string;
+}
+
+/** Lookup simulation request for `POST /zones/{zone}/generate/preview` (F21). */
+export interface GeneratePreviewRequest {
+  /** Optional unsaved `$GENERATE` rule candidate evaluated transiently for live preview. */
+  candidate?: GenerateRuleInput;
+  /** Optional IPv4 or IPv6 address to resolve in a reverse or forward zone. */
+  ip?: Sent | null;
+  /** Query name (relative to the zone, `@`, or FQDN within the zone). */
+  qname?: Sent | null;
+  /** Optional RR type to test (defaults to `PTR` in reverse zones, `A`/`AAAA` for `ip` in forward zones, or `ANY`). */
+  type?: string | null;
+  view?: string | null;
+}
+
+/** Authoritative lookup precedence simulation and optional unsaved candidate preview (F21). */
+export interface GeneratePreviewResult {
+  candidate_paired_samples?: GenerateSampleRecord[];
+  candidate_range_count?: number;
+  candidate_range_exact?: boolean;
+  candidate_samples?: GenerateSampleRecord[];
+  candidate_warnings?: GenerateWarning[];
+  inherited_pair: boolean;
+  matched_rule_id?: string | null;
+  nodata: boolean;
+  override_active: boolean;
+  paired_override_suppressed: boolean;
+  paired_preview?: GeneratePairedPreview | null;
+  qname?: Untrusted | null;
+  rrsets: GeneratePreviewRRset[];
+  source: GeneratePreviewSource;
+  type?: string | null;
+}
+
+/** Winning lookup layer returned by `POST /zones/{zone}/generate/preview` (F21). */
+export type GeneratePreviewSource = "explicit" | "generate" | "auto_ptr" | "wildcard" | "ent" | "nxdomain";
+
+/** A dynamic `$GENERATE` rule (own or active inherited paired rule) on a zone or named view (F21). */
+export interface GenerateRule {
+  cidr?: string;
+  comment?: Untrusted | null;
+  /** Formatted BIND `$GENERATE` directive representation of the rule. */
+  directive?: Untrusted;
+  disabled: boolean;
+  expand_in_xfr: boolean;
+  id: string;
+  inherited_pair: boolean;
+  lhs?: Untrusted;
+  linked_pair: boolean;
+  linked_view?: string | null;
+  linked_zone?: Untrusted | null;
+  mode: GenerateMode;
+  override_mode: GenerateOverrideMode;
+  priority: number;
+  range_count: number;
+  range_exact: boolean;
+  rhs?: Untrusted;
+  separator?: Untrusted;
+  /** Owning named view of an inherited paired rule, or `null` when default view, not inherited, or outside scope (D-0067). */
+  source_view?: string | null;
+  /** Owning zone of an inherited paired rule, or `null` when not inherited or outside the caller's read scope (D-0067). */
+  source_zone?: Untrusted | null;
+  start?: number;
+  status: GenerateRuleStatus;
+  step?: number;
+  stop?: number;
+  suppress_paired_override: boolean;
+  template?: Untrusted;
+  ttl: number;
+  type: string;
+  version?: string | null;
+  view?: string | null;
+  warning?: Untrusted | null;
+  zone: Untrusted;
+}
+
+export interface GenerateRuleConflict extends Problem {
+  /** The `$GENERATE` rule as it is now, or `null` when it was deleted. */
+  current: GenerateRule | null;
+}
+
+/** Result of creating or dry-running a `$GENERATE` rule, including first 5 and last 5 synthesized samples on both sides. */
+export interface GenerateRuleCreateResult {
+  dry_run: boolean;
+  paired_samples: GenerateSampleRecord[];
+  rule: GenerateRule;
+  samples: GenerateSampleRecord[];
+  warnings: GenerateWarning[];
+}
+
+/** Structured or raw BIND `$GENERATE` rule input for creation, update, or preview candidate evaluation (F21). */
+export interface GenerateRuleInput {
+  cidr?: string;
+  comment?: Sent | null;
+  /** Raw BIND `$GENERATE` directive line (e.g. `$GENERATE 1-254 $ 3600 IN PTR host-$.clients.example.com.`). */
+  directive?: Sent;
+  disabled?: boolean;
+  dry_run?: boolean;
+  expand_in_xfr?: boolean;
+  lhs?: Sent;
+  linked_pair?: boolean;
+  linked_view?: string | null;
+  linked_zone?: Sent | null;
+  mode?: GenerateMode;
+  override_mode?: GenerateOverrideMode;
+  priority?: number;
+  rhs?: Sent;
+  separator?: Sent;
+  start?: number;
+  step?: number;
+  stop?: number;
+  suppress_paired_override?: boolean;
+  template?: Sent;
+  ttl?: number;
+  type?: string;
+  view?: string | null;
+}
+
+/** List of own and inherited paired `$GENERATE` rules and operational warnings for a zone or view. */
+export interface GenerateRuleList {
+  items: GenerateRule[];
+  warnings: GenerateWarning[];
+}
+
+/** Operational status of a `$GENERATE` rule (`active`, `disabled`, or `suspended`). */
+export type GenerateRuleStatus = "active" | "disabled" | "suspended";
+
+export interface GenerateRuleWriteConflictProblem extends Problem {
+  /** Validation or limit details; present with `limit_reached`. */
+  errors?: Finding[];
+}
+
+/** Whether a sample comes from the beginning (`first`) or end (`last`) of the synthesized range. */
+export type GenerateSamplePosition = "first" | "last";
+
+/** One synthesized sample record from the first or last items of a `$GENERATE` rule. */
+export interface GenerateSampleRecord {
+  name: Untrusted;
+  position: GenerateSamplePosition;
+  records: Untrusted[];
+  ttl: number;
+  type: string;
+}
+
+/** Operational warning for dynamic `$GENERATE` or `Auto-PTR` synthesis on a zone or named view (F21). */
+export interface GenerateWarning {
+  code: GenerateWarningCode;
+  message: Untrusted;
+  rule_id?: string | null;
+}
+
+/** Stable operational warning code for dynamic `$GENERATE` or `Auto-PTR` synthesis (F21). */
+export type GenerateWarningCode = "generate_dnssec_rsa" | "generate_dnssec_nsec3_white_lies" | "generate_xfr_not_expanded" | "generate_xfr_expand_limit" | "generate_paired_target_unavailable" | "generate_rule_invalid";
 
 /** Cryptographically generated 32-byte operational secret returned once. */
 export interface GeneratedSecretResponse {
@@ -1622,6 +1800,10 @@ export interface UserPage {
 export interface View {
   /** Uppercase ISO 3166-1 alpha-2 country codes matched via the local GeoIP database. */
   countries: string[];
+  /** Total number of own and active inherited paired `$GENERATE` rules on this named view (F21). */
+  generate_rule_count?: number;
+  /** Operational warnings for dynamic `$GENERATE` or `Auto-PTR` synthesis on this named view (sanitized for cross-tenant isolation, F21). */
+  generate_warnings?: GenerateWarning[];
   /** Non-fatal Record Group composition warnings currently active on this named view (F18). */
   group_warnings?: GroupCompositionWarning[];
   /** Overridden record sets in this view that are not in the answers. */
@@ -1699,7 +1881,7 @@ export interface Zone {
   accessible_views?: string[];
   /** Target zone mirrored by this Zone Alias, or null when not an alias (F11). */
   alias_of?: Untrusted | null;
-  /** Dynamic PTR synthesis settings for unsigned reverse zones, or null (F11). */
+  /** Dynamic PTR synthesis settings for reverse zones (compatible with DNSSEC via on-the-fly signing, D-0072), or null (F11). */
   auto_ptr?: AutoPTRConfig | null;
   /** Effective fine-grained capabilities of the caller on this zone (F19). */
   capabilities?: ZoneCapabilities;
@@ -1714,6 +1896,10 @@ export interface Zone {
   dnssec: DnssecState;
   /** Whether EDNS Client Subnet (RFC 7871) is opted in for public views of this zone (F13, default false). */
   ecs_enabled: boolean;
+  /** Total number of own and active inherited paired `$GENERATE` rules on the default view of this zone (F21). */
+  generate_rule_count?: number;
+  /** Operational warnings for dynamic `$GENERATE` or `Auto-PTR` synthesis on this zone (sanitized for cross-tenant isolation, F21). */
+  generate_warnings?: GenerateWarning[];
   /** Non-fatal Record Group composition warnings currently active on this zone (F18). */
   group_warnings?: GroupCompositionWarning[];
   /** Sets that are not in the answers. */
@@ -1785,7 +1971,7 @@ export type ZoneKind = "primary" | "secondary" | "catalog" | "secondary_catalog"
 export interface ZoneOptionsChange {
   /** Active primary target zone to mirror as a Zone Alias (F11). Requires read access to the target zone; empty string or null clears the alias. */
   alias_of?: Sent | null;
-  /** Dynamic PTR synthesis configuration for unsigned reverse zones (F11). Null or enabled=false disables it. */
+  /** Dynamic PTR synthesis configuration for reverse zones (F11, D-0072). Null or enabled=false disables it. */
   auto_ptr?: AutoPTRConfigInput | null;
   /** Optional per-zone override for local zone isolation (F16). Null clears override to inherit server default. */
   confine_to_zone?: boolean | null;

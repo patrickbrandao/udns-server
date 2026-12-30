@@ -39,6 +39,11 @@ var allTools = []string{
 	"detach_record_group",
 	"get_group_history",
 	"restore_group",
+	"list_generate_rules",
+	"create_generate_rule",
+	"update_generate_rule",
+	"delete_generate_rule",
+	"preview_generate_rule",
 }
 
 // TestRoleMatrix verifies every actor from specs/010, specs/012, specs/021, and specs/022 against both
@@ -188,9 +193,12 @@ func TestRoleMatrix(t *testing.T) {
 		outZone    map[string]outcome // target zone = other.example (for zone-scoped tools)
 	}{
 		{
-			name:       "global_admin",
-			token:      adminGlobalTok,
-			wantListed: append(slices.Clone(allTools), "list_dnssec_keys", "list_tsig_keys", "get_tls_status", "get_system_keys_status"),
+			name:  "global_admin",
+			token: adminGlobalTok,
+			wantListed: append(
+				append(slices.Clone(allTools[:24]), "list_dnssec_keys", "list_tsig_keys", "get_tls_status", "get_system_keys_status"),
+				"list_generate_rules", "create_generate_rule", "update_generate_rule", "delete_generate_rule", "preview_generate_rule",
+			),
 			inZone: map[string]outcome{
 				"list_zones": allow, "get_zone": allow, "list_views": allow, "list_records": allow, "apply_changes": allow,
 				"get_history": allow, "restore": allow, "create_zone": allow, "delete_zone": allow,
@@ -199,12 +207,16 @@ func TestRoleMatrix(t *testing.T) {
 				"update_record_group": allow, "delete_record_group": allow, "list_group_records": allow,
 				"apply_group_changes": allow, "attach_record_group": allow, "detach_record_group": allow,
 				"get_group_history": allow, "restore_group": allow,
+				"list_generate_rules": allow, "create_generate_rule": allow, "update_generate_rule": allow,
+				"delete_generate_rule": allow, "preview_generate_rule": allow,
 			},
 			outZone: map[string]outcome{
 				"get_zone": allow, "list_views": allow, "list_records": allow, "apply_changes": allow,
 				"get_history": allow, "restore": allow, "get_dnssec": allow,
 				"import_zone": allow, "export_zone": allow,
 				"attach_record_group": allow, "detach_record_group": allow,
+				"list_generate_rules": allow, "create_generate_rule": allow, "update_generate_rule": allow,
+				"delete_generate_rule": allow, "preview_generate_rule": allow,
 			},
 		},
 		{
@@ -213,6 +225,7 @@ func TestRoleMatrix(t *testing.T) {
 			wantListed: []string{
 				"list_zones", "get_zone", "list_views", "list_records", "apply_changes", "get_history", "restore", "get_dnssec", "import_zone", "export_zone",
 				"list_dnssec_keys", "list_tsig_keys",
+				"list_generate_rules", "create_generate_rule", "update_generate_rule", "delete_generate_rule", "preview_generate_rule",
 			},
 			inZone: map[string]outcome{
 				"list_zones": allow, "get_zone": allow, "list_views": allow, "list_records": allow, "apply_changes": allow,
@@ -222,12 +235,16 @@ func TestRoleMatrix(t *testing.T) {
 				"update_record_group": miss, "delete_record_group": miss, "list_group_records": miss,
 				"apply_group_changes": miss, "attach_record_group": miss, "detach_record_group": miss,
 				"get_group_history": miss, "restore_group": miss,
+				"list_generate_rules": allow, "create_generate_rule": allow, "update_generate_rule": allow,
+				"delete_generate_rule": allow, "preview_generate_rule": allow,
 			},
 			outZone: map[string]outcome{
 				"get_zone": miss, "list_views": miss, "list_records": miss, "apply_changes": miss,
 				"get_history": miss, "restore": miss, "get_dnssec": miss,
 				"import_zone": miss, "export_zone": miss,
 				"attach_record_group": miss, "detach_record_group": miss,
+				"list_generate_rules": miss, "create_generate_rule": miss, "update_generate_rule": miss,
+				"delete_generate_rule": miss, "preview_generate_rule": miss,
 			},
 		},
 		{
@@ -237,6 +254,7 @@ func TestRoleMatrix(t *testing.T) {
 				"list_zones", "get_zone", "list_views", "list_records", "apply_changes", "get_history", "restore", "get_dnssec", "import_zone", "export_zone",
 				"list_record_groups", "get_record_group", "list_group_records", "attach_record_group", "detach_record_group", "get_group_history",
 				"list_dnssec_keys", "list_tsig_keys",
+				"list_generate_rules", "preview_generate_rule",
 			},
 			inZone: map[string]outcome{
 				"list_zones": allow, "get_zone": allow, "list_views": allow, "list_records": allow, "apply_changes": allow,
@@ -246,12 +264,16 @@ func TestRoleMatrix(t *testing.T) {
 				"update_record_group": forbid, "delete_record_group": forbid, "list_group_records": allow,
 				"apply_group_changes": forbid, "attach_record_group": allow, "detach_record_group": allow,
 				"get_group_history": allow, "restore_group": forbid,
+				"list_generate_rules": allow, "create_generate_rule": forbid, "update_generate_rule": forbid,
+				"delete_generate_rule": forbid, "preview_generate_rule": allow,
 			},
 			outZone: map[string]outcome{
 				"get_zone": miss, "list_views": miss, "list_records": miss, "apply_changes": miss,
 				"get_history": miss, "restore": miss, "get_dnssec": miss,
 				"import_zone": miss, "export_zone": miss,
 				"attach_record_group": miss, "detach_record_group": miss,
+				"list_generate_rules": miss, "create_generate_rule": miss, "update_generate_rule": miss,
+				"delete_generate_rule": miss, "preview_generate_rule": miss,
 			},
 		},
 		{
@@ -261,6 +283,7 @@ func TestRoleMatrix(t *testing.T) {
 				"list_zones", "get_zone", "list_views", "list_records", "get_history", "get_dnssec", "export_zone",
 				"list_record_groups", "get_record_group", "list_group_records", "get_group_history",
 				"list_dnssec_keys",
+				"list_generate_rules", "preview_generate_rule",
 			},
 			inZone: map[string]outcome{
 				"list_zones": allow, "get_zone": allow, "list_views": allow, "list_records": allow, "apply_changes": forbid,
@@ -270,12 +293,16 @@ func TestRoleMatrix(t *testing.T) {
 				"update_record_group": forbid, "delete_record_group": forbid, "list_group_records": allow,
 				"apply_group_changes": forbid, "attach_record_group": forbid, "detach_record_group": forbid,
 				"get_group_history": allow, "restore_group": forbid,
+				"list_generate_rules": allow, "create_generate_rule": forbid, "update_generate_rule": forbid,
+				"delete_generate_rule": forbid, "preview_generate_rule": allow,
 			},
 			outZone: map[string]outcome{
 				"get_zone": miss, "list_views": miss, "list_records": miss, "apply_changes": miss,
 				"get_history": miss, "restore": miss, "get_dnssec": miss,
 				"import_zone": miss, "export_zone": miss,
 				"attach_record_group": miss, "detach_record_group": miss,
+				"list_generate_rules": miss, "create_generate_rule": miss, "update_generate_rule": miss,
+				"delete_generate_rule": miss, "preview_generate_rule": miss,
 			},
 		},
 		{
@@ -290,12 +317,16 @@ func TestRoleMatrix(t *testing.T) {
 				"update_record_group": notAccepted, "delete_record_group": notAccepted, "list_group_records": notAccepted,
 				"apply_group_changes": notAccepted, "attach_record_group": notAccepted, "detach_record_group": notAccepted,
 				"get_group_history": notAccepted, "restore_group": notAccepted,
+				"list_generate_rules": notAccepted, "create_generate_rule": notAccepted, "update_generate_rule": notAccepted,
+				"delete_generate_rule": notAccepted, "preview_generate_rule": notAccepted,
 			},
 			outZone: map[string]outcome{
 				"get_zone": miss, "list_views": notAccepted, "list_records": miss, "apply_changes": miss,
 				"get_history": notAccepted, "restore": notAccepted, "get_dnssec": notAccepted,
 				"import_zone": notAccepted, "export_zone": notAccepted,
 				"attach_record_group": notAccepted, "detach_record_group": notAccepted,
+				"list_generate_rules": notAccepted, "create_generate_rule": notAccepted, "update_generate_rule": notAccepted,
+				"delete_generate_rule": notAccepted, "preview_generate_rule": notAccepted,
 			},
 		},
 		{
@@ -310,12 +341,16 @@ func TestRoleMatrix(t *testing.T) {
 				"update_record_group": notAccepted, "delete_record_group": notAccepted, "list_group_records": notAccepted,
 				"apply_group_changes": notAccepted, "attach_record_group": notAccepted, "detach_record_group": notAccepted,
 				"get_group_history": notAccepted, "restore_group": notAccepted,
+				"list_generate_rules": notAccepted, "create_generate_rule": notAccepted, "update_generate_rule": notAccepted,
+				"delete_generate_rule": notAccepted, "preview_generate_rule": notAccepted,
 			},
 			outZone: map[string]outcome{
 				"get_zone": miss, "list_views": notAccepted, "list_records": miss, "apply_changes": miss,
 				"get_history": notAccepted, "restore": notAccepted, "get_dnssec": notAccepted,
 				"import_zone": notAccepted, "export_zone": notAccepted,
 				"attach_record_group": notAccepted, "detach_record_group": notAccepted,
+				"list_generate_rules": notAccepted, "create_generate_rule": notAccepted, "update_generate_rule": notAccepted,
+				"delete_generate_rule": notAccepted, "preview_generate_rule": notAccepted,
 			},
 		},
 		{
@@ -330,6 +365,8 @@ func TestRoleMatrix(t *testing.T) {
 				"update_record_group": miss, "delete_record_group": miss, "list_group_records": miss,
 				"apply_group_changes": miss, "attach_record_group": miss, "detach_record_group": miss,
 				"get_group_history": miss, "restore_group": miss,
+				"list_generate_rules": miss, "create_generate_rule": miss, "update_generate_rule": miss,
+				"delete_generate_rule": miss, "preview_generate_rule": miss,
 			},
 		},
 	}
@@ -451,6 +488,45 @@ func TestRoleMatrix(t *testing.T) {
 				"batch":   br.Version.String(),
 				"version": br.Version.String(),
 			}
+		case "list_generate_rules":
+			return map[string]any{"zone": zone}
+		case "create_generate_rule":
+			return map[string]any{
+				"zone":      zone,
+				"dry_run":   true,
+				"directive": fmt.Sprintf("$GENERATE 1-3 mcpgen%d-$ 300 IN A 192.0.2.$", seq),
+			}
+		case "update_generate_rule":
+			gv, err := x.store.GetGenerateRule(t.Context(), mustName(zone), "", "mcp-shared-gen")
+			if err != nil {
+				gv, _, err = x.store.CreateGenerateRule(t.Context(), mustName(zone), "", store.GenerateRule{
+					ID: "mcp-shared-gen", Mode: dns.GenerateModeRange, Start: 1, Stop: 3, Step: 1,
+					LHS: "mgen-$", TTL: 300, Type: "A", RHS: "192.0.2.$",
+				}, store.GenerateWriteMeta{Author: "test", Source: store.SourceCLI})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			return map[string]any{
+				"zone":      zone,
+				"id":        gv.Rule.ID,
+				"version":   gv.Version.String(),
+				"directive": fmt.Sprintf("$GENERATE 1-3 mgen-$ %d IN A 192.0.2.$", 300+(seq%60)),
+			}
+		case "delete_generate_rule":
+			id := "mcp-shared-gen"
+			if actorName == "global_admin" || (actorName == "scoped_admin" && zone == "example.com") {
+				id = fmt.Sprintf("mcp-del-gen-%d", seq)
+				if _, _, err := x.store.CreateGenerateRule(t.Context(), mustName(zone), "", store.GenerateRule{
+					ID: id, Mode: dns.GenerateModeRange, Start: 1, Stop: 2, Step: 1,
+					LHS: fmt.Sprintf("mdel%d-$", seq), TTL: 300, Type: "A", RHS: "192.0.2.$",
+				}, store.GenerateWriteMeta{Author: "test", Source: store.SourceCLI}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return map[string]any{"zone": zone, "id": id}
+		case "preview_generate_rule":
+			return map[string]any{"zone": zone, "qname": "mgen-1", "type": "A"}
 		default:
 			t.Fatalf("unhandled tool %q", tool)
 			return nil

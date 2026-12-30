@@ -120,6 +120,15 @@ type Store interface {
 	GroupHistory(ctx context.Context, q store.GroupHistoryQuery) ([]store.HistoryBatch, error)
 	RestoreGroup(ctx context.Context, r store.GroupRestore) (store.Restoration, error)
 	PreviewRestoreGroup(ctx context.Context, r store.GroupRestore) (store.Restoration, error)
+
+	ServedSnapshot() store.ServedSnapshot
+	ListGenerateRules(ctx context.Context, zone dns.Name, view string) ([]store.GenerateRuleView, error)
+	GetGenerateRule(ctx context.Context, zone dns.Name, view, id string) (store.GenerateRuleView, error)
+	CreateGenerateRule(ctx context.Context, zone dns.Name, view string, rule store.GenerateRule, meta store.GenerateWriteMeta) (store.GenerateRuleView, store.Result, error)
+	UpdateGenerateRule(ctx context.Context, zone dns.Name, view, id string, rule store.GenerateRule, ifMatch store.Version, meta store.GenerateWriteMeta) (store.GenerateRuleView, store.Result, error)
+	DeleteGenerateRule(ctx context.Context, zone dns.Name, view, id string, meta store.GenerateWriteMeta) (store.Result, error)
+	CommitZoneImportWithGenerate(ctx context.Context, req store.ZoneImportWithGenerateRequest) (store.Result, error)
+	GenerateWarnings(zone dns.Name, view string, maxXFRExpand int) []store.GenerateWarning
 }
 
 // Signer reads and changes DNSSEC state for a zone (specs/012, specs/020).
@@ -130,21 +139,33 @@ type Signer interface {
 
 // Options configures an MCP Server.
 type Options struct {
-	Store          Store
-	Signer         Signer
-	Auth           *auth.Manager
-	Sync           SyncProvider
-	TLSManager     api.TLSKeyManager
-	SystemKeys     api.SystemKeysProvider
-	OnTSIGChange   func(context.Context)
-	KeyManagement  string
-	Logger         *ulog.Logger
-	Server         string
-	Version        string
-	Started        time.Time
-	Peers          int
-	TrustedProxies []netip.Prefix
-	Waiting        func() bool
+	Store           Store
+	Signer          Signer
+	Auth            *auth.Manager
+	Sync            SyncProvider
+	TLSManager      api.TLSKeyManager
+	SystemKeys      api.SystemKeysProvider
+	OnTSIGChange    func(context.Context)
+	KeyManagement   string
+	Logger          *ulog.Logger
+	Server          string
+	Version         string
+	Started         time.Time
+	Peers           int
+	TrustedProxies  []netip.Prefix
+	Waiting         func() bool
+	MaxXFRExpand    int
+	MaxXFRExpandSet bool
+}
+
+func (s *Server) effectiveMaxXFRExpand() int {
+	if s.MaxXFRExpandSet {
+		return max(s.MaxXFRExpand, 0)
+	}
+	if s.MaxXFRExpand > 0 {
+		return s.MaxXFRExpand
+	}
+	return dns.DefaultGenerateMaxExpand
 }
 
 // Server handles MCP Streamable HTTP requests at /mcp. Its methods are safe for concurrent use.

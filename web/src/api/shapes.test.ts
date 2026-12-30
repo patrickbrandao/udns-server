@@ -3,6 +3,12 @@ import { scenario } from "../mock/scenario";
 import { simulatedPassword, syntheticPem } from "../mock/state";
 import { untrusted } from "../untrusted";
 import { api, ApiError, type ServerSwitchName } from "./client";
+import {
+  isGeneratePreviewResult,
+  isGenerateRule,
+  isGenerateRuleCreateResult,
+  isGenerateRuleList,
+} from "./shapes";
 import * as transportModule from "./transport";
 import type { NewToken } from "./types";
 
@@ -771,4 +777,79 @@ it("accepts non-ASCII UTF-8 in ImportZoneWarning.type as free text", async () =>
   );
   expect(res.warnings).toHaveLength(1);
   expect(res.warnings[0]?.type).toBe("TIPO-Ç\u200b");
+});
+
+it("validates F21 $GENERATE response shapes", () => {
+  const sampleRule = {
+    id: "550e8400-e29b-41d4-a716-446655440000",
+    zone: "0.2.192.in-addr.arpa",
+    view: null,
+    priority: 0,
+    disabled: false,
+    comment: "Pool",
+    mode: "range",
+    start: 1,
+    stop: 254,
+    step: 1,
+    lhs: "$",
+    ttl: 3600,
+    type: "PTR",
+    rhs: "host-$.clients.example.com.",
+    directive: "$GENERATE 1-254 $ 3600 IN PTR host-$.clients.example.com.",
+    linked_pair: true,
+    linked_zone: "clients.example.com",
+    linked_view: null,
+    suppress_paired_override: true,
+    override_mode: "rrtype",
+    expand_in_xfr: false,
+    inherited_pair: false,
+    source_zone: null,
+    source_view: null,
+    status: "active",
+    warning: null,
+    range_count: 254,
+    range_exact: true,
+    version: "019c0ef1d000000000a1b2c3d4e5f607",
+  };
+  expect(isGenerateRule(sampleRule)).toBe(true);
+  expect(isGenerateRule({ ...sampleRule, mode: "invalid" })).toBe(false);
+  expect(isGenerateRuleList({ items: [sampleRule], warnings: [] })).toBe(true);
+  expect(
+    isGenerateRuleCreateResult({
+      dry_run: true,
+      rule: sampleRule,
+      samples: [
+        {
+          position: "first",
+          name: "1.0.2.192.in-addr.arpa.",
+          type: "PTR",
+          ttl: 3600,
+          records: ["host-1.clients.example.com."],
+        },
+      ],
+      paired_samples: [],
+      warnings: [],
+    }),
+  ).toBe(true);
+  expect(
+    isGeneratePreviewResult({
+      qname: "42.0.2.192.in-addr.arpa",
+      type: "PTR",
+      source: "generate",
+      nodata: false,
+      rrsets: [
+        {
+          name: "42.0.2.192.in-addr.arpa.",
+          type: "PTR",
+          ttl: 3600,
+          records: ["host-42.clients.example.com."],
+        },
+      ],
+      matched_rule_id: sampleRule.id,
+      inherited_pair: false,
+      override_active: false,
+      paired_override_suppressed: false,
+      paired_preview: null,
+    }),
+  ).toBe(true);
 });

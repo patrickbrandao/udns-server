@@ -462,6 +462,44 @@ func (s *failingStore) RestoreGroup(ctx context.Context, r store.GroupRestore) (
 	return s.Store.RestoreGroup(ctx, r)
 }
 
+func (s *failingStore) CreateGenerateRule(ctx context.Context, zone dns.Name, view string, rule store.GenerateRule, meta store.GenerateWriteMeta) (store.GenerateRuleView, store.Result, error) {
+	s.commits.Add(1)
+	s.wait()
+	if _, err := s.fails(); err != nil {
+		return store.GenerateRuleView{}, store.Result{}, err
+	}
+	return s.Store.CreateGenerateRule(ctx, zone, view, rule, meta)
+}
+
+func (s *failingStore) UpdateGenerateRule(ctx context.Context, zone dns.Name, view, id string, rule store.GenerateRule, ifMatch store.Version, meta store.GenerateWriteMeta) (store.GenerateRuleView, store.Result, error) {
+	s.commits.Add(1)
+	s.wait()
+	if _, err := s.fails(); err != nil {
+		return store.GenerateRuleView{}, store.Result{}, err
+	}
+	return s.Store.UpdateGenerateRule(ctx, zone, view, id, rule, ifMatch, meta)
+}
+
+func (s *failingStore) DeleteGenerateRule(ctx context.Context, zone dns.Name, view, id string, meta store.GenerateWriteMeta) (store.Result, error) {
+	s.commits.Add(1)
+	s.wait()
+	if _, err := s.fails(); err != nil {
+		return store.Result{}, err
+	}
+	return s.Store.DeleteGenerateRule(ctx, zone, view, id, meta)
+}
+
+func (s *failingStore) CommitZoneImportWithGenerate(ctx context.Context, req store.ZoneImportWithGenerateRequest) (store.Result, error) {
+	if !req.DryRun {
+		s.commits.Add(1)
+	}
+	s.wait()
+	if _, err := s.fails(); err != nil {
+		return store.Result{}, err
+	}
+	return s.Store.CommitZoneImportWithGenerate(ctx, req)
+}
+
 type fakeTransferController struct{}
 
 func (fakeTransferController) TriggerResync(dns.Name)                            {}

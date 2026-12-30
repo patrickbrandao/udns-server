@@ -30,6 +30,20 @@ import type {
   DsRecord,
   EditResult,
   Finding,
+  GenerateMode,
+  GenerateOverrideMode,
+  GeneratePairedPreview,
+  GeneratePreviewResult,
+  GeneratePreviewRRset,
+  GeneratePreviewSource,
+  GenerateRule,
+  GenerateRuleCreateResult,
+  GenerateRuleList,
+  GenerateRuleStatus,
+  GenerateSamplePosition,
+  GenerateSampleRecord,
+  GenerateWarning,
+  GenerateWarningCode,
   GeneratedSecretResponse,
   GeoipStatus,
   GroupCompositionWarning,
@@ -534,6 +548,130 @@ const isGroupCompositionWarning = objectOf<GroupCompositionWarning>({
   message: isFree,
 });
 
+const isGenerateWarningCode = oneOf<GenerateWarningCode>({
+  generate_dnssec_rsa: true,
+  generate_dnssec_nsec3_white_lies: true,
+  generate_xfr_not_expanded: true,
+  generate_xfr_expand_limit: true,
+  generate_paired_target_unavailable: true,
+  generate_rule_invalid: true,
+});
+
+const isGenerateWarning = objectOf<GenerateWarning>({
+  code: isGenerateWarningCode,
+  rule_id: optional(orNull(isText)),
+  message: isFree,
+});
+
+const isGenerateMode = oneOf<GenerateMode>({ range: true, cidr: true });
+const isGenerateOverrideMode = oneOf<GenerateOverrideMode>({ rrtype: true, owner: true });
+const isGenerateRuleStatus = oneOf<GenerateRuleStatus>({
+  active: true,
+  disabled: true,
+  suspended: true,
+});
+const isGenerateSamplePosition = oneOf<GenerateSamplePosition>({ first: true, last: true });
+const isGeneratePreviewSource = oneOf<GeneratePreviewSource>({
+  explicit: true,
+  generate: true,
+  auto_ptr: true,
+  wildcard: true,
+  ent: true,
+  nxdomain: true,
+});
+
+const isGenerateSampleRecord = objectOf<GenerateSampleRecord>({
+  position: isGenerateSamplePosition,
+  name: isFree,
+  type: isText,
+  ttl: isNumber,
+  records: listOf(isFree),
+});
+
+export const isGenerateRule = objectOf<GenerateRule>({
+  id: isText,
+  zone: isFree,
+  view: optional(orNull(isText)),
+  priority: isNumber,
+  disabled: isFlag,
+  comment: optional(orNull(isFree)),
+  mode: isGenerateMode,
+  start: optional(isNumber),
+  stop: optional(isNumber),
+  step: optional(isNumber),
+  lhs: optional(isFree),
+  ttl: isNumber,
+  type: isText,
+  rhs: optional(isFree),
+  cidr: optional(isText),
+  template: optional(isFree),
+  separator: optional(isFree),
+  directive: optional(isFree),
+  linked_pair: isFlag,
+  linked_zone: optional(orNull(isFree)),
+  linked_view: optional(orNull(isText)),
+  suppress_paired_override: isFlag,
+  override_mode: isGenerateOverrideMode,
+  expand_in_xfr: isFlag,
+  inherited_pair: isFlag,
+  source_zone: optional(orNull(isFree)),
+  source_view: optional(orNull(isText)),
+  status: isGenerateRuleStatus,
+  warning: optional(orNull(isFree)),
+  range_count: isNumber,
+  range_exact: isFlag,
+  version: optional(orNull(isText)),
+});
+
+export const isGenerateRuleList = objectOf<GenerateRuleList>({
+  items: listOf(isGenerateRule),
+  warnings: listOf(isGenerateWarning),
+});
+
+export const isGenerateRuleCreateResult = objectOf<GenerateRuleCreateResult>({
+  dry_run: isFlag,
+  rule: isGenerateRule,
+  samples: listOf(isGenerateSampleRecord),
+  paired_samples: listOf(isGenerateSampleRecord),
+  warnings: listOf(isGenerateWarning),
+});
+
+const isGeneratePreviewRRset = objectOf<GeneratePreviewRRset>({
+  name: isFree,
+  type: isText,
+  ttl: isNumber,
+  records: listOf(isFree),
+});
+
+const isGeneratePairedPreview = objectOf<GeneratePairedPreview>({
+  zone: isFree,
+  view: optional(orNull(isText)),
+  qname: isFree,
+  type: optional(orNull(isText)),
+  source: isGeneratePreviewSource,
+  nodata: isFlag,
+  rrsets: listOf(isGeneratePreviewRRset),
+  override_active: isFlag,
+});
+
+export const isGeneratePreviewResult = objectOf<GeneratePreviewResult>({
+  qname: optional(orNull(isFree)),
+  type: optional(orNull(isText)),
+  source: isGeneratePreviewSource,
+  nodata: isFlag,
+  rrsets: listOf(isGeneratePreviewRRset),
+  matched_rule_id: optional(orNull(isText)),
+  inherited_pair: isFlag,
+  override_active: isFlag,
+  paired_override_suppressed: isFlag,
+  paired_preview: optional(orNull(isGeneratePairedPreview)),
+  candidate_range_count: optional(isNumber),
+  candidate_range_exact: optional(isFlag),
+  candidate_samples: optional(listOf(isGenerateSampleRecord)),
+  candidate_paired_samples: optional(listOf(isGenerateSampleRecord)),
+  candidate_warnings: optional(listOf(isGenerateWarning)),
+});
+
 export const isZone = objectOf<Zone>({
   name: isFree,
   kind: isZoneKind,
@@ -557,6 +695,8 @@ export const isZone = objectOf<Zone>({
   transfer: optional(orNull(isZoneTransferConfig)),
   record_groups: optional(listOf(isText)),
   group_warnings: optional(listOf(isGroupCompositionWarning)),
+  generate_rule_count: optional(isNumber),
+  generate_warnings: optional(listOf(isGenerateWarning)),
   tenant_id: optional(orNull(isText)),
   default_view_role: optional(orNull(isDefaultViewRole)),
   accessible_views: optional(listOf(isText)),
@@ -606,6 +746,8 @@ export const isView = objectOf<View>({
   inactive: isNumber,
   record_groups: optional(listOf(isText)),
   group_warnings: optional(listOf(isGroupCompositionWarning)),
+  generate_rule_count: optional(isNumber),
+  generate_warnings: optional(listOf(isGenerateWarning)),
   role: optional(isDefaultViewRole),
   version: isText,
 });

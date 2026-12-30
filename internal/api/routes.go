@@ -7,7 +7,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/auth"
 )
 
-// allRoutes returns all 109 operations of the contract.
+// allRoutes returns all 114 operations of the contract.
 func (a *API) allRoutes() []route {
 	const get, post, put, patch, del = http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete
 	const admin = auth.Administrator
@@ -35,6 +35,11 @@ func (a *API) allRoutes() []route {
 		{method: get, path: "/zones/{zone}/views/{view}", role: auth.Viewer, handle: a.getView},
 		{method: put, path: "/zones/{zone}/views/{view}", role: admin, action: auth.ManageViews, version: needsVersion, body: maxBody, handle: a.putView},
 		{method: del, path: "/zones/{zone}/views/{view}", role: admin, action: auth.ManageViews, version: needsVersion, handle: a.deleteView},
+		{method: get, path: "/zones/{zone}/generate", role: auth.Viewer, query: []string{"view"}, handle: a.listGenerateRules},
+		{method: post, path: "/zones/{zone}/generate", role: admin, action: auth.ManageGenerate, query: []string{"view", "dry_run"}, body: maxBody, handle: a.createGenerateRule},
+		{method: post, path: "/zones/{zone}/generate/preview", role: auth.Viewer, query: []string{"view"}, body: maxBody, handle: a.previewGenerateRule},
+		{method: put, path: "/zones/{zone}/generate/{id}", role: admin, action: auth.ManageGenerate, query: []string{"view"}, version: needsVersion, body: maxBody, handle: a.updateGenerateRule},
+		{method: del, path: "/zones/{zone}/generate/{id}", role: admin, action: auth.ManageGenerate, query: []string{"view"}, version: noVersion, handle: a.deleteGenerateRule},
 		{method: get, path: "/zones/{zone}/rrsets", role: auth.Viewer, credentials: anyCredential,
 			query: lists("name", "type", "search", "active", "view", "include_inherited"), handle: a.listRRsets},
 		{method: get, path: "/zones/{zone}/rrsets/{name}/{type}", role: auth.Viewer, credentials: anyCredential,

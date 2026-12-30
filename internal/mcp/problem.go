@@ -199,6 +199,11 @@ func problemOf(err error, write bool) *problem {
 		p.cause = err
 		return p
 	}
+	if errors.Is(err, store.ErrGenerateLimit) {
+		p := invalid("limit_reached", finding{Detail: sentence(store.ErrGenerateLimit)})
+		p.cause = err
+		return p
+	}
 	if errors.Is(err, store.ErrTooManyRecordGroups) {
 		p := invalid("too_many_record_groups", fieldFinding("record_groups", sentence(store.ErrTooManyRecordGroups)))
 		p.cause = err

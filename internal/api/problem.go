@@ -214,6 +214,11 @@ func problemOf(err error, write bool) *problem {
 		p.cause = err
 		return p
 	}
+	if errors.Is(err, store.ErrGenerateLimit) {
+		p := invalid("limit_reached", finding{Detail: sentence(store.ErrGenerateLimit)})
+		p.cause = err
+		return p
+	}
 	if errors.Is(err, store.ErrAliasReadOnly) {
 		return &problem{code: "zone_read_only", detail: sentence(err), cause: err}
 	}

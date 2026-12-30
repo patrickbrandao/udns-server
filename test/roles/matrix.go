@@ -23,7 +23,7 @@ import (
 )
 
 // pendingOperations lists future-phase OpenAPI operations not yet implemented.
-// All 109 operations of openapi.yaml are now active in activeOperations.
+// All 114 operations of openapi.yaml are now active in activeOperations.
 var pendingOperations = map[string]string{}
 
 // loadContractYAML reads openapi.yaml directly and parses it with internal/api/contract.
@@ -833,6 +833,51 @@ func (r *runner) ensureGroupAttached(ctx context.Context, group, zone string, wa
 		return fmt.Errorf("%s %s on %s: err=%w status=%d body=%s", action, group, zone, err, res.status, res.body)
 	}
 	return nil
+}
+
+func (r *runner) createGenerateRule(ctx context.Context, zone, directive string) (id, version string, err error) {
+	res, err := r.adminCall(ctx, http.MethodPost, "/zones/"+zone+"/generate", map[string]any{
+		"directive": directive,
+	}, "", nil)
+	if err != nil || res.status != http.StatusOK {
+		return "", "", fmt.Errorf("create generate rule in %s: err=%w status=%d body=%s", zone, err, res.status, res.body)
+	}
+	m, err := decodeMap(res.body)
+	if err != nil {
+		return "", "", err
+	}
+	ruleObj, _ := m["rule"].(map[string]any)
+	id, _ = ruleObj["id"].(string)
+	version, _ = ruleObj["version"].(string)
+	if id == "" || version == "" {
+		return "", "", fmt.Errorf("create generate rule in %s: unexpected body %s", zone, res.body)
+	}
+	return id, version, nil
+}
+
+func (r *runner) ensureSharedGenerateRule(ctx context.Context, zone string) (id, version string, err error) {
+	res, err := r.adminCall(ctx, http.MethodGet, "/zones/"+zone+"/generate", nil, "", nil)
+	if err != nil || res.status != http.StatusOK {
+		return "", "", fmt.Errorf("list generate rules %s: err=%w status=%d body=%s", zone, err, res.status, res.body)
+	}
+	m, err := decodeMap(res.body)
+	if err != nil {
+		return "", "", err
+	}
+	items, _ := m["items"].([]any)
+	for _, raw := range items {
+		item, _ := raw.(map[string]any)
+		inherited, _ := item["inherited_pair"].(bool)
+		if inherited {
+			continue
+		}
+		if rid, _ := item["id"].(string); rid != "" {
+			if rver, _ := item["version"].(string); rver != "" {
+				return rid, rver, nil
+			}
+		}
+	}
+	return r.createGenerateRule(ctx, zone, "$GENERATE 1-5 shared-$ A 192.0.2.$")
 }
 
 func (r *runner) createTsigKey(ctx context.Context, zone, name string) (id, version string, err error) {
@@ -1920,6 +1965,64 @@ var activeOperations = map[string]opBuilder{
 	"exportZone": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
 		return callSpec{path: "/zones/example.com/export"}, nil
 	},
+	"listGenerateRules": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/zones/example.com/generate"}, nil
+	},
+	"createGenerateRule": func(_ context.Context, _ *runner, _ *actor, n int) (callSpec, error) {
+		start := (n % 200) + 1
+		return callSpec{
+			path: "/zones/example.com/generate",
+			body: map[string]any{
+				"directive": fmt.Sprintf("$GENERATE %d-%d gen-%d-$ A 192.0.2.$", start, start+1, n),
+			},
+		}, nil
+	},
+	"previewGenerateRule": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{
+			path: "/zones/example.com/generate/preview",
+			body: map[string]any{
+				"qname": "shared-1.example.com",
+				"type":  "A",
+			},
+		}, nil
+	},
+	"updateGenerateRule": func(ctx context.Context, r *runner, _ *actor, n int) (callSpec, error) {
+		id, ver, err := r.ensureSharedGenerateRule(ctx, "example.com")
+		if err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{
+			path:    "/zones/example.com/generate/" + id,
+			ifMatch: ver,
+			body: map[string]any{
+				"mode":  "range",
+				"start": 1,
+				"stop":  5,
+				"step":  1,
+				"lhs":   fmt.Sprintf("upd%d-$", n),
+				"ttl":   300,
+				"type":  "A",
+				"rhs":   "192.0.2.$",
+			},
+		}, nil
+	},
+	"deleteGenerateRule": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
+		var id, ver string
+		var err error
+		if who.ca.Credential != contract.NoCredential && who.ca.Credential != contract.AcmeTokenCredential &&
+			!who.ca.TemporaryPassword && who.ca.Role == contract.Administrator {
+			id, ver, err = r.createGenerateRule(ctx, "example.com", fmt.Sprintf("$GENERATE 1-2 del%d-$ A 192.0.2.$", n))
+		} else {
+			id, ver, err = r.ensureSharedGenerateRule(ctx, "example.com")
+		}
+		if err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{
+			path:    "/zones/example.com/generate/" + id,
+			ifMatch: ver,
+		}, nil
+	},
 	"cloneZone": func(_ context.Context, _ *runner, _ *actor, n int) (callSpec, error) {
 		return callSpec{
 			path: "/zones/example.com/clone",
@@ -2448,6 +2551,182 @@ func (r *runner) checkAccountHeader(ctx context.Context) error {
 	return nil
 }
 
+// checkGenerateMultiTenant validates F21 $GENERATE authorization boundaries:
+//   - manage_generate=false vs manage_generate=true on Editor
+//   - views_mode="explicit" (@default=none -> 403 view_access_denied, unlisted view -> 404 not_found, allowed view -> 200)
+//   - linked_pair cross-tenant 404 not_found anti-oracle and D-0067 inherited_pair source sanitization
+func (r *runner) checkGenerateMultiTenant(ctx context.Context) error {
+	const (
+		fwdZone = "gen-mt.example"
+		revZone = "113.0.203.in-addr.arpa"
+	)
+	if _, err := r.createZone(ctx, fwdZone); err != nil {
+		return fmt.Errorf("create %s: %w", fwdZone, err)
+	}
+	if _, err := r.createZone(ctx, revZone); err != nil {
+		return fmt.Errorf("create %s: %w", revZone, err)
+	}
+	if _, err := r.createView(ctx, fwdZone, "allow-v", 10, []string{"192.0.2.0/24"}); err != nil {
+		return fmt.Errorf("create view allow-v: %w", err)
+	}
+	if _, err := r.createView(ctx, fwdZone, "hidden-v", 20, []string{"198.51.100.0/24"}); err != nil {
+		return fmt.Errorf("create view hidden-v: %w", err)
+	}
+
+	// 1. Editor without manage_generate vs with manage_generate=true.
+	if _, err := r.createUser(ctx, "gen-ed", tempPassword, false); err != nil {
+		return err
+	}
+	edCookie, err := r.signInPermanent(ctx, "gen-ed", tempPassword, rolePassword)
+	if err != nil {
+		return err
+	}
+	permVer, err := r.grantPermission(ctx, "gen-ed", fwdZone, "editor")
+	if err != nil {
+		return err
+	}
+
+	// Read and preview allowed for Editor without manage_generate.
+	res, err := doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method: http.MethodGet, path: "/zones/" + fwdZone + "/generate", cookie: edCookie, clientIP: r.nextIP(),
+	})
+	if err != nil || res.status != http.StatusOK {
+		return fmt.Errorf("editor GET generate: err=%w status=%d body=%s", err, res.status, res.body)
+	}
+	// Create denied without manage_generate.
+	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method: http.MethodPost, path: "/zones/" + fwdZone + "/generate", cookie: edCookie, clientIP: r.nextIP(),
+		body: map[string]any{"directive": "$GENERATE 1-5 no-cap-$ A 203.0.113.$"},
+	})
+	if err != nil || res.status != http.StatusForbidden || res.problem.Code != "forbidden" {
+		return fmt.Errorf("editor without manage_generate POST generate: err=%w status=%d code=%q, want 403 forbidden", err, res.status, res.problem.Code)
+	}
+
+	// Grant manage_generate=true to gen-ed on fwdZone (still NO access to revZone).
+	upPerm, err := r.adminCall(ctx, http.MethodPut, "/users/gen-ed/permissions/"+fwdZone, map[string]any{
+		"role":         "editor",
+		"capabilities": map[string]any{"manage_generate": true},
+	}, permVer, nil)
+	if err != nil || upPerm.status != http.StatusOK {
+		return fmt.Errorf("grant manage_generate to gen-ed: err=%w status=%d body=%s", err, upPerm.status, upPerm.body)
+	}
+	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method: http.MethodPost, path: "/zones/" + fwdZone + "/generate", cookie: edCookie, clientIP: r.nextIP(),
+		body: map[string]any{"directive": "$GENERATE 1-5 cap-ok-$ A 203.0.113.$"},
+	})
+	if err != nil || res.status != http.StatusOK {
+		return fmt.Errorf("editor with manage_generate POST generate: err=%w status=%d body=%s", err, res.status, res.body)
+	}
+
+	// 2. Cross-tenant linked_pair anti-oracle: both existing-out-of-scope revZone and nonexistent zone must return 404 not_found.
+	for _, targetRev := range []string{revZone, "99.0.203.in-addr.arpa"} {
+		res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+			method: http.MethodPost, path: "/zones/" + fwdZone + "/generate", cookie: edCookie, clientIP: r.nextIP(),
+			body: map[string]any{
+				"mode":        "cidr",
+				"cidr":        "203.0.113.0/29",
+				"type":        "A",
+				"template":    "pair-{ip}",
+				"linked_pair": true,
+				"linked_zone": targetRev,
+			},
+		})
+		if err != nil || res.status != http.StatusNotFound || res.problem.Code != "not_found" {
+			return fmt.Errorf("cross-tenant linked_pair to %s: err=%w status=%d code=%q, want 404 not_found", targetRev, err, res.status, res.problem.Code)
+		}
+	}
+
+	// 3. views_mode="explicit" with @default=none, allow-v=editor, hidden-v unlisted.
+	if _, err := r.createUser(ctx, "gen-ved", tempPassword, false); err != nil {
+		return err
+	}
+	vedCookie, err := r.signInPermanent(ctx, "gen-ved", tempPassword, rolePassword)
+	if err != nil {
+		return err
+	}
+	vpRes, err := r.adminCall(ctx, http.MethodPut, "/users/gen-ved/permissions/"+fwdZone, map[string]any{
+		"role":         "editor",
+		"views_mode":   "explicit",
+		"views":        []any{map[string]any{"view": "@default", "role": "none"}, map[string]any{"view": "allow-v", "role": "editor"}},
+		"capabilities": map[string]any{"manage_generate": true},
+	}, "", http.Header{"If-None-Match": {"*"}})
+	if err != nil || (vpRes.status != http.StatusOK && vpRes.status != http.StatusCreated) {
+		return fmt.Errorf("grant explicit view perm to gen-ved: err=%w status=%d body=%s", err, vpRes.status, vpRes.body)
+	}
+	// @default == none -> 403 view_access_denied
+	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method: http.MethodGet, path: "/zones/" + fwdZone + "/generate", cookie: vedCookie, clientIP: r.nextIP(),
+	})
+	if err != nil || res.status != http.StatusForbidden || res.problem.Code != "view_access_denied" {
+		return fmt.Errorf("explicit @default=none GET generate: err=%w status=%d code=%q, want 403 view_access_denied", err, res.status, res.problem.Code)
+	}
+	// Unlisted hidden view -> 404 not_found
+	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method: http.MethodGet, path: "/zones/" + fwdZone + "/generate?view=hidden-v", cookie: vedCookie, clientIP: r.nextIP(),
+	})
+	if err != nil || res.status != http.StatusNotFound || res.problem.Code != "not_found" {
+		return fmt.Errorf("explicit hidden-v GET generate: err=%w status=%d code=%q, want 404 not_found", err, res.status, res.problem.Code)
+	}
+	// Allowed view -> 200 on list and create
+	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method: http.MethodPost, path: "/zones/" + fwdZone + "/generate?view=allow-v", cookie: vedCookie, clientIP: r.nextIP(),
+		body: map[string]any{"directive": "$GENERATE 1-4 vhost-$ A 192.0.2.$"},
+	})
+	if err != nil || res.status != http.StatusOK {
+		return fmt.Errorf("explicit allow-v POST generate: err=%w status=%d body=%s", err, res.status, res.body)
+	}
+
+	// 4. D-0067 cross-tenant sanitization on inherited_pair rule seen by a reverse-only viewer.
+	linkedRes, err := r.adminCall(ctx, http.MethodPost, "/zones/"+fwdZone+"/generate", map[string]any{
+		"mode":        "cidr",
+		"cidr":        "203.0.113.0/29",
+		"type":        "A",
+		"template":    "pub-{ip}",
+		"linked_pair": true,
+		"linked_zone": revZone,
+	}, "", nil)
+	if err != nil || linkedRes.status != http.StatusOK {
+		return fmt.Errorf("admin create linked_pair rule: err=%w status=%d body=%s", err, linkedRes.status, linkedRes.body)
+	}
+	if _, err := r.createUser(ctx, "gen-rev-viewer", tempPassword, false); err != nil {
+		return err
+	}
+	revViewerCookie, err := r.signInPermanent(ctx, "gen-rev-viewer", tempPassword, rolePassword)
+	if err != nil {
+		return err
+	}
+	if _, err := r.grantPermission(ctx, "gen-rev-viewer", revZone, "viewer"); err != nil {
+		return err
+	}
+	revList, err := doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method: http.MethodGet, path: "/zones/" + revZone + "/generate", cookie: revViewerCookie, clientIP: r.nextIP(),
+	})
+	if err != nil || revList.status != http.StatusOK {
+		return fmt.Errorf("rev-viewer GET generate: err=%w status=%d body=%s", err, revList.status, revList.body)
+	}
+	m, err := decodeMap(revList.body)
+	if err != nil {
+		return err
+	}
+	items, _ := m["items"].([]any)
+	foundInherited := false
+	for _, raw := range items {
+		item, _ := raw.(map[string]any)
+		if inh, _ := item["inherited_pair"].(bool); inh {
+			foundInherited = true
+			if item["source_zone"] != nil || item["source_view"] != nil || item["linked_zone"] != nil {
+				return fmt.Errorf("D-0067 leak on inherited_pair rule for reverse-only viewer: %v", item)
+			}
+		}
+	}
+	if !foundInherited {
+		return fmt.Errorf("expected inherited_pair rule on %s, got: %s", revZone, revList.body)
+	}
+
+	_, _ = fmt.Fprintf(r.out, "roles: F21 $GENERATE multi-tenant checks passed (manage_generate, views_mode=explicit, linked_pair 404 anti-oracle, D-0067 sanitization)\n")
+	return nil
+}
+
 // runAll executes the complete end-to-end roles, proxy, %2F, X-UDNS-Account, and 100-login burst suite.
 func (r *runner) runAll(ctx context.Context, runBurst bool) error {
 	if err := r.waitReady(ctx); err != nil {
@@ -2466,6 +2745,9 @@ func (r *runner) runAll(ctx context.Context, runBurst bool) error {
 		return err
 	}
 	if err := r.checkAccountHeader(ctx); err != nil {
+		return err
+	}
+	if err := r.checkGenerateMultiTenant(ctx); err != nil {
 		return err
 	}
 	if runBurst {

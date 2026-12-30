@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/patrickbrandao/udns-server/internal/api"
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/dnssec"
 	"github.com/patrickbrandao/udns-server/internal/store"
@@ -162,16 +163,17 @@ func runZoneAction(sys *system, args []string, cmdName, endpoint, summary string
 }
 
 type zoneCheckResult struct {
-	File     string   `json:"file"`
-	Zone     string   `json:"zone,omitempty"`
-	Format   string   `json:"format,omitempty"`
-	Valid    bool     `json:"valid"`
-	Names    int      `json:"names"`
-	RRsets   int      `json:"rrsets"`
-	Records  int      `json:"records"`
-	Skipped  int      `json:"skipped,omitempty"`
-	Warnings []string `json:"warnings,omitempty"`
-	Errors   []string `json:"errors,omitempty"`
+	File          string   `json:"file"`
+	Zone          string   `json:"zone,omitempty"`
+	Format        string   `json:"format,omitempty"`
+	Valid         bool     `json:"valid"`
+	Names         int      `json:"names"`
+	RRsets        int      `json:"rrsets"`
+	Records       int      `json:"records"`
+	GenerateRules int      `json:"generate_rules,omitempty"`
+	Skipped       int      `json:"skipped,omitempty"`
+	Warnings      []string `json:"warnings,omitempty"`
+	Errors        []string `json:"errors,omitempty"`
 }
 
 type zoneMemRequest struct {
@@ -196,6 +198,7 @@ type zoneMemResult struct {
 	EstNSECBytes  int64  `json:"estimated_nsec_bytes"`
 	EstNSEC3Bytes int64  `json:"estimated_nsec3_bytes"`
 	ViewsIncluded int    `json:"views_included,omitempty"`
+	GenerateRules int    `json:"generate_rules,omitempty"`
 	Error         string `json:"error,omitempty"`
 }
 
@@ -225,8 +228,13 @@ func runZoneCheck(sys *system, args []string) int {
 		return writeJSON(sys, "zone check", res, code)
 	}
 	if res.Valid {
-		printf(sys.stdout, "%s: ok (%s, format=%s, names=%d, rrsets=%d, records=%d)\n",
-			res.File, res.Zone, res.Format, res.Names, res.RRsets, res.Records)
+		if res.GenerateRules > 0 {
+			printf(sys.stdout, "%s: ok (%s, format=%s, names=%d, rrsets=%d, records=%d, generate_rules=%d)\n",
+				res.File, res.Zone, res.Format, res.Names, res.RRsets, res.Records, res.GenerateRules)
+		} else {
+			printf(sys.stdout, "%s: ok (%s, format=%s, names=%d, rrsets=%d, records=%d)\n",
+				res.File, res.Zone, res.Format, res.Names, res.RRsets, res.Records)
+		}
 		for _, w := range res.Warnings {
 			printf(sys.stdout, "warning: %s\n", w)
 		}
@@ -299,6 +307,7 @@ func runZoneMem(sys *system, args []string) int {
 			TotalBytes:    total,
 			EstNSECBytes:  estNSEC,
 			EstNSEC3Bytes: estNSEC3,
+			GenerateRules: checkRes.GenerateRules,
 		}
 		return printZoneMem(sys, res, *asJSON)
 	}
@@ -490,6 +499,10 @@ func zoneMemFromStore(db database, req zoneMemRequest) zoneMemResult {
 		}
 	}
 
+	genRulesCount := 0
+	if zi, ok := db.ZoneInfo(store.ZoneKey(zone.Name())); ok {
+		genRulesCount = zi.GenerateRulesCount + zi.PairedGenerateRulesCount
+	}
 	return zoneMemResult{
 		Target:        req.Target,
 		Source:        "store",
@@ -505,6 +518,7 @@ func zoneMemFromStore(db database, req zoneMemRequest) zoneMemResult {
 		EstNSECBytes:  estNSEC,
 		EstNSEC3Bytes: estNSEC3,
 		ViewsIncluded: viewsCount,
+		GenerateRules: genRulesCount,
 	}
 }
 
@@ -517,6 +531,9 @@ func printZoneMem(sys *system, res zoneMemResult, asJSON bool) int {
 	printf(sys.stdout, "records:  %d\n", res.Records)
 	if res.ViewsIncluded > 0 {
 		printf(sys.stdout, "views:    %d\n", res.ViewsIncluded)
+	}
+	if res.GenerateRules > 0 {
+		printf(sys.stdout, "generate: %d rule(s)\n", res.GenerateRules)
 	}
 	printf(sys.stdout, "unsigned: %s (%d bytes)\n", formatMemBytes(res.UnsignedBytes), res.UnsignedBytes)
 	printf(sys.stdout, "dnssec:   %s (%d bytes, mode=%s, keys=%d)\n", formatMemBytes(res.DNSSECBytes), res.DNSSECBytes, res.Denial, res.Keys)
@@ -564,6 +581,7 @@ func loadZoneFromFile(filePath, zoneOverride, formatStr string) (zoneCheckResult
 		return res, nil, nil, err
 	}
 	res.Format = string(imp.Format)
+	res.GenerateRules = len(imp.GenerateRules)
 	res.Skipped = imp.Skipped
 	for _, w := range imp.Warnings {
 		msg := w.Message
@@ -640,21 +658,23 @@ func resolveZoneOrigin(filePath, zoneOverride string, data []byte) (dns.Name, er
 }
 
 type zoneImportRequest struct {
-	Zone      string `json:"zone"`
-	Format    string `json:"format"`
-	Content   string `json:"content"`
-	Overwrite bool   `json:"overwrite"`
-	DryRun    bool   `json:"dry_run"`
+	Zone         string `json:"zone"`
+	Format       string `json:"format"`
+	GenerateMode string `json:"generate_mode,omitempty"`
+	Content      string `json:"content"`
+	Overwrite    bool   `json:"overwrite"`
+	DryRun       bool   `json:"dry_run"`
 }
 
 type zoneImportResult struct {
-	Zone     string              `json:"zone"`
-	Format   string              `json:"format,omitempty"`
-	Imported int                 `json:"imported"`
-	Skipped  int                 `json:"skipped"`
-	DryRun   bool                `json:"dry_run"`
-	Warnings []dns.ImportWarning `json:"warnings,omitempty"`
-	Error    string              `json:"error,omitempty"`
+	Zone          string              `json:"zone"`
+	Format        string              `json:"format,omitempty"`
+	Imported      int                 `json:"imported"`
+	GenerateRules int                 `json:"generate_rules,omitempty"`
+	Skipped       int                 `json:"skipped"`
+	DryRun        bool                `json:"dry_run"`
+	Warnings      []dns.ImportWarning `json:"warnings,omitempty"`
+	Error         string              `json:"error,omitempty"`
 }
 
 type zoneExportResult struct {
@@ -686,12 +706,26 @@ func importZoneIntoStore(ctx context.Context, db database, req zoneImportRequest
 	if format == "" {
 		format = dns.FormatAuto
 	}
-	imp, err := dns.ImportZone(z, []byte(req.Content), format)
+	genMode := strings.ToLower(strings.TrimSpace(req.GenerateMode))
+	if genMode == "" {
+		genMode = dns.ImportGenerateDynamic
+	}
+	imp, err := dns.ImportZoneWithOptions(z, []byte(req.Content), dns.ImportOptions{
+		Format:       format,
+		GenerateMode: genMode,
+		MaxExpand:    dns.DefaultGenerateMaxExpand,
+	})
 	if err != nil {
 		res.Error = err.Error()
 		return res
 	}
+	genRules, gerr := api.ImportedGenerateRulesToStore(imp.GenerateRules)
+	if gerr != nil {
+		res.Error = gerr.Error()
+		return res
+	}
 	res.Format = string(imp.Format)
+	res.GenerateRules = len(genRules)
 	res.Skipped = imp.Skipped
 	warnings := imp.Warnings
 
@@ -757,11 +791,40 @@ func importZoneIntoStore(ctx context.Context, db database, req zoneImportRequest
 	}
 
 	res.Warnings = warnings
-	if len(edits) > store.MaxBatchItems {
-		res.Error = fmt.Sprintf("import exceeds the single-batch limit of %d items (got %d)", store.MaxBatchItems, len(edits))
+	if len(edits)+len(genRules) > store.MaxBatchItems {
+		res.Error = fmt.Sprintf("import exceeds the single-batch limit of %d items (got %d)", store.MaxBatchItems, len(edits)+len(genRules))
 		return res
 	}
-	if len(edits) > 0 {
+	if len(genRules) > 0 {
+		rrItems := make([]store.EditItem, 0, len(edits))
+		for _, ed := range edits {
+			ei := ed.EditItem
+			if ed.Meta != nil && ei.Value.RRset != nil {
+				m := store.RRsetMeta{Disabled: ed.Meta.Disabled, Comment: ed.Meta.Comment}
+				if !m.IsZero() {
+					ei.Value.Meta = &m
+				}
+			}
+			rrItems = append(rrItems, ei)
+		}
+		impRes, cerr := db.CommitZoneImportWithGenerate(ctx, store.ZoneImportWithGenerateRequest{
+			Author:          localOperator,
+			Source:          store.SourceCLI,
+			Zone:            z,
+			DryRun:          req.DryRun,
+			RRsetEdits:      rrItems,
+			GenerateRules:   genRules,
+			ReplaceGenerate: req.Overwrite,
+		})
+		if cerr != nil {
+			res.Error = cerr.Error()
+			return res
+		}
+		if req.DryRun && len(impRes.Problems) > 0 {
+			res.Error = impRes.Problems[0].Err.Error()
+			return res
+		}
+	} else if len(edits) > 0 {
 		if req.DryRun {
 			preview, perr := db.CommitRRsets(ctx, localOperator, store.SourceCLI, true, edits, nil, nil)
 			if perr != nil {
@@ -785,7 +848,7 @@ func importZoneIntoStore(ctx context.Context, db database, req zoneImportRequest
 			Origin: string(store.SourceCLI),
 			Action: "zone.import",
 			Target: res.Zone,
-			Detail: fmt.Sprintf("format=%s imported=%d skipped=%d overwrite=%t", res.Format, res.Imported, res.Skipped, req.Overwrite),
+			Detail: fmt.Sprintf("format=%s imported=%d generate_rules=%d skipped=%d overwrite=%t", res.Format, res.Imported, res.GenerateRules, res.Skipped, req.Overwrite),
 		})
 	}
 	return res
@@ -830,7 +893,13 @@ func exportZoneBytesFromStore(ctx context.Context, db database, rawZone string) 
 			}
 		}
 	}
-	return zoneName, dns.ExportBINDWithMeta(z, exported), http.StatusOK, ""
+	outBytes := dns.ExportBINDWithMeta(z, exported)
+	if store.NormalizeZoneKind(zi.Kind) == store.ZoneKindPrimary {
+		if genRules, gerr := db.ListGenerateRules(ctx, z, ""); gerr == nil {
+			outBytes = api.AppendGenerateDirectivesBIND(outBytes, genRules)
+		}
+	}
+	return zoneName, outBytes, http.StatusOK, ""
 }
 
 func exportZoneFromStore(ctx context.Context, db database, rawZone string) zoneExportResult {
@@ -851,6 +920,8 @@ func runZoneImport(sys *system, args []string) int {
 	fs.option("--zone <name>", "target zone name (inferred from $ORIGIN, SOA, or file name when omitted)")
 	fmtFlag := fs.String("format", "auto", "input format: auto, bind, route53, cloudflare, gcp, azure or technitium")
 	fs.option("--format <fmt>", "input format: auto, bind, route53, cloudflare, gcp, azure or technitium")
+	genModeFlag := fs.String("generate-mode", "dynamic", "how BIND $GENERATE directives are imported: dynamic or expand")
+	fs.option("--generate-mode <mode>", "how BIND $GENERATE directives are imported: dynamic (default) or expand")
 	overwrite := fs.Bool("overwrite", false, "remove existing non-apex records absent from the import file")
 	fs.option("--overwrite", "remove existing non-apex records absent from the import file")
 	dryRun := fs.Bool("dry-run", false, "validate and preview the import without writing changes")
@@ -876,11 +947,12 @@ func runZoneImport(sys *system, args []string) int {
 	}
 
 	req := zoneImportRequest{
-		Zone:      strings.TrimSuffix(origin.String(), "."),
-		Format:    *fmtFlag,
-		Content:   string(data),
-		Overwrite: *overwrite,
-		DryRun:    *dryRun,
+		Zone:         strings.TrimSuffix(origin.String(), "."),
+		Format:       *fmtFlag,
+		GenerateMode: *genModeFlag,
+		Content:      string(data),
+		Overwrite:    *overwrite,
+		DryRun:       *dryRun,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), localTime)
 	defer cancel()
@@ -921,7 +993,11 @@ func finishZoneImport(sys *system, res zoneImportResult, asJSON bool) int {
 	if res.DryRun {
 		action = "validated (dry-run)"
 	}
-	printf(sys.stdout, "%s: %s %d RRset(s) (format=%s, skipped=%d)\n", res.Zone, action, res.Imported, res.Format, res.Skipped)
+	if res.GenerateRules > 0 {
+		printf(sys.stdout, "%s: %s %d RRset(s) and %d $GENERATE rule(s) (format=%s, skipped=%d)\n", res.Zone, action, res.Imported, res.GenerateRules, res.Format, res.Skipped)
+	} else {
+		printf(sys.stdout, "%s: %s %d RRset(s) (format=%s, skipped=%d)\n", res.Zone, action, res.Imported, res.Format, res.Skipped)
+	}
 	for _, w := range res.Warnings {
 		printf(sys.stdout, "warning: %s\n", w.Message)
 	}

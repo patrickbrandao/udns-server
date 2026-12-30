@@ -311,6 +311,30 @@ func (s *nonBatchAccessStore) RestoreGroup(ctx context.Context, r store.GroupRes
 func (s *nonBatchAccessStore) PreviewRestoreGroup(ctx context.Context, r store.GroupRestore) (store.Restoration, error) {
 	return s.inner.PreviewRestoreGroup(ctx, r)
 }
+func (s *nonBatchAccessStore) ServedSnapshot() store.ServedSnapshot {
+	return s.inner.ServedSnapshot()
+}
+func (s *nonBatchAccessStore) ListGenerateRules(ctx context.Context, zone dns.Name, view string) ([]store.GenerateRuleView, error) {
+	return s.inner.ListGenerateRules(ctx, zone, view)
+}
+func (s *nonBatchAccessStore) GetGenerateRule(ctx context.Context, zone dns.Name, view, id string) (store.GenerateRuleView, error) {
+	return s.inner.GetGenerateRule(ctx, zone, view, id)
+}
+func (s *nonBatchAccessStore) CreateGenerateRule(ctx context.Context, zone dns.Name, view string, rule store.GenerateRule, meta store.GenerateWriteMeta) (store.GenerateRuleView, store.Result, error) {
+	return s.inner.CreateGenerateRule(ctx, zone, view, rule, meta)
+}
+func (s *nonBatchAccessStore) UpdateGenerateRule(ctx context.Context, zone dns.Name, view, id string, rule store.GenerateRule, ifMatch store.Version, meta store.GenerateWriteMeta) (store.GenerateRuleView, store.Result, error) {
+	return s.inner.UpdateGenerateRule(ctx, zone, view, id, rule, ifMatch, meta)
+}
+func (s *nonBatchAccessStore) DeleteGenerateRule(ctx context.Context, zone dns.Name, view, id string, meta store.GenerateWriteMeta) (store.Result, error) {
+	return s.inner.DeleteGenerateRule(ctx, zone, view, id, meta)
+}
+func (s *nonBatchAccessStore) CommitZoneImportWithGenerate(ctx context.Context, req store.ZoneImportWithGenerateRequest) (store.Result, error) {
+	return s.inner.CommitZoneImportWithGenerate(ctx, req)
+}
+func (s *nonBatchAccessStore) GenerateWarnings(zone dns.Name, view string, maxXFRExpand int) []store.GenerateWarning {
+	return s.inner.GenerateWarnings(zone, view, maxXFRExpand)
+}
 
 func TestMCPAccessLogAsyncBatching(t *testing.T) {
 	t.Run("batches multiple requests into fewer RecordAccessBatch calls", func(t *testing.T) {

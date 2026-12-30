@@ -186,7 +186,22 @@ func (s *server) signZones(ctx context.Context) error {
 	if s.sync != nil {
 		group = s.sync
 	}
-	signer := dnsserver.NewSigner(dnsserver.SignerOptions{Store: s.db, Logger: s.logger, Memory: s.signatures, Group: group, Built: built})
+	signer := dnsserver.NewSigner(dnsserver.SignerOptions{
+		Store:  s.db,
+		Logger: s.logger,
+		Memory: s.signatures,
+		Group:  group,
+		Built:  built,
+		Dynamic: dnsserver.DynamicDNSSECConfig{
+			CacheSize:         s.cfg.DNSSEC.DynamicCacheSize,
+			CacheSizeSet:      true,
+			SigTTL:            s.cfg.DNSSEC.DynamicSigTTL,
+			GlobalSignRate:    s.cfg.DNSSEC.DynamicSignRate,
+			GlobalSignRateSet: true,
+			PerNetSignRate:    s.cfg.DNSSEC.DynamicSignRatePerNet,
+			PerNetSignRateSet: true,
+		},
+	})
 	if err := signer.Start(ctx); err != nil {
 		return err
 	}
@@ -227,6 +242,8 @@ func (s *server) startDNS(ctx context.Context) error {
 			MaxRetry:        s.cfg.Transfer.MaxRetry,
 			MinExpire:       s.cfg.Transfer.MinExpire,
 			MaxExpire:       s.cfg.Transfer.MaxExpire,
+			MaxXFRExpand:    s.cfg.Transfer.MaxXFRExpand,
+			MaxXFRExpandSet: true,
 			Now:             s.sys.now,
 		})
 		tm.Start(context.WithoutCancel(ctx))

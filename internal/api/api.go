@@ -104,6 +104,15 @@ type Store interface {
 	GroupHistory(ctx context.Context, q store.GroupHistoryQuery) ([]store.HistoryBatch, error)
 	RestoreGroup(ctx context.Context, r store.GroupRestore) (store.Restoration, error)
 	PreviewRestoreGroup(ctx context.Context, r store.GroupRestore) (store.Restoration, error)
+
+	ServedSnapshot() store.ServedSnapshot
+	ListGenerateRules(ctx context.Context, zone dns.Name, view string) ([]store.GenerateRuleView, error)
+	GetGenerateRule(ctx context.Context, zone dns.Name, view, id string) (store.GenerateRuleView, error)
+	CreateGenerateRule(ctx context.Context, zone dns.Name, view string, rule store.GenerateRule, meta store.GenerateWriteMeta) (store.GenerateRuleView, store.Result, error)
+	UpdateGenerateRule(ctx context.Context, zone dns.Name, view, id string, rule store.GenerateRule, ifMatch store.Version, meta store.GenerateWriteMeta) (store.GenerateRuleView, store.Result, error)
+	DeleteGenerateRule(ctx context.Context, zone dns.Name, view, id string, meta store.GenerateWriteMeta) (store.Result, error)
+	CommitZoneImportWithGenerate(ctx context.Context, req store.ZoneImportWithGenerateRequest) (store.Result, error)
+	GenerateWarnings(zone dns.Name, view string, maxXFRExpand int) []store.GenerateWarning
 }
 
 // QueryLogReader reads logged DNS queries from newest to oldest for GET /query-log/entries.
@@ -242,6 +251,19 @@ type Options struct {
 	// Waiting reports whether the server still waits for the first whole copy of the data of its group. It has no
 	// accounts until then, and the answer is not_ready (specs/009).
 	Waiting func() bool
+	// MaxXFRExpand mirrors transfer.max_xfr_expand for $GENERATE AXFR/IXFR warnings (default 4096 when unset; 0 disables expansion when MaxXFRExpandSet is true; F21).
+	MaxXFRExpand    int
+	MaxXFRExpandSet bool
+}
+
+func (a *API) effectiveMaxXFRExpand() int {
+	if a.MaxXFRExpandSet {
+		return max(a.MaxXFRExpand, 0)
+	}
+	if a.MaxXFRExpand > 0 {
+		return a.MaxXFRExpand
+	}
+	return dns.DefaultGenerateMaxExpand
 }
 
 // API is the handler of the HTTP API. Its methods may be called concurrently.

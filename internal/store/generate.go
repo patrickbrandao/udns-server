@@ -687,7 +687,7 @@ func zoneGenerateWarnings(copies *zoneCopies, zoneKey Key, c *zoneCopy, maxXFREx
 	if c == nil {
 		return nil
 	}
-	if maxXFRExpand <= 0 {
+	if maxXFRExpand < 0 {
 		maxXFRExpand = dns.DefaultGenerateMaxExpand
 	}
 	zv := zoneViewID{zone: zoneKey.Zone.Lower(), view: zoneKey.View}
@@ -781,7 +781,7 @@ func zoneGenerateWarnings(copies *zoneCopies, zoneKey Key, c *zoneCopy, maxXFREx
 }
 
 // GenerateWarnings returns operational warnings for dynamic $GENERATE / Auto-PTR synthesis on
-// (zone, view) using maxXFRExpand (or dns.DefaultGenerateMaxExpand when <= 0). Lock-free.
+// (zone, view) using maxXFRExpand (0 disables AXFR/IXFR expansion; < 0 uses dns.DefaultGenerateMaxExpand). Lock-free.
 func (s *Store) GenerateWarnings(zone dns.Name, view string, maxXFRExpand int) []GenerateWarning {
 	copies := s.copies.Load()
 	if copies == nil {

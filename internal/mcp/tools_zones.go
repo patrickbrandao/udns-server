@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/patrickbrandao/udns-server/internal/api"
 	"github.com/patrickbrandao/udns-server/internal/auth"
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
@@ -169,42 +170,46 @@ func defaultViewRolePtr(role auth.Role) *string {
 }
 
 type zoneView struct {
-	Name            string               `json:"name"`
-	Kind            string               `json:"kind"`
-	Role            string               `json:"role"`
-	Sets            int                  `json:"rrset_count"`
-	Inactive        int                  `json:"inactive_rrset_count"`
-	Serial          uint32               `json:"serial"`
-	UpdatedAt       time.Time            `json:"updated_at"`
-	DNSSEC          string               `json:"dnssec"`
-	QueryLog        toggle               `json:"query_log"`
-	ECSEnabled      bool                 `json:"ecs_enabled"`
-	Disabled        bool                 `json:"disabled"`
-	AliasOf         *string              `json:"alias_of"`
-	Template        *string              `json:"template"`
-	AutoPTR         *autoPTRView         `json:"auto_ptr"`
-	ConfineToZone   *bool                `json:"confine_to_zone"`
-	ReportChannel   *string              `json:"report_channel"`
-	RecordGroups    []string             `json:"record_groups,omitempty"`
-	GroupWarnings   []groupWarningView   `json:"group_warnings,omitempty"`
-	StaleChallenges []string             `json:"stale_challenges"`
-	ContentVersion  string               `json:"content_version"`
-	Version         string               `json:"version"`
-	Transfer        *transferConfigView  `json:"transfer,omitempty"`
-	TenantID        *string              `json:"tenant_id"`
-	DefaultViewRole *string              `json:"default_view_role"`
-	AccessibleViews []string             `json:"accessible_views"`
-	Capabilities    zoneCapabilitiesView `json:"capabilities"`
+	Name              string                    `json:"name"`
+	Kind              string                    `json:"kind"`
+	Role              string                    `json:"role"`
+	Sets              int                       `json:"rrset_count"`
+	Inactive          int                       `json:"inactive_rrset_count"`
+	Serial            uint32                    `json:"serial"`
+	UpdatedAt         time.Time                 `json:"updated_at"`
+	DNSSEC            string                    `json:"dnssec"`
+	QueryLog          toggle                    `json:"query_log"`
+	ECSEnabled        bool                      `json:"ecs_enabled"`
+	Disabled          bool                      `json:"disabled"`
+	AliasOf           *string                   `json:"alias_of"`
+	Template          *string                   `json:"template"`
+	AutoPTR           *autoPTRView              `json:"auto_ptr"`
+	ConfineToZone     *bool                     `json:"confine_to_zone"`
+	ReportChannel     *string                   `json:"report_channel"`
+	RecordGroups      []string                  `json:"record_groups,omitempty"`
+	GroupWarnings     []groupWarningView        `json:"group_warnings,omitempty"`
+	GenerateRuleCount int                       `json:"generate_rule_count"`
+	GenerateWarnings  []api.GenerateWarningView `json:"generate_warnings,omitempty"`
+	StaleChallenges   []string                  `json:"stale_challenges"`
+	ContentVersion    string                    `json:"content_version"`
+	Version           string                    `json:"version"`
+	Transfer          *transferConfigView       `json:"transfer,omitempty"`
+	TenantID          *string                   `json:"tenant_id"`
+	DefaultViewRole   *string                   `json:"default_view_role"`
+	AccessibleViews   []string                  `json:"accessible_views"`
+	Capabilities      zoneCapabilitiesView      `json:"capabilities"`
 }
 
 type mcpViewItem struct {
-	Name         string   `json:"name"`
-	Priority     int      `json:"priority"`
-	Networks     []string `json:"networks"`
-	Countries    []string `json:"countries"`
-	Private      bool     `json:"private"`
-	RecordGroups []string `json:"record_groups"`
-	Role         string   `json:"role"`
+	Name              string                    `json:"name"`
+	Priority          int                       `json:"priority"`
+	Networks          []string                  `json:"networks"`
+	Countries         []string                  `json:"countries"`
+	Private           bool                      `json:"private"`
+	RecordGroups      []string                  `json:"record_groups"`
+	GenerateRuleCount int                       `json:"generate_rule_count"`
+	GenerateWarnings  []api.GenerateWarningView `json:"generate_warnings,omitempty"`
+	Role              string                    `json:"role"`
 }
 
 type seenZone struct {
@@ -330,31 +335,32 @@ func viewZone(z store.ZoneInfo, role auth.Role, stale []string) zoneView {
 		recordGroups = slices.Clone(z.RecordGroups)
 	}
 	return zoneView{
-		Name:            nameText(z.Zone),
-		Kind:            string(store.NormalizeZoneKind(z.Kind)),
-		Role:            string(role),
-		Sets:            z.Sets,
-		Inactive:        z.Inactive,
-		Serial:          z.Serial,
-		UpdatedAt:       instantOf(z.Newest),
-		DNSSEC:          string(z.DNSSEC),
-		QueryLog:        toggle{Enabled: z.QueryLogEnabled, Until: z.QueryLogUntil},
-		ECSEnabled:      z.ECSEnabled,
-		Disabled:        z.Disabled,
-		AliasOf:         nonEmptyStrPtr(z.AliasOf),
-		Template:        nonEmptyStrPtr(z.Template),
-		AutoPTR:         toAutoPTRView(z.AutoPTR),
-		ConfineToZone:   z.ConfineToZone,
-		ReportChannel:   z.ReportChannel,
-		RecordGroups:    recordGroups,
-		StaleChallenges: append([]string{}, stale...),
-		ContentVersion:  z.Newest.String(),
-		Version:         z.Version.String(),
-		Transfer:        toTransferConfigView(z.Transfer),
-		TenantID:        nonEmptyStrPtr(z.TenantID),
-		DefaultViewRole: defaultViewRolePtr(role),
-		AccessibleViews: []string{},
-		Capabilities:    viewCapabilities(auth.DefaultZoneCapabilities(role)),
+		Name:              nameText(z.Zone),
+		Kind:              string(store.NormalizeZoneKind(z.Kind)),
+		Role:              string(role),
+		Sets:              z.Sets,
+		Inactive:          z.Inactive,
+		Serial:            z.Serial,
+		UpdatedAt:         instantOf(z.Newest),
+		DNSSEC:            string(z.DNSSEC),
+		QueryLog:          toggle{Enabled: z.QueryLogEnabled, Until: z.QueryLogUntil},
+		ECSEnabled:        z.ECSEnabled,
+		Disabled:          z.Disabled,
+		AliasOf:           nonEmptyStrPtr(z.AliasOf),
+		Template:          nonEmptyStrPtr(z.Template),
+		AutoPTR:           toAutoPTRView(z.AutoPTR),
+		ConfineToZone:     z.ConfineToZone,
+		ReportChannel:     z.ReportChannel,
+		RecordGroups:      recordGroups,
+		GenerateRuleCount: z.GenerateRulesCount + z.PairedGenerateRulesCount,
+		StaleChallenges:   append([]string{}, stale...),
+		ContentVersion:    z.Newest.String(),
+		Version:           z.Version.String(),
+		Transfer:          toTransferConfigView(z.Transfer),
+		TenantID:          nonEmptyStrPtr(z.TenantID),
+		DefaultViewRole:   defaultViewRolePtr(role),
+		AccessibleViews:   []string{},
+		Capabilities:      viewCapabilities(auth.DefaultZoneCapabilities(role)),
 	}
 }
 
@@ -378,6 +384,7 @@ func (s *Server) zoneOf(r *request, z store.ZoneInfo, role auth.Role) (zoneView,
 	}
 	var stale []string
 	var warns []dns.CompositionWarning
+	var genWarns []api.GenerateWarningView
 	if defRole == "" {
 		sets, inactive := 0, 0
 		for _, vn := range accessibleViews {
@@ -387,6 +394,9 @@ func (s *Server) zoneOf(r *request, z store.ZoneInfo, role auth.Role) (zoneView,
 		z.Sets = sets
 		z.Inactive = inactive
 		z.RecordGroups = nil
+		z.GenerateRulesCount = 0
+		z.PairedGenerateRulesCount = 0
+		z.GenerateWarnings = nil
 		z.Transfer = nil
 		z.AliasOf = ""
 		z.Template = ""
@@ -420,6 +430,16 @@ func (s *Server) zoneOf(r *request, z store.ZoneInfo, role auth.Role) (zoneView,
 				warns = append(warns, w)
 			}
 		}
+		rawGenWarns := s.Store.GenerateWarnings(z.Zone, "", s.effectiveMaxXFRExpand())
+		if len(rawGenWarns) > 0 {
+			rules, lerr := s.Store.ListGenerateRules(r, z.Zone, "")
+			if lerr != nil && !errors.Is(lerr, store.ErrNotFound) {
+				return zoneView{}, lerr
+			}
+			genWarns = api.SanitizeGenerateWarnings(rawGenWarns, rules, func(targetZone dns.Name, targetView string) bool {
+				return canMCPReadZoneView(r, r.caller, targetZone, targetView)
+			})
+		}
 	}
 	v := viewZone(z, role, stale)
 	v.DefaultViewRole = defaultViewRolePtr(defRole)
@@ -427,6 +447,9 @@ func (s *Server) zoneOf(r *request, z store.ZoneInfo, role auth.Role) (zoneView,
 	v.Capabilities = viewCapabilities(caps)
 	if len(warns) > 0 {
 		v.GroupWarnings = toGroupWarnings(z.Zone, warns)
+	}
+	if len(genWarns) > 0 {
+		v.GenerateWarnings = genWarns
 	}
 	return v, nil
 }
@@ -622,14 +645,27 @@ func (s *Server) toolListViews(r *request, args jsontext.Value) (any, error) {
 				groups = append(groups, g)
 			}
 		}
+		var viewGenWarns []api.GenerateWarningView
+		rawViewWarns := s.Store.GenerateWarnings(zone, v.View, s.effectiveMaxXFRExpand())
+		if len(rawViewWarns) > 0 {
+			rules, lerr := s.Store.ListGenerateRules(r, zone, v.View)
+			if lerr != nil && !errors.Is(lerr, store.ErrNotFound) {
+				return nil, lerr
+			}
+			viewGenWarns = api.SanitizeGenerateWarnings(rawViewWarns, rules, func(targetZone dns.Name, targetView string) bool {
+				return canMCPReadZoneView(r, r.caller, targetZone, targetView)
+			})
+		}
 		items = append(items, mcpViewItem{
-			Name:         v.View,
-			Priority:     v.Priority,
-			Networks:     nets,
-			Countries:    countries,
-			Private:      v.Private,
-			RecordGroups: groups,
-			Role:         string(vrole),
+			Name:              v.View,
+			Priority:          v.Priority,
+			Networks:          nets,
+			Countries:         countries,
+			Private:           v.Private,
+			RecordGroups:      groups,
+			GenerateRuleCount: v.GenerateRulesCount + v.PairedGenerateRulesCount,
+			GenerateWarnings:  viewGenWarns,
+			Role:              string(vrole),
 		})
 	}
 	return map[string]any{
@@ -866,12 +902,13 @@ func (s *Server) toolDeleteZone(r *request, args jsontext.Value) (any, error) {
 }
 
 type importZoneResult struct {
-	Zone     string              `json:"zone"`
-	Format   string              `json:"format"`
-	Imported int                 `json:"imported"`
-	Skipped  int                 `json:"skipped"`
-	DryRun   bool                `json:"dry_run"`
-	Warnings []dns.ImportWarning `json:"warnings"`
+	Zone          string              `json:"zone"`
+	Format        string              `json:"format"`
+	Imported      int                 `json:"imported"`
+	GenerateRules int                 `json:"generate_rules"`
+	Skipped       int                 `json:"skipped"`
+	DryRun        bool                `json:"dry_run"`
+	Warnings      []dns.ImportWarning `json:"warnings"`
 }
 
 func (s *Server) toolImportZone(r *request, args jsontext.Value) (any, error) {
@@ -893,6 +930,10 @@ func (s *Server) toolImportZone(r *request, args jsontext.Value) (any, error) {
 	overwrite := overwritePtr != nil && *overwritePtr
 	dryRunPtr := f.optionalBool("dry_run")
 	dryRun := dryRunPtr != nil && *dryRunPtr
+	genMode := dns.ImportGenerateDynamic
+	if f.has("generate_mode") {
+		genMode = f.word("generate_mode", dns.ImportGenerateDynamic, dns.ImportGenerateExpand)
+	}
 
 	// Check zone access, editor role, and hold slot before decoding content.
 	if rawZone == "" && len(f.findings) > 0 {
@@ -950,13 +991,28 @@ func (s *Server) toolImportZone(r *request, args jsontext.Value) (any, error) {
 			return nil, err
 		}
 	}
-	res, err := dns.ImportZone(zone, []byte(content), format)
+	res, err := dns.ImportZoneWithOptions(zone, []byte(content), dns.ImportOptions{
+		Format:       format,
+		GenerateMode: genMode,
+		MaxExpand:    dns.DefaultGenerateMaxExpand,
+	})
 	if err != nil {
 		return nil, invalid("invalid_request", fieldFinding("content", cut(err.Error())))
 	}
 	warnings := res.Warnings
 	if warnings == nil {
 		warnings = []dns.ImportWarning{}
+	}
+	var genRules []store.GenerateRule
+	if len(res.GenerateRules) > 0 {
+		if err := r.caller.Check(r, auth.Request{Action: auth.ManageGenerate, Zone: zone}); err != nil {
+			return nil, err
+		}
+		var gerr error
+		genRules, gerr = api.ImportedGenerateRulesToStore(res.GenerateRules)
+		if gerr != nil {
+			return nil, invalid("invalid_request", fieldFinding("content", cut(gerr.Error())))
+		}
 	}
 
 	existing := map[store.Key]store.Version{}
@@ -1036,11 +1092,69 @@ func (s *Server) toolImportZone(r *request, args jsontext.Value) (any, error) {
 			Meta:     meta,
 		})
 	}
-	if len(edits) > store.MaxBatchItems {
+	if len(edits)+len(genRules) > store.MaxBatchItems {
 		return nil, invalid("invalid_request", fieldFinding("content",
-			fmt.Sprintf("The import produces %d changes, exceeding the atomic limit of %d per operation.", len(edits), store.MaxBatchItems)))
+			fmt.Sprintf("The import produces %d changes, exceeding the atomic limit of %d per operation.", len(edits)+len(genRules), store.MaxBatchItems)))
 	}
-	if len(edits) > 0 {
+	if len(genRules) > 0 {
+		by := r.caller.Edit()
+		allowed := func(ctx context.Context) error {
+			if err := r.caller.Check(ctx, req, auth.Request{Action: auth.ManageGenerate, Zone: zone}); err != nil {
+				return err
+			}
+			if netAdded > 0 && zi.TenantID != "" {
+				if err := r.caller.CheckTenantRRsetQuota(ctx, zi.TenantID, netAdded); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		rrItems := make([]store.EditItem, 0, len(edits))
+		for _, ed := range edits {
+			ei := ed.EditItem
+			if ed.Meta != nil && ei.Value.RRset != nil {
+				m := store.RRsetMeta{
+					Disabled: ed.Meta.Disabled,
+					Comment:  ed.Meta.Comment,
+				}
+				if !m.IsZero() {
+					ei.Value.Meta = &m
+				}
+			}
+			rrItems = append(rrItems, ei)
+		}
+		impRes, ierr := s.Store.CommitZoneImportWithGenerate(r, store.ZoneImportWithGenerateRequest{
+			Author:          by.Author,
+			Source:          by.Source,
+			Zone:            zone,
+			View:            rawView,
+			DryRun:          dryRun,
+			RRsetEdits:      rrItems,
+			GenerateRules:   genRules,
+			ReplaceGenerate: overwrite,
+			Allowed:         allowed,
+			CheckLinkedZone: makeMCPCheckLinkedZone(r.caller, false),
+		})
+		if ierr != nil {
+			if _, ok := errors.AsType[*store.ConflictError](ierr); ok {
+				return nil, s.zoneConflict(r, zone, role)
+			}
+			if e, ok := errors.AsType[*store.InvalidError](ierr); ok {
+				return nil, r.refusal(zone, rawView, e.Items, false, len(edits))
+			}
+			return nil, ierr
+		}
+		if dryRun && len(impRes.Problems) > 0 {
+			return nil, r.refusal(zone, rawView, impRes.Problems, false, len(edits))
+		}
+		if !dryRun {
+			target := nameText(zone)
+			if rawView != "" {
+				target += "/" + rawView
+			}
+			s.audit(r, "zone.import", target, string(res.Format))
+		}
+	} else if len(edits) > 0 {
 		by := r.caller.Edit()
 		allowed := func(ctx context.Context) error {
 			if err := r.caller.Check(ctx, req); err != nil {
@@ -1085,12 +1199,13 @@ func (s *Server) toolImportZone(r *request, args jsontext.Value) (any, error) {
 		}
 	}
 	return importZoneResult{
-		Zone:     nameText(zone),
-		Format:   string(res.Format),
-		Imported: imported,
-		Skipped:  skipped,
-		DryRun:   dryRun,
-		Warnings: warnings,
+		Zone:          nameText(zone),
+		Format:        string(res.Format),
+		Imported:      imported,
+		GenerateRules: len(genRules),
+		Skipped:       skipped,
+		DryRun:        dryRun,
+		Warnings:      warnings,
 	}, nil
 }
 
@@ -1143,6 +1258,10 @@ func (s *Server) toolExportZone(r *request, args jsontext.Value) (any, error) {
 		}
 	}
 	var data []byte
+	hasRules, err := r.caller.HasRecordRules(r, zone)
+	if err != nil {
+		return nil, err
+	}
 	if zi.Kind.IsSecondary() {
 		sets, err := s.Store.SecondaryRRsets(r, zone)
 		if err != nil {
@@ -1187,6 +1306,13 @@ func (s *Server) toolExportZone(r *request, args jsontext.Value) (any, error) {
 			}
 		}
 		data = dns.ExportBINDWithMeta(zone, exported)
+		if !hasRules && store.NormalizeZoneKind(zi.Kind) == store.ZoneKindPrimary {
+			genRules, gerr := s.Store.ListGenerateRules(r, zone, rawView)
+			if gerr != nil && !errors.Is(gerr, store.ErrNotFound) {
+				return nil, gerr
+			}
+			data = api.AppendGenerateDirectivesBIND(data, genRules)
+		}
 	}
 	return map[string]any{
 		"zone":    nameText(zone),

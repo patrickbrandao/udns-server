@@ -617,9 +617,6 @@ func (a *API) dnssecProblem(r *request, action store.DNSSECAction, err error) er
 	if errors.Is(err, store.ErrTooManyKeys) {
 		return newProblem("dnssec_wrong_state", sentence(store.ErrTooManyKeys))
 	}
-	if errors.Is(err, store.ErrAutoPTRWithDNSSEC) {
-		return newProblem("dnssec_wrong_state", sentence(store.ErrAutoPTRWithDNSSEC))
-	}
 	if errors.Is(err, store.ErrPrivateMissing) && !errors.Is(err, store.ErrNotSigned) {
 		return newProblem("secret_missing", "The private part of a key of the zone has not arrived from the other servers yet. Wait for it.")
 	}

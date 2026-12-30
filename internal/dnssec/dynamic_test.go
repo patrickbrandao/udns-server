@@ -1076,3 +1076,126 @@ func FuzzMinimalNSEC(f *testing.F) {
 		}
 	})
 }
+
+func TestDynamicSignerExplicitZeroSemantics(t *testing.T) {
+	zone, err := dns.ParseName("example.com.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := dns.ParseName("host-1.example.com.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	k1, err := dnssec.GenerateKeyWithAlgorithm(dnssec.AlgED25519, 0)
+	if err != nil {
+		t.Fatalf("k1: %v", err)
+	}
+	defer k1.Clear()
+
+	rr, err := dns.ParseRRset(owner, dns.TypeA, 300, []string{"192.0.2.1"}, zone)
+	if err != nil {
+		t.Fatalf("ParseRRset: %v", err)
+	}
+	client := netip.MustParseAddr("198.51.100.10")
+
+	t.Run("CacheSize=0 with CacheSizeSet disables LRU cache", func(t *testing.T) {
+		ds, err := dnssec.NewDynamicSigner(dnssec.DynamicSignerConfig{
+			Zone:              zone,
+			Keys:              []*dnssec.PrivateKey{k1},
+			CacheSize:         0,
+			CacheSizeSet:      true,
+			GlobalSignRate:    0,
+			GlobalSignRateSet: true,
+			PerNetSignRate:    0,
+			PerNetSignRateSet: true,
+			Now:               func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewDynamicSigner: %v", err)
+		}
+		defer ds.Clear()
+
+		for range 5 {
+			_, limited, err := ds.SignRRset(rr, client)
+			if err != nil || limited {
+				t.Fatalf("SignRRset: limited=%v err=%v", limited, err)
+			}
+		}
+		st := ds.Stats()
+		if st.Signatures != 5 || st.CacheHits != 0 || st.Limited != 0 || ds.MemoryBytes() != 0 {
+			t.Fatalf("expected 5 fresh signatures, 0 cache hits, 0 limited, 0 bytes; got stats=%+v mem=%d", st, ds.MemoryBytes())
+		}
+		ds.Invalidate()
+		if ds.MemoryBytes() != 0 {
+			t.Fatalf("MemoryBytes after Invalidate = %d, want 0", ds.MemoryBytes())
+		}
+	})
+
+	t.Run("GlobalSignRate=0 unlimited while PerNetSignRate=2 still limits", func(t *testing.T) {
+		ds, err := dnssec.NewDynamicSigner(dnssec.DynamicSignerConfig{
+			Zone:              zone,
+			Keys:              []*dnssec.PrivateKey{k1},
+			CacheSize:         0,
+			CacheSizeSet:      true,
+			GlobalSignRate:    0,
+			GlobalSignRateSet: true,
+			PerNetSignRate:    2,
+			PerNetSignRateSet: true,
+			Now:               func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewDynamicSigner: %v", err)
+		}
+		defer ds.Clear()
+
+		for i := range 3 {
+			_, limited, err := ds.SignRRset(rr, client)
+			if err != nil {
+				t.Fatalf("SignRRset %d: %v", i, err)
+			}
+			if i < 2 && limited {
+				t.Fatalf("call %d unexpectedly limited", i)
+			}
+			if i == 2 && !limited {
+				t.Fatalf("call 2 should be limited by PerNetSignRate=2")
+			}
+		}
+		// Another /24 still succeeds because GlobalSignRate is disabled (0).
+		otherNet := netip.MustParseAddr("203.0.113.5")
+		if _, limited, err := ds.SignRRset(rr, otherNet); err != nil || limited {
+			t.Fatalf("other /24 should not be limited: limited=%v err=%v", limited, err)
+		}
+	})
+
+	t.Run("PerNetSignRate=0 unlimited while GlobalSignRate=2 still limits", func(t *testing.T) {
+		ds, err := dnssec.NewDynamicSigner(dnssec.DynamicSignerConfig{
+			Zone:              zone,
+			Keys:              []*dnssec.PrivateKey{k1},
+			CacheSize:         0,
+			CacheSizeSet:      true,
+			GlobalSignRate:    2,
+			GlobalSignRateSet: true,
+			PerNetSignRate:    0,
+			PerNetSignRateSet: true,
+			Now:               func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewDynamicSigner: %v", err)
+		}
+		defer ds.Clear()
+
+		for i := range 3 {
+			_, limited, err := ds.SignRRset(rr, client)
+			if err != nil {
+				t.Fatalf("SignRRset %d: %v", i, err)
+			}
+			if i < 2 && limited {
+				t.Fatalf("call %d unexpectedly limited", i)
+			}
+			if i == 2 && !limited {
+				t.Fatalf("call 2 should be limited by GlobalSignRate=2")
+			}
+		}
+	})
+}

@@ -155,6 +155,32 @@ func (d *trackedDatabase) RestoreGroup(ctx context.Context, r store.GroupRestore
 	return res, err
 }
 
+func (d *trackedDatabase) CreateGenerateRule(ctx context.Context, zone dns.Name, view string, rule store.GenerateRule, meta store.GenerateWriteMeta) (store.GenerateRuleView, store.Result, error) {
+	gv, res, err := d.database.CreateGenerateRule(ctx, zone, view, rule, meta)
+	d.recordResult(meta.Source, err)
+	return gv, res, err
+}
+
+func (d *trackedDatabase) UpdateGenerateRule(ctx context.Context, zone dns.Name, view, id string, rule store.GenerateRule, ifMatch store.Version, meta store.GenerateWriteMeta) (store.GenerateRuleView, store.Result, error) {
+	gv, res, err := d.database.UpdateGenerateRule(ctx, zone, view, id, rule, ifMatch, meta)
+	d.recordResult(meta.Source, err)
+	return gv, res, err
+}
+
+func (d *trackedDatabase) DeleteGenerateRule(ctx context.Context, zone dns.Name, view, id string, meta store.GenerateWriteMeta) (store.Result, error) {
+	res, err := d.database.DeleteGenerateRule(ctx, zone, view, id, meta)
+	d.recordResult(meta.Source, err)
+	return res, err
+}
+
+func (d *trackedDatabase) CommitZoneImportWithGenerate(ctx context.Context, req store.ZoneImportWithGenerateRequest) (store.Result, error) {
+	res, err := d.database.CommitZoneImportWithGenerate(ctx, req)
+	if !req.DryRun {
+		d.recordResult(req.Source, err)
+	}
+	return res, err
+}
+
 func (d *trackedDatabase) SetSwitch(ctx context.Context, name store.SwitchName, expectedVersion uint64, enabled bool, until *time.Time) (store.SwitchState, error) {
 	st, err := d.database.SetSwitch(ctx, name, expectedVersion, enabled, until)
 	if _, ok := errors.AsType[*store.SwitchConflictError](err); ok && d.edits != nil {

@@ -73,6 +73,7 @@ tags:
   - { name: Zones, description: "Zones that the account sees." }
   - { name: Record groups, description: "Reusable sets of records linked to primary zones and named views." }
   - { name: Views, description: "Named views of a zone, matched by client network or country." }
+  - { name: Generate, description: "Dynamic $GENERATE rules and bidirectional forward/reverse linked-pair synthesis (F21)." }
   - { name: Records, description: "Sets of records with the same name and type." }
   - { name: History, description: "Batches of a zone, and the way back to older values." }
   - { name: DNSSEC, description: "State, DS records and change of the key." }
@@ -173,7 +174,7 @@ x-problem-codes:
   - code: limit_reached
     status: 409
     done: nothing
-    meaning: The account already has 100 tokens, or the zone 100 TSIG keys or 32 named views.
+    meaning: The account already has 100 tokens, or the zone 100 TSIG keys, 32 named views, or 128 $GENERATE rules.
     fields: [errors]
   - code: last_administrator
     status: 409
@@ -865,10 +866,15 @@ paths:
                   x-free-text: true
                 overwrite:
                   type: boolean
+                generate_mode:
+                  description: How BIND `$GENERATE` directives are handled (`dynamic` imports as dynamic rules and requires `manage_generate`; `expand` expands up to 4096 static records; default `dynamic`, F21).
+                  type: string
+                  enum: [dynamic, expand]
             example:
               format: auto
               content: "www 300 IN A 192.0.2.10\n"
               overwrite: false
+              generate_mode: dynamic
       responses:
         "200":
           description: Import result or dry-run preview.
@@ -880,6 +886,7 @@ paths:
                 properties:
                   format: { type: string, enum: [auto, bind, route53, cloudflare, gcp, azure, technitium] }
                   imported: { type: integer, minimum: 0, maximum: 1000000 }
+                  generate_rules: { type: integer, minimum: 0, maximum: 128 }
                   skipped: { type: integer, minimum: 0, maximum: 1000000 }
                   dry_run: { type: boolean }
                   warnings:
@@ -896,6 +903,7 @@ paths:
               example:
                 format: bind
                 imported: 1
+                generate_rules: 0
                 skipped: 0
                 dry_run: false
                 warnings: []
@@ -903,7 +911,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/ForbiddenWrite" }
         "404": { $ref: "#/components/responses/NotFound" }
-        "409": { $ref: "#/components/responses/NotEnoughMemory" }
+        "409": { $ref: "#/components/responses/GenerateRuleWriteConflict" }
         "412": { $ref: "#/components/responses/ZoneChanged" }
         "413": { $ref: "#/components/responses/BodyTooLarge" }
         "415": { $ref: "#/components/responses/UnsupportedMediaType" }
@@ -919,7 +927,7 @@ paths:
       operationId: exportZone
       tags: [Zones]
       summary: Export a zone as a BIND Zone File
-      description: Exports the active records of the zone (or of a named view when `view` is given, including locally transferred records of secondary zones) in RFC 1035 BIND Zone File format.
+      description: Exports the active records and active dynamic `$GENERATE` directives of the zone (or of a named view when `view` is given, including locally transferred records of secondary zones) in RFC 1035 BIND Zone File format.
       security: [{ session: [] }, { token: [] }]
       x-minimum-role: viewer
       x-phase: F10
@@ -1270,6 +1278,324 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/NotEnoughMemory" }
         "412": { $ref: "#/components/responses/ViewChanged" }
+        "428": { $ref: "#/components/responses/VersionRequired" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /zones/{zone}/generate:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+    get:
+      operationId: listGenerateRules
+      tags: [Generate]
+      summary: List dynamic $GENERATE rules of a zone or view
+      description: |
+        Returns all own `$GENERATE` rules of the zone (or named view) ordered by `(priority, id)`, followed by active paired
+        rules inherited from other primary zones (`inherited_pair: true`), together with operational warnings.
+        For inherited paired rules whose source zone or view is outside the caller's read scope, `source_zone` and `source_view`
+        are omitted (`null`) to preserve cross-tenant isolation (D-0067).
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: viewer
+      x-phase: F21
+      parameters:
+        - $ref: "#/components/parameters/ViewQuery"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Dynamic $GENERATE rules and operational warnings for the zone or view.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GenerateRuleList" }
+              example:
+                items:
+                  - id: 550e8400-e29b-41d4-a716-446655440000
+                    zone: 0.2.192.in-addr.arpa
+                    view: null
+                    priority: 0
+                    disabled: false
+                    comment: Dynamic reverse pool
+                    mode: range
+                    start: 1
+                    stop: 254
+                    step: 1
+                    lhs: "$"
+                    ttl: 3600
+                    type: PTR
+                    rhs: host-$.clients.example.com.
+                    directive: "$GENERATE 1-254 $ 3600 IN PTR host-$.clients.example.com."
+                    linked_pair: true
+                    linked_zone: clients.example.com
+                    linked_view: null
+                    suppress_paired_override: true
+                    override_mode: rrtype
+                    expand_in_xfr: false
+                    inherited_pair: false
+                    source_zone: null
+                    source_view: null
+                    status: active
+                    warning: null
+                    range_count: 254
+                    range_exact: true
+                    version: 019c0ef1d000000000a1b2c3d4e5f607
+                warnings: []
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+    post:
+      operationId: createGenerateRule
+      tags: [Generate]
+      summary: Create or dry-run a dynamic $GENERATE rule
+      description: |
+        Creates a dynamic `$GENERATE` rule (up to 128 per zone/view) from either structured fields (`mode: "range"` or `"cidr"`)
+        or a raw BIND `$GENERATE` directive line. Requires Editor access on the target zone/view plus the `manage_generate`
+        capability (`administrator`, `zone_admin`, `tenant_admin`, or `editor` with `manage_generate`).
+        When `linked_pair: true`, also requires Editor + `manage_generate` on the paired zone/view (returning `404 not_found`
+        without leaking zone existence when missing or outside scope).
+        With `dry_run=true` (query or body), validates without writing and returns the first 5 and last 5 synthesized samples
+        on both sides.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F21
+      parameters:
+        - $ref: "#/components/parameters/ViewQuery"
+        - $ref: "#/components/parameters/DryRun"
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/GenerateRuleInput" }
+            example:
+              directive: "$GENERATE 1-254 $ 3600 IN PTR host-$.clients.example.com."
+              linked_pair: true
+              linked_zone: clients.example.com
+              dry_run: false
+      responses:
+        "200":
+          description: The created rule, or the dry-run validation preview with synthesized samples.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GenerateRuleCreateResult" }
+              example:
+                dry_run: false
+                rule:
+                  id: 550e8400-e29b-41d4-a716-446655440000
+                  zone: clients.example.com
+                  view: null
+                  priority: 0
+                  disabled: false
+                  comment: null
+                  mode: range
+                  start: 1
+                  stop: 254
+                  step: 1
+                  lhs: host-$
+                  ttl: 3600
+                  type: A
+                  rhs: 192.0.2.$
+                  directive: "$GENERATE 1-254 host-$ 3600 IN A 192.0.2.$"
+                  linked_pair: false
+                  linked_zone: null
+                  linked_view: null
+                  suppress_paired_override: true
+                  override_mode: rrtype
+                  expand_in_xfr: false
+                  inherited_pair: false
+                  source_zone: null
+                  source_view: null
+                  status: active
+                  warning: null
+                  range_count: 254
+                  range_exact: true
+                  version: 019c0ef1d000000000a1b2c3d4e5f607
+                samples:
+                  - position: first
+                    name: host-1.clients.example.com.
+                    type: A
+                    ttl: 3600
+                    records: [192.0.2.1]
+                paired_samples: []
+                warnings: []
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/GenerateRuleWriteConflict" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /zones/{zone}/generate/preview:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+    post:
+      operationId: previewGenerateRule
+      tags: [Generate]
+      summary: Preview DNS lookup precedence for $GENERATE rules
+      description: |
+        Simulates authoritative lookup precedence against the current served snapshot of the zone/view for a `qname` or `ip`
+        (and optional `type` and/or unsaved `candidate` rule), reporting the winning layer (`explicit`, `generate`, `auto_ptr`,
+        `wildcard`, `ent`, or `nxdomain`), synthesized or explicit RRsets, active overrides, cross-zone suppression, and paired
+        side preview (omitted when the paired zone is outside the caller's read scope).
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: viewer
+      x-phase: F21
+      parameters:
+        - $ref: "#/components/parameters/ViewQuery"
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/GeneratePreviewRequest" }
+            example:
+              qname: host-42.clients.example.com
+              type: A
+      responses:
+        "200":
+          description: Lookup precedence simulation and optional candidate samples.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GeneratePreviewResult" }
+              example:
+                qname: host-42.clients.example.com
+                type: A
+                source: generate
+                nodata: false
+                rrsets:
+                  - name: host-42.clients.example.com.
+                    type: A
+                    ttl: 3600
+                    records: [192.0.2.42]
+                matched_rule_id: 550e8400-e29b-41d4-a716-446655440000
+                inherited_pair: false
+                override_active: false
+                paired_override_suppressed: false
+                paired_preview: null
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
+  /zones/{zone}/generate/{id}:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+      - $ref: "#/components/parameters/GenerateRuleId"
+    put:
+      operationId: updateGenerateRule
+      tags: [Generate]
+      summary: Update an existing dynamic $GENERATE rule
+      description: |
+        Updates an own `$GENERATE` rule on the zone or named view with optimistic concurrency (`If-Match` required).
+        Requires Editor access on the zone/view plus `manage_generate` (and on the paired zone/view when `linked_pair: true`).
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F21
+      parameters:
+        - $ref: "#/components/parameters/ViewQuery"
+        - $ref: "#/components/parameters/IfMatch"
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/GenerateRuleInput" }
+            example:
+              directive: "$GENERATE 1-254 $ 1800 IN PTR host-$.clients.example.com."
+              linked_pair: true
+              linked_zone: clients.example.com
+      responses:
+        "200":
+          description: The updated $GENERATE rule.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GenerateRule" }
+              example:
+                id: 550e8400-e29b-41d4-a716-446655440000
+                zone: 0.2.192.in-addr.arpa
+                view: null
+                priority: 0
+                disabled: false
+                comment: null
+                mode: range
+                start: 1
+                stop: 254
+                step: 1
+                lhs: "$"
+                ttl: 1800
+                type: PTR
+                rhs: host-$.clients.example.com.
+                directive: "$GENERATE 1-254 $ 1800 IN PTR host-$.clients.example.com."
+                linked_pair: true
+                linked_zone: clients.example.com
+                linked_view: null
+                suppress_paired_override: true
+                override_mode: rrtype
+                expand_in_xfr: false
+                inherited_pair: false
+                source_zone: null
+                source_view: null
+                status: active
+                warning: null
+                range_count: 254
+                range_exact: true
+                version: 019c0ef1d000000000a1b2c3d4e5f608
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/GenerateRuleWriteConflict" }
+        "412": { $ref: "#/components/responses/GenerateRuleChanged" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "428": { $ref: "#/components/responses/VersionRequired" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+    delete:
+      operationId: deleteGenerateRule
+      tags: [Generate]
+      summary: Delete a dynamic $GENERATE rule
+      description: |
+        Deletes an own `$GENERATE` rule on the zone or named view and recompiles the owning and any previously paired snapshots.
+        Requires Editor access on the zone/view plus `manage_generate`. `If-Match` is optional; when supplied, optimistic
+        concurrency is enforced.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F21
+      parameters:
+        - $ref: "#/components/parameters/ViewQuery"
+        - $ref: "#/components/parameters/IfMatchOptional"
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "204": { description: The $GENERATE rule is deleted. }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/NotEnoughMemory" }
+        "412": { $ref: "#/components/responses/GenerateRuleChanged" }
         "428": { $ref: "#/components/responses/VersionRequired" }
         "429": { $ref: "#/components/responses/TooManyRequests" }
         "500": { $ref: "#/components/responses/WriteFailed" }
@@ -5962,6 +6288,12 @@ components:
       required: true
       description: Name of the named view in the zone.
       schema: { $ref: "#/components/schemas/ViewName" }
+    GenerateRuleId:
+      name: id
+      in: path
+      required: true
+      description: Unique identifier of an own `$GENERATE` rule on the zone or view.
+      schema: { $ref: "#/components/schemas/GenerateRuleId" }
     ViewQuery:
       name: view
       in: query
@@ -6016,6 +6348,11 @@ components:
       in: header
       required: true
       description: The version that was read, in quotes.
+      schema: { $ref: "#/components/schemas/EntityTag" }
+    IfMatchOptional:
+      name: If-Match
+      in: header
+      description: Optional version that was read, in quotes; when supplied, optimistic concurrency is enforced.
       schema: { $ref: "#/components/schemas/EntityTag" }
     IfMatchOrNew:
       name: If-Match
@@ -6530,6 +6867,32 @@ components:
             status: 409
             code: not_enough_memory
             detail: The signatures of the zone do not fit in the memory of this server, so nothing changed. Give it more memory, or make the zone smaller.
+    GenerateRuleWriteConflict:
+      description: The zone or view already reached 128 `$GENERATE` rules, is read-only, signatures do not fit in memory, or a tenant quota would be exceeded.
+      x-codes: [limit_reached, not_enough_memory, zone_read_only, quota_exceeded]
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/GenerateRuleWriteConflictProblem" }
+          example:
+            type: about:blank
+            title: Conflict
+            status: 409
+            code: limit_reached
+            detail: A zone or view can have at most 128 $GENERATE rules.
+            errors: [{ index: null, field: null, name: null, type: null, detail: A zone or view can have at most 128 $GENERATE rules. }]
+    GenerateRuleChanged:
+      description: The `$GENERATE` rule changed after it was read. Nothing was written.
+      x-codes: [version_conflict]
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/GenerateRuleConflict" }
+          example:
+            type: about:blank
+            title: Precondition Failed
+            status: 412
+            code: version_conflict
+            detail: The generate rule changed after it was read.
+            current: null
     BodyTooLarge:
       description: The body has more than 1 MB, more than 128 KB for POST /tools/tlsa-from-pem, or more than 32 KB to sign in, change the own password, or create a token.
       x-codes: [body_too_large]
@@ -7717,7 +8080,7 @@ components:
             - $ref: "#/components/schemas/DnsName"
             - type: "null"
         auto_ptr:
-          description: Dynamic PTR synthesis settings for unsigned reverse zones, or null (F11).
+          description: Dynamic PTR synthesis settings for reverse zones (compatible with DNSSEC via on-the-fly signing, D-0072), or null (F11).
           oneOf:
             - $ref: "#/components/schemas/AutoPTRConfig"
             - type: "null"
@@ -7758,6 +8121,14 @@ components:
           type: array
           maxItems: 1000
           items: { $ref: "#/components/schemas/GroupCompositionWarning" }
+        generate_rule_count:
+          description: Total number of own and active inherited paired `$GENERATE` rules on the default view of this zone (F21).
+          $ref: "#/components/schemas/Count"
+        generate_warnings:
+          description: Operational warnings for dynamic `$GENERATE` or `Auto-PTR` synthesis on this zone (sanitized for cross-tenant isolation, F21).
+          type: array
+          maxItems: 1000
+          items: { $ref: "#/components/schemas/GenerateWarning" }
         tenant_id:
           description: Optional Tenant slug owning this zone, or `null` for global zones (F19).
           oneOf:
@@ -7785,12 +8156,12 @@ components:
           description: Whether EDNS Client Subnet (RFC 7871) is enabled for public views of this zone.
           type: boolean
     AutoPTRConfig:
-      description: Dynamic PTR synthesis settings for an unsigned reverse zone (F11, D-0057).
+      description: Dynamic PTR synthesis settings for a reverse zone (compatible with DNSSEC via on-the-fly RFC 4470 signing; F11, D-0072).
       type: object
       required: [enabled]
       properties:
         enabled:
-          description: Whether dynamic PTR synthesis is active for this unsigned reverse zone.
+          description: Whether dynamic PTR synthesis is active for this reverse zone.
           type: boolean
         prefix:
           description: Optional hostname prefix prepended to the formatted IP address.
@@ -7809,13 +8180,13 @@ components:
           x-free-text: true
         ttl: { $ref: "#/components/schemas/InputTtl" }
     AutoPTRConfigInput:
-      description: Input settings for dynamic PTR synthesis on an unsigned reverse zone (F11, D-0057).
+      description: Input settings for dynamic PTR synthesis on a reverse zone (compatible with DNSSEC via on-the-fly RFC 4470 signing; F11, D-0072).
       type: object
       additionalProperties: false
       required: [enabled]
       properties:
         enabled:
-          description: Whether dynamic PTR synthesis is active for this unsigned reverse zone.
+          description: Whether dynamic PTR synthesis is active for this reverse zone.
           type: boolean
         prefix:
           description: Optional hostname prefix prepended to the formatted IP address.
@@ -7867,7 +8238,7 @@ components:
               x-free-text: true
             - type: "null"
         auto_ptr:
-          description: "Dynamic PTR synthesis configuration for unsigned reverse zones (F11). Null or enabled=false disables it."
+          description: "Dynamic PTR synthesis configuration for reverse zones (F11, D-0072). Null or enabled=false disables it."
           oneOf:
             - $ref: "#/components/schemas/AutoPTRConfigInput"
             - type: "null"
@@ -7955,6 +8326,14 @@ components:
           type: array
           maxItems: 1000
           items: { $ref: "#/components/schemas/GroupCompositionWarning" }
+        generate_rule_count:
+          description: Total number of own and active inherited paired `$GENERATE` rules on this named view (F21).
+          $ref: "#/components/schemas/Count"
+        generate_warnings:
+          description: Operational warnings for dynamic `$GENERATE` or `Auto-PTR` synthesis on this named view (sanitized for cross-tenant isolation, F21).
+          type: array
+          maxItems: 1000
+          items: { $ref: "#/components/schemas/GenerateWarning" }
         role:
           description: Effective role of the caller on this named view (F19).
           $ref: "#/components/schemas/DefaultViewRole"
@@ -10285,3 +10664,410 @@ components:
           pattern: "^[0-9a-f]{16}$"
         rotated_at: { $ref: "#/components/schemas/Instant" }
         encrypted_secrets: { $ref: "#/components/schemas/Count" }
+
+    GenerateRuleId:
+      description: Unique identifier of a dynamic `$GENERATE` rule (UUID v4 or ASCII identifier).
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: "^[0-9A-Za-z_-]+$"
+    GenerateMode:
+      description: Syntax mode of a `$GENERATE` rule (`range` for BIND syntax or `cidr` for IPv4/IPv6 CIDR blocks).
+      type: string
+      enum: [range, cidr]
+    GenerateOverrideMode:
+      description: How explicit records on the same owner suppress `$GENERATE` synthesis (`rrtype` default, or `owner` for any explicit type).
+      type: string
+      enum: [rrtype, owner]
+    GenerateRuleStatus:
+      description: Operational status of a `$GENERATE` rule (`active`, `disabled`, or `suspended`).
+      type: string
+      enum: [active, disabled, suspended]
+    GenerateWarningCode:
+      description: Stable operational warning code for dynamic `$GENERATE` or `Auto-PTR` synthesis (F21).
+      type: string
+      enum:
+        - generate_dnssec_rsa
+        - generate_dnssec_nsec3_white_lies
+        - generate_xfr_not_expanded
+        - generate_xfr_expand_limit
+        - generate_paired_target_unavailable
+        - generate_rule_invalid
+    GenerateSamplePosition:
+      description: Whether a sample comes from the beginning (`first`) or end (`last`) of the synthesized range.
+      type: string
+      enum: [first, last]
+    GeneratePreviewSource:
+      description: Winning lookup layer returned by `POST /zones/{zone}/generate/preview` (F21).
+      type: string
+      enum: [explicit, generate, auto_ptr, wildcard, ent, nxdomain]
+    GenerateWarning:
+      description: Operational warning for dynamic `$GENERATE` or `Auto-PTR` synthesis on a zone or named view (F21).
+      type: object
+      required: [code, message]
+      properties:
+        code: { $ref: "#/components/schemas/GenerateWarningCode" }
+        rule_id:
+          oneOf:
+            - $ref: "#/components/schemas/GenerateRuleId"
+            - type: "null"
+        message:
+          type: string
+          maxLength: 512
+          x-free-text: true
+    GenerateRuleWriteConflictProblem:
+      allOf:
+        - $ref: "#/components/schemas/Problem"
+        - type: object
+          properties:
+            errors:
+              description: Validation or limit details; present with `limit_reached`.
+              type: array
+              maxItems: 1000
+              items: { $ref: "#/components/schemas/Finding" }
+    GenerateSampleRecord:
+      description: One synthesized sample record from the first or last items of a `$GENERATE` rule.
+      type: object
+      required: [position, name, type, ttl, records]
+      properties:
+        position: { $ref: "#/components/schemas/GenerateSamplePosition" }
+        name:
+          type: string
+          maxLength: 1010
+          x-free-text: true
+        type: { $ref: "#/components/schemas/RRType" }
+        ttl: { $ref: "#/components/schemas/Ttl" }
+        records:
+          type: array
+          maxItems: 256
+          items: { $ref: "#/components/schemas/RecordData" }
+    GenerateRule:
+      description: A dynamic `$GENERATE` rule (own or active inherited paired rule) on a zone or named view (F21).
+      type: object
+      required:
+        [id, zone, priority, disabled, mode, ttl, type, linked_pair, suppress_paired_override, override_mode, expand_in_xfr, inherited_pair, status, range_count, range_exact]
+      properties:
+        id: { $ref: "#/components/schemas/GenerateRuleId" }
+        zone: { $ref: "#/components/schemas/DnsName" }
+        view:
+          oneOf:
+            - $ref: "#/components/schemas/ViewName"
+            - type: "null"
+        priority:
+          type: integer
+          minimum: -1000000
+          maximum: 1000000
+        disabled: { type: boolean }
+        comment:
+          oneOf:
+            - type: string
+              maxLength: 500
+              x-free-text: true
+            - type: "null"
+        mode: { $ref: "#/components/schemas/GenerateMode" }
+        start:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        stop:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        step:
+          type: integer
+          minimum: 1
+          maximum: 9007199254740991
+        lhs:
+          type: string
+          maxLength: 1010
+          x-free-text: true
+        ttl: { $ref: "#/components/schemas/Ttl" }
+        type: { $ref: "#/components/schemas/RRType" }
+        rhs:
+          type: string
+          maxLength: 2048
+          x-free-text: true
+        cidr: { $ref: "#/components/schemas/CidrPrefix" }
+        template:
+          type: string
+          maxLength: 1010
+          x-free-text: true
+        separator:
+          type: string
+          maxLength: 8
+          x-free-text: true
+        directive:
+          description: Formatted BIND `$GENERATE` directive representation of the rule.
+          type: string
+          maxLength: 4096
+          x-free-text: true
+        linked_pair: { type: boolean }
+        linked_zone:
+          oneOf:
+            - $ref: "#/components/schemas/DnsName"
+            - type: "null"
+        linked_view:
+          oneOf:
+            - $ref: "#/components/schemas/ViewName"
+            - type: "null"
+        suppress_paired_override: { type: boolean }
+        override_mode: { $ref: "#/components/schemas/GenerateOverrideMode" }
+        expand_in_xfr: { type: boolean }
+        inherited_pair: { type: boolean }
+        source_zone:
+          description: Owning zone of an inherited paired rule, or `null` when not inherited or outside the caller's read scope (D-0067).
+          oneOf:
+            - $ref: "#/components/schemas/DnsName"
+            - type: "null"
+        source_view:
+          description: Owning named view of an inherited paired rule, or `null` when default view, not inherited, or outside scope (D-0067).
+          oneOf:
+            - $ref: "#/components/schemas/ViewName"
+            - type: "null"
+        status: { $ref: "#/components/schemas/GenerateRuleStatus" }
+        warning:
+          oneOf:
+            - type: string
+              maxLength: 512
+              x-free-text: true
+            - type: "null"
+        range_count: { $ref: "#/components/schemas/Count" }
+        range_exact: { type: boolean }
+        version:
+          oneOf:
+            - $ref: "#/components/schemas/Version"
+            - type: "null"
+    GenerateRuleList:
+      description: List of own and inherited paired `$GENERATE` rules and operational warnings for a zone or view.
+      type: object
+      required: [items, warnings]
+      properties:
+        items:
+          type: array
+          maxItems: 1024
+          items: { $ref: "#/components/schemas/GenerateRule" }
+        warnings:
+          type: array
+          maxItems: 1000
+          items: { $ref: "#/components/schemas/GenerateWarning" }
+    GenerateRuleInput:
+      description: Structured or raw BIND `$GENERATE` rule input for creation, update, or preview candidate evaluation (F21).
+      type: object
+      additionalProperties: false
+      properties:
+        view:
+          oneOf:
+            - $ref: "#/components/schemas/ViewName"
+            - type: "null"
+        dry_run: { type: boolean }
+        directive:
+          description: Raw BIND `$GENERATE` directive line (e.g. `$GENERATE 1-254 $ 3600 IN PTR host-$.clients.example.com.`).
+          type: string
+          minLength: 1
+          maxLength: 4096
+          x-free-text: true
+        mode: { $ref: "#/components/schemas/GenerateMode" }
+        priority:
+          type: integer
+          minimum: -1000000
+          maximum: 1000000
+        disabled: { type: boolean }
+        comment:
+          oneOf:
+            - type: string
+              maxLength: 500
+              x-free-text: true
+            - type: "null"
+        start:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        stop:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        step:
+          type: integer
+          minimum: 1
+          maximum: 9007199254740991
+        lhs:
+          type: string
+          minLength: 1
+          maxLength: 1010
+          x-free-text: true
+        ttl: { $ref: "#/components/schemas/InputTtl" }
+        type: { $ref: "#/components/schemas/RRType" }
+        rhs:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          x-free-text: true
+        cidr: { $ref: "#/components/schemas/CidrPrefix" }
+        template:
+          type: string
+          minLength: 1
+          maxLength: 1010
+          x-free-text: true
+        separator:
+          type: string
+          minLength: 1
+          maxLength: 8
+          x-free-text: true
+        linked_pair: { type: boolean }
+        linked_zone:
+          oneOf:
+            - type: string
+              maxLength: 1010
+              x-free-text: true
+            - type: "null"
+        linked_view:
+          oneOf:
+            - $ref: "#/components/schemas/ViewName"
+            - type: "null"
+        suppress_paired_override: { type: boolean }
+        override_mode: { $ref: "#/components/schemas/GenerateOverrideMode" }
+        expand_in_xfr: { type: boolean }
+    GenerateRuleCreateResult:
+      description: Result of creating or dry-running a `$GENERATE` rule, including first 5 and last 5 synthesized samples on both sides.
+      type: object
+      required: [dry_run, rule, samples, paired_samples, warnings]
+      properties:
+        dry_run: { type: boolean }
+        rule: { $ref: "#/components/schemas/GenerateRule" }
+        samples:
+          type: array
+          maxItems: 10
+          items: { $ref: "#/components/schemas/GenerateSampleRecord" }
+        paired_samples:
+          type: array
+          maxItems: 10
+          items: { $ref: "#/components/schemas/GenerateSampleRecord" }
+        warnings:
+          type: array
+          maxItems: 1000
+          items: { $ref: "#/components/schemas/GenerateWarning" }
+    GenerateRuleConflict:
+      allOf:
+        - $ref: "#/components/schemas/Problem"
+        - type: object
+          required: [current]
+          properties:
+            current:
+              description: The `$GENERATE` rule as it is now, or `null` when it was deleted.
+              oneOf:
+                - $ref: "#/components/schemas/GenerateRule"
+                - type: "null"
+    GeneratePreviewRequest:
+      description: Lookup simulation request for `POST /zones/{zone}/generate/preview` (F21).
+      type: object
+      additionalProperties: false
+      properties:
+        view:
+          oneOf:
+            - $ref: "#/components/schemas/ViewName"
+            - type: "null"
+        qname:
+          description: Query name (relative to the zone, `@`, or FQDN within the zone).
+          oneOf:
+            - type: string
+              minLength: 1
+              maxLength: 1010
+              x-free-text: true
+            - type: "null"
+        ip:
+          description: Optional IPv4 or IPv6 address to resolve in a reverse or forward zone.
+          oneOf:
+            - type: string
+              minLength: 2
+              maxLength: 64
+              x-free-text: true
+            - type: "null"
+        type:
+          description: Optional RR type to test (defaults to `PTR` in reverse zones, `A`/`AAAA` for `ip` in forward zones, or `ANY`).
+          oneOf:
+            - $ref: "#/components/schemas/RRType"
+            - type: "null"
+        candidate:
+          description: Optional unsaved `$GENERATE` rule candidate evaluated transiently for live preview.
+          $ref: "#/components/schemas/GenerateRuleInput"
+    GeneratePreviewRRset:
+      description: One explicit or synthesized RRset returned by `POST /zones/{zone}/generate/preview`.
+      type: object
+      required: [name, type, ttl, records]
+      properties:
+        name:
+          type: string
+          maxLength: 1010
+          x-free-text: true
+        type: { $ref: "#/components/schemas/RRType" }
+        ttl: { $ref: "#/components/schemas/Ttl" }
+        records:
+          type: array
+          maxItems: 2500
+          items: { $ref: "#/components/schemas/RecordData" }
+    GeneratePairedPreview:
+      description: Simulated response of the paired complementary zone/view when visible to the caller (D-0067).
+      type: object
+      required: [zone, qname, source, nodata, rrsets, override_active]
+      properties:
+        zone: { $ref: "#/components/schemas/DnsName" }
+        view:
+          oneOf:
+            - $ref: "#/components/schemas/ViewName"
+            - type: "null"
+        qname: { $ref: "#/components/schemas/DnsName" }
+        type:
+          oneOf:
+            - $ref: "#/components/schemas/RRType"
+            - type: "null"
+        source: { $ref: "#/components/schemas/GeneratePreviewSource" }
+        nodata: { type: boolean }
+        rrsets:
+          type: array
+          maxItems: 64
+          items: { $ref: "#/components/schemas/GeneratePreviewRRset" }
+        override_active: { type: boolean }
+    GeneratePreviewResult:
+      description: Authoritative lookup precedence simulation and optional unsaved candidate preview (F21).
+      type: object
+      required: [source, nodata, rrsets, inherited_pair, override_active, paired_override_suppressed]
+      properties:
+        qname:
+          oneOf:
+            - $ref: "#/components/schemas/DnsName"
+            - type: "null"
+        type:
+          oneOf:
+            - $ref: "#/components/schemas/RRType"
+            - type: "null"
+        source: { $ref: "#/components/schemas/GeneratePreviewSource" }
+        nodata: { type: boolean }
+        rrsets:
+          type: array
+          maxItems: 64
+          items: { $ref: "#/components/schemas/GeneratePreviewRRset" }
+        matched_rule_id:
+          oneOf:
+            - $ref: "#/components/schemas/GenerateRuleId"
+            - type: "null"
+        inherited_pair: { type: boolean }
+        override_active: { type: boolean }
+        paired_override_suppressed: { type: boolean }
+        paired_preview:
+          oneOf:
+            - $ref: "#/components/schemas/GeneratePairedPreview"
+            - type: "null"
+        candidate_range_count: { $ref: "#/components/schemas/Count" }
+        candidate_range_exact: { type: boolean }
+        candidate_samples:
+          type: array
+          maxItems: 10
+          items: { $ref: "#/components/schemas/GenerateSampleRecord" }
+        candidate_paired_samples:
+          type: array
+          maxItems: 10
+          items: { $ref: "#/components/schemas/GenerateSampleRecord" }
+        candidate_warnings:
+          type: array
+          maxItems: 1000
+          items: { $ref: "#/components/schemas/GenerateWarning" }

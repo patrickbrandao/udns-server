@@ -14,11 +14,12 @@ import (
 )
 
 type importZoneResponse struct {
-	Format   string              `json:"format"`
-	Imported int                 `json:"imported"`
-	Skipped  int                 `json:"skipped"`
-	DryRun   bool                `json:"dry_run"`
-	Warnings []dns.ImportWarning `json:"warnings"`
+	Format        string              `json:"format"`
+	Imported      int                 `json:"imported"`
+	GenerateRules int                 `json:"generate_rules"`
+	Skipped       int                 `json:"skipped"`
+	DryRun        bool                `json:"dry_run"`
+	Warnings      []dns.ImportWarning `json:"warnings"`
 }
 
 // importZone imports records into r.zone (or an optional named view) from BIND RFC 1035 or cloud JSON formats (D-0055, specs/022).
@@ -70,17 +71,38 @@ func (a *API) importZone(r *request) (reply, error) {
 	if f.has("overwrite") {
 		overwrite = f.boolean("overwrite")
 	}
+	genMode := dns.ImportGenerateDynamic
+	if f.has("generate_mode") {
+		genMode = f.word("generate_mode", dns.ImportGenerateDynamic, dns.ImportGenerateExpand)
+	}
 	if err := f.done(); err != nil {
 		return reply{}, err
 	}
 
-	res, err := dns.ImportZone(r.zone, []byte(content), format)
+	res, err := dns.ImportZoneWithOptions(r.zone, []byte(content), dns.ImportOptions{
+		Format:       format,
+		GenerateMode: genMode,
+		MaxExpand:    dns.DefaultGenerateMaxExpand,
+	})
 	if err != nil {
 		return reply{}, invalid("invalid_request", fieldFinding("content", cut(err.Error())))
 	}
 	warnings := res.Warnings
 	if warnings == nil {
 		warnings = []dns.ImportWarning{}
+	}
+
+	var genRules []store.GenerateRule
+	if len(res.GenerateRules) > 0 {
+		// Importing dynamic $GENERATE directives requires manage_generate capability (specs/022, specs/023).
+		if err := r.caller.Check(r, auth.Request{Action: auth.ManageGenerate, Zone: r.zone}); err != nil {
+			return reply{}, err
+		}
+		var gerr error
+		genRules, gerr = ImportedGenerateRulesToStore(res.GenerateRules)
+		if gerr != nil {
+			return reply{}, invalid("invalid_request", fieldFinding("content", cut(gerr.Error())))
+		}
 	}
 
 	existing := map[store.Key]store.Version{}
@@ -167,17 +189,63 @@ func (a *API) importZone(r *request) (reply, error) {
 		})
 	}
 
-	if len(edits) > store.MaxBatchItems {
+	if len(edits)+len(genRules) > store.MaxBatchItems {
 		return reply{}, invalid("invalid_request", fieldFinding("content",
-			fmt.Sprintf("The import produces %d changes, exceeding the atomic limit of %d per operation.", len(edits), store.MaxBatchItems)))
+			fmt.Sprintf("The import produces %d changes, exceeding the atomic limit of %d per operation.", len(edits)+len(genRules), store.MaxBatchItems)))
 	}
 
-	if len(edits) == 0 {
+	switch {
+	case len(edits) == 0 && len(genRules) == 0:
 		// Ensure permission is still valid even on an empty import (e.g. all skipped).
 		if err := r.caller.Check(r, req); err != nil {
 			return reply{}, err
 		}
-	} else {
+	case len(genRules) > 0:
+		by := r.caller.Edit()
+		allowed := func(ctx context.Context) error {
+			if err := r.caller.Check(ctx, req, auth.Request{Action: auth.ManageGenerate, Zone: r.zone}); err != nil {
+				return err
+			}
+			if netAdded > 0 && zi.TenantID != "" {
+				if err := r.caller.CheckTenantRRsetQuota(ctx, zi.TenantID, netAdded); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		rrItems := make([]store.EditItem, 0, len(edits))
+		for _, ed := range edits {
+			ei := ed.EditItem
+			if ed.Meta != nil && ei.Value.RRset != nil {
+				m := store.RRsetMeta{
+					Disabled: ed.Meta.Disabled,
+					Comment:  ed.Meta.Comment,
+				}
+				if !m.IsZero() {
+					ei.Value.Meta = &m
+				}
+			}
+			rrItems = append(rrItems, ei)
+		}
+		impRes, ierr := a.Store.CommitZoneImportWithGenerate(r, store.ZoneImportWithGenerateRequest{
+			Author:          by.Author,
+			Source:          by.Source,
+			Zone:            r.zone,
+			View:            view,
+			DryRun:          r.dryRun,
+			RRsetEdits:      rrItems,
+			GenerateRules:   genRules,
+			ReplaceGenerate: overwrite,
+			Allowed:         allowed,
+			CheckLinkedZone: makeCheckLinkedZone(r.caller, false),
+		})
+		if ierr != nil {
+			return reply{}, a.importCommitProblem(r, ierr)
+		}
+		if r.dryRun && len(impRes.Problems) > 0 {
+			return reply{}, importInvalidProblem(r.zone, impRes.Problems)
+		}
+	default:
 		by := r.caller.Edit()
 		allowed := func(ctx context.Context) error {
 			if err := r.caller.Check(ctx, req); err != nil {
@@ -210,11 +278,12 @@ func (a *API) importZone(r *request) (reply, error) {
 		a.audit(r, "zone.import", target, string(res.Format))
 	}
 	return reply{body: importZoneResponse{
-		Format:   string(res.Format),
-		Imported: imported,
-		Skipped:  skipped,
-		DryRun:   r.dryRun,
-		Warnings: warnings,
+		Format:        string(res.Format),
+		Imported:      imported,
+		GenerateRules: len(genRules),
+		Skipped:       skipped,
+		DryRun:        r.dryRun,
+		Warnings:      warnings,
 	}}, nil
 }
 
@@ -330,6 +399,13 @@ func (a *API) exportZone(r *request) (reply, error) {
 			}
 		}
 		data = dns.ExportBINDWithMeta(r.zone, exported)
+		if viewAllowed && !hasRules && store.NormalizeZoneKind(zi.Kind) == store.ZoneKindPrimary {
+			genRules, gerr := a.Store.ListGenerateRules(r, r.zone, view)
+			if gerr != nil && !errors.Is(gerr, store.ErrNotFound) {
+				return reply{}, gerr
+			}
+			data = AppendGenerateDirectivesBIND(data, genRules)
+		}
 	}
 	filename := nameText(r.zone)
 	if view != "" {

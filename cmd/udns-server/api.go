@@ -375,6 +375,7 @@ func (s *server) startHTTP(ctx context.Context) error {
 		Peers: len(s.cfg.Sync.Peers), SessionMax: s.cfg.Auth.SessionMax, TrustedProxies: s.cfg.HTTP.TrustedProxies, Waiting: s.health.Waiting,
 		BackupStatus: s.apiBackupStatus, CertStatus: certStatus, GeoIP: s.geoip, DoH: doh, Transfers: transfers,
 		TLSManager: tlsMgr, SystemKeys: sysKeys, OnTSIGChange: onTSIGChange, OnSwitchChange: s.onSwitchChange,
+		MaxXFRExpand: s.cfg.Transfer.MaxXFRExpand, MaxXFRExpandSet: true,
 		BeforeListAccess: func(ctx context.Context) {
 			if s.mcp != nil {
 				s.mcp.FlushAccess(ctx)
@@ -386,6 +387,7 @@ func (s *server) startHTTP(ctx context.Context) error {
 		TLSManager: tlsMgr, SystemKeys: sysKeys, OnTSIGChange: onTSIGChange, KeyManagement: s.cfg.MCP.KeyManagement,
 		Logger: s.logger, Server: s.cfg.Server.Name, Version: currentVersion().Version, Started: s.start,
 		Peers: len(s.cfg.Sync.Peers), TrustedProxies: s.cfg.HTTP.TrustedProxies, Waiting: s.health.Waiting,
+		MaxXFRExpand: s.cfg.Transfer.MaxXFRExpand, MaxXFRExpandSet: true,
 	})
 	s.failures = make(chan serviceFailure, 3) // http, http-unix, https
 	if s.cfg.HTTP.Listen != "" {

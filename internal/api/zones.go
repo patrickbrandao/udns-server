@@ -90,32 +90,34 @@ func cloneOrEmpty(s []string) []string {
 
 // zoneView is the schema Zone of the contract.
 type zoneView struct {
-	Name            string                `json:"name"`
-	Kind            string                `json:"kind"`
-	Role            string                `json:"role"`
-	Sets            int                   `json:"rrset_count"`
-	Inactive        int                   `json:"inactive_rrset_count"`
-	Serial          uint32                `json:"serial"`
-	UpdatedAt       time.Time             `json:"updated_at"`
-	DNSSEC          string                `json:"dnssec"`
-	QueryLog        toggle                `json:"query_log"`
-	ECSEnabled      bool                  `json:"ecs_enabled"`
-	Disabled        bool                  `json:"disabled"`
-	AliasOf         *string               `json:"alias_of"`
-	Template        *string               `json:"template"`
-	AutoPTR         *autoPTRView          `json:"auto_ptr"`
-	ConfineToZone   *bool                 `json:"confine_to_zone"`
-	ReportChannel   *string               `json:"report_channel"`
-	StaleChallenges []string              `json:"stale_challenges"`
-	ContentVersion  string                `json:"content_version"`
-	Version         string                `json:"version"`
-	Transfer        *transferConfigView   `json:"transfer,omitempty"`
-	RecordGroups    []string              `json:"record_groups"`
-	GroupWarnings   []groupWarningView    `json:"group_warnings,omitempty"`
-	TenantID        *string               `json:"tenant_id"`
-	DefaultViewRole *string               `json:"default_view_role"`
-	AccessibleViews []string              `json:"accessible_views"`
-	Capabilities    *zoneCapabilitiesView `json:"capabilities,omitempty"`
+	Name              string                `json:"name"`
+	Kind              string                `json:"kind"`
+	Role              string                `json:"role"`
+	Sets              int                   `json:"rrset_count"`
+	Inactive          int                   `json:"inactive_rrset_count"`
+	Serial            uint32                `json:"serial"`
+	UpdatedAt         time.Time             `json:"updated_at"`
+	DNSSEC            string                `json:"dnssec"`
+	QueryLog          toggle                `json:"query_log"`
+	ECSEnabled        bool                  `json:"ecs_enabled"`
+	Disabled          bool                  `json:"disabled"`
+	AliasOf           *string               `json:"alias_of"`
+	Template          *string               `json:"template"`
+	AutoPTR           *autoPTRView          `json:"auto_ptr"`
+	ConfineToZone     *bool                 `json:"confine_to_zone"`
+	ReportChannel     *string               `json:"report_channel"`
+	StaleChallenges   []string              `json:"stale_challenges"`
+	ContentVersion    string                `json:"content_version"`
+	Version           string                `json:"version"`
+	Transfer          *transferConfigView   `json:"transfer,omitempty"`
+	RecordGroups      []string              `json:"record_groups"`
+	GroupWarnings     []groupWarningView    `json:"group_warnings,omitempty"`
+	GenerateRuleCount int                   `json:"generate_rule_count"`
+	GenerateWarnings  []GenerateWarningView `json:"generate_warnings,omitempty"`
+	TenantID          *string               `json:"tenant_id"`
+	DefaultViewRole   *string               `json:"default_view_role"`
+	AccessibleViews   []string              `json:"accessible_views"`
+	Capabilities      *zoneCapabilitiesView `json:"capabilities,omitempty"`
 }
 
 const (
@@ -150,7 +152,7 @@ func nonEmptyStrPtr(s string) *string {
 	return &v
 }
 
-func buildZoneView(z store.ZoneInfo, role, defRole auth.Role, accessibleViews []string, caps auth.ZoneCapabilities, stale []string) zoneView {
+func buildZoneView(z store.ZoneInfo, role, defRole auth.Role, accessibleViews []string, caps auth.ZoneCapabilities, stale []string, genWarnings []GenerateWarningView) zoneView {
 	if len(accessibleViews) == 0 {
 		accessibleViews = emptyViewNames
 	}
@@ -167,19 +169,21 @@ func buildZoneView(z store.ZoneInfo, role, defRole auth.Role, accessibleViews []
 		ReportChannel:   z.ReportChannel,
 		StaleChallenges: cloneOrEmpty(stale),
 		ContentVersion:  z.Newest.String(), Version: z.Version.String(),
-		Transfer:        toTransferConfigView(z.Transfer),
-		RecordGroups:    cloneOrEmpty(z.RecordGroups),
-		GroupWarnings:   toGroupWarnings(z.Zone, z.GroupWarnings),
-		TenantID:        nonEmptyStrPtr(z.TenantID),
-		DefaultViewRole: defaultViewRolePtr(defRole),
-		AccessibleViews: accessibleViews,
-		Capabilities:    viewCapabilities(caps),
+		Transfer:          toTransferConfigView(z.Transfer),
+		RecordGroups:      cloneOrEmpty(z.RecordGroups),
+		GroupWarnings:     toGroupWarnings(z.Zone, z.GroupWarnings),
+		GenerateRuleCount: z.GenerateRulesCount + z.PairedGenerateRulesCount,
+		GenerateWarnings:  genWarnings,
+		TenantID:          nonEmptyStrPtr(z.TenantID),
+		DefaultViewRole:   defaultViewRolePtr(defRole),
+		AccessibleViews:   accessibleViews,
+		Capabilities:      viewCapabilities(caps),
 	}
 }
 
 // viewZone returns a zone as a caller with a role sees it.
 func viewZone(z store.ZoneInfo, role auth.Role, stale []string) zoneView {
-	return buildZoneView(z, role, role, emptyViewNames, auth.DefaultZoneCapabilities(role), stale)
+	return buildZoneView(z, role, role, emptyViewNames, auth.DefaultZoneCapabilities(role), stale, SanitizeGenerateWarnings(z.GenerateWarnings, nil, nil))
 }
 
 // zoneOf returns a zone as the caller sees it, enforcing F19 default-view isolation.
@@ -196,6 +200,7 @@ func (a *API) zoneOf(r *request, z store.ZoneInfo, role auth.Role) (zoneView, er
 		accessibleViews = emptyViewNames
 	}
 	var stale []string
+	var genWarnings []GenerateWarningView
 	if defRole == "" {
 		// Caller cannot see @default: count only accessible named views and never leak default-view data.
 		sets, inactive := 0, 0
@@ -213,6 +218,9 @@ func (a *API) zoneOf(r *request, z store.ZoneInfo, role auth.Role) (zoneView, er
 		z.Inactive = inactive
 		z.RecordGroups = nil
 		z.GroupWarnings = nil
+		z.GenerateRulesCount = 0
+		z.PairedGenerateRulesCount = 0
+		z.GenerateWarnings = nil
 		z.Transfer = nil
 		z.AliasOf = ""
 		z.Template = ""
@@ -251,8 +259,18 @@ func (a *API) zoneOf(r *request, z store.ZoneInfo, role auth.Role) (zoneView, er
 			}
 			z.GroupWarnings = visWarns
 		}
+		rawGenWarns := a.Store.GenerateWarnings(z.Zone, "", a.effectiveMaxXFRExpand())
+		if len(rawGenWarns) > 0 {
+			rules, lerr := a.Store.ListGenerateRules(r, z.Zone, "")
+			if lerr != nil && !errors.Is(lerr, store.ErrNotFound) {
+				return zoneView{}, lerr
+			}
+			genWarnings = SanitizeGenerateWarnings(rawGenWarns, rules, func(targetZone dns.Name, targetView string) bool {
+				return canCallerReadZoneView(r, r.caller, targetZone, targetView)
+			})
+		}
 	}
-	return buildZoneView(z, role, defRole, accessibleViews, caps, stale), nil
+	return buildZoneView(z, role, defRole, accessibleViews, caps, stale, genWarnings), nil
 }
 
 // seenZone is a zone of a list, with the role of who sees it.
@@ -897,9 +915,6 @@ func (a *API) setZoneOptions(r *request) (reply, error) {
 				findings = append(findings, r.findingOf(item, false, -1))
 			}
 			return reply{}, invalid("invalid_request", findings...)
-		}
-		if errors.Is(err, store.ErrAutoPTRWithDNSSEC) {
-			return reply{}, invalid("invalid_request", fieldFinding("auto_ptr", sentence(err)))
 		}
 		if errors.Is(err, store.ErrZoneAliasCycle) {
 			field := "alias_of"

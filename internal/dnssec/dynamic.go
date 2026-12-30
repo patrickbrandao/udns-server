@@ -43,12 +43,15 @@ type DynamicSignerConfig struct {
 	Keys []*PrivateKey
 	// SigTTL is the validity window of dynamically created RRSIGs (default 6h; range 1h..24h).
 	SigTTL time.Duration
-	// CacheSize is the maximum total entries in the 64-shard LRU cache (default 16384).
-	CacheSize int
-	// GlobalSignRate limits new cryptographic signatures per second globally (default 2000).
-	GlobalSignRate int
-	// PerNetSignRate limits new cryptographic signatures per second per /24 IPv4 or /56 IPv6 (default 50).
-	PerNetSignRate int
+	// CacheSize is the maximum total entries in the 64-shard LRU cache (default 16384; 0 disables caching when CacheSizeSet is true).
+	CacheSize    int
+	CacheSizeSet bool
+	// GlobalSignRate limits new cryptographic signatures per second globally (default 2000; 0 disables the global limit when GlobalSignRateSet is true).
+	GlobalSignRate    int
+	GlobalSignRateSet bool
+	// PerNetSignRate limits new cryptographic signatures per second per /24 IPv4 or /56 IPv6 (default 50; 0 disables the per-network limit when PerNetSignRateSet is true).
+	PerNetSignRate    int
+	PerNetSignRateSet bool
 	// OwnerTypes optionally returns the real authoritative RR types present at owner
 	// (e.g. SOA, NS, DNSKEY at the zone apex or explicit records at a parent/sibling name).
 	// When PrevCanonicalName falls back to an existing name (such as "\000.<zone>" -> "<zone>"
@@ -344,11 +347,18 @@ type dynamicCacheShard struct {
 }
 
 func (s *dynamicCacheShard) init(capacity int) {
-	s.cap = max(capacity, 1)
+	if capacity <= 0 {
+		s.cap = 0
+		return
+	}
+	s.cap = capacity
 	s.entries = make(map[dynamicCacheKey]*dynamicCacheEntry, min(s.cap, 256))
 }
 
 func (s *dynamicCacheShard) get(key dynamicCacheKey, now time.Time, halfTTL time.Duration, mem *atomic.Int64) (*dynamicCacheEntry, bool) {
+	if s.cap <= 0 {
+		return nil, false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ent, ok := s.entries[key]
@@ -367,6 +377,9 @@ func (s *dynamicCacheShard) get(key dynamicCacheKey, now time.Time, halfTTL time
 }
 
 func (s *dynamicCacheShard) put(ent *dynamicCacheEntry, gen *atomic.Uint64, startGen uint64, mem *atomic.Int64) {
+	if s.cap <= 0 {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if gen.Load() != startGen {
@@ -388,6 +401,9 @@ func (s *dynamicCacheShard) put(ent *dynamicCacheEntry, gen *atomic.Uint64, star
 }
 
 func (s *dynamicCacheShard) clear(mem *atomic.Int64) {
+	if s.cap <= 0 {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var freed int64
@@ -492,40 +508,50 @@ func clientNetKey(addr netip.Addr) (netBucketKey, bool) {
 // global bucket. If either bucket lacks tokens, neither is debited (so one abusive /24
 // cannot drain the global budget of legitimate callers).
 func (rl *dynamicRateLimiter) allow(now time.Time, clientIP netip.Addr, cost float64) bool {
+	if rl.globalRate <= 0 && rl.perNetRate <= 0 {
+		return true
+	}
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
-	// Refill global bucket.
-	if elapsed := now.Sub(rl.globalLast); elapsed > 0 {
-		rl.globalTokens = min(rl.globalRate, rl.globalTokens+elapsed.Seconds()*rl.globalRate)
-		rl.globalLast = now
-	} else if elapsed < 0 {
-		rl.globalLast = now
+	var effectiveCost float64
+	if rl.globalRate > 0 {
+		// Refill global bucket.
+		if elapsed := now.Sub(rl.globalLast); elapsed > 0 {
+			rl.globalTokens = min(rl.globalRate, rl.globalTokens+elapsed.Seconds()*rl.globalRate)
+			rl.globalLast = now
+		} else if elapsed < 0 {
+			rl.globalLast = now
+		}
+		// Ensure burst accommodates cost even when rate < cost (e.g. small rate with 2 rollover keys).
+		effectiveCost = min(cost, rl.globalRate)
 	}
-	// Ensure burst accommodates cost even when rate < cost (e.g. small rate with 2 rollover keys).
-	effectiveCost := min(cost, rl.globalRate)
 
 	var nb *netBucket
 	var netCost float64
-	if key, ok := clientNetKey(clientIP); ok {
-		netCost = min(cost, rl.perNetRate)
-		nb = rl.getOrCreateNet(key, now)
-		if elapsed := now.Sub(nb.last); elapsed > 0 {
-			nb.tokens = min(rl.perNetRate, nb.tokens+elapsed.Seconds()*rl.perNetRate)
-			nb.last = now
-		} else if elapsed < 0 {
-			nb.last = now
-		}
-		if nb.tokens < netCost {
-			return false
+	if rl.perNetRate > 0 {
+		if key, ok := clientNetKey(clientIP); ok {
+			netCost = min(cost, rl.perNetRate)
+			nb = rl.getOrCreateNet(key, now)
+			if elapsed := now.Sub(nb.last); elapsed > 0 {
+				nb.tokens = min(rl.perNetRate, nb.tokens+elapsed.Seconds()*rl.perNetRate)
+				nb.last = now
+			} else if elapsed < 0 {
+				nb.last = now
+			}
+			if nb.tokens < netCost {
+				return false
+			}
 		}
 	}
 
-	if rl.globalTokens < effectiveCost {
+	if rl.globalRate > 0 && rl.globalTokens < effectiveCost {
 		return false
 	}
 
-	rl.globalTokens -= effectiveCost
+	if rl.globalRate > 0 {
+		rl.globalTokens -= effectiveCost
+	}
 	if nb != nil {
 		nb.tokens -= netCost
 	}
@@ -627,21 +653,21 @@ func NewDynamicSigner(cfg DynamicSignerConfig) (*DynamicSigner, error) {
 		return nil, ErrDynamicConfig
 	}
 	cacheSize := cfg.CacheSize
-	if cacheSize == 0 {
+	if cacheSize == 0 && !cfg.CacheSizeSet {
 		cacheSize = DefaultDynamicCacheSize
 	}
 	if cacheSize < 0 {
 		return nil, ErrDynamicConfig
 	}
 	globalRate := cfg.GlobalSignRate
-	if globalRate == 0 {
+	if globalRate == 0 && !cfg.GlobalSignRateSet {
 		globalRate = DefaultDynamicGlobalSignRate
 	}
 	if globalRate < 0 {
 		return nil, ErrDynamicConfig
 	}
 	perNetRate := cfg.PerNetSignRate
-	if perNetRate == 0 {
+	if perNetRate == 0 && !cfg.PerNetSignRateSet {
 		perNetRate = DefaultDynamicPerNetSignRate
 	}
 	if perNetRate < 0 {
@@ -690,17 +716,19 @@ func NewDynamicSigner(cfg DynamicSignerConfig) (*DynamicSigner, error) {
 		pubKeys:      pubKeys,
 		limiter:      newDynamicRateLimiter(globalRate, perNetRate, nowFn()),
 	}
-	baseCap := cacheSize / dynamicCacheShards
-	rem := cacheSize % dynamicCacheShards
-	for i := range dynamicCacheShards {
-		c := baseCap
-		if i < rem {
-			c++
+	if cacheSize > 0 {
+		baseCap := cacheSize / dynamicCacheShards
+		rem := cacheSize % dynamicCacheShards
+		for i := range dynamicCacheShards {
+			c := baseCap
+			if i < rem {
+				c++
+			}
+			if c < 1 {
+				c = 1
+			}
+			d.shards[i].init(c)
 		}
-		if c < 1 {
-			c = 1
-		}
-		d.shards[i].init(c)
 	}
 	return d, nil
 }

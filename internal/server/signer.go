@@ -149,12 +149,16 @@ type dynamicEntry struct {
 
 // DynamicDNSSECConfig configures on-the-fly DNSSEC signing and RFC 4470 minimally covering NSEC
 // proofs for zones with active dynamic synthesis ($GENERATE or Auto-PTR) (specs/023 §4.A, D-0072).
-// Zero fields use safe defaults (16384 cache entries, 6h SigTTL, 2000/s global, 50/s per net).
+// Zero fields use safe defaults (16384 cache entries, 6h SigTTL, 2000/s global, 50/s per net)
+// unless the corresponding *Set flag is true (allowing explicit 0 to disable caching or limiting).
 type DynamicDNSSECConfig struct {
-	CacheSize      int
-	SigTTL         time.Duration
-	GlobalSignRate int
-	PerNetSignRate int
+	CacheSize         int
+	CacheSizeSet      bool
+	SigTTL            time.Duration
+	GlobalSignRate    int
+	GlobalSignRateSet bool
+	PerNetSignRate    int
+	PerNetSignRateSet bool
 }
 
 // spareRetireLatch records a deferred spareRetireWait latch produced by targetOf and applied
@@ -1570,14 +1574,17 @@ func (s *Signer) ensureDynamicSigner(key store.Key, zone *dns.Zone, keys []*dnss
 	entry := &dynamicEntry{}
 	entry.zone.Store(zone)
 	dyn, err := dnssec.NewDynamicSigner(dnssec.DynamicSignerConfig{
-		Zone:           key.Zone,
-		Keys:           keys,
-		SigTTL:         s.dynamicCfg.SigTTL,
-		CacheSize:      s.dynamicCfg.CacheSize,
-		GlobalSignRate: s.dynamicCfg.GlobalSignRate,
-		PerNetSignRate: s.dynamicCfg.PerNetSignRate,
-		OwnerTypes:     s.makeOwnerTypesFn(key, entry),
-		Now:            s.tuning.now,
+		Zone:              key.Zone,
+		Keys:              keys,
+		SigTTL:            s.dynamicCfg.SigTTL,
+		CacheSize:         s.dynamicCfg.CacheSize,
+		CacheSizeSet:      s.dynamicCfg.CacheSizeSet,
+		GlobalSignRate:    s.dynamicCfg.GlobalSignRate,
+		GlobalSignRateSet: s.dynamicCfg.GlobalSignRateSet,
+		PerNetSignRate:    s.dynamicCfg.PerNetSignRate,
+		PerNetSignRateSet: s.dynamicCfg.PerNetSignRateSet,
+		OwnerTypes:        s.makeOwnerTypesFn(key, entry),
+		Now:               s.tuning.now,
 	})
 	if err != nil {
 		return nil, err
