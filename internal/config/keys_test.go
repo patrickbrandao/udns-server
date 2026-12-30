@@ -124,6 +124,8 @@ var keyCases = []keyCase{
 		invalid: "maybe", invalidMsg: "invalid boolean"},
 	{key: "doh.http3", def: "true", fileYAML: "false", fileWant: "false", envVal: "FALSE", envWant: "false",
 		invalid: "maybe", invalidMsg: "invalid boolean"},
+	{key: "api.max_all_items", def: "10000", fileYAML: "50", fileWant: "50", envVal: "100000", envWant: "100000",
+		invalid: "0", invalidMsg: "out of range"},
 	{key: "mcp.key_management", def: "lifecycle", fileYAML: "disabled", fileWant: "disabled", envVal: "FULL", envWant: "full",
 		invalid: "unsafe", invalidMsg: "unknown mcp.key_management mode"},
 	{key: "transfer.max_concurrent", def: "16", fileYAML: "32", fileWant: "32", envVal: "8", envWant: "8",
@@ -616,5 +618,108 @@ transfer:
 	}
 	if req := RestartRequired(cz, cmax); !slices.Equal(req, f21Keys) {
 		t.Errorf("RestartRequired = %v, want %v", req, f21Keys)
+	}
+}
+
+func TestF22APIMaxAllItemsConfig(t *testing.T) {
+	// Default must be 10000 (DefaultAPIMaxAllItems) when api section is omitted (D-0034, D-0073).
+	c := mustLoad(t, "", nil)
+	if c.API.MaxAllItems != DefaultAPIMaxAllItems || DefaultAPIMaxAllItems != 10000 {
+		t.Fatalf("default api.max_all_items = %d, want %d", c.API.MaxAllItems, DefaultAPIMaxAllItems)
+	}
+	if src := source(t, c, "api.max_all_items"); src != "default" {
+		t.Errorf("default source = %q, want default", src)
+	}
+
+	// Empty api section falls back cleanly to default.
+	cEmpty := mustLoad(t, "api:\n", nil)
+	if cEmpty.API.MaxAllItems != DefaultAPIMaxAllItems {
+		t.Fatalf("empty api section max_all_items = %d, want %d", cEmpty.API.MaxAllItems, DefaultAPIMaxAllItems)
+	}
+
+	// Valid YAML values across inclusive bounds 1..100000 (including small deterministic caps).
+	for _, want := range []int{MinAPIMaxAllItems, 5, 50, DefaultAPIMaxAllItems, MaxAPIMaxAllItems} {
+		cf := mustLoad(t, "api:\n  max_all_items: "+strconv.Itoa(want)+"\n", nil)
+		if cf.API.MaxAllItems != want {
+			t.Errorf("yaml api.max_all_items = %d, want %d", cf.API.MaxAllItems, want)
+		}
+		if src := source(t, cf, "api.max_all_items"); !strings.HasPrefix(src, "file ") {
+			t.Errorf("yaml source = %q, want file source", src)
+		}
+		if got := shown(t, cf, "api.max_all_items"); got != strconv.Itoa(want) {
+			t.Errorf("shown(api.max_all_items) = %q, want %q", got, strconv.Itoa(want))
+		}
+	}
+
+	// Environment variable UDNS_API_MAX_ALL_ITEMS overrides YAML, while empty env does not.
+	cEnv := mustLoad(t, "api:\n  max_all_items: 500\n", env{"UDNS_API_MAX_ALL_ITEMS": "50"})
+	if cEnv.API.MaxAllItems != 50 {
+		t.Errorf("env over yaml = %d, want 50", cEnv.API.MaxAllItems)
+	}
+	if src := source(t, cEnv, "api.max_all_items"); src != "env UDNS_API_MAX_ALL_ITEMS" {
+		t.Errorf("env source = %q, want env UDNS_API_MAX_ALL_ITEMS", src)
+	}
+
+	cEmptyEnv := mustLoad(t, "api:\n  max_all_items: 500\n", env{"UDNS_API_MAX_ALL_ITEMS": ""})
+	if cEmptyEnv.API.MaxAllItems != 500 {
+		t.Errorf("empty env over yaml = %d, want 500", cEmptyEnv.API.MaxAllItems)
+	}
+	if src := source(t, cEmptyEnv, "api.max_all_items"); !strings.HasPrefix(src, "file ") {
+		t.Errorf("empty env overrode YAML source: %q", src)
+	}
+
+	// Invalid boundary and non-integer values are refused in both YAML and env without echoing the value.
+	badCases := []struct {
+		val string
+		msg string
+	}{
+		{"0", "from 1 to 100000"},
+		{"-1", "from 1 to 100000"},
+		{"-500", "from 1 to 100000"},
+		{"100001", "from 1 to 100000"},
+		{"999999999", "from 1 to 100000"},
+		{"all", "invalid number"},
+		{"10.5", "invalid number"},
+		{"notanumber", "invalid number"},
+	}
+	for _, bc := range badCases {
+		_, err := load(t, "api:\n  max_all_items: "+strconv.Quote(bc.val)+"\n", nil)
+		wantProblem(t, err, "config.yaml:2:3", "api.max_all_items", bc.msg)
+		if len(bc.val) >= 4 && strings.Contains(err.Error(), bc.val) {
+			t.Errorf("YAML error echoed %q: %v", bc.val, err)
+		}
+
+		_, err = load(t, "", env{"UDNS_API_MAX_ALL_ITEMS": bc.val})
+		wantProblem(t, err, "UDNS_API_MAX_ALL_ITEMS", "api.max_all_items", bc.msg)
+		if len(bc.val) >= 4 && strings.Contains(err.Error(), bc.val) {
+			t.Errorf("env error echoed %q: %v", bc.val, err)
+		}
+	}
+
+	// Explicit null scalar on api.max_all_items is refused.
+	_, err := load(t, "api:\n  max_all_items:\n", nil)
+	wantProblem(t, err, "config.yaml:2:3", "api.max_all_items", "invalid number")
+
+	// An invalid YAML value is still refused when overridden by a valid env value.
+	_, err = load(t, "api:\n  max_all_items: 0\n", env{"UDNS_API_MAX_ALL_ITEMS": "50"})
+	wantProblem(t, err, "config.yaml:2:3", "api.max_all_items", "from 1 to 100000")
+
+	// Unknown key under api section and unknown UDNS_API_* variable are refused without echoing unknown YAML key.
+	_, err = load(t, "api:\n  secret_bogus_key: 1\n", nil)
+	wantProblem(t, err, "config.yaml:2:3", "api", "unknown key in this section")
+	if strings.Contains(err.Error(), "secret_bogus_key") {
+		t.Errorf("unknown key leaked in error: %v", err)
+	}
+	_, err = load(t, "", env{"UDNS_API_UNKNOWN_KEY": "1"})
+	wantProblem(t, err, "UDNS_API_UNKNOWN_KEY", "", "unknown variable")
+
+	// Changing api.max_all_items requires a restart (not in SIGHUP reloadableKeys).
+	if IsReloadable("api.max_all_items") {
+		t.Error("api.max_all_items must require restart, not SIGHUP reload")
+	}
+	base := mustLoad(t, "api:\n  max_all_items: 10000\n", nil)
+	next := mustLoad(t, "api:\n  max_all_items: 25000\n", nil)
+	if req := RestartRequired(base, next); !slices.Equal(req, []string{"api.max_all_items"}) {
+		t.Errorf("RestartRequired = %v, want [api.max_all_items]", req)
 	}
 }

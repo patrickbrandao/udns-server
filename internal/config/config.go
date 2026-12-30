@@ -29,6 +29,7 @@ type Config struct {
 	DoT       DoT
 	DoQ       DoQ
 	DoH       DoH
+	API       APIConfig `yaml:"api"`
 	MCP       MCPConfig
 	Transfer  Transfer
 	Sync      Sync
@@ -188,6 +189,20 @@ type DoH struct {
 	// HTTP3 enables DoH over HTTP/3 (RFC 9114) on UDP of https.listen with Alt-Svc when
 	// HTTPS and DoH are active (default true, D-0061).
 	HTTP3 bool
+}
+
+// Default and valid bounds for api.max_all_items (specs/016, specs/024, D-0073).
+const (
+	DefaultAPIMaxAllItems = 10000
+	MinAPIMaxAllItems     = 1
+	MaxAPIMaxAllItems     = 100000
+)
+
+// APIConfig configures the HTTP API server (specs/016, specs/024, D-0073).
+type APIConfig struct {
+	// MaxAllItems caps the number of items returned in a single list-all
+	// response (per_page=all or limit=all; default 10000, valid range 1..100000).
+	MaxAllItems int `yaml:"max_all_items"`
 }
 
 // MCPKeyManagement modes for mcp.key_management (specs/016, specs/020 §6, D-0071).

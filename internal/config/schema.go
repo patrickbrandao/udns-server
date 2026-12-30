@@ -482,6 +482,10 @@ var fields = []field{
 	boolFieldDefault("doh.http3", "UDNS_DOH_HTTP3", "true",
 		func(c *Config) *bool { return &c.DoH.HTTP3 }),
 
+	intField("api.max_all_items", "UDNS_API_MAX_ALL_ITEMS", strconv.Itoa(DefaultAPIMaxAllItems),
+		MinAPIMaxAllItems, MaxAPIMaxAllItems,
+		func(c *Config) *int { return &c.API.MaxAllItems }),
+
 	{
 		key: "mcp.key_management", env: "UDNS_MCP_KEY_MANAGEMENT", def: constant(MCPKeyManagementLifecycle),
 		set: func(c *Config, v string) error {

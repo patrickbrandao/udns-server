@@ -149,6 +149,11 @@ doh:
   # and announce Alt-Svc on H1/H2 responses when HTTPS and DoH are active.
   http3: true
 
+api:
+  # Maximum items returned in a single list-all HTTP API or MCP response
+  # (per_page=all or limit=all; valid range: 1 to 100000; F22, specs/024, D-0073).
+  max_all_items: 10000
+
 mcp:
   # Private-key management tools exposed over MCP (/mcp):
   # disabled, lifecycle (default), or full (also enables private-key export
