@@ -550,28 +550,28 @@ func (g *grant) hasExportPrivateKeys() bool {
 	return g.scope.ExportPrivateKeys && !g.scope.ACMEOnly && len(g.scope.Rules) == 0 && len(g.scope.Views) == 0
 }
 
-func (g *grant) isTenantAdmin(slug string) bool {
-	if slug == "" || g.scope.ACMEOnly || len(g.scope.Rules) > 0 {
-		return false
-	}
-	if g.dir == nil || g.dir.tenants[slug] == nil {
-		return false
-	}
-	tm, ok := g.account.tenants[slug]
-	if !ok || tm.Role != TenantAdmin {
-		return false
-	}
+// canActAsTenantAdmin reports whether g's credential may exercise tenant_admin privileges.
+// Web sessions and the local operator always qualify; API tokens must carry at least ZoneAdmin
+// role across all zones without TSIG, ACMEOnly, granular Rules, Views, or Capabilities restrictions.
+// Account-wide permission, tenant-member, and tenant-membership operations additionally require !isRestrictedToken().
+func (g *grant) canActAsTenantAdmin() bool {
 	if g.session || g.operator {
 		return true
 	}
-	return g.scope.Role.AtLeast(ZoneAdmin) && len(g.scope.Views) == 0
+	return !g.tsigKey && g.scope.Role.AtLeast(ZoneAdmin) && g.scope.AllZones &&
+		!g.scope.ACMEOnly && len(g.scope.Rules) == 0 && len(g.scope.Views) == 0 && len(g.scope.Capabilities) == 0
+}
+
+func (g *grant) isTenantAdmin(slug string) bool {
+	if slug == "" || g.dir == nil || g.dir.tenants[slug] == nil || !g.canActAsTenantAdmin() {
+		return false
+	}
+	tm, ok := g.account.tenants[slug]
+	return ok && tm.Role == TenantAdmin
 }
 
 func (g *grant) isAnyTenantAdmin() bool {
-	if g.scope.ACMEOnly || len(g.scope.Rules) > 0 || g.dir == nil {
-		return false
-	}
-	if !g.session && !g.operator && (!g.scope.Role.AtLeast(ZoneAdmin) || len(g.scope.Views) > 0) {
+	if g.dir == nil || !g.canActAsTenantAdmin() {
 		return false
 	}
 	for slug, tm := range g.account.tenants {
@@ -800,21 +800,13 @@ func (g *grant) check(r Request) error {
 		}
 		// Creating a new group in a tenant:
 		if r.TenantID != "" {
-			if !g.isTenantAdmin(r.TenantID) {
+			if !g.isTenantAdmin(r.TenantID) || g.isRestrictedToken() {
 				return ErrForbidden
-			}
-			if !g.session && !g.operator {
-				if r.Group != "" && !g.scope.hasGroup(r.Group) {
-					return ErrForbidden
-				}
-				if r.Group == "" && !g.scope.AllRecordGroups && (g.scope.RecordGroups != nil || !g.scope.AllZones) {
-					return ErrForbidden
-				}
 			}
 			return nil
 		}
 		if r.Group == "" {
-			if g.isAnyTenantAdmin() && !g.noRecordGroups() {
+			if g.isAnyTenantAdmin() && !g.isRestrictedToken() {
 				return nil
 			}
 			return ErrForbidden

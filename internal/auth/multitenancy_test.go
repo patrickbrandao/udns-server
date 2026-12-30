@@ -1807,3 +1807,308 @@ func TestAccountTenantsIsolation(t *testing.T) {
 	x.EndSession(tempSess.Value)
 	wantError(t, second(x.AccountTenants(ctx, tempCaller, "multi")), ErrUnauthenticated)
 }
+
+func TestRestrictedTenantAdminTokensDenied(t *testing.T) {
+	x := newTester(t)
+	ctx := t.Context()
+
+	x.addAccount("admin", true)
+	x.addAccount("ta", false)
+	x.addAccount("member", false)
+	x.addAccount("outsider", false)
+	admin := x.caller(x.login("admin"))
+
+	must[Tenant](t)(x.CreateTenant(ctx, admin, TenantInput{Slug: "t-alpha", Name: "Alpha"}))
+	must[Tenant](t)(x.CreateTenant(ctx, admin, TenantInput{Slug: "t-beta", Name: "Beta"}))
+
+	z1 := mustName("a.alpha.example.")
+	z2 := mustName("b.alpha.example.")
+	zb := mustName("beta.example.")
+	x.addTenantZone(z1, "t-alpha")
+	x.addTenantZone(z2, "t-alpha")
+	x.addTenantZone(zb, "t-beta")
+	x.addView(z1, "internal", 10)
+	x.addGroup("grp-alpha-1", "t-alpha")
+	x.addGroup("grp-alpha-2", "t-alpha")
+	x.addGroup("grp-beta", "t-beta")
+
+	must[TenantMember](t)(x.SetTenantMember(ctx, admin, "t-alpha", "ta", TenantAdmin, store.Version{}))
+	memAlpha := must[TenantMember](t)(x.SetTenantMember(ctx, admin, "t-alpha", "member", TenantViewer, store.Version{}))
+	must[TenantMember](t)(x.SetTenantMember(ctx, admin, "t-beta", "member", TenantViewer, store.Version{}))
+	must[TenantMember](t)(x.SetTenantMember(ctx, admin, "t-beta", "outsider", TenantViewer, store.Version{}))
+
+	pZ1 := must[Permission](t)(x.SetZonePermission(ctx, admin, "member", z1, PermissionInput{Role: Editor}, store.Version{}))
+	must[Permission](t)(x.SetZonePermission(ctx, admin, "member", z2, PermissionInput{Role: Viewer}, store.Version{}))
+	must[Permission](t)(x.SetZonePermission(ctx, admin, "member", zb, PermissionInput{Role: Editor}, store.Version{}))
+	gp1 := must[GroupPermission](t)(x.SetGroupPermission(ctx, admin, "member", "grp-alpha-1", GroupEditor, store.Version{}))
+	must[GroupPermission](t)(x.SetGroupPermission(ctx, admin, "member", "grp-alpha-2", GroupViewer, store.Version{}))
+	must[GroupPermission](t)(x.SetGroupPermission(ctx, admin, "member", "grp-beta", GroupEditor, store.Version{}))
+
+	taSess := x.caller(x.login("ta"))
+
+	// Restricted tokens owned by tenant_admin (ta).
+	taZoneOnly, _, _ := x.token("ta", NewToken{
+		Name:  "ta-zone-only",
+		Scope: Scope{Role: ZoneAdmin, Zones: []dns.Name{z1}},
+	})
+	taZoneEmptyGrps, _, _ := x.token("ta", NewToken{
+		Name:  "ta-zone-empty-grps",
+		Scope: Scope{Role: ZoneAdmin, Zones: []dns.Name{z1}, RecordGroups: []string{}},
+	})
+	taZoneAndGrp, _, _ := x.token("ta", NewToken{
+		Name:  "ta-zone-and-grp",
+		Scope: Scope{Role: ZoneAdmin, Zones: []dns.Name{z1}, RecordGroups: []string{"grp-alpha-1"}},
+	})
+	taGrpsOnly, _, _ := x.token("ta", NewToken{
+		Name:  "ta-grps-only",
+		Scope: Scope{Role: ZoneAdmin, RecordGroups: []string{"grp-alpha-1"}},
+	})
+	taAllZonesRestrictedGrps, _, _ := x.token("ta", NewToken{
+		Name:  "ta-allzones-restricted-grps",
+		Scope: Scope{Role: ZoneAdmin, AllZones: true, RecordGroups: []string{"grp-alpha-1"}},
+	})
+	taAllZonesEmptyGrps, _, _ := x.token("ta", NewToken{
+		Name:  "ta-allzones-empty-grps",
+		Scope: Scope{Role: ZoneAdmin, AllZones: true, RecordGroups: []string{}},
+	})
+	taViewsRestricted, _, _ := x.token("ta", NewToken{
+		Name:  "ta-views",
+		Scope: Scope{Role: ZoneAdmin, AllZones: true, Views: map[dns.Name][]string{z1: {"internal"}}},
+	})
+	taCapsRestricted, _, _ := x.token("ta", NewToken{
+		Name:  "ta-caps",
+		Scope: Scope{Role: ZoneAdmin, AllZones: true, Capabilities: []string{"manage_options"}},
+	})
+	taACME, _, _ := x.token("ta", NewToken{
+		Name:  "ta-acme",
+		Scope: Scope{Role: Editor, AllZones: true, ACMEOnly: true},
+	})
+	taRules, _, _ := x.token("ta", NewToken{
+		Name:  "ta-rules",
+		Scope: Scope{Role: Editor, Zones: []dns.Name{z1}, Rules: []Rule{{Pattern: "app.a.alpha.example", Types: []dns.Type{dns.TypeA}}}},
+	})
+	taEditorRole, _, _ := x.token("ta", NewToken{
+		Name:  "ta-editor-role",
+		Scope: Scope{Role: Editor, AllZones: true, AllRecordGroups: true},
+	})
+	taTSIGKey := x.Key("ta", Scope{Role: ZoneAdmin, AllZones: true})
+
+	// Restricted tokens owned by Global Admin (symmetry check).
+	admZoneOnly, _, _ := x.token("admin", NewToken{
+		Name:  "adm-zone-only",
+		Scope: Scope{Role: Administrator, Zones: []dns.Name{z1}},
+	})
+	admAllZonesRestrictedGrps, _, _ := x.token("admin", NewToken{
+		Name:  "adm-allzones-restricted-grps",
+		Scope: Scope{Role: Administrator, AllZones: true, RecordGroups: []string{"grp-alpha-1"}},
+	})
+	admAllZonesEmptyGrps, _, _ := x.token("admin", NewToken{
+		Name:  "adm-allzones-empty-grps",
+		Scope: Scope{Role: Administrator, AllZones: true, RecordGroups: []string{}},
+	})
+	admCapsRestricted, _, _ := x.token("admin", NewToken{
+		Name:  "adm-caps",
+		Scope: Scope{Role: Administrator, AllZones: true, Capabilities: []string{"manage_options"}},
+	})
+
+	restricted := map[string]*Caller{
+		"ta-zone-only":                 taZoneOnly,
+		"ta-zone-empty-grps":           taZoneEmptyGrps,
+		"ta-zone-and-grp":              taZoneAndGrp,
+		"ta-grps-only":                 taGrpsOnly,
+		"ta-allzones-restricted-grps":  taAllZonesRestrictedGrps,
+		"ta-allzones-empty-grps":       taAllZonesEmptyGrps,
+		"ta-views":                     taViewsRestricted,
+		"ta-caps":                      taCapsRestricted,
+		"ta-acme":                      taACME,
+		"ta-rules":                     taRules,
+		"ta-editor-role":               taEditorRole,
+		"ta-tsig-key":                  taTSIGKey,
+		"adm-zone-only":                admZoneOnly,
+		"adm-allzones-restricted-grps": admAllZonesRestrictedGrps,
+		"adm-allzones-empty-grps":      admAllZonesEmptyGrps,
+		"adm-caps":                     admCapsRestricted,
+	}
+
+	// 1. ALL restricted tokens MUST receive ErrForbidden on every permission, group-permission,
+	//    tenant-member, and account-tenants read/write API (never leaking out-of-scope resources).
+	for label, tok := range restricted {
+		t.Run("denied/"+label, func(t *testing.T) {
+			wantError(t, second(x.Permissions(ctx, tok, "member")), ErrForbidden)
+			wantError(t, second(x.Permission(ctx, tok, "member", z1)), ErrForbidden)
+			wantError(t, second(x.Permission(ctx, tok, "member", z2)), ErrForbidden)
+			wantError(t, second(x.Permission(ctx, tok, "member", mustName("missing.example."))), ErrForbidden)
+			wantError(t, second(x.GroupPermissions(ctx, tok, "member")), ErrForbidden)
+			wantError(t, second(x.GroupPermission(ctx, tok, "member", "grp-alpha-1")), ErrForbidden)
+			wantError(t, second(x.GroupPermission(ctx, tok, "member", "grp-alpha-2")), ErrForbidden)
+			wantError(t, second(x.GroupPermission(ctx, tok, "member", "missing-grp")), ErrForbidden)
+			wantError(t, second(x.TenantMembers(ctx, tok, "t-alpha")), ErrForbidden)
+			wantError(t, second(x.TenantMembers(ctx, tok, "t-beta")), ErrForbidden)
+			wantError(t, second(x.TenantMember(ctx, tok, "t-alpha", "member")), ErrForbidden)
+			wantError(t, second(x.TenantMember(ctx, tok, "t-alpha", "outsider")), ErrForbidden)
+			wantError(t, second(x.AccountTenants(ctx, tok, "member")), ErrForbidden)
+
+			// Write APIs also remain ErrForbidden for every restricted token.
+			wantError(t, second(x.SetZonePermission(ctx, tok, "member", z1, PermissionInput{Role: Viewer}, pZ1.Version)), ErrForbidden)
+			wantError(t, x.DeletePermission(ctx, tok, "member", z1, pZ1.Version), ErrForbidden)
+			wantError(t, second(x.SetGroupPermission(ctx, tok, "member", "grp-alpha-1", GroupViewer, gp1.Version)), ErrForbidden)
+			wantError(t, x.DeleteGroupPermission(ctx, tok, "member", "grp-alpha-1", gp1.Version), ErrForbidden)
+			wantError(t, second(x.SetTenantMember(ctx, tok, "t-alpha", "member", TenantEditor, memAlpha.Version)), ErrForbidden)
+			wantError(t, x.DeleteTenantMember(ctx, tok, "t-alpha", "member", memAlpha.Version), ErrForbidden)
+		})
+	}
+
+	// 2. Non-AllZones / Views / Capabilities / Rules / ACME / Editor / TSIG tokens of tenant_admin
+	//    also lose IsTenantAdmin, IsAnyTenantAdmin, CheckTenantZoneCreate, CreateZone, and ManageZone.
+	nonZoneAdminTokens := map[string]*Caller{
+		"ta-zone-only":       taZoneOnly,
+		"ta-zone-empty-grps": taZoneEmptyGrps,
+		"ta-zone-and-grp":    taZoneAndGrp,
+		"ta-grps-only":       taGrpsOnly,
+		"ta-views":           taViewsRestricted,
+		"ta-caps":            taCapsRestricted,
+		"ta-acme":            taACME,
+		"ta-rules":           taRules,
+		"ta-editor-role":     taEditorRole,
+		"ta-tsig-key":        taTSIGKey,
+	}
+	for label, tok := range nonZoneAdminTokens {
+		t.Run("not-tenant-admin/"+label, func(t *testing.T) {
+			if ok := must[bool](t)(tok.IsTenantAdmin(ctx, "t-alpha")); ok {
+				t.Fatalf("%s unexpectedly got IsTenantAdmin(t-alpha) == true", label)
+			}
+			if ok := must[bool](t)(tok.IsAnyTenantAdmin(ctx)); ok {
+				t.Fatalf("%s unexpectedly got IsAnyTenantAdmin() == true", label)
+			}
+			wantError(t, tok.CheckTenantZoneCreate(ctx, "t-alpha", []dns.Name{mustName("new.alpha.example.")}, 1), ErrForbidden)
+			wantError(t, tok.Check(ctx, Request{Action: CreateZone, Zone: mustName("new.alpha.example."), TenantID: "t-alpha"}), ErrForbidden)
+			wantManageZone := ErrForbidden
+			if label == "ta-grps-only" {
+				wantManageZone = ErrNotFound
+			}
+			wantError(t, tok.Check(ctx, Request{Action: ManageZone, Zone: z1}), wantManageZone)
+		})
+	}
+
+	// 3. All restricted tenant_admin tokens (including group-restricted AllZones tokens) are refused
+	//    tenant record-group creation and collection ManageRecordGroup checks.
+	for label, tok := range map[string]*Caller{
+		"ta-zone-only":                taZoneOnly,
+		"ta-zone-empty-grps":          taZoneEmptyGrps,
+		"ta-grps-only":                taGrpsOnly,
+		"ta-allzones-restricted-grps": taAllZonesRestrictedGrps,
+		"ta-allzones-empty-grps":      taAllZonesEmptyGrps,
+		"ta-views":                    taViewsRestricted,
+		"ta-caps":                     taCapsRestricted,
+	} {
+		t.Run("no-group-create/"+label, func(t *testing.T) {
+			wantError(t, tok.CheckTenantGroupCreate(ctx, "t-alpha", "new-grp"), ErrForbidden)
+			wantError(t, tok.CheckTenantGroupCreate(ctx, "t-alpha", ""), ErrForbidden)
+			wantError(t, tok.Check(ctx, Request{Action: ManageRecordGroup, TenantID: "t-alpha", Group: "new-grp"}), ErrForbidden)
+			wantError(t, tok.Check(ctx, Request{Action: ManageRecordGroup, TenantID: "t-alpha"}), ErrForbidden)
+			wantError(t, tok.Check(ctx, Request{Action: ManageRecordGroup}), ErrForbidden)
+		})
+	}
+
+	// 4. Restricted tokens still work cleanly within their explicitly granted resource scope.
+	if err := taZoneEmptyGrps.Check(ctx, Request{Action: SeeZone, Zone: z1}, Request{Action: ManageDNSSEC, Zone: z1}); err != nil {
+		t.Fatalf("taZoneEmptyGrps in-scope z1 failed: %v", err)
+	}
+	wantError(t, taZoneEmptyGrps.Check(ctx, Request{Action: SeeZone, Zone: z2}), ErrNotFound)
+	wantError(t, taZoneEmptyGrps.Check(ctx, Request{Action: ReadRecordGroup, Group: "grp-alpha-1"}), ErrNotFound)
+
+	if err := taAllZonesRestrictedGrps.Check(ctx, Request{Action: ManageRecordGroup, Group: "grp-alpha-1"}); err != nil {
+		t.Fatalf("taAllZonesRestrictedGrps in-scope grp-alpha-1 failed: %v", err)
+	}
+	wantError(t, taAllZonesRestrictedGrps.Check(ctx, Request{Action: ReadRecordGroup, Group: "grp-alpha-2"}), ErrNotFound)
+
+	if err := taCapsRestricted.Check(ctx, Request{Action: ManageOptions, Zone: z1}); err != nil {
+		t.Fatalf("taCapsRestricted in-scope ManageOptions failed: %v", err)
+	}
+	wantError(t, taCapsRestricted.Check(ctx, Request{Action: ManageViews, Zone: z1}), ErrForbidden)
+
+	// 5. Web session and unrestricted tenant_admin tokens preserve full tenant-scoped behavior.
+	taUnrestrLegacy, _, _ := x.token("ta", NewToken{
+		Name:  "ta-unrestr-legacy",
+		Scope: Scope{Role: ZoneAdmin, AllZones: true},
+	})
+	taUnrestrExplicit, _, _ := x.token("ta", NewToken{
+		Name:  "ta-unrestr-explicit",
+		Scope: Scope{Role: ZoneAdmin, AllZones: true, AllRecordGroups: true},
+	})
+	for label, caller := range map[string]*Caller{
+		"session":              taSess,
+		"unrestricted-legacy":  taUnrestrLegacy,
+		"unrestricted-allgrps": taUnrestrExplicit,
+	} {
+		t.Run("allowed/"+label, func(t *testing.T) {
+			if ok := must[bool](t)(caller.IsTenantAdmin(ctx, "t-alpha")); !ok {
+				t.Fatalf("%s IsTenantAdmin(t-alpha) = false, want true", label)
+			}
+			if ok := must[bool](t)(caller.IsTenantAdmin(ctx, "t-beta")); ok {
+				t.Fatalf("%s IsTenantAdmin(t-beta) = true, want false", label)
+			}
+			if ok := must[bool](t)(caller.IsAnyTenantAdmin(ctx)); !ok {
+				t.Fatalf("%s IsAnyTenantAdmin() = false, want true", label)
+			}
+			perms := must[[]Permission](t)(x.Permissions(ctx, caller, "member"))
+			if len(perms) != 2 || !perms[0].Zone.Equal(z1) || !perms[1].Zone.Equal(z2) {
+				t.Fatalf("%s Permissions(member) = %+v, want [z1, z2]", label, perms)
+			}
+			if p := must[Permission](t)(x.Permission(ctx, caller, "member", z2)); p.Role != Viewer {
+				t.Fatalf("%s Permission(member, z2) = %+v, want viewer", label, p)
+			}
+			wantError(t, second(x.Permission(ctx, caller, "member", zb)), ErrNotFound)
+
+			gperms := must[[]GroupPermission](t)(x.GroupPermissions(ctx, caller, "member"))
+			if len(gperms) != 2 || gperms[0].Group != "grp-alpha-1" || gperms[1].Group != "grp-alpha-2" {
+				t.Fatalf("%s GroupPermissions(member) = %+v, want [grp-alpha-1, grp-alpha-2]", label, gperms)
+			}
+			if gp := must[GroupPermission](t)(x.GroupPermission(ctx, caller, "member", "grp-alpha-2")); gp.Role != GroupViewer {
+				t.Fatalf("%s GroupPermission(member, grp-alpha-2) = %+v, want viewer", label, gp)
+			}
+			wantError(t, second(x.GroupPermission(ctx, caller, "member", "grp-beta")), ErrNotFound)
+
+			mems := must[[]TenantMember](t)(x.TenantMembers(ctx, caller, "t-alpha"))
+			if len(mems) != 2 || mems[0].Account != "member" || mems[1].Account != "ta" {
+				t.Fatalf("%s TenantMembers(t-alpha) = %+v, want [member, ta]", label, mems)
+			}
+			wantError(t, second(x.TenantMembers(ctx, caller, "t-beta")), ErrNotFound)
+			if m := must[TenantMember](t)(x.TenantMember(ctx, caller, "t-alpha", "member")); m.Role != TenantViewer {
+				t.Fatalf("%s TenantMember(t-alpha, member) = %+v, want tenant_viewer", label, m)
+			}
+			wantError(t, second(x.TenantMember(ctx, caller, "t-alpha", "outsider")), ErrNotFound)
+
+			tenants := must[[]MeTenant](t)(x.AccountTenants(ctx, caller, "member"))
+			if len(tenants) != 1 || tenants[0].Slug != "t-alpha" {
+				t.Fatalf("%s AccountTenants(member) = %+v, want [t-alpha]", label, tenants)
+			}
+
+			if err := caller.CheckTenantZoneCreate(ctx, "t-alpha", []dns.Name{mustName("new.alpha.example.")}, 1); err != nil {
+				t.Fatalf("%s CheckTenantZoneCreate: %v", label, err)
+			}
+			if err := caller.CheckTenantGroupCreate(ctx, "t-alpha", "new-grp"); err != nil {
+				t.Fatalf("%s CheckTenantGroupCreate: %v", label, err)
+			}
+			if err := caller.Check(ctx, Request{Action: ManageRecordGroup, TenantID: "t-alpha"}); err != nil {
+				t.Fatalf("%s ManageRecordGroup(t-alpha): %v", label, err)
+			}
+			if err := caller.Check(ctx, Request{Action: ManageRecordGroup}); err != nil {
+				t.Fatalf("%s ManageRecordGroup(): %v", label, err)
+			}
+			if err := caller.Check(ctx, Request{Action: ManageZone, Zone: z1}); err != nil {
+				t.Fatalf("%s ManageZone(z1): %v", label, err)
+			}
+
+			// Unrestricted tokens still cannot mutate permissions or tenant members (D-0053 session-only).
+			if label != "session" {
+				wantError(t, second(x.SetZonePermission(ctx, caller, "member", z1, PermissionInput{Role: Viewer}, pZ1.Version)), ErrForbidden)
+				wantError(t, x.DeletePermission(ctx, caller, "member", z1, pZ1.Version), ErrForbidden)
+				wantError(t, second(x.SetGroupPermission(ctx, caller, "member", "grp-alpha-1", GroupViewer, gp1.Version)), ErrForbidden)
+				wantError(t, x.DeleteGroupPermission(ctx, caller, "member", "grp-alpha-1", gp1.Version), ErrForbidden)
+				wantError(t, second(x.SetTenantMember(ctx, caller, "t-alpha", "member", TenantEditor, memAlpha.Version)), ErrForbidden)
+				wantError(t, x.DeleteTenantMember(ctx, caller, "t-alpha", "member", memAlpha.Version), ErrForbidden)
+			}
+		})
+	}
+}

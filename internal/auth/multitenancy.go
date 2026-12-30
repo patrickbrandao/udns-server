@@ -370,12 +370,17 @@ func clonePermission(p Permission) Permission {
 
 // checkUserPermAccess checks whether caller g may read or write permissions of targetName
 // on a resource belonging to resourceTenantID (Global Admin or tenant_admin of resourceTenantID).
+// Any restricted token (non-AllZones, explicit RecordGroups, Views, Capabilities, Rules, or ACMEOnly)
+// is refused with ErrForbidden, consistent with AccountTenants (specs/022 RF-05/§2).
 // When collection is false, a non-global-admin caller MUST be tenant_admin of a non-empty resourceTenantID
 // (so tenant_admin can NEVER read or write permissions on global resources with empty tenant_id).
 // When write is true, a session (or operator) is strictly required (D-0053).
 func (m *Manager) checkUserPermAccess(g *grant, d *directory, targetName, resourceTenantID string, write, collection bool) (*account, error) {
 	if g.session && g.account.MustChangePassword {
 		return nil, ErrPasswordChange
+	}
+	if g.isRestrictedToken() {
+		return nil, ErrForbidden
 	}
 	person := g.session || g.operator
 	if g.isGlobalAdmin() {
@@ -1203,6 +1208,9 @@ func (m *Manager) checkTenantMemberAccess(g *grant, d *directory, slug string, w
 	if g.session && g.account.MustChangePassword {
 		return nil, ErrPasswordChange
 	}
+	if g.isRestrictedToken() {
+		return nil, ErrForbidden
+	}
 	person := g.session || g.operator
 	if g.isGlobalAdmin() {
 		if write && !person {
@@ -1568,16 +1576,8 @@ func (c *Caller) CheckTenantGroupCreate(ctx context.Context, tenantSlug, groupNa
 		}
 		return nil
 	}
-	if tenantSlug == "" || !g.isTenantAdmin(tenantSlug) {
+	if tenantSlug == "" || !g.isTenantAdmin(tenantSlug) || g.isRestrictedToken() {
 		return ErrForbidden
-	}
-	if !g.session && !g.operator {
-		if groupName != "" && !g.scope.hasGroup(groupName) {
-			return ErrForbidden
-		}
-		if groupName == "" && !g.scope.AllRecordGroups && (g.scope.RecordGroups != nil || !g.scope.AllZones) {
-			return ErrForbidden
-		}
 	}
 	t := d.tenants[tenantSlug]
 	if t == nil {
