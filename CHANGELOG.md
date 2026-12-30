@@ -5,30 +5,76 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-30
+
 ### Added
 
+- **Add F21 dynamic DNSSEC and XFR expansion configuration keys (`internal/config`, `deploy/examples/config.yaml`, `docs/configuration.md`):**
+  added `dnssec.dynamic_cache_size` (default `16384`, range `0..262144`), `dnssec.dynamic_sig_ttl` (default `6h`, range
+  `1h..24h`), `dnssec.dynamic_sign_rate` (default `2000`, range `0..1000000`), `dnssec.dynamic_sign_rate_per_net`
+  (default `50`, range `0..1000000`), and `transfer.max_xfr_expand` (default `4096`, range `0..65536`), with matching
+  `UDNS_*` environment variables and `config check` validation (task `135`).
+- **Add F21 O(1) `$GENERATE` compiler, BIND parity, and on-the-fly RFC 4470 DNSSEC engine (`internal/dns`, `internal/dnssec`, `docs/dns.md`, `docs/dnssec.md`):**
+  implemented zero-materialization O(1) `$GENERATE` compilation for full BIND syntax (`start-stop[/step]`,
+  `${offset,width,base}` for `d`/`o`/`x`/`X`/`n`/`N` with exact BIND 9 character-width nibble parity, and `$$`) and
+  IPv4/IPv6 CIDR blocks (`{ip}`, `{ip-dash}`, `{ip-dot}`, `{ip-hex}`, `{oct1}`..`{oct4}`, `{nibble}`), bidirectional
+  forward ↔ reverse `linked_pair` with strict O(1) invertibility checking (`ErrGenerateNotInvertible`), RFC 8020 ENT
+  synthesis, BIND `ImportZoneWithOptions` (`dynamic` default and `expand` capped at 4,096) and `FormatGenerateDirective`
+  export, `FuzzParseAndSynthesizeGenerate`, plus on-the-fly DNSSEC signing (`internal/dnssec/dynamic.go`) with
+  Minimally Covering NSEC (RFC 4470 / White Lies) and RFC 8198 real `OwnerTypes` bitmaps, 64-shard LRU cache,
+  global + `/24`/`/56` anti-*water-torture* rate limiter, CSK and Algorithm Rollover support, `PrivateKey.Clear()`
+  zeroing (`D-0064`), and `FuzzMinimalNSEC` (tasks `134`, `141`).
+- **Add F21 `KindGenerateRule` storage, P2P `v4` sync, compiled paired snapshot, and `Auto-PTR` + DNSSEC enablement (`internal/store`, `internal/sync`, `internal/backup`, `docs/storage.md`, `docs/sync.md`):**
+  added `KindGenerateRule` (`generate-rule`, up to 128 rules per zone/view, cascade delete/restore/backup), raised P2P
+  protocol version to `4` (`PreviousProtocolVersion = 3`, `MinProtocolVersion = 2`) for seamless rolling upgrades across
+  `v0.15.0`–`v0.18.0` (`D-0034`), added lock-free `ServedSnapshot.LookupGenerate` and cross-zone paired SOA/IXFR
+  recompilation, lifted the `Auto-PTR` + DNSSEC ban (`D-0072`), and added operational warnings for dynamic zones
+  (task `136`).
+- **Add F21 authoritative `$GENERATE` lookup precedence, on-the-fly RFC 4470 serving, `expand_in_xfr` AXFR, and dynamic DNSSEC metrics (`internal/server`, `internal/metrics`, `docs/metrics.md`, `docs/transfers.md`):**
+  wired exact `specs/023` §3 lookup precedence (explicit / referral / DNAME / CNAME > `override_mode: rrtype|owner` >
+  `suppress_paired_override` > `$GENERATE` by `(Priority, ID)` > paired rule > `Auto-PTR` > wildcard + ENT RFC 8020),
+  hybrid pre-signed explicit + on-the-fly RFC 4470 `DO=1` signing with immediate LRU invalidation, deferred key
+  retirement and *water-torture* `SERVFAIL` + EDE `Other`, `expand_in_xfr` AXFR expansion (with override deduplication
+  and chunked DNSSEC signing), and `udns_dnssec_dynamic_{signatures,cache_hits,limited}_total` Prometheus counters
+  (task `137`).
 - **Add F21 `$GENERATE` HTTP API, 5 MCP tools (`49` total), CLI `zone generate`, OpenAPI contract, role matrix, and server wiring (`internal/api/`, `internal/mcp/`, `cmd/udns-server/`, `openapi.yaml`, `test/roles/matrix.go`, `web/src/api/`, `docs/`):**
   (1) extended `openapi.yaml` to 114 operations and 56 problem codes by adding `GET /zones/{zone}/generate`,
   `POST /zones/{zone}/generate` (structured `range`/`cidr` or raw BIND `directive`, `dry_run` 5-first/5-last samples,
   `linked_pair` anti-oracle `404 not_found` check, and 128-rule `409 limit_reached`), `PUT /zones/{zone}/generate/{id}`
   (`If-Match` required), `DELETE /zones/{zone}/generate/{id}` (`If-Match` optional), and
   `POST /zones/{zone}/generate/preview` (live lookup precedence simulation across explicit, `$GENERATE`, `auto_ptr`,
-  wildcard, ENT, NXDOMAIN, overrides, paired preview, and unsaved candidate rules), added `generate_mode`
-  (`dynamic`|`expand`) and `generate_rules` to `POST /zones/{zone}/import`, exported active `$GENERATE` directives in
-  `GET /zones/{zone}/export`, exposed `D-0067`-sanitized `generate_rule_count` and `generate_warnings` on `Zone`/`View`,
-  removed the obsolete `ErrAutoPTRWithDNSSEC` rejection (`D-0072`), and synchronized `internal/api/openapi.json` and
-  `web/src/api/contract.ts`/`shapes.ts`;
+  wildcard, ENT, NXDOMAIN, overrides, paired preview, and unsaved candidate rules), mapped boundary RDATA/name errors to
+  `422 invalid_request`, added `generate_mode` (`dynamic`|`expand`) and `generate_rules` to `POST /zones/{zone}/import`,
+  exported active `$GENERATE` directives in `GET /zones/{zone}/export`, exposed `D-0067`-sanitized
+  `generate_rule_count` and `generate_warnings` on `Zone`/`View`, removed the obsolete `ErrAutoPTRWithDNSSEC` rejection
+  (`D-0072`), and synchronized `internal/api/openapi.json` and `web/src/api/contract.ts`/`shapes.ts`;
   (2) expanded the MCP server (`internal/mcp`) to 49 tools with `list_generate_rules`, `create_generate_rule`,
-  `update_generate_rule`, `delete_generate_rule`, and `preview_generate_rule` (plus `generate_mode` on `import_zone` and
-  `$GENERATE` export on `export_zone`), gating write tools on `manage_generate`, enforcing `views_mode: "explicit"` and
-  `D-0067` sanitization, and recording `origin="mcp"`;
+  `update_generate_rule`, `delete_generate_rule` (enforcing `confirm_zone` after authorization per `specs/012`), and
+  `preview_generate_rule` (plus `generate_mode` on `import_zone` and `$GENERATE` export on `export_zone`), gating write
+  tools on `manage_generate`, enforcing `views_mode: "explicit"` and `D-0067` sanitization, and recording
+  `origin="mcp"`;
   (3) added CLI `udns-server zone generate list|add|delete|preview` (online over `udns.sock` and offline fallback, plus
   bash/zsh completions), updated `zone import`/`export`/`check`/`mem` for BIND `$GENERATE` directives, wired
   `dnssec.dynamic_*` into `SignerOptions.Dynamic`, `transfer.max_xfr_expand` into `TransferOptions`, and exposed
   `udns_dnssec_dynamic_*` metrics on `/metrics`;
   (4) expanded `test/roles/matrix.go` to 114/114 operations with F21 multi-tenant assertions (`manage_generate`,
   `views_mode: "explicit"`, `linked_pair` `404` anti-oracle, and `D-0067` sanitization) and updated English docs
-  (`docs/api.md`, `docs/mcp.md`, `docs/cli.md`) (task `138`).
+  (`docs/api.md`, `docs/mcp.md`, `docs/cli.md`) (tasks `138`, `142`, `143`).
+- **Add F21 Web UI **Generate ($GENERATE)** zone tab, Live Preview, IP/FQDN simulator, BIND `generate_mode`, and `Auto-PTR` + DNSSEC UI (`web/`, `docs/web-interface.md`):**
+  added `/zones/:zone/generate` (`GeneratePage.tsx`) with BIND syntax ↔ CIDR block form, auto-link zone selector with
+  full zone pagination, abort-safe Live Preview (5 first + 5 last samples on both sides), view-isolated *"Test IP or
+  FQDN"* simulator with 1-click *"Create explicit override"* (and pending-draft protection on `RecordsPage.tsx`),
+  compact active-rule banner on `RecordsPage`, `generate_mode` (`dynamic`/`expand`) on BIND import, `Auto-PTR` + DNSSEC
+  RFC 4470 notice on `SettingsPage`/`DnssecPage`, `412 version_conflict` handling including `current: null`, Vitest +
+  `axe` coverage (`86.4%`, 0 violations), `TestFirstLoadBudget` (`262.6 KB` <= `500 KB` gzip), and Chrome real-server
+  browser tests (task `139`).
+- **Add F21 E2E `make generate` suite and update `make mcp` (`49` tools) and `make sync` (`v3 ↔ v4`) (`test/generate/`, `test/mcp/`, `test/sync/`, `scripts/`, `Makefile`, `docs/development.md`, `docs/performance.md`):**
+  registered `generate` in `CHECK_FULL_STEPS` verifying 66 byte-for-byte BIND 9.20 `named-checkzone -D` comparisons,
+  bidirectional `linked_pair` + `suppress_paired_override` + `sync_ptr`, IPv6 `/64` O(1) at 11.5k QPS within 256 MiB
+  RAM, 82 `unbound` (`AD=1`) + 82 BIND `delv +vtrace` RFC 4470 DNSSEC proofs (including ENT, wildcards, `Auto-PTR`,
+  Ed25519, CSK rollover, and Algorithm Rollover Step 1), *water torture* rate-limiting, BIND import/export + signed AXFR
+  (`dnssec-verify -z`), real `v0.17.0 (v3) <-> v0.18.0 (v4)` P2P rolling upgrade, and 0 leaks across 66 secret canaries;
+  updated `make mcp` (`49` tools, `346` matrix checks) and `make sync` (`v3 <-> v4`) (task `140`).
 
 ## [0.17.0] - 2026-12-30
 

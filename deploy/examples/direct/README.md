@@ -30,7 +30,7 @@ copy outside the server):
 
 ```sh
 {
-  echo "UDNS_SYNC_GROUP_SECRET=$(docker run --rm tmsoftbrasil/udns-server:0.17.0 group secret)"
+  echo "UDNS_SYNC_GROUP_SECRET=$(docker run --rm tmsoftbrasil/udns-server:0.18.0 group secret)"
   echo "UDNS_BACKUP_KEY=$(openssl rand -hex 32)"
 } >> .env
 ```

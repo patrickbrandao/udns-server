@@ -3,9 +3,10 @@
 Open source, authoritative-only DNS server in a single Go binary. Every server is independent, accepts changes and
 keeps a synchronized copy of all zones.
 
-> **Status:** `0.17.0` (phases F1–F20 of the [plan](specs/PLAN.md) complete). Multi-master synchronization, multi-algorithm
-> DNSSEC, full private key management (DNSSEC, TSIG, managed TLS/CSR/ACME, and atomic `master.key` rotation), ACME DNS-01,
-> self-ACME HTTPS, source-IP/GeoIP/ECS views, Weighted Round Robin, reusable Record Groups,
+> **Status:** `0.18.0` (phases F1–F21 of the [plan](specs/PLAN.md) complete). Multi-master synchronization, multi-algorithm
+> DNSSEC (including on-the-fly RFC 4470 Minimally Covering NSEC for dynamic zones), full private key management
+> (DNSSEC, TSIG, managed TLS/CSR/ACME, and atomic `master.key` rotation), O(1) dynamic `$GENERATE` forward ↔ reverse
+> synthesis, ACME DNS-01, self-ACME HTTPS, source-IP/GeoIP/ECS views, Weighted Round Robin, reusable Record Groups,
 > multi-tenancy and granular per-zone/view/group permissions, DoT/DoH (HTTP/1.1, HTTP/2, HTTP/3)/DoQ, Primary/Secondary
 > zone transfers (AXFR/IXFR/NOTIFY/XoT/XoQ) and Catalog Zones, edge DNS firewall, universal zone import/export, web
 > interface, HTTP API, MCP server, CLI, pure-Go DNSTAP, encrypted backups and production deployment tooling (systemd
@@ -27,13 +28,17 @@ keeps a synchronized copy of all zones.
   Weighted Round Robin (`A`/`AAAA`)
 - [DNSSEC](docs/dnssec.md): multi-algorithm CSK signing (`RSASHA256`, `RSASHA512`, `ECDSA P-256`, `ECDSA P-384`,
   `Ed25519`, `Ed448`), DS SHA-256/SHA-384, automatic signing and renewal, guided CSK and algorithm rollover
-  (RFC 6781/7583), NSEC and incremental NSEC3, plus pre-signed zone serving for Secondary zones
+  (RFC 6781/7583), NSEC and incremental NSEC3, on-the-fly signing with RFC 4470 Minimally Covering NSEC (White Lies)
+  for zones with dynamic `$GENERATE` or `Auto-PTR` synthesis (with sharded LRU cache and anti-*water-torture* rate
+  limiting), plus pre-signed zone serving for Secondary zones
 - [Zone transfers, Secondary zones and Catalog Zones](docs/transfers.md): AXFR, IXFR (with monotonic SOA serials and
   negative fallback cache), DNS NOTIFY, XoT (RFC 9103 with pipelining), XoQ (RFC 9250), Secondary zones with SOA timer
   clamping/jitter and ZONEMD validation, Update Forwarding, and Catalog Zones Producer/Consumer (RFC 9432 v2)
 - Zone productivity and automation: universal import/export (BIND RFC 1035 and Route 53, Cloudflare, GCP, Azure,
   Technitium JSON), per-RRset comments, disable flags and `ExpiryTtl`, zone clone, zone aliases and templates, dynamic
-  Auto-PTR, granular DNS UPDATE policies, and HTTP DDNS
+  O(1) `$GENERATE` (BIND range modifiers + IPv4/IPv6 CIDR blocks with bidirectional forward ↔ reverse `linked_pair`,
+  explicit-record override precedence and `suppress_paired_override`), dynamic Auto-PTR, granular DNS UPDATE policies,
+  and HTTP DDNS
 - [Multi-server synchronization](docs/sync.md): full-mesh multi-master replication over TLS 1.3 with shared-secret authentication, hybrid logical clock ordering, zero-downtime secret rotation and rolling upgrades
 - [ACME DNS-01 and DNS UPDATE](docs/acme.md): automated `_acme-challenge` updates via scoped API tokens and RFC 2136 DNS UPDATE with TSIG
 - Server HTTPS/DoT/DoQ certificates by PEM file (auto-reloaded) or built-in ACME (HTTP-01 and TLS-ALPN-01)
