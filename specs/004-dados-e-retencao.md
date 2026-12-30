@@ -23,7 +23,7 @@ Não têm prazo; só saem por ação de um usuário.
 | Serial SOA estritamente monotônico local por zona `primary`/`catalog` (`local_zone_serial`, F15, `019`) | não |
 | Estado sincronizado de registro de consultas por zona (`query_log` em `KindZone`) | sim |
 | Contas e permissões, com a data de criação e o valor aleatório que encerra as sessões da conta (incluindo permissões granulares por zona/view `KindScopedPermission`, por grupo `KindGroupPermission`, Tenants `KindTenant` e membros `KindTenantMember` na F19, `022`) | sim |
-| Grupos de registros reutilizáveis (`KindRecordGroup`, `KindGroupRRset`) e vínculos ordenados `record_groups` em zonas e views (F18, `021`) | sim |
+| Grupos de registros reutilizáveis (`KindRecordGroup`, `KindGroupRRset`, com `tenant_id` opcional na F19) e vínculos ordenados `record_groups` em zonas e views (F18, `021`) | sim |
 | Regras `$GENERATE` dinâmicas (`KindGenerateRule`) por zona/view e seus vínculos bidirecionais direto ↔ reverso (F21, `023`) | sim |
 | Chaves DNSSEC em uso e estado do DNSSEC da zona (incluindo marcações replicadas `withdrawn` — para chaves reserva de algoritmo diferente já retiradas ou chaves com parte privada descartada via `lost_private` — e `from_spare` em `DSRemoved`) | sim |
 | Lista de servidores do grupo | sim |
@@ -83,10 +83,10 @@ As variáveis e chaves da última coluna são descritas em [016](016-configuraca
 | Registro de falhas de envio de NOTIFY (`notify_failed`, F15, `019`) | até o próximo envio com sucesso ou reinício | memória do processo | fixo |
 | Cache negativo de fallback IXFR→AXFR por `(zona, primary)` (F16, `D-0063`, `019`) | 24 h (ou até reinício) | memória do processo | `transfer.ixfr_fallback_ttl` / `UDNS_TRANSFER_IXFR_FALLBACK_TTL` |
 | Mensagens DNSTAP (`AUTH_QUERY`/`AUTH_RESPONSE`) enviadas ao destino externo `dnstap` (F17, `D-0064`, `014`) | o do destino externo; envio sob demanda limitado a 72 h no modo global (`D-0038`) | fila não-bloqueante em memória com descarte contabilizado; retenção no coletor do operador | `log.query` (`dnstap`) e `log.dnstap.*` |
-| Histórico de grupos de registros (`021`, F18) e de regras `$GENERATE` (`023`, F21) | 90 dias | limpeza diária | `retention.history` / `UDNS_RETENTION_HISTORY` |
-| Chave privada TLS pendente de CSR (`tls/pending-csr.key.enc`, cifrada com `master.key`, F20, `020`) | 30 dias sem conclusão (ou remoção imediata ao concluir/cancelar o CSR) | conclusão/cancelamento ou limpeza diária | fixo |
+| Histórico de grupos de registros (`021`, F18, incluindo conjuntos removidos na exclusão do grupo em `dropped_group_rrset`) e de regras `$GENERATE` (`023`, F21) | 90 dias | limpeza diária | `retention.history` / `UDNS_RETENTION_HISTORY` |
+| Chave privada TLS e metadados pendentes de CSR (`tls/pending-csr.key.enc` cifrada com `master.key` e `tls/pending-csr.json`, F20, `020`) | 30 dias sem conclusão (ou remoção imediata ao concluir/cancelar o CSR) | conclusão/cancelamento ou limpeza diária | fixo |
 | Cache LRU de assinaturas DNSSEC *on-the-fly* e provas RFC 4470 de zonas com `$GENERATE`/`Auto-PTR` dinâmico (`023`, F21) | até metade de `dnssec.dynamic_sig_ttl` (padrão 3 h), edição/rollover ou reinício; teto de `dnssec.dynamic_cache_size` (padrão 16.384 entradas) | memória do processo (evicção LRU e invalidação em mudanças) | `dnssec.dynamic_cache_size`, `dnssec.dynamic_sig_ttl` |
-| Contadores de limite de taxa de assinaturas DNSSEC *on-the-fly* por origem (`/24` IPv4, `/56` IPv6, F21, `023`) | até o processo reiniciar (janela deslizante em memória) | memória do processo | `dnssec.dynamic_sign_rate`, `dnssec.dynamic_sign_rate_per_net` |
+| Contadores de limite de taxa de assinaturas DNSSEC *on-the-fly* por origem (`/24` IPv4, `/56` IPv6, teto de 4.096 redes em *token bucket*, F21, `023`) | até o processo reiniciar (*token bucket* em memória) | memória do processo | `dnssec.dynamic_sign_rate`, `dnssec.dynamic_sign_rate_per_net` |
 
 O registro de consultas de uma **zona** pode ficar ligado por tempo indefinido, por escolha do administrador. Nesse
 caso, o limite de tamanho dos arquivos impede que o disco encha.

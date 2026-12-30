@@ -5,8 +5,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-30
+
 ### Security
 
+- **Block cross-group and cross-view exfiltration in `DetachRecordGroup` with `materialize: true` (`internal/store`):**
+  added `CanSeeGroup` on `DetachGroupRequest` and per-target `DefaultViewReadable` on `GroupTarget`, isolating named
+  views when `@default` is unreadable (`buildIsolatedViewLayers`) and filtering hidden groups before composing
+  materialized detach edits (`filterVisibleGroups`, fail-closed when the detached group is invisible) (task `151`).
+- **Deny tenant-admin permission and member reads for restricted API tokens (`internal/auth`):**
+  introduced `canActAsTenantAdmin()` and enforced `!isRestrictedToken()` across `checkUserPermAccess`,
+  `checkTenantMemberAccess`, `ManageRecordGroup`, and `CheckTenantGroupCreate`, preventing zone-, group-, view-,
+  capability-, or rule-restricted `tenant_admin` tokens from enumerating out-of-scope tenant permissions or members
+  (task `152`).
 - **Harden multi-tenant Record Group isolation, `@default` transfer-status gating, private-key failure auditing, and MCP destructive-tool authz ordering (`internal/api/`, `internal/mcp/`, `test/roles/matrix.go`):**
   (1) wired caller-scoped `CanSeeGroup` (omitted only for unrestricted global administrators) and per-target
   `DefaultViewReadable` (`CheckView(..., "", auth.Viewer) == nil`) into `DetachRecordGroup` with `materialize: true`
