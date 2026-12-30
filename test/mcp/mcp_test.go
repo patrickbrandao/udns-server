@@ -639,6 +639,11 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 						b := mustJSON(t, map[string]any{"id": "gen-1", "zone": z, "version": ver, "ttl": 600})
 						writeToolResult(w, req.ID, false, false, string(b))
 					case "delete_generate_rule":
+						confirm, _ := args["confirm_zone"].(string)
+						if confirm == "" || confirm != z {
+							writeToolResult(w, req.ID, true, false, `{"code":"invalid_request"}`)
+							return
+						}
 						if z == "lifecycle.mcp.test" {
 							mu.Lock()
 							genRuleExists = false

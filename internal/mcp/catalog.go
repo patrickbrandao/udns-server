@@ -1498,15 +1498,16 @@ var catalog = []toolSpec{
 	{
 		def: Tool{
 			Name:        "delete_generate_rule",
-			Description: "Delete an existing own $GENERATE rule from a zone or named view and recompile owning and paired snapshots. Requires Editor access plus manage_generate; optional version enforces optimistic concurrency.",
+			Description: "Delete an existing own $GENERATE rule from a zone or named view and recompile owning and paired snapshots. Requires Editor access plus manage_generate, and confirm_zone matching the exact zone name; optional version enforces optimistic concurrency.",
 			InputSchema: map[string]any{
 				"type":     "object",
-				"required": []string{"zone", "id"},
+				"required": []string{"zone", "id", "confirm_zone"},
 				"properties": map[string]any{
-					"zone":    map[string]any{"type": "string", "description": "Complete DNS zone name."},
-					"id":      map[string]any{"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[0-9A-Za-z_-]+$", "description": "Identifier of the own $GENERATE rule to delete."},
-					"view":    map[string]any{"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9][a-z0-9_-]*$", "description": "Optional named view identifier (omit for the default view)."},
-					"version": map[string]any{"type": "string", "minLength": 1, "maxLength": 64, "description": "Optional version read from list_generate_rules for optimistic concurrency."},
+					"zone":         map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"id":           map[string]any{"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[0-9A-Za-z_-]+$", "description": "Identifier of the own $GENERATE rule to delete."},
+					"confirm_zone": map[string]any{"type": "string", "description": "Must match the exact zone name to confirm deletion."},
+					"view":         map[string]any{"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9][a-z0-9_-]*$", "description": "Optional named view identifier (omit for the default view)."},
+					"version":      map[string]any{"type": "string", "minLength": 1, "maxLength": 64, "description": "Optional version read from list_generate_rules for optimistic concurrency."},
 				},
 				"additionalProperties": false,
 			},

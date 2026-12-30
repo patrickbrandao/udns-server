@@ -132,11 +132,39 @@ func TestMCPGenerateToolsCatalogCRUDAndAuditOrigin(t *testing.T) {
 		t.Fatalf("unexpected updated rule: %v", upd.data)
 	}
 
-	// Delete rule with matching version.
-	del := x.callTool(fullAdminTok, "delete_generate_rule", map[string]any{
+	// Delete rule requires confirm_zone matching the exact zone name (specs/012).
+	delNoConfirm := x.callTool(fullAdminTok, "delete_generate_rule", map[string]any{
 		"zone":    "example.com",
 		"id":      ruleID,
 		"version": updVer,
+	})
+	if !delNoConfirm.isError || delNoConfirm.errCode != "invalid_request" || !strings.Contains(delNoConfirm.text, `"field":"confirm_zone"`) {
+		t.Fatalf("delete_generate_rule without confirm_zone = (%v, %q, %s), want invalid_request on confirm_zone", delNoConfirm.isError, delNoConfirm.errCode, delNoConfirm.text)
+	}
+	delWrongConfirm := x.callTool(fullAdminTok, "delete_generate_rule", map[string]any{
+		"zone":         "example.com",
+		"id":           ruleID,
+		"confirm_zone": "other.example",
+		"version":      updVer,
+	})
+	if !delWrongConfirm.isError || delWrongConfirm.errCode != "invalid_request" || !strings.Contains(delWrongConfirm.text, `"field":"confirm_zone"`) {
+		t.Fatalf("delete_generate_rule with wrong confirm_zone = (%v, %q, %s), want invalid_request on confirm_zone", delWrongConfirm.isError, delWrongConfirm.errCode, delWrongConfirm.text)
+	}
+	// Verify rule was NOT deleted by the refused calls.
+	stillThere := x.callTool(fullAdminTok, "list_generate_rules", map[string]any{"zone": "example.com"})
+	if stillThere.isError {
+		t.Fatalf("list_generate_rules after refused delete failed: %s", stillThere.text)
+	}
+	if items, _ := stillThere.data["items"].([]any); len(items) != 1 {
+		t.Fatalf("refused delete removed rule: items=%v", items)
+	}
+
+	// Delete rule with matching confirm_zone and version succeeds.
+	del := x.callTool(fullAdminTok, "delete_generate_rule", map[string]any{
+		"zone":         "example.com",
+		"id":           ruleID,
+		"confirm_zone": "example.com",
+		"version":      updVer,
 	})
 	if del.isError {
 		t.Fatalf("delete_generate_rule error: %s", del.text)
@@ -246,13 +274,27 @@ func TestMCPGeneratePermissionsViewsAntiOracleAndImportExport(t *testing.T) {
 		t.Fatalf("editor with manage_generate should see write generate tools: %v", capTools)
 	}
 
-	// 2. Direct call to create_generate_rule without manage_generate is refused.
+	// 2. Direct call to create_generate_rule and delete_generate_rule without manage_generate is refused before confirm_zone check (no oracle).
 	refused := x.callTool(edNoCapTok, "create_generate_rule", map[string]any{
 		"zone":      "fwd.example",
 		"directive": "$GENERATE 1-2 x-$ A 203.0.113.$",
 	})
 	if !refused.isError || refused.errCode != "forbidden" {
 		t.Fatalf("expected forbidden for ed-nocap, got isError=%v code=%q", refused.isError, refused.errCode)
+	}
+	delNoCapNoConfirm := x.callTool(edNoCapTok, "delete_generate_rule", map[string]any{
+		"zone": "fwd.example",
+		"id":   "nonexistent-rule-id",
+	})
+	if !delNoCapNoConfirm.isError || delNoCapNoConfirm.errCode != "forbidden" {
+		t.Fatalf("expected forbidden (not invalid_request) for ed-nocap delete without confirm_zone, got (%v, %q)", delNoCapNoConfirm.isError, delNoCapNoConfirm.errCode)
+	}
+	delOutOfScopeNoConfirm := x.callTool(revViewerTok, "delete_generate_rule", map[string]any{
+		"zone": "fwd.example",
+		"id":   "nonexistent-rule-id",
+	})
+	if !delOutOfScopeNoConfirm.isError || delOutOfScopeNoConfirm.errCode != "not_found" {
+		t.Fatalf("expected not_found (not invalid_request) for out-of-scope delete without confirm_zone, got (%v, %q)", delOutOfScopeNoConfirm.isError, delOutOfScopeNoConfirm.errCode)
 	}
 
 	// 3. Cross-tenant linked_pair anti-oracle returns not_found for both out-of-scope existing zone and nonexistent zone.
@@ -287,6 +329,16 @@ func TestMCPGeneratePermissionsViewsAntiOracleAndImportExport(t *testing.T) {
 	})
 	if vOk.isError {
 		t.Fatalf("explicit corp view create failed: %s", vOk.text)
+	}
+	// Anti-oracle on delete_generate_rule with views_mode="explicit" when confirm_zone is omitted:
+	// @default==none -> view_access_denied, hidden view -> not_found (never invalid_request).
+	vDelDef := x.callTool(viewEdTok, "delete_generate_rule", map[string]any{"zone": "fwd.example", "id": "any-id"})
+	if !vDelDef.isError || vDelDef.errCode != "view_access_denied" {
+		t.Fatalf("explicit @default==none delete without confirm_zone = (%v, %q), want view_access_denied", vDelDef.isError, vDelDef.errCode)
+	}
+	vDelSec := x.callTool(viewEdTok, "delete_generate_rule", map[string]any{"zone": "fwd.example", "view": "secret", "id": "any-id"})
+	if !vDelSec.isError || vDelSec.errCode != "not_found" {
+		t.Fatalf("explicit secret view delete without confirm_zone = (%v, %q), want not_found", vDelSec.isError, vDelSec.errCode)
 	}
 
 	// 5. D-0067 sanitization (A-1 regression) on inherited paired rule for reverse-only viewer:

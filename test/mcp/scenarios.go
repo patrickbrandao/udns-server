@@ -839,10 +839,30 @@ func checkAllToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, hc *
 		return fmt.Errorf("export_zone missing $GENERATE directive: %+v err=%w", expGen, err)
 	}
 
-	delGen, err := cli.callTool(ctx, "delete_generate_rule", map[string]any{
+	// delete_generate_rule must refuse missing or mismatched confirm_zone before succeeding with exact zone match (specs/012).
+	badDelGen1, err := cli.callTool(ctx, "delete_generate_rule", map[string]any{
 		"zone":    lifeZone,
 		"id":      genRuleID,
 		"version": updGenVer,
+	})
+	if err != nil || badDelGen1.HTTPStatus != http.StatusOK || (!badDelGen1.IsError && badDelGen1.RPCError == nil) {
+		return fmt.Errorf("delete_generate_rule without confirm_zone did not return expected MCP error: %+v err=%w", badDelGen1, err)
+	}
+	badDelGen2, err := cli.callTool(ctx, "delete_generate_rule", map[string]any{
+		"zone":         lifeZone,
+		"id":           genRuleID,
+		"confirm_zone": "other.mcp.test",
+		"version":      updGenVer,
+	})
+	if err != nil || badDelGen2.HTTPStatus != http.StatusOK || (!badDelGen2.IsError && badDelGen2.RPCError == nil) {
+		return fmt.Errorf("delete_generate_rule with wrong confirm_zone did not return expected MCP error: %+v err=%w", badDelGen2, err)
+	}
+
+	delGen, err := cli.callTool(ctx, "delete_generate_rule", map[string]any{
+		"zone":         lifeZone,
+		"id":           genRuleID,
+		"confirm_zone": lifeZone,
+		"version":      updGenVer,
 	})
 	if err != nil || delGen.IsError {
 		return fmt.Errorf("delete_generate_rule failed: %+v err=%w", delGen, err)
@@ -1231,7 +1251,7 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 					rObj, _ := tmpRes.Data["rule"].(map[string]any)
 					targetID, _ = rObj["id"].(string)
 				}
-				args = map[string]any{"zone": zoneA, "id": targetID}
+				args = map[string]any{"zone": zoneA, "id": targetID, "confirm_zone": zoneA}
 			case "preview_generate_rule":
 				args = map[string]any{"zone": zoneA, "qname": "mgen-1." + zoneA, "type": "A"}
 			case "list_dnssec_keys", "list_tsig_keys", "get_tls_status", "get_system_keys_status":

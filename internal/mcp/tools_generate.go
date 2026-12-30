@@ -944,6 +944,7 @@ func (s *Server) toolDeleteGenerateRule(r *request, args jsontext.Value) (any, e
 	}
 	rawZone := f.text("zone", maxNameText)
 	id := f.text("id", 64)
+	confirmZone, hasConfirm := f.optionalText("confirm_zone", maxNameText)
 	beforeView := len(f.findings)
 	rawView, hasView := f.optionalText("view", 63)
 	if hasView && len(f.findings) == beforeView && !store.ValidViewName(rawView) {
@@ -956,9 +957,6 @@ func (s *Server) toolDeleteGenerateRule(r *request, args jsontext.Value) (any, e
 	}
 	if err := f.done(); err != nil {
 		return nil, err
-	}
-	if !isMCPGenerateRuleID(id) {
-		return nil, notFound()
 	}
 
 	zone, _, err := s.findZone(r, rawZone, auth.Editor)
@@ -974,6 +972,13 @@ func (s *Server) toolDeleteGenerateRule(r *request, args jsontext.Value) (any, e
 	}
 	if err := allowed(r); err != nil {
 		return nil, err
+	}
+	confirm, cerr := dns.ParseName(confirmZone)
+	if !hasConfirm || confirmZone == "" || cerr != nil || confirm.IsRoot() || !confirm.Equal(zone) {
+		return nil, invalid("invalid_request", fieldFinding("confirm_zone", "Must match the exact zone name to confirm deletion."))
+	}
+	if !isMCPGenerateRuleID(id) {
+		return nil, notFound()
 	}
 	if rawView != "" {
 		if _, ok := s.Store.ViewInfo(zone, rawView); !ok {

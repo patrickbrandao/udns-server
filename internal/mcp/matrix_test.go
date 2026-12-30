@@ -524,7 +524,7 @@ func TestRoleMatrix(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			return map[string]any{"zone": zone, "id": id}
+			return map[string]any{"zone": zone, "id": id, "confirm_zone": zone}
 		case "preview_generate_rule":
 			return map[string]any{"zone": zone, "qname": "mgen-1", "type": "A"}
 		default:
