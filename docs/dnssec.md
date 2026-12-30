@@ -232,8 +232,45 @@ Use a time service, such as `chrony` or `systemd-timesyncd`, and let the server 
   without on-the-fly signing.
 - **Disabled records:** RRsets marked `disabled` are excluded from the signed zone, from the `NSEC`/`NSEC3` chain, and
   from `AXFR` transfers.
-- **Auto-PTR mutual exclusion:** Dynamic `Auto-PTR` synthesis is restricted to unsigned reverse zones (`in-addr.arpa` /
-  `ip6.arpa`). Enabling DNSSEC on a zone with `auto_ptr` enabled, or enabling `auto_ptr` on a signed zone, is refused.
+- **Dynamic `$GENERATE` and `Auto-PTR` hybrid signing (`D-0072`):** Static zones without active dynamic synthesis
+  remain 100% pre-signed (`NSEC3`/`NSEC`) with zero query-path private key retention. Zones that enable both DNSSEC and
+  at least one active `$GENERATE` rule (direct or paired) or `Auto-PTR` enter hybrid on-the-fly signing mode described
+  below.
+
+## On-the-fly DNSSEC signing and RFC 4470 Minimally Covering NSEC
+
+For DNSSEC-signed zones with active dynamic synthesis (`$GENERATE` or `Auto-PTR`, including large IPv4 blocks and
+IPv6 `/48`–`/64` prefixes), `udns-server` combines standard pre-signing for explicit records with on-the-fly signing and
+**Minimally Covering NSEC (RFC 4470 / White Lies)**:
+
+- **Hybrid scope:** Apex records (`SOA`, `NS`, `DNSKEY`), explicit overrides, and Record Group records remain
+  pre-signed. Dynamically synthesized positive responses (`PTR`, `A`, `AAAA`, etc.) and negative proofs are signed on
+  demand with every active CSK signing key, preserving seamless single-algorithm CSK rollovers and conservative
+  Algorithm Rollovers (RFC 6781, section 4.1.4) across all six supported algorithms (`8`, `10`, `13`, `14`, `15`, `16`).
+  Dynamic signatures use `inception = now - 1h` and `expiration = now + dynamic_sig_ttl` (default `6h`, configurable
+  from `1h` to `24h`).
+- **RFC 4470 negative proofs:**
+  - **`NXDOMAIN`:** Synthesizes and signs a minimally covering `NSEC` tightly bracketing the next closer name
+    (`owner = prev_canonical`, `next = next_canonical`, bitmap `RRSIG NSEC`) plus a minimal `NSEC` covering
+    `*.closest_encloser` when not already covered, preventing zone enumeration while satisfying strict validators
+    (`Unbound`, BIND `delv`).
+  - **`NODATA` and Empty Non-Terminals (RFC 8020):** Synthesizes and signs an `NSEC` at `qname` with
+    `next = \000.<qname>` (falling back to `next_canonical` at the 255-byte wire limit) and bitmap containing only the
+    existing types plus `RRSIG NSEC` (or `RRSIG NSEC` alone for ENTs).
+  - **Expanded wildcards:** Signs wildcard responses with the wildcard label count (RFC 4034, section 3.1.3) and emits
+    the minimal `NSEC` proving no closer match exists between the wildcard encloser and `qname`.
+- **Bounded 64-shard LRU cache:** Newly produced signatures and RFC 4470 proofs are stored in a lock-striped 64-shard
+  LRU cache (`dnssec.dynamic_cache_size`, default `16,384` entries, accounted in `udns_zone_memory_bytes`). Entries are
+  reused while strictly more than half of `dynamic_sig_ttl` remains and invalidated immediately on rule changes,
+  explicit overrides, or key rollovers.
+- **CPU protection (*water torture* rate limiter):** A dedicated token-bucket limiter enforces
+  `dnssec.dynamic_sign_rate` globally (default `2,000/s`) and `dnssec.dynamic_sign_rate_per_net` per client IPv4 `/24`
+  or IPv6 `/56` (default `50/s`), using a bounded LRU network table so distributed random-subdomain floods never leak
+  memory. Cache hits and pre-signed responses never consume signing quota.
+- **Algorithm guidance and memory hygiene (`D-0059`, `D-0064`):** `ECDSAP256SHA256` (`13`) or `ED25519` (`15`) is
+  recommended for dynamically signed zones due to RSA's significantly higher per-signature CPU cost. All in-memory
+  private keys held by the dynamic signer are explicitly zeroed via `Clear()` when DNSSEC is disabled, keys rotate out,
+  the last dynamic rule is removed, or the server shuts down.
 
 ## Importing and exporting DNSSEC private keys
 

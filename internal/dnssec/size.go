@@ -116,6 +116,9 @@ func ZoneMemoryBytes(z *dns.Zone) int64 {
 	case *Zone:
 		if att != nil {
 			total += att.Size().Memory()
+			if ds := att.DynamicSigner(); ds != nil {
+				total += ds.MemoryBytes()
+			}
 		}
 	case *PresignedZone:
 		if att != nil {

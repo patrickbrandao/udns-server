@@ -41,6 +41,9 @@ type StartOptions struct {
 	// Weighted holds optional pre-compiled weighted round-robin pools (F11, D-0057) whose
 	// individual candidate RRsets are pre-signed alongside the zone (specs/006).
 	Weighted []*dns.WeightedPool
+	// DynamicSigner attaches an optional on-the-fly signer for zones with dynamic synthesis
+	// ($GENERATE or Auto-PTR) under RFC 4470 (specs/023, D-0072).
+	DynamicSigner *DynamicSigner
 }
 
 // ApexSets returns the sets that a zone has at its own name because it is signed, to be given to
@@ -90,6 +93,26 @@ type Zone struct {
 	signatures signatureStore
 	// All the signatures are good from begins to ends, as they have them.
 	begins, ends uint32
+	// dynamic holds the optional on-the-fly RFC 4470 signer for hybrid dynamic zones (D-0072).
+	dynamic *DynamicSigner
+}
+
+// DynamicSigner returns the optional on-the-fly signer attached to z, or nil for static zones.
+func (z *Zone) DynamicSigner() *DynamicSigner {
+	if z == nil {
+		return nil
+	}
+	return z.dynamic
+}
+
+// WithDynamicSigner returns a shallow copy of z with ds attached (or cleared if nil).
+func (z *Zone) WithDynamicSigner(ds *DynamicSigner) *Zone {
+	if z == nil {
+		return nil
+	}
+	cp := *z
+	cp.dynamic = ds
+	return &cp
 }
 
 // Zone returns the zone that is signed.
@@ -272,7 +295,7 @@ func (s *Signing) Restart(zone *dns.Zone, c Config) (*Signing, error) {
 }
 
 func start(zone *dns.Zone, c Config, opts StartOptions, old *Zone, hash func(dns.Name) hash) (*Signing, error) {
-	z := &Zone{zone: zone, name: zone.Name().Lower()}
+	z := &Zone{zone: zone, name: zone.Name().Lower(), dynamic: opts.DynamicSigner}
 	for _, k := range c.Keys {
 		if slices.Contains(z.keys, k.public) {
 			return nil, ErrSameKey

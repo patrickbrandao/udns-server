@@ -25,14 +25,39 @@ const (
 	FormatTechnitium ImportFormat = "technitium"
 )
 
-var (
-	ErrIncludeForbidden = errors.New("$INCLUDE directive is forbidden for security")
-	ErrUnknownFormat    = errors.New("unsupported zone import format")
+const (
+	// ImportGenerateDynamic imports BIND $GENERATE directives as dynamic rules without expanding (default).
+	ImportGenerateDynamic = "dynamic"
+	// ImportGenerateExpand expands BIND $GENERATE directives into static RRsets up to MaxExpand.
+	ImportGenerateExpand = "expand"
 )
+
+var (
+	ErrIncludeForbidden      = errors.New("$INCLUDE directive is forbidden for security")
+	ErrUnknownFormat         = errors.New("unsupported zone import format")
+	ErrInvalidGenerateOption = errors.New("invalid generate_mode option (expected dynamic or expand)")
+)
+
+// ImportOptions controls zone import behavior, including BIND $GENERATE handling (specs/023).
+type ImportOptions struct {
+	Format       ImportFormat
+	GenerateMode string // "dynamic" (default) | "expand"
+	MaxExpand    int    // maximum total records expanded in "expand" mode (default 4096)
+}
 
 // ImportedRRset is one RRset extracted by ImportZone, together with optional metadata.
 type ImportedRRset struct {
 	RRset    RRset
+	Disabled bool
+	Comment  string
+}
+
+// ImportedGenerateRule is a BIND $GENERATE directive extracted in dynamic import mode.
+type ImportedGenerateRule struct {
+	Line     int
+	Raw      string
+	Origin   Name
+	Spec     GenerateRuleSpec
 	Disabled bool
 	Comment  string
 }
@@ -47,19 +72,43 @@ type ImportWarning struct {
 
 // ImportResult is the output of ImportZone (used for both dry_run preview and actual apply).
 type ImportResult struct {
-	Format   ImportFormat
-	RRsets   []ImportedRRset
-	Warnings []ImportWarning
-	Skipped  int
+	Format        ImportFormat
+	RRsets        []ImportedRRset
+	GenerateRules []ImportedGenerateRule
+	Warnings      []ImportWarning
+	Skipped       int
 }
 
 // ImportZone parses zone data in BIND RFC 1035 or native cloud JSON formats (AWS Route 53,
 // Cloudflare, Google Cloud DNS, Azure DNS, Technitium), auto-detecting the format when
-// format is "" or FormatAuto (D-0055).
+// format is "" or FormatAuto (D-0055). BIND $GENERATE directives default to dynamic mode.
 func ImportZone(origin Name, data []byte, format ImportFormat) (*ImportResult, error) {
+	return ImportZoneWithOptions(origin, data, ImportOptions{
+		Format:       format,
+		GenerateMode: ImportGenerateDynamic,
+		MaxExpand:    DefaultGenerateMaxExpand,
+	})
+}
+
+// ImportZoneWithOptions parses zone data with explicit import options (including BIND $GENERATE
+// dynamic vs expand mode, specs/023 section 4.B).
+func ImportZoneWithOptions(origin Name, data []byte, opts ImportOptions) (*ImportResult, error) {
+	format := opts.Format
 	if format == "" {
 		format = FormatAuto
 	}
+	genMode := opts.GenerateMode
+	if genMode == "" {
+		genMode = ImportGenerateDynamic
+	}
+	if genMode != ImportGenerateDynamic && genMode != ImportGenerateExpand {
+		return nil, ErrInvalidGenerateOption
+	}
+	maxExpand := opts.MaxExpand
+	if maxExpand <= 0 {
+		maxExpand = DefaultGenerateMaxExpand
+	}
+
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 {
 		return &ImportResult{Format: format}, nil
@@ -69,7 +118,7 @@ func ImportZone(origin Name, data []byte, format ImportFormat) (*ImportResult, e
 	}
 	switch format {
 	case FormatBIND:
-		return importBIND(origin, trimmed)
+		return importBIND(origin, trimmed, genMode, maxExpand)
 	case FormatRoute53:
 		return importRoute53(origin, trimmed)
 	case FormatCloudflare:
@@ -135,11 +184,12 @@ type rrsetKey struct {
 }
 
 type rrsetAccumulator struct {
-	origin   Name
-	order    []rrsetKey
-	byKey    map[rrsetKey]*accEntry
-	warnings []ImportWarning
-	skipped  int
+	origin        Name
+	order         []rrsetKey
+	byKey         map[rrsetKey]*accEntry
+	generateRules []ImportedGenerateRule
+	warnings      []ImportWarning
+	skipped       int
 }
 
 type accEntry struct {
@@ -244,8 +294,44 @@ func (a *rrsetAccumulator) addTextWithOrigin(line int, owner, rdataOrigin Name, 
 	return nil
 }
 
+func (a *rrsetAccumulator) addWireRRset(rr RRset, disabled bool, comment string) {
+	k := rrsetKey{owner: rr.Name.Lower().String(), typ: rr.Type}
+	ent, ok := a.byKey[k]
+	if !ok {
+		ent = &accEntry{
+			name:     rr.Name,
+			typ:      rr.Type,
+			ttl:      rr.TTL,
+			seen:     make(map[string]struct{}, len(rr.data)),
+			disabled: disabled,
+			comment:  comment,
+		}
+		a.byKey[k] = ent
+		a.order = append(a.order, k)
+	} else {
+		if comment != "" && ent.comment == "" {
+			ent.comment = comment
+		}
+		if !disabled {
+			ent.disabled = false
+		}
+	}
+	for _, wire := range rr.data {
+		canon := string(AppendCanonicalData(nil, rr.Type, wire))
+		if _, dup := ent.seen[canon]; !dup {
+			ent.seen[canon] = struct{}{}
+			ent.records = append(ent.records, wire)
+		}
+	}
+}
+
 func (a *rrsetAccumulator) finish(format ImportFormat) (*ImportResult, error) {
-	out := &ImportResult{Format: format, Warnings: a.warnings, Skipped: a.skipped}
+	out := &ImportResult{
+		Format:        format,
+		GenerateRules: a.generateRules,
+		Warnings:      a.warnings,
+		Skipped:       a.skipped,
+	}
 	for _, k := range a.order {
 		ent := a.byKey[k]
 		if (ent.typ == TypeSOA || ent.typ == TypeCNAME || ent.typ == TypeDNAME) && len(ent.records) > 1 {
@@ -266,11 +352,13 @@ func (a *rrsetAccumulator) finish(format ImportFormat) (*ImportResult, error) {
 
 // --- BIND Zone File (RFC 1035) ---
 
-func importBIND(zoneOrigin Name, data []byte) (*ImportResult, error) {
+func importBIND(zoneOrigin Name, data []byte, genMode string, maxExpand int) (*ImportResult, error) {
 	acc := newAcc(zoneOrigin)
 	origin := zoneOrigin
 	defaultTTL := uint32(3600)
+	hasDefaultTTL := false
 	lastOwner := zoneOrigin
+	expandedTotal := 0
 
 	lines := joinBINDLines(string(data))
 	for _, bl := range lines {
@@ -302,6 +390,42 @@ func importBIND(zoneOrigin Name, data []byte) (*ImportResult, error) {
 					return nil, fmt.Errorf("line %d: invalid $TTL: %w", bl.line, err)
 				}
 				defaultTTL = ttl
+				hasDefaultTTL = true
+				continue
+			case "$GENERATE":
+				spec, err := parseGenerateDirectiveWithDefault(text, origin, defaultTTL, hasDefaultTTL)
+				if err != nil {
+					return nil, fmt.Errorf("line %d: invalid $GENERATE: %w", bl.line, err)
+				}
+				spec = normalizeGenerateOrigin(spec, origin, zoneOrigin)
+				compiled, err := CompileGenerateRule(zoneOrigin, spec)
+				if err != nil {
+					return nil, fmt.Errorf("line %d: invalid $GENERATE: %w", bl.line, err)
+				}
+				disabled, comment := parseBINDCommentMeta(bl.comment)
+				if genMode == ImportGenerateExpand {
+					remaining := maxExpand - expandedTotal
+					if remaining <= 0 {
+						return nil, fmt.Errorf("line %d: %w", bl.line, ErrGenerateExpandLimit)
+					}
+					sets, err := compiled.Expand(remaining, nil)
+					if err != nil {
+						return nil, fmt.Errorf("line %d: %w", bl.line, err)
+					}
+					for _, rr := range sets {
+						expandedTotal += rr.Len()
+						acc.addWireRRset(rr, disabled, comment)
+					}
+					continue
+				}
+				acc.generateRules = append(acc.generateRules, ImportedGenerateRule{
+					Line:     bl.line,
+					Raw:      strings.TrimSpace(text),
+					Origin:   origin,
+					Spec:     compiled.Spec(),
+					Disabled: disabled,
+					Comment:  comment,
+				})
 				continue
 			default:
 				acc.warnings = append(acc.warnings, ImportWarning{

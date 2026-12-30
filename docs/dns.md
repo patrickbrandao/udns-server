@@ -714,9 +714,10 @@ at random needs a container of 384 MB with NSEC3, or 640 MB to change its key to
   DNSSEC signer over the full signed zone before signing `ZONEMD` last).
 - **Weighted Round Robin:** Setting positive `weights` on an `A` or `AAAA` RRset compiles a weighted candidate
   pool (and pre-signs every candidate when DNSSEC is active). Each query picks one candidate proportionally to its weight.
-- **Auto-PTR:** On unsigned reverse zones (`in-addr.arpa` / `ip6.arpa`), enabling `auto_ptr` dynamically synthesizes PTR
+- **Auto-PTR:** On reverse zones (`in-addr.arpa` / `ip6.arpa`), enabling `auto_ptr` dynamically synthesizes PTR
   answers from the queried address when no static record exists, returns authoritative `NODATA` for non-`PTR` queries and
-  RFC 8020 empty non-terminals, and expands IPv6 addresses to 8 full 4-hex-digit groups.
+  RFC 8020 empty non-terminals, and expands IPv6 addresses to 8 full 4-hex-digit groups. On DNSSEC-signed zones, dynamic
+  answers and negative proofs are signed on the fly with RFC 4470 Minimally Covering NSEC (`D-0072`).
 - **Zone Alias and Zone Template:** Setting `alias_of` mirrors another active (`disabled: false`) `primary` zone's
   records rewritten to the alias zone's origin while preserving the alias zone's apex `SOA`/`NS`. Setting `template`
   inherits default records from another active `primary` zone unless overridden locally; local records also take
@@ -795,3 +796,43 @@ Composition rules:
 - **Dependent-zone isolation:** If placeholder expansion or owner resolution fails on a specific linked zone (for
   example, an expanded owner exceeding 255 wire bytes or a `TXT` string exceeding 255 bytes), only that RRset is
   omitted on that zone with a `group_record_invalid` warning without breaking the zone or blocking group edits.
+
+## Dynamic `$GENERATE` rules and forward/reverse pairing
+
+Primary zones (and named views) support up to `128` pre-compiled dynamic **`$GENERATE`** rules that synthesize
+records on the DNS query hot path in $O(1)$ time without materializing large ranges into SQLite or zone memory
+(`specs/023`, `D-0072`).
+
+### Modes and syntax
+
+- **BIND range mode (`mode: "range"`):** Accepts standard BIND syntax
+  `$GENERATE start-stop[/step] lhs [ttl] [class] type rhs` (optional `IN` class, optional numeric or BIND-suffixed TTL
+  such as `1h`/`30m`, editable record types excluding `SOA` and server-managed DNSSEC types). Supports `$`, `$$`
+  (literal `$`), and `${offset,width,base}` with signed `offset`, zero-padded `width` (`0..32`), and bases `d` (decimal),
+  `o` (octal), `x`/`X` (lowercase/uppercase hex), and `n`/`N` (dot-separated reverse IPv6 nibbles, e.g. `0x12ab` with
+  width `4` -> `b.a.2.1` and width `8` -> `b.a.2.1.0.0.0.0`).
+- **CIDR block mode (`mode: "cidr"`):** Covers arbitrary IPv4 (such as `/22`, `/16`) and IPv6 (such as `/48`, `/64`)
+  prefixes for `PTR`, `A`, and `AAAA` synthesis using hostname templates with `{ip-dash}`, `{ip}`, `{ip-dot}`,
+  `{ip-hex}`, `{oct1}`..`{oct4}`, and a configurable `separator` (default `-`).
+- **Empty Non-Terminals (RFC 8020):** Any valid intermediate ancestor between the zone apex and generated leaf owners
+  (both in `in-addr.arpa`/`ip6.arpa` nibble trees and multi-label forward templates) is recognized in $O(1)$ and
+  answered with authoritative `NOERROR/NODATA` rather than `NXDOMAIN`.
+
+### Bidirectional pairing (`linked_pair`) and explicit precedence
+
+- **Automatic FCrDNS pairing:** A `PTR` rule in a reverse zone with `linked_pair: true` compiles a paired `A` (IPv4) or
+  `AAAA` (IPv6) synthesizer on the linked forward zone, and an `A`/`AAAA` rule in a forward zone compiles a paired `PTR`
+  synthesizer on the linked reverse zone. Templates whose inverse mapping cannot be extracted uniquely in $O(1)$
+  (such as adjacent variable-width placeholders `${0,0,d}${0,0,d}` or CIDR templates omitting variable prefix octets)
+  are allowed when `linked_pair: false` and refused when `linked_pair: true`.
+- **Strict precedence without duplication:** Explicit records in the zone/view (including records inherited from Record
+  Groups) always take precedence over `$GENERATE` rules (`override_mode: "rrtype"` by default, where an explicit `CNAME`
+  suppresses all synthetic types and an explicit RRset suppresses the same synthetic type; or `override_mode: "owner"`,
+  where any explicit record suppresses all synthesis at that owner). With `suppress_paired_override: true` (default),
+  creating an explicit override on one side automatically suppresses the orphaned paired synthetic record on the
+  complementary zone.
+- **BIND import and export:** `ImportZone` recognizes `$GENERATE` (honoring active `$ORIGIN` and `$TTL`). By default
+  (`generate_mode: "dynamic"`), directives are imported as dynamic rules without expanding records; `generate_mode:
+  "expand"` materializes bounded ranges up to `max_expand` (default `4096`). BIND export emits native `$GENERATE`
+  directives for `range` rules and structured comments (plus an equivalent directive when representable as a single-octet
+  IPv4 range) for `cidr` rules.
