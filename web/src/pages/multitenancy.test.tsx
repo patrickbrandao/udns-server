@@ -18,12 +18,12 @@ describe("F19 multi-tenancy, granular permissions, and view isolation", () => {
 
     // All three F19 sections are present.
     expect(
-      screen.getByRole("heading", { level: 2, name: "Zone & view permissions" }),
+      await screen.findByRole("heading", { level: 2, name: "Zone & view permissions" }),
     ).toBeDefined();
     expect(
-      screen.getByRole("heading", { level: 2, name: "Record group permissions" }),
+      await screen.findByRole("heading", { level: 2, name: "Record group permissions" }),
     ).toBeDefined();
-    expect(screen.getByRole("heading", { level: 2, name: "Tenants" })).toBeDefined();
+    expect(await screen.findByRole("heading", { level: 2, name: "Tenants" })).toBeDefined();
 
     // Expand example.net in the zone & view matrix.
     await user.click(await button("Configure example.net"));
@@ -61,13 +61,16 @@ describe("F19 multi-tenancy, granular permissions, and view isolation", () => {
     ]);
 
     // Update record group permission role & add tenant membership.
-    await user.selectOptions(screen.getByLabelText("Role in record group std-site-01"), "editor");
+    await user.selectOptions(
+      await screen.findByLabelText("Role in record group std-site-01"),
+      "editor",
+    );
     expect(
       await screen.findByText(/editor is now editor in record group std-site-01\./),
     ).toBeDefined();
 
-    await user.selectOptions(screen.getByLabelText("Add to tenant"), "acme");
-    await user.selectOptions(screen.getByLabelText("Tenant role"), "tenant_editor");
+    await user.selectOptions(await screen.findByLabelText("Add to tenant"), "acme");
+    await user.selectOptions(await screen.findByLabelText("Tenant role"), "tenant_editor");
     await user.click(await button("Add to tenant"));
     expect(await screen.findByText(/editor added to tenant/)).toBeDefined();
 
@@ -77,7 +80,7 @@ describe("F19 multi-tenancy, granular permissions, and view isolation", () => {
   it("manages tenants as Global Admin including quotas, allowed suffixes, members, and 409 tenant_in_use force delete", async () => {
     const { user, container } = await renderAs("admin", "/tenants");
     await screen.findByRole("heading", { level: 1, name: "Tenants" });
-    expect(screen.getByRole("link", { name: "acme" })).toBeDefined();
+    expect(await screen.findByRole("link", { name: "acme" })).toBeDefined();
     expect(await seriousViolations(container)).toEqual([]);
 
     // Create a new tenant with quotas and allowed suffixes.
@@ -92,12 +95,12 @@ describe("F19 multi-tenancy, granular permissions, and view isolation", () => {
     await user.click(dialog.getByRole("button", { name: "Create tenant" }));
 
     await screen.findByRole("heading", { level: 1, name: "Tenant delta" });
-    expect(screen.getByText("Delta Hosting")).toBeDefined();
-    expect(screen.getAllByText("delta.example").length).toBeGreaterThan(0);
+    expect(await screen.findByText("Delta Hosting")).toBeDefined();
+    expect((await screen.findAllByText("delta.example")).length).toBeGreaterThan(0);
 
     // Add an existing account as a member.
-    await paste(user, screen.getByLabelText("Add existing account"), "viewer");
-    await user.selectOptions(screen.getByLabelText("Tenant role"), "tenant_admin");
+    await paste(user, await screen.findByLabelText("Add existing account"), "viewer");
+    await user.selectOptions(await screen.findByLabelText("Tenant role"), "tenant_admin");
     await user.click(await button("Add tenant member"));
     expect(await screen.findByText(/viewer is now tenant_admin in tenant/)).toBeDefined();
     expect(await seriousViolations(container)).toEqual([]);
@@ -112,6 +115,7 @@ describe("F19 multi-tenancy, granular permissions, and view isolation", () => {
     await user.click(delDialog.getByLabelText("Force remove members and delete"));
     await user.click(delDialog.getByRole("button", { name: "Delete tenant" }));
     await screen.findByRole("heading", { level: 1, name: "Tenants" });
+    await screen.findByRole("link", { name: "acme" });
     expect(screen.queryByRole("link", { name: "delta" })).toBeNull();
   });
 
@@ -119,6 +123,7 @@ describe("F19 multi-tenancy, granular permissions, and view isolation", () => {
     // 1. tenant_admin sees Tenants nav, manages existing members & member permissions, NEVER sees Add member or tenant settings/delete.
     const adminView = await renderAs("acme-admin", "/tenants/acme");
     await screen.findByRole("heading", { level: 1, name: "Tenant acme" });
+    expect(await screen.findByText("acme-viewer")).toBeDefined();
     expect(screen.getByRole("link", { name: "Tenants" })).toBeDefined();
     expect(screen.queryByRole("link", { name: "Accounts" })).toBeNull();
     expect(screen.queryByLabelText("Add existing account")).toBeNull();
@@ -127,18 +132,17 @@ describe("F19 multi-tenancy, granular permissions, and view isolation", () => {
     expect(screen.queryByRole("button", { name: "Delete tenant…" })).toBeNull();
 
     // Sees acme-viewer, changes role to tenant_editor, and opens member Permissions dialog.
-    expect(await screen.findByText("acme-viewer")).toBeDefined();
     await adminView.user.selectOptions(
-      screen.getByLabelText("Role for acme-viewer"),
+      await screen.findByLabelText("Role for acme-viewer"),
       "tenant_editor",
     );
     expect(await screen.findByText(/acme-viewer is now tenant_editor in tenant/)).toBeDefined();
 
     await adminView.user.click(await button("Permissions for acme-viewer"));
     const permDialog = await inDialog();
-    expect(permDialog.getByText("Zone & view permissions")).toBeDefined();
+    expect(await permDialog.findByText("Zone & view permissions")).toBeDefined();
     await adminView.user.selectOptions(
-      permDialog.getByLabelText("Give access to the zone"),
+      await permDialog.findByLabelText("Give access to the zone"),
       "tenant-001.example.net",
     );
     await adminView.user.click(permDialog.getByRole("button", { name: "Give access" }));
@@ -158,6 +162,7 @@ describe("F19 multi-tenancy, granular permissions, and view isolation", () => {
     });
     const viewerView = await renderAs("acme-viewer", "/tenants/acme");
     await screen.findByRole("heading", { level: 1, name: "Tenant acme" });
+    await screen.findByText("Allowed zone suffixes");
     expect(screen.queryByRole("heading", { level: 2, name: "Members" })).toBeNull();
     expect(memberCalls).toEqual([]);
     expect(await seriousViolations(viewerView.container)).toEqual([]);
@@ -175,7 +180,7 @@ describe("F19 multi-tenancy, granular permissions, and view isolation", () => {
     await screen.findByRole("heading", { level: 1, name: "New zone" });
 
     // Tenant dropdown pre-selects acme.
-    expect(screen.getByLabelText<HTMLSelectElement>("Tenant").value).toBe("acme");
+    expect((await screen.findByLabelText<HTMLSelectElement>("Tenant")).value).toBe("acme");
 
     // Forbidden suffix fails with zone_suffix_forbidden.
     await paste(user, screen.getByLabelText("Zone name"), "forbidden.other.org");
@@ -380,9 +385,13 @@ describe("F19 multi-tenancy, granular permissions, and view isolation", () => {
     // 2. group_admin role on mail-common: CAN open Settings and save metadata, NO Tenant assignment.
     const gaSettings = await renderAs("editor", "/record-groups/mail-common/settings");
     await screen.findByRole("heading", { level: 1, name: "mail-common Settings" });
-    expect(screen.getByRole("button", { name: "Delete record group…" })).toBeDefined();
+    expect(await screen.findByRole("button", { name: "Delete record group…" })).toBeDefined();
     expect(screen.queryByRole("heading", { level: 2, name: "Tenant assignment" })).toBeNull();
-    await paste(gaSettings.user, screen.getByLabelText("Description"), " updated by group_admin");
+    await paste(
+      gaSettings.user,
+      await screen.findByLabelText("Description"),
+      " updated by group_admin",
+    );
     await gaSettings.user.click(await button("Save settings"));
     expect(await screen.findByText("Record group settings saved.")).toBeDefined();
     expect(await seriousViolations(gaSettings.container)).toEqual([]);
@@ -503,13 +512,15 @@ describe("F19 multi-tenancy, granular permissions, and view isolation", () => {
     await screen.findByRole("heading", { level: 1, name: "Tenant corp_west" });
 
     // Add viewer and open Permissions dialog on an empty tenant (0 zones, 0 groups) -> no free text fields.
-    await paste(user, screen.getByLabelText("Add existing account"), "viewer");
+    await paste(user, await screen.findByLabelText("Add existing account"), "viewer");
     await user.click(await button("Add tenant member"));
     await screen.findByText(/viewer is now tenant_viewer in tenant/);
     await user.click(await button("Permissions for viewer"));
     const permDialog = await inDialog();
-    expect(permDialog.getByText("No zones are assigned to this tenant yet.")).toBeDefined();
-    expect(permDialog.getByText("No record groups are assigned to this tenant yet.")).toBeDefined();
+    expect(await permDialog.findByText("No zones are assigned to this tenant yet.")).toBeDefined();
+    expect(
+      await permDialog.findByText("No record groups are assigned to this tenant yet."),
+    ).toBeDefined();
     expect(permDialog.queryByLabelText("Give access to the zone")).toBeNull();
     expect(permDialog.queryByLabelText("Record group")).toBeNull();
   });

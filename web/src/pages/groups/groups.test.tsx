@@ -177,8 +177,8 @@ describe("record group detail tabs", () => {
     expect(await screen.findByRole("link", { name: "shop.example.com" })).toBeDefined();
     expect(screen.queryByRole("link", { name: "tenant-001.example.net" })).toBeNull();
     expect(screen.queryByText(/in zones you cannot see/)).toBeNull();
-    expect(screen.getByRole("button", { name: "Attach to zones" })).toBeDefined();
-    expect(screen.getByRole("button", { name: "Detach shop.example.com" })).toBeDefined();
+    expect(await screen.findByRole("button", { name: "Attach to zones" })).toBeDefined();
+    expect(await screen.findByRole("button", { name: "Detach shop.example.com" })).toBeDefined();
     expect(await seriousViolations(edZones.container)).toEqual([]);
     edZones.unmount();
 
@@ -205,7 +205,7 @@ describe("record group detail tabs", () => {
     await user.click(await button("Attach to zones"));
     let dialog = await inDialog("Attach record group to zones");
     await paste(user, dialog.getByLabelText("Filter zones"), "shop.example.com");
-    await user.click(dialog.getByLabelText(/shop\.example\.com/));
+    await user.click(await dialog.findByLabelText(/shop\.example\.com/));
     await user.click(dialog.getByRole("button", { name: "Attach to zone" }));
     expect(await dialog.findByText(/already attached/i)).toBeDefined();
 
@@ -213,8 +213,8 @@ describe("record group detail tabs", () => {
     await user.click(dialog.getByLabelText(/shop\.example\.com/));
     await user.clear(dialog.getByLabelText("Filter zones"));
     await paste(user, dialog.getByLabelText("Filter zones"), "example.");
-    await user.click(dialog.getByLabelText("example.net"));
-    await user.click(dialog.getByLabelText("example.org"));
+    await user.click(await dialog.findByLabelText("example.net"));
+    await user.click(await dialog.findByLabelText("example.org"));
     await paste(user, dialog.getByLabelText("Position (optional, 0–31)"), "0");
     await user.click(dialog.getByRole("button", { name: "Attach to 2 zones" }));
     expect(await screen.findByText("Attached record group to 2 targets.")).toBeDefined();
@@ -223,7 +223,7 @@ describe("record group detail tabs", () => {
     expect(await seriousViolations(container)).toEqual([]);
 
     // Bulk select shop.example.com and detach with materialize=true.
-    await user.click(screen.getByLabelText("Select shop.example.com"));
+    await user.click(await screen.findByLabelText("Select shop.example.com"));
     await user.click(await button("Detach selected"));
     dialog = await inDialog("Detach record group");
     await user.click(dialog.getByLabelText("Materialize records into target zones"));
@@ -276,7 +276,7 @@ describe("record group detail tabs", () => {
     expect(await seriousViolations(container)).toEqual([]);
 
     // Trigger 412 conflict while editing description.
-    const descField = screen.getByLabelText("Description");
+    const descField = await screen.findByLabelText("Description");
     await user.clear(descField);
     await paste(user, descField, "My updated description");
     const current = await api.getRecordGroup("std-site-01", new AbortController().signal);
@@ -388,7 +388,7 @@ describe("zone and views record group integration", () => {
     expect(await screen.findByRole("link", { name: "std-site-01" })).toBeDefined();
 
     // Add mail-common, move it up to position 0, and save.
-    await user.selectOptions(screen.getByLabelText("Add record group"), "mail-common");
+    await user.selectOptions(await screen.findByLabelText("Add record group"), "mail-common");
     await user.click(await button("Add group"));
     await user.click(await button("Move up mail-common"));
     await user.click(await button("Save record groups"));
@@ -414,9 +414,9 @@ describe("zone and views record group integration", () => {
 
     await user.click(await button("Edit view internal"));
     const dialog = await inDialog("Edit view internal");
-    await user.selectOptions(dialog.getByLabelText("Add record group"), "std-site-01");
+    await user.selectOptions(await dialog.findByLabelText("Add record group"), "std-site-01");
     await user.click(dialog.getByRole("button", { name: "Add group" }));
-    await user.selectOptions(dialog.getByLabelText("Add record group"), "mail-common");
+    await user.selectOptions(await dialog.findByLabelText("Add record group"), "mail-common");
     await user.click(dialog.getByRole("button", { name: "Add group" }));
     await user.click(dialog.getByRole("button", { name: "Move up view group mail-common" }));
     await user.click(dialog.getByRole("button", { name: "Save view" }));
@@ -425,7 +425,7 @@ describe("zone and views record group integration", () => {
     const savedView = await api.getView("example.net", "internal", new AbortController().signal);
     expect(savedView.record_groups).toEqual(["mail-common", "std-site-01"]);
     expect(await screen.findByRole("link", { name: "mail-common" })).toBeDefined();
-    expect(screen.getByRole("link", { name: "std-site-01" })).toBeDefined();
+    expect(await screen.findByRole("link", { name: "std-site-01" })).toBeDefined();
     expect(await seriousViolations(container)).toEqual([]);
   });
 
@@ -514,7 +514,7 @@ describe("zone and views record group integration", () => {
     const { user, container } = await renderAs("editor", "/zones/example.net?view=internal");
     await screen.findByRole("table", { name: "Record sets" });
     // Default-view records (e.g., www AAAA on example.net) show Default view badge and Override locally (NO Edit/Delete/Select).
-    expect(screen.getAllByText("Default view").length).toBeGreaterThan(0);
+    expect((await screen.findAllByText("Default view")).length).toBeGreaterThan(0);
     expect(screen.queryByRole("button", { name: "Edit www AAAA" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Delete www AAAA" })).toBeNull();
     expect(screen.queryByRole("checkbox", { name: "Select www AAAA" })).toBeNull();
@@ -640,7 +640,7 @@ describe("zone and views record group integration", () => {
     expect(await screen.findByRole("link", { name: "std-site-01" })).toBeDefined();
 
     // Dirtying the record group order disables Detach… with an explanation.
-    await user.selectOptions(screen.getByLabelText("Add record group"), "mail-common");
+    await user.selectOptions(await screen.findByLabelText("Add record group"), "mail-common");
     await user.click(await button("Add group"));
     const detachBtn = screen.getByRole("button", { name: "Detach std-site-01" });
     expect((detachBtn as HTMLButtonElement).disabled).toBe(true);
@@ -694,7 +694,7 @@ describe("zone and views record group integration", () => {
     // 2. GroupSettingsPage dirty metadata blocks navigation until confirmed.
     const settings = await renderAs("admin", "/record-groups/std-site-01/settings");
     await screen.findByRole("heading", { level: 1, name: "std-site-01 Settings" });
-    await paste(settings.user, screen.getByLabelText("Description"), " unsaved edit");
+    await paste(settings.user, await screen.findByLabelText("Description"), " unsaved edit");
     await settings.user.click(screen.getByRole("link", { name: "Records" }));
     const confirmSettings = await inDialog("Discard what was not saved?");
     await settings.user.click(confirmSettings.getByRole("button", { name: "Keep editing" }));
