@@ -384,17 +384,43 @@ func mcpGenerateWriteProblem(err error, usedDirective bool) error {
 	if errors.Is(err, store.ErrZoneReadOnly) {
 		return newProblem("zone_read_only", "This zone is read-only and cannot be edited directly.")
 	}
+	_, isDataErr := errors.AsType[*dns.DataError](err)
+	_, isRecordErr := errors.AsType[*dns.RecordError](err)
+	_, isDupErr := errors.AsType[*dns.DuplicateError](err)
 	field := "directive"
 	switch {
 	case errors.Is(err, dns.ErrGenerateRange):
 		if !usedDirective {
 			field = "start"
 		}
-	case errors.Is(err, dns.ErrGenerateModifier), errors.Is(err, dns.ErrGenerateOutsideZone):
+	case isDataErr, isRecordErr, isDupErr,
+		errors.Is(err, dns.ErrData),
+		errors.Is(err, dns.ErrUnknownData),
+		errors.Is(err, dns.ErrRRsetEmpty),
+		errors.Is(err, dns.ErrRRsetLen),
+		errors.Is(err, dns.ErrRRsetSingle),
+		errors.Is(err, dns.ErrGenerateExpandLimit),
+		errors.Is(err, dns.ErrGenerateSyntax),
+		errors.Is(err, dns.ErrTTL),
+		errors.Is(err, dns.ErrClass):
+		if !usedDirective {
+			field = "rhs"
+		}
+	case errors.Is(err, dns.ErrGenerateModifier),
+		errors.Is(err, dns.ErrGenerateOutsideZone),
+		errors.Is(err, dns.ErrOutOfZone),
+		errors.Is(err, dns.ErrNameEmpty),
+		errors.Is(err, dns.ErrNameTooLong),
+		errors.Is(err, dns.ErrLabelTooLong),
+		errors.Is(err, dns.ErrLabelEmpty),
+		errors.Is(err, dns.ErrNameChar),
+		errors.Is(err, dns.ErrNameEscape):
 		if !usedDirective {
 			field = "lhs"
 		}
-	case errors.Is(err, dns.ErrGenerateType):
+	case errors.Is(err, dns.ErrGenerateType),
+		errors.Is(err, dns.ErrType),
+		errors.Is(err, dns.ErrRRsetType):
 		if !usedDirective {
 			field = "type"
 		}
@@ -406,10 +432,6 @@ func mcpGenerateWriteProblem(err error, usedDirective bool) error {
 		field = "linked_pair"
 	case errors.Is(err, dns.ErrGenerateLinkedZone):
 		field = "linked_zone"
-	case errors.Is(err, dns.ErrGenerateSyntax), errors.Is(err, dns.ErrTTL), errors.Is(err, dns.ErrClass):
-		if !usedDirective {
-			field = "rhs"
-		}
 	case errors.Is(err, store.ErrInvalidInput):
 		field = "comment"
 	case errors.Is(err, store.ErrViewData):

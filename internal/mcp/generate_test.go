@@ -414,3 +414,107 @@ func TestMCPGeneratePermissionsViewsAntiOracleAndImportExport(t *testing.T) {
 		t.Fatalf("M-3 expected generate_xfr_expand_limit (0 records) in MCP dry_run: %s", dryZero.text)
 	}
 }
+
+func TestMCPGenerateBoundaryValidationErrorsReturnInvalidRequest(t *testing.T) {
+	x := newTester(t)
+	x.addZone("example.com")
+	adminTok, _, _ := x.createToken("admin", auth.NewToken{
+		Name:  "adm",
+		Scope: auth.Scope{Role: auth.Administrator, AllZones: true},
+	})
+
+	// Seed one valid rule so update_generate_rule can be tested too.
+	seed := x.callTool(adminTok, "create_generate_rule", map[string]any{
+		"zone":      "example.com",
+		"directive": "$GENERATE 1-10 ok-$ 300 IN A 192.0.2.$",
+	})
+	if seed.isError {
+		t.Fatalf("seed create_generate_rule failed: %s", seed.text)
+	}
+	ruleMap, _ := seed.data["rule"].(map[string]any)
+	ruleID, _ := ruleMap["id"].(string)
+	ruleVer, _ := ruleMap["version"].(string)
+
+	longLabel := strings.Repeat("a", 63) + "-$"
+	cases := []struct {
+		name      string
+		fields    map[string]any
+		wantField string
+	}{
+		{
+			name:      "directive boundary RDATA invalid IPv4 octet (i=2000)",
+			fields:    map[string]any{"directive": "$GENERATE 1-2000 dyn-$ 300 IN A 192.0.2.$"},
+			wantField: "directive",
+		},
+		{
+			name: "structured boundary RDATA invalid IPv4 octet (i=2000)",
+			fields: map[string]any{
+				"mode": "range", "start": 1, "stop": 2000, "step": 1,
+				"lhs": "dyn-$", "ttl": 300, "type": "A", "rhs": "192.0.2.$",
+			},
+			wantField: "rhs",
+		},
+		{
+			name:      "directive boundary LHS label > 63 bytes",
+			fields:    map[string]any{"directive": "$GENERATE 1-2 " + longLabel + " 300 IN A 192.0.2.$"},
+			wantField: "directive",
+		},
+		{
+			name: "structured boundary LHS label > 63 bytes",
+			fields: map[string]any{
+				"mode": "range", "start": 1, "stop": 2, "step": 1,
+				"lhs": longLabel, "ttl": 300, "type": "A", "rhs": "192.0.2.$",
+			},
+			wantField: "lhs",
+		},
+	}
+
+	cloneWith := func(base, extra map[string]any) map[string]any {
+		out := make(map[string]any, len(base)+len(extra))
+		for k, v := range base {
+			out[k] = v
+		}
+		for k, v := range extra {
+			out[k] = v
+		}
+		return out
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. create_generate_rule (real).
+			res := x.callTool(adminTok, "create_generate_rule", cloneWith(tc.fields, map[string]any{"zone": "example.com"}))
+			if !res.isError || res.errCode != "invalid_request" {
+				t.Errorf("create_generate_rule = (%v, %q), want invalid_request (text=%s)", res.isError, res.errCode, res.text)
+			}
+			if !strings.Contains(res.text, `"field":"`+tc.wantField+`"`) {
+				t.Errorf("create_generate_rule missing field %q: %s", tc.wantField, res.text)
+			}
+
+			// 2. create_generate_rule (dry_run=true).
+			dry := x.callTool(adminTok, "create_generate_rule", cloneWith(tc.fields, map[string]any{"zone": "example.com", "dry_run": true}))
+			if !dry.isError || dry.errCode != "invalid_request" {
+				t.Errorf("create_generate_rule dry_run = (%v, %q), want invalid_request (text=%s)", dry.isError, dry.errCode, dry.text)
+			}
+
+			// 3. update_generate_rule.
+			upd := x.callTool(adminTok, "update_generate_rule", cloneWith(tc.fields, map[string]any{
+				"zone": "example.com", "id": ruleID, "version": ruleVer,
+			}))
+			if !upd.isError || upd.errCode != "invalid_request" {
+				t.Errorf("update_generate_rule = (%v, %q), want invalid_request (text=%s)", upd.isError, upd.errCode, upd.text)
+			}
+
+			// 4. preview_generate_rule with candidate.
+			prev := x.callTool(adminTok, "preview_generate_rule", map[string]any{
+				"zone":      "example.com",
+				"qname":     "dyn-1.example.com",
+				"type":      "A",
+				"candidate": tc.fields,
+			})
+			if !prev.isError || prev.errCode != "invalid_request" {
+				t.Errorf("preview_generate_rule candidate = (%v, %q), want invalid_request (text=%s)", prev.isError, prev.errCode, prev.text)
+			}
+		})
+	}
+}

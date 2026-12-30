@@ -910,3 +910,107 @@ func TestGenerateReviewRegressionsM1M3B1(t *testing.T) {
 		t.Fatalf("export?view=corp missing view $GENERATE directive:\n%s", string(expCorp.raw))
 	}
 }
+
+func TestGenerateBoundaryValidationErrorsReturn422(t *testing.T) {
+	x := newTester(t)
+	admin := x.signedIn("admin", true, false)
+	x.addZone("example.com")
+
+	// Seed one valid rule so PUT can also be exercised against boundary errors.
+	seed := x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/example.com/generate",
+		session: admin,
+		body:    map[string]any{"directive": "$GENERATE 1-10 ok-$ 300 IN A 192.0.2.$"},
+	}).want(http.StatusOK, "")
+	ruleObj := objectOf(seed.body["rule"])
+	ruleID, _ := ruleObj["id"].(string)
+	ruleVer, _ := ruleObj["version"].(string)
+
+	longLabel := strings.Repeat("a", 63) + "-$"
+	cases := []struct {
+		name      string
+		payload   map[string]any
+		wantField string
+	}{
+		{
+			name:      "directive boundary RDATA invalid IPv4 octet (i=2000)",
+			payload:   map[string]any{"directive": "$GENERATE 1-2000 dyn-$ 300 IN A 192.0.2.$"},
+			wantField: "directive",
+		},
+		{
+			name: "structured boundary RDATA invalid IPv4 octet (i=2000)",
+			payload: map[string]any{
+				"mode": "range", "start": 1, "stop": 2000, "step": 1,
+				"lhs": "dyn-$", "ttl": 300, "type": "A", "rhs": "192.0.2.$",
+			},
+			wantField: "rhs",
+		},
+		{
+			name:      "directive boundary LHS label > 63 bytes",
+			payload:   map[string]any{"directive": "$GENERATE 1-2 " + longLabel + " 300 IN A 192.0.2.$"},
+			wantField: "directive",
+		},
+		{
+			name: "structured boundary LHS label > 63 bytes",
+			payload: map[string]any{
+				"mode": "range", "start": 1, "stop": 2, "step": 1,
+				"lhs": longLabel, "ttl": 300, "type": "A", "rhs": "192.0.2.$",
+			},
+			wantField: "lhs",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. POST /zones/{zone}/generate -> 422 invalid_request (never 500).
+			postRes := x.do(call{
+				method:  http.MethodPost,
+				path:    "/zones/example.com/generate",
+				session: admin,
+				body:    tc.payload,
+			}).want(http.StatusUnprocessableEntity, "invalid_request")
+			if !strings.HasPrefix(postRes.field(), tc.wantField+":") {
+				t.Errorf("POST field = %q, want prefix %q", postRes.field(), tc.wantField+":")
+			}
+
+			// 2. POST /zones/{zone}/generate?dry_run=true -> 422 invalid_request.
+			dryRes := x.do(call{
+				method:  http.MethodPost,
+				path:    "/zones/example.com/generate?dry_run=true",
+				session: admin,
+				body:    tc.payload,
+			}).want(http.StatusUnprocessableEntity, "invalid_request")
+			if !strings.HasPrefix(dryRes.field(), tc.wantField+":") {
+				t.Errorf("POST dry_run field = %q, want prefix %q", dryRes.field(), tc.wantField+":")
+			}
+
+			// 3. PUT /zones/{zone}/generate/{id} -> 422 invalid_request.
+			putRes := x.do(call{
+				method:  http.MethodPut,
+				path:    "/zones/example.com/generate/" + ruleID,
+				session: admin,
+				ifMatch: ruleVer,
+				body:    tc.payload,
+			}).want(http.StatusUnprocessableEntity, "invalid_request")
+			if !strings.HasPrefix(putRes.field(), tc.wantField+":") {
+				t.Errorf("PUT field = %q, want prefix %q", putRes.field(), tc.wantField+":")
+			}
+
+			// 4. POST /zones/{zone}/generate/preview with candidate -> 422 invalid_request.
+			prevRes := x.do(call{
+				method:  http.MethodPost,
+				path:    "/zones/example.com/generate/preview",
+				session: admin,
+				body: map[string]any{
+					"qname":     "dyn-1.example.com",
+					"type":      "A",
+					"candidate": tc.payload,
+				},
+			}).want(http.StatusUnprocessableEntity, "invalid_request")
+			if !strings.HasPrefix(prevRes.field(), tc.wantField+":") {
+				t.Errorf("preview candidate field = %q, want prefix %q", prevRes.field(), tc.wantField+":")
+			}
+		})
+	}
+}
