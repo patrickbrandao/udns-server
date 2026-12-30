@@ -173,23 +173,19 @@ func view(ctx context.Context, db *sql.DB, fn func(*txn) error) error {
 	return transact(ctx, db, func() error { return nil }, fn, func(*sql.Tx) error { return nil })
 }
 
-// viewTx runs fn in a read transaction whose WAL snapshot is bound atomically to the active
-// keyring under s.keyMu.RLock(), so concurrent RotateMasterKey never causes a key/snapshot mismatch.
-func (s *Store) viewTx(ctx context.Context, fn func(*txn) error) error {
-	return transactWith(ctx, s.reader, func() error { return nil }, func(own context.Context, conn *sql.Conn) (*keyring, *sql.Tx, error) {
-		s.keyMu.RLock()
-		defer s.keyMu.RUnlock()
-		tx, err := conn.BeginTx(own, nil)
-		if err != nil {
-			return nil, nil, err
-		}
-		var dummy int
-		if qerr := tx.QueryRowContext(own, "SELECT 1 FROM sqlite_master LIMIT 1").Scan(&dummy); qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
-			_ = tx.Rollback()
-			return nil, nil, qerr
-		}
-		return s.keys, tx, nil
-	}, fn, func(*sql.Tx) error { return nil })
+// bindViewKeys pins the deferred read transaction's SQLite WAL snapshot and captures t.keys
+// atomically under s.keyMu.RLock(), so concurrent RotateMasterKey never causes a key/snapshot
+// mismatch. It runs inside s.inTurn so readers queued on s.turns do not hold stale WAL
+// read-marks or block wal_autocheckpoint.
+func (s *Store) bindViewKeys(t *txn) error {
+	s.keyMu.RLock()
+	defer s.keyMu.RUnlock()
+	var dummy int
+	if err := t.tx.QueryRowContext(t.ctx, "SELECT 1 FROM sqlite_master LIMIT 1").Scan(&dummy); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return t.fail(err)
+	}
+	t.keys = s.keys
+	return nil
 }
 
 // write runs fn in a transaction and commits it. When it returns nil, all the changes are on

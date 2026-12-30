@@ -65,7 +65,7 @@ func ParseServerID(s string) (ServerID, error) {
 type Store struct {
 	dir      *folder // holds the data folder for this process
 	id       ServerID
-	keyMu    sync.RWMutex // protects keys (always acquired after s.writer when both are held)
+	keyMu    sync.RWMutex // protects keys (lock order: s.writer / s.reader -> s.turns -> s.keyMu)
 	keys     *keyring
 	warnings []string
 
@@ -732,7 +732,12 @@ func (s *Store) view(ctx context.Context, fn func(*txn) error) error {
 		return err
 	}
 	defer done()
-	return s.viewTx(ctx, s.inTurn(fn))
+	return view(ctx, s.reader, s.inTurn(func(t *txn) error {
+		if err := s.bindViewKeys(t); err != nil {
+			return err
+		}
+		return fn(t)
+	}))
 }
 
 // inTurn makes fn wait for its turn. A transaction at work keeps a processor busy, and Go gives none the preference: an

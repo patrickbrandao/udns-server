@@ -1322,3 +1322,121 @@ func TestRotateMasterKeyPostCommitReplaceFailureKeepsReadsCoherent(t *testing.T)
 		t.Fatalf("reopened OpenLocal = (%q, %v)", string(got), err)
 	}
 }
+
+// Regression test for task 131: a reader queued waiting on s.turns (1 vCPU) must not pin a
+// SQLite WAL read-mark before obtaining its turn, so WALCheckpoint (and wal_autocheckpoint)
+// proceeds unblocked; once it gets its turn, bindViewKeys atomically binds the WAL snapshot
+// and active keyring even if RotateMasterKey ran while the reader was queued.
+func TestViewWaitingOnTurnDoesNotPinWALCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	s := newServer(t)
+	s.turns = make(chan struct{}, 1)
+
+	accKey := Key{Kind: KindAccount, Account: "wal-turn-user"}
+	s.commit(t, append(newZone(testZone, rr(testZone, "a", dns.TypeA, "192.0.2.1")),
+		data(accKey, `{"role":"admin"}`, "wal-turn-secret"))...)
+	// Wait for endTurn rest (at most maxRest=10ms) to finish before taking the single turn.
+	s.turns <- struct{}{}
+	released := false
+	defer func() {
+		if !released {
+			<-s.turns
+		}
+	}()
+
+	type readRes struct {
+		priv Private
+		err  error
+	}
+	done := make(chan readRes, 1)
+	go func() {
+		priv, err := s.Private(ctx, accKey)
+		done <- readRes{priv: priv, err: err}
+	}()
+
+	// Wait until the reader goroutine has acquired a reader connection and blocked on s.turns.
+	deadline := time.Now().Add(2 * time.Second)
+	for s.reader.Stats().InUse < 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for queued reader to acquire reader connection")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(15 * time.Millisecond)
+
+	// Confirm the reader is still queued waiting on s.turns.
+	select {
+	case r := <-done:
+		t.Fatalf("reader completed before turn was released: %+v", r)
+	default:
+	}
+
+	// RotateMasterKey writes new WAL frames while the reader is STILL queued on s.turns.
+	// If the queued reader had pinned a WAL read-mark before acquiring its turn, those new
+	// WAL frames would block WALCheckpoint(TRUNCATE) with busy != 0!
+	if _, err := s.RotateMasterKey(ctx, nil, nil); err != nil {
+		t.Fatalf("RotateMasterKey while reader queued on s.turns: %v", err)
+	}
+	walPath := filepath.Join(s.dir.path, walFile)
+	if info, err := os.Stat(walPath); err != nil || info.Size() == 0 {
+		t.Fatalf("expected non-empty WAL after RotateMasterKey before checkpoint: info=%v err=%v", info, err)
+	}
+
+	// WALCheckpoint(TRUNCATE) must NOT see busy != 0 while the reader waits on s.turns,
+	// and must truncate udns.db-wal to 0 bytes!
+	busy, logFrames, checkpointed, err := s.WALCheckpoint(ctx)
+	if err != nil {
+		t.Fatalf("WALCheckpoint while reader queued on s.turns: %v", err)
+	}
+	if busy != 0 || checkpointed != logFrames {
+		t.Fatalf("WALCheckpoint blocked by queued reader: busy=%d logFrames=%d checkpointed=%d, want busy=0 and checkpointed==logFrames",
+			busy, logFrames, checkpointed)
+	}
+	if info, err := os.Stat(walPath); err == nil && info.Size() != 0 {
+		t.Fatalf("udns.db-wal size = %d after TRUNCATE checkpoint while reader queued on s.turns, want 0", info.Size())
+	}
+
+	// Release the single turn; the queued reader now binds the post-rotation WAL snapshot + keyring.
+	<-s.turns
+	released = true
+
+	res := <-done
+	if res.err != nil || string(res.priv.Reveal()) != "wal-turn-secret" {
+		t.Fatalf("queued reader after RotateMasterKey = (%q, %v), want (%q, nil)", string(res.priv.Reveal()), res.err, "wal-turn-secret")
+	}
+
+	// Also stress concurrent readers + RotateMasterKey under cap(s.turns) == 1 (1 vCPU) under -race.
+	var stop atomic.Bool
+	errCh := make(chan error, 8)
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				p, err := s.Private(ctx, accKey)
+				if err != nil || string(p.Reveal()) != "wal-turn-secret" {
+					select {
+					case errCh <- fmt.Errorf("Private(1-turn): %q %w", string(p.Reveal()), err):
+					default:
+					}
+					return
+				}
+			}
+		}()
+	}
+	for i := range 3 {
+		if _, err := s.RotateMasterKey(ctx, nil, nil); err != nil {
+			stop.Store(true)
+			wg.Wait()
+			t.Fatalf("RotateMasterKey(1-turn #%d): %v", i+1, err)
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+	select {
+	case err := <-errCh:
+		t.Fatalf("concurrent reader failed under cap(s.turns)==1: %v", err)
+	default:
+	}
+}
