@@ -228,6 +228,23 @@ other work (a load of 4 to 5 for 8 processors), with 300 edits of one set, one a
 
 [performance.md](performance.md) has the same with lists and queries at the same time.
 
+### In-memory domain tree and cross-zone search
+
+Cross-zone record search (`Store.SearchRecords`) and lazy right-to-left domain tree expansion (`Store.ZoneTreeBranch`)
+operate directly on the existing lock-free in-memory zone snapshot and pre-compiled `$GENERATE` index without keeping
+extra search indexes in RAM at rest or touching the DNS query hot path (`D-0073`):
+
+- Active zone records, attached record-group provenance (`origin`, `source_group`, `merged_from`, `overridden`), record
+  group definitions, and O(1) `$GENERATE` synthesis (for concrete FQDNs and IPv4/IPv6 addresses, respecting explicit
+  override precedence, `suppress_paired_override`, and `D-0067` opaque `paired-<hash>` redaction for cross-tenant
+  inherited rules) are evaluated entirely in memory with zero SQLite reads.
+- Disabled and inactive direct RRsets (and rare cross-boundary group merges) are hydrated on demand in a single
+  read-only SQLite transaction only when matching candidates exist or fall on the paginated tree slice.
+- Regular expressions and wildcards compile exclusively with Go's linear-time RE2 engine (`ErrInvalidRegex` on
+  malformed or non-RE2 patterns), enforcing strict multi-tenant scope and named-view isolation (`DefaultViewReadable:
+  false` never leaks records or groups inherited from `@default`), deterministic ordering, `MaxResults` truncation
+  (default `5000`), and periodic context-cancellation checks.
+
 ### Problems of a zone
 
 An edit is checked against the zone that it would leave, with the rules of [dns.md](dns.md#checks-of-a-zone), and
