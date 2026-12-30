@@ -809,8 +809,10 @@ records on the DNS query hot path in $O(1)$ time without materializing large ran
   `$GENERATE start-stop[/step] lhs [ttl] [class] type rhs` (optional `IN` class, optional numeric or BIND-suffixed TTL
   such as `1h`/`30m`, editable record types excluding `SOA` and server-managed DNSSEC types). Supports `$`, `$$`
   (literal `$`), and `${offset,width,base}` with signed `offset`, zero-padded `width` (`0..32`), and bases `d` (decimal),
-  `o` (octal), `x`/`X` (lowercase/uppercase hex), and `n`/`N` (dot-separated reverse IPv6 nibbles, e.g. `0x12ab` with
-  width `4` -> `b.a.2.1` and width `8` -> `b.a.2.1.0.0.0.0`).
+  `o` (octal), `x`/`X` (lowercase/uppercase hex), and `n`/`N` (dot-separated reverse IPv6 nibbles following BIND 9
+  character-width semantics including dots: e.g. for `0x10`, width `0` -> `0.1`, width `4` -> `0.1.`, width `5` ->
+  `0.1.0`, width `7` -> `0.1.0.0` for IPv6 `/112`, width `8` -> `0.1.0.0.` as in `${0,8,n}v6dot`; for `0x12ab`, both
+  width `4` and width `7` produce `b.a.2.1`).
 - **CIDR block mode (`mode: "cidr"`):** Covers arbitrary IPv4 (such as `/22`, `/16`) and IPv6 (such as `/48`, `/64`)
   prefixes for `PTR`, `A`, and `AAAA` synthesis using hostname templates with `{ip-dash}`, `{ip}`, `{ip-dot}`,
   `{ip-hex}`, `{oct1}`..`{oct4}`, and a configurable `separator` (default `-`).

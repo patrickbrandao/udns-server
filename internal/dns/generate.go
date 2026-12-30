@@ -616,7 +616,7 @@ func (r *CompiledGenerateRule) compileRange() error {
 	}
 
 	// Build relative LHS template (labels below r.zone).
-	relSegs, err := stripZoneFromLHS(lhsSegs, r.zone)
+	relSegs, err := stripZoneFromLHS(lhsSegs, r.zone, spec.Start, lastIter)
 	if err != nil {
 		return err
 	}
@@ -1042,15 +1042,13 @@ func formatModifier(val uint64, width int, base byte) string {
 		if base == 'N' {
 			digits = "0123456789ABCDEF"
 		}
-		// Compute minimum nibbles needed for val.
+		// Compute minimum nibbles needed for val (at least 1 nibble "0" for val == 0).
 		nibbles := 1
 		for tmp := val >> 4; tmp > 0; tmp >>= 4 {
 			nibbles++
 		}
-		if width > nibbles {
-			nibbles = width
-		}
-		buf := make([]byte, 0, nibbles*2-1)
+		targetLen := max(nibbles*2-1, width)
+		buf := make([]byte, 0, targetLen)
 		v := val
 		for i := range nibbles {
 			if i > 0 {
@@ -1058,6 +1056,15 @@ func formatModifier(val uint64, width int, base byte) string {
 			}
 			buf = append(buf, digits[v&0x0f])
 			v >>= 4
+		}
+		// BIND 9 semantics (named-checkzone -D): width is the minimum character length
+		// including dots; pad alternately with '.' and '0' until len(buf) == width.
+		for len(buf) < width {
+			if buf[len(buf)-1] != '.' {
+				buf = append(buf, '.')
+			} else {
+				buf = append(buf, '0')
+			}
 		}
 		return string(buf)
 	default:
@@ -1106,11 +1113,15 @@ func parseModifierValue(tok string, base byte) (uint64, bool) {
 		v, err := strconv.ParseUint(tok, 16, 64)
 		return v, err == nil
 	case 'n', 'N':
+		// BIND 9 character-width padding with an even width ends in a trailing dot (e.g. "0.1.0.0.").
 		if len(tok)%2 == 0 {
-			return 0, false
+			if len(tok) < 2 || tok[len(tok)-1] != '.' {
+				return 0, false
+			}
+			tok = tok[:len(tok)-1]
 		}
 		nibbles := (len(tok) + 1) / 2
-		if nibbles > MaxGenerateModifierWidth {
+		if nibbles == 0 || nibbles > 16 {
 			return 0, false
 		}
 		var val uint64
@@ -1121,12 +1132,6 @@ func parseModifierValue(tok string, base byte) (uint64, bool) {
 			d, ok := parseHexByte(tok[2*i])
 			if !ok {
 				return 0, false
-			}
-			if i >= 16 {
-				if d != 0 {
-					return 0, false
-				}
-				continue
 			}
 			val |= uint64(d) << (4 * i)
 		}
@@ -1160,9 +1165,24 @@ func renderLHSName(segs []templateSeg, iter uint64, zone Name) (Name, error) {
 	return ParseRelativeName(text, zone)
 }
 
+// modAlwaysEndsWithDot reports whether a BIND 9 'n'/'N' modifier always renders with a
+// trailing '.' across [start, lastIter] (which happens when width is even and covers all values).
+func modAlwaysEndsWithDot(m templateSeg, start, lastIter uint64) bool {
+	if !m.isMod || (m.base != 'n' && m.base != 'N') || m.width == 0 || m.width%2 != 0 {
+		return false
+	}
+	v0, ok0 := applyOffset(start, m.offset)
+	v1, ok1 := applyOffset(lastIter, m.offset)
+	if !ok0 || !ok1 {
+		return false
+	}
+	return strings.HasSuffix(formatModifier(v0, m.width, m.base), ".") &&
+		strings.HasSuffix(formatModifier(v1, m.width, m.base), ".")
+}
+
 // stripZoneFromLHS removes a trailing zone suffix from an absolute LHS template
 // and returns the relative template segments below zone with lowercased literals.
-func stripZoneFromLHS(segs []templateSeg, zone Name) ([]templateSeg, error) {
+func stripZoneFromLHS(segs []templateSeg, zone Name, start, lastIter uint64) ([]templateSeg, error) {
 	// Single "@" means the zone apex itself.
 	if len(segs) == 1 && !segs[0].isMod && segs[0].literal == "@" {
 		return nil, nil
@@ -1187,6 +1207,12 @@ func stripZoneFromLHS(segs []templateSeg, zone Name) ([]templateSeg, error) {
 				out[len(out)-1].literal = strings.TrimSuffix(last, dotZone)
 			case len(out) == 1 && last == zoneStr:
 				return nil, nil
+			case len(out) >= 2 && last == zoneStr && modAlwaysEndsWithDot(out[len(out)-2], start, lastIter):
+				// Even-width 'n'/'N' modifier supplied the separating dot before zoneStr;
+				// strip zoneStr and trim the trailing dot from the relative copy's width.
+				out = out[:len(out)-1]
+				out[len(out)-1].width--
+				return out, nil
 			default:
 				return nil, ErrGenerateOutsideZone
 			}
@@ -1459,8 +1485,20 @@ func compileLabelSpecs(relSegs []templateSeg, start, lastIter uint64) ([]labelSp
 	if len(relSegs) == 0 {
 		return nil, nil
 	}
+	// Expand even-width 'n'/'N' modifiers that always end with '.' (e.g. "${0,8,n}v6dot")
+	// into an odd-width nibble modifier followed by an explicit '.' label separator.
+	expanded := make([]templateSeg, 0, len(relSegs))
+	for _, s := range relSegs {
+		if modAlwaysEndsWithDot(s, start, lastIter) {
+			m := s
+			m.width--
+			expanded = append(expanded, m, templateSeg{literal: "."})
+			continue
+		}
+		expanded = append(expanded, s)
+	}
 	// Split on unescaped dots inside literal segments.
-	parts := splitTemplateByUnescapedDot(relSegs)
+	parts := splitTemplateByUnescapedDot(expanded)
 	specs := make([]labelSpec, 0, len(parts))
 	for i := len(parts) - 1; i >= 0; i-- {
 		p := parts[i]
@@ -1593,8 +1631,8 @@ func (cr *compiledRange) matchRangeENTAt(relLabels []string, si, qi int, iterLo,
 				if !ok {
 					continue
 				}
-				// Verify exact rendered width matches totalNib (reject spurious leading zeros).
-				if len(formatModifier(val, ls.nMod.width, ls.nMod.base)) != totalNib*2-1 {
+				// Verify exact rendered nibble count matches totalNib (reject spurious leading zeros).
+				if (len(formatModifier(val, ls.nMod.width, ls.nMod.base))+1)/2 != totalNib {
 					continue
 				}
 				iter, ok := unapplyOffset(val, ls.nMod.offset)
@@ -1621,9 +1659,10 @@ func nibblePrefixMatchesRange(topLabels []string, totalNibbles, width int, offse
 	if len(topLabels) == 0 || len(topLabels) > totalNibbles {
 		return false
 	}
-	// If totalNibbles exceeds the forced minimum width, the most significant nibble
-	// cannot be zero (otherwise formatModifier would have emitted fewer nibbles).
-	if totalNibbles > max(1, width) && topLabels[0] == "0" {
+	// If totalNibbles exceeds the forced minimum nibble count for BIND character width
+	// (ceil(width/2), at least 1), the most significant nibble cannot be zero.
+	minForcedNibbles := max(1, (width+1)/2)
+	if totalNibbles > minForcedNibbles && topLabels[0] == "0" {
 		return false
 	}
 	var prefixVal uint64
@@ -2797,7 +2836,7 @@ func (r *CompiledGenerateRule) compilePairedRange(linkedZone Name) (*CompiledGen
 				return nil, ErrGenerateLinkedZone
 			}
 		}
-		relSegs, err := stripZoneFromLHS(cr.rhsRaw, linkedZone)
+		relSegs, err := stripZoneFromLHS(cr.rhsRaw, linkedZone, cr.start, cr.lastIter)
 		if err != nil {
 			return nil, ErrGenerateLinkedZone
 		}

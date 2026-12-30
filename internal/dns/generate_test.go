@@ -116,27 +116,42 @@ func TestParseGenerateDirective(t *testing.T) {
 }
 
 func TestGenerateModifiersAndEscapes(t *testing.T) {
-	// Verify BIND modifier semantics including n/N reverse nibbles (specs/023 §1.A).
-	if got := formatModifier(0x12ab, 4, 'n'); got != "b.a.2.1" {
-		t.Fatalf("0x12ab width=4 n = %q, want b.a.2.1", got)
+	// Verify BIND 9 modifier semantics (named-checkzone -D): for 'n'/'N', width is the minimum
+	// character length of the resulting string including dots (specs/023 §1.A, task 141).
+	nibbleVectors := []struct {
+		val   uint64
+		width int
+		base  byte
+		want  string
+	}{
+		{0x0, 0, 'n', "0"},
+		{0x0, 4, 'n', "0.0."},
+		{0x0, 5, 'n', "0.0.0"},
+		{0x0, 7, 'n', "0.0.0.0"},
+		{0x0, 8, 'n', "0.0.0.0."},
+		{0x0, 7, 'N', "0.0.0.0"},
+		{0x10, 0, 'n', "0.1"},
+		{0x10, 4, 'n', "0.1."},
+		{0x10, 5, 'n', "0.1.0"},
+		{0x10, 7, 'n', "0.1.0.0"},
+		{0x10, 8, 'n', "0.1.0.0."},
+		{0x10, 7, 'N', "0.1.0.0"},
+		{0x10, 8, 'N', "0.1.0.0."},
+		{0x12ab, 0, 'n', "b.a.2.1"},
+		{0x12ab, 4, 'n', "b.a.2.1"},
+		{0x12ab, 5, 'n', "b.a.2.1"},
+		{0x12ab, 7, 'n', "b.a.2.1"},
+		{0x12ab, 8, 'n', "b.a.2.1."},
+		{0x12ab, 4, 'N', "B.A.2.1"},
+		{0x12ab, 7, 'N', "B.A.2.1"},
+		{0x12ab, 8, 'N', "B.A.2.1."},
+		{0x12345, 4, 'n', "5.4.3.2.1"},
+		{0x12345, 7, 'n', "5.4.3.2.1"},
 	}
-	if got := formatModifier(0x12ab, 8, 'n'); got != "b.a.2.1.0.0.0.0" {
-		t.Fatalf("0x12ab width=8 n = %q, want b.a.2.1.0.0.0.0", got)
-	}
-	if got := formatModifier(0x12ab, 4, 'N'); got != "B.A.2.1" {
-		t.Fatalf("0x12ab width=4 N = %q, want B.A.2.1", got)
-	}
-	if got := formatModifier(0x12ab, 0, 'n'); got != "b.a.2.1" {
-		t.Fatalf("0x12ab width=0 n = %q, want b.a.2.1", got)
-	}
-	if got := formatModifier(0x12345, 4, 'n'); got != "5.4.3.2.1" {
-		t.Fatalf("0x12345 width=4 n = %q, want 5.4.3.2.1", got)
-	}
-	if got := formatModifier(0x12, 4, 'n'); got != "2.1.0.0" {
-		t.Fatalf("0x12 width=4 n = %q, want 2.1.0.0", got)
-	}
-	if got := formatModifier(0, 0, 'n'); got != "0" {
-		t.Fatalf("0 width=0 n = %q, want 0", got)
+	for _, tc := range nibbleVectors {
+		if got := formatModifier(tc.val, tc.width, tc.base); got != tc.want {
+			t.Errorf("formatModifier(%#x, %d, %c) = %q, want %q", tc.val, tc.width, tc.base, got, tc.want)
+		}
 	}
 	if got := formatModifier(42, 4, 'd'); got != "0042" {
 		t.Fatalf("42 width=4 d = %q, want 0042", got)
@@ -161,7 +176,7 @@ func TestGenerateModifiersAndEscapes(t *testing.T) {
 		LHS:   "node-$$-${-5,3,o}",
 		TTL:   300,
 		Type:  TypeTXT,
-		RHS:   `"dec=${0} pad=${100,4} hex=${0,4,x} HEX=${0,4,X} nib=${0,4,n} NIB=${0,4,N} lit=$$ end=$$$"`,
+		RHS:   `"dec=${0} pad=${100,4} hex=${0,4,x} HEX=${0,4,X} nib4=${0,4,n} nib7=${0,7,n} NIB7=${0,7,N} lit=$$ end=$$$"`,
 	}
 	rule, err := CompileGenerateRule(zone, spec)
 	if err != nil {
@@ -173,7 +188,7 @@ func TestGenerateModifiersAndEscapes(t *testing.T) {
 	if err != nil || !matched || isENT {
 		t.Fatalf("Synthesize(%s): matched=%v isENT=%v err=%v", q, matched, isENT, err)
 	}
-	wantTXT := `"dec=12 pad=0112 hex=000c HEX=000C nib=c.0.0.0 NIB=C.0.0.0 lit=$ end=$12"`
+	wantTXT := `"dec=12 pad=0112 hex=000c HEX=000C nib4=c.0. nib7=c.0.0.0 NIB7=C.0.0.0 lit=$ end=$12"`
 	if got := rrTargetText(t, rr); got != wantTXT {
 		t.Fatalf("TXT = %s, want %s", got, wantTXT)
 	}
@@ -1024,11 +1039,12 @@ func TestGenerateEdgeCasesAccessorsAndPairedExpansion(t *testing.T) {
 	}
 
 	// Paired range Sample & Expand (both PTR->A, PTR6->AAAA, A->PTR, AAAA->PTR with full 8-hextet and hextet prefix!).
+	// Under BIND 9 character-width semantics, 4 nibbles ("1.0.0.0") require width=7.
 	ptrV6Rule, err := CompileGenerateRule(rev6, GenerateRuleSpec{
 		Mode:       GenerateModeRange,
 		Start:      1,
 		Stop:       4,
-		LHS:        "${0,4,n}.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0",
+		LHS:        "${0,7,n}.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0",
 		TTL:        300,
 		Type:       TypePTR,
 		RHS:        "v6-${0,4,x}.clients.example.com.",
@@ -1091,9 +1107,9 @@ func TestGenerateEdgeCasesAccessorsAndPairedExpansion(t *testing.T) {
 		t.Fatalf("pairedPTR4 Sample: (%d,%d) err=%v", len(h), len(tl), err)
 	}
 
-	// Range with middle nibble placeholder and leaf above it ("leaf.${0,4,n}.sub") + escaped literal label!
+	// Range with middle nibble placeholder and leaf above it ("leaf.${0,7,n}.sub") + escaped literal label!
 	midNib, err := CompileGenerateRule(fwd, GenerateRuleSpec{
-		Start: 0x10, Stop: 0x20, LHS: `leaf.${0,4,n}.a\.b`, Type: TypeTXT, RHS: `"v-$"`,
+		Start: 0x10, Stop: 0x20, LHS: `leaf.${0,7,n}.a\.b`, Type: TypeTXT, RHS: `"v-$"`,
 	})
 	if err != nil {
 		t.Fatalf("midNib: %v", err)
@@ -1248,7 +1264,7 @@ func TestGenerateEdgeCasesAccessorsAndPairedExpansion(t *testing.T) {
 		t.Fatalf("pairedSingle failed: ok=%v isENT=%v rr=%v", ok, isENT, rr)
 	}
 
-	// parseModifierValue negative paths + 20-nibble wide 'n' modifier.
+	// parseModifierValue negative paths + BIND 9 even-width trailing dot & 16-nibble (31/32-char) 'n' modifier.
 	for _, bad := range []struct {
 		tok  string
 		base byte
@@ -1257,18 +1273,25 @@ func TestGenerateEdgeCasesAccessorsAndPairedExpansion(t *testing.T) {
 		{"12a", 'd'},
 		{"789", 'o'},
 		{"zz", 'x'},
-		{"a.", 'n'},
+		{".", 'n'},
+		{"0..", 'n'},
+		{"a0", 'n'},
 		{"a-b", 'n'},
 		{"g.0", 'n'},
-		{strings.Repeat("0.", 33) + "0", 'n'},
-		{strings.Repeat("0.", 16) + "1", 'n'}, // non-zero nibble past 64 bits
+		{strings.Repeat("0.", 16) + "0", 'n'}, // 17 nibbles exceeds 64-bit uint64
 	} {
 		if _, ok := parseModifierValue(bad.tok, bad.base); ok {
 			t.Errorf("parseModifierValue(%q, %c): expected false", bad.tok, bad.base)
 		}
 	}
-	if v, ok := parseModifierValue("b.a.2.1."+strings.Repeat("0.", 15)+"0", 'n'); !ok || v != 0x12ab {
-		t.Fatalf("20-nibble parseModifierValue = (%#x, %v)", v, ok)
+	if v, ok := parseModifierValue("0.1.", 'n'); !ok || v != 0x10 {
+		t.Fatalf("even-width parseModifierValue(0.1.) = (%#x, %v), want (0x10, true)", v, ok)
+	}
+	if v, ok := parseModifierValue("b.a.2.1."+strings.Repeat("0.", 11)+"0", 'n'); !ok || v != 0x12ab {
+		t.Fatalf("16-nibble (31-char) parseModifierValue = (%#x, %v)", v, ok)
+	}
+	if v, ok := parseModifierValue("b.a.2.1."+strings.Repeat("0.", 11)+"0.", 'n'); !ok || v != 0x12ab {
+		t.Fatalf("16-nibble (32-char trailing dot) parseModifierValue = (%#x, %v)", v, ok)
 	}
 
 	// Negative extractIP / parseReverseZonePrefix / importBIND $GENERATE error paths.
@@ -1520,10 +1543,143 @@ func TestGenerateReviewRegressions(t *testing.T) {
 	}
 }
 
+func TestGenerateBIND9NibbleWidthParity(t *testing.T) {
+	// 1. Even-width trailing dot concatenated directly with a literal label: "${0,8,n}v6dot".
+	// Verified against BIND 9.20.30 (named-checkzone -D): iter=0x10 -> "0.1.0.0.v6dot".
+	zone := mustName(t, "example.com.")
+	evenRule, err := CompileGenerateRule(zone, GenerateRuleSpec{
+		Mode:  GenerateModeRange,
+		Start: 0x10,
+		Stop:  0x20,
+		LHS:   "${0,8,n}v6dot",
+		TTL:   3600,
+		Type:  TypePTR,
+		RHS:   "host-${0,4,x}.example.com.",
+	})
+	if err != nil {
+		t.Fatalf("CompileGenerateRule ${0,8,n}v6dot: %v", err)
+	}
+	rr, ok, isENT, err := evenRule.Synthesize(mustName(t, "0.1.0.0.v6dot.example.com."), TypePTR)
+	if err != nil || !ok || isENT || rrTargetText(t, rr) != "host-0010.example.com." {
+		t.Fatalf("${0,8,n}v6dot leaf failed: ok=%v isENT=%v err=%v", ok, isENT, err)
+	}
+	// ENT checks for "${0,8,n}v6dot" (16..32):
+	for _, ent := range []string{"v6dot.example.com.", "0.v6dot.example.com.", "0.0.v6dot.example.com.", "1.0.0.v6dot.example.com.", "2.0.0.v6dot.example.com."} {
+		if _, ok, isENT, err := evenRule.Synthesize(mustName(t, ent), TypePTR); err != nil || !ok || !isENT {
+			t.Errorf("${0,8,n}v6dot ENT %s: ok=%v isENT=%v err=%v", ent, ok, isENT, err)
+		}
+	}
+	for _, nx := range []string{"3.0.0.v6dot.example.com.", "f.v6dot.example.com.", "1.2.0.0.v6dot.example.com."} {
+		if _, ok, isENT, _ := evenRule.Synthesize(mustName(t, nx), TypePTR); ok || isENT {
+			t.Errorf("${0,8,n}v6dot NX %s unexpectedly matched (ok=%v isENT=%v)", nx, ok, isENT)
+		}
+	}
+
+	// 2. Real BIND 9 IPv6 /112 reverse zone using "${0,7,n}" (4 nibbles = 7 chars) + linked_pair AAAA!
+	rev112 := mustName(t, "0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa.")
+	fwdV6 := mustName(t, "v6.example.com.")
+	spec112, err := ParseGenerateDirective("$GENERATE 0-65535 ${0,7,n} 3600 IN PTR host-${0,4,x}.v6.example.com.", rev112, 3600)
+	if err != nil {
+		t.Fatalf("ParseGenerateDirective IPv6 /112: %v", err)
+	}
+	spec112.LinkedPair = true
+	spec112.LinkedZone = fwdV6
+	rule112, err := CompileGenerateRule(rev112, spec112)
+	if err != nil {
+		t.Fatalf("CompileGenerateRule IPv6 /112: %v", err)
+	}
+	paired112, err := rule112.CompilePairedRule(fwdV6)
+	if err != nil {
+		t.Fatalf("CompilePairedRule IPv6 /112: %v", err)
+	}
+	for _, tc := range []struct {
+		revNib string
+		host   string
+		ip     string
+	}{
+		{"0.0.0.0", "host-0000.v6.example.com.", "2001:db8::"},
+		{"0.1.0.0", "host-0010.v6.example.com.", "2001:db8::10"},
+		{"b.a.2.1", "host-12ab.v6.example.com.", "2001:db8::12ab"},
+		{"f.f.f.f", "host-ffff.v6.example.com.", "2001:db8::ffff"},
+	} {
+		rrPTR, ok, isENT, err := rule112.Synthesize(mustName(t, tc.revNib+"."+rev112.String()), TypePTR)
+		if err != nil || !ok || isENT || rrTargetText(t, rrPTR) != tc.host {
+			t.Errorf("IPv6 /112 PTR %s: got (%v, %v, %v), want %s", tc.revNib, ok, isENT, err, tc.host)
+		}
+		rrAAAA, ok, isENT, err := paired112.Synthesize(mustName(t, tc.host), TypeAAAA)
+		if err != nil || !ok || isENT || rrTargetText(t, rrAAAA) != tc.ip {
+			t.Errorf("IPv6 /112 paired AAAA %s: got (%v, %v, %v), want %s", tc.host, ok, isENT, err, tc.ip)
+		}
+	}
+	// ENT checks for IPv6 /112 (including leading zeros forced by width=7).
+	for _, ent := range []string{"0.", "0.0.", "1.0.0.", "2.1."} {
+		if _, ok, isENT, err := rule112.Synthesize(mustName(t, ent+rev112.String()), TypePTR); err != nil || !ok || !isENT {
+			t.Errorf("IPv6 /112 ENT %s: ok=%v isENT=%v err=%v", ent, ok, isENT, err)
+		}
+	}
+	// Unpadded "0.1.<rev112>" is an ENT (matching 0x1000..0x10ff? Wait: "0.1" RTL is ["1","0"] -> 0x1000..0x10ff!),
+	// while a 5-label query "0.0.1.0.0.<rev112>" must be NXDOMAIN.
+	if _, ok, isENT, _ := rule112.Synthesize(mustName(t, "0.0.1.0.0."+rev112.String()), TypePTR); ok || isENT {
+		t.Fatal("5-nibble query under ${0,7,n} unexpectedly matched")
+	}
+
+	// 3. Even-width "${0,8,n}" supplying the dot directly before an absolute zone name + linked_pair!
+	absEvenRule, err := CompileGenerateRule(rev112, GenerateRuleSpec{
+		Mode:       GenerateModeRange,
+		Start:      0x10,
+		Stop:       0x20,
+		LHS:        "${0,8,n}" + rev112.String(),
+		TTL:        3600,
+		Type:       TypePTR,
+		RHS:        "abs-${0,4,x}.v6.example.com.",
+		LinkedPair: true,
+	})
+	if err != nil {
+		t.Fatalf("CompileGenerateRule ${0,8,n}<zone>: %v", err)
+	}
+	if rr, ok, isENT, err := absEvenRule.Synthesize(mustName(t, "0.1.0.0."+rev112.String()), TypePTR); err != nil || !ok || isENT || rrTargetText(t, rr) != "abs-0010.v6.example.com." {
+		t.Fatalf("${0,8,n}<zone> PTR failed: ok=%v isENT=%v err=%v", ok, isENT, err)
+	}
+	pairedAbs, err := absEvenRule.CompilePairedRule(fwdV6)
+	if err != nil {
+		t.Fatalf("CompilePairedRule ${0,8,n}<zone>: %v", err)
+	}
+	if rr, ok, isENT, err := pairedAbs.Synthesize(mustName(t, "abs-0010.v6.example.com."), TypeAAAA); err != nil || !ok || isENT || rrTargetText(t, rr) != "2001:db8::10" {
+		t.Fatalf("${0,8,n}<zone> paired AAAA failed: ok=%v isENT=%v err=%v", ok, isENT, err)
+	}
+
+	// 4. Width=5 ("0.1.0" = 3 nibbles) O(1) synthesis and ENT check.
+	w5Rule, err := CompileGenerateRule(zone, GenerateRuleSpec{
+		Mode:  GenerateModeRange,
+		Start: 0x10,
+		Stop:  0x15,
+		LHS:   "${0,5,n}",
+		TTL:   300,
+		Type:  TypeTXT,
+		RHS:   `"n=${0,5,N}"`,
+	})
+	if err != nil {
+		t.Fatalf("CompileGenerateRule ${0,5,n}: %v", err)
+	}
+	if rr, ok, isENT, err := w5Rule.Synthesize(mustName(t, "0.1.0.example.com."), TypeTXT); err != nil || !ok || isENT || rrTargetText(t, rr) != `"n=0.1.0"` {
+		t.Fatalf("${0,5,n} synthesis failed: ok=%v isENT=%v err=%v", ok, isENT, err)
+	}
+	if _, ok, isENT, _ := w5Rule.Synthesize(mustName(t, "0.example.com."), TypeTXT); !ok || !isENT {
+		t.Fatal("${0,5,n} ENT 0.example.com. failed")
+	}
+	if _, ok, isENT, _ := w5Rule.Synthesize(mustName(t, "1.0.example.com."), TypeTXT); !ok || !isENT {
+		t.Fatal("${0,5,n} ENT 1.0.example.com. failed")
+	}
+	if _, ok, isENT, _ := w5Rule.Synthesize(mustName(t, "2.0.example.com."), TypeTXT); ok || isENT {
+		t.Fatal("${0,5,n} out-of-range 2.0.example.com. unexpectedly matched")
+	}
+}
+
 func FuzzParseAndSynthesizeGenerate(f *testing.F) {
 	f.Add("$GENERATE 1-254 $ 3600 IN PTR host-$.clients.example.com.", "0.2.192.in-addr.arpa.", "42.0.2.192.in-addr.arpa.", uint16(TypePTR))
 	f.Add("$GENERATE 1-254 host-$ 300 IN A 192.0.2.$", "clients.example.com.", "host-42.clients.example.com.", uint16(TypeA))
-	f.Add("$GENERATE 0-65535/2 ${0,4,n} 3600 IN PTR v6-${0,4,x}.example.com.", "8.b.d.0.1.0.0.2.ip6.arpa.", "a.2.1.0.8.b.d.0.1.0.0.2.ip6.arpa.", uint16(TypePTR))
+	f.Add("$GENERATE 0-65535/2 ${0,7,n} 3600 IN PTR v6-${0,4,x}.example.com.", "8.b.d.0.1.0.0.2.ip6.arpa.", "a.2.1.0.8.b.d.0.1.0.0.2.ip6.arpa.", uint16(TypePTR))
+	f.Add("$GENERATE 16-32 ${0,8,n}v6dot 3600 IN PTR host-${0,4,x}.example.com.", "example.com.", "0.1.0.0.v6dot.example.com.", uint16(TypePTR))
 	f.Add("$GENERATE 1-10 node-$$-${-1,3,o} 60 IN TXT \"val=$$-${0,2,X}\"", "example.com.", `node-\$-005.example.com.`, uint16(TypeTXT))
 	f.Add("$GENERATE 1-50 a.b-$.sub 300 CNAME target-$.example.com.", "example.com.", "b-10.sub.example.com.", uint16(TypeCNAME))
 
