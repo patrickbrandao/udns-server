@@ -12,13 +12,16 @@ func TestDNSSECCollector(t *testing.T) {
 	zones := map[server.SigningState]int{server.StateSigned: 3, server.StateUnsigned: 4, server.StateWithheld: 5}
 	collect := func() string {
 		return gather(t, DNSSECCollector(func() server.SignerStats {
-			return server.SignerStats{Zones: zones, Expired: 6, Pending: 7, Left: 90 * time.Second, Made: 8, Wait: time.Minute,
+			return server.SignerStats{
+				Zones: zones, Expired: 6, Pending: 7, Left: 90 * time.Second, Made: 8, Wait: time.Minute,
+				DynamicSignatures: 11, DynamicCacheHits: 12, DynamicLimited: 13,
 				Steps: map[server.Step]int{
 					server.StepNone:          9,
 					server.StepWaitAlgSig:    2,
 					server.StepWaitZone:      10,
 					server.StepWaitAlgRetire: 1,
-				}}
+				},
+			}
 		}))
 	}
 	want := `# HELP udns_dnssec_zones Zones with DNSSEC, by what their answers are made from: the zone as it is, signed (signed), as it was signed before the last change (outdated), without signatures (unsigned), or nothing but SERVFAIL (withheld).
@@ -43,6 +46,15 @@ udns_dnssec_longest_wait_seconds 60
 # HELP udns_dnssec_signatures_made_total Signatures made, for edits, renewals and changes of keys.
 # TYPE udns_dnssec_signatures_made_total counter
 udns_dnssec_signatures_made_total 8
+# HELP udns_dnssec_dynamic_signatures_total On-the-fly DNSSEC signatures created for dynamic synthesis ($GENERATE and Auto-PTR) and RFC 4470 proofs.
+# TYPE udns_dnssec_dynamic_signatures_total counter
+udns_dnssec_dynamic_signatures_total 11
+# HELP udns_dnssec_dynamic_cache_hits_total Cache hits served from the on-the-fly DNSSEC LRU cache without consuming signing quota.
+# TYPE udns_dnssec_dynamic_cache_hits_total counter
+udns_dnssec_dynamic_cache_hits_total 12
+# HELP udns_dnssec_dynamic_limited_total On-the-fly DNSSEC signing operations rejected by the global or per-network rate limiter.
+# TYPE udns_dnssec_dynamic_limited_total counter
+udns_dnssec_dynamic_limited_total 13
 # HELP udns_dnssec_expired_zones Zones with a signature that is out of its time in their answers.
 # TYPE udns_dnssec_expired_zones gauge
 udns_dnssec_expired_zones 6

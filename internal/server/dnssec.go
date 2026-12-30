@@ -161,7 +161,10 @@ func (s *Signer) Status(zone store.Key) (DNSSECStatus, error) {
 			out.Answers = StateSigned
 		}
 		if signed != nil && denialOf(signed) != d.Denial {
-			out.Denial, out.NextDenial = denialOf(signed), d.Denial
+			out.Denial = denialOf(signed)
+			if signed.DynamicSigner() == nil {
+				out.NextDenial = d.Denial
+			}
 		}
 		if s.group != nil && ((out.Step == StepWaitZone && s.isAlgRollover(z.Key, d)) || out.Step == StepWaitAlgRetire || hasActiveDiffAlgSpare(d)) {
 			if pg, ok := s.group.(publishedCapabilityGroup); ok && pg.HasLegacyPeerWithoutPublished() {
@@ -345,6 +348,7 @@ func (s *Signer) Change(ctx context.Context, c store.DNSSECChange) (store.Result
 	}
 	res, err := s.store.ChangeDNSSEC(ctx, c)
 	if err == nil {
+		s.reconcileZoneDynamics(c.Zone)
 		// Start counting and persist any new/latched wait right away so wait_until and
 		// withdrawn-key markers survive restarts immediately.
 		if changed, _ := s.count(s.store.SecureZones()); changed {

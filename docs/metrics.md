@@ -85,7 +85,7 @@ They are absent only when `dns.listen`, `dot.listen`, `doq.listen` and `doh.enab
 | `udns_responses_truncated_total` | counter | DNS responses sent with the Truncated (`TC`) bit set |
 | `udns_socket_rx_errors_total` | counter | errors receiving DNS packets on network sockets |
 | `udns_socket_tx_errors_total` | counter | errors transmitting DNS responses on network sockets |
-| `udns_zone_memory_bytes` | gauge | consolidated estimated memory in bytes used by served zones, including DNSSEC signatures and denial chains |
+| `udns_zone_memory_bytes` | gauge | consolidated estimated memory in bytes used by served zones, including DNSSEC signatures, denial chains, and on-the-fly DNSSEC LRU caches |
 
 [DNS protocol](dns.md#counts-and-times-of-the-answers) says what counts, and what the times include. A combination of
 `transport`, `type` and `rcode` that never happened is absent from `udns_dns_answers_total`, while
@@ -141,6 +141,9 @@ whether loaded from files or managed through ACME.
 | `udns_dnssec_steps{step}` | gauge | zones with DNSSEC, by [what is missing](dnssec.md#steps) for their next state: `none`; `publish_ds`, `replace_ds` and `remove_ds`, which somebody does at the registrar; `wait_alg_sig`, `wait_zone_ttl`, `wait_ds_ttl` and `wait_alg_retire`, which end by themselves |
 | `udns_dnssec_longest_wait_seconds` | gauge | time left of the longest of these waits, or zero |
 | `udns_dnssec_signatures_made_total` | counter | signatures made since the start, for edits, renewals and changes of keys |
+| `udns_dnssec_dynamic_signatures_total` | counter | on-the-fly DNSSEC signatures created for dynamic synthesis (`$GENERATE` and `Auto-PTR`) and RFC 4470 proofs |
+| `udns_dnssec_dynamic_cache_hits_total` | counter | cache hits served from the on-the-fly DNSSEC LRU cache without consuming signing quota |
+| `udns_dnssec_dynamic_limited_total` | counter | on-the-fly DNSSEC signing operations rejected by the global or per-network rate limiter |
 | `udns_dnssec_expired_zones` | gauge | zones with a signature in their answers that is out of its time |
 | `udns_dnssec_pending_signatures` | gauge | signatures still to be made of the zones that take long to sign |
 | `udns_dnssec_signatures_left_seconds` | gauge | for how long every signature in the answers is still valid, up to 14 days; absent when no zone is signed |

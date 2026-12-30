@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
@@ -98,6 +99,11 @@ type TransferOptions struct {
 	MaxRetry        time.Duration
 	MinExpire       time.Duration
 	MaxExpire       time.Duration
+	// MaxXFRExpand caps the maximum total synthetic $GENERATE records expanded during outbound
+	// AXFR for active rules with expand_in_xfr: true (default 4096 when 0 and !MaxXFRExpandSet;
+	// 0 with MaxXFRExpandSet or negative disables expansion; specs/023 §4.B, D-0072).
+	MaxXFRExpand    int
+	MaxXFRExpandSet bool
 	NotifyDebounce  time.Duration
 	NotifyBackoff   []time.Duration
 	DialTLSConfig   *tls.Config
@@ -133,6 +139,7 @@ type TransferManager struct {
 	maxRetrySec              int
 	minExpireSec             int
 	maxExpireSec             int
+	maxXFRExpand             int
 	notifyDebounce           time.Duration
 	notifyBackoff            []time.Duration
 	dialTLSConfig            *tls.Config
@@ -205,6 +212,17 @@ func NewTransferManager(o TransferOptions) *TransferManager {
 	if rf == nil {
 		rf = rand.Float64
 	}
+	maxXFRExpand := o.MaxXFRExpand
+	switch {
+	case o.MaxXFRExpandSet:
+		if maxXFRExpand < 0 {
+			maxXFRExpand = 0
+		}
+	case maxXFRExpand == 0:
+		maxXFRExpand = dns.DefaultGenerateMaxExpand
+	case maxXFRExpand < 0:
+		maxXFRExpand = 0
+	}
 	tm := &TransferManager{
 		store:             o.Store,
 		keys:              o.Keys,
@@ -220,6 +238,7 @@ func NewTransferManager(o TransferOptions) *TransferManager {
 		maxRetrySec:       int(o.MaxRetry / time.Second),
 		minExpireSec:      int(o.MinExpire / time.Second),
 		maxExpireSec:      int(o.MaxExpire / time.Second),
+		maxXFRExpand:      maxXFRExpand,
 		notifyDebounce:    debounce,
 		notifyBackoff:     backoff,
 		dialTLSConfig:     o.DialTLSConfig,
@@ -1008,7 +1027,7 @@ func (m *TransferManager) HandleStreamTransfer(ctx context.Context, w io.Writer,
 		return
 	}
 
-	z, ede := m.resolveTransferZone(zname, rule.View)
+	snap, z, ede := m.resolveTransferZoneWithSnapshot(zname, rule.View)
 	if z == nil || isWithheld(z) {
 		if ede == 0 {
 			ede = dns.EDENotReady
@@ -1022,6 +1041,11 @@ func (m *TransferManager) HandleStreamTransfer(ctx context.Context, w io.Writer,
 		m.writeSimpleXFRReply(w, &req, rawMsg, dns.RCodeServFail, dns.EDENotReady, ts, false, 0)
 		m.recordXFROut(proto, qtypeStr, "error")
 		return
+	}
+
+	var genSet *store.CompiledGenerateSet
+	if zi.Kind == store.ZoneKindPrimary && m.maxXFRExpand > 0 {
+		genSet = snap.LookupGenerate(zname, rule.View)
 	}
 
 	wantExpire := false
@@ -1054,8 +1078,9 @@ func (m *TransferManager) HandleStreamTransfer(ctx context.Context, w io.Writer,
 				m.recordXFROut(proto, "ixfr", "ok")
 				return
 			}
-			// Try continuous IXFR diff chain (only for default view of primary/catalog zones).
-			if rule.View == "" && !zi.Kind.IsSecondary() {
+			// Try continuous IXFR diff chain (only for default view of primary/catalog zones
+			// without active expand_in_xfr rules, whose synthetic expansions are not in IXFR diffs).
+			if rule.View == "" && !zi.Kind.IsSecondary() && !hasExpandInXFR(genSet) {
 				diffs, continuous, err := m.store.IXFRDiffs(xctx, zname, clientSerial)
 				if err == nil && continuous && len(diffs) > 0 {
 					if ixfrRecords, ok := buildIXFRRecords(z, soaRec, diffs); ok {
@@ -1075,7 +1100,15 @@ func (m *TransferManager) HandleStreamTransfer(ctx context.Context, w io.Writer,
 		// Automatic fallback to full AXFR (RFC 1995 §2).
 	}
 
-	axfrRecords := buildAXFRRecords(z, soaRec)
+	axfrRecords, expandEDE, ok := m.buildExpandedAXFRRecords(xctx, snap, z, genSet, soaRec)
+	if !ok {
+		if expandEDE == 0 {
+			expandEDE = dns.EDEOther
+		}
+		m.writeSimpleXFRReply(w, &req, rawMsg, dns.RCodeServFail, expandEDE, ts, false, 0)
+		m.recordXFROut(proto, qtypeStr, "error")
+		return
+	}
 	if err := m.streamRecords(xctx, w, &req, axfrRecords, ts, wantExpire, expireSec); err != nil {
 		m.recordXFROut(proto, qtypeStr, "error")
 		return
@@ -1084,13 +1117,18 @@ func (m *TransferManager) HandleStreamTransfer(ctx context.Context, w io.Writer,
 }
 
 func (m *TransferManager) resolveTransferZone(zname dns.Name, view string) (*dns.Zone, uint16) {
+	_, z, ede := m.resolveTransferZoneWithSnapshot(zname, view)
+	return z, ede
+}
+
+func (m *TransferManager) resolveTransferZoneWithSnapshot(zname dns.Name, view string) (store.ServedSnapshot, *dns.Zone, uint16) {
 	snap := m.store.ServedSnapshot()
 	if snap.Zones == nil {
-		return nil, dns.EDENotReady
+		return snap, nil, dns.EDENotReady
 	}
 	if secSt, ok := snap.SecondaryStatus(zname); ok {
 		if secSt.State == "expired" || (!secSt.ExpireAt.IsZero() && !m.now().Before(secSt.ExpireAt)) {
-			return nil, dns.EDEExpired
+			return snap, nil, dns.EDEExpired
 		}
 	}
 	defZone := snap.Zones.Find(zname, dns.TypeSOA)
@@ -1098,23 +1136,290 @@ func (m *TransferManager) resolveTransferZone(zname dns.Name, view string) (*dns
 		defZone = snap.CatalogZone(zname)
 	}
 	if defZone == nil || !defZone.Name().Equal(zname) {
-		return nil, dns.EDENotReady
+		return snap, nil, dns.EDENotReady
 	}
 	if view == "" {
 		if isWithheld(defZone) {
-			return nil, dns.EDENotReady
+			return snap, nil, dns.EDENotReady
 		}
-		return defZone, 0
+		return snap, defZone, 0
 	}
 	for _, vr := range snap.Views(zname) {
 		if vr.Name == view {
 			if isWithheld(vr.Zone) {
-				return nil, dns.EDENotReady
+				return snap, nil, dns.EDENotReady
 			}
-			return vr.Zone, 0
+			return snap, vr.Zone, 0
 		}
 	}
-	return nil, dns.EDENotReady
+	return snap, nil, dns.EDENotReady
+}
+
+type xfrOwnerType struct {
+	owner string
+	typ   dns.Type
+}
+
+func hasExpandInXFR(genSet *store.CompiledGenerateSet) bool {
+	if genSet == nil {
+		return false
+	}
+	for i := range genSet.Rules {
+		if genSet.Rules[i].ExpandInXFR && genSet.Rules[i].Rule != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func estimateAXFRWireBytes(records []dns.Record) int64 {
+	var total int64
+	for i := range records {
+		total += int64(records[i].Name.Len()) + 10 + int64(len(records[i].Data))
+	}
+	return total
+}
+
+// buildExpandedAXFRRecords builds the full AXFR record stream for z, expanding active
+// $GENERATE rules marked expand_in_xfr: true within m.maxXFRExpand and m.maxZoneSize while
+// omitting explicit overrides and suppress_paired_override collisions. For DNSSEC-signed
+// primary zones, expanded RRsets and a coherent NSEC chain over the exported zone are signed
+// with the zone's active CSK keys (clearing private keys immediately on return per D-0064).
+func (m *TransferManager) buildExpandedAXFRRecords(
+	ctx context.Context,
+	snap store.ServedSnapshot,
+	z *dns.Zone,
+	genSet *store.CompiledGenerateSet,
+	soaRec dns.Record,
+) ([]dns.Record, uint16, bool) {
+	if !hasExpandInXFR(genSet) || m.maxXFRExpand <= 0 {
+		return buildAXFRRecords(z, soaRec), 0, true
+	}
+
+	remaining := m.maxXFRExpand
+	sz := signedZone(z)
+	isSigned := sz != nil
+	expandedByOwnerType := make(map[xfrOwnerType]bool)
+	expandedOwners := make(map[string]bool)
+	expandedCNAMEOwners := make(map[string]bool)
+	var expandedSets []dns.RRset
+
+	for i := range genSet.Rules {
+		entry := &genSet.Rules[i]
+		if !entry.ExpandInXFR || entry.Rule == nil {
+			continue
+		}
+		if remaining <= 0 {
+			break
+		}
+		total, exact := entry.Rule.RangeCount()
+		if !exact || total > uint64(m.maxXFRExpand) {
+			continue
+		}
+		skip := func(owner dns.Name, typ dns.Type) bool {
+			low := owner.Lower()
+			res := z.Lookup(low, dns.TypeANY)
+			switch res.Kind {
+			case dns.Referral, dns.Redirect:
+				return true
+			case dns.Found:
+				if !res.Wildcard {
+					if res.Set.Type == dns.TypeCNAME {
+						return true
+					}
+					if entry.OverrideMode == dns.GenerateOverrideOwner {
+						return true
+					}
+					if typ == dns.TypeCNAME {
+						return true
+					}
+					if _, hasSame := z.FindSet(low, typ); hasSame {
+						return true
+					}
+				}
+			}
+			if entry.SuppressPairedOverride && !entry.LinkedZone.IsRoot() && isSuppressedByPairedOverride(snap, entry, low) {
+				return true
+			}
+			lowStr := low.String()
+			if expandedCNAMEOwners[lowStr] {
+				return true
+			}
+			if typ == dns.TypeCNAME && expandedOwners[lowStr] {
+				return true
+			}
+			return expandedByOwnerType[xfrOwnerType{owner: lowStr, typ: typ}]
+		}
+		sets, err := entry.Rule.Expand(remaining, skip)
+		if err != nil {
+			continue
+		}
+		nRecs := 0
+		for j := range sets {
+			nRecs += sets[j].Len()
+		}
+		if nRecs == 0 || nRecs > remaining {
+			continue
+		}
+		remaining -= nRecs
+		for j := range sets {
+			s := sets[j]
+			lowStr := s.Name.Lower().String()
+			expandedByOwnerType[xfrOwnerType{owner: lowStr, typ: s.Type}] = true
+			expandedOwners[lowStr] = true
+			if s.Type == dns.TypeCNAME {
+				expandedCNAMEOwners[lowStr] = true
+			}
+			if isSigned && s.TTL > dnssec.MaxTTL {
+				s.TTL = dnssec.MaxTTL
+			}
+			expandedSets = append(expandedSets, s)
+		}
+	}
+
+	if len(expandedSets) == 0 {
+		return buildAXFRRecords(z, soaRec), 0, true
+	}
+
+	expandedZone, _ := z.Patch(expandedSets)
+	if !isSigned {
+		if updated, changed, err := dns.RecomputeZONEMD(expandedZone); err == nil && changed {
+			expandedZone = updated
+		}
+		if m.maxZoneSize > 0 && expandedZone.EstimatedBytes() > m.maxZoneSize {
+			return nil, dns.EDEOther, false
+		}
+		recs := buildAXFRRecords(expandedZone, soaRec)
+		if m.maxZoneSize > 0 && estimateAXFRWireBytes(recs) > m.maxZoneSize {
+			return nil, dns.EDEOther, false
+		}
+		return recs, 0, true
+	}
+
+	// DNSSEC-signed primary zone: load active signing keys, sign expanded RRsets and a coherent
+	// closed NSEC chain over explicit + expanded records, then immediately clear private keys (D-0064).
+	privKeys, published, ok := m.loadActiveSigningKeys(ctx, z, sz)
+	defer func() {
+		for _, pk := range privKeys {
+			pk.Clear()
+		}
+		clear(privKeys)
+	}()
+	if !ok {
+		return nil, dns.EDENotReady, false
+	}
+
+	signing, err := dnssec.StartWithOptions(
+		expandedZone,
+		dnssec.Config{Denial: dnssec.NSEC, Keys: privKeys},
+		dnssec.StartOptions{Published: published},
+		sz,
+	)
+	if err != nil {
+		return nil, dns.EDEOther, false
+	}
+	const xfrSignSlice = 64
+	now := m.now()
+	for signing.Missing() > 0 {
+		if ctx.Err() != nil {
+			return nil, dns.EDEOther, false
+		}
+		if err := signing.Sign(now, min(xfrSignSlice, signing.Missing())); err != nil {
+			return nil, dns.EDEOther, false
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, dns.EDEOther, false
+	}
+	expandedSigned, err := signing.FinishAt(now)
+	if err != nil {
+		return nil, dns.EDEOther, false
+	}
+	finalZone := expandedSigned.Zone().With(expandedSigned)
+	if m.maxZoneSize > 0 && dnssec.ZoneMemoryBytes(finalZone) > m.maxZoneSize {
+		return nil, dns.EDEOther, false
+	}
+	finalSOA := soaRec
+	if sr, _, found := zoneSOARecord(finalZone); found {
+		finalSOA = sr
+	}
+	recs := buildAXFRRecords(finalZone, finalSOA)
+	if m.maxZoneSize > 0 && estimateAXFRWireBytes(recs) > m.maxZoneSize {
+		return nil, dns.EDEOther, false
+	}
+	return recs, 0, true
+}
+
+func (m *TransferManager) loadActiveSigningKeys(ctx context.Context, z *dns.Zone, sz *dnssec.Zone) ([]*dnssec.PrivateKey, []dnssec.PublicKey, bool) {
+	if m.store == nil || z == nil || sz == nil {
+		return nil, nil, false
+	}
+	dkRes := z.Lookup(z.Name(), dns.TypeDNSKEY)
+	if dkRes.Kind != dns.Found {
+		return nil, nil, false
+	}
+	var published []dnssec.PublicKey
+	for rec := range dkRes.Set.Records() {
+		pk, err := dnssec.ParsePublicKey(rec.Data)
+		if err != nil {
+			return nil, nil, false
+		}
+		if !slices.Contains(published, pk) {
+			published = append(published, pk)
+		}
+	}
+	if len(published) == 0 {
+		return nil, nil, false
+	}
+
+	zk := store.ZoneKey(z.Name())
+	secZone, err := m.store.SecureZone(zk)
+	if err != nil {
+		return nil, nil, false
+	}
+	wantKeys := sz.Keys()
+	privKeys := make([]*dnssec.PrivateKey, 0, len(wantKeys))
+	cleanup := func() {
+		for _, pk := range privKeys {
+			pk.Clear()
+		}
+		clear(privKeys)
+	}
+	for _, pub := range wantKeys {
+		pubWire := pub.AppendData(nil)
+		var matched *store.DNSSECKey
+		for i := range secZone.DNSSEC.Keys {
+			if bytes.Equal(secZone.DNSSEC.Keys[i].PublicKey, pubWire) {
+				matched = &secZone.DNSSEC.Keys[i]
+				break
+			}
+		}
+		if matched == nil {
+			cleanup()
+			return nil, nil, false
+		}
+		meta, priv, perr := m.store.DNSSECKeyPrivate(ctx, zk, matched.ID)
+		if perr != nil {
+			cleanup()
+			return nil, nil, false
+		}
+		alg := meta.Algorithm
+		if alg == 0 {
+			alg = pub.Algorithm()
+		}
+		raw := priv.Reveal()
+		pk, kerr := dnssec.ParsePrivateKeyWithAlgorithm(alg, raw)
+		clear(raw)
+		if kerr != nil || pk.Public() != pub {
+			if pk != nil {
+				pk.Clear()
+			}
+			cleanup()
+			return nil, nil, false
+		}
+		privKeys = append(privKeys, pk)
+	}
+	return privKeys, published, true
 }
 
 func extractClientIXFRSerial(req *dns.Message) (uint32, bool) {

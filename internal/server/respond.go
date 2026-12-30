@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/dnssec"
 	"github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
@@ -457,7 +458,28 @@ func (r *Responder) respondContext(ctx context.Context, buf []byte, q Query) (re
 		}
 		return a.failEDE(dns.RCodeNotImp, dns.EDENotSupported)
 	}
-	return r.respond(&a, q.Source)
+	rep := r.respond(&a, q.Source)
+	if a.clearedSigner {
+		// The snapshot's DynamicSigner was cleared concurrently during a rollover/transition
+		// after we loaded ServedSnapshot; reset all per-attempt/per-zone state and re-read a
+		// fresh snapshot once so hybrid->static transitions never retain stale genSet/autoPTR.
+		a.clearedSigner = false
+		a.proof = proof{}
+		a.ede, a.hasEDE = 0, false
+		a.ecsResp, a.hasECSResp = dns.ECS{}, false
+		a.wantExpire, a.expireResp, a.hasExpireResp = false, 0, false
+		a.wantZoneVersion, a.hasZoneVersionResp, a.zoneVersionLabels, a.zoneVersionSerial = false, false, 0, 0
+		a.confineToZone = false
+		a.hasReportChannelResp, a.reportChannelResp = false, dns.Name{}
+		a.source = netip.Addr{}
+		a.snap = store.ServedSnapshot{}
+		a.genSet = nil
+		a.autoPTR = nil
+		a.weighted = nil
+		a.reply = Reply{tsigBytes: rep.tsigBytes}
+		return r.respond(&a, q.Source)
+	}
+	return rep
 }
 
 var dohBuffers sync.Pool
@@ -1336,8 +1358,14 @@ func (r *Responder) respond(a *answer, source netip.Addr) Reply {
 			a.expireResp = sec
 		}
 	}
-	if proofZoneOf(zone) == nil {
+	a.source = plainAddr(source)
+	a.snap = snap
+	if proofZoneOf(zone) == nil || (signedZone(zone) != nil && signedZone(zone).DynamicSigner() != nil) {
+		a.genSet = snap.LookupGenerate(zone.Name(), a.reply.View)
 		a.autoPTR = snap.AutoPTR(zone.Name())
+	} else {
+		a.genSet = nil
+		a.autoPTR = nil
 	}
 	a.weighted = snap.WeightedMap(zone)
 	if zone.MaxNameID() >= 4096 {
@@ -1468,8 +1496,12 @@ type answer struct {
 	hasReportChannelResp bool
 	reportChannelResp    dns.Name
 	shuffle              uint64
+	source               netip.Addr
+	snap                 store.ServedSnapshot
+	genSet               *store.CompiledGenerateSet
 	autoPTR              *dns.AutoPTR
 	weighted             map[store.SetID]*dns.WeightedPool
+	clearedSigner        bool
 }
 
 func (r *Responder) nextShuffleSeed() uint64 {
@@ -1608,6 +1640,9 @@ func (a *answer) fail(rcode dns.RCode) Reply {
 	if rcode != dns.RCodeNoError {
 		a.reply.category = rrlError
 		a.hasExpireResp = false
+		if rcode == dns.RCodeServFail {
+			a.hasZoneVersionResp = false
+		}
 	}
 	if err := a.begin(rcode); err != nil {
 		return a.broken(err)
@@ -1679,7 +1714,7 @@ func (a *answer) resolve(zones *dns.Zones, defZone, zone *dns.Zone) Reply {
 	}
 	name := q.Name // that r is about
 	typ := lookedUp(zone, q.Type)
-	r := zone.Lookup(name, typ)
+	r, synthetic := a.lookupStep(zone, name, typ)
 	// EDNS EXPIRE (RFC 7314 §7.3.1): attach only on authoritative NOERROR apex SOA answers.
 	if a.wantExpire && r.Kind == dns.Found {
 		a.hasExpireResp = true
@@ -1695,13 +1730,22 @@ func (a *answer) resolve(zones *dns.Zones, defZone, zone *dns.Zone) Reply {
 	if err := a.begin(dns.RCodeNoError); err != nil {
 		return a.broken(err)
 	}
+	var dynSigner *dnssec.DynamicSigner
+	if sz := signedZone(zone); sz != nil {
+		dynSigner = sz.DynamicSigner()
+	}
 	if a.query.HasEDNS && a.query.EDNS.DO {
 		a.proof.zone = proofZoneOf(zone)
+		a.proof.dynamic = dynSigner
 	}
 	a.reply.Name = sameAnswer(name, zone, &r)
 	// It is about the first name, whatever comes after an alias (RFC 6604, section 2.1).
 	a.b.Header.Authoritative = r.Kind != dns.Referral
-	if reply, ok := a.resolveOwn(zone, &r); ok {
+	if dynSigner != nil {
+		if reply, ok := a.resolveOwnDynamic(zone, name, &r, dynSigner); ok {
+			return reply
+		}
+	} else if reply, ok := a.resolveOwn(zone, &r); ok {
 		return reply
 	}
 	var followed [dns.MaxAliases]dns.Name
@@ -1710,29 +1754,48 @@ func (a *answer) resolve(zones *dns.Zones, defZone, zone *dns.Zone) Reply {
 		// aliases, at one that is already there, and at a name of another zone.
 		if i == len(followed) || slices.ContainsFunc(followed[:i], name.Equal) {
 			a.reply.category = classifyReply(q.Type, &r, a.b.Header.RCode)
-			return a.finishAliases()
+			return a.finishAliases(zone)
 		}
 		followed[i] = name
 		if r.Kind == dns.Redirect {
 			// RFC 6672, section 3.2: include DNAME (with RRSIG if DO=1) and synthesized CNAME (unsigned).
-			if a.add(dns.SectionAnswer, &r) {
+			if synthetic {
+				if st := a.addSynthetic(dns.SectionAnswer, r.Set); st != proofOK {
+					return a.failProof(st)
+				}
+			} else if a.add(dns.SectionAnswer, &r) {
 				return a.truncated()
 			}
-			cname, target, err := r.SynthesizeCNAME(name)
+			var (
+				cname  dns.RRset
+				target dns.Name
+				err    error
+			)
+			if synthetic {
+				cname, target, err = synthesizeDNAME(r.Set, name)
+			} else {
+				cname, target, err = r.SynthesizeCNAME(name)
+			}
 			if err != nil {
 				a.b.Header.RCode = dns.RCodeYXDomain
 				a.reply.RCode = dns.RCodeYXDomain
 				a.reply.category = rrlError
-				return a.finishAliases()
+				return a.finishAliases(zone)
 			}
 			if a.isFull(cname.AddTo(&a.b, dns.SectionAnswer)) {
 				return a.truncated()
 			}
 			name = target
 		} else {
-			a.expanded(name, &r)
-			if a.add(dns.SectionAnswer, &r) {
-				return a.truncated()
+			if synthetic {
+				if st := a.addSynthetic(dns.SectionAnswer, r.Set); st != proofOK {
+					return a.failProof(st)
+				}
+			} else {
+				a.expanded(name, &r)
+				if a.add(dns.SectionAnswer, &r) {
+					return a.truncated()
+				}
 			}
 			name = r.Target()
 		}
@@ -1740,33 +1803,23 @@ func (a *answer) resolve(zones *dns.Zones, defZone, zone *dns.Zone) Reply {
 			// confine-to-zone (F16, D-0063): never consult other hosted zones on this server.
 			if !name.IsSubdomainOf(zone.Name()) {
 				a.reply.category = classifyReply(q.Type, &r, a.b.Header.RCode)
-				return a.finishAliases()
+				return a.finishAliases(zone)
 			}
 		} else if zones.Find(name, q.Type) != defZone {
 			a.reply.category = classifyReply(q.Type, &r, a.b.Header.RCode)
-			return a.finishAliases()
+			return a.finishAliases(zone)
 		}
-		r = zone.Lookup(name, typ)
-	}
-
-	if r.Kind == dns.NoName && a.autoPTR != nil && proofZoneOf(zone) == nil {
-		if synth, exists, err := a.autoPTR.Synthesize(name, typ); err == nil && exists {
-			a.reply.Name = name
-			if synth.Type != 0 {
-				r.Kind = dns.Found
-				r.Set = synth.WithName(name)
-			} else {
-				r.Kind = dns.NoData
-			}
-		}
+		r, synthetic = a.lookupStep(zone, name, typ)
 	}
 
 	section := dns.SectionAuthority
 	switch r.Kind {
 	case dns.Found:
 		section = dns.SectionAnswer
-		a.expanded(name, &r)
-		a.applyWeighted(zone, &r)
+		if !synthetic {
+			a.expanded(name, &r)
+			a.applyWeighted(zone, &r)
+		}
 	case dns.NoName:
 		a.b.Header.RCode = dns.RCodeNXDomain // of the last name (RFC 6604, section 3)
 	case dns.NoSOA, dns.NotInZone:
@@ -1774,37 +1827,171 @@ func (a *answer) resolve(zones *dns.Zones, defZone, zone *dns.Zone) Reply {
 	}
 	a.reply.RCode = a.b.Header.RCode
 	a.reply.category = classifyReply(q.Type, &r, a.b.Header.RCode)
-	full := a.add(section, &r)
+	var st proofStatus
+	if synthetic {
+		st = a.addSynthetic(section, r.Set)
+	} else if a.add(section, &r) {
+		st = proofFull
+	}
+	if st != proofOK {
+		return a.failProof(st)
+	}
 	switch r.Kind {
 	case dns.Referral:
-		full = full || a.proveDelegation(zone, r.Set.Name)
+		st = a.proveDelegation(zone, r.Set.Name)
 	case dns.NoData, dns.NoName:
-		full = full || a.proveNegative(zone.Name(), name, &r)
+		st = a.proveNegative(zone, name, &r)
 	}
-	if full || a.proveExpanded() {
-		return a.truncated()
+	if st != proofOK {
+		return a.failProof(st)
 	}
-	var signatures dns.Signatures
-	if a.proof.zone != nil {
-		signatures = a.proof.zone
+	if st = a.proveExpanded(zone); st != proofOK {
+		return a.failProof(st)
 	}
-	switch err := r.AddAdditional(&a.b, a.tcp, signatures); {
-	case errors.Is(err, dns.ErrNoSpace) && a.tcp:
-		// The client has no larger transport to ask over, but it can go on with the servers and
-		// the addresses that fit. TC says that there are more (RFC 9471, section 3.1).
-		a.b.Header.Truncated = true
-	case errors.Is(err, dns.ErrNoSpace):
-		return a.truncated() // RFC 9471, section 3.1
-	case err != nil:
-		return a.broken(err)
+	if !synthetic {
+		var signatures dns.Signatures
+		if a.proof.zone != nil {
+			signatures = a.proof.zone
+		}
+		switch err := r.AddAdditional(&a.b, a.tcp, signatures); {
+		case errors.Is(err, dns.ErrNoSpace) && a.tcp:
+			// The client has no larger transport to ask over, but it can go on with the servers and
+			// the addresses that fit. TC says that there are more (RFC 9471, section 3.1).
+			a.b.Header.Truncated = true
+		case errors.Is(err, dns.ErrNoSpace):
+			return a.truncated() // RFC 9471, section 3.1
+		case err != nil:
+			return a.broken(err)
+		}
 	}
 	return a.finish()
 }
 
-// finishAliases ends an answer that only has aliases.
-func (a *answer) finishAliases() Reply {
-	if a.proveExpanded() {
+// lookupStep resolves (name, typ) in zone applying the strict precedence order of specs/023 §3:
+// (1) explicit tree (delegations, DNAME, CNAME, exact RRtype), (2) cross-zone suppress_paired_override,
+// (3) $GENERATE rules (own -> paired) -> Auto-PTR, (4) explicit wildcards (*) only when no concrete
+// generated name or closer generated ancestor exists.
+func (a *answer) lookupStep(zone *dns.Zone, name dns.Name, typ dns.Type) (r dns.Result, synthetic bool) {
+	r = zone.Lookup(name, typ)
+	if a.genSet == nil && a.autoPTR == nil {
+		return r, false
+	}
+	switch r.Kind {
+	case dns.Referral, dns.Redirect, dns.NoSOA, dns.NotInZone:
+		return r, false
+	case dns.Found, dns.Alias:
+		if !r.Wildcard {
+			return r, false
+		}
+	}
+
+	capDNSSEC := proofZoneOf(zone) != nil
+	if anc := findDynamicAncestorCutOrDNAME(a.snap, zone, a.genSet, name, capDNSSEC); anc.kind != dynNone {
+		if anc.kind == dynReferral {
+			return dns.Result{Kind: dns.Referral, Set: anc.set}, true
+		}
+		return dns.Result{Kind: dns.Redirect, Set: anc.set}, true
+	}
+
+	hasExplicitRRsets := false
+	if !r.Wildcard && r.Kind == dns.NoData {
+		if typ == dns.TypeDS {
+			if chk := zone.Lookup(name, dns.TypeNS); chk.Kind == dns.Referral {
+				return r, false
+			}
+		}
+		if anyRes := zone.Lookup(name, dns.TypeANY); anyRes.Kind == dns.Found && !anyRes.Wildcard {
+			if anyRes.Set.Type == dns.TypeCNAME {
+				return r, false
+			}
+			hasExplicitRRsets = true
+		}
+	}
+
+	m := synthesizeAt(a.snap, a.genSet, a.autoPTR, name, typ, hasExplicitRRsets, capDNSSEC)
+	switch m.kind {
+	case dynFound:
+		return dns.Result{Kind: dns.Found, Set: m.set, Encloser: name}, true
+	case dynAlias:
+		return dns.Result{Kind: dns.Alias, Set: m.set, Encloser: name}, true
+	case dynReferral:
+		return dns.Result{Kind: dns.Referral, Set: m.set}, true
+	case dynNoData:
+		if r.Kind == dns.NoData && !r.Wildcard {
+			return r, false
+		}
+		return makeNegativeResult(zone, name, dns.NoData, name), false
+	}
+
+	if r.Wildcard {
+		closer := closestDynamicEncloser(a.snap, zone, a.genSet, a.autoPTR, name, r.Encloser)
+		if closer.NumLabels() > r.Encloser.NumLabels() {
+			return makeNegativeResult(zone, name, dns.NoName, closer), false
+		}
+		return r, false
+	}
+
+	if r.Kind == dns.NoName {
+		r.Encloser = closestDynamicEncloser(a.snap, zone, a.genSet, a.autoPTR, name, r.Encloser)
+	}
+	return r, false
+}
+
+func makeNegativeResult(zone *dns.Zone, name dns.Name, kind dns.Kind, encloser dns.Name) dns.Result {
+	soaRes := zone.Lookup(zone.Name(), dns.TypeSOA)
+	if soaRes.Kind != dns.Found {
+		return dns.Result{Kind: dns.NoSOA, Encloser: encloser}
+	}
+	negTTL, _ := zone.NegativeTTL()
+	soaSet := soaRes.Set.WithName(soaRes.Set.Name.InLettersOf(name))
+	soaSet.TTL = negTTL
+	return dns.Result{
+		Kind:     kind,
+		Set:      soaSet,
+		Position: soaRes.Position,
+		Encloser: encloser,
+	}
+}
+
+func (a *answer) failProof(st proofStatus) Reply {
+	switch st {
+	case proofLimited:
+		return a.failEDE(dns.RCodeServFail, dns.EDEOther)
+	case proofCleared:
+		a.clearedSigner = true
+		return a.failEDE(dns.RCodeServFail, dns.EDENotReady)
+	default:
 		return a.truncated()
+	}
+}
+
+func (a *answer) addSynthetic(s dns.Section, rr dns.RRset) proofStatus {
+	var err error
+	if s == dns.SectionAnswer && rr.Len() > 1 &&
+		(rr.Type == dns.TypeA || rr.Type == dns.TypeAAAA || rr.Type == dns.TypeNS) {
+		err = rr.AddToShuffled(&a.b, s, a.shuffle)
+	} else {
+		err = rr.AddTo(&a.b, s)
+	}
+	if a.isFull(err) {
+		return proofFull
+	}
+	if a.proof.dynamic != nil && s == dns.SectionAnswer {
+		sig, limited, serr := a.proof.dynamic.SignRRset(rr, a.source)
+		if st := a.handleDynamicErr(limited, serr); st != proofOK {
+			return st
+		}
+		if a.isFull(sig.AddTo(&a.b, s)) {
+			return proofFull
+		}
+	}
+	return proofOK
+}
+
+// finishAliases ends an answer that only has aliases.
+func (a *answer) finishAliases(zone *dns.Zone) Reply {
+	if st := a.proveExpanded(zone); st != proofOK {
+		return a.failProof(st)
 	}
 	return a.finish()
 }

@@ -3103,14 +3103,14 @@ func TestUpdatePreEnqueueRateLimitUDPAndTCP(t *testing.T) {
 }
 
 type finishedZonesSpyStore struct {
-	ZoneStore
+	*store.Store
 	mu       sync.Mutex
 	finished []store.Key
 	resigned []store.Key
 }
 
 func (f *finishedZonesSpyStore) SecureZones() []store.SecureZone {
-	all := f.ZoneStore.SecureZones()
+	all := f.Store.SecureZones()
 	// Place all default zones before all named views so two default zones finish before any
 	// named view of the first zone is evaluated in tend().
 	defaults := make([]store.SecureZone, 0, len(all))
@@ -3131,14 +3131,21 @@ func (f *finishedZonesSpyStore) ChangeDNSSEC(ctx context.Context, c store.DNSSEC
 		f.finished = append(f.finished, c.Zone)
 		f.mu.Unlock()
 	}
-	return f.ZoneStore.ChangeDNSSEC(ctx, c)
+	return f.Store.ChangeDNSSEC(ctx, c)
 }
 
 func (f *finishedZonesSpyStore) Resign(ctx context.Context, zones ...store.Key) ([]store.NotSigned, error) {
 	f.mu.Lock()
 	f.resigned = append(f.resigned, zones...)
 	f.mu.Unlock()
-	return f.ZoneStore.Resign(ctx, zones...)
+	return f.Store.Resign(ctx, zones...)
+}
+
+func (f *finishedZonesSpyStore) reset() {
+	f.mu.Lock()
+	f.finished = nil
+	f.resigned = nil
+	f.mu.Unlock()
 }
 
 func TestTendFinishedZonesSkipsRedundantViewResign(t *testing.T) {
@@ -3149,7 +3156,16 @@ func TestTendFinishedZonesSkipsRedundantViewResign(t *testing.T) {
 		s.addView(z, "internal", store.ViewData{Priority: 10, Networks: []string{"10.0.0.0/8"}})
 		s.setView(z, "internal", "www", dns.TypeA, "10.0.0.1")
 	}
-	s.start(s.tuning())
+	spy := &finishedZonesSpyStore{Store: s.Store}
+	tun := s.tuning()
+	tun.check = time.Hour
+	signer := newSigner(SignerOptions{Store: spy, Logger: s.log, Memory: s.limit}, tun)
+	s.Signer = signer
+	must(t, s.Start(t.Context()))
+	t.Cleanup(func() {
+		s.slices.Store(unlimited)
+		must(t, signer.Shutdown(context.Background()))
+	})
 
 	// Enable and confirm DNSSEC on all three zones.
 	for _, z := range []string{"alpha", "beta", "gamma"} {
@@ -3183,8 +3199,7 @@ func TestTendFinishedZonesSkipsRedundantViewResign(t *testing.T) {
 	s.ran.Add(int64(25 * time.Hour))
 	s.clock.add(25 * time.Hour)
 
-	spy := &finishedZonesSpyStore{ZoneStore: s.store}
-	s.store = spy
+	spy.reset()
 	s.tend(t.Context())
 
 	spy.mu.Lock()

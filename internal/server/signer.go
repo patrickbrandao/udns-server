@@ -126,6 +126,35 @@ type Signer struct {
 	toldExpired time.Time
 	expired     int
 	failed      map[waitKey]string // the errors of fail
+
+	// On-the-fly DNSSEC signing state for zones with dynamic synthesis ($GENERATE / Auto-PTR, D-0072).
+	dynamicCfg        DynamicDNSSECConfig
+	stopped           bool                        // protected by mu; set by Shutdown before clearing dynamics
+	dynamics          map[store.Key]*dynamicEntry // protected by mu
+	pendingRetire     []*dnssec.DynamicSigner     // protected by mu; cleared once absent from live snapshot
+	dynRetiredSigs    atomic.Uint64
+	dynRetiredHits    atomic.Uint64
+	dynRetiredLimited atomic.Uint64
+}
+
+type storeSubscriber interface {
+	Subscribe() *store.Subscription
+}
+
+type dynamicEntry struct {
+	dyn      *dnssec.DynamicSigner
+	zone     atomic.Pointer[dns.Zone]
+	seenLive bool
+}
+
+// DynamicDNSSECConfig configures on-the-fly DNSSEC signing and RFC 4470 minimally covering NSEC
+// proofs for zones with active dynamic synthesis ($GENERATE or Auto-PTR) (specs/023 §4.A, D-0072).
+// Zero fields use safe defaults (16384 cache entries, 6h SigTTL, 2000/s global, 50/s per net).
+type DynamicDNSSECConfig struct {
+	CacheSize      int
+	SigTTL         time.Duration
+	GlobalSignRate int
+	PerNetSignRate int
 }
 
 // spareRetireLatch records a deferred spareRetireWait latch produced by targetOf and applied
@@ -148,13 +177,15 @@ type algPubLatch struct {
 
 // target is a zone as it has to be signed.
 type target struct {
-	zone      *dns.Zone // with the sets of dnssec.ApexSets
-	config    dnssec.Config
-	published []dnssec.PublicKey // keys published in the apex DNSKEY RRset
-	weighted  []*dns.WeightedPool
-	latches   []spareRetireLatch
-	noPubs    []*store.DNSSECKey // DSRemoved keys suppressed from DNSKEY (persisted via dsnopub/<id>)
-	algPubs   []algPubLatch      // incoming Algorithm Rollover keys published in DNSKEY (persisted via algpub/<id>)
+	key        store.Key
+	zone       *dns.Zone // with the sets of dnssec.ApexSets
+	config     dnssec.Config
+	published  []dnssec.PublicKey // keys published in the apex DNSKEY RRset
+	weighted   []*dns.WeightedPool
+	hasDynamic bool
+	latches    []spareRetireLatch
+	noPubs     []*store.DNSSECKey // DSRemoved keys suppressed from DNSKEY (persisted via dsnopub/<id>)
+	algPubs    []algPubLatch      // incoming Algorithm Rollover keys published in DNSKEY (persisted via algpub/<id>)
 }
 
 // apart is a zone that is being signed apart, as it was when that began. What is edited meanwhile is signed
@@ -181,6 +212,9 @@ type SignerOptions struct {
 	Group Group
 	// Built is when the program was made, if it is known: no clock that is right is before it.
 	Built time.Time
+	// Dynamic configures on-the-fly DNSSEC signing for zones with dynamic synthesis ($GENERATE / Auto-PTR).
+	// Zero fields use safe defaults (16384 cache entries, 6h SigTTL, 2000/s global, 50/s per net).
+	Dynamic DynamicDNSSECConfig
 }
 
 // NewSigner returns a Signer, which does nothing before Start.
@@ -189,9 +223,11 @@ func NewSigner(o SignerOptions) *Signer { return newSigner(o, defaultSignerTunin
 func newSigner(o SignerOptions, t signerTuning) *Signer {
 	return &Signer{
 		store: o.Store, log: o.Logger, tuning: t, memory: newMemory(o.Memory, t.now), group: o.Group, built: o.Built,
-		wake: make(chan struct{}, 1), done: make(chan struct{}),
+		dynamicCfg: o.Dynamic,
+		wake:       make(chan struct{}, 1), done: make(chan struct{}),
 		apart: map[store.Key]*apart{}, waiting: map[store.Key]bool{}, waits: map[waitKey]wait{}, shown: map[waitKey]bool{}, uncovered: map[store.Key]time.Duration{},
 		retry: map[store.Key]time.Duration{}, told: map[store.Key]string{}, failed: map[waitKey]string{},
+		dynamics: map[store.Key]*dynamicEntry{},
 	}
 }
 
@@ -213,31 +249,39 @@ func (s *Signer) Start(ctx context.Context) error {
 	s.report()
 	s.tend(ctx) // before the first answer, for what the answers do not have yet
 	running, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	var sub *store.Subscription
+	if subber, ok := s.store.(storeSubscriber); ok {
+		sub = subber.Subscribe()
+	}
 	s.mu.Lock()
 	s.cancel = cancel
 	s.mu.Unlock()
-	go s.run(running)
+	go s.run(running, sub)
 	return nil
 }
 
-// Shutdown stops what is being signed apart, which begins again in the next start. The store still signs
-// what is edited. It is a safe no-op if s is nil or Start was not called. It returns the error of ctx if
-// it ends first.
+// Shutdown stops what is being signed apart, zeroes any in-memory on-the-fly DNSSEC private keys
+// (D-0064), and waits for the background loop to finish. It is a safe no-op if s is nil or Start
+// was not called. It returns the error of ctx if it ends first.
 func (s *Signer) Shutdown(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
 	s.mu.Lock()
+	s.stopped = true
 	cancel := s.cancel
 	s.mu.Unlock()
 	if cancel == nil {
+		s.clearAllDynamics()
 		return nil
 	}
 	cancel()
 	select {
 	case <-s.done:
+		s.clearAllDynamics()
 		return nil
 	case <-ctx.Done():
+		s.clearAllDynamics()
 		return ctx.Err()
 	}
 }
@@ -250,6 +294,13 @@ func (s *Signer) sign(ctx context.Context, z store.ZoneToSign) (served *dns.Zone
 		}
 		s.notice(&z, served)
 	}()
+	// Mandatory LRU invalidation on every Sign call for dynamic zones (task 136 note B-3),
+	// including when signing is deferred to s.apart or fails back to z.Signed.
+	if z.HasDynamicSynthesis && z.Signed != nil {
+		if old := signedZone(z.Signed); old != nil && old.DynamicSigner() != nil {
+			old.DynamicSigner().Invalidate()
+		}
+	}
 	r := renewalFromContext(ctx, z.Key)
 	until := s.tuning.now().Add(s.tuning.wait)
 	untilRun := s.tuning.running() + s.tuning.wait
@@ -344,9 +395,11 @@ func (s *Signer) mayHaveDS(zone store.Key, d *store.DNSSEC, k *store.DNSSECKey, 
 // whose private part is not here. Without the one of a key whose DS is published, nothing that the
 // others sign would be of use, so it is an error. targetOf is pure (it never mutates s.waits).
 func (s *Signer) targetOf(z *store.ZoneToSign, d *store.DNSSEC) (t target, err error) {
-	if d.Denial == store.DenialNSEC {
+	t.key = z.Key
+	if d.Denial == store.DenialNSEC || z.HasDynamicSynthesis {
 		t.config.Denial = dnssec.NSEC
 	}
+	t.hasDynamic = z.HasDynamicSynthesis
 	var published []dnssec.PublicKey
 	var seen []dnssec.PublicKey
 	algRoll := s.isAlgRollover(z.Key, d)
@@ -554,6 +607,9 @@ func (s *Signer) signNow(ctx context.Context, z *store.ZoneToSign, want target, 
 				r.deferWork(max(1, a.left))
 			}
 			s.mu.Unlock()
+			if z.HasDynamicSynthesis && base != nil && base.DynamicSigner() != nil {
+				base.DynamicSigner().Invalidate()
+			}
 			return nil, false, store.ErrSigningApart
 		}
 		base = a.ready
@@ -607,10 +663,24 @@ func (s *Signer) signNow(ctx context.Context, z *store.ZoneToSign, want target, 
 		if pureRenewal {
 			r.deferWork(renewed)
 		}
+		if z.HasDynamicSynthesis && base != nil && base.DynamicSigner() != nil {
+			base.DynamicSigner().Invalidate()
+		}
 		s.leave(&apart{key: z.Key, want: want, signing: signing, left: left, pending: int64(left) * sigBytes, renewing: pureRenewal})
 		return nil, true, store.ErrSigningApart
 	}
 	signed, err := signing.FinishAt(s.tuning.now())
+	if err == nil {
+		if z.HasDynamicSynthesis {
+			var dyn *dnssec.DynamicSigner
+			dyn, err = s.ensureDynamicSigner(z.Key, signed.Zone(), want.config.Keys)
+			if err == nil {
+				signed = signed.WithDynamicSigner(dyn)
+			}
+		} else {
+			s.deferRetireDynamicKey(z.Key)
+		}
+	}
 	if err == nil {
 		s.mu.Lock()
 		delete(s.waiting, z.Key)
@@ -838,13 +908,15 @@ func alignTargetToOldSigned(z *store.ZoneToSign, base target, oldSigned *dnssec.
 
 	returned = signingKeys
 	return target{
+		key:  z.Key,
 		zone: oldZone,
 		config: dnssec.Config{
 			Denial: oldSigned.Denial(),
 			Keys:   signingKeys,
 		},
-		published: published,
-		weighted:  oldSigned.WeightedPools(),
+		published:  published,
+		weighted:   oldSigned.WeightedPools(),
+		hasDynamic: oldSigned.DynamicSigner() != nil,
 	}, true
 }
 
@@ -889,6 +961,9 @@ func (s *Signer) signOver(ctx context.Context, over *dns.Zone, before target, r 
 			return a.Equal(b)
 		})
 	if structural == 0 && renewed == 0 && sameOld {
+		if before.hasDynamic && old != nil && old.DynamicSigner() != nil {
+			old.DynamicSigner().Invalidate()
+		}
 		return nil
 	}
 	if ctx.Err() != nil {
@@ -897,6 +972,17 @@ func (s *Signer) signOver(ctx context.Context, over *dns.Zone, before target, r 
 	signed, err := signing.FinishAt(s.tuning.now())
 	if err != nil {
 		return nil
+	}
+	if before.hasDynamic {
+		key := before.key
+		if key.Zone.IsRoot() {
+			key = store.ZoneKey(signed.Zone().Name())
+		}
+		dyn, derr := s.ensureDynamicSigner(key, signed.Zone(), before.config.Keys)
+		if derr != nil {
+			return nil
+		}
+		signed = signed.WithDynamicSigner(dyn)
 	}
 	r.done(renewed)
 	return signed.Zone().With(signed)
@@ -987,6 +1073,7 @@ func (s *Signer) isRenewingApart(key store.Key) bool {
 
 func sameTargetConfig(a, b target) bool {
 	return a.config.Denial == b.config.Denial &&
+		a.hasDynamic == b.hasDynamic &&
 		slices.EqualFunc(a.config.Keys, b.config.Keys, func(a, b *dnssec.PrivateKey) bool { return a.Public() == b.Public() }) &&
 		slices.Equal(a.published, b.published) &&
 		slices.EqualFunc(a.weighted, b.weighted, func(x, y *dns.WeightedPool) bool { return x.Equal(y) })
@@ -1014,8 +1101,11 @@ func (s *Signer) leave(a *apart) {
 
 // run signs the zones that are left and, from time to time, looks at all of them, counts the waits and renews
 // signatures.
-func (s *Signer) run(ctx context.Context) {
+func (s *Signer) run(ctx context.Context, sub *store.Subscription) {
 	defer close(s.done)
+	if sub != nil {
+		defer sub.Close()
+	}
 	defer func() {
 		s.mu.Lock()
 		leftovers := make([]*apart, 0, len(s.apart))
@@ -1027,6 +1117,7 @@ func (s *Signer) run(ctx context.Context) {
 		for _, a := range leftovers {
 			clearTarget(a.want)
 		}
+		s.clearAllDynamics()
 	}()
 	defer s.protect(func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveLimit)
@@ -1034,6 +1125,10 @@ func (s *Signer) run(ctx context.Context) {
 		s.count(s.store.SecureZones())
 		s.save(ctx)
 	}, nil)
+	var subCh <-chan struct{}
+	if sub != nil {
+		subCh = sub.Ready()
+	}
 	checks, ticks := time.NewTicker(s.tuning.check), time.NewTicker(s.tuning.tick)
 	defer checks.Stop()
 	defer ticks.Stop()
@@ -1062,6 +1157,9 @@ func (s *Signer) run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 		case <-s.wake:
+		case <-subCh:
+			sub.Take()
+			s.protect(func() { s.reconcileAllDynamics() }, nil)
 		case <-checks.C:
 			s.protect(func() { s.check(ctx) }, nil)
 		case <-ticks.C:
@@ -1227,6 +1325,7 @@ func (s *Signer) report() {
 		zone := findServed(zones, snap, hasSnap, secure, k)
 		return zone == nil || zone.Attached() == nil && !slices.ContainsFunc(notSigned, func(n store.NotSigned) bool { return n.Zone == k })
 	})
+	s.reconcileDynamics(zones, snap, hasSnap, secure)
 	if apart > 0 && !s.toldApart {
 		s.log.Log(log.TypeService, log.LevelInfo, "there are zones that take long to sign, and enter the answers when they are ready",
 			log.Int("zones", apart), log.Int("withheld", withheld))
@@ -1366,6 +1465,10 @@ type SignerStats struct {
 	Steps map[Step]int
 	// Wait is the longest wait of a step that has not ended.
 	Wait time.Duration
+	// On-the-fly DNSSEC counters for hybrid dynamic zones ($GENERATE / Auto-PTR, D-0072).
+	DynamicSignatures uint64
+	DynamicCacheHits  uint64
+	DynamicLimited    uint64
 }
 
 // Stats returns how the zones are. It takes little time, whatever their size.
@@ -1373,10 +1476,14 @@ func (s *Signer) Stats() SignerStats {
 	stats := SignerStats{Zones: map[SigningState]int{StateSigned: 0, StateOutdated: 0, StateUnsigned: 0, StateWithheld: 0}, Left: dnssec.Validity, Made: s.made.Load(), Steps: map[Step]int{}}
 	zones, snap, hasSnap, secure := s.servedSnapshot()
 	now := s.tuning.now()
+	liveDyn := make(map[*dnssec.DynamicSigner]bool)
 	eachServed(zones, snap, hasSnap, secure, func(_ store.Key, zone *dns.Zone) {
 		z := signedZone(zone)
 		if z == nil {
 			return
+		}
+		if ds := z.DynamicSigner(); ds != nil {
+			liveDyn[ds] = true
 		}
 		stats.Zones[StateSigned]++
 		left := z.TimeLeft(now)
@@ -1405,5 +1512,247 @@ func (s *Signer) Stats() SignerStats {
 	for _, a := range s.apart {
 		stats.Pending += a.left
 	}
+	for k, entry := range s.dynamics {
+		if entry == nil || entry.dyn == nil {
+			delete(s.dynamics, k)
+			continue
+		}
+		if liveDyn[entry.dyn] {
+			entry.seenLive = true
+		} else if entry.seenLive && s.apart[k] == nil {
+			delete(s.dynamics, k)
+			s.retireDynamicLocked(entry.dyn)
+		}
+	}
+	s.flushPendingRetireLocked(liveDyn)
+	dynSigs := s.dynRetiredSigs.Load()
+	dynHits := s.dynRetiredHits.Load()
+	dynLimited := s.dynRetiredLimited.Load()
+	for _, entry := range s.dynamics {
+		ds := entry.dyn.Stats()
+		dynSigs += ds.Signatures
+		dynHits += ds.CacheHits
+		dynLimited += ds.Limited
+	}
+	for _, dyn := range s.pendingRetire {
+		ds := dyn.Stats()
+		dynSigs += ds.Signatures
+		dynHits += ds.CacheHits
+		dynLimited += ds.Limited
+	}
+	stats.DynamicSignatures = dynSigs
+	stats.DynamicCacheHits = dynHits
+	stats.DynamicLimited = dynLimited
 	return stats
+}
+
+// ensureDynamicSigner returns a DynamicSigner matching keys for key, reusing and invalidating
+// the existing signer when keys are unchanged (avoiding transient ErrSignerCleared during rule or
+// paired-override edits while honoring task 136 note B-3) or creating a new signer and deferring
+// Clear() of the old signer into pendingRetire until the store publishes the new snapshot (D-0064).
+func (s *Signer) ensureDynamicSigner(key store.Key, zone *dns.Zone, keys []*dnssec.PrivateKey) (*dnssec.DynamicSigner, error) {
+	pubKeys := publicKeysOf(keys)
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return nil, dnssec.ErrSignerCleared
+	}
+	existing := s.dynamics[key]
+	if existing != nil && existing.dyn != nil && slices.Equal(existing.dyn.Keys(), pubKeys) {
+		existing.zone.Store(zone)
+		dyn := existing.dyn
+		s.mu.Unlock()
+		dyn.Invalidate()
+		return dyn, nil
+	}
+	s.mu.Unlock()
+
+	entry := &dynamicEntry{}
+	entry.zone.Store(zone)
+	dyn, err := dnssec.NewDynamicSigner(dnssec.DynamicSignerConfig{
+		Zone:           key.Zone,
+		Keys:           keys,
+		SigTTL:         s.dynamicCfg.SigTTL,
+		CacheSize:      s.dynamicCfg.CacheSize,
+		GlobalSignRate: s.dynamicCfg.GlobalSignRate,
+		PerNetSignRate: s.dynamicCfg.PerNetSignRate,
+		OwnerTypes:     s.makeOwnerTypesFn(key, entry),
+		Now:            s.tuning.now,
+	})
+	if err != nil {
+		return nil, err
+	}
+	entry.dyn = dyn
+
+	s.mu.Lock()
+	if s.stopped {
+		s.retireDynamicLocked(dyn)
+		s.mu.Unlock()
+		return nil, dnssec.ErrSignerCleared
+	}
+	old := s.dynamics[key]
+	s.dynamics[key] = entry
+	if old != nil && old.dyn != nil {
+		s.deferRetireDynamicLocked(old.dyn)
+	}
+	s.mu.Unlock()
+	return dyn, nil
+}
+
+func (s *Signer) makeOwnerTypesFn(key store.Key, entry *dynamicEntry) func(dns.Name) []dns.Type {
+	return func(owner dns.Name) []dns.Type {
+		if vs, ok := s.store.(ViewSource); ok {
+			snap := vs.ServedSnapshot()
+			if z := snap.ZoneForView(key.Zone, key.View); z != nil {
+				return collectAuthoritativeTypes(snap, z, snap.LookupGenerate(key.Zone, key.View), snap.AutoPTR(key.Zone), owner)
+			}
+		}
+		z := entry.zone.Load()
+		types, _, _ := zoneOwnerTypes(z, owner)
+		return types
+	}
+}
+
+// retireDynamicLocked zeroes private key material in dyn (D-0064) and folds its atomic
+// counters into the monotonic retired totals. Caller must hold s.mu.
+func (s *Signer) retireDynamicLocked(dyn *dnssec.DynamicSigner) {
+	if dyn == nil {
+		return
+	}
+	dyn.Clear()
+	st := dyn.Stats()
+	s.dynRetiredSigs.Add(st.Signatures)
+	s.dynRetiredHits.Add(st.CacheHits)
+	s.dynRetiredLimited.Add(st.Limited)
+}
+
+// deferRetireDynamicLocked schedules dyn to be cleared once it is no longer referenced by the
+// live served snapshot (preventing ErrSignerCleared during the brief window before store commit).
+// Caller must hold s.mu.
+func (s *Signer) deferRetireDynamicLocked(dyn *dnssec.DynamicSigner) {
+	if dyn == nil || slices.Contains(s.pendingRetire, dyn) {
+		return
+	}
+	s.pendingRetire = append(s.pendingRetire, dyn)
+}
+
+// flushPendingRetireLocked clears any signer in pendingRetire that is no longer referenced by
+// any live served zone. Caller must hold s.mu.
+func (s *Signer) flushPendingRetireLocked(live map[*dnssec.DynamicSigner]bool) {
+	if len(s.pendingRetire) == 0 {
+		return
+	}
+	kept := s.pendingRetire[:0]
+	for _, dyn := range s.pendingRetire {
+		if dyn == nil {
+			continue
+		}
+		if live[dyn] {
+			kept = append(kept, dyn)
+			continue
+		}
+		s.retireDynamicLocked(dyn)
+	}
+	clear(s.pendingRetire[len(kept):])
+	s.pendingRetire = kept
+}
+
+func (s *Signer) deferRetireDynamicKey(key store.Key) {
+	s.mu.Lock()
+	old := s.dynamics[key]
+	delete(s.dynamics, key)
+	if old != nil && old.dyn != nil {
+		s.deferRetireDynamicLocked(old.dyn)
+	}
+	s.mu.Unlock()
+}
+
+func (s *Signer) clearAllDynamics() {
+	s.mu.Lock()
+	for k, entry := range s.dynamics {
+		delete(s.dynamics, k)
+		if entry != nil && entry.dyn != nil {
+			s.retireDynamicLocked(entry.dyn)
+		}
+	}
+	for _, dyn := range s.pendingRetire {
+		s.retireDynamicLocked(dyn)
+	}
+	clear(s.pendingRetire)
+	s.pendingRetire = nil
+	s.mu.Unlock()
+}
+
+func liveDynamicSigners(zones *dns.Zones, snap store.ServedSnapshot, hasSnap bool, secure []store.SecureZone) map[*dnssec.DynamicSigner]bool {
+	live := make(map[*dnssec.DynamicSigner]bool)
+	eachServed(zones, snap, hasSnap, secure, func(_ store.Key, zone *dns.Zone) {
+		if z := signedZone(zone); z != nil {
+			if ds := z.DynamicSigner(); ds != nil {
+				live[ds] = true
+			}
+		}
+	})
+	return live
+}
+
+func (s *Signer) reconcileAllDynamics() {
+	zones, snap, hasSnap, secure := s.servedSnapshot()
+	s.reconcileDynamics(zones, snap, hasSnap, secure)
+}
+
+// reconcileDynamics marks currently served DynamicSigners as seenLive and immediately clears
+// any previously live DynamicSigner (or deferred pendingRetire signer) no longer in the live snapshot.
+func (s *Signer) reconcileDynamics(zones *dns.Zones, snap store.ServedSnapshot, hasSnap bool, secure []store.SecureZone) {
+	live := liveDynamicSigners(zones, snap, hasSnap, secure)
+	s.mu.Lock()
+	for k, entry := range s.dynamics {
+		if entry == nil || entry.dyn == nil {
+			delete(s.dynamics, k)
+			continue
+		}
+		if live[entry.dyn] {
+			entry.seenLive = true
+			continue
+		}
+		if entry.seenLive && s.apart[k] == nil {
+			delete(s.dynamics, k)
+			s.retireDynamicLocked(entry.dyn)
+		}
+	}
+	s.flushPendingRetireLocked(live)
+	s.mu.Unlock()
+}
+
+// reconcileZoneDynamics immediately clears any previously live DynamicSigner belonging to zone
+// (across default and named views) or pendingRetire signer no longer attached to the live snapshot
+// after ChangeDNSSEC.
+func (s *Signer) reconcileZoneDynamics(zone store.Key) {
+	zones, snap, hasSnap, secure := s.servedSnapshot()
+	liveAll := liveDynamicSigners(zones, snap, hasSnap, secure)
+	target := zone.Zone.Lower()
+	s.mu.Lock()
+	for k, entry := range s.dynamics {
+		if !k.Zone.Equal(target) {
+			continue
+		}
+		served := findServed(zones, snap, hasSnap, secure, k)
+		var live *dnssec.DynamicSigner
+		if sz := signedZone(served); sz != nil {
+			live = sz.DynamicSigner()
+		}
+		if entry == nil || entry.dyn == nil {
+			delete(s.dynamics, k)
+			continue
+		}
+		if live == entry.dyn {
+			entry.seenLive = true
+			continue
+		}
+		if entry.seenLive && s.apart[k] == nil {
+			delete(s.dynamics, k)
+			s.retireDynamicLocked(entry.dyn)
+		}
+	}
+	s.flushPendingRetireLocked(liveAll)
+	s.mu.Unlock()
 }

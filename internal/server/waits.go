@@ -1512,6 +1512,7 @@ func (s *Signer) finish(ctx context.Context, z *store.SecureZone, deleteKeys []s
 	if err != nil {
 		return false
 	}
+	s.reconcileZoneDynamics(z.Key)
 	text := "the DNSSEC keys that were of no use were deleted"
 	switch d.State {
 	case store.DNSSECDisabling:
