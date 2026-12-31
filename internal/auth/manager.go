@@ -21,6 +21,10 @@ type Options struct {
 	SessionMax  time.Duration // auth.session_max; 24 hours
 	// Hash replaces Argon2id, which is nil. Only for the tests of other packages, which check hundreds of passwords.
 	Hash func(password, salt []byte) []byte
+	// KeyPolicy optionally configures F23 private-key download/export controls. When nil,
+	// Manager.KeyPolicy() returns DefaultKeyPolicy() while legacy F20 Check() actions retain
+	// pre-F23 reauth enforcement until SetKeyPolicy is called.
+	KeyPolicy *KeyPolicy
 }
 
 // Store is what this package uses of store.Store.
@@ -55,6 +59,10 @@ type Manager struct {
 	// writes is held from before the accounts are read until a change of them is in the database, so that
 	// two changes cannot each count on the administrator that the other one takes away.
 	writes sync.Mutex
+
+	policyMu          sync.RWMutex
+	keyPolicy         KeyPolicy
+	keyPolicyExplicit bool
 }
 
 // New returns a Manager. The caller must call its Close, before the one of the store.
@@ -73,8 +81,15 @@ func newManager(s Store, o Options, now func() time.Time, derive kdf) *Manager {
 	if o.SessionMax <= 0 {
 		o.SessionMax = 24 * time.Hour
 	}
+	policy := DefaultKeyPolicy()
+	policyExplicit := false
+	if o.KeyPolicy != nil {
+		policy = *o.KeyPolicy
+		policyExplicit = true
+	}
 	return &Manager{store: s, reader: newReader(s), options: o, limiter: newLimiter(now), gate: newGate(), decoy: config.NewSecret(decoy().encode()),
-		sessions: sessions{live: map[[sha256.Size]byte]*session{}}, now: now, derive: derive}
+		sessions: sessions{live: map[[sha256.Size]byte]*session{}}, now: now, derive: derive,
+		keyPolicy: policy, keyPolicyExplicit: policyExplicit}
 }
 
 // Close stops following the store.
@@ -259,14 +274,17 @@ func (m *Manager) session(ctx context.Context, value config.Secret, use bool) (*
 				reauthExpires = s.reauthAt.Add(ReauthWindow)
 			}
 		}
+		policy, policyExplicit := m.keyPolicySnapshot()
 		return &grant{
-			account:       a,
-			scope:         Scope{Role: Administrator, AllZones: true, AllRecordGroups: true},
-			session:       true,
-			reauthValid:   reauthValid,
-			reauthExpires: reauthExpires,
-			dir:           d,
-			store:         m.store,
+			account:        a,
+			scope:          Scope{Role: Administrator, AllZones: true, AllRecordGroups: true},
+			session:        true,
+			reauthValid:    reauthValid,
+			reauthExpires:  reauthExpires,
+			dir:            d,
+			store:          m.store,
+			policy:         policy,
+			policyExplicit: policyExplicit,
 		}, d, nil
 	}
 	markReauth := func(ctx context.Context, expectedEpoch string) (time.Time, error) {
@@ -385,7 +403,13 @@ func (m *Manager) Token(ctx context.Context, value config.Secret, source store.S
 		if t == nil || !t.digest.Equal(config.NewSecret(string(digest[:]))) || !t.Expires.IsZero() && !m.now().Before(t.Expires) {
 			return nil, nil, ErrUnauthenticated
 		}
-		return grantOf(d, m.store, t.account, t.Scope)
+		g, d, err := grantOf(d, m.store, t.account, t.Scope)
+		if err != nil {
+			return nil, nil, err
+		}
+		g.isMCP = source == store.SourceMCP
+		g.policy, g.policyExplicit = m.keyPolicySnapshot()
+		return g, d, nil
 	}
 	g, d, err := resolve(ctx)
 	if err != nil {
@@ -409,6 +433,8 @@ func grantOf(d *directory, s Store, name string, scope Scope) (*grant, *director
 func (m *Manager) Key(account string, scope Scope) *Caller {
 	scope.ManageKeys = false
 	scope.ExportPrivateKeys = false
+	scope.DownloadZoneCertificates = false
+	scope.Certificates = nil
 	return &Caller{manager: m, source: store.SourceDNSUpdate, author: account, resolve: func(ctx context.Context) (*grant, *directory, error) {
 		d, err := m.reader.get(ctx)
 		if err != nil {
@@ -419,6 +445,7 @@ func (m *Manager) Key(account string, scope Scope) *Caller {
 			return nil, nil, err
 		}
 		g.tsigKey = true
+		g.policy, g.policyExplicit = m.keyPolicySnapshot()
 		return g, d, nil
 	}}
 }
@@ -435,12 +462,15 @@ func (m *Manager) local(source store.Source, author string) *Caller {
 		if err != nil {
 			return nil, nil, err
 		}
+		policy, policyExplicit := m.keyPolicySnapshot()
 		g := &grant{
-			account:  &account{Account: Account{Administrator: true, Active: true}},
-			scope:    Scope{Role: Administrator, AllZones: true, AllRecordGroups: true},
-			operator: true,
-			dir:      d,
-			store:    m.store,
+			account:        &account{Account: Account{Administrator: true, Active: true}},
+			scope:          Scope{Role: Administrator, AllZones: true, AllRecordGroups: true},
+			operator:       true,
+			dir:            d,
+			store:          m.store,
+			policy:         policy,
+			policyExplicit: policyExplicit,
 		}
 		return g, d, nil
 	}}

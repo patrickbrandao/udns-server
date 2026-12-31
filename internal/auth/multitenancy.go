@@ -28,18 +28,20 @@ const (
 	MaxTenantQuotaValue = 1_000_000
 )
 
-// DefaultZoneCapabilities returns the default per-zone capabilities for role (specs/022 §1.A, D-0070).
+// DefaultZoneCapabilities returns the default per-zone capabilities for role (specs/022 §1.A, specs/025 §8.B, D-0070, D-0074).
 func DefaultZoneCapabilities(role Role) ZoneCapabilities {
 	switch role {
 	case Administrator, ZoneAdmin:
 		return ZoneCapabilities{
-			ManageDNSSEC:        true,
-			ManageViews:         true,
-			ManageTransfers:     true,
-			ManageTSIG:          true,
-			ManageGroupsBinding: true,
-			ManageGenerate:      true,
-			ManageOptions:       true,
+			ManageDNSSEC:         true,
+			ManageViews:          true,
+			ManageTransfers:      true,
+			ManageTSIG:           true,
+			ManageGroupsBinding:  true,
+			ManageGenerate:       true,
+			ManageOptions:        true,
+			ManageCertificates:   true,
+			DownloadCertificates: true,
 		}
 	case Editor:
 		return ZoneCapabilities{
@@ -51,11 +53,12 @@ func DefaultZoneCapabilities(role Role) ZoneCapabilities {
 	}
 }
 
-// ValidCapabilityName reports whether name is a recognized zone capability in F19.
+// ValidCapabilityName reports whether name is a recognized zone capability (F19/F23).
 func ValidCapabilityName(name string) bool {
 	switch name {
 	case "manage_dnssec", "manage_views", "manage_transfers", "manage_tsig",
-		"manage_groups_binding", "manage_generate", "manage_options":
+		"manage_groups_binding", "manage_generate", "manage_options",
+		"manage_certificates", "download_certificates", "download_zone_certificates":
 		return true
 	}
 	return false
@@ -64,33 +67,54 @@ func ValidCapabilityName(name string) bool {
 // Any reports whether at least one capability flag is enabled.
 func (c ZoneCapabilities) Any() bool {
 	return c.ManageDNSSEC || c.ManageViews || c.ManageTransfers || c.ManageTSIG ||
-		c.ManageGroupsBinding || c.ManageGenerate || c.ManageOptions
+		c.ManageGroupsBinding || c.ManageGenerate || c.ManageOptions ||
+		c.ManageCertificates || c.DownloadCertificates
+}
+
+// hasNonViewerCap reports whether any capability disallowed on the Viewer role is enabled.
+func (c ZoneCapabilities) hasNonViewerCap() bool {
+	return c.ManageDNSSEC || c.ManageViews || c.ManageTransfers || c.ManageTSIG ||
+		c.ManageGroupsBinding || c.ManageGenerate || c.ManageOptions || c.ManageCertificates
 }
 
 // Union returns the boolean OR of c and other.
 func (c ZoneCapabilities) Union(other ZoneCapabilities) ZoneCapabilities {
-	return ZoneCapabilities{
-		ManageDNSSEC:        c.ManageDNSSEC || other.ManageDNSSEC,
-		ManageViews:         c.ManageViews || other.ManageViews,
-		ManageTransfers:     c.ManageTransfers || other.ManageTransfers,
-		ManageTSIG:          c.ManageTSIG || other.ManageTSIG,
-		ManageGroupsBinding: c.ManageGroupsBinding || other.ManageGroupsBinding,
-		ManageGenerate:      c.ManageGenerate || other.ManageGenerate,
-		ManageOptions:       c.ManageOptions || other.ManageOptions,
+	out := ZoneCapabilities{
+		ManageDNSSEC:         c.ManageDNSSEC || other.ManageDNSSEC,
+		ManageViews:          c.ManageViews || other.ManageViews,
+		ManageTransfers:      c.ManageTransfers || other.ManageTransfers,
+		ManageTSIG:           c.ManageTSIG || other.ManageTSIG,
+		ManageGroupsBinding:  c.ManageGroupsBinding || other.ManageGroupsBinding,
+		ManageGenerate:       c.ManageGenerate || other.ManageGenerate,
+		ManageOptions:        c.ManageOptions || other.ManageOptions,
+		ManageCertificates:   c.ManageCertificates || other.ManageCertificates,
+		DownloadCertificates: c.DownloadCertificates || other.DownloadCertificates,
 	}
+	if out.ManageCertificates {
+		out.DownloadCertificates = true
+	}
+	return out
 }
 
 // Intersect returns the boolean AND of c and other.
 func (c ZoneCapabilities) Intersect(other ZoneCapabilities) ZoneCapabilities {
-	return ZoneCapabilities{
-		ManageDNSSEC:        c.ManageDNSSEC && other.ManageDNSSEC,
-		ManageViews:         c.ManageViews && other.ManageViews,
-		ManageTransfers:     c.ManageTransfers && other.ManageTransfers,
-		ManageTSIG:          c.ManageTSIG && other.ManageTSIG,
-		ManageGroupsBinding: c.ManageGroupsBinding && other.ManageGroupsBinding,
-		ManageGenerate:      c.ManageGenerate && other.ManageGenerate,
-		ManageOptions:       c.ManageOptions && other.ManageOptions,
+	cDL := c.DownloadCertificates || c.ManageCertificates
+	oDL := other.DownloadCertificates || other.ManageCertificates
+	out := ZoneCapabilities{
+		ManageDNSSEC:         c.ManageDNSSEC && other.ManageDNSSEC,
+		ManageViews:          c.ManageViews && other.ManageViews,
+		ManageTransfers:      c.ManageTransfers && other.ManageTransfers,
+		ManageTSIG:           c.ManageTSIG && other.ManageTSIG,
+		ManageGroupsBinding:  c.ManageGroupsBinding && other.ManageGroupsBinding,
+		ManageGenerate:       c.ManageGenerate && other.ManageGenerate,
+		ManageOptions:        c.ManageOptions && other.ManageOptions,
+		ManageCertificates:   c.ManageCertificates && other.ManageCertificates,
+		DownloadCertificates: cDL && oDL,
 	}
+	if out.ManageCertificates {
+		out.DownloadCertificates = true
+	}
+	return out
 }
 
 // Has reports whether c enables the named capability.
@@ -110,6 +134,10 @@ func (c ZoneCapabilities) Has(name string) bool {
 		return c.ManageGenerate
 	case "manage_options":
 		return c.ManageOptions
+	case "manage_certificates":
+		return c.ManageCertificates
+	case "download_certificates", "download_zone_certificates":
+		return c.DownloadCertificates || c.ManageCertificates
 	}
 	return false
 }
@@ -134,6 +162,11 @@ func CapabilitiesFromNames(names []string) ZoneCapabilities {
 			c.ManageGenerate = true
 		case "manage_options":
 			c.ManageOptions = true
+		case "manage_certificates":
+			c.ManageCertificates = true
+			c.DownloadCertificates = true
+		case "download_certificates", "download_zone_certificates":
+			c.DownloadCertificates = true
 		}
 	}
 	return c
@@ -277,13 +310,22 @@ func validatePermissionInput(zone dns.Name, in PermissionInput) (Permission, err
 	}
 	caps := DefaultZoneCapabilities(in.Role)
 	if in.Capabilities != nil {
-		if in.Role == None || in.Role == Viewer {
+		switch in.Role {
+		case None:
 			if in.Capabilities.Any() {
 				return Permission{}, field("capabilities", ErrCapabilitiesRole)
 			}
 			caps = ZoneCapabilities{}
-		} else {
+		case Viewer:
+			if in.Capabilities.hasNonViewerCap() {
+				return Permission{}, field("capabilities", ErrCapabilitiesRole)
+			}
+			caps = ZoneCapabilities{DownloadCertificates: in.Capabilities.DownloadCertificates}
+		default:
 			caps = *in.Capabilities
+			if caps.ManageCertificates {
+				caps.DownloadCertificates = true
+			}
 		}
 	}
 	var cleanRules []Rule
@@ -605,12 +647,11 @@ func (m *Manager) SetZonePermission(ctx context.Context, c *Caller, name string,
 	}
 
 	// Step 2: persist KindScopedPermission in its own v3 batch.
-	capsCopy := parsed.Capabilities
 	payload := scopedPermissionData{
 		Role:         parsed.Role,
 		ViewsMode:    parsed.ViewsMode,
 		Views:        parsed.Views,
-		Capabilities: &capsCopy,
+		Capabilities: encodeScopedCapabilities(parsed.Capabilities),
 		RecordRules:  encodeRules(parsed.RecordRules),
 	}
 	encoded, err := json.Marshal(payload)
@@ -923,6 +964,9 @@ func validateTenantInput(in TenantInput, requireSlug bool) (TenantInput, error) 
 		return TenantInput{}, field("quotas", ErrQuota)
 	}
 	if in.Quotas.MaxViewsPerZone < 0 || in.Quotas.MaxViewsPerZone > store.MaxViewsPerZone {
+		return TenantInput{}, field("quotas", ErrQuota)
+	}
+	if in.Quotas.MaxZoneCertificates < 0 || in.Quotas.MaxZoneCertificates > MaxTenantQuotaValue {
 		return TenantInput{}, field("quotas", ErrQuota)
 	}
 	if len(in.AllowedZoneSuffixes) > MaxTenantAllowedSuffixes {
@@ -1442,6 +1486,7 @@ func (g *grant) isRestrictedToken() bool {
 		len(g.scope.Rules) > 0 ||
 		len(g.scope.Views) > 0 ||
 		len(g.scope.Capabilities) > 0 ||
+		len(g.scope.Certificates) > 0 ||
 		!g.scope.AllZones ||
 		g.scope.RecordGroups != nil
 }
@@ -1633,6 +1678,33 @@ func (c *Caller) CheckTenantRRsetQuota(ctx context.Context, tenantSlug string, n
 	}
 	_, curRRsets, _ := g.store.TenantResourceCounts(tenantSlug)
 	if curRRsets+netAdded > t.Quotas.MaxRRsets {
+		return ErrQuotaExceeded
+	}
+	return nil
+}
+
+// CheckTenantZoneCertificateQuota validates MaxZoneCertificates when creating or activating
+// a certificate in zone, given the tenant's current active certificate count (specs/022 §2, specs/025 §8.B).
+func (c *Caller) CheckTenantZoneCertificateQuota(ctx context.Context, zone dns.Name, currentTenantCerts int) error {
+	g, d, err := c.resolve(ctx)
+	if err != nil {
+		return err
+	}
+	if g.session && g.account.MustChangePassword {
+		return ErrPasswordChange
+	}
+	if g.isGlobalAdmin() || g.store == nil {
+		return nil
+	}
+	zi, ok := g.store.ZoneInfo(store.ZoneKey(zone.Lower()))
+	if !ok || zi.TenantID == "" {
+		return nil
+	}
+	t := d.tenants[zi.TenantID]
+	if t == nil || t.Quotas.MaxZoneCertificates <= 0 {
+		return nil
+	}
+	if currentTenantCerts+1 > t.Quotas.MaxZoneCertificates {
 		return ErrQuotaExceeded
 	}
 	return nil

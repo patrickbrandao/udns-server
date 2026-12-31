@@ -476,14 +476,15 @@ func (m *Manager) createToken(ctx context.Context, c *Caller, n NewToken) (t Tok
 	}
 	now := m.now().UTC().Truncate(time.Millisecond)
 	data := tokenData{
-		Name:              n.Name,
-		Role:              n.Scope.Role,
-		AllZones:          n.Scope.AllZones,
-		Zones:             []string{},
-		ACMEOnly:          n.Scope.ACMEOnly,
-		ManageKeys:        n.Scope.ManageKeys,
-		ExportPrivateKeys: n.Scope.ExportPrivateKeys,
-		CreatedAt:         now,
+		Name:                     n.Name,
+		Role:                     n.Scope.Role,
+		AllZones:                 n.Scope.AllZones,
+		Zones:                    []string{},
+		ACMEOnly:                 n.Scope.ACMEOnly,
+		ManageKeys:               n.Scope.ManageKeys,
+		ExportPrivateKeys:        n.Scope.ExportPrivateKeys,
+		DownloadZoneCertificates: tokenHasDownloadZoneCerts(n.Scope),
+		CreatedAt:                now,
 	}
 	if !n.Scope.AllZones {
 		for _, zone := range n.Scope.Zones {
@@ -536,6 +537,17 @@ func (m *Manager) createToken(ctx context.Context, c *Caller, n NewToken) (t Tok
 	if len(n.Scope.Rules) > 0 {
 		data.Rules = encodeRules(n.Scope.Rules)
 	}
+	if len(n.Scope.Certificates) > 0 {
+		certs := make([]string, 0, len(n.Scope.Certificates))
+		for _, raw := range n.Scope.Certificates {
+			norm, _ := parseCertID(raw)
+			if !slices.Contains(certs, norm) {
+				certs = append(certs, norm)
+			}
+		}
+		slices.Sort(certs)
+		data.Certificates = certs
+	}
 	if !n.Expires.IsZero() {
 		expires := n.Expires.UTC().Truncate(time.Millisecond)
 		if !now.Before(expires) {
@@ -577,6 +589,9 @@ func (m *Manager) checkScope(ctx context.Context, a *account, d *directory, s Sc
 		return field("acme_only", ErrRulesWithACME)
 	}
 	if err := checkScopeKeys(s); err != nil {
+		return err
+	}
+	if err := checkScopeCertificates(s); err != nil {
 		return err
 	}
 
@@ -625,7 +640,10 @@ func (m *Manager) checkScope(ctx context.Context, a *account, d *directory, s Sc
 	if err := m.checkScopeCapabilities(&all, s); err != nil {
 		return err
 	}
-	return checkScopeRules(s)
+	if err := checkScopeRules(s); err != nil {
+		return err
+	}
+	return m.checkScopeDownloadZoneCertificates(&all, s)
 }
 
 func checkScopeKeys(s Scope) error {
@@ -757,14 +775,15 @@ func (m *Manager) checkScopeCapabilities(all *grant, s Scope) error {
 	if len(s.Capabilities) == 0 {
 		return nil
 	}
-	if !s.Role.AtLeast(Editor) {
-		return field("capabilities", ErrCapabilitiesRole)
-	}
 	for i, capName := range s.Capabilities {
 		if !ValidCapabilityName(capName) {
 			return &FieldError{Field: "capabilities", Err: ErrCapability, Index: i}
 		}
-		if len(s.Views) > 0 && capName != "manage_groups_binding" {
+		isDownloadCap := capName == "download_zone_certificates" || capName == "download_certificates"
+		if !s.Role.AtLeast(Editor) && !isDownloadCap {
+			return field("capabilities", ErrCapabilitiesRole)
+		}
+		if len(s.Views) > 0 && capName != "manage_groups_binding" && !isDownloadCap {
 			return &FieldError{Field: "capabilities", Err: ErrCapabilityViews, Index: i}
 		}
 	}
@@ -772,6 +791,11 @@ func (m *Manager) checkScopeCapabilities(all *grant, s Scope) error {
 		return nil
 	}
 	for i, capName := range s.Capabilities {
+		// download_zone_certificates / download_certificates is validated in
+		// checkScopeDownloadZoneCertificates (which also covers record self-service).
+		if capName == "download_zone_certificates" || capName == "download_certificates" {
+			continue
+		}
 		ok := false
 		if s.AllZones {
 			for z := range all.account.permissions {

@@ -18,6 +18,8 @@ const (
 	MaxRules = 64
 	// MaxRuleTypes is the maximum number of DNS record types allowed in a single granular rule.
 	MaxRuleTypes = 64
+	// MaxTokenCertificates is the maximum number of explicit certificate IDs/FQDNs in Scope.Certificates (F23).
+	MaxTokenCertificates = 256
 	// maxRulePatternLen matches maxNameText (RFC 1035 escaped form of a 255-byte DNS name).
 	maxRulePatternLen = 1010
 
@@ -186,6 +188,13 @@ type Scope struct {
 	// (DNSSEC, TSIG, TLS/ACME) within the account's role and scope (specs/020 §6, D-0071).
 	// Defaults to false, preserving D-0053 for regular tokens.
 	ExportPrivateKeys bool `json:"export_private_keys,omitempty"`
+	// DownloadZoneCertificates is an explicit opt-in token capability allowing download of
+	// private keys for zone/record certificates within the token's zones and optional
+	// Certificates allowlist (specs/010, specs/025 §8.B, D-0074). Defaults to false.
+	DownloadZoneCertificates bool `json:"download_zone_certificates,omitempty"`
+	// Certificates optionally restricts token access to specific certificate IDs or FQDNs
+	// (e.g. "default", "mail.example.com"). Empty means unrestricted within the token's scope.
+	Certificates []string `json:"certificates,omitempty"`
 }
 
 func (s *Scope) hasZone(zone dns.Name) bool {
@@ -310,6 +319,12 @@ const (
 	ManageSystemKeys
 	// RotateMasterKey: re-encrypt local SQLite secrets under a new master.key (unrestricted Global Admin + recent reauth on session or ManageKeys on token, specs/020).
 	RotateMasterKey
+	// ManageZoneCertificates: configure, renew, revoke, upload, or delete zone certificates and zone managed keys (specs/025 §8.B).
+	ManageZoneCertificates
+	// DownloadZoneCertificates: download private keys of zone certificates (specs/025 §8.B).
+	DownloadZoneCertificates
+	// ManageZoneCertAccounts: inspect or roll shared ACME accounts for zone certificates (unrestricted Global Admin, specs/025 §5).
+	ManageZoneCertAccounts
 )
 
 // Request is something that a Caller wants to do.
@@ -339,9 +354,12 @@ type grant struct {
 	reauthExpires time.Time
 	tsigKey       bool // authenticated by a TSIG key for DNS UPDATE / XFR
 	// operator: the command line, which is of no account.
-	operator bool
-	dir      *directory
-	store    Store
+	operator       bool
+	isMCP          bool
+	dir            *directory
+	store          Store
+	policy         KeyPolicy
+	policyExplicit bool
 }
 
 type zoneEval struct {
@@ -503,9 +521,16 @@ func (g *grant) zoneCapabilities(zone dns.Name) ZoneCapabilities {
 	}
 	ev := g.evalAccountZone(zone)
 	if g.session || g.operator {
-		return ev.caps
+		caps := ev.caps
+		if caps.ManageCertificates {
+			caps.DownloadCertificates = true
+		}
+		return caps
 	}
 	if !g.scope.Role.AtLeast(Editor) {
+		if g.scope.Role == Viewer && tokenHasDownloadZoneCerts(g.scope) && (ev.caps.DownloadCertificates || ev.caps.ManageCertificates) {
+			return ZoneCapabilities{DownloadCertificates: true}
+		}
 		return ZoneCapabilities{}
 	}
 	var allowed ZoneCapabilities
@@ -515,6 +540,12 @@ func (g *grant) zoneCapabilities(zone dns.Name) ZoneCapabilities {
 		eff := lower(ev.baseRole, g.scope.Role)
 		allowed = ev.caps.Intersect(DefaultZoneCapabilities(eff))
 	}
+	if tokenHasDownloadZoneCerts(g.scope) && (ev.caps.DownloadCertificates || ev.caps.ManageCertificates) {
+		allowed.DownloadCertificates = true
+	}
+	if allowed.ManageCertificates {
+		allowed.DownloadCertificates = true
+	}
 	if len(g.scope.Views) > 0 {
 		return ZoneCapabilities{ManageGroupsBinding: allowed.ManageGroupsBinding}
 	}
@@ -523,7 +554,7 @@ func (g *grant) zoneCapabilities(zone dns.Name) ZoneCapabilities {
 
 func (g *grant) isGlobalAdmin() bool {
 	return g.operator || (g.account.Administrator && g.scope.Role == Administrator && g.scope.AllZones &&
-		!g.scope.ACMEOnly && len(g.scope.Rules) == 0 && len(g.scope.Views) == 0)
+		!g.scope.ACMEOnly && len(g.scope.Rules) == 0 && len(g.scope.Views) == 0 && len(g.scope.Certificates) == 0)
 }
 
 func (g *grant) isUnrestrictedGlobalAdmin() bool {
@@ -537,7 +568,13 @@ func (g *grant) hasManageKeys() bool {
 	if g.tsigKey {
 		return false
 	}
-	return g.scope.ManageKeys && !g.scope.ACMEOnly && len(g.scope.Rules) == 0 && len(g.scope.Views) == 0
+	if g.scope.ACMEOnly || len(g.scope.Rules) > 0 || len(g.scope.Views) > 0 || len(g.scope.Certificates) > 0 {
+		return false
+	}
+	if g.policy.RequireSpecialTokenCapability {
+		return g.scope.ManageKeys
+	}
+	return g.scope.Role.AtLeast(Editor)
 }
 
 func (g *grant) hasExportPrivateKeys() bool {
@@ -547,7 +584,23 @@ func (g *grant) hasExportPrivateKeys() bool {
 	if g.tsigKey {
 		return false
 	}
-	return g.scope.ExportPrivateKeys && !g.scope.ACMEOnly && len(g.scope.Rules) == 0 && len(g.scope.Views) == 0
+	if g.scope.ACMEOnly || len(g.scope.Rules) > 0 || len(g.scope.Views) > 0 || len(g.scope.Certificates) > 0 {
+		return false
+	}
+	if g.policy.RequireSpecialTokenCapability {
+		return g.scope.ExportPrivateKeys
+	}
+	return g.scope.Role.AtLeast(Editor)
+}
+
+func (g *grant) needsReauthFor020Export() bool {
+	if !g.session {
+		return false
+	}
+	if !g.policyExplicit {
+		return !g.reauthValid
+	}
+	return g.policy.RequireReauthForDownload && !g.reauthValid
 }
 
 // canActAsTenantAdmin reports whether g's credential may exercise tenant_admin privileges.
@@ -559,7 +612,8 @@ func (g *grant) canActAsTenantAdmin() bool {
 		return true
 	}
 	return !g.tsigKey && g.scope.Role.AtLeast(ZoneAdmin) && g.scope.AllZones &&
-		!g.scope.ACMEOnly && len(g.scope.Rules) == 0 && len(g.scope.Views) == 0 && len(g.scope.Capabilities) == 0
+		!g.scope.ACMEOnly && len(g.scope.Rules) == 0 && len(g.scope.Views) == 0 &&
+		len(g.scope.Capabilities) == 0 && len(g.scope.Certificates) == 0
 }
 
 func (g *grant) isTenantAdmin(slug string) bool {
@@ -911,7 +965,7 @@ func (g *grant) check(r Request) error {
 		if !g.zoneCapabilities(r.Zone).ManageTSIG {
 			return ErrForbidden
 		}
-		if g.session && !g.reauthValid {
+		if g.needsReauthFor020Export() {
 			return ErrReauthRequired
 		}
 		return nil
@@ -936,7 +990,7 @@ func (g *grant) check(r Request) error {
 		if !g.zoneCapabilities(r.Zone).ManageDNSSEC {
 			return ErrForbidden
 		}
-		if g.session && !g.reauthValid {
+		if g.needsReauthFor020Export() {
 			return ErrReauthRequired
 		}
 		return nil
@@ -954,7 +1008,7 @@ func (g *grant) check(r Request) error {
 		if !g.isUnrestrictedGlobalAdmin() || !g.hasExportPrivateKeys() {
 			return ErrForbidden
 		}
-		if g.session && !g.reauthValid {
+		if g.needsReauthFor020Export() {
 			return ErrReauthRequired
 		}
 		return nil
@@ -964,6 +1018,15 @@ func (g *grant) check(r Request) error {
 		}
 		if g.session && !g.reauthValid {
 			return ErrReauthRequired
+		}
+		return nil
+	case ManageZoneCertificates:
+		return g.canManageZoneCertificate(r.Zone)
+	case DownloadZoneCertificates:
+		return g.canDownloadZoneCertificate(r.Zone, "", false)
+	case ManageZoneCertAccounts:
+		if !g.isUnrestrictedGlobalAdmin() {
+			return ErrForbidden
 		}
 		return nil
 	case ManageDNSSEC:
@@ -1308,6 +1371,10 @@ type Identity struct {
 	ManageKeys bool
 	// ExportPrivateKeys: credential carries private key export capability (sessions/operator: true; tokens: opt-in Scope.ExportPrivateKeys, specs/020).
 	ExportPrivateKeys bool
+	// DownloadZoneCertificates: credential carries opt-in zone certificate download capability (sessions/operator: true; tokens: Scope.DownloadZoneCertificates, specs/025).
+	DownloadZoneCertificates bool
+	// HasCertificates: token restricts certificate access to an explicit allowlist (Scope.Certificates, specs/025).
+	HasCertificates bool
 }
 
 func (g *grant) noRecordGroups() bool {
@@ -1322,14 +1389,16 @@ func (c *Caller) Identity(ctx context.Context) (Identity, error) {
 		return Identity{}, err
 	}
 	return Identity{
-		Account:           g.account.public(),
-		Session:           g.session,
-		ACMEOnly:          g.scope.ACMEOnly,
-		HasRules:          len(g.scope.Rules) > 0,
-		HasViews:          len(g.scope.Views) > 0,
-		NoRecordGroups:    g.noRecordGroups(),
-		ManageKeys:        g.hasManageKeys(),
-		ExportPrivateKeys: g.hasExportPrivateKeys(),
+		Account:                  g.account.public(),
+		Session:                  g.session,
+		ACMEOnly:                 g.scope.ACMEOnly,
+		HasRules:                 len(g.scope.Rules) > 0,
+		HasViews:                 len(g.scope.Views) > 0,
+		NoRecordGroups:           g.noRecordGroups(),
+		ManageKeys:               g.hasManageKeys(),
+		ExportPrivateKeys:        g.hasExportPrivateKeys(),
+		DownloadZoneCertificates: g.session || g.operator || tokenHasDownloadZoneCerts(g.scope),
+		HasCertificates:          len(g.scope.Certificates) > 0,
 	}, nil
 }
 
@@ -1426,6 +1495,15 @@ func requestOf(item store.EditItem) Request {
 		return Request{Action: ManageRecordGroup, Group: k.ID}
 	case store.KindGroupRRset:
 		return Request{Action: EditRecordGroup, Group: k.ID}
+	case store.KindZoneCertificate, store.KindZoneCertificateVersion:
+		return Request{Action: ManageZoneCertificates, Zone: k.Zone}
+	case store.KindManagedKey, store.KindManagedKeyVersion:
+		if k.Zone.IsRoot() {
+			return Request{Action: ManageZoneCertAccounts}
+		}
+		return Request{Action: ManageZoneCertificates, Zone: k.Zone}
+	case store.KindZoneCertAccount:
+		return Request{Action: ManageZoneCertAccounts}
 	}
 	return Request{}
 }

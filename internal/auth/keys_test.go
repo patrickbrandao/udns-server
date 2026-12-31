@@ -1116,3 +1116,90 @@ func TestTSIGActionsRequireDefaultViewEditor(t *testing.T) {
 		wantError(t, okTok.Check(ctx, Request{Action: act, Zone: zoneA}), nil)
 	}
 }
+
+func TestKeyPolicyConfigurable020Modes(t *testing.T) {
+	x := newTester(t)
+	x.addZone(zoneA)
+	x.addAccount("admin", true)
+	x.addAccount("editor", false)
+	x.addAccount("viewer", false)
+	x.permit("editor", zoneA, Editor)
+	x.permit("viewer", zoneA, Viewer)
+	ctx := t.Context()
+
+	adminSess := x.caller(x.login("admin"))
+	edSess := x.caller(x.login("editor"))
+	vwSess := x.caller(x.login("viewer"))
+
+	adminPlainTok, _, _ := x.token("admin", NewToken{Name: "adm-plain", Scope: Scope{Role: Administrator, AllZones: true}})
+	adminKeyTok, _, _ := x.token("admin", NewToken{Name: "adm-keys", Scope: Scope{Role: Administrator, AllZones: true, ManageKeys: true, ExportPrivateKeys: true}})
+	edPlainTok, _, _ := x.token("editor", NewToken{Name: "ed-plain", Scope: Scope{Role: Editor, Zones: []dns.Name{zoneA}}})
+	vwPlainTok, _, _ := x.token("viewer", NewToken{Name: "vw-plain", Scope: Scope{Role: Viewer, Zones: []dns.Name{zoneA}}})
+	acmeTok, _, _ := x.token("admin", NewToken{Name: "acme", Scope: Scope{Role: Editor, Zones: []dns.Name{zoneA}, ACMEOnly: true}})
+
+	// 1. Default F23 KeyPolicy explicitly applied: RequireReauthForDownload=false, RequireSpecialTokenCapability=true.
+	x.SetKeyPolicy(DefaultKeyPolicy())
+
+	// Web sessions download/export 020 private keys WITHOUT reauth when RequireReauthForDownload=false.
+	wantError(t, adminSess.Check(ctx, Request{Action: ExportDNSSECKey, Zone: zoneA}), nil)
+	wantError(t, adminSess.Check(ctx, Request{Action: ExportTSIGKey, Zone: zoneA}), nil)
+	wantError(t, adminSess.Check(ctx, Request{Action: ExportTLSKey}), nil)
+	wantError(t, adminSess.CanManageKeys020(ctx), nil)
+	wantError(t, adminSess.CanExportPrivateKeys020(ctx), nil)
+	wantError(t, edSess.CanManageKeys020(ctx), nil)
+	wantError(t, edSess.CanExportPrivateKeys020(ctx), nil)
+	wantError(t, vwSess.CanManageKeys020(ctx), ErrForbidden)
+	wantError(t, vwSess.CanExportPrivateKeys020(ctx), ErrForbidden)
+	// RotateMasterKey still requires reauth on web session (destructive DB re-encryption, not download).
+	wantError(t, adminSess.Check(ctx, Request{Action: RotateMasterKey}), ErrReauthRequired)
+
+	// RequireSpecialTokenCapability=true blocks tokens without manage_keys/export_private_keys.
+	wantError(t, adminPlainTok.Check(ctx, Request{Action: ManageDNSSECKeys, Zone: zoneA}), ErrForbidden)
+	wantError(t, adminPlainTok.Check(ctx, Request{Action: ExportDNSSECKey, Zone: zoneA}), ErrForbidden)
+	wantError(t, adminPlainTok.CanManageKeys020(ctx), ErrForbidden)
+	wantError(t, adminPlainTok.CanExportPrivateKeys020(ctx), ErrForbidden)
+	wantError(t, adminKeyTok.CanManageKeys020(ctx), nil)
+	wantError(t, adminKeyTok.CanExportPrivateKeys020(ctx), nil)
+
+	// 2. Relaxed token mode: RequireSpecialTokenCapability=false allows normal role tokens
+	// while STILL blocking acme_only and viewer tokens!
+	relaxed := DefaultKeyPolicy()
+	relaxed.RequireSpecialTokenCapability = false
+	x.SetKeyPolicy(relaxed)
+
+	wantError(t, adminPlainTok.Check(ctx, Request{Action: ManageDNSSECKeys, Zone: zoneA}), nil)
+	wantError(t, adminPlainTok.Check(ctx, Request{Action: ExportDNSSECKey, Zone: zoneA}), nil)
+	wantError(t, adminPlainTok.Check(ctx, Request{Action: ExportTLSKey}), nil)
+	wantError(t, adminPlainTok.CanManageKeys020(ctx), nil)
+	wantError(t, adminPlainTok.CanExportPrivateKeys020(ctx), nil)
+	wantError(t, edPlainTok.Check(ctx, Request{Action: ManageTSIGKeys, Zone: zoneA}), nil)
+	wantError(t, edPlainTok.Check(ctx, Request{Action: ExportTSIGKey, Zone: zoneA}), nil)
+	wantError(t, edPlainTok.CanManageKeys020(ctx), nil)
+	wantError(t, edPlainTok.CanExportPrivateKeys020(ctx), nil)
+	// Viewer and ACMEOnly remain strictly blocked!
+	wantError(t, vwPlainTok.CanManageKeys020(ctx), ErrForbidden)
+	wantError(t, vwPlainTok.CanExportPrivateKeys020(ctx), ErrForbidden)
+	wantError(t, vwPlainTok.Check(ctx, Request{Action: ExportTSIGKey, Zone: zoneA}), ErrForbidden)
+	wantError(t, acmeTok.CanManageKeys020(ctx), ErrForbidden)
+	wantError(t, acmeTok.CanExportPrivateKeys020(ctx), ErrForbidden)
+	wantError(t, acmeTok.Check(ctx, Request{Action: ManageTSIGKeys, Zone: zoneA}), ErrForbidden)
+
+	// 3. Hardened mode: RequireReauthForDownload=true + RequireSpecialTokenCapability=true.
+	hardened := DefaultKeyPolicy()
+	hardened.RequireReauthForDownload = true
+	hardened.RequireSpecialTokenCapability = true
+	x.SetKeyPolicy(hardened)
+
+	wantError(t, adminSess.Check(ctx, Request{Action: ExportDNSSECKey, Zone: zoneA}), ErrReauthRequired)
+	wantError(t, adminSess.Check(ctx, Request{Action: ExportTSIGKey, Zone: zoneA}), ErrReauthRequired)
+	wantError(t, adminSess.Check(ctx, Request{Action: ExportTLSKey}), ErrReauthRequired)
+	wantError(t, adminSess.CanExportPrivateKeys020(ctx), ErrReauthRequired)
+	wantError(t, adminPlainTok.CanManageKeys020(ctx), ErrForbidden)
+	wantError(t, adminPlainTok.CanExportPrivateKeys020(ctx), ErrForbidden)
+
+	must[time.Time](t)(x.Reauthenticate(ctx, adminSess, secret(testPassword), someone))
+	wantError(t, adminSess.Check(ctx, Request{Action: ExportDNSSECKey, Zone: zoneA}), nil)
+	wantError(t, adminSess.Check(ctx, Request{Action: ExportTSIGKey, Zone: zoneA}), nil)
+	wantError(t, adminSess.Check(ctx, Request{Action: ExportTLSKey}), nil)
+	wantError(t, adminSess.CanExportPrivateKeys020(ctx), nil)
+}

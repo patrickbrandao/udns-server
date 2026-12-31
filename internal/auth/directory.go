@@ -43,15 +43,17 @@ type Permission struct {
 	scoped       bool
 }
 
-// ZoneCapabilities holds granular per-zone administrative capabilities (specs/022 §1.A, D-0070).
+// ZoneCapabilities holds granular per-zone administrative capabilities (specs/022 §1.A, specs/025 §8.B, D-0070, D-0074).
 type ZoneCapabilities struct {
-	ManageDNSSEC        bool `json:"manage_dnssec"`
-	ManageViews         bool `json:"manage_views"`
-	ManageTransfers     bool `json:"manage_transfers"`
-	ManageTSIG          bool `json:"manage_tsig"`
-	ManageGroupsBinding bool `json:"manage_groups_binding"`
-	ManageGenerate      bool `json:"manage_generate"`
-	ManageOptions       bool `json:"manage_options"`
+	ManageDNSSEC         bool `json:"manage_dnssec"`
+	ManageViews          bool `json:"manage_views"`
+	ManageTransfers      bool `json:"manage_transfers"`
+	ManageTSIG           bool `json:"manage_tsig"`
+	ManageGroupsBinding  bool `json:"manage_groups_binding"`
+	ManageGenerate       bool `json:"manage_generate"`
+	ManageOptions        bool `json:"manage_options"`
+	ManageCertificates   bool `json:"manage_certificates"`
+	DownloadCertificates bool `json:"download_certificates"`
 }
 
 // GroupRole is the permission level of an account on a Record Group (specs/022 §1.C, D-0070).
@@ -82,10 +84,11 @@ const (
 
 // TenantQuotas holds optional resource limits for a Tenant (0 means unlimited).
 type TenantQuotas struct {
-	MaxZones        int `json:"max_zones"`
-	MaxRRsets       int `json:"max_rrsets"`
-	MaxRecordGroups int `json:"max_record_groups"`
-	MaxViewsPerZone int `json:"max_views_per_zone"`
+	MaxZones            int `json:"max_zones"`
+	MaxRRsets           int `json:"max_rrsets"`
+	MaxRecordGroups     int `json:"max_record_groups"`
+	MaxViewsPerZone     int `json:"max_views_per_zone"`
+	MaxZoneCertificates int `json:"max_zone_certificates,omitempty"`
 }
 
 // Tenant is an optional multi-tenant logical grouping of zones, record groups, and members (specs/022 §2).
@@ -148,12 +151,66 @@ type permissionData struct {
 	Role Role `json:"role"`
 }
 
+type scopedCapabilitiesData struct {
+	ManageDNSSEC         bool  `json:"manage_dnssec"`
+	ManageViews          bool  `json:"manage_views"`
+	ManageTransfers      bool  `json:"manage_transfers"`
+	ManageTSIG           bool  `json:"manage_tsig"`
+	ManageGroupsBinding  bool  `json:"manage_groups_binding"`
+	ManageGenerate       bool  `json:"manage_generate"`
+	ManageOptions        bool  `json:"manage_options"`
+	ManageCertificates   *bool `json:"manage_certificates,omitempty"`
+	DownloadCertificates *bool `json:"download_certificates,omitempty"`
+}
+
+func encodeScopedCapabilities(c ZoneCapabilities) *scopedCapabilitiesData {
+	mc := c.ManageCertificates
+	dc := c.DownloadCertificates || c.ManageCertificates
+	return &scopedCapabilitiesData{
+		ManageDNSSEC:         c.ManageDNSSEC,
+		ManageViews:          c.ManageViews,
+		ManageTransfers:      c.ManageTransfers,
+		ManageTSIG:           c.ManageTSIG,
+		ManageGroupsBinding:  c.ManageGroupsBinding,
+		ManageGenerate:       c.ManageGenerate,
+		ManageOptions:        c.ManageOptions,
+		ManageCertificates:   &mc,
+		DownloadCertificates: &dc,
+	}
+}
+
+func (d *scopedCapabilitiesData) toZoneCapabilities(role Role) ZoneCapabilities {
+	def := DefaultZoneCapabilities(role)
+	mc := def.ManageCertificates
+	if d.ManageCertificates != nil {
+		mc = *d.ManageCertificates
+	}
+	dc := def.DownloadCertificates
+	if d.DownloadCertificates != nil {
+		dc = *d.DownloadCertificates
+	}
+	if mc {
+		dc = true
+	}
+	return ZoneCapabilities{
+		ManageDNSSEC:         d.ManageDNSSEC,
+		ManageViews:          d.ManageViews,
+		ManageTransfers:      d.ManageTransfers,
+		ManageTSIG:           d.ManageTSIG,
+		ManageGroupsBinding:  d.ManageGroupsBinding,
+		ManageGenerate:       d.ManageGenerate,
+		ManageOptions:        d.ManageOptions,
+		ManageCertificates:   mc,
+		DownloadCertificates: dc,
+	}
+}
+
 type scopedPermissionData struct {
-	Role         Role              `json:"role"`
-	ViewsMode    string            `json:"views_mode"`
-	Views        map[string]Role   `json:"views,omitempty"`
-	Capabilities *ZoneCapabilities `json:"capabilities,omitempty"`
-	RecordRules  []tokenRuleData   `json:"record_rules,omitempty"`
+	Role         Role                    `json:"role"`
+	ViewsMode    string                  `json:"views_mode"`
+	Views        map[string]Role         `json:"views,omitempty"`
+	Capabilities *scopedCapabilitiesData `json:"capabilities,omitempty"`
+	RecordRules  []tokenRuleData         `json:"record_rules,omitempty"`
 }
 
 type groupPermissionData struct {
@@ -181,21 +238,23 @@ type tokenRuleData struct {
 // tokenData is the value of a token in the store. Its private part is the SHA-256 of its value, which
 // has 256 random bits: a slow hash would add nothing.
 type tokenData struct {
-	Name              string              `json:"name"`
-	Role              Role                `json:"role"`
-	AllZones          bool                `json:"all_zones"` // apart from Zones, so that a list that is missing is not all of them
-	Zones             []string            `json:"zones"`
-	Views             map[string][]string `json:"views,omitempty"`
-	AllRecordGroups   *bool               `json:"all_record_groups,omitempty"`
-	RecordGroups      []string            `json:"record_groups,omitempty"`
-	Capabilities      []string            `json:"capabilities,omitempty"`
-	ACMEOnly          bool                `json:"acme_only"`
-	ACMEName          string              `json:"acme_name"`
-	Rules             []tokenRuleData     `json:"rules,omitempty"`
-	ManageKeys        bool                `json:"manage_keys,omitempty"`
-	ExportPrivateKeys bool                `json:"export_private_keys,omitempty"`
-	CreatedAt         time.Time           `json:"created_at"`
-	ExpiresAt         *time.Time          `json:"expires_at"`
+	Name                     string              `json:"name"`
+	Role                     Role                `json:"role"`
+	AllZones                 bool                `json:"all_zones"` // apart from Zones, so that a list that is missing is not all of them
+	Zones                    []string            `json:"zones"`
+	Views                    map[string][]string `json:"views,omitempty"`
+	AllRecordGroups          *bool               `json:"all_record_groups,omitempty"`
+	RecordGroups             []string            `json:"record_groups,omitempty"`
+	Capabilities             []string            `json:"capabilities,omitempty"`
+	ACMEOnly                 bool                `json:"acme_only"`
+	ACMEName                 string              `json:"acme_name"`
+	Rules                    []tokenRuleData     `json:"rules,omitempty"`
+	ManageKeys               bool                `json:"manage_keys,omitempty"`
+	ExportPrivateKeys        bool                `json:"export_private_keys,omitempty"`
+	DownloadZoneCertificates bool                `json:"download_zone_certificates,omitempty"`
+	Certificates             []string            `json:"certificates,omitempty"`
+	CreatedAt                time.Time           `json:"created_at"`
+	ExpiresAt                *time.Time          `json:"expires_at"`
 }
 
 // account is an account as the store has it. What is secret is in config.Secret here too: fmt goes
@@ -579,13 +638,20 @@ func readScopedPermission(item store.Item) (Permission, bool) {
 	}
 	caps := DefaultZoneCapabilities(data.Role)
 	if data.Capabilities != nil {
-		if data.Role == None || data.Role == Viewer {
-			if data.Capabilities.Any() {
+		decoded := data.Capabilities.toZoneCapabilities(data.Role)
+		switch data.Role {
+		case None:
+			if decoded.Any() {
 				return Permission{}, false
 			}
 			caps = ZoneCapabilities{}
-		} else {
-			caps = *data.Capabilities
+		case Viewer:
+			if decoded.hasNonViewerCap() {
+				return Permission{}, false
+			}
+			caps = ZoneCapabilities{DownloadCertificates: decoded.DownloadCertificates}
+		default:
+			caps = decoded
 		}
 	}
 	var parsedRules []Rule
@@ -801,6 +867,28 @@ func (data *tokenData) scope() (Scope, bool) {
 		}
 		s.ManageKeys = data.ManageKeys
 		s.ExportPrivateKeys = data.ExportPrivateKeys
+	}
+	if data.DownloadZoneCertificates || slices.Contains(s.Capabilities, "download_zone_certificates") || slices.Contains(s.Capabilities, "download_certificates") {
+		if data.ACMEOnly {
+			return Scope{}, false
+		}
+		s.DownloadZoneCertificates = true
+	}
+	if len(data.Certificates) > 0 {
+		if data.ACMEOnly || len(data.Certificates) > MaxTokenCertificates {
+			return Scope{}, false
+		}
+		certs := make([]string, 0, len(data.Certificates))
+		for _, raw := range data.Certificates {
+			norm, ok := parseCertID(raw)
+			if !ok {
+				return Scope{}, false
+			}
+			if !slices.Contains(certs, norm) {
+				certs = append(certs, norm)
+			}
+		}
+		s.Certificates = certs
 	}
 	return s, true
 }

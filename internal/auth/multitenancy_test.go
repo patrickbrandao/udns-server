@@ -55,11 +55,12 @@ func TestCapabilitiesAndRoleHelpers(t *testing.T) {
 
 	if adminCaps != zaCaps || !zaCaps.Any() || !zaCaps.ManageDNSSEC || !zaCaps.ManageViews ||
 		!zaCaps.ManageTransfers || !zaCaps.ManageTSIG || !zaCaps.ManageGroupsBinding ||
-		!zaCaps.ManageGenerate || !zaCaps.ManageOptions {
+		!zaCaps.ManageGenerate || !zaCaps.ManageOptions || !zaCaps.ManageCertificates || !zaCaps.DownloadCertificates {
 		t.Fatalf("unexpected zone_admin default caps: %+v", zaCaps)
 	}
 	if !edCaps.ManageTSIG || !edCaps.ManageGroupsBinding || edCaps.ManageDNSSEC || edCaps.ManageViews ||
-		edCaps.ManageTransfers || edCaps.ManageGenerate || edCaps.ManageOptions {
+		edCaps.ManageTransfers || edCaps.ManageGenerate || edCaps.ManageOptions ||
+		edCaps.ManageCertificates || edCaps.DownloadCertificates {
 		t.Fatalf("unexpected editor default caps: %+v", edCaps)
 	}
 	if vwCaps.Any() || noneCaps.Any() {
@@ -69,6 +70,7 @@ func TestCapabilitiesAndRoleHelpers(t *testing.T) {
 	allNames := []string{
 		"manage_dnssec", "manage_views", "manage_transfers", "manage_tsig",
 		"manage_groups_binding", "manage_generate", "manage_options",
+		"manage_certificates", "download_certificates",
 	}
 	for _, n := range allNames {
 		if !ValidCapabilityName(n) || !zaCaps.Has(n) {
