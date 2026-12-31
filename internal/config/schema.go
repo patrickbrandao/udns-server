@@ -131,6 +131,18 @@ func intField(key, env, def string, lo, hi int, p func(*Config) *int) field {
 	}
 }
 
+func floatField(key, env, def string, lo, hi float64, p func(*Config) *float64) field {
+	return field{
+		key: key, env: env, tag: "!!float", def: constant(def),
+		set: func(c *Config, v string) error {
+			f, err := parseFloat(v, lo, hi)
+			*p(c) = f
+			return err
+		},
+		show: func(c *Config) string { return strconv.FormatFloat(*p(c), 'f', -1, 64) },
+	}
+}
+
 func durationField(key, env, def string, p func(*Config) *time.Duration) field {
 	return field{
 		key: key, env: env, def: constant(def),
@@ -498,6 +510,54 @@ var fields = []field{
 		},
 		show: func(c *Config) string { return c.MCP.KeyManagement },
 	},
+	boolFieldDefault("mcp.zone_certificates_private_key", "UDNS_MCP_ZONE_CERTIFICATES_PRIVATE_KEY", "true",
+		func(c *Config) *bool { return &c.MCP.ZoneCertificatesPrivateKey }),
+
+	boolField("keys.require_reauth_for_download", "UDNS_KEYS_REQUIRE_REAUTH_FOR_DOWNLOAD",
+		func(c *Config) *bool { return &c.Keys.RequireReauthForDownload }),
+	boolField("keys.require_encrypted_export", "UDNS_KEYS_REQUIRE_ENCRYPTED_EXPORT",
+		func(c *Config) *bool { return &c.Keys.RequireEncryptedExport }),
+	boolField("keys.zone_cert_require_special_capability", "UDNS_KEYS_ZONE_CERT_REQUIRE_SPECIAL_CAPABILITY",
+		func(c *Config) *bool { return &c.Keys.ZoneCertRequireSpecialCapability }),
+	boolFieldDefault("keys.require_special_token_capability", "UDNS_KEYS_REQUIRE_SPECIAL_TOKEN_CAPABILITY", "true",
+		func(c *Config) *bool { return &c.Keys.RequireSpecialTokenCapability }),
+	boolField("keys.allow_rsa_16384_generate", "UDNS_KEYS_ALLOW_RSA_16384_GENERATE",
+		func(c *Config) *bool { return &c.Keys.AllowRSA16384Generate }),
+
+	boolField("zone_certificates.enabled", "UDNS_ZONE_CERTIFICATES_ENABLED",
+		func(c *Config) *bool { return &c.ZoneCertificates.Enabled }),
+	boolField("zone_certificates.default_enabled", "UDNS_ZONE_CERTIFICATES_DEFAULT_ENABLED",
+		func(c *Config) *bool { return &c.ZoneCertificates.DefaultEnabled }),
+	stringField("zone_certificates.default_profile", "UDNS_ZONE_CERTIFICATES_DEFAULT_PROFILE", constant(DefaultZoneCertProfile),
+		func(c *Config) *string { return &c.ZoneCertificates.DefaultProfile }, checkZoneCertProfileName),
+	boolFieldDefault("zone_certificates.default_include_apex", "UDNS_ZONE_CERTIFICATES_DEFAULT_INCLUDE_APEX", "true",
+		func(c *Config) *bool { return &c.ZoneCertificates.DefaultIncludeApex }),
+	boolFieldDefault("zone_certificates.default_include_wildcard", "UDNS_ZONE_CERTIFICATES_DEFAULT_INCLUDE_WILDCARD", "true",
+		func(c *Config) *bool { return &c.ZoneCertificates.DefaultIncludeWildcard }),
+	stringField("zone_certificates.default_key_algorithm", "UDNS_ZONE_CERTIFICATES_DEFAULT_KEY_ALGORITHM", constant("auto"),
+		func(c *Config) *string { return &c.ZoneCertificates.DefaultKeyAlgorithm }, checkZoneCertLeafAlgorithm),
+	boolField("zone_certificates.default_rotate_on_renew", "UDNS_ZONE_CERTIFICATES_DEFAULT_ROTATE_ON_RENEW",
+		func(c *Config) *bool { return &c.ZoneCertificates.DefaultRotateOnRenew }),
+	floatField("zone_certificates.renew_before_fraction", "UDNS_ZONE_CERTIFICATES_RENEW_BEFORE_FRACTION", "0.333",
+		MinZoneCertRenewBeforeFraction, MaxZoneCertRenewBeforeFraction,
+		func(c *Config) *float64 { return &c.ZoneCertificates.RenewBeforeFraction }),
+	intField("zone_certificates.max_sans_per_cert", "UDNS_ZONE_CERTIFICATES_MAX_SANS_PER_CERT", strconv.Itoa(DefaultZoneCertMaxSANsPerCert),
+		MinZoneCertMaxSANsPerCert, MaxZoneCertMaxSANsPerCert,
+		func(c *Config) *int { return &c.ZoneCertificates.MaxSANsPerCert }),
+	intField("zone_certificates.max_certs_per_zone", "UDNS_ZONE_CERTIFICATES_MAX_CERTS_PER_ZONE", strconv.Itoa(DefaultZoneCertMaxCertsPerZone),
+		MinZoneCertMaxCertsPerZone, MaxZoneCertMaxCertsPerZone,
+		func(c *Config) *int { return &c.ZoneCertificates.MaxCertsPerZone }),
+	boolFieldDefault("zone_certificates.require_quorum", "UDNS_ZONE_CERTIFICATES_REQUIRE_QUORUM", "true",
+		func(c *Config) *bool { return &c.ZoneCertificates.RequireQuorum }),
+	stringField("zone_certificates.delegation_check.mode", "UDNS_ZONE_CERTIFICATES_DELEGATION_CHECK_MODE", constant(DelegationCheckIterative),
+		func(c *Config) *string { return &c.ZoneCertificates.DelegationCheck.Mode }, checkDelegationCheckMode),
+	remoteListField("zone_certificates.delegation_check.resolvers", "UDNS_ZONE_CERTIFICATES_DELEGATION_CHECK_RESOLVERS",
+		func(c *Config) *[]string { return &c.ZoneCertificates.DelegationCheck.Resolvers }),
+	stringField("zone_certificates.delegation_check.root_hints_file", "UDNS_ZONE_CERTIFICATES_DELEGATION_CHECK_ROOT_HINTS_FILE", constant(""),
+		func(c *Config) *string { return &c.ZoneCertificates.DelegationCheck.RootHintsFile }, cleanPath),
+	durationRangeField("zone_certificates.delegation_check.timeout", "UDNS_ZONE_CERTIFICATES_DELEGATION_CHECK_TIMEOUT", "10s",
+		MinDelegationCheckTimeout, MaxDelegationCheckTimeout,
+		func(c *Config) *time.Duration { return &c.ZoneCertificates.DelegationCheck.Timeout }),
 
 	intField("transfer.max_concurrent", "UDNS_TRANSFER_MAX_CONCURRENT", "16", 1, 1024,
 		func(c *Config) *int { return &c.Transfer.MaxConcurrent }),
@@ -640,6 +700,9 @@ var fields = []field{
 	durationField("retention.sync_min", "UDNS_RETENTION_SYNC_MIN", "7d", func(c *Config) *time.Duration { return &c.Retention.SyncMin }),
 	durationField("retention.profiles", "UDNS_RETENTION_PROFILES", "7d", func(c *Config) *time.Duration { return &c.Retention.Profiles }),
 	durationField("retention.ixfr_min", "UDNS_RETENTION_IXFR_MIN", "24h", func(c *Config) *time.Duration { return &c.Retention.IXFRMin }),
+	durationRangeField("retention.certificates", "UDNS_RETENTION_CERTIFICATES", "5y",
+		MinRetentionCertificates, MaxRetentionCertificates,
+		func(c *Config) *time.Duration { return &c.Retention.Certificates }),
 
 	secretField("backup.key", "UDNS_BACKUP_KEY", func(c *Config) *Secret { return &c.Backup.Key }, checkBackupKey),
 	{

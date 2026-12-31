@@ -19,29 +19,32 @@ type Config struct {
 	// Path is the configuration file that was read, or "" when there was none.
 	Path string
 
-	Server    Server
-	DataDir   string
-	DNS       DNS
-	DNSSEC    DNSSEC
-	GeoIP     GeoIP
-	HTTP      HTTP
-	HTTPS     HTTPS
-	DoT       DoT
-	DoQ       DoQ
-	DoH       DoH
-	API       APIConfig `yaml:"api"`
-	MCP       MCPConfig
-	Transfer  Transfer
-	Sync      Sync
-	Admin     Admin
-	Auth      Auth
-	Log       Log
-	Metrics   Metrics
-	Retention Retention
-	Backup    Backup
+	Server           Server
+	DataDir          string
+	DNS              DNS
+	DNSSEC           DNSSEC
+	GeoIP            GeoIP
+	HTTP             HTTP
+	HTTPS            HTTPS
+	DoT              DoT
+	DoQ              DoQ
+	DoH              DoH
+	API              APIConfig `yaml:"api"`
+	MCP              MCPConfig
+	Keys             KeysConfig
+	ZoneCertificates ZoneCertificatesConfig
+	Transfer         Transfer
+	Sync             Sync
+	Admin            Admin
+	Auth             Auth
+	Log              Log
+	Metrics          Metrics
+	Retention        Retention
+	Backup           Backup
 
-	sources  map[string]string
-	warnings []string
+	sources          map[string]string
+	explicitProfiles []string
+	warnings         []string
 }
 
 // Server identifies this server.
@@ -212,12 +215,130 @@ const (
 	MCPKeyManagementFull      = "full"
 )
 
-// MCPConfig configures the Model Context Protocol server (specs/016, specs/020 §6, D-0071).
+// MCPConfig configures the Model Context Protocol server (specs/016, specs/020 §6, specs/025 §8, D-0071, D-0074).
 type MCPConfig struct {
 	// KeyManagement controls which private-key tools are exposed over MCP (/mcp):
 	// "disabled", "lifecycle" (default), or "full" (includes private key export tools
 	// for tokens with export_private_keys: true).
 	KeyManagement string
+	// ZoneCertificatesPrivateKey controls whether authorized MCP tokens may download
+	// private keys for zone/record certificates and domain keys of specs/025 without
+	// passphrase (default true, D-0074).
+	ZoneCertificatesPrivateKey bool
+}
+
+// KeysConfig configures private-key download, export and generation policies
+// (specs/016, specs/025 §8, D-0074).
+type KeysConfig struct {
+	// RequireReauthForDownload requires recent web session reauthentication before
+	// downloading private keys (default false).
+	RequireReauthForDownload bool
+	// RequireEncryptedExport requires a passphrase (>= 12 chars) and PBES2 encryption
+	// on private-key exports (default false).
+	RequireEncryptedExport bool
+	// ZoneCertRequireSpecialCapability requires explicit download_zone_certificates: true
+	// on all API/MCP tokens, including admins/editors (default false).
+	ZoneCertRequireSpecialCapability bool
+	// RequireSpecialTokenCapability requires manage_keys/export_private_keys on API/MCP
+	// tokens for DNSSEC/TSIG/server-TLS keys of specs/020 (default true).
+	RequireSpecialTokenCapability bool
+	// AllowRSA16384Generate allows generating 16384-bit RSA keys in the server vault
+	// (default false; importing pre-existing RSA-16384 keys is always accepted).
+	AllowRSA16384Generate bool
+}
+
+// Defaults and bounds for zone_certificates.* and retention.certificates (specs/016, specs/025, D-0074).
+const (
+	DefaultRetentionCertificates = 5 * 365 * 24 * time.Hour  // 5y (1825d)
+	MinRetentionCertificates     = 90 * 24 * time.Hour       // 90d
+	MaxRetentionCertificates     = 30 * 365 * 24 * time.Hour // 30y (10950d)
+
+	DefaultZoneCertProfile             = "letsencrypt"
+	DefaultZoneCertDirectory           = "https://acme-v02.api.letsencrypt.org/directory"
+	DefaultZoneCertRenewBeforeFraction = 0.333
+	MinZoneCertRenewBeforeFraction     = 0.05
+	MaxZoneCertRenewBeforeFraction     = 0.8
+	DefaultZoneCertMaxSANsPerCert      = 25
+	MinZoneCertMaxSANsPerCert          = 1
+	MaxZoneCertMaxSANsPerCert          = 100
+	DefaultZoneCertMaxCertsPerZone     = 50
+	MinZoneCertMaxCertsPerZone         = 1
+	MaxZoneCertMaxCertsPerZone         = 1000
+	DefaultDelegationCheckTimeout      = 10 * time.Second
+	MinDelegationCheckTimeout          = time.Second
+	MaxDelegationCheckTimeout          = 60 * time.Second
+
+	DelegationCheckIterative = "iterative"
+	DelegationCheckResolvers = "resolvers"
+	DelegationCheckDisabled  = "disabled"
+
+	ACMEChallengeDNS01        = "dns-01"
+	ACMEChallengeDNSAccount01 = "dns-account-01"
+	ACMEChallengeDNSPersist01 = "dns-persist-01"
+)
+
+// DelegationCheckConfig configures pre-flight global DNS delegation verification
+// before creating ACME orders (specs/025 §4, D-0074).
+type DelegationCheckConfig struct {
+	Mode          string
+	Resolvers     []string
+	RootHintsFile string
+	Timeout       time.Duration
+}
+
+// ZoneCertProfileConfig configures one named ACME provider profile under
+// zone_certificates.profiles.<name> (specs/016, specs/025 §5, D-0074).
+type ZoneCertProfileConfig struct {
+	Directory            string
+	Email                string
+	AcceptTerms          bool
+	EABKID               string
+	EABHMACKey           Secret
+	CABundleFile         string
+	ACMEProfile          string
+	PreferredChain       string
+	ChallengeType        string
+	CAAIdentities        []string
+	AccountKeyAlgorithm  string
+	DefaultKeyAlgorithm  string
+	AutoRotateOnCAReject *bool
+	ARIEnabled           *bool
+	PQCLeafSupported     bool
+	DelegationCheck      *DelegationCheckConfig
+}
+
+// EffectiveAutoRotateOnCAReject returns AutoRotateOnCAReject when explicitly set, or true by default.
+func (p ZoneCertProfileConfig) EffectiveAutoRotateOnCAReject() bool {
+	if p.AutoRotateOnCAReject == nil {
+		return true
+	}
+	return *p.AutoRotateOnCAReject
+}
+
+// EffectiveARIEnabled returns ARIEnabled when explicitly set, or true by default.
+func (p ZoneCertProfileConfig) EffectiveARIEnabled() bool {
+	if p.ARIEnabled == nil {
+		return true
+	}
+	return *p.ARIEnabled
+}
+
+// ZoneCertificatesConfig configures automatic zone and per-record TLS certificates
+// (specs/016, specs/025, D-0074).
+type ZoneCertificatesConfig struct {
+	Enabled                bool
+	DefaultEnabled         bool
+	DefaultProfile         string
+	DefaultIncludeApex     bool
+	DefaultIncludeWildcard bool
+	DefaultKeyAlgorithm    string
+	DefaultRotateOnRenew   bool
+	RenewBeforeFraction    float64
+	MaxSANsPerCert         int
+	MaxCertsPerZone        int
+	RequireQuorum          bool
+	DelegationCheck        DelegationCheckConfig
+	Profiles               map[string]ZoneCertProfileConfig
 }
 
 // Transfer configures zone transfers (AXFR/IXFR/XoT/XoQ) for Primary and Secondary zones (specs/019, D-0062, D-0063).
@@ -367,13 +488,14 @@ type Metrics struct {
 
 // Retention holds the retention periods of specs/004.
 type Retention struct {
-	History     time.Duration
-	ACMEHistory time.Duration
-	Access      time.Duration
-	Audit       time.Duration
-	SyncMin     time.Duration
-	Profiles    time.Duration
-	IXFRMin     time.Duration
+	History      time.Duration
+	ACMEHistory  time.Duration
+	Access       time.Duration
+	Audit        time.Duration
+	SyncMin      time.Duration
+	Profiles     time.Duration
+	IXFRMin      time.Duration
+	Certificates time.Duration
 }
 
 // Backup configures the automatic backups (specs/015).

@@ -94,6 +94,7 @@ func (l *loader) validate() {
 	}
 
 	l.validateBackup()
+	l.validateZoneCertificates()
 	l.validateServices()
 	l.validateListeners()
 }

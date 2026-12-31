@@ -25,6 +25,7 @@ func (c *Config) Entries() []Entry {
 			Secret: f.secret,
 		})
 	}
+	entries = append(entries, c.zoneCertProfileEntries()...)
 	return entries
 }
 

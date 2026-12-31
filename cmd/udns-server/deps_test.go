@@ -57,6 +57,18 @@ var stdlibOnly = []string{"internal/dns"}
 // internal/dnssec (D-0059: Ed448 primitives only).
 var dnssecAllowedExternal = []string{"github.com/cloudflare/circl/sign/ed448"}
 
+// certAllowedCircl lists the github.com/cloudflare/circl packages authorized
+// specifically for internal/cert (D-0074, specs/025 §1: PQC SLH-DSA, ML-DSA
+// expandedKey interop, ML-KEM, X-Wing, Ed448 and X448).
+var certAllowedCircl = []string{
+	"github.com/cloudflare/circl/sign/slhdsa",
+	"github.com/cloudflare/circl/sign/ed448",
+	"github.com/cloudflare/circl/sign/mldsa",
+	"github.com/cloudflare/circl/dh/x448",
+	"github.com/cloudflare/circl/kem/mlkem",
+	"github.com/cloudflare/circl/kem/xwing",
+}
+
 // databaseOwner is the only package that accesses the database (specs/001, "Dados").
 const databaseOwner = "internal/store"
 
@@ -87,7 +99,7 @@ var allowedExternal = []string{
 	"modernc.org/sqlite",
 	"golang.org/x/crypto",
 	"go.yaml.in/yaml/v4",          // YAML reader, chosen in task 003
-	"github.com/cloudflare/circl", // Ed448 in internal/dnssec only (D-0059)
+	"github.com/cloudflare/circl", // Ed448 in internal/dnssec (D-0059) and PQC/Ed448/X448 in internal/cert (D-0074)
 	"github.com/quic-go/quic-go",  // QUIC / HTTP/3 transport layer only (D-0061)
 }
 
@@ -208,8 +220,12 @@ func checkImports(module string, std map[string]bool, pkgs map[string][]string) 
 				if !hasAnyPrefix(imp, dnssecAllowedExternal) {
 					report(pkg, imp, comp+" uses only the standard library and github.com/cloudflare/circl/sign/ed448 (D-0024, D-0059)")
 				}
+			case comp == "internal/cert" && hasPathPrefix(imp, "github.com/cloudflare/circl"):
+				if !hasAnyPrefix(imp, certAllowedCircl) {
+					report(pkg, imp, "internal/cert may import only authorized PQC/Ed448/X448 packages from github.com/cloudflare/circl (D-0024, D-0074)")
+				}
 			case hasPathPrefix(imp, "github.com/cloudflare/circl"):
-				report(pkg, imp, "github.com/cloudflare/circl is authorized only in internal/dnssec (D-0059)")
+				report(pkg, imp, "github.com/cloudflare/circl is authorized only in internal/dnssec (D-0059) and internal/cert (D-0074)")
 			case !hasAnyPrefix(imp, allowedExternal):
 				report(pkg, imp, "external library not authorized by D-0024")
 			}
@@ -633,6 +649,8 @@ func TestCheckImports(t *testing.T) {
 		{name: "dnssec imports module without dot", pkg: m + "/internal/dnssec", imports: []string{"dnslib/rr"}, wantErr: "only the standard library"},
 		{name: "dnssec imports ed448 from circl", pkg: m + "/internal/dnssec", imports: []string{"github.com/cloudflare/circl/sign/ed448"}},
 		{name: "dnssec imports other circl package", pkg: m + "/internal/dnssec", imports: []string{"github.com/cloudflare/circl/kem"}, wantErr: "only the standard library and github.com/cloudflare/circl/sign/ed448"},
+		{name: "cert imports authorized circl PQC", pkg: m + "/internal/cert", imports: []string{"github.com/cloudflare/circl/sign/slhdsa", "github.com/cloudflare/circl/kem/xwing"}},
+		{name: "cert imports unauthorized circl package", pkg: m + "/internal/cert", imports: []string{"github.com/cloudflare/circl/pke/kyber"}, wantErr: "authorized PQC/Ed448/X448 packages from github.com/cloudflare/circl"},
 		{name: "api imports circl", pkg: m + "/internal/api", imports: []string{"github.com/cloudflare/circl/sign/ed448"}, wantErr: "authorized only in internal/dnssec"},
 		{name: "api imports module without dot", pkg: m + "/internal/api", imports: []string{"dnslib"}, wantErr: "not authorized by D-0024"},
 		{name: "dnssec imports dns", pkg: m + "/internal/dnssec", imports: []string{m + "/internal/dns"}},

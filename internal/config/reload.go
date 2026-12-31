@@ -60,6 +60,7 @@ func RestartRequired(running, next *Config) []string {
 			keys = append(keys, f.key)
 		}
 	}
+	keys = append(keys, zoneCertProfilesRestartRequired(running, next)...)
 	return keys
 }
 

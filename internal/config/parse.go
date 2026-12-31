@@ -14,22 +14,26 @@ import (
 	"time"
 )
 
-const day = 24 * time.Hour
+const (
+	day  = 24 * time.Hour
+	year = 365 * day
+)
 
-// durationUnits are the units accepted in durations (specs/016).
+// durationUnits are the units accepted in durations (specs/016, D-0074).
 var durationUnits = map[string]time.Duration{
 	"ms": time.Millisecond,
 	"s":  time.Second,
 	"m":  time.Minute,
 	"h":  time.Hour,
 	"d":  day,
+	"y":  year,
 }
 
 // parseDuration reads a positive duration made of one or more number and unit pairs,
-// such as "30m", "24h", "90d" or "1h30m".
+// such as "30m", "24h", "90d", "5y" or "1h30m".
 func parseDuration(s string) (time.Duration, error) {
 	if s == "" {
-		return 0, errors.New("empty duration; use a number and a unit, such as 30m, 24h or 90d")
+		return 0, errors.New("empty duration; use a number and a unit, such as 30m, 24h, 90d or 5y")
 	}
 	var total time.Duration
 	rest := s
@@ -43,11 +47,11 @@ func parseDuration(s string) (time.Duration, error) {
 			j++
 		}
 		if i == 0 || j == i {
-			return 0, errors.New("invalid duration; use a number and a unit (s, m, h or d), such as 30m, 24h or 90d")
+			return 0, errors.New("invalid duration; use a number and a unit (s, m, h, d or y), such as 30m, 24h, 90d or 5y")
 		}
 		unit, ok := durationUnits[rest[i:j]]
 		if !ok {
-			return 0, errors.New("invalid duration: unknown unit; use s, m, h or d, such as 30m, 24h or 90d")
+			return 0, errors.New("invalid duration: unknown unit; use s, m, h, d or y, such as 30m, 24h, 90d or 5y")
 		}
 		n, err := strconv.ParseInt(rest[:i], 10, 64)
 		if err != nil || n > int64(math.MaxInt64/unit) || total > math.MaxInt64-time.Duration(n)*unit {
@@ -158,6 +162,18 @@ func parseInt(s string, lo, hi int) (int, error) {
 		return 0, fmt.Errorf("the number is out of range; use a whole number from %d to %d", lo, hi)
 	}
 	return n, nil
+}
+
+// parseFloat reads a finite floating-point number between lo and hi, inclusive.
+func parseFloat(s string, lo, hi float64) (float64, error) {
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, fmt.Errorf("invalid number; use a decimal number from %g to %g", lo, hi)
+	}
+	if v < lo || v > hi {
+		return 0, fmt.Errorf("the number is out of range; use a decimal number from %g to %g", lo, hi)
+	}
+	return v, nil
 }
 
 // validHostname reports whether s is a host name made of letters, digits and hyphens,

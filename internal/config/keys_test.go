@@ -44,6 +44,7 @@ type keyCase struct {
 	invalid      string // invalid value, as a variable and quoted in the file
 	invalidMsg   string
 	extra        env                    // variables the valid and invalid values need
+	extraYAML    string                 // additional YAML sections required by cross-key validation
 	secret       func(c *Config) Secret // for secrets, the value to compare
 }
 
@@ -128,6 +129,51 @@ var keyCases = []keyCase{
 		invalid: "0", invalidMsg: "out of range"},
 	{key: "mcp.key_management", def: "lifecycle", fileYAML: "disabled", fileWant: "disabled", envVal: "FULL", envWant: "full",
 		invalid: "unsafe", invalidMsg: "unknown mcp.key_management mode"},
+	{key: "mcp.zone_certificates_private_key", def: "true", fileYAML: "false", fileWant: "false", envVal: "FALSE", envWant: "false",
+		invalid: "maybe", invalidMsg: "invalid boolean"},
+	{key: "keys.require_reauth_for_download", def: "false", fileYAML: "true", fileWant: "true", envVal: "TRUE", envWant: "true",
+		invalid: "maybe", invalidMsg: "invalid boolean"},
+	{key: "keys.require_encrypted_export", def: "false", fileYAML: "true", fileWant: "true", envVal: "TRUE", envWant: "true",
+		invalid: "maybe", invalidMsg: "invalid boolean"},
+	{key: "keys.zone_cert_require_special_capability", def: "false", fileYAML: "true", fileWant: "true", envVal: "TRUE", envWant: "true",
+		invalid: "maybe", invalidMsg: "invalid boolean"},
+	{key: "keys.require_special_token_capability", def: "true", fileYAML: "false", fileWant: "false", envVal: "FALSE", envWant: "false",
+		invalid: "maybe", invalidMsg: "invalid boolean"},
+	{key: "keys.allow_rsa_" + "16384_generate", def: "false", fileYAML: "true", fileWant: "true", envVal: "TRUE", envWant: "true",
+		invalid: "maybe", invalidMsg: "invalid boolean"},
+	{key: "zone_certificates.enabled", def: "false", fileYAML: "true", fileWant: "true", envVal: "TRUE", envWant: "true",
+		invalid: "maybe", invalidMsg: "invalid boolean",
+		extraYAML: "zone_certificates:\n  profiles:\n    letsencrypt:\n      accept_terms: true\n"},
+	{key: "zone_certificates.default_enabled", def: "false", fileYAML: "true", fileWant: "true", envVal: "TRUE", envWant: "true",
+		invalid: "maybe", invalidMsg: "invalid boolean"},
+	{key: "zone_certificates.default_profile", def: "letsencrypt", fileYAML: "step-ca", fileWant: "step-ca", envVal: "gts_prod", envWant: "gts_prod",
+		invalid: "Bad Profile!", invalidMsg: "invalid profile name"},
+	{key: "zone_certificates.default_include_apex", def: "true", fileYAML: "false", fileWant: "false", envVal: "FALSE", envWant: "false",
+		invalid: "maybe", invalidMsg: "invalid boolean"},
+	{key: "zone_certificates.default_include_wildcard", def: "true", fileYAML: "false", fileWant: "false", envVal: "FALSE", envWant: "false",
+		invalid: "maybe", invalidMsg: "invalid boolean"},
+	{key: "zone_certificates.default_key_algorithm", def: "auto", fileYAML: "ml-dsa-65", fileWant: "ml-dsa-65", envVal: "rsa", envWant: "rsa-4096",
+		invalid: "ml-kem-768", invalidMsg: "unknown key algorithm"},
+	{key: "zone_certificates.default_rotate_on_renew", def: "false", fileYAML: "true", fileWant: "true", envVal: "TRUE", envWant: "true",
+		invalid: "maybe", invalidMsg: "invalid boolean"},
+	{key: "zone_certificates.renew_before_fraction", def: "0.333", fileYAML: "0.25", fileWant: "0.25", envVal: "0.5", envWant: "0.5",
+		invalid: "0.95", invalidMsg: "out of range"},
+	{key: "zone_certificates.max_sans_per_cert", def: "25", fileYAML: "50", fileWant: "50", envVal: "100", envWant: "100",
+		invalid: "0", invalidMsg: "out of range"},
+	{key: "zone_certificates.max_certs_per_zone", def: "50", fileYAML: "100", fileWant: "100", envVal: "1000", envWant: "1000",
+		invalid: "0", invalidMsg: "out of range"},
+	{key: "zone_certificates.require_quorum", def: "true", fileYAML: "false", fileWant: "false", envVal: "FALSE", envWant: "false",
+		invalid: "maybe", invalidMsg: "invalid boolean"},
+	{key: "zone_certificates.delegation_check.mode", def: "iterative", fileYAML: "disabled", fileWant: "disabled", envVal: "RESOLVERS", envWant: "resolvers",
+		invalid: "recursive", invalidMsg: "unknown delegation_check.mode",
+		extra: env{"UDNS_ZONE_CERTIFICATES_DELEGATION_CHECK_RESOLVERS": "1.1.1.1:53"}},
+	{key: "zone_certificates.delegation_check.resolvers", def: "", fileYAML: `["1.1.1.1:53", "8.8.8.8:53"]`, fileWant: "1.1.1.1:53,8.8.8.8:53",
+		envVal: "9.9.9.9:53,[2606:4700:4700::1111]:53", envWant: "9.9.9.9:53,[2606:4700:4700::1111]:53",
+		invalid: ":53", invalidMsg: "host is missing"},
+	{key: "zone_certificates.delegation_check.root_hints_file", def: "", fileYAML: "/etc/udns/root.hints", fileWant: "/etc/udns/root.hints",
+		envVal: "/etc/udns/../hints/named.root", envWant: "/etc/hints/named.root", invalid: "a\x00b", invalidMsg: "control character"},
+	{key: "zone_certificates.delegation_check.timeout", def: "10s", fileYAML: "5s", fileWant: "5s", envVal: "30s", envWant: "30s",
+		invalid: "120s", invalidMsg: "out of range"},
 	{key: "transfer.max_concurrent", def: "16", fileYAML: "32", fileWant: "32", envVal: "8", envWant: "8",
 		invalid: "0", invalidMsg: "out of range"},
 	{key: "transfer.timeout", def: "30s", fileYAML: "1m", fileWant: "1m", envVal: "45s", envWant: "45s",
@@ -217,7 +263,7 @@ var keyCases = []keyCase{
 	{key: "retention.acme_history", def: "7d", fileYAML: "1d", fileWant: "24h", envVal: "48h", envWant: "2d",
 		invalid: "seven days", invalidMsg: "invalid duration"},
 	{key: "retention.access", def: "365d", fileYAML: "180d", fileWant: "180d", envVal: "730d", envWant: "730d",
-		invalid: "1y", invalidMsg: "unknown unit"},
+		invalid: "1w", invalidMsg: "unknown unit"},
 	{key: "retention.audit", def: "365d", fileYAML: "400d", fileWant: "400d", envVal: "90d", envWant: "90d",
 		invalid: "d", invalidMsg: "invalid duration"},
 	{key: "retention.sync_min", def: "7d", fileYAML: "14d", fileWant: "14d", envVal: "10d", envWant: "10d",
@@ -226,6 +272,8 @@ var keyCases = []keyCase{
 		invalid: "99999999999999999d", invalidMsg: "too long"},
 	{key: "retention.ixfr_min", def: "24h", fileYAML: "48h", fileWant: "2d", envVal: "12h", envWant: "12h",
 		invalid: "0s", invalidMsg: "greater than zero"},
+	{key: "retention.certificates", def: "1825d", fileYAML: "10y", fileWant: "3650d", envVal: "90d", envWant: "90d",
+		invalid: "30d", invalidMsg: "out of range"},
 	{key: "backup.key", def: "", fileYAML: testBackupKey, fileWant: testBackupKey,
 		envVal: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", envWant: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
 		invalid: "AAEC", invalidMsg: "must have 32",
@@ -325,7 +373,11 @@ func TestKeys(t *testing.T) {
 			})
 
 			t.Run("file", func(t *testing.T) {
-				c := mustLoad(t, yamlFor(kc.key, kc.fileYAML), maps.Clone(kc.extra))
+				yml := yamlFor(kc.key, kc.fileYAML)
+				if kc.extraYAML != "" {
+					yml = mergeExtraYAML(kc.extraYAML, kc.key, kc.fileYAML)
+				}
+				c := mustLoad(t, yml, maps.Clone(kc.extra))
 				if got := kc.got(t, c); got != kc.fileWant {
 					t.Errorf("file value = %q, want %q", got, kc.fileWant)
 				}
@@ -340,7 +392,7 @@ func TestKeys(t *testing.T) {
 					e = env{}
 				}
 				e[f.env] = kc.envVal
-				c := mustLoad(t, "", e)
+				c := mustLoad(t, kc.extraYAML, e)
 				if got := kc.got(t, c); got != kc.envWant {
 					t.Errorf("variable value = %q, want %q", got, kc.envWant)
 				}
@@ -349,7 +401,11 @@ func TestKeys(t *testing.T) {
 				}
 
 				// The variable takes precedence over the file.
-				c = mustLoad(t, yamlFor(kc.key, kc.fileYAML), e)
+				yml := yamlFor(kc.key, kc.fileYAML)
+				if kc.extraYAML != "" {
+					yml = mergeExtraYAML(kc.extraYAML, kc.key, kc.fileYAML)
+				}
+				c = mustLoad(t, yml, e)
 				if got := kc.got(t, c); got != kc.envWant {
 					t.Errorf("variable over file = %q, want %q", got, kc.envWant)
 				}

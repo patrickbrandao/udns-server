@@ -159,6 +159,58 @@ mcp:
   # disabled, lifecycle (default), or full (also enables private-key export
   # tools for tokens with export_private_keys: true).
   key_management: lifecycle
+  # Allow authorized MCP tokens to download private keys of zone/record
+  # certificates and domain keys of specs/025 without passphrase (default true).
+  zone_certificates_private_key: true
+
+keys:
+  # Require recent web session reauthentication before downloading private keys.
+  require_reauth_for_download: false
+  # Require PBES2 encrypted export (passphrase >= 12 chars) for private keys.
+  require_encrypted_export: false
+  # Require explicit download_zone_certificates: true on all API/MCP tokens.
+  zone_cert_require_special_capability: false
+  # Require manage_keys/export_private_keys on API/MCP tokens for specs/020 keys.
+  require_special_token_capability: true
+  # Allow generating 16384-bit RSA keys in the server vault (upload always accepted).
+  allow_rsa_16384_generate: false
+
+zone_certificates:
+  # Enable automatic zone and per-record TLS certificates via ACME DNS-01 (F23, specs/025).
+  enabled: false
+  # Automatically enable certificates on newly created direct primary zones.
+  default_enabled: false
+  # Default named ACME provider profile (pre-populated with "letsencrypt").
+  default_profile: letsencrypt
+  # Default SAN composition for the primary zone certificate ([zone, *.zone]).
+  default_include_apex: true
+  default_include_wildcard: true
+  # Default leaf key algorithm ("auto", ecdsa-p384, rsa-4096, ml-dsa-65, slh-dsa-*, mldsa*).
+  default_key_algorithm: auto
+  # Generate a new version of the identified key on each renewal (false reuses current version).
+  default_rotate_on_renew: false
+  # Fraction of certificate lifetime remaining when renewal starts (0.05..0.8).
+  renew_before_fraction: 0.333
+  # Maximum SANs per certificate (1..100) and certificates per zone (1..1000).
+  max_sans_per_cert: 25
+  max_certs_per_zone: 50
+  # Require connected cluster quorum before opening ACME orders.
+  require_quorum: true
+  delegation_check:
+    # Pre-flight delegation verification mode: iterative (default), resolvers or disabled.
+    mode: iterative
+    # External resolvers (host:port) used when mode is "resolvers".
+    resolvers: []
+    # Optional custom root hints file for iterative mode.
+    root_hints_file: ""
+    # Timeout for delegation verification (1s..60s).
+    timeout: 10s
+  # Named ACME provider profiles. When omitted, a default "letsencrypt" profile is
+  # pre-populated; set accept_terms: true before enabling zone_certificates.enabled.
+  # profiles:
+  #   letsencrypt:
+  #     accept_terms: true
+  #     email: ops@example.net
 
 transfer:
   # Maximum concurrent AXFR/IXFR/XoT/XoQ transfers (specs/019, D-0062).
@@ -271,6 +323,8 @@ retention:
   profiles: 7d
   # Minimum retention for local Primary/Catalog IXFR diff history (specs/004, specs/019).
   ixfr_min: 24h
+  # Retention for historical zone certificates and retired private keys (90d..30y, F23, specs/025).
+  certificates: 5y
 
 backup:
   # 32-byte backup key, as 64 hexadecimal digits or in base64. Without it,

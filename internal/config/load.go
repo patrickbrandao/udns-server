@@ -98,6 +98,8 @@ type loader struct {
 	fileHasSecret bool
 	// src is the text of the configuration file.
 	src *fileText
+	// zoneCertProfiles holds parsed YAML profile data before apply/validate.
+	zoneCertProfiles map[string]*rawZoneCertProfile
 }
 
 // place is where a problem was found in the configuration file: its line and
@@ -342,7 +344,7 @@ func (l *loader) walk(path string, n *yaml.Node, prefix string) {
 		// The name of an unknown key is never repeated: a secret typed in place of a
 		// key, or glued to one, would be shown (D-0053). The problem names the section
 		// and the position instead.
-		if !isKey && !sectionIndex[key] {
+		if !isKey && !sectionIndex[key] && key != "zone_certificates.profiles" {
 			l.unknownKey(position(path, k), prefix, strings.Contains(k.Value, "."))
 			continue
 		}
@@ -359,6 +361,14 @@ func (l *loader) walk(path string, n *yaml.Node, prefix string) {
 			l.problem(position(path, k), key, "unknown key; write sections as nested mappings, not dotted names")
 		case isKey:
 			l.fileValue(path, key, f, k, v)
+		case key == "zone_certificates.profiles":
+			if !l.checkTag(path, key, v, "!!map", "!!null") {
+				continue
+			}
+			if v.Kind == yaml.ScalarNode && v.Tag == "!!null" && !nullWithValue(v) {
+				continue
+			}
+			l.walkZoneCertProfiles(path, v)
 		case sectionIndex[key]:
 			if !l.checkTag(path, key, v, "!!map", "!!null") {
 				continue
@@ -625,6 +635,7 @@ func (l *loader) apply() {
 	if l.cfg.Log.File.Dir != "" && !filepath.IsAbs(l.cfg.Log.File.Dir) && l.cfg.DataDir != "" {
 		l.cfg.Log.File.Dir = filepath.Join(l.cfg.DataDir, l.cfg.Log.File.Dir)
 	}
+	l.applyZoneCertProfiles()
 }
 
 func (l *loader) setFrom(f *field, v value, source string) {
