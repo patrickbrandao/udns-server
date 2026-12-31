@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/url"
@@ -153,7 +154,7 @@ func parseACMEProfileURL(s string) (string, error) {
 		return "", errors.New("invalid URL: it does not parse" + use)
 	case !strings.EqualFold(u.Scheme, "https"):
 		return "", errors.New("ACME profile directory URL must use https://" + use)
-	case u.Host == "":
+	case u.Hostname() == "":
 		return "", errors.New("invalid URL: the host is missing" + use)
 	}
 	if u.User != nil {
@@ -170,6 +171,28 @@ func checkNoSpacesOrControl(s, what string) error {
 		if r <= ' ' || r == 0x7f {
 			return fmt.Errorf("%s contains spaces or control characters", what)
 		}
+	}
+	return nil
+}
+
+// checkEABHMACKey validates that s is a non-empty base64url-encoded EAB HMAC key
+// (accepting unpadded or properly padded base64url). Errors never echo s (D-0053).
+func checkEABHMACKey(s string) error {
+	if err := checkNoSpacesOrControl(s, "the EAB HMAC key"); err != nil {
+		return err
+	}
+	var (
+		raw []byte
+		err error
+	)
+	if strings.ContainsRune(s, '=') {
+		raw, err = base64.URLEncoding.Strict().DecodeString(s)
+	} else {
+		raw, err = base64.RawURLEncoding.Strict().DecodeString(s)
+	}
+	clear(raw)
+	if err != nil || len(raw) == 0 {
+		return errors.New("the EAB HMAC key must be valid base64url")
 	}
 	return nil
 }
@@ -532,7 +555,7 @@ func (l *loader) applyZoneCertProfiles() {
 				}
 			case "eab_hmac_key":
 				if v.text != "" {
-					if err = checkNoSpacesOrControl(v.text, "the EAB HMAC key"); err == nil {
+					if err = checkEABHMACKey(v.text); err == nil {
 						p.EABHMACKey = NewSecret(v.text)
 					}
 				}

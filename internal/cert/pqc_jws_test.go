@@ -2,9 +2,15 @@ package cert
 
 import (
 	"bytes"
+	"crypto"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"math/big"
 	"strings"
 	"testing"
 )
@@ -142,5 +148,181 @@ func TestJWSRejectsUnsupportedAlgorithms(t *testing.T) {
 		if _, err := SignJWS(key, "", "nonce", "https://acme.example.net/dir", []byte("{}")); !errors.Is(err, ErrUnsupportedAlgorithm) {
 			t.Errorf("SignJWS(%s) err = %v, want ErrUnsupportedAlgorithm", alg, err)
 		}
+	}
+}
+
+func TestDecodeEABHMACKeyAndSignJWSEABFromEncoded(t *testing.T) {
+	rawWant := []byte("0123456789abcdef0123456789abcdef!")
+	unpadded := base64.RawURLEncoding.EncodeToString(rawWant)
+	padded := base64.URLEncoding.EncodeToString(rawWant)
+
+	for name, enc := range map[string]string{"unpadded": unpadded, "padded": padded} {
+		got, err := DecodeEABHMACKey(enc)
+		if err != nil {
+			t.Fatalf("DecodeEABHMACKey(%s): %v", name, err)
+		}
+		if !bytes.Equal(got, rawWant) {
+			t.Fatalf("DecodeEABHMACKey(%s) = %x, want %x", name, got, rawWant)
+		}
+		clear(got)
+	}
+
+	// Invalid inputs must fail without echoing the secret.
+	for _, bad := range []string{
+		"",
+		"secret with spaces",
+		"not+valid/base64url",
+		"zzzzz",
+		"YWJj=",
+		"====",
+		"bad!secret_marker",
+	} {
+		if _, err := DecodeEABHMACKey(bad); err == nil {
+			t.Errorf("DecodeEABHMACKey(%q) succeeded, want error", bad)
+		} else if bad != "" && strings.Contains(err.Error(), bad) {
+			t.Errorf("DecodeEABHMACKey(%q) echoed input in error: %v", bad, err)
+		}
+	}
+
+	acctKey, err := GenerateAsymmetricKey(AlgMLDSA65, GenerateKeyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer acctKey.Clear()
+
+	const newAcctURL = "https://acme.example.net/new-account"
+	eabJWS, err := SignJWSEABFromEncoded("eab-kid-encoded", padded, acctKey, newAcctURL)
+	if err != nil {
+		t.Fatalf("SignJWSEABFromEncoded: %v", err)
+	}
+	hdr, payload, err := VerifyJWSEAB(eabJWS, rawWant)
+	if err != nil {
+		t.Fatalf("VerifyJWSEAB: %v", err)
+	}
+	wantJWK, _ := MarshalPublicJWK(acctKey)
+	if hdr.KID != "eab-kid-encoded" || hdr.URL != newAcctURL || !bytes.Equal(payload, wantJWK) {
+		t.Fatalf("VerifyJWSEAB mismatch: hdr=%+v payload=%s", hdr, payload)
+	}
+}
+
+func mustMarshalTestJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	return b
+}
+
+func TestVerifyJWSAndEABStrictChecks(t *testing.T) {
+	acctKey, err := GenerateAsymmetricKey(AlgECDSAP256, GenerateKeyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer acctKey.Clear()
+
+	jwkJSON, err := MarshalPublicJWK(acctKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Both kid and jwk in protected header MUST be rejected (RFC 8555 §6.2).
+	bothHdr := mustMarshalTestJSON(t, JWSHeader{
+		Alg:   JWSAlgES256,
+		KID:   "https://acme.example.net/acct/1",
+		JWK:   jwkJSON,
+		Nonce: "n1",
+		URL:   "https://acme.example.net/order",
+	})
+	bothJWS := mustMarshalTestJSON(t, jwsBody{
+		Protected: base64.RawURLEncoding.EncodeToString(bothHdr),
+		Payload:   base64.RawURLEncoding.EncodeToString([]byte(`{}`)),
+		Signature: base64.RawURLEncoding.EncodeToString(make([]byte, 64)),
+	})
+	if _, _, err := VerifyJWS(bothJWS, acctKey); err == nil {
+		t.Error("VerifyJWS accepted protected header with both kid and jwk")
+	}
+
+	// 2. RS256 with RSA-1024 (< 2048 bits) MUST be rejected.
+	rk1024, err := rsa.GenerateKey(rand.Reader, 1024) //nolint:gosec // G403: intentionally weak 1024-bit RSA key to verify rejection
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwk1024 := mustMarshalTestJSON(t, jwkRSA{
+		E:   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(rk1024.E)).Bytes()),
+		Kty: "RSA",
+		N:   base64.RawURLEncoding.EncodeToString(rk1024.N.Bytes()),
+	})
+	hdr1024 := mustMarshalTestJSON(t, JWSHeader{Alg: JWSAlgRS256, JWK: jwk1024, Nonce: "n", URL: "https://acme.example.net/new-acct"})
+	prot1024 := base64.RawURLEncoding.EncodeToString(hdr1024)
+	pay1024 := base64.RawURLEncoding.EncodeToString([]byte(`{}`))
+	sum1024 := sha256.Sum256([]byte(prot1024 + "." + pay1024))
+	sig1024, err := rsa.SignPKCS1v15(rand.Reader, rk1024, crypto.SHA256, sum1024[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	jws1024 := mustMarshalTestJSON(t, jwsBody{
+		Protected: prot1024,
+		Payload:   pay1024,
+		Signature: base64.RawURLEncoding.EncodeToString(sig1024),
+	})
+	if _, _, err := VerifyJWS(jws1024, nil); err == nil {
+		t.Error("VerifyJWS accepted RS256 with 1024-bit RSA key")
+	}
+
+	// 3. RS256 with even exponent (e=2) or e=1 MUST be rejected.
+	rk2048, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, badE := range []int64{1, 2} {
+		jwkBadE := mustMarshalTestJSON(t, jwkRSA{
+			E:   base64.RawURLEncoding.EncodeToString(big.NewInt(badE).Bytes()),
+			Kty: "RSA",
+			N:   base64.RawURLEncoding.EncodeToString(rk2048.N.Bytes()),
+		})
+		hdrBadE := mustMarshalTestJSON(t, JWSHeader{Alg: JWSAlgRS256, JWK: jwkBadE, Nonce: "n", URL: "https://acme.example.net/new-acct"})
+		jwsBadE := mustMarshalTestJSON(t, jwsBody{
+			Protected: base64.RawURLEncoding.EncodeToString(hdrBadE),
+			Payload:   pay1024,
+			Signature: base64.RawURLEncoding.EncodeToString(make([]byte, 256)),
+		})
+		if _, _, err := VerifyJWS(jwsBadE, nil); err == nil {
+			t.Errorf("VerifyJWS accepted RS256 with invalid exponent e=%d", badE)
+		}
+	}
+
+	// 4. VerifyJWSEAB strict header checks (missing kid, missing url, nonce present, jwk present, empty hmac key).
+	hmacKey := []byte("0123456789abcdef0123456789abcdef")
+	signCustomEAB := func(hdr JWSHeader) []byte {
+		hb := mustMarshalTestJSON(t, hdr)
+		pb := base64.RawURLEncoding.EncodeToString(hb)
+		pl := base64.RawURLEncoding.EncodeToString(jwkJSON)
+		m := hmac.New(sha256.New, hmacKey)
+		m.Write([]byte(pb + "." + pl))
+		return mustMarshalTestJSON(t, jwsBody{
+			Protected: pb,
+			Payload:   pl,
+			Signature: base64.RawURLEncoding.EncodeToString(m.Sum(nil)),
+		})
+	}
+
+	badEABHeaders := []struct {
+		name string
+		hdr  JWSHeader
+	}{
+		{"missing kid", JWSHeader{Alg: JWSAlgHS256, URL: "https://acme.example.net/new-acct"}},
+		{"missing url", JWSHeader{Alg: JWSAlgHS256, KID: "kid-1"}},
+		{"nonce present", JWSHeader{Alg: JWSAlgHS256, KID: "kid-1", URL: "https://acme.example.net/new-acct", Nonce: "bad"}},
+		{"jwk present", JWSHeader{Alg: JWSAlgHS256, KID: "kid-1", URL: "https://acme.example.net/new-acct", JWK: jwkJSON}},
+	}
+	for _, tc := range badEABHeaders {
+		if _, _, err := VerifyJWSEAB(signCustomEAB(tc.hdr), hmacKey); err == nil {
+			t.Errorf("VerifyJWSEAB accepted %s", tc.name)
+		}
+	}
+	validEAB := signCustomEAB(JWSHeader{Alg: JWSAlgHS256, KID: "kid-1", URL: "https://acme.example.net/new-acct"})
+	if _, _, err := VerifyJWSEAB(validEAB, nil); err == nil {
+		t.Error("VerifyJWSEAB accepted empty HMAC key")
 	}
 }

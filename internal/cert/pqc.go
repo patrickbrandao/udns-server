@@ -441,16 +441,11 @@ func (k *AsymmetricKey) Clear() {
 		return
 	}
 	if k.rsaKey != nil {
-		clearBigInt(k.rsaKey.D)
-		for _, p := range k.rsaKey.Primes {
-			clearBigInt(p)
-		}
-		clearBigInt(k.rsaKey.Precomputed.Dp)
-		clearBigInt(k.rsaKey.Precomputed.Dq)
-		clearBigInt(k.rsaKey.Precomputed.Qinv)
+		clearRSAPrivateKey(k.rsaKey)
 		k.rsaKey = nil
 	}
 	if k.ecdsaKey != nil {
+		clearECDSAPrivateKey(k.ecdsaKey)
 		k.ecdsaKey = nil
 	}
 	clear(k.ed25519Key)
@@ -483,6 +478,26 @@ func (k *AsymmetricKey) Clear() {
 		k.compTradKey.Clear()
 		k.compTradKey = nil
 	}
+}
+
+func clearRSAPrivateKey(rk *rsa.PrivateKey) {
+	if rk == nil {
+		return
+	}
+	clearBigInt(rk.D)
+	for _, p := range rk.Primes {
+		clearBigInt(p)
+	}
+	clearBigInt(rk.Precomputed.Dp)
+	clearBigInt(rk.Precomputed.Dq)
+	clearBigInt(rk.Precomputed.Qinv)
+}
+
+func clearECDSAPrivateKey(ek *ecdsa.PrivateKey) {
+	if ek == nil {
+		return
+	}
+	clearBigInt(ek.D) //nolint:staticcheck // SA1019: zeroing legacy D big.Int before discarding key (D-0064)
 }
 
 func clearBigInt(n *big.Int) {
@@ -1227,8 +1242,30 @@ type weierstrassCurve struct {
 	bitSize int
 	byteLen int
 	p, a, b *big.Int
+	b3      *big.Int // 3*b mod p for complete projective formulas
 	gx, gy  *big.Int
 	n       *big.Int
+}
+
+func newWeierstrassCurve(name string, alg AsymmetricAlgorithm, oid asn1.ObjectIdentifier, bitSize, byteLen int, pHex, aHex, bHex, gxHex, gyHex, nHex string) *weierstrassCurve {
+	p := mustHexBig(pHex)
+	b := mustHexBig(bHex)
+	b3 := new(big.Int).Mul(b, big.NewInt(3))
+	b3.Mod(b3, p)
+	return &weierstrassCurve{
+		name:    name,
+		alg:     alg,
+		oid:     oid,
+		bitSize: bitSize,
+		byteLen: byteLen,
+		p:       p,
+		a:       mustHexBig(aHex),
+		b:       b,
+		b3:      b3,
+		gx:      mustHexBig(gxHex),
+		gy:      mustHexBig(gyHex),
+		n:       mustHexBig(nHex),
+	}
 }
 
 func mustHexBig(s string) *big.Int {
@@ -1240,45 +1277,45 @@ func mustHexBig(s string) *big.Int {
 }
 
 var (
-	curveBrainpoolP256r1 = &weierstrassCurve{
-		name:    "brainpoolP256r1",
-		alg:     AlgBrainpoolP256r1,
-		oid:     oidBrainpoolP256r1,
-		bitSize: 256,
-		byteLen: 32,
-		p:       mustHexBig("A9FB57DBA1EEA9BC3E660A909D838D726E3BF623D52620282013481D1F6E5377"),
-		a:       mustHexBig("7D5A0975FC2C3057EEF67530417AFFE7FB8055C126DC5C6CE94A4B44F330B5D9"),
-		b:       mustHexBig("26DC5C6CE94A4B44F330B5D9BBD77CBF958416295CF7E1CE6BCCDC18FF8C07B6"),
-		gx:      mustHexBig("8BD2AEB9CB7E57CB2C4B482FFC81B7AFB9DE27E1E3BD23C23A4453BD9ACE3262"),
-		gy:      mustHexBig("547EF835C3DAC4FD97F8461A14611DC9C27745132DED8E545C1D54C72F046997"),
-		n:       mustHexBig("A9FB57DBA1EEA9BC3E660A909D838D718C397AA3B561A6F7901E0E82974856A7"),
-	}
-	curveBrainpoolP384r1 = &weierstrassCurve{
-		name:    "brainpoolP384r1",
-		alg:     AlgBrainpoolP384r1,
-		oid:     oidBrainpoolP384r1,
-		bitSize: 384,
-		byteLen: 48,
-		p:       mustHexBig("8CB91E82A3386D280F5D6F7E50E641DF152F7109ED5456B412B1DA197FB71123ACD3A729901D1A71874700133107EC53"),
-		a:       mustHexBig("7BC382C63D8C150C3C72080ACE05AFA0C2BEA28E4FB22787139165EFBA91F90F8AA5814A503AD4EB04A8C7DD22CE2826"),
-		b:       mustHexBig("04A8C7DD22CE28268B39B55416F0447C2FB77DE107DCD2A62E880EA53EEB62D57CB4390295DBC9943AB78696FA504C11"),
-		gx:      mustHexBig("1D1C64F068CF45FFA2A63A81B7C13F6B8847A3E77EF14FE3DB7FCAFE0CBD10E8E826E03436D646AAEF87B2E247D4AF1E"),
-		gy:      mustHexBig("8ABE1D7520F9C2A45CB1EB8E95CFD55262B70B29FEEC5864E19C054FF99129280E4646217791811142820341263C5315"),
-		n:       mustHexBig("8CB91E82A3386D280F5D6F7E50E641DF152F7109ED5456B31F166E6CAC0425A7CF3AB6AF6B7FC3103B883202E9046565"),
-	}
-	curveBrainpoolP512r1 = &weierstrassCurve{
-		name:    "brainpoolP512r1",
-		alg:     AlgBrainpoolP512r1,
-		oid:     oidBrainpoolP512r1,
-		bitSize: 512,
-		byteLen: 64,
-		p:       mustHexBig("AADD9DB8DBE9C48B3FD4E6AE33C9FC07CB308DB3B3C9D20ED6639CCA703308717D4D9B009BC66842AECDA12AE6A380E62881FF2F2D82C68528AA6056583A48F3"),
-		a:       mustHexBig("7830A3318B603B89E2327145AC234CC594CBDD8D3DF91610A83441CAEA9863BC2DED5D5AA8253AA10A2EF1C98B9AC8B57F1117A72BF2C7B9E7C1AC4D77FC94CA"),
-		b:       mustHexBig("3DF91610A83441CAEA9863BC2DED5D5AA8253AA10A2EF1C98B9AC8B57F1117A72BF2C7B9E7C1AC4D77FC94CADC083E67984050B75EBAE5DD2809BD638016F723"),
-		gx:      mustHexBig("81AEE4BDD82ED9645A21322E9C4C6A9385ED9F70B5D916C1B43B62EEF4D0098EFF3B1F78E2D0D48D50D1687B93B97D5F7C6D5047406A5E688B352209BCB9F822"),
-		gy:      mustHexBig("7DDE385D566332ECC0EABFA9CF7822FDF209F70024A57B1AA000C55B881F8111B2DCDE494A5F485E5BCA4BD88A2763AED1CA2B2FA8F0540678CD1E0F3AD80892"),
-		n:       mustHexBig("AADD9DB8DBE9C48B3FD4E6AE33C9FC07CB308DB3B3C9D20ED6639CCA70330870553E5C414CA92619418661197FAC10471DB1D381085DDADDB58796829CA90069"),
-	}
+	curveBrainpoolP256r1 = newWeierstrassCurve(
+		"brainpoolP256r1",
+		AlgBrainpoolP256r1,
+		oidBrainpoolP256r1,
+		256,
+		32,
+		"A9FB57DBA1EEA9BC3E660A909D838D726E3BF623D52620282013481D1F6E5377",
+		"7D5A0975FC2C3057EEF67530417AFFE7FB8055C126DC5C6CE94A4B44F330B5D9",
+		"26DC5C6CE94A4B44F330B5D9BBD77CBF958416295CF7E1CE6BCCDC18FF8C07B6",
+		"8BD2AEB9CB7E57CB2C4B482FFC81B7AFB9DE27E1E3BD23C23A4453BD9ACE3262",
+		"547EF835C3DAC4FD97F8461A14611DC9C27745132DED8E545C1D54C72F046997",
+		"A9FB57DBA1EEA9BC3E660A909D838D718C397AA3B561A6F7901E0E82974856A7",
+	)
+	curveBrainpoolP384r1 = newWeierstrassCurve(
+		"brainpoolP384r1",
+		AlgBrainpoolP384r1,
+		oidBrainpoolP384r1,
+		384,
+		48,
+		"8CB91E82A3386D280F5D6F7E50E641DF152F7109ED5456B412B1DA197FB71123ACD3A729901D1A71874700133107EC53",
+		"7BC382C63D8C150C3C72080ACE05AFA0C2BEA28E4FB22787139165EFBA91F90F8AA5814A503AD4EB04A8C7DD22CE2826",
+		"04A8C7DD22CE28268B39B55416F0447C2FB77DE107DCD2A62E880EA53EEB62D57CB4390295DBC9943AB78696FA504C11",
+		"1D1C64F068CF45FFA2A63A81B7C13F6B8847A3E77EF14FE3DB7FCAFE0CBD10E8E826E03436D646AAEF87B2E247D4AF1E",
+		"8ABE1D7520F9C2A45CB1EB8E95CFD55262B70B29FEEC5864E19C054FF99129280E4646217791811142820341263C5315",
+		"8CB91E82A3386D280F5D6F7E50E641DF152F7109ED5456B31F166E6CAC0425A7CF3AB6AF6B7FC3103B883202E9046565",
+	)
+	curveBrainpoolP512r1 = newWeierstrassCurve(
+		"brainpoolP512r1",
+		AlgBrainpoolP512r1,
+		oidBrainpoolP512r1,
+		512,
+		64,
+		"AADD9DB8DBE9C48B3FD4E6AE33C9FC07CB308DB3B3C9D20ED6639CCA703308717D4D9B009BC66842AECDA12AE6A380E62881FF2F2D82C68528AA6056583A48F3",
+		"7830A3318B603B89E2327145AC234CC594CBDD8D3DF91610A83441CAEA9863BC2DED5D5AA8253AA10A2EF1C98B9AC8B57F1117A72BF2C7B9E7C1AC4D77FC94CA",
+		"3DF91610A83441CAEA9863BC2DED5D5AA8253AA10A2EF1C98B9AC8B57F1117A72BF2C7B9E7C1AC4D77FC94CADC083E67984050B75EBAE5DD2809BD638016F723",
+		"81AEE4BDD82ED9645A21322E9C4C6A9385ED9F70B5D916C1B43B62EEF4D0098EFF3B1F78E2D0D48D50D1687B93B97D5F7C6D5047406A5E688B352209BCB9F822",
+		"7DDE385D566332ECC0EABFA9CF7822FDF209F70024A57B1AA000C55B881F8111B2DCDE494A5F485E5BCA4BD88A2763AED1CA2B2FA8F0540678CD1E0F3AD80892",
+		"AADD9DB8DBE9C48B3FD4E6AE33C9FC07CB308DB3B3C9D20ED6639CCA70330870553E5C414CA92619418661197FAC10471DB1D381085DDADDB58796829CA90069",
+	)
 )
 
 func brainpoolCurveByAlg(alg AsymmetricAlgorithm) (*weierstrassCurve, bool) {
@@ -1393,20 +1430,195 @@ func (c *weierstrassCurve) add(x1, y1, x2, y2 *big.Int) (x3, y3 *big.Int) {
 	return x3, y3
 }
 
+type projPoint struct {
+	x, y, z *big.Int
+}
+
+// projAdd computes P1 + P2 using complete projective addition formulas (Renes-Costello-Batina
+// 2016, Algorithm 1) valid for all points on short Weierstrass prime-order curves without
+// branches on point at infinity, doubling, or additive inverses.
+func (c *weierstrassCurve) projAdd(p1, p2 projPoint) projPoint {
+	p := c.p
+	addMod := func(u, v *big.Int) *big.Int {
+		r := new(big.Int).Add(u, v)
+		return r.Mod(r, p)
+	}
+	subMod := func(u, v *big.Int) *big.Int {
+		r := new(big.Int).Sub(u, v)
+		return r.Mod(r, p)
+	}
+	mulMod := func(u, v *big.Int) *big.Int {
+		r := new(big.Int).Mul(u, v)
+		return r.Mod(r, p)
+	}
+
+	t0 := mulMod(p1.x, p2.x)
+	t1 := mulMod(p1.y, p2.y)
+	t2 := mulMod(p1.z, p2.z)
+	t3 := addMod(p1.x, p1.y)
+	t4 := addMod(p2.x, p2.y)
+	t3 = mulMod(t3, t4)
+	t4 = addMod(t0, t1)
+	t3 = subMod(t3, t4)
+	t4 = addMod(p1.x, p1.z)
+	t5 := addMod(p2.x, p2.z)
+	t4 = mulMod(t4, t5)
+	t5 = addMod(t0, t2)
+	t4 = subMod(t4, t5)
+	t5 = addMod(p1.y, p1.z)
+	x3 := addMod(p2.y, p2.z)
+	t5 = mulMod(t5, x3)
+	x3 = addMod(t1, t2)
+	t5 = subMod(t5, x3)
+	z3 := mulMod(c.a, t4)
+	x3 = mulMod(c.b3, t2)
+	z3 = addMod(x3, z3)
+	x3 = subMod(t1, z3)
+	z3 = addMod(t1, z3)
+	y3 := mulMod(x3, z3)
+	t1 = addMod(t0, t0)
+	t1 = addMod(t1, t0)
+	t2 = mulMod(c.a, t2)
+	t4 = mulMod(c.b3, t4)
+	t1 = addMod(t1, t2)
+	t2 = subMod(t0, t2)
+	t2 = mulMod(c.a, t2)
+	t4 = addMod(t4, t2)
+	t0 = mulMod(t1, t4)
+	y3 = addMod(y3, t0)
+	t0 = mulMod(t5, t4)
+	x3 = mulMod(t3, x3)
+	x3 = subMod(x3, t0)
+	t0 = mulMod(t3, t1)
+	z3 = mulMod(t5, z3)
+	z3 = addMod(z3, t0)
+	return projPoint{x: x3, y: y3, z: z3}
+}
+
+// projDouble computes 2*P using complete projective doubling formulas (Renes-Costello-Batina
+// 2016, Algorithm 3) valid for all points including infinity (0:1:0).
+func (c *weierstrassCurve) projDouble(pt projPoint) projPoint {
+	p := c.p
+	addMod := func(u, v *big.Int) *big.Int {
+		r := new(big.Int).Add(u, v)
+		return r.Mod(r, p)
+	}
+	subMod := func(u, v *big.Int) *big.Int {
+		r := new(big.Int).Sub(u, v)
+		return r.Mod(r, p)
+	}
+	mulMod := func(u, v *big.Int) *big.Int {
+		r := new(big.Int).Mul(u, v)
+		return r.Mod(r, p)
+	}
+
+	t0 := mulMod(pt.x, pt.x)
+	t1 := mulMod(pt.y, pt.y)
+	t2 := mulMod(pt.z, pt.z)
+	t3 := mulMod(pt.x, pt.y)
+	t3 = addMod(t3, t3)
+	z3 := mulMod(pt.x, pt.z)
+	z3 = addMod(z3, z3)
+	x3 := mulMod(c.a, z3)
+	y3 := mulMod(c.b3, t2)
+	y3 = addMod(x3, y3)
+	x3 = subMod(t1, y3)
+	y3 = addMod(t1, y3)
+	y3 = mulMod(x3, y3)
+	x3 = mulMod(t3, x3)
+	z3 = mulMod(c.b3, z3)
+	t2 = mulMod(c.a, t2)
+	t3 = subMod(t0, t2)
+	t3 = mulMod(c.a, t3)
+	t3 = addMod(t3, z3)
+	z3 = addMod(t0, t0)
+	t0 = addMod(z3, t0)
+	t0 = addMod(t0, t2)
+	t0 = mulMod(t0, t3)
+	y3 = addMod(y3, t0)
+	t2 = mulMod(pt.y, pt.z)
+	t2 = addMod(t2, t2)
+	t0 = mulMod(t2, t3)
+	x3 = subMod(x3, t0)
+	z3 = mulMod(t2, t1)
+	z3 = addMod(z3, z3)
+	z3 = addMod(z3, z3)
+	return projPoint{x: x3, y: y3, z: z3}
+}
+
+func (c *weierstrassCurve) projToAffine(pt projPoint) (*big.Int, *big.Int) {
+	if pt.z == nil || pt.z.Sign() == 0 {
+		return nil, nil
+	}
+	zInv := new(big.Int).ModInverse(pt.z, c.p)
+	if zInv == nil {
+		return nil, nil
+	}
+	x := new(big.Int).Mul(pt.x, zInv)
+	x.Mod(x, c.p)
+	y := new(big.Int).Mul(pt.y, zInv)
+	y.Mod(y, c.p)
+	return x, y
+}
+
+func cswapBigIntBuf(cond int, a, b *big.Int, ab, bb, tb []byte) {
+	a.FillBytes(ab)
+	b.FillBytes(bb)
+	copy(tb, ab)
+	subtle.ConstantTimeCopy(cond, ab, bb)
+	subtle.ConstantTimeCopy(cond, bb, tb)
+	a.SetBytes(ab)
+	b.SetBytes(bb)
+}
+
 func (c *weierstrassCurve) scalarMult(bx, by, k *big.Int) (x, y *big.Int) {
 	kMod := new(big.Int).Mod(k, c.n)
+	defer clearBigInt(kMod)
 	if kMod.Sign() == 0 {
 		return nil, nil
 	}
-	var rx, ry *big.Int
-	qx, qy := new(big.Int).Set(bx), new(big.Int).Set(by)
-	for i := range kMod.BitLen() {
-		if kMod.Bit(i) == 1 {
-			rx, ry = c.add(rx, ry, qx, qy)
-		}
-		qx, qy = c.double(qx, qy)
+	kBytes := make([]byte, c.byteLen)
+	kMod.FillBytes(kBytes)
+	defer clear(kBytes)
+
+	// Montgomery ladder with complete projective coordinates and fixed iteration over
+	// c.n.BitLen(): executes identical add + double sequence for every scalar bit.
+	r0 := projPoint{x: new(big.Int), y: big.NewInt(1), z: new(big.Int)}
+	r1 := projPoint{x: new(big.Int).Set(bx), y: new(big.Int).Set(by), z: big.NewInt(1)}
+	defer func() {
+		clearBigInt(r0.x)
+		clearBigInt(r0.y)
+		clearBigInt(r0.z)
+		clearBigInt(r1.x)
+		clearBigInt(r1.y)
+		clearBigInt(r1.z)
+	}()
+
+	ab := make([]byte, c.byteLen)
+	bb := make([]byte, c.byteLen)
+	tb := make([]byte, c.byteLen)
+	defer func() {
+		clear(ab)
+		clear(bb)
+		clear(tb)
+	}()
+
+	cswap := func(cond int, p, q *projPoint) {
+		cswapBigIntBuf(cond, p.x, q.x, ab, bb, tb)
+		cswapBigIntBuf(cond, p.y, q.y, ab, bb, tb)
+		cswapBigIntBuf(cond, p.z, q.z, ab, bb, tb)
 	}
-	return rx, ry
+
+	for i := c.n.BitLen() - 1; i >= 0; i-- {
+		byteIdx := len(kBytes) - 1 - (i / 8)
+		bit := int((kBytes[byteIdx] >> uint(i%8)) & 1)
+		cswap(bit, &r0, &r1)
+		sum := c.projAdd(r0, r1)
+		dbl := c.projDouble(r0)
+		r0, r1 = dbl, sum
+		cswap(bit, &r0, &r1)
+	}
+	return c.projToAffine(r0)
 }
 
 func (c *weierstrassCurve) scalarBaseMult(k *big.Int) (x, y *big.Int) {
@@ -1458,14 +1670,17 @@ func (c *weierstrassCurve) signASN1(d *big.Int, digest []byte) ([]byte, error) {
 		k.Add(k, big.NewInt(1))
 		rx, _ := c.scalarBaseMult(k)
 		if rx == nil {
+			clearBigInt(k)
 			continue
 		}
 		r := new(big.Int).Mod(rx, c.n)
 		if r.Sign() == 0 {
+			clearBigInt(k)
 			continue
 		}
 		kInv := new(big.Int).ModInverse(k, c.n)
 		if kInv == nil {
+			clearBigInt(k)
 			continue
 		}
 		s := new(big.Int).Mul(r, d)
@@ -1518,6 +1733,7 @@ func generateBrainpoolKey(alg AsymmetricAlgorithm, c *weierstrassCurve) (*Asymme
 	if err != nil {
 		return nil, err
 	}
+	defer clearBigInt(d)
 	d.Add(d, big.NewInt(1))
 	return newAsymmetricBrainpool(alg, c, d, nil)
 }
@@ -1645,29 +1861,31 @@ type compositeSpec struct {
 	tradAlg      AsymmetricAlgorithm
 	tradKind     compTradKind
 	hashKind     compHashKind
+	tradHash     crypto.Hash
+	pssSaltLen   int
 }
 
 const compositeSignaturePrefix = "CompositeAlgorithmSignatures2025"
 
 var compositeSpecs = []compositeSpec{
-	{AlgCompositeMLDSA44RSA2048PSS, oidComp37, "COMPSIG-MLDSA44-RSA2048-PSS-SHA256", AlgMLDSA44, mldsa.MLDSA44PublicKeySize, mldsa.MLDSA44SignatureSize, AlgRSA2048, compTradRSAPSS, compHashSHA256},
-	{AlgCompositeMLDSA44RSA2048PKCS15, oidComp38, "COMPSIG-MLDSA44-RSA2048-PKCS15-SHA256", AlgMLDSA44, mldsa.MLDSA44PublicKeySize, mldsa.MLDSA44SignatureSize, AlgRSA2048, compTradRSAPKCS15, compHashSHA256},
-	{AlgCompositeMLDSA44Ed25519, oidComp39, "COMPSIG-MLDSA44-Ed25519-SHA512", AlgMLDSA44, mldsa.MLDSA44PublicKeySize, mldsa.MLDSA44SignatureSize, AlgEd25519, compTradEd25519, compHashSHA512},
-	{AlgCompositeMLDSA44ECDSAP256, oidComp40, "COMPSIG-MLDSA44-ECDSA-P256-SHA256", AlgMLDSA44, mldsa.MLDSA44PublicKeySize, mldsa.MLDSA44SignatureSize, AlgECDSAP256, compTradECDSANIST, compHashSHA256},
-	{AlgCompositeMLDSA65RSA3072PSS, oidComp41, "COMPSIG-MLDSA65-RSA3072-PSS-SHA512", AlgMLDSA65, mldsa.MLDSA65PublicKeySize, mldsa.MLDSA65SignatureSize, AlgRSA3072, compTradRSAPSS, compHashSHA512},
-	{AlgCompositeMLDSA65RSA3072PKCS15, oidComp42, "COMPSIG-MLDSA65-RSA3072-PKCS15-SHA512", AlgMLDSA65, mldsa.MLDSA65PublicKeySize, mldsa.MLDSA65SignatureSize, AlgRSA3072, compTradRSAPKCS15, compHashSHA512},
-	{AlgCompositeMLDSA65RSA4096PSS, oidComp43, "COMPSIG-MLDSA65-RSA4096-PSS-SHA512", AlgMLDSA65, mldsa.MLDSA65PublicKeySize, mldsa.MLDSA65SignatureSize, AlgRSA4096, compTradRSAPSS, compHashSHA512},
-	{AlgCompositeMLDSA65RSA4096PKCS15, oidComp44, "COMPSIG-MLDSA65-RSA4096-PKCS15-SHA512", AlgMLDSA65, mldsa.MLDSA65PublicKeySize, mldsa.MLDSA65SignatureSize, AlgRSA4096, compTradRSAPKCS15, compHashSHA512},
-	{AlgCompositeMLDSA65ECDSAP256, oidComp45, "COMPSIG-MLDSA65-ECDSA-P256-SHA512", AlgMLDSA65, mldsa.MLDSA65PublicKeySize, mldsa.MLDSA65SignatureSize, AlgECDSAP256, compTradECDSANIST, compHashSHA512},
-	{AlgCompositeMLDSA65ECDSAP384, oidComp46, "COMPSIG-MLDSA65-ECDSA-P384-SHA512", AlgMLDSA65, mldsa.MLDSA65PublicKeySize, mldsa.MLDSA65SignatureSize, AlgECDSAP384, compTradECDSANIST, compHashSHA512},
-	{AlgCompositeMLDSA65ECDSABrainpoolP256r, oidComp47, "COMPSIG-MLDSA65-ECDSA-BP256-SHA512", AlgMLDSA65, mldsa.MLDSA65PublicKeySize, mldsa.MLDSA65SignatureSize, AlgBrainpoolP256r1, compTradECDSABrainpool, compHashSHA512},
-	{AlgCompositeMLDSA65Ed25519, oidComp48, "COMPSIG-MLDSA65-Ed25519-SHA512", AlgMLDSA65, mldsa.MLDSA65PublicKeySize, mldsa.MLDSA65SignatureSize, AlgEd25519, compTradEd25519, compHashSHA512},
-	{AlgCompositeMLDSA87ECDSAP384, oidComp49, "COMPSIG-MLDSA87-ECDSA-P384-SHA512", AlgMLDSA87, mldsa.MLDSA87PublicKeySize, mldsa.MLDSA87SignatureSize, AlgECDSAP384, compTradECDSANIST, compHashSHA512},
-	{AlgCompositeMLDSA87ECDSABrainpoolP384r, oidComp50, "COMPSIG-MLDSA87-ECDSA-BP384-SHA512", AlgMLDSA87, mldsa.MLDSA87PublicKeySize, mldsa.MLDSA87SignatureSize, AlgBrainpoolP384r1, compTradECDSABrainpool, compHashSHA512},
-	{AlgCompositeMLDSA87Ed448, oidComp51, "COMPSIG-MLDSA87-Ed448-SHAKE256", AlgMLDSA87, mldsa.MLDSA87PublicKeySize, mldsa.MLDSA87SignatureSize, AlgEd448, compTradEd448, compHashSHAKE256},
-	{AlgCompositeMLDSA87RSA3072PSS, oidComp52, "COMPSIG-MLDSA87-RSA3072-PSS-SHA512", AlgMLDSA87, mldsa.MLDSA87PublicKeySize, mldsa.MLDSA87SignatureSize, AlgRSA3072, compTradRSAPSS, compHashSHA512},
-	{AlgCompositeMLDSA87RSA4096PSS, oidComp53, "COMPSIG-MLDSA87-RSA4096-PSS-SHA512", AlgMLDSA87, mldsa.MLDSA87PublicKeySize, mldsa.MLDSA87SignatureSize, AlgRSA4096, compTradRSAPSS, compHashSHA512},
-	{AlgCompositeMLDSA87ECDSAP521, oidComp54, "COMPSIG-MLDSA87-ECDSA-P521-SHA512", AlgMLDSA87, mldsa.MLDSA87PublicKeySize, mldsa.MLDSA87SignatureSize, AlgECDSAP521, compTradECDSANIST, compHashSHA512},
+	{AlgCompositeMLDSA44RSA2048PSS, oidComp37, "COMPSIG-MLDSA44-RSA2048-PSS-SHA256", AlgMLDSA44, mldsa.MLDSA44PublicKeySize, mldsa.MLDSA44SignatureSize, AlgRSA2048, compTradRSAPSS, compHashSHA256, crypto.SHA256, 32},
+	{AlgCompositeMLDSA44RSA2048PKCS15, oidComp38, "COMPSIG-MLDSA44-RSA2048-PKCS15-SHA256", AlgMLDSA44, mldsa.MLDSA44PublicKeySize, mldsa.MLDSA44SignatureSize, AlgRSA2048, compTradRSAPKCS15, compHashSHA256, crypto.SHA256, 0},
+	{AlgCompositeMLDSA44Ed25519, oidComp39, "COMPSIG-MLDSA44-Ed25519-SHA512", AlgMLDSA44, mldsa.MLDSA44PublicKeySize, mldsa.MLDSA44SignatureSize, AlgEd25519, compTradEd25519, compHashSHA512, 0, 0},
+	{AlgCompositeMLDSA44ECDSAP256, oidComp40, "COMPSIG-MLDSA44-ECDSA-P256-SHA256", AlgMLDSA44, mldsa.MLDSA44PublicKeySize, mldsa.MLDSA44SignatureSize, AlgECDSAP256, compTradECDSANIST, compHashSHA256, crypto.SHA256, 0},
+	{AlgCompositeMLDSA65RSA3072PSS, oidComp41, "COMPSIG-MLDSA65-RSA3072-PSS-SHA512", AlgMLDSA65, mldsa.MLDSA65PublicKeySize, mldsa.MLDSA65SignatureSize, AlgRSA3072, compTradRSAPSS, compHashSHA512, crypto.SHA256, 32},
+	{AlgCompositeMLDSA65RSA3072PKCS15, oidComp42, "COMPSIG-MLDSA65-RSA3072-PKCS15-SHA512", AlgMLDSA65, mldsa.MLDSA65PublicKeySize, mldsa.MLDSA65SignatureSize, AlgRSA3072, compTradRSAPKCS15, compHashSHA512, crypto.SHA256, 0},
+	{AlgCompositeMLDSA65RSA4096PSS, oidComp43, "COMPSIG-MLDSA65-RSA4096-PSS-SHA512", AlgMLDSA65, mldsa.MLDSA65PublicKeySize, mldsa.MLDSA65SignatureSize, AlgRSA4096, compTradRSAPSS, compHashSHA512, crypto.SHA384, 48},
+	{AlgCompositeMLDSA65RSA4096PKCS15, oidComp44, "COMPSIG-MLDSA65-RSA4096-PKCS15-SHA512", AlgMLDSA65, mldsa.MLDSA65PublicKeySize, mldsa.MLDSA65SignatureSize, AlgRSA4096, compTradRSAPKCS15, compHashSHA512, crypto.SHA384, 0},
+	{AlgCompositeMLDSA65ECDSAP256, oidComp45, "COMPSIG-MLDSA65-ECDSA-P256-SHA512", AlgMLDSA65, mldsa.MLDSA65PublicKeySize, mldsa.MLDSA65SignatureSize, AlgECDSAP256, compTradECDSANIST, compHashSHA512, crypto.SHA256, 0},
+	{AlgCompositeMLDSA65ECDSAP384, oidComp46, "COMPSIG-MLDSA65-ECDSA-P384-SHA512", AlgMLDSA65, mldsa.MLDSA65PublicKeySize, mldsa.MLDSA65SignatureSize, AlgECDSAP384, compTradECDSANIST, compHashSHA512, crypto.SHA384, 0},
+	{AlgCompositeMLDSA65ECDSABrainpoolP256r, oidComp47, "COMPSIG-MLDSA65-ECDSA-BP256-SHA512", AlgMLDSA65, mldsa.MLDSA65PublicKeySize, mldsa.MLDSA65SignatureSize, AlgBrainpoolP256r1, compTradECDSABrainpool, compHashSHA512, crypto.SHA256, 0},
+	{AlgCompositeMLDSA65Ed25519, oidComp48, "COMPSIG-MLDSA65-Ed25519-SHA512", AlgMLDSA65, mldsa.MLDSA65PublicKeySize, mldsa.MLDSA65SignatureSize, AlgEd25519, compTradEd25519, compHashSHA512, 0, 0},
+	{AlgCompositeMLDSA87ECDSAP384, oidComp49, "COMPSIG-MLDSA87-ECDSA-P384-SHA512", AlgMLDSA87, mldsa.MLDSA87PublicKeySize, mldsa.MLDSA87SignatureSize, AlgECDSAP384, compTradECDSANIST, compHashSHA512, crypto.SHA384, 0},
+	{AlgCompositeMLDSA87ECDSABrainpoolP384r, oidComp50, "COMPSIG-MLDSA87-ECDSA-BP384-SHA512", AlgMLDSA87, mldsa.MLDSA87PublicKeySize, mldsa.MLDSA87SignatureSize, AlgBrainpoolP384r1, compTradECDSABrainpool, compHashSHA512, crypto.SHA384, 0},
+	{AlgCompositeMLDSA87Ed448, oidComp51, "COMPSIG-MLDSA87-Ed448-SHAKE256", AlgMLDSA87, mldsa.MLDSA87PublicKeySize, mldsa.MLDSA87SignatureSize, AlgEd448, compTradEd448, compHashSHAKE256, 0, 0},
+	{AlgCompositeMLDSA87RSA3072PSS, oidComp52, "COMPSIG-MLDSA87-RSA3072-PSS-SHA512", AlgMLDSA87, mldsa.MLDSA87PublicKeySize, mldsa.MLDSA87SignatureSize, AlgRSA3072, compTradRSAPSS, compHashSHA512, crypto.SHA256, 32},
+	{AlgCompositeMLDSA87RSA4096PSS, oidComp53, "COMPSIG-MLDSA87-RSA4096-PSS-SHA512", AlgMLDSA87, mldsa.MLDSA87PublicKeySize, mldsa.MLDSA87SignatureSize, AlgRSA4096, compTradRSAPSS, compHashSHA512, crypto.SHA384, 48},
+	{AlgCompositeMLDSA87ECDSAP521, oidComp54, "COMPSIG-MLDSA87-ECDSA-P521-SHA512", AlgMLDSA87, mldsa.MLDSA87PublicKeySize, mldsa.MLDSA87SignatureSize, AlgECDSAP521, compTradECDSANIST, compHashSHA512, crypto.SHA512, 0},
 }
 
 func compositeSpecByAlg(alg AsymmetricAlgorithm) (*compositeSpec, bool) {
@@ -1707,7 +1925,12 @@ func generateCompositeKey(alg AsymmetricAlgorithm) (*AsymmetricKey, error) {
 	}
 	seed := mlSK.Bytes()
 	defer clear(seed)
-	return newAsymmetricComposite(spec, seed, tradKey)
+	k, err := newAsymmetricComposite(spec, seed, tradKey)
+	if err != nil {
+		tradKey.Clear()
+		return nil, err
+	}
+	return k, nil
 }
 
 func compositeTradPublicBytes(spec *compositeSpec, trad *AsymmetricKey) ([]byte, error) {
@@ -1760,7 +1983,12 @@ func parseCompositeTradPrivateBytes(spec *compositeSpec, tradSK []byte) (*Asymme
 			return nil, ErrInvalidKey
 		}
 		k, err := newAsymmetricRSA(rk)
-		if err != nil || k.Algorithm != spec.tradAlg {
+		if err != nil {
+			clearRSAPrivateKey(rk)
+			return nil, ErrInvalidKey
+		}
+		if k.Algorithm != spec.tradAlg {
+			k.Clear()
 			return nil, ErrInvalidKey
 		}
 		return k, nil
@@ -1770,13 +1998,22 @@ func parseCompositeTradPrivateBytes(spec *compositeSpec, tradSK []byte) (*Asymme
 			return nil, ErrInvalidKey
 		}
 		k, err := newAsymmetricECDSA(ek)
-		if err != nil || k.Algorithm != spec.tradAlg {
+		if err != nil {
+			clearECDSAPrivateKey(ek)
+			return nil, ErrInvalidKey
+		}
+		if k.Algorithm != spec.tradAlg {
+			k.Clear()
 			return nil, ErrInvalidKey
 		}
 		return k, nil
 	case compTradECDSABrainpool:
 		k, err := parseSEC1ECPrivateKey(tradSK)
-		if err != nil || k.Algorithm != spec.tradAlg {
+		if err != nil {
+			return nil, ErrInvalidKey
+		}
+		if k.Algorithm != spec.tradAlg {
+			k.Clear()
 			return nil, ErrInvalidKey
 		}
 		return k, nil
@@ -1834,51 +2071,48 @@ func newAsymmetricComposite(spec *compositeSpec, mldsaSeed []byte, tradKey *Asym
 	}, nil
 }
 
-func compositeMessageRepresentative(spec *compositeSpec, r, msg []byte) []byte {
-	// RFC 10073 §5: M' = Prefix || Label || len(ctx)=0x00 || r || PH(r || M)
-	rMsg := make([]byte, 0, len(r)+len(msg))
-	rMsg = append(rMsg, r...)
-	rMsg = append(rMsg, msg...)
-
+func compositeMessageRepresentative(spec *compositeSpec, msg []byte) []byte {
+	// RFC 10073 §5: M' = Prefix || Label || len(ctx) || ctx || PH(M)
+	// with empty context (len(ctx) = 0x00).
 	var ph []byte
 	switch spec.hashKind {
 	case compHashSHA256:
-		sum := sha256.Sum256(rMsg)
+		sum := sha256.Sum256(msg)
 		ph = sum[:]
 	case compHashSHA512:
-		sum := sha512.Sum512(rMsg)
+		sum := sha512.Sum512(msg)
 		ph = sum[:]
 	case compHashSHAKE256:
-		ph = sha3.SumSHAKE256(rMsg, 64)
+		ph = sha3.SumSHAKE256(msg, 64)
 	}
 
-	mPrime := make([]byte, 0, len(compositeSignaturePrefix)+len(spec.label)+1+len(r)+len(ph))
+	mPrime := make([]byte, 0, len(compositeSignaturePrefix)+len(spec.label)+1+len(ph))
 	mPrime = append(mPrime, compositeSignaturePrefix...)
 	mPrime = append(mPrime, spec.label...)
 	mPrime = append(mPrime, 0x00) // empty context length
-	mPrime = append(mPrime, r...)
 	mPrime = append(mPrime, ph...)
 	return mPrime
 }
 
 func compositeTradDigest(spec *compositeSpec, mPrime []byte) (crypto.Hash, []byte) {
-	switch spec.hashKind {
-	case compHashSHA256:
+	switch spec.tradHash {
+	case crypto.SHA256:
 		sum := sha256.Sum256(mPrime)
 		return crypto.SHA256, sum[:]
-	default:
+	case crypto.SHA384:
+		sum := sha512.Sum384(mPrime)
+		return crypto.SHA384, sum[:]
+	case crypto.SHA512:
 		sum := sha512.Sum512(mPrime)
 		return crypto.SHA512, sum[:]
+	default:
+		panic("cert: composite spec missing traditional hash")
 	}
 }
 
 func signComposite(k *AsymmetricKey, msg []byte) ([]byte, error) {
 	spec := k.compSpec
-	r := make([]byte, 32)
-	if _, err := rand.Read(r); err != nil {
-		return nil, err
-	}
-	mPrime := compositeMessageRepresentative(spec, r, msg)
+	mPrime := compositeMessageRepresentative(spec, msg)
 
 	mlSig, err := k.compMLDSAKey.Sign(rand.Reader, mPrime, &mldsa.Options{Context: spec.label})
 	if err != nil {
@@ -1889,7 +2123,7 @@ func signComposite(k *AsymmetricKey, msg []byte) ([]byte, error) {
 	switch spec.tradKind {
 	case compTradRSAPSS:
 		h, digest := compositeTradDigest(spec, mPrime)
-		tradSig, err = rsa.SignPSS(rand.Reader, k.compTradKey.rsaKey, h, digest, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: h})
+		tradSig, err = rsa.SignPSS(rand.Reader, k.compTradKey.rsaKey, h, digest, &rsa.PSSOptions{SaltLength: spec.pssSaltLen, Hash: h})
 	case compTradRSAPKCS15:
 		h, digest := compositeTradDigest(spec, mPrime)
 		tradSig, err = rsa.SignPKCS1v15(rand.Reader, k.compTradKey.rsaKey, h, digest)
@@ -1910,25 +2144,23 @@ func signComposite(k *AsymmetricKey, msg []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	out := make([]byte, 0, len(r)+len(mlSig)+len(tradSig))
-	out = append(out, r...)
+	out := make([]byte, 0, len(mlSig)+len(tradSig))
 	out = append(out, mlSig...)
 	out = append(out, tradSig...)
 	return out, nil
 }
 
 func verifyComposite(spec *compositeSpec, compPub, msg, sig []byte) error {
-	if len(compPub) <= spec.mldsaPKSize || len(sig) <= 32+spec.mldsaSigSize {
+	if len(compPub) <= spec.mldsaPKSize || len(sig) <= spec.mldsaSigSize {
 		return ErrInvalidCSR
 	}
-	r := sig[:32]
-	mlSig := sig[32 : 32+spec.mldsaSigSize]
-	tradSig := sig[32+spec.mldsaSigSize:]
+	mlSig := sig[:spec.mldsaSigSize]
+	tradSig := sig[spec.mldsaSigSize:]
 
 	mlPubBytes := compPub[:spec.mldsaPKSize]
 	tradPubBytes := compPub[spec.mldsaPKSize:]
 
-	mPrime := compositeMessageRepresentative(spec, r, msg)
+	mPrime := compositeMessageRepresentative(spec, msg)
 
 	params, _, _, err := mldsaParamsByAlg(spec.mldsaAlg)
 	if err != nil {
@@ -1948,14 +2180,22 @@ func verifyComposite(spec *compositeSpec, compPub, msg, sig []byte) error {
 		if err != nil {
 			return ErrInvalidCSR
 		}
+		expectedBits := algorithmByName[spec.tradAlg].KeyBits
+		if rpk.N == nil || rpk.N.BitLen() != expectedBits || rpk.E < 3 || rpk.E%2 == 0 {
+			return fmt.Errorf("%w: composite RSA public key parameters do not match %s", ErrInvalidCSR, spec.tradAlg)
+		}
 		h, digest := compositeTradDigest(spec, mPrime)
-		if err := rsa.VerifyPSS(rpk, h, digest, tradSig, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: h}); err != nil {
+		if err := rsa.VerifyPSS(rpk, h, digest, tradSig, &rsa.PSSOptions{SaltLength: spec.pssSaltLen, Hash: h}); err != nil {
 			return fmt.Errorf("%w: composite RSA-PSS verification failed", ErrInvalidCSR)
 		}
 	case compTradRSAPKCS15:
 		rpk, err := x509.ParsePKCS1PublicKey(tradPubBytes)
 		if err != nil {
 			return ErrInvalidCSR
+		}
+		expectedBits := algorithmByName[spec.tradAlg].KeyBits
+		if rpk.N == nil || rpk.N.BitLen() != expectedBits || rpk.E < 3 || rpk.E%2 == 0 {
+			return fmt.Errorf("%w: composite RSA public key parameters do not match %s", ErrInvalidCSR, spec.tradAlg)
 		}
 		h, digest := compositeTradDigest(spec, mPrime)
 		if err := rsa.VerifyPKCS1v15(rpk, h, digest, tradSig); err != nil {
@@ -2219,7 +2459,12 @@ func ParseAsymmetricPrivateKey(data, passphrase []byte) (*AsymmetricKey, error) 
 		if err != nil {
 			return nil, ErrInvalidKey
 		}
-		return newAsymmetricRSA(rk)
+		k, err := newAsymmetricRSA(rk)
+		if err != nil {
+			clearRSAPrivateKey(rk)
+			return nil, err
+		}
+		return k, nil
 	case "EC PRIVATE KEY":
 		return parseSEC1ECPrivateKey(block.Bytes)
 	default:
@@ -2254,7 +2499,12 @@ func parseBINDAsymmetricPrivateKey(data []byte) (*AsymmetricKey, error) {
 
 func parseSEC1ECPrivateKey(der []byte) (*AsymmetricKey, error) {
 	if ek, err := x509.ParseECPrivateKey(der); err == nil {
-		return newAsymmetricECDSA(ek)
+		k, err := newAsymmetricECDSA(ek)
+		if err != nil {
+			clearECDSAPrivateKey(ek)
+			return nil, err
+		}
+		return k, nil
 	}
 	// Try RFC 5639 Brainpool SEC1 ECPrivateKey.
 	var sec1 struct {
@@ -2294,12 +2544,69 @@ func parsePKCS8DER(der []byte) (*AsymmetricKey, error) {
 		return nil, ErrInvalidKey
 	}
 	var privBytes []byte
-	_, err = asn1.Unmarshal(body, &privBytes)
+	body, err = asn1.Unmarshal(body, &privBytes)
 	if err != nil {
 		return nil, ErrInvalidKey
 	}
 	defer clear(privBytes)
 
+	// RFC 5958 OneAsymmetricKey optional trailing fields:
+	//   attributes [0] IMPLICIT Attributes OPTIONAL
+	//   publicKey  [1] IMPLICIT PublicKey OPTIONAL (only allowed when version == 1)
+	var v2PubKey []byte
+	if len(body) > 0 {
+		var opt asn1.RawValue
+		body, err = asn1.Unmarshal(body, &opt)
+		if err != nil {
+			return nil, ErrInvalidKey
+		}
+		switch {
+		case opt.Class == asn1.ClassContextSpecific && opt.Tag == 0 && opt.IsCompound:
+			// Optional attributes [0]; if more follows, must be publicKey [1] in v1.
+			if len(body) > 0 {
+				if version != 1 {
+					return nil, ErrInvalidKey
+				}
+				body, err = asn1.Unmarshal(body, &opt)
+				if err != nil {
+					return nil, ErrInvalidKey
+				}
+				if opt.Class != asn1.ClassContextSpecific || opt.Tag != 1 || opt.IsCompound || len(opt.Bytes) < 1 || opt.Bytes[0] != 0 {
+					return nil, ErrInvalidKey
+				}
+				v2PubKey = opt.Bytes[1:]
+			}
+		case version == 1 && opt.Class == asn1.ClassContextSpecific && opt.Tag == 1 && !opt.IsCompound:
+			if len(opt.Bytes) < 1 || opt.Bytes[0] != 0 {
+				return nil, ErrInvalidKey
+			}
+			v2PubKey = opt.Bytes[1:]
+		default:
+			return nil, ErrInvalidKey
+		}
+		if len(body) != 0 {
+			return nil, ErrInvalidKey
+		}
+	}
+
+	k, err := parsePKCS8KeyMaterial(der, algo, privBytes)
+	if err != nil {
+		return nil, err
+	}
+	if len(v2PubKey) > 0 {
+		var spki struct {
+			Algorithm pkix.AlgorithmIdentifier
+			PublicKey asn1.BitString
+		}
+		if r, err := asn1.Unmarshal(k.spkiDER, &spki); err != nil || len(r) != 0 || spki.PublicKey.BitLength%8 != 0 || subtle.ConstantTimeCompare(v2PubKey, spki.PublicKey.Bytes) != 1 {
+			k.Clear()
+			return nil, ErrInvalidKey
+		}
+	}
+	return k, nil
+}
+
+func parsePKCS8KeyMaterial(der []byte, algo pkix.AlgorithmIdentifier, privBytes []byte) (*AsymmetricKey, error) {
 	oid := algo.Algorithm
 
 	// 1. ML-DSA (RFC 9881) — supports seed, expandedKey, and both (strict bit-for-bit check).
@@ -2416,9 +2723,19 @@ func parsePKCS8DER(der []byte) (*AsymmetricKey, error) {
 	}
 	switch k := parsed.(type) {
 	case *rsa.PrivateKey:
-		return newAsymmetricRSA(k)
+		res, err := newAsymmetricRSA(k)
+		if err != nil {
+			clearRSAPrivateKey(k)
+			return nil, err
+		}
+		return res, nil
 	case *ecdsa.PrivateKey:
-		return newAsymmetricECDSA(k)
+		res, err := newAsymmetricECDSA(k)
+		if err != nil {
+			clearECDSAPrivateKey(k)
+			return nil, err
+		}
+		return res, nil
 	case ed25519.PrivateKey:
 		defer clear(k)
 		return newAsymmetricEd25519(k)

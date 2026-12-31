@@ -16,7 +16,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
+	"strings"
 )
 
 // Supported JWS algorithm identifiers (RFC 7518, RFC 8037, RFC 9964).
@@ -238,6 +240,45 @@ func SignJWS(key *AsymmetricKey, kid, nonce, reqURL string, payload []byte) ([]b
 	})
 }
 
+// DecodeEABHMACKey decodes a base64url-encoded ACME External Account Binding HMAC key
+// (accepting both unpadded RFC 4648 §5 base64url and padded base64url). Callers MUST
+// clear() the returned slice after use (D-0064). Errors never echo the secret value.
+func DecodeEABHMACKey(encoded string) ([]byte, error) {
+	if encoded == "" {
+		return nil, errors.New("cert: EAB HMAC key must not be empty")
+	}
+	for _, r := range encoded {
+		if r <= ' ' || r == 0x7f {
+			return nil, errors.New("cert: EAB HMAC key contains spaces or control characters")
+		}
+	}
+	var (
+		raw []byte
+		err error
+	)
+	if strings.ContainsRune(encoded, '=') {
+		raw, err = base64.URLEncoding.Strict().DecodeString(encoded)
+	} else {
+		raw, err = base64.RawURLEncoding.Strict().DecodeString(encoded)
+	}
+	if err != nil || len(raw) == 0 {
+		clear(raw)
+		return nil, errors.New("cert: invalid base64url EAB HMAC key")
+	}
+	return raw, nil
+}
+
+// SignJWSEABFromEncoded decodes a base64url-encoded EAB HMAC key, signs the EAB JWS,
+// and zeroes the decoded key buffer before returning (D-0064).
+func SignJWSEABFromEncoded(eabKID, eabHMACKeyEncoded string, accountKey *AsymmetricKey, newAccountURL string) ([]byte, error) {
+	rawKey, err := DecodeEABHMACKey(eabHMACKeyEncoded)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(rawKey)
+	return SignJWSEAB(eabKID, rawKey, accountKey, newAccountURL)
+}
+
 // SignJWSEAB creates an ACME External Account Binding (RFC 8555 §7.3.4) flattened JWS
 // signed with HS256 using eabHMACKey (base64url-decoded raw bytes) over accountKey's JWK.
 func SignJWSEAB(eabKID string, eabHMACKey []byte, accountKey *AsymmetricKey, newAccountURL string) ([]byte, error) {
@@ -274,6 +315,9 @@ func SignJWSEAB(eabKID string, eabHMACKey []byte, accountKey *AsymmetricKey, new
 
 // VerifyJWSEAB verifies an HS256 ACME EAB JWS against eabHMACKey.
 func VerifyJWSEAB(jwsJSON, eabHMACKey []byte) (JWSHeader, []byte, error) {
+	if len(eabHMACKey) == 0 {
+		return JWSHeader{}, nil, errors.New("cert: EAB HMAC key must not be empty")
+	}
 	var body jwsBody
 	if err := json.Unmarshal(jwsJSON, &body); err != nil {
 		return JWSHeader{}, nil, errors.New("cert: invalid JWS JSON")
@@ -288,6 +332,12 @@ func VerifyJWSEAB(jwsJSON, eabHMACKey []byte) (JWSHeader, []byte, error) {
 	}
 	if hdr.Alg != JWSAlgHS256 {
 		return JWSHeader{}, nil, errors.New("cert: EAB JWS must use HS256")
+	}
+	if hdr.KID == "" || hdr.URL == "" {
+		return JWSHeader{}, nil, errors.New("cert: EAB JWS requires non-empty kid and url")
+	}
+	if hdr.Nonce != "" || len(hdr.JWK) > 0 {
+		return JWSHeader{}, nil, errors.New("cert: EAB JWS must not contain nonce or jwk")
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(body.Signature)
 	if err != nil {
@@ -321,6 +371,9 @@ func VerifyJWS(jwsJSON []byte, key *AsymmetricKey) (JWSHeader, []byte, error) {
 	var hdr JWSHeader
 	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
 		return JWSHeader{}, nil, errors.New("cert: invalid JWS header JSON")
+	}
+	if hdr.KID != "" && len(hdr.JWK) > 0 {
+		return JWSHeader{}, nil, errors.New("cert: JWS protected header must not contain both kid and jwk")
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(body.Signature)
 	if err != nil {
@@ -421,8 +474,12 @@ func verifyJWSSignatureWithJWK(alg string, jwkBytes, signingInput, sig []byte) e
 		if err1 != nil || err2 != nil || len(nb) == 0 || len(eb) == 0 || len(eb) > 4 {
 			return errors.New("cert: invalid RSA JWK parameters")
 		}
-		eVal := int(new(big.Int).SetBytes(eb).Int64())
-		pub := &rsa.PublicKey{N: new(big.Int).SetBytes(nb), E: eVal}
+		nBig := new(big.Int).SetBytes(nb)
+		eBig := new(big.Int).SetBytes(eb)
+		if nBig.BitLen() < 2048 || !eBig.IsInt64() || eBig.Int64() < 3 || eBig.Int64() > math.MaxInt32 || eBig.Bit(0) == 0 {
+			return errors.New("cert: invalid RSA JWK key strength or exponent")
+		}
+		pub := &rsa.PublicKey{N: nBig, E: int(eBig.Int64())}
 		digest := sha256.Sum256(signingInput)
 		if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest[:], sig); err != nil {
 			return errors.New("cert: RS256 JWS signature invalid")

@@ -317,6 +317,9 @@ func verifyCustomPKCS10CSR(alg AsymmetricAlgorithm, outer *pkcs10CertificationRe
 		return nil, fmt.Errorf("%w: SPKI algorithm does not match CSR signature algorithm", ErrInvalidCSR)
 	}
 
+	if spki.PublicKey.BitLength%8 != 0 || outer.Signature.BitLength%8 != 0 {
+		return nil, fmt.Errorf("%w: non-byte-aligned BIT STRING", ErrInvalidCSR)
+	}
 	pubBytes := spki.PublicKey.RightAlign()
 	sigBytes := outer.Signature.RightAlign()
 	criDER := outer.RequestInfo.FullBytes
@@ -364,7 +367,7 @@ func verifyCustomPKCS10CSR(alg AsymmetricAlgorithm, outer *pkcs10CertificationRe
 	}
 
 	var rdnSeq pkix.RDNSequence
-	if _, err := asn1.Unmarshal(cri.Subject.FullBytes, &rdnSeq); err != nil {
+	if r, err := asn1.Unmarshal(cri.Subject.FullBytes, &rdnSeq); err != nil || len(r) != 0 {
 		return nil, ErrInvalidCSR
 	}
 	var subj pkix.Name
@@ -383,7 +386,7 @@ func verifyCustomPKCS10CSR(alg AsymmetricAlgorithm, outer *pkcs10CertificationRe
 		}
 		for _, val := range attr.Values {
 			var exts []pkix.Extension
-			if _, err := asn1.Unmarshal(val.FullBytes, &exts); err != nil {
+			if r, err := asn1.Unmarshal(val.FullBytes, &exts); err != nil || len(r) != 0 {
 				return nil, ErrInvalidCSR
 			}
 			for _, ext := range exts {

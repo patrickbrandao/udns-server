@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -99,8 +100,8 @@ func TestF23KeysAndMCPDefaults(t *testing.T) {
 
 func TestZoneCertificatesProfilesFullAndRedaction(t *testing.T) {
 	dir := t.TempDir()
-	eabVal := "test-inline-eab-hmac-value-9876543210"
-	eabFromFileVal := "test-file-eab-hmac-value-1234567890"
+	eabVal := base64.RawURLEncoding.EncodeToString([]byte("test-inline-eab-hmac-value-9876543210"))
+	eabFromFileVal := base64.URLEncoding.EncodeToString([]byte("test-file-eab-hmac-value-1234567890"))
 	eabFile := writeFile(t, dir, "eab.hmac", eabFromFileVal+"\n", 0o600)
 
 	yamlText := fmt.Sprintf(`
@@ -274,7 +275,9 @@ zone_certificates:
 
 func TestZoneCertificatesValidationErrors(t *testing.T) {
 	dir := t.TempDir()
-	eabFile := writeFile(t, dir, "eab.hmac", "valid-secret-key-material\n", 0o600)
+	validB64A := base64.RawURLEncoding.EncodeToString([]byte("valid-secret-key-material-A"))
+	validB64B := base64.RawURLEncoding.EncodeToString([]byte("valid-secret-key-material-B"))
+	eabFile := writeFile(t, dir, "eab.hmac", validB64A+"\n", 0o600)
 
 	tests := []struct {
 		name     string
@@ -324,6 +327,13 @@ func TestZoneCertificatesValidationErrors(t *testing.T) {
 			noRepeat: "fragsecret",
 		},
 		{
+			name:     "directory with empty hostname and port rejected",
+			yaml:     "zone_certificates:\n  profiles:\n    custom:\n      directory: https://:443/secret-dir\n",
+			key:      "zone_certificates.profiles.custom.directory",
+			msg:      "the host is missing",
+			noRepeat: "secret-dir",
+		},
+		{
 			name: "custom profile missing directory",
 			yaml: "zone_certificates:\n  profiles:\n    custom:\n      accept_terms: true\n",
 			key:  "zone_certificates.profiles.custom.directory",
@@ -337,17 +347,17 @@ func TestZoneCertificatesValidationErrors(t *testing.T) {
 		},
 		{
 			name:     "eab_hmac_key without eab_kid",
-			yaml:     "zone_certificates:\n  profiles:\n    custom:\n      directory: https://acme.example.net/dir\n      eab_hmac_key: hidden-hmac-value\n",
+			yaml:     fmt.Sprintf("zone_certificates:\n  profiles:\n    custom:\n      directory: https://acme.example.net/dir\n      eab_hmac_key: %s\n", validB64A),
 			key:      "zone_certificates.profiles.custom.eab_hmac_key",
 			msg:      "set both eab_kid and eab_hmac_key",
-			noRepeat: "hidden-hmac-value",
+			noRepeat: validB64A,
 		},
 		{
 			name:     "eab_hmac_key and eab_hmac_key_file both set",
-			yaml:     fmt.Sprintf("zone_certificates:\n  profiles:\n    custom:\n      directory: https://acme.example.net/dir\n      eab_kid: k1\n      eab_hmac_key: inline-secret\n      eab_hmac_key_file: %q\n", eabFile),
+			yaml:     fmt.Sprintf("zone_certificates:\n  profiles:\n    custom:\n      directory: https://acme.example.net/dir\n      eab_kid: k1\n      eab_hmac_key: %s\n      eab_hmac_key_file: %q\n", validB64B, eabFile),
 			key:      "zone_certificates.profiles.custom.eab_hmac_key",
 			msg:      "the secret is defined twice",
-			noRepeat: "inline-secret",
+			noRepeat: validB64B,
 		},
 		{
 			name:     "eab_hmac_key with space rejected without leak",
@@ -355,6 +365,20 @@ func TestZoneCertificatesValidationErrors(t *testing.T) {
 			key:      "zone_certificates.profiles.custom.eab_hmac_key",
 			msg:      "spaces or control characters",
 			noRepeat: "bad secret",
+		},
+		{
+			name:     "eab_hmac_key with invalid base64url rejected without leak",
+			yaml:     "zone_certificates:\n  profiles:\n    custom:\n      directory: https://acme.example.net/dir\n      eab_kid: k1\n      eab_hmac_key: \"not+valid/base64!secret\"\n",
+			key:      "zone_certificates.profiles.custom.eab_hmac_key",
+			msg:      "valid base64url",
+			noRepeat: "not+valid",
+		},
+		{
+			name:     "eab_hmac_key with invalid base64url padding rejected without leak",
+			yaml:     "zone_certificates:\n  profiles:\n    custom:\n      directory: https://acme.example.net/dir\n      eab_kid: k1\n      eab_hmac_key: \"YWJjZGVm=\"\n",
+			key:      "zone_certificates.profiles.custom.eab_hmac_key",
+			msg:      "valid base64url",
+			noRepeat: "YWJjZGVm",
 		},
 		{
 			name: "global delegation_check resolvers mode with empty resolvers",
@@ -427,45 +451,47 @@ func TestZoneCertificatesValidationErrors(t *testing.T) {
 }
 
 func TestZoneCertificatesRestartRequired(t *testing.T) {
-	base := mustLoad(t, `
+	secOne := base64.RawURLEncoding.EncodeToString([]byte("secret-one-eab-hmac"))
+	secTwo := base64.RawURLEncoding.EncodeToString([]byte("secret-two-eab-hmac"))
+	base := mustLoad(t, fmt.Sprintf(`
 zone_certificates:
   profiles:
     custom:
       directory: https://acme.example.net/dir
       eab_kid: kid-1
-      eab_hmac_key: secret-one
-`, nil)
-	same := mustLoad(t, `
+      eab_hmac_key: %s
+`, secOne), nil)
+	same := mustLoad(t, fmt.Sprintf(`
 zone_certificates:
   profiles:
     custom:
       directory: https://acme.example.net/dir
       eab_kid: kid-1
-      eab_hmac_key: secret-one
-`, nil)
+      eab_hmac_key: %s
+`, secOne), nil)
 	if req := RestartRequired(base, same); len(req) != 0 {
 		t.Errorf("identical profiles required restart: %v", req)
 	}
 
-	diffSecret := mustLoad(t, `
+	diffSecret := mustLoad(t, fmt.Sprintf(`
 zone_certificates:
   profiles:
     custom:
       directory: https://acme.example.net/dir
       eab_kid: kid-1
-      eab_hmac_key: secret-two
-`, nil)
+      eab_hmac_key: %s
+`, secTwo), nil)
 	req := RestartRequired(base, diffSecret)
 	if !slices.Equal(req, []string{"zone_certificates.profiles.custom"}) {
 		t.Errorf("changed profile secret RestartRequired = %v, want [zone_certificates.profiles.custom]", req)
 	}
-	if strings.Contains(strings.Join(req, ","), "secret-two") {
+	if strings.Contains(strings.Join(req, ","), secTwo) {
 		t.Errorf("RestartRequired leaked secret: %v", req)
 	}
 
 	// Ensure config file with profile secret and world-readable mode warns.
 	dir := t.TempDir()
-	p := writeFile(t, dir, "config.yaml", "zone_certificates:\n  profiles:\n    custom:\n      directory: https://acme.example.net/dir\n      eab_kid: kid-1\n      eab_hmac_key: secret-one\n", 0o644)
+	p := writeFile(t, dir, "config.yaml", fmt.Sprintf("zone_certificates:\n  profiles:\n    custom:\n      directory: https://acme.example.net/dir\n      eab_kid: kid-1\n      eab_hmac_key: %s\n", secOne), 0o644)
 	c, err := Load(env{}.options(p))
 	if err != nil {
 		t.Fatalf("Load: %v", err)

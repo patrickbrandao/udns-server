@@ -2,11 +2,16 @@ package cert
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/sha3"
+	"crypto/sha512"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
@@ -16,6 +21,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cloudflare/circl/sign/ed448"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/dnssec"
@@ -85,6 +92,35 @@ func TestBrainpoolCurveMathAndRoundTrip(t *testing.T) {
 			// Verify generator G is on curve.
 			if !c.isOnCurve(c.gx, c.gy) {
 				t.Fatalf("%s: generator G is not on curve", alg)
+			}
+			// Verify Montgomery ladder edge cases: 0*G == O, 1*G == G, 2*G == double(G),
+			// 3*G == add(2G, G), n*G == O, (k1+k2)*G == k1*G + k2*G.
+			if zx, zy := c.scalarBaseMult(big.NewInt(0)); zx != nil || zy != nil {
+				t.Fatalf("%s: 0*G != infinity", alg)
+			}
+			if nx, ny := c.scalarBaseMult(c.n); nx != nil || ny != nil {
+				t.Fatalf("%s: n*G != infinity", alg)
+			}
+			if x1, y1 := c.scalarBaseMult(big.NewInt(1)); x1 == nil || x1.Cmp(c.gx) != 0 || y1.Cmp(c.gy) != 0 {
+				t.Fatalf("%s: 1*G != G", alg)
+			}
+			dx, dy := c.double(c.gx, c.gy)
+			if x2, y2 := c.scalarBaseMult(big.NewInt(2)); x2 == nil || x2.Cmp(dx) != 0 || y2.Cmp(dy) != 0 {
+				t.Fatalf("%s: 2*G != double(G)", alg)
+			}
+			tx, ty := c.add(dx, dy, c.gx, c.gy)
+			if x3, y3 := c.scalarBaseMult(big.NewInt(3)); x3 == nil || x3.Cmp(tx) != 0 || y3.Cmp(ty) != 0 {
+				t.Fatalf("%s: 3*G != 2G + G", alg)
+			}
+			k1 := big.NewInt(0x1234567)
+			k2 := new(big.Int).Sub(c.n, big.NewInt(0x7654321))
+			p1x, p1y := c.scalarBaseMult(k1)
+			p2x, p2y := c.scalarBaseMult(k2)
+			sumX, sumY := c.add(p1x, p1y, p2x, p2y)
+			kSum := new(big.Int).Add(k1, k2)
+			kSumX, kSumY := c.scalarBaseMult(kSum)
+			if sumX == nil || kSumX == nil || sumX.Cmp(kSumX) != 0 || sumY.Cmp(kSumY) != 0 {
+				t.Fatalf("%s: (k1+k2)*G != k1*G + k2*G", alg)
 			}
 			// Verify (N-1)*G + G == infinity (proves exact order N and point addition).
 			nMinus1 := new(big.Int).Sub(c.n, big.NewInt(1))
@@ -506,10 +542,64 @@ func TestSLHDSAAll12VariantsRoundTrip(t *testing.T) {
 }
 
 func TestCompositeMLDSAAll18RoundTripAndTamperDetection(t *testing.T) {
+	// Independent normative RFC 10073 table mapping each of the 18 composite algorithms
+	// to its pre-hash PH, traditional component hash, and RSA-PSS saltLength.
+	type rfc10073Expectation struct {
+		phKind     compHashKind
+		tradHash   crypto.Hash
+		pssSaltLen int
+	}
+	normative := map[AsymmetricAlgorithm]rfc10073Expectation{
+		AlgCompositeMLDSA44RSA2048PSS:          {compHashSHA256, crypto.SHA256, 32},
+		AlgCompositeMLDSA44RSA2048PKCS15:       {compHashSHA256, crypto.SHA256, 0},
+		AlgCompositeMLDSA44Ed25519:             {compHashSHA512, 0, 0},
+		AlgCompositeMLDSA44ECDSAP256:           {compHashSHA256, crypto.SHA256, 0},
+		AlgCompositeMLDSA65RSA3072PSS:          {compHashSHA512, crypto.SHA256, 32},
+		AlgCompositeMLDSA65RSA3072PKCS15:       {compHashSHA512, crypto.SHA256, 0},
+		AlgCompositeMLDSA65RSA4096PSS:          {compHashSHA512, crypto.SHA384, 48},
+		AlgCompositeMLDSA65RSA4096PKCS15:       {compHashSHA512, crypto.SHA384, 0},
+		AlgCompositeMLDSA65ECDSAP256:           {compHashSHA512, crypto.SHA256, 0},
+		AlgCompositeMLDSA65ECDSAP384:           {compHashSHA512, crypto.SHA384, 0},
+		AlgCompositeMLDSA65ECDSABrainpoolP256r: {compHashSHA512, crypto.SHA256, 0},
+		AlgCompositeMLDSA65Ed25519:             {compHashSHA512, 0, 0},
+		AlgCompositeMLDSA87ECDSAP384:           {compHashSHA512, crypto.SHA384, 0},
+		AlgCompositeMLDSA87ECDSABrainpoolP384r: {compHashSHA512, crypto.SHA384, 0},
+		AlgCompositeMLDSA87Ed448:               {compHashSHAKE256, 0, 0},
+		AlgCompositeMLDSA87RSA3072PSS:          {compHashSHA512, crypto.SHA256, 32},
+		AlgCompositeMLDSA87RSA4096PSS:          {compHashSHA512, crypto.SHA384, 48},
+		AlgCompositeMLDSA87ECDSAP521:           {compHashSHA512, crypto.SHA512, 0},
+	}
+	if len(normative) != len(compositeSpecs) {
+		t.Fatalf("normative table has %d entries, want %d", len(normative), len(compositeSpecs))
+	}
+
+	hashDigest := func(h crypto.Hash, data []byte) []byte {
+		switch h {
+		case crypto.SHA256:
+			s := sha256.Sum256(data)
+			return s[:]
+		case crypto.SHA384:
+			s := sha512.Sum384(data)
+			return s[:]
+		case crypto.SHA512:
+			s := sha512.Sum512(data)
+			return s[:]
+		default:
+			t.Fatalf("unexpected hash %v", h)
+			return nil
+		}
+	}
+
 	for _, spec := range compositeSpecs {
 		alg := spec.alg
+		exp := normative[alg]
 		t.Run(string(alg), func(t *testing.T) {
 			t.Parallel()
+			if spec.hashKind != exp.phKind || spec.tradHash != exp.tradHash || spec.pssSaltLen != exp.pssSaltLen {
+				t.Fatalf("spec %s mismatch: got (%v, %v, %d), want (%v, %v, %d)",
+					alg, spec.hashKind, spec.tradHash, spec.pssSaltLen, exp.phKind, exp.tradHash, exp.pssSaltLen)
+			}
+
 			key, err := GenerateAsymmetricKey(alg, GenerateKeyOptions{})
 			if err != nil {
 				t.Fatalf("GenerateAsymmetricKey(%s): %v", alg, err)
@@ -546,7 +636,7 @@ func TestCompositeMLDSAAll18RoundTripAndTamperDetection(t *testing.T) {
 				t.Fatalf("Composite %s round-trip mismatch", alg)
 			}
 
-			// Sign + verify + tamper detection on BOTH halves.
+			// Sign + verify + RFC 10073 wire layout (mldsaSig || tradSig, no 32B randomizer r).
 			msg := []byte("composite-rfc10073-message")
 			sig, err := parsed.SignMessage(msg)
 			if err != nil {
@@ -563,9 +653,140 @@ func TestCompositeMLDSAAll18RoundTripAndTamperDetection(t *testing.T) {
 				t.Fatalf("verifyComposite valid sig failed: %v", err)
 			}
 
+			// Independently construct RFC 10073 M' = Prefix || Label || 0x00 || PH(msg) (no r)
+			// and verify both ML-DSA and traditional components independently.
+			var ph []byte
+			switch exp.phKind {
+			case compHashSHA256:
+				s := sha256.Sum256(msg)
+				ph = s[:]
+			case compHashSHA512:
+				s := sha512.Sum512(msg)
+				ph = s[:]
+			case compHashSHAKE256:
+				ph = sha3.SumSHAKE256(msg, 64)
+			}
+			mPrime := make([]byte, 0, len(compositeSignaturePrefix)+len(spec.label)+1+len(ph))
+			mPrime = append(mPrime, compositeSignaturePrefix...)
+			mPrime = append(mPrime, spec.label...)
+			mPrime = append(mPrime, 0x00)
+			mPrime = append(mPrime, ph...)
+
+			if !bytes.Equal(mPrime, compositeMessageRepresentative(&spec, msg)) {
+				t.Fatalf("compositeMessageRepresentative mismatch for %s", alg)
+			}
+
+			mlSig := sig[:spec.mldsaSigSize]
+			tradSig := sig[spec.mldsaSigSize:]
+			mlPubBytes := pubBytes[:spec.mldsaPKSize]
+			tradPubBytes := pubBytes[spec.mldsaPKSize:]
+
+			params, _, _, err := mldsaParamsByAlg(spec.mldsaAlg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mlPK, err := mldsa.NewPublicKey(params, mlPubBytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := mldsa.Verify(mlPK, mPrime, mlSig, &mldsa.Options{Context: spec.label}); err != nil {
+				t.Fatalf("independent ML-DSA verification failed (r prefix leaked?): %v", err)
+			}
+
+			switch spec.tradKind {
+			case compTradRSAPSS:
+				rpk, err := x509.ParsePKCS1PublicKey(tradPubBytes)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(sig) != spec.mldsaSigSize+rpk.Size() {
+					t.Fatalf("RSA-PSS composite sig len = %d, want %d (mldsa=%d + rsa=%d)", len(sig), spec.mldsaSigSize+rpk.Size(), spec.mldsaSigSize, rpk.Size())
+				}
+				d := hashDigest(exp.tradHash, mPrime)
+				if err := rsa.VerifyPSS(rpk, exp.tradHash, d, tradSig, &rsa.PSSOptions{SaltLength: exp.pssSaltLen, Hash: exp.tradHash}); err != nil {
+					t.Fatalf("independent RSA-PSS verify (%v, salt=%d) failed: %v", exp.tradHash, exp.pssSaltLen, err)
+				}
+				if exp.phKind == compHashSHA512 && exp.tradHash != crypto.SHA512 {
+					wrongD := hashDigest(crypto.SHA512, mPrime)
+					if err := rsa.VerifyPSS(rpk, crypto.SHA512, wrongD, tradSig, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA512}); err == nil {
+						t.Fatalf("mixed-hash %s unexpectedly verified with SHA-512", alg)
+					}
+				}
+			case compTradRSAPKCS15:
+				rpk, err := x509.ParsePKCS1PublicKey(tradPubBytes)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(sig) != spec.mldsaSigSize+rpk.Size() {
+					t.Fatalf("RSA-PKCS15 composite sig len = %d, want %d", len(sig), spec.mldsaSigSize+rpk.Size())
+				}
+				d := hashDigest(exp.tradHash, mPrime)
+				if err := rsa.VerifyPKCS1v15(rpk, exp.tradHash, d, tradSig); err != nil {
+					t.Fatalf("independent RSA-PKCS15 verify (%v) failed: %v", exp.tradHash, err)
+				}
+				if exp.phKind == compHashSHA512 && exp.tradHash != crypto.SHA512 {
+					wrongD := hashDigest(crypto.SHA512, mPrime)
+					if err := rsa.VerifyPKCS1v15(rpk, crypto.SHA512, wrongD, tradSig); err == nil {
+						t.Fatalf("mixed-hash %s unexpectedly verified with SHA-512", alg)
+					}
+				}
+			case compTradECDSANIST:
+				var rs struct{ R, S *big.Int }
+				if rest, err := asn1.Unmarshal(tradSig, &rs); err != nil || len(rest) != 0 {
+					t.Fatalf("ECDSA tradSig is not exact ASN.1 SEQUENCE (extra bytes?): err=%v rest=%d", err, len(rest))
+				}
+				if len(sig) != spec.mldsaSigSize+len(tradSig) {
+					t.Fatalf("ECDSA composite sig len mismatch")
+				}
+				epk, err := ecdsa.ParseUncompressedPublicKey(nistCurveByAlg(spec.tradAlg), tradPubBytes)
+				if err != nil {
+					t.Fatal(err)
+				}
+				d := hashDigest(exp.tradHash, mPrime)
+				if !ecdsa.VerifyASN1(epk, d, tradSig) {
+					t.Fatalf("independent ECDSA verify (%v) failed", exp.tradHash)
+				}
+				if exp.phKind == compHashSHA512 && exp.tradHash != crypto.SHA512 {
+					wrongD := hashDigest(crypto.SHA512, mPrime)
+					if ecdsa.VerifyASN1(epk, wrongD, tradSig) {
+						t.Fatalf("mixed-hash %s unexpectedly verified with SHA-512", alg)
+					}
+				}
+			case compTradECDSABrainpool:
+				var rs struct{ R, S *big.Int }
+				if rest, err := asn1.Unmarshal(tradSig, &rs); err != nil || len(rest) != 0 {
+					t.Fatalf("Brainpool tradSig is not exact ASN.1 SEQUENCE: err=%v rest=%d", err, len(rest))
+				}
+				bp, _ := brainpoolCurveByAlg(spec.tradAlg)
+				d := hashDigest(exp.tradHash, mPrime)
+				if !bp.verifyASN1(tradPubBytes, d, tradSig) {
+					t.Fatalf("independent Brainpool verify (%v) failed", exp.tradHash)
+				}
+				if exp.phKind == compHashSHA512 && exp.tradHash != crypto.SHA512 {
+					wrongD := hashDigest(crypto.SHA512, mPrime)
+					if bp.verifyASN1(tradPubBytes, wrongD, tradSig) {
+						t.Fatalf("mixed-hash %s unexpectedly verified with SHA-512", alg)
+					}
+				}
+			case compTradEd25519:
+				if len(sig) != spec.mldsaSigSize+ed25519.SignatureSize {
+					t.Fatalf("Ed25519 composite sig len = %d, want %d", len(sig), spec.mldsaSigSize+ed25519.SignatureSize)
+				}
+				if !ed25519.Verify(ed25519.PublicKey(tradPubBytes), mPrime, tradSig) {
+					t.Fatalf("independent Ed25519 verify failed")
+				}
+			case compTradEd448:
+				if len(sig) != spec.mldsaSigSize+ed448.SignatureSize {
+					t.Fatalf("Ed448 composite sig len = %d, want %d", len(sig), spec.mldsaSigSize+ed448.SignatureSize)
+				}
+				if !ed448.Verify(ed448.PublicKey(tradPubBytes), mPrime, tradSig, "") {
+					t.Fatalf("independent Ed448 verify failed")
+				}
+			}
+
 			// Flip 1 bit in ML-DSA signature part -> MUST fail.
 			tamperedML := bytes.Clone(sig)
-			tamperedML[32] ^= 0x01
+			tamperedML[0] ^= 0x01
 			if err := verifyComposite(&spec, pubBytes, msg, tamperedML); err == nil {
 				t.Fatalf("verifyComposite accepted tampered ML-DSA signature for %s", alg)
 			}
@@ -577,6 +798,197 @@ func TestCompositeMLDSAAll18RoundTripAndTamperDetection(t *testing.T) {
 				t.Fatalf("verifyComposite accepted tampered traditional signature for %s", alg)
 			}
 		})
+	}
+}
+
+func TestCompositeVerifyRejectsWrongRSAModulusAndExponent(t *testing.T) {
+	mlSK, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mlPub := mlSK.PublicKey().Bytes()
+	msg := []byte("composite-rsa-size-check")
+
+	for _, bits := range []int{1024, 4096} {
+		rk, err := rsa.GenerateKey(rand.Reader, bits)
+		if err != nil {
+			t.Fatalf("rsa.GenerateKey(%d): %v", bits, err)
+		}
+		tradPub := x509.MarshalPKCS1PublicKey(&rk.PublicKey)
+		compPub := append(bytes.Clone(mlPub), tradPub...)
+
+		for _, alg := range []AsymmetricAlgorithm{AlgCompositeMLDSA44RSA2048PSS, AlgCompositeMLDSA44RSA2048PKCS15} {
+			spec, _ := compositeSpecByAlg(alg)
+			mPrime := compositeMessageRepresentative(spec, msg)
+			mlSig, err := mlSK.Sign(rand.Reader, mPrime, &mldsa.Options{Context: spec.label})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, digest := compositeTradDigest(spec, mPrime)
+			var tradSig []byte
+			if spec.tradKind == compTradRSAPSS {
+				tradSig, err = rsa.SignPSS(rand.Reader, rk, h, digest, &rsa.PSSOptions{SaltLength: spec.pssSaltLen, Hash: h})
+			} else {
+				tradSig, err = rsa.SignPKCS1v15(rand.Reader, rk, h, digest)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			sig := append(bytes.Clone(mlSig), tradSig...)
+			if err := verifyComposite(spec, compPub, msg, sig); err == nil {
+				t.Errorf("verifyComposite(%s) accepted RSA-%d key under RSA-2048 OID", alg, bits)
+			}
+		}
+	}
+
+	// Also reject an even RSA public exponent (E=2) on a 2048-bit modulus.
+	rk2048, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badPub := &rsa.PublicKey{N: rk2048.N, E: 2}
+	spec, _ := compositeSpecByAlg(AlgCompositeMLDSA44RSA2048PSS)
+	mPrime := compositeMessageRepresentative(spec, msg)
+	mlSig, err := mlSK.Sign(rand.Reader, mPrime, &mldsa.Options{Context: spec.label})
+	if err != nil {
+		t.Fatal(err)
+	}
+	compPub := append(bytes.Clone(mlPub), x509.MarshalPKCS1PublicKey(badPub)...)
+	sig := append(bytes.Clone(mlSig), make([]byte, 256)...)
+	if err := verifyComposite(spec, compPub, msg, sig); err == nil {
+		t.Error("verifyComposite accepted RSA key with even exponent E=2")
+	}
+}
+
+func TestPKCS8TrailingAndV2PublicKeyValidation(t *testing.T) {
+	key, err := GenerateAsymmetricKey(AlgMLDSA65, GenerateKeyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer key.Clear()
+
+	inner, err := encodePQCChoice(key.mldsaSeed, key.mldsaExpanded, PQCFormatSeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubTag := func(unused byte, pub []byte) asn1.RawValue {
+		b := make([]byte, 1+len(pub))
+		b[0] = unused
+		copy(b[1:], pub)
+		return asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 1, IsCompound: false, Bytes: b}
+	}
+
+	// 1. version == 0 with unexpected trailing field MUST be rejected.
+	v0TrailDER, err := asn1.Marshal(struct {
+		Version    int
+		Algorithm  pkix.AlgorithmIdentifier
+		PrivateKey []byte
+		Extra      int
+	}{0, pkix.AlgorithmIdentifier{Algorithm: key.info.OID}, inner, 42})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v0TrailPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: v0TrailDER})
+	if _, err := ParseAsymmetricPrivateKey(v0TrailPEM, nil); !errors.Is(err, ErrInvalidKey) {
+		t.Errorf("PKCS#8 v0 with trailing extra: err = %v, want ErrInvalidKey", err)
+	}
+
+	// 2. version == 0 with publicKey [1] MUST be rejected.
+	v0PubDER, err := asn1.Marshal(struct {
+		Version    int
+		Algorithm  pkix.AlgorithmIdentifier
+		PrivateKey []byte
+		PublicKey  asn1.RawValue
+	}{0, pkix.AlgorithmIdentifier{Algorithm: key.info.OID}, inner, pubTag(0, key.mldsaPubBytes)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v0PubPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: v0PubDER})
+	if _, err := ParseAsymmetricPrivateKey(v0PubPEM, nil); !errors.Is(err, ErrInvalidKey) {
+		t.Errorf("PKCS#8 v0 with publicKey [1]: err = %v, want ErrInvalidKey", err)
+	}
+
+	// 3. version == 1 with matching publicKey [1] MUST succeed.
+	v1ValidDER, err := asn1.Marshal(struct {
+		Version    int
+		Algorithm  pkix.AlgorithmIdentifier
+		PrivateKey []byte
+		PublicKey  asn1.RawValue
+	}{1, pkix.AlgorithmIdentifier{Algorithm: key.info.OID}, inner, pubTag(0, key.mldsaPubBytes)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1ValidPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: v1ValidDER})
+	parsedV1, err := ParseAsymmetricPrivateKey(v1ValidPEM, nil)
+	if err != nil {
+		t.Fatalf("PKCS#8 v1 with matching publicKey [1] failed: %v", err)
+	}
+	defer parsedV1.Clear()
+	if !PublicKeysMatch(parsedV1.SPKIDER(), key.SPKIDER()) {
+		t.Fatal("PKCS#8 v1 SPKI mismatch")
+	}
+
+	// 4. version == 1 with mismatched publicKey [1] MUST be rejected.
+	badPub := bytes.Clone(key.mldsaPubBytes)
+	badPub[0] ^= 0x01
+	v1BadPubDER, err := asn1.Marshal(struct {
+		Version    int
+		Algorithm  pkix.AlgorithmIdentifier
+		PrivateKey []byte
+		PublicKey  asn1.RawValue
+	}{1, pkix.AlgorithmIdentifier{Algorithm: key.info.OID}, inner, pubTag(0, badPub)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1BadPubPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: v1BadPubDER})
+	if _, err := ParseAsymmetricPrivateKey(v1BadPubPEM, nil); !errors.Is(err, ErrInvalidKey) {
+		t.Errorf("PKCS#8 v1 with mismatched publicKey [1]: err = %v, want ErrInvalidKey", err)
+	}
+
+	// 5. version == 1 with non-zero unused bits in publicKey [1] MUST be rejected.
+	v1BadBitsDER, err := asn1.Marshal(struct {
+		Version    int
+		Algorithm  pkix.AlgorithmIdentifier
+		PrivateKey []byte
+		PublicKey  asn1.RawValue
+	}{1, pkix.AlgorithmIdentifier{Algorithm: key.info.OID}, inner, pubTag(3, key.mldsaPubBytes)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1BadBitsPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: v1BadBitsDER})
+	if _, err := ParseAsymmetricPrivateKey(v1BadBitsPEM, nil); !errors.Is(err, ErrInvalidKey) {
+		t.Errorf("PKCS#8 v1 with non-zero unused bits: err = %v, want ErrInvalidKey", err)
+	}
+
+	// 6. version == 1 with trailing bytes after publicKey [1] MUST be rejected.
+	v1TrailDER, err := asn1.Marshal(struct {
+		Version    int
+		Algorithm  pkix.AlgorithmIdentifier
+		PrivateKey []byte
+		PublicKey  asn1.RawValue
+		Extra      int
+	}{1, pkix.AlgorithmIdentifier{Algorithm: key.info.OID}, inner, pubTag(0, key.mldsaPubBytes), 99})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1TrailPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: v1TrailDER})
+	if _, err := ParseAsymmetricPrivateKey(v1TrailPEM, nil); !errors.Is(err, ErrInvalidKey) {
+		t.Errorf("PKCS#8 v1 with trailing after publicKey [1]: err = %v, want ErrInvalidKey", err)
+	}
+}
+
+func TestAsymmetricKeyClearZeroesECDSAD(t *testing.T) {
+	key, err := GenerateAsymmetricKey(AlgECDSAP256, GenerateKeyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dRef := key.ecdsaKey.D //nolint:staticcheck // SA1019: verify Clear() zeroes legacy D field in place
+	if dRef == nil || dRef.Sign() == 0 {
+		t.Fatal("expected non-zero ECDSA private scalar D")
+	}
+	key.Clear()
+	if dRef.Sign() != 0 || key.ecdsaKey != nil {
+		t.Errorf("Clear() did not zero ECDSA private scalar D")
 	}
 }
 

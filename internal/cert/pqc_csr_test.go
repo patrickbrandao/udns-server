@@ -3,6 +3,7 @@ package cert
 import (
 	"bytes"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"errors"
 	"net"
 	"net/url"
@@ -27,6 +28,7 @@ func TestCreateAndVerifyAsymmetricCSRAllFamilies(t *testing.T) {
 		AlgECDSAP224, AlgECDSAP256, AlgECDSAP384, AlgECDSAP521,
 		AlgEd25519, AlgEd448,
 		AlgMLDSA44, AlgMLDSA65, AlgMLDSA87,
+		AlgSLHDSASHA2128s,
 		AlgSLHDSASHA2128f, AlgSLHDSASHA2192f, AlgSLHDSASHA2256f,
 		AlgSLHDSASHAKE128f, AlgSLHDSASHAKE192f, AlgSLHDSASHAKE256f,
 	}
@@ -138,5 +140,145 @@ func TestCSRRejectsNonSigningAlgorithms(t *testing.T) {
 				t.Errorf("CreateAsymmetricCSR(%s) err = %v, want ErrCannotSign", alg, err)
 			}
 		})
+	}
+}
+
+func TestVerifyCustomPKCS10CSRStrictASN1(t *testing.T) {
+	key, err := GenerateAsymmetricKey(AlgEd448, GenerateKeyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer key.Clear()
+
+	validDER, err := CreateAsymmetricCSR(key, CSRRequest{
+		Subject:  pkix.Name{CommonName: "strict.example.com"},
+		DNSNames: []string{"strict.example.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var outer pkcs10CertificationRequest
+	if _, err := asn1.Unmarshal(validDER, &outer); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Non-byte-aligned signature BIT STRING (BitLength % 8 != 0) MUST be rejected.
+	badSigOuter := struct {
+		RequestInfo        asn1.RawValue
+		SignatureAlgorithm pkix.AlgorithmIdentifier
+		Signature          asn1.BitString
+	}{
+		RequestInfo:        outer.RequestInfo,
+		SignatureAlgorithm: outer.SignatureAlgorithm,
+		Signature:          asn1.BitString{Bytes: outer.Signature.Bytes, BitLength: outer.Signature.BitLength - 1},
+	}
+	badSigDER, err := asn1.Marshal(badSigOuter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyAsymmetricCSR(badSigDER); !errors.Is(err, ErrInvalidCSR) {
+		t.Errorf("non-byte-aligned signature BIT STRING err = %v, want ErrInvalidCSR", err)
+	}
+
+	// 2. Non-byte-aligned SPKI BIT STRING (BitLength % 8 != 0) MUST be rejected.
+	var cri pkcs10CertificationRequestInfo
+	if _, err := asn1.Unmarshal(outer.RequestInfo.FullBytes, &cri); err != nil {
+		t.Fatal(err)
+	}
+	var spki struct {
+		Algorithm pkix.AlgorithmIdentifier
+		PublicKey asn1.BitString
+	}
+	if _, err := asn1.Unmarshal(cri.PublicKey.FullBytes, &spki); err != nil {
+		t.Fatal(err)
+	}
+	spki.PublicKey.BitLength--
+	badSPKIDER, err := asn1.Marshal(spki)
+	if err != nil {
+		t.Fatal(err)
+	}
+	criBadSPKI := cri
+	criBadSPKI.PublicKey = asn1.RawValue{FullBytes: badSPKIDER}
+	criBadSPKIDER, err := asn1.Marshal(criBadSPKI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigBadSPKI, err := key.SignMessage(criBadSPKIDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrBadSPKI, err := asn1.Marshal(struct {
+		RequestInfo        asn1.RawValue
+		SignatureAlgorithm pkix.AlgorithmIdentifier
+		Signature          asn1.BitString
+	}{
+		RequestInfo:        asn1.RawValue{FullBytes: criBadSPKIDER},
+		SignatureAlgorithm: outer.SignatureAlgorithm,
+		Signature:          asn1.BitString{Bytes: sigBadSPKI, BitLength: len(sigBadSPKI) * 8},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyAsymmetricCSR(csrBadSPKI); !errors.Is(err, ErrInvalidCSR) {
+		t.Errorf("non-byte-aligned SPKI BIT STRING err = %v, want ErrInvalidCSR", err)
+	}
+
+	// 3. Trailing bytes inside extensionRequest attribute value MUST be rejected.
+	criTrailExt := cri
+	origExtBytes := bytes.Clone(cri.Attributes[0].Values[0].FullBytes)
+	criTrailExt.Attributes = []pkcs10Attribute{{
+		Type:   oidExtensionRequest,
+		Values: []asn1.RawValue{{FullBytes: append(origExtBytes, 0x05, 0x00)}},
+	}}
+	criTrailExtDER, err := asn1.Marshal(criTrailExt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigTrailExt, err := key.SignMessage(criTrailExtDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrTrailExt, err := asn1.Marshal(struct {
+		RequestInfo        asn1.RawValue
+		SignatureAlgorithm pkix.AlgorithmIdentifier
+		Signature          asn1.BitString
+	}{
+		RequestInfo:        asn1.RawValue{FullBytes: criTrailExtDER},
+		SignatureAlgorithm: outer.SignatureAlgorithm,
+		Signature:          asn1.BitString{Bytes: sigTrailExt, BitLength: len(sigTrailExt) * 8},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyAsymmetricCSR(csrTrailExt); !errors.Is(err, ErrInvalidCSR) {
+		t.Errorf("trailing bytes in extensionRequest err = %v, want ErrInvalidCSR", err)
+	}
+
+	// 4. Trailing bytes inside Subject RDNSequence MUST be rejected.
+	criTrailSubj := cri
+	criTrailSubj.Subject = asn1.RawValue{FullBytes: append(bytes.Clone(cri.Subject.FullBytes), 0x05, 0x00)}
+	criTrailSubjDER, err := asn1.Marshal(criTrailSubj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigTrailSubj, err := key.SignMessage(criTrailSubjDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrTrailSubj, err := asn1.Marshal(struct {
+		RequestInfo        asn1.RawValue
+		SignatureAlgorithm pkix.AlgorithmIdentifier
+		Signature          asn1.BitString
+	}{
+		RequestInfo:        asn1.RawValue{FullBytes: criTrailSubjDER},
+		SignatureAlgorithm: outer.SignatureAlgorithm,
+		Signature:          asn1.BitString{Bytes: sigTrailSubj, BitLength: len(sigTrailSubj) * 8},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyAsymmetricCSR(csrTrailSubj); !errors.Is(err, ErrInvalidCSR) {
+		t.Errorf("trailing bytes in Subject err = %v, want ErrInvalidCSR", err)
 	}
 }

@@ -54,6 +54,7 @@ func leakKeys() []string {
 			keys = append(keys, f.key)
 		}
 	}
+	keys = append(keys, "zone_certificates.profiles.custom.eab_hmac_key")
 	return keys
 }
 
@@ -125,8 +126,8 @@ func leakInputs(key string) []leakInput {
 // depend on the text of a version of the library (tasks 016 and 021).
 func TestYAMLNeverEchoesValues(t *testing.T) {
 	keys := leakKeys()
-	if len(keys) != 8 {
-		t.Fatalf("keys = %v, want the 6 secrets and 2 others", keys)
+	if len(keys) != 9 {
+		t.Fatalf("keys = %v, want the 7 secrets and 2 others", keys)
 	}
 	for _, key := range keys {
 		t.Run(key, func(t *testing.T) {
@@ -166,6 +167,8 @@ func TestReviewedLeaks(t *testing.T) {
 			"Tr0ub4dor"},
 		{"backup:\n  key: *c2VjcmV0c2VjcmV0c2VjcmV0\n", "config.yaml:2:8", "", "quote a value that starts with * or &", "c2VjcmV0"},
 		{"admin:\n  pasword: *Tr0ub4dor3-horse-battery\n", "config.yaml:2:12", "", "invalid YAML", "Tr0ub4dor"},
+		{"zone_certificates:\n  profiles:\n    custom:\n      directory: https://acme.example.net/dir\n      eab_kid: k1\n      eab_hmac_key: !Tr0ub4dor3-horse\n", "config.yaml:6:21", "zone_certificates.profiles.custom.eab_hmac_key",
+			"has a YAML tag that does not match", "Tr0ub4dor"},
 	} {
 		_, err := load(t, tt.yaml, nil)
 		wantProblem(t, err, tt.where, tt.key, tt.msg)
