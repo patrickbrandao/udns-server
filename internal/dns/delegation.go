@@ -315,6 +315,10 @@ func (c *DelegationChecker) checkDelegationIterative(ctx context.Context, zone N
 	}
 
 	if len(expected) == 0 {
+		if !out.msg.Header.Authoritative {
+			res.Reason = fmt.Sprintf("non-authoritative SOA response for %s", zone)
+			return res, nil
+		}
 		soa, ok := extractFirstSOA(&out.msg, out.finalQName)
 		if !ok {
 			res.Reason = fmt.Sprintf("no authoritative SOA record found for %s", zone)
@@ -367,6 +371,7 @@ func (c *DelegationChecker) checkDelegationResolvers(ctx context.Context, zone N
 
 	agreed := 0
 	servFails := 0
+	nsCounts := make(map[string]int, len(expected))
 	var (
 		allFound   []Name
 		lastSerial uint32
@@ -406,6 +411,9 @@ func (c *DelegationChecker) checkDelegationResolvers(ctx context.Context, zone N
 		found := extractNSNames(&msg, SectionAnswer, zone)
 		allFound = mergeUniqueNames(allFound, found)
 		matched, missing := matchExpectedNS(found, expected)
+		for _, m := range matched {
+			nsCounts[m.Lower().wire]++
+		}
 		if len(missing) == 0 && len(matched) > 0 {
 			agreed++
 		} else {
@@ -417,7 +425,26 @@ func (c *DelegationChecker) checkDelegationResolvers(ctx context.Context, zone N
 	res.HasSOA = hasSOA
 	res.SOASerial = lastSerial
 	if len(expected) > 0 {
-		res.MatchedNS, res.MissingNS = matchExpectedNS(allFound, expected)
+		for _, exp := range expected {
+			if nsCounts[exp.Lower().wire] >= c.minConsensus {
+				res.MatchedNS = append(res.MatchedNS, exp)
+			} else {
+				res.MissingNS = append(res.MissingNS, exp)
+			}
+		}
+		// If consensus on the complete expected NS set failed even though each individual NS
+		// appeared on >= minConsensus different resolvers, mark every NS missing from any
+		// resolver so Delegated=false never reports an empty MissingNS.
+		if agreed < c.minConsensus && len(res.MissingNS) == 0 {
+			res.MatchedNS = nil
+			for _, exp := range expected {
+				if nsCounts[exp.Lower().wire] == len(c.resolvers) {
+					res.MatchedNS = append(res.MatchedNS, exp)
+				} else {
+					res.MissingNS = append(res.MissingNS, exp)
+				}
+			}
+		}
 	}
 
 	if agreed >= c.minConsensus {
@@ -466,7 +493,11 @@ func (c *DelegationChecker) lookupTXTResolvers(ctx context.Context, fqdn Name) (
 			continue
 		}
 
-		target := resolveInAnswerCNAME(&msg, fqdn)
+		target, err := resolveInAnswerCNAME(&msg, fqdn)
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("%s: %v", resolver, err))
+			continue
+		}
 		vals, err := extractTXTRecords(&msg, target)
 		if err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v", resolver, err))
@@ -504,6 +535,13 @@ func (c *DelegationChecker) lookupTXTResolvers(ctx context.Context, fqdn Name) (
 	return result, nil
 }
 
+type hopServers struct {
+	addrs     []netip.Addr
+	refZone   Name
+	pendingNS []Name
+	depth     int
+}
+
 // resolveIterative executes a bounded iterative DNS resolution starting from root hints.
 func (c *DelegationChecker) resolveIterative(
 	ctx context.Context,
@@ -513,17 +551,25 @@ func (c *DelegationChecker) resolveIterative(
 	depth int,
 ) (iterativeOutcome, error) {
 	currentZone := Name{} // root "."
-	servers := c.rootAddrs
+	hop := hopServers{addrs: c.rootAddrs, depth: depth}
 	visitedZones := map[string]bool{currentZone.wire: true}
 	seenCNAME := map[string]bool{qname.Lower().wire: true}
+	localHops := 0
 
 	for {
-		if state.hops >= c.maxHops {
-			return iterativeOutcome{}, fmt.Errorf("%w (%d)", ErrMaxHops, c.maxHops)
+		if depth == 0 {
+			if state.hops >= c.maxHops {
+				return iterativeOutcome{}, fmt.Errorf("%w (%d)", ErrMaxHops, c.maxHops)
+			}
+			state.hops++
+		} else {
+			if localHops >= c.maxHops {
+				return iterativeOutcome{}, fmt.Errorf("%w (%d)", ErrMaxHops, c.maxHops)
+			}
+			localHops++
 		}
-		state.hops++
 
-		msg, err := c.queryServerSet(ctx, state, servers, qname, qtype)
+		msg, err := c.queryHop(ctx, state, hop, currentZone, qname, qtype)
 		if err != nil {
 			return iterativeOutcome{}, err
 		}
@@ -536,23 +582,31 @@ func (c *DelegationChecker) resolveIterative(
 			return iterativeOutcome{}, fmt.Errorf("dns: unexpected rcode %s for %s %s", msg.Header.RCode, qname, qtype)
 		}
 
-		// Check whether Answer already satisfies the query (directly or after an in-answer CNAME chain).
+		// Check whether Answer already satisfies the query directly.
 		if hasAnswerType(&msg, qname, qtype) {
 			return iterativeOutcome{msg: msg, finalQName: qname, rcode: RCodeNoError}, nil
 		}
 
+		// RFC 1034 §3.6.2 / RFC 2181 §10.1: a zone apex cannot be a CNAME.
+		// Refuse to follow CNAME for NS/SOA delegation queries.
+		if (qtype == TypeNS || qtype == TypeSOA) && hasAnswerType(&msg, qname, TypeCNAME) {
+			return iterativeOutcome{}, fmt.Errorf("dns: refusing to follow CNAME at %s for %s query (zone apex cannot be a CNAME)", qname, qtype)
+		}
+
 		// Follow CNAME in Answer when qtype != TypeCNAME (e.g. _acme-challenge CNAME delegation).
 		if qtype != TypeCNAME {
-			if target, hasCNAME, loop := followAnswerCNAME(&msg, qname, seenCNAME); loop {
+			if target, hasCNAME, loop := followAnswerCNAME(&msg, qname, currentZone, true, seenCNAME); loop {
 				return iterativeOutcome{}, fmt.Errorf("%w: CNAME loop from %s", ErrDelegationLoop, qname)
 			} else if hasCNAME {
-				if hasAnswerType(&msg, target, qtype) {
+				// Only trust an inline CNAME target answer when authoritative and in-bailiwick
+				// for the current zone; otherwise restart iterative resolution from root.
+				if msg.Header.Authoritative && target.IsSubdomainOf(currentZone) && hasAnswerType(&msg, target, qtype) {
 					return iterativeOutcome{msg: msg, finalQName: target, rcode: RCodeNoError}, nil
 				}
 				// Restart iterative walk from root for the CNAME target, sharing hop/query budgets.
 				qname = target.Lower()
 				currentZone = Name{}
-				servers = c.rootAddrs
+				hop = hopServers{addrs: c.rootAddrs, depth: depth}
 				visitedZones = map[string]bool{currentZone.wire: true}
 				continue
 			}
@@ -575,119 +629,198 @@ func (c *DelegationChecker) resolveIterative(
 			}
 			visitedZones[refKey] = true
 
-			nextServers, err := c.resolveReferralServers(ctx, state, currentZone, refZone, refNS, &msg, depth)
-			if err != nil {
-				return iterativeOutcome{}, err
+			glue := extractBailiwickGlue(&msg, currentZone, refZone, refNS)
+			var pending []Name
+			if len(glue) == 0 {
+				if depth >= maxNSResolveDepth {
+					return iterativeOutcome{}, fmt.Errorf("%w: out-of-bailiwick NS resolution depth exceeded for %s", ErrDelegationLoop, refZone)
+				}
+				pending = refNS[:min(len(refNS), maxNSResolveTargets)]
+			} else {
+				pending = ungluedNSNames(&msg, currentZone, refZone, refNS)
 			}
 			currentZone = refZone.Lower()
-			servers = nextServers
+			hop = hopServers{
+				addrs:     glue,
+				refZone:   currentZone,
+				pendingNS: pending,
+				depth:     depth,
+			}
 			continue
 		}
 
-		// Authoritative NODATA (or non-referral NOERROR without answers).
+		// Authoritative NODATA.
 		return iterativeOutcome{msg: msg, finalQName: qname, rcode: RCodeNoError}, nil
 	}
 }
 
-func (c *DelegationChecker) queryServerSet(
+func (c *DelegationChecker) queryHop(
 	ctx context.Context,
 	state *walkState,
-	servers []netip.Addr,
+	hop hopServers,
+	currentZone Name,
 	qname Name,
 	qtype Type,
 ) (Message, error) {
-	if len(servers) == 0 {
-		return Message{}, ErrNoReachableNS
-	}
-
-	limit := min(len(servers), maxServersPerHop)
+	tried := make(map[netip.Addr]bool)
 	var (
-		servFailCount int
-		lastErr       error
+		servFailCount    int
+		lastErr          error
+		nonAuthAnswer    Message
+		hasNonAuthAnswer bool
 	)
 
-	for i := range limit {
-		if state.queries >= c.maxQueries {
-			return Message{}, fmt.Errorf("%w (%d)", ErrMaxQueries, c.maxQueries)
+	trySet := func(servers []netip.Addr) (Message, bool, error) {
+		msg, ok, sf, naMsg, hasNA, err := c.queryServerSet(ctx, state, servers, tried, currentZone, qname, qtype)
+		servFailCount += sf
+		if hasNA && !hasNonAuthAnswer {
+			nonAuthAnswer = naMsg
+			hasNonAuthAnswer = true
 		}
-		state.queries++
-
-		addrPort := netip.AddrPortFrom(servers[i], 53).String()
-		msg, err := c.exchangeQuery(ctx, addrPort, qname, qtype, false)
+		if ok {
+			return msg, true, nil
+		}
 		if err != nil {
+			if errors.Is(err, ErrMaxQueries) {
+				return Message{}, false, err
+			}
 			lastErr = err
-			continue
 		}
-		switch msg.Header.RCode {
-		case RCodeServFail:
-			servFailCount++
-			lastErr = fmt.Errorf("%w from %s for %s %s", ErrServFail, addrPort, qname, qtype)
-			continue
-		case RCodeRefused, RCodeFormErr, RCodeNotImp, RCodeBadVers:
-			lastErr = fmt.Errorf("dns: %s from %s for %s %s", msg.Header.RCode, addrPort, qname, qtype)
-			continue
-		default:
-			return msg, nil
+		return Message{}, false, nil
+	}
+
+	if len(hop.addrs) > 0 {
+		if msg, ok, err := trySet(hop.addrs); ok || err != nil {
+			return msg, err
 		}
 	}
 
+	if len(hop.pendingNS) > 0 && hop.depth < maxNSResolveDepth {
+		for _, nsName := range hop.pendingNS {
+			addrs, rerr := c.resolveNameserverAddrs(ctx, state, nsName, hop.depth+1)
+			if errors.Is(rerr, ErrMaxQueries) {
+				return Message{}, rerr
+			}
+			if len(addrs) == 0 {
+				continue
+			}
+			if msg, ok, err := trySet(addrs); ok || err != nil {
+				return msg, err
+			}
+		}
+	}
+
+	if hasNonAuthAnswer {
+		return nonAuthAnswer, nil
+	}
 	if servFailCount > 0 {
 		return Message{}, fmt.Errorf("%w: all queried servers failed for %s %s: %w", ErrServFail, qname, qtype, lastErr)
 	}
 	if lastErr != nil {
 		return Message{}, lastErr
 	}
+	if len(hop.pendingNS) > 0 {
+		return Message{}, fmt.Errorf("%w: unable to resolve any NS address for %s", ErrNoReachableNS, hop.refZone)
+	}
 	return Message{}, ErrNoReachableNS
 }
 
-func (c *DelegationChecker) resolveReferralServers(
+func (c *DelegationChecker) queryServerSet(
 	ctx context.Context,
 	state *walkState,
-	parentZone Name,
-	refZone Name,
-	refNS []Name,
-	msg *Message,
-	depth int,
-) ([]netip.Addr, error) {
-	// 1. Collect in-bailiwick glue A/AAAA records from the Additional section.
-	glue := extractBailiwickGlue(msg, parentZone, refZone, refNS)
-	if len(glue) > 0 {
-		return glue, nil
-	}
-
-	// 2. No glue provided (e.g. out-of-bailiwick NS): resolve NS hostnames iteratively.
-	if depth >= maxNSResolveDepth {
-		return nil, fmt.Errorf("%w: out-of-bailiwick NS resolution depth exceeded for %s", ErrDelegationLoop, refZone)
-	}
-
-	var resolved []netip.Addr
-	targets := min(len(refNS), maxNSResolveTargets)
-	for i := range targets {
-		nsName := refNS[i].Lower()
-		nsKey := nsName.wire
-		if state.resolvingNS[nsKey] {
+	servers []netip.Addr,
+	tried map[netip.Addr]bool,
+	currentZone Name,
+	qname Name,
+	qtype Type,
+) (msg Message, ok bool, servFailCount int, nonAuthAnswer Message, hasNonAuthAnswer bool, lastErr error) {
+	attempts := 0
+	for _, srv := range servers {
+		if attempts >= maxServersPerHop {
+			break
+		}
+		if tried[srv] {
 			continue
 		}
-		state.resolvingNS[nsKey] = true
+		tried[srv] = true
+		attempts++
 
-		// Try A first, then AAAA if no IPv4 address was found (supports IPv6-only NS).
-		addrs := c.resolveNSAddrs(ctx, state, nsName, TypeA, depth+1)
-		if len(addrs) == 0 {
-			addrs = c.resolveNSAddrs(ctx, state, nsName, TypeAAAA, depth+1)
+		if state.queries >= c.maxQueries {
+			return Message{}, false, servFailCount, nonAuthAnswer, hasNonAuthAnswer, fmt.Errorf("%w (%d)", ErrMaxQueries, c.maxQueries)
 		}
-		delete(state.resolvingNS, nsKey)
+		state.queries++
 
-		for _, a := range addrs {
-			if !slices.Contains(resolved, a) {
-				resolved = append(resolved, a)
+		addrPort := netip.AddrPortFrom(srv, 53).String()
+		resp, err := c.exchangeQuery(ctx, addrPort, qname, qtype, false)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		switch resp.Header.RCode {
+		case RCodeServFail:
+			servFailCount++
+			lastErr = fmt.Errorf("%w from %s for %s %s", ErrServFail, addrPort, qname, qtype)
+			continue
+		case RCodeRefused, RCodeFormErr, RCodeNotImp, RCodeBadVers, RCodeNotAuth:
+			lastErr = fmt.Errorf("dns: %s from %s for %s %s", resp.Header.RCode, addrPort, qname, qtype)
+			continue
+		case RCodeNoError:
+			if hasAnswerType(&resp, qname, qtype) || hasAnswerType(&resp, qname, TypeCNAME) {
+				if resp.Header.Authoritative {
+					return resp, true, servFailCount, nonAuthAnswer, hasNonAuthAnswer, nil
+				}
+				if !hasNonAuthAnswer {
+					nonAuthAnswer = resp
+					hasNonAuthAnswer = true
+				}
+				continue
 			}
-		}
-		if len(resolved) > 0 {
-			return resolved, nil
+			refZone, _, hasRef := extractReferral(&resp, qname)
+			if hasRef {
+				if !refZone.IsSubdomainOf(currentZone) || refZone.Equal(currentZone) {
+					if resp.Header.Authoritative {
+						return resp, true, servFailCount, nonAuthAnswer, hasNonAuthAnswer, nil
+					}
+					lastErr = fmt.Errorf("%w: referral to %s did not descend from %s", ErrDelegationLoop, refZone, currentZone)
+					continue
+				}
+				return resp, true, servFailCount, nonAuthAnswer, hasNonAuthAnswer, nil
+			}
+			if !resp.Header.Authoritative {
+				lastErr = fmt.Errorf("dns: non-authoritative empty response from %s for %s %s", addrPort, qname, qtype)
+				continue
+			}
+			return resp, true, servFailCount, nonAuthAnswer, hasNonAuthAnswer, nil
+		default:
+			return resp, true, servFailCount, nonAuthAnswer, hasNonAuthAnswer, nil
 		}
 	}
+	return Message{}, false, servFailCount, nonAuthAnswer, hasNonAuthAnswer, lastErr
+}
 
-	return nil, fmt.Errorf("%w: unable to resolve any NS address for %s", ErrNoReachableNS, refZone)
+func (c *DelegationChecker) resolveNameserverAddrs(
+	ctx context.Context,
+	state *walkState,
+	nsName Name,
+	depth int,
+) ([]netip.Addr, error) {
+	nsName = nsName.Lower()
+	nsKey := nsName.wire
+	if state.resolvingNS[nsKey] {
+		return nil, nil
+	}
+	state.resolvingNS[nsKey] = true
+	defer delete(state.resolvingNS, nsKey)
+
+	v4, err4 := c.resolveNSAddrs(ctx, state, nsName, TypeA, depth)
+	if errors.Is(err4, ErrMaxQueries) && len(v4) == 0 {
+		return nil, err4
+	}
+	v6, err6 := c.resolveNSAddrs(ctx, state, nsName, TypeAAAA, depth)
+	if errors.Is(err6, ErrMaxQueries) && len(v4) == 0 && len(v6) == 0 {
+		return nil, err6
+	}
+	return interleaveAddrs(v4, v6), nil
 }
 
 func (c *DelegationChecker) resolveNSAddrs(
@@ -696,12 +829,15 @@ func (c *DelegationChecker) resolveNSAddrs(
 	nsName Name,
 	qtype Type,
 	depth int,
-) []netip.Addr {
+) ([]netip.Addr, error) {
 	out, err := c.resolveIterative(ctx, state, nsName, qtype, depth)
-	if err != nil || out.rcode != RCodeNoError {
-		return nil
+	if err != nil {
+		return nil, err
 	}
-	return extractAddrs(&out.msg, SectionAnswer, out.finalQName, qtype)
+	if out.rcode != RCodeNoError {
+		return nil, nil
+	}
+	return extractAddrs(&out.msg, SectionAnswer, out.finalQName, qtype), nil
 }
 
 // exchangeQuery constructs a DNS query with internal/dns.Builder (EDNS0 1232B), sends it over
@@ -788,11 +924,18 @@ func unpackAndVerifyResponse(respWire []byte, id uint16, qname Name, qtype Type)
 	if !msg.Header.Response {
 		return Message{}, fmt.Errorf("%w: expected response bit QR=1", ErrFormat)
 	}
+	if msg.Header.Opcode != OpcodeQuery {
+		return Message{}, fmt.Errorf("%w: unexpected response opcode %d", ErrFormat, msg.Header.Opcode)
+	}
 	if msg.Header.ID != id {
 		return Message{}, fmt.Errorf("%w: response ID mismatch (got %d, want %d)", ErrFormat, msg.Header.ID, id)
 	}
-	if msg.HasQuestion && (!msg.Question.Name.Equal(qname) || msg.Question.Type != qtype) {
-		return Message{}, fmt.Errorf("%w: response question mismatch", ErrFormat)
+	if msg.HasQuestion {
+		if !msg.Question.Name.Equal(qname) || msg.Question.Type != qtype || msg.Question.Class != ClassIN {
+			return Message{}, fmt.Errorf("%w: response question mismatch", ErrFormat)
+		}
+	} else if msg.Header.RCode == RCodeNoError || msg.Header.RCode == RCodeNXDomain {
+		return Message{}, fmt.Errorf("%w: response missing question section", ErrFormat)
 	}
 	return msg, nil
 }
@@ -863,15 +1006,32 @@ func defaultExchange(ctx context.Context, serverAddr string, query []byte, useTC
 }
 
 func flattenRootHintAddrs(hints []RootHint) []netip.Addr {
-	var out []netip.Addr
+	var v4, v6 []netip.Addr
 	for _, h := range hints {
 		for _, a := range h.Addrs {
-			if !a.IsValid() || a.IsUnspecified() || a.IsMulticast() || a.Zone() != "" {
+			if !a.IsValid() || a.IsUnspecified() || a.IsMulticast() || a.Is4In6() || a.Zone() != "" || a == ipv4Broadcast {
 				continue
 			}
-			if !slices.Contains(out, a) {
-				out = append(out, a)
+			if a.Is4() {
+				if !slices.Contains(v4, a) {
+					v4 = append(v4, a)
+				}
+			} else if !slices.Contains(v6, a) {
+				v6 = append(v6, a)
 			}
+		}
+	}
+	return interleaveAddrs(v4, v6)
+}
+
+func interleaveAddrs(v4, v6 []netip.Addr) []netip.Addr {
+	out := make([]netip.Addr, 0, len(v4)+len(v6))
+	for i := 0; i < len(v4) || i < len(v6); i++ {
+		if i < len(v4) {
+			out = append(out, v4[i])
+		}
+		if i < len(v6) {
+			out = append(out, v6[i])
 		}
 	}
 	return out
@@ -883,7 +1043,7 @@ func normalizeResolverAddr(raw string) (string, error) {
 		return "", fmt.Errorf("%w: empty resolver address", ErrNoResolvers)
 	}
 	if addr, err := netip.ParseAddr(s); err == nil {
-		if addr.IsUnspecified() || addr.IsMulticast() || addr.Zone() != "" {
+		if addr.IsUnspecified() || addr.IsMulticast() || addr.Is4In6() || addr.Zone() != "" || addr == ipv4Broadcast {
 			return "", fmt.Errorf("dns: disallowed resolver IP %q", s)
 		}
 		return netip.AddrPortFrom(addr, 53).String(), nil
@@ -892,7 +1052,7 @@ func normalizeResolverAddr(raw string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("dns: invalid resolver address %q: %w", s, err)
 	}
-	if ap.Addr().IsUnspecified() || ap.Addr().IsMulticast() || ap.Addr().Zone() != "" || ap.Port() == 0 {
+	if ap.Addr().IsUnspecified() || ap.Addr().IsMulticast() || ap.Addr().Is4In6() || ap.Addr().Zone() != "" || ap.Addr() == ipv4Broadcast || ap.Port() == 0 {
 		return "", fmt.Errorf("dns: disallowed resolver address %q", s)
 	}
 	return ap.String(), nil
@@ -907,7 +1067,7 @@ func hasAnswerType(msg *Message, owner Name, qtype Type) bool {
 	return false
 }
 
-func followAnswerCNAME(msg *Message, qname Name, seen map[string]bool) (target Name, followed bool, loop bool) {
+func followAnswerCNAME(msg *Message, qname Name, zone Name, stayInZone bool, seen map[string]bool) (target Name, followed bool, loop bool) {
 	cur := qname
 	for {
 		var next Name
@@ -932,16 +1092,24 @@ func followAnswerCNAME(msg *Message, qname Name, seen map[string]bool) (target N
 		}
 		seen[key] = true
 		cur = next
+		// In iterative mode, never follow a second CNAME hop inside the same response unless
+		// the server is authoritative and the intermediate target stays within currentZone.
+		if stayInZone && (!msg.Header.Authoritative || !cur.IsSubdomainOf(zone)) {
+			return cur, true, false
+		}
 	}
 }
 
-func resolveInAnswerCNAME(msg *Message, qname Name) Name {
+func resolveInAnswerCNAME(msg *Message, qname Name) (Name, error) {
 	seen := map[string]bool{qname.Lower().wire: true}
-	target, followed, loop := followAnswerCNAME(msg, qname, seen)
-	if !followed || loop {
-		return qname
+	target, followed, loop := followAnswerCNAME(msg, qname, Name{}, false, seen)
+	if loop {
+		return Name{}, fmt.Errorf("%w: CNAME loop from %s", ErrDelegationLoop, qname)
 	}
-	return target
+	if !followed {
+		return qname, nil
+	}
+	return target, nil
 }
 
 func extractReferral(msg *Message, qname Name) (refZone Name, nsNames []Name, ok bool) {
@@ -1007,7 +1175,33 @@ func extractBailiwickGlue(msg *Message, parentZone, refZone Name, refNS []Name) 
 			}
 		}
 	}
-	return append(v4, v6...)
+	return interleaveAddrs(v4, v6)
+}
+
+func ungluedNSNames(msg *Message, parentZone, refZone Name, refNS []Name) []Name {
+	glued := make(map[string]bool, len(refNS))
+	for r := range msg.Records(SectionAdditional) {
+		if r.Class != ClassIN || (r.Type != TypeA && r.Type != TypeAAAA) {
+			continue
+		}
+		owner := r.Name.Lower()
+		if !owner.IsSubdomainOf(refZone) && !owner.IsSubdomainOf(parentZone) {
+			continue
+		}
+		if _, ok := parseWireAddr(r.Type, r.Data); ok {
+			glued[owner.wire] = true
+		}
+	}
+	var out []Name
+	for _, ns := range refNS {
+		if !glued[ns.Lower().wire] {
+			out = append(out, ns)
+			if len(out) >= maxNSResolveTargets {
+				break
+			}
+		}
+	}
+	return out
 }
 
 func extractAddrs(msg *Message, sect Section, owner Name, qtype Type) []netip.Addr {
@@ -1038,7 +1232,7 @@ func parseWireAddr(rrType Type, data []byte) (netip.Addr, bool) {
 		return netip.Addr{}, false
 	}
 	addr, ok := netip.AddrFromSlice(data)
-	if !ok || addr.IsUnspecified() || addr.IsMulticast() {
+	if !ok || addr.IsUnspecified() || addr.IsMulticast() || addr.Is4In6() || addr == ipv4Broadcast {
 		return netip.Addr{}, false
 	}
 	return addr, true

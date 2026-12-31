@@ -309,6 +309,9 @@ func evaluateCAARecords(
 							res.Hints = append(res.Hints, `DigiCert automatically includes the base domain on wildcard certificates and requires CAA 'issue "digicert.com"' in addition to 'issuewild "digicert.com"'`)
 						} else {
 							res.Reason = fmt.Sprintf("CAA issuewild at %s allows wildcard, but CAA issue blocks the apex domain", effectiveName)
+							if isZeroSSL && apexEval.sawZeroSSL {
+								res.Hints = append(res.Hints, `ZeroSSL issues certificates through Sectigo and requires CAA identity "sectigo.com" (using "zerossl.com" causes CA validation failure)`)
+							}
 						}
 						return res
 					}
@@ -411,12 +414,9 @@ func parseCAAIssueValue(value string) (parsedCAAIssue, bool) {
 	issuerPart, paramPart, hasSemi := strings.Cut(value, ";")
 	issuer := strings.ToLower(strings.Trim(issuerPart, " \t"))
 	if issuer != "" {
-		// Strip optional trailing dot if present, then validate as a domain name.
-		issuer = strings.TrimSuffix(issuer, ".")
-		if issuer == "" {
-			return parsedCAAIssue{}, false
-		}
-		if _, err := ParseName(issuer); err != nil {
+		// RFC 8659 §4.2: issuer-domain-name = label *("." label)
+		// Strict LDH labels with no trailing dot.
+		if !isCAAIssuerDomain(issuer) {
 			return parsedCAAIssue{}, false
 		}
 		out.issuer = issuer
@@ -426,12 +426,18 @@ func parseCAAIssueValue(value string) (parsedCAAIssue, bool) {
 		return out, true
 	}
 
-	// Parse semicolon-separated parameters (RFC 8659 §4.2 & RFC 8657).
+	// RFC 8659 §4.2: issue-value = *WSP [issuer-domain-name *WSP] [";" *WSP [parameters *WSP]]
+	// Parameters after ";" are optional (e.g. ";" for explicit deny), but when present,
+	// empty parameter segments (e.g. ";;" or trailing ";") are invalid.
+	if strings.Trim(paramPart, " \t") == "" {
+		return out, true
+	}
+
 	rawParams := strings.Split(paramPart, ";")
 	for _, raw := range rawParams {
 		p := strings.Trim(raw, " \t")
 		if p == "" {
-			continue
+			return parsedCAAIssue{}, false
 		}
 		key, val, hasEq := strings.Cut(p, "=")
 		if !hasEq {
@@ -457,21 +463,44 @@ func parseCAAIssueValue(value string) (parsedCAAIssue, bool) {
 				return parsedCAAIssue{}, false
 			}
 			out.hasValidationMethods = true
+			// RFC 8657 §4: label = 1*( %x61-7a / DIGIT / "-" ) (strict lowercase ASCII).
 			methods := strings.Split(val, ",")
 			for _, m := range methods {
-				m = strings.ToLower(strings.Trim(m, " \t"))
 				if m == "" || !isCAAMethodLabel(m) {
 					return parsedCAAIssue{}, false
 				}
 				out.validationMethods = append(out.validationMethods, m)
 			}
-			if len(out.validationMethods) == 0 {
-				return parsedCAAIssue{}, false
-			}
 		}
 	}
 
 	return out, true
+}
+
+func isCAAIssuerDomain(s string) bool {
+	if s == "" || len(s) > 253 {
+		return false
+	}
+	labels := strings.Split(s, ".")
+	for _, lbl := range labels {
+		if len(lbl) == 0 || len(lbl) > 63 {
+			return false
+		}
+		if !isLowerAlphaNum(lbl[0]) || !isLowerAlphaNum(lbl[len(lbl)-1]) {
+			return false
+		}
+		for i := 1; i < len(lbl)-1; i++ {
+			c := lbl[i]
+			if !isLowerAlphaNum(c) && c != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isLowerAlphaNum(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
 }
 
 func isCAAParamTag(s string) bool {

@@ -219,6 +219,7 @@ func TestParseRootHintsErrors(t *testing.T) {
 		{"ipv4-mapped in AAAA", ". 3600 NS a.root.\na.root. 3600 AAAA ::ffff:192.0.2.1\n", ErrRootHintsInvalid},
 		{"unspecified ip", ". 3600 NS a.root.\na.root. 3600 A 0.0.0.0\n", ErrRootHintsInvalid},
 		{"multicast ip", ". 3600 NS a.root.\na.root. 3600 A 224.0.0.1\n", ErrRootHintsInvalid},
+		{"broadcast ip", ". 3600 NS a.root.\na.root. 3600 A 255.255.255.255\n", ErrRootHintsInvalid},
 		{"zoned ipv6", ". 3600 NS a.root.\na.root. 3600 AAAA fe80::1%eth0\n", ErrRootHintsInvalid},
 	}
 	for _, tc := range cases {
@@ -1198,5 +1199,572 @@ func TestDelegationEdgeCasesForHighCoverage(t *testing.T) {
 	}
 	if _, ok := parseWireAddr(TypeA, []byte{0, 0, 0, 0}); ok {
 		t.Fatalf("unspecified A must fail")
+	}
+	if _, ok := parseWireAddr(TypeA, []byte{255, 255, 255, 255}); ok {
+		t.Fatalf("broadcast A must fail")
+	}
+	if _, ok := parseWireAddr(TypeAAAA, netip.MustParseAddr("::ffff:192.0.2.1").AsSlice()); ok {
+		t.Fatalf("ipv4-mapped AAAA must fail")
+	}
+}
+
+func TestDelegationReviewFix1_InlineCNAMEBailiwickAndAuthoritative(t *testing.T) {
+	const (
+		rootV4   = "192.0.2.1:53"
+		authA    = "192.0.2.50:53"
+		authEvil = "192.0.2.60:53"
+	)
+
+	// 1a. Out-of-bailiwick inline CNAME + TXT answer MUST NOT be trusted; must restart from root.
+	var queriedEvil atomic.Int32
+	exchange := func(_ context.Context, addr string, query []byte, _ bool) ([]byte, error) {
+		var req Message
+		_ = req.Unpack(query)
+		switch addr {
+		case rootV4:
+			if req.Question.Name.IsSubdomainOf(mustName(t, "a.test.")) {
+				return buildMockResponse(t, query, RCodeNoError, false, false, nil,
+					[]Record{rrNS(t, "a.test.", "ns1.a.test.")},
+					[]Record{rrA(t, "ns1.a.test.", "192.0.2.50")},
+				), nil
+			}
+			return buildMockResponse(t, query, RCodeNoError, false, false, nil,
+				[]Record{rrNS(t, "evil.test.", "ns1.evil.test.")},
+				[]Record{rrA(t, "ns1.evil.test.", "192.0.2.60")},
+			), nil
+		case authA:
+			// Poisoned answer: authA claims TXT for target.evil.test. inline!
+			return buildMockResponse(t, query, RCodeNoError, true, false,
+				[]Record{
+					rrCNAME(t, "_acme-challenge.a.test.", "target.evil.test."),
+					rrTXT(t, "target.evil.test.", `"poisoned-inline"`),
+				}, nil, nil,
+			), nil
+		case authEvil:
+			queriedEvil.Add(1)
+			return buildMockResponse(t, query, RCodeNoError, true, false,
+				[]Record{rrTXT(t, "target.evil.test.", `"legit-from-evil-auth"`)}, nil, nil,
+			), nil
+		}
+		return nil, errors.New("unexpected " + addr)
+	}
+	chk, err := NewDelegationChecker(DelegationConfig{
+		Mode:      DelegationModeIterative,
+		RootHints: testSingleRootHints(t),
+		Exchange:  exchange,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	txts, err := chk.LookupTXT(context.Background(), mustName(t, "_acme-challenge.a.test."))
+	if err != nil {
+		t.Fatalf("LookupTXT out-of-bailiwick inline CNAME: %v", err)
+	}
+	if !slices.Equal(txts, []string{"legit-from-evil-auth"}) || queriedEvil.Load() != 1 {
+		t.Fatalf("must ignore poisoned inline TXT and query authEvil, got txts=%v evilCalls=%d", txts, queriedEvil.Load())
+	}
+
+	// 1b. Two-hop CNAME bounce out-of-zone and back (a.test -> bounce.evil.test -> back.a.test)
+	// MUST NOT trust the second CNAME or inline TXT from authA.
+	var bounceQueried atomic.Int32
+	chkBounce, _ := NewDelegationChecker(DelegationConfig{
+		Mode:      DelegationModeIterative,
+		RootHints: testSingleRootHints(t),
+		Exchange: func(_ context.Context, addr string, query []byte, _ bool) ([]byte, error) {
+			var req Message
+			_ = req.Unpack(query)
+			switch addr {
+			case rootV4:
+				if req.Question.Name.IsSubdomainOf(mustName(t, "a.test.")) {
+					return buildMockResponse(t, query, RCodeNoError, false, false, nil,
+						[]Record{rrNS(t, "a.test.", "ns1.a.test.")},
+						[]Record{rrA(t, "ns1.a.test.", "192.0.2.50")},
+					), nil
+				}
+				return buildMockResponse(t, query, RCodeNoError, false, false, nil,
+					[]Record{rrNS(t, "evil.test.", "ns1.evil.test.")},
+					[]Record{rrA(t, "ns1.evil.test.", "192.0.2.60")},
+				), nil
+			case authA:
+				return buildMockResponse(t, query, RCodeNoError, true, false,
+					[]Record{
+						rrCNAME(t, "_acme-challenge.a.test.", "bounce.evil.test."),
+						rrCNAME(t, "bounce.evil.test.", "back.a.test."),
+						rrTXT(t, "back.a.test.", `"forged-bounce"`),
+					}, nil, nil,
+				), nil
+			case authEvil:
+				bounceQueried.Add(1)
+				return buildMockResponse(t, query, RCodeNoError, true, false,
+					[]Record{rrTXT(t, "bounce.evil.test.", `"real-bounce-txt"`)}, nil, nil,
+				), nil
+			}
+			return nil, errors.New("unexpected")
+		},
+	})
+	txtsBounce, err := chkBounce.LookupTXT(context.Background(), mustName(t, "_acme-challenge.a.test."))
+	if err != nil || !slices.Equal(txtsBounce, []string{"real-bounce-txt"}) || bounceQueried.Load() != 1 {
+		t.Fatalf("bounce CNAME must restart from root for bounce.evil.test, got txts=%v err=%v calls=%d", txtsBounce, err, bounceQueried.Load())
+	}
+
+	// 1c. Non-authoritative (AA=0) inline CNAME + TXT in same zone MUST NOT use inline shortcut.
+	var secondPass atomic.Int32
+	chkNonAuth, _ := NewDelegationChecker(DelegationConfig{
+		Mode:      DelegationModeIterative,
+		RootHints: testSingleRootHints(t),
+		Exchange: func(_ context.Context, addr string, query []byte, _ bool) ([]byte, error) {
+			var req Message
+			_ = req.Unpack(query)
+			if addr == rootV4 {
+				return buildMockResponse(t, query, RCodeNoError, false, false, nil,
+					[]Record{rrNS(t, "a.test.", "ns1.a.test.")},
+					[]Record{rrA(t, "ns1.a.test.", "192.0.2.50")},
+				), nil
+			}
+			if req.Question.Name.Equal(mustName(t, "_acme-challenge.a.test.")) {
+				return buildMockResponse(t, query, RCodeNoError, false, false,
+					[]Record{
+						rrCNAME(t, "_acme-challenge.a.test.", "inline.a.test."),
+						rrTXT(t, "inline.a.test.", `"non-auth-shortcut"`),
+					}, nil, nil,
+				), nil
+			}
+			secondPass.Add(1)
+			return buildMockResponse(t, query, RCodeNoError, true, false,
+				[]Record{rrTXT(t, "inline.a.test.", `"auth-restarted-txt"`)}, nil, nil,
+			), nil
+		},
+	})
+	txtsNonAuth, err := chkNonAuth.LookupTXT(context.Background(), mustName(t, "_acme-challenge.a.test."))
+	if err != nil || !slices.Equal(txtsNonAuth, []string{"auth-restarted-txt"}) || secondPass.Load() != 1 {
+		t.Fatalf("AA=0 inline CNAME must restart from root, got txts=%v err=%v pass=%d", txtsNonAuth, err, secondPass.Load())
+	}
+}
+
+func TestDelegationReviewFix2_OpcodeQuestionClassAndQDCOUNT(t *testing.T) {
+	qname := mustName(t, "example.com.")
+	const qid uint16 = 0x5151
+
+	buildCustom := func(h Header, includeQ bool, q Question) []byte {
+		var (
+			b   Builder
+			buf [512]byte
+		)
+		b.Reset(buf[:], h)
+		if includeQ {
+			if err := b.AddQuestion(q); err != nil {
+				t.Fatalf("AddQuestion: %v", err)
+			}
+		}
+		raw, err := b.Finish()
+		if err != nil {
+			t.Fatalf("Finish: %v", err)
+		}
+		return slices.Clone(raw)
+	}
+
+	// 1. Opcode != OpcodeQuery rejected.
+	badOpcode := buildCustom(Header{ID: qid, Response: true, Opcode: OpcodeUpdate, RCode: RCodeNoError}, true, Question{
+		Name: qname, Type: TypeNS, Class: ClassIN,
+	})
+	if _, err := unpackAndVerifyResponse(badOpcode, qid, qname, TypeNS); !errors.Is(err, ErrFormat) {
+		t.Fatalf("non-QUERY opcode must fail with ErrFormat, got %v", err)
+	}
+
+	// 2. Question Class != ClassIN rejected.
+	badClass := buildCustom(Header{ID: qid, Response: true, Opcode: OpcodeQuery, RCode: RCodeNoError}, true, Question{
+		Name: qname, Type: TypeNS, Class: ClassCH,
+	})
+	if _, err := unpackAndVerifyResponse(badClass, qid, qname, TypeNS); !errors.Is(err, ErrFormat) {
+		t.Fatalf("non-IN class must fail with ErrFormat, got %v", err)
+	}
+
+	// 3. QDCOUNT == 0 rejected for RCodeNoError and RCodeNXDomain.
+	for _, rc := range []RCode{RCodeNoError, RCodeNXDomain} {
+		noQ := buildCustom(Header{ID: qid, Response: true, Opcode: OpcodeQuery, RCode: rc}, false, Question{})
+		if _, err := unpackAndVerifyResponse(noQ, qid, qname, TypeNS); !errors.Is(err, ErrFormat) {
+			t.Fatalf("QDCOUNT=0 with %s must fail with ErrFormat, got %v", rc, err)
+		}
+	}
+
+	// 4. QDCOUNT == 0 allowed for error codes like FORMERR/NOTIMP/REFUSED.
+	for _, rc := range []RCode{RCodeFormErr, RCodeNotImp, RCodeRefused} {
+		errResp := buildCustom(Header{ID: qid, Response: true, Opcode: OpcodeQuery, RCode: rc}, false, Question{})
+		msg, err := unpackAndVerifyResponse(errResp, qid, qname, TypeNS)
+		if err != nil || msg.Header.RCode != rc {
+			t.Fatalf("QDCOUNT=0 with %s should be accepted, got rcode=%v err=%v", rc, msg.Header.RCode, err)
+		}
+	}
+}
+
+func TestDelegationReviewFix3_RefuseCNAMEForNSAndSOA(t *testing.T) {
+	const (
+		rootV4   = "192.0.2.1:53"
+		authEx   = "192.0.2.50:53"
+		authReal = "192.0.2.60:53"
+	)
+
+	var queriedReal atomic.Int32
+	chk, err := NewDelegationChecker(DelegationConfig{
+		Mode:      DelegationModeIterative,
+		RootHints: testSingleRootHints(t),
+		Exchange: func(_ context.Context, addr string, query []byte, _ bool) ([]byte, error) {
+			var req Message
+			_ = req.Unpack(query)
+			switch addr {
+			case rootV4:
+				if req.Question.Name.IsSubdomainOf(mustName(t, "example.com.")) {
+					return buildMockResponse(t, query, RCodeNoError, false, false, nil,
+						[]Record{rrNS(t, "example.com.", "ns1.example.com.")},
+						[]Record{rrA(t, "ns1.example.com.", "192.0.2.50")},
+					), nil
+				}
+				return buildMockResponse(t, query, RCodeNoError, false, false, nil,
+					[]Record{rrNS(t, "real.org.", "ns1.real.org.")},
+					[]Record{rrA(t, "ns1.real.org.", "192.0.2.60")},
+				), nil
+			case authEx:
+				return buildMockResponse(t, query, RCodeNoError, true, false,
+					[]Record{rrCNAME(t, "alias.example.com.", "real.org.")}, nil, nil,
+				), nil
+			case authReal:
+				queriedReal.Add(1)
+				return buildMockResponse(t, query, RCodeNoError, true, false,
+					[]Record{
+						rrNS(t, "real.org.", "ns1.real.org."),
+						rrSOA(t, "real.org.", 10),
+					}, nil, nil,
+				), nil
+			}
+			return nil, errors.New("unexpected")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// TypeNS query must refuse CNAME.
+	resNS, errNS := chk.CheckDelegation(context.Background(), mustName(t, "alias.example.com."), []Name{mustName(t, "ns1.real.org.")})
+	if errNS == nil || resNS.Delegated || !strings.Contains(resNS.Reason, "CNAME") {
+		t.Fatalf("TypeNS CNAME must be refused, got res=%+v err=%v", resNS, errNS)
+	}
+
+	// TypeSOA query must refuse CNAME.
+	resSOA, errSOA := chk.CheckDelegation(context.Background(), mustName(t, "alias.example.com."), nil)
+	if errSOA == nil || resSOA.Delegated || !strings.Contains(resSOA.Reason, "CNAME") {
+		t.Fatalf("TypeSOA CNAME must be refused, got res=%+v err=%v", resSOA, errSOA)
+	}
+	if queriedReal.Load() != 0 {
+		t.Fatalf("must not follow CNAME to real.org., got %d queries", queriedReal.Load())
+	}
+}
+
+func TestDelegationReviewFix4_InterleavedGlueDualStackOutOfBailiwickAndNSFallback(t *testing.T) {
+	// 4a. extractBailiwickGlue interleaves IPv4 and IPv6 so maxServersPerHop=6 tries IPv6 even with 6+ IPv4 glues.
+	const (
+		rootV4 = "192.0.2.1:53"
+		authV6 = "[2001:db8::99]:53"
+	)
+	chkGlue, err := NewDelegationChecker(DelegationConfig{
+		Mode:      DelegationModeIterative,
+		RootHints: testSingleRootHints(t),
+		Exchange: func(_ context.Context, addr string, query []byte, _ bool) ([]byte, error) {
+			switch addr {
+			case rootV4:
+				return buildMockResponse(t, query, RCodeNoError, false, false, nil,
+					[]Record{
+						rrNS(t, "v6glue.test.", "ns1.v6glue.test."),
+						rrNS(t, "v6glue.test.", "ns2.v6glue.test."),
+						rrNS(t, "v6glue.test.", "ns3.v6glue.test."),
+						rrNS(t, "v6glue.test.", "ns4.v6glue.test."),
+						rrNS(t, "v6glue.test.", "ns5.v6glue.test."),
+						rrNS(t, "v6glue.test.", "ns6.v6glue.test."),
+					},
+					[]Record{
+						rrA(t, "ns1.v6glue.test.", "192.0.2.101"),
+						rrA(t, "ns2.v6glue.test.", "192.0.2.102"),
+						rrA(t, "ns3.v6glue.test.", "192.0.2.103"),
+						rrA(t, "ns4.v6glue.test.", "192.0.2.104"),
+						rrA(t, "ns5.v6glue.test.", "192.0.2.105"),
+						rrA(t, "ns6.v6glue.test.", "192.0.2.106"),
+						rrAAAA(t, "ns1.v6glue.test.", "2001:db8::99"),
+					},
+				), nil
+			case authV6:
+				return buildMockResponse(t, query, RCodeNoError, true, false,
+					[]Record{rrNS(t, "v6glue.test.", "ns1.v6glue.test.")}, nil, nil,
+				), nil
+			default:
+				// All IPv4 glues fail.
+				return nil, errors.New("ipv4 unreachable")
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resGlue, err := chkGlue.CheckDelegation(context.Background(), mustName(t, "v6glue.test."), []Name{mustName(t, "ns1.v6glue.test.")})
+	if err != nil || !resGlue.Delegated {
+		t.Fatalf("interleaved glue must reach IPv6 within maxServersPerHop, got res=%+v err=%v", resGlue, err)
+	}
+
+	// 4b. Out-of-bailiwick NS with both A (unreachable) and AAAA (reachable): dual-stack resolves both and succeeds via IPv6.
+	const (
+		orgTLD    = "192.0.2.20:53"
+		netTLD    = "192.0.2.30:53"
+		provAuth  = "192.0.2.40:53"
+		ns1BadV4  = "192.0.2.111:53"
+		ns1GoodV6 = "[2001:db8:111::1]:53"
+	)
+	chkDual, _ := NewDelegationChecker(DelegationConfig{
+		Mode:      DelegationModeIterative,
+		RootHints: testSingleRootHints(t),
+		Exchange: func(_ context.Context, addr string, query []byte, _ bool) ([]byte, error) {
+			var req Message
+			_ = req.Unpack(query)
+			switch addr {
+			case rootV4:
+				if req.Question.Name.IsSubdomainOf(mustName(t, "org.")) {
+					return buildMockResponse(t, query, RCodeNoError, false, false, nil,
+						[]Record{rrNS(t, "org.", "a.org.")},
+						[]Record{rrA(t, "a.org.", "192.0.2.20")},
+					), nil
+				}
+				return buildMockResponse(t, query, RCodeNoError, false, false, nil,
+					[]Record{rrNS(t, "net.", "a.net.")},
+					[]Record{rrA(t, "a.net.", "192.0.2.30")},
+				), nil
+			case orgTLD:
+				return buildMockResponse(t, query, RCodeNoError, false, false, nil,
+					[]Record{rrNS(t, "dual.org.", "ns1.prov.net.")}, nil,
+				), nil
+			case netTLD:
+				return buildMockResponse(t, query, RCodeNoError, false, false, nil,
+					[]Record{rrNS(t, "prov.net.", "ns0.prov.net.")},
+					[]Record{rrA(t, "ns0.prov.net.", "192.0.2.40")},
+				), nil
+			case provAuth:
+				if req.Question.Type == TypeA {
+					return buildMockResponse(t, query, RCodeNoError, true, false,
+						[]Record{rrA(t, "ns1.prov.net.", "192.0.2.111")}, nil, nil,
+					), nil
+				}
+				return buildMockResponse(t, query, RCodeNoError, true, false,
+					[]Record{rrAAAA(t, "ns1.prov.net.", "2001:db8:111::1")}, nil, nil,
+				), nil
+			case ns1BadV4:
+				return nil, errors.New("v4 timeout")
+			case ns1GoodV6:
+				return buildMockResponse(t, query, RCodeNoError, true, false,
+					[]Record{rrNS(t, "dual.org.", "ns1.prov.net.")}, nil, nil,
+				), nil
+			}
+			return nil, errors.New("unexpected " + addr)
+		},
+	})
+	resDual, err := chkDual.CheckDelegation(context.Background(), mustName(t, "dual.org."), []Name{mustName(t, "ns1.prov.net.")})
+	if err != nil || !resDual.Delegated {
+		t.Fatalf("dual-stack out-of-bailiwick NS must failover to AAAA, got res=%+v err=%v", resDual, err)
+	}
+
+	// 4c. Out-of-bailiwick multi-NS fallback: ns1 returns NOTAUTH / lame, ns2 succeeds!
+	const (
+		ns1Lame = "192.0.2.121:53"
+		ns2Good = "192.0.2.122:53"
+	)
+	chkMultiNS, _ := NewDelegationChecker(DelegationConfig{
+		Mode:      DelegationModeIterative,
+		RootHints: testSingleRootHints(t),
+		Exchange: func(_ context.Context, addr string, query []byte, _ bool) ([]byte, error) {
+			var req Message
+			_ = req.Unpack(query)
+			switch addr {
+			case rootV4:
+				if req.Question.Name.IsSubdomainOf(mustName(t, "org.")) {
+					return buildMockResponse(t, query, RCodeNoError, false, false, nil,
+						[]Record{rrNS(t, "org.", "a.org.")},
+						[]Record{rrA(t, "a.org.", "192.0.2.20")},
+					), nil
+				}
+				return buildMockResponse(t, query, RCodeNoError, false, false, nil,
+					[]Record{rrNS(t, "net.", "a.net.")},
+					[]Record{rrA(t, "a.net.", "192.0.2.30")},
+				), nil
+			case orgTLD:
+				return buildMockResponse(t, query, RCodeNoError, false, false, nil,
+					[]Record{
+						rrNS(t, "fallback.org.", "ns1.prov.net."),
+						rrNS(t, "fallback.org.", "ns2.prov.net."),
+					}, nil,
+				), nil
+			case netTLD:
+				return buildMockResponse(t, query, RCodeNoError, false, false, nil,
+					[]Record{rrNS(t, "prov.net.", "ns0.prov.net.")},
+					[]Record{rrA(t, "ns0.prov.net.", "192.0.2.40")},
+				), nil
+			case provAuth:
+				if req.Question.Type == TypeAAAA {
+					return buildMockResponse(t, query, RCodeNoError, true, false, nil,
+						[]Record{rrSOA(t, "prov.net.", 1)}, nil,
+					), nil
+				}
+				if req.Question.Name.Equal(mustName(t, "ns1.prov.net.")) {
+					return buildMockResponse(t, query, RCodeNoError, true, false,
+						[]Record{rrA(t, "ns1.prov.net.", "192.0.2.121")}, nil, nil,
+					), nil
+				}
+				return buildMockResponse(t, query, RCodeNoError, true, false,
+					[]Record{rrA(t, "ns2.prov.net.", "192.0.2.122")}, nil, nil,
+				), nil
+			case ns1Lame:
+				// NOTAUTH from ns1 triggers failover to ns2!
+				return buildMockResponse(t, query, RCodeNotAuth, false, false, nil, nil, nil), nil
+			case ns2Good:
+				return buildMockResponse(t, query, RCodeNoError, true, false,
+					[]Record{
+						rrNS(t, "fallback.org.", "ns1.prov.net."),
+						rrNS(t, "fallback.org.", "ns2.prov.net."),
+					}, nil, nil,
+				), nil
+			}
+			return nil, errors.New("unexpected " + addr)
+		},
+	})
+	resMulti, err := chkMultiNS.CheckDelegation(context.Background(), mustName(t, "fallback.org."), []Name{
+		mustName(t, "ns1.prov.net."),
+		mustName(t, "ns2.prov.net."),
+	})
+	if err != nil || !resMulti.Delegated {
+		t.Fatalf("multi-NS fallback must succeed via ns2 when ns1 returns NOTAUTH, got res=%+v err=%v", resMulti, err)
+	}
+}
+
+func TestDelegationReviewPolish_AAFlagsNotAuthIs4In6ConsensusAndCNAMELoop(t *testing.T) {
+	// 1. flattenRootHintAddrs filters Is4In6() and 255.255.255.255 and interleaves v4/v6.
+	flat := flattenRootHintAddrs([]RootHint{{
+		Name: mustName(t, "a.root."),
+		Addrs: []netip.Addr{
+			netip.MustParseAddr("::ffff:192.0.2.1"),
+			netip.MustParseAddr("255.255.255.255"),
+			netip.MustParseAddr("192.0.2.10"),
+			netip.MustParseAddr("192.0.2.11"),
+			netip.MustParseAddr("2001:db8::10"),
+		},
+	}})
+	wantFlat := []netip.Addr{
+		netip.MustParseAddr("192.0.2.10"),
+		netip.MustParseAddr("2001:db8::10"),
+		netip.MustParseAddr("192.0.2.11"),
+	}
+	if !slices.Equal(flat, wantFlat) {
+		t.Fatalf("flattenRootHintAddrs got %v, want %v", flat, wantFlat)
+	}
+
+	// 2. AA=1 required for authoritative SOA; AA=0 SOA reports Delegated=false.
+	chkNonAuthSOA, _ := NewDelegationChecker(DelegationConfig{
+		Mode:      DelegationModeIterative,
+		RootHints: testSingleRootHints(t),
+		Exchange: func(_ context.Context, _ string, query []byte, _ bool) ([]byte, error) {
+			return buildMockResponse(t, query, RCodeNoError, false, false,
+				[]Record{rrSOA(t, "example.com.", 77)}, nil, nil,
+			), nil
+		},
+	})
+	resNonAuthSOA, err := chkNonAuthSOA.CheckDelegation(context.Background(), mustName(t, "example.com."), nil)
+	if err != nil || resNonAuthSOA.Delegated || !strings.Contains(resNonAuthSOA.Reason, "non-authoritative") {
+		t.Fatalf("AA=0 SOA must not claim authoritative SOA reached, got res=%+v err=%v", resNonAuthSOA, err)
+	}
+
+	// 3. Empty NODATA with AA=0 fails over to next server (which returns AA=1 SOA).
+	chkEmptyFailover, _ := NewDelegationChecker(DelegationConfig{
+		Mode:      DelegationModeIterative,
+		RootHints: testSingleRootHints(t),
+		Exchange: func(_ context.Context, addr string, query []byte, _ bool) ([]byte, error) {
+			if addr == "192.0.2.1:53" {
+				// Non-authoritative empty response -> must try next server [2001:db8::1]:53.
+				return buildMockResponse(t, query, RCodeNoError, false, false, nil, nil, nil), nil
+			}
+			return buildMockResponse(t, query, RCodeNoError, true, false,
+				[]Record{rrSOA(t, "example.com.", 88)}, nil, nil,
+			), nil
+		},
+	})
+	resEmptyFO, err := chkEmptyFailover.CheckDelegation(context.Background(), mustName(t, "example.com."), nil)
+	if err != nil || !resEmptyFO.Delegated || resEmptyFO.SOASerial != 88 {
+		t.Fatalf("AA=0 empty NODATA must failover to second server, got res=%+v err=%v", resEmptyFO, err)
+	}
+
+	// 4. checkDelegationResolvers never reports empty MissingNS when Delegated=false
+	// (even when the union across resolvers covers all expected NS).
+	resolvers := []string{"1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53"}
+	expected := []Name{mustName(t, "ns1.example.com."), mustName(t, "ns2.example.com.")}
+
+	// 4a. R1=[ns1], R2=[ns2], R3=[ns3] -> union has both ns1 and ns2, agreed=0 -> MissingNS must list both!
+	chkSplit, _ := NewDelegationChecker(DelegationConfig{
+		Mode:      DelegationModeResolvers,
+		Resolvers: resolvers,
+		Exchange: func(_ context.Context, addr string, query []byte, _ bool) ([]byte, error) {
+			switch addr {
+			case "1.1.1.1:53":
+				return buildMockResponse(t, query, RCodeNoError, false, false,
+					[]Record{rrNS(t, "example.com.", "ns1.example.com.")}, nil, nil,
+				), nil
+			case "8.8.8.8:53":
+				return buildMockResponse(t, query, RCodeNoError, false, false,
+					[]Record{rrNS(t, "example.com.", "ns2.example.com.")}, nil, nil,
+				), nil
+			default:
+				return buildMockResponse(t, query, RCodeNoError, false, false,
+					[]Record{rrNS(t, "example.com.", "ns3.example.com.")}, nil, nil,
+				), nil
+			}
+		},
+	})
+	resSplit, err := chkSplit.CheckDelegation(context.Background(), mustName(t, "example.com."), expected)
+	if err != nil || resSplit.Delegated || len(resSplit.MissingNS) != 2 {
+		t.Fatalf("split resolvers must report MissingNS non-empty, got res=%+v err=%v", resSplit, err)
+	}
+
+	// 4b. Subtle split: R1=[ns1,ns2], R2=[ns1], R3=[ns2] -> each NS seen by 2/3, but agreed=1 < 2 -> MissingNS must still be non-empty!
+	chkSubtle, _ := NewDelegationChecker(DelegationConfig{
+		Mode:      DelegationModeResolvers,
+		Resolvers: resolvers,
+		Exchange: func(_ context.Context, addr string, query []byte, _ bool) ([]byte, error) {
+			switch addr {
+			case "1.1.1.1:53":
+				return buildMockResponse(t, query, RCodeNoError, false, false,
+					[]Record{rrNS(t, "example.com.", "ns1.example.com."), rrNS(t, "example.com.", "ns2.example.com.")}, nil, nil,
+				), nil
+			case "8.8.8.8:53":
+				return buildMockResponse(t, query, RCodeNoError, false, false,
+					[]Record{rrNS(t, "example.com.", "ns1.example.com.")}, nil, nil,
+				), nil
+			default:
+				return buildMockResponse(t, query, RCodeNoError, false, false,
+					[]Record{rrNS(t, "example.com.", "ns2.example.com.")}, nil, nil,
+				), nil
+			}
+		},
+	})
+	resSubtle, err := chkSubtle.CheckDelegation(context.Background(), mustName(t, "example.com."), expected)
+	if err != nil || resSubtle.Delegated || len(resSubtle.MissingNS) == 0 {
+		t.Fatalf("subtle split resolvers must report MissingNS non-empty, got res=%+v err=%v", resSubtle, err)
+	}
+
+	// 5. lookupTXTResolvers MUST NOT count CNAME loop responses as valid.
+	chkLoopRes, _ := NewDelegationChecker(DelegationConfig{
+		Mode:      DelegationModeResolvers,
+		Resolvers: []string{"1.1.1.1:53", "8.8.8.8:53"},
+		Exchange: func(_ context.Context, _ string, query []byte, _ bool) ([]byte, error) {
+			return buildMockResponse(t, query, RCodeNoError, false, false,
+				[]Record{
+					rrCNAME(t, "_acme-challenge.example.com.", "b.example.com."),
+					rrCNAME(t, "b.example.com.", "_acme-challenge.example.com."),
+				}, nil, nil,
+			), nil
+		},
+	})
+	if _, err := chkLoopRes.LookupTXT(context.Background(), mustName(t, "_acme-challenge.example.com.")); err == nil || !strings.Contains(err.Error(), "CNAME loop") {
+		t.Fatalf("lookupTXTResolvers with CNAME loop must fail consensus, got %v", err)
 	}
 }

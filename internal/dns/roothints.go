@@ -266,12 +266,14 @@ func isHintDigits(s string) bool {
 	return true
 }
 
+var ipv4Broadcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+
 func parseHintAddr(rrType Type, text string) (netip.Addr, error) {
 	addr, err := netip.ParseAddr(text)
 	if err != nil {
 		return netip.Addr{}, fmt.Errorf("invalid IP address %q: %w", text, err)
 	}
-	if addr.Zone() != "" || addr.IsUnspecified() || addr.IsMulticast() {
+	if addr.Zone() != "" || addr.IsUnspecified() || addr.IsMulticast() || addr == ipv4Broadcast {
 		return netip.Addr{}, fmt.Errorf("disallowed IP address %q", text)
 	}
 	switch rrType {

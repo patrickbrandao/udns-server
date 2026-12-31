@@ -521,3 +521,77 @@ func TestEvaluateCAAEdgeCasesForHighCoverage(t *testing.T) {
 		t.Fatalf("long CNAME chain must fail closed, got %+v", resLong)
 	}
 }
+
+func TestEvaluateCAAStrictRFC8659AndZeroSSLIncludeApex(t *testing.T) {
+	// 1. Strict RFC 8659 §4.2 issuer-domain-name and parameter parsing, plus RFC 8657 §4 lowercase validationmethods.
+	longLabel := strings.Repeat("a", 64) + ".com"
+	longDomain := strings.Repeat("a.", 128) + "com"
+	invalidValues := []struct {
+		name string
+		val  string
+	}{
+		{"trailing dot", `0 issue "letsencrypt.org."`},
+		{"underscore label", `0 issue "bad_label.example.com"`},
+		{"leading hyphen", `0 issue "-bad.example.com"`},
+		{"trailing hyphen", `0 issue "bad-.example.com"`},
+		{"label over 63 chars", `0 issue "` + longLabel + `"`},
+		{"domain over 253 chars", `0 issue "` + longDomain + `"`},
+		{"double semicolon only", `0 issue ";;"`},
+		{"empty leading param segment", `0 issue "letsencrypt.org;;validationmethods=dns-01"`},
+		{"trailing semicolon after param", `0 issue "letsencrypt.org; validationmethods=dns-01;"`},
+		{"middle empty param segment", `0 issue "letsencrypt.org; validationmethods=dns-01;;accounturi=https://a"`},
+		{"whitespace empty param segment", `0 issue "letsencrypt.org; ;"`},
+		{"uppercase validationmethods", `0 issue "letsencrypt.org; validationmethods=DNS-01"`},
+		{"mixed case validationmethods", `0 issue "letsencrypt.org; validationmethods=dns-01,HTTP-01"`},
+	}
+	for _, tc := range invalidValues {
+		t.Run(tc.name, func(t *testing.T) {
+			z := buildTestCAAZone(t, "example.com.",
+				mustRRset(t, "example.com.", TypeCAA, []string{tc.val}, "example.com."),
+			)
+			res := EvaluateCAA(z, mustName(t, "example.com."), false, CAACheckRequest{
+				CAAIdentities:    []string{"letsencrypt.org", "bad_label.example.com", "-bad.example.com", "bad-.example.com", longLabel, longDomain},
+				AccountURI:       "https://a",
+				ValidationMethod: "dns-01",
+			})
+			if res.Allowed || !strings.Contains(res.Reason, "malformed") {
+				t.Fatalf("%s (%s): expected malformed block, got %+v", tc.name, tc.val, res)
+			}
+		})
+	}
+
+	// Valid strict LDH with internal hyphens / punycode and optional bare semicolon without params.
+	zValid := buildTestCAAZone(t, "example.com.",
+		mustRRset(t, "example.com.", TypeCAA, []string{
+			`0 issue "xn--ca-123.example.com;"`,
+		}, "example.com."),
+	)
+	resValid := EvaluateCAA(zValid, mustName(t, "example.com."), false, CAACheckRequest{
+		CAAIdentities: []string{"xn--ca-123.example.com"},
+	})
+	if !resValid.Allowed {
+		t.Fatalf("expected valid strict LDH + bare semicolon to allow, got %+v", resValid)
+	}
+
+	// 2. ZeroSSL hint must also fire when IncludeApex fails due to issue "zerossl.com".
+	zZeroApex := buildTestCAAZone(t, "example.com.",
+		mustRRset(t, "example.com.", TypeCAA, []string{
+			`0 issue "zerossl.com"`,
+			`0 issuewild "sectigo.com"`,
+		}, "example.com."),
+	)
+	resZeroApex := EvaluateCAA(zZeroApex, mustName(t, "example.com."), true, CAACheckRequest{
+		ProviderName:  "zerossl",
+		CAAIdentities: []string{"sectigo.com", "trust-provider.com"},
+		IncludeApex:   true,
+	})
+	if resZeroApex.Allowed {
+		t.Fatalf("ZeroSSL wildcard+apex with issue zerossl.com must fail, got %+v", resZeroApex)
+	}
+	if !strings.Contains(resZeroApex.Reason, "apex") {
+		t.Fatalf("expected apex block reason, got %+v", resZeroApex)
+	}
+	if len(resZeroApex.Hints) == 0 || !strings.Contains(resZeroApex.Hints[0], "sectigo.com") {
+		t.Fatalf("expected ZeroSSL sectigo.com hint in IncludeApex branch, got %+v", resZeroApex)
+	}
+}
