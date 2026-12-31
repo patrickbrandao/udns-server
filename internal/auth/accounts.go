@@ -663,6 +663,9 @@ func checkScopeKeys(s Scope) error {
 	if len(s.Views) > 0 {
 		return field(keyField, ErrKeyScopeViews)
 	}
+	if len(s.Certificates) > 0 {
+		return field(keyField, ErrKeyScopeCertificates)
+	}
 	return nil
 }
 

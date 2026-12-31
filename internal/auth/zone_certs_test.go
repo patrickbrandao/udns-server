@@ -33,6 +33,25 @@ func TestZoneCapabilitiesF23AndRetrocompat(t *testing.T) {
 	if !zaDef.ManageCertificates || !zaDef.DownloadCertificates {
 		t.Fatalf("zone_admin default must enable ManageCertificates and DownloadCertificates: %+v", zaDef)
 	}
+	// Saving zone_admin and editor with default F23 capabilities must omit manage_certificates
+	// and download_certificates from KindScopedPermission JSON to preserve v0.19.x rolling upgrade (D-0034).
+	x.addAccount("zadmin-def-scoped", false)
+	x.addAccount("editor-def-scoped", false)
+	must[Permission](t)(x.SetZonePermission(ctx, admin, "zadmin-def-scoped", zoneA, PermissionInput{
+		Role: ZoneAdmin,
+	}, store.Version{}))
+	rawZADef := must[store.Item](t)(x.store.Item(ctx, store.ScopedPermissionKey(zoneA, "zadmin-def-scoped")))
+	if strings.Contains(string(rawZADef.Value.Data), "manage_certificates") || strings.Contains(string(rawZADef.Value.Data), "download_certificates") {
+		t.Fatalf("zone_admin default KindScopedPermission must omit F23 caps for v0.19.x compat: %s", rawZADef.Value.Data)
+	}
+	must[Permission](t)(x.SetZonePermission(ctx, admin, "editor-def-scoped", zoneA, PermissionInput{
+		Role:        Editor,
+		RecordRules: []Rule{{Pattern: "web.a.example", Types: []dns.Type{dns.TypeA}}},
+	}, store.Version{}))
+	rawEdDef := must[store.Item](t)(x.store.Item(ctx, store.ScopedPermissionKey(zoneA, "editor-def-scoped")))
+	if strings.Contains(string(rawEdDef.Value.Data), "manage_certificates") || strings.Contains(string(rawEdDef.Value.Data), "download_certificates") {
+		t.Fatalf("editor default KindScopedPermission must omit F23 caps for v0.19.x compat: %s", rawEdDef.Value.Data)
+	}
 	edDef := DefaultZoneCapabilities(Editor)
 	if edDef.ManageCertificates || edDef.DownloadCertificates {
 		t.Fatalf("editor default must disable ManageCertificates and DownloadCertificates: %+v", edDef)
@@ -203,6 +222,9 @@ func TestTenantMaxZoneCertificatesQuota(t *testing.T) {
 		t.Fatalf("quota 1/2 failed: %v", err)
 	}
 	wantError(t, taCaller.CheckTenantZoneCertificateQuota(ctx, zoneA, 2), ErrQuotaExceeded)
+	wantError(t, taCaller.CheckTenantZoneCertificateQuota(ctx, zoneA, int(^uint(0)>>1)), ErrQuotaExceeded)
+	wantField(t, taCaller.CheckTenantZoneCertificateQuota(ctx, zoneA, -1), "quotas", ErrQuota)
+	wantField(t, admin.CheckTenantZoneCertificateQuota(ctx, zoneA, -5), "quotas", ErrQuota)
 	// Non-tenant zone has no tenant quota.
 	if err := taCaller.CheckTenantZoneCertificateQuota(ctx, zoneB, 999); err != nil {
 		t.Fatalf("non-tenant zone failed: %v", err)
@@ -300,6 +322,18 @@ func TestTokenScopeDownloadZoneCertificatesAndValidation(t *testing.T) {
 		Scope: Scope{Role: Editor, Zones: []dns.Name{zoneA}, ACMEOnly: true, Certificates: []string{"default"}},
 	})
 	wantField(t, err, "certificates", ErrRulesWithACME)
+
+	// Reject ManageKeys / ExportPrivateKeys combined with Certificates (consistent with runtime).
+	_, _, err = x.CreateToken(ctx, admin, NewToken{
+		Name:  "bad-mk-certs",
+		Scope: Scope{Role: Administrator, Zones: []dns.Name{zoneA}, ManageKeys: true, Certificates: []string{"default"}},
+	})
+	wantField(t, err, "manage_keys", ErrKeyScopeCertificates)
+	_, _, err = x.CreateToken(ctx, admin, NewToken{
+		Name:  "bad-ek-certs",
+		Scope: Scope{Role: Administrator, Zones: []dns.Name{zoneA}, ExportPrivateKeys: true, Certificates: []string{"default"}},
+	})
+	wantField(t, err, "export_private_keys", ErrKeyScopeCertificates)
 
 	// 3. Validate Certificates entries (reject wildcard, invalid chars, whitespace, "..", > MaxTokenCertificates).
 	for i, bad := range []string{"", " default", "*.a.example", "a..example", "-leading", "UPPER/bad", strings.Repeat("a", 129)} {
@@ -450,11 +484,50 @@ func TestTokenScopeDownloadZoneCertificatesAndValidation(t *testing.T) {
 	})
 	wantField(t, err, "download_zone_certificates", ErrCapabilityAbove)
 
+	// Record-rules editor who ALSO has DownloadCertificates/ManageCertificates on zoneA STILL
+	// cannot create a download_zone_certificates token without explicit self-service Certificates
+	// or with "default" (Baixo #8).
+	x.addAccount("ed-mail-dlcap", false)
+	must[Permission](t)(x.SetZonePermission(ctx, admin, "ed-mail-dlcap", zoneA, PermissionInput{
+		Role:         Editor,
+		Capabilities: &ZoneCapabilities{DownloadCertificates: true, ManageCertificates: true},
+		RecordRules:  []Rule{{Pattern: "mail.a.example", Types: []dns.Type{dns.TypeA}}},
+	}, store.Version{}))
+	edMailDLCapSess := x.caller(x.login("ed-mail-dlcap"))
+	for _, tc := range []struct {
+		name     string
+		allZones bool
+		certs    []string
+	}{
+		{"zone-no-certs", false, nil},
+		{"zone-default", false, []string{"default"}},
+		{"allzones-no-certs", true, nil},
+		{"allzones-default", true, []string{"default"}},
+	} {
+		sc := Scope{Role: Viewer, DownloadZoneCertificates: true, Certificates: tc.certs}
+		if tc.allZones {
+			sc.AllZones = true
+		} else {
+			sc.Zones = []dns.Name{zoneA}
+		}
+		_, _, err := x.CreateToken(ctx, edMailDLCapSess, NewToken{Name: "ed-mail-dlcap-" + tc.name, Scope: sc})
+		wantField(t, err, "download_zone_certificates", ErrCapabilityAbove)
+	}
+	_, edMailDLCapOK, _ := x.token("ed-mail-dlcap", NewToken{
+		Name:  "ed-mail-dlcap-ok",
+		Scope: Scope{Role: Viewer, Zones: []dns.Name{zoneA}, DownloadZoneCertificates: true, Certificates: []string{"mail.a.example"}},
+	})
+	if !edMailDLCapOK.Scope.DownloadZoneCertificates {
+		t.Fatal("ed-mail-dlcap self-service token for mail.a.example should succeed")
+	}
+
 	// 6. Corrupt persisted tokens fail closed on decode (D-0034).
 	for i, badJSON := range []string{
 		`{"name":"c1","role":"editor","all_zones":true,"zones":[],"acme_only":true,"download_zone_certificates":true}`,
 		`{"name":"c2","role":"editor","all_zones":true,"zones":[],"acme_only":true,"certificates":["default"]}`,
 		`{"name":"c3","role":"viewer","all_zones":true,"zones":[],"certificates":["*.a.example"]}`,
+		`{"name":"c4","role":"administrator","all_zones":true,"zones":[],"manage_keys":true,"certificates":["default"]}`,
+		`{"name":"c5","role":"administrator","all_zones":true,"zones":[],"export_private_keys":true,"certificates":["default"]}`,
 	} {
 		id, val := newTokenValue()
 		dig := digestOf(val)
@@ -727,7 +800,30 @@ func TestKeyPolicyAndZoneCertAuthorizationMatrix(t *testing.T) {
 	// Managed keys (zone, record-owned zone key, global) in default mode.
 	wantError(t, zaSess.CanManageZoneManagedKey(ctx, zoneA, "default", dns.Name{}, false), nil)
 	wantError(t, zaSess.CanDownloadZoneManagedKey(ctx, zoneA, "default", dns.Name{}, false), nil)
+	wantError(t, zaSess.CanManageZoneManagedKey(ctx, zoneA, "", dns.Name{}, false), ErrForbidden)
+	wantError(t, zaSess.CanManageZoneManagedKey(ctx, zoneA, "../bad", dns.Name{}, false), ErrForbidden)
+	wantError(t, zaSess.CanDownloadZoneManagedKey(ctx, zoneA, "", dns.Name{}, false), ErrForbidden)
+	wantError(t, zaSess.CanDownloadZoneManagedKey(ctx, zoneA, "bad/key", dns.Name{}, false), ErrForbidden)
 	wantError(t, edMailSess.CanManageZoneManagedKey(ctx, zoneA, "default", dns.Name{}, true), ErrForbidden)
+	// Alto #1: keyID == "default" (and uppercase / empty / invalid) MUST NEVER fall back to record self-service!
+	wantError(t, edMailSess.CanManageZoneManagedKey(ctx, zoneA, store.DefaultManagedKeyID, mailFQDN, true), ErrForbidden)
+	wantError(t, edMailSess.CanManageZoneManagedKey(ctx, zoneA, "DEFAULT", mailFQDN, true), ErrForbidden)
+	wantError(t, edMailSess.CanManageZoneManagedKey(ctx, zoneA, "", mailFQDN, true), ErrForbidden)
+	wantError(t, edMailSess.CanManageZoneManagedKey(ctx, zoneA, "bad/key", mailFQDN, true), ErrForbidden)
+	wantError(t, edMailSess.CanDownloadZoneManagedKey(ctx, zoneA, store.DefaultManagedKeyID, mailFQDN, true), ErrForbidden)
+	wantError(t, edMailSess.CanDownloadZoneManagedKey(ctx, zoneA, "DEFAULT", mailFQDN, true), ErrForbidden)
+	wantError(t, edMailSess.CanDownloadZoneManagedKey(ctx, zoneA, "", mailFQDN, true), ErrForbidden)
+	wantError(t, edMailSess.CanDownloadZoneManagedKey(ctx, zoneA, "bad/key", mailFQDN, true), ErrForbidden)
+	wantError(t, edMailViewerDLTok.CanDownloadZoneManagedKey(ctx, zoneA, store.DefaultManagedKeyID, mailFQDN, true), ErrForbidden)
+	wantError(t, edMailViewerDLTok.CanDownloadZoneManagedKey(ctx, zoneA, "DEFAULT", mailFQDN, true), ErrForbidden)
+	wantError(t, edMailViewerDLTok.CanDownloadZoneManagedKey(ctx, zoneA, "", mailFQDN, true), ErrForbidden)
+	zaMailOnlyTok, _, _ := x.token("zadmin", NewToken{
+		Name:  "za-mail-only-cert-tok",
+		Scope: Scope{Role: ZoneAdmin, Zones: []dns.Name{zoneA}, DownloadZoneCertificates: true, Certificates: []string{"mail.a.example"}},
+	})
+	wantError(t, zaMailOnlyTok.CanManageZoneManagedKey(ctx, zoneA, store.DefaultManagedKeyID, mailFQDN, true), ErrForbidden)
+	wantError(t, zaMailOnlyTok.CanDownloadZoneManagedKey(ctx, zoneA, store.DefaultManagedKeyID, mailFQDN, true), ErrForbidden)
+	wantError(t, zaMailOnlyTok.CanDownloadZoneManagedKey(ctx, zoneA, "mail-key", mailFQDN, true), nil)
 	wantError(t, edMailSess.CanManageZoneManagedKey(ctx, zoneA, "mail-key", mailFQDN, true), nil)
 	wantError(t, edMailSess.CanDownloadZoneManagedKey(ctx, zoneA, "mail-key", mailFQDN, true), nil)
 	wantError(t, edMailSess.CanManageZoneManagedKey(ctx, zoneA, "mail-key", otherFQDN, true), ErrForbidden)
@@ -735,6 +831,65 @@ func TestKeyPolicyAndZoneCertAuthorizationMatrix(t *testing.T) {
 	wantError(t, edMailViewerDLTok.CanDownloadZoneManagedKey(ctx, zoneA, "default", dns.Name{}, true), ErrForbidden)
 	wantError(t, outsiderSess.CanManageZoneManagedKey(ctx, zoneA, "mail-key", mailFQDN, true), ErrNotFound)
 	wantError(t, edViewOnlySess.CanDownloadZoneManagedKey(ctx, zoneA, "mail-key", mailFQDN, true), ErrViewAccessDenied)
+
+	// Alto #2: self-service rules allow ONLY A, AAAA, CNAME, SVCB, HTTPS (never TXT/MX/CAA/NS)
+	// and block ACME validation prefixes (_acme-challenge, _acme-challenge_*, _validation-persist).
+	x.addAccount("ed-txt-wild", false)
+	x.addAccount("ed-txt-exact", false)
+	x.addAccount("ed-https-exact", false)
+	must[Permission](t)(x.SetZonePermission(ctx, admin, "ed-txt-wild", zoneA, PermissionInput{
+		Role:        Editor,
+		RecordRules: []Rule{{Pattern: "*.a.example", Types: []dns.Type{dns.TypeTXT}}},
+	}, store.Version{}))
+	must[Permission](t)(x.SetZonePermission(ctx, admin, "ed-txt-exact", zoneA, PermissionInput{
+		Role:        Editor,
+		RecordRules: []Rule{{Pattern: "mail.a.example", Types: []dns.Type{dns.TypeTXT, dns.TypeMX, dns.TypeCAA}}},
+	}, store.Version{}))
+	must[Permission](t)(x.SetZonePermission(ctx, admin, "ed-https-exact", zoneA, PermissionInput{
+		Role:        Editor,
+		RecordRules: []Rule{{Pattern: "svc.a.example", Types: []dns.Type{dns.TypeHTTPS}}},
+	}, store.Version{}))
+	edTXTWildSess := x.caller(x.login("ed-txt-wild"))
+	edTXTExactSess := x.caller(x.login("ed-txt-exact"))
+	edHTTPSExactSess := x.caller(x.login("ed-https-exact"))
+	wantError(t, edTXTWildSess.CanManageRecordCertificate(ctx, zoneA, mailFQDN, true), ErrForbidden)
+	wantError(t, edTXTWildSess.CanDownloadRecordCertificate(ctx, zoneA, mailFQDN, "mail.a.example", true), ErrForbidden)
+	wantError(t, edTXTExactSess.CanManageRecordCertificate(ctx, zoneA, mailFQDN, true), ErrForbidden)
+	wantError(t, edTXTExactSess.CanDownloadRecordCertificate(ctx, zoneA, mailFQDN, "mail.a.example", true), ErrForbidden)
+	wantError(t, edHTTPSExactSess.CanManageRecordCertificate(ctx, zoneA, mustName("svc.a.example."), true), nil)
+	wantError(t, edHTTPSExactSess.CanDownloadRecordCertificate(ctx, zoneA, mustName("svc.a.example."), "svc.a.example", true), nil)
+	for _, acmeName := range []string{
+		"_acme-challenge.mail.a.example.",
+		"sub._acme-challenge.mail.a.example.",
+		"_acme-challenge_acct1.mail.a.example.",
+		"_validation-persist.mail.a.example.",
+		"_validation-persist_v1.mail.a.example.",
+	} {
+		n := mustName(acmeName)
+		wantError(t, edPlainSess.CanManageRecordCertificate(ctx, zoneA, n, true), ErrForbidden)
+		wantError(t, edPlainSess.CanDownloadRecordCertificate(ctx, zoneA, n, n.Lower().String(), true), ErrForbidden)
+	}
+
+	// Médio #5: view-restricted tokens (len(Views) > 0) without download_zone_certificates
+	// MUST NOT download zone "default" cert or use the zone-level shortcut in canDownloadRecordCertificate,
+	// while keeping permission when download_zone_certificates: true + @default access.
+	zaViewNoDLTok, _, _ := x.token("zadmin", NewToken{
+		Name:  "za-view-nodl",
+		Scope: Scope{Role: ZoneAdmin, Zones: []dns.Name{zoneA}, Views: map[dns.Name][]string{zoneA: {DefaultViewKey}}},
+	})
+	zaViewWithDLTok, _, _ := x.token("zadmin", NewToken{
+		Name:  "za-view-withdl",
+		Scope: Scope{Role: ZoneAdmin, Zones: []dns.Name{zoneA}, Views: map[dns.Name][]string{zoneA: {DefaultViewKey}}, DownloadZoneCertificates: true},
+	})
+	wantError(t, zaViewNoDLTok.CanManageZoneCertificate(ctx, zoneA), ErrForbidden)
+	wantError(t, zaViewNoDLTok.CanDownloadZoneCertificate(ctx, zoneA, "default"), ErrForbidden)
+	wantError(t, zaViewNoDLTok.CanDownloadRecordCertificate(ctx, zoneA, mailFQDN, "mail.a.example", false), ErrForbidden)
+	wantError(t, zaViewNoDLTok.CanDownloadRecordCertificate(ctx, zoneA, mailFQDN, "mail.a.example", true), nil)
+	wantError(t, zaViewWithDLTok.CanDownloadZoneCertificate(ctx, zoneA, "default"), nil)
+	wantError(t, zaViewWithDLTok.CanDownloadRecordCertificate(ctx, zoneA, mailFQDN, "mail.a.example", false), nil)
+
+	// Médio #3 baseline: Check(DownloadZoneCertificates) with MCP allowed in default mode.
+	wantError(t, adminMCP.Check(ctx, Request{Action: DownloadZoneCertificates, Zone: zoneA}), nil)
 
 	wantError(t, admin.CanManageGlobalManagedKey(ctx), nil)
 	wantError(t, admin.CanDownloadGlobalManagedKey(ctx), nil)
@@ -787,12 +942,18 @@ func TestKeyPolicyAndZoneCertAuthorizationMatrix(t *testing.T) {
 	wantError(t, edMailSess.CanDownloadRecordCertificate(ctx, zoneA, mailFQDN, "mail.a.example", true), nil)
 	wantError(t, edMailSess.CanDownloadZoneManagedKey(ctx, zoneA, "mail-key", mailFQDN, true), nil)
 
-	// ZoneCertRequireSpecialCapability=true blocks tokens WITHOUT DownloadZoneCertificates (even admin/zone_admin/editor!).
+	// ZoneCertRequireSpecialCapability=true blocks tokens WITHOUT DownloadZoneCertificates (even admin/zone_admin/editor
+	// and even an admin token with ExportPrivateKeys: true — Médio #4!).
+	adminExport020Tok, _, _ := x.token("admin", NewToken{
+		Name:  "adm-export-020-only",
+		Scope: Scope{Role: Administrator, AllZones: true, ExportPrivateKeys: true},
+	})
 	wantError(t, adminTok.CanDownloadZoneCertificate(ctx, zoneA, "default"), ErrForbidden)
 	wantError(t, zaTok.CanDownloadZoneCertificate(ctx, zoneA, "default"), ErrForbidden)
 	wantError(t, edDLTok.CanDownloadZoneCertificate(ctx, zoneA, "default"), ErrForbidden)
 	wantError(t, edMailTok.CanDownloadRecordCertificate(ctx, zoneA, mailFQDN, "mail.a.example", true), ErrForbidden)
 	wantError(t, adminTok.CanDownloadGlobalManagedKey(ctx), ErrForbidden)
+	wantError(t, adminExport020Tok.CanDownloadGlobalManagedKey(ctx), ErrForbidden)
 
 	// Tokens WITH DownloadZoneCertificates=true still succeed over API!
 	wantError(t, adminDLTok.CanDownloadZoneCertificate(ctx, zoneA, "default"), nil)
@@ -800,9 +961,12 @@ func TestKeyPolicyAndZoneCertAuthorizationMatrix(t *testing.T) {
 	wantError(t, zaViewerDLTok.CanDownloadZoneCertificate(ctx, zoneA, "default"), nil)
 	wantError(t, edMailViewerDLTok.CanDownloadRecordCertificate(ctx, zoneA, mailFQDN, "mail.a.example", true), nil)
 
-	// MCPZoneCertificatesPrivateKey=false blocks ALL MCP tokens (even admin with DownloadZoneCertificates=true!).
+	// MCPZoneCertificatesPrivateKey=false blocks ALL MCP tokens (even admin with DownloadZoneCertificates=true!),
+	// including via Caller.Check(Request{Action: DownloadZoneCertificates}) (Médio #3).
 	wantError(t, adminMCP.CanDownloadZoneCertificate(ctx, zoneA, "default"), ErrForbidden)
 	wantError(t, adminDLMCP.CanDownloadZoneCertificate(ctx, zoneA, "default"), ErrForbidden)
+	wantError(t, adminDLMCP.Check(ctx, Request{Action: DownloadZoneCertificates, Zone: zoneA}), ErrForbidden)
+	wantError(t, adminMCP.Check(ctx, Request{Action: DownloadZoneCertificates, Zone: zoneA}), ErrForbidden)
 	wantError(t, adminDLMCP.CanDownloadRecordCertificate(ctx, zoneA, mailFQDN, "mail.a.example", true), ErrForbidden)
 	wantError(t, adminDLMCP.CanDownloadZoneManagedKey(ctx, zoneA, "default", dns.Name{}, true), ErrForbidden)
 	wantError(t, adminDLMCP.CanDownloadGlobalManagedKey(ctx), ErrForbidden)

@@ -352,12 +352,19 @@ func TestReauthenticateAndRecentReauth(t *testing.T) {
 		t.Fatalf("ExportTLSKey at exact 5m boundary = %v, want nil", err)
 	}
 
-	// 1ns past ReauthWindow -> expired!
+	// 1ns past ReauthWindow -> expired! RotateMasterKey always requires reauth on web session;
+	// ExportTLSKey succeeds under default policy (RequireReauthForDownload=false) and requires
+	// reauth under hardened policy (RequireReauthForDownload=true).
 	x.clock.advance(time.Nanosecond)
 	ok, exp, err = sessCaller.RecentReauth(ctx)
 	if err != nil || ok || !exp.IsZero() {
 		t.Fatalf("RecentReauth after 5m+1ns = (%v, %v, %v), want (false, zero, nil)", ok, exp, err)
 	}
+	wantError(t, sessCaller.Check(ctx, Request{Action: RotateMasterKey}), ErrReauthRequired)
+	wantError(t, sessCaller.Check(ctx, Request{Action: ExportTLSKey}), nil)
+	hardened := DefaultKeyPolicy()
+	hardened.RequireReauthForDownload = true
+	x.SetKeyPolicy(hardened)
 	wantError(t, sessCaller.Check(ctx, Request{Action: ExportTLSKey}), ErrReauthRequired)
 
 	// Re-confirming again refreshes the window.
@@ -375,6 +382,8 @@ func TestReauthenticateAndRecentReauth(t *testing.T) {
 		t.Fatalf("RecentReauth with backward clock = (%v, %v), want (false, nil)", ok, err)
 	}
 	wantError(t, sessCaller.Check(ctx, Request{Action: ExportTLSKey}), ErrReauthRequired)
+	wantError(t, sessCaller.Check(ctx, Request{Action: RotateMasterKey}), ErrReauthRequired)
+	x.SetKeyPolicy(DefaultKeyPolicy())
 	x.clock.advance(time.Second)
 
 	// ChangePassword clears reauthAt on the surviving session and terminates other sessions.
@@ -608,13 +617,10 @@ func TestKeyActionsPermissionMatrix(t *testing.T) {
 			want:   allowAll,
 		},
 		{
-			name:   "admin-session-no-reauth",
+			name:   "admin-session-no-reauth-default-policy",
 			caller: noReauthSess,
 			zone:   zoneA,
 			want: wantMap{
-				ExportDNSSECKey: ErrReauthRequired,
-				ExportTSIGKey:   ErrReauthRequired,
-				ExportTLSKey:    ErrReauthRequired,
 				RotateMasterKey: ErrReauthRequired,
 			},
 		},
@@ -816,11 +822,27 @@ func TestKeyActionsPermissionMatrix(t *testing.T) {
 		})
 	}
 
-	// After > 5m, reauthSess expires back to ErrReauthRequired on exports + RotateMasterKey.
+	// Hardened mode (RequireReauthForDownload=true): noReauthSess gets ErrReauthRequired on all
+	// exports + RotateMasterKey, while reauthSess succeeds within 5m and expires back after > 5m.
+	hardened := DefaultKeyPolicy()
+	hardened.RequireReauthForDownload = true
+	x.SetKeyPolicy(hardened)
+	for _, act := range []Action{ExportDNSSECKey, ExportTSIGKey, ExportTLSKey, RotateMasterKey} {
+		wantError(t, noReauthSess.Check(ctx, Request{Action: act, Zone: zoneA}), ErrReauthRequired)
+		wantError(t, reauthSess.Check(ctx, Request{Action: act, Zone: zoneA}), nil)
+	}
+
+	// After > 5m, reauthSess expires back to ErrReauthRequired on exports + RotateMasterKey under hardened mode,
+	// and on RotateMasterKey (only) under default mode.
 	x.clock.advance(ReauthWindow + time.Second)
 	for _, act := range []Action{ExportDNSSECKey, ExportTSIGKey, ExportTLSKey, RotateMasterKey} {
 		wantError(t, reauthSess.Check(ctx, Request{Action: act, Zone: zoneA}), ErrReauthRequired)
 	}
+	x.SetKeyPolicy(DefaultKeyPolicy())
+	for _, act := range []Action{ExportDNSSECKey, ExportTSIGKey, ExportTLSKey} {
+		wantError(t, reauthSess.Check(ctx, Request{Action: act, Zone: zoneA}), nil)
+	}
+	wantError(t, reauthSess.Check(ctx, Request{Action: RotateMasterKey, Zone: zoneA}), ErrReauthRequired)
 	for _, act := range []Action{ManageDNSSECKeys, ManageTSIGKeys, ReadServerTLS, ManageServerTLS, ReadSystemKeys, ManageSystemKeys} {
 		if err := reauthSess.Check(ctx, Request{Action: act, Zone: zoneA}); err != nil {
 			t.Errorf("non-reauth action %d after 5m: got %v, want nil", act, err)
@@ -920,8 +942,16 @@ func TestKeyActionsMultiTenancy(t *testing.T) {
 	zaTokDef, _, _ := x.token("za-full", NewToken{
 		Name: "za-def", Scope: Scope{Role: ZoneAdmin, Zones: []dns.Name{zoneA}},
 	})
+	// Default policy (RequireReauthForDownload=false): zone_admin session exports without reauth.
 	wantError(t, zaSessNoReauth.Check(ctx, Request{Action: ManageDNSSECKeys, Zone: zoneA}), nil)
 	wantError(t, zaSessNoReauth.Check(ctx, Request{Action: ManageTSIGKeys, Zone: zoneA}), nil)
+	wantError(t, zaSessNoReauth.Check(ctx, Request{Action: ExportDNSSECKey, Zone: zoneA}), nil)
+	wantError(t, zaSessNoReauth.Check(ctx, Request{Action: ExportTSIGKey, Zone: zoneA}), nil)
+	// Hardened policy (RequireReauthForDownload=true): un-reauthenticated session gets ErrReauthRequired
+	// on permitted zoneA, while hidden zoneB still returns ErrNotFound (anti-oracle).
+	hardened := DefaultKeyPolicy()
+	hardened.RequireReauthForDownload = true
+	x.SetKeyPolicy(hardened)
 	wantError(t, zaSessNoReauth.Check(ctx, Request{Action: ExportDNSSECKey, Zone: zoneA}), ErrReauthRequired)
 	wantError(t, zaSessNoReauth.Check(ctx, Request{Action: ExportTSIGKey, Zone: zoneA}), ErrReauthRequired)
 	for _, act := range zoneKeyActions {
@@ -944,6 +974,10 @@ func TestKeyActionsMultiTenancy(t *testing.T) {
 	wantError(t, noDSessNoReauth.Check(ctx, Request{Action: ExportDNSSECKey, Zone: zoneA}), ErrForbidden)
 	wantError(t, noDSessNoReauth.Check(ctx, Request{Action: ManageTSIGKeys, Zone: zoneA}), nil)
 	wantError(t, noDSessNoReauth.Check(ctx, Request{Action: ExportTSIGKey, Zone: zoneA}), ErrReauthRequired)
+	x.SetKeyPolicy(DefaultKeyPolicy())
+	wantError(t, noDSessNoReauth.Check(ctx, Request{Action: ExportDNSSECKey, Zone: zoneA}), ErrForbidden)
+	wantError(t, noDSessNoReauth.Check(ctx, Request{Action: ExportTSIGKey, Zone: zoneA}), nil)
+	x.SetKeyPolicy(hardened)
 	wantError(t, noDSessReauth.Check(ctx, Request{Action: ExportDNSSECKey, Zone: zoneA}), ErrForbidden)
 	wantError(t, noDSessReauth.Check(ctx, Request{Action: ExportTSIGKey, Zone: zoneA}), nil)
 	wantError(t, noDTokBoth.Check(ctx, Request{Action: ManageDNSSECKeys, Zone: zoneA}), ErrForbidden)
@@ -978,6 +1012,10 @@ func TestKeyActionsMultiTenancy(t *testing.T) {
 	wantError(t, edSessNoReauth.Check(ctx, Request{Action: ExportTSIGKey, Zone: zoneA}), ErrReauthRequired)
 	wantError(t, edSessNoReauth.Check(ctx, Request{Action: ManageDNSSECKeys, Zone: zoneA}), ErrForbidden)
 	wantError(t, edSessNoReauth.Check(ctx, Request{Action: ExportDNSSECKey, Zone: zoneA}), ErrForbidden)
+	x.SetKeyPolicy(DefaultKeyPolicy())
+	wantError(t, edSessNoReauth.Check(ctx, Request{Action: ExportTSIGKey, Zone: zoneA}), nil)
+	wantError(t, edSessNoReauth.Check(ctx, Request{Action: ExportDNSSECKey, Zone: zoneA}), ErrForbidden)
+	x.SetKeyPolicy(hardened)
 	wantError(t, edSessReauth.Check(ctx, Request{Action: ExportTSIGKey, Zone: zoneA}), nil)
 	wantError(t, edSessReauth.Check(ctx, Request{Action: ExportDNSSECKey, Zone: zoneA}), ErrForbidden)
 	wantError(t, edTokBoth.Check(ctx, Request{Action: ManageTSIGKeys, Zone: zoneA}), nil)
@@ -1104,6 +1142,12 @@ func TestTSIGActionsRequireDefaultViewEditor(t *testing.T) {
 	okSess := x.caller(x.login("default-ed"))
 	wantError(t, okSess.Check(ctx, Request{Action: ReadTSIGKeys, Zone: zoneA}), nil)
 	wantError(t, okSess.Check(ctx, Request{Action: ManageTSIGKeys, Zone: zoneA}), nil)
+	// Default policy: web session exports TSIG key without reauth.
+	wantError(t, okSess.Check(ctx, Request{Action: ExportTSIGKey, Zone: zoneA}), nil)
+	// Hardened policy: web session requires reauth before ExportTSIGKey.
+	hardened := DefaultKeyPolicy()
+	hardened.RequireReauthForDownload = true
+	x.SetKeyPolicy(hardened)
 	wantError(t, okSess.Check(ctx, Request{Action: ExportTSIGKey, Zone: zoneA}), ErrReauthRequired)
 	must[time.Time](t)(x.Reauthenticate(ctx, okSess, secret(testPassword), someone))
 	wantError(t, okSess.Check(ctx, Request{Action: ExportTSIGKey, Zone: zoneA}), nil)
@@ -1137,9 +1181,8 @@ func TestKeyPolicyConfigurable020Modes(t *testing.T) {
 	vwPlainTok, _, _ := x.token("viewer", NewToken{Name: "vw-plain", Scope: Scope{Role: Viewer, Zones: []dns.Name{zoneA}}})
 	acmeTok, _, _ := x.token("admin", NewToken{Name: "acme", Scope: Scope{Role: Editor, Zones: []dns.Name{zoneA}, ACMEOnly: true}})
 
-	// 1. Default F23 KeyPolicy explicitly applied: RequireReauthForDownload=false, RequireSpecialTokenCapability=true.
-	x.SetKeyPolicy(DefaultKeyPolicy())
-
+	// 1. Unified DefaultKeyPolicy active out of the box (without calling SetKeyPolicy):
+	// RequireReauthForDownload=false, RequireSpecialTokenCapability=true.
 	// Web sessions download/export 020 private keys WITHOUT reauth when RequireReauthForDownload=false.
 	wantError(t, adminSess.Check(ctx, Request{Action: ExportDNSSECKey, Zone: zoneA}), nil)
 	wantError(t, adminSess.Check(ctx, Request{Action: ExportTSIGKey, Zone: zoneA}), nil)

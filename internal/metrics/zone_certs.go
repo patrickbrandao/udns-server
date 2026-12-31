@@ -109,8 +109,13 @@ func NewZoneCertMetrics() *ZoneCertMetrics {
 	}
 }
 
+// maxIssuanceSeries caps distinct (profile, result) counter series retained by ZoneCertMetrics
+// and emitted by ZoneCertCollectorWithOptions to prevent unbounded Prometheus cardinality.
+const maxIssuanceSeries = 256
+
 // RecordIssuance increments udns_zone_certificate_issuance_total{profile,result}.
-// Returns false and ignores the sample if profile or result fails strict label validation.
+// Returns false and ignores the sample if profile or result fails strict label validation
+// or if the distinct (profile, result) cardinality cap has been reached.
 func (m *ZoneCertMetrics) RecordIssuance(profile, result string) bool {
 	if m == nil {
 		return false
@@ -119,8 +124,13 @@ func (m *ZoneCertMetrics) RecordIssuance(profile, result string) bool {
 	if !ok || !validIssuanceResult(result) {
 		return false
 	}
+	key := labelPair{p, result}
 	m.mu.Lock()
-	m.issuance[labelPair{p, result}]++
+	if _, exists := m.issuance[key]; !exists && len(m.issuance) >= maxIssuanceSeries {
+		m.mu.Unlock()
+		return false
+	}
+	m.issuance[key]++
 	m.mu.Unlock()
 	return true
 }
@@ -269,13 +279,17 @@ func ZoneCertCollectorWithOptions(stats func() ZoneCertStats, opts ZoneCertColle
 		// 3. udns_zone_certificate_issuance_total{profile=...,result=...} (counter)
 		w.Family("udns_zone_certificate_issuance_total",
 			"Zone and record certificate issuance and renewal attempts, by ACME profile and result.", Counter)
-		issAgg := make(map[labelPair]uint64, len(s.Issuance))
+		issAgg := make(map[labelPair]uint64, min(len(s.Issuance), maxIssuanceSeries))
 		for _, sample := range s.Issuance {
 			p, ok := normalizeProfileLabel(sample.Profile)
 			if !ok || !validIssuanceResult(sample.Result) {
 				continue
 			}
-			issAgg[labelPair{p, sample.Result}] += sample.Count
+			k := labelPair{p, sample.Result}
+			if _, exists := issAgg[k]; !exists && len(issAgg) >= maxIssuanceSeries {
+				continue
+			}
+			issAgg[k] += sample.Count
 		}
 		for _, k := range sortedPairs(issAgg) {
 			v := issAgg[k]
@@ -339,7 +353,7 @@ func normalizeProfileLabel(raw string) (string, bool) {
 		return "", false
 	}
 	p := strings.ToLower(raw)
-	if len(p) > 64 {
+	if len(p) > 63 {
 		return "", false
 	}
 	for i := 0; i < len(p); i++ {
@@ -348,7 +362,7 @@ func normalizeProfileLabel(raw string) (string, bool) {
 		if i == 0 && !isAlnum {
 			return "", false
 		}
-		if !isAlnum && c != '-' && c != '_' && c != '.' {
+		if !isAlnum && c != '-' && c != '_' {
 			return "", false
 		}
 	}

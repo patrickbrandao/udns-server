@@ -163,9 +163,17 @@ type scopedCapabilitiesData struct {
 	DownloadCertificates *bool `json:"download_certificates,omitempty"`
 }
 
-func encodeScopedCapabilities(c ZoneCapabilities) *scopedCapabilitiesData {
-	mc := c.ManageCertificates
-	dc := c.DownloadCertificates || c.ManageCertificates
+func encodeScopedCapabilities(role Role, c ZoneCapabilities) *scopedCapabilitiesData {
+	def := DefaultZoneCapabilities(role)
+	mcVal := c.ManageCertificates
+	dcVal := c.DownloadCertificates || c.ManageCertificates
+	var mc, dc *bool
+	if mcVal != def.ManageCertificates {
+		mc = &mcVal
+	}
+	if dcVal != def.DownloadCertificates {
+		dc = &dcVal
+	}
 	return &scopedCapabilitiesData{
 		ManageDNSSEC:         c.ManageDNSSEC,
 		ManageViews:          c.ManageViews,
@@ -174,8 +182,8 @@ func encodeScopedCapabilities(c ZoneCapabilities) *scopedCapabilitiesData {
 		ManageGroupsBinding:  c.ManageGroupsBinding,
 		ManageGenerate:       c.ManageGenerate,
 		ManageOptions:        c.ManageOptions,
-		ManageCertificates:   &mc,
-		DownloadCertificates: &dc,
+		ManageCertificates:   mc,
+		DownloadCertificates: dc,
 	}
 }
 
@@ -862,7 +870,7 @@ func (data *tokenData) scope() (Scope, bool) {
 		s.Rules = rules
 	}
 	if data.ManageKeys || data.ExportPrivateKeys {
-		if data.ACMEOnly || len(data.Rules) > 0 || len(data.Views) > 0 {
+		if data.ACMEOnly || len(data.Rules) > 0 || len(data.Views) > 0 || len(data.Certificates) > 0 {
 			return Scope{}, false
 		}
 		s.ManageKeys = data.ManageKeys

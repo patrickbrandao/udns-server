@@ -61,19 +61,11 @@ func (m *Manager) KeyPolicy() KeyPolicy {
 	return m.keyPolicy
 }
 
-// SetKeyPolicy updates the Manager's active KeyPolicy and enables policy-driven reauth
-// enforcement on specs/020 key export checks. Safe for concurrent use.
+// SetKeyPolicy updates the Manager's active KeyPolicy. Safe for concurrent use.
 func (m *Manager) SetKeyPolicy(p KeyPolicy) {
 	m.policyMu.Lock()
 	m.keyPolicy = p
-	m.keyPolicyExplicit = true
 	m.policyMu.Unlock()
-}
-
-func (m *Manager) keyPolicySnapshot() (KeyPolicy, bool) {
-	m.policyMu.RLock()
-	defer m.policyMu.RUnlock()
-	return m.keyPolicy, m.keyPolicyExplicit
 }
 
 // RequiresEncryptedExport reports whether private-key exports require passphrase encryption
@@ -282,12 +274,19 @@ func (m *Manager) CanManageZoneManagedKey(ctx context.Context, c *Caller, zone d
 	if err != nil {
 		return err
 	}
+	normKeyID, validKeyID := normalizeManagedKeyID(keyID)
 	err = g.canManageZoneCertificate(zone)
 	if err == nil {
+		if !validKeyID {
+			return ErrForbidden
+		}
 		return nil
 	}
 	if !errors.Is(err, ErrForbidden) || ownerRecordFQDN.IsRoot() {
 		return err
+	}
+	if !validKeyID || normKeyID == store.DefaultManagedKeyID {
+		return ErrForbidden
 	}
 	return g.canManageRecordCertificate(zone, ownerRecordFQDN, zoneDNS01Enabled)
 }
@@ -312,14 +311,21 @@ func (m *Manager) CanDownloadZoneManagedKey(ctx context.Context, c *Caller, zone
 		return err
 	}
 	isMCP := g.isMCP || c.source == store.SourceMCP
-	err = g.canDownloadZoneCertificate(zone, keyID, isMCP)
+	normKeyID, validKeyID := normalizeManagedKeyID(keyID)
+	err = g.canDownloadZoneCertificate(zone, normKeyID, isMCP)
 	if err == nil {
+		if !validKeyID {
+			return ErrForbidden
+		}
 		return nil
 	}
 	if !errors.Is(err, ErrForbidden) || ownerRecordFQDN.IsRoot() {
 		return err
 	}
-	return g.canDownloadRecordCertificate(zone, ownerRecordFQDN, keyID, zoneDNS01Enabled, isMCP)
+	if !validKeyID || normKeyID == store.DefaultManagedKeyID {
+		return ErrForbidden
+	}
+	return g.canDownloadRecordCertificate(zone, ownerRecordFQDN, normKeyID, zoneDNS01Enabled, isMCP)
 }
 
 // CanDownloadZoneManagedKey delegates to Manager.CanDownloadZoneManagedKey.
@@ -386,7 +392,7 @@ func (m *Manager) CanDownloadGlobalManagedKey(ctx context.Context, c *Caller) er
 	if g.operator {
 		return nil
 	}
-	if g.policy.ZoneCertRequireSpecialCapability && !tokenHasDownloadZoneCerts(g.scope) && !g.scope.ExportPrivateKeys {
+	if g.policy.ZoneCertRequireSpecialCapability && !tokenHasDownloadZoneCerts(g.scope) {
 		return ErrForbidden
 	}
 	return nil
@@ -594,6 +600,9 @@ func (g *grant) canDownloadZoneCertificateNoAllowlist(zone dns.Name, ev zoneEval
 		return ErrForbidden
 	}
 	tokHasSpecial := tokenHasDownloadZoneCerts(g.scope)
+	if len(g.scope.Views) > 0 && !tokHasSpecial {
+		return ErrForbidden
+	}
 	if g.policy.ZoneCertRequireSpecialCapability {
 		if !tokHasSpecial {
 			return ErrForbidden
@@ -627,35 +636,62 @@ func accountDefaultViewRole(ev zoneEval) Role {
 
 // validSelfServiceRecordFQDN reports whether recordFQDN is eligible for per-record
 // self-service certificates inside zone: must be a non-root proper subdomain of zone
-// (never the zone apex, never a wildcard like *.example.com, never outside zone).
+// (never the zone apex, never a wildcard like *.example.com, never an ACME validation
+// label like _acme-challenge or _validation-persist, never outside zone).
 func validSelfServiceRecordFQDN(zone, recordFQDN dns.Name) bool {
 	if zone.IsRoot() || recordFQDN.IsRoot() {
 		return false
 	}
 	z := zone.Lower()
 	r := recordFQDN.Lower()
-	if r.Equal(z) || !r.IsSubdomainOf(z) || hasWildcardLabel(r) {
+	if r.Equal(z) || !r.IsSubdomainOf(z) || hasWildcardLabel(r) || hasACMEChallengeLabel(r) {
 		return false
 	}
 	return true
 }
 
-// matchesAnyRuleForFQDN reports whether at least one valid granular rule in rules
-// matches fqdn (without requiring a specific RRtype, since a host record can be A/AAAA/CNAME/etc.).
+func hasACMEChallengeLabel(n dns.Name) bool {
+	for wire := n.Lower().AppendWire(nil); len(wire) > 1; {
+		l := int(wire[0])
+		label := string(wire[1 : 1+l])
+		if label == "_acme-challenge" ||
+			strings.HasPrefix(label, "_acme-challenge_") ||
+			label == "_validation-persist" ||
+			strings.HasPrefix(label, "_validation-persist_") {
+			return true
+		}
+		wire = wire[1+l:]
+	}
+	return false
+}
+
+// isSelfServiceCertRuleType reports whether t is a host/service RRtype eligible for
+// per-record self-service certificates (specs/025 §3.B): A, AAAA, CNAME, SVCB, HTTPS.
+func isSelfServiceCertRuleType(t dns.Type) bool {
+	switch t {
+	case dns.TypeA, dns.TypeAAAA, dns.TypeCNAME, dns.TypeSVCB, dns.TypeHTTPS:
+		return true
+	default:
+		return false
+	}
+}
+
+// matchesAnyRuleForFQDN reports whether at least one granular rule in rules with an
+// eligible host/service RRtype (A, AAAA, CNAME, SVCB, HTTPS) matches fqdn (specs/025 §3.B).
 func matchesAnyRuleForFQDN(rules []Rule, fqdn dns.Name) bool {
-	if fqdn.IsRoot() || hasWildcardLabel(fqdn) {
+	if fqdn.IsRoot() || hasWildcardLabel(fqdn) || hasACMEChallengeLabel(fqdn) {
 		return false
 	}
 	target := fqdn.Lower()
 	for _, rule := range rules {
-		hasValidType := false
+		hasEligibleType := false
 		for _, typ := range rule.Types {
-			if ValidRuleType(typ) {
-				hasValidType = true
+			if isSelfServiceCertRuleType(typ) {
+				hasEligibleType = true
 				break
 			}
 		}
-		if !hasValidType {
+		if !hasEligibleType {
 			continue
 		}
 		_, base, wildcard, err := ParseRulePattern(rule.Pattern)
@@ -673,6 +709,19 @@ func matchesAnyRuleForFQDN(rules []Rule, fqdn dns.Name) bool {
 		}
 	}
 	return false
+}
+
+// normalizeManagedKeyID validates and canonicalizes a zone managed key ID
+// (specs/025 §2: ^[a-z0-9][a-z0-9_-]{0,62}$ after lowercasing; rejects empty or whitespace).
+func normalizeManagedKeyID(raw string) (string, bool) {
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return "", false
+	}
+	norm := strings.ToLower(raw)
+	if !store.ValidManagedKeyID(norm) {
+		return "", false
+	}
+	return norm, true
 }
 
 func tokenHasDownloadZoneCerts(s Scope) bool {
@@ -773,15 +822,17 @@ func (m *Manager) checkScopeDownloadZoneCertificates(all *grant, s Scope) error 
 	}
 
 	if s.AllZones {
-		// Account holds zone-level download_certificates on at least one zone?
-		for z := range all.account.permissions {
-			if all.zoneCapabilities(z).Has("download_certificates") {
-				return nil
+		// Account holds zone-level download_certificates on at least one zone (without record_rules or token rules)?
+		if len(s.Rules) == 0 {
+			for z := range all.account.permissions {
+				if accountHasZoneLevelDownloadCert(all, z) {
+					return nil
+				}
 			}
-		}
-		for _, zi := range m.store.ZoneInfos() {
-			if all.zoneCapabilities(zi.Zone).Has("download_certificates") {
-				return nil
+			for _, zi := range m.store.ZoneInfos() {
+				if accountHasZoneLevelDownloadCert(all, zi.Zone) {
+					return nil
+				}
 			}
 		}
 		// Otherwise, allow only if every listed certificate is eligible for account self-service
@@ -805,7 +856,7 @@ func (m *Manager) checkScopeDownloadZoneCertificates(all *grant, s Scope) error 
 	// or have explicit self-service record certificates in normCerts.
 	var selfServiceZones []dns.Name
 	for _, z := range s.Zones {
-		if all.zoneCapabilities(z).Has("download_certificates") {
+		if len(s.Rules) == 0 && accountHasZoneLevelDownloadCert(all, z) {
 			continue
 		}
 		selfServiceZones = append(selfServiceZones, z.Lower())
@@ -833,7 +884,7 @@ func (m *Manager) checkScopeDownloadZoneCertificates(all *grant, s Scope) error 
 			if !fqdn.IsSubdomainOf(zl) {
 				continue
 			}
-			if all.zoneCapabilities(zl).Has("download_certificates") {
+			if len(s.Rules) == 0 && accountHasZoneLevelDownloadCert(all, zl) {
 				matched = true
 				break
 			}
@@ -853,6 +904,20 @@ func (m *Manager) checkScopeDownloadZoneCertificates(all *grant, s Scope) error 
 		}
 	}
 	return nil
+}
+
+func accountHasZoneLevelDownloadCert(all *grant, zone dns.Name) bool {
+	if !all.scope.hasZone(zone) {
+		return false
+	}
+	ev := all.evalAccountZone(zone)
+	if len(ev.recordRules) > 0 {
+		return false
+	}
+	if accountDefaultViewRole(ev).rank() == 0 {
+		return false
+	}
+	return ev.caps.DownloadCertificates || ev.caps.ManageCertificates
 }
 
 func (m *Manager) accountHasSelfServiceOnAnyZone(all *grant, fqdn dns.Name, tokenRules []Rule) bool {

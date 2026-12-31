@@ -454,12 +454,27 @@ func TestAudit153KeyFailureAndDenialAudit(t *testing.T) {
 		body: object{"name": "denied2", "algorithm": "hmac-sha256", "acme_only": false},
 	}).want(http.StatusForbidden, "credential_not_accepted")
 
-	// 4. 403 reauth_required at router gate: admin session without recent reauth tries TLS export.
+	// 4. Default policy (RequireReauthForDownload=false): admin session without reauth passes the
+	// auth gate on TLS export (reaching 409 tls_not_configured), while RotateMasterKey still requires
+	// reauth (403 reauth_required). Under hardened policy (RequireReauthForDownload=true), admin
+	// session without recent reauth receives 403 reauth_required at router gate on TLS export.
 	adminNoReauth := x.signedIn("admin-noreauth", true, false)
 	x.do(call{
 		method: post, path: "/keys/tls/export", session: adminNoReauth,
 		body: object{"target": "tls", "format": "pkcs8_pem"},
+	}).want(http.StatusConflict, "tls_not_configured")
+	x.do(call{
+		method: post, path: "/keys/system/rotate-master-key", session: adminNoReauth,
+		body: object{"confirm": true, "force": true},
 	}).want(http.StatusForbidden, "reauth_required")
+	hardened := auth.DefaultKeyPolicy()
+	hardened.RequireReauthForDownload = true
+	x.Auth.SetKeyPolicy(hardened)
+	x.do(call{
+		method: post, path: "/keys/tls/export", session: adminNoReauth,
+		body: object{"target": "tls", "format": "pkcs8_pem"},
+	}).want(http.StatusForbidden, "reauth_required")
+	x.Auth.SetKeyPolicy(auth.DefaultKeyPolicy())
 
 	// 5. 422 invalid_request in handler: wrong passphrase on DNSSEC import.
 	x.do(call{

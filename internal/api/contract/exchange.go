@@ -36,6 +36,10 @@ type Actor struct {
 	ExportPrivateKeys bool
 	// Reauthenticated: web session recently confirmed password via POST /session/reauthenticate (specs/020, D-0071).
 	Reauthenticated bool
+	// RequireReauthForDownload: server enforces keys.require_reauth_for_download=true on private-key
+	// export/download operations (default false per specs/025 §8.A, D-0074). Non-export operations
+	// marked x-reauth-required (such as rotateMasterKey) always require web-session reauth.
+	RequireReauthForDownload bool
 }
 
 // Refusal returns the status and the code that an operation answers to somebody who may not do it, or
@@ -67,7 +71,7 @@ func (o *Operation) Refusal(a Actor) (status int, code string) {
 		return http.StatusForbidden, "forbidden"
 	case a.Credential == TokenCredential && o.ExportPrivateKeys && !a.ExportPrivateKeys:
 		return http.StatusForbidden, "forbidden"
-	case a.Credential == SessionCredential && o.ReauthRequired && !a.Reauthenticated:
+	case a.Credential == SessionCredential && o.ReauthRequired && (!o.ExportPrivateKeys || a.RequireReauthForDownload) && !a.Reauthenticated:
 		return http.StatusForbidden, "reauth_required"
 	}
 	return 0, ""

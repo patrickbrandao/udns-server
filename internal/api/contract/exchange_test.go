@@ -78,8 +78,9 @@ func TestRefusal(t *testing.T) {
 		{"putPermission", token(Administrator), "403 credential_not_accepted"}, {"listPermissions", token(Administrator), ""},
 		{"deleteTsigKey", token(Editor), "403 forbidden"}, {"listTsigKeys", token(Editor), ""},
 		{"deleteTsigKey", Actor{Credential: TokenCredential, Role: Editor, ManageKeys: true}, ""},
-		{"exportDnssecKey", session(Administrator), "403 reauth_required"},
-		{"exportDnssecKey", Actor{Credential: SessionCredential, Role: Administrator, Reauthenticated: true}, ""},
+		{"exportDnssecKey", session(Administrator), ""},
+		{"exportDnssecKey", Actor{Credential: SessionCredential, Role: Administrator, RequireReauthForDownload: true}, "403 reauth_required"},
+		{"exportDnssecKey", Actor{Credential: SessionCredential, Role: Administrator, RequireReauthForDownload: true, Reauthenticated: true}, ""},
 		{"exportDnssecKey", Actor{Credential: TokenCredential, Role: Administrator, ManageKeys: true}, "403 forbidden"},
 		{"exportDnssecKey", Actor{Credential: TokenCredential, Role: Administrator, ExportPrivateKeys: true}, ""},
 		{"rotateMasterKey", session(Administrator), "403 reauth_required"},
@@ -107,16 +108,19 @@ func TestRefusalIsInTheContract(t *testing.T) {
 					for _, manageKeys := range []bool{false, true} {
 						for _, exportKeys := range []bool{false, true} {
 							for _, reauth := range []bool{false, true} {
-								status, code := o.Refusal(Actor{
-									Credential:        credential,
-									TemporaryPassword: temporary,
-									Role:              role,
-									ManageKeys:        manageKeys,
-									ExportPrivateKeys: exportKeys,
-									Reauthenticated:   reauth,
-								})
-								if status != 0 && (o.responses[status] == nil || !slices.Contains(o.responses[status].codes, code)) {
-									t.Errorf("%s: %d %s is not one of its answers", o.ID, status, code)
+								for _, reqReauthDL := range []bool{false, true} {
+									status, code := o.Refusal(Actor{
+										Credential:               credential,
+										TemporaryPassword:        temporary,
+										Role:                     role,
+										ManageKeys:               manageKeys,
+										ExportPrivateKeys:        exportKeys,
+										Reauthenticated:          reauth,
+										RequireReauthForDownload: reqReauthDL,
+									})
+									if status != 0 && (o.responses[status] == nil || !slices.Contains(o.responses[status].codes, code)) {
+										t.Errorf("%s: %d %s is not one of its answers", o.ID, status, code)
+									}
 								}
 							}
 						}

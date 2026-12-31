@@ -354,12 +354,11 @@ type grant struct {
 	reauthExpires time.Time
 	tsigKey       bool // authenticated by a TSIG key for DNS UPDATE / XFR
 	// operator: the command line, which is of no account.
-	operator       bool
-	isMCP          bool
-	dir            *directory
-	store          Store
-	policy         KeyPolicy
-	policyExplicit bool
+	operator bool
+	isMCP    bool
+	dir      *directory
+	store    Store
+	policy   KeyPolicy
 }
 
 type zoneEval struct {
@@ -594,13 +593,7 @@ func (g *grant) hasExportPrivateKeys() bool {
 }
 
 func (g *grant) needsReauthFor020Export() bool {
-	if !g.session {
-		return false
-	}
-	if !g.policyExplicit {
-		return !g.reauthValid
-	}
-	return g.policy.RequireReauthForDownload && !g.reauthValid
+	return g.session && g.policy.RequireReauthForDownload && !g.reauthValid
 }
 
 // canActAsTenantAdmin reports whether g's credential may exercise tenant_admin privileges.
@@ -1023,7 +1016,7 @@ func (g *grant) check(r Request) error {
 	case ManageZoneCertificates:
 		return g.canManageZoneCertificate(r.Zone)
 	case DownloadZoneCertificates:
-		return g.canDownloadZoneCertificate(r.Zone, "", false)
+		return g.canDownloadZoneCertificate(r.Zone, "", g.isMCP)
 	case ManageZoneCertAccounts:
 		if !g.isUnrestrictedGlobalAdmin() {
 			return ErrForbidden
@@ -1417,7 +1410,8 @@ func (c *Caller) HasManageKeys(ctx context.Context) (bool, error) {
 
 // HasExportPrivateKeys reports whether the caller's credential allows private key export
 // (true for web sessions and local operator; opt-in Scope.ExportPrivateKeys for API/MCP tokens, specs/020).
-// Web sessions still require recent password confirmation (ErrReauthRequired) on export checks.
+// When KeyPolicy.RequireReauthForDownload is true, web sessions also require recent password
+// confirmation (ErrReauthRequired) on export checks.
 func (c *Caller) HasExportPrivateKeys(ctx context.Context) (bool, error) {
 	g, err := c.grant(ctx)
 	if err != nil {

@@ -3,6 +3,7 @@ package metrics
 import (
 	"bytes"
 	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -176,16 +177,54 @@ func TestZoneCertMetricsRecorderAndConcurrency(t *testing.T) {
 
 	rec := NewZoneCertMetrics()
 
-	// Label validation checks.
+	// Label validation checks (specs/025 §5: ^[a-z0-9][a-z0-9_-]{0,62}$).
 	if rec.RecordIssuance("", "success") || rec.RecordIssuance("-bad", "success") ||
-		rec.RecordIssuance(strings.Repeat("a", 65), "success") || rec.RecordIssuance("le", "bogus") {
+		rec.RecordIssuance("_bad", "success") || rec.RecordIssuance("step.ca", "success") ||
+		rec.RecordIssuance(strings.Repeat("a", 64), "success") || rec.RecordIssuance("le", "bogus") {
 		t.Fatal("invalid RecordIssuance calls must return false")
+	}
+	if !rec.RecordIssuance(strings.Repeat("a", 63), "success") {
+		t.Fatal("63-char valid profile label must succeed")
 	}
 	if rec.RecordDelegationCheck("disabled", "ok") || rec.RecordDelegationCheck("iterative", "bogus") {
 		t.Fatal("invalid RecordDelegationCheck calls must return false")
 	}
 	if rec.RecordDownload("other.pem", 200) || rec.RecordDownload("cert.pem", 99) || rec.RecordDownload("cert.pem", 600) {
 		t.Fatal("invalid RecordDownload calls must return false")
+	}
+
+	// Cardinality cap on issuance series (maxIssuanceSeries = 256):
+	// distinct (profile, result) pairs beyond 256 are ignored, while existing pairs keep incrementing.
+	capped := NewZoneCertMetrics()
+	for i := range maxIssuanceSeries {
+		p := "p" + strconv.Itoa(i)
+		if !capped.RecordIssuance(p, "success") {
+			t.Fatalf("RecordIssuance(%s) within cap failed", p)
+		}
+	}
+	if capped.RecordIssuance("overflow-profile", "success") {
+		t.Fatal("RecordIssuance beyond maxIssuanceSeries must return false")
+	}
+	if !capped.RecordIssuance("p0", "success") {
+		t.Fatal("existing issuance series must still increment when at cap")
+	}
+	snap := capped.Snapshot(nil)
+	if len(snap.Issuance) != maxIssuanceSeries {
+		t.Fatalf("len(Snapshot.Issuance) = %d, want %d", len(snap.Issuance), maxIssuanceSeries)
+	}
+	// Collector also enforces the cardinality cap on direct stats slices.
+	many := make([]ZoneCertIssuanceSample, 0, maxIssuanceSeries+10)
+	for i := range maxIssuanceSeries + 10 {
+		many = append(many, ZoneCertIssuanceSample{Profile: "c" + strconv.Itoa(i), Result: "error", Count: 1})
+	}
+	var capBuf bytes.Buffer
+	capW := NewWriter(&capBuf)
+	ZoneCertCollector(func() ZoneCertStats { return ZoneCertStats{Issuance: many} }).Collect(capW)
+	if err := capW.Err(); err != nil {
+		t.Fatalf("capped collector err = %v", err)
+	}
+	if gotLines := strings.Count(capBuf.String(), `udns_zone_certificate_issuance_total{`); gotLines != maxIssuanceSeries {
+		t.Fatalf("collector emitted %d issuance series, want %d", gotLines, maxIssuanceSeries)
 	}
 
 	// Concurrent updates + concurrent scrapes under -race.

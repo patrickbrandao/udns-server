@@ -293,14 +293,24 @@ func TestDNSSECImportAndExportAllFormats(t *testing.T) {
 		body:    object{"private_key": rsaPEM, "algorithm": 8},
 	}).want(201, "")
 
-	// Export gating: outsider -> 404 (before 403/reauth); session without reauth -> 403 reauth_required;
-	// token with manage_keys only -> 403 forbidden.
+	// Export gating: outsider -> 404 (before 403/reauth); token with manage_keys only -> 403 forbidden.
+	// Default KeyPolicy (RequireReauthForDownload=false): web session exports WITHOUT reauth.
 	x.do(call{
 		method:  post,
 		path:    "/zones/example.com/dnssec/keys/" + keyID + "/export",
 		session: outsider,
 		body:    object{"format": "pkcs8_pem"},
 	}).want(404, "not_found")
+	x.do(call{
+		method:  post,
+		path:    "/zones/example.com/dnssec/keys/" + keyID + "/export",
+		session: admin,
+		body:    object{"format": "pkcs8_pem"},
+	}).want(200, "")
+	// Hardened KeyPolicy (RequireReauthForDownload=true): web session without reauth -> 403 reauth_required.
+	hardened := auth.DefaultKeyPolicy()
+	hardened.RequireReauthForDownload = true
+	x.Auth.SetKeyPolicy(hardened)
 	x.do(call{
 		method:  post,
 		path:    "/zones/example.com/dnssec/keys/" + keyID + "/export",

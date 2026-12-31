@@ -651,7 +651,7 @@ func (m *Manager) SetZonePermission(ctx context.Context, c *Caller, name string,
 		Role:         parsed.Role,
 		ViewsMode:    parsed.ViewsMode,
 		Views:        parsed.Views,
-		Capabilities: encodeScopedCapabilities(parsed.Capabilities),
+		Capabilities: encodeScopedCapabilities(parsed.Role, parsed.Capabilities),
 		RecordRules:  encodeRules(parsed.RecordRules),
 	}
 	encoded, err := json.Marshal(payload)
@@ -1693,6 +1693,9 @@ func (c *Caller) CheckTenantZoneCertificateQuota(ctx context.Context, zone dns.N
 	if g.session && g.account.MustChangePassword {
 		return ErrPasswordChange
 	}
+	if currentTenantCerts < 0 {
+		return field("quotas", ErrQuota)
+	}
 	if g.isGlobalAdmin() || g.store == nil {
 		return nil
 	}
@@ -1704,7 +1707,7 @@ func (c *Caller) CheckTenantZoneCertificateQuota(ctx context.Context, zone dns.N
 	if t == nil || t.Quotas.MaxZoneCertificates <= 0 {
 		return nil
 	}
-	if currentTenantCerts+1 > t.Quotas.MaxZoneCertificates {
+	if currentTenantCerts >= t.Quotas.MaxZoneCertificates {
 		return ErrQuotaExceeded
 	}
 	return nil
