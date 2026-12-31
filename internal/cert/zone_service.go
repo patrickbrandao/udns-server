@@ -1,0 +1,2185 @@
+package cert
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/config"
+	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/store"
+)
+
+// Domain sentinel errors returned by ZoneCertService.
+// None of them ever expose private key material or passphrases.
+var (
+	ErrZoneNotFound             = errors.New("cert: zone not found")
+	ErrZoneNotEligible          = errors.New("cert: zone is not eligible for certificates (must be an active direct primary zone)")
+	ErrManagedKeyNotFound       = errors.New("cert: managed key not found")
+	ErrManagedKeyExists         = errors.New("cert: managed key already exists")
+	ErrManagedKeyInUse          = errors.New("cert: managed key is bound to an active certificate")
+	ErrZoneCertNotFound         = errors.New("cert: zone certificate not found")
+	ErrZoneCertExists           = errors.New("cert: zone certificate already exists")
+	ErrZoneCertVersionNotFound  = errors.New("cert: zone certificate version not found")
+	ErrSANOutsideZone           = errors.New("cert: SAN does not belong to zone")
+	ErrInvalidSAN               = errors.New("cert: invalid SAN DNS name")
+	ErrSANLimitExceeded         = errors.New("cert: certificate exceeds max_sans_per_cert")
+	ErrZoneCertLimitExceeded    = errors.New("cert: zone exceeds max_certs_per_zone")
+	ErrTenantCertQuotaExceeded  = errors.New("cert: tenant exceeds max_zone_certificates quota")
+	ErrPrivateKeyMissing        = errors.New("cert: private key material has not arrived on this node yet")
+	ErrInvalidFileName          = errors.New("cert: unknown certificate artifact file name")
+	ErrCertificateNoMatchingKey = errors.New("cert: no managed key matches the uploaded certificate's public key")
+	ErrPassphraseTooShort       = errors.New("cert: export passphrase must be at least 12 bytes")
+	ErrInvalidProfile           = errors.New("cert: unknown ACME profile")
+)
+
+const (
+	minExportPassphraseLen = 12
+	maxManagedCertChainLen = 16
+)
+
+// EditActor identifies the actor and source recorded in store commits.
+// When Source is empty, commits use store.SourceServer with empty Author.
+type EditActor struct {
+	Author string
+	Source store.Source
+}
+
+func (a EditActor) normalized() (string, store.Source) {
+	if a.Source == "" || a.Source == store.SourceServer {
+		return "", store.SourceServer
+	}
+	return a.Author, a.Source
+}
+
+// ZoneCertServiceConfig configures ZoneCertService.
+type ZoneCertServiceConfig struct {
+	Store                 *store.Store
+	Config                func() config.ZoneCertificatesConfig
+	AllowRSA16384Generate func() bool
+	Now                   func() time.Time
+}
+
+// ZoneCertService implements domain operations over ManagedKey and ZoneCertificate items
+// backed by *store.Store and the classical+PQC asymmetric suite (specs/025 §§1-3, §7).
+type ZoneCertService struct {
+	store                 *store.Store
+	configFn              func() config.ZoneCertificatesConfig
+	allowRSA16384Generate func() bool
+	nowFn                 func() time.Time
+}
+
+// NewZoneCertService constructs a ZoneCertService.
+func NewZoneCertService(cfg ZoneCertServiceConfig) (*ZoneCertService, error) {
+	if cfg.Store == nil {
+		return nil, errors.New("cert: ZoneCertService requires a non-nil store")
+	}
+	return &ZoneCertService{
+		store:                 cfg.Store,
+		configFn:              cfg.Config,
+		allowRSA16384Generate: cfg.AllowRSA16384Generate,
+		nowFn:                 cfg.Now,
+	}, nil
+}
+
+func (s *ZoneCertService) now() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (s *ZoneCertService) cfg() config.ZoneCertificatesConfig {
+	if s.configFn != nil {
+		return s.configFn()
+	}
+	return config.ZoneCertificatesConfig{
+		DefaultProfile:         config.DefaultZoneCertProfile,
+		DefaultIncludeApex:     true,
+		DefaultIncludeWildcard: true,
+		DefaultKeyAlgorithm:    "auto",
+		RenewBeforeFraction:    config.DefaultZoneCertRenewBeforeFraction,
+		MaxSANsPerCert:         config.DefaultZoneCertMaxSANsPerCert,
+		MaxCertsPerZone:        config.DefaultZoneCertMaxCertsPerZone,
+		RequireQuorum:          true,
+	}
+}
+
+func (s *ZoneCertService) allowRSA16384() bool {
+	if s.allowRSA16384Generate != nil {
+		return s.allowRSA16384Generate()
+	}
+	return false
+}
+
+// --- Hashes & Artifact Formatting ---
+
+// ComputeZoneCertHashes calculates all six SHA-256 digests for a certificate bundle
+// (private_key, public_key, certificate, intermediate, fullchain, and canonical bundle_sha256).
+func ComputeZoneCertHashes(privPEM, pubPEM, certPEM, chainPEM, fullchainPEM []byte) store.ZoneCertHashes {
+	hashHex := func(b []byte) string {
+		sum := sha256.Sum256(b)
+		return hex.EncodeToString(sum[:])
+	}
+	h := store.ZoneCertHashes{
+		PublicKeySHA256:    hashHex(pubPEM),
+		CertificateSHA256:  hashHex(certPEM),
+		IntermediateSHA256: hashHex(chainPEM),
+		FullchainSHA256:    hashHex(fullchainPEM),
+	}
+	if len(privPEM) > 0 {
+		h.PrivateKeySHA256 = hashHex(privPEM)
+	}
+	sums := FormatSHA256SUMS(h)
+	h.BundleSHA256 = hashHex([]byte(sums))
+	return h
+}
+
+// FormatSHA256SUMS formats the standard sha256sum manifest for a certificate bundle's artifacts
+// in canonical deterministic filename order.
+func FormatSHA256SUMS(h store.ZoneCertHashes) string {
+	var b strings.Builder
+	writeLine := func(digest, name string) {
+		if digest == "" {
+			return
+		}
+		b.WriteString(digest)
+		b.WriteString("  ")
+		b.WriteString(name)
+		b.WriteByte('\n')
+	}
+	writeLine(h.CertificateSHA256, "cert.pem")
+	writeLine(h.IntermediateSHA256, "chain.pem")
+	writeLine(h.FullchainSHA256, "fullchain.pem")
+	writeLine(h.PrivateKeySHA256, "privkey.pem")
+	writeLine(h.PublicKeySHA256, "pubkey.pem")
+	return b.String()
+}
+
+// FormatETag formats a strong HTTP ETag from bundleSHA256.
+func FormatETag(bundleSHA256 string) string {
+	if bundleSHA256 == "" {
+		return ""
+	}
+	return `"` + bundleSHA256 + `"`
+}
+
+// --- Zone Eligibility & SAN Validation ---
+
+// IsReverseZone reports whether zone is a reverse DNS zone (in-addr.arpa or ip6.arpa).
+func IsReverseZone(zone dns.Name) bool {
+	if zone.IsRoot() {
+		return false
+	}
+	s := strings.ToLower(strings.TrimSuffix(zone.String(), "."))
+	return s == "in-addr.arpa" || strings.HasSuffix(s, ".in-addr.arpa") ||
+		s == "ip6.arpa" || strings.HasSuffix(s, ".ip6.arpa")
+}
+
+// CheckZoneEligible verifies that zone exists and is an active, direct (non-reverse) primary zone.
+func (s *ZoneCertService) CheckZoneEligible(zone dns.Name) (store.ZoneInfo, error) {
+	if zone.IsRoot() {
+		return store.ZoneInfo{}, ErrZoneNotEligible
+	}
+	info, ok := s.store.ZoneInfo(store.ZoneKey(zone))
+	if !ok {
+		return store.ZoneInfo{}, ErrZoneNotFound
+	}
+	if store.NormalizeZoneKind(info.Kind) != store.ZoneKindPrimary || info.Disabled || IsReverseZone(zone) {
+		return info, ErrZoneNotEligible
+	}
+	return info, nil
+}
+
+// ValidateSANForZone validates and normalizes a DNS SAN (FQDN or single-label wildcard
+// such as "*.example.com") and verifies that it belongs to zone.
+func ValidateSANForZone(zone dns.Name, raw string) (string, error) {
+	if zone.IsRoot() {
+		return "", ErrZoneNotEligible
+	}
+	if raw != strings.TrimSpace(raw) {
+		return "", fmt.Errorf("%w: leading or trailing whitespace", ErrInvalidSAN)
+	}
+	s := strings.ToLower(strings.TrimSuffix(raw, "."))
+	if s == "" || len(s) > 253 {
+		return "", ErrInvalidSAN
+	}
+	isWildcard := false
+	base := s
+	if strings.HasPrefix(s, "*.") {
+		isWildcard = true
+		base = s[2:]
+	}
+	if base == "" || strings.Contains(base, "*") {
+		return "", fmt.Errorf("%w: invalid wildcard syntax", ErrInvalidSAN)
+	}
+	if _, err := netip.ParseAddr(base); err == nil {
+		return "", fmt.Errorf("%w: IP addresses are not valid DNS SANs", ErrInvalidSAN)
+	}
+	labels := strings.Split(base, ".")
+	if len(labels) < 2 {
+		return "", fmt.Errorf("%w: must be a fully qualified domain name", ErrInvalidSAN)
+	}
+	for _, lbl := range labels {
+		if len(lbl) == 0 || len(lbl) > 63 {
+			return "", fmt.Errorf("%w: invalid label length", ErrInvalidSAN)
+		}
+		if lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return "", fmt.Errorf("%w: label must not start or end with hyphen", ErrInvalidSAN)
+		}
+		for i := range len(lbl) {
+			c := lbl[i]
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_' {
+				return "", fmt.Errorf("%w: invalid character in label", ErrInvalidSAN)
+			}
+		}
+	}
+
+	baseName, err := dns.ParseName(base + ".")
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrInvalidSAN, err)
+	}
+	if !baseName.Lower().IsSubdomainOf(zone.Lower()) {
+		return "", fmt.Errorf("%w: %q is outside %s", ErrSANOutsideZone, s, zone.Lower())
+	}
+	if isWildcard {
+		return "*." + base, nil
+	}
+	return base, nil
+}
+
+// ComputeDesiredSANs builds the validated, deduplicated SAN list for a ZoneCertificateData.
+func ComputeDesiredSANs(zone dns.Name, data store.ZoneCertificateData, maxSANs int) ([]string, error) {
+	if maxSANs <= 0 {
+		maxSANs = config.DefaultZoneCertMaxSANsPerCert
+	}
+	zoneFQDN := strings.ToLower(strings.TrimSuffix(zone.Lower().String(), "."))
+	var out []string
+	add := func(raw string) error {
+		norm, err := ValidateSANForZone(zone, raw)
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(out, norm) {
+			out = append(out, norm)
+		}
+		return nil
+	}
+
+	if data.Scope == store.ZoneCertScopeRecord {
+		if strings.TrimSpace(data.RecordName) == "" {
+			return nil, fmt.Errorf("%w: record_name is required for record-scoped certificates", ErrInvalidSAN)
+		}
+		if err := add(data.RecordName); err != nil {
+			return nil, err
+		}
+	} else {
+		if data.EffectiveIncludeApex() {
+			if err := add(zoneFQDN); err != nil {
+				return nil, err
+			}
+		}
+		if data.EffectiveIncludeWildcard() {
+			if err := add("*." + zoneFQDN); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for _, extra := range data.ExtraSANs {
+		if strings.TrimSpace(extra) == "" {
+			continue
+		}
+		if err := add(extra); err != nil {
+			return nil, err
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%w: certificate must include at least one SAN", ErrInvalidSAN)
+	}
+	if len(out) > maxSANs {
+		return nil, fmt.Errorf("%w: requested %d SANs (max %d)", ErrSANLimitExceeded, len(out), maxSANs)
+	}
+	return out, nil
+}
+
+// --- ManagedKey CRUD ---
+
+// CreateManagedKeyRequest configures ZoneCertService.CreateManagedKey.
+type CreateManagedKeyRequest struct {
+	Zone          dns.Name // empty for global key
+	KeyID         string
+	Algorithm     string // e.g. "ecdsa-p384", "rsa-4096", "ml-dsa-65", "auto"
+	Usage         string // e.g. "tls" (default), "pqc", "general"
+	Description   string
+	RotateOnRenew bool
+	OwnerRecord   string
+	Actor         EditActor
+}
+
+// ImportManagedKeyRequest configures ZoneCertService.ImportManagedKey.
+type ImportManagedKeyRequest struct {
+	Zone          dns.Name // empty for global key
+	KeyID         string
+	PrivateKeyPEM []byte
+	Passphrase    []byte
+	Usage         string
+	Description   string
+	RotateOnRenew bool
+	OwnerRecord   string
+	Actor         EditActor
+}
+
+// RotateManagedKeyRequest configures ZoneCertService.RotateManagedKey.
+type RotateManagedKeyRequest struct {
+	// Algorithm selects the algorithm for generating vN+1 (defaults to the key's current algorithm).
+	// Ignored when PrivateKeyPEM is provided.
+	Algorithm string
+	// PrivateKeyPEM optionally imports an existing private key as vN+1 instead of generating one.
+	PrivateKeyPEM []byte
+	Passphrase    []byte
+	// Reason is recorded in audit/version metadata (e.g. "manual", "keyCompromise").
+	Reason string
+	// MarkPreviousCompromised marks the previous official version as "compromised" instead of "retired".
+	MarkPreviousCompromised bool
+	Actor                   EditActor
+}
+
+// ManagedKeyPolicyPatch updates mutable policy fields of an existing ManagedKey.
+type ManagedKeyPolicyPatch struct {
+	RotateOnRenew *bool
+	Algorithm     *string
+	Description   *string
+	Actor         EditActor
+}
+
+// GenerateManagedKeyCSRRequest configures ZoneCertService.GenerateManagedKeyCSR.
+type GenerateManagedKeyCSRRequest struct {
+	CommonName     string
+	SANs           []string
+	EmailAddresses []string
+}
+
+func (s *ZoneCertService) resolveAlgorithmForKey(raw string, profilePQC bool) (AsymmetricAlgorithm, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "auto") {
+		def := strings.TrimSpace(s.cfg().DefaultKeyAlgorithm)
+		if def != "" && !strings.EqualFold(def, "auto") {
+			return NormalizeAlgorithmName(def)
+		}
+		return ResolveAutoLeafAlgorithm(profilePQC), nil
+	}
+	return NormalizeAlgorithmName(trimmed)
+}
+
+func (s *ZoneCertService) validateKeyZoneExists(zone dns.Name) error {
+	if zone.IsRoot() {
+		return nil // global key
+	}
+	if _, ok := s.store.ZoneInfo(store.ZoneKey(zone)); !ok {
+		return ErrZoneNotFound
+	}
+	return nil
+}
+
+func keyStoragePQCFormat(k *AsymmetricKey) PQCKeyFormat {
+	if k == nil {
+		return PQCFormatSeed
+	}
+	switch k.info.Family {
+	case "ml-dsa":
+		if len(k.mldsaSeed) == 0 {
+			return PQCFormatExpanded
+		}
+		return PQCFormatSeed
+	case "ml-kem":
+		if len(k.mlkemSeed) == 0 {
+			return PQCFormatExpanded
+		}
+		return PQCFormatSeed
+	default:
+		return ""
+	}
+}
+
+func buildManagedKeyVersionPayloads(
+	keyID string,
+	version uint64,
+	key *AsymmetricKey,
+	status store.ManagedKeyVersionStatus,
+	imported bool,
+	reason string,
+	now time.Time,
+) (store.ManagedKeyVersionData, store.ManagedKeyVersionPrivate, error) {
+	pqcFmt := keyStoragePQCFormat(key)
+	pkcs8DER, err := marshalPrivateKeyPKCS8DER(key, pqcFmt)
+	if err != nil {
+		return store.ManagedKeyVersionData{}, store.ManagedKeyVersionPrivate{}, err
+	}
+	pkcs8PEM, err := MarshalPrivateKeyPEM(key, ExportKeyOptions{PQCFormat: pqcFmt})
+	if err != nil {
+		clear(pkcs8DER)
+		return store.ManagedKeyVersionData{}, store.ManagedKeyVersionPrivate{}, err
+	}
+	pubPEM, err := MarshalPublicKeyPEM(key)
+	if err != nil {
+		clear(pkcs8DER)
+		clear(pkcs8PEM)
+		return store.ManagedKeyVersionData{}, store.ManagedKeyVersionPrivate{}, err
+	}
+
+	privSum := sha256.Sum256(pkcs8PEM)
+	pubSum := sha256.Sum256(pubPEM)
+	ts := now.UTC()
+	data := store.ManagedKeyVersionData{
+		KeyID:            keyID,
+		Version:          version,
+		Algorithm:        string(key.Algorithm),
+		KeyBits:          key.info.KeyBits,
+		Status:           status,
+		PublicKeyPEM:     string(pubPEM),
+		PublicKeySHA256:  hex.EncodeToString(pubSum[:]),
+		PrivateKeySHA256: hex.EncodeToString(privSum[:]),
+		Imported:         imported,
+		RotationReason:   reason,
+		CreatedAt:        &ts,
+	}
+	if status == store.ManagedKeyStatusActive {
+		data.ActivatedAt = &ts
+	}
+	priv := store.ManagedKeyVersionPrivate{
+		PKCS8DER:  pkcs8DER,
+		PKCS8PEM:  pkcs8PEM,
+		PQCFormat: string(pqcFmt),
+	}
+	return data, priv, nil
+}
+
+// CreateManagedKey generates a new classical or PQC asymmetric key pair and persists
+// KindManagedKey + KindManagedKeyVersion v1 (encrypted) in a single atomic SQLite commit.
+func (s *ZoneCertService) CreateManagedKey(ctx context.Context, req CreateManagedKeyRequest) (store.ManagedKeyRecord, store.ManagedKeyVersionRecord, error) {
+	zone := req.Zone.Lower()
+	if err := s.validateKeyZoneExists(zone); err != nil {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+	}
+	if !store.ValidManagedKeyID(req.KeyID) {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, fmt.Errorf("cert: invalid key_id %q: %w", req.KeyID, store.ErrInvalidInput)
+	}
+	if _, err := s.store.GetManagedKey(ctx, zone, req.KeyID); err == nil {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, ErrManagedKeyExists
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+	}
+
+	alg, err := s.resolveAlgorithmForKey(req.Algorithm, false)
+	if err != nil {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+	}
+	key, err := GenerateAsymmetricKey(alg, GenerateKeyOptions{AllowRSA16384Generate: s.allowRSA16384()})
+	if err != nil {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+	}
+	defer key.Clear()
+
+	return s.commitNewManagedKey(ctx, zone, req.KeyID, key, req.Usage, req.Description, req.RotateOnRenew, req.OwnerRecord, false, req.Actor)
+}
+
+// ImportManagedKey imports an existing private key (PKCS#8 plaintext/encrypted, PKCS#1,
+// SEC1, BIND v1.3, PQC seed/expanded/both) and persists KindManagedKey + v1 atomically.
+func (s *ZoneCertService) ImportManagedKey(ctx context.Context, req ImportManagedKeyRequest) (store.ManagedKeyRecord, store.ManagedKeyVersionRecord, error) {
+	zone := req.Zone.Lower()
+	if err := s.validateKeyZoneExists(zone); err != nil {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+	}
+	if !store.ValidManagedKeyID(req.KeyID) {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, fmt.Errorf("cert: invalid key_id %q: %w", req.KeyID, store.ErrInvalidInput)
+	}
+	if _, err := s.store.GetManagedKey(ctx, zone, req.KeyID); err == nil {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, ErrManagedKeyExists
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+	}
+
+	key, err := ParseAsymmetricPrivateKey(req.PrivateKeyPEM, req.Passphrase)
+	if err != nil {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+	}
+	defer key.Clear()
+
+	return s.commitNewManagedKey(ctx, zone, req.KeyID, key, req.Usage, req.Description, req.RotateOnRenew, req.OwnerRecord, true, req.Actor)
+}
+
+func (s *ZoneCertService) commitNewManagedKey(
+	ctx context.Context,
+	zone dns.Name,
+	keyID string,
+	key *AsymmetricKey,
+	usage, description string,
+	rotateOnRenew bool,
+	ownerRecord string,
+	imported bool,
+	actor EditActor,
+) (store.ManagedKeyRecord, store.ManagedKeyVersionRecord, error) {
+	now := s.now()
+	if strings.TrimSpace(usage) == "" {
+		usage = "tls"
+	}
+	verData, verPriv, err := buildManagedKeyVersionPayloads(keyID, 1, key, store.ManagedKeyStatusActive, imported, "initial", now)
+	if err != nil {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+	}
+	defer verPriv.Clear()
+
+	mkData := store.ManagedKeyData{
+		Algorithm:      string(key.Algorithm),
+		KeyBits:        key.info.KeyBits,
+		Usage:          usage,
+		Description:    strings.TrimSpace(description),
+		CurrentVersion: 1,
+		NextVersion:    2,
+		RotateOnRenew:  rotateOnRenew,
+		OwnerRecord:    strings.ToLower(strings.TrimSuffix(strings.TrimSpace(ownerRecord), ".")),
+		CreatedAt:      &now,
+		UpdatedAt:      &now,
+	}
+
+	mkItem, err := store.ManagedKeyEditItem(zone, keyID, mkData, store.Version{})
+	if err != nil {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+	}
+	verItem, err := store.ManagedKeyVersionEditItem(zone, keyID, 1, verData, &verPriv, store.Version{})
+	if err != nil {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+	}
+	defer clear(verItem.Private.Reveal())
+
+	author, source := actor.normalized()
+	if _, err := s.store.Commit(ctx, store.Edit{
+		Author: author,
+		Source: source,
+		Items:  []store.EditItem{mkItem, verItem},
+	}); err != nil {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+	}
+
+	mkRec, err := s.store.GetManagedKey(ctx, zone, keyID)
+	if err != nil {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+	}
+	verRec, err := s.store.GetManagedKeyVersion(ctx, zone, keyID, 1)
+	if err != nil {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+	}
+	return mkRec, verRec, nil
+}
+
+// RotateManagedKey generates (or imports) version vN+1 of an existing ManagedKey,
+// promotes it to official (active), and retires the previous version atomically.
+func (s *ZoneCertService) RotateManagedKey(ctx context.Context, zone dns.Name, keyID string, req RotateManagedKeyRequest) (store.ManagedKeyRecord, store.ManagedKeyVersionRecord, error) {
+	zone = zone.Lower()
+	mkRec, err := s.store.GetManagedKey(ctx, zone, keyID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, ErrManagedKeyNotFound
+		}
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+	}
+
+	var (
+		newKey   *AsymmetricKey
+		imported bool
+	)
+	if len(bytes.TrimSpace(req.PrivateKeyPEM)) > 0 {
+		newKey, err = ParseAsymmetricPrivateKey(req.PrivateKeyPEM, req.Passphrase)
+		if err != nil {
+			return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+		}
+		imported = true
+	} else {
+		algName := strings.TrimSpace(req.Algorithm)
+		if algName == "" {
+			algName = mkRec.Data.Algorithm
+		}
+		alg, err := s.resolveAlgorithmForKey(algName, false)
+		if err != nil {
+			return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+		}
+		newKey, err = GenerateAsymmetricKey(alg, GenerateKeyOptions{AllowRSA16384Generate: s.allowRSA16384()})
+		if err != nil {
+			return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+		}
+	}
+	defer newKey.Clear()
+
+	now := s.now()
+	nextVer := mkRec.Data.NextVersion
+	if nextVer <= mkRec.Data.CurrentVersion {
+		nextVer = mkRec.Data.CurrentVersion + 1
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		reason = "manual"
+	}
+
+	verData, verPriv, err := buildManagedKeyVersionPayloads(keyID, nextVer, newKey, store.ManagedKeyStatusActive, imported, reason, now)
+	if err != nil {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+	}
+	defer verPriv.Clear()
+
+	var items []store.EditItem
+	// Retire or mark compromised the previous official version if present.
+	if mkRec.Data.CurrentVersion > 0 {
+		if prevVer, err := s.store.GetManagedKeyVersion(ctx, zone, keyID, mkRec.Data.CurrentVersion); err == nil {
+			prevData := prevVer.Data
+			if req.MarkPreviousCompromised {
+				prevData.Status = store.ManagedKeyStatusCompromised
+				prevData.CompromisedAt = &now
+			} else if prevData.Status == store.ManagedKeyStatusActive {
+				prevData.Status = store.ManagedKeyStatusRetired
+				prevData.ReplacedAt = &now
+			}
+			prevItem, err := store.ManagedKeyVersionEditItem(zone, keyID, prevVer.KeyVersion, prevData, nil, prevVer.Version)
+			if err != nil {
+				return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+			}
+			items = append(items, prevItem)
+		}
+	}
+
+	newVerItem, err := store.ManagedKeyVersionEditItem(zone, keyID, nextVer, verData, &verPriv, store.Version{})
+	if err != nil {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+	}
+	defer clear(newVerItem.Private.Reveal())
+
+	mkData := mkRec.Data
+	mkData.Algorithm = string(newKey.Algorithm)
+	mkData.KeyBits = newKey.info.KeyBits
+	mkData.CurrentVersion = nextVer
+	mkData.NextVersion = nextVer + 1
+	mkData.UpdatedAt = &now
+	mkData.LastRotatedAt = &now
+	mkData.LastRotationReason = reason
+
+	mkItem, err := store.ManagedKeyEditItem(zone, keyID, mkData, mkRec.Version)
+	if err != nil {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+	}
+	items = append(items, newVerItem, mkItem)
+
+	author, source := req.Actor.normalized()
+	if _, err := s.store.Commit(ctx, store.Edit{
+		Author: author,
+		Source: source,
+		Items:  items,
+	}); err != nil {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+	}
+
+	updatedKey, err := s.store.GetManagedKey(ctx, zone, keyID)
+	if err != nil {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+	}
+	updatedVer, err := s.store.GetManagedKeyVersion(ctx, zone, keyID, nextVer)
+	if err != nil {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+	}
+	return updatedKey, updatedVer, nil
+}
+
+// UpdateManagedKeyPolicy updates rotate_on_renew, default next-rotation algorithm, and/or description.
+func (s *ZoneCertService) UpdateManagedKeyPolicy(ctx context.Context, zone dns.Name, keyID string, patch ManagedKeyPolicyPatch) (store.ManagedKeyRecord, error) {
+	zone = zone.Lower()
+	mkRec, err := s.store.GetManagedKey(ctx, zone, keyID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.ManagedKeyRecord{}, ErrManagedKeyNotFound
+		}
+		return store.ManagedKeyRecord{}, err
+	}
+	data := mkRec.Data
+	if patch.RotateOnRenew != nil {
+		data.RotateOnRenew = *patch.RotateOnRenew
+	}
+	if patch.Algorithm != nil {
+		alg, err := s.resolveAlgorithmForKey(*patch.Algorithm, false)
+		if err != nil {
+			return store.ManagedKeyRecord{}, err
+		}
+		info, _ := LookupAlgorithm(alg)
+		data.Algorithm = string(alg)
+		data.KeyBits = info.KeyBits
+	}
+	if patch.Description != nil {
+		data.Description = strings.TrimSpace(*patch.Description)
+	}
+	now := s.now()
+	data.UpdatedAt = &now
+
+	item, err := store.ManagedKeyEditItem(zone, keyID, data, mkRec.Version)
+	if err != nil {
+		return store.ManagedKeyRecord{}, err
+	}
+	author, source := patch.Actor.normalized()
+	if _, err := s.store.Commit(ctx, store.Edit{
+		Author: author,
+		Source: source,
+		Items:  []store.EditItem{item},
+	}); err != nil {
+		return store.ManagedKeyRecord{}, err
+	}
+	return s.store.GetManagedKey(ctx, zone, keyID)
+}
+
+func (s *ZoneCertService) loadManagedKeyAsymmetric(ctx context.Context, zone dns.Name, keyID string, version uint64) (*AsymmetricKey, store.ManagedKeyVersionRecord, error) {
+	zone = zone.Lower()
+	if version == 0 {
+		mkRec, err := s.store.GetManagedKey(ctx, zone, keyID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, store.ManagedKeyVersionRecord{}, ErrManagedKeyNotFound
+			}
+			return nil, store.ManagedKeyVersionRecord{}, err
+		}
+		version = mkRec.Data.CurrentVersion
+	}
+	verRec, err := s.store.GetManagedKeyVersion(ctx, zone, keyID, version)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, store.ManagedKeyVersionRecord{}, ErrManagedKeyNotFound
+		}
+		return nil, store.ManagedKeyVersionRecord{}, err
+	}
+	if verRec.PrivateMissing {
+		return nil, verRec, ErrPrivateKeyMissing
+	}
+	priv, err := s.store.GetManagedKeyVersionPrivate(ctx, zone, keyID, version)
+	if err != nil {
+		if errors.Is(err, store.ErrPrivateMissing) {
+			return nil, verRec, ErrPrivateKeyMissing
+		}
+		return nil, verRec, err
+	}
+	defer priv.Clear()
+
+	var key *AsymmetricKey
+	switch {
+	case len(priv.PKCS8PEM) > 0:
+		key, err = ParseAsymmetricPrivateKey(priv.PKCS8PEM, nil)
+	case len(priv.PKCS8DER) > 0:
+		pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: priv.PKCS8DER})
+		defer clear(pemBytes)
+		key, err = ParseAsymmetricPrivateKey(pemBytes, nil)
+	default:
+		return nil, verRec, ErrInvalidKey
+	}
+	if err != nil {
+		return nil, verRec, err
+	}
+	return key, verRec, nil
+}
+
+// GenerateManagedKeyCSR signs a PKCS#10 CSR PEM using the specified ManagedKey version
+// (or the official current version when version == 0).
+func (s *ZoneCertService) GenerateManagedKeyCSR(ctx context.Context, zone dns.Name, keyID string, version uint64, req GenerateManagedKeyCSRRequest) ([]byte, error) {
+	cn, dnsNames, ipAddrs, _, err := normalizeCSRSubjectAndSANs(req.CommonName, req.SANs)
+	if err != nil {
+		return nil, err
+	}
+	key, _, err := s.loadManagedKeyAsymmetric(ctx, zone, keyID, version)
+	if err != nil {
+		return nil, err
+	}
+	defer key.Clear()
+
+	return CreateAsymmetricCSRPEM(key, CSRRequest{
+		Subject:        pkix.Name{CommonName: cn},
+		DNSNames:       dnsNames,
+		IPAddresses:    ipAddrs,
+		EmailAddresses: req.EmailAddresses,
+	})
+}
+
+// ExportManagedKeyPrivate exports the private key of (zone, keyID, version) in plaintext PKCS#8
+// PEM by default (seed-only for PQC), or encrypted PBES2 PKCS#8 PEM when opts.Encrypted or
+// opts.Passphrase is set (requiring passphrase >= 12 bytes). Callers should clear() the returned
+// slice after writing it out (D-0064).
+func (s *ZoneCertService) ExportManagedKeyPrivate(ctx context.Context, zone dns.Name, keyID string, version uint64, opts ExportKeyOptions) ([]byte, store.ManagedKeyVersionRecord, error) {
+	if opts.Encrypted || len(opts.Passphrase) > 0 {
+		if len(opts.Passphrase) < minExportPassphraseLen {
+			return nil, store.ManagedKeyVersionRecord{}, ErrPassphraseTooShort
+		}
+		opts.Encrypted = true
+	}
+	key, verRec, err := s.loadManagedKeyAsymmetric(ctx, zone, keyID, version)
+	if err != nil {
+		return nil, store.ManagedKeyVersionRecord{}, err
+	}
+	defer key.Clear()
+
+	if opts.PQCFormat == "" {
+		opts.PQCFormat = keyStoragePQCFormat(key)
+	}
+	out, err := MarshalPrivateKeyPEM(key, opts)
+	if err != nil {
+		return nil, verRec, err
+	}
+	return out, verRec, nil
+}
+
+// DeleteManagedKey deletes a ManagedKey and all its versions if and only if no active
+// certificate is currently bound to it.
+func (s *ZoneCertService) DeleteManagedKey(ctx context.Context, zone dns.Name, keyID string, actor EditActor) error {
+	zone = zone.Lower()
+	mkRec, err := s.store.GetManagedKey(ctx, zone, keyID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return ErrManagedKeyNotFound
+		}
+		return err
+	}
+
+	// Refuse deletion if any active certificate references this key.
+	var listZone *dns.Name
+	if !zone.IsRoot() {
+		z := zone
+		listZone = &z
+	}
+	certs, err := s.store.ListZoneCertificates(ctx, listZone)
+	if err != nil {
+		return err
+	}
+	for _, c := range certs {
+		if c.Data.KeyID != keyID {
+			continue
+		}
+		var keyBoundHere bool
+		if zone.IsRoot() {
+			keyBoundHere = c.Data.KeyIsGlobal
+		} else {
+			boundZone := c.Zone.Lower()
+			if c.Data.KeyZone != "" {
+				if parsed, perr := dns.ParseName(c.Data.KeyZone); perr == nil {
+					boundZone = parsed.Lower()
+				}
+			}
+			keyBoundHere = !c.Data.KeyIsGlobal && boundZone.Equal(zone)
+		}
+		if !keyBoundHere {
+			continue
+		}
+		isActive := c.Data.Enabled || (c.Data.Mode == store.ZoneCertModeManual && c.Data.CurrentVersion > 0 && c.Data.Status != store.ZoneCertStatusDisabled)
+		if isActive {
+			return fmt.Errorf("%w: certificate %s in zone %s uses key %q", ErrManagedKeyInUse, c.CertID, c.Zone, keyID)
+		}
+	}
+
+	versions, err := s.store.ListManagedKeyVersions(ctx, zone, keyID)
+	if err != nil {
+		return err
+	}
+	items := make([]store.EditItem, 0, len(versions)+1)
+	for _, v := range versions {
+		items = append(items, store.EditItem{Key: v.Key, Base: v.Version})
+	}
+	items = append(items, store.EditItem{Key: mkRec.Key, Base: mkRec.Version})
+
+	author, source := actor.normalized()
+	_, err = s.store.Commit(ctx, store.Edit{
+		Author: author,
+		Source: source,
+		Items:  items,
+	})
+	return err
+}
+
+// --- ZoneCertificate CRUD ---
+
+// ConfigureZoneCertRequest configures the primary ("default") or specified zone certificate.
+type ConfigureZoneCertRequest struct {
+	CertID          string // defaults to "default"
+	Enabled         bool
+	DNS01Enabled    *bool
+	Profile         string
+	ACMEProfile     string
+	IncludeApex     *bool
+	IncludeWildcard *bool
+	ExtraSANs       []string
+	KeyID           string
+	KeyIsGlobal     bool
+	KeyAlgorithm    string
+	RotateOnRenew   *bool
+	Actor           EditActor
+}
+
+// CreateRecordCertRequest creates a dedicated certificate scoped to one DNS record.
+type CreateRecordCertRequest struct {
+	CertID        string // optional; defaults to normalized record_name
+	RecordName    string // required (e.g. "mail.example.com")
+	Mode          store.ZoneCertMode
+	Enabled       bool
+	Profile       string
+	ACMEProfile   string
+	ExtraSANs     []string
+	KeyID         string
+	KeyIsGlobal   bool
+	KeyAlgorithm  string
+	RotateOnRenew *bool
+	Actor         EditActor
+}
+
+// UploadManualCertRequest uploads a manually obtained certificate chain (short or 1+ year).
+type UploadManualCertRequest struct {
+	CertPEM       []byte // leaf + optional intermediates
+	PrivateKeyPEM []byte // optional; if omitted, matches an existing key in vault
+	Passphrase    []byte
+	KeyID         string // optional target key_id (created or rotated if PrivateKeyPEM given)
+	KeyIsGlobal   bool
+	RecordName    string // optional if creating a new record-scoped manual cert
+	AllowExpired  bool
+	Actor         EditActor
+}
+
+// CertificateBundle holds all five PEM artifacts atomically bound to a single (key_id, key_version)
+// plus SHA-256 hashes, SHA256SUMS, and ETag. Call Clear() when done to zero PrivateKey (D-0064).
+type CertificateBundle struct {
+	Zone         string               `json:"zone"`
+	CertID       string               `json:"cert_id"`
+	CertVersion  uint64               `json:"cert_version"`
+	Mode         store.ZoneCertMode   `json:"mode"`
+	KeyID        string               `json:"key_id"`
+	KeyVersion   uint64               `json:"key_version"`
+	KeyAlgorithm string               `json:"key_algorithm"`
+	SANs         []string             `json:"sans"`
+	Issuer       string               `json:"issuer"`
+	Serial       string               `json:"serial"`
+	NotBefore    *time.Time           `json:"not_before,omitempty"`
+	NotAfter     *time.Time           `json:"not_after,omitempty"`
+	PrivateKey   string               `json:"private_key,omitempty"`
+	PublicKey    string               `json:"public_key"`
+	Certificate  string               `json:"certificate"`
+	Intermediate string               `json:"intermediate"`
+	Fullchain    string               `json:"fullchain"`
+	Hashes       store.ZoneCertHashes `json:"hashes"`
+	SHA256SUMS   string               `json:"sha256sums"`
+	ETag         string               `json:"etag"`
+}
+
+// CertificateFile represents one downloadable artifact file from GetCertificateFile.
+type CertificateFile struct {
+	FileName    string
+	ContentType string
+	Content     []byte
+	ETag        string
+	CertVersion uint64
+	KeyID       string
+	KeyVersion  uint64
+	IsPrivate   bool
+}
+
+// Clear zeroes Content when the file holds private key material (D-0064).
+func (f *CertificateFile) Clear() {
+	if f != nil && f.IsPrivate {
+		clear(f.Content)
+		f.Content = nil
+	}
+}
+
+func (s *ZoneCertService) checkCertQuotas(ctx context.Context, zone dns.Name, zoneInfo store.ZoneInfo) error {
+	cfg := s.cfg()
+	maxPerZone := cfg.MaxCertsPerZone
+	if maxPerZone <= 0 {
+		maxPerZone = config.DefaultZoneCertMaxCertsPerZone
+	}
+	count, err := s.store.CountZoneCertificates(ctx, zone, false)
+	if err != nil {
+		return err
+	}
+	if count >= maxPerZone {
+		return fmt.Errorf("%w: zone %s already has %d certificates (max %d)", ErrZoneCertLimitExceeded, zone, count, maxPerZone)
+	}
+	if zoneInfo.TenantID != "" {
+		maxTenant, err := s.tenantMaxZoneCertificates(ctx, zoneInfo.TenantID)
+		if err != nil {
+			return err
+		}
+		if maxTenant > 0 {
+			tCount, err := s.store.CountTenantZoneCertificates(ctx, zoneInfo.TenantID, true)
+			if err != nil {
+				return err
+			}
+			if tCount >= maxTenant {
+				return fmt.Errorf("%w: tenant %q has %d active certificates (max %d)", ErrTenantCertQuotaExceeded, zoneInfo.TenantID, tCount, maxTenant)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *ZoneCertService) tenantMaxZoneCertificates(ctx context.Context, tenantSlug string) (int, error) {
+	it, err := s.store.Item(ctx, store.TenantKey(tenantSlug))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	var payload struct {
+		Quotas struct {
+			MaxZoneCertificates int `json:"max_zone_certificates"`
+		} `json:"quotas"`
+	}
+	if err := json.Unmarshal(it.Value.Data, &payload); err != nil {
+		return 0, fmt.Errorf("cert: decode tenant %q quotas: %w", tenantSlug, err)
+	}
+	return payload.Quotas.MaxZoneCertificates, nil
+}
+
+func (s *ZoneCertService) resolveProfile(name string) (string, config.ZoneCertProfileConfig, bool) {
+	cfg := s.cfg()
+	pName := strings.TrimSpace(name)
+	if pName == "" {
+		pName = cfg.DefaultProfile
+	}
+	if pName == "" {
+		pName = config.DefaultZoneCertProfile
+	}
+	if cfg.Profiles != nil {
+		if p, ok := cfg.Profiles[pName]; ok {
+			return pName, p, true
+		}
+	}
+	return pName, config.ZoneCertProfileConfig{}, false
+}
+
+// ConfigureZoneCertificate creates or updates the zone's primary certificate (defaulting to
+// cert_id="default", SANs [zone, *.zone]), auto-creating the "default" ManagedKey in the same
+// atomic commit when no key_id is provided or when "default" does not yet exist.
+func (s *ZoneCertService) ConfigureZoneCertificate(ctx context.Context, zone dns.Name, req ConfigureZoneCertRequest) (store.ZoneCertificateRecord, error) {
+	zone = zone.Lower()
+	zoneInfo, err := s.CheckZoneEligible(zone)
+	if err != nil {
+		return store.ZoneCertificateRecord{}, err
+	}
+	certID := strings.TrimSpace(req.CertID)
+	if certID == "" {
+		certID = store.DefaultZoneCertID
+	}
+	if !store.ValidZoneCertID(certID) {
+		return store.ZoneCertificateRecord{}, fmt.Errorf("cert: invalid cert_id %q: %w", certID, store.ErrInvalidInput)
+	}
+
+	existing, existsErr := s.store.GetZoneCertificate(ctx, zone, certID)
+	isNew := errors.Is(existsErr, store.ErrNotFound)
+	if existsErr != nil && !isNew {
+		return store.ZoneCertificateRecord{}, existsErr
+	}
+	if isNew {
+		if err := s.checkCertQuotas(ctx, zone, zoneInfo); err != nil {
+			return store.ZoneCertificateRecord{}, err
+		}
+	}
+
+	cfg := s.cfg()
+	profileName, profileCfg, profileFound := s.resolveProfile(req.Profile)
+	if req.Enabled && len(cfg.Profiles) > 0 && !profileFound {
+		return store.ZoneCertificateRecord{}, fmt.Errorf("%w: %q", ErrInvalidProfile, profileName)
+	}
+
+	now := s.now()
+	var data store.ZoneCertificateData
+	var base store.Version
+	if isNew {
+		apex := cfg.DefaultIncludeApex
+		wild := cfg.DefaultIncludeWildcard
+		if !apex && !wild && req.IncludeApex == nil && req.IncludeWildcard == nil {
+			apex, wild = true, true
+		}
+		data = store.ZoneCertificateData{
+			CertID:          certID,
+			Scope:           store.ZoneCertScopeZone,
+			Mode:            store.ZoneCertModeACME,
+			IncludeApex:     &apex,
+			IncludeWildcard: &wild,
+			CreatedAt:       &now,
+		}
+	} else {
+		data = existing.Data
+		base = existing.Version
+	}
+
+	data.Enabled = req.Enabled
+	if req.Enabled {
+		data.Mode = store.ZoneCertModeACME
+	}
+	if req.DNS01Enabled != nil {
+		data.DNS01Enabled = *req.DNS01Enabled
+	} else if req.Enabled {
+		data.DNS01Enabled = true
+	}
+	data.Profile = profileName
+	if req.ACMEProfile != "" {
+		data.ACMEProfile = strings.TrimSpace(req.ACMEProfile)
+	}
+	if req.IncludeApex != nil {
+		b := *req.IncludeApex
+		data.IncludeApex = &b
+	}
+	if req.IncludeWildcard != nil {
+		b := *req.IncludeWildcard
+		data.IncludeWildcard = &b
+	}
+	if req.ExtraSANs != nil {
+		data.ExtraSANs = slices.Clone(req.ExtraSANs)
+	}
+	if req.RotateOnRenew != nil {
+		b := *req.RotateOnRenew
+		data.RotateOnRenew = &b
+	} else if isNew && cfg.DefaultRotateOnRenew {
+		b := true
+		data.RotateOnRenew = &b
+	}
+
+	sans, err := ComputeDesiredSANs(zone, data, cfg.MaxSANsPerCert)
+	if err != nil {
+		return store.ZoneCertificateRecord{}, err
+	}
+	data.SANs = sans
+
+	// Resolve or auto-create bound ManagedKey.
+	keyID := strings.TrimSpace(req.KeyID)
+	if keyID == "" {
+		if data.KeyID != "" {
+			keyID = data.KeyID
+		} else {
+			keyID = store.DefaultManagedKeyID
+		}
+	}
+	if !store.ValidManagedKeyID(keyID) {
+		return store.ZoneCertificateRecord{}, fmt.Errorf("cert: invalid key_id %q: %w", keyID, store.ErrInvalidInput)
+	}
+	keyZone := zone
+	if req.KeyIsGlobal {
+		keyZone = dns.Name{}
+	}
+
+	var items []store.EditItem
+	var privateSlicesToClear [][]byte
+	defer func() {
+		for _, b := range privateSlicesToClear {
+			clear(b)
+		}
+	}()
+
+	mkRec, mkErr := s.store.GetManagedKey(ctx, keyZone, keyID)
+	switch {
+	case errors.Is(mkErr, store.ErrNotFound):
+		if req.KeyIsGlobal {
+			return store.ZoneCertificateRecord{}, ErrManagedKeyNotFound
+		}
+		algHint := strings.TrimSpace(req.KeyAlgorithm)
+		if algHint == "" {
+			algHint = profileCfg.DefaultKeyAlgorithm
+		}
+		alg, err := s.resolveAlgorithmForKey(algHint, profileCfg.PQCLeafSupported)
+		if err != nil {
+			return store.ZoneCertificateRecord{}, err
+		}
+		genKey, err := GenerateAsymmetricKey(alg, GenerateKeyOptions{AllowRSA16384Generate: s.allowRSA16384()})
+		if err != nil {
+			return store.ZoneCertificateRecord{}, err
+		}
+		defer genKey.Clear()
+
+		verData, verPriv, err := buildManagedKeyVersionPayloads(keyID, 1, genKey, store.ManagedKeyStatusActive, false, "auto_default", now)
+		if err != nil {
+			return store.ZoneCertificateRecord{}, err
+		}
+		defer verPriv.Clear()
+
+		mkData := store.ManagedKeyData{
+			Algorithm:      string(genKey.Algorithm),
+			KeyBits:        genKey.info.KeyBits,
+			Usage:          "tls",
+			Description:    fmt.Sprintf("Managed key for %s (%s)", zone.String(), certID),
+			CurrentVersion: 1,
+			NextVersion:    2,
+			RotateOnRenew:  data.EffectiveRotateOnRenew(),
+			Bindings:       []string{certID},
+			CreatedAt:      &now,
+			UpdatedAt:      &now,
+		}
+		mkItem, err := store.ManagedKeyEditItem(keyZone, keyID, mkData, store.Version{})
+		if err != nil {
+			return store.ZoneCertificateRecord{}, err
+		}
+		verItem, err := store.ManagedKeyVersionEditItem(keyZone, keyID, 1, verData, &verPriv, store.Version{})
+		if err != nil {
+			return store.ZoneCertificateRecord{}, err
+		}
+		privateSlicesToClear = append(privateSlicesToClear, verItem.Private.Reveal())
+		items = append(items, mkItem, verItem)
+
+		data.KeyAlgorithm = string(genKey.Algorithm)
+		data.KeyVersion = 1
+	case mkErr != nil:
+		return store.ZoneCertificateRecord{}, mkErr
+	default:
+		data.KeyAlgorithm = mkRec.Data.Algorithm
+		if data.KeyVersion == 0 {
+			data.KeyVersion = mkRec.Data.CurrentVersion
+		}
+		if !slices.Contains(mkRec.Data.Bindings, certID) {
+			mkData := mkRec.Data
+			mkData.Bindings = append(slices.Clone(mkData.Bindings), certID)
+			mkData.UpdatedAt = &now
+			mkItem, err := store.ManagedKeyEditItem(keyZone, keyID, mkData, mkRec.Version)
+			if err != nil {
+				return store.ZoneCertificateRecord{}, err
+			}
+			items = append(items, mkItem)
+		}
+	}
+
+	data.KeyID = keyID
+	data.KeyIsGlobal = req.KeyIsGlobal
+	if !req.KeyIsGlobal {
+		data.KeyZone = zone.String()
+	} else {
+		data.KeyZone = ""
+	}
+	if req.KeyAlgorithm != "" {
+		alg, err := s.resolveAlgorithmForKey(req.KeyAlgorithm, profileCfg.PQCLeafSupported)
+		if err != nil {
+			return store.ZoneCertificateRecord{}, err
+		}
+		data.KeyAlgorithm = string(alg)
+	}
+
+	switch {
+	case !data.Enabled && data.CurrentVersion == 0:
+		data.Status = store.ZoneCertStatusDisabled
+	case !data.Enabled && data.Mode == store.ZoneCertModeACME:
+		data.Status = store.ZoneCertStatusDisabled
+	case data.CurrentVersion > 0 && data.Status == store.ZoneCertStatusActive:
+		// Keep active until next renewal.
+	case data.Enabled:
+		data.Status = store.ZoneCertStatusWaitingDelegation
+		data.NextAttemptAt = nil
+		data.LastError = ""
+		data.LastErrorCode = ""
+	}
+	data.UpdatedAt = &now
+
+	certItem, err := store.ZoneCertificateEditItem(zone, certID, data, base)
+	if err != nil {
+		return store.ZoneCertificateRecord{}, err
+	}
+	items = append(items, certItem)
+
+	author, source := req.Actor.normalized()
+	if _, err := s.store.Commit(ctx, store.Edit{
+		Author: author,
+		Source: source,
+		Items:  items,
+	}); err != nil {
+		return store.ZoneCertificateRecord{}, err
+	}
+	return s.store.GetZoneCertificate(ctx, zone, certID)
+}
+
+// CreateRecordCertificate creates a dedicated certificate scoped to one DNS record inside zone,
+// enforcing max_certs_per_zone and the tenant's max_zone_certificates quota.
+func (s *ZoneCertService) CreateRecordCertificate(ctx context.Context, zone dns.Name, req CreateRecordCertRequest) (store.ZoneCertificateRecord, error) {
+	zone = zone.Lower()
+	zoneInfo, err := s.CheckZoneEligible(zone)
+	if err != nil {
+		return store.ZoneCertificateRecord{}, err
+	}
+	recNorm, err := ValidateSANForZone(zone, req.RecordName)
+	if err != nil {
+		return store.ZoneCertificateRecord{}, err
+	}
+	if strings.HasPrefix(recNorm, "*.") {
+		return store.ZoneCertificateRecord{}, fmt.Errorf("%w: record-scoped certificate cannot target a wildcard", ErrInvalidSAN)
+	}
+
+	certID := strings.TrimSpace(req.CertID)
+	if certID == "" {
+		certID = recNorm
+	}
+	if !store.ValidZoneCertID(certID) {
+		return store.ZoneCertificateRecord{}, fmt.Errorf("cert: invalid cert_id %q: %w", certID, store.ErrInvalidInput)
+	}
+	if _, err := s.store.GetZoneCertificate(ctx, zone, certID); err == nil {
+		return store.ZoneCertificateRecord{}, ErrZoneCertExists
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return store.ZoneCertificateRecord{}, err
+	}
+	if err := s.checkCertQuotas(ctx, zone, zoneInfo); err != nil {
+		return store.ZoneCertificateRecord{}, err
+	}
+
+	cfg := s.cfg()
+	mode := req.Mode
+	if mode == "" {
+		mode = store.ZoneCertModeACME
+	}
+	if !mode.Valid() {
+		return store.ZoneCertificateRecord{}, fmt.Errorf("cert: invalid certificate mode %q", mode)
+	}
+
+	profileName, profileCfg, profileFound := s.resolveProfile(req.Profile)
+	if mode == store.ZoneCertModeACME && req.Enabled && len(cfg.Profiles) > 0 && !profileFound {
+		return store.ZoneCertificateRecord{}, fmt.Errorf("%w: %q", ErrInvalidProfile, profileName)
+	}
+
+	now := s.now()
+	data := store.ZoneCertificateData{
+		CertID:        certID,
+		Scope:         store.ZoneCertScopeRecord,
+		RecordName:    recNorm,
+		Mode:          mode,
+		Enabled:       req.Enabled,
+		Profile:       profileName,
+		ACMEProfile:   strings.TrimSpace(req.ACMEProfile),
+		ExtraSANs:     slices.Clone(req.ExtraSANs),
+		RotateOnRenew: req.RotateOnRenew,
+		CreatedAt:     &now,
+		UpdatedAt:     &now,
+	}
+	if data.RotateOnRenew == nil && cfg.DefaultRotateOnRenew {
+		b := true
+		data.RotateOnRenew = &b
+	}
+
+	sans, err := ComputeDesiredSANs(zone, data, cfg.MaxSANsPerCert)
+	if err != nil {
+		return store.ZoneCertificateRecord{}, err
+	}
+	data.SANs = sans
+
+	keyID := strings.TrimSpace(req.KeyID)
+	if keyID == "" {
+		keyID = makeManagedKeySlug(certID)
+	}
+	if !store.ValidManagedKeyID(keyID) {
+		return store.ZoneCertificateRecord{}, fmt.Errorf("cert: invalid key_id %q: %w", keyID, store.ErrInvalidInput)
+	}
+	keyZone := zone
+	if req.KeyIsGlobal {
+		keyZone = dns.Name{}
+	}
+
+	var items []store.EditItem
+	var privateSlicesToClear [][]byte
+	defer func() {
+		for _, b := range privateSlicesToClear {
+			clear(b)
+		}
+	}()
+
+	mkRec, mkErr := s.store.GetManagedKey(ctx, keyZone, keyID)
+	switch {
+	case errors.Is(mkErr, store.ErrNotFound):
+		if req.KeyIsGlobal {
+			return store.ZoneCertificateRecord{}, ErrManagedKeyNotFound
+		}
+		algHint := strings.TrimSpace(req.KeyAlgorithm)
+		if algHint == "" {
+			algHint = profileCfg.DefaultKeyAlgorithm
+		}
+		alg, err := s.resolveAlgorithmForKey(algHint, profileCfg.PQCLeafSupported)
+		if err != nil {
+			return store.ZoneCertificateRecord{}, err
+		}
+		genKey, err := GenerateAsymmetricKey(alg, GenerateKeyOptions{AllowRSA16384Generate: s.allowRSA16384()})
+		if err != nil {
+			return store.ZoneCertificateRecord{}, err
+		}
+		defer genKey.Clear()
+
+		verData, verPriv, err := buildManagedKeyVersionPayloads(keyID, 1, genKey, store.ManagedKeyStatusActive, false, "record_cert", now)
+		if err != nil {
+			return store.ZoneCertificateRecord{}, err
+		}
+		defer verPriv.Clear()
+
+		mkData := store.ManagedKeyData{
+			Algorithm:      string(genKey.Algorithm),
+			KeyBits:        genKey.info.KeyBits,
+			Usage:          "tls",
+			Description:    fmt.Sprintf("Managed key for record %s", recNorm),
+			CurrentVersion: 1,
+			NextVersion:    2,
+			RotateOnRenew:  data.EffectiveRotateOnRenew(),
+			Bindings:       []string{certID},
+			OwnerRecord:    recNorm,
+			CreatedAt:      &now,
+			UpdatedAt:      &now,
+		}
+		mkItem, err := store.ManagedKeyEditItem(keyZone, keyID, mkData, store.Version{})
+		if err != nil {
+			return store.ZoneCertificateRecord{}, err
+		}
+		verItem, err := store.ManagedKeyVersionEditItem(keyZone, keyID, 1, verData, &verPriv, store.Version{})
+		if err != nil {
+			return store.ZoneCertificateRecord{}, err
+		}
+		privateSlicesToClear = append(privateSlicesToClear, verItem.Private.Reveal())
+		items = append(items, mkItem, verItem)
+
+		data.KeyAlgorithm = string(genKey.Algorithm)
+		data.KeyVersion = 1
+	case mkErr != nil:
+		return store.ZoneCertificateRecord{}, mkErr
+	default:
+		data.KeyAlgorithm = mkRec.Data.Algorithm
+		data.KeyVersion = mkRec.Data.CurrentVersion
+		if !slices.Contains(mkRec.Data.Bindings, certID) {
+			mkData := mkRec.Data
+			mkData.Bindings = append(slices.Clone(mkData.Bindings), certID)
+			mkData.UpdatedAt = &now
+			mkItem, err := store.ManagedKeyEditItem(keyZone, keyID, mkData, mkRec.Version)
+			if err != nil {
+				return store.ZoneCertificateRecord{}, err
+			}
+			items = append(items, mkItem)
+		}
+	}
+
+	data.KeyID = keyID
+	data.KeyIsGlobal = req.KeyIsGlobal
+	if !req.KeyIsGlobal {
+		data.KeyZone = zone.String()
+	}
+	if data.Enabled && mode == store.ZoneCertModeACME {
+		data.Status = store.ZoneCertStatusWaitingDelegation
+	} else {
+		data.Status = store.ZoneCertStatusDisabled
+	}
+
+	certItem, err := store.ZoneCertificateEditItem(zone, certID, data, store.Version{})
+	if err != nil {
+		return store.ZoneCertificateRecord{}, err
+	}
+	items = append(items, certItem)
+
+	author, source := req.Actor.normalized()
+	if _, err := s.store.Commit(ctx, store.Edit{
+		Author: author,
+		Source: source,
+		Items:  items,
+	}); err != nil {
+		return store.ZoneCertificateRecord{}, err
+	}
+	return s.store.GetZoneCertificate(ctx, zone, certID)
+}
+
+func makeManagedKeySlug(certID string) string {
+	var b strings.Builder
+	for i := 0; i < len(certID) && b.Len() < 60; i++ {
+		c := certID[i]
+		switch {
+		case (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-':
+			b.WriteByte(c)
+		case c == '.':
+			b.WriteByte('-')
+		}
+	}
+	s := strings.Trim(b.String(), "-_")
+	if s == "" || !store.ValidManagedKeyID(s) {
+		sum := sha256.Sum256([]byte(certID))
+		return "key-" + hex.EncodeToString(sum[:8])
+	}
+	return s
+}
+
+// parsedZoneCertChain holds validated leaf + intermediate PEMs and metadata extracted
+// from an X.509 certificate chain (classical or PQC).
+type parsedZoneCertChain struct {
+	leaf         *x509.Certificate
+	leafSPKIDER  []byte
+	certPEM      []byte
+	chainPEM     []byte
+	fullchainPEM []byte
+	sans         []string
+	serialHex    string
+	ariCertID    string
+}
+
+func parseAndValidateZoneCertChain(pemBytes []byte, zone dns.Name, now time.Time, allowExpired bool) (parsedZoneCertChain, error) {
+	trimmed := bytes.TrimSpace(pemBytes)
+	if len(trimmed) == 0 {
+		return parsedZoneCertChain{}, fmt.Errorf("%w: certificate PEM is empty", ErrInvalidCertChain)
+	}
+	var blocks []*pem.Block
+	rest := trimmed
+	for len(bytes.TrimSpace(rest)) > 0 {
+		var blk *pem.Block
+		blk, rest = pem.Decode(rest)
+		if blk == nil {
+			return parsedZoneCertChain{}, fmt.Errorf("%w: malformed PEM block", ErrInvalidCertChain)
+		}
+		if blk.Type != "CERTIFICATE" {
+			return parsedZoneCertChain{}, fmt.Errorf("%w: unexpected PEM block type %q", ErrInvalidCertChain, blk.Type)
+		}
+		blocks = append(blocks, blk)
+		if len(blocks) > maxManagedCertChainLen {
+			return parsedZoneCertChain{}, fmt.Errorf("%w: certificate chain exceeds %d certificates", ErrInvalidCertChain, maxManagedCertChainLen)
+		}
+	}
+	if len(blocks) == 0 {
+		return parsedZoneCertChain{}, fmt.Errorf("%w: no CERTIFICATE blocks found", ErrInvalidCertChain)
+	}
+
+	certs := make([]*x509.Certificate, len(blocks))
+	for i, blk := range blocks {
+		c, err := x509.ParseCertificate(blk.Bytes)
+		if err != nil {
+			return parsedZoneCertChain{}, fmt.Errorf("%w: certificate %d: %w", ErrInvalidCertChain, i, err)
+		}
+		certs[i] = c
+	}
+
+	leaf := certs[0]
+	if !leaf.NotAfter.After(leaf.NotBefore) {
+		return parsedZoneCertChain{}, fmt.Errorf("%w: certificate validity window is invalid", ErrInvalidCertChain)
+	}
+	if !allowExpired && now.After(leaf.NotAfter) {
+		return parsedZoneCertChain{}, ErrCertificateExpired
+	}
+
+	leafSPKI, err := ExtractCertSPKIDER(leaf.Raw)
+	if err != nil {
+		return parsedZoneCertChain{}, fmt.Errorf("%w: %w", ErrInvalidCertChain, err)
+	}
+
+	// Validate SANs belong to zone.
+	rawSANs := slices.Clone(leaf.DNSNames)
+	if len(rawSANs) == 0 && leaf.Subject.CommonName != "" {
+		rawSANs = []string{leaf.Subject.CommonName}
+	}
+	var sans []string
+	for _, raw := range rawSANs {
+		norm, err := ValidateSANForZone(zone, raw)
+		if err != nil {
+			return parsedZoneCertChain{}, err
+		}
+		if !slices.Contains(sans, norm) {
+			sans = append(sans, norm)
+		}
+	}
+	if len(sans) == 0 {
+		return parsedZoneCertChain{}, fmt.Errorf("%w: leaf certificate has no DNS SANs", ErrInvalidCertChain)
+	}
+
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: blocks[0].Bytes})
+	var chainBuf bytes.Buffer
+	for _, blk := range blocks[1:] {
+		chainBuf.Write(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: blk.Bytes}))
+	}
+	chainPEM := chainBuf.Bytes()
+
+	var fullBuf bytes.Buffer
+	fullBuf.Write(certPEM)
+	fullBuf.Write(chainPEM)
+
+	ariID, _ := ComputeARICertID(leaf.Raw)
+
+	return parsedZoneCertChain{
+		leaf:         leaf,
+		leafSPKIDER:  leafSPKI,
+		certPEM:      certPEM,
+		chainPEM:     chainPEM,
+		fullchainPEM: fullBuf.Bytes(),
+		sans:         sans,
+		serialHex:    strings.ToLower(leaf.SerialNumber.Text(16)),
+		ariCertID:    ariID,
+	}, nil
+}
+
+// UploadManualCertificate imports a manually obtained certificate chain (short or 1+ year,
+// classical or PQC), either matching an existing ManagedKey in the vault by PublicKeysMatch
+// or importing the provided PrivateKeyPEM, computes all 6 SHA-256 hashes + ETag, and promotes
+// the certificate and key version atomically in a single SQLite commit preserving history.
+func (s *ZoneCertService) UploadManualCertificate(
+	ctx context.Context,
+	zone dns.Name,
+	certID string,
+	req UploadManualCertRequest,
+) (store.ZoneCertificateRecord, store.ZoneCertificateVersionRecord, error) {
+	zone = zone.Lower()
+	zoneInfo, err := s.CheckZoneEligible(zone)
+	if err != nil {
+		return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
+	}
+	if certID == "" {
+		certID = store.DefaultZoneCertID
+	}
+	if !store.ValidZoneCertID(certID) {
+		return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, fmt.Errorf("cert: invalid cert_id %q: %w", certID, store.ErrInvalidInput)
+	}
+
+	now := s.now()
+	parsed, err := parseAndValidateZoneCertChain(req.CertPEM, zone, now, req.AllowExpired)
+	if err != nil {
+		return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
+	}
+
+	existing, existsErr := s.store.GetZoneCertificate(ctx, zone, certID)
+	isNew := errors.Is(existsErr, store.ErrNotFound)
+	if existsErr != nil && !isNew {
+		return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, existsErr
+	}
+	if isNew {
+		if err := s.checkCertQuotas(ctx, zone, zoneInfo); err != nil {
+			return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
+		}
+	}
+
+	var items []store.EditItem
+	var privateSlicesToClear [][]byte
+	defer func() {
+		for _, b := range privateSlicesToClear {
+			clear(b)
+		}
+	}()
+
+	var (
+		boundKeyZone    dns.Name
+		boundKeyGlobal  bool
+		boundKeyID      string
+		boundKeyVersion uint64
+		boundKeyAlg     string
+		boundPrivPEM    []byte
+		boundPubPEM     []byte
+	)
+	defer func() { clear(boundPrivPEM) }()
+
+	if len(bytes.TrimSpace(req.PrivateKeyPEM)) > 0 {
+		privKey, err := ParseAsymmetricPrivateKey(req.PrivateKeyPEM, req.Passphrase)
+		if err != nil {
+			return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
+		}
+		defer privKey.Clear()
+
+		if !PublicKeysMatch(parsed.leafSPKIDER, privKey.SPKIDER()) {
+			return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, ErrKeyMismatch
+		}
+
+		targetKeyID := strings.TrimSpace(req.KeyID)
+		if targetKeyID == "" && !isNew && existing.Data.KeyID != "" {
+			targetKeyID = existing.Data.KeyID
+		}
+		if targetKeyID == "" {
+			if certID == store.DefaultZoneCertID {
+				targetKeyID = store.DefaultManagedKeyID
+			} else {
+				targetKeyID = makeManagedKeySlug(certID)
+			}
+		}
+		if !store.ValidManagedKeyID(targetKeyID) {
+			return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, fmt.Errorf("cert: invalid key_id %q: %w", targetKeyID, store.ErrInvalidInput)
+		}
+
+		targetKeyZone := zone
+		if req.KeyIsGlobal {
+			targetKeyZone = dns.Name{}
+		}
+
+		mkRec, mkErr := s.store.GetManagedKey(ctx, targetKeyZone, targetKeyID)
+		switch {
+		case errors.Is(mkErr, store.ErrNotFound):
+			verData, verPriv, err := buildManagedKeyVersionPayloads(targetKeyID, 1, privKey, store.ManagedKeyStatusActive, true, "manual_upload", now)
+			if err != nil {
+				return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
+			}
+			boundPrivPEM = bytes.Clone(verPriv.PKCS8PEM)
+			boundPubPEM = []byte(verData.PublicKeyPEM)
+
+			mkData := store.ManagedKeyData{
+				Algorithm:      string(privKey.Algorithm),
+				KeyBits:        privKey.info.KeyBits,
+				Usage:          "tls",
+				CurrentVersion: 1,
+				NextVersion:    2,
+				Bindings:       []string{certID},
+				CreatedAt:      &now,
+				UpdatedAt:      &now,
+			}
+			mkItem, err := store.ManagedKeyEditItem(targetKeyZone, targetKeyID, mkData, store.Version{})
+			if err != nil {
+				verPriv.Clear()
+				return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
+			}
+			verItem, err := store.ManagedKeyVersionEditItem(targetKeyZone, targetKeyID, 1, verData, &verPriv, store.Version{})
+			verPriv.Clear()
+			if err != nil {
+				return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
+			}
+			privateSlicesToClear = append(privateSlicesToClear, verItem.Private.Reveal())
+			items = append(items, mkItem, verItem)
+
+			boundKeyVersion = 1
+		case mkErr != nil:
+			return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, mkErr
+		default:
+			// Create vN+1 on existing key and retire vN.
+			nextKeyVer := mkRec.Data.NextVersion
+			if nextKeyVer <= mkRec.Data.CurrentVersion {
+				nextKeyVer = mkRec.Data.CurrentVersion + 1
+			}
+			verData, verPriv, err := buildManagedKeyVersionPayloads(targetKeyID, nextKeyVer, privKey, store.ManagedKeyStatusActive, true, "manual_upload", now)
+			if err != nil {
+				return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
+			}
+			boundPrivPEM = bytes.Clone(verPriv.PKCS8PEM)
+			boundPubPEM = []byte(verData.PublicKeyPEM)
+
+			if mkRec.Data.CurrentVersion > 0 {
+				if prevVer, perr := s.store.GetManagedKeyVersion(ctx, targetKeyZone, targetKeyID, mkRec.Data.CurrentVersion); perr == nil && prevVer.Data.Status == store.ManagedKeyStatusActive {
+					prevData := prevVer.Data
+					prevData.Status = store.ManagedKeyStatusRetired
+					prevData.ReplacedAt = &now
+					prevItem, err := store.ManagedKeyVersionEditItem(targetKeyZone, targetKeyID, prevVer.KeyVersion, prevData, nil, prevVer.Version)
+					if err != nil {
+						verPriv.Clear()
+						return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
+					}
+					items = append(items, prevItem)
+				}
+			}
+
+			verItem, err := store.ManagedKeyVersionEditItem(targetKeyZone, targetKeyID, nextKeyVer, verData, &verPriv, store.Version{})
+			verPriv.Clear()
+			if err != nil {
+				return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
+			}
+			privateSlicesToClear = append(privateSlicesToClear, verItem.Private.Reveal())
+
+			mkData := mkRec.Data
+			mkData.Algorithm = string(privKey.Algorithm)
+			mkData.KeyBits = privKey.info.KeyBits
+			mkData.CurrentVersion = nextKeyVer
+			mkData.NextVersion = nextKeyVer + 1
+			mkData.UpdatedAt = &now
+			mkData.LastRotatedAt = &now
+			mkData.LastRotationReason = "manual_upload"
+			if !slices.Contains(mkData.Bindings, certID) {
+				mkData.Bindings = append(slices.Clone(mkData.Bindings), certID)
+			}
+			mkItem, err := store.ManagedKeyEditItem(targetKeyZone, targetKeyID, mkData, mkRec.Version)
+			if err != nil {
+				return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
+			}
+			items = append(items, verItem, mkItem)
+			boundKeyVersion = nextKeyVer
+		}
+
+		boundKeyZone = targetKeyZone
+		boundKeyGlobal = req.KeyIsGlobal
+		boundKeyID = targetKeyID
+		boundKeyAlg = string(privKey.Algorithm)
+	} else {
+		// Match against existing managed keys in zone (and global vault).
+		matchedZone, matchedGlobal, matchedVer, err := s.findMatchingManagedKeyVersion(ctx, zone, req.KeyID, req.KeyIsGlobal, parsed.leafSPKIDER)
+		if err != nil {
+			return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
+		}
+		privPayload, err := s.store.GetManagedKeyVersionPrivate(ctx, matchedZone, matchedVer.KeyID, matchedVer.KeyVersion)
+		if err != nil {
+			if errors.Is(err, store.ErrPrivateMissing) {
+				return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, ErrPrivateKeyMissing
+			}
+			return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
+		}
+		if len(privPayload.PKCS8PEM) > 0 {
+			boundPrivPEM = bytes.Clone(privPayload.PKCS8PEM)
+		} else if len(privPayload.PKCS8DER) > 0 {
+			boundPrivPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privPayload.PKCS8DER})
+		}
+		privPayload.Clear()
+
+		boundPubPEM = []byte(matchedVer.Data.PublicKeyPEM)
+		boundKeyZone = matchedZone
+		boundKeyGlobal = matchedGlobal
+		boundKeyID = matchedVer.KeyID
+		boundKeyVersion = matchedVer.KeyVersion
+		boundKeyAlg = matchedVer.Data.Algorithm
+	}
+
+	hashes := ComputeZoneCertHashes(boundPrivPEM, boundPubPEM, parsed.certPEM, parsed.chainPEM, parsed.fullchainPEM)
+	etag := FormatETag(hashes.BundleSHA256)
+
+	var certData store.ZoneCertificateData
+	var certBase store.Version
+	var nextCertVer uint64 = 1
+	if isNew {
+		scope := store.ZoneCertScopeZone
+		if certID != store.DefaultZoneCertID || req.RecordName != "" {
+			if req.RecordName != "" || certID != store.DefaultZoneCertID {
+				scope = store.ZoneCertScopeRecord
+			}
+		}
+		recName := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(req.RecordName), "."))
+		if scope == store.ZoneCertScopeRecord && recName == "" {
+			recName = parsed.sans[0]
+		}
+		certData = store.ZoneCertificateData{
+			CertID:     certID,
+			Scope:      scope,
+			RecordName: recName,
+			CreatedAt:  &now,
+		}
+	} else {
+		certData = existing.Data
+		certBase = existing.Version
+		nextCertVer = existing.Data.NextVersion
+		if nextCertVer <= existing.Data.CurrentVersion {
+			nextCertVer = existing.Data.CurrentVersion + 1
+		}
+		// Mark previous official certificate version as replaced.
+		if existing.Data.CurrentVersion > 0 {
+			if prevCertVer, perr := s.store.GetZoneCertificateVersion(ctx, zone, certID, existing.Data.CurrentVersion); perr == nil {
+				prevData := prevCertVer.Data
+				prevData.ReplacedAt = &now
+				prevItem, err := store.ZoneCertificateVersionEditItem(zone, certID, prevCertVer.CertVersion, prevData, prevCertVer.Version)
+				if err != nil {
+					return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
+				}
+				items = append(items, prevItem)
+			}
+		}
+	}
+
+	nb := parsed.leaf.NotBefore.UTC()
+	na := parsed.leaf.NotAfter.UTC()
+	keyZoneStr := ""
+	if !boundKeyGlobal {
+		keyZoneStr = boundKeyZone.String()
+	}
+
+	verData := store.ZoneCertificateVersionData{
+		CertID:       certID,
+		Version:      nextCertVer,
+		Mode:         store.ZoneCertModeManual,
+		KeyZone:      keyZoneStr,
+		KeyIsGlobal:  boundKeyGlobal,
+		KeyID:        boundKeyID,
+		KeyVersion:   boundKeyVersion,
+		KeyAlgorithm: boundKeyAlg,
+		SANs:         parsed.sans,
+		Issuer:       parsed.leaf.Issuer.String(),
+		Subject:      parsed.leaf.Subject.String(),
+		Serial:       parsed.serialHex,
+		NotBefore:    &nb,
+		NotAfter:     &na,
+		CertPEM:      string(parsed.certPEM),
+		ChainPEM:     string(parsed.chainPEM),
+		FullchainPEM: string(parsed.fullchainPEM),
+		PublicKeyPEM: string(boundPubPEM),
+		Hashes:       hashes,
+		ETag:         etag,
+		ARICertID:    parsed.ariCertID,
+		IssuedAt:     &now,
+	}
+	verItem, err := store.ZoneCertificateVersionEditItem(zone, certID, nextCertVer, verData, store.Version{})
+	if err != nil {
+		return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
+	}
+
+	certData.Mode = store.ZoneCertModeManual
+	certData.Enabled = false
+	certData.KeyZone = keyZoneStr
+	certData.KeyIsGlobal = boundKeyGlobal
+	certData.KeyID = boundKeyID
+	certData.KeyVersion = boundKeyVersion
+	certData.KeyAlgorithm = boundKeyAlg
+	certData.Status = store.ZoneCertStatusActive
+	certData.CurrentVersion = nextCertVer
+	certData.NextVersion = nextCertVer + 1
+	certData.SANs = parsed.sans
+	certData.Issuer = parsed.leaf.Issuer.String()
+	certData.Serial = parsed.serialHex
+	certData.NotBefore = &nb
+	certData.NotAfter = &na
+	certData.Hashes = &hashes
+	certData.ETag = etag
+	certData.LastError = ""
+	certData.LastErrorCode = ""
+	certData.FailureCount = 0
+	certData.NextAttemptAt = nil
+	certData.ARIWindow = nil
+	certData.UpdatedAt = &now
+
+	certItem, err := store.ZoneCertificateEditItem(zone, certID, certData, certBase)
+	if err != nil {
+		return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
+	}
+	items = append(items, verItem, certItem)
+
+	author, source := req.Actor.normalized()
+	if _, err := s.store.Commit(ctx, store.Edit{
+		Author: author,
+		Source: source,
+		Items:  items,
+	}); err != nil {
+		return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
+	}
+
+	outCert, err := s.store.GetZoneCertificate(ctx, zone, certID)
+	if err != nil {
+		return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
+	}
+	outVer, err := s.store.GetZoneCertificateVersion(ctx, zone, certID, nextCertVer)
+	if err != nil {
+		return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
+	}
+	return outCert, outVer, nil
+}
+
+func (s *ZoneCertService) findMatchingManagedKeyVersion(
+	ctx context.Context,
+	zone dns.Name,
+	preferredKeyID string,
+	preferredGlobal bool,
+	leafSPKIDER []byte,
+) (dns.Name, bool, store.ManagedKeyVersionRecord, error) {
+	checkVersions := func(keyZone dns.Name, isGlobal bool, keyID string) (store.ManagedKeyVersionRecord, bool, error) {
+		versions, err := s.store.ListManagedKeyVersions(ctx, keyZone, keyID)
+		if err != nil {
+			return store.ManagedKeyVersionRecord{}, false, err
+		}
+		// Check newest versions first.
+		for i := len(versions) - 1; i >= 0; i-- {
+			v := versions[i]
+			blk, _ := pem.Decode([]byte(v.Data.PublicKeyPEM))
+			if blk == nil {
+				continue
+			}
+			if PublicKeysMatch(leafSPKIDER, blk.Bytes) {
+				return v, true, nil
+			}
+		}
+		return store.ManagedKeyVersionRecord{}, false, nil
+	}
+
+	if preferredKeyID != "" {
+		kz := zone
+		if preferredGlobal {
+			kz = dns.Name{}
+		}
+		v, ok, err := checkVersions(kz, preferredGlobal, preferredKeyID)
+		if err != nil {
+			return dns.Name{}, false, store.ManagedKeyVersionRecord{}, err
+		}
+		if ok {
+			return kz, preferredGlobal, v, nil
+		}
+		return dns.Name{}, false, store.ManagedKeyVersionRecord{}, ErrCertificateNoMatchingKey
+	}
+
+	// Scan zone keys first, then global keys.
+	z := zone.Lower()
+	if zoneKeys, err := s.store.ListManagedKeys(ctx, &z); err == nil {
+		for _, k := range zoneKeys {
+			if v, ok, err := checkVersions(z, false, k.KeyID); err == nil && ok {
+				return z, false, v, nil
+			}
+		}
+	}
+	empty := dns.Name{}
+	if globalKeys, err := s.store.ListManagedKeys(ctx, &empty); err == nil {
+		for _, k := range globalKeys {
+			if v, ok, err := checkVersions(empty, true, k.KeyID); err == nil && ok {
+				return empty, true, v, nil
+			}
+		}
+	}
+	return dns.Name{}, false, store.ManagedKeyVersionRecord{}, ErrCertificateNoMatchingKey
+}
+
+// BuildCertificateBundle assembles a complete CertificateBundle atomically bound to the
+// exact (key_id, key_version) of the requested certificate version (or CurrentVersion when
+// version == 0). Private key material is included only when includePrivate is true.
+func (s *ZoneCertService) BuildCertificateBundle(
+	ctx context.Context,
+	zone dns.Name,
+	certID string,
+	version uint64,
+	includePrivate bool,
+	exportOpts ExportKeyOptions,
+) (*CertificateBundle, error) {
+	zone = zone.Lower()
+	if certID == "" {
+		certID = store.DefaultZoneCertID
+	}
+	if version == 0 {
+		rec, err := s.store.GetZoneCertificate(ctx, zone, certID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, ErrZoneCertNotFound
+			}
+			return nil, err
+		}
+		if rec.Data.CurrentVersion == 0 {
+			return nil, ErrZoneCertVersionNotFound
+		}
+		version = rec.Data.CurrentVersion
+	}
+
+	verRec, err := s.store.GetZoneCertificateVersion(ctx, zone, certID, version)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, ErrZoneCertVersionNotFound
+		}
+		return nil, err
+	}
+	vd := verRec.Data
+
+	var privPEM []byte
+	if includePrivate {
+		keyZone := zone
+		if vd.KeyIsGlobal {
+			keyZone = dns.Name{}
+		} else if vd.KeyZone != "" {
+			if parsed, perr := dns.ParseName(vd.KeyZone); perr == nil {
+				keyZone = parsed.Lower()
+			}
+		}
+		privPEM, _, err = s.ExportManagedKeyPrivate(ctx, keyZone, vd.KeyID, vd.KeyVersion, exportOpts)
+		if err != nil {
+			return nil, err
+		}
+		defer clear(privPEM)
+	}
+
+	etag := vd.ETag
+	if etag == "" && vd.Hashes.BundleSHA256 != "" {
+		etag = FormatETag(vd.Hashes.BundleSHA256)
+	}
+	return &CertificateBundle{
+		Zone:         zone.String(),
+		CertID:       certID,
+		CertVersion:  verRec.CertVersion,
+		Mode:         vd.Mode,
+		KeyID:        vd.KeyID,
+		KeyVersion:   vd.KeyVersion,
+		KeyAlgorithm: vd.KeyAlgorithm,
+		SANs:         slices.Clone(vd.SANs),
+		Issuer:       vd.Issuer,
+		Serial:       vd.Serial,
+		NotBefore:    vd.NotBefore,
+		NotAfter:     vd.NotAfter,
+		PrivateKey:   string(privPEM),
+		PublicKey:    vd.PublicKeyPEM,
+		Certificate:  vd.CertPEM,
+		Intermediate: vd.ChainPEM,
+		Fullchain:    vd.FullchainPEM,
+		Hashes:       vd.Hashes,
+		SHA256SUMS:   FormatSHA256SUMS(vd.Hashes),
+		ETag:         etag,
+	}, nil
+}
+
+// GetCertificateFile returns a single downloadable artifact file ("privkey.pem", "pubkey.pem",
+// "cert.pem", "chain.pem", "fullchain.pem", or "SHA256SUMS") atomically bound to the same
+// (key_id, key_version) and sharing the canonical bundle ETag.
+func (s *ZoneCertService) GetCertificateFile(
+	ctx context.Context,
+	zone dns.Name,
+	certID string,
+	version uint64,
+	fileName string,
+	exportOpts ExportKeyOptions,
+) (*CertificateFile, error) {
+	includePrivate := fileName == "privkey.pem"
+	switch fileName {
+	case "privkey.pem", "pubkey.pem", "cert.pem", "chain.pem", "fullchain.pem", "SHA256SUMS":
+	default:
+		return nil, fmt.Errorf("%w: %q", ErrInvalidFileName, fileName)
+	}
+
+	bundle, err := s.BuildCertificateBundle(ctx, zone, certID, version, includePrivate, exportOpts)
+	if err != nil {
+		return nil, err
+	}
+
+	file := &CertificateFile{
+		FileName:    fileName,
+		ETag:        bundle.ETag,
+		CertVersion: bundle.CertVersion,
+		KeyID:       bundle.KeyID,
+		KeyVersion:  bundle.KeyVersion,
+		IsPrivate:   includePrivate,
+	}
+	switch fileName {
+	case "privkey.pem":
+		file.ContentType = "application/x-pem-file"
+		file.Content = []byte(bundle.PrivateKey)
+	case "pubkey.pem":
+		file.ContentType = "application/x-pem-file"
+		file.Content = []byte(bundle.PublicKey)
+	case "cert.pem":
+		file.ContentType = "application/x-pem-file"
+		file.Content = []byte(bundle.Certificate)
+	case "chain.pem":
+		file.ContentType = "application/x-pem-file"
+		file.Content = []byte(bundle.Intermediate)
+	case "fullchain.pem":
+		file.ContentType = "application/x-pem-file"
+		file.Content = []byte(bundle.Fullchain)
+	case "SHA256SUMS":
+		file.ContentType = "text/plain; charset=utf-8"
+		file.Content = []byte(bundle.SHA256SUMS)
+	}
+	return file, nil
+}
+
+// DeleteZoneCertificate removes a ZoneCertificate. When keepHistory is true, historical
+// KindZoneCertificateVersion items are retained for audit/retention; when false, all
+// versions are deleted together in the same atomic SQLite commit.
+func (s *ZoneCertService) DeleteZoneCertificate(ctx context.Context, zone dns.Name, certID string, keepHistory bool, actor EditActor) error {
+	zone = zone.Lower()
+	if certID == "" {
+		certID = store.DefaultZoneCertID
+	}
+	rec, err := s.store.GetZoneCertificate(ctx, zone, certID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return ErrZoneCertNotFound
+		}
+		return err
+	}
+
+	items := []store.EditItem{{Key: rec.Key, Base: rec.Version}}
+	if !keepHistory {
+		versions, err := s.store.ListZoneCertificateVersions(ctx, zone, certID)
+		if err != nil {
+			return err
+		}
+		for _, v := range versions {
+			items = append(items, store.EditItem{Key: v.Key, Base: v.Version})
+		}
+	}
+
+	author, source := actor.normalized()
+	_, err = s.store.Commit(ctx, store.Edit{
+		Author: author,
+		Source: source,
+		Items:  items,
+	})
+	return err
+}
