@@ -27,8 +27,11 @@
 | [022-multi-tenancy-e-views-granulares.md](022-multi-tenancy-e-views-granulares.md) | Multi-tenancy e permissões granulares | permissões por domínio, view específica, grupo de registros e tenants (F19) | 007, 009, 010, 011, 012, 017, 021 | aprovada |
 | [023-generate-dinamico-direto-e-reverso.md](023-generate-dinamico-direto-e-reverso.md) | Diretiva `$GENERATE` dinâmica | síntese O(1) direto/reverso, vínculo bidirecional, overrides e DNSSEC RFC 4470 (F21) | 005, 006, 007, 008, 009, 011, 012, 017, 019 | aprovada |
 | [024-navegacao-arvore-paginacao-e-busca-global.md](024-navegacao-arvore-paginacao-e-busca-global.md) | Navegação, árvore, paginação e busca global | listagem completa (`All`), paginação configurável, árvore de domínios/grupos e busca FQDN/wildcard/regex (F22) | 009, 010, 011, 012, 017, 021, 022, 023 | aprovada |
+| [025-certificados-automaticos-e-chaves-pqc.md](025-certificados-automaticos-e-chaves-pqc.md) | Certificados automáticos e suíte assimétrica PQC | emissão ACME por zona (`[zone, *.zone]`) e por registro, upload manual, cofre de chaves versionadas (PQC ML-DSA/SLH-DSA/ML-KEM/Composite, RSA até 16384, ECDSA, EdDSA), histórico 5 anos (`90d`–`30y`), resolvedor iterativo interno, P2P `v5`, `cert pull` e controles configuráveis (F23) | 000, 003, 004, 005, 006, 007, 008, 009, 010, 011, 012, 013, 014, 016, 020, 022 | aprovada |
+
+Catálogo vivo de referência operacional e monitoramento semanal: [acme-providers/README.md](acme-providers/README.md) (11 especificações de provedores ACME DNS-01 e padrões PQC/X.509/OpenSSL).
 
 Status possíveis: rascunho, aprovada, substituída. Uma spec em rascunho não autoriza implementação.
-As specs 000–018 foram aprovadas pelo usuário em 2026-12-11 (D-0047); a spec 019 e as atualizações das fases F12–F17 (D-0059 a D-0064) foram aprovadas pelo usuário em 2026-12-24; as specs 020–024 e as atualizações das fases F18–F22 (D-0069 a D-0073) foram aprovadas pelo usuário em 2026-12-28.
+As specs 000–018 foram aprovadas pelo usuário em 2026-12-11 (D-0047); a spec 019 e as atualizações das fases F12–F17 (D-0059 a D-0064) foram aprovadas pelo usuário em 2026-12-24; as specs 020–024 e as atualizações das fases F18–F22 (D-0069 a D-0073) foram aprovadas pelo usuário em 2026-12-28; a spec 025, o catálogo `acme-providers/` e a fase F23 (`D-0074`) foram aprovados pelo usuário em 2026-12-31.
 
 Complementos: [plano](PLAN.md) e [decisões travadas](decisions/HISTORY.md).

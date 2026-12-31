@@ -45,6 +45,7 @@ Funcionais:
 - RF-17 (F20): oferecer gestão completa de todas as chaves privadas (DNSSEC, TSIG, TLS/ACME e sistema) em Web, API e MCP sob controles explícitos de segurança e auditoria (`020`, D-0071).
 - RF-18 (F21): suportar regras `$GENERATE` dinâmicas direto ↔ reverso sem popular a zona, com precedência de overrides explícitos e assinatura DNSSEC *on-the-fly* RFC 4470 (`023`, D-0072).
 - RF-19 (F22): oferecer listagem completa (`All`), paginação configurável, árvore de domínios/grupos e busca global de registros por FQDN, wildcard ou regex (`024`, D-0073).
+- RF-20 (F23): emitir, renovar, revogar, aceitar por upload manual e distribuir certificados TLS para zonas hospedadas (`[zone, *.zone]` + SANs extras) e registros individuais marcados pelo editor autorizado, integrados a um cofre de chaves privadas assimétricas versionadas (clássicas e PQC — ML-DSA, SLH-DSA, ML-KEM, Composite) com histórico retido por 5 anos padrão (`90d`–`30y`) e verificação prévia de delegação por resolvedor interno iterativo próprio (`025`, D-0074).
 
 Não funcionais:
 
@@ -93,4 +94,4 @@ Dono e retenção de cada dado em [004](004-dados-e-retencao.md).
 
 ## Decisões relacionadas
 
-D-0002, D-0003, D-0004, D-0005, D-0006, D-0007, D-0046, D-0054, D-0055, D-0056, D-0057, D-0059, D-0060, D-0061, D-0062, D-0069, D-0070, D-0071, D-0072, D-0073
+D-0002, D-0003, D-0004, D-0005, D-0006 (emendada por D-0074), D-0007, D-0046, D-0054, D-0055, D-0056, D-0057, D-0059, D-0060, D-0061, D-0062, D-0069, D-0070, D-0071 (emendada por D-0074), D-0072, D-0073, D-0074

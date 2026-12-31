@@ -59,7 +59,7 @@ O último administrador ativo não pode ser excluído, desativado nem rebaixado.
 - Podem ser restritos a registros TXT em `_acme-challenge` ([013](013-acme-e-dns-update.md)) ou a regras granulares (`rules`, F11) por padrão de nome e tipos de registro; em ambos os casos operam exclusivamente na view padrão da zona (rotas `/views` e consultas/edições com parâmetro `view` na API HTTP ou no MCP são recusadas com `403` antes de consultar a existência da view, sem revelar views nomeadas ou privadas).
 - O valor aparece uma única vez; o banco guarda só o resumo criptográfico.
 - Perder a permissão na zona reduz o token na mesma hora.
-- Um token não cria, altera nem exclui contas, permissões, tokens nem muda senhas: só uma sessão faz isso (D-0053). A partir da F20 ([020](020-gestao-de-chaves-privadas.md), `D-0071`), um token só pode gerenciar chaves (DNSSEC, TSIG, TLS/ACME ou sistema) quando criado explicitamente com a capacidade opt-in `manage_keys: true`, e só pode exportar material privado quando criado explicitamente com `export_private_keys: true`; sem essas flags (padrão `false`), mantém-se o bloqueio anterior. A partir da F19 ([022](022-multi-tenancy-e-views-granulares.md), `D-0070`), o escopo do token também pode restringir views específicas e grupos de registros específicos.
+- Um token não cria, altera nem exclui contas, permissões, tokens nem muda senhas: só uma sessão faz isso (D-0053). A partir da F20 ([020](020-gestao-de-chaves-privadas.md), `D-0071`), tokens suportam as capacidades opt-in `manage_keys` e `export_private_keys` (exigidas para chaves DNSSEC/TSIG/TLS-servidor/sistema quando `keys.require_special_token_capability: true`, padrão configurável na F23). A partir da F19 ([022](022-multi-tenancy-e-views-granulares.md), `D-0070`), o escopo do token também pode restringir views específicas e grupos de registros específicos. A partir da F23 ([025](025-certificados-automaticos-e-chaves-pqc.md), `D-0074`), tokens suportam adicionalmente a capacidade opt-in dedicada **`download_zone_certificates`** (combinável com `role: viewer`, lista de `zones` e lista opcional `certificates`, separada de `export_private_keys` para permitir a servidores web baixar apenas o certificado e a chave privada do próprio domínio sem acesso a DNSSEC/TSIG); o download de chaves privadas ocorre sem senha por padrão, com camadas extras configuráveis via `keys.*` em [016](016-configuracao-e-cli.md).
 
 ### Permissão na gravação
 
@@ -97,4 +97,4 @@ Contas, permissões e tokens são sincronizados. Sessões, contagem de falhas e 
 
 ## Decisões relacionadas
 
-D-0020, D-0021 (emendada por D-0070), D-0022, D-0053 (emendada por D-0071), D-0067, D-0070, D-0071
+D-0020, D-0021 (emendada por D-0070), D-0022, D-0053 (emendada por D-0071), D-0067, D-0070, D-0071 (emendada por D-0074), D-0074

@@ -153,6 +153,8 @@ inteiro.
 O início da conversa informa a versão do protocolo. Cada versão do software fala a atual e a da minor anterior. Sem
 versão em comum, a conexão é recusada com mensagem clara nos dois lados.
 
+Na F23 ([025](025-certificados-automaticos-e-chaves-pqc.md), `D-0074`), o protocolo P2P avança para **`v5`**, mantendo convivência bidirecional com nós **`v4`** (`v0.19.x`, `D-0034`). Os cinco novos tipos de item (`KindManagedKey`, `KindManagedKeyVersion`, `KindZoneCertificate`, `KindZoneCertificateVersion` e `KindZoneCertAccount`) exigem `KindMinProtocolVersion == 5`, impedindo envio de tipos desconhecidos ou novos campos sigilosos a pares `v4` durante o rolling upgrade. A coordenação de emissão/renovação ACME no cluster opera por eleição determinística (*rendezvous hashing*) e quórum configurável (`zone_certificates.require_quorum`, padrão `true`) sem líder central (`D-0010`).
+
 No formato JSON de `batch` e `snapshot`, cada conjunto de registros (`wireRRset`) transporta opcionalmente o objeto
 `"meta"` (omitido quando vazio) com os metadados sincronizados por conjunto (`disabled`, `comment`, `expires_at`,
 `auto_hints` e `weights`, `D-0008`). Nós da versão minor anterior ignoram o campo desconhecido sem rejeitar o lote; nós
@@ -184,8 +186,7 @@ Mensagens em JSON UTF-8, cada uma precedida do tamanho em 4 bytes, com limite de
 | `ping` | hora local |
 | `error` | código e texto; a conexão é encerrada em seguida |
 
-As chaves DNSSEC e TSIG trafegam decifradas dentro do canal TLS, e cada servidor as cifra com a própria chave
-mestra. Os endereços dos outros servidores devem ser IPs, para não depender do DNS hospedado no próprio grupo.
+As chaves DNSSEC, TSIG, chaves privadas identificadas (`KindManagedKeyVersion`) e contas ACME compartilhadas (`KindZoneCertAccount`) trafegam decifradas dentro do canal TLS 1.3 autenticado, e cada servidor as cifra localmente com a própria chave mestra. Os endereços dos outros servidores devem ser IPs, para não depender do DNS hospedado no próprio grupo.
 
 ## Dados
 
@@ -207,4 +208,4 @@ Lotes e marcas de exclusão ficam até todos os servidores da lista confirmarem 
 
 ## Decisões relacionadas
 
-D-0005, D-0008, D-0009, D-0010, D-0011, D-0012, D-0017, D-0034, D-0066, D-0068
+D-0005, D-0008, D-0009, D-0010, D-0011, D-0012, D-0017, D-0034, D-0066, D-0068, D-0074

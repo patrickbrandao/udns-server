@@ -52,12 +52,12 @@ Esta especificação define uma camada unificada e completa de gestão de todas 
   - Valida colisão de `key_tag` na zona, integridade matemática da chave e estimativa de memória antes de gravar (`006`).
 - **Exportação controlada de chave privada DNSSEC:**
   - Nunca retornada em `GET`. Exige `POST /api/v1/zones/{zone}/dnssec/keys/{id}/export` (ou ferramenta MCP `export_dnssec_key` quando `mcp.key_management: full`).
-  - Formatos de saída suportados (decisão `D-0071`):
-    - `pkcs8_encrypted_pem` *(padrão recomendado)*: PKCS#8 PEM cifrado com AES-256-GCM / PBKDF2-HMAC-SHA256 usando `passphrase` obrigatória (mínimo 12 caracteres) fornecida na chamada;
-    - `pkcs8_pem`: PEM PKCS#8 em texto claro;
+  - Formatos de saída suportados (decisão `D-0071`, emendada por `D-0074`):
+    - `pkcs8_pem` *(padrão direto sem senha quando `keys.require_encrypted_export: false`, F23)*: PEM PKCS#8 em texto claro;
+    - `pkcs8_encrypted_pem` *(opcional por padrão; obrigatório quando o operador ativa `keys.require_encrypted_export: true`)*: PKCS#8 PEM cifrado com AES-256-GCM / PBKDF2-HMAC-SHA256 usando `passphrase` (mínimo 12 caracteres) fornecida na chamada;
     - `bind_private`: par `K<zone>+<alg>+<tag>.key` e `.private` (v1.3).
   - Resposta HTTP sempre inclui `Cache-Control: no-store`, `Pragma: no-cache` e nunca é registrada em corpo de log.
-  - Na Web UI, exige **reautenticação com senha atual** (janela de confirmação recente de no máximo 5 minutos) e confirmação explícita. Na API/MCP, exige token com capacidade explícita `export_private_keys: true` (além da permissão na zona).
+  - Na Web UI, a confirmação recente de senha (`POST /session/reauthenticate`, janela de 5 min) é **configurável** via `keys.require_reauth_for_download` (padrão `false` a partir da F23, `D-0074`, permitindo ao operador ativar a camada extra quando desejar). Na API/MCP, a exigência de `export_private_keys: true` em tokens obedece à chave configurável `keys.require_special_token_capability` (padrão `true` preservando `D-0053`/`D-0071`, desligável pelo operador).
 
 ### 3. Chaves TSIG
 
@@ -67,7 +67,7 @@ Esta especificação define uma camada unificada e completa de gestão de todas 
 - **Edição de metadados e rotação:**
   - Permite atualizar `expires_at`, `acme_only`, `acme_name` e `rules` sem recriar a chave (respeitando `If-Match` e removendo imediatamente do cache TSIG em caso de incompatibilidade com transferências, `D-0067`).
   - **Rotação (`rotate`):** gera ou importa um novo segredo criando uma chave sucessora (ou substituindo o segredo com confirmação), atualizando o cache TSIG em memória atomicamente após commit.
-- **Exportação controlada:** `POST /api/v1/zones/{zone}/tsig-keys/{id}/export` devolve o segredo em `base64` ou bloco `bind_conf`, sujeito às mesmas exigências de `export_private_keys` / reautenticação e auditoria das chaves DNSSEC.
+- **Exportação controlada:** `POST /api/v1/zones/{zone}/tsig-keys/{id}/export` devolve o segredo em `base64` ou bloco `bind_conf`, sujeito aos mesmos controles configuráveis (`keys.require_reauth_for_download`, `keys.require_special_token_capability`) e auditoria das chaves DNSSEC.
 
 ### 4. Certificados e chaves privadas TLS do servidor e conta ACME
 
@@ -136,7 +136,7 @@ Para conciliar a gestão total de chaves via API e MCP com a proteção contra t
 
 ### Interface Web (`011`)
 
-- Nova seção dedicada **Keys** no menu principal, com abas: **DNSSEC Keys**, **TSIG Keys**, **Server TLS & ACME** e **System Keys** (exibindo apenas as abas permitidas ao usuário).
+- Nova seção dedicada **Keys** no menu principal, com abas: **DNSSEC Keys**, **TSIG Keys**, **Server TLS & ACME**, **System Keys** e, a partir da F23 ([025](025-certificados-automaticos-e-chaves-pqc.md), `D-0074`), **Zone Certificates** (inventário global de certificados por zona/registro + contas ACME compartilhadas) e **Managed Keys** (cofre completo de chaves privadas identificadas e versionadas cobrindo toda a suíte assimétrica clássica e PQC: ML-DSA, SLH-DSA, ML-KEM, Composite ML-DSA, RSA 2048–16384 com padrão 4096, ECDSA/OpenSSL, Ed25519, Ed448, X25519/X448), exibindo apenas as abas permitidas ao usuário.
 - Ações por zona (`DnssecPage` e `TsigKeysPage`) ganham botões de **Import key**, **Export key** (com diálogo de reautenticação e passphrase opcional/padrão), **Edit scope** e **Rotate**.
 - Tela **Server TLS & ACME** com upload/cola de PEM, gerador de CSR em 1 clique, cópia do fingerprint SHA-256 para pinning XoT/XoQ, renovação ACME e rotação da chave de conta ACME.
 
@@ -173,4 +173,4 @@ Ver [004-dados-e-retencao.md](004-dados-e-retencao.md):
 
 ## Decisões relacionadas
 
-D-0011, D-0012, D-0013, D-0014, D-0029, D-0035, D-0053, D-0059, D-0064, D-0067, D-0071
+D-0011, D-0012, D-0013, D-0014, D-0029, D-0035, D-0053, D-0059, D-0064, D-0067, D-0071 (emendada por D-0074), D-0074

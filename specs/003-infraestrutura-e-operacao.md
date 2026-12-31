@@ -95,6 +95,7 @@ consultas DNS; quem usar views deve usar a rede do host.
   validade. Só ocorre depois que o operador aceita os termos do emissor na configuração.
 - **Gerenciado pela interface (F20, [020](020-gestao-de-chaves-privadas.md), `D-0071`):** par certificado + chave privada instalado via Web, API ou MCP (ou gerado via CSR local), armazenado em `<data_dir>/tls/` com chave privada cifrada pela `master.key` (ou `0600` sem symlinks) e recarregado a quente em HTTPS, DoH, DoT, DoQ, XoT e XoQ.
 - Se a renovação falhar, o certificado atual continua em uso, com sinal na tela, nas métricas e nos logs.
+- **Certificados de domínios hospedados (F23, [025](025-certificados-automaticos-e-chaves-pqc.md), `D-0074`):** emissão automática via ACME (`dns-01`/`dns-account-01`/`dns-persist-01`) e upload manual para zonas e registros específicos, com chaves privadas identificadas (clássicas e PQC) e contas ACME compartilhadas sincronizadas via P2P `v5` e cifradas com `master.key`.
 
 ### Ambientes
 
@@ -110,7 +111,7 @@ consultas DNS; quem usar views deve usar a rede do host.
 |---|---|
 | Segredo do grupo, credencial inicial, chave do backup, credencial do S3 | configuração local (arquivo com permissão 0600 ou variável) |
 | Chave mestra | arquivo `master.key`, na pasta de dados, com permissão 0600; gerado no primeiro início |
-| Chaves DNSSEC e TSIG | banco, cifradas com a chave mestra |
+| Chaves DNSSEC, TSIG, chaves privadas identificadas (`KindManagedKeyVersion`) e contas ACME compartilhadas de zonas (`KindZoneCertAccount`, F23) | banco, cifradas com a chave mestra |
 | Senhas e tokens | banco, só o resumo criptográfico |
 | Chave de assinatura das versões | máquina do mantenedor, nunca no repositório |
 
@@ -177,4 +178,4 @@ Retenção de logs, backups e perfis em [004](004-dados-e-retencao.md).
 
 ## Decisões relacionadas
 
-D-0027, D-0028, D-0029, D-0033, D-0034, D-0035, D-0043, D-0050, D-0051, D-0058, D-0061, D-0062, D-0063, D-0064, D-0071
+D-0027, D-0028, D-0029 (emendada por D-0074), D-0033, D-0034, D-0035, D-0043, D-0050, D-0051, D-0058, D-0061, D-0062, D-0063, D-0064, D-0071 (emendada por D-0074), D-0074

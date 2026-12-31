@@ -59,8 +59,7 @@ documentação orienta cada cliente a usar sempre o mesmo servidor.
 
 ### Limpeza
 
-O cliente remove o TXT ao terminar. Os que sobrarem há mais de 24 horas aparecem em um aviso na tela da zona; nada é
-apagado sozinho.
+O cliente externo remove o TXT ao terminar. Os que sobrarem há mais de 24 horas aparecem em um aviso na tela da zona; nada de clientes externos é apagado sozinho. Já os valores TXT criados pelo próprio motor interno de certificados da F23 ([025](025-certificados-automaticos-e-chaves-pqc.md), `D-0074`) são adicionados sem sobrescrever TXTs de clientes externos e removidos atomicamente pelo próprio servidor ao concluir ou falhar a validação.
 
 ## Interfaces e contratos
 
@@ -80,9 +79,9 @@ Chaves TSIG cifradas no banco. Alterações em `_acme-challenge` ficam 7 dias no
 
 ## Fora de escopo
 
-- Emitir certificados para os domínios hospedados.
 - `SIG(0)`, atualização sem TSIG em zonas primárias e alteração de `SOA`/`NS` do apex via DNS UPDATE (mantidos descartados na revisão de 2026-12-24).
+- *(Nota: a restrição original de `D-0006` contra emissão de certificados para domínios hospedados foi reaberta pelo usuário em `D-0074` e especificada na F23 em [025-certificados-automaticos-e-chaves-pqc.md](025-certificados-automaticos-e-chaves-pqc.md).)*
 
 ## Decisões relacionadas
 
-D-0006, D-0020, D-0029, D-0057, D-0062, D-0067, D-0071
+D-0006 (emendada por D-0074), D-0020, D-0029 (emendada por D-0074), D-0057, D-0062, D-0067, D-0071, D-0074

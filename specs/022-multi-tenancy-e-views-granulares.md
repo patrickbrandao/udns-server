@@ -43,7 +43,9 @@ Cada atribuição `(conta, zona)` define:
   - `manage_groups_binding`: vincular, reordenar e desvincular grupos de registros na zona (requer ao menos `viewer` no grupo vinculado).
   - `manage_generate`: criar, editar e excluir regras `$GENERATE` ([023](023-generate-dinamico-direto-e-reverso.md)) naquela zona.
   - `manage_options`: alterar `disabled`, `alias_of`, `template`, `auto_ptr`, `ecs_enabled`, `confine_to_zone`, `report_channel` e `query_log` daquela zona.
-  - Em `zone_admin`, todas as capacidades acima vêm habilitadas por padrão (podendo ser restringidas individualmente). Em `editor`, vêm habilitadas por padrão apenas `manage_tsig` (compatibilidade com `010`) e `manage_groups_binding` (se aprovado), com as demais desligadas por padrão.
+  - `manage_certificates` *(F23, [025](025-certificados-automaticos-e-chaves-pqc.md), `D-0074`)*: ativar/desativar emissão automática e `dns01_enabled` na zona, configurar SANs/perfil/algoritmo, gerenciar chaves identificadas da zona, renovar, revogar e fazer upload manual de certificados.
+  - `download_certificates` *(F23, [025](025-certificados-automaticos-e-chaves-pqc.md), `D-0074`)*: baixar a chave privada (`privkey.pem` / bundle completo) dos certificados da zona e criar tokens restritos com `download_zone_certificates: true` (implícita para quem possui `manage_certificates`).
+  - Em `zone_admin`, todas as capacidades acima vêm habilitadas por padrão (podendo ser restringidas individualmente). Em `editor`, vêm habilitadas por padrão apenas `manage_tsig` (compatibilidade com `010`) e `manage_groups_binding` (se aprovado), com as demais desligadas por padrão — **ressalva F23:** quando a zona tem `dns01_enabled: true`, um `editor` com poder de edição sobre um registro específico na view padrão `@default` (respeitando `record_rules`) ganha poder self-service para solicitar, configurar, subir, renovar e baixar o certificado dedicado exclusivamente àquele FQDN (sem acesso ao certificado wildcard da zona nem a registros fora do seu escopo).
 - **Restrição opcional por padrão de registros (`record_rules`):** mesma sintaxe de `rules` da F11 (`exact` ou `*.sub` + lista de tipos), aplicável agora também diretamente na permissão da conta (além de tokens/TSIG), permitindo conceder edição a subdomínios específicos dentro de uma zona.
 
 #### B. Permissão granular por View dentro de um mesmo domínio
@@ -96,7 +98,7 @@ Para ambientes com centenas de domínios e vários clientes/equipes:
 - Um **Tenant** (`KindTenant`, identificado por `slug` `^[a-z0-9][a-z0-9_-]{0,62}$`) agrupa logicamente:
   - um conjunto de zonas atribuídas ao tenant (`tenant_id` opcional em `ZoneData`);
   - um conjunto de grupos de registros atribuídos ao tenant (`tenant_id` opcional em `RecordGroup`);
-  - cotas opcionais (`max_zones`, `max_rrsets`, `max_record_groups`, `max_views_per_zone`);
+  - cotas opcionais (`max_zones`, `max_rrsets`, `max_record_groups`, `max_views_per_zone`, e na F23 `max_zone_certificates` conforme [025](025-certificados-automaticos-e-chaves-pqc.md));
   - membros (`KindTenantMember`: conta + papel no tenant: `tenant_viewer`, `tenant_editor` ou `tenant_admin`).
 - Um `tenant_admin` pode, **exclusivamente dentro do seu tenant** e respeitando as cotas configuradas pelo Administrador Global (`D-0070`):
   - criar e excluir zonas do próprio tenant (opcionalmente restrito a sufixos permitidos `allowed_zone_suffixes`, se configurados);
@@ -114,7 +116,7 @@ O `Scope` de um token ([010](010-contas-e-acesso.md)) passa a aceitar opcionalme
 - `zones`: lista de zonas (ou `all_zones`).
 - `views`: mapa opcional `zone -> []view_name` (incluindo `"@default"`), restringindo o token a views específicas mesmo quando a conta acessa outras views.
 - `record_groups`: lista de grupos de registros permitidos (ou `all_record_groups`).
-- `capabilities`: subconjunto opt-in de capacidades (ex.: `manage_keys`, `export_private_keys` conforme [020](020-gestao-de-chaves-privadas.md), `manage_views`, `manage_generate`, etc.).
+- `capabilities`: subconjunto opt-in de capacidades (ex.: `manage_keys`, `export_private_keys` conforme [020](020-gestao-de-chaves-privadas.md), `download_zone_certificates` e `manage_certificates` conforme [025](025-certificados-automaticos-e-chaves-pqc.md), `manage_views`, `manage_generate`, etc.); na F23 aceita opcionalmente `certificates` (lista de `cert_id` / FQDNs permitidos ao token).
 - `acme_only` e `rules` continuam suportados e preservam a restrição atual à view padrão quando usados sem `views` explícitas.
 
 ## Interfaces e contratos
@@ -175,4 +177,4 @@ Ver [004-dados-e-retencao.md](004-dados-e-retencao.md):
 
 ## Decisões relacionadas
 
-D-0020, D-0021 (emendada por D-0070), D-0034, D-0053, D-0057, D-0067, D-0070
+D-0020, D-0021 (emendada por D-0070), D-0034, D-0053, D-0057, D-0067, D-0070, D-0074

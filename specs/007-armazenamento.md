@@ -52,6 +52,7 @@ Regras:
 | Grupo de registros e conjunto de registros de grupo (`KindRecordGroup`, `KindGroupRRset`, F18, [021](021-grupos-de-registros.md)) | nome do grupo; grupo, nome relativo e tipo (inclui `meta` e flag `merge`) |
 | Permissão granular por zona/view (`KindScopedPermission`), por grupo (`KindGroupPermission`), Tenant (`KindTenant`) e membro de Tenant (`KindTenantMember`, F19, [022](022-multi-tenancy-e-views-granulares.md)) | conta e zona; conta e grupo; slug do tenant; conta e tenant |
 | Regra `$GENERATE` dinâmica (`KindGenerateRule`, F21, [023](023-generate-dinamico-direto-e-reverso.md)) | zona, view e identificador próprio |
+| Chave privada identificada e versões (`KindManagedKey`, `KindManagedKeyVersion` com parte sigilosa), certificado de zona/registro e versões (`KindZoneCertificate`, `KindZoneCertificateVersion`) e conta ACME compartilhada de certificados de zona (`KindZoneCertAccount` com parte sigilosa) (F23, [025](025-certificados-automaticos-e-chaves-pqc.md), `D-0074`) | zona e `key_id` / `key_id:version`; zona e `cert_id` / `cert_id:version`; nome do perfil ACME |
 
 - No MVP, a view é sempre a padrão.
 - Os metadados por conjunto de registros (`disabled`, `comment`, `expires_at`, `auto_hints` e `weights`, F10/F11) residem na própria unidade `KindRRset` (`rrset.meta`, `change.meta`/`previous_meta`, `reserve.meta` e `dropped_rrset.meta`, introduzidas na migração 0008), nunca no item único `KindZone` (`D-0008`). Editar registros ou seus metadados não altera a versão de `KindZone`, não consome item extra no limite de 1000 itens por lote, não sujeita a zona ao teto agregado de 511 KB em `KindZone`, restaura e limpa metadados atomicamente em `Store.Restore` e `DNS UPDATE`, e mantém atualização incremental (`patchZone`) e histórico `IXFR`. A migração 0008 transfere automaticamente `ZoneData.RRsetMeta` legado para `rrset.meta`, e a leitura mantém fallback retrocompatível para lotes/cópias de nós da versão minor anterior (`D-0034`).
@@ -113,9 +114,9 @@ um instante do histórico.
 
 ### Segredos
 
-- Chaves DNSSEC e TSIG são cifradas com AES-256-GCM e a chave mestra.
-- Só conta, token, chave TSIG e chave DNSSEC têm parte sigilosa. Um lote que a traga, ou diga que ela falta, em outro tipo
-  de item é recusado.
+- Chaves DNSSEC, chaves TSIG, chaves privadas identificadas (`KindManagedKeyVersion`) e contas ACME compartilhadas (`KindZoneCertAccount`) são cifradas com AES-256-GCM e a chave mestra.
+- Só conta, token, chave TSIG, chave DNSSEC, versão de chave privada identificada (`KindManagedKeyVersion`) e conta ACME compartilhada (`KindZoneCertAccount`, protocolo P2P `v5`) têm parte sigilosa. Um lote que a traga, ou diga que ela falta, em outro tipo de item é recusado.
+- Itens de certificados de zona/registro e chaves privadas identificadas (inclusive histórico de 5–30 anos) residem apenas no SQLite e são lidos sob demanda pela API/MCP/cert-manager, nunca ocupando memória do snapshot imutável de respostas DNS (`025`).
 - Sem a chave mestra correta, o processo não inicia e explica o motivo.
 - O banco guarda um verificador da chave, que distingue chave errada de banco danificado. Uma chave ausente só é
   criada quando ainda não há banco.
@@ -166,4 +167,4 @@ Todos os itens acima, mais registros de acesso e auditoria, que não são versio
 
 ## Decisões relacionadas
 
-D-0008, D-0009, D-0017, D-0019, D-0025, D-0035, D-0043, D-0062, D-0063, D-0064, D-0066, D-0068, D-0069, D-0070, D-0071, D-0072
+D-0008, D-0009, D-0017, D-0019, D-0025, D-0035, D-0043, D-0062, D-0063, D-0064, D-0066, D-0068, D-0069, D-0070, D-0071, D-0072, D-0074

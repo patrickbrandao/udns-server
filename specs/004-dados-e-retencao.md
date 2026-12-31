@@ -25,6 +25,7 @@ Não têm prazo; só saem por ação de um usuário.
 | Contas e permissões, com a data de criação e o valor aleatório que encerra as sessões da conta (incluindo permissões granulares por zona/view `KindScopedPermission`, por grupo `KindGroupPermission`, Tenants `KindTenant` e membros `KindTenantMember` na F19, `022`) | sim |
 | Grupos de registros reutilizáveis (`KindRecordGroup`, `KindGroupRRset`, com `tenant_id` opcional na F19) e vínculos ordenados `record_groups` em zonas e views (F18, `021`) | sim |
 | Regras `$GENERATE` dinâmicas (`KindGenerateRule`) por zona/view e seus vínculos bidirecionais direto ↔ reverso (F21, `023`) | sim |
+| Versões oficiais ativas de chaves privadas identificadas (`KindManagedKey`, `KindManagedKeyVersion` — suíte assimétrica clássica e PQC cifrada com `master.key`), certificados de zona e de registro (`KindZoneCertificate`, `KindZoneCertificateVersion`, com PEMs públicos e hashes SHA-256) e contas ACME compartilhadas por perfil (`KindZoneCertAccount`, cifrada com `master.key`) (F23, `025`, `D-0074`) | sim |
 | Chaves DNSSEC em uso e estado do DNSSEC da zona (incluindo marcações replicadas `withdrawn` — para chaves reserva de algoritmo diferente já retiradas ou chaves com parte privada descartada via `lost_private` — e `from_spare` em `DSRemoved`) | sim |
 | Lista de servidores do grupo | sim |
 | Configuração local e chave mestra | não |
@@ -87,6 +88,9 @@ As variáveis e chaves da última coluna são descritas em [016](016-configuraca
 | Chave privada TLS e metadados pendentes de CSR (`tls/pending-csr.key.enc` cifrada com `master.key` e `tls/pending-csr.json`, F20, `020`) | 30 dias sem conclusão (ou remoção imediata ao concluir/cancelar o CSR) | conclusão/cancelamento ou limpeza diária | fixo |
 | Cache LRU de assinaturas DNSSEC *on-the-fly* e provas RFC 4470 de zonas com `$GENERATE`/`Auto-PTR` dinâmico (`023`, F21) | até metade de `dnssec.dynamic_sig_ttl` (padrão 3 h), edição/rollover ou reinício; teto de `dnssec.dynamic_cache_size` (padrão 16.384 entradas) | memória do processo (evicção LRU e invalidação em mudanças) | `dnssec.dynamic_cache_size`, `dnssec.dynamic_sig_ttl` |
 | Contadores de limite de taxa de assinaturas DNSSEC *on-the-fly* por origem (`/24` IPv4, `/56` IPv6, teto de 4.096 redes em *token bucket*, F21, `023`) | até o processo reiniciar (*token bucket* em memória) | memória do processo | `dnssec.dynamic_sign_rate`, `dnssec.dynamic_sign_rate_per_net` |
+| Versões anteriores/históricas de chaves privadas identificadas (`KindManagedKeyVersion` substituídas/aposentadas) e certificados de zona/registro (`KindZoneCertificateVersion` anteriores/expirados/revogados) (F23, `025`, `D-0074`) | 5 anos (`1825d`), configurável entre `90d` e `30y` (a versão oficial ativa e chaves ainda referenciadas por certificados retidos nunca são removidas) | limpeza diária | `retention.certificates` / `UDNS_RETENTION_CERTIFICATES` |
+| Estado em memória de sonda de delegação ACME, backoff de tentativas e cache de respostas ARI (RFC 9773) por certificado (F23, `025`) | até o próximo ciclo/renovação ou reinício | memória do processo | `zone_certificates.*` |
+| Arquivo de cache de ETag local do comando cliente `udns-server cert pull` (`<out>/.udns-etag`, sem segredos, F23, `025`) | enquanto o diretório de saída existir | sobrescrito a cada atualização pelo cliente CLI | `--out` na CLI |
 
 O registro de consultas de uma **zona** pode ficar ligado por tempo indefinido, por escolha do administrador. Nesse
 caso, o limite de tamanho dos arquivos impede que o disco encha.
@@ -120,4 +124,4 @@ auditoria até o fim do prazo deles.
 
 ## Decisões relacionadas
 
-D-0037, D-0038, D-0039, D-0060, D-0062, D-0063, D-0064, D-0069, D-0070, D-0071, D-0072, D-0073
+D-0037, D-0038, D-0039 (emendada por D-0074), D-0060, D-0062, D-0063, D-0064, D-0069, D-0070, D-0071, D-0072, D-0073, D-0074

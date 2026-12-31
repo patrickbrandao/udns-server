@@ -80,7 +80,8 @@ Em `/metrics`, na porta 2055, só em 127.0.0.1 por padrão. Prefixo `udns_`. No 
 - registros de log descartados, por fila e destino;
 - último backup com sucesso, por destino;
 - transferências AXFR/IXFR/XoT/XoQ (saída e entrada), envios de NOTIFY, tempo restante até expiração de zonas Secondary, contagem de membros de Catalog Zones e encaminhamentos de DNS UPDATE (F15, [019](019-transferencias-secundarias-e-catalogo.md));
-- contadores operacionais adicionais (F17, `D-0064`): `udns_answers_without_aa_total` (delegações), `udns_responses_truncated_total`, `udns_socket_rx_errors_total`, `udns_socket_tx_errors_total` e gauge `udns_zone_memory_bytes` (quando métricas por zona estiverem ativas ou no total consolidado).
+- contadores operacionais adicionais (F17, `D-0064`): `udns_answers_without_aa_total` (delegações), `udns_responses_truncated_total`, `udns_socket_rx_errors_total`, `udns_socket_tx_errors_total` e gauge `udns_zone_memory_bytes` (quando métricas por zona estiverem ativas ou no total consolidado);
+- certificados automáticos por zona/registro (F23, [025](025-certificados-automaticos-e-chaves-pqc.md), `D-0074`): `udns_zone_certificates_total{status}`, `udns_zone_certificate_expiry_seconds`, `udns_zone_certificate_issuance_total{profile,result}`, `udns_zone_certificate_delegation_checks_total{mode,result}` e `udns_zone_certificate_downloads_total{artifact,status}`.
 
 Na F7 ([018](018-dot-e-doh.md)), os transportes `dot` e `doh` somam-se a `udp` e `tcp` nos logs de consulta e nas métricas DNS; na F14 (`D-0061`), acrescentam-se `doq` e `doh-h3`, e na F15 (`D-0062`), `xot` e `xoq` para transferências. Nomes de zona só entram em métricas se o operador ativar, para não criar séries demais. Na F17 (`D-0064`), a opção `metrics.inhibit_zero` permite omitir séries zeradas de tipos/rcodes pouco usados para reduzir cardinalidade no Prometheus.
 
@@ -109,4 +110,4 @@ Prazos e limites em [004](004-dados-e-retencao.md).
 
 ## Decisões relacionadas
 
-D-0036, D-0038, D-0039, D-0060, D-0061, D-0062, D-0064
+D-0036, D-0038, D-0039, D-0060, D-0061, D-0062, D-0064, D-0074

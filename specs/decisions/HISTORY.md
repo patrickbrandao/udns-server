@@ -15,7 +15,7 @@ Perguntas em aberto ficam nas specs até haver uma decisão.
 | [D-0003](0003-produto-e-escopo.md) | Produto, MVP e limites | aceita | escopo só interno; um único operador; MVP sem DNSSEC; MVP de um servidor; tudo de uma vez |
 | [D-0004](0004-rfcs-do-nucleo.md) | Compromisso com o núcleo de RFCs | aceita | todas as RFCs vigentes, na 1.0 ou por matriz |
 | [D-0005](0005-metas-numericas.md) | Escala, desempenho e propagação | provisória (revisar se o teste de sincronização mostrar que 1 s em 99% é inviável) | escala média ou grande; 2 mil ou 50 mil consultas/s; propagação em 5 s ou 60 s |
-| [D-0006](0006-acme-dns01.md) | ACME DNS-01 por API e por DNS UPDATE | aceita | só API; RFC 2136 adiado; emitir certificados dos domínios hospedados |
+| [D-0006](0006-acme-dns01.md) | ACME DNS-01 por API e por DNS UPDATE | aceita (emissão de certificados de domínios hospedados reaberta por D-0074) | só API; RFC 2136 adiado; emitir certificados dos domínios hospedados (reaberta por D-0074) |
 | [D-0007](0007-sucesso-do-mvp.md) | MVP validado por testes automatizados | aceita | domínio real por 30 dias; todos os domínios migrados |
 | [D-0008](0008-unidade-de-sincronizacao.md) | Conjunto de registros com lote | aceita | zona inteira; conjunto sem lote |
 | [D-0009](0009-relogio-logico-hibrido.md) | Ordem por relógio lógico híbrido | aceita | só o relógio; conflito para o usuário resolver |
@@ -38,7 +38,7 @@ Perguntas em aberto ficam nas specs até haver uma decisão.
 | [D-0026](0026-interface-react.md) | React e TypeScript | aceita | HTML do servidor com htmx; Svelte |
 | [D-0027](0027-entrega-e-plataformas.md) | Binário e imagem Docker, em Linux | aceita | só binário; só imagem; pacotes .deb e .rpm; só amd64; FreeBSD |
 | [D-0028](0028-rede-portas-e-pastas.md) | Portas diretas, redirecionadas ou atrás de proxy | aceita | obrigar rede do host; obrigar portas publicadas |
-| [D-0029](0029-certificado-do-servidor.md) | Certificado por arquivo ou ACME | aceita | só arquivo; ACME depois do MVP |
+| [D-0029](0029-certificado-do-servidor.md) | Certificado por arquivo ou ACME | aceita (complementada para domínios hospedados por D-0074) | só arquivo; ACME depois do MVP |
 | [D-0030](0030-configuracao-yaml.md) | YAML e variáveis de ambiente | aceita | TOML; só variáveis |
 | [D-0031](0031-licenca-idioma-e-docs.md) | Apache 2.0, inglês e docs no repositório | aceita | MIT; AGPL; GPL; português; site próprio; ajuda embutida |
 | [D-0032](0032-testes-e-cobertura.md) | Comparar com outros servidores e cobertura por área | aceita | só exemplos das RFCs; só uma biblioteca DNS; 80% em tudo; sem mínimo |
@@ -48,7 +48,7 @@ Perguntas em aberto ficam nas specs até haver uma decisão.
 | [D-0036](0036-monitoramento.md) | Métricas, logs, saúde e painel | aceita | alertas por webhook; sem métricas |
 | [D-0037](0037-backup-local-e-s3.md) | Backup local cifrado e envio para S3 | aceita | só local; só por comando; sem backup |
 | [D-0038](0038-logs-e-consultas.md) | Registro de consultas sob demanda e fila própria | aceita | sempre ligado; por amostra; esperar espaço na fila |
-| [D-0039](0039-retencao.md) | Prazos padrão de retenção | aceita | histórico por 1 ano ou sem prazo; acessos por 30 dias ou 6 meses |
+| [D-0039](0039-retencao.md) | Prazos padrão de retenção | aceita (estendida com retenção de certificados/chaves históricas de 5 anos por D-0074) | histórico por 1 ano ou sem prazo; acessos por 30 dias ou 6 meses |
 | [D-0040](0040-agentes-e-papeis.md) | Claude Code e cinco papéis | aceita | cópias para o Codex; sem subagentes; três papéis; agente geral |
 | [D-0041](0041-git-direto-no-principal.md) | Mudanças direto no branch principal | aceita | branch com PR aprovado; merge pelo revisor |
 | [D-0042](0042-alteracao-de-specs.md) | Agentes ajustam detalhes; o usuário decide o resto | aceita | só o usuário altera; toda mudança por proposta |
@@ -80,6 +80,7 @@ Perguntas em aberto ficam nas specs até haver uma decisão.
 | [D-0068](0068-armazenamento-sync-p2p-ecs-e-dnssec.md) | Armazenamento de metadados por RRset, streaming P2P cifrado, ECS RFC 7871 e DNSSEC (`DEC-P04..P08`) | aceita | ECS `<= effLen`; `RRsetMeta` em `KindZone`; snapshot 128 MiB/texto plano; `RRSIG`/`NSEC3` em `dns.Zone` sem `covered_type`; rollover sem `published` |
 | [D-0069](0069-grupos-de-registros.md) | Grupos de registros reutilizáveis (`override` padrão + `merge: true` por RRset, N:N ordenado) | aceita | sobrescrita rígida sem `merge`; mesclagem implícita automática; copiar RRsets para cada zona |
 | [D-0070](0070-multi-tenancy-e-views-granulares.md) | Multi-tenancy e permissões granulares por domínio, view, grupo e Tenants (emenda `D-0021`) | aceita | `tenant_admin` criar contas locais; omitir Tenants; vazar herança da view padrão ou manter nós antigos abertos em rolling upgrade |
-| [D-0071](0071-gestao-completa-chaves-privadas.md) | Gestão completa de chaves privadas em Web, API e MCP com flags opt-in e `mcp.key_management: lifecycle` padrão (emenda `D-0053`) | aceita | `mcp.key_management: full` padrão; vedar exportação em texto claro ou toda exportação; HSM/cofre externo |
+| [D-0071](0071-gestao-completa-chaves-privadas.md) | Gestão completa de chaves privadas em Web, API e MCP com flags opt-in e `mcp.key_management: lifecycle` padrão (emenda `D-0053`) | aceita (controles configuráveis de download sem senha/reauth e suíte PQC emendados por D-0074) | `mcp.key_management: full` padrão; vedar exportação em texto claro ou toda exportação; HSM/cofre externo |
 | [D-0072](0072-generate-dinamico-e-dnssec-on-the-fly.md) | Diretiva `$GENERATE` dinâmica direto ↔ reverso (`suppress_paired_override: true`) e DNSSEC on-the-fly RFC 4470 (emenda `D-0016` e `D-0057`) | aceita | restringir `$GENERATE` a zonas sem DNSSEC; limitar expansão estática a 4.096; `suppress_paired_override: false` padrão |
 | [D-0073](0073-navegacao-arvore-paginacao-e-busca-global.md) | Navegação avançada: listagem completa (`All`), paginação configurável, árvore de domínios/grupos e busca global RE2 | aceita | indexador externo; regex PCRE com backtracking; remover paginação por cursor |
+| [D-0074](0074-certificados-automaticos-e-chaves-assimetricas-pqc.md) | Certificados automáticos por zona/registro, suíte assimétrica completa PQC, histórico de 5 anos e controles configuráveis (emenda `D-0006`, `D-0029`, `D-0039`, `D-0071`) | aceita | manter certificação de zonas fora de escopo; reauth/passphrase hard-coded; adiar PQC; resolvedor externo obrigatório; rotação forçada sem opção de reuso; lib DNS externa |

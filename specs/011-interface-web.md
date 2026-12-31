@@ -33,6 +33,7 @@ Depende de: 009, 010
 | Chaves privadas | painel unificado **Keys** (DNSSEC, TSIG, TLS/ACME com CSR/upload e System Keys, [020](020-gestao-de-chaves-privadas.md)) | F20 |
 | `$GENERATE` | aba **Generate** na zona (sintaxe BIND/CIDR, vínculo direto ↔ reverso, live preview e simulador de override, [023](023-generate-dinamico-direto-e-reverso.md)) | F21 |
 | Navegação, árvore e busca global | modo `All` virtualizado, paginação configurável, visão **Tree** (domínios + grupos) e busca global `/search` + atalho `/` ou `Ctrl+K` ([024](024-navegacao-arvore-paginacao-e-busca-global.md)) | F22 |
+| Certificados de zona/registro e suíte assimétrica PQC | opção de certificado na criação de zona, toggle dedicado no registro (self-service por editor), aba **Certificate** na zona (status, hashes, downloads sem senha por padrão, histórico de 5 anos, upload manual, snippets `curl`/`cert pull`) e abas **Zone Certificates** e **Managed Keys** no painel **Keys** ([025](025-certificados-automaticos-e-chaves-pqc.md)) | F23 |
 
 Regras:
 
@@ -66,4 +67,4 @@ Guarda no navegador só preferências de exibição. Nenhum token ou dado de zon
 
 ## Decisões relacionadas
 
-D-0018, D-0026, D-0031, D-0054, D-0055, D-0057, D-0069, D-0070, D-0071, D-0072, D-0073
+D-0018, D-0026, D-0031, D-0054, D-0055, D-0057, D-0069, D-0070, D-0071, D-0072, D-0073, D-0074
