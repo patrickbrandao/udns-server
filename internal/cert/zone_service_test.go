@@ -14,6 +14,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -474,6 +475,7 @@ func TestZoneCertServiceConfigureRecordQuotasManualUploadAndAtomicBundle(t *test
 	if err != nil {
 		t.Fatalf("BuildCertificateBundle(latest): %v", err)
 	}
+	defer bundleV2.Clear()
 	if bundleV2.CertVersion != 2 || bundleV2.KeyVersion != 2 || bundleV2.ETag != FormatETag(bundleV2.Hashes.BundleSHA256) {
 		t.Fatalf("unexpected v2 bundle: ver=%d keyVer=%d etag=%q", bundleV2.CertVersion, bundleV2.KeyVersion, bundleV2.ETag)
 	}
@@ -504,10 +506,11 @@ func TestZoneCertServiceConfigureRecordQuotasManualUploadAndAtomicBundle(t *test
 	if err != nil {
 		t.Fatalf("BuildCertificateBundle(v1): %v", err)
 	}
+	defer bundleV1.Clear()
 	if bundleV1.CertVersion != 1 || bundleV1.KeyVersion != 1 || bundleV1.KeyAlgorithm != "ecdsa-p384" {
 		t.Fatalf("v1 bundle broke historical binding: %+v", bundleV1)
 	}
-	v1KeyParsed, err := ParseAsymmetricPrivateKey([]byte(bundleV1.PrivateKey), nil)
+	v1KeyParsed, err := ParseAsymmetricPrivateKey(bundleV1.PrivateKeyPEM, nil)
 	if err != nil {
 		t.Fatalf("parse v1 bundle private key: %v", err)
 	}
@@ -640,8 +643,12 @@ func TestZoneCertServiceEdgeCasesSANsExpandedPQCAndGlobalKeyMatch(t *testing.T) 
 	}
 	// BuildCertificateBundle for global-key-bound cert succeeds.
 	b, err := svc.BuildCertificateBundle(ctx, z, "web.example.com", 0, true, ExportKeyOptions{})
-	if err != nil || b.PrivateKey == "" {
+	if err != nil || len(b.PrivateKeyPEM) == 0 {
 		t.Fatalf("BuildCertificateBundle(global key): err=%v", err)
+	}
+	b.Clear()
+	if len(b.PrivateKeyPEM) != 0 {
+		t.Fatal("expected Clear() to wipe PrivateKeyPEM")
 	}
 
 	// 5. ConfigureZoneCertificate update path (disabling apex, updating extra SANs, toggling enabled=false).
@@ -672,5 +679,382 @@ func TestZoneCertServiceEdgeCasesSANsExpandedPQCAndGlobalKeyMatch(t *testing.T) 
 	})
 	if err != nil || cfgRec2.Data.Status != store.ZoneCertStatusDisabled {
 		t.Fatalf("expected disabled status, got %+v err=%v", cfgRec2.Data, err)
+	}
+}
+
+func TestZoneCertServiceTask163ReviewFixes(t *testing.T) {
+	ctx := context.Background()
+	st := openTestCertStore(t)
+	z := mustCreatePrimaryZone(t, st, "example.com.", store.ZoneData{})
+	z2 := mustCreatePrimaryZone(t, st, "second.example.", store.ZoneData{})
+
+	now := time.Date(2026, 12, 31, 16, 0, 0, 0, time.UTC)
+	svc, err := NewZoneCertService(ZoneCertServiceConfig{
+		Store: st,
+		Now:   func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. [M2] Reject CanSign == false algorithms across ConfigureZoneCertificate,
+	// CreateRecordCertificate, UploadManualCertificate, and UpdateManagedKeyPolicy (TLS usage).
+	nonSignAlgs := []string{"ml-kem-768", "xwing", "x25519", "x448", "brainpool-p256r1"}
+	for _, alg := range nonSignAlgs {
+		if _, err := svc.ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+			Enabled:      true,
+			KeyID:        "bad-" + alg,
+			KeyAlgorithm: alg,
+		}); !errors.Is(err, ErrUnsupportedAlgorithm) {
+			t.Errorf("ConfigureZoneCertificate(%s) = %v, want ErrUnsupportedAlgorithm", alg, err)
+		}
+		if _, err := svc.CreateRecordCertificate(ctx, z, CreateRecordCertRequest{
+			RecordName:   "rec.example.com",
+			Enabled:      true,
+			KeyID:        "badrec-" + alg,
+			KeyAlgorithm: alg,
+		}); !errors.Is(err, ErrUnsupportedAlgorithm) {
+			t.Errorf("CreateRecordCertificate(%s) = %v, want ErrUnsupportedAlgorithm", alg, err)
+		}
+	}
+
+	// Existing non-signing key (e.g. Usage="pqc", ml-kem-768) cannot be bound to TLS cert.
+	if _, _, err := svc.CreateManagedKey(ctx, CreateManagedKeyRequest{
+		Zone:      z,
+		KeyID:     "kem-key",
+		Algorithm: "ml-kem-768",
+		Usage:     "pqc",
+	}); err != nil {
+		t.Fatalf("CreateManagedKey(ml-kem-768, pqc): %v", err)
+	}
+	if _, err := svc.ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+		Enabled: true,
+		KeyID:   "kem-key",
+	}); !errors.Is(err, ErrUnsupportedAlgorithm) {
+		t.Fatalf("ConfigureZoneCertificate(existing ml-kem-768) = %v, want ErrUnsupportedAlgorithm", err)
+	}
+
+	// TLS ManagedKey policy rejects switching algorithm to CanSign==false; non-TLS pqc key allows it.
+	tlsKeyRec, _, err := svc.CreateManagedKey(ctx, CreateManagedKeyRequest{
+		Zone:      z,
+		KeyID:     "tls-key-a",
+		Algorithm: "ecdsa-p256",
+		Usage:     "tls",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badAlg := "x25519"
+	if _, err := svc.UpdateManagedKeyPolicy(ctx, z, "tls-key-a", ManagedKeyPolicyPatch{
+		Algorithm: &badAlg,
+	}); !errors.Is(err, ErrUnsupportedAlgorithm) {
+		t.Fatalf("UpdateManagedKeyPolicy(tls -> x25519) = %v, want ErrUnsupportedAlgorithm", err)
+	}
+	okKem := "ml-kem-1024"
+	if _, err := svc.UpdateManagedKeyPolicy(ctx, z, "kem-key", ManagedKeyPolicyPatch{
+		Algorithm: &okKem,
+	}); err != nil {
+		t.Fatalf("UpdateManagedKeyPolicy(pqc -> ml-kem-1024) should succeed: %v", err)
+	}
+
+	// 2. [M2] Switching key_id updates KeyVersion to target key's CurrentVersion, and
+	// conflicting KeyAlgorithm against existing key is rejected.
+	if _, _, err := svc.RotateManagedKey(ctx, z, "tls-key-a", RotateManagedKeyRequest{Reason: "bump-v2"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.CreateManagedKey(ctx, CreateManagedKeyRequest{
+		Zone:      z,
+		KeyID:     "tls-key-b",
+		Algorithm: "ecdsa-p384",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.RotateManagedKey(ctx, z, "tls-key-b", RotateManagedKeyRequest{Reason: "v2"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.RotateManagedKey(ctx, z, "tls-key-b", RotateManagedKeyRequest{Reason: "v3"}); err != nil {
+		t.Fatal(err)
+	}
+	// Reject conflicting KeyAlgorithm vs existing tls-key-a (ecdsa-p256 vs rsa-2048).
+	if _, err := svc.ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+		Enabled:      true,
+		KeyID:        "tls-key-a",
+		KeyAlgorithm: "rsa-2048",
+	}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("ConfigureZoneCertificate conflicting KeyAlgorithm = %v, want ErrInvalidInput", err)
+	}
+	if _, err := svc.CreateRecordCertificate(ctx, z, CreateRecordCertRequest{
+		RecordName:   "conflict.example.com",
+		Enabled:      true,
+		KeyID:        "tls-key-a",
+		KeyAlgorithm: "rsa-2048",
+	}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("CreateRecordCertificate conflicting KeyAlgorithm = %v, want ErrInvalidInput", err)
+	}
+	// Bind default cert to tls-key-a (v2), then switch to tls-key-b (v3) -> KeyVersion must update to 3!
+	c1, err := svc.ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+		Enabled: true,
+		KeyID:   "tls-key-a",
+	})
+	if err != nil || c1.Data.KeyVersion != 2 {
+		t.Fatalf("ConfigureZoneCertificate(tls-key-a): keyVer=%d err=%v", c1.Data.KeyVersion, err)
+	}
+	c2, err := svc.ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+		Enabled: true,
+		KeyID:   "tls-key-b",
+	})
+	if err != nil || c2.Data.KeyID != "tls-key-b" || c2.Data.KeyVersion != 3 || c2.Data.KeyAlgorithm != "ecdsa-p384" {
+		t.Fatalf("switching key_id failed to update KeyVersion: %+v err=%v", c2.Data, err)
+	}
+
+	// 3. [Low #5] ExpectedVersion optimistic concurrency on UpdateManagedKeyPolicy, ConfigureZoneCertificate, UploadManualCertificate.
+	staleVer := tlsKeyRec.Version // version before RotateManagedKey
+	desc := "stale"
+	var conflictErr *store.ConflictError
+	if _, err := svc.UpdateManagedKeyPolicy(ctx, z, "tls-key-a", ManagedKeyPolicyPatch{
+		Description:     &desc,
+		ExpectedVersion: &staleVer,
+	}); !errors.As(err, &conflictErr) {
+		t.Fatalf("UpdateManagedKeyPolicy(stale ExpectedVersion) = %v, want ConflictError", err)
+	}
+	if _, err := svc.ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+		Enabled:         true,
+		KeyID:           "tls-key-b",
+		ExpectedVersion: &c1.Version, // stale!
+	}); !errors.As(err, &conflictErr) {
+		t.Fatalf("ConfigureZoneCertificate(stale ExpectedVersion) = %v, want ConflictError", err)
+	}
+
+	// 4. [M3] DeleteManagedKey refuses keys referenced by disabled cert OR retained cert versions (zone + global).
+	// Disable default cert (still bound to tls-key-b) -> DeleteManagedKey must refuse!
+	cDisabled, err := svc.ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+		Enabled: false,
+		KeyID:   "tls-key-b",
+	})
+	if err != nil || cDisabled.Data.Status != store.ZoneCertStatusDisabled {
+		t.Fatalf("disable cert: %+v err=%v", cDisabled.Data, err)
+	}
+	if err := svc.DeleteManagedKey(ctx, z, "tls-key-b", EditActor{}); !errors.Is(err, ErrManagedKeyInUse) {
+		t.Fatalf("DeleteManagedKey on disabled cert = %v, want ErrManagedKeyInUse", err)
+	}
+
+	// Global key bound to manual cert in z2, then deleted with keepHistory=true -> retained version STILL blocks DeleteManagedKey!
+	if _, _, err := svc.CreateManagedKey(ctx, CreateManagedKeyRequest{
+		Zone:      dns.Name{},
+		KeyID:     "global-retained",
+		Algorithm: "ecdsa-p256",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gKey, _, err := svc.loadManagedKeyAsymmetric(ctx, dns.Name{}, "global-retained", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gKey.Clear()
+	_, _, z2FullPEM := mustSignTestCertPEM(t, gKey, []string{"second.example", "*.second.example"}, now.Add(-time.Hour), now.Add(365*24*time.Hour))
+	upZ2, _, err := svc.UploadManualCertificate(ctx, z2, "default", UploadManualCertRequest{
+		CertPEM: z2FullPEM,
+	})
+	if err != nil || !upZ2.Data.KeyIsGlobal {
+		t.Fatalf("UploadManualCertificate(z2 global): %+v err=%v", upZ2.Data, err)
+	}
+	// [M4] Verify matched ManagedKey Bindings updated on keyless manual upload!
+	mkG, err := st.GetManagedKey(ctx, dns.Name{}, "global-retained")
+	if err != nil || !slices.Contains(mkG.Data.Bindings, "default") {
+		t.Fatalf("expected Bindings to include default after keyless manual upload, got %+v err=%v", mkG.Data.Bindings, err)
+	}
+
+	// [M4] Uploading new PrivateKeyPEM to existing global-key-bound cert with KeyID=="" && !KeyIsGlobal respects existing.Data.KeyIsGlobal!
+	gKey2, _ := GenerateAsymmetricKey(AlgECDSAP256, GenerateKeyOptions{})
+	defer gKey2.Clear()
+	gKey2PEM, _ := MarshalPrivateKeyPEM(gKey2, ExportKeyOptions{})
+	defer clear(gKey2PEM)
+	_, _, z2FullPEM2 := mustSignTestCertPEM(t, gKey2, []string{"second.example", "*.second.example"}, now.Add(-time.Hour), now.Add(365*24*time.Hour))
+
+	// First test stale ExpectedVersion on UploadManualCertificate.
+	if _, _, err := svc.UploadManualCertificate(ctx, z2, "default", UploadManualCertRequest{
+		CertPEM:         z2FullPEM2,
+		PrivateKeyPEM:   gKey2PEM,
+		ExpectedVersion: &c1.Version, // wrong version!
+	}); !errors.As(err, &conflictErr) {
+		t.Fatalf("UploadManualCertificate(stale ExpectedVersion) = %v, want ConflictError", err)
+	}
+
+	upZ2v2, _, err := svc.UploadManualCertificate(ctx, z2, "default", UploadManualCertRequest{
+		CertPEM:         z2FullPEM2,
+		PrivateKeyPEM:   gKey2PEM,
+		ExpectedVersion: &upZ2.Version,
+	})
+	if err != nil {
+		t.Fatalf("UploadManualCertificate(preserve global): %v", err)
+	}
+	if !upZ2v2.Data.KeyIsGlobal || upZ2v2.Data.KeyID != "global-retained" || upZ2v2.Data.KeyVersion != 2 {
+		t.Fatalf("UploadManualCertificate did not preserve existing global key: %+v", upZ2v2.Data)
+	}
+	if _, err := st.GetManagedKey(ctx, z2, "global-retained"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected no duplicate zone key created when rotating existing global key, got err=%v", err)
+	}
+
+	// Delete z2 cert with keepHistory=true -> retained version must still block DeleteManagedKey(global-retained)!
+	if err := svc.DeleteZoneCertificate(ctx, z2, "default", true, EditActor{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.DeleteManagedKey(ctx, dns.Name{}, "global-retained", EditActor{}); !errors.Is(err, ErrManagedKeyInUse) {
+		t.Fatalf("DeleteManagedKey with retained global cert version = %v, want ErrManagedKeyInUse", err)
+	}
+
+	// 5. [M4] parseAndValidateZoneCertChain rejects leaf.IsCA, broken Issuer/Subject chain, and invalid signature;
+	// UploadManualCertificate rejects non-signing privkey, record SAN mismatch, and never stores wildcard in RecordName.
+	caKey1, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	leafAsCA := &x509.Certificate{
+		SerialNumber:          big.NewInt(77),
+		Subject:               pkix.Name{CommonName: "example.com"},
+		DNSNames:              []string{"example.com"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	leafAsCADER, _ := x509.CreateCertificate(rand.Reader, leafAsCA, leafAsCA, &caKey1.PublicKey, caKey1)
+	leafAsCAPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafAsCADER})
+	if _, err := parseAndValidateZoneCertChain(leafAsCAPEM, z, now, false); !errors.Is(err, ErrInvalidCertChain) {
+		t.Fatalf("expected ErrInvalidCertChain for leaf.IsCA=true, got %v", err)
+	}
+
+	// Broken chain: leaf issued by CA1, paired with unrelated CA2 intermediate.
+	ca1Tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "CA One"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(48 * time.Hour),
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	ca1DER, _ := x509.CreateCertificate(rand.Reader, ca1Tmpl, ca1Tmpl, &caKey1.PublicKey, caKey1)
+	ca1Cert, _ := x509.ParseCertificate(ca1DER)
+
+	caKey2, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	ca2Tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		Subject:               pkix.Name{CommonName: "CA Two"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(48 * time.Hour),
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	ca2DER, _ := x509.CreateCertificate(rand.Reader, ca2Tmpl, ca2Tmpl, &caKey2.PublicKey, caKey2)
+
+	leafKey, _ := GenerateAsymmetricKey(AlgECDSAP256, GenerateKeyOptions{})
+	defer leafKey.Clear()
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(3),
+		Subject:      pkix.Name{CommonName: "example.com"},
+		DNSNames:     []string{"example.com"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
+	}
+	leafDER, _ := x509.CreateCertificate(rand.Reader, leafTmpl, ca1Cert, &leafKey.ecdsaKey.PublicKey, caKey1)
+	brokenIssuerPEM := append(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca2DER})...,
+	)
+	if _, err := parseAndValidateZoneCertChain(brokenIssuerPEM, z, now, false); !errors.Is(err, ErrInvalidCertChain) {
+		t.Fatalf("expected ErrInvalidCertChain for mismatched Issuer/Subject, got %v", err)
+	}
+
+	// Forged signature: CA2 has same Subject DN ("CA One") as CA1, but different key!
+	forgedCATmpl := *ca1Tmpl
+	forgedCATmpl.SerialNumber = big.NewInt(99)
+	forgedCADER, _ := x509.CreateCertificate(rand.Reader, &forgedCATmpl, &forgedCATmpl, &caKey2.PublicKey, caKey2)
+	forgedSigPEM := append(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: forgedCADER})...,
+	)
+	if _, err := parseAndValidateZoneCertChain(forgedSigPEM, z, now, false); !errors.Is(err, ErrInvalidCertChain) {
+		t.Fatalf("expected ErrInvalidCertChain for invalid intermediate signature, got %v", err)
+	}
+
+	// UploadManualCertificate with non-signing private key (X25519) rejected!
+	x25519Key, _ := GenerateAsymmetricKey(AlgX25519, GenerateKeyOptions{})
+	defer x25519Key.Clear()
+	x25519PEM, _ := MarshalPrivateKeyPEM(x25519Key, ExportKeyOptions{})
+	defer clear(x25519PEM)
+	validCertPEM := append(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca1DER})...,
+	)
+	if _, _, err := svc.UploadManualCertificate(ctx, z, "x25519-cert", UploadManualCertRequest{
+		CertPEM:       validCertPEM,
+		PrivateKeyPEM: x25519PEM,
+	}); !errors.Is(err, ErrUnsupportedAlgorithm) {
+		t.Fatalf("UploadManualCertificate(X25519 privkey) = %v, want ErrUnsupportedAlgorithm", err)
+	}
+
+	// Existing record-scoped cert ("mail.example.com") rejects manual upload whose SANs do not cover mail.example.com!
+	if _, err := svc.CreateRecordCertificate(ctx, z, CreateRecordCertRequest{
+		RecordName: "mail.example.com",
+		Mode:       store.ZoneCertModeManual,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	otherKey, _ := GenerateAsymmetricKey(AlgECDSAP256, GenerateKeyOptions{})
+	defer otherKey.Clear()
+	otherKeyPEM, _ := MarshalPrivateKeyPEM(otherKey, ExportKeyOptions{})
+	defer clear(otherKeyPEM)
+	_, _, wrongSANPEM := mustSignTestCertPEM(t, otherKey, []string{"web.example.com"}, now.Add(-time.Hour), now.Add(24*time.Hour))
+	if _, _, err := svc.UploadManualCertificate(ctx, z, "mail.example.com", UploadManualCertRequest{
+		CertPEM:       wrongSANPEM,
+		PrivateKeyPEM: otherKeyPEM,
+	}); !errors.Is(err, ErrInvalidSAN) {
+		t.Fatalf("UploadManualCertificate(wrong record SAN) = %v, want ErrInvalidSAN", err)
+	}
+	// Wildcard *.example.com covers mail.example.com -> accepted!
+	_, _, wildSANPEM := mustSignTestCertPEM(t, otherKey, []string{"*.example.com"}, now.Add(-time.Hour), now.Add(24*time.Hour))
+	if _, _, err := svc.UploadManualCertificate(ctx, z, "mail.example.com", UploadManualCertRequest{
+		CertPEM:       wildSANPEM,
+		PrivateKeyPEM: otherKeyPEM,
+	}); err != nil {
+		t.Fatalf("UploadManualCertificate(wildcard covering record) failed: %v", err)
+	}
+
+	// [Low #6] New non-default upload with wildcard-only SANs does NOT store "*.example.com" in RecordName!
+	wildCert, _, err := svc.UploadManualCertificate(ctx, z, "wild-custom", UploadManualCertRequest{
+		CertPEM:       wildSANPEM,
+		PrivateKeyPEM: otherKeyPEM,
+	})
+	if err != nil {
+		t.Fatalf("UploadManualCertificate(wild-custom): %v", err)
+	}
+	if strings.HasPrefix(wildCert.Data.RecordName, "*.") {
+		t.Fatalf("RecordName must never store a wildcard, got %q", wildCert.Data.RecordName)
+	}
+
+	// [Low #2] CertificateBundle MarshalJSON encodes "private_key", and Clear() zeroes it in place!
+	bundle, err := svc.BuildCertificateBundle(ctx, z, "mail.example.com", 0, true, ExportKeyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawJSON, err := json.Marshal(bundle)
+	if err != nil || !strings.Contains(string(rawJSON), `"private_key":"-----BEGIN PRIVATE KEY-----`) {
+		t.Fatalf("expected private_key in marshaled JSON, err=%v json=%s", err, rawJSON)
+	}
+	backing := bundle.PrivateKeyPEM
+	bundle.Clear()
+	if bundle.PrivateKeyPEM != nil {
+		t.Fatal("Clear() must nil PrivateKeyPEM")
+	}
+	for i, b := range backing {
+		if b != 0 {
+			t.Fatalf("Clear() failed to zero backing slice at byte %d", i)
+		}
+	}
+	rawAfter, err := json.Marshal(bundle)
+	if err != nil {
+		t.Fatalf("json.Marshal(bundle) after Clear: %v", err)
+	}
+	if strings.Contains(string(rawAfter), `"private_key"`) {
+		t.Fatalf("expected private_key omitted after Clear(), got %s", rawAfter)
 	}
 }

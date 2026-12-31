@@ -43,6 +43,8 @@ const (
 	defaultChallengeTTL            = uint32(60)
 	maxCommitConflictRetries       = 5
 	orphanChallengeMarkerPrefix    = "udns-zone-cert-challenge:"
+	defaultACMEDirectoryCacheTTL   = 15 * time.Minute
+	defaultARIFailureBackoff       = 6 * time.Hour
 )
 
 // delegationBackoffSchedule implements specs/025 §4: 30s -> 1m -> 5m -> 15m -> 1h (capped at 6h).
@@ -138,6 +140,19 @@ type ZoneCertCoordinatorConfig struct {
 	OnDelegationCheck func(mode, result string)
 }
 
+type keyedMutex struct {
+	mu   sync.Mutex
+	refs int
+}
+
+type cachedACMEProfile struct {
+	directoryURL string
+	caBundleFile string
+	client       *ZoneACMEClient
+	dir          *ACMEDirectory
+	dirFetchedAt time.Time
+}
+
 // ZoneCertCoordinator orchestrates multi-master P2P issuance, renewal, revocation,
 // account key rollover, pre-flight CAA/delegation checks, and orphan TXT cleanup (specs/025 §§4-6).
 type ZoneCertCoordinator struct {
@@ -154,14 +169,18 @@ type ZoneCertCoordinator struct {
 	maxInlinePollWait  time.Duration
 	pollInterval       time.Duration
 	maxPollAttempts    int
+	dirCacheTTL        time.Duration
 	newACMEClientFn    func(profileName string, profile config.ZoneCertProfileConfig) (*ZoneACMEClient, error)
 	newDelegationFn    func(cfg config.DelegationCheckConfig) (*dns.DelegationChecker, error)
 	onIssuance         func(profile, result string)
 	onDelegationCheck  func(mode, result string)
 
 	locksMu   sync.Mutex
-	certLocks map[string]*sync.Mutex
-	acctLocks map[string]*sync.Mutex
+	certLocks map[string]*keyedMutex
+	acctLocks map[string]*keyedMutex
+
+	clientCacheMu sync.Mutex
+	clientCache   map[string]*cachedACMEProfile
 }
 
 // NewZoneCertCoordinator validates cfg and builds a ZoneCertCoordinator.
@@ -225,12 +244,14 @@ func NewZoneCertCoordinator(cfg ZoneCertCoordinatorConfig) (*ZoneCertCoordinator
 		maxInlinePollWait:  maxInline,
 		pollInterval:       pollInt,
 		maxPollAttempts:    maxPoll,
+		dirCacheTTL:        defaultACMEDirectoryCacheTTL,
 		newACMEClientFn:    cfg.NewACMEClient,
 		newDelegationFn:    cfg.NewDelegationChecker,
 		onIssuance:         cfg.OnIssuance,
 		onDelegationCheck:  cfg.OnDelegationCheck,
-		certLocks:          make(map[string]*sync.Mutex),
-		acctLocks:          make(map[string]*sync.Mutex),
+		certLocks:          make(map[string]*keyedMutex),
+		acctLocks:          make(map[string]*keyedMutex),
+		clientCache:        make(map[string]*cachedACMEProfile),
 	}, nil
 }
 
@@ -254,26 +275,46 @@ func (c *ZoneCertCoordinator) cfg() config.ZoneCertificatesConfig {
 func (c *ZoneCertCoordinator) lockCert(zone dns.Name, certID string) func() {
 	key := zone.Lower().String() + "\x00" + certID
 	c.locksMu.Lock()
-	mu, ok := c.certLocks[key]
+	km, ok := c.certLocks[key]
 	if !ok {
-		mu = &sync.Mutex{}
-		c.certLocks[key] = mu
+		km = &keyedMutex{}
+		c.certLocks[key] = km
 	}
+	km.refs++
 	c.locksMu.Unlock()
-	mu.Lock()
-	return mu.Unlock
+
+	km.mu.Lock()
+	return func() {
+		km.mu.Unlock()
+		c.locksMu.Lock()
+		km.refs--
+		if km.refs == 0 {
+			delete(c.certLocks, key)
+		}
+		c.locksMu.Unlock()
+	}
 }
 
 func (c *ZoneCertCoordinator) lockAccount(profile string) func() {
 	c.locksMu.Lock()
-	mu, ok := c.acctLocks[profile]
+	km, ok := c.acctLocks[profile]
 	if !ok {
-		mu = &sync.Mutex{}
-		c.acctLocks[profile] = mu
+		km = &keyedMutex{}
+		c.acctLocks[profile] = km
 	}
+	km.refs++
 	c.locksMu.Unlock()
-	mu.Lock()
-	return mu.Unlock
+
+	km.mu.Lock()
+	return func() {
+		km.mu.Unlock()
+		c.locksMu.Lock()
+		km.refs--
+		if km.refs == 0 {
+			delete(c.acctLocks, profile)
+		}
+		c.locksMu.Unlock()
+	}
 }
 
 func (c *ZoneCertCoordinator) emitIssuanceMetric(profile, result string) {
@@ -464,23 +505,9 @@ func (c *ZoneCertCoordinator) Revoke(ctx context.Context, zone dns.Name, certID 
 		return fmt.Errorf("%w: %q", ErrInvalidProfile, profileName)
 	}
 
-	client, err := c.makeACMEClient(profileName, profileCfg)
+	client, dir, err := c.getACMEClientAndDirectory(ctx, profileName, profileCfg)
 	if err != nil {
 		return err
-	}
-	dir, err := client.FetchDirectory(ctx)
-	if err != nil {
-		return err
-	}
-
-	var (
-		accKey     *AsymmetricKey
-		accountURL string
-	)
-	if accRec, accKeyLoaded, aerr := c.loadStoredAccount(ctx, profileName, profileCfg.Directory); aerr == nil && accKeyLoaded != nil {
-		accKey = accKeyLoaded
-		accountURL = accRec.Data.AccountURL
-		defer accKey.Clear()
 	}
 
 	var leafKey *AsymmetricKey
@@ -490,8 +517,25 @@ func (c *ZoneCertCoordinator) Revoke(ctx context.Context, zone dns.Name, certID 
 		defer leafKey.Clear()
 	}
 
-	if err := client.RevokeCert(ctx, dir, accKey, accountURL, block.Bytes, leafKey, reason); err != nil {
-		return err
+	// Hold the account lock while loading the shared ACME account key and submitting revokeCert
+	// so concurrent RollAccountKey cannot rotate the account key underneath revocation.
+	revokeErr := func() error {
+		unlockAcc := c.lockAccount(profileName)
+		defer unlockAcc()
+
+		var (
+			accKey     *AsymmetricKey
+			accountURL string
+		)
+		if accRec, accKeyLoaded, aerr := c.loadStoredAccount(ctx, profileName, profileCfg.Directory); aerr == nil && accKeyLoaded != nil {
+			accKey = accKeyLoaded
+			accountURL = accRec.Data.AccountURL
+			defer accKey.Clear()
+		}
+		return client.RevokeCert(ctx, dir, accKey, accountURL, block.Bytes, leafKey, reason)
+	}()
+	if revokeErr != nil {
+		return revokeErr
 	}
 
 	now := c.now()
@@ -560,11 +604,7 @@ func (c *ZoneCertCoordinator) RollAccountKey(ctx context.Context, profileName, n
 		return "", err
 	}
 
-	client, err := c.makeACMEClient(profileName, profileCfg)
-	if err != nil {
-		return "", err
-	}
-	dir, err := client.FetchDirectory(ctx)
+	client, dir, err := c.getACMEClientAndDirectory(ctx, profileName, profileCfg)
 	if err != nil {
 		return "", err
 	}
@@ -735,7 +775,7 @@ func (c *ZoneCertCoordinator) reconcile(ctx context.Context, zone dns.Name, cert
 	if accRec, aerr := c.store.GetZoneCertAccount(ctx, profileName); aerr == nil && accRec.Data.Directory == profileCfg.Directory {
 		existingAccountURI = accRec.Data.AccountURL
 	}
-	if caaErr := c.checkLocalCAA(servedZone, sans, certRec.Data, profileName, profileCfg, existingAccountURI); caaErr != nil {
+	if caaErr := c.checkLocalCAA(ctx, servedZone, sans, certRec.Data, profileName, profileCfg, existingAccountURI); caaErr != nil {
 		backoff := delegationBackoff(certRec.Data.FailureCount)
 		nextAt := now.Add(backoff)
 		_ = c.updateCertStatus(ctx, zone, certID, func(d *store.ZoneCertificateData) {
@@ -869,6 +909,10 @@ func (c *ZoneCertCoordinator) isRenewalDue(
 	now time.Time,
 ) (bool, error) {
 	d := certRec.Data
+	// Resume an unexpired deferred pending order as soon as NextAttemptAt passes.
+	if d.PendingOrderURL != "" && (d.PendingOrderExpiresAt == nil || now.Before(*d.PendingOrderExpiresAt)) {
+		return true, nil
+	}
 	if d.CurrentVersion == 0 || d.NotBefore == nil || d.NotAfter == nil {
 		return true, nil
 	}
@@ -876,36 +920,54 @@ func (c *ZoneCertCoordinator) isRenewalDue(
 		return true, nil
 	}
 
-	// Best-effort RFC 9773 ARI check.
+	// Best-effort RFC 9773 ARI check with persisted NextARICheckAt backoff on failures or absence.
 	if profileCfg.EffectiveARIEnabled() {
-		needARIFetch := d.ARIWindow == nil || d.ARIWindow.RetryAfter == nil || !now.Before(*d.ARIWindow.RetryAfter)
+		nextARI := d.NextARICheckAt
+		if d.ARIWindow != nil && d.ARIWindow.RetryAfter != nil {
+			if nextARI == nil || d.ARIWindow.RetryAfter.After(*nextARI) {
+				nextARI = d.ARIWindow.RetryAfter
+			}
+		}
+		needARIFetch := nextARI == nil || !now.Before(*nextARI)
 		if needARIFetch {
 			if verRec, verr := c.store.GetZoneCertificateVersion(ctx, zone, certID, d.CurrentVersion); verr == nil && verRec.Data.ARICertID != "" {
-				if client, cerr := c.makeACMEClient(profileName, profileCfg); cerr == nil {
-					if dir, derr := client.FetchDirectory(ctx); derr == nil && dir.RenewalInfo != "" {
-						ariInfo, retryAfter, _ := client.FetchRenewalInfo(ctx, dir, verRec.Data.ARICertID)
-						if ariInfo != nil {
-							selected := selectARIRenewalTime(zone, certID, ariInfo.SuggestedWindow.Start, ariInfo.SuggestedWindow.End, now)
-							if retryAfter <= 0 {
-								retryAfter = 6 * time.Hour
-							}
-							nextCheck := now.Add(retryAfter)
-							win := &store.ZoneCertARIWindow{
-								Start:          ariInfo.SuggestedWindow.Start.UTC(),
-								End:            ariInfo.SuggestedWindow.End.UTC(),
-								ExplanationURL: ariInfo.ExplanationURL,
-								SelectedAt:     &selected,
-								CertID:         verRec.Data.ARICertID,
-								FetchedAt:      &now,
-								RetryAfter:     &nextCheck,
-							}
-							d.ARIWindow = win
-							_ = c.updateCertStatus(ctx, zone, certID, func(cur *store.ZoneCertificateData) {
-								cur.ARIWindow = win
-								cur.UpdatedAt = &now
-							})
-						}
+				var (
+					ariInfo    *ARIInfo
+					retryAfter time.Duration
+				)
+				if client, dir, derr := c.getACMEClientAndDirectory(ctx, profileName, profileCfg); derr == nil && dir.RenewalInfo != "" {
+					ariInfo, retryAfter, _ = client.FetchRenewalInfo(ctx, dir, verRec.Data.ARICertID)
+				}
+				if retryAfter <= 0 {
+					retryAfter = defaultARIFailureBackoff
+				}
+				nextCheck := now.Add(retryAfter)
+				if ariInfo != nil {
+					selected := selectARIRenewalTime(zone, certID, ariInfo.SuggestedWindow.Start, ariInfo.SuggestedWindow.End, now)
+					win := &store.ZoneCertARIWindow{
+						Start:          ariInfo.SuggestedWindow.Start.UTC(),
+						End:            ariInfo.SuggestedWindow.End.UTC(),
+						ExplanationURL: ariInfo.ExplanationURL,
+						SelectedAt:     &selected,
+						CertID:         verRec.Data.ARICertID,
+						FetchedAt:      &now,
+						RetryAfter:     &nextCheck,
 					}
+					d.ARIWindow = win
+					d.NextARICheckAt = &nextCheck
+					_ = c.updateCertStatus(ctx, zone, certID, func(cur *store.ZoneCertificateData) {
+						cur.ARIWindow = win
+						cur.NextARICheckAt = &nextCheck
+						cur.UpdatedAt = &now
+					})
+				} else {
+					// Persist backoff so 403/404/5xx or absent renewalInfo does not hammer
+					// /directory + /renewalInfo on every 5-minute reconcile pass.
+					d.NextARICheckAt = &nextCheck
+					_ = c.updateCertStatus(ctx, zone, certID, func(cur *store.ZoneCertificateData) {
+						cur.NextARICheckAt = &nextCheck
+						cur.UpdatedAt = &now
+					})
 				}
 			}
 		}
@@ -958,6 +1020,7 @@ func deterministicRenewalJitter(zone dns.Name, certID string, renewWindow time.D
 }
 
 func (c *ZoneCertCoordinator) checkLocalCAA(
+	ctx context.Context,
 	servedZone *dns.Zone,
 	sans []string,
 	certData store.ZoneCertificateData,
@@ -965,13 +1028,14 @@ func (c *ZoneCertCoordinator) checkLocalCAA(
 	profileCfg config.ZoneCertProfileConfig,
 	accountURI string,
 ) error {
-	req := dns.CAACheckRequest{
-		ProviderName:     profileName,
-		CAAIdentities:    profileCfg.CAAIdentities,
-		AccountURI:       accountURI,
-		ValidationMethod: profileCfg.ChallengeType,
-		IncludeApex:      certData.EffectiveIncludeApex(),
+	validationMethod := strings.TrimSpace(profileCfg.ChallengeType)
+	if validationMethod == "" {
+		validationMethod = config.ACMEChallengeDNS01
 	}
+
+	caaIdentities := slices.Clone(profileCfg.CAAIdentities)
+	dirChecked := false
+
 	for _, san := range sans {
 		isWild := strings.HasPrefix(san, "*.")
 		targetStr := san
@@ -982,16 +1046,77 @@ func (c *ZoneCertCoordinator) checkLocalCAA(
 		if err != nil {
 			return fmt.Errorf("invalid SAN %q for CAA check: %w", san, err)
 		}
-		res := dns.EvaluateCAA(servedZone, targetName, isWild, req)
-		if !res.Allowed {
-			msg := res.Reason
-			if len(res.Hints) > 0 {
-				msg += " (" + strings.Join(res.Hints, "; ") + ")"
-			}
-			return errors.New(msg)
+
+		req := dns.CAACheckRequest{
+			ProviderName:     profileName,
+			CAAIdentities:    caaIdentities,
+			AccountURI:       accountURI,
+			ValidationMethod: validationMethod,
+			IncludeApex:      certData.EffectiveIncludeApex(),
 		}
+		res := dns.EvaluateCAA(servedZone, targetName, isWild, req)
+		if res.Allowed {
+			continue
+		}
+
+		// When profileCfg omits caa_identities, fall back to directory meta.caaIdentities
+		// (cached) before concluding caa_blocked. If neither profile nor directory advertises
+		// any CAA identities, do not falsely block unless CAA itself universally denies issuance.
+		if len(caaIdentities) == 0 {
+			if !dirChecked {
+				dirChecked = true
+				if _, dir, derr := c.getACMEClientAndDirectory(ctx, profileName, profileCfg); derr == nil && len(dir.Meta.CAAIdentities) > 0 {
+					caaIdentities = slices.Clone(dir.Meta.CAAIdentities)
+				}
+			}
+			if len(caaIdentities) > 0 {
+				req.CAAIdentities = caaIdentities
+				res = dns.EvaluateCAA(servedZone, targetName, isWild, req)
+				if res.Allowed {
+					continue
+				}
+			} else if !isUniversalCAADeny(res, isWild) {
+				continue
+			}
+		}
+
+		msg := res.Reason
+		if len(res.Hints) > 0 {
+			msg += " (" + strings.Join(res.Hints, "; ") + ")"
+		}
+		return errors.New(msg)
 	}
 	return nil
+}
+
+func isUniversalCAADeny(res dns.CAACheckResult, isWildcard bool) bool {
+	if strings.Contains(res.Reason, "critical unknown") || strings.Contains(res.Reason, "malformed") {
+		return true
+	}
+	var issueRecs, issueWildRecs []dns.CAARecord
+	for _, r := range res.Records {
+		switch r.Tag {
+		case "issue":
+			issueRecs = append(issueRecs, r)
+		case "issuewild":
+			issueWildRecs = append(issueWildRecs, r)
+		}
+	}
+	relevant := issueRecs
+	if isWildcard && len(issueWildRecs) > 0 {
+		relevant = issueWildRecs
+	}
+	if len(relevant) == 0 {
+		return false
+	}
+	// If every governing issue/issuewild record is ";" (deny all CAs), block unconditionally.
+	for _, r := range relevant {
+		domainPart, _, _ := strings.Cut(strings.TrimSpace(r.Value), ";")
+		if strings.TrimSpace(domainPart) != "" {
+			return false
+		}
+	}
+	return true
 }
 
 func extractZoneApexNS(z *dns.Zone) []dns.Name {
@@ -1059,6 +1184,84 @@ func (c *ZoneCertCoordinator) makeACMEClient(profileName string, profileCfg conf
 		CABundleFile: profileCfg.CABundleFile,
 		Now:          c.nowFn,
 	})
+}
+
+func (c *ZoneCertCoordinator) getACMEClient(profileName string, profileCfg config.ZoneCertProfileConfig) (*ZoneACMEClient, error) {
+	dirURL := strings.TrimSpace(profileCfg.Directory)
+	caFile := strings.TrimSpace(profileCfg.CABundleFile)
+
+	c.clientCacheMu.Lock()
+	if entry, ok := c.clientCache[profileName]; ok && entry.client != nil &&
+		entry.directoryURL == dirURL && entry.caBundleFile == caFile {
+		cl := entry.client
+		c.clientCacheMu.Unlock()
+		return cl, nil
+	}
+	c.clientCacheMu.Unlock()
+
+	cl, err := c.makeACMEClient(profileName, profileCfg)
+	if err != nil {
+		return nil, err
+	}
+
+	c.clientCacheMu.Lock()
+	if entry, ok := c.clientCache[profileName]; ok && entry.client != nil &&
+		entry.directoryURL == dirURL && entry.caBundleFile == caFile {
+		existing := entry.client
+		c.clientCacheMu.Unlock()
+		return existing, nil
+	}
+	c.clientCache[profileName] = &cachedACMEProfile{
+		directoryURL: dirURL,
+		caBundleFile: caFile,
+		client:       cl,
+	}
+	c.clientCacheMu.Unlock()
+	return cl, nil
+}
+
+func (c *ZoneCertCoordinator) getACMEClientAndDirectory(
+	ctx context.Context,
+	profileName string,
+	profileCfg config.ZoneCertProfileConfig,
+) (*ZoneACMEClient, ACMEDirectory, error) {
+	cl, err := c.getACMEClient(profileName, profileCfg)
+	if err != nil {
+		return nil, ACMEDirectory{}, err
+	}
+
+	dirURL := strings.TrimSpace(profileCfg.Directory)
+	caFile := strings.TrimSpace(profileCfg.CABundleFile)
+	now := c.now()
+	ttl := c.dirCacheTTL
+	if ttl <= 0 {
+		ttl = defaultACMEDirectoryCacheTTL
+	}
+
+	c.clientCacheMu.Lock()
+	if entry, ok := c.clientCache[profileName]; ok && entry.client == cl &&
+		entry.directoryURL == dirURL && entry.caBundleFile == caFile &&
+		entry.dir != nil && now.Sub(entry.dirFetchedAt) < ttl {
+		dirCopy := *entry.dir
+		c.clientCacheMu.Unlock()
+		return cl, dirCopy, nil
+	}
+	c.clientCacheMu.Unlock()
+
+	dir, err := cl.FetchDirectory(ctx)
+	if err != nil {
+		return nil, ACMEDirectory{}, err
+	}
+
+	c.clientCacheMu.Lock()
+	if entry, ok := c.clientCache[profileName]; ok && entry.client == cl &&
+		entry.directoryURL == dirURL && entry.caBundleFile == caFile {
+		dirCopy := dir
+		entry.dir = &dirCopy
+		entry.dirFetchedAt = c.now()
+	}
+	c.clientCacheMu.Unlock()
+	return cl, dir, nil
 }
 
 func resolveAccountKeyAlgorithm(algName string, profileCfg config.ZoneCertProfileConfig) (AsymmetricAlgorithm, error) {
@@ -1240,11 +1443,7 @@ func (c *ZoneCertCoordinator) executeACMEIssuance(
 		d.UpdatedAt = &now
 	})
 
-	client, err := c.makeACMEClient(profileName, profileCfg)
-	if err != nil {
-		return err
-	}
-	dir, err := client.FetchDirectory(ctx)
+	client, dir, err := c.getACMEClientAndDirectory(ctx, profileName, profileCfg)
 	if err != nil {
 		return err
 	}
@@ -1260,7 +1459,29 @@ func (c *ZoneCertCoordinator) executeACMEIssuance(
 		return err
 	}
 
-	// Prepare signing key (reusing official version or staging vN+1).
+	acmeProfile := strings.TrimSpace(certRec.Data.ACMEProfile)
+	if acmeProfile == "" {
+		acmeProfile = strings.TrimSpace(profileCfg.ACMEProfile)
+	}
+
+	// Attempt to resume an unexpired pending order from a previous DeferredRetryError
+	// without opening a duplicate order at the CA.
+	if certRec.Data.PendingOrderURL != "" {
+		expired := certRec.Data.PendingOrderExpiresAt != nil && !now.Before(*certRec.Data.PendingOrderExpiresAt)
+		if forceKeyRotate || expired {
+			if certRec.Data.PendingOrderPhase == "challenge" {
+				_, _ = c.cleanupZoneOrphanChallenges(ctx, zone)
+			}
+			c.clearPendingOrder(ctx, zone, certID)
+		} else {
+			resumed, rerr := c.resumePendingOrder(ctx, zone, certID, certRec, sans, profileName, acmeProfile, profileCfg, client, dir, accKey, accRec.Data.AccountURL, thumbprint, checker)
+			if resumed {
+				return rerr
+			}
+		}
+	}
+
+	// Prepare signing key (reusing official version or staging/reusing compatible vN+1).
 	signingKey, keyPlan, err := c.prepareSigningKey(ctx, zone, certID, certRec, profileCfg, forceKeyRotate)
 	if err != nil {
 		return err
@@ -1268,10 +1489,6 @@ func (c *ZoneCertCoordinator) executeACMEIssuance(
 	defer signingKey.Clear()
 
 	// Build ACME order request (optional ACME profile + ARI replaces).
-	acmeProfile := strings.TrimSpace(certRec.Data.ACMEProfile)
-	if acmeProfile == "" {
-		acmeProfile = strings.TrimSpace(profileCfg.ACMEProfile)
-	}
 	var replacesID string
 	if profileCfg.EffectiveARIEnabled() && certRec.Data.CurrentVersion > 0 {
 		if prevVer, perr := c.store.GetZoneCertificateVersion(ctx, zone, certID, certRec.Data.CurrentVersion); perr == nil {
@@ -1287,7 +1504,9 @@ func (c *ZoneCertCoordinator) executeACMEIssuance(
 	if err != nil {
 		return err
 	}
+	orderExp := parseOrderExpires(order.Expires, c.now())
 	if retryAfter > c.maxInlinePollWait {
+		c.persistPendingOrder(ctx, zone, certID, orderURL, "pending", orderExp, keyPlan.keyVersion)
 		return &DeferredRetryError{RetryAfter: retryAfter, OrderURL: orderURL, Reason: "newOrder Retry-After"}
 	}
 	if len(order.Authorizations) > maxOrderAuthorizations {
@@ -1297,38 +1516,191 @@ func (c *ZoneCertCoordinator) executeACMEIssuance(
 	// Satisfy pending authorizations if order is not already ready/valid (DigiCert/Sectigo/HARICA pre-validation).
 	if order.Status != "ready" && order.Status != "valid" {
 		if err := c.satisfyOrderAuthorizations(ctx, zone, client, dir, accKey, accRec.Data.AccountURL, thumbprint, profileCfg, checker, order); err != nil {
+			if errors.Is(err, ErrACMEDeferredRetry) {
+				c.persistPendingOrder(ctx, zone, certID, orderURL, "challenge", orderExp, keyPlan.keyVersion)
+			}
 			return err
 		}
 		if order.Status == "pending" || order.Status == "processing" {
 			order, err = c.pollOrderUntil(ctx, client, dir, accKey, accRec.Data.AccountURL, orderURL, "ready", "valid")
 			if err != nil {
+				if errors.Is(err, ErrACMEDeferredRetry) {
+					c.persistPendingOrder(ctx, zone, certID, orderURL, "challenge", orderExp, keyPlan.keyVersion)
+				}
 				return err
 			}
 		}
 	}
 
-	// Generate PKCS#10 CSR (classical or PQC) and finalize order.
-	csrDER, err := CreateAsymmetricCSR(signingKey, CSRRequest{
-		DNSNames: sans,
-	})
+	return c.finalizeDownloadAndPromote(ctx, zone, certID, sans, profileName, acmeProfile, profileCfg, client, dir, accKey, accRec.Data.AccountURL, orderURL, order, orderExp, signingKey, keyPlan)
+}
+
+func (c *ZoneCertCoordinator) resumePendingOrder(
+	ctx context.Context,
+	zone dns.Name,
+	certID string,
+	certRec store.ZoneCertificateRecord,
+	sans []string,
+	profileName, acmeProfile string,
+	profileCfg config.ZoneCertProfileConfig,
+	client *ZoneACMEClient,
+	dir ACMEDirectory,
+	accKey *AsymmetricKey,
+	accountURL, thumbprint string,
+	checker *dns.DelegationChecker,
+) (bool, error) {
+	pendingURL := certRec.Data.PendingOrderURL
+	pendingPhase := certRec.Data.PendingOrderPhase
+	orderExp := certRec.Data.PendingOrderExpiresAt
+
+	order, retryAfter, err := client.GetOrder(ctx, dir, accKey, accountURL, pendingURL)
 	if err != nil {
-		return err
+		if errors.Is(err, ErrACMERateLimited) {
+			return true, err
+		}
+		var prob *ACMEProblemError
+		if errors.As(err, &prob) && prob.Status >= 400 && prob.Status < 500 {
+			// Order no longer exists or is unusable at CA; clear and open a fresh order.
+			if pendingPhase == "challenge" {
+				_, _ = c.cleanupZoneOrphanChallenges(ctx, zone)
+			}
+			c.clearPendingOrder(ctx, zone, certID)
+			return false, nil
+		}
+		return true, err
+	}
+	if order.Expires != "" {
+		orderExp = parseOrderExpires(order.Expires, c.now())
+	}
+	if order.Status == "invalid" {
+		if pendingPhase == "challenge" {
+			_, _ = c.cleanupZoneOrphanChallenges(ctx, zone)
+		}
+		c.clearPendingOrder(ctx, zone, certID)
+		return false, nil
+	}
+	if retryAfter > c.maxInlinePollWait {
+		return true, &DeferredRetryError{RetryAfter: retryAfter, OrderURL: pendingURL, Reason: "order poll Retry-After"}
 	}
 
-	if order.Status != "valid" {
-		if order.Finalize == "" {
-			return errors.New("cert: ACME order missing finalize URL")
+	signingKey, keyPlan, err := c.loadPendingSigningKey(ctx, zone, certRec, profileCfg)
+	if err != nil {
+		if pendingPhase == "challenge" {
+			_, _ = c.cleanupZoneOrphanChallenges(ctx, zone)
 		}
-		order, retryAfter, err = client.FinalizeOrder(ctx, dir, accKey, accRec.Data.AccountURL, order.Finalize, csrDER)
+		c.clearPendingOrder(ctx, zone, certID)
+		return false, nil
+	}
+	defer signingKey.Clear()
+
+	switch order.Status {
+	case "pending":
+		if pendingPhase == "challenge" {
+			order, err = c.pollOrderUntil(ctx, client, dir, accKey, accountURL, pendingURL, "ready", "valid")
+			if err != nil {
+				if errors.Is(err, ErrACMEDeferredRetry) {
+					return true, err
+				}
+				_, _ = c.cleanupZoneOrphanChallenges(ctx, zone)
+				c.clearPendingOrder(ctx, zone, certID)
+				return true, err
+			}
+			_, _ = c.cleanupZoneOrphanChallenges(ctx, zone)
+		} else {
+			if err := c.satisfyOrderAuthorizations(ctx, zone, client, dir, accKey, accountURL, thumbprint, profileCfg, checker, order); err != nil {
+				if errors.Is(err, ErrACMEDeferredRetry) {
+					c.persistPendingOrder(ctx, zone, certID, pendingURL, "challenge", orderExp, keyPlan.keyVersion)
+				} else {
+					c.clearPendingOrder(ctx, zone, certID)
+				}
+				return true, err
+			}
+			order, err = c.pollOrderUntil(ctx, client, dir, accKey, accountURL, pendingURL, "ready", "valid")
+			if err != nil {
+				if errors.Is(err, ErrACMEDeferredRetry) {
+					c.persistPendingOrder(ctx, zone, certID, pendingURL, "challenge", orderExp, keyPlan.keyVersion)
+				} else {
+					c.clearPendingOrder(ctx, zone, certID)
+				}
+				return true, err
+			}
+		}
+	case "processing":
+		if pendingPhase == "challenge" {
+			_, _ = c.cleanupZoneOrphanChallenges(ctx, zone)
+		}
+		order, err = c.pollOrderUntil(ctx, client, dir, accKey, accountURL, pendingURL, "valid")
 		if err != nil {
-			return err
+			if errors.Is(err, ErrACMEDeferredRetry) {
+				c.persistPendingOrder(ctx, zone, certID, pendingURL, "finalize", orderExp, keyPlan.keyVersion)
+			} else {
+				c.clearPendingOrder(ctx, zone, certID)
+			}
+			return true, err
 		}
-		if retryAfter > c.maxInlinePollWait {
-			return &DeferredRetryError{RetryAfter: retryAfter, OrderURL: orderURL, Reason: "finalize Retry-After"}
+	case "ready", "valid":
+		if pendingPhase == "challenge" {
+			_, _ = c.cleanupZoneOrphanChallenges(ctx, zone)
+		}
+	default:
+		if pendingPhase == "challenge" {
+			_, _ = c.cleanupZoneOrphanChallenges(ctx, zone)
+		}
+		c.clearPendingOrder(ctx, zone, certID)
+		return false, nil
+	}
+
+	err = c.finalizeDownloadAndPromote(ctx, zone, certID, sans, profileName, acmeProfile, profileCfg, client, dir, accKey, accountURL, pendingURL, order, orderExp, signingKey, keyPlan)
+	if err != nil && !errors.Is(err, ErrACMEDeferredRetry) && !errors.Is(err, ErrACMERateLimited) {
+		c.clearPendingOrder(ctx, zone, certID)
+	}
+	return true, err
+}
+
+func (c *ZoneCertCoordinator) finalizeDownloadAndPromote(
+	ctx context.Context,
+	zone dns.Name,
+	certID string,
+	sans []string,
+	profileName, acmeProfile string,
+	profileCfg config.ZoneCertProfileConfig,
+	client *ZoneACMEClient,
+	dir ACMEDirectory,
+	accKey *AsymmetricKey,
+	accountURL, orderURL string,
+	order ACMEOrder,
+	orderExp *time.Time,
+	signingKey *AsymmetricKey,
+	keyPlan signingKeyPlan,
+) error {
+	if order.Status != "valid" {
+		if order.Status == "ready" {
+			csrDER, err := CreateAsymmetricCSR(signingKey, CSRRequest{
+				DNSNames: sans,
+			})
+			if err != nil {
+				return err
+			}
+			if order.Finalize == "" {
+				return errors.New("cert: ACME order missing finalize URL")
+			}
+			var retryAfter time.Duration
+			order, retryAfter, err = client.FinalizeOrder(ctx, dir, accKey, accountURL, order.Finalize, csrDER)
+			if err != nil {
+				return err
+			}
+			if retryAfter > c.maxInlinePollWait {
+				c.persistPendingOrder(ctx, zone, certID, orderURL, "finalize", orderExp, keyPlan.keyVersion)
+				return &DeferredRetryError{RetryAfter: retryAfter, OrderURL: orderURL, Reason: "finalize Retry-After"}
+			}
 		}
 		if order.Status != "valid" || order.Certificate == "" {
-			order, err = c.pollOrderUntil(ctx, client, dir, accKey, accRec.Data.AccountURL, orderURL, "valid")
+			var err error
+			order, err = c.pollOrderUntil(ctx, client, dir, accKey, accountURL, orderURL, "valid")
 			if err != nil {
+				if errors.Is(err, ErrACMEDeferredRetry) {
+					c.persistPendingOrder(ctx, zone, certID, orderURL, "finalize", orderExp, keyPlan.keyVersion)
+				}
 				return err
 			}
 		}
@@ -1337,7 +1709,7 @@ func (c *ZoneCertCoordinator) executeACMEIssuance(
 		return errors.New("cert: valid ACME order missing certificate URL")
 	}
 
-	certPEM, err := client.DownloadCertificate(ctx, dir, accKey, accRec.Data.AccountURL, order.Certificate, profileCfg.PreferredChain)
+	certPEM, err := client.DownloadCertificate(ctx, dir, accKey, accountURL, order.Certificate, profileCfg.PreferredChain)
 	if err != nil {
 		return err
 	}
@@ -1353,6 +1725,79 @@ func (c *ZoneCertCoordinator) executeACMEIssuance(
 
 	// Atomic promotion of certificate version + staged key version (if rotated) in ONE SQLite commit.
 	return c.promoteIssuedCertificate(ctx, zone, certID, profileName, acmeProfile, orderURL, order.Certificate, parsed, signingKey, keyPlan)
+}
+
+func (c *ZoneCertCoordinator) loadPendingSigningKey(
+	ctx context.Context,
+	zone dns.Name,
+	certRec store.ZoneCertificateRecord,
+	profileCfg config.ZoneCertProfileConfig,
+) (*AsymmetricKey, signingKeyPlan, error) {
+	if certRec.Data.PendingKeyVersion == 0 {
+		return c.prepareSigningKey(ctx, zone, certRec.CertID, certRec, profileCfg, false)
+	}
+	keyID := certRec.Data.KeyID
+	if keyID == "" {
+		keyID = store.DefaultManagedKeyID
+	}
+	keyZone := resolveKeyZone(zone, certRec.Data.KeyZone, certRec.Data.KeyIsGlobal)
+	mkRec, err := c.store.GetManagedKey(ctx, keyZone, keyID)
+	if err != nil {
+		return nil, signingKeyPlan{}, err
+	}
+	key, verRec, err := c.service.loadManagedKeyAsymmetric(ctx, keyZone, keyID, certRec.Data.PendingKeyVersion)
+	if err != nil {
+		return nil, signingKeyPlan{}, err
+	}
+	return key, signingKeyPlan{
+		keyZone:        keyZone,
+		keyIsGlobal:    certRec.Data.KeyIsGlobal,
+		keyID:          keyID,
+		keyVersion:     verRec.KeyVersion,
+		previousKeyVer: mkRec.Data.CurrentVersion,
+		staged:         verRec.Data.Status == store.ManagedKeyStatusStaged,
+		rotationReason: verRec.Data.RotationReason,
+	}, nil
+}
+
+func (c *ZoneCertCoordinator) persistPendingOrder(
+	ctx context.Context,
+	zone dns.Name,
+	certID, orderURL, phase string,
+	expiresAt *time.Time,
+	keyVersion uint64,
+) {
+	now := c.now()
+	_ = c.updateCertStatus(ctx, zone, certID, func(d *store.ZoneCertificateData) {
+		d.PendingOrderURL = orderURL
+		d.PendingOrderPhase = phase
+		d.PendingOrderExpiresAt = expiresAt
+		d.PendingKeyVersion = keyVersion
+		d.UpdatedAt = &now
+	})
+}
+
+func (c *ZoneCertCoordinator) clearPendingOrder(ctx context.Context, zone dns.Name, certID string) {
+	now := c.now()
+	_ = c.updateCertStatus(ctx, zone, certID, func(d *store.ZoneCertificateData) {
+		d.PendingOrderURL = ""
+		d.PendingOrderPhase = ""
+		d.PendingOrderExpiresAt = nil
+		d.PendingKeyVersion = 0
+		d.UpdatedAt = &now
+	})
+}
+
+func parseOrderExpires(raw string, now time.Time) *time.Time {
+	raw = strings.TrimSpace(raw)
+	if raw != "" {
+		if t, err := time.Parse(time.RFC3339, raw); err == nil && !t.IsZero() {
+			u := t.UTC()
+			return &u
+		}
+	}
+	fallback := now.UTC().Add(24 * time.Hour)
+	return &fallback
 }
 
 type signingKeyPlan struct {
@@ -1413,7 +1858,8 @@ func (c *ZoneCertCoordinator) prepareSigningKey(
 		}, nil
 	}
 
-	// Stage vN+1 without activating it until the CA issues and we validate the certificate.
+	// Reuse an existing compatible staged version to avoid leaking vN+2, vN+3... across retries;
+	// retire incompatible staged versions if the desired algorithm changed.
 	algHint := certRec.Data.KeyAlgorithm
 	if algHint == "" {
 		algHint = mkRec.Data.Algorithm
@@ -1425,6 +1871,41 @@ func (c *ZoneCertCoordinator) prepareSigningKey(
 	if err != nil {
 		return nil, signingKeyPlan{}, err
 	}
+	if err := ensureSigningAlgorithm(alg); err != nil {
+		return nil, signingKeyPlan{}, err
+	}
+
+	reason := "rotate_on_renew"
+	if forceKeyRotate {
+		reason = "ca_reject_or_reissue"
+	} else if curKeyVerRec.Data.Status == store.ManagedKeyStatusCompromised {
+		reason = "key_compromise"
+	}
+
+	var incompatibleStaged []store.ManagedKeyVersionRecord
+	if existingVers, lerr := c.store.ListManagedKeyVersions(ctx, keyZone, keyID); lerr == nil {
+		for i := len(existingVers) - 1; i >= 0; i-- {
+			v := existingVers[i]
+			if v.Data.Status != store.ManagedKeyStatusStaged {
+				continue
+			}
+			if strings.EqualFold(v.Data.Algorithm, string(alg)) && !v.PrivateMissing {
+				if stagedKey, _, serr := c.service.loadManagedKeyAsymmetric(ctx, keyZone, keyID, v.KeyVersion); serr == nil {
+					return stagedKey, signingKeyPlan{
+						keyZone:        keyZone,
+						keyIsGlobal:    certRec.Data.KeyIsGlobal,
+						keyID:          keyID,
+						keyVersion:     v.KeyVersion,
+						previousKeyVer: curVer,
+						staged:         true,
+						rotationReason: reason,
+					}, nil
+				}
+			}
+			incompatibleStaged = append(incompatibleStaged, v)
+		}
+	}
+
 	newKey, err := GenerateAsymmetricKey(alg, GenerateKeyOptions{AllowRSA16384Generate: c.service.allowRSA16384()})
 	if err != nil {
 		return nil, signingKeyPlan{}, err
@@ -1433,12 +1914,6 @@ func (c *ZoneCertCoordinator) prepareSigningKey(
 	nextVer := mkRec.Data.NextVersion
 	if nextVer <= mkRec.Data.CurrentVersion {
 		nextVer = mkRec.Data.CurrentVersion + 1
-	}
-	reason := "rotate_on_renew"
-	if forceKeyRotate {
-		reason = "ca_reject_or_reissue"
-	} else if curKeyVerRec.Data.Status == store.ManagedKeyStatusCompromised {
-		reason = "key_compromise"
 	}
 
 	now := c.now()
@@ -1465,9 +1940,23 @@ func (c *ZoneCertCoordinator) prepareSigningKey(
 		return nil, signingKeyPlan{}, err
 	}
 
+	items := make([]store.EditItem, 0, len(incompatibleStaged)+2)
+	for _, stale := range incompatibleStaged {
+		staleData := stale.Data
+		staleData.Status = store.ManagedKeyStatusRetired
+		staleData.ReplacedAt = &now
+		staleItem, serr := store.ManagedKeyVersionEditItem(keyZone, keyID, stale.KeyVersion, staleData, nil, stale.Version)
+		if serr != nil {
+			newKey.Clear()
+			return nil, signingKeyPlan{}, serr
+		}
+		items = append(items, staleItem)
+	}
+	items = append(items, verItem, mkItem)
+
 	if _, err := c.store.Commit(ctx, store.Edit{
 		Source: store.SourceServer,
-		Items:  []store.EditItem{verItem, mkItem},
+		Items:  items,
 	}); err != nil {
 		newKey.Clear()
 		return nil, signingKeyPlan{}, err
@@ -1589,7 +2078,11 @@ func (c *ZoneCertCoordinator) satisfyOrderAuthorizations(
 	}
 
 	succeeded := false
+	keepTXTsForDeferred := false
 	defer func() {
+		if keepTXTsForDeferred {
+			return
+		}
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
 		// Always remove dns-01 and dns-account-01 TXTs; keep dns-persist-01 only on success.
@@ -1636,6 +2129,7 @@ func (c *ZoneCertCoordinator) satisfyOrderAuthorizations(
 			return fmt.Errorf("%w: %w", ErrChallengeFailed, err)
 		}
 		if retryAfter > c.maxInlinePollWait {
+			keepTXTsForDeferred = true
 			return &DeferredRetryError{RetryAfter: retryAfter, Reason: "challenge Retry-After"}
 		}
 	}
@@ -1643,6 +2137,9 @@ func (c *ZoneCertCoordinator) satisfyOrderAuthorizations(
 	// Poll every pending authorization until valid.
 	for _, pc := range pending {
 		if err := c.pollAuthorizationUntilValid(ctx, client, dir, accKey, accountURL, pc.authzURL); err != nil {
+			if errors.Is(err, ErrACMEDeferredRetry) {
+				keepTXTsForDeferred = true
+			}
 			return err
 		}
 	}
@@ -1741,10 +2238,11 @@ func (c *ZoneCertCoordinator) publishChallengeTXTs(
 				continue
 			}
 
-			// Track server-owned values in comment marker (for orphan cleanup on restart)
-			// while preserving any pre-existing user comment.
+			// Track server-owned values keyed by self server_id in comment marker (for orphan
+			// cleanup on restart without interfering with other active nodes) while preserving
+			// any pre-existing user comment.
 			if !entry.isPers01 {
-				meta.Comment = appendChallengeMarker(meta.Comment, addedVals)
+				meta.Comment = appendChallengeMarker(meta.Comment, c.store.ServerID().String(), addedVals)
 			}
 
 			rrset, err := dns.NewRRset(fqdn, dns.TypeTXT, ttl, merged)
@@ -1827,11 +2325,11 @@ func (c *ZoneCertCoordinator) cleanupChallengeTXTs(ctx context.Context, zone dns
 				continue
 			}
 
-			// Preserve remaining external TXTs and strip only our marker values from comment.
+			// Preserve remaining external TXTs and strip only our server_id's marker values from comment.
 			var metaPtr *store.RRsetMeta
 			if curItem.Value.Meta != nil {
 				m := *curItem.Value.Meta
-				m.Comment = removeChallengeMarkerValues(m.Comment, p.values)
+				m.Comment = removeChallengeMarkerValues(m.Comment, c.store.ServerID().String(), p.values)
 				if !m.IsZero() {
 					metaPtr = &m
 				}
@@ -1867,8 +2365,8 @@ func (c *ZoneCertCoordinator) cleanupChallengeTXTs(ctx context.Context, zone dns
 }
 
 // CleanupOrphanChallenges scans all live zones on startup for TXT RRsets left behind by
-// interrupted server challenge runs (identified by the server challenge marker in RRsetMeta)
-// and removes only those server-owned TXT values while preserving any external TXT records.
+// interrupted server challenge runs belonging to THIS server (selfID) and removes only
+// this server's TXT values while preserving external TXT records and challenges from other active nodes.
 func (c *ZoneCertCoordinator) CleanupOrphanChallenges(ctx context.Context) (int, error) {
 	zones := c.store.ZoneInfos()
 	removedTotal := 0
@@ -1879,44 +2377,55 @@ func (c *ZoneCertCoordinator) CleanupOrphanChallenges(ctx context.Context) (int,
 		if store.NormalizeZoneKind(zi.Kind) != store.ZoneKindPrimary {
 			continue
 		}
-		z := zi.Zone.Lower()
-		items, err := c.store.Items(ctx, store.Query{
-			Kind: store.KindRRset,
-			Zone: &z,
-			View: "",
-		})
+		removed, err := c.cleanupZoneOrphanChallenges(ctx, zi.Zone.Lower())
+		removedTotal += removed
 		if err != nil {
 			return removedTotal, err
 		}
-		var toClean []publishedChallengeTXT
-		for _, it := range items {
-			if it.Key.Type != dns.TypeTXT || it.Value.RRset == nil || it.Value.Meta == nil {
-				continue
-			}
-			vals := parseChallengeMarkerValues(it.Value.Meta.Comment)
-			if len(vals) == 0 {
-				continue
-			}
-			rdatas := make([][]byte, 0, len(vals))
-			for _, v := range vals {
-				rdatas = append(rdatas, encodeTXTRData(v))
-			}
-			toClean = append(toClean, publishedChallengeTXT{
-				fqdn:   it.Key.Name.Lower(),
-				values: vals,
-				rdatas: rdatas,
-			})
-		}
-		if len(toClean) > 0 {
-			if err := c.cleanupChallengeTXTs(ctx, z, toClean); err != nil {
-				return removedTotal, err
-			}
-			for _, p := range toClean {
-				removedTotal += len(p.values)
-			}
-		}
 	}
 	return removedTotal, nil
+}
+
+func (c *ZoneCertCoordinator) cleanupZoneOrphanChallenges(ctx context.Context, z dns.Name) (int, error) {
+	selfID := c.store.ServerID().String()
+	items, err := c.store.Items(ctx, store.Query{
+		Kind: store.KindRRset,
+		Zone: &z,
+		View: "",
+	})
+	if err != nil {
+		return 0, err
+	}
+	var toClean []publishedChallengeTXT
+	for _, it := range items {
+		if it.Key.Type != dns.TypeTXT || it.Value.RRset == nil || it.Value.Meta == nil {
+			continue
+		}
+		vals := parseChallengeMarkerValuesForServer(it.Value.Meta.Comment, selfID)
+		if len(vals) == 0 {
+			continue
+		}
+		rdatas := make([][]byte, 0, len(vals))
+		for _, v := range vals {
+			rdatas = append(rdatas, encodeTXTRData(v))
+		}
+		toClean = append(toClean, publishedChallengeTXT{
+			fqdn:   it.Key.Name.Lower(),
+			values: vals,
+			rdatas: rdatas,
+		})
+	}
+	if len(toClean) == 0 {
+		return 0, nil
+	}
+	if err := c.cleanupChallengeTXTs(ctx, z, toClean); err != nil {
+		return 0, err
+	}
+	removed := 0
+	for _, p := range toClean {
+		removed += len(p.values)
+	}
+	return removed, nil
 }
 
 func (c *ZoneCertCoordinator) waitForTXTVisibility(ctx context.Context, checker *dns.DelegationChecker, published []publishedChallengeTXT) error {
@@ -2146,6 +2655,11 @@ func (c *ZoneCertCoordinator) promoteIssuedCertificate(
 		certData.LastAttemptAt = &now
 		certData.NextAttemptAt = nil
 		certData.ARIWindow = nil
+		certData.NextARICheckAt = nil
+		certData.PendingOrderURL = ""
+		certData.PendingOrderPhase = ""
+		certData.PendingOrderExpiresAt = nil
+		certData.PendingKeyVersion = 0
 		certData.UpdatedAt = &now
 
 		certItem, err := store.ZoneCertificateEditItem(zone, certID, certData, certRec.Version)
@@ -2154,7 +2668,8 @@ func (c *ZoneCertCoordinator) promoteIssuedCertificate(
 		}
 		items = append(items, certItem)
 
-		// 4. If a new key version was staged (vN+1), promote it and retire vN atomically.
+		// 4. If a new key version was staged (vN+1), promote it without ever regressing CurrentVersion
+		// under concurrency with RotateManagedKey, retiring the actual prior CurrentVersion.
 		if plan.staged {
 			mkRec, err := c.store.GetManagedKey(ctx, plan.keyZone, plan.keyID)
 			if err != nil {
@@ -2164,43 +2679,62 @@ func (c *ZoneCertCoordinator) promoteIssuedCertificate(
 			if err != nil {
 				return err
 			}
-			stagedData := stagedVerRec.Data
-			stagedData.Status = store.ManagedKeyStatusActive
-			stagedData.ActivatedAt = &now
-			stagedItem, err := store.ManagedKeyVersionEditItem(plan.keyZone, plan.keyID, plan.keyVersion, stagedData, nil, stagedVerRec.Version)
-			if err != nil {
-				return err
-			}
-			items = append(items, stagedItem)
-
-			if plan.previousKeyVer > 0 && plan.previousKeyVer != plan.keyVersion {
-				if prevKeyVer, perr := c.store.GetManagedKeyVersion(ctx, plan.keyZone, plan.keyID, plan.previousKeyVer); perr == nil && prevKeyVer.Data.Status == store.ManagedKeyStatusActive {
-					prevData := prevKeyVer.Data
-					prevData.Status = store.ManagedKeyStatusRetired
-					prevData.ReplacedAt = &now
-					prevItem, err := store.ManagedKeyVersionEditItem(plan.keyZone, plan.keyID, plan.previousKeyVer, prevData, nil, prevKeyVer.Version)
-					if err != nil {
-						return err
-					}
-					items = append(items, prevItem)
+			actualCurrent := mkRec.Data.CurrentVersion
+			if plan.keyVersion > actualCurrent {
+				stagedData := stagedVerRec.Data
+				stagedData.Status = store.ManagedKeyStatusActive
+				stagedData.ActivatedAt = &now
+				stagedItem, err := store.ManagedKeyVersionEditItem(plan.keyZone, plan.keyID, plan.keyVersion, stagedData, nil, stagedVerRec.Version)
+				if err != nil {
+					return err
 				}
-			}
+				items = append(items, stagedItem)
 
-			mkData := mkRec.Data
-			mkData.Algorithm = string(signingKey.Algorithm)
-			mkData.KeyBits = signingKey.info.KeyBits
-			mkData.CurrentVersion = plan.keyVersion
-			if mkData.NextVersion <= plan.keyVersion {
-				mkData.NextVersion = plan.keyVersion + 1
+				if actualCurrent > 0 {
+					if prevKeyVer, perr := c.store.GetManagedKeyVersion(ctx, plan.keyZone, plan.keyID, actualCurrent); perr == nil && prevKeyVer.Data.Status == store.ManagedKeyStatusActive {
+						prevData := prevKeyVer.Data
+						prevData.Status = store.ManagedKeyStatusRetired
+						prevData.ReplacedAt = &now
+						prevItem, err := store.ManagedKeyVersionEditItem(plan.keyZone, plan.keyID, actualCurrent, prevData, nil, prevKeyVer.Version)
+						if err != nil {
+							return err
+						}
+						items = append(items, prevItem)
+					}
+				}
+
+				mkData := mkRec.Data
+				mkData.Algorithm = string(signingKey.Algorithm)
+				mkData.KeyBits = signingKey.info.KeyBits
+				mkData.CurrentVersion = plan.keyVersion
+				if mkData.NextVersion <= plan.keyVersion {
+					mkData.NextVersion = plan.keyVersion + 1
+				}
+				mkData.LastRotatedAt = &now
+				mkData.LastRotationReason = plan.rotationReason
+				mkData.UpdatedAt = &now
+				mkItem, err := store.ManagedKeyEditItem(plan.keyZone, plan.keyID, mkData, mkRec.Version)
+				if err != nil {
+					return err
+				}
+				items = append(items, mkItem)
+			} else if stagedVerRec.Data.Status == store.ManagedKeyStatusStaged {
+				// Concurrent RotateManagedKey already promoted a newer or equal CurrentVersion.
+				// Never regress CurrentVersion; mark the used staged version retired (or active if equal).
+				stagedData := stagedVerRec.Data
+				stagedData.ActivatedAt = &now
+				if plan.keyVersion < actualCurrent {
+					stagedData.Status = store.ManagedKeyStatusRetired
+					stagedData.ReplacedAt = &now
+				} else {
+					stagedData.Status = store.ManagedKeyStatusActive
+				}
+				stagedItem, err := store.ManagedKeyVersionEditItem(plan.keyZone, plan.keyID, plan.keyVersion, stagedData, nil, stagedVerRec.Version)
+				if err != nil {
+					return err
+				}
+				items = append(items, stagedItem)
 			}
-			mkData.LastRotatedAt = &now
-			mkData.LastRotationReason = plan.rotationReason
-			mkData.UpdatedAt = &now
-			mkItem, err := store.ManagedKeyEditItem(plan.keyZone, plan.keyID, mkData, mkRec.Version)
-			if err != nil {
-				return err
-			}
-			items = append(items, mkItem)
 		}
 
 		_, err = c.store.Commit(ctx, store.Edit{
@@ -2228,9 +2762,14 @@ func (c *ZoneCertCoordinator) recordErrorStatus(
 ) {
 	now := c.now()
 	_ = c.updateCertStatus(ctx, zone, certID, func(d *store.ZoneCertificateData) {
-		// Preserve active status if a valid unexpired certificate is already in place?
-		// Per specs/025 §6, report error status while preserving current_version/artifacts.
-		d.Status = store.ZoneCertStatusError
+		// Preserve Status: active while the currently issued certificate is still valid
+		// (unexpired); transition to error only when no valid unexpired version exists.
+		hasValidCert := d.CurrentVersion > 0 && d.NotAfter != nil && now.Before(*d.NotAfter)
+		if hasValidCert {
+			d.Status = store.ZoneCertStatusActive
+		} else {
+			d.Status = store.ZoneCertStatusError
+		}
 		d.LastError = cause.Error()
 		d.LastErrorCode = code
 		d.FailureCount++
@@ -2327,65 +2866,185 @@ func containsBytes(list [][]byte, target []byte) bool {
 	return false
 }
 
-// Structured server challenge marker stored inside RRsetMeta.Comment so orphan cleanup
-// removes only server-created TXT values without ever disturbing external TXTs or comments.
-func appendChallengeMarker(existingComment string, vals []string) string {
-	userPart, curVals := splitChallengeMarker(existingComment)
+// Structured server challenge marker stored inside RRsetMeta.Comment:
+//
+//	udns-zone-cert-challenge:<server_id>:<b64>[,<b64>...][;<server_id2>:<b64>...]
+//
+// Orphan cleanup removes only TXT values owned by this node's server_id without ever
+// disturbing external TXTs, other active nodes' in-flight challenges, or user comments
+// before or after the marker.
+type challengeMarkerGroup struct {
+	serverID string
+	values   []string
+}
+
+func appendChallengeMarker(existingComment, serverID string, vals []string) string {
+	userPart, groups := splitChallengeMarker(existingComment)
+	var target *challengeMarkerGroup
+	for i := range groups {
+		if groups[i].serverID == serverID {
+			target = &groups[i]
+			break
+		}
+	}
+	if target == nil {
+		groups = append(groups, challengeMarkerGroup{serverID: serverID})
+		target = &groups[len(groups)-1]
+	}
 	for _, v := range vals {
-		if !slices.Contains(curVals, v) {
-			curVals = append(curVals, v)
+		if !slices.Contains(target.values, v) {
+			target.values = append(target.values, v)
 		}
 	}
-	return formatChallengeMarker(userPart, curVals)
+	return formatChallengeMarker(userPart, groups)
 }
 
-func removeChallengeMarkerValues(existingComment string, removeVals []string) string {
-	userPart, curVals := splitChallengeMarker(existingComment)
-	var kept []string
-	for _, v := range curVals {
-		if !slices.Contains(removeVals, v) {
-			kept = append(kept, v)
-		}
-	}
-	return formatChallengeMarker(userPart, kept)
-}
-
-func parseChallengeMarkerValues(comment string) []string {
-	_, vals := splitChallengeMarker(comment)
-	return vals
-}
-
-func splitChallengeMarker(comment string) (userPart string, vals []string) {
-	idx := strings.Index(comment, orphanChallengeMarkerPrefix)
-	if idx < 0 {
-		return comment, nil
-	}
-	userPart = strings.TrimRight(comment[:idx], " |")
-	encoded := strings.TrimSpace(comment[idx+len(orphanChallengeMarkerPrefix):])
-	if encoded == "" {
-		return userPart, nil
-	}
-	for _, part := range strings.Split(encoded, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
+func removeChallengeMarkerValues(existingComment, serverID string, removeVals []string) string {
+	userPart, groups := splitChallengeMarker(existingComment)
+	var keptGroups []challengeMarkerGroup
+	for _, g := range groups {
+		if g.serverID != serverID {
+			if len(g.values) > 0 {
+				keptGroups = append(keptGroups, g)
+			}
 			continue
 		}
-		if raw, err := base64.RawURLEncoding.DecodeString(part); err == nil && len(raw) > 0 {
-			vals = append(vals, string(raw))
+		var kept []string
+		for _, v := range g.values {
+			if !slices.Contains(removeVals, v) {
+				kept = append(kept, v)
+			}
+		}
+		if len(kept) > 0 {
+			keptGroups = append(keptGroups, challengeMarkerGroup{
+				serverID: g.serverID,
+				values:   kept,
+			})
 		}
 	}
-	return userPart, vals
+	return formatChallengeMarker(userPart, keptGroups)
 }
 
-func formatChallengeMarker(userPart string, vals []string) string {
-	if len(vals) == 0 {
+func parseChallengeMarkerValuesForServer(comment, serverID string) []string {
+	_, groups := splitChallengeMarker(comment)
+	var out []string
+	for _, g := range groups {
+		if g.serverID != serverID {
+			continue
+		}
+		for _, v := range g.values {
+			if !slices.Contains(out, v) {
+				out = append(out, v)
+			}
+		}
+	}
+	return out
+}
+
+func splitChallengeMarker(comment string) (userPart string, groups []challengeMarkerGroup) {
+	rest := comment
+	var userChunks []string
+	addGroupVal := func(sid, val string) {
+		for i := range groups {
+			if groups[i].serverID == sid {
+				if !slices.Contains(groups[i].values, val) {
+					groups[i].values = append(groups[i].values, val)
+				}
+				return
+			}
+		}
+		groups = append(groups, challengeMarkerGroup{serverID: sid, values: []string{val}})
+	}
+
+	foundAny := false
+	for {
+		idx := strings.Index(rest, orphanChallengeMarkerPrefix)
+		if idx < 0 {
+			break
+		}
+		foundAny = true
+		// Find the end of the marker token (terminates at whitespace or '|').
+		payloadStart := idx + len(orphanChallengeMarkerPrefix)
+		end := payloadStart
+		for end < len(rest) {
+			ch := rest[end]
+			if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '|' {
+				break
+			}
+			end++
+		}
+		payload := rest[payloadStart:end]
+		for _, entry := range strings.Split(payload, ";") {
+			entry = strings.TrimSpace(entry)
+			if entry == "" {
+				continue
+			}
+			sid := ""
+			valsCSV := entry
+			if colonIdx := strings.IndexByte(entry, ':'); colonIdx >= 0 {
+				sid = entry[:colonIdx]
+				valsCSV = entry[colonIdx+1:]
+			}
+			for _, part := range strings.Split(valsCSV, ",") {
+				part = strings.TrimSpace(part)
+				if part == "" {
+					continue
+				}
+				if raw, err := base64.RawURLEncoding.DecodeString(part); err == nil && len(raw) > 0 {
+					addGroupVal(sid, string(raw))
+				}
+			}
+		}
+
+		// Cleanly excise only the marker token (and one synthetic " | " separator around it)
+		// while preserving user text before and after the marker.
+		before := rest[:idx]
+		after := rest[end:]
+		switch {
+		case strings.HasSuffix(before, " | ") && strings.HasPrefix(after, " | "):
+			userChunks = append(userChunks, strings.TrimSuffix(before, " | "))
+			rest = " | " + strings.TrimPrefix(after, " | ")
+		case strings.HasSuffix(before, " | "):
+			userChunks = append(userChunks, strings.TrimSuffix(before, " | "))
+			rest = after
+		case before == "" && strings.HasPrefix(after, " | "):
+			rest = strings.TrimPrefix(after, " | ")
+		case strings.HasSuffix(before, " ") && strings.HasPrefix(after, " "):
+			userChunks = append(userChunks, before)
+			rest = after[1:]
+		default:
+			userChunks = append(userChunks, before)
+			rest = after
+		}
+	}
+	if !foundAny {
+		return comment, nil
+	}
+	userChunks = append(userChunks, rest)
+	userPart = strings.TrimSpace(strings.Join(userChunks, ""))
+	return userPart, groups
+}
+
+func formatChallengeMarker(userPart string, groups []challengeMarkerGroup) string {
+	var encodedGroups []string
+	for _, g := range groups {
+		if len(g.values) == 0 {
+			continue
+		}
+		enc := make([]string, 0, len(g.values))
+		for _, v := range g.values {
+			enc = append(enc, base64.RawURLEncoding.EncodeToString([]byte(v)))
+		}
+		if g.serverID != "" {
+			encodedGroups = append(encodedGroups, g.serverID+":"+strings.Join(enc, ","))
+		} else {
+			encodedGroups = append(encodedGroups, strings.Join(enc, ","))
+		}
+	}
+	if len(encodedGroups) == 0 {
 		return userPart
 	}
-	enc := make([]string, 0, len(vals))
-	for _, v := range vals {
-		enc = append(enc, base64.RawURLEncoding.EncodeToString([]byte(v)))
-	}
-	marker := orphanChallengeMarkerPrefix + strings.Join(enc, ",")
+	marker := orphanChallengeMarkerPrefix + strings.Join(encodedGroups, ";")
 	if userPart == "" {
 		return marker
 	}

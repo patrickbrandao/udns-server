@@ -171,41 +171,46 @@ type ZoneCertARIWindow struct {
 
 // ZoneCertificateData is the public synchronized JSON payload of a KindZoneCertificate item (specs/025 §3, §6).
 type ZoneCertificateData struct {
-	CertID          string             `json:"cert_id,omitempty"`
-	Scope           ZoneCertScope      `json:"scope,omitempty"`
-	RecordName      string             `json:"record_name,omitempty"`
-	Mode            ZoneCertMode       `json:"mode,omitempty"`
-	Enabled         bool               `json:"enabled,omitempty"`
-	DNS01Enabled    bool               `json:"dns01_enabled,omitempty"`
-	Profile         string             `json:"profile,omitempty"`
-	ACMEProfile     string             `json:"acme_profile,omitempty"`
-	IncludeApex     *bool              `json:"include_apex,omitempty"`
-	IncludeWildcard *bool              `json:"include_wildcard,omitempty"`
-	ExtraSANs       []string           `json:"extra_sans,omitempty"`
-	KeyZone         string             `json:"key_zone,omitempty"`
-	KeyIsGlobal     bool               `json:"key_is_global,omitempty"`
-	KeyID           string             `json:"key_id,omitempty"`
-	KeyVersion      uint64             `json:"key_version,omitempty"`
-	KeyAlgorithm    string             `json:"key_algorithm,omitempty"`
-	RotateOnRenew   *bool              `json:"rotate_on_renew,omitempty"`
-	Status          ZoneCertStatus     `json:"status,omitempty"`
-	CurrentVersion  uint64             `json:"current_version,omitempty"`
-	NextVersion     uint64             `json:"next_version,omitempty"`
-	SANs            []string           `json:"sans,omitempty"`
-	Issuer          string             `json:"issuer,omitempty"`
-	Serial          string             `json:"serial,omitempty"`
-	NotBefore       *time.Time         `json:"not_before,omitempty"`
-	NotAfter        *time.Time         `json:"not_after,omitempty"`
-	Hashes          *ZoneCertHashes    `json:"hashes,omitempty"`
-	ETag            string             `json:"etag,omitempty"`
-	LastError       string             `json:"last_error,omitempty"`
-	LastErrorCode   string             `json:"last_error_code,omitempty"`
-	FailureCount    int                `json:"failure_count,omitempty"`
-	LastAttemptAt   *time.Time         `json:"last_attempt_at,omitempty"`
-	NextAttemptAt   *time.Time         `json:"next_attempt_at,omitempty"`
-	ARIWindow       *ZoneCertARIWindow `json:"ari_window,omitempty"`
-	CreatedAt       *time.Time         `json:"created_at,omitempty"`
-	UpdatedAt       *time.Time         `json:"updated_at,omitempty"`
+	CertID                string             `json:"cert_id,omitempty"`
+	Scope                 ZoneCertScope      `json:"scope,omitempty"`
+	RecordName            string             `json:"record_name,omitempty"`
+	Mode                  ZoneCertMode       `json:"mode,omitempty"`
+	Enabled               bool               `json:"enabled,omitempty"`
+	DNS01Enabled          bool               `json:"dns01_enabled,omitempty"`
+	Profile               string             `json:"profile,omitempty"`
+	ACMEProfile           string             `json:"acme_profile,omitempty"`
+	IncludeApex           *bool              `json:"include_apex,omitempty"`
+	IncludeWildcard       *bool              `json:"include_wildcard,omitempty"`
+	ExtraSANs             []string           `json:"extra_sans,omitempty"`
+	KeyZone               string             `json:"key_zone,omitempty"`
+	KeyIsGlobal           bool               `json:"key_is_global,omitempty"`
+	KeyID                 string             `json:"key_id,omitempty"`
+	KeyVersion            uint64             `json:"key_version,omitempty"`
+	KeyAlgorithm          string             `json:"key_algorithm,omitempty"`
+	RotateOnRenew         *bool              `json:"rotate_on_renew,omitempty"`
+	Status                ZoneCertStatus     `json:"status,omitempty"`
+	CurrentVersion        uint64             `json:"current_version,omitempty"`
+	NextVersion           uint64             `json:"next_version,omitempty"`
+	SANs                  []string           `json:"sans,omitempty"`
+	Issuer                string             `json:"issuer,omitempty"`
+	Serial                string             `json:"serial,omitempty"`
+	NotBefore             *time.Time         `json:"not_before,omitempty"`
+	NotAfter              *time.Time         `json:"not_after,omitempty"`
+	Hashes                *ZoneCertHashes    `json:"hashes,omitempty"`
+	ETag                  string             `json:"etag,omitempty"`
+	LastError             string             `json:"last_error,omitempty"`
+	LastErrorCode         string             `json:"last_error_code,omitempty"`
+	FailureCount          int                `json:"failure_count,omitempty"`
+	LastAttemptAt         *time.Time         `json:"last_attempt_at,omitempty"`
+	NextAttemptAt         *time.Time         `json:"next_attempt_at,omitempty"`
+	ARIWindow             *ZoneCertARIWindow `json:"ari_window,omitempty"`
+	NextARICheckAt        *time.Time         `json:"next_ari_check_at,omitempty"`
+	PendingOrderURL       string             `json:"pending_order_url,omitempty"`
+	PendingOrderPhase     string             `json:"pending_order_phase,omitempty"`
+	PendingOrderExpiresAt *time.Time         `json:"pending_order_expires_at,omitempty"`
+	PendingKeyVersion     uint64             `json:"pending_key_version,omitempty"`
+	CreatedAt             *time.Time         `json:"created_at,omitempty"`
+	UpdatedAt             *time.Time         `json:"updated_at,omitempty"`
 }
 
 // EffectiveIncludeApex returns IncludeApex when set, defaulting to true for zone-scoped certificates.
@@ -513,6 +518,8 @@ func ParseZoneCertificateData(raw []byte) (ZoneCertificateData, error) {
 	d.NotAfter = normalizeUTC(d.NotAfter)
 	d.LastAttemptAt = normalizeUTC(d.LastAttemptAt)
 	d.NextAttemptAt = normalizeUTC(d.NextAttemptAt)
+	d.NextARICheckAt = normalizeUTC(d.NextARICheckAt)
+	d.PendingOrderExpiresAt = normalizeUTC(d.PendingOrderExpiresAt)
 	d.CreatedAt = normalizeUTC(d.CreatedAt)
 	d.UpdatedAt = normalizeUTC(d.UpdatedAt)
 	if d.ARIWindow != nil {
@@ -534,6 +541,8 @@ func EncodeZoneCertificateData(d ZoneCertificateData) (json.RawMessage, error) {
 	d.NotAfter = normalizeUTC(d.NotAfter)
 	d.LastAttemptAt = normalizeUTC(d.LastAttemptAt)
 	d.NextAttemptAt = normalizeUTC(d.NextAttemptAt)
+	d.NextARICheckAt = normalizeUTC(d.NextARICheckAt)
+	d.PendingOrderExpiresAt = normalizeUTC(d.PendingOrderExpiresAt)
 	d.CreatedAt = normalizeUTC(d.CreatedAt)
 	d.UpdatedAt = normalizeUTC(d.UpdatedAt)
 	if d.ARIWindow != nil {

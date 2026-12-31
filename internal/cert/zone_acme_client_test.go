@@ -16,6 +16,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1215,5 +1216,233 @@ func TestZoneACMEClientEdgeCasesRedirectsNonceFallbackAndReasons(t *testing.T) {
 	// Verify RevokeCert fails cleanly when directory omits revokeCert.
 	if err := client.RevokeCert(context.Background(), ACMEDirectory{}, nil, "", []byte{1}, nil, RevocationUnspecified); err == nil {
 		t.Fatal("expected error when directory has no revokeCert URL")
+	}
+}
+
+func TestZoneACMEClientTask163ReviewFixes(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. [M5] Expanded disallowed ARI address ranges (CGNAT, RFC 6890, benchmarking, reserved, IPv6 discard/doc).
+	disallowed := []string{
+		"100.64.0.1", "100.127.255.254",
+		"192.0.0.1",
+		"198.18.0.1", "198.19.255.254",
+		"240.0.0.1",
+		"100::1",
+		"2001:db8::1",
+		"127.0.0.1", "10.0.0.1", "169.254.169.254", "::1",
+	}
+	for _, s := range disallowed {
+		addr := netip.MustParseAddr(s)
+		if !isDisallowedARIAddr(addr) {
+			t.Errorf("isDisallowedARIAddr(%s) = false, want true", s)
+		}
+	}
+	if isDisallowedARIAddr(netip.MustParseAddr("93.184.216.34")) {
+		t.Error("public IPv4 93.184.216.34 should be allowed")
+	}
+	if isDisallowedARIAddr(netip.MustParseAddr("2606:2800:220:1:248:1893:25c8:1946")) {
+		t.Error("public IPv6 should be allowed")
+	}
+
+	// 2. [M5] buildHTTPClient chains checkARIRedirect BEFORE custom CheckRedirect AND wraps
+	// anti-SSRF DialContext even when base.Transport already has DialContext (e.g. http.DefaultTransport).
+	var customRedirectCalled atomic.Bool
+	defaultTr, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		t.Fatal("expected http.DefaultTransport to be *http.Transport")
+	}
+	baseClient := &http.Client{
+		Transport: defaultTr.Clone(),
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			customRedirectCalled.Store(true)
+			return nil
+		},
+	}
+	cStrict, err := NewZoneACMEClient(ZoneACMEClientConfig{
+		DirectoryURL: "https://acme.example/directory",
+		HTTPClient:   baseClient,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqCGNAT, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://100.64.1.1/ari", nil)
+	if err := cStrict.ariHTTPClient.CheckRedirect(reqCGNAT, nil); err == nil {
+		t.Fatal("ariHTTPClient.CheckRedirect must block CGNAT redirect even with custom CheckRedirect")
+	}
+	if customRedirectCalled.Load() {
+		t.Fatal("checkARIRedirect must run BEFORE custom CheckRedirect")
+	}
+	tr, ok := cStrict.ariHTTPClient.Transport.(*http.Transport)
+	if !ok || tr.DialContext == nil {
+		t.Fatal("expected wrapped *http.Transport with DialContext")
+	}
+	if _, err := tr.DialContext(ctx, "tcp", "127.0.0.1:443"); err == nil || !strings.Contains(err.Error(), "disallowed") {
+		t.Fatalf("expected anti-SSRF DialContext block for 127.0.0.1 with http.DefaultTransport, got %v", err)
+	}
+	if _, err := tr.DialContext(ctx, "tcp", "100.64.0.1:443"); err == nil || !strings.Contains(err.Error(), "disallowed") {
+		t.Fatalf("expected anti-SSRF DialContext block for 100.64.0.1, got %v", err)
+	}
+
+	// 3. [Low #1] RawBody preserved in ACMEProblemError.Error() on HTTP 429 when extra JSON fields exist.
+	prob429 := &ACMEProblemError{
+		Type:    acmeErrorRateLimited,
+		Status:  http.StatusTooManyRequests,
+		Detail:  "too many failed authorizations",
+		RawBody: `{"type":"urn:ietf:params:acme:error:rateLimited","detail":"too many failed authorizations","unpause":"https://le.test/unpause?jwt=secret-token"}`,
+	}
+	if !strings.Contains(prob429.Error(), "too many failed authorizations") || !strings.Contains(prob429.Error(), "https://le.test/unpause?jwt=secret-token") {
+		t.Fatalf("429 Error() lost RawBody extra fields: %s", prob429.Error())
+	}
+
+	// 4. [Low #3] chainMatchesPreferred skips leaf Subject (certs[0]) and parseAlternateLinkURLs handles commas inside <...> and quotes.
+	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(10),
+		Subject:               pkix.Name{CommonName: "Real Issuer CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	caDER, _ := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	caCert, _ := x509.ParseCertificate(caDER)
+
+	leafKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(11),
+		Subject:      pkix.Name{CommonName: "ISRG Root X2 Spoofed Leaf"},
+		DNSNames:     []string{"example.com"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+	}
+	leafDER, _ := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	leafOnlyPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
+	fullChainPEM := append(bytes.Clone(leafOnlyPEM), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})...)
+
+	if chainMatchesPreferred(fullChainPEM, "ISRG Root X2") {
+		t.Fatal("chainMatchesPreferred must ignore leaf certs[0] Subject")
+	}
+	if !chainMatchesPreferred(fullChainPEM, "Real Issuer CA") {
+		t.Fatal("chainMatchesPreferred should match intermediate certs[1]")
+	}
+	if chainMatchesPreferred(leafOnlyPEM, "ISRG Root X2") {
+		t.Fatal("leaf-only chainMatchesPreferred must not match leaf Subject")
+	}
+	if !chainMatchesPreferred(leafOnlyPEM, "Real Issuer CA") {
+		t.Fatal("leaf-only chainMatchesPreferred should match leaf Issuer")
+	}
+
+	links := parseAlternateLinkURLs([]string{
+		`<https://ca.test/cert/1,2>; rel="alternate"; title="Chain A, B; C", <https://ca.test/cert/3>; rel="up", <https://ca.test/cert/4>; rel="next alternate"`,
+	})
+	if len(links) != 2 || links[0] != "https://ca.test/cert/1,2" || links[1] != "https://ca.test/cert/4" {
+		t.Fatalf("parseAlternateLinkURLs = %v, want [https://ca.test/cert/1,2 https://ca.test/cert/4]", links)
+	}
+
+	// 5. [Low #4 & #7] FetchRenewalInfo rejects unsafe certIDs without issuing HTTP requests;
+	// RevokeCert does NOT fall back to leaf key on 429/500; CreateOrder does NOT retry without replaces on 429.
+	var ariHits, revokeCalls, orderCalls atomic.Int32
+	var revokeStatus atomic.Int32
+	revokeStatus.Store(http.StatusInternalServerError)
+
+	mockSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/directory":
+			writeZoneTestJSON(t, w, map[string]any{
+				"newNonce":    "https://" + r.Host + "/new-nonce",
+				"newAccount":  "https://" + r.Host + "/new-account",
+				"newOrder":    "https://" + r.Host + "/new-order",
+				"revokeCert":  "https://" + r.Host + "/revoke-cert",
+				"renewalInfo": "https://" + r.Host + "/renewalInfo",
+			})
+		case r.URL.Path == "/new-nonce":
+			w.Header().Set("Replay-Nonce", "n-163")
+			w.WriteHeader(http.StatusNoContent)
+		case strings.HasPrefix(r.URL.Path, "/renewalInfo/"):
+			ariHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"suggestedWindow":{"start":"2026-12-31T00:00:00Z","end":"2026-12-31T06:00:00Z"}}`))
+		case r.URL.Path == "/revoke-cert":
+			revokeCalls.Add(1)
+			w.Header().Set("Replay-Nonce", "n-rev")
+			st := int(revokeStatus.Load())
+			w.WriteHeader(st)
+			if st == http.StatusTooManyRequests {
+				_, _ = w.Write([]byte(`{"type":"urn:ietf:params:acme:error:rateLimited","detail":"slow down","status":429}`))
+			} else {
+				_, _ = w.Write([]byte(`{"type":"urn:ietf:params:acme:error:serverInternal","detail":"boom","status":500}`))
+			}
+		case r.URL.Path == "/new-order":
+			orderCalls.Add(1)
+			w.Header().Set("Replay-Nonce", "n-ord")
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"type":"urn:ietf:params:acme:error:rateLimited","detail":"rate limited; try ARI replaces later","status":429}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockSrv.Close()
+
+	cl, err := NewZoneACMEClient(ZoneACMEClientConfig{
+		DirectoryURL:         mockSrv.URL + "/directory",
+		HTTPClient:           mockSrv.Client(),
+		AllowPrivateARIHosts: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := cl.FetchDirectory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, badID := range []string{"", "../admin", "a/b", "a?x=1", "a#frag", "a..b", ".leading", "trailing."} {
+		if info, _, _ := cl.FetchRenewalInfo(ctx, dir, badID); info != nil {
+			t.Fatalf("FetchRenewalInfo(%q) should return nil", badID)
+		}
+	}
+	if ariHits.Load() != 0 {
+		t.Fatalf("unsafe certIDs must not trigger HTTP requests, got %d hits", ariHits.Load())
+	}
+
+	accKey, _ := GenerateAsymmetricKey(AlgECDSAP256, GenerateKeyOptions{})
+	defer accKey.Clear()
+	leafAsym, _ := GenerateAsymmetricKey(AlgECDSAP256, GenerateKeyOptions{})
+	defer leafAsym.Clear()
+
+	// RevokeCert on 500 must NOT fall back to leaf key (exactly 1 call).
+	revokeCalls.Store(0)
+	revokeStatus.Store(http.StatusInternalServerError)
+	if err := cl.RevokeCert(ctx, dir, accKey, mockSrv.URL+"/acct/1", leafDER, leafAsym, RevocationUnspecified); err == nil {
+		t.Fatal("expected error on HTTP 500 revokeCert")
+	}
+	if revokeCalls.Load() != 1 {
+		t.Fatalf("RevokeCert must not fall back to leaf key on 500; got %d calls", revokeCalls.Load())
+	}
+
+	// RevokeCert on 429 must NOT fall back to leaf key (exactly 1 call).
+	revokeCalls.Store(0)
+	revokeStatus.Store(http.StatusTooManyRequests)
+	if err := cl.RevokeCert(ctx, dir, accKey, mockSrv.URL+"/acct/1", leafDER, leafAsym, RevocationUnspecified); err == nil {
+		t.Fatal("expected error on HTTP 429 revokeCert")
+	}
+	if revokeCalls.Load() != 1 {
+		t.Fatalf("RevokeCert must not fall back to leaf key on 429; got %d calls", revokeCalls.Load())
+	}
+
+	// CreateOrder with Replaces on HTTP 429 mentioning "replaces" must NOT retry without replaces.
+	orderCalls.Store(0)
+	_, _, _, err = cl.CreateOrder(ctx, dir, accKey, mockSrv.URL+"/acct/1", NewOrderRequest{
+		Identifiers: []string{"example.com"},
+		Replaces:    "abc.def",
+	})
+	if !errors.Is(err, ErrACMERateLimited) {
+		t.Fatalf("expected ErrACMERateLimited, got %v", err)
+	}
+	if orderCalls.Load() != 1 {
+		t.Fatalf("CreateOrder must not fall back without replaces on HTTP 429; got %d calls", orderCalls.Load())
 	}
 }

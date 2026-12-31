@@ -124,6 +124,11 @@ func (e *ACMEProblemError) Error() string {
 	case e.Detail != "":
 		b.WriteString(": ")
 		b.WriteString(e.Detail)
+		if e.Status == http.StatusTooManyRequests && e.RawBody != "" && e.RawBody != e.Detail && !strings.Contains(e.Detail, e.RawBody) {
+			b.WriteString(" (body: ")
+			b.WriteString(e.RawBody)
+			b.WriteByte(')')
+		}
 	case e.RawBody != "":
 		b.WriteString(": ")
 		b.WriteString(e.RawBody)
@@ -404,9 +409,13 @@ func (c *ZoneACMEClient) buildHTTPClient(base *http.Client, rootCAs *x509.CertPo
 		if !antiSSRF || tr == nil {
 			return
 		}
-		baseDialer := &net.Dialer{
-			Timeout:   10 * time.Second,
-			KeepAlive: 30 * time.Second,
+		origDial := tr.DialContext
+		if origDial == nil {
+			baseDialer := &net.Dialer{
+				Timeout:   10 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}
+			origDial = baseDialer.DialContext
 		}
 		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
@@ -429,7 +438,7 @@ func (c *ZoneACMEClient) buildHTTPClient(base *http.Client, rootCAs *x509.CertPo
 			}
 			var lastErr error
 			for _, ip := range allowed {
-				conn, derr := baseDialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				conn, derr := origDial(ctx, network, net.JoinHostPort(ip.String(), port))
 				if derr == nil {
 					return conn, nil
 				}
@@ -458,8 +467,17 @@ func (c *ZoneACMEClient) buildHTTPClient(base *http.Client, rootCAs *x509.CertPo
 	}
 
 	clientCopy := *base
-	if clientCopy.CheckRedirect == nil {
+	switch {
+	case clientCopy.CheckRedirect == nil:
 		clientCopy.CheckRedirect = checkRedir
+	case checkRedir != nil:
+		origCheck := clientCopy.CheckRedirect
+		clientCopy.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if err := checkRedir(req, via); err != nil {
+				return err
+			}
+			return origCheck(req, via)
+		}
 	}
 	if clientCopy.Transport == nil {
 		tr := defaultACMETransport()
@@ -484,9 +502,7 @@ func (c *ZoneACMEClient) buildHTTPClient(base *http.Client, rootCAs *x509.CertPo
 		if rootCAs != nil {
 			trCopy.TLSClientConfig.RootCAs = rootCAs
 		}
-		if trCopy.DialContext == nil {
-			applyAntiSSRF(trCopy)
-		}
+		applyAntiSSRF(trCopy)
 		clientCopy.Transport = trCopy
 	}
 	return &clientCopy
@@ -558,15 +574,35 @@ func (c *ZoneACMEClient) validateARIURL(raw string) error {
 	return nil
 }
 
+var disallowedARIPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("100.64.0.0/10"), // CGNAT / Shared Address Space (RFC 6598)
+	netip.MustParsePrefix("192.0.0.0/24"),  // IETF Protocol Assignments (RFC 6890)
+	netip.MustParsePrefix("198.18.0.0/15"), // Benchmarking (RFC 2544)
+	netip.MustParsePrefix("240.0.0.0/4"),   // Reserved / Future use (RFC 1112)
+	netip.MustParsePrefix("100::/64"),      // Discard-Only Address Block (RFC 6666)
+	netip.MustParsePrefix("2001:db8::/32"), // Documentation (RFC 3849)
+}
+
 func isDisallowedARIAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
 	addr = addr.Unmap()
-	return addr.IsLoopback() ||
+	if addr.IsLoopback() ||
 		addr.IsPrivate() ||
 		addr.IsLinkLocalUnicast() ||
 		addr.IsLinkLocalMulticast() ||
 		addr.IsMulticast() ||
 		addr.IsUnspecified() ||
-		addr.IsInterfaceLocalMulticast()
+		addr.IsInterfaceLocalMulticast() {
+		return true
+	}
+	for _, pfx := range disallowedARIPrefixes {
+		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *ZoneACMEClient) popNonce() string {
@@ -940,15 +976,24 @@ func shouldFallbackWithoutReplaces(err error) bool {
 	if errors.Is(err, ErrACMEAlreadyReplaced) {
 		return true
 	}
+	if errors.Is(err, ErrACMERateLimited) {
+		return false
+	}
 	var prob *ACMEProblemError
 	if !errors.As(err, &prob) {
+		return false
+	}
+	if prob.Status == http.StatusTooManyRequests || prob.Status >= 500 {
 		return false
 	}
 	if prob.Status == http.StatusUnauthorized || prob.Status == http.StatusConflict {
 		return true
 	}
-	low := strings.ToLower(prob.Detail + " " + prob.RawBody)
-	return strings.Contains(low, "already replaced") || strings.Contains(low, "replaces")
+	if prob.Status == http.StatusBadRequest {
+		low := strings.ToLower(prob.Detail + " " + prob.RawBody)
+		return strings.Contains(low, "already replaced") || strings.Contains(low, "replaces")
+	}
+	return false
 }
 
 func (c *ZoneACMEClient) createOrderOnce(
@@ -1153,10 +1198,28 @@ func (c *ZoneACMEClient) FetchRenewalInfo(ctx context.Context, dir ACMEDirectory
 	return info, retryAfter, nil
 }
 
+func isValidARICertID(certID string) bool {
+	if certID == "" || strings.Contains(certID, "..") || strings.ContainsAny(certID, "/\\?# \t\r\n") {
+		return false
+	}
+	if certID[0] == '.' || certID[len(certID)-1] == '.' {
+		return false
+	}
+	for i := range len(certID) {
+		ch := certID[i]
+		isAlpha := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+		isDigit := ch >= '0' && ch <= '9'
+		if !isAlpha && !isDigit && ch != '-' && ch != '_' && ch != '.' {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *ZoneACMEClient) fetchRenewalInfoBestEffort(ctx context.Context, dir ACMEDirectory, ariCertID string) (*ARIInfo, time.Duration) {
 	base := strings.TrimSpace(dir.RenewalInfo)
 	certID := strings.TrimSpace(ariCertID)
-	if base == "" || certID == "" {
+	if base == "" || !isValidARICertID(certID) {
 		return nil, 0
 	}
 	targetURL := strings.TrimRight(base, "/") + "/" + certID
@@ -1246,8 +1309,9 @@ func (c *ZoneACMEClient) RevokeCert(
 	}
 
 	// Fallback: sign revokeCert using the leaf certificate's private key (embedded JWK)
-	// when supported by JWS (SSL.com compatibility; EJBCA PQC certs stay on account key).
-	if certPrivKey != nil {
+	// when no account key was supplied or when the CA rejected account authorization
+	// (401/403/unauthorized, e.g. SSL.com compatibility; never on 429/5xx/network errors).
+	if certPrivKey != nil && (firstErr == nil || shouldFallbackRevokeToLeafKey(firstErr)) {
 		if _, jwsErr := JWSAlgorithmForKey(certPrivKey); jwsErr == nil {
 			resp, err := c.postSigned(ctx, dir.NewNonce, dir.RevokeCert, certPrivKey, "", payload, "application/json")
 			if err == nil && resp.statusCode == http.StatusOK {
@@ -1272,6 +1336,16 @@ func (c *ZoneACMEClient) RevokeCert(
 		return fmt.Errorf("cert: revoke certificate: %w", firstErr)
 	}
 	return errors.New("cert: revoke certificate requires account key or JWS-capable leaf key")
+}
+
+func shouldFallbackRevokeToLeafKey(err error) bool {
+	var prob *ACMEProblemError
+	if !errors.As(err, &prob) {
+		return false
+	}
+	return prob.Status == http.StatusUnauthorized ||
+		prob.Status == http.StatusForbidden ||
+		prob.Type == "urn:ietf:params:acme:error:unauthorized"
 }
 
 func isAlreadyRevokedError(err error) bool {
@@ -1430,11 +1504,12 @@ func (c *ZoneACMEClient) parseRetryAfterFull(val string) time.Duration {
 	return 0
 }
 
-// parseAlternateLinkURLs extracts URLs from RFC 8288 Link headers with rel="alternate".
+// parseAlternateLinkURLs extracts URLs from RFC 8288 Link headers with rel="alternate",
+// properly respecting commas and semicolons inside <...> target URIs and quoted parameter values.
 func parseAlternateLinkURLs(headers []string) []string {
 	var out []string
 	for _, hdr := range headers {
-		for _, part := range strings.Split(hdr, ",") {
+		for _, part := range splitLinkHeaderEntries(hdr) {
 			part = strings.TrimSpace(part)
 			if !strings.HasPrefix(part, "<") {
 				continue
@@ -1446,13 +1521,13 @@ func parseAlternateLinkURLs(headers []string) []string {
 			linkURL := strings.TrimSpace(part[1:end])
 			params := part[end+1:]
 			isAlt := false
-			for _, p := range strings.Split(params, ";") {
+			for _, p := range splitQuoted(params, ';') {
 				k, v, ok := strings.Cut(strings.TrimSpace(p), "=")
 				if !ok {
 					continue
 				}
 				if strings.EqualFold(strings.TrimSpace(k), "rel") {
-					v = strings.Trim(strings.TrimSpace(v), `"`)
+					v = unquoteLinkParam(strings.TrimSpace(v))
 					for _, token := range strings.Fields(v) {
 						if strings.EqualFold(token, "alternate") {
 							isAlt = true
@@ -1469,14 +1544,105 @@ func parseAlternateLinkURLs(headers []string) []string {
 	return out
 }
 
-// chainMatchesPreferred reports whether any certificate in pemChain (specifically the issuer
-// or intermediate/root certificates) matches preferred by case-insensitive CommonName or
-// Subject/Issuer substring match.
+func splitLinkHeaderEntries(s string) []string {
+	var parts []string
+	start := 0
+	inAngle := false
+	inQuote := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuote {
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inQuote = false
+			}
+			continue
+		}
+		if inAngle {
+			if c == '>' {
+				inAngle = false
+			}
+			continue
+		}
+		switch c {
+		case '<':
+			inAngle = true
+		case '"':
+			inQuote = true
+		case ',':
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts
+}
+
+func splitQuoted(s string, sep byte) []string {
+	var parts []string
+	start := 0
+	inQuote := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuote {
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inQuote = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inQuote = true
+		case sep:
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts
+}
+
+func unquoteLinkParam(v string) string {
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		v = v[1 : len(v)-1]
+		var b strings.Builder
+		b.Grow(len(v))
+		for i := 0; i < len(v); i++ {
+			if v[i] == '\\' && i+1 < len(v) {
+				i++
+			}
+			b.WriteByte(v[i])
+		}
+		return b.String()
+	}
+	return v
+}
+
+// chainMatchesPreferred reports whether the issuer/intermediate/root certificates in pemChain
+// match preferred by case-insensitive CommonName or Subject/Issuer substring match.
+// The leaf certificate's own Subject (certs[0]) is never matched against preferred so a leaf CN
+// cannot spoof a preferred chain match.
 func chainMatchesPreferred(pemChain []byte, preferred string) bool {
 	needle := strings.ToLower(strings.TrimSpace(preferred))
 	if needle == "" {
 		return true
 	}
+	var certs []*x509.Certificate
 	rest := pemChain
 	for {
 		var block *pem.Block
@@ -1491,11 +1657,23 @@ func chainMatchesPreferred(pemChain []byte, preferred string) bool {
 		if err != nil {
 			continue
 		}
-		if strings.EqualFold(cert.Issuer.CommonName, needle) ||
-			strings.Contains(strings.ToLower(cert.Issuer.CommonName), needle) ||
-			strings.Contains(strings.ToLower(cert.Issuer.String()), needle) ||
-			strings.EqualFold(cert.Subject.CommonName, needle) ||
-			strings.Contains(strings.ToLower(cert.Subject.CommonName), needle) {
+		certs = append(certs, cert)
+	}
+	if len(certs) == 0 {
+		return false
+	}
+	matchName := func(cn, full string) bool {
+		return strings.EqualFold(cn, needle) ||
+			strings.Contains(strings.ToLower(cn), needle) ||
+			strings.Contains(strings.ToLower(full), needle)
+	}
+	if len(certs) == 1 {
+		// Leaf-only bundle: inspect only its Issuer (never Subject).
+		return matchName(certs[0].Issuer.CommonName, certs[0].Issuer.String())
+	}
+	for _, cert := range certs[1:] {
+		if matchName(cert.Issuer.CommonName, cert.Issuer.String()) ||
+			matchName(cert.Subject.CommonName, cert.Subject.String()) {
 			return true
 		}
 	}
