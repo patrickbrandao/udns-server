@@ -334,4 +334,352 @@ func TestEngineQuorumSyncedPeersAndWaitReplication(t *testing.T) {
 	if err := p1.engine.WaitPeerReplication(ctx, p1.store.ServerID(), 1); !errors.Is(err, context.Canceled) {
 		t.Fatalf("WaitPeerReplication(stopped) = %v, want Canceled", err)
 	}
+
+	// SelfReady == false: a joining node before FirstCopyDone must report SelfReady=false and HasQuorum=false.
+	notReadyStore, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = notReadyStore.Close() }()
+	notReadyEng, err := New(Options{
+		Store:        notReadyStore,
+		ServerName:   "not-ready-node",
+		Listen:       "127.0.0.1:0",
+		GroupSecret:  testSecretA,
+		NewGroup:     false,
+		PingInterval: 80 * time.Millisecond,
+		ReconnectMin: 40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := notReadyEng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = notReadyEng.Stop(context.Background()) }()
+	if q := notReadyEng.QuorumInfo(); q.SelfReady || q.HasQuorum || q.TotalServers != 1 || q.ConnectedSynced != 0 {
+		t.Fatalf("unready node QuorumInfo = %+v, want SelfReady=false HasQuorum=false TotalServers=1", q)
+	}
+
+	// isPeerRemoved waking WaitPeerReplication via notifyPeerStateLocked.
+	r1 := startTestNode(t, nodeConfig{name: "rm-1", newGroup: true})
+	const fakePeerID store.ServerID = 9999
+	r1.engine.mu.Lock()
+	r1.engine.localHave[fakePeerID] = 1
+	r1.engine.peers[fakePeerID] = &peerRecord{
+		id:       fakePeerID,
+		conn:     &peerConn{},
+		hasHave:  true,
+		peerHave: map[store.ServerID]uint64{},
+	}
+	chBefore := r1.engine.peerStateCh
+	r1.engine.mu.Unlock()
+	defer func() {
+		r1.engine.mu.Lock()
+		delete(r1.engine.peers, fakePeerID)
+		r1.engine.mu.Unlock()
+	}()
+
+	waitDone := make(chan error, 1)
+	go func() {
+		waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		waitDone <- r1.engine.WaitPeerReplication(waitCtx, r1.store.ServerID(), 999999)
+	}()
+	time.Sleep(30 * time.Millisecond)
+
+	if !r1.engine.isPeerRemoved(ctx, fakePeerID, false) {
+		t.Fatal("expected isPeerRemoved(fakePeerID) = true")
+	}
+	select {
+	case <-chBefore:
+	default:
+		t.Fatal("isPeerRemoved did not close peerStateCh via notifyPeerStateLocked")
+	}
+	select {
+	case err := <-waitDone:
+		if err != nil {
+			t.Fatalf("WaitPeerReplication after isPeerRemoved = %v, want nil", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("WaitPeerReplication did not wake after isPeerRemoved")
+	}
+}
+
+func TestZoneCertsMissingPrivateV5Recovery(t *testing.T) {
+	ctx := t.Context()
+
+	n1 := startTestNode(t, nodeConfig{name: "mp-v5-1", newGroup: true, software: "0.20.0-test"})
+	z := mustName(t, "mp.example.")
+	n1.createZone("mp.example.")
+
+	zoneKeySecret := []byte("MP-V5-ZONE-KEY-SECRET-PKCS8")
+	globalKeySecret := []byte("MP-V5-GLOBAL-KEY-SECRET-MLDSA")
+	acmeSecret := []byte("MP-V5-ACME-ACCOUNT-SECRET")
+
+	mkZone, err := store.ManagedKeyEditItem(z, "default", store.ManagedKeyData{Algorithm: "ecdsa-p384", CurrentVersion: 1}, store.Version{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkvZone, err := store.ManagedKeyVersionEditItem(z, "default", 1, store.ManagedKeyVersionData{
+		Algorithm: "ecdsa-p384", Status: store.ManagedKeyStatusActive,
+	}, &store.ManagedKeyVersionPrivate{PKCS8DER: slices.Clone(zoneKeySecret)}, store.Version{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkGlobal, err := store.ManagedKeyEditItem(dns.Name{}, "pqc-mp", store.ManagedKeyData{Algorithm: "ml-dsa-65", CurrentVersion: 1}, store.Version{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkvGlobal, err := store.ManagedKeyVersionEditItem(dns.Name{}, "pqc-mp", 1, store.ManagedKeyVersionData{
+		Algorithm: "ml-dsa-65", Status: store.ManagedKeyStatusActive,
+	}, &store.ManagedKeyVersionPrivate{PKCS8DER: slices.Clone(globalKeySecret), PQCFormat: "seed"}, store.Version{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc, err := store.ZoneCertAccountEditItem("letsencrypt", store.ZoneCertAccountData{
+		Directory: "https://acme.example/dir", AccountURL: "https://acme.example/acct/mp",
+	}, &store.ZoneCertAccountPrivate{PKCS8DER: slices.Clone(acmeSecret)}, store.Version{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := n1.store.Commit(ctx, store.Edit{
+		Author: "admin", Source: store.SourceAPI,
+		Items: []store.EditItem{mkZone, mkvZone, mkGlobal, mkvGlobal, acc},
+	})
+	if err != nil {
+		t.Fatalf("commit v5 private items on n1: %v", err)
+	}
+
+	// Build a copy of the batch with private payloads omitted for KindManagedKeyVersion and KindZoneCertAccount.
+	gid, _ := n1.store.GroupID()
+	fullBatch, err := n1.store.BatchWithPrivate(ctx, res.Version)
+	if err != nil {
+		t.Fatalf("BatchWithPrivate: %v", err)
+	}
+	omitted := fullBatch
+	omitted.Changes = slices.Clone(fullBatch.Changes)
+	omittedCount := 0
+	for i := range omitted.Changes {
+		switch omitted.Changes[i].Key.Kind {
+		case store.KindManagedKeyVersion, store.KindZoneCertAccount:
+			omitted.Changes[i].Private = nil
+			omitted.Changes[i].PrivateOmitted = true
+			omittedCount++
+		}
+	}
+	if omittedCount != 3 {
+		t.Fatalf("expected 3 private changes in v5 batch, got %d", omittedCount)
+	}
+
+	// Also export the zone creation batch so n2 has the owning zone before applying the omitted v5 batch.
+	var zoneBatch store.Batch
+	batches, err := n1.store.Batches(ctx, n1.store.ServerID(), 0, 20)
+	if err != nil {
+		t.Fatalf("Batches: %v", err)
+	}
+	for _, b := range batches {
+		if b.Version == res.Version {
+			continue
+		}
+		for _, c := range b.Changes {
+			if c.Key == store.ZoneKey(z) {
+				zoneBatch = b
+				break
+			}
+		}
+		if !zoneBatch.Version.IsZero() {
+			break
+		}
+	}
+	if zoneBatch.Version.IsZero() {
+		t.Fatal("zone creation batch not found on n1")
+	}
+
+	n2Store, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n2Store.Close() }()
+	if _, err := n2Store.InitGroup(ctx, gid); err != nil {
+		t.Fatal(err)
+	}
+	if err := n2Store.MarkFirstCopyDone(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n2Store.Apply(ctx, zoneBatch); err != nil {
+		t.Fatalf("n2 apply zone batch: %v", err)
+	}
+	if _, err := n2Store.Apply(ctx, omitted); err != nil {
+		t.Fatalf("n2 apply omitted v5 batch: %v", err)
+	}
+
+	// Verify private_missing = 1 on all 3 v5 private items before connecting to n1.
+	if _, err := n2Store.GetManagedKeyVersionPrivate(ctx, z, "default", 1); !errors.Is(err, store.ErrPrivateMissing) {
+		t.Fatalf("expected ErrPrivateMissing for zone key, got %v", err)
+	}
+	if _, err := n2Store.GetManagedKeyVersionPrivate(ctx, dns.Name{}, "pqc-mp", 1); !errors.Is(err, store.ErrPrivateMissing) {
+		t.Fatalf("expected ErrPrivateMissing for global key, got %v", err)
+	}
+	if _, err := n2Store.GetZoneCertAccountPrivate(ctx, "letsencrypt"); !errors.Is(err, store.ErrPrivateMissing) {
+		t.Fatalf("expected ErrPrivateMissing for acme account, got %v", err)
+	}
+	if rec, err := n2Store.GetManagedKeyVersion(ctx, z, "default", 1); err != nil || !rec.PrivateMissing {
+		t.Fatalf("GetManagedKeyVersion before recovery = (%+v, %v), want PrivateMissing=true", rec, err)
+	}
+	if rec, err := n2Store.GetZoneCertAccount(ctx, "letsencrypt"); err != nil || !rec.PrivateMissing {
+		t.Fatalf("GetZoneCertAccount before recovery = (%+v, %v), want PrivateMissing=true", rec, err)
+	}
+	if items, _, err := n2Store.CountMissingPrivate(ctx); err != nil || items != 3 {
+		t.Fatalf("CountMissingPrivate before recovery = (%d, %v), want 3", items, err)
+	}
+
+	// Connect n2 to n1 (both v5) -> n1 fulfills missing_private and populates all 3 encrypted payloads!
+	n2Eng, err := New(Options{
+		Store:        n2Store,
+		ServerName:   "mp-v5-2",
+		Listen:       "127.0.0.1:0",
+		Peers:        []string{n1.engine.Addr()},
+		GroupSecret:  testSecretA,
+		Software:     "0.20.0-test",
+		PingInterval: 80 * time.Millisecond,
+		ReconnectMin: 40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n2Eng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n2Eng.Stop(context.Background()) }()
+
+	waitFor(t, 10*time.Second, "n2 recovers all 3 v5 missing private parts from n1", func() bool {
+		items, _, err := n2Store.CountMissingPrivate(ctx)
+		return err == nil && items == 0
+	})
+	if p, err := n2Store.GetManagedKeyVersionPrivate(ctx, z, "default", 1); err != nil || !bytes.Equal(p.PKCS8DER, zoneKeySecret) {
+		t.Fatalf("n2 recovered zone key private = (%+v, %v)", p, err)
+	} else {
+		p.Clear()
+	}
+	if p, err := n2Store.GetManagedKeyVersionPrivate(ctx, dns.Name{}, "pqc-mp", 1); err != nil || !bytes.Equal(p.PKCS8DER, globalKeySecret) {
+		t.Fatalf("n2 recovered global key private = (%+v, %v)", p, err)
+	} else {
+		p.Clear()
+	}
+	if p, err := n2Store.GetZoneCertAccountPrivate(ctx, "letsencrypt"); err != nil || !bytes.Equal(p.PKCS8DER, acmeSecret) {
+		t.Fatalf("n2 recovered acme account private = (%+v, %v)", p, err)
+	} else {
+		p.Clear()
+	}
+}
+
+func TestZoneCertsSnapshotV4WithPrunedV5Batch(t *testing.T) {
+	ctx := t.Context()
+
+	s, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	z := mustName(t, "prunedv5.example.")
+	soa, err := dns.ParseRRset(z, dns.TypeSOA, 3600, []string{"ns1.prunedv5.example. hostmaster.prunedv5.example. 1 3600 600 86400 300"}, z)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns, err := dns.ParseRRset(z, dns.TypeNS, 3600, []string{"ns1.prunedv5.example."}, z)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Commit(ctx, store.Edit{
+		Author: "admin", Source: store.SourceAPI,
+		Items: []store.EditItem{
+			{Key: store.ZoneKey(z), Value: store.Value{Data: store.EncodeZoneData(store.ZoneData{})}},
+			{Key: store.RRsetKey(z, z, dns.TypeSOA), Value: store.Value{RRset: &soa}},
+			{Key: store.RRsetKey(z, z, dns.TypeNS), Value: store.Value{RRset: &ns}},
+		},
+	}); err != nil {
+		t.Fatalf("commit zone: %v", err)
+	}
+
+	// Commit v5 items (no zone content -> pruned after sync_min while live items remain in SQLite).
+	mk, _ := store.ManagedKeyEditItem(z, "default", store.ManagedKeyData{Algorithm: "ecdsa-p384", CurrentVersion: 1}, store.Version{})
+	mkv, _ := store.ManagedKeyVersionEditItem(z, "default", 1, store.ManagedKeyVersionData{
+		Algorithm: "ecdsa-p384", Status: store.ManagedKeyStatusActive,
+	}, &store.ManagedKeyVersionPrivate{PKCS8DER: []byte("PRUNED-BATCH-KEY-SECRET")}, store.Version{})
+	zc, _ := store.ZoneCertificateEditItem(z, store.DefaultZoneCertID, store.ZoneCertificateData{
+		Scope: store.ZoneCertScopeZone, Mode: store.ZoneCertModeACME, Enabled: true, CurrentVersion: 1, Status: store.ZoneCertStatusActive,
+	}, store.Version{})
+	zcv, _ := store.ZoneCertificateVersionEditItem(z, store.DefaultZoneCertID, 1, store.ZoneCertificateVersionData{
+		Mode: store.ZoneCertModeACME, KeyID: "default", KeyVersion: 1, CertPEM: "PRUNED-CERT-1",
+	}, store.Version{})
+	v5Res, err := s.Commit(ctx, store.Edit{
+		Author: "admin", Source: store.SourceAPI,
+		Items: []store.EditItem{mk, mkv, zc, zcv},
+	})
+	if err != nil {
+		t.Fatalf("commit v5 batch: %v", err)
+	}
+
+	// Prune the v5 sync batch via short SyncMin while live v5 items stay in SQLite.
+	time.Sleep(15 * time.Millisecond)
+	rep, err := s.Purge(ctx, store.RetentionOptions{SyncMin: time.Millisecond})
+	if err != nil {
+		t.Fatalf("Purge v5 batch: %v", err)
+	}
+	if rep.SyncBatches == 0 {
+		t.Fatalf("expected v5 sync batch to be pruned, got report %+v", rep)
+	}
+	if _, _, ok, err := s.BatchOriginSeq(ctx, v5Res.Version); err != nil || ok {
+		t.Fatalf("v5 batch should be pruned from batch table, got ok=%v err=%v", ok, err)
+	}
+
+	// Commit a newer v2 RRset so ProtocolClocks(4) advances past the pruned v5 batch.
+	aName := mustName(t, "web.prunedv5.example.")
+	aSet, err := dns.ParseRRset(aName, dns.TypeA, 300, []string{"192.0.2.88"}, z)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2Res, err := s.Commit(ctx, store.Edit{
+		Author: "admin", Source: store.SourceAPI,
+		Items: []store.EditItem{{Key: store.RRsetKey(z, aName, dns.TypeA), Value: store.Value{RRset: &aSet}}},
+	})
+	if err != nil {
+		t.Fatalf("commit newer v2 RRset: %v", err)
+	}
+
+	// ExportSnapshotForProtocolWithClocks(4, ...):
+	// - Omitted MUST be true;
+	// - Received[selfID] MUST be capped to 0 (because the v5 batch was pruned!) so upgraded v5 peers request a full snapshot;
+	// - ZERO v5 items may leak into the snapshot;
+	// - Clocks[selfID] MUST reflect the newer v2 RRset version (anti-HOL).
+	var v4Chunks []store.SnapshotChunk
+	snapRes, err := s.ExportSnapshotForProtocolWithClocks(ctx, PreviousProtocolVersion, func(ch store.SnapshotChunk) error {
+		v4Chunks = append(v4Chunks, ch)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ExportSnapshotForProtocolWithClocks(4): %v", err)
+	}
+	if !snapRes.Omitted {
+		t.Fatalf("expected Omitted=true for pruned v5 batch, got %+v", snapRes)
+	}
+	if len(v4Chunks) == 0 {
+		t.Fatal("expected non-empty v4 snapshot chunks")
+	}
+	if got := v4Chunks[0].Received[s.ServerID()]; got != 0 {
+		t.Fatalf("pruned v5 snapshot Received[self] = %d, want 0", got)
+	}
+	if got := snapRes.Clocks[s.ServerID()]; got != v2Res.Version {
+		t.Fatalf("pruned v5 snapshot Clocks[self] = %v, want %v", got, v2Res.Version)
+	}
+	for _, ch := range v4Chunks {
+		for _, it := range ch.Items {
+			if store.KindMinProtocolVersion(it.Key.Kind) > PreviousProtocolVersion {
+				t.Fatalf("v4 snapshot leaked v5 item: %s", it.Key)
+			}
+		}
+	}
 }

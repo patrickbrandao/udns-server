@@ -442,17 +442,22 @@ func EncodeManagedKeyVersionData(d ManagedKeyVersionData) (json.RawMessage, erro
 	return encodeCompactJSON(d)
 }
 
+func marshalPrivateJSON(v any) (Private, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		clear(raw)
+		return nil, err
+	}
+	return Private(raw), nil
+}
+
 // MarshalManagedKeyVersionPrivate serializes a ManagedKeyVersionPrivate into Private bytes.
 // Callers should clear the returned Private slice once committed.
 func MarshalManagedKeyVersionPrivate(p ManagedKeyVersionPrivate) (Private, error) {
 	if len(p.PKCS8DER) == 0 && len(p.PKCS8PEM) == 0 {
 		return nil, fmt.Errorf("managed key private payload is empty: %w", ErrInvalidInput)
 	}
-	raw, err := encodeCompactJSON(p)
-	if err != nil {
-		return nil, err
-	}
-	return Private(raw), nil
+	return marshalPrivateJSON(p)
 }
 
 // UnmarshalManagedKeyVersionPrivate decodes a ManagedKeyVersionPrivate from Private bytes.
@@ -630,11 +635,7 @@ func MarshalZoneCertAccountPrivate(p ZoneCertAccountPrivate) (Private, error) {
 	if len(p.PKCS8DER) == 0 && len(p.PKCS8PEM) == 0 {
 		return nil, fmt.Errorf("zone cert account private payload is empty: %w", ErrInvalidInput)
 	}
-	raw, err := encodeCompactJSON(p)
-	if err != nil {
-		return nil, err
-	}
-	return Private(raw), nil
+	return marshalPrivateJSON(p)
 }
 
 // UnmarshalZoneCertAccountPrivate decodes a ZoneCertAccountPrivate from Private bytes.

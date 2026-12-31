@@ -662,46 +662,48 @@ type keyVersionPurgeCandidate struct {
 	version Version
 }
 
-func resolveCertKeyZoneBytes(certZone []byte, keyIsGlobal bool, keyZone string) string {
+func resolveCertKeyZoneBytes(certZone []byte, keyIsGlobal bool, keyZone string) (string, error) {
 	if keyIsGlobal {
-		return ""
+		return "", nil
 	}
 	if keyZone != "" {
-		if n, err := dns.ParseName(keyZone); err == nil {
-			return string(nameKey(n))
+		n, err := dns.ParseName(keyZone)
+		if err != nil || n.IsRoot() {
+			return "", fmt.Errorf("invalid key_zone %q: %w", keyZone, ErrData)
 		}
+		return string(nameKey(n)), nil
 	}
-	return string(certZone)
+	return string(certZone), nil
 }
 
 func certVersionCutoffRef(data ZoneCertificateVersionData, rowVer Version, superseded, orphan bool, now time.Time) (time.Time, bool) {
-	if data.ReplacedAt != nil {
+	if data.ReplacedAt != nil && !data.ReplacedAt.IsZero() {
 		return data.ReplacedAt.UTC(), true
 	}
-	if data.RevokedAt != nil {
+	if data.RevokedAt != nil && !data.RevokedAt.IsZero() {
 		return data.RevokedAt.UTC(), true
 	}
-	if data.NotAfter != nil {
+	if data.NotAfter != nil && !data.NotAfter.IsZero() {
 		na := data.NotAfter.UTC()
 		if !na.After(now) {
 			return na, true
 		}
 		return time.Time{}, false
 	}
-	if superseded || orphan {
+	if (superseded || orphan) && !rowVer.IsZero() {
 		return time.UnixMilli(int64(rowVer.Time)).UTC(), true //nolint:gosec // G115: Version.Time <= maxVersionTime (48-bit)
 	}
 	return time.Time{}, false
 }
 
 func keyVersionCutoffRef(data ManagedKeyVersionData, rowVer Version, superseded, orphan bool) (time.Time, bool) {
-	if data.ReplacedAt != nil {
+	if data.ReplacedAt != nil && !data.ReplacedAt.IsZero() {
 		return data.ReplacedAt.UTC(), true
 	}
-	if data.CompromisedAt != nil {
+	if data.CompromisedAt != nil && !data.CompromisedAt.IsZero() {
 		return data.CompromisedAt.UTC(), true
 	}
-	if data.Status == ManagedKeyStatusRetired || data.Status == ManagedKeyStatusCompromised || superseded || orphan {
+	if (data.Status == ManagedKeyStatusRetired || data.Status == ManagedKeyStatusCompromised || superseded || orphan) && !rowVer.IsZero() {
 		return time.UnixMilli(int64(rowVer.Time)).UTC(), true //nolint:gosec // G115: Version.Time <= maxVersionTime (48-bit)
 	}
 	return time.Time{}, false
@@ -718,9 +720,11 @@ func loadCertCurrentVersions(t *txn) (map[certParentKey]uint64, error) {
 			if err := scan(&zone, &id, &raw); err != nil {
 				return dbError("scan zone-cert for retention", err)
 			}
-			if data, perr := ParseZoneCertificateData(raw); perr == nil {
-				out[certParentKey{zone: string(zone), id: id}] = data.CurrentVersion
+			data, perr := ParseZoneCertificateData(raw)
+			if perr != nil {
+				return fmt.Errorf("retention: zone-cert %q: %w", id, perr)
 			}
+			out[certParentKey{zone: string(zone), id: id}] = data.CurrentVersion
 			return nil
 		},
 	)
@@ -738,9 +742,11 @@ func loadManagedKeyCurrentVersions(t *txn) (map[certParentKey]uint64, error) {
 			if err := scan(&zone, &id, &raw); err != nil {
 				return dbError("scan managed-key for retention", err)
 			}
-			if data, perr := ParseManagedKeyData(raw); perr == nil {
-				out[certParentKey{zone: string(zone), id: id}] = data.CurrentVersion
+			data, perr := ParseManagedKeyData(raw)
+			if perr != nil {
+				return fmt.Errorf("retention: managed-key %q: %w", id, perr)
 			}
+			out[certParentKey{zone: string(zone), id: id}] = data.CurrentVersion
 			return nil
 		},
 	)
@@ -750,15 +756,23 @@ func loadManagedKeyCurrentVersions(t *txn) (map[certParentKey]uint64, error) {
 func loadReferencedManagedKeyVersions(t *txn) (map[managedKeyVerRef]struct{}, error) {
 	refs := map[managedKeyVerRef]struct{}{}
 	if err := t.each(
-		"SELECT zone, value FROM item WHERE kind = ? AND view = '' AND account = '' AND value IS NOT NULL",
+		"SELECT zone, id, value FROM item WHERE kind = ? AND view = '' AND account = '' AND value IS NOT NULL",
 		[]any{string(KindZoneCertificateVersion)},
 		func(scan func(...any) error) error {
 			var zone, raw []byte
-			if err := scan(&zone, &raw); err != nil {
+			var id string
+			if err := scan(&zone, &id, &raw); err != nil {
 				return dbError("scan zone-cert-version refs for retention", err)
 			}
-			if data, perr := ParseZoneCertificateVersionData(raw); perr == nil && data.KeyID != "" && data.KeyVersion > 0 {
-				keyZone := resolveCertKeyZoneBytes(zone, data.KeyIsGlobal, data.KeyZone)
+			data, perr := ParseZoneCertificateVersionData(raw)
+			if perr != nil {
+				return fmt.Errorf("retention: zone-cert-version %q: %w", id, perr)
+			}
+			if data.KeyID != "" && data.KeyVersion > 0 {
+				keyZone, zerr := resolveCertKeyZoneBytes(zone, data.KeyIsGlobal, data.KeyZone)
+				if zerr != nil {
+					return fmt.Errorf("retention: zone-cert-version %q: %w", id, zerr)
+				}
 				refs[managedKeyVerRef{zone: keyZone, keyID: data.KeyID, version: data.KeyVersion}] = struct{}{}
 			}
 			return nil
@@ -767,15 +781,23 @@ func loadReferencedManagedKeyVersions(t *txn) (map[managedKeyVerRef]struct{}, er
 		return nil, err
 	}
 	if err := t.each(
-		"SELECT zone, value FROM item WHERE kind = ? AND view = '' AND account = '' AND value IS NOT NULL",
+		"SELECT zone, id, value FROM item WHERE kind = ? AND view = '' AND account = '' AND value IS NOT NULL",
 		[]any{string(KindZoneCertificate)},
 		func(scan func(...any) error) error {
 			var zone, raw []byte
-			if err := scan(&zone, &raw); err != nil {
+			var id string
+			if err := scan(&zone, &id, &raw); err != nil {
 				return dbError("scan zone-cert refs for retention", err)
 			}
-			if data, perr := ParseZoneCertificateData(raw); perr == nil && data.KeyID != "" && data.KeyVersion > 0 {
-				keyZone := resolveCertKeyZoneBytes(zone, data.KeyIsGlobal, data.KeyZone)
+			data, perr := ParseZoneCertificateData(raw)
+			if perr != nil {
+				return fmt.Errorf("retention: zone-cert %q: %w", id, perr)
+			}
+			if data.KeyID != "" && data.KeyVersion > 0 {
+				keyZone, zerr := resolveCertKeyZoneBytes(zone, data.KeyIsGlobal, data.KeyZone)
+				if zerr != nil {
+					return fmt.Errorf("retention: zone-cert %q: %w", id, zerr)
+				}
 				refs[managedKeyVerRef{zone: keyZone, keyID: data.KeyID, version: data.KeyVersion}] = struct{}{}
 			}
 			return nil
@@ -826,7 +848,7 @@ func (s *Store) purgeCertificateHistory(
 				}
 				data, perr := ParseZoneCertificateVersionData(raw)
 				if perr != nil {
-					return nil //nolint:nilerr // skip corrupt JSON row during retention scan
+					return fmt.Errorf("retention: zone-cert-version %q: %w", id, perr)
 				}
 				refTime, eligible := certVersionCutoffRef(data, ver, hasCert && certVer < cur, !hasCert, now)
 				if !eligible || refTime.After(certCutoff) {
@@ -924,7 +946,7 @@ func (s *Store) purgeCertificateHistory(
 				}
 				data, perr := ParseManagedKeyVersionData(raw)
 				if perr != nil {
-					return nil //nolint:nilerr // skip corrupt JSON row during retention scan
+					return fmt.Errorf("retention: managed-key-version %q: %w", id, perr)
 				}
 				if data.Status == ManagedKeyStatusStaged || data.Status == ManagedKeyStatusActive {
 					return nil

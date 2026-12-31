@@ -11,8 +11,15 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
+)
+
+const (
+	maxCertificateExtraSANs   = 100
+	maxCertificateExtraSANLen = 255
 )
 
 // ErrSkipPTR signals from a checkPTR callback that the reverse zone is outside the caller's
@@ -780,7 +787,34 @@ func applyRRsetMetaPatch(idx int, k Key, e RRsetEdit, cur *RRsetMeta, errs *item
 		if len(e.Meta.CertificateExtraSANs) == 0 {
 			cur.CertificateExtraSANs = nil
 		} else {
+			if err := validateCertificateExtraSANs(e.Meta.CertificateExtraSANs); err != nil {
+				errs.add(preparedChange{index: idx, Change: Change{Key: k}}, "certificate_extra_sans", err)
+				return nil
+			}
 			cur.CertificateExtraSANs = slices.Clone(e.Meta.CertificateExtraSANs)
+		}
+	}
+	return nil
+}
+
+func validateCertificateExtraSANs(sans []string) error {
+	if len(sans) > maxCertificateExtraSANs {
+		return fmt.Errorf("certificate_extra_sans exceeds maximum of %d entries: %w", maxCertificateExtraSANs, ErrInvalidInput)
+	}
+	for _, san := range sans {
+		if san == "" {
+			return fmt.Errorf("certificate_extra_sans must not contain empty entries: %w", ErrInvalidInput)
+		}
+		if len(san) > maxCertificateExtraSANLen {
+			return fmt.Errorf("certificate_extra_sans entry exceeds %d bytes: %w", maxCertificateExtraSANLen, ErrInvalidInput)
+		}
+		if !utf8.ValidString(san) {
+			return fmt.Errorf("certificate_extra_sans entry must be valid UTF-8: %w", ErrInvalidInput)
+		}
+		for _, r := range san {
+			if unicode.IsControl(r) || unicode.IsSpace(r) {
+				return fmt.Errorf("certificate_extra_sans entry must not contain control or whitespace characters: %w", ErrInvalidInput)
+			}
 		}
 	}
 	return nil

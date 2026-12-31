@@ -1866,6 +1866,7 @@ func (e *Engine) refreshServerList(ctx context.Context) error {
 	if removedAny {
 		e.recomputeIncompatibleVersionWarningLocked()
 		e.recomputeSnapshotFailedWarningLocked()
+		e.notifyPeerStateLocked()
 	}
 	spawnKick := !e.stopped && len(toKick) > 0
 	if spawnKick {
@@ -2021,6 +2022,7 @@ func (e *Engine) isPeerRemoved(ctx context.Context, peerID store.ServerID, peerW
 		rec := e.ensurePeerLocked(peerID)
 		rec.registered = false
 		rec.removed = true
+		e.notifyPeerStateLocked()
 		e.mu.Unlock()
 		return true
 	}

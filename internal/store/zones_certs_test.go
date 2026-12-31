@@ -669,6 +669,9 @@ func TestZoneCertsValidationHelpersAndErrorPaths(t *testing.T) {
 	if _, err := UnmarshalZoneCertAccountPrivate(Private("{bad")); !errors.Is(err, ErrData) {
 		t.Errorf("UnmarshalZoneCertAccountPrivate corrupt err = %v", err)
 	}
+	if _, err := marshalPrivateJSON(make(chan int)); err == nil {
+		t.Error("marshalPrivateJSON(chan) expected error")
+	}
 
 	// Parse empty and corrupt JSON.
 	if _, err := ParseManagedKeyData(nil); err != nil {
@@ -766,6 +769,29 @@ func TestRRsetMetaAutoCertificateCommitAndRestore(t *testing.T) {
 		Meta:     &RRsetMetaPatch{SetCertificateProfile: true, CertificateProfile: "BAD_PROFILE"},
 	}}, nil, nil); err == nil {
 		t.Fatal("expected invalid certificate_profile error")
+	}
+
+	// Reject invalid certificate_extra_sans in RRsetMetaPatch.
+	tooManySANs := make([]string, maxCertificateExtraSANs+1)
+	for i := range tooManySANs {
+		tooManySANs[i] = "s.certs.example"
+	}
+	badExtraSANs := [][]string{
+		{""},
+		{"a\nb.certs.example"},
+		{"a\x00b.certs.example"},
+		{"a b.certs.example"},
+		{"\xff.certs.example"},
+		{strings.Repeat("a", maxCertificateExtraSANLen+1)},
+		tooManySANs,
+	}
+	for _, bad := range badExtraSANs {
+		if _, err := s.CommitRRsets(ctx, "admin", SourceAPI, false, []RRsetEdit{{
+			EditItem: EditItem{Key: RRsetKey(z, mailName, dns.TypeA), Value: Value{RRset: &a1}},
+			Meta:     &RRsetMetaPatch{SetCertificateExtraSANs: true, CertificateExtraSANs: bad},
+		}}, nil, nil); err == nil {
+			t.Fatalf("expected invalid certificate_extra_sans error for %q (len=%d)", bad[0], len(bad))
+		}
 	}
 
 	// Commit with auto_certificate metadata.
@@ -867,4 +893,272 @@ func TestRRsetMetaAutoCertificateCommitAndRestore(t *testing.T) {
 	if err != nil || string(cleared) != `{"future_field":123}` {
 		t.Fatalf("mergeRRsetMetaJSON clear = (%s, %v), want {\"future_field\":123}", cleared, err)
 	}
+}
+
+func TestZoneCertsVoidOnRecreatePostPurgeCreateAndSnapshotFloor(t *testing.T) {
+	ctx := t.Context()
+	zName := "voidcert.example."
+	z := name(zName)
+	zOther := name("othercert.example.")
+	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+
+	seedF23ZoneAndGlobal := func(t *testing.T, srv *server, zone dns.Name, suffix string) {
+		t.Helper()
+		mk, err := ManagedKeyEditItem(zone, "default", ManagedKeyData{
+			Algorithm: "ecdsa-p384", CurrentVersion: 1, Description: "v1-" + suffix, CreatedAt: &now,
+		}, Version{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mkv, err := ManagedKeyVersionEditItem(zone, "default", 1, ManagedKeyVersionData{
+			Algorithm: "ecdsa-p384", Status: ManagedKeyStatusActive, PublicKeyPEM: "PUB-" + suffix,
+		}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("ZONE-PRIV-" + suffix)}, Version{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		zc, err := ZoneCertificateEditItem(zone, DefaultZoneCertID, ZoneCertificateData{
+			Scope: ZoneCertScopeZone, Mode: ZoneCertModeACME, Enabled: true,
+			KeyID: "default", KeyVersion: 1, Status: ZoneCertStatusActive, CurrentVersion: 1,
+		}, Version{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		zcv, err := ZoneCertificateVersionEditItem(zone, DefaultZoneCertID, 1, ZoneCertificateVersionData{
+			Mode: ZoneCertModeACME, KeyID: "default", KeyVersion: 1, CertPEM: "CERT-" + suffix,
+		}, Version{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b1 := srv.after(time.Second).commit(t, mk, mkv, zc, zcv)
+
+		// Update each of the 4 items once so reserve also holds pre-floor entries for this zone!
+		mk2, err := ManagedKeyEditItem(zone, "default", ManagedKeyData{
+			Algorithm: "ecdsa-p384", CurrentVersion: 1, Description: "v2-" + suffix, CreatedAt: &now,
+		}, b1.Version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mkv2, err := ManagedKeyVersionEditItem(zone, "default", 1, ManagedKeyVersionData{
+			Algorithm: "ecdsa-p384", Status: ManagedKeyStatusActive, PublicKeyPEM: "PUB2-" + suffix,
+		}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("ZONE-PRIV2-" + suffix)}, b1.Version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zc2, err := ZoneCertificateEditItem(zone, DefaultZoneCertID, ZoneCertificateData{
+			Scope: ZoneCertScopeZone, Mode: ZoneCertModeACME, Enabled: true,
+			KeyID: "default", KeyVersion: 1, Status: ZoneCertStatusActive, CurrentVersion: 1,
+			Issuer: "CA2-" + suffix,
+		}, b1.Version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zcv2, err := ZoneCertificateVersionEditItem(zone, DefaultZoneCertID, 1, ZoneCertificateVersionData{
+			Mode: ZoneCertModeACME, KeyID: "default", KeyVersion: 1, CertPEM: "CERT2-" + suffix,
+		}, b1.Version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.after(time.Second).commit(t, mk2, mkv2, zc2, zcv2)
+	}
+
+	assertZoneF23Gone := func(t *testing.T, s *Store, zone dns.Name, label string) {
+		t.Helper()
+		if _, err := s.GetManagedKey(ctx, zone, "default"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("%s: GetManagedKey err = %v, want ErrNotFound", label, err)
+		}
+		if _, err := s.GetManagedKeyVersion(ctx, zone, "default", 1); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("%s: GetManagedKeyVersion err = %v, want ErrNotFound", label, err)
+		}
+		if _, err := s.GetManagedKeyVersionPrivate(ctx, zone, "default", 1); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("%s: GetManagedKeyVersionPrivate err = %v, want ErrNotFound", label, err)
+		}
+		if _, err := s.GetZoneCertificate(ctx, zone, DefaultZoneCertID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("%s: GetZoneCertificate err = %v, want ErrNotFound", label, err)
+		}
+		if _, err := s.GetZoneCertificateVersion(ctx, zone, DefaultZoneCertID, 1); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("%s: GetZoneCertificateVersion err = %v, want ErrNotFound", label, err)
+		}
+		var itemRows, reserveRows int
+		if err := s.view(ctx, func(tx *txn) error {
+			if _, err := tx.get(
+				`SELECT count(*) FROM item WHERE kind IN ('managed-key', 'managed-key-version', 'zone-cert', 'zone-cert-version') AND zone = ?`,
+				[]any{nameKey(zone)}, &itemRows,
+			); err != nil {
+				return err
+			}
+			_, err := tx.get(
+				`SELECT count(*) FROM reserve WHERE kind IN ('managed-key', 'managed-key-version', 'zone-cert', 'zone-cert-version') AND zone = ?`,
+				[]any{nameKey(zone)}, &reserveRows,
+			)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if itemRows != 0 || reserveRows != 0 {
+			t.Fatalf("%s: residual rows for %s: item=%d reserve=%d, want 0/0", label, zone, itemRows, reserveRows)
+		}
+	}
+
+	assertGlobalIntact := func(t *testing.T, s *Store, label string) {
+		t.Helper()
+		if _, err := s.GetManagedKey(ctx, dns.Name{}, "global-keep"); err != nil {
+			t.Fatalf("%s: global managed key missing: %v", label, err)
+		}
+		p, err := s.GetManagedKeyVersionPrivate(ctx, dns.Name{}, "global-keep", 1)
+		if err != nil || string(p.PKCS8DER) != "GLOBAL-KEEP-SECRET" {
+			t.Fatalf("%s: global managed key private = (%+v, %v)", label, p, err)
+		}
+		p.Clear()
+	}
+
+	// Case 1: Delete zone + OpRecreate (both local and remote voided single-batch OpRecreate),
+	// plus preservation of global managed key (Zone == "") and other zone's items.
+	s1 := newServer(t)
+	s2 := newServer(t)
+	bInitZones := s1.commit(t, append(newZone(zName), newZone("othercert.example.")...)...)
+	mkGlobal, _ := ManagedKeyEditItem(dns.Name{}, "global-keep", ManagedKeyData{Algorithm: "ml-dsa-65", CurrentVersion: 1}, Version{})
+	mkvGlobal, _ := ManagedKeyVersionEditItem(dns.Name{}, "global-keep", 1, ManagedKeyVersionData{
+		Algorithm: "ml-dsa-65", Status: ManagedKeyStatusActive,
+	}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("GLOBAL-KEEP-SECRET")}, Version{})
+	bGlobal := s1.after(time.Second).commit(t, mkGlobal, mkvGlobal)
+	seedF23ZoneAndGlobal(t, s1, z, "gen1")
+	seedF23ZoneAndGlobal(t, s1, zOther, "other")
+
+	// Replicate initial state to s2 via full snapshot so s2 has both item and reserve rows for z.
+	var initSnap []SnapshotChunk
+	if err := s1.ExportSnapshot(ctx, func(ch SnapshotChunk) error {
+		initSnap = append(initSnap, ch)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.ImportSnapshot(ctx, initSnap); err != nil {
+		t.Fatal(err)
+	}
+	_ = bInitZones
+	_ = bGlobal
+
+	// Delete z on s1, then immediately recreate z on s1 (produces OpRecreate).
+	zi1, _ := s1.ZoneInfo(ZoneKey(z))
+	bDel := s1.after(time.Second).commit(t, EditItem{Key: ZoneKey(z), Base: zi1.Version})
+	assertZoneF23Gone(t, s1.Store, z, "s1 after OpDelete")
+	assertGlobalIntact(t, s1.Store, "s1 after OpDelete")
+
+	bRec := s1.after(time.Second).commit(t, newZone(zName)...)
+	if len(bRec.Changes) == 0 || bRec.Changes[0].Op != OpRecreate {
+		t.Fatalf("expected OpRecreate on recreating deleted zone, got %+v", bRec.Changes)
+	}
+	assertZoneF23Gone(t, s1.Store, z, "s1 after OpRecreate")
+	assertGlobalIntact(t, s1.Store, "s1 after OpRecreate")
+	if _, err := s1.GetZoneCertificate(ctx, zOther, DefaultZoneCertID); err != nil {
+		t.Fatalf("other zone cert unexpectedly affected on s1: %v", err)
+	}
+
+	// Apply ONLY bRec (OpRecreate) directly on s2 without bDel so applier.void fires directly on live pre-floor rows!
+	_ = bDel
+	if _, err := s2.Apply(ctx, bRec); err != nil {
+		t.Fatalf("s2 apply OpRecreate directly: %v", err)
+	}
+	assertZoneF23Gone(t, s2.Store, z, "s2 after direct OpRecreate void")
+	assertGlobalIntact(t, s2.Store, "s2 after direct OpRecreate void")
+	if _, err := s2.GetZoneCertificate(ctx, zOther, DefaultZoneCertID); err != nil {
+		t.Fatalf("other zone cert unexpectedly affected on s2: %v", err)
+	}
+
+	// Case 2: Delete zone + Purge tombstone + OpCreate of same zone -> old F23 items must NEVER resurrect!
+	s3 := newServer(t)
+	s3.commit(t, newZone(zName)...)
+	s3.after(time.Second).commit(t, mkGlobal, mkvGlobal)
+	seedF23ZoneAndGlobal(t, s3, z, "postpurge")
+
+	zi3, _ := s3.ZoneInfo(ZoneKey(z))
+	s3.after(time.Second).commit(t, EditItem{Key: ZoneKey(z), Base: zi3.Version})
+	assertZoneF23Gone(t, s3.Store, z, "s3 after OpDelete")
+
+	s3.clock = s3.clock.Add(DefaultRetentionSyncMin + 24*time.Hour)
+	rep, err := s3.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("s3 Purge tombstone: %v", err)
+	}
+	if rep.Tombstones == 0 {
+		t.Fatalf("expected zone tombstone to be purged, got report %+v", rep)
+	}
+	var zoneRows int
+	if err := s3.view(ctx, func(tx *txn) error {
+		_, err := tx.get("SELECT count(*) FROM item WHERE kind = 'zone' AND zone = ?", []any{nameKey(z)}, &zoneRows)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if zoneRows != 0 {
+		t.Fatalf("expected zone tombstone removed before OpCreate, found %d rows", zoneRows)
+	}
+
+	bCreateAgain := s3.after(time.Second).commit(t, newZone(zName)...)
+	if len(bCreateAgain.Changes) == 0 || bCreateAgain.Changes[0].Op != OpCreate {
+		t.Fatalf("expected OpCreate after tombstone purge, got %+v", bCreateAgain.Changes)
+	}
+	assertZoneF23Gone(t, s3.Store, z, "s3 after post-purge OpCreate")
+	assertGlobalIntact(t, s3.Store, "s3 after post-purge OpCreate")
+
+	// Case 3: voidLocalUnderFloor during ImportSnapshot!
+	// Node src and dst start with identical live zone + all 4 F23 items (in both item and reserve) + global key.
+	// src deletes z (floor F1), then exports snapshot -> dst imports snapshot -> voidLocalUnderFloor deletes dst's pre-floor F23 items!
+	// Also test src recreating z (floor F2) -> dst2 (which still has pre-floor z + F23 items) imports snapshot -> zero pre-floor F23 rows!
+	src := newServer(t)
+	dstDel := newServer(t)
+	dstRec := newServer(t)
+
+	src.commit(t, newZone(zName)...)
+	src.after(time.Second).commit(t, mkGlobal, mkvGlobal)
+	seedF23ZoneAndGlobal(t, src, z, "snap")
+
+	var baseSnap []SnapshotChunk
+	if err := src.ExportSnapshot(ctx, func(ch SnapshotChunk) error {
+		baseSnap = append(baseSnap, ch)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dstDel.ImportSnapshot(ctx, baseSnap); err != nil {
+		t.Fatal(err)
+	}
+	if err := dstRec.ImportSnapshot(ctx, baseSnap); err != nil {
+		t.Fatal(err)
+	}
+	// Sanity-check dstDel and dstRec both hold the pre-floor F23 items + reserves before the floor snapshot.
+	if _, err := dstDel.GetManagedKeyVersionPrivate(ctx, z, "default", 1); err != nil {
+		t.Fatalf("dstDel missing seeded key private before floor snapshot: %v", err)
+	}
+
+	// 3a: src deletes z and exports snapshot -> dstDel imports it (voidLocalUnderFloor on deleted owner).
+	ziSrc, _ := src.ZoneInfo(ZoneKey(z))
+	src.after(time.Second).commit(t, EditItem{Key: ZoneKey(z), Base: ziSrc.Version})
+	var delSnap []SnapshotChunk
+	if err := src.ExportSnapshot(ctx, func(ch SnapshotChunk) error {
+		delSnap = append(delSnap, ch)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dstDel.ImportSnapshot(ctx, delSnap); err != nil {
+		t.Fatalf("dstDel ImportSnapshot(deleted zone): %v", err)
+	}
+	assertZoneF23Gone(t, dstDel.Store, z, "dstDel after voidLocalUnderFloor (deleted zone)")
+	assertGlobalIntact(t, dstDel.Store, "dstDel after voidLocalUnderFloor (deleted zone)")
+
+	// 3b: src recreates z at a newer floor and exports snapshot -> dstRec imports it (voidLocalUnderFloor on recreated owner).
+	src.after(time.Second).commit(t, newZone(zName)...)
+	var recSnap []SnapshotChunk
+	if err := src.ExportSnapshot(ctx, func(ch SnapshotChunk) error {
+		recSnap = append(recSnap, ch)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dstRec.ImportSnapshot(ctx, recSnap); err != nil {
+		t.Fatalf("dstRec ImportSnapshot(recreated zone): %v", err)
+	}
+	assertZoneF23Gone(t, dstRec.Store, z, "dstRec after voidLocalUnderFloor (recreated zone)")
+	assertGlobalIntact(t, dstRec.Store, "dstRec after voidLocalUnderFloor (recreated zone)")
 }

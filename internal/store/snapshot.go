@@ -2755,7 +2755,7 @@ func (s *Store) voidLocalUnderFloor(t *txn, owner Key, newFloor Version, addName
 		}
 	case owner.View == "":
 		zone := nameKey(owner.Zone)
-		scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission', 'scoped-permission', 'generate-rule') AND zone = ?", []any{zone}
+		scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission', 'scoped-permission', 'generate-rule', 'managed-key', 'managed-key-version', 'zone-cert', 'zone-cert-version') AND zone = ?", []any{zone}
 		for _, from := range []string{"rrset WHERE", "reserve WHERE kind = 'rrset' AND"} {
 			if _, err := t.exec("INSERT OR IGNORE INTO dropped_rrset (zone, view, name, type, version, value, meta, zone_created, dropped) "+
 				"SELECT zone, view, name, type, version, value, meta, zone_created, ?2 FROM "+from+
@@ -2769,7 +2769,7 @@ func (s *Store) voidLocalUnderFloor(t *txn, owner Key, newFloor Version, addName
 		if _, err := t.exec("DELETE FROM rrset WHERE zone = ? AND zone_created < ?", zone, floor); err != nil {
 			return err
 		}
-		if _, err := t.exec("DELETE FROM item WHERE kind IN ('dnssec-key', 'dnssec', 'tsig-key', 'permission', 'scoped-permission', 'generate-rule') "+
+		if _, err := t.exec("DELETE FROM item WHERE kind IN ('dnssec-key', 'dnssec', 'tsig-key', 'permission', 'scoped-permission', 'generate-rule', 'managed-key', 'managed-key-version', 'zone-cert', 'zone-cert-version') "+
 			"AND zone = ? AND zone_created < ?", zone, floor); err != nil {
 			return err
 		}
@@ -2803,7 +2803,7 @@ func (s *Store) voidLocalUnderFloor(t *txn, owner Key, newFloor Version, addName
 		}
 	default:
 		zone := nameKey(owner.Zone)
-		scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission', 'scoped-permission', 'generate-rule') AND zone = ? AND view = ?", []any{zone, owner.View}
+		scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission', 'scoped-permission', 'generate-rule', 'managed-key', 'managed-key-version', 'zone-cert', 'zone-cert-version') AND zone = ? AND view = ?", []any{zone, owner.View}
 		for _, from := range []string{"rrset WHERE", "reserve WHERE kind = 'rrset' AND"} {
 			if _, err := t.exec("INSERT OR IGNORE INTO dropped_rrset (zone, view, name, type, version, value, meta, zone_created, dropped) "+
 				"SELECT zone, view, name, type, version, value, meta, zone_created, ?3 FROM "+from+
@@ -2817,7 +2817,7 @@ func (s *Store) voidLocalUnderFloor(t *txn, owner Key, newFloor Version, addName
 		if _, err := t.exec("DELETE FROM rrset WHERE zone = ? AND view = ? AND zone_created < ?", zone, owner.View, floor); err != nil {
 			return err
 		}
-		if _, err := t.exec("DELETE FROM item WHERE kind IN ('dnssec-key', 'dnssec', 'tsig-key', 'permission', 'scoped-permission', 'generate-rule') "+
+		if _, err := t.exec("DELETE FROM item WHERE kind IN ('dnssec-key', 'dnssec', 'tsig-key', 'permission', 'scoped-permission', 'generate-rule', 'managed-key', 'managed-key-version', 'zone-cert', 'zone-cert-version') "+
 			"AND zone = ? AND view = ? AND zone_created < ?", zone, owner.View, floor); err != nil {
 			return err
 		}

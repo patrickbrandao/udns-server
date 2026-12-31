@@ -1796,8 +1796,8 @@ func TestRetentionCertificatesEdgeCasesAndProtectedBatches(t *testing.T) {
 	pastExp := t0.Add(10 * 24 * time.Hour)
 
 	// Explicit KeyZone helper branch.
-	if got := resolveCertKeyZoneBytes(nameKey(z), false, testZone); got != string(nameKey(z)) {
-		t.Fatalf("resolveCertKeyZoneBytes explicit zone mismatch: %x", got)
+	if got, err := resolveCertKeyZoneBytes(nameKey(z), false, testZone); err != nil || got != string(nameKey(z)) {
+		t.Fatalf("resolveCertKeyZoneBytes explicit zone = (%x, %v)", got, err)
 	}
 
 	// Certificate versions covering NotAfter future (not eligible), NotAfter expired, and fallback rowVer.Time,
@@ -1877,4 +1877,249 @@ func TestRetentionCertificatesEdgeCasesAndProtectedBatches(t *testing.T) {
 	if _, ok := keyVersionCutoffRef(ManagedKeyVersionData{}, Version{}, false, false); ok {
 		t.Error("expected non-superseded non-orphan key without timestamps to be ineligible")
 	}
+}
+
+func TestRetentionCertificatesZeroTimestampsFailClosedAndCrossZone(t *testing.T) {
+	ctx := t.Context()
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	zeroTime := time.Time{}
+	futureExp := t0.Add(365 * 24 * time.Hour)
+	pastRep := t0.Add(-10 * 24 * time.Hour)
+	rowVer := Version{Time: uint64(t0.UnixMilli()), Server: 1}
+
+	// 1. Direct unit checks on certVersionCutoffRef & keyVersionCutoffRef with non-nil zero time.Time{}.
+	if ref, ok := certVersionCutoffRef(ZoneCertificateVersionData{
+		ReplacedAt: &zeroTime,
+		RevokedAt:  &zeroTime,
+		NotAfter:   &futureExp,
+	}, rowVer, true, false, t0); ok {
+		t.Fatalf("zero ReplacedAt/RevokedAt with future NotAfter must not be eligible, got ref=%v", ref)
+	}
+	if ref, ok := certVersionCutoffRef(ZoneCertificateVersionData{
+		ReplacedAt: &zeroTime,
+		RevokedAt:  &zeroTime,
+		NotAfter:   &zeroTime,
+	}, rowVer, true, false, t0); !ok || !ref.Equal(t0) {
+		t.Fatalf("zero timestamps on superseded cert should fall back to rowVer.Time=%v, got (%v, %v)", t0, ref, ok)
+	}
+	if _, ok := certVersionCutoffRef(ZoneCertificateVersionData{
+		ReplacedAt: &zeroTime,
+		RevokedAt:  &zeroTime,
+		NotAfter:   &zeroTime,
+	}, Version{}, true, false, t0); ok {
+		t.Fatal("zero timestamps with zero rowVer must not be eligible")
+	}
+	if ref, ok := keyVersionCutoffRef(ManagedKeyVersionData{
+		Status:        ManagedKeyStatusRetired,
+		ReplacedAt:    &zeroTime,
+		CompromisedAt: &zeroTime,
+	}, rowVer, true, false); !ok || !ref.Equal(t0) {
+		t.Fatalf("zero timestamps on retired key should fall back to rowVer.Time=%v, got (%v, %v)", t0, ref, ok)
+	}
+	if _, ok := keyVersionCutoffRef(ManagedKeyVersionData{
+		Status:        ManagedKeyStatusRetired,
+		ReplacedAt:    &zeroTime,
+		CompromisedAt: &zeroTime,
+	}, Version{}, true, false); ok {
+		t.Fatal("zero timestamps with zero rowVer on key must not be eligible")
+	}
+
+	// 2. Direct unit checks on resolveCertKeyZoneBytes (global, cross-zone, same-zone, fail-closed errors).
+	zA := name("zone-a.example.")
+	zB := name("zone-b.example.")
+	if got, err := resolveCertKeyZoneBytes(nameKey(zB), true, "bad..ignored"); err != nil || got != "" {
+		t.Fatalf("resolveCertKeyZoneBytes(global) = (%q, %v), want ('', nil)", got, err)
+	}
+	if got, err := resolveCertKeyZoneBytes(nameKey(zB), false, "Zone-A.Example."); err != nil || got != string(nameKey(zA)) {
+		t.Fatalf("resolveCertKeyZoneBytes(cross-zone) = (%x, %v), want %x", got, err, nameKey(zA))
+	}
+	if got, err := resolveCertKeyZoneBytes(nameKey(zB), false, ""); err != nil || got != string(nameKey(zB)) {
+		t.Fatalf("resolveCertKeyZoneBytes(same-zone) = (%x, %v), want %x", got, err, nameKey(zB))
+	}
+	if _, err := resolveCertKeyZoneBytes(nameKey(zB), false, "bad..zone"); !errors.Is(err, ErrData) {
+		t.Fatalf("resolveCertKeyZoneBytes(invalid key_zone) err = %v, want ErrData", err)
+	}
+	if _, err := resolveCertKeyZoneBytes(nameKey(zB), false, "."); !errors.Is(err, ErrData) {
+		t.Fatalf("resolveCertKeyZoneBytes(root key_zone) err = %v, want ErrData", err)
+	}
+
+	// 3. End-to-end Purge: zero non-nil timestamps must NOT trigger immediate purge, AND
+	// cross-zone key_zone + key_is_global: true protect referenced retired keys past 90d!
+	srv := newServer(t)
+	srv.clock = t0
+	s := srv.Store
+	srv.commit(t, append(newZone("zone-a.example."), newZone("zone-b.example.")...)...)
+
+	mkA, _ := ManagedKeyEditItem(zA, "cross-key", ManagedKeyData{Algorithm: "ecdsa-p384", CurrentVersion: 2}, Version{})
+	mkvA1, _ := ManagedKeyVersionEditItem(zA, "cross-key", 1, ManagedKeyVersionData{
+		Algorithm: "ecdsa-p384", Status: ManagedKeyStatusRetired, ReplacedAt: &pastRep,
+	}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("cross-k1")}, Version{})
+	mkvA2, _ := ManagedKeyVersionEditItem(zA, "cross-key", 2, ManagedKeyVersionData{
+		Algorithm: "ecdsa-p384", Status: ManagedKeyStatusActive,
+	}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("cross-k2")}, Version{})
+
+	// Key version with non-nil zero ReplacedAt (must NOT purge immediately at t0+1h!).
+	mkZero, _ := ManagedKeyEditItem(zA, "zero-ts-key", ManagedKeyData{Algorithm: "ecdsa-p384", CurrentVersion: 2}, Version{})
+	mkvZero1, _ := ManagedKeyVersionEditItem(zA, "zero-ts-key", 1, ManagedKeyVersionData{
+		Algorithm: "ecdsa-p384", Status: ManagedKeyStatusRetired, ReplacedAt: &zeroTime, CompromisedAt: &zeroTime,
+	}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("zero-k1")}, Version{})
+	mkvZero2, _ := ManagedKeyVersionEditItem(zA, "zero-ts-key", 2, ManagedKeyVersionData{
+		Algorithm: "ecdsa-p384", Status: ManagedKeyStatusActive,
+	}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("zero-k2")}, Version{})
+
+	// Global key referenced with key_is_global: true (even alongside a KeyZone value).
+	mkGlob, _ := ManagedKeyEditItem(dns.Name{}, "glob-ref", ManagedKeyData{Algorithm: "ml-dsa-65", CurrentVersion: 2}, Version{})
+	mkvGlob1, _ := ManagedKeyVersionEditItem(dns.Name{}, "glob-ref", 1, ManagedKeyVersionData{
+		Algorithm: "ml-dsa-65", Status: ManagedKeyStatusRetired, ReplacedAt: &pastRep,
+	}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("glob-k1")}, Version{})
+	mkvGlob2, _ := ManagedKeyVersionEditItem(dns.Name{}, "glob-ref", 2, ManagedKeyVersionData{
+		Algorithm: "ml-dsa-65", Status: ManagedKeyStatusActive,
+	}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("glob-k2")}, Version{})
+
+	// Zone B cert referencing zone A's cross-key:1 via cross-zone key_zone AND having a historical
+	// version with non-nil zero ReplacedAt/RevokedAt + future NotAfter.
+	zcB, _ := ZoneCertificateEditItem(zB, DefaultZoneCertID, ZoneCertificateData{
+		Scope: ZoneCertScopeZone, Mode: ZoneCertModeManual, Enabled: true,
+		KeyZone: "zone-a.example.", KeyIsGlobal: false, KeyID: "cross-key", KeyVersion: 1,
+		Status: ZoneCertStatusActive, CurrentVersion: 2,
+	}, Version{})
+	zcvB1, _ := ZoneCertificateVersionEditItem(zB, DefaultZoneCertID, 1, ZoneCertificateVersionData{
+		Mode: ZoneCertModeManual, KeyZone: "zone-a.example.", KeyID: "cross-key", KeyVersion: 1,
+		ReplacedAt: &zeroTime, RevokedAt: &zeroTime, NotAfter: &futureExp,
+	}, Version{})
+	zcvB2, _ := ZoneCertificateVersionEditItem(zB, DefaultZoneCertID, 2, ZoneCertificateVersionData{
+		Mode: ZoneCertModeManual, KeyZone: "zone-a.example.", KeyID: "cross-key", KeyVersion: 1,
+		NotAfter: &futureExp,
+	}, Version{})
+
+	// Zone B second cert referencing global key with key_is_global: true.
+	zcBGlob, _ := ZoneCertificateEditItem(zB, "glob.zone-b.example", ZoneCertificateData{
+		Scope: ZoneCertScopeRecord, Mode: ZoneCertModeManual, Enabled: true,
+		KeyZone: "zone-a.example.", KeyIsGlobal: true, KeyID: "glob-ref", KeyVersion: 1,
+		Status: ZoneCertStatusActive, CurrentVersion: 1,
+	}, Version{})
+	zcvBGlob1, _ := ZoneCertificateVersionEditItem(zB, "glob.zone-b.example", 1, ZoneCertificateVersionData{
+		Mode: ZoneCertModeManual, KeyZone: "zone-a.example.", KeyIsGlobal: true, KeyID: "glob-ref", KeyVersion: 1,
+	}, Version{})
+
+	srv.commit(t, mkA, mkvA1, mkvA2, mkZero, mkvZero1, mkvZero2, mkGlob, mkvGlob1, mkvGlob2, zcB, zcvB1, zcvB2, zcBGlob, zcvBGlob1)
+
+	// At t0 + 1h: zero-timestamp cert version (zcvB1) and zero-timestamp retired key (mkvZero1) MUST NOT be purged!
+	// Cross-zone referenced mkvA1 and global referenced mkvGlob1 MUST NOT be purged!
+	srv.clock = t0.Add(time.Hour)
+	rep, err := s.Purge(ctx, RetentionOptions{Certificates: MinRetentionCertificates})
+	if err != nil {
+		t.Fatalf("Purge at t0+1h: %v", err)
+	}
+	if rep.CertificateVersions != 0 || rep.ManagedKeyVersions != 0 {
+		t.Fatalf("Purge at t0+1h prematurely purged rows: %+v", rep)
+	}
+
+	// At t0 + 91d: mkvZero1 (unreferenced, rowVer=t0, now > 90d old) IS purged, while:
+	// - zcvB1 (future NotAfter despite zero ReplacedAt) MUST STAY;
+	// - mkvA1 (referenced cross-zone by zB cert) MUST STAY;
+	// - mkvGlob1 (referenced via key_is_global: true by zB cert) MUST STAY!
+	srv.clock = t0.Add(MinRetentionCertificates + 24*time.Hour)
+	rep, err = s.Purge(ctx, RetentionOptions{Certificates: MinRetentionCertificates})
+	if err != nil {
+		t.Fatalf("Purge at t0+91d: %v", err)
+	}
+	if rep.CertificateVersions != 0 || rep.ManagedKeyVersions != 1 {
+		t.Fatalf("Purge at t0+91d = %+v, want 0 cert + 1 key", rep)
+	}
+	if _, err := s.GetManagedKeyVersion(ctx, zA, "zero-ts-key", 1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("mkvZero1 should be purged past 90d from rowVer: err=%v", err)
+	}
+	if _, err := s.GetZoneCertificateVersion(ctx, zB, DefaultZoneCertID, 1); err != nil {
+		t.Fatalf("zcvB1 with future NotAfter and zero ReplacedAt must stay: %v", err)
+	}
+	if _, err := s.GetManagedKeyVersion(ctx, zA, "cross-key", 1); err != nil {
+		t.Fatalf("cross-zone referenced mkvA1 must stay: %v", err)
+	}
+	if _, err := s.GetManagedKeyVersion(ctx, dns.Name{}, "glob-ref", 1); err != nil {
+		t.Fatalf("global referenced mkvGlob1 must stay: %v", err)
+	}
+
+	// 4. Fail-closed behavior on corrupt JSON or invalid key_zone in SQLite:
+	// Purge MUST return ErrData and delete ZERO eligible historical cert/key versions!
+	newCorruptCase := func(t *testing.T, corruptSQL string, corruptArgs ...any) {
+		t.Helper()
+		subCtx := t.Context()
+		csrv := newServer(t)
+		csrv.clock = t0
+		cs := csrv.Store
+		cz := name("failclosed.example.")
+		csrv.commit(t, newZone("failclosed.example.")...)
+
+		oldRep := t0.Add(-200 * 24 * time.Hour)
+		cmk, _ := ManagedKeyEditItem(cz, "k", ManagedKeyData{Algorithm: "ecdsa-p384", CurrentVersion: 2}, Version{})
+		cmkv1, _ := ManagedKeyVersionEditItem(cz, "k", 1, ManagedKeyVersionData{
+			Algorithm: "ecdsa-p384", Status: ManagedKeyStatusRetired, ReplacedAt: &oldRep,
+		}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("ck1")}, Version{})
+		cmkv2, _ := ManagedKeyVersionEditItem(cz, "k", 2, ManagedKeyVersionData{
+			Algorithm: "ecdsa-p384", Status: ManagedKeyStatusActive,
+		}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("ck2")}, Version{})
+		czc, _ := ZoneCertificateEditItem(cz, DefaultZoneCertID, ZoneCertificateData{
+			Scope: ZoneCertScopeZone, Mode: ZoneCertModeManual, Enabled: true,
+			KeyID: "k", KeyVersion: 2, Status: ZoneCertStatusActive, CurrentVersion: 2,
+		}, Version{})
+		czcv1, _ := ZoneCertificateVersionEditItem(cz, DefaultZoneCertID, 1, ZoneCertificateVersionData{
+			Mode: ZoneCertModeManual, ReplacedAt: &oldRep,
+		}, Version{})
+		czcv2, _ := ZoneCertificateVersionEditItem(cz, DefaultZoneCertID, 2, ZoneCertificateVersionData{
+			Mode: ZoneCertModeManual, KeyID: "k", KeyVersion: 2,
+		}, Version{})
+		csrv.commit(t, cmk, cmkv1, cmkv2, czc, czcv1, czcv2)
+
+		if err := cs.update(subCtx, func(tx *txn) error {
+			_, err := tx.exec(corruptSQL, corruptArgs...)
+			return err
+		}); err != nil {
+			t.Fatalf("inject corruption: %v", err)
+		}
+
+		csrv.clock = t0.Add(200 * 24 * time.Hour)
+		if _, err := cs.Purge(subCtx, RetentionOptions{Certificates: MinRetentionCertificates}); !errors.Is(err, ErrData) {
+			t.Fatalf("Purge on corrupted row err = %v, want ErrData", err)
+		}
+		// Verify the eligible historical key version row still exists in SQLite (fail-closed!).
+		var mkvCount int
+		if err := cs.view(subCtx, func(tx *txn) error {
+			_, err := tx.get(
+				"SELECT count(*) FROM item WHERE kind = ? AND zone = ? AND id = ? AND value IS NOT NULL",
+				[]any{string(KindManagedKeyVersion), nameKey(cz), "k:1"}, &mkvCount,
+			)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if mkvCount != 1 {
+			t.Fatalf("corrupt retention deleted cmkv1 instead of failing closed: count=%d", mkvCount)
+		}
+	}
+
+	t.Run("corrupt_zone_cert_parent", func(t *testing.T) {
+		newCorruptCase(t, "UPDATE item SET value = ? WHERE kind = ? AND id = ?", []byte("{corrupt"), string(KindZoneCertificate), DefaultZoneCertID)
+	})
+	t.Run("corrupt_zone_cert_version", func(t *testing.T) {
+		newCorruptCase(t, "UPDATE item SET value = ? WHERE kind = ? AND id = ?", []byte("{corrupt"), string(KindZoneCertificateVersion), DefaultZoneCertID+":1")
+	})
+	t.Run("corrupt_managed_key_parent", func(t *testing.T) {
+		newCorruptCase(t, "UPDATE item SET value = ? WHERE kind = ? AND id = ?", []byte("{corrupt"), string(KindManagedKey), "k")
+	})
+	t.Run("corrupt_managed_key_version", func(t *testing.T) {
+		newCorruptCase(t, "UPDATE item SET value = ? WHERE kind = ? AND id = ?", []byte("{corrupt"), string(KindManagedKeyVersion), "k:1")
+	})
+	t.Run("invalid_key_zone_on_cert_version", func(t *testing.T) {
+		newCorruptCase(t, "UPDATE item SET value = ? WHERE kind = ? AND id = ?",
+			[]byte(`{"cert_id":"default","version":2,"key_id":"k","key_version":2,"key_zone":"bad..zone"}`),
+			string(KindZoneCertificateVersion), DefaultZoneCertID+":2",
+		)
+	})
+	t.Run("invalid_key_zone_on_cert_parent", func(t *testing.T) {
+		newCorruptCase(t, "UPDATE item SET value = ? WHERE kind = ? AND id = ?",
+			[]byte(`{"cert_id":"default","current_version":2,"key_id":"k","key_version":2,"key_zone":"."}`),
+			string(KindZoneCertificate), DefaultZoneCertID,
+		)
+	})
 }
