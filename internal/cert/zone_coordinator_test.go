@@ -1164,7 +1164,7 @@ func TestZoneCertCoordinatorRotationPoliciesARIRevokeRollKeyAndOrphanCleanup(t *
 			Key: store.RRsetKey(z, chalName, dns.TypeTXT),
 			Value: store.Value{
 				RRset: &mixedSet,
-				Meta:  &store.RRsetMeta{Comment: appendChallengeMarker("keep-comment", st.ServerID().String(), []string{orphanVal})},
+				Meta:  &store.RRsetMeta{Comment: appendChallengeMarker("keep-comment", st.ServerID().String(), "default", []string{orphanVal})},
 			},
 		}},
 	}); err != nil {
@@ -1329,7 +1329,7 @@ func TestZoneCertCoordinatorTask163ReviewFixes(t *testing.T) {
 		nodeA := store.ServerID(0xaaaa).String()
 		nodeB := store.ServerID(0xbbbb).String()
 
-		c := appendChallengeMarker("before | after", nodeA, []string{"tok-a"})
+		c := appendChallengeMarker("before | after", nodeA, "default", []string{"tok-a"})
 		midComment := "user before | " + orphanChallengeMarkerPrefix + nodeA + ":" + base64.RawURLEncoding.EncodeToString([]byte("tok-a")) + ";" + nodeB + ":" + base64.RawURLEncoding.EncodeToString([]byte("tok-b")) + " | user after"
 		userPart, groups := splitChallengeMarker(midComment)
 		if userPart != "user before | user after" {
@@ -1338,10 +1338,10 @@ func TestZoneCertCoordinatorTask163ReviewFixes(t *testing.T) {
 		if len(groups) != 2 {
 			t.Fatalf("expected 2 server groups, got %+v", groups)
 		}
-		if got := removeChallengeMarkerValues(midComment, nodeB, []string{"tok-b"}); !strings.Contains(got, "user before | user after") || !strings.Contains(got, nodeA+":") || strings.Contains(got, nodeB+":") {
+		if got := removeChallengeMarkerValues(midComment, nodeB, "", []string{"tok-b"}); !strings.Contains(got, "user before | user after") || !strings.Contains(got, nodeA+":") || strings.Contains(got, nodeB+":") {
 			t.Fatalf("removeChallengeMarkerValues(nodeB) = %q", got)
 		}
-		if got := removeChallengeMarkerValues(c, nodeA, []string{"tok-a"}); got != "before | after" {
+		if got := removeChallengeMarkerValues(c, nodeA, "default", []string{"tok-a"}); got != "before | after" {
 			t.Fatalf("expected comment restored to 'before | after', got %q", got)
 		}
 
@@ -1819,4 +1819,330 @@ func encodeCAARDataForTest(flags uint8, tag, value string) []byte {
 	out = append(out, tag[:tagLen]...)
 	out = append(out, value...)
 	return out
+}
+
+func TestZoneCertCoordinatorTask164PerCertChallengeCleanup(t *testing.T) {
+	// [Médio R1] Two certificates in the same zone (default + mail.example.com) both in
+	// DeferredRetryError (phase == "challenge"): resuming/cleaning default must NOT delete
+	// mail.example.com's deferred challenge TXTs (or another cert's TXT on the same FQDN),
+	// and mail.example.com must complete issuance on resume without opening a second order.
+	t.Run("R1_TwoDeferredCertsSameZoneIsolatedCleanup", func(t *testing.T) {
+		st := openTestCertStore(t)
+		z := mustCreatePrimaryZone(t, st, "example.com.", store.ZoneData{})
+		ctx := context.Background()
+		now := time.Date(2026, 12, 31, 20, 0, 0, 0, time.UTC)
+
+		// Add A record for mail.example.com so the record-scoped certificate is active.
+		mailName := mustParseDNSName(t, "mail.example.com.")
+		aSet, err := dns.NewRRset(mailName, dns.TypeA, 300, [][]byte{{192, 0, 2, 10}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Commit(ctx, store.Edit{
+			Author: "admin",
+			Source: store.SourceAPI,
+			Items:  []store.EditItem{{Key: store.RRsetKey(z, mailName, dns.TypeA), Value: store.Value{RRset: &aSet}}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		ca := newCoordTestACME(t, st, z, func() time.Time { return now })
+		ca.deferOnChallenge = 2 // both default and mail.example.com defer on RespondChallenge
+
+		ariOff := false
+		coord, err := NewZoneCertCoordinator(ZoneCertCoordinatorConfig{
+			Store:             st,
+			Now:               func() time.Time { return now },
+			MaxInlinePollWait: 15 * time.Second,
+			PollInterval:      5 * time.Millisecond,
+			Config: func() config.ZoneCertificatesConfig {
+				return config.ZoneCertificatesConfig{
+					Enabled:                true,
+					DefaultProfile:         "slowca",
+					DefaultIncludeApex:     true,
+					DefaultIncludeWildcard: false,
+					RequireQuorum:          false,
+					DelegationCheck:        config.DelegationCheckConfig{Mode: config.DelegationCheckDisabled},
+					Profiles: map[string]config.ZoneCertProfileConfig{
+						"slowca": {
+							Directory:     ca.server.URL + "/directory",
+							AcceptTerms:   true,
+							CAAIdentities: []string{"test-ca.example"},
+							ARIEnabled:    &ariOff,
+						},
+					},
+				}
+			},
+			NewACMEClient: func(_ string, p config.ZoneCertProfileConfig) (*ZoneACMEClient, error) {
+				return NewZoneACMEClient(ZoneACMEClientConfig{
+					DirectoryURL:         p.Directory,
+					HTTPClient:           ca.server.Client(),
+					AllowPrivateARIHosts: true,
+					Now:                  func() time.Time { return now },
+				})
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		noWild := false
+		if _, err := coord.Service().ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+			Enabled:         true,
+			Profile:         "slowca",
+			IncludeWildcard: &noWild,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := coord.Service().CreateRecordCertificate(ctx, z, CreateRecordCertRequest{
+			RecordName: "mail.example.com",
+			Enabled:    true,
+			Profile:    "slowca",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Both certificates enter DeferredRetryError during challenge phase.
+		if err := coord.ReconcileOne(ctx, z, "default"); !errors.Is(err, ErrACMEDeferredRetry) {
+			t.Fatalf("default ReconcileOne = %v, want ErrACMEDeferredRetry", err)
+		}
+		if err := coord.ReconcileOne(ctx, z, "mail.example.com"); !errors.Is(err, ErrACMEDeferredRetry) {
+			t.Fatalf("mail.example.com ReconcileOne = %v, want ErrACMEDeferredRetry", err)
+		}
+		if ca.orderCalls.Load() != 2 {
+			t.Fatalf("expected 2 ACME orders created (1 per cert), got %d", ca.orderCalls.Load())
+		}
+
+		selfID := st.ServerID().String()
+		defChalName := mustParseDNSName(t, "_acme-challenge.example.com.")
+		mailChalName := mustParseDNSName(t, "_acme-challenge.mail.example.com.")
+
+		defTXT, err := st.Item(ctx, store.RRsetKey(z, defChalName, dns.TypeTXT))
+		if err != nil || defTXT.Value.RRset == nil || defTXT.Value.Meta == nil {
+			t.Fatalf("expected default challenge TXT present, got err=%v", err)
+		}
+		if !strings.Contains(defTXT.Value.Meta.Comment, selfID+":default:") {
+			t.Fatalf("expected cert_id 'default' in marker comment, got %q", defTXT.Value.Meta.Comment)
+		}
+		mailTXTBefore, err := st.Item(ctx, store.RRsetKey(z, mailChalName, dns.TypeTXT))
+		if err != nil || mailTXTBefore.Value.RRset == nil || mailTXTBefore.Value.Meta == nil {
+			t.Fatalf("expected mail.example.com challenge TXT present, got err=%v", err)
+		}
+		if !strings.Contains(mailTXTBefore.Value.Meta.Comment, selfID+":mail.example.com:") {
+			t.Fatalf("expected cert_id 'mail.example.com' in marker comment, got %q", mailTXTBefore.Value.Meta.Comment)
+		}
+
+		// Also place another cert's deferred TXT onto the exact same FQDN (_acme-challenge.example.com.)
+		// to prove same-FQDN per-cert marker isolation.
+		var defRecords [][]byte
+		for rec := range defTXT.Value.RRset.Records() {
+			defRecords = append(defRecords, bytes.Clone(rec.Data))
+		}
+		defRecords = append(defRecords, encodeTXTRData("shared-other-cert-tok"))
+		sharedSet, err := dns.NewRRset(defChalName, dns.TypeTXT, 60, defRecords)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sharedComment := appendChallengeMarker(defTXT.Value.Meta.Comment, selfID, "shared-other", []string{"shared-other-cert-tok"})
+		if _, err := st.Commit(ctx, store.Edit{
+			Source: store.SourceServer,
+			Items: []store.EditItem{{
+				Key:   store.RRsetKey(z, defChalName, dns.TypeTXT),
+				Base:  defTXT.Version,
+				Value: store.Value{RRset: &sharedSet, Meta: &store.RRsetMeta{Comment: sharedComment}},
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// 2. Advance past Retry-After and resume ONLY default -> default completes and cleans up ONLY its own TXT!
+		now = now.Add(31 * time.Second)
+		if err := coord.ReconcileOne(ctx, z, "default"); err != nil {
+			t.Fatalf("default resume failed: %v", err)
+		}
+		defRec, _ := st.GetZoneCertificate(ctx, z, "default")
+		if defRec.Data.Status != store.ZoneCertStatusActive || defRec.Data.CurrentVersion != 1 || defRec.Data.PendingOrderURL != "" {
+			t.Fatalf("default cert did not complete cleanly: %+v", defRec.Data)
+		}
+
+		// Verify mail.example.com's deferred TXT is STILL intact!
+		mailTXTAfterDef, err := st.Item(ctx, store.RRsetKey(z, mailChalName, dns.TypeTXT))
+		if err != nil || mailTXTAfterDef.Value.RRset == nil || mailTXTAfterDef.Value.RRset.Len() != 1 {
+			t.Fatalf("default cleanup wiped mail.example.com deferred TXT! err=%v rrset=%v", err, mailTXTAfterDef.Value.RRset)
+		}
+		// Verify shared-other's TXT on _acme-challenge.example.com. is ALSO preserved while default's was removed!
+		defTXTAfter, err := st.Item(ctx, store.RRsetKey(z, defChalName, dns.TypeTXT))
+		if err != nil || defTXTAfter.Value.RRset == nil || defTXTAfter.Value.RRset.Len() != 1 {
+			t.Fatalf("expected shared-other TXT preserved on _acme-challenge.example.com., err=%v", err)
+		}
+		var remVals []string
+		for rec := range defTXTAfter.Value.RRset.Records() {
+			remVals = append(remVals, decodeWireTXTForTest(rec.Data))
+		}
+		if !slices.Equal(remVals, []string{"shared-other-cert-tok"}) {
+			t.Fatalf("unexpected remaining TXTs on _acme-challenge.example.com.: %v", remVals)
+		}
+		if defTXTAfter.Value.Meta == nil || strings.Contains(defTXTAfter.Value.Meta.Comment, selfID+":default:") || !strings.Contains(defTXTAfter.Value.Meta.Comment, selfID+":shared-other:") {
+			t.Fatalf("unexpected marker comment after default cleanup: %+v", defTXTAfter.Value.Meta)
+		}
+
+		// 3. Resume mail.example.com -> completes issuance using its original order and cleans up its own TXT!
+		if err := coord.ReconcileOne(ctx, z, "mail.example.com"); err != nil {
+			t.Fatalf("mail.example.com resume failed: %v", err)
+		}
+		if ca.orderCalls.Load() != 2 {
+			t.Fatalf("expected no extra ACME order on mail.example.com resume, got %d orders", ca.orderCalls.Load())
+		}
+		mailRec, _ := st.GetZoneCertificate(ctx, z, "mail.example.com")
+		if mailRec.Data.Status != store.ZoneCertStatusActive || mailRec.Data.CurrentVersion != 1 || mailRec.Data.PendingOrderURL != "" {
+			t.Fatalf("mail.example.com cert did not complete cleanly: %+v", mailRec.Data)
+		}
+		if _, err := st.Item(ctx, store.RRsetKey(z, mailChalName, dns.TypeTXT)); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expected mail.example.com challenge TXT cleaned up on completion, got err=%v", err)
+		}
+	})
+
+	// [Baixo R2] CleanupOrphanChallenges on startup preserves TXTs belonging to unexpired
+	// deferred orders in phase == "challenge" while removing expired, non-challenge-phase,
+	// and legacy orphan TXTs for selfID (and always preserving other nodes & external TXTs).
+	t.Run("R2_StartupCleanupPreservesActiveDeferredChallengeOrders", func(t *testing.T) {
+		st := openTestCertStore(t)
+		z := mustCreatePrimaryZone(t, st, "example.com.", store.ZoneData{})
+		ctx := context.Background()
+		now := time.Date(2026, 12, 31, 21, 0, 0, 0, time.UTC)
+
+		coord, err := NewZoneCertCoordinator(ZoneCertCoordinatorConfig{
+			Store: st,
+			Now:   func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Create certificates with distinct pending order states.
+		futureExp := now.Add(1 * time.Hour)
+		pastExp := now.Add(-1 * time.Minute)
+		noWild := false
+		if _, err := coord.Service().ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+			Enabled:         true,
+			IncludeWildcard: &noWild,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, recName := range []string{"mail.example.com", "sub.example.com", "fin.example.com"} {
+			if _, err := coord.Service().CreateRecordCertificate(ctx, z, CreateRecordCertRequest{
+				RecordName: recName,
+				Enabled:    true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Active deferred challenge orders (MUST be preserved on startup):
+		coord.persistPendingOrder(ctx, z, "mail.example.com", "https://ca/order/mail", "challenge", &futureExp, 1)
+		coord.persistPendingOrder(ctx, z, "sub.example.com", "https://ca/order/sub", "challenge", &futureExp, 1)
+		// Expired deferred challenge order (MUST be cleaned up on startup):
+		coord.persistPendingOrder(ctx, z, "default", "https://ca/order/expired", "challenge", &pastExp, 1)
+		// Unexpired order already in "finalize" phase (any remaining challenge TXT is orphan -> MUST be cleaned up):
+		coord.persistPendingOrder(ctx, z, "fin.example.com", "https://ca/order/fin", "finalize", &futureExp, 1)
+
+		selfID := st.ServerID().String()
+		otherNodeID := store.ServerID(uint64(st.ServerID()) ^ 0x55aa55aa).String()
+
+		// 1. Standalone active deferred TXT at _acme-challenge.mail.example.com.
+		mailChal := mustParseDNSName(t, "_acme-challenge.mail.example.com.")
+		mailSet, err := dns.NewRRset(mailChal, dns.TypeTXT, 60, [][]byte{encodeTXTRData("tok-active-mail")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mailComment := appendChallengeMarker("", selfID, "mail.example.com", []string{"tok-active-mail"})
+
+		// 2. Mixed RRset at _acme-challenge.example.com.:
+		//    - external-user-txt (user)
+		//    - tok-other-node (otherNodeID, default) -> preserve
+		//    - tok-active-sub (selfID, sub.example.com) -> preserve (active deferred challenge)
+		//    - tok-expired-default (selfID, default) -> clean (expired)
+		//    - tok-finalize-orphan (selfID, fin.example.com) -> clean (phase != challenge)
+		//    - tok-legacy-orphan (selfID, "") -> clean (legacy format without cert_id)
+		apexChal := mustParseDNSName(t, "_acme-challenge.example.com.")
+		apexSet, err := dns.NewRRset(apexChal, dns.TypeTXT, 60, [][]byte{
+			encodeTXTRData("external-user-txt"),
+			encodeTXTRData("tok-other-node"),
+			encodeTXTRData("tok-active-sub"),
+			encodeTXTRData("tok-expired-default"),
+			encodeTXTRData("tok-finalize-orphan"),
+			encodeTXTRData("tok-legacy-orphan"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		apexComment := "keep-me"
+		apexComment = appendChallengeMarker(apexComment, otherNodeID, "default", []string{"tok-other-node"})
+		apexComment = appendChallengeMarker(apexComment, selfID, "sub.example.com", []string{"tok-active-sub"})
+		apexComment = appendChallengeMarker(apexComment, selfID, "default", []string{"tok-expired-default"})
+		apexComment = appendChallengeMarker(apexComment, selfID, "fin.example.com", []string{"tok-finalize-orphan"})
+		apexComment = appendChallengeMarker(apexComment, selfID, "", []string{"tok-legacy-orphan"})
+
+		if _, err := st.Commit(ctx, store.Edit{
+			Source: store.SourceServer,
+			Items: []store.EditItem{
+				{
+					Key:   store.RRsetKey(z, mailChal, dns.TypeTXT),
+					Value: store.Value{RRset: &mailSet, Meta: &store.RRsetMeta{Comment: mailComment}},
+				},
+				{
+					Key:   store.RRsetKey(z, apexChal, dns.TypeTXT),
+					Value: store.Value{RRset: &apexSet, Meta: &store.RRsetMeta{Comment: apexComment}},
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate startup orphan cleanup.
+		removed, err := coord.CleanupOrphanChallenges(ctx)
+		if err != nil || removed != 3 {
+			t.Fatalf("CleanupOrphanChallenges = (%d, %v), want (3, nil)", removed, err)
+		}
+
+		// Standalone active deferred TXT must remain untouched.
+		mailAfter, err := st.Item(ctx, store.RRsetKey(z, mailChal, dns.TypeTXT))
+		if err != nil || mailAfter.Value.RRset == nil || mailAfter.Value.RRset.Len() != 1 {
+			t.Fatalf("active deferred TXT for mail.example.com was deleted on startup: err=%v", err)
+		}
+		if mailAfter.Value.Meta == nil || !strings.Contains(mailAfter.Value.Meta.Comment, selfID+":mail.example.com:") {
+			t.Fatalf("active deferred marker for mail.example.com altered: %+v", mailAfter.Value.Meta)
+		}
+
+		// Mixed RRset must keep external + otherNode + active sub.example.com, and remove the 3 real orphans.
+		apexAfter, err := st.Item(ctx, store.RRsetKey(z, apexChal, dns.TypeTXT))
+		if err != nil || apexAfter.Value.RRset == nil || apexAfter.Value.RRset.Len() != 3 {
+			t.Fatalf("expected 3 TXTs remaining on _acme-challenge.example.com., got err=%v rrset=%v", err, apexAfter.Value.RRset)
+		}
+		var vals []string
+		for rec := range apexAfter.Value.RRset.Records() {
+			vals = append(vals, decodeWireTXTForTest(rec.Data))
+		}
+		for _, want := range []string{"external-user-txt", "tok-other-node", "tok-active-sub"} {
+			if !slices.Contains(vals, want) {
+				t.Fatalf("missing preserved TXT %q in %v", want, vals)
+			}
+		}
+		for _, unwanted := range []string{"tok-expired-default", "tok-finalize-orphan", "tok-legacy-orphan"} {
+			if slices.Contains(vals, unwanted) {
+				t.Fatalf("orphan TXT %q was not removed: %v", unwanted, vals)
+			}
+		}
+		if apexAfter.Value.Meta == nil {
+			t.Fatal("expected preserved metadata on _acme-challenge.example.com.")
+		}
+		gotComment := apexAfter.Value.Meta.Comment
+		if !strings.HasPrefix(gotComment, "keep-me | ") ||
+			!strings.Contains(gotComment, otherNodeID+":default:") ||
+			!strings.Contains(gotComment, selfID+":sub.example.com:") ||
+			strings.Contains(gotComment, selfID+":default:") ||
+			strings.Contains(gotComment, selfID+":fin.example.com:") {
+			t.Fatalf("unexpected marker comment after startup cleanup: %q", gotComment)
+		}
+	})
 }

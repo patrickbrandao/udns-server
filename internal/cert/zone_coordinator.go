@@ -1470,7 +1470,7 @@ func (c *ZoneCertCoordinator) executeACMEIssuance(
 		expired := certRec.Data.PendingOrderExpiresAt != nil && !now.Before(*certRec.Data.PendingOrderExpiresAt)
 		if forceKeyRotate || expired {
 			if certRec.Data.PendingOrderPhase == "challenge" {
-				_, _ = c.cleanupZoneOrphanChallenges(ctx, zone)
+				_, _ = c.cleanupCertOrphanChallenges(ctx, zone, certID)
 			}
 			c.clearPendingOrder(ctx, zone, certID)
 		} else {
@@ -1515,7 +1515,7 @@ func (c *ZoneCertCoordinator) executeACMEIssuance(
 
 	// Satisfy pending authorizations if order is not already ready/valid (DigiCert/Sectigo/HARICA pre-validation).
 	if order.Status != "ready" && order.Status != "valid" {
-		if err := c.satisfyOrderAuthorizations(ctx, zone, client, dir, accKey, accRec.Data.AccountURL, thumbprint, profileCfg, checker, order); err != nil {
+		if err := c.satisfyOrderAuthorizations(ctx, zone, certID, client, dir, accKey, accRec.Data.AccountURL, thumbprint, profileCfg, checker, order); err != nil {
 			if errors.Is(err, ErrACMEDeferredRetry) {
 				c.persistPendingOrder(ctx, zone, certID, orderURL, "challenge", orderExp, keyPlan.keyVersion)
 			}
@@ -1562,7 +1562,7 @@ func (c *ZoneCertCoordinator) resumePendingOrder(
 		if errors.As(err, &prob) && prob.Status >= 400 && prob.Status < 500 {
 			// Order no longer exists or is unusable at CA; clear and open a fresh order.
 			if pendingPhase == "challenge" {
-				_, _ = c.cleanupZoneOrphanChallenges(ctx, zone)
+				_, _ = c.cleanupCertOrphanChallenges(ctx, zone, certID)
 			}
 			c.clearPendingOrder(ctx, zone, certID)
 			return false, nil
@@ -1574,7 +1574,7 @@ func (c *ZoneCertCoordinator) resumePendingOrder(
 	}
 	if order.Status == "invalid" {
 		if pendingPhase == "challenge" {
-			_, _ = c.cleanupZoneOrphanChallenges(ctx, zone)
+			_, _ = c.cleanupCertOrphanChallenges(ctx, zone, certID)
 		}
 		c.clearPendingOrder(ctx, zone, certID)
 		return false, nil
@@ -1586,7 +1586,7 @@ func (c *ZoneCertCoordinator) resumePendingOrder(
 	signingKey, keyPlan, err := c.loadPendingSigningKey(ctx, zone, certRec, profileCfg)
 	if err != nil {
 		if pendingPhase == "challenge" {
-			_, _ = c.cleanupZoneOrphanChallenges(ctx, zone)
+			_, _ = c.cleanupCertOrphanChallenges(ctx, zone, certID)
 		}
 		c.clearPendingOrder(ctx, zone, certID)
 		return false, nil
@@ -1601,13 +1601,13 @@ func (c *ZoneCertCoordinator) resumePendingOrder(
 				if errors.Is(err, ErrACMEDeferredRetry) {
 					return true, err
 				}
-				_, _ = c.cleanupZoneOrphanChallenges(ctx, zone)
+				_, _ = c.cleanupCertOrphanChallenges(ctx, zone, certID)
 				c.clearPendingOrder(ctx, zone, certID)
 				return true, err
 			}
-			_, _ = c.cleanupZoneOrphanChallenges(ctx, zone)
+			_, _ = c.cleanupCertOrphanChallenges(ctx, zone, certID)
 		} else {
-			if err := c.satisfyOrderAuthorizations(ctx, zone, client, dir, accKey, accountURL, thumbprint, profileCfg, checker, order); err != nil {
+			if err := c.satisfyOrderAuthorizations(ctx, zone, certID, client, dir, accKey, accountURL, thumbprint, profileCfg, checker, order); err != nil {
 				if errors.Is(err, ErrACMEDeferredRetry) {
 					c.persistPendingOrder(ctx, zone, certID, pendingURL, "challenge", orderExp, keyPlan.keyVersion)
 				} else {
@@ -1627,7 +1627,7 @@ func (c *ZoneCertCoordinator) resumePendingOrder(
 		}
 	case "processing":
 		if pendingPhase == "challenge" {
-			_, _ = c.cleanupZoneOrphanChallenges(ctx, zone)
+			_, _ = c.cleanupCertOrphanChallenges(ctx, zone, certID)
 		}
 		order, err = c.pollOrderUntil(ctx, client, dir, accKey, accountURL, pendingURL, "valid")
 		if err != nil {
@@ -1640,11 +1640,11 @@ func (c *ZoneCertCoordinator) resumePendingOrder(
 		}
 	case "ready", "valid":
 		if pendingPhase == "challenge" {
-			_, _ = c.cleanupZoneOrphanChallenges(ctx, zone)
+			_, _ = c.cleanupCertOrphanChallenges(ctx, zone, certID)
 		}
 	default:
 		if pendingPhase == "challenge" {
-			_, _ = c.cleanupZoneOrphanChallenges(ctx, zone)
+			_, _ = c.cleanupCertOrphanChallenges(ctx, zone, certID)
 		}
 		c.clearPendingOrder(ctx, zone, certID)
 		return false, nil
@@ -1984,6 +1984,7 @@ type pendingChallenge struct {
 
 type publishedChallengeTXT struct {
 	fqdn     dns.Name
+	certID   string
 	values   []string
 	rdatas   [][]byte
 	isPers01 bool
@@ -1992,6 +1993,7 @@ type publishedChallengeTXT struct {
 func (c *ZoneCertCoordinator) satisfyOrderAuthorizations(
 	ctx context.Context,
 	zone dns.Name,
+	certID string,
 	client *ZoneACMEClient,
 	dir ACMEDirectory,
 	accKey *AsymmetricKey,
@@ -2072,7 +2074,7 @@ func (c *ZoneCertCoordinator) satisfyOrderAuthorizations(
 
 	// Publish ALL challenge TXT values simultaneously in a single atomic SQLite commit,
 	// preserving any existing external TXT records at the same owner name.
-	published, commitRes, err := c.publishChallengeTXTs(ctx, zone, pending)
+	published, commitRes, err := c.publishChallengeTXTs(ctx, zone, certID, pending)
 	if err != nil {
 		return err
 	}
@@ -2171,6 +2173,7 @@ func selectPersistIssuer(offered, profileCAA, dirCAA []string) string {
 func (c *ZoneCertCoordinator) publishChallengeTXTs(
 	ctx context.Context,
 	zone dns.Name,
+	certID string,
 	pending []pendingChallenge,
 ) ([]publishedChallengeTXT, store.Result, error) {
 	// Group pending TXT values by FQDN preserving insertion order.
@@ -2182,6 +2185,7 @@ func (c *ZoneCertCoordinator) publishChallengeTXTs(
 		if !ok {
 			entry = &publishedChallengeTXT{
 				fqdn:     pc.fqdn.Lower(),
+				certID:   certID,
 				isPers01: pc.isPersist01,
 			}
 			byFQDN[k] = entry
@@ -2238,11 +2242,12 @@ func (c *ZoneCertCoordinator) publishChallengeTXTs(
 				continue
 			}
 
-			// Track server-owned values keyed by self server_id in comment marker (for orphan
-			// cleanup on restart without interfering with other active nodes) while preserving
-			// any pre-existing user comment.
+			// Track server-owned values keyed by (self server_id, cert_id) in comment marker
+			// (for per-certificate deferred cleanup and orphan cleanup on restart without
+			// interfering with other certificates or active nodes) while preserving any
+			// pre-existing user comment.
 			if !entry.isPers01 {
-				meta.Comment = appendChallengeMarker(meta.Comment, c.store.ServerID().String(), addedVals)
+				meta.Comment = appendChallengeMarker(meta.Comment, c.store.ServerID().String(), certID, addedVals)
 			}
 
 			rrset, err := dns.NewRRset(fqdn, dns.TypeTXT, ttl, merged)
@@ -2261,6 +2266,7 @@ func (c *ZoneCertCoordinator) publishChallengeTXTs(
 			})
 			actuallyAdded = append(actuallyAdded, publishedChallengeTXT{
 				fqdn:     fqdn,
+				certID:   certID,
 				values:   addedVals,
 				rdatas:   addedRaw,
 				isPers01: entry.isPers01,
@@ -2291,10 +2297,47 @@ func (c *ZoneCertCoordinator) cleanupChallengeTXTs(ctx context.Context, zone dns
 	if len(published) == 0 {
 		return nil
 	}
+
+	type fqdnCleanup struct {
+		fqdn      dns.Name
+		rdatas    [][]byte
+		byCertID  map[string][]string
+		certOrder []string
+	}
+	var fqdnOrder []dns.Name
+	grouped := make(map[string]*fqdnCleanup, len(published))
+	for _, p := range published {
+		key := p.fqdn.Lower().String()
+		g, ok := grouped[key]
+		if !ok {
+			g = &fqdnCleanup{
+				fqdn:     p.fqdn.Lower(),
+				byCertID: make(map[string][]string),
+			}
+			grouped[key] = g
+			fqdnOrder = append(fqdnOrder, g.fqdn)
+		}
+		for _, rd := range p.rdatas {
+			if !containsBytes(g.rdatas, rd) {
+				g.rdatas = append(g.rdatas, rd)
+			}
+		}
+		if _, exists := g.byCertID[p.certID]; !exists {
+			g.certOrder = append(g.certOrder, p.certID)
+		}
+		for _, v := range p.values {
+			if !slices.Contains(g.byCertID[p.certID], v) {
+				g.byCertID[p.certID] = append(g.byCertID[p.certID], v)
+			}
+		}
+	}
+
+	selfID := c.store.ServerID().String()
 	for range maxCommitConflictRetries {
 		var items []store.EditItem
-		for _, p := range published {
-			rrKey := store.RRsetKey(zone, p.fqdn, dns.TypeTXT)
+		for _, fqdn := range fqdnOrder {
+			grp := grouped[fqdn.String()]
+			rrKey := store.RRsetKey(zone, fqdn, dns.TypeTXT)
 			curItem, err := c.store.Item(ctx, rrKey)
 			if errors.Is(err, store.ErrNotFound) || curItem.Value.RRset == nil {
 				continue
@@ -2303,16 +2346,40 @@ func (c *ZoneCertCoordinator) cleanupChallengeTXTs(ctx context.Context, zone dns
 				return err
 			}
 
+			var updatedComment string
+			commentChanged := false
+			if curItem.Value.Meta != nil {
+				updatedComment = curItem.Value.Meta.Comment
+				for _, cid := range grp.certOrder {
+					updatedComment = removeChallengeMarkerValues(updatedComment, selfID, cid, grp.byCertID[cid])
+				}
+				commentChanged = updatedComment != curItem.Value.Meta.Comment
+			}
+
+			// Do not delete a TXT rdata if another certificate or node marker still owns it.
+			var stillReferenced [][]byte
+			if updatedComment != "" {
+				_, remGroups := splitChallengeMarker(updatedComment)
+				for _, rg := range remGroups {
+					for _, v := range rg.values {
+						rd := encodeTXTRData(v)
+						if !containsBytes(stillReferenced, rd) {
+							stillReferenced = append(stillReferenced, rd)
+						}
+					}
+				}
+			}
+
 			var remaining [][]byte
 			removedAny := false
 			for rec := range curItem.Value.RRset.Records() {
-				if containsBytes(p.rdatas, rec.Data) {
+				if containsBytes(grp.rdatas, rec.Data) && !containsBytes(stillReferenced, rec.Data) {
 					removedAny = true
 					continue
 				}
 				remaining = append(remaining, bytes.Clone(rec.Data))
 			}
-			if !removedAny {
+			if !removedAny && !commentChanged {
 				continue
 			}
 
@@ -2325,16 +2392,16 @@ func (c *ZoneCertCoordinator) cleanupChallengeTXTs(ctx context.Context, zone dns
 				continue
 			}
 
-			// Preserve remaining external TXTs and strip only our server_id's marker values from comment.
+			// Preserve remaining external/other-cert TXTs and strip only the target (server_id, cert_id) marker values.
 			var metaPtr *store.RRsetMeta
 			if curItem.Value.Meta != nil {
 				m := *curItem.Value.Meta
-				m.Comment = removeChallengeMarkerValues(m.Comment, c.store.ServerID().String(), p.values)
+				m.Comment = updatedComment
 				if !m.IsZero() {
 					metaPtr = &m
 				}
 			}
-			rrset, err := dns.NewRRset(p.fqdn, dns.TypeTXT, curItem.Value.RRset.TTL, remaining)
+			rrset, err := dns.NewRRset(fqdn, dns.TypeTXT, curItem.Value.RRset.TTL, remaining)
 			if err != nil {
 				return err
 			}
@@ -2366,7 +2433,8 @@ func (c *ZoneCertCoordinator) cleanupChallengeTXTs(ctx context.Context, zone dns
 
 // CleanupOrphanChallenges scans all live zones on startup for TXT RRsets left behind by
 // interrupted server challenge runs belonging to THIS server (selfID) and removes only
-// this server's TXT values while preserving external TXT records and challenges from other active nodes.
+// orphaned TXT values while preserving external TXT records, challenges from other active
+// nodes, and challenges belonging to unexpired deferred orders in the "challenge" phase.
 func (c *ZoneCertCoordinator) CleanupOrphanChallenges(ctx context.Context) (int, error) {
 	zones := c.store.ZoneInfos()
 	removedTotal := 0
@@ -2387,6 +2455,41 @@ func (c *ZoneCertCoordinator) CleanupOrphanChallenges(ctx context.Context) (int,
 }
 
 func (c *ZoneCertCoordinator) cleanupZoneOrphanChallenges(ctx context.Context, z dns.Name) (int, error) {
+	now := c.now()
+	certs, err := c.store.ListZoneCertificates(ctx, &z)
+	if err != nil {
+		return 0, err
+	}
+	activeDeferred := make(map[string]struct{})
+	for _, certRec := range certs {
+		if certRec.Data.PendingOrderURL != "" &&
+			certRec.Data.PendingOrderPhase == "challenge" &&
+			certRec.Data.PendingOrderExpiresAt != nil &&
+			certRec.Data.PendingOrderExpiresAt.After(now) {
+			activeDeferred[certRec.CertID] = struct{}{}
+		}
+	}
+	return c.cleanupZoneOrphanChallengesFiltered(ctx, z, func(g challengeMarkerGroup) bool {
+		if g.certID != "" {
+			if _, keep := activeDeferred[g.certID]; keep {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+func (c *ZoneCertCoordinator) cleanupCertOrphanChallenges(ctx context.Context, z dns.Name, certID string) (int, error) {
+	return c.cleanupZoneOrphanChallengesFiltered(ctx, z, func(g challengeMarkerGroup) bool {
+		return g.certID == certID
+	})
+}
+
+func (c *ZoneCertCoordinator) cleanupZoneOrphanChallengesFiltered(
+	ctx context.Context,
+	z dns.Name,
+	shouldClean func(challengeMarkerGroup) bool,
+) (int, error) {
 	selfID := c.store.ServerID().String()
 	items, err := c.store.Items(ctx, store.Query{
 		Kind: store.KindRRset,
@@ -2401,19 +2504,22 @@ func (c *ZoneCertCoordinator) cleanupZoneOrphanChallenges(ctx context.Context, z
 		if it.Key.Type != dns.TypeTXT || it.Value.RRset == nil || it.Value.Meta == nil {
 			continue
 		}
-		vals := parseChallengeMarkerValuesForServer(it.Value.Meta.Comment, selfID)
-		if len(vals) == 0 {
-			continue
+		_, groups := splitChallengeMarker(it.Value.Meta.Comment)
+		for _, g := range groups {
+			if g.serverID != selfID || len(g.values) == 0 || !shouldClean(g) {
+				continue
+			}
+			rdatas := make([][]byte, 0, len(g.values))
+			for _, v := range g.values {
+				rdatas = append(rdatas, encodeTXTRData(v))
+			}
+			toClean = append(toClean, publishedChallengeTXT{
+				fqdn:   it.Key.Name.Lower(),
+				certID: g.certID,
+				values: g.values,
+				rdatas: rdatas,
+			})
 		}
-		rdatas := make([][]byte, 0, len(vals))
-		for _, v := range vals {
-			rdatas = append(rdatas, encodeTXTRData(v))
-		}
-		toClean = append(toClean, publishedChallengeTXT{
-			fqdn:   it.Key.Name.Lower(),
-			values: vals,
-			rdatas: rdatas,
-		})
 	}
 	if len(toClean) == 0 {
 		return 0, nil
@@ -2868,27 +2974,30 @@ func containsBytes(list [][]byte, target []byte) bool {
 
 // Structured server challenge marker stored inside RRsetMeta.Comment:
 //
-//	udns-zone-cert-challenge:<server_id>:<b64>[,<b64>...][;<server_id2>:<b64>...]
+//	udns-zone-cert-challenge:<server_id>:<cert_id>:<b64>[,<b64>...][;<server_id2>:<cert_id2>:<b64>...]
 //
-// Orphan cleanup removes only TXT values owned by this node's server_id without ever
-// disturbing external TXTs, other active nodes' in-flight challenges, or user comments
-// before or after the marker.
+// Legacy markers in the previous <server_id>:<b64>[,<b64>...] format (with empty cert_id)
+// are also accepted on read for backwards compatibility.
+// Cleanup removes only TXT values owned by the target (server_id, cert_id) without ever
+// disturbing external TXTs, other certificates' deferred challenges, other active nodes'
+// in-flight challenges, or user comments before or after the marker.
 type challengeMarkerGroup struct {
 	serverID string
+	certID   string
 	values   []string
 }
 
-func appendChallengeMarker(existingComment, serverID string, vals []string) string {
+func appendChallengeMarker(existingComment, serverID, certID string, vals []string) string {
 	userPart, groups := splitChallengeMarker(existingComment)
 	var target *challengeMarkerGroup
 	for i := range groups {
-		if groups[i].serverID == serverID {
+		if groups[i].serverID == serverID && groups[i].certID == certID {
 			target = &groups[i]
 			break
 		}
 	}
 	if target == nil {
-		groups = append(groups, challengeMarkerGroup{serverID: serverID})
+		groups = append(groups, challengeMarkerGroup{serverID: serverID, certID: certID})
 		target = &groups[len(groups)-1]
 	}
 	for _, v := range vals {
@@ -2899,11 +3008,11 @@ func appendChallengeMarker(existingComment, serverID string, vals []string) stri
 	return formatChallengeMarker(userPart, groups)
 }
 
-func removeChallengeMarkerValues(existingComment, serverID string, removeVals []string) string {
+func removeChallengeMarkerValues(existingComment, serverID, certID string, removeVals []string) string {
 	userPart, groups := splitChallengeMarker(existingComment)
 	var keptGroups []challengeMarkerGroup
 	for _, g := range groups {
-		if g.serverID != serverID {
+		if g.serverID != serverID || g.certID != certID {
 			if len(g.values) > 0 {
 				keptGroups = append(keptGroups, g)
 			}
@@ -2918,6 +3027,7 @@ func removeChallengeMarkerValues(existingComment, serverID string, removeVals []
 		if len(kept) > 0 {
 			keptGroups = append(keptGroups, challengeMarkerGroup{
 				serverID: g.serverID,
+				certID:   g.certID,
 				values:   kept,
 			})
 		}
@@ -2925,35 +3035,19 @@ func removeChallengeMarkerValues(existingComment, serverID string, removeVals []
 	return formatChallengeMarker(userPart, keptGroups)
 }
 
-func parseChallengeMarkerValuesForServer(comment, serverID string) []string {
-	_, groups := splitChallengeMarker(comment)
-	var out []string
-	for _, g := range groups {
-		if g.serverID != serverID {
-			continue
-		}
-		for _, v := range g.values {
-			if !slices.Contains(out, v) {
-				out = append(out, v)
-			}
-		}
-	}
-	return out
-}
-
 func splitChallengeMarker(comment string) (userPart string, groups []challengeMarkerGroup) {
 	rest := comment
 	var userChunks []string
-	addGroupVal := func(sid, val string) {
+	addGroupVal := func(sid, cid, val string) {
 		for i := range groups {
-			if groups[i].serverID == sid {
+			if groups[i].serverID == sid && groups[i].certID == cid {
 				if !slices.Contains(groups[i].values, val) {
 					groups[i].values = append(groups[i].values, val)
 				}
 				return
 			}
 		}
-		groups = append(groups, challengeMarkerGroup{serverID: sid, values: []string{val}})
+		groups = append(groups, challengeMarkerGroup{serverID: sid, certID: cid, values: []string{val}})
 	}
 
 	foundAny := false
@@ -2979,11 +3073,18 @@ func splitChallengeMarker(comment string) (userPart string, groups []challengeMa
 			if entry == "" {
 				continue
 			}
-			sid := ""
-			valsCSV := entry
-			if colonIdx := strings.IndexByte(entry, ':'); colonIdx >= 0 {
-				sid = entry[:colonIdx]
-				valsCSV = entry[colonIdx+1:]
+			var sid, cid, valsCSV string
+			parts := strings.SplitN(entry, ":", 3)
+			switch len(parts) {
+			case 1:
+				valsCSV = parts[0]
+			case 2:
+				sid = parts[0]
+				valsCSV = parts[1]
+			default:
+				sid = parts[0]
+				cid = parts[1]
+				valsCSV = parts[2]
 			}
 			for _, part := range strings.Split(valsCSV, ",") {
 				part = strings.TrimSpace(part)
@@ -2991,7 +3092,7 @@ func splitChallengeMarker(comment string) (userPart string, groups []challengeMa
 					continue
 				}
 				if raw, err := base64.RawURLEncoding.DecodeString(part); err == nil && len(raw) > 0 {
-					addGroupVal(sid, string(raw))
+					addGroupVal(sid, cid, string(raw))
 				}
 			}
 		}
@@ -3035,9 +3136,12 @@ func formatChallengeMarker(userPart string, groups []challengeMarkerGroup) strin
 		for _, v := range g.values {
 			enc = append(enc, base64.RawURLEncoding.EncodeToString([]byte(v)))
 		}
-		if g.serverID != "" {
+		switch {
+		case g.serverID != "" && g.certID != "":
+			encodedGroups = append(encodedGroups, g.serverID+":"+g.certID+":"+strings.Join(enc, ","))
+		case g.serverID != "":
 			encodedGroups = append(encodedGroups, g.serverID+":"+strings.Join(enc, ","))
-		} else {
+		default:
 			encodedGroups = append(encodedGroups, strings.Join(enc, ","))
 		}
 	}

@@ -1058,3 +1058,120 @@ func TestZoneCertServiceTask163ReviewFixes(t *testing.T) {
 		t.Fatalf("expected private_key omitted after Clear(), got %s", rawAfter)
 	}
 }
+
+func TestConfigureZoneCertificateKeySwitchClearsPendingOrder(t *testing.T) {
+	ctx := context.Background()
+	st := openTestCertStore(t)
+	z := mustCreatePrimaryZone(t, st, "example.com.", store.ZoneData{})
+	now := time.Date(2026, 12, 31, 22, 0, 0, 0, time.UTC)
+
+	svc, err := NewZoneCertService(ZoneCertServiceConfig{
+		Store: st,
+		Now:   func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := svc.CreateManagedKey(ctx, CreateManagedKeyRequest{
+		Zone:      z,
+		KeyID:     "key-a",
+		Algorithm: "ecdsa-p256",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.CreateManagedKey(ctx, CreateManagedKeyRequest{
+		Zone:      z,
+		KeyID:     "key-b",
+		Algorithm: "ecdsa-p384",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.CreateManagedKey(ctx, CreateManagedKeyRequest{
+		Zone:      dns.Name{},
+		KeyID:     "key-b",
+		Algorithm: "ecdsa-p256",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	certRec, err := svc.ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+		Enabled: true,
+		KeyID:   "key-a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	setPendingOrder := func(rec store.ZoneCertificateRecord, url string, keyVer uint64) {
+		t.Helper()
+		exp := now.Add(time.Hour)
+		d := rec.Data
+		d.PendingOrderURL = url
+		d.PendingOrderPhase = "challenge"
+		d.PendingOrderExpiresAt = &exp
+		d.PendingKeyVersion = keyVer
+		item, err := store.ZoneCertificateEditItem(z, rec.CertID, d, rec.Version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Commit(ctx, store.Edit{
+			Source: store.SourceServer,
+			Items:  []store.EditItem{item},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Reconfiguring with the SAME key_id (keySwitched == false) preserves PendingOrder*.
+	setPendingOrder(certRec, "https://ca.example/order/1", 1)
+	rotTrue := true
+	sameKeyRec, err := svc.ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+		Enabled:       true,
+		KeyID:         "key-a",
+		RotateOnRenew: &rotTrue,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sameKeyRec.Data.PendingOrderURL != "https://ca.example/order/1" ||
+		sameKeyRec.Data.PendingOrderPhase != "challenge" ||
+		sameKeyRec.Data.PendingOrderExpiresAt == nil ||
+		sameKeyRec.Data.PendingKeyVersion != 1 {
+		t.Fatalf("same-key ConfigureZoneCertificate unexpectedly cleared PendingOrder*: %+v", sameKeyRec.Data)
+	}
+
+	// 2. Switching key_id ("key-a" -> "key-b", keySwitched == true) MUST clear PendingOrder*.
+	switchedRec, err := svc.ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+		Enabled: true,
+		KeyID:   "key-b",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if switchedRec.Data.KeyID != "key-b" ||
+		switchedRec.Data.PendingOrderURL != "" ||
+		switchedRec.Data.PendingOrderPhase != "" ||
+		switchedRec.Data.PendingOrderExpiresAt != nil ||
+		switchedRec.Data.PendingKeyVersion != 0 {
+		t.Fatalf("key_id switch did not clear PendingOrder*: %+v", switchedRec.Data)
+	}
+
+	// 3. Switching KeyIsGlobal (false -> true with same key_id "key-b", keySwitched == true) MUST also clear PendingOrder*.
+	setPendingOrder(switchedRec, "https://ca.example/order/2", 1)
+	globalRec, err := svc.ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+		Enabled:     true,
+		KeyID:       "key-b",
+		KeyIsGlobal: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !globalRec.Data.KeyIsGlobal ||
+		globalRec.Data.PendingOrderURL != "" ||
+		globalRec.Data.PendingOrderPhase != "" ||
+		globalRec.Data.PendingOrderExpiresAt != nil ||
+		globalRec.Data.PendingKeyVersion != 0 {
+		t.Fatalf("KeyIsGlobal switch did not clear PendingOrder*: %+v", globalRec.Data)
+	}
+}

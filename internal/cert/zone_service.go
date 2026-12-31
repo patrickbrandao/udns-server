@@ -1371,6 +1371,12 @@ func (s *ZoneCertService) ConfigureZoneCertificate(ctx context.Context, zone dns
 	} else {
 		data.KeyZone = ""
 	}
+	if keySwitched {
+		data.PendingOrderURL = ""
+		data.PendingOrderPhase = ""
+		data.PendingOrderExpiresAt = nil
+		data.PendingKeyVersion = 0
+	}
 
 	switch {
 	case !data.Enabled && data.CurrentVersion == 0:
