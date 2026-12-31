@@ -19,21 +19,29 @@ import (
 // visibility and must be silently skipped as if not hosted, avoiding cross-tenant oracles.
 var ErrSkipPTR = errors.New("skip reverse ptr sync")
 
-// RRsetMetaPatch specifies optional F10/F11/F18 metadata updates applied atomically with an RRset edit.
+// RRsetMetaPatch specifies optional F10/F11/F18/F23 metadata updates applied atomically with an RRset edit.
 type RRsetMetaPatch struct {
-	SetDisabled       bool
-	Disabled          bool
-	SetComment        bool
-	Comment           string
-	SetExpiresAt      bool
-	ExpiresAt         *time.Time
-	SetAutoHints      bool
-	AutoHints         bool
-	SetWeights        bool
-	Weights           []uint32
-	SetOverrideGroups bool
-	OverrideGroups    bool
-	SyncPTR           bool
+	SetDisabled             bool
+	Disabled                bool
+	SetComment              bool
+	Comment                 string
+	SetExpiresAt            bool
+	ExpiresAt               *time.Time
+	SetAutoHints            bool
+	AutoHints               bool
+	SetWeights              bool
+	Weights                 []uint32
+	SetOverrideGroups       bool
+	OverrideGroups          bool
+	SetAutoCertificate      bool
+	AutoCertificate         bool
+	SetCertificateKeyID     bool
+	CertificateKeyID        string
+	SetCertificateProfile   bool
+	CertificateProfile      string
+	SetCertificateExtraSANs bool
+	CertificateExtraSANs    []string
+	SyncPTR                 bool
 }
 
 // RRsetEdit pairs a standard RRset EditItem with optional F10/F11 metadata updates.
@@ -748,6 +756,32 @@ func applyRRsetMetaPatch(idx int, k Key, e RRsetEdit, cur *RRsetMeta, errs *item
 	}
 	if e.Meta.SetOverrideGroups {
 		cur.OverrideGroups = e.Meta.OverrideGroups
+	}
+	if e.Meta.SetAutoCertificate {
+		cur.AutoCertificate = e.Meta.AutoCertificate
+	}
+	if e.Meta.SetCertificateKeyID {
+		if e.Meta.CertificateKeyID != "" && !ValidManagedKeyID(e.Meta.CertificateKeyID) {
+			errs.add(preparedChange{index: idx, Change: Change{Key: k}}, "certificate_key_id",
+				fmt.Errorf("invalid certificate_key_id %q: %w", e.Meta.CertificateKeyID, ErrInvalidInput))
+			return nil
+		}
+		cur.CertificateKeyID = e.Meta.CertificateKeyID
+	}
+	if e.Meta.SetCertificateProfile {
+		if e.Meta.CertificateProfile != "" && !ValidZoneCertProfileName(e.Meta.CertificateProfile) {
+			errs.add(preparedChange{index: idx, Change: Change{Key: k}}, "certificate_profile",
+				fmt.Errorf("invalid certificate_profile %q: %w", e.Meta.CertificateProfile, ErrInvalidInput))
+			return nil
+		}
+		cur.CertificateProfile = e.Meta.CertificateProfile
+	}
+	if e.Meta.SetCertificateExtraSANs {
+		if len(e.Meta.CertificateExtraSANs) == 0 {
+			cur.CertificateExtraSANs = nil
+		} else {
+			cur.CertificateExtraSANs = slices.Clone(e.Meta.CertificateExtraSANs)
+		}
 	}
 	return nil
 }

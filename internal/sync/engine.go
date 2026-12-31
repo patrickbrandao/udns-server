@@ -309,6 +309,7 @@ type Engine struct {
 	peerDialers  map[store.ServerID]dialHandle
 	seedDialers  map[string]dialHandle
 	dialNotify   chan struct{}
+	peerStateCh  chan struct{} // closed and replaced under e.mu whenever peer connectivity or peerHave changes
 	selfRegDone  bool
 	missingItems int
 	missingRes   int
@@ -393,6 +394,7 @@ func New(opts Options) (*Engine, error) {
 		peerDialers:       map[store.ServerID]dialHandle{},
 		seedDialers:       map[string]dialHandle{},
 		dialNotify:        make(chan struct{}, 1),
+		peerStateCh:       make(chan struct{}),
 		outboundExportSem: make(chan struct{}, defaultMaxOutboundSnapshotExports),
 		inboundSnapSem:    make(chan struct{}, defaultMaxInboundSnapshots),
 		preAuthLog:        newPreAuthLogBucket(preAuthLogBurst, preAuthLogRate),
@@ -519,6 +521,7 @@ func (e *Engine) Stop(ctx context.Context) error {
 	e.stopOnce.Do(func() {
 		e.mu.Lock()
 		e.stopped = true
+		e.notifyPeerStateLocked()
 		ln := e.listener
 		var conns []*peerConn
 		for _, p := range e.peers {
@@ -665,6 +668,109 @@ func (e *Engine) PeerConfirmed() map[store.ServerID]map[store.ServerID]uint64 {
 		out[id] = maps.Clone(p.peerHave)
 	}
 	return out
+}
+
+// notifyPeerStateLocked wakes all goroutines waiting on peer connectivity or replication progress.
+// Caller must hold e.mu.Lock().
+func (e *Engine) notifyPeerStateLocked() {
+	if e.peerStateCh != nil {
+		close(e.peerStateCh)
+	}
+	e.peerStateCh = make(chan struct{})
+}
+
+// ConnectedPeerIDs returns the sorted ServerIDs of all remote non-removed peers currently connected.
+func (e *Engine) ConnectedPeerIDs() []store.ServerID {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	var out []store.ServerID
+	for id, p := range e.peers {
+		if id != 0 && p != nil && !p.removed && p.conn != nil {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// SyncedPeerIDs returns the sorted ServerIDs of all remote non-removed peers that are currently
+// connected, have reported a have summary, and are not in the initial waiting state (specs/025 §6).
+func (e *Engine) SyncedPeerIDs() []store.ServerID {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	var out []store.ServerID
+	for id, p := range e.peers {
+		if id != 0 && p != nil && !p.removed && p.conn != nil && p.hasHave && !p.peerWaiting {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// QuorumInfo returns the current multi-master quorum status of this node (specs/025 §6, D-0010).
+// HasQuorum is true iff this node has finished its initial copy and (ConnectedSynced + 1) > TotalServers / 2.
+func (e *Engine) QuorumInfo() QuorumStatus {
+	selfReady := e.store.FirstCopyDone()
+	e.mu.RLock()
+	others := e.activeOtherPeersLocked()
+	unresolved := e.unresolvedSeedCountLocked()
+	connectedSynced := 0
+	for _, p := range others {
+		if p.conn != nil && p.hasHave && !p.peerWaiting {
+			connectedSynced++
+		}
+	}
+	e.mu.RUnlock()
+
+	total := len(others) + unresolved + 1
+	hasQuorum := selfReady && (connectedSynced+1)*2 > total
+	return QuorumStatus{
+		SelfID:          e.selfID,
+		SelfReady:       selfReady,
+		ConnectedSynced: connectedSynced,
+		TotalServers:    total,
+		HasQuorum:       hasQuorum,
+	}
+}
+
+// WaitPeerReplication blocks until every currently connected, non-removed, non-waiting remote
+// peer has confirmed at least sequence seq for origin (or disconnects), or until ctx is canceled
+// or the engine stops (specs/025 §4). Returns nil immediately when seq == 0 or no remote peers
+// are connected.
+func (e *Engine) WaitPeerReplication(ctx context.Context, origin store.ServerID, seq uint64) error {
+	if seq == 0 {
+		return nil
+	}
+	for {
+		e.mu.RLock()
+		if e.stopped {
+			e.mu.RUnlock()
+			return context.Canceled
+		}
+		allConfirmed := true
+		for _, p := range e.peers {
+			if p == nil || p.removed || p.conn == nil || p.peerWaiting {
+				continue
+			}
+			if !p.hasHave || p.peerHave[origin] < seq {
+				allConfirmed = false
+				break
+			}
+		}
+		ch := e.peerStateCh
+		e.mu.RUnlock()
+		if allConfirmed {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ch:
+		}
+	}
 }
 
 // PeerMissingPrivate returns a deduplicated, sorted copy of all batch versions currently
@@ -1190,7 +1296,7 @@ func formatHeldV3Detail(id store.ServerID, peerName string) string {
 	if label == "" {
 		label = id.String()
 	}
-	return fmt.Sprintf("Peer %s is running an older protocol version; higher-version sync batches (such as multi-tenant or $GENERATE rules) are held back until it is upgraded.", label)
+	return fmt.Sprintf("Peer %s is running an older protocol version; higher-version sync batches (such as multi-tenant, $GENERATE rules, or zone certificates/managed keys) are held back until it is upgraded.", label)
 }
 
 func (e *Engine) setPeerHeldV3(peerID store.ServerID, held bool) {
@@ -1478,6 +1584,7 @@ func (e *Engine) detachConn(pc *peerConn) {
 				}
 			}
 		}
+		e.notifyPeerStateLocked()
 	}
 	e.mu.Unlock()
 
@@ -2327,6 +2434,7 @@ func (e *Engine) recordPeerHave(peerID store.ServerID, summary map[store.ServerI
 			}
 		}
 	}
+	e.notifyPeerStateLocked()
 	e.mu.Unlock()
 
 	if legacyWarnLabel != "" {
@@ -2346,6 +2454,7 @@ func (e *Engine) advancePeerHave(peerID, origin store.ServerID, seq uint64) {
 	}
 	if seq == p.peerHave[origin]+1 {
 		p.peerHave[origin] = seq
+		e.notifyPeerStateLocked()
 	}
 	// Do NOT advance p.caughtUpAt on individual batches (including old/duplicate relays):
 	// only a fresh msgHave summary from peerID proves we received every batch it created up to now.

@@ -53,19 +53,24 @@ func (a SetID) IsChallenge() bool {
 	return a.Type == dns.TypeTXT && bytes.HasPrefix(a.Name.Lower().AppendWire(nil), []byte(label))
 }
 
-// RRsetMeta stores optional synchronized metadata for one RRset in a zone (D-0008, D-0057, D-0069).
+// RRsetMeta stores optional synchronized metadata for one RRset in a zone (D-0008, D-0057, D-0069, D-0074).
 type RRsetMeta struct {
-	Disabled       bool       `json:"disabled,omitempty"`
-	Comment        string     `json:"comment,omitempty"`
-	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
-	AutoHints      bool       `json:"auto_hints,omitempty"`
-	Weights        []uint32   `json:"weights,omitempty"`
-	OverrideGroups bool       `json:"override_groups,omitempty"`
+	Disabled             bool       `json:"disabled,omitempty"`
+	Comment              string     `json:"comment,omitempty"`
+	ExpiresAt            *time.Time `json:"expires_at,omitempty"`
+	AutoHints            bool       `json:"auto_hints,omitempty"`
+	Weights              []uint32   `json:"weights,omitempty"`
+	OverrideGroups       bool       `json:"override_groups,omitempty"`
+	AutoCertificate      bool       `json:"auto_certificate,omitempty"`
+	CertificateKeyID     string     `json:"certificate_key_id,omitempty"`
+	CertificateProfile   string     `json:"certificate_profile,omitempty"`
+	CertificateExtraSANs []string   `json:"certificate_extra_sans,omitempty"`
 }
 
-// IsZero reports whether m carries no persisted F10/F11/F18 metadata.
+// IsZero reports whether m carries no persisted F10/F11/F18/F23 metadata.
 func (m RRsetMeta) IsZero() bool {
-	return !m.Disabled && m.Comment == "" && m.ExpiresAt == nil && !m.AutoHints && len(m.Weights) == 0 && !m.OverrideGroups
+	return !m.Disabled && m.Comment == "" && m.ExpiresAt == nil && !m.AutoHints && len(m.Weights) == 0 && !m.OverrideGroups &&
+		!m.AutoCertificate && m.CertificateKeyID == "" && m.CertificateProfile == "" && len(m.CertificateExtraSANs) == 0
 }
 
 // ParseRRsetMeta decodes the JSON value of KindRRset metadata. Unknown fields are ignored
@@ -85,6 +90,9 @@ func ParseRRsetMeta(data []byte) RRsetMeta {
 	if len(m.Weights) == 0 {
 		m.Weights = nil
 	}
+	if len(m.CertificateExtraSANs) == 0 {
+		m.CertificateExtraSANs = nil
+	}
 	return m
 }
 
@@ -93,6 +101,9 @@ func EncodeRRsetMeta(m RRsetMeta) json.RawMessage {
 	clean := cloneRRsetMeta(m)
 	if len(clean.Weights) == 0 {
 		clean.Weights = nil
+	}
+	if len(clean.CertificateExtraSANs) == 0 {
+		clean.CertificateExtraSANs = nil
 	}
 	if clean.IsZero() {
 		return nil
@@ -115,7 +126,8 @@ func EqualRRsetMeta(a, b *RRsetMeta) bool {
 	if b != nil {
 		mb = *b
 	}
-	if ma.Disabled != mb.Disabled || ma.Comment != mb.Comment || ma.AutoHints != mb.AutoHints || ma.OverrideGroups != mb.OverrideGroups {
+	if ma.Disabled != mb.Disabled || ma.Comment != mb.Comment || ma.AutoHints != mb.AutoHints || ma.OverrideGroups != mb.OverrideGroups ||
+		ma.AutoCertificate != mb.AutoCertificate || ma.CertificateKeyID != mb.CertificateKeyID || ma.CertificateProfile != mb.CertificateProfile {
 		return false
 	}
 	if (ma.ExpiresAt == nil) != (mb.ExpiresAt == nil) {
@@ -124,7 +136,7 @@ func EqualRRsetMeta(a, b *RRsetMeta) bool {
 	if ma.ExpiresAt != nil && !ma.ExpiresAt.Equal(*mb.ExpiresAt) {
 		return false
 	}
-	return slices.Equal(ma.Weights, mb.Weights)
+	return slices.Equal(ma.Weights, mb.Weights) && slices.Equal(ma.CertificateExtraSANs, mb.CertificateExtraSANs)
 }
 
 // compactMetaJSON validates and compacts raw RRset metadata JSON (preserving unknown fields
@@ -151,6 +163,9 @@ func mergeRRsetMetaJSON(existing string, m RRsetMeta) (json.RawMessage, error) {
 	if len(clean.Weights) == 0 {
 		clean.Weights = nil
 	}
+	if len(clean.CertificateExtraSANs) == 0 {
+		clean.CertificateExtraSANs = nil
+	}
 	if existing == "" || existing == "{}" {
 		return EncodeRRsetMeta(clean), nil
 	}
@@ -161,7 +176,8 @@ func mergeRRsetMetaJSON(existing string, m RRsetMeta) (json.RawMessage, error) {
 	hasUnknown := false
 	for k := range obj {
 		switch k {
-		case "disabled", "comment", "expires_at", "auto_hints", "weights", "override_groups":
+		case "disabled", "comment", "expires_at", "auto_hints", "weights", "override_groups",
+			"auto_certificate", "certificate_key_id", "certificate_profile", "certificate_extra_sans":
 		default:
 			hasUnknown = true
 		}
@@ -210,6 +226,38 @@ func mergeRRsetMetaJSON(existing string, m RRsetMeta) (json.RawMessage, error) {
 		obj["override_groups"] = json.RawMessage("true")
 	} else {
 		delete(obj, "override_groups")
+	}
+	if clean.AutoCertificate {
+		obj["auto_certificate"] = json.RawMessage("true")
+	} else {
+		delete(obj, "auto_certificate")
+	}
+	if clean.CertificateKeyID != "" {
+		b, err := json.Marshal(clean.CertificateKeyID)
+		if err != nil {
+			return nil, err
+		}
+		obj["certificate_key_id"] = b
+	} else {
+		delete(obj, "certificate_key_id")
+	}
+	if clean.CertificateProfile != "" {
+		b, err := json.Marshal(clean.CertificateProfile)
+		if err != nil {
+			return nil, err
+		}
+		obj["certificate_profile"] = b
+	} else {
+		delete(obj, "certificate_profile")
+	}
+	if len(clean.CertificateExtraSANs) > 0 {
+		b, err := json.Marshal(clean.CertificateExtraSANs)
+		if err != nil {
+			return nil, err
+		}
+		obj["certificate_extra_sans"] = b
+	} else {
+		delete(obj, "certificate_extra_sans")
 	}
 	if len(obj) == 0 {
 		return nil, nil
@@ -452,6 +500,9 @@ func cloneRRsetMeta(m RRsetMeta) RRsetMeta {
 	}
 	if len(m.Weights) > 0 {
 		m.Weights = slices.Clone(m.Weights)
+	}
+	if len(m.CertificateExtraSANs) > 0 {
+		m.CertificateExtraSANs = slices.Clone(m.CertificateExtraSANs)
 	}
 	return m
 }

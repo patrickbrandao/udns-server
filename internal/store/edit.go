@@ -381,7 +381,7 @@ func (e *editor) changes(items []EditItem) ([]Change, error) {
 				}
 			}
 		}
-		if c.Created.Zone, err = created(kinds[key.Kind].zone, key.zoneKey()); err != nil {
+		if c.Created.Zone, err = created(key.hasZoneOwner(), key.zoneKey()); err != nil {
 			return nil, err
 		}
 		if c.Created.Account, err = created(kinds[key.Kind].account, key.accountKey()); err != nil {
@@ -577,7 +577,7 @@ func judge(a *applier, changes []preparedChange, problems []foundProblem) (warni
 		name := c.Key
 		name.Type = 0
 		b.byName[name] = append(b.byName[name], c)
-		if kinds[c.Key.Kind].zone {
+		if c.Key.hasZoneOwner() {
 			b.editedZones[c.Key.Zone.Lower()] = true
 		}
 	}

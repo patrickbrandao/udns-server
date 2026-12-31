@@ -1366,7 +1366,7 @@ func validSnapshotCreations(k Key, version Version, c Creations) bool {
 	if version.IsZero() {
 		return c.Zone.IsZero() && c.Account.IsZero() && c.Group.IsZero()
 	}
-	if fields.zone {
+	if k.hasZoneOwner() {
 		if c.Zone.IsZero() || version.Less(c.Zone) {
 			return false
 		}

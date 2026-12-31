@@ -241,7 +241,11 @@ func (s *Store) listItems(t *txn, q Query) ([]Item, error) {
 	} else {
 		where.and("i.value IS NOT NULL")
 		if fields.zone {
-			where.and(zoneExists)
+			if fields.optionalZone {
+				where.and("(i.zone = x'' OR " + zoneExists + ")")
+			} else {
+				where.and(zoneExists)
+			}
 		}
 		if fields.account {
 			where.and(accountExists)
@@ -649,7 +653,7 @@ func (o *overriding) voidsOf(owner Key) ([]voiding, error) {
 // For items in a named view, it also includes the default zone's voids so that deleting
 // or recreating the default zone is reflected in HistoryChange.Overridden.
 func (o *overriding) ofOwners(k Key) (zone, account, group []voiding, err error) {
-	if kinds[k.Kind].zone {
+	if k.hasZoneOwner() {
 		if zone, err = o.voidsOf(k.zoneKey()); err != nil {
 			return nil, nil, nil, err
 		}

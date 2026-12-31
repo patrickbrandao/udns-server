@@ -1577,3 +1577,304 @@ func TestRetentionMasterKeyTmpProtection(t *testing.T) {
 		t.Fatalf("Purge did not remove truncated pre-commit master.key.tmp: rep=%+v exists=%v", rep, exists(t, tmpPath))
 	}
 }
+
+func TestRetentionCertificatesValidationBounds(t *testing.T) {
+	srv := newServer(t)
+	s := srv.Store
+	ctx := t.Context()
+
+	invalid := []time.Duration{
+		-time.Second,
+		-90 * 24 * time.Hour,
+		89 * 24 * time.Hour,
+		MinRetentionCertificates - time.Second,
+		MaxRetentionCertificates + time.Second,
+		31 * 365 * 24 * time.Hour,
+	}
+	for _, d := range invalid {
+		if _, err := s.Purge(ctx, RetentionOptions{Certificates: d}); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("Purge(Certificates=%v) err = %v, want ErrInvalidInput", d, err)
+		}
+	}
+	valid := []time.Duration{0, MinRetentionCertificates, DefaultRetentionCertificates, MaxRetentionCertificates}
+	for _, d := range valid {
+		if _, err := s.Purge(ctx, RetentionOptions{Certificates: d}); err != nil {
+			t.Errorf("Purge(Certificates=%v) unexpected err = %v", d, err)
+		}
+	}
+}
+
+func TestRetentionCertificatesDefault5yAndBounds90d30y(t *testing.T) {
+	srv := newServer(t)
+	s := srv.Store
+	ctx := t.Context()
+	z := name(testZone)
+	srv.commit(t, newZone(testZone)...)
+
+	t0 := srv.clock.UTC()
+	rep90 := t0.Add(10 * 24 * time.Hour)       // replaced at T0+10d
+	rep5y := t0.Add(200 * 24 * time.Hour)      // replaced at T0+200d
+	rep30y := t0.Add(6 * 365 * 24 * time.Hour) // replaced at T0+6y
+	expActive := t0.Add(90 * 24 * time.Hour)
+
+	mk, _ := ManagedKeyEditItem(z, "default", ManagedKeyData{
+		Algorithm: "ecdsa-p384", CurrentVersion: 4,
+	}, Version{})
+	// Key v1: retired at T0+10d, referenced by cert v1 (replaced at T0+200d!) -> MUST be protected until cert v1 is purged!
+	mkv1, _ := ManagedKeyVersionEditItem(z, "default", 1, ManagedKeyVersionData{
+		Algorithm: "ecdsa-p384", Status: ManagedKeyStatusRetired, ReplacedAt: &rep90,
+	}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("k1")}, Version{})
+	// Key v2: retired at T0+10d, unreferenced by any certificate -> purged as soon as retention elapses after T0+10d!
+	mkv2, _ := ManagedKeyVersionEditItem(z, "default", 2, ManagedKeyVersionData{
+		Algorithm: "ecdsa-p384", Status: ManagedKeyStatusRetired, ReplacedAt: &rep90,
+	}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("k2")}, Version{})
+	// Key v3: compromised at T0+6y, referenced by cert v2 (replaced at T0+6y).
+	mkv3, _ := ManagedKeyVersionEditItem(z, "default", 3, ManagedKeyVersionData{
+		Algorithm: "ecdsa-p384", Status: ManagedKeyStatusCompromised, CompromisedAt: &rep30y,
+	}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("k3")}, Version{})
+	// Key v4: official active current_version -> NEVER purged even after 50y!
+	mkv4, _ := ManagedKeyVersionEditItem(z, "default", 4, ManagedKeyVersionData{
+		Algorithm: "ecdsa-p384", Status: ManagedKeyStatusActive,
+	}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("k4")}, Version{})
+	// Key v5: staged next version (> current_version) -> NEVER purged even after 50y!
+	mkv5, _ := ManagedKeyVersionEditItem(z, "default", 5, ManagedKeyVersionData{
+		Algorithm: "ecdsa-p384", Status: ManagedKeyStatusStaged,
+	}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("k5")}, Version{})
+
+	// Global key v1 retired at T0+10d, referenced by active record cert -> NEVER purged while active cert references it!
+	mkGlobal, _ := ManagedKeyEditItem(dns.Name{}, "global-k", ManagedKeyData{
+		Algorithm: "ml-dsa-65", CurrentVersion: 2,
+	}, Version{})
+	mkvGlobal1, _ := ManagedKeyVersionEditItem(dns.Name{}, "global-k", 1, ManagedKeyVersionData{
+		Algorithm: "ml-dsa-65", Status: ManagedKeyStatusRetired, ReplacedAt: &rep90,
+	}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("gk1")}, Version{})
+	mkvGlobal2, _ := ManagedKeyVersionEditItem(dns.Name{}, "global-k", 2, ManagedKeyVersionData{
+		Algorithm: "ml-dsa-65", Status: ManagedKeyStatusActive,
+	}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("gk2")}, Version{})
+
+	zcDef, _ := ZoneCertificateEditItem(z, DefaultZoneCertID, ZoneCertificateData{
+		Scope: ZoneCertScopeZone, Mode: ZoneCertModeACME, Enabled: true,
+		KeyID: "default", KeyVersion: 4, Status: ZoneCertStatusActive, CurrentVersion: 3,
+	}, Version{})
+	// Cert v1: replaced at T0+200d, references zone key default:1.
+	zcv1, _ := ZoneCertificateVersionEditItem(z, DefaultZoneCertID, 1, ZoneCertificateVersionData{
+		Mode: ZoneCertModeACME, KeyID: "default", KeyVersion: 1, CertPEM: "C1", ReplacedAt: &rep5y,
+	}, Version{})
+	// Cert v2: revoked at T0+6y, references zone key default:3.
+	zcv2, _ := ZoneCertificateVersionEditItem(z, DefaultZoneCertID, 2, ZoneCertificateVersionData{
+		Mode: ZoneCertModeACME, KeyID: "default", KeyVersion: 3, CertPEM: "C2", RevokedAt: &rep30y, RevocationReason: "superseded",
+	}, Version{})
+	// Cert v3: official active current_version -> NEVER purged even after 50y (even if NotAfter is in the past)!
+	zcv3, _ := ZoneCertificateVersionEditItem(z, DefaultZoneCertID, 3, ZoneCertificateVersionData{
+		Mode: ZoneCertModeACME, KeyID: "default", KeyVersion: 4, CertPEM: "C3", NotAfter: &expActive,
+	}, Version{})
+
+	// Record cert referencing global-k:1 as its official active version -> protects global-k:1 forever!
+	zcRec, _ := ZoneCertificateEditItem(z, "mail."+testZone[:len(testZone)-1], ZoneCertificateData{
+		Scope: ZoneCertScopeRecord, Mode: ZoneCertModeManual, Enabled: true,
+		KeyID: "global-k", KeyIsGlobal: true, KeyVersion: 1, Status: ZoneCertStatusActive, CurrentVersion: 1,
+	}, Version{})
+	zcvRec1, _ := ZoneCertificateVersionEditItem(z, "mail."+testZone[:len(testZone)-1], 1, ZoneCertificateVersionData{
+		Mode: ZoneCertModeManual, KeyID: "global-k", KeyIsGlobal: true, KeyVersion: 1, CertPEM: "REC1", NotAfter: &expActive,
+	}, Version{})
+
+	srv.commit(t, mk, mkv1, mkv2, mkv3, mkv4, mkv5, mkGlobal, mkvGlobal1, mkvGlobal2, zcDef, zcv1, zcv2, zcv3, zcRec, zcvRec1)
+	receivedBefore, err := s.Received(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 1: With 90d retention at T0+101d:
+	// - mkv2 (replaced T0+10d, unreferenced) IS purged (91d > 90d);
+	// - mkv1 (replaced T0+10d, BUT referenced by zcv1 which was replaced at T0+200d!) MUST NOT be purged!
+	// - mkvGlobal1 (replaced T0+10d, BUT referenced by active zcvRec1) MUST NOT be purged!
+	srv.clock = t0.Add(101 * 24 * time.Hour)
+	rep, err := s.Purge(ctx, RetentionOptions{Certificates: MinRetentionCertificates})
+	if err != nil {
+		t.Fatalf("Purge(90d): %v", err)
+	}
+	if rep.CertificateVersions != 0 || rep.ManagedKeyVersions != 1 || rep.Total() < 1 {
+		t.Fatalf("Purge(90d) unexpected counts: %+v", rep)
+	}
+	if _, err := s.GetManagedKeyVersion(ctx, z, "default", 2); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unreferenced mkv2 should be purged: err=%v", err)
+	}
+	if _, err := s.GetManagedKeyVersion(ctx, z, "default", 1); err != nil {
+		t.Fatalf("mkv1 referenced by zcv1 must be preserved: %v", err)
+	}
+	if _, err := s.GetManagedKeyVersion(ctx, dns.Name{}, "global-k", 1); err != nil {
+		t.Fatalf("mkvGlobal1 referenced by active record cert must be preserved: %v", err)
+	}
+
+	// Step 2: Default 5y retention.
+	// At T0 + 200d + 5y - 1d: zcv1 is 1 day shy of 5y -> nothing purged.
+	srv.clock = rep5y.Add(DefaultRetentionCertificates - 24*time.Hour)
+	rep, err = s.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("Purge(5y-1d): %v", err)
+	}
+	if rep.CertificateVersions != 0 || rep.ManagedKeyVersions != 0 {
+		t.Fatalf("Purge(5y-1d) should not purge zcv1/mkv1 yet: %+v", rep)
+	}
+
+	// At T0 + 200d + 5y + 1d: zcv1 expires and is purged in Phase 1, freeing mkv1 to be purged in Phase 2 of the SAME run!
+	srv.clock = rep5y.Add(DefaultRetentionCertificates + 24*time.Hour)
+	rep, err = s.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("Purge(5y+1d): %v", err)
+	}
+	if rep.CertificateVersions != 1 || rep.ManagedKeyVersions != 1 {
+		t.Fatalf("Purge(5y+1d) expected 1 cert + 1 key purged, got %+v", rep)
+	}
+	if _, err := s.GetZoneCertificateVersion(ctx, z, DefaultZoneCertID, 1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("zcv1 should be purged after 5y: err=%v", err)
+	}
+	if _, err := s.GetManagedKeyVersion(ctx, z, "default", 1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("mkv1 should be purged once zcv1 is gone: err=%v", err)
+	}
+
+	// Step 3: Max 30y retention.
+	// At T0 + 6y + 30y - 1d: zcv2 (revoked at T0+6y) and mkv3 are still preserved.
+	srv.clock = rep30y.Add(MaxRetentionCertificates - 24*time.Hour)
+	rep, err = s.Purge(ctx, RetentionOptions{Certificates: MaxRetentionCertificates})
+	if err != nil {
+		t.Fatalf("Purge(30y-1d): %v", err)
+	}
+	if rep.CertificateVersions != 0 || rep.ManagedKeyVersions != 0 {
+		t.Fatalf("Purge(30y-1d) purged zcv2/mkv3 prematurely: %+v", rep)
+	}
+
+	// At T0 + 6y + 30y + 1d (and even +50y): zcv2 and mkv3 are purged,
+	// while official active zcv3, zcvRec1, mkv4, staged mkv5, global mkvGlobal1 (referenced), and global mkvGlobal2 (official) SURVIVE!
+	srv.clock = rep30y.Add(MaxRetentionCertificates + 24*time.Hour)
+	rep, err = s.Purge(ctx, RetentionOptions{Certificates: MaxRetentionCertificates})
+	if err != nil {
+		t.Fatalf("Purge(30y+1d): %v", err)
+	}
+	if rep.CertificateVersions != 1 || rep.ManagedKeyVersions != 1 {
+		t.Fatalf("Purge(30y+1d) expected 1 cert + 1 key purged, got %+v", rep)
+	}
+	if _, err := s.GetZoneCertificateVersion(ctx, z, DefaultZoneCertID, 3); err != nil {
+		t.Fatalf("official active zcv3 must NEVER be purged: %v", err)
+	}
+	if _, err := s.GetZoneCertificateVersion(ctx, z, "mail."+testZone[:len(testZone)-1], 1); err != nil {
+		t.Fatalf("official active zcvRec1 must NEVER be purged: %v", err)
+	}
+	if _, err := s.GetManagedKeyVersion(ctx, z, "default", 4); err != nil {
+		t.Fatalf("official active mkv4 must NEVER be purged: %v", err)
+	}
+	if _, err := s.GetManagedKeyVersion(ctx, z, "default", 5); err != nil {
+		t.Fatalf("staged mkv5 must NEVER be purged: %v", err)
+	}
+	if _, err := s.GetManagedKeyVersion(ctx, dns.Name{}, "global-k", 1); err != nil {
+		t.Fatalf("referenced global mkvGlobal1 must NEVER be purged: %v", err)
+	}
+	if _, err := s.GetManagedKeyVersion(ctx, dns.Name{}, "global-k", 2); err != nil {
+		t.Fatalf("official active global mkvGlobal2 must NEVER be purged: %v", err)
+	}
+
+	// Strictly local purge: origin received sequence must NOT have advanced (no sync batches created).
+	receivedAfter, err := s.Received(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if receivedAfter[s.ServerID()] != receivedBefore[s.ServerID()] {
+		t.Fatalf("local certificate retention unexpectedly generated sync batches: %d -> %d",
+			receivedBefore[s.ServerID()], receivedAfter[s.ServerID()])
+	}
+}
+
+func TestRetentionCertificatesEdgeCasesAndProtectedBatches(t *testing.T) {
+	srv := newServer(t)
+	s := srv.Store
+	ctx := t.Context()
+	z := name(testZone)
+	srv.commit(t, newZone(testZone)...)
+
+	t0 := srv.clock.UTC()
+	futureExp := t0.Add(365 * 24 * time.Hour)
+	pastExp := t0.Add(10 * 24 * time.Hour)
+
+	// Explicit KeyZone helper branch.
+	if got := resolveCertKeyZoneBytes(nameKey(z), false, testZone); got != string(nameKey(z)) {
+		t.Fatalf("resolveCertKeyZoneBytes explicit zone mismatch: %x", got)
+	}
+
+	// Certificate versions covering NotAfter future (not eligible), NotAfter expired, and fallback rowVer.Time,
+	// plus an unreferenced retired key with fallback rowVer.Time and a ProtectedBatches pin.
+	mk, _ := ManagedKeyEditItem(z, "edge-key", ManagedKeyData{Algorithm: "ecdsa-p384", CurrentVersion: 3}, Version{})
+	mkv1, _ := ManagedKeyVersionEditItem(z, "edge-key", 1, ManagedKeyVersionData{
+		Algorithm: "ecdsa-p384", Status: ManagedKeyStatusRetired,
+	}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("ek1")}, Version{})
+	mkv2, _ := ManagedKeyVersionEditItem(z, "edge-key", 2, ManagedKeyVersionData{
+		Algorithm: "ecdsa-p384", Status: ManagedKeyStatusRetired,
+	}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("ek2")}, Version{})
+	mkv3, _ := ManagedKeyVersionEditItem(z, "edge-key", 3, ManagedKeyVersionData{
+		Algorithm: "ecdsa-p384", Status: ManagedKeyStatusActive,
+	}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("ek3")}, Version{})
+
+	zc, _ := ZoneCertificateEditItem(z, "edge-cert", ZoneCertificateData{
+		Scope: ZoneCertScopeRecord, Mode: ZoneCertModeManual, Enabled: true, CurrentVersion: 4, KeyID: "edge-key", KeyVersion: 3,
+	}, Version{})
+	// v1: NotAfter still in future at T0+120d -> NOT eligible yet.
+	zcv1, _ := ZoneCertificateVersionEditItem(z, "edge-cert", 1, ZoneCertificateVersionData{
+		Mode: ZoneCertModeManual, NotAfter: &futureExp,
+	}, Version{})
+	// v2: NotAfter at T0+10d -> expired and older than 90d at T0+120d -> eligible!
+	zcv2, _ := ZoneCertificateVersionEditItem(z, "edge-cert", 2, ZoneCertificateVersionData{
+		Mode: ZoneCertModeManual, NotAfter: &pastExp,
+	}, Version{})
+	// v3: no ReplacedAt/RevokedAt/NotAfter -> falls back to rowVer.Time (T0) -> eligible at T0+120d unless protected!
+	zcv3, _ := ZoneCertificateVersionEditItem(z, "edge-cert", 3, ZoneCertificateVersionData{
+		Mode: ZoneCertModeManual,
+	}, Version{})
+	// v4: official current version.
+	zcv4, _ := ZoneCertificateVersionEditItem(z, "edge-cert", 4, ZoneCertificateVersionData{
+		Mode: ZoneCertModeManual, KeyID: "edge-key", KeyVersion: 3,
+	}, Version{})
+
+	res1 := srv.commit(t, mk, mkv1, mkv3, zc, zcv1, zcv2, zcv4)
+	_ = res1
+	resProtected := srv.commit(t, mkv2, zcv3)
+
+	// At T0+120d with 90d retention and resProtected pinned in ProtectedBatches:
+	// - zcv2 and mkv1 are purged;
+	// - zcv1 (future NotAfter), zcv3 (protected), mkv2 (protected), zcv4/mkv3 (official) stay!
+	srv.clock = t0.Add(120 * 24 * time.Hour)
+	rep, err := s.Purge(ctx, RetentionOptions{
+		Certificates:     MinRetentionCertificates,
+		ProtectedBatches: map[Version]struct{}{resProtected.Version: {}},
+	})
+	if err != nil {
+		t.Fatalf("Purge(edge protected): %v", err)
+	}
+	if rep.CertificateVersions != 1 || rep.ManagedKeyVersions != 1 {
+		t.Fatalf("Purge(edge protected) = %+v, want 1 cert + 1 key", rep)
+	}
+	if _, err := s.GetZoneCertificateVersion(ctx, z, "edge-cert", 1); err != nil {
+		t.Fatalf("zcv1 with future NotAfter must stay: %v", err)
+	}
+	if _, err := s.GetZoneCertificateVersion(ctx, z, "edge-cert", 3); err != nil {
+		t.Fatalf("protected zcv3 must stay: %v", err)
+	}
+	if _, err := s.GetManagedKeyVersion(ctx, z, "edge-key", 2); err != nil {
+		t.Fatalf("protected mkv2 must stay: %v", err)
+	}
+
+	// Unpin ProtectedBatches and run again -> zcv3 and mkv2 are now purged.
+	rep, err = s.Purge(ctx, RetentionOptions{Certificates: MinRetentionCertificates})
+	if err != nil {
+		t.Fatalf("Purge(edge unpinned): %v", err)
+	}
+	if rep.CertificateVersions != 1 || rep.ManagedKeyVersions != 1 {
+		t.Fatalf("Purge(edge unpinned) = %+v, want 1 cert + 1 key", rep)
+	}
+
+	// Direct unit checks on cutoff helpers for uncovered non-eligible fallback branch.
+	if _, ok := certVersionCutoffRef(ZoneCertificateVersionData{}, Version{}, false, false, t0); ok {
+		t.Error("expected non-superseded non-orphan cert without timestamps to be ineligible")
+	}
+	if _, ok := keyVersionCutoffRef(ManagedKeyVersionData{}, Version{}, false, false); ok {
+		t.Error("expected non-superseded non-orphan key without timestamps to be ineligible")
+	}
+}

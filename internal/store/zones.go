@@ -923,7 +923,7 @@ func (r *renewal) publishedKeys(changed []Key) []Key {
 		seen = make(map[Key]struct{}, len(changed)+len(r.renewed))
 		for _, k := range changed {
 			seen[k] = struct{}{}
-			if kinds[k.Kind].zone {
+			if k.hasZoneOwner() {
 				seen[k.zoneKey()] = struct{}{}
 			}
 		}

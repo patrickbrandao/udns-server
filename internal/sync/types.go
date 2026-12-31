@@ -15,11 +15,11 @@ const (
 
 	// ProtocolVersion is the current synchronization wire protocol version.
 	// Each release speaks ProtocolVersion and PreviousProtocolVersion (specs/008, D-0034).
-	ProtocolVersion = 4
+	ProtocolVersion = 5
 	// PreviousProtocolVersion is the previous minor release wire protocol version.
-	PreviousProtocolVersion = 3
+	PreviousProtocolVersion = 4
 	// MinProtocolVersion is the oldest wire protocol version still negotiated by default,
-	// preserving compatibility with both v0.17.0 (v3) and the v0.15.0 (v2) rolling-upgrade suite.
+	// preserving compatibility with v0.19.x (v4), v0.18.x (v4), v0.17.0 (v3), and the v2 rolling-upgrade suite.
 	MinProtocolVersion = 2
 )
 
@@ -62,6 +62,16 @@ type Status struct {
 	PeersConnected int
 	PendingBatches uint64
 	Warnings       []Warning
+}
+
+// QuorumStatus reports the live cluster quorum state used by multi-master coordinators
+// such as automatic zone certificate issuance (specs/025 §6, D-0010).
+type QuorumStatus struct {
+	SelfID          store.ServerID
+	SelfReady       bool // store.FirstCopyDone()
+	ConnectedSynced int  // remote connected peers that have reported have and are not waiting
+	TotalServers    int  // total active servers in the cluster (including self)
+	HasQuorum       bool // SelfReady && (ConnectedSynced + 1) > TotalServers / 2
 }
 
 // PeerStatus is the live synchronization state of one peer (maps directly to api.SyncPeer).

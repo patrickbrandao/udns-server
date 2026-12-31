@@ -1554,3 +1554,61 @@ func TestProtocolClocksAndExportWithClocks(t *testing.T) {
 		t.Fatalf("ProtocolClocks(2)[self] = %v != snapshot Clocks[self] = %v", cV2Final[self], snapRes.Clocks[self])
 	}
 }
+
+func TestMultitenancyF23CertCapabilitiesAndTenantQuotaJSONRoundTrip(t *testing.T) {
+	ctx := t.Context()
+	s := openTestStore(t)
+	z := name("tenant-certs.example.")
+	mustCommitZone(t, s, "tenant-certs.example.")
+	mustCommitAccount(t, s, "ops")
+
+	// Commit KindScopedPermission with F23 certificate capabilities and KindTenant with max_zone_certificates.
+	spKey := ScopedPermissionKey(z, "ops")
+	tkKey := TenantKey("acme-tls")
+	spPayload := json.RawMessage(`{"role":"zone_admin","views_mode":"all","capabilities":{"manage_dnssec":true,"manage_certificates":true,"download_certificates":true}}`)
+	tkPayload := json.RawMessage(`{"name":"Acme TLS","quotas":{"max_zones":10,"max_zone_certificates":25}}`)
+
+	if _, err := s.Commit(ctx, Edit{
+		Author: "admin", Source: SourceAPI,
+		Items: []EditItem{
+			{Key: spKey, Value: Value{Data: spPayload}},
+			{Key: tkKey, Value: Value{Data: tkPayload}},
+		},
+	}); err != nil {
+		t.Fatalf("commit F23 multitenancy payloads: %v", err)
+	}
+
+	gotSP, err := s.Item(ctx, spKey)
+	if err != nil {
+		t.Fatalf("read KindScopedPermission: %v", err)
+	}
+	var spObj struct {
+		Capabilities struct {
+			ManageCertificates   bool `json:"manage_certificates"`
+			DownloadCertificates bool `json:"download_certificates"`
+		} `json:"capabilities"`
+	}
+	if err := json.Unmarshal(gotSP.Value.Data, &spObj); err != nil {
+		t.Fatal(err)
+	}
+	if !spObj.Capabilities.ManageCertificates || !spObj.Capabilities.DownloadCertificates {
+		t.Fatalf("F23 scoped permission capabilities lost: %s", gotSP.Value.Data)
+	}
+
+	gotTK, err := s.Item(ctx, tkKey)
+	if err != nil {
+		t.Fatalf("read KindTenant: %v", err)
+	}
+	var tkObj struct {
+		Quotas struct {
+			MaxZones            int `json:"max_zones"`
+			MaxZoneCertificates int `json:"max_zone_certificates"`
+		} `json:"quotas"`
+	}
+	if err := json.Unmarshal(gotTK.Value.Data, &tkObj); err != nil {
+		t.Fatal(err)
+	}
+	if tkObj.Quotas.MaxZones != 10 || tkObj.Quotas.MaxZoneCertificates != 25 {
+		t.Fatalf("F23 tenant quotas lost: %s", gotTK.Value.Data)
+	}
+}

@@ -18,14 +18,17 @@ import (
 
 // Default retention periods from specs/004.
 const (
-	DefaultRetentionHistory     = 90 * 24 * time.Hour
-	DefaultRetentionACMEHistory = 7 * 24 * time.Hour
-	DefaultRetentionAudit       = 365 * 24 * time.Hour
-	DefaultRetentionAccess      = 365 * 24 * time.Hour
-	DefaultRetentionSyncMin     = 7 * 24 * time.Hour
-	DefaultRetentionProfiles    = 7 * 24 * time.Hour
-	DefaultRetentionTempFiles   = 24 * time.Hour
-	DefaultRetentionIXFRMin     = 24 * time.Hour
+	DefaultRetentionHistory      = 90 * 24 * time.Hour
+	DefaultRetentionACMEHistory  = 7 * 24 * time.Hour
+	DefaultRetentionAudit        = 365 * 24 * time.Hour
+	DefaultRetentionAccess       = 365 * 24 * time.Hour
+	DefaultRetentionSyncMin      = 7 * 24 * time.Hour
+	DefaultRetentionProfiles     = 7 * 24 * time.Hour
+	DefaultRetentionTempFiles    = 24 * time.Hour
+	DefaultRetentionIXFRMin      = 24 * time.Hour
+	DefaultRetentionCertificates = 5 * 365 * 24 * time.Hour  // 5y (specs/004, specs/025 §7)
+	MinRetentionCertificates     = 90 * 24 * time.Hour       // 90d (specs/025 §7)
+	MaxRetentionCertificates     = 30 * 365 * 24 * time.Hour // 30y (specs/025 §7)
 
 	// PendingCSRMaxAge is the fixed retention period for unconcluded pending TLS CSR
 	// private keys and metadata in <data_dir>/tls/ (specs/004, specs/020).
@@ -49,14 +52,15 @@ const (
 // Zero durations use the defaults defined in specs/004.
 // Negative durations are rejected with ErrInvalidInput.
 type RetentionOptions struct {
-	History     time.Duration
-	ACMEHistory time.Duration
-	Audit       time.Duration
-	Access      time.Duration
-	SyncMin     time.Duration
-	Profiles    time.Duration
-	TempFiles   time.Duration
-	IXFRMin     time.Duration
+	History      time.Duration
+	ACMEHistory  time.Duration
+	Audit        time.Duration
+	Access       time.Duration
+	SyncMin      time.Duration
+	Profiles     time.Duration
+	TempFiles    time.Duration
+	IXFRMin      time.Duration
+	Certificates time.Duration
 
 	// PeerConfirmed maps each active peer ServerID (listed in KindServer, excluding this server)
 	// to the highest batch sequence that peer has confirmed per origin ServerID
@@ -90,6 +94,7 @@ func (o RetentionOptions) withDefaults() (RetentionOptions, error) {
 		{"profiles", &o.Profiles, DefaultRetentionProfiles},
 		{"temp_files", &o.TempFiles, DefaultRetentionTempFiles},
 		{"ixfr_min", &o.IXFRMin, DefaultRetentionIXFRMin},
+		{"certificates", &o.Certificates, DefaultRetentionCertificates},
 	}
 	for _, c := range checks {
 		if *c.ptr < 0 {
@@ -98,6 +103,9 @@ func (o RetentionOptions) withDefaults() (RetentionOptions, error) {
 		if *c.ptr == 0 {
 			*c.ptr = c.def
 		}
+	}
+	if o.Certificates < MinRetentionCertificates || o.Certificates > MaxRetentionCertificates {
+		return RetentionOptions{}, fmt.Errorf("retention.certificates must be between 90d and 30y: %w", ErrInvalidInput)
 	}
 	if o.AccessMaxRows < 0 {
 		return RetentionOptions{}, fmt.Errorf("retention.access_max_rows must not be negative: %w", ErrInvalidInput)
@@ -110,27 +118,31 @@ func (o RetentionOptions) withDefaults() (RetentionOptions, error) {
 
 // RetentionReport summarizes everything deleted by one local execution of Store.Purge (specs/004).
 type RetentionReport struct {
-	RanAt              time.Time
-	Duration           time.Duration
-	HistoryBatches     int64
-	DroppedRRsets      int64
-	ACMEHistoryChanges int64
-	AuditEntries       int64
-	AccessEntries      int64
-	SyncBatches        int64
-	Tombstones         int64
-	Reserves           int64
-	IXFRDiffs          int64
-	Profiles           int64
-	TempFiles          int64
-	PendingCSRFiles    int64
+	RanAt               time.Time
+	Duration            time.Duration
+	HistoryBatches      int64
+	DroppedRRsets       int64
+	ACMEHistoryChanges  int64
+	AuditEntries        int64
+	AccessEntries       int64
+	SyncBatches         int64
+	Tombstones          int64
+	Reserves            int64
+	IXFRDiffs           int64
+	CertificateVersions int64
+	ManagedKeyVersions  int64
+	Profiles            int64
+	TempFiles           int64
+	PendingCSRFiles     int64
 }
 
 // Total returns the total number of database rows and files deleted by the purge.
 func (r RetentionReport) Total() int64 {
 	return r.HistoryBatches + r.DroppedRRsets + r.ACMEHistoryChanges +
 		r.AuditEntries + r.AccessEntries + r.SyncBatches +
-		r.Tombstones + r.Reserves + r.IXFRDiffs + r.Profiles + r.TempFiles + r.PendingCSRFiles
+		r.Tombstones + r.Reserves + r.IXFRDiffs +
+		r.CertificateVersions + r.ManagedKeyVersions +
+		r.Profiles + r.TempFiles + r.PendingCSRFiles
 }
 
 type batchMeta struct {
@@ -612,8 +624,374 @@ func (s *Store) purgeDatabase(ctx context.Context, now time.Time, cfg RetentionO
 		report.IXFRDiffs = n
 	}
 
+	// 7b. Local retention of historical zone certificate versions and managed key versions (specs/004, specs/025 §7).
+	// Strictly local: never generates sync batches, never deletes active official current_version,
+	// staged versions, or any managed key version still referenced by any remaining certificate version.
+	if err := s.purgeCertificateHistory(ctx, now, cfg, st, report); err != nil {
+		return err
+	}
+
 	// 8. Reclaim bounded freelist pages when incremental auto-vacuum is enabled (harmless no-op on auto_vacuum=NONE).
 	return s.incrementalVacuum(ctx, incrementalVacuumPages)
+}
+
+type certParentKey struct {
+	zone string
+	id   string
+}
+
+type managedKeyVerRef struct {
+	zone    string
+	keyID   string
+	version uint64
+}
+
+type certVersionPurgeCandidate struct {
+	zone    []byte
+	id      string
+	certID  string
+	certVer uint64
+	version Version
+}
+
+type keyVersionPurgeCandidate struct {
+	zone    []byte
+	id      string
+	keyID   string
+	keyVer  uint64
+	version Version
+}
+
+func resolveCertKeyZoneBytes(certZone []byte, keyIsGlobal bool, keyZone string) string {
+	if keyIsGlobal {
+		return ""
+	}
+	if keyZone != "" {
+		if n, err := dns.ParseName(keyZone); err == nil {
+			return string(nameKey(n))
+		}
+	}
+	return string(certZone)
+}
+
+func certVersionCutoffRef(data ZoneCertificateVersionData, rowVer Version, superseded, orphan bool, now time.Time) (time.Time, bool) {
+	if data.ReplacedAt != nil {
+		return data.ReplacedAt.UTC(), true
+	}
+	if data.RevokedAt != nil {
+		return data.RevokedAt.UTC(), true
+	}
+	if data.NotAfter != nil {
+		na := data.NotAfter.UTC()
+		if !na.After(now) {
+			return na, true
+		}
+		return time.Time{}, false
+	}
+	if superseded || orphan {
+		return time.UnixMilli(int64(rowVer.Time)).UTC(), true //nolint:gosec // G115: Version.Time <= maxVersionTime (48-bit)
+	}
+	return time.Time{}, false
+}
+
+func keyVersionCutoffRef(data ManagedKeyVersionData, rowVer Version, superseded, orphan bool) (time.Time, bool) {
+	if data.ReplacedAt != nil {
+		return data.ReplacedAt.UTC(), true
+	}
+	if data.CompromisedAt != nil {
+		return data.CompromisedAt.UTC(), true
+	}
+	if data.Status == ManagedKeyStatusRetired || data.Status == ManagedKeyStatusCompromised || superseded || orphan {
+		return time.UnixMilli(int64(rowVer.Time)).UTC(), true //nolint:gosec // G115: Version.Time <= maxVersionTime (48-bit)
+	}
+	return time.Time{}, false
+}
+
+func loadCertCurrentVersions(t *txn) (map[certParentKey]uint64, error) {
+	out := map[certParentKey]uint64{}
+	err := t.each(
+		"SELECT zone, id, value FROM item WHERE kind = ? AND view = '' AND account = '' AND value IS NOT NULL",
+		[]any{string(KindZoneCertificate)},
+		func(scan func(...any) error) error {
+			var zone, raw []byte
+			var id string
+			if err := scan(&zone, &id, &raw); err != nil {
+				return dbError("scan zone-cert for retention", err)
+			}
+			if data, perr := ParseZoneCertificateData(raw); perr == nil {
+				out[certParentKey{zone: string(zone), id: id}] = data.CurrentVersion
+			}
+			return nil
+		},
+	)
+	return out, err
+}
+
+func loadManagedKeyCurrentVersions(t *txn) (map[certParentKey]uint64, error) {
+	out := map[certParentKey]uint64{}
+	err := t.each(
+		"SELECT zone, id, value FROM item WHERE kind = ? AND view = '' AND account = '' AND value IS NOT NULL",
+		[]any{string(KindManagedKey)},
+		func(scan func(...any) error) error {
+			var zone, raw []byte
+			var id string
+			if err := scan(&zone, &id, &raw); err != nil {
+				return dbError("scan managed-key for retention", err)
+			}
+			if data, perr := ParseManagedKeyData(raw); perr == nil {
+				out[certParentKey{zone: string(zone), id: id}] = data.CurrentVersion
+			}
+			return nil
+		},
+	)
+	return out, err
+}
+
+func loadReferencedManagedKeyVersions(t *txn) (map[managedKeyVerRef]struct{}, error) {
+	refs := map[managedKeyVerRef]struct{}{}
+	if err := t.each(
+		"SELECT zone, value FROM item WHERE kind = ? AND view = '' AND account = '' AND value IS NOT NULL",
+		[]any{string(KindZoneCertificateVersion)},
+		func(scan func(...any) error) error {
+			var zone, raw []byte
+			if err := scan(&zone, &raw); err != nil {
+				return dbError("scan zone-cert-version refs for retention", err)
+			}
+			if data, perr := ParseZoneCertificateVersionData(raw); perr == nil && data.KeyID != "" && data.KeyVersion > 0 {
+				keyZone := resolveCertKeyZoneBytes(zone, data.KeyIsGlobal, data.KeyZone)
+				refs[managedKeyVerRef{zone: keyZone, keyID: data.KeyID, version: data.KeyVersion}] = struct{}{}
+			}
+			return nil
+		},
+	); err != nil {
+		return nil, err
+	}
+	if err := t.each(
+		"SELECT zone, value FROM item WHERE kind = ? AND view = '' AND account = '' AND value IS NOT NULL",
+		[]any{string(KindZoneCertificate)},
+		func(scan func(...any) error) error {
+			var zone, raw []byte
+			if err := scan(&zone, &raw); err != nil {
+				return dbError("scan zone-cert refs for retention", err)
+			}
+			if data, perr := ParseZoneCertificateData(raw); perr == nil && data.KeyID != "" && data.KeyVersion > 0 {
+				keyZone := resolveCertKeyZoneBytes(zone, data.KeyIsGlobal, data.KeyZone)
+				refs[managedKeyVerRef{zone: keyZone, keyID: data.KeyID, version: data.KeyVersion}] = struct{}{}
+			}
+			return nil
+		},
+	); err != nil {
+		return nil, err
+	}
+	return refs, nil
+}
+
+func (s *Store) purgeCertificateHistory(
+	ctx context.Context,
+	now time.Time,
+	cfg RetentionOptions,
+	st *syncPurgeState,
+	report *RetentionReport,
+) error {
+	certCutoff := now.Add(-cfg.Certificates)
+
+	// Phase 1: Purge expired/retired non-official KindZoneCertificateVersion rows locally.
+	var certCandidates []certVersionPurgeCandidate
+	if err := s.view(ctx, func(t *txn) error {
+		certCurrent, err := loadCertCurrentVersions(t)
+		if err != nil {
+			return err
+		}
+		return t.each(
+			"SELECT zone, id, version, value FROM item WHERE kind = ? AND view = '' AND account = '' AND value IS NOT NULL",
+			[]any{string(KindZoneCertificateVersion)},
+			func(scan func(...any) error) error {
+				var zone, raw []byte
+				var id string
+				var ver Version
+				if err := scan(&zone, &id, &ver, &raw); err != nil {
+					return dbError("scan zone-cert-version for retention", err)
+				}
+				if st.isProtected(ver) {
+					return nil
+				}
+				certID, certVer, ok := ParseVersionedID(id, ValidZoneCertID)
+				if !ok {
+					return nil
+				}
+				cur, hasCert := certCurrent[certParentKey{zone: string(zone), id: certID}]
+				// Never purge the official active version or any higher staged/pending version.
+				if hasCert && certVer >= cur {
+					return nil
+				}
+				data, perr := ParseZoneCertificateVersionData(raw)
+				if perr != nil {
+					return nil //nolint:nilerr // skip corrupt JSON row during retention scan
+				}
+				refTime, eligible := certVersionCutoffRef(data, ver, hasCert && certVer < cur, !hasCert, now)
+				if !eligible || refTime.After(certCutoff) {
+					return nil
+				}
+				certCandidates = append(certCandidates, certVersionPurgeCandidate{
+					zone:    cloneBlob(zone),
+					id:      id,
+					certID:  certID,
+					certVer: certVer,
+					version: ver,
+				})
+				return nil
+			},
+		)
+	}); err != nil {
+		return err
+	}
+
+	for start := 0; start < len(certCandidates); start += purgeChunkSize {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		chunk := certCandidates[start:min(start+purgeChunkSize, len(certCandidates))]
+		var chunkDeleted int64
+		if err := s.update(ctx, func(t *txn) error {
+			if err := st.refreshPeersAndProtected(t); err != nil {
+				return err
+			}
+			certCurrent, err := loadCertCurrentVersions(t)
+			if err != nil {
+				return err
+			}
+			for _, c := range chunk {
+				if st.isProtected(c.version) {
+					continue
+				}
+				if cur, hasCert := certCurrent[certParentKey{zone: string(c.zone), id: c.certID}]; hasCert && c.certVer >= cur {
+					continue
+				}
+				n, err := execRowsAffected(t,
+					"DELETE FROM item WHERE kind = ? AND zone = ? AND view = '' AND account = '' AND id = ? AND value IS NOT NULL AND version = ?",
+					string(KindZoneCertificateVersion), c.zone, c.id, c.version.bytes(),
+				)
+				if err != nil {
+					return err
+				}
+				chunkDeleted += n
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		report.CertificateVersions += chunkDeleted
+	}
+
+	// Phase 2: Purge retired/compromised non-official KindManagedKeyVersion rows locally
+	// ONLY when older than retention.certificates AND no remaining certificate (active or historical)
+	// references that (zone, key_id, key_version).
+	var keyCandidates []keyVersionPurgeCandidate
+	if err := s.view(ctx, func(t *txn) error {
+		keyCurrent, err := loadManagedKeyCurrentVersions(t)
+		if err != nil {
+			return err
+		}
+		refs, err := loadReferencedManagedKeyVersions(t)
+		if err != nil {
+			return err
+		}
+		return t.each(
+			"SELECT zone, id, version, value FROM item WHERE kind = ? AND view = '' AND account = '' AND value IS NOT NULL AND private_missing = 0",
+			[]any{string(KindManagedKeyVersion)},
+			func(scan func(...any) error) error {
+				var zone, raw []byte
+				var id string
+				var ver Version
+				if err := scan(&zone, &id, &ver, &raw); err != nil {
+					return dbError("scan managed-key-version for retention", err)
+				}
+				if st.isProtected(ver) {
+					return nil
+				}
+				keyID, keyVer, ok := ParseVersionedID(id, ValidManagedKeyID)
+				if !ok {
+					return nil
+				}
+				zoneStr := string(zone)
+				cur, hasKey := keyCurrent[certParentKey{zone: zoneStr, id: keyID}]
+				// Never purge the official active version or any higher staged version.
+				if hasKey && keyVer >= cur {
+					return nil
+				}
+				if _, used := refs[managedKeyVerRef{zone: zoneStr, keyID: keyID, version: keyVer}]; used {
+					return nil
+				}
+				data, perr := ParseManagedKeyVersionData(raw)
+				if perr != nil {
+					return nil //nolint:nilerr // skip corrupt JSON row during retention scan
+				}
+				if data.Status == ManagedKeyStatusStaged || data.Status == ManagedKeyStatusActive {
+					return nil
+				}
+				refTime, eligible := keyVersionCutoffRef(data, ver, hasKey && keyVer < cur, !hasKey)
+				if !eligible || refTime.After(certCutoff) {
+					return nil
+				}
+				keyCandidates = append(keyCandidates, keyVersionPurgeCandidate{
+					zone:    cloneBlob(zone),
+					id:      id,
+					keyID:   keyID,
+					keyVer:  keyVer,
+					version: ver,
+				})
+				return nil
+			},
+		)
+	}); err != nil {
+		return err
+	}
+
+	for start := 0; start < len(keyCandidates); start += purgeChunkSize {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		chunk := keyCandidates[start:min(start+purgeChunkSize, len(keyCandidates))]
+		var chunkDeleted int64
+		if err := s.update(ctx, func(t *txn) error {
+			if err := st.refreshPeersAndProtected(t); err != nil {
+				return err
+			}
+			keyCurrent, err := loadManagedKeyCurrentVersions(t)
+			if err != nil {
+				return err
+			}
+			refs, err := loadReferencedManagedKeyVersions(t)
+			if err != nil {
+				return err
+			}
+			for _, c := range chunk {
+				if st.isProtected(c.version) {
+					continue
+				}
+				zoneStr := string(c.zone)
+				if cur, hasKey := keyCurrent[certParentKey{zone: zoneStr, id: c.keyID}]; hasKey && c.keyVer >= cur {
+					continue
+				}
+				if _, used := refs[managedKeyVerRef{zone: zoneStr, keyID: c.keyID, version: c.keyVer}]; used {
+					continue
+				}
+				n, err := execRowsAffected(t,
+					"DELETE FROM item WHERE kind = ? AND zone = ? AND view = '' AND account = '' AND id = ? AND value IS NOT NULL AND private_missing = 0 AND version = ?",
+					string(KindManagedKeyVersion), c.zone, c.id, c.version.bytes(),
+				)
+				if err != nil {
+					return err
+				}
+				chunkDeleted += n
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		report.ManagedKeyVersions += chunkDeleted
+	}
+	return nil
 }
 
 func (s *Store) purgeRRsetTombstonesChunked(

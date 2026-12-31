@@ -21,27 +21,32 @@ type Kind string
 
 // Kinds of items, with the fields of Key that identify each one.
 const (
-	KindZone             Kind = "zone"              // Zone, View
-	KindRRset            Kind = "rrset"             // Zone, View, Name, Type
-	KindDNSSECKey        Kind = "dnssec-key"        // Zone, View, ID
-	KindDNSSEC           Kind = "dnssec"            // Zone, View, ID: what is wanted of DNSSEC in the zone; see Store.ChangeDNSSEC
-	KindTSIGKey          Kind = "tsig-key"          // Zone, View, Account (who created it), ID
-	KindPermission       Kind = "permission"        // Zone, View, Account
-	KindScopedPermission Kind = "scoped-permission" // Zone, Account (views live inside JSON payload; View == "", specs/022)
-	KindAccount          Kind = "account"           // Account
-	KindToken            Kind = "token"             // Account, ID
-	KindServer           Kind = "server"            // ID
-	KindRecordGroup      Kind = "record-group"      // ID (group name, specs/021)
-	KindGroupRRset       Kind = "group-rrset"       // ID (group name), Name (relative owner), Type (specs/021)
-	KindGroupPermission  Kind = "group-permission"  // Account, ID (group name, specs/022)
-	KindTenant           Kind = "tenant"            // ID (tenant slug, specs/022)
-	KindTenantMember     Kind = "tenant-member"     // Account, ID (tenant slug, specs/022)
-	KindGenerateRule     Kind = "generate-rule"     // Zone, View, ID (specs/023, D-0072)
+	KindZone                   Kind = "zone"                // Zone, View
+	KindRRset                  Kind = "rrset"               // Zone, View, Name, Type
+	KindDNSSECKey              Kind = "dnssec-key"          // Zone, View, ID
+	KindDNSSEC                 Kind = "dnssec"              // Zone, View, ID: what is wanted of DNSSEC in the zone; see Store.ChangeDNSSEC
+	KindTSIGKey                Kind = "tsig-key"            // Zone, View, Account (who created it), ID
+	KindPermission             Kind = "permission"          // Zone, View, Account
+	KindScopedPermission       Kind = "scoped-permission"   // Zone, Account (views live inside JSON payload; View == "", specs/022)
+	KindAccount                Kind = "account"             // Account
+	KindToken                  Kind = "token"               // Account, ID
+	KindServer                 Kind = "server"              // ID
+	KindRecordGroup            Kind = "record-group"        // ID (group name, specs/021)
+	KindGroupRRset             Kind = "group-rrset"         // ID (group name), Name (relative owner), Type (specs/021)
+	KindGroupPermission        Kind = "group-permission"    // Account, ID (group name, specs/022)
+	KindTenant                 Kind = "tenant"              // ID (tenant slug, specs/022)
+	KindTenantMember           Kind = "tenant-member"       // Account, ID (tenant slug, specs/022)
+	KindGenerateRule           Kind = "generate-rule"       // Zone, View, ID (specs/023, D-0072)
+	KindManagedKey             Kind = "managed-key"         // Zone (optional; empty for global), ID = key_id (specs/025, D-0074)
+	KindManagedKeyVersion      Kind = "managed-key-version" // Zone (optional; empty for global), ID = key_id:version, private (specs/025, D-0074)
+	KindZoneCertificate        Kind = "zone-cert"           // Zone, ID = cert_id (specs/025, D-0074)
+	KindZoneCertificateVersion Kind = "zone-cert-version"   // Zone, ID = cert_id:version (specs/025, D-0074)
+	KindZoneCertAccount        Kind = "zone-cert-account"   // ID = profile_name, private (specs/025, D-0074)
 )
 
 // kindFields says which fields of Key a kind has, and what else is particular to it.
 type kindFields struct {
-	zone, account, id, group bool
+	zone, optionalZone, account, id, group bool
 	// owner: other items belong to it, and deleting it deletes them.
 	owner bool
 	// content: it changes what the zone answers, and so its serial.
@@ -54,28 +59,35 @@ type kindFields struct {
 }
 
 var kinds = map[Kind]kindFields{
-	KindZone:             {zone: true, owner: true, content: true},
-	KindRRset:            {zone: true, content: true},
-	KindDNSSECKey:        {zone: true, id: true, content: true, private: true},
-	KindDNSSEC:           {zone: true, id: true, content: true},
-	KindTSIGKey:          {zone: true, account: true, id: true, private: true},
-	KindPermission:       {zone: true, account: true},
-	KindScopedPermission: {zone: true, account: true},
-	KindAccount:          {account: true, owner: true, private: true},
-	KindToken:            {account: true, id: true, private: true},
-	KindServer:           {id: true},
-	KindRecordGroup:      {id: true, group: true, owner: true, groupContent: true},
-	KindGroupRRset:       {id: true, group: true, groupContent: true},
-	KindGroupPermission:  {account: true, id: true, group: true},
-	KindTenant:           {id: true},
-	KindTenantMember:     {account: true, id: true},
-	KindGenerateRule:     {zone: true, id: true, content: true},
+	KindZone:                   {zone: true, owner: true, content: true},
+	KindRRset:                  {zone: true, content: true},
+	KindDNSSECKey:              {zone: true, id: true, content: true, private: true},
+	KindDNSSEC:                 {zone: true, id: true, content: true},
+	KindTSIGKey:                {zone: true, account: true, id: true, private: true},
+	KindPermission:             {zone: true, account: true},
+	KindScopedPermission:       {zone: true, account: true},
+	KindAccount:                {account: true, owner: true, private: true},
+	KindToken:                  {account: true, id: true, private: true},
+	KindServer:                 {id: true},
+	KindRecordGroup:            {id: true, group: true, owner: true, groupContent: true},
+	KindGroupRRset:             {id: true, group: true, groupContent: true},
+	KindGroupPermission:        {account: true, id: true, group: true},
+	KindTenant:                 {id: true},
+	KindTenantMember:           {account: true, id: true},
+	KindGenerateRule:           {zone: true, id: true, content: true},
+	KindManagedKey:             {zone: true, optionalZone: true, id: true},
+	KindManagedKeyVersion:      {zone: true, optionalZone: true, id: true, private: true},
+	KindZoneCertificate:        {zone: true, id: true},
+	KindZoneCertificateVersion: {zone: true, id: true},
+	KindZoneCertAccount:        {id: true, private: true},
 }
 
 // KindMinProtocolVersion returns the minimum P2P synchronization wire protocol version
-// required to receive and apply items of kind k (specs/008, specs/022, specs/023, D-0034, D-0070, D-0072).
+// required to receive and apply items of kind k (specs/008, specs/022, specs/023, specs/025, D-0034, D-0070, D-0072, D-0074).
 func KindMinProtocolVersion(k Kind) int {
 	switch k {
+	case KindManagedKey, KindManagedKeyVersion, KindZoneCertificate, KindZoneCertificateVersion, KindZoneCertAccount:
+		return 5
 	case KindGenerateRule:
 		return 4
 	case KindScopedPermission, KindGroupPermission, KindTenant, KindTenantMember:
@@ -172,6 +184,102 @@ func GenerateRuleKey(zone dns.Name, view, id string) Key {
 	return Key{Kind: KindGenerateRule, Zone: zone.Lower(), View: view, ID: id}
 }
 
+// ValidManagedKeyID reports whether s matches ^[a-z0-9][a-z0-9_-]{0,62}$ (specs/025 §2).
+func ValidManagedKeyID(s string) bool {
+	return ValidTenantSlug(s)
+}
+
+// ValidZoneCertProfileName reports whether s matches ^[a-z0-9][a-z0-9_-]{0,62}$ (specs/025 §5).
+func ValidZoneCertProfileName(s string) bool {
+	return ValidTenantSlug(s)
+}
+
+// ValidZoneCertID reports whether s matches ^[a-z0-9][a-z0-9_.-]{0,127}$ (specs/025 §3).
+func ValidZoneCertID(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	c0 := s[0]
+	if (c0 < 'a' || c0 > 'z') && (c0 < '0' || c0 > '9') {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// FormatVersionedID returns "<base>:<version>" for versioned key/certificate item IDs.
+func FormatVersionedID(base string, version uint64) string {
+	return fmt.Sprintf("%s:%d", base, version)
+}
+
+// ParseVersionedID parses "<base>:<version>" where validBase(base) is true and version is a
+// canonical positive decimal integer (>= 1, without leading zeros).
+func ParseVersionedID(id string, validBase func(string) bool) (base string, version uint64, ok bool) {
+	colon := strings.IndexByte(id, ':')
+	if colon <= 0 || colon == len(id)-1 {
+		return "", 0, false
+	}
+	base = id[:colon]
+	verStr := id[colon+1:]
+	if validBase == nil || !validBase(base) {
+		return "", 0, false
+	}
+	if len(verStr) == 0 || len(verStr) > 20 || verStr[0] < '1' || verStr[0] > '9' {
+		return "", 0, false
+	}
+	var v uint64
+	for i := 0; i < len(verStr); i++ {
+		c := verStr[i]
+		if c < '0' || c > '9' {
+			return "", 0, false
+		}
+		d := uint64(c - '0')
+		if v > (math.MaxUint64-d)/10 {
+			return "", 0, false
+		}
+		v = v*10 + d
+	}
+	return base, v, true
+}
+
+// ManagedKeyKey returns the key of an identified private key (specs/025 §2, D-0074).
+// Pass dns.Name{} for global/tenant-scoped keys not owned by a specific zone.
+func ManagedKeyKey(zone dns.Name, keyID string) Key {
+	return Key{Kind: KindManagedKey, Zone: zone.Lower(), ID: keyID}
+}
+
+// ManagedKeyVersionKey returns the key of one numbered version of an identified private key
+// (specs/025 §2, D-0074). Pass dns.Name{} for global keys.
+func ManagedKeyVersionKey(zone dns.Name, keyID string, version uint64) Key {
+	return Key{Kind: KindManagedKeyVersion, Zone: zone.Lower(), ID: FormatVersionedID(keyID, version)}
+}
+
+// ZoneCertificateKey returns the key of a zone or per-record certificate (specs/025 §3, D-0074).
+func ZoneCertificateKey(zone dns.Name, certID string) Key {
+	return Key{Kind: KindZoneCertificate, Zone: zone.Lower(), ID: certID}
+}
+
+// ZoneCertificateVersionKey returns the key of one numbered certificate version (specs/025 §6, D-0074).
+func ZoneCertificateVersionKey(zone dns.Name, certID string, version uint64) Key {
+	return Key{Kind: KindZoneCertificateVersion, Zone: zone.Lower(), ID: FormatVersionedID(certID, version)}
+}
+
+// ZoneCertAccountKey returns the key of a shared ACME account for profile (specs/025 §5, D-0074).
+func ZoneCertAccountKey(profile string) Key {
+	return Key{Kind: KindZoneCertAccount, ID: profile}
+}
+
+// hasZoneOwner reports whether k belongs to a specific zone owner (false for global optional-zone items).
+func (k Key) hasZoneOwner() bool {
+	f := kinds[k.Kind]
+	return f.zone && (!f.optionalZone || !k.Zone.IsRoot())
+}
+
 // String describes the item, for messages.
 func (k Key) String() string {
 	parts := []string{string(k.Kind)}
@@ -183,7 +291,11 @@ func (k Key) String() string {
 		parts = append(parts, dns.FormatGroupOwner(k.Name), k.Type.String(), "of group")
 	}
 	if f.zone {
-		parts = append(parts, k.Zone.String())
+		if f.optionalZone && k.Zone.IsRoot() {
+			parts = append(parts, "global")
+		} else {
+			parts = append(parts, k.Zone.String())
+		}
 	}
 	if k.View != "" {
 		parts = append(parts, "view", k.View)
@@ -212,7 +324,7 @@ func (k Key) owners() []Key {
 		return nil
 	}
 	var out []Key
-	if f.zone {
+	if k.hasZoneOwner() {
 		out = append(out, k.zoneKey())
 	}
 	if f.account {
@@ -263,6 +375,11 @@ func (k Key) check() (field string, err error) {
 		return "", ErrKeyFields
 	case k.Kind == KindScopedPermission && k.View != "":
 		return "view", ErrKeyFields
+	case (k.Kind == KindManagedKey || k.Kind == KindManagedKeyVersion ||
+		k.Kind == KindZoneCertificate || k.Kind == KindZoneCertificateVersion) && k.View != "":
+		return "view", ErrKeyFields
+	case (k.Kind == KindZoneCertificate || k.Kind == KindZoneCertificateVersion) && k.Zone.IsRoot():
+		return "zone", ErrKeyFields
 	case k.View != "" && !ValidViewName(k.View):
 		return "view", ErrText
 	case f.account && !plainText(k.Account):
@@ -271,7 +388,26 @@ func (k Key) check() (field string, err error) {
 		return "id", dns.ErrGroupName
 	case (k.Kind == KindTenant || k.Kind == KindTenantMember) && !ValidTenantSlug(k.ID):
 		return "id", ErrText
-	case f.id && !f.group && k.Kind != KindTenant && k.Kind != KindTenantMember && !idPattern.MatchString(k.ID):
+	case k.Kind == KindManagedKey && !ValidManagedKeyID(k.ID):
+		return "id", ErrText
+	case k.Kind == KindManagedKeyVersion:
+		if _, _, ok := ParseVersionedID(k.ID, ValidManagedKeyID); !ok {
+			return "id", ErrText
+		}
+		return "", nil
+	case k.Kind == KindZoneCertificate && !ValidZoneCertID(k.ID):
+		return "id", ErrText
+	case k.Kind == KindZoneCertificateVersion:
+		if _, _, ok := ParseVersionedID(k.ID, ValidZoneCertID); !ok {
+			return "id", ErrText
+		}
+		return "", nil
+	case k.Kind == KindZoneCertAccount && !ValidZoneCertProfileName(k.ID):
+		return "id", ErrText
+	case f.id && !f.group && k.Kind != KindTenant && k.Kind != KindTenantMember &&
+		k.Kind != KindManagedKey && k.Kind != KindManagedKeyVersion &&
+		k.Kind != KindZoneCertificate && k.Kind != KindZoneCertificateVersion &&
+		k.Kind != KindZoneCertAccount && !idPattern.MatchString(k.ID):
 		return "id", ErrText
 	case k.Kind == KindRRset:
 		if !k.Name.IsSubdomainOf(k.Zone) {

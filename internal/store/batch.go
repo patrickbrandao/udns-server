@@ -313,7 +313,7 @@ func (c Creations) valid(k Key, op Op, version Version, ops map[Key]Op) bool {
 			return !created.IsZero() && created.Less(version)
 		}
 	}
-	return one(kinds[k.Kind].zone, c.Zone, k.zoneKey()) &&
+	return one(k.hasZoneOwner(), c.Zone, k.zoneKey()) &&
 		one(kinds[k.Kind].account, c.Account, k.accountKey()) &&
 		one(kinds[k.Kind].group, c.Group, k.groupKey())
 }

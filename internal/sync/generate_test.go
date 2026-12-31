@@ -26,8 +26,8 @@ func TestGenerateRollingUpgradeV3ToV4AntiHOLAndConvergence(t *testing.T) {
 		name:        "node-b-v17",
 		dir:         nodeBDir,
 		peers:       []string{nodeA.engine.Addr()},
-		protocolMin: MinProtocolVersion,      // 2
-		protocolMax: PreviousProtocolVersion, // 3 (simulating v0.17.0)
+		protocolMin: MinProtocolVersion, // 2
+		protocolMax: 3,                  // simulating v0.17.0
 		software:    "0.17.0-test",
 	})
 	waitAllSynchronized(t, 10*time.Second, nodeA, nodeB)
@@ -233,7 +233,7 @@ func TestGeneratePrunedV4SnapshotForV3JoiningPeerAndUpgrade(t *testing.T) {
 		clock:       clk,
 		peers:       []string{nodeA.engine.Addr()},
 		protocolMin: MinProtocolVersion,
-		protocolMax: PreviousProtocolVersion, // 3
+		protocolMax: 3, // simulating v0.17.0
 		software:    "0.17.0-test",
 	})
 	waitFor(t, 10*time.Second, "nodeC (v3) completes filtered snapshot and nodeA emits WarningIncompatibleVersion", func() bool {
