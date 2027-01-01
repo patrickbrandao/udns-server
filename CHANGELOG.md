@@ -5,7 +5,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
-## [0.20.0] - 2026-12-31
+## [0.20.0] - 2027-01-01
 
 ### Added
 
@@ -73,6 +73,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   and OpenSSL interop, `udns-server cert pull` + `304` + `--reload-cmd`, RBAC/self-service isolation, and zero secret
   leaks across logs and metrics; extended `make mcp` to `73` tools and `make sync` to `v5 ↔ v4` rolling upgrade
   (tasks `167`, `171`).
+
+### Performance & Security Hardening (Post-F23 4-Front Independent Audit)
+
+- **Lock-free default zone certificate summary index (`internal/store`, `internal/api`):**
+  added `(*Store).DefaultZoneCertSummary(zone)` backed by an atomic sparse copy-on-write map outside `zoneCopies`
+  (`0 allocs/op`, `0` SQLite turns, `nil` when empty), reducing `GET /api/v1/zones?limit=50` median latency by 19×
+  (`38.0 ms → 2.0 ms`, `make load` `zones500-1g-mixed` `api_read_ratio=61.98 <= 65.00`) while keeping DNS hot-path
+  memory completely untouched (tasks `177`, `178`).
+- **4-front blind independent audit remediation (`4/4` fronts clean — `0` Critical / `0` High / `0` Medium):**
+  guarded `Revoke`/`RollAccountKey`/`reconcile` for disabled/manual certificates, enforced RFC 10073 `ECPrivateKey`
+  without `publicKey [1]`, multi-SAN `DeferredRetryError` handling and `"pending"` phase resumption, `_<hash>._acme-challenge.<domain>.`
+  `dns-account-01` format, cross-origin ARI anti-SSRF hardening, protocol-aware `v5` election & `v4` replication wait,
+  inactive-to-active `max_zone_certificates` quota checks, `cert_id` `403`/`404` anti-oracle alignment, `.udns-etag`
+  persistence strictly after `--reload-cmd`, `useListPagination`/`PaginationBar` on F23 Web tables, and dual-mode
+  `D-0074` default + hardened verification in `make keys` (tasks `172`–`180`).
 
 ## [0.19.1] - 2026-12-30
 

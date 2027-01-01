@@ -3,9 +3,11 @@
 Open source, authoritative-only DNS server in a single Go binary. Every server is independent, accepts changes and
 keeps a synchronized copy of all zones.
 
-> **Status:** `0.19.1` (phases F1–F22 of the [plan](specs/PLAN.md) complete, post-F22 4-front security audit clean). Multi-master synchronization, multi-algorithm
-> DNSSEC (including on-the-fly RFC 4470 Minimally Covering NSEC for dynamic zones), full private key management
-> (DNSSEC, TSIG, managed TLS/CSR/ACME, and atomic `master.key` rotation), O(1) dynamic `$GENERATE` forward ↔ reverse
+> **Status:** `0.20.0` (phases F1–F23 of the [plan](specs/PLAN.md) complete, post-F23 4-front security audit clean). Multi-master synchronization, multi-algorithm
+> DNSSEC (including on-the-fly RFC 4470 Minimally Covering NSEC for dynamic zones), automatic zone and per-record TLS
+> certificates (ACME `dns-01`/`dns-account-01`/`dns-persist-01`, ARI RFC 9773, internal iterative delegation/CAA probe,
+> and `udns-server cert pull`), full classical and Post-Quantum (PQC: ML-DSA, SLH-DSA, ML-KEM, X-Wing, Composite
+> ML-DSA) private key vault alongside DNSSEC/TSIG/TLS/`master.key` management, O(1) dynamic `$GENERATE` forward ↔ reverse
 > synthesis, ACME DNS-01, self-ACME HTTPS, source-IP/GeoIP/ECS views, Weighted Round Robin, reusable Record Groups,
 > multi-tenancy and granular per-zone/view/group permissions, DoT/DoH (HTTP/1.1, HTTP/2, HTTP/3)/DoQ, Primary/Secondary
 > zone transfers (AXFR/IXFR/NOTIFY/XoT/XoQ) and Catalog Zones, edge DNS firewall, universal zone import/export, advanced
@@ -42,6 +44,7 @@ keeps a synchronized copy of all zones.
   and HTTP DDNS
 - [Multi-server synchronization](docs/sync.md): full-mesh multi-master replication over TLS 1.3 with shared-secret authentication, hybrid logical clock ordering, zero-downtime secret rotation and rolling upgrades
 - [ACME DNS-01 and DNS UPDATE](docs/acme.md): automated `_acme-challenge` updates via scoped API tokens and RFC 2136 DNS UPDATE with TSIG
+- [Zone & record TLS certificates and PQC key vault](docs/zone-certificates.md): multi-provider ACME `dns-01`/`dns-account-01`/`dns-persist-01` (EAB, ACME Profiles, ARI RFC 9773, internal iterative delegation resolver and RFC 8659 CAA evaluator), manual upload, versioned 5-year history (`90d`–`30y`), classical + PQC asymmetric suite (ML-DSA RFC 9881, SLH-DSA RFC 9909, ML-KEM RFC 9935, X-Wing, Composite ML-DSA RFC 10073, JWS RFC 9964, RSA 2048–16384, ECDSA, Brainpool, Ed25519/Ed448, X25519/X448), P2P `v5 ↔ v4` cluster election/sync, configurable download policy, and `udns-server cert pull`
 - Server HTTPS/DoT/DoQ certificates by PEM file (auto-reloaded) or built-in ACME (HTTP-01 and TLS-ALPN-01)
 - [HTTP API](docs/api.md) (OpenAPI 3.1 contract with numbered/`All` pagination, lazy `/tree*` domain navigation, global
   RE2 `/search/records`, and optional Unix domain socket), embedded [web interface](docs/web-interface.md) (virtualized
