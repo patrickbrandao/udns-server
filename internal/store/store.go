@@ -97,7 +97,12 @@ type Store struct {
 
 	// copies has the zones in memory. Only who holds the writing connection changes it.
 	copies atomic.Pointer[zoneCopies]
-	signer Signer // may be nil; only who holds the writing connection uses it
+	// defaultCertSummaries caches only the two scalar UI flags (DNS01Enabled, Status) for
+	// live zones that have a default certificate (id == DefaultZoneCertID). It lives outside
+	// zoneCopies so the DNS hot path stays untouched and stays nil (0 bytes) when unused.
+	// Only who holds the writing connection changes it.
+	defaultCertSummaries atomic.Pointer[map[string]DefaultZoneCertSummary]
+	signer               Signer // may be nil; only who holds the writing connection uses it
 
 	subscriptionsMu sync.Mutex
 	subscriptions   map[*Subscription]struct{}

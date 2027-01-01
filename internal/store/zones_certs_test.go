@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1161,4 +1163,416 @@ func TestZoneCertsVoidOnRecreatePostPurgeCreateAndSnapshotFloor(t *testing.T) {
 	}
 	assertZoneF23Gone(t, dstRec.Store, z, "dstRec after voidLocalUnderFloor (recreated zone)")
 	assertGlobalIntact(t, dstRec.Store, "dstRec after voidLocalUnderFloor (recreated zone)")
+}
+
+func TestDefaultZoneCertSummaryLifecycle(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	s, err := Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if s != nil {
+			_ = s.Close()
+		}
+	}()
+
+	z := name("summary.example.")
+	zUpper := name("SUMMARY.EXAMPLE.")
+
+	// 1. Empty store: returns (zero, false) and keeps internal map nil (0 bytes RAM).
+	if got, ok := s.DefaultZoneCertSummary(z); ok || got != (DefaultZoneCertSummary{}) {
+		t.Fatalf("empty store: DefaultZoneCertSummary = (%+v, %v), want (zero, false)", got, ok)
+	}
+	if ptr := s.defaultCertSummaries.Load(); ptr != nil {
+		t.Fatalf("empty store: defaultCertSummaries ptr = %p, want nil", ptr)
+	}
+
+	// 2. Creating a zone and committing normal DNS RRsets keeps map nil (zero hot-path overhead).
+	if _, err := s.Commit(ctx, Edit{Author: "test", Source: SourceAPI, Items: newZone("summary.example.")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Commit(ctx, Edit{
+		Author: "test", Source: SourceAPI,
+		Items: []EditItem{rr("summary.example.", "www", dns.TypeA, "192.0.2.10")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := s.DefaultZoneCertSummary(z); ok || got != (DefaultZoneCertSummary{}) {
+		t.Fatalf("zone without cert: DefaultZoneCertSummary = (%+v, %v), want (zero, false)", got, ok)
+	}
+	if ptr := s.defaultCertSummaries.Load(); ptr != nil {
+		t.Fatalf("zone without cert: defaultCertSummaries ptr = %p, want nil", ptr)
+	}
+
+	// 3. Preview (dry-run) must never mutate the in-memory summary index.
+	zcActive, err := ZoneCertificateEditItem(z, DefaultZoneCertID, ZoneCertificateData{
+		Scope:   ZoneCertScopeZone,
+		Mode:    ZoneCertModeACME,
+		Enabled: true,
+		Status:  ZoneCertStatusActive,
+	}, Version{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Preview(ctx, Edit{Author: "test", Source: SourceAPI, Items: []EditItem{zcActive}}); err != nil {
+		t.Fatal(err)
+	}
+	if ptr := s.defaultCertSummaries.Load(); ptr != nil {
+		t.Fatalf("after Preview: defaultCertSummaries ptr = %p, want nil", ptr)
+	}
+
+	// 4. Record-scoped certificate (id != "default") must not populate DefaultZoneCertSummary.
+	zcRecord, err := ZoneCertificateEditItem(z, "rec-www", ZoneCertificateData{
+		Scope:      ZoneCertScopeRecord,
+		RecordName: "www.summary.example.",
+		Mode:       ZoneCertModeACME,
+		Enabled:    true,
+		Status:     ZoneCertStatusActive,
+	}, Version{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Commit(ctx, Edit{Author: "test", Source: SourceAPI, Items: []EditItem{zcRecord}}); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := s.DefaultZoneCertSummary(z); ok || got != (DefaultZoneCertSummary{}) {
+		t.Fatalf("record-scoped cert: DefaultZoneCertSummary = (%+v, %v), want (zero, false)", got, ok)
+	}
+	if ptr := s.defaultCertSummaries.Load(); ptr != nil {
+		t.Fatalf("record-scoped cert only: defaultCertSummaries ptr = %p, want nil", ptr)
+	}
+
+	// 5. Commit default cert: enabled=true, mode=acme, status=active -> DNS01Enabled=true, Status=active.
+	r1, err := s.Commit(ctx, Edit{Author: "test", Source: SourceAPI, Items: []EditItem{zcActive}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := DefaultZoneCertSummary{DNS01Enabled: true, Status: ZoneCertStatusActive}
+	if got, ok := s.DefaultZoneCertSummary(z); !ok || got != want {
+		t.Fatalf("after default commit: DefaultZoneCertSummary = (%+v, %v), want (%+v, true)", got, ok, want)
+	}
+	if got, ok := s.DefaultZoneCertSummary(zUpper); !ok || got != want {
+		t.Fatalf("mixed-case lookup: DefaultZoneCertSummary = (%+v, %v), want (%+v, true)", got, ok, want)
+	}
+	if !raceEnabled {
+		allocs := testing.AllocsPerRun(100, func() {
+			if got, ok := s.DefaultZoneCertSummary(z); !ok || got != want {
+				t.Fatalf("unexpected lookup result: (%+v, %v)", got, ok)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("DefaultZoneCertSummary allocated %.2f allocs/op, want 0", allocs)
+		}
+	}
+
+	// 6. Updating non-summary fields only keeps the exact same map pointer (no copy-on-write churn).
+	ptrBefore := s.defaultCertSummaries.Load()
+	zcSameSummary, err := ZoneCertificateEditItem(z, DefaultZoneCertID, ZoneCertificateData{
+		Scope:        ZoneCertScopeZone,
+		Mode:         ZoneCertModeACME,
+		Enabled:      true,
+		Status:       ZoneCertStatusActive,
+		FailureCount: 3,
+		Issuer:       "Let's Encrypt",
+	}, r1.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := s.Commit(ctx, Edit{Author: "test", Source: SourceAPI, Items: []EditItem{zcSameSummary}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ptrAfter := s.defaultCertSummaries.Load(); ptrAfter != ptrBefore {
+		t.Fatalf("non-summary update replaced map pointer: before=%p after=%p", ptrBefore, ptrAfter)
+	}
+
+	// 7. Update default cert: enabled=false, dns01_enabled=true, mode=manual, status=issuing.
+	zcManualDNS01, err := ZoneCertificateEditItem(z, DefaultZoneCertID, ZoneCertificateData{
+		Scope:        ZoneCertScopeZone,
+		Mode:         ZoneCertModeManual,
+		Enabled:      false,
+		DNS01Enabled: true,
+		Status:       ZoneCertStatusIssuing,
+	}, r2.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r3, err := s.Commit(ctx, Edit{Author: "test", Source: SourceAPI, Items: []EditItem{zcManualDNS01}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = DefaultZoneCertSummary{DNS01Enabled: true, Status: ZoneCertStatusIssuing}
+	if got, ok := s.DefaultZoneCertSummary(z); !ok || got != want {
+		t.Fatalf("after dns01_enabled update: DefaultZoneCertSummary = (%+v, %v), want (%+v, true)", got, ok, want)
+	}
+
+	// 8. Manual mode with enabled=true and dns01_enabled=false must yield DNS01Enabled=false.
+	zcManualOnly, err := ZoneCertificateEditItem(z, DefaultZoneCertID, ZoneCertificateData{
+		Scope:        ZoneCertScopeZone,
+		Mode:         ZoneCertModeManual,
+		Enabled:      true,
+		DNS01Enabled: false,
+		Status:       ZoneCertStatusActive,
+	}, r3.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r4, err := s.Commit(ctx, Edit{Author: "test", Source: SourceAPI, Items: []EditItem{zcManualOnly}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = DefaultZoneCertSummary{DNS01Enabled: false, Status: ZoneCertStatusActive}
+	if got, ok := s.DefaultZoneCertSummary(z); !ok || got != want {
+		t.Fatalf("after manual-only update: DefaultZoneCertSummary = (%+v, %v), want (%+v, true)", got, ok, want)
+	}
+
+	// 9. Reopen Store from disk: index is rebuilt accurately on Open.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = nil
+	s, err = Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := s.DefaultZoneCertSummary(z); !ok || got != want {
+		t.Fatalf("after reopen: DefaultZoneCertSummary = (%+v, %v), want (%+v, true)", got, ok, want)
+	}
+
+	// 10. Delete default cert -> returns (zero, false) and map pointer drops back to nil.
+	if _, err := s.Commit(ctx, Edit{
+		Author: "test", Source: SourceAPI,
+		Items: []EditItem{{Key: ZoneCertificateKey(z, DefaultZoneCertID), Base: r4.Version}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := s.DefaultZoneCertSummary(z); ok || got != (DefaultZoneCertSummary{}) {
+		t.Fatalf("after delete: DefaultZoneCertSummary = (%+v, %v), want (zero, false)", got, ok)
+	}
+	if ptr := s.defaultCertSummaries.Load(); ptr != nil {
+		t.Fatalf("after deleting last default cert: defaultCertSummaries ptr = %p, want nil", ptr)
+	}
+
+	// 11. parseDefaultZoneCertSummary edge cases: empty payload and corrupt JSON.
+	if got, ok := parseDefaultZoneCertSummary(nil); !ok || got != (DefaultZoneCertSummary{}) {
+		t.Fatalf("parseDefaultZoneCertSummary(nil) = (%+v, %v), want (zero, true)", got, ok)
+	}
+	if got, ok := parseDefaultZoneCertSummary([]byte("{corrupt")); ok || got != (DefaultZoneCertSummary{}) {
+		t.Fatalf("parseDefaultZoneCertSummary(corrupt) = (%+v, %v), want (zero, false)", got, ok)
+	}
+	// Corrupt value on disk must not break loadZones / Open.
+	mustExec(t, s, "UPDATE item SET value = ? WHERE kind = ? AND zone = ? AND id = ?",
+		[]byte("{corrupt"), string(KindZoneCertificate), nameKey(z), DefaultZoneCertID)
+	if err := s.loadZones(ctx); err != nil {
+		t.Fatalf("loadZones with corrupt zone-cert value failed: %v", err)
+	}
+	if got, ok := s.DefaultZoneCertSummary(z); ok || got != (DefaultZoneCertSummary{}) {
+		t.Fatalf("corrupt value on disk: DefaultZoneCertSummary = (%+v, %v), want (zero, false)", got, ok)
+	}
+	if ptr := s.defaultCertSummaries.Load(); ptr != nil {
+		t.Fatalf("corrupt value on disk: defaultCertSummaries ptr = %p, want nil", ptr)
+	}
+}
+
+func TestDefaultZoneCertSummaryReplicationAndVoid(t *testing.T) {
+	ctx := t.Context()
+	z1 := name("rep1.example.")
+	z2 := name("rep2.example.")
+
+	s1 := newServer(t)
+	s2 := newServer(t)
+	s3 := newServer(t)
+
+	// s1 creates z1 and z2, then adds default certs to both.
+	bZones := s1.commit(t, append(newZone("rep1.example."), newZone("rep2.example.")...)...)
+	zc1, err := ZoneCertificateEditItem(z1, DefaultZoneCertID, ZoneCertificateData{
+		Scope: ZoneCertScopeZone, Mode: ZoneCertModeACME, Enabled: true, Status: ZoneCertStatusActive,
+	}, Version{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zc2, err := ZoneCertificateEditItem(z2, DefaultZoneCertID, ZoneCertificateData{
+		Scope: ZoneCertScopeZone, Mode: ZoneCertModeManual, Enabled: false, DNS01Enabled: true, Status: ZoneCertStatusDisabled,
+	}, Version{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bCerts := s1.after(time.Second).commit(t, zc1, zc2)
+
+	want1 := DefaultZoneCertSummary{DNS01Enabled: true, Status: ZoneCertStatusActive}
+	want2 := DefaultZoneCertSummary{DNS01Enabled: true, Status: ZoneCertStatusDisabled}
+
+	// Replicate both batches to s2 via ApplyBatches.
+	if _, err := s2.ApplyBatches(ctx, []Batch{bZones, bCerts}); err != nil {
+		t.Fatalf("s2 ApplyBatches: %v", err)
+	}
+	if got, ok := s2.DefaultZoneCertSummary(z1); !ok || got != want1 {
+		t.Fatalf("s2 z1 after ApplyBatches = (%+v, %v), want (%+v, true)", got, ok, want1)
+	}
+	if got, ok := s2.DefaultZoneCertSummary(z2); !ok || got != want2 {
+		t.Fatalf("s2 z2 after ApplyBatches = (%+v, %v), want (%+v, true)", got, ok, want2)
+	}
+
+	// Out-of-order Apply on s3: bCerts arrives before bZones.
+	// While zones do not exist yet, summaries must stay absent; once bZones arrives they appear immediately.
+	if _, err := s3.Apply(ctx, bCerts); err != nil {
+		t.Fatalf("s3 out-of-order Apply(bCerts): %v", err)
+	}
+	if got, ok := s3.DefaultZoneCertSummary(z1); ok || got != (DefaultZoneCertSummary{}) {
+		t.Fatalf("s3 z1 before zone creation = (%+v, %v), want (zero, false)", got, ok)
+	}
+	if ptr := s3.defaultCertSummaries.Load(); ptr != nil {
+		t.Fatalf("s3 before zone creation: defaultCertSummaries ptr = %p, want nil", ptr)
+	}
+	if _, err := s3.Apply(ctx, bZones); err != nil {
+		t.Fatalf("s3 out-of-order Apply(bZones): %v", err)
+	}
+	if got, ok := s3.DefaultZoneCertSummary(z1); !ok || got != want1 {
+		t.Fatalf("s3 z1 after zone creation = (%+v, %v), want (%+v, true)", got, ok, want1)
+	}
+	if got, ok := s3.DefaultZoneCertSummary(z2); !ok || got != want2 {
+		t.Fatalf("s3 z2 after zone creation = (%+v, %v), want (%+v, true)", got, ok, want2)
+	}
+
+	// Delete z1 and recreate z1 (OpRecreate) on s1; apply only OpRecreate directly to s2 to exercise applier.void.
+	zi1, _ := s1.ZoneInfo(ZoneKey(z1))
+	s1.after(time.Second).commit(t, EditItem{Key: ZoneKey(z1), Base: zi1.Version})
+	if got, ok := s1.DefaultZoneCertSummary(z1); ok || got != (DefaultZoneCertSummary{}) {
+		t.Fatalf("s1 z1 after OpDelete = (%+v, %v), want (zero, false)", got, ok)
+	}
+	if got, ok := s1.DefaultZoneCertSummary(z2); !ok || got != want2 {
+		t.Fatalf("s1 z2 after z1 OpDelete = (%+v, %v), want (%+v, true)", got, ok, want2)
+	}
+	bRec := s1.after(time.Second).commit(t, newZone("rep1.example.")...)
+	if _, err := s2.Apply(ctx, bRec); err != nil {
+		t.Fatalf("s2 Apply(OpRecreate): %v", err)
+	}
+	if got, ok := s2.DefaultZoneCertSummary(z1); ok || got != (DefaultZoneCertSummary{}) {
+		t.Fatalf("s2 z1 after direct OpRecreate void = (%+v, %v), want (zero, false)", got, ok)
+	}
+	if got, ok := s2.DefaultZoneCertSummary(z2); !ok || got != want2 {
+		t.Fatalf("s2 z2 after z1 OpRecreate void = (%+v, %v), want (%+v, true)", got, ok, want2)
+	}
+
+	// Full snapshot import into a fresh store s4 must populate z2 and omit z1.
+	var snap []SnapshotChunk
+	if err := s1.ExportSnapshot(ctx, func(ch SnapshotChunk) error {
+		snap = append(snap, ch)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s4 := newServer(t)
+	if err := s4.ImportSnapshot(ctx, snap); err != nil {
+		t.Fatalf("s4 ImportSnapshot: %v", err)
+	}
+	if got, ok := s4.DefaultZoneCertSummary(z1); ok || got != (DefaultZoneCertSummary{}) {
+		t.Fatalf("s4 z1 after ImportSnapshot = (%+v, %v), want (zero, false)", got, ok)
+	}
+	if got, ok := s4.DefaultZoneCertSummary(z2); !ok || got != want2 {
+		t.Fatalf("s4 z2 after ImportSnapshot = (%+v, %v), want (%+v, true)", got, ok, want2)
+	}
+
+	// Delete z2 on s1, export snapshot, and import into s2 (voidLocalUnderFloor): s2's index returns to nil.
+	zi2, _ := s1.ZoneInfo(ZoneKey(z2))
+	s1.after(time.Second).commit(t, EditItem{Key: ZoneKey(z2), Base: zi2.Version})
+	if ptr := s1.defaultCertSummaries.Load(); ptr != nil {
+		t.Fatalf("s1 after deleting last zone with cert: defaultCertSummaries ptr = %p, want nil", ptr)
+	}
+	var emptySnap []SnapshotChunk
+	if err := s1.ExportSnapshot(ctx, func(ch SnapshotChunk) error {
+		emptySnap = append(emptySnap, ch)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.ImportSnapshot(ctx, emptySnap); err != nil {
+		t.Fatalf("s2 ImportSnapshot(voidLocalUnderFloor): %v", err)
+	}
+	if got, ok := s2.DefaultZoneCertSummary(z2); ok || got != (DefaultZoneCertSummary{}) {
+		t.Fatalf("s2 z2 after voidLocalUnderFloor snapshot = (%+v, %v), want (zero, false)", got, ok)
+	}
+	if ptr := s2.defaultCertSummaries.Load(); ptr != nil {
+		t.Fatalf("s2 after voidLocalUnderFloor snapshot: defaultCertSummaries ptr = %p, want nil", ptr)
+	}
+}
+
+func TestDefaultZoneCertSummaryConcurrentRace(t *testing.T) {
+	ctx := t.Context()
+	s := newServer(t)
+	z1 := name("race1.example.")
+	z2 := name("race2.example.")
+	s.commit(t, append(newZone("race1.example."), newZone("race2.example.")...)...)
+
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+
+	// Concurrent lock-free readers hammering DefaultZoneCertSummary across both zones.
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				_, _ = s.DefaultZoneCertSummary(z1)
+				_, _ = s.DefaultZoneCertSummary(z2)
+			}
+		}()
+	}
+
+	statuses := []ZoneCertStatus{
+		ZoneCertStatusWaitingDelegation,
+		ZoneCertStatusIssuing,
+		ZoneCertStatusActive,
+		ZoneCertStatusRenewing,
+		ZoneCertStatusDisabled,
+	}
+	var ver1, ver2 Version
+	for i := range 20 {
+		st := statuses[i%len(statuses)]
+		zc1, err := ZoneCertificateEditItem(z1, DefaultZoneCertID, ZoneCertificateData{
+			Scope: ZoneCertScopeZone, Mode: ZoneCertModeACME, Enabled: i%2 == 0, Status: st,
+		}, ver1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res1 := s.after(time.Second).commit(t, zc1)
+		ver1 = res1.Version
+
+		if i%4 == 0 {
+			zc2, err := ZoneCertificateEditItem(z2, DefaultZoneCertID, ZoneCertificateData{
+				Scope: ZoneCertScopeZone, Mode: ZoneCertModeManual, DNS01Enabled: true, Status: ZoneCertStatusActive,
+			}, ver2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ver2 = s.after(time.Second).commit(t, zc2).Version
+		} else if i%4 == 2 && !ver2.IsZero() {
+			ver2 = s.after(time.Second).commit(t, EditItem{Key: ZoneCertificateKey(z2, DefaultZoneCertID), Base: ver2}).Version
+		}
+	}
+
+	stop.Store(true)
+	wg.Wait()
+
+	// Final state must match SQLite GetZoneCertificate exactly.
+	rec1, err := s.GetZoneCertificate(ctx, z1, DefaultZoneCertID)
+	if err != nil {
+		t.Fatalf("final GetZoneCertificate(z1): %v", err)
+	}
+	want1 := DefaultZoneCertSummary{
+		DNS01Enabled: rec1.Data.DNS01Enabled || (rec1.Data.Enabled && rec1.Data.Mode == ZoneCertModeACME),
+		Status:       rec1.Data.Status,
+	}
+	if got1, ok := s.DefaultZoneCertSummary(z1); !ok || got1 != want1 {
+		t.Fatalf("final DefaultZoneCertSummary(z1) = (%+v, %v), want (%+v, true)", got1, ok, want1)
+	}
+	if _, err := s.GetZoneCertificate(ctx, z2, DefaultZoneCertID); err == nil {
+		if _, ok := s.DefaultZoneCertSummary(z2); !ok {
+			t.Fatal("final DefaultZoneCertSummary(z2) = false, want true")
+		}
+	} else if _, ok := s.DefaultZoneCertSummary(z2); ok {
+		t.Fatal("final DefaultZoneCertSummary(z2) = true, want false")
+	}
 }

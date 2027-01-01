@@ -2452,6 +2452,10 @@ func (s *Store) importSnapshotIter(ctx context.Context, iter snapshotIter, backu
 		if err != nil {
 			return err
 		}
+		loadedCertSummaries, err := s.loadDefaultZoneCertSummaries(t)
+		if err != nil {
+			return err
+		}
 		next := &renewal{current: current, zones: loadedZones, groups: loadedGroups, changed: true, groupsChanged: true, rebuild: true}
 		keys := slices.SortedFunc(maps.Keys(loadedZones), compareZones)
 		for _, k := range keys {
@@ -2479,6 +2483,7 @@ func (s *Store) importSnapshotIter(ctx context.Context, iter snapshotIter, backu
 				}
 			}
 			s.firstCopyDone.Store(true)
+			s.storeDefaultZoneCertSummaries(loadedCertSummaries)
 			s.publishAll(next.copies())
 		}
 		return nil

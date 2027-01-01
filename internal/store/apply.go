@@ -151,6 +151,9 @@ func (s *Store) ApplyBatches(ctx context.Context, batches []Batch) ([]Result, er
 			for k := range a.voided {
 				combined.voided[k] = struct{}{}
 			}
+			for z := range a.defaultCertDirty {
+				combined.markDefaultCertDirty(z)
+			}
 			for _, c := range prepared[i] {
 				if kinds[c.Key.Kind].content {
 					lastZoneBatch[c.Key.zoneKey()] = i
@@ -209,7 +212,16 @@ func (s *Store) ApplyBatches(ctx context.Context, batches []Batch) ([]Result, er
 			results[idx].NotSigned = append(results[idx].NotSigned, ns)
 		}
 		published := next.publishedKeys(combined.changed)
-		t.confirmed = func() { s.publish(next.copies(), published) }
+		nextCertSummaries, certSummariesChanged, err := s.nextDefaultZoneCertSummaries(t, combined.defaultCertDirty)
+		if err != nil {
+			return err
+		}
+		t.confirmed = func() {
+			if certSummariesChanged {
+				s.storeDefaultZoneCertSummaries(nextCertSummaries)
+			}
+			s.publish(next.copies(), published)
+		}
 		return nil
 	})
 	if err != nil {
@@ -386,6 +398,10 @@ type applier struct {
 	seen     map[Key]struct{} // the ones in changed
 	// voided has the zones and accounts that lost what was made under a creation before the batch.
 	voided map[Key]struct{}
+	// defaultCertDirty has lower-case default zones whose KindZoneCertificate(id="default")
+	// visibility or value may have changed in this batch. Lazily allocated so common DNS writes
+	// incur zero allocations.
+	defaultCertDirty map[dns.Name]struct{}
 	// lost has the sets that were active, or were put by the batch, and are not after settle.
 	lost []Key
 	// undone and crowded are the ones of Result.
@@ -417,6 +433,16 @@ func (a *applier) change(k Key) {
 		a.seen[k] = struct{}{}
 		a.changed = append(a.changed, k)
 	}
+}
+
+func (a *applier) markDefaultCertDirty(zone dns.Name) {
+	if zone.IsRoot() {
+		return
+	}
+	if a.defaultCertDirty == nil {
+		a.defaultCertDirty = map[dns.Name]struct{}{}
+	}
+	a.defaultCertDirty[zone.Lower()] = struct{}{}
 }
 
 // load reads an item.
@@ -645,6 +671,9 @@ func (a *applier) applyOwner(c preparedChange) error {
 			effectiveFloor = ownFloor.Account
 		}
 		a.voided[c.Key] = struct{}{}
+		if c.Key.Kind == KindZone && c.Key.View == "" {
+			a.markDefaultCertDirty(c.Key.Zone)
+		}
 		if err := a.void(c.Key); err != nil {
 			return err
 		}
@@ -672,6 +701,9 @@ func (a *applier) applyOwner(c preparedChange) error {
 	}
 	if r.exists(c.Key) != existed {
 		a.change(c.Key)
+		if c.Key.Kind == KindZone && c.Key.View == "" {
+			a.markDefaultCertDirty(c.Key.Zone)
+		}
 	}
 	a.dirty = append(a.dirty, c.Key)
 	return nil
@@ -1191,6 +1223,9 @@ func (a *applier) put(k Key, r *row) error {
 		// Group-scoped items in table item (KindRecordGroup, KindGroupPermission) have no zone lineage;
 		// store their group_created lineage in item.zone_created.
 		zoneCreated = r.on.Group
+	}
+	if k.Kind == KindZoneCertificate && k.ID == DefaultZoneCertID {
+		a.markDefaultCertDirty(k.Zone)
 	}
 	_, err := a.t.exec("INSERT INTO item (kind, zone, view, account, id, version, value, private, private_missing, "+
 		"zone_created, account_created, floor, created, newest) "+

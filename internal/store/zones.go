@@ -332,14 +332,19 @@ func newZoneCopy(name dns.Name, sets []dns.RRset, serial uint32) *zoneCopy {
 func (s *Store) loadZones(ctx context.Context) error {
 	var zones map[Key]*zoneCopy
 	var groups map[string]*recordGroupCopy
+	var certSummaries map[string]DefaultZoneCertSummary
 	err := s.view(ctx, func(t *txn) error {
 		var err error
 		if zones, groups, err = s.loadAllZones(t, true); err != nil {
 			return err
 		}
+		if certSummaries, err = s.loadDefaultZoneCertSummaries(t); err != nil {
+			return err
+		}
 		return s.loadServedTTLs(t)
 	})
 	if err == nil {
+		s.storeDefaultZoneCertSummaries(certSummaries)
 		s.copies.Store(newZoneCopiesWithGroups(zones, groups))
 	}
 	return err

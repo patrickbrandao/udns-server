@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -902,6 +903,162 @@ func (s *Store) ListManagedKeyVersions(ctx context.Context, zone dns.Name, keyID
 		return cmp.Compare(a.KeyVersion, b.KeyVersion)
 	})
 	return out, nil
+}
+
+// DefaultZoneCertSummary holds only the two scalar UI summary flags for a zone's
+// default certificate (id == DefaultZoneCertID). Certificates, keys, and history
+// remain exclusively on disk in SQLite.
+type DefaultZoneCertSummary struct {
+	DNS01Enabled bool
+	Status       ZoneCertStatus
+}
+
+// DefaultZoneCertSummary returns the cached summary for zone's default certificate
+// (id == DefaultZoneCertID). The lookup is lock-free and never touches SQLite.
+func (s *Store) DefaultZoneCertSummary(zone dns.Name) (DefaultZoneCertSummary, bool) {
+	m := s.defaultCertSummaries.Load()
+	if m == nil {
+		return DefaultZoneCertSummary{}, false
+	}
+	var buf [dns.MaxNameLen]byte
+	summary, ok := (*m)[string(zone.Lower().AppendWire(buf[:0]))]
+	return summary, ok
+}
+
+func defaultZoneCertSummaryKey(zone dns.Name) string {
+	var buf [dns.MaxNameLen]byte
+	return string(zone.Lower().AppendWire(buf[:0]))
+}
+
+type defaultZoneCertSummaryJSON struct {
+	Enabled      bool           `json:"enabled"`
+	DNS01Enabled bool           `json:"dns01_enabled"`
+	Mode         ZoneCertMode   `json:"mode"`
+	Status       ZoneCertStatus `json:"status"`
+}
+
+func parseDefaultZoneCertSummary(raw []byte) (DefaultZoneCertSummary, bool) {
+	if len(raw) == 0 {
+		return DefaultZoneCertSummary{}, true
+	}
+	var d defaultZoneCertSummaryJSON
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return DefaultZoneCertSummary{}, false
+	}
+	return DefaultZoneCertSummary{
+		DNS01Enabled: d.DNS01Enabled || (d.Enabled && d.Mode == ZoneCertModeACME),
+		Status:       d.Status,
+	}, true
+}
+
+func (s *Store) storeDefaultZoneCertSummaries(m map[string]DefaultZoneCertSummary) {
+	if len(m) == 0 {
+		s.defaultCertSummaries.Store(nil)
+		return
+	}
+	s.defaultCertSummaries.Store(&m)
+}
+
+func (s *Store) loadDefaultZoneCertSummaries(t *txn) (map[string]DefaultZoneCertSummary, error) {
+	var out map[string]DefaultZoneCertSummary
+	err := t.each(
+		`SELECT i.zone, i.value
+		 FROM item AS i
+		 JOIN item AS o
+		   ON o.kind = 'zone' AND o.zone = i.zone AND o.view = '' AND o.account = '' AND o.id = ''
+		   AND o.created <> zeroblob(16)
+		 WHERE i.kind = ? AND i.view = '' AND i.account = '' AND i.id = ? AND i.value IS NOT NULL`,
+		[]any{string(KindZoneCertificate), DefaultZoneCertID},
+		func(scan func(...any) error) error {
+			var zone dns.Name
+			var value []byte
+			if err := scan(nameColumn{&zone}, &value); err != nil {
+				return dbError("load default zone certificate summaries", err)
+			}
+			summary, ok := parseDefaultZoneCertSummary(value)
+			if !ok {
+				return nil
+			}
+			if out == nil {
+				out = make(map[string]DefaultZoneCertSummary)
+			}
+			out[defaultZoneCertSummaryKey(zone)] = summary
+			return nil
+		},
+	)
+	return out, err
+}
+
+func queryDefaultZoneCertSummary(t *txn, zone dns.Name) (DefaultZoneCertSummary, bool, error) {
+	var value []byte
+	found, err := t.get(
+		`SELECT i.value
+		 FROM item AS i
+		 JOIN item AS o
+		   ON o.kind = 'zone' AND o.zone = i.zone AND o.view = '' AND o.account = '' AND o.id = ''
+		   AND o.created <> zeroblob(16)
+		 WHERE i.kind = ? AND i.zone = ? AND i.view = '' AND i.account = '' AND i.id = ? AND i.value IS NOT NULL`,
+		[]any{string(KindZoneCertificate), nameKey(zone), DefaultZoneCertID},
+		&value,
+	)
+	if err != nil || !found {
+		return DefaultZoneCertSummary{}, false, err
+	}
+	summary, ok := parseDefaultZoneCertSummary(value)
+	return summary, ok, nil
+}
+
+// nextDefaultZoneCertSummaries computes the copy-on-write next summary map for zones in dirty.
+// When dirty is empty or no summary changed, it returns (nil, false, nil) with zero allocations.
+func (s *Store) nextDefaultZoneCertSummaries(t *txn, dirty map[dns.Name]struct{}) (map[string]DefaultZoneCertSummary, bool, error) {
+	if len(dirty) == 0 {
+		return nil, false, nil
+	}
+	var cur map[string]DefaultZoneCertSummary
+	if ptr := s.defaultCertSummaries.Load(); ptr != nil {
+		cur = *ptr
+	}
+	var next map[string]DefaultZoneCertSummary
+	ensureNext := func() {
+		if next != nil {
+			return
+		}
+		if len(cur) > 0 {
+			next = maps.Clone(cur)
+		} else {
+			next = make(map[string]DefaultZoneCertSummary, len(dirty))
+		}
+	}
+	changed := false
+	for z := range dirty {
+		key := defaultZoneCertSummaryKey(z)
+		summary, exists, err := queryDefaultZoneCertSummary(t, z)
+		if err != nil {
+			return nil, false, err
+		}
+		prev, hadPrev := cur[key]
+		switch {
+		case !exists && !hadPrev:
+			continue
+		case !exists && hadPrev:
+			ensureNext()
+			delete(next, key)
+			changed = true
+		case exists && hadPrev && prev == summary:
+			continue
+		default:
+			ensureNext()
+			next[key] = summary
+			changed = true
+		}
+	}
+	if !changed {
+		return nil, false, nil
+	}
+	if len(next) == 0 {
+		return nil, true, nil
+	}
+	return next, true, nil
 }
 
 // GetZoneCertificate reads one KindZoneCertificate on demand from SQLite.

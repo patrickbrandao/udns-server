@@ -180,7 +180,16 @@ func (s *Store) editWithOptions(ctx context.Context, author string, source Sourc
 			return err
 		}
 		published := next.publishedKeys(result.Changed)
-		t.confirmed = func() { s.publish(next.copies(), published) }
+		nextCertSummaries, certSummariesChanged, err := s.nextDefaultZoneCertSummaries(t, ed.defaultCertDirty)
+		if err != nil {
+			return err
+		}
+		t.confirmed = func() {
+			if certSummariesChanged {
+				s.storeDefaultZoneCertSummaries(nextCertSummaries)
+			}
+			s.publish(next.copies(), published)
+		}
 		return ed.record(batch.BatchInfo, changes, state)
 	})
 	var invalid *InvalidError
