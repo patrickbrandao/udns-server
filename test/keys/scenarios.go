@@ -382,9 +382,11 @@ func runMainSuite(ctx context.Context, opts mainSuiteOpts, out io.Writer) error 
 	_, _ = fmt.Fprintln(out, "keys [1/7 bind-import]: all 5 BIND dnssec-keygen algorithms (13, 14, 15 via MCP, 16, 8) matched key_tag/DS and passed delv + unbound on ns1 & ns2")
 
 	// =========================================================================
-	// SCENARIO 2: Controlled Export & Hygiene (403 reauth_required, reauthenticate,
-	// pkcs8_encrypted_pem/pkcs8_pem/bind_private, encrypted PEM re-import,
-	// Cache-Control: no-store + Pragma: no-cache, token & MCP lifecycle vs full gating)
+	// SCENARIO 2: Controlled Export & Hygiene across both D-0074 modes:
+	// hardened ns1 (403 reauth_required, reauthenticate, pkcs8_encrypted_pem/
+	// pkcs8_pem/bind_private, encrypted PEM re-import), D-0074 default ns2
+	// (immediate 200 OK pkcs8_pem without reauth or passphrase),
+	// Cache-Control: no-store + Pragma: no-cache, token & MCP lifecycle vs full gating
 	// =========================================================================
 	// First seed a temporary TSIG key on alg13 so we can verify TSIG export reauth gating too.
 	seedTSIGRaw := make([]byte, 32)
@@ -500,6 +502,36 @@ func runMainSuite(ctx context.Context, opts mainSuiteOpts, out io.Writer) error 
 		}
 	}
 
+	// 2c-default. D-0074 default mode on ns2 (require_reauth_for_download=false,
+	// require_encrypted_export=false): a fresh web admin session WITHOUT calling
+	// POST /session/reauthenticate MUST immediately export the DNSSEC private key in
+	// default pkcs8_pem format (empty JSON body, no passphrase) with 200 OK,
+	// Cache-Control: no-store, and Pragma: no-cache.
+	ns2FreshCookie, err := ns2.signIn(ctx, "admin", opts.permPass)
+	if err != nil {
+		return fmt.Errorf("fresh admin sign-in on ns2 for D-0074 default export: %w", err)
+	}
+	canaries.add("ns2_fresh_session_cookie", ns2FreshCookie)
+	if c, b, hdr, err := ns2.doJSON(ctx, http.MethodPost, "/api/v1/zones/alg13.keys.test/dnssec/keys/"+alg13KeyID+"/export",
+		ns2FreshCookie, "", "", "", map[string]any{}); err != nil || c != http.StatusOK {
+		return fmt.Errorf("ns2 D-0074 default DNSSEC export without reauth: status=%d err=%w body=%s (want 200)", c, err, b)
+	} else {
+		if err := assertNoCacheHeaders("ns2 D-0074 default DNSSEC export", hdr); err != nil {
+			return err
+		}
+		var exp struct {
+			Format     string `json:"format"`
+			PrivateKey string `json:"private_key"`
+		}
+		if err := json.Unmarshal(b, &exp); err != nil || (exp.Format != "" && exp.Format != "pkcs8_pem") || !strings.Contains(exp.PrivateKey, "BEGIN PRIVATE KEY") {
+			return fmt.Errorf("ns2 D-0074 default DNSSEC export unexpected payload: err=%w body=%s", err, b)
+		}
+		if _, err := dnssec.ParseAnyPrivateKeyPEM([]byte(exp.PrivateKey), nil); err != nil {
+			return fmt.Errorf("parse ns2 D-0074 default exported pkcs8_pem: %w", err)
+		}
+		canaries.addPEM("exp_dnssec_ns2_default", exp.PrivateKey)
+	}
+
 	// Prove importing PKCS#8 encrypted PEM with passphrase into a fresh zone `encpem.keys.test`
 	// (wrong passphrase -> 422, right passphrase + ds_already_published=true -> 201 active + delv/unbound valid!).
 	const encZone = "encpem.keys.test"
@@ -610,7 +642,7 @@ func runMainSuite(ctx context.Context, opts mainSuiteOpts, out io.Writer) error 
 	if pk, _ := mcpExp.Data["private_key"].(string); pk != "" {
 		canaries.addPEM("mcp_exp_dnssec", pk)
 	}
-	_, _ = fmt.Fprintln(out, "keys [2/7 export-hygiene]: 403 reauth_required, reauthenticate, 3 export formats, encrypted PKCS#8 import, no-store/no-cache, and MCP lifecycle vs full verified")
+	_, _ = fmt.Fprintln(out, "keys [2/7 export-hygiene]: ns1 hardened 403 reauth_required + reauthenticate + 3 formats, ns2 D-0074 default immediate pkcs8_pem export, encrypted PKCS#8 import, no-store/no-cache, and MCP lifecycle vs full verified")
 
 	// =========================================================================
 	// SCENARIO 3: Strict D-0053 Regression & Multi-tenant Isolation (D-0067 / 022)

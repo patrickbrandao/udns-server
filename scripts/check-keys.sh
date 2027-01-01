@@ -1,16 +1,21 @@
 #!/bin/sh
-# Step [keys] of `make check-full` (specs/020, D-0071; task 130):
+# Step [keys] of `make check-full` (specs/020, D-0071, D-0074; task 130, task 179):
 # proves all Phase F20 (Private Key Management across Web, API, and MCP) acceptance criteria
-# end-to-end against real read-only, non-root udns-server Docker containers (1 CPU / 256 MB each),
+# across both D-0074 export modes — hardened `ns1` (`keys.require_reauth_for_download=true`)
+# and simplified default `ns2` (`require_reauth_for_download=false`,
+# `require_encrypted_export=false`) — end-to-end against real read-only, non-root
+# udns-server Docker containers (1 CPU / 256 MB each),
 # pinned BIND 9.20 (`dnssec-keygen`, `dnssec-dsfromkey`, `delv`) + NLnet Labs `unbound` (1.26.2),
 # and a real Pebble ACME CA:
 #   1. BIND v1.3 `dnssec-keygen` import for all 5 required algorithms (ECDSA P-256 alg 13,
 #      ECDSA P-384 alg 14, Ed25519 alg 15 via MCP, Ed448 alg 16, RSA 2048 alg 8) + encrypted
 #      PKCS#8 PEM import, `ds_already_published: true`, identical key_tag/DS, independent `delv`
 #      + `unbound` validation, and P2P replication to `ns2`;
-#   2. Controlled export: `403 reauth_required` before `POST /session/reauthenticate`, success
-#      after in `pkcs8_encrypted_pem`/`pkcs8_pem`/`bind_private` with `Cache-Control: no-store`
-#      + `Pragma: no-cache`, token `export_private_keys` gating, and MCP `lifecycle` vs `full`;
+#   2. Controlled export in both D-0074 modes: hardened `ns1` (`403 reauth_required` before
+#      `POST /session/reauthenticate`, success after in `pkcs8_encrypted_pem`/`pkcs8_pem`/
+#      `bind_private` with `Cache-Control: no-store` + `Pragma: no-cache`), simplified default
+#      `ns2` (immediate `200 OK` `pkcs8_pem` export without reauth or passphrase), token
+#      `export_private_keys` gating, and MCP `lifecycle` vs `full`;
 #   3. Strict D-0053 regression + multi-tenant isolation (`D-0067` / `022`): regular tokens without
 #      `manage_keys: true` refused across API & all 16 MCP key tools (including `manage_dnssec`);
 #      `@default: none` and other-tenant accounts never see or export foreign keys;
@@ -203,10 +208,12 @@ sync_secret=$(od -An -N 32 -tx1 /dev/urandom | tr -d ' \n')
 
 # ==============================================================================
 # Start 2-node synchronized P2P cluster:
-#   - ns1: mcp.key_management=full + HTTPS/DoH/DoT/DoQ + debug/query/service file logs
-#   - ns2: mcp.key_management=lifecycle (default) + debug/query/service file logs
+#   - ns1: mcp.key_management=full + keys.require_reauth_for_download=true (hardened F20 reauth)
+#          + HTTPS/DoH/DoT/DoQ + debug/query/service file logs
+#   - ns2: mcp.key_management=lifecycle + D-0074 defaults (require_reauth_for_download=false,
+#          require_encrypted_export=false) + debug/query/service file logs
 # ==============================================================================
-echo "keys: starting 2-node P2P cluster (ns1=full + DoT/DoQ/DoH, ns2=lifecycle)"
+echo "keys: starting 2-node P2P cluster (ns1=full+reauth + DoT/DoQ/DoH, ns2=lifecycle+D-0074 defaults)"
 docker run -d --pull never --name "$name-ns1" --network "$net" --network-alias ns1 \
 	--user 10001:10001 --read-only --ipc none --cap-drop ALL --security-opt no-new-privileges \
 	--tmpfs /run:rw,noexec,nosuid,nodev,size=16m --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
@@ -223,6 +230,7 @@ docker run -d --pull never --name "$name-ns1" --network "$net" --network-alias n
 	-e UDNS_DOT_LISTEN=:2853 \
 	-e UDNS_DOQ_LISTEN=:2853 \
 	-e UDNS_MCP_KEY_MANAGEMENT=full \
+	-e UDNS_KEYS_REQUIRE_REAUTH_FOR_DOWNLOAD=true \
 	-e UDNS_LOG_LEVEL=debug \
 	-e UDNS_LOG_SERVICE=stdout,file \
 	-e UDNS_LOG_QUERY=file \
