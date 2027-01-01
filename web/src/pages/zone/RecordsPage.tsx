@@ -1,9 +1,10 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type Ref } from "react";
 import { Link, useSearchParams } from "react-router";
+import { CERT_ELIGIBLE_RECORD_TYPES, isReverseZoneName } from "../../api/algorithms";
 import { api, ApiError, errorMessage, isStale, mayBeDone } from "../../api/client";
 import { isProblem } from "../../api/problem";
-import type { RRset } from "../../api/types";
-import { displayName } from "../../dns/names";
+import type { RRset, ZoneCertificate } from "../../api/types";
+import { absolute, displayName } from "../../dns/names";
 import {
   allRecordTypes,
   canonicalType,
@@ -18,6 +19,7 @@ import { effectiveViewRole } from "../../layout/access";
 import { LoadError, Loading } from "../../ui/Async";
 import { Badge } from "../../ui/Badge";
 import { Button } from "../../ui/Button";
+import { CertStatusBadge, certStatusLabel } from "../../ui/CertStatusBadge";
 import { Data, DataList } from "../../ui/Data";
 import { Dialog } from "../../ui/Dialog";
 import { Diff } from "../../ui/Diff";
@@ -175,6 +177,34 @@ export function RecordsPage() {
   const viewsResource = useResource(`views/${keyOf(zone.name)}`, (signal) =>
     api.listViews(zone.name, signal),
   );
+  const canLoadRecordCerts =
+    zone.kind === "primary" &&
+    !namedView &&
+    hasDefaultView &&
+    !isReverseZoneName(plain(zone.name)) &&
+    (zone.dns01_enabled === true ||
+      (zone.certificate_status !== undefined && zone.certificate_status !== null));
+  const recordCertsResource = useResource(
+    canLoadRecordCerts
+      ? `zone-certs-records/${keyOf(zone.name)}/${String(drafts.saves)}`
+      : "zone-certs-records/none",
+    (signal) =>
+      canLoadRecordCerts
+        ? api.listZoneCertificates(zone.name, { perPage: "all" }, signal).catch(() => ({
+            items: [] as ZoneCertificate[],
+            next_cursor: null,
+          }))
+        : Promise.resolve({ items: [] as ZoneCertificate[], next_cursor: null }),
+  );
+  const recordCertByFqdn = useMemo(() => {
+    const map = new Map<string, ZoneCertificate>();
+    for (const c of recordCertsResource.data?.items ?? []) {
+      if (c.scope === "record" && c.record_name) {
+        map.set(plain(c.record_name).toLowerCase().replace(/\.$/, ""), c);
+      }
+    }
+    return map;
+  }, [recordCertsResource.data]);
   const namedViews = viewsResource.data
     ? [...viewsResource.data.items].sort(
         (a, b) => a.priority - b.priority || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
@@ -1133,6 +1163,17 @@ export function RecordsPage() {
                           const direct = isOwnDirect(set);
                           const fromDefaultView = isFromDefaultView(set);
                           const isHighlighted = idx === highlightedIndex;
+                          const ownerFqdn =
+                            recordCertByFqdn.size > 0 &&
+                            direct &&
+                            !namedView &&
+                            CERT_ELIGIBLE_RECORD_TYPES.has(set.type)
+                              ? absolute(keyOf(set.name), keyOf(zone.name))
+                                  .toLowerCase()
+                                  .replace(/\.$/, "")
+                              : "";
+                          const recordCert =
+                            ownerFqdn !== "" ? recordCertByFqdn.get(ownerFqdn) : undefined;
                           return (
                             <SetRow
                               key={rowKeyOf(set, direct)}
@@ -1145,6 +1186,7 @@ export function RecordsPage() {
                               hasDirect={direct || directKeys.has(key)}
                               pendingOverride={!direct && viewGet(key) !== undefined}
                               loadingEdit={direct && loadingEditKey === key}
+                              recordCert={recordCert}
                               selected={
                                 direct && (set.merged_from?.length ?? 0) === 0 && selected.has(key)
                               }
@@ -1235,6 +1277,7 @@ export function RecordsPage() {
           mergedFrom={editing.mergedFrom}
           draft={editing.draft}
           canEdit={canEdit}
+          zoneDns01Enabled={Boolean(zone.dns01_enabled)}
           conflict={
             draftsMatch && editing.draft ? openConflict(drafts.failure, editing.draft) : undefined
           }
@@ -1335,6 +1378,8 @@ interface SetRowProps {
   pendingOverride: boolean;
   /** Whether direct records are being loaded from the API before opening RecordDialog. */
   loadingEdit: boolean;
+  /** Dedicated per-record TLS certificate for this owner, if any (F23). */
+  recordCert?: ZoneCertificate | undefined;
   selected: boolean;
   highlighted: boolean;
   rowRef?: Ref<HTMLTableRowElement> | undefined;
@@ -1357,6 +1402,7 @@ const SetRow = memo(function SetRow(props: SetRowProps) {
     hasDirect,
     pendingOverride,
     loadingEdit,
+    recordCert,
     selected,
     highlighted,
     rowRef,
@@ -1514,6 +1560,22 @@ const SetRow = memo(function SetRow(props: SetRowProps) {
             </p>
           ) : null;
         })()}
+        {recordCert !== undefined && (
+          <p className="row-note">
+            <Link
+              to={`${zonePath(zone, "certificate")}?cert=${encodeURIComponent(recordCert.cert_id)}`}
+              aria-label={`TLS: ${certStatusLabel(recordCert.status)} certificate for ${plain(recordCert.record_name ?? recordCert.cert_id)}`}
+            >
+              <CertStatusBadge status={recordCert.status} prefix="TLS" />
+            </Link>
+          </p>
+        )}
+        {recordCert === undefined &&
+          (draft?.meta?.auto_certificate ?? set.auto_certificate) === true && (
+            <p className="row-note">
+              <Badge tone="info">Dedicated TLS certificate</Badge>
+            </p>
+          )}
         {set.supersedes.length > 0 && !draft && (
           <p className="row-note">Keeps {set.supersedes.join(", ")} at this name inactive.</p>
         )}

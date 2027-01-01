@@ -26,6 +26,9 @@ const codes = new Set(
     "master_key_fingerprint account_key_thumbprint key_algorithm filename_base",
     "mode override_mode status position cidr linked_view source_view rule_id matched_rule_id",
     "effective_match_mode matched_on generate_rule_id linked_groups",
+    "certificate_status certificate_key_id certificate_profile cert_id key_id scope challenge_type",
+    "default_profile bundle_sha256 certificate_sha256 fullchain_sha256 intermediate_sha256",
+    "private_key_sha256 public_key_sha256 pqc_format",
   ].flatMap((names) => names.split(" ")),
 );
 

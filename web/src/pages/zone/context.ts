@@ -28,6 +28,8 @@ export interface ZoneOutlet {
   canManageGroupsBinding: boolean;
   canManageGenerate: boolean;
   canManageOptions: boolean;
+  canManageCertificates: boolean;
+  canDownloadCertificates: boolean;
   /** Global Admin or `tenant_admin` of the zone's tenant (delete/clone). */
   canManageZone: boolean;
 }

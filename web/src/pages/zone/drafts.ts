@@ -12,9 +12,9 @@ import type {
 import { ipBytesKey, parseIPRecord } from "../../dns/ip";
 import { compareNames } from "../../dns/names";
 import { moment } from "../../hooks/moment";
-import { keyOf, raw, untrusted, type AnyText, type Untrusted } from "../../untrusted";
+import { keyOf, plain, raw, untrusted, type AnyText, type Untrusted } from "../../untrusted";
 
-/** Optional F10/F11/F18 metadata changes carried by a pending record draft. */
+/** Optional F10/F11/F18/F23 metadata changes carried by a pending record draft. */
 export interface DraftMeta {
   disabled?: boolean;
   comment?: AnyText;
@@ -24,6 +24,9 @@ export interface DraftMeta {
   weights?: number[] | null;
   override_groups?: boolean;
   merge?: boolean;
+  auto_certificate?: boolean;
+  certificate_key_id?: string;
+  certificate_profile?: string;
 }
 
 /** A change to a record set that was not sent yet. */
@@ -83,6 +86,24 @@ function sameMetaFields(base: RRset | null, meta: DraftMeta | undefined): boolea
     return false;
   }
   if (meta.merge !== undefined && meta.merge !== Boolean(base?.merge)) return false;
+  if (
+    meta.auto_certificate !== undefined &&
+    meta.auto_certificate !== Boolean(base?.auto_certificate)
+  ) {
+    return false;
+  }
+  if (
+    meta.certificate_key_id !== undefined &&
+    !sameComment(meta.certificate_key_id, base?.certificate_key_id)
+  ) {
+    return false;
+  }
+  if (
+    meta.certificate_profile !== undefined &&
+    !sameComment(meta.certificate_profile, base?.certificate_profile)
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -101,6 +122,9 @@ interface ResolvedMeta {
   weights: number[] | null;
   override_groups: boolean;
   merge: boolean;
+  auto_certificate: boolean;
+  certificate_key_id: AnyText;
+  certificate_profile: AnyText;
 }
 
 function resolvedMeta(base: RRset | null, meta: DraftMeta | undefined): ResolvedMeta {
@@ -120,6 +144,9 @@ function resolvedMeta(base: RRset | null, meta: DraftMeta | undefined): Resolved
     weights,
     override_groups: meta?.override_groups ?? Boolean(base?.override_groups),
     merge: meta?.merge ?? Boolean(base?.merge),
+    auto_certificate: meta?.auto_certificate ?? Boolean(base?.auto_certificate),
+    certificate_key_id: meta?.certificate_key_id ?? base?.certificate_key_id ?? "",
+    certificate_profile: meta?.certificate_profile ?? base?.certificate_profile ?? "",
   };
 }
 
@@ -138,6 +165,15 @@ function diffMeta(
     m.override_groups = target.override_groups;
   }
   if (target.merge !== Boolean(base?.merge)) m.merge = target.merge;
+  if (target.auto_certificate !== Boolean(base?.auto_certificate)) {
+    m.auto_certificate = target.auto_certificate;
+  }
+  if (!sameComment(target.certificate_key_id, base?.certificate_key_id)) {
+    m.certificate_key_id = plain(target.certificate_key_id);
+  }
+  if (!sameComment(target.certificate_profile, base?.certificate_profile)) {
+    m.certificate_profile = plain(target.certificate_profile);
+  }
   const recordsDiffer =
     base?.records.length !== value.records.length ||
     base.records.some((r, i) => r !== value.records[i]);
@@ -156,6 +192,9 @@ function sameResolvedMeta(a: ResolvedMeta, b: ResolvedMeta): boolean {
     a.sync_ptr === b.sync_ptr &&
     a.override_groups === b.override_groups &&
     a.merge === b.merge &&
+    a.auto_certificate === b.auto_certificate &&
+    sameComment(a.certificate_key_id, b.certificate_key_id) &&
+    sameComment(a.certificate_profile, b.certificate_profile) &&
     sameWeights(a.weights, b.weights)
   );
 }
@@ -298,6 +337,13 @@ export function toChange({ name, type, base, value, meta }: Draft): Change {
       ...(meta?.sync_ptr === true ? { sync_ptr: true } : {}),
       ...(meta?.weights !== undefined ? { weights: meta.weights } : {}),
       ...(meta?.override_groups !== undefined ? { override_groups: meta.override_groups } : {}),
+      ...(meta?.auto_certificate !== undefined ? { auto_certificate: meta.auto_certificate } : {}),
+      ...(meta?.certificate_key_id !== undefined
+        ? { certificate_key_id: raw(meta.certificate_key_id) }
+        : {}),
+      ...(meta?.certificate_profile !== undefined
+        ? { certificate_profile: raw(meta.certificate_profile) }
+        : {}),
     };
   }
   return {
@@ -357,6 +403,19 @@ export function setAfter(
   const nextAutoHints = meta?.auto_hints ?? base?.auto_hints;
   const nextOverrideGroups = meta?.override_groups ?? base?.override_groups;
   const nextMerge = meta?.merge ?? base?.merge;
+  const nextAutoCert = meta?.auto_certificate ?? base?.auto_certificate;
+  const nextCertKeyId =
+    meta?.certificate_key_id !== undefined
+      ? meta.certificate_key_id.trim() === ""
+        ? undefined
+        : meta.certificate_key_id.trim()
+      : base?.certificate_key_id;
+  const nextCertProfile =
+    meta?.certificate_profile !== undefined
+      ? meta.certificate_profile.trim() === ""
+        ? undefined
+        : meta.certificate_profile.trim()
+      : base?.certificate_profile;
   const rawWeights =
     meta?.weights !== undefined
       ? meta.weights && meta.weights.length > 0
@@ -396,6 +455,12 @@ export function setAfter(
   else delete out.merge;
   if (nextWeights !== undefined) out.weights = nextWeights;
   else delete out.weights;
+  if (nextAutoCert !== undefined) out.auto_certificate = nextAutoCert;
+  else delete out.auto_certificate;
+  if (nextCertKeyId !== undefined) out.certificate_key_id = nextCertKeyId;
+  else delete out.certificate_key_id;
+  if (nextCertProfile !== undefined) out.certificate_profile = nextCertProfile;
+  else delete out.certificate_profile;
   return out;
 }
 

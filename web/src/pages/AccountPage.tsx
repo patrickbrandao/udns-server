@@ -156,12 +156,22 @@ export function AccountPage() {
                     {token.capabilities != null && token.capabilities.length > 0 && (
                       <div className="muted">Capabilities: {token.capabilities.join(", ")}</div>
                     )}
-                    {(token.manage_keys || token.export_private_keys) && (
+                    {(token.manage_keys ||
+                      token.export_private_keys ||
+                      token.download_zone_certificates === true) && (
                       <div className="row row-note">
                         {token.manage_keys && <Badge tone="info">Manage keys</Badge>}
                         {token.export_private_keys && (
                           <Badge tone="warning">Export private keys</Badge>
                         )}
+                        {token.download_zone_certificates === true && (
+                          <Badge tone="info">Download zone certificates</Badge>
+                        )}
+                      </div>
+                    )}
+                    {token.certificates != null && token.certificates.length > 0 && (
+                      <div className="muted">
+                        Certificates: <code>{token.certificates.join(", ")}</code>
                       </div>
                     )}
                   </Cell>
@@ -318,6 +328,8 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
   const [ruleDrafts, setRuleDrafts] = useState<RuleDraft[]>([]);
   const [manageKeys, setManageKeys] = useState(false);
   const [exportPrivateKeys, setExportPrivateKeys] = useState(false);
+  const [downloadZoneCerts, setDownloadZoneCerts] = useState(false);
+  const [certificatesText, setCertificatesText] = useState("");
   const [expires, setExpires] = useState("");
   const [noZones, setNoZones] = useState(false);
   const [localError, setLocalError] = useState<string>();
@@ -335,8 +347,12 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
   const keysBlocked =
     role === "viewer" || scope === "none" || acmeActive || hasExplicitViews || hasRules;
 
+  const certDownloadBlocked = scope === "none" || acmeActive;
+
   const typed =
-    [name, zones, acmeName, recordGroupsText, expires].some((text) => text !== "") ||
+    [name, zones, acmeName, recordGroupsText, certificatesText, expires].some(
+      (text) => text !== "",
+    ) ||
     viewRows.length > 0 ||
     ruleDrafts.length > 0;
   const chosen =
@@ -346,13 +362,18 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
     groupScope !== "default" ||
     selectedCaps.length > 0 ||
     manageKeys ||
-    exportPrivateKeys;
+    exportPrivateKeys ||
+    downloadZoneCerts;
   const { guard } = useUnsaved(typed || chosen ? "The new token" : undefined);
   const close = () => {
     guard(onClose);
   };
   const list = zones.split(/[\s,]+/).filter((z) => z !== "");
   const groupList = recordGroupsText.split(/[\s,]+/).filter((g) => g !== "");
+  const certList = certificatesText
+    .split(/[\s,]+/)
+    .map((c) => c.trim().toLowerCase())
+    .filter((c) => c !== "");
 
   const toggleCap = (cap: CapabilityName, checked: boolean) => {
     setSelectedCaps((prev) =>
@@ -380,6 +401,8 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
     "acme_name",
     "manage_keys",
     "export_private_keys",
+    "download_zone_certificates",
+    "certificates",
     "expires_at",
   ].some((f) => problem(f) !== undefined);
 
@@ -460,6 +483,14 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
             ...(parsedRules.rules.length > 0 ? { rules: parsedRules.rules } : {}),
             ...(!keysBlocked && manageKeys ? { manage_keys: true } : {}),
             ...(!keysBlocked && exportPrivateKeys ? { export_private_keys: true } : {}),
+            ...(!certDownloadBlocked && downloadZoneCerts
+              ? { download_zone_certificates: true }
+              : {}),
+            ...(!certDownloadBlocked &&
+            !(!keysBlocked && (manageKeys || exportPrivateKeys)) &&
+            certList.length > 0
+              ? { certificates: certList }
+              : {}),
           };
           create.run(token);
         }}
@@ -702,6 +733,30 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
               onChange={setExportPrivateKeys}
               error={problem("export_private_keys")}
             />
+            <Checkbox
+              label="Download zone certificates (download_zone_certificates)"
+              hint="Allows downloading TLS certificate private keys and bundles for the selected zones (can be combined with Viewer role for Nginx/HAProxy/Caddy automation)."
+              disabled={certDownloadBlocked}
+              checked={!certDownloadBlocked && downloadZoneCerts}
+              onChange={setDownloadZoneCerts}
+              error={problem("download_zone_certificates")}
+            />
+            {!certDownloadBlocked && (
+              <TextField
+                code
+                label="Allowed certificates (optional)"
+                placeholder="default, mail.example.net"
+                hint={
+                  !keysBlocked && (manageKeys || exportPrivateKeys)
+                    ? "Unavailable while manage_keys or export_private_keys is enabled."
+                    : "Optional comma-separated certificate IDs or FQDNs. Leave empty to allow all certificates in the token's zones."
+                }
+                disabled={!keysBlocked && (manageKeys || exportPrivateKeys)}
+                value={!keysBlocked && (manageKeys || exportPrivateKeys) ? "" : certificatesText}
+                onChange={setCertificatesText}
+                error={problem("certificates")}
+              />
+            )}
           </div>
         </fieldset>
         <TextField

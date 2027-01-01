@@ -632,9 +632,28 @@ describe("lists and errors", () => {
     expect(resyncBody.code).toBe("invalid_request");
   });
 
-  it("enforces reauth_required, admin-only TLS/system routes, and token key-scope restrictions (F20)", async () => {
+  it("enforces configurable reauth_required, admin-only TLS/system routes, and token key-scope restrictions (F20/F23)", async () => {
     await signIn("admin");
-    // Export without reauthentication fails with 403 reauth_required.
+    // Under F23 default policy (require_reauth_for_download=false), TLS export works directly,
+    // while rotate-master-key still requires recent password confirmation.
+    const defaultExport = await transport("/api/v1/keys/tls/export", {
+      method: "POST",
+      headers: { ...fromInterface, "Content-Type": "application/json" },
+      body: JSON.stringify({ target: "tls", format: "pkcs8_pem" }),
+    });
+    expect(defaultExport.status).toBe(200);
+    expect(defaultExport.headers.get("Cache-Control")).toBe("no-store");
+
+    const masterNoReauth = await transport("/api/v1/keys/system/rotate-master-key", {
+      method: "POST",
+      headers: { ...fromInterface, "Content-Type": "application/json" },
+      body: JSON.stringify({ confirm: true, force: true }),
+    });
+    expect(masterNoReauth.status).toBe(403);
+    expect(((await masterNoReauth.json()) as { code: string }).code).toBe("reauth_required");
+
+    // Under hardened policy (require_reauth_for_download=true), export fails with 403 reauth_required.
+    simulation.setPolicy({ require_reauth_for_download: true });
     const noReauth = await transport("/api/v1/keys/tls/export", {
       method: "POST",
       headers: { ...fromInterface, "Content-Type": "application/json" },

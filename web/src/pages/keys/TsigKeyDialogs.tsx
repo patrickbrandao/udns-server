@@ -14,7 +14,7 @@ import type {
 } from "../../api/types";
 import { unsureOf, useAction } from "../../hooks/useAction";
 import type { Pages } from "../../hooks/usePages";
-import { useSession } from "../../session/context";
+import { useAccount, useSession } from "../../session/context";
 import { ActionError, ChangeError } from "../../ui/Async";
 import { Button } from "../../ui/Button";
 import { CopyButton } from "../../ui/CopyButton";
@@ -679,10 +679,14 @@ const tsigExportOptions = [
   { value: "bind_conf", label: "BIND key configuration stanza" },
 ] as const;
 
-/** Reauth-gated modal to export a TSIG key secret in Base64 or BIND conf format (specs/020). */
+/** Policy-aware modal to export a TSIG key secret in Base64 or BIND conf format (specs/020, specs/025 §8). */
 export function ExportTsigDialog({ zone, tsigKey, onClose }: ExportTsigDialogProps) {
+  const account = useAccount();
   const { isRecentlyReauthenticated, clearReauthenticated } = useSession();
-  const [needsReauth, setNeedsReauth] = useState(() => !isRecentlyReauthenticated());
+  const requireReauth = Boolean(account.policy?.require_reauth_for_download);
+  const [needsReauth, setNeedsReauth] = useState(
+    () => requireReauth && !isRecentlyReauthenticated(),
+  );
   const [format, setFormat] = useState<TsigExportFormat>("base64");
   const [exported, setExported] = useState<TsigKeyExportResponse>();
 

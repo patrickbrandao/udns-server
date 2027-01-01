@@ -423,6 +423,73 @@ const operations: Record<string, () => Promise<() => Promise<unknown>>> = {
   queryLogEntries: () => Promise.resolve(() => api.queryLogEntries("", null, signal)),
   audit: () => Promise.resolve(() => api.audit("", null, signal)),
   accessLog: () => Promise.resolve(() => api.accessLog("", null, signal)),
+  zoneCertificate: () => Promise.resolve(() => api.zoneCertificate(zone, signal)),
+  listZoneCertificates: () => Promise.resolve(() => api.listZoneCertificates(zone, null, signal)),
+  getZoneCertificate: () => Promise.resolve(() => api.getZoneCertificate(zone, "mx1", signal)),
+  createRecordCertificate: () =>
+    Promise.resolve(() =>
+      api.createRecordCertificate(zone, { record_name: `shape.${zone}`, mode: "acme" }),
+    ),
+  configureZoneCertificate: async () => {
+    const cur = await api.zoneCertificate(zone, signal);
+    return () =>
+      api.configureZoneCertificate(
+        zone,
+        "default",
+        { enabled: true, dns01_enabled: true },
+        cur.version,
+      );
+  },
+  renewZoneCertificate: () => Promise.resolve(() => api.renewZoneCertificate(zone, "default")),
+  revokeZoneCertificate: () =>
+    Promise.resolve(() =>
+      api.revokeZoneCertificate(zone, "default", { reason: "superseded", reissue: true }),
+    ),
+  uploadZoneCertificate: async () => {
+    const cur = await api.zoneCertificate(zone, signal);
+    return () =>
+      api.uploadZoneCertificate(
+        zone,
+        "default",
+        { cert_pem: syntheticPem(["CERTIFICATE"], "MIIBshapeUploadCert==") },
+        cur.version,
+      );
+  },
+  zoneCertificateBundle: () =>
+    Promise.resolve(() => api.zoneCertificateBundle(zone, "default", { signal })),
+  zoneCertificateHistory: () =>
+    Promise.resolve(() => api.zoneCertificateHistory(zone, "default", null, signal)),
+  zoneCertificateVersion: () =>
+    Promise.resolve(() =>
+      api.zoneCertificateVersion(zone, "default", 1, { includePrivate: true, signal }),
+    ),
+  allZoneCertificates: () => Promise.resolve(() => api.allZoneCertificates({}, null, signal)),
+  zoneCertProfiles: () => Promise.resolve(() => api.zoneCertProfiles(signal)),
+  rollZoneAcmeAccountKey: () =>
+    Promise.resolve(() => api.rollZoneAcmeAccountKey("letsencrypt", {})),
+  listZoneManagedKeys: () => Promise.resolve(() => api.listZoneManagedKeys(zone, null, signal)),
+  allManagedKeys: () => Promise.resolve(() => api.allManagedKeys({}, null, signal)),
+  createManagedKey: () =>
+    Promise.resolve(() =>
+      api.createManagedKey(zone, { key_id: "shape-key", algorithm: "ml-dsa-65" }),
+    ),
+  getManagedKey: () => Promise.resolve(() => api.getManagedKey(zone, "default", signal)),
+  updateManagedKey: async () => {
+    const cur = await api.getManagedKey(zone, "default", signal);
+    return () => api.updateManagedKey(zone, "default", { rotate_on_renew: true }, cur.version);
+  },
+  rotateManagedKey: () =>
+    Promise.resolve(() => api.rotateManagedKey(zone, "default", { reason: "shape" })),
+  listManagedKeyVersions: () =>
+    Promise.resolve(() => api.listManagedKeyVersions(zone, "default", null, signal)),
+  getManagedKeyPrivate: () =>
+    Promise.resolve(() => api.getManagedKeyPrivate(zone, "default", "latest", { signal })),
+  exportManagedKey: () =>
+    Promise.resolve(() => api.exportManagedKey(zone, "default", "latest", { format: "pkcs8_pem" })),
+  generateManagedKeyCsr: () =>
+    Promise.resolve(() =>
+      api.generateManagedKeyCsr(zone, "default", { common_name: zone, sans: [zone] }),
+    ),
 };
 
 /** The ones whose answer is empty. */
@@ -499,6 +566,14 @@ const silent: Record<string, () => Promise<() => Promise<unknown>>> = {
     if (server === undefined) throw new Error("no other server");
     return () => api.retireServer(server);
   },
+  deleteZoneCertificate: async () => {
+    const cur = await api.getZoneCertificate(zone, "mx1", signal);
+    return () => api.deleteZoneCertificate(zone, "mx1", { version: cur.version ?? null });
+  },
+  deleteManagedKey: async () => {
+    const created = await api.createManagedKey(zone, { key_id: "del-shape", algorithm: "ed25519" });
+    return () => api.deleteManagedKey(zone, "del-shape", created.version);
+  },
 };
 
 /** Operations that answer with a non-JSON text media type. */
@@ -515,6 +590,12 @@ const plainText: Record<
     media: "application/x-ndjson; charset=utf-8",
     sample: '{"time":"2026-01-31T12:00:00Z"}\n',
     prepare: () => Promise.resolve(() => api.exportQueries({ format: "ndjson" }, signal)),
+  },
+  zoneCertificateFile: {
+    media: "application/x-pem-file",
+    sample: syntheticPem(["CERTIFICATE"], "MIIBshapeCertFile=="),
+    prepare: () =>
+      Promise.resolve(() => api.zoneCertificateFile(zone, "default", "cert.pem", { signal })),
   },
 };
 
@@ -742,6 +823,169 @@ function wrongOnes(value: unknown, path: Step[], root?: unknown): unknown[] {
     return typeof value === "object" && value !== null && !Array.isArray(value)
       ? [[null], true, 7, "x", [{}], null]
       : [{}, true, 7, "x"];
+  }
+  // F23 optional fields across Account, Zone, RRset, Tenant, Token, KeysSummary, ZoneCertificate, ManagedKey.
+  const isObj = typeof parent === "object" && parent !== null;
+  const inZoneCert = isObj && "cert_id" in parent && "dns01_enabled" in parent;
+  const inZoneCertVer = isObj && "cert_id" in parent && "issued_at" in parent;
+  const inZoneCertBundle = isObj && "cert_id" in parent && "cert_version" in parent;
+  const inManagedKey = isObj && "key_id" in parent && "bindings" in parent;
+  const inManagedKeyVer = isObj && "key_id" in parent && "private_missing" in parent;
+  const inManagedKeyPriv = isObj && "key_id" in parent && "private_key_pem" in parent;
+  const inManagedKeyCsr = isObj && "key_id" in parent && "csr_pem" in parent;
+  const inAcmeAcct =
+    isObj && "profile" in parent && "directory" in parent && "key_version" in parent;
+  const inProfile = isObj && "directory" in parent && "challenge_type" in parent;
+  const inAri = isObj && "start" in parent && "end" in parent;
+  const inHashes =
+    isObj &&
+    ("bundle_sha256" in parent || "certificate_sha256" in parent || "fullchain_sha256" in parent);
+
+  if (key === "policy" && isObj && ("username" in parent || "dnssec" in parent)) {
+    return [[null], true, 7, "x", [{}], null];
+  }
+  if (key === "zone_certificates" || key === "managed_keys") {
+    return [[null], true, 7, "x", [{}], null];
+  }
+  if (
+    key === "manage_certificates" ||
+    key === "download_certificates" ||
+    key === "dns01_enabled" ||
+    key === "download_zone_certificates" ||
+    key === "auto_certificate" ||
+    key === "key_is_global"
+  ) {
+    return [{}, [null], 7, "x", [{}], null];
+  }
+  if (key === "max_zone_certificates") {
+    return [{}, [null], true, "x", [{}], null];
+  }
+  if (key === "certificate_status") {
+    return [{}, [null], true, 7, "x", [{}]];
+  }
+  if (key === "extra_sans" || key === "certificate_extra_sans" || key === "certificates") {
+    return [{}, true, 7, "x", null];
+  }
+  if (key === "certificate_key_id" || key === "certificate_profile") {
+    return [{}, [null], true, 7, null];
+  }
+  if (inZoneCert) {
+    if (key === "failure_count" || key === "key_version") {
+      return [{}, [null], true, "x", [{}], null];
+    }
+    if (
+      key === "record_name" ||
+      key === "profile" ||
+      key === "acme_profile" ||
+      key === "key_id" ||
+      key === "key_algorithm" ||
+      key === "issuer" ||
+      key === "serial" ||
+      key === "etag" ||
+      key === "last_error" ||
+      key === "last_error_code" ||
+      key === "version"
+    ) {
+      return [{}, [null], true, 7];
+    }
+    if (
+      key === "not_before" ||
+      key === "not_after" ||
+      key === "last_attempt_at" ||
+      key === "next_attempt_at" ||
+      key === "created_at" ||
+      key === "updated_at"
+    ) {
+      return [{}, [null], true, 7, "x", [{}]];
+    }
+    if (key === "hashes") return [[null], true, 7, "x", [{}]];
+    if (key === "ari_window") return [{}, [null], true, 7, "x", [{}]];
+  }
+  if (inZoneCertVer) {
+    if (
+      key === "profile" ||
+      key === "acme_profile" ||
+      key === "revocation_reason" ||
+      key === "private_key"
+    ) {
+      return [{}, [null], true, 7];
+    }
+    if (
+      key === "not_before" ||
+      key === "not_after" ||
+      key === "issued_at" ||
+      key === "replaced_at" ||
+      key === "revoked_at"
+    ) {
+      return [{}, [null], true, 7, "x", [{}]];
+    }
+    if (key === "hashes") return [undefined, [null], true, 7, "x", [{}], null];
+  }
+  if (inZoneCertBundle) {
+    if (key === "not_before" || key === "not_after") {
+      return [{}, [null], true, 7, "x", [{}]];
+    }
+    if (key === "hashes") return [undefined, [null], true, 7, "x", [{}], null];
+  }
+  if (inHashes) {
+    return [{}, [null], true, 7, null];
+  }
+  if (inAri) {
+    if (key === "cert_id" || key === "explanation_url") return [{}, [null], true, 7, null];
+    if (key === "fetched_at" || key === "retry_after" || key === "selected_at") {
+      return [{}, [null], true, 7, "x", [{}]];
+    }
+  }
+  if (inProfile) {
+    if (
+      key === "email" ||
+      key === "acme_profile" ||
+      key === "preferred_chain" ||
+      key === "default_key_algorithm"
+    ) {
+      return [{}, [null], true, 7];
+    }
+    if (key === "account") return [{}, [null], true, 7, "x", [{}]];
+  }
+  if (inAcmeAcct) {
+    if (key === "account_url" || key === "email" || key === "thumbprint") {
+      return [{}, [null], true, 7];
+    }
+    if (key === "created_at" || key === "updated_at" || key === "key_rolled_at") {
+      return [{}, [null], true, 7, "x", [{}]];
+    }
+  }
+  if (inManagedKey) {
+    if (
+      key === "zone" ||
+      key === "owner_record" ||
+      key === "public_key_pem" ||
+      key === "public_key_sha256" ||
+      key === "last_rotation_reason"
+    ) {
+      return [{}, [null], true, 7];
+    }
+    if (key === "description" || key === "version") return [{}, [null], true, 7, null];
+    if (key === "created_at" || key === "updated_at" || key === "last_rotated_at") {
+      return [{}, [null], true, 7, "x", [{}]];
+    }
+  }
+  if (inManagedKeyVer) {
+    if (key === "rotation_reason") return [{}, [null], true, 7];
+    if (
+      key === "created_at" ||
+      key === "activated_at" ||
+      key === "replaced_at" ||
+      key === "compromised_at"
+    ) {
+      return [{}, [null], true, 7, "x", [{}]];
+    }
+  }
+  if (inManagedKeyPriv) {
+    if (key === "zone" || key === "pqc_format") return [{}, [null], true, 7];
+  }
+  if (inManagedKeyCsr) {
+    if (key === "zone") return [{}, [null], true, 7];
   }
   if (
     key === "role" &&

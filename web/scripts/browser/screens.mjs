@@ -26,17 +26,25 @@ const restricted = {
   "TSIG keys": /^TSIG keys$/,
   "keys TSIG tab": /^TSIG Keys$/,
   settings: /^(Settings|Change it)$/,
-  "create zones": /^(New zone|New reverse zone|Create (the first one|zone|\d+ zones|only .+))$/,
+  "create zones":
+    /^(New zone|New reverse zone|Create (the first one|zone|\d+ zones|only .+)|Enable automatic wildcard certificate \(zone \+ \*\.zone\))$/,
   "delete the zone": /^Delete zone…$/,
   "change records":
     /^(Add record set|Open editor|(Edit|Delete|Select) \S+ [A-Z0-9]+|Override locally \S+ [A-Z0-9]+)$/,
   "restore records": /^(Undo this batch|Restore|Compare with now) /,
   "change TSIG keys":
-    /^(New( TSIG)? key|(Edit scope of|Rotate|Delete) [a-z0-9-]+(\.[a-z0-9-]+)*|Export (?!queries$)[a-z0-9-]+(\.[a-z0-9-]+)*)$/,
+    /^(New( TSIG)? key|(Edit scope of|Rotate) [a-z0-9-]+(\.[a-z0-9-]+)*|Delete (?!certificate$)[a-z0-9-]+(\.[a-z0-9-]+)*|Export (?!queries$)[a-z0-9-]+(\.[a-z0-9-]+)*)$/,
   "change views": /^(New view|(Edit|Delete) view [a-z0-9][a-z0-9_-]*)$/,
   "change generate": /^(New rule|(Edit|Delete) generate rule [0-9A-Za-z_-]+)$/,
   "change DNSSEC":
     /^(Turn DNSSEC (on|off)|Confirm (the|that)|Change the (key|proof)|Cancel the key|Keep DNSSEC on|Import (DNSSEC )?key|Export (private key \d+|DNSSEC key \d+ of \S+)).*$/,
+  "create record certificates": /^New record certificate$/,
+  "manage certificates":
+    /^(Check \/ Renew now|Upload manual certificate|Revoke|Delete certificate|Save certificate settings|Enable automatic certificate|Enable DNS-01 per-record self-service|Include zone apex|Include wildcard \(\*\.zone\)|Rotate private key on each renewal)$/,
+  "download certificates":
+    /^(Download privkey\.pem|Download bundle JSON|Encrypt private key with passphrase \(optional\))$/,
+  "roll zone acme": /^Roll account key for [a-z0-9][a-z0-9_.-]*$/,
+  "manage vault keys": /^New managed key$/,
   "manage server TLS":
     /^(Export (TLS private|ACME account) key|Download .+ PEM|Allow expired certificate.*|Install certificate|Generate CSR|Cancel pending CSR|Complete CSR|Renew certificate|Roll ACME account key)$/,
   "manage system keys": /^(Rotate master key|Generate secret)$/,
@@ -61,8 +69,11 @@ const restricted = {
 
 /** Controls for whoever sees the page: reading, moving around and the own account. */
 const free = [
-  /^(udns-server|Zones|Record groups|Keys|DNSSEC Keys|Sign in|Sign out|Cancel|Your account, \w+|Go to the zones|Go to record groups|Go to tenants)$/,
-  /^(Records|Generate \(\$GENERATE\)|Views|DNSSEC|Transfers|History|Linked zones)$/,
+  /^(udns-server|Zones|Record groups|Keys|DNSSEC Keys|Zone Certificates|Managed Keys|Sign in|Sign out|Cancel|Your account, \w+|Go to the zones|Go to record groups|Go to tenants)$/,
+  /^(Records|Generate \(\$GENERATE\)|Views|DNSSEC|Certificate|Transfers|History|Linked zones)$/,
+  /^TLS: .+ certificate for \S+$/,
+  /^(Download (cert|chain|fullchain|pubkey)\.pem|Download SHA256SUMS|Inspect version \d+)$/,
+  /^Manage key [a-z0-9][a-z0-9_.-]*( of \S+)?$/,
   /^Records in [a-z0-9][a-z0-9_-]*$/,
   /^(Manage views|Manage \$GENERATE rules|Switch to Default view|Show inherited|Test)$/,
   /^(Load more|Show all \d+|Show (?:it|them)|Only inactive \(\d+\)|Copy .+)$/,
@@ -125,6 +136,13 @@ export const rules = {
     heading: "{zone} DNSSEC",
     administrator: ["change DNSSEC"],
     editor: [],
+    reader: [],
+    "editor of another zone": [],
+  },
+  "/zones/:zone/certificate": {
+    heading: "{zone} Certificate",
+    administrator: ["create record certificates", "manage certificates", "download certificates"],
+    editor: ["create record certificates"],
     reader: [],
     "editor of another zone": [],
   },
@@ -202,6 +220,20 @@ export const rules = {
     editor: ["change TSIG keys", "keys TSIG tab"],
     reader: refused,
     "editor of another zone": ["change TSIG keys", "keys TSIG tab"],
+  },
+  "/keys/zone-certificates": {
+    heading: "Zone Certificates",
+    administrator: ["keys TSIG tab", "roll zone acme"],
+    editor: ["keys TSIG tab"],
+    reader: [],
+    "editor of another zone": ["keys TSIG tab"],
+  },
+  "/keys/managed": {
+    heading: "Managed Keys",
+    administrator: ["keys TSIG tab", "manage vault keys"],
+    editor: ["keys TSIG tab"],
+    reader: [],
+    "editor of another zone": ["keys TSIG tab"],
   },
   "/keys/tls": {
     heading: "Server TLS & ACME",

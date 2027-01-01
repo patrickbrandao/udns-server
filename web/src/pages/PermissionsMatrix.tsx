@@ -73,6 +73,16 @@ export const ALL_CAPABILITIES: readonly {
     label: "Manage zone options",
     hint: "Change zone options, query log, and ECS settings.",
   },
+  {
+    key: "manage_certificates",
+    label: "Manage certificates",
+    hint: "Configure automatic TLS certificates, upload manual certs, renew, revoke, and manage zone keys.",
+  },
+  {
+    key: "download_certificates",
+    label: "Download certificates",
+    hint: "Download certificate private keys and bundles (implies download access on viewer/editor).",
+  },
 ];
 
 export const EMPTY_CAPABILITIES: ZoneCapabilities = {
@@ -83,6 +93,8 @@ export const EMPTY_CAPABILITIES: ZoneCapabilities = {
   manage_groups_binding: false,
   manage_generate: false,
   manage_options: false,
+  manage_certificates: false,
+  download_certificates: false,
 };
 
 export function defaultCapsForRole(role: ZoneRole): ZoneCapabilities {
@@ -95,6 +107,8 @@ export function defaultCapsForRole(role: ZoneRole): ZoneCapabilities {
       manage_groups_binding: true,
       manage_generate: true,
       manage_options: true,
+      manage_certificates: true,
+      download_certificates: true,
     };
   }
   if (role === "editor") {
@@ -108,7 +122,7 @@ export function defaultCapsForRole(role: ZoneRole): ZoneCapabilities {
 }
 
 function capsEqual(a: ZoneCapabilities, b: ZoneCapabilities): boolean {
-  return ALL_CAPABILITIES.every((c) => a[c.key] === b[c.key]);
+  return ALL_CAPABILITIES.every((c) => Boolean(a[c.key]) === Boolean(b[c.key]));
 }
 
 const quickZoneRoles = [
@@ -526,6 +540,7 @@ function ZonePermissionEditor({
   ].sort();
 
   const canHaveCaps = role === "editor" || role === "zone_admin";
+  const canHaveDownloadCap = canHaveCaps || role === "viewer";
 
   const save = useAction(async () => {
     const parsedRules = parseRuleDrafts(rules);
@@ -561,7 +576,11 @@ function ZonePermissionEditor({
       role,
       views_mode: viewsMode,
       ...(viewsPayload === undefined ? {} : { views: viewsPayload }),
-      ...(canHaveCaps ? { capabilities: caps } : {}),
+      ...(canHaveCaps
+        ? { capabilities: caps }
+        : role === "viewer" && caps.download_certificates
+          ? { capabilities: { ...EMPTY_CAPABILITIES, download_certificates: true } }
+          : {}),
       ...(parsedRules.rules.length > 0
         ? { record_rules: parsedRules.rules }
         : { record_rules: [] }),
@@ -710,23 +729,40 @@ function ZonePermissionEditor({
             )}
           </fieldset>
         )}
-        <fieldset className="caps-grid" disabled={!canHaveCaps}>
+        <fieldset className="caps-grid" disabled={!canHaveDownloadCap}>
           <legend>Zone capabilities</legend>
-          {!canHaveCaps && (
-            <p className="hint">Capabilities require the Editor or Zone administrator base role.</p>
+          {!canHaveDownloadCap && (
+            <p className="hint">Capabilities require Viewer, Editor, or Zone administrator role.</p>
+          )}
+          {role === "viewer" && (
+            <p className="hint">
+              Viewer role only allows the Download certificates capability; administrative
+              capabilities require Editor or Zone administrator.
+            </p>
           )}
           <div className="caps-list">
-            {ALL_CAPABILITIES.map((cap) => (
-              <Checkbox
-                key={cap.key}
-                label={cap.label}
-                hint={cap.hint}
-                checked={canHaveCaps && Boolean(caps[cap.key])}
-                onChange={(checked) => {
-                  setCaps((prev) => ({ ...prev, [cap.key]: checked }));
-                }}
-              />
-            ))}
+            {ALL_CAPABILITIES.map((cap) => {
+              const allowed =
+                cap.key === "download_certificates" ? canHaveDownloadCap : canHaveCaps;
+              return (
+                <Checkbox
+                  key={cap.key}
+                  label={cap.label}
+                  hint={cap.hint}
+                  disabled={!allowed}
+                  checked={allowed && Boolean(caps[cap.key])}
+                  onChange={(checked) => {
+                    setCaps((prev) => ({
+                      ...prev,
+                      [cap.key]: checked,
+                      ...(cap.key === "manage_certificates" && checked
+                        ? { download_certificates: true }
+                        : {}),
+                    }));
+                  }}
+                />
+              );
+            })}
           </div>
           {fieldError(save.error, "capabilities") !== undefined && (
             <p className="field-error" role="alert">

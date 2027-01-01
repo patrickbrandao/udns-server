@@ -3065,6 +3065,8 @@ describe("settings", () => {
         canManageGroupsBinding: true,
         canManageGenerate: true,
         canManageOptions: true,
+        canManageCertificates: true,
+        canDownloadCertificates: true,
         canManageZone: true,
       };
       return (

@@ -4,6 +4,7 @@ import type {
   Account,
   AcmeAccountRollResponse,
   AcmeAccountStatus,
+  AsymmetricAlgorithmInfo,
   AuditEntry,
   AutoPTRConfig,
   BackupKeyStatus,
@@ -66,6 +67,13 @@ import type {
   ImportZoneWarning,
   KeyPolicyPublic,
   KeysSummary,
+  ManagedKey,
+  ManagedKeyCsrResponse,
+  ManagedKeyDetail,
+  ManagedKeyExportFormat,
+  ManagedKeyPrivateResponse,
+  ManagedKeyVersion,
+  ManagedKeyVersionStatus,
   ManagedKeysSummary,
   MasterKeyRotateResponse,
   MasterKeyStatus,
@@ -83,6 +91,7 @@ import type {
   ReauthenticateResponse,
   RecordGroup,
   Role,
+  RollZoneAcmeAccountKeyResponse,
   RotatedTsigKey,
   RRset,
   RRsetValue,
@@ -139,6 +148,19 @@ import type {
   Warning,
   Zone,
   ZoneCapabilities,
+  ZoneCertAcmeAccountInfo,
+  ZoneCertAriWindow,
+  ZoneCertHashes,
+  ZoneCertInventoryPage,
+  ZoneCertMode,
+  ZoneCertProfileInfo,
+  ZoneCertProfilesResponse,
+  ZoneCertScope,
+  ZoneCertStatus,
+  ZoneCertificate,
+  ZoneCertificateBundle,
+  ZoneCertificateVersionDetail,
+  ZoneCertificateVersionSummary,
   ZoneCertificatesSummary,
   ZoneCompact,
   ZoneKind,
@@ -1542,4 +1564,288 @@ export const isSearchRecordsPage = objectOf<SearchRecordsPage>({
   next_cursor: orNull(isText),
   truncated: isFlag,
   effective_match_mode: isSearchMatchMode,
+});
+
+// --- F23 Zone Certificates and Managed Asymmetric / PQC Keys ---
+
+const isZoneCertMode = oneOf<ZoneCertMode>({ acme: true, manual: true });
+const isZoneCertScope = oneOf<ZoneCertScope>({ zone: true, record: true });
+const isZoneCertStatus = oneOf<ZoneCertStatus>({
+  disabled: true,
+  waiting_delegation: true,
+  issuing: true,
+  active: true,
+  renewing: true,
+  error: true,
+  caa_blocked: true,
+  paused_record_deleted: true,
+});
+const isManagedKeyVersionStatus = oneOf<ManagedKeyVersionStatus>({
+  staged: true,
+  active: true,
+  retired: true,
+  compromised: true,
+});
+const isManagedKeyExportFormat = oneOf<ManagedKeyExportFormat>({
+  pkcs8_pem: true,
+  pkcs8_encrypted_pem: true,
+});
+
+const isZoneCertHashes = objectOf<ZoneCertHashes>({
+  bundle_sha256: optional(isText),
+  certificate_sha256: optional(isText),
+  fullchain_sha256: optional(isText),
+  intermediate_sha256: optional(isText),
+  private_key_sha256: optional(isText),
+  public_key_sha256: optional(isText),
+});
+
+const isZoneCertAriWindow = objectOf<ZoneCertAriWindow>({
+  cert_id: optional(isFree),
+  start: isInstant,
+  end: isInstant,
+  explanation_url: optional(isFree),
+  fetched_at: optional(orNull(isInstant)),
+  retry_after: optional(orNull(isInstant)),
+  selected_at: optional(orNull(isInstant)),
+});
+
+export const isZoneCertificate = objectOf<ZoneCertificate>({
+  zone: isFree,
+  cert_id: isText,
+  scope: isZoneCertScope,
+  record_name: optional(orNull(isFree)),
+  mode: isZoneCertMode,
+  enabled: isFlag,
+  dns01_enabled: isFlag,
+  profile: optional(orNull(isFree)),
+  acme_profile: optional(orNull(isFree)),
+  include_apex: isFlag,
+  include_wildcard: isFlag,
+  extra_sans: optional(listOf(isFree)),
+  key_id: optional(orNull(isFree)),
+  key_is_global: optional(isFlag),
+  key_version: optional(isNumber),
+  key_algorithm: optional(orNull(isFree)),
+  rotate_on_renew: isFlag,
+  status: isZoneCertStatus,
+  current_version: isNumber,
+  sans: listOf(isFree),
+  issuer: optional(orNull(isFree)),
+  serial: optional(orNull(isFree)),
+  not_before: optional(orNull(isInstant)),
+  not_after: optional(orNull(isInstant)),
+  hashes: optional(orNull(isZoneCertHashes)),
+  etag: optional(orNull(isFree)),
+  last_error: optional(orNull(isFree)),
+  last_error_code: optional(orNull(isFree)),
+  failure_count: optional(isNumber),
+  last_attempt_at: optional(orNull(isInstant)),
+  next_attempt_at: optional(orNull(isInstant)),
+  ari_window: optional(orNull(isZoneCertAriWindow)),
+  created_at: optional(orNull(isInstant)),
+  updated_at: optional(orNull(isInstant)),
+  version: optional(orNull(isText)),
+});
+export const isZoneCertificates = pageOf(isZoneCertificate);
+
+export const isZoneCertificateBundle = objectOf<ZoneCertificateBundle>({
+  zone: isFree,
+  cert_id: isText,
+  cert_version: isNumber,
+  mode: isZoneCertMode,
+  key_id: isText,
+  key_version: isNumber,
+  key_algorithm: isFree,
+  sans: listOf(isFree),
+  issuer: isFree,
+  serial: isFree,
+  not_before: optional(orNull(isInstant)),
+  not_after: optional(orNull(isInstant)),
+  private_key: isFree,
+  public_key: isFree,
+  certificate: isFree,
+  intermediate: isFree,
+  fullchain: isFree,
+  hashes: isZoneCertHashes,
+  sha256sums: isFree,
+  etag: isFree,
+});
+
+const zoneCertVersionSummaryFields = {
+  zone: isFree,
+  cert_id: isText,
+  version: isNumber,
+  mode: isZoneCertMode,
+  profile: optional(orNull(isFree)),
+  acme_profile: optional(orNull(isFree)),
+  key_id: isText,
+  key_is_global: optional(isFlag),
+  key_version: isNumber,
+  key_algorithm: isFree,
+  sans: listOf(isFree),
+  issuer: isFree,
+  serial: isFree,
+  not_before: optional(orNull(isInstant)),
+  not_after: optional(orNull(isInstant)),
+  issued_at: optional(orNull(isInstant)),
+  replaced_at: optional(orNull(isInstant)),
+  revoked_at: optional(orNull(isInstant)),
+  revocation_reason: optional(orNull(isFree)),
+  hashes: isZoneCertHashes,
+  etag: isFree,
+};
+export const isZoneCertificateVersionSummary = objectOf<ZoneCertificateVersionSummary>(
+  zoneCertVersionSummaryFields,
+);
+export const isZoneCertificateHistory = pageOf(isZoneCertificateVersionSummary);
+
+export const isZoneCertificateVersionDetail = objectOf<ZoneCertificateVersionDetail>({
+  ...zoneCertVersionSummaryFields,
+  private_key: optional(orNull(isFree)),
+  public_key: isFree,
+  certificate: isFree,
+  intermediate: isFree,
+  fullchain: isFree,
+  sha256sums: isFree,
+});
+
+const isZoneCertAcmeAccountInfo = objectOf<ZoneCertAcmeAccountInfo>({
+  profile: isText,
+  directory: isFree,
+  account_url: optional(orNull(isFree)),
+  email: optional(orNull(isFree)),
+  algorithm: isFree,
+  thumbprint: optional(orNull(isFree)),
+  key_version: isNumber,
+  private_missing: isFlag,
+  created_at: optional(orNull(isInstant)),
+  updated_at: optional(orNull(isInstant)),
+  key_rolled_at: optional(orNull(isInstant)),
+});
+
+export const isZoneCertInventoryPage = objectOf<ZoneCertInventoryPage>({
+  items: listOf(isZoneCertificate),
+  accounts: listOf(isZoneCertAcmeAccountInfo),
+  next_cursor: orNull(isText),
+  total_count: optional(isNumber),
+  page: optional(isNumber),
+  per_page: optional(isNumber),
+  total_pages: optional(isNumber),
+  truncated: optional(isFlag),
+});
+
+const isAsymmetricAlgorithmInfo = objectOf<AsymmetricAlgorithmInfo>({
+  algorithm: isFree,
+  family: isFree,
+  key_bits: isNumber,
+  can_sign: isFlag,
+  post_quantum: isFlag,
+  hybrid: isFlag,
+  rfc: isFree,
+});
+
+const isZoneCertProfileInfo = objectOf<ZoneCertProfileInfo>({
+  name: isText,
+  directory: isFree,
+  email: optional(orNull(isFree)),
+  accept_terms: isFlag,
+  acme_profile: optional(orNull(isFree)),
+  preferred_chain: optional(orNull(isFree)),
+  challenge_type: oneOf<ZoneCertProfileInfo["challenge_type"]>({
+    "dns-01": true,
+    "dns-account-01": true,
+    "dns-persist-01": true,
+  }),
+  caa_identities: listOf(isFree),
+  account_key_algorithm: isFree,
+  default_key_algorithm: optional(orNull(isFree)),
+  pqc_leaf_supported: isFlag,
+  auto_rotate_on_ca_reject: isFlag,
+  ari_enabled: isFlag,
+  eab_configured: isFlag,
+  account: optional(orNull(isZoneCertAcmeAccountInfo)),
+});
+
+export const isZoneCertProfilesResponse = objectOf<ZoneCertProfilesResponse>({
+  enabled: isFlag,
+  default_enabled: isFlag,
+  default_profile: isText,
+  profiles: listOf(isZoneCertProfileInfo),
+  algorithms: listOf(isAsymmetricAlgorithmInfo),
+  policy: isKeyPolicyPublic,
+});
+
+export const isRollZoneAcmeAccountKeyResponse = objectOf<RollZoneAcmeAccountKeyResponse>({
+  profile: isText,
+  thumbprint: isFree,
+  account: isZoneCertAcmeAccountInfo,
+});
+
+const managedKeyFields = {
+  zone: optional(orNull(isFree)),
+  key_id: isText,
+  global: isFlag,
+  algorithm: isFree,
+  key_bits: isNumber,
+  usage: isFree,
+  description: optional(isFree),
+  current_version: isNumber,
+  rotate_on_renew: isFlag,
+  bindings: listOf(isFree),
+  owner_record: optional(orNull(isFree)),
+  public_key_pem: optional(orNull(isFree)),
+  public_key_sha256: optional(orNull(isFree)),
+  created_at: optional(orNull(isInstant)),
+  updated_at: optional(orNull(isInstant)),
+  last_rotated_at: optional(orNull(isInstant)),
+  last_rotation_reason: optional(orNull(isFree)),
+  version: optional(isText),
+};
+export const isManagedKey = objectOf<ManagedKey>(managedKeyFields);
+export const isManagedKeys = pageOf(isManagedKey);
+
+export const isManagedKeyVersion = objectOf<ManagedKeyVersion>({
+  key_id: isText,
+  version: isNumber,
+  algorithm: isFree,
+  key_bits: isNumber,
+  status: isManagedKeyVersionStatus,
+  public_key_pem: isFree,
+  public_key_sha256: isText,
+  private_key_sha256: isText,
+  imported: isFlag,
+  private_missing: isFlag,
+  rotation_reason: optional(orNull(isFree)),
+  created_at: optional(orNull(isInstant)),
+  activated_at: optional(orNull(isInstant)),
+  replaced_at: optional(orNull(isInstant)),
+  compromised_at: optional(orNull(isInstant)),
+});
+export const isManagedKeyVersions = pageOf(isManagedKeyVersion);
+
+export const isManagedKeyDetail = objectOf<ManagedKeyDetail>({
+  ...managedKeyFields,
+  versions: listOf(isManagedKeyVersion),
+});
+
+export const isManagedKeyPrivateResponse = objectOf<ManagedKeyPrivateResponse>({
+  zone: optional(orNull(isFree)),
+  key_id: isText,
+  version: isNumber,
+  algorithm: isFree,
+  format: isManagedKeyExportFormat,
+  pqc_format: optional(orNull(isFree)),
+  private_key_pem: isFree,
+  public_key_pem: isFree,
+  public_key_sha256: isText,
+  private_key_sha256: isText,
+});
+
+export const isManagedKeyCsrResponse = objectOf<ManagedKeyCsrResponse>({
+  zone: optional(orNull(isFree)),
+  key_id: isText,
+  version: isNumber,
+  algorithm: isFree,
+  csr_pem: isFree,
 });

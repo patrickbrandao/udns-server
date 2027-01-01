@@ -113,6 +113,7 @@ export interface MetadataView {
   weights?: number[] | null | undefined;
   override_groups?: boolean | undefined;
   merge?: boolean | undefined;
+  auto_certificate?: boolean | undefined;
 }
 
 function hasText(text: AnyText | undefined): text is AnyText {
@@ -136,6 +137,7 @@ export function resolvedMetaOf(draft: Draft): MetadataView {
     weights,
     override_groups: meta?.override_groups ?? Boolean(base?.override_groups),
     merge: meta?.merge ?? Boolean(base?.merge),
+    auto_certificate: meta?.auto_certificate ?? Boolean(base?.auto_certificate),
   };
 }
 
@@ -177,6 +179,9 @@ export function MetadataSummary({ meta }: { meta: MetadataView }) {
   }
   if (meta.weights !== undefined && meta.weights !== null && meta.weights.length > 0) {
     items.push(<li key="weights">Weights: {meta.weights.join(", ")}</li>);
+  }
+  if (meta.auto_certificate === true) {
+    items.push(<li key="auto_certificate">Dedicated TLS certificate: on</li>);
   }
   if (items.length === 0) return null;
   return <ul className="row-note">{items}</ul>;

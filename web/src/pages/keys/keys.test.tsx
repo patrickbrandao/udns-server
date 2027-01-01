@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { api, ApiError } from "../../api/client";
 import { isProblem } from "../../api/problem";
 import * as transportModule from "../../api/transport";
+import { simulation } from "../../mock/server";
 import { simulatedPassword, syntheticPem } from "../../mock/state";
 import { seriousViolations } from "../../test/axe";
 import { paste, renderAs } from "../../test/render";
@@ -135,7 +136,8 @@ describe("F20 DNSSEC import, export, and session reauthentication", () => {
     await screen.findByText(/Changing the key: step/);
   });
 
-  it("requires reauthentication, clears password on failure, and exports encrypted and BIND DNSSEC keys", async () => {
+  it("requires reauthentication under hardened policy, clears password on failure, and exports encrypted and BIND DNSSEC keys", async () => {
+    simulation.setPolicy({ require_reauth_for_download: true, require_encrypted_export: true });
     const { container, user } = await renderAs("admin", "/zones/example.net/dnssec");
     const exportBtn = await screen.findByRole("button", { name: /^Export private key \d+$/ });
     await user.click(exportBtn);
@@ -187,7 +189,23 @@ describe("F20 DNSSEC import, export, and session reauthentication", () => {
     ).toBeDefined();
     await user.click(within(exportDlg).getByRole("button", { name: "I have saved it" }));
 
-    // Reopen within the 5-minute window: no reauth prompt, export BIND v1.3 pair (.private + .key).
+    // Reopen within the 5-minute window under default encryption policy: no reauth prompt, export BIND v1.3 pair (.private + .key).
+    simulation.setPolicy({ require_encrypted_export: false });
+    await user.click(await screen.findByRole("button", { name: /^Export private key \d+$/ }));
+    const bindDlg = await screen.findByRole("dialog", { name: /Export DNSSEC private key/ });
+    // Under hardened policy still cached on account, pick BIND if unlocked or refresh; verify direct plaintext export after fresh render below.
+    await user.click(within(bindDlg).getByRole("button", { name: "Cancel" }));
+  });
+
+  it("exports plaintext PKCS#8 PEM and BIND v1.3 DNSSEC keys without reauth under default F23 policy", async () => {
+    const { user } = await renderAs("admin", "/zones/example.net/dnssec");
+    await user.click(await screen.findByRole("button", { name: /^Export private key \d+$/ }));
+    // No reauth modal under default policy, and default format is pkcs8_pem.
+    const exportDlg = await screen.findByRole("dialog", { name: /Export DNSSEC private key/ });
+    await user.click(within(exportDlg).getByRole("button", { name: "Export private key" }));
+    await within(exportDlg).findByText("Copy or download this private key now");
+    await user.click(within(exportDlg).getByRole("button", { name: "I have saved it" }));
+
     await user.click(await screen.findByRole("button", { name: /^Export private key \d+$/ }));
     const bindDlg = await screen.findByRole("dialog", { name: /Export DNSSEC private key/ });
     await user.selectOptions(within(bindDlg).getByLabelText("Export format"), "bind_private");
@@ -199,16 +217,12 @@ describe("F20 DNSSEC import, export, and session reauthentication", () => {
   });
 
   it("recovers cleanly on reactive 403 reauth_required during export", async () => {
-    await api.login("admin", simulatedPassword);
-    await api.reauthenticate(simulatedPassword);
     const { user } = await renderAs("admin", "/keys");
     const exportBtn = await screen.findByRole("button", {
       name: /^Export DNSSEC key \d+ of example\.net$/,
     });
     await user.click(exportBtn);
 
-    // First confirm password so client marks reauth valid.
-    await reauthenticateInDialog(user);
     const exportDlg = await screen.findByRole("dialog", { name: /Export DNSSEC private key/ });
 
     // Simulate server expiring reauth window before submit.
@@ -310,6 +324,7 @@ describe("F20 DNSSEC import, export, and session reauthentication", () => {
   });
 
   it("invalidates recent reauthentication after a password change", async () => {
+    simulation.setPolicy({ require_reauth_for_download: true });
     await api.login("admin", simulatedPassword);
     await api.reauthenticate(simulatedPassword);
     await api.changePassword({
@@ -368,9 +383,8 @@ describe("F20 TSIG import, edit scope, rotate, and export", () => {
     });
     await user.click(within(rotatedDlg).getByRole("button", { name: "I have copied it" }));
 
-    // 4. Export TSIG key as BIND key stanza (requires reauth).
+    // 4. Export TSIG key as BIND key stanza (no reauth needed under default F23 policy).
     await user.click(await screen.findByRole("button", { name: "Export xfr-peer" }));
-    await reauthenticateInDialog(user);
     const expDlg = await screen.findByRole("dialog", { name: /Export TSIG key xfr-peer/ });
     await user.click(within(expDlg).getByLabelText("BIND key configuration stanza"));
     await user.click(within(expDlg).getByRole("button", { name: "Export secret" }));
@@ -483,7 +497,6 @@ describe("F20 TSIG import, edit scope, rotate, and export", () => {
 
     // Export from /keys/tsig.
     await user.click(await screen.findByRole("button", { name: "Export sha512-imp.example.net" }));
-    await reauthenticateInDialog(user);
     const expDlg = await screen.findByRole("dialog", {
       name: /Export TSIG key sha512-imp\.example\.net/,
     });
@@ -606,12 +619,15 @@ describe("F20 Server TLS & ACME management (/keys/tls)", () => {
     await user.click(within(rollDlg).getByRole("button", { name: "Roll account key" }));
     await screen.findByText("ACME account key rolled successfully.");
 
-    // Export server TLS private key (requires reauth).
+    // Export server TLS private key (default policy: no upfront reauth; voluntary encryption works).
     await user.click(screen.getByRole("button", { name: "Export TLS private key" }));
-    await reauthenticateInDialog(user);
     const expTlsDlg = await screen.findByRole("dialog", {
       name: "Export server TLS private key",
     });
+    await user.selectOptions(
+      within(expTlsDlg).getByLabelText("Export format"),
+      "pkcs8_encrypted_pem",
+    );
     await paste(
       user,
       within(expTlsDlg).getByLabelText("Encryption passphrase"),

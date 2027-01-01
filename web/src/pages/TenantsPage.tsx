@@ -103,7 +103,8 @@ export function TenantsPage() {
                   Zones {formatLimit(tenant.quotas.max_zones)} · RRsets{" "}
                   {formatLimit(tenant.quotas.max_rrsets)} · Groups{" "}
                   {formatLimit(tenant.quotas.max_record_groups)} · Views/zone{" "}
-                  {formatLimit(tenant.quotas.max_views_per_zone)}
+                  {formatLimit(tenant.quotas.max_views_per_zone)} · Certs{" "}
+                  {formatLimit(tenant.quotas.max_zone_certificates ?? 0)}
                 </Cell>
                 <Cell label="Allowed suffixes" className="code">
                   {tenant.allowed_zone_suffixes.length === 0 ? (
@@ -152,6 +153,7 @@ function NewTenantDialog({ pages, onCreated, onClose }: NewTenantDialogProps) {
   const [maxRRsets, setMaxRRsets] = useState("0");
   const [maxGroups, setMaxGroups] = useState("0");
   const [maxViews, setMaxViews] = useState("0");
+  const [maxCerts, setMaxCerts] = useState("0");
   const [suffixes, setSuffixes] = useState("");
   const [sentSlug, setSentSlug] = useState("");
   const [localErrors, setLocalErrors] = useState<Record<string, string>>({});
@@ -164,6 +166,7 @@ function NewTenantDialog({ pages, onCreated, onClose }: NewTenantDialogProps) {
     maxRRsets !== "0" ||
     maxGroups !== "0" ||
     maxViews !== "0" ||
+    maxCerts !== "0" ||
     suffixes !== "";
   const { guard, forget } = useUnsaved(dirty ? "The new tenant" : undefined);
   const close = () => {
@@ -202,10 +205,12 @@ function NewTenantDialog({ pages, onCreated, onClose }: NewTenantDialogProps) {
           const qRRsets = parseQuota(maxRRsets, "Max RRsets");
           const qGroups = parseQuota(maxGroups, "Max record groups");
           const qViews = parseQuota(maxViews, "Max views per zone");
+          const qCerts = parseQuota(maxCerts, "Max zone certificates");
           if (qZones.error) errs.max_zones = qZones.error;
           if (qRRsets.error) errs.max_rrsets = qRRsets.error;
           if (qGroups.error) errs.max_record_groups = qGroups.error;
           if (qViews.error) errs.max_views_per_zone = qViews.error;
+          if (qCerts.error) errs.max_zone_certificates = qCerts.error;
           setLocalErrors(errs);
           if (Object.keys(errs).length > 0) return;
 
@@ -218,6 +223,7 @@ function NewTenantDialog({ pages, onCreated, onClose }: NewTenantDialogProps) {
               max_rrsets: qRRsets.value ?? 0,
               max_record_groups: qGroups.value ?? 0,
               max_views_per_zone: qViews.value ?? 0,
+              max_zone_certificates: qCerts.value ?? 0,
             },
             allowed_zone_suffixes: parseSuffixes(suffixes),
           };
@@ -286,6 +292,14 @@ function NewTenantDialog({ pages, onCreated, onClose }: NewTenantDialogProps) {
             value={maxViews}
             onChange={setMaxViews}
             error={localErrors.max_views_per_zone}
+          />
+          <TextField
+            code
+            label="Max zone certificates"
+            hint="0 = unlimited"
+            value={maxCerts}
+            onChange={setMaxCerts}
+            error={localErrors.max_zone_certificates}
           />
         </div>
         <TextAreaField

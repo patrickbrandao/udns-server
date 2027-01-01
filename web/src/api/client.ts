@@ -13,6 +13,9 @@ import { transport } from "./transport";
 import type {
   Change,
   CloneZoneInput,
+  ConfigureZoneCertRequest,
+  CreateManagedKeyRequest,
+  CreateRecordCertRequest,
   Credentials,
   DnssecAction,
   DnssecKeyExportRequest,
@@ -30,6 +33,9 @@ import type {
   GroupRole,
   GroupRRsetPutRequest,
   ImportZoneInput,
+  ManagedKey,
+  ManagedKeyCsrRequest,
+  ManagedKeyExportRequest,
   MasterKeyRotateRequest,
   NewBatch,
   NewCatalogMember,
@@ -42,12 +48,16 @@ import type {
   PasswordChange,
   Permission,
   PermissionInput,
+  PqcKeyFormat,
   Problem,
   ReauthenticateRequest,
   RecordGroup,
   RecordGroupCreateRequest,
   RecordGroupUpdateRequest,
   RestoreTarget,
+  RevokeZoneCertRequest,
+  RollZoneAcmeAccountKeyRequest,
+  RotateManagedKeyRequest,
   RRsetInput,
   SearchMatchMode,
   SearchScope,
@@ -69,11 +79,15 @@ import type {
   TsigKeyExportRequest,
   TsigKeyRotateRequest,
   TsigKeyUpdateRequest,
+  UpdateManagedKeyRequest,
+  UploadZoneCertRequest,
   User,
   UserChange,
   View,
   ViewUpdate,
   Zone,
+  ZoneCertificate,
+  ZoneCertStatus,
   ZoneEcsChange,
   ZoneOptionsChange,
   ZoneRole,
@@ -233,6 +247,24 @@ export function currentGenerateRule(error: unknown): GenerateRule | undefined {
   return shapes.isGenerateRule(current) ? current : undefined;
 }
 
+/** The zone certificate as it is now, when a change of it was refused because it is not as it was read. */
+export function currentZoneCertificate(error: unknown): ZoneCertificate | undefined {
+  if (!(error instanceof ApiError) || !isProblem(error.problem, "version_conflict")) {
+    return undefined;
+  }
+  const { current } = error.problem;
+  return shapes.isZoneCertificate(current) ? current : undefined;
+}
+
+/** The managed key as it is now, when a change of it was refused because it is not as it was read. */
+export function currentManagedKey(error: unknown): ManagedKey | undefined {
+  if (!(error instanceof ApiError) || !isProblem(error.problem, "version_conflict")) {
+    return undefined;
+  }
+  const { current } = error.problem;
+  return shapes.isManagedKey(current) ? current : undefined;
+}
+
 /** Message of the first error of a 422 about the given field. */
 export function fieldError(error: unknown, field: string): Untrusted | undefined {
   if (!(error instanceof ApiError)) return undefined;
@@ -274,6 +306,8 @@ interface Options {
   session?: boolean;
   /** What the answer brings only once, as the secret of a new key. */
   secret?: "token" | "key" | undefined;
+  /** Additional request headers (e.g. X-UDNS-Export-Passphrase). */
+  headers?: Record<string, string> | undefined;
 }
 
 const defaultTimeoutMs = 60_000;
@@ -438,7 +472,7 @@ const forgeryHeader = { "X-UDNS-Request": "web" };
 /** What is sent. Making it fails before anything leaves. */
 function prepare(
   method: string,
-  { body, version, signal, session: withSession }: Options,
+  { body, version, signal, session: withSession, headers: extraHeaders }: Options,
 ): RequestInit {
   try {
     const headers = new Headers({ Accept: "application/json" });
@@ -447,6 +481,9 @@ function prepare(
     }
     if (withSession !== false && expectedAccount !== undefined) {
       headers.set("X-UDNS-Account", addressPart(expectedAccount));
+    }
+    if (extraHeaders !== undefined) {
+      for (const [name, value] of Object.entries(extraHeaders)) headers.set(name, value);
     }
     if (body !== undefined) headers.set("Content-Type", "application/json");
     // A version that no header can have, from a server that is not well, is refused here.
@@ -531,18 +568,20 @@ async function call<T>(
   }
 }
 
-/** Sends a GET request expecting a text response (BIND zone export, query log export). */
+/** Sends a GET request expecting a text response (BIND zone export, query log export, PEM artifacts). */
 async function callText(
   path: string,
-  expectedMedia: string,
+  expectedMedia: string | readonly string[],
   signal?: AbortSignal,
   timeoutMs = defaultTimeoutMs,
+  extraHeaders?: Record<string, string>,
 ): Promise<string> {
+  const allowed = typeof expectedMedia === "string" ? [expectedMedia] : expectedMedia;
   const timeout = withTimeout(signal, timeoutMs);
   try {
-    const request = prepare("GET", { signal: timeout.signal });
+    const request = prepare("GET", { signal: timeout.signal, headers: extraHeaders });
     const headers = new Headers(request.headers);
-    headers.set("Accept", `${expectedMedia}, application/problem+json`);
+    headers.set("Accept", `${allowed.join(", ")}, application/problem+json`);
     request.headers = headers;
     const offline = isOffline();
     const during = signIns;
@@ -558,7 +597,7 @@ async function callText(
     if (response.ok) {
       const contentType = response.headers.get("Content-Type")?.toLowerCase() ?? "";
       const media = contentType.split(";")[0]?.trim() ?? "";
-      if (response.status !== 200 || media !== expectedMedia) {
+      if (response.status !== 200 || !allowed.includes(media)) {
         throw foreignAnswer(response, undefined);
       }
       try {
@@ -706,7 +745,25 @@ export interface QueryExportFilter {
   limit?: number | undefined;
 }
 
+export type ZoneCertArtifactFile =
+  "privkey.pem" | "pubkey.pem" | "cert.pem" | "chain.pem" | "fullchain.pem" | "SHA256SUMS";
+
+export interface PrivateDownloadOptions {
+  encrypted?: boolean | undefined;
+  passphrase?: string | undefined;
+  pqcFormat?: PqcKeyFormat | undefined;
+  signal?: AbortSignal | undefined;
+}
+
 const zonePath = (zone: AnyText) => `/zones/${addressPart(zone)}`;
+const zoneCertPath = (zone: AnyText, certId?: string) =>
+  certId === undefined || certId === "default"
+    ? `${zonePath(zone)}/certificate`
+    : `${zonePath(zone)}/certificates/${addressPart(certId)}`;
+const managedKeyBase = (zone: AnyText | null | undefined, keyId: string) =>
+  zone === undefined || zone === null
+    ? `/keys/managed/${addressPart(keyId)}`
+    : `${zonePath(zone)}/keys/${addressPart(keyId)}`;
 const groupPath = (group: AnyText) => `/record-groups/${addressPart(group)}`;
 const userPath = (username: AnyText) => `/users/${addressPart(username)}`;
 const tenantPath = (slug: AnyText) => `/tenants/${addressPart(slug)}`;
@@ -1411,4 +1468,275 @@ export const api = {
       }),
       { signal },
     ),
+
+  // --- F23 Zone Certificates and Managed Asymmetric / PQC Keys ---
+  zoneCertificate: (zone: AnyText, signal: AbortSignal) =>
+    call(shapes.isZoneCertificate, "GET", `${zonePath(zone)}/certificate`, { signal }),
+  listZoneCertificates: (
+    zone: AnyText,
+    pagination: string | null | ListPagination,
+    signal: AbortSignal,
+  ) =>
+    call(
+      shapes.isZoneCertificates,
+      "GET",
+      query(`${zonePath(zone)}/certificates`, pageQueryParams(pagination)),
+      { signal },
+    ),
+  getZoneCertificate: (zone: AnyText, certId: string, signal: AbortSignal) =>
+    call(shapes.isZoneCertificate, "GET", zoneCertPath(zone, certId), { signal }),
+  createRecordCertificate: (zone: AnyText, body: CreateRecordCertRequest) =>
+    call(shapes.isZoneCertificate, "POST", `${zonePath(zone)}/certificates`, { body }),
+  configureZoneCertificate: (
+    zone: AnyText,
+    certId: string,
+    body: ConfigureZoneCertRequest,
+    version?: string | null,
+  ) =>
+    call(
+      shapes.isZoneCertificate,
+      "PUT",
+      certId === "default"
+        ? `${zonePath(zone)}/certificate/config`
+        : `${zonePath(zone)}/certificates/${addressPart(certId)}`,
+      {
+        body,
+        ...(version !== undefined && version !== null && version !== "" ? { version } : {}),
+      },
+    ),
+  renewZoneCertificate: (zone: AnyText, certId = "default") =>
+    call(shapes.isZoneCertificate, "POST", `${zoneCertPath(zone, certId)}/renew`),
+  revokeZoneCertificate: (zone: AnyText, certId: string, body: RevokeZoneCertRequest) =>
+    call(shapes.isZoneCertificate, "POST", `${zoneCertPath(zone, certId)}/revoke`, { body }),
+  uploadZoneCertificate: (
+    zone: AnyText,
+    certId: string,
+    body: UploadZoneCertRequest,
+    version?: string | null,
+  ) =>
+    call(shapes.isZoneCertificate, "PUT", `${zoneCertPath(zone, certId)}/upload`, {
+      body,
+      ...(version !== undefined && version !== null && version !== "" ? { version } : {}),
+    }),
+  deleteZoneCertificate: (
+    zone: AnyText,
+    certId: string,
+    options: { keepHistory?: boolean; version?: string | null } = {},
+  ) =>
+    call(
+      shapes.isNothing,
+      "DELETE",
+      query(zoneCertPath(zone, certId), {
+        keep_history: options.keepHistory ? "true" : undefined,
+      }),
+      options.version !== undefined && options.version !== null && options.version !== ""
+        ? { version: options.version }
+        : {},
+    ),
+  zoneCertificateBundle: (
+    zone: AnyText,
+    certId = "default",
+    options: PrivateDownloadOptions = {},
+  ) =>
+    call(
+      shapes.isZoneCertificateBundle,
+      "GET",
+      query(`${zoneCertPath(zone, certId)}/bundle`, {
+        encrypted: options.encrypted ? "true" : undefined,
+        pqc_format: options.pqcFormat,
+      }),
+      {
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+        ...(options.passphrase !== undefined && options.passphrase !== ""
+          ? { headers: { "X-UDNS-Export-Passphrase": options.passphrase } }
+          : {}),
+      },
+    ),
+  zoneCertificateFile: (
+    zone: AnyText,
+    certId: string,
+    file: ZoneCertArtifactFile,
+    options: PrivateDownloadOptions = {},
+  ) =>
+    callText(
+      query(`${zoneCertPath(zone, certId)}/files/${addressPart(file)}`, {
+        encrypted: options.encrypted ? "true" : undefined,
+        pqc_format: options.pqcFormat,
+      }),
+      ["application/x-pem-file", "text/plain"],
+      options.signal,
+      defaultTimeoutMs,
+      options.passphrase !== undefined && options.passphrase !== ""
+        ? { "X-UDNS-Export-Passphrase": options.passphrase }
+        : undefined,
+    ),
+  zoneCertificateHistory: (
+    zone: AnyText,
+    certId: string,
+    pagination: string | null | ListPagination,
+    signal: AbortSignal,
+  ) =>
+    call(
+      shapes.isZoneCertificateHistory,
+      "GET",
+      query(`${zoneCertPath(zone, certId)}/history`, pageQueryParams(pagination)),
+      { signal },
+    ),
+  zoneCertificateVersion: (
+    zone: AnyText,
+    certId: string,
+    version: number,
+    options: PrivateDownloadOptions & { includePrivate?: boolean } = {},
+  ) =>
+    call(
+      shapes.isZoneCertificateVersionDetail,
+      "GET",
+      query(`${zoneCertPath(zone, certId)}/history/${String(version)}`, {
+        include_private: options.includePrivate ? "true" : undefined,
+        encrypted: options.encrypted ? "true" : undefined,
+        pqc_format: options.pqcFormat,
+      }),
+      {
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+        ...(options.passphrase !== undefined && options.passphrase !== ""
+          ? { headers: { "X-UDNS-Export-Passphrase": options.passphrase } }
+          : {}),
+      },
+    ),
+
+  allZoneCertificates: (
+    filter: { zone?: string | undefined; status?: ZoneCertStatus | "" | undefined },
+    pagination: string | null | ListPagination,
+    signal: AbortSignal,
+  ) =>
+    call(
+      shapes.isZoneCertInventoryPage,
+      "GET",
+      query("/keys/zone-certificates", {
+        zone: filter.zone,
+        status: filter.status !== "" ? filter.status : undefined,
+        ...pageQueryParams(pagination),
+      }),
+      { signal },
+    ),
+  zoneCertProfiles: (signal: AbortSignal) =>
+    call(shapes.isZoneCertProfilesResponse, "GET", "/keys/zone-certificates/profiles", { signal }),
+  rollZoneAcmeAccountKey: (profile: string, body: RollZoneAcmeAccountKeyRequest = {}) =>
+    call(
+      shapes.isRollZoneAcmeAccountKeyResponse,
+      "POST",
+      `/keys/zone-certificates/accounts/${addressPart(profile)}/roll-key`,
+      { body },
+    ),
+
+  listZoneManagedKeys: (
+    zone: AnyText,
+    pagination: string | null | ListPagination,
+    signal: AbortSignal,
+  ) =>
+    call(
+      shapes.isManagedKeys,
+      "GET",
+      query(`${zonePath(zone)}/keys`, pageQueryParams(pagination)),
+      { signal },
+    ),
+  allManagedKeys: (
+    filter: { zone?: string | undefined; scope?: "all" | "zone" | "global" | undefined },
+    pagination: string | null | ListPagination,
+    signal: AbortSignal,
+  ) =>
+    call(
+      shapes.isManagedKeys,
+      "GET",
+      query("/keys/managed", {
+        zone: filter.zone,
+        scope: filter.scope,
+        ...pageQueryParams(pagination),
+      }),
+      { signal },
+    ),
+  createManagedKey: (zone: AnyText | null | undefined, body: CreateManagedKeyRequest) =>
+    call(
+      shapes.isManagedKeyDetail,
+      "POST",
+      zone === undefined || zone === null ? "/keys/managed" : `${zonePath(zone)}/keys`,
+      { body },
+    ),
+  getManagedKey: (zone: AnyText | null | undefined, keyId: string, signal: AbortSignal) =>
+    call(shapes.isManagedKeyDetail, "GET", managedKeyBase(zone, keyId), { signal }),
+  updateManagedKey: (
+    zone: AnyText | null | undefined,
+    keyId: string,
+    body: UpdateManagedKeyRequest,
+    version?: string | null,
+  ) =>
+    call(shapes.isManagedKey, "PUT", managedKeyBase(zone, keyId), {
+      body,
+      ...(version !== undefined && version !== null && version !== "" ? { version } : {}),
+    }),
+  deleteManagedKey: (zone: AnyText | null | undefined, keyId: string, version?: string | null) =>
+    call(
+      shapes.isNothing,
+      "DELETE",
+      managedKeyBase(zone, keyId),
+      version !== undefined && version !== null && version !== "" ? { version } : {},
+    ),
+  rotateManagedKey: (
+    zone: AnyText | null | undefined,
+    keyId: string,
+    body: RotateManagedKeyRequest,
+  ) => call(shapes.isManagedKeyDetail, "POST", `${managedKeyBase(zone, keyId)}/rotate`, { body }),
+  listManagedKeyVersions: (
+    zone: AnyText | null | undefined,
+    keyId: string,
+    pagination: string | null | ListPagination,
+    signal: AbortSignal,
+  ) =>
+    call(
+      shapes.isManagedKeyVersions,
+      "GET",
+      query(`${managedKeyBase(zone, keyId)}/versions`, pageQueryParams(pagination)),
+      { signal },
+    ),
+  getManagedKeyPrivate: (
+    zone: AnyText | null | undefined,
+    keyId: string,
+    version: number | "latest",
+    options: PrivateDownloadOptions = {},
+  ) =>
+    call(
+      shapes.isManagedKeyPrivateResponse,
+      "GET",
+      query(`${managedKeyBase(zone, keyId)}/versions/${String(version)}/private`, {
+        pqc_format: options.pqcFormat,
+        encrypted: options.encrypted ? "true" : undefined,
+      }),
+      {
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+        ...(options.passphrase !== undefined && options.passphrase !== ""
+          ? { headers: { "X-UDNS-Export-Passphrase": options.passphrase } }
+          : {}),
+      },
+    ),
+  exportManagedKey: (
+    zone: AnyText | null | undefined,
+    keyId: string,
+    version: number | "latest",
+    body: ManagedKeyExportRequest,
+  ) =>
+    call(
+      shapes.isManagedKeyPrivateResponse,
+      "POST",
+      `${managedKeyBase(zone, keyId)}/versions/${String(version)}/export`,
+      { body, harmless: true },
+    ),
+  generateManagedKeyCsr: (
+    zone: AnyText | null | undefined,
+    keyId: string,
+    body: ManagedKeyCsrRequest,
+  ) =>
+    call(shapes.isManagedKeyCsrResponse, "POST", `${managedKeyBase(zone, keyId)}/csr`, {
+      body,
+      harmless: true,
+    }),
 };

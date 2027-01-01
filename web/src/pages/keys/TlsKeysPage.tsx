@@ -12,7 +12,7 @@ import type {
 } from "../../api/types";
 import { useAction } from "../../hooks/useAction";
 import { useResource } from "../../hooks/useResource";
-import { useSession } from "../../session/context";
+import { useAccount, useSession } from "../../session/context";
 import { ActionError, ChangeError, ResourceView } from "../../ui/Async";
 import { Badge } from "../../ui/Badge";
 import { Button } from "../../ui/Button";
@@ -39,11 +39,18 @@ const csrAlgorithmOptions = [
 ] as const;
 
 const tlsExportFormatOptions = [
+  { value: "pkcs8_pem", label: "Unencrypted PKCS#8 PEM (default)" },
   {
     value: "pkcs8_encrypted_pem",
-    label: "Encrypted PKCS#8 PEM (recommended, passphrase >= 12 chars)",
+    label: "Encrypted PKCS#8 PEM (optional passphrase >= 12 chars)",
   },
-  { value: "pkcs8_pem", label: "Unencrypted PKCS#8 PEM" },
+] as const;
+
+const tlsEncryptedOnlyOptions = [
+  {
+    value: "pkcs8_encrypted_pem",
+    label: "Encrypted PKCS#8 PEM (required by server policy, passphrase >= 12 chars)",
+  },
 ] as const;
 
 const sourceLabels: Record<TlsStatus["source"], string> = {
@@ -735,9 +742,16 @@ export function TlsKeysPage() {
 }
 
 function TlsExportDialog({ target, onClose }: { target: TlsExportTarget; onClose: () => void }) {
+  const account = useAccount();
   const { isRecentlyReauthenticated, clearReauthenticated } = useSession();
-  const [needsReauth, setNeedsReauth] = useState(() => !isRecentlyReauthenticated());
-  const [format, setFormat] = useState<TlsExportFormat>("pkcs8_encrypted_pem");
+  const requireReauth = Boolean(account.policy?.require_reauth_for_download);
+  const requireEncrypted = Boolean(account.policy?.require_encrypted_export);
+  const [needsReauth, setNeedsReauth] = useState(
+    () => requireReauth && !isRecentlyReauthenticated(),
+  );
+  const [format, setFormat] = useState<TlsExportFormat>(() =>
+    requireEncrypted ? "pkcs8_encrypted_pem" : "pkcs8_pem",
+  );
   const [passphrase, setPassphrase] = useState("");
   const [confirmPassphrase, setConfirmPassphrase] = useState("");
   const [localError, setLocalError] = useState<string>();
@@ -832,7 +846,7 @@ function TlsExportDialog({ target, onClose }: { target: TlsExportTarget; onClose
           <SelectField
             label="Export format"
             value={format}
-            options={tlsExportFormatOptions}
+            options={requireEncrypted ? tlsEncryptedOnlyOptions : tlsExportFormatOptions}
             onChange={(value) => {
               setFormat(value as TlsExportFormat);
               setLocalError(undefined);

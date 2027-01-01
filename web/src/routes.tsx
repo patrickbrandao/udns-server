@@ -14,9 +14,11 @@ import { RecordGroupLayout } from "./pages/groups/RecordGroupLayout";
 import { RecordGroupsPage } from "./pages/groups/RecordGroupsPage";
 import { DnssecKeysInventoryPage } from "./pages/keys/DnssecKeysInventoryPage";
 import { KeysLayout } from "./pages/keys/KeysLayout";
+import { ManagedKeysPage } from "./pages/keys/ManagedKeysPage";
 import { SystemKeysPage } from "./pages/keys/SystemKeysPage";
 import { TlsKeysPage } from "./pages/keys/TlsKeysPage";
 import { TsigKeysInventoryPage } from "./pages/keys/TsigKeysInventoryPage";
+import { ZoneCertificatesPage } from "./pages/keys/ZoneCertificatesPage";
 import { LoggingPage } from "./pages/LoggingPage";
 import { LoginPage } from "./pages/LoginPage";
 import { LogsLayout } from "./pages/LogsLayout";
@@ -34,6 +36,7 @@ import { TenantsPage } from "./pages/TenantsPage";
 import { TreePage } from "./pages/TreePage";
 import { UserPage } from "./pages/UserPage";
 import { UsersPage } from "./pages/UsersPage";
+import { CertificatePage } from "./pages/zone/CertificatePage";
 import { DnssecPage } from "./pages/zone/DnssecPage";
 import { GeneratePage } from "./pages/zone/GeneratePage";
 import { HistoryPage } from "./pages/zone/HistoryPage";
@@ -89,6 +92,7 @@ export const routes: RouteObject[] = [
                   page("generate", "zone-viewer", <GeneratePage />),
                   page("views", "zone-viewer", <ViewsPage />),
                   page("dnssec", "zone-viewer", <DnssecPage />),
+                  page("certificate", "zone-viewer", <CertificatePage />),
                   page("transfers", "zone-viewer", <TransfersPage />),
                   page("history", "zone-viewer", <HistoryPage />),
                   page("tsig-keys", "zone-editor", <TsigKeysPage />),
@@ -118,6 +122,8 @@ export const routes: RouteObject[] = [
                 contained(<SectionError />, [
                   page("", "account", <DnssecKeysInventoryPage />),
                   page("tsig", "account", <TsigKeysInventoryPage />),
+                  page("zone-certificates", "account", <ZoneCertificatesPage />),
+                  page("managed", "account", <ManagedKeysPage />),
                   page("tls", "administrator", <TlsKeysPage />),
                   page("system", "administrator", <SystemKeysPage />),
                 ]),

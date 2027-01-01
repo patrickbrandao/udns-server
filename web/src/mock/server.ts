@@ -8,6 +8,9 @@ import type {
   CatalogMembers,
   Change,
   CloneZoneInput,
+  ConfigureZoneCertRequest,
+  CreateManagedKeyRequest,
+  CreateRecordCertRequest,
   CreatedToken,
   CreatedTsigKey,
   CreatedZones,
@@ -58,7 +61,15 @@ import type {
   HistoryChange,
   ImportZoneInput,
   ImportZoneResult,
+  KeyPolicyPublic,
   KeysSummary,
+  ManagedKey,
+  ManagedKeyCsrRequest,
+  ManagedKeyCsrResponse,
+  ManagedKeyDetail,
+  ManagedKeyExportRequest,
+  ManagedKeyPrivateResponse,
+  ManagedKeyVersion,
   MasterKeyRotateRequest,
   MasterKeyRotateResponse,
   MeTenant,
@@ -84,7 +95,11 @@ import type {
   RecordGroupCreateRequest,
   RecordGroupUpdateRequest,
   RestoreTarget,
+  RevokeZoneCertRequest,
   Role,
+  RollZoneAcmeAccountKeyRequest,
+  RollZoneAcmeAccountKeyResponse,
+  RotateManagedKeyRequest,
   RRset,
   RRsetInput,
   SearchMatchMode,
@@ -122,6 +137,8 @@ import type {
   TsigKeyInventoryItem,
   TsigKeyRotateRequest,
   TsigKeyUpdateRequest,
+  UpdateManagedKeyRequest,
+  UploadZoneCertRequest,
   User,
   UserChange,
   View,
@@ -131,6 +148,12 @@ import type {
   ViewUpdate,
   Zone,
   ZoneCapabilities,
+  ZoneCertInventoryPage,
+  ZoneCertProfilesResponse,
+  ZoneCertificate,
+  ZoneCertificateBundle,
+  ZoneCertificateVersionDetail,
+  ZoneCertificateVersionSummary,
   ZoneCompact,
   ZoneEcsChange,
   ZoneKind,
@@ -156,8 +179,14 @@ import { canonicalType } from "../dns/records";
 import { checkGroupChanges, checkZone, passwordProblem } from "./rules";
 import { scenario } from "./scenario";
 import {
+  ASYMMETRIC_ALGORITHMS,
+  CERT_ELIGIBLE_RECORD_TYPES,
+  lookupAlgorithm,
+} from "../api/algorithms";
+import {
   applyBatch,
   applyGroupBatchState,
+  buildZoneCertVersion,
   changeOf,
   changeOfSet,
   createState,
@@ -166,6 +195,7 @@ import {
   groupChangeOf,
   groupChangeOfSet,
   isoAt,
+  managedKeyStorageKey,
   newKey,
   newZone,
   nextVersion,
@@ -176,12 +206,15 @@ import {
   viewGroupSetIn,
   viewSet,
   viewSetIn,
+  zoneCertStorageKey,
   type BatchInfo,
   type State,
   type StoredChange,
   type StoredGenerateRule,
   type StoredGroupChange,
   type StoredGroupSet,
+  type StoredManagedKey,
+  type StoredManagedKeyVersion,
   type StoredRecordGroup,
   type StoredSet,
   type StoredSetMeta,
@@ -189,6 +222,8 @@ import {
   type StoredUser,
   type StoredView,
   type StoredZone,
+  type StoredZoneCertificate,
+  type StoredZoneCertVersion,
 } from "./state";
 
 /**
@@ -210,6 +245,10 @@ export const simulation = {
   /** Ends the session, as 30 minutes without use do. */
   expireSession() {
     state.session = null;
+  },
+  /** Updates F23 key and certificate policy flags in memory for tests. */
+  setPolicy(partial: Partial<KeyPolicyPublic>) {
+    state.policy = { ...state.policy, ...partial };
   },
   /** Ends every DNSSEC waiting period. */
   finishWaits() {
@@ -318,6 +357,8 @@ interface Context {
   fromInterface: boolean;
   /** The account that the client expects the session to belong to, if sent. */
   expectedAccount: string | null;
+  /** Optional passphrase sent in X-UDNS-Export-Passphrase for encrypted downloads. */
+  exportPassphrase: string | null;
 }
 
 function checkAccount(ctx: Context, user: StoredUser): void {
@@ -354,9 +395,12 @@ const allCapabilityNames: readonly CapabilityName[] = [
   "manage_groups_binding",
   "manage_generate",
   "manage_options",
+  "manage_certificates",
+  "download_certificates",
 ];
 
 function unionCaps(a: ZoneCapabilities, b: ZoneCapabilities): ZoneCapabilities {
+  const manageCerts = Boolean(a.manage_certificates) || Boolean(b.manage_certificates);
   return {
     manage_dnssec: a.manage_dnssec || b.manage_dnssec,
     manage_views: a.manage_views || b.manage_views,
@@ -365,6 +409,9 @@ function unionCaps(a: ZoneCapabilities, b: ZoneCapabilities): ZoneCapabilities {
     manage_groups_binding: a.manage_groups_binding || b.manage_groups_binding,
     manage_generate: a.manage_generate || b.manage_generate,
     manage_options: a.manage_options || b.manage_options,
+    manage_certificates: manageCerts,
+    download_certificates:
+      manageCerts || Boolean(a.download_certificates) || Boolean(b.download_certificates),
   };
 }
 
@@ -376,7 +423,9 @@ function anyCap(c: ZoneCapabilities): boolean {
     c.manage_tsig ||
     c.manage_groups_binding ||
     c.manage_generate ||
-    c.manage_options
+    c.manage_options ||
+    Boolean(c.manage_certificates) ||
+    Boolean(c.download_certificates)
   );
 }
 
@@ -822,6 +871,7 @@ function account(user: StoredUser, includeMeSummary = false): Account {
     must_change_password,
     tenants: userTenantsOf(user),
     accessible_group_count: groupCount,
+    policy: { ...state.policy },
   };
 }
 
@@ -877,6 +927,11 @@ function viewZone(user: StoredUser, zone: StoredZone): Zone {
       generateWarnings = computeGenerateWarnings(zone, "", collected, user);
     }
   }
+  const defaultCert = state.zoneCerts.get(zoneCertStorageKey(zone.name, "default"));
+  const dns01Enabled = Boolean(
+    defaultCert &&
+    (defaultCert.dns01_enabled || (defaultCert.enabled && defaultCert.mode === "acme")),
+  );
   return {
     name: zone.name,
     kind: zone.kind,
@@ -901,6 +956,8 @@ function viewZone(user: StoredUser, zone: StoredZone): Zone {
     default_view_role: ev.defaultViewRole,
     accessible_views: ev.accessibleViews,
     capabilities: ev.capabilities,
+    dns01_enabled: dns01Enabled,
+    certificate_status: defaultCert ? defaultCert.status : null,
     ...(hasDefault && zone.transfer !== null ? { transfer: structuredClone(zone.transfer) } : {}),
     ...(recordGroups.length > 0 ? { record_groups: recordGroups } : {}),
     ...(groupWarnings.length > 0 ? { group_warnings: groupWarnings } : {}),
@@ -3142,6 +3199,12 @@ function requireReauth(): void {
   }
 }
 
+function requireDownloadReauth(): void {
+  if (state.policy.require_reauth_for_download) {
+    requireReauth();
+  }
+}
+
 function me(ctx: Context, user: StoredUser): Account {
   if (ctx.path[1] === "password") {
     const { current_password, new_password } = ctx.body as PasswordChange;
@@ -3449,6 +3512,66 @@ function createZones(body: NewZones, user: StoredUser): Zone[] {
       body.transfer === undefined || body.transfer === null ? null : structuredClone(body.transfer),
       tenantId,
     );
+    const wantAutoCert =
+      body.auto_certificate ??
+      (state.policy.zone_certificates_enabled && state.policy.zone_certificates_default_enabled);
+    if (wantAutoCert && kind === "primary" && !isReverseZoneName(name)) {
+      const now = isoAt(0);
+      const key = ensureDefaultManagedKey(zone.name, "ecdsa-p384");
+      const v1 = buildZoneCertVersion(`${zone.name}-default`, 1, {
+        mode: "acme",
+        profile: "letsencrypt",
+        acme_profile: "classic",
+        key_id: key.key_id,
+        key_is_global: false,
+        key_version: key.current_version,
+        key_algorithm: key.algorithm,
+        sans: [zone.name, `*.${zone.name}`],
+        issuer: "CN=Simulated Let's Encrypt E6",
+        not_before: now,
+        not_after: isoAt(90 * day),
+        issued_at: now,
+      });
+      const createdCert: StoredZoneCertificate = {
+        zone: zone.name,
+        cert_id: "default",
+        scope: "zone",
+        record_name: null,
+        mode: "acme",
+        enabled: true,
+        dns01_enabled: true,
+        profile: "letsencrypt",
+        acme_profile: "classic",
+        include_apex: true,
+        include_wildcard: true,
+        extra_sans: [],
+        key_id: key.key_id,
+        key_is_global: false,
+        key_version: key.current_version,
+        key_algorithm: key.algorithm,
+        rotate_on_renew: false,
+        status: "waiting_delegation",
+        current_version: 1,
+        sans: [zone.name, `*.${zone.name}`],
+        issuer: v1.issuer,
+        serial: v1.serial,
+        not_before: v1.not_before,
+        not_after: v1.not_after,
+        hashes: v1.hashes,
+        etag: v1.etag,
+        last_error: null,
+        last_error_code: null,
+        failure_count: 0,
+        last_attempt_at: now,
+        next_attempt_at: isoAt(30_000),
+        ari_window: null,
+        created_at: now,
+        updated_at: now,
+        version: nextVersion(state),
+        history: [v1],
+      };
+      state.zoneCerts.set(zoneCertStorageKey(zone.name, "default"), createdCert);
+    }
     audit(user, "zone.create", name, tenantId === null ? null : `tenant=${tenantId}`);
     return viewZone(user, zone);
   });
@@ -3622,6 +3745,25 @@ function applyChanges(
       if (c.override_groups) nextMeta.override_groups = true;
       else delete nextMeta.override_groups;
     }
+    if (c.auto_certificate !== undefined) {
+      if (c.auto_certificate) nextMeta.auto_certificate = true;
+      else delete nextMeta.auto_certificate;
+    }
+    if (c.certificate_key_id === null || c.certificate_key_id === "") {
+      delete nextMeta.certificate_key_id;
+    } else if (c.certificate_key_id !== undefined) {
+      nextMeta.certificate_key_id = c.certificate_key_id;
+    }
+    if (c.certificate_profile === null || c.certificate_profile === "") {
+      delete nextMeta.certificate_profile;
+    } else if (c.certificate_profile !== undefined) {
+      nextMeta.certificate_profile = c.certificate_profile;
+    }
+    if (c.certificate_extra_sans === null || c.certificate_extra_sans?.length === 0) {
+      delete nextMeta.certificate_extra_sans;
+    } else if (c.certificate_extra_sans !== undefined) {
+      nextMeta.certificate_extra_sans = c.certificate_extra_sans;
+    }
     const explicitWeights =
       c.weights !== undefined && c.weights !== null && c.weights.length > 0 ? c.weights : undefined;
     const canonical = canonicalizeIPChange(c.type, c.records, explicitWeights);
@@ -3659,7 +3801,11 @@ function applyChanges(
   const problems = singleSet
     ? checkedProblems.map((p) => ({ ...p, index: null }))
     : checkedProblems;
-  return edit(ctx, user, zone, effectiveChanges, problems, sets, metaMap, view?.name ?? "");
+  const result = edit(ctx, user, zone, effectiveChanges, problems, sets, metaMap, view?.name ?? "");
+  if (ctx.query.get("dry_run") !== "true" && view === undefined && result.batch !== null) {
+    syncRecordCertsFromChanges(zone, changes);
+  }
+  return result;
 }
 
 function batches(ctx: Context, user: StoredUser, zone: StoredZone): EditResult {
@@ -3734,6 +3880,16 @@ function singleRrset(
       ...(body.sync_ptr !== undefined ? { sync_ptr: body.sync_ptr } : {}),
       ...(body.weights !== undefined ? { weights: body.weights } : {}),
       ...(body.override_groups !== undefined ? { override_groups: body.override_groups } : {}),
+      ...(body.auto_certificate !== undefined ? { auto_certificate: body.auto_certificate } : {}),
+      ...(body.certificate_key_id !== undefined
+        ? { certificate_key_id: body.certificate_key_id }
+        : {}),
+      ...(body.certificate_profile !== undefined
+        ? { certificate_profile: body.certificate_profile }
+        : {}),
+      ...(body.certificate_extra_sans !== undefined
+        ? { certificate_extra_sans: body.certificate_extra_sans }
+        : {}),
     };
     validatePutMeta(change, view, null);
     return withTag(applyChanges(ctx, user, zone, view, sets, [change], true));
@@ -4050,7 +4206,7 @@ function dnssecImportKey(ctx: Context, user: StoredUser, zone: StoredZone): Answ
 
 function dnssecExportKey(ctx: Context, user: StoredUser, zone: StoredZone, keyId: string): Answer {
   requireCapability(user, zone, "manage_dnssec");
-  requireReauth();
+  requireDownloadReauth();
   const key = zone.dnssec.keys.find((k) => k.id === keyId);
   if (key === undefined) throw notFound();
   if (key.private_status !== "present") {
@@ -4060,8 +4216,15 @@ function dnssecExportKey(ctx: Context, user: StoredUser, zone: StoredZone, keyId
     );
   }
   const body = ctx.body as DnssecKeyExportRequest;
-  const format = body.format ?? "pkcs8_encrypted_pem";
+  const requireEnc = state.policy.require_encrypted_export;
+  const format = body.format ?? (requireEnc ? "pkcs8_encrypted_pem" : "pkcs8_pem");
   const pass = body.passphrase ?? "";
+  if (requireEnc && format !== "pkcs8_encrypted_pem") {
+    throw invalid(
+      "format",
+      "Server policy requires pkcs8_encrypted_pem with a passphrase of at least 12 characters.",
+    );
+  }
   if (format === "pkcs8_encrypted_pem") {
     if (pass.length < 12) {
       throw invalid(
@@ -4339,7 +4502,7 @@ function tsigKeys(
     );
   }
   if (id !== undefined && subAction === "export" && ctx.method === "POST") {
-    requireReauth();
+    requireDownloadReauth();
     const key = zone.tsigKeys.find((k) => k.id === id);
     if (key === undefined) throw notFound();
     if (key.private_status === "missing") {
@@ -4650,6 +4813,10 @@ function tokens(ctx: Context, user: StoredUser, id?: string) {
     ...(body.rules && body.rules.length > 0 ? { rules: body.rules } : {}),
     manage_keys: Boolean(body.manage_keys),
     export_private_keys: Boolean(body.export_private_keys),
+    download_zone_certificates: Boolean(body.download_zone_certificates),
+    ...(body.certificates && body.certificates.length > 0
+      ? { certificates: [...body.certificates] }
+      : {}),
     created_at: isoAt(0),
     expires_at: body.expires_at,
     last_used_at: null,
@@ -4844,12 +5011,27 @@ function permissions(ctx: Context, caller: StoredUser, user: StoredUser, zoneNam
     const merged: ZoneCapabilities = {
       ...caps,
       ...body.capabilities,
+      ...(body.capabilities.manage_certificates ? { download_certificates: true } : {}),
     };
-    if ((body.role === "none" || body.role === "viewer") && anyCap(merged)) {
-      throw invalid("capabilities", "Capabilities require role editor or zone_admin.");
+    const nonDownloadAny =
+      merged.manage_dnssec ||
+      merged.manage_views ||
+      merged.manage_transfers ||
+      merged.manage_tsig ||
+      merged.manage_groups_binding ||
+      merged.manage_generate ||
+      merged.manage_options ||
+      Boolean(merged.manage_certificates);
+    if (body.role === "none" && anyCap(merged)) {
+      throw invalid("capabilities", "Capabilities require role viewer, editor, or zone_admin.");
     }
-    caps =
-      body.role === "none" || body.role === "viewer" ? defaultZoneCapabilities("none") : merged;
+    if (body.role === "viewer" && nonDownloadAny) {
+      throw invalid(
+        "capabilities",
+        "Viewer role only allows the download_certificates capability.",
+      );
+    }
+    caps = body.role === "none" ? defaultZoneCapabilities("none") : merged;
   }
   const recordRules = body.record_rules ?? [];
   if (recordRules.length > 0 && (body.capabilities === undefined || body.capabilities === null)) {
@@ -4965,12 +5147,14 @@ function validateTenantFields(
     max_rrsets: q.max_rrsets ?? 0,
     max_record_groups: q.max_record_groups ?? 0,
     max_views_per_zone: q.max_views_per_zone ?? 0,
+    max_zone_certificates: q.max_zone_certificates ?? 0,
   };
   for (const [field, val, max] of [
     ["max_zones", quotas.max_zones, 1_000_000],
     ["max_rrsets", quotas.max_rrsets, 1_000_000],
     ["max_record_groups", quotas.max_record_groups, 1_000_000],
     ["max_views_per_zone", quotas.max_views_per_zone, 32],
+    ["max_zone_certificates", quotas.max_zone_certificates, 1_000_000],
   ] as const) {
     if (!Number.isInteger(val) || val < 0 || val > max) {
       throw invalid("quotas", `${field} must be a whole number from 0 to ${String(max)}.`);
@@ -5244,6 +5428,12 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
       return dnssec(ctx, user, zone, extra, third, rest[3]);
     case "tsig-keys":
       return tsigKeys(ctx, user, zone, extra, third);
+    case "certificate":
+      return zoneCertSingleRoute(ctx, user, zone, "default", rest.slice(1));
+    case "certificates":
+      return zoneCertsCollectionRoute(ctx, user, zone, rest.slice(1));
+    case "keys":
+      return managedKeysRoute(ctx, user, zone, rest.slice(1));
     case "query-log": {
       requireCapability(user, zone, "manage_options");
       requireMatch(ctx, viewZone(user, zone), ownVersion);
@@ -6671,18 +6861,22 @@ function keysSummary(user: StoredUser): KeysSummary {
           group_secret_rotating: state.systemKeys.groupSecretHasPrevious,
         }
       : null,
+    zone_certificates: computeZoneCertsSummary(user),
+    managed_keys: computeManagedKeysSummary(user),
+    policy: { ...state.policy },
   };
 }
 
-function keysRoutes(
-  ctx: Context,
-  user: StoredUser,
-  section?: string,
-  extra?: string,
-  third?: string,
-) {
+function keysRoutes(ctx: Context, user: StoredUser, section?: string, rest: string[] = []) {
+  const [extra, third] = rest;
   if (section === undefined && ctx.method === "GET") {
     return keysSummary(user);
+  }
+  if (section === "zone-certificates") {
+    return globalZoneCertsRoute(ctx, user, rest);
+  }
+  if (section === "managed") {
+    return managedKeysRoute(ctx, user, null, rest);
   }
   if (section === "dnssec" && extra === undefined && ctx.method === "GET") {
     const zoneFilter = (ctx.query.get("zone") ?? "").trim().toLowerCase();
@@ -6851,10 +7045,17 @@ function keysRoutes(
       }
     }
     if (extra === "export" && third === undefined && ctx.method === "POST") {
-      requireReauth();
+      requireDownloadReauth();
       const body = ctx.body as TlsKeyExportRequest;
-      const format = body.format ?? "pkcs8_encrypted_pem";
+      const requireEnc = state.policy.require_encrypted_export;
+      const format = body.format ?? (requireEnc ? "pkcs8_encrypted_pem" : "pkcs8_pem");
       const pass = body.passphrase ?? "";
+      if (requireEnc && format !== "pkcs8_encrypted_pem") {
+        throw invalid(
+          "format",
+          "Server policy requires pkcs8_encrypted_pem with a passphrase of at least 12 characters.",
+        );
+      }
       if (format === "pkcs8_encrypted_pem") {
         if (pass.length < 12) {
           throw invalid(
@@ -7872,6 +8073,1362 @@ function searchRecordsRoute(ctx: Context, user: StoredUser): SearchRecordsPage {
   };
 }
 
+// --- F23 Zone Certificates & Managed Keys Mock Handlers ---
+
+const validSlugRe = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+const validCertIdRe = /^[a-z0-9][a-z0-9_.-]{0,127}$/;
+
+function isZoneDns01Active(zone: StoredZone): boolean {
+  const def = state.zoneCerts.get(zoneCertStorageKey(zone.name, "default"));
+  return Boolean(def && (def.dns01_enabled || (def.enabled && def.mode === "acme")));
+}
+
+function ensureDefaultManagedKey(zoneName: string, algorithm = "ecdsa-p384"): StoredManagedKey {
+  const storageKey = managedKeyStorageKey(zoneName, "default");
+  const existing = state.managedKeys.get(storageKey);
+  if (existing) return existing;
+  const info = lookupAlgorithm(algorithm) ?? {
+    algorithm: "ecdsa-p384",
+    family: "ECDSA",
+    key_bits: 384,
+    can_sign: true,
+    post_quantum: false,
+    hybrid: false,
+    rfc: "RFC 5480",
+  };
+  const now = isoAt(0);
+  const v1: StoredManagedKeyVersion = {
+    version: 1,
+    algorithm: info.algorithm,
+    key_bits: info.key_bits,
+    status: "active",
+    public_key_pem: syntheticPem(
+      ["PUBLIC", "KEY"],
+      `MFkw${fakeHex(`${zoneName}:default:v1:pub`, 32)}==`,
+    ),
+    private_key_pem: syntheticPem(
+      ["PRIVATE", "KEY"],
+      `MIIB${fakeHex(`${zoneName}:default:v1:priv`, 32)}==`,
+    ),
+    public_key_sha256: fakeHex(`${zoneName}:default:v1:pub`, 64),
+    private_key_sha256: fakeHex(`${zoneName}:default:v1:priv`, 64),
+    imported: false,
+    private_missing: false,
+    rotation_reason: null,
+    created_at: now,
+    activated_at: now,
+    replaced_at: null,
+    compromised_at: null,
+  };
+  const created: StoredManagedKey = {
+    zone: zoneName,
+    key_id: "default",
+    algorithm: info.algorithm,
+    key_bits: info.key_bits,
+    usage: "tls",
+    description: `Primary TLS key for ${zoneName}`,
+    current_version: 1,
+    rotate_on_renew: false,
+    bindings: [`${zoneName}:default`],
+    owner_record: null,
+    created_at: now,
+    updated_at: now,
+    last_rotated_at: null,
+    last_rotation_reason: null,
+    version: nextVersion(state),
+    versions: [v1],
+  };
+  state.managedKeys.set(storageKey, created);
+  return created;
+}
+
+function syncRecordCertsFromChanges(zone: StoredZone, changes: Change[]): void {
+  if (!isZoneDns01Active(zone) || zone.kind !== "primary" || isReverseZoneName(zone.name)) return;
+  for (const c of changes) {
+    if (c.op !== "put" || !CERT_ELIGIBLE_RECORD_TYPES.has(c.type)) continue;
+    if (c.name === "@" || c.name.startsWith("*")) continue;
+    const fqdn = absolute(c.name, zone.name).replace(/\.$/, "");
+    const certId = c.name.toLowerCase().replace(/[^a-z0-9_.-]/g, "-");
+    const sk = zoneCertStorageKey(zone.name, certId);
+    const existing = state.zoneCerts.get(sk);
+    if (c.auto_certificate === true) {
+      const now = isoAt(0);
+      if (existing) {
+        existing.enabled = true;
+        existing.status = existing.current_version > 0 ? "active" : "issuing";
+        if (c.certificate_key_id) existing.key_id = c.certificate_key_id;
+        if (c.certificate_profile) existing.profile = c.certificate_profile;
+        if (c.certificate_extra_sans) existing.extra_sans = [...c.certificate_extra_sans];
+        existing.sans = [fqdn, ...existing.extra_sans];
+        existing.updated_at = now;
+        existing.version = nextVersion(state);
+      } else {
+        const prof = c.certificate_profile ?? "letsencrypt";
+        const keyId = c.certificate_key_id ?? "default";
+        const key = ensureDefaultManagedKey(zone.name);
+        const sans = [fqdn, ...(c.certificate_extra_sans ?? [])];
+        const v1 = buildZoneCertVersion(`${zone.name}-${certId}`, 1, {
+          mode: "acme",
+          profile: prof,
+          acme_profile: null,
+          key_id: keyId,
+          key_is_global: false,
+          key_version: key.current_version,
+          key_algorithm: key.algorithm,
+          sans,
+          issuer: "CN=Simulated Let's Encrypt E6",
+          not_before: now,
+          not_after: isoAt(90 * day),
+          issued_at: now,
+        });
+        state.zoneCerts.set(sk, {
+          zone: zone.name,
+          cert_id: certId,
+          scope: "record",
+          record_name: fqdn,
+          mode: "acme",
+          enabled: true,
+          dns01_enabled: true,
+          profile: prof,
+          acme_profile: null,
+          include_apex: false,
+          include_wildcard: false,
+          extra_sans: [...(c.certificate_extra_sans ?? [])],
+          key_id: keyId,
+          key_is_global: false,
+          key_version: key.current_version,
+          key_algorithm: key.algorithm,
+          rotate_on_renew: false,
+          status: "active",
+          current_version: 1,
+          sans,
+          issuer: v1.issuer,
+          serial: v1.serial,
+          not_before: v1.not_before,
+          not_after: v1.not_after,
+          hashes: v1.hashes,
+          etag: v1.etag,
+          last_error: null,
+          last_error_code: null,
+          failure_count: 0,
+          last_attempt_at: now,
+          next_attempt_at: isoAt(60 * day),
+          ari_window: null,
+          created_at: now,
+          updated_at: now,
+          version: nextVersion(state),
+          history: [v1],
+        });
+      }
+    } else if (c.auto_certificate === false && existing) {
+      existing.enabled = false;
+      existing.status = "disabled";
+      existing.updated_at = isoAt(0);
+      existing.version = nextVersion(state);
+    }
+  }
+}
+
+function viewZoneCert(c: StoredZoneCertificate): ZoneCertificate {
+  return {
+    zone: c.zone,
+    cert_id: c.cert_id,
+    scope: c.scope,
+    record_name: c.record_name,
+    mode: c.mode,
+    enabled: c.enabled,
+    dns01_enabled: c.dns01_enabled,
+    profile: c.profile,
+    acme_profile: c.acme_profile,
+    include_apex: c.include_apex,
+    include_wildcard: c.include_wildcard,
+    ...(c.extra_sans.length > 0 ? { extra_sans: [...c.extra_sans] } : {}),
+    key_id: c.key_id,
+    key_is_global: c.key_is_global,
+    key_version: c.key_version,
+    key_algorithm: c.key_algorithm,
+    rotate_on_renew: c.rotate_on_renew,
+    status: c.status,
+    current_version: c.current_version,
+    sans: [...c.sans],
+    issuer: c.issuer,
+    serial: c.serial,
+    not_before: c.not_before,
+    not_after: c.not_after,
+    hashes: c.hashes ? { ...c.hashes } : null,
+    etag: c.etag,
+    last_error: c.last_error,
+    last_error_code: c.last_error_code,
+    failure_count: c.failure_count,
+    last_attempt_at: c.last_attempt_at,
+    next_attempt_at: c.next_attempt_at,
+    ari_window: c.ari_window ? { ...c.ari_window } : null,
+    created_at: c.created_at,
+    updated_at: c.updated_at,
+    version: c.version,
+  };
+}
+
+function defaultDisabledCert(zoneName: string): ZoneCertificate {
+  return {
+    zone: zoneName,
+    cert_id: "default",
+    scope: "zone",
+    record_name: null,
+    mode: "acme",
+    enabled: false,
+    dns01_enabled: false,
+    profile: "letsencrypt",
+    acme_profile: null,
+    include_apex: true,
+    include_wildcard: true,
+    key_id: null,
+    key_is_global: false,
+    key_version: 0,
+    key_algorithm: null,
+    rotate_on_renew: false,
+    status: "disabled",
+    current_version: 0,
+    sans: [zoneName, `*.${zoneName}`],
+    issuer: null,
+    serial: null,
+    not_before: null,
+    not_after: null,
+    hashes: null,
+    etag: null,
+    last_error: null,
+    last_error_code: null,
+    failure_count: 0,
+    last_attempt_at: null,
+    next_attempt_at: null,
+    ari_window: null,
+    created_at: null,
+    updated_at: null,
+    version: null,
+  };
+}
+
+function viewCertVersionSummary(
+  zoneName: string,
+  certId: string,
+  v: StoredZoneCertVersion,
+): ZoneCertificateVersionSummary {
+  return {
+    zone: zoneName,
+    cert_id: certId,
+    version: v.version,
+    mode: v.mode,
+    profile: v.profile,
+    acme_profile: v.acme_profile,
+    key_id: v.key_id,
+    key_is_global: v.key_is_global,
+    key_version: v.key_version,
+    key_algorithm: v.key_algorithm,
+    sans: [...v.sans],
+    issuer: v.issuer,
+    serial: v.serial,
+    not_before: v.not_before,
+    not_after: v.not_after,
+    issued_at: v.issued_at,
+    replaced_at: v.replaced_at,
+    revoked_at: v.revoked_at,
+    revocation_reason: v.revocation_reason,
+    hashes: { ...v.hashes },
+    etag: v.etag,
+  };
+}
+
+function checkPrivateDownloadExport(ctx: Context): {
+  encrypted: boolean;
+  pqcFormat: string | null;
+} {
+  requireDownloadReauth();
+  const pqcRaw = ctx.query.get("pqc_format");
+  const pqcFormat = pqcRaw && ["seed", "expanded", "both"].includes(pqcRaw) ? pqcRaw : null;
+  const encQuery = ctx.query.get("encrypted") === "true";
+  const pass = ctx.exportPassphrase ?? "";
+  const wantEnc = state.policy.require_encrypted_export || encQuery || pass !== "";
+  if (wantEnc && pass.length < 12) {
+    throw invalid(
+      "passphrase",
+      "Encrypted export requires a passphrase of at least 12 bytes in X-UDNS-Export-Passphrase.",
+    );
+  }
+  return { encrypted: wantEnc, pqcFormat };
+}
+
+function formatPrivatePem(basePem: string, encrypted: boolean, pqcFormat: string | null): string {
+  if (encrypted) {
+    return syntheticPem(
+      ["ENCRYPTED", "PRIVATE", "KEY"],
+      `MIIBencrypted${pqcFormat ?? "seed"}${fakeHex(basePem, 32)}==`,
+    );
+  }
+  if (pqcFormat && pqcFormat !== "seed") {
+    return syntheticPem(
+      ["PRIVATE", "KEY"],
+      `MIIB${pqcFormat}${fakeHex(basePem + pqcFormat, 32)}==`,
+    );
+  }
+  return basePem;
+}
+
+function canManageZoneCert(
+  user: StoredUser,
+  zone: StoredZone,
+  cert?: StoredZoneCertificate,
+): boolean {
+  const ev = evalZone(user, zone);
+  if (user.administrator || ev.capabilities.manage_certificates) return true;
+  if (cert?.scope === "record" && isZoneDns01Active(zone) && ev.defaultViewRole === "editor") {
+    return true;
+  }
+  return false;
+}
+
+function canDownloadZoneCert(
+  user: StoredUser,
+  zone: StoredZone,
+  cert?: StoredZoneCertificate,
+): boolean {
+  const ev = evalZone(user, zone);
+  if (
+    user.administrator ||
+    ev.capabilities.manage_certificates ||
+    ev.capabilities.download_certificates
+  ) {
+    return true;
+  }
+  if (cert?.scope === "record" && isZoneDns01Active(zone) && ev.defaultViewRole === "editor") {
+    return true;
+  }
+  return false;
+}
+
+function computeZoneCertsSummary(user: StoredUser) {
+  let total = 0;
+  let active = 0;
+  let pending = 0;
+  let error = 0;
+  const zoneSet = new Set<string>();
+  for (const c of state.zoneCerts.values()) {
+    const z = state.zones.get(c.zone);
+    if (!z || evalZone(user, z).role === undefined) continue;
+    zoneSet.add(c.zone);
+    total += 1;
+    if (c.status === "active") active += 1;
+    else if (
+      c.status === "waiting_delegation" ||
+      c.status === "issuing" ||
+      c.status === "renewing"
+    ) {
+      pending += 1;
+    } else if (c.status === "error" || c.status === "caa_blocked") {
+      error += 1;
+    }
+  }
+  return { total, active, pending, error, zones: zoneSet.size };
+}
+
+function computeManagedKeysSummary(user: StoredUser) {
+  let total = 0;
+  let global = 0;
+  let zone = 0;
+  let post_quantum = 0;
+  for (const k of state.managedKeys.values()) {
+    if (k.zone === null) {
+      if (!user.administrator) continue;
+      global += 1;
+    } else {
+      const z = state.zones.get(k.zone);
+      if (!z || evalZone(user, z).role === undefined) continue;
+      zone += 1;
+    }
+    total += 1;
+    if (lookupAlgorithm(k.algorithm)?.post_quantum) post_quantum += 1;
+  }
+  return { total, global, zone, post_quantum };
+}
+
+function certReply(c: ZoneCertificate, status: 200 | 201 = 200): Answer {
+  const etag = c.version ? `"${c.version}"` : (c.etag ?? '"v0"');
+  return new Answer(status, c, { ETag: etag });
+}
+
+function zoneCertsCollectionRoute(
+  ctx: Context,
+  user: StoredUser,
+  zone: StoredZone,
+  rest: string[],
+) {
+  const [certId, sub, subArg] = rest;
+  if (certId === undefined) {
+    if (ctx.method === "GET") {
+      const list = [...state.zoneCerts.values()]
+        .filter((c) => c.zone === zone.name)
+        .sort((a, b) =>
+          a.cert_id === "default"
+            ? -1
+            : b.cert_id === "default"
+              ? 1
+              : a.cert_id.localeCompare(b.cert_id),
+        )
+        .map(viewZoneCert);
+      return paginateExtended(list, ctx, { defaultLimit: 100, maxLimit: 1000, allowAll: true });
+    }
+    if (ctx.method === "POST") {
+      const ev = evalZone(user, zone);
+      const allowed =
+        user.administrator ||
+        Boolean(ev.capabilities.manage_certificates) ||
+        (isZoneDns01Active(zone) && ev.defaultViewRole === "editor");
+      if (!allowed) {
+        throw new Failure("forbidden", "You do not have permission to create record certificates.");
+      }
+      if (zone.kind !== "primary" || isReverseZoneName(zone.name)) {
+        throw new Failure(
+          "zone_certificate_ineligible",
+          "Automatic certificates are only supported for active forward primary zones.",
+        );
+      }
+      const body = ctx.body as CreateRecordCertRequest;
+      const recRaw = body.record_name.trim().toLowerCase().replace(/\.$/, "");
+      if (recRaw === "") throw invalid("record_name", "Enter a record name inside this zone.");
+      const fqdn =
+        recRaw.endsWith(`.${zone.name}`) || recRaw === zone.name
+          ? recRaw
+          : `${recRaw}.${zone.name}`;
+      const label = fqdn === zone.name ? "apex" : fqdn.slice(0, fqdn.length - zone.name.length - 1);
+      const id = (body.cert_id ?? label)
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_.-]/g, "-");
+      if (!validCertIdRe.test(id) || id === "default") {
+        throw invalid("cert_id", "Invalid record certificate ID.");
+      }
+      const sk = zoneCertStorageKey(zone.name, id);
+      if (state.zoneCerts.has(sk)) {
+        throw new Failure("name_in_use", "A certificate with this ID already exists in this zone.");
+      }
+      const now = isoAt(0);
+      const mode = body.mode ?? "acme";
+      const enabled = body.enabled ?? true;
+      const profile = body.profile ?? "letsencrypt";
+      const keyId = body.key_id ?? "default";
+      const key = ensureDefaultManagedKey(zone.name, body.key_algorithm ?? "ecdsa-p384");
+      const sans = [fqdn, ...(body.extra_sans ?? [])];
+      const v1 = buildZoneCertVersion(`${zone.name}-${id}`, 1, {
+        mode,
+        profile,
+        acme_profile: body.acme_profile ?? null,
+        key_id: keyId,
+        key_is_global: Boolean(body.key_is_global),
+        key_version: key.current_version,
+        key_algorithm: body.key_algorithm ?? key.algorithm,
+        sans,
+        issuer: mode === "manual" ? "CN=Manual Upload" : "CN=Simulated Let's Encrypt E6",
+        not_before: now,
+        not_after: isoAt(90 * day),
+        issued_at: now,
+      });
+      const rec: StoredZoneCertificate = {
+        zone: zone.name,
+        cert_id: id,
+        scope: "record",
+        record_name: fqdn,
+        mode,
+        enabled,
+        dns01_enabled: true,
+        profile,
+        acme_profile: body.acme_profile ?? null,
+        include_apex: false,
+        include_wildcard: false,
+        extra_sans: [...(body.extra_sans ?? [])],
+        key_id: keyId,
+        key_is_global: Boolean(body.key_is_global),
+        key_version: key.current_version,
+        key_algorithm: body.key_algorithm ?? key.algorithm,
+        rotate_on_renew: Boolean(body.rotate_on_renew),
+        status: enabled ? "active" : "disabled",
+        current_version: 1,
+        sans,
+        issuer: v1.issuer,
+        serial: v1.serial,
+        not_before: v1.not_before,
+        not_after: v1.not_after,
+        hashes: v1.hashes,
+        etag: v1.etag,
+        last_error: null,
+        last_error_code: null,
+        failure_count: 0,
+        last_attempt_at: now,
+        next_attempt_at: isoAt(60 * day),
+        ari_window: null,
+        created_at: now,
+        updated_at: now,
+        version: nextVersion(state),
+        history: [v1],
+      };
+      state.zoneCerts.set(sk, rec);
+      audit(user, "zone_cert.create", `${zone.name}/${id}`);
+      return certReply(viewZoneCert(rec), 201);
+    }
+    throw new Failure("method_not_allowed", "Method not allowed.");
+  }
+  return zoneCertSingleRoute(ctx, user, zone, certId, [
+    ...(sub !== undefined ? [sub] : []),
+    ...(subArg !== undefined ? [subArg] : []),
+  ]);
+}
+
+function zoneCertSingleRoute(
+  ctx: Context,
+  user: StoredUser,
+  zone: StoredZone,
+  certId: string,
+  rest: string[],
+) {
+  const [sub, arg] = rest;
+  const sk = zoneCertStorageKey(zone.name, certId);
+  const existing = state.zoneCerts.get(sk);
+
+  if (sub === undefined) {
+    if (ctx.method === "GET") {
+      if (existing) return certReply(viewZoneCert(existing));
+      if (certId === "default") return certReply(defaultDisabledCert(zone.name));
+      throw notFound();
+    }
+    if (ctx.method === "PUT") {
+      return handleConfigureCert(ctx, user, zone, certId);
+    }
+    if (ctx.method === "DELETE") {
+      if (!existing) throw notFound();
+      if (!canManageZoneCert(user, zone, existing)) {
+        throw new Failure("forbidden", "You do not have permission to delete this certificate.");
+      }
+      state.zoneCerts.delete(sk);
+      audit(user, "zone_cert.delete", `${zone.name}/${certId}`);
+      return nothing;
+    }
+    throw new Failure("method_not_allowed", "Method not allowed.");
+  }
+
+  if (sub === "config" && arg === undefined && ctx.method === "PUT") {
+    return handleConfigureCert(ctx, user, zone, certId);
+  }
+
+  if (sub === "upload" && arg === undefined && ctx.method === "PUT") {
+    if (!canManageZoneCert(user, zone, existing)) {
+      throw new Failure("forbidden", "You do not have permission to upload certificates.");
+    }
+    const body = ctx.body as UploadZoneCertRequest;
+    if (!body.cert_pem.includes("BEGIN CERTIFICATE")) {
+      throw invalid("cert_pem", "Provide a valid PEM certificate chain.");
+    }
+    const now = isoAt(0);
+    const key = ensureDefaultManagedKey(zone.name);
+    const nextVer = (existing?.current_version ?? 0) + 1;
+    const sans =
+      existing?.sans ??
+      (certId === "default" ? [zone.name, `*.${zone.name}`] : [`${certId}.${zone.name}`]);
+    const ver = buildZoneCertVersion(`${zone.name}-${certId}`, nextVer, {
+      mode: "manual",
+      profile: existing?.profile ?? null,
+      acme_profile: null,
+      key_id: body.key_id ?? existing?.key_id ?? key.key_id,
+      key_is_global: Boolean(body.key_is_global),
+      key_version: key.current_version,
+      key_algorithm: key.algorithm,
+      sans,
+      issuer: "CN=Manual Uploaded CA",
+      not_before: now,
+      not_after: isoAt(365 * day),
+      issued_at: now,
+    });
+    if (existing) {
+      if (existing.history[0]) existing.history[0].replaced_at = now;
+      existing.mode = "manual";
+      existing.enabled = true;
+      existing.status = "active";
+      existing.current_version = nextVer;
+      existing.key_id = ver.key_id;
+      existing.key_version = ver.key_version;
+      existing.key_algorithm = ver.key_algorithm;
+      existing.issuer = ver.issuer;
+      existing.serial = ver.serial;
+      existing.not_before = ver.not_before;
+      existing.not_after = ver.not_after;
+      existing.hashes = ver.hashes;
+      existing.etag = ver.etag;
+      existing.last_error = null;
+      existing.last_error_code = null;
+      existing.updated_at = now;
+      existing.version = nextVersion(state);
+      existing.history = [ver, ...existing.history];
+      audit(user, "zone_cert.upload", `${zone.name}/${certId}`);
+      return certReply(viewZoneCert(existing));
+    }
+    const createdRec: StoredZoneCertificate = {
+      zone: zone.name,
+      cert_id: certId,
+      scope: certId === "default" ? "zone" : "record",
+      record_name: certId === "default" ? null : (body.record_name ?? `${certId}.${zone.name}`),
+      mode: "manual",
+      enabled: true,
+      dns01_enabled: false,
+      profile: null,
+      acme_profile: null,
+      include_apex: certId === "default",
+      include_wildcard: certId === "default",
+      extra_sans: [],
+      key_id: ver.key_id,
+      key_is_global: Boolean(body.key_is_global),
+      key_version: ver.key_version,
+      key_algorithm: ver.key_algorithm,
+      rotate_on_renew: false,
+      status: "active",
+      current_version: 1,
+      sans,
+      issuer: ver.issuer,
+      serial: ver.serial,
+      not_before: ver.not_before,
+      not_after: ver.not_after,
+      hashes: ver.hashes,
+      etag: ver.etag,
+      last_error: null,
+      last_error_code: null,
+      failure_count: 0,
+      last_attempt_at: now,
+      next_attempt_at: null,
+      ari_window: null,
+      created_at: now,
+      updated_at: now,
+      version: nextVersion(state),
+      history: [ver],
+    };
+    state.zoneCerts.set(sk, createdRec);
+    audit(user, "zone_cert.upload", `${zone.name}/${certId}`);
+    return certReply(viewZoneCert(createdRec));
+  }
+
+  if (sub === "renew" && arg === undefined && ctx.method === "POST") {
+    if (!existing) throw notFound();
+    if (!canManageZoneCert(user, zone, existing)) {
+      throw new Failure("forbidden", "You do not have permission to renew this certificate.");
+    }
+    const now = isoAt(0);
+    const nextVer = existing.current_version + 1;
+    const key = ensureDefaultManagedKey(zone.name, existing.key_algorithm ?? "ecdsa-p384");
+    const ver = buildZoneCertVersion(`${zone.name}-${certId}`, nextVer, {
+      mode: "acme",
+      profile: existing.profile ?? "letsencrypt",
+      acme_profile: existing.acme_profile,
+      key_id: existing.key_id ?? key.key_id,
+      key_is_global: existing.key_is_global,
+      key_version: existing.rotate_on_renew ? key.current_version + 1 : key.current_version,
+      key_algorithm: existing.key_algorithm ?? key.algorithm,
+      sans: existing.sans,
+      issuer: "CN=Simulated Let's Encrypt E6",
+      not_before: now,
+      not_after: isoAt(90 * day),
+      issued_at: now,
+    });
+    if (existing.history[0]) existing.history[0].replaced_at = now;
+    existing.status = "active";
+    existing.current_version = nextVer;
+    existing.issuer = ver.issuer;
+    existing.serial = ver.serial;
+    existing.not_before = ver.not_before;
+    existing.not_after = ver.not_after;
+    existing.hashes = ver.hashes;
+    existing.etag = ver.etag;
+    existing.last_error = null;
+    existing.last_error_code = null;
+    existing.failure_count = 0;
+    existing.last_attempt_at = now;
+    existing.next_attempt_at = isoAt(60 * day);
+    existing.updated_at = now;
+    existing.version = nextVersion(state);
+    existing.history = [ver, ...existing.history];
+    audit(user, "zone_cert.renew", `${zone.name}/${certId}`);
+    return viewZoneCert(existing);
+  }
+
+  if (sub === "revoke" && arg === undefined && ctx.method === "POST") {
+    if (!existing) throw notFound();
+    if (!canManageZoneCert(user, zone, existing)) {
+      throw new Failure("forbidden", "You do not have permission to revoke this certificate.");
+    }
+    const body = (ctx.body ?? {}) as RevokeZoneCertRequest;
+    const now = isoAt(0);
+    const reason = body.reason ?? "unspecified";
+    if (existing.history[0]) {
+      existing.history[0].revoked_at = now;
+      existing.history[0].revocation_reason = reason;
+    }
+    if (body.reissue) {
+      const nextVer = existing.current_version + 1;
+      const ver = buildZoneCertVersion(`${zone.name}-${certId}-reissue`, nextVer, {
+        mode: "acme",
+        profile: existing.profile ?? "letsencrypt",
+        acme_profile: existing.acme_profile,
+        key_id: existing.key_id ?? "default",
+        key_is_global: existing.key_is_global,
+        key_version: existing.key_version + 1,
+        key_algorithm: existing.key_algorithm ?? "ecdsa-p384",
+        sans: existing.sans,
+        issuer: "CN=Simulated Let's Encrypt E6",
+        not_before: now,
+        not_after: isoAt(90 * day),
+        issued_at: now,
+      });
+      existing.current_version = nextVer;
+      existing.key_version = ver.key_version;
+      existing.status = "active";
+      existing.issuer = ver.issuer;
+      existing.serial = ver.serial;
+      existing.not_before = ver.not_before;
+      existing.not_after = ver.not_after;
+      existing.hashes = ver.hashes;
+      existing.etag = ver.etag;
+      existing.history = [ver, ...existing.history];
+    } else {
+      existing.status = "disabled";
+      existing.enabled = false;
+    }
+    existing.updated_at = now;
+    existing.version = nextVersion(state);
+    audit(user, "zone_cert.revoke", `${zone.name}/${certId}`, `reason=${reason}`);
+    return viewZoneCert(existing);
+  }
+
+  if (sub === "bundle" && arg === undefined && ctx.method === "GET") {
+    if (!existing || existing.history.length === 0) throw notFound();
+    if (!canDownloadZoneCert(user, zone, existing)) {
+      throw new Failure("forbidden", "You do not have permission to download this private key.");
+    }
+    const { encrypted, pqcFormat } = checkPrivateDownloadExport(ctx);
+    const cur = existing.history[0];
+    if (!cur) throw notFound();
+    const bundle: ZoneCertificateBundle = {
+      zone: existing.zone,
+      cert_id: existing.cert_id,
+      cert_version: cur.version,
+      mode: cur.mode,
+      key_id: cur.key_id,
+      key_version: cur.key_version,
+      key_algorithm: cur.key_algorithm,
+      sans: [...cur.sans],
+      issuer: cur.issuer,
+      serial: cur.serial,
+      not_before: cur.not_before,
+      not_after: cur.not_after,
+      private_key: formatPrivatePem(cur.private_key, encrypted, pqcFormat),
+      public_key: cur.public_key,
+      certificate: cur.certificate,
+      intermediate: cur.intermediate,
+      fullchain: cur.fullchain,
+      hashes: { ...cur.hashes },
+      sha256sums: cur.sha256sums,
+      etag: cur.etag,
+    };
+    return new Answer(200, bundle, { ETag: cur.etag, ...noStoreHeaders });
+  }
+
+  if (sub === "files" && arg !== undefined && ctx.method === "GET") {
+    const cur = existing?.history[0];
+    if (!existing || !cur) throw notFound();
+    if (arg === "privkey.pem") {
+      if (!canDownloadZoneCert(user, zone, existing)) {
+        throw new Failure("forbidden", "You do not have permission to download this private key.");
+      }
+      const { encrypted, pqcFormat } = checkPrivateDownloadExport(ctx);
+      return new Answer(200, formatPrivatePem(cur.private_key, encrypted, pqcFormat), {
+        "Content-Type": "application/x-pem-file",
+        ETag: cur.etag,
+        ...noStoreHeaders,
+      });
+    }
+    const map: Record<string, { body: string; ct: string }> = {
+      "pubkey.pem": { body: cur.public_key, ct: "application/x-pem-file" },
+      "cert.pem": { body: cur.certificate, ct: "application/x-pem-file" },
+      "chain.pem": { body: cur.intermediate, ct: "application/x-pem-file" },
+      "fullchain.pem": { body: cur.fullchain, ct: "application/x-pem-file" },
+      SHA256SUMS: { body: cur.sha256sums, ct: "text/plain; charset=utf-8" },
+    };
+    const found = map[arg];
+    if (!found) throw notFound();
+    return new Answer(200, found.body, { "Content-Type": found.ct, ETag: cur.etag });
+  }
+
+  if (sub === "history" && ctx.method === "GET") {
+    if (arg === undefined) {
+      const items = (existing?.history ?? []).map((v) =>
+        viewCertVersionSummary(zone.name, certId, v),
+      );
+      return paginateExtended(items, ctx, { defaultLimit: 50, maxLimit: 500, allowAll: true });
+    }
+    const verNum = Number(arg);
+    const ver = existing?.history.find((v) => v.version === verNum);
+    if (!existing || !ver) throw notFound();
+    const includePrivate = ctx.query.get("include_private") === "true";
+    let priv: string | null = null;
+    if (includePrivate) {
+      if (!canDownloadZoneCert(user, zone, existing)) {
+        throw new Failure("forbidden", "You do not have permission to download this private key.");
+      }
+      const { encrypted, pqcFormat } = checkPrivateDownloadExport(ctx);
+      priv = formatPrivatePem(ver.private_key, encrypted, pqcFormat);
+    }
+    const detail: ZoneCertificateVersionDetail = {
+      ...viewCertVersionSummary(zone.name, certId, ver),
+      private_key: priv,
+      public_key: ver.public_key,
+      certificate: ver.certificate,
+      intermediate: ver.intermediate,
+      fullchain: ver.fullchain,
+      sha256sums: ver.sha256sums,
+    };
+    return new Answer(200, detail, includePrivate ? noStoreHeaders : {});
+  }
+
+  throw new Failure("route_not_found", "The API has no such path.");
+}
+
+function handleConfigureCert(
+  ctx: Context,
+  user: StoredUser,
+  zone: StoredZone,
+  certId: string,
+): Answer {
+  const sk = zoneCertStorageKey(zone.name, certId);
+  const existing = state.zoneCerts.get(sk);
+  if (!canManageZoneCert(user, zone, existing)) {
+    throw new Failure("forbidden", "You do not have permission to configure certificates.");
+  }
+  if (zone.kind !== "primary" || isReverseZoneName(zone.name)) {
+    throw new Failure(
+      "zone_certificate_ineligible",
+      "Automatic certificates are only supported for active forward primary zones.",
+    );
+  }
+  const body = ctx.body as ConfigureZoneCertRequest;
+  const now = isoAt(0);
+  const includeApex = body.include_apex ?? existing?.include_apex ?? true;
+  const includeWildcard = body.include_wildcard ?? existing?.include_wildcard ?? true;
+  const extraSans = body.extra_sans ?? existing?.extra_sans ?? [];
+  const sans =
+    certId === "default"
+      ? [
+          ...(includeApex ? [zone.name] : []),
+          ...(includeWildcard ? [`*.${zone.name}`] : []),
+          ...extraSans,
+        ]
+      : [existing?.record_name ?? `${certId}.${zone.name}`, ...extraSans];
+  const profile = body.profile ?? existing?.profile ?? "letsencrypt";
+  const keyAlg = body.key_algorithm ?? existing?.key_algorithm ?? "ecdsa-p384";
+  const key = ensureDefaultManagedKey(zone.name, keyAlg === "auto" ? "ecdsa-p384" : keyAlg);
+  if (existing) {
+    existing.enabled = body.enabled;
+    if (body.dns01_enabled !== undefined) existing.dns01_enabled = body.dns01_enabled;
+    else if (body.enabled) existing.dns01_enabled = true;
+    existing.profile = profile;
+    if (body.acme_profile !== undefined) existing.acme_profile = body.acme_profile;
+    existing.include_apex = includeApex;
+    existing.include_wildcard = includeWildcard;
+    existing.extra_sans = [...extraSans];
+    existing.sans = sans;
+    if (body.key_id !== undefined) existing.key_id = body.key_id;
+    if (body.key_is_global !== undefined) existing.key_is_global = body.key_is_global;
+    if (body.key_algorithm !== undefined) existing.key_algorithm = body.key_algorithm;
+    if (body.rotate_on_renew !== undefined) existing.rotate_on_renew = body.rotate_on_renew;
+    existing.status = body.enabled
+      ? existing.current_version > 0
+        ? "active"
+        : "waiting_delegation"
+      : "disabled";
+    existing.updated_at = now;
+    existing.version = nextVersion(state);
+    audit(user, "zone_cert.configure", `${zone.name}/${certId}`);
+    return certReply(viewZoneCert(existing));
+  }
+  const createdRec: StoredZoneCertificate = {
+    zone: zone.name,
+    cert_id: certId,
+    scope: certId === "default" ? "zone" : "record",
+    record_name: certId === "default" ? null : `${certId}.${zone.name}`,
+    mode: "acme",
+    enabled: body.enabled,
+    dns01_enabled: body.dns01_enabled ?? body.enabled,
+    profile,
+    acme_profile: body.acme_profile ?? null,
+    include_apex: includeApex,
+    include_wildcard: includeWildcard,
+    extra_sans: [...extraSans],
+    key_id: body.key_id ?? key.key_id,
+    key_is_global: Boolean(body.key_is_global),
+    key_version: key.current_version,
+    key_algorithm: keyAlg,
+    rotate_on_renew: Boolean(body.rotate_on_renew),
+    status: body.enabled ? "waiting_delegation" : "disabled",
+    current_version: 0,
+    sans,
+    issuer: null,
+    serial: null,
+    not_before: null,
+    not_after: null,
+    hashes: null,
+    etag: null,
+    last_error: null,
+    last_error_code: null,
+    failure_count: 0,
+    last_attempt_at: null,
+    next_attempt_at: body.enabled ? isoAt(30_000) : null,
+    ari_window: null,
+    created_at: now,
+    updated_at: now,
+    version: nextVersion(state),
+    history: [],
+  };
+  state.zoneCerts.set(sk, createdRec);
+  audit(user, "zone_cert.configure", `${zone.name}/${certId}`);
+  return certReply(viewZoneCert(createdRec));
+}
+
+function viewManagedKey(k: StoredManagedKey): ManagedKey {
+  const cur = k.versions.find((v) => v.version === k.current_version) ?? k.versions.at(-1);
+  return {
+    zone: k.zone,
+    key_id: k.key_id,
+    global: k.zone === null,
+    algorithm: k.algorithm,
+    key_bits: k.key_bits,
+    usage: k.usage,
+    description: k.description,
+    current_version: k.current_version,
+    rotate_on_renew: k.rotate_on_renew,
+    bindings: [...k.bindings],
+    owner_record: k.owner_record,
+    public_key_pem: cur?.public_key_pem ?? null,
+    public_key_sha256: cur?.public_key_sha256 ?? null,
+    created_at: k.created_at,
+    updated_at: k.updated_at,
+    last_rotated_at: k.last_rotated_at,
+    last_rotation_reason: k.last_rotation_reason,
+    version: k.version,
+  };
+}
+
+function viewManagedKeyVer(keyId: string, v: StoredManagedKeyVersion): ManagedKeyVersion {
+  return {
+    key_id: keyId,
+    version: v.version,
+    algorithm: v.algorithm,
+    key_bits: v.key_bits,
+    status: v.status,
+    public_key_pem: v.public_key_pem,
+    public_key_sha256: v.public_key_sha256,
+    private_key_sha256: v.private_key_sha256,
+    imported: v.imported,
+    private_missing: v.private_missing,
+    rotation_reason: v.rotation_reason,
+    created_at: v.created_at,
+    activated_at: v.activated_at,
+    replaced_at: v.replaced_at,
+    compromised_at: v.compromised_at,
+  };
+}
+
+function viewManagedKeyDetail(k: StoredManagedKey): ManagedKeyDetail {
+  return {
+    ...viewManagedKey(k),
+    versions: k.versions.map((v) => viewManagedKeyVer(k.key_id, v)),
+  };
+}
+
+function managedKeysRoute(ctx: Context, user: StoredUser, zone: StoredZone | null, rest: string[]) {
+  const [keyId, sub, verStr, verAction] = rest;
+
+  if (keyId === undefined) {
+    if (ctx.method === "GET") {
+      const zoneFilter = (ctx.query.get("zone") ?? "").trim().toLowerCase();
+      const scopeFilter = (ctx.query.get("scope") ?? "all").trim().toLowerCase();
+      const items = [...state.managedKeys.values()]
+        .filter((k) => {
+          if (zone !== null) return k.zone === zone.name;
+          if (scopeFilter === "global" && k.zone !== null) return false;
+          if (scopeFilter === "zone" && k.zone === null) return false;
+          if (zoneFilter !== "" && (k.zone ?? "").toLowerCase() !== zoneFilter) return false;
+          if (k.zone === null) return user.administrator;
+          const z = state.zones.get(k.zone);
+          return z !== undefined && evalZone(user, z).role !== undefined;
+        })
+        .sort(
+          (a, b) => (a.zone ?? "").localeCompare(b.zone ?? "") || a.key_id.localeCompare(b.key_id),
+        )
+        .map(viewManagedKey);
+      return paginateExtended(items, ctx, { defaultLimit: 100, maxLimit: 1000, allowAll: true });
+    }
+    if (ctx.method === "POST") {
+      if (zone === null) {
+        requireAdministrator(user);
+      } else if (!canManageZoneCert(user, zone)) {
+        throw new Failure("forbidden", "You do not have permission to create managed keys.");
+      }
+      const body = ctx.body as CreateManagedKeyRequest;
+      const cleanId = body.key_id.trim().toLowerCase();
+      if (!validSlugRe.test(cleanId)) {
+        throw invalid("key_id", "Use lowercase letters, digits, hyphens, or underscores.");
+      }
+      const sk = managedKeyStorageKey(zone?.name ?? null, cleanId);
+      if (state.managedKeys.has(sk)) {
+        throw new Failure("name_in_use", "A managed key with this ID already exists.");
+      }
+      const algName = (body.algorithm ?? "ecdsa-p384").trim().toLowerCase();
+      const alg = lookupAlgorithm(algName);
+      if (!alg) throw invalid("algorithm", `Unsupported algorithm: ${algName}.`);
+      if (
+        alg.algorithm === "rsa-16384" &&
+        !body.private_key_pem &&
+        !state.policy.allow_rsa_16384_generate
+      ) {
+        throw invalid(
+          "algorithm",
+          "RSA-16384 generation is disabled by server policy (upload is still allowed).",
+        );
+      }
+      const now = isoAt(0);
+      const imported = Boolean(body.private_key_pem && body.private_key_pem.trim() !== "");
+      const v1: StoredManagedKeyVersion = {
+        version: 1,
+        algorithm: alg.algorithm,
+        key_bits: alg.key_bits,
+        status: "active",
+        public_key_pem: syntheticPem(["PUBLIC", "KEY"], `MFkw${fakeHex(`${sk}:v1:pub`, 32)}==`),
+        private_key_pem:
+          imported && body.private_key_pem != null
+            ? body.private_key_pem.trim()
+            : syntheticPem(["PRIVATE", "KEY"], `MIIB${fakeHex(`${sk}:v1:priv`, 32)}==`),
+        public_key_sha256: fakeHex(`${sk}:v1:pub`, 64),
+        private_key_sha256: fakeHex(`${sk}:v1:priv`, 64),
+        imported,
+        private_missing: false,
+        rotation_reason: null,
+        created_at: now,
+        activated_at: now,
+        replaced_at: null,
+        compromised_at: null,
+      };
+      const rec: StoredManagedKey = {
+        zone: zone?.name ?? null,
+        key_id: cleanId,
+        algorithm: alg.algorithm,
+        key_bits: alg.key_bits,
+        usage:
+          body.usage != null && body.usage.trim() !== ""
+            ? body.usage.trim()
+            : alg.can_sign
+              ? "tls"
+              : "kem",
+        description: body.description?.trim() ?? "",
+        current_version: 1,
+        rotate_on_renew: Boolean(body.rotate_on_renew),
+        bindings: [],
+        owner_record: body.owner_record ?? null,
+        created_at: now,
+        updated_at: now,
+        last_rotated_at: null,
+        last_rotation_reason: null,
+        version: nextVersion(state),
+        versions: [v1],
+      };
+      state.managedKeys.set(sk, rec);
+      audit(user, "managed_key.create", sk, alg.algorithm);
+      const detail = viewManagedKeyDetail(rec);
+      return new Answer(201, detail, { ETag: `"${rec.version}"` });
+    }
+    throw new Failure("method_not_allowed", "Method not allowed.");
+  }
+
+  const sk = managedKeyStorageKey(zone?.name ?? null, keyId);
+  const key = state.managedKeys.get(sk);
+  if (!key) throw notFound();
+  if (zone === null && !user.administrator) throw notFound();
+
+  if (sub === undefined) {
+    if (ctx.method === "GET") {
+      return new Answer(200, viewManagedKeyDetail(key), { ETag: `"${key.version}"` });
+    }
+    if (ctx.method === "PUT") {
+      if (zone === null) requireAdministrator(user);
+      else if (!canManageZoneCert(user, zone)) {
+        throw new Failure("forbidden", "You do not have permission to update this key.");
+      }
+      const body = ctx.body as UpdateManagedKeyRequest;
+      if (body.rotate_on_renew !== undefined) key.rotate_on_renew = body.rotate_on_renew;
+      if (body.description !== undefined && body.description !== null) {
+        key.description = body.description.trim();
+      }
+      if (body.algorithm !== undefined && body.algorithm !== null && body.algorithm.trim() !== "") {
+        const alg = lookupAlgorithm(body.algorithm);
+        if (!alg) throw invalid("algorithm", "Unsupported algorithm.");
+        key.algorithm = alg.algorithm;
+        key.key_bits = alg.key_bits;
+      }
+      key.updated_at = isoAt(0);
+      key.version = nextVersion(state);
+      audit(user, "managed_key.update", sk);
+      return new Answer(200, viewManagedKey(key), { ETag: `"${key.version}"` });
+    }
+    if (ctx.method === "DELETE") {
+      if (zone === null) requireAdministrator(user);
+      else if (!canManageZoneCert(user, zone)) {
+        throw new Failure("forbidden", "You do not have permission to delete this key.");
+      }
+      if (key.bindings.length > 0) {
+        throw new Failure(
+          "key_in_use",
+          "This managed key is currently bound to an active certificate and cannot be deleted.",
+        );
+      }
+      state.managedKeys.delete(sk);
+      audit(user, "managed_key.delete", sk);
+      return nothing;
+    }
+    throw new Failure("method_not_allowed", "Method not allowed.");
+  }
+
+  if (sub === "rotate" && ctx.method === "POST") {
+    if (zone === null) requireAdministrator(user);
+    else if (!canManageZoneCert(user, zone)) {
+      throw new Failure("forbidden", "You do not have permission to rotate this key.");
+    }
+    const body = (ctx.body ?? {}) as RotateManagedKeyRequest;
+    const algName =
+      body.algorithm != null && body.algorithm.trim() !== ""
+        ? body.algorithm.trim()
+        : key.algorithm;
+    const alg = lookupAlgorithm(algName);
+    if (!alg) throw invalid("algorithm", "Unsupported algorithm.");
+    const now = isoAt(0);
+    for (const prev of key.versions) {
+      if (prev.status === "active") {
+        prev.status = body.mark_previous_compromised ? "compromised" : "retired";
+        prev.replaced_at = now;
+        if (body.mark_previous_compromised) prev.compromised_at = now;
+      }
+    }
+    const nextNum = key.current_version + 1;
+    const imported = Boolean(body.private_key_pem && body.private_key_pem.trim() !== "");
+    const nextVer: StoredManagedKeyVersion = {
+      version: nextNum,
+      algorithm: alg.algorithm,
+      key_bits: alg.key_bits,
+      status: "active",
+      public_key_pem: syntheticPem(
+        ["PUBLIC", "KEY"],
+        `MFkw${fakeHex(`${sk}:v${String(nextNum)}:pub`, 32)}==`,
+      ),
+      private_key_pem:
+        imported && body.private_key_pem != null
+          ? body.private_key_pem.trim()
+          : syntheticPem(
+              ["PRIVATE", "KEY"],
+              `MIIB${fakeHex(`${sk}:v${String(nextNum)}:priv`, 32)}==`,
+            ),
+      public_key_sha256: fakeHex(`${sk}:v${String(nextNum)}:pub`, 64),
+      private_key_sha256: fakeHex(`${sk}:v${String(nextNum)}:priv`, 64),
+      imported,
+      private_missing: false,
+      rotation_reason:
+        body.reason != null && body.reason.trim() !== "" ? body.reason.trim() : "manual",
+      created_at: now,
+      activated_at: now,
+      replaced_at: null,
+      compromised_at: null,
+    };
+    key.algorithm = alg.algorithm;
+    key.key_bits = alg.key_bits;
+    key.current_version = nextNum;
+    key.last_rotated_at = now;
+    key.last_rotation_reason = nextVer.rotation_reason;
+    key.updated_at = now;
+    key.version = nextVersion(state);
+    key.versions = [...key.versions, nextVer];
+    audit(user, "managed_key.rotate", sk, `v${String(nextNum)}`);
+    return viewManagedKeyDetail(key);
+  }
+
+  if (sub === "csr" && ctx.method === "POST") {
+    if (zone === null) requireAdministrator(user);
+    else if (!canManageZoneCert(user, zone)) {
+      throw new Failure("forbidden", "You do not have permission to generate a CSR for this key.");
+    }
+    const alg = lookupAlgorithm(key.algorithm);
+    if (alg && !alg.can_sign) {
+      throw invalid("algorithm", `Algorithm ${key.algorithm} cannot sign PKCS#10 CSRs.`);
+    }
+    const body = (ctx.body ?? {}) as ManagedKeyCsrRequest;
+    const verNum = body.version ?? key.current_version;
+    const ver = key.versions.find((v) => v.version === verNum);
+    if (!ver) throw notFound();
+    const resp: ManagedKeyCsrResponse = {
+      zone: key.zone,
+      key_id: key.key_id,
+      version: ver.version,
+      algorithm: ver.algorithm,
+      csr_pem: syntheticPem(
+        ["CERTIFICATE", "REQUEST"],
+        `MIIBcsr${fakeHex(`${sk}:v${String(ver.version)}:${body.common_name ?? ""}`, 40)}==`,
+      ),
+    };
+    return resp;
+  }
+
+  if (sub === "versions") {
+    if (verStr === undefined && ctx.method === "GET") {
+      const items = key.versions.map((v) => viewManagedKeyVer(key.key_id, v));
+      return paginateExtended(items, ctx, { defaultLimit: 50, maxLimit: 500, allowAll: true });
+    }
+    const verNum = verStr === "latest" ? key.current_version : Number(verStr);
+    const ver = key.versions.find((v) => v.version === verNum);
+    if (!ver) throw notFound();
+    const canDownload = zone === null ? user.administrator : canDownloadZoneCert(user, zone);
+    if (!canDownload) {
+      throw new Failure("forbidden", "You do not have permission to download this private key.");
+    }
+    if (verAction === "private" && ctx.method === "GET") {
+      const { encrypted, pqcFormat } = checkPrivateDownloadExport(ctx);
+      const resp: ManagedKeyPrivateResponse = {
+        zone: key.zone,
+        key_id: key.key_id,
+        version: ver.version,
+        algorithm: ver.algorithm,
+        format: encrypted ? "pkcs8_encrypted_pem" : "pkcs8_pem",
+        pqc_format: pqcFormat,
+        private_key_pem: formatPrivatePem(ver.private_key_pem, encrypted, pqcFormat),
+        public_key_pem: ver.public_key_pem,
+        public_key_sha256: ver.public_key_sha256,
+        private_key_sha256: ver.private_key_sha256,
+      };
+      return new Answer(200, resp, noStoreHeaders);
+    }
+    if (verAction === "export" && ctx.method === "POST") {
+      requireDownloadReauth();
+      const body = (ctx.body ?? {}) as ManagedKeyExportRequest;
+      const requireEnc = state.policy.require_encrypted_export;
+      const format = body.format ?? (requireEnc ? "pkcs8_encrypted_pem" : "pkcs8_pem");
+      const pass = body.passphrase ?? "";
+      if (requireEnc && format !== "pkcs8_encrypted_pem") {
+        throw invalid("format", "Server policy requires encrypted PKCS#8 PEM export.");
+      }
+      if (format === "pkcs8_encrypted_pem" && pass.length < 12) {
+        throw invalid("passphrase", "Enter a passphrase of at least 12 characters.");
+      }
+      const pqcFormat = body.pqc_format ?? null;
+      const resp: ManagedKeyPrivateResponse = {
+        zone: key.zone,
+        key_id: key.key_id,
+        version: ver.version,
+        algorithm: ver.algorithm,
+        format,
+        pqc_format: pqcFormat,
+        private_key_pem: formatPrivatePem(
+          ver.private_key_pem,
+          format === "pkcs8_encrypted_pem",
+          pqcFormat,
+        ),
+        public_key_pem: ver.public_key_pem,
+        public_key_sha256: ver.public_key_sha256,
+        private_key_sha256: ver.private_key_sha256,
+      };
+      return new Answer(200, resp, noStoreHeaders);
+    }
+  }
+
+  throw new Failure("route_not_found", "The API has no such path.");
+}
+
+function globalZoneCertsRoute(ctx: Context, user: StoredUser, rest: string[]) {
+  const [sub, profileName, action] = rest;
+  if (sub === undefined && ctx.method === "GET") {
+    const zoneFilter = (ctx.query.get("zone") ?? "").trim().toLowerCase();
+    const statusFilter = (ctx.query.get("status") ?? "").trim().toLowerCase();
+    const items = [...state.zoneCerts.values()]
+      .filter((c) => {
+        const z = state.zones.get(c.zone);
+        if (!z || evalZone(user, z).role === undefined) return false;
+        if (zoneFilter !== "" && !c.zone.toLowerCase().includes(zoneFilter)) return false;
+        if (statusFilter !== "" && c.status !== statusFilter) return false;
+        return true;
+      })
+      .sort((a, b) => a.zone.localeCompare(b.zone) || a.cert_id.localeCompare(b.cert_id))
+      .map(viewZoneCert);
+    const paged = paginateExtended(items, ctx, {
+      defaultLimit: 100,
+      maxLimit: 1000,
+      allowAll: true,
+    });
+    const accounts = state.zoneCertProfiles
+      .map((p) => p.account)
+      .filter((a): a is NonNullable<typeof a> => a !== null);
+    const resp: ZoneCertInventoryPage = {
+      ...paged,
+      accounts,
+    };
+    return resp;
+  }
+  if (sub === "profiles" && profileName === undefined && ctx.method === "GET") {
+    const resp: ZoneCertProfilesResponse = {
+      enabled: state.policy.zone_certificates_enabled,
+      default_enabled: state.policy.zone_certificates_default_enabled,
+      default_profile: state.zoneCertProfiles[0]?.name ?? "letsencrypt",
+      profiles: state.zoneCertProfiles.map((p) => ({
+        ...p,
+        caa_identities: [...p.caa_identities],
+        account: p.account ? { ...p.account } : null,
+      })),
+      algorithms: ASYMMETRIC_ALGORITHMS.map((a) => ({ ...a })),
+      policy: { ...state.policy },
+    };
+    return resp;
+  }
+  if (
+    sub === "accounts" &&
+    profileName !== undefined &&
+    action === "roll-key" &&
+    ctx.method === "POST"
+  ) {
+    requireAdministrator(user);
+    const prof = state.zoneCertProfiles.find((p) => p.name === profileName);
+    if (!prof?.account) throw notFound();
+    const body = (ctx.body ?? {}) as RollZoneAcmeAccountKeyRequest;
+    const now = isoAt(0);
+    const nextAlg =
+      body.algorithm != null && body.algorithm.trim() !== ""
+        ? body.algorithm.trim()
+        : prof.account.algorithm;
+    const nextVer = prof.account.key_version + 1;
+    const nextThumb = fakeHex(`roll:${prof.name}:v${String(nextVer)}:${nextAlg}`, 43);
+    prof.account = {
+      ...prof.account,
+      algorithm: nextAlg,
+      key_version: nextVer,
+      thumbprint: nextThumb,
+      key_rolled_at: now,
+      updated_at: now,
+    };
+    audit(user, "zone_cert_account.roll_key", prof.name, `v${String(nextVer)}`);
+    const resp: RollZoneAcmeAccountKeyResponse = {
+      profile: prof.name,
+      thumbprint: nextThumb,
+      account: { ...prof.account },
+    };
+    return resp;
+  }
+  throw new Failure("route_not_found", "The API has no such path.");
+}
+
 function route(ctx: Context): unknown {
   const [first, second, ...rest] = ctx.path;
   if (ctx.method !== "GET" && !ctx.fromInterface) {
@@ -7896,7 +9453,7 @@ function route(ctx: Context): unknown {
     case "zones":
       return second === undefined ? zones(ctx, user) : zoneRoutes(ctx, user, second, rest);
     case "keys":
-      return keysRoutes(ctx, user, second, rest[0], rest[1]);
+      return keysRoutes(ctx, user, second, rest);
     case "record-groups":
       return recordGroupRoutes(ctx, user, second, rest);
     case "tokens":
@@ -7947,6 +9504,7 @@ function answer(path: string, init: RequestInit): Response {
     ifNone: headers.get("If-None-Match") === "*",
     fromInterface: headers.has("X-UDNS-Request"),
     expectedAccount: headers.get("X-UDNS-Account"),
+    exportPassphrase: headers.get("X-UDNS-Export-Passphrase"),
   };
   try {
     const result = route(ctx);
@@ -7959,6 +9517,7 @@ function answer(path: string, init: RequestInit): Response {
     if (
       typeof content === "string" &&
       (more["Content-Type"]?.startsWith("text/") ||
+        more["Content-Type"]?.startsWith("application/x-pem-file") ||
         more["Content-Type"]?.startsWith("application/x-ndjson"))
     ) {
       return new Response(content, { status: code, headers: more });

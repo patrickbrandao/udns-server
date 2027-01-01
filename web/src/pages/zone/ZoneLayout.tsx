@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import { Link, Outlet, useLocation, useParams } from "react-router";
+import { isReverseZoneName } from "../../api/algorithms";
 import { api, ApiError } from "../../api/client";
 import { isProblem } from "../../api/problem";
 import { useResource } from "../../hooks/useResource";
@@ -33,6 +34,7 @@ const sections = [
   { path: "generate", label: "Generate ($GENERATE)", access: "zone-viewer" },
   { path: "views", label: "Views", access: "zone-viewer" },
   { path: "dnssec", label: "DNSSEC", access: "zone-viewer" },
+  { path: "certificate", label: "Certificate", access: "zone-viewer" },
   { path: "transfers", label: "Transfers", access: "zone-viewer" },
   { path: "history", label: "History", access: "zone-viewer" },
   { path: "tsig-keys", label: "TSIG keys", access: "zone-editor" },
@@ -170,6 +172,9 @@ function ZoneFrame({ name }: { name: string }) {
   const canManageGroupsBinding = Boolean(caps?.manage_groups_binding);
   const canManageGenerate = Boolean(caps?.manage_generate);
   const canManageOptions = Boolean(caps?.manage_options);
+  const canManageCertificates = Boolean(caps?.manage_certificates);
+  const canDownloadCertificates =
+    Boolean(caps?.download_certificates) || Boolean(caps?.manage_certificates);
   const canManageZone =
     resource.data !== undefined && canManageZoneLifecycle(account, resource.data);
   // Who types the address of a section sees the same as for one that does not exist.
@@ -192,6 +197,13 @@ function ZoneFrame({ name }: { name: string }) {
   const label = role === undefined && access !== "zone-viewer" ? "" : section.label;
   const visible = sections.filter((s) => {
     if (s.path === "generate" && resource.data !== undefined && resource.data.kind !== "primary") {
+      return false;
+    }
+    if (
+      s.path === "certificate" &&
+      resource.data !== undefined &&
+      (resource.data.kind !== "primary" || isReverseZoneName(plain(resource.data.name)))
+    ) {
       return false;
     }
     return resource.data ? zoneMayOpen(s.access, resource.data) : roleMayOpen(s.access, "viewer");
@@ -339,6 +351,8 @@ function ZoneFrame({ name }: { name: string }) {
                   canManageGroupsBinding,
                   canManageGenerate,
                   canManageOptions,
+                  canManageCertificates,
+                  canDownloadCertificates,
                   canManageZone,
                 } satisfies ZoneOutlet
               }

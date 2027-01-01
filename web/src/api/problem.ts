@@ -48,6 +48,17 @@ export const problemMessages: Partial<Record<ProblemCode, string>> = {
   acme_not_configured: "ACME automatic certificate management is not configured on this server.",
   no_pending_csr: "There is no pending TLS certificate signing request on this server.",
   invalid_regex: "The regular expression in the search query is not valid RE2 syntax.",
+  zone_certificate_ineligible:
+    "Automatic certificates are only supported for active forward primary zones.",
+  zone_certificate_disabled:
+    "Automatic zone certificates are disabled in the server configuration.",
+  key_in_use: "This managed key is currently bound to an active certificate and cannot be deleted.",
+  caa_blocked: "Zone CAA records block certificate issuance for the selected ACME profile.",
+  delegation_not_ready:
+    "Public DNS delegation for this zone is not ready yet; certificate issuance is waiting.",
+  cluster_quorum_not_met:
+    "Cluster quorum is not met; certificate issuance is paused until enough peers reconnect.",
+  acme_operation_not_supported: "The selected ACME CA does not support this operation.",
 };
 
 /** Default English explanation for a contract problem code, when one is defined. */

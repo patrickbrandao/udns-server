@@ -1654,16 +1654,8 @@ async function keysRealFlow({ context, page, ask, check, label, mine, temporary 
   const rotatedSecret = await rotatedDlg.locator(".secret code").innerText();
   await button(rotatedDlg, "I have copied it").click();
 
-  // Export requires reauth: test wrong password error first, then valid password.
+  // Export succeeds directly under F23 default policy (require_reauth_for_download=false).
   await button(page, `Export real-xfr.${zone}`).click();
-  const reauthDlg = dialogOf(page, "Confirm your password");
-  await reauthDlg.getByLabel("Current password").fill("wrong-password");
-  await button(reauthDlg, "Confirm password").click();
-  await reauthDlg.getByText("The current password is wrong.").waitFor();
-  await check(page, "F20 reauth wrong password");
-  await reauthDlg.getByLabel("Current password").fill(mine);
-  await button(reauthDlg, "Confirm password").click();
-
   const expDlg = dialogOf(page, `Export TSIG key real-xfr.${zone}`);
   await expDlg.waitFor();
   await expDlg.getByLabel("BIND key configuration stanza").check();
@@ -1723,6 +1715,10 @@ async function keysRealFlow({ context, page, ask, check, label, mine, temporary 
     name: /^Export DNSSEC private key \d+ \(dnssec-f20\.example\)$/,
   });
   await dnssecExpDlg.waitFor();
+  // Select encrypted PKCS#8 PEM explicitly (F23 defaults to plaintext pkcs8_pem).
+  await dnssecExpDlg
+    .getByLabel("Export format", { exact: true })
+    .selectOption("pkcs8_encrypted_pem");
   const exportPass = "real-dnssec-passphrase-123";
   await dnssecExpDlg.getByLabel("Encryption passphrase", { exact: true }).fill(exportPass);
   await dnssecExpDlg.getByLabel("Repeat encryption passphrase", { exact: true }).fill(exportPass);
@@ -1750,7 +1746,7 @@ async function keysRealFlow({ context, page, ask, check, label, mine, temporary 
   await button(dialogOf(page, "Cancel pending CSR"), "Cancel CSR").click();
   await page.getByText("Pending CSR cancelled and private key removed.").waitFor();
 
-  // System Keys: generate 32-byte secret and rotate master.key with force (already reauthenticated).
+  // System Keys: generate 32-byte secret and rotate master.key (always requires reauth: test wrong + valid password).
   await rest(page);
   await goTo(page, "/keys/system", "System Keys");
   await check(page, "F20 System Keys");
@@ -1763,6 +1759,13 @@ async function keysRealFlow({ context, page, ask, check, label, mine, temporary 
   await checkKept(context, page, [mine, temporary, generatedHex], label);
 
   await button(page, "Rotate master key").click();
+  const reauthDlg = dialogOf(page, "Confirm your password");
+  await reauthDlg.getByLabel("Current password").fill("wrong-password");
+  await button(reauthDlg, "Confirm password").click();
+  await reauthDlg.getByText("The current password is wrong.").waitFor();
+  await check(page, "F20 reauth wrong password");
+  await reauthDlg.getByLabel("Current password").fill(mine);
+  await button(reauthDlg, "Confirm password").click();
   const rotMasterDlg = dialogOf(page, "Rotate master key");
   await rotMasterDlg
     .getByLabel(
@@ -1774,7 +1777,7 @@ async function keysRealFlow({ context, page, ask, check, label, mine, temporary 
   await page.getByText(/Master key rotated \(new fingerprint [0-9a-f]{16}\)\./).waitFor();
   await check(page, "F20 master key rotated");
 
-  // AccountPage opt-in token scopes against real server (both manage_keys and export_private_keys).
+  // AccountPage opt-in token scopes against real server (including F23 download_zone_certificates).
   await rest(page);
   await goTo(page, "/account", "Your account");
   await button(page, "New token").click();
@@ -1784,14 +1787,97 @@ async function keysRealFlow({ context, page, ask, check, label, mine, temporary 
   await tokDlg.getByLabel("All of yours").check();
   await tokDlg.getByLabel("Manage private keys (manage_keys)").check();
   await tokDlg.getByLabel("Export private keys (export_private_keys)").check();
+  await tokDlg.getByLabel("Download zone certificates (download_zone_certificates)").check();
   await button(tokDlg, "Create token").click();
   await button(dialogOf(page, "Token real-key-ops created"), "I have copied it").click();
   await page.getByText("Manage keys").waitFor();
   await page.getByText("Export private keys").waitFor();
+  await page.getByText("Download zone certificates").waitFor();
   await check(page, "F20 opt-in key token created");
   await button(page, "Revoke real-key-ops").click();
   await button(dialogOf(page, "Revoke token"), "Revoke token").click();
   await page.getByText("Token real-key-ops revoked.").waitFor();
+
+  // Least-privilege viewer token for F23 certificate pulling with explicit certificate allowlist.
+  await button(page, "New token").click();
+  const certTokDlg = dialogOf(page, "New API token");
+  await certTokDlg.getByLabel("Name", { exact: true }).fill("real-cert-pull");
+  await certTokDlg.getByLabel("Role").selectOption("viewer");
+  await certTokDlg.getByLabel("Zone names").fill(zone);
+  await certTokDlg.getByLabel("Download zone certificates (download_zone_certificates)").check();
+  await certTokDlg.getByLabel("Allowed certificates (optional)").fill("default");
+  await button(certTokDlg, "Create token").click();
+  await button(dialogOf(page, "Token real-cert-pull created"), "I have copied it").click();
+  await page.getByText("Download zone certificates").waitFor();
+  await check(page, "F23 least-privilege cert pull token created");
+  await button(page, "Revoke real-cert-pull").click();
+  await button(dialogOf(page, "Revoke token"), "Revoke token").click();
+  await page.getByText("Token real-cert-pull revoked.").waitFor();
+}
+
+/** F23 Zone Certificates and PQC Managed Keys vault against the real Go server. */
+async function f23RealFlow({ context, page, check, label, mine, temporary }) {
+  await rest(page);
+  await goTo(page, "/keys/zone-certificates", "Zone Certificates");
+  await check(page, "F23 real Zone Certificates inventory");
+
+  // Managed Keys vault: generate ML-DSA-65 key, edit policy, rotate to ML-DSA-87, CSR, plaintext PQC download, delete.
+  await rest(page);
+  await goTo(page, "/keys/managed", "Managed Keys");
+  await check(page, "F23 real Managed Keys vault");
+  await button(page, "New managed key").click();
+  const newDlg = dialogOf(page, "New managed key");
+  await newDlg.getByLabel("Zone", { exact: true }).selectOption(zone);
+  await newDlg.getByLabel("Key ID", { exact: true }).fill("real-pqc-key");
+  await newDlg.getByLabel("Algorithm", { exact: true }).selectOption("ml-dsa-65");
+  await newDlg.getByLabel("Description (optional)", { exact: true }).fill("Real Chrome PQC test");
+  await button(newDlg, "Generate key").click();
+  await page.getByText("Managed key real-pqc-key created.").waitFor();
+
+  await button(page, `Manage key real-pqc-key of ${zone}`).click();
+  const detailDlg = page.getByRole("dialog", { name: /^Managed key real-pqc-key/ });
+  await detailDlg.waitFor();
+  await detailDlg
+    .getByLabel("Rotate key version automatically on renewal (rotate_on_renew)")
+    .check();
+  await button(detailDlg, "Save key policy").click();
+  await page.getByText("Settings for real-pqc-key saved.").waitFor();
+
+  await button(detailDlg, "Rotate key version").click();
+  const rotDlg = dialogOf(page, "Rotate real-pqc-key");
+  await rotDlg.getByLabel("Algorithm for new version", { exact: true }).selectOption("ml-dsa-87");
+  await button(rotDlg, "Rotate key").click();
+  await page.getByText("Rotated real-pqc-key to v2.").waitFor();
+
+  await button(detailDlg, "Generate PKCS#10 CSR").click();
+  const csrDlg = dialogOf(page, "Generate PKCS#10 CSR (real-pqc-key)");
+  await csrDlg.getByLabel("Common Name (CN)", { exact: true }).fill(`edge.${zone}`);
+  await button(csrDlg, "Generate CSR").click();
+  await csrDlg.getByText(/BEGIN CERTIFICATE REQUEST/).waitFor();
+  await check(page, "F23 real PQC PKCS#10 CSR");
+  await button(csrDlg, "Done").click();
+
+  await button(detailDlg, "Download private key version 1").click();
+  const expDlg = dialogOf(page, "Download private key real-pqc-key v1");
+  await expDlg.getByLabel("PQC PKCS#8 encoding", { exact: true }).selectOption("seed");
+  await button(expDlg, "Download private key").click();
+  await expDlg.getByText("Private key material").waitFor();
+  const pqcPem = await expDlg.locator(".pem-box code").innerText();
+  if (!pqcPem.includes("BEGIN PRIVATE KEY")) {
+    fail(`${label}: real PQC key export did not return plaintext PKCS#8 PEM`);
+  }
+  await check(page, "F23 real PQC private key export");
+  await button(expDlg, "I have saved it").click();
+  await checkKept(context, page, [mine, temporary, pqcPem], label);
+
+  await button(detailDlg, "Delete key").click();
+  await button(dialogOf(page, "Delete managed key"), "Delete key").click();
+  await page.getByText("Managed key real-pqc-key deleted.").waitFor();
+
+  // Zone Certificate tab on real server.
+  await rest(page);
+  await goTo(page, `/zones/${zone}/certificate`, `${zone} Certificate`);
+  await check(page, "F23 real Zone Certificate tab");
 }
 
 /** F21 $GENERATE tab, Live Preview 5+5, 412 conflict resync, IP/FQDN simulator + 1-click override, compact banner, and BIND generate_mode against the real Go server. */
@@ -2009,6 +2095,7 @@ export async function realFlow(browser, prepared, theme, width) {
     await recordGroupsFlow(admin);
     await tenantsRealFlow(admin);
     await keysRealFlow(admin);
+    await f23RealFlow(admin);
     await generateRealFlow(admin);
     await navigationRealFlow(admin);
     await serversFlow(admin);

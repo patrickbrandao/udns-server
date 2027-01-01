@@ -12,7 +12,7 @@ import type {
   TsigPrivateStatus,
 } from "../../api/types";
 import { useAction } from "../../hooks/useAction";
-import { useSession } from "../../session/context";
+import { useAccount, useSession } from "../../session/context";
 import { ActionError, ChangeError } from "../../ui/Async";
 import { Badge } from "../../ui/Badge";
 import { Button } from "../../ui/Button";
@@ -51,12 +51,19 @@ const importDenialOptions = [
 ] as const;
 
 const exportFormatOptions = [
+  { value: "pkcs8_pem", label: "Unencrypted PKCS#8 PEM (default)" },
   {
     value: "pkcs8_encrypted_pem",
-    label: "Encrypted PKCS#8 PEM (recommended, passphrase >= 12 chars)",
+    label: "Encrypted PKCS#8 PEM (optional passphrase >= 12 chars)",
   },
-  { value: "pkcs8_pem", label: "Unencrypted PKCS#8 PEM" },
   { value: "bind_private", label: "BIND v1.3 (.private + .key pair)" },
+] as const;
+
+const encryptedOnlyFormatOptions = [
+  {
+    value: "pkcs8_encrypted_pem",
+    label: "Encrypted PKCS#8 PEM (required by server policy, passphrase >= 12 chars)",
+  },
 ] as const;
 
 /** Status badge for private key material availability on this server. */
@@ -305,11 +312,18 @@ interface DnssecExportDialogProps {
   onClose: () => void;
 }
 
-/** Reauth-gated modal for controlled export of a DNSSEC private key (specs/020, D-0071). */
+/** Policy-aware modal for controlled export of a DNSSEC private key (specs/020, specs/025 §8). */
 export function DnssecExportDialog({ zone, keyId, keyTag, onClose }: DnssecExportDialogProps) {
+  const account = useAccount();
   const { isRecentlyReauthenticated, clearReauthenticated } = useSession();
-  const [needsReauth, setNeedsReauth] = useState(() => !isRecentlyReauthenticated());
-  const [format, setFormat] = useState<DnssecExportFormat>("pkcs8_encrypted_pem");
+  const requireReauth = Boolean(account.policy?.require_reauth_for_download);
+  const requireEncrypted = Boolean(account.policy?.require_encrypted_export);
+  const [needsReauth, setNeedsReauth] = useState(
+    () => requireReauth && !isRecentlyReauthenticated(),
+  );
+  const [format, setFormat] = useState<DnssecExportFormat>(() =>
+    requireEncrypted ? "pkcs8_encrypted_pem" : "pkcs8_pem",
+  );
   const [passphrase, setPassphrase] = useState("");
   const [confirmPassphrase, setConfirmPassphrase] = useState("");
   const [localError, setLocalError] = useState<string>();
@@ -402,7 +416,7 @@ export function DnssecExportDialog({ zone, keyId, keyTag, onClose }: DnssecExpor
           <SelectField
             label="Export format"
             value={format}
-            options={exportFormatOptions}
+            options={requireEncrypted ? encryptedOnlyFormatOptions : exportFormatOptions}
             onChange={(value) => {
               setFormat(value as DnssecExportFormat);
               setLocalError(undefined);

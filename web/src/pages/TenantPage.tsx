@@ -194,6 +194,10 @@ function TenantContent({
           <dd>{formatLimit(tenant.quotas.max_views_per_zone)}</dd>
         </div>
         <div>
+          <dt>Zone certificates quota</dt>
+          <dd>{formatLimit(tenant.quotas.max_zone_certificates ?? 0)}</dd>
+        </div>
+        <div>
           <dt>Allowed zone suffixes</dt>
           <dd className="code">
             {tenant.allowed_zone_suffixes.length === 0 ? (
@@ -547,6 +551,7 @@ interface TenantSettingsValues {
   maxRRsets: string;
   maxGroups: string;
   maxViews: string;
+  maxCerts: string;
   suffixes: string;
 }
 
@@ -558,6 +563,7 @@ function tenantValuesOf(tenant: Tenant): TenantSettingsValues {
     maxRRsets: String(tenant.quotas.max_rrsets),
     maxGroups: String(tenant.quotas.max_record_groups),
     maxViews: String(tenant.quotas.max_views_per_zone),
+    maxCerts: String(tenant.quotas.max_zone_certificates ?? 0),
     suffixes: tenant.allowed_zone_suffixes.map((s) => exact(s)).join("\n"),
   };
 }
@@ -569,6 +575,7 @@ const settingsFields = [
   "maxRRsets",
   "maxGroups",
   "maxViews",
+  "maxCerts",
   "suffixes",
 ] as const;
 
@@ -643,10 +650,12 @@ function TenantSettingsSection({
           const qRRsets = parseQuota(values.maxRRsets, "Max RRsets");
           const qGroups = parseQuota(values.maxGroups, "Max record groups");
           const qViews = parseQuota(values.maxViews, "Max views per zone");
+          const qCerts = parseQuota(values.maxCerts, "Max zone certificates");
           if (qZones.error) errs.maxZones = qZones.error;
           if (qRRsets.error) errs.maxRRsets = qRRsets.error;
           if (qGroups.error) errs.maxGroups = qGroups.error;
           if (qViews.error) errs.maxViews = qViews.error;
+          if (qCerts.error) errs.maxCerts = qCerts.error;
           setLocalErrors(errs);
           if (Object.keys(errs).length > 0) return;
 
@@ -658,6 +667,7 @@ function TenantSettingsSection({
               max_rrsets: qRRsets.value ?? 0,
               max_record_groups: qGroups.value ?? 0,
               max_views_per_zone: qViews.value ?? 0,
+              max_zone_certificates: qCerts.value ?? 0,
             },
             allowed_zone_suffixes: parseSuffixes(values.suffixes),
           });
@@ -720,6 +730,16 @@ function TenantSettingsSection({
               set("maxViews", v);
             }}
             error={localErrors.maxViews}
+          />
+          <TextField
+            code
+            label="Max zone certificates"
+            hint="0 = unlimited"
+            value={values.maxCerts}
+            onChange={(v) => {
+              set("maxCerts", v);
+            }}
+            error={localErrors.maxCerts}
           />
         </div>
         <TextAreaField

@@ -25,6 +25,18 @@ const sections: readonly KeySection[] = [
     visible: (summary) => summary.tsig.accessible,
   },
   {
+    path: "zone-certificates",
+    to: "/keys/zone-certificates",
+    label: "Zone Certificates",
+    visible: () => true,
+  },
+  {
+    path: "managed",
+    to: "/keys/managed",
+    label: "Managed Keys",
+    visible: () => true,
+  },
+  {
     path: "tls",
     to: "/keys/tls",
     label: "Server TLS & ACME",

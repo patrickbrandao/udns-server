@@ -16,6 +16,8 @@ import type {
   GroupRole,
   GroupRRset,
   HistoryChange,
+  KeyPolicyPublic,
+  ManagedKeyVersionStatus,
   Origin,
   Permission,
   QueryEntry,
@@ -33,6 +35,12 @@ import type {
   TsigKey,
   User,
   ZoneCapabilities,
+  ZoneCertAcmeAccountInfo,
+  ZoneCertAriWindow,
+  ZoneCertHashes,
+  ZoneCertMode,
+  ZoneCertScope,
+  ZoneCertStatus,
   ZoneKind,
   ZoneTransferConfig,
 } from "./shapes";
@@ -60,6 +68,8 @@ export function defaultZoneCapabilities(
       manage_groups_binding: true,
       manage_generate: true,
       manage_options: true,
+      manage_certificates: true,
+      download_certificates: true,
     };
   }
   if (role === "editor") {
@@ -71,6 +81,8 @@ export function defaultZoneCapabilities(
       manage_groups_binding: true,
       manage_generate: false,
       manage_options: false,
+      manage_certificates: false,
+      download_certificates: false,
     };
   }
   return {
@@ -81,6 +93,8 @@ export function defaultZoneCapabilities(
     manage_groups_binding: false,
     manage_generate: false,
     manage_options: false,
+    manage_certificates: false,
+    download_certificates: false,
   };
 }
 
@@ -91,6 +105,10 @@ export interface StoredSetMeta {
   auto_hints?: boolean;
   weights?: number[];
   override_groups?: boolean;
+  auto_certificate?: boolean;
+  certificate_key_id?: string;
+  certificate_profile?: string;
+  certificate_extra_sans?: string[];
 }
 
 export interface StoredGroupSet {
@@ -254,12 +272,136 @@ export interface StoredUser extends User {
   tokens: Token[];
 }
 
+export interface StoredManagedKeyVersion {
+  version: number;
+  algorithm: string;
+  key_bits: number;
+  status: ManagedKeyVersionStatus;
+  public_key_pem: string;
+  private_key_pem: string;
+  public_key_sha256: string;
+  private_key_sha256: string;
+  imported: boolean;
+  private_missing: boolean;
+  rotation_reason: string | null;
+  created_at: string;
+  activated_at: string | null;
+  replaced_at: string | null;
+  compromised_at: string | null;
+}
+
+export interface StoredManagedKey {
+  zone: string | null;
+  key_id: string;
+  algorithm: string;
+  key_bits: number;
+  usage: string;
+  description: string;
+  current_version: number;
+  rotate_on_renew: boolean;
+  bindings: string[];
+  owner_record: string | null;
+  created_at: string;
+  updated_at: string;
+  last_rotated_at: string | null;
+  last_rotation_reason: string | null;
+  version: string;
+  versions: StoredManagedKeyVersion[];
+}
+
+export interface StoredZoneCertVersion {
+  version: number;
+  mode: ZoneCertMode;
+  profile: string | null;
+  acme_profile: string | null;
+  key_id: string;
+  key_is_global: boolean;
+  key_version: number;
+  key_algorithm: string;
+  sans: string[];
+  issuer: string;
+  serial: string;
+  not_before: string;
+  not_after: string;
+  issued_at: string;
+  replaced_at: string | null;
+  revoked_at: string | null;
+  revocation_reason: string | null;
+  private_key: string;
+  public_key: string;
+  certificate: string;
+  intermediate: string;
+  fullchain: string;
+  hashes: ZoneCertHashes;
+  sha256sums: string;
+  etag: string;
+}
+
+export interface StoredZoneCertificate {
+  zone: string;
+  cert_id: string;
+  scope: ZoneCertScope;
+  record_name: string | null;
+  mode: ZoneCertMode;
+  enabled: boolean;
+  dns01_enabled: boolean;
+  profile: string | null;
+  acme_profile: string | null;
+  include_apex: boolean;
+  include_wildcard: boolean;
+  extra_sans: string[];
+  key_id: string | null;
+  key_is_global: boolean;
+  key_version: number;
+  key_algorithm: string | null;
+  rotate_on_renew: boolean;
+  status: ZoneCertStatus;
+  current_version: number;
+  sans: string[];
+  issuer: string | null;
+  serial: string | null;
+  not_before: string | null;
+  not_after: string | null;
+  hashes: ZoneCertHashes | null;
+  etag: string | null;
+  last_error: string | null;
+  last_error_code: string | null;
+  failure_count: number;
+  last_attempt_at: string | null;
+  next_attempt_at: string | null;
+  ari_window: ZoneCertAriWindow | null;
+  created_at: string;
+  updated_at: string;
+  version: string;
+  history: StoredZoneCertVersion[];
+}
+
+export interface StoredZoneCertProfile {
+  name: string;
+  directory: string;
+  email: string | null;
+  accept_terms: boolean;
+  acme_profile: string | null;
+  preferred_chain: string | null;
+  challenge_type: "dns-01" | "dns-account-01" | "dns-persist-01";
+  caa_identities: string[];
+  account_key_algorithm: string;
+  default_key_algorithm: string | null;
+  pqc_leaf_supported: boolean;
+  auto_rotate_on_ca_reject: boolean;
+  ari_enabled: boolean;
+  eab_configured: boolean;
+  account: ZoneCertAcmeAccountInfo | null;
+}
+
 export interface State {
   order: number;
   session: string | null;
   /** In-memory recent password confirmation window (epoch ms) for F20 sensitive operations. */
   reauthenticatedUntil: number | null;
   failures: number;
+  /** Configurable F23 key and zone certificate policy flags. */
+  policy: KeyPolicyPublic;
   zones: Map<string, StoredZone>;
   recordGroups: Map<string, StoredRecordGroup>;
   tenants: Map<string, StoredTenant>;
@@ -276,6 +418,12 @@ export interface State {
   tls: TlsStatus;
   /** Simulated local operational keys metadata (`master.key`, `backup.key`, `sync.group_secret`). */
   systemKeys: StoredSystemKeys;
+  /** Simulated F23 managed asymmetric/PQC keys keyed by `${zone ?? "@global"}:${keyId}`. */
+  managedKeys: Map<string, StoredManagedKey>;
+  /** Simulated F23 zone and per-record certificates keyed by `${zone}:${certId}`. */
+  zoneCerts: Map<string, StoredZoneCertificate>;
+  /** Simulated F23 named ACME profiles and shared accounts. */
+  zoneCertProfiles: StoredZoneCertProfile[];
 }
 
 const minute = 60_000;
@@ -421,6 +569,12 @@ export function viewSetIn(sets: Map<string, StoredSet>, set: StoredSet): RRset {
     ...(meta?.auto_hints ? { auto_hints: true } : {}),
     ...(meta?.weights && meta.weights.length > 0 ? { weights: meta.weights } : {}),
     ...(meta?.override_groups ? { override_groups: true } : {}),
+    ...(meta?.auto_certificate ? { auto_certificate: true } : {}),
+    ...(meta?.certificate_key_id ? { certificate_key_id: meta.certificate_key_id } : {}),
+    ...(meta?.certificate_profile ? { certificate_profile: meta.certificate_profile } : {}),
+    ...(meta?.certificate_extra_sans && meta.certificate_extra_sans.length > 0
+      ? { certificate_extra_sans: meta.certificate_extra_sans }
+      : {}),
     inactive_reason: supersededBy.length === 0 ? null : "superseded",
     version: set.version,
     updated_at: set.updated_at,
@@ -1331,6 +1485,7 @@ function seedTenants(state: State): void {
       max_rrsets: 500,
       max_record_groups: 10,
       max_views_per_zone: 8,
+      max_zone_certificates: 25,
     },
     allowedZoneSuffixes: ["example.net"],
     created_at: isoAt(-60 * day),
@@ -1355,6 +1510,7 @@ function seedTenants(state: State): void {
       max_rrsets: 100,
       max_record_groups: 5,
       max_views_per_zone: 4,
+      max_zone_certificates: 0,
     },
     allowedZoneSuffixes: [],
     created_at: isoAt(-20 * day),
@@ -1364,12 +1520,488 @@ function seedTenants(state: State): void {
   state.tenants.set(beta.slug, beta);
 }
 
+export function managedKeyStorageKey(zone: string | null, keyId: string): string {
+  return `${zone === null ? "@global" : zone.toLowerCase()}:${keyId}`;
+}
+
+export function zoneCertStorageKey(zone: string, certId: string): string {
+  return `${zone.toLowerCase()}:${certId}`;
+}
+
+export function buildZoneCertVersion(
+  seed: string,
+  version: number,
+  params: {
+    mode: ZoneCertMode;
+    profile: string | null;
+    acme_profile: string | null;
+    key_id: string;
+    key_is_global: boolean;
+    key_version: number;
+    key_algorithm: string;
+    sans: string[];
+    issuer: string;
+    not_before: string;
+    not_after: string;
+    issued_at: string;
+    replaced_at?: string | null;
+    revoked_at?: string | null;
+    revocation_reason?: string | null;
+  },
+): StoredZoneCertVersion {
+  const privPem = syntheticPem(["PRIVATE", "KEY"], `MIIBsimulated${seed}V${String(version)}Key==`);
+  const pubPem = syntheticPem(["PUBLIC", "KEY"], `MFkwsimulated${seed}V${String(version)}Pub==`);
+  const certPem = syntheticPem(["CERTIFICATE"], `MIIBsimulated${seed}V${String(version)}Leaf==`);
+  const chainPem = syntheticPem(["CERTIFICATE"], `MIIBsimulated${seed}V${String(version)}CA==`);
+  const fullchain = `${certPem}${chainPem}`;
+  const hashes: ZoneCertHashes = {
+    private_key_sha256: fakeHex(`${seed}:v${String(version)}:priv`, 64),
+    public_key_sha256: fakeHex(`${seed}:v${String(version)}:pub`, 64),
+    certificate_sha256: fakeHex(`${seed}:v${String(version)}:cert`, 64),
+    intermediate_sha256: fakeHex(`${seed}:v${String(version)}:chain`, 64),
+    fullchain_sha256: fakeHex(`${seed}:v${String(version)}:full`, 64),
+    bundle_sha256: fakeHex(`${seed}:v${String(version)}:bundle`, 64),
+  };
+  const sha256sums =
+    [
+      `${hashes.private_key_sha256 ?? ""}  privkey.pem`,
+      `${hashes.public_key_sha256 ?? ""}  pubkey.pem`,
+      `${hashes.certificate_sha256 ?? ""}  cert.pem`,
+      `${hashes.intermediate_sha256 ?? ""}  chain.pem`,
+      `${hashes.fullchain_sha256 ?? ""}  fullchain.pem`,
+    ].join("\n") + "\n";
+  return {
+    version,
+    mode: params.mode,
+    profile: params.profile,
+    acme_profile: params.acme_profile,
+    key_id: params.key_id,
+    key_is_global: params.key_is_global,
+    key_version: params.key_version,
+    key_algorithm: params.key_algorithm,
+    sans: [...params.sans],
+    issuer: params.issuer,
+    serial: fakeHex(`${seed}:v${String(version)}:serial`, 32),
+    not_before: params.not_before,
+    not_after: params.not_after,
+    issued_at: params.issued_at,
+    replaced_at: params.replaced_at ?? null,
+    revoked_at: params.revoked_at ?? null,
+    revocation_reason: params.revocation_reason ?? null,
+    private_key: privPem,
+    public_key: pubPem,
+    certificate: certPem,
+    intermediate: chainPem,
+    fullchain,
+    hashes,
+    sha256sums,
+    etag: `"${hashes.bundle_sha256 ?? ""}"`,
+  };
+}
+
+function seedZoneCertsAndManagedKeys(state: State): void {
+  const mkVersion = (
+    seed: string,
+    keyId: string,
+    version: number,
+    algorithm: string,
+    keyBits: number,
+    status: ManagedKeyVersionStatus,
+    createdAt: string,
+    replacedAt: string | null = null,
+    rotationReason: string | null = null,
+  ): StoredManagedKeyVersion => ({
+    version,
+    algorithm,
+    key_bits: keyBits,
+    status,
+    public_key_pem: syntheticPem(["PUBLIC", "KEY"], `MFkw${seed}V${String(version)}Pub==`),
+    private_key_pem: syntheticPem(["PRIVATE", "KEY"], `MIIB${seed}V${String(version)}Priv==`),
+    public_key_sha256: fakeHex(`${seed}:${keyId}:v${String(version)}:pub`, 64),
+    private_key_sha256: fakeHex(`${seed}:${keyId}:v${String(version)}:priv`, 64),
+    imported: false,
+    private_missing: false,
+    rotation_reason: rotationReason,
+    created_at: createdAt,
+    activated_at: createdAt,
+    replaced_at: replacedAt,
+    compromised_at: null,
+  });
+
+  // 1. Seed managed keys: zone default (ECDSA P-384 with v1 retired + v2 active), zone PQC (ML-DSA-65), global composite + ML-KEM
+  const defaultKey: StoredManagedKey = {
+    zone: "example.net",
+    key_id: "default",
+    algorithm: "ecdsa-p384",
+    key_bits: 384,
+    usage: "tls",
+    description: "Primary wildcard TLS key for example.net",
+    current_version: 2,
+    rotate_on_renew: false,
+    bindings: ["example.net:default"],
+    owner_record: null,
+    created_at: isoAt(-120 * day),
+    updated_at: isoAt(-15 * day),
+    last_rotated_at: isoAt(-15 * day),
+    last_rotation_reason: "manual",
+    version: nextVersion(state),
+    versions: [
+      mkVersion(
+        "exnet-def",
+        "default",
+        1,
+        "ecdsa-p384",
+        384,
+        "retired",
+        isoAt(-120 * day),
+        isoAt(-15 * day),
+      ),
+      mkVersion(
+        "exnet-def",
+        "default",
+        2,
+        "ecdsa-p384",
+        384,
+        "active",
+        isoAt(-15 * day),
+        null,
+        "manual",
+      ),
+    ],
+  };
+  state.managedKeys.set(managedKeyStorageKey("example.net", "default"), defaultKey);
+
+  const mx1PqcKey: StoredManagedKey = {
+    zone: "example.net",
+    key_id: "mx1-pqc",
+    algorithm: "ml-dsa-65",
+    key_bits: 192,
+    usage: "tls",
+    description: "Post-quantum ML-DSA-65 key for mx1.example.net",
+    current_version: 1,
+    rotate_on_renew: false,
+    bindings: ["example.net:mx1"],
+    owner_record: "mx1.example.net",
+    created_at: isoAt(-10 * day),
+    updated_at: isoAt(-10 * day),
+    last_rotated_at: null,
+    last_rotation_reason: null,
+    version: nextVersion(state),
+    versions: [mkVersion("exnet-mx1", "mx1-pqc", 1, "ml-dsa-65", 192, "active", isoAt(-10 * day))],
+  };
+  state.managedKeys.set(managedKeyStorageKey("example.net", "mx1-pqc"), mx1PqcKey);
+
+  const globalHybridKey: StoredManagedKey = {
+    zone: null,
+    key_id: "edge-composite",
+    algorithm: "mldsa65-ecdsa-p384-sha512",
+    key_bits: 192,
+    usage: "tls",
+    description: "Global RFC 10073 hybrid signing key for edge PKI",
+    current_version: 1,
+    rotate_on_renew: true,
+    bindings: [],
+    owner_record: null,
+    created_at: isoAt(-20 * day),
+    updated_at: isoAt(-20 * day),
+    last_rotated_at: null,
+    last_rotation_reason: null,
+    version: nextVersion(state),
+    versions: [
+      mkVersion(
+        "global-comp",
+        "edge-composite",
+        1,
+        "mldsa65-ecdsa-p384-sha512",
+        192,
+        "active",
+        isoAt(-20 * day),
+      ),
+    ],
+  };
+  state.managedKeys.set(managedKeyStorageKey(null, "edge-composite"), globalHybridKey);
+
+  const globalKemKey: StoredManagedKey = {
+    zone: null,
+    key_id: "vault-mlkem-768",
+    algorithm: "ml-kem-768",
+    key_bits: 192,
+    usage: "kem",
+    description: "Global FIPS 203 ML-KEM-768 encapsulation key",
+    current_version: 1,
+    rotate_on_renew: false,
+    bindings: [],
+    owner_record: null,
+    created_at: isoAt(-8 * day),
+    updated_at: isoAt(-8 * day),
+    last_rotated_at: null,
+    last_rotation_reason: null,
+    version: nextVersion(state),
+    versions: [
+      mkVersion("global-kem", "vault-mlkem-768", 1, "ml-kem-768", 192, "active", isoAt(-8 * day)),
+    ],
+  };
+  state.managedKeys.set(managedKeyStorageKey(null, "vault-mlkem-768"), globalKemKey);
+
+  // 2. Seed primary wildcard certificate on example.net (v2 active + v1 historical)
+  const v1 = buildZoneCertVersion("exnet-default", 1, {
+    mode: "acme",
+    profile: "letsencrypt",
+    acme_profile: "classic",
+    key_id: "default",
+    key_is_global: false,
+    key_version: 1,
+    key_algorithm: "ecdsa-p384",
+    sans: ["example.net", "*.example.net"],
+    issuer: "CN=Simulated Let's Encrypt E6",
+    not_before: isoAt(-105 * day),
+    not_after: isoAt(-15 * day),
+    issued_at: isoAt(-105 * day),
+    replaced_at: isoAt(-15 * day),
+  });
+  const v2 = buildZoneCertVersion("exnet-default", 2, {
+    mode: "acme",
+    profile: "letsencrypt",
+    acme_profile: "classic",
+    key_id: "default",
+    key_is_global: false,
+    key_version: 2,
+    key_algorithm: "ecdsa-p384",
+    sans: ["example.net", "*.example.net"],
+    issuer: "CN=Simulated Let's Encrypt E6",
+    not_before: isoAt(-15 * day),
+    not_after: isoAt(75 * day),
+    issued_at: isoAt(-15 * day),
+  });
+  const exnetDefault: StoredZoneCertificate = {
+    zone: "example.net",
+    cert_id: "default",
+    scope: "zone",
+    record_name: null,
+    mode: "acme",
+    enabled: true,
+    dns01_enabled: true,
+    profile: "letsencrypt",
+    acme_profile: "classic",
+    include_apex: true,
+    include_wildcard: true,
+    extra_sans: [],
+    key_id: "default",
+    key_is_global: false,
+    key_version: 2,
+    key_algorithm: "ecdsa-p384",
+    rotate_on_renew: false,
+    status: "active",
+    current_version: 2,
+    sans: ["example.net", "*.example.net"],
+    issuer: v2.issuer,
+    serial: v2.serial,
+    not_before: v2.not_before,
+    not_after: v2.not_after,
+    hashes: v2.hashes,
+    etag: v2.etag,
+    last_error: null,
+    last_error_code: null,
+    failure_count: 0,
+    last_attempt_at: isoAt(-15 * day),
+    next_attempt_at: isoAt(45 * day),
+    ari_window: {
+      start: isoAt(44 * day),
+      end: isoAt(46 * day),
+      selected_at: isoAt(45 * day),
+      fetched_at: isoAt(-1 * hour),
+    },
+    created_at: isoAt(-105 * day),
+    updated_at: isoAt(-15 * day),
+    version: nextVersion(state),
+    history: [v2, v1],
+  };
+  state.zoneCerts.set(zoneCertStorageKey("example.net", "default"), exnetDefault);
+
+  // 3. Seed per-record certificate for mx1.example.net (using ML-DSA-65 on step-ca-pqc)
+  const mx1V1 = buildZoneCertVersion("exnet-mx1", 1, {
+    mode: "acme",
+    profile: "step-ca-pqc",
+    acme_profile: null,
+    key_id: "mx1-pqc",
+    key_is_global: false,
+    key_version: 1,
+    key_algorithm: "ml-dsa-65",
+    sans: ["mx1.example.net"],
+    issuer: "CN=Simulated Step-CA PQC Intermediate",
+    not_before: isoAt(-10 * day),
+    not_after: isoAt(80 * day),
+    issued_at: isoAt(-10 * day),
+  });
+  const exnetMx1: StoredZoneCertificate = {
+    zone: "example.net",
+    cert_id: "mx1",
+    scope: "record",
+    record_name: "mx1.example.net",
+    mode: "acme",
+    enabled: true,
+    dns01_enabled: true,
+    profile: "step-ca-pqc",
+    acme_profile: null,
+    include_apex: false,
+    include_wildcard: false,
+    extra_sans: [],
+    key_id: "mx1-pqc",
+    key_is_global: false,
+    key_version: 1,
+    key_algorithm: "ml-dsa-65",
+    rotate_on_renew: false,
+    status: "active",
+    current_version: 1,
+    sans: ["mx1.example.net"],
+    issuer: mx1V1.issuer,
+    serial: mx1V1.serial,
+    not_before: mx1V1.not_before,
+    not_after: mx1V1.not_after,
+    hashes: mx1V1.hashes,
+    etag: mx1V1.etag,
+    last_error: null,
+    last_error_code: null,
+    failure_count: 0,
+    last_attempt_at: isoAt(-10 * day),
+    next_attempt_at: isoAt(50 * day),
+    ari_window: null,
+    created_at: isoAt(-10 * day),
+    updated_at: isoAt(-10 * day),
+    version: nextVersion(state),
+    history: [mx1V1],
+  };
+  state.zoneCerts.set(zoneCertStorageKey("example.net", "mx1"), exnetMx1);
+
+  // Mark mx1 A RRset on example.net with auto_certificate: true
+  const mainZone = state.zones.get("example.net");
+  const mx1Set = mainZone?.sets.get(setKey("mx1", "A"));
+  if (mx1Set) {
+    mx1Set.meta = {
+      ...mx1Set.meta,
+      auto_certificate: true,
+      certificate_key_id: "mx1-pqc",
+      certificate_profile: "step-ca-pqc",
+    };
+  }
+
+  // 4. Seed waiting_delegation certificate on example.org so global inventory shows multiple statuses
+  const exorgDefault: StoredZoneCertificate = {
+    zone: "example.org",
+    cert_id: "default",
+    scope: "zone",
+    record_name: null,
+    mode: "acme",
+    enabled: true,
+    dns01_enabled: true,
+    profile: "letsencrypt",
+    acme_profile: null,
+    include_apex: true,
+    include_wildcard: true,
+    extra_sans: [],
+    key_id: null,
+    key_is_global: false,
+    key_version: 0,
+    key_algorithm: "auto",
+    rotate_on_renew: false,
+    status: "waiting_delegation",
+    current_version: 0,
+    sans: ["example.org", "*.example.org"],
+    issuer: null,
+    serial: null,
+    not_before: null,
+    not_after: null,
+    hashes: null,
+    etag: null,
+    last_error: "NS records for example.org do not yet delegate to this cluster.",
+    last_error_code: "delegation_not_ready",
+    failure_count: 1,
+    last_attempt_at: isoAt(-15 * minute),
+    next_attempt_at: isoAt(15 * minute),
+    ari_window: null,
+    created_at: isoAt(-1 * day),
+    updated_at: isoAt(-15 * minute),
+    version: nextVersion(state),
+    history: [],
+  };
+  state.zoneCerts.set(zoneCertStorageKey("example.org", "default"), exorgDefault);
+
+  // 5. Seed shared ACME profiles & cluster accounts
+  state.zoneCertProfiles = [
+    {
+      name: "letsencrypt",
+      directory: "https://acme-v02.api.letsencrypt.org/directory",
+      email: "ops@example.net",
+      accept_terms: true,
+      acme_profile: "classic",
+      preferred_chain: null,
+      challenge_type: "dns-01",
+      caa_identities: ["letsencrypt.org"],
+      account_key_algorithm: "ecdsa-p384",
+      default_key_algorithm: "ecdsa-p384",
+      pqc_leaf_supported: false,
+      auto_rotate_on_ca_reject: true,
+      ari_enabled: true,
+      eab_configured: false,
+      account: {
+        profile: "letsencrypt",
+        directory: "https://acme-v02.api.letsencrypt.org/directory",
+        account_url: "https://acme-v02.api.letsencrypt.org/acme/acct/777001",
+        email: "ops@example.net",
+        algorithm: "ecdsa-p384",
+        thumbprint: fakeHex("le-acct-thumb", 43),
+        key_version: 1,
+        private_missing: false,
+        created_at: isoAt(-120 * day),
+        updated_at: isoAt(-120 * day),
+        key_rolled_at: null,
+      },
+    },
+    {
+      name: "step-ca-pqc",
+      directory: "https://ca.internal.example.net/acme/pqc/directory",
+      email: "pki@example.net",
+      accept_terms: true,
+      acme_profile: null,
+      preferred_chain: null,
+      challenge_type: "dns-01",
+      caa_identities: ["ca.internal.example.net"],
+      account_key_algorithm: "ml-dsa-65",
+      default_key_algorithm: "ml-dsa-65",
+      pqc_leaf_supported: true,
+      auto_rotate_on_ca_reject: true,
+      ari_enabled: false,
+      eab_configured: true,
+      account: {
+        profile: "step-ca-pqc",
+        directory: "https://ca.internal.example.net/acme/pqc/directory",
+        account_url: "https://ca.internal.example.net/acme/pqc/account/pqc-01",
+        email: "pki@example.net",
+        algorithm: "ml-dsa-65",
+        thumbprint: fakeHex("stepca-acct-thumb", 43),
+        key_version: 1,
+        private_missing: false,
+        created_at: isoAt(-30 * day),
+        updated_at: isoAt(-30 * day),
+        key_rolled_at: null,
+      },
+    },
+  ];
+}
+
 export function createState(): State {
   const state: State = {
     order: 0,
     session: null,
     reauthenticatedUntil: null,
     failures: 0,
+    policy: {
+      require_reauth_for_download: false,
+      require_encrypted_export: false,
+      zone_certificates_enabled: true,
+      zone_certificates_default_enabled: false,
+      allow_rsa_16384_generate: false,
+    },
     zones: new Map(),
     recordGroups: new Map(),
     tenants: new Map(),
@@ -1418,6 +2050,9 @@ export function createState(): State {
       groupSecretHasPrevious: false,
       groupSecretWritable: false,
     },
+    managedKeys: new Map(),
+    zoneCerts: new Map(),
+    zoneCertProfiles: [],
   };
   seedMainZone(state);
   seedOtherZones(state);
@@ -1426,5 +2061,6 @@ export function createState(): State {
   seedTenants(state);
   seedServers(state);
   seedLogs(state);
+  seedZoneCertsAndManagedKeys(state);
   return state;
 }

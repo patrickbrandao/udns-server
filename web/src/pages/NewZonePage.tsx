@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
+import { isReverseZoneName } from "../api/algorithms";
 import { api, fieldError } from "../api/client";
 import type { NewZones, PrimaryEndpointInput, ZoneKind } from "../api/types";
 import { contactName } from "../dns/mailbox";
@@ -12,7 +13,7 @@ import { useAccount } from "../session/context";
 import { ChangeError } from "../ui/Async";
 import { Button } from "../ui/Button";
 import { Data } from "../ui/Data";
-import { SelectField, TextField } from "../ui/fields";
+import { Checkbox, SelectField, TextField } from "../ui/fields";
 import { useNotify } from "../ui/notifications";
 import { useUnsaved } from "../ui/unsaved";
 import { plain } from "../untrusted";
@@ -108,9 +109,13 @@ export function NewZonePage() {
   const [zonemdValidation, setZonemdValidation] = useState<"disabled" | "warn" | "enforce">(
     "disabled",
   );
+  const zoneCertsEnabled = Boolean(account.policy?.zone_certificates_enabled);
+  const defaultAutoCert = Boolean(account.policy?.zone_certificates_default_enabled);
+  const [autoCertificate, setAutoCertificate] = useState(defaultAutoCert);
   const [problems, setProblems] = useState<Record<string, string>>({});
 
   const isSecondary = kind === "secondary" || kind === "secondary_catalog";
+  const showAutoCert = zoneCertsEnabled && kind === "primary" && !isReverseZoneName(name.trim());
   const primariesTyped = primaries.some(
     (p) => p.address !== "" || p.port !== "" || p.transport !== "tcp",
   );
@@ -120,7 +125,8 @@ export function NewZonePage() {
     nameservers !== "" ||
     contact !== "" ||
     primariesTyped ||
-    zonemdValidation !== "disabled";
+    zonemdValidation !== "disabled" ||
+    (showAutoCert && autoCertificate !== defaultAutoCert);
   const { forget } = useUnsaved(typed ? "The new zone" : undefined);
 
   const buildPrimaries = (): {
@@ -171,6 +177,7 @@ export function NewZonePage() {
         ...tenantField,
         nameservers: splitNames(nameservers),
         contact: contactName(contact),
+        ...(showAutoCert ? { auto_certificate: autoCertificate } : {}),
       };
     }
     const { items } = await api.createZones(payload);
@@ -347,13 +354,24 @@ export function NewZonePage() {
             />
           </>
         ) : (
-          <AuthorityFields
-            nameservers={nameservers}
-            contact={contact}
-            onNameservers={setNameservers}
-            onContact={setContact}
-            problem={problem}
-          />
+          <>
+            <AuthorityFields
+              nameservers={nameservers}
+              contact={contact}
+              onNameservers={setNameservers}
+              onContact={setContact}
+              problem={problem}
+            />
+            {showAutoCert && (
+              <Checkbox
+                label="Enable automatic wildcard certificate (zone + *.zone)"
+                hint="Issues and renews a TLS certificate for the zone apex and wildcard via ACME DNS-01 once DNS delegation is ready."
+                checked={autoCertificate}
+                onChange={setAutoCertificate}
+                error={problem("auto_certificate")}
+              />
+            )}
+          </>
         )}
         <ChangeError
           title="Could not create the zone"

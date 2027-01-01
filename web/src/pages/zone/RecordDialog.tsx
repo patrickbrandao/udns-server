@@ -1,4 +1,5 @@
 import { useCallback, useMemo, useState } from "react";
+import { CERT_ELIGIBLE_RECORD_TYPES } from "../../api/algorithms";
 import { isInstant } from "../../api/shapes";
 import type { Conflict, RRset } from "../../api/types";
 import { contactPreview } from "../../dns/mailbox";
@@ -63,6 +64,8 @@ interface RecordDialogProps {
   conflict?: Conflict | undefined;
   /** Whether the account changes the zone: its role may be another one since the form opened. */
   canEdit: boolean;
+  /** Whether DNS-01 per-record automatic certificates are enabled on this zone (F23). */
+  zoneDns01Enabled?: boolean | undefined;
   /** Whether the set is already on the list, saved or pending. */
   isTaken: (key: string) => boolean;
   onApply: (draft: Draft) => void;
@@ -129,6 +132,7 @@ export function RecordDialog({
   draft,
   conflict,
   canEdit,
+  zoneDns01Enabled = false,
   isTaken,
   onApply,
   onClose,
@@ -191,6 +195,16 @@ export function RecordDialog({
       ? Boolean(overrideSeed.merge)
       : Boolean(draft?.base?.override_groups));
   const initialMerge = draft?.meta?.merge ?? Boolean(draft?.base?.merge);
+  const initialAutoCertificate =
+    draft?.meta?.auto_certificate ?? Boolean(draft?.base?.auto_certificate);
+  const initialCertKeyId =
+    draft?.meta?.certificate_key_id !== undefined
+      ? exact(draft.meta.certificate_key_id)
+      : (draft?.base?.certificate_key_id ?? "");
+  const initialCertProfile =
+    draft?.meta?.certificate_profile !== undefined
+      ? exact(draft.meta.certificate_profile)
+      : (draft?.base?.certificate_profile ?? "");
   const [disabled, setDisabled] = useState(initialDisabled);
   const [comment, setComment] = useState(initialComment);
   const [expiresAt, setExpiresAt] = useState(initialExpiresAt);
@@ -199,6 +213,9 @@ export function RecordDialog({
   const [weightsText, setWeightsText] = useState(initialWeights);
   const [overrideGroups, setOverrideGroups] = useState(initialOverrideGroups);
   const [merge, setMerge] = useState(initialMerge);
+  const [autoCertificate, setAutoCertificate] = useState(initialAutoCertificate);
+  const [certKeyId, setCertKeyId] = useState(initialCertKeyId);
+  const [certProfile, setCertProfile] = useState(initialCertProfile);
   const [problems, setProblems] = useState<Record<string, string>>({});
 
   const definition = recordType(effectiveType);
@@ -219,6 +236,14 @@ export function RecordDialog({
   const supportsAutoHints = effectiveType === "SVCB" || effectiveType === "HTTPS";
   const supportsSyncPtr = !isGroup && (effectiveType === "A" || effectiveType === "AAAA");
   const supportsWeights = effectiveType === "A" || effectiveType === "AAAA";
+  const supportsDedicatedCert =
+    !isGroup &&
+    view === undefined &&
+    zoneDns01Enabled &&
+    CERT_ELIGIBLE_RECORD_TYPES.has(effectiveType) &&
+    finalName !== undefined &&
+    finalName !== "@" &&
+    !finalName.startsWith("*");
 
   const toText = (): string => entriesText(place, entries);
 
@@ -238,7 +263,10 @@ export function RecordDialog({
         expiresAt !== initialExpiresAt ||
         autoHints !== initialAutoHints ||
         syncPtr !== initialSyncPtr ||
-        weightsText !== initialWeights)) ||
+        weightsText !== initialWeights ||
+        autoCertificate !== initialAutoCertificate ||
+        certKeyId !== initialCertKeyId ||
+        certProfile !== initialCertProfile)) ||
     (!isGroup && overrideGroups !== initialOverrideGroups) ||
     (isGroup && !isSingletonType && merge !== initialMerge);
   const otherTyped =
@@ -435,6 +463,19 @@ export function RecordDialog({
       if (nextExp !== (targetBase?.expires_at ?? null)) m.expires_at = nextExp;
       if (supportsAutoHints && autoHints !== Boolean(targetBase?.auto_hints)) {
         m.auto_hints = autoHints;
+      }
+      if (supportsDedicatedCert) {
+        if (autoCertificate !== Boolean(targetBase?.auto_certificate)) {
+          m.auto_certificate = autoCertificate;
+        }
+        const trimmedKeyId = certKeyId.trim();
+        if (trimmedKeyId !== (targetBase?.certificate_key_id ?? "")) {
+          m.certificate_key_id = trimmedKeyId;
+        }
+        const trimmedProfile = certProfile.trim();
+        if (trimmedProfile !== (targetBase?.certificate_profile ?? "")) {
+          m.certificate_profile = trimmedProfile;
+        }
       }
       if (supportsSyncPtr && syncPtr) m.sync_ptr = true;
       if (supportsWeights && parsedWeights !== undefined) {
@@ -775,6 +816,36 @@ export function RecordDialog({
                     checked={syncPtr}
                     onChange={setSyncPtr}
                   />
+                )}
+                {supportsDedicatedCert && (
+                  <>
+                    <Checkbox
+                      label="Dedicated TLS certificate"
+                      hint="Automatically issue and renew an ACME DNS-01 TLS certificate for this record's FQDN."
+                      checked={autoCertificate}
+                      onChange={setAutoCertificate}
+                    />
+                    {autoCertificate && (
+                      <>
+                        <TextField
+                          code
+                          label="Certificate key ID (optional)"
+                          placeholder="default"
+                          hint="Optional managed key ID in this zone. Leave empty to use or create a key automatically."
+                          value={certKeyId}
+                          onChange={setCertKeyId}
+                        />
+                        <TextField
+                          code
+                          label="Certificate ACME profile (optional)"
+                          placeholder="letsencrypt"
+                          hint="Optional named ACME profile. Leave empty to use the server default."
+                          value={certProfile}
+                          onChange={setCertProfile}
+                        />
+                      </>
+                    )}
+                  </>
                 )}
               </>
             )}

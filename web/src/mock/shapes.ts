@@ -6,6 +6,7 @@ export type AccessEntry = Trusted<api.AccessEntry>;
 export type Account = Trusted<api.Account>;
 export type AcmeAccountRollResponse = Trusted<api.AcmeAccountRollResponse>;
 export type AcmeAccountStatus = Trusted<api.AcmeAccountStatus>;
+export type AsymmetricAlgorithmInfo = Trusted<api.AsymmetricAlgorithmInfo>;
 export type AuditEntry = Trusted<api.AuditEntry>;
 export type AutoPTRConfig = Trusted<api.AutoPTRConfig>;
 export type BackupKeyStatus = Trusted<api.BackupKeyStatus>;
@@ -14,6 +15,9 @@ export type CatalogMember = Trusted<api.CatalogMember>;
 export type CatalogMembers = Trusted<api.CatalogMembers>;
 export type Change = Trusted<api.Change>;
 export type CloneZoneInput = Trusted<api.CloneZoneInput>;
+export type ConfigureZoneCertRequest = Trusted<api.ConfigureZoneCertRequest>;
+export type CreateManagedKeyRequest = Trusted<api.CreateManagedKeyRequest>;
+export type CreateRecordCertRequest = Trusted<api.CreateRecordCertRequest>;
 export type CreatedToken = Trusted<api.CreatedToken>;
 export type CreatedTsigKey = Trusted<api.CreatedTsigKey>;
 export type CreatedZones = Trusted<api.CreatedZones>;
@@ -58,7 +62,16 @@ export type GroupZoneLink = Trusted<api.GroupZoneLink>;
 export type HistoryChange = Trusted<api.HistoryChange>;
 export type ImportZoneInput = Trusted<api.ImportZoneInput>;
 export type ImportZoneResult = Trusted<api.ImportZoneResult>;
+export type KeyPolicyPublic = Trusted<api.KeyPolicyPublic>;
 export type KeysSummary = Trusted<api.KeysSummary>;
+export type ManagedKey = Trusted<api.ManagedKey>;
+export type ManagedKeyCsrRequest = Trusted<api.ManagedKeyCsrRequest>;
+export type ManagedKeyCsrResponse = Trusted<api.ManagedKeyCsrResponse>;
+export type ManagedKeyDetail = Trusted<api.ManagedKeyDetail>;
+export type ManagedKeyExportRequest = Trusted<api.ManagedKeyExportRequest>;
+export type ManagedKeyPrivateResponse = Trusted<api.ManagedKeyPrivateResponse>;
+export type ManagedKeyVersion = Trusted<api.ManagedKeyVersion>;
+export type ManagedKeysSummary = Trusted<api.ManagedKeysSummary>;
 export type MasterKeyRotateRequest = Trusted<api.MasterKeyRotateRequest>;
 export type MasterKeyRotateResponse = Trusted<api.MasterKeyRotateResponse>;
 export type MasterKeyStatus = Trusted<api.MasterKeyStatus>;
@@ -83,6 +96,10 @@ export type RecordGroup = Trusted<api.RecordGroup>;
 export type RecordGroupCreateRequest = Trusted<api.RecordGroupCreateRequest>;
 export type RecordGroupUpdateRequest = Trusted<api.RecordGroupUpdateRequest>;
 export type RestoreTarget = Trusted<api.RestoreTarget>;
+export type RevokeZoneCertRequest = Trusted<api.RevokeZoneCertRequest>;
+export type RollZoneAcmeAccountKeyRequest = Trusted<api.RollZoneAcmeAccountKeyRequest>;
+export type RollZoneAcmeAccountKeyResponse = Trusted<api.RollZoneAcmeAccountKeyResponse>;
+export type RotateManagedKeyRequest = Trusted<api.RotateManagedKeyRequest>;
 export type RotatedTsigKey = Trusted<api.RotatedTsigKey>;
 export type RRset = Trusted<api.RRset>;
 export type RRsetInput = Trusted<api.RRsetInput>;
@@ -117,12 +134,25 @@ export type TsigKeyExportResponse = Trusted<api.TsigKeyExportResponse>;
 export type TsigKeyInventoryItem = Trusted<api.TsigKeyInventoryItem>;
 export type TsigKeyRotateRequest = Trusted<api.TsigKeyRotateRequest>;
 export type TsigKeyUpdateRequest = Trusted<api.TsigKeyUpdateRequest>;
+export type UpdateManagedKeyRequest = Trusted<api.UpdateManagedKeyRequest>;
 export type UpdateRule = Trusted<api.UpdateRule>;
+export type UploadZoneCertRequest = Trusted<api.UploadZoneCertRequest>;
 export type UserChange = Trusted<api.UserChange>;
 export type User = Trusted<api.User>;
 export type View = Trusted<api.View>;
 export type ViewList = Trusted<api.ViewList>;
 export type Zone = Trusted<api.Zone>;
+export type ZoneCertAcmeAccountInfo = Trusted<api.ZoneCertAcmeAccountInfo>;
+export type ZoneCertAriWindow = Trusted<api.ZoneCertAriWindow>;
+export type ZoneCertHashes = Trusted<api.ZoneCertHashes>;
+export type ZoneCertInventoryPage = Trusted<api.ZoneCertInventoryPage>;
+export type ZoneCertProfileInfo = Trusted<api.ZoneCertProfileInfo>;
+export type ZoneCertProfilesResponse = Trusted<api.ZoneCertProfilesResponse>;
+export type ZoneCertificate = Trusted<api.ZoneCertificate>;
+export type ZoneCertificateBundle = Trusted<api.ZoneCertificateBundle>;
+export type ZoneCertificateVersionDetail = Trusted<api.ZoneCertificateVersionDetail>;
+export type ZoneCertificateVersionSummary = Trusted<api.ZoneCertificateVersionSummary>;
+export type ZoneCertificatesSummary = Trusted<api.ZoneCertificatesSummary>;
 export type ZoneCompact = Trusted<api.ZoneCompact>;
 export type ZoneOptionsChange = Trusted<api.ZoneOptionsChange>;
 export type ZoneTransferChange = Trusted<api.ZoneTransferChange>;
@@ -150,10 +180,14 @@ export type {
   GroupPermissionInput,
   GroupRole,
   ImportGenerateMode,
+  ManagedKeyExportFormat,
+  ManagedKeyVersionStatus,
   NavigationOrigin,
   NewView,
   Origin,
   Page,
+  PqcKeyFormat,
+  RevocationReason,
   Role,
   SearchMatchMode,
   SearchResultKind,
@@ -178,6 +212,9 @@ export type {
   ViewsMode,
   ViewUpdate,
   ZoneCapabilities,
+  ZoneCertMode,
+  ZoneCertScope,
+  ZoneCertStatus,
   ZoneEcsChange,
   ZoneKind,
   ZoneRole,

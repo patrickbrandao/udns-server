@@ -68,6 +68,8 @@ export function zoneCapabilities(zone: Zone): ZoneCapabilities {
       manage_groups_binding: true,
       manage_generate: true,
       manage_options: true,
+      manage_certificates: true,
+      download_certificates: true,
     };
   }
   return {
@@ -78,6 +80,8 @@ export function zoneCapabilities(zone: Zone): ZoneCapabilities {
     manage_groups_binding: zone.role === "editor",
     manage_generate: false,
     manage_options: false,
+    manage_certificates: false,
+    download_certificates: false,
   };
 }
 

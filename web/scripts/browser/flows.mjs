@@ -1069,18 +1069,11 @@ async function privateKeys({ context, base, check, label }) {
   await button(impDlg, "Import key").click();
   await page.getByText("DNSSEC key imported and activated.").waitFor();
 
-  // Export DNSSEC private key -> reauth prompt (wrong password error first, then valid password).
+  // Export DNSSEC private key under F23 default policy (no reauth prompt, plaintext default, optional encrypted).
   await page.getByRole("button", { name: /^Export private key \d+$/ }).click();
-  const reauthDlg = dialogOf(page, "Confirm your password");
-  await reauthDlg.getByLabel("Current password").fill("wrong-password");
-  await button(reauthDlg, "Confirm password").click();
-  await reauthDlg.getByText("The current password is wrong.").waitFor();
-  await check(page, "reauth wrong password");
-  await reauthDlg.getByLabel("Current password").fill("prototype-only");
-  await button(reauthDlg, "Confirm password").click();
-
   const expDlg = page.getByRole("dialog", { name: /^Export DNSSEC private key / });
   await expDlg.waitFor();
+  await expDlg.getByLabel("Export format", { exact: true }).selectOption("pkcs8_encrypted_pem");
   await expDlg.getByLabel("Encryption passphrase", { exact: true }).fill("browser-passphrase-1234");
   await expDlg
     .getByLabel("Repeat encryption passphrase", { exact: true })
@@ -1155,6 +1148,13 @@ async function privateKeys({ context, base, check, label }) {
   await button(genDlg, "I have copied it").click();
 
   await button(page, "Rotate master key").click();
+  const reauthDlg = dialogOf(page, "Confirm your password");
+  await reauthDlg.getByLabel("Current password").fill("wrong-password");
+  await button(reauthDlg, "Confirm password").click();
+  await reauthDlg.getByText("The current password is wrong.").waitFor();
+  await check(page, "reauth wrong password");
+  await reauthDlg.getByLabel("Current password").fill("prototype-only");
+  await button(reauthDlg, "Confirm password").click();
   const rotMasterDlg = dialogOf(page, "Rotate master key");
   await rotMasterDlg
     .getByLabel(
@@ -1175,11 +1175,94 @@ async function privateKeys({ context, base, check, label }) {
   await tokDlg.getByLabel("All of yours").check();
   await tokDlg.getByLabel("Manage private keys (manage_keys)").check();
   await tokDlg.getByLabel("Export private keys (export_private_keys)").check();
+  await tokDlg.getByLabel("Download zone certificates (download_zone_certificates)").check();
   await check(page, "Token dialog with opt-in key scopes");
   await button(tokDlg, "Create token").click();
   await button(dialogOf(page, "Token key-mgr-bot created"), "I have copied it").click();
   await page.getByText("Manage keys").waitFor();
   await page.getByText("Export private keys").waitFor();
+  await page.getByText("Download zone certificates").waitFor();
+}
+
+async function zoneCertificatesAndPqcVault({ context, base, check, label }) {
+  const page = await openAs(context, base, "admin", "/zones/example.net/certificate", label);
+  await heading(page, "example.net Certificate");
+  await page.getByText("Downloads & SHA-256 hashes").waitFor();
+  await check(page, "F23 zone wildcard certificate");
+
+  // Switch to PQC per-record certificate (mx1, ML-DSA-65) and verify PQC format selector.
+  await page.getByLabel("Certificate", { exact: true }).selectOption("mx1");
+  await page.getByLabel("PQC PKCS#8 format", { exact: true }).selectOption("expanded");
+  await check(page, "F23 per-record ML-DSA-65 certificate");
+
+  // Switch back to default, inspect history v1, renew, and create a new record cert.
+  await page.getByLabel("Certificate", { exact: true }).selectOption("default");
+  await button(page, "Inspect version 1").click();
+  const histDlg = dialogOf(page, "Certificate version v1");
+  await histDlg.waitFor();
+  await check(page, "F23 historical version dialog");
+  await button(histDlg, "Close").click();
+
+  await button(page, "Check / Renew now").click();
+  await page.getByText("Certificate check / renewal triggered.").waitFor();
+
+  await button(page, "New record certificate").click();
+  const newCertDlg = dialogOf(page, "New record certificate");
+  await newCertDlg.getByLabel("Record name", { exact: true }).fill("www");
+  await check(page, "F23 new record certificate dialog");
+  await button(newCertDlg, "Create certificate").click();
+  await page.getByText(/Record certificate .* created\./).waitFor();
+
+  // Global Keys -> Zone Certificates: filter and roll shared ACME account key.
+  await goTo(page, "/keys/zone-certificates", "Zone Certificates");
+  await check(page, "F23 global Zone Certificates inventory");
+  await button(page, "Roll account key for letsencrypt").click();
+  const rollDlg = dialogOf(page, "Roll ACME account key (letsencrypt)");
+  await check(page, "F23 roll ACME account key dialog");
+  await button(rollDlg, "Roll account key").click();
+  await page.getByText("Rolled ACME account key for profile letsencrypt.").waitFor();
+
+  // Global Keys -> Managed Keys vault: create ML-DSA-65 key, rotate, CSR, download, delete.
+  await goTo(page, "/keys/managed", "Managed Keys");
+  await check(page, "F23 Managed Keys vault");
+  await button(page, "New managed key").click();
+  const newKeyDlg = dialogOf(page, "New managed key");
+  await newKeyDlg.getByLabel("Zone", { exact: true }).selectOption("example.net");
+  await newKeyDlg.getByLabel("Key ID", { exact: true }).fill("browser-mldsa65");
+  await newKeyDlg.getByLabel("Algorithm", { exact: true }).selectOption("ml-dsa-65");
+  await check(page, "F23 new managed key dialog");
+  await button(newKeyDlg, "Generate key").click();
+  await page.getByText("Managed key browser-mldsa65 created.").waitFor();
+
+  await button(page, "Manage key browser-mldsa65 of example.net").click();
+  const detailDlg = page.getByRole("dialog", { name: /^Managed key browser-mldsa65/ });
+  await detailDlg.waitFor();
+  await check(page, "F23 managed key detail dialog");
+  await button(detailDlg, "Rotate key version").click();
+  const rotDlg = dialogOf(page, "Rotate browser-mldsa65");
+  await rotDlg.getByLabel("Algorithm for new version", { exact: true }).selectOption("ml-dsa-87");
+  await button(rotDlg, "Rotate key").click();
+  await page.getByText("Rotated browser-mldsa65 to v2.").waitFor();
+
+  await button(detailDlg, "Generate PKCS#10 CSR").click();
+  const csrDlg = dialogOf(page, "Generate PKCS#10 CSR (browser-mldsa65)");
+  await csrDlg.getByLabel("Common Name (CN)", { exact: true }).fill("edge.example.net");
+  await button(csrDlg, "Generate CSR").click();
+  await csrDlg.getByText(/BEGIN CERTIFICATE REQUEST/).waitFor();
+  await check(page, "F23 generated PQC PKCS#10 CSR");
+  await button(csrDlg, "Done").click();
+
+  await button(detailDlg, "Download private key version 1").click();
+  const expKeyDlg = dialogOf(page, "Download private key browser-mldsa65 v1");
+  await expKeyDlg.getByLabel("PQC PKCS#8 encoding", { exact: true }).selectOption("both");
+  await button(expKeyDlg, "Download private key").click();
+  await expKeyDlg.getByText("Private key material").waitFor();
+  await check(page, "F23 exported PQC private key");
+  await button(expKeyDlg, "I have saved it").click();
+
+  await button(detailDlg, "Delete key").click();
+  await button(dialogOf(page, "Delete managed key"), "Delete key").click();
+  await page.getByText("Managed key browser-mldsa65 deleted.").waitFor();
 }
 
 async function generateFlow({ context, base, check, label }) {
@@ -1337,6 +1420,7 @@ export const flows = {
   "record groups": recordGroups,
   "tenants and permissions matrix": tenantsAndMatrix,
   "private keys": privateKeys,
+  "zone certificates and PQC vault": zoneCertificatesAndPqcVault,
   $GENERATE: generateFlow,
   "navigation, tree and search": navigationTreeAndSearch,
   history,
