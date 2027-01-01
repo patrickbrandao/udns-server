@@ -368,6 +368,7 @@ func TestRecordGroupsWireCompatibilityD0034(t *testing.T) {
 
 	// Plain zone edit on prev-ver must marshal cleanly without "group" field in creations.
 	nPrev.createZone("compat.example.")
+	waitAllSynchronized(t, 10*time.Second, nPrev, nCur)
 	batches, err := nPrev.store.Batches(ctx, nPrev.store.ServerID(), 0, 100)
 	if err != nil || len(batches) == 0 {
 		t.Fatalf("Batches: len=%d err=%v", len(batches), err)
