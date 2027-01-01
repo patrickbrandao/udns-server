@@ -462,6 +462,9 @@ func (c *ZoneCertCoordinator) Revoke(ctx context.Context, zone dns.Name, certID 
 	if err != nil {
 		return err
 	}
+	if !c.cfg().Enabled {
+		return ErrACMEProfileNotActive
+	}
 
 	unlock := c.lockCert(zone, certID)
 	var unlocked bool
@@ -480,6 +483,9 @@ func (c *ZoneCertCoordinator) Revoke(ctx context.Context, zone dns.Name, certID 
 		}
 		return err
 	}
+	if certRec.Data.Mode != store.ZoneCertModeACME {
+		return ErrZoneCertDisabled
+	}
 	if certRec.Data.CurrentVersion == 0 {
 		return ErrZoneCertVersionNotFound
 	}
@@ -489,6 +495,9 @@ func (c *ZoneCertCoordinator) Revoke(ctx context.Context, zone dns.Name, certID 
 			return ErrZoneCertVersionNotFound
 		}
 		return err
+	}
+	if verRec.Data.Mode != "" && verRec.Data.Mode != store.ZoneCertModeACME {
+		return ErrZoneCertDisabled
 	}
 
 	block, _ := pem.Decode([]byte(verRec.Data.CertPEM))
@@ -503,6 +512,9 @@ func (c *ZoneCertCoordinator) Revoke(ctx context.Context, zone dns.Name, certID 
 	profileName, profileCfg, ok := c.service.resolveProfile(profileName)
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrInvalidProfile, profileName)
+	}
+	if !profileCfg.AcceptTerms {
+		return fmt.Errorf("%w: profile %q", ErrACMEProfileNotActive, profileName)
 	}
 
 	client, dir, err := c.getACMEClientAndDirectory(ctx, profileName, profileCfg)
@@ -582,9 +594,15 @@ func (c *ZoneCertCoordinator) Revoke(ctx context.Context, zone dns.Name, certID 
 // RFC 8555 §7.3.5 (keyChange) and persists the new encrypted key in KindZoneCertAccount
 // only after the CA responds with HTTP 200 OK. Returns the new JWK thumbprint.
 func (c *ZoneCertCoordinator) RollAccountKey(ctx context.Context, profileName, newAlgorithm string) (string, error) {
+	if !c.cfg().Enabled {
+		return "", ErrACMEProfileNotActive
+	}
 	profileName, profileCfg, ok := c.service.resolveProfile(profileName)
 	if !ok {
 		return "", fmt.Errorf("%w: %q", ErrInvalidProfile, profileName)
+	}
+	if !profileCfg.AcceptTerms {
+		return "", fmt.Errorf("%w: profile %q", ErrACMEProfileNotActive, profileName)
 	}
 	unlock := c.lockAccount(profileName)
 	defer unlock()
@@ -669,6 +687,9 @@ func (c *ZoneCertCoordinator) RollAccountKey(ctx context.Context, profileName, n
 }
 
 func (c *ZoneCertCoordinator) reconcile(ctx context.Context, zone dns.Name, certID string, force bool, forceKeyRotate bool) error {
+	if !c.cfg().Enabled {
+		return ErrACMEProfileNotActive
+	}
 	if certID == "" {
 		certID = store.DefaultZoneCertID
 	}

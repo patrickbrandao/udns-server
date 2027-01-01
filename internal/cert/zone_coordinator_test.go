@@ -2419,3 +2419,241 @@ func TestZoneCertCoordinatorRecreateAfterDeleteKeepHistory(t *testing.T) {
 		}
 	})
 }
+
+type countingRoundTripper struct {
+	base  http.RoundTripper
+	calls *atomic.Int32
+}
+
+func (c countingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	c.calls.Add(1)
+	return c.base.RoundTrip(req)
+}
+
+func TestZoneCertCoordinatorDisabledAndManualGuards(t *testing.T) {
+	ctx := context.Background()
+	st := openTestCertStore(t)
+	z := mustCreatePrimaryZone(t, st, "example.com.", store.ZoneData{})
+	now := time.Date(2027, 1, 1, 6, 0, 0, 0, time.UTC)
+	ca := newCoordTestACME(t, st, z, func() time.Time { return now })
+
+	var (
+		mu          sync.Mutex
+		enabled     = true
+		acceptTerms = true
+		httpCalls   atomic.Int32
+	)
+	cfgFn := func() config.ZoneCertificatesConfig {
+		mu.Lock()
+		en := enabled
+		at := acceptTerms
+		mu.Unlock()
+		return config.ZoneCertificatesConfig{
+			Enabled:                en,
+			DefaultProfile:         "testca",
+			DefaultIncludeApex:     true,
+			DefaultIncludeWildcard: false,
+			RequireQuorum:          false,
+			DelegationCheck: config.DelegationCheckConfig{
+				Mode: config.DelegationCheckDisabled,
+			},
+			Profiles: map[string]config.ZoneCertProfileConfig{
+				"testca": {
+					Directory:           ca.server.URL + "/directory",
+					AcceptTerms:         at,
+					ChallengeType:       config.ACMEChallengeDNS01,
+					AccountKeyAlgorithm: "ecdsa-p256",
+					DefaultKeyAlgorithm: "ecdsa-p256",
+				},
+				"emptyca": {
+					Directory:           ca.server.URL + "/directory",
+					AcceptTerms:         at,
+					ChallengeType:       config.ACMEChallengeDNS01,
+					AccountKeyAlgorithm: "ecdsa-p256",
+					DefaultKeyAlgorithm: "ecdsa-p256",
+				},
+			},
+		}
+	}
+
+	baseClient := ca.server.Client()
+	trackedClient := &http.Client{
+		Transport: countingRoundTripper{
+			base:  baseClient.Transport,
+			calls: &httpCalls,
+		},
+	}
+
+	coord, err := NewZoneCertCoordinator(ZoneCertCoordinatorConfig{
+		Store:              st,
+		Config:             cfgFn,
+		Now:                func() time.Time { return now },
+		PollInterval:       5 * time.Millisecond,
+		TXTPropagateWait:   5 * time.Millisecond,
+		TXTPropagateTries:  1,
+		ReplicationTimeout: 50 * time.Millisecond,
+		NewACMEClient: func(_ string, p config.ZoneCertProfileConfig) (*ZoneACMEClient, error) {
+			return NewZoneACMEClient(ZoneACMEClientConfig{
+				DirectoryURL:         p.Directory,
+				HTTPClient:           trackedClient,
+				AllowPrivateARIHosts: true,
+				Now:                  func() time.Time { return now },
+			})
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Setup: issue a real ACME default certificate so an active ACME version and stored
+	// ACME account both exist (meaning unguarded Revoke/RollAccountKey/RenewNow would hit ACME).
+	noWild := false
+	if _, err := coord.Service().ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+		Enabled:         true,
+		Profile:         "testca",
+		IncludeWildcard: &noWild,
+	}); err != nil {
+		t.Fatalf("ConfigureZoneCertificate: %v", err)
+	}
+	if err := coord.RenewNow(ctx, z, store.DefaultZoneCertID); err != nil {
+		t.Fatalf("initial ACME issuance: %v", err)
+	}
+	if httpCalls.Load() == 0 {
+		t.Fatal("expected initial ACME issuance to make HTTP calls to mock CA")
+	}
+
+	// Setup: create and upload a manual-mode record certificate.
+	manualECKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manualPrivDER, err := x509.MarshalPKCS8PrivateKey(manualECKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manualPrivPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: manualPrivDER})
+	manualTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(999),
+		Subject:      pkix.Name{CommonName: "manual.example.com"},
+		DNSNames:     []string{"manual.example.com"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(30 * 24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	manualDER, err := x509.CreateCertificate(rand.Reader, manualTmpl, manualTmpl, &manualECKey.PublicKey, manualECKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manualCertPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: manualDER})
+
+	if _, err := coord.Service().CreateRecordCertificate(ctx, z, CreateRecordCertRequest{
+		RecordName: "manual.example.com",
+		Mode:       store.ZoneCertModeManual,
+		Enabled:    true,
+	}); err != nil {
+		t.Fatalf("CreateRecordCertificate(manual): %v", err)
+	}
+	if _, _, err := coord.Service().UploadManualCertificate(ctx, z, "manual.example.com", UploadManualCertRequest{
+		CertPEM:       manualCertPEM,
+		PrivateKeyPEM: manualPrivPEM,
+	}); err != nil {
+		t.Fatalf("UploadManualCertificate(manual): %v", err)
+	}
+
+	resetHTTP := func() { httpCalls.Store(0) }
+	assertZeroHTTP := func(t *testing.T, op string) {
+		t.Helper()
+		if got := httpCalls.Load(); got != 0 {
+			t.Fatalf("%s made %d HTTP calls to ACME server, want 0", op, got)
+		}
+	}
+
+	t.Run("EnabledFalse", func(t *testing.T) {
+		mu.Lock()
+		enabled = false
+		acceptTerms = true
+		mu.Unlock()
+
+		resetHTTP()
+		if err := coord.Revoke(ctx, z, store.DefaultZoneCertID, RevokeZoneCertRequest{Reason: "superseded"}); !errors.Is(err, ErrACMEProfileNotActive) {
+			t.Fatalf("Revoke with Enabled=false = %v, want ErrACMEProfileNotActive", err)
+		}
+		assertZeroHTTP(t, "Revoke(Enabled=false)")
+
+		resetHTTP()
+		if _, err := coord.RollAccountKey(ctx, "testca", "ecdsa-p384"); !errors.Is(err, ErrACMEProfileNotActive) {
+			t.Fatalf("RollAccountKey with Enabled=false = %v, want ErrACMEProfileNotActive", err)
+		}
+		assertZeroHTTP(t, "RollAccountKey(Enabled=false)")
+
+		resetHTTP()
+		if err := coord.RenewNow(ctx, z, store.DefaultZoneCertID); !errors.Is(err, ErrACMEProfileNotActive) {
+			t.Fatalf("RenewNow with Enabled=false = %v, want ErrACMEProfileNotActive", err)
+		}
+		assertZeroHTTP(t, "RenewNow(Enabled=false)")
+
+		resetHTTP()
+		if err := coord.ReconcileOne(ctx, z, store.DefaultZoneCertID); !errors.Is(err, ErrACMEProfileNotActive) {
+			t.Fatalf("ReconcileOne with Enabled=false = %v, want ErrACMEProfileNotActive", err)
+		}
+		assertZeroHTTP(t, "ReconcileOne(Enabled=false)")
+	})
+
+	t.Run("AcceptTermsFalse", func(t *testing.T) {
+		mu.Lock()
+		enabled = true
+		acceptTerms = false
+		mu.Unlock()
+
+		resetHTTP()
+		if err := coord.Revoke(ctx, z, store.DefaultZoneCertID, RevokeZoneCertRequest{Reason: "superseded"}); !errors.Is(err, ErrACMEProfileNotActive) {
+			t.Fatalf("Revoke with AcceptTerms=false = %v, want ErrACMEProfileNotActive", err)
+		}
+		assertZeroHTTP(t, "Revoke(AcceptTerms=false)")
+
+		resetHTTP()
+		if _, err := coord.RollAccountKey(ctx, "testca", "ecdsa-p384"); !errors.Is(err, ErrACMEProfileNotActive) {
+			t.Fatalf("RollAccountKey with AcceptTerms=false = %v, want ErrACMEProfileNotActive", err)
+		}
+		assertZeroHTTP(t, "RollAccountKey(AcceptTerms=false)")
+
+		resetHTTP()
+		if err := coord.RenewNow(ctx, z, store.DefaultZoneCertID); !errors.Is(err, ErrACMEProfileNotActive) {
+			t.Fatalf("RenewNow with AcceptTerms=false = %v, want ErrACMEProfileNotActive", err)
+		}
+		assertZeroHTTP(t, "RenewNow(AcceptTerms=false)")
+	})
+
+	t.Run("ManualCertificateMode", func(t *testing.T) {
+		mu.Lock()
+		enabled = true
+		acceptTerms = true
+		mu.Unlock()
+
+		resetHTTP()
+		if err := coord.Revoke(ctx, z, "manual.example.com", RevokeZoneCertRequest{Reason: "superseded"}); !errors.Is(err, ErrZoneCertDisabled) {
+			t.Fatalf("Revoke on manual cert = %v, want ErrZoneCertDisabled", err)
+		}
+		assertZeroHTTP(t, "Revoke(mode=manual)")
+
+		resetHTTP()
+		if err := coord.RenewNow(ctx, z, "manual.example.com"); !errors.Is(err, ErrZoneCertDisabled) {
+			t.Fatalf("RenewNow on manual cert = %v, want ErrZoneCertDisabled", err)
+		}
+		assertZeroHTTP(t, "RenewNow(mode=manual)")
+	})
+
+	t.Run("RollAccountKeyWithoutStoredAccount", func(t *testing.T) {
+		mu.Lock()
+		enabled = true
+		acceptTerms = true
+		mu.Unlock()
+
+		resetHTTP()
+		if _, err := coord.RollAccountKey(ctx, "emptyca", "ecdsa-p384"); !errors.Is(err, ErrNoACMEAccount) {
+			t.Fatalf("RollAccountKey without account = %v, want ErrNoACMEAccount", err)
+		}
+		assertZeroHTTP(t, "RollAccountKey(no account)")
+	})
+}
