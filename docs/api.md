@@ -52,11 +52,14 @@ curl -H "Authorization: Bearer $UDNS_TOKEN" https://ns1.example.net/api/v1/zones
   ([routes](#what-each-route-asks-for) with `x-acme-token`).
 - A token does not change who has access: creating, changing and deleting accounts, permissions and tokens, and
   changing passwords, take a session. With a token, the answer is 403 with `credential_not_accepted`. Reading accounts,
-  permissions and TSIG keys takes a token too. Key-management operations (DNSSEC key import, TSIG
-  create/import/update/rotate/delete, managed TLS/ACME, local system keys, and all write key tools in MCP including
-  `manage_dnssec`) require an explicit opt-in `manage_keys: true` flag on API tokens; private key export
-  (`POST .../export`) additionally requires `export_private_keys: true` on tokens or recent password confirmation
-  (`POST /session/reauthenticate`, valid for 5 minutes) on web sessions (`403 reauth_required` otherwise).
+  permissions and TSIG keys takes a token too. Key-management operations for `specs/020` keys (DNSSEC key import, TSIG
+  create/import/update/rotate/delete, managed server TLS/ACME, local system keys, and all write key tools in MCP including
+  `manage_dnssec`) require an explicit opt-in `manage_keys: true` flag on API tokens by default (controlled by
+  `keys.require_special_token_capability: true`, configurable); private key export (`POST .../export`) additionally
+  requires `export_private_keys: true` on tokens under `keys.require_special_token_capability: true`, and requires recent
+  web-session password confirmation (`POST /session/reauthenticate`, valid for 5 minutes; `403 reauth_required`
+  otherwise) only when `keys.require_reauth_for_download: true` (default `false`; `POST /keys/system/rotate-master-key`
+  always requires reauthentication on web sessions).
 - The limit is 20 requests per second for each token or session. Beyond it the answer is 429, with the seconds to wait
   in `Retry-After`. Without a credential it is for each address, or for each /56 network in IPv6.
 
@@ -132,7 +135,7 @@ Named views serve different answers for a zone depending on client IP networks o
 
 ### Multi-tenancy, granular permissions, and tenants
 
-The contract (`openapi.yaml`, 118 operations and 57 problem codes) exposes granular zone/view permissions, per-group permissions, optional Tenants (`specs/022`, `D-0070`), unified private key management (`specs/020`, `D-0071`), dynamic `$GENERATE` synthesis (`specs/023`, `D-0072`), and scalable domain tree navigation, numbered pagination / `all` mode, and global RE2 search (`specs/024`):
+The contract (`openapi.yaml`, 163 operations and 64 problem codes) exposes granular zone/view permissions, per-group permissions, optional Tenants (`specs/022`, `D-0070`), unified private key management (`specs/020`, `D-0071`), dynamic `$GENERATE` synthesis (`specs/023`, `D-0072`), scalable domain tree navigation, numbered pagination / `all` mode, and global RE2 search (`specs/024`), and automatic zone/record TLS certificates with a managed asymmetric and Post-Quantum Cryptography (PQC) key vault (`specs/025`, `D-0074`):
 
 - **Zone & view permissions:** `GET /users/{user}/permissions`, `GET /users/{user}/permissions/{zone}`, `PUT /users/{user}/permissions/{zone}`, and `DELETE /users/{user}/permissions/{zone}` manage `role` (`none`, `viewer`, `editor`, `zone_admin`), `views_mode` (`all` or `explicit`), `views` (`[{view, role}]`), `capabilities`, and `record_rules`. Accessible to Global Administrators and to `tenant_admin` callers exclusively for accounts and zones within their own tenant.
 - **Record group permissions:** `GET /users/{user}/group-permissions`, `GET /users/{user}/group-permissions/{group}`, `PUT /users/{user}/group-permissions/{group}`, and `DELETE /users/{user}/group-permissions/{group}` manage `viewer`, `editor`, and `group_admin` roles per record group.
@@ -205,12 +208,14 @@ and requires `manage_dnssec` (web session or API token, preserving backward comp
   PBES2 encrypted PKCS#8 with `passphrase`, SEC1, or PKCS#1) or BIND v1.3 `.private` format (algorithms `8`, `10`, `13`,
   `14`, `15`, `16`; RSA `2048`/`3072`/`4096`) for initial migration (`mode: "import"`, optional
   `ds_already_published: true` and `denial`) or zero-downtime rollover (`mode: "roll_import"`). Requires `manage_dnssec`
-  plus `manage_keys: true` on API tokens. Rejects `key_tag` collisions with `409 key_tag_collision`.
-- `POST /zones/{zone}/dnssec/keys/{key}/export` exports a zone's DNSSEC private key in `pkcs8_encrypted_pem` (default,
-  requiring a passphrase of at least 12 characters), `pkcs8_pem`, or `bind_private` (`.private` + `.key`). Requires
-  `manage_dnssec` plus recent session password confirmation (`POST /session/reauthenticate`, `403 reauth_required`
-  otherwise) or a token with `export_private_keys: true`. Returns `Cache-Control: no-store` and `Pragma: no-cache`, and
-  records a `security` audit event without logging private key material.
+  plus `manage_keys: true` on API tokens when `keys.require_special_token_capability: true` (default). Rejects `key_tag` collisions with `409 key_tag_collision`.
+- `POST /zones/{zone}/dnssec/keys/{key}/export` exports a zone's DNSSEC private key in `pkcs8_pem` (plaintext default
+  when `keys.require_encrypted_export: false`), `pkcs8_encrypted_pem` (required with a passphrase of at least 12
+  characters when `keys.require_encrypted_export: true`), or `bind_private` (`.private` + `.key`). Requires
+  `manage_dnssec`, plus `export_private_keys: true` on API tokens when `keys.require_special_token_capability: true`
+  (default) and recent web-session password confirmation (`POST /session/reauthenticate`, `403 reauth_required`
+  otherwise) when `keys.require_reauth_for_download: true` (default `false`). Returns `Cache-Control: no-store` and
+  `Pragma: no-cache`, and records a `security` audit event without logging private key material.
 
 [DNSSEC](dnssec.md#with-the-api) has the whole process.
 
@@ -233,9 +238,10 @@ with `If-Match`), rotating the secret (`POST /zones/{zone}/tsig-keys/{key}/rotat
   atomically replaces the secret (generated when `secret` is `null`, or imported via `secret` / `bind_conf`), refreshes
   the TSIG cache, and returns the new secret once.
 - **Controlled export:** `POST /zones/{zone}/tsig-keys/{key}/export` exports a key's secret as `base64` (default) or a
-  BIND `bind_conf` stanza. Requires recent session reauthentication (`403 reauth_required`) or a token with
-  `export_private_keys: true`, sets `Cache-Control: no-store` and `Pragma: no-cache`, and records a `security` audit
-  event.
+  BIND `bind_conf` stanza. Requires `manage_tsig`, plus `export_private_keys: true` on API tokens when
+  `keys.require_special_token_capability: true` (default) and recent web-session reauthentication (`403 reauth_required`)
+  when `keys.require_reauth_for_download: true` (default `false`), sets `Cache-Control: no-store` and
+  `Pragma: no-cache`, and records a `security` audit event.
 
 Key names are single DNS labels unique within the zone (409 `name_in_use`, at most 100 keys per zone with 409 `limit_reached`);
 the full DNS UPDATE key name is `<name>.<zone>`. Setting `acme_only: true` restricts the key to `_acme-challenge` TXT records,
@@ -255,8 +261,10 @@ Unified private key management (`specs/020`, `D-0071`) adds inventory, server TL
 session reauthentication:
 
 - **Reauthentication (`POST /session/reauthenticate`):** confirms the active web session's current password and grants a
-  5-minute window (`reauthenticated_until`) required before private key export (`POST .../export`) or `master.key`
-  rotation (`403 reauth_required` otherwise). The password is never logged or echoed.
+  5-minute window (`reauthenticated_until`) always required before `master.key` rotation and required before private key
+  downloads/exports (`POST .../export`, `.../bundle`, `.../files/privkey.pem`, `.../private`) when
+  `keys.require_reauth_for_download: true` (default `false`; `403 reauth_required` otherwise). The password is never
+  logged or echoed.
 - **Scoped inventories:**
   - `GET /keys`: aggregate counts and non-sensitive status for DNSSEC and TSIG keys across zones visible to the caller;
     `tls` and `system` sections are populated only for unrestricted Global Administrators (`null` otherwise).
@@ -274,8 +282,10 @@ session reauthentication:
     CSR (`ecdsa-p256`, `ecdsa-p384`, `ed25519`, `rsa-2048`, `rsa-3072`, `rsa-4096`; pending keys expire automatically
     after 30 days in daily retention cleanup).
   - `POST /keys/tls/export`: exports the server TLS (`target: "tls"`) or ACME account (`target: "acme"`) private key in
-    `pkcs8_encrypted_pem` or `pkcs8_pem`. Requires recent session reauthentication or `export_private_keys: true`; sets
-    `Cache-Control: no-store` and `Pragma: no-cache`.
+    `pkcs8_pem` (plaintext default when `keys.require_encrypted_export: false`) or `pkcs8_encrypted_pem` (required with
+    a passphrase of at least 12 characters when `keys.require_encrypted_export: true`). Requires `export_private_keys: true`
+    on API tokens when `keys.require_special_token_capability: true` (default) and recent web-session reauthentication
+    when `keys.require_reauth_for_download: true` (default `false`); sets `Cache-Control: no-store` and `Pragma: no-cache`.
   - `POST /keys/tls/acme/renew` and `POST /keys/tls/acme/roll-account-key`: trigger immediate ACME certificate renewal or
     RFC 8555 §7.3.5 `keyChange` account key rollover (`409 acme_not_configured` when ACME is not enabled).
 - **Local system keys (`/keys/system*`, unrestricted Global Administrator only):**
@@ -286,7 +296,8 @@ session reauthentication:
   - `POST /keys/system/generate-secret`: generates 32 cryptographic random bytes once in hexadecimal and Base64 for use
     as `backup.key` or `sync.group_secret` (`Cache-Control: no-store`, `Pragma: no-cache`, never stored or logged).
   - `POST /keys/system/rotate-master-key`: requires `confirm: true`, a recent backup within 24 hours (or `force: true`),
-    and recent session reauthentication or a Global Admin token with `manage_keys: true`. Atomically re-encrypts all
+    and recent web-session reauthentication or a Global Admin token (`manage_keys: true` required when
+    `keys.require_special_token_capability: true`, default). Atomically re-encrypts all
     SQLite private secrets and `<data_dir>/tls/*.key.enc` files under a new random or supplied (`new_key`, 64 hex)
     `master.key` with fsync + rename and zeroes the previous key in memory (`409 read_only_secret_source` if read-only).
 - **New problem codes:** `reauth_required` (`403`), `key_tag_collision` (`409`), `read_only_secret_source` (`409`),

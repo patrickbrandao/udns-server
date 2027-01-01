@@ -423,3 +423,148 @@ func TestCertPullHTTPWarningAndRedirectHardening(t *testing.T) {
 		t.Fatalf("same-origin redirect unexpectedly stripped Authorization: %q", got)
 	}
 }
+
+func TestCertPullReloadFailureRetriesWithoutCachingETag(t *testing.T) {
+	bundle, etag := makeCLITestBundle(t, []string{"example.com", "*.example.com"}, 1)
+	var hits atomic.Int32
+	var notModHits atomic.Int32
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.Header.Get("If-None-Match") == etag {
+			notModHits.Add(1)
+			w.Header().Set("ETag", etag)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", etag)
+		raw, err := json.Marshal(bundle)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(raw)
+	}))
+	defer srv.Close()
+
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outDir := filepath.Join(t.TempDir(), "certs")
+	flagFile := filepath.Join(t.TempDir(), "allow-reload")
+	reloadCount := filepath.Join(t.TempDir(), "reload-count")
+	// Fails until flagFile exists, then succeeds and appends a line to reloadCount.
+	reloadCmd := "test -f " + flagFile + " && echo ok >> " + reloadCount
+
+	var outBuf, errBuf bytes.Buffer
+	sys := newSystem(&outBuf, &errBuf)
+
+	// 1. First pull: reload fails -> exitFailure, cert files exist, .udns-etag MUST NOT exist!
+	code := runCertPull(sys, []string{
+		"--url", srv.URL, "--token", "tok", "--zone", "example.com",
+		"--out", outDir, "--ca-file", caFile, "--reload-cmd", reloadCmd,
+	})
+	if code != exitFailure {
+		t.Fatalf("first pull with failing reload: exit = %d, want %d", code, exitFailure)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "privkey.pem")); err != nil {
+		t.Fatalf("expected privkey.pem written before reload: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, certETagFilename)); !os.IsNotExist(err) {
+		t.Fatalf(".udns-etag must NOT be written when --reload-cmd fails (err=%v)", err)
+	}
+
+	// 2. Make reload succeed and run second pull -> MUST NOT get 304, MUST run reload, and MUST write .udns-etag!
+	if err := os.WriteFile(flagFile, []byte("ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outBuf.Reset()
+	errBuf.Reset()
+	code = runCertPull(sys, []string{
+		"--url", srv.URL, "--token", "tok", "--zone", "example.com",
+		"--out", outDir, "--ca-file", caFile, "--reload-cmd", reloadCmd, "--json",
+	})
+	if code != exitOK {
+		t.Fatalf("second pull retry after reload fix: exit = %d, stderr=%s", code, errBuf.String())
+	}
+	var res2 certPullResult
+	if err := json.Unmarshal(outBuf.Bytes(), &res2); err != nil {
+		t.Fatalf("decode second pull JSON: %v", err)
+	}
+	if res2.Status != "updated" || !res2.ReloadRan {
+		t.Fatalf("second pull must be updated with reload_ran=true, got %+v", res2)
+	}
+	if notModHits.Load() != 0 {
+		t.Fatalf("second pull must not receive 304 before reload succeeds, got %d 304s", notModHits.Load())
+	}
+	if _, err := os.Stat(filepath.Join(outDir, certETagFilename)); err != nil {
+		t.Fatalf(".udns-etag must exist after reload succeeds: %v", err)
+	}
+	if b, err := os.ReadFile(reloadCount); err != nil || strings.Count(string(b), "ok") != 1 {
+		t.Fatalf("expected reload to succeed once, got %q (err=%v)", string(b), err)
+	}
+
+	// 3. Third pull now sends If-None-Match -> 304 Not Modified without re-running reload!
+	outBuf.Reset()
+	errBuf.Reset()
+	code = runCertPull(sys, []string{
+		"--url", srv.URL, "--token", "tok", "--zone", "example.com",
+		"--out", outDir, "--ca-file", caFile, "--reload-cmd", reloadCmd, "--json",
+	})
+	if code != exitOK {
+		t.Fatalf("third pull exit = %d, stderr=%s", code, errBuf.String())
+	}
+	var res3 certPullResult
+	if err := json.Unmarshal(outBuf.Bytes(), &res3); err != nil {
+		t.Fatalf("decode third pull JSON: %v", err)
+	}
+	if res3.Status != "not_modified" || res3.ReloadRan || notModHits.Load() != 1 {
+		t.Fatalf("third pull must be 304 not_modified without reload, got %+v (304 hits=%d)", res3, notModHits.Load())
+	}
+}
+
+func TestCertPullTokenFileValidation(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Directory (non-regular file) is rejected.
+	var errBuf bytes.Buffer
+	if _, err := readCertPullTokenFile(dir, &errBuf); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("directory token-file = %v, want regular file error", err)
+	}
+
+	// 2. Oversized file (> 4 KiB) is rejected.
+	bigFile := filepath.Join(dir, "big.tok")
+	if err := os.WriteFile(bigFile, bytes.Repeat([]byte("a"), maxTokenFileBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readCertPullTokenFile(bigFile, &errBuf); err == nil || !strings.Contains(err.Error(), "maximum size") {
+		t.Fatalf("oversized token-file = %v, want maximum size error", err)
+	}
+
+	// 3. Permissive mode (0644) warns on stderr but returns trimmed token.
+	looseFile := filepath.Join(dir, "loose.tok")
+	if err := os.WriteFile(looseFile, []byte("  udns_tok_value \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	errBuf.Reset()
+	tok, err := readCertPullTokenFile(looseFile, &errBuf)
+	if err != nil || tok != "udns_tok_value" {
+		t.Fatalf("loose token-file = (%q, %v), want (udns_tok_value, nil)", tok, err)
+	}
+	if !strings.Contains(errBuf.String(), "warning: --token-file") || !strings.Contains(errBuf.String(), "0600") {
+		t.Fatalf("expected permissive mode warning on stderr, got %q", errBuf.String())
+	}
+
+	// 4. Strict 0600 mode emits no warning.
+	strictFile := filepath.Join(dir, "strict.tok")
+	if err := os.WriteFile(strictFile, []byte("udns_strict\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	errBuf.Reset()
+	tok, err = readCertPullTokenFile(strictFile, &errBuf)
+	if err != nil || tok != "udns_strict" || errBuf.Len() != 0 {
+		t.Fatalf("strict token-file = (%q, %v, stderr=%q), want no warning", tok, err, errBuf.String())
+	}
+}

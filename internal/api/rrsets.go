@@ -787,6 +787,11 @@ func readSetWithClient(f *form, id store.SetID, view string, zone dns.Name, clie
 
 func readSetMeta(f *form, id store.SetID, view string, zone dns.Name, texts []string, deleteOnly bool) *store.RRsetMetaPatch {
 	if deleteOnly {
+		if _, present := f.fields["auto_certificate"]; present {
+			f.known["auto_certificate"] = true
+			_ = f.boolean("auto_certificate")
+			f.fail("auto_certificate", "Is not supported on delete operations.")
+		}
 		if !f.has("sync_ptr") {
 			return nil
 		}

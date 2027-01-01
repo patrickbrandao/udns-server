@@ -144,6 +144,8 @@ type Store interface {
 	ListManagedKeyVersions(ctx context.Context, zone dns.Name, keyID string) ([]store.ManagedKeyVersionRecord, error)
 	GetZoneCertificate(ctx context.Context, zone dns.Name, certID string) (store.ZoneCertificateRecord, error)
 	ListZoneCertificates(ctx context.Context, zone *dns.Name) ([]store.ZoneCertificateRecord, error)
+	CountZoneCertificates(ctx context.Context, zone dns.Name, activeOnly bool) (int, error)
+	CountTenantZoneCertificates(ctx context.Context, tenantSlug string, activeOnly bool) (int, error)
 	GetZoneCertificateVersion(ctx context.Context, zone dns.Name, certID string, ver uint64) (store.ZoneCertificateVersionRecord, error)
 	ListZoneCertificateVersions(ctx context.Context, zone dns.Name, certID string) ([]store.ZoneCertificateVersionRecord, error)
 	GetZoneCertAccount(ctx context.Context, profile string) (store.ZoneCertAccountRecord, error)
@@ -283,6 +285,7 @@ type request struct {
 	keyID      string
 	keyFormat  string
 	keyMode    string
+	noCache    bool // set dynamically by tools returning private key material (e.g. get_zone_certificate_version with include_private: true)
 }
 
 type httpReply struct {

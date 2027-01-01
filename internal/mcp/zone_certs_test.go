@@ -968,3 +968,232 @@ func TestTask168MCPReviewFixes(t *testing.T) {
 		t.Fatalf("expected MCP F23 denied audit entries (bundle=%t hist=%t), got %+v", foundBundleDenied, foundHistDenied, auditPage.Items)
 	}
 }
+
+func TestMCPZoneCertsFrontCRemediation(t *testing.T) {
+	x := newTester(t)
+	_, zm := attachMCPZoneCertCoordinator(t, x)
+
+	adminTok, _, _ := x.createToken("admin", auth.NewToken{
+		Name:  "mcp-admin-175",
+		Scope: auth.Scope{Role: auth.Administrator, AllZones: true},
+	})
+
+	// [Alto #1] Tenant max_zone_certificates=2: disabled certs do NOT block legitimate creations,
+	// and inactive -> active reactivation exceeding quota is refused in configure_zone_certificate & apply_changes!
+	x.addTenant(auth.TenantInput{
+		Slug:   "mcp-quota",
+		Name:   "MCP Quota Co",
+		Quotas: auth.TenantQuotas{MaxZones: 10, MaxZoneCertificates: 2},
+	})
+	if res := x.callTool(adminTok, "create_zone", map[string]any{
+		"name":        "q.example",
+		"nameservers": []string{"ns1.example.net."},
+		"contact":     "hostmaster.example.net.",
+		"tenant_id":   "mcp-quota",
+	}); res.isError {
+		t.Fatalf("create_zone q.example: %s", res.text)
+	}
+	if res := x.callTool(adminTok, "configure_zone_certificate", map[string]any{
+		"zone": "q.example", "enabled": true, "dns01_enabled": true,
+	}); res.isError {
+		t.Fatalf("enable default cert: %s", res.text)
+	}
+	if res := x.callTool(adminTok, "create_record_certificate", map[string]any{
+		"zone": "q.example", "record_name": "a.q.example", "mode": "acme", "enabled": true,
+	}); res.isError {
+		t.Fatalf("create a.q.example cert: %s", res.text)
+	}
+	// Deactivate a.q.example -> active count drops from 2 to 1 -> creating b.q.example MUST succeed!
+	if res := x.callTool(adminTok, "configure_zone_certificate", map[string]any{
+		"zone": "q.example", "cert_id": "a.q.example", "enabled": false,
+	}); res.isError {
+		t.Fatalf("disable a.q.example cert: %s", res.text)
+	}
+	if res := x.callTool(adminTok, "create_record_certificate", map[string]any{
+		"zone": "q.example", "record_name": "b.q.example", "mode": "acme", "enabled": true,
+	}); res.isError {
+		t.Fatalf("disabled cert must not block creating b.q.example: %s", res.text)
+	}
+	// Now active=2/2: reactivating a.q.example via configure_zone_certificate MUST fail quota_exceeded!
+	if res := x.callTool(adminTok, "configure_zone_certificate", map[string]any{
+		"zone": "q.example", "cert_id": "a.q.example", "enabled": true,
+	}); !res.isError || res.errCode != "quota_exceeded" {
+		t.Fatalf("reactivating a.q.example via configure_zone_certificate must fail quota_exceeded, got %+v", res)
+	}
+	// Reactivating a.q.example via apply_changes auto_certificate=true MUST fail quota_exceeded with zero partial RRset!
+	if res := x.callTool(adminTok, "apply_changes", map[string]any{
+		"zone": "q.example",
+		"changes": []map[string]any{{
+			"op":               "put",
+			"name":             "a",
+			"type":             "A",
+			"version":          nil,
+			"ttl":              300,
+			"records":          []string{"192.0.2.44"},
+			"auto_certificate": true,
+		}},
+	}); !res.isError || res.errCode != "quota_exceeded" {
+		t.Fatalf("reactivating a.q.example via apply_changes must fail quota_exceeded, got %+v", res)
+	}
+	chk := x.callTool(adminTok, "list_records", map[string]any{"zone": "q.example", "name": "a", "type": "A"})
+	if chk.isError || strings.Contains(chk.text, "192.0.2.44") {
+		t.Fatalf("apply_changes left partial RRset on quota_exceeded reactivation: %s", chk.text)
+	}
+
+	// [Baixo #6] Scope.Certificates enforced in canReadZoneManagedKey (list_managed_keys & get_managed_key).
+	if res := x.callTool(adminTok, "create_managed_key", map[string]any{
+		"zone": "q.example", "key_id": "a-key", "algorithm": "ecdsa-p256", "owner_record": "a.q.example",
+	}); res.isError {
+		t.Fatalf("create a-key: %s", res.text)
+	}
+	if res := x.callTool(adminTok, "create_managed_key", map[string]any{
+		"zone": "q.example", "key_id": "b-key", "algorithm": "ecdsa-p256", "owner_record": "b.q.example",
+	}); res.isError {
+		t.Fatalf("create b-key: %s", res.text)
+	}
+	certScopedTok, _, _ := x.createToken("admin", auth.NewToken{
+		Name: "mcp-only-a-cert",
+		Scope: auth.Scope{
+			Role:                     auth.Viewer,
+			Zones:                    []dns.Name{mustName("q.example")},
+			DownloadZoneCertificates: true,
+			Certificates:             []string{"a.q.example"},
+		},
+	})
+	mkList := x.callTool(certScopedTok, "list_managed_keys", map[string]any{"zone": "q.example"})
+	if mkList.isError || !strings.Contains(mkList.text, "a-key") || strings.Contains(mkList.text, "b-key") || strings.Contains(mkList.text, `"key_id":"default"`) {
+		t.Fatalf("list_managed_keys with Scope.Certificates unexpected output: %s", mkList.text)
+	}
+	if res := x.callTool(certScopedTok, "get_managed_key", map[string]any{"zone": "q.example", "key_id": "a-key"}); res.isError {
+		t.Fatalf("get_managed_key a-key failed: %s", res.text)
+	}
+	if res := x.callTool(certScopedTok, "get_managed_key", map[string]any{"zone": "q.example", "key_id": "b-key"}); !res.isError || res.errCode != "forbidden" {
+		t.Fatalf("get_managed_key b-key must be forbidden, got %+v", res)
+	}
+
+	// [Baixo #7 + #9] Dynamic noCache on get_zone_certificate_version(include_private=true) + RecordDownload failure metrics!
+	if res := x.callTool(adminTok, "renew_zone_certificate", map[string]any{"zone": "q.example"}); res.isError {
+		t.Fatalf("renew default cert: %s", res.text)
+	}
+	httpBody, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "get_zone_certificate_version",
+			"arguments": map[string]any{
+				"zone":            "q.example",
+				"version":         1,
+				"include_private": true,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hr := x.doHTTP(httpOpts{token: adminTok, body: string(httpBody)})
+	if hr.status != http.StatusOK || hr.header.Get("Pragma") != "no-cache" || !strings.Contains(hr.header.Get("Cache-Control"), "no-store") {
+		t.Fatalf("get_zone_certificate_version include_private=true headers = status=%d pragma=%q cc=%q", hr.status, hr.header.Get("Pragma"), hr.header.Get("Cache-Control"))
+	}
+	if !strings.Contains(string(hr.raw), "BEGIN PRIVATE KEY") {
+		t.Fatalf("expected private key in get_zone_certificate_version response: %s", hr.raw)
+	}
+	// Trigger download failure on bundle, history include_private, and managed key private -> must record failure metrics!
+	if res := x.callTool(certScopedTok, "download_zone_certificate_bundle", map[string]any{"zone": "q.example", "cert_id": "default"}); !res.isError || res.errCode != "forbidden" {
+		t.Fatalf("expected forbidden on default bundle: %+v", res)
+	}
+	if res := x.callTool(certScopedTok, "get_zone_certificate_version", map[string]any{"zone": "q.example", "version": 1, "include_private": true}); !res.isError || res.errCode != "forbidden" {
+		t.Fatalf("expected forbidden on default version include_private: %+v", res)
+	}
+	if res := x.callTool(certScopedTok, "get_managed_key_private", map[string]any{"zone": "q.example", "key_id": "b-key"}); !res.isError || res.errCode != "forbidden" {
+		t.Fatalf("expected forbidden on b-key private: %+v", res)
+	}
+	reg := metrics.NewRegistry()
+	reg.Register(zm.Collector(nil, metrics.ZoneCertCollectorOptions{}))
+	mRec := httptest.NewRecorder()
+	metrics.Handler(reg, nil).ServeHTTP(mRec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", http.NoBody))
+	mText := mRec.Body.String()
+	for _, want := range []string{
+		`udns_zone_certificate_downloads_total{artifact="bundle",status="403"}`,
+		`udns_zone_certificate_downloads_total{artifact="privkey.pem",status="403"}`,
+		`udns_zone_certificate_downloads_total{artifact="managed_key",status="403"}`,
+	} {
+		if !strings.Contains(mText, want) {
+			t.Fatalf("expected MCP download failure metric %s in:\n%s", want, mText)
+		}
+	}
+
+	// [Baixo #9] list_zone_certificates rejects invalid status filter.
+	if res := x.callTool(adminTok, "list_zone_certificates", map[string]any{"zone": "q.example", "status": "not_a_real_status"}); !res.isError || res.errCode != "invalid_request" {
+		t.Fatalf("invalid status filter must fail invalid_request, got %+v", res)
+	}
+
+	// [Baixo #9] roll_zone_acme_account_key validates profile name and returns acme_not_configured when ZoneCerts==nil.
+	if res := x.callTool(adminTok, "roll_zone_acme_account_key", map[string]any{"profile": "BAD PROFILE!"}); !res.isError || res.errCode != "invalid_request" {
+		t.Fatalf("invalid profile name must fail invalid_request, got %+v", res)
+	}
+	savedCoord := x.ZoneCerts
+	x.ZoneCerts = nil
+	if res := x.callTool(adminTok, "roll_zone_acme_account_key", map[string]any{"profile": "LetsEncrypt"}); !res.isError || res.errCode != "acme_not_configured" {
+		t.Fatalf("roll_zone_acme_account_key with ZoneCerts==nil must return acme_not_configured, got %+v", res)
+	}
+	x.ZoneCerts = savedCoord
+
+	// [Baixo #9] apply_changes in a named view rejects ANY presence of auto_certificate/certificate_* (even false/empty)!
+	viewPayload, err := json.Marshal(store.ViewData{Priority: 10, Networks: []string{"10.0.0.0/8"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.store.Commit(t.Context(), store.Edit{
+		Author: "admin", Source: store.SourceAPI,
+		Items: []store.EditItem{{Key: store.ZoneViewKey(mustName("q.example"), "internal"), Value: store.Value{Data: viewPayload}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, extra := range []map[string]any{
+		{"auto_certificate": false},
+		{"certificate_key_id": ""},
+		{"certificate_profile": ""},
+		{"certificate_extra_sans": []string{}},
+	} {
+		ch := map[string]any{
+			"op":      "put",
+			"name":    "vhost",
+			"type":    "A",
+			"version": nil,
+			"ttl":     300,
+			"records": []string{"10.0.0.5"},
+		}
+		for k, v := range extra {
+			ch[k] = v
+		}
+		if res := x.callTool(adminTok, "apply_changes", map[string]any{
+			"zone":    "q.example",
+			"view":    "internal",
+			"changes": []map[string]any{ch},
+		}); !res.isError || res.errCode != "invalid_request" {
+			t.Fatalf("named view with %v must fail invalid_request, got %+v", extra, res)
+		}
+	}
+
+	// [Baixo #9] create_zone with auto_certificate=true does NOT enable cert when zone_certificates.enabled=false!
+	savedCfg := x.ZoneCertConfig
+	x.ZoneCertConfig = func() config.ZoneCertificatesConfig {
+		c := savedCfg()
+		c.Enabled = false
+		return c
+	}
+	if res := x.callTool(adminTok, "create_zone", map[string]any{
+		"name":             "mcp-disabled.example",
+		"nameservers":      []string{"ns1.example.net."},
+		"contact":          "hostmaster.example.net.",
+		"auto_certificate": true,
+	}); res.isError {
+		t.Fatalf("create_zone mcp-disabled.example: %s", res.text)
+	}
+	disState := x.callTool(adminTok, "get_zone_certificate", map[string]any{"zone": "mcp-disabled.example"})
+	if disState.isError || !strings.Contains(disState.text, `"enabled":false`) {
+		t.Fatalf("expected default cert disabled when zone_certificates.enabled=false, got: %s", disState.text)
+	}
+	x.ZoneCertConfig = savedCfg
+}

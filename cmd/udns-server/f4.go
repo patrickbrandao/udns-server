@@ -279,6 +279,8 @@ func (s *server) startRetention(ctx context.Context) error {
 				ulog.Int64("tombstones", rep.Tombstones),
 				ulog.Int64("reserves", rep.Reserves),
 				ulog.Int64("profiles", rep.Profiles),
+				ulog.Int64("certificate_versions", rep.CertificateVersions),
+				ulog.Int64("managed_key_versions", rep.ManagedKeyVersions),
 				ulog.Int64("temp_files", rep.TempFiles),
 				ulog.Duration("duration_ms", rep.Duration))
 		},

@@ -923,9 +923,40 @@ func (a *API) changedManagedKey(r *request, zone dns.Name, keyID string, err err
 
 // --- Hooks from POST /zones and PUT/POST RRsets ---
 
+func (a *API) checkTenantCertQuota(r *request, zone dns.Name) error {
+	zi, ok := a.Store.ZoneInfo(store.ZoneKey(zone))
+	if !ok || zi.TenantID == "" {
+		return nil
+	}
+	cur, err := a.Store.CountTenantZoneCertificates(r, zi.TenantID, true)
+	if err != nil {
+		return err
+	}
+	if err := r.caller.CheckTenantZoneCertificateQuota(r, zone, cur); err != nil {
+		return err
+	}
+	if it, terr := a.Store.Item(r, store.TenantKey(zi.TenantID)); terr == nil {
+		var payload struct {
+			Quotas struct {
+				MaxZoneCertificates int `json:"max_zone_certificates"`
+			} `json:"quotas"`
+		}
+		if json.Unmarshal(it.Value.Data, &payload) == nil && payload.Quotas.MaxZoneCertificates > 0 && cur >= payload.Quotas.MaxZoneCertificates {
+			return mapZoneCertServiceError(fmt.Errorf("%w: tenant %q has %d active certificates (max %d)", cert.ErrTenantCertQuotaExceeded, zi.TenantID, cur, payload.Quotas.MaxZoneCertificates))
+		}
+	}
+	return nil
+}
+
 func (a *API) autoEnableDefaultZoneCerts(r *request, zones []dns.Name) {
+	if !a.zoneCertConfig().Enabled {
+		return
+	}
 	svc, err := a.zoneCertService()
 	if err != nil {
+		if a.Logger != nil {
+			a.Logger.Warn("failed to initialize zone certificate service for auto-enable", ulog.Err(err))
+		}
 		return
 	}
 	actor := callerEditActor(r)
@@ -933,11 +964,21 @@ func (a *API) autoEnableDefaultZoneCerts(r *request, zones []dns.Name) {
 		if cert.IsReverseZone(z) {
 			continue
 		}
-		_, _ = svc.ConfigureZoneCertificate(r, z, cert.ConfigureZoneCertRequest{
+		if err := r.caller.CanManageZoneCertificate(r, z); err != nil {
+			if a.Logger != nil {
+				a.Logger.Warn("skipping auto-enable zone certificate: caller lacks manage_certificates",
+					ulog.String("zone", nameText(z)), ulog.Err(err))
+			}
+			continue
+		}
+		if _, err := svc.ConfigureZoneCertificate(r, z, cert.ConfigureZoneCertRequest{
 			CertID:  store.DefaultZoneCertID,
 			Enabled: true,
 			Actor:   actor,
-		})
+		}); err != nil && a.Logger != nil {
+			a.Logger.Warn("failed to auto-enable zone certificate",
+				ulog.String("zone", nameText(z)), ulog.Err(err))
+		}
 	}
 }
 
@@ -950,16 +991,19 @@ func (a *API) prevalidateRRsetAutoCertificates(r *request, view string, edits []
 	}
 	zone := r.zone
 	var (
-		checkedZone   bool
-		zoneInfo      store.ZoneInfo
-		isZoneManager bool
-		dns01         bool
-		cfg           config.ZoneCertificatesConfig
-		svc           *cert.ZoneCertService
-		existingCount int
-		tenantLimit   int
-		tenantCount   int
-		newCertIDs    map[string]bool
+		checkedZone       bool
+		zoneInfo          store.ZoneInfo
+		isZoneManager     bool
+		dns01             bool
+		cfg               config.ZoneCertificatesConfig
+		svc               *cert.ZoneCertService
+		loadedZoneCount   bool
+		existingCount     int
+		loadedTenantQuota bool
+		tenantLimit       int
+		tenantCount       int
+		newCertIDs        map[string]bool
+		activatingCertIDs map[string]bool
 	)
 	for _, it := range edits {
 		meta := it.Meta
@@ -1065,29 +1109,17 @@ func (a *API) prevalidateRRsetAutoCertificates(r *request, view string, edits []
 			return mapZoneCertServiceError(err)
 		}
 
-		if errors.Is(gerr, store.ErrNotFound) {
-			if newCertIDs == nil {
-				newCertIDs = make(map[string]bool)
+		isNewCert := errors.Is(gerr, store.ErrNotFound)
+		becomesActive := isNewCert || !store.IsActiveZoneCert(existing.Data)
+
+		if isNewCert {
+			if !loadedZoneCount {
 				existingCount, err = a.Store.CountZoneCertificates(r, zone, false)
 				if err != nil {
 					return err
 				}
-				if zoneInfo.TenantID != "" {
-					if it, terr := a.Store.Item(r, store.TenantKey(zoneInfo.TenantID)); terr == nil {
-						var payload struct {
-							Quotas struct {
-								MaxZoneCertificates int `json:"max_zone_certificates"`
-							} `json:"quotas"`
-						}
-						if json.Unmarshal(it.Value.Data, &payload) == nil && payload.Quotas.MaxZoneCertificates > 0 {
-							tenantLimit = payload.Quotas.MaxZoneCertificates
-							tenantCount, err = a.Store.CountTenantZoneCertificates(r, zoneInfo.TenantID, true)
-							if err != nil {
-								return err
-							}
-						}
-					}
-				}
+				newCertIDs = make(map[string]bool)
+				loadedZoneCount = true
 			}
 			if !newCertIDs[certID] {
 				newCertIDs[certID] = true
@@ -1098,7 +1130,31 @@ func (a *API) prevalidateRRsetAutoCertificates(r *request, view string, edits []
 				if existingCount+len(newCertIDs) > maxPerZone {
 					return mapZoneCertServiceError(fmt.Errorf("%w: zone %s already has %d certificates (max %d)", cert.ErrZoneCertLimitExceeded, zone, existingCount, maxPerZone))
 				}
-				if tenantLimit > 0 && tenantCount+len(newCertIDs) > tenantLimit {
+			}
+		}
+
+		if becomesActive && zoneInfo.TenantID != "" {
+			if !loadedTenantQuota {
+				activatingCertIDs = make(map[string]bool)
+				if it, terr := a.Store.Item(r, store.TenantKey(zoneInfo.TenantID)); terr == nil {
+					var payload struct {
+						Quotas struct {
+							MaxZoneCertificates int `json:"max_zone_certificates"`
+						} `json:"quotas"`
+					}
+					if json.Unmarshal(it.Value.Data, &payload) == nil && payload.Quotas.MaxZoneCertificates > 0 {
+						tenantLimit = payload.Quotas.MaxZoneCertificates
+						tenantCount, err = a.Store.CountTenantZoneCertificates(r, zoneInfo.TenantID, true)
+						if err != nil {
+							return err
+						}
+					}
+				}
+				loadedTenantQuota = true
+			}
+			if !activatingCertIDs[certID] {
+				activatingCertIDs[certID] = true
+				if tenantLimit > 0 && tenantCount+len(activatingCertIDs) > tenantLimit {
 					return mapZoneCertServiceError(fmt.Errorf("%w: tenant %q has %d active certificates (max %d)", cert.ErrTenantCertQuotaExceeded, zoneInfo.TenantID, tenantCount, tenantLimit))
 				}
 			}
@@ -1227,6 +1283,9 @@ func (a *API) handleGetZoneCert(r *request, certID string, fallbackDisabled bool
 			}
 			return reply{body: defaultDisabledZoneCertView(r.zone, a.zoneCertConfig())}, nil
 		}
+		if cerr := a.checkCanReadCert(r, r.zone, deriveDeletedCertRecord(r.zone, certID, nil)); cerr != nil {
+			return reply{}, cerr
+		}
 		return reply{}, notFound()
 	}
 	if err != nil {
@@ -1260,11 +1319,9 @@ func (a *API) getZoneCertificateBundleById(r *request) (reply, error) {
 func (a *API) handleGetZoneCertBundle(r *request, certID string) (reply, error) {
 	rec, err := a.Store.GetZoneCertificate(r, r.zone, certID)
 	if errors.Is(err, store.ErrNotFound) {
-		// Still enforce permission before returning 404 for default cert so unauthorized actors get 403.
-		if certID == store.DefaultZoneCertID {
-			if cerr := r.caller.CanDownloadZoneCertificate(r, r.zone, certID); cerr != nil {
-				return reply{}, cerr
-			}
+		// Enforce download permission before returning 404 so unauthorized actors never get a 403-vs-404 existence oracle.
+		if cerr := a.checkCanDownloadCert(r, r.zone, deriveDeletedCertRecord(r.zone, certID, nil)); cerr != nil {
+			return reply{}, cerr
 		}
 		return reply{}, notFound()
 	}
@@ -1350,8 +1407,13 @@ func (a *API) handleGetZoneCertFile(r *request, certID, fileName string) (reply,
 
 	rec, err := a.Store.GetZoneCertificate(r, r.zone, certID)
 	if errors.Is(err, store.ErrNotFound) {
-		if fileName == "privkey.pem" && certID == store.DefaultZoneCertID {
-			if cerr := r.caller.CanDownloadZoneCertificate(r, r.zone, certID); cerr != nil {
+		derived := deriveDeletedCertRecord(r.zone, certID, nil)
+		if fileName == "privkey.pem" {
+			if cerr := a.checkCanDownloadCert(r, r.zone, derived); cerr != nil {
+				return reply{}, cerr
+			}
+		} else {
+			if cerr := a.checkCanReadCert(r, r.zone, derived); cerr != nil {
 				return reply{}, cerr
 			}
 		}
@@ -1489,7 +1551,7 @@ func (a *API) updateZoneCertificateById(r *request) (reply, error) {
 			}
 			return a.handleConfigureZoneCert(r, certID)
 		}
-		if cerr := r.caller.CanManageZoneCertificate(r, r.zone); cerr != nil {
+		if cerr := a.checkCanManageCert(r, r.zone, deriveDeletedCertRecord(r.zone, certID, nil)); cerr != nil {
 			return reply{}, cerr
 		}
 		return reply{}, notFound()
@@ -1535,6 +1597,11 @@ func (a *API) handleConfigureZoneCert(r *request, certID string) (reply, error) 
 	} else if req.KeyIsGlobal {
 		if err := r.caller.CanManageGlobalManagedKey(r); err != nil {
 			return reply{}, err
+		}
+	}
+	if req.Enabled && (errors.Is(existErr, store.ErrNotFound) || !store.IsActiveZoneCert(existing.Data)) {
+		if qerr := a.checkTenantCertQuota(r, r.zone); qerr != nil {
+			return reply{}, qerr
 		}
 	}
 	req.CertID = certID
@@ -1679,10 +1746,8 @@ func (a *API) renewZoneCertificateById(r *request) (reply, error) {
 func (a *API) handleRenewZoneCert(r *request, certID string) (reply, error) {
 	rec, err := a.Store.GetZoneCertificate(r, r.zone, certID)
 	if errors.Is(err, store.ErrNotFound) {
-		if certID == store.DefaultZoneCertID {
-			if cerr := r.caller.CanManageZoneCertificate(r, r.zone); cerr != nil {
-				return reply{}, cerr
-			}
+		if cerr := a.checkCanManageCert(r, r.zone, deriveDeletedCertRecord(r.zone, certID, nil)); cerr != nil {
+			return reply{}, cerr
 		}
 		return reply{}, notFound()
 	}
@@ -1743,10 +1808,8 @@ func (a *API) handleRevokeZoneCert(r *request, certID string) (reply, error) {
 
 	rec, err := a.Store.GetZoneCertificate(r, r.zone, certID)
 	if errors.Is(err, store.ErrNotFound) {
-		if certID == store.DefaultZoneCertID {
-			if cerr := r.caller.CanManageZoneCertificate(r, r.zone); cerr != nil {
-				return reply{}, cerr
-			}
+		if cerr := a.checkCanManageCert(r, r.zone, deriveDeletedCertRecord(r.zone, certID, nil)); cerr != nil {
+			return reply{}, cerr
 		}
 		return reply{}, notFound()
 	}
@@ -1895,6 +1958,16 @@ func (a *API) handleUploadZoneCert(r *request, certID string) (reply, error) {
 		}
 	}
 
+	existingBeforeUpload, existBeforeUploadErr := a.Store.GetZoneCertificate(r, r.zone, certID)
+	if existBeforeUploadErr != nil && !errors.Is(existBeforeUploadErr, store.ErrNotFound) {
+		return reply{}, existBeforeUploadErr
+	}
+	if errors.Is(existBeforeUploadErr, store.ErrNotFound) || !store.IsActiveZoneCert(existingBeforeUpload.Data) {
+		if qerr := a.checkTenantCertQuota(r, r.zone); qerr != nil {
+			return reply{}, qerr
+		}
+	}
+
 	privBuf := []byte(privKeyText)
 	defer clear(privBuf)
 	passBuf := []byte(passText)
@@ -1967,10 +2040,8 @@ func (a *API) handleDeleteZoneCert(r *request, certID string) (reply, error) {
 
 	rec, err := a.Store.GetZoneCertificate(r, r.zone, certID)
 	if errors.Is(err, store.ErrNotFound) {
-		if certID == store.DefaultZoneCertID {
-			if cerr := r.caller.CanManageZoneCertificate(r, r.zone); cerr != nil {
-				return reply{}, cerr
-			}
+		if cerr := a.checkCanManageCert(r, r.zone, deriveDeletedCertRecord(r.zone, certID, nil)); cerr != nil {
+			return reply{}, cerr
 		}
 		return reply{}, notFound()
 	}
@@ -2172,6 +2243,36 @@ func (a *API) handleGetZoneCertVersion(r *request, certID, verStr string) (reply
 // --- Managed Keys Handlers (Zone + Global Vault) ---
 
 func (a *API) canReadZoneManagedKey(r *request, zone dns.Name, rec store.ManagedKeyRecord) error {
+	if r.identity.HasCertificates {
+		allowed := false
+		if ok, err := r.caller.CanReadCertificateScope(r, rec.KeyID, dns.Name{}); err != nil {
+			return err
+		} else if ok {
+			allowed = true
+		}
+		if !allowed {
+			if ownerFQDN := parseOwnerFQDN(rec.Data.OwnerRecord); !ownerFQDN.IsRoot() {
+				if ok, err := r.caller.CanReadCertificateScope(r, "", ownerFQDN); err != nil {
+					return err
+				} else if ok {
+					allowed = true
+				}
+			}
+		}
+		if !allowed {
+			for _, b := range rec.Data.Bindings {
+				if ok, err := r.caller.CanReadCertificateScope(r, b, dns.Name{}); err != nil {
+					return err
+				} else if ok {
+					allowed = true
+					break
+				}
+			}
+		}
+		if !allowed {
+			return auth.ErrForbidden
+		}
+	}
 	if !r.identity.HasRules {
 		hasAcctRules, err := r.caller.HasRecordRules(r, zone)
 		if err != nil {

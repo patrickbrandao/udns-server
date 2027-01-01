@@ -1062,3 +1062,215 @@ func TestTask168HTTPReviewFixes(t *testing.T) {
 	x.do(call{method: http.MethodGet, path: "/zones/example.com/certificate/history", session: admin}).want(200, "")
 	x.do(call{method: http.MethodGet, path: "/zones/example.com/certificate/history/1", session: admin}).want(200, "")
 }
+
+func TestAPIZoneCertsFrontCRemediation(t *testing.T) {
+	x := newTester(t)
+	attachTestZoneCertCoordinator(t, x)
+	admin := x.signedIn("admin", true, false)
+
+	// [Alto #1] Tenant max_zone_certificates=2: deactivate + create new + attempt reactivation MUST fail quota_exceeded!
+	x.addTenant(auth.TenantInput{
+		Slug:   "quota-co",
+		Name:   "Quota Co",
+		Quotas: auth.TenantQuotas{MaxZones: 10, MaxZoneCertificates: 2},
+	})
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones",
+		session: admin,
+		body: object{
+			"names":       []string{"quota.example"},
+			"nameservers": []string{"ns1.example.net."},
+			"contact":     "hostmaster.example.net.",
+			"tenant_id":   "quota-co",
+		},
+	}).want(201, "")
+	// 1) Enable default cert (1/2 active) + create mail.quota.example (2/2 active).
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/quota.example/certificate/config",
+		session: admin,
+		body:    object{"enabled": true, "dns01_enabled": true},
+	}).want(200, "")
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/quota.example/certificates",
+		session: admin,
+		body:    object{"record_name": "mail.quota.example", "mode": "acme", "enabled": true},
+	}).want(201, "")
+	// 2) Deactivate mail.quota.example (now 1/2 active) and create web.quota.example (now 2/2 active).
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/quota.example/certificates/mail.quota.example",
+		session: admin,
+		body:    object{"enabled": false},
+	}).want(200, "")
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/quota.example/certificates",
+		session: admin,
+		body:    object{"record_name": "web.quota.example", "mode": "acme", "enabled": true},
+	}).want(201, "")
+	// 3) Attempting to reactivate mail.quota.example via PUT /certificates/{id} -> 409 quota_exceeded!
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/quota.example/certificates/mail.quota.example",
+		session: admin,
+		body:    object{"enabled": true},
+	}).want(409, "quota_exceeded")
+	// 4) Attempting to reactivate mail.quota.example via PUT /rrsets/mail/A auto_certificate=true -> 409 quota_exceeded, zero DNS side effect!
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/quota.example/rrsets/mail/A",
+		session: admin,
+		header:  http.Header{"If-None-Match": {"*"}},
+		body:    object{"ttl": 300, "records": []string{"192.0.2.55"}, "auto_certificate": true},
+	}).want(409, "quota_exceeded")
+	x.do(call{method: http.MethodGet, path: "/zones/quota.example/rrsets/mail/A", session: admin}).want(404, "not_found")
+	// 5) Attempting to reactivate via batch auto_certificate=true -> 409 quota_exceeded!
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/quota.example/batches",
+		session: admin,
+		body: object{
+			"changes": []object{{
+				"op":               "put",
+				"name":             "mail",
+				"type":             "A",
+				"version":          nil,
+				"ttl":              300,
+				"records":          []string{"192.0.2.55"},
+				"auto_certificate": true,
+			}},
+		},
+	}).want(409, "quota_exceeded")
+	// 6) Attempting to activate via manual upload -> 409 quota_exceeded!
+	mCert, mKey := makeSelfSignedCertPair(t, []string{"mail.quota.example"})
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/quota.example/certificates/mail.quota.example/upload",
+		session: admin,
+		body:    object{"cert_pem": mCert, "private_key_pem": mKey},
+	}).want(409, "quota_exceeded")
+
+	// [Médio #4] Eliminate 403-vs-404 cert_id existence oracle across get, files, history, and bundle!
+	x.addZone("example.com")
+	x.put("example.com", "mail", "A", "192.0.2.10")
+	x.put("example.com", "secret", "A", "192.0.2.11")
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/example.com/certificate/config",
+		session: admin,
+		body:    object{"enabled": true, "dns01_enabled": true},
+	}).want(200, "")
+	x.do(call{method: http.MethodPost, path: "/zones/example.com/certificate/renew", session: admin}).want(200, "")
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/example.com/certificates",
+		session: admin,
+		body:    object{"record_name": "mail.example.com", "mode": "acme", "enabled": true},
+	}).want(201, "")
+	x.do(call{method: http.MethodPost, path: "/zones/example.com/certificates/mail.example.com/renew", session: admin}).want(200, "")
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/example.com/certificates",
+		session: admin,
+		body:    object{"record_name": "secret.example.com", "mode": "acme", "enabled": true},
+	}).want(201, "")
+	x.do(call{method: http.MethodPost, path: "/zones/example.com/certificates/secret.example.com/renew", session: admin}).want(200, "")
+
+	viewer := x.signedIn("viewer-oracle", false, false)
+	x.permit("viewer-oracle", "example.com", auth.Viewer)
+
+	// Viewer without download permission gets IDENTICAL 403 for existing vs nonexistent cert_id on privkey.pem & bundle!
+	for _, suffix := range []string{"/files/privkey.pem", "/bundle"} {
+		existingResp := x.do(call{method: http.MethodGet, path: "/zones/example.com/certificates/secret.example.com" + suffix, session: viewer}).want(403, "forbidden")
+		missingResp := x.do(call{method: http.MethodGet, path: "/zones/example.com/certificates/nonexistent.example.com" + suffix, session: viewer}).want(403, "forbidden")
+		if existingResp.status != missingResp.status || existingResp.code() != missingResp.code() {
+			t.Fatalf("viewer oracle on %s: existing=%d/%s vs missing=%d/%s", suffix, existingResp.status, existingResp.code(), missingResp.status, missingResp.code())
+		}
+	}
+
+	// Token restricted by Scope.Certificates=["mail.example.com"] gets IDENTICAL 403 for existing vs nonexistent out-of-scope cert_id across all read/download endpoints!
+	_, scopedTok := x.addToken(admin, auth.NewToken{
+		Name: "scoped-mail-only",
+		Scope: auth.Scope{
+			Role:                     auth.Viewer,
+			Zones:                    []dns.Name{mustName("example.com")},
+			DownloadZoneCertificates: true,
+			Certificates:             []string{"mail.example.com"},
+		},
+	})
+	for _, suffix := range []string{"", "/files/cert.pem", "/files/privkey.pem", "/bundle", "/history"} {
+		existingResp := x.do(call{method: http.MethodGet, path: "/zones/example.com/certificates/secret.example.com" + suffix, token: scopedTok}).want(403, "forbidden")
+		missingResp := x.do(call{method: http.MethodGet, path: "/zones/example.com/certificates/nonexistent.example.com" + suffix, token: scopedTok}).want(403, "forbidden")
+		if existingResp.status != missingResp.status || existingResp.code() != missingResp.code() {
+			t.Fatalf("cert-scoped token oracle on %s: existing=%d/%s vs missing=%d/%s", suffix, existingResp.status, existingResp.code(), missingResp.status, missingResp.code())
+		}
+	}
+
+	// [Baixo #6] Scope.Certificates enforced in canReadZoneManagedKey (list & get zone managed keys)!
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/example.com/keys",
+		session: admin,
+		body:    object{"key_id": "mail-owned-key", "algorithm": "ecdsa-p256", "owner_record": "mail.example.com"},
+	}).want(201, "")
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/example.com/keys",
+		session: admin,
+		body:    object{"key_id": "secret-owned-key", "algorithm": "ecdsa-p256", "owner_record": "secret.example.com"},
+	}).want(201, "")
+	keyListResp := x.do(call{method: http.MethodGet, path: "/zones/example.com/keys", token: scopedTok}).want(200, "")
+	if !strings.Contains(string(keyListResp.raw), "mail-owned-key") {
+		t.Fatalf("expected mail-owned-key visible to mail.example.com token: %s", keyListResp.raw)
+	}
+	if strings.Contains(string(keyListResp.raw), "secret-owned-key") || strings.Contains(string(keyListResp.raw), `"key_id":"default"`) {
+		t.Fatalf("Scope.Certificates leaked unauthorized managed keys: %s", keyListResp.raw)
+	}
+	x.do(call{method: http.MethodGet, path: "/zones/example.com/keys/mail-owned-key", token: scopedTok}).want(200, "")
+	x.do(call{method: http.MethodGet, path: "/zones/example.com/keys/default", token: scopedTok}).want(403, "forbidden")
+	x.do(call{method: http.MethodGet, path: "/zones/example.com/keys/secret-owned-key", token: scopedTok}).want(403, "forbidden")
+
+	// [Baixo #9] Batch op="delete" with auto_certificate=true is rejected with 422 invalid_request!
+	vA := x.put("example.com", "delme", "A", "192.0.2.77")
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/example.com/batches",
+		session: admin,
+		body: object{
+			"changes": []object{{
+				"op":               "delete",
+				"name":             "delme",
+				"type":             "A",
+				"version":          vA.String(),
+				"auto_certificate": true,
+			}},
+		},
+	}).want(422, "invalid_request")
+
+	// [Baixo #9] POST /zones with auto_certificate=true does NOT auto-enable when zone_certificates.enabled=false!
+	prevCfgFn := x.ZoneCertConfig
+	x.ZoneCertConfig = func() config.ZoneCertificatesConfig {
+		c := prevCfgFn()
+		c.Enabled = false
+		return c
+	}
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones",
+		session: admin,
+		body: object{
+			"names":            []string{"disabled-zc.example"},
+			"nameservers":      []string{"ns1.example.net."},
+			"contact":          "hostmaster.example.net.",
+			"auto_certificate": true,
+		},
+	}).want(201, "")
+	disCert := x.do(call{method: http.MethodGet, path: "/zones/disabled-zc.example/certificate", session: admin}).want(200, "")
+	if en, _ := disCert.body["enabled"].(bool); en {
+		t.Fatalf("expected zone cert to remain disabled when zone_certificates.enabled=false, got: %s", disCert.raw)
+	}
+	x.ZoneCertConfig = prevCfgFn
+}

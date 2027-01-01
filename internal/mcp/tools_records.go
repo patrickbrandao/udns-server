@@ -741,6 +741,11 @@ func readSet(f *form, id store.SetID, view string, zone dns.Name) (store.Value, 
 
 func readSetMeta(f *form, id store.SetID, view string, zone dns.Name, texts []string, deleteOnly bool) *store.RRsetMetaPatch {
 	if deleteOnly {
+		if _, present := f.fields["auto_certificate"]; present {
+			f.known["auto_certificate"] = true
+			_ = f.optionalBool("auto_certificate")
+			f.fail("auto_certificate", "Is not supported on delete operations.")
+		}
 		if syncPtr := f.optionalBool("sync_ptr"); syncPtr != nil && *syncPtr {
 			if view != "" {
 				f.fail("sync_ptr", "Is not supported in named views.")
@@ -863,11 +868,13 @@ func readSetMeta(f *form, id store.SetID, view string, zone dns.Name, texts []st
 		patch.SetOverrideGroups = true
 		patch.OverrideGroups = *b
 	}
-	if b := f.optionalBool("auto_certificate"); b != nil {
+	if f.has("auto_certificate") {
 		hasAny = true
 		patch.SetAutoCertificate = true
-		patch.AutoCertificate = *b
-		if view != "" && *b {
+		if b := f.optionalBool("auto_certificate"); b != nil {
+			patch.AutoCertificate = *b
+		}
+		if view != "" {
 			f.fail("auto_certificate", "Is only supported in the default view.")
 		} else if patch.AutoCertificate && id.Type != 0 {
 			switch id.Type {
@@ -883,9 +890,14 @@ func readSetMeta(f *form, id store.SetID, view string, zone dns.Name, texts []st
 		if f.fields["certificate_key_id"].Kind() == 'n' {
 			patch.CertificateKeyID = ""
 		} else {
-			patch.CertificateKeyID = strings.TrimSpace(f.text("certificate_key_id", 128))
+			before := len(f.findings)
+			kid := strings.TrimSpace(f.text("certificate_key_id", 128))
+			if len(f.findings) == before && kid != "" && !store.ValidManagedKeyID(kid) {
+				f.fail("certificate_key_id", "Must be a valid managed key identifier.")
+			}
+			patch.CertificateKeyID = kid
 		}
-		if view != "" && patch.CertificateKeyID != "" {
+		if view != "" {
 			f.fail("certificate_key_id", "Is only supported in the default view.")
 		}
 	}
@@ -895,9 +907,14 @@ func readSetMeta(f *form, id store.SetID, view string, zone dns.Name, texts []st
 		if f.fields["certificate_profile"].Kind() == 'n' {
 			patch.CertificateProfile = ""
 		} else {
-			patch.CertificateProfile = strings.TrimSpace(f.text("certificate_profile", 64))
+			before := len(f.findings)
+			prof := strings.TrimSpace(f.text("certificate_profile", 64))
+			if len(f.findings) == before && prof != "" && !store.ValidZoneCertProfileName(prof) {
+				f.fail("certificate_profile", "Must be a valid ACME profile name.")
+			}
+			patch.CertificateProfile = prof
 		}
-		if view != "" && patch.CertificateProfile != "" {
+		if view != "" {
 			f.fail("certificate_profile", "Is only supported in the default view.")
 		}
 	}
@@ -909,7 +926,7 @@ func readSetMeta(f *form, id store.SetID, view string, zone dns.Name, texts []st
 		} else {
 			patch.CertificateExtraSANs = f.texts("certificate_extra_sans", 100)
 		}
-		if view != "" && len(patch.CertificateExtraSANs) > 0 {
+		if view != "" {
 			f.fail("certificate_extra_sans", "Is only supported in the default view.")
 		}
 	}
@@ -1080,11 +1097,6 @@ func (s *Server) toolApplyChanges(r *request, args jsontext.Value) (any, error) 
 			return nil, err
 		}
 	}
-	if rawView == "" {
-		if err := s.prevalidateRRsetAutoCertificates(r, zone, rawView, items); err != nil {
-			return nil, err
-		}
-	}
 
 	plain := make([]store.EditItem, len(items))
 	for i, item := range items {
@@ -1092,6 +1104,11 @@ func (s *Server) toolApplyChanges(r *request, args jsontext.Value) (any, error) 
 			return nil, err
 		}
 		plain[i] = item.EditItem
+	}
+	if rawView == "" {
+		if err := s.prevalidateRRsetAutoCertificates(r, zone, rawView, items); err != nil {
+			return nil, err
+		}
 	}
 
 	baseEdit := r.caller.Edit(plain...)

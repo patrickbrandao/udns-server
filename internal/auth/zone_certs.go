@@ -589,6 +589,12 @@ func (g *grant) canDownloadRecordCertificate(zone, recordFQDN dns.Name, certID s
 	}
 	// API / MCP token self-service download
 	tokHasSpecial := tokenHasDownloadZoneCerts(g.scope)
+	if len(g.scope.Views) > 0 && !tokHasSpecial {
+		return ErrForbidden
+	}
+	if len(g.scope.Capabilities) > 0 && !tokHasSpecial {
+		return ErrForbidden
+	}
 	if g.policy.ZoneCertRequireSpecialCapability {
 		if !tokHasSpecial {
 			return ErrForbidden
@@ -793,11 +799,11 @@ func scopeAllowsRecordCert(s Scope, certID string, recordFQDN dns.Name) bool {
 	if len(s.Certificates) == 0 {
 		return true
 	}
-	if certID != "" && scopeAllowsCert(s, certID) {
-		return true
+	if !recordFQDN.IsRoot() {
+		return scopeAllowsCert(s, recordFQDN.Lower().String())
 	}
-	if !recordFQDN.IsRoot() && scopeAllowsCert(s, recordFQDN.Lower().String()) {
-		return true
+	if certID != "" {
+		return scopeAllowsCert(s, certID)
 	}
 	return false
 }
@@ -880,8 +886,10 @@ func (m *Manager) checkScopeDownloadZoneCertificates(all *grant, s Scope) error 
 	// Specific s.Zones: each zone must either grant zone-level download_certificates
 	// or have explicit self-service record certificates in normCerts.
 	var selfServiceZones []dns.Name
+	hasZoneLevelZone := false
 	for _, z := range s.Zones {
 		if len(s.Rules) == 0 && accountHasZoneLevelDownloadCert(all, z) {
+			hasZoneLevelZone = true
 			continue
 		}
 		selfServiceZones = append(selfServiceZones, z.Lower())
@@ -897,9 +905,16 @@ func (m *Manager) checkScopeDownloadZoneCertificates(all *grant, s Scope) error 
 	// AND every selfServiceZone must have at least one eligible cert.
 	coveredSelfZone := make(map[dns.Name]bool, len(selfServiceZones))
 	for _, cid := range normCerts {
+		if cid == store.DefaultZoneCertID {
+			if hasZoneLevelZone {
+				continue
+			}
+			// "default" cannot be granted via self-service on zones that lack zone-level download_certificates.
+			return field("download_zone_certificates", ErrCapabilityAbove)
+		}
 		fqdn, err := dns.ParseName(cid)
 		if err != nil || fqdn.IsRoot() {
-			// A non-FQDN slug like "default" cannot be granted via self-service on a zone
+			// A non-FQDN slug cannot be granted via self-service on a zone
 			// that lacks zone-level download_certificates.
 			return field("download_zone_certificates", ErrCapabilityAbove)
 		}

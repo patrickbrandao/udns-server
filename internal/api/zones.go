@@ -650,7 +650,7 @@ func (a *API) createZones(r *request) (reply, error) {
 		zcCfg := a.zoneCertConfig()
 		enableDefault := zcCfg.Enabled && zcCfg.DefaultEnabled
 		if autoCert != nil {
-			enableDefault = *autoCert
+			enableDefault = zcCfg.Enabled && *autoCert
 		}
 		if enableDefault {
 			a.autoEnableDefaultZoneCerts(r, names)

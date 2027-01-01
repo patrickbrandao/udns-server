@@ -224,7 +224,8 @@ without restarting the server (see [Command line](cli.md#serve)):
 | `sync.group_secret`, `sync.group_secret_previous` | applied at once when synchronization is already running (see [Synchronization](sync.md#rotating-the-group-secret-without-downtime)); enabling or disabling synchronization requires a restart |
 
 Changes to any other key — including `dot.listen`, `doq.listen`, `doh.enabled`, `doh.http3`, `http.unix_socket`,
-`api.max_all_items`, `mcp.key_management`, `dnssec.*` and `transfer.max_xfr_expand` —
+`api.max_all_items`, `mcp.key_management`, `mcp.zone_certificates_private_key`, `keys.*`, `zone_certificates.*`,
+`retention.certificates`, `dnssec.*` and `transfer.max_xfr_expand` —
 are logged by name as needing a restart. If the new configuration is invalid, the server logs the reason and keeps the
 running configuration.
 
@@ -291,8 +292,9 @@ Defaults marked "image" apply in the Docker image.
 | `zone_certificates.require_quorum` | `UDNS_ZONE_CERTIFICATES_REQUIRE_QUORUM` | `true` | require cluster quorum before issuing or renewing automatic certificates in multi-node groups |
 | `zone_certificates.delegation_check.mode` | `UDNS_ZONE_CERTIFICATES_DELEGATION_CHECK_MODE` | `iterative` | pre-issuance DNS delegation check mode: `iterative` (built-in root-to-zone resolver), `resolvers` (configured resolvers), or `disabled` |
 | `zone_certificates.delegation_check.resolvers` | `UDNS_ZONE_CERTIFICATES_DELEGATION_CHECK_RESOLVERS` | empty | recursive DNS resolver `ip[:port]` addresses used when `delegation_check.mode: resolvers` |
+| `zone_certificates.delegation_check.root_hints_file` | `UDNS_ZONE_CERTIFICATES_DELEGATION_CHECK_ROOT_HINTS_FILE` | empty (embedded IANA roots) | optional BIND root hints file overriding the built-in IANA root servers when `delegation_check.mode: iterative` |
 | `zone_certificates.delegation_check.timeout` | `UDNS_ZONE_CERTIFICATES_DELEGATION_CHECK_TIMEOUT` | `10s` | timeout for each delegation probe |
-| `zone_certificates.profiles.<name>.*` | — | built-in presets | ACME provider profile settings (`directory`, `email`, `accept_terms`, `acme_profile`, `preferred_chain`, `challenge_type`, `caa_identities`, `account_key_algorithm`, `default_key_algorithm`, `pqc_leaf_supported`, `auto_rotate_on_ca_reject`, `ari_enabled`, `eab_kid`, `eab_hmac_key` / `eab_hmac_key_file`) |
+| `zone_certificates.profiles.<name>.*` | — | built-in `letsencrypt` default | ACME provider profile settings (`directory`, `email`, `accept_terms`, `acme_profile`, `preferred_chain`, `challenge_type`, `caa_identities`, `account_key_algorithm`, `default_key_algorithm`, `pqc_leaf_supported`, `auto_rotate_on_ca_reject`, `ari_enabled`, `eab_kid`, `eab_hmac_key` / `eab_hmac_key_file`, `ca_bundle_file`, `delegation_check.{mode,resolvers,root_hints_file,timeout}`) |
 | `transfer.max_concurrent` | `UDNS_TRANSFER_MAX_CONCURRENT` | `16` | maximum simultaneous inbound/outbound zone transfers and forwarded updates |
 | `transfer.timeout` | `UDNS_TRANSFER_TIMEOUT` | `30s` | timeout for a single zone transfer exchange |
 | `transfer.max_zone_size` | `UDNS_TRANSFER_MAX_ZONE_SIZE` | `64MB` | maximum size accepted during an inbound Secondary zone transfer, capping received wire bytes, uncompressed record bytes during transfer, cumulative IXFR state, and the resulting in-memory zone footprint |

@@ -870,9 +870,9 @@ func TestKeyPolicyAndZoneCertAuthorizationMatrix(t *testing.T) {
 		wantError(t, edPlainSess.CanDownloadRecordCertificate(ctx, zoneA, n, n.Lower().String(), true), ErrForbidden)
 	}
 
-	// Médio #5: view-restricted tokens (len(Views) > 0) without download_zone_certificates
-	// MUST NOT download zone "default" cert or use the zone-level shortcut in canDownloadRecordCertificate,
-	// while keeping permission when download_zone_certificates: true + @default access.
+	// Médio #5 (task 162) + Front C Médio #2 (task 175): view-restricted tokens (len(Views) > 0)
+	// without download_zone_certificates MUST NOT download zone "default" cert OR per-record
+	// self-service certs, while keeping permission when download_zone_certificates: true + @default access.
 	zaViewNoDLTok, _, _ := x.token("zadmin", NewToken{
 		Name:  "za-view-nodl",
 		Scope: Scope{Role: ZoneAdmin, Zones: []dns.Name{zoneA}, Views: map[dns.Name][]string{zoneA: {DefaultViewKey}}},
@@ -884,7 +884,7 @@ func TestKeyPolicyAndZoneCertAuthorizationMatrix(t *testing.T) {
 	wantError(t, zaViewNoDLTok.CanManageZoneCertificate(ctx, zoneA), ErrForbidden)
 	wantError(t, zaViewNoDLTok.CanDownloadZoneCertificate(ctx, zoneA, "default"), ErrForbidden)
 	wantError(t, zaViewNoDLTok.CanDownloadRecordCertificate(ctx, zoneA, mailFQDN, "mail.a.example", false), ErrForbidden)
-	wantError(t, zaViewNoDLTok.CanDownloadRecordCertificate(ctx, zoneA, mailFQDN, "mail.a.example", true), nil)
+	wantError(t, zaViewNoDLTok.CanDownloadRecordCertificate(ctx, zoneA, mailFQDN, "mail.a.example", true), ErrForbidden)
 	wantError(t, zaViewWithDLTok.CanDownloadZoneCertificate(ctx, zoneA, "default"), nil)
 	wantError(t, zaViewWithDLTok.CanDownloadRecordCertificate(ctx, zoneA, mailFQDN, "mail.a.example", false), nil)
 
@@ -1057,4 +1057,114 @@ func TestKeyPolicyManagerOptionsAndNilCallers(t *testing.T) {
 	wantError(t, m.CanDownloadGlobalManagedKey(ctx, nil), ErrUnauthenticated)
 	wantError(t, m.CanManageKeys020(ctx, nil), ErrUnauthenticated)
 	wantError(t, m.CanExportPrivateKeys020(ctx, nil), ErrUnauthenticated)
+}
+
+func TestFrontCZoneCertSelfServiceGatesScopeAndMixedZones(t *testing.T) {
+	x := newTester(t)
+	x.addZone(zoneA, zoneB)
+	x.addAccount("admin", true)
+	x.addAccount("mixed", false)
+	x.addAccount("ed-only", false)
+	ctx := t.Context()
+	admin := x.caller(x.login("admin"))
+
+	// mixed: zone_admin on zoneA (zone-level download_certificates), editor with record_rules on zoneB.
+	must[Permission](t)(x.SetZonePermission(ctx, admin, "mixed", zoneA, PermissionInput{Role: ZoneAdmin}, store.Version{}))
+	must[Permission](t)(x.SetZonePermission(ctx, admin, "mixed", zoneB, PermissionInput{
+		Role:        Editor,
+		RecordRules: []Rule{{Pattern: "mail.b.example", Types: []dns.Type{dns.TypeA}}},
+	}, store.Version{}))
+	// ed-only: plain editor on zoneA with named view + capabilities.
+	must[Permission](t)(x.SetZonePermission(ctx, admin, "ed-only", zoneA, PermissionInput{
+		Role:         Editor,
+		Capabilities: &ZoneCapabilities{ManageTSIG: true},
+	}, store.Version{}))
+
+	mailA := mustName("mail.a.example.")
+	mailB := mustName("mail.b.example.")
+
+	// [Médio #2] Token with role=editor + capabilities=[manage_tsig] (without download_certificates/download_zone_certificates)
+	// must be refused for self-service per-record certificate download!
+	edCapsTok, _, _ := x.token("ed-only", NewToken{
+		Name: "ed-caps-tsig",
+		Scope: Scope{
+			Role:         Editor,
+			Zones:        []dns.Name{zoneA},
+			Capabilities: []string{"manage_tsig"},
+		},
+	})
+	wantError(t, edCapsTok.CanDownloadRecordCertificate(ctx, zoneA, mailA, "mail.a.example", true), ErrForbidden)
+
+	// Token with role=editor + explicit views (without download_zone_certificates) must also be refused!
+	edViewsTok, _, _ := x.token("ed-only", NewToken{
+		Name: "ed-views-only",
+		Scope: Scope{
+			Role:  Editor,
+			Zones: []dns.Name{zoneA},
+			Views: map[dns.Name][]string{zoneA: {DefaultViewKey}},
+		},
+	})
+	wantError(t, edViewsTok.CanDownloadRecordCertificate(ctx, zoneA, mailA, "mail.a.example", true), ErrForbidden)
+
+	// With download_zone_certificates=true + Certificates allowlist, both views and capabilities tokens succeed for the allowed record!
+	edViewsDLTok, _, _ := x.token("ed-only", NewToken{
+		Name: "ed-views-dl",
+		Scope: Scope{
+			Role:                     Editor,
+			Zones:                    []dns.Name{zoneA},
+			Views:                    map[dns.Name][]string{zoneA: {DefaultViewKey}},
+			DownloadZoneCertificates: true,
+			Certificates:             []string{"mail.a.example"},
+		},
+	})
+	wantError(t, edViewsDLTok.CanDownloadRecordCertificate(ctx, zoneA, mailA, "mail.a.example", true), nil)
+
+	// [Médio #5] scopeAllowsRecordCert must strictly match recordFQDN when valid non-root (ignoring divergent certID).
+	if ok, err := edViewsDLTok.CanReadCertificateScope(ctx, "mail.a.example", mustName("other.a.example.")); err != nil || ok {
+		t.Fatalf("CanReadCertificateScope with divergent certID/recordFQDN = (%v, %v), want (false, nil)", ok, err)
+	}
+	wantError(t, edViewsDLTok.CanDownloadRecordCertificate(ctx, zoneA, mustName("other.a.example."), "mail.a.example", true), ErrForbidden)
+	// When recordFQDN is root (zone-level cert), certID is checked normally.
+	if ok, err := edViewsDLTok.CanReadCertificateScope(ctx, "mail.a.example", dns.Name{}); err != nil || !ok {
+		t.Fatalf("CanReadCertificateScope with root recordFQDN = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	// [Baixo #8] Mixed zones (zoneA zone-level download + zoneB self-service) accept certificates: ["default", "mail.b.example"]!
+	mixedSess := x.caller(x.login("mixed"))
+	mixedTok, _, _ := x.token("mixed", NewToken{
+		Name: "mixed-default-and-self",
+		Scope: Scope{
+			Role:                     Viewer,
+			Zones:                    []dns.Name{zoneA, zoneB},
+			DownloadZoneCertificates: true,
+			Certificates:             []string{store.DefaultZoneCertID, "mail.b.example"},
+		},
+	})
+	wantError(t, mixedTok.CanDownloadZoneCertificate(ctx, zoneA, store.DefaultZoneCertID), nil)
+	wantError(t, mixedTok.CanDownloadRecordCertificate(ctx, zoneB, mailB, "mail.b.example", true), nil)
+	wantError(t, mixedTok.CanDownloadZoneCertificate(ctx, zoneB, store.DefaultZoneCertID), ErrForbidden)
+
+	// Mixed zones with ONLY ["default"] still fail because zoneB has no covered self-service cert.
+	_, _, err := x.CreateToken(ctx, mixedSess, NewToken{
+		Name: "mixed-default-only",
+		Scope: Scope{
+			Role:                     Viewer,
+			Zones:                    []dns.Name{zoneA, zoneB},
+			DownloadZoneCertificates: true,
+			Certificates:             []string{store.DefaultZoneCertID},
+		},
+	})
+	wantField(t, err, "download_zone_certificates", ErrCapabilityAbove)
+
+	// Self-service-only zone (zoneB alone) with ["default", "mail.b.example"] still fails because no zone grants zone-level download.
+	_, _, err = x.CreateToken(ctx, mixedSess, NewToken{
+		Name: "self-only-with-default",
+		Scope: Scope{
+			Role:                     Viewer,
+			Zones:                    []dns.Name{zoneB},
+			DownloadZoneCertificates: true,
+			Certificates:             []string{store.DefaultZoneCertID, "mail.b.example"},
+		},
+	})
+	wantField(t, err, "download_zone_certificates", ErrCapabilityAbove)
 }

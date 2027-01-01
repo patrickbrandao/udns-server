@@ -27,6 +27,7 @@ const (
 	certPullHTTPTimeout = 30 * time.Second
 	certPullMaxBody     = 8 << 20 // 8 MiB
 	certETagFilename    = ".udns-etag"
+	maxTokenFileBytes   = 4096
 )
 
 type certLocalRequest struct {
@@ -341,13 +342,12 @@ func runCertPull(sys *system, args []string) int {
 			code, _ := fs.fail(sys, programName+" cert pull: specify only one of --token or --token-file\n")
 			return code
 		}
-		rawTok, rerr := os.ReadFile(*tokenFileFlag)
+		tok, rerr := readCertPullTokenFile(*tokenFileFlag, sys.stderr)
 		if rerr != nil {
 			printf(sys.stderr, "%s cert pull: read --token-file: %v\n", programName, rerr)
 			return exitFailure
 		}
-		tokenVal = strings.TrimSpace(string(rawTok))
-		clear(rawTok)
+		tokenVal = tok
 	}
 	if tokenVal == "" {
 		if env, ok := sys.lookupEnv("UDNS_API_TOKEN"); ok {
@@ -426,6 +426,37 @@ func runCertPull(sys *system, args []string) int {
 		case <-timer.C:
 		}
 	}
+}
+
+func readCertPullTokenFile(path string, stderr io.Writer) (string, error) {
+	f, err := os.Open(path) //nolint:gosec // G304: explicit user CLI --token-file path
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", errors.New("must be a regular file")
+	}
+	if info.Size() > maxTokenFileBytes {
+		return "", fmt.Errorf("exceeds maximum size of %d bytes", maxTokenFileBytes)
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 && stderr != nil {
+		printf(stderr, "%s cert pull: warning: --token-file %q has overly permissive mode %04o; recommend 0600\n", programName, path, perm)
+	}
+	rawTok, err := io.ReadAll(io.LimitReader(f, maxTokenFileBytes+1))
+	defer clear(rawTok)
+	if err != nil {
+		return "", err
+	}
+	if len(rawTok) > maxTokenFileBytes {
+		return "", fmt.Errorf("exceeds maximum size of %d bytes", maxTokenFileBytes)
+	}
+	return strings.TrimSpace(string(rawTok)), nil
 }
 
 func emitCertPullOutput(sys *system, asJSON bool, res certPullResult) {
@@ -676,7 +707,6 @@ func pullCertificateOnce(ctx context.Context, opts certPullOptions) (certPullRes
 		{"chain.pem", chainBytes, 0o644},
 		{"fullchain.pem", fullchainBytes, 0o644},
 		{"SHA256SUMS", []byte(wantSums), 0o644},
-		{certETagFilename, []byte(etag + "\n"), 0o644},
 	}
 	for _, f := range files {
 		if err := writeFileAtomic(filepath.Join(opts.OutDir, f.name), f.data, f.mode); err != nil {
@@ -684,7 +714,7 @@ func pullCertificateOnce(ctx context.Context, opts certPullOptions) (certPullRes
 		}
 	}
 
-	// 4. Only after all files are safely synced and renamed, run --reload-cmd.
+	// 4. Only after all certificate files are safely synced and renamed, run --reload-cmd.
 	reloadRan := false
 	if strings.TrimSpace(opts.ReloadCmd) != "" {
 		cmd := exec.CommandContext(ctx, "sh", "-c", opts.ReloadCmd) //nolint:gosec // G204: user-supplied --reload-cmd for nginx/haproxy reload
@@ -692,6 +722,11 @@ func pullCertificateOnce(ctx context.Context, opts certPullOptions) (certPullRes
 			return certPullResult{}, fmt.Errorf("reload command failed: %w: %s", rerr, strings.TrimSpace(string(out)))
 		}
 		reloadRan = true
+	}
+
+	// 5. Persist .udns-etag only after --reload-cmd succeeds so failed reloads are retried on the next pull.
+	if err := writeFileAtomic(etagPath, []byte(etag+"\n"), 0o644); err != nil {
+		return certPullResult{}, fmt.Errorf("write %s: %w", certETagFilename, err)
 	}
 
 	return certPullResult{

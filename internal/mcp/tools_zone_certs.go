@@ -104,17 +104,29 @@ func (s *Server) isZoneDNS01Enabled(r *request, zone dns.Name) bool {
 
 func (s *Server) maybeAutoEnableZoneCert(r *request, zone dns.Name, explicit *bool) {
 	cfg := s.zoneCertConfig()
-	enable := false
+	if !cfg.Enabled {
+		return
+	}
+	enable := cfg.DefaultEnabled
 	if explicit != nil {
 		enable = *explicit
-	} else if cfg.Enabled && cfg.DefaultEnabled {
-		enable = true
 	}
-	if !enable {
+	if !enable || cert.IsReverseZone(zone) {
+		return
+	}
+	if err := r.caller.CanManageZoneCertificate(r, zone); err != nil {
+		if s.Logger != nil {
+			s.Logger.Warn("skipping auto-enable zone certificate via MCP: caller lacks manage_certificates",
+				ulog.String("zone", nameText(zone)), ulog.Err(err))
+		}
 		return
 	}
 	svc, err := s.zoneCertService()
 	if err != nil {
+		if s.Logger != nil {
+			s.Logger.Warn("failed to initialize zone certificate service via MCP",
+				ulog.String("zone", nameText(zone)), ulog.Err(err))
+		}
 		return
 	}
 	if _, err := svc.ConfigureZoneCertificate(r, zone, cert.ConfigureZoneCertRequest{
@@ -132,16 +144,19 @@ func (s *Server) prevalidateRRsetAutoCertificates(r *request, zone dns.Name, vie
 		return nil
 	}
 	var (
-		checkedZone   bool
-		zoneInfo      store.ZoneInfo
-		isZoneManager bool
-		dns01         bool
-		cfg           config.ZoneCertificatesConfig
-		svc           *cert.ZoneCertService
-		existingCount int
-		tenantLimit   int
-		tenantCount   int
-		newCertIDs    map[string]bool
+		checkedZone       bool
+		zoneInfo          store.ZoneInfo
+		isZoneManager     bool
+		dns01             bool
+		cfg               config.ZoneCertificatesConfig
+		svc               *cert.ZoneCertService
+		loadedZoneCount   bool
+		existingCount     int
+		loadedTenantQuota bool
+		tenantLimit       int
+		tenantCount       int
+		newCertIDs        map[string]bool
+		activatingCertIDs map[string]bool
 	)
 	for _, it := range edits {
 		meta := it.Meta
@@ -244,37 +259,17 @@ func (s *Server) prevalidateRRsetAutoCertificates(r *request, zone dns.Name, vie
 			return mapZoneCertError(err)
 		}
 
-		if errors.Is(gerr, store.ErrNotFound) {
-			if newCertIDs == nil {
+		isNewCert := errors.Is(gerr, store.ErrNotFound)
+		becomesActive := isNewCert || !store.IsActiveZoneCert(existing.Data)
+
+		if isNewCert {
+			if !loadedZoneCount {
+				existingCount, err = s.Store.CountZoneCertificates(r, zone, false)
+				if err != nil {
+					return err
+				}
 				newCertIDs = make(map[string]bool)
-				zCerts, lerr := s.Store.ListZoneCertificates(r, &zone)
-				if lerr != nil {
-					return lerr
-				}
-				existingCount = len(zCerts)
-				if zoneInfo.TenantID != "" {
-					if it, terr := s.Store.Item(r, store.TenantKey(zoneInfo.TenantID)); terr == nil {
-						var payload struct {
-							Quotas struct {
-								MaxZoneCertificates int `json:"max_zone_certificates"`
-							} `json:"quotas"`
-						}
-						if json.Unmarshal(it.Value.Data, &payload) == nil && payload.Quotas.MaxZoneCertificates > 0 {
-							tenantLimit = payload.Quotas.MaxZoneCertificates
-							allCerts, aerr := s.Store.ListZoneCertificates(r, nil)
-							if aerr != nil {
-								return aerr
-							}
-							for _, c := range allCerts {
-								if czi, ok := s.Store.ZoneInfo(store.ZoneKey(c.Zone)); ok && czi.TenantID == zoneInfo.TenantID {
-									if c.Data.Enabled || c.Data.CurrentVersion > 0 {
-										tenantCount++
-									}
-								}
-							}
-						}
-					}
-				}
+				loadedZoneCount = true
 			}
 			if !newCertIDs[certID] {
 				newCertIDs[certID] = true
@@ -285,7 +280,31 @@ func (s *Server) prevalidateRRsetAutoCertificates(r *request, zone dns.Name, vie
 				if existingCount+len(newCertIDs) > maxPerZone {
 					return mapZoneCertError(fmt.Errorf("%w: zone %s already has %d certificates (max %d)", cert.ErrZoneCertLimitExceeded, zone, existingCount, maxPerZone))
 				}
-				if tenantLimit > 0 && tenantCount+len(newCertIDs) > tenantLimit {
+			}
+		}
+
+		if becomesActive && zoneInfo.TenantID != "" {
+			if !loadedTenantQuota {
+				activatingCertIDs = make(map[string]bool)
+				if it, terr := s.Store.Item(r, store.TenantKey(zoneInfo.TenantID)); terr == nil {
+					var payload struct {
+						Quotas struct {
+							MaxZoneCertificates int `json:"max_zone_certificates"`
+						} `json:"quotas"`
+					}
+					if json.Unmarshal(it.Value.Data, &payload) == nil && payload.Quotas.MaxZoneCertificates > 0 {
+						tenantLimit = payload.Quotas.MaxZoneCertificates
+						tenantCount, err = s.Store.CountTenantZoneCertificates(r, zoneInfo.TenantID, true)
+						if err != nil {
+							return err
+						}
+					}
+				}
+				loadedTenantQuota = true
+			}
+			if !activatingCertIDs[certID] {
+				activatingCertIDs[certID] = true
+				if tenantLimit > 0 && tenantCount+len(activatingCertIDs) > tenantLimit {
 					return mapZoneCertError(fmt.Errorf("%w: tenant %q has %d active certificates (max %d)", cert.ErrTenantCertQuotaExceeded, zoneInfo.TenantID, tenantCount, tenantLimit))
 				}
 			}
@@ -979,6 +998,36 @@ func (s *Server) checkSelfServiceKeyBinding(r *request, zone dns.Name, recordNam
 }
 
 func (s *Server) canReadZoneManagedKey(r *request, zone dns.Name, rec store.ManagedKeyRecord) error {
+	if r.identity.HasCertificates {
+		allowed := false
+		if ok, err := r.caller.CanReadCertificateScope(r, rec.KeyID, dns.Name{}); err != nil {
+			return err
+		} else if ok {
+			allowed = true
+		}
+		if !allowed {
+			if ownerFQDN := parseOwnerFQDN(rec.Data.OwnerRecord); !ownerFQDN.IsRoot() {
+				if ok, err := r.caller.CanReadCertificateScope(r, "", ownerFQDN); err != nil {
+					return err
+				} else if ok {
+					allowed = true
+				}
+			}
+		}
+		if !allowed {
+			for _, b := range rec.Data.Bindings {
+				if ok, err := r.caller.CanReadCertificateScope(r, b, dns.Name{}); err != nil {
+					return err
+				} else if ok {
+					allowed = true
+					break
+				}
+			}
+		}
+		if !allowed {
+			return auth.ErrForbidden
+		}
+	}
 	if !r.identity.HasRules {
 		hasAcctRules, err := r.caller.HasRecordRules(r, zone)
 		if err != nil {
@@ -1051,17 +1100,36 @@ func (s *Server) checkTenantCertQuota(r *request, zone dns.Name) error {
 	if !ok || zi.TenantID == "" {
 		return nil
 	}
-	all, err := s.Store.ListZoneCertificates(r, nil)
+	cur, err := s.Store.CountTenantZoneCertificates(r, zi.TenantID, true)
 	if err != nil {
 		return err
 	}
-	cur := 0
-	for _, c := range all {
-		if czi, ok := s.Store.ZoneInfo(store.ZoneKey(c.Zone)); ok && czi.TenantID == zi.TenantID {
-			cur++
+	if err := r.caller.CheckTenantZoneCertificateQuota(r, zone, cur); err != nil {
+		return err
+	}
+	if it, terr := s.Store.Item(r, store.TenantKey(zi.TenantID)); terr == nil {
+		var payload struct {
+			Quotas struct {
+				MaxZoneCertificates int `json:"max_zone_certificates"`
+			} `json:"quotas"`
+		}
+		if json.Unmarshal(it.Value.Data, &payload) == nil && payload.Quotas.MaxZoneCertificates > 0 && cur >= payload.Quotas.MaxZoneCertificates {
+			return mapZoneCertError(fmt.Errorf("%w: tenant %q has %d active certificates (max %d)", cert.ErrTenantCertQuotaExceeded, zi.TenantID, cur, payload.Quotas.MaxZoneCertificates))
 		}
 	}
-	return r.caller.CheckTenantZoneCertificateQuota(r, zone, cur)
+	return nil
+}
+
+func (s *Server) recordMCPDownloadError(artifact string, err error) {
+	if err == nil || s.ZoneCertMetrics == nil {
+		return
+	}
+	p := problemOf(err, false)
+	st := statuses[p.code]
+	if st == 0 {
+		st = http.StatusInternalServerError
+	}
+	s.ZoneCertMetrics.RecordDownload(artifact, st)
 }
 
 // =========================================================================
@@ -1075,6 +1143,9 @@ func (s *Server) toolListZoneCertificates(r *request, args jsontext.Value) (any,
 	}
 	rawZone, hasZone := f.optionalText("zone", maxNameText)
 	statusFilter, _ := f.optionalText("status", 64)
+	if statusFilter != "" && !store.ZoneCertStatus(statusFilter).Valid() {
+		f.fail("status", "Must be a valid certificate status.")
+	}
 	pArgs := readPageArgs(f, defaultPage, maxPage, true)
 	if err := f.done(); err != nil {
 		return nil, err
@@ -1173,6 +1244,9 @@ func (s *Server) toolGetZoneCertificate(r *request, args jsontext.Value) (any, e
 			}
 			return defaultDisabledZoneCertView(zone, s.zoneCertConfig()), nil
 		}
+		if err := s.checkCanReadCert(r, zone, deriveDeletedCertRecord(zone, certID, nil)); err != nil {
+			return nil, err
+		}
 		return nil, notFound()
 	}
 	if err != nil {
@@ -1227,17 +1301,22 @@ func (s *Server) toolConfigureZoneCertificate(r *request, args jsontext.Value) (
 		if err := s.checkCanManageCert(r, zone, existing); err != nil {
 			return nil, err
 		}
+		if !store.IsActiveZoneCert(existing.Data) {
+			if err := s.checkTenantCertQuota(r, zone); err != nil {
+				return nil, err
+			}
+		}
 		if existing.Data.Scope == store.ZoneCertScopeRecord && dns01Ptr != nil {
 			return nil, invalid("invalid_request", fieldFinding("dns01_enabled", "dns01_enabled can only be set on the default zone certificate."))
 		}
 	case errors.Is(gerr, store.ErrNotFound):
 		if certID != store.DefaultZoneCertID {
+			if err := s.checkCanManageCert(r, zone, deriveDeletedCertRecord(zone, certID, nil)); err != nil {
+				return nil, err
+			}
 			return nil, notFound()
 		}
 		if err := r.caller.CanManageZoneCertificate(r, zone); err != nil {
-			return nil, err
-		}
-		if err := s.checkTenantCertQuota(r, zone); err != nil {
 			return nil, err
 		}
 	default:
@@ -1262,6 +1341,11 @@ func (s *Server) toolConfigureZoneCertificate(r *request, args jsontext.Value) (
 		enabled = *enabledPtr
 	} else if gerr == nil {
 		enabled = existing.Data.Enabled
+	}
+	if enabled && (errors.Is(gerr, store.ErrNotFound) || !store.IsActiveZoneCert(existing.Data)) {
+		if err := s.checkTenantCertQuota(r, zone); err != nil {
+			return nil, err
+		}
 	}
 	keyIsGlobal := keyIsGlobalPtr != nil && *keyIsGlobalPtr
 	var restrictOwner string
@@ -1436,6 +1520,12 @@ func (s *Server) toolRenewZoneCertificate(r *request, args jsontext.Value) (any,
 	}
 	certID = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(certID), "."))
 	rec, err := s.Store.GetZoneCertificate(r, zone, certID)
+	if errors.Is(err, store.ErrNotFound) {
+		if cerr := s.checkCanManageCert(r, zone, deriveDeletedCertRecord(zone, certID, nil)); cerr != nil {
+			return nil, cerr
+		}
+		return nil, notFound()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1484,6 +1574,12 @@ func (s *Server) toolRevokeZoneCertificate(r *request, args jsontext.Value) (any
 	}
 	certID = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(certID), "."))
 	rec, err := s.Store.GetZoneCertificate(r, zone, certID)
+	if errors.Is(err, store.ErrNotFound) {
+		if cerr := s.checkCanManageCert(r, zone, deriveDeletedCertRecord(zone, certID, nil)); cerr != nil {
+			return nil, cerr
+		}
+		return nil, notFound()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1558,6 +1654,11 @@ func (s *Server) toolUploadZoneCertificate(r *request, args jsontext.Value) (any
 	case gerr == nil:
 		if err := s.checkCanManageCert(r, zone, existing); err != nil {
 			return nil, err
+		}
+		if !store.IsActiveZoneCert(existing.Data) {
+			if err := s.checkTenantCertQuota(r, zone); err != nil {
+				return nil, err
+			}
 		}
 	case errors.Is(gerr, store.ErrNotFound):
 		if certID == store.DefaultZoneCertID {
@@ -1651,6 +1752,12 @@ func (s *Server) toolDeleteZoneCertificate(r *request, args jsontext.Value) (any
 	}
 	certID = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(certID), "."))
 	rec, err := s.Store.GetZoneCertificate(r, zone, certID)
+	if errors.Is(err, store.ErrNotFound) {
+		if cerr := s.checkCanManageCert(r, zone, deriveDeletedCertRecord(zone, certID, nil)); cerr != nil {
+			return nil, cerr
+		}
+		return nil, notFound()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1676,7 +1783,12 @@ func (s *Server) toolDeleteZoneCertificate(r *request, args jsontext.Value) (any
 	return map[string]any{"deleted": true, "zone": nameText(zone), "cert_id": certID, "keep_history": keepHistory}, nil
 }
 
-func (s *Server) toolDownloadZoneCertificateBundle(r *request, args jsontext.Value) (any, error) {
+func (s *Server) toolDownloadZoneCertificateBundle(r *request, args jsontext.Value) (out any, retErr error) {
+	defer func() {
+		if retErr != nil {
+			s.recordMCPDownloadError("bundle", retErr)
+		}
+	}()
 	if !s.mcpZoneCertPrivateAllowed() {
 		return nil, newProblem("forbidden", "Downloading certificate private keys via MCP is disabled by mcp.zone_certificates_private_key.")
 	}
@@ -1700,6 +1812,12 @@ func (s *Server) toolDownloadZoneCertificateBundle(r *request, args jsontext.Val
 	}
 	certID = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(certID), "."))
 	rec, err := s.Store.GetZoneCertificate(r, zone, certID)
+	if errors.Is(err, store.ErrNotFound) {
+		if cerr := s.checkCanDownloadCert(r, zone, deriveDeletedCertRecord(zone, certID, nil)); cerr != nil {
+			return nil, cerr
+		}
+		return nil, notFound()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1728,7 +1846,7 @@ func (s *Server) toolDownloadZoneCertificateBundle(r *request, args jsontext.Val
 		[]ulog.Field{ulog.String("zone", nameText(zone)), ulog.String("cert_id", certID), ulog.String("format", format)},
 		[]string{"zone=" + nameText(zone), "cert_id=" + certID, "format=" + format},
 	)
-	return json.RawMessage(rawJSON), nil
+	return secretRawJSON(rawJSON), nil
 }
 
 func (s *Server) toolListZoneCertificateHistory(r *request, args jsontext.Value) (any, error) {
@@ -1779,7 +1897,13 @@ func (s *Server) toolListZoneCertificateHistory(r *request, args jsontext.Value)
 	})
 }
 
-func (s *Server) toolGetZoneCertificateVersion(r *request, args jsontext.Value) (any, error) {
+func (s *Server) toolGetZoneCertificateVersion(r *request, args jsontext.Value) (out any, retErr error) {
+	incPriv := false
+	defer func() {
+		if incPriv && retErr != nil {
+			s.recordMCPDownloadError("privkey.pem", retErr)
+		}
+	}()
 	f, err := readForm(args)
 	if err != nil {
 		return nil, err
@@ -1788,7 +1912,7 @@ func (s *Server) toolGetZoneCertificateVersion(r *request, args jsontext.Value) 
 	certID, hasID := f.optionalText("cert_id", 255)
 	verNum := f.integer("version", 1<<30, 0)
 	incPrivPtr := f.optionalBool("include_private")
-	incPriv := incPrivPtr != nil && *incPrivPtr
+	incPriv = incPrivPtr != nil && *incPrivPtr
 	var exportOpts cert.ExportKeyOptions
 	var format string
 	if incPriv {
@@ -1866,9 +1990,7 @@ func (s *Server) toolGetZoneCertificateVersion(r *request, args jsontext.Value) 
 	if incPriv {
 		p := string(bundle.PrivateKeyPEM)
 		detail.PrivateKey = &p
-		if r.w != nil {
-			r.w.Header().Set("Pragma", "no-cache")
-		}
+		r.noCache = true
 		if s.ZoneCertMetrics != nil {
 			s.ZoneCertMetrics.RecordDownload("privkey.pem", http.StatusOK)
 		}
@@ -2338,7 +2460,12 @@ func (s *Server) toolListManagedKeyVersions(r *request, args jsontext.Value) (an
 	})
 }
 
-func (s *Server) toolGetManagedKeyPrivate(r *request, args jsontext.Value) (any, error) {
+func (s *Server) toolGetManagedKeyPrivate(r *request, args jsontext.Value) (out any, retErr error) {
+	defer func() {
+		if retErr != nil {
+			s.recordMCPDownloadError("managed_key", retErr)
+		}
+	}()
 	if !s.mcpZoneCertPrivateAllowed() {
 		return nil, newProblem("forbidden", "Downloading managed private keys via MCP is disabled by mcp.zone_certificates_private_key.")
 	}
@@ -2401,6 +2528,9 @@ func (s *Server) toolGetManagedKeyPrivate(r *request, args jsontext.Value) (any,
 	if exportOpts.PQCFormat != "" {
 		pf := string(exportOpts.PQCFormat)
 		pqcPtr = &pf
+	}
+	if s.ZoneCertMetrics != nil {
+		s.ZoneCertMetrics.RecordDownload("managed_key", http.StatusOK)
 	}
 	s.keySecurityAudit(r, "Managed private key downloaded", "managed_key", "managed_key.download_private", target, "ok",
 		[]ulog.Field{ulog.String("key_id", keyID), ulog.String("format", format)},
@@ -2556,19 +2686,25 @@ func (s *Server) toolRollZoneACMEAccountKey(r *request, args jsontext.Value) (an
 	if err != nil {
 		return nil, err
 	}
-	profile := strings.TrimSpace(f.text("profile", 64))
+	profile := strings.ToLower(strings.TrimSpace(f.text("profile", 64)))
 	alg, _ := f.optionalText("algorithm", 64)
 	if err := f.done(); err != nil {
 		return nil, err
+	}
+	if !store.ValidZoneCertProfileName(profile) {
+		return nil, invalid("invalid_request", fieldFinding("profile", "Must be a valid ACME profile name."))
 	}
 	if err := s.checkWritesStopped(); err != nil {
 		return nil, err
 	}
 	if s.ZoneCerts == nil {
-		return nil, cert.ErrZoneCertDisabled
+		return nil, cert.ErrACMENotConfigured
 	}
 	thumb, err := s.ZoneCerts.RollAccountKey(r, profile, alg)
 	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, cert.ErrNoACMEAccount
+		}
 		return nil, mapZoneCertError(err)
 	}
 	acct, err := s.Store.GetZoneCertAccount(r, profile)

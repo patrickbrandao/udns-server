@@ -26,8 +26,9 @@ Managed keys support generating, importing, rotating, signing PKCS#10 CSRs, and 
 ## Automatic ACME DNS-01 Issuance & Multi-Provider Profiles
 
 Configure `zone_certificates` in `config.yaml` (see [Configuration](configuration.md)) with one or more ACME provider
-profiles (`letsencrypt`, `letsencrypt-staging`, `zerossl`, `google-trust-services`, `buypass`, `sslcom`, or any custom
-ACME v2 endpoint with optional External Account Binding `eab_kid` / `eab_hmac_key`):
+profiles. Only the `letsencrypt` profile is pre-populated by default; operators can add any RFC 8555 ACME v2 provider
+such as `letsencrypt-staging`, `zerossl`, `google-trust-services`, `digicert`, `sectigo`, `sslcom`, `step-ca`, `ejbca`,
+or another private/commercial CA with optional External Account Binding (`eab_kid` / `eab_hmac_key`):
 
 ```yaml
 zone_certificates:
@@ -36,7 +37,7 @@ zone_certificates:
   default_profile: letsencrypt
   default_include_apex: true
   default_include_wildcard: true
-  default_key_algorithm: ecdsa-p384
+  default_key_algorithm: auto # resolves to ecdsa-p384 for classical profiles or ml-dsa-65 for PQC profiles
   default_rotate_on_renew: false
   require_quorum: true
   delegation_check:
@@ -67,7 +68,7 @@ Key operational behaviors:
 - **ACME Renewal Information (ARI, RFC 9773):** renewals automatically honor CA-suggested maintenance/revocation
   windows when supported by the provider, falling back to `renew_before_fraction` (default `1/3` remaining lifetime).
 - **Key reuse by default (`rotate_on_renew: false`):** renewals reuse the bound managed key version by default to
-  preserve HPKP/DANE/TLSA pinning; enable `rotate_on_renew: true` (or call `/rotate` manually) to generate `vN+1` on
+  preserve DANE/TLSA pinning; enable `rotate_on_renew: true` (or call `/rotate` manually) to generate `vN+1` on
   renewal. If a CA rejects key reuse, `auto_rotate_on_ca_reject: true` automatically rotates the key and retries.
 
 ## Manual Certificates & 5-Year History Retention

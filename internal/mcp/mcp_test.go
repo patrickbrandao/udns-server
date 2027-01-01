@@ -359,6 +359,12 @@ func (s *nonBatchAccessStore) GetZoneCertificate(ctx context.Context, zone dns.N
 func (s *nonBatchAccessStore) ListZoneCertificates(ctx context.Context, zone *dns.Name) ([]store.ZoneCertificateRecord, error) {
 	return s.inner.ListZoneCertificates(ctx, zone)
 }
+func (s *nonBatchAccessStore) CountZoneCertificates(ctx context.Context, zone dns.Name, activeOnly bool) (int, error) {
+	return s.inner.CountZoneCertificates(ctx, zone, activeOnly)
+}
+func (s *nonBatchAccessStore) CountTenantZoneCertificates(ctx context.Context, tenantSlug string, activeOnly bool) (int, error) {
+	return s.inner.CountTenantZoneCertificates(ctx, tenantSlug, activeOnly)
+}
 func (s *nonBatchAccessStore) GetZoneCertificateVersion(ctx context.Context, zone dns.Name, certID string, ver uint64) (store.ZoneCertificateVersionRecord, error) {
 	return s.inner.GetZoneCertificateVersion(ctx, zone, certID, ver)
 }
@@ -775,7 +781,7 @@ func TestMCPInternalErrorLogsCauseAndLevelError(t *testing.T) {
 		x.store.setErrors(nil, nil)
 
 		// 4. Response encoding error via encodeToolSuccessResult -> LevelError + internal_error + error cause.
-		res, encErr := encodeToolSuccessResult(make(chan int))
+		res, encErr := encodeToolSuccessResult(make(chan int), false)
 		if !res.IsError || encErr == nil {
 			t.Fatalf("encodeToolSuccessResult(chan) = (isError=%v, err=%v), want (true, non-nil)", res.IsError, encErr)
 		}

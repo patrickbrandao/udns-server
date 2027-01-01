@@ -3,6 +3,7 @@ package mcp
 import (
 	"encoding/json/jsontext"
 	"errors"
+	"net/http"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
 	"github.com/patrickbrandao/udns-server/internal/config"
@@ -2441,6 +2442,13 @@ func (s *Server) execTool(r *request, spec toolSpec, args jsontext.Value) (any, 
 		return nil, newProblem("forbidden", "A token restricted by granular rules cannot perform this operation.")
 	}
 	if spec.zoneCertPrivate && !s.mcpZoneCertPrivateAllowed() {
+		if s.ZoneCertMetrics != nil {
+			artifact := "bundle"
+			if spec.def.Name == "get_managed_key_private" {
+				artifact = "managed_key"
+			}
+			s.ZoneCertMetrics.RecordDownload(artifact, http.StatusForbidden)
+		}
 		return nil, newProblem("forbidden", "Downloading certificate or managed private keys via MCP is disabled by mcp.zone_certificates_private_key.")
 	}
 	if !s.keyToolAllowedByPolicy(r, spec.keyPolicy) {

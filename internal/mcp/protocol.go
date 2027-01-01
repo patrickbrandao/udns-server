@@ -252,6 +252,18 @@ func (s *Server) handleToolsList(r *request, id json.RawMessage, params jsontext
 	return rpcOKReply(id, map[string]any{"tools": tools})
 }
 
+// secretRawJSON wraps pre-serialized JSON containing private key material so handleToolsCall
+// can zero the temporary slice immediately after encoding the JSON-RPC tool response.
+type secretRawJSON []byte
+
+func (s secretRawJSON) MarshalJSON() ([]byte, error) {
+	return s, nil
+}
+
+func (s secretRawJSON) Clear() {
+	clear(s)
+}
+
 func (s *Server) handleToolsCall(r *request, id json.RawMessage, params jsontext.Value) httpReply {
 	if len(params) == 0 || params.Kind() != '{' {
 		return rpcErrReply(http.StatusOK, id, codeInvalidParams, "Invalid params: tools/call requires an object with name.")
@@ -293,14 +305,18 @@ func (s *Server) handleToolsCall(r *request, id json.RawMessage, params jsontext
 		r.setToolProblem(p)
 		return rpcOKReply(id, toolErrorResult(p))
 	}
-	res, err := encodeToolSuccessResult(out)
+	if c, ok := out.(interface{ Clear() }); ok {
+		defer c.Clear()
+	}
+	noCache := spec.noCache || r.noCache
+	res, err := encodeToolSuccessResult(out, noCache)
 	if res.IsError {
 		r.toolErrCode = "internal_error"
 		r.toolErrStatus = http.StatusInternalServerError
 		r.toolErrCause = err
 	}
 	rep := rpcOKReply(id, res)
-	rep.noCache = spec.noCache
+	rep.noCache = noCache
 	return rep
 }
 
@@ -318,14 +334,17 @@ func (r *request) setToolProblem(p *problem) {
 }
 
 func toolSuccessResult(payload any) callToolResult {
-	res, _ := encodeToolSuccessResult(payload)
+	res, _ := encodeToolSuccessResult(payload, false)
 	return res
 }
 
-func encodeToolSuccessResult(payload any) (callToolResult, error) {
+func encodeToolSuccessResult(payload any, noCache bool) (callToolResult, error) {
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return toolErrorResult(newProblem("internal_error", "The server failed to encode the tool response.")), err
+	}
+	if noCache {
+		defer clear(data)
 	}
 	return callToolResult{
 		Content: []textContent{{Type: "text", Text: string(data)}},

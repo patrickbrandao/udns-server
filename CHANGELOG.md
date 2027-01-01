@@ -9,7 +9,37 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Added
 
-- **Add F23 HTTP API, 22 MCP tools (`73` total), `udns-server cert` CLI, `serve` wiring, OpenAPI (`163` operations / `64` problem codes), and documentation (`openapi.yaml`, `internal/api/`, `internal/mcp/`, `cmd/udns-server/`, `test/roles/matrix.go`, `docs/`):**
+- **Add F23 internal iterative DNS delegation resolver and local RFC 8659 CAA evaluator (`internal/dns`, `docs/dns.md`):**
+  implemented zero-dependency iterative root-to-zone delegation verification (with embedded IANA root hints, optional
+  `root_hints_file`, configured recursive `resolvers` mode, anti-loop/bailiwick/TCP-fallback hardening) and strict
+  RFC 8659 local CAA evaluation (exact `issue` / `issuewild` / `validationmethods=dns-01` matching and critical unknown
+  tag rejection) without any external DNS library (`D-0024`) (tasks `154`, `157`).
+- **Add F23 managed-key and zone-certificate storage, P2P `v5 ↔ v4` synchronization, and 5-year retention (`internal/store`, `internal/sync`, `internal/backup`, `docs/storage.md`, `docs/sync.md`):**
+  added `KindManagedKey`, `KindManagedKeyVersion`, `KindZoneCertificate`, `KindZoneCertificateVersion`, and
+  `KindZoneCertAccount` with `master.key`-sealed private material, on-demand SQLite zone/tenant quota counters,
+  `v5` P2P replication backward-compatible with `v4` (`D-0034`, filtering `v5` election peers and avoiding `v4`
+  `WaitPeerReplication` stalls), encrypted backup reference tracking, and `retention.certificates` (default `5y`,
+  range `90d`–`30y`, never purging active versions or key versions referenced by retained certificates) (tasks `155`, `158`, `173`).
+- **Add F23 configuration schema and full classical + Post-Quantum asymmetric cryptography suite (`internal/config`, `internal/cert`, `deploy/examples/config.yaml`, `docs/configuration.md`):**
+  implemented zero-dependency native key generation, PKCS#8 import/export (`seed`/`expanded`/`both` PQC encoding with
+  OpenSSL 3.5+ interop), PKCS#10 CSR signing, and PBES2 encryption covering ML-DSA (FIPS 204 / RFC 9881), SLH-DSA
+  (FIPS 205 / RFC 9909), ML-KEM (FIPS 203 / RFC 9935) + X-Wing, all 18 Composite ML-DSA hybrid algorithms (RFC 10073),
+  ECDSA (`P-224`–`P-521`), Brainpool, RSA (`2048`–`16384`), Ed25519/Ed448, and X25519/X448 (RFC 9964), plus `keys.*`,
+  `zone_certificates.*`, `mcp.zone_certificates_private_key`, and `retention.certificates` config with EAB Base64URL
+  validation (tasks `156`, `159`).
+- **Add F23 multi-provider ACME DNS-01 client, managed key service, and cluster coordinator (`internal/cert`):**
+  implemented `ZoneCertService` and `ZoneCertCoordinator` with multi-provider ACME v2 profiles (optional EAB, custom CA
+  bundle, ARI RFC 9773 renewal windows, RFC 8555 §7.3.5 `keyChange`, revocation), deterministic rendezvous leader
+  election, cluster quorum checks, `_acme-challenge` TXT lifecycle and peer replication waits, per-record self-service,
+  manual certificate upload with keyless vault matching, staged key lifecycle, and monotonic version advancement across
+  preserved history (tasks `160`, `163`, `164`, `170`).
+- **Add F23 certificate RBAC permissions, configurable key policy, and Prometheus metrics (`internal/auth`, `internal/metrics`, `docs/accounts.md`, `docs/metrics.md`):**
+  added `manage_certificates` / `download_certificates` zone capabilities (preserving `v0.19.x` `KindScopedPermission`
+  JSON compatibility), `download_zone_certificates` and `certificates` token scopes, per-record self-service
+  authorization under `dns01_enabled` and `record_rules`, `max_zone_certificates` tenant quota enforcement, unified
+  `KeyPolicy` (`keys.*` / `mcp.zone_certificates_private_key`), and `udns_zone_certificates_*` Prometheus metrics
+  (tasks `161`, `162`).
+- **Add F23 HTTP API (`163` operations / `64` problem codes), 22 MCP tools (`73` total), `udns-server cert` CLI, `serve` wiring, OpenAPI, and documentation (`openapi.yaml`, `internal/api/`, `internal/mcp/`, `cmd/udns-server/`, `test/roles/matrix.go`, `docs/`):**
   (1) expanded `openapi.yaml` and `internal/api/openapi.json` with 45 new operations (`163` total) and 7 new RFC 9457
   problem codes (`64` total: `zone_certificate_ineligible`, `zone_certificate_disabled`, `key_in_use`, `caa_blocked`,
   `delegation_not_ready`, `cluster_quorum_not_met`, `acme_operation_not_supported`) covering primary zone certificates
@@ -26,8 +56,23 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   (3) wired `auth.KeyPolicyFromConfig`, `retention.certificates`, `ZoneCertMetrics`/`ZoneCertCollector`,
   `ZoneCertService`, `ZoneCertCoordinator`, and local socket `/cert/status` + `/cert/renew` in `cmd/udns-server/`,
   and added `udns-server cert pull|status|renew` (with `If-None-Match`/`304`, 6-file SHA-256 + `SHA256SUMS` +
-  public/private key verification, atomic `0600`/`0644` writes, `--reload-cmd`, and `--watch`) plus Bash/Zsh completions;
-  (4) added [docs/zone-certificates.md](docs/zone-certificates.md) and updated `docs/{README,configuration,api,cli,mcp,metrics}.md` (task `165`).
+  public/private key verification, atomic `0600`/`0644` writes, `--reload-cmd` before `.udns-etag` persistence, and
+  `--watch`) plus Bash/Zsh completions;
+  (4) added [docs/zone-certificates.md](docs/zone-certificates.md) and updated `docs/{README,configuration,api,cli,mcp,metrics}.md` (tasks `165`, `168`, `175`).
+- **Add F23 Web UI Zone Certificate tab, PQC Managed Keys vault, and configurable key policy UX (`web/`, `docs/web-interface.md`):**
+  added `/zones/:zone/certificate` (`ZoneCertificatePage.tsx`) for primary wildcard and per-record certificates, ACME
+  configuration, manual upload, version history, and artifact downloads; expanded `/keys` (`KeysPage.tsx`) with Global
+  Zone Certificates inventory, ACME profile account rollover, and Zone/Global Managed Keys vault supporting all classical
+  and PQC algorithms (generate, import, rotate, PKCS#10 CSR, plaintext/encrypted/PQC format download); added
+  `auto_certificate` integration in zone creation and RRset editor, `manage_certificates`/`download_certificates`
+  permissions, `max_zone_certificates` tenant quota, and `download_zone_certificates`/`certificates` token scopes
+  respecting `GET /me` `policy` flags (tasks `166`, `169`).
+- **Add F23 E2E `make zone-certs` suite and extend `make mcp` (`73` tools) and `make sync` (`v5 ↔ v4`) (`test/zonecerts/`, `test/mcp/`, `test/sync/`, `scripts/`, `Makefile`, `docs/development.md`):**
+  registered `zone-certs` in `CHECK_FULL_STEPS` covering live 3-node cluster ACME DNS-01 issuance, simultaneous TXT
+  cleanup, automatic rendezvous leader election, iterative delegation + CAA enforcement, ARI renewal, PQC key formats
+  and OpenSSL interop, `udns-server cert pull` + `304` + `--reload-cmd`, RBAC/self-service isolation, and zero secret
+  leaks across logs and metrics; extended `make mcp` to `73` tools and `make sync` to `v5 ↔ v4` rolling upgrade
+  (tasks `167`, `171`).
 
 ## [0.19.1] - 2026-12-30
 
