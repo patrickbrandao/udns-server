@@ -1,8 +1,9 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import {
-  ASYMMETRIC_ALGORITHMS,
   lookupAlgorithm,
+  resolveAlgorithmCatalog,
   supportsPqcEncodingFormat,
+  type AlgorithmOption,
 } from "../../api/algorithms";
 import { api, ApiError, fieldError } from "../../api/client";
 import { isProblem } from "../../api/problem";
@@ -18,7 +19,7 @@ import type {
 } from "../../api/types";
 import { useAction } from "../../hooks/useAction";
 import { useResource } from "../../hooks/useResource";
-import { zoneCapabilities } from "../../layout/access";
+import { effectiveViewRole, zoneCapabilities } from "../../layout/access";
 import { useAccount, useSession } from "../../session/context";
 import { ActionError, ChangeError, Loading, LoadError } from "../../ui/Async";
 import { Badge } from "../../ui/Badge";
@@ -56,13 +57,13 @@ const USAGE_OPTIONS = [
   { value: "dnssec", label: "DNSSEC" },
 ] as const;
 
-function algorithmOptions(allowRsa16384: boolean) {
-  return ASYMMETRIC_ALGORITHMS.filter((a) => allowRsa16384 || a.algorithm !== "rsa-16384").map(
-    (a) => ({
+function algorithmOptions(allowRsa16384: boolean, catalog: readonly AlgorithmOption[]) {
+  return catalog
+    .filter((a) => allowRsa16384 || a.algorithm !== "rsa-16384")
+    .map((a) => ({
       value: a.algorithm,
       label: `${a.algorithm} — ${a.family}${a.post_quantum ? " (PQC)" : ""}${a.hybrid ? " [Hybrid]" : ""} · ${a.rfc}`,
-    }),
-  );
+    }));
 }
 
 /** Global vault for versioned classical & post-quantum asymmetric private keys (specs/025). */
@@ -76,6 +77,7 @@ export function ManagedKeysPage() {
   const [selectedKey, setSelectedKey] = useState<{
     zone: ManagedKey["zone"];
     keyId: string;
+    ownerRecord: ManagedKey["owner_record"];
   } | null>(null);
 
   const keysRes = useResource(`keys/managed/${scopeFilter}/${zoneFilter}`, (signal) =>
@@ -86,6 +88,7 @@ export function ManagedKeysPage() {
     ),
   );
   const zonesRes = useResource("keys/managed-zones", loadAllZones);
+  const profilesRes = useResource("zone-cert-profiles", (signal) => api.zoneCertProfiles(signal));
 
   const manageableZones = useMemo(
     () =>
@@ -94,9 +97,38 @@ export function ManagedKeysPage() {
       ),
     [zonesRes.data],
   );
+  const algorithmCatalog = useMemo(
+    () => resolveAlgorithmCatalog(profilesRes.data?.algorithms),
+    [profilesRes.data?.algorithms],
+  );
   const canCreateAny = account.administrator || manageableZones.length > 0;
-  const policy = summary.policy ?? account.policy;
+  const policy = profilesRes.data?.policy ?? summary.policy ?? account.policy;
   const counts = summary.managed_keys;
+
+  const selectedZoneObj =
+    selectedKey?.zone === null || selectedKey?.zone === undefined
+      ? undefined
+      : (zonesRes.data ?? []).find((z) => raw(z.name) === raw(selectedKey.zone ?? ""));
+  const canEditSelectedDefaultView =
+    selectedZoneObj?.kind === "primary" &&
+    (effectiveViewRole(selectedZoneObj, "") === "editor" ||
+      effectiveViewRole(selectedZoneObj, "") === "zone_admin");
+  const canDownloadSelected = (() => {
+    if (selectedKey === null) return false;
+    if (selectedKey.zone === null || selectedKey.zone === undefined) {
+      return account.administrator;
+    }
+    if (account.administrator) return true;
+    if (selectedZoneObj === undefined) return false;
+    const caps = zoneCapabilities(selectedZoneObj);
+    if (caps.download_certificates || caps.manage_certificates) return true;
+    return (
+      canEditSelectedDefaultView &&
+      selectedKey.ownerRecord !== null &&
+      selectedKey.ownerRecord !== undefined &&
+      plain(selectedKey.ownerRecord).trim() !== ""
+    );
+  })();
 
   const refreshAll = () => {
     keysRes.reload();
@@ -163,7 +195,7 @@ export function ManagedKeysPage() {
           ]}
         >
           {(keysRes.data?.items ?? []).map((item) => {
-            const alg = lookupAlgorithm(plain(item.algorithm));
+            const alg = lookupAlgorithm(plain(item.algorithm), algorithmCatalog);
             return (
               <Row key={`${item.zone ? keyOf(item.zone) : "@global"}:${item.key_id}`}>
                 <HeaderCell className="code">
@@ -204,7 +236,11 @@ export function ManagedKeysPage() {
                     small
                     aria-label={`Manage key ${item.key_id}${item.zone ? ` of ${plain(item.zone)}` : ""}`}
                     onPress={() => {
-                      setSelectedKey({ zone: item.zone ?? null, keyId: item.key_id });
+                      setSelectedKey({
+                        zone: item.zone ?? null,
+                        keyId: item.key_id,
+                        ownerRecord: item.owner_record ?? null,
+                      });
                     }}
                   >
                     Manage
@@ -221,6 +257,7 @@ export function ManagedKeysPage() {
           isGlobalAdmin={account.administrator}
           zones={manageableZones}
           loadingZones={zonesRes.loading && zonesRes.data === undefined}
+          algorithmCatalog={algorithmCatalog}
           allowRsa16384={Boolean(policy?.allow_rsa_16384_generate)}
           onCreated={(created) => {
             setCreating(false);
@@ -243,6 +280,9 @@ export function ManagedKeysPage() {
               : account.administrator ||
                 manageableZones.some((z) => raw(z.name) === raw(selectedKey.zone ?? ""))
           }
+          canDownload={canDownloadSelected}
+          canEditDefaultView={canEditSelectedDefaultView}
+          algorithmCatalog={algorithmCatalog}
           requireReauth={Boolean(policy?.require_reauth_for_download)}
           requireEncrypted={Boolean(policy?.require_encrypted_export)}
           allowRsa16384={Boolean(policy?.allow_rsa_16384_generate)}
@@ -264,6 +304,7 @@ function CreateManagedKeyDialog({
   isGlobalAdmin,
   zones,
   loadingZones,
+  algorithmCatalog,
   allowRsa16384,
   onCreated,
   onClose,
@@ -271,6 +312,7 @@ function CreateManagedKeyDialog({
   isGlobalAdmin: boolean;
   zones: readonly Zone[];
   loadingZones: boolean;
+  algorithmCatalog: readonly AlgorithmOption[];
   allowRsa16384: boolean;
   onCreated: (created: ManagedKeyDetail) => void;
   onClose: () => void;
@@ -279,6 +321,8 @@ function CreateManagedKeyDialog({
   const [scope, setScope] = useState<"zone" | "global">(
     zones.length > 0 || loadingZones ? "zone" : "global",
   );
+  const effectiveScope: "zone" | "global" =
+    zones.length === 0 && !loadingZones && isGlobalAdmin ? "global" : scope;
   const [selectedZone, setSelectedZone] = useState(() => (zones[0] ? plain(zones[0].name) : ""));
   const effectiveZone = selectedZone !== "" ? selectedZone : zones[0] ? plain(zones[0].name) : "";
   const [mode, setMode] = useState<"generate" | "import">("generate");
@@ -321,7 +365,7 @@ function CreateManagedKeyDialog({
             );
             return;
           }
-          if (scope === "zone" && effectiveZone.trim() === "") {
+          if (effectiveScope === "zone" && effectiveZone.trim() === "") {
             setLocalError("Choose a zone.");
             return;
           }
@@ -332,7 +376,7 @@ function CreateManagedKeyDialog({
           setLocalError(undefined);
           const pass = passphrase;
           setPassphrase("");
-          create.run(scope === "global" ? null : effectiveZone, {
+          create.run(effectiveScope === "global" ? null : effectiveZone, {
             key_id: cleanId,
             algorithm,
             usage,
@@ -346,7 +390,7 @@ function CreateManagedKeyDialog({
         {isGlobalAdmin && zones.length > 0 && (
           <Radios
             legend="Key scope"
-            value={scope}
+            value={effectiveScope}
             options={[
               { value: "zone", label: "Zone key (scoped to one primary zone)" },
               { value: "global", label: "Global key (cluster-wide administrator vault)" },
@@ -356,7 +400,7 @@ function CreateManagedKeyDialog({
             }}
           />
         )}
-        {scope === "zone" && zones.length > 0 && (
+        {effectiveScope === "zone" && zones.length > 0 && (
           <SelectField
             label="Zone"
             value={effectiveZone}
@@ -397,7 +441,7 @@ function CreateManagedKeyDialog({
         <SelectField
           label="Algorithm"
           value={algorithm}
-          options={algorithmOptions(mode === "import" || allowRsa16384)}
+          options={algorithmOptions(mode === "import" || allowRsa16384, algorithmCatalog)}
           onChange={setAlgorithm}
           hint="Supports full classical + PQC suite: ML-DSA, SLH-DSA (12), Composite ML-DSA (18), ML-KEM/X-Wing, ECDSA/Brainpool, RSA 2048–16384 (default 4096), Ed25519/Ed448, X25519/X448."
           error={problem("algorithm")}
@@ -467,6 +511,9 @@ function ManagedKeyDetailDialog({
   zone,
   keyId,
   canManage,
+  canDownload,
+  canEditDefaultView,
+  algorithmCatalog,
   requireReauth,
   requireEncrypted,
   allowRsa16384,
@@ -477,6 +524,9 @@ function ManagedKeyDetailDialog({
   zone: ManagedKey["zone"];
   keyId: string;
   canManage: boolean;
+  canDownload: boolean;
+  canEditDefaultView: boolean;
+  algorithmCatalog: readonly AlgorithmOption[];
   requireReauth: boolean;
   requireEncrypted: boolean;
   allowRsa16384: boolean;
@@ -495,7 +545,15 @@ function ManagedKeyDetailDialog({
   const [downloadingVer, setDownloadingVer] = useState<number | null>(null);
 
   const key = detailRes.data;
-  const algInfo = key ? lookupAlgorithm(plain(key.algorithm)) : undefined;
+  const algInfo = key ? lookupAlgorithm(plain(key.algorithm), algorithmCatalog) : undefined;
+  const effectiveCanDownload =
+    canDownload ||
+    (zone !== null &&
+      zone !== undefined &&
+      canEditDefaultView &&
+      key?.owner_record !== null &&
+      key?.owner_record !== undefined &&
+      plain(key.owner_record).trim() !== "");
 
   return (
     <Dialog
@@ -606,14 +664,14 @@ function ManagedKeyDetailDialog({
               </div>
               {algInfo !== undefined && !algInfo.can_sign && (
                 <p className="field-hint">
-                  KEM / XDH algorithms ({algInfo.algorithm}) are for key exchange/encapsulation and
-                  cannot sign PKCS#10 CSRs.
+                  Algorithm {algInfo.algorithm} cannot sign PKCS#10 CSRs.
                 </p>
               )}
               <EditManagedKeyForm
                 key={`${key.key_id}:${key.version ?? ""}`}
                 zone={zone ?? null}
                 managedKey={key}
+                algorithmCatalog={algorithmCatalog}
                 allowRsa16384={allowRsa16384}
                 onSaved={() => {
                   detailRes.reload();
@@ -628,7 +686,11 @@ function ManagedKeyDetailDialog({
             <h3 id="key-versions-heading">Key versions ({key.versions.length})</h3>
             <Table
               label="Managed key versions"
-              columns={["Version", "Algorithm", "Status", "Created", "Actions"]}
+              columns={
+                effectiveCanDownload
+                  ? ["Version", "Algorithm", "Status", "Created", "Actions"]
+                  : ["Version", "Algorithm", "Status", "Created"]
+              }
             >
               {[...key.versions]
                 .sort((a, b) => b.version - a.version)
@@ -656,19 +718,21 @@ function ManagedKeyDetailDialog({
                     <Cell label="Created">
                       {ver.created_at ? <Time value={ver.created_at} /> : "—"}
                     </Cell>
-                    <Cell className="cell-actions">
-                      {!ver.private_missing && (
-                        <Button
-                          small
-                          aria-label={`Download private key version ${String(ver.version)}`}
-                          onPress={() => {
-                            setDownloadingVer(ver.version);
-                          }}
-                        >
-                          Download private key
-                        </Button>
-                      )}
-                    </Cell>
+                    {effectiveCanDownload && (
+                      <Cell className="cell-actions">
+                        {!ver.private_missing && (
+                          <Button
+                            small
+                            aria-label={`Download private key version ${String(ver.version)}`}
+                            onPress={() => {
+                              setDownloadingVer(ver.version);
+                            }}
+                          >
+                            Download private key
+                          </Button>
+                        )}
+                      </Cell>
+                    )}
                   </Row>
                 ))}
             </Table>
@@ -683,6 +747,7 @@ function ManagedKeyDetailDialog({
               zone={zone ?? null}
               keyId={key.key_id}
               currentAlgorithm={plain(key.algorithm)}
+              algorithmCatalog={algorithmCatalog}
               allowRsa16384={allowRsa16384}
               onRotated={(updated) => {
                 setRotating(false);
@@ -753,12 +818,14 @@ function ManagedKeyDetailDialog({
 function EditManagedKeyForm({
   zone,
   managedKey,
+  algorithmCatalog,
   allowRsa16384,
   onSaved,
   onRead,
 }: {
   zone: ManagedKey["zone"];
   managedKey: ManagedKeyDetail;
+  algorithmCatalog: readonly AlgorithmOption[];
   allowRsa16384: boolean;
   onSaved: () => void;
   onRead: () => void;
@@ -804,7 +871,7 @@ function EditManagedKeyForm({
         <SelectField
           label="Default algorithm for next rotation"
           value={algorithm}
-          options={algorithmOptions(allowRsa16384)}
+          options={algorithmOptions(allowRsa16384, algorithmCatalog)}
           onChange={setAlgorithm}
         />
         <TextField label="Description" value={description} onChange={setDescription} />
@@ -828,6 +895,7 @@ function RotateManagedKeyDialog({
   zone,
   keyId,
   currentAlgorithm,
+  algorithmCatalog,
   allowRsa16384,
   onRotated,
   onClose,
@@ -835,6 +903,7 @@ function RotateManagedKeyDialog({
   zone: ManagedKey["zone"];
   keyId: string;
   currentAlgorithm: string;
+  algorithmCatalog: readonly AlgorithmOption[];
   allowRsa16384: boolean;
   onRotated: (updated: ManagedKeyDetail) => void;
   onClose: () => void;
@@ -869,7 +938,7 @@ function RotateManagedKeyDialog({
         <SelectField
           label="Algorithm for new version"
           value={algorithm}
-          options={algorithmOptions(allowRsa16384)}
+          options={algorithmOptions(allowRsa16384, algorithmCatalog)}
           onChange={setAlgorithm}
         />
         <TextField label="Rotation reason" value={reason} onChange={setReason} />

@@ -1,9 +1,10 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import { useSearchParams } from "react-router";
 import {
-  ASYMMETRIC_ALGORITHMS,
   isReverseZoneName,
+  resolveAlgorithmCatalog,
   supportsPqcEncodingFormat,
+  type AlgorithmOption,
 } from "../../api/algorithms";
 import {
   api,
@@ -26,6 +27,7 @@ import type {
 } from "../../api/types";
 import { useAction } from "../../hooks/useAction";
 import { useResource } from "../../hooks/useResource";
+import { effectiveViewRole } from "../../layout/access";
 import { useAccount, useSession } from "../../session/context";
 import { ActionError, ChangeError, Loading, LoadError } from "../../ui/Async";
 import { Badge } from "../../ui/Badge";
@@ -78,10 +80,63 @@ const PUBLIC_FILES: readonly ZoneCertArtifactFile[] = [
   "SHA256SUMS",
 ];
 
-function signingAlgorithms(allowRsa16384: boolean) {
-  return ASYMMETRIC_ALGORITHMS.filter(
-    (a) => a.can_sign && (allowRsa16384 || a.algorithm !== "rsa-16384"),
-  );
+function signingAlgorithms(allowRsa16384: boolean, catalog: readonly AlgorithmOption[]) {
+  return catalog.filter((a) => a.can_sign && (allowRsa16384 || a.algorithm !== "rsa-16384"));
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function encodeKeyChoice(keyId: string | null | undefined, isGlobal: boolean): string {
+  const trimmed = (keyId ?? "").trim();
+  if (trimmed === "") return "";
+  return `${isGlobal ? "global" : "zone"}:${trimmed}`;
+}
+
+function decodeKeyChoice(choice: string): { keyId: string; isGlobal: boolean } {
+  if (choice.startsWith("global:")) {
+    return { keyId: choice.slice("global:".length), isGlobal: true };
+  }
+  if (choice.startsWith("zone:")) {
+    return { keyId: choice.slice("zone:".length), isGlobal: false };
+  }
+  return { keyId: choice, isGlobal: false };
+}
+
+function buildManagedKeyOptions(
+  autoLabel: string,
+  zoneKeys: readonly ManagedKey[],
+  globalKeys: readonly ManagedKey[],
+  current?: { keyId: string; isGlobal: boolean },
+): { value: string; label: string }[] {
+  const opts: { value: string; label: string }[] = [{ value: "", label: autoLabel }];
+  for (const k of zoneKeys) {
+    opts.push({
+      value: encodeKeyChoice(k.key_id, false),
+      label: `${k.key_id} (${plain(k.algorithm)} v${String(k.current_version)})`,
+    });
+  }
+  for (const k of globalKeys) {
+    opts.push({
+      value: encodeKeyChoice(k.key_id, true),
+      label: `${k.key_id} (global · ${plain(k.algorithm)} v${String(k.current_version)})`,
+    });
+  }
+  if (current && current.keyId !== "") {
+    const currentValue = encodeKeyChoice(current.keyId, current.isGlobal);
+    if (!opts.some((o) => o.value === currentValue)) {
+      opts.push({
+        value: currentValue,
+        label: current.isGlobal ? `${current.keyId} (global)` : current.keyId,
+      });
+    }
+  }
+  return opts;
+}
+
+function isExpectedQuietError(error: unknown): boolean {
+  return error instanceof ApiError && (error.status === 403 || error.status === 404);
 }
 
 /** Zone-level automatic & manual TLS certificate management (specs/025). */
@@ -92,12 +147,14 @@ export function CertificatePage() {
     zone,
     reload: reloadZone,
     canEdit,
+    hasDefaultView,
     canManageCertificates,
     canDownloadCertificates,
   } = useZone();
   const notify = useNotify();
   const [params, setParams] = useSearchParams();
   const selectedCertId = (params.get("cert") ?? "default").trim() || "default";
+  const [defaultForbidden, setDefaultForbidden] = useState(false);
 
   const isIneligible =
     zone.kind !== "primary" || zone.disabled === true || isReverseZoneName(plain(zone.name));
@@ -127,7 +184,12 @@ export function CertificatePage() {
         ? Promise.resolve({ items: [] as ZoneCertificateVersionSummary[], next_cursor: null })
         : api
             .zoneCertificateHistory(zone.name, selectedCertId, { perPage: 50 }, signal)
-            .catch(() => ({ items: [] as ZoneCertificateVersionSummary[], next_cursor: null })),
+            .catch((error: unknown) => {
+              if (isExpectedQuietError(error)) {
+                return { items: [] as ZoneCertificateVersionSummary[], next_cursor: null };
+              }
+              throw error;
+            }),
   );
   const profilesResource = useResource("zone-cert-profiles", (signal) =>
     api.zoneCertProfiles(signal),
@@ -137,15 +199,36 @@ export function CertificatePage() {
     (signal) =>
       isIneligible
         ? Promise.resolve({ items: [] as ManagedKey[], next_cursor: null })
+        : api.listZoneManagedKeys(zone.name, { perPage: "all" }, signal).catch((error: unknown) => {
+            if (isExpectedQuietError(error)) {
+              return { items: [] as ManagedKey[], next_cursor: null };
+            }
+            throw error;
+          }),
+  );
+  const globalKeysResource = useResource(
+    isIneligible || !account.administrator ? "global-keys/none" : "global-keys/all",
+    (signal) =>
+      isIneligible || !account.administrator
+        ? Promise.resolve({ items: [] as ManagedKey[], next_cursor: null })
         : api
-            .listZoneManagedKeys(zone.name, { perPage: "all" }, signal)
-            .catch(() => ({ items: [] as ManagedKey[], next_cursor: null })),
+            .allManagedKeys({ scope: "global" }, { perPage: "all" }, signal)
+            .catch((error: unknown) => {
+              if (isExpectedQuietError(error)) {
+                return { items: [] as ManagedKey[], next_cursor: null };
+              }
+              throw error;
+            }),
   );
 
   const policy = profilesResource.data?.policy ?? account.policy;
   const requireReauth = Boolean(policy?.require_reauth_for_download);
   const requireEncrypted = Boolean(policy?.require_encrypted_export);
   const allowRsa16384 = Boolean(policy?.allow_rsa_16384_generate);
+  const algorithmCatalog = useMemo(
+    () => resolveAlgorithmCatalog(profilesResource.data?.algorithms),
+    [profilesResource.data?.algorithms],
+  );
 
   const [creatingRecordCert, setCreatingRecordCert] = useState(false);
   const [revoking, setRevoking] = useState(false);
@@ -174,6 +257,7 @@ export function CertificatePage() {
     selectedResource.reload();
     historyResource.reload();
     keysResource.reload();
+    globalKeysResource.reload();
     reloadZone();
   };
 
@@ -193,11 +277,42 @@ export function CertificatePage() {
   const certItems = listResource.data?.items;
   const profiles = profilesResource.data?.profiles ?? [];
   const zoneKeys = keysResource.data?.items ?? [];
+  const globalKeys = globalKeysResource.data?.items ?? [];
 
-  const isRecordSelfService = cert?.scope === "record" && Boolean(zone.dns01_enabled) && canEdit;
+  const defaultCertForbidden =
+    selectedCertId === "default" &&
+    selectedResource.error instanceof ApiError &&
+    selectedResource.error.status === 403;
+  if (defaultCertForbidden && !defaultForbidden) {
+    setDefaultForbidden(true);
+  }
+  const firstVisibleRecordCert = useMemo(
+    () => (certItems ?? []).find((item) => item.cert_id !== "default"),
+    [certItems],
+  );
+
+  useEffect(() => {
+    if (!defaultCertForbidden || firstVisibleRecordCert === undefined) return;
+    setParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.set("cert", firstVisibleRecordCert.cert_id);
+        return next;
+      },
+      { replace: true },
+    );
+  }, [defaultCertForbidden, firstVisibleRecordCert, setParams]);
+
+  const defaultViewRole = effectiveViewRole(zone, "");
+  const canEditDefaultView =
+    hasDefaultView && canEdit && (defaultViewRole === "editor" || defaultViewRole === "zone_admin");
+
+  const isRecordSelfService =
+    cert?.scope === "record" && Boolean(zone.dns01_enabled) && canEditDefaultView;
   const canManageThis = canManageCertificates || isRecordSelfService;
   const canDownloadThis = canDownloadCertificates || canManageThis;
-  const canCreateRecordCert = canManageCertificates || (Boolean(zone.dns01_enabled) && canEdit);
+  const canCreateRecordCert =
+    canManageCertificates || (Boolean(zone.dns01_enabled) && canEditDefaultView);
 
   const effectiveEncrypt = requireEncrypted || encryptDownload;
   const showPqcFormat = supportsPqcEncodingFormat(
@@ -273,12 +388,13 @@ export function CertificatePage() {
   });
 
   const selectorOptions = useMemo(() => {
-    const opts: { value: string; label: string }[] = [
-      {
+    const opts: { value: string; label: string }[] = [];
+    if (!defaultForbidden) {
+      opts.push({
         value: "default",
         label: `Primary zone wildcard (${plain(zone.name)} + *.${plain(zone.name)})`,
-      },
-    ];
+      });
+    }
     for (const item of certItems ?? []) {
       if (item.cert_id === "default") continue;
       opts.push({
@@ -292,7 +408,7 @@ export function CertificatePage() {
       opts.push({ value: selectedCertId, label: selectedCertId });
     }
     return opts;
-  }, [certItems, selectedCertId, zone.name]);
+  }, [certItems, defaultForbidden, selectedCertId, zone.name]);
 
   if (isIneligible) {
     return (
@@ -302,6 +418,74 @@ export function CertificatePage() {
           zones. Reverse zones, secondary zones, and disabled zones are ineligible.
         </p>
       </Notice>
+    );
+  }
+
+  if (defaultCertForbidden) {
+    if (listResource.loading && listResource.data === undefined) {
+      return <Loading what="certificates" />;
+    }
+    if (listResource.error !== undefined && listResource.data === undefined) {
+      return (
+        <LoadError
+          what="certificates"
+          error={listResource.error}
+          onRetry={() => {
+            listResource.reload();
+            selectedResource.reload();
+          }}
+        />
+      );
+    }
+    if (firstVisibleRecordCert !== undefined) {
+      return <Loading what="certificate" />;
+    }
+    return (
+      <div className="stack-wide">
+        <div className="toolbar">
+          <p className="toolbar-text">
+            No per-record TLS certificates are currently visible in your record-rules scope.
+          </p>
+          {canCreateRecordCert && (
+            <Button
+              look="primary"
+              onPress={() => {
+                setCreatingRecordCert(true);
+              }}
+            >
+              New record certificate
+            </Button>
+          )}
+        </div>
+        <Notice tone="info" title="Restricted certificate scope (record rules)">
+          <p>
+            Your account is scoped by record rules and cannot access the primary zone wildcard
+            certificate (<code>default</code>).
+            {canCreateRecordCert
+              ? " Use New record certificate to request a dedicated TLS certificate for a record you can edit."
+              : " Ask a zone administrator to enable DNS-01 self-service or create a certificate for your permitted records."}
+          </p>
+        </Notice>
+        {creatingRecordCert && (
+          <NewRecordCertDialog
+            zoneName={zone.name}
+            profiles={profiles}
+            zoneKeys={zoneKeys}
+            globalKeys={globalKeys}
+            algorithmCatalog={algorithmCatalog}
+            allowRsa16384={allowRsa16384}
+            onCreated={(created) => {
+              setCreatingRecordCert(false);
+              notify(`Record certificate ${created.cert_id} created.`);
+              listResource.reload();
+              selectCert(created.cert_id);
+            }}
+            onClose={() => {
+              setCreatingRecordCert(false);
+            }}
+          />
+        )}
+      </div>
     );
   }
 
@@ -320,16 +504,18 @@ export function CertificatePage() {
   if (cert === undefined) return null;
 
   const zoneText = plain(zone.name);
+  const canonicalCertId = cert.cert_id;
   const apiBase =
     typeof window !== "undefined"
       ? `${window.location.origin}/api/v1`
       : "https://dns.example.net/api/v1";
+  const serverUrl = apiBase.replace(/\/api\/v1$/, "");
   const certApiPrefix =
-    selectedCertId === "default"
+    canonicalCertId === "default"
       ? `${apiBase}/zones/${encodeURIComponent(zoneText)}/certificate`
-      : `${apiBase}/zones/${encodeURIComponent(zoneText)}/certificates/${encodeURIComponent(selectedCertId)}`;
-  const curlSnippet = `curl -fsSL -H "Authorization: Bearer $UDNS_API_TOKEN" \\\n  "${certApiPrefix}/files/fullchain.pem" -o fullchain.pem`;
-  const pullSnippet = `udns-server cert pull \\\n  --url "${apiBase.replace(/\/api\/v1$/, "")}" \\\n  --token "$UDNS_API_TOKEN" \\\n  --zone "${zoneText}" \\\n  --cert "${selectedCertId}" \\\n  --out /etc/ssl/udns/${zoneText} \\\n  --reload-cmd "systemctl reload nginx"`;
+      : `${apiBase}/zones/${encodeURIComponent(zoneText)}/certificates/${encodeURIComponent(canonicalCertId)}`;
+  const curlSnippet = `curl -fsSL -H "Authorization: Bearer $UDNS_API_TOKEN" \\\n  ${shellQuote(`${certApiPrefix}/files/fullchain.pem`)} -o fullchain.pem`;
+  const pullSnippet = `udns-server cert pull \\\n  --url ${shellQuote(serverUrl)} \\\n  --token "$UDNS_API_TOKEN" \\\n  --zone ${shellQuote(zoneText)} \\\n  --cert ${shellQuote(canonicalCertId)} \\\n  --out ${shellQuote(`/etc/ssl/udns/${zoneText}`)} \\\n  --reload-cmd 'systemctl reload nginx'`;
 
   return (
     <div className="stack-wide">
@@ -353,6 +539,13 @@ export function CertificatePage() {
           </Button>
         )}
       </div>
+
+      <ActionError title="Could not load certificate list" error={listResource.error} />
+      <ActionError title="Could not load certificate profiles" error={profilesResource.error} />
+      <ActionError
+        title="Could not load managed keys"
+        error={keysResource.error ?? globalKeysResource.error}
+      />
 
       {/* Status Card */}
       <section className="card stack" aria-labelledby="cert-status-heading">
@@ -645,6 +838,8 @@ export function CertificatePage() {
           cert={cert}
           profiles={profiles}
           zoneKeys={zoneKeys}
+          globalKeys={globalKeys}
+          algorithmCatalog={algorithmCatalog}
           allowRsa16384={allowRsa16384}
           onSaved={(updated) => {
             selectedResource.replace(updated);
@@ -665,6 +860,12 @@ export function CertificatePage() {
         </p>
         {historyResource.loading && historyResource.data === undefined ? (
           <Loading what="certificate history" />
+        ) : historyResource.error !== undefined && historyResource.data === undefined ? (
+          <LoadError
+            what="certificate history"
+            error={historyResource.error}
+            onRetry={historyResource.reload}
+          />
         ) : (historyResource.data?.items.length ?? 0) === 0 ? (
           <p className="muted">No issued certificate versions yet.</p>
         ) : (
@@ -739,6 +940,8 @@ export function CertificatePage() {
           zoneName={zone.name}
           profiles={profiles}
           zoneKeys={zoneKeys}
+          globalKeys={globalKeys}
+          algorithmCatalog={algorithmCatalog}
           allowRsa16384={allowRsa16384}
           onCreated={(created) => {
             setCreatingRecordCert(false);
@@ -757,6 +960,7 @@ export function CertificatePage() {
           zoneName={zone.name}
           cert={cert}
           zoneKeys={zoneKeys}
+          globalKeys={globalKeys}
           onUploaded={(updated) => {
             setUploading(false);
             selectedResource.replace(updated);
@@ -797,7 +1001,14 @@ export function CertificatePage() {
           onDeleted={() => {
             setDeleting(false);
             notify(`Certificate ${cert.cert_id} deleted.`);
-            if (selectedCertId !== "default") selectCert("default");
+            if (selectedCertId !== "default") {
+              const fallback = defaultForbidden
+                ? (certItems ?? []).find(
+                    (c) => c.cert_id !== cert.cert_id && c.cert_id !== "default",
+                  )?.cert_id
+                : "default";
+              selectCert(fallback ?? "default");
+            }
             refreshAll();
           }}
           onClose={() => {
@@ -831,6 +1042,7 @@ export function CertificatePage() {
           }}
           onClose={() => {
             setPendingReauth(null);
+            setDownloadPassphrase("");
           }}
         />
       )}
@@ -843,6 +1055,8 @@ function CertificateConfigForm({
   cert,
   profiles,
   zoneKeys,
+  globalKeys,
+  algorithmCatalog,
   allowRsa16384,
   onSaved,
   onRead,
@@ -851,6 +1065,8 @@ function CertificateConfigForm({
   cert: ZoneCertificate;
   profiles: readonly ZoneCertProfileInfo[];
   zoneKeys: readonly ManagedKey[];
+  globalKeys: readonly ManagedKey[];
+  algorithmCatalog: readonly AlgorithmOption[];
   allowRsa16384: boolean;
   onSaved: (updated: ZoneCertificate) => void;
   onRead: () => void;
@@ -867,7 +1083,9 @@ function CertificateConfigForm({
   const [acmeProfile, setAcmeProfile] = useState(() =>
     cert.acme_profile ? plain(cert.acme_profile) : "",
   );
-  const [keyId, setKeyId] = useState(() => (cert.key_id ? plain(cert.key_id) : ""));
+  const [keyChoice, setKeyChoice] = useState(() =>
+    encodeKeyChoice(cert.key_id ? plain(cert.key_id) : "", Boolean(cert.key_is_global)),
+  );
   const [keyAlgorithm, setKeyAlgorithm] = useState(() =>
     cert.key_algorithm ? plain(cert.key_algorithm) : "auto",
   );
@@ -891,16 +1109,15 @@ function CertificateConfigForm({
       label: `${p.name}${p.pqc_leaf_supported ? " (PQC supported)" : ""}`,
     })),
   ];
-  const keyOptions = [
-    { value: "", label: "Auto (default managed key)" },
-    ...zoneKeys.map((k) => ({
-      value: k.key_id,
-      label: `${k.key_id} (${plain(k.algorithm)} v${String(k.current_version)})`,
-    })),
-  ];
+  const keyOptions = buildManagedKeyOptions(
+    "Auto (default managed key)",
+    zoneKeys,
+    globalKeys,
+    cert.key_id ? { keyId: plain(cert.key_id), isGlobal: Boolean(cert.key_is_global) } : undefined,
+  );
   const algOptions = [
     { value: "auto", label: "Auto (ECDSA P-384 for WebPKI, ML-DSA-65 for PQC CAs)" },
-    ...signingAlgorithms(allowRsa16384).map((a) => ({
+    ...signingAlgorithms(allowRsa16384, algorithmCatalog).map((a) => ({
       value: a.algorithm,
       label: `${a.algorithm} (${a.family}${a.post_quantum ? ", PQC" : ""})`,
     })),
@@ -920,6 +1137,8 @@ function CertificateConfigForm({
             .split(/[\s,]+/)
             .map((s) => s.trim())
             .filter((s) => s !== "");
+          const { keyId: selectedKeyId, isGlobal: selectedKeyIsGlobal } =
+            decodeKeyChoice(keyChoice);
           const payload: ConfigureZoneCertRequest = {
             enabled,
             ...(cert.scope === "zone" ? { dns01_enabled: dns01Enabled } : {}),
@@ -929,7 +1148,9 @@ function CertificateConfigForm({
             extra_sans: parsedExtra,
             ...(profile !== "" ? { profile } : {}),
             acme_profile: acmeProfile.trim() === "" ? null : acmeProfile.trim(),
-            ...(keyId !== "" ? { key_id: keyId } : {}),
+            ...(selectedKeyId !== ""
+              ? { key_id: selectedKeyId, key_is_global: selectedKeyIsGlobal }
+              : {}),
             key_algorithm: keyAlgorithm,
             rotate_on_renew: rotateOnRenew,
           };
@@ -981,9 +1202,9 @@ function CertificateConfigForm({
           />
           <SelectField
             label="Bound managed key"
-            value={keyId}
+            value={keyChoice}
             options={keyOptions}
-            onChange={setKeyId}
+            onChange={setKeyChoice}
             error={problem("key_id")}
           />
           <SelectField
@@ -1023,6 +1244,8 @@ function NewRecordCertDialog({
   zoneName,
   profiles,
   zoneKeys,
+  globalKeys,
+  algorithmCatalog,
   allowRsa16384,
   onCreated,
   onClose,
@@ -1030,6 +1253,8 @@ function NewRecordCertDialog({
   zoneName: ZoneCertificate["zone"];
   profiles: readonly ZoneCertProfileInfo[];
   zoneKeys: readonly ManagedKey[];
+  globalKeys: readonly ManagedKey[];
+  algorithmCatalog: readonly AlgorithmOption[];
   allowRsa16384: boolean;
   onCreated: (cert: ZoneCertificate) => void;
   onClose: () => void;
@@ -1037,7 +1262,7 @@ function NewRecordCertDialog({
   const [recordName, setRecordName] = useState("");
   const [certId, setCertId] = useState("");
   const [profile, setProfile] = useState("");
-  const [keyId, setKeyId] = useState("");
+  const [keyChoice, setKeyChoice] = useState("");
   const [keyAlgorithm, setKeyAlgorithm] = useState("auto");
   const [rotateOnRenew, setRotateOnRenew] = useState(false);
   const [localError, setLocalError] = useState<string>();
@@ -1062,13 +1287,17 @@ function NewRecordCertDialog({
             return;
           }
           setLocalError(undefined);
+          const { keyId: selectedKeyId, isGlobal: selectedKeyIsGlobal } =
+            decodeKeyChoice(keyChoice);
           create.run({
             record_name: trimmed,
             ...(certId.trim() !== "" ? { cert_id: certId.trim() } : {}),
             mode: "acme",
             enabled: true,
             ...(profile !== "" ? { profile } : {}),
-            ...(keyId !== "" ? { key_id: keyId } : {}),
+            ...(selectedKeyId !== ""
+              ? { key_id: selectedKeyId, key_is_global: selectedKeyIsGlobal }
+              : {}),
             ...(keyAlgorithm !== "auto" ? { key_algorithm: keyAlgorithm } : {}),
             rotate_on_renew: rotateOnRenew,
           });
@@ -1108,22 +1337,16 @@ function NewRecordCertDialog({
         />
         <SelectField
           label="Managed key"
-          value={keyId}
-          options={[
-            { value: "", label: "Auto (default managed key)" },
-            ...zoneKeys.map((k) => ({
-              value: k.key_id,
-              label: `${k.key_id} (${plain(k.algorithm)})`,
-            })),
-          ]}
-          onChange={setKeyId}
+          value={keyChoice}
+          options={buildManagedKeyOptions("Auto (default managed key)", zoneKeys, globalKeys)}
+          onChange={setKeyChoice}
         />
         <SelectField
           label="Key algorithm"
           value={keyAlgorithm}
           options={[
             { value: "auto", label: "Auto" },
-            ...signingAlgorithms(allowRsa16384).map((a) => ({
+            ...signingAlgorithms(allowRsa16384, algorithmCatalog).map((a) => ({
               value: a.algorithm,
               label: `${a.algorithm} (${a.family})`,
             })),
@@ -1151,6 +1374,7 @@ function UploadManualCertDialog({
   zoneName,
   cert,
   zoneKeys,
+  globalKeys,
   onUploaded,
   onClose,
   onRead,
@@ -1158,6 +1382,7 @@ function UploadManualCertDialog({
   zoneName: ZoneCertificate["zone"];
   cert: ZoneCertificate;
   zoneKeys: readonly ManagedKey[];
+  globalKeys: readonly ManagedKey[];
   onUploaded: (updated: ZoneCertificate) => void;
   onClose: () => void;
   onRead: () => void;
@@ -1167,7 +1392,9 @@ function UploadManualCertDialog({
   const [certPem, setCertPem] = useState("");
   const [privateKeyPem, setPrivateKeyPem] = useState("");
   const [passphrase, setPassphrase] = useState("");
-  const [keyId, setKeyId] = useState(() => (cert.key_id ? plain(cert.key_id) : ""));
+  const [keyChoice, setKeyChoice] = useState(() =>
+    encodeKeyChoice(cert.key_id ? plain(cert.key_id) : "", Boolean(cert.key_is_global)),
+  );
   const [allowExpired, setAllowExpired] = useState(false);
   const [localError, setLocalError] = useState<string>();
 
@@ -1188,6 +1415,7 @@ function UploadManualCertDialog({
     const trimmedKey = privateKeyPem.trim();
     const pass = passphrase;
     setPassphrase("");
+    const { keyId: selectedKeyId, isGlobal: selectedKeyIsGlobal } = decodeKeyChoice(keyChoice);
     const updated = await api.uploadZoneCertificate(
       zoneName,
       cert.cert_id,
@@ -1195,7 +1423,9 @@ function UploadManualCertDialog({
         cert_pem: trimmedCert,
         ...(trimmedKey !== "" ? { private_key_pem: trimmedKey } : {}),
         ...(pass !== "" ? { passphrase: pass } : {}),
-        ...(keyId !== "" ? { key_id: keyId } : {}),
+        ...(selectedKeyId !== ""
+          ? { key_id: selectedKeyId, key_is_global: selectedKeyIsGlobal }
+          : {}),
         ...(allowExpired ? { allow_expired: true } : {}),
       },
       cert.version ?? undefined,
@@ -1205,6 +1435,12 @@ function UploadManualCertDialog({
   });
 
   const problem = (field: string) => fieldError(upload.error, field);
+  const keyOptions = buildManagedKeyOptions(
+    "Auto-match vault key",
+    zoneKeys,
+    globalKeys,
+    cert.key_id ? { keyId: plain(cert.key_id), isGlobal: Boolean(cert.key_is_global) } : undefined,
+  );
 
   return (
     <Dialog title="Upload manual certificate" wide onClose={onClose}>
@@ -1285,12 +1521,9 @@ function UploadManualCertDialog({
           />
           <SelectField
             label="Target managed key (optional)"
-            value={keyId}
-            options={[
-              { value: "", label: "Auto-match vault key" },
-              ...zoneKeys.map((k) => ({ value: k.key_id, label: k.key_id })),
-            ]}
-            onChange={setKeyId}
+            value={keyChoice}
+            options={keyOptions}
+            onChange={setKeyChoice}
           />
         </div>
         <Checkbox
@@ -1454,9 +1687,15 @@ function CertVersionDialog({
     `zone-cert-ver/${keyOf(zoneName)}/${certId}/${String(version)}`,
     (signal) => api.zoneCertificateVersion(zoneName, certId, version, { signal }),
   );
+  const [encryptDownload, setEncryptDownload] = useState(false);
   const [passphrase, setPassphrase] = useState("");
+  const [pqcFormat, setPqcFormat] = useState<PqcKeyFormat>("seed");
   const [localError, setLocalError] = useState<string>();
   const [needsReauth, setNeedsReauth] = useState(false);
+
+  const v = resource.data;
+  const effectiveEncrypt = requireEncrypted || encryptDownload;
+  const showPqcFormat = supportsPqcEncodingFormat(v?.key_algorithm ? plain(v.key_algorithm) : null);
 
   useEffect(() => {
     return () => {
@@ -1465,8 +1704,8 @@ function CertVersionDialog({
   }, []);
 
   const fetchPrivate = useAction(async () => {
-    if (requireEncrypted && passphrase.length < 12) {
-      setLocalError("Server policy requires a passphrase of at least 12 characters.");
+    if (effectiveEncrypt && passphrase.length < 12) {
+      setLocalError("Enter an export passphrase of at least 12 characters.");
       return;
     }
     setLocalError(undefined);
@@ -1477,7 +1716,8 @@ function CertVersionDialog({
         version,
         {
           includePrivate: true,
-          ...(requireEncrypted || passphrase !== "" ? { encrypted: true, passphrase } : {}),
+          ...(effectiveEncrypt ? { encrypted: true, passphrase } : {}),
+          ...(showPqcFormat ? { pqcFormat } : {}),
         },
       );
       setPassphrase("");
@@ -1505,12 +1745,11 @@ function CertVersionDialog({
         }}
         onClose={() => {
           setNeedsReauth(false);
+          setPassphrase("");
         }}
       />
     );
   }
-
-  const v = resource.data;
 
   return (
     <Dialog title={`Certificate version v${String(version)}`} wide onClose={onClose}>
@@ -1586,14 +1825,43 @@ function CertVersionDialog({
           </div>
           {canDownloadPrivate && (
             <div className="stack-tight">
-              {requireEncrypted && (
+              <div className="form-grid">
+                {showPqcFormat && (
+                  <SelectField
+                    label="PQC PKCS#8 format"
+                    value={pqcFormat}
+                    options={PQC_FORMAT_OPTIONS}
+                    onChange={(val) => {
+                      setPqcFormat(val as PqcKeyFormat);
+                    }}
+                  />
+                )}
+                {!requireEncrypted && (
+                  <Checkbox
+                    label="Encrypt private key with passphrase (optional)"
+                    hint="Leave unchecked to download unencrypted PKCS#8 PEM."
+                    checked={encryptDownload}
+                    onChange={(checked) => {
+                      setEncryptDownload(checked);
+                      if (!checked) {
+                        setPassphrase("");
+                        setLocalError(undefined);
+                      }
+                    }}
+                  />
+                )}
+              </div>
+              {effectiveEncrypt && (
                 <TextField
-                  label="Export passphrase (required)"
+                  label={requireEncrypted ? "Export passphrase (required)" : "Export passphrase"}
                   type="password"
                   autoComplete="new-password"
                   hint="Minimum 12 characters."
                   value={passphrase}
-                  onChange={setPassphrase}
+                  onChange={(val) => {
+                    setPassphrase(val);
+                    if (localError !== undefined) setLocalError(undefined);
+                  }}
                   error={localError}
                 />
               )}
@@ -1603,6 +1871,11 @@ function CertVersionDialog({
                   look="primary"
                   isPending={fetchPrivate.pending}
                   onPress={() => {
+                    if (effectiveEncrypt && passphrase.length < 12) {
+                      setLocalError("Enter an export passphrase of at least 12 characters.");
+                      return;
+                    }
+                    setLocalError(undefined);
                     if (requireReauth && !isRecentlyReauthenticated()) {
                       setNeedsReauth(true);
                       return;

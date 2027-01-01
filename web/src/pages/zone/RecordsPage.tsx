@@ -190,10 +190,14 @@ export function RecordsPage() {
       : "zone-certs-records/none",
     (signal) =>
       canLoadRecordCerts
-        ? api.listZoneCertificates(zone.name, { perPage: "all" }, signal).catch(() => ({
-            items: [] as ZoneCertificate[],
-            next_cursor: null,
-          }))
+        ? api
+            .listZoneCertificates(zone.name, { perPage: "all" }, signal)
+            .catch((error: unknown) => {
+              if (error instanceof ApiError && (error.status === 403 || error.status === 404)) {
+                return { items: [] as ZoneCertificate[], next_cursor: null };
+              }
+              throw error;
+            })
         : Promise.resolve({ items: [] as ZoneCertificate[], next_cursor: null }),
   );
   const recordCertByFqdn = useMemo(() => {
@@ -790,6 +794,19 @@ export function RecordsPage() {
           <p>
             Your current credential cannot read inherited record group entries. Showing direct
             records only.
+          </p>
+        </Notice>
+      )}
+
+      {recordCertsResource.error !== undefined && (
+        <Notice tone="warning" title="Could not load record certificate status">
+          <p>
+            <Data sentence value={errorMessage(recordCertsResource.error)} />
+          </p>
+          <p>
+            <Button small onPress={recordCertsResource.reload}>
+              Retry
+            </Button>
           </p>
         </Notice>
       )}

@@ -1,9 +1,12 @@
 import { screen, waitFor, within } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { api } from "../../api/client";
+import type { Page, Zone } from "../../api/types";
 import { simulation } from "../../mock/server";
 import { simulatedPassword, syntheticPem } from "../../mock/state";
 import { seriousViolations } from "../../test/axe";
 import { paste, renderAs } from "../../test/render";
+import { untrusted } from "../../untrusted";
 
 const sampleKeyPem = syntheticPem(["PRIVATE", "KEY"], "MIIBF23ImportedManagedKeyPayload==");
 
@@ -15,6 +18,10 @@ function stubDownloads() {
   vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
   return { createObjectURL, revokeObjectURL };
 }
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 beforeEach(() => {
   simulation.setPolicy({
@@ -212,6 +219,81 @@ describe("F23 Keys navigation, Zone Certificates, and Managed Keys vault", () =>
     await user.click(within(expDlg).getByRole("button", { name: "I have saved it" }));
     await user.click(within(kemDlg).getByRole("button", { name: "Close" }));
   });
+
+  it("hides Download private key for viewers without download_certificates permission", async () => {
+    const { user } = await renderAs("viewer", "/keys/managed");
+    await screen.findByRole("heading", { level: 1, name: "Managed Keys" });
+    await user.click(
+      await screen.findByRole("button", { name: "Manage key mx1-pqc of example.net" }),
+    );
+    const viewerDlg = await screen.findByRole("dialog", { name: /Managed key mx1-pqc/ });
+    await within(viewerDlg).findByText("Current public key (SPKI PEM)");
+    expect(within(viewerDlg).queryByRole("button", { name: /Download private key/i })).toBeNull();
+    await user.click(within(viewerDlg).getByRole("button", { name: "Close" }));
+  });
+
+  it("shows Download private key for editors on zone keys with owner_record", async () => {
+    const origAll = api.allManagedKeys.bind(api);
+    vi.spyOn(api, "allManagedKeys").mockImplementation(async (filter, pag, signal) => {
+      const page = await origAll(filter, pag, signal);
+      return {
+        ...page,
+        items: page.items.map((k) =>
+          k.key_id === "mx1-pqc" ? { ...k, owner_record: untrusted("mx1.example.net") } : k,
+        ),
+      };
+    });
+    const { user: editorUser } = await renderAs("editor", "/keys/managed");
+    await screen.findByRole("heading", { level: 1, name: "Managed Keys" });
+    await editorUser.click(
+      await screen.findByRole("button", { name: "Manage key mx1-pqc of example.net" }),
+    );
+    const editorDlg = await screen.findByRole("dialog", { name: /Managed key mx1-pqc/ });
+    await within(editorDlg).findByRole("button", { name: "Download private key version 1" });
+  });
+
+  it("allows global admin without primary zones to create a global key even if dialog opens while zones are still loading", async () => {
+    let resolveZones!: (page: Page<Zone>) => void;
+    vi.spyOn(api, "zones").mockImplementation(
+      () =>
+        new Promise<Page<Zone>>((resolve) => {
+          resolveZones = resolve;
+        }),
+    );
+
+    const { user } = await renderAs("admin", "/keys/managed");
+    await screen.findByRole("heading", { level: 1, name: "Managed Keys" });
+
+    // Open New managed key dialog while zonesRes is still pending.
+    await user.click(await screen.findByRole("button", { name: "New managed key" }));
+    const dlg = await screen.findByRole("dialog", { name: "New managed key" });
+
+    // Resolve zones with an empty list (no primary zones).
+    resolveZones({ items: [], next_cursor: null });
+    await paste(user, within(dlg).getByLabelText("Key ID"), "global-no-zones");
+    await user.click(within(dlg).getByRole("button", { name: "Generate key" }));
+    await screen.findByText("Managed key global-no-zones created.");
+  });
+
+  it("disables Generate PKCS#10 CSR for Brainpool keys in ManagedKeyDetailDialog", async () => {
+    const { user } = await renderAs("admin", "/keys/managed");
+    await screen.findByRole("heading", { level: 1, name: "Managed Keys" });
+
+    await user.click(await screen.findByRole("button", { name: "New managed key" }));
+    const createDlg = await screen.findByRole("dialog", { name: "New managed key" });
+    await user.selectOptions(await within(createDlg).findByLabelText("Zone"), "example.net");
+    await paste(user, within(createDlg).getByLabelText("Key ID"), "bp-test");
+    await user.selectOptions(within(createDlg).getByLabelText("Algorithm"), "brainpoolp256r1");
+    await user.click(within(createDlg).getByRole("button", { name: "Generate key" }));
+    await screen.findByText("Managed key bp-test created.");
+
+    await user.click(
+      await screen.findByRole("button", { name: "Manage key bp-test of example.net" }),
+    );
+    const detailDlg = await screen.findByRole("dialog", { name: /Managed key bp-test/ });
+    const csrBtn = await within(detailDlg).findByRole("button", { name: "Generate PKCS#10 CSR" });
+    expect(csrBtn.hasAttribute("disabled")).toBe(true);
+  });
 });
 
 describe("F23 PermissionsMatrix, TenantPage quota, and AccountPage certificate token scope", () => {
@@ -234,6 +316,22 @@ describe("F23 PermissionsMatrix, TenantPage quota, and AccountPage certificate t
     await waitFor(() => {
       expect(screen.getByText("1 enabled")).toBeDefined();
     });
+
+    // For editor/zone_admin, enabling manage_certificates checks and locks download_certificates.
+    await user.click(await screen.findByRole("button", { name: "Configure example.net" }));
+    const panel2 = await screen.findByRole("region", { name: "Configure example.net" });
+    await user.selectOptions(within(panel2).getByLabelText("Base role"), "editor");
+    const manageBox2 = within(panel2).getByLabelText<HTMLInputElement>("Manage certificates");
+    const downloadBox2 = within(panel2).getByLabelText<HTMLInputElement>("Download certificates");
+    expect(manageBox2.disabled).toBe(false);
+    expect(downloadBox2.disabled).toBe(false);
+    await user.click(manageBox2);
+    expect(manageBox2.checked).toBe(true);
+    expect(downloadBox2.checked).toBe(true);
+    expect(downloadBox2.disabled).toBe(true);
+    await user.click(manageBox2);
+    expect(manageBox2.checked).toBe(false);
+    expect(downloadBox2.disabled).toBe(false);
   });
 
   it("displays and saves max_zone_certificates quota on TenantPage", async () => {

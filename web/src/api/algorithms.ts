@@ -1,3 +1,6 @@
+import { plain } from "../untrusted";
+import type { AsymmetricAlgorithmInfo } from "./types";
+
 export interface AlgorithmOption {
   algorithm: string;
   family: string;
@@ -388,7 +391,7 @@ export const ASYMMETRIC_ALGORITHMS: readonly AlgorithmOption[] = [
     algorithm: "brainpoolp256r1",
     family: "ECDSA",
     key_bits: 256,
-    can_sign: true,
+    can_sign: false,
     post_quantum: false,
     hybrid: false,
     rfc: "RFC 5639",
@@ -397,7 +400,7 @@ export const ASYMMETRIC_ALGORITHMS: readonly AlgorithmOption[] = [
     algorithm: "brainpoolp384r1",
     family: "ECDSA",
     key_bits: 384,
-    can_sign: true,
+    can_sign: false,
     post_quantum: false,
     hybrid: false,
     rfc: "RFC 5639",
@@ -406,7 +409,7 @@ export const ASYMMETRIC_ALGORITHMS: readonly AlgorithmOption[] = [
     algorithm: "brainpoolp512r1",
     family: "ECDSA",
     key_bits: 512,
-    can_sign: true,
+    can_sign: false,
     post_quantum: false,
     hybrid: false,
     rfc: "RFC 5639",
@@ -470,7 +473,7 @@ export const ASYMMETRIC_ALGORITHMS: readonly AlgorithmOption[] = [
   {
     algorithm: "ed448",
     family: "EdDSA",
-    key_bits: 456,
+    key_bits: 448,
     can_sign: true,
     post_quantum: false,
     hybrid: false,
@@ -497,10 +500,32 @@ export const ASYMMETRIC_ALGORITHMS: readonly AlgorithmOption[] = [
   },
 ];
 
-export function lookupAlgorithm(name: string | null | undefined): AlgorithmOption | undefined {
+/**
+ * Resolves the algorithm catalog preferring the backend-advertised list from
+ * `GET /keys/zone-certificates/profiles` and falling back to the static catalog.
+ */
+export function resolveAlgorithmCatalog(
+  remote?: readonly AsymmetricAlgorithmInfo[] | null,
+): readonly AlgorithmOption[] {
+  if (!remote || remote.length === 0) return ASYMMETRIC_ALGORITHMS;
+  return remote.map((a) => ({
+    algorithm: plain(a.algorithm),
+    family: plain(a.family),
+    key_bits: a.key_bits,
+    can_sign: a.can_sign,
+    post_quantum: a.post_quantum,
+    hybrid: a.hybrid,
+    rfc: plain(a.rfc),
+  }));
+}
+
+export function lookupAlgorithm(
+  name: string | null | undefined,
+  catalog: readonly AlgorithmOption[] = ASYMMETRIC_ALGORITHMS,
+): AlgorithmOption | undefined {
   if (!name) return undefined;
   const norm = name.trim().toLowerCase() === "rsa" ? "rsa-4096" : name.trim().toLowerCase();
-  return ASYMMETRIC_ALGORITHMS.find((a) => a.algorithm === norm);
+  return catalog.find((a) => a.algorithm === norm);
 }
 
 /** Whether PKCS#8 `pqc_format` (`seed` | `expanded` | `both`) applies to this algorithm. */

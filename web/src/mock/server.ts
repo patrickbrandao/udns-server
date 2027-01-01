@@ -8652,6 +8652,7 @@ function zoneCertSingleRoute(
       existing.status = "active";
       existing.current_version = nextVer;
       existing.key_id = ver.key_id;
+      if (body.key_is_global !== undefined) existing.key_is_global = body.key_is_global;
       existing.key_version = ver.key_version;
       existing.key_algorithm = ver.key_algorithm;
       existing.issuer = ver.issuer;

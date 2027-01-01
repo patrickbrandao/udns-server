@@ -572,12 +572,16 @@ function ZonePermissionEditor({
       return;
     }
     setValidationError(undefined);
+    const effectiveCaps: ZoneCapabilities = {
+      ...caps,
+      ...(caps.manage_certificates ? { download_certificates: true } : {}),
+    };
     const input: PermissionInput = {
       role,
       views_mode: viewsMode,
       ...(viewsPayload === undefined ? {} : { views: viewsPayload }),
       ...(canHaveCaps
-        ? { capabilities: caps }
+        ? { capabilities: effectiveCaps }
         : role === "viewer" && caps.download_certificates
           ? { capabilities: { ...EMPTY_CAPABILITIES, download_certificates: true } }
           : {}),
@@ -744,13 +748,19 @@ function ZonePermissionEditor({
             {ALL_CAPABILITIES.map((cap) => {
               const allowed =
                 cap.key === "download_certificates" ? canHaveDownloadCap : canHaveCaps;
+              const impliedByManage =
+                cap.key === "download_certificates" &&
+                canHaveCaps &&
+                Boolean(caps.manage_certificates);
               return (
                 <Checkbox
                   key={cap.key}
                   label={cap.label}
-                  hint={cap.hint}
-                  disabled={!allowed}
-                  checked={allowed && Boolean(caps[cap.key])}
+                  hint={
+                    impliedByManage ? "Implied while Manage certificates is enabled." : cap.hint
+                  }
+                  disabled={!allowed || impliedByManage}
+                  checked={allowed && (Boolean(caps[cap.key]) || impliedByManage)}
                   onChange={(checked) => {
                     setCaps((prev) => ({
                       ...prev,

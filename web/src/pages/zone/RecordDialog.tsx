@@ -265,8 +265,8 @@ export function RecordDialog({
         syncPtr !== initialSyncPtr ||
         weightsText !== initialWeights ||
         autoCertificate !== initialAutoCertificate ||
-        certKeyId !== initialCertKeyId ||
-        certProfile !== initialCertProfile)) ||
+        (autoCertificate &&
+          (certKeyId !== initialCertKeyId || certProfile !== initialCertProfile)))) ||
     (!isGroup && overrideGroups !== initialOverrideGroups) ||
     (isGroup && !isSingletonType && merge !== initialMerge);
   const otherTyped =
@@ -468,13 +468,15 @@ export function RecordDialog({
         if (autoCertificate !== Boolean(targetBase?.auto_certificate)) {
           m.auto_certificate = autoCertificate;
         }
-        const trimmedKeyId = certKeyId.trim();
-        if (trimmedKeyId !== (targetBase?.certificate_key_id ?? "")) {
-          m.certificate_key_id = trimmedKeyId;
-        }
-        const trimmedProfile = certProfile.trim();
-        if (trimmedProfile !== (targetBase?.certificate_profile ?? "")) {
-          m.certificate_profile = trimmedProfile;
+        if (autoCertificate) {
+          const trimmedKeyId = certKeyId.trim();
+          if (trimmedKeyId !== (targetBase?.certificate_key_id ?? "")) {
+            m.certificate_key_id = trimmedKeyId;
+          }
+          const trimmedProfile = certProfile.trim();
+          if (trimmedProfile !== (targetBase?.certificate_profile ?? "")) {
+            m.certificate_profile = trimmedProfile;
+          }
         }
       }
       if (supportsSyncPtr && syncPtr) m.sync_ptr = true;
