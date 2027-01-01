@@ -7,7 +7,8 @@
  */
 
 export type PerPageChoice = 25 | 50 | 100 | 250 | 500 | 1000 | "all";
-export type PerPageScreen = "zones" | "records" | "groups";
+export type PerPageScreen =
+  "zones" | "records" | "groups" | "zoneCertificates" | "managedKeys" | "certificateHistory";
 export type ZonesViewMode = "list" | "tree";
 
 export const PER_PAGE_OPTIONS: readonly PerPageChoice[] = [25, 50, 100, 250, 500, 1000, "all"];
@@ -17,15 +18,16 @@ const PER_PAGE_KEYS: Record<PerPageScreen, string> = {
   zones: "udns.perPage.zones",
   records: "udns.perPage.records",
   groups: "udns.perPage.groups",
+  zoneCertificates: "udns.perPage.zoneCertificates",
+  managedKeys: "udns.perPage.managedKeys",
+  certificateHistory: "udns.perPage.certificateHistory",
 };
 
 const ZONES_VIEW_KEY = "udns.zonesView";
 
 /** Closed set of localStorage keys this interface is ever permitted to write (specs/011, specs/024). */
 export const ALLOWED_UI_PREFERENCE_KEYS: ReadonlySet<string> = new Set([
-  PER_PAGE_KEYS.zones,
-  PER_PAGE_KEYS.records,
-  PER_PAGE_KEYS.groups,
+  ...Object.values(PER_PAGE_KEYS),
   ZONES_VIEW_KEY,
 ]);
 

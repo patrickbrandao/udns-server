@@ -1144,6 +1144,7 @@ async function privateKeys({ context, base, check, label }) {
   await check(page, "System Keys");
   await button(page, "Generate secret").click();
   const genDlg = dialogOf(page, "Generated 32-byte secret");
+  await genDlg.waitFor();
   await check(page, "System generated secret dialog");
   await button(genDlg, "I have copied it").click();
 
@@ -1213,8 +1214,21 @@ async function zoneCertificatesAndPqcVault({ context, base, check, label }) {
   await button(newCertDlg, "Create certificate").click();
   await page.getByText(/Record certificate .* created\./).waitFor();
 
-  // Global Keys -> Zone Certificates: filter and roll shared ACME account key.
+  // Error flow 1 on CertificatePage: uploading an invalid non-PEM certificate chain returns 422.
+  await button(page, "Upload manual certificate").click();
+  const uploadDlg = dialogOf(page, "Upload manual certificate");
+  await uploadDlg.getByLabel("Certificate chain (PEM)").fill("not-a-valid-pem-certificate");
+  await button(uploadDlg, "Upload certificate").click();
+  await uploadDlg
+    .locator(".field-error", { hasText: "Provide a valid PEM certificate chain." })
+    .waitFor();
+  await check(page, "F23 invalid manual certificate PEM error");
+  await button(uploadDlg, "Cancel").click();
+
+  // Global Keys -> Zone Certificates: verify pagination bar (including per_page=all) and roll shared ACME account key.
   await goTo(page, "/keys/zone-certificates", "Zone Certificates");
+  await page.getByLabel("Items per page").selectOption("all");
+  await page.getByText(/Showing all \d+ zone certificates?\./).waitFor();
   await check(page, "F23 global Zone Certificates inventory");
   await button(page, "Roll account key for letsencrypt").click();
   const rollDlg = dialogOf(page, "Roll ACME account key (letsencrypt)");
@@ -1222,9 +1236,23 @@ async function zoneCertificatesAndPqcVault({ context, base, check, label }) {
   await button(rollDlg, "Roll account key").click();
   await page.getByText("Rolled ACME account key for profile letsencrypt.").waitFor();
 
-  // Global Keys -> Managed Keys vault: create ML-DSA-65 key, rotate, CSR, download, delete.
+  // Global Keys -> Managed Keys vault: verify pagination bar (per_page=all), 409 key_in_use error, create, rotate, CSR, download, delete.
   await goTo(page, "/keys/managed", "Managed Keys");
+  await page.getByLabel("Items per page").selectOption("all");
+  await page.getByText(/Showing all \d+ managed keys?\./).waitFor();
   await check(page, "F23 Managed Keys vault");
+
+  // Error flow 2 on ManagedKeysPage: deleting a bound key (mx1-pqc) returns 409 key_in_use.
+  await button(page, "Manage key mx1-pqc of example.net").click();
+  const boundDlg = page.getByRole("dialog", { name: /^Managed key mx1-pqc/ });
+  await boundDlg.waitFor();
+  await button(boundDlg, "Delete key").click();
+  const boundDelDlg = dialogOf(page, "Delete managed key");
+  await button(boundDelDlg, "Delete key").click();
+  await boundDelDlg.getByText("Could not delete managed key").waitFor();
+  await check(page, "F23 managed key in use error");
+  await button(boundDelDlg, "Cancel").click();
+  await button(boundDlg, "Close").click();
   await button(page, "New managed key").click();
   const newKeyDlg = dialogOf(page, "New managed key");
   await newKeyDlg.getByLabel("Zone", { exact: true }).selectOption("example.net");

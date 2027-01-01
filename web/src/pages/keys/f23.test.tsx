@@ -232,24 +232,178 @@ describe("F23 Keys navigation, Zone Certificates, and Managed Keys vault", () =>
     await user.click(within(viewerDlg).getByRole("button", { name: "Close" }));
   });
 
-  it("shows Download private key for editors on zone keys with owner_record", async () => {
+  it("shows manage and download actions for editors on non-default owner_record keys when dns01_enabled is true, and hides both when dns01_enabled is false or key_id is default", async () => {
     const origAll = api.allManagedKeys.bind(api);
+    const origGet = api.getManagedKey.bind(api);
+    const origZones = api.zones.bind(api);
+
+    // Case 1: dns01_enabled === true, key_id !== "default", owner_record set -> BOTH manage & download visible.
     vi.spyOn(api, "allManagedKeys").mockImplementation(async (filter, pag, signal) => {
       const page = await origAll(filter, pag, signal);
       return {
         ...page,
         items: page.items.map((k) =>
-          k.key_id === "mx1-pqc" ? { ...k, owner_record: untrusted("mx1.example.net") } : k,
+          k.key_id === "mx1-pqc" || k.key_id === "default"
+            ? { ...k, owner_record: untrusted("mx1.example.net") }
+            : k,
         ),
       };
     });
-    const { user: editorUser } = await renderAs("editor", "/keys/managed");
+    vi.spyOn(api, "getManagedKey").mockImplementation(async (zone, keyId, signal) => {
+      const detail = await origGet(zone, keyId, signal);
+      return keyId === "mx1-pqc" || keyId === "default"
+        ? { ...detail, owner_record: untrusted("mx1.example.net") }
+        : detail;
+    });
+
+    const { user: editorUser, unmount } = await renderAs("editor", "/keys/managed");
     await screen.findByRole("heading", { level: 1, name: "Managed Keys" });
     await editorUser.click(
       await screen.findByRole("button", { name: "Manage key mx1-pqc of example.net" }),
     );
     const editorDlg = await screen.findByRole("dialog", { name: /Managed key mx1-pqc/ });
     await within(editorDlg).findByRole("button", { name: "Download private key version 1" });
+    await within(editorDlg).findByRole("button", { name: "Rotate key version" });
+    await within(editorDlg).findByRole("button", { name: "Generate PKCS#10 CSR" });
+    await within(editorDlg).findByRole("button", { name: "Delete key" });
+    await within(editorDlg).findByRole("button", { name: "Save key policy" });
+    await editorUser.click(within(editorDlg).getByRole("button", { name: "Close" }));
+
+    // Case 2: key_id === "default" even with dns01_enabled === true -> BOTH manage & download hidden.
+    await editorUser.click(
+      await screen.findByRole("button", { name: "Manage key default of example.net" }),
+    );
+    const defaultDlg = await screen.findByRole("dialog", { name: /Managed key default/ });
+    await within(defaultDlg).findByText("Current public key (SPKI PEM)");
+    expect(within(defaultDlg).queryByRole("button", { name: /Download private key/i })).toBeNull();
+    expect(within(defaultDlg).queryByRole("button", { name: "Rotate key version" })).toBeNull();
+    expect(within(defaultDlg).queryByRole("button", { name: "Generate PKCS#10 CSR" })).toBeNull();
+    expect(within(defaultDlg).queryByRole("button", { name: "Delete key" })).toBeNull();
+    expect(within(defaultDlg).queryByRole("button", { name: "Save key policy" })).toBeNull();
+    unmount();
+
+    // Case 3: dns01_enabled === false -> BOTH manage & download hidden for mx1-pqc as well.
+    vi.spyOn(api, "zones").mockImplementation(async (search, cursor, signal) => {
+      const page = await origZones(search, cursor, signal);
+      return {
+        ...page,
+        items: page.items.map((z) => ({ ...z, dns01_enabled: false })),
+      };
+    });
+
+    const { user: editorNoDns01 } = await renderAs("editor", "/keys/managed");
+    await screen.findByRole("heading", { level: 1, name: "Managed Keys" });
+    await editorNoDns01.click(
+      await screen.findByRole("button", { name: "Manage key mx1-pqc of example.net" }),
+    );
+    const noDns01Dlg = await screen.findByRole("dialog", { name: /Managed key mx1-pqc/ });
+    await within(noDns01Dlg).findByText("Current public key (SPKI PEM)");
+    expect(within(noDns01Dlg).queryByRole("button", { name: /Download private key/i })).toBeNull();
+    expect(within(noDns01Dlg).queryByRole("button", { name: "Rotate key version" })).toBeNull();
+    expect(within(noDns01Dlg).queryByRole("button", { name: "Generate PKCS#10 CSR" })).toBeNull();
+    expect(within(noDns01Dlg).queryByRole("button", { name: "Delete key" })).toBeNull();
+    expect(within(noDns01Dlg).queryByRole("button", { name: "Save key policy" })).toBeNull();
+  });
+
+  it("paginates ZoneCertificatesPage and ManagedKeysPage with PaginationBar and per_page=all", async () => {
+    const origCerts = api.allZoneCertificates.bind(api);
+    const certsSpy = vi
+      .spyOn(api, "allZoneCertificates")
+      .mockImplementation(async (filter, pag, signal) => {
+        const base = await origCerts(filter, { perPage: "all" }, signal);
+        const tpl = base.items[0];
+        if (!tpl) return base;
+        const synthetic = Array.from({ length: 28 }, (_, i) => ({
+          ...tpl,
+          cert_id: `cert-${String(i + 1)}`,
+        }));
+        if (typeof pag === "object" && pag?.perPage === "all") {
+          return {
+            ...base,
+            items: synthetic,
+            total_count: synthetic.length,
+            page: 1,
+            per_page: synthetic.length,
+            total_pages: 1,
+            truncated: false,
+          };
+        }
+        const perPage =
+          typeof pag === "object" && typeof pag?.perPage === "number" ? pag.perPage : 100;
+        const page = typeof pag === "object" && pag?.page !== undefined ? pag.page : 1;
+        const start = (page - 1) * perPage;
+        return {
+          ...base,
+          items: synthetic.slice(start, start + perPage),
+          total_count: synthetic.length,
+          page,
+          per_page: perPage,
+          total_pages: Math.ceil(synthetic.length / perPage),
+          truncated: false,
+        };
+      });
+
+    const { user, unmount } = await renderAs("admin", "/keys/zone-certificates");
+    await screen.findByText("Showing 1–28 of 28 zone certificates.");
+    const certPerPage = screen.getByLabelText("Items per page");
+    await user.selectOptions(certPerPage, "25");
+    await screen.findByText("Showing 1–25 of 28 zone certificates.");
+    expect(localStorage.getItem("udns.perPage.zoneCertificates")).toBe("25");
+    await user.click(screen.getByRole("button", { name: "Next page" }));
+    await screen.findByText("Showing 26–28 of 28 zone certificates.");
+    await user.selectOptions(screen.getByLabelText("Items per page"), "all");
+    await screen.findByText("Showing all 28 zone certificates.");
+    expect(certsSpy).toHaveBeenCalledWith(expect.anything(), { perPage: "all" }, expect.anything());
+    unmount();
+
+    const origKeys = api.allManagedKeys.bind(api);
+    const keysSpy = vi
+      .spyOn(api, "allManagedKeys")
+      .mockImplementation(async (filter, pag, signal) => {
+        const base = await origKeys(filter, { perPage: "all" }, signal);
+        const tpl = base.items[0];
+        if (!tpl) return base;
+        const synthetic = Array.from({ length: 27 }, (_, i) => ({
+          ...tpl,
+          key_id: `key-${String(i + 1)}`,
+        }));
+        if (typeof pag === "object" && pag?.perPage === "all") {
+          return {
+            items: synthetic,
+            next_cursor: null,
+            total_count: synthetic.length,
+            page: 1,
+            per_page: synthetic.length,
+            total_pages: 1,
+            truncated: false,
+          };
+        }
+        const perPage =
+          typeof pag === "object" && typeof pag?.perPage === "number" ? pag.perPage : 100;
+        const page = typeof pag === "object" && pag?.page !== undefined ? pag.page : 1;
+        const start = (page - 1) * perPage;
+        return {
+          items: synthetic.slice(start, start + perPage),
+          next_cursor: null,
+          total_count: synthetic.length,
+          page,
+          per_page: perPage,
+          total_pages: Math.ceil(synthetic.length / perPage),
+          truncated: false,
+        };
+      });
+
+    const { user: keyUser } = await renderAs("admin", "/keys/managed");
+    await screen.findByText("Showing 1–27 of 27 managed keys.");
+    const keyPerPage = screen.getByLabelText("Items per page");
+    await keyUser.selectOptions(keyPerPage, "25");
+    await screen.findByText("Showing 1–25 of 27 managed keys.");
+    expect(localStorage.getItem("udns.perPage.managedKeys")).toBe("25");
+    await keyUser.click(screen.getByRole("button", { name: "Next page" }));
+    await screen.findByText("Showing 26–27 of 27 managed keys.");
+    await keyUser.selectOptions(screen.getByLabelText("Items per page"), "all");
+    await screen.findByText("Showing all 27 managed keys.");
+    expect(keysSpy).toHaveBeenCalledWith(expect.anything(), { perPage: "all" }, expect.anything());
   });
 
   it("allows global admin without primary zones to create a global key even if dialog opens while zones are still loading", async () => {

@@ -505,4 +505,102 @@ describe("F23 Zone CertificatePage", () => {
     expect(first?.certificate_key_id).toBeUndefined();
     expect(first?.certificate_profile).toBeUndefined();
   });
+
+  it("paginates certificate version history with PaginationBar including per_page=all", async () => {
+    const origHistory = api.zoneCertificateHistory.bind(api);
+    const historySpy = vi
+      .spyOn(api, "zoneCertificateHistory")
+      .mockImplementation(async (zone, certId, pagination, signal) => {
+        const base = await origHistory(zone, certId, { perPage: "all" }, signal);
+        const template = base.items[0];
+        if (!template) return base;
+        const synthetic = Array.from({ length: 30 }, (_, idx) => ({
+          ...template,
+          version: 30 - idx,
+        }));
+        if (typeof pagination === "object" && pagination?.perPage === "all") {
+          return {
+            items: synthetic,
+            next_cursor: null,
+            total_count: synthetic.length,
+            page: 1,
+            per_page: synthetic.length,
+            total_pages: 1,
+            truncated: false,
+          };
+        }
+        const perPage =
+          typeof pagination === "object" && typeof pagination?.perPage === "number"
+            ? pagination.perPage
+            : 50;
+        const page =
+          typeof pagination === "object" && pagination?.page !== undefined ? pagination.page : 1;
+        const start = (page - 1) * perPage;
+        return {
+          items: synthetic.slice(start, start + perPage),
+          next_cursor: null,
+          total_count: synthetic.length,
+          page,
+          per_page: perPage,
+          total_pages: Math.ceil(synthetic.length / perPage),
+          truncated: false,
+        };
+      });
+
+    const { user } = await renderAs("admin", "/zones/example.net/certificate");
+    await screen.findByText("Showing 1–30 of 30 certificate versions.");
+
+    const perPageSelect = screen.getByLabelText("Items per page");
+    await user.selectOptions(perPageSelect, "25");
+    await screen.findByText("Showing 1–25 of 30 certificate versions.");
+    expect(localStorage.getItem("udns.perPage.certificateHistory")).toBe("25");
+
+    await user.click(screen.getByRole("button", { name: "Next page" }));
+    await screen.findByText("Showing 26–30 of 30 certificate versions.");
+    expect(historySpy).toHaveBeenCalledWith(
+      expect.anything(),
+      "default",
+      { page: 2, perPage: 25 },
+      expect.anything(),
+    );
+
+    await user.selectOptions(screen.getByLabelText("Items per page"), "all");
+    await screen.findByText("Showing all 30 certificate versions.");
+    expect(localStorage.getItem("udns.perPage.certificateHistory")).toBe("all");
+    expect(historySpy).toHaveBeenCalledWith(
+      expect.anything(),
+      "default",
+      { perPage: "all" },
+      expect.anything(),
+    );
+  });
+
+  it("shows existing certificates and history in read-only mode when zone.disabled is true", async () => {
+    const origZone = api.zone.bind(api);
+    vi.spyOn(api, "zone").mockImplementation(async (name, signal) => {
+      const z = await origZone(name, signal);
+      return { ...z, disabled: true };
+    });
+
+    const { container, user } = await renderAs("admin", "/zones/example.net/certificate");
+    await screen.findByText("Zone is disabled");
+    await screen.findByText("Downloads & SHA-256 hashes");
+    await screen.findByRole("button", { name: "Download privkey.pem" });
+    await screen.findByRole("button", { name: "Inspect version 1" });
+
+    // Mutation controls must be hidden while disabled.
+    expect(screen.queryByRole("button", { name: "New record certificate" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Check / Renew now" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Upload manual certificate" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Revoke" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Delete certificate" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save certificate settings" })).toBeNull();
+    expect(await seriousViolations(container)).toEqual([]);
+
+    // Historical version inspection still works read-only.
+    await user.click(screen.getByRole("button", { name: "Inspect version 1" }));
+    const histDlg = await screen.findByRole("dialog", { name: "Certificate version v1" });
+    await within(histDlg).findByRole("button", { name: "Download bound privkey.pem (v1)" });
+    await user.click(within(histDlg).getByRole("button", { name: "Close" }));
+  });
 });

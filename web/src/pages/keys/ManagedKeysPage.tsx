@@ -18,6 +18,7 @@ import type {
   Zone,
 } from "../../api/types";
 import { useAction } from "../../hooks/useAction";
+import { useListPagination, usePaginated } from "../../hooks/useListPagination";
 import { useResource } from "../../hooks/useResource";
 import { effectiveViewRole, zoneCapabilities } from "../../layout/access";
 import { useAccount, useSession } from "../../session/context";
@@ -32,9 +33,11 @@ import { DownloadButton } from "../../ui/DownloadButton";
 import { Checkbox, Radios, SelectField, TextAreaField, TextField } from "../../ui/fields";
 import { Notice } from "../../ui/Notice";
 import { useNotify } from "../../ui/notifications";
+import { PaginationBar } from "../../ui/PaginationBar";
 import { ReauthDialog } from "../../ui/ReauthDialog";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { Time } from "../../ui/Timestamp";
+import { VirtualRows } from "../../ui/VirtualList";
 import { keyOf, plain, raw } from "../../untrusted";
 import { loadAllZones, useKeysSummary } from "./context";
 
@@ -79,13 +82,16 @@ export function ManagedKeysPage() {
     keyId: string;
     ownerRecord: ManagedKey["owner_record"];
   } | null>(null);
+  const { page, perPage, setPage, setPerPage } = useListPagination("managedKeys", 100);
 
-  const keysRes = useResource(`keys/managed/${scopeFilter}/${zoneFilter}`, (signal) =>
-    api.allManagedKeys(
-      { scope: scopeFilter, zone: zoneFilter.trim() || undefined },
-      { perPage: 100 },
-      signal,
-    ),
+  const keysRes = usePaginated(
+    `keys/managed/${scopeFilter}/${zoneFilter}/${String(page)}/${String(perPage)}`,
+    (signal) =>
+      api.allManagedKeys(
+        { scope: scopeFilter, zone: zoneFilter.trim() || undefined },
+        perPage === "all" ? { perPage: "all" } : { page, perPage },
+        signal,
+      ),
   );
   const zonesRes = useResource("keys/managed-zones", loadAllZones);
   const profilesRes = useResource("zone-cert-profiles", (signal) => api.zoneCertProfiles(signal));
@@ -104,6 +110,7 @@ export function ManagedKeysPage() {
   const canCreateAny = account.administrator || manageableZones.length > 0;
   const policy = profilesRes.data?.policy ?? summary.policy ?? account.policy;
   const counts = summary.managed_keys;
+  const items = keysRes.items;
 
   const selectedZoneObj =
     selectedKey?.zone === null || selectedKey?.zone === undefined
@@ -113,21 +120,39 @@ export function ManagedKeysPage() {
     selectedZoneObj?.kind === "primary" &&
     (effectiveViewRole(selectedZoneObj, "") === "editor" ||
       effectiveViewRole(selectedZoneObj, "") === "zone_admin");
-  const canDownloadSelected = (() => {
+  const selectedZoneDns01Enabled = Boolean(selectedZoneObj?.dns01_enabled);
+  const selectedSelfServiceEligible =
+    selectedKey?.zone !== null &&
+    selectedKey?.zone !== undefined &&
+    selectedZoneDns01Enabled &&
+    canEditSelectedDefaultView &&
+    selectedKey.keyId.trim().toLowerCase() !== "default" &&
+    selectedKey.ownerRecord !== null &&
+    selectedKey.ownerRecord !== undefined &&
+    plain(selectedKey.ownerRecord).trim() !== "";
+  const canManageSelected = (() => {
     if (selectedKey === null) return false;
     if (selectedKey.zone === null || selectedKey.zone === undefined) {
       return account.administrator;
     }
     if (account.administrator) return true;
     if (selectedZoneObj === undefined) return false;
-    const caps = zoneCapabilities(selectedZoneObj);
-    if (caps.download_certificates || caps.manage_certificates) return true;
-    return (
-      canEditSelectedDefaultView &&
-      selectedKey.ownerRecord !== null &&
-      selectedKey.ownerRecord !== undefined &&
-      plain(selectedKey.ownerRecord).trim() !== ""
-    );
+    if (
+      selectedZoneObj.kind === "primary" &&
+      Boolean(zoneCapabilities(selectedZoneObj).manage_certificates)
+    ) {
+      return true;
+    }
+    return selectedSelfServiceEligible;
+  })();
+  const canDownloadSelected = (() => {
+    if (selectedKey === null) return false;
+    if (selectedKey.zone === null || selectedKey.zone === undefined) {
+      return account.administrator;
+    }
+    if (canManageSelected) return true;
+    if (selectedZoneObj === undefined) return false;
+    return Boolean(zoneCapabilities(selectedZoneObj).download_certificates);
   })();
 
   const refreshAll = () => {
@@ -164,6 +189,7 @@ export function ManagedKeysPage() {
           options={SCOPE_OPTIONS}
           onChange={(v) => {
             setScopeFilter(v as "all" | "zone" | "global");
+            if (page !== 1) setPage(1);
           }}
         />
         <TextField
@@ -171,86 +197,118 @@ export function ManagedKeysPage() {
           label="Filter by zone"
           placeholder="example.net"
           value={zoneFilter}
-          onChange={setZoneFilter}
+          onChange={(v) => {
+            setZoneFilter(v);
+            if (page !== 1) setPage(1);
+          }}
         />
       </div>
 
-      {keysRes.loading && keysRes.data === undefined ? (
+      {keysRes.loading && items === undefined ? (
         <Loading what="managed keys" />
-      ) : keysRes.error !== undefined && keysRes.data === undefined ? (
+      ) : keysRes.error !== undefined && items === undefined ? (
         <LoadError what="managed keys" error={keysRes.error} onRetry={keysRes.reload} />
-      ) : (keysRes.data?.items.length ?? 0) === 0 ? (
+      ) : items !== undefined && keysRes.totalCount === 0 && page === 1 ? (
         <p className="muted">No managed keys match the current filter.</p>
-      ) : (
-        <Table
-          label="Managed keys vault"
-          columns={[
-            "Scope / Zone",
-            "Key ID",
-            "Algorithm",
-            "Version",
-            "Rotate on renew",
-            "Bindings",
-            "Actions",
-          ]}
-        >
-          {(keysRes.data?.items ?? []).map((item) => {
-            const alg = lookupAlgorithm(plain(item.algorithm), algorithmCatalog);
-            return (
-              <Row key={`${item.zone ? keyOf(item.zone) : "@global"}:${item.key_id}`}>
-                <HeaderCell className="code">
-                  {item.global ? (
-                    <Badge tone="info">Global</Badge>
-                  ) : (
-                    <Data value={item.zone ?? ""} />
-                  )}
-                </HeaderCell>
-                <Cell label="Key ID" className="code">
-                  {item.key_id}
-                  {item.description ? (
-                    <div className="muted">
-                      <Data value={item.description} />
-                    </div>
-                  ) : null}
-                </Cell>
-                <Cell label="Algorithm">
-                  <span className="code">
-                    <Data value={item.algorithm} />
-                  </span>{" "}
-                  {alg?.post_quantum && <Badge tone="info">PQC</Badge>}
-                  {alg?.hybrid && <Badge tone="neutral">Hybrid</Badge>}
-                </Cell>
-                <Cell label="Version" className="code">
-                  v{item.current_version}
-                </Cell>
-                <Cell label="Rotate on renew">{item.rotate_on_renew ? "Yes" : "No (reuse)"}</Cell>
-                <Cell label="Bindings" className="code">
-                  {item.bindings.length === 0 ? (
-                    <span className="muted">Unbound</span>
-                  ) : (
-                    item.bindings.map((b) => plain(b)).join(", ")
-                  )}
-                </Cell>
-                <Cell className="cell-actions">
-                  <Button
-                    small
-                    aria-label={`Manage key ${item.key_id}${item.zone ? ` of ${plain(item.zone)}` : ""}`}
-                    onPress={() => {
-                      setSelectedKey({
-                        zone: item.zone ?? null,
-                        keyId: item.key_id,
-                        ownerRecord: item.owner_record ?? null,
-                      });
-                    }}
-                  >
-                    Manage
-                  </Button>
-                </Cell>
-              </Row>
-            );
-          })}
-        </Table>
-      )}
+      ) : items !== undefined ? (
+        <>
+          {items.length === 0 ? (
+            <p className="muted">This page has no managed keys.</p>
+          ) : (
+            <Table
+              label="Managed keys vault"
+              columns={[
+                "Scope / Zone",
+                "Key ID",
+                "Algorithm",
+                "Version",
+                "Rotate on renew",
+                "Bindings",
+                "Actions",
+              ]}
+            >
+              <VirtualRows
+                items={items}
+                enabled={perPage === "all"}
+                colSpan={7}
+                renderRow={(item) => {
+                  const alg = lookupAlgorithm(plain(item.algorithm), algorithmCatalog);
+                  return (
+                    <Row key={`${item.zone ? keyOf(item.zone) : "@global"}:${item.key_id}`}>
+                      <HeaderCell className="code">
+                        {item.global ? (
+                          <Badge tone="info">Global</Badge>
+                        ) : (
+                          <Data value={item.zone ?? ""} />
+                        )}
+                      </HeaderCell>
+                      <Cell label="Key ID" className="code">
+                        {item.key_id}
+                        {item.description ? (
+                          <div className="muted">
+                            <Data value={item.description} />
+                          </div>
+                        ) : null}
+                      </Cell>
+                      <Cell label="Algorithm">
+                        <span className="code">
+                          <Data value={item.algorithm} />
+                        </span>{" "}
+                        {alg?.post_quantum && <Badge tone="info">PQC</Badge>}
+                        {alg?.hybrid && <Badge tone="neutral">Hybrid</Badge>}
+                      </Cell>
+                      <Cell label="Version" className="code">
+                        v{item.current_version}
+                      </Cell>
+                      <Cell label="Rotate on renew">
+                        {item.rotate_on_renew ? "Yes" : "No (reuse)"}
+                      </Cell>
+                      <Cell label="Bindings" className="code">
+                        {item.bindings.length === 0 ? (
+                          <span className="muted">Unbound</span>
+                        ) : (
+                          item.bindings.map((b) => plain(b)).join(", ")
+                        )}
+                      </Cell>
+                      <Cell className="cell-actions">
+                        <Button
+                          small
+                          aria-label={`Manage key ${item.key_id}${item.zone ? ` of ${plain(item.zone)}` : ""}`}
+                          onPress={() => {
+                            setSelectedKey({
+                              zone: item.zone ?? null,
+                              keyId: item.key_id,
+                              ownerRecord: item.owner_record ?? null,
+                            });
+                          }}
+                        >
+                          Manage
+                        </Button>
+                      </Cell>
+                    </Row>
+                  );
+                }}
+              />
+            </Table>
+          )}
+          <PaginationBar
+            what="managed keys"
+            singular="managed key"
+            shownCount={items.length}
+            totalCount={keysRes.totalCount}
+            page={page}
+            perPage={perPage}
+            totalPages={keysRes.totalPages}
+            truncated={keysRes.truncated}
+            loading={keysRes.loading}
+            onPageChange={setPage}
+            onPerPageChange={setPerPage}
+            onSwitchToPaginated={() => {
+              setPerPage(100);
+            }}
+          />
+        </>
+      ) : null}
 
       {creating && (
         <CreateManagedKeyDialog
@@ -274,14 +332,10 @@ export function ManagedKeysPage() {
         <ManagedKeyDetailDialog
           zone={selectedKey.zone ?? null}
           keyId={selectedKey.keyId}
-          canManage={
-            selectedKey.zone === null || selectedKey.zone === undefined
-              ? account.administrator
-              : account.administrator ||
-                manageableZones.some((z) => raw(z.name) === raw(selectedKey.zone ?? ""))
-          }
+          canManage={canManageSelected}
           canDownload={canDownloadSelected}
           canEditDefaultView={canEditSelectedDefaultView}
+          zoneDns01Enabled={selectedZoneDns01Enabled}
           algorithmCatalog={algorithmCatalog}
           requireReauth={Boolean(policy?.require_reauth_for_download)}
           requireEncrypted={Boolean(policy?.require_encrypted_export)}
@@ -513,6 +567,7 @@ function ManagedKeyDetailDialog({
   canManage,
   canDownload,
   canEditDefaultView,
+  zoneDns01Enabled,
   algorithmCatalog,
   requireReauth,
   requireEncrypted,
@@ -526,6 +581,7 @@ function ManagedKeyDetailDialog({
   canManage: boolean;
   canDownload: boolean;
   canEditDefaultView: boolean;
+  zoneDns01Enabled: boolean;
   algorithmCatalog: readonly AlgorithmOption[];
   requireReauth: boolean;
   requireEncrypted: boolean;
@@ -546,14 +602,17 @@ function ManagedKeyDetailDialog({
 
   const key = detailRes.data;
   const algInfo = key ? lookupAlgorithm(plain(key.algorithm), algorithmCatalog) : undefined;
-  const effectiveCanDownload =
-    canDownload ||
-    (zone !== null &&
-      zone !== undefined &&
-      canEditDefaultView &&
-      key?.owner_record !== null &&
-      key?.owner_record !== undefined &&
-      plain(key.owner_record).trim() !== "");
+  const selfServiceFromDetail =
+    zone !== null &&
+    zone !== undefined &&
+    zoneDns01Enabled &&
+    canEditDefaultView &&
+    keyId.trim().toLowerCase() !== "default" &&
+    key?.owner_record !== null &&
+    key?.owner_record !== undefined &&
+    plain(key.owner_record).trim() !== "";
+  const effectiveCanManage = canManage || selfServiceFromDetail;
+  const effectiveCanDownload = canDownload || selfServiceFromDetail;
 
   return (
     <Dialog
@@ -634,7 +693,7 @@ function ManagedKeyDetailDialog({
             </div>
           )}
 
-          {canManage && (
+          {effectiveCanManage && (
             <>
               <div className="row">
                 <Button

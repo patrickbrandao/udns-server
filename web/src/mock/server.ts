@@ -8405,6 +8405,31 @@ function canDownloadZoneCert(
   return false;
 }
 
+function canManageZoneManagedKey(
+  user: StoredUser,
+  zone: StoredZone,
+  key: StoredManagedKey,
+): boolean {
+  if (canManageZoneCert(user, zone)) return true;
+  const ev = evalZone(user, zone);
+  return (
+    key.key_id !== "default" &&
+    key.owner_record !== null &&
+    key.owner_record.trim() !== "" &&
+    isZoneDns01Active(zone) &&
+    (ev.defaultViewRole === "editor" || ev.defaultViewRole === "zone_admin")
+  );
+}
+
+function canDownloadZoneManagedKey(
+  user: StoredUser,
+  zone: StoredZone,
+  key: StoredManagedKey,
+): boolean {
+  if (canDownloadZoneCert(user, zone)) return true;
+  return canManageZoneManagedKey(user, zone, key);
+}
+
 function computeZoneCertsSummary(user: StoredUser) {
   let total = 0;
   let active = 0;
@@ -8867,7 +8892,7 @@ function zoneCertSingleRoute(
       const items = (existing?.history ?? []).map((v) =>
         viewCertVersionSummary(zone.name, certId, v),
       );
-      return paginateExtended(items, ctx, { defaultLimit: 50, maxLimit: 500, allowAll: true });
+      return paginateExtended(items, ctx, { defaultLimit: 50, maxLimit: 1000, allowAll: true });
     }
     const verNum = Number(arg);
     const ver = existing?.history.find((v) => v.version === verNum);
@@ -9162,7 +9187,7 @@ function managedKeysRoute(ctx: Context, user: StoredUser, zone: StoredZone | nul
     }
     if (ctx.method === "PUT") {
       if (zone === null) requireAdministrator(user);
-      else if (!canManageZoneCert(user, zone)) {
+      else if (!canManageZoneManagedKey(user, zone, key)) {
         throw new Failure("forbidden", "You do not have permission to update this key.");
       }
       const body = ctx.body as UpdateManagedKeyRequest;
@@ -9183,7 +9208,7 @@ function managedKeysRoute(ctx: Context, user: StoredUser, zone: StoredZone | nul
     }
     if (ctx.method === "DELETE") {
       if (zone === null) requireAdministrator(user);
-      else if (!canManageZoneCert(user, zone)) {
+      else if (!canManageZoneManagedKey(user, zone, key)) {
         throw new Failure("forbidden", "You do not have permission to delete this key.");
       }
       if (key.bindings.length > 0) {
@@ -9201,7 +9226,7 @@ function managedKeysRoute(ctx: Context, user: StoredUser, zone: StoredZone | nul
 
   if (sub === "rotate" && ctx.method === "POST") {
     if (zone === null) requireAdministrator(user);
-    else if (!canManageZoneCert(user, zone)) {
+    else if (!canManageZoneManagedKey(user, zone, key)) {
       throw new Failure("forbidden", "You do not have permission to rotate this key.");
     }
     const body = (ctx.body ?? {}) as RotateManagedKeyRequest;
@@ -9262,7 +9287,7 @@ function managedKeysRoute(ctx: Context, user: StoredUser, zone: StoredZone | nul
 
   if (sub === "csr" && ctx.method === "POST") {
     if (zone === null) requireAdministrator(user);
-    else if (!canManageZoneCert(user, zone)) {
+    else if (!canManageZoneManagedKey(user, zone, key)) {
       throw new Failure("forbidden", "You do not have permission to generate a CSR for this key.");
     }
     const alg = lookupAlgorithm(key.algorithm);
@@ -9289,12 +9314,13 @@ function managedKeysRoute(ctx: Context, user: StoredUser, zone: StoredZone | nul
   if (sub === "versions") {
     if (verStr === undefined && ctx.method === "GET") {
       const items = key.versions.map((v) => viewManagedKeyVer(key.key_id, v));
-      return paginateExtended(items, ctx, { defaultLimit: 50, maxLimit: 500, allowAll: true });
+      return paginateExtended(items, ctx, { defaultLimit: 50, maxLimit: 1000, allowAll: true });
     }
     const verNum = verStr === "latest" ? key.current_version : Number(verStr);
     const ver = key.versions.find((v) => v.version === verNum);
     if (!ver) throw notFound();
-    const canDownload = zone === null ? user.administrator : canDownloadZoneCert(user, zone);
+    const canDownload =
+      zone === null ? user.administrator : canDownloadZoneManagedKey(user, zone, key);
     if (!canDownload) {
       throw new Failure("forbidden", "You do not have permission to download this private key.");
     }

@@ -3,6 +3,7 @@ import { Link } from "react-router";
 import { api } from "../../api/client";
 import type { ZoneCertProfileInfo, ZoneCertStatus } from "../../api/types";
 import { useAction } from "../../hooks/useAction";
+import { useListPagination, usePaginated } from "../../hooks/useListPagination";
 import { useResource } from "../../hooks/useResource";
 import { useAccount } from "../../session/context";
 import { ActionError, Loading, LoadError } from "../../ui/Async";
@@ -14,8 +15,10 @@ import { Data, DataList } from "../../ui/Data";
 import { Dialog } from "../../ui/Dialog";
 import { SelectField, TextField } from "../../ui/fields";
 import { useNotify } from "../../ui/notifications";
+import { PaginationBar } from "../../ui/PaginationBar";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { Time } from "../../ui/Timestamp";
+import { VirtualRows } from "../../ui/VirtualList";
 import { addressPart, keyOf, plain } from "../../untrusted";
 import { useKeysSummary } from "./context";
 
@@ -50,22 +53,26 @@ export function ZoneCertificatesPage() {
   const [zoneFilter, setZoneFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState<ZoneCertStatus | "">("");
   const [rollingProfile, setRollingProfile] = useState<ZoneCertProfileInfo | null>(null);
+  const { page, perPage, setPage, setPerPage } = useListPagination("zoneCertificates", 100);
 
-  const inventory = useResource(`keys/zone-certificates/${zoneFilter}/${statusFilter}`, (signal) =>
-    api.allZoneCertificates(
-      {
-        zone: zoneFilter.trim() || undefined,
-        status: statusFilter || undefined,
-      },
-      { perPage: 100 },
-      signal,
-    ),
+  const inventory = usePaginated(
+    `keys/zone-certificates/${zoneFilter}/${statusFilter}/${String(page)}/${String(perPage)}`,
+    (signal) =>
+      api.allZoneCertificates(
+        {
+          zone: zoneFilter.trim() || undefined,
+          status: statusFilter || undefined,
+        },
+        perPage === "all" ? { perPage: "all" } : { page, perPage },
+        signal,
+      ),
   );
   const profilesRes = useResource("keys/zone-cert-profiles", (signal) =>
     api.zoneCertProfiles(signal),
   );
 
   const counts = summary.zone_certificates;
+  const items = inventory.items;
 
   return (
     <div className="stack-wide">
@@ -85,7 +92,10 @@ export function ZoneCertificatesPage() {
           label="Filter by zone"
           placeholder="example.net"
           value={zoneFilter}
-          onChange={setZoneFilter}
+          onChange={(v) => {
+            setZoneFilter(v);
+            if (page !== 1) setPage(1);
+          }}
         />
         <SelectField
           label="Status"
@@ -93,57 +103,93 @@ export function ZoneCertificatesPage() {
           options={STATUS_FILTER_OPTIONS}
           onChange={(v) => {
             setStatusFilter(v as ZoneCertStatus | "");
+            if (page !== 1) setPage(1);
           }}
         />
       </div>
 
-      {inventory.loading && inventory.data === undefined ? (
+      {inventory.loading && items === undefined ? (
         <Loading what="zone certificates" />
-      ) : inventory.error !== undefined && inventory.data === undefined ? (
+      ) : inventory.error !== undefined && items === undefined ? (
         <LoadError what="zone certificates" error={inventory.error} onRetry={inventory.reload} />
-      ) : (inventory.data?.items.length ?? 0) === 0 ? (
+      ) : items !== undefined && inventory.totalCount === 0 && page === 1 ? (
         <p className="muted">No zone or record certificates match the current filter.</p>
-      ) : (
-        <Table
-          label="Zone certificates inventory"
-          columns={["Zone", "Certificate", "Status", "Mode", "Algorithm", "SANs", "Valid until"]}
-        >
-          {(inventory.data?.items ?? []).map((item) => (
-            <Row key={`${keyOf(item.zone)}:${item.cert_id}`}>
-              <HeaderCell className="code">
-                <Link
-                  to={`/zones/${addressPart(item.zone)}/certificate${item.cert_id === "default" ? "" : `?cert=${encodeURIComponent(item.cert_id)}`}`}
-                >
-                  <Data value={item.zone} />
-                </Link>
-              </HeaderCell>
-              <Cell label="Certificate" className="code">
-                {item.cert_id}
-                {item.scope === "record" && item.record_name ? (
-                  <div className="muted">
-                    <Data value={item.record_name} />
-                  </div>
-                ) : null}
-              </Cell>
-              <Cell label="Status">
-                <CertStatusBadge status={item.status} />
-              </Cell>
-              <Cell label="Mode">
-                <Badge tone="neutral">{item.mode === "manual" ? "Manual" : "ACME"}</Badge>
-              </Cell>
-              <Cell label="Algorithm" className="code">
-                {item.key_algorithm ? <Data value={item.key_algorithm} /> : "auto"}
-              </Cell>
-              <Cell label="SANs" className="code">
-                {item.sans.length === 0 ? "—" : <DataList values={item.sans} />}
-              </Cell>
-              <Cell label="Valid until">
-                {item.not_after ? <Time value={item.not_after} /> : "—"}
-              </Cell>
-            </Row>
-          ))}
-        </Table>
-      )}
+      ) : items !== undefined ? (
+        <>
+          {items.length === 0 ? (
+            <p className="muted">This page has no zone certificates.</p>
+          ) : (
+            <Table
+              label="Zone certificates inventory"
+              columns={[
+                "Zone",
+                "Certificate",
+                "Status",
+                "Mode",
+                "Algorithm",
+                "SANs",
+                "Valid until",
+              ]}
+            >
+              <VirtualRows
+                items={items}
+                enabled={perPage === "all"}
+                colSpan={7}
+                renderRow={(item) => (
+                  <Row key={`${keyOf(item.zone)}:${item.cert_id}`}>
+                    <HeaderCell className="code">
+                      <Link
+                        to={`/zones/${addressPart(item.zone)}/certificate${item.cert_id === "default" ? "" : `?cert=${encodeURIComponent(item.cert_id)}`}`}
+                      >
+                        <Data value={item.zone} />
+                      </Link>
+                    </HeaderCell>
+                    <Cell label="Certificate" className="code">
+                      {item.cert_id}
+                      {item.scope === "record" && item.record_name ? (
+                        <div className="muted">
+                          <Data value={item.record_name} />
+                        </div>
+                      ) : null}
+                    </Cell>
+                    <Cell label="Status">
+                      <CertStatusBadge status={item.status} />
+                    </Cell>
+                    <Cell label="Mode">
+                      <Badge tone="neutral">{item.mode === "manual" ? "Manual" : "ACME"}</Badge>
+                    </Cell>
+                    <Cell label="Algorithm" className="code">
+                      {item.key_algorithm ? <Data value={item.key_algorithm} /> : "auto"}
+                    </Cell>
+                    <Cell label="SANs" className="code">
+                      {item.sans.length === 0 ? "—" : <DataList values={item.sans} />}
+                    </Cell>
+                    <Cell label="Valid until">
+                      {item.not_after ? <Time value={item.not_after} /> : "—"}
+                    </Cell>
+                  </Row>
+                )}
+              />
+            </Table>
+          )}
+          <PaginationBar
+            what="zone certificates"
+            singular="zone certificate"
+            shownCount={items.length}
+            totalCount={inventory.totalCount}
+            page={page}
+            perPage={perPage}
+            totalPages={inventory.totalPages}
+            truncated={inventory.truncated}
+            loading={inventory.loading}
+            onPageChange={setPage}
+            onPerPageChange={setPerPage}
+            onSwitchToPaginated={() => {
+              setPerPage(100);
+            }}
+          />
+        </>
+      ) : null}
 
       <section className="card stack" aria-labelledby="acme-profiles-heading">
         <h2 id="acme-profiles-heading">ACME provider profiles &amp; shared cluster accounts</h2>

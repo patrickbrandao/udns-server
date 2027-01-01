@@ -59,6 +59,9 @@ const refusals = [
   /^412 PUT \/api\/v1\/zones\/0\.18\.198\.in-addr\.arpa\/generate\/[0-9A-Za-z_-]+$/,
   // F22 global search error flow (invalid RE2 regex 422).
   "422 GET /api/v1/search/records",
+  // F23 zone certificates & managed keys error flows (duplicate key 409, invalid manual cert PEM 422).
+  `409 POST /api/v1/zones/${zone}/keys`,
+  `422 PUT /api/v1/zones/${zone}/certificate/upload`,
   "503 GET /api/v1/servers",
   // F4 query logging, debug mode, audit and access error flows.
   `412 PUT /api/v1/zones/${zone}/query-log`,
@@ -1834,6 +1837,16 @@ async function f23RealFlow({ context, page, check, label, mine, temporary }) {
   await button(newDlg, "Generate key").click();
   await page.getByText("Managed key real-pqc-key created.").waitFor();
 
+  // Error flow 1 on Managed Keys: duplicate key ID returns 409 name_in_use from the real Go server.
+  await button(page, "New managed key").click();
+  const dupKeyDlg = dialogOf(page, "New managed key");
+  await dupKeyDlg.getByLabel("Zone", { exact: true }).selectOption(zone);
+  await dupKeyDlg.getByLabel("Key ID", { exact: true }).fill("real-pqc-key");
+  await button(dupKeyDlg, "Generate key").click();
+  await dupKeyDlg.getByText("Could not create managed key").waitFor();
+  await check(page, "F23 real duplicate managed key error");
+  await button(dupKeyDlg, "Cancel").click();
+
   await button(page, `Manage key real-pqc-key of ${zone}`).click();
   const detailDlg = page.getByRole("dialog", { name: /^Managed key real-pqc-key/ });
   await detailDlg.waitFor();
@@ -1859,6 +1872,13 @@ async function f23RealFlow({ context, page, check, label, mine, temporary }) {
 
   await button(detailDlg, "Download private key version 1").click();
   const expDlg = dialogOf(page, "Download private key real-pqc-key v1");
+  // Error flow 2 on Managed Keys: short export passphrase (< 12 chars) is rejected before download.
+  await expDlg.getByLabel("Export format", { exact: true }).selectOption("pkcs8_encrypted_pem");
+  await expDlg.getByLabel("Encryption passphrase", { exact: true }).fill("short");
+  await button(expDlg, "Download private key").click();
+  await expDlg.getByText("Enter a passphrase of at least 12 characters.").waitFor();
+  await check(page, "F23 real short export passphrase error");
+  await expDlg.getByLabel("Export format", { exact: true }).selectOption("pkcs8_pem");
   await expDlg.getByLabel("PQC PKCS#8 encoding", { exact: true }).selectOption("seed");
   await button(expDlg, "Download private key").click();
   await expDlg.getByText("Private key material").waitFor();
@@ -1874,10 +1894,17 @@ async function f23RealFlow({ context, page, check, label, mine, temporary }) {
   await button(dialogOf(page, "Delete managed key"), "Delete key").click();
   await page.getByText("Managed key real-pqc-key deleted.").waitFor();
 
-  // Zone Certificate tab on real server.
+  // Zone Certificate tab on real server + error flow 3: invalid manual certificate PEM (422).
   await rest(page);
   await goTo(page, `/zones/${zone}/certificate`, `${zone} Certificate`);
   await check(page, "F23 real Zone Certificate tab");
+  await button(page, "Upload manual certificate").click();
+  const uploadDlg = dialogOf(page, "Upload manual certificate");
+  await uploadDlg.getByLabel("Certificate chain (PEM)").fill("not-a-valid-pem-certificate");
+  await button(uploadDlg, "Upload certificate").click();
+  await uploadDlg.locator(".field-error").waitFor();
+  await check(page, "F23 real invalid manual cert PEM error");
+  await button(uploadDlg, "Cancel").click();
 }
 
 /** F21 $GENERATE tab, Live Preview 5+5, 412 conflict resync, IP/FQDN simulator + 1-click override, compact banner, and BIND generate_mode against the real Go server. */

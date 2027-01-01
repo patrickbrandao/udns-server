@@ -26,6 +26,7 @@ import type {
   ZoneCertProfileInfo,
 } from "../../api/types";
 import { useAction } from "../../hooks/useAction";
+import { useListPagination, usePaginated } from "../../hooks/useListPagination";
 import { useResource } from "../../hooks/useResource";
 import { effectiveViewRole } from "../../layout/access";
 import { useAccount, useSession } from "../../session/context";
@@ -40,9 +41,11 @@ import { triggerFileDownload, triggerJsonDownload } from "../../ui/downloadText"
 import { Checkbox, SelectField, TextAreaField, TextField } from "../../ui/fields";
 import { Notice } from "../../ui/Notice";
 import { useNotify } from "../../ui/notifications";
+import { PaginationBar } from "../../ui/PaginationBar";
 import { ReauthDialog } from "../../ui/ReauthDialog";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { Time } from "../../ui/Timestamp";
+import { VirtualRows } from "../../ui/VirtualList";
 import { keyOf, plain } from "../../untrusted";
 import { useZone } from "./context";
 
@@ -154,36 +157,63 @@ export function CertificatePage() {
   const notify = useNotify();
   const [params, setParams] = useSearchParams();
   const selectedCertId = (params.get("cert") ?? "default").trim() || "default";
-  const [defaultForbidden, setDefaultForbidden] = useState(false);
+  const [defaultForbiddenZone, setDefaultForbiddenZone] = useState<string | null>(null);
+  const {
+    page: historyPage,
+    perPage: historyPerPage,
+    setPage: setHistoryPage,
+    setPerPage: setHistoryPerPage,
+  } = useListPagination("certificateHistory", 50);
 
-  const isIneligible =
-    zone.kind !== "primary" || zone.disabled === true || isReverseZoneName(plain(zone.name));
+  const isIneligible = zone.kind !== "primary" || isReverseZoneName(plain(zone.name));
+  const isZoneDisabled = zone.disabled === true;
+  const zoneKey = keyOf(zone.name);
 
   const listResource = useResource(
-    isIneligible ? "zone-certs/ineligible" : `zone-certs/${keyOf(zone.name)}`,
+    isIneligible ? "zone-certs/ineligible" : `zone-certs/${zoneKey}`,
     (signal) =>
       isIneligible
         ? Promise.resolve({ items: [] as ZoneCertificate[], next_cursor: null })
         : api.listZoneCertificates(zone.name, { perPage: "all" }, signal),
   );
   const selectedResource = useResource(
-    isIneligible ? "zone-cert/ineligible" : `zone-cert/${keyOf(zone.name)}/${selectedCertId}`,
+    isIneligible ? "zone-cert/ineligible" : `zone-cert/${zoneKey}/${selectedCertId}`,
     (signal) =>
       isIneligible
         ? Promise.resolve(undefined)
         : selectedCertId === "default"
-          ? api.zoneCertificate(zone.name, signal)
+          ? api.zoneCertificate(zone.name, signal).then(
+              (data) => {
+                setDefaultForbiddenZone((prev) => (prev === zoneKey ? null : prev));
+                return data;
+              },
+              (error: unknown) => {
+                if (error instanceof ApiError && error.status === 403) {
+                  setDefaultForbiddenZone(zoneKey);
+                } else {
+                  setDefaultForbiddenZone((prev) => (prev === zoneKey ? null : prev));
+                }
+                throw error;
+              },
+            )
           : api.getZoneCertificate(zone.name, selectedCertId, signal),
   );
-  const historyResource = useResource(
+  const historyResource = usePaginated(
     isIneligible
       ? "zone-cert-history/ineligible"
-      : `zone-cert-history/${keyOf(zone.name)}/${selectedCertId}`,
+      : `zone-cert-history/${zoneKey}/${selectedCertId}/${String(historyPage)}/${String(historyPerPage)}`,
     (signal) =>
       isIneligible
         ? Promise.resolve({ items: [] as ZoneCertificateVersionSummary[], next_cursor: null })
         : api
-            .zoneCertificateHistory(zone.name, selectedCertId, { perPage: 50 }, signal)
+            .zoneCertificateHistory(
+              zone.name,
+              selectedCertId,
+              historyPerPage === "all"
+                ? { perPage: "all" }
+                : { page: historyPage, perPage: historyPerPage },
+              signal,
+            )
             .catch((error: unknown) => {
               if (isExpectedQuietError(error)) {
                 return { items: [] as ZoneCertificateVersionSummary[], next_cursor: null };
@@ -267,6 +297,7 @@ export function CertificatePage() {
         const next = new URLSearchParams(prev);
         if (certId === "default") next.delete("cert");
         else next.set("cert", certId);
+        next.delete("page");
         return next;
       },
       { replace: true },
@@ -283,9 +314,10 @@ export function CertificatePage() {
     selectedCertId === "default" &&
     selectedResource.error instanceof ApiError &&
     selectedResource.error.status === 403;
-  if (defaultCertForbidden && !defaultForbidden) {
-    setDefaultForbidden(true);
-  }
+  const hasDefaultInList = certItems?.some((item) => item.cert_id === "default") ?? false;
+  const defaultForbidden =
+    defaultCertForbidden || (defaultForbiddenZone === zoneKey && !hasDefaultInList);
+
   const firstVisibleRecordCert = useMemo(
     () => (certItems ?? []).find((item) => item.cert_id !== "default"),
     [certItems],
@@ -297,6 +329,7 @@ export function CertificatePage() {
       (prev) => {
         const next = new URLSearchParams(prev);
         next.set("cert", firstVisibleRecordCert.cert_id);
+        next.delete("page");
         return next;
       },
       { replace: true },
@@ -309,10 +342,12 @@ export function CertificatePage() {
 
   const isRecordSelfService =
     cert?.scope === "record" && Boolean(zone.dns01_enabled) && canEditDefaultView;
-  const canManageThis = canManageCertificates || isRecordSelfService;
-  const canDownloadThis = canDownloadCertificates || canManageThis;
+  const hasManagePermission = canManageCertificates || isRecordSelfService;
+  const canManageThis = !isZoneDisabled && hasManagePermission;
+  const canDownloadThis = canDownloadCertificates || hasManagePermission;
   const canCreateRecordCert =
-    canManageCertificates || (Boolean(zone.dns01_enabled) && canEditDefaultView);
+    !isZoneDisabled &&
+    (canManageCertificates || (Boolean(zone.dns01_enabled) && canEditDefaultView));
 
   const effectiveEncrypt = requireEncrypted || encryptDownload;
   const showPqcFormat = supportsPqcEncodingFormat(
@@ -414,12 +449,22 @@ export function CertificatePage() {
     return (
       <Notice tone="info" title="Certificates are unavailable for this zone">
         <p>
-          Automatic and managed TLS certificates are only supported for active forward primary
-          zones. Reverse zones, secondary zones, and disabled zones are ineligible.
+          Automatic and managed TLS certificates are only supported for forward primary zones.
+          Reverse zones and secondary zones are ineligible.
         </p>
       </Notice>
     );
   }
+
+  const disabledNotice = isZoneDisabled ? (
+    <Notice tone="warning" title="Zone is disabled">
+      <p>
+        This zone is disabled. Existing certificates and version history remain available in
+        read-only mode, while issuing, renewing, uploading, or editing certificates is paused until
+        the zone is re-enabled.
+      </p>
+    </Notice>
+  ) : null;
 
   if (defaultCertForbidden) {
     if (listResource.loading && listResource.data === undefined) {
@@ -442,6 +487,7 @@ export function CertificatePage() {
     }
     return (
       <div className="stack-wide">
+        {disabledNotice}
         <div className="toolbar">
           <p className="toolbar-text">
             No per-record TLS certificates are currently visible in your record-rules scope.
@@ -517,8 +563,11 @@ export function CertificatePage() {
   const curlSnippet = `curl -fsSL -H "Authorization: Bearer $UDNS_API_TOKEN" \\\n  ${shellQuote(`${certApiPrefix}/files/fullchain.pem`)} -o fullchain.pem`;
   const pullSnippet = `udns-server cert pull \\\n  --url ${shellQuote(serverUrl)} \\\n  --token "$UDNS_API_TOKEN" \\\n  --zone ${shellQuote(zoneText)} \\\n  --cert ${shellQuote(canonicalCertId)} \\\n  --out ${shellQuote(`/etc/ssl/udns/${zoneText}`)} \\\n  --reload-cmd 'systemctl reload nginx'`;
 
+  const historyItems = historyResource.items;
+
   return (
     <div className="stack-wide">
+      {disabledNotice}
       <div className="toolbar">
         <div className="toolbar-text">
           <SelectField
@@ -858,58 +907,87 @@ export function CertificatePage() {
           <code>retention.certificates</code> (default 5 years) and stay atomically bound to their
           private key version.
         </p>
-        {historyResource.loading && historyResource.data === undefined ? (
+        {historyResource.loading && historyItems === undefined ? (
           <Loading what="certificate history" />
-        ) : historyResource.error !== undefined && historyResource.data === undefined ? (
+        ) : historyResource.error !== undefined && historyItems === undefined ? (
           <LoadError
             what="certificate history"
             error={historyResource.error}
             onRetry={historyResource.reload}
           />
-        ) : (historyResource.data?.items.length ?? 0) === 0 ? (
+        ) : historyItems !== undefined && historyResource.totalCount === 0 && historyPage === 1 ? (
           <p className="muted">No issued certificate versions yet.</p>
-        ) : (
-          <Table
-            label="Certificate version history"
-            columns={["Version", "Mode", "Key", "Issuer", "Valid until", "Status", "Actions"]}
-          >
-            {(historyResource.data?.items ?? []).map((v) => (
-              <Row key={v.version}>
-                <HeaderCell className="code">v{v.version}</HeaderCell>
-                <Cell label="Mode">{v.mode}</Cell>
-                <Cell label="Key" className="code">
-                  {v.key_id} v{v.key_version} (<Data value={v.key_algorithm} />)
-                </Cell>
-                <Cell label="Issuer">
-                  <Data value={v.issuer} />
-                </Cell>
-                <Cell label="Valid until">{v.not_after ? <Time value={v.not_after} /> : "—"}</Cell>
-                <Cell label="Status">
-                  {v.revoked_at ? (
-                    <Badge tone="danger">
-                      Revoked{v.revocation_reason ? ` (${plain(v.revocation_reason)})` : ""}
-                    </Badge>
-                  ) : v.version === cert.current_version ? (
-                    <Badge tone="ok">Current</Badge>
-                  ) : (
-                    <Badge tone="neutral">Historical</Badge>
+        ) : historyItems !== undefined ? (
+          <>
+            {historyItems.length === 0 ? (
+              <p className="muted">This page has no certificate versions.</p>
+            ) : (
+              <Table
+                label="Certificate version history"
+                columns={["Version", "Mode", "Key", "Issuer", "Valid until", "Status", "Actions"]}
+              >
+                <VirtualRows
+                  items={historyItems}
+                  enabled={historyPerPage === "all"}
+                  colSpan={7}
+                  renderRow={(v) => (
+                    <Row key={v.version}>
+                      <HeaderCell className="code">v{v.version}</HeaderCell>
+                      <Cell label="Mode">{v.mode}</Cell>
+                      <Cell label="Key" className="code">
+                        {v.key_id} v{v.key_version} (<Data value={v.key_algorithm} />)
+                      </Cell>
+                      <Cell label="Issuer">
+                        <Data value={v.issuer} />
+                      </Cell>
+                      <Cell label="Valid until">
+                        {v.not_after ? <Time value={v.not_after} /> : "—"}
+                      </Cell>
+                      <Cell label="Status">
+                        {v.revoked_at ? (
+                          <Badge tone="danger">
+                            Revoked{v.revocation_reason ? ` (${plain(v.revocation_reason)})` : ""}
+                          </Badge>
+                        ) : v.version === cert.current_version ? (
+                          <Badge tone="ok">Current</Badge>
+                        ) : (
+                          <Badge tone="neutral">Historical</Badge>
+                        )}
+                      </Cell>
+                      <Cell className="cell-actions">
+                        <Button
+                          small
+                          aria-label={`Inspect version ${String(v.version)}`}
+                          onPress={() => {
+                            setInspectingVersion(v.version);
+                          }}
+                        >
+                          Inspect
+                        </Button>
+                      </Cell>
+                    </Row>
                   )}
-                </Cell>
-                <Cell className="cell-actions">
-                  <Button
-                    small
-                    aria-label={`Inspect version ${String(v.version)}`}
-                    onPress={() => {
-                      setInspectingVersion(v.version);
-                    }}
-                  >
-                    Inspect
-                  </Button>
-                </Cell>
-              </Row>
-            ))}
-          </Table>
-        )}
+                />
+              </Table>
+            )}
+            <PaginationBar
+              what="certificate versions"
+              singular="certificate version"
+              shownCount={historyItems.length}
+              totalCount={historyResource.totalCount}
+              page={historyPage}
+              perPage={historyPerPage}
+              totalPages={historyResource.totalPages}
+              truncated={historyResource.truncated}
+              loading={historyResource.loading}
+              onPageChange={setHistoryPage}
+              onPerPageChange={setHistoryPerPage}
+              onSwitchToPaginated={() => {
+                setHistoryPerPage(50);
+              }}
+            />
+          </>
+        ) : null}
       </section>
 
       {/* Snippets */}
