@@ -2146,3 +2146,276 @@ func TestZoneCertCoordinatorTask164PerCertChallengeCleanup(t *testing.T) {
 		}
 	})
 }
+
+func TestZoneCertCoordinatorRecreateAfterDeleteKeepHistory(t *testing.T) {
+	newCoordEnv := func(t *testing.T) (*store.Store, dns.Name, *ZoneCertCoordinator, *coordTestACME, time.Time) {
+		t.Helper()
+		st := openTestCertStore(t)
+		z := mustCreatePrimaryZone(t, st, "example.com.", store.ZoneData{})
+		now := time.Date(2027, 1, 1, 4, 0, 0, 0, time.UTC)
+		ca := newCoordTestACME(t, st, z, func() time.Time { return now })
+
+		quorum := &stubQuorumProvider{
+			quorum: usync.QuorumStatus{SelfID: st.ServerID(), SelfReady: true, ConnectedSynced: 0, TotalServers: 1, HasQuorum: true},
+		}
+		cfgFn := func() config.ZoneCertificatesConfig {
+			return config.ZoneCertificatesConfig{
+				Enabled:                true,
+				DefaultProfile:         "testca",
+				DefaultIncludeApex:     true,
+				DefaultIncludeWildcard: false,
+				RequireQuorum:          false,
+				DelegationCheck: config.DelegationCheckConfig{
+					Mode: config.DelegationCheckDisabled,
+				},
+				Profiles: map[string]config.ZoneCertProfileConfig{
+					"testca": {
+						Directory:           ca.server.URL + "/directory",
+						AcceptTerms:         true,
+						ChallengeType:       config.ACMEChallengeDNS01,
+						AccountKeyAlgorithm: "ecdsa-p256",
+						DefaultKeyAlgorithm: "ecdsa-p256",
+					},
+				},
+			}
+		}
+
+		coord, err := NewZoneCertCoordinator(ZoneCertCoordinatorConfig{
+			Store:              st,
+			Quorum:             quorum,
+			Config:             cfgFn,
+			Now:                func() time.Time { return now },
+			PollInterval:       5 * time.Millisecond,
+			TXTPropagateWait:   5 * time.Millisecond,
+			TXTPropagateTries:  1,
+			ReplicationTimeout: 50 * time.Millisecond,
+			NewACMEClient: func(_ string, p config.ZoneCertProfileConfig) (*ZoneACMEClient, error) {
+				return NewZoneACMEClient(ZoneACMEClientConfig{
+					DirectoryURL:         p.Directory,
+					HTTPClient:           ca.server.Client(),
+					AllowPrivateARIHosts: true,
+					Now:                  func() time.Time { return now },
+				})
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st, z, coord, ca, now
+	}
+
+	t.Run("ACME_ZoneCert_RecreateAfterKeepHistory", func(t *testing.T) {
+		ctx := context.Background()
+		st, z, coord, _, _ := newCoordEnv(t)
+		noWild := false
+
+		// 1. Configure and issue v1 via ACME.
+		if _, err := coord.Service().ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+			Enabled:         true,
+			IncludeWildcard: &noWild,
+		}); err != nil {
+			t.Fatalf("ConfigureZoneCertificate initial: %v", err)
+		}
+		if err := coord.ReconcileOne(ctx, z, store.DefaultZoneCertID); err != nil {
+			t.Fatalf("ReconcileOne v1: %v", err)
+		}
+
+		cert1, err := st.GetZoneCertificate(ctx, z, store.DefaultZoneCertID)
+		if err != nil {
+			t.Fatalf("GetZoneCertificate v1: %v", err)
+		}
+		if cert1.Data.Status != store.ZoneCertStatusActive || cert1.Data.CurrentVersion != 1 || cert1.Data.NextVersion != 2 {
+			t.Fatalf("unexpected v1 state: status=%s cur=%d next=%d err=%q", cert1.Data.Status, cert1.Data.CurrentVersion, cert1.Data.NextVersion, cert1.Data.LastError)
+		}
+		v1Before, err := st.GetZoneCertificateVersion(ctx, z, store.DefaultZoneCertID, 1)
+		if err != nil {
+			t.Fatalf("GetZoneCertificateVersion v1: %v", err)
+		}
+
+		// 2. Delete with keep_history=true: removes KindZoneCertificate, preserves v1.
+		if err := coord.Service().DeleteZoneCertificate(ctx, z, store.DefaultZoneCertID, true, EditActor{Author: "admin"}); err != nil {
+			t.Fatalf("DeleteZoneCertificate(keepHistory=true): %v", err)
+		}
+		if _, err := st.GetZoneCertificate(ctx, z, store.DefaultZoneCertID); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expected ErrNotFound after delete, got %v", err)
+		}
+
+		// 3. Recreate same cert_id: NextVersion must initialize past preserved history (2).
+		recreated, err := coord.Service().ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+			Enabled:         true,
+			IncludeWildcard: &noWild,
+		})
+		if err != nil {
+			t.Fatalf("ConfigureZoneCertificate recreate: %v", err)
+		}
+		if recreated.Data.CurrentVersion != 0 || recreated.Data.NextVersion != 2 {
+			t.Fatalf("recreated cert versions = (cur=%d, next=%d), want (0, 2)", recreated.Data.CurrentVersion, recreated.Data.NextVersion)
+		}
+
+		// 4. Issue again via ACME: must promote cleanly as v2 while preserving v1 intact.
+		if err := coord.ReconcileOne(ctx, z, store.DefaultZoneCertID); err != nil {
+			t.Fatalf("ReconcileOne v2: %v", err)
+		}
+		cert2, err := st.GetZoneCertificate(ctx, z, store.DefaultZoneCertID)
+		if err != nil {
+			t.Fatalf("GetZoneCertificate v2: %v", err)
+		}
+		if cert2.Data.Status != store.ZoneCertStatusActive || cert2.Data.CurrentVersion != 2 || cert2.Data.NextVersion != 3 {
+			t.Fatalf("unexpected v2 state: status=%s cur=%d next=%d err=%q", cert2.Data.Status, cert2.Data.CurrentVersion, cert2.Data.NextVersion, cert2.Data.LastError)
+		}
+
+		versions, err := st.ListZoneCertificateVersions(ctx, z, store.DefaultZoneCertID)
+		if err != nil {
+			t.Fatalf("ListZoneCertificateVersions: %v", err)
+		}
+		if len(versions) != 2 || versions[0].CertVersion != 1 || versions[1].CertVersion != 2 {
+			t.Fatalf("expected versions [1, 2], got %d versions", len(versions))
+		}
+		if versions[0].Data.Serial != v1Before.Data.Serial || versions[0].Data.ETag != v1Before.Data.ETag || versions[0].Data.CertPEM != v1Before.Data.CertPEM {
+			t.Fatalf("v1 was modified during recreate promotion: got serial=%s etag=%s, want serial=%s etag=%s",
+				versions[0].Data.Serial, versions[0].Data.ETag, v1Before.Data.Serial, v1Before.Data.ETag)
+		}
+		if versions[1].Data.Serial == v1Before.Data.Serial {
+			t.Fatalf("expected v2 to have a distinct serial from v1 (%s)", v1Before.Data.Serial)
+		}
+	})
+
+	t.Run("ACME_RecordCert_RecreateAfterKeepHistory_AndStaleNextVersion", func(t *testing.T) {
+		ctx := context.Background()
+		st, z, coord, _, _ := newCoordEnv(t)
+
+		// Add A record for app.example.com. so record-scoped ACME issuance is eligible.
+		appName := mustParseDNSName(t, "app.example.com.")
+		appA, err := dns.NewRRset(appName, dns.TypeA, 300, [][]byte{{192, 0, 2, 10}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Commit(ctx, store.Edit{
+			Author: "admin",
+			Source: store.SourceAPI,
+			Items:  []store.EditItem{{Key: store.RRsetKey(z, appName, dns.TypeA), Value: store.Value{RRset: &appA}}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Create record cert and issue v1.
+		recCert, err := coord.Service().CreateRecordCertificate(ctx, z, CreateRecordCertRequest{
+			RecordName: "app.example.com",
+			Enabled:    true,
+		})
+		if err != nil {
+			t.Fatalf("CreateRecordCertificate initial: %v", err)
+		}
+		if err := coord.ReconcileOne(ctx, z, recCert.CertID); err != nil {
+			t.Fatalf("ReconcileOne v1: %v", err)
+		}
+		v1Before, err := st.GetZoneCertificateVersion(ctx, z, recCert.CertID, 1)
+		if err != nil {
+			t.Fatalf("GetZoneCertificateVersion v1: %v", err)
+		}
+
+		// 2. Delete with keep_history=true and recreate with same cert_id.
+		if err := coord.Service().DeleteZoneCertificate(ctx, z, recCert.CertID, true, EditActor{Author: "admin"}); err != nil {
+			t.Fatalf("DeleteZoneCertificate(keepHistory=true): %v", err)
+		}
+		recreated, err := coord.Service().CreateRecordCertificate(ctx, z, CreateRecordCertRequest{
+			RecordName: "app.example.com",
+			Enabled:    true,
+		})
+		if err != nil {
+			t.Fatalf("CreateRecordCertificate recreate: %v", err)
+		}
+		if recreated.Data.NextVersion != 2 {
+			t.Fatalf("recreated record cert NextVersion = %d, want 2", recreated.Data.NextVersion)
+		}
+
+		// 3. Simulate a pre-fix record with NextVersion=0 to verify promoteIssuedCertificate
+		// defensively inspects ListZoneCertificateVersions as well.
+		staleData := recreated.Data
+		staleData.NextVersion = 0
+		staleItem, err := store.ZoneCertificateEditItem(z, recreated.CertID, staleData, recreated.Version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Commit(ctx, store.Edit{Source: store.SourceServer, Items: []store.EditItem{staleItem}}); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := coord.ReconcileOne(ctx, z, recreated.CertID); err != nil {
+			t.Fatalf("ReconcileOne v2: %v", err)
+		}
+		cert2, err := st.GetZoneCertificate(ctx, z, recreated.CertID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cert2.Data.Status != store.ZoneCertStatusActive || cert2.Data.CurrentVersion != 2 || cert2.Data.NextVersion != 3 {
+			t.Fatalf("unexpected v2 state: status=%s cur=%d next=%d err=%q", cert2.Data.Status, cert2.Data.CurrentVersion, cert2.Data.NextVersion, cert2.Data.LastError)
+		}
+		v1After, err := st.GetZoneCertificateVersion(ctx, z, recreated.CertID, 1)
+		if err != nil {
+			t.Fatalf("v1 lost: %v", err)
+		}
+		if v1After.Data.ETag != v1Before.Data.ETag {
+			t.Fatalf("v1 ETag changed: got %s, want %s", v1After.Data.ETag, v1Before.Data.ETag)
+		}
+	})
+
+	t.Run("PrepareSigningKey_AdvancesPastRetainedKeyVersions", func(t *testing.T) {
+		ctx := context.Background()
+		st, z, coord, _, now := newCoordEnv(t)
+
+		rotate := true
+		noWild := false
+		if _, err := coord.Service().ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+			Enabled:         true,
+			IncludeWildcard: &noWild,
+			KeyID:           "rot-hist-key",
+			RotateOnRenew:   &rotate,
+		}); err != nil {
+			t.Fatalf("ConfigureZoneCertificate: %v", err)
+		}
+
+		// Inject a retained retired KindManagedKeyVersion v2 while ManagedKey still has NextVersion=2.
+		orphanKey, err := GenerateAsymmetricKey(AlgECDSAP256, GenerateKeyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer orphanKey.Clear()
+		orphanData, orphanPriv, err := buildManagedKeyVersionPayloads("rot-hist-key", 2, orphanKey, store.ManagedKeyStatusRetired, false, "retained_history", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer orphanPriv.Clear()
+		orphanItem, err := store.ManagedKeyVersionEditItem(z, "rot-hist-key", 2, orphanData, &orphanPriv, store.Version{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clear(orphanItem.Private.Reveal())
+		if _, err := st.Commit(ctx, store.Edit{Source: store.SourceServer, Items: []store.EditItem{orphanItem}}); err != nil {
+			t.Fatal(err)
+		}
+
+		// ACME issuance with RotateOnRenew=true must stage and promote key v3 instead of colliding on v2.
+		if err := coord.ReconcileOne(ctx, z, store.DefaultZoneCertID); err != nil {
+			t.Fatalf("ReconcileOne with retained key v2: %v", err)
+		}
+		certRec, err := st.GetZoneCertificate(ctx, z, store.DefaultZoneCertID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if certRec.Data.Status != store.ZoneCertStatusActive || certRec.Data.KeyVersion != 3 {
+			t.Fatalf("expected active cert with KeyVersion=3, got status=%s keyVer=%d err=%q", certRec.Data.Status, certRec.Data.KeyVersion, certRec.Data.LastError)
+		}
+		mkRec, err := st.GetManagedKey(ctx, z, "rot-hist-key")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mkRec.Data.CurrentVersion != 3 || mkRec.Data.NextVersion != 4 {
+			t.Fatalf("expected ManagedKey cur=3 next=4, got cur=%d next=%d", mkRec.Data.CurrentVersion, mkRec.Data.NextVersion)
+		}
+		kvers, err := st.ListManagedKeyVersions(ctx, z, "rot-hist-key")
+		if err != nil || len(kvers) != 3 {
+			t.Fatalf("expected 3 preserved key versions (v1, v2, v3), got %d err=%v", len(kvers), err)
+		}
+	})
+}

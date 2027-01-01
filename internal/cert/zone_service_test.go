@@ -1432,3 +1432,305 @@ func TestTask168SelfServiceKeyIsolationAndCSROrgCountry(t *testing.T) {
 		}
 	}
 }
+
+func TestZoneCertServiceRecreateAfterKeepHistoryAndRetainedKeyVersions(t *testing.T) {
+	ctx := context.Background()
+	st := openTestCertStore(t)
+	z := mustCreatePrimaryZone(t, st, "example.com.", store.ZoneData{})
+	now := time.Date(2027, 1, 1, 4, 0, 0, 0, time.UTC)
+
+	svc, err := NewZoneCertService(ZoneCertServiceConfig{
+		Store: st,
+		Now:   func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seedOrphanKeyVersion := func(t *testing.T, keyZone dns.Name, keyID string, ver uint64) {
+		t.Helper()
+		k, err := GenerateAsymmetricKey(AlgECDSAP256, GenerateKeyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer k.Clear()
+		vd, vp, err := buildManagedKeyVersionPayloads(keyID, ver, k, store.ManagedKeyStatusRetired, false, "retained_history", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer vp.Clear()
+		item, err := store.ManagedKeyVersionEditItem(keyZone, keyID, ver, vd, &vp, store.Version{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clear(item.Private.Reveal())
+		if _, err := st.Commit(ctx, store.Edit{Source: store.SourceServer, Items: []store.EditItem{item}}); err != nil {
+			t.Fatalf("seed orphan key version %s:%d: %v", keyID, ver, err)
+		}
+	}
+
+	t.Run("ManualUpload_DeleteKeepHistory_RecreateManualAndConfigure", func(t *testing.T) {
+		k1, err := GenerateAsymmetricKey(AlgECDSAP256, GenerateKeyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer k1.Clear()
+		k1PEM, err := MarshalPrivateKeyPEM(k1, ExportKeyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clear(k1PEM)
+		_, _, full1 := mustSignTestCertPEM(t, k1, []string{"example.com", "*.example.com"}, now.Add(-time.Hour), now.Add(90*24*time.Hour))
+
+		// 1. Upload manual v1.
+		c1, v1, err := svc.UploadManualCertificate(ctx, z, store.DefaultZoneCertID, UploadManualCertRequest{
+			CertPEM:       full1,
+			PrivateKeyPEM: k1PEM,
+			Actor:         EditActor{Author: "admin"},
+		})
+		if err != nil {
+			t.Fatalf("UploadManualCertificate v1: %v", err)
+		}
+		if c1.Data.CurrentVersion != 1 || c1.Data.NextVersion != 2 || v1.CertVersion != 1 {
+			t.Fatalf("unexpected v1 metadata: cur=%d next=%d ver=%d", c1.Data.CurrentVersion, c1.Data.NextVersion, v1.CertVersion)
+		}
+
+		// 2. Delete with keep_history=true.
+		if err := svc.DeleteZoneCertificate(ctx, z, store.DefaultZoneCertID, true, EditActor{Author: "admin"}); err != nil {
+			t.Fatalf("DeleteZoneCertificate(keepHistory=true): %v", err)
+		}
+		if _, err := st.GetZoneCertificate(ctx, z, store.DefaultZoneCertID); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expected ErrNotFound after delete, got %v", err)
+		}
+
+		// 3. Re-upload manual cert directly (isNew=true with v1 retained) -> must create v2 and keep v1 intact.
+		k2, err := GenerateAsymmetricKey(AlgECDSAP256, GenerateKeyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer k2.Clear()
+		k2PEM, err := MarshalPrivateKeyPEM(k2, ExportKeyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clear(k2PEM)
+		_, _, full2 := mustSignTestCertPEM(t, k2, []string{"example.com", "*.example.com"}, now.Add(-30*time.Minute), now.Add(180*24*time.Hour))
+
+		c2, v2, err := svc.UploadManualCertificate(ctx, z, store.DefaultZoneCertID, UploadManualCertRequest{
+			CertPEM:       full2,
+			PrivateKeyPEM: k2PEM,
+			Actor:         EditActor{Author: "admin"},
+		})
+		if err != nil {
+			t.Fatalf("UploadManualCertificate recreate v2: %v", err)
+		}
+		if c2.Data.CurrentVersion != 2 || c2.Data.NextVersion != 3 || v2.CertVersion != 2 {
+			t.Fatalf("unexpected v2 metadata: cur=%d next=%d ver=%d", c2.Data.CurrentVersion, c2.Data.NextVersion, v2.CertVersion)
+		}
+
+		// 4. Delete again with keep_history=true, recreate via ConfigureZoneCertificate, then upload v3.
+		if err := svc.DeleteZoneCertificate(ctx, z, store.DefaultZoneCertID, true, EditActor{Author: "admin"}); err != nil {
+			t.Fatalf("second DeleteZoneCertificate(keepHistory=true): %v", err)
+		}
+		reconf, err := svc.ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+			Enabled: false,
+			Actor:   EditActor{Author: "admin"},
+		})
+		if err != nil {
+			t.Fatalf("ConfigureZoneCertificate after second keep_history delete: %v", err)
+		}
+		if reconf.Data.CurrentVersion != 0 || reconf.Data.NextVersion != 3 {
+			t.Fatalf("reconfigured cert versions = (cur=%d, next=%d), want (0, 3)", reconf.Data.CurrentVersion, reconf.Data.NextVersion)
+		}
+		c3, v3, err := svc.UploadManualCertificate(ctx, z, store.DefaultZoneCertID, UploadManualCertRequest{
+			CertPEM: full2, // matches existing key v2 in vault
+			Actor:   EditActor{Author: "admin"},
+		})
+		if err != nil {
+			t.Fatalf("UploadManualCertificate v3 after reconfigure: %v", err)
+		}
+		if c3.Data.CurrentVersion != 3 || c3.Data.NextVersion != 4 || v3.CertVersion != 3 {
+			t.Fatalf("unexpected v3 metadata: cur=%d next=%d ver=%d", c3.Data.CurrentVersion, c3.Data.NextVersion, v3.CertVersion)
+		}
+
+		vers, err := st.ListZoneCertificateVersions(ctx, z, store.DefaultZoneCertID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(vers) != 3 || vers[0].CertVersion != 1 || vers[1].CertVersion != 2 || vers[2].CertVersion != 3 {
+			t.Fatalf("expected preserved versions [1, 2, 3], got %d", len(vers))
+		}
+		if vers[0].Data.ETag != v1.Data.ETag || vers[1].Data.ETag != v2.Data.ETag {
+			t.Fatalf("historical versions altered: v1=%s(want %s) v2=%s(want %s)", vers[0].Data.ETag, v1.Data.ETag, vers[1].Data.ETag, v2.Data.ETag)
+		}
+	})
+
+	t.Run("RecordCert_ManualUpload_DeleteKeepHistory_Recreate", func(t *testing.T) {
+		k, err := GenerateAsymmetricKey(AlgECDSAP256, GenerateKeyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer k.Clear()
+		kPEM, err := MarshalPrivateKeyPEM(k, ExportKeyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clear(kPEM)
+		_, _, full := mustSignTestCertPEM(t, k, []string{"mail.example.com"}, now.Add(-time.Hour), now.Add(90*24*time.Hour))
+
+		_, v1, err := svc.UploadManualCertificate(ctx, z, "mail.example.com", UploadManualCertRequest{
+			RecordName:    "mail.example.com",
+			CertPEM:       full,
+			PrivateKeyPEM: kPEM,
+		})
+		if err != nil {
+			t.Fatalf("UploadManualCertificate record v1: %v", err)
+		}
+		if err := svc.DeleteZoneCertificate(ctx, z, "mail.example.com", true, EditActor{Author: "admin"}); err != nil {
+			t.Fatalf("DeleteZoneCertificate record: %v", err)
+		}
+		rec, err := svc.CreateRecordCertificate(ctx, z, CreateRecordCertRequest{
+			RecordName: "mail.example.com",
+			Mode:       store.ZoneCertModeManual,
+		})
+		if err != nil {
+			t.Fatalf("CreateRecordCertificate recreate: %v", err)
+		}
+		if rec.Data.NextVersion != 2 {
+			t.Fatalf("recreated record cert NextVersion = %d, want 2", rec.Data.NextVersion)
+		}
+		c2, v2, err := svc.UploadManualCertificate(ctx, z, "mail.example.com", UploadManualCertRequest{
+			CertPEM: full,
+		})
+		if err != nil {
+			t.Fatalf("UploadManualCertificate record v2: %v", err)
+		}
+		if c2.Data.CurrentVersion != 2 || c2.Data.NextVersion != 3 || v2.CertVersion != 2 {
+			t.Fatalf("unexpected record v2: cur=%d next=%d ver=%d", c2.Data.CurrentVersion, c2.Data.NextVersion, v2.CertVersion)
+		}
+		vers, err := st.ListZoneCertificateVersions(ctx, z, "mail.example.com")
+		if err != nil || len(vers) != 2 || vers[0].Data.ETag != v1.Data.ETag {
+			t.Fatalf("expected [v1, v2] with intact v1, got len=%d err=%v", len(vers), err)
+		}
+	})
+
+	t.Run("ManagedKey_RetainedHistory_CreateImportRotateAndAutoCreate", func(t *testing.T) {
+		// 1. CreateManagedKey with retained key versions 1 and 2 -> must start at v3.
+		seedOrphanKeyVersion(t, z, "hist-create-key", 1)
+		seedOrphanKeyVersion(t, z, "hist-create-key", 2)
+		mkCreate, kvCreate, err := svc.CreateManagedKey(ctx, CreateManagedKeyRequest{
+			Zone:      z,
+			KeyID:     "hist-create-key",
+			Algorithm: "ecdsa-p256",
+		})
+		if err != nil {
+			t.Fatalf("CreateManagedKey with retained history: %v", err)
+		}
+		if mkCreate.Data.CurrentVersion != 3 || mkCreate.Data.NextVersion != 4 || kvCreate.KeyVersion != 3 {
+			t.Fatalf("CreateManagedKey versions = (cur=%d, next=%d, ver=%d), want (3, 4, 3)", mkCreate.Data.CurrentVersion, mkCreate.Data.NextVersion, kvCreate.KeyVersion)
+		}
+
+		// 2. ImportManagedKey with retained key version 1 -> must start at v2.
+		seedOrphanKeyVersion(t, z, "hist-import-key", 1)
+		impKey, err := GenerateAsymmetricKey(AlgECDSAP256, GenerateKeyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer impKey.Clear()
+		impPEM, err := MarshalPrivateKeyPEM(impKey, ExportKeyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clear(impPEM)
+		mkImp, kvImp, err := svc.ImportManagedKey(ctx, ImportManagedKeyRequest{
+			Zone:          z,
+			KeyID:         "hist-import-key",
+			PrivateKeyPEM: impPEM,
+		})
+		if err != nil {
+			t.Fatalf("ImportManagedKey with retained history: %v", err)
+		}
+		if mkImp.Data.CurrentVersion != 2 || mkImp.Data.NextVersion != 3 || kvImp.KeyVersion != 2 {
+			t.Fatalf("ImportManagedKey versions = (cur=%d, next=%d, ver=%d), want (2, 3, 2)", mkImp.Data.CurrentVersion, mkImp.Data.NextVersion, kvImp.KeyVersion)
+		}
+
+		// 3. RotateManagedKey when retained v3 already exists while NextVersion == 3 -> must advance to v4.
+		seedOrphanKeyVersion(t, z, "hist-import-key", 3)
+		mkRot, kvRot, err := svc.RotateManagedKey(ctx, z, "hist-import-key", RotateManagedKeyRequest{
+			Algorithm: "ecdsa-p256",
+		})
+		if err != nil {
+			t.Fatalf("RotateManagedKey with retained v3: %v", err)
+		}
+		if mkRot.Data.CurrentVersion != 4 || mkRot.Data.NextVersion != 5 || kvRot.KeyVersion != 4 {
+			t.Fatalf("RotateManagedKey versions = (cur=%d, next=%d, ver=%d), want (4, 5, 4)", mkRot.Data.CurrentVersion, mkRot.Data.NextVersion, kvRot.KeyVersion)
+		}
+
+		// 4. Auto-created keys in ConfigureZoneCertificate, CreateRecordCertificate, and UploadManualCertificate.
+		seedOrphanKeyVersion(t, z, "hist-auto-zone-key", 1)
+		zCert, err := svc.ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+			CertID:  "hist-zone-cert",
+			Enabled: false,
+			KeyID:   "hist-auto-zone-key",
+		})
+		if err != nil {
+			t.Fatalf("ConfigureZoneCertificate auto-key with retained v1: %v", err)
+		}
+		if zCert.Data.KeyVersion != 2 {
+			t.Fatalf("ConfigureZoneCertificate KeyVersion = %d, want 2", zCert.Data.KeyVersion)
+		}
+
+		seedOrphanKeyVersion(t, z, "hist-auto-rec-key", 1)
+		rCert, err := svc.CreateRecordCertificate(ctx, z, CreateRecordCertRequest{
+			RecordName: "api.example.com",
+			Mode:       store.ZoneCertModeManual,
+			KeyID:      "hist-auto-rec-key",
+		})
+		if err != nil {
+			t.Fatalf("CreateRecordCertificate auto-key with retained v1: %v", err)
+		}
+		if rCert.Data.KeyVersion != 2 {
+			t.Fatalf("CreateRecordCertificate KeyVersion = %d, want 2", rCert.Data.KeyVersion)
+		}
+
+		// UploadManualCertificate with PrivateKeyPEM: both new key with retained v1 -> v2,
+		// and existing key with retained v3 -> v4.
+		seedOrphanKeyVersion(t, z, "hist-manual-key", 1)
+		manKey, err := GenerateAsymmetricKey(AlgECDSAP256, GenerateKeyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer manKey.Clear()
+		manPEM, err := MarshalPrivateKeyPEM(manKey, ExportKeyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clear(manPEM)
+		_, _, manFull := mustSignTestCertPEM(t, manKey, []string{"cdn.example.com"}, now.Add(-time.Hour), now.Add(90*24*time.Hour))
+		mCert1, _, err := svc.UploadManualCertificate(ctx, z, "cdn.example.com", UploadManualCertRequest{
+			RecordName:    "cdn.example.com",
+			CertPEM:       manFull,
+			PrivateKeyPEM: manPEM,
+			KeyID:         "hist-manual-key",
+		})
+		if err != nil {
+			t.Fatalf("UploadManualCertificate new key with retained v1: %v", err)
+		}
+		if mCert1.Data.KeyVersion != 2 {
+			t.Fatalf("UploadManualCertificate new key KeyVersion = %d, want 2", mCert1.Data.KeyVersion)
+		}
+
+		seedOrphanKeyVersion(t, z, "hist-manual-key", 3)
+		mCert2, _, err := svc.UploadManualCertificate(ctx, z, "cdn.example.com", UploadManualCertRequest{
+			CertPEM:       manFull,
+			PrivateKeyPEM: manPEM,
+			KeyID:         "hist-manual-key",
+		})
+		if err != nil {
+			t.Fatalf("UploadManualCertificate existing key with retained v3: %v", err)
+		}
+		if mCert2.Data.KeyVersion != 4 {
+			t.Fatalf("UploadManualCertificate existing key KeyVersion = %d, want 4", mCert2.Data.KeyVersion)
+		}
+	})
+}

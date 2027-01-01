@@ -557,6 +557,38 @@ func (s *ZoneCertService) ImportManagedKey(ctx context.Context, req ImportManage
 	return s.commitNewManagedKey(ctx, zone, req.KeyID, key, req.Usage, req.Description, req.RotateOnRenew, req.OwnerRecord, true, req.Actor)
 }
 
+func maxExistingCertVersion(ctx context.Context, st *store.Store, zone dns.Name, certID string) (uint64, error) {
+	versions, err := st.ListZoneCertificateVersions(ctx, zone, certID)
+	if err != nil {
+		return 0, err
+	}
+	var maxVer uint64
+	for _, v := range versions {
+		if v.CertVersion > maxVer {
+			maxVer = v.CertVersion
+		}
+	}
+	return maxVer, nil
+}
+
+func maxExistingManagedKeyVersion(ctx context.Context, st *store.Store, keyZone dns.Name, keyID string) (uint64, error) {
+	versions, err := st.ListManagedKeyVersions(ctx, keyZone, keyID)
+	if err != nil {
+		return 0, err
+	}
+	var maxVer uint64
+	for _, v := range versions {
+		if v.KeyVersion > maxVer {
+			maxVer = v.KeyVersion
+		}
+	}
+	return maxVer, nil
+}
+
+func computeNextVersion(storedNext, current, maxExisting uint64) uint64 {
+	return max(storedNext, current+1, maxExisting+1)
+}
+
 func (s *ZoneCertService) commitNewManagedKey(
 	ctx context.Context,
 	zone dns.Name,
@@ -572,7 +604,13 @@ func (s *ZoneCertService) commitNewManagedKey(
 	if strings.TrimSpace(usage) == "" {
 		usage = "tls"
 	}
-	verData, verPriv, err := buildManagedKeyVersionPayloads(keyID, 1, key, store.ManagedKeyStatusActive, imported, "initial", now)
+	maxExistingKey, err := maxExistingManagedKeyVersion(ctx, s.store, zone, keyID)
+	if err != nil {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+	}
+	initialVer := maxExistingKey + 1
+
+	verData, verPriv, err := buildManagedKeyVersionPayloads(keyID, initialVer, key, store.ManagedKeyStatusActive, imported, "initial", now)
 	if err != nil {
 		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
 	}
@@ -583,8 +621,8 @@ func (s *ZoneCertService) commitNewManagedKey(
 		KeyBits:        key.info.KeyBits,
 		Usage:          usage,
 		Description:    strings.TrimSpace(description),
-		CurrentVersion: 1,
-		NextVersion:    2,
+		CurrentVersion: initialVer,
+		NextVersion:    initialVer + 1,
 		RotateOnRenew:  rotateOnRenew,
 		OwnerRecord:    strings.ToLower(strings.TrimSuffix(strings.TrimSpace(ownerRecord), ".")),
 		CreatedAt:      &now,
@@ -595,7 +633,7 @@ func (s *ZoneCertService) commitNewManagedKey(
 	if err != nil {
 		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
 	}
-	verItem, err := store.ManagedKeyVersionEditItem(zone, keyID, 1, verData, &verPriv, store.Version{})
+	verItem, err := store.ManagedKeyVersionEditItem(zone, keyID, initialVer, verData, &verPriv, store.Version{})
 	if err != nil {
 		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
 	}
@@ -614,7 +652,7 @@ func (s *ZoneCertService) commitNewManagedKey(
 	if err != nil {
 		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
 	}
-	verRec, err := s.store.GetManagedKeyVersion(ctx, zone, keyID, 1)
+	verRec, err := s.store.GetManagedKeyVersion(ctx, zone, keyID, initialVer)
 	if err != nil {
 		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
 	}
@@ -660,10 +698,11 @@ func (s *ZoneCertService) RotateManagedKey(ctx context.Context, zone dns.Name, k
 	defer newKey.Clear()
 
 	now := s.now()
-	nextVer := mkRec.Data.NextVersion
-	if nextVer <= mkRec.Data.CurrentVersion {
-		nextVer = mkRec.Data.CurrentVersion + 1
+	maxExistingKey, err := maxExistingManagedKeyVersion(ctx, s.store, zone, keyID)
+	if err != nil {
+		return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
 	}
+	nextVer := computeNextVersion(mkRec.Data.NextVersion, mkRec.Data.CurrentVersion, maxExistingKey)
 	reason := strings.TrimSpace(req.Reason)
 	if reason == "" {
 		reason = "manual"
@@ -1210,6 +1249,11 @@ func (s *ZoneCertService) ConfigureZoneCertificate(ctx context.Context, zone dns
 		return store.ZoneCertificateRecord{}, fmt.Errorf("%w: %q", ErrInvalidProfile, profileName)
 	}
 
+	maxExistingCert, err := maxExistingCertVersion(ctx, s.store, zone, certID)
+	if err != nil {
+		return store.ZoneCertificateRecord{}, err
+	}
+
 	now := s.now()
 	var data store.ZoneCertificateData
 	var base store.Version
@@ -1223,6 +1267,7 @@ func (s *ZoneCertService) ConfigureZoneCertificate(ctx context.Context, zone dns
 			CertID:          certID,
 			Scope:           store.ZoneCertScopeZone,
 			Mode:            store.ZoneCertModeACME,
+			NextVersion:     maxExistingCert + 1,
 			IncludeApex:     &apex,
 			IncludeWildcard: &wild,
 			CreatedAt:       &now,
@@ -1230,6 +1275,7 @@ func (s *ZoneCertService) ConfigureZoneCertificate(ctx context.Context, zone dns
 	} else {
 		data = existing.Data
 		base = existing.Version
+		data.NextVersion = computeNextVersion(data.NextVersion, data.CurrentVersion, maxExistingCert)
 	}
 	if req.ExpectedVersion != nil {
 		base = *req.ExpectedVersion
@@ -1330,7 +1376,13 @@ func (s *ZoneCertService) ConfigureZoneCertificate(ctx context.Context, zone dns
 		}
 		defer genKey.Clear()
 
-		verData, verPriv, err := buildManagedKeyVersionPayloads(keyID, 1, genKey, store.ManagedKeyStatusActive, false, "auto_default", now)
+		maxExistingKey, err := maxExistingManagedKeyVersion(ctx, s.store, keyZone, keyID)
+		if err != nil {
+			return store.ZoneCertificateRecord{}, err
+		}
+		initialKeyVer := maxExistingKey + 1
+
+		verData, verPriv, err := buildManagedKeyVersionPayloads(keyID, initialKeyVer, genKey, store.ManagedKeyStatusActive, false, "auto_default", now)
 		if err != nil {
 			return store.ZoneCertificateRecord{}, err
 		}
@@ -1345,8 +1397,8 @@ func (s *ZoneCertService) ConfigureZoneCertificate(ctx context.Context, zone dns
 			KeyBits:        genKey.info.KeyBits,
 			Usage:          "tls",
 			Description:    fmt.Sprintf("Managed key for %s (%s)", zone.String(), certID),
-			CurrentVersion: 1,
-			NextVersion:    2,
+			CurrentVersion: initialKeyVer,
+			NextVersion:    initialKeyVer + 1,
 			RotateOnRenew:  data.EffectiveRotateOnRenew(),
 			Bindings:       []string{certID},
 			OwnerRecord:    ownerRec,
@@ -1357,7 +1409,7 @@ func (s *ZoneCertService) ConfigureZoneCertificate(ctx context.Context, zone dns
 		if err != nil {
 			return store.ZoneCertificateRecord{}, err
 		}
-		verItem, err := store.ManagedKeyVersionEditItem(keyZone, keyID, 1, verData, &verPriv, store.Version{})
+		verItem, err := store.ManagedKeyVersionEditItem(keyZone, keyID, initialKeyVer, verData, &verPriv, store.Version{})
 		if err != nil {
 			return store.ZoneCertificateRecord{}, err
 		}
@@ -1365,7 +1417,7 @@ func (s *ZoneCertService) ConfigureZoneCertificate(ctx context.Context, zone dns
 		items = append(items, mkItem, verItem)
 
 		data.KeyAlgorithm = string(genKey.Algorithm)
-		data.KeyVersion = 1
+		data.KeyVersion = initialKeyVer
 	case mkErr != nil:
 		return store.ZoneCertificateRecord{}, mkErr
 	default:
@@ -1505,6 +1557,11 @@ func (s *ZoneCertService) CreateRecordCertificate(ctx context.Context, zone dns.
 		return store.ZoneCertificateRecord{}, fmt.Errorf("%w: %q", ErrInvalidProfile, profileName)
 	}
 
+	maxExistingCert, err := maxExistingCertVersion(ctx, s.store, zone, certID)
+	if err != nil {
+		return store.ZoneCertificateRecord{}, err
+	}
+
 	now := s.now()
 	data := store.ZoneCertificateData{
 		CertID:        certID,
@@ -1516,6 +1573,7 @@ func (s *ZoneCertService) CreateRecordCertificate(ctx context.Context, zone dns.
 		ACMEProfile:   strings.TrimSpace(req.ACMEProfile),
 		ExtraSANs:     slices.Clone(req.ExtraSANs),
 		RotateOnRenew: req.RotateOnRenew,
+		NextVersion:   maxExistingCert + 1,
 		CreatedAt:     &now,
 		UpdatedAt:     &now,
 	}
@@ -1578,7 +1636,13 @@ func (s *ZoneCertService) CreateRecordCertificate(ctx context.Context, zone dns.
 		}
 		defer genKey.Clear()
 
-		verData, verPriv, err := buildManagedKeyVersionPayloads(keyID, 1, genKey, store.ManagedKeyStatusActive, false, "record_cert", now)
+		maxExistingKey, err := maxExistingManagedKeyVersion(ctx, s.store, keyZone, keyID)
+		if err != nil {
+			return store.ZoneCertificateRecord{}, err
+		}
+		initialKeyVer := maxExistingKey + 1
+
+		verData, verPriv, err := buildManagedKeyVersionPayloads(keyID, initialKeyVer, genKey, store.ManagedKeyStatusActive, false, "record_cert", now)
 		if err != nil {
 			return store.ZoneCertificateRecord{}, err
 		}
@@ -1589,8 +1653,8 @@ func (s *ZoneCertService) CreateRecordCertificate(ctx context.Context, zone dns.
 			KeyBits:        genKey.info.KeyBits,
 			Usage:          "tls",
 			Description:    fmt.Sprintf("Managed key for record %s", recNorm),
-			CurrentVersion: 1,
-			NextVersion:    2,
+			CurrentVersion: initialKeyVer,
+			NextVersion:    initialKeyVer + 1,
 			RotateOnRenew:  data.EffectiveRotateOnRenew(),
 			Bindings:       []string{certID},
 			OwnerRecord:    recNorm,
@@ -1601,7 +1665,7 @@ func (s *ZoneCertService) CreateRecordCertificate(ctx context.Context, zone dns.
 		if err != nil {
 			return store.ZoneCertificateRecord{}, err
 		}
-		verItem, err := store.ManagedKeyVersionEditItem(keyZone, keyID, 1, verData, &verPriv, store.Version{})
+		verItem, err := store.ManagedKeyVersionEditItem(keyZone, keyID, initialKeyVer, verData, &verPriv, store.Version{})
 		if err != nil {
 			return store.ZoneCertificateRecord{}, err
 		}
@@ -1609,7 +1673,7 @@ func (s *ZoneCertService) CreateRecordCertificate(ctx context.Context, zone dns.
 		items = append(items, mkItem, verItem)
 
 		data.KeyAlgorithm = string(genKey.Algorithm)
-		data.KeyVersion = 1
+		data.KeyVersion = initialKeyVer
 	case mkErr != nil:
 		return store.ZoneCertificateRecord{}, mkErr
 	default:
@@ -1961,7 +2025,13 @@ func (s *ZoneCertService) UploadManualCertificate(
 		mkRec, mkErr := s.store.GetManagedKey(ctx, targetKeyZone, targetKeyID)
 		switch {
 		case errors.Is(mkErr, store.ErrNotFound):
-			verData, verPriv, err := buildManagedKeyVersionPayloads(targetKeyID, 1, privKey, store.ManagedKeyStatusActive, true, "manual_upload", now)
+			maxExistingKey, err := maxExistingManagedKeyVersion(ctx, s.store, targetKeyZone, targetKeyID)
+			if err != nil {
+				return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
+			}
+			initialKeyVer := maxExistingKey + 1
+
+			verData, verPriv, err := buildManagedKeyVersionPayloads(targetKeyID, initialKeyVer, privKey, store.ManagedKeyStatusActive, true, "manual_upload", now)
 			if err != nil {
 				return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
 			}
@@ -1980,8 +2050,8 @@ func (s *ZoneCertService) UploadManualCertificate(
 				Algorithm:      string(privKey.Algorithm),
 				KeyBits:        privKey.info.KeyBits,
 				Usage:          "tls",
-				CurrentVersion: 1,
-				NextVersion:    2,
+				CurrentVersion: initialKeyVer,
+				NextVersion:    initialKeyVer + 1,
 				Bindings:       []string{certID},
 				OwnerRecord:    ownerRec,
 				CreatedAt:      &now,
@@ -1992,7 +2062,7 @@ func (s *ZoneCertService) UploadManualCertificate(
 				verPriv.Clear()
 				return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
 			}
-			verItem, err := store.ManagedKeyVersionEditItem(targetKeyZone, targetKeyID, 1, verData, &verPriv, store.Version{})
+			verItem, err := store.ManagedKeyVersionEditItem(targetKeyZone, targetKeyID, initialKeyVer, verData, &verPriv, store.Version{})
 			verPriv.Clear()
 			if err != nil {
 				return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
@@ -2000,7 +2070,7 @@ func (s *ZoneCertService) UploadManualCertificate(
 			privateSlicesToClear = append(privateSlicesToClear, verItem.Private.Reveal())
 			items = append(items, mkItem, verItem)
 
-			boundKeyVersion = 1
+			boundKeyVersion = initialKeyVer
 		case mkErr != nil:
 			return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, mkErr
 		default:
@@ -2008,10 +2078,11 @@ func (s *ZoneCertService) UploadManualCertificate(
 				return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, ErrForbidden
 			}
 			// Create vN+1 on existing key and retire vN.
-			nextKeyVer := mkRec.Data.NextVersion
-			if nextKeyVer <= mkRec.Data.CurrentVersion {
-				nextKeyVer = mkRec.Data.CurrentVersion + 1
+			maxExistingKey, err := maxExistingManagedKeyVersion(ctx, s.store, targetKeyZone, targetKeyID)
+			if err != nil {
+				return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
 			}
+			nextKeyVer := computeNextVersion(mkRec.Data.NextVersion, mkRec.Data.CurrentVersion, maxExistingKey)
 			verData, verPriv, err := buildManagedKeyVersionPayloads(targetKeyID, nextKeyVer, privKey, store.ManagedKeyStatusActive, true, "manual_upload", now)
 			if err != nil {
 				return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
@@ -2115,9 +2186,14 @@ func (s *ZoneCertService) UploadManualCertificate(
 	hashes := ComputeZoneCertHashes(boundPrivPEM, boundPubPEM, parsed.certPEM, parsed.chainPEM, parsed.fullchainPEM)
 	etag := FormatETag(hashes.BundleSHA256)
 
+	maxExistingCert, err := maxExistingCertVersion(ctx, s.store, zone, certID)
+	if err != nil {
+		return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
+	}
+
 	var certData store.ZoneCertificateData
 	var certBase store.Version
-	var nextCertVer uint64 = 1
+	nextCertVer := computeNextVersion(0, 0, maxExistingCert)
 	if isNew {
 		scope := store.ZoneCertScopeZone
 		if certID != store.DefaultZoneCertID || strings.TrimSpace(req.RecordName) != "" {
@@ -2141,10 +2217,7 @@ func (s *ZoneCertService) UploadManualCertificate(
 	} else {
 		certData = existing.Data
 		certBase = existing.Version
-		nextCertVer = existing.Data.NextVersion
-		if nextCertVer <= existing.Data.CurrentVersion {
-			nextCertVer = existing.Data.CurrentVersion + 1
-		}
+		nextCertVer = computeNextVersion(existing.Data.NextVersion, existing.Data.CurrentVersion, maxExistingCert)
 		// Mark previous official certificate version as replaced.
 		if existing.Data.CurrentVersion > 0 {
 			if prevCertVer, perr := s.store.GetZoneCertificateVersion(ctx, zone, certID, existing.Data.CurrentVersion); perr == nil {

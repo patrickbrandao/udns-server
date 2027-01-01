@@ -1883,27 +1883,33 @@ func (c *ZoneCertCoordinator) prepareSigningKey(
 	}
 
 	var incompatibleStaged []store.ManagedKeyVersionRecord
-	if existingVers, lerr := c.store.ListManagedKeyVersions(ctx, keyZone, keyID); lerr == nil {
-		for i := len(existingVers) - 1; i >= 0; i-- {
-			v := existingVers[i]
-			if v.Data.Status != store.ManagedKeyStatusStaged {
-				continue
-			}
-			if strings.EqualFold(v.Data.Algorithm, string(alg)) && !v.PrivateMissing {
-				if stagedKey, _, serr := c.service.loadManagedKeyAsymmetric(ctx, keyZone, keyID, v.KeyVersion); serr == nil {
-					return stagedKey, signingKeyPlan{
-						keyZone:        keyZone,
-						keyIsGlobal:    certRec.Data.KeyIsGlobal,
-						keyID:          keyID,
-						keyVersion:     v.KeyVersion,
-						previousKeyVer: curVer,
-						staged:         true,
-						rotationReason: reason,
-					}, nil
-				}
-			}
-			incompatibleStaged = append(incompatibleStaged, v)
+	var maxExistingKey uint64
+	existingVers, lerr := c.store.ListManagedKeyVersions(ctx, keyZone, keyID)
+	if lerr != nil {
+		return nil, signingKeyPlan{}, lerr
+	}
+	for i := len(existingVers) - 1; i >= 0; i-- {
+		v := existingVers[i]
+		if v.KeyVersion > maxExistingKey {
+			maxExistingKey = v.KeyVersion
 		}
+		if v.Data.Status != store.ManagedKeyStatusStaged {
+			continue
+		}
+		if strings.EqualFold(v.Data.Algorithm, string(alg)) && !v.PrivateMissing {
+			if stagedKey, _, serr := c.service.loadManagedKeyAsymmetric(ctx, keyZone, keyID, v.KeyVersion); serr == nil {
+				return stagedKey, signingKeyPlan{
+					keyZone:        keyZone,
+					keyIsGlobal:    certRec.Data.KeyIsGlobal,
+					keyID:          keyID,
+					keyVersion:     v.KeyVersion,
+					previousKeyVer: curVer,
+					staged:         true,
+					rotationReason: reason,
+				}, nil
+			}
+		}
+		incompatibleStaged = append(incompatibleStaged, v)
 	}
 
 	newKey, err := GenerateAsymmetricKey(alg, GenerateKeyOptions{AllowRSA16384Generate: c.service.allowRSA16384()})
@@ -1911,10 +1917,7 @@ func (c *ZoneCertCoordinator) prepareSigningKey(
 		return nil, signingKeyPlan{}, err
 	}
 
-	nextVer := mkRec.Data.NextVersion
-	if nextVer <= mkRec.Data.CurrentVersion {
-		nextVer = mkRec.Data.CurrentVersion + 1
-	}
+	nextVer := computeNextVersion(mkRec.Data.NextVersion, mkRec.Data.CurrentVersion, maxExistingKey)
 
 	now := c.now()
 	verData, verPriv, err := buildManagedKeyVersionPayloads(keyID, nextVer, newKey, store.ManagedKeyStatusStaged, false, reason, now)
@@ -2679,10 +2682,11 @@ func (c *ZoneCertCoordinator) promoteIssuedCertificate(
 		if err != nil {
 			return err
 		}
-		nextCertVer := certRec.Data.NextVersion
-		if nextCertVer <= certRec.Data.CurrentVersion {
-			nextCertVer = certRec.Data.CurrentVersion + 1
+		maxExistingCert, err := maxExistingCertVersion(ctx, c.store, zone, certID)
+		if err != nil {
+			return err
 		}
+		nextCertVer := computeNextVersion(certRec.Data.NextVersion, certRec.Data.CurrentVersion, maxExistingCert)
 
 		var items []store.EditItem
 
