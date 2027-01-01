@@ -64,7 +64,9 @@ import type {
   HistoryChange,
   ImportZoneResult,
   ImportZoneWarning,
+  KeyPolicyPublic,
   KeysSummary,
+  ManagedKeysSummary,
   MasterKeyRotateResponse,
   MasterKeyStatus,
   MeTenant,
@@ -137,6 +139,7 @@ import type {
   Warning,
   Zone,
   ZoneCapabilities,
+  ZoneCertificatesSummary,
   ZoneCompact,
   ZoneKind,
   ZoneRole,
@@ -254,6 +257,8 @@ const isCapabilityName = oneOf<CapabilityName>({
   manage_groups_binding: true,
   manage_generate: true,
   manage_options: true,
+  manage_certificates: true,
+  download_certificates: true,
 });
 const isGroupRole = oneOf<GroupRole>({ viewer: true, editor: true, group_admin: true });
 const isTenantRole = oneOf<TenantRole>({
@@ -269,6 +274,25 @@ const isZoneCapabilities = objectOf<ZoneCapabilities>({
   manage_groups_binding: isFlag,
   manage_generate: isFlag,
   manage_options: isFlag,
+  manage_certificates: optional(isFlag),
+  download_certificates: optional(isFlag),
+});
+const isKeyPolicyPublic = objectOf<KeyPolicyPublic>({
+  require_reauth_for_download: isFlag,
+  require_encrypted_export: isFlag,
+  zone_certificates_enabled: isFlag,
+  zone_certificates_default_enabled: isFlag,
+  allow_rsa_16384_generate: isFlag,
+});
+const isZoneCertificateStatus = oneOf<NonNullable<Zone["certificate_status"]>>({
+  active: true,
+  waiting_delegation: true,
+  issuing: true,
+  renewing: true,
+  caa_blocked: true,
+  error: true,
+  disabled: true,
+  paused_record_deleted: true,
 });
 const isViewPermission = objectOf<ViewPermission>({
   view: isText,
@@ -313,6 +337,7 @@ const account = {
   must_change_password: isFlag,
   tenants: optional(listOf(isMeTenant)),
   accessible_group_count: optional(isNumber),
+  policy: optional(isKeyPolicyPublic),
 };
 export const isAccount = objectOf<Account>(account);
 export const isUser = objectOf<User>({
@@ -347,6 +372,7 @@ const isTenantQuotas = objectOf<TenantQuotas>({
   max_rrsets: isNumber,
   max_record_groups: isNumber,
   max_views_per_zone: isNumber,
+  max_zone_certificates: optional(isNumber),
 });
 export const isTenant = objectOf<Tenant>({
   slug: isText,
@@ -734,6 +760,8 @@ export const isZone = objectOf<Zone>({
   default_view_role: optional(orNull(isDefaultViewRole)),
   accessible_views: optional(listOf(isText)),
   capabilities: optional(isZoneCapabilities),
+  dns01_enabled: optional(isFlag),
+  certificate_status: optional(orNull(isZoneCertificateStatus)),
 });
 export const isZones = pageOf(isZone);
 export const isCreatedZones = objectOf<CreatedZones>({ items: listOf(isZone) });
@@ -749,6 +777,10 @@ export const isRRset = objectOf<RRset>({
   comment: optional(isFree),
   expires_at: optional(orNull(isInstant)),
   auto_hints: optional(isFlag),
+  auto_certificate: optional(isFlag),
+  certificate_key_id: optional(isText),
+  certificate_profile: optional(isText),
+  certificate_extra_sans: optional(listOf(isFree)),
   weights: optional(listOf(isNumber)),
   origin: optional(
     oneOf<NonNullable<RRset["origin"]>>({ direct: true, group: true, template: true }),
@@ -1044,6 +1076,8 @@ const isToken = objectOf<Token>({
   capabilities: optional(orNull(listOf(isCapabilityName))),
   manage_keys: isFlag,
   export_private_keys: isFlag,
+  download_zone_certificates: optional(isFlag),
+  certificates: optional(orNull(listOf(isText))),
   last_used_at: orNull(isInstant),
 });
 export const isTokens = pageOf(isToken);
@@ -1211,11 +1245,27 @@ const isSystemKeysBrief = objectOf<SystemKeysBrief>({
   group_secret_configured: isFlag,
   group_secret_rotating: isFlag,
 });
+const isZoneCertificatesSummary = objectOf<ZoneCertificatesSummary>({
+  zones: isNumber,
+  total: isNumber,
+  active: isNumber,
+  pending: isNumber,
+  error: isNumber,
+});
+const isManagedKeysSummary = objectOf<ManagedKeysSummary>({
+  total: isNumber,
+  zone: isNumber,
+  global: isNumber,
+  post_quantum: isNumber,
+});
 export const isKeysSummary = objectOf<KeysSummary>({
   dnssec: isDnssecKeysSummary,
   tsig: isTsigKeysSummary,
   tls: orNull(isTlsKeySummary),
   system: orNull(isSystemKeysBrief),
+  zone_certificates: optional(isZoneCertificatesSummary),
+  managed_keys: optional(isManagedKeysSummary),
+  policy: optional(isKeyPolicyPublic),
 });
 
 export const isServers = pageOf(

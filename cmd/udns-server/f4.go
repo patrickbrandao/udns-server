@@ -7,6 +7,8 @@ import (
 
 	"github.com/patrickbrandao/udns-server/internal/api"
 	"github.com/patrickbrandao/udns-server/internal/backup"
+	"github.com/patrickbrandao/udns-server/internal/cert"
+	"github.com/patrickbrandao/udns-server/internal/config"
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/dnssec"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
@@ -24,7 +26,8 @@ type trackedDatabase struct {
 	onChange func(ctx context.Context, changed []store.Key)
 }
 
-func (d *trackedDatabase) unwrap() database { return d.database }
+func (d *trackedDatabase) unwrap() database          { return d.database }
+func (d *trackedDatabase) UnwrapStore() *store.Store { return unwrapStore(d.database) }
 
 func (d *trackedDatabase) Commit(ctx context.Context, e store.Edit) (store.Result, error) {
 	res, err := d.database.Commit(ctx, e)
@@ -298,17 +301,120 @@ func (s *server) startRetention(ctx context.Context) error {
 	return nil
 }
 
+// startZoneCertificates initializes the F23 zone certificate service, metrics collector, and
+// background ACME issuance/renewal coordinator (specs/025).
+func (s *server) startZoneCertificates(ctx context.Context) error {
+	s.zoneCertMetrics = metrics.NewZoneCertMetrics()
+	s.registry.Register(s.zoneCertMetrics.Collector(s.zoneCertGauges, metrics.ZoneCertCollectorOptions{
+		InhibitZero: s.cfg.Metrics.InhibitZero,
+	}))
+	st := unwrapStore(s.db)
+	if st == nil {
+		return nil
+	}
+	cfgFn := func() config.ZoneCertificatesConfig { return s.cfg.ZoneCertificates }
+	svc, err := cert.NewZoneCertService(cert.ZoneCertServiceConfig{
+		Store:                 st,
+		Config:                cfgFn,
+		AllowRSA16384Generate: func() bool { return s.cfg.Keys.AllowRSA16384Generate },
+		Now:                   s.sys.now,
+	})
+	if err != nil {
+		return err
+	}
+	s.zoneCertService = svc
+
+	var quorum cert.QuorumProvider
+	if s.sync != nil {
+		quorum = s.sync
+	}
+	coord, err := cert.NewZoneCertCoordinator(cert.ZoneCertCoordinatorConfig{
+		Store:             st,
+		Service:           svc,
+		Quorum:            quorum,
+		Config:            cfgFn,
+		Logger:            s.logger,
+		Now:               s.sys.now,
+		OnIssuance:        func(profile, result string) { s.zoneCertMetrics.RecordIssuance(profile, result) },
+		OnDelegationCheck: func(mode, result string) { s.zoneCertMetrics.RecordDelegationCheck(mode, result) },
+	})
+	if err != nil {
+		return err
+	}
+	s.zoneCertCoord = coord
+	if !s.cfg.ZoneCertificates.Enabled {
+		return nil
+	}
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		coord.Run(runCtx)
+	}()
+	s.listeners = append(s.listeners, listener{"zone certificates coordinator", func(stopCtx context.Context) error {
+		cancel()
+		select {
+		case <-done:
+			return nil
+		case <-stopCtx.Done():
+			return stopCtx.Err()
+		}
+	}})
+	return nil
+}
+
+// zoneCertGauges snapshots live zone and record certificate counts and expirations for Prometheus.
+func (s *server) zoneCertGauges() metrics.ZoneCertGaugeSnapshot {
+	snap := metrics.ZoneCertGaugeSnapshot{
+		ByStatus: make(map[string]int),
+	}
+	if s.db == nil {
+		return snap
+	}
+	gctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	certs, err := s.db.ListZoneCertificates(gctx, nil)
+	if err != nil {
+		return snap
+	}
+	now := s.sys.now()
+	zoneMin := make(map[string]float64)
+	for _, c := range certs {
+		st := string(c.Data.Status)
+		if st == "" {
+			st = string(store.ZoneCertStatusDisabled)
+		}
+		snap.ByStatus[st]++
+		if c.Data.Status == store.ZoneCertStatusActive && c.Data.NotAfter != nil {
+			rem := c.Data.NotAfter.Sub(now).Seconds()
+			if !snap.HasMinExpiry || rem < snap.MinExpirySeconds {
+				snap.HasMinExpiry = true
+				snap.MinExpirySeconds = rem
+			}
+			zn := c.Zone.Lower().String()
+			if prev, ok := zoneMin[zn]; !ok || rem < prev {
+				zoneMin[zn] = rem
+			}
+		}
+	}
+	for z, sec := range zoneMin {
+		snap.ZoneExpiry = append(snap.ZoneExpiry, metrics.ZoneCertExpirySample{Zone: z, Seconds: sec})
+	}
+	return snap
+}
+
 // retentionOptions builds the current RetentionOptions from configuration, live sync peer
 // confirmations and peer missing-private batches.
 func (s *server) retentionOptions(_ context.Context) store.RetentionOptions {
 	opts := store.RetentionOptions{
-		History:     s.cfg.Retention.History,
-		ACMEHistory: s.cfg.Retention.ACMEHistory,
-		Audit:       s.cfg.Retention.Audit,
-		Access:      s.cfg.Retention.Access,
-		SyncMin:     s.cfg.Retention.SyncMin,
-		Profiles:    s.cfg.Retention.Profiles,
-		IXFRMin:     s.cfg.Retention.IXFRMin,
+		History:      s.cfg.Retention.History,
+		ACMEHistory:  s.cfg.Retention.ACMEHistory,
+		Audit:        s.cfg.Retention.Audit,
+		Access:       s.cfg.Retention.Access,
+		SyncMin:      s.cfg.Retention.SyncMin,
+		Profiles:     s.cfg.Retention.Profiles,
+		IXFRMin:      s.cfg.Retention.IXFRMin,
+		Certificates: s.cfg.Retention.Certificates,
 	}
 	if unwrapStore(s.db) == nil {
 		return opts

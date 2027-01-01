@@ -47,6 +47,7 @@ func (s *server) startAccounts(ctx context.Context) error {
 		return errNoData
 	}
 	s.auth = auth.New(s.db, auth.Options{SessionIdle: s.cfg.Auth.SessionIdle, SessionMax: s.cfg.Auth.SessionMax})
+	s.auth.SetKeyPolicy(auth.KeyPolicyFromConfig(s.cfg.Keys, s.cfg.MCP))
 	created := false
 	if s.cfg.Sync.NewGroup {
 		if s.cfg.Admin.Username != "" {
@@ -375,7 +376,10 @@ func (s *server) startHTTP(ctx context.Context) error {
 		Peers: len(s.cfg.Sync.Peers), SessionMax: s.cfg.Auth.SessionMax, TrustedProxies: s.cfg.HTTP.TrustedProxies, Waiting: s.health.Waiting,
 		BackupStatus: s.apiBackupStatus, CertStatus: certStatus, GeoIP: s.geoip, DoH: doh, Transfers: transfers,
 		TLSManager: tlsMgr, SystemKeys: sysKeys, OnTSIGChange: onTSIGChange, OnSwitchChange: s.onSwitchChange,
-		MaxXFRExpand: s.cfg.Transfer.MaxXFRExpand, MaxXFRExpandSet: true, MaxAllItems: s.cfg.API.MaxAllItems,
+		ZoneCerts: s.zoneCertCoord, ZoneCertService: s.zoneCertService, ZoneCertMetrics: s.zoneCertMetrics,
+		ZoneCertConfig: func() config.ZoneCertificatesConfig { return s.cfg.ZoneCertificates },
+		KeysConfig:     func() config.KeysConfig { return s.cfg.Keys },
+		MaxXFRExpand:   s.cfg.Transfer.MaxXFRExpand, MaxXFRExpandSet: true, MaxAllItems: s.cfg.API.MaxAllItems,
 		BeforeListAccess: func(ctx context.Context) {
 			if s.mcp != nil {
 				s.mcp.FlushAccess(ctx)
@@ -385,7 +389,10 @@ func (s *server) startHTTP(ctx context.Context) error {
 	s.mcp = mcp.New(mcp.Options{
 		Store: s.db, Signer: s.signer, Auth: s.auth, Sync: syncProv,
 		TLSManager: tlsMgr, SystemKeys: sysKeys, OnTSIGChange: onTSIGChange, KeyManagement: s.cfg.MCP.KeyManagement,
-		Logger: s.logger, Server: s.cfg.Server.Name, Version: currentVersion().Version, Started: s.start,
+		ZoneCerts: s.zoneCertCoord, ZoneCertService: s.zoneCertService, ZoneCertMetrics: s.zoneCertMetrics,
+		ZoneCertConfig: func() config.ZoneCertificatesConfig { return s.cfg.ZoneCertificates },
+		KeysConfig:     func() config.KeysConfig { return s.cfg.Keys },
+		Logger:         s.logger, Server: s.cfg.Server.Name, Version: currentVersion().Version, Started: s.start,
 		Peers: len(s.cfg.Sync.Peers), TrustedProxies: s.cfg.HTTP.TrustedProxies, Waiting: s.health.Waiting,
 		MaxXFRExpand: s.cfg.Transfer.MaxXFRExpand, MaxXFRExpandSet: true, MaxAllItems: s.cfg.API.MaxAllItems,
 	})

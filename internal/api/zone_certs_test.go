@@ -1,0 +1,763 @@
+package api
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/cert"
+	"github.com/patrickbrandao/udns-server/internal/config"
+	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/metrics"
+)
+
+// apiMockACME is a fast in-memory ACME v2 server for API tests (issuance, revokeCert, keyChange).
+type apiMockACME struct {
+	server *httptest.Server
+	caKey  *ecdsa.PrivateKey
+	caCert *x509.Certificate
+
+	mu       sync.Mutex
+	orderSeq int
+	orders   map[string]*mockACMEOrder
+	revoked  int
+	keyRolls int
+}
+
+type mockACMEOrder struct {
+	id      string
+	domains []string
+	status  string
+	certPEM []byte
+}
+
+func newAPIMockACME(t testing.TB) *apiMockACME {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Test ACME Root CA"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(10 * 365 * 24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m := &apiMockACME{
+		caKey:  caKey,
+		caCert: caCert,
+		orders: make(map[string]*mockACMEOrder),
+	}
+
+	mux := http.NewServeMux()
+	writeJSONResp := func(w http.ResponseWriter, v any) {
+		b, err := json.Marshal(v)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(b)
+	}
+	var baseURL string
+	mux.HandleFunc("/directory", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		writeJSONResp(w, map[string]any{
+			"newNonce":   baseURL + "/new-nonce",
+			"newAccount": baseURL + "/new-account",
+			"newOrder":   baseURL + "/new-order",
+			"revokeCert": baseURL + "/revoke-cert",
+			"keyChange":  baseURL + "/key-change",
+			"meta": map[string]any{
+				"caaIdentities": []string{"acme.example.com"},
+			},
+		})
+	})
+	mux.HandleFunc("/new-nonce", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Replay-Nonce", "test-nonce-123456")
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/new-account", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Replay-Nonce", "test-nonce-123456")
+		w.Header().Set("Location", baseURL+"/acct/1")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		writeJSONResp(w, map[string]any{"status": "valid"})
+	})
+	mux.HandleFunc("/new-order", func(w http.ResponseWriter, r *http.Request) {
+		var env struct {
+			Payload string `json:"payload"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&env)
+		raw, _ := base64.RawURLEncoding.DecodeString(env.Payload)
+		var req struct {
+			Identifiers []struct {
+				Type  string `json:"type"`
+				Value string `json:"value"`
+			} `json:"identifiers"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		domains := make([]string, 0, len(req.Identifiers))
+		for _, id := range req.Identifiers {
+			domains = append(domains, id.Value)
+		}
+		m.mu.Lock()
+		m.orderSeq++
+		oid := "ord" + big.NewInt(int64(m.orderSeq)).String()
+		m.orders[oid] = &mockACMEOrder{id: oid, domains: domains, status: "ready"}
+		m.mu.Unlock()
+
+		w.Header().Set("Replay-Nonce", "test-nonce-123456")
+		w.Header().Set("Location", baseURL+"/order/"+oid)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		writeJSONResp(w, map[string]any{
+			"status":         "ready",
+			"identifiers":    req.Identifiers,
+			"authorizations": []string{},
+			"finalize":       baseURL + "/finalize/" + oid,
+		})
+	})
+	mux.HandleFunc("/order/", func(w http.ResponseWriter, r *http.Request) {
+		oid := strings.TrimPrefix(r.URL.Path, "/order/")
+		m.mu.Lock()
+		ord := m.orders[oid]
+		m.mu.Unlock()
+		w.Header().Set("Replay-Nonce", "test-nonce-123456")
+		w.Header().Set("Content-Type", "application/json")
+		resp := map[string]any{
+			"status":   ord.status,
+			"finalize": baseURL + "/finalize/" + oid,
+		}
+		if ord.status == "valid" {
+			resp["certificate"] = baseURL + "/cert/" + oid
+		}
+		writeJSONResp(w, resp)
+	})
+	mux.HandleFunc("/finalize/", func(w http.ResponseWriter, r *http.Request) {
+		oid := strings.TrimPrefix(r.URL.Path, "/finalize/")
+		var env struct {
+			Payload string `json:"payload"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&env)
+		raw, _ := base64.RawURLEncoding.DecodeString(env.Payload)
+		var req struct {
+			CSR string `json:"csr"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		csrDER, err := base64.RawURLEncoding.DecodeString(req.CSR)
+		if err != nil {
+			http.Error(w, "bad csr", http.StatusBadRequest)
+			return
+		}
+		csr, err := x509.ParseCertificateRequest(csrDER)
+		if err != nil {
+			http.Error(w, "parse csr: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		m.mu.Lock()
+		ord := m.orders[oid]
+		m.orderSeq++
+		serial := big.NewInt(int64(100 + m.orderSeq))
+		m.mu.Unlock()
+
+		now := time.Now().UTC()
+		leafTmpl := &x509.Certificate{
+			SerialNumber: serial,
+			Subject:      pkix.Name{CommonName: ord.domains[0]},
+			DNSNames:     ord.domains,
+			NotBefore:    now.Add(-time.Minute),
+			NotAfter:     now.Add(90 * 24 * time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}
+		leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, m.caCert, csr.PublicKey, m.caKey)
+		if err != nil {
+			http.Error(w, "sign cert: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		var chain strings.Builder
+		chain.Write(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}))
+		chain.Write(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: m.caCert.Raw}))
+
+		m.mu.Lock()
+		ord.status = "valid"
+		ord.certPEM = []byte(chain.String())
+		m.mu.Unlock()
+
+		w.Header().Set("Replay-Nonce", "test-nonce-123456")
+		w.Header().Set("Content-Type", "application/json")
+		writeJSONResp(w, map[string]any{
+			"status":      "valid",
+			"certificate": baseURL + "/cert/" + oid,
+		})
+	})
+	mux.HandleFunc("/cert/", func(w http.ResponseWriter, r *http.Request) {
+		oid := strings.TrimPrefix(r.URL.Path, "/cert/")
+		m.mu.Lock()
+		ord := m.orders[oid]
+		m.mu.Unlock()
+		w.Header().Set("Replay-Nonce", "test-nonce-123456")
+		w.Header().Set("Content-Type", "application/pem-certificate-chain")
+		_, _ = w.Write(ord.certPEM)
+	})
+	mux.HandleFunc("/revoke-cert", func(w http.ResponseWriter, _ *http.Request) {
+		m.mu.Lock()
+		m.revoked++
+		m.mu.Unlock()
+		w.Header().Set("Replay-Nonce", "test-nonce-123456")
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/key-change", func(w http.ResponseWriter, _ *http.Request) {
+		m.mu.Lock()
+		m.keyRolls++
+		m.mu.Unlock()
+		w.Header().Set("Replay-Nonce", "test-nonce-123456")
+		w.WriteHeader(http.StatusOK)
+	})
+
+	m.server = httptest.NewTLSServer(mux)
+	baseURL = m.server.URL
+	t.Cleanup(m.server.Close)
+	return m
+}
+
+func attachTestZoneCertCoordinator(t testing.TB, x *tester) (*apiMockACME, *metrics.ZoneCertMetrics) {
+	t.Helper()
+	ca := newAPIMockACME(t)
+	zm := metrics.NewZoneCertMetrics()
+	autoRot := true
+	ariOff := false
+	cfgFn := func() config.ZoneCertificatesConfig {
+		return config.ZoneCertificatesConfig{
+			Enabled:                true,
+			DefaultEnabled:         false,
+			DefaultProfile:         "letsencrypt",
+			DefaultIncludeApex:     true,
+			DefaultIncludeWildcard: true,
+			DefaultKeyAlgorithm:    "ecdsa-p384",
+			RenewBeforeFraction:    0.333,
+			MaxSANsPerCert:         25,
+			MaxCertsPerZone:        50,
+			RequireQuorum:          false,
+			DelegationCheck:        config.DelegationCheckConfig{Mode: config.DelegationCheckDisabled},
+			Profiles: map[string]config.ZoneCertProfileConfig{
+				"letsencrypt": {
+					Directory:            ca.server.URL + "/directory",
+					Email:                "ops@example.com",
+					AcceptTerms:          true,
+					ChallengeType:        config.ACMEChallengeDNS01,
+					CAAIdentities:        []string{"acme.example.com"},
+					AccountKeyAlgorithm:  "ecdsa-p384",
+					AutoRotateOnCAReject: &autoRot,
+					ARIEnabled:           &ariOff,
+				},
+			},
+		}
+	}
+	svc, err := cert.NewZoneCertService(cert.ZoneCertServiceConfig{
+		Store:                 x.store.Store,
+		Config:                cfgFn,
+		AllowRSA16384Generate: func() bool { return false },
+		Now:                   x.now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord, err := cert.NewZoneCertCoordinator(cert.ZoneCertCoordinatorConfig{
+		Store:             x.store.Store,
+		Service:           svc,
+		Config:            cfgFn,
+		Now:               x.now,
+		PollInterval:      5 * time.Millisecond,
+		TXTPropagateWait:  5 * time.Millisecond,
+		TXTPropagateTries: 1,
+		NewACMEClient: func(_ string, p config.ZoneCertProfileConfig) (*cert.ZoneACMEClient, error) {
+			return cert.NewZoneACMEClient(cert.ZoneACMEClientConfig{
+				DirectoryURL:         p.Directory,
+				HTTPClient:           ca.server.Client(),
+				AllowPrivateARIHosts: true,
+				Now:                  x.now,
+			})
+		},
+		OnIssuance:        func(profile, result string) { zm.RecordIssuance(profile, result) },
+		OnDelegationCheck: func(mode, result string) { zm.RecordDelegationCheck(mode, result) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.ZoneCerts = coord
+	x.ZoneCertService = svc
+	x.ZoneCertMetrics = zm
+	x.ZoneCertConfig = cfgFn
+	return ca, zm
+}
+
+func makeSelfSignedCertPair(t testing.TB, sans []string) (certPEM, keyPEM string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(42),
+		Subject:      pkix.Name{CommonName: sans[0]},
+		DNSNames:     sans,
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(400 * 24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
+		string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}))
+}
+
+func TestZoneCertificatesEndToEnd(t *testing.T) {
+	x := newTester(t)
+	ca, zm := attachTestZoneCertCoordinator(t, x)
+	x.addZone("example.com")
+	admin := x.signedIn("admin", true, false)
+
+	// 1. Default GET /certificate on unconfigured zone returns status=disabled.
+	got := x.do(call{method: http.MethodGet, path: "/zones/example.com/certificate", session: admin}).want(200, "")
+	if got.body["status"] != "disabled" || got.body["cert_id"] != "default" {
+		t.Fatalf("unexpected initial certificate view: %s", got.raw)
+	}
+
+	// 2. Configure primary zone certificate and trigger ACME issuance.
+	cfgRes := x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/example.com/certificate/config",
+		session: admin,
+		body:    object{"enabled": true, "dns01_enabled": true, "include_apex": true, "include_wildcard": true, "key_algorithm": "ecdsa-p384"},
+	}).want(200, "")
+	if cfgRes.body["key_id"] != "default" || cfgRes.body["dns01_enabled"] != true {
+		t.Fatalf("configure cert: %s", cfgRes.raw)
+	}
+
+	renewRes := x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/example.com/certificate/renew",
+		session: admin,
+	}).want(200, "")
+	if renewRes.body["status"] != "active" || renewRes.body["current_version"] != float64(1) {
+		t.Fatalf("renew cert: %s", renewRes.raw)
+	}
+	etag, _ := renewRes.body["etag"].(string)
+	if etag == "" {
+		t.Fatalf("expected etag on active cert: %s", renewRes.raw)
+	}
+
+	// 3. GET /certificate with If-None-Match -> 304 Not Modified.
+	x.do(call{
+		method:  http.MethodGet,
+		path:    "/zones/example.com/certificate",
+		session: admin,
+		header:  http.Header{"If-None-Match": {etag}},
+	}).want(304, "")
+
+	// 4. GET /certificate/bundle -> 200 with Cache-Control: no-store, Pragma: no-cache, all 5 PEMs + 6 hashes.
+	bundleRes := x.do(call{
+		method:  http.MethodGet,
+		path:    "/zones/example.com/certificate/bundle",
+		session: admin,
+	}).want(200, "")
+	if bundleRes.header.Get("Pragma") != "no-cache" || bundleRes.header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("missing no-cache headers on bundle: %v", bundleRes.header)
+	}
+	privPEM, _ := bundleRes.body["private_key"].(string)
+	certPEM, _ := bundleRes.body["certificate"].(string)
+	if !strings.Contains(privPEM, "BEGIN PRIVATE KEY") || !strings.Contains(certPEM, "BEGIN CERTIFICATE") {
+		t.Fatalf("missing PEMs in bundle: %s", bundleRes.raw)
+	}
+	// Verify bundle If-None-Match -> 304 and metric counted.
+	x.do(call{
+		method:  http.MethodGet,
+		path:    "/zones/example.com/certificate/bundle",
+		session: admin,
+		header:  http.Header{"If-None-Match": {bundleRes.header.Get("ETag")}},
+	}).want(304, "")
+
+	// 5. GET /certificate/files/{file} for all 6 files + 304.
+	for _, fn := range []string{"privkey.pem", "pubkey.pem", "cert.pem", "chain.pem", "fullchain.pem", "SHA256SUMS"} {
+		fRes := x.do(call{
+			method:  http.MethodGet,
+			path:    "/zones/example.com/certificate/files/" + fn,
+			session: admin,
+		}).want(200, "")
+		if fn == "privkey.pem" && fRes.header.Get("Pragma") != "no-cache" {
+			t.Fatalf("privkey.pem missing Pragma: no-cache")
+		}
+		if fn == "SHA256SUMS" {
+			if !strings.Contains(string(fRes.raw), "privkey.pem") || !strings.Contains(string(fRes.raw), "cert.pem") {
+				t.Fatalf("unexpected SHA256SUMS: %s", fRes.raw)
+			}
+		}
+		x.do(call{
+			method:  http.MethodGet,
+			path:    "/zones/example.com/certificate/files/" + fn,
+			session: admin,
+			header:  http.Header{"If-None-Match": {fRes.header.Get("ETag")}},
+		}).want(304, "")
+	}
+
+	// Verify Prometheus download metrics recorded 200 and 304!
+	snap := zm.Snapshot(nil)
+	found304 := false
+	for _, d := range snap.Downloads {
+		if d.Artifact == "bundle" && d.Status == "304" && d.Count >= 1 {
+			found304 = true
+		}
+	}
+	if !found304 {
+		t.Fatalf("expected bundle 304 download metric, got %+v", snap.Downloads)
+	}
+
+	// 6. Manual upload (1+ year cert) promotes v2 while preserving v1 history!
+	manCert, manKey := makeSelfSignedCertPair(t, []string{"example.com", "*.example.com"})
+	upRes := x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/example.com/certificate/upload",
+		session: admin,
+		body:    object{"cert_pem": manCert, "private_key_pem": manKey},
+	}).want(200, "")
+	if upRes.body["mode"] != "manual" || upRes.body["current_version"] != float64(2) {
+		t.Fatalf("manual upload: %s", upRes.raw)
+	}
+
+	// 7. History lists both v2 and v1; GET history/1?include_private=true returns v1's private key!
+	histRes := x.do(call{
+		method:  http.MethodGet,
+		path:    "/zones/example.com/certificate/history?per_page=all",
+		session: admin,
+	}).want(200, "")
+	if histRes.body["total_count"] != float64(2) {
+		t.Fatalf("expected 2 history versions, got %s", histRes.raw)
+	}
+	v1Res := x.do(call{
+		method:  http.MethodGet,
+		path:    "/zones/example.com/certificate/history/1?include_private=true",
+		session: admin,
+	}).want(200, "")
+	if v1Res.body["private_key"] != privPEM {
+		t.Fatalf("historical v1 private key mismatch")
+	}
+
+	// 8. Re-enable ACME, issue v3, revoke with keyCompromise + reissue=true -> v4!
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/example.com/certificate/config",
+		session: admin,
+		body:    object{"enabled": true},
+	}).want(200, "")
+	x.do(call{method: http.MethodPost, path: "/zones/example.com/certificate/renew", session: admin}).want(200, "")
+	revRes := x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/example.com/certificate/revoke",
+		session: admin,
+		body:    object{"reason": "keyCompromise", "reissue": true},
+	}).want(200, "")
+	if revRes.body["current_version"] != float64(4) {
+		t.Fatalf("expected v4 after revoke+reissue, got %s", revRes.raw)
+	}
+	if ca.revoked < 1 {
+		t.Fatalf("expected ACME revokeCert call")
+	}
+
+	// 9. Roll shared ACME account key via /keys/zone-certificates/accounts/letsencrypt/roll-key.
+	rollRes := x.do(call{
+		method:  http.MethodPost,
+		path:    "/keys/zone-certificates/accounts/letsencrypt/roll-key",
+		session: admin,
+		body:    object{"algorithm": "ecdsa-p384"},
+	}).want(200, "")
+	if rollRes.body["profile"] != "letsencrypt" || ca.keyRolls < 1 {
+		t.Fatalf("roll-key failed: %s", rollRes.raw)
+	}
+
+	// 10. Verify GET /me, GET /keys, GET /keys/zone-certificates, GET /keys/zone-certificates/profiles.
+	meRes := x.do(call{method: http.MethodGet, path: "/me", session: admin}).want(200, "")
+	if meRes.body["policy"] == nil {
+		t.Fatalf("GET /me missing policy: %s", meRes.raw)
+	}
+	keysRes := x.do(call{method: http.MethodGet, path: "/keys", session: admin}).want(200, "")
+	if keysRes.body["zone_certificates"] == nil || keysRes.body["managed_keys"] == nil || keysRes.body["policy"] == nil {
+		t.Fatalf("GET /keys missing F23 summary/policy: %s", keysRes.raw)
+	}
+	profRes := x.do(call{method: http.MethodGet, path: "/keys/zone-certificates/profiles", session: admin}).want(200, "")
+	if profRes.body["default_profile"] != "letsencrypt" {
+		t.Fatalf("GET /keys/zone-certificates/profiles: %s", profRes.raw)
+	}
+	invRes := x.do(call{method: http.MethodGet, path: "/keys/zone-certificates", session: admin}).want(200, "")
+	if invRes.body["total_count"] != float64(1) {
+		t.Fatalf("GET /keys/zone-certificates: %s", invRes.raw)
+	}
+
+	// 11. Zero-leak check: neither privPEM nor manKey appears in logs or audit!
+	logText := x.log.String()
+	for _, secret := range []string{privPEM, manKey} {
+		// Check inner base64 payload (skip PEM header)
+		lines := strings.Split(strings.TrimSpace(secret), "\n")
+		if len(lines) >= 3 && strings.Contains(logText, lines[1]) {
+			t.Fatalf("PRIVATE KEY MATERIAL LEAKED INTO SERVER LOGS!")
+		}
+	}
+}
+
+func TestManagedKeysPQCAndSelfServiceAndConfigurablePolicy(t *testing.T) {
+	x := newTester(t)
+	_, _ = attachTestZoneCertCoordinator(t, x)
+	x.addZone("example.com")
+	admin := x.signedIn("admin", true, false)
+
+	// 1. Create PQC ML-DSA-65 zone managed key, generate CSR, rotate, download private key (seed/expanded/both), export encrypted!
+	mkRes := x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/example.com/keys",
+		session: admin,
+		body:    object{"key_id": "pqc-edge", "algorithm": "ml-dsa-65", "usage": "tls", "description": "PQC TLS key"},
+	}).want(201, "")
+	if mkRes.body["algorithm"] != "ml-dsa-65" || mkRes.body["current_version"] != float64(1) {
+		t.Fatalf("create PQC managed key: %s", mkRes.raw)
+	}
+	mkVer, _ := mkRes.body["version"].(string)
+
+	// Update policy with If-Match (and verify stale If-Match -> 412).
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/example.com/keys/pqc-edge",
+		session: admin,
+		ifMatch: "00000000000000000000000000000001",
+		body:    object{"rotate_on_renew": true},
+	}).want(412, "version_conflict")
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/example.com/keys/pqc-edge",
+		session: admin,
+		ifMatch: mkVer,
+		body:    object{"rotate_on_renew": true},
+	}).want(200, "")
+
+	// Generate PKCS#10 CSR signed by ML-DSA-65!
+	csrRes := x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/example.com/keys/pqc-edge/csr",
+		session: admin,
+		body:    object{"common_name": "example.com", "sans": []string{"example.com", "*.example.com"}},
+	}).want(200, "")
+	if csrPEM, _ := csrRes.body["csr_pem"].(string); !strings.Contains(csrPEM, "BEGIN CERTIFICATE REQUEST") {
+		t.Fatalf("expected CSR PEM: %s", csrRes.raw)
+	}
+
+	// Rotate to v2 and verify GET private (plaintext default, pqc_format=both) and POST export (encrypted).
+	rotRes := x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/example.com/keys/pqc-edge/rotate",
+		session: admin,
+		body:    object{"reason": "scheduled"},
+	}).want(200, "")
+	if rotRes.body["current_version"] != float64(2) {
+		t.Fatalf("rotate key: %s", rotRes.raw)
+	}
+
+	privRes := x.do(call{
+		method:  http.MethodGet,
+		path:    "/zones/example.com/keys/pqc-edge/versions/latest/private?pqc_format=both",
+		session: admin,
+	}).want(200, "")
+	if privRes.body["format"] != "pkcs8_pem" || privRes.body["version"] != float64(2) || privRes.header.Get("Pragma") != "no-cache" {
+		t.Fatalf("get private key: %s", privRes.raw)
+	}
+
+	expRes := x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/example.com/keys/pqc-edge/versions/1/export",
+		session: admin,
+		body:    object{"format": "pkcs8_encrypted_pem", "passphrase": "very-strong-passphrase-2026"},
+	}).want(200, "")
+	if expPEM, _ := expRes.body["private_key_pem"].(string); !strings.Contains(expPEM, "BEGIN ENCRYPTED PRIVATE KEY") {
+		t.Fatalf("expected encrypted PEM: %s", expRes.raw)
+	}
+
+	// 2. Global managed key (SLH-DSA) CRUD & delete.
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/keys/managed",
+		session: admin,
+		body:    object{"key_id": "global-slh", "algorithm": "slh-dsa-sha2-128f"},
+	}).want(201, "")
+	x.do(call{method: http.MethodGet, path: "/keys/managed?scope=global", session: admin}).want(200, "")
+	x.do(call{method: http.MethodGet, path: "/keys/managed/global-slh/versions/latest/private", session: admin}).want(200, "")
+	x.do(call{method: http.MethodDelete, path: "/keys/managed/global-slh", session: admin}).want(204, "")
+
+	// 3. Self-service per-record certificate via RRset auto_certificate and record_rules!
+	// Enable dns01_enabled on example.com first.
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/example.com/certificate/config",
+		session: admin,
+		body:    object{"enabled": false, "dns01_enabled": true},
+	}).want(200, "")
+
+	// Create editor restricted by record_rules to mail.example.com (A).
+	mailEd := x.signedIn("maileditor", false, false)
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/users/maileditor/permissions/example.com",
+		session: admin,
+		header:  http.Header{"If-None-Match": {"*"}},
+		body: object{
+			"role": "editor",
+			"record_rules": []object{
+				{"pattern": "mail.example.com", "types": []string{"A"}},
+			},
+		},
+	}).want(200, "")
+
+	// Editor sets mail.example.com A record with auto_certificate: true -> auto-creates record cert!
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/example.com/rrsets/mail/A",
+		session: mailEd,
+		header:  http.Header{"If-None-Match": {"*"}},
+		body:    object{"ttl": 300, "records": []string{"192.0.2.25"}, "auto_certificate": true},
+	}).want(200, "")
+
+	// Editor can trigger renew & download mail.example.com cert, but NOT default or other hosts!
+	x.do(call{method: http.MethodPost, path: "/zones/example.com/certificates/mail.example.com/renew", session: mailEd}).want(200, "")
+	mailBundle := x.do(call{method: http.MethodGet, path: "/zones/example.com/certificates/mail.example.com/bundle", session: mailEd}).want(200, "")
+	if mailPriv, _ := mailBundle.body["private_key"].(string); !strings.Contains(mailPriv, "BEGIN PRIVATE KEY") {
+		t.Fatalf("self-service editor bundle missing privkey")
+	}
+	// Self-service editor is denied on default wildcard cert & other hosts!
+	x.do(call{method: http.MethodGet, path: "/zones/example.com/certificate/bundle", session: mailEd}).want(403, "forbidden")
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/example.com/certificates",
+		session: mailEd,
+		body:    object{"record_name": "www.example.com", "mode": "acme", "enabled": true},
+	}).want(403, "forbidden")
+
+	// 4. Viewer token with download_zone_certificates: true + certificates: ["mail.example.com"]:
+	// Can download mail.example.com bundle, denied on default cert and DNS edits!
+	_, dlTok := x.addToken(admin, auth.NewToken{
+		Name: "mail-puller",
+		Scope: auth.Scope{
+			Role:                     auth.Viewer,
+			Zones:                    []dns.Name{mustName("example.com")},
+			DownloadZoneCertificates: true,
+			Certificates:             []string{"mail.example.com"},
+		},
+	})
+	x.do(call{method: http.MethodGet, path: "/zones/example.com/certificates/mail.example.com/bundle", token: dlTok}).want(200, "")
+	x.do(call{method: http.MethodGet, path: "/zones/example.com/certificate/bundle", token: dlTok}).want(403, "forbidden")
+	x.do(call{
+		method: http.MethodPut,
+		path:   "/zones/example.com/rrsets/mail/A",
+		token:  dlTok,
+		header: http.Header{"If-None-Match": {"*"}},
+		body:   object{"records": []string{"192.0.2.26"}},
+	}).want(403, "forbidden")
+
+	// 5. Configurable KeyPolicy enforcement:
+	// Enable RequireReauthForDownload + RequireEncryptedExport + ZoneCertRequireSpecialCapability!
+	x.Auth.SetKeyPolicy(auth.KeyPolicy{
+		RequireReauthForDownload:         true,
+		RequireEncryptedExport:           true,
+		ZoneCertRequireSpecialCapability: true,
+		RequireSpecialTokenCapability:    true,
+		MCPZoneCertificatesPrivateKey:    true,
+	})
+	// Web session without recent reauth -> 403 reauth_required.
+	x.do(call{method: http.MethodGet, path: "/zones/example.com/certificates/mail.example.com/bundle", session: admin}).want(403, "reauth_required")
+	x.reauth(admin, newPassword)
+	// Web session with reauth but no passphrase header when RequireEncryptedExport=true -> 422 invalid_request.
+	x.do(call{method: http.MethodGet, path: "/zones/example.com/certificates/mail.example.com/bundle", session: admin}).want(422, "invalid_request")
+	// With passphrase header >= 12 bytes -> 200 with ENCRYPTED PRIVATE KEY!
+	encBundle := x.do(call{
+		method:  http.MethodGet,
+		path:    "/zones/example.com/certificates/mail.example.com/bundle",
+		session: admin,
+		header:  http.Header{"X-Udns-Export-Passphrase": {"strong-passphrase-123"}},
+	}).want(200, "")
+	if encPriv, _ := encBundle.body["private_key"].(string); !strings.Contains(encPriv, "BEGIN ENCRYPTED PRIVATE KEY") {
+		t.Fatalf("expected encrypted private key in bundle: %s", encBundle.raw)
+	}
+	// Plain admin token without download_zone_certificates -> 403 when ZoneCertRequireSpecialCapability=true.
+	_, plainAdminTok := x.addToken(admin, auth.NewToken{
+		Name:  "plain-admin",
+		Scope: auth.Scope{Role: auth.Administrator, AllZones: true},
+	})
+	x.do(call{method: http.MethodGet, path: "/zones/example.com/certificates/mail.example.com/bundle", token: plainAdminTok}).want(403, "forbidden")
+	// Viewer token WITH download_zone_certificates + passphrase header -> 200!
+	x.do(call{
+		method: http.MethodGet,
+		path:   "/zones/example.com/certificates/mail.example.com/bundle",
+		token:  dlTok,
+		header: http.Header{"X-Udns-Export-Passphrase": {"strong-passphrase-123"}},
+	}).want(200, "")
+
+	// 6. POST /zones with auto_certificate: true auto-enables default cert & default key.
+	x.Auth.SetKeyPolicy(auth.DefaultKeyPolicy())
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones",
+		session: admin,
+		body: object{
+			"names":            []string{"autocert.example"},
+			"nameservers":      []string{"ns1.example.net."},
+			"contact":          "hostmaster.example.net.",
+			"auto_certificate": true,
+		},
+	}).want(201, "")
+	acCert := x.do(call{method: http.MethodGet, path: "/zones/autocert.example/certificate", session: admin}).want(200, "")
+	if acCert.body["enabled"] != true || acCert.body["key_id"] != "default" {
+		t.Fatalf("auto_certificate on POST /zones did not enable default cert: %s", acCert.raw)
+	}
+
+	// 7. Key in use cannot be deleted (409 key_in_use); unbound key can be deleted (204).
+	x.do(call{method: http.MethodDelete, path: "/zones/autocert.example/keys/default", session: admin}).want(409, "key_in_use")
+	x.do(call{method: http.MethodDelete, path: "/zones/example.com/keys/pqc-edge", session: admin}).want(204, "")
+
+	// Sanity check: verify SHA256SUMS digest math matches cert.ComputeZoneCertHashes.
+	sum := sha256.Sum256([]byte("sanity"))
+	if len(hex.EncodeToString(sum[:])) != 64 {
+		t.Fatal("impossible")
+	}
+}

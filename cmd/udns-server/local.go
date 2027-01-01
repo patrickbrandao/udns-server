@@ -60,6 +60,8 @@ const (
 	localGroupDelete         = "/group/delete"
 	localGroupAttach         = "/group/attach"
 	localGroupDetach         = "/group/detach"
+	localCertStatus          = "/cert/status"
+	localCertRenew           = "/cert/renew"
 	localTime                = 30 * time.Second
 	backupLocalTime          = 5 * time.Minute
 	maxZoneActionTimeout     = 10 * time.Minute
@@ -383,6 +385,29 @@ func (s *server) startLocal(context.Context) error {
 		}
 		res := detachRecordGroupLocal(r.Context(), s.db, s.logger, req)
 		writeLocalJSON(w, s.logger, "group detach", res)
+	})
+	mux.HandleFunc("POST "+localCertStatus, func(w http.ResponseWriter, r *http.Request) {
+		var req certLocalRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxLocal)).Decode(&req); err != nil {
+			http.Error(w, "invalid cert status request", http.StatusBadRequest)
+			return
+		}
+		res := s.handleCertStatusLocal(r.Context(), req)
+		writeLocalJSON(w, s.logger, "cert status", res)
+	})
+	mux.HandleFunc("POST "+localCertRenew, func(w http.ResponseWriter, r *http.Request) {
+		var req certLocalRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxLocal)).Decode(&req); err != nil {
+			http.Error(w, "invalid cert renew request", http.StatusBadRequest)
+			return
+		}
+		reqTimeout := zoneActionTimeout(req.TimeoutMS)
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Now().Add(reqTimeout + time.Second))
+		actionCtx, cancel := context.WithTimeout(r.Context(), reqTimeout)
+		defer cancel()
+		res := s.handleCertRenewLocal(actionCtx, req)
+		writeLocalJSON(w, s.logger, "cert renew", res)
 	})
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: localTime, ReadTimeout: localTime, WriteTimeout: localTime, MaxHeaderBytes: maxLocal,
 		ErrorLog: stdlog.New(newHTTPErrorLog(s.logger, "local socket"), "", 0)}

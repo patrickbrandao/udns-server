@@ -33,6 +33,8 @@ export interface Account {
   email: Untrusted | null;
   /** The password is temporary. */
   must_change_password: boolean;
+  /** Non-sensitive server key and zone certificate policy flags (F23). */
+  policy?: KeyPolicyPublic;
   /** Tenants the account belongs to and its role in each (F19). */
   tenants?: MeTenant[];
   username: Untrusted;
@@ -51,6 +53,16 @@ export interface AcmeAccountStatus {
   directory: Untrusted;
   email: Untrusted | null;
   enabled: boolean;
+}
+
+export interface AsymmetricAlgorithmInfo {
+  algorithm: Untrusted;
+  can_sign: boolean;
+  family: Untrusted;
+  hybrid: boolean;
+  key_bits: number;
+  post_quantum: boolean;
+  rfc: Untrusted;
 }
 
 export interface AuditEntry {
@@ -127,7 +139,7 @@ export interface BatchPage {
   next_cursor: string | null;
 }
 
-export type CapabilityName = "manage_dnssec" | "manage_views" | "manage_transfers" | "manage_tsig" | "manage_groups_binding" | "manage_generate" | "manage_options";
+export type CapabilityName = "manage_dnssec" | "manage_views" | "manage_transfers" | "manage_tsig" | "manage_groups_binding" | "manage_generate" | "manage_options" | "manage_certificates" | "download_certificates";
 
 export interface CatalogGroupProfile {
   allow_notify?: NotifyACLRule[];
@@ -172,12 +184,52 @@ export interface CatalogMembers {
   items: CatalogMember[];
 }
 
+export interface ConfigureZoneCertRequest {
+  acme_profile?: Sent | null;
+  dns01_enabled?: boolean;
+  enabled: boolean;
+  extra_sans?: Sent[] | null;
+  include_apex?: boolean;
+  include_wildcard?: boolean;
+  key_algorithm?: Sent | null;
+  key_id?: Sent | null;
+  key_is_global?: boolean;
+  profile?: Sent | null;
+  rotate_on_renew?: boolean;
+}
+
 export interface Conflict {
   /** The set as it is now, or `null` when it does not exist. */
   current: RRset | null;
   index: number;
   name: Untrusted;
   type: string;
+}
+
+/** Generate a new classical or PQC managed key, or import an existing private key when `private_key_pem` is provided. */
+export interface CreateManagedKeyRequest {
+  algorithm?: Sent | null;
+  description?: Sent | null;
+  key_id: string;
+  owner_record?: Sent | null;
+  passphrase?: Sent | null;
+  private_key_pem?: Sent | null;
+  rotate_on_renew?: boolean;
+  usage?: Sent | null;
+}
+
+export interface CreateRecordCertRequest {
+  acme_profile?: Sent | null;
+  cert_id?: Sent | null;
+  enabled?: boolean;
+  extra_sans?: Sent[] | null;
+  key_algorithm?: Sent | null;
+  key_id?: Sent | null;
+  key_is_global?: boolean;
+  mode?: ZoneCertMode;
+  profile?: Sent | null;
+  record_name: Sent;
+  rotate_on_renew?: boolean;
 }
 
 export interface CreatedToken {
@@ -863,12 +915,147 @@ export interface HistoryChange {
   type: string | null;
 }
 
+/** Non-sensitive server policy flags governing private key downloads, encryption, RSA-16384 generation, and automatic zone certificates (F23). */
+export interface KeyPolicyPublic {
+  allow_rsa_16384_generate: boolean;
+  require_encrypted_export: boolean;
+  require_reauth_for_download: boolean;
+  zone_certificates_default_enabled: boolean;
+  zone_certificates_enabled: boolean;
+}
+
 /** Unified summary of visible private keys across DNSSEC, TSIG, TLS, and local system categories. */
 export interface KeysSummary {
   dnssec: DnssecKeysSummary;
+  /** Summary of visible managed asymmetric/PQC keys (F23). */
+  managed_keys?: ManagedKeysSummary;
+  /** Non-sensitive server key and zone certificate policy flags (F23). */
+  policy?: KeyPolicyPublic;
   system: SystemKeysBrief | null;
   tls: TlsKeySummary | null;
   tsig: TsigKeysSummary;
+  /** Summary of visible zone and record certificates (F23). */
+  zone_certificates?: ZoneCertificatesSummary;
+}
+
+/** Public metadata of a versioned managed asymmetric/PQC key (never includes private material). */
+export interface ManagedKey {
+  algorithm: Untrusted;
+  bindings: Untrusted[];
+  created_at?: string | null;
+  current_version: number;
+  description?: Untrusted;
+  global: boolean;
+  key_bits: number;
+  key_id: string;
+  last_rotated_at?: string | null;
+  last_rotation_reason?: Untrusted | null;
+  owner_record?: Untrusted | null;
+  public_key_pem?: Untrusted | null;
+  public_key_sha256?: Untrusted | null;
+  rotate_on_renew: boolean;
+  updated_at?: string | null;
+  usage: Untrusted;
+  version?: string;
+  zone?: Untrusted | null;
+}
+
+export interface ManagedKeyConflictProblem extends Problem {
+  errors?: Finding[];
+}
+
+export interface ManagedKeyCsrRequest {
+  common_name?: Sent | null;
+  email_addresses?: Sent[] | null;
+  sans?: Sent[] | null;
+  version?: number | null;
+}
+
+export interface ManagedKeyCsrResponse {
+  algorithm: Untrusted;
+  csr_pem: Untrusted;
+  key_id: string;
+  version: number;
+  zone?: Untrusted | null;
+}
+
+/** Detailed view of a managed key including all retained versions. */
+export interface ManagedKeyDetail extends ManagedKey {
+  versions: ManagedKeyVersion[];
+}
+
+export type ManagedKeyExportFormat = "pkcs8_pem" | "pkcs8_encrypted_pem";
+
+export interface ManagedKeyExportRequest {
+  format?: ManagedKeyExportFormat;
+  passphrase?: Sent | null;
+  pqc_format?: PqcKeyFormat;
+}
+
+export interface ManagedKeyPage {
+  items: ManagedKey[];
+  next_cursor: string | null;
+  page?: number;
+  per_page?: number;
+  total_count?: number;
+  total_pages?: number;
+  truncated?: boolean;
+}
+
+export interface ManagedKeyPrivateResponse {
+  algorithm: Untrusted;
+  format: ManagedKeyExportFormat;
+  key_id: string;
+  pqc_format?: Untrusted | null;
+  private_key_pem: Untrusted;
+  private_key_sha256: string;
+  public_key_pem: Untrusted;
+  public_key_sha256: string;
+  version: number;
+  zone?: Untrusted | null;
+}
+
+/** Public metadata of one numbered version of a managed key. */
+export interface ManagedKeyVersion {
+  activated_at?: string | null;
+  algorithm: Untrusted;
+  compromised_at?: string | null;
+  created_at?: string | null;
+  imported: boolean;
+  key_bits: number;
+  key_id: string;
+  private_key_sha256: string;
+  private_missing: boolean;
+  public_key_pem: Untrusted;
+  public_key_sha256: string;
+  replaced_at?: string | null;
+  rotation_reason?: Untrusted | null;
+  status: ManagedKeyVersionStatus;
+  version: number;
+}
+
+export interface ManagedKeyVersionConflict extends Problem {
+  current: ManagedKey | null;
+}
+
+export interface ManagedKeyVersionPage {
+  items: ManagedKeyVersion[];
+  next_cursor: string | null;
+  page?: number;
+  per_page?: number;
+  total_count?: number;
+  total_pages?: number;
+  truncated?: boolean;
+}
+
+export type ManagedKeyVersionStatus = "staged" | "active" | "retired" | "compromised";
+
+/** Summary counts of visible managed asymmetric/PQC keys for GET /keys (F23). */
+export interface ManagedKeysSummary {
+  global: number;
+  post_quantum: number;
+  total: number;
+  zone: number;
 }
 
 /** Request to atomically rotate the local `master.key` and re-encrypt all stored secrets. */
@@ -934,6 +1121,10 @@ export interface NewToken {
   all_record_groups?: boolean;
   /** Optional opt-in capability subset granted to the token (F19). */
   capabilities?: CapabilityName[] | null;
+  /** Optional allowlist of certificate IDs or FQDNs (for example `default`, `mail.example.com`) accessible to this token (F23, D-0074). */
+  certificates?: string[] | null;
+  /** Explicit opt-in capability allowing download of zone/record certificate private keys (default false; F23, D-0074). */
+  download_zone_certificates?: boolean;
   /** In the future, or `null` for no end. */
   expires_at: string | null;
   /** Explicit opt-in capability allowing private key export on API and MCP (default false; F20, D-0071). */
@@ -990,6 +1181,8 @@ export interface NewView {
 }
 
 export interface NewZones {
+  /** Override `zone_certificates.default_enabled` when creating active direct primary zones (F23). */
+  auto_certificate?: boolean;
   /** Mailbox of the SOA record, as a name: `first.last@example.net` is `first\.last.example.net.`. An address with `@` is refused. Required for primary zones. */
   contact?: Sent;
   kind?: ZoneKind;
@@ -1084,6 +1277,8 @@ export interface PermissionPage {
   next_cursor: string | null;
 }
 
+export type PqcKeyFormat = "seed" | "expanded" | "both";
+
 export interface PrimaryEndpoint {
   address: Untrusted;
   cert_sha256?: Untrusted;
@@ -1113,7 +1308,7 @@ export interface Problem {
 }
 
 /** Stable code for programs. x-problem-codes has the meaning of each one. */
-export type ProblemCode = "malformed_request" | "invalid_cursor" | "authentication_required" | "invalid_token" | "invalid_credentials" | "wrong_account" | "forbidden" | "credential_not_accepted" | "password_change_required" | "forged_request" | "insecure_connection" | "view_access_denied" | "zone_suffix_forbidden" | "reauth_required" | "not_found" | "route_not_found" | "method_not_allowed" | "zone_exists" | "user_exists" | "name_in_use" | "limit_reached" | "last_administrator" | "own_server" | "dnssec_wrong_state" | "dnssec_waiting" | "not_enough_memory" | "secret_missing" | "log_unavailable" | "zone_read_only" | "group_in_use" | "duplicate_record_group" | "quota_exceeded" | "tenant_in_use" | "key_tag_collision" | "read_only_secret_source" | "tls_not_configured" | "acme_not_configured" | "no_pending_csr" | "version_conflict" | "body_too_large" | "unsupported_media_type" | "invalid_request" | "invalid_zone" | "group_apex_ns_forbidden" | "group_merge_singleton" | "too_many_record_groups" | "invalid_regex" | "version_required" | "rate_limited" | "too_many_attempts" | "internal_error" | "result_unknown" | "not_ready" | "overloaded" | "storage_unavailable" | "storage_full" | "writes_stopped";
+export type ProblemCode = "malformed_request" | "invalid_cursor" | "authentication_required" | "invalid_token" | "invalid_credentials" | "wrong_account" | "forbidden" | "credential_not_accepted" | "password_change_required" | "forged_request" | "insecure_connection" | "view_access_denied" | "zone_suffix_forbidden" | "reauth_required" | "not_found" | "route_not_found" | "method_not_allowed" | "zone_exists" | "user_exists" | "name_in_use" | "limit_reached" | "last_administrator" | "own_server" | "dnssec_wrong_state" | "dnssec_waiting" | "not_enough_memory" | "secret_missing" | "log_unavailable" | "zone_read_only" | "group_in_use" | "duplicate_record_group" | "quota_exceeded" | "tenant_in_use" | "key_tag_collision" | "read_only_secret_source" | "tls_not_configured" | "acme_not_configured" | "no_pending_csr" | "zone_certificate_ineligible" | "zone_certificate_disabled" | "key_in_use" | "caa_blocked" | "delegation_not_ready" | "cluster_quorum_not_met" | "acme_operation_not_supported" | "version_conflict" | "body_too_large" | "unsupported_media_type" | "invalid_request" | "invalid_zone" | "group_apex_ns_forbidden" | "group_merge_singleton" | "too_many_record_groups" | "invalid_regex" | "version_required" | "rate_limited" | "too_many_attempts" | "internal_error" | "result_unknown" | "not_ready" | "overloaded" | "storage_unavailable" | "storage_full" | "writes_stopped";
 
 export interface ProblemWithErrors extends Problem {
   /** What is wrong, item by item and field by field; the first 1000. */
@@ -1121,8 +1316,16 @@ export interface ProblemWithErrors extends Problem {
 }
 
 export interface PutChange {
+  /** Request or disable a dedicated TLS certificate for this record owner in `@default` (F23). */
+  auto_certificate?: boolean;
   /** Automatically maintain ipv4hint/ipv6hint on SVCB/HTTPS records (F10). */
   auto_hints?: boolean;
+  /** Optional extra DNS SANs within the zone for this record's dedicated certificate, or null to clear (F23). */
+  certificate_extra_sans?: Sent[] | null;
+  /** Optional managed key ID to bind to this record's dedicated certificate, or null/empty to clear (F23). */
+  certificate_key_id?: Sent | null;
+  /** Optional ACME profile name for this record's dedicated certificate, or null/empty to clear (F23). */
+  certificate_profile?: Sent | null;
   /** Optional operator comment (empty string or null clears it; F10). */
   comment?: Sent | null;
   /** Administratively disable this record set (F10). */
@@ -1174,8 +1377,16 @@ export interface QueryPage {
 export interface RRset {
   /** Whether the set is in the answers. */
   active: boolean;
+  /** Whether a dedicated TLS certificate is requested for this record owner in `@default` (F23). */
+  auto_certificate?: boolean;
   /** Whether ipv4hint/ipv6hint parameters are automatically synchronized for SVCB/HTTPS records (F10). */
   auto_hints?: boolean;
+  /** Optional extra DNS SANs within the zone for this record's dedicated certificate (F23). */
+  certificate_extra_sans?: Untrusted[];
+  /** Optional managed key ID bound to this record's dedicated certificate (F23). */
+  certificate_key_id?: string;
+  /** Optional ACME profile name for this record's dedicated certificate (F23). */
+  certificate_profile?: string;
   /** Optional operator comment attached to this record set (F10). */
   comment?: Untrusted;
   /** Whether this set is administratively disabled from DNS answers, DNSSEC signing, and AXFR (F10). */
@@ -1220,8 +1431,16 @@ export interface RRsetConflict extends Problem {
 }
 
 export interface RRsetInput {
+  /** Request or disable a dedicated TLS certificate for this record owner in `@default` (F23). */
+  auto_certificate?: boolean;
   /** Automatically maintain ipv4hint/ipv6hint on SVCB/HTTPS records (F10). */
   auto_hints?: boolean;
+  /** Optional extra DNS SANs within the zone for this record's dedicated certificate, or null to clear (F23). */
+  certificate_extra_sans?: Sent[] | null;
+  /** Optional managed key ID to bind to this record's dedicated certificate, or null/empty to clear (F23). */
+  certificate_key_id?: Sent | null;
+  /** Optional ACME profile name for this record's dedicated certificate, or null/empty to clear (F23). */
+  certificate_profile?: Sent | null;
   /** Optional operator comment (empty string or null clears it; F10). */
   comment?: Sent | null;
   /** Administratively disable this record set from DNS answers, DNSSEC, and AXFR (F10). */
@@ -1355,7 +1574,32 @@ export type RestoreTarget = RestoreRRset | RestoreBatch | RestoreInstant;
 /** The value from before the batch, or the one that the batch wrote, for what lost to another change. */
 export type RestoreValue = "before" | "after";
 
+export type RevocationReason = "unspecified" | "keyCompromise" | "affiliationChanged" | "superseded" | "cessationOfOperation";
+
+export interface RevokeZoneCertRequest {
+  reason?: RevocationReason;
+  reissue?: boolean;
+}
+
 export type Role = "administrator" | "zone_admin" | "editor" | "viewer";
+
+export interface RollZoneAcmeAccountKeyRequest {
+  algorithm?: Sent | null;
+}
+
+export interface RollZoneAcmeAccountKeyResponse {
+  account: ZoneCertAcmeAccountInfo;
+  profile: string;
+  thumbprint: Untrusted;
+}
+
+export interface RotateManagedKeyRequest {
+  algorithm?: Sent | null;
+  mark_previous_compromised?: boolean;
+  passphrase?: Sent | null;
+  private_key_pem?: Sent | null;
+  reason?: Sent | null;
+}
 
 /** Updated TSIG key metadata along with its newly rotated Base64 secret. */
 export interface RotatedTsigKey {
@@ -1551,6 +1795,7 @@ export interface TenantQuotas {
   max_record_groups: number;
   max_rrsets: number;
   max_views_per_zone: number;
+  max_zone_certificates?: number;
   max_zones: number;
 }
 
@@ -1559,6 +1804,7 @@ export interface TenantQuotasInput {
   max_record_groups?: number;
   max_rrsets?: number;
   max_views_per_zone?: number;
+  max_zone_certificates?: number;
   max_zones?: number;
 }
 
@@ -1671,7 +1917,11 @@ export interface Token {
   all_record_groups?: boolean;
   /** Optional opt-in capability subset granted to the token (F19). */
   capabilities?: CapabilityName[] | null;
+  /** Optional allowlist of certificate IDs or FQDNs accessible to this token (F23, D-0074). */
+  certificates?: string[] | null;
   created_at: string;
+  /** Explicit opt-in capability allowing download of zone/record certificate private keys (F23, D-0074). */
+  download_zone_certificates?: boolean;
   expires_at: string | null;
   /** Explicit opt-in capability allowing private key export on API and MCP (F20, D-0071). */
   export_private_keys: boolean;
@@ -1932,6 +2182,12 @@ export interface UpdateForwardingPolicyInput {
   transport?: "tcp" | "dot" | "doq";
 }
 
+export interface UpdateManagedKeyRequest {
+  algorithm?: Sent | null;
+  description?: Sent | null;
+  rotate_on_renew?: boolean;
+}
+
 /** Granular record rule restricting operations to a domain pattern (exact name or `*.sub`) and allowed DNS record types (F11, D-0057). */
 export interface UpdateRule {
   /** Exact complete DNS name (e.g. `home.example.com`) or wildcard (`*.dyn.example.com`). */
@@ -1946,6 +2202,16 @@ export interface UpdateRuleInput {
   pattern: Sent;
   /** Non-empty list of allowed uppercase DNS record types. */
   types: string[];
+}
+
+export interface UploadZoneCertRequest {
+  allow_expired?: boolean;
+  cert_pem: Sent;
+  key_id?: Sent | null;
+  key_is_global?: boolean;
+  passphrase?: Sent | null;
+  private_key_pem?: Sent | null;
+  record_name?: Sent | null;
 }
 
 export interface User extends Account {
@@ -2062,6 +2328,8 @@ export interface Zone {
   auto_ptr?: AutoPTRConfig | null;
   /** Effective fine-grained capabilities of the caller on this zone (F19). */
   capabilities?: ZoneCapabilities;
+  /** Operational status of the zone's primary certificate (`default`), or `null` when not configured (F23). */
+  certificate_status?: ZoneCertStatus | null;
   /** Optional per-zone override for local zone isolation (F16). Null inherits server dns.confine_to_zone. */
   confine_to_zone?: boolean | null;
   /** Version of the newest change of anything in the zone. It is what a restoration sends in `If-Match`. */
@@ -2070,6 +2338,8 @@ export interface Zone {
   default_view_role?: DefaultViewRole | null;
   /** Whether this zone is administratively disabled from answering DNS queries (F10, default false). */
   disabled?: boolean;
+  /** Whether DNS-01 automatic certificates (including per-record self-service) are enabled on this zone (F23). */
+  dns01_enabled?: boolean;
   dnssec: DnssecState;
   /** Whether EDNS Client Subnet (RFC 7871) is opted in for public views of this zone (F13, default false). */
   ecs_enabled: boolean;
@@ -2109,6 +2379,8 @@ export interface Zone {
 
 /** Fine-grained administrative capabilities on a zone (F19, specs/022). */
 export interface ZoneCapabilities {
+  download_certificates?: boolean;
+  manage_certificates?: boolean;
   manage_dnssec: boolean;
   manage_generate: boolean;
   manage_groups_binding: boolean;
@@ -2120,6 +2392,8 @@ export interface ZoneCapabilities {
 
 /** Input for fine-grained administrative capabilities on a zone (F19, specs/022). */
 export interface ZoneCapabilitiesInput {
+  download_certificates?: boolean;
+  manage_certificates?: boolean;
   manage_dnssec?: boolean;
   manage_generate?: boolean;
   manage_groups_binding?: boolean;
@@ -2127,6 +2401,241 @@ export interface ZoneCapabilitiesInput {
   manage_transfers?: boolean;
   manage_tsig?: boolean;
   manage_views?: boolean;
+}
+
+export interface ZoneCertAcmeAccountInfo {
+  account_url?: Untrusted | null;
+  algorithm: Untrusted;
+  created_at?: string | null;
+  directory: Untrusted;
+  email?: Untrusted | null;
+  key_rolled_at?: string | null;
+  key_version: number;
+  private_missing: boolean;
+  profile: string;
+  thumbprint?: Untrusted | null;
+  updated_at?: string | null;
+}
+
+/** ACME Renewal Information (RFC 9773) suggested renewal window. */
+export interface ZoneCertAriWindow {
+  cert_id?: Untrusted;
+  end: string;
+  explanation_url?: Untrusted;
+  fetched_at?: string | null;
+  retry_after?: string | null;
+  selected_at?: string | null;
+  start: string;
+}
+
+export interface ZoneCertConflictProblem extends Problem {
+  errors?: Finding[];
+}
+
+/** SHA-256 hex digests of the five PEM artifacts and the canonical `SHA256SUMS` bundle manifest. */
+export interface ZoneCertHashes {
+  bundle_sha256?: string;
+  certificate_sha256?: string;
+  fullchain_sha256?: string;
+  intermediate_sha256?: string;
+  private_key_sha256?: string;
+  public_key_sha256?: string;
+}
+
+export interface ZoneCertInventoryPage {
+  accounts: ZoneCertAcmeAccountInfo[];
+  items: ZoneCertificate[];
+  next_cursor: string | null;
+  page?: number;
+  per_page?: number;
+  total_count?: number;
+  total_pages?: number;
+  truncated?: boolean;
+}
+
+export type ZoneCertMode = "acme" | "manual";
+
+export interface ZoneCertProfileInfo {
+  accept_terms: boolean;
+  account?: ZoneCertAcmeAccountInfo | null;
+  account_key_algorithm: Untrusted;
+  acme_profile?: Untrusted | null;
+  ari_enabled: boolean;
+  auto_rotate_on_ca_reject: boolean;
+  caa_identities: Untrusted[];
+  challenge_type: "dns-01" | "dns-account-01" | "dns-persist-01";
+  default_key_algorithm?: Untrusted | null;
+  directory: Untrusted;
+  eab_configured: boolean;
+  email?: Untrusted | null;
+  name: string;
+  pqc_leaf_supported: boolean;
+  preferred_chain?: Untrusted | null;
+}
+
+export interface ZoneCertProfilesResponse {
+  algorithms: AsymmetricAlgorithmInfo[];
+  default_enabled: boolean;
+  default_profile: string;
+  enabled: boolean;
+  policy: KeyPolicyPublic;
+  profiles: ZoneCertProfileInfo[];
+}
+
+export type ZoneCertScope = "zone" | "record";
+
+export type ZoneCertStatus = "disabled" | "waiting_delegation" | "issuing" | "active" | "renewing" | "error" | "caa_blocked" | "paused_record_deleted";
+
+export interface ZoneCertVersionConflict extends Problem {
+  current: ZoneCertificate | null;
+}
+
+/** Public status, configuration, SANs, and SHA-256 hashes of a zone or per-record certificate (never includes private key material). */
+export interface ZoneCertificate {
+  acme_profile?: Untrusted | null;
+  ari_window?: ZoneCertAriWindow | null;
+  cert_id: string;
+  created_at?: string | null;
+  current_version: number;
+  dns01_enabled: boolean;
+  enabled: boolean;
+  etag?: Untrusted | null;
+  extra_sans?: Untrusted[];
+  failure_count?: number;
+  hashes?: ZoneCertHashes | null;
+  include_apex: boolean;
+  include_wildcard: boolean;
+  issuer?: Untrusted | null;
+  key_algorithm?: Untrusted | null;
+  key_id?: Untrusted | null;
+  key_is_global?: boolean;
+  key_version?: number;
+  last_attempt_at?: string | null;
+  last_error?: Untrusted | null;
+  last_error_code?: Untrusted | null;
+  mode: ZoneCertMode;
+  next_attempt_at?: string | null;
+  not_after?: string | null;
+  not_before?: string | null;
+  profile?: Untrusted | null;
+  record_name?: Untrusted | null;
+  rotate_on_renew: boolean;
+  sans: Untrusted[];
+  scope: ZoneCertScope;
+  serial?: Untrusted | null;
+  status: ZoneCertStatus;
+  updated_at?: string | null;
+  version?: string | null;
+  zone: Untrusted;
+}
+
+/** Atomically bound PEM artifacts, private key, hashes, `SHA256SUMS`, and `ETag` for one certificate version. */
+export interface ZoneCertificateBundle {
+  cert_id: string;
+  cert_version: number;
+  certificate: Untrusted;
+  etag: Untrusted;
+  fullchain: Untrusted;
+  hashes: ZoneCertHashes;
+  intermediate: Untrusted;
+  issuer: Untrusted;
+  key_algorithm: Untrusted;
+  key_id: string;
+  key_version: number;
+  mode: ZoneCertMode;
+  not_after?: string | null;
+  not_before?: string | null;
+  private_key: Untrusted;
+  public_key: Untrusted;
+  sans: Untrusted[];
+  serial: Untrusted;
+  sha256sums: Untrusted;
+  zone: Untrusted;
+}
+
+export interface ZoneCertificateHistoryPage {
+  items: ZoneCertificateVersionSummary[];
+  next_cursor: string | null;
+  page?: number;
+  per_page?: number;
+  total_count?: number;
+  total_pages?: number;
+  truncated?: boolean;
+}
+
+export interface ZoneCertificatePage {
+  items: ZoneCertificate[];
+  next_cursor: string | null;
+  page?: number;
+  per_page?: number;
+  total_count?: number;
+  total_pages?: number;
+  truncated?: boolean;
+}
+
+/** Full PEM artifacts of one historical or active certificate version (private key included only when `include_private=true` and authorized). */
+export interface ZoneCertificateVersionDetail {
+  acme_profile?: Untrusted | null;
+  cert_id: string;
+  certificate: Untrusted;
+  etag: Untrusted;
+  fullchain: Untrusted;
+  hashes: ZoneCertHashes;
+  intermediate: Untrusted;
+  issued_at?: string | null;
+  issuer: Untrusted;
+  key_algorithm: Untrusted;
+  key_id: string;
+  key_is_global?: boolean;
+  key_version: number;
+  mode: ZoneCertMode;
+  not_after?: string | null;
+  not_before?: string | null;
+  private_key?: Untrusted | null;
+  profile?: Untrusted | null;
+  public_key: Untrusted;
+  replaced_at?: string | null;
+  revocation_reason?: Untrusted | null;
+  revoked_at?: string | null;
+  sans: Untrusted[];
+  serial: Untrusted;
+  sha256sums: Untrusted;
+  version: number;
+  zone: Untrusted;
+}
+
+/** Historical or active certificate version metadata without PEM bodies. */
+export interface ZoneCertificateVersionSummary {
+  acme_profile?: Untrusted | null;
+  cert_id: string;
+  etag: Untrusted;
+  hashes: ZoneCertHashes;
+  issued_at?: string | null;
+  issuer: Untrusted;
+  key_algorithm: Untrusted;
+  key_id: string;
+  key_is_global?: boolean;
+  key_version: number;
+  mode: ZoneCertMode;
+  not_after?: string | null;
+  not_before?: string | null;
+  profile?: Untrusted | null;
+  replaced_at?: string | null;
+  revocation_reason?: Untrusted | null;
+  revoked_at?: string | null;
+  sans: Untrusted[];
+  serial: Untrusted;
+  version: number;
+  zone: Untrusted;
+}
+
+/** Summary counts of visible zone and record certificates for GET /keys (F23). */
+export interface ZoneCertificatesSummary {
+  active: number;
+  error: number;
+  pending: number;
+  total: number;
+  zones: number;
 }
 
 /** Lightweight zone summary returned by `GET /zones?fields=compact` for large zone lists (F22). */

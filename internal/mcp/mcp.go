@@ -20,14 +20,17 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/api"
 	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/cert"
 	"github.com/patrickbrandao/udns-server/internal/config"
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
+	"github.com/patrickbrandao/udns-server/internal/metrics"
 	"github.com/patrickbrandao/udns-server/internal/server"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
@@ -132,6 +135,18 @@ type Store interface {
 
 	SearchRecords(ctx context.Context, req store.SearchRecordsRequest) (store.SearchRecordsResult, error)
 	ZoneTreeBranch(ctx context.Context, req store.ZoneTreeRequest) (store.ZoneTreeResult, error)
+
+	// F23 Zone certificates and managed asymmetric/PQC keys.
+	GetManagedKey(ctx context.Context, zone dns.Name, keyID string) (store.ManagedKeyRecord, error)
+	ListManagedKeys(ctx context.Context, zone *dns.Name) ([]store.ManagedKeyRecord, error)
+	GetManagedKeyVersion(ctx context.Context, zone dns.Name, keyID string, ver uint64) (store.ManagedKeyVersionRecord, error)
+	ListManagedKeyVersions(ctx context.Context, zone dns.Name, keyID string) ([]store.ManagedKeyVersionRecord, error)
+	GetZoneCertificate(ctx context.Context, zone dns.Name, certID string) (store.ZoneCertificateRecord, error)
+	ListZoneCertificates(ctx context.Context, zone *dns.Name) ([]store.ZoneCertificateRecord, error)
+	GetZoneCertificateVersion(ctx context.Context, zone dns.Name, certID string, ver uint64) (store.ZoneCertificateVersionRecord, error)
+	ListZoneCertificateVersions(ctx context.Context, zone dns.Name, certID string) ([]store.ZoneCertificateVersionRecord, error)
+	GetZoneCertAccount(ctx context.Context, profile string) (store.ZoneCertAccountRecord, error)
+	ListZoneCertAccounts(ctx context.Context) ([]store.ZoneCertAccountRecord, error)
 }
 
 // Signer reads and changes DNSSEC state for a zone (specs/012, specs/020).
@@ -148,6 +163,11 @@ type Options struct {
 	Sync            SyncProvider
 	TLSManager      api.TLSKeyManager
 	SystemKeys      api.SystemKeysProvider
+	ZoneCerts       *cert.ZoneCertCoordinator
+	ZoneCertService *cert.ZoneCertService
+	ZoneCertMetrics *metrics.ZoneCertMetrics
+	ZoneCertConfig  func() config.ZoneCertificatesConfig
+	KeysConfig      func() config.KeysConfig
 	OnTSIGChange    func(context.Context)
 	KeyManagement   string
 	Logger          *ulog.Logger
@@ -189,6 +209,8 @@ type Server struct {
 	large        chan struct{}
 	access       accessLogState
 	now          func() time.Time
+	zoneCertOnce sync.Once
+	zoneCertSvc  *cert.ZoneCertService
 	accessCap    int           // optional access queue capacity override for tests
 	accessDelay  time.Duration // optional access batch flush delay override for tests
 	readTimeout  time.Duration // optional body read deadline override for tests (defaults to readTime)

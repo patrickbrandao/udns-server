@@ -38,10 +38,13 @@ const (
 
 // keysSummaryView is the schema KeysSummary of the contract.
 type keysSummaryView struct {
-	DNSSEC dnssecKeysSummaryView `json:"dnssec"`
-	TSIG   tsigKeysSummaryView   `json:"tsig"`
-	TLS    *tlsKeySummaryView    `json:"tls"`
-	System *systemKeysBriefView  `json:"system"`
+	DNSSEC           dnssecKeysSummaryView        `json:"dnssec"`
+	TSIG             tsigKeysSummaryView          `json:"tsig"`
+	TLS              *tlsKeySummaryView           `json:"tls"`
+	System           *systemKeysBriefView         `json:"system"`
+	ZoneCertificates *zoneCertificatesSummaryView `json:"zone_certificates,omitempty"`
+	ManagedKeys      *managedKeysSummaryView      `json:"managed_keys,omitempty"`
+	Policy           *keyPolicyPublicView         `json:"policy,omitempty"`
 }
 
 type dnssecKeysSummaryView struct {
@@ -399,11 +402,20 @@ func (a *API) getKeysSummary(r *request) (reply, error) {
 		return reply{}, err
 	}
 
+	zcSum, mkSum, err := a.zoneCertAndManagedKeySummary(r, visMap)
+	if err != nil {
+		return reply{}, err
+	}
+	pol := a.publicKeyPolicy()
+
 	return reply{body: keysSummaryView{
-		DNSSEC: dnssecSum,
-		TSIG:   tsigSum,
-		TLS:    tlsSum,
-		System: sysSum,
+		DNSSEC:           dnssecSum,
+		TSIG:             tsigSum,
+		TLS:              tlsSum,
+		System:           sysSum,
+		ZoneCertificates: &zcSum,
+		ManagedKeys:      &mkSum,
+		Policy:           &pol,
 	}}, nil
 }
 
@@ -779,7 +791,11 @@ func (a *API) exportTLSKey(r *request) (reply, error) {
 		return reply{}, err
 	}
 	target := f.word("target", "tls", "acme")
-	format := dnssec.ExportPKCS8EncryptedPEM
+	requireEnc := a.Auth != nil && a.Auth.RequiresEncryptedExport()
+	format := dnssec.ExportPKCS8PEM
+	if requireEnc {
+		format = dnssec.ExportPKCS8EncryptedPEM
+	}
 	if f.has("format") {
 		format = dnssec.ExportFormat(f.word("format",
 			string(dnssec.ExportPKCS8EncryptedPEM),
@@ -794,14 +810,18 @@ func (a *API) exportTLSKey(r *request) (reply, error) {
 		hasPass = len(f.findings) == before && passText != ""
 	}
 	if len(f.findings) == 0 {
-		switch format {
-		case dnssec.ExportPKCS8EncryptedPEM:
-			if len(passText) < dnssec.MinExportPassphraseLen {
-				f.fail("passphrase", "Passphrase of at least 12 characters is required for pkcs8_encrypted_pem.")
-			}
-		case dnssec.ExportPKCS8PEM:
-			if hasPass {
-				f.fail("passphrase", "Only applies when format is pkcs8_encrypted_pem.")
+		if requireEnc && format != dnssec.ExportPKCS8EncryptedPEM {
+			f.fail("format", "Server policy requires pkcs8_encrypted_pem with a passphrase of at least 12 characters.")
+		} else {
+			switch format {
+			case dnssec.ExportPKCS8EncryptedPEM:
+				if len(passText) < dnssec.MinExportPassphraseLen {
+					f.fail("passphrase", "Passphrase of at least 12 characters is required for pkcs8_encrypted_pem.")
+				}
+			case dnssec.ExportPKCS8PEM:
+				if hasPass {
+					f.fail("passphrase", "Only applies when format is pkcs8_encrypted_pem.")
+				}
 			}
 		}
 	}

@@ -816,6 +816,7 @@ func (s *Server) toolCreateZone(r *request, args jsontext.Value) (any, error) {
 	if hasTenant && len(f.findings) == beforeTenant && !store.ValidTenantSlug(tenantID) {
 		f.fail("tenant_id", "Must be a valid tenant slug.")
 	}
+	autoCertPtr := f.optionalBool("auto_certificate")
 	if err := f.done(); err != nil {
 		return nil, err
 	}
@@ -860,6 +861,7 @@ func (s *Server) toolCreateZone(r *request, args jsontext.Value) (any, error) {
 	if err != nil {
 		return nil, creationProblem(err, zone)
 	}
+	s.maybeAutoEnableZoneCert(r, zone, autoCertPtr)
 	role, err := r.caller.Role(r, zone)
 	if err != nil || role == "" {
 		role = auth.ZoneAdmin

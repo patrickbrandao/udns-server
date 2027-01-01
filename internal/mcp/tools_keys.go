@@ -754,7 +754,11 @@ func (s *Server) toolExportDNSSECKey(r *request, args jsontext.Value) (any, erro
 		}
 	}
 	keyID := f.text("key_id", 64)
-	format := dnssec.ExportPKCS8EncryptedPEM
+	requireEnc := s.Auth != nil && s.Auth.RequiresEncryptedExport()
+	format := dnssec.ExportPKCS8PEM
+	if requireEnc {
+		format = dnssec.ExportPKCS8EncryptedPEM
+	}
 	if f.has("format") {
 		format = dnssec.ExportFormat(f.word("format",
 			string(dnssec.ExportPKCS8EncryptedPEM),
@@ -765,6 +769,9 @@ func (s *Server) toolExportDNSSECKey(r *request, args jsontext.Value) (any, erro
 	passText, hasPass := f.optionalText("passphrase", maxPassphraseLen)
 	confirmTarget := f.text("confirm_target", maxNameText)
 	if len(f.findings) == 0 {
+		if requireEnc && format != dnssec.ExportPKCS8EncryptedPEM {
+			f.fail("format", "Server policy requires encrypted private key export (pkcs8_encrypted_pem).")
+		}
 		switch format {
 		case dnssec.ExportPKCS8EncryptedPEM:
 			if len(passText) < dnssec.MinExportPassphraseLen {
@@ -1903,7 +1910,11 @@ func (s *Server) toolExportTLSKey(r *request, args jsontext.Value) (any, error) 
 		return nil, err
 	}
 	target := f.word("target", "tls", "acme")
-	format := dnssec.ExportPKCS8EncryptedPEM
+	requireEnc := s.Auth != nil && s.Auth.RequiresEncryptedExport()
+	format := dnssec.ExportPKCS8PEM
+	if requireEnc {
+		format = dnssec.ExportPKCS8EncryptedPEM
+	}
 	if f.has("format") {
 		format = dnssec.ExportFormat(f.word("format",
 			string(dnssec.ExportPKCS8EncryptedPEM),
@@ -1913,6 +1924,9 @@ func (s *Server) toolExportTLSKey(r *request, args jsontext.Value) (any, error) 
 	passText, hasPass := f.optionalText("passphrase", maxPassphraseLen)
 	confirmTarget := f.text("confirm_target", 64)
 	if len(f.findings) == 0 {
+		if requireEnc && format != dnssec.ExportPKCS8EncryptedPEM {
+			f.fail("format", "Server policy requires encrypted private key export (pkcs8_encrypted_pem).")
+		}
 		switch format {
 		case dnssec.ExportPKCS8EncryptedPEM:
 			if len(passText) < dnssec.MinExportPassphraseLen {

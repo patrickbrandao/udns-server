@@ -624,6 +624,41 @@ Talks to the running server over its local Unix socket (`udns.sock`, default `--
 immediate Secondary/Secondary Catalog refresh (`zone resync`) or send a manual RFC 1996 DNS NOTIFY for a Primary/Catalog
 zone (`zone notify`). See [Zone transfers, Secondary zones and Catalog Zones](transfers.md).
 
+## cert
+
+Manage and pull automatic or manual zone and per-record TLS certificates (see [Zone certificates](zone-certificates.md)).
+
+### `cert pull`
+
+```sh
+udns-server cert pull --url <url> --zone <zone> --out <dir> [--token <tok> | --token-file <file>] [--cert <id>] [--reload-cmd <cmd>] [--once | --watch --interval 5m] [--ca-file <pem>] [--json]
+```
+
+Downloads a certificate bundle over the HTTP API (`UDNS_API_URL` and `UDNS_API_TOKEN` environment variables are used
+when `--url`/`--token` are omitted):
+
+- Sends `If-None-Match` using the cached ETag in `<out>/.udns-etag`. On `304 Not Modified`, exits `0` without touching
+  any files or running `--reload-cmd`.
+- On `200 OK`, verifies all 6 SHA-256 digests (`privkey.pem`, `pubkey.pem`, `cert.pem`, `chain.pem`, `fullchain.pem`,
+  `bundle_sha256`), validates `SHA256SUMS`, and verifies cryptographic public-key correspondence between the leaf
+  certificate and private key (supporting both classical and Post-Quantum keys).
+- Writes every file atomically (`tmp` + `chmod` + `fsync` + `rename`) with `0600` on `privkey.pem` and `0644` on
+  `pubkey.pem`, `cert.pem`, `chain.pem`, `fullchain.pem`, `SHA256SUMS`, and `.udns-etag`, clears private-key memory
+  buffers, and only then executes `--reload-cmd` via `sh -c`.
+- Runs once by default (`--once`), or polls continuously on `--interval` (default `5m`) with `--watch`.
+
+### `cert status` and `cert renew`
+
+```sh
+udns-server cert status --zone <zone> [--cert <id>] [--config <file>] [--json]
+udns-server cert renew --zone <zone> [--cert <id>] [--config <file>] [--timeout 2m] [--json]
+```
+
+- `cert status`: queries the local running server over `udns.sock` (falling back to offline database inspection when
+  the server is stopped) and prints certificate status, SANs, version, key algorithm, validity, ETag, and last error.
+- `cert renew`: asks the running server over `udns.sock` to run an immediate delegation check, ACME issuance, or
+  renewal for the specified zone or record certificate.
+
 ## completion
 
 ```sh

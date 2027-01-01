@@ -7,7 +7,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/auth"
 )
 
-// allRoutes returns all 118 operations of the contract.
+// allRoutes returns all 163 operations of the contract.
 func (a *API) allRoutes() []route {
 	const get, post, put, patch, del = http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete
 	const admin = auth.Administrator
@@ -39,7 +39,7 @@ func (a *API) allRoutes() []route {
 		{method: post, path: "/zones/{zone}/generate", role: admin, action: auth.ManageGenerate, query: []string{"view", "dry_run"}, body: maxBody, handle: a.createGenerateRule},
 		{method: post, path: "/zones/{zone}/generate/preview", role: auth.Viewer, query: []string{"view"}, body: maxBody, handle: a.previewGenerateRule},
 		{method: put, path: "/zones/{zone}/generate/{id}", role: admin, action: auth.ManageGenerate, query: []string{"view"}, version: needsVersion, body: maxBody, handle: a.updateGenerateRule},
-		{method: del, path: "/zones/{zone}/generate/{id}", role: admin, action: auth.ManageGenerate, query: []string{"view"}, version: noVersion, handle: a.deleteGenerateRule},
+		{method: del, path: "/zones/{zone}/generate/{id}", role: admin, action: auth.ManageGenerate, query: []string{"view"}, version: optionalVersion, handle: a.deleteGenerateRule},
 		{method: get, path: "/zones/{zone}/rrsets", role: auth.Viewer, credentials: anyCredential,
 			query: listsExtended("name", "type", "search", "active", "view", "include_inherited"), handle: a.listRRsets},
 		{method: get, path: "/zones/{zone}/rrsets/{name}/{type}", role: auth.Viewer, credentials: anyCredential,
@@ -146,6 +146,58 @@ func (a *API) allRoutes() []route {
 		{method: get, path: "/keys/system", role: admin, action: auth.ReadSystemKeys, handle: a.getSystemKeysStatus},
 		{method: post, path: "/keys/system/generate-secret", role: admin, action: auth.ManageSystemKeys, handle: a.generateSystemSecret},
 		{method: post, path: "/keys/system/rotate-master-key", role: admin, action: auth.RotateMasterKey, body: maxSignIn, handle: a.rotateMasterKey},
+
+		// Zone certificates (primary shortcut + full collection, F23).
+		{method: get, path: "/zones/{zone}/certificate", role: auth.Viewer, handle: a.getZoneCertificate},
+		{method: del, path: "/zones/{zone}/certificate", role: admin, handlerAuth: true, query: []string{"keep_history"}, version: optionalVersion, handle: a.deleteZoneCertificate},
+		{method: get, path: "/zones/{zone}/certificate/bundle", role: admin, handlerAuth: true, query: []string{"encrypted", "pqc_format"}, handle: a.getZoneCertificateBundle},
+		{method: get, path: "/zones/{zone}/certificate/files/{file}", role: auth.Viewer, query: []string{"encrypted", "pqc_format"}, handle: a.getZoneCertificateFile},
+		{method: put, path: "/zones/{zone}/certificate/config", role: admin, handlerAuth: true, version: optionalVersion, body: maxBody, handle: a.configureZoneCertificate},
+		{method: post, path: "/zones/{zone}/certificate/renew", role: admin, handlerAuth: true, handle: a.renewZoneCertificate},
+		{method: post, path: "/zones/{zone}/certificate/revoke", role: admin, handlerAuth: true, body: maxBody, handle: a.revokeZoneCertificate},
+		{method: put, path: "/zones/{zone}/certificate/upload", role: admin, handlerAuth: true, version: optionalVersion, body: maxBody, handle: a.uploadZoneCertificate},
+		{method: get, path: "/zones/{zone}/certificate/history", role: auth.Viewer, query: listsExtended(), handle: a.listZoneCertificateHistory},
+		{method: get, path: "/zones/{zone}/certificate/history/{version}", role: auth.Viewer, query: []string{"include_private", "encrypted", "pqc_format"}, handle: a.getZoneCertificateVersion},
+
+		{method: get, path: "/zones/{zone}/certificates", role: auth.Viewer, rulesAllowed: true, query: listsExtended(), handle: a.listZoneCertificates},
+		{method: post, path: "/zones/{zone}/certificates", role: admin, handlerAuth: true, rulesAllowed: true, body: maxBody, handle: a.createRecordCertificate},
+		{method: get, path: "/zones/{zone}/certificates/{cert}", role: auth.Viewer, rulesAllowed: true, handle: a.getZoneCertificateById},
+		{method: put, path: "/zones/{zone}/certificates/{cert}", role: admin, handlerAuth: true, rulesAllowed: true, version: optionalVersion, body: maxBody, handle: a.updateZoneCertificateById},
+		{method: del, path: "/zones/{zone}/certificates/{cert}", role: admin, handlerAuth: true, rulesAllowed: true, query: []string{"keep_history"}, version: optionalVersion, handle: a.deleteZoneCertificateById},
+		{method: get, path: "/zones/{zone}/certificates/{cert}/bundle", role: admin, handlerAuth: true, rulesAllowed: true, query: []string{"encrypted", "pqc_format"}, handle: a.getZoneCertificateBundleById},
+		{method: get, path: "/zones/{zone}/certificates/{cert}/files/{file}", role: auth.Viewer, rulesAllowed: true, query: []string{"encrypted", "pqc_format"}, handle: a.getZoneCertificateFileById},
+		{method: post, path: "/zones/{zone}/certificates/{cert}/renew", role: admin, handlerAuth: true, rulesAllowed: true, handle: a.renewZoneCertificateById},
+		{method: post, path: "/zones/{zone}/certificates/{cert}/revoke", role: admin, handlerAuth: true, rulesAllowed: true, body: maxBody, handle: a.revokeZoneCertificateById},
+		{method: put, path: "/zones/{zone}/certificates/{cert}/upload", role: admin, handlerAuth: true, rulesAllowed: true, version: optionalVersion, body: maxBody, handle: a.uploadZoneCertificateById},
+		{method: get, path: "/zones/{zone}/certificates/{cert}/history", role: auth.Viewer, rulesAllowed: true, query: listsExtended(), handle: a.listZoneCertificateHistoryById},
+		{method: get, path: "/zones/{zone}/certificates/{cert}/history/{version}", role: auth.Viewer, rulesAllowed: true, query: []string{"include_private", "encrypted", "pqc_format"}, handle: a.getZoneCertificateVersionById},
+
+		// Zone managed asymmetric/PQC keys (F23).
+		{method: get, path: "/zones/{zone}/keys", role: auth.Viewer, rulesAllowed: true, query: listsExtended(), handle: a.listZoneManagedKeys},
+		{method: post, path: "/zones/{zone}/keys", role: admin, handlerAuth: true, rulesAllowed: true, body: maxBody, handle: a.createZoneManagedKey},
+		{method: get, path: "/zones/{zone}/keys/{key}", role: auth.Viewer, rulesAllowed: true, handle: a.getZoneManagedKey},
+		{method: put, path: "/zones/{zone}/keys/{key}", role: admin, handlerAuth: true, rulesAllowed: true, version: optionalVersion, body: maxBody, handle: a.updateZoneManagedKey},
+		{method: del, path: "/zones/{zone}/keys/{key}", role: admin, handlerAuth: true, rulesAllowed: true, version: optionalVersion, handle: a.deleteZoneManagedKey},
+		{method: post, path: "/zones/{zone}/keys/{key}/rotate", role: admin, handlerAuth: true, rulesAllowed: true, body: maxBody, handle: a.rotateZoneManagedKey},
+		{method: get, path: "/zones/{zone}/keys/{key}/versions", role: auth.Viewer, rulesAllowed: true, query: listsExtended(), handle: a.listZoneManagedKeyVersions},
+		{method: get, path: "/zones/{zone}/keys/{key}/versions/{version}/private", role: admin, handlerAuth: true, rulesAllowed: true, query: []string{"pqc_format", "encrypted"}, handle: a.getZoneManagedKeyPrivate},
+		{method: post, path: "/zones/{zone}/keys/{key}/versions/{version}/export", role: admin, handlerAuth: true, rulesAllowed: true, body: maxBody, handle: a.exportZoneManagedKey},
+		{method: post, path: "/zones/{zone}/keys/{key}/csr", role: admin, handlerAuth: true, rulesAllowed: true, body: maxBody, handle: a.generateZoneManagedKeyCsr},
+
+		// Global zone certificates inventory, ACME profiles, and global managed keys (F23).
+		{method: get, path: "/keys/zone-certificates", role: auth.Viewer, query: listsExtended("zone", "status"), handle: a.listAllZoneCertificates},
+		{method: get, path: "/keys/zone-certificates/profiles", role: auth.Viewer, handle: a.listZoneCertProfiles},
+		{method: post, path: "/keys/zone-certificates/accounts/{profile}/roll-key", role: admin, action: auth.ManageZoneCertAccounts, body: maxBody, handle: a.rollZoneAcmeAccountKey},
+		{method: get, path: "/keys/managed", role: auth.Viewer, query: listsExtended("zone", "scope"), handle: a.listAllManagedKeys},
+		{method: post, path: "/keys/managed", role: admin, action: auth.ManageZoneCertAccounts, body: maxBody, handle: a.createGlobalManagedKey},
+		{method: get, path: "/keys/managed/{key}", role: admin, action: auth.ManageZoneCertAccounts, handle: a.getGlobalManagedKey},
+		{method: put, path: "/keys/managed/{key}", role: admin, action: auth.ManageZoneCertAccounts, version: optionalVersion, body: maxBody, handle: a.updateGlobalManagedKey},
+		{method: del, path: "/keys/managed/{key}", role: admin, action: auth.ManageZoneCertAccounts, version: optionalVersion, handle: a.deleteGlobalManagedKey},
+		{method: post, path: "/keys/managed/{key}/rotate", role: admin, action: auth.ManageZoneCertAccounts, body: maxBody, handle: a.rotateGlobalManagedKey},
+		{method: get, path: "/keys/managed/{key}/versions", role: admin, action: auth.ManageZoneCertAccounts, query: listsExtended(), handle: a.listGlobalManagedKeyVersions},
+		{method: get, path: "/keys/managed/{key}/versions/{version}/private", role: admin, action: auth.ManageZoneCertAccounts, query: []string{"pqc_format", "encrypted"}, handle: a.getGlobalManagedKeyPrivate},
+		{method: post, path: "/keys/managed/{key}/versions/{version}/export", role: admin, action: auth.ManageZoneCertAccounts, body: maxBody, handle: a.exportGlobalManagedKey},
+		{method: post, path: "/keys/managed/{key}/csr", role: admin, action: auth.ManageZoneCertAccounts, body: maxBody, handle: a.generateGlobalManagedKeyCsr},
 
 		{method: get, path: "/tree", role: auth.Viewer, query: []string{"include_disabled"}, handle: a.getDomainTree},
 		{method: get, path: "/tree/zone/{zone}", role: auth.Viewer, query: lists("view", "prefix", "depth", "include_inherited", "include_disabled"), handle: a.getZoneTree},

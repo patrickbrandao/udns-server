@@ -272,6 +272,27 @@ Defaults marked "image" apply in the Docker image.
 | `doh.http3` | `UDNS_DOH_HTTP3` | `true` | serve DoH over HTTP/3 (QUIC/UDP on `https.listen`) and advertise `Alt-Svc` when `doh.enabled` and `https.listen` are active |
 | `api.max_all_items` | `UDNS_API_MAX_ALL_ITEMS` | `10000` | maximum items returned in a single list-all (`per_page=all` or `limit=all`) HTTP API or MCP response (`1`–`100000`); changing requires restart |
 | `mcp.key_management` | `UDNS_MCP_KEY_MANAGEMENT` | `lifecycle` | private-key management tools exposed over MCP (`/mcp`): `disabled`, `lifecycle` (default, omits raw private-key export tools), or `full` (also exposes export tools for tokens with `export_private_keys: true`); changing requires restart |
+| `mcp.zone_certificates_private_key` | `UDNS_MCP_ZONE_CERTIFICATES_PRIVATE_KEY` | `true` | allow authorized MCP tokens to retrieve zone/record certificate and managed private keys (`download_zone_certificate_bundle`, `get_managed_key_private`, and `include_private: true`); set `false` to hide and refuse private-key tools over MCP |
+| `keys.require_reauth_for_download` | `UDNS_KEYS_REQUIRE_REAUTH_FOR_DOWNLOAD` | `false` | require recent web session password reauthentication (`POST /session/reauthenticate`) before downloading private keys |
+| `keys.require_encrypted_export` | `UDNS_KEYS_REQUIRE_ENCRYPTED_EXPORT` | `false` | require PKCS#8 encrypted PEM with a passphrase (`>= 12` chars) for all private key downloads and exports |
+| `keys.zone_cert_require_special_capability` | `UDNS_KEYS_ZONE_CERT_REQUIRE_SPECIAL_CAPABILITY` | `false` | require explicit `download_certificates` account capability or `download_zone_certificates: true` token flag even for administrators and zone editors |
+| `keys.require_special_token_capability` | `UDNS_KEYS_REQUIRE_SPECIAL_TOKEN_CAPABILITY` | `false` | require `export_private_keys: true` on API tokens for managed key and certificate private downloads |
+| `keys.allow_rsa16384_generate` | `UDNS_KEYS_ALLOW_RSA16384_GENERATE` | `false` | permit server-side generation of `rsa-16384` managed keys (import is always allowed) |
+| `zone_certificates.enabled` | `UDNS_ZONE_CERTIFICATES_ENABLED` | `false` | enable the automatic ACME DNS-01 zone and per-record TLS certificate coordinator ([Zone certificates](zone-certificates.md)) |
+| `zone_certificates.default_enabled` | `UDNS_ZONE_CERTIFICATES_DEFAULT_ENABLED` | `false` | automatically enable wildcard certificate issuance on newly created primary zones when `auto_certificate` is omitted |
+| `zone_certificates.default_profile` | `UDNS_ZONE_CERTIFICATES_DEFAULT_PROFILE` | `letsencrypt` | default ACME provider profile name used when a certificate omits `profile` |
+| `zone_certificates.default_include_apex` | `UDNS_ZONE_CERTIFICATES_DEFAULT_INCLUDE_APEX` | `true` | include the zone apex in default zone certificates |
+| `zone_certificates.default_include_wildcard` | `UDNS_ZONE_CERTIFICATES_DEFAULT_INCLUDE_WILDCARD` | `true` | include `*.zone` in default zone certificates |
+| `zone_certificates.default_key_algorithm` | `UDNS_ZONE_CERTIFICATES_DEFAULT_KEY_ALGORITHM` | `ecdsa-p384` | default leaf key algorithm (`ecdsa-p384`, `ecdsa-p256`, `rsa-2048`, `rsa-4096`, `ed25519`, `ml-dsa-65`, etc., or `auto`) |
+| `zone_certificates.default_rotate_on_renew` | `UDNS_ZONE_CERTIFICATES_DEFAULT_ROTATE_ON_RENEW` | `false` | whether newly created certificates rotate their managed key on every renewal by default |
+| `zone_certificates.renew_before_fraction` | `UDNS_ZONE_CERTIFICATES_RENEW_BEFORE_FRACTION` | `0.333` | fraction of certificate lifetime remaining before renewal when ARI is unavailable |
+| `zone_certificates.max_sans_per_cert` | `UDNS_ZONE_CERTIFICATES_MAX_SANS_PER_CERT` | `25` | maximum SANs allowed per zone or record certificate (`1`–`100`) |
+| `zone_certificates.max_certs_per_zone` | `UDNS_ZONE_CERTIFICATES_MAX_CERTS_PER_ZONE` | `50` | maximum certificates per primary zone (`1`–`500`) |
+| `zone_certificates.require_quorum` | `UDNS_ZONE_CERTIFICATES_REQUIRE_QUORUM` | `true` | require cluster quorum before issuing or renewing automatic certificates in multi-node groups |
+| `zone_certificates.delegation_check.mode` | `UDNS_ZONE_CERTIFICATES_DELEGATION_CHECK_MODE` | `iterative` | pre-issuance DNS delegation check mode: `iterative` (built-in root-to-zone resolver), `resolvers` (configured resolvers), or `disabled` |
+| `zone_certificates.delegation_check.resolvers` | `UDNS_ZONE_CERTIFICATES_DELEGATION_CHECK_RESOLVERS` | empty | recursive DNS resolver `ip[:port]` addresses used when `delegation_check.mode: resolvers` |
+| `zone_certificates.delegation_check.timeout` | `UDNS_ZONE_CERTIFICATES_DELEGATION_CHECK_TIMEOUT` | `10s` | timeout for each delegation probe |
+| `zone_certificates.profiles.<name>.*` | — | built-in presets | ACME provider profile settings (`directory`, `email`, `accept_terms`, `acme_profile`, `preferred_chain`, `challenge_type`, `caa_identities`, `account_key_algorithm`, `default_key_algorithm`, `pqc_leaf_supported`, `auto_rotate_on_ca_reject`, `ari_enabled`, `eab_kid`, `eab_hmac_key` / `eab_hmac_key_file`) |
 | `transfer.max_concurrent` | `UDNS_TRANSFER_MAX_CONCURRENT` | `16` | maximum simultaneous inbound/outbound zone transfers and forwarded updates |
 | `transfer.timeout` | `UDNS_TRANSFER_TIMEOUT` | `30s` | timeout for a single zone transfer exchange |
 | `transfer.max_zone_size` | `UDNS_TRANSFER_MAX_ZONE_SIZE` | `64MB` | maximum size accepted during an inbound Secondary zone transfer, capping received wire bytes, uncompressed record bytes during transfer, cumulative IXFR state, and the resulting in-memory zone footprint |
@@ -315,6 +336,7 @@ Defaults marked "image" apply in the Docker image.
 | `retention.sync_min` | `UDNS_RETENTION_SYNC_MIN` | `7d` | minimum time batches and deletion marks are kept |
 | `retention.profiles` | `UDNS_RETENTION_PROFILES` | `7d` | diagnostic profiles |
 | `retention.ixfr_min` | `UDNS_RETENTION_IXFR_MIN` | `24h` | minimum local retention for IXFR diff history (`max(SOA.Refresh + SOA.Retry + 300s, retention.ixfr_min)`) |
+| `retention.certificates` | `UDNS_RETENTION_CERTIFICATES` | `5y` | local retention period for historical versions of zone/record certificates and managed private keys (`90d`–`30y`; active versions and referenced keys are never purged) |
 | `backup.key` | `UDNS_BACKUP_KEY` | empty | secret; 32 bytes, as 64 hex digits or base64; required for backups |
 | `backup.schedule` | `UDNS_BACKUP_SCHEDULE` | `03:00` | daily start time, `HH:MM` in UTC |
 | `backup.local.keep` | `UDNS_BACKUP_LOCAL_KEEP` | `7` | local copies kept |

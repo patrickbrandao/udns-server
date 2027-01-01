@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -16,9 +17,115 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
-// pending has the operations of the contract that the server does not have yet. All 118 operations of the
+// pending has the operations of the contract that the server does not have yet. All 163 operations of the
 // contract are now active.
 var pending = map[string]string{}
+
+func ensureZoneCertIssued(x *tester) {
+	x.t.Helper()
+	if x.ZoneCerts == nil {
+		attachTestZoneCertCoordinator(x.t, x)
+	}
+	z := mustName("example.com")
+	if rec, err := x.store.GetZoneCertificate(x.t.Context(), z, store.DefaultZoneCertID); err == nil && rec.Data.CurrentVersion > 0 {
+		return
+	}
+	svc := x.ZoneCerts.Service()
+	if _, err := svc.ConfigureZoneCertificate(x.t.Context(), z, cert.ConfigureZoneCertRequest{
+		CertID:  store.DefaultZoneCertID,
+		Enabled: true,
+		Actor:   cert.EditActor{Author: "test", Source: store.SourceCLI},
+	}); err != nil {
+		x.t.Fatal(err)
+	}
+	if err := x.ZoneCerts.RenewNow(x.t.Context(), z, store.DefaultZoneCertID); err != nil {
+		x.t.Fatal(err)
+	}
+	// Keep dns01_enabled=false on the shared matrix zone so role-matrix checks verify default
+	// admin/manage_certificates gating; per-record self-service is verified in zone_certs_test.go.
+	f := false
+	if _, err := svc.ConfigureZoneCertificate(x.t.Context(), z, cert.ConfigureZoneCertRequest{
+		CertID:       store.DefaultZoneCertID,
+		Enabled:      false,
+		DNS01Enabled: &f,
+		Actor:        cert.EditActor{Author: "test", Source: store.SourceCLI},
+	}); err != nil {
+		x.t.Fatal(err)
+	}
+}
+
+func ensureRecordCertIssued(x *tester) {
+	x.t.Helper()
+	if x.ZoneCerts == nil {
+		attachTestZoneCertCoordinator(x.t, x)
+	}
+	z := mustName("example.com")
+	if rec, err := x.store.GetZoneCertificate(x.t.Context(), z, "mail.example.com"); err == nil && rec.Data.CurrentVersion > 0 {
+		return
+	}
+	x.put("example.com", "mail", "A", "192.0.2.10")
+	svc := x.ZoneCerts.Service()
+	if _, err := svc.CreateRecordCertificate(x.t.Context(), z, cert.CreateRecordCertRequest{
+		CertID:     "mail.example.com",
+		RecordName: "mail.example.com",
+		Mode:       store.ZoneCertModeACME,
+		Enabled:    true,
+		Actor:      cert.EditActor{Author: "test", Source: store.SourceCLI},
+	}); err != nil && !errors.Is(err, cert.ErrZoneCertExists) {
+		x.t.Fatal(err)
+	}
+	if err := x.ZoneCerts.RenewNow(x.t.Context(), z, "mail.example.com"); err != nil {
+		x.t.Fatal(err)
+	}
+	// Ensure default cert stays dns01_enabled=false for matrix role checks.
+	if rec, err := x.store.GetZoneCertificate(x.t.Context(), z, store.DefaultZoneCertID); err == nil && (rec.Data.Enabled || rec.Data.DNS01Enabled) {
+		f := false
+		_, _ = svc.ConfigureZoneCertificate(x.t.Context(), z, cert.ConfigureZoneCertRequest{
+			CertID:       store.DefaultZoneCertID,
+			Enabled:      false,
+			DNS01Enabled: &f,
+			Actor:        cert.EditActor{Author: "test", Source: store.SourceCLI},
+		})
+	}
+}
+
+func ensureSharedZoneManagedKey(x *tester) {
+	x.t.Helper()
+	if x.ZoneCerts == nil {
+		attachTestZoneCertCoordinator(x.t, x)
+	}
+	z := mustName("example.com")
+	if _, err := x.store.GetManagedKey(x.t.Context(), z, "shared-key"); err == nil {
+		return
+	}
+	if _, _, err := x.ZoneCerts.Service().CreateManagedKey(x.t.Context(), cert.CreateManagedKeyRequest{
+		Zone:      z,
+		KeyID:     "shared-key",
+		Algorithm: "ecdsa-p256",
+		Usage:     "tls",
+		Actor:     cert.EditActor{Author: "test", Source: store.SourceCLI},
+	}); err != nil {
+		x.t.Fatal(err)
+	}
+}
+
+func ensureSharedGlobalManagedKey(x *tester) {
+	x.t.Helper()
+	if x.ZoneCerts == nil {
+		attachTestZoneCertCoordinator(x.t, x)
+	}
+	if _, err := x.store.GetManagedKey(x.t.Context(), dns.Name{}, "shared-global"); err == nil {
+		return
+	}
+	if _, _, err := x.ZoneCerts.Service().CreateManagedKey(x.t.Context(), cert.CreateManagedKeyRequest{
+		KeyID:     "shared-global",
+		Algorithm: "ecdsa-p256",
+		Usage:     "tls",
+		Actor:     cert.EditActor{Author: "test", Source: store.SourceCLI},
+	}); err != nil {
+		x.t.Fatal(err)
+	}
+}
 
 func actorAccountName(who actor) string {
 	acct := who.name
@@ -771,6 +878,273 @@ var samples = map[string]func(x *tester, who actor, n int) call{
 	"searchRecords": func(*tester, actor, int) call {
 		return call{path: "/search/records?q=example"}
 	},
+
+	// F23 Zone certificates (primary shortcut + full collection).
+	"getZoneCertificate": func(x *tester, _ actor, _ int) call {
+		ensureZoneCertIssued(x)
+		return call{path: "/zones/example.com/certificate"}
+	},
+	"deleteZoneCertificate": func(x *tester, who actor, n int) call {
+		ensureZoneCertIssued(x)
+		if who.Credential != contract.NoCredential && who.Credential != contract.AcmeTokenCredential &&
+			!who.TemporaryPassword && who.Role == contract.Administrator {
+			zn := fmt.Sprintf("delcert-%d.example", n)
+			x.addZone(zn)
+			if _, err := x.ZoneCerts.Service().ConfigureZoneCertificate(x.t.Context(), mustName(zn), cert.ConfigureZoneCertRequest{
+				CertID:  store.DefaultZoneCertID,
+				Enabled: false,
+				Actor:   cert.EditActor{Author: "test", Source: store.SourceCLI},
+			}); err != nil {
+				x.t.Fatal(err)
+			}
+			return call{path: "/zones/" + zn + "/certificate"}
+		}
+		return call{path: "/zones/example.com/certificate"}
+	},
+	"getZoneCertificateBundle": func(x *tester, _ actor, _ int) call {
+		ensureZoneCertIssued(x)
+		return call{path: "/zones/example.com/certificate/bundle"}
+	},
+	"getZoneCertificateFile": func(x *tester, _ actor, _ int) call {
+		ensureZoneCertIssued(x)
+		return call{path: "/zones/example.com/certificate/files/cert.pem"}
+	},
+	"configureZoneCertificate": func(x *tester, _ actor, _ int) call {
+		ensureZoneCertIssued(x)
+		return call{
+			path: "/zones/example.com/certificate/config",
+			body: map[string]any{"enabled": true, "dns01_enabled": false, "include_apex": true, "include_wildcard": true},
+		}
+	},
+	"renewZoneCertificate": func(x *tester, _ actor, _ int) call {
+		ensureZoneCertIssued(x)
+		return call{path: "/zones/example.com/certificate/renew"}
+	},
+	"revokeZoneCertificate": func(x *tester, _ actor, _ int) call {
+		ensureZoneCertIssued(x)
+		return call{path: "/zones/example.com/certificate/revoke", body: map[string]any{"reason": "superseded", "reissue": false}}
+	},
+	"uploadZoneCertificate": func(x *tester, _ actor, _ int) call {
+		ensureZoneCertIssued(x)
+		certPEM, keyPEM := makeSelfSignedCertPair(x.t, []string{"example.com", "*.example.com"})
+		return call{
+			path: "/zones/example.com/certificate/upload",
+			body: map[string]any{"cert_pem": certPEM, "private_key_pem": keyPEM},
+		}
+	},
+	"listZoneCertificateHistory": func(x *tester, _ actor, _ int) call {
+		ensureZoneCertIssued(x)
+		return call{path: "/zones/example.com/certificate/history"}
+	},
+	"getZoneCertificateVersion": func(x *tester, _ actor, _ int) call {
+		ensureZoneCertIssued(x)
+		return call{path: "/zones/example.com/certificate/history/1"}
+	},
+	"listZoneCertificates": func(x *tester, _ actor, _ int) call {
+		ensureZoneCertIssued(x)
+		return call{path: "/zones/example.com/certificates"}
+	},
+	"createRecordCertificate": func(x *tester, _ actor, n int) call {
+		if x.ZoneCerts == nil {
+			attachTestZoneCertCoordinator(x.t, x)
+		}
+		return call{
+			path: "/zones/example.com/certificates",
+			body: map[string]any{"record_name": fmt.Sprintf("rec%d.example.com", n), "mode": "manual", "enabled": false},
+		}
+	},
+	"getZoneCertificateById": func(x *tester, _ actor, _ int) call {
+		ensureRecordCertIssued(x)
+		return call{path: "/zones/example.com/certificates/mail.example.com"}
+	},
+	"updateZoneCertificateById": func(x *tester, _ actor, _ int) call {
+		ensureRecordCertIssued(x)
+		return call{
+			path: "/zones/example.com/certificates/mail.example.com",
+			body: map[string]any{"enabled": true},
+		}
+	},
+	"deleteZoneCertificateById": func(x *tester, who actor, n int) call {
+		ensureRecordCertIssued(x)
+		cid := "mail.example.com"
+		if who.Credential != contract.NoCredential && who.Credential != contract.AcmeTokenCredential &&
+			!who.TemporaryPassword && who.Role == contract.Administrator {
+			cid = fmt.Sprintf("delrec-%d.example.com", n)
+			if _, err := x.ZoneCerts.Service().CreateRecordCertificate(x.t.Context(), mustName("example.com"), cert.CreateRecordCertRequest{
+				CertID:     cid,
+				RecordName: cid,
+				Mode:       store.ZoneCertModeManual,
+				Enabled:    false,
+				Actor:      cert.EditActor{Author: "test", Source: store.SourceCLI},
+			}); err != nil {
+				x.t.Fatal(err)
+			}
+		}
+		return call{path: "/zones/example.com/certificates/" + cid}
+	},
+	"getZoneCertificateBundleById": func(x *tester, _ actor, _ int) call {
+		ensureRecordCertIssued(x)
+		return call{path: "/zones/example.com/certificates/mail.example.com/bundle"}
+	},
+	"getZoneCertificateFileById": func(x *tester, _ actor, _ int) call {
+		ensureRecordCertIssued(x)
+		return call{path: "/zones/example.com/certificates/mail.example.com/files/cert.pem"}
+	},
+	"renewZoneCertificateById": func(x *tester, _ actor, _ int) call {
+		ensureRecordCertIssued(x)
+		return call{path: "/zones/example.com/certificates/mail.example.com/renew"}
+	},
+	"revokeZoneCertificateById": func(x *tester, _ actor, _ int) call {
+		ensureRecordCertIssued(x)
+		return call{path: "/zones/example.com/certificates/mail.example.com/revoke", body: map[string]any{"reason": "superseded", "reissue": false}}
+	},
+	"uploadZoneCertificateById": func(x *tester, _ actor, _ int) call {
+		ensureRecordCertIssued(x)
+		certPEM, keyPEM := makeSelfSignedCertPair(x.t, []string{"mail.example.com"})
+		return call{
+			path: "/zones/example.com/certificates/mail.example.com/upload",
+			body: map[string]any{"cert_pem": certPEM, "private_key_pem": keyPEM},
+		}
+	},
+	"listZoneCertificateHistoryById": func(x *tester, _ actor, _ int) call {
+		ensureRecordCertIssued(x)
+		return call{path: "/zones/example.com/certificates/mail.example.com/history"}
+	},
+	"getZoneCertificateVersionById": func(x *tester, _ actor, _ int) call {
+		ensureRecordCertIssued(x)
+		return call{path: "/zones/example.com/certificates/mail.example.com/history/1"}
+	},
+
+	// F23 Zone managed keys.
+	"listZoneManagedKeys": func(x *tester, _ actor, _ int) call {
+		ensureSharedZoneManagedKey(x)
+		return call{path: "/zones/example.com/keys"}
+	},
+	"createZoneManagedKey": func(x *tester, _ actor, n int) call {
+		if x.ZoneCerts == nil {
+			attachTestZoneCertCoordinator(x.t, x)
+		}
+		return call{
+			path: "/zones/example.com/keys",
+			body: map[string]any{"key_id": fmt.Sprintf("zk-%d", n), "algorithm": "ecdsa-p256"},
+		}
+	},
+	"getZoneManagedKey": func(x *tester, _ actor, _ int) call {
+		ensureSharedZoneManagedKey(x)
+		return call{path: "/zones/example.com/keys/shared-key"}
+	},
+	"updateZoneManagedKey": func(x *tester, _ actor, _ int) call {
+		ensureSharedZoneManagedKey(x)
+		return call{path: "/zones/example.com/keys/shared-key", body: map[string]any{"rotate_on_renew": false}}
+	},
+	"deleteZoneManagedKey": func(x *tester, who actor, n int) call {
+		ensureSharedZoneManagedKey(x)
+		kid := "shared-key"
+		if who.Credential != contract.NoCredential && who.Credential != contract.AcmeTokenCredential &&
+			!who.TemporaryPassword && who.Role == contract.Administrator {
+			kid = fmt.Sprintf("delzk-%d", n)
+			if _, _, err := x.ZoneCerts.Service().CreateManagedKey(x.t.Context(), cert.CreateManagedKeyRequest{
+				Zone:      mustName("example.com"),
+				KeyID:     kid,
+				Algorithm: "ecdsa-p256",
+				Actor:     cert.EditActor{Author: "test", Source: store.SourceCLI},
+			}); err != nil {
+				x.t.Fatal(err)
+			}
+		}
+		return call{path: "/zones/example.com/keys/" + kid}
+	},
+	"rotateZoneManagedKey": func(x *tester, _ actor, _ int) call {
+		ensureSharedZoneManagedKey(x)
+		return call{path: "/zones/example.com/keys/shared-key/rotate", body: map[string]any{"reason": "matrix"}}
+	},
+	"listZoneManagedKeyVersions": func(x *tester, _ actor, _ int) call {
+		ensureSharedZoneManagedKey(x)
+		return call{path: "/zones/example.com/keys/shared-key/versions"}
+	},
+	"getZoneManagedKeyPrivate": func(x *tester, _ actor, _ int) call {
+		ensureSharedZoneManagedKey(x)
+		return call{path: "/zones/example.com/keys/shared-key/versions/latest/private"}
+	},
+	"exportZoneManagedKey": func(x *tester, _ actor, _ int) call {
+		ensureSharedZoneManagedKey(x)
+		return call{path: "/zones/example.com/keys/shared-key/versions/latest/export", body: map[string]any{"format": "pkcs8_pem"}}
+	},
+	"generateZoneManagedKeyCsr": func(x *tester, _ actor, _ int) call {
+		ensureSharedZoneManagedKey(x)
+		return call{path: "/zones/example.com/keys/shared-key/csr", body: map[string]any{"common_name": "example.com"}}
+	},
+
+	// F23 Global inventory, ACME profiles, and global managed keys.
+	"listAllZoneCertificates": func(x *tester, _ actor, _ int) call {
+		ensureZoneCertIssued(x)
+		return call{path: "/keys/zone-certificates"}
+	},
+	"listZoneCertProfiles": func(x *tester, _ actor, _ int) call {
+		ensureZoneCertIssued(x)
+		return call{path: "/keys/zone-certificates/profiles"}
+	},
+	"rollZoneAcmeAccountKey": func(x *tester, _ actor, _ int) call {
+		ensureZoneCertIssued(x)
+		return call{path: "/keys/zone-certificates/accounts/letsencrypt/roll-key", body: map[string]any{"algorithm": "ecdsa-p384"}}
+	},
+	"listAllManagedKeys": func(x *tester, _ actor, _ int) call {
+		ensureSharedZoneManagedKey(x)
+		return call{path: "/keys/managed"}
+	},
+	"createGlobalManagedKey": func(x *tester, _ actor, n int) call {
+		if x.ZoneCerts == nil {
+			attachTestZoneCertCoordinator(x.t, x)
+		}
+		return call{
+			path: "/keys/managed",
+			body: map[string]any{"key_id": fmt.Sprintf("gk-%d", n), "algorithm": "ecdsa-p256"},
+		}
+	},
+	"getGlobalManagedKey": func(x *tester, _ actor, _ int) call {
+		ensureSharedGlobalManagedKey(x)
+		return call{path: "/keys/managed/shared-global"}
+	},
+	"updateGlobalManagedKey": func(x *tester, _ actor, _ int) call {
+		ensureSharedGlobalManagedKey(x)
+		return call{path: "/keys/managed/shared-global", body: map[string]any{"rotate_on_renew": false}}
+	},
+	"deleteGlobalManagedKey": func(x *tester, who actor, n int) call {
+		ensureSharedGlobalManagedKey(x)
+		kid := "shared-global"
+		if who.Credential != contract.NoCredential && who.Credential != contract.AcmeTokenCredential &&
+			!who.TemporaryPassword && who.Role == contract.Administrator {
+			kid = fmt.Sprintf("delgk-%d", n)
+			if _, _, err := x.ZoneCerts.Service().CreateManagedKey(x.t.Context(), cert.CreateManagedKeyRequest{
+				KeyID:     kid,
+				Algorithm: "ecdsa-p256",
+				Actor:     cert.EditActor{Author: "test", Source: store.SourceCLI},
+			}); err != nil {
+				x.t.Fatal(err)
+			}
+		}
+		return call{path: "/keys/managed/" + kid}
+	},
+	"rotateGlobalManagedKey": func(x *tester, _ actor, _ int) call {
+		ensureSharedGlobalManagedKey(x)
+		return call{path: "/keys/managed/shared-global/rotate", body: map[string]any{"reason": "matrix"}}
+	},
+	"listGlobalManagedKeyVersions": func(x *tester, _ actor, _ int) call {
+		ensureSharedGlobalManagedKey(x)
+		return call{path: "/keys/managed/shared-global/versions"}
+	},
+	"getGlobalManagedKeyPrivate": func(x *tester, _ actor, _ int) call {
+		ensureSharedGlobalManagedKey(x)
+		return call{path: "/keys/managed/shared-global/versions/latest/private"}
+	},
+	"exportGlobalManagedKey": func(x *tester, _ actor, _ int) call {
+		ensureSharedGlobalManagedKey(x)
+		return call{path: "/keys/managed/shared-global/versions/latest/export", body: map[string]any{"format": "pkcs8_pem"}}
+	},
+	"generateGlobalManagedKeyCsr": func(x *tester, _ actor, _ int) call {
+		ensureSharedGlobalManagedKey(x)
+		return call{path: "/keys/managed/shared-global/csr", body: map[string]any{"common_name": "example.com"}}
+	},
 }
 
 // actor is somebody who makes requests.
@@ -902,6 +1276,8 @@ func TestRoutesOfContract(t *testing.T) {
 			switch reference := fmt.Sprint(p["$ref"], p["name"]); {
 			case strings.HasSuffix(reference, "/IfMatch<nil>"):
 				version = needsVersion
+			case strings.HasSuffix(reference, "/IfMatchOptional<nil>"):
+				version = optionalVersion
 			case strings.HasSuffix(reference, "/IfMatchOrNew<nil>"):
 				version = versionOrNew
 			case strings.HasSuffix(reference, "/IfMatchUnlessDryRun<nil>"):
@@ -912,6 +1288,18 @@ func TestRoutesOfContract(t *testing.T) {
 				query += "view "
 			case strings.HasSuffix(reference, "/AccountFilter<nil>"):
 				query += "account "
+			case strings.HasSuffix(reference, "/KeepHistoryQuery<nil>"):
+				query += "keep_history "
+			case strings.HasSuffix(reference, "/IncludePrivateQuery<nil>"):
+				query += "include_private "
+			case strings.HasSuffix(reference, "/EncryptedQuery<nil>"):
+				query += "encrypted "
+			case strings.HasSuffix(reference, "/PqcFormatQuery<nil>"):
+				query += "pqc_format "
+			case strings.HasSuffix(reference, "/CertStatusFilter<nil>"):
+				query += "status "
+			case strings.HasSuffix(reference, "/ManagedKeyScopeFilter<nil>"):
+				query += "scope "
 			case strings.HasSuffix(reference, "/Page<nil>"):
 				query += "page "
 			case strings.HasSuffix(reference, "/PerPage<nil>"):
@@ -1138,7 +1526,9 @@ func TestRefusals(t *testing.T) {
 			}
 		}
 		if route.version != noVersion {
-			refused(428, "version_required", func(c *call) { c.ifMatch = ""; c.header.Del("If-None-Match") })
+			if route.version != optionalVersion {
+				refused(428, "version_required", func(c *call) { c.ifMatch = ""; c.header.Del("If-None-Match") })
+			}
 			for _, tag := range []string{"", "abc", `""`, `W/"abc"`, `"a", "b"`, `"` + strings.Repeat("a", 65) + `"`, "*"} {
 				refused(400, "malformed_request", func(c *call) { c.ifMatch = ""; c.header.Del("If-None-Match"); c.header.Set("If-Match", tag) })
 			}
@@ -1164,7 +1554,15 @@ func TestRefusals(t *testing.T) {
 		for _, body := range []string{"", " ", "{", "[]", "null", `"a"`, "{} {}", `{"a":1,"a":2}`, "{\"a\":\"\xff\"}", `{"a":1,}`} {
 			refused(400, "malformed_request", func(c *call) { c.body = body })
 		}
-		refused(422, "invalid_request", func(c *call) { c.body = "{}" })
+		// Operations whose request body has all-optional fields accept {} by contract (e.g. plaintext default export, default revoke/rotate/roll-key).
+		switch o.ID {
+		case "exportDnssecKey", "revokeZoneCertificate", "revokeZoneCertificateById",
+			"rotateZoneManagedKey", "rotateGlobalManagedKey",
+			"exportZoneManagedKey", "exportGlobalManagedKey",
+			"rollZoneAcmeAccountKey":
+		default:
+			refused(422, "invalid_request", func(c *call) { c.body = "{}" })
+		}
 		refused(422, "invalid_request", func(c *call) { c.body = `{"correct horse battery":1}` })
 	}
 }

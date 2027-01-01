@@ -78,7 +78,8 @@ tags:
   - { name: History, description: "Batches of a zone, and the way back to older values." }
   - { name: DNSSEC, description: "State, DS records and change of the key." }
   - { name: TSIG keys, description: "Keys of a zone for DNS UPDATE and zone transfers." }
-  - { name: Keys, description: "Unified private key inventory, server TLS/ACME certificates, and local operational keys (F20)." }
+  - { name: Keys, description: "Unified private key inventory, server TLS/ACME certificates, managed asymmetric/PQC keys, and local operational keys (F20, F23)." }
+  - { name: Zone certificates, description: "Automatic ACME and manually uploaded TLS certificates for primary zones and individual DNS records (F23)." }
   - { name: Navigation, description: "Domain tree navigation and global cross-zone record search (F22)." }
   - { name: Tokens, description: "API tokens of the own account." }
   - { name: Accounts, description: "Accounts and their roles in each zone." }
@@ -248,6 +249,34 @@ x-problem-codes:
     status: 409
     done: nothing
     meaning: There is no pending server-generated CSR waiting for a signed certificate.
+  - code: zone_certificate_ineligible
+    status: 409
+    done: nothing
+    meaning: The zone is not eligible for automatic or managed certificates (must be an active direct primary zone).
+  - code: zone_certificate_disabled
+    status: 409
+    done: nothing
+    meaning: The certificate is disabled or not in ACME mode and cannot be renewed automatically.
+  - code: key_in_use
+    status: 409
+    done: nothing
+    meaning: The managed private key is still referenced by a certificate or a retained historical certificate version.
+  - code: caa_blocked
+    status: 409
+    done: nothing
+    meaning: Local CAA records on the zone block issuance by the configured ACME profile.
+  - code: delegation_not_ready
+    status: 409
+    done: nothing
+    meaning: Public DNS delegation for the zone is not yet pointing to this server or cluster.
+  - code: cluster_quorum_not_met
+    status: 409
+    done: nothing
+    meaning: Cluster quorum is required for ACME issuance and is not currently met.
+  - code: acme_operation_not_supported
+    status: 409
+    done: nothing
+    meaning: The configured ACME provider does not support this operation (for example RFC 8555 keyChange).
   - code: version_conflict
     status: 412
     done: nothing
@@ -2284,7 +2313,7 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/DnssecKeyImportRequest" }
             example:
-              private_key: "-----BEGIN PRIVATE KEY-----\nexample\n-----END PRIVATE KEY-----\n"
+              private_key: "PEM-encoded PKCS#8 private key (example)"
               mode: import
               ds_already_published: false
               denial: nsec3
@@ -5829,7 +5858,7 @@ paths:
             schema: { $ref: "#/components/schemas/TlsCertificateInstallRequest" }
             example:
               cert_pem: "-----BEGIN CERTIFICATE-----\nexample\n-----END CERTIFICATE-----\n"
-              key_pem: "-----BEGIN PRIVATE KEY-----\nexample\n-----END PRIVATE KEY-----\n"
+              key_pem: "PEM-encoded PKCS#8 private key (example)"
       responses:
         "200":
           description: The managed TLS certificate was installed and activated.
@@ -6285,6 +6314,2023 @@ paths:
         "429": { $ref: "#/components/responses/TooManyRequests" }
         "500": { $ref: "#/components/responses/WriteFailed" }
         "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  # --- Zone Certificates (F23, specs/025, D-0074) -----------------------------------------------------
+  /zones/{zone}/certificate:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+    get:
+      operationId: getZoneCertificate
+      tags: [Zone certificates]
+      summary: Status and SHA-256 hashes of the primary zone certificate (`default`)
+      description: Returns public status, SANs, bound key metadata, and SHA-256 hashes of the zone's primary certificate without private key material. Supports `ETag` and `If-None-Match` (`304 Not Modified`).
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: viewer
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/IfNoneMatchCache"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Current status and hashes of the primary zone certificate.
+          headers:
+            ETag: { $ref: "#/components/headers/OptionalETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZoneCertificate" }
+              example:
+                zone: example.com
+                cert_id: default
+                scope: zone
+                mode: acme
+                enabled: true
+                dns01_enabled: true
+                profile: letsencrypt
+                include_apex: true
+                include_wildcard: true
+                key_id: default
+                key_version: 1
+                key_algorithm: ecdsa-p384
+                rotate_on_renew: false
+                status: active
+                current_version: 1
+                sans: [example.com, "*.example.com"]
+                etag: "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\""
+                version: 019c14182c00000000a1b2c3d4e5f607
+        "304": { $ref: "#/components/responses/NotModified" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+    delete:
+      operationId: deleteZoneCertificate
+      tags: [Zone certificates]
+      summary: Remove the primary zone certificate (`default`)
+      description: Removes the active primary certificate entry from the zone (optionally preserving historical versions when `keep_history=true`).
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/KeepHistoryQuery"
+        - $ref: "#/components/parameters/IfMatchOptional"
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "204": { description: Certificate removed. }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "412": { $ref: "#/components/responses/ZoneCertChanged" }
+        "428": { $ref: "#/components/responses/VersionRequired" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /zones/{zone}/certificate/bundle:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+    get:
+      operationId: getZoneCertificateBundle
+      tags: [Zone certificates]
+      summary: Download atomically bound PEM bundle for the primary zone certificate
+      description: "Returns all five PEM artifacts (`private_key`, `public_key`, `certificate`, `intermediate`, `fullchain`), hashes, `SHA256SUMS`, and `ETag` bound to the same key version. Always sends `Cache-Control: no-store` and `Pragma: no-cache`."
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-shows-secret: true
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/IfNoneMatchCache"
+        - $ref: "#/components/parameters/EncryptedQuery"
+        - $ref: "#/components/parameters/PqcFormatQuery"
+        - $ref: "#/components/parameters/ExportPassphrase"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Bound certificate bundle including private key.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZoneCertificateBundle" }
+              example:
+                zone: example.com
+                cert_id: default
+                cert_version: 1
+                mode: acme
+                key_id: default
+                key_version: 1
+                key_algorithm: ecdsa-p384
+                sans: [example.com, "*.example.com"]
+                issuer: CN=Test CA
+                serial: "01"
+                private_key: "PEM-encoded PKCS#8 private key (example)"
+                public_key: "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n"
+                certificate: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
+                intermediate: ""
+                fullchain: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
+                hashes:
+                  private_key_sha256: "0000000000000000000000000000000000000000000000000000000000000001"
+                  public_key_sha256: "0000000000000000000000000000000000000000000000000000000000000002"
+                  certificate_sha256: "0000000000000000000000000000000000000000000000000000000000000003"
+                  intermediate_sha256: "0000000000000000000000000000000000000000000000000000000000000004"
+                  fullchain_sha256: "0000000000000000000000000000000000000000000000000000000000000005"
+                  bundle_sha256: "0000000000000000000000000000000000000000000000000000000000000006"
+                sha256sums: "0000000000000000000000000000000000000000000000000000000000000003  cert.pem\n"
+                etag: "\"0000000000000000000000000000000000000000000000000000000000000006\""
+        "304": { $ref: "#/components/responses/NotModified" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenReauth" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/SecretMissing" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
+  /zones/{zone}/certificate/files/{file}:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+      - $ref: "#/components/parameters/CertFile"
+    get:
+      operationId: getZoneCertificateFile
+      tags: [Zone certificates]
+      summary: Download one artifact file of the primary zone certificate
+      description: "Downloads `privkey.pem`, `pubkey.pem`, `cert.pem`, `chain.pem`, `fullchain.pem`, or `SHA256SUMS`. Downloading `privkey.pem` requires certificate download permission and sends `Pragma: no-cache`."
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: viewer
+      x-shows-secret: true
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/IfNoneMatchCache"
+        - $ref: "#/components/parameters/EncryptedQuery"
+        - $ref: "#/components/parameters/PqcFormatQuery"
+        - $ref: "#/components/parameters/ExportPassphrase"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Certificate artifact content.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/x-pem-file:
+              schema: { type: string, maxLength: 524288, x-free-text: true }
+              example: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
+            text/plain:
+              schema: { type: string, maxLength: 2048, x-free-text: true }
+              example: "0000000000000000000000000000000000000000000000000000000000000003  cert.pem\n"
+        "304": { $ref: "#/components/responses/NotModified" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenReauth" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/SecretMissing" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
+  /zones/{zone}/certificate/config:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+    put:
+      operationId: configureZoneCertificate
+      tags: [Zone certificates]
+      summary: Configure the primary zone certificate (`default`) and DNS-01 self-service
+      description: Enables or configures automatic ACME issuance for the zone's primary certificate (`[zone, *.zone]` by default), auto-creating the `default` managed key when needed. Supports optional `If-Match`.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/IfMatchOptional"
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ConfigureZoneCertRequest" }
+            example: { enabled: true, dns01_enabled: true, include_apex: true, include_wildcard: true, key_algorithm: ecdsa-p384 }
+      responses:
+        "200":
+          description: Updated zone certificate configuration.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZoneCertificate" }
+              example:
+                zone: example.com
+                cert_id: default
+                scope: zone
+                mode: acme
+                enabled: true
+                dns01_enabled: true
+                profile: letsencrypt
+                include_apex: true
+                include_wildcard: true
+                key_id: default
+                key_version: 1
+                key_algorithm: ecdsa-p384
+                rotate_on_renew: false
+                status: waiting_delegation
+                current_version: 0
+                sans: [example.com, "*.example.com"]
+                version: 019c14182c00000000a1b2c3d4e5f607
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/ZoneCertConflict" }
+        "412": { $ref: "#/components/responses/ZoneCertChanged" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "428": { $ref: "#/components/responses/VersionRequired" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /zones/{zone}/certificate/renew:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+    post:
+      operationId: renewZoneCertificate
+      tags: [Zone certificates]
+      summary: Force pre-flight check and immediate renewal of the primary zone certificate
+      description: Triggers immediate CAA check, delegation check, and ACME issuance/renewal for the zone's primary certificate.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Updated zone certificate status after renewal attempt.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZoneCertificate" }
+              example:
+                zone: example.com
+                cert_id: default
+                scope: zone
+                mode: acme
+                enabled: true
+                dns01_enabled: true
+                include_apex: true
+                include_wildcard: true
+                rotate_on_renew: false
+                status: active
+                current_version: 2
+                sans: [example.com, "*.example.com"]
+                version: 019c14182c00000000a1b2c3d4e5f608
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/ZoneCertConflict" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /zones/{zone}/certificate/revoke:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+    post:
+      operationId: revokeZoneCertificate
+      tags: [Zone certificates]
+      summary: Revoke the active primary zone certificate via ACME
+      description: Sends RFC 8555 `revokeCert` with the specified RFC 5280 reason and optionally rotates the key and reissues immediately.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RevokeZoneCertRequest" }
+            example: { reason: superseded, reissue: false }
+      responses:
+        "200":
+          description: Updated zone certificate status after revocation.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZoneCertificate" }
+              example:
+                zone: example.com
+                cert_id: default
+                scope: zone
+                mode: acme
+                enabled: true
+                dns01_enabled: true
+                include_apex: true
+                include_wildcard: true
+                rotate_on_renew: false
+                status: active
+                current_version: 1
+                sans: [example.com, "*.example.com"]
+                version: 019c14182c00000000a1b2c3d4e5f608
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/ZoneCertConflict" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /zones/{zone}/certificate/upload:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+    put:
+      operationId: uploadZoneCertificate
+      tags: [Zone certificates]
+      summary: Upload a manually obtained certificate chain for the primary zone certificate
+      description: Uploads a short-lived or 1+ year X.509 certificate chain, matching an existing managed key or importing the supplied private key atomically. Supports optional `If-Match`.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/IfMatchOptional"
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UploadZoneCertRequest" }
+            example:
+              cert_pem: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
+              allow_expired: false
+      responses:
+        "200":
+          description: Uploaded certificate promoted to active version.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZoneCertificate" }
+              example:
+                zone: example.com
+                cert_id: default
+                scope: zone
+                mode: manual
+                enabled: false
+                dns01_enabled: false
+                include_apex: true
+                include_wildcard: true
+                rotate_on_renew: false
+                status: active
+                current_version: 1
+                sans: [example.com, "*.example.com"]
+                version: 019c14182c00000000a1b2c3d4e5f609
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/ZoneCertConflict" }
+        "412": { $ref: "#/components/responses/ZoneCertChanged" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "428": { $ref: "#/components/responses/VersionRequired" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /zones/{zone}/certificate/history:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+    get:
+      operationId: listZoneCertificateHistory
+      tags: [Zone certificates]
+      summary: List all retained versions of the primary zone certificate
+      description: Lists active and historical versions of the zone's primary certificate retained under `retention.certificates` (default 5 years), supporting numbered, cursor, and `per_page=all` pagination.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: viewer
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/LimitOrAll"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Page of retained certificate versions.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZoneCertificateHistoryPage" }
+              example:
+                items: []
+                next_cursor: null
+                total_count: 0
+        "400": { $ref: "#/components/responses/BadList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
+  /zones/{zone}/certificate/history/{version}:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+      - $ref: "#/components/parameters/CertVersion"
+    get:
+      operationId: getZoneCertificateVersion
+      tags: [Zone certificates]
+      summary: Inspect or download one historical version of the primary zone certificate
+      description: Returns public PEM artifacts and SHA-256 hashes of a retained certificate version, optionally including the bound `private_key` when `include_private=true` and the caller has download permission.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: viewer
+      x-shows-secret: true
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/IncludePrivateQuery"
+        - $ref: "#/components/parameters/EncryptedQuery"
+        - $ref: "#/components/parameters/PqcFormatQuery"
+        - $ref: "#/components/parameters/ExportPassphrase"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Historical certificate version details and PEM artifacts.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZoneCertificateVersionDetail" }
+              example:
+                zone: example.com
+                cert_id: default
+                version: 1
+                mode: manual
+                key_id: default
+                key_version: 1
+                key_algorithm: ecdsa-p384
+                sans: [example.com, "*.example.com"]
+                issuer: CN=Test CA
+                serial: "01"
+                private_key: null
+                public_key: "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n"
+                certificate: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
+                intermediate: ""
+                fullchain: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
+                hashes: {}
+                sha256sums: ""
+                etag: "\"0000000000000000000000000000000000000000000000000000000000000006\""
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenReauth" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/SecretMissing" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
+  /zones/{zone}/certificates:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+    get:
+      operationId: listZoneCertificates
+      tags: [Zone certificates]
+      summary: List all visible certificates of a zone (primary + per-record)
+      description: Lists the zone's primary certificate (`default`) and all per-record certificates visible to the caller.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: viewer
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/LimitOrAll"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Page of certificates in the zone.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZoneCertificatePage" }
+              example:
+                items: []
+                next_cursor: null
+                total_count: 0
+        "400": { $ref: "#/components/responses/BadList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+    post:
+      operationId: createRecordCertificate
+      tags: [Zone certificates]
+      summary: Create a dedicated certificate for a specific DNS record
+      description: "Creates a `scope: record` certificate for a host inside the zone. Allowed for accounts with `manage_certificates` or self-service editors of that record in `@default` when `dns01_enabled` is true."
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateRecordCertRequest" }
+            example: { record_name: mail.example.com, mode: acme, enabled: true }
+      responses:
+        "201":
+          description: Per-record certificate created.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZoneCertificate" }
+              example:
+                zone: example.com
+                cert_id: mail.example.com
+                scope: record
+                record_name: mail.example.com
+                mode: acme
+                enabled: true
+                dns01_enabled: false
+                include_apex: false
+                include_wildcard: false
+                rotate_on_renew: false
+                status: waiting_delegation
+                current_version: 0
+                sans: [mail.example.com]
+                version: 019c14182c00000000a1b2c3d4e5f610
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/ZoneCertConflict" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /zones/{zone}/certificates/{cert}:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+      - $ref: "#/components/parameters/CertId"
+    get:
+      operationId: getZoneCertificateById
+      tags: [Zone certificates]
+      summary: Status and SHA-256 hashes of a specific zone or record certificate
+      description: Returns public status, SANs, bound key metadata, and SHA-256 hashes of the specified certificate. Supports `ETag` and `If-None-Match` (`304 Not Modified`).
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: viewer
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/IfNoneMatchCache"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Certificate status and hashes.
+          headers:
+            ETag: { $ref: "#/components/headers/OptionalETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZoneCertificate" }
+              example:
+                zone: example.com
+                cert_id: mail.example.com
+                scope: record
+                record_name: mail.example.com
+                mode: acme
+                enabled: true
+                dns01_enabled: false
+                include_apex: false
+                include_wildcard: false
+                rotate_on_renew: false
+                status: active
+                current_version: 1
+                sans: [mail.example.com]
+                version: 019c14182c00000000a1b2c3d4e5f610
+        "304": { $ref: "#/components/responses/NotModified" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+    put:
+      operationId: updateZoneCertificateById
+      tags: [Zone certificates]
+      summary: Configure a specific zone or record certificate
+      description: Updates configuration of `cert` (`default` or a record certificate). Supports optional `If-Match`.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/IfMatchOptional"
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ConfigureZoneCertRequest" }
+            example: { enabled: true, key_algorithm: ecdsa-p384 }
+      responses:
+        "200":
+          description: Updated certificate configuration.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZoneCertificate" }
+              example:
+                zone: example.com
+                cert_id: mail.example.com
+                scope: record
+                record_name: mail.example.com
+                mode: acme
+                enabled: true
+                dns01_enabled: false
+                include_apex: false
+                include_wildcard: false
+                rotate_on_renew: false
+                status: waiting_delegation
+                current_version: 0
+                sans: [mail.example.com]
+                version: 019c14182c00000000a1b2c3d4e5f611
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/ZoneCertConflict" }
+        "412": { $ref: "#/components/responses/ZoneCertChanged" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "428": { $ref: "#/components/responses/VersionRequired" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+    delete:
+      operationId: deleteZoneCertificateById
+      tags: [Zone certificates]
+      summary: Remove a specific zone or record certificate
+      description: Removes the specified certificate entry (optionally preserving historical versions when `keep_history=true`).
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/KeepHistoryQuery"
+        - $ref: "#/components/parameters/IfMatchOptional"
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "204": { description: Certificate removed. }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "412": { $ref: "#/components/responses/ZoneCertChanged" }
+        "428": { $ref: "#/components/responses/VersionRequired" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /zones/{zone}/certificates/{cert}/bundle:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+      - $ref: "#/components/parameters/CertId"
+    get:
+      operationId: getZoneCertificateBundleById
+      tags: [Zone certificates]
+      summary: Download atomically bound PEM bundle for a specific certificate
+      description: Returns all five bound PEM artifacts, private key, hashes, `SHA256SUMS`, and `ETag`. Supports `If-None-Match` (`304 Not Modified`).
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-shows-secret: true
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/IfNoneMatchCache"
+        - $ref: "#/components/parameters/EncryptedQuery"
+        - $ref: "#/components/parameters/PqcFormatQuery"
+        - $ref: "#/components/parameters/ExportPassphrase"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Bound certificate bundle including private key.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZoneCertificateBundle" }
+              example:
+                zone: example.com
+                cert_id: mail.example.com
+                cert_version: 1
+                mode: acme
+                key_id: mail-example-com
+                key_version: 1
+                key_algorithm: ecdsa-p384
+                sans: [mail.example.com]
+                issuer: CN=Test CA
+                serial: "01"
+                private_key: "PEM-encoded PKCS#8 private key (example)"
+                public_key: "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n"
+                certificate: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
+                intermediate: ""
+                fullchain: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
+                hashes: {}
+                sha256sums: ""
+                etag: "\"0000000000000000000000000000000000000000000000000000000000000006\""
+        "304": { $ref: "#/components/responses/NotModified" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenReauth" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/SecretMissing" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
+  /zones/{zone}/certificates/{cert}/files/{file}:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+      - $ref: "#/components/parameters/CertId"
+      - $ref: "#/components/parameters/CertFile"
+    get:
+      operationId: getZoneCertificateFileById
+      tags: [Zone certificates]
+      summary: Download one artifact file of a specific certificate
+      description: Downloads `privkey.pem`, `pubkey.pem`, `cert.pem`, `chain.pem`, `fullchain.pem`, or `SHA256SUMS` for `cert`. Supports `If-None-Match` (`304 Not Modified`).
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: viewer
+      x-shows-secret: true
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/IfNoneMatchCache"
+        - $ref: "#/components/parameters/EncryptedQuery"
+        - $ref: "#/components/parameters/PqcFormatQuery"
+        - $ref: "#/components/parameters/ExportPassphrase"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Certificate artifact content.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/x-pem-file:
+              schema: { type: string, maxLength: 524288, x-free-text: true }
+              example: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
+            text/plain:
+              schema: { type: string, maxLength: 2048, x-free-text: true }
+              example: "0000000000000000000000000000000000000000000000000000000000000003  cert.pem\n"
+        "304": { $ref: "#/components/responses/NotModified" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenReauth" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/SecretMissing" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
+  /zones/{zone}/certificates/{cert}/renew:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+      - $ref: "#/components/parameters/CertId"
+    post:
+      operationId: renewZoneCertificateById
+      tags: [Zone certificates]
+      summary: Force pre-flight check and immediate renewal of a specific certificate
+      description: Triggers immediate CAA check, delegation check, and ACME issuance/renewal for `cert`.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Updated certificate status after renewal attempt.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZoneCertificate" }
+              example:
+                zone: example.com
+                cert_id: mail.example.com
+                scope: record
+                record_name: mail.example.com
+                mode: acme
+                enabled: true
+                dns01_enabled: false
+                include_apex: false
+                include_wildcard: false
+                rotate_on_renew: false
+                status: active
+                current_version: 2
+                sans: [mail.example.com]
+                version: 019c14182c00000000a1b2c3d4e5f612
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/ZoneCertConflict" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /zones/{zone}/certificates/{cert}/revoke:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+      - $ref: "#/components/parameters/CertId"
+    post:
+      operationId: revokeZoneCertificateById
+      tags: [Zone certificates]
+      summary: Revoke a specific certificate via ACME
+      description: Sends RFC 8555 `revokeCert` for `cert` and optionally rotates the key and reissues immediately.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RevokeZoneCertRequest" }
+            example: { reason: superseded, reissue: false }
+      responses:
+        "200":
+          description: Updated certificate status after revocation.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZoneCertificate" }
+              example:
+                zone: example.com
+                cert_id: mail.example.com
+                scope: record
+                record_name: mail.example.com
+                mode: acme
+                enabled: true
+                dns01_enabled: false
+                include_apex: false
+                include_wildcard: false
+                rotate_on_renew: false
+                status: active
+                current_version: 1
+                sans: [mail.example.com]
+                version: 019c14182c00000000a1b2c3d4e5f612
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/ZoneCertConflict" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /zones/{zone}/certificates/{cert}/upload:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+      - $ref: "#/components/parameters/CertId"
+    put:
+      operationId: uploadZoneCertificateById
+      tags: [Zone certificates]
+      summary: Upload a manually obtained certificate chain for a specific certificate
+      description: Uploads a short-lived or 1+ year X.509 certificate chain for `cert`, matching an existing managed key or importing the supplied private key. Supports optional `If-Match`.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/IfMatchOptional"
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UploadZoneCertRequest" }
+            example:
+              cert_pem: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
+              allow_expired: false
+      responses:
+        "200":
+          description: Uploaded certificate promoted to active version.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZoneCertificate" }
+              example:
+                zone: example.com
+                cert_id: mail.example.com
+                scope: record
+                record_name: mail.example.com
+                mode: manual
+                enabled: false
+                dns01_enabled: false
+                include_apex: false
+                include_wildcard: false
+                rotate_on_renew: false
+                status: active
+                current_version: 1
+                sans: [mail.example.com]
+                version: 019c14182c00000000a1b2c3d4e5f613
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/ZoneCertConflict" }
+        "412": { $ref: "#/components/responses/ZoneCertChanged" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "428": { $ref: "#/components/responses/VersionRequired" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /zones/{zone}/certificates/{cert}/history:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+      - $ref: "#/components/parameters/CertId"
+    get:
+      operationId: listZoneCertificateHistoryById
+      tags: [Zone certificates]
+      summary: List all retained versions of a specific certificate
+      description: Lists active and historical versions of `cert` retained under `retention.certificates`.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: viewer
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/LimitOrAll"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Page of retained certificate versions.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZoneCertificateHistoryPage" }
+              example:
+                items: []
+                next_cursor: null
+                total_count: 0
+        "400": { $ref: "#/components/responses/BadList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
+  /zones/{zone}/certificates/{cert}/history/{version}:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+      - $ref: "#/components/parameters/CertId"
+      - $ref: "#/components/parameters/CertVersion"
+    get:
+      operationId: getZoneCertificateVersionById
+      tags: [Zone certificates]
+      summary: Inspect or download one historical version of a specific certificate
+      description: Returns public PEM artifacts and hashes of a retained certificate version of `cert`, optionally including `private_key` when `include_private=true` and authorized.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: viewer
+      x-shows-secret: true
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/IncludePrivateQuery"
+        - $ref: "#/components/parameters/EncryptedQuery"
+        - $ref: "#/components/parameters/PqcFormatQuery"
+        - $ref: "#/components/parameters/ExportPassphrase"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Historical certificate version details and PEM artifacts.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZoneCertificateVersionDetail" }
+              example:
+                zone: example.com
+                cert_id: mail.example.com
+                version: 1
+                mode: manual
+                key_id: mail-example-com
+                key_version: 1
+                key_algorithm: ecdsa-p384
+                sans: [mail.example.com]
+                issuer: CN=Test CA
+                serial: "01"
+                private_key: null
+                public_key: "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n"
+                certificate: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
+                intermediate: ""
+                fullchain: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
+                hashes: {}
+                sha256sums: ""
+                etag: "\"0000000000000000000000000000000000000000000000000000000000000006\""
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenReauth" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/SecretMissing" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
+  # --- Zone Managed Asymmetric/PQC Keys (F23, specs/025 §1-2, D-0074) --------------------------------
+  /zones/{zone}/keys:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+    get:
+      operationId: listZoneManagedKeys
+      tags: [Keys]
+      summary: List managed asymmetric/PQC private keys of a zone
+      description: Lists public metadata of managed keys in the zone without private key material.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: viewer
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/LimitOrAll"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Page of managed keys in the zone.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ManagedKeyPage" }
+              example:
+                items: []
+                next_cursor: null
+                total_count: 0
+        "400": { $ref: "#/components/responses/BadList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+    post:
+      operationId: createZoneManagedKey
+      tags: [Keys]
+      summary: Generate or import a managed asymmetric/PQC key in a zone
+      description: Generates a new key in any supported classical or PQC algorithm (ML-DSA, SLH-DSA, Composite ML-DSA, ML-KEM, X-Wing, RSA, ECDSA, EdDSA, XDH) or imports an existing private key when `private_key_pem` is provided.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateManagedKeyRequest" }
+            example: { key_id: edge-pqc, algorithm: ml-dsa-65, usage: tls }
+      responses:
+        "201":
+          description: Managed key created (v1).
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ManagedKeyDetail" }
+              example:
+                zone: example.com
+                key_id: edge-pqc
+                global: false
+                algorithm: ml-dsa-65
+                key_bits: 192
+                usage: tls
+                current_version: 1
+                rotate_on_renew: false
+                bindings: []
+                version: 019c14182c00000000a1b2c3d4e5f620
+                versions: []
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/ManagedKeyConflict" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /zones/{zone}/keys/{key}:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+      - $ref: "#/components/parameters/ManagedKeyId"
+    get:
+      operationId: getZoneManagedKey
+      tags: [Keys]
+      summary: Inspect a managed key of a zone and its versions
+      description: Returns public key SPKI PEM, SHA-256 fingerprint, policy, bindings, and all retained versions of the key.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: viewer
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Managed key detail with versions.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ManagedKeyDetail" }
+              example:
+                zone: example.com
+                key_id: edge-pqc
+                global: false
+                algorithm: ml-dsa-65
+                key_bits: 192
+                usage: tls
+                current_version: 1
+                rotate_on_renew: false
+                bindings: []
+                version: 019c14182c00000000a1b2c3d4e5f620
+                versions: []
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+    put:
+      operationId: updateZoneManagedKey
+      tags: [Keys]
+      summary: Update policy of a managed key in a zone
+      description: Updates `rotate_on_renew`, default next-rotation `algorithm`, and/or `description`. Supports optional `If-Match`.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/IfMatchOptional"
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateManagedKeyRequest" }
+            example: { rotate_on_renew: true }
+      responses:
+        "200":
+          description: Updated managed key.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ManagedKey" }
+              example:
+                zone: example.com
+                key_id: edge-pqc
+                global: false
+                algorithm: ml-dsa-65
+                key_bits: 192
+                usage: tls
+                current_version: 1
+                rotate_on_renew: true
+                bindings: []
+                version: 019c14182c00000000a1b2c3d4e5f621
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "412": { $ref: "#/components/responses/ManagedKeyChanged" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "428": { $ref: "#/components/responses/VersionRequired" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+    delete:
+      operationId: deleteZoneManagedKey
+      tags: [Keys]
+      summary: Delete an unbound managed key of a zone
+      description: Deletes the managed key and all of its versions if no certificate or retained certificate version references it.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/IfMatchOptional"
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "204": { description: Managed key deleted. }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/ManagedKeyConflict" }
+        "412": { $ref: "#/components/responses/ManagedKeyChanged" }
+        "428": { $ref: "#/components/responses/VersionRequired" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /zones/{zone}/keys/{key}/rotate:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+      - $ref: "#/components/parameters/ManagedKeyId"
+    post:
+      operationId: rotateZoneManagedKey
+      tags: [Keys]
+      summary: Rotate a managed key in a zone to version vN+1
+      description: Generates or imports a new official key version (`vN+1`) and retires (or marks compromised) the previous official version while preserving full history.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RotateManagedKeyRequest" }
+            example: { reason: scheduled }
+      responses:
+        "200":
+          description: Key rotated to vN+1.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ManagedKeyDetail" }
+              example:
+                zone: example.com
+                key_id: edge-pqc
+                global: false
+                algorithm: ml-dsa-65
+                key_bits: 192
+                usage: tls
+                current_version: 2
+                rotate_on_renew: false
+                bindings: []
+                version: 019c14182c00000000a1b2c3d4e5f622
+                versions: []
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /zones/{zone}/keys/{key}/versions:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+      - $ref: "#/components/parameters/ManagedKeyId"
+    get:
+      operationId: listZoneManagedKeyVersions
+      tags: [Keys]
+      summary: List all retained versions of a zone managed key
+      description: Lists active and historical versions of the managed key without private key material.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: viewer
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/LimitOrAll"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Page of managed key versions.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ManagedKeyVersionPage" }
+              example:
+                items: []
+                next_cursor: null
+                total_count: 0
+        "400": { $ref: "#/components/responses/BadList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
+  /zones/{zone}/keys/{key}/versions/{version}/private:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+      - $ref: "#/components/parameters/ManagedKeyId"
+      - $ref: "#/components/parameters/ManagedKeyVersion"
+    get:
+      operationId: getZoneManagedKeyPrivate
+      tags: [Keys]
+      summary: Download private key PEM of a zone managed key version (or `latest`)
+      description: "Returns PKCS#8 plaintext PEM by default (seed-only for PQC, configurable via `pqc_format`), or encrypted PBES2 PEM when requested or required by `keys.require_encrypted_export`. Always sends `Cache-Control: no-store` and `Pragma: no-cache`."
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-shows-secret: true
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/PqcFormatQuery"
+        - $ref: "#/components/parameters/EncryptedQuery"
+        - $ref: "#/components/parameters/ExportPassphrase"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Private key PEM and public metadata.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ManagedKeyPrivateResponse" }
+              example:
+                zone: example.com
+                key_id: edge-pqc
+                version: 1
+                algorithm: ml-dsa-65
+                format: pkcs8_pem
+                pqc_format: seed
+                private_key_pem: "PEM-encoded PKCS#8 private key (example)"
+                public_key_pem: "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n"
+                public_key_sha256: "0000000000000000000000000000000000000000000000000000000000000002"
+                private_key_sha256: "0000000000000000000000000000000000000000000000000000000000000001"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenReauth" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/SecretMissing" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
+  /zones/{zone}/keys/{key}/versions/{version}/export:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+      - $ref: "#/components/parameters/ManagedKeyId"
+      - $ref: "#/components/parameters/ManagedKeyVersion"
+    post:
+      operationId: exportZoneManagedKey
+      tags: [Keys]
+      summary: Export private key PEM of a zone managed key version with format and optional passphrase
+      description: Exports a zone managed key version as `pkcs8_pem` or `pkcs8_encrypted_pem` (with passphrase >= 12 chars) and optional `pqc_format` (`seed`, `expanded`, `both`).
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-shows-secret: true
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ManagedKeyExportRequest" }
+            example: { format: pkcs8_pem, pqc_format: seed }
+      responses:
+        "200":
+          description: Exported private key PEM.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ManagedKeyPrivateResponse" }
+              example:
+                zone: example.com
+                key_id: edge-pqc
+                version: 1
+                algorithm: ml-dsa-65
+                format: pkcs8_pem
+                pqc_format: seed
+                private_key_pem: "PEM-encoded PKCS#8 private key (example)"
+                public_key_pem: "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n"
+                public_key_sha256: "0000000000000000000000000000000000000000000000000000000000000002"
+                private_key_sha256: "0000000000000000000000000000000000000000000000000000000000000001"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenReauth" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/SecretMissing" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
+  /zones/{zone}/keys/{key}/csr:
+    parameters:
+      - $ref: "#/components/parameters/Zone"
+      - $ref: "#/components/parameters/ManagedKeyId"
+    post:
+      operationId: generateZoneManagedKeyCsr
+      tags: [Keys]
+      summary: Sign a PKCS#10 CSR PEM using a zone managed key
+      description: Generates a PKCS#10 CSR signed by the specified (or active) version of a signing-capable classical or PQC managed key for submission to an external CA.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ManagedKeyCsrRequest" }
+            example: { common_name: example.com, sans: [example.com, "*.example.com"] }
+      responses:
+        "200":
+          description: Signed PKCS#10 CSR PEM.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ManagedKeyCsrResponse" }
+              example:
+                zone: example.com
+                key_id: edge-pqc
+                version: 1
+                algorithm: ml-dsa-65
+                csr_pem: "-----BEGIN CERTIFICATE REQUEST-----\n...\n-----END CERTIFICATE REQUEST-----\n"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/SecretMissing" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
+  # --- Global Zone Certificates Inventory, ACME Profiles & Global Managed Keys (F23) ------------------
+  /keys/zone-certificates:
+    get:
+      operationId: listAllZoneCertificates
+      tags: [Zone certificates]
+      summary: Global inventory of visible zone and record certificates plus shared ACME accounts
+      description: Lists all visible zone and per-record certificates across zones and (for administrators) the status of cluster-shared ACME accounts by profile.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: viewer
+      x-phase: F23
+      parameters:
+        - name: zone
+          in: query
+          description: Optional exact zone name filter.
+          schema: { $ref: "#/components/schemas/DnsName" }
+        - $ref: "#/components/parameters/CertStatusFilter"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/LimitOrAll"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Page of visible certificates and shared ACME account metadata.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZoneCertInventoryPage" }
+              example:
+                items: []
+                next_cursor: null
+                total_count: 0
+                accounts: []
+        "400": { $ref: "#/components/responses/BadList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
+  /keys/zone-certificates/profiles:
+    get:
+      operationId: listZoneCertProfiles
+      tags: [Zone certificates]
+      summary: List available ACME profiles, supported classical/PQC algorithms, and public key policy
+      description: Returns configured ACME profiles (without EAB secrets), the complete classical + PQC algorithm catalog, and public server key/certificate policy flags.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: viewer
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Available ACME profiles, algorithms, and public policy.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZoneCertProfilesResponse" }
+              example:
+                enabled: false
+                default_enabled: false
+                default_profile: letsencrypt
+                profiles: []
+                algorithms: []
+                policy:
+                  require_reauth_for_download: false
+                  require_encrypted_export: false
+                  zone_certificates_enabled: false
+                  zone_certificates_default_enabled: false
+                  allow_rsa_16384_generate: false
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
+  /keys/zone-certificates/accounts/{profile}/roll-key:
+    parameters:
+      - $ref: "#/components/parameters/AcmeProfile"
+    post:
+      operationId: rollZoneAcmeAccountKey
+      tags: [Zone certificates]
+      summary: Rotate the cluster-shared ACME account key for a profile via RFC 8555 keyChange
+      description: Rotates the shared ACME account private key for `profile` with the CA and persists the new encrypted key across the cluster. Restricted to unrestricted global administrators.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RollZoneAcmeAccountKeyRequest" }
+            example: { algorithm: auto }
+      responses:
+        "200":
+          description: ACME account key rotated.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RollZoneAcmeAccountKeyResponse" }
+              example:
+                profile: letsencrypt
+                thumbprint: "thumbprint123"
+                account:
+                  profile: letsencrypt
+                  directory: "https://acme.example.com/directory"
+                  algorithm: ecdsa-p384
+                  key_version: 2
+                  private_missing: false
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/AcmeAccountRollConflict" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /keys/managed:
+    get:
+      operationId: listAllManagedKeys
+      tags: [Keys]
+      summary: Global inventory of all visible managed asymmetric/PQC keys
+      description: Lists all visible zone-scoped and (for global administrators) global managed keys without private key material.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: viewer
+      x-phase: F23
+      parameters:
+        - name: zone
+          in: query
+          description: Optional exact zone name filter.
+          schema: { $ref: "#/components/schemas/DnsName" }
+        - $ref: "#/components/parameters/ManagedKeyScopeFilter"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/LimitOrAll"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Page of visible managed keys.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ManagedKeyPage" }
+              example:
+                items: []
+                next_cursor: null
+                total_count: 0
+        "400": { $ref: "#/components/responses/BadList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+    post:
+      operationId: createGlobalManagedKey
+      tags: [Keys]
+      summary: Generate or import a global managed asymmetric/PQC key
+      description: Creates or imports a global managed key in the vault (unrestricted global administrators only).
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateManagedKeyRequest" }
+            example: { key_id: global-pqc, algorithm: ml-dsa-65, usage: tls }
+      responses:
+        "201":
+          description: Global managed key created (v1).
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ManagedKeyDetail" }
+              example:
+                zone: null
+                key_id: global-pqc
+                global: true
+                algorithm: ml-dsa-65
+                key_bits: 192
+                usage: tls
+                current_version: 1
+                rotate_on_renew: false
+                bindings: []
+                version: 019c14182c00000000a1b2c3d4e5f630
+                versions: []
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "409": { $ref: "#/components/responses/ManagedKeyConflict" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /keys/managed/{key}:
+    parameters:
+      - $ref: "#/components/parameters/ManagedKeyId"
+    get:
+      operationId: getGlobalManagedKey
+      tags: [Keys]
+      summary: Inspect a global managed key and its versions
+      description: Returns public key SPKI PEM, SHA-256 fingerprint, policy, bindings, and all retained versions of a global managed key (unrestricted global administrators only).
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Global managed key detail.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ManagedKeyDetail" }
+              example:
+                zone: null
+                key_id: global-pqc
+                global: true
+                algorithm: ml-dsa-65
+                key_bits: 192
+                usage: tls
+                current_version: 1
+                rotate_on_renew: false
+                bindings: []
+                version: 019c14182c00000000a1b2c3d4e5f630
+                versions: []
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+    put:
+      operationId: updateGlobalManagedKey
+      tags: [Keys]
+      summary: Update policy of a global managed key
+      description: Updates `rotate_on_renew`, default next-rotation `algorithm`, and/or `description` on a global managed key. Supports optional `If-Match`.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/IfMatchOptional"
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateManagedKeyRequest" }
+            example: { rotate_on_renew: true }
+      responses:
+        "200":
+          description: Updated global managed key.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ManagedKey" }
+              example:
+                zone: null
+                key_id: global-pqc
+                global: true
+                algorithm: ml-dsa-65
+                key_bits: 192
+                usage: tls
+                current_version: 1
+                rotate_on_renew: true
+                bindings: []
+                version: 019c14182c00000000a1b2c3d4e5f631
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "412": { $ref: "#/components/responses/ManagedKeyChanged" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "428": { $ref: "#/components/responses/VersionRequired" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+    delete:
+      operationId: deleteGlobalManagedKey
+      tags: [Keys]
+      summary: Delete an unbound global managed key
+      description: Deletes a global managed key and all of its versions if no certificate or retained certificate version references it.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/IfMatchOptional"
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "204": { description: Global managed key deleted. }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/ManagedKeyConflict" }
+        "412": { $ref: "#/components/responses/ManagedKeyChanged" }
+        "428": { $ref: "#/components/responses/VersionRequired" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /keys/managed/{key}/rotate:
+    parameters:
+      - $ref: "#/components/parameters/ManagedKeyId"
+    post:
+      operationId: rotateGlobalManagedKey
+      tags: [Keys]
+      summary: Rotate a global managed key to version vN+1
+      description: Generates or imports version `vN+1` of a global managed key and retires the previous version.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RotateManagedKeyRequest" }
+            example: { reason: scheduled }
+      responses:
+        "200":
+          description: Global managed key rotated.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ManagedKeyDetail" }
+              example:
+                zone: null
+                key_id: global-pqc
+                global: true
+                algorithm: ml-dsa-65
+                key_bits: 192
+                usage: tls
+                current_version: 2
+                rotate_on_renew: false
+                bindings: []
+                version: 019c14182c00000000a1b2c3d4e5f632
+                versions: []
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/WriteFailed" }
+        "503": { $ref: "#/components/responses/WriteUnavailable" }
+
+  /keys/managed/{key}/versions:
+    parameters:
+      - $ref: "#/components/parameters/ManagedKeyId"
+    get:
+      operationId: listGlobalManagedKeyVersions
+      tags: [Keys]
+      summary: List all retained versions of a global managed key
+      description: Lists active and historical versions of a global managed key without private key material.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/LimitOrAll"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Page of global managed key versions.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ManagedKeyVersionPage" }
+              example:
+                items: []
+                next_cursor: null
+                total_count: 0
+        "400": { $ref: "#/components/responses/BadList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenRead" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
+  /keys/managed/{key}/versions/{version}/private:
+    parameters:
+      - $ref: "#/components/parameters/ManagedKeyId"
+      - $ref: "#/components/parameters/ManagedKeyVersion"
+    get:
+      operationId: getGlobalManagedKeyPrivate
+      tags: [Keys]
+      summary: Download private key PEM of a global managed key version (or `latest`)
+      description: "Returns PKCS#8 plaintext PEM by default, or encrypted PBES2 PEM when requested or required by `keys.require_encrypted_export`. Always sends `Cache-Control: no-store` and `Pragma: no-cache`."
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-shows-secret: true
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/PqcFormatQuery"
+        - $ref: "#/components/parameters/EncryptedQuery"
+        - $ref: "#/components/parameters/ExportPassphrase"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      responses:
+        "200":
+          description: Private key PEM and public metadata.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ManagedKeyPrivateResponse" }
+              example:
+                zone: null
+                key_id: global-pqc
+                version: 1
+                algorithm: ml-dsa-65
+                format: pkcs8_pem
+                pqc_format: seed
+                private_key_pem: "PEM-encoded PKCS#8 private key (example)"
+                public_key_pem: "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n"
+                public_key_sha256: "0000000000000000000000000000000000000000000000000000000000000002"
+                private_key_sha256: "0000000000000000000000000000000000000000000000000000000000000001"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenReauth" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/SecretMissing" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
+  /keys/managed/{key}/versions/{version}/export:
+    parameters:
+      - $ref: "#/components/parameters/ManagedKeyId"
+      - $ref: "#/components/parameters/ManagedKeyVersion"
+    post:
+      operationId: exportGlobalManagedKey
+      tags: [Keys]
+      summary: Export private key PEM of a global managed key version with format and optional passphrase
+      description: Exports a global managed key version as `pkcs8_pem` or `pkcs8_encrypted_pem` (with passphrase >= 12 chars) and optional `pqc_format`.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-shows-secret: true
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ManagedKeyExportRequest" }
+            example: { format: pkcs8_pem, pqc_format: seed }
+      responses:
+        "200":
+          description: Exported private key PEM.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ManagedKeyPrivateResponse" }
+              example:
+                zone: null
+                key_id: global-pqc
+                version: 1
+                algorithm: ml-dsa-65
+                format: pkcs8_pem
+                pqc_format: seed
+                private_key_pem: "PEM-encoded PKCS#8 private key (example)"
+                public_key_pem: "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n"
+                public_key_sha256: "0000000000000000000000000000000000000000000000000000000000000002"
+                private_key_sha256: "0000000000000000000000000000000000000000000000000000000000000001"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenReauth" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/SecretMissing" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
+
+  /keys/managed/{key}/csr:
+    parameters:
+      - $ref: "#/components/parameters/ManagedKeyId"
+    post:
+      operationId: generateGlobalManagedKeyCsr
+      tags: [Keys]
+      summary: Sign a PKCS#10 CSR PEM using a global managed key
+      description: Generates a PKCS#10 CSR signed by a global managed key for submission to an external CA.
+      security: [{ session: [] }, { token: [] }]
+      x-minimum-role: administrator
+      x-phase: F23
+      parameters:
+        - $ref: "#/components/parameters/RequestOrigin"
+        - $ref: "#/components/parameters/ExpectedAccount"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ManagedKeyCsrRequest" }
+            example: { common_name: example.com, sans: [example.com] }
+      responses:
+        "200":
+          description: Signed PKCS#10 CSR PEM.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ManagedKeyCsrResponse" }
+              example:
+                zone: null
+                key_id: global-pqc
+                version: 1
+                algorithm: ml-dsa-65
+                csr_pem: "-----BEGIN CERTIFICATE REQUEST-----\n...\n-----END CERTIFICATE REQUEST-----\n"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/ForbiddenWrite" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/SecretMissing" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/InvalidRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/ReadFailed" }
+        "503": { $ref: "#/components/responses/ReadUnavailable" }
 
   /tree:
     get:
@@ -6774,11 +8820,104 @@ components:
         minLength: 1
         maxLength: 768
         pattern: "^[!-~]+$"
+    IfNoneMatchCache:
+      name: If-None-Match
+      in: header
+      description: Previously observed ETag; returns `304 Not Modified` when the certificate bundle has not changed.
+      schema: { $ref: "#/components/schemas/EntityTag" }
+    ExportPassphrase:
+      name: X-UDNS-Export-Passphrase
+      in: header
+      description: Optional passphrase (at least 12 bytes) to encrypt the returned private key as PBES2 PKCS#8 PEM; required when `keys.require_encrypted_export` is true or `encrypted=true`.
+      schema:
+        type: string
+        maxLength: 1024
+        x-free-text: true
+        x-secret: true
+    CertId:
+      name: cert
+      in: path
+      required: true
+      description: Certificate identifier within the zone (`default` or a record certificate slug/FQDN).
+      schema: { $ref: "#/components/schemas/ZoneCertId" }
+    CertFile:
+      name: file
+      in: path
+      required: true
+      description: Certificate artifact filename (`privkey.pem`, `pubkey.pem`, `cert.pem`, `chain.pem`, `fullchain.pem`, or `SHA256SUMS`).
+      schema: { $ref: "#/components/schemas/ZoneCertFileName" }
+    CertVersion:
+      name: version
+      in: path
+      required: true
+      description: Positive historical certificate version number.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 20
+        pattern: "^[1-9][0-9]*$"
+    ManagedKeyId:
+      name: key
+      in: path
+      required: true
+      description: Identifier of a managed asymmetric/PQC key.
+      schema: { $ref: "#/components/schemas/ManagedKeyId" }
+    ManagedKeyVersion:
+      name: version
+      in: path
+      required: true
+      description: Positive key version number or `latest`.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 20
+        pattern: "^(latest|[1-9][0-9]*)$"
+    AcmeProfile:
+      name: profile
+      in: path
+      required: true
+      description: Named ACME profile configured under `zone_certificates.profiles`.
+      schema: { $ref: "#/components/schemas/ZoneCertProfileName" }
+    KeepHistoryQuery:
+      name: keep_history
+      in: query
+      description: When true, preserve historical certificate versions when removing the active certificate entry (default false).
+      schema: { type: boolean, default: false }
+    IncludePrivateQuery:
+      name: include_private
+      in: query
+      description: When true, include the bound private key PEM in the historical version response (requires download permission).
+      schema: { type: boolean, default: false }
+    EncryptedQuery:
+      name: encrypted
+      in: query
+      description: When true, return the private key encrypted as PBES2 PKCS#8 PEM using `X-UDNS-Export-Passphrase`.
+      schema: { type: boolean, default: false }
+    PqcFormatQuery:
+      name: pqc_format
+      in: query
+      description: PKCS#8 encoding for ML-DSA and ML-KEM private keys (`seed`, `expanded`, or `both`; default `seed`).
+      schema: { $ref: "#/components/schemas/PqcKeyFormat" }
+    CertStatusFilter:
+      name: status
+      in: query
+      description: Filter certificates by operational status.
+      schema: { $ref: "#/components/schemas/ZoneCertStatus" }
+    ManagedKeyScopeFilter:
+      name: scope
+      in: query
+      description: Filter managed keys by scope (`all`, `zone`, or `global`).
+      schema:
+        type: string
+        enum: [all, zone, global]
 
   headers:
     ETag:
       required: true
-      description: The version of the item, in quotes.
+      description: The version or bundle digest of the item, in quotes.
+      schema: { $ref: "#/components/schemas/EntityTag" }
+    OptionalETag:
+      description: The version or bundle digest of the item when present, in quotes.
       schema: { $ref: "#/components/schemas/EntityTag" }
     RetryAfter:
       required: true
@@ -7410,6 +9549,82 @@ components:
             status: 422
             code: invalid_regex
             detail: The regular expression is not valid RE2 syntax.
+    NotModified:
+      description: The certificate or artifact matches `If-None-Match` and has not changed.
+      headers:
+        ETag: { $ref: "#/components/headers/OptionalETag" }
+    ZoneCertConflict:
+      description: The certificate operation cannot proceed in the current zone, cluster, or ACME state.
+      x-codes:
+        - zone_certificate_ineligible
+        - zone_certificate_disabled
+        - name_in_use
+        - limit_reached
+        - quota_exceeded
+        - secret_missing
+        - caa_blocked
+        - delegation_not_ready
+        - cluster_quorum_not_met
+        - acme_not_configured
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ZoneCertConflictProblem" }
+          example:
+            type: about:blank
+            title: Conflict
+            status: 409
+            code: zone_certificate_ineligible
+            detail: Zone is not eligible for certificates.
+    ZoneCertChanged:
+      description: The certificate changed after it was read.
+      x-codes: [version_conflict]
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ZoneCertVersionConflict" }
+          example:
+            type: about:blank
+            title: Precondition Failed
+            status: 412
+            code: version_conflict
+            detail: The certificate changed after it was read.
+            current: null
+    ManagedKeyConflict:
+      description: The managed key already exists, is referenced by an active or retained certificate, or its private part has not arrived yet.
+      x-codes: [name_in_use, key_in_use, secret_missing]
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ManagedKeyConflictProblem" }
+          example:
+            type: about:blank
+            title: Conflict
+            status: 409
+            code: key_in_use
+            detail: The managed key is still bound to an active or retained certificate.
+    ManagedKeyChanged:
+      description: The managed key changed after it was read.
+      x-codes: [version_conflict]
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ManagedKeyVersionConflict" }
+          example:
+            type: about:blank
+            title: Precondition Failed
+            status: 412
+            code: version_conflict
+            detail: The managed key changed after it was read.
+            current: null
+    AcmeAccountRollConflict:
+      description: The ACME account cannot roll its key (unconfigured or unsupported by the CA).
+      x-codes: [acme_not_configured, acme_operation_not_supported, secret_missing]
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+          example:
+            type: about:blank
+            title: Conflict
+            status: 409
+            code: acme_operation_not_supported
+            detail: The ACME provider does not support keyChange.
     WriteUnavailable:
       description: The server cannot make the change now. Nothing was done.
       headers:
@@ -7576,7 +9791,16 @@ components:
       enum: [all, explicit]
     CapabilityName:
       type: string
-      enum: [manage_dnssec, manage_views, manage_transfers, manage_tsig, manage_groups_binding, manage_generate, manage_options]
+      enum:
+        - manage_dnssec
+        - manage_views
+        - manage_transfers
+        - manage_tsig
+        - manage_groups_binding
+        - manage_generate
+        - manage_options
+        - manage_certificates
+        - download_certificates
     GroupRole:
       type: string
       enum: [viewer, editor, group_admin]
@@ -7678,6 +9902,13 @@ components:
         - tls_not_configured
         - acme_not_configured
         - no_pending_csr
+        - zone_certificate_ineligible
+        - zone_certificate_disabled
+        - key_in_use
+        - caa_blocked
+        - delegation_not_ready
+        - cluster_quorum_not_met
+        - acme_operation_not_supported
         - version_conflict
         - body_too_large
         - unsupported_media_type
@@ -7959,6 +10190,9 @@ components:
         accessible_group_count:
           description: Number of Record Groups visible to the caller (F19).
           $ref: "#/components/schemas/Count"
+        policy:
+          description: Non-sensitive server key and zone certificate policy flags (F23).
+          $ref: "#/components/schemas/KeyPolicyPublic"
     Status:
       type: object
       required:
@@ -8428,6 +10662,9 @@ components:
           oneOf:
             - $ref: "#/components/schemas/TenantSlug"
             - type: "null"
+        auto_certificate:
+          description: Override `zone_certificates.default_enabled` when creating active direct primary zones (F23).
+          type: boolean
     CreatedZones:
       type: object
       required: [items]
@@ -8549,6 +10786,14 @@ components:
         capabilities:
           description: Effective fine-grained capabilities of the caller on this zone (F19).
           $ref: "#/components/schemas/ZoneCapabilities"
+        dns01_enabled:
+          description: Whether DNS-01 automatic certificates (including per-record self-service) are enabled on this zone (F23).
+          type: boolean
+        certificate_status:
+          description: Operational status of the zone's primary certificate (`default`), or `null` when not configured (F23).
+          oneOf:
+            - $ref: "#/components/schemas/ZoneCertStatus"
+            - type: "null"
     ZoneEcsChange:
       type: object
       additionalProperties: false
@@ -8965,6 +11210,25 @@ components:
           description: Whether this direct record set blocks lower-precedence group RRsets even when merge=true (F18).
           type: boolean
           default: false
+        auto_certificate:
+          description: Whether a dedicated TLS certificate is requested for this record owner in `@default` (F23).
+          type: boolean
+          default: false
+        certificate_key_id:
+          description: Optional managed key ID bound to this record's dedicated certificate (F23).
+          type: string
+          maxLength: 63
+          pattern: "^[a-z0-9][a-z0-9_-]{0,62}$"
+        certificate_profile:
+          description: Optional ACME profile name for this record's dedicated certificate (F23).
+          type: string
+          maxLength: 63
+          pattern: "^[a-z0-9][a-z0-9_-]{0,62}$"
+        certificate_extra_sans:
+          description: Optional extra DNS SANs within the zone for this record's dedicated certificate (F23).
+          type: array
+          maxItems: 100
+          items: { type: string, maxLength: 255, x-free-text: true }
         inactive_reason:
           description: |
             `superseded`: a CNAME and other types were created at this name in different servers, and the newest stays.
@@ -9054,6 +11318,30 @@ components:
         override_groups:
           description: Block lower-precedence Record Group RRsets for this (owner, type), even when merge=true (F18).
           type: boolean
+        auto_certificate:
+          description: Request or disable a dedicated TLS certificate for this record owner in `@default` (F23).
+          type: boolean
+        certificate_key_id:
+          description: Optional managed key ID to bind to this record's dedicated certificate, or null/empty to clear (F23).
+          oneOf:
+            - type: string
+              maxLength: 63
+              x-free-text: true
+            - type: "null"
+        certificate_profile:
+          description: Optional ACME profile name for this record's dedicated certificate, or null/empty to clear (F23).
+          oneOf:
+            - type: string
+              maxLength: 63
+              x-free-text: true
+            - type: "null"
+        certificate_extra_sans:
+          description: Optional extra DNS SANs within the zone for this record's dedicated certificate, or null to clear (F23).
+          oneOf:
+            - type: array
+              maxItems: 100
+              items: { type: string, minLength: 1, maxLength: 255, x-free-text: true }
+            - type: "null"
     InputTtl:
       description: Seconds that a resolver may keep the records.
       type: integer
@@ -9116,6 +11404,30 @@ components:
         override_groups:
           description: Block lower-precedence Record Group RRsets for this (owner, type), even when merge=true (F18).
           type: boolean
+        auto_certificate:
+          description: Request or disable a dedicated TLS certificate for this record owner in `@default` (F23).
+          type: boolean
+        certificate_key_id:
+          description: Optional managed key ID to bind to this record's dedicated certificate, or null/empty to clear (F23).
+          oneOf:
+            - type: string
+              maxLength: 63
+              x-free-text: true
+            - type: "null"
+        certificate_profile:
+          description: Optional ACME profile name for this record's dedicated certificate, or null/empty to clear (F23).
+          oneOf:
+            - type: string
+              maxLength: 63
+              x-free-text: true
+            - type: "null"
+        certificate_extra_sans:
+          description: Optional extra DNS SANs within the zone for this record's dedicated certificate, or null to clear (F23).
+          oneOf:
+            - type: array
+              maxItems: 100
+              items: { type: string, minLength: 1, maxLength: 255, x-free-text: true }
+            - type: "null"
         version:
           description: The version that was read, or `null` to create the set.
           oneOf: [{ $ref: "#/components/schemas/Version" }, { type: "null" }]
@@ -9499,6 +11811,14 @@ components:
         export_private_keys:
           description: Explicit opt-in capability allowing private key export on API and MCP (F20, D-0071).
           type: boolean
+        download_zone_certificates:
+          description: Explicit opt-in capability allowing download of zone/record certificate private keys (F23, D-0074).
+          type: boolean
+        certificates:
+          description: Optional allowlist of certificate IDs or FQDNs accessible to this token (F23, D-0074).
+          type: [array, "null"]
+          maxItems: 256
+          items: { $ref: "#/components/schemas/ZoneCertId" }
         created_at: { $ref: "#/components/schemas/Instant" }
         expires_at:
           oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
@@ -9564,6 +11884,15 @@ components:
           description: Explicit opt-in capability allowing private key export on API and MCP (default false; F20, D-0071).
           type: boolean
           default: false
+        download_zone_certificates:
+          description: Explicit opt-in capability allowing download of zone/record certificate private keys (default false; F23, D-0074).
+          type: boolean
+          default: false
+        certificates:
+          description: Optional allowlist of certificate IDs or FQDNs (for example `default`, `mail.example.com`) accessible to this token (F23, D-0074).
+          type: [array, "null"]
+          maxItems: 256
+          items: { $ref: "#/components/schemas/ZoneCertId" }
         expires_at:
           description: In the future, or `null` for no end.
           oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
@@ -9725,6 +12054,8 @@ components:
         manage_groups_binding: { type: boolean }
         manage_generate: { type: boolean }
         manage_options: { type: boolean }
+        manage_certificates: { type: boolean }
+        download_certificates: { type: boolean }
     ZoneCapabilitiesInput:
       description: Input for fine-grained administrative capabilities on a zone (F19, specs/022).
       type: object
@@ -9737,6 +12068,8 @@ components:
         manage_groups_binding: { type: boolean }
         manage_generate: { type: boolean }
         manage_options: { type: boolean }
+        manage_certificates: { type: boolean }
+        download_certificates: { type: boolean }
     ViewPermission:
       description: Per-view role entry in an explicit-views zone permission (F19).
       type: object
@@ -9832,6 +12165,7 @@ components:
         max_rrsets: { $ref: "#/components/schemas/Count" }
         max_record_groups: { $ref: "#/components/schemas/Count" }
         max_views_per_zone: { $ref: "#/components/schemas/Count" }
+        max_zone_certificates: { $ref: "#/components/schemas/Count" }
     TenantQuotasInput:
       description: Input for Tenant resource quotas (`0` means unlimited).
       type: object
@@ -9841,6 +12175,7 @@ components:
         max_rrsets: { $ref: "#/components/schemas/Count" }
         max_record_groups: { $ref: "#/components/schemas/Count" }
         max_views_per_zone: { $ref: "#/components/schemas/Count" }
+        max_zone_certificates: { $ref: "#/components/schemas/Count" }
     Tenant:
       description: Multi-tenant workspace with quotas, allowed zone suffixes, and live resource counts (F19).
       type: object
@@ -10894,6 +13229,15 @@ components:
           oneOf: [{ $ref: "#/components/schemas/TlsKeySummary" }, { type: "null" }]
         system:
           oneOf: [{ $ref: "#/components/schemas/SystemKeysBrief" }, { type: "null" }]
+        zone_certificates:
+          description: Summary of visible zone and record certificates (F23).
+          $ref: "#/components/schemas/ZoneCertificatesSummary"
+        managed_keys:
+          description: Summary of visible managed asymmetric/PQC keys (F23).
+          $ref: "#/components/schemas/ManagedKeysSummary"
+        policy:
+          description: Non-sensitive server key and zone certificate policy flags (F23).
+          $ref: "#/components/schemas/KeyPolicyPublic"
     PendingCsr:
       description: Public metadata and PEM of a server-generated pending CSR.
       type: object
@@ -12037,3 +14381,1073 @@ components:
         next_cursor: { $ref: "#/components/schemas/NextCursor" }
         truncated: { type: boolean }
         effective_match_mode: { $ref: "#/components/schemas/SearchMatchMode" }
+
+    # --- Zone Certificates, Managed Asymmetric/PQC Keys & Configurable Key Policy (F23, specs/025, D-0074) ---
+    KeyPolicyPublic:
+      description: Non-sensitive server policy flags governing private key downloads, encryption, RSA-16384 generation, and automatic zone certificates (F23).
+      type: object
+      required:
+        - require_reauth_for_download
+        - require_encrypted_export
+        - zone_certificates_enabled
+        - zone_certificates_default_enabled
+        - allow_rsa_16384_generate
+      properties:
+        require_reauth_for_download: { type: boolean }
+        require_encrypted_export: { type: boolean }
+        zone_certificates_enabled: { type: boolean }
+        zone_certificates_default_enabled: { type: boolean }
+        allow_rsa_16384_generate: { type: boolean }
+    ZoneCertificatesSummary:
+      description: Summary counts of visible zone and record certificates for GET /keys (F23).
+      type: object
+      required: [total, active, pending, error, zones]
+      properties:
+        total: { $ref: "#/components/schemas/Count" }
+        active: { $ref: "#/components/schemas/Count" }
+        pending: { $ref: "#/components/schemas/Count" }
+        error: { $ref: "#/components/schemas/Count" }
+        zones: { $ref: "#/components/schemas/Count" }
+    ManagedKeysSummary:
+      description: Summary counts of visible managed asymmetric/PQC keys for GET /keys (F23).
+      type: object
+      required: [total, global, zone, post_quantum]
+      properties:
+        total: { $ref: "#/components/schemas/Count" }
+        global: { $ref: "#/components/schemas/Count" }
+        zone: { $ref: "#/components/schemas/Count" }
+        post_quantum: { $ref: "#/components/schemas/Count" }
+    ZoneCertId:
+      description: Certificate identifier (`default` or a record slug/FQDN).
+      type: string
+      minLength: 1
+      maxLength: 128
+      pattern: "^[a-z0-9][a-z0-9_.-]{0,127}$"
+    ManagedKeyId:
+      description: Managed key identifier within a zone or global vault.
+      type: string
+      minLength: 1
+      maxLength: 63
+      pattern: "^[a-z0-9][a-z0-9_-]{0,62}$"
+    ZoneCertProfileName:
+      description: Named ACME profile slug.
+      type: string
+      minLength: 1
+      maxLength: 63
+      pattern: "^[a-z0-9][a-z0-9_-]{0,62}$"
+    ZoneCertFileName:
+      description: Downloadable certificate artifact filename.
+      type: string
+      enum: [privkey.pem, pubkey.pem, cert.pem, chain.pem, fullchain.pem, SHA256SUMS]
+    ZoneCertScope:
+      type: string
+      enum: [zone, record]
+    ZoneCertMode:
+      type: string
+      enum: [acme, manual]
+    ZoneCertStatus:
+      type: string
+      enum: [disabled, waiting_delegation, issuing, active, renewing, error, caa_blocked, paused_record_deleted]
+    ManagedKeyVersionStatus:
+      type: string
+      enum: [staged, active, retired, compromised]
+    PqcKeyFormat:
+      type: string
+      enum: [seed, expanded, both]
+    ManagedKeyExportFormat:
+      type: string
+      enum: [pkcs8_pem, pkcs8_encrypted_pem]
+    RevocationReason:
+      type: string
+      enum: [unspecified, keyCompromise, affiliationChanged, superseded, cessationOfOperation]
+    Sha256Hex:
+      type: string
+      minLength: 64
+      maxLength: 64
+      pattern: "^[0-9a-f]{64}$"
+    ZoneCertHashes:
+      description: SHA-256 hex digests of the five PEM artifacts and the canonical `SHA256SUMS` bundle manifest.
+      type: object
+      properties:
+        private_key_sha256: { $ref: "#/components/schemas/Sha256Hex" }
+        public_key_sha256: { $ref: "#/components/schemas/Sha256Hex" }
+        certificate_sha256: { $ref: "#/components/schemas/Sha256Hex" }
+        intermediate_sha256: { $ref: "#/components/schemas/Sha256Hex" }
+        fullchain_sha256: { $ref: "#/components/schemas/Sha256Hex" }
+        bundle_sha256: { $ref: "#/components/schemas/Sha256Hex" }
+    ZoneCertAriWindow:
+      description: ACME Renewal Information (RFC 9773) suggested renewal window.
+      type: object
+      required: [start, end]
+      properties:
+        start: { $ref: "#/components/schemas/Instant" }
+        end: { $ref: "#/components/schemas/Instant" }
+        explanation_url:
+          type: string
+          maxLength: 1024
+          x-free-text: true
+        selected_at:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        cert_id:
+          type: string
+          maxLength: 256
+          x-free-text: true
+        fetched_at:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        retry_after:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+    ZoneCertificate:
+      description: Public status, configuration, SANs, and SHA-256 hashes of a zone or per-record certificate (never includes private key material).
+      type: object
+      required:
+        - zone
+        - cert_id
+        - scope
+        - mode
+        - enabled
+        - dns01_enabled
+        - include_apex
+        - include_wildcard
+        - rotate_on_renew
+        - status
+        - current_version
+        - sans
+      properties:
+        zone: { $ref: "#/components/schemas/DnsName" }
+        cert_id: { $ref: "#/components/schemas/ZoneCertId" }
+        scope: { $ref: "#/components/schemas/ZoneCertScope" }
+        record_name:
+          type: [string, "null"]
+          maxLength: 255
+          x-free-text: true
+        mode: { $ref: "#/components/schemas/ZoneCertMode" }
+        enabled: { type: boolean }
+        dns01_enabled: { type: boolean }
+        profile:
+          type: [string, "null"]
+          maxLength: 63
+          x-free-text: true
+        acme_profile:
+          type: [string, "null"]
+          maxLength: 128
+          x-free-text: true
+        include_apex: { type: boolean }
+        include_wildcard: { type: boolean }
+        extra_sans:
+          type: array
+          maxItems: 100
+          items: { type: string, maxLength: 255, x-free-text: true }
+        key_id:
+          type: [string, "null"]
+          maxLength: 63
+          x-free-text: true
+        key_is_global: { type: boolean }
+        key_version: { $ref: "#/components/schemas/Count" }
+        key_algorithm:
+          type: [string, "null"]
+          maxLength: 64
+          x-free-text: true
+        rotate_on_renew: { type: boolean }
+        status: { $ref: "#/components/schemas/ZoneCertStatus" }
+        current_version: { $ref: "#/components/schemas/Count" }
+        sans:
+          type: array
+          maxItems: 100
+          items: { type: string, maxLength: 255, x-free-text: true }
+        issuer:
+          type: [string, "null"]
+          maxLength: 1024
+          x-free-text: true
+        serial:
+          type: [string, "null"]
+          maxLength: 128
+          x-free-text: true
+        not_before:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        not_after:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        hashes:
+          oneOf: [{ $ref: "#/components/schemas/ZoneCertHashes" }, { type: "null" }]
+        etag:
+          type: [string, "null"]
+          maxLength: 66
+          x-free-text: true
+        last_error:
+          type: [string, "null"]
+          maxLength: 2000
+          x-free-text: true
+        last_error_code:
+          type: [string, "null"]
+          maxLength: 64
+          x-free-text: true
+        failure_count: { $ref: "#/components/schemas/Count" }
+        last_attempt_at:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        next_attempt_at:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        ari_window:
+          oneOf: [{ $ref: "#/components/schemas/ZoneCertAriWindow" }, { type: "null" }]
+        created_at:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        updated_at:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        version:
+          oneOf: [{ $ref: "#/components/schemas/Version" }, { type: "null" }]
+    ZoneCertificatePage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          maxItems: 100000
+          items: { $ref: "#/components/schemas/ZoneCertificate" }
+        next_cursor: { $ref: "#/components/schemas/NextCursor" }
+        total_count: { $ref: "#/components/schemas/Count" }
+        page: { type: integer, minimum: 1, maximum: 1000000 }
+        per_page: { type: integer, minimum: 0, maximum: 100000 }
+        total_pages: { type: integer, minimum: 0, maximum: 1000000 }
+        truncated: { type: boolean }
+    ZoneCertificateBundle:
+      description: Atomically bound PEM artifacts, private key, hashes, `SHA256SUMS`, and `ETag` for one certificate version.
+      type: object
+      required:
+        - zone
+        - cert_id
+        - cert_version
+        - mode
+        - key_id
+        - key_version
+        - key_algorithm
+        - sans
+        - issuer
+        - serial
+        - private_key
+        - public_key
+        - certificate
+        - intermediate
+        - fullchain
+        - hashes
+        - sha256sums
+        - etag
+      properties:
+        zone: { $ref: "#/components/schemas/DnsName" }
+        cert_id: { $ref: "#/components/schemas/ZoneCertId" }
+        cert_version: { $ref: "#/components/schemas/Count" }
+        mode: { $ref: "#/components/schemas/ZoneCertMode" }
+        key_id: { $ref: "#/components/schemas/ManagedKeyId" }
+        key_version: { $ref: "#/components/schemas/Count" }
+        key_algorithm:
+          type: string
+          maxLength: 64
+          x-free-text: true
+        sans:
+          type: array
+          maxItems: 100
+          items: { type: string, maxLength: 255, x-free-text: true }
+        issuer:
+          type: string
+          maxLength: 1024
+          x-free-text: true
+        serial:
+          type: string
+          maxLength: 128
+          x-free-text: true
+        not_before:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        not_after:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        private_key:
+          type: string
+          maxLength: 262144
+          x-free-text: true
+          x-secret: true
+        public_key:
+          type: string
+          maxLength: 131072
+          x-free-text: true
+        certificate:
+          type: string
+          maxLength: 262144
+          x-free-text: true
+        intermediate:
+          type: string
+          maxLength: 524288
+          x-free-text: true
+        fullchain:
+          type: string
+          maxLength: 524288
+          x-free-text: true
+        hashes: { $ref: "#/components/schemas/ZoneCertHashes" }
+        sha256sums:
+          type: string
+          maxLength: 2048
+          x-free-text: true
+        etag:
+          type: string
+          maxLength: 66
+          x-free-text: true
+    ZoneCertificateVersionSummary:
+      description: Historical or active certificate version metadata without PEM bodies.
+      type: object
+      required:
+        - zone
+        - cert_id
+        - version
+        - mode
+        - key_id
+        - key_version
+        - key_algorithm
+        - sans
+        - issuer
+        - serial
+        - hashes
+        - etag
+      properties:
+        zone: { $ref: "#/components/schemas/DnsName" }
+        cert_id: { $ref: "#/components/schemas/ZoneCertId" }
+        version: { $ref: "#/components/schemas/Count" }
+        mode: { $ref: "#/components/schemas/ZoneCertMode" }
+        profile:
+          type: [string, "null"]
+          maxLength: 63
+          x-free-text: true
+        acme_profile:
+          type: [string, "null"]
+          maxLength: 128
+          x-free-text: true
+        key_id: { $ref: "#/components/schemas/ManagedKeyId" }
+        key_is_global: { type: boolean }
+        key_version: { $ref: "#/components/schemas/Count" }
+        key_algorithm:
+          type: string
+          maxLength: 64
+          x-free-text: true
+        sans:
+          type: array
+          maxItems: 100
+          items: { type: string, maxLength: 255, x-free-text: true }
+        issuer:
+          type: string
+          maxLength: 1024
+          x-free-text: true
+        serial:
+          type: string
+          maxLength: 128
+          x-free-text: true
+        not_before:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        not_after:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        issued_at:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        replaced_at:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        revoked_at:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        revocation_reason:
+          type: [string, "null"]
+          maxLength: 64
+          x-free-text: true
+        hashes: { $ref: "#/components/schemas/ZoneCertHashes" }
+        etag:
+          type: string
+          maxLength: 66
+          x-free-text: true
+    ZoneCertificateHistoryPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          maxItems: 100000
+          items: { $ref: "#/components/schemas/ZoneCertificateVersionSummary" }
+        next_cursor: { $ref: "#/components/schemas/NextCursor" }
+        total_count: { $ref: "#/components/schemas/Count" }
+        page: { type: integer, minimum: 1, maximum: 1000000 }
+        per_page: { type: integer, minimum: 0, maximum: 100000 }
+        total_pages: { type: integer, minimum: 0, maximum: 1000000 }
+        truncated: { type: boolean }
+    ZoneCertificateVersionDetail:
+      description: Full PEM artifacts of one historical or active certificate version (private key included only when `include_private=true` and authorized).
+      type: object
+      required:
+        - zone
+        - cert_id
+        - version
+        - mode
+        - key_id
+        - key_version
+        - key_algorithm
+        - sans
+        - issuer
+        - serial
+        - public_key
+        - certificate
+        - intermediate
+        - fullchain
+        - hashes
+        - sha256sums
+        - etag
+      properties:
+        zone: { $ref: "#/components/schemas/DnsName" }
+        cert_id: { $ref: "#/components/schemas/ZoneCertId" }
+        version: { $ref: "#/components/schemas/Count" }
+        mode: { $ref: "#/components/schemas/ZoneCertMode" }
+        profile:
+          type: [string, "null"]
+          maxLength: 63
+          x-free-text: true
+        acme_profile:
+          type: [string, "null"]
+          maxLength: 128
+          x-free-text: true
+        key_id: { $ref: "#/components/schemas/ManagedKeyId" }
+        key_is_global: { type: boolean }
+        key_version: { $ref: "#/components/schemas/Count" }
+        key_algorithm:
+          type: string
+          maxLength: 64
+          x-free-text: true
+        sans:
+          type: array
+          maxItems: 100
+          items: { type: string, maxLength: 255, x-free-text: true }
+        issuer:
+          type: string
+          maxLength: 1024
+          x-free-text: true
+        serial:
+          type: string
+          maxLength: 128
+          x-free-text: true
+        not_before:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        not_after:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        issued_at:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        replaced_at:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        revoked_at:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        revocation_reason:
+          type: [string, "null"]
+          maxLength: 64
+          x-free-text: true
+        private_key:
+          type: [string, "null"]
+          maxLength: 262144
+          x-free-text: true
+          x-secret: true
+        public_key:
+          type: string
+          maxLength: 131072
+          x-free-text: true
+        certificate:
+          type: string
+          maxLength: 262144
+          x-free-text: true
+        intermediate:
+          type: string
+          maxLength: 524288
+          x-free-text: true
+        fullchain:
+          type: string
+          maxLength: 524288
+          x-free-text: true
+        hashes: { $ref: "#/components/schemas/ZoneCertHashes" }
+        sha256sums:
+          type: string
+          maxLength: 2048
+          x-free-text: true
+        etag:
+          type: string
+          maxLength: 66
+          x-free-text: true
+    ConfigureZoneCertRequest:
+      type: object
+      additionalProperties: false
+      required: [enabled]
+      properties:
+        enabled: { type: boolean }
+        dns01_enabled: { type: boolean }
+        profile:
+          type: [string, "null"]
+          maxLength: 63
+          x-free-text: true
+        acme_profile:
+          type: [string, "null"]
+          maxLength: 128
+          x-free-text: true
+        include_apex: { type: boolean }
+        include_wildcard: { type: boolean }
+        extra_sans:
+          type: [array, "null"]
+          maxItems: 100
+          items: { type: string, minLength: 1, maxLength: 255, x-free-text: true }
+        key_id:
+          type: [string, "null"]
+          maxLength: 63
+          x-free-text: true
+        key_is_global: { type: boolean }
+        key_algorithm:
+          type: [string, "null"]
+          maxLength: 64
+          x-free-text: true
+        rotate_on_renew: { type: boolean }
+    CreateRecordCertRequest:
+      type: object
+      additionalProperties: false
+      required: [record_name]
+      properties:
+        cert_id:
+          type: [string, "null"]
+          maxLength: 128
+          x-free-text: true
+        record_name:
+          type: string
+          minLength: 1
+          maxLength: 255
+          x-free-text: true
+        mode: { $ref: "#/components/schemas/ZoneCertMode" }
+        enabled: { type: boolean }
+        profile:
+          type: [string, "null"]
+          maxLength: 63
+          x-free-text: true
+        acme_profile:
+          type: [string, "null"]
+          maxLength: 128
+          x-free-text: true
+        extra_sans:
+          type: [array, "null"]
+          maxItems: 100
+          items: { type: string, minLength: 1, maxLength: 255, x-free-text: true }
+        key_id:
+          type: [string, "null"]
+          maxLength: 63
+          x-free-text: true
+        key_is_global: { type: boolean }
+        key_algorithm:
+          type: [string, "null"]
+          maxLength: 64
+          x-free-text: true
+        rotate_on_renew: { type: boolean }
+    RevokeZoneCertRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason: { $ref: "#/components/schemas/RevocationReason" }
+        reissue: { type: boolean, default: false }
+    UploadZoneCertRequest:
+      type: object
+      additionalProperties: false
+      required: [cert_pem]
+      properties:
+        cert_pem:
+          type: string
+          minLength: 1
+          maxLength: 524288
+          x-free-text: true
+        private_key_pem:
+          type: [string, "null"]
+          maxLength: 262144
+          x-free-text: true
+          x-secret: true
+        passphrase:
+          type: [string, "null"]
+          maxLength: 1024
+          x-free-text: true
+          x-secret: true
+        key_id:
+          type: [string, "null"]
+          maxLength: 63
+          x-free-text: true
+        key_is_global: { type: boolean }
+        record_name:
+          type: [string, "null"]
+          maxLength: 255
+          x-free-text: true
+        allow_expired: { type: boolean, default: false }
+    ManagedKey:
+      description: Public metadata of a versioned managed asymmetric/PQC key (never includes private material).
+      type: object
+      required:
+        - key_id
+        - global
+        - algorithm
+        - key_bits
+        - usage
+        - current_version
+        - rotate_on_renew
+        - bindings
+      properties:
+        zone:
+          oneOf: [{ $ref: "#/components/schemas/DnsName" }, { type: "null" }]
+        key_id: { $ref: "#/components/schemas/ManagedKeyId" }
+        global: { type: boolean }
+        algorithm:
+          type: string
+          maxLength: 64
+          x-free-text: true
+        key_bits: { type: integer, minimum: 0, maximum: 65536 }
+        usage:
+          type: string
+          maxLength: 32
+          x-free-text: true
+        description:
+          type: string
+          maxLength: 500
+          x-free-text: true
+        current_version: { $ref: "#/components/schemas/Count" }
+        rotate_on_renew: { type: boolean }
+        bindings:
+          type: array
+          maxItems: 1000
+          items: { type: string, maxLength: 128, x-free-text: true }
+        owner_record:
+          type: [string, "null"]
+          maxLength: 255
+          x-free-text: true
+        public_key_pem:
+          type: [string, "null"]
+          maxLength: 131072
+          x-free-text: true
+        public_key_sha256:
+          type: [string, "null"]
+          maxLength: 64
+          x-free-text: true
+        created_at:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        updated_at:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        last_rotated_at:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        last_rotation_reason:
+          type: [string, "null"]
+          maxLength: 128
+          x-free-text: true
+        version: { $ref: "#/components/schemas/Version" }
+    ManagedKeyVersion:
+      description: Public metadata of one numbered version of a managed key.
+      type: object
+      required:
+        - key_id
+        - version
+        - algorithm
+        - key_bits
+        - status
+        - public_key_pem
+        - public_key_sha256
+        - private_key_sha256
+        - imported
+        - private_missing
+      properties:
+        key_id: { $ref: "#/components/schemas/ManagedKeyId" }
+        version: { $ref: "#/components/schemas/Count" }
+        algorithm:
+          type: string
+          maxLength: 64
+          x-free-text: true
+        key_bits: { type: integer, minimum: 0, maximum: 65536 }
+        status: { $ref: "#/components/schemas/ManagedKeyVersionStatus" }
+        public_key_pem:
+          type: string
+          maxLength: 131072
+          x-free-text: true
+        public_key_sha256: { $ref: "#/components/schemas/Sha256Hex" }
+        private_key_sha256: { $ref: "#/components/schemas/Sha256Hex" }
+        imported: { type: boolean }
+        private_missing: { type: boolean }
+        rotation_reason:
+          type: [string, "null"]
+          maxLength: 128
+          x-free-text: true
+        created_at:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        activated_at:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        replaced_at:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        compromised_at:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+    ManagedKeyDetail:
+      description: Detailed view of a managed key including all retained versions.
+      allOf:
+        - $ref: "#/components/schemas/ManagedKey"
+        - type: object
+          required: [versions]
+          properties:
+            versions:
+              type: array
+              maxItems: 10000
+              items: { $ref: "#/components/schemas/ManagedKeyVersion" }
+    ManagedKeyPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          maxItems: 100000
+          items: { $ref: "#/components/schemas/ManagedKey" }
+        next_cursor: { $ref: "#/components/schemas/NextCursor" }
+        total_count: { $ref: "#/components/schemas/Count" }
+        page: { type: integer, minimum: 1, maximum: 1000000 }
+        per_page: { type: integer, minimum: 0, maximum: 100000 }
+        total_pages: { type: integer, minimum: 0, maximum: 1000000 }
+        truncated: { type: boolean }
+    ManagedKeyVersionPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          maxItems: 100000
+          items: { $ref: "#/components/schemas/ManagedKeyVersion" }
+        next_cursor: { $ref: "#/components/schemas/NextCursor" }
+        total_count: { $ref: "#/components/schemas/Count" }
+        page: { type: integer, minimum: 1, maximum: 1000000 }
+        per_page: { type: integer, minimum: 0, maximum: 100000 }
+        total_pages: { type: integer, minimum: 0, maximum: 1000000 }
+        truncated: { type: boolean }
+    CreateManagedKeyRequest:
+      description: Generate a new classical or PQC managed key, or import an existing private key when `private_key_pem` is provided.
+      type: object
+      additionalProperties: false
+      required: [key_id]
+      properties:
+        key_id: { $ref: "#/components/schemas/ManagedKeyId" }
+        algorithm:
+          type: [string, "null"]
+          maxLength: 64
+          x-free-text: true
+        private_key_pem:
+          type: [string, "null"]
+          maxLength: 262144
+          x-free-text: true
+          x-secret: true
+        passphrase:
+          type: [string, "null"]
+          maxLength: 1024
+          x-free-text: true
+          x-secret: true
+        usage:
+          type: [string, "null"]
+          maxLength: 32
+          x-free-text: true
+        description:
+          type: [string, "null"]
+          maxLength: 500
+          x-free-text: true
+        rotate_on_renew: { type: boolean }
+        owner_record:
+          type: [string, "null"]
+          maxLength: 255
+          x-free-text: true
+    UpdateManagedKeyRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        rotate_on_renew: { type: boolean }
+        algorithm:
+          type: [string, "null"]
+          maxLength: 64
+          x-free-text: true
+        description:
+          type: [string, "null"]
+          maxLength: 500
+          x-free-text: true
+    RotateManagedKeyRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        algorithm:
+          type: [string, "null"]
+          maxLength: 64
+          x-free-text: true
+        private_key_pem:
+          type: [string, "null"]
+          maxLength: 262144
+          x-free-text: true
+          x-secret: true
+        passphrase:
+          type: [string, "null"]
+          maxLength: 1024
+          x-free-text: true
+          x-secret: true
+        reason:
+          type: [string, "null"]
+          maxLength: 128
+          x-free-text: true
+        mark_previous_compromised: { type: boolean, default: false }
+    ManagedKeyExportRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        format: { $ref: "#/components/schemas/ManagedKeyExportFormat" }
+        passphrase:
+          type: [string, "null"]
+          maxLength: 1024
+          x-free-text: true
+          x-secret: true
+        pqc_format: { $ref: "#/components/schemas/PqcKeyFormat" }
+    ManagedKeyPrivateResponse:
+      type: object
+      required: [key_id, version, algorithm, format, private_key_pem, public_key_pem, public_key_sha256, private_key_sha256]
+      properties:
+        zone:
+          oneOf: [{ $ref: "#/components/schemas/DnsName" }, { type: "null" }]
+        key_id: { $ref: "#/components/schemas/ManagedKeyId" }
+        version: { $ref: "#/components/schemas/Count" }
+        algorithm:
+          type: string
+          maxLength: 64
+          x-free-text: true
+        format: { $ref: "#/components/schemas/ManagedKeyExportFormat" }
+        pqc_format:
+          type: [string, "null"]
+          maxLength: 16
+          x-free-text: true
+        private_key_pem:
+          type: string
+          maxLength: 262144
+          x-free-text: true
+          x-secret: true
+        public_key_pem:
+          type: string
+          maxLength: 131072
+          x-free-text: true
+        public_key_sha256: { $ref: "#/components/schemas/Sha256Hex" }
+        private_key_sha256: { $ref: "#/components/schemas/Sha256Hex" }
+    ManagedKeyCsrRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        common_name:
+          type: [string, "null"]
+          maxLength: 255
+          x-free-text: true
+        sans:
+          type: [array, "null"]
+          maxItems: 100
+          items: { type: string, minLength: 1, maxLength: 255, x-free-text: true }
+        email_addresses:
+          type: [array, "null"]
+          maxItems: 16
+          items: { type: string, minLength: 1, maxLength: 320, x-free-text: true }
+        version:
+          type: [integer, "null"]
+          minimum: 1
+          maximum: 1000000000
+    ManagedKeyCsrResponse:
+      type: object
+      required: [key_id, version, algorithm, csr_pem]
+      properties:
+        zone:
+          oneOf: [{ $ref: "#/components/schemas/DnsName" }, { type: "null" }]
+        key_id: { $ref: "#/components/schemas/ManagedKeyId" }
+        version: { $ref: "#/components/schemas/Count" }
+        algorithm:
+          type: string
+          maxLength: 64
+          x-free-text: true
+        csr_pem:
+          type: string
+          maxLength: 262144
+          x-free-text: true
+    AsymmetricAlgorithmInfo:
+      type: object
+      required: [algorithm, family, key_bits, can_sign, post_quantum, hybrid, rfc]
+      properties:
+        algorithm:
+          type: string
+          maxLength: 64
+          x-free-text: true
+        family:
+          type: string
+          maxLength: 32
+          x-free-text: true
+        key_bits: { type: integer, minimum: 0, maximum: 65536 }
+        can_sign: { type: boolean }
+        post_quantum: { type: boolean }
+        hybrid: { type: boolean }
+        rfc:
+          type: string
+          maxLength: 64
+          x-free-text: true
+    ZoneCertAcmeAccountInfo:
+      type: object
+      required: [profile, directory, algorithm, key_version, private_missing]
+      properties:
+        profile: { $ref: "#/components/schemas/ZoneCertProfileName" }
+        directory:
+          type: string
+          maxLength: 1024
+          x-free-text: true
+        account_url:
+          type: [string, "null"]
+          maxLength: 1024
+          x-free-text: true
+        email:
+          type: [string, "null"]
+          maxLength: 320
+          x-free-text: true
+        algorithm:
+          type: string
+          maxLength: 64
+          x-free-text: true
+        thumbprint:
+          type: [string, "null"]
+          maxLength: 128
+          x-free-text: true
+        key_version: { $ref: "#/components/schemas/Count" }
+        private_missing: { type: boolean }
+        created_at:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        updated_at:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+        key_rolled_at:
+          oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
+    ZoneCertProfileInfo:
+      type: object
+      required:
+        - name
+        - directory
+        - accept_terms
+        - challenge_type
+        - caa_identities
+        - account_key_algorithm
+        - pqc_leaf_supported
+        - auto_rotate_on_ca_reject
+        - ari_enabled
+        - eab_configured
+      properties:
+        name: { $ref: "#/components/schemas/ZoneCertProfileName" }
+        directory:
+          type: string
+          maxLength: 1024
+          x-free-text: true
+        email:
+          type: [string, "null"]
+          maxLength: 320
+          x-free-text: true
+        accept_terms: { type: boolean }
+        acme_profile:
+          type: [string, "null"]
+          maxLength: 128
+          x-free-text: true
+        preferred_chain:
+          type: [string, "null"]
+          maxLength: 256
+          x-free-text: true
+        challenge_type:
+          type: string
+          enum: [dns-01, dns-account-01, dns-persist-01]
+        caa_identities:
+          type: array
+          maxItems: 64
+          items: { type: string, maxLength: 255, x-free-text: true }
+        account_key_algorithm:
+          type: string
+          maxLength: 64
+          x-free-text: true
+        default_key_algorithm:
+          type: [string, "null"]
+          maxLength: 64
+          x-free-text: true
+        pqc_leaf_supported: { type: boolean }
+        auto_rotate_on_ca_reject: { type: boolean }
+        ari_enabled: { type: boolean }
+        eab_configured: { type: boolean }
+        account:
+          oneOf: [{ $ref: "#/components/schemas/ZoneCertAcmeAccountInfo" }, { type: "null" }]
+    ZoneCertProfilesResponse:
+      type: object
+      required: [enabled, default_enabled, default_profile, profiles, algorithms, policy]
+      properties:
+        enabled: { type: boolean }
+        default_enabled: { type: boolean }
+        default_profile: { $ref: "#/components/schemas/ZoneCertProfileName" }
+        profiles:
+          type: array
+          maxItems: 256
+          items: { $ref: "#/components/schemas/ZoneCertProfileInfo" }
+        algorithms:
+          type: array
+          maxItems: 256
+          items: { $ref: "#/components/schemas/AsymmetricAlgorithmInfo" }
+        policy: { $ref: "#/components/schemas/KeyPolicyPublic" }
+    ZoneCertInventoryPage:
+      type: object
+      required: [items, next_cursor, accounts]
+      properties:
+        items:
+          type: array
+          maxItems: 100000
+          items: { $ref: "#/components/schemas/ZoneCertificate" }
+        next_cursor: { $ref: "#/components/schemas/NextCursor" }
+        total_count: { $ref: "#/components/schemas/Count" }
+        page: { type: integer, minimum: 1, maximum: 1000000 }
+        per_page: { type: integer, minimum: 0, maximum: 100000 }
+        total_pages: { type: integer, minimum: 0, maximum: 1000000 }
+        truncated: { type: boolean }
+        accounts:
+          type: array
+          maxItems: 256
+          items: { $ref: "#/components/schemas/ZoneCertAcmeAccountInfo" }
+    RollZoneAcmeAccountKeyRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        algorithm:
+          type: [string, "null"]
+          maxLength: 64
+          x-free-text: true
+    RollZoneAcmeAccountKeyResponse:
+      type: object
+      required: [profile, thumbprint, account]
+      properties:
+        profile: { $ref: "#/components/schemas/ZoneCertProfileName" }
+        thumbprint:
+          type: string
+          maxLength: 128
+          x-free-text: true
+        account: { $ref: "#/components/schemas/ZoneCertAcmeAccountInfo" }
+    ZoneCertConflictProblem:
+      allOf:
+        - $ref: "#/components/schemas/Problem"
+        - type: object
+          properties:
+            errors:
+              type: array
+              minItems: 1
+              maxItems: 1000
+              items: { $ref: "#/components/schemas/Finding" }
+    ZoneCertVersionConflict:
+      allOf:
+        - $ref: "#/components/schemas/Problem"
+        - type: object
+          required: [current]
+          properties:
+            current:
+              oneOf: [{ $ref: "#/components/schemas/ZoneCertificate" }, { type: "null" }]
+    ManagedKeyConflictProblem:
+      allOf:
+        - $ref: "#/components/schemas/Problem"
+        - type: object
+          properties:
+            errors:
+              type: array
+              minItems: 1
+              maxItems: 1000
+              items: { $ref: "#/components/schemas/Finding" }
+    ManagedKeyVersionConflict:
+      allOf:
+        - $ref: "#/components/schemas/Problem"
+        - type: object
+          required: [current]
+          properties:
+            current:
+              oneOf: [{ $ref: "#/components/schemas/ManagedKey" }, { type: "null" }]

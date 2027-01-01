@@ -293,6 +293,33 @@ session reauthentication:
   `tls_not_configured` (`409`), `acme_not_configured` (`409`), and `no_pending_csr` (`409`). All key mutations and
   exports record a `security` audit event and never log private key material, passphrases, or secrets.
 
+### Zone certificates and managed asymmetric / PQC keys (F23)
+
+See [Zone certificates and PQC managed keys](zone-certificates.md) for architecture, algorithm suite, and CLI pull
+workflows. The OpenAPI contract (`163` operations, `64` problem codes) exposes:
+
+- **Primary zone certificate shortcut (`/zones/{zone}/certificate*`):**
+  - `GET /zones/{zone}/certificate` (metadata, status, SANs, SHA-256 hashes, ARI window, ETag; supports `If-None-Match` -> `304`)
+  - `GET /zones/{zone}/certificate/bundle` (complete JSON bundle with `private_key`, `public_key`, `certificate`, `intermediate`, `fullchain`, `sha256sums`, `hashes`, `etag`; `If-None-Match` -> `304`; `Cache-Control: no-store`, `Pragma: no-cache`; optional `?pqc_format=seed|expanded|both`, `?encrypted=true` + `X-UDNS-Export-Passphrase`)
+  - `GET /zones/{zone}/certificate/files/{file}` (raw artifact download for `privkey.pem`, `pubkey.pem`, `cert.pem`, `chain.pem`, `fullchain.pem`, `SHA256SUMS`; `If-None-Match` -> `304`)
+  - `PUT /zones/{zone}/certificate/config`, `POST /zones/{zone}/certificate/renew`, `POST /zones/{zone}/certificate/revoke`, `PUT /zones/{zone}/certificate/upload`, `DELETE /zones/{zone}/certificate` (`?keep_history=true|false`), `GET /zones/{zone}/certificate/history`, and `GET /zones/{zone}/certificate/history/{version}` (`?include_private=true`)
+- **Multi-certificate collection & per-record self-service (`/zones/{zone}/certificates*`):**
+  - `GET /zones/{zone}/certificates`, `POST /zones/{zone}/certificates` (create `scope: "record"` certificate), and all per-ID equivalents under `/zones/{zone}/certificates/{cert}*` (`GET`, `PUT`, `DELETE`, `/bundle`, `/files/{file}`, `/renew`, `/revoke`, `/upload`, `/history`, `/history/{version}`).
+  - `POST /zones` accepts optional `auto_certificate: boolean`; `GET /zones` and `GET /zones/{zone}` report `dns01_enabled` and `certificate_status`.
+  - RRset writes (`PUT /zones/{zone}/rrsets/{name}/{type}`, `POST /zones/{zone}/batches`) accept `auto_certificate`, `certificate_key_id`, `certificate_profile`, and `certificate_extra_sans` in the `@default` view.
+- **Managed asymmetric / PQC key vault (`/zones/{zone}/keys*` and `/keys/managed*`):**
+  - `GET/POST /zones/{zone}/keys`, `GET/PUT/DELETE /zones/{zone}/keys/{key}`, `POST /zones/{zone}/keys/{key}/rotate`, `GET /zones/{zone}/keys/{key}/versions`, `GET /zones/{zone}/keys/{key}/versions/{version}/private`, `POST /zones/{zone}/keys/{key}/versions/{version}/export`, and `POST /zones/{zone}/keys/{key}/csr`.
+  - Global administrator equivalents under `/keys/managed` and `/keys/managed/{key}*`.
+- **Global inventory, ACME profiles & shared account rollover:**
+  - `GET /keys/zone-certificates` (global scope-filtered inventory + shared ACME account status)
+  - `GET /keys/zone-certificates/profiles` (configured ACME profiles without EAB secrets, supported asymmetric/PQC algorithm table, and non-secret key download policy)
+  - `POST /keys/zone-certificates/accounts/{profile}/roll-key` (Global Administrator RFC 8555 `keyChange`)
+- **Configurable key policy & extended RBAC/quotas:**
+  - `GET /me` and `GET /keys` expose non-secret `policy` (`require_reauth_for_download`, `require_encrypted_export`, `zone_certificates_enabled`, `zone_certificates_default_enabled`, `allow_rsa16384_generate`).
+  - Default private key export format for DNSSEC, TLS, zone certificates, and managed keys is plaintext `pkcs8_pem` unless `keys.require_encrypted_export: true` is configured; reauthentication is enforced only when `keys.require_reauth_for_download: true`.
+  - Scoped permissions support `manage_certificates` and `download_certificates`; tenants support `quotas.max_zone_certificates`; API tokens support `download_zone_certificates` and `certificates` allowlists.
+  - Added 7 problem codes: `zone_certificate_ineligible` (`409`), `zone_certificate_disabled` (`409`), `key_in_use` (`409`), `caa_blocked` (`409`), `delegation_not_ready` (`409`), `cluster_quorum_not_met` (`409`), and `acme_operation_not_supported` (`409`).
+
 ### Servers
 
 `GET /servers` lists the servers registered in the group in the order of their names (administrator, session or non-ACME

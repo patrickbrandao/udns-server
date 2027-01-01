@@ -70,6 +70,8 @@ type failingStore struct {
 	onPreview     func()
 }
 
+func (s *failingStore) UnwrapStore() *store.Store { return s.Store }
+
 func (s *failingStore) setErrors(read, commit error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

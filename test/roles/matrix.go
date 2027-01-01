@@ -23,7 +23,7 @@ import (
 )
 
 // pendingOperations lists future-phase OpenAPI operations not yet implemented.
-// All 118 operations of openapi.yaml are now active in activeOperations.
+// All 163 operations of openapi.yaml are now active in activeOperations.
 var pendingOperations = map[string]string{}
 
 // loadContractYAML reads openapi.yaml directly and parses it with internal/api/contract.
@@ -2222,6 +2222,416 @@ var activeOperations = map[string]opBuilder{
 	"searchRecords": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
 		return callSpec{path: "/search/records?q=example"}, nil
 	},
+
+	// F23 Zone certificates (primary shortcut + collection + per-record).
+	"getZoneCertificate": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureZoneCertUploaded(ctx, "example.com"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/certificate"}, nil
+	},
+	"deleteZoneCertificate": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
+		if err := r.ensureZoneCertUploaded(ctx, "example.com"); err != nil {
+			return callSpec{}, err
+		}
+		if who.ca.Role == contract.Administrator && !who.ca.TemporaryPassword &&
+			who.ca.Credential != contract.NoCredential && who.ca.Credential != contract.AcmeTokenCredential {
+			z := fmt.Sprintf("delcert-%d.example", n)
+			if _, err := r.createZone(ctx, z); err != nil {
+				return callSpec{}, err
+			}
+			if err := r.ensureZoneCertUploaded(ctx, z); err != nil {
+				return callSpec{}, err
+			}
+			return callSpec{path: "/zones/" + z + "/certificate"}, nil
+		}
+		return callSpec{path: "/zones/example.com/certificate"}, nil
+	},
+	"getZoneCertificateBundle": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureZoneCertUploaded(ctx, "example.com"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/certificate/bundle"}, nil
+	},
+	"getZoneCertificateFile": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureZoneCertUploaded(ctx, "example.com"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/certificate/files/cert.pem"}, nil
+	},
+	"configureZoneCertificate": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureZoneCertUploaded(ctx, "example.com"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{
+			path: "/zones/example.com/certificate/config",
+			body: map[string]any{"enabled": false, "dns01_enabled": false, "include_apex": true, "include_wildcard": true},
+		}, nil
+	},
+	"renewZoneCertificate": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureZoneCertUploaded(ctx, "example.com"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/certificate/renew"}, nil
+	},
+	"revokeZoneCertificate": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureZoneCertUploaded(ctx, "example.com"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/certificate/revoke", body: map[string]any{"reason": "superseded", "reissue": false}}, nil
+	},
+	"uploadZoneCertificate": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		certPEM, keyPEM, err := generateTestSelfSignedCert([]string{"example.com", "*.example.com"})
+		if err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{
+			path: "/zones/example.com/certificate/upload",
+			body: map[string]any{"cert_pem": certPEM, "private_key_pem": keyPEM},
+		}, nil
+	},
+	"listZoneCertificateHistory": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureZoneCertUploaded(ctx, "example.com"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/certificate/history"}, nil
+	},
+	"getZoneCertificateVersion": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureZoneCertUploaded(ctx, "example.com"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/certificate/history/1"}, nil
+	},
+	"listZoneCertificates": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureZoneCertUploaded(ctx, "example.com"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/certificates"}, nil
+	},
+	"createRecordCertificate": func(_ context.Context, _ *runner, _ *actor, n int) (callSpec, error) {
+		return callSpec{
+			path: "/zones/example.com/certificates",
+			body: map[string]any{"record_name": fmt.Sprintf("rec%d.example.com", n), "mode": "manual", "enabled": false},
+		}, nil
+	},
+	"getZoneCertificateById": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureRecordCertUploaded(ctx, "example.com", "mail.example.com"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/certificates/mail.example.com"}, nil
+	},
+	"updateZoneCertificateById": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureRecordCertUploaded(ctx, "example.com", "mail.example.com"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{
+			path: "/zones/example.com/certificates/mail.example.com",
+			body: map[string]any{"enabled": false},
+		}, nil
+	},
+	"deleteZoneCertificateById": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
+		if err := r.ensureRecordCertUploaded(ctx, "example.com", "mail.example.com"); err != nil {
+			return callSpec{}, err
+		}
+		cid := "mail.example.com"
+		if who.ca.Role == contract.Administrator && !who.ca.TemporaryPassword &&
+			who.ca.Credential != contract.NoCredential && who.ca.Credential != contract.AcmeTokenCredential {
+			cid = fmt.Sprintf("delrec%d.example.com", n)
+			res, err := r.adminCall(ctx, http.MethodPost, "/zones/example.com/certificates",
+				map[string]any{"record_name": cid, "mode": "manual", "enabled": false}, "", nil)
+			if err != nil || (res.status != http.StatusCreated && res.status != http.StatusOK) {
+				return callSpec{}, fmt.Errorf("create temp record cert %s: err=%w status=%d body=%s", cid, err, res.status, res.body)
+			}
+		}
+		return callSpec{path: "/zones/example.com/certificates/" + cid}, nil
+	},
+	"getZoneCertificateBundleById": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureRecordCertUploaded(ctx, "example.com", "mail.example.com"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/certificates/mail.example.com/bundle"}, nil
+	},
+	"getZoneCertificateFileById": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureRecordCertUploaded(ctx, "example.com", "mail.example.com"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/certificates/mail.example.com/files/cert.pem"}, nil
+	},
+	"renewZoneCertificateById": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureRecordCertUploaded(ctx, "example.com", "mail.example.com"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/certificates/mail.example.com/renew"}, nil
+	},
+	"revokeZoneCertificateById": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureRecordCertUploaded(ctx, "example.com", "mail.example.com"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/certificates/mail.example.com/revoke", body: map[string]any{"reason": "superseded", "reissue": false}}, nil
+	},
+	"uploadZoneCertificateById": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureRecordCertUploaded(ctx, "example.com", "mail.example.com"); err != nil {
+			return callSpec{}, err
+		}
+		certPEM, keyPEM, err := generateTestSelfSignedCert([]string{"mail.example.com"})
+		if err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{
+			path: "/zones/example.com/certificates/mail.example.com/upload",
+			body: map[string]any{"cert_pem": certPEM, "private_key_pem": keyPEM},
+		}, nil
+	},
+	"listZoneCertificateHistoryById": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureRecordCertUploaded(ctx, "example.com", "mail.example.com"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/certificates/mail.example.com/history"}, nil
+	},
+	"getZoneCertificateVersionById": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureRecordCertUploaded(ctx, "example.com", "mail.example.com"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/certificates/mail.example.com/history/1"}, nil
+	},
+
+	// F23 Zone managed asymmetric/PQC keys.
+	"listZoneManagedKeys": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureManagedKey(ctx, "/zones/example.com/keys", "shared-key"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/keys"}, nil
+	},
+	"createZoneManagedKey": func(_ context.Context, _ *runner, _ *actor, n int) (callSpec, error) {
+		return callSpec{
+			path: "/zones/example.com/keys",
+			body: map[string]any{"key_id": fmt.Sprintf("zk-%d", n), "algorithm": "ecdsa-p256"},
+		}, nil
+	},
+	"getZoneManagedKey": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureManagedKey(ctx, "/zones/example.com/keys", "shared-key"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/keys/shared-key"}, nil
+	},
+	"updateZoneManagedKey": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureManagedKey(ctx, "/zones/example.com/keys", "shared-key"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/keys/shared-key", body: map[string]any{"rotate_on_renew": false}}, nil
+	},
+	"deleteZoneManagedKey": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
+		if err := r.ensureManagedKey(ctx, "/zones/example.com/keys", "shared-key"); err != nil {
+			return callSpec{}, err
+		}
+		kid := "shared-key"
+		if who.ca.Role == contract.Administrator && !who.ca.TemporaryPassword &&
+			who.ca.Credential != contract.NoCredential && who.ca.Credential != contract.AcmeTokenCredential {
+			kid = fmt.Sprintf("delzk-%d", n)
+			if err := r.ensureManagedKey(ctx, "/zones/example.com/keys", kid); err != nil {
+				return callSpec{}, err
+			}
+		}
+		return callSpec{path: "/zones/example.com/keys/" + kid}, nil
+	},
+	"rotateZoneManagedKey": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureManagedKey(ctx, "/zones/example.com/keys", "shared-key"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/keys/shared-key/rotate", body: map[string]any{"reason": "matrix"}}, nil
+	},
+	"listZoneManagedKeyVersions": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureManagedKey(ctx, "/zones/example.com/keys", "shared-key"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/keys/shared-key/versions"}, nil
+	},
+	"getZoneManagedKeyPrivate": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureManagedKey(ctx, "/zones/example.com/keys", "shared-key"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/keys/shared-key/versions/latest/private"}, nil
+	},
+	"exportZoneManagedKey": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureManagedKey(ctx, "/zones/example.com/keys", "shared-key"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/keys/shared-key/versions/latest/export", body: map[string]any{"format": "pkcs8_pem"}}, nil
+	},
+	"generateZoneManagedKeyCsr": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureManagedKey(ctx, "/zones/example.com/keys", "shared-key"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/keys/shared-key/csr", body: map[string]any{"common_name": "example.com"}}, nil
+	},
+
+	// F23 Global inventory, ACME profiles, and global managed keys.
+	"listAllZoneCertificates": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/keys/zone-certificates"}, nil
+	},
+	"listZoneCertProfiles": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/keys/zone-certificates/profiles"}, nil
+	},
+	"rollZoneAcmeAccountKey": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/keys/zone-certificates/accounts/letsencrypt/roll-key", body: map[string]any{"algorithm": "ecdsa-p384"}}, nil
+	},
+	"listAllManagedKeys": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/keys/managed"}, nil
+	},
+	"createGlobalManagedKey": func(_ context.Context, _ *runner, _ *actor, n int) (callSpec, error) {
+		return callSpec{
+			path: "/keys/managed",
+			body: map[string]any{"key_id": fmt.Sprintf("gk-%d", n), "algorithm": "ecdsa-p256"},
+		}, nil
+	},
+	"getGlobalManagedKey": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureManagedKey(ctx, "/keys/managed", "shared-global"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/keys/managed/shared-global"}, nil
+	},
+	"updateGlobalManagedKey": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureManagedKey(ctx, "/keys/managed", "shared-global"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/keys/managed/shared-global", body: map[string]any{"rotate_on_renew": false}}, nil
+	},
+	"deleteGlobalManagedKey": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
+		if err := r.ensureManagedKey(ctx, "/keys/managed", "shared-global"); err != nil {
+			return callSpec{}, err
+		}
+		kid := "shared-global"
+		if who.ca.Role == contract.Administrator && !who.ca.TemporaryPassword &&
+			who.ca.Credential != contract.NoCredential && who.ca.Credential != contract.AcmeTokenCredential {
+			kid = fmt.Sprintf("delgk-%d", n)
+			if err := r.ensureManagedKey(ctx, "/keys/managed", kid); err != nil {
+				return callSpec{}, err
+			}
+		}
+		return callSpec{path: "/keys/managed/" + kid}, nil
+	},
+	"rotateGlobalManagedKey": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureManagedKey(ctx, "/keys/managed", "shared-global"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/keys/managed/shared-global/rotate", body: map[string]any{"reason": "matrix"}}, nil
+	},
+	"listGlobalManagedKeyVersions": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureManagedKey(ctx, "/keys/managed", "shared-global"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/keys/managed/shared-global/versions"}, nil
+	},
+	"getGlobalManagedKeyPrivate": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureManagedKey(ctx, "/keys/managed", "shared-global"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/keys/managed/shared-global/versions/latest/private"}, nil
+	},
+	"exportGlobalManagedKey": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureManagedKey(ctx, "/keys/managed", "shared-global"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/keys/managed/shared-global/versions/latest/export", body: map[string]any{"format": "pkcs8_pem"}}, nil
+	},
+	"generateGlobalManagedKeyCsr": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
+		if err := r.ensureManagedKey(ctx, "/keys/managed", "shared-global"); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/keys/managed/shared-global/csr", body: map[string]any{"common_name": "global.example.com"}}, nil
+	},
+}
+
+func generateTestSelfSignedCert(sans []string) (certPEM, keyPEM string, err error) {
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return "", "", err
+	}
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(now.UnixNano()),
+		Subject:               pkix.Name{CommonName: sans[0]},
+		DNSNames:              sans,
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+	if err != nil {
+		return "", "", err
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(k)
+	if err != nil {
+		return "", "", err
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
+		string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})), nil
+}
+
+func (r *runner) ensureZoneCertUploaded(ctx context.Context, zone string) error {
+	getRes, err := r.adminCall(ctx, http.MethodGet, "/zones/"+zone+"/certificate", nil, "", nil)
+	if err != nil {
+		return err
+	}
+	if getRes.status == http.StatusOK {
+		if m, merr := decodeMap(getRes.body); merr == nil {
+			if cv, ok := m["current_version"].(float64); ok && cv > 0 {
+				return nil
+			}
+		}
+	}
+	certPEM, keyPEM, err := generateTestSelfSignedCert([]string{zone, "*." + zone})
+	if err != nil {
+		return err
+	}
+	upRes, err := r.adminCall(ctx, http.MethodPut, "/zones/"+zone+"/certificate/upload",
+		map[string]any{"cert_pem": certPEM, "private_key_pem": keyPEM}, "", nil)
+	if err != nil || upRes.status != http.StatusOK {
+		return fmt.Errorf("upload default zone cert for %s: err=%w status=%d body=%s", zone, err, upRes.status, upRes.body)
+	}
+	return nil
+}
+
+func (r *runner) ensureRecordCertUploaded(ctx context.Context, zone, certID string) error {
+	getRes, err := r.adminCall(ctx, http.MethodGet, "/zones/"+zone+"/certificates/"+certID, nil, "", nil)
+	if err == nil && getRes.status == http.StatusOK {
+		if m, merr := decodeMap(getRes.body); merr == nil {
+			if cv, ok := m["current_version"].(float64); ok && cv > 0 {
+				return nil
+			}
+		}
+	} else {
+		crRes, cerr := r.adminCall(ctx, http.MethodPost, "/zones/"+zone+"/certificates",
+			map[string]any{"record_name": certID, "mode": "manual", "enabled": false}, "", nil)
+		if cerr != nil || (crRes.status != http.StatusCreated && crRes.status != http.StatusOK) {
+			return fmt.Errorf("create record cert %s: err=%w status=%d body=%s", certID, cerr, crRes.status, crRes.body)
+		}
+	}
+	certPEM, keyPEM, err := generateTestSelfSignedCert([]string{certID})
+	if err != nil {
+		return err
+	}
+	upRes, err := r.adminCall(ctx, http.MethodPut, "/zones/"+zone+"/certificates/"+certID+"/upload",
+		map[string]any{"cert_pem": certPEM, "private_key_pem": keyPEM}, "", nil)
+	if err != nil || upRes.status != http.StatusOK {
+		return fmt.Errorf("upload record cert %s: err=%w status=%d body=%s", certID, err, upRes.status, upRes.body)
+	}
+	return nil
+}
+
+func (r *runner) ensureManagedKey(ctx context.Context, basePath, keyID string) error {
+	getRes, err := r.adminCall(ctx, http.MethodGet, basePath+"/"+keyID, nil, "", nil)
+	if err == nil && getRes.status == http.StatusOK {
+		return nil
+	}
+	crRes, cerr := r.adminCall(ctx, http.MethodPost, basePath,
+		map[string]any{"key_id": keyID, "algorithm": "ecdsa-p256"}, "", nil)
+	if cerr != nil || (crRes.status != http.StatusCreated && crRes.status != http.StatusOK) {
+		return fmt.Errorf("create managed key %s at %s: err=%w status=%d body=%s", keyID, basePath, cerr, crRes.status, crRes.body)
+	}
+	return nil
 }
 
 // runMatrix executes every active F2 operation from openapi.yaml against every actor over the real
@@ -2316,9 +2726,13 @@ func (r *runner) runMatrix(ctx context.Context) error {
 					op.ID == "cancelTlsCsr" || op.ID == "exportTlsKey") &&
 					res.status == http.StatusConflict && res.problem.Code == "tls_not_configured"
 				// On servers without ACME enabled (the default in both in-process and Docker matrix tests),
-				// ACME operations answer 409 acme_not_configured after authorization succeeds.
-				acmeNotConfigured := (op.ID == "renewAcmeCertificate" || op.ID == "rollAcmeAccountKey") &&
-					res.status == http.StatusConflict && res.problem.Code == "acme_not_configured"
+				// ACME operations answer 409 acme_not_configured or zone_certificate_disabled after authorization succeeds.
+				acmeNotConfigured := (op.ID == "renewAcmeCertificate" || op.ID == "rollAcmeAccountKey" ||
+					op.ID == "renewZoneCertificate" || op.ID == "renewZoneCertificateById" ||
+					op.ID == "revokeZoneCertificate" || op.ID == "revokeZoneCertificateById" ||
+					op.ID == "rollZoneAcmeAccountKey") &&
+					res.status == http.StatusConflict &&
+					(res.problem.Code == "acme_not_configured" || res.problem.Code == "zone_certificate_disabled")
 				if !standaloneNoPeer && !queryLogUnavailable && !tlsNotConfigured && !acmeNotConfigured {
 					return fmt.Errorf("%s (%s %s) as %s: allowed operation got status %d code %q\nbody: %s",
 						op.ID, op.Method, op.Path, who.name, res.status, res.problem.Code, res.body)

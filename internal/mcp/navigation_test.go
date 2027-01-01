@@ -65,19 +65,19 @@ func TestF22MCPToolCatalogCountsAndPaginationAllMode(t *testing.T) {
 		},
 	})
 
-	// 1. Verify exact tool counts across all 3 mcp.key_management modes: disabled=35, lifecycle=48, full=51.
+	// 1. Verify exact tool counts across all 3 mcp.key_management modes: disabled=57, lifecycle=70, full=73.
 	x.KeyManagement = config.MCPKeyManagementDisabled
-	if got := len(x.listTools(adminTok)); got != 35 {
-		t.Fatalf("disabled mode tool count = %d, want 35", got)
+	if got := len(x.listTools(adminTok)); got != 57 {
+		t.Fatalf("disabled mode tool count = %d, want 57", got)
 	}
 	x.KeyManagement = config.MCPKeyManagementLifecycle
-	if got := len(x.listTools(adminTok)); got != 48 {
-		t.Fatalf("lifecycle mode tool count = %d, want 48", got)
+	if got := len(x.listTools(adminTok)); got != 70 {
+		t.Fatalf("lifecycle mode tool count = %d, want 70", got)
 	}
 	x.KeyManagement = config.MCPKeyManagementFull
 	listed := toolNames(x.listTools(adminTok))
-	if len(listed) != 51 {
-		t.Fatalf("full mode tool count = %d, want 51", len(listed))
+	if len(listed) != 73 {
+		t.Fatalf("full mode tool count = %d, want 73", len(listed))
 	}
 	for _, name := range []string{"get_domain_tree", "search_records"} {
 		if !slices.Contains(listed, name) {

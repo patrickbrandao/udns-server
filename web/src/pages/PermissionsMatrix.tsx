@@ -721,7 +721,7 @@ function ZonePermissionEditor({
                 key={cap.key}
                 label={cap.label}
                 hint={cap.hint}
-                checked={canHaveCaps && caps[cap.key]}
+                checked={canHaveCaps && Boolean(caps[cap.key])}
                 onChange={(checked) => {
                   setCaps((prev) => ({ ...prev, [cap.key]: checked }));
                 }}

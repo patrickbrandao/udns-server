@@ -21,52 +21,59 @@ import (
 const memoryAdvice = "Give the server more memory, use NSEC instead of NSEC3 if the zone has it, or make the zone smaller."
 
 var statuses = map[string]int{
-	"malformed_request":       http.StatusBadRequest,
-	"invalid_cursor":          http.StatusBadRequest,
-	"authentication_required": http.StatusUnauthorized,
-	"invalid_token":           http.StatusUnauthorized,
-	"forbidden":               http.StatusForbidden,
-	"view_access_denied":      http.StatusForbidden,
-	"zone_suffix_forbidden":   http.StatusForbidden,
-	"credential_not_accepted": http.StatusForbidden,
-	"insecure_connection":     http.StatusForbidden,
-	"not_found":               http.StatusNotFound,
-	"method_not_allowed":      http.StatusMethodNotAllowed,
-	"zone_exists":             http.StatusConflict,
-	"name_in_use":             http.StatusConflict,
-	"limit_reached":           http.StatusConflict,
-	"dnssec_wrong_state":      http.StatusConflict,
-	"dnssec_waiting":          http.StatusConflict,
-	"not_enough_memory":       http.StatusConflict,
-	"secret_missing":          http.StatusConflict,
-	"zone_read_only":          http.StatusConflict,
-	"group_in_use":            http.StatusConflict,
-	"duplicate_record_group":  http.StatusConflict,
-	"quota_exceeded":          http.StatusConflict,
-	"tenant_in_use":           http.StatusConflict,
-	"key_tag_collision":       http.StatusConflict,
-	"read_only_secret_source": http.StatusConflict,
-	"tls_not_configured":      http.StatusConflict,
-	"acme_not_configured":     http.StatusConflict,
-	"no_pending_csr":          http.StatusConflict,
-	"version_conflict":        http.StatusPreconditionFailed,
-	"body_too_large":          http.StatusRequestEntityTooLarge,
-	"unsupported_media_type":  http.StatusUnsupportedMediaType,
-	"invalid_request":         http.StatusUnprocessableEntity,
-	"invalid_zone":            http.StatusUnprocessableEntity,
-	"group_apex_ns_forbidden": http.StatusUnprocessableEntity,
-	"group_merge_singleton":   http.StatusUnprocessableEntity,
-	"too_many_record_groups":  http.StatusUnprocessableEntity,
-	"invalid_regex":           http.StatusUnprocessableEntity,
-	"version_required":        http.StatusPreconditionRequired,
-	"rate_limited":            http.StatusTooManyRequests,
-	"internal_error":          http.StatusInternalServerError,
-	"result_unknown":          http.StatusInternalServerError,
-	"not_ready":               http.StatusServiceUnavailable,
-	"overloaded":              http.StatusServiceUnavailable,
-	"storage_unavailable":     http.StatusServiceUnavailable,
-	"storage_full":            http.StatusServiceUnavailable,
-	"writes_stopped":          http.StatusServiceUnavailable,
+	"malformed_request":            http.StatusBadRequest,
+	"invalid_cursor":               http.StatusBadRequest,
+	"authentication_required":      http.StatusUnauthorized,
+	"invalid_token":                http.StatusUnauthorized,
+	"forbidden":                    http.StatusForbidden,
+	"view_access_denied":           http.StatusForbidden,
+	"zone_suffix_forbidden":        http.StatusForbidden,
+	"credential_not_accepted":      http.StatusForbidden,
+	"insecure_connection":          http.StatusForbidden,
+	"not_found":                    http.StatusNotFound,
+	"method_not_allowed":           http.StatusMethodNotAllowed,
+	"zone_exists":                  http.StatusConflict,
+	"name_in_use":                  http.StatusConflict,
+	"limit_reached":                http.StatusConflict,
+	"dnssec_wrong_state":           http.StatusConflict,
+	"dnssec_waiting":               http.StatusConflict,
+	"not_enough_memory":            http.StatusConflict,
+	"secret_missing":               http.StatusConflict,
+	"zone_read_only":               http.StatusConflict,
+	"group_in_use":                 http.StatusConflict,
+	"duplicate_record_group":       http.StatusConflict,
+	"quota_exceeded":               http.StatusConflict,
+	"tenant_in_use":                http.StatusConflict,
+	"key_tag_collision":            http.StatusConflict,
+	"read_only_secret_source":      http.StatusConflict,
+	"tls_not_configured":           http.StatusConflict,
+	"acme_not_configured":          http.StatusConflict,
+	"no_pending_csr":               http.StatusConflict,
+	"zone_certificate_ineligible":  http.StatusConflict,
+	"zone_certificate_disabled":    http.StatusConflict,
+	"key_in_use":                   http.StatusConflict,
+	"caa_blocked":                  http.StatusConflict,
+	"delegation_not_ready":         http.StatusConflict,
+	"cluster_quorum_not_met":       http.StatusConflict,
+	"acme_operation_not_supported": http.StatusConflict,
+	"version_conflict":             http.StatusPreconditionFailed,
+	"body_too_large":               http.StatusRequestEntityTooLarge,
+	"unsupported_media_type":       http.StatusUnsupportedMediaType,
+	"invalid_request":              http.StatusUnprocessableEntity,
+	"invalid_zone":                 http.StatusUnprocessableEntity,
+	"group_apex_ns_forbidden":      http.StatusUnprocessableEntity,
+	"group_merge_singleton":        http.StatusUnprocessableEntity,
+	"too_many_record_groups":       http.StatusUnprocessableEntity,
+	"invalid_regex":                http.StatusUnprocessableEntity,
+	"version_required":             http.StatusPreconditionRequired,
+	"rate_limited":                 http.StatusTooManyRequests,
+	"internal_error":               http.StatusInternalServerError,
+	"result_unknown":               http.StatusInternalServerError,
+	"not_ready":                    http.StatusServiceUnavailable,
+	"overloaded":                   http.StatusServiceUnavailable,
+	"storage_unavailable":          http.StatusServiceUnavailable,
+	"storage_full":                 http.StatusServiceUnavailable,
+	"writes_stopped":               http.StatusServiceUnavailable,
 }
 
 type problem struct {
@@ -205,6 +212,21 @@ func problemOf(err error, write bool) *problem {
 		p.cause = err
 		return p
 	}
+	if errors.Is(err, cert.ErrZoneCertLimitExceeded) {
+		p := invalid("limit_reached", finding{Detail: sentence(err)})
+		p.cause = err
+		return p
+	}
+	if errors.Is(err, cert.ErrManagedKeyExists) {
+		p := invalid("name_in_use", fieldFinding("key_id", "A managed key with this key_id already exists."))
+		p.cause = err
+		return p
+	}
+	if errors.Is(err, cert.ErrZoneCertExists) {
+		p := invalid("name_in_use", fieldFinding("cert_id", "A certificate with this cert_id already exists in this zone."))
+		p.cause = err
+		return p
+	}
 	if errors.Is(err, store.ErrTooManyRecordGroups) {
 		p := invalid("too_many_record_groups", fieldFinding("record_groups", sentence(store.ErrTooManyRecordGroups)))
 		p.cause = err
@@ -244,7 +266,21 @@ func problemOf(err error, write bool) *problem {
 		{cert.ErrNoCertificate, "tls_not_configured", "No TLS certificate is configured or installed on this server."},
 		{cert.ErrACMENotConfigured, "acme_not_configured", "ACME automatic certificate management is not configured on this server."},
 		{cert.ErrNoACMEAccount, "acme_not_configured", "No ACME account is registered on this server."},
+		{cert.ErrACMEProfileNotActive, "acme_not_configured", "The configured ACME profile does not have accept_terms enabled."},
 		{cert.ErrNoPendingCSR, "no_pending_csr", "There is no pending CSR on this server."},
+		{cert.ErrZoneNotFound, "not_found", notFound().detail},
+		{cert.ErrManagedKeyNotFound, "not_found", notFound().detail},
+		{cert.ErrZoneCertNotFound, "not_found", notFound().detail},
+		{cert.ErrZoneCertVersionNotFound, "not_found", notFound().detail},
+		{cert.ErrZoneNotEligible, "zone_certificate_ineligible", "This zone is not eligible for certificates (must be an active direct primary zone)."},
+		{cert.ErrZoneCertDisabled, "zone_certificate_disabled", "This certificate is disabled or not in ACME mode."},
+		{cert.ErrManagedKeyInUse, "key_in_use", "This managed key is still referenced by a certificate or retained certificate version."},
+		{cert.ErrCAABlocked, "caa_blocked", "Local CAA records on the zone block issuance by the configured ACME profile."},
+		{cert.ErrDelegationNotReady, "delegation_not_ready", "Public DNS delegation for this zone is not ready yet."},
+		{cert.ErrNoQuorum, "cluster_quorum_not_met", "Cluster quorum is required for certificate issuance and is not currently met."},
+		{cert.ErrACMEKeyChangeNotSupported, "acme_operation_not_supported", "The configured ACME provider does not support keyChange."},
+		{cert.ErrPrivateKeyMissing, "secret_missing", "The private key material has not arrived from the other servers yet. Wait, or import a new key."},
+		{cert.ErrTenantCertQuotaExceeded, "quota_exceeded", "This change would exceed the tenant's max_zone_certificates quota."},
 		{auth.ErrForbidden, "forbidden", "Your role does not allow this."},
 		{auth.ErrNotFound, "not_found", notFound().detail},
 		{store.ErrNotFound, "not_found", notFound().detail},

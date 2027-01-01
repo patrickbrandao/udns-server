@@ -95,9 +95,10 @@ const (
 	ndjsonType  = "application/x-ndjson"
 	csvType     = "text/csv"
 	plainType   = "text/plain"
+	pemType     = "application/x-pem-file"
 )
 
-var exportMediaTypes = []string{ndjsonType, csvType, plainType}
+var exportMediaTypes = []string{ndjsonType, csvType, plainType, pemType}
 
 // loader reads the document, and gathers everything that is wrong in it.
 type loader struct {
@@ -708,7 +709,7 @@ func (l *loader) rules(o *Operation, at string) {
 	if has(http.StatusBadGateway) || has(http.StatusGatewayTimeout) {
 		l.fail(at, "502 and 504 are the answers of whoever is in the middle, and never of the API")
 	}
-	if o.parameters[creating] != nil && (match == nil || match.required) {
+	if o.parameters[creating] != nil && o.Method != http.MethodGet && (match == nil || match.required) {
 		l.fail(at, "If-None-Match needs an If-Match that is not required")
 	}
 	if write != (o.parameters[origin] != nil) {
@@ -736,6 +737,12 @@ func (l *loader) rules(o *Operation, at string) {
 	success := 0
 	for _, status := range slices.Sorted(maps.Keys(o.responses)) {
 		r := o.responses[status]
+		if status == http.StatusNotModified {
+			if o.Method != http.MethodGet || o.parameters[creating] == nil || r.content != nil {
+				l.fail(at, "304 Not Modified is only for a GET with If-None-Match, without a body")
+			}
+			continue
+		}
 		if status < http.StatusBadRequest {
 			success++
 			if (o.Method == http.MethodDelete) != (status == http.StatusNoContent) || (status == http.StatusNoContent) != (r.content == nil) {

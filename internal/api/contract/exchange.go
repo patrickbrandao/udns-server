@@ -166,17 +166,25 @@ func (c *Contract) checkAnswer(o *Operation, r *response, x Exchange) error {
 }
 
 // checkTag checks that ETag has the version of the body, or, in the result of an edit, its content_version:
-// the version of the sets of a batch is the one of the batch.
+// the version of the sets of a batch is the one of the batch. For certificate bundles and status endpoints,
+// ETag may match the body's bundle etag field.
 func checkTag(r *response, x Exchange, body any) error {
 	if r.headers["ETag"] == nil {
 		return nil
 	}
 	fields, _ := body.(map[string]any)
+	tag := x.Header.Get("ETag")
+	if tag == "" {
+		return nil
+	}
+	if etagVal, ok := fields["etag"].(string); ok && etagVal != "" && (tag == etagVal || tag == fmt.Sprintf("%q", etagVal)) {
+		return nil
+	}
 	version, ok := fields["version"]
 	if !ok {
 		version, ok = fields["content_version"]
 	}
-	if tag := x.Header.Get("ETag"); ok && tag != fmt.Sprintf("%q", version) {
+	if ok && tag != fmt.Sprintf("%q", version) {
 		return fmt.Errorf("ETag is %s, and not the version of the body", tag)
 	}
 	return nil

@@ -23,6 +23,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/dnssec"
 	"github.com/patrickbrandao/udns-server/internal/geoip"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
+	"github.com/patrickbrandao/udns-server/internal/metrics"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
@@ -117,6 +118,19 @@ type Store interface {
 
 	SearchRecords(ctx context.Context, req store.SearchRecordsRequest) (store.SearchRecordsResult, error)
 	ZoneTreeBranch(ctx context.Context, req store.ZoneTreeRequest) (store.ZoneTreeResult, error)
+
+	GetManagedKey(ctx context.Context, zone dns.Name, keyID string) (store.ManagedKeyRecord, error)
+	ListManagedKeys(ctx context.Context, zone *dns.Name) ([]store.ManagedKeyRecord, error)
+	GetManagedKeyVersion(ctx context.Context, zone dns.Name, keyID string, version uint64) (store.ManagedKeyVersionRecord, error)
+	ListManagedKeyVersions(ctx context.Context, zone dns.Name, keyID string) ([]store.ManagedKeyVersionRecord, error)
+	GetZoneCertificate(ctx context.Context, zone dns.Name, certID string) (store.ZoneCertificateRecord, error)
+	ListZoneCertificates(ctx context.Context, zone *dns.Name) ([]store.ZoneCertificateRecord, error)
+	GetZoneCertificateVersion(ctx context.Context, zone dns.Name, certID string, version uint64) (store.ZoneCertificateVersionRecord, error)
+	ListZoneCertificateVersions(ctx context.Context, zone dns.Name, certID string) ([]store.ZoneCertificateVersionRecord, error)
+	GetZoneCertAccount(ctx context.Context, profile string) (store.ZoneCertAccountRecord, error)
+	ListZoneCertAccounts(ctx context.Context) ([]store.ZoneCertAccountRecord, error)
+	CountZoneCertificates(ctx context.Context, zone dns.Name, activeOnly bool) (int, error)
+	CountTenantZoneCertificates(ctx context.Context, tenantSlug string, activeOnly bool) (int, error)
 }
 
 // QueryLogReader reads logged DNS queries from newest to oldest for GET /query-log/entries.
@@ -233,6 +247,16 @@ type Options struct {
 	Transfers TransferController
 	// TLSManager manages server TLS certificates, CSRs, ACME actions, and master-key local re-encryption (specs/020).
 	TLSManager TLSKeyManager
+	// ZoneCerts coordinates multi-master ACME issuance, renewal, revocation, and account key rollover (specs/025).
+	ZoneCerts *cert.ZoneCertCoordinator
+	// ZoneCertService provides direct vault/certificate domain operations when ZoneCerts is nil (specs/025).
+	ZoneCertService *cert.ZoneCertService
+	// ZoneCertMetrics records zone/record certificate artifact downloads for Prometheus (specs/014, specs/025).
+	ZoneCertMetrics *metrics.ZoneCertMetrics
+	// ZoneCertConfig supplies active zone_certificates.* settings (specs/016, specs/025).
+	ZoneCertConfig func() config.ZoneCertificatesConfig
+	// KeysConfig supplies active keys.* settings (specs/016, specs/025).
+	KeysConfig func() config.KeysConfig
 	// SystemKeys reports non-sensitive status for backup.key, sync.group_secret, and recent backups (specs/020).
 	SystemKeys SystemKeysProvider
 	// OnTSIGChange is called after TSIG keys are created, updated, rotated, or deleted so in-memory caches refresh immediately (D-0067).
@@ -302,6 +326,9 @@ type API struct {
 	// debugMu serializes cache refreshes/updates for the local debug switch; hot-path reads use debugCache lock-free.
 	debugMu    sync.Mutex
 	debugCache atomic.Pointer[debugCacheEntry]
+
+	zoneCertOnce sync.Once
+	zoneCertSvc  *cert.ZoneCertService
 
 	counts counts
 

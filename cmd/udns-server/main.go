@@ -171,6 +171,11 @@ var commands = []command{
 		{name: "verify", summary: "verify integrity of a backup file", run: runBackupVerify},
 		{name: "restore", summary: "restore a backup into a new group or a single zone", run: runBackupRestore},
 	}},
+	{name: "cert", sub: []command{
+		{name: "pull", summary: "pull a zone or record TLS certificate bundle with ETag/SHA-256 verification", run: runCertPull},
+		{name: "status", summary: "show local zone or record certificate status", run: runCertStatus},
+		{name: "renew", summary: "trigger immediate check or renewal for a zone or record certificate", run: runCertRenew},
+	}},
 	{name: "completion", summary: "generate shell completion script (bash or zsh)", run: runCompletion},
 	{name: "config", sub: []command{
 		{name: "check", summary: "validate the configuration and show it, without secrets", run: runConfigCheck},

@@ -65,10 +65,11 @@ const (
 type precondition uint8
 
 const (
-	noVersion    precondition = iota
-	needsVersion              // If-Match
-	versionOrNew              // If-Match, or If-None-Match: * to create
-	unlessDryRun              // If-Match, except with dry_run=true
+	noVersion       precondition = iota
+	needsVersion                 // If-Match
+	versionOrNew                 // If-Match, or If-None-Match: * to create
+	unlessDryRun                 // If-Match, except with dry_run=true
+	optionalVersion              // If-Match optional; enforced when supplied
 )
 
 // route is an operation of the contract.
@@ -84,7 +85,13 @@ type route struct {
 	// tenantAdminAllowed permits tenant_admin accounts past the pre-query global-admin gate
 	// so handlers can enforce strict tenant-scoped access (specs/022 §2, D-0070).
 	tenantAdminAllowed bool
-	credentials        credentials
+	// rulesAllowed permits tokens with granular Scope.Rules into the handler so per-record
+	// certificate and managed-key self-service authorization runs against those rules (specs/025 §3.B).
+	rulesAllowed bool
+	// handlerAuth defers the zone role/capability check from findZone to the handler itself so
+	// zone_admin, self-service record editors, and viewer download tokens can be evaluated accurately.
+	handlerAuth bool
+	credentials credentials
 	// temporary: open to a session whose password has to be changed.
 	temporary bool
 	// quiet: asked by the page by itself, so it does not keep the session alive.
@@ -515,7 +522,7 @@ func (a *API) authorize(r *request) error {
 		return newProblem("credential_not_accepted", "No token does this. Sign in, and use the session.")
 	case t.credentials == sessionOrToken && r.identity.ACMEOnly:
 		return newProblem("credential_not_accepted", "A token restricted to ACME challenges does not do this.")
-	case t.credentials == sessionOrToken && (t.ofZone() || t.ofRecordGroup() || t.ofKeys() || t.ofNavigation()) && r.identity.HasRules:
+	case t.credentials == sessionOrToken && (t.ofZone() || t.ofRecordGroup() || t.ofKeys() || t.ofNavigation()) && r.identity.HasRules && !t.rulesAllowed:
 		return newProblem("forbidden", "A token restricted by granular rules cannot perform this operation.")
 	}
 	if t.ofZone() {
@@ -629,11 +636,71 @@ func (a *API) findZone(r *request) error {
 			return notFound()
 		}
 	}
-	if r.route.action != 0 {
+	switch {
+	case r.route.action != 0:
 		if err := r.caller.Check(r, auth.Request{Action: r.route.action, Zone: zone}); err != nil {
 			return err
 		}
-	} else if !role.AtLeast(r.route.role) {
+	case r.route.handlerAuth:
+		// Pre-query gate for F23 certificate and managed-key routes (specs/009, specs/025 §8.B):
+		// verify authorization before parameter validation so forbidden callers always receive 403
+		// rather than 400 malformed_request.
+		zLower := zone.Lower()
+		isDownload := strings.HasSuffix(r.route.path, "/bundle") ||
+			strings.HasSuffix(r.route.path, "/private") ||
+			strings.HasSuffix(r.route.path, "/export")
+		switch {
+		case strings.HasPrefix(r.route.path, "/zones/{zone}/certificate/"), r.route.path == "/zones/{zone}/certificate":
+			// Zone-wide default certificate shortcut: self-service never applies here.
+			if isDownload {
+				if err := r.caller.CanDownloadZoneCertificate(r, zLower, store.DefaultZoneCertID); err != nil {
+					return err
+				}
+			} else if err := r.caller.CanManageZoneCertificate(r, zLower); err != nil {
+				return err
+			}
+		case strings.HasPrefix(r.route.path, "/zones/{zone}/certificates/{cert}"):
+			certID := strings.ToLower(strings.TrimSuffix(r.params[1], "."))
+			rec, gerr := a.Store.GetZoneCertificate(r, zLower, certID)
+			if gerr == nil && rec.Data.Scope == store.ZoneCertScopeRecord {
+				if isDownload {
+					if err := a.checkCanDownloadCert(r, zLower, rec); err != nil {
+						return err
+					}
+				} else if err := a.checkCanManageCert(r, zLower, rec); err != nil {
+					return err
+				}
+			} else if isDownload {
+				if err := r.caller.CanDownloadZoneCertificate(r, zLower, certID); err != nil {
+					return err
+				}
+			} else if err := r.caller.CanManageZoneCertificate(r, zLower); err != nil {
+				return err
+			}
+		case strings.HasPrefix(r.route.path, "/zones/{zone}/keys/{key}"):
+			keyID := strings.ToLower(strings.TrimSpace(r.params[1]))
+			var ownerFQDN dns.Name
+			if rec, gerr := a.Store.GetManagedKey(r, zLower, keyID); gerr == nil {
+				ownerFQDN = parseOwnerFQDN(rec.Data.OwnerRecord)
+			}
+			dns01 := a.isZoneDNS01Enabled(r, zLower)
+			if isDownload {
+				if err := r.caller.CanDownloadZoneManagedKey(r, zLower, keyID, ownerFQDN, dns01); err != nil {
+					return err
+				}
+			} else if err := r.caller.CanManageZoneManagedKey(r, zLower, keyID, ownerFQDN, dns01); err != nil {
+				return err
+			}
+		default:
+			// POST /zones/{zone}/certificates and POST /zones/{zone}/keys:
+			// if dns01_enabled is off, self-service cannot apply so require zone-level manage permission now.
+			if !a.isZoneDNS01Enabled(r, zLower) {
+				if err := r.caller.CanManageZoneCertificate(r, zLower); err != nil {
+					return err
+				}
+			}
+		}
+	case !role.AtLeast(r.route.role):
 		return newProblem("forbidden", "Your role in this zone does not allow this.")
 	}
 	r.zone, r.role = zone.Lower(), role
@@ -682,6 +749,18 @@ func (r *request) flag(name string) (*bool, error) {
 func readVersion(r *request) error {
 	match, none := r.http.Header["If-Match"], r.http.Header["If-None-Match"]
 	if r.route.version == noVersion || r.route.version == unlessDryRun && r.dryRun {
+		return nil
+	}
+	if r.route.version == optionalVersion {
+		if len(match) == 0 {
+			return nil
+		}
+		text, ok := unquote(match[0])
+		if len(match) > 1 || !ok {
+			return malformed("If-Match must be one version, in quotes.")
+		}
+		r.ifMatch = text
+		r.base = versionOf(text)
 		return nil
 	}
 	if r.route.version == versionOrNew && len(none) > 0 {

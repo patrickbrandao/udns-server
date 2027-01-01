@@ -170,6 +170,9 @@ type server struct {
 	firstCopyOnce        sync.Once
 	retention            *store.RetentionScheduler
 	backup               *backup.Scheduler
+	zoneCertMetrics      *metrics.ZoneCertMetrics
+	zoneCertService      *cert.ZoneCertService
+	zoneCertCoord        *cert.ZoneCertCoordinator
 	edits                metrics.EditCounters
 	loggingMu            sync.Mutex
 	queryLogUntil        *time.Time

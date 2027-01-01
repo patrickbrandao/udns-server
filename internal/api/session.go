@@ -135,12 +135,13 @@ func meTenantViews(tenants []auth.MeTenant) []meTenantView {
 
 // account is the schema Account of the contract.
 type account struct {
-	Username             string         `json:"username"`
-	Email                *string        `json:"email"`
-	Administrator        bool           `json:"administrator"`
-	MustChangePassword   bool           `json:"must_change_password"`
-	Tenants              []meTenantView `json:"tenants,omitempty"`
-	AccessibleGroupCount *int           `json:"accessible_group_count,omitempty"`
+	Username             string               `json:"username"`
+	Email                *string              `json:"email"`
+	Administrator        bool                 `json:"administrator"`
+	MustChangePassword   bool                 `json:"must_change_password"`
+	Tenants              []meTenantView       `json:"tenants,omitempty"`
+	AccessibleGroupCount *int                 `json:"accessible_group_count,omitempty"`
+	Policy               *keyPolicyPublicView `json:"policy,omitempty"`
 }
 
 func viewAccount(a auth.Account) account {
@@ -362,6 +363,28 @@ func routeKeyAuditMeta(r *request) (category, action, target, opLabel string, ok
 		return "system", "system.generate_secret", "operational-secret", "Operational secret generation", true
 	case t.method == http.MethodPost && t.path == "/keys/system/rotate-master-key":
 		return "system", "system.rotate_master_key", "master.key", "Master key rotation", true
+	case t.path == "/zones/{zone}/certificate/bundle" || t.path == "/zones/{zone}/certificates/{cert}/bundle":
+		return "zone_cert", "zone_cert.download_bundle", safeZoneAuditTarget(r), "Zone certificate bundle download", true
+	case t.path == "/zones/{zone}/certificate/files/{file}" || t.path == "/zones/{zone}/certificates/{cert}/files/{file}":
+		if len(r.params) > 0 && r.params[len(r.params)-1] == "privkey.pem" {
+			return "zone_cert", "zone_cert.download_private_key", safeZoneAuditTarget(r), "Zone certificate private key download", true
+		}
+		return "", "", "", "", false
+	case t.path == "/zones/{zone}/certificate/history/{version}" || t.path == "/zones/{zone}/certificates/{cert}/history/{version}":
+		if r.query.Get("include_private") == "true" {
+			return "zone_cert", "zone_cert.download_history_private_key", safeZoneAuditTarget(r), "Historical certificate private key download", true
+		}
+		return "", "", "", "", false
+	case t.path == "/zones/{zone}/certificate/revoke" || t.path == "/zones/{zone}/certificates/{cert}/revoke":
+		return "zone_cert", "zone_cert.revoke", safeZoneAuditTarget(r), "Zone certificate revocation", true
+	case t.path == "/zones/{zone}/certificate/upload" || t.path == "/zones/{zone}/certificates/{cert}/upload":
+		return "zone_cert", "zone_cert.upload", safeZoneAuditTarget(r), "Zone certificate upload", true
+	case t.path == "/zones/{zone}/keys/{key}/versions/{version}/private" || t.path == "/zones/{zone}/keys/{key}/versions/{version}/export":
+		return "managed_key", "managed_key.download_private", safeZoneAuditTarget(r), "Managed private key download", true
+	case t.path == "/keys/managed/{key}/versions/{version}/private" || t.path == "/keys/managed/{key}/versions/{version}/export":
+		return "managed_key", "managed_key.download_private", "global", "Global managed private key download", true
+	case t.path == "/keys/zone-certificates/accounts/{profile}/roll-key":
+		return "zone_cert", "zone_cert.acme_roll_account_key", "zone-acme", "Zone ACME account key roll", true
 	default:
 		return "", "", "", "", false
 	}
@@ -449,6 +472,8 @@ func (a *API) getMe(r *request) (reply, error) {
 		return reply{}, err
 	}
 	v.AccessibleGroupCount = &groupCount
+	pol := a.publicKeyPolicy()
+	v.Policy = &pol
 	return reply{body: v}, nil
 }
 

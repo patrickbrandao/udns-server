@@ -114,14 +114,16 @@ func TestPermissionInTheTurn(t *testing.T) {
 	written := 0
 	for _, o := range all.Operations {
 		// Without a credential there is nothing to lose: signing in and out write only in the memory.
-		// Operations that do not commit via store.Commit/ChangeDNSSEC/Restore (read-like exports, secret generation,
-		// reauthentication, node-local TLS/ACME, and master-key rotation) are tested separately in keys_test.go.
+		// Operations that do not commit via failingStore.Commit/ChangeDNSSEC/Restore (read-like exports, secret generation,
+		// reauthentication, node-local TLS/ACME, master-key rotation, and F23 ZoneCertService/ZoneCertCoordinator writes)
+		// are tested separately in keys_test.go and zone_certs_test.go.
 		if o.Method == http.MethodGet || pending[o.ID] != "" || o.MinimumRole == contract.None ||
 			o.ID == "tlsaFromPEM" || o.ID == "previewGenerateRule" || o.ID == "resyncZone" || o.ID == "notifyZone" ||
 			o.ID == "reauthenticateSession" || o.ID == "exportDnssecKey" || o.ID == "exportTsigKey" ||
 			o.ID == "installTlsCertificate" || o.ID == "generateTlsCsr" || o.ID == "cancelTlsCsr" ||
 			o.ID == "exportTlsKey" || o.ID == "renewAcmeCertificate" || o.ID == "rollAcmeAccountKey" ||
-			o.ID == "generateSystemSecret" || o.ID == "rotateMasterKey" {
+			o.ID == "generateSystemSecret" || o.ID == "rotateMasterKey" ||
+			o.Phase == "F23" {
 			continue
 		}
 		written++

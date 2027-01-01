@@ -5,6 +5,30 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-31
+
+### Added
+
+- **Add F23 HTTP API, 22 MCP tools (`73` total), `udns-server cert` CLI, `serve` wiring, OpenAPI (`163` operations / `64` problem codes), and documentation (`openapi.yaml`, `internal/api/`, `internal/mcp/`, `cmd/udns-server/`, `test/roles/matrix.go`, `docs/`):**
+  (1) expanded `openapi.yaml` and `internal/api/openapi.json` with 45 new operations (`163` total) and 7 new RFC 9457
+  problem codes (`64` total: `zone_certificate_ineligible`, `zone_certificate_disabled`, `key_in_use`, `caa_blocked`,
+  `delegation_not_ready`, `cluster_quorum_not_met`, `acme_operation_not_supported`) covering primary zone certificates
+  (`/zones/{zone}/certificate*`), per-record certificates (`/zones/{zone}/certificates*`), zone and global managed
+  asymmetric/PQC keys (`/zones/{zone}/keys*`, `/keys/managed*`), global certificate inventory and ACME profiles
+  (`/keys/zone-certificates*`, `/keys/zone-certificates/accounts/{profile}/roll-key`), `ETag`/`If-None-Match` (`304`),
+  configurable private-key download/export policy (`keys.require_reauth_for_download`, `keys.require_encrypted_export`,
+  `keys.zone_cert_require_special_capability`, `keys.require_special_token_capability`), `POST /zones` `auto_certificate`,
+  RRset `auto_certificate` auto-linking, `manage_certificates`/`download_certificates` capabilities, tenant
+  `max_zone_certificates` quota, and `download_zone_certificates`/`certificates` token scopes;
+  (2) implemented 22 new MCP tools in `internal/mcp/` (`73` total across the catalog) with `DestructiveHint` on
+  `revoke_zone_certificate`, `delete_zone_certificate`, `delete_managed_key`, and `roll_zone_acme_account_key`, honoring
+  `mcp.zone_certificates_private_key`, `origin="mcp"` audit logging, and private-buffer zeroization (`D-0064`);
+  (3) wired `auth.KeyPolicyFromConfig`, `retention.certificates`, `ZoneCertMetrics`/`ZoneCertCollector`,
+  `ZoneCertService`, `ZoneCertCoordinator`, and local socket `/cert/status` + `/cert/renew` in `cmd/udns-server/`,
+  and added `udns-server cert pull|status|renew` (with `If-None-Match`/`304`, 6-file SHA-256 + `SHA256SUMS` +
+  public/private key verification, atomic `0600`/`0644` writes, `--reload-cmd`, and `--watch`) plus Bash/Zsh completions;
+  (4) added [docs/zone-certificates.md](docs/zone-certificates.md) and updated `docs/{README,configuration,api,cli,mcp,metrics}.md` (task `165`).
+
 ## [0.19.1] - 2026-12-30
 
 ### Security

@@ -341,6 +341,36 @@ func (s *nonBatchAccessStore) SearchRecords(ctx context.Context, req store.Searc
 func (s *nonBatchAccessStore) ZoneTreeBranch(ctx context.Context, req store.ZoneTreeRequest) (store.ZoneTreeResult, error) {
 	return s.inner.ZoneTreeBranch(ctx, req)
 }
+func (s *nonBatchAccessStore) GetManagedKey(ctx context.Context, zone dns.Name, keyID string) (store.ManagedKeyRecord, error) {
+	return s.inner.GetManagedKey(ctx, zone, keyID)
+}
+func (s *nonBatchAccessStore) ListManagedKeys(ctx context.Context, zone *dns.Name) ([]store.ManagedKeyRecord, error) {
+	return s.inner.ListManagedKeys(ctx, zone)
+}
+func (s *nonBatchAccessStore) GetManagedKeyVersion(ctx context.Context, zone dns.Name, keyID string, ver uint64) (store.ManagedKeyVersionRecord, error) {
+	return s.inner.GetManagedKeyVersion(ctx, zone, keyID, ver)
+}
+func (s *nonBatchAccessStore) ListManagedKeyVersions(ctx context.Context, zone dns.Name, keyID string) ([]store.ManagedKeyVersionRecord, error) {
+	return s.inner.ListManagedKeyVersions(ctx, zone, keyID)
+}
+func (s *nonBatchAccessStore) GetZoneCertificate(ctx context.Context, zone dns.Name, certID string) (store.ZoneCertificateRecord, error) {
+	return s.inner.GetZoneCertificate(ctx, zone, certID)
+}
+func (s *nonBatchAccessStore) ListZoneCertificates(ctx context.Context, zone *dns.Name) ([]store.ZoneCertificateRecord, error) {
+	return s.inner.ListZoneCertificates(ctx, zone)
+}
+func (s *nonBatchAccessStore) GetZoneCertificateVersion(ctx context.Context, zone dns.Name, certID string, ver uint64) (store.ZoneCertificateVersionRecord, error) {
+	return s.inner.GetZoneCertificateVersion(ctx, zone, certID, ver)
+}
+func (s *nonBatchAccessStore) ListZoneCertificateVersions(ctx context.Context, zone dns.Name, certID string) ([]store.ZoneCertificateVersionRecord, error) {
+	return s.inner.ListZoneCertificateVersions(ctx, zone, certID)
+}
+func (s *nonBatchAccessStore) GetZoneCertAccount(ctx context.Context, profile string) (store.ZoneCertAccountRecord, error) {
+	return s.inner.GetZoneCertAccount(ctx, profile)
+}
+func (s *nonBatchAccessStore) ListZoneCertAccounts(ctx context.Context) ([]store.ZoneCertAccountRecord, error) {
+	return s.inner.ListZoneCertAccounts(ctx)
+}
 
 func TestMCPAccessLogAsyncBatching(t *testing.T) {
 	t.Run("batches multiple requests into fewer RecordAccessBatch calls", func(t *testing.T) {

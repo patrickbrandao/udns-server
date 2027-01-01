@@ -37,26 +37,30 @@ const (
 )
 
 type toolSpec struct {
-	def                    Tool
-	minRole                auth.Role
-	minGroupRole           auth.GroupRole
-	globalAdmin            bool // requires auth.ManageServer (all-zones administrator token)
-	tenantAdminAllowed     bool // usable by globalAdmin or tenant_admin (specs/022 §2)
-	acmeAllowed            bool // usable by an acme_only or rules-restricted token
-	viewsRuleAllowed       bool // usable by a rules-restricted token that also has explicit views
-	requiresZone           bool // tool targets a single zone (requires at least one accessible zone in tools/list unless globalAdmin)
-	requiresGroupBind      bool // tool attaches/detaches groups on zones (requires ManageGroupsBinding capability)
-	requiresDNSSECManage   bool // requires ManageDNSSEC capability on at least one zone (or globalAdmin)
-	requiresTSIGRead       bool // requires ReadTSIGKeys on at least one zone (or globalAdmin)
-	requiresTSIGManage     bool // requires ManageTSIG capability on at least one zone (or globalAdmin)
-	requiresGenerateManage bool // requires Editor + ManageGenerate capability on at least one zone/view (or globalAdmin)
-	keyPolicy              keyPolicy
-	write                  bool
-	noCache                bool // sets Pragma: no-cache in addition to Cache-Control: no-store
-	run                    func(s *Server, r *request, args jsontext.Value) (any, error)
+	def                      Tool
+	minRole                  auth.Role
+	minGroupRole             auth.GroupRole
+	globalAdmin              bool // requires auth.ManageServer (all-zones administrator token)
+	tenantAdminAllowed       bool // usable by globalAdmin or tenant_admin (specs/022 §2)
+	acmeAllowed              bool // usable by an acme_only or rules-restricted token
+	viewsRuleAllowed         bool // usable by a rules-restricted token that also has explicit views
+	requiresZone             bool // tool targets a single zone (requires at least one accessible zone in tools/list unless globalAdmin)
+	requiresGroupBind        bool // tool attaches/detaches groups on zones (requires ManageGroupsBinding capability)
+	requiresDNSSECManage     bool // requires ManageDNSSEC capability on at least one zone (or globalAdmin)
+	requiresTSIGRead         bool // requires ReadTSIGKeys on at least one zone (or globalAdmin)
+	requiresTSIGManage       bool // requires ManageTSIG capability on at least one zone (or globalAdmin)
+	requiresGenerateManage   bool // requires Editor + ManageGenerate capability on at least one zone/view (or globalAdmin)
+	requiresZoneCertManage   bool // requires ManageCertificates capability or dns01_enabled editor self-service (or globalAdmin)
+	requiresZoneCertDownload bool // requires DownloadCertificates capability or dns01_enabled editor self-service (or globalAdmin)
+	zoneCertPrivate          bool // gated by mcp.zone_certificates_private_key (default true)
+	zoneCertRulesAllowed     bool // usable by granular-rule or cert-scoped tokens (never ACME-only)
+	keyPolicy                keyPolicy
+	write                    bool
+	noCache                  bool // sets Pragma: no-cache in addition to Cache-Control: no-store
+	run                      func(s *Server, r *request, args jsontext.Value) (any, error)
 }
 
-// catalog holds the 51 tools defined in specs/012, specs/020, specs/021, specs/022, specs/023, specs/024, D-0055, D-0069, D-0070, D-0071, D-0072, and D-0073.
+// catalog holds the 73 tools defined in specs/012, specs/020, specs/021, specs/022, specs/023, specs/024, specs/025, D-0055, D-0069, D-0070, D-0071, D-0072, and D-0073.
 // Accounts, passwords, tokens, and permissions remain strictly excluded from MCP (specs/012:36-37).
 var catalog = []toolSpec{
 	{
@@ -194,19 +198,23 @@ var catalog = []toolSpec{
 							"type":     "object",
 							"required": []string{"op", "name", "type", "version"},
 							"properties": map[string]any{
-								"op":              map[string]any{"type": "string", "enum": []string{"put", "delete"}},
-								"name":            map[string]any{"type": "string", "description": "Relative owner name (@ for apex)."},
-								"type":            map[string]any{"type": "string", "description": "Record type in uppercase."},
-								"version":         map[string]any{"type": []string{"string", "null"}, "description": "Version read from the set, or null when creating a new set with put."},
-								"ttl":             map[string]any{"type": "integer", "minimum": 0, "maximum": 2147483647, "description": "TTL in seconds (put only; default 3600)."},
-								"records":         map[string]any{"type": "array", "minItems": 1, "maxItems": 2500, "items": map[string]any{"type": "string"}, "description": "Record data values (put only)."},
-								"disabled":        map[string]any{"type": "boolean", "description": "Disable this record set from DNS answers, DNSSEC, and AXFR (put only)."},
-								"comment":         map[string]any{"type": []string{"string", "null"}, "maxLength": 500, "description": "Optional operator comment (put only)."},
-								"expires_at":      map[string]any{"type": []string{"string", "null"}, "description": "Optional UTC RFC 3339 instant for automatic removal (put only)."},
-								"auto_hints":      map[string]any{"type": "boolean", "description": "Automatically synchronize ipv4hint/ipv6hint on SVCB/HTTPS records (put only)."},
-								"sync_ptr":        map[string]any{"type": "boolean", "description": "Synchronize reverse PTR records for A/AAAA edits."},
-								"weights":         map[string]any{"type": []string{"array", "null"}, "maxItems": 2500, "items": map[string]any{"type": "integer", "minimum": 1, "maximum": 4294967295}, "description": "Positive per-record weights for Weighted Round Robin on A/AAAA (put only)."},
-								"override_groups": map[string]any{"type": "boolean", "description": "When true, prevent record groups with merge=true from merging into this explicit record set (put only)."},
+								"op":                     map[string]any{"type": "string", "enum": []string{"put", "delete"}},
+								"name":                   map[string]any{"type": "string", "description": "Relative owner name (@ for apex)."},
+								"type":                   map[string]any{"type": "string", "description": "Record type in uppercase."},
+								"version":                map[string]any{"type": []string{"string", "null"}, "description": "Version read from the set, or null when creating a new set with put."},
+								"ttl":                    map[string]any{"type": "integer", "minimum": 0, "maximum": 2147483647, "description": "TTL in seconds (put only; default 3600)."},
+								"records":                map[string]any{"type": "array", "minItems": 1, "maxItems": 2500, "items": map[string]any{"type": "string"}, "description": "Record data values (put only)."},
+								"disabled":               map[string]any{"type": "boolean", "description": "Disable this record set from DNS answers, DNSSEC, and AXFR (put only)."},
+								"comment":                map[string]any{"type": []string{"string", "null"}, "maxLength": 500, "description": "Optional operator comment (put only)."},
+								"expires_at":             map[string]any{"type": []string{"string", "null"}, "description": "Optional UTC RFC 3339 instant for automatic removal (put only)."},
+								"auto_hints":             map[string]any{"type": "boolean", "description": "Automatically synchronize ipv4hint/ipv6hint on SVCB/HTTPS records (put only)."},
+								"sync_ptr":               map[string]any{"type": "boolean", "description": "Synchronize reverse PTR records for A/AAAA edits."},
+								"weights":                map[string]any{"type": []string{"array", "null"}, "maxItems": 2500, "items": map[string]any{"type": "integer", "minimum": 1, "maximum": 4294967295}, "description": "Positive per-record weights for Weighted Round Robin on A/AAAA (put only)."},
+								"override_groups":        map[string]any{"type": "boolean", "description": "When true, prevent record groups with merge=true from merging into this explicit record set (put only)."},
+								"auto_certificate":       map[string]any{"type": "boolean", "description": "Automatically create/link a dedicated TLS certificate for this record in the default view (put only)."},
+								"certificate_key_id":     map[string]any{"type": []string{"string", "null"}, "maxLength": 128, "description": "Optional managed key ID for the record certificate (put only)."},
+								"certificate_profile":    map[string]any{"type": []string{"string", "null"}, "maxLength": 64, "description": "Optional ACME profile for the record certificate (put only)."},
+								"certificate_extra_sans": map[string]any{"type": []string{"array", "null"}, "maxItems": 100, "items": map[string]any{"type": "string"}, "description": "Optional extra SANs within the zone for the record certificate (put only)."},
 							},
 							"additionalProperties": false,
 						},
@@ -300,10 +308,11 @@ var catalog = []toolSpec{
 				"type":     "object",
 				"required": []string{"name", "nameservers", "contact"},
 				"properties": map[string]any{
-					"name":        map[string]any{"type": "string", "description": "Complete DNS zone name to create, such as example.com."},
-					"nameservers": map[string]any{"type": "array", "minItems": 1, "maxItems": 20, "items": map[string]any{"type": "string"}, "description": "Authoritative nameserver hostnames, each ending in a dot."},
-					"contact":     map[string]any{"type": "string", "description": "SOA contact mailbox in DNS format ending in a dot, such as hostmaster.example.net."},
-					"tenant_id":   map[string]any{"type": []string{"string", "null"}, "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9][a-z0-9_-]*$", "description": "Optional tenant slug for the new zone (required for tenant administrators)."},
+					"name":             map[string]any{"type": "string", "description": "Complete DNS zone name to create, such as example.com."},
+					"nameservers":      map[string]any{"type": "array", "minItems": 1, "maxItems": 20, "items": map[string]any{"type": "string"}, "description": "Authoritative nameserver hostnames, each ending in a dot."},
+					"contact":          map[string]any{"type": "string", "description": "SOA contact mailbox in DNS format ending in a dot, such as hostmaster.example.net."},
+					"tenant_id":        map[string]any{"type": []string{"string", "null"}, "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9][a-z0-9_-]*$", "description": "Optional tenant slug for the new zone (required for tenant administrators)."},
+					"auto_certificate": map[string]any{"type": "boolean", "description": "Enable or disable automatic wildcard TLS certificate issuance on the new zone (defaults to zone_certificates.default_enabled)."},
 				},
 				"additionalProperties": false,
 			},
@@ -1629,6 +1638,551 @@ var catalog = []toolSpec{
 		requiresZone: false,
 		run:          (*Server).toolSearchRecords,
 	},
+
+	// F23 Zone and record automatic TLS certificates (11 tools).
+	{
+		def: Tool{
+			Name:        "list_zone_certificates",
+			Description: "List TLS certificates for one zone or across all visible zones, including status, SANs, validity, and SHA-256 hashes (no private key material).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"zone":     map[string]any{"type": "string", "description": "Optional DNS zone name to filter certificates."},
+					"status":   map[string]any{"type": "string", "description": "Optional status filter (active, waiting_delegation, issuing, renewing, caa_blocked, error, disabled, paused_record_deleted)."},
+					"page":     map[string]any{"type": "integer", "minimum": 1, "maximum": 1000000, "description": "1-based page number (mutually exclusive with cursor)."},
+					"per_page": map[string]any{"oneOf": []any{map[string]any{"type": "integer", "minimum": 1, "maximum": 1000}, map[string]any{"const": "all"}}, "description": "Items per page (1-1000) or \"all\"."},
+					"cursor":   map[string]any{"type": "string", "description": "Opaque pagination cursor."},
+					"limit":    map[string]any{"oneOf": []any{map[string]any{"type": "integer", "minimum": 1, "maximum": 1000}, map[string]any{"const": "all"}}, "description": "Maximum items to return (1-1000) or \"all\"."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{Title: "List zone certificates", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
+		},
+		minRole:              auth.Viewer,
+		zoneCertRulesAllowed: true,
+		requiresZone:         true,
+		run:                  (*Server).toolListZoneCertificates,
+	},
+	{
+		def: Tool{
+			Name:        "get_zone_certificate",
+			Description: "Inspect metadata, status, SANs, SHA-256 hashes, ARI window, and ETag of a zone or record certificate (no private key material).",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone"},
+				"properties": map[string]any{
+					"zone":    map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"cert_id": map[string]any{"type": "string", "description": "Certificate identifier (\"default\" for the primary zone certificate, or record FQDN)."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{Title: "Get zone certificate", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
+		},
+		minRole:              auth.Viewer,
+		zoneCertRulesAllowed: true,
+		requiresZone:         true,
+		run:                  (*Server).toolGetZoneCertificate,
+	},
+	{
+		def: Tool{
+			Name:        "configure_zone_certificate",
+			Description: "Configure automatic or manual TLS certificate settings for a zone (default) or record certificate.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone"},
+				"properties": map[string]any{
+					"zone":             map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"cert_id":          map[string]any{"type": "string", "description": "Certificate identifier (default \"default\")."},
+					"enabled":          map[string]any{"type": "boolean", "description": "Enable or disable automatic ACME issuance and renewal."},
+					"dns01_enabled":    map[string]any{"type": "boolean", "description": "Authorize per-record DNS-01 certificate self-service for editors in this zone (default cert only)."},
+					"profile":          map[string]any{"type": "string", "description": "ACME provider profile name."},
+					"acme_profile":     map[string]any{"type": "string", "description": "Optional ACME CA profile name (e.g. classic, tlsserver, shortlived)."},
+					"include_apex":     map[string]any{"type": "boolean", "description": "Include the zone apex in SANs."},
+					"include_wildcard": map[string]any{"type": "boolean", "description": "Include *.zone in SANs."},
+					"extra_sans":       map[string]any{"type": []string{"array", "null"}, "items": map[string]any{"type": "string"}, "description": "Additional SANs within the zone."},
+					"key_id":           map[string]any{"type": "string", "description": "Managed key identifier to bind."},
+					"key_is_global":    map[string]any{"type": "boolean", "description": "Whether key_id references a global managed key (global administrator only)."},
+					"key_algorithm":    map[string]any{"type": "string", "description": "Key algorithm for auto-generated or rotated keys."},
+					"rotate_on_renew":  map[string]any{"type": "boolean", "description": "Whether to rotate the key pair on every renewal (default false)."},
+					"version":          map[string]any{"type": "string", "description": "Optional optimistic concurrency version."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{Title: "Configure zone certificate", ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
+		},
+		minRole:                auth.Viewer,
+		requiresZone:           true,
+		requiresZoneCertManage: true,
+		zoneCertRulesAllowed:   true,
+		write:                  true,
+		run:                    (*Server).toolConfigureZoneCertificate,
+	},
+	{
+		def: Tool{
+			Name:        "create_record_certificate",
+			Description: "Create a dedicated TLS certificate scoped to a specific DNS record within a zone (ACME or manual).",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone", "record_name"},
+				"properties": map[string]any{
+					"zone":            map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"record_name":     map[string]any{"type": "string", "description": "FQDN of the record within the zone (e.g. mail.example.com)."},
+					"cert_id":         map[string]any{"type": "string", "description": "Optional certificate identifier (defaults to normalized record_name)."},
+					"mode":            map[string]any{"type": "string", "enum": []string{"acme", "manual"}, "description": "Issuance mode (default acme)."},
+					"enabled":         map[string]any{"type": "boolean", "description": "Enable automatic issuance (default true for acme)."},
+					"profile":         map[string]any{"type": "string", "description": "ACME provider profile name."},
+					"acme_profile":    map[string]any{"type": "string", "description": "Optional ACME CA profile name."},
+					"extra_sans":      map[string]any{"type": []string{"array", "null"}, "items": map[string]any{"type": "string"}, "description": "Additional SANs within the zone."},
+					"key_id":          map[string]any{"type": "string", "description": "Managed key identifier to bind."},
+					"key_is_global":   map[string]any{"type": "boolean", "description": "Whether key_id references a global managed key."},
+					"key_algorithm":   map[string]any{"type": "string", "description": "Key algorithm for auto-generated key."},
+					"rotate_on_renew": map[string]any{"type": "boolean", "description": "Rotate key pair on renewal (default false)."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{Title: "Create record certificate", ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false},
+		},
+		minRole:                auth.Viewer,
+		requiresZone:           true,
+		requiresZoneCertManage: true,
+		zoneCertRulesAllowed:   true,
+		write:                  true,
+		run:                    (*Server).toolCreateRecordCertificate,
+	},
+	{
+		def: Tool{
+			Name:        "renew_zone_certificate",
+			Description: "Trigger immediate ACME delegation check, issuance, or renewal for a zone or record certificate.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone"},
+				"properties": map[string]any{
+					"zone":    map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"cert_id": map[string]any{"type": "string", "description": "Certificate identifier (default \"default\")."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{Title: "Renew zone certificate", ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: true},
+		},
+		minRole:                auth.Viewer,
+		requiresZone:           true,
+		requiresZoneCertManage: true,
+		zoneCertRulesAllowed:   true,
+		write:                  true,
+		run:                    (*Server).toolRenewZoneCertificate,
+	},
+	{
+		def: Tool{
+			Name:        "revoke_zone_certificate",
+			Description: "Revoke the active version of a zone or record certificate (with optional immediate re-issuance).",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone"},
+				"properties": map[string]any{
+					"zone":    map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"cert_id": map[string]any{"type": "string", "description": "Certificate identifier (default \"default\")."},
+					"reason":  map[string]any{"type": "string", "enum": []string{"unspecified", "keyCompromise", "affiliationChanged", "superseded", "cessationOfOperation"}, "description": "RFC 5280 revocation reason."},
+					"reissue": map[string]any{"type": "boolean", "description": "Immediately re-issue a fresh certificate (forces key rotation on keyCompromise)."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{Title: "Revoke zone certificate", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: true},
+		},
+		minRole:                auth.Viewer,
+		requiresZone:           true,
+		requiresZoneCertManage: true,
+		zoneCertRulesAllowed:   true,
+		write:                  true,
+		run:                    (*Server).toolRevokeZoneCertificate,
+	},
+	{
+		def: Tool{
+			Name:        "upload_zone_certificate",
+			Description: "Upload a manual TLS certificate (and optional chain and private key) for a zone or record certificate.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone", "cert_pem"},
+				"properties": map[string]any{
+					"zone":            map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"cert_id":         map[string]any{"type": "string", "description": "Certificate identifier (default \"default\")."},
+					"cert_pem":        map[string]any{"type": "string", "description": "Leaf certificate PEM (or fullchain PEM)."},
+					"chain_pem":       map[string]any{"type": "string", "description": "Optional intermediate certificate chain PEM."},
+					"private_key_pem": map[string]any{"type": "string", "description": "Optional private key PEM (omit to match an existing managed key in the vault)."},
+					"passphrase":      map[string]any{"type": "string", "description": "Optional passphrase when private_key_pem is encrypted."},
+					"key_id":          map[string]any{"type": "string", "description": "Optional managed key identifier to match or store the key under."},
+					"key_is_global":   map[string]any{"type": "boolean", "description": "Whether key_id references a global managed key."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{Title: "Upload manual zone certificate", ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false},
+		},
+		minRole:                auth.Viewer,
+		requiresZone:           true,
+		requiresZoneCertManage: true,
+		zoneCertRulesAllowed:   true,
+		write:                  true,
+		run:                    (*Server).toolUploadZoneCertificate,
+	},
+	{
+		def: Tool{
+			Name:        "delete_zone_certificate",
+			Description: "Delete a zone or record certificate configuration (retaining historical versions by default).",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone"},
+				"properties": map[string]any{
+					"zone":         map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"cert_id":      map[string]any{"type": "string", "description": "Certificate identifier (default \"default\")."},
+					"keep_history": map[string]any{"type": "boolean", "description": "Retain historical certificate versions until retention.certificates expires (default true)."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{Title: "Delete zone certificate", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: false},
+		},
+		minRole:                auth.Viewer,
+		requiresZone:           true,
+		requiresZoneCertManage: true,
+		zoneCertRulesAllowed:   true,
+		write:                  true,
+		run:                    (*Server).toolDeleteZoneCertificate,
+	},
+	{
+		def: Tool{
+			Name:        "download_zone_certificate_bundle",
+			Description: "Download the complete active TLS certificate bundle (private_key, public_key, certificate, intermediate, fullchain, sha256sums, hashes, and etag). Private key is returned unencrypted PKCS#8 PEM by default unless keys.require_encrypted_export is true.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone"},
+				"properties": map[string]any{
+					"zone":       map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"cert_id":    map[string]any{"type": "string", "description": "Certificate identifier (default \"default\")."},
+					"pqc_format": map[string]any{"type": "string", "enum": []string{"seed", "expanded", "both"}, "description": "Optional PKCS#8 encoding for PQC keys (default seed)."},
+					"encrypted":  map[string]any{"type": "boolean", "description": "Return PKCS#8 encrypted PEM instead of plaintext."},
+					"passphrase": map[string]any{"type": "string", "description": "Passphrase (>= 12 chars) when encrypted is true or required by server policy."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{Title: "Download zone certificate bundle", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
+		},
+		minRole:                  auth.Viewer,
+		requiresZone:             true,
+		requiresZoneCertDownload: true,
+		zoneCertPrivate:          true,
+		zoneCertRulesAllowed:     true,
+		noCache:                  true,
+		run:                      (*Server).toolDownloadZoneCertificateBundle,
+	},
+	{
+		def: Tool{
+			Name:        "list_zone_certificate_history",
+			Description: "List all retained versions (current and historical) of a zone or record certificate, newest first.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone"},
+				"properties": map[string]any{
+					"zone":     map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"cert_id":  map[string]any{"type": "string", "description": "Certificate identifier (default \"default\")."},
+					"page":     map[string]any{"type": "integer", "minimum": 1, "maximum": 1000000},
+					"per_page": map[string]any{"oneOf": []any{map[string]any{"type": "integer", "minimum": 1, "maximum": 1000}, map[string]any{"const": "all"}}},
+					"cursor":   map[string]any{"type": "string"},
+					"limit":    map[string]any{"oneOf": []any{map[string]any{"type": "integer", "minimum": 1, "maximum": 1000}, map[string]any{"const": "all"}}},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{Title: "List zone certificate history", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
+		},
+		minRole:              auth.Viewer,
+		zoneCertRulesAllowed: true,
+		requiresZone:         true,
+		run:                  (*Server).toolListZoneCertificateHistory,
+	},
+	{
+		def: Tool{
+			Name:        "get_zone_certificate_version",
+			Description: "Retrieve a specific historical or active version of a zone or record certificate (and optionally its matching private key).",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone", "version"},
+				"properties": map[string]any{
+					"zone":            map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"cert_id":         map[string]any{"type": "string", "description": "Certificate identifier (default \"default\")."},
+					"version":         map[string]any{"type": "integer", "minimum": 1, "description": "Certificate version number."},
+					"include_private": map[string]any{"type": "boolean", "description": "Include the matching private key PEM (requires download permission and mcp.zone_certificates_private_key = true)."},
+					"pqc_format":      map[string]any{"type": "string", "enum": []string{"seed", "expanded", "both"}},
+					"encrypted":       map[string]any{"type": "boolean"},
+					"passphrase":      map[string]any{"type": "string"},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{Title: "Get zone certificate version", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
+		},
+		minRole:              auth.Viewer,
+		zoneCertRulesAllowed: true,
+		requiresZone:         true,
+		run:                  (*Server).toolGetZoneCertificateVersion,
+	},
+
+	// F23 Managed asymmetric and Post-Quantum keys (9 tools).
+	{
+		def: Tool{
+			Name:        "list_managed_keys",
+			Description: "List managed asymmetric and post-quantum keys in a zone or across all visible zones and global scope (no private material).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"zone":     map[string]any{"type": "string", "description": "Optional DNS zone name to list zone-scoped keys."},
+					"scope":    map[string]any{"type": "string", "enum": []string{"all", "zone", "global"}, "description": "Scope filter when zone is omitted (default all)."},
+					"page":     map[string]any{"type": "integer", "minimum": 1, "maximum": 1000000},
+					"per_page": map[string]any{"oneOf": []any{map[string]any{"type": "integer", "minimum": 1, "maximum": 1000}, map[string]any{"const": "all"}}},
+					"cursor":   map[string]any{"type": "string"},
+					"limit":    map[string]any{"oneOf": []any{map[string]any{"type": "integer", "minimum": 1, "maximum": 1000}, map[string]any{"const": "all"}}},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{Title: "List managed keys", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
+		},
+		minRole:              auth.Viewer,
+		zoneCertRulesAllowed: true,
+		requiresZone:         true,
+		run:                  (*Server).toolListManagedKeys,
+	},
+	{
+		def: Tool{
+			Name:        "get_managed_key",
+			Description: "Inspect metadata, public key SPKI PEM, bindings, and version history of a zone or global managed key.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"key_id"},
+				"properties": map[string]any{
+					"zone":   map[string]any{"type": "string", "description": "DNS zone name (omit for a global administrator managed key)."},
+					"key_id": map[string]any{"type": "string", "description": "Managed key identifier."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{Title: "Get managed key", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
+		},
+		minRole:              auth.Viewer,
+		zoneCertRulesAllowed: true,
+		requiresZone:         true,
+		run:                  (*Server).toolGetManagedKey,
+	},
+	{
+		def: Tool{
+			Name:        "create_managed_key",
+			Description: "Generate a new managed asymmetric or post-quantum key (ML-DSA, SLH-DSA, ML-KEM, Composite ML-DSA, RSA, ECDSA, Ed25519/Ed448, X25519/X448) in a zone or global vault.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"key_id", "algorithm"},
+				"properties": map[string]any{
+					"zone":            map[string]any{"type": "string", "description": "DNS zone name (omit for a global administrator managed key)."},
+					"key_id":          map[string]any{"type": "string", "description": "Unique key identifier."},
+					"algorithm":       map[string]any{"type": "string", "description": "Key algorithm name (e.g. ecdsa-p384, rsa-4096, ed25519, ml-dsa-65, slh-dsa-sha2-128s, ml-kem-768, mldsa65-ecdsa-p384)."},
+					"usage":           map[string]any{"type": "string", "description": "Key usage label (e.g. tls, signing, kem, custom)."},
+					"description":     map[string]any{"type": "string", "maxLength": 500},
+					"rotate_on_renew": map[string]any{"type": "boolean", "description": "Whether linked certificates rotate this key on renewal (default false)."},
+					"owner_record":    map[string]any{"type": "string", "description": "Optional record FQDN for per-record self-service key ownership."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{Title: "Create managed key", ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false},
+		},
+		minRole:                auth.Viewer,
+		requiresZone:           true,
+		requiresZoneCertManage: true,
+		zoneCertRulesAllowed:   true,
+		write:                  true,
+		run:                    (*Server).toolCreateManagedKey,
+	},
+	{
+		def: Tool{
+			Name:        "import_managed_key",
+			Description: "Import an existing classical or post-quantum PKCS#8 private key into the zone or global managed key vault.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"key_id", "private_key_pem"},
+				"properties": map[string]any{
+					"zone":            map[string]any{"type": "string", "description": "DNS zone name (omit for a global administrator managed key)."},
+					"key_id":          map[string]any{"type": "string", "description": "Unique key identifier."},
+					"private_key_pem": map[string]any{"type": "string", "description": "Private key PEM (plaintext or encrypted PKCS#8)."},
+					"passphrase":      map[string]any{"type": "string", "description": "Optional passphrase for encrypted PKCS#8 input."},
+					"usage":           map[string]any{"type": "string"},
+					"description":     map[string]any{"type": "string", "maxLength": 500},
+					"rotate_on_renew": map[string]any{"type": "boolean"},
+					"owner_record":    map[string]any{"type": "string"},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{Title: "Import managed key", ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false},
+		},
+		minRole:                auth.Viewer,
+		requiresZone:           true,
+		requiresZoneCertManage: true,
+		zoneCertRulesAllowed:   true,
+		write:                  true,
+		run:                    (*Server).toolImportManagedKey,
+	},
+	{
+		def: Tool{
+			Name:        "rotate_managed_key",
+			Description: "Generate or import a new official version (vN+1) of an existing managed key while retaining previous versions.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"key_id"},
+				"properties": map[string]any{
+					"zone":            map[string]any{"type": "string", "description": "DNS zone name (omit for a global managed key)."},
+					"key_id":          map[string]any{"type": "string", "description": "Managed key identifier."},
+					"algorithm":       map[string]any{"type": "string", "description": "Optional new algorithm for the rotated version."},
+					"private_key_pem": map[string]any{"type": "string", "description": "Optional private key PEM to import as the new version."},
+					"passphrase":      map[string]any{"type": "string", "description": "Optional passphrase for encrypted private_key_pem."},
+					"reason":          map[string]any{"type": "string", "maxLength": 128, "description": "Rotation reason recorded in key history."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{Title: "Rotate managed key", ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false},
+		},
+		minRole:                auth.Viewer,
+		requiresZone:           true,
+		requiresZoneCertManage: true,
+		zoneCertRulesAllowed:   true,
+		write:                  true,
+		run:                    (*Server).toolRotateManagedKey,
+	},
+	{
+		def: Tool{
+			Name:        "generate_managed_key_csr",
+			Description: "Generate a PKCS#10 Certificate Signing Request (CSR) signed by the current version of a managed key (classical or PQC).",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"key_id", "common_name"},
+				"properties": map[string]any{
+					"zone":         map[string]any{"type": "string", "description": "DNS zone name (omit for a global managed key)."},
+					"key_id":       map[string]any{"type": "string", "description": "Managed key identifier."},
+					"common_name":  map[string]any{"type": "string", "description": "Subject Common Name (CN)."},
+					"sans":         map[string]any{"type": []string{"array", "null"}, "items": map[string]any{"type": "string"}, "description": "Optional DNS Subject Alternative Names."},
+					"organization": map[string]any{"type": "string", "maxLength": 256},
+					"country":      map[string]any{"type": "string", "maxLength": 8},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{Title: "Generate managed key CSR", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false},
+		},
+		minRole:                auth.Viewer,
+		requiresZone:           true,
+		requiresZoneCertManage: true,
+		zoneCertRulesAllowed:   true,
+		run:                    (*Server).toolGenerateManagedKeyCSR,
+	},
+	{
+		def: Tool{
+			Name:        "list_managed_key_versions",
+			Description: "List all retained versions (current and historical) of a zone or global managed key, newest first (no private material).",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"key_id"},
+				"properties": map[string]any{
+					"zone":     map[string]any{"type": "string", "description": "DNS zone name (omit for a global managed key)."},
+					"key_id":   map[string]any{"type": "string", "description": "Managed key identifier."},
+					"page":     map[string]any{"type": "integer", "minimum": 1, "maximum": 1000000},
+					"per_page": map[string]any{"oneOf": []any{map[string]any{"type": "integer", "minimum": 1, "maximum": 1000}, map[string]any{"const": "all"}}},
+					"cursor":   map[string]any{"type": "string"},
+					"limit":    map[string]any{"oneOf": []any{map[string]any{"type": "integer", "minimum": 1, "maximum": 1000}, map[string]any{"const": "all"}}},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{Title: "List managed key versions", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
+		},
+		minRole:              auth.Viewer,
+		zoneCertRulesAllowed: true,
+		requiresZone:         true,
+		run:                  (*Server).toolListManagedKeyVersions,
+	},
+	{
+		def: Tool{
+			Name:        "get_managed_key_private",
+			Description: "Download the private key PEM of a managed key version (or latest) in plaintext PKCS#8 by default (or encrypted PKCS#8 when requested or enforced by server policy).",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"key_id"},
+				"properties": map[string]any{
+					"zone":       map[string]any{"type": "string", "description": "DNS zone name (omit for a global managed key)."},
+					"key_id":     map[string]any{"type": "string", "description": "Managed key identifier."},
+					"version":    map[string]any{"type": "string", "description": "Version number or \"latest\" (default \"latest\")."},
+					"pqc_format": map[string]any{"type": "string", "enum": []string{"seed", "expanded", "both"}, "description": "Optional PKCS#8 encoding for PQC keys (default seed)."},
+					"encrypted":  map[string]any{"type": "boolean", "description": "Return PKCS#8 encrypted PEM instead of plaintext."},
+					"passphrase": map[string]any{"type": "string", "description": "Passphrase (>= 12 chars) when encrypted is true or required by server policy."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{Title: "Get managed private key", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
+		},
+		minRole:                  auth.Viewer,
+		requiresZone:             true,
+		requiresZoneCertDownload: true,
+		zoneCertPrivate:          true,
+		zoneCertRulesAllowed:     true,
+		noCache:                  true,
+		run:                      (*Server).toolGetManagedKeyPrivate,
+	},
+	{
+		def: Tool{
+			Name:        "delete_managed_key",
+			Description: "Delete an unbound managed key from a zone or global vault (refused with key_in_use if bound to a certificate).",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"key_id"},
+				"properties": map[string]any{
+					"zone":   map[string]any{"type": "string", "description": "DNS zone name (omit for a global managed key)."},
+					"key_id": map[string]any{"type": "string", "description": "Managed key identifier."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{Title: "Delete managed key", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: false},
+		},
+		minRole:                auth.Viewer,
+		requiresZone:           true,
+		requiresZoneCertManage: true,
+		zoneCertRulesAllowed:   true,
+		write:                  true,
+		run:                    (*Server).toolDeleteManagedKey,
+	},
+
+	// F23 ACME profiles and shared account key rotation (2 tools).
+	{
+		def: Tool{
+			Name:        "list_acme_profiles",
+			Description: "List configured ACME provider profiles, shared account status (without EAB secrets), and supported asymmetric/PQC key algorithms.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"properties":           map[string]any{},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{Title: "List ACME profiles", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
+		},
+		minRole:              auth.Viewer,
+		zoneCertRulesAllowed: true,
+		requiresZone:         true,
+		run:                  (*Server).toolListACMEProfiles,
+	},
+	{
+		def: Tool{
+			Name:        "roll_zone_acme_account_key",
+			Description: "Rotate the shared ACME account key for a zone certificate provider profile via RFC 8555 keyChange. Global administrator only.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"profile"},
+				"properties": map[string]any{
+					"profile":   map[string]any{"type": "string", "description": "ACME provider profile name."},
+					"algorithm": map[string]any{"type": "string", "description": "Optional new ACME account key algorithm (e.g. ecdsa-p384, ecdsa-p256, rsa-4096)."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{Title: "Roll zone ACME account key", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: true},
+		},
+		minRole:     auth.Administrator,
+		globalAdmin: true,
+		write:       true,
+		run:         (*Server).toolRollZoneACMEAccountKey,
+	},
 }
 
 func toolByName(name string) (toolSpec, bool) {
@@ -1668,6 +2222,9 @@ func (s *Server) allowedTools(r *request) ([]Tool, error) {
 	anyCanReadTSIG := false
 	anyCanManageTSIG := false
 	anyCanManageGenerate := false
+	anyCanManageZoneCert := false
+	anyCanDownloadZoneCert := false
+	anyZoneHasDNS01 := false
 	if globalAdmin {
 		maxRole = auth.Administrator
 		maxGroupRole = auth.GroupAdmin
@@ -1676,6 +2233,9 @@ func (s *Server) allowedTools(r *request) ([]Tool, error) {
 		anyCanReadTSIG = true
 		anyCanManageTSIG = true
 		anyCanManageGenerate = true
+		anyCanManageZoneCert = true
+		anyCanDownloadZoneCert = true
+		anyZoneHasDNS01 = true
 	} else {
 		for _, z := range s.Store.ZoneInfos() {
 			role, err := r.caller.Role(r, z.Zone)
@@ -1701,6 +2261,10 @@ func (s *Server) allowedTools(r *request) ([]Tool, error) {
 				continue
 			}
 			if defRole != "" {
+				dns01 := s.isZoneDNS01Enabled(r, z.Zone)
+				if dns01 {
+					anyZoneHasDNS01 = true
+				}
 				if caps.ManageDNSSEC {
 					anyCanManageDNSSEC = true
 				}
@@ -1710,6 +2274,16 @@ func (s *Server) allowedTools(r *request) ([]Tool, error) {
 				if !anyCanReadTSIG {
 					if r.caller.Check(r, auth.Request{Action: auth.ReadTSIGKeys, Zone: z.Zone}) == nil {
 						anyCanReadTSIG = true
+					}
+				}
+				if !anyCanManageZoneCert {
+					if r.caller.CanManageZoneCertificate(r, z.Zone) == nil || (defRole.AtLeast(auth.Editor) && dns01) {
+						anyCanManageZoneCert = true
+					}
+				}
+				if !anyCanDownloadZoneCert {
+					if r.caller.CanDownloadZoneCertificate(r, z.Zone, store.DefaultZoneCertID) == nil || (defRole.AtLeast(auth.Editor) && dns01) {
+						anyCanDownloadZoneCert = true
 					}
 				}
 			}
@@ -1763,12 +2337,20 @@ func (s *Server) allowedTools(r *request) ([]Tool, error) {
 		}
 	}
 
+	if !globalAdmin && r.identity.HasCertificates && r.identity.DownloadZoneCertificates {
+		anyCanDownloadZoneCert = true
+	}
+
+	allowRuleCerts := anyZoneHasDNS01 || r.identity.HasCertificates
 	out := make([]Tool, 0, len(catalog))
 	for _, t := range catalog {
 		if r.identity.ACMEOnly && !t.acmeAllowed {
 			continue
 		}
-		if r.identity.HasRules && !t.acmeAllowed && (!r.identity.HasViews || !t.viewsRuleAllowed) {
+		if r.identity.HasRules && !t.acmeAllowed && (!allowRuleCerts || !t.zoneCertRulesAllowed) && (!r.identity.HasViews || !t.viewsRuleAllowed) {
+			continue
+		}
+		if t.zoneCertPrivate && !s.mcpZoneCertPrivateAllowed() {
 			continue
 		}
 		if !s.keyToolAllowedByPolicy(r, t.keyPolicy) {
@@ -1818,6 +2400,12 @@ func (s *Server) allowedTools(r *request) ([]Tool, error) {
 		if t.requiresGenerateManage && !globalAdmin && !anyCanManageGenerate {
 			continue
 		}
+		if t.requiresZoneCertManage && !globalAdmin && !anyCanManageZoneCert {
+			continue
+		}
+		if t.requiresZoneCertDownload && !globalAdmin && !anyCanDownloadZoneCert {
+			continue
+		}
 		out = append(out, t.def)
 	}
 	return out, nil
@@ -1849,8 +2437,11 @@ func (s *Server) execTool(r *request, spec toolSpec, args jsontext.Value) (any, 
 	if r.identity.ACMEOnly && !spec.acmeAllowed {
 		return nil, newProblem("credential_not_accepted", "A token restricted to ACME challenges does not do this.")
 	}
-	if r.identity.HasRules && !spec.acmeAllowed && (!r.identity.HasViews || !spec.viewsRuleAllowed) {
+	if r.identity.HasRules && !spec.acmeAllowed && !spec.zoneCertRulesAllowed && (!r.identity.HasViews || !spec.viewsRuleAllowed) {
 		return nil, newProblem("forbidden", "A token restricted by granular rules cannot perform this operation.")
+	}
+	if spec.zoneCertPrivate && !s.mcpZoneCertPrivateAllowed() {
+		return nil, newProblem("forbidden", "Downloading certificate or managed private keys via MCP is disabled by mcp.zone_certificates_private_key.")
 	}
 	if !s.keyToolAllowedByPolicy(r, spec.keyPolicy) {
 		switch spec.keyPolicy {

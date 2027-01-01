@@ -34,7 +34,7 @@ _udns_server() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-    local top_cmds="serve status admin backup completion config debug group healthcheck licenses query-log server version zone help"
+    local top_cmds="serve status admin backup cert completion config debug group healthcheck licenses query-log server version zone help"
 
     if [[ ${COMP_CWORD} -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "${top_cmds}" -- "${cur}") )
@@ -48,6 +48,7 @@ _udns_server() {
         case "${cmd}" in
             admin)      COMPREPLY=( $(compgen -W "reset-password" -- "${cur}") ); return 0 ;;
             backup)     COMPREPLY=( $(compgen -W "create list verify restore" -- "${cur}") ); return 0 ;;
+            cert)       COMPREPLY=( $(compgen -W "pull status renew" -- "${cur}") ); return 0 ;;
             completion) COMPREPLY=( $(compgen -W "bash zsh" -- "${cur}") ); return 0 ;;
             config)     COMPREPLY=( $(compgen -W "check" -- "${cur}") ); return 0 ;;
             debug)      COMPREPLY=( $(compgen -W "on off" -- "${cur}") ); return 0 ;;
@@ -59,8 +60,12 @@ _udns_server() {
     fi
 
     case "${prev}" in
-        --config|--output)
+        --config|--output|--token-file|--ca-file)
             COMPREPLY=( $(compgen -f -- "${cur}") )
+            return 0
+            ;;
+        --out)
+            COMPREPLY=( $(compgen -d -- "${cur}") )
             return 0
             ;;
         --format)
@@ -189,6 +194,15 @@ _udns_server() {
                 COMPREPLY=( $(compgen -f -- "${cur}") )
             fi
             ;;
+        cert:pull)
+            COMPREPLY=( $(compgen -W "--url --token --token-file --zone --cert --out --reload-cmd --once --watch --interval --ca-file --json -h --help" -- "${cur}") )
+            ;;
+        cert:status)
+            COMPREPLY=( $(compgen -W "--config --zone --cert --json -h --help" -- "${cur}") )
+            ;;
+        cert:renew)
+            COMPREPLY=( $(compgen -W "--config --zone --cert --timeout --json -h --help" -- "${cur}") )
+            ;;
         query-log:on)
             COMPREPLY=( $(compgen -W "--config --zone --hours --json -h --help" -- "${cur}") )
             ;;
@@ -221,6 +235,7 @@ _udns_server() {
         'status:show local server and synchronization status'
         'admin:administrative operations'
         'backup:encrypted backup operations'
+        'cert:zone and record TLS certificate operations (pull, status, renew)'
         'completion:generate shell completion script'
         'config:configuration utilities'
         'debug:toggle DNS and API debug logging'
@@ -268,6 +283,46 @@ _udns_server() {
                         '--force[overwrite existing data in data_dir]' \
                         '--json[print as JSON]' \
                         '*:file:_files'
+                    ;;
+            esac
+            ;;
+        cert)
+            local -a subcmds=(
+                'pull:pull a zone or record TLS certificate bundle with ETag/SHA-256 verification'
+                'status:show local zone or record certificate status'
+                'renew:trigger immediate check or renewal for a zone or record certificate'
+            )
+            if (( CURRENT == 3 )); then _describe -t commands 'cert subcommand' subcmds; return; fi
+            case "$words[3]" in
+                pull)
+                    _arguments \
+                        '--url[server API base URL (or UDNS_API_URL)]:url:' \
+                        '--token[API bearer token (or UDNS_API_TOKEN)]:token:' \
+                        '--token-file[file containing API bearer token]:file:_files' \
+                        '--zone[DNS zone name]:zone:' \
+                        '--cert[certificate identifier (default or record FQDN)]:cert:' \
+                        '--out[output directory for PEM files and SHA256SUMS]:dir:_files -/' \
+                        '--reload-cmd[shell command to execute after updating files]:cmd:' \
+                        '--once[pull once and exit (default)]' \
+                        '--watch[continuously poll on --interval]' \
+                        '--interval[watch poll interval (default 5m)]:duration:' \
+                        '--ca-file[custom CA PEM bundle for HTTPS]:file:_files' \
+                        '--json[print as JSON]'
+                    ;;
+                status)
+                    _arguments \
+                        '--config[configuration file]:file:_files' \
+                        '--zone[DNS zone name]:zone:' \
+                        '--cert[certificate identifier (default or record FQDN)]:cert:' \
+                        '--json[print as JSON]'
+                    ;;
+                renew)
+                    _arguments \
+                        '--config[configuration file]:file:_files' \
+                        '--zone[DNS zone name]:zone:' \
+                        '--cert[certificate identifier (default or record FQDN)]:cert:' \
+                        '--timeout[operation timeout]:duration:' \
+                        '--json[print as JSON]'
                     ;;
             esac
             ;;

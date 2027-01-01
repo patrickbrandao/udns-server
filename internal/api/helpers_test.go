@@ -86,6 +86,8 @@ type failingStore struct {
 
 func (s *failingStore) calls() int { return int(s.reads.Load()) }
 
+func (s *failingStore) UnwrapStore() *store.Store { return s.Store }
+
 func (s *failingStore) Item(ctx context.Context, k store.Key) (store.Item, error) {
 	s.reads.Add(1)
 	if err, _ := s.fails(); err != nil {

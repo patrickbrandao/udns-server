@@ -23,6 +23,7 @@ User documentation for operators, administrators and developers, derived from th
 - [Accounts and access](accounts.md)
 - [Synchronization](sync.md)
 - [ACME DNS-01 and DNS UPDATE](acme.md)
+- [Zone certificates and PQC managed keys](zone-certificates.md)
 - [MCP server](mcp.md)
 - [Backup and restoration](backup.md)
 - [Performance](performance.md)

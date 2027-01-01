@@ -1142,7 +1142,9 @@ func isSensitiveDebugRoute(r *request) bool {
 	p := r.route.path
 	if p == "/keys" || strings.HasPrefix(p, "/keys/") ||
 		strings.HasPrefix(p, "/zones/{zone}/tsig-keys") ||
-		strings.HasPrefix(p, "/zones/{zone}/dnssec") {
+		strings.HasPrefix(p, "/zones/{zone}/dnssec") ||
+		strings.HasPrefix(p, "/zones/{zone}/certificate") ||
+		strings.HasPrefix(p, "/zones/{zone}/keys") {
 		return true
 	}
 	switch p {
@@ -1161,7 +1163,7 @@ func debugHeaders(h http.Header) map[string]string {
 	out := make(map[string]string, len(h))
 	for k, vals := range h {
 		switch strings.ToLower(k) {
-		case "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "x-csrf-token":
+		case "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "x-csrf-token", "x-udns-export-passphrase":
 			out[k] = "[redacted]"
 		default:
 			out[k] = strings.Join(vals, ", ")

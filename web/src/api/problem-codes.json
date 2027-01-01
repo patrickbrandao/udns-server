@@ -3,6 +3,10 @@
     "status": 409,
     "done": "nothing"
   },
+  "acme_operation_not_supported": {
+    "status": 409,
+    "done": "nothing"
+  },
   "authentication_required": {
     "status": 401,
     "done": "nothing"
@@ -11,8 +15,20 @@
     "status": 413,
     "done": "nothing"
   },
+  "caa_blocked": {
+    "status": 409,
+    "done": "nothing"
+  },
+  "cluster_quorum_not_met": {
+    "status": 409,
+    "done": "nothing"
+  },
   "credential_not_accepted": {
     "status": 403,
+    "done": "nothing"
+  },
+  "delegation_not_ready": {
+    "status": 409,
     "done": "nothing"
   },
   "dnssec_waiting": {
@@ -77,6 +93,10 @@
   },
   "invalid_zone": {
     "status": 422,
+    "done": "nothing"
+  },
+  "key_in_use": {
+    "status": 409,
     "done": "nothing"
   },
   "key_tag_collision": {
@@ -213,6 +233,14 @@
   },
   "wrong_account": {
     "status": 401,
+    "done": "nothing"
+  },
+  "zone_certificate_disabled": {
+    "status": 409,
+    "done": "nothing"
+  },
+  "zone_certificate_ineligible": {
+    "status": 409,
     "done": "nothing"
   },
   "zone_exists": {

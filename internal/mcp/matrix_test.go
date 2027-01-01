@@ -201,6 +201,12 @@ func TestRoleMatrix(t *testing.T) {
 				append(slices.Clone(allTools[:24]), "list_dnssec_keys", "list_tsig_keys", "get_tls_status", "get_system_keys_status"),
 				"list_generate_rules", "create_generate_rule", "update_generate_rule", "delete_generate_rule", "preview_generate_rule",
 				"get_domain_tree", "search_records",
+				"list_zone_certificates", "get_zone_certificate", "configure_zone_certificate", "create_record_certificate",
+				"renew_zone_certificate", "revoke_zone_certificate", "upload_zone_certificate", "delete_zone_certificate",
+				"download_zone_certificate_bundle", "list_zone_certificate_history", "get_zone_certificate_version",
+				"list_managed_keys", "get_managed_key", "create_managed_key", "import_managed_key", "rotate_managed_key",
+				"generate_managed_key_csr", "list_managed_key_versions", "get_managed_key_private", "delete_managed_key",
+				"list_acme_profiles", "roll_zone_acme_account_key",
 			),
 			inZone: map[string]outcome{
 				"list_zones": allow, "get_zone": allow, "list_views": allow, "list_records": allow, "apply_changes": allow,
@@ -232,6 +238,12 @@ func TestRoleMatrix(t *testing.T) {
 				"list_dnssec_keys", "list_tsig_keys",
 				"list_generate_rules", "create_generate_rule", "update_generate_rule", "delete_generate_rule", "preview_generate_rule",
 				"get_domain_tree", "search_records",
+				"list_zone_certificates", "get_zone_certificate", "configure_zone_certificate", "create_record_certificate",
+				"renew_zone_certificate", "revoke_zone_certificate", "upload_zone_certificate", "delete_zone_certificate",
+				"download_zone_certificate_bundle", "list_zone_certificate_history", "get_zone_certificate_version",
+				"list_managed_keys", "get_managed_key", "create_managed_key", "import_managed_key", "rotate_managed_key",
+				"generate_managed_key_csr", "list_managed_key_versions", "get_managed_key_private", "delete_managed_key",
+				"list_acme_profiles",
 			},
 			inZone: map[string]outcome{
 				"list_zones": allow, "get_zone": allow, "list_views": allow, "list_records": allow, "apply_changes": allow,
@@ -264,6 +276,8 @@ func TestRoleMatrix(t *testing.T) {
 				"list_dnssec_keys", "list_tsig_keys",
 				"list_generate_rules", "preview_generate_rule",
 				"get_domain_tree", "search_records",
+				"list_zone_certificates", "get_zone_certificate", "list_zone_certificate_history", "get_zone_certificate_version",
+				"list_managed_keys", "get_managed_key", "list_managed_key_versions", "list_acme_profiles",
 			},
 			inZone: map[string]outcome{
 				"list_zones": allow, "get_zone": allow, "list_views": allow, "list_records": allow, "apply_changes": allow,
@@ -296,6 +310,8 @@ func TestRoleMatrix(t *testing.T) {
 				"list_dnssec_keys",
 				"list_generate_rules", "preview_generate_rule",
 				"get_domain_tree", "search_records",
+				"list_zone_certificates", "get_zone_certificate", "list_zone_certificate_history", "get_zone_certificate_version",
+				"list_managed_keys", "get_managed_key", "list_managed_key_versions", "list_acme_profiles",
 			},
 			inZone: map[string]outcome{
 				"list_zones": allow, "get_zone": allow, "list_views": allow, "list_records": allow, "apply_changes": forbid,

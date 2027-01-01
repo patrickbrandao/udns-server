@@ -24,26 +24,30 @@ type autoPTRView struct {
 	TTL       uint32 `json:"ttl,omitempty"`
 }
 
-// zoneCapabilitiesView is the schema ZoneCapabilities of the contract (F19).
+// zoneCapabilitiesView is the schema ZoneCapabilities of the contract (F19, F23).
 type zoneCapabilitiesView struct {
-	ManageDNSSEC        bool `json:"manage_dnssec"`
-	ManageViews         bool `json:"manage_views"`
-	ManageTransfers     bool `json:"manage_transfers"`
-	ManageTSIG          bool `json:"manage_tsig"`
-	ManageGroupsBinding bool `json:"manage_groups_binding"`
-	ManageGenerate      bool `json:"manage_generate"`
-	ManageOptions       bool `json:"manage_options"`
+	ManageDNSSEC         bool `json:"manage_dnssec"`
+	ManageViews          bool `json:"manage_views"`
+	ManageTransfers      bool `json:"manage_transfers"`
+	ManageTSIG           bool `json:"manage_tsig"`
+	ManageGroupsBinding  bool `json:"manage_groups_binding"`
+	ManageGenerate       bool `json:"manage_generate"`
+	ManageOptions        bool `json:"manage_options"`
+	ManageCertificates   bool `json:"manage_certificates"`
+	DownloadCertificates bool `json:"download_certificates"`
 }
 
 func viewCapabilities(c auth.ZoneCapabilities) *zoneCapabilitiesView {
 	return &zoneCapabilitiesView{
-		ManageDNSSEC:        c.ManageDNSSEC,
-		ManageViews:         c.ManageViews,
-		ManageTransfers:     c.ManageTransfers,
-		ManageTSIG:          c.ManageTSIG,
-		ManageGroupsBinding: c.ManageGroupsBinding,
-		ManageGenerate:      c.ManageGenerate,
-		ManageOptions:       c.ManageOptions,
+		ManageDNSSEC:         c.ManageDNSSEC,
+		ManageViews:          c.ManageViews,
+		ManageTransfers:      c.ManageTransfers,
+		ManageTSIG:           c.ManageTSIG,
+		ManageGroupsBinding:  c.ManageGroupsBinding,
+		ManageGenerate:       c.ManageGenerate,
+		ManageOptions:        c.ManageOptions,
+		ManageCertificates:   c.ManageCertificates,
+		DownloadCertificates: c.DownloadCertificates,
 	}
 }
 
@@ -118,6 +122,8 @@ type zoneView struct {
 	DefaultViewRole   *string               `json:"default_view_role"`
 	AccessibleViews   []string              `json:"accessible_views"`
 	Capabilities      *zoneCapabilitiesView `json:"capabilities,omitempty"`
+	DNS01Enabled      bool                  `json:"dns01_enabled,omitempty"`
+	CertificateStatus *string               `json:"certificate_status,omitempty"`
 }
 
 const (
@@ -270,7 +276,17 @@ func (a *API) zoneOf(r *request, z store.ZoneInfo, role auth.Role) (zoneView, er
 			})
 		}
 	}
-	return buildZoneView(z, role, defRole, accessibleViews, caps, stale, genWarnings), nil
+	v := buildZoneView(z, role, defRole, accessibleViews, caps, stale, genWarnings)
+	if defRole != "" {
+		if certRec, cerr := a.Store.GetZoneCertificate(r, z.Zone, store.DefaultZoneCertID); cerr == nil {
+			v.DNS01Enabled = certRec.Data.DNS01Enabled || (certRec.Data.Enabled && certRec.Data.Mode == store.ZoneCertModeACME)
+			st := string(certRec.Data.Status)
+			if st != "" {
+				v.CertificateStatus = &st
+			}
+		}
+	}
+	return v, nil
 }
 
 // zoneCompactView is the schema ZoneCompact of the contract (GET /zones?fields=compact, F22).
@@ -546,6 +562,11 @@ func (a *API) createZones(r *request) (reply, error) {
 			}
 		})
 	}
+	var autoCert *bool
+	if f.has("auto_certificate") {
+		b := f.boolean("auto_certificate")
+		autoCert = &b
+	}
 	if kind != "" {
 		if verr := store.ValidateTransferConfig(kind, transferCfg); verr != nil {
 			f.fail("transfer", "%s", cut(verr.Error()))
@@ -622,6 +643,18 @@ func (a *API) createZones(r *request) (reply, error) {
 	})
 	if err != nil {
 		return reply{}, creationProblem(err, names, perZone)
+	}
+	// Auto-enable default zone certificate on eligible newly created primary zones when
+	// requested explicitly or inherited from zone_certificates.default_enabled (specs/025 §3.A).
+	if kind == store.ZoneKindPrimary {
+		zcCfg := a.zoneCertConfig()
+		enableDefault := zcCfg.Enabled && zcCfg.DefaultEnabled
+		if autoCert != nil {
+			enableDefault = *autoCert
+		}
+		if enableDefault {
+			a.autoEnableDefaultZoneCerts(r, names)
+		}
 	}
 	views := make([]zoneView, len(names))
 	for i, zone := range names {

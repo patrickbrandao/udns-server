@@ -503,7 +503,11 @@ func (a *API) exportDNSSECKey(r *request) (reply, error) {
 	if err != nil {
 		return reply{}, err
 	}
-	format := dnssec.ExportPKCS8EncryptedPEM
+	requireEnc := a.Auth != nil && a.Auth.RequiresEncryptedExport()
+	format := dnssec.ExportPKCS8PEM
+	if requireEnc {
+		format = dnssec.ExportPKCS8EncryptedPEM
+	}
 	if f.has("format") {
 		format = dnssec.ExportFormat(f.word("format",
 			string(dnssec.ExportPKCS8EncryptedPEM),
@@ -519,14 +523,18 @@ func (a *API) exportDNSSECKey(r *request) (reply, error) {
 		hasPass = len(f.findings) == before && passText != ""
 	}
 	if len(f.findings) == 0 {
-		switch format {
-		case dnssec.ExportPKCS8EncryptedPEM:
-			if len(passText) < dnssec.MinExportPassphraseLen {
-				f.fail("passphrase", "Passphrase of at least 12 characters is required for pkcs8_encrypted_pem.")
-			}
-		default:
-			if hasPass {
-				f.fail("passphrase", "Only applies when format is pkcs8_encrypted_pem.")
+		if requireEnc && format != dnssec.ExportPKCS8EncryptedPEM {
+			f.fail("format", "Server policy requires pkcs8_encrypted_pem with a passphrase of at least 12 characters.")
+		} else {
+			switch format {
+			case dnssec.ExportPKCS8EncryptedPEM:
+				if len(passText) < dnssec.MinExportPassphraseLen {
+					f.fail("passphrase", "Passphrase of at least 12 characters is required for pkcs8_encrypted_pem.")
+				}
+			default:
+				if hasPass {
+					f.fail("passphrase", "Only applies when format is pkcs8_encrypted_pem.")
+				}
 			}
 		}
 	}

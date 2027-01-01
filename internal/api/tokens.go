@@ -108,39 +108,42 @@ type tokenZoneViewsView struct {
 
 // tokenView is the schema Token of the contract.
 type tokenView struct {
-	ID                string               `json:"id"`
-	Name              string               `json:"name"`
-	Role              string               `json:"role"`
-	Zones             []string             `json:"zones"` // null is all of them
-	Views             []tokenZoneViewsView `json:"views,omitempty"`
-	AllRecordGroups   bool                 `json:"all_record_groups,omitempty"`
-	RecordGroups      []string             `json:"record_groups,omitempty"`
-	Capabilities      []string             `json:"capabilities,omitempty"`
-	ACMEOnly          bool                 `json:"acme_only"`
-	ACMEName          *string              `json:"acme_name"`
-	Rules             []ruleView           `json:"rules,omitempty"`
-	ManageKeys        bool                 `json:"manage_keys"`
-	ExportPrivateKeys bool                 `json:"export_private_keys"`
-	CreatedAt         time.Time            `json:"created_at"`
-	ExpiresAt         *time.Time           `json:"expires_at"`
-	LastUsedAt        *time.Time           `json:"last_used_at"`
-	Version           string               `json:"version"`
+	ID                       string               `json:"id"`
+	Name                     string               `json:"name"`
+	Role                     string               `json:"role"`
+	Zones                    []string             `json:"zones"` // null is all of them
+	Views                    []tokenZoneViewsView `json:"views,omitempty"`
+	AllRecordGroups          bool                 `json:"all_record_groups,omitempty"`
+	RecordGroups             []string             `json:"record_groups,omitempty"`
+	Capabilities             []string             `json:"capabilities,omitempty"`
+	ACMEOnly                 bool                 `json:"acme_only"`
+	ACMEName                 *string              `json:"acme_name"`
+	Rules                    []ruleView           `json:"rules,omitempty"`
+	ManageKeys               bool                 `json:"manage_keys"`
+	ExportPrivateKeys        bool                 `json:"export_private_keys"`
+	DownloadZoneCertificates bool                 `json:"download_zone_certificates"`
+	Certificates             []string             `json:"certificates,omitempty"`
+	CreatedAt                time.Time            `json:"created_at"`
+	ExpiresAt                *time.Time           `json:"expires_at"`
+	LastUsedAt               *time.Time           `json:"last_used_at"`
+	Version                  string               `json:"version"`
 }
 
 func viewToken(t auth.Token) any {
 	v := tokenView{
-		ID:                t.ID,
-		Name:              t.Name,
-		Role:              string(t.Scope.Role),
-		AllRecordGroups:   t.Scope.AllRecordGroups,
-		ACMEOnly:          t.Scope.ACMEOnly,
-		Rules:             viewRules(t.Scope.Rules),
-		ManageKeys:        t.Scope.ManageKeys,
-		ExportPrivateKeys: t.Scope.ExportPrivateKeys,
-		CreatedAt:         t.Created.UTC(),
-		ExpiresAt:         instantOrNull(t.Expires),
-		LastUsedAt:        instantOrNull(t.LastUsed),
-		Version:           t.Version.String(),
+		ID:                       t.ID,
+		Name:                     t.Name,
+		Role:                     string(t.Scope.Role),
+		AllRecordGroups:          t.Scope.AllRecordGroups,
+		ACMEOnly:                 t.Scope.ACMEOnly,
+		Rules:                    viewRules(t.Scope.Rules),
+		ManageKeys:               t.Scope.ManageKeys,
+		ExportPrivateKeys:        t.Scope.ExportPrivateKeys,
+		DownloadZoneCertificates: t.Scope.DownloadZoneCertificates,
+		CreatedAt:                t.Created.UTC(),
+		ExpiresAt:                instantOrNull(t.Expires),
+		LastUsedAt:               instantOrNull(t.LastUsed),
+		Version:                  t.Version.String(),
 	}
 	if !t.Scope.AllZones {
 		v.Zones = make([]string, 0, len(t.Scope.Zones))
@@ -164,6 +167,9 @@ func viewToken(t auth.Token) any {
 	}
 	if len(t.Scope.Capabilities) > 0 {
 		v.Capabilities = slices.Clone(t.Scope.Capabilities)
+	}
+	if len(t.Scope.Certificates) > 0 {
+		v.Certificates = slices.Clone(t.Scope.Certificates)
 	}
 	if t.Scope.ACMEOnly && !t.Scope.ACMEName.IsRoot() {
 		name := nameText(t.Scope.ACMEName)
@@ -303,6 +309,18 @@ func (a *API) createToken(r *request) (reply, error) {
 	}
 	if f.has("export_private_keys") {
 		n.Scope.ExportPrivateKeys = f.boolean("export_private_keys")
+	}
+	if f.has("download_zone_certificates") {
+		n.Scope.DownloadZoneCertificates = f.boolean("download_zone_certificates")
+	}
+	if f.has("certificates") && f.fields["certificates"].Kind() != 'n' {
+		raw := f.optionalTexts("certificates", auth.MaxTokenCertificates)
+		for _, item := range raw {
+			if !item.ok {
+				continue
+			}
+			n.Scope.Certificates = append(n.Scope.Certificates, item.value)
+		}
 	}
 	f.orNull("expires_at", func() {
 		before := len(f.findings)

@@ -219,3 +219,15 @@ See [Zone transfers, Secondary zones and Catalog Zones](transfers.md).
 | `udns_secondary_expire_seconds` | gauge | shortest seconds remaining until local expiration across Secondary zones (aggregate gauge without per-zone labels; absent when no Secondary zones exist) |
 | `udns_catalog_members` | gauge | total number of member zones tracked across Catalog Producer and Consumer zones (aggregate gauge without per-zone labels) |
 | `udns_update_forwarded_total{result}` | counter | RFC 2136 DNS UPDATE messages forwarded from Secondary zones to external Primaries (`ok`, `refused`, `error`) |
+
+### Zone certificates
+
+See [Zone certificates and PQC managed keys](zone-certificates.md).
+
+| Metric | Type | Content |
+|---|---|---|
+| `udns_zone_certificates_total{status}` | gauge | zone and record certificates by operational status (`active`, `waiting_delegation`, `issuing`, `renewing`, `caa_blocked`, `error`, `disabled`, `paused_record_deleted`) |
+| `udns_zone_certificate_expiry_seconds` | gauge | shortest remaining seconds until expiration across active zone/record certificates (absent when none are active) |
+| `udns_zone_certificate_issuance_total{profile,result}` | counter | certificate issuance and renewal outcomes per ACME profile (`success`, `delegation_waiting`, `caa_blocked`, `error`) |
+| `udns_zone_certificate_delegation_checks_total{mode,result}` | counter | pre-issuance DNS delegation probes (`mode`: `iterative` or `resolvers`; `result`: `ok`, `not_delegated`, `error`) |
+| `udns_zone_certificate_downloads_total{artifact,status}` | counter | certificate and managed-key artifact downloads by artifact name (`bundle`, `privkey.pem`, `pubkey.pem`, `cert.pem`, `chain.pem`, `fullchain.pem`, `SHA256SUMS`, `managed_key`) and HTTP status code (including `304`) |

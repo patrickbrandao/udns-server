@@ -64,9 +64,10 @@ func (s *server) parts() []part {
 		{"cannot sign the zones", "data_dir", s.signZones},
 		// Start accepting and dialing peers after the Signer registers with the store.
 		{"cannot start the sync service", "sync.listen", s.startSync},
-		// Daily local retention purge and automatic encrypted backup scheduler.
+		// Daily local retention purge, encrypted backup scheduler, and F23 zone certificates.
 		{"cannot start the retention scheduler", "retention", s.startRetention},
 		{"cannot start the backup scheduler", "backup", s.startBackup},
+		{"cannot start the zone certificates service", "zone_certificates", s.startZoneCertificates},
 		// GeoIP database watcher and server TLS certificate before DNS/DoT and HTTP/HTTPS.
 		{"cannot start the GeoIP watcher", "geoip.file", s.startGeoIP},
 		certPart,

@@ -31,25 +31,29 @@ type rrsetView struct {
 	Name string `json:"name"`
 	Type string `json:"type"`
 	valueView
-	Active         bool       `json:"active"`
-	Editable       bool       `json:"editable"`
-	Disabled       bool       `json:"disabled,omitempty"`
-	Comment        *string    `json:"comment,omitempty"`
-	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
-	AutoHints      bool       `json:"auto_hints,omitempty"`
-	Weights        []uint32   `json:"weights,omitempty"`
-	Origin         string     `json:"origin,omitempty"`
-	SourceGroup    string     `json:"source_group,omitempty"`
-	MergedFrom     []string   `json:"merged_from,omitempty"`
-	Overridden     bool       `json:"overridden,omitempty"`
-	Merge          bool       `json:"merge,omitempty"`
-	OverrideGroups bool       `json:"override_groups,omitempty"`
-	InactiveReason *string    `json:"inactive_reason"`
-	SupersededBy   []string   `json:"superseded_by"`
-	Supersedes     []string   `json:"supersedes"`
-	UpdatedAt      time.Time  `json:"updated_at"`
-	UpdatedBy      *string    `json:"updated_by"`
-	Version        string     `json:"version"`
+	Active               bool       `json:"active"`
+	Editable             bool       `json:"editable"`
+	Disabled             bool       `json:"disabled,omitempty"`
+	Comment              *string    `json:"comment,omitempty"`
+	ExpiresAt            *time.Time `json:"expires_at,omitempty"`
+	AutoHints            bool       `json:"auto_hints,omitempty"`
+	Weights              []uint32   `json:"weights,omitempty"`
+	Origin               string     `json:"origin,omitempty"`
+	SourceGroup          string     `json:"source_group,omitempty"`
+	MergedFrom           []string   `json:"merged_from,omitempty"`
+	Overridden           bool       `json:"overridden,omitempty"`
+	Merge                bool       `json:"merge,omitempty"`
+	OverrideGroups       bool       `json:"override_groups,omitempty"`
+	AutoCertificate      bool       `json:"auto_certificate,omitempty"`
+	CertificateKeyID     string     `json:"certificate_key_id,omitempty"`
+	CertificateProfile   string     `json:"certificate_profile,omitempty"`
+	CertificateExtraSANs []string   `json:"certificate_extra_sans,omitempty"`
+	InactiveReason       *string    `json:"inactive_reason"`
+	SupersededBy         []string   `json:"superseded_by"`
+	Supersedes           []string   `json:"supersedes"`
+	UpdatedAt            time.Time  `json:"updated_at"`
+	UpdatedBy            *string    `json:"updated_by"`
+	Version              string     `json:"version"`
 }
 
 const (
@@ -135,8 +139,12 @@ func viewRRset(d store.SetDetails) rrsetView {
 		Name: relativeText(d.Key.Name, d.Key.Zone), Type: d.Key.Type.String(), valueView: *viewValue(d.Key.Type, d.Value),
 		Active: d.Active, Editable: d.Key.Type.Editable(),
 		Disabled: d.Meta.Disabled, AutoHints: d.Meta.AutoHints,
-		OverrideGroups: d.Meta.OverrideGroups,
-		SupersededBy:   typeTexts(d.SupersededBy), Supersedes: typeTexts(d.Supersedes),
+		OverrideGroups:       d.Meta.OverrideGroups,
+		AutoCertificate:      d.Meta.AutoCertificate,
+		CertificateKeyID:     d.Meta.CertificateKeyID,
+		CertificateProfile:   d.Meta.CertificateProfile,
+		CertificateExtraSANs: slices.Clone(d.Meta.CertificateExtraSANs),
+		SupersededBy:         typeTexts(d.SupersededBy), Supersedes: typeTexts(d.Supersedes),
 		UpdatedAt: instantOf(d.Version), Version: d.Version.String(),
 	}
 	if d.Meta.Comment != "" {
@@ -390,23 +398,27 @@ func viewEffectiveRRset(zone dns.Name, e store.EffectiveRRset, fallbackVer store
 	}
 	rrCopy := e.RRset
 	v := rrsetView{
-		Name:           relativeText(e.Owner, zone),
-		Type:           e.Type.String(),
-		valueView:      *viewValue(e.Type, store.Value{RRset: &rrCopy}),
-		Active:         e.Active,
-		Editable:       e.Origin == dns.OriginDirect && e.Type.Editable(),
-		Disabled:       e.Disabled,
-		AutoHints:      e.Meta.AutoHints,
-		Origin:         string(e.Origin),
-		SourceGroup:    e.SourceGroup,
-		MergedFrom:     slices.Clone(e.MergedFrom),
-		Overridden:     e.Overridden,
-		Merge:          e.Merge,
-		OverrideGroups: e.OverrideGroups,
-		SupersededBy:   typeTexts(e.SupersededBy),
-		Supersedes:     typeTexts(e.Supersedes),
-		UpdatedAt:      instantOf(ver),
-		Version:        ver.String(),
+		Name:                 relativeText(e.Owner, zone),
+		Type:                 e.Type.String(),
+		valueView:            *viewValue(e.Type, store.Value{RRset: &rrCopy}),
+		Active:               e.Active,
+		Editable:             e.Origin == dns.OriginDirect && e.Type.Editable(),
+		Disabled:             e.Disabled,
+		AutoHints:            e.Meta.AutoHints,
+		Origin:               string(e.Origin),
+		SourceGroup:          e.SourceGroup,
+		MergedFrom:           slices.Clone(e.MergedFrom),
+		Overridden:           e.Overridden,
+		Merge:                e.Merge,
+		OverrideGroups:       e.OverrideGroups,
+		AutoCertificate:      e.Meta.AutoCertificate,
+		CertificateKeyID:     e.Meta.CertificateKeyID,
+		CertificateProfile:   e.Meta.CertificateProfile,
+		CertificateExtraSANs: slices.Clone(e.Meta.CertificateExtraSANs),
+		SupersededBy:         typeTexts(e.SupersededBy),
+		Supersedes:           typeTexts(e.Supersedes),
+		UpdatedAt:            instantOf(ver),
+		Version:              ver.String(),
 	}
 	if e.Meta.Comment != "" {
 		c := e.Meta.Comment
@@ -896,6 +908,66 @@ func readSetMeta(f *form, id store.SetID, view string, zone dns.Name, texts []st
 		patch.SetOverrideGroups = true
 		patch.OverrideGroups = f.boolean("override_groups")
 	}
+	if f.has("auto_certificate") {
+		hasAny = true
+		patch.SetAutoCertificate = true
+		patch.AutoCertificate = f.boolean("auto_certificate")
+		if view != "" {
+			f.fail("auto_certificate", "Is only supported in the default view.")
+		} else if patch.AutoCertificate && id.Type != 0 {
+			switch id.Type {
+			case dns.TypeA, dns.TypeAAAA, dns.TypeCNAME, dns.TypeSVCB, dns.TypeHTTPS:
+			default:
+				f.fail("auto_certificate", "Only applies to A, AAAA, CNAME, SVCB, and HTTPS records.")
+			}
+		}
+	}
+	if f.has("certificate_key_id") {
+		hasAny = true
+		patch.SetCertificateKeyID = true
+		if f.fields["certificate_key_id"].Kind() == 'n' {
+			patch.CertificateKeyID = ""
+		} else {
+			before := len(f.findings)
+			kid := strings.TrimSpace(f.text("certificate_key_id", 63))
+			if len(f.findings) == before && kid != "" && !store.ValidManagedKeyID(kid) {
+				f.fail("certificate_key_id", "Must be a valid managed key identifier.")
+			}
+			patch.CertificateKeyID = kid
+		}
+		if view != "" {
+			f.fail("certificate_key_id", "Is only supported in the default view.")
+		}
+	}
+	if f.has("certificate_profile") {
+		hasAny = true
+		patch.SetCertificateProfile = true
+		if f.fields["certificate_profile"].Kind() == 'n' {
+			patch.CertificateProfile = ""
+		} else {
+			before := len(f.findings)
+			prof := strings.TrimSpace(f.text("certificate_profile", 63))
+			if len(f.findings) == before && prof != "" && !store.ValidZoneCertProfileName(prof) {
+				f.fail("certificate_profile", "Must be a valid ACME profile name.")
+			}
+			patch.CertificateProfile = prof
+		}
+		if view != "" {
+			f.fail("certificate_profile", "Is only supported in the default view.")
+		}
+	}
+	if f.has("certificate_extra_sans") {
+		hasAny = true
+		patch.SetCertificateExtraSANs = true
+		if f.fields["certificate_extra_sans"].Kind() == 'n' {
+			patch.CertificateExtraSANs = nil
+		} else {
+			patch.CertificateExtraSANs = readOptionalStringList(f, "certificate_extra_sans", 100, 255)
+		}
+		if view != "" {
+			f.fail("certificate_extra_sans", "Is only supported in the default view.")
+		}
+	}
 	if !hasAny {
 		return nil
 	}
@@ -964,6 +1036,11 @@ func (a *API) putRRset(r *request) (reply, error) {
 	}})
 	if err != nil {
 		return reply{}, a.setProblem(r, view, id, err)
+	}
+	if !r.dryRun && view == "" && meta != nil && meta.SetAutoCertificate {
+		if cerr := a.syncRecordCertFromRRset(r, id.Name, meta); cerr != nil {
+			return reply{}, cerr
+		}
 	}
 	var warnings []finding
 	for _, note := range notes {
@@ -1164,6 +1241,15 @@ func (a *API) createBatch(r *request) (reply, error) {
 	if err != nil {
 		return reply{}, err
 	}
+	if !r.dryRun && view == "" {
+		for _, it := range items {
+			if it.Meta != nil && it.Meta.SetAutoCertificate {
+				if cerr := a.syncRecordCertFromRRset(r, it.Key.Name, it.Meta); cerr != nil {
+					return reply{}, cerr
+				}
+			}
+		}
+	}
 	body, err := a.viewResult(r, result, warnings, len(items))
 	return reply{body: body}, err
 }
@@ -1185,7 +1271,7 @@ func (r *request) readChange(f *form, view string) (item store.RRsetEdit, notes 
 		item.Meta = readSetMeta(f, id, view, r.zone, nil, true)
 	} else {
 		f.known["ttl"], f.known["records"] = true, true // the operation is what is wrong
-		for _, extra := range []string{"disabled", "comment", "expires_at", "auto_hints", "sync_ptr", "weights", "override_groups"} {
+		for _, extra := range []string{"disabled", "comment", "expires_at", "auto_hints", "sync_ptr", "weights", "override_groups", "auto_certificate", "certificate_key_id", "certificate_profile", "certificate_extra_sans"} {
 			f.known[extra] = true
 		}
 	}

@@ -16,10 +16,11 @@ import (
 
 // tenantQuotasView is the schema TenantQuotas of the contract (F19).
 type tenantQuotasView struct {
-	MaxZones        int `json:"max_zones"`
-	MaxRRsets       int `json:"max_rrsets"`
-	MaxRecordGroups int `json:"max_record_groups"`
-	MaxViewsPerZone int `json:"max_views_per_zone"`
+	MaxZones            int `json:"max_zones"`
+	MaxRRsets           int `json:"max_rrsets"`
+	MaxRecordGroups     int `json:"max_record_groups"`
+	MaxViewsPerZone     int `json:"max_views_per_zone"`
+	MaxZoneCertificates int `json:"max_zone_certificates"`
 }
 
 // tenantView is the schema Tenant of the contract (F19).
@@ -61,10 +62,11 @@ func (a *API) viewTenant(r *request, t auth.Tenant) tenantView {
 		Name:        t.Name,
 		Description: t.Description,
 		Quotas: tenantQuotasView{
-			MaxZones:        t.Quotas.MaxZones,
-			MaxRRsets:       t.Quotas.MaxRRsets,
-			MaxRecordGroups: t.Quotas.MaxRecordGroups,
-			MaxViewsPerZone: t.Quotas.MaxViewsPerZone,
+			MaxZones:            t.Quotas.MaxZones,
+			MaxRRsets:           t.Quotas.MaxRRsets,
+			MaxRecordGroups:     t.Quotas.MaxRecordGroups,
+			MaxViewsPerZone:     t.Quotas.MaxViewsPerZone,
+			MaxZoneCertificates: t.Quotas.MaxZoneCertificates,
 		},
 		AllowedZoneSuffixes: suffixes,
 		ZoneCount:           zones,
@@ -153,6 +155,9 @@ func readTenantInput(f *form, needSlug bool) auth.TenantInput {
 				}
 				if sub.has("max_views_per_zone") {
 					in.Quotas.MaxViewsPerZone = readQuotaInt(sub, "max_views_per_zone")
+				}
+				if sub.has("max_zone_certificates") {
+					in.Quotas.MaxZoneCertificates = readQuotaInt(sub, "max_zone_certificates")
 				}
 				for _, fd := range sub.all() {
 					f.fail("quotas", "%s", fd.Detail)

@@ -344,6 +344,12 @@ func parseCapabilitiesInput(f *form, role auth.Role) *auth.ZoneCapabilities {
 	if sub.has("manage_options") {
 		caps.ManageOptions = sub.boolean("manage_options")
 	}
+	if sub.has("manage_certificates") {
+		caps.ManageCertificates = sub.boolean("manage_certificates")
+	}
+	if sub.has("download_certificates") {
+		caps.DownloadCertificates = sub.boolean("download_certificates")
+	}
 	for _, fd := range sub.all() {
 		f.fail("capabilities", "%s", fd.Detail)
 	}
