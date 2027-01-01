@@ -67,20 +67,23 @@ type Header struct {
 
 // VerifyResult summarizes a verified backup file without modifying anything on disk.
 type VerifyResult struct {
-	FormatVersion uint16    `json:"format_version"`
-	SchemaVersion uint32    `json:"schema_version"`
-	CreatedAt     time.Time `json:"created_at"`
-	ServerName    string    `json:"server_name"`
-	SizeBytes     int64     `json:"size_bytes"`
-	ChunkCount    int       `json:"chunk_count"`
-	Zones         int       `json:"zones"`
-	RRsets        int       `json:"rrsets"`
-	RecordGroups  int       `json:"record_groups,omitempty"`
-	GroupRRsets   int       `json:"group_rrsets,omitempty"`
-	Tenants       int       `json:"tenants,omitempty"`
-	GenerateRules int       `json:"generate_rules,omitempty"`
-	Accounts      int       `json:"accounts"`
-	Batches       int       `json:"batches"`
+	FormatVersion    uint16    `json:"format_version"`
+	SchemaVersion    uint32    `json:"schema_version"`
+	CreatedAt        time.Time `json:"created_at"`
+	ServerName       string    `json:"server_name"`
+	SizeBytes        int64     `json:"size_bytes"`
+	ChunkCount       int       `json:"chunk_count"`
+	Zones            int       `json:"zones"`
+	RRsets           int       `json:"rrsets"`
+	RecordGroups     int       `json:"record_groups,omitempty"`
+	GroupRRsets      int       `json:"group_rrsets,omitempty"`
+	Tenants          int       `json:"tenants,omitempty"`
+	GenerateRules    int       `json:"generate_rules,omitempty"`
+	ManagedKeys      int       `json:"managed_keys,omitempty"`
+	ZoneCertificates int       `json:"zone_certificates,omitempty"`
+	ZoneCertAccounts int       `json:"zone_cert_accounts,omitempty"`
+	Accounts         int       `json:"accounts"`
+	Batches          int       `json:"batches"`
 }
 
 // DecodedBackup holds the authenticated header, summary, and decoded snapshot chunks.
@@ -540,6 +543,12 @@ func validateAndDeliverChunk(
 				summary.Tenants++
 			case store.KindGenerateRule:
 				summary.GenerateRules++
+			case store.KindManagedKey:
+				summary.ManagedKeys++
+			case store.KindZoneCertificate:
+				summary.ZoneCertificates++
+			case store.KindZoneCertAccount:
+				summary.ZoneCertAccounts++
 			}
 		}
 	}

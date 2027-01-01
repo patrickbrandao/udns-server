@@ -1111,7 +1111,7 @@ func (s *Store) CountZoneCertificates(ctx context.Context, zone dns.Name, active
 	}
 	count := 0
 	for _, c := range certs {
-		if isActiveZoneCert(c.Data) {
+		if IsActiveZoneCert(c.Data) {
 			count++
 		}
 	}
@@ -1147,7 +1147,7 @@ func (s *Store) CountTenantZoneCertificates(ctx context.Context, tenantSlug stri
 		if _, ok := tenantZones[cert.Zone.Lower()]; !ok {
 			continue
 		}
-		if activeOnly && !isActiveZoneCert(cert.Data) {
+		if activeOnly && !IsActiveZoneCert(cert.Data) {
 			continue
 		}
 		count++
@@ -1155,7 +1155,9 @@ func (s *Store) CountTenantZoneCertificates(ctx context.Context, tenantSlug stri
 	return count, nil
 }
 
-func isActiveZoneCert(d ZoneCertificateData) bool {
+// IsActiveZoneCert reports whether a zone or per-record certificate counts as active
+// (enabled for ACME, or a non-disabled manual certificate with an issued current version).
+func IsActiveZoneCert(d ZoneCertificateData) bool {
 	if d.Enabled {
 		return true
 	}

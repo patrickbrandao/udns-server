@@ -710,6 +710,23 @@ func (e *Engine) SyncedPeerIDs() []store.ServerID {
 	return out
 }
 
+// SyncedPeerIDsForProtocol returns the sorted ServerIDs of all remote non-removed peers that
+// are currently connected, have reported a have summary, are not in the initial waiting state,
+// and negotiated at least protocol version minProto (specs/025 §6).
+func (e *Engine) SyncedPeerIDsForProtocol(minProto int) []store.ServerID {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	var out []store.ServerID
+	for id, p := range e.peers {
+		if id != 0 && p != nil && !p.removed && p.conn != nil && p.hasHave && !p.peerWaiting && p.conn.protoVersion >= minProto {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // QuorumInfo returns the current multi-master quorum status of this node (specs/025 §6, D-0010).
 // HasQuorum is true iff this node has finished its initial copy and (ConnectedSynced + 1) > TotalServers / 2.
 func (e *Engine) QuorumInfo() QuorumStatus {
@@ -741,8 +758,21 @@ func (e *Engine) QuorumInfo() QuorumStatus {
 // or the engine stops (specs/025 §4). Returns nil immediately when seq == 0 or no remote peers
 // are connected.
 func (e *Engine) WaitPeerReplication(ctx context.Context, origin store.ServerID, seq uint64) error {
-	if seq == 0 {
+	return e.WaitPeerReplicationForVersion(ctx, origin, seq, store.Version{})
+}
+
+// WaitPeerReplicationForVersion blocks until every currently connected, non-removed, non-waiting
+// remote peer has replicated (origin, seq, ver) or disconnects, or until ctx is canceled or the
+// engine stops (specs/025 §4). In addition to direct sequence confirmation via peerHave[origin] >= seq,
+// an older-protocol peer held back by higher-protocol batches is considered satisfied as soon as a
+// protocol-filtered snapshot has delivered compatible state at or past ver (compatSnapClocks[origin] >= ver).
+func (e *Engine) WaitPeerReplicationForVersion(ctx context.Context, origin store.ServerID, seq uint64, ver store.Version) error {
+	if seq == 0 && ver.IsZero() {
 		return nil
+	}
+	type compatPeerCheck struct {
+		conn   *peerConn
+		heldV3 bool
 	}
 	for {
 		e.mu.RLock()
@@ -751,17 +781,45 @@ func (e *Engine) WaitPeerReplication(ctx context.Context, origin store.ServerID,
 			return context.Canceled
 		}
 		allConfirmed := true
+		var compatChecks []compatPeerCheck
 		for _, p := range e.peers {
 			if p == nil || p.removed || p.conn == nil || p.peerWaiting {
 				continue
 			}
-			if !p.hasHave || p.peerHave[origin] < seq {
+			if !p.hasHave {
 				allConfirmed = false
 				break
 			}
+			if seq > 0 && p.peerHave[origin] >= seq {
+				continue
+			}
+			if !ver.IsZero() && p.conn.protoVersion > 0 && p.conn.protoVersion < ProtocolVersion {
+				compatChecks = append(compatChecks, compatPeerCheck{
+					conn:   p.conn,
+					heldV3: p.heldV3Batches,
+				})
+				continue
+			}
+			allConfirmed = false
+			break
 		}
 		ch := e.peerStateCh
 		e.mu.RUnlock()
+
+		if allConfirmed {
+			for _, chk := range compatChecks {
+				chk.conn.mu.Lock()
+				snapVer := chk.conn.compatSnapClocks[origin]
+				satisfied := !chk.conn.closed &&
+					(chk.heldV3 || chk.conn.snapOmittedForProto) &&
+					!snapVer.IsZero() && !snapVer.Less(ver)
+				chk.conn.mu.Unlock()
+				if !satisfied {
+					allConfirmed = false
+					break
+				}
+			}
+		}
 		if allConfirmed {
 			return nil
 		}
@@ -1310,6 +1368,9 @@ func (e *Engine) setPeerHeldV3(peerID store.ServerID, held bool) {
 			if warnLabel == "" {
 				warnLabel = peerID.String()
 			}
+		}
+		if prev != held || held {
+			e.notifyPeerStateLocked()
 		}
 	}
 	e.mu.Unlock()

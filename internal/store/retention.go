@@ -793,12 +793,17 @@ func loadReferencedManagedKeyVersions(t *txn) (map[managedKeyVerRef]struct{}, er
 			if perr != nil {
 				return fmt.Errorf("retention: zone-cert %q: %w", id, perr)
 			}
-			if data.KeyID != "" && data.KeyVersion > 0 {
+			if data.KeyID != "" && (data.KeyVersion > 0 || data.PendingKeyVersion > 0) {
 				keyZone, zerr := resolveCertKeyZoneBytes(zone, data.KeyIsGlobal, data.KeyZone)
 				if zerr != nil {
 					return fmt.Errorf("retention: zone-cert %q: %w", id, zerr)
 				}
-				refs[managedKeyVerRef{zone: keyZone, keyID: data.KeyID, version: data.KeyVersion}] = struct{}{}
+				if data.KeyVersion > 0 {
+					refs[managedKeyVerRef{zone: keyZone, keyID: data.KeyID, version: data.KeyVersion}] = struct{}{}
+				}
+				if data.PendingKeyVersion > 0 {
+					refs[managedKeyVerRef{zone: keyZone, keyID: data.KeyID, version: data.PendingKeyVersion}] = struct{}{}
+				}
 			}
 			return nil
 		},

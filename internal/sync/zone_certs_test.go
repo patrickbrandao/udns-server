@@ -683,3 +683,182 @@ func TestZoneCertsSnapshotV4WithPrunedV5Batch(t *testing.T) {
 		}
 	}
 }
+
+func TestSyncedPeerIDsForProtocolExcludesV4Peers(t *testing.T) {
+	// Mixed 3-node cluster: n1 (v5), n2 (v5), and n3 (v4).
+	n1 := startTestNode(t, nodeConfig{
+		name:        "proto-n1-v5",
+		newGroup:    true,
+		protocolMin: MinProtocolVersion,
+		protocolMax: ProtocolVersion,
+		software:    "0.20.0-test",
+	})
+	n2 := startTestNode(t, nodeConfig{
+		name:        "proto-n2-v5",
+		peers:       []string{n1.engine.Addr()},
+		protocolMin: MinProtocolVersion,
+		protocolMax: ProtocolVersion,
+		software:    "0.20.0-test",
+	})
+	n3 := startTestNode(t, nodeConfig{
+		name:        "proto-n3-v4",
+		peers:       []string{n1.engine.Addr()},
+		protocolMin: MinProtocolVersion,
+		protocolMax: PreviousProtocolVersion,
+		software:    "0.19.0-test",
+	})
+	waitAllSynchronized(t, 10*time.Second, n1, n2, n3)
+
+	// QuorumInfo and SyncedPeerIDs MUST include both n2 (v5) and n3 (v4) to preserve
+	// anti-split-brain majority during rolling upgrades.
+	q := n1.engine.QuorumInfo()
+	if !q.SelfReady || !q.HasQuorum || q.TotalServers != 3 || q.ConnectedSynced != 2 {
+		t.Fatalf("mixed 3-node QuorumInfo = %+v, want TotalServers=3 ConnectedSynced=2 HasQuorum=true", q)
+	}
+	wantAll := []store.ServerID{n2.store.ServerID(), n3.store.ServerID()}
+	slices.Sort(wantAll)
+	if got := n1.engine.SyncedPeerIDs(); !slices.Equal(got, wantAll) {
+		t.Fatalf("SyncedPeerIDs() = %v, want %v", got, wantAll)
+	}
+	if got := n1.engine.SyncedPeerIDsForProtocol(PreviousProtocolVersion); !slices.Equal(got, wantAll) {
+		t.Fatalf("SyncedPeerIDsForProtocol(4) = %v, want %v", got, wantAll)
+	}
+
+	// SyncedPeerIDsForProtocol(5) MUST exclude v4 peer n3 and return only v5 peer n2.
+	wantV5 := []store.ServerID{n2.store.ServerID()}
+	if got := n1.engine.SyncedPeerIDsForProtocol(ProtocolVersion); !slices.Equal(got, wantV5) {
+		t.Fatalf("SyncedPeerIDsForProtocol(5) = %v, want %v", got, wantV5)
+	}
+	if got := n1.engine.SyncedPeerIDsForProtocol(ProtocolVersion + 1); len(got) != 0 {
+		t.Fatalf("SyncedPeerIDsForProtocol(6) = %v, want empty", got)
+	}
+
+	// Stop v5 peer n2: n1 (v5) + n3 (v4) still maintain quorum (2 of 3), while v5 election peer list becomes empty.
+	n2.stop()
+	waitFor(t, 5*time.Second, "n1 sees n3 (v4) keeping quorum without v5 peers", func() bool {
+		q := n1.engine.QuorumInfo()
+		return q.TotalServers == 3 && q.ConnectedSynced == 1 && q.HasQuorum &&
+			slices.Equal(n1.engine.SyncedPeerIDs(), []store.ServerID{n3.store.ServerID()})
+	})
+	if got := n1.engine.SyncedPeerIDsForProtocol(ProtocolVersion); len(got) != 0 {
+		t.Fatalf("SyncedPeerIDsForProtocol(5) after n2 stop = %v, want empty", got)
+	}
+}
+
+func TestWaitPeerReplicationForVersionUnblocksV4PeerHeldByV5Batch(t *testing.T) {
+	ctx := t.Context()
+
+	nodeA := startTestNode(t, nodeConfig{
+		name:        "waitv4-node-a-v5",
+		newGroup:    true,
+		protocolMin: MinProtocolVersion,
+		protocolMax: ProtocolVersion,
+		software:    "0.20.0-test",
+	})
+	nodeB := startTestNode(t, nodeConfig{
+		name:        "waitv4-node-b-v4",
+		peers:       []string{nodeA.engine.Addr()},
+		protocolMin: MinProtocolVersion,
+		protocolMax: PreviousProtocolVersion,
+		software:    "0.19.0-test",
+	})
+	waitAllSynchronized(t, 10*time.Second, nodeA, nodeB)
+
+	z := mustName(t, "dns01-upgrade.example.")
+	nodeA.createZone("dns01-upgrade.example.")
+	waitAllSynchronized(t, 10*time.Second, nodeA, nodeB)
+
+	// Zero seq + zero version returns nil immediately.
+	if err := nodeA.engine.WaitPeerReplicationForVersion(ctx, nodeA.store.ServerID(), 0, store.Version{}); err != nil {
+		t.Fatalf("WaitPeerReplicationForVersion(0, zero) = %v", err)
+	}
+
+	// Commit a v5 batch on nodeA so nodeB (v4) becomes held behind the withheld v5 batch.
+	mk, err := store.ManagedKeyEditItem(z, "default", store.ManagedKeyData{Algorithm: "ecdsa-p384", CurrentVersion: 1}, store.Version{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zc, err := store.ZoneCertificateEditItem(z, store.DefaultZoneCertID, store.ZoneCertificateData{
+		Scope: store.ZoneCertScopeZone, Mode: store.ZoneCertModeACME, Enabled: true, DNS01Enabled: true,
+		Status: store.ZoneCertStatusIssuing,
+	}, store.Version{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nodeA.store.Commit(ctx, store.Edit{
+		Author: "admin", Source: store.SourceAPI,
+		Items: []store.EditItem{mk, zc},
+	}); err != nil {
+		t.Fatalf("commit v5 batch: %v", err)
+	}
+	waitFor(t, 5*time.Second, "nodeA marks nodeB (v4) as holding v5 batch", func() bool {
+		return hasWarningCode(nodeA.engine.Status().Warnings, WarningIncompatibleVersion)
+	})
+
+	// Commit a subsequent v2 DNS-01 _acme-challenge TXT RRset on nodeA.
+	challengeName := mustName(t, "_acme-challenge.dns01-upgrade.example.")
+	txt1, err := dns.ParseRRset(challengeName, dns.TypeTXT, 60, []string{`"token-round-1"`}, z)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res1, err := nodeA.store.Commit(ctx, store.Edit{
+		Author: "cert-engine", Source: store.SourceAPI,
+		Items: []store.EditItem{{Key: store.RRsetKey(z, challengeName, dns.TypeTXT), Value: store.Value{RRset: &txt1}}},
+	})
+	if err != nil {
+		t.Fatalf("commit v2 TXT #1: %v", err)
+	}
+
+	// WaitPeerReplicationForVersion MUST return promptly (well under 15s) as soon as the
+	// v4-filtered snapshot delivers the v2 TXT state, even though nodeB's peerHave stays capped.
+	start := time.Now()
+	waitCtx1, cancel1 := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel1()
+	if err := nodeA.engine.WaitPeerReplicationForVersion(waitCtx1, res1.Origin, res1.Seq, res1.Version); err != nil {
+		t.Fatalf("WaitPeerReplicationForVersion(v2 TXT #1 behind v5 batch) failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("WaitPeerReplicationForVersion(v2 TXT #1) took %v, expected fast return", elapsed)
+	}
+	waitFor(t, 3*time.Second, "nodeB (v4) serves v2 TXT #1 from filtered snapshot", func() bool {
+		_, err := nodeB.store.Item(ctx, store.RRsetKey(z, challengeName, dns.TypeTXT))
+		return err == nil
+	})
+
+	// A second subsequent v2 TXT update must also wait for the new version and unblock promptly.
+	txt2, err := dns.ParseRRset(challengeName, dns.TypeTXT, 60, []string{`"token-round-2"`}, z)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2, err := nodeA.store.Commit(ctx, store.Edit{
+		Author: "cert-engine", Source: store.SourceAPI,
+		Items: []store.EditItem{{Key: store.RRsetKey(z, challengeName, dns.TypeTXT), Base: res1.Version, Value: store.Value{RRset: &txt2}}},
+	})
+	if err != nil {
+		t.Fatalf("commit v2 TXT #2: %v", err)
+	}
+	waitCtx2, cancel2 := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel2()
+	if err := nodeA.engine.WaitPeerReplicationForVersion(waitCtx2, res2.Origin, res2.Seq, res2.Version); err != nil {
+		t.Fatalf("WaitPeerReplicationForVersion(v2 TXT #2 behind v5 batch) failed: %v", err)
+	}
+
+	// A pure v5 write after TXT #2 must NOT advance compatSnapClocks past res2.Version,
+	// so waiting on the pure v5 batch version must time out rather than falsely succeeding.
+	mk2, err := store.ManagedKeyEditItem(dns.Name{}, "v5-only-key", store.ManagedKeyData{Algorithm: "ml-dsa-65"}, store.Version{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v5Res, err := nodeA.store.Commit(ctx, store.Edit{
+		Author: "admin", Source: store.SourceAPI,
+		Items: []store.EditItem{mk2},
+	})
+	if err != nil {
+		t.Fatalf("commit pure v5 batch: %v", err)
+	}
+	shortCtx, cancelShort := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancelShort()
+	if err := nodeA.engine.WaitPeerReplicationForVersion(shortCtx, v5Res.Origin, v5Res.Seq, v5Res.Version); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WaitPeerReplicationForVersion(pure v5 batch) = %v, want DeadlineExceeded", err)
+	}
+}

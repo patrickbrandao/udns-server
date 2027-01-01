@@ -2123,3 +2123,122 @@ func TestRetentionCertificatesZeroTimestampsFailClosedAndCrossZone(t *testing.T)
 		)
 	})
 }
+
+func TestPurgeProtectsPendingKeyVersion(t *testing.T) {
+	ctx := t.Context()
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	pastRep := t0.Add(-200 * 24 * time.Hour)
+	z := name("pending-key.example.")
+
+	srv := newServer(t)
+	srv.clock = t0
+	s := srv.Store
+	srv.commit(t, newZone("pending-key.example.")...)
+
+	// Zone-scoped key with versions 1 (retired, unreferenced), 2 (retired, referenced ONLY by PendingKeyVersion),
+	// and 3 (active CurrentVersion).
+	mkZone, _ := ManagedKeyEditItem(z, "rot-key", ManagedKeyData{Algorithm: "ecdsa-p384", CurrentVersion: 3}, Version{})
+	mkv1, _ := ManagedKeyVersionEditItem(z, "rot-key", 1, ManagedKeyVersionData{
+		Algorithm: "ecdsa-p384", Status: ManagedKeyStatusRetired, ReplacedAt: &pastRep,
+	}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("rot-k1")}, Version{})
+	mkv2, _ := ManagedKeyVersionEditItem(z, "rot-key", 2, ManagedKeyVersionData{
+		Algorithm: "ecdsa-p384", Status: ManagedKeyStatusRetired, ReplacedAt: &pastRep,
+	}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("rot-k2")}, Version{})
+	mkv3, _ := ManagedKeyVersionEditItem(z, "rot-key", 3, ManagedKeyVersionData{
+		Algorithm: "ecdsa-p384", Status: ManagedKeyStatusActive,
+	}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("rot-k3")}, Version{})
+
+	// Global key with version 1 (retired, referenced ONLY by PendingKeyVersion on a cert whose KeyVersion is 0)
+	// and version 2 (active CurrentVersion).
+	mkGlob, _ := ManagedKeyEditItem(dns.Name{}, "glob-pending", ManagedKeyData{Algorithm: "ml-dsa-65", CurrentVersion: 2}, Version{})
+	mkvGlob1, _ := ManagedKeyVersionEditItem(dns.Name{}, "glob-pending", 1, ManagedKeyVersionData{
+		Algorithm: "ml-dsa-65", Status: ManagedKeyStatusRetired, ReplacedAt: &pastRep,
+	}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("glob-k1")}, Version{})
+	mkvGlob2, _ := ManagedKeyVersionEditItem(dns.Name{}, "glob-pending", 2, ManagedKeyVersionData{
+		Algorithm: "ml-dsa-65", Status: ManagedKeyStatusActive,
+	}, &ManagedKeyVersionPrivate{PKCS8DER: []byte("glob-k2")}, Version{})
+
+	// Cert 1: active with KeyVersion=3 and PendingKeyVersion=2 on zone key.
+	zcZone, _ := ZoneCertificateEditItem(z, DefaultZoneCertID, ZoneCertificateData{
+		Scope: ZoneCertScopeZone, Mode: ZoneCertModeACME, Enabled: true,
+		KeyID: "rot-key", KeyVersion: 3, PendingKeyVersion: 2,
+		Status: ZoneCertStatusRenewing, CurrentVersion: 1,
+	}, Version{})
+	zcvZone, _ := ZoneCertificateVersionEditItem(z, DefaultZoneCertID, 1, ZoneCertificateVersionData{
+		Mode: ZoneCertModeACME, KeyID: "rot-key", KeyVersion: 3,
+	}, Version{})
+
+	// Cert 2: initial issuance with KeyVersion=0 and PendingKeyVersion=1 on global key.
+	zcGlob, _ := ZoneCertificateEditItem(z, "app.pending-key.example", ZoneCertificateData{
+		Scope: ZoneCertScopeRecord, Mode: ZoneCertModeACME, Enabled: true,
+		KeyIsGlobal: true, KeyID: "glob-pending", KeyVersion: 0, PendingKeyVersion: 1,
+		Status: ZoneCertStatusIssuing,
+	}, Version{})
+
+	srv.commit(t, mkZone, mkv1, mkv2, mkv3, mkGlob, mkvGlob1, mkvGlob2, zcZone, zcvZone, zcGlob)
+
+	// Purge past retention cutoff: unreferenced rot-key:1 is purged, while rot-key:2 and glob-pending:1
+	// MUST be protected because they are referenced by PendingKeyVersion!
+	srv.clock = t0.Add(MinRetentionCertificates + 24*time.Hour)
+	rep, err := s.Purge(ctx, RetentionOptions{Certificates: MinRetentionCertificates})
+	if err != nil {
+		t.Fatalf("Purge with PendingKeyVersion active: %v", err)
+	}
+	if rep.ManagedKeyVersions != 1 {
+		t.Fatalf("Purge with PendingKeyVersion = %+v, want ManagedKeyVersions=1", rep)
+	}
+	if _, err := s.GetManagedKeyVersion(ctx, z, "rot-key", 1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unreferenced rot-key:1 should be purged, err=%v", err)
+	}
+	if _, err := s.GetManagedKeyVersion(ctx, z, "rot-key", 2); err != nil {
+		t.Fatalf("rot-key:2 referenced by PendingKeyVersion must stay: %v", err)
+	}
+	if _, err := s.GetManagedKeyVersion(ctx, dns.Name{}, "glob-pending", 1); err != nil {
+		t.Fatalf("glob-pending:1 referenced by PendingKeyVersion (with KeyVersion=0) must stay: %v", err)
+	}
+
+	// Clear PendingKeyVersion on both certificates: both retired versions become eligible and are purged.
+	zcZoneRec, err := s.GetZoneCertificate(ctx, z, DefaultZoneCertID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zcZoneRec.Data.PendingKeyVersion = 0
+	zcZoneClear, _ := ZoneCertificateEditItem(z, DefaultZoneCertID, zcZoneRec.Data, zcZoneRec.Version)
+
+	zcGlobRec, err := s.GetZoneCertificate(ctx, z, "app.pending-key.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	zcGlobRec.Data.PendingKeyVersion = 0
+	zcGlobClear, _ := ZoneCertificateEditItem(z, "app.pending-key.example", zcGlobRec.Data, zcGlobRec.Version)
+
+	srv.commit(t, zcZoneClear, zcGlobClear)
+
+	rep, err = s.Purge(ctx, RetentionOptions{Certificates: MinRetentionCertificates})
+	if err != nil {
+		t.Fatalf("Purge after clearing PendingKeyVersion: %v", err)
+	}
+	if rep.ManagedKeyVersions != 2 {
+		t.Fatalf("Purge after clearing PendingKeyVersion = %+v, want ManagedKeyVersions=2", rep)
+	}
+	if _, err := s.GetManagedKeyVersion(ctx, z, "rot-key", 2); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("rot-key:2 should be purged after clearing PendingKeyVersion, err=%v", err)
+	}
+	if _, err := s.GetManagedKeyVersion(ctx, dns.Name{}, "glob-pending", 1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("glob-pending:1 should be purged after clearing PendingKeyVersion, err=%v", err)
+	}
+
+	// Verify exported IsActiveZoneCert helper covers ACME enabled, manual active, and disabled cases.
+	if !IsActiveZoneCert(ZoneCertificateData{Enabled: true}) {
+		t.Fatal("IsActiveZoneCert(Enabled=true) = false, want true")
+	}
+	if !IsActiveZoneCert(ZoneCertificateData{Mode: ZoneCertModeManual, CurrentVersion: 1, Status: ZoneCertStatusActive}) {
+		t.Fatal("IsActiveZoneCert(manual active v1) = false, want true")
+	}
+	if IsActiveZoneCert(ZoneCertificateData{Mode: ZoneCertModeManual, CurrentVersion: 1, Status: ZoneCertStatusDisabled}) {
+		t.Fatal("IsActiveZoneCert(manual disabled) = true, want false")
+	}
+	if IsActiveZoneCert(ZoneCertificateData{Mode: ZoneCertModeACME, Enabled: false, CurrentVersion: 1, Status: ZoneCertStatusActive}) {
+		t.Fatal("IsActiveZoneCert(acme disabled) = true, want false")
+	}
+}
