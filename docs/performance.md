@@ -19,6 +19,19 @@ edit alone, and [dns.md](dns.md#time-and-memory) the one of DNSSEC.
 | Private key management (BIND import, zero-drop TLS/CSR, ACME `keyChange`, `rotate-master-key`) | ≤ 256 MiB RAM, `0` dropped connections, `0` leaks | `specs/020` / `D-0071` |
 | Dynamic `$GENERATE` & on-the-fly RFC 4470 DNSSEC (IPv6 `/64` O(1), *water torture*, `v3 ↔ v4`) | ≥ 10,000 DNS queries/s, ≤ 5 ms, ≤ 256 MiB RAM, `0` leaks | `specs/023` / `D-0072` |
 | Global record search across 500 zones / 50,000 records (RE2 linear, no ReDoS) | ≤ 150 ms p99, ≤ 256 MiB RAM, `0` leaks | `specs/024` RNF-02 / `D-0073` |
+| Automatic zone/record TLS certificates, PQC vault & P2P `v5` (`v0.19.1 ↔ v0.20.0`) | Zero hot-path overhead, ≤ 256 MiB RAM, `0` leaks, `0` invalid batches | `specs/025` RNF-01 / `D-0074` |
+
+## Phase F23 automatic zone/record certificates, PQC vault, and P2P `v5` E2E verification (`v0.19.1` baseline / `v0.20.0`)
+
+Measured on Phase F23 (`task 167`, macOS `Darwin 27.2.0 arm64`, Docker Engine `linux/aarch64`, Go `go1.27.5`,
+`2027-01-01`) in read-only, non-root `1 CPU / 256 MB` containers (`specs/003`), including real rolling-upgrade
+verification against the `tmsoftbrasil/udns-server:0.19.1` (`v4`) release baseline:
+
+| Suite | Workload & container limits | Measured result (`v0.19.1 ↔ v0.20.0` F23) |
+|---|---|---|
+| `make zone-certs` (`specs/025`, `D-0034`, `D-0074`) | 3-node P2P `v5` cluster (`1 CPU / 256 MB` each) + strict-policy node + in-network HTTPS ACME CA (`ca_bundle_file`, EAB `HS256`, ACME Profiles, ARI RFC 9773, `keyChange`, `revokeCert`, PQC ML-DSA RFC 9881/9964) + DNS root/TLD/resolver mock (`root_hints_file`): DNSSEC 2-TXT issuance + external TXT preservation/cleanup + per-record `mail.<zone>`, iterative vs `resolvers` delegation & ZeroSSL `sectigo.com` CAA (`0` CA calls), rendezvous election + `require_quorum` (`1/3` vs `2/3`) + non-elected `ETag`/`304`, real `tmsoftbrasil/udns-server:0.19.1 (v4) ↔ v5` rolling upgrade, manual upload (`400d` vault-match + `7d` imported), `rotate_on_renew` `false`/`true`, 7 PQC/classical vault algorithms + PKCS#10 CSR + `seed`/`expanded`/`both`, `90d`/`5y`/`30y` retention, multi-tenant + both default/strict modes of all 4 `keys.*`/`mcp.*` controls, real CLI `udns-server cert pull` (`--once`/`--watch`), and zero-leak scan | Passed (all 7 scenarios + `v0.19.1 ↔ v5` rolling upgrade); DNSSEC `RRSIG` verified (`5`), simultaneous 2-TXT pairs (`6`), EAB `HS256` (`2`), `profile=classic`, ARI (`1` GET, `2` `replaces`), `keyChange` (`1`), `revokeCert` (`1`), PQC ML-DSA (`1` account + `1` leaf); `0` CA calls during `waiting_delegation`/`caa_blocked`; `1/3` no-quorum refused `409` while downloads stayed `200`; `v0.19.1 → v5` in-place volume upgrade converged 100% with `0` `invalid_batches`; `cgroup memory.peak` = `151.3 MiB` (`ns1`), `46.3 MiB` (`ns2`), `41.8 MiB` (`ns3`), `71.6 MiB` (`strict`), `93.7 MiB` (`rollnew`), `23.2 MiB` (`rollold v5`); `50` files scanned against `47` secret canaries + PEM markers with `0` leaks |
+| `make mcp` (`specs/012`, `specs/020`–`025`) | Independent Streamable HTTP JSON-RPC 2.0 client across all 73 tools (24 core + 2 F22 navigation + 20 F20 key management + 5 F21 `$GENERATE` + 22 F23 zone-cert/PQC managed-key tools), `mcp.key_management` (`disabled=57`, `export_only=60`, `lifecycle=70`, `full=73`), `mcp.zone_certificates_private_key` (`true=73` vs `false=71`), `record_rules` self-service + `download_zone_certificates` viewer, prompt-injection invariance, and 10 token roles | Passed in `50 s`; all `73` tools verified with `origin="mcp"` in history and `audit_log`, prompt-injection byte-for-byte unchanged, `516` role-matrix checks passed (`0` failures), `0` audit secret leaks |
+| `make sync` (`specs/008`, `D-0012`, `D-0034`) | 5-node mesh behind 100 ms one-way latency proxy (200 ms RTT), chaos + 6 `SIGKILL` cycles + snapshot recovery, slow-peer drop, `SIGHUP` secret rotation, bidirectional `v4 ↔ v5` compatibility (with `v5` PQC managed key replication & anti-HOL withholding), and `D-0012` channel attacks | Passed; all-4-peers propagation (`n=200`): `p50=242 ms`, `p95=329 ms`, `p99=359 ms`, `max=374 ms`, `100.00% ≤ 1 s`; `SIGHUP` rotation `max_disconnect=0 s`; bidirectional `v4 ↔ v5` + `v5` PQC key withholding verified with `0` `invalid_batches` (`v99` refused with `incompatible_version`) |
 
 ## Phase F22 advanced navigation, tree, pagination, and global search E2E verification (`v0.19.0`)
 
@@ -338,6 +351,7 @@ make multitenancy
 make keys
 make generate
 make navigation
+make zone-certs
 ```
 
 The cost of each request in a large zone, and of each edit in memory, without the network:

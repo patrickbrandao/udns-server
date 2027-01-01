@@ -1059,7 +1059,7 @@ func (r *runner) runVersionCompatScenario(ctx context.Context, adminTok string) 
 	prevEngine, err := usync.New(usync.Options{
 		Store:       prevStore,
 		ServerName:  fmt.Sprintf("v%d-compat-peer.sync.test", usync.PreviousProtocolVersion),
-		Software:    "0.17.0-compat",
+		Software:    "0.19.1-compat",
 		Listen:      "127.0.0.1:0",
 		Peers:       []string{r.nodes[0].SyncAddr},
 		GroupSecret: []byte(r.cfg.GroupSecret),
@@ -1096,7 +1096,31 @@ func (r *runner) runVersionCompatScenario(ctx context.Context, adminTok string) 
 			usync.PreviousProtocolVersion, usync.ProtocolVersion, prevEngine.Status())
 	}
 
-	// Direction 1: current ProtocolVersion (ns1) -> previous-version peer.
+	// Verify v5 item replication (managed PQC key) between v5 peers (ns1 -> ns2) while the v4
+	// peer is connected, AND prove anti-HOL: a normal RRset written AFTER the withheld v5 item
+	// still replicates cleanly to the v4 peer with 0 invalid_batches (specs/025, D-0034).
+	code, raw, _, err := r.api.doJSON(ctx, "POST", r.nodes[0].HTTPSURL+"/api/v1/zones/"+zone+"/keys", "", adminTok, "", map[string]any{
+		"key_id":    "sync-v5-pqc",
+		"algorithm": "ml-dsa-65",
+	})
+	if err != nil || (code != 201 && code != 200) {
+		return fmt.Errorf("create v5 managed key on %s: status=%d err=%w body=%s", r.nodes[0].Name, code, err, string(raw))
+	}
+	v5Synced := false
+	deadline = time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		gc, _, _, gErr := r.api.doJSON(ctx, "GET", r.nodes[1].HTTPSURL+"/api/v1/zones/"+zone+"/keys/sync-v5-pqc", "", adminTok, "", nil)
+		if gErr == nil && gc == 200 {
+			v5Synced = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !v5Synced {
+		return fmt.Errorf("v5 managed key sync-v5-pqc did not replicate from %s to %s", r.nodes[0].Name, r.nodes[1].Name)
+	}
+
+	// Direction 1: current ProtocolVersion (ns1) -> previous-version peer (after withheld v5 item).
 	if _, err := r.api.putRRset(ctx, r.nodes[0].HTTPSURL, adminTok, zone, "from-curr", "TXT", 60, []string{`"hello-prev"`}, "*"); err != nil {
 		return err
 	}
@@ -1128,6 +1152,16 @@ func (r *runner) runVersionCompatScenario(ctx context.Context, adminTok string) 
 	if !currToPrevOK {
 		return fmt.Errorf("v%d -> v%d synchronization failed: from-curr TXT not received by v%d peer",
 			usync.ProtocolVersion, usync.PreviousProtocolVersion, usync.PreviousProtocolVersion)
+	}
+	if _, kErr := prevStore.Item(ctx, store.Key{Kind: store.KindManagedKey, Zone: zName, ID: "sync-v5-pqc"}); !errors.Is(kErr, store.ErrNotFound) {
+		return fmt.Errorf("v%d peer unexpectedly received withheld v%d KindManagedKey item (err=%w)",
+			usync.PreviousProtocolVersion, usync.ProtocolVersion, kErr)
+	}
+	if mText, mErr := r.api.fetchMetrics(ctx, r.nodes[0].MetricsURL); mErr != nil {
+		return mErr
+	} else if inv := parseMetricValue(mText, "udns_sync_invalid_batches_total"); inv != 0 {
+		return fmt.Errorf("%s reported udns_sync_invalid_batches_total=%.0f during v%d<->v%d sync, want 0",
+			r.nodes[0].Name, inv, usync.PreviousProtocolVersion, usync.ProtocolVersion)
 	}
 
 	// Direction 2: previous-version peer -> current ProtocolVersion (ns1 and ns2).

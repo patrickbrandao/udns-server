@@ -1,22 +1,24 @@
 #!/bin/sh
-# Step [mcp] of `make check-full` (specs/010, specs/012, specs/020, specs/021, specs/022, specs/023, specs/024; tasks 180, 115, 119, 130, 140, 149):
+# Step [mcp] of `make check-full` (specs/010, specs/012, specs/020-025; tasks 180, 115, 119, 130, 140, 149, 167):
 # runs an independent Streamable HTTP JSON-RPC 2.0 MCP client against real udns-server
-# containers (across all 3 mcp.key_management modes: disabled, lifecycle default, and full)
-# to verify end-to-end:
+# containers (across all 3 mcp.key_management modes: disabled, lifecycle default, and full,
+# plus mcp.zone_certificates_private_key=false) to verify end-to-end:
 #   1. Transport & auth enforcement: anonymous, web session cookie, Basic auth, revoked token,
 #      unencrypted HTTP (403 insecure_connection), and GET /mcp (405) are all refused;
 #   2. Full MCP protocol lifecycle (initialize 2025-03-26 & 2024-11-05, notifications/initialized,
-#      ping, tools/list, tools/call across all 51 tools: 24 core/view/record-group tools + 2 F22
+#      ping, tools/list, tools/call across all 73 tools: 24 core/view/record-group tools + 2 F22
 #      navigation tools [get_domain_tree, search_records] + 20 F20 private-key tools + 5 F21
-#      $GENERATE tools), numbered pagination & limit="all" in list_zones/list_records, and
-#      origin="mcp" verified in REST history/audit;
-#   3. All 3 mcp.key_management modes (disabled=35, lifecycle=48, full=51, export_only=38) and token
-#      capabilities (manage_keys / export_private_keys / manage_generate), DestructiveHint +
+#      $GENERATE tools + 22 F23 zone-certificate & PQC managed-key tools), numbered pagination &
+#      limit="all" in list_zones/list_records, and origin="mcp" verified in REST history/audit;
+#   3. All 3 mcp.key_management modes (disabled=57, lifecycle=70, full=73, export_only=60),
+#      mcp.zone_certificates_private_key (true=73 vs false=71), token capabilities (manage_keys /
+#      export_private_keys / manage_generate / download_zone_certificates), DestructiveHint +
 #      confirm_target, and Pragma: no-cache;
 #   4. Prompt-injection isolation: inserting an adversarial TXT record never alters tools/list;
-#   5. Complete role matrix across all 7 regular token roles + 3 key-capable token roles x all 51
-#      tools + explicit KindGroupPermission, view isolation, F22 tree/search isolation &
-#      manage_generate (D-0053, D-0067, D-0070, D-0071, D-0072, D-0073).
+#   5. Complete role matrix across all 7 regular token roles + 3 key-capable token roles x all 73
+#      tools + explicit KindGroupPermission, view isolation, F22 tree/search isolation,
+#      manage_generate, and F23 record_rules self-service & download_zone_certificates (D-0053,
+#      D-0067, D-0070, D-0071, D-0072, D-0073, D-0074).
 #
 # Usage: scripts/check-mcp.sh <output dir>
 set -eu
@@ -81,14 +83,37 @@ run() {
 }
 
 arch=$(docker version --format '{{.Server.Arch}}')
-mkdir -p "$work/image/data" "$work/pki"
+mkdir -p "$work/image/data" "$work/pki" "$work/cfg"
 
 CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -o "$work/image/udns-server" ./cmd/udns-server
+CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -o "$work/image/mcp" ./test/mcp
 go build -o "$work/mcp-host" ./test/mcp
-chmod 0755 "$work" "$work/image/udns-server" "$work/mcp-host"
+chmod 0755 "$work" "$work/image/udns-server" "$work/image/mcp" "$work/mcp-host" "$work/cfg"
 chmod 0700 "$work/image/data"
 
 "$work/mcp-host" cert -dir "$work/pki"
+
+cat >"$work/cfg/config.yaml" <<'EOF'
+zone_certificates:
+  enabled: true
+  default_enabled: false
+  default_profile: mcp-ca
+  require_quorum: false
+  delegation_check:
+    mode: disabled
+  profiles:
+    mcp-ca:
+      directory: https://mcp-acme:8443/directory
+      email: ops@mcp.test
+      accept_terms: true
+      ca_bundle_file: /pki/ca.crt
+      caa_identities:
+        - mcp-acme.test
+      account_key_algorithm: ecdsa-p384
+      default_key_algorithm: ecdsa-p384
+      ari_enabled: false
+EOF
+chmod 0644 "$work/cfg/config.yaml"
 
 case $(tar --version 2>&1) in
 *"GNU tar"*) owner="--owner=10001 --group=10001" ;;
@@ -96,7 +121,7 @@ case $(tar --version 2>&1) in
 esac
 # shellcheck disable=SC2086 # Two or four words.
 COPYFILE_DISABLE=1 tar --format ustar --numeric-owner $owner -cf "$work/image.tar" \
-	-C "$work/image" udns-server data
+	-C "$work/image" udns-server mcp data
 
 docker_import() { exec docker import "$work/image.tar" "$image" >"$work/import.log" 2>&1; }
 if ! run docker_import; then
@@ -106,8 +131,27 @@ if ! run docker_import; then
 fi
 
 docker network create "$net" >/dev/null
-for v in mcp1 mcp-dis mcp-full; do
+for v in mcp1 mcp-dis mcp-full mcp-nopriv; do
 	docker volume create "$name-$v" >/dev/null
+done
+
+# Start isolated mock ACME CA container so all 22 F23 MCP tools (including live renew, revoke,
+# and roll_zone_acme_account_key) execute against a real TLS ACME server inside the Docker network.
+docker run -d --pull never --name "$name-acme" --network "$net" --network-alias mcp-acme \
+	--user 10001:10001 --read-only --ipc none --cap-drop ALL --security-opt no-new-privileges \
+	--cpus 1 --memory 128m --memory-swap 128m --pids-limit 128 --ulimit nofile=1024:2048 \
+	-v "$work/pki:/pki:ro" \
+	-p 127.0.0.1::8443/tcp \
+	"$image" /mcp acme-ca -listen :8443 -cert /pki/server.crt -key /pki/server.key -ca-cert /pki/ca.crt -ca-key /pki/ca.key >/dev/null
+
+acme_port=$(docker port "$name-acme" 8443/tcp | head -n 1)
+i=0
+while [ "$i" -lt 80 ]; do
+	if [ -n "$acme_port" ] && curl -sf --cacert "$work/pki/ca.crt" "https://$acme_port/healthz" >/dev/null 2>&1; then
+		break
+	fi
+	sleep 0.1
+	i=$((i + 1))
 done
 
 password="McpE2E-$(od -An -N 12 -tx1 /dev/urandom | tr -d ' \n')"
@@ -134,7 +178,7 @@ docker run -d --pull never --name "$name-mcp1" --network "$net" --network-alias 
 	--user 10001:10001 --read-only --ipc none --cap-drop ALL --security-opt no-new-privileges \
 	--tmpfs /run:rw,noexec,nosuid,nodev,size=16m --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
 	--cpus 1 --memory 256m --memory-swap 256m --pids-limit 256 --ulimit nofile=4096:8192 \
-	-v "$name-mcp1:/data" -v "$work/pki:/pki:ro" \
+	-v "$name-mcp1:/data" -v "$work/pki:/pki:ro" -v "$work/cfg:/cfg:ro" \
 	-p 127.0.0.1::2080/tcp -p 127.0.0.1::2443/tcp -p 127.0.0.1::2055/tcp \
 	-e UDNS_SERVER_NAME=mcp1.mcp.test \
 	-e UDNS_DATA_DIR=/data \
@@ -150,7 +194,7 @@ docker run -d --pull never --name "$name-mcp1" --network "$net" --network-alias 
 	-e "UDNS_SYNC_GROUP_SECRET=$group_secret" \
 	-e UDNS_ADMIN_USERNAME=admin \
 	-e "UDNS_ADMIN_PASSWORD=$password" \
-	"$image" /udns-server serve >/dev/null
+	"$image" /udns-server serve -config /cfg/config.yaml >/dev/null
 
 wait_ready "$name-mcp1"
 
@@ -159,7 +203,7 @@ docker run -d --pull never --name "$name-mcp-dis" --network "$net" --network-ali
 	--user 10001:10001 --read-only --ipc none --cap-drop ALL --security-opt no-new-privileges \
 	--tmpfs /run:rw,noexec,nosuid,nodev,size=16m --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
 	--cpus 1 --memory 256m --memory-swap 256m --pids-limit 256 --ulimit nofile=4096:8192 \
-	-v "$name-mcp-dis:/data" -v "$work/pki:/pki:ro" \
+	-v "$name-mcp-dis:/data" -v "$work/pki:/pki:ro" -v "$work/cfg:/cfg:ro" \
 	-p 127.0.0.1::2443/tcp -p 127.0.0.1::2055/tcp \
 	-e UDNS_SERVER_NAME=mcp-dis.mcp.test \
 	-e UDNS_DATA_DIR=/data \
@@ -175,14 +219,14 @@ docker run -d --pull never --name "$name-mcp-dis" --network "$net" --network-ali
 	-e UDNS_SYNC_PEERS=mcp1:2054 \
 	-e UDNS_SYNC_NEW_GROUP=false \
 	-e "UDNS_SYNC_GROUP_SECRET=$group_secret" \
-	"$image" /udns-server serve >/dev/null
+	"$image" /udns-server serve -config /cfg/config.yaml >/dev/null
 
-# mcp-full: mcp.key_management=full peer synced with mcp1.
+# mcp-full: mcp.key_management=full + mcp.zone_certificates_private_key=true peer synced with mcp1.
 docker run -d --pull never --name "$name-mcp-full" --network "$net" --network-alias mcp-full \
 	--user 10001:10001 --read-only --ipc none --cap-drop ALL --security-opt no-new-privileges \
 	--tmpfs /run:rw,noexec,nosuid,nodev,size=16m --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
 	--cpus 1 --memory 256m --memory-swap 256m --pids-limit 256 --ulimit nofile=4096:8192 \
-	-v "$name-mcp-full:/data" -v "$work/pki:/pki:ro" \
+	-v "$name-mcp-full:/data" -v "$work/pki:/pki:ro" -v "$work/cfg:/cfg:ro" \
 	-p 127.0.0.1::2443/tcp -p 127.0.0.1::2055/tcp \
 	-e UDNS_SERVER_NAME=mcp-full.mcp.test \
 	-e UDNS_DATA_DIR=/data \
@@ -192,33 +236,61 @@ docker run -d --pull never --name "$name-mcp-full" --network "$net" --network-al
 	-e UDNS_HTTPS_CERT_FILE=/pki/server.crt \
 	-e UDNS_HTTPS_KEY_FILE=/pki/server.key \
 	-e UDNS_MCP_KEY_MANAGEMENT=full \
+	-e UDNS_MCP_ZONE_CERTIFICATES_PRIVATE_KEY=true \
 	-e UDNS_METRICS_LISTEN=:2055 \
 	-e UDNS_SYNC_LISTEN=:2054 \
 	-e UDNS_SYNC_ADVERTISE=mcp-full:2054 \
 	-e UDNS_SYNC_PEERS=mcp1:2054 \
 	-e UDNS_SYNC_NEW_GROUP=false \
 	-e "UDNS_SYNC_GROUP_SECRET=$group_secret" \
-	"$image" /udns-server serve >/dev/null
+	"$image" /udns-server serve -config /cfg/config.yaml >/dev/null
+
+# mcp-nopriv: mcp.key_management=full + mcp.zone_certificates_private_key=false peer synced with mcp1.
+docker run -d --pull never --name "$name-mcp-nopriv" --network "$net" --network-alias mcp-nopriv \
+	--user 10001:10001 --read-only --ipc none --cap-drop ALL --security-opt no-new-privileges \
+	--tmpfs /run:rw,noexec,nosuid,nodev,size=16m --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+	--cpus 1 --memory 256m --memory-swap 256m --pids-limit 256 --ulimit nofile=4096:8192 \
+	-v "$name-mcp-nopriv:/data" -v "$work/pki:/pki:ro" -v "$work/cfg:/cfg:ro" \
+	-p 127.0.0.1::2443/tcp -p 127.0.0.1::2055/tcp \
+	-e UDNS_SERVER_NAME=mcp-nopriv.mcp.test \
+	-e UDNS_DATA_DIR=/data \
+	-e UDNS_DNS_LISTEN=:2053 \
+	-e UDNS_HTTP_LISTEN= \
+	-e UDNS_HTTPS_LISTEN=:2443 \
+	-e UDNS_HTTPS_CERT_FILE=/pki/server.crt \
+	-e UDNS_HTTPS_KEY_FILE=/pki/server.key \
+	-e UDNS_MCP_KEY_MANAGEMENT=full \
+	-e UDNS_MCP_ZONE_CERTIFICATES_PRIVATE_KEY=false \
+	-e UDNS_METRICS_LISTEN=:2055 \
+	-e UDNS_SYNC_LISTEN=:2054 \
+	-e UDNS_SYNC_ADVERTISE=mcp-nopriv:2054 \
+	-e UDNS_SYNC_PEERS=mcp1:2054 \
+	-e UDNS_SYNC_NEW_GROUP=false \
+	-e "UDNS_SYNC_GROUP_SECRET=$group_secret" \
+	"$image" /udns-server serve -config /cfg/config.yaml >/dev/null
 
 wait_ready "$name-mcp-dis"
 wait_ready "$name-mcp-full"
+wait_ready "$name-mcp-nopriv"
 
 mcp1_http=$(docker port "$name-mcp1" 2080/tcp | head -n 1)
 mcp1_https=$(docker port "$name-mcp1" 2443/tcp | head -n 1)
 mcp_dis_https=$(docker port "$name-mcp-dis" 2443/tcp | head -n 1)
 mcp_full_https=$(docker port "$name-mcp-full" 2443/tcp | head -n 1)
+mcp_nopriv_https=$(docker port "$name-mcp-nopriv" 2443/tcp | head -n 1)
 
 run "$work/mcp-host" run \
 	-https "https://$mcp1_https" \
 	-https-disabled "https://$mcp_dis_https" \
 	-https-full "https://$mcp_full_https" \
+	-https-nopriv "https://$mcp_nopriv_https" \
 	-http "http://$mcp1_http" \
 	-ca "$work/pki/ca.crt" \
 	-ca-key "$work/pki/ca.key" \
 	-user admin \
 	-pass "$password"
 
-for node in mcp1 mcp-dis mcp-full; do
+for node in mcp1 mcp-dis mcp-full mcp-nopriv; do
 	state=$(docker inspect --format '{{.State.Running}} {{.State.OOMKilled}}' "$name-$node")
 	if [ "$state" != "true false" ]; then
 		docker logs "$name-$node" 2>&1 | tail -n 30 >&2

@@ -46,6 +46,7 @@ func generateTestPKI(dir string) error {
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().Add(48 * time.Hour),
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		SubjectKeyId:          []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
 		BasicConstraintsValid: true,
 		IsCA:                  true,
 	}
@@ -64,7 +65,7 @@ func generateTestPKI(dir string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "ca.key"), pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: caKeyDER}), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "ca.key"), pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: caKeyDER}), 0o644); err != nil { //nolint:gosec // G306: ephemeral test CA key mounted read-only into mock ACME container user 10001
 		return err
 	}
 
@@ -84,7 +85,7 @@ func generateTestPKI(dir string) error {
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
-		DNSNames:              []string{"mcp1", "mcp-dis", "mcp-full", "localhost"},
+		DNSNames:              []string{"mcp1", "mcp-dis", "mcp-full", "mcp-nopriv", "mcp-acme", "localhost"},
 		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
 	}
 	srvDER, err := x509.CreateCertificate(rand.Reader, srvTmpl, caCert, &srvKey.PublicKey, caKey)
@@ -500,33 +501,39 @@ func (c *restClient) signInPermanent(ctx context.Context, user, initPass, permPa
 }
 
 type tokenCreateOpts struct {
-	Name              string
-	Role              string
-	Zones             []string
-	ACMEOnly          bool
-	ACMEName          any
-	RecordGroups      []string
-	Capabilities      []string
-	ManageKeys        bool
-	ExportPrivateKeys bool
+	Name                     string
+	Role                     string
+	Zones                    []string
+	ACMEOnly                 bool
+	ACMEName                 any
+	RecordGroups             []string
+	Capabilities             []string
+	ManageKeys               bool
+	ExportPrivateKeys        bool
+	DownloadZoneCertificates bool
+	Certificates             []string
 }
 
 func (c *restClient) createTokenOpts(ctx context.Context, cookie string, opts tokenCreateOpts) (id, secret, version string, err error) {
 	payload := map[string]any{
-		"name":                opts.Name,
-		"role":                opts.Role,
-		"zones":               opts.Zones,
-		"acme_only":           opts.ACMEOnly,
-		"acme_name":           opts.ACMEName,
-		"manage_keys":         opts.ManageKeys,
-		"export_private_keys": opts.ExportPrivateKeys,
-		"expires_at":          nil,
+		"name":                       opts.Name,
+		"role":                       opts.Role,
+		"zones":                      opts.Zones,
+		"acme_only":                  opts.ACMEOnly,
+		"acme_name":                  opts.ACMEName,
+		"manage_keys":                opts.ManageKeys,
+		"export_private_keys":        opts.ExportPrivateKeys,
+		"download_zone_certificates": opts.DownloadZoneCertificates,
+		"expires_at":                 nil,
 	}
 	if len(opts.RecordGroups) > 0 {
 		payload["record_groups"] = opts.RecordGroups
 	}
 	if len(opts.Capabilities) > 0 {
 		payload["capabilities"] = opts.Capabilities
+	}
+	if len(opts.Certificates) > 0 {
+		payload["certificates"] = opts.Certificates
 	}
 	code, raw, _, err := c.doJSON(ctx, http.MethodPost, "/api/v1/tokens", cookie, "", "", "", payload)
 	if err != nil || code != http.StatusCreated {

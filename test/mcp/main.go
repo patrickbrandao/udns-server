@@ -20,16 +20,34 @@ func main() {
 
 func runMain(ctx context.Context, args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: mcp <cert|run> [flags]")
+		return errors.New("usage: mcp <cert|acme-ca|run> [flags]")
 	}
 	switch args[0] {
 	case "cert":
 		return cmdCert(args[1:], out)
+	case "acme-ca":
+		return cmdACMECA(ctx, args[1:], out)
 	case "run":
 		return cmdRun(ctx, args[1:], out)
 	default:
 		return fmt.Errorf("unknown subcommand %q", args[0])
 	}
+}
+
+func cmdACMECA(ctx context.Context, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("acme-ca", flag.ContinueOnError)
+	listen := fs.String("listen", ":8443", "TLS listen address")
+	certPath := fs.String("cert", "", "server TLS cert path")
+	keyPath := fs.String("key", "", "server TLS key path")
+	caCert := fs.String("ca-cert", "", "CA cert path")
+	caKey := fs.String("ca-key", "", "CA key path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *certPath == "" || *keyPath == "" || *caCert == "" || *caKey == "" {
+		return errors.New("acme-ca requires -cert, -key, -ca-cert, and -ca-key")
+	}
+	return serveMockACME(ctx, *listen, *certPath, *keyPath, *caCert, *caKey, out)
 }
 
 func cmdCert(args []string, out io.Writer) error {
@@ -53,6 +71,7 @@ func cmdRun(ctx context.Context, args []string, out io.Writer) error {
 	httpsURL := fs.String("https", "", "server HTTPS base URL (default lifecycle mode)")
 	httpsDisabledURL := fs.String("https-disabled", "", "server HTTPS base URL with mcp.key_management=disabled")
 	httpsFullURL := fs.String("https-full", "", "server HTTPS base URL with mcp.key_management=full")
+	httpsNoPrivURL := fs.String("https-nopriv", "", "server HTTPS base URL with mcp.key_management=full and mcp.zone_certificates_private_key=false")
 	httpURL := fs.String("http", "", "server plain HTTP base URL (published port)")
 	caPath := fs.String("ca", "", "test CA certificate path")
 	caKeyPath := fs.String("ca-key", "", "test CA private key path (used to sign CSRs)")
@@ -95,6 +114,13 @@ func cmdRun(ctx context.Context, args []string, out io.Writer) error {
 			return fmt.Errorf("wait full MCP peer: %w", err)
 		}
 	}
+	noPrivMCP := ""
+	if *httpsNoPrivURL != "" {
+		noPrivMCP = strings.TrimRight(*httpsNoPrivURL, "/") + "/mcp"
+		if err := waitPeerMCPReady(ctx, noPrivMCP, hc, actors.globalAdmin); err != nil {
+			return fmt.Errorf("wait nopriv MCP peer: %w", err)
+		}
+	}
 
 	if err := checkTransportAndAuth(ctx, httpMCP, httpsMCP, hc, actors, out); err != nil {
 		return err
@@ -110,6 +136,9 @@ func cmdRun(ctx context.Context, args []string, out io.Writer) error {
 		caCertPath:   *caPath,
 		caKeyPath:    *caKeyPath,
 	}, hc, actors, out); err != nil {
+		return err
+	}
+	if err := checkZoneCert22ToolsAndPolicies(ctx, fullMCP, noPrivMCP, fullRest, *caPath, *caKeyPath, hc, actors, out); err != nil {
 		return err
 	}
 	if err := checkPromptInjectionIsolation(ctx, httpsMCP, fullMCP, hc, actors, out); err != nil {

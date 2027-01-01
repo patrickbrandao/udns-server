@@ -276,6 +276,22 @@ func TestWireSecurityAndVersionCompatAgainstInProcessEngine(t *testing.T) {
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/zones":
 			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/zones/compat.sync.test/keys":
+			_, _ = st1.Commit(ctx, store.Edit{
+				Author: "unit",
+				Source: store.SourceAPI,
+				Items: []store.EditItem{{
+					Key:   store.Key{Kind: store.KindManagedKey, Zone: zName, ID: "sync-v5-pqc"},
+					Value: store.Value{Data: []byte(`{"algorithm":"ml-dsa-65","current_version":1}`)},
+				}},
+			})
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/zones/compat.sync.test/keys/sync-v5-pqc":
+			if _, gErr := st1.Item(ctx, store.Key{Kind: store.KindManagedKey, Zone: zName, ID: "sync-v5-pqc"}); gErr != nil {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/rrsets/from-curr/TXT"):
 			fn, _ := dns.ParseName("from-curr.compat.sync.test")
 			rd, _ := dns.ParseData(dns.TypeTXT, `"hello-prev"`, zName)

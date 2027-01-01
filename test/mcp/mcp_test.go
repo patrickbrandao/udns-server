@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -13,6 +14,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,7 +23,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/patrickbrandao/udns-server/internal/cert"
 	"github.com/patrickbrandao/udns-server/internal/dnssec"
 )
 
@@ -114,90 +118,111 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 	}
 	mockCSRPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: mockCSRDER}))
 
-	want35 := base35ToolNames()
-	want38 := append(slices.Clone(want35), exportKeyToolNames()...)
-	want48 := append(slices.Clone(want35), lifecycleKeyToolNames()...)
-	want51 := all51ToolNames()
+	want57 := base57ToolNames()
+	want60 := append(slices.Clone(want57), exportKeyToolNames()...)
+	want70 := append(slices.Clone(want57), lifecycleKeyToolNames()...)
+	want73 := all73ToolNames()
+	want71NoPriv := noPriv71ToolNames()
 	all16 := append(lifecycleKeyToolNames(), exportKeyToolNames()...)
-	destructiveMap := map[string]bool{"delete_zone": true, "delete_record_group": true, "delete_generate_rule": true}
+	destructiveMap := map[string]bool{
+		"delete_zone": true, "delete_record_group": true, "delete_generate_rule": true,
+		"revoke_zone_certificate": true, "delete_zone_certificate": true,
+		"delete_managed_key": true, "roll_zone_acme_account_key": true,
+	}
 	requireConfirmTarget := map[string]bool{}
 	for _, n := range all16 {
 		destructiveMap[n] = true
 		requireConfirmTarget[n] = true
 	}
 
+	pqcMockKey, err := cert.GenerateAsymmetricKey(cert.AlgMLDSA65, cert.GenerateKeyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pqcMockPEMBytes, err := cert.MarshalPrivateKeyPEM(pqcMockKey, cert.ExportKeyOptions{PQCFormat: cert.PQCFormatSeed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pqcMockPEM := string(pqcMockPEMBytes)
+
 	toolsFor := func(mode, tok string) ([]string, bool) {
 		switch tok {
 		case "tok-global":
-			return want35, true
+			return want57, true
 		case "tok-global-keys":
 			if mode == "disabled" {
-				return want35, true
+				return want57, true
 			}
-			return want48, true
+			return want70, true
 		case "tok-global-export":
 			if mode == "full" {
-				return want38, true
+				return want60, true
 			}
-			return want35, true
+			return want57, true
 		case "tok-global-full":
 			switch mode {
 			case "disabled":
-				return want35, true
+				return want57, true
 			case "full":
-				return want51, true
+				return want73, true
+			case "nopriv":
+				return want71NoPriv, true
 			default:
-				return want48, true
+				return want70, true
 			}
 		case "tok-scoped":
-			return []string{
+			return append([]string{
 				"list_zones", "get_zone", "list_views", "list_records", "apply_changes", "import_zone", "export_zone",
 				"get_history", "restore", "get_dnssec", "get_domain_tree", "search_records", "list_dnssec_keys", "list_tsig_keys",
 				"list_generate_rules", "create_generate_rule", "update_generate_rule", "delete_generate_rule", "preview_generate_rule",
-			}, true
+			}, zoneCert21ScopedAdminToolNames()...), true
 		case "tok-scoped-full":
-			return []string{
+			return append([]string{
 				"apply_changes", "create_generate_rule", "create_tsig_key", "delete_generate_rule", "delete_tsig_key", "export_dnssec_key", "export_tsig_key",
 				"export_zone", "get_dnssec", "get_domain_tree", "get_history", "get_zone", "import_dnssec_key", "import_tsig_key",
 				"import_zone", "list_dnssec_keys", "list_generate_rules", "list_records", "list_tsig_keys", "list_views", "list_zones",
 				"manage_dnssec", "preview_generate_rule", "restore", "rotate_tsig_key", "search_records", "update_generate_rule", "update_tsig_key",
-			}, true
+			}, zoneCert21ScopedAdminToolNames()...), true
 		case "tok-editor":
-			return []string{
+			return append([]string{
 				"list_zones", "get_zone", "list_views", "list_records", "apply_changes", "import_zone", "export_zone",
 				"get_history", "restore", "get_dnssec", "get_domain_tree", "search_records",
 				"list_record_groups", "get_record_group", "list_group_records",
 				"attach_record_group", "detach_record_group", "get_group_history",
 				"list_dnssec_keys", "list_tsig_keys",
 				"list_generate_rules", "preview_generate_rule",
-			}, true
+			}, zoneCertRead8ToolNames()...), true
 		case "tok-editor-gen":
-			return []string{
+			return append([]string{
 				"apply_changes", "create_generate_rule", "delete_generate_rule", "export_zone",
 				"get_dnssec", "get_domain_tree", "get_history", "get_zone", "import_zone",
 				"list_dnssec_keys", "list_generate_rules", "list_records", "list_views", "list_zones",
 				"preview_generate_rule", "restore", "search_records", "update_generate_rule",
-			}, true
+			}, zoneCertRead8ToolNames()...), true
 		case "tok-editor-full":
-			return []string{
+			return append([]string{
 				"apply_changes", "attach_record_group", "create_tsig_key", "delete_tsig_key", "detach_record_group",
 				"export_tsig_key", "export_zone", "get_dnssec", "get_domain_tree", "get_group_history", "get_history", "get_record_group",
 				"get_zone", "import_tsig_key", "import_zone", "list_dnssec_keys", "list_generate_rules", "list_group_records", "list_record_groups",
 				"list_records", "list_tsig_keys", "list_views", "list_zones", "preview_generate_rule", "restore", "rotate_tsig_key", "search_records", "update_tsig_key",
-			}, true
+			}, zoneCertRead8ToolNames()...), true
 		case "tok-viewer":
-			return []string{
+			return append([]string{
 				"list_zones", "get_zone", "list_views", "list_records", "export_zone", "get_history", "get_dnssec",
 				"get_domain_tree", "search_records",
 				"list_record_groups", "get_record_group", "list_group_records", "get_group_history", "list_dnssec_keys",
 				"list_generate_rules", "preview_generate_rule",
-			}, true
+			}, zoneCertRead8ToolNames()...), true
 		case "tok-view-editor", "tok-view-editor-full":
-			return []string{
+			return append([]string{
 				"list_zones", "get_zone", "list_views", "list_records", "apply_changes", "import_zone", "export_zone",
 				"get_history", "restore", "get_dnssec", "get_domain_tree", "search_records", "list_dnssec_keys",
 				"list_generate_rules", "preview_generate_rule",
-			}, true
+			}, zoneCertRead8ToolNames()...), true
+		case "tok-rr-cert":
+			return append(slices.Clone(zoneCert21ScopedAdminToolNames()), "apply_changes", "list_zones", "get_zone", "list_records"), true
+		case "tok-viewer-dl":
+			return append(slices.Clone(zoneCertRead8ToolNames()), "download_zone_certificate_bundle", "list_zones", "get_zone"), true
 		case "tok-acme":
 			return []string{"list_zones", "get_zone", "list_records", "apply_changes"}, true
 		default:
@@ -761,6 +786,87 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 						default:
 							writeToolResult(w, req.ID, false, false, `{"items":[{"kind":"zone_record","name":"imported","zone":"zone-a.mcp.test","origin":"direct","exact_match":true,"records":["192.0.2.77"]}],"total_count":1,"truncated":false,"effective_match_mode":"`+matchMode+`"}`)
 						}
+					// --- 22 F23 zone-certificate & PQC managed-key tools ---
+					case "list_acme_profiles":
+						writeToolResult(w, req.ID, false, false, `{"enabled":true,"profiles":[{"name":"mcp-ca"}],"algorithms":[{"algorithm":"ml-dsa-65"}]}`)
+					case "create_managed_key", "import_managed_key":
+						alg, _ := args["algorithm"].(string)
+						if alg == "" {
+							alg = "ecdsa-p256"
+						}
+						writeToolResult(w, req.ID, false, false, fmt.Sprintf(`{"key_id":%q,"algorithm":%q,"current_version":1}`, args["key_id"], alg))
+					case "list_managed_keys":
+						writeToolResult(w, req.ID, false, false, `{"items":[{"key_id":"pqc-key"},{"key_id":"imported-k1"},{"key_id":"mat-key"}],"total_count":3}`)
+					case "get_managed_key":
+						writeToolResult(w, req.ID, false, false, `{"key_id":"pqc-key","public_key_pem":"-----BEGIN PUBLIC KEY-----\nAA==\n-----END PUBLIC KEY-----\n","current_version":2}`)
+					case "rotate_managed_key":
+						writeToolResult(w, req.ID, false, false, `{"key_id":"pqc-key","current_version":2}`)
+					case "list_managed_key_versions":
+						writeToolResult(w, req.ID, false, false, `{"items":[{"version":2},{"version":1}],"total_count":2}`)
+					case "get_managed_key_private":
+						b := mustJSON(t, map[string]any{"key_id": args["key_id"], "private_key_pem": pqcMockPEM})
+						writeToolResult(w, req.ID, false, true, string(b))
+					case "generate_managed_key_csr":
+						b := mustJSON(t, map[string]any{"key_id": args["key_id"], "csr_pem": mockCSRPEM})
+						writeToolResult(w, req.ID, false, false, string(b))
+					case "delete_managed_key":
+						writeToolResult(w, req.ID, false, false, `{"deleted":true}`)
+					case "configure_zone_certificate":
+						writeToolResult(w, req.ID, false, false, `{"zone":"`+z+`","cert_id":"default","enabled":true,"dns01_enabled":true}`)
+					case "create_record_certificate":
+						rn, _ := args["record_name"].(string)
+						if tok == "tok-rr-cert" && !strings.HasPrefix(rn, "mail.") {
+							writeToolResult(w, req.ID, true, false, `{"code":"forbidden"}`)
+							return
+						}
+						writeToolResult(w, req.ID, false, false, `{"zone":"`+z+`","cert_id":"`+rn+`","status":"disabled"}`)
+					case "renew_zone_certificate", "revoke_zone_certificate":
+						writeToolResult(w, req.ID, false, false, `{"zone":"`+z+`","status":"active","current_version":1}`)
+					case "upload_zone_certificate":
+						writeToolResult(w, req.ID, false, false, `{"zone":"`+z+`","status":"active","current_version":2}`)
+					case "delete_zone_certificate":
+						writeToolResult(w, req.ID, false, false, `{"deleted":true}`)
+					case "list_zone_certificates":
+						writeToolResult(w, req.ID, false, false, `{"items":[{"cert_id":"default","status":"active"}],"total_count":1}`)
+					case "get_zone_certificate":
+						if tok == "tok-view-editor" || tok == "tok-view-editor-full" {
+							writeToolResult(w, req.ID, true, false, `{"code":"view_access_denied"}`)
+							return
+						}
+						writeToolResult(w, req.ID, false, false, `{"zone":"`+z+`","cert_id":"default","status":"active","current_version":1}`)
+					case "download_zone_certificate_bundle":
+						cid, _ := args["cert_id"].(string)
+						if cid == "" {
+							cid = "default"
+						}
+						if tok == "tok-rr-cert" && cid == "default" {
+							writeToolResult(w, req.ID, true, false, `{"code":"forbidden"}`)
+							return
+						}
+						if tok == "tok-viewer-dl" && cid != "default" {
+							writeToolResult(w, req.ID, true, false, `{"code":"forbidden"}`)
+							return
+						}
+						b := mustJSON(t, map[string]any{
+							"private_key": "-----BEGIN PRIVATE KEY-----\nMOCK\n-----END PRIVATE KEY-----\n",
+							"certificate": "-----BEGIN CERTIFICATE-----\nMOCK\n-----END CERTIFICATE-----\n",
+						})
+						writeToolResult(w, req.ID, false, true, string(b))
+					case "list_zone_certificate_history":
+						writeToolResult(w, req.ID, false, false, `{"items":[{"version":2},{"version":1}],"total_count":2}`)
+					case "get_zone_certificate_version":
+						incPriv, _ := args["include_private"].(bool)
+						if incPriv && mode == "nopriv" {
+							writeToolResult(w, req.ID, true, false, `{"code":"forbidden"}`)
+							return
+						}
+						if incPriv {
+							writeToolResult(w, req.ID, false, true, `{"version":1,"private_key":"-----BEGIN PRIVATE KEY-----\nV1\n-----END PRIVATE KEY-----\n"}`)
+						} else {
+							writeToolResult(w, req.ID, false, false, `{"version":1,"certificate":"-----BEGIN CERTIFICATE-----\nV1\n-----END CERTIFICATE-----\n"}`)
+						}
+					case "roll_zone_acme_account_key":
+						writeToolResult(w, req.ID, false, false, `{"profile":"mcp-ca","thumbprint":"new-thumb-123"}`)
 					}
 				}
 				return
@@ -826,6 +932,10 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 					tok = "tok-view-editor"
 				case "mcp-view-editor-full":
 					tok = "tok-view-editor-full"
+				case "mcp-rr-cert":
+					tok = "tok-rr-cert"
+				case "mcp-cert-viewer-dl":
+					tok = "tok-viewer-dl"
 				}
 				w.WriteHeader(http.StatusCreated)
 				_, _ = fmt.Fprintf(w, `{"token":{"id":"id1","version":"v1"},"secret":%q}`, tok)
@@ -835,9 +945,9 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 				_, _ = io.WriteString(w, `{"items":[{"origin":"mcp"},{"origin":"mcp"},{"origin":"mcp"},{"origin":"mcp"}]}`)
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/audit":
 				if r.URL.Query().Get("cursor") == "" {
-					_, _ = io.WriteString(w, `{"items":[{"action":"dnssec.import","origin":"mcp"},{"action":"dnssec.export","origin":"mcp"},{"action":"tsig_key.create","origin":"mcp"},{"action":"generate.create","origin":"mcp"}],"next_cursor":"p2"}`)
+					_, _ = io.WriteString(w, `{"items":[{"action":"dnssec.import","origin":"mcp"},{"action":"dnssec.export","origin":"mcp"},{"action":"tsig_key.create","origin":"mcp"},{"action":"generate.create","origin":"mcp"},{"action":"zone_cert.configure","origin":"mcp"},{"action":"zone_cert.create","origin":"mcp"},{"action":"zone_cert.renew","origin":"mcp"},{"action":"zone_cert.revoke","origin":"mcp"},{"action":"zone_cert.upload","origin":"mcp"},{"action":"zone_cert.delete","origin":"mcp"},{"action":"zone_cert.download_bundle","origin":"mcp"},{"action":"zone_cert.roll_account_key","origin":"mcp"}],"next_cursor":"p2"}`)
 				} else {
-					_, _ = io.WriteString(w, `{"items":[{"action":"tsig_key.rotate","origin":"mcp"},{"action":"tls.export","origin":"mcp"},{"action":"system.rotate_master_key","origin":"mcp"},{"action":"generate.update","origin":"mcp"},{"action":"generate.delete","origin":"mcp"}],"next_cursor":null}`)
+					_, _ = io.WriteString(w, `{"items":[{"action":"tsig_key.rotate","origin":"mcp"},{"action":"tls.export","origin":"mcp"},{"action":"system.rotate_master_key","origin":"mcp"},{"action":"generate.update","origin":"mcp"},{"action":"generate.delete","origin":"mcp"},{"action":"managed_key.create","origin":"mcp"},{"action":"managed_key.import","origin":"mcp"},{"action":"managed_key.rotate","origin":"mcp"},{"action":"managed_key.download_private","origin":"mcp"},{"action":"managed_key.delete","origin":"mcp"}],"next_cursor":null}`)
 				}
 			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/dnssec"):
 				w.Header().Set("ETag", `"v1"`)
@@ -862,6 +972,8 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 	defer disSrv.Close()
 	fullSrv := newMockServer("full")
 	defer fullSrv.Close()
+	noPrivSrv := newMockServer("nopriv")
+	defer noPrivSrv.Close()
 
 	// Put the test CA first (so signTestCSR picks it as issuer) followed by the mock TLS server certs.
 	var caBundle bytes.Buffer
@@ -870,7 +982,7 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	caBundle.Write(testCARaw)
-	for _, s := range []*httptest.Server{lifeSrv, disSrv, fullSrv} {
+	for _, s := range []*httptest.Server{lifeSrv, disSrv, fullSrv, noPrivSrv} {
 		_ = pem.Encode(&caBundle, &pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw})
 	}
 	caPath := filepath.Join(t.TempDir(), "bundle.crt")
@@ -888,6 +1000,7 @@ func TestMCPRunAgainstMockServer(t *testing.T) {
 		"-https", lifeSrv.URL,
 		"-https-disabled", disSrv.URL,
 		"-https-full", fullSrv.URL,
+		"-https-nopriv", noPrivSrv.URL,
 		"-http", plainSrv.URL,
 		"-ca", caPath,
 		"-ca-key", filepath.Join(pkiDir, "ca.key"),
@@ -942,5 +1055,123 @@ func TestVerifyMCPKeyAuditEntries(t *testing.T) {
 	mode = "stuck-cursor"
 	if err := verifyMCPKeyAuditEntries(t.Context(), rest, "tok", []string{"dnssec.import"}, nil); err == nil || !strings.Contains(err.Error(), "stuck pagination") {
 		t.Fatalf("expected stuck cursor error, got: %v", err)
+	}
+}
+
+func TestServeMockACME(t *testing.T) {
+	pkiDir := filepath.Join(t.TempDir(), "pki")
+	if err := generateTestPKI(pkiDir); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	var out bytes.Buffer
+	errCh := make(chan error, 1)
+	// Pick a free ephemeral port on 127.0.0.1.
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	go func() {
+		errCh <- runMain(ctx, []string{
+			"acme-ca",
+			"-listen", addr,
+			"-cert", filepath.Join(pkiDir, "server.crt"),
+			"-key", filepath.Join(pkiDir, "server.key"),
+			"-ca-cert", filepath.Join(pkiDir, "ca.crt"),
+			"-ca-key", filepath.Join(pkiDir, "ca.key"),
+		}, &out)
+	}()
+
+	hc, err := newHTTPClient(filepath.Join(pkiDir, "ca.crt"), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := "https://" + addr
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+"/healthz", nil)
+		resp, gerr := hc.Do(req)
+		if gerr == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Exercise directory, new-nonce, new-acct, new-order, order, finalize, cert, revoke, key-change.
+	ac, err := cert.NewZoneACMEClient(cert.ZoneACMEClientConfig{
+		DirectoryURL: base + "/directory",
+		CABundleFile: filepath.Join(pkiDir, "ca.crt"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := ac.FetchDirectory(ctx)
+	if err != nil {
+		t.Fatalf("FetchDirectory: %v", err)
+	}
+	accKey, err := cert.GenerateAsymmetricKey(cert.AlgECDSAP256, cert.GenerateKeyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := ac.RegisterAccount(ctx, dir, cert.RegisterAccountRequest{
+		AccountKey:           accKey,
+		Email:                "ops@mcp.test",
+		TermsOfServiceAgreed: true,
+	})
+	if err != nil {
+		t.Fatalf("RegisterAccount: %v", err)
+	}
+	ordURL, ord, _, err := ac.CreateOrder(ctx, dir, accKey, reg.AccountURL, cert.NewOrderRequest{
+		Identifiers: []string{"test.mcp.test", "*.test.mcp.test"},
+	})
+	if err != nil {
+		t.Fatalf("CreateOrder: %v", err)
+	}
+	leafKey, err := cert.GenerateAsymmetricKey(cert.AlgECDSAP256, cert.GenerateKeyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrDER, err := cert.CreateAsymmetricCSR(leafKey, cert.CSRRequest{
+		Subject:  pkix.Name{CommonName: "test.mcp.test"},
+		DNSNames: []string{"test.mcp.test", "*.test.mcp.test"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ord, _, err = ac.FinalizeOrder(ctx, dir, accKey, reg.AccountURL, ord.Finalize, csrDER)
+	if err != nil {
+		t.Fatalf("FinalizeOrder: %v", err)
+	}
+	if _, _, err := ac.GetOrder(ctx, dir, accKey, reg.AccountURL, ordURL); err != nil {
+		t.Fatalf("GetOrder: %v", err)
+	}
+	chainPEM, err := ac.DownloadCertificate(ctx, dir, accKey, reg.AccountURL, ord.Certificate, "")
+	if err != nil || !strings.Contains(string(chainPEM), "BEGIN CERTIFICATE") {
+		t.Fatalf("DownloadCertificate: err=%v", err)
+	}
+	blk, _ := pem.Decode(chainPEM)
+	if err := ac.RevokeCert(ctx, dir, accKey, reg.AccountURL, blk.Bytes, leafKey, cert.RevocationSuperseded); err != nil {
+		t.Fatalf("RevokeCert: %v", err)
+	}
+	newAccKey, err := cert.GenerateAsymmetricKey(cert.AlgECDSAP384, cert.GenerateKeyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ac.KeyChange(ctx, dir, accKey, newAccKey, reg.AccountURL); err != nil {
+		t.Fatalf("KeyChange: %v", err)
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("serveMockACME exit: %v", err)
 	}
 }

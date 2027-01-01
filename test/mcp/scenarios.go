@@ -390,14 +390,14 @@ func checkAllToolsAndHistoryOrigin(ctx context.Context, httpsMCPURL string, hc *
 		return err
 	}
 
-	// Verify exact 35 tools for regular global_admin without manage_keys (24 core + 2 F22 navigation
-	// + 4 read-only key + 5 generate tools) and destructiveHint on delete_zone, delete_record_group,
-	// and delete_generate_rule (specs/012, 020, 021, 022, 023, 024).
+	// Verify exact 57 tools for regular global_admin without manage_keys (24 core + 2 F22 navigation
+	// + 4 read-only key + 5 generate + 22 F23 zone-cert/managed-key tools) and destructiveHint on
+	// delete_zone, delete_record_group, delete_generate_rule, and F23 destructive tools.
 	tools, _, err := cli.listTools(ctx)
 	if err != nil {
 		return err
 	}
-	wantAll := base35ToolNames()
+	wantAll := base57ToolNames()
 	if err := assertToolNames("global_admin", tools, wantAll); err != nil {
 		return err
 	}
@@ -1118,6 +1118,32 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 		return fmt.Errorf("seed create_generate_rule missing id/version: %s", seedGenRes.Text)
 	}
 
+	// Seed a manual default cert + managed key on zoneA (with dns01_enabled=false so editor/viewer
+	// tool lists stay unaffected) so all 22 F23 tools can be checked across every role in the matrix.
+	if mkSeed, err := adminCli.callTool(ctx, "create_managed_key", map[string]any{
+		"zone": zoneA, "key_id": "mat-key", "algorithm": "ecdsa-p256", "usage": "tls",
+	}); err != nil || mkSeed.IsError {
+		return fmt.Errorf("seed managed key on %s: %+v err=%w", zoneA, mkSeed, err)
+	}
+	matCertPEM, matKeyPEM, err := makeSelfSignedPair([]string{zoneA, "*." + zoneA})
+	if err != nil {
+		return fmt.Errorf("generate matrix test cert pair: %w", err)
+	}
+	if upSeed, err := adminCli.callTool(ctx, "upload_zone_certificate", map[string]any{
+		"zone": zoneA, "cert_pem": matCertPEM, "private_key_pem": matKeyPEM, "key_id": "mat-cert-key",
+	}); err != nil || upSeed.IsError {
+		return fmt.Errorf("seed manual cert on %s: %+v err=%w", zoneA, upSeed, err)
+	}
+	if recSeed, err := adminCli.callTool(ctx, "apply_changes", map[string]any{
+		"zone": zoneA,
+		"changes": []map[string]any{
+			{"op": "put", "name": "matrec-scoped-admin", "type": "A", "version": nil, "ttl": 300, "records": []string{"192.0.2.71"}},
+			{"op": "put", "name": "matrec-global-admin", "type": "A", "version": nil, "ttl": 300, "records": []string{"192.0.2.72"}},
+		},
+	}); err != nil || recSeed.IsError {
+		return fmt.Errorf("seed matrec A records on %s: %+v err=%w", zoneA, recSeed, err)
+	}
+
 	type roleCase struct {
 		name      string
 		token     string
@@ -1125,16 +1151,22 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 		allowed   map[string]bool // tool -> allowed on zoneA/matrixGroup (with dry_run where destructive/mutating)
 		canSeeB   bool
 	}
+	mergeAllowed := func(base map[string]bool, allowTools []string) map[string]bool {
+		for _, t := range allowTools {
+			base[t] = true
+		}
+		return base
+	}
 	roles := []roleCase{
 		{
 			name:  "viewer",
 			token: actors.viewer,
-			wantTools: []string{
+			wantTools: append([]string{
 				"export_zone", "get_dnssec", "get_domain_tree", "get_group_history", "get_history", "get_record_group",
 				"get_zone", "list_dnssec_keys", "list_generate_rules", "list_group_records", "list_record_groups",
 				"list_records", "list_views", "list_zones", "preview_generate_rule", "search_records",
-			},
-			allowed: map[string]bool{
+			}, zoneCertRead8ToolNames()...),
+			allowed: mergeAllowed(map[string]bool{
 				"list_zones": true, "get_zone": true, "list_views": true, "list_records": true, "get_history": true, "get_dnssec": true, "export_zone": true,
 				"get_domain_tree": true, "search_records": true,
 				"list_record_groups": true, "get_record_group": true, "list_group_records": true, "get_group_history": true,
@@ -1144,18 +1176,18 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 				"apply_changes": false, "restore": false, "create_zone": false, "delete_zone": false, "get_servers": false, "import_zone": false,
 				"create_record_group": false, "update_record_group": false, "delete_record_group": false,
 				"apply_group_changes": false, "attach_record_group": false, "detach_record_group": false, "restore_group": false,
-			},
+			}, zoneCertRead8ToolNames()),
 		},
 		{
 			name:  "editor",
 			token: actors.editor,
-			wantTools: []string{
+			wantTools: append([]string{
 				"apply_changes", "attach_record_group", "detach_record_group", "export_zone",
 				"get_dnssec", "get_domain_tree", "get_group_history", "get_history", "get_record_group", "get_zone",
 				"import_zone", "list_dnssec_keys", "list_generate_rules", "list_group_records", "list_record_groups",
 				"list_records", "list_tsig_keys", "list_views", "list_zones", "preview_generate_rule", "restore", "search_records",
-			},
-			allowed: map[string]bool{
+			}, zoneCertRead8ToolNames()...),
+			allowed: mergeAllowed(map[string]bool{
 				"list_zones": true, "get_zone": true, "list_views": true, "list_records": true, "apply_changes": true, "get_history": true, "restore": true, "get_dnssec": true,
 				"get_domain_tree": true, "search_records": true,
 				"import_zone": true, "export_zone": true,
@@ -1167,18 +1199,18 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 				"create_zone": false, "delete_zone": false, "get_servers": false,
 				"create_record_group": false, "update_record_group": false, "delete_record_group": false,
 				"apply_group_changes": false, "restore_group": false,
-			},
+			}, zoneCertRead8ToolNames()),
 		},
 		{
 			name:  "editor_generate",
 			token: actors.editorGenerate,
-			wantTools: []string{
+			wantTools: append([]string{
 				"apply_changes", "create_generate_rule", "delete_generate_rule", "export_zone",
 				"get_dnssec", "get_domain_tree", "get_history", "get_zone", "import_zone",
 				"list_dnssec_keys", "list_generate_rules", "list_records", "list_views", "list_zones",
 				"preview_generate_rule", "restore", "search_records", "update_generate_rule",
-			},
-			allowed: map[string]bool{
+			}, zoneCertRead8ToolNames()...),
+			allowed: mergeAllowed(map[string]bool{
 				"list_zones": true, "get_zone": true, "list_views": true, "list_records": true, "apply_changes": true, "get_history": true, "restore": true, "get_dnssec": true,
 				"get_domain_tree": true, "search_records": true,
 				"import_zone": true, "export_zone": true,
@@ -1190,17 +1222,17 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 				"create_zone": false, "delete_zone": false, "get_servers": false,
 				"create_record_group": false, "update_record_group": false, "delete_record_group": false,
 				"apply_group_changes": false, "restore_group": false,
-			},
+			}, zoneCertRead8ToolNames()),
 		},
 		{
 			name:  "scoped_admin",
 			token: actors.scopedAdmin,
-			wantTools: []string{
+			wantTools: append([]string{
 				"apply_changes", "create_generate_rule", "delete_generate_rule", "export_zone", "get_dnssec", "get_domain_tree", "get_history", "get_zone",
 				"import_zone", "list_dnssec_keys", "list_generate_rules", "list_records", "list_tsig_keys", "list_views", "list_zones",
 				"preview_generate_rule", "restore", "search_records", "update_generate_rule",
-			},
-			allowed: map[string]bool{
+			}, zoneCert21ScopedAdminToolNames()...),
+			allowed: mergeAllowed(map[string]bool{
 				"list_zones": true, "get_zone": true, "list_views": true, "list_records": true, "apply_changes": true, "get_history": true, "restore": true, "get_dnssec": true,
 				"get_domain_tree": true, "search_records": true,
 				"import_zone": true, "export_zone": true,
@@ -1212,13 +1244,13 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 				"create_zone": false, "delete_zone": false, "get_servers": false,
 				"create_record_group": false, "update_record_group": false, "delete_record_group": false,
 				"apply_group_changes": false, "restore_group": false,
-			},
+			}, zoneCert21ScopedAdminToolNames()),
 		},
 		{
 			name:      "global_admin",
 			token:     actors.globalAdmin,
-			wantTools: base35ToolNames(),
-			allowed: map[string]bool{
+			wantTools: base57ToolNames(),
+			allowed: mergeAllowed(map[string]bool{
 				"list_zones": true, "get_zone": true, "list_views": true, "list_records": true, "apply_changes": true, "get_history": true, "restore": true, "get_dnssec": true,
 				"get_domain_tree": true, "search_records": true,
 				"create_zone": true, "delete_zone": true, "get_servers": true, "import_zone": true, "export_zone": true,
@@ -1228,7 +1260,7 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 				"list_dnssec_keys": true, "list_tsig_keys": true, "get_tls_status": true, "get_system_keys_status": true,
 				"list_generate_rules": true, "create_generate_rule": true, "update_generate_rule": true,
 				"delete_generate_rule": true, "preview_generate_rule": true,
-			},
+			}, zoneCert22ToolNames()),
 			canSeeB: true,
 		},
 		{
@@ -1262,9 +1294,9 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 			return err
 		}
 
-		// Test ALL 51 tools against the real server (regular tokens without manage_keys are blocked
-		// on all 16 lifecycle/export key tools -> D-0053 regression).
-		allTools := all51ToolNames()
+		// Test ALL 73 tools against the real server (regular tokens without manage_keys are blocked
+		// on all 16 F20 lifecycle/export key tools -> D-0053 regression).
+		allTools := all73ToolNames()
 		for _, tool := range allTools {
 			var args map[string]any
 			switch tool {
@@ -1393,6 +1425,61 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 				args = map[string]any{"zone": zoneA, "qname": "mgen-1." + zoneA, "type": "A"}
 			case "list_dnssec_keys", "list_tsig_keys", "get_tls_status", "get_system_keys_status":
 				args = map[string]any{}
+			// --- 22 F23 zone-certificate & managed-key tools ---
+			case "list_zone_certificates":
+				args = map[string]any{"zone": zoneA}
+			case "get_zone_certificate":
+				args = map[string]any{"zone": zoneA}
+			case "list_zone_certificate_history":
+				args = map[string]any{"zone": zoneA}
+			case "get_zone_certificate_version":
+				args = map[string]any{"zone": zoneA, "version": 1}
+			case "configure_zone_certificate":
+				args = map[string]any{"zone": zoneA, "enabled": true, "dns01_enabled": false, "profile": "mcp-ca"}
+			case "create_record_certificate":
+				recSlug := "matrec-" + strings.ReplaceAll(rc.name, "_", "-")
+				args = map[string]any{"zone": zoneA, "record_name": recSlug + "." + zoneA, "enabled": true, "profile": "mcp-ca"}
+			case "renew_zone_certificate":
+				recSlug := "matrec-" + strings.ReplaceAll(rc.name, "_", "-")
+				args = map[string]any{"zone": zoneA, "cert_id": recSlug + "." + zoneA}
+				if !rc.allowed[tool] {
+					args = map[string]any{"zone": zoneA}
+				}
+			case "revoke_zone_certificate":
+				recSlug := "matrec-" + strings.ReplaceAll(rc.name, "_", "-")
+				args = map[string]any{"zone": zoneA, "cert_id": recSlug + "." + zoneA, "reason": "superseded", "reissue": false}
+				if !rc.allowed[tool] {
+					args = map[string]any{"zone": zoneA, "reason": "superseded"}
+				}
+			case "upload_zone_certificate":
+				args = map[string]any{"zone": zoneA, "cert_pem": matCertPEM, "private_key_pem": matKeyPEM, "key_id": "mat-cert-key"}
+			case "delete_zone_certificate":
+				recSlug := "matrec-" + strings.ReplaceAll(rc.name, "_", "-")
+				args = map[string]any{"zone": zoneA, "cert_id": recSlug + "." + zoneA, "keep_history": true}
+			case "download_zone_certificate_bundle":
+				args = map[string]any{"zone": zoneA}
+			case "list_managed_keys":
+				args = map[string]any{"zone": zoneA}
+			case "get_managed_key":
+				args = map[string]any{"zone": zoneA, "key_id": "mat-key"}
+			case "create_managed_key":
+				args = map[string]any{"zone": zoneA, "key_id": "mat-k-" + strings.ReplaceAll(rc.name, "_", "-"), "algorithm": "ecdsa-p256"}
+			case "import_managed_key":
+				args = map[string]any{"zone": zoneA, "key_id": "mat-imp-" + strings.ReplaceAll(rc.name, "_", "-"), "private_key_pem": matKeyPEM}
+			case "rotate_managed_key":
+				args = map[string]any{"zone": zoneA, "key_id": "mat-key"}
+			case "generate_managed_key_csr":
+				args = map[string]any{"zone": zoneA, "key_id": "mat-key", "common_name": zoneA}
+			case "list_managed_key_versions":
+				args = map[string]any{"zone": zoneA, "key_id": "mat-key"}
+			case "get_managed_key_private":
+				args = map[string]any{"zone": zoneA, "key_id": "mat-key"}
+			case "delete_managed_key":
+				args = map[string]any{"zone": zoneA, "key_id": "mat-k-" + strings.ReplaceAll(rc.name, "_", "-")}
+			case "list_acme_profiles":
+				args = map[string]any{}
+			case "roll_zone_acme_account_key":
+				args = map[string]any{"profile": "mcp-ca"}
 			default:
 				// All 16 lifecycle/export key tools must be refused for regular tokens without manage_keys/export_private_keys.
 				args = map[string]any{}
@@ -1514,11 +1601,15 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 	if err != nil {
 		return fmt.Errorf("view_editor tools/list: %w", err)
 	}
-	if err := assertToolNames("view_editor", veTools, []string{
+	if err := assertToolNames("view_editor", veTools, append([]string{
 		"apply_changes", "export_zone", "get_dnssec", "get_domain_tree", "get_history", "get_zone",
 		"import_zone", "list_dnssec_keys", "list_generate_rules", "list_records", "list_views", "list_zones", "preview_generate_rule", "restore", "search_records",
-	}); err != nil {
+	}, zoneCertRead8ToolNames()...)); err != nil {
 		return err
+	}
+	veCert, err := veCli.callTool(ctx, "get_zone_certificate", map[string]any{"zone": zoneA})
+	if err != nil || !veCert.IsError || !strings.Contains(veCert.Text, "view_access_denied") {
+		return fmt.Errorf("view_editor get_zone_certificate @default want view_access_denied: %+v err=%w", veCert, err)
 	}
 	veLV, err := veCli.callTool(ctx, "list_views", map[string]any{"zone": zoneA})
 	if err != nil || veLV.IsError || !strings.Contains(veLV.Text, `"internal"`) || strings.Contains(veLV.Text, "external") {
@@ -1613,7 +1704,7 @@ func checkFullRoleMatrix(ctx context.Context, httpsMCPURL, fullMCPURL string, hc
 		checks += extraChecks
 	}
 
-	_, _ = fmt.Fprintf(out, "mcp: full role matrix passed (%d checks across 7 regular roles + 3 key-capable roles x 51 tools + F22 tree/search/view/group/generate/key isolation & acme_only scope)\n", checks)
+	_, _ = fmt.Fprintf(out, "mcp: full role matrix passed (%d checks across 7 regular roles + 3 key-capable roles x 73 tools + F22/F23 tree/search/view/group/generate/key/zone-cert isolation & acme_only scope)\n", checks)
 	return nil
 }
 
