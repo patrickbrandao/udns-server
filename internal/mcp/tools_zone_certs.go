@@ -1301,11 +1301,6 @@ func (s *Server) toolConfigureZoneCertificate(r *request, args jsontext.Value) (
 		if err := s.checkCanManageCert(r, zone, existing); err != nil {
 			return nil, err
 		}
-		if !store.IsActiveZoneCert(existing.Data) {
-			if err := s.checkTenantCertQuota(r, zone); err != nil {
-				return nil, err
-			}
-		}
 		if existing.Data.Scope == store.ZoneCertScopeRecord && dns01Ptr != nil {
 			return nil, invalid("invalid_request", fieldFinding("dns01_enabled", "dns01_enabled can only be set on the default zone certificate."))
 		}

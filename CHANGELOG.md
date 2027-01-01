@@ -60,13 +60,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   `--watch`) plus Bash/Zsh completions;
   (4) added [docs/zone-certificates.md](docs/zone-certificates.md) and updated `docs/{README,configuration,api,cli,mcp,metrics}.md` (tasks `165`, `168`, `175`).
 - **Add F23 Web UI Zone Certificate tab, PQC Managed Keys vault, and configurable key policy UX (`web/`, `docs/web-interface.md`):**
-  added `/zones/:zone/certificate` (`ZoneCertificatePage.tsx`) for primary wildcard and per-record certificates, ACME
-  configuration, manual upload, version history, and artifact downloads; expanded `/keys` (`KeysPage.tsx`) with Global
-  Zone Certificates inventory, ACME profile account rollover, and Zone/Global Managed Keys vault supporting all classical
-  and PQC algorithms (generate, import, rotate, PKCS#10 CSR, plaintext/encrypted/PQC format download); added
-  `auto_certificate` integration in zone creation and RRset editor, `manage_certificates`/`download_certificates`
-  permissions, `max_zone_certificates` tenant quota, and `download_zone_certificates`/`certificates` token scopes
-  respecting `GET /me` `policy` flags (tasks `166`, `169`).
+  added `/zones/:zone/certificate` (`CertificatePage.tsx`) for primary wildcard and per-record certificates, ACME
+  configuration, manual upload, version history, and artifact downloads; expanded `/keys` (`KeysLayout.tsx`,
+  `ZoneCertificatesPage.tsx`, `ManagedKeysPage.tsx`) with Global Zone Certificates inventory, ACME profile account
+  rollover, and Zone/Global Managed Keys vault supporting all classical and PQC algorithms (generate, import, rotate,
+  PKCS#10 CSR, plaintext/encrypted/PQC format download); added `auto_certificate` integration in zone creation and RRset
+  editor, `manage_certificates`/`download_certificates` permissions, `max_zone_certificates` tenant quota, and
+  `download_zone_certificates`/`certificates` token scopes respecting `GET /me` `policy` flags (tasks `166`, `169`).
 - **Add F23 E2E `make zone-certs` suite and extend `make mcp` (`73` tools) and `make sync` (`v5 ↔ v4`) (`test/zonecerts/`, `test/mcp/`, `test/sync/`, `scripts/`, `Makefile`, `docs/development.md`):**
   registered `zone-certs` in `CHECK_FULL_STEPS` covering live 3-node cluster ACME DNS-01 issuance, simultaneous TXT
   cleanup, automatic rendezvous leader election, iterative delegation + CAA enforcement, ARI renewal, PQC key formats

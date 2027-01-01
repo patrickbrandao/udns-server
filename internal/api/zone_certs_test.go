@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -16,6 +17,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,6 +26,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/config"
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/metrics"
+	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
 // apiMockACME is a fast in-memory ACME v2 server for API tests (issuance, revokeCert, keyChange).
@@ -1273,4 +1276,215 @@ func TestAPIZoneCertsFrontCRemediation(t *testing.T) {
 		t.Fatalf("expected zone cert to remain disabled when zone_certificates.enabled=false, got: %s", disCert.raw)
 	}
 	x.ZoneCertConfig = prevCfgFn
+}
+
+type countingCertStore struct {
+	Store
+	listZoneCerts atomic.Int64
+	getZoneCert   atomic.Int64
+	summaryCalls  atomic.Int64
+}
+
+func (c *countingCertStore) ListZoneCertificates(ctx context.Context, zone *dns.Name) ([]store.ZoneCertificateRecord, error) {
+	c.listZoneCerts.Add(1)
+	return c.Store.ListZoneCertificates(ctx, zone)
+}
+
+func (c *countingCertStore) GetZoneCertificate(ctx context.Context, zone dns.Name, certID string) (store.ZoneCertificateRecord, error) {
+	c.getZoneCert.Add(1)
+	return c.Store.GetZoneCertificate(ctx, zone, certID)
+}
+
+func (c *countingCertStore) DefaultZoneCertSummary(zone dns.Name) (store.DefaultZoneCertSummary, bool) {
+	c.summaryCalls.Add(1)
+	return c.Store.DefaultZoneCertSummary(zone)
+}
+
+func (c *countingCertStore) reset() {
+	c.listZoneCerts.Store(0)
+	c.getZoneCert.Store(0)
+	c.summaryCalls.Store(0)
+}
+
+func TestListZonesBatchCertQueryAndIsolation(t *testing.T) {
+	x := newTester(t)
+	attachTestZoneCertCoordinator(t, x)
+	admin := x.signedIn("admin", true, false)
+
+	zones := []string{
+		"z1-active.example",
+		"z2-disabled.example",
+		"z3-record-only.example",
+		"z4-plain.example",
+		"z5-plain.example",
+		"z6-plain.example",
+	}
+	x.addZone(zones...)
+
+	// z1: active default cert with dns01_enabled=true.
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/z1-active.example/certificate/config",
+		session: admin,
+		body:    object{"enabled": true, "dns01_enabled": true},
+	}).want(200, "")
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/z1-active.example/certificate/renew",
+		session: admin,
+	}).want(200, "")
+
+	// z2: disabled default cert with dns01_enabled=true.
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/z2-disabled.example/certificate/config",
+		session: admin,
+		body:    object{"enabled": false, "dns01_enabled": true},
+	}).want(200, "")
+
+	// z3: only an active scope="record" certificate (no default zone certificate).
+	x.put("z3-record-only.example", "mail", "A", "192.0.2.30")
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/z3-record-only.example/certificates",
+		session: admin,
+		body:    object{"record_name": "mail.z3-record-only.example", "mode": "acme", "enabled": true},
+	}).want(201, "")
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/z3-record-only.example/certificates/mail.z3-record-only.example/renew",
+		session: admin,
+	}).want(200, "")
+
+	// Add a named view on z1 and an explicit-views user without @default access (defRole == "").
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/z1-active.example/views",
+		session: admin,
+		body:    object{"name": "internal", "priority": 10, "networks": []string{"10.0.0.0/8"}},
+	}).want(201, "")
+	viewOnly := x.signedIn("viewonly-cert-list", false, false)
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/users/viewonly-cert-list/permissions/z1-active.example",
+		session: admin,
+		header:  http.Header{"If-None-Match": {"*"}},
+		body: object{
+			"role":       "viewer",
+			"views_mode": "explicit",
+			"views":      []object{{"view": "internal", "role": "viewer"}},
+		},
+	}).want(200, "")
+
+	counter := &countingCertStore{Store: x.Store}
+	x.Store = counter
+
+	// 1. Full GET /zones as admin returns 6 zones with accurate default-cert fields
+	// using 0 ListZoneCertificates calls and 0 GetZoneCertificate calls (lock-free summary index).
+	counter.reset()
+	listResp := x.do(call{method: http.MethodGet, path: "/zones", session: admin}).want(200, "")
+	if got := counter.listZoneCerts.Load(); got != 0 {
+		t.Fatalf("GET /zones ListZoneCertificates calls = %d, want 0", got)
+	}
+	if got := counter.getZoneCert.Load(); got != 0 {
+		t.Fatalf("GET /zones GetZoneCertificate calls = %d, want 0", got)
+	}
+	if got := counter.summaryCalls.Load(); got != int64(len(zones)) {
+		t.Fatalf("GET /zones DefaultZoneCertSummary calls = %d, want %d", got, len(zones))
+	}
+	var listBody struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(listResp.raw, &listBody); err != nil {
+		t.Fatalf("unmarshal GET /zones: %v", err)
+	}
+	if len(listBody.Items) != len(zones) {
+		t.Fatalf("GET /zones item count = %d, want %d", len(listBody.Items), len(zones))
+	}
+	byName := make(map[string]map[string]any, len(listBody.Items))
+	for _, it := range listBody.Items {
+		name, _ := it["name"].(string)
+		byName[name] = it
+	}
+	if z1 := byName["z1-active.example"]; z1["dns01_enabled"] != true || z1["certificate_status"] != "active" {
+		t.Fatalf("z1-active.example unexpected cert fields: %v", z1)
+	}
+	if z2 := byName["z2-disabled.example"]; z2["dns01_enabled"] != true || z2["certificate_status"] != "disabled" {
+		t.Fatalf("z2-disabled.example unexpected cert fields: %v", z2)
+	}
+	for _, plainName := range []string{"z3-record-only.example", "z4-plain.example", "z5-plain.example", "z6-plain.example"} {
+		it := byName[plainName]
+		if _, hasDNS01 := it["dns01_enabled"]; hasDNS01 {
+			t.Fatalf("%s unexpectedly exposed dns01_enabled: %v", plainName, it)
+		}
+		if _, hasStatus := it["certificate_status"]; hasStatus {
+			t.Fatalf("%s unexpectedly exposed certificate_status: %v", plainName, it)
+		}
+	}
+
+	// 2. Compact list and empty search make zero certificate store queries or summary lookups.
+	counter.reset()
+	x.do(call{method: http.MethodGet, path: "/zones?fields=compact", session: admin}).want(200, "")
+	if counter.listZoneCerts.Load() != 0 || counter.getZoneCert.Load() != 0 || counter.summaryCalls.Load() != 0 {
+		t.Fatalf("GET /zones?fields=compact made cert queries: list=%d get=%d summary=%d",
+			counter.listZoneCerts.Load(), counter.getZoneCert.Load(), counter.summaryCalls.Load())
+	}
+	counter.reset()
+	x.do(call{method: http.MethodGet, path: "/zones?search=no-such-zone", session: admin}).want(200, "")
+	if counter.listZoneCerts.Load() != 0 || counter.getZoneCert.Load() != 0 || counter.summaryCalls.Load() != 0 {
+		t.Fatalf("GET /zones?search=no-such-zone made cert queries: list=%d get=%d summary=%d",
+			counter.listZoneCerts.Load(), counter.getZoneCert.Load(), counter.summaryCalls.Load())
+	}
+
+	// 3. Explicit-view caller without @default (defRole == "") does NOT receive dns01_enabled or certificate_status,
+	// and makes 0 cert store queries or summary lookups.
+	counter.reset()
+	viewListResp := x.do(call{method: http.MethodGet, path: "/zones", session: viewOnly}).want(200, "")
+	if counter.listZoneCerts.Load() != 0 || counter.getZoneCert.Load() != 0 || counter.summaryCalls.Load() != 0 {
+		t.Fatalf("viewOnly GET /zones cert calls: list=%d get=%d summary=%d",
+			counter.listZoneCerts.Load(), counter.getZoneCert.Load(), counter.summaryCalls.Load())
+	}
+	var viewListBody struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(viewListResp.raw, &viewListBody); err != nil {
+		t.Fatalf("unmarshal viewOnly GET /zones: %v", err)
+	}
+	if len(viewListBody.Items) != 1 || viewListBody.Items[0]["name"] != "z1-active.example" {
+		t.Fatalf("viewOnly GET /zones unexpected items: %s", viewListResp.raw)
+	}
+	if viewListBody.Items[0]["default_view_role"] != nil {
+		t.Fatalf("viewOnly expected default_view_role=null, got %v", viewListBody.Items[0]["default_view_role"])
+	}
+	if _, hasDNS01 := viewListBody.Items[0]["dns01_enabled"]; hasDNS01 {
+		t.Fatalf("viewOnly leaked dns01_enabled in GET /zones: %s", viewListResp.raw)
+	}
+	if _, hasStatus := viewListBody.Items[0]["certificate_status"]; hasStatus {
+		t.Fatalf("viewOnly leaked certificate_status in GET /zones: %s", viewListResp.raw)
+	}
+
+	// 4. Single-zone GET /zones/{zone}: 0 SQLite cert calls for both viewOnly and admin;
+	// viewOnly (defRole == "") makes 0 summary lookups, admin makes 1 summary lookup and sees the default cert fields.
+	counter.reset()
+	viewSingleResp := x.do(call{method: http.MethodGet, path: "/zones/z1-active.example", session: viewOnly}).want(200, "")
+	if counter.getZoneCert.Load() != 0 || counter.listZoneCerts.Load() != 0 || counter.summaryCalls.Load() != 0 {
+		t.Fatalf("viewOnly GET /zones/{zone} cert calls: list=%d get=%d summary=%d",
+			counter.listZoneCerts.Load(), counter.getZoneCert.Load(), counter.summaryCalls.Load())
+	}
+	if _, hasDNS01 := viewSingleResp.body["dns01_enabled"]; hasDNS01 {
+		t.Fatalf("viewOnly leaked dns01_enabled in GET /zones/{zone}: %s", viewSingleResp.raw)
+	}
+	if _, hasStatus := viewSingleResp.body["certificate_status"]; hasStatus {
+		t.Fatalf("viewOnly leaked certificate_status in GET /zones/{zone}: %s", viewSingleResp.raw)
+	}
+
+	counter.reset()
+	adminSingleResp := x.do(call{method: http.MethodGet, path: "/zones/z1-active.example", session: admin}).want(200, "")
+	if counter.getZoneCert.Load() != 0 || counter.listZoneCerts.Load() != 0 || counter.summaryCalls.Load() != 1 {
+		t.Fatalf("admin GET /zones/{zone} cert calls: list=%d get=%d summary=%d",
+			counter.listZoneCerts.Load(), counter.getZoneCert.Load(), counter.summaryCalls.Load())
+	}
+	if adminSingleResp.body["dns01_enabled"] != true || adminSingleResp.body["certificate_status"] != "active" {
+		t.Fatalf("admin GET /zones/{zone} unexpected cert fields: %s", adminSingleResp.raw)
+	}
 }

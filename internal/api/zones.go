@@ -278,10 +278,9 @@ func (a *API) zoneOf(r *request, z store.ZoneInfo, role auth.Role) (zoneView, er
 	}
 	v := buildZoneView(z, role, defRole, accessibleViews, caps, stale, genWarnings)
 	if defRole != "" {
-		if certRec, cerr := a.Store.GetZoneCertificate(r, z.Zone, store.DefaultZoneCertID); cerr == nil {
-			v.DNS01Enabled = certRec.Data.DNS01Enabled || (certRec.Data.Enabled && certRec.Data.Mode == store.ZoneCertModeACME)
-			st := string(certRec.Data.Status)
-			if st != "" {
+		if summary, ok := a.Store.DefaultZoneCertSummary(z.Zone); ok {
+			v.DNS01Enabled = summary.DNS01Enabled
+			if st := string(summary.Status); st != "" {
 				v.CertificateStatus = &st
 			}
 		}

@@ -1014,7 +1014,13 @@ func TestMCPZoneCertsFrontCRemediation(t *testing.T) {
 	}); res.isError {
 		t.Fatalf("disabled cert must not block creating b.q.example: %s", res.text)
 	}
-	// Now active=2/2: reactivating a.q.example via configure_zone_certificate MUST fail quota_exceeded!
+	// Now active=2/2: updating an inactive certificate while keeping enabled=false MUST succeed,
+	// whereas reactivating it with enabled=true MUST fail quota_exceeded!
+	if res := x.callTool(adminTok, "configure_zone_certificate", map[string]any{
+		"zone": "q.example", "cert_id": "a.q.example", "enabled": false, "extra_sans": []string{"alt.q.example"},
+	}); res.isError {
+		t.Fatalf("updating inactive a.q.example with enabled=false at tenant quota must succeed, got %+v", res)
+	}
 	if res := x.callTool(adminTok, "configure_zone_certificate", map[string]any{
 		"zone": "q.example", "cert_id": "a.q.example", "enabled": true,
 	}); !res.isError || res.errCode != "quota_exceeded" {

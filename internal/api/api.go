@@ -124,6 +124,7 @@ type Store interface {
 	GetManagedKeyVersion(ctx context.Context, zone dns.Name, keyID string, version uint64) (store.ManagedKeyVersionRecord, error)
 	ListManagedKeyVersions(ctx context.Context, zone dns.Name, keyID string) ([]store.ManagedKeyVersionRecord, error)
 	GetZoneCertificate(ctx context.Context, zone dns.Name, certID string) (store.ZoneCertificateRecord, error)
+	DefaultZoneCertSummary(zone dns.Name) (store.DefaultZoneCertSummary, bool)
 	ListZoneCertificates(ctx context.Context, zone *dns.Name) ([]store.ZoneCertificateRecord, error)
 	GetZoneCertificateVersion(ctx context.Context, zone dns.Name, certID string, version uint64) (store.ZoneCertificateVersionRecord, error)
 	ListZoneCertificateVersions(ctx context.Context, zone dns.Name, certID string) ([]store.ZoneCertificateVersionRecord, error)
