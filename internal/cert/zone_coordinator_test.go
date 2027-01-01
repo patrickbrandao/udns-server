@@ -96,6 +96,8 @@ type coordTestACME struct {
 	dirOmitCAA         bool
 	deferOnFinalize    int // number of times FinalizeOrder returns processing + Retry-After: 30
 	deferOnChallenge   int // number of times RespondChallenge returns pending + Retry-After: 30
+	deferOnChalHeaders []string
+	deferOnAuthz       int // number of times GetAuthorization returns Retry-After: 30
 	keyChangeStatus    int
 	certLifetime       time.Duration
 	nowFn              func() time.Time
@@ -104,6 +106,7 @@ type coordTestACME struct {
 type coordOrder struct {
 	id          string
 	status      string
+	profile     string
 	identifiers []ACMEIdentifier
 	authzIDs    []string
 	certPEM     []byte
@@ -275,6 +278,7 @@ func (c *coordTestACME) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		var req struct {
 			Identifiers []ACMEIdentifier `json:"identifiers"`
+			Profile     string           `json:"profile"`
 		}
 		_ = json.Unmarshal(payload, &req)
 		c.mu.Lock()
@@ -292,6 +296,7 @@ func (c *coordTestACME) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		ord := &coordOrder{
 			id:          oid,
 			status:      "pending",
+			profile:     req.Profile,
 			identifiers: req.Identifiers,
 		}
 		var authzURLs []string
@@ -329,6 +334,7 @@ func (c *coordTestACME) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		writeZoneTestJSON(c.t, w, ACMEOrder{
 			Status:         ord.status,
+			Profile:        ord.profile,
 			Identifiers:    ord.identifiers,
 			Authorizations: authzURLs,
 			Finalize:       c.server.URL + "/finalize/" + oid,
@@ -340,10 +346,17 @@ func (c *coordTestACME) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		aid := strings.TrimPrefix(r.URL.Path, "/authz/")
 		c.mu.Lock()
 		az := c.authzs[aid]
+		deferAuthz := c.deferOnAuthz > 0
+		if deferAuthz {
+			c.deferOnAuthz--
+		}
 		c.mu.Unlock()
 		if az == nil {
 			http.NotFound(w, r)
 			return
+		}
+		if deferAuthz {
+			w.Header().Set("Retry-After", "30")
 		}
 		ch := ACMEChallenge{
 			Type:   az.chalType,
@@ -397,9 +410,13 @@ func (c *coordTestACME) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		c.mu.Lock()
-		deferChal := c.deferOnChallenge > 0
-		if deferChal {
+		var deferChalHeader string
+		if len(c.deferOnChalHeaders) > 0 {
+			deferChalHeader = c.deferOnChalHeaders[0]
+			c.deferOnChalHeaders = c.deferOnChalHeaders[1:]
+		} else if c.deferOnChallenge > 0 {
 			c.deferOnChallenge--
+			deferChalHeader = "30"
 		}
 		if failOnce {
 			az.status = "invalid"
@@ -422,8 +439,8 @@ func (c *coordTestACME) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		c.mu.Unlock()
 
-		if deferChal {
-			w.Header().Set("Retry-After", "30")
+		if deferChalHeader != "" {
+			w.Header().Set("Retry-After", deferChalHeader)
 			w.WriteHeader(http.StatusOK)
 			writeZoneTestJSON(c.t, w, ACMEChallenge{Type: az.chalType, URL: az.chalURL, Status: "processing"})
 			return
@@ -441,6 +458,12 @@ func (c *coordTestACME) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			// Slow CA finishes issuing before the resumed GetOrder arrives.
 			ord.status = "valid"
 		}
+		var authzURLs []string
+		if ord != nil {
+			for _, aid := range ord.authzIDs {
+				authzURLs = append(authzURLs, c.server.URL+"/authz/"+aid)
+			}
+		}
 		c.mu.Unlock()
 		if ord == nil {
 			http.NotFound(w, r)
@@ -451,10 +474,12 @@ func (c *coordTestACME) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			certURL = c.server.URL + "/cert/" + oid
 		}
 		writeZoneTestJSON(c.t, w, ACMEOrder{
-			Status:      ord.status,
-			Identifiers: ord.identifiers,
-			Finalize:    c.server.URL + "/finalize/" + oid,
-			Certificate: certURL,
+			Status:         ord.status,
+			Profile:        ord.profile,
+			Identifiers:    ord.identifiers,
+			Authorizations: authzURLs,
+			Finalize:       c.server.URL + "/finalize/" + oid,
+			Certificate:    certURL,
 		})
 	case strings.HasPrefix(r.URL.Path, "/finalize/"):
 		if _, payload, ok := c.verifyJWS(w, r); !ok {
@@ -1212,8 +1237,8 @@ func TestZoneCertCoordinatorRunLoopDNSPersist01PreValidatedAndAutoRotateFalse(t 
 						AcceptTerms:          true,
 						CAAIdentities:        []string{"test-ca.example"},
 						ChallengeType:        chalType,
-						AccountKeyAlgorithm:  "auto",
-						PQCLeafSupported:     true, // exercises auto -> ml-dsa-65 account key!
+						AccountKeyAlgorithm:  "ml-dsa-65",
+						PQCLeafSupported:     true, // exercises explicit ml-dsa-65 account key!
 						AutoRotateOnCAReject: &autoRot,
 						ARIEnabled:           &ariOn,
 						DelegationCheck: &config.DelegationCheckConfig{
@@ -1272,10 +1297,10 @@ func TestZoneCertCoordinatorRunLoopDNSPersist01PreValidatedAndAutoRotateFalse(t 
 	if err != nil || rec.Data.Status != store.ZoneCertStatusActive || rec.Data.CurrentVersion != 1 {
 		t.Fatalf("Run() did not issue cert via dns-persist-01: %+v err=%v", rec.Data, err)
 	}
-	// Verify auto account key picked ML-DSA-65 because PQCLeafSupported == true!
+	// Verify explicit ML-DSA-65 account key was used!
 	acct, err := st.GetZoneCertAccount(ctx, "persistca")
 	if err != nil || acct.Data.Algorithm != "ml-dsa-65" {
-		t.Fatalf("expected auto PQC account key ml-dsa-65, got %+v err=%v", acct.Data, err)
+		t.Fatalf("expected explicit PQC account key ml-dsa-65, got %+v err=%v", acct.Data, err)
 	}
 	// Verify _validation-persist.example.com. persisted on success!
 	persistName := mustParseDNSName(t, "_validation-persist.example.com.")
@@ -1491,8 +1516,8 @@ func TestZoneCertCoordinatorTask163ReviewFixes(t *testing.T) {
 			t.Fatalf("expected 2nd order created for RenewNow, got %d", ca.orderCalls.Load())
 		}
 		rec, _ = st.GetZoneCertificate(ctx, z, "default")
-		if rec.Data.PendingOrderPhase != "challenge" || rec.Data.Status != store.ZoneCertStatusActive {
-			t.Fatalf("expected pending challenge + preserved active status while v1 valid, got %+v", rec.Data)
+		if rec.Data.PendingOrderPhase != "challenge" || rec.Data.Status != store.ZoneCertStatusRenewing || rec.Data.FailureCount != 0 || rec.Data.LastErrorCode != "retry_after_deferred" {
+			t.Fatalf("expected pending challenge + renewing status + zero failure count, got %+v", rec.Data)
 		}
 		now = now.Add(31 * time.Second)
 		if err := coord.ReconcileOne(ctx, z, "default"); err != nil {
@@ -2655,5 +2680,586 @@ func TestZoneCertCoordinatorDisabledAndManualGuards(t *testing.T) {
 			t.Fatalf("RollAccountKey without account = %v, want ErrNoACMEAccount", err)
 		}
 		assertZeroHTTP(t, "RollAccountKey(no account)")
+	})
+}
+
+type fakeProtocolAwareQuorum struct {
+	stubQuorumProvider
+	v5Peers             []store.ServerID
+	minProtoRequested   int
+	waitForVersionCalls int
+	lastWaitVersion     store.Version
+	waitLegacyCalls     int
+}
+
+func (f *fakeProtocolAwareQuorum) SyncedPeerIDsForProtocol(minProto int) []store.ServerID {
+	f.minProtoRequested = minProto
+	return f.v5Peers
+}
+
+func (f *fakeProtocolAwareQuorum) WaitPeerReplication(ctx context.Context, origin store.ServerID, seq uint64) error {
+	f.waitLegacyCalls++
+	return f.stubQuorumProvider.WaitPeerReplication(ctx, origin, seq)
+}
+
+func (f *fakeProtocolAwareQuorum) WaitPeerReplicationForVersion(ctx context.Context, origin store.ServerID, seq uint64, ver store.Version) error {
+	f.waitForVersionCalls++
+	f.lastWaitVersion = ver
+	return f.stubQuorumProvider.WaitPeerReplication(ctx, origin, seq)
+}
+
+func TestTask174AuditFrontAAndBCoordinatorFixes(t *testing.T) {
+	// 1. [MÉDIO-2] resolveAccountKeyAlgorithm decouples "auto" from PQCLeafSupported.
+	t.Run("M2_ResolveAccountKeyAlgorithm", func(t *testing.T) {
+		cases := []struct {
+			name string
+			alg  string
+			cfg  config.ZoneCertProfileConfig
+			want AsymmetricAlgorithm
+		}{
+			{
+				name: "GTS_prod_auto_pqcLeafFalse",
+				alg:  "auto",
+				cfg:  config.ZoneCertProfileConfig{Directory: "https://dv.acme-v02.api.pki.goog/directory", PQCLeafSupported: false},
+				want: AlgMLDSA65,
+			},
+			{
+				name: "GTS_staging_empty_auto",
+				alg:  "",
+				cfg:  config.ZoneCertProfileConfig{Directory: "https://dv.acme-v02.test-api.pki.goog/directory", PQCLeafSupported: false},
+				want: AlgMLDSA65,
+			},
+			{
+				name: "LE_staging_auto",
+				alg:  "auto",
+				cfg:  config.ZoneCertProfileConfig{Directory: "https://acme-staging-v02.api.letsencrypt.org/directory"},
+				want: AlgMLDSA44,
+			},
+			{
+				name: "LE_prod_auto",
+				alg:  "auto",
+				cfg:  config.ZoneCertProfileConfig{Directory: "https://acme-v02.api.letsencrypt.org/directory"},
+				want: AlgECDSAP384,
+			},
+			{
+				name: "EJBCA_pqcLeafTrue_auto_uses_ecdsa_p384",
+				alg:  "auto",
+				cfg:  config.ZoneCertProfileConfig{Directory: "https://ejbca.internal/ejbca/acme/directory", PQCLeafSupported: true},
+				want: AlgECDSAP384,
+			},
+			{
+				name: "explicit_mldsa65_honored",
+				alg:  "ml-dsa-65",
+				cfg:  config.ZoneCertProfileConfig{Directory: "https://stepca.internal/acme/acme/directory", AccountKeyAlgorithm: "ml-dsa-65"},
+				want: AlgMLDSA65,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := resolveAccountKeyAlgorithm(tc.alg, tc.cfg)
+				if err != nil || got != tc.want {
+					t.Fatalf("resolveAccountKeyAlgorithm(%q, %s) = (%q, %v), want (%q, nil)", tc.alg, tc.cfg.Directory, got, err, tc.want)
+				}
+			})
+		}
+	})
+
+	// 2. [ALTO-2 + BAIXO-1] Multi-SAN order [zone, *.zone] where 1st RespondChallenge returns
+	// Retry-After: 30 and 2nd returns Retry-After: 45 MUST trigger BOTH challenges, accumulate
+	// max retryAfter (45s), preserve TXTs, keep Status=issuing, FailureCount=0, no error metric,
+	// and complete issuance on resume!
+	t.Run("A2_MultiSANDeferredChallengeTriggersAllAndPreservesStatus", func(t *testing.T) {
+		st := openTestCertStore(t)
+		z := mustCreatePrimaryZone(t, st, "multi.example.", store.ZoneData{})
+		ctx := context.Background()
+		now := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+		ca := newCoordTestACME(t, st, z, func() time.Time { return now })
+		ca.deferOnChalHeaders = []string{"30", "45"}
+
+		var metricMu sync.Mutex
+		var metrics []string
+		ariOff := false
+		coord, err := NewZoneCertCoordinator(ZoneCertCoordinatorConfig{
+			Store:             st,
+			Now:               func() time.Time { return now },
+			MaxInlinePollWait: 15 * time.Second,
+			PollInterval:      5 * time.Millisecond,
+			OnIssuance: func(_, result string) {
+				metricMu.Lock()
+				metrics = append(metrics, result)
+				metricMu.Unlock()
+			},
+			Config: func() config.ZoneCertificatesConfig {
+				return config.ZoneCertificatesConfig{
+					Enabled:                true,
+					DefaultProfile:         "testca",
+					DefaultIncludeApex:     true,
+					DefaultIncludeWildcard: true,
+					RequireQuorum:          false,
+					DelegationCheck:        config.DelegationCheckConfig{Mode: config.DelegationCheckDisabled},
+					Profiles: map[string]config.ZoneCertProfileConfig{
+						"testca": {
+							Directory:     ca.server.URL + "/directory",
+							AcceptTerms:   true,
+							CAAIdentities: []string{"test-ca.example"},
+							ARIEnabled:    &ariOff,
+						},
+					},
+				}
+			},
+			NewACMEClient: func(_ string, p config.ZoneCertProfileConfig) (*ZoneACMEClient, error) {
+				return NewZoneACMEClient(ZoneACMEClientConfig{
+					DirectoryURL:         p.Directory,
+					HTTPClient:           ca.server.Client(),
+					AllowPrivateARIHosts: true,
+					Now:                  func() time.Time { return now },
+				})
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := coord.Service().ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+			Enabled: true,
+			Profile: "testca",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		err = coord.ReconcileOne(ctx, z, store.DefaultZoneCertID)
+		if !errors.Is(err, ErrACMEDeferredRetry) {
+			t.Fatalf("expected ErrACMEDeferredRetry, got %v", err)
+		}
+		if ca.challengeCalls.Load() != 2 {
+			t.Fatalf("expected BOTH challenges triggered before deferring, got %d calls", ca.challengeCalls.Load())
+		}
+		if ra, ok := ExtractRetryAfter(err); !ok || ra != 45*time.Second {
+			t.Fatalf("expected max RetryAfter=45s, got (%s, %v)", ra, ok)
+		}
+
+		rec, err := st.GetZoneCertificate(ctx, z, store.DefaultZoneCertID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.Data.PendingOrderPhase != "challenge" || rec.Data.Status != store.ZoneCertStatusIssuing ||
+			rec.Data.FailureCount != 0 || rec.Data.LastErrorCode != "retry_after_deferred" {
+			t.Fatalf("unexpected deferred cert state: %+v", rec.Data)
+		}
+		if rec.Data.NextAttemptAt == nil || !rec.Data.NextAttemptAt.Equal(now.Add(45*time.Second)) {
+			t.Fatalf("NextAttemptAt = %v, want %v", rec.Data.NextAttemptAt, now.Add(45*time.Second))
+		}
+		metricMu.Lock()
+		if slices.Contains(metrics, "error") {
+			metricMu.Unlock()
+			t.Fatalf("deferred retry must NOT emit result=error metric, got %v", metrics)
+		}
+		metricMu.Unlock()
+
+		// Both challenge TXTs must be preserved while deferred.
+		chalName := mustParseDNSName(t, "_acme-challenge.multi.example.")
+		if it, err := st.Item(ctx, store.RRsetKey(z, chalName, dns.TypeTXT)); err != nil || it.Value.RRset == nil || it.Value.RRset.Len() != 2 {
+			t.Fatalf("expected 2 preserved challenge TXTs during defer, got item=%+v err=%v", it, err)
+		}
+
+		// Resume after 46s -> completes issuance on same order #1 and cleans up TXTs!
+		now = now.Add(46 * time.Second)
+		if err := coord.ReconcileOne(ctx, z, store.DefaultZoneCertID); err != nil {
+			t.Fatalf("resumed multi-SAN ReconcileOne failed: %v", err)
+		}
+		if ca.orderCalls.Load() != 1 {
+			t.Fatalf("expected single order reused on resume, got %d", ca.orderCalls.Load())
+		}
+		rec, _ = st.GetZoneCertificate(ctx, z, store.DefaultZoneCertID)
+		if rec.Data.Status != store.ZoneCertStatusActive || rec.Data.CurrentVersion != 1 || rec.Data.PendingOrderURL != "" {
+			t.Fatalf("expected active v1 after resume, got %+v", rec.Data)
+		}
+		if _, err := st.Item(ctx, store.RRsetKey(z, chalName, dns.TypeTXT)); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expected challenge TXTs cleaned up after resume, got err=%v", err)
+		}
+	})
+
+	// 3. [ALTO-3 + BAIXO-1] GetAuthorization returning Retry-After: 30 records PendingOrderPhase="pending"
+	// with NO TXTs published; resume executes satisfyOrderAuthorizations and issues v1 without a 2nd order!
+	t.Run("A3_GetAuthorizationDeferredPhasePendingAndResume", func(t *testing.T) {
+		st := openTestCertStore(t)
+		z := mustCreatePrimaryZone(t, st, "authzdefer.example.", store.ZoneData{})
+		ctx := context.Background()
+		now := time.Date(2027, 1, 1, 11, 0, 0, 0, time.UTC)
+		ca := newCoordTestACME(t, st, z, func() time.Time { return now })
+		ca.deferOnAuthz = 1
+
+		ariOff := false
+		coord, err := NewZoneCertCoordinator(ZoneCertCoordinatorConfig{
+			Store:             st,
+			Now:               func() time.Time { return now },
+			MaxInlinePollWait: 15 * time.Second,
+			PollInterval:      5 * time.Millisecond,
+			Config: func() config.ZoneCertificatesConfig {
+				return config.ZoneCertificatesConfig{
+					Enabled:                true,
+					DefaultProfile:         "testca",
+					DefaultIncludeApex:     true,
+					DefaultIncludeWildcard: false,
+					RequireQuorum:          false,
+					DelegationCheck:        config.DelegationCheckConfig{Mode: config.DelegationCheckDisabled},
+					Profiles: map[string]config.ZoneCertProfileConfig{
+						"testca": {
+							Directory:     ca.server.URL + "/directory",
+							AcceptTerms:   true,
+							CAAIdentities: []string{"test-ca.example"},
+							ARIEnabled:    &ariOff,
+						},
+					},
+				}
+			},
+			NewACMEClient: func(_ string, p config.ZoneCertProfileConfig) (*ZoneACMEClient, error) {
+				return NewZoneACMEClient(ZoneACMEClientConfig{
+					DirectoryURL:         p.Directory,
+					HTTPClient:           ca.server.Client(),
+					AllowPrivateARIHosts: true,
+					Now:                  func() time.Time { return now },
+				})
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		noWild := false
+		if _, err := coord.Service().ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+			Enabled:         true,
+			Profile:         "testca",
+			IncludeWildcard: &noWild,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		err = coord.ReconcileOne(ctx, z, store.DefaultZoneCertID)
+		if !errors.Is(err, ErrACMEDeferredRetry) {
+			t.Fatalf("expected ErrACMEDeferredRetry on GetAuthorization, got %v", err)
+		}
+		rec, _ := st.GetZoneCertificate(ctx, z, store.DefaultZoneCertID)
+		if rec.Data.PendingOrderPhase != "pending" || rec.Data.PendingOrderURL == "" ||
+			rec.Data.Status != store.ZoneCertStatusIssuing || rec.Data.FailureCount != 0 ||
+			rec.Data.LastErrorCode != "retry_after_deferred" {
+			t.Fatalf("expected pending phase with issuing status and 0 failures, got %+v", rec.Data)
+		}
+		chalName := mustParseDNSName(t, "_acme-challenge.authzdefer.example.")
+		if _, err := st.Item(ctx, store.RRsetKey(z, chalName, dns.TypeTXT)); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expected NO challenge TXT published before GetAuthorization defer, got err=%v", err)
+		}
+		if ca.challengeCalls.Load() != 0 {
+			t.Fatalf("expected 0 challenge calls during GetAuthorization defer, got %d", ca.challengeCalls.Load())
+		}
+
+		// Resume after Retry-After: must run satisfyOrderAuthorizations on order #1 and issue v1!
+		now = now.Add(31 * time.Second)
+		if err := coord.ReconcileOne(ctx, z, store.DefaultZoneCertID); err != nil {
+			t.Fatalf("resumed ReconcileOne after pending phase failed: %v", err)
+		}
+		if ca.orderCalls.Load() != 1 || ca.challengeCalls.Load() != 1 {
+			t.Fatalf("expected 1 order and 1 challenge call on resume, got orders=%d chals=%d", ca.orderCalls.Load(), ca.challengeCalls.Load())
+		}
+		rec, _ = st.GetZoneCertificate(ctx, z, store.DefaultZoneCertID)
+		if rec.Data.Status != store.ZoneCertStatusActive || rec.Data.CurrentVersion != 1 || rec.Data.PendingOrderURL != "" {
+			t.Fatalf("expected active v1 after pending resume, got %+v", rec.Data)
+		}
+	})
+
+	// 4. [MÉDIO-4] prepareSigningKey prioritizes mkRec.Data.Algorithm over certRec.Data.KeyAlgorithm
+	// so RotateManagedKey upgrading ecdsa-p256 -> ecdsa-p384 is not silently downgraded on renew!
+	t.Run("M4_PrepareSigningKeyPrioritizesManagedKeyAlgorithm", func(t *testing.T) {
+		st := openTestCertStore(t)
+		z := mustCreatePrimaryZone(t, st, "keyalg.example.", store.ZoneData{})
+		ctx := context.Background()
+		now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+		ca := newCoordTestACME(t, st, z, func() time.Time { return now })
+		ariOff := false
+		coord, err := NewZoneCertCoordinator(ZoneCertCoordinatorConfig{
+			Store:        st,
+			Now:          func() time.Time { return now },
+			PollInterval: 5 * time.Millisecond,
+			Config: func() config.ZoneCertificatesConfig {
+				return config.ZoneCertificatesConfig{
+					Enabled:                true,
+					DefaultProfile:         "testca",
+					DefaultIncludeApex:     true,
+					DefaultIncludeWildcard: false,
+					RequireQuorum:          false,
+					DelegationCheck:        config.DelegationCheckConfig{Mode: config.DelegationCheckDisabled},
+					Profiles: map[string]config.ZoneCertProfileConfig{
+						"testca": {
+							Directory:     ca.server.URL + "/directory",
+							AcceptTerms:   true,
+							CAAIdentities: []string{"test-ca.example"},
+							ARIEnabled:    &ariOff,
+						},
+					},
+				}
+			},
+			NewACMEClient: func(_ string, p config.ZoneCertProfileConfig) (*ZoneACMEClient, error) {
+				return NewZoneACMEClient(ZoneACMEClientConfig{
+					DirectoryURL:         p.Directory,
+					HTTPClient:           ca.server.Client(),
+					AllowPrivateARIHosts: true,
+					Now:                  func() time.Time { return now },
+				})
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rotOn := true
+		noWild := false
+		if _, err := coord.Service().ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+			Enabled:         true,
+			Profile:         "testca",
+			KeyAlgorithm:    "ecdsa-p256",
+			IncludeWildcard: &noWild,
+			RotateOnRenew:   &rotOn,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := coord.ReconcileOne(ctx, z, store.DefaultZoneCertID); err != nil {
+			t.Fatalf("initial issuance failed: %v", err)
+		}
+		// Operator upgrades managed key algorithm to ecdsa-p384.
+		if _, _, err := coord.Service().RotateManagedKey(ctx, z, store.DefaultManagedKeyID, RotateManagedKeyRequest{
+			Algorithm: "ecdsa-p384",
+		}); err != nil {
+			t.Fatalf("RotateManagedKey(ecdsa-p384): %v", err)
+		}
+		// RenewNow with rotate_on_renew=true must stage ecdsa-p384 (not downgrade to certRec's ecdsa-p256).
+		if err := coord.RenewNow(ctx, z, store.DefaultZoneCertID); err != nil {
+			t.Fatalf("RenewNow after key upgrade failed: %v", err)
+		}
+		rec, err := st.GetZoneCertificate(ctx, z, store.DefaultZoneCertID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.Data.CurrentVersion != 2 || rec.Data.KeyAlgorithm != string(AlgECDSAP384) {
+			t.Fatalf("expected v2 with ecdsa-p384 after managed key upgrade, got ver=%d alg=%q", rec.Data.CurrentVersion, rec.Data.KeyAlgorithm)
+		}
+	})
+
+	// 5. [MÉDIO-5] resumePendingOrder detects order.Identifiers and order.Profile divergence,
+	// cleans up stale pending order/TXTs, and opens a fresh order matching the current config!
+	t.Run("M5_ResumePendingOrderValidatesIdentifiersAndProfile", func(t *testing.T) {
+		st := openTestCertStore(t)
+		z := mustCreatePrimaryZone(t, st, "mismatch.example.", store.ZoneData{})
+		ctx := context.Background()
+		now := time.Date(2027, 1, 1, 13, 0, 0, 0, time.UTC)
+		ca := newCoordTestACME(t, st, z, func() time.Time { return now })
+		ca.deferOnChallenge = 1
+
+		ariOff := false
+		coord, err := NewZoneCertCoordinator(ZoneCertCoordinatorConfig{
+			Store:             st,
+			Now:               func() time.Time { return now },
+			MaxInlinePollWait: 15 * time.Second,
+			PollInterval:      5 * time.Millisecond,
+			Config: func() config.ZoneCertificatesConfig {
+				return config.ZoneCertificatesConfig{
+					Enabled:                true,
+					DefaultProfile:         "testca",
+					DefaultIncludeApex:     true,
+					DefaultIncludeWildcard: false,
+					RequireQuorum:          false,
+					DelegationCheck:        config.DelegationCheckConfig{Mode: config.DelegationCheckDisabled},
+					Profiles: map[string]config.ZoneCertProfileConfig{
+						"testca": {
+							Directory:     ca.server.URL + "/directory",
+							AcceptTerms:   true,
+							CAAIdentities: []string{"test-ca.example"},
+							ARIEnabled:    &ariOff,
+						},
+					},
+				}
+			},
+			NewACMEClient: func(_ string, p config.ZoneCertProfileConfig) (*ZoneACMEClient, error) {
+				return NewZoneACMEClient(ZoneACMEClientConfig{
+					DirectoryURL:         p.Directory,
+					HTTPClient:           ca.server.Client(),
+					AllowPrivateARIHosts: true,
+					Now:                  func() time.Time { return now },
+				})
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Subcase A: Identifiers diverge while deferred.
+		noWild := false
+		if _, err := coord.Service().ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+			Enabled:         true,
+			Profile:         "testca",
+			ACMEProfile:     "classic",
+			IncludeWildcard: &noWild,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := coord.ReconcileOne(ctx, z, store.DefaultZoneCertID); !errors.Is(err, ErrACMEDeferredRetry) {
+			t.Fatalf("expected deferred retry on order #1, got %v", err)
+		}
+		// Add wildcard SAN before resuming -> order #1 only had [mismatch.example], must open order #2!
+		yesWild := true
+		if _, err := coord.Service().ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+			Enabled:         true,
+			Profile:         "testca",
+			ACMEProfile:     "classic",
+			IncludeWildcard: &yesWild,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(31 * time.Second)
+		if err := coord.ReconcileOne(ctx, z, store.DefaultZoneCertID); err != nil {
+			t.Fatalf("ReconcileOne after SAN change failed: %v", err)
+		}
+		if ca.orderCalls.Load() != 2 {
+			t.Fatalf("expected fresh order #2 after SAN mismatch, got %d orders", ca.orderCalls.Load())
+		}
+		rec, _ := st.GetZoneCertificate(ctx, z, store.DefaultZoneCertID)
+		if !slices.Contains(rec.Data.SANs, "*.mismatch.example") {
+			t.Fatalf("expected issued cert to include *.mismatch.example, got %v", rec.Data.SANs)
+		}
+
+		// Subcase B: ACME Profile diverges while deferred.
+		ca.mu.Lock()
+		ca.deferOnChallenge = 1
+		ca.mu.Unlock()
+		if err := coord.RenewNow(ctx, z, store.DefaultZoneCertID); !errors.Is(err, ErrACMEDeferredRetry) {
+			t.Fatalf("expected deferred retry on order #3, got %v", err)
+		}
+		if _, err := coord.Service().ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+			Enabled:         true,
+			Profile:         "testca",
+			ACMEProfile:     "shortlived",
+			IncludeWildcard: &yesWild,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(31 * time.Second)
+		if err := coord.ReconcileOne(ctx, z, store.DefaultZoneCertID); err != nil {
+			t.Fatalf("ReconcileOne after ACME profile change failed: %v", err)
+		}
+		if ca.orderCalls.Load() != 4 {
+			t.Fatalf("expected fresh order #4 after ACME profile mismatch, got %d orders", ca.orderCalls.Load())
+		}
+		v2, err := st.GetZoneCertificateVersion(ctx, z, store.DefaultZoneCertID, 2)
+		if err != nil || v2.Data.ACMEProfile != "shortlived" {
+			t.Fatalf("expected v2 with acme_profile=shortlived, got %+v err=%v", v2.Data, err)
+		}
+	})
+
+	// 6. [Frente B — Médio #1 & #2] ElectionStatusFor uses SyncedPeerIDsForProtocol(5)
+	// excluding v4 peers while QuorumInfo still counts them, and challenge TXT publication
+	// uses WaitPeerReplicationForVersion with non-zero store.Version!
+	t.Run("FrontB_ProtocolAwareElectionAndReplicationWait", func(t *testing.T) {
+		st := openTestCertStore(t)
+		z := mustCreatePrimaryZone(t, st, "v5proto.example.", store.ZoneData{})
+		ctx := context.Background()
+		now := time.Date(2027, 1, 1, 14, 0, 0, 0, time.UTC)
+		ca := newCoordTestACME(t, st, z, func() time.Time { return now })
+
+		selfID := store.ServerID(100)
+		v5Peer := store.ServerID(200)
+		v4Peer := store.ServerID(300)
+
+		// Find a certID where v4Peer WOULD win election if included in allPeers,
+		// while selfID wins when v4Peer is excluded (only selfID + v5Peer participate).
+		var targetCertID string
+		for i := 0; i < 500; i++ {
+			cand := "rec-" + big.NewInt(int64(i)).String()
+			winAll := ElectZoneCertServer(z, cand, selfID, []store.ServerID{v5Peer, v4Peer})
+			winV5 := ElectZoneCertServer(z, cand, selfID, []store.ServerID{v5Peer})
+			if winAll == v4Peer && winV5 == selfID {
+				targetCertID = cand
+				break
+			}
+		}
+		if targetCertID == "" {
+			t.Fatal("failed to find certID where v4 peer would win over self")
+		}
+
+		pq := &fakeProtocolAwareQuorum{
+			stubQuorumProvider: stubQuorumProvider{
+				quorum: usync.QuorumStatus{
+					SelfID:          selfID,
+					SelfReady:       true,
+					ConnectedSynced: 2, // includes v4Peer + v5Peer
+					TotalServers:    3,
+					HasQuorum:       true,
+				},
+				syncedPeers: []store.ServerID{v5Peer, v4Peer},
+			},
+			v5Peers: []store.ServerID{v5Peer}, // v4Peer excluded at minProto=5
+		}
+
+		ariOff := false
+		coord, err := NewZoneCertCoordinator(ZoneCertCoordinatorConfig{
+			Store:        st,
+			Quorum:       pq,
+			Now:          func() time.Time { return now },
+			PollInterval: 5 * time.Millisecond,
+			Config: func() config.ZoneCertificatesConfig {
+				return config.ZoneCertificatesConfig{
+					Enabled:                true,
+					DefaultProfile:         "testca",
+					DefaultIncludeApex:     true,
+					DefaultIncludeWildcard: false,
+					RequireQuorum:          true,
+					DelegationCheck:        config.DelegationCheckConfig{Mode: config.DelegationCheckDisabled},
+					Profiles: map[string]config.ZoneCertProfileConfig{
+						"testca": {
+							Directory:     ca.server.URL + "/directory",
+							AcceptTerms:   true,
+							CAAIdentities: []string{"test-ca.example"},
+							ARIEnabled:    &ariOff,
+						},
+					},
+				}
+			},
+			NewACMEClient: func(_ string, p config.ZoneCertProfileConfig) (*ZoneACMEClient, error) {
+				return NewZoneACMEClient(ZoneACMEClientConfig{
+					DirectoryURL:         p.Directory,
+					HTTPClient:           ca.server.Client(),
+					AllowPrivateARIHosts: true,
+					Now:                  func() time.Time { return now },
+				})
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Verify ElectionStatusFor queries SyncedPeerIDsForProtocol(5), excludes v4Peer from election,
+		// AND preserves HasQuorum/ConnectedSynced from QuorumInfo().
+		el := coord.ElectionStatusFor(z, targetCertID)
+		wantProto := store.KindMinProtocolVersion(store.KindZoneCertificate)
+		if pq.minProtoRequested != wantProto {
+			t.Fatalf("SyncedPeerIDsForProtocol called with %d, want %d", pq.minProtoRequested, wantProto)
+		}
+		if !el.IsElected || el.LeaderID != selfID || !el.HasQuorum || el.Quorum.ConnectedSynced != 2 {
+			t.Fatalf("unexpected protocol-aware ElectionStatus: %+v", el)
+		}
+
+		// Issue certificate and verify challenge TXT publication calls WaitPeerReplicationForVersion
+		// (not legacy WaitPeerReplication) with a non-zero store.Version!
+		noWild := false
+		if _, err := coord.Service().ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+			CertID:          targetCertID,
+			Enabled:         true,
+			Profile:         "testca",
+			IncludeWildcard: &noWild,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := coord.ReconcileOne(ctx, z, targetCertID); err != nil {
+			t.Fatalf("ReconcileOne with protocol-aware quorum failed: %v", err)
+		}
+		if pq.waitForVersionCalls != 1 || pq.waitLegacyCalls != 0 || pq.lastWaitVersion.IsZero() {
+			t.Fatalf("expected WaitPeerReplicationForVersion called once with non-zero version; got verCalls=%d legacyCalls=%d ver=%+v",
+				pq.waitForVersionCalls, pq.waitLegacyCalls, pq.lastWaitVersion)
+		}
 	})
 }

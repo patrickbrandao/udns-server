@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
@@ -464,21 +465,21 @@ func algorithmFromX509PublicKey(pub any) (AsymmetricAlgorithm, error) {
 		case mldsa.MLDSA87():
 			return AlgMLDSA87, nil
 		}
-	default:
-		// Check RSA by bit length via interface / type assertion.
-		if rk, ok := pub.(interface{ Size() int }); ok {
-			switch rk.Size() * 8 {
-			case 2048:
-				return AlgRSA2048, nil
-			case 3072:
-				return AlgRSA3072, nil
-			case 4096:
-				return AlgRSA4096, nil
-			case 8192:
-				return AlgRSA8192, nil
-			case 16384:
-				return AlgRSA16384, nil
-			}
+	case *rsa.PublicKey:
+		if k == nil || k.N == nil {
+			return "", errors.New("cert: nil RSA public key")
+		}
+		switch k.N.BitLen() {
+		case 2048:
+			return AlgRSA2048, nil
+		case 3072:
+			return AlgRSA3072, nil
+		case 4096:
+			return AlgRSA4096, nil
+		case 8192:
+			return AlgRSA8192, nil
+		case 16384:
+			return AlgRSA16384, nil
 		}
 	}
 	return "", errors.New("cert: unrecognized CSR public key algorithm")

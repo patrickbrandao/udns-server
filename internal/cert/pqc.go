@@ -491,6 +491,13 @@ func clearRSAPrivateKey(rk *rsa.PrivateKey) {
 	clearBigInt(rk.Precomputed.Dp)
 	clearBigInt(rk.Precomputed.Dq)
 	clearBigInt(rk.Precomputed.Qinv)
+	for i := range rk.Precomputed.CRTValues { //nolint:staticcheck // SA1019: zeroing deprecated CRTValues before discarding key (D-0064)
+		clearBigInt(rk.Precomputed.CRTValues[i].Exp)   //nolint:staticcheck // SA1019: zeroing deprecated CRTValues before discarding key (D-0064)
+		clearBigInt(rk.Precomputed.CRTValues[i].Coeff) //nolint:staticcheck // SA1019: zeroing deprecated CRTValues before discarding key (D-0064)
+		clearBigInt(rk.Precomputed.CRTValues[i].R)     //nolint:staticcheck // SA1019: zeroing deprecated CRTValues before discarding key (D-0064)
+	}
+	clear(rk.Precomputed.CRTValues) //nolint:staticcheck // SA1019: zeroing deprecated CRTValues before discarding key (D-0064)
+	rk.Precomputed.CRTValues = nil  //nolint:staticcheck // SA1019: zeroing deprecated CRTValues before discarding key (D-0064)
 }
 
 func clearECDSAPrivateKey(ek *ecdsa.PrivateKey) {
@@ -742,7 +749,9 @@ func newAsymmetricEd25519(priv ed25519.PrivateKey) (*AsymmetricKey, error) {
 	if len(priv) != ed25519.PrivateKeySize {
 		return nil, ErrInvalidKey
 	}
-	rebuilt := ed25519.NewKeyFromSeed(priv.Seed())
+	seed := priv.Seed()
+	defer clear(seed)
+	rebuilt := ed25519.NewKeyFromSeed(seed)
 	defer clear(rebuilt)
 	if subtle.ConstantTimeCompare(priv, rebuilt) != 1 {
 		return nil, ErrInvalidKey
@@ -763,7 +772,9 @@ func newAsymmetricEd448(priv ed448.PrivateKey) (*AsymmetricKey, error) {
 	if len(priv) != ed448.PrivateKeySize {
 		return nil, ErrInvalidKey
 	}
-	rebuilt := ed448.NewKeyFromSeed(priv.Seed())
+	seed := priv.Seed()
+	defer clear(seed)
+	rebuilt := ed448.NewKeyFromSeed(seed)
 	defer clear(rebuilt)
 	if subtle.ConstantTimeCompare(priv, rebuilt) != 1 {
 		return nil, ErrInvalidKey
@@ -1777,11 +1788,39 @@ func newAsymmetricBrainpool(alg AsymmetricAlgorithm, c *weierstrassCurve, d *big
 	}, nil
 }
 
-func marshalBrainpoolSEC1(c *weierstrassCurve, d *big.Int, pub []byte, includeOID bool) ([]byte, error) {
+func marshalSEC1ECPrivateKeyNoPublicKey(curveOID asn1.ObjectIdentifier, privBytes []byte) ([]byte, error) {
+	return asn1.Marshal(struct {
+		Version       int
+		PrivateKey    []byte
+		NamedCurveOID asn1.ObjectIdentifier `asn1:"explicit,tag:0"`
+	}{
+		Version:       1,
+		PrivateKey:    privBytes,
+		NamedCurveOID: curveOID,
+	})
+}
+
+func nistCurveOID(curve elliptic.Curve) (asn1.ObjectIdentifier, error) {
+	switch curve {
+	case elliptic.P256():
+		return asn1.ObjectIdentifier{1, 2, 840, 10045, 3, 1, 7}, nil
+	case elliptic.P384():
+		return asn1.ObjectIdentifier{1, 3, 132, 0, 34}, nil
+	case elliptic.P521():
+		return asn1.ObjectIdentifier{1, 3, 132, 0, 35}, nil
+	default:
+		return nil, ErrUnsupportedAlgorithm
+	}
+}
+
+func marshalBrainpoolSEC1(c *weierstrassCurve, d *big.Int, pub []byte, includeOID, includePub bool) ([]byte, error) {
 	privBytes := make([]byte, c.byteLen)
 	d.FillBytes(privBytes)
 	defer clear(privBytes)
 
+	if includeOID && !includePub {
+		return marshalSEC1ECPrivateKeyNoPublicKey(c.oid, privBytes)
+	}
 	if includeOID {
 		return asn1.Marshal(struct {
 			Version       int
@@ -1807,7 +1846,7 @@ func marshalBrainpoolSEC1(c *weierstrassCurve, d *big.Int, pub []byte, includeOI
 }
 
 func marshalBrainpoolPKCS8(c *weierstrassCurve, d *big.Int, pub []byte) ([]byte, error) {
-	sec1, err := marshalBrainpoolSEC1(c, d, pub, false)
+	sec1, err := marshalBrainpoolSEC1(c, d, pub, false, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1963,13 +2002,29 @@ func compositeTradPrivateBytes(spec *compositeSpec, trad *AsymmetricKey) ([]byte
 	case compTradRSAPSS, compTradRSAPKCS15:
 		return x509.MarshalPKCS1PrivateKey(trad.rsaKey), nil
 	case compTradECDSANIST:
-		return x509.MarshalECPrivateKey(trad.ecdsaKey)
+		// RFC 10073 §4.2: ECPrivateKey in Composite ML-DSA MUST include parameters [0]
+		// and omit publicKey [1].
+		oid, err := nistCurveOID(trad.ecdsaKey.Curve)
+		if err != nil {
+			return nil, err
+		}
+		privBytes, err := trad.ecdsaKey.Bytes()
+		if err != nil {
+			return nil, err
+		}
+		defer clear(privBytes)
+		return marshalSEC1ECPrivateKeyNoPublicKey(oid, privBytes)
 	case compTradECDSABrainpool:
-		return marshalBrainpoolSEC1(trad.brainpoolCurve, trad.brainpoolD, trad.brainpoolPub, true)
+		// RFC 10073 §4.2: include parameters [0] and omit publicKey [1].
+		return marshalBrainpoolSEC1(trad.brainpoolCurve, trad.brainpoolD, trad.brainpoolPub, true, false)
 	case compTradEd25519:
-		return bytes.Clone(trad.ed25519Key.Seed()), nil
+		seed := trad.ed25519Key.Seed()
+		defer clear(seed)
+		return bytes.Clone(seed), nil
 	case compTradEd448:
-		return bytes.Clone(trad.ed448Key.Seed()), nil
+		seed := trad.ed448Key.Seed()
+		defer clear(seed)
+		return bytes.Clone(seed), nil
 	default:
 		return nil, ErrUnsupportedAlgorithm
 	}

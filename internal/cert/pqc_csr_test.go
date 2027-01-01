@@ -2,9 +2,11 @@ package cert
 
 import (
 	"bytes"
+	"crypto/rsa"
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"errors"
+	"math/big"
 	"net"
 	"net/url"
 	"slices"
@@ -280,5 +282,49 @@ func TestVerifyCustomPKCS10CSRStrictASN1(t *testing.T) {
 	}
 	if _, err := VerifyAsymmetricCSR(csrTrailSubj); !errors.Is(err, ErrInvalidCSR) {
 		t.Errorf("trailing bytes in Subject err = %v, want ErrInvalidCSR", err)
+	}
+}
+
+type fakeSizedPublicKey struct{ size int }
+
+func (f fakeSizedPublicKey) Size() int { return f.size }
+
+func TestTask174AlgorithmFromX509PublicKeyExactRSABits(t *testing.T) {
+	// [BAIXO-4] Exact RSA modulus bit lengths succeed via *rsa.PublicKey.
+	for _, tc := range []struct {
+		bits int
+		want AsymmetricAlgorithm
+	}{
+		{2048, AlgRSA2048},
+		{3072, AlgRSA3072},
+		{4096, AlgRSA4096},
+		{8192, AlgRSA8192},
+		{16384, AlgRSA16384},
+	} {
+		n := new(big.Int).Lsh(big.NewInt(1), uint(tc.bits-1))
+		got, err := algorithmFromX509PublicKey(&rsa.PublicKey{N: n, E: 65537})
+		if err != nil || got != tc.want {
+			t.Errorf("algorithmFromX509PublicKey(%d-bit RSA) = (%q, %v), want (%q, nil)", tc.bits, got, err, tc.want)
+		}
+	}
+
+	// Non-exact bit length (2047-bit modulus has Size()==256 so Size()*8==2048) MUST be rejected.
+	n2047 := new(big.Int).Lsh(big.NewInt(1), 2046)
+	if got, err := algorithmFromX509PublicKey(&rsa.PublicKey{N: n2047, E: 65537}); err == nil {
+		t.Errorf("2047-bit RSA should be rejected, got %q", got)
+	}
+
+	// Nil *rsa.PublicKey or nil N MUST be rejected cleanly.
+	var nilRSA *rsa.PublicKey
+	if _, err := algorithmFromX509PublicKey(nilRSA); err == nil {
+		t.Error("nil *rsa.PublicKey should be rejected")
+	}
+	if _, err := algorithmFromX509PublicKey(&rsa.PublicKey{}); err == nil {
+		t.Error("*rsa.PublicKey with nil N should be rejected")
+	}
+
+	// Arbitrary non-RSA type implementing Size() int returning 256 MUST be rejected.
+	if got, err := algorithmFromX509PublicKey(fakeSizedPublicKey{size: 256}); err == nil {
+		t.Errorf("non-RSA Size()=256 type should be rejected, got %q", got)
 	}
 }

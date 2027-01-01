@@ -1734,3 +1734,312 @@ func TestZoneCertServiceRecreateAfterKeepHistoryAndRetainedKeyVersions(t *testin
 		}
 	})
 }
+
+func TestTask174AuditFrontAAndCServiceFixes(t *testing.T) {
+	st := openTestCertStore(t)
+	now := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+
+	// Create tenant with max_zone_certificates = 2.
+	tenantData, err := json.Marshal(struct {
+		Name   string `json:"name"`
+		Quotas struct {
+			MaxZoneCertificates int `json:"max_zone_certificates"`
+		} `json:"quotas"`
+	}{
+		Name: "Quota Tenant",
+		Quotas: struct {
+			MaxZoneCertificates int `json:"max_zone_certificates"`
+		}{MaxZoneCertificates: 2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	z1 := mustCreatePrimaryZone(t, st, "quota1.example.", store.ZoneData{TenantID: "acme-co"})
+	z2 := mustCreatePrimaryZone(t, st, "quota2.example.", store.ZoneData{TenantID: "acme-co"})
+	zDel := mustCreatePrimaryZone(t, st, "delbind.example.", store.ZoneData{})
+
+	ctx := context.Background()
+	if _, err := st.Commit(ctx, store.Edit{
+		Author: "admin",
+		Source: store.SourceAPI,
+		Items:  []store.EditItem{{Key: store.TenantKey("acme-co"), Value: store.Value{Data: tenantData}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	svc, err := NewZoneCertService(ZoneCertServiceConfig{
+		Store: st,
+		Now:   func() time.Time { return now },
+		Config: func() config.ZoneCertificatesConfig {
+			return config.ZoneCertificatesConfig{
+				Enabled:                true,
+				DefaultProfile:         "le",
+				DefaultIncludeApex:     true,
+				DefaultIncludeWildcard: true,
+				MaxCertsPerZone:        2,
+				Profiles: map[string]config.ZoneCertProfileConfig{
+					"le": {Directory: "https://acme.example/dir", AcceptTerms: true},
+				},
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. [MÉDIO-3] RotateManagedKey MUST block non-signing (CanSign: false) algorithms
+	// (both generation and import) when Usage=="" / "tls" / len(Bindings) > 0, while
+	// allowing them for unbound non-TLS KEM keys.
+	t.Run("M3_RotateManagedKeyRejectsNonSigning", func(t *testing.T) {
+		if _, _, err := svc.CreateManagedKey(ctx, CreateManagedKeyRequest{
+			Zone:      z1,
+			KeyID:     "tls-key",
+			Algorithm: "ecdsa-p256",
+			Usage:     "tls",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := svc.RotateManagedKey(ctx, z1, "tls-key", RotateManagedKeyRequest{
+			Algorithm: "ml-kem-768",
+		}); !errors.Is(err, ErrUnsupportedAlgorithm) {
+			t.Fatalf("RotateManagedKey(tls -> ml-kem-768 generate) = %v, want ErrUnsupportedAlgorithm", err)
+		}
+		if _, _, err := svc.RotateManagedKey(ctx, z1, "tls-key", RotateManagedKeyRequest{
+			Algorithm: "x25519",
+		}); !errors.Is(err, ErrUnsupportedAlgorithm) {
+			t.Fatalf("RotateManagedKey(tls -> x25519 generate) = %v, want ErrUnsupportedAlgorithm", err)
+		}
+		kemKey, err := GenerateAsymmetricKey(AlgMLKEM768, GenerateKeyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer kemKey.Clear()
+		kemPEM, err := MarshalPrivateKeyPEM(kemKey, ExportKeyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clear(kemPEM)
+		if _, _, err := svc.RotateManagedKey(ctx, z1, "tls-key", RotateManagedKeyRequest{
+			PrivateKeyPEM: kemPEM,
+		}); !errors.Is(err, ErrUnsupportedAlgorithm) {
+			t.Fatalf("RotateManagedKey(tls -> ml-kem-768 import) = %v, want ErrUnsupportedAlgorithm", err)
+		}
+
+		// Key with Usage == "" also requires signing.
+		if _, _, err := svc.CreateManagedKey(ctx, CreateManagedKeyRequest{
+			Zone:      z1,
+			KeyID:     "empty-usage-key",
+			Algorithm: "ecdsa-p256",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := svc.RotateManagedKey(ctx, z1, "empty-usage-key", RotateManagedKeyRequest{
+			Algorithm: "x448",
+		}); !errors.Is(err, ErrUnsupportedAlgorithm) {
+			t.Fatalf("RotateManagedKey(empty usage -> x448) = %v, want ErrUnsupportedAlgorithm", err)
+		}
+
+		// Unbound key with Usage == "kem" MAY still rotate to ML-KEM.
+		if _, _, err := svc.CreateManagedKey(ctx, CreateManagedKeyRequest{
+			Zone:      z1,
+			KeyID:     "kem-only-key",
+			Algorithm: "ml-kem-768",
+			Usage:     "kem",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := svc.RotateManagedKey(ctx, z1, "kem-only-key", RotateManagedKeyRequest{
+			Algorithm: "ml-kem-1024",
+		}); err != nil {
+			t.Fatalf("RotateManagedKey(unbound kem -> ml-kem-1024) failed: %v", err)
+		}
+	})
+
+	// 2. [C-M5] CreateRecordCertificate reserves "default" for scope: "zone" and enforces
+	// certID == recNorm when RestrictKeyToOwnerRecord != "".
+	t.Run("CM5_CreateRecordCertIDGuards", func(t *testing.T) {
+		if _, err := svc.CreateRecordCertificate(ctx, z1, CreateRecordCertRequest{
+			CertID:     store.DefaultZoneCertID,
+			RecordName: "mail.quota1.example",
+			Mode:       store.ZoneCertModeManual,
+		}); !errors.Is(err, store.ErrInvalidInput) {
+			t.Fatalf("CreateRecordCertificate(cert_id=default) = %v, want ErrInvalidInput", err)
+		}
+		if _, err := svc.CreateRecordCertificate(ctx, z1, CreateRecordCertRequest{
+			CertID:                   "vpn.quota1.example",
+			RecordName:               "mail.quota1.example",
+			Mode:                     store.ZoneCertModeManual,
+			RestrictKeyToOwnerRecord: "mail.quota1.example",
+		}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("self-service CreateRecordCertificate squatting vpn = %v, want ErrForbidden", err)
+		}
+		if _, err := svc.CreateRecordCertificate(ctx, z1, CreateRecordCertRequest{
+			CertID:                   store.DefaultZoneCertID,
+			RecordName:               "mail.quota1.example",
+			Mode:                     store.ZoneCertModeManual,
+			RestrictKeyToOwnerRecord: "mail.quota1.example",
+		}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("self-service CreateRecordCertificate cert_id=default = %v, want ErrForbidden", err)
+		}
+		rec, err := svc.CreateRecordCertificate(ctx, z1, CreateRecordCertRequest{
+			RecordName:               "mail.quota1.example",
+			Mode:                     store.ZoneCertModeManual,
+			RestrictKeyToOwnerRecord: "mail.quota1.example",
+		})
+		if err != nil || rec.CertID != "mail.quota1.example" {
+			t.Fatalf("self-service CreateRecordCertificate valid = (%+v, %v)", rec, err)
+		}
+		// Clean up so quota tests below start from a known count.
+		if err := svc.DeleteZoneCertificate(ctx, z1, "mail.quota1.example", false, EditActor{Author: "admin"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// 3. [C-A1] Reactivating a disabled cert via ConfigureZoneCertificate or UploadManualCertificate
+	// MUST enforce tenant max_zone_certificates quota without falsely tripping max_certs_per_zone!
+	t.Run("CA1_ReactivationEnforcesTenantQuota", func(t *testing.T) {
+		// Create 2 active certs in z1 (hits both max_certs_per_zone=2 and tenant max=2).
+		if _, err := svc.ConfigureZoneCertificate(ctx, z1, ConfigureZoneCertRequest{
+			Enabled: true,
+			Profile: "le",
+		}); err != nil {
+			t.Fatalf("create z1 default: %v", err)
+		}
+		if _, err := svc.CreateRecordCertificate(ctx, z1, CreateRecordCertRequest{
+			RecordName: "app.quota1.example",
+			Mode:       store.ZoneCertModeACME,
+			Enabled:    true,
+			Profile:    "le",
+		}); err != nil {
+			t.Fatalf("create z1 app: %v", err)
+		}
+
+		// Disable z1 default -> active tenant certs drops from 2 to 1.
+		if _, err := svc.ConfigureZoneCertificate(ctx, z1, ConfigureZoneCertRequest{
+			Enabled: false,
+			Profile: "le",
+		}); err != nil {
+			t.Fatalf("disable z1 default: %v", err)
+		}
+
+		// Re-enabling z1 default while z1 already has 2 certs (max_certs_per_zone=2) and tenant has 1/2
+		// MUST succeed (existing cert does not increase zone cert count!).
+		if _, err := svc.ConfigureZoneCertificate(ctx, z1, ConfigureZoneCertRequest{
+			Enabled: true,
+			Profile: "le",
+		}); err != nil {
+			t.Fatalf("re-enabling z1 default within tenant quota failed: %v", err)
+		}
+
+		// Disable z1 default again, then create an active cert in z2 -> tenant quota is now 2/2!
+		if _, err := svc.ConfigureZoneCertificate(ctx, z1, ConfigureZoneCertRequest{
+			Enabled: false,
+			Profile: "le",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.ConfigureZoneCertificate(ctx, z2, ConfigureZoneCertRequest{
+			Enabled: true,
+			Profile: "le",
+		}); err != nil {
+			t.Fatalf("create z2 default (fills tenant quota 2/2): %v", err)
+		}
+
+		// Attempting to re-enable z1 default via ConfigureZoneCertificate MUST return ErrTenantCertQuotaExceeded.
+		if _, err := svc.ConfigureZoneCertificate(ctx, z1, ConfigureZoneCertRequest{
+			Enabled: true,
+			Profile: "le",
+		}); !errors.Is(err, ErrTenantCertQuotaExceeded) {
+			t.Fatalf("ConfigureZoneCertificate reactivation over quota = %v, want ErrTenantCertQuotaExceeded", err)
+		}
+
+		// Attempting to reactivate z1 default via UploadManualCertificate MUST also return ErrTenantCertQuotaExceeded.
+		k, err := GenerateAsymmetricKey(AlgECDSAP256, GenerateKeyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer k.Clear()
+		kPEM, err := MarshalPrivateKeyPEM(k, ExportKeyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clear(kPEM)
+		_, _, full := mustSignTestCertPEM(t, k, []string{"quota1.example", "*.quota1.example"}, now.Add(-time.Hour), now.Add(90*24*time.Hour))
+		if _, _, err := svc.UploadManualCertificate(ctx, z1, store.DefaultZoneCertID, UploadManualCertRequest{
+			CertPEM:       full,
+			PrivateKeyPEM: kPEM,
+		}); !errors.Is(err, ErrTenantCertQuotaExceeded) {
+			t.Fatalf("UploadManualCertificate reactivation over quota = %v, want ErrTenantCertQuotaExceeded", err)
+		}
+	})
+
+	// 4. [BAIXO-2] DeleteZoneCertificate removes certID from ManagedKey.Data.Bindings atomically
+	// when !keepHistory (or when no retained history references the key pair), and keeps it when
+	// keepHistory==true with retained versions referencing that key.
+	t.Run("B2_DeleteZoneCertCleansManagedKeyBindings", func(t *testing.T) {
+		// Case A: never-issued cert deleted with keepHistory=true -> no retained versions -> binding removed!
+		if _, err := svc.ConfigureZoneCertificate(ctx, zDel, ConfigureZoneCertRequest{
+			Enabled: false,
+			Profile: "le",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		mkBefore, err := st.GetManagedKey(ctx, zDel, store.DefaultManagedKeyID)
+		if err != nil || !slices.Contains(mkBefore.Data.Bindings, store.DefaultZoneCertID) {
+			t.Fatalf("expected default binding before delete, got %+v err=%v", mkBefore.Data.Bindings, err)
+		}
+		if err := svc.DeleteZoneCertificate(ctx, zDel, store.DefaultZoneCertID, true, EditActor{Author: "admin"}); err != nil {
+			t.Fatal(err)
+		}
+		mkAfterA, err := st.GetManagedKey(ctx, zDel, store.DefaultManagedKeyID)
+		if err != nil || slices.Contains(mkAfterA.Data.Bindings, store.DefaultZoneCertID) {
+			t.Fatalf("expected binding removed when no retained history exists, got %+v err=%v", mkAfterA.Data.Bindings, err)
+		}
+
+		// Case B: issued manual cert deleted with keepHistory=true -> retained v1 exists -> binding preserved;
+		// then recreate and delete with keepHistory=false -> binding removed!
+		k, err := GenerateAsymmetricKey(AlgECDSAP256, GenerateKeyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer k.Clear()
+		kPEM, err := MarshalPrivateKeyPEM(k, ExportKeyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clear(kPEM)
+		_, _, full := mustSignTestCertPEM(t, k, []string{"api.delbind.example"}, now.Add(-time.Hour), now.Add(90*24*time.Hour))
+		if _, _, err := svc.UploadManualCertificate(ctx, zDel, "api.delbind.example", UploadManualCertRequest{
+			RecordName:    "api.delbind.example",
+			CertPEM:       full,
+			PrivateKeyPEM: kPEM,
+			KeyID:         "api-key",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.DeleteZoneCertificate(ctx, zDel, "api.delbind.example", true, EditActor{Author: "admin"}); err != nil {
+			t.Fatal(err)
+		}
+		mkKeep, err := st.GetManagedKey(ctx, zDel, "api-key")
+		if err != nil || !slices.Contains(mkKeep.Data.Bindings, "api.delbind.example") {
+			t.Fatalf("expected binding preserved while retained history references key, got %+v err=%v", mkKeep.Data.Bindings, err)
+		}
+
+		// Recreate and delete with keepHistory=false -> all versions deleted -> binding MUST be removed!
+		if _, _, err := svc.UploadManualCertificate(ctx, zDel, "api.delbind.example", UploadManualCertRequest{
+			RecordName:    "api.delbind.example",
+			CertPEM:       full,
+			PrivateKeyPEM: kPEM,
+			KeyID:         "api-key",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.DeleteZoneCertificate(ctx, zDel, "api.delbind.example", false, EditActor{Author: "admin"}); err != nil {
+			t.Fatal(err)
+		}
+		mkPurged, err := st.GetManagedKey(ctx, zDel, "api-key")
+		if err != nil || slices.Contains(mkPurged.Data.Bindings, "api.delbind.example") {
+			t.Fatalf("expected binding removed when keepHistory=false, got %+v err=%v", mkPurged.Data.Bindings, err)
+		}
+	})
+}

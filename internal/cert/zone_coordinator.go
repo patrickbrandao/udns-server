@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -67,7 +68,15 @@ type QuorumProvider interface {
 	WaitPeerReplication(ctx context.Context, origin store.ServerID, seq uint64) error
 }
 
-var _ QuorumProvider = (*usync.Engine)(nil)
+type protocolAwareQuorumProvider interface {
+	SyncedPeerIDsForProtocol(minProto int) []store.ServerID
+	WaitPeerReplicationForVersion(ctx context.Context, origin store.ServerID, seq uint64, ver store.Version) error
+}
+
+var (
+	_ QuorumProvider              = (*usync.Engine)(nil)
+	_ protocolAwareQuorumProvider = (*usync.Engine)(nil)
+)
 
 // ElectZoneCertServer deterministically selects the responsible server for (zone, certID)
 // using rendezvous hashing SHA-256(zone.Lower() || "\x00" || cert_id || "\x00" || server_id)
@@ -358,7 +367,15 @@ func (c *ZoneCertCoordinator) ElectionStatusFor(zone dns.Name, certID string) El
 		}
 	}
 	qs := c.quorum.QuorumInfo()
-	leader := ElectZoneCertServer(zone, certID, qs.SelfID, c.quorum.SyncedPeerIDs())
+	var electionPeers []store.ServerID
+	if p, ok := c.quorum.(interface {
+		SyncedPeerIDsForProtocol(minProto int) []store.ServerID
+	}); ok {
+		electionPeers = p.SyncedPeerIDsForProtocol(store.KindMinProtocolVersion(store.KindZoneCertificate))
+	} else {
+		electionPeers = c.quorum.SyncedPeerIDs()
+	}
+	leader := ElectZoneCertServer(zone, certID, qs.SelfID, electionPeers)
 	return ElectionStatus{
 		SelfID:    qs.SelfID,
 		LeaderID:  leader,
@@ -871,10 +888,12 @@ func (c *ZoneCertCoordinator) reconcile(ctx context.Context, zone dns.Name, cert
 	}
 	if err != nil {
 		retryAfter, _ := ExtractRetryAfter(err)
+		if errors.Is(err, ErrACMEDeferredRetry) {
+			c.recordDeferredStatus(ctx, zone, certID, err, retryAfter)
+			return err
+		}
 		code := "acme_error"
 		switch {
-		case errors.Is(err, ErrACMEDeferredRetry):
-			code = "retry_after_deferred"
 		case errors.Is(err, ErrACMERateLimited):
 			code = "rate_limited"
 		case errors.Is(err, ErrACMEKeyReuseRejected):
@@ -1288,8 +1307,14 @@ func (c *ZoneCertCoordinator) getACMEClientAndDirectory(
 func resolveAccountKeyAlgorithm(algName string, profileCfg config.ZoneCertProfileConfig) (AsymmetricAlgorithm, error) {
 	a := strings.ToLower(strings.TrimSpace(algName))
 	if a == "" || a == "auto" {
-		if profileCfg.PQCLeafSupported {
-			return ResolveAutoAccountAlgorithm("pqc"), nil
+		if u, err := url.Parse(strings.TrimSpace(profileCfg.Directory)); err == nil {
+			host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+			switch {
+			case host == "pki.goog" || strings.HasSuffix(host, ".pki.goog"):
+				return ResolveAutoAccountAlgorithm("ml-dsa-65"), nil
+			case host == "acme-staging-v02.api.letsencrypt.org":
+				return ResolveAutoAccountAlgorithm("ml-dsa-44"), nil
+			}
 		}
 		return ResolveAutoAccountAlgorithm(""), nil
 	}
@@ -1528,7 +1553,7 @@ func (c *ZoneCertCoordinator) executeACMEIssuance(
 	orderExp := parseOrderExpires(order.Expires, c.now())
 	if retryAfter > c.maxInlinePollWait {
 		c.persistPendingOrder(ctx, zone, certID, orderURL, "pending", orderExp, keyPlan.keyVersion)
-		return &DeferredRetryError{RetryAfter: retryAfter, OrderURL: orderURL, Reason: "newOrder Retry-After"}
+		return &DeferredRetryError{RetryAfter: retryAfter, OrderURL: orderURL, Phase: "pending", Reason: "newOrder Retry-After"}
 	}
 	if len(order.Authorizations) > maxOrderAuthorizations {
 		return fmt.Errorf("cert: ACME order returned %d authorizations (max %d)", len(order.Authorizations), maxOrderAuthorizations)
@@ -1538,7 +1563,8 @@ func (c *ZoneCertCoordinator) executeACMEIssuance(
 	if order.Status != "ready" && order.Status != "valid" {
 		if err := c.satisfyOrderAuthorizations(ctx, zone, certID, client, dir, accKey, accRec.Data.AccountURL, thumbprint, profileCfg, checker, order); err != nil {
 			if errors.Is(err, ErrACMEDeferredRetry) {
-				c.persistPendingOrder(ctx, zone, certID, orderURL, "challenge", orderExp, keyPlan.keyVersion)
+				phase := deferredRetryPhase(err, "challenge")
+				c.persistPendingOrder(ctx, zone, certID, orderURL, phase, orderExp, keyPlan.keyVersion)
 			}
 			return err
 		}
@@ -1593,7 +1619,7 @@ func (c *ZoneCertCoordinator) resumePendingOrder(
 	if order.Expires != "" {
 		orderExp = parseOrderExpires(order.Expires, c.now())
 	}
-	if order.Status == "invalid" {
+	if order.Status == "invalid" || !orderMatchesExpected(order, sans, acmeProfile) {
 		if pendingPhase == "challenge" {
 			_, _ = c.cleanupCertOrphanChallenges(ctx, zone, certID)
 		}
@@ -1601,7 +1627,7 @@ func (c *ZoneCertCoordinator) resumePendingOrder(
 		return false, nil
 	}
 	if retryAfter > c.maxInlinePollWait {
-		return true, &DeferredRetryError{RetryAfter: retryAfter, OrderURL: pendingURL, Reason: "order poll Retry-After"}
+		return true, &DeferredRetryError{RetryAfter: retryAfter, OrderURL: pendingURL, Phase: pendingPhase, Reason: "order poll Retry-After"}
 	}
 
 	signingKey, keyPlan, err := c.loadPendingSigningKey(ctx, zone, certRec, profileCfg)
@@ -1630,7 +1656,8 @@ func (c *ZoneCertCoordinator) resumePendingOrder(
 		} else {
 			if err := c.satisfyOrderAuthorizations(ctx, zone, certID, client, dir, accKey, accountURL, thumbprint, profileCfg, checker, order); err != nil {
 				if errors.Is(err, ErrACMEDeferredRetry) {
-					c.persistPendingOrder(ctx, zone, certID, pendingURL, "challenge", orderExp, keyPlan.keyVersion)
+					phase := deferredRetryPhase(err, "challenge")
+					c.persistPendingOrder(ctx, zone, certID, pendingURL, phase, orderExp, keyPlan.keyVersion)
 				} else {
 					c.clearPendingOrder(ctx, zone, certID)
 				}
@@ -1881,9 +1908,9 @@ func (c *ZoneCertCoordinator) prepareSigningKey(
 
 	// Reuse an existing compatible staged version to avoid leaking vN+2, vN+3... across retries;
 	// retire incompatible staged versions if the desired algorithm changed.
-	algHint := certRec.Data.KeyAlgorithm
+	algHint := mkRec.Data.Algorithm
 	if algHint == "" {
-		algHint = mkRec.Data.Algorithm
+		algHint = certRec.Data.KeyAlgorithm
 	}
 	if algHint == "" {
 		algHint = profileCfg.DefaultKeyAlgorithm
@@ -2038,7 +2065,7 @@ func (c *ZoneCertCoordinator) satisfyOrderAuthorizations(
 			return err
 		}
 		if retryAfter > c.maxInlinePollWait {
-			return &DeferredRetryError{RetryAfter: retryAfter, Reason: "authorization Retry-After"}
+			return &DeferredRetryError{RetryAfter: retryAfter, Phase: "pending", Reason: "authorization Retry-After"}
 		}
 		if authz.Status == "valid" {
 			continue
@@ -2130,9 +2157,16 @@ func (c *ZoneCertCoordinator) satisfyOrderAuthorizations(
 
 	// Wait for replication to connected peers with a strict timeout so rolling upgrades
 	// (v5 <-> v4) or slow peers never deadlock issuance.
-	if c.quorum != nil && commitRes.Seq > 0 {
+	if c.quorum != nil && (commitRes.Seq > 0 || !commitRes.Version.IsZero()) {
 		repCtx, cancel := context.WithTimeout(ctx, c.replicationTimeout)
-		repErr := c.quorum.WaitPeerReplication(repCtx, commitRes.Origin, commitRes.Seq)
+		var repErr error
+		if p, ok := c.quorum.(interface {
+			WaitPeerReplicationForVersion(ctx context.Context, origin store.ServerID, seq uint64, ver store.Version) error
+		}); ok {
+			repErr = p.WaitPeerReplicationForVersion(repCtx, commitRes.Origin, commitRes.Seq, commitRes.Version)
+		} else {
+			repErr = c.quorum.WaitPeerReplication(repCtx, commitRes.Origin, commitRes.Seq)
+		}
 		cancel()
 		if repErr != nil && ctx.Err() == nil && c.logger != nil {
 			c.logger.Warn("peer replication wait timed out before signaling ACME challenge; proceeding",
@@ -2149,15 +2183,21 @@ func (c *ZoneCertCoordinator) satisfyOrderAuthorizations(
 	}
 
 	// Trigger validation for every pending challenge (never re-triggering a failed challenge).
+	// If any challenge returns a deferred Retry-After, continue triggering all remaining
+	// pending challenges so multi-SAN orders are not left half-triggered before deferring.
+	var maxDeferredRetry time.Duration
 	for _, pc := range pending {
 		_, retryAfter, err := client.RespondChallenge(ctx, dir, accKey, accountURL, pc.chal.URL)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrChallengeFailed, err)
 		}
-		if retryAfter > c.maxInlinePollWait {
-			keepTXTsForDeferred = true
-			return &DeferredRetryError{RetryAfter: retryAfter, Reason: "challenge Retry-After"}
+		if retryAfter > c.maxInlinePollWait && retryAfter > maxDeferredRetry {
+			maxDeferredRetry = retryAfter
 		}
+	}
+	if maxDeferredRetry > 0 {
+		keepTXTsForDeferred = true
+		return &DeferredRetryError{RetryAfter: maxDeferredRetry, Phase: "challenge", Reason: "challenge Retry-After"}
 	}
 
 	// Poll every pending authorization until valid.
@@ -2621,7 +2661,7 @@ func (c *ZoneCertCoordinator) pollAuthorizationUntilValid(
 				wait = c.pollInterval
 			}
 			if wait > c.maxInlinePollWait {
-				return &DeferredRetryError{RetryAfter: wait, Reason: "authorization poll Retry-After"}
+				return &DeferredRetryError{RetryAfter: wait, Phase: "challenge", Reason: "authorization poll Retry-After"}
 			}
 			if err := sleepContext(ctx, wait); err != nil {
 				return err
@@ -2882,6 +2922,67 @@ func (c *ZoneCertCoordinator) promoteIssuedCertificate(
 		return nil
 	}
 	return errors.New("cert: too many conflicts promoting issued certificate")
+}
+
+func deferredRetryPhase(err error, fallback string) string {
+	var defErr *DeferredRetryError
+	if errors.As(err, &defErr) && defErr.Phase != "" {
+		return defErr.Phase
+	}
+	return fallback
+}
+
+func orderMatchesExpected(order ACMEOrder, sans []string, acmeProfile string) bool {
+	if order.Profile != "" && acmeProfile != "" && !strings.EqualFold(strings.TrimSpace(order.Profile), strings.TrimSpace(acmeProfile)) {
+		return false
+	}
+	want := make([]string, 0, len(sans))
+	for _, s := range sans {
+		norm := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), "."))
+		if norm != "" && !slices.Contains(want, norm) {
+			want = append(want, norm)
+		}
+	}
+	got := make([]string, 0, len(order.Identifiers))
+	for _, id := range order.Identifiers {
+		if id.Type != "" && !strings.EqualFold(strings.TrimSpace(id.Type), "dns") {
+			return false
+		}
+		norm := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(id.Value), "."))
+		if norm != "" && !slices.Contains(got, norm) {
+			got = append(got, norm)
+		}
+	}
+	slices.Sort(want)
+	slices.Sort(got)
+	return slices.Equal(want, got)
+}
+
+func (c *ZoneCertCoordinator) recordDeferredStatus(
+	ctx context.Context,
+	zone dns.Name,
+	certID string,
+	cause error,
+	retryAfter time.Duration,
+) {
+	now := c.now()
+	delay := retryAfter
+	if delay <= 0 {
+		delay = c.pollInterval
+	}
+	nextAt := now.Add(delay)
+	_ = c.updateCertStatus(ctx, zone, certID, func(d *store.ZoneCertificateData) {
+		if d.CurrentVersion > 0 {
+			d.Status = store.ZoneCertStatusRenewing
+		} else {
+			d.Status = store.ZoneCertStatusIssuing
+		}
+		d.LastError = cause.Error()
+		d.LastErrorCode = "retry_after_deferred"
+		d.LastAttemptAt = &now
+		d.NextAttemptAt = &nextAt
+		d.UpdatedAt = &now
+	})
 }
 
 func (c *ZoneCertCoordinator) recordErrorStatus(

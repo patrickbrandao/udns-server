@@ -1062,16 +1062,16 @@ func TestDNSChallengeRecordComputations(t *testing.T) {
 		t.Fatal("dns-01 value empty")
 	}
 
-	// 2. dns-account-01
+	// 2. dns-account-01 (_<hash>._acme-challenge.<domain>.)
 	acctURL := "https://dv.acme-v02.api.pki.goog/account/12345"
 	accFQDN, accVal := ComputeDNSAccount01Record("*.example.com", "tok123", "thumb456", acctURL)
 	if accVal != val {
 		t.Fatalf("dns-account-01 value mismatch")
 	}
-	if !strings.HasPrefix(accFQDN, "_acme-challenge_") || !strings.HasSuffix(accFQDN, ".example.com.") {
+	if !strings.HasPrefix(accFQDN, "_") || !strings.HasSuffix(accFQDN, "._acme-challenge.example.com.") {
 		t.Fatalf("unexpected dns-account-01 fqdn: %q", accFQDN)
 	}
-	label := strings.TrimPrefix(strings.Split(accFQDN, ".")[0], "_acme-challenge_")
+	label := strings.TrimPrefix(strings.Split(accFQDN, ".")[0], "_")
 	if len(label) != 16 {
 		t.Fatalf("dns-account-01 hash label length = %d, want 16 (%q)", len(label), label)
 	}
@@ -1444,5 +1444,127 @@ func TestZoneACMEClientTask163ReviewFixes(t *testing.T) {
 	}
 	if orderCalls.Load() != 1 {
 		t.Fatalf("CreateOrder must not fall back without replaces on HTTP 429; got %d calls", orderCalls.Load())
+	}
+}
+
+func TestTask174ARICrossOriginVsSameOriginAntiSSRF(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. [MÉDIO-6] Verify newly added disallowedARIPrefixes are rejected by isDisallowedARIAddr.
+	newlyBlocked := []string{
+		"0.0.0.0", "0.1.2.3",
+		"192.0.2.10",
+		"198.51.100.10",
+		"203.0.113.10",
+		"64:ff9b::192.0.2.1",
+		"64:ff9b:1::1",
+	}
+	for _, ipStr := range newlyBlocked {
+		if !isDisallowedARIAddr(netip.MustParseAddr(ipStr)) {
+			t.Errorf("isDisallowedARIAddr(%s) = false, want true", ipStr)
+		}
+	}
+
+	// 2. Cross-origin ARI URLs and redirects to 0.0.0.0/8, 64:ff9b::/96, 64:ff9b:1::/48,
+	// and RFC 5737 TEST-NETs MUST be blocked when AllowPrivateARIHosts is false.
+	clPub, err := NewZoneACMEClient(ZoneACMEClientConfig{
+		DirectoryURL:         "https://acme.example.com/directory",
+		AllowPrivateARIHosts: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rawURL := range []string{
+		"https://0.0.0.1/ari",
+		"https://192.0.2.10/ari",
+		"https://198.51.100.10/ari",
+		"https://203.0.113.10/ari",
+		"https://[64:ff9b::192.0.2.1]/ari",
+		"https://[64:ff9b:1::1]/ari",
+	} {
+		if err := clPub.validateARIURL(rawURL); err == nil {
+			t.Errorf("cross-origin validateARIURL(%s) = nil, want error", rawURL)
+		}
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if err := clPub.checkARIRedirect(req, nil); err == nil {
+			t.Errorf("cross-origin checkARIRedirect(%s) = nil, want error", rawURL)
+		}
+	}
+
+	// 3. Same-origin ARI on the operator-configured directory origin MUST be allowed even when
+	// the configured directory lives on an RFC 5737 TEST-NET (e.g. 198.51.100.10 in make zone-certs)
+	// or private corporate CA, while any redirect to a distinct origin is still blocked!
+	clTestNet, err := NewZoneACMEClient(ZoneACMEClientConfig{
+		DirectoryURL:         "https://198.51.100.10/directory",
+		AllowPrivateARIHosts: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := clTestNet.validateARIURL("https://198.51.100.10/renewalInfo/abc.def"); err != nil {
+		t.Fatalf("same-origin ARI on configured TEST-NET directory should be allowed, got: %v", err)
+	}
+	if err := clTestNet.validateARIURL("https://198.51.100.20/renewalInfo/abc.def"); err == nil {
+		t.Fatal("cross-origin ARI to different TEST-NET host must be blocked")
+	}
+
+	// End-to-end TLS test: same-origin ARI on loopback httptest.Server succeeds with AllowPrivateARIHosts=false,
+	// whereas a redirect from that same-origin ARI endpoint to a cross-origin private/TEST-NET URL is blocked!
+	var redirectToCross atomic.Bool
+	sameOriginSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/directory":
+			w.Header().Set("Content-Type", "application/json")
+			writeZoneTestJSON(t, w, map[string]any{
+				"newNonce":    "https://" + r.Host + "/new-nonce",
+				"newAccount":  "https://" + r.Host + "/new-account",
+				"newOrder":    "https://" + r.Host + "/new-order",
+				"renewalInfo": "https://" + r.Host + "/renewal-info",
+			})
+		case strings.HasPrefix(r.URL.Path, "/renewal-info/"):
+			if redirectToCross.Load() {
+				http.Redirect(w, r, "https://198.51.100.99/evil-ari", http.StatusFound)
+				return
+			}
+			w.Header().Set("Retry-After", "600")
+			w.Header().Set("Content-Type", "application/json")
+			writeZoneTestJSON(t, w, map[string]any{
+				"suggestedWindow": map[string]string{
+					"start": "2027-01-10T00:00:00Z",
+					"end":   "2027-01-12T00:00:00Z",
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer sameOriginSrv.Close()
+
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: sameOriginSrv.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sameClient, err := NewZoneACMEClient(ZoneACMEClientConfig{
+		DirectoryURL:         sameOriginSrv.URL + "/directory",
+		CABundleFile:         caFile,
+		AllowPrivateARIHosts: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := sameClient.FetchDirectory(ctx)
+	if err != nil {
+		t.Fatalf("FetchDirectory: %v", err)
+	}
+	info, _, err := sameClient.FetchRenewalInfo(ctx, dir, "abc.def")
+	if err != nil || info == nil {
+		t.Fatalf("same-origin FetchRenewalInfo with AllowPrivateARIHosts=false should succeed, got info=%+v err=%v", info, err)
+	}
+
+	// Same-origin ARI redirecting to cross-origin TEST-NET MUST be refused silently (best-effort nil).
+	redirectToCross.Store(true)
+	infoRedir, _, err := sameClient.FetchRenewalInfo(ctx, dir, "abc.def")
+	if err != nil || infoRedir != nil {
+		t.Fatalf("cross-origin redirect from same-origin ARI must be blocked, got info=%+v err=%v", infoRedir, err)
 	}
 }

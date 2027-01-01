@@ -185,6 +185,7 @@ func (e *ACMEProblemError) Is(target error) bool {
 type DeferredRetryError struct {
 	RetryAfter time.Duration
 	OrderURL   string
+	Phase      string
 	Reason     string
 }
 
@@ -422,6 +423,12 @@ func (c *ZoneACMEClient) buildHTTPClient(base *http.Client, rootCAs *x509.CertPo
 			if err != nil {
 				return nil, err
 			}
+			// Requests to the operator-configured ACME directory origin are explicitly trusted
+			// (e.g. private corporate CAs with ca_bundle_file or RFC 5737 test networks).
+			// Any cross-origin host/port (including cross-origin redirects) undergoes full anti-SSRF filtering.
+			if c.isSameOriginHostPort(host, port) {
+				return origDial(ctx, network, addr)
+			}
 			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 			if err != nil {
 				return nil, err
@@ -548,14 +555,35 @@ func (c *ZoneACMEClient) validateSameOriginURL(raw string) error {
 	return validateACMEURLWithOrigin(raw, true, &c.origin)
 }
 
+func (c *ZoneACMEClient) isSameOriginHostPort(host, port string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	origHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(c.origin.host), "."))
+	if h == "" || origHost == "" || h != origHost {
+		return false
+	}
+	origPort := c.origin.port
+	if origPort == "" {
+		origPort = "443"
+	}
+	if port == "" {
+		port = "443"
+	}
+	return port == origPort
+}
+
 // validateARIURL validates an ARI renewalInfo endpoint URL. Unlike standard ACME endpoints,
-// ARI may live on a distinct trusted HTTPS origin (e.g. ZeroSSL ari.trust-provider.com),
-// so it enforces strict https:// and anti-SSRF host checks when AllowPrivateARIHosts is false.
+// ARI may live on a distinct trusted HTTPS origin (e.g. ZeroSSL ari.trust-provider.com).
+// Same-origin URLs matching the operator-configured ACME directory origin are explicitly trusted;
+// any cross-origin URL (including redirects) enforces strict https:// and anti-SSRF checks when
+// AllowPrivateARIHosts is false.
 func (c *ZoneACMEClient) validateARIURL(raw string) error {
 	if err := validateACMEURLWithOrigin(raw, true, nil); err != nil {
 		return err
 	}
 	if c.allowPrivateARIHosts {
+		return nil
+	}
+	if c.validateSameOriginURL(raw) == nil {
 		return nil
 	}
 	u, err := url.Parse(raw)
@@ -575,12 +603,18 @@ func (c *ZoneACMEClient) validateARIURL(raw string) error {
 }
 
 var disallowedARIPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("100.64.0.0/10"), // CGNAT / Shared Address Space (RFC 6598)
-	netip.MustParsePrefix("192.0.0.0/24"),  // IETF Protocol Assignments (RFC 6890)
-	netip.MustParsePrefix("198.18.0.0/15"), // Benchmarking (RFC 2544)
-	netip.MustParsePrefix("240.0.0.0/4"),   // Reserved / Future use (RFC 1112)
-	netip.MustParsePrefix("100::/64"),      // Discard-Only Address Block (RFC 6666)
-	netip.MustParsePrefix("2001:db8::/32"), // Documentation (RFC 3849)
+	netip.MustParsePrefix("0.0.0.0/8"),       // "This host on this network" (RFC 1122 / RFC 6890)
+	netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT / Shared Address Space (RFC 6598)
+	netip.MustParsePrefix("192.0.0.0/24"),    // IETF Protocol Assignments (RFC 6890)
+	netip.MustParsePrefix("192.0.2.0/24"),    // Documentation TEST-NET-1 (RFC 5737)
+	netip.MustParsePrefix("198.18.0.0/15"),   // Benchmarking (RFC 2544)
+	netip.MustParsePrefix("198.51.100.0/24"), // Documentation TEST-NET-2 (RFC 5737)
+	netip.MustParsePrefix("203.0.113.0/24"),  // Documentation TEST-NET-3 (RFC 5737)
+	netip.MustParsePrefix("240.0.0.0/4"),     // Reserved / Future use (RFC 1112)
+	netip.MustParsePrefix("64:ff9b::/96"),    // IPv4/IPv6 Translation (RFC 6052)
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // IPv4/IPv6 Translation Local-Use (RFC 8215)
+	netip.MustParsePrefix("100::/64"),        // Discard-Only Address Block (RFC 6666)
+	netip.MustParsePrefix("2001:db8::/32"),   // Documentation (RFC 3849)
 }
 
 func isDisallowedARIAddr(addr netip.Addr) bool {
@@ -1361,14 +1395,15 @@ func ComputeDNS01Record(domain, token, thumbprint string) (fqdn, txtValue string
 }
 
 // ComputeDNSAccount01Record computes the FQDN and TXT value for a dns-account-01 challenge
-// (Google Trust Services / EJBCA 9.3+): _acme-challenge_<base32(SHA-256(accountURL)[:10])>.<domain>.
+// (draft-ietf-acme-dns-account-challenge / Google Trust Services / EJBCA 9.3+):
+// _<base32(SHA-256(accountURL)[:10])>._acme-challenge.<domain>.
 func ComputeDNSAccount01Record(domain, token, thumbprint, accountURL string) (fqdn, txtValue string) {
 	base := normalizeChallengeBaseDomain(domain)
 	accHash := sha256.Sum256([]byte(accountURL))
 	enc := base32.StdEncoding.WithPadding(base32.NoPadding)
 	labelHash := strings.ToLower(enc.EncodeToString(accHash[:10]))
 	digest := sha256.Sum256([]byte(token + "." + thumbprint))
-	return "_acme-challenge_" + labelHash + "." + base + ".", base64.RawURLEncoding.EncodeToString(digest[:])
+	return "_" + labelHash + "._acme-challenge." + base + ".", base64.RawURLEncoding.EncodeToString(digest[:])
 }
 
 // ComputeDNSPersist01Record computes the FQDN and TXT value for a dns-persist-01 challenge

@@ -1768,3 +1768,54 @@ func TestDelegationReviewPolish_AAFlagsNotAuthIs4In6ConsensusAndCNAMELoop(t *tes
 		t.Fatalf("lookupTXTResolvers with CNAME loop must fail consensus, got %v", err)
 	}
 }
+
+func TestTask174DelegationNXDomainAAFailoverAndAuthNS(t *testing.T) {
+	expected := []Name{mustName(t, "ns1.example.com.")}
+
+	// 1. [BAIXO-5] RCodeNXDomain with AA=0 on first server MUST try remaining servers
+	// and succeed when a subsequent server answers authoritatively.
+	chkNXFailover, _ := NewDelegationChecker(DelegationConfig{
+		Mode:      DelegationModeIterative,
+		RootHints: testSingleRootHints(t),
+		Exchange: func(_ context.Context, addr string, query []byte, _ bool) ([]byte, error) {
+			if addr == "192.0.2.1:53" {
+				return buildMockResponse(t, query, RCodeNXDomain, false, false, nil, nil, nil), nil
+			}
+			return buildMockResponse(t, query, RCodeNoError, true, false,
+				[]Record{rrNS(t, "example.com.", "ns1.example.com.")}, nil, nil,
+			), nil
+		},
+	})
+	resFO, err := chkNXFailover.CheckDelegation(context.Background(), mustName(t, "example.com."), expected)
+	if err != nil || !resFO.Delegated {
+		t.Fatalf("AA=0 NXDOMAIN must failover to next server, got res=%+v err=%v", resFO, err)
+	}
+
+	// 2. [BAIXO-5] When ALL servers return RCodeNXDomain with AA=0, fall back to NXDOMAIN.
+	chkNXAll, _ := NewDelegationChecker(DelegationConfig{
+		Mode:      DelegationModeIterative,
+		RootHints: testSingleRootHints(t),
+		Exchange: func(_ context.Context, _ string, query []byte, _ bool) ([]byte, error) {
+			return buildMockResponse(t, query, RCodeNXDomain, false, false, nil, nil, nil), nil
+		},
+	})
+	resAllNX, err := chkNXAll.CheckDelegation(context.Background(), mustName(t, "example.com."), expected)
+	if err != nil || resAllNX.Delegated || !strings.Contains(resAllNX.Reason, "NXDOMAIN") {
+		t.Fatalf("all AA=0 NXDOMAIN must fall back to NXDOMAIN, got res=%+v err=%v", resAllNX, err)
+	}
+
+	// 3. [BAIXO-5] Non-authoritative (AA=0) final TypeNS response MUST NOT report Delegated=true.
+	chkNonAuthNS, _ := NewDelegationChecker(DelegationConfig{
+		Mode:      DelegationModeIterative,
+		RootHints: testSingleRootHints(t),
+		Exchange: func(_ context.Context, _ string, query []byte, _ bool) ([]byte, error) {
+			return buildMockResponse(t, query, RCodeNoError, false, false,
+				[]Record{rrNS(t, "example.com.", "ns1.example.com.")}, nil, nil,
+			), nil
+		},
+	})
+	resNonAuthNS, err := chkNonAuthNS.CheckDelegation(context.Background(), mustName(t, "example.com."), expected)
+	if err != nil || resNonAuthNS.Delegated || !strings.Contains(resNonAuthNS.Reason, "non-authoritative") {
+		t.Fatalf("AA=0 final NS response must report Delegated=false non-authoritative, got res=%+v err=%v", resNonAuthNS, err)
+	}
+}

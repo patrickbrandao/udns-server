@@ -29,7 +29,7 @@ Status: aprovada (referência operacional de [025](../025-certificados-automatic
 
 - **Desafios DNS suportados:**
   1. **`dns-01`** (padrão RFC 8555 — TXT em `_acme-challenge.<domínio>`);
-  2. **`dns-account-01`** (jul/2026 — `_acme-challenge_<hash>.<domínio>`);
+  2. **`dns-account-01`** (jul/2026 — `_<hash>._acme-challenge.<domínio>`);
   3. **`dns-persist-01`** (set/2026 — `_validation-persist.<domínio>` com `pki.goog; accounturi=<URI>; policy=wildcard`).
 - **Wildcards:** suportados via desafios DNS (`*.example.com`, `*.sub.example.com`). Cache de autorização ACME por conta: **8 dias**.
 - **Limite de SANs:** referência operacional de até **100 SANs** por certificado.

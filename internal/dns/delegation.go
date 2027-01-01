@@ -331,6 +331,11 @@ func (c *DelegationChecker) checkDelegationIterative(ctx context.Context, zone N
 		return res, nil
 	}
 
+	if !out.msg.Header.Authoritative {
+		res.Reason = fmt.Sprintf("non-authoritative NS response for %s", zone)
+		return res, nil
+	}
+
 	found := extractNSNames(&out.msg, SectionAnswer, out.finalQName)
 	if len(found) == 0 {
 		found = extractNSNames(&out.msg, SectionAuthority, out.finalQName)
@@ -763,6 +768,15 @@ func (c *DelegationChecker) queryServerSet(
 			continue
 		case RCodeRefused, RCodeFormErr, RCodeNotImp, RCodeBadVers, RCodeNotAuth:
 			lastErr = fmt.Errorf("dns: %s from %s for %s %s", resp.Header.RCode, addrPort, qname, qtype)
+			continue
+		case RCodeNXDomain:
+			if resp.Header.Authoritative {
+				return resp, true, servFailCount, nonAuthAnswer, hasNonAuthAnswer, nil
+			}
+			if !hasNonAuthAnswer {
+				nonAuthAnswer = resp
+				hasNonAuthAnswer = true
+			}
 			continue
 		case RCodeNoError:
 			if hasAnswerType(&resp, qname, qtype) || hasAnswerType(&resp, qname, TypeCNAME) {

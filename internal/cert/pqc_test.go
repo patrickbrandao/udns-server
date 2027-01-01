@@ -167,7 +167,7 @@ func TestBrainpoolCurveMathAndRoundTrip(t *testing.T) {
 			}
 
 			// SEC1 ("EC PRIVATE KEY") round-trip.
-			sec1DER, err := marshalBrainpoolSEC1(c, key.brainpoolD, key.brainpoolPub, true)
+			sec1DER, err := marshalBrainpoolSEC1(c, key.brainpoolD, key.brainpoolPub, true, true)
 			if err != nil {
 				t.Fatalf("marshalBrainpoolSEC1: %v", err)
 			}
@@ -1071,5 +1071,158 @@ func TestPQCErrorPathsAndSignMessage(t *testing.T) {
 		if _, err := VerifyAsymmetricCSR(badCSR); err == nil {
 			t.Errorf("VerifyAsymmetricCSR(%q) succeeded, want error", badCSR)
 		}
+	}
+}
+
+func TestTask174CompositeECDSARFC10073NoPublicKeyAndZeroing(t *testing.T) {
+	// [ALTO-1] All 7 ECDSA Composite ML-DSA combinations (NIST + Brainpool) MUST encode
+	// tradSK ECPrivateKey with {version=1, privateKey, parameters [0] namedCurve} and
+	// MUST OMIT publicKey [1] per RFC 10073 §4.2, while still tolerating legacy imports
+	// that include publicKey [1].
+	ecdsaComposites := []AsymmetricAlgorithm{
+		AlgCompositeMLDSA44ECDSAP256,
+		AlgCompositeMLDSA65ECDSAP256,
+		AlgCompositeMLDSA65ECDSAP384,
+		AlgCompositeMLDSA65ECDSABrainpoolP256r,
+		AlgCompositeMLDSA87ECDSAP384,
+		AlgCompositeMLDSA87ECDSABrainpoolP384r,
+		AlgCompositeMLDSA87ECDSAP521,
+	}
+
+	for _, alg := range ecdsaComposites {
+		t.Run(string(alg), func(t *testing.T) {
+			k, err := GenerateAsymmetricKey(alg, GenerateKeyOptions{})
+			if err != nil {
+				t.Fatalf("GenerateAsymmetricKey(%s): %v", alg, err)
+			}
+			defer k.Clear()
+
+			pkcs8DER, err := marshalPrivateKeyPKCS8DER(k, PQCFormatSeed)
+			if err != nil {
+				t.Fatalf("marshalPrivateKeyPKCS8DER(%s): %v", alg, err)
+			}
+			defer clear(pkcs8DER)
+
+			var pkcs8 struct {
+				Version    int
+				Algorithm  pkix.AlgorithmIdentifier
+				PrivateKey []byte
+			}
+			if rest, err := asn1.Unmarshal(pkcs8DER, &pkcs8); err != nil || len(rest) != 0 {
+				t.Fatalf("unmarshal PKCS#8(%s): err=%v rest=%d", alg, err, len(rest))
+			}
+			if len(pkcs8.PrivateKey) <= mldsa.PrivateKeySize {
+				t.Fatalf("CompositePrivateKey(%s) too short: %d", alg, len(pkcs8.PrivateKey))
+			}
+			tradSK := pkcs8.PrivateKey[mldsa.PrivateKeySize:]
+
+			// Inspect raw ASN.1 SEQUENCE fields of tradSK ECPrivateKey.
+			var seq asn1.RawValue
+			if rest, err := asn1.Unmarshal(tradSK, &seq); err != nil || len(rest) != 0 {
+				t.Fatalf("unmarshal tradSK SEQUENCE(%s): err=%v rest=%d", alg, err, len(rest))
+			}
+			if seq.Class != asn1.ClassUniversal || seq.Tag != asn1.TagSequence {
+				t.Fatalf("tradSK(%s) expected SEQUENCE, got class=%d tag=%d", alg, seq.Class, seq.Tag)
+			}
+
+			var version int
+			body, err := asn1.Unmarshal(seq.Bytes, &version)
+			if err != nil || version != 1 {
+				t.Fatalf("tradSK(%s) version = %d (err=%v), want 1", alg, version, err)
+			}
+			var privOctets []byte
+			body, err = asn1.Unmarshal(body, &privOctets)
+			if err != nil || len(privOctets) == 0 {
+				t.Fatalf("tradSK(%s) privateKey octets err=%v len=%d", alg, err, len(privOctets))
+			}
+			sawTag0 := false
+			for len(body) > 0 {
+				var field asn1.RawValue
+				body, err = asn1.Unmarshal(body, &field)
+				if err != nil {
+					t.Fatalf("tradSK(%s) trailing field unmarshal: %v", alg, err)
+				}
+				if field.Class == asn1.ClassContextSpecific && field.Tag == 0 {
+					sawTag0 = true
+				}
+				if field.Class == asn1.ClassContextSpecific && field.Tag == 1 {
+					t.Fatalf("tradSK(%s) MUST omit publicKey [1] per RFC 10073 §4.2, but tag [1] was present", alg)
+				}
+			}
+			if !sawTag0 {
+				t.Fatalf("tradSK(%s) MUST include parameters [0] namedCurve OID", alg)
+			}
+
+			// Round-trip parse of the RFC 10073 key without publicKey [1] must succeed and verify signatures.
+			pemBytes, err := MarshalPrivateKeyPEM(k, ExportKeyOptions{})
+			if err != nil {
+				t.Fatalf("MarshalPrivateKeyPEM(%s): %v", alg, err)
+			}
+			defer clear(pemBytes)
+			parsed, err := ParseAsymmetricPrivateKey(pemBytes, nil)
+			if err != nil {
+				t.Fatalf("ParseAsymmetricPrivateKey(%s): %v", alg, err)
+			}
+			defer parsed.Clear()
+			if parsed.Algorithm != alg || !PublicKeysMatch(parsed.SPKIDER(), k.SPKIDER()) {
+				t.Fatalf("round-trip mismatch for %s", alg)
+			}
+			spec, ok := compositeSpecByAlg(alg)
+			if !ok {
+				t.Fatalf("compositeSpecByAlg(%s) not found", alg)
+			}
+			msg := []byte("rfc10073-composite-ecdsa-verify")
+			sig, err := parsed.SignMessage(msg)
+			if err != nil {
+				t.Fatalf("SignMessage(%s): %v", alg, err)
+			}
+			var spki struct {
+				Algorithm pkix.AlgorithmIdentifier
+				PublicKey asn1.BitString
+			}
+			if _, err := asn1.Unmarshal(parsed.SPKIDER(), &spki); err != nil {
+				t.Fatalf("unmarshal SPKI(%s): %v", alg, err)
+			}
+			if err := verifyComposite(spec, spki.PublicKey.RightAlign(), msg, sig); err != nil {
+				t.Fatalf("verifyComposite(%s): %v", alg, err)
+			}
+
+			// Tolerant import: build a legacy tradSK WITH publicKey [1] and confirm parser still accepts it.
+			var legacyTradSK []byte
+			if spec.tradKind == compTradECDSANIST {
+				legacyTradSK, err = x509.MarshalECPrivateKey(k.compTradKey.ecdsaKey)
+			} else {
+				legacyTradSK, err = marshalBrainpoolSEC1(k.compTradKey.brainpoolCurve, k.compTradKey.brainpoolD, k.compTradKey.brainpoolPub, true, true)
+			}
+			if err != nil {
+				t.Fatalf("marshal legacy tradSK(%s): %v", alg, err)
+			}
+			defer clear(legacyTradSK)
+			legacyParsedTrad, err := parseCompositeTradPrivateBytes(spec, legacyTradSK)
+			if err != nil {
+				t.Fatalf("parseCompositeTradPrivateBytes(%s) rejected legacy key with publicKey [1]: %v", alg, err)
+			}
+			defer legacyParsedTrad.Clear()
+			if !PublicKeysMatch(legacyParsedTrad.SPKIDER(), k.compTradKey.SPKIDER()) {
+				t.Fatalf("legacy tolerant import SPKI mismatch for %s", alg)
+			}
+		})
+	}
+
+	// [BAIXO-3] clearRSAPrivateKey zeroes Precomputed.CRTValues as well as D/Primes/Dp/Dq/Qinv.
+	rk, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crtExp := new(big.Int).SetInt64(1234567)
+	crtCoeff := new(big.Int).SetInt64(7654321)
+	crtR := new(big.Int).SetInt64(9876543)
+	rk.Precomputed.CRTValues = []rsa.CRTValue{{Exp: crtExp, Coeff: crtCoeff, R: crtR}} //nolint:staticcheck // SA1019: testing CRTValues zeroing (D-0064)
+	clearRSAPrivateKey(rk)
+	if rk.Precomputed.CRTValues != nil { //nolint:staticcheck // SA1019: testing CRTValues zeroing (D-0064)
+		t.Fatalf("expected CRTValues slice to be nil after clearRSAPrivateKey")
+	}
+	if crtExp.Sign() != 0 || crtCoeff.Sign() != 0 || crtR.Sign() != 0 {
+		t.Fatalf("expected CRTValue big.Ints to be zeroed, got exp=%v coeff=%v r=%v", crtExp, crtCoeff, crtR)
 	}
 }

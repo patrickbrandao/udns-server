@@ -675,10 +675,17 @@ func (s *ZoneCertService) RotateManagedKey(ctx context.Context, zone dns.Name, k
 		newKey   *AsymmetricKey
 		imported bool
 	)
+	requiresSigning := mkRec.Data.Usage == "" || strings.EqualFold(mkRec.Data.Usage, "tls") || len(mkRec.Data.Bindings) > 0
 	if len(bytes.TrimSpace(req.PrivateKeyPEM)) > 0 {
 		newKey, err = ParseAsymmetricPrivateKey(req.PrivateKeyPEM, req.Passphrase)
 		if err != nil {
 			return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+		}
+		if requiresSigning {
+			if err := ensureSigningAlgorithm(newKey.Algorithm); err != nil {
+				newKey.Clear()
+				return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+			}
 		}
 		imported = true
 	} else {
@@ -689,6 +696,11 @@ func (s *ZoneCertService) RotateManagedKey(ctx context.Context, zone dns.Name, k
 		alg, err := s.resolveAlgorithmForKey(algName, false)
 		if err != nil {
 			return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+		}
+		if requiresSigning {
+			if err := ensureSigningAlgorithm(alg); err != nil {
+				return store.ManagedKeyRecord{}, store.ManagedKeyVersionRecord{}, err
+			}
 		}
 		newKey, err = GenerateAsymmetricKey(alg, GenerateKeyOptions{AllowRSA16384Generate: s.allowRSA16384()})
 		if err != nil {
@@ -1136,18 +1148,20 @@ func (f *CertificateFile) Clear() {
 	}
 }
 
-func (s *ZoneCertService) checkCertQuotas(ctx context.Context, zone dns.Name, zoneInfo store.ZoneInfo) error {
-	cfg := s.cfg()
-	maxPerZone := cfg.MaxCertsPerZone
-	if maxPerZone <= 0 {
-		maxPerZone = config.DefaultZoneCertMaxCertsPerZone
-	}
-	count, err := s.store.CountZoneCertificates(ctx, zone, false)
-	if err != nil {
-		return err
-	}
-	if count >= maxPerZone {
-		return fmt.Errorf("%w: zone %s already has %d certificates (max %d)", ErrZoneCertLimitExceeded, zone, count, maxPerZone)
+func (s *ZoneCertService) checkCertQuotas(ctx context.Context, zone dns.Name, zoneInfo store.ZoneInfo, checkZoneLimit bool) error {
+	if checkZoneLimit {
+		cfg := s.cfg()
+		maxPerZone := cfg.MaxCertsPerZone
+		if maxPerZone <= 0 {
+			maxPerZone = config.DefaultZoneCertMaxCertsPerZone
+		}
+		count, err := s.store.CountZoneCertificates(ctx, zone, false)
+		if err != nil {
+			return err
+		}
+		if count >= maxPerZone {
+			return fmt.Errorf("%w: zone %s already has %d certificates (max %d)", ErrZoneCertLimitExceeded, zone, count, maxPerZone)
+		}
 	}
 	if zoneInfo.TenantID != "" {
 		maxTenant, err := s.tenantMaxZoneCertificates(ctx, zoneInfo.TenantID)
@@ -1238,7 +1252,11 @@ func (s *ZoneCertService) ConfigureZoneCertificate(ctx context.Context, zone dns
 		}
 	}
 	if isNew {
-		if err := s.checkCertQuotas(ctx, zone, zoneInfo); err != nil {
+		if err := s.checkCertQuotas(ctx, zone, zoneInfo, true); err != nil {
+			return store.ZoneCertificateRecord{}, err
+		}
+	} else if req.Enabled && !store.IsActiveZoneCert(existing.Data) {
+		if err := s.checkCertQuotas(ctx, zone, zoneInfo, false); err != nil {
 			return store.ZoneCertificateRecord{}, err
 		}
 	}
@@ -1534,12 +1552,18 @@ func (s *ZoneCertService) CreateRecordCertificate(ctx context.Context, zone dns.
 	if !store.ValidZoneCertID(certID) {
 		return store.ZoneCertificateRecord{}, fmt.Errorf("cert: invalid cert_id %q: %w", certID, store.ErrInvalidInput)
 	}
+	if restrictOwner != "" && !strings.EqualFold(certID, recNorm) {
+		return store.ZoneCertificateRecord{}, ErrForbidden
+	}
+	if strings.EqualFold(certID, store.DefaultZoneCertID) {
+		return store.ZoneCertificateRecord{}, fmt.Errorf("cert: cert_id %q is reserved for zone-scoped certificates: %w", store.DefaultZoneCertID, store.ErrInvalidInput)
+	}
 	if _, err := s.store.GetZoneCertificate(ctx, zone, certID); err == nil {
 		return store.ZoneCertificateRecord{}, ErrZoneCertExists
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return store.ZoneCertificateRecord{}, err
 	}
-	if err := s.checkCertQuotas(ctx, zone, zoneInfo); err != nil {
+	if err := s.checkCertQuotas(ctx, zone, zoneInfo, true); err != nil {
 		return store.ZoneCertificateRecord{}, err
 	}
 
@@ -1924,7 +1948,7 @@ func (s *ZoneCertService) UploadManualCertificate(
 		return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, existsErr
 	}
 	if isNew {
-		if err := s.checkCertQuotas(ctx, zone, zoneInfo); err != nil {
+		if err := s.checkCertQuotas(ctx, zone, zoneInfo, true); err != nil {
 			return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
 		}
 		if restrictOwner != "" {
@@ -1950,6 +1974,11 @@ func (s *ZoneCertService) UploadManualCertificate(
 		if restrictOwner != "" && (existing.Data.Scope != store.ZoneCertScopeRecord ||
 			!strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(existing.Data.RecordName), "."), restrictOwner)) {
 			return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, ErrForbidden
+		}
+		if !store.IsActiveZoneCert(existing.Data) {
+			if err := s.checkCertQuotas(ctx, zone, zoneInfo, false); err != nil {
+				return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
+			}
 		}
 		if existing.Data.Scope == store.ZoneCertScopeRecord && existing.Data.RecordName != "" {
 			if !certSANsCoverName(parsed.sans, existing.Data.RecordName) {
@@ -2597,15 +2626,77 @@ func (s *ZoneCertService) DeleteZoneCertificate(ctx context.Context, zone dns.Na
 		return err
 	}
 
+	versions, err := s.store.ListZoneCertificateVersions(ctx, zone, certID)
+	if err != nil {
+		return err
+	}
+
+	type keyRef struct {
+		zone  dns.Name
+		keyID string
+	}
+	candidateKeys := make(map[string]keyRef)
+	var candidateOrder []string
+	addCandidate := func(kzStr string, isGlobal bool, keyID string) {
+		if keyID == "" {
+			return
+		}
+		kz := resolveKeyZone(zone, kzStr, isGlobal).Lower()
+		k := kz.String() + "\x00" + keyID
+		if _, exists := candidateKeys[k]; !exists {
+			candidateKeys[k] = keyRef{zone: kz, keyID: keyID}
+			candidateOrder = append(candidateOrder, k)
+		}
+	}
+	addCandidate(rec.Data.KeyZone, rec.Data.KeyIsGlobal, rec.Data.KeyID)
+
 	items := []store.EditItem{{Key: rec.Key, Base: rec.Version}}
+	retainedKeys := make(map[string]struct{})
 	if !keepHistory {
-		versions, err := s.store.ListZoneCertificateVersions(ctx, zone, certID)
+		for _, v := range versions {
+			addCandidate(v.Data.KeyZone, v.Data.KeyIsGlobal, v.Data.KeyID)
+			items = append(items, store.EditItem{Key: v.Key, Base: v.Version})
+		}
+	} else {
+		for _, v := range versions {
+			if v.Data.KeyID == "" {
+				continue
+			}
+			kz := resolveKeyZone(zone, v.Data.KeyZone, v.Data.KeyIsGlobal).Lower()
+			retainedKeys[kz.String()+"\x00"+v.Data.KeyID] = struct{}{}
+		}
+	}
+
+	now := s.now()
+	for _, k := range candidateOrder {
+		if _, retained := retainedKeys[k]; retained {
+			continue
+		}
+		ref := candidateKeys[k]
+		mkRec, mkErr := s.store.GetManagedKey(ctx, ref.zone, ref.keyID)
+		if mkErr != nil {
+			if errors.Is(mkErr, store.ErrNotFound) {
+				continue
+			}
+			return mkErr
+		}
+		if !slices.Contains(mkRec.Data.Bindings, certID) {
+			continue
+		}
+		mkData := mkRec.Data
+		newBindings := make([]string, 0, len(mkData.Bindings))
+		for _, b := range mkData.Bindings {
+			if b != certID {
+				newBindings = append(newBindings, b)
+			}
+		}
+		mkData.Bindings = newBindings
+		mkData.UpdatedAt = &now
+		mkItem, err := store.ManagedKeyEditItem(ref.zone, ref.keyID, mkData, mkRec.Version)
 		if err != nil {
 			return err
 		}
-		for _, v := range versions {
-			items = append(items, store.EditItem{Key: v.Key, Base: v.Version})
-		}
+		items = append(items, mkItem)
 	}
 
 	author, source := actor.normalized()
