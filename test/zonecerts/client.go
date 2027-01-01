@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -402,9 +403,16 @@ func scanLogsForSecrets(statePath string, dirs, masterKeys []string, out io.Writ
 		trimmed := strings.TrimSpace(string(raw))
 		if len(trimmed) >= 16 {
 			canaries[fmt.Sprintf("master_key_%d", i+1)] = trimmed
+			if trimmed != string(raw) {
+				canaries[fmt.Sprintf("master_key_trimmed_b64_%d", i+1)] = base64.StdEncoding.EncodeToString([]byte(trimmed))
+			}
+			if decoded, derr := hex.DecodeString(trimmed); derr == nil && len(decoded) >= 16 {
+				canaries[fmt.Sprintf("master_key_raw_b64_%d", i+1)] = base64.StdEncoding.EncodeToString(decoded)
+			}
 		}
 		if len(raw) >= 16 {
 			canaries[fmt.Sprintf("master_key_hex_%d", i+1)] = hex.EncodeToString(raw)
+			canaries[fmt.Sprintf("master_key_b64_%d", i+1)] = base64.StdEncoding.EncodeToString(raw)
 		}
 	}
 	// Always forbid raw private key PEM markers in any log, history, or metrics output.

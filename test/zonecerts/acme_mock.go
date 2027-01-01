@@ -47,27 +47,29 @@ type acmeMockConfig struct {
 }
 
 type acmeMockStats struct {
-	NewAccountCalls      int            `json:"new_account_calls"`
-	EABVerifiedCalls     int            `json:"eab_verified_calls"`
-	PQCAccountCalls      int            `json:"pqc_account_calls"`
-	PQCLeafCertsIssued   int            `json:"pqc_leaf_certs_issued"`
-	NewOrderCalls        int            `json:"new_order_calls"`
-	OrdersByDomain       map[string]int `json:"orders_by_domain"`
-	ProfilesSeen         []string       `json:"profiles_seen"`
-	ReplacesSeen         []string       `json:"replaces_seen"`
-	ChallengesVerified   int            `json:"challenges_verified"`
-	DNSSECVerified       int            `json:"dnssec_verified"`
-	SimultaneousTXTPairs int            `json:"simultaneous_txt_pairs"`
-	ARICalls             int            `json:"ari_calls"`
-	KeyChangeCalls       int            `json:"key_change_calls"`
-	RevokeCalls          int            `json:"revoke_calls"`
-	RevocationReasons    []string       `json:"revocation_reasons"`
-	CertsIssued          int            `json:"certs_issued"`
-	LastOrderDomainCount int            `json:"last_order_domain_count"`
+	NewAccountCalls           int            `json:"new_account_calls"`
+	EABVerifiedCalls          int            `json:"eab_verified_calls"`
+	PQCAccountCalls           int            `json:"pqc_account_calls"`
+	PQCLeafCertsIssued        int            `json:"pqc_leaf_certs_issued"`
+	NewOrderCalls             int            `json:"new_order_calls"`
+	OrdersByDomain            map[string]int `json:"orders_by_domain"`
+	ProfilesSeen              []string       `json:"profiles_seen"`
+	ReplacesSeen              []string       `json:"replaces_seen"`
+	ChallengesVerified        int            `json:"challenges_verified"`
+	DNSSECVerified            int            `json:"dnssec_verified"`
+	SimultaneousTXTPairs      int            `json:"simultaneous_txt_pairs"`
+	SimultaneousTXTSetsByFQDN map[string]int `json:"simultaneous_txt_sets_by_fqdn"`
+	ARICalls                  int            `json:"ari_calls"`
+	KeyChangeCalls            int            `json:"key_change_calls"`
+	RevokeCalls               int            `json:"revoke_calls"`
+	RevocationReasons         []string       `json:"revocation_reasons"`
+	CertsIssued               int            `json:"certs_issued"`
+	LastOrderDomainCount      int            `json:"last_order_domain_count"`
 }
 
 type mockACMEAuthz struct {
 	id         string
+	orderID    string
 	domain     string
 	token      string
 	status     string
@@ -150,7 +152,8 @@ func newMockACMEServer(cfg acmeMockConfig) (*mockACMEServer, error) {
 		orders:      make(map[string]*mockACMEOrder),
 		authzs:      make(map[string]*mockACMEAuthz),
 		stats: acmeMockStats{
-			OrdersByDomain: make(map[string]int),
+			OrdersByDomain:            make(map[string]int),
+			SimultaneousTXTSetsByFQDN: make(map[string]int),
 		},
 	}, nil
 }
@@ -403,6 +406,7 @@ func (m *mockACMEServer) handleNewOrder(w http.ResponseWriter, r *http.Request) 
 		tok := base64.RawURLEncoding.EncodeToString(tokBytes)
 		m.authzs[aid] = &mockACMEAuthz{
 			id:         aid,
+			orderID:    oid,
 			domain:     dom,
 			token:      tok,
 			status:     "pending",
@@ -465,23 +469,39 @@ func (m *mockACMEServer) handleChallenge(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	aid := strings.TrimPrefix(r.URL.Path, "/chal/")
-	m.mu.Lock()
-	az := m.authzs[aid]
-	m.mu.Unlock()
-	if az == nil {
-		http.NotFound(w, r)
-		return
-	}
-
 	// Compute expected dns-01 TXT value from the caller's JWK thumbprint (RFC 7638 / RFC 9964).
 	thumb, err := jwkThumbprintFromBytes(jwkBytes)
 	if err != nil {
 		m.writeProblem(w, http.StatusInternalServerError, "urn:ietf:params:acme:error:serverInternal", err.Error())
 		return
 	}
+
+	m.mu.Lock()
+	az := m.authzs[aid]
+	if az == nil {
+		m.mu.Unlock()
+		http.NotFound(w, r)
+		return
+	}
 	fqdn, wantTXT := cert.ComputeDNS01Record(az.domain, az.token, thumb)
+	expectedDigests := []string{wantTXT}
+	if ord := m.orders[az.orderID]; ord != nil {
+		for _, sibID := range ord.authzIDs {
+			sib := m.authzs[sibID]
+			if sib == nil || sib.id == az.id {
+				continue
+			}
+			sibFQDN, sibTXT := cert.ComputeDNS01Record(sib.domain, sib.token, thumb)
+			if strings.EqualFold(sibFQDN, fqdn) && !slices.Contains(expectedDigests, sibTXT) {
+				expectedDigests = append(expectedDigests, sibTXT)
+			}
+		}
+	}
+	m.mu.Unlock()
 
 	// Perform REAL DNS TXT verification (DO=1) against configured udns-server targets!
+	// When sibling authorizations share the same _acme-challenge.<zone> FQDN (e.g. apex + wildcard),
+	// ALL sibling digests MUST coexist simultaneously in the same DNS RRset!
 	if len(m.cfg.DNSTargets) > 0 {
 		verified := false
 		sawRRSIG := false
@@ -491,20 +511,24 @@ func (m *mockACMEServer) handleChallenge(w http.ResponseWriter, r *http.Request)
 			if qerr != nil {
 				continue
 			}
-			for _, v := range vals {
-				if v == wantTXT {
-					verified = true
-					sawRRSIG = sawRRSIG || hasRRSIG
-					if len(vals) > txtCount {
-						txtCount = len(vals)
-					}
+			allPresent := true
+			for _, want := range expectedDigests {
+				if !slices.Contains(vals, want) {
+					allPresent = false
 					break
+				}
+			}
+			if allPresent {
+				verified = true
+				sawRRSIG = sawRRSIG || hasRRSIG
+				if len(vals) > txtCount {
+					txtCount = len(vals)
 				}
 			}
 		}
 		if !verified {
 			m.writeProblem(w, http.StatusBadRequest, "urn:ietf:params:acme:error:incorrectResponse",
-				fmt.Sprintf("dns-01 TXT %q not found at %s", wantTXT, fqdn))
+				fmt.Sprintf("expected all %d sibling dns-01 TXT digest(s) simultaneously at %s (including %q)", len(expectedDigests), fqdn, wantTXT))
 			return
 		}
 		m.mu.Lock()
@@ -512,8 +536,12 @@ func (m *mockACMEServer) handleChallenge(w http.ResponseWriter, r *http.Request)
 		if sawRRSIG {
 			m.stats.DNSSECVerified++
 		}
-		if txtCount >= 2 {
+		if len(expectedDigests) >= 2 {
 			m.stats.SimultaneousTXTPairs++
+			fqdnKey := strings.ToLower(fqdn)
+			if txtCount > m.stats.SimultaneousTXTSetsByFQDN[fqdnKey] {
+				m.stats.SimultaneousTXTSetsByFQDN[fqdnKey] = txtCount
+			}
 		}
 		m.mu.Unlock()
 	}
@@ -706,11 +734,23 @@ func (m *mockACMEServer) handleKeyChange(w http.ResponseWriter, r *http.Request)
 		Account string          `json:"account"`
 		OldKey  json.RawMessage `json:"oldKey"`
 	}
-	if err := json.Unmarshal(innerPayload, &inner); err != nil || inner.Account != hdr.KID {
-		m.writeProblem(w, http.StatusBadRequest, "urn:ietf:params:acme:error:malformed", "account mismatch in keyChange")
+	if err := json.Unmarshal(innerPayload, &inner); err != nil || inner.Account != hdr.KID || len(inner.OldKey) == 0 {
+		m.writeProblem(w, http.StatusBadRequest, "urn:ietf:params:acme:error:malformed", "account or oldKey missing in keyChange")
+		return
+	}
+	oldThumb, err := jwkThumbprintFromBytes(inner.OldKey)
+	if err != nil {
+		m.writeProblem(w, http.StatusBadRequest, "urn:ietf:params:acme:error:malformed", "invalid oldKey in keyChange")
 		return
 	}
 	m.mu.Lock()
+	storedJWK := bytes.Clone(m.accounts[hdr.KID])
+	storedThumb, terr := jwkThumbprintFromBytes(storedJWK)
+	if terr != nil || storedThumb == "" || oldThumb != storedThumb {
+		m.mu.Unlock()
+		m.writeProblem(w, http.StatusBadRequest, "urn:ietf:params:acme:error:malformed", "oldKey mismatch in keyChange")
+		return
+	}
 	m.accounts[hdr.KID] = bytes.Clone(innerHdr.JWK)
 	m.stats.KeyChangeCalls++
 	m.mu.Unlock()
@@ -749,6 +789,10 @@ func (m *mockACMEServer) serveControl(w http.ResponseWriter, r *http.Request) {
 		cp.OrdersByDomain = make(map[string]int, len(m.stats.OrdersByDomain))
 		for k, v := range m.stats.OrdersByDomain {
 			cp.OrdersByDomain[k] = v
+		}
+		cp.SimultaneousTXTSetsByFQDN = make(map[string]int, len(m.stats.SimultaneousTXTSetsByFQDN))
+		for k, v := range m.stats.SimultaneousTXTSetsByFQDN {
+			cp.SimultaneousTXTSetsByFQDN[k] = v
 		}
 		cp.ProfilesSeen = slices.Clone(m.stats.ProfilesSeen)
 		cp.ReplacesSeen = slices.Clone(m.stats.ReplacesSeen)

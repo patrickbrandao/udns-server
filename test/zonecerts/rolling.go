@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -24,6 +26,7 @@ type rollingConfig struct {
 	BootPass   string `json:"boot_pass"`
 	PermPass   string `json:"perm_pass"`
 	StatePath  string `json:"state_path"`
+	ExportDir  string `json:"export_dir,omitempty"`
 }
 
 // runRollingBefore proves real v0.20.0 (proto v5) <-> tmsoftbrasil/udns-server:0.19.1 (proto v4)
@@ -177,13 +180,42 @@ func runRollingAfter(ctx context.Context, cfg rollingConfig, out io.Writer) erro
 		return fmt.Errorf("upgraded roll-old replicated cert/key mismatch: %w", err)
 	}
 
-	for _, pair := range []struct{ name, url string }{{"roll-new", cfg.NewMetrics}, {"roll-old-v5", cfg.OldMetrics}} {
+	for _, pair := range []struct {
+		name, url string
+		cl        *restClient
+	}{
+		{"rollnew", cfg.NewMetrics, nsNew},
+		{"rollold", cfg.OldMetrics, nsOld},
+	} {
 		m, merr := fetchMetricsText(ctx, plainHC, pair.url)
 		if merr != nil {
 			return merr
 		}
 		if inv := parseMetricCounter(m, "udns_sync_invalid_batches_total"); inv != 0 {
 			return fmt.Errorf("%s reported udns_sync_invalid_batches_total=%.0f after upgrade, want 0", pair.name, inv)
+		}
+		if cfg.ExportDir != "" {
+			if err := os.MkdirAll(cfg.ExportDir, 0o700); err != nil {
+				return err
+			}
+			if err := os.WriteFile(filepath.Join(cfg.ExportDir, "metrics-"+pair.name+".txt"), []byte(m), 0o600); err != nil {
+				return err
+			}
+			for _, ep := range []struct {
+				file, path string
+			}{
+				{"audit-" + pair.name + ".json", "/api/v1/audit?limit=1000"},
+				{"access-" + pair.name + ".json", "/api/v1/access-log?limit=1000"},
+				{"history-" + rollCertZone + "-" + pair.name + ".json", "/api/v1/zones/" + rollCertZone + "/history?limit=1000"},
+			} {
+				code, raw, _, gerr := pair.cl.doReq(ctx, http.MethodGet, ep.path, "", tok, nil, nil)
+				if gerr != nil || code != http.StatusOK {
+					return fmt.Errorf("%s export %s: status=%d err=%w body=%s", pair.name, ep.path, code, gerr, raw)
+				}
+				if err := os.WriteFile(filepath.Join(cfg.ExportDir, ep.file), raw, 0o600); err != nil {
+					return err
+				}
+			}
 		}
 	}
 

@@ -390,6 +390,7 @@ start_cluster_node() {
 		-e UDNS_HTTPS_CERT_FILE=/pki/server.crt \
 		-e UDNS_HTTPS_KEY_FILE=/pki/server.key \
 		-e UDNS_METRICS_LISTEN=:2055 \
+		-e UDNS_KEYS_REQUIRE_SPECIAL_TOKEN_CAPABILITY=false \
 		-e UDNS_LOG_LEVEL=debug \
 		-e UDNS_LOG_SERVICE=stdout,file \
 		-e UDNS_LOG_QUERY=file \
@@ -435,9 +436,11 @@ docker run -d --pull never --name "$name-strict" --network "$net" --ip 198.51.10
 	-e UDNS_KEYS_REQUIRE_REAUTH_FOR_DOWNLOAD=true \
 	-e UDNS_KEYS_REQUIRE_ENCRYPTED_EXPORT=true \
 	-e UDNS_KEYS_ZONE_CERT_REQUIRE_SPECIAL_CAPABILITY=true \
+	-e UDNS_KEYS_REQUIRE_SPECIAL_TOKEN_CAPABILITY=true \
 	-e UDNS_MCP_ZONE_CERTIFICATES_PRIVATE_KEY=false \
 	-e UDNS_LOG_LEVEL=debug \
 	-e UDNS_LOG_SERVICE=stdout,file \
+	-e UDNS_LOG_QUERY=file \
 	-e UDNS_LOG_DEBUG=file \
 	-e UDNS_LOG_FILE_DIR=/data/logs \
 	-e UDNS_SYNC_LISTEN= \
@@ -515,6 +518,11 @@ docker run -d --pull never --name "$name-rollnew" --network "$net" --ip 198.51.1
 	-e UDNS_HTTPS_CERT_FILE=/pki/server.crt \
 	-e UDNS_HTTPS_KEY_FILE=/pki/server.key \
 	-e UDNS_METRICS_LISTEN=:2055 \
+	-e UDNS_LOG_LEVEL=debug \
+	-e UDNS_LOG_SERVICE=stdout,file \
+	-e UDNS_LOG_QUERY=file \
+	-e UDNS_LOG_DEBUG=file \
+	-e UDNS_LOG_FILE_DIR=/data/logs \
 	-e UDNS_SYNC_LISTEN=:2054 \
 	-e UDNS_SYNC_ADVERTISE=roll-new:2054 \
 	-e UDNS_SYNC_NEW_GROUP=true \
@@ -523,6 +531,8 @@ docker run -d --pull never --name "$name-rollnew" --network "$net" --ip 198.51.1
 	-e "UDNS_ADMIN_PASSWORD=$roll_boot" \
 	"$image" /usr/local/bin/udns-server serve >/dev/null
 wait_ready "$name-rollnew"
+docker exec "$name-rollnew" /usr/local/bin/udns-server query-log on --hours 1 --json >/dev/null
+docker exec "$name-rollnew" /usr/local/bin/udns-server debug on --hours 1 --json >/dev/null
 
 docker run -d --pull never --name "$name-rollold" --network "$net" --ip 198.51.100.26 --network-alias roll-old \
 	--user 10001:10001 --read-only --ipc none --cap-drop ALL --security-opt no-new-privileges \
@@ -539,6 +549,11 @@ docker run -d --pull never --name "$name-rollold" --network "$net" --ip 198.51.1
 	-e UDNS_HTTPS_CERT_FILE=/pki/server.crt \
 	-e UDNS_HTTPS_KEY_FILE=/pki/server.key \
 	-e UDNS_METRICS_LISTEN=:2055 \
+	-e UDNS_LOG_LEVEL=debug \
+	-e UDNS_LOG_SERVICE=stdout,file \
+	-e UDNS_LOG_QUERY=file \
+	-e UDNS_LOG_DEBUG=file \
+	-e UDNS_LOG_FILE_DIR=/data/logs \
 	-e UDNS_SYNC_LISTEN=:2054 \
 	-e UDNS_SYNC_ADVERTISE=roll-old:2054 \
 	-e UDNS_SYNC_PEERS=roll-new:2054 \
@@ -546,6 +561,8 @@ docker run -d --pull never --name "$name-rollold" --network "$net" --ip 198.51.1
 	-e "UDNS_SYNC_GROUP_SECRET=$roll_secret" \
 	"$old_image" serve >/dev/null
 wait_ready "$name-rollold"
+docker exec "$name-rollold" /usr/local/bin/udns-server query-log on --hours 1 --json >/dev/null
+docker exec "$name-rollold" /usr/local/bin/udns-server debug on --hours 1 --json >/dev/null
 
 write_roll_cfg() {
 	rn_https=$(docker port "$name-rollnew" 2443/tcp | head -n 1)
@@ -566,7 +583,8 @@ write_roll_cfg() {
   "ca_key_path": "$work/pki/ca.key",
   "boot_pass": "$roll_boot",
   "perm_pass": "$roll_perm",
-  "state_path": "$work/out/state.json"
+  "state_path": "$work/out/state.json",
+  "export_dir": "$work/logs-export"
 }
 EOF
 	chmod 0600 "$work/rolling.json"
@@ -593,6 +611,11 @@ docker run -d --pull never --name "$name-rollold" --network "$net" --ip 198.51.1
 	-e UDNS_HTTPS_CERT_FILE=/pki/server.crt \
 	-e UDNS_HTTPS_KEY_FILE=/pki/server.key \
 	-e UDNS_METRICS_LISTEN=:2055 \
+	-e UDNS_LOG_LEVEL=debug \
+	-e UDNS_LOG_SERVICE=stdout,file \
+	-e UDNS_LOG_QUERY=file \
+	-e UDNS_LOG_DEBUG=file \
+	-e UDNS_LOG_FILE_DIR=/data/logs \
 	-e UDNS_SYNC_LISTEN=:2054 \
 	-e UDNS_SYNC_ADVERTISE=roll-old:2054 \
 	-e UDNS_SYNC_PEERS=roll-new:2054 \
@@ -600,6 +623,8 @@ docker run -d --pull never --name "$name-rollold" --network "$net" --ip 198.51.1
 	-e "UDNS_SYNC_GROUP_SECRET=$roll_secret" \
 	"$image" /usr/local/bin/udns-server serve >/dev/null
 wait_ready "$name-rollold"
+docker exec "$name-rollold" /usr/local/bin/udns-server query-log on --hours 1 --json >/dev/null
+docker exec "$name-rollold" /usr/local/bin/udns-server debug on --hours 1 --json >/dev/null
 
 write_roll_cfg
 run "$work/zc-host" run-rolling-after -config "$work/rolling.json"

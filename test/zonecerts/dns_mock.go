@@ -69,11 +69,17 @@ func (s *mockDNSServer) handleWireQuery(ctx context.Context, raw []byte) []byte 
 		if !ok {
 			return s.buildNXDomain(q, true)
 		}
-		if fwdResp, err := forwardDNSQuery(ctx, net.JoinHostPort(del.TargetIP, "53"), raw); err == nil {
+		targetAddr := del.TargetIP
+		if _, _, err := net.SplitHostPort(targetAddr); err != nil {
+			targetAddr = net.JoinHostPort(targetAddr, "53")
+		}
+		if fwdResp, err := forwardDNSQuery(ctx, targetAddr, raw); err == nil {
 			var fmsg dns.Message
-			if fmsg.Unpack(fwdResp) == nil {
-				fmsg.Header.RecursionAvailable = true
-				return fwdResp
+			if len(fwdResp) >= 12 && fmsg.Unpack(fwdResp) == nil {
+				out := append([]byte(nil), fwdResp...)
+				// Set RA=1 (RFC 1035 §4.1.1 header byte 3, bit 7) on the wire response.
+				out[3] |= 0x80
+				return out
 			}
 		}
 		return s.buildServFail(q, true)

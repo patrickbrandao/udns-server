@@ -22,6 +22,7 @@ import (
 
 	"github.com/patrickbrandao/udns-server/internal/cert"
 	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
 func freeTCPAddr(t *testing.T) string {
@@ -84,6 +85,16 @@ func TestCLIUsageCertMemAndSecretScan(t *testing.T) {
 		t.Fatal("expected scan-secrets to detect canary leak")
 	}
 	_ = os.Remove(filepath.Join(logDir, "leak.log"))
+
+	// Inject master.key base64 leak -> MUST fail!
+	mkB64 := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	if err := os.WriteFile(filepath.Join(logDir, "mkb64.log"), []byte("leaked "+mkB64+" here"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runMain(t.Context(), []string{"scan-secrets", "-state", stPath, "-dir", logDir, "-master-key", mkPath}, io.Discard); err == nil {
+		t.Fatal("expected scan-secrets to detect master.key base64 leak")
+	}
+	_ = os.Remove(filepath.Join(logDir, "mkb64.log"))
 
 	// Inject PEM marker -> MUST fail!
 	if err := os.WriteFile(filepath.Join(logDir, "pem.log"), []byte("-----BEGIN PRIVATE KEY-----\n"), 0o600); err != nil {
@@ -238,8 +249,17 @@ func TestACMEMockServerFullLifecycle(t *testing.T) {
 			}
 		}
 	}
+	// Publishing ONLY 1 of the 2 sibling digests MUST be rejected by handleChallenge!
 	txtMu.Lock()
-	txtValues = digests
+	txtValues = digests[:1]
+	txtMu.Unlock()
+	if _, _, err := ac.RespondChallenge(ctx, dir, accKey, reg.AccountURL, chalURLs[0]); err == nil {
+		t.Fatal("expected RespondChallenge to fail when sibling digest is missing from RRset")
+	}
+
+	// Publishing BOTH sibling digests simultaneously alongside an external TXT succeeds!
+	txtMu.Lock()
+	txtValues = append([]string{"external-keep-me"}, digests...)
 	txtMu.Unlock()
 	for _, cu := range chalURLs {
 		if _, _, err := ac.RespondChallenge(ctx, dir, accKey, reg.AccountURL, cu); err != nil {
@@ -287,13 +307,47 @@ func TestACMEMockServerFullLifecycle(t *testing.T) {
 		t.Fatalf("FetchRenewalInfo: info=%+v err=%v", ariInfo, err)
 	}
 
-	// RevokeCert + KeyChange!
+	// RevokeCert + KeyChange (wrong oldKey rejected, matching oldKey accepted)!
 	if err := ac.RevokeCert(ctx, dir, accKey, reg.AccountURL, blk.Bytes, leafKey, cert.RevocationKeyCompromise); err != nil {
 		t.Fatalf("RevokeCert: %v", err)
 	}
 	newAccKey, err := cert.GenerateAsymmetricKey(cert.AlgECDSAP384, cert.GenerateKeyOptions{})
 	if err != nil {
 		t.Fatal(err)
+	}
+	wrongOldKey, err := cert.GenerateAsymmetricKey(cert.AlgECDSAP384, cert.GenerateKeyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wrongOldJWK, jerr := cert.MarshalPublicJWK(wrongOldKey); jerr == nil {
+		innerPayload, merr := json.Marshal(struct {
+			Account string          `json:"account"`
+			OldKey  json.RawMessage `json:"oldKey"`
+		}{Account: reg.AccountURL, OldKey: json.RawMessage(wrongOldJWK)})
+		if merr != nil {
+			t.Fatalf("marshal bad keyChange inner: %v", merr)
+		}
+		innerJWS, _ := cert.SignJWS(newAccKey, "", "", dir.KeyChange, innerPayload)
+		// Fetch fresh nonce and send outer JWS signed by real accKey with mismatched inner.oldKey -> MUST fail 400!
+		hcTLS, _ := newHTTPClient(filepath.Join(pkiDir, "ca.crt"), 5*time.Second)
+		nReq, _ := http.NewRequestWithContext(ctx, http.MethodHead, dir.NewNonce, nil)
+		nResp, nerr := hcTLS.Do(nReq)
+		if nerr != nil {
+			t.Fatalf("fetch nonce for bad keyChange: %v", nerr)
+		}
+		nonce := nResp.Header.Get("Replay-Nonce")
+		_ = nResp.Body.Close()
+		outerJWS, _ := cert.SignJWS(accKey, reg.AccountURL, nonce, dir.KeyChange, innerJWS)
+		kcReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, dir.KeyChange, bytes.NewReader(outerJWS))
+		kcReq.Header.Set("Content-Type", "application/jose+json")
+		kcResp, kcerr := hcTLS.Do(kcReq)
+		if kcerr != nil {
+			t.Fatalf("bad keyChange POST: %v", kcerr)
+		}
+		_ = kcResp.Body.Close()
+		if kcResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("keyChange with mismatched oldKey returned status=%d, want 400", kcResp.StatusCode)
+		}
 	}
 	if err := ac.KeyChange(ctx, dir, accKey, newAccKey, reg.AccountURL); err != nil {
 		t.Fatalf("KeyChange: %v", err)
@@ -360,7 +414,8 @@ func TestACMEMockServerFullLifecycle(t *testing.T) {
 	var st acmeMockStats
 	_ = json.NewDecoder(respSt.Body).Decode(&st)
 	_ = respSt.Body.Close()
-	if st.EABVerifiedCalls < 1 || st.PQCAccountCalls < 1 || st.PQCLeafCertsIssued < 1 || st.ARICalls < 1 || st.KeyChangeCalls < 1 || st.RevokeCalls < 1 {
+	if st.EABVerifiedCalls < 1 || st.PQCAccountCalls < 1 || st.PQCLeafCertsIssued < 1 || st.ARICalls < 1 || st.KeyChangeCalls < 1 || st.RevokeCalls < 1 ||
+		st.SimultaneousTXTPairs < 2 || st.SimultaneousTXTSetsByFQDN["_acme-challenge.unit.zctest."] != 3 {
 		t.Fatalf("unexpected ACME mock stats: %+v", st)
 	}
 
@@ -593,6 +648,8 @@ func TestRetentionAndRollingMockHelpers(t *testing.T) {
 			}
 		case r.URL.Path == "/metrics":
 			_, _ = io.WriteString(w, "udns_sync_invalid_batches_total 0\n")
+		case strings.Contains(r.URL.Path, "/audit") || strings.Contains(r.URL.Path, "/access-log") || strings.Contains(r.URL.Path, "/history"):
+			_, _ = io.WriteString(w, `{"items":[]}`)
 		default:
 			w.WriteHeader(http.StatusOK)
 		}
@@ -615,10 +672,11 @@ func TestRetentionAndRollingMockHelpers(t *testing.T) {
 		_, _ = fmt.Fprintln(w, "udns_sync_invalid_batches_total 0")
 	}))
 	defer metSrv.Close()
+	rollExportDir := filepath.Join(t.TempDir(), "roll-export")
 	cfgBytes, err := json.Marshal(rollingConfig{
 		NewURL: srv.URL, OldURL: srv.URL, NewDNS: pc.LocalAddr().String(), OldDNS: pc.LocalAddr().String(),
 		NewMetrics: metSrv.URL, OldMetrics: metSrv.URL, CAPath: caBundle, CAKeyPath: filepath.Join(pkiDir, "ca.key"),
-		BootPass: "RollBoot1234", PermPass: "RollPerm1234", StatePath: stPath,
+		BootPass: "RollBoot1234", PermPass: "RollPerm1234", StatePath: stPath, ExportDir: rollExportDir,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -636,6 +694,14 @@ func TestRetentionAndRollingMockHelpers(t *testing.T) {
 	if err := runMain(t.Context(), []string{"run-rolling-after", "-config", cfgPath}, io.Discard); err != nil {
 		t.Fatalf("run-rolling-after: %v", err)
 	}
+	for _, fn := range []string{
+		"audit-rollnew.json", "access-rollnew.json", "history-rollv5.zctest-rollnew.json", "metrics-rollnew.txt",
+		"audit-rollold.json", "access-rollold.json", "history-rollv5.zctest-rollold.json", "metrics-rollold.txt",
+	} {
+		if _, err := os.Stat(filepath.Join(rollExportDir, fn)); err != nil {
+			t.Fatalf("missing exported rolling artifact %s: %v", fn, err)
+		}
+	}
 }
 
 func TestRunMainScenariosAgainstMock(t *testing.T) {
@@ -651,11 +717,23 @@ func TestRunMainScenariosAgainstMock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pqcKeyPEM, err := cert.MarshalPrivateKeyPEM(pqcKey, cert.ExportKeyOptions{PQCFormat: cert.PQCFormatSeed})
+	pqcKeyPEMSeed, err := cert.MarshalPrivateKeyPEM(pqcKey, cert.ExportKeyOptions{PQCFormat: cert.PQCFormatSeed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pqcKeyPEMExpanded, err := cert.MarshalPrivateKeyPEM(pqcKey, cert.ExportKeyOptions{PQCFormat: cert.PQCFormatExpanded})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pqcKeyPEMBoth, err := cert.MarshalPrivateKeyPEM(pqcKey, cert.ExportKeyOptions{PQCFormat: cert.PQCFormatBoth})
 	if err != nil {
 		t.Fatal(err)
 	}
 	pqcCSR, err := cert.CreateAsymmetricCSRPEM(pqcKey, cert.CSRRequest{Subject: pkix.Name{CommonName: "manual.zctest"}, DNSNames: []string{"manual.zctest"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pqcCertChain, err := signCSRWithValidity(caCertPath, caKeyPath, string(pqcCSR), 90*24*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -724,12 +802,17 @@ func TestRunMainScenariosAgainstMock(t *testing.T) {
 			}
 			var rb [4096]byte
 			var b dns.Builder
-			b.Reset(rb[:], dns.Header{ID: q.Header.ID, Response: true, Authoritative: true})
-			_ = b.AddQuestion(q.Question)
-			const txtVal = "external-acme-keep-me"
-			rd := append([]byte{byte(len(txtVal))}, []byte(txtVal)...)
-			_ = b.AddRecord(dns.SectionAnswer, dns.Record{Name: q.Question.Name, Type: dns.TypeTXT, Class: dns.ClassIN, TTL: 60, Data: rd})
-			_ = b.AddRecord(dns.SectionAnswer, dns.Record{Name: q.Question.Name, Type: dns.TypeRRSIG, Class: dns.ClassIN, TTL: 60, Data: make([]byte, 20)})
+			if q.Question.Name.Lower().String() == "_acme-challenge.pqc.zctest." {
+				b.Reset(rb[:], dns.Header{ID: q.Header.ID, Response: true, Authoritative: true, RCode: dns.RCodeNXDomain})
+				_ = b.AddQuestion(q.Question)
+			} else {
+				b.Reset(rb[:], dns.Header{ID: q.Header.ID, Response: true, Authoritative: true})
+				_ = b.AddQuestion(q.Question)
+				const txtVal = "external-acme-keep-me"
+				rd := append([]byte{byte(len(txtVal))}, []byte(txtVal)...)
+				_ = b.AddRecord(dns.SectionAnswer, dns.Record{Name: q.Question.Name, Type: dns.TypeTXT, Class: dns.ClassIN, TTL: 60, Data: rd})
+				_ = b.AddRecord(dns.SectionAnswer, dns.Record{Name: q.Question.Name, Type: dns.TypeRRSIG, Class: dns.ClassIN, TTL: 60, Data: make([]byte, 20)})
+			}
 			out, _ := b.Finish()
 			_, _ = pc.WriteTo(out, addr)
 		}
@@ -745,10 +828,27 @@ func TestRunMainScenariosAgainstMock(t *testing.T) {
 		rotOnRenew  bool
 		acmeCertVer uint64
 		acmeKeyVer  uint64 = 1
+		ariCertVer  uint64 = 1
+		electIssued bool
 		reauthed    bool
-		acmeStats   = acmeMockStats{OrdersByDomain: map[string]int{}}
+		acmeStats   = acmeMockStats{
+			OrdersByDomain:            map[string]int{},
+			SimultaneousTXTSetsByFQDN: map[string]int{},
+		}
 		manualUpVer uint64
+		nodeIss     = [3]int{1, 0, 0}
 	)
+
+	// Pre-compute elected node index for elect.zctest under mock server IDs 1, 2, 3 so mock metrics match!
+	electZName, _ := dns.ParseName("elect.zctest")
+	mockElectWinner := cert.ElectZoneCertServer(electZName, "default", store.ServerID(1), []store.ServerID{2, 3})
+	mockElectIdx := 0
+	switch mockElectWinner {
+	case 2:
+		mockElectIdx = 1
+	case 3:
+		mockElectIdx = 2
+	}
 
 	acmeCtrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -760,9 +860,16 @@ func TestRunMainScenariosAgainstMock(t *testing.T) {
 				_, _ = w.Write(b)
 			}
 		case "/control/ari-immediate":
+			var req struct {
+				Immediate bool `json:"immediate"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
 			mu.Lock()
-			acmeStats.ARICalls++
-			acmeStats.ReplacesSeen = append(acmeStats.ReplacesSeen, "ari-1")
+			if req.Immediate {
+				acmeStats.ARICalls++
+				acmeStats.ReplacesSeen = append(acmeStats.ReplacesSeen, "ari-1")
+				ariCertVer = 2
+			}
 			mu.Unlock()
 			w.WriteHeader(http.StatusOK)
 		}
@@ -781,10 +888,18 @@ func TestRunMainScenariosAgainstMock(t *testing.T) {
 	}))
 	defer dnsCtrl.Close()
 
-	metSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, "udns_zone_certificates_total{status=\"active\"} 1\nudns_zone_certificate_expiry_seconds 7776000\nudns_zone_certificate_issuance_total{profile=\"acme-eab\",result=\"success\"} 1\nudns_zone_certificate_delegation_checks_total{mode=\"iterative\",result=\"ok\"} 1\nudns_zone_certificate_downloads_total{artifact=\"bundle\",status=\"200\"} 1\n")
-	}))
-	defer metSrv.Close()
+	metSrvs := make([]*httptest.Server, 3)
+	for idx := range 3 {
+		nodeIdx := idx
+		metSrvs[idx] = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			mu.Lock()
+			iss := nodeIss[nodeIdx]
+			mu.Unlock()
+			_, _ = fmt.Fprintf(w, "udns_zone_certificates_total{status=\"active\"} 1\nudns_zone_certificate_expiry_seconds 7776000\nudns_zone_certificate_issuance_total{profile=\"acme-eab\",result=\"success\"} %d\nudns_zone_certificate_delegation_checks_total{mode=\"iterative\",result=\"ok\"} 1\nudns_zone_certificate_downloads_total{artifact=\"bundle\",status=\"200\"} 1\n", iss)
+		}))
+		defer metSrvs[idx].Close()
+	}
+	metSrv := metSrvs[0]
 
 	// Build deterministic SHA256SUMS for acme.zctest files.
 	fileData := map[string][]byte{
@@ -840,6 +955,21 @@ func TestRunMainScenariosAgainstMock(t *testing.T) {
 			case r.URL.Path == "/api/v1/servers":
 				_, _ = io.WriteString(w, `{"items":[{"id":"0000000000000001","name":"ns1.zonecerts.test"},{"id":"0000000000000002","name":"ns2.zonecerts.test"},{"id":"0000000000000003","name":"ns3.zonecerts.test"}]}`)
 			case r.URL.Path == "/api/v1/zones" && r.Method == http.MethodPost:
+				var body struct {
+					Names           []string `json:"names"`
+					AutoCertificate bool     `json:"auto_certificate"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if body.AutoCertificate && len(body.Names) > 0 && body.Names[0] == "elect.zctest" {
+					mu.Lock()
+					if !electIssued {
+						electIssued = true
+						acmeStats.OrdersByDomain["elect.zctest"] = 1
+						acmeStats.OrdersByDomain["*.elect.zctest"] = 1
+						nodeIss[mockElectIdx]++
+					}
+					mu.Unlock()
+				}
 				w.WriteHeader(http.StatusCreated)
 			case r.URL.Path == "/api/v1/users" && r.Method == http.MethodPost:
 				w.WriteHeader(http.StatusCreated)
@@ -883,19 +1013,22 @@ func TestRunMainScenariosAgainstMock(t *testing.T) {
 				switch {
 				case strings.Contains(r.URL.Path, "/acme.zctest/"):
 					if quorumDown {
-						w.WriteHeader(http.StatusServiceUnavailable)
-						_, _ = io.WriteString(w, `{"code":"no_quorum"}`)
+						w.WriteHeader(http.StatusConflict)
+						_, _ = io.WriteString(w, `{"code":"cluster_quorum_not_met"}`)
 						return
 					}
 					acmeCertVer++
 					acmeStats.EABVerifiedCalls++
 					acmeStats.DNSSECVerified += 2
-					acmeStats.SimultaneousTXTPairs++
+					acmeStats.SimultaneousTXTPairs += 2
+					acmeStats.SimultaneousTXTSetsByFQDN["_acme-challenge.acme.zctest."] = 3
 					acmeStats.ProfilesSeen = []string{"classic"}
 					_, _ = fmt.Fprintf(w, `{"status":"active","current_version":%d,"key_version":%d,"sans":["acme.zctest","*.acme.zctest"]}`, acmeCertVer, acmeKeyVer)
 				case strings.Contains(r.URL.Path, "/pqc.zctest/"):
 					acmeStats.PQCAccountCalls++
 					acmeStats.PQCLeafCertsIssued++
+					acmeStats.SimultaneousTXTPairs += 2
+					acmeStats.SimultaneousTXTSetsByFQDN["_acme-challenge.pqc.zctest."] = 2
 					_, _ = io.WriteString(w, `{"status":"active","current_version":1,"key_version":1,"sans":["pqc.zctest","*.pqc.zctest"]}`)
 				case strings.Contains(r.URL.Path, "/iter.zctest/"):
 					if !delegated["iter.zctest"] {
@@ -922,6 +1055,8 @@ func TestRunMainScenariosAgainstMock(t *testing.T) {
 				}
 			case strings.Contains(r.URL.Path, "/certificates/mail.acme.zctest/renew"):
 				_, _ = io.WriteString(w, `{"status":"active","sans":["mail.acme.zctest"]}`)
+			case strings.Contains(r.URL.Path, "/certificates/smtp.acme.zctest/renew"):
+				_, _ = io.WriteString(w, `{"status":"active","sans":["smtp.acme.zctest"]}`)
 			case strings.HasSuffix(r.URL.Path, "/roll-key"):
 				mu.Lock()
 				acmeStats.KeyChangeCalls++
@@ -930,6 +1065,7 @@ func TestRunMainScenariosAgainstMock(t *testing.T) {
 			case strings.HasSuffix(r.URL.Path, "/certificate/revoke"):
 				mu.Lock()
 				acmeStats.RevokeCalls++
+				acmeStats.RevocationReasons = append(acmeStats.RevocationReasons, "1")
 				acmeCertVer++
 				acmeKeyVer++
 				cv, kv := acmeCertVer, acmeKeyVer
@@ -946,6 +1082,8 @@ func TestRunMainScenariosAgainstMock(t *testing.T) {
 				delRes := delegated["res.zctest"]
 				cf := caaFixed
 				cv, kv := acmeCertVer, acmeKeyVer
+				av := ariCertVer
+				ei := electIssued
 				mu.Unlock()
 				switch {
 				case strings.Contains(r.URL.Path, "/iter.zctest/") && !delIter:
@@ -954,6 +1092,14 @@ func TestRunMainScenariosAgainstMock(t *testing.T) {
 					_, _ = io.WriteString(w, `{"status":"waiting_delegation"}`)
 				case strings.Contains(r.URL.Path, "/res.zctest/") && !cf:
 					_, _ = io.WriteString(w, `{"status":"caa_blocked","last_error":"CAA blocks sectigo.com"}`)
+				case strings.Contains(r.URL.Path, "/ari.zctest/"):
+					_, _ = fmt.Fprintf(w, `{"status":"active","current_version":%d,"key_version":1}`, av)
+				case strings.Contains(r.URL.Path, "/elect.zctest/"):
+					if ei {
+						_, _ = io.WriteString(w, `{"status":"active","current_version":1,"key_version":1}`)
+					} else {
+						_, _ = io.WriteString(w, `{"status":"pending","current_version":0,"key_version":0}`)
+					}
 				default:
 					_, _ = fmt.Fprintf(w, `{"status":"active","current_version":%d,"key_version":%d}`, cv, kv)
 				}
@@ -983,7 +1129,11 @@ func TestRunMainScenariosAgainstMock(t *testing.T) {
 				w.Header().Set("ETag", `"etag-v1"`)
 				w.Header().Set("Cache-Control", "no-store")
 				if strings.Contains(r.URL.Path, "/pqc.zctest/") && fn == "privkey.pem" {
-					_, _ = w.Write(pqcKeyPEM)
+					_, _ = w.Write(pqcKeyPEMSeed)
+					return
+				}
+				if strings.Contains(r.URL.Path, "/pqc.zctest/") && fn == "cert.pem" {
+					_, _ = io.WriteString(w, pqcCertChain)
 					return
 				}
 				if fn == "SHA256SUMS" {
@@ -1013,11 +1163,31 @@ func TestRunMainScenariosAgainstMock(t *testing.T) {
 					_, _ = w.Write(b)
 				}
 			case strings.HasSuffix(r.URL.Path, "/certificates") && r.Method == http.MethodPost:
-				if tok == "tok-rr-mail-tok-123456" {
+				var body struct {
+					RecordName string `json:"record_name"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if tok == "tok-rr-mail-tok-123456" && body.RecordName != "smtp.acme.zctest" {
 					w.WriteHeader(http.StatusForbidden)
 					return
 				}
 				w.WriteHeader(http.StatusCreated)
+			case strings.HasSuffix(r.URL.Path, "/tsig-keys") && r.Method == http.MethodPost:
+				if strict {
+					if tok != "tok-strict-admin-mkeys-123456" {
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+					w.WriteHeader(http.StatusCreated)
+					_, _ = io.WriteString(w, `{"secret":"test-tsig-strict"}`)
+					return
+				}
+				if tok == "tok-zc-viewer-dl-123456" {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				w.WriteHeader(http.StatusCreated)
+				_, _ = io.WriteString(w, `{"secret":"test-tsig-main"}`)
 			case strings.HasSuffix(r.URL.Path, "/tsig-keys") || strings.Contains(r.URL.Path, "/dnssec/keys/"):
 				w.WriteHeader(http.StatusForbidden)
 			case strings.HasSuffix(r.URL.Path, "/certificate/upload"):
@@ -1053,9 +1223,16 @@ func TestRunMainScenariosAgainstMock(t *testing.T) {
 					_, _ = w.Write(b)
 				}
 			case strings.HasSuffix(r.URL.Path, "/private"):
+				pemOut := pqcKeyPEMSeed
+				switch r.URL.Query().Get("pqc_format") {
+				case "expanded":
+					pemOut = pqcKeyPEMExpanded
+				case "both":
+					pemOut = pqcKeyPEMBoth
+				}
 				if b, err := json.Marshal(struct {
 					PrivateKeyPEM string `json:"private_key_pem"`
-				}{PrivateKeyPEM: string(pqcKeyPEM)}); err == nil {
+				}{PrivateKeyPEM: string(pemOut)}); err == nil {
 					_, _ = w.Write(b)
 				}
 			case r.URL.Path == "/mcp":
@@ -1150,9 +1327,9 @@ sleep 5
 	metHostPort := strings.TrimPrefix(metSrv.URL, "http://")
 	cfg := suiteConfig{
 		Nodes: []nodeEndpoint{
-			{Name: "ns1", Container: "c-ns1", HTTPSURL: mainSrv.URL, DNSAddr: pc.LocalAddr().String(), MetricsURL: metSrv.URL, IP: "198.51.100.21"},
-			{Name: "ns2", Container: "c-ns2", HTTPSURL: mainSrv.URL, DNSAddr: pc.LocalAddr().String(), MetricsURL: metSrv.URL, IP: "198.51.100.22"},
-			{Name: "ns3", Container: "c-ns3", HTTPSURL: mainSrv.URL, DNSAddr: pc.LocalAddr().String(), MetricsURL: metSrv.URL, IP: "198.51.100.23"},
+			{Name: "ns1", Container: "c-ns1", HTTPSURL: mainSrv.URL, DNSAddr: pc.LocalAddr().String(), MetricsURL: metSrvs[0].URL, IP: "198.51.100.21"},
+			{Name: "ns2", Container: "c-ns2", HTTPSURL: mainSrv.URL, DNSAddr: pc.LocalAddr().String(), MetricsURL: metSrvs[1].URL, IP: "198.51.100.22"},
+			{Name: "ns3", Container: "c-ns3", HTTPSURL: mainSrv.URL, DNSAddr: pc.LocalAddr().String(), MetricsURL: metSrvs[2].URL, IP: "198.51.100.23"},
 		},
 		StrictNode:     nodeEndpoint{Name: "strict", Container: "c-strict", HTTPSURL: strictSrv.URL, MetricsURL: metSrv.URL, IP: "198.51.100.24"},
 		ACMEControlURL: acmeCtrl.URL,
@@ -1174,13 +1351,14 @@ sleep 5
 		t.Fatal(err)
 	}
 	sc := &scenarioCtx{
-		cfg:      cfg,
-		hc:       hc,
-		plainHC:  &http.Client{Timeout: 5 * time.Second},
-		nodes:    []*restClient{{base: mainSrv.URL, http: hc}, {base: mainSrv.URL, http: hc}, {base: mainSrv.URL, http: hc}},
-		strict:   &restClient{base: strictSrv.URL, http: hc},
-		canaries: make(map[string]string),
-		out:      io.Discard,
+		cfg:               cfg,
+		hc:                hc,
+		plainHC:           &http.Client{Timeout: 5 * time.Second},
+		nodes:             []*restClient{{base: mainSrv.URL, http: hc}, {base: mainSrv.URL, http: hc}, {base: mainSrv.URL, http: hc}},
+		strict:            &restClient{base: strictSrv.URL, http: hc},
+		canaries:          make(map[string]string),
+		postElectionGrace: 5 * time.Millisecond,
+		out:               io.Discard,
 		dockerFn: func(_ context.Context, args ...string) (string, error) {
 			switch args[0] {
 			case "stop":
@@ -1201,7 +1379,14 @@ sleep 5
 				case "53/udp":
 					return pc.LocalAddr().String(), nil
 				case "2055/tcp":
-					return metHostPort, nil
+					switch args[1] {
+					case "c-ns2":
+						return strings.TrimPrefix(metSrvs[1].URL, "http://"), nil
+					case "c-ns3":
+						return strings.TrimPrefix(metSrvs[2].URL, "http://"), nil
+					default:
+						return metHostPort, nil
+					}
 				}
 			}
 			return "ok", nil
@@ -1294,7 +1479,7 @@ func TestDNSMockForwardServFailAndHelpers(t *testing.T) {
 		t.Fatalf("want SERVFAIL with RA=true, got rcode=%v ra=%t err=%v", m.Header.RCode, m.Header.RecursionAvailable, err)
 	}
 
-	// forwardDNSQuery to a local UDP echo responder.
+	// forwardDNSQuery + handleWireQuery RD=1 RA=1 wire bit verification against a local UDP responder.
 	var lc net.ListenConfig
 	pc, err := lc.ListenPacket(t.Context(), "udp4", "127.0.0.1:0")
 	if err != nil {
@@ -1303,13 +1488,36 @@ func TestDNSMockForwardServFailAndHelpers(t *testing.T) {
 	defer func() { _ = pc.Close() }()
 	go func() {
 		buf := make([]byte, 1024)
-		if n, addr, rerr := pc.ReadFrom(buf); rerr == nil {
-			_, _ = pc.WriteTo(buf[:n], addr)
+		for {
+			n, addr, rerr := pc.ReadFrom(buf)
+			if rerr != nil {
+				return
+			}
+			var q dns.Message
+			if q.Unpack(buf[:n]) == nil {
+				var rb [512]byte
+				var b dns.Builder
+				// Respond with RA=false so handleWireQuery MUST set the wire RA=1 bit!
+				b.Reset(rb[:], dns.Header{ID: q.Header.ID, Response: true, Authoritative: true, RecursionDesired: q.Header.RecursionDesired, RecursionAvailable: false})
+				_ = b.AddQuestion(q.Question)
+				out, _ := b.Finish()
+				_, _ = pc.WriteTo(out, addr)
+			}
 		}
 	}()
 	got, err := forwardDNSQuery(t.Context(), pc.LocalAddr().String(), qwire)
-	if err != nil || !bytes.Equal(got, qwire) {
-		t.Fatalf("forwardDNSQuery mismatch: err=%v len=%d", err, len(got))
+	if err != nil || len(got) < 12 {
+		t.Fatalf("forwardDNSQuery failed: err=%v len=%d", err, len(got))
+	}
+	srv.mu.Lock()
+	srv.delegations["fwd.zctest."] = zoneDelegation{
+		Zone: "fwd.zctest.", NSNames: []string{"ns1.fwd.zctest."}, TargetIP: pc.LocalAddr().String(),
+	}
+	srv.mu.Unlock()
+	fwdWire := srv.handleWireQuery(t.Context(), qwire)
+	var fm dns.Message
+	if err := fm.Unpack(fwdWire); err != nil || !fm.Header.RecursionAvailable || fm.Header.RCode != dns.RCodeNoError {
+		t.Fatalf("RD=1 forwarded wire response missing RA=1: err=%v ra=%t rcode=%s", err, fm.Header.RecursionAvailable, fm.Header.RCode)
 	}
 
 	// Verify bad-config error handling in cmdRunMain & cmdRunRolling.

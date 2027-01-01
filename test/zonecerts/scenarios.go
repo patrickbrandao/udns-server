@@ -55,16 +55,18 @@ type suiteConfig struct {
 }
 
 type scenarioCtx struct {
-	cfg      suiteConfig
-	hc       *http.Client
-	plainHC  *http.Client
-	nodes    []*restClient
-	strict   *restClient
-	cookie   string
-	adminTok string
-	canaries map[string]string
-	dockerFn func(ctx context.Context, args ...string) (string, error)
-	out      io.Writer
+	cfg               suiteConfig
+	hc                *http.Client
+	plainHC           *http.Client
+	nodes             []*restClient
+	strict            *restClient
+	cookie            string
+	adminTok          string
+	strictTok         string
+	canaries          map[string]string
+	dockerFn          func(ctx context.Context, args ...string) (string, error)
+	postElectionGrace time.Duration
+	out               io.Writer
 }
 
 func defaultDockerCmd(ctx context.Context, args ...string) (string, error) {
@@ -330,12 +332,6 @@ func runAllMainScenarios(ctx context.Context, cfg suiteConfig, out io.Writer) er
 		return fmt.Errorf("scenario 2 (delegation-caa): %w", err)
 	}
 
-	// Scenario 3a: Cluster rendezvous hashing election, quorum (require_quorum=true), P2P v5 replication,
-	// and downloads on ANY node with ETag/304 + SHA256SUMS.
-	if err := s.runScenario3ClusterAndQuorum(ctx); err != nil {
-		return fmt.Errorf("scenario 3 (cluster-quorum): %w", err)
-	}
-
 	// Scenario 4: Manual upload (short & 1+ year), rotate_on_renew false vs true, atomic binding,
 	// PQC key vault + CSR + seed/expanded/both export, history & retention (90d/5y/30y).
 	if err := s.runScenario4ManualRotateVaultAndRetention(ctx); err != nil {
@@ -350,6 +346,13 @@ func runAllMainScenarios(ctx context.Context, cfg suiteConfig, out io.Writer) er
 	// Scenario 6: Real CLI `udns-server cert pull` (--once, 304, --reload-cmd, 0600/0644, SHA256SUMS, --watch).
 	if err := s.runScenario6CertPullCLI(ctx); err != nil {
 		return fmt.Errorf("scenario 6 (cert-pull-cli): %w", err)
+	}
+
+	// Scenario 3a: Cluster automatic periodic rendezvous hashing election (no POST /renew!),
+	// quorum (require_quorum=true), P2P v5 replication, and downloads on ANY node with ETag/304 + SHA256SUMS.
+	// Runs after Scenarios 1, 2, 4, 5, 6 so all 3 nodes keep running uninterrupted into their first 5m tick.
+	if err := s.runScenario3ClusterAndQuorum(ctx); err != nil {
+		return fmt.Errorf("scenario 3 (cluster-quorum): %w", err)
 	}
 
 	// Export audit logs, access logs, zone history, and /metrics for Scenario 7 zero-leak scan.
@@ -477,6 +480,7 @@ func (s *scenarioCtx) runScenario1ACMEFull(ctx context.Context) error {
 		if serr != nil {
 			return serr
 		}
+		s.strictTok = sTok
 		s.addCanary("strict_ari_tok", sTok)
 		if err := s.strict.createZone(ctx, sTok, ariZone, []string{"ns-strict." + ariZone + "."}, false); err != nil {
 			return err
@@ -513,13 +517,26 @@ func (s *scenarioCtx) runScenario1ACMEFull(ctx context.Context) error {
 			st, _ := s.getACMEStats(ctx)
 			return fmt.Errorf("ARI RFC 9773 check did not observe ari_calls>=1 and replaces>=1 after startup reconcile: stats=%+v", st)
 		}
-		// Wait for restarted strict node to finish booting HTTP API cleanly.
-		deadline = time.Now().Add(15 * time.Second)
+		// Wait for restarted strict node to finish booting HTTP API cleanly AND verify ARI promoted cert to v2+!
+		ariPromoted := false
+		var lastARIBody string
+		deadline = time.Now().Add(20 * time.Second)
 		for time.Now().Before(deadline) {
-			if c, _, _, gerr := s.strict.doReq(ctx, http.MethodGet, "/api/v1/zones/"+ariZone+"/certificate", "", sTok, nil, nil); gerr == nil && c == http.StatusOK {
-				break
+			if c, r, _, gerr := s.strict.doReq(ctx, http.MethodGet, "/api/v1/zones/"+ariZone+"/certificate", "", sTok, nil, nil); gerr == nil && c == http.StatusOK {
+				lastARIBody = string(r)
+				var ariCert struct {
+					Status         string `json:"status"`
+					CurrentVersion uint64 `json:"current_version"`
+				}
+				if json.Unmarshal(r, &ariCert) == nil && ariCert.Status == "active" && ariCert.CurrentVersion >= 2 {
+					ariPromoted = true
+					break
+				}
 			}
 			time.Sleep(150 * time.Millisecond)
+		}
+		if !ariPromoted {
+			return fmt.Errorf("ARI RFC 9773 auto-renewal on %s did not promote certificate to active current_version>=2: body=%s", ariZone, lastARIBody)
 		}
 	}
 
@@ -586,20 +603,39 @@ func (s *scenarioCtx) runScenario1ACMEFull(ctx context.Context) error {
 	if err != nil || parsedPQC.Algorithm != cert.AlgMLDSA65 {
 		return fmt.Errorf("PQC privkey.pem parse/alg mismatch: alg=%v err=%w", parsedPQC, err)
 	}
+	code, pqcCertRaw, _, err := s.nodes[0].doReq(ctx, http.MethodGet, "/api/v1/zones/"+pqcZone+"/certificate/files/cert.pem", "", s.adminTok, nil, nil)
+	if err != nil || code != http.StatusOK {
+		return fmt.Errorf("download PQC cert.pem: status=%d err=%w", code, err)
+	}
+	if err := assertCertMatchesPrivateKey(string(pqcCertRaw), string(pqcKeyRaw)); err != nil {
+		return fmt.Errorf("PQC cert.pem / privkey.pem PublicKeysMatch failed: %w", err)
+	}
+	// Verify _acme-challenge.pqc.zctest TXT records were completely cleaned up after issuance!
+	pqcVals, _, pqcDNSErr := queryTXTWireDO(ctx, s.cfg.Nodes[0].DNSAddr, "_acme-challenge."+pqcZone+".")
+	if pqcDNSErr == nil && len(pqcVals) > 0 {
+		return fmt.Errorf("post-issuance _acme-challenge.%s was not cleaned up: vals=%v", pqcZone, pqcVals)
+	}
+	if pqcDNSErr != nil && !strings.Contains(strings.ToUpper(pqcDNSErr.Error()), "NXDOMAIN") {
+		return fmt.Errorf("post-issuance _acme-challenge.%s unexpected DNS error: %w", pqcZone, pqcDNSErr)
+	}
 
 	stats, err := s.getACMEStats(ctx)
 	if err != nil {
 		return err
 	}
-	if stats.EABVerifiedCalls < 1 || stats.DNSSECVerified < 2 || stats.SimultaneousTXTPairs < 1 ||
+	acmePairCount := stats.SimultaneousTXTSetsByFQDN["_acme-challenge."+zone+"."]
+	pqcPairCount := stats.SimultaneousTXTSetsByFQDN["_acme-challenge."+pqcZone+"."]
+	if stats.EABVerifiedCalls < 1 || stats.DNSSECVerified < 2 || stats.SimultaneousTXTPairs < 2 ||
+		acmePairCount < 3 || pqcPairCount < 2 ||
 		!slices.Contains(stats.ProfilesSeen, "classic") || stats.ARICalls < 1 || len(stats.ReplacesSeen) < 1 ||
-		stats.KeyChangeCalls < 1 || stats.RevokeCalls < 1 || stats.PQCAccountCalls < 1 || stats.PQCLeafCertsIssued < 1 {
-		return fmt.Errorf("ACME mock stats missing required Scenario 1 proofs: %+v", stats)
+		stats.KeyChangeCalls < 1 || stats.RevokeCalls < 1 || !slices.Contains(stats.RevocationReasons, "1") ||
+		stats.PQCAccountCalls < 1 || stats.PQCLeafCertsIssued < 1 {
+		return fmt.Errorf("ACME mock stats missing required Scenario 1 proofs (acmePairCount=%d pqcPairCount=%d): %+v", acmePairCount, pqcPairCount, stats)
 	}
 
-	_, _ = fmt.Fprintf(s.out, "zonecerts [1/7 acme-full]: passed (DNSSEC RRSIG verified=%d, simultaneous 2-TXT pairs=%d, ext TXT preserved+cleaned, EAB=%d, profile=classic, ARI=%d replaces=%d, keyChange=%d, revoke=%d, PQC ML-DSA acct=%d leaf=%d, mail.%s active)\n",
-		stats.DNSSECVerified, stats.SimultaneousTXTPairs, stats.EABVerifiedCalls, stats.ARICalls, len(stats.ReplacesSeen),
-		stats.KeyChangeCalls, stats.RevokeCalls, stats.PQCAccountCalls, stats.PQCLeafCertsIssued, zone)
+	_, _ = fmt.Fprintf(s.out, "zonecerts [1/7 acme-full]: passed (DNSSEC RRSIG verified=%d, simultaneous 2-TXT pairs=%d [acme=%d TXTs, pqc=%d TXTs], ext TXT preserved+cleaned, pqc TXT cleaned+PublicKeysMatch, EAB=%d, profile=classic, ARI=%d replaces=%d v2+, keyChange=%d, revoke=%d reasons=%v, PQC ML-DSA acct=%d leaf=%d, mail.%s active)\n",
+		stats.DNSSECVerified, stats.SimultaneousTXTPairs, acmePairCount, pqcPairCount, stats.EABVerifiedCalls, stats.ARICalls, len(stats.ReplacesSeen),
+		stats.KeyChangeCalls, stats.RevokeCalls, stats.RevocationReasons, stats.PQCAccountCalls, stats.PQCLeafCertsIssued, zone)
 	return nil
 }
 
@@ -766,13 +802,136 @@ func (s *scenarioCtx) findElectedNodeIndex(ctx context.Context, zone, certID str
 	return 0, fmt.Errorf("could not map elected leader %s to configured nodes", leader)
 }
 
-// Scenario 3: 3-node P2P v5 cluster rendezvous election, quorum enforcement, replication to all 3 nodes,
+// Scenario 3: 3-node P2P v5 cluster automatic periodic rendezvous hashing election (NO POST /renew!),
+// quorum enforcement (409 cluster_quorum_not_met on 1/3, 200 on 2/3), replication to all 3 nodes,
 // and immediate download of all 5 files + SHA256SUMS + ETag/304 on ANY node (including non-elected).
 func (s *scenarioCtx) runScenario3ClusterAndQuorum(ctx context.Context) error {
 	const zone = "acme.zctest"
+	const electZone = "elect.zctest"
 	if err := s.waitNodesSynced(ctx, []int{0, 1, 2}, 2, 25*time.Second); err != nil {
 		return err
 	}
+
+	// 3a-1. Automatic periodic rendezvous hashing election proof WITHOUT calling POST .../renew (force=true):
+	// Create elect.zctest with auto_certificate: true (default_profile: acme-eab) and let the 3-node
+	// cluster's real periodic reconciliation tick elect the single rendezvous leader!
+	const issPrefix = `udns_zone_certificate_issuance_total{profile="acme-eab",result="success"}`
+	beforeIss := make([]float64, len(s.nodes))
+	for i := range s.nodes {
+		mText, merr := fetchMetricsText(ctx, s.plainHC, s.cfg.Nodes[i].MetricsURL)
+		if merr != nil {
+			return fmt.Errorf("read pre-election metrics on ns%d: %w", i+1, merr)
+		}
+		beforeIss[i] = parseMetricCounter(mText, issPrefix)
+	}
+	beforeStats, err := s.getACMEStats(ctx)
+	if err != nil {
+		return err
+	}
+	if beforeStats.OrdersByDomain[electZone] != 0 {
+		return fmt.Errorf("expected 0 pre-existing orders for %s, got %d", electZone, beforeStats.OrdersByDomain[electZone])
+	}
+	if err := s.nodes[0].createZone(ctx, s.adminTok, electZone, []string{"ns1." + electZone + ".", "ns2." + electZone + ".", "ns3." + electZone + "."}, true); err != nil {
+		return err
+	}
+	if err := s.waitNodesSynced(ctx, []int{0, 1, 2}, 2, 20*time.Second); err != nil {
+		return fmt.Errorf("sync %s across cluster before auto-election: %w", electZone, err)
+	}
+	autoElectedIdx, err := s.findElectedNodeIndex(ctx, electZone, "default")
+	if err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(s.out, "zonecerts [3a/7 cluster-quorum]: waiting for automatic periodic rendezvous issuance of %s (elected=ns%d, no POST /renew)...\n",
+		electZone, autoElectedIdx+1)
+
+	autoIssued := false
+	autoDeadline := time.Now().Add(6 * time.Minute)
+	for time.Now().Before(autoDeadline) {
+		c, raw, _, gerr := s.nodes[0].doReq(ctx, http.MethodGet, "/api/v1/zones/"+electZone+"/certificate", "", s.adminTok, nil, nil)
+		if gerr == nil && c == http.StatusOK {
+			var st struct {
+				Status         string `json:"status"`
+				CurrentVersion uint64 `json:"current_version"`
+			}
+			if json.Unmarshal(raw, &st) == nil && st.Status == "active" && st.CurrentVersion >= 1 {
+				autoIssued = true
+				break
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	if !autoIssued {
+		return fmt.Errorf("automatic periodic reconciliation did not issue %s within 6m (elected=ns%d)", electZone, autoElectedIdx+1)
+	}
+	// Wait for P2P replication + grace period so any slightly staggered peer tick also runs and proves 0 duplicate orders!
+	if err := s.waitNodesSynced(ctx, []int{0, 1, 2}, 2, 20*time.Second); err != nil {
+		return fmt.Errorf("sync %s after automatic issuance: %w", electZone, err)
+	}
+	grace := s.postElectionGrace
+	if grace <= 0 {
+		grace = 6 * time.Second
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(grace):
+	}
+	for i, cl := range s.nodes {
+		c, raw, _, gerr := cl.doReq(ctx, http.MethodGet, "/api/v1/zones/"+electZone+"/certificate", "", s.adminTok, nil, nil)
+		if gerr != nil || c != http.StatusOK {
+			return fmt.Errorf("ns%d GET %s certificate after auto-issuance: status=%d err=%w body=%s", i+1, electZone, c, gerr, raw)
+		}
+		var st struct {
+			Status         string `json:"status"`
+			CurrentVersion uint64 `json:"current_version"`
+		}
+		if json.Unmarshal(raw, &st) != nil || st.Status != "active" || st.CurrentVersion != 1 {
+			return fmt.Errorf("ns%d unexpected %s certificate state: %s", i+1, electZone, raw)
+		}
+	}
+	afterStats, err := s.getACMEStats(ctx)
+	if err != nil {
+		return err
+	}
+	if got := afterStats.OrdersByDomain[electZone]; got != 1 {
+		return fmt.Errorf("automatic rendezvous issuance for %s opened %d ACME orders, want exactly 1 (zero duplicates)", electZone, got)
+	}
+	if gotW := afterStats.OrdersByDomain["*."+electZone]; gotW != 1 {
+		return fmt.Errorf("automatic rendezvous issuance for *.%s opened %d ACME orders, want exactly 1", electZone, gotW)
+	}
+	for i := range s.nodes {
+		mText, merr := fetchMetricsText(ctx, s.plainHC, s.cfg.Nodes[i].MetricsURL)
+		if merr != nil {
+			return fmt.Errorf("read post-election metrics on ns%d: %w", i+1, merr)
+		}
+		delta := parseMetricCounter(mText, issPrefix) - beforeIss[i]
+		wantDelta := float64(0)
+		if i == autoElectedIdx {
+			wantDelta = 1
+		}
+		if delta != wantDelta {
+			return fmt.Errorf("rendezvous issuance mismatch on ns%d (elected=ns%d): issuance_total delta=%.0f, want %.0f", i+1, autoElectedIdx+1, delta, wantDelta)
+		}
+	}
+	autoNonElected := (autoElectedIdx + 1) % len(s.nodes)
+	if c, bunRaw, _, gerr := s.nodes[autoNonElected].doReq(ctx, http.MethodGet, "/api/v1/zones/"+electZone+"/certificate/bundle", "", s.adminTok, nil, nil); gerr != nil || c != http.StatusOK {
+		return fmt.Errorf("non-elected ns%d GET %s bundle: status=%d err=%w body=%s", autoNonElected+1, electZone, c, gerr, bunRaw)
+	} else {
+		var eb struct {
+			PrivateKey  string `json:"private_key"`
+			Certificate string `json:"certificate"`
+		}
+		_ = json.Unmarshal(bunRaw, &eb)
+		s.addCanary("elect_privkey", eb.PrivateKey)
+		if err := assertCertMatchesPrivateKey(eb.Certificate, eb.PrivateKey); err != nil {
+			return fmt.Errorf("non-elected ns%d %s cert/key mismatch: %w", autoNonElected+1, electZone, err)
+		}
+	}
+
 	electedIdx, err := s.findElectedNodeIndex(ctx, zone, "default")
 	if err != nil {
 		return err
@@ -838,10 +997,10 @@ func (s *scenarioCtx) runScenario3ClusterAndQuorum(ctx context.Context) error {
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
-	// Renew without quorum MUST fail!
+	// Renew without quorum MUST fail with 409 Conflict + cluster_quorum_not_met!
 	qCode, qRaw, _, qErr := s.nodes[0].doReq(ctx, http.MethodPost, "/api/v1/zones/"+zone+"/certificate/renew", "", s.adminTok, nil, nil)
-	if qErr != nil || qCode == http.StatusOK {
-		return fmt.Errorf("ns1 renewed without quorum (1/3): status=%d err=%w body=%s", qCode, qErr, qRaw)
+	if qErr != nil || qCode != http.StatusConflict || !strings.Contains(string(qRaw), "cluster_quorum_not_met") {
+		return fmt.Errorf("ns1 renew without quorum (1/3) want 409 cluster_quorum_not_met: status=%d err=%w body=%s", qCode, qErr, qRaw)
 	}
 	// Download on isolated ns1 MUST STILL succeed (D-0010)!
 	dCode, _, _, dErr := s.nodes[0].doReq(ctx, http.MethodGet, "/api/v1/zones/"+zone+"/certificate/bundle", "", s.adminTok, nil, nil)
@@ -877,8 +1036,8 @@ func (s *scenarioCtx) runScenario3ClusterAndQuorum(ctx context.Context) error {
 		return fmt.Errorf("wait 3-node cluster recovery: %w", err)
 	}
 
-	_, _ = fmt.Fprintf(s.out, "zonecerts [3a/7 cluster-quorum]: passed (rendezvous elected=ns%d, P2P v5 bundle+privkey replicated to all 3 nodes, non-elected ns%d ETag/304 + 5-file SHA256SUMS verified, 1/3 no-quorum refused renew=%d while downloads stayed 200, 2/3 quorum restored renew=200)\n",
-		electedIdx+1, nonElectedIdx+1, qCode)
+	_, _ = fmt.Fprintf(s.out, "zonecerts [3a/7 cluster-quorum]: passed (auto-reconcile %s elected=ns%d with exactly 1 ACME order & 0 duplicates across peers, acme.zctest elected=ns%d, P2P v5 bundle+privkey replicated to all 3 nodes, non-elected ns%d ETag/304 + 5-file SHA256SUMS verified, 1/3 no-quorum refused %d cluster_quorum_not_met while downloads stayed 200, 2/3 quorum restored renew=200)\n",
+		electZone, autoElectedIdx+1, electedIdx+1, nonElectedIdx+1, qCode)
 	return nil
 }
 
@@ -1058,11 +1217,13 @@ func (s *scenarioCtx) runScenario4ManualRotateVaultAndRetention(ctx context.Cont
 			if _, verr := cert.VerifyAsymmetricCSR([]byte(cr.CSRPEM)); verr != nil {
 				return fmt.Errorf("vault CSR %s (%s) verification failed: %w", va.id, va.alg, verr)
 			}
-		} else if csrErr != nil || csrCode == http.StatusOK {
-			return fmt.Errorf("non-signing key %s (%s) should refuse CSR, got status=%d", va.id, va.alg, csrCode)
+		} else if csrErr != nil || csrCode != http.StatusUnprocessableEntity {
+			return fmt.Errorf("non-signing key %s (%s) should refuse CSR with 422, got status=%d err=%w body=%s", va.id, va.alg, csrCode, csrErr, csrRaw)
 		}
 	}
 	// Export ml-dsa-65 in all 3 RFC 9881 PKCS#8 encodings: seed, expanded, both!
+	pqcDERByFmt := make(map[string][]byte, 3)
+	pqcPEMByFmt := make(map[string]string, 3)
 	for _, fmtName := range []string{"seed", "expanded", "both"} {
 		c, r, _, e := s.nodes[0].doReq(ctx, http.MethodGet, "/api/v1/zones/"+manualZone+"/keys/k-mldsa65/versions/1/private?pqc_format="+fmtName, "", s.adminTok, nil, nil)
 		if e != nil || c != http.StatusOK {
@@ -1073,9 +1234,23 @@ func (s *scenarioCtx) runScenario4ManualRotateVaultAndRetention(ctx context.Cont
 		}
 		_ = json.Unmarshal(r, &pv)
 		s.addCanary("mldsa65_"+fmtName, pv.PrivateKeyPEM)
+		blk, _ := pem.Decode([]byte(pv.PrivateKeyPEM))
+		if blk == nil || len(blk.Bytes) == 0 {
+			return fmt.Errorf("exported ml-dsa-65 (%s) returned invalid PEM", fmtName)
+		}
 		if pk, perr := cert.ParseAsymmetricPrivateKey([]byte(pv.PrivateKeyPEM), nil); perr != nil || pk.Algorithm != cert.AlgMLDSA65 {
 			return fmt.Errorf("parse exported ml-dsa-65 (%s) failed: err=%w", fmtName, perr)
 		}
+		pqcDERByFmt[fmtName] = blk.Bytes
+		pqcPEMByFmt[fmtName] = pv.PrivateKeyPEM
+	}
+	seedDER, expDER, bothDER := pqcDERByFmt["seed"], pqcDERByFmt["expanded"], pqcDERByFmt["both"]
+	if bytes.Equal(seedDER, expDER) || bytes.Equal(seedDER, bothDER) || bytes.Equal(expDER, bothDER) ||
+		pqcPEMByFmt["seed"] == pqcPEMByFmt["expanded"] || pqcPEMByFmt["seed"] == pqcPEMByFmt["both"] || pqcPEMByFmt["expanded"] == pqcPEMByFmt["both"] {
+		return fmt.Errorf("ml-dsa-65 pqc_format=seed|expanded|both returned non-distinct encodings (lens: seed=%d expanded=%d both=%d)", len(seedDER), len(expDER), len(bothDER))
+	}
+	if len(seedDER) < 40 || len(seedDER) >= 128 || len(expDER) <= 4000 || len(bothDER) <= len(expDER)+30 || len(seedDER) >= len(expDER) || len(expDER) >= len(bothDER) {
+		return fmt.Errorf("ml-dsa-65 RFC 9881 DER sizes out of expected bounds: seed=%dB expanded=%dB both=%dB", len(seedDER), len(expDER), len(bothDER))
 	}
 
 	// 4d. Retention proof (90d / 5y / 30y) with simulated clock + absolute protection of official version & referenced keys!
@@ -1276,6 +1451,7 @@ func (s *scenarioCtx) runScenario5MultiTenantAndPolicies(ctx context.Context) er
 		"role": "editor",
 		"record_rules": []map[string]any{
 			{"pattern": "mail." + zone, "types": []string{"A", "AAAA", "TXT"}},
+			{"pattern": "smtp." + zone, "types": []string{"A", "AAAA", "TXT"}},
 		},
 	})
 	if err != nil || (code != http.StatusOK && code != http.StatusCreated) {
@@ -1289,9 +1465,23 @@ func (s *scenarioCtx) runScenario5MultiTenantAndPolicies(ctx context.Context) er
 	}
 	s.addCanary("rr_tok", rrTok)
 
-	// Allowed: download & renew mail.acme.zctest!
+	// Allowed: download & REST renew mail.acme.zctest, plus REST create & renew smtp.acme.zctest!
 	if c, r, _, e := s.nodes[0].doReq(ctx, http.MethodGet, "/api/v1/zones/"+zone+"/certificates/mail."+zone+"/bundle", "", rrTok, nil, nil); e != nil || c != http.StatusOK {
 		return fmt.Errorf("record_rules editor download mail.%s failed: status=%d err=%w body=%s", zone, c, e, r)
+	}
+	if c, r, _, e := s.nodes[0].doReq(ctx, http.MethodPost, "/api/v1/zones/"+zone+"/certificates/mail."+zone+"/renew", "", rrTok, nil, nil); e != nil || c != http.StatusOK || !strings.Contains(string(r), `"active"`) {
+		return fmt.Errorf("record_rules editor renew mail.%s failed: status=%d err=%w body=%s", zone, c, e, r)
+	}
+	if err := s.nodes[0].putRRset(ctx, rrTok, zone, "smtp", "A", 300, []string{"198.51.100.51"}, nil); err != nil {
+		return fmt.Errorf("record_rules editor PUT smtp.%s A: %w", zone, err)
+	}
+	if c, r, _, e := s.nodes[0].doReq(ctx, http.MethodPost, "/api/v1/zones/"+zone+"/certificates", "", rrTok, nil, map[string]any{
+		"record_name": "smtp." + zone, "enabled": true, "profile": "acme-eab",
+	}); e != nil || c != http.StatusCreated {
+		return fmt.Errorf("record_rules editor REST create smtp.%s cert failed: status=%d err=%w body=%s", zone, c, e, r)
+	}
+	if c, r, _, e := s.nodes[0].doReq(ctx, http.MethodPost, "/api/v1/zones/"+zone+"/certificates/smtp."+zone+"/renew", "", rrTok, nil, nil); e != nil || c != http.StatusOK || !strings.Contains(string(r), `"active"`) {
+		return fmt.Errorf("record_rules editor REST renew smtp.%s cert failed: status=%d err=%w body=%s", zone, c, e, r)
 	}
 	// Refused: download wildcard default or create other.acme.zctest!
 	if c, r, _, e := s.nodes[0].doReq(ctx, http.MethodGet, "/api/v1/zones/"+zone+"/certificate/bundle", "", rrTok, nil, nil); e != nil || (c != http.StatusForbidden && c != http.StatusNotFound) {
@@ -1374,9 +1564,22 @@ func (s *scenarioCtx) runScenario5MultiTenantAndPolicies(ctx context.Context) er
 	}
 
 	//  - Default simple controls on ns1: web session downloads privkey.pem WITHOUT reauth and WITHOUT passphrase,
-	//    regular admin token downloads WITHOUT download_zone_certificates, and MCP allows download_zone_certificate_bundle!
+	//    regular admin token downloads WITHOUT download_zone_certificates, manages TSIG WITHOUT manage_keys
+	//    (keys.require_special_token_capability=false), and MCP allows download_zone_certificate_bundle!
 	if c, rawP, _, e := s.nodes[0].doReq(ctx, http.MethodGet, "/api/v1/zones/"+zone+"/certificate/files/privkey.pem", s.cookie, "", nil, nil); e != nil || c != http.StatusOK || !strings.Contains(string(rawP), "BEGIN PRIVATE KEY") {
 		return fmt.Errorf("ns1 default web download without reauth/passphrase failed: status=%d err=%w", c, e)
+	}
+	if c, tRaw, _, e := s.nodes[0].doReq(ctx, http.MethodPost, "/api/v1/zones/"+zone+"/tsig-keys", "", s.adminTok, nil, map[string]any{
+		"name": "zc-relaxed-cap", "algorithm": "hmac-sha256", "acme_only": false, "acme_name": nil, "expires_at": nil,
+	}); e != nil || c != http.StatusCreated {
+		return fmt.Errorf("ns1 keys.require_special_token_capability=false TSIG create without manage_keys failed: status=%d err=%w body=%s", c, e, tRaw)
+	} else {
+		var tr struct {
+			Secret string `json:"secret"`
+		}
+		if json.Unmarshal(tRaw, &tr) == nil && tr.Secret != "" {
+			s.addCanary("ns1_tsig_secret", tr.Secret)
+		}
 	}
 	if c, _, mcpRaw, e := s.nodes[0].mcpCall(ctx, s.adminTok, "tools/call", map[string]any{
 		"name": "download_zone_certificate_bundle", "arguments": map[string]any{"zone": zone},
@@ -1405,8 +1608,18 @@ func (s *scenarioCtx) runScenario5MultiTenantAndPolicies(ctx context.Context) er
 		if err != nil {
 			return err
 		}
+		sAdminManageKeys, err := s.strict.createToken(ctx, sCookie, map[string]any{
+			"name": "strict-admin-mkeys", "role": "administrator", "zones": nil, "manage_keys": true, "acme_only": false, "acme_name": nil, "expires_at": nil,
+		})
+		if err != nil {
+			return err
+		}
+		if s.strictTok == "" {
+			s.strictTok = sAdminNoCap
+		}
 		s.addCanary("strict_tok_nocap", sAdminNoCap)
 		s.addCanary("strict_tok_cap", sAdminWithCap)
+		s.addCanary("strict_tok_mkeys", sAdminManageKeys)
 
 		if err := s.strict.createZone(ctx, sAdminNoCap, sZone, []string{"ns-strict." + sZone + "."}, false); err != nil {
 			return err
@@ -1461,7 +1674,26 @@ func (s *scenarioCtx) runScenario5MultiTenantAndPolicies(ctx context.Context) er
 			return fmt.Errorf("ns-strict admin token WITH download_zone_certificates failed: status=%d err=%w", c, e)
 		}
 
-		// Control 4: mcp.zone_certificates_private_key=false -> download_zone_certificate_bundle hidden & forbidden!
+		// Control 4: keys.require_special_token_capability=true -> admin token WITHOUT manage_keys gets 403 on TSIG create, WITH manage_keys gets 201!
+		if c, r, _, e := s.strict.doReq(ctx, http.MethodPost, "/api/v1/zones/"+sZone+"/tsig-keys", "", sAdminNoCap, nil, map[string]any{
+			"name": "zc-strict-denied", "algorithm": "hmac-sha256", "acme_only": false, "acme_name": nil, "expires_at": nil,
+		}); e != nil || c != http.StatusForbidden {
+			return fmt.Errorf("ns-strict keys.require_special_token_capability=true without manage_keys want 403: status=%d err=%w body=%s", c, e, r)
+		}
+		if c, tRaw, _, e := s.strict.doReq(ctx, http.MethodPost, "/api/v1/zones/"+sZone+"/tsig-keys", "", sAdminManageKeys, nil, map[string]any{
+			"name": "zc-strict-allowed", "algorithm": "hmac-sha256", "acme_only": false, "acme_name": nil, "expires_at": nil,
+		}); e != nil || c != http.StatusCreated {
+			return fmt.Errorf("ns-strict keys.require_special_token_capability=true WITH manage_keys want 201: status=%d err=%w body=%s", c, e, tRaw)
+		} else {
+			var tr struct {
+				Secret string `json:"secret"`
+			}
+			if json.Unmarshal(tRaw, &tr) == nil && tr.Secret != "" {
+				s.addCanary("strict_tsig_secret", tr.Secret)
+			}
+		}
+
+		// Control 5: mcp.zone_certificates_private_key=false -> download_zone_certificate_bundle hidden & forbidden!
 		if c, _, listRaw, e := s.strict.mcpCall(ctx, sAdminWithCap, "tools/list", map[string]any{}); e != nil || c != http.StatusOK || strings.Contains(listRaw, "download_zone_certificate_bundle") {
 			return fmt.Errorf("ns-strict MCP tools/list leaked download_zone_certificate_bundle: status=%d err=%w", c, e)
 		}
@@ -1472,7 +1704,7 @@ func (s *scenarioCtx) runScenario5MultiTenantAndPolicies(ctx context.Context) er
 		}
 	}
 
-	_, _ = fmt.Fprintln(s.out, "zonecerts [5/7 multitenant-policies]: passed (record_rules mail self-service vs *.zone 403, no-@default 403 view_access_denied, viewer download_zone_certificates+certificates allowlist, acme_only 403, and BOTH default & strict modes of all 4 keys.*/mcp.* controls)")
+	_, _ = fmt.Fprintln(s.out, "zonecerts [5/7 multitenant-policies]: passed (record_rules mail+smtp REST create/renew/download vs *.zone 403, no-@default 403 view_access_denied, viewer download_zone_certificates+certificates allowlist, acme_only 403, and BOTH relaxed & strict modes of all 5 keys.*/mcp.* controls)")
 	return nil
 }
 
@@ -1613,40 +1845,66 @@ func (s *scenarioCtx) exportArtifactsForLeakScan(ctx context.Context) error {
 			{fmt.Sprintf("access-ns%d.json", i+1), "/api/v1/access-log?limit=1000"},
 			{fmt.Sprintf("history-acme-ns%d.json", i+1), "/api/v1/zones/acme.zctest/history?limit=1000"},
 			{fmt.Sprintf("history-rot-ns%d.json", i+1), "/api/v1/zones/rot.zctest/history?limit=1000"},
+			{fmt.Sprintf("history-manual-ns%d.json", i+1), "/api/v1/zones/manual.zctest/history?limit=1000"},
+			{fmt.Sprintf("history-pqc-ns%d.json", i+1), "/api/v1/zones/pqc.zctest/history?limit=1000"},
+			{fmt.Sprintf("history-elect-ns%d.json", i+1), "/api/v1/zones/elect.zctest/history?limit=1000"},
 		} {
-			_, raw, _, err := cl.doReq(ctx, http.MethodGet, ep.path, "", s.adminTok, nil, nil)
-			if err != nil {
-				return err
+			code, raw, _, err := cl.doReq(ctx, http.MethodGet, ep.path, "", s.adminTok, nil, nil)
+			if err != nil || code != http.StatusOK {
+				return fmt.Errorf("ns%d export %s: status=%d err=%w body=%s", i+1, ep.path, code, err, raw)
 			}
 			if err := writeFile(ep.file, raw); err != nil {
 				return err
 			}
 		}
-		if mText, err := fetchMetricsText(ctx, s.plainHC, s.cfg.Nodes[i].MetricsURL); err == nil {
-			if err := writeFile(fmt.Sprintf("metrics-ns%d.txt", i+1), []byte(mText)); err != nil {
-				return err
-			}
-			// Verify F23 Prometheus metrics are exposed on ns1!
-			if i == 0 {
-				for _, wantMetric := range []string{
-					"udns_zone_certificates_total",
-					"udns_zone_certificate_expiry_seconds",
-					"udns_zone_certificate_issuance_total",
-					"udns_zone_certificate_delegation_checks_total",
-					"udns_zone_certificate_downloads_total",
-				} {
-					if !strings.Contains(mText, wantMetric) {
-						return fmt.Errorf("ns1 /metrics missing F23 metric %q", wantMetric)
-					}
+		mText, err := fetchMetricsText(ctx, s.plainHC, s.cfg.Nodes[i].MetricsURL)
+		if err != nil {
+			return fmt.Errorf("ns%d fetch /metrics: %w", i+1, err)
+		}
+		if err := writeFile(fmt.Sprintf("metrics-ns%d.txt", i+1), []byte(mText)); err != nil {
+			return err
+		}
+		// Verify F23 Prometheus metrics are exposed on ns1!
+		if i == 0 {
+			for _, wantMetric := range []string{
+				"udns_zone_certificates_total",
+				"udns_zone_certificate_expiry_seconds",
+				"udns_zone_certificate_issuance_total",
+				"udns_zone_certificate_delegation_checks_total",
+				"udns_zone_certificate_downloads_total",
+			} {
+				if !strings.Contains(mText, wantMetric) {
+					return fmt.Errorf("ns1 /metrics missing F23 metric %q", wantMetric)
 				}
 			}
 		}
 	}
-	if s.cfg.StrictNode.MetricsURL != "" {
-		if mText, err := fetchMetricsText(ctx, s.plainHC, s.cfg.StrictNode.MetricsURL); err == nil {
-			if err := writeFile("metrics-strict.txt", []byte(mText)); err != nil {
+	if s.strict != nil {
+		if s.strictTok == "" {
+			return errors.New("ns-strict token unavailable for leak-scan artifact export")
+		}
+		for _, ep := range []struct {
+			file, path string
+		}{
+			{"audit-strict.json", "/api/v1/audit?limit=1000"},
+			{"access-strict.json", "/api/v1/access-log?limit=1000"},
+			{"history-ari-strict.json", "/api/v1/zones/ari.zctest/history?limit=1000"},
+			{"history-strict-strict.json", "/api/v1/zones/strict.zctest/history?limit=1000"},
+		} {
+			code, raw, _, err := s.strict.doReq(ctx, http.MethodGet, ep.path, "", s.strictTok, nil, nil)
+			if err != nil || code != http.StatusOK {
+				return fmt.Errorf("strict export %s: status=%d err=%w body=%s", ep.path, code, err, raw)
+			}
+			if err := writeFile(ep.file, raw); err != nil {
 				return err
 			}
+		}
+		mText, err := fetchMetricsText(ctx, s.plainHC, s.cfg.StrictNode.MetricsURL)
+		if err != nil {
+			return fmt.Errorf("strict fetch /metrics: %w", err)
+		}
+		if err := writeFile("metrics-strict.txt", []byte(mText)); err != nil {
+			return err
 		}
 	}
 	return nil
