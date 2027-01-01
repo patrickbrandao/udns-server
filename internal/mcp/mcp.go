@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -726,7 +727,38 @@ func keyFailureResult(code string) string {
 	}
 }
 
-func toolKeyAuditMeta(toolName string) (category, action, target, opLabel string, ok bool) {
+func mcpArgsAuditFields(args jsontext.Value) (zone, certID, keyID, profile string, includePrivate bool) {
+	if len(args) == 0 {
+		return "", "", "", "", false
+	}
+	var raw struct {
+		Zone           string `json:"zone"`
+		CertID         string `json:"cert_id"`
+		KeyID          string `json:"key_id"`
+		Profile        string `json:"profile"`
+		IncludePrivate bool   `json:"include_private"`
+	}
+	if err := json.Unmarshal(args, &raw); err != nil {
+		return "", "", "", "", false
+	}
+	if raw.Zone != "" {
+		if z, err := dns.ParseName(strings.TrimSpace(raw.Zone)); err == nil && !z.IsRoot() {
+			zone = nameText(z.Lower())
+		}
+	}
+	if cid := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw.CertID), ".")); store.ValidZoneCertID(cid) {
+		certID = cid
+	}
+	if kid := strings.ToLower(strings.TrimSpace(raw.KeyID)); store.ValidManagedKeyID(kid) {
+		keyID = kid
+	}
+	if prof := strings.ToLower(strings.TrimSpace(raw.Profile)); store.ValidZoneCertProfileName(prof) {
+		profile = prof
+	}
+	return zone, certID, keyID, profile, raw.IncludePrivate
+}
+
+func toolKeyAuditMeta(toolName string, includePrivate bool) (category, action, target, opLabel string, ok bool) {
 	switch toolName {
 	case "manage_dnssec":
 		return "dnssec", "dnssec.manage", "", "DNSSEC operation", true
@@ -760,22 +792,45 @@ func toolKeyAuditMeta(toolName string) (category, action, target, opLabel string
 		return "system", "system.generate_secret", "operational-secret", "Operational secret generation", true
 	case "rotate_master_key":
 		return "system", "system.rotate_master_key", "master.key", "Master key rotation", true
+	case "download_zone_certificate_bundle":
+		return "zone_cert", "zone_cert.download_bundle", "", "Zone certificate bundle download", true
+	case "get_zone_certificate_version":
+		if includePrivate {
+			return "zone_cert", "zone_cert.download_history_private", "", "Historical zone certificate private key download", true
+		}
+		return "", "", "", "", false
+	case "revoke_zone_certificate":
+		return "zone_cert", "zone_cert.revoke", "", "Zone certificate revocation", true
+	case "delete_zone_certificate":
+		return "zone_cert", "zone_cert.delete", "", "Zone certificate deletion", true
+	case "upload_zone_certificate":
+		return "zone_cert", "zone_cert.upload", "", "Zone certificate upload", true
+	case "roll_zone_acme_account_key":
+		return "zone_cert", "zone_cert.roll_account_key", "zone-acme", "Zone ACME account key roll", true
+	case "create_managed_key":
+		return "managed_key", "managed_key.create", "", "Managed key creation", true
+	case "import_managed_key":
+		return "managed_key", "managed_key.import", "", "Managed key import", true
+	case "rotate_managed_key":
+		return "managed_key", "managed_key.rotate", "", "Managed key rotation", true
+	case "get_managed_key_private":
+		return "managed_key", "managed_key.download_private", "", "Managed private key download", true
+	case "delete_managed_key":
+		return "managed_key", "managed_key.delete", "", "Managed key deletion", true
 	default:
 		return "", "", "", "", false
 	}
 }
 
 // auditKeyFailure records a TypeSecurity warning and persistent audit_log entry whenever an
-// authenticated MCP private-key lifecycle or export tool call is refused or fails (specs/020 §6.4).
+// authenticated MCP private-key lifecycle or export tool call is refused or fails (specs/020 §6.4, specs/025).
 // It inspects only validated tool/problem metadata and never logs secret material or passphrases.
-func (s *Server) auditKeyFailure(r *request, spec toolSpec, p *problem) {
+func (s *Server) auditKeyFailure(r *request, spec toolSpec, args jsontext.Value, p *problem) {
 	if r == nil || r.caller == nil || r.keyAudited || p == nil {
 		return
 	}
-	if spec.keyPolicy != keyPolicyLifecycle && spec.keyPolicy != keyPolicyExport {
-		return
-	}
-	category, action, target, opLabel, ok := toolKeyAuditMeta(spec.def.Name)
+	argZone, argCertID, argKeyID, argProfile, argIncludePrivate := mcpArgsAuditFields(args)
+	category, action, target, opLabel, ok := toolKeyAuditMeta(spec.def.Name, argIncludePrivate)
 	if !ok {
 		return
 	}
@@ -784,6 +839,32 @@ func (s *Server) auditKeyFailure(r *request, spec toolSpec, p *problem) {
 	}
 	if r.keyTarget != "" {
 		target = r.keyTarget
+	} else {
+		switch category {
+		case "zone_cert":
+			if spec.def.Name == "roll_zone_acme_account_key" {
+				if argProfile != "" {
+					target = argProfile
+				}
+			} else if argZone != "" {
+				cid := argCertID
+				if cid == "" {
+					cid = store.DefaultZoneCertID
+				}
+				target = argZone + "/" + cid
+			}
+		case "managed_key":
+			switch {
+			case argZone != "" && argKeyID != "":
+				target = argZone + "/" + argKeyID
+			case argZone != "":
+				target = argZone
+			case argKeyID != "":
+				target = "global/" + argKeyID
+			default:
+				target = "global"
+			}
+		}
 	}
 	result := keyFailureResult(p.code)
 	msg := opLabel + " failed"
@@ -793,12 +874,35 @@ func (s *Server) auditKeyFailure(r *request, spec toolSpec, p *problem) {
 
 	fields := make([]ulog.Field, 0, 5)
 	details := make([]string, 0, 5)
-	if (category == "dnssec" || category == "tsig") && target != "" {
-		fields = append(fields, ulog.String("zone", target))
+	switch category {
+	case "dnssec", "tsig":
+		if target != "" {
+			fields = append(fields, ulog.String("zone", target))
+		}
+	case "zone_cert", "managed_key":
+		if argZone != "" {
+			fields = append(fields, ulog.String("zone", argZone))
+		}
 	}
-	if r.keyID != "" {
-		fields = append(fields, ulog.String("id", r.keyID))
-		details = append(details, "id="+r.keyID)
+	keyID := r.keyID
+	if keyID == "" {
+		switch category {
+		case "zone_cert":
+			switch {
+			case spec.def.Name == "roll_zone_acme_account_key":
+				keyID = argProfile
+			case argCertID != "":
+				keyID = argCertID
+			case argZone != "":
+				keyID = store.DefaultZoneCertID
+			}
+		case "managed_key":
+			keyID = argKeyID
+		}
+	}
+	if keyID != "" {
+		fields = append(fields, ulog.String("id", keyID))
+		details = append(details, "id="+keyID)
 	}
 	if r.keyMode != "" {
 		fields = append(fields, ulog.String("mode", r.keyMode))

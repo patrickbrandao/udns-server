@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -367,6 +368,13 @@ func runCertPull(sys *system, args []string) int {
 		code, _ := fs.fail(sys, programName+" cert pull: --out is required\n")
 		return code
 	}
+	if parsedURL.Scheme == "http" && !isLoopbackHost(parsedURL.Hostname()) {
+		printf(sys.stderr, "%s cert pull: warning: using unencrypted http:// for non-loopback host %q; bearer token and private key will be transmitted in plaintext\n", programName, parsedURL.Hostname())
+	}
+	if !*watchFlag && !*onceFlag {
+		code, _ := fs.fail(sys, programName+" cert pull: cannot set both --once=false and --watch=false\n")
+		return code
+	}
 	if *watchFlag && *intervalFlag <= 0 {
 		code, _ := fs.fail(sys, programName+" cert pull: --interval must be positive\n")
 		return code
@@ -433,6 +441,39 @@ func emitCertPullOutput(sys *system, asJSON bool, res certPullResult) {
 		res.Zone, res.CertID, res.Version, res.KeyAlgorithm, res.OutDir, res.ReloadRan)
 }
 
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSpace(strings.ToLower(host))
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(h)
+	return err == nil && addr.IsLoopback()
+}
+
+func normalizedOrigin(u *url.URL) (scheme, host, port string) {
+	scheme = strings.ToLower(u.Scheme)
+	host = strings.ToLower(u.Hostname())
+	port = u.Port()
+	if port == "" {
+		switch scheme {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		}
+	}
+	return scheme, host, port
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	as, ah, ap := normalizedOrigin(a)
+	bs, bh, bp := normalizedOrigin(b)
+	return as == bs && ah == bh && ap == bp
+}
+
 func buildCertPullHTTPClient(caFile string) (*http.Client, error) {
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
 	if strings.TrimSpace(caFile) != "" {
@@ -450,6 +491,20 @@ func buildCertPullHTTPClient(caFile string) (*http.Client, error) {
 		Timeout: certPullHTTPTimeout,
 		Transport: &http.Transport{
 			TLSClientConfig: tlsCfg,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			for _, prev := range via {
+				if strings.EqualFold(prev.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+					return errors.New("refusing redirect downgrade from https to http")
+				}
+			}
+			if len(via) > 0 && !sameOrigin(via[0].URL, req.URL) {
+				req.Header.Del("Authorization")
+			}
+			return nil
 		},
 	}, nil
 }
@@ -683,6 +738,10 @@ func writeFileAtomic(dest string, data []byte, mode os.FileMode) error {
 	}
 	if err := os.Rename(tmpName, dest); err != nil {
 		return err
+	}
+	if df, derr := os.Open(dir); derr == nil { //nolint:gosec // G304: directory of caller's --out file
+		_ = df.Sync()
+		_ = df.Close()
 	}
 	success = true
 	return nil

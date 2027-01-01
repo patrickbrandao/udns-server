@@ -177,6 +177,31 @@ func (c *Caller) CanExportPrivateKeys020(ctx context.Context) error {
 	return c.manager.CanExportPrivateKeys020(ctx, c)
 }
 
+// CanReadCertificateScope reports whether the caller's token Certificates allowlist permits
+// accessing the certificate identified by (certID, recordFQDN). Always returns true for web
+// sessions, local operator, and tokens without a Scope.Certificates allowlist (specs/025 §8.B).
+func (m *Manager) CanReadCertificateScope(ctx context.Context, c *Caller, certID string, recordFQDN dns.Name) (bool, error) {
+	if c == nil || c.manager != m {
+		return false, ErrUnauthenticated
+	}
+	g, err := c.grant(ctx)
+	if err != nil {
+		return false, err
+	}
+	if g.session || g.operator || len(g.scope.Certificates) == 0 {
+		return true, nil
+	}
+	return scopeAllowsRecordCert(g.scope, certID, recordFQDN), nil
+}
+
+// CanReadCertificateScope delegates to Manager.CanReadCertificateScope.
+func (c *Caller) CanReadCertificateScope(ctx context.Context, certID string, recordFQDN dns.Name) (bool, error) {
+	if c == nil || c.manager == nil {
+		return false, ErrUnauthenticated
+	}
+	return c.manager.CanReadCertificateScope(ctx, c, certID, recordFQDN)
+}
+
 // CanManageZoneCertificate checks whether c may configure, renew, revoke, upload, or delete
 // the zone-wide certificate (and zone certificate settings) of zone (specs/025 §8.B).
 func (m *Manager) CanManageZoneCertificate(ctx context.Context, c *Caller, zone dns.Name) error {

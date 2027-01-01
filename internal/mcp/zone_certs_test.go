@@ -612,3 +612,359 @@ func TestF23MCPZoneCertificatesManagedKeysAndPolicy(t *testing.T) {
 		}
 	}
 }
+
+func signMCPCertWithKeyPEM(t *testing.T, keyPEM string, sans []string) string {
+	t.Helper()
+	blk, _ := pem.Decode([]byte(keyPEM))
+	if blk == nil {
+		t.Fatalf("decode key PEM")
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(blk.Bytes)
+	if err != nil {
+		t.Fatalf("ParsePKCS8PrivateKey: %v", err)
+	}
+	ecKey, ok := parsed.(*ecdsa.PrivateKey)
+	if !ok {
+		t.Fatalf("expected *ecdsa.PrivateKey, got %T", parsed)
+	}
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(7777),
+		Subject:               pkix.Name{CommonName: sans[0]},
+		DNSNames:              sans,
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(30 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &ecKey.PublicKey, ecKey)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+}
+
+func TestTask168MCPReviewFixes(t *testing.T) {
+	x := newTester(t)
+	attachMCPZoneCertCoordinator(t, x)
+	x.addZone("example.com")
+
+	adminTok, _, _ := x.createToken("admin", auth.NewToken{
+		Name: "mcp-admin-168",
+		Scope: auth.Scope{
+			Role:                     auth.Administrator,
+			AllZones:                 true,
+			DownloadZoneCertificates: true,
+		},
+	})
+	plainAdminTok, _, _ := x.createToken("admin", auth.NewToken{
+		Name:  "mcp-plain-admin-168",
+		Scope: auth.Scope{Role: auth.Administrator, AllZones: true},
+	})
+
+	// Configure default cert (creates default key), renew (registers ACME account), create global & unowned keys.
+	if res := x.callTool(adminTok, "configure_zone_certificate", map[string]any{
+		"zone": "example.com", "enabled": true, "dns01_enabled": true, "key_algorithm": "ecdsa-p256",
+	}); res.isError {
+		t.Fatalf("configure_zone_certificate: %s", res.text)
+	}
+	if res := x.callTool(adminTok, "renew_zone_certificate", map[string]any{"zone": "example.com"}); res.isError {
+		t.Fatalf("renew_zone_certificate: %s", res.text)
+	}
+	if res := x.callTool(adminTok, "create_managed_key", map[string]any{
+		"key_id": "global-mcp-168", "algorithm": "ecdsa-p256",
+	}); res.isError {
+		t.Fatalf("create global key: %s", res.text)
+	}
+	if res := x.callTool(adminTok, "create_managed_key", map[string]any{
+		"zone": "example.com", "key_id": "unowned-mcp-168", "algorithm": "ecdsa-p256",
+	}); res.isError {
+		t.Fatalf("create unowned key: %s", res.text)
+	}
+
+	var defKeyOut, globKeyOut struct {
+		PrivateKeyPEM string `json:"private_key_pem"`
+	}
+	defPrivRes := x.callTool(adminTok, "get_managed_key_private", map[string]any{"zone": "example.com", "key_id": "default"})
+	if defPrivRes.isError || json.Unmarshal([]byte(defPrivRes.text), &defKeyOut) != nil {
+		t.Fatalf("get default key private: %s", defPrivRes.text)
+	}
+	globPrivRes := x.callTool(adminTok, "get_managed_key_private", map[string]any{"key_id": "global-mcp-168"})
+	if globPrivRes.isError || json.Unmarshal([]byte(globPrivRes.text), &globKeyOut) != nil {
+		t.Fatalf("get global key private: %s", globPrivRes.text)
+	}
+
+	// [Alto #5] list_acme_profiles must NOT expose account to non-ManageZoneCertAccounts (viewer)!
+	x.addAccount("viewer168", false)
+	x.setPermission("viewer168", "example.com", auth.Viewer)
+	viewerTok, _, _ := x.createToken("viewer168", auth.NewToken{
+		Name:  "mcp-viewer-168",
+		Scope: auth.Scope{Role: auth.Viewer, Zones: []dns.Name{mustName("example.com")}},
+	})
+	viewerProf := x.callTool(viewerTok, "list_acme_profiles", map[string]any{})
+	if viewerProf.isError {
+		t.Fatalf("viewer list_acme_profiles: %s", viewerProf.text)
+	}
+	if strings.Contains(viewerProf.text, `"account_url"`) || strings.Contains(viewerProf.text, `"thumbprint"`) {
+		t.Fatalf("viewer list_acme_profiles leaked ACME account details: %s", viewerProf.text)
+	}
+	adminProf := x.callTool(adminTok, "list_acme_profiles", map[string]any{})
+	if adminProf.isError || !strings.Contains(adminProf.text, `"account_url"`) {
+		t.Fatalf("admin list_acme_profiles should include account details: %s", adminProf.text)
+	}
+
+	// [Alto #3] get_managed_key_private (global) uses CanDownloadGlobalManagedKey and respects ZoneCertRequireSpecialCapability!
+	x.Auth.SetKeyPolicy(auth.KeyPolicy{
+		ZoneCertRequireSpecialCapability: true,
+		MCPZoneCertificatesPrivateKey:    true,
+	})
+	if res := x.callTool(plainAdminTok, "get_managed_key_private", map[string]any{"key_id": "global-mcp-168"}); !res.isError || res.errCode != "forbidden" {
+		t.Fatalf("plain admin token without download_zone_certificates must be forbidden on global private key: %+v", res)
+	}
+	if res := x.callTool(adminTok, "get_managed_key_private", map[string]any{"key_id": "global-mcp-168"}); res.isError {
+		t.Fatalf("admin token WITH download_zone_certificates must succeed on global private key: %s", res.text)
+	}
+	x.Auth.SetKeyPolicy(auth.DefaultKeyPolicy())
+
+	// Create self-service rule token for mail.example.com and account with record_rules for mail.example.com.
+	x.addAccount("mail168", false)
+	x.setZonePermission("mail168", "example.com", auth.PermissionInput{
+		Role:        auth.Editor,
+		RecordRules: []auth.Rule{{Pattern: "mail.example.com", Types: []dns.Type{dns.TypeA}}},
+	})
+	acctRuleTok, _, _ := x.createToken("mail168", auth.NewToken{
+		Name:  "acct-rule-tok-168",
+		Scope: auth.Scope{Role: auth.Editor, Zones: []dns.Name{mustName("example.com")}},
+	})
+	tokRuleTok, _, _ := x.createToken("mail168", auth.NewToken{
+		Name: "tok-rule-tok-168",
+		Scope: auth.Scope{
+			Role:  auth.Editor,
+			Zones: []dns.Name{mustName("example.com")},
+			Rules: []auth.Rule{{Pattern: "mail.example.com", Types: []dns.Type{dns.TypeA}}},
+		},
+	})
+
+	// [Crítico #1] Self-service create_record_certificate cannot bind default/global/unowned keys.
+	for _, args := range []map[string]any{
+		{"zone": "example.com", "record_name": "mail.example.com", "key_id": "default"},
+		{"zone": "example.com", "record_name": "mail.example.com", "key_id": "global-mcp-168", "key_is_global": true},
+		{"zone": "example.com", "record_name": "mail.example.com", "key_id": "unowned-mcp-168"},
+	} {
+		if res := x.callTool(tokRuleTok, "create_record_certificate", args); !res.isError || res.errCode != "forbidden" {
+			t.Fatalf("create_record_certificate(%v) must be forbidden, got %+v", args, res)
+		}
+	}
+
+	// [Alto #2] Self-service create_record_certificate cannot pass unauthorized extra_sans.
+	if res := x.callTool(tokRuleTok, "create_record_certificate", map[string]any{
+		"zone": "example.com", "record_name": "mail.example.com", "extra_sans": []string{"*.example.com"},
+	}); !res.isError || res.errCode != "forbidden" {
+		t.Fatalf("create_record_certificate wildcard extra_sans must be forbidden, got %+v", res)
+	}
+
+	// Create valid mail.example.com record cert + key.
+	if res := x.callTool(tokRuleTok, "create_record_certificate", map[string]any{
+		"zone": "example.com", "record_name": "mail.example.com", "mode": "acme", "enabled": true,
+	}); res.isError {
+		t.Fatalf("valid create_record_certificate: %s", res.text)
+	}
+
+	// [Crítico #1 + Alto #2] configure_zone_certificate blocks default key and unauthorized extra_sans for self-service.
+	if res := x.callTool(tokRuleTok, "configure_zone_certificate", map[string]any{
+		"zone": "example.com", "cert_id": "mail.example.com", "enabled": true, "key_id": "default",
+	}); !res.isError || res.errCode != "forbidden" {
+		t.Fatalf("configure_zone_certificate key_id=default must be forbidden, got %+v", res)
+	}
+	if res := x.callTool(tokRuleTok, "configure_zone_certificate", map[string]any{
+		"zone": "example.com", "cert_id": "mail.example.com", "enabled": true, "extra_sans": []string{"other.example.com"},
+	}); !res.isError || res.errCode != "forbidden" {
+		t.Fatalf("configure_zone_certificate extra_sans must be forbidden, got %+v", res)
+	}
+
+	// [Crítico #1] upload_zone_certificate (with privkey targeting default, or without privkey matching default/global) -> forbidden!
+	mailCertPEM, mailPrivPEM := makeMCPTestCertPair(t, []string{"mail.example.com"})
+	if res := x.callTool(tokRuleTok, "upload_zone_certificate", map[string]any{
+		"zone": "example.com", "cert_id": "mail.example.com",
+		"cert_pem": mailCertPEM, "private_key_pem": mailPrivPEM, "key_id": "default",
+	}); !res.isError || res.errCode != "forbidden" {
+		t.Fatalf("upload_zone_certificate overwrite default must be forbidden, got %+v", res)
+	}
+	defPubCert := signMCPCertWithKeyPEM(t, defKeyOut.PrivateKeyPEM, []string{"mail.example.com"})
+	globPubCert := signMCPCertWithKeyPEM(t, globKeyOut.PrivateKeyPEM, []string{"mail.example.com"})
+	if res := x.callTool(tokRuleTok, "upload_zone_certificate", map[string]any{
+		"zone": "example.com", "cert_id": "mail.example.com", "cert_pem": defPubCert,
+	}); !res.isError || res.errCode != "forbidden" {
+		t.Fatalf("upload_zone_certificate matching default pubkey must be forbidden, got %+v", res)
+	}
+	if res := x.callTool(tokRuleTok, "upload_zone_certificate", map[string]any{
+		"zone": "example.com", "cert_id": "mail.example.com", "cert_pem": globPubCert,
+	}); !res.isError || res.errCode != "forbidden" {
+		t.Fatalf("upload_zone_certificate matching global pubkey must be forbidden, got %+v", res)
+	}
+
+	// [Alto #4] list_managed_keys (zone & all), get_managed_key, list_managed_key_versions respect account & token record_rules!
+	for _, tok := range []string{acctRuleTok, tokRuleTok} {
+		listZone := x.callTool(tok, "list_managed_keys", map[string]any{"zone": "example.com"})
+		if listZone.isError || strings.Contains(listZone.text, `"key_id":"default"`) || strings.Contains(listZone.text, `"key_id":"unowned-mcp-168"`) {
+			t.Fatalf("list_managed_keys(zone) leaked default/unowned key: %s", listZone.text)
+		}
+		if !strings.Contains(listZone.text, `"key_id":"mail-example-com"`) {
+			t.Fatalf("list_managed_keys(zone) missing own record key: %s", listZone.text)
+		}
+		listAll := x.callTool(tok, "list_managed_keys", map[string]any{"scope": "all"})
+		if listAll.isError || strings.Contains(listAll.text, `"key_id":"default"`) || strings.Contains(listAll.text, `"key_id":"unowned-mcp-168"`) || strings.Contains(listAll.text, `"key_id":"global-mcp-168"`) {
+			t.Fatalf("list_managed_keys(all) leaked restricted keys: %s", listAll.text)
+		}
+		if res := x.callTool(tok, "get_managed_key", map[string]any{"zone": "example.com", "key_id": "default"}); !res.isError || res.errCode != "forbidden" {
+			t.Fatalf("get_managed_key(default) must be forbidden, got %+v", res)
+		}
+		if res := x.callTool(tok, "list_managed_key_versions", map[string]any{"zone": "example.com", "key_id": "default"}); !res.isError || res.errCode != "forbidden" {
+			t.Fatalf("list_managed_key_versions(default) must be forbidden, got %+v", res)
+		}
+		if res := x.callTool(tok, "get_managed_key", map[string]any{"zone": "example.com", "key_id": "mail-example-com"}); res.isError {
+			t.Fatalf("get_managed_key(own) must succeed: %s", res.text)
+		}
+	}
+
+	// [Médio #7] apply_changes pre-validates auto_certificate before committing, propagates errors, and handles auto_certificate: false!
+	if res := x.callTool(tokRuleTok, "apply_changes", map[string]any{
+		"zone": "example.com",
+		"changes": []map[string]any{{
+			"op":                 "put",
+			"name":               "mail",
+			"type":               "A",
+			"version":            nil,
+			"records":            []string{"192.0.2.88"},
+			"auto_certificate":   true,
+			"certificate_key_id": "default",
+		}},
+	}); !res.isError || res.errCode != "forbidden" {
+		t.Fatalf("apply_changes with key_id=default must fail forbidden, got %+v", res)
+	}
+	// Verify RRset mail/A was NOT committed!
+	recCheck := x.callTool(adminTok, "list_records", map[string]any{"zone": "example.com", "name": "mail", "type": "A"})
+	if recCheck.isError || strings.Contains(recCheck.text, "192.0.2.88") {
+		t.Fatalf("apply_changes left partial RRset state after auto_certificate failure: %s", recCheck.text)
+	}
+	// Valid apply_changes with auto_certificate: true then auto_certificate: false disables the record cert!
+	if res := x.callTool(tokRuleTok, "apply_changes", map[string]any{
+		"zone": "example.com",
+		"changes": []map[string]any{{
+			"op":               "put",
+			"name":             "mail",
+			"type":             "A",
+			"version":          nil,
+			"records":          []string{"192.0.2.88"},
+			"auto_certificate": true,
+		}},
+	}); res.isError {
+		t.Fatalf("valid apply_changes auto_certificate=true: %s", res.text)
+	}
+	recAfterOn := x.callTool(adminTok, "list_records", map[string]any{"zone": "example.com", "name": "mail", "type": "A"})
+	var recPage struct {
+		Items []struct {
+			Version string `json:"version"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(recAfterOn.text), &recPage); err != nil || len(recPage.Items) != 1 {
+		t.Fatalf("expected mail/A after valid apply_changes: %s", recAfterOn.text)
+	}
+	if res := x.callTool(tokRuleTok, "apply_changes", map[string]any{
+		"zone": "example.com",
+		"changes": []map[string]any{{
+			"op":               "put",
+			"name":             "mail",
+			"type":             "A",
+			"version":          recPage.Items[0].Version,
+			"records":          []string{"192.0.2.88"},
+			"auto_certificate": false,
+		}},
+	}); res.isError {
+		t.Fatalf("apply_changes auto_certificate=false: %s", res.text)
+	}
+	mailCertState := x.callTool(adminTok, "get_zone_certificate", map[string]any{"zone": "example.com", "cert_id": "mail.example.com"})
+	if mailCertState.isError || !strings.Contains(mailCertState.text, `"enabled":false`) {
+		t.Fatalf("apply_changes auto_certificate=false must disable record cert: %s", mailCertState.text)
+	}
+
+	// [Médio #9] Scope.Certificates allowlist enforced on get_zone_certificate for scope: "record"!
+	if res := x.callTool(adminTok, "create_record_certificate", map[string]any{
+		"zone": "example.com", "record_name": "other.example.com", "mode": "acme", "enabled": true,
+	}); res.isError {
+		t.Fatalf("create other.example.com cert: %s", res.text)
+	}
+	certScopeTok, _, _ := x.createToken("admin", auth.NewToken{
+		Name: "only-mail-mcp-168",
+		Scope: auth.Scope{
+			Role:                     auth.Viewer,
+			Zones:                    []dns.Name{mustName("example.com")},
+			DownloadZoneCertificates: true,
+			Certificates:             []string{"mail.example.com"},
+		},
+	})
+	if res := x.callTool(certScopeTok, "get_zone_certificate", map[string]any{"zone": "example.com", "cert_id": "mail.example.com"}); res.isError {
+		t.Fatalf("allowed cert in Scope.Certificates failed: %s", res.text)
+	}
+	if res := x.callTool(certScopeTok, "get_zone_certificate", map[string]any{"zone": "example.com", "cert_id": "other.example.com"}); !res.isError || res.errCode != "forbidden" {
+		t.Fatalf("other.example.com must be forbidden by Scope.Certificates allowlist: %+v", res)
+	}
+
+	// [Médio #13] generate_managed_key_csr forwards organization and country into Subject!
+	csrRes := x.callTool(adminTok, "generate_managed_key_csr", map[string]any{
+		"zone":         "example.com",
+		"key_id":       "default",
+		"common_name":  "example.com",
+		"sans":         []string{"example.com", "*.example.com"},
+		"organization": "UDNS MCP Lab",
+		"country":      "US",
+	})
+	if csrRes.isError {
+		t.Fatalf("generate_managed_key_csr: %s", csrRes.text)
+	}
+	var csrOut struct {
+		CSRPEM string `json:"csr_pem"`
+	}
+	if err := json.Unmarshal([]byte(csrRes.text), &csrOut); err != nil {
+		t.Fatalf("unmarshal csr: %v", err)
+	}
+	parsedCSR, err := cert.VerifyAsymmetricCSR([]byte(csrOut.CSRPEM))
+	if err != nil {
+		t.Fatalf("VerifyAsymmetricCSR: %v", err)
+	}
+	if len(parsedCSR.Subject.Organization) != 1 || parsedCSR.Subject.Organization[0] != "UDNS MCP Lab" {
+		t.Fatalf("CSR Organization = %v, want [UDNS MCP Lab]", parsedCSR.Subject.Organization)
+	}
+	if len(parsedCSR.Subject.Country) != 1 || parsedCSR.Subject.Country[0] != "US" {
+		t.Fatalf("CSR Country = %v, want [US]", parsedCSR.Subject.Country)
+	}
+
+	// [Médio #11] Denied F23 sensitive tools emit security audit entries with result=denied!
+	if res := x.callTool(tokRuleTok, "download_zone_certificate_bundle", map[string]any{"zone": "example.com", "cert_id": "default"}); !res.isError || res.errCode != "forbidden" {
+		t.Fatalf("expected forbidden on default bundle download: %+v", res)
+	}
+	if res := x.callTool(tokRuleTok, "get_zone_certificate_version", map[string]any{"zone": "example.com", "version": 1, "include_private": true}); !res.isError || res.errCode != "forbidden" {
+		t.Fatalf("expected forbidden on default history include_private: %+v", res)
+	}
+	auditPage, err := x.store.ListAudit(t.Context(), store.AuditFilter{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundBundleDenied := false
+	foundHistDenied := false
+	for _, entry := range auditPage.Items {
+		if entry.Origin != string(store.SourceMCP) {
+			continue
+		}
+		if entry.Action == "zone_cert.download_bundle" && strings.Contains(entry.Detail, "result=denied") {
+			foundBundleDenied = true
+		}
+		if entry.Action == "zone_cert.download_history_private" && strings.Contains(entry.Detail, "result=denied") {
+			foundHistDenied = true
+		}
+	}
+	if !foundBundleDenied || !foundHistDenied {
+		t.Fatalf("expected MCP F23 denied audit entries (bundle=%t hist=%t), got %+v", foundBundleDenied, foundHistDenied, auditPage.Items)
+	}
+}

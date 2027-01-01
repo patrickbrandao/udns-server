@@ -670,6 +670,10 @@ func (a *API) findZone(r *request) error {
 				} else if err := a.checkCanManageCert(r, zLower, rec); err != nil {
 					return err
 				}
+			} else if errors.Is(gerr, store.ErrNotFound) && r.route.path == "/zones/{zone}/certificates/{cert}/upload" && certID != store.DefaultZoneCertID {
+				if err := r.caller.CanManageRecordCertificate(r, zLower, parseOwnerFQDN(certID), a.isZoneDNS01Enabled(r, zLower)); err != nil {
+					return err
+				}
 			} else if isDownload {
 				if err := r.caller.CanDownloadZoneCertificate(r, zLower, certID); err != nil {
 					return err

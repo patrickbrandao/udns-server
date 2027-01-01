@@ -761,3 +761,304 @@ func TestManagedKeysPQCAndSelfServiceAndConfigurablePolicy(t *testing.T) {
 		t.Fatal("impossible")
 	}
 }
+
+func signCertWithExistingKeyPEM(t testing.TB, keyPEM string, sans []string) string {
+	t.Helper()
+	blk, _ := pem.Decode([]byte(keyPEM))
+	if blk == nil {
+		t.Fatalf("failed to decode key PEM")
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(blk.Bytes)
+	if err != nil {
+		t.Fatalf("ParsePKCS8PrivateKey: %v", err)
+	}
+	ecKey, ok := parsed.(*ecdsa.PrivateKey)
+	if !ok {
+		t.Fatalf("expected *ecdsa.PrivateKey, got %T", parsed)
+	}
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(9999),
+		Subject:               pkix.Name{CommonName: sans[0]},
+		DNSNames:              sans,
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(30 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &ecKey.PublicKey, ecKey)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+}
+
+func TestTask168HTTPReviewFixes(t *testing.T) {
+	x := newTester(t)
+	attachTestZoneCertCoordinator(t, x)
+	admin := x.signedIn("admin", true, false)
+	x.addZone("example.com")
+
+	// Enable primary cert (creates default key) + issue v1 + create a global key and an unowned zone key.
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/example.com/certificate/config",
+		session: admin,
+		body:    object{"enabled": true, "dns01_enabled": true, "key_algorithm": "ecdsa-p256"},
+	}).want(200, "")
+	x.do(call{method: http.MethodPost, path: "/zones/example.com/certificate/renew", session: admin}).want(200, "")
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/keys/managed",
+		session: admin,
+		body:    object{"key_id": "global-ec", "algorithm": "ecdsa-p256"},
+	}).want(201, "")
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/example.com/keys",
+		session: admin,
+		body:    object{"key_id": "zone-unowned", "algorithm": "ecdsa-p256"},
+	}).want(201, "")
+
+	defPrivResp := x.do(call{method: http.MethodGet, path: "/zones/example.com/keys/default/versions/latest/private", session: admin}).want(200, "")
+	defPrivPEM, _ := defPrivResp.body["private_key_pem"].(string)
+	globPrivResp := x.do(call{method: http.MethodGet, path: "/keys/managed/global-ec/versions/latest/private", session: admin}).want(200, "")
+	globPrivPEM, _ := globPrivResp.body["private_key_pem"].(string)
+
+	// Create self-service editor restricted to mail.example.com and fresh.example.com.
+	mailEd := x.signedIn("maileditor168", false, false)
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/users/maileditor168/permissions/example.com",
+		session: admin,
+		header:  http.Header{"If-None-Match": {"*"}},
+		body: object{
+			"role": "editor",
+			"record_rules": []object{
+				{"pattern": "mail.example.com", "types": []string{"A"}},
+				{"pattern": "fresh.example.com", "types": []string{"A"}},
+				{"pattern": "sub.example.com", "types": []string{"A"}},
+			},
+		},
+	}).want(200, "")
+
+	// [Crítico #1] Vector 1: self-service createRecordCertificate cannot bind key_id="default", global, or unowned key.
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/example.com/certificates",
+		session: mailEd,
+		body:    object{"record_name": "mail.example.com", "mode": "acme", "enabled": true, "key_id": "default"},
+	}).want(403, "forbidden")
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/example.com/certificates",
+		session: mailEd,
+		body:    object{"record_name": "mail.example.com", "mode": "acme", "enabled": true, "key_id": "global-ec", "key_is_global": true},
+	}).want(403, "forbidden")
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/example.com/certificates",
+		session: mailEd,
+		body:    object{"record_name": "mail.example.com", "mode": "acme", "enabled": true, "key_id": "zone-unowned"},
+	}).want(403, "forbidden")
+
+	// [Alto #2] Self-service createRecordCertificate cannot include wildcard/apex/out-of-scope extra_sans.
+	for _, badSAN := range []string{"*.example.com", "example.com", "other.example.com"} {
+		x.do(call{
+			method:  http.MethodPost,
+			path:    "/zones/example.com/certificates",
+			session: mailEd,
+			body:    object{"record_name": "mail.example.com", "mode": "acme", "enabled": true, "extra_sans": []string{badSAN}},
+		}).want(403, "forbidden")
+	}
+
+	// Create mail/A record so ACME record-existence check passes when renewing mail.example.com cert.
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/example.com/rrsets/mail/A",
+		session: mailEd,
+		header:  http.Header{"If-None-Match": {"*"}},
+		body:    object{"ttl": 300, "records": []string{"192.0.2.25"}},
+	}).want(200, "")
+
+	// Create valid mail.example.com record cert.
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/example.com/certificates",
+		session: mailEd,
+		body:    object{"record_name": "mail.example.com", "mode": "acme", "enabled": true},
+	}).want(201, "")
+	x.do(call{method: http.MethodPost, path: "/zones/example.com/certificates/mail.example.com/renew", session: mailEd}).want(200, "")
+
+	// [Médio #10] Reject dns01_enabled on scope: "record" via PUT /zones/{zone}/certificates/{cert}.
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/example.com/certificates/mail.example.com",
+		session: admin,
+		body:    object{"enabled": true, "dns01_enabled": true},
+	}).want(422, "invalid_request")
+
+	// [Crítico #1 + Alto #2] Self-service update (handleConfigureZoneCert) cannot switch to default/global/unowned key or disallowed extra_sans.
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/example.com/certificates/mail.example.com",
+		session: mailEd,
+		body:    object{"enabled": true, "key_id": "default"},
+	}).want(403, "forbidden")
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/example.com/certificates/mail.example.com",
+		session: mailEd,
+		body:    object{"enabled": true, "key_id": "zone-unowned"},
+	}).want(403, "forbidden")
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/example.com/certificates/mail.example.com",
+		session: mailEd,
+		body:    object{"enabled": true, "extra_sans": []string{"*.example.com"}},
+	}).want(403, "forbidden")
+
+	// [Crítico #1] Vector 2: self-service upload WITH private_key_pem cannot overwrite default or unowned key.
+	mailCertPEM, mailPrivPEM := makeSelfSignedCertPair(t, []string{"mail.example.com"})
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/example.com/certificates/mail.example.com/upload",
+		session: mailEd,
+		body:    object{"cert_pem": mailCertPEM, "private_key_pem": mailPrivPEM, "key_id": "default"},
+	}).want(403, "forbidden")
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/example.com/certificates/mail.example.com/upload",
+		session: mailEd,
+		body:    object{"cert_pem": mailCertPEM, "private_key_pem": mailPrivPEM, "key_id": "zone-unowned"},
+	}).want(403, "forbidden")
+
+	// [Crítico #1] Vector 3: self-service upload WITHOUT private_key_pem matching default or global key pubkey -> 403!
+	defPubCert := signCertWithExistingKeyPEM(t, defPrivPEM, []string{"mail.example.com"})
+	globPubCert := signCertWithExistingKeyPEM(t, globPrivPEM, []string{"mail.example.com"})
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/example.com/certificates/mail.example.com/upload",
+		session: mailEd,
+		body:    object{"cert_pem": defPubCert},
+	}).want(403, "forbidden")
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/example.com/certificates/mail.example.com/upload",
+		session: mailEd,
+		body:    object{"cert_pem": globPubCert},
+	}).want(403, "forbidden")
+
+	// [Médio #6] Initial manual upload via self-service on a cert that does not yet exist succeeds!
+	freshCertPEM, freshPrivPEM := makeSelfSignedCertPair(t, []string{"fresh.example.com"})
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/example.com/certificates/fresh.example.com/upload",
+		session: mailEd,
+		body:    object{"cert_pem": freshCertPEM, "private_key_pem": freshPrivPEM},
+	}).want(200, "")
+	// Out-of-scope record initial upload still gets 403 forbidden!
+	otherCertPEM, otherPrivPEM := makeSelfSignedCertPair(t, []string{"other.example.com"})
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/example.com/certificates/other.example.com/upload",
+		session: mailEd,
+		body:    object{"cert_pem": otherCertPEM, "private_key_pem": otherPrivPEM},
+	}).want(403, "forbidden")
+
+	// [Médio #7 + Crítico #1 + Alto #2] RRset PUT/batch pre-validates auto_certificate BEFORE committing RRset!
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/example.com/rrsets/sub/A",
+		session: mailEd,
+		header:  http.Header{"If-None-Match": {"*"}},
+		body: object{
+			"ttl":                300,
+			"records":            []string{"192.0.2.99"},
+			"auto_certificate":   true,
+			"certificate_key_id": "default",
+		},
+	}).want(403, "forbidden")
+	// Verify RRset sub/A was NOT committed!
+	x.do(call{method: http.MethodGet, path: "/zones/example.com/rrsets/sub/A", session: admin}).want(404, "not_found")
+
+	x.do(call{
+		method:  http.MethodPut,
+		path:    "/zones/example.com/rrsets/sub/A",
+		session: mailEd,
+		header:  http.Header{"If-None-Match": {"*"}},
+		body: object{
+			"ttl":                    300,
+			"records":                []string{"192.0.2.99"},
+			"auto_certificate":       true,
+			"certificate_extra_sans": []string{"*.example.com"},
+		},
+	}).want(403, "forbidden")
+	x.do(call{method: http.MethodGet, path: "/zones/example.com/rrsets/sub/A", session: admin}).want(404, "not_found")
+
+	// Batch with bad certificate_profile also leaves zero partial DNS state!
+	x.do(call{
+		method:  http.MethodPost,
+		path:    "/zones/example.com/batches",
+		session: mailEd,
+		body: object{
+			"changes": []object{{
+				"op":                  "put",
+				"name":                "sub",
+				"type":                "A",
+				"version":             nil,
+				"ttl":                 300,
+				"records":             []string{"192.0.2.99"},
+				"auto_certificate":    true,
+				"certificate_profile": "does-not-exist",
+			}},
+		},
+	}).want(422, "invalid_request")
+	x.do(call{method: http.MethodGet, path: "/zones/example.com/rrsets/sub/A", session: admin}).want(404, "not_found")
+
+	// [Médio #9] Token with Scope.Certificates allowlist cannot read other record certs or default cert!
+	_, certAllowTok := x.addToken(admin, auth.NewToken{
+		Name: "only-mail-cert",
+		Scope: auth.Scope{
+			Role:                     auth.Viewer,
+			Zones:                    []dns.Name{mustName("example.com")},
+			DownloadZoneCertificates: true,
+			Certificates:             []string{"mail.example.com"},
+		},
+	})
+	x.do(call{method: http.MethodGet, path: "/zones/example.com/certificates/mail.example.com", token: certAllowTok}).want(200, "")
+	x.do(call{method: http.MethodGet, path: "/zones/example.com/certificates/fresh.example.com", token: certAllowTok}).want(403, "forbidden")
+	x.do(call{method: http.MethodGet, path: "/zones/example.com/certificate", token: certAllowTok}).want(403, "forbidden")
+	certListResp := x.do(call{method: http.MethodGet, path: "/zones/example.com/certificates", token: certAllowTok}).want(200, "")
+	if strings.Contains(string(certListResp.raw), "fresh.example.com") || strings.Contains(string(certListResp.raw), `"cert_id":"default"`) {
+		t.Fatalf("certificates allowlist leaked unauthorized certs: %s", certListResp.raw)
+	}
+
+	// [Médio #11] Denied history include_private=true emits security audit entry with zone and id!
+	x.do(call{
+		method:  http.MethodGet,
+		path:    "/zones/example.com/certificate/history/1?include_private=true",
+		session: mailEd,
+	}).want(403, "forbidden")
+	auditResp := x.do(call{method: http.MethodGet, path: "/audit?limit=30", session: admin}).want(200, "")
+	if !strings.Contains(string(auditResp.raw), "zone_cert.download_history_private_key") || !strings.Contains(string(auditResp.raw), "result=denied") {
+		t.Fatalf("expected denied history private key audit entry, got: %s", auditResp.raw)
+	}
+
+	// [Médio #8] Deleted default cert with keep_history=true: restricted credentials cannot read its history!
+	x.do(call{
+		method:  http.MethodDelete,
+		path:    "/zones/example.com/certificate?keep_history=true",
+		session: admin,
+	}).want(204, "")
+	// Restricted by record_rules -> 403 on deleted default cert history & version!
+	x.do(call{method: http.MethodGet, path: "/zones/example.com/certificate/history", session: mailEd}).want(403, "forbidden")
+	x.do(call{method: http.MethodGet, path: "/zones/example.com/certificate/history/1", session: mailEd}).want(403, "forbidden")
+	// Restricted by Scope.Certificates -> 403 on deleted default cert history & version!
+	x.do(call{method: http.MethodGet, path: "/zones/example.com/certificate/history", token: certAllowTok}).want(403, "forbidden")
+	x.do(call{method: http.MethodGet, path: "/zones/example.com/certificate/history/1", token: certAllowTok}).want(403, "forbidden")
+	// Admin can still read retained history!
+	x.do(call{method: http.MethodGet, path: "/zones/example.com/certificate/history", session: admin}).want(200, "")
+	x.do(call{method: http.MethodGet, path: "/zones/example.com/certificate/history/1", session: admin}).want(200, "")
+}

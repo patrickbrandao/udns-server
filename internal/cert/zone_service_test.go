@@ -1175,3 +1175,260 @@ func TestConfigureZoneCertificateKeySwitchClearsPendingOrder(t *testing.T) {
 		t.Fatalf("KeyIsGlobal switch did not clear PendingOrder*: %+v", globalRec.Data)
 	}
 }
+
+func TestTask168SelfServiceKeyIsolationAndCSROrgCountry(t *testing.T) {
+	ctx := context.Background()
+	st := openTestCertStore(t)
+	z := mustCreatePrimaryZone(t, st, "example.com.", store.ZoneData{})
+	now := time.Date(2026, 12, 31, 23, 0, 0, 0, time.UTC)
+
+	svc, err := NewZoneCertService(ZoneCertServiceConfig{
+		Store: st,
+		Now:   func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed zone default key, unowned zone key, another record's key, mail's own key, and a global key.
+	if _, err := svc.ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+		Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.CreateManagedKey(ctx, CreateManagedKeyRequest{
+		Zone:      z,
+		KeyID:     "zone-shared",
+		Algorithm: "ecdsa-p256",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.CreateManagedKey(ctx, CreateManagedKeyRequest{
+		Zone:        z,
+		KeyID:       "other-key",
+		Algorithm:   "ecdsa-p256",
+		OwnerRecord: "other.example.com",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.CreateManagedKey(ctx, CreateManagedKeyRequest{
+		Zone:        z,
+		KeyID:       "mail-key",
+		Algorithm:   "ecdsa-p256",
+		OwnerRecord: "mail.example.com",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.CreateManagedKey(ctx, CreateManagedKeyRequest{
+		Zone:      dns.Name{},
+		KeyID:     "global-key",
+		Algorithm: "ecdsa-p256",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Vector 1: CreateRecordCertificate / ConfigureZoneCertificate binding default, global, unowned, or other-record key -> ErrForbidden.
+	for _, tc := range []struct {
+		name        string
+		keyID       string
+		keyIsGlobal bool
+	}{
+		{"default", store.DefaultManagedKeyID, false},
+		{"global", "global-key", true},
+		{"unowned", "zone-shared", false},
+		{"other-owner", "other-key", false},
+	} {
+		_, err := svc.CreateRecordCertificate(ctx, z, CreateRecordCertRequest{
+			RecordName:               "mail.example.com",
+			Mode:                     store.ZoneCertModeACME,
+			Enabled:                  true,
+			KeyID:                    tc.keyID,
+			KeyIsGlobal:              tc.keyIsGlobal,
+			RestrictKeyToOwnerRecord: "mail.example.com",
+		})
+		if !errors.Is(err, ErrForbidden) {
+			t.Fatalf("CreateRecordCertificate (%s): err=%v, want ErrForbidden", tc.name, err)
+		}
+	}
+
+	// Valid self-service CreateRecordCertificate with mail-key succeeds.
+	if _, err := svc.CreateRecordCertificate(ctx, z, CreateRecordCertRequest{
+		RecordName:               "mail.example.com",
+		Mode:                     store.ZoneCertModeACME,
+		Enabled:                  true,
+		KeyID:                    "mail-key",
+		RestrictKeyToOwnerRecord: "mail.example.com",
+	}); err != nil {
+		t.Fatalf("CreateRecordCertificate with own key: %v", err)
+	}
+
+	// Vector 1b: ConfigureZoneCertificate trying to switch mail.example.com to default/global/other -> ErrForbidden.
+	for _, tc := range []struct {
+		name        string
+		keyID       string
+		keyIsGlobal bool
+	}{
+		{"default", store.DefaultManagedKeyID, false},
+		{"global", "global-key", true},
+		{"unowned", "zone-shared", false},
+		{"other-owner", "other-key", false},
+	} {
+		_, err := svc.ConfigureZoneCertificate(ctx, z, ConfigureZoneCertRequest{
+			CertID:                   "mail.example.com",
+			Enabled:                  true,
+			KeyID:                    tc.keyID,
+			KeyIsGlobal:              tc.keyIsGlobal,
+			RestrictKeyToOwnerRecord: "mail.example.com",
+		})
+		if !errors.Is(err, ErrForbidden) {
+			t.Fatalf("ConfigureZoneCertificate (%s): err=%v, want ErrForbidden", tc.name, err)
+		}
+	}
+
+	// Vector 2: UploadManualCertificate WITH PrivateKeyPEM trying to overwrite default, global, unowned, or other-record key -> ErrForbidden.
+	freshKey, err := GenerateAsymmetricKey(AlgECDSAP256, GenerateKeyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer freshKey.Clear()
+	freshPrivPEM, err := MarshalPrivateKeyPEM(freshKey, ExportKeyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshCertPEM, _, _ := mustSignTestCertPEM(t, freshKey, []string{"mail.example.com"}, now.Add(-time.Hour), now.Add(30*24*time.Hour))
+
+	for _, tc := range []struct {
+		name        string
+		keyID       string
+		keyIsGlobal bool
+	}{
+		{"default", store.DefaultManagedKeyID, false},
+		{"global", "global-key", true},
+		{"unowned", "zone-shared", false},
+		{"other-owner", "other-key", false},
+	} {
+		_, _, err := svc.UploadManualCertificate(ctx, z, "mail.example.com", UploadManualCertRequest{
+			CertPEM:                       freshCertPEM,
+			PrivateKeyPEM:                 freshPrivPEM,
+			KeyID:                         tc.keyID,
+			KeyIsGlobal:                   tc.keyIsGlobal,
+			RestrictKeyMatchToOwnerRecord: "mail.example.com",
+			DisallowGlobalKeyMatch:        true,
+		})
+		if !errors.Is(err, ErrForbidden) {
+			t.Fatalf("UploadManualCertificate with privkey (%s): err=%v, want ErrForbidden", tc.name, err)
+		}
+	}
+
+	// Verify default key was NOT rotated/overwritten.
+	defKeyAfter, err := st.GetManagedKey(ctx, z, store.DefaultManagedKeyID)
+	if err != nil || defKeyAfter.Data.CurrentVersion != 1 {
+		t.Fatalf("default key must remain at v1, got %+v err=%v", defKeyAfter, err)
+	}
+
+	// Vector 3: UploadManualCertificate WITHOUT PrivateKeyPEM using cert signed by default/global/other key -> ErrForbidden!
+	loadKey := func(kz dns.Name, kid string) *AsymmetricKey {
+		t.Helper()
+		priv, _, err := svc.ExportManagedKeyPrivate(ctx, kz, kid, 0, ExportKeyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clear(priv)
+		k, err := ParseAsymmetricPrivateKey(priv, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	defAsym := loadKey(z, store.DefaultManagedKeyID)
+	defer defAsym.Clear()
+	defMatchCert, _, _ := mustSignTestCertPEM(t, defAsym, []string{"mail.example.com"}, now.Add(-time.Hour), now.Add(30*24*time.Hour))
+
+	globAsym := loadKey(dns.Name{}, "global-key")
+	defer globAsym.Clear()
+	globMatchCert, _, _ := mustSignTestCertPEM(t, globAsym, []string{"mail.example.com"}, now.Add(-time.Hour), now.Add(30*24*time.Hour))
+
+	otherAsym := loadKey(z, "other-key")
+	defer otherAsym.Clear()
+	otherMatchCert, _, _ := mustSignTestCertPEM(t, otherAsym, []string{"mail.example.com"}, now.Add(-time.Hour), now.Add(30*24*time.Hour))
+
+	for _, tc := range []struct {
+		name    string
+		certPEM []byte
+		keyID   string
+	}{
+		{"match-default-auto", defMatchCert, ""},
+		{"match-default-explicit", defMatchCert, store.DefaultManagedKeyID},
+		{"match-global-auto", globMatchCert, ""},
+		{"match-other-owner-auto", otherMatchCert, ""},
+		{"match-other-owner-explicit", otherMatchCert, "other-key"},
+	} {
+		_, _, err := svc.UploadManualCertificate(ctx, z, "mail.example.com", UploadManualCertRequest{
+			CertPEM:                       tc.certPEM,
+			KeyID:                         tc.keyID,
+			RestrictKeyMatchToOwnerRecord: "mail.example.com",
+			DisallowGlobalKeyMatch:        true,
+		})
+		if !errors.Is(err, ErrForbidden) {
+			t.Fatalf("UploadManualCertificate without privkey (%s): err=%v, want ErrForbidden", tc.name, err)
+		}
+	}
+
+	// Positive: matching mail.example.com's OWN key without PrivateKeyPEM succeeds!
+	mailAsym := loadKey(z, "mail-key")
+	defer mailAsym.Clear()
+	mailMatchCert, _, _ := mustSignTestCertPEM(t, mailAsym, []string{"mail.example.com"}, now.Add(-time.Hour), now.Add(30*24*time.Hour))
+	if _, _, err := svc.UploadManualCertificate(ctx, z, "mail.example.com", UploadManualCertRequest{
+		CertPEM:                       mailMatchCert,
+		RestrictKeyMatchToOwnerRecord: "mail.example.com",
+		DisallowGlobalKeyMatch:        true,
+	}); err != nil {
+		t.Fatalf("UploadManualCertificate matching own key failed: %v", err)
+	}
+
+	// Positive: creating a brand-new manual record cert with PrivateKeyPEM sets OwnerRecord.
+	appCertPEM, _, _ := mustSignTestCertPEM(t, freshKey, []string{"app.example.com"}, now.Add(-time.Hour), now.Add(30*24*time.Hour))
+	appRec, _, err := svc.UploadManualCertificate(ctx, z, "app.example.com", UploadManualCertRequest{
+		CertPEM:                       appCertPEM,
+		PrivateKeyPEM:                 freshPrivPEM,
+		RestrictKeyMatchToOwnerRecord: "app.example.com",
+		DisallowGlobalKeyMatch:        true,
+	})
+	if err != nil {
+		t.Fatalf("self-service initial manual upload: %v", err)
+	}
+	appKey, err := st.GetManagedKey(ctx, z, appRec.Data.KeyID)
+	if err != nil || appKey.Data.OwnerRecord != "app.example.com" {
+		t.Fatalf("auto-created key must set OwnerRecord=app.example.com, got %+v err=%v", appKey, err)
+	}
+
+	// Medium #13: GenerateManagedKeyCSR forwards Organization and Country into Subject (classical & PQC).
+	if _, _, err := svc.CreateManagedKey(ctx, CreateManagedKeyRequest{
+		Zone:      z,
+		KeyID:     "pqc-csr-key",
+		Algorithm: "ml-dsa-65",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, kid := range []string{"mail-key", "pqc-csr-key"} {
+		csrPEM, err := svc.GenerateManagedKeyCSR(ctx, z, kid, 0, GenerateManagedKeyCSRRequest{
+			CommonName:   "mail.example.com",
+			SANs:         []string{"mail.example.com"},
+			Organization: "UDNS Example Org",
+			Country:      "BR",
+		})
+		if err != nil {
+			t.Fatalf("GenerateManagedKeyCSR(%s): %v", kid, err)
+		}
+		parsed, err := VerifyAsymmetricCSR(csrPEM)
+		if err != nil {
+			t.Fatalf("VerifyAsymmetricCSR(%s): %v", kid, err)
+		}
+		if len(parsed.Subject.Organization) != 1 || parsed.Subject.Organization[0] != "UDNS Example Org" {
+			t.Fatalf("CSR(%s) Organization = %v, want [UDNS Example Org]", kid, parsed.Subject.Organization)
+		}
+		if len(parsed.Subject.Country) != 1 || parsed.Subject.Country[0] != "BR" {
+			t.Fatalf("CSR(%s) Country = %v, want [BR]", kid, parsed.Subject.Country)
+		}
+	}
+}

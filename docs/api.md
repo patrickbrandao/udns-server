@@ -315,7 +315,7 @@ workflows. The OpenAPI contract (`163` operations, `64` problem codes) exposes:
   - `GET /keys/zone-certificates/profiles` (configured ACME profiles without EAB secrets, supported asymmetric/PQC algorithm table, and non-secret key download policy)
   - `POST /keys/zone-certificates/accounts/{profile}/roll-key` (Global Administrator RFC 8555 `keyChange`)
 - **Configurable key policy & extended RBAC/quotas:**
-  - `GET /me` and `GET /keys` expose non-secret `policy` (`require_reauth_for_download`, `require_encrypted_export`, `zone_certificates_enabled`, `zone_certificates_default_enabled`, `allow_rsa16384_generate`).
+  - `GET /me` and `GET /keys` expose non-secret `policy` (`require_reauth_for_download`, `require_encrypted_export`, `zone_certificates_enabled`, `zone_certificates_default_enabled`, `allow_rsa_16384_generate`).
   - Default private key export format for DNSSEC, TLS, zone certificates, and managed keys is plaintext `pkcs8_pem` unless `keys.require_encrypted_export: true` is configured; reauthentication is enforced only when `keys.require_reauth_for_download: true`.
   - Scoped permissions support `manage_certificates` and `download_certificates`; tenants support `quotas.max_zone_certificates`; API tokens support `download_zone_certificates` and `certificates` allowlists.
   - Added 7 problem codes: `zone_certificate_ineligible` (`409`), `zone_certificate_disabled` (`409`), `key_in_use` (`409`), `caa_blocked` (`409`), `delegation_not_ready` (`409`), `cluster_quorum_not_met` (`409`), and `acme_operation_not_supported` (`409`).

@@ -869,6 +869,12 @@ func readSetMeta(f *form, id store.SetID, view string, zone dns.Name, texts []st
 		patch.AutoCertificate = *b
 		if view != "" && *b {
 			f.fail("auto_certificate", "Is only supported in the default view.")
+		} else if patch.AutoCertificate && id.Type != 0 {
+			switch id.Type {
+			case dns.TypeA, dns.TypeAAAA, dns.TypeCNAME, dns.TypeSVCB, dns.TypeHTTPS:
+			default:
+				f.fail("auto_certificate", "Only applies to A, AAAA, CNAME, SVCB, and HTTPS records.")
+			}
 		}
 	}
 	if f.has("certificate_key_id") {
@@ -1074,6 +1080,11 @@ func (s *Server) toolApplyChanges(r *request, args jsontext.Value) (any, error) 
 			return nil, err
 		}
 	}
+	if rawView == "" {
+		if err := s.prevalidateRRsetAutoCertificates(r, zone, rawView, items); err != nil {
+			return nil, err
+		}
+	}
 
 	plain := make([]store.EditItem, len(items))
 	for i, item := range items {
@@ -1145,8 +1156,10 @@ func (s *Server) toolApplyChanges(r *request, args jsontext.Value) (any, error) 
 	}
 	if !dryRun && rawView == "" {
 		for _, item := range items {
-			if item.Meta != nil && item.Meta.SetAutoCertificate && item.Meta.AutoCertificate {
-				s.maybeSyncRecordCertFromRRset(r, zone, item.Key.Name, item.Meta)
+			if item.Meta != nil && item.Meta.SetAutoCertificate {
+				if cerr := s.syncRecordCertFromRRset(r, zone, item.Key.Name, item.Meta); cerr != nil {
+					return nil, cerr
+				}
 			}
 		}
 	}

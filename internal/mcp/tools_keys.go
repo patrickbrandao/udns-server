@@ -771,15 +771,16 @@ func (s *Server) toolExportDNSSECKey(r *request, args jsontext.Value) (any, erro
 	if len(f.findings) == 0 {
 		if requireEnc && format != dnssec.ExportPKCS8EncryptedPEM {
 			f.fail("format", "Server policy requires encrypted private key export (pkcs8_encrypted_pem).")
-		}
-		switch format {
-		case dnssec.ExportPKCS8EncryptedPEM:
-			if len(passText) < dnssec.MinExportPassphraseLen {
-				f.fail("passphrase", "Passphrase of at least 12 characters is required for pkcs8_encrypted_pem.")
-			}
-		default:
-			if hasPass && passText != "" {
-				f.fail("passphrase", "Only applies when format is pkcs8_encrypted_pem.")
+		} else {
+			switch format {
+			case dnssec.ExportPKCS8EncryptedPEM:
+				if len(passText) < dnssec.MinExportPassphraseLen {
+					f.fail("passphrase", "Passphrase of at least 12 characters is required for pkcs8_encrypted_pem.")
+				}
+			default:
+				if hasPass && passText != "" {
+					f.fail("passphrase", "Only applies when format is pkcs8_encrypted_pem.")
+				}
 			}
 		}
 	}
@@ -1926,15 +1927,16 @@ func (s *Server) toolExportTLSKey(r *request, args jsontext.Value) (any, error) 
 	if len(f.findings) == 0 {
 		if requireEnc && format != dnssec.ExportPKCS8EncryptedPEM {
 			f.fail("format", "Server policy requires encrypted private key export (pkcs8_encrypted_pem).")
-		}
-		switch format {
-		case dnssec.ExportPKCS8EncryptedPEM:
-			if len(passText) < dnssec.MinExportPassphraseLen {
-				f.fail("passphrase", "Passphrase of at least 12 characters is required for pkcs8_encrypted_pem.")
-			}
-		case dnssec.ExportPKCS8PEM:
-			if hasPass && passText != "" {
-				f.fail("passphrase", "Only applies when format is pkcs8_encrypted_pem.")
+		} else {
+			switch format {
+			case dnssec.ExportPKCS8EncryptedPEM:
+				if len(passText) < dnssec.MinExportPassphraseLen {
+					f.fail("passphrase", "Passphrase of at least 12 characters is required for pkcs8_encrypted_pem.")
+				}
+			case dnssec.ExportPKCS8PEM:
+				if hasPass && passText != "" {
+					f.fail("passphrase", "Only applies when format is pkcs8_encrypted_pem.")
+				}
 			}
 		}
 	}

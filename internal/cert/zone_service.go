@@ -42,6 +42,7 @@ var (
 	ErrCertificateNoMatchingKey = errors.New("cert: no managed key matches the uploaded certificate's public key")
 	ErrPassphraseTooShort       = errors.New("cert: export passphrase must be at least 12 bytes")
 	ErrInvalidProfile           = errors.New("cert: unknown ACME profile")
+	ErrForbidden                = errors.New("cert: operation is forbidden for this record owner")
 )
 
 const (
@@ -403,6 +404,8 @@ type GenerateManagedKeyCSRRequest struct {
 	CommonName     string
 	SANs           []string
 	EmailAddresses []string
+	Organization   string
+	Country        string
 }
 
 func (s *ZoneCertService) resolveAlgorithmForKey(raw string, profilePQC bool) (AsymmetricAlgorithm, error) {
@@ -847,8 +850,16 @@ func (s *ZoneCertService) GenerateManagedKeyCSR(ctx context.Context, zone dns.Na
 	}
 	defer key.Clear()
 
+	subj := pkix.Name{CommonName: cn}
+	if org := strings.TrimSpace(req.Organization); org != "" {
+		subj.Organization = []string{org}
+	}
+	if country := strings.TrimSpace(req.Country); country != "" {
+		subj.Country = []string{country}
+	}
+
 	return CreateAsymmetricCSRPEM(key, CSRRequest{
-		Subject:        pkix.Name{CommonName: cn},
+		Subject:        subj,
 		DNSNames:       dnsNames,
 		IPAddresses:    ipAddrs,
 		EmailAddresses: req.EmailAddresses,
@@ -970,49 +981,53 @@ func (s *ZoneCertService) DeleteManagedKey(ctx context.Context, zone dns.Name, k
 
 // ConfigureZoneCertRequest configures the primary ("default") or specified zone certificate.
 type ConfigureZoneCertRequest struct {
-	CertID          string // defaults to "default"
-	Enabled         bool
-	DNS01Enabled    *bool
-	Profile         string
-	ACMEProfile     string
-	IncludeApex     *bool
-	IncludeWildcard *bool
-	ExtraSANs       []string
-	KeyID           string
-	KeyIsGlobal     bool
-	KeyAlgorithm    string
-	RotateOnRenew   *bool
-	ExpectedVersion *store.Version
-	Actor           EditActor
+	CertID                   string // defaults to "default"
+	Enabled                  bool
+	DNS01Enabled             *bool
+	Profile                  string
+	ACMEProfile              string
+	IncludeApex              *bool
+	IncludeWildcard          *bool
+	ExtraSANs                []string
+	KeyID                    string
+	KeyIsGlobal              bool
+	KeyAlgorithm             string
+	RotateOnRenew            *bool
+	RestrictKeyToOwnerRecord string // when non-empty (self-service), restricts key binding/creation strictly to non-default zone keys owned by this record
+	ExpectedVersion          *store.Version
+	Actor                    EditActor
 }
 
 // CreateRecordCertRequest creates a dedicated certificate scoped to one DNS record.
 type CreateRecordCertRequest struct {
-	CertID        string // optional; defaults to normalized record_name
-	RecordName    string // required (e.g. "mail.example.com")
-	Mode          store.ZoneCertMode
-	Enabled       bool
-	Profile       string
-	ACMEProfile   string
-	ExtraSANs     []string
-	KeyID         string
-	KeyIsGlobal   bool
-	KeyAlgorithm  string
-	RotateOnRenew *bool
-	Actor         EditActor
+	CertID                   string // optional; defaults to normalized record_name
+	RecordName               string // required (e.g. "mail.example.com")
+	Mode                     store.ZoneCertMode
+	Enabled                  bool
+	Profile                  string
+	ACMEProfile              string
+	ExtraSANs                []string
+	KeyID                    string
+	KeyIsGlobal              bool
+	KeyAlgorithm             string
+	RotateOnRenew            *bool
+	RestrictKeyToOwnerRecord string // when non-empty (self-service), restricts key binding/creation strictly to non-default zone keys owned by this record
+	Actor                    EditActor
 }
 
 // UploadManualCertRequest uploads a manually obtained certificate chain (short or 1+ year).
 type UploadManualCertRequest struct {
-	CertPEM         []byte // leaf + optional intermediates
-	PrivateKeyPEM   []byte // optional; if omitted, matches an existing key in vault
-	Passphrase      []byte
-	KeyID           string // optional target key_id (created or rotated if PrivateKeyPEM given)
-	KeyIsGlobal     bool
-	RecordName      string // optional if creating a new record-scoped manual cert
-	AllowExpired    bool
-	ExpectedVersion *store.Version
-	Actor           EditActor
+	CertPEM                       []byte // leaf + optional intermediates
+	PrivateKeyPEM                 []byte // optional; if omitted, matches an existing key in vault
+	Passphrase                    []byte
+	KeyID                         string // optional target key_id (created or rotated if PrivateKeyPEM given)
+	KeyIsGlobal                   bool
+	RecordName                    string // optional if creating a new record-scoped manual cert
+	RestrictKeyMatchToOwnerRecord string // when non-empty (self-service), restricts key creation/rotation/matching strictly to non-default zone keys owned by this record
+	DisallowGlobalKeyMatch        bool   // when true (self-service), forbids global keys and global vault matching
+	AllowExpired                  bool
+	ExpectedVersion               *store.Version
+	Actor                         EditActor
 }
 
 // CertificateBundle holds all five PEM artifacts atomically bound to a single (key_id, key_version)
@@ -1165,11 +1180,23 @@ func (s *ZoneCertService) ConfigureZoneCertificate(ctx context.Context, zone dns
 	if !store.ValidZoneCertID(certID) {
 		return store.ZoneCertificateRecord{}, fmt.Errorf("cert: invalid cert_id %q: %w", certID, store.ErrInvalidInput)
 	}
+	restrictOwner := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(req.RestrictKeyToOwnerRecord), "."))
+	if restrictOwner != "" {
+		if certID == store.DefaultZoneCertID || req.KeyIsGlobal {
+			return store.ZoneCertificateRecord{}, ErrForbidden
+		}
+	}
 
 	existing, existsErr := s.store.GetZoneCertificate(ctx, zone, certID)
 	isNew := errors.Is(existsErr, store.ErrNotFound)
 	if existsErr != nil && !isNew {
 		return store.ZoneCertificateRecord{}, existsErr
+	}
+	if restrictOwner != "" && !isNew {
+		if existing.Data.Scope != store.ZoneCertScopeRecord ||
+			!strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(existing.Data.RecordName), "."), restrictOwner) {
+			return store.ZoneCertificateRecord{}, ErrForbidden
+		}
 	}
 	if isNew {
 		if err := s.checkCertQuotas(ctx, zone, zoneInfo); err != nil {
@@ -1249,14 +1276,22 @@ func (s *ZoneCertService) ConfigureZoneCertificate(ctx context.Context, zone dns
 	// Resolve or auto-create bound ManagedKey.
 	keyID := strings.TrimSpace(req.KeyID)
 	if keyID == "" {
-		if data.KeyID != "" {
+		switch {
+		case data.KeyID != "":
 			keyID = data.KeyID
-		} else {
+		case data.Scope == store.ZoneCertScopeRecord:
+			keyID = makeManagedKeySlug(certID)
+		default:
 			keyID = store.DefaultManagedKeyID
 		}
 	}
 	if !store.ValidManagedKeyID(keyID) {
 		return store.ZoneCertificateRecord{}, fmt.Errorf("cert: invalid key_id %q: %w", keyID, store.ErrInvalidInput)
+	}
+	if restrictOwner != "" {
+		if req.KeyIsGlobal || strings.EqualFold(keyID, store.DefaultManagedKeyID) {
+			return store.ZoneCertificateRecord{}, ErrForbidden
+		}
 	}
 	keyZone := zone
 	if req.KeyIsGlobal {
@@ -1301,6 +1336,10 @@ func (s *ZoneCertService) ConfigureZoneCertificate(ctx context.Context, zone dns
 		}
 		defer verPriv.Clear()
 
+		ownerRec := restrictOwner
+		if ownerRec == "" && data.Scope == store.ZoneCertScopeRecord && data.RecordName != "" && !req.KeyIsGlobal && keyID != store.DefaultManagedKeyID {
+			ownerRec = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(data.RecordName), "."))
+		}
 		mkData := store.ManagedKeyData{
 			Algorithm:      string(genKey.Algorithm),
 			KeyBits:        genKey.info.KeyBits,
@@ -1310,6 +1349,7 @@ func (s *ZoneCertService) ConfigureZoneCertificate(ctx context.Context, zone dns
 			NextVersion:    2,
 			RotateOnRenew:  data.EffectiveRotateOnRenew(),
 			Bindings:       []string{certID},
+			OwnerRecord:    ownerRec,
 			CreatedAt:      &now,
 			UpdatedAt:      &now,
 		}
@@ -1329,6 +1369,9 @@ func (s *ZoneCertService) ConfigureZoneCertificate(ctx context.Context, zone dns
 	case mkErr != nil:
 		return store.ZoneCertificateRecord{}, mkErr
 	default:
+		if restrictOwner != "" && !strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(mkRec.Data.OwnerRecord), "."), restrictOwner) {
+			return store.ZoneCertificateRecord{}, ErrForbidden
+		}
 		mkAlg, err := NormalizeAlgorithmName(mkRec.Data.Algorithm)
 		if err != nil {
 			return store.ZoneCertificateRecord{}, err
@@ -1425,6 +1468,12 @@ func (s *ZoneCertService) CreateRecordCertificate(ctx context.Context, zone dns.
 	if strings.HasPrefix(recNorm, "*.") {
 		return store.ZoneCertificateRecord{}, fmt.Errorf("%w: record-scoped certificate cannot target a wildcard", ErrInvalidSAN)
 	}
+	restrictOwner := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(req.RestrictKeyToOwnerRecord), "."))
+	if restrictOwner != "" {
+		if !strings.EqualFold(recNorm, restrictOwner) || req.KeyIsGlobal {
+			return store.ZoneCertificateRecord{}, ErrForbidden
+		}
+	}
 
 	certID := strings.TrimSpace(req.CertID)
 	if certID == "" {
@@ -1487,6 +1536,11 @@ func (s *ZoneCertService) CreateRecordCertificate(ctx context.Context, zone dns.
 	}
 	if !store.ValidManagedKeyID(keyID) {
 		return store.ZoneCertificateRecord{}, fmt.Errorf("cert: invalid key_id %q: %w", keyID, store.ErrInvalidInput)
+	}
+	if restrictOwner != "" {
+		if req.KeyIsGlobal || strings.EqualFold(keyID, store.DefaultManagedKeyID) {
+			return store.ZoneCertificateRecord{}, ErrForbidden
+		}
 	}
 	keyZone := zone
 	if req.KeyIsGlobal {
@@ -1559,6 +1613,9 @@ func (s *ZoneCertService) CreateRecordCertificate(ctx context.Context, zone dns.
 	case mkErr != nil:
 		return store.ZoneCertificateRecord{}, mkErr
 	default:
+		if restrictOwner != "" && !strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(mkRec.Data.OwnerRecord), "."), restrictOwner) {
+			return store.ZoneCertificateRecord{}, ErrForbidden
+		}
 		mkAlg, err := NormalizeAlgorithmName(mkRec.Data.Algorithm)
 		if err != nil {
 			return store.ZoneCertificateRecord{}, err
@@ -1780,6 +1837,16 @@ func (s *ZoneCertService) UploadManualCertificate(
 	if !store.ValidZoneCertID(certID) {
 		return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, fmt.Errorf("cert: invalid cert_id %q: %w", certID, store.ErrInvalidInput)
 	}
+	restrictOwner := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(req.RestrictKeyMatchToOwnerRecord), "."))
+	disallowGlobal := req.DisallowGlobalKeyMatch || restrictOwner != ""
+	if disallowGlobal && req.KeyIsGlobal {
+		return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, ErrForbidden
+	}
+	if restrictOwner != "" {
+		if certID == store.DefaultZoneCertID || strings.EqualFold(strings.TrimSpace(req.KeyID), store.DefaultManagedKeyID) {
+			return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, ErrForbidden
+		}
+	}
 
 	now := s.now()
 	parsed, err := parseAndValidateZoneCertChain(req.CertPEM, zone, now, req.AllowExpired)
@@ -1796,6 +1863,13 @@ func (s *ZoneCertService) UploadManualCertificate(
 		if err := s.checkCertQuotas(ctx, zone, zoneInfo); err != nil {
 			return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
 		}
+		if restrictOwner != "" {
+			if rawRN := strings.TrimSpace(req.RecordName); rawRN != "" &&
+				!strings.EqualFold(strings.TrimSuffix(rawRN, "."), restrictOwner) {
+				return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, ErrForbidden
+			}
+			req.RecordName = restrictOwner
+		}
 		if strings.TrimSpace(req.RecordName) != "" {
 			recNorm, err := ValidateSANForZone(zone, req.RecordName)
 			if err != nil {
@@ -1808,9 +1882,15 @@ func (s *ZoneCertService) UploadManualCertificate(
 				return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, fmt.Errorf("%w: uploaded certificate SANs %v do not cover record %q", ErrInvalidSAN, parsed.sans, recNorm)
 			}
 		}
-	} else if existing.Data.Scope == store.ZoneCertScopeRecord && existing.Data.RecordName != "" {
-		if !certSANsCoverName(parsed.sans, existing.Data.RecordName) {
-			return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, fmt.Errorf("%w: uploaded certificate SANs %v do not cover record %q", ErrInvalidSAN, parsed.sans, existing.Data.RecordName)
+	} else {
+		if restrictOwner != "" && (existing.Data.Scope != store.ZoneCertScopeRecord ||
+			!strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(existing.Data.RecordName), "."), restrictOwner)) {
+			return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, ErrForbidden
+		}
+		if existing.Data.Scope == store.ZoneCertScopeRecord && existing.Data.RecordName != "" {
+			if !certSANsCoverName(parsed.sans, existing.Data.RecordName) {
+				return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, fmt.Errorf("%w: uploaded certificate SANs %v do not cover record %q", ErrInvalidSAN, parsed.sans, existing.Data.RecordName)
+			}
 		}
 	}
 
@@ -1866,6 +1946,12 @@ func (s *ZoneCertService) UploadManualCertificate(
 		if !store.ValidManagedKeyID(targetKeyID) {
 			return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, fmt.Errorf("cert: invalid key_id %q: %w", targetKeyID, store.ErrInvalidInput)
 		}
+		if disallowGlobal && targetKeyIsGlobal {
+			return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, ErrForbidden
+		}
+		if restrictOwner != "" && (targetKeyIsGlobal || strings.EqualFold(targetKeyID, store.DefaultManagedKeyID)) {
+			return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, ErrForbidden
+		}
 
 		targetKeyZone := zone
 		if targetKeyIsGlobal {
@@ -1882,6 +1968,14 @@ func (s *ZoneCertService) UploadManualCertificate(
 			boundPrivPEM = bytes.Clone(verPriv.PKCS8PEM)
 			boundPubPEM = []byte(verData.PublicKeyPEM)
 
+			ownerRec := restrictOwner
+			if ownerRec == "" && !targetKeyIsGlobal && targetKeyID != store.DefaultManagedKeyID {
+				if !isNew && existing.Data.Scope == store.ZoneCertScopeRecord && existing.Data.RecordName != "" {
+					ownerRec = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(existing.Data.RecordName), "."))
+				} else if isNew && strings.TrimSpace(req.RecordName) != "" {
+					ownerRec = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(req.RecordName), "."))
+				}
+			}
 			mkData := store.ManagedKeyData{
 				Algorithm:      string(privKey.Algorithm),
 				KeyBits:        privKey.info.KeyBits,
@@ -1889,6 +1983,7 @@ func (s *ZoneCertService) UploadManualCertificate(
 				CurrentVersion: 1,
 				NextVersion:    2,
 				Bindings:       []string{certID},
+				OwnerRecord:    ownerRec,
 				CreatedAt:      &now,
 				UpdatedAt:      &now,
 			}
@@ -1909,6 +2004,9 @@ func (s *ZoneCertService) UploadManualCertificate(
 		case mkErr != nil:
 			return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, mkErr
 		default:
+			if restrictOwner != "" && !strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(mkRec.Data.OwnerRecord), "."), restrictOwner) {
+				return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, ErrForbidden
+			}
 			// Create vN+1 on existing key and retire vN.
 			nextKeyVer := mkRec.Data.NextVersion
 			if nextKeyVer <= mkRec.Data.CurrentVersion {
@@ -1966,8 +2064,8 @@ func (s *ZoneCertService) UploadManualCertificate(
 		boundKeyID = targetKeyID
 		boundKeyAlg = string(privKey.Algorithm)
 	} else {
-		// Match against existing managed keys in zone (and global vault).
-		matchedZone, matchedGlobal, matchedVer, err := s.findMatchingManagedKeyVersion(ctx, zone, req.KeyID, req.KeyIsGlobal, parsed.leafSPKIDER)
+		// Match against existing managed keys in zone (and global vault when allowed).
+		matchedZone, matchedGlobal, matchedVer, err := s.findMatchingManagedKeyVersion(ctx, zone, req.KeyID, req.KeyIsGlobal, restrictOwner, disallowGlobal, parsed.leafSPKIDER)
 		if err != nil {
 			return store.ZoneCertificateRecord{}, store.ZoneCertificateVersionRecord{}, err
 		}
@@ -2160,9 +2258,11 @@ func (s *ZoneCertService) findMatchingManagedKeyVersion(
 	zone dns.Name,
 	preferredKeyID string,
 	preferredGlobal bool,
+	restrictOwner string,
+	disallowGlobal bool,
 	leafSPKIDER []byte,
 ) (dns.Name, bool, store.ManagedKeyVersionRecord, error) {
-	checkVersions := func(keyZone dns.Name, isGlobal bool, keyID string) (store.ManagedKeyVersionRecord, bool, error) {
+	checkVersions := func(keyZone dns.Name, keyID string) (store.ManagedKeyVersionRecord, bool, error) {
 		versions, err := s.store.ListManagedKeyVersions(ctx, keyZone, keyID)
 		if err != nil {
 			return store.ManagedKeyVersionRecord{}, false, err
@@ -2181,12 +2281,40 @@ func (s *ZoneCertService) findMatchingManagedKeyVersion(
 		return store.ManagedKeyVersionRecord{}, false, nil
 	}
 
+	ownerAllowed := func(k store.ManagedKeyRecord) bool {
+		if k.Zone.IsRoot() && (disallowGlobal || restrictOwner != "") {
+			return false
+		}
+		if restrictOwner == "" {
+			return true
+		}
+		if strings.EqualFold(k.KeyID, store.DefaultManagedKeyID) {
+			return false
+		}
+		return strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(k.Data.OwnerRecord), "."), restrictOwner)
+	}
+
 	if preferredKeyID != "" {
+		if (disallowGlobal || restrictOwner != "") && preferredGlobal {
+			return dns.Name{}, false, store.ManagedKeyVersionRecord{}, ErrForbidden
+		}
+		if restrictOwner != "" {
+			if strings.EqualFold(preferredKeyID, store.DefaultManagedKeyID) {
+				return dns.Name{}, false, store.ManagedKeyVersionRecord{}, ErrForbidden
+			}
+			mkRec, mkErr := s.store.GetManagedKey(ctx, zone, preferredKeyID)
+			if mkErr == nil && !ownerAllowed(mkRec) {
+				return dns.Name{}, false, store.ManagedKeyVersionRecord{}, ErrForbidden
+			}
+			if mkErr != nil && !errors.Is(mkErr, store.ErrNotFound) {
+				return dns.Name{}, false, store.ManagedKeyVersionRecord{}, mkErr
+			}
+		}
 		kz := zone
 		if preferredGlobal {
 			kz = dns.Name{}
 		}
-		v, ok, err := checkVersions(kz, preferredGlobal, preferredKeyID)
+		v, ok, err := checkVersions(kz, preferredKeyID)
 		if err != nil {
 			return dns.Name{}, false, store.ManagedKeyVersionRecord{}, err
 		}
@@ -2196,20 +2324,46 @@ func (s *ZoneCertService) findMatchingManagedKeyVersion(
 		return dns.Name{}, false, store.ManagedKeyVersionRecord{}, ErrCertificateNoMatchingKey
 	}
 
-	// Scan zone keys first, then global keys.
+	// Scan allowed zone keys first.
 	z := zone.Lower()
-	if zoneKeys, err := s.store.ListManagedKeys(ctx, &z); err == nil {
+	zoneKeys, zErr := s.store.ListManagedKeys(ctx, &z)
+	if zErr == nil {
 		for _, k := range zoneKeys {
-			if v, ok, err := checkVersions(z, false, k.KeyID); err == nil && ok {
+			if !ownerAllowed(k) {
+				continue
+			}
+			if v, ok, err := checkVersions(z, k.KeyID); err == nil && ok {
 				return z, false, v, nil
 			}
 		}
 	}
 	empty := dns.Name{}
+	if !disallowGlobal && restrictOwner == "" {
+		if globalKeys, err := s.store.ListManagedKeys(ctx, &empty); err == nil {
+			for _, k := range globalKeys {
+				if v, ok, err := checkVersions(empty, k.KeyID); err == nil && ok {
+					return empty, true, v, nil
+				}
+			}
+		}
+		return dns.Name{}, false, store.ManagedKeyVersionRecord{}, ErrCertificateNoMatchingKey
+	}
+	// Self-service caller: never bind to a disallowed zone key or global key; if the uploaded
+	// certificate's public key matches one of those forbidden keys, return ErrForbidden explicitly.
+	if zErr == nil {
+		for _, k := range zoneKeys {
+			if ownerAllowed(k) {
+				continue
+			}
+			if _, ok, err := checkVersions(z, k.KeyID); err == nil && ok {
+				return dns.Name{}, false, store.ManagedKeyVersionRecord{}, ErrForbidden
+			}
+		}
+	}
 	if globalKeys, err := s.store.ListManagedKeys(ctx, &empty); err == nil {
 		for _, k := range globalKeys {
-			if v, ok, err := checkVersions(empty, true, k.KeyID); err == nil && ok {
-				return empty, true, v, nil
+			if _, ok, err := checkVersions(empty, k.KeyID); err == nil && ok {
+				return dns.Name{}, false, store.ManagedKeyVersionRecord{}, ErrForbidden
 			}
 		}
 	}

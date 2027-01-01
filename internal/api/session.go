@@ -371,7 +371,11 @@ func routeKeyAuditMeta(r *request) (category, action, target, opLabel string, ok
 		}
 		return "", "", "", "", false
 	case t.path == "/zones/{zone}/certificate/history/{version}" || t.path == "/zones/{zone}/certificates/{cert}/history/{version}":
-		if r.query.Get("include_private") == "true" {
+		q := r.query
+		if q == nil && r.http != nil && r.http.URL != nil {
+			q = r.http.URL.Query()
+		}
+		if q.Get("include_private") == "true" {
 			return "zone_cert", "zone_cert.download_history_private_key", safeZoneAuditTarget(r), "Historical certificate private key download", true
 		}
 		return "", "", "", "", false
@@ -379,8 +383,22 @@ func routeKeyAuditMeta(r *request) (category, action, target, opLabel string, ok
 		return "zone_cert", "zone_cert.revoke", safeZoneAuditTarget(r), "Zone certificate revocation", true
 	case t.path == "/zones/{zone}/certificate/upload" || t.path == "/zones/{zone}/certificates/{cert}/upload":
 		return "zone_cert", "zone_cert.upload", safeZoneAuditTarget(r), "Zone certificate upload", true
+	case t.method == http.MethodDelete && (t.path == "/zones/{zone}/certificate" || t.path == "/zones/{zone}/certificates/{cert}"):
+		return "zone_cert", "zone_cert.delete", safeZoneAuditTarget(r), "Zone certificate deletion", true
+	case t.method == http.MethodPost && t.path == "/zones/{zone}/keys":
+		return "managed_key", "managed_key.create", safeZoneAuditTarget(r), "Managed key operation", true
+	case t.method == http.MethodDelete && t.path == "/zones/{zone}/keys/{key}":
+		return "managed_key", "managed_key.delete", safeZoneAuditTarget(r), "Managed key deletion", true
+	case t.method == http.MethodPost && t.path == "/zones/{zone}/keys/{key}/rotate":
+		return "managed_key", "managed_key.rotate", safeZoneAuditTarget(r), "Managed key rotation", true
 	case t.path == "/zones/{zone}/keys/{key}/versions/{version}/private" || t.path == "/zones/{zone}/keys/{key}/versions/{version}/export":
 		return "managed_key", "managed_key.download_private", safeZoneAuditTarget(r), "Managed private key download", true
+	case t.method == http.MethodPost && t.path == "/keys/managed":
+		return "managed_key", "managed_key.create", "global", "Global managed key operation", true
+	case t.method == http.MethodDelete && t.path == "/keys/managed/{key}":
+		return "managed_key", "managed_key.delete", "global", "Global managed key deletion", true
+	case t.method == http.MethodPost && t.path == "/keys/managed/{key}/rotate":
+		return "managed_key", "managed_key.rotate", "global", "Global managed key rotation", true
 	case t.path == "/keys/managed/{key}/versions/{version}/private" || t.path == "/keys/managed/{key}/versions/{version}/export":
 		return "managed_key", "managed_key.download_private", "global", "Global managed private key download", true
 	case t.path == "/keys/zone-certificates/accounts/{profile}/roll-key":
@@ -418,15 +436,45 @@ func (a *API) auditKeyFailure(r *request, p *problem) {
 
 	fields := make([]ulog.Field, 0, 5)
 	details := make([]string, 0, 5)
-	if category == "dnssec" || category == "tsig" {
+	if category == "dnssec" || category == "tsig" || category == "zone_cert" || category == "managed_key" {
 		zoneName := safeZoneAuditTarget(r)
 		if zoneName != "" {
 			fields = append(fields, ulog.String("zone", zoneName))
 		}
 	}
 	keyID := r.keyID
-	if keyID == "" && (category == "dnssec" || category == "tsig") && len(r.params) > 1 && isVersion(r.params[1]) {
-		keyID = r.params[1]
+	if keyID == "" {
+		switch category {
+		case "dnssec", "tsig":
+			if len(r.params) > 1 && isVersion(r.params[1]) {
+				keyID = r.params[1]
+			}
+		case "zone_cert":
+			switch {
+			case strings.HasPrefix(r.route.path, "/zones/{zone}/certificate/") || r.route.path == "/zones/{zone}/certificate":
+				keyID = store.DefaultZoneCertID
+			case strings.HasPrefix(r.route.path, "/zones/{zone}/certificates/{cert}") && len(r.params) > 1:
+				if cid := strings.ToLower(strings.TrimSuffix(r.params[1], ".")); store.ValidZoneCertID(cid) {
+					keyID = cid
+				}
+			case r.route.path == "/keys/zone-certificates/accounts/{profile}/roll-key" && len(r.params) > 0:
+				if prof := strings.ToLower(r.params[0]); store.ValidZoneCertProfileName(prof) {
+					keyID = prof
+					target = prof
+				}
+			}
+		case "managed_key":
+			switch {
+			case strings.HasPrefix(r.route.path, "/zones/{zone}/keys/{key}") && len(r.params) > 1:
+				if kid := strings.ToLower(r.params[1]); store.ValidManagedKeyID(kid) {
+					keyID = kid
+				}
+			case strings.HasPrefix(r.route.path, "/keys/managed/{key}") && len(r.params) > 0:
+				if kid := strings.ToLower(r.params[0]); store.ValidManagedKeyID(kid) {
+					keyID = kid
+				}
+			}
+		}
 	}
 	if keyID != "" {
 		fields = append(fields, ulog.String("id", keyID))

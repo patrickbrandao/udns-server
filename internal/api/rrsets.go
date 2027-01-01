@@ -1030,10 +1030,16 @@ func (a *API) putRRset(r *request) (reply, error) {
 	if err := f.done(); err != nil {
 		return reply{}, err
 	}
-	result, err := a.editRRsets(r, view, []store.RRsetEdit{{
+	edits := []store.RRsetEdit{{
 		EditItem: store.EditItem{Key: store.RRsetViewKey(r.zone, view, id.Name, id.Type), Base: r.base, Value: value},
 		Meta:     meta,
-	}})
+	}}
+	if view == "" && meta != nil && meta.SetAutoCertificate {
+		if cerr := a.prevalidateRRsetAutoCertificates(r, view, edits); cerr != nil {
+			return reply{}, cerr
+		}
+	}
+	result, err := a.editRRsets(r, view, edits)
 	if err != nil {
 		return reply{}, a.setProblem(r, view, id, err)
 	}
@@ -1230,6 +1236,11 @@ func (a *API) createBatch(r *request) (reply, error) {
 	}
 	if err := f.done(); err != nil {
 		return reply{}, err
+	}
+	if view == "" {
+		if cerr := a.prevalidateRRsetAutoCertificates(r, view, items); cerr != nil {
+			return reply{}, cerr
+		}
 	}
 	result, err := a.editRRsets(r, view, items)
 	if e, ok := errors.AsType[*store.ConflictError](err); ok {

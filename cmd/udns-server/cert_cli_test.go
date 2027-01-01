@@ -254,6 +254,7 @@ func TestCertStatusOfflineAndCompletionIncludesCert(t *testing.T) {
 		{runCertPull, []string{"--url", "https://example.com", "--zone", "example.com", "--out", dir}},
 		{runCertPull, []string{"--url", "https://example.com", "--token", "t", "--out", dir}},
 		{runCertPull, []string{"--url", "https://example.com", "--token", "t", "--zone", "example.com"}},
+		{runCertPull, []string{"--url", "https://example.com", "--token", "t", "--zone", "example.com", "--out", dir, "--once=false", "--watch=false"}},
 	} {
 		out.Reset()
 		errBuf.Reset()
@@ -361,4 +362,64 @@ func seedZoneForTest(t *testing.T, db *store.Store, name string) error {
 		},
 	})
 	return err
+}
+
+func TestCertPullHTTPWarningAndRedirectHardening(t *testing.T) {
+	// 1. Non-loopback http:// emits a clear warning to stderr; loopback does not.
+	if !isLoopbackHost("127.0.0.1") || !isLoopbackHost("::1") || !isLoopbackHost("localhost") {
+		t.Fatalf("expected loopback hosts to be recognized")
+	}
+	if isLoopbackHost("dns.example.com") || isLoopbackHost("192.0.2.10") {
+		t.Fatalf("non-loopback hosts must not be treated as loopback")
+	}
+
+	var outBuf, errBuf bytes.Buffer
+	sys := newSystem(&outBuf, &errBuf)
+	// Port 99999 fails immediately in net.Dial without network I/O, after emitting the warning.
+	code := runCertPull(sys, []string{
+		"--url", "http://example.invalid:99999", "--token", "tok", "--zone", "example.com", "--out", t.TempDir(),
+	})
+	if code != exitFailure {
+		t.Fatalf("expected failure connecting to example.invalid:99999, got %d", code)
+	}
+	if !strings.Contains(errBuf.String(), "warning: using unencrypted http://") {
+		t.Fatalf("expected plaintext http warning on non-loopback host, got stderr=%q", errBuf.String())
+	}
+
+	// 2. CheckRedirect refuses https -> http downgrade and strips Authorization on cross-origin redirect.
+	client, err := buildCertPullHTTPClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.CheckRedirect == nil {
+		t.Fatal("expected non-nil CheckRedirect")
+	}
+
+	ctx := t.Context()
+	httpsOrig, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://dns.example.com/api/v1/zones/example.com/certificate/bundle", http.NoBody)
+	httpsOrig.Header.Set("Authorization", "Bearer secret-tok")
+
+	httpDowngrade, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://dns.example.com/redirected", http.NoBody)
+	httpDowngrade.Header.Set("Authorization", "Bearer secret-tok")
+	if err := client.CheckRedirect(httpDowngrade, []*http.Request{httpsOrig}); err == nil {
+		t.Fatalf("expected error on https -> http redirect downgrade")
+	}
+
+	crossOrigin, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://other.example.net/bundle", http.NoBody)
+	crossOrigin.Header.Set("Authorization", "Bearer secret-tok")
+	if err := client.CheckRedirect(crossOrigin, []*http.Request{httpsOrig}); err != nil {
+		t.Fatalf("cross-origin https redirect should strip Authorization without error, got %v", err)
+	}
+	if got := crossOrigin.Header.Get("Authorization"); got != "" {
+		t.Fatalf("Authorization header leaked across origin redirect: %q", got)
+	}
+
+	sameOrig, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://dns.example.com:443/v2/bundle", http.NoBody)
+	sameOrig.Header.Set("Authorization", "Bearer secret-tok")
+	if err := client.CheckRedirect(sameOrig, []*http.Request{httpsOrig}); err != nil {
+		t.Fatalf("same-origin https redirect failed: %v", err)
+	}
+	if got := sameOrig.Header.Get("Authorization"); got != "Bearer secret-tok" {
+		t.Fatalf("same-origin redirect unexpectedly stripped Authorization: %q", got)
+	}
 }

@@ -28,7 +28,7 @@ func (s *Server) zoneCertConfig() config.ZoneCertificatesConfig {
 		DefaultProfile:         config.DefaultZoneCertProfile,
 		DefaultIncludeApex:     true,
 		DefaultIncludeWildcard: true,
-		DefaultKeyAlgorithm:    "ecdsa-p384",
+		DefaultKeyAlgorithm:    "auto",
 		RenewBeforeFraction:    0.333,
 		MaxSANsPerCert:         25,
 		MaxCertsPerZone:        50,
@@ -127,42 +127,263 @@ func (s *Server) maybeAutoEnableZoneCert(r *request, zone dns.Name, explicit *bo
 	}
 }
 
-func (s *Server) maybeSyncRecordCertFromRRset(r *request, zone, owner dns.Name, meta *store.RRsetMetaPatch) {
-	if meta == nil || !meta.SetAutoCertificate || !meta.AutoCertificate {
-		return
+func (s *Server) prevalidateRRsetAutoCertificates(r *request, zone dns.Name, view string, edits []store.RRsetEdit) error {
+	if view != "" {
+		return nil
 	}
-	if !s.isZoneDNS01Enabled(r, zone) {
-		return
+	var (
+		checkedZone   bool
+		zoneInfo      store.ZoneInfo
+		isZoneManager bool
+		dns01         bool
+		cfg           config.ZoneCertificatesConfig
+		svc           *cert.ZoneCertService
+		existingCount int
+		tenantLimit   int
+		tenantCount   int
+		newCertIDs    map[string]bool
+	)
+	for _, it := range edits {
+		meta := it.Meta
+		if meta == nil || !meta.SetAutoCertificate {
+			continue
+		}
+		recFQDN := it.Key.Name.Lower()
+		if recFQDN.Equal(zone) || strings.HasPrefix(recFQDN.String(), "*.") {
+			continue
+		}
+		if !checkedZone {
+			dns01 = s.isZoneDNS01Enabled(r, zone)
+			isZoneManager = r.caller.CanManageZoneCertificate(r, zone) == nil
+			cfg = s.zoneCertConfig()
+			var err error
+			svc, err = s.zoneCertService()
+			if err != nil {
+				return err
+			}
+			checkedZone = true
+		}
+		certID := strings.TrimSuffix(recFQDN.String(), ".")
+		existing, gerr := s.Store.GetZoneCertificate(r, zone, certID)
+		if gerr != nil && !errors.Is(gerr, store.ErrNotFound) {
+			return gerr
+		}
+		if !meta.AutoCertificate {
+			if gerr == nil && existing.Data.Enabled {
+				if err := r.caller.CanManageRecordCertificate(r, zone, recFQDN, dns01); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if err := r.caller.CanManageRecordCertificate(r, zone, recFQDN, dns01); err != nil {
+			return err
+		}
+		var err error
+		zoneInfo, err = svc.CheckZoneEligible(zone)
+		if err != nil {
+			return mapZoneCertError(err)
+		}
+		if gerr == nil && !isZoneManager && existing.Data.Scope != store.ZoneCertScopeRecord {
+			return auth.ErrForbidden
+		}
+
+		effectiveKeyID := meta.CertificateKeyID
+		if effectiveKeyID == "" && gerr == nil {
+			effectiveKeyID = existing.Data.KeyID
+		}
+		if !isZoneManager {
+			if err := s.checkSelfServiceKeyBinding(r, zone, certID, effectiveKeyID, false); err != nil {
+				return err
+			}
+			if err := s.validateSelfServiceExtraSANs(r, zone, meta.CertificateExtraSANs, dns01); err != nil {
+				return err
+			}
+		}
+		if effectiveKeyID != "" {
+			if !store.ValidManagedKeyID(effectiveKeyID) {
+				return invalid("invalid_request", fieldFinding("certificate_key_id", "Must be a valid managed key identifier."))
+			}
+			if mkRec, mkErr := s.Store.GetManagedKey(r, zone, effectiveKeyID); mkErr == nil {
+				alg, aerr := cert.NormalizeAlgorithmName(mkRec.Data.Algorithm)
+				if aerr != nil {
+					return mapZoneCertError(aerr)
+				}
+				if info, ok := cert.LookupAlgorithm(alg); !ok || !info.CanSign {
+					return mapZoneCertError(fmt.Errorf("%w: algorithm %s cannot sign TLS certificates", cert.ErrUnsupportedAlgorithm, alg))
+				}
+			}
+		}
+
+		profileName := strings.TrimSpace(meta.CertificateProfile)
+		if profileName == "" && gerr == nil {
+			profileName = existing.Data.Profile
+		}
+		if profileName == "" {
+			profileName = cfg.DefaultProfile
+		}
+		if profileName == "" {
+			profileName = config.DefaultZoneCertProfile
+		}
+		if len(cfg.Profiles) > 0 {
+			if _, ok := cfg.Profiles[profileName]; !ok {
+				return mapZoneCertError(fmt.Errorf("%w: %q", cert.ErrInvalidProfile, profileName))
+			}
+		}
+
+		desiredData := store.ZoneCertificateData{
+			CertID:     certID,
+			Scope:      store.ZoneCertScopeRecord,
+			RecordName: certID,
+			ExtraSANs:  meta.CertificateExtraSANs,
+		}
+		if gerr == nil && !meta.SetCertificateExtraSANs {
+			desiredData.ExtraSANs = existing.Data.ExtraSANs
+		}
+		if _, err := cert.ComputeDesiredSANs(zone, desiredData, cfg.MaxSANsPerCert); err != nil {
+			return mapZoneCertError(err)
+		}
+
+		if errors.Is(gerr, store.ErrNotFound) {
+			if newCertIDs == nil {
+				newCertIDs = make(map[string]bool)
+				zCerts, lerr := s.Store.ListZoneCertificates(r, &zone)
+				if lerr != nil {
+					return lerr
+				}
+				existingCount = len(zCerts)
+				if zoneInfo.TenantID != "" {
+					if it, terr := s.Store.Item(r, store.TenantKey(zoneInfo.TenantID)); terr == nil {
+						var payload struct {
+							Quotas struct {
+								MaxZoneCertificates int `json:"max_zone_certificates"`
+							} `json:"quotas"`
+						}
+						if json.Unmarshal(it.Value.Data, &payload) == nil && payload.Quotas.MaxZoneCertificates > 0 {
+							tenantLimit = payload.Quotas.MaxZoneCertificates
+							allCerts, aerr := s.Store.ListZoneCertificates(r, nil)
+							if aerr != nil {
+								return aerr
+							}
+							for _, c := range allCerts {
+								if czi, ok := s.Store.ZoneInfo(store.ZoneKey(c.Zone)); ok && czi.TenantID == zoneInfo.TenantID {
+									if c.Data.Enabled || c.Data.CurrentVersion > 0 {
+										tenantCount++
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			if !newCertIDs[certID] {
+				newCertIDs[certID] = true
+				maxPerZone := cfg.MaxCertsPerZone
+				if maxPerZone <= 0 {
+					maxPerZone = config.DefaultZoneCertMaxCertsPerZone
+				}
+				if existingCount+len(newCertIDs) > maxPerZone {
+					return mapZoneCertError(fmt.Errorf("%w: zone %s already has %d certificates (max %d)", cert.ErrZoneCertLimitExceeded, zone, existingCount, maxPerZone))
+				}
+				if tenantLimit > 0 && tenantCount+len(newCertIDs) > tenantLimit {
+					return mapZoneCertError(fmt.Errorf("%w: tenant %q has %d active certificates (max %d)", cert.ErrTenantCertQuotaExceeded, zoneInfo.TenantID, tenantCount, tenantLimit))
+				}
+			}
+		}
 	}
-	if err := r.caller.CanManageRecordCertificate(r, zone, owner.Lower(), true); err != nil {
-		return
+	return nil
+}
+
+func (s *Server) syncRecordCertFromRRset(r *request, zone, owner dns.Name, meta *store.RRsetMetaPatch) error {
+	if meta == nil || !meta.SetAutoCertificate {
+		return nil
 	}
+	recFQDN := owner.Lower()
+	if recFQDN.Equal(zone) || strings.HasPrefix(recFQDN.String(), "*.") {
+		return nil
+	}
+	dns01 := s.isZoneDNS01Enabled(r, zone)
+	if err := r.caller.CanManageRecordCertificate(r, zone, recFQDN, dns01); err != nil {
+		if meta.AutoCertificate {
+			return err
+		}
+		return nil
+	}
+	isZoneManager := r.caller.CanManageZoneCertificate(r, zone) == nil
 	svc, err := s.zoneCertService()
 	if err != nil {
-		return
+		return err
 	}
-	fqdn := strings.TrimSuffix(owner.Lower().String(), ".")
-	if _, gerr := s.Store.GetZoneCertificate(r, zone, fqdn); gerr == nil {
-		_, _ = svc.ConfigureZoneCertificate(r, zone, cert.ConfigureZoneCertRequest{
-			CertID:    fqdn,
-			Enabled:   true,
-			Profile:   meta.CertificateProfile,
-			ExtraSANs: meta.CertificateExtraSANs,
-			KeyID:     meta.CertificateKeyID,
-			Actor:     cert.EditActor{Author: r.identity.Account.Name, Source: store.SourceMCP},
+	fqdn := strings.TrimSuffix(recFQDN.String(), ".")
+	restrictOwner := ""
+	if !isZoneManager {
+		restrictOwner = fqdn
+	}
+	existing, gerr := s.Store.GetZoneCertificate(r, zone, fqdn)
+	if meta.AutoCertificate {
+		if !isZoneManager {
+			if err := s.validateSelfServiceExtraSANs(r, zone, meta.CertificateExtraSANs, dns01); err != nil {
+				return err
+			}
+			keyToCheck := meta.CertificateKeyID
+			if keyToCheck == "" && gerr == nil {
+				keyToCheck = existing.Data.KeyID
+			}
+			if err := s.checkSelfServiceKeyBinding(r, zone, fqdn, keyToCheck, false); err != nil {
+				return err
+			}
+		}
+		if errors.Is(gerr, store.ErrNotFound) {
+			_, err := svc.CreateRecordCertificate(r, zone, cert.CreateRecordCertRequest{
+				CertID:                   fqdn,
+				RecordName:               fqdn,
+				Mode:                     store.ZoneCertModeACME,
+				Enabled:                  true,
+				Profile:                  meta.CertificateProfile,
+				ExtraSANs:                meta.CertificateExtraSANs,
+				KeyID:                    meta.CertificateKeyID,
+				RestrictKeyToOwnerRecord: restrictOwner,
+				Actor:                    mcpEditActor(r),
+			})
+			return mapZoneCertError(err)
+		}
+		if gerr != nil {
+			return gerr
+		}
+		req := cert.ConfigureZoneCertRequest{
+			CertID:                   fqdn,
+			Enabled:                  true,
+			Profile:                  existing.Data.Profile,
+			KeyID:                    existing.Data.KeyID,
+			RestrictKeyToOwnerRecord: restrictOwner,
+			Actor:                    mcpEditActor(r),
+		}
+		if meta.SetCertificateProfile && meta.CertificateProfile != "" {
+			req.Profile = meta.CertificateProfile
+		}
+		if meta.SetCertificateKeyID && meta.CertificateKeyID != "" {
+			req.KeyID = meta.CertificateKeyID
+		}
+		if meta.SetCertificateExtraSANs {
+			req.ExtraSANs = meta.CertificateExtraSANs
+		}
+		_, err := svc.ConfigureZoneCertificate(r, zone, req)
+		return mapZoneCertError(err)
+	}
+
+	// AutoCertificate == false: disable existing record cert if present.
+	if gerr == nil && existing.Data.Enabled {
+		_, err := svc.ConfigureZoneCertificate(r, zone, cert.ConfigureZoneCertRequest{
+			CertID:                   fqdn,
+			Enabled:                  false,
+			Profile:                  existing.Data.Profile,
+			KeyID:                    existing.Data.KeyID,
+			RestrictKeyToOwnerRecord: restrictOwner,
+			Actor:                    mcpEditActor(r),
 		})
-		return
+		return mapZoneCertError(err)
 	}
-	_, _ = svc.CreateRecordCertificate(r, zone, cert.CreateRecordCertRequest{
-		CertID:     fqdn,
-		RecordName: fqdn,
-		Mode:       store.ZoneCertModeACME,
-		Enabled:    true,
-		Profile:    meta.CertificateProfile,
-		ExtraSANs:  meta.CertificateExtraSANs,
-		KeyID:      meta.CertificateKeyID,
-		Actor:      cert.EditActor{Author: r.identity.Account.Name, Source: store.SourceMCP},
-	})
+	return nil
 }
 
 func parseOwnerFQDN(raw string) dns.Name {
@@ -208,6 +429,8 @@ func mapZoneCertError(err error) error {
 		return invalid("invalid_request", fieldFinding("cert_pem", sentence(err)))
 	case errors.Is(err, cert.ErrPassphraseTooShort):
 		return invalid("invalid_request", fieldFinding("passphrase", sentence(err)))
+	case errors.Is(err, cert.ErrForbidden):
+		return auth.ErrForbidden
 	default:
 		return err
 	}
@@ -631,7 +854,16 @@ func (s *Server) resolveVisibleZone(r *request, rawZone string) (dns.Name, error
 }
 
 func (s *Server) checkCanReadCert(r *request, zone dns.Name, rec store.ZoneCertificateRecord) error {
-	if !r.identity.HasRules && !r.identity.HasCertificates {
+	if r.identity.HasCertificates {
+		allowed, err := r.caller.CanReadCertificateScope(r, rec.CertID, parseOwnerFQDN(rec.Data.RecordName))
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return auth.ErrForbidden
+		}
+	}
+	if !r.identity.HasRules {
 		hasAcctRules, err := r.caller.HasRecordRules(r, zone)
 		if err != nil {
 			return err
@@ -665,6 +897,110 @@ func (s *Server) checkCanReadCert(r *request, zone dns.Name, rec store.ZoneCerti
 	}
 	if err := r.caller.CanDownloadZoneCertificate(r, zone, rec.CertID); err == nil {
 		return nil
+	}
+	return auth.ErrForbidden
+}
+
+func deriveDeletedCertRecord(zone dns.Name, certID string, sans []string) store.ZoneCertificateRecord {
+	rec := store.ZoneCertificateRecord{
+		Zone:   zone,
+		CertID: certID,
+		Data: store.ZoneCertificateData{
+			CertID: certID,
+			Scope:  store.ZoneCertScopeZone,
+		},
+	}
+	if certID == store.DefaultZoneCertID {
+		return rec
+	}
+	zLower := zone.Lower()
+	if candidate := parseOwnerFQDN(certID); !candidate.IsRoot() && candidate.IsSubdomainOf(zLower) && !candidate.Equal(zLower) && !strings.HasPrefix(candidate.String(), "*.") {
+		rec.Data.Scope = store.ZoneCertScopeRecord
+		rec.Data.RecordName = strings.TrimSuffix(candidate.String(), ".")
+		return rec
+	}
+	for _, san := range sans {
+		sv := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(san), "."))
+		if sv == "" || strings.HasPrefix(sv, "*.") {
+			continue
+		}
+		if candidate := parseOwnerFQDN(sv); !candidate.IsRoot() && candidate.IsSubdomainOf(zLower) && !candidate.Equal(zLower) {
+			rec.Data.Scope = store.ZoneCertScopeRecord
+			rec.Data.RecordName = sv
+			return rec
+		}
+	}
+	return rec
+}
+
+func (s *Server) checkCanReadDeletedCertHistory(r *request, zone dns.Name, certID string, sans []string) error {
+	return s.checkCanReadCert(r, zone, deriveDeletedCertRecord(zone, certID, sans))
+}
+
+func (s *Server) checkCanDownloadDeletedCertHistory(r *request, zone dns.Name, certID string, sans []string) error {
+	return s.checkCanDownloadCert(r, zone, deriveDeletedCertRecord(zone, certID, sans))
+}
+
+func (s *Server) validateSelfServiceExtraSANs(r *request, zone dns.Name, extraSANs []string, dns01 bool) error {
+	for _, raw := range extraSANs {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		if err := r.caller.CanManageRecordCertificate(r, zone, parseOwnerFQDN(raw), dns01); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Server) checkSelfServiceKeyBinding(r *request, zone dns.Name, recordName, keyID string, keyIsGlobal bool) error {
+	if keyIsGlobal {
+		return auth.ErrForbidden
+	}
+	normOwner := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(recordName), "."))
+	normKey := strings.ToLower(strings.TrimSpace(keyID))
+	if normKey == "" {
+		return nil
+	}
+	if normKey == store.DefaultManagedKeyID {
+		return auth.ErrForbidden
+	}
+	mk, err := s.Store.GetManagedKey(r, zone, normKey)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if normOwner == "" || !strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(mk.Data.OwnerRecord), "."), normOwner) {
+		return auth.ErrForbidden
+	}
+	return nil
+}
+
+func (s *Server) canReadZoneManagedKey(r *request, zone dns.Name, rec store.ManagedKeyRecord) error {
+	if !r.identity.HasRules {
+		hasAcctRules, err := r.caller.HasRecordRules(r, zone)
+		if err != nil {
+			return err
+		}
+		if !hasAcctRules {
+			if vr, verr := r.caller.ViewRole(r, zone, ""); verr != nil {
+				return verr
+			} else if vr.AtLeast(auth.Viewer) {
+				return nil
+			}
+			return auth.ErrViewAccessDenied
+		}
+	}
+	ownerFQDN := parseOwnerFQDN(rec.Data.OwnerRecord)
+	if !ownerFQDN.IsRoot() {
+		if err := r.caller.CanManageZoneManagedKey(r, zone, rec.KeyID, ownerFQDN, s.isZoneDNS01Enabled(r, zone)); err == nil {
+			return nil
+		}
+		if err := r.caller.CanDownloadZoneManagedKey(r, zone, rec.KeyID, ownerFQDN, s.isZoneDNS01Enabled(r, zone)); err == nil || errors.Is(err, auth.ErrReauthRequired) {
+			return nil
+		}
 	}
 	return auth.ErrForbidden
 }
@@ -928,26 +1264,40 @@ func (s *Server) toolConfigureZoneCertificate(r *request, args jsontext.Value) (
 		enabled = existing.Data.Enabled
 	}
 	keyIsGlobal := keyIsGlobalPtr != nil && *keyIsGlobalPtr
-	if keyIsGlobal {
-		if err := r.caller.Check(r, auth.Request{Action: auth.ManageZoneCertAccounts}); err != nil {
+	var restrictOwner string
+	if r.caller.CanManageZoneCertificate(r, zone) != nil {
+		if gerr != nil || existing.Data.Scope != store.ZoneCertScopeRecord || strings.TrimSpace(existing.Data.RecordName) == "" {
+			return nil, auth.ErrForbidden
+		}
+		dns01 := s.isZoneDNS01Enabled(r, zone)
+		if err := s.validateSelfServiceExtraSANs(r, zone, extraSANs, dns01); err != nil {
+			return nil, err
+		}
+		if err := s.checkSelfServiceKeyBinding(r, zone, existing.Data.RecordName, keyID, keyIsGlobal); err != nil {
+			return nil, err
+		}
+		restrictOwner = existing.Data.RecordName
+	} else if keyIsGlobal {
+		if err := r.caller.CanManageGlobalManagedKey(r); err != nil {
 			return nil, err
 		}
 	}
 	rec, err := svc.ConfigureZoneCertificate(r, zone, cert.ConfigureZoneCertRequest{
-		CertID:          certID,
-		Enabled:         enabled,
-		DNS01Enabled:    dns01Ptr,
-		Profile:         profile,
-		ACMEProfile:     acmeProfile,
-		IncludeApex:     incApexPtr,
-		IncludeWildcard: incWildPtr,
-		ExtraSANs:       extraSANs,
-		KeyID:           keyID,
-		KeyIsGlobal:     keyIsGlobal,
-		KeyAlgorithm:    keyAlg,
-		RotateOnRenew:   rotPtr,
-		ExpectedVersion: expectedVer,
-		Actor:           mcpEditActor(r),
+		CertID:                   certID,
+		Enabled:                  enabled,
+		DNS01Enabled:             dns01Ptr,
+		Profile:                  profile,
+		ACMEProfile:              acmeProfile,
+		IncludeApex:              incApexPtr,
+		IncludeWildcard:          incWildPtr,
+		ExtraSANs:                extraSANs,
+		KeyID:                    keyID,
+		KeyIsGlobal:              keyIsGlobal,
+		KeyAlgorithm:             keyAlg,
+		RotateOnRenew:            rotPtr,
+		RestrictKeyToOwnerRecord: restrictOwner,
+		ExpectedVersion:          expectedVer,
+		Actor:                    mcpEditActor(r),
 	})
 	if err != nil {
 		return nil, mapZoneCertError(err)
@@ -998,8 +1348,25 @@ func (s *Server) toolCreateRecordCertificate(r *request, args jsontext.Value) (a
 	if !recFQDN.Equal(zone) && !strings.HasSuffix(recFQDN.String(), "."+zone.String()) {
 		return nil, invalid("invalid_request", fieldFinding("record_name", "Must be within the zone."))
 	}
-	if err := r.caller.CanManageRecordCertificate(r, zone, recFQDN, s.isZoneDNS01Enabled(r, zone)); err != nil {
+	dns01 := s.isZoneDNS01Enabled(r, zone)
+	if err := r.caller.CanManageRecordCertificate(r, zone, recFQDN, dns01); err != nil {
 		return nil, err
+	}
+	keyIsGlobal := keyIsGlobalPtr != nil && *keyIsGlobalPtr
+	var restrictOwner string
+	recNorm := strings.TrimSuffix(recFQDN.String(), ".")
+	if r.caller.CanManageZoneCertificate(r, zone) != nil {
+		if err := s.validateSelfServiceExtraSANs(r, zone, extraSANs, dns01); err != nil {
+			return nil, err
+		}
+		if err := s.checkSelfServiceKeyBinding(r, zone, recNorm, keyID, keyIsGlobal); err != nil {
+			return nil, err
+		}
+		restrictOwner = recNorm
+	} else if keyIsGlobal {
+		if err := r.caller.CanManageGlobalManagedKey(r); err != nil {
+			return nil, err
+		}
 	}
 	if err := s.checkTenantCertQuota(r, zone); err != nil {
 		return nil, err
@@ -1017,29 +1384,24 @@ func (s *Server) toolCreateRecordCertificate(r *request, args jsontext.Value) (a
 	if enabledPtr != nil {
 		enabled = *enabledPtr
 	}
-	keyIsGlobal := keyIsGlobalPtr != nil && *keyIsGlobalPtr
-	if keyIsGlobal {
-		if err := r.caller.Check(r, auth.Request{Action: auth.ManageZoneCertAccounts}); err != nil {
-			return nil, err
-		}
-	}
 	svc, err := s.zoneCertService()
 	if err != nil {
 		return nil, err
 	}
 	rec, err := svc.CreateRecordCertificate(r, zone, cert.CreateRecordCertRequest{
-		CertID:        certID,
-		RecordName:    recordName,
-		Mode:          mode,
-		Enabled:       enabled,
-		Profile:       profile,
-		ACMEProfile:   acmeProfile,
-		ExtraSANs:     extraSANs,
-		KeyID:         keyID,
-		KeyIsGlobal:   keyIsGlobal,
-		KeyAlgorithm:  keyAlg,
-		RotateOnRenew: rotPtr,
-		Actor:         mcpEditActor(r),
+		CertID:                   certID,
+		RecordName:               recordName,
+		Mode:                     mode,
+		Enabled:                  enabled,
+		Profile:                  profile,
+		ACMEProfile:              acmeProfile,
+		ExtraSANs:                extraSANs,
+		KeyID:                    keyID,
+		KeyIsGlobal:              keyIsGlobal,
+		KeyAlgorithm:             keyAlg,
+		RotateOnRenew:            rotPtr,
+		RestrictKeyToOwnerRecord: restrictOwner,
+		Actor:                    mcpEditActor(r),
 	})
 	if err != nil {
 		return nil, mapZoneCertError(err)
@@ -1186,26 +1548,53 @@ func (s *Server) toolUploadZoneCertificate(r *request, args jsontext.Value) (any
 		certID = store.DefaultZoneCertID
 	}
 	certID = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(certID), "."))
-	if existing, gerr := s.Store.GetZoneCertificate(r, zone, certID); gerr == nil {
+	existing, gerr := s.Store.GetZoneCertificate(r, zone, certID)
+	var (
+		restrictOwner  string
+		disallowGlobal bool
+		recordName     string
+	)
+	switch {
+	case gerr == nil:
 		if err := s.checkCanManageCert(r, zone, existing); err != nil {
 			return nil, err
 		}
-	} else if errors.Is(gerr, store.ErrNotFound) {
-		if certID != store.DefaultZoneCertID {
-			return nil, notFound()
-		}
-		if err := r.caller.CanManageZoneCertificate(r, zone); err != nil {
-			return nil, err
+	case errors.Is(gerr, store.ErrNotFound):
+		if certID == store.DefaultZoneCertID {
+			if err := r.caller.CanManageZoneCertificate(r, zone); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := r.caller.CanManageRecordCertificate(r, zone, parseOwnerFQDN(certID), s.isZoneDNS01Enabled(r, zone)); err != nil {
+				return nil, err
+			}
+			recordName = certID
 		}
 		if err := s.checkTenantCertQuota(r, zone); err != nil {
 			return nil, err
 		}
-	} else {
+	default:
 		return nil, gerr
 	}
 	keyIsGlobal := keyIsGlobalPtr != nil && *keyIsGlobalPtr
-	if keyIsGlobal {
-		if err := r.caller.Check(r, auth.Request{Action: auth.ManageZoneCertAccounts}); err != nil {
+	if r.caller.CanManageZoneCertificate(r, zone) != nil {
+		if certID == store.DefaultZoneCertID {
+			return nil, auth.ErrForbidden
+		}
+		if gerr == nil {
+			if existing.Data.Scope != store.ZoneCertScopeRecord || strings.TrimSpace(existing.Data.RecordName) == "" {
+				return nil, auth.ErrForbidden
+			}
+			restrictOwner = existing.Data.RecordName
+		} else {
+			restrictOwner = certID
+		}
+		if err := s.checkSelfServiceKeyBinding(r, zone, restrictOwner, keyID, keyIsGlobal); err != nil {
+			return nil, err
+		}
+		disallowGlobal = true
+	} else if keyIsGlobal {
+		if err := r.caller.CanManageGlobalManagedKey(r); err != nil {
 			return nil, err
 		}
 	}
@@ -1218,12 +1607,15 @@ func (s *Server) toolUploadZoneCertificate(r *request, args jsontext.Value) (any
 		fullCertPEM = strings.TrimSpace(certPEM) + "\n" + strings.TrimSpace(chainPEM) + "\n"
 	}
 	rec, _, err := svc.UploadManualCertificate(r, zone, certID, cert.UploadManualCertRequest{
-		CertPEM:       []byte(fullCertPEM),
-		PrivateKeyPEM: privBytes,
-		Passphrase:    passBytes,
-		KeyID:         keyID,
-		KeyIsGlobal:   keyIsGlobal,
-		Actor:         mcpEditActor(r),
+		CertPEM:                       []byte(fullCertPEM),
+		PrivateKeyPEM:                 privBytes,
+		Passphrase:                    passBytes,
+		KeyID:                         keyID,
+		KeyIsGlobal:                   keyIsGlobal,
+		RecordName:                    recordName,
+		RestrictKeyMatchToOwnerRecord: restrictOwner,
+		DisallowGlobalKeyMatch:        disallowGlobal,
+		Actor:                         mcpEditActor(r),
 	})
 	if err != nil {
 		return nil, mapZoneCertError(err)
@@ -1358,6 +1750,10 @@ func (s *Server) toolListZoneCertificateHistory(r *request, args jsontext.Value)
 		certID = store.DefaultZoneCertID
 	}
 	certID = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(certID), "."))
+	versions, err := s.Store.ListZoneCertificateVersions(r, zone, certID)
+	if err != nil {
+		return nil, err
+	}
 	if rec, gerr := s.Store.GetZoneCertificate(r, zone, certID); gerr == nil {
 		if err := s.checkCanReadCert(r, zone, rec); err != nil {
 			return nil, err
@@ -1365,13 +1761,13 @@ func (s *Server) toolListZoneCertificateHistory(r *request, args jsontext.Value)
 	} else if !errors.Is(gerr, store.ErrNotFound) {
 		return nil, gerr
 	} else {
-		if err := r.caller.Check(r, auth.Request{Action: auth.ReadRecords, Zone: zone, Name: zone, Type: dns.TypeSOA}); err != nil {
+		var sans []string
+		if len(versions) > 0 {
+			sans = versions[len(versions)-1].Data.SANs
+		}
+		if err := s.checkCanReadDeletedCertHistory(r, zone, certID, sans); err != nil {
 			return nil, err
 		}
-	}
-	versions, err := s.Store.ListZoneCertificateVersions(r, zone, certID)
-	if err != nil {
-		return nil, err
 	}
 	slices.SortFunc(versions, func(a, b store.ZoneCertificateVersionRecord) int {
 		return cmp.Compare(b.CertVersion, a.CertVersion)
@@ -1419,6 +1815,14 @@ func (s *Server) toolGetZoneCertificateVersion(r *request, args jsontext.Value) 
 	}
 	certID = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(certID), "."))
 	rec, gerr := s.Store.GetZoneCertificate(r, zone, certID)
+	verRec, verErr := s.Store.GetZoneCertificateVersion(r, zone, certID, uint64(verNum))
+	if verErr != nil && !errors.Is(verErr, store.ErrNotFound) {
+		return nil, verErr
+	}
+	var verSANs []string
+	if verErr == nil {
+		verSANs = verRec.Data.SANs
+	}
 	switch {
 	case gerr == nil:
 		if incPriv {
@@ -1432,12 +1836,15 @@ func (s *Server) toolGetZoneCertificateVersion(r *request, args jsontext.Value) 
 		return nil, gerr
 	default:
 		if incPriv {
-			if err := r.caller.CanDownloadZoneCertificate(r, zone, certID); err != nil {
+			if err := s.checkCanDownloadDeletedCertHistory(r, zone, certID, verSANs); err != nil {
 				return nil, err
 			}
-		} else if err := r.caller.Check(r, auth.Request{Action: auth.ReadRecords, Zone: zone, Name: zone, Type: dns.TypeSOA}); err != nil {
+		} else if err := s.checkCanReadDeletedCertHistory(r, zone, certID, verSANs); err != nil {
 			return nil, err
 		}
+	}
+	if errors.Is(verErr, store.ErrNotFound) {
+		return nil, notFound()
 	}
 	svc, err := s.zoneCertService()
 	if err != nil {
@@ -1448,11 +1855,6 @@ func (s *Server) toolGetZoneCertificateVersion(r *request, args jsontext.Value) 
 		return nil, mapZoneCertError(err)
 	}
 	defer bundle.Clear()
-
-	verRec, err := s.Store.GetZoneCertificateVersion(r, zone, certID, uint64(verNum))
-	if err != nil {
-		return nil, err
-	}
 	detail := zoneCertVersionDetailView{
 		zoneCertVersionSummaryView: viewZoneCertVersionSummary(verRec),
 		PublicKey:                  bundle.PublicKey,
@@ -1520,18 +1922,13 @@ func (s *Server) toolListManagedKeys(r *request, args jsontext.Value) (any, erro
 			return nil, err
 		}
 		for _, rec := range all {
-			if rec.Data.OwnerRecord != "" {
-				ownerFQDN := parseOwnerFQDN(rec.Data.OwnerRecord)
-				if !ownerFQDN.IsRoot() && r.identity.HasRules {
-					if err := r.caller.Check(r, auth.Request{Action: auth.ReadRecords, Zone: zone, Name: ownerFQDN, Type: dns.TypeA}); err != nil {
-						continue
-					}
-				}
+			if s.canReadZoneManagedKey(r, zone, rec) != nil {
+				continue
 			}
 			recs = append(recs, rec)
 		}
 	} else {
-		isGlobalAdmin := r.caller.Check(r, auth.Request{Action: auth.ManageZoneCertAccounts}) == nil
+		isGlobalAdmin := r.caller.CanManageGlobalManagedKey(r) == nil
 		visZones, err := s.visibleZonesForKeys(r)
 		if err != nil {
 			return nil, err
@@ -1551,6 +1948,9 @@ func (s *Server) toolListManagedKeys(r *request, args jsontext.Value) (any, erro
 				}
 			} else {
 				if scopeFilter == "global" || !visSet[rec.Zone.Lower().String()] {
+					continue
+				}
+				if s.canReadZoneManagedKey(r, rec.Zone.Lower(), rec) != nil {
 					continue
 				}
 			}
@@ -1602,7 +2002,7 @@ func (s *Server) toolGetManagedKey(r *request, args jsontext.Value) (any, error)
 		return nil, err
 	}
 	if isGlobal {
-		if err := r.caller.Check(r, auth.Request{Action: auth.ManageZoneCertAccounts}); err != nil {
+		if err := r.caller.CanManageGlobalManagedKey(r); err != nil {
 			return nil, err
 		}
 	}
@@ -1610,9 +2010,8 @@ func (s *Server) toolGetManagedKey(r *request, args jsontext.Value) (any, error)
 	if err != nil {
 		return nil, err
 	}
-	if !isGlobal && r.identity.HasRules && rec.Data.OwnerRecord != "" {
-		ownerFQDN := parseOwnerFQDN(rec.Data.OwnerRecord)
-		if err := r.caller.Check(r, auth.Request{Action: auth.ReadRecords, Zone: zone, Name: ownerFQDN, Type: dns.TypeA}); err != nil {
+	if !isGlobal {
+		if err := s.canReadZoneManagedKey(r, zone, rec); err != nil {
 			return nil, err
 		}
 	}
@@ -1654,7 +2053,7 @@ func (s *Server) toolCreateManagedKey(r *request, args jsontext.Value) (any, err
 		return nil, err
 	}
 	if isGlobal {
-		if err := r.caller.Check(r, auth.Request{Action: auth.ManageZoneCertAccounts}); err != nil {
+		if err := r.caller.CanManageGlobalManagedKey(r); err != nil {
 			return nil, err
 		}
 	} else {
@@ -1723,7 +2122,7 @@ func (s *Server) toolImportManagedKey(r *request, args jsontext.Value) (any, err
 		return nil, err
 	}
 	if isGlobal {
-		if err := r.caller.Check(r, auth.Request{Action: auth.ManageZoneCertAccounts}); err != nil {
+		if err := r.caller.CanManageGlobalManagedKey(r); err != nil {
 			return nil, err
 		}
 	} else {
@@ -1790,15 +2189,16 @@ func (s *Server) toolRotateManagedKey(r *request, args jsontext.Value) (any, err
 	if err != nil {
 		return nil, err
 	}
+	if isGlobal {
+		if err := r.caller.CanManageGlobalManagedKey(r); err != nil {
+			return nil, err
+		}
+	}
 	existing, err := s.Store.GetManagedKey(r, zone, keyID)
 	if err != nil {
 		return nil, err
 	}
-	if isGlobal {
-		if err := r.caller.Check(r, auth.Request{Action: auth.ManageZoneCertAccounts}); err != nil {
-			return nil, err
-		}
-	} else {
+	if !isGlobal {
 		if err := r.caller.CanManageZoneManagedKey(r, zone, keyID, parseOwnerFQDN(existing.Data.OwnerRecord), s.isZoneDNS01Enabled(r, zone)); err != nil {
 			return nil, err
 		}
@@ -1843,8 +2243,8 @@ func (s *Server) toolGenerateManagedKeyCSR(r *request, args jsontext.Value) (any
 	if f.has("sans") && f.fields["sans"].Kind() != 'n' {
 		sans = f.texts("sans", maxCSRSANs)
 	}
-	_, _ = f.optionalText("organization", 256)
-	_, _ = f.optionalText("country", 8)
+	org, _ := f.optionalText("organization", 256)
+	country, _ := f.optionalText("country", 8)
 	if err := f.done(); err != nil {
 		return nil, err
 	}
@@ -1852,15 +2252,16 @@ func (s *Server) toolGenerateManagedKeyCSR(r *request, args jsontext.Value) (any
 	if err != nil {
 		return nil, err
 	}
+	if isGlobal {
+		if err := r.caller.CanManageGlobalManagedKey(r); err != nil {
+			return nil, err
+		}
+	}
 	existing, err := s.Store.GetManagedKey(r, zone, keyID)
 	if err != nil {
 		return nil, err
 	}
-	if isGlobal {
-		if err := r.caller.Check(r, auth.Request{Action: auth.ManageZoneCertAccounts}); err != nil {
-			return nil, err
-		}
-	} else {
+	if !isGlobal {
 		if err := r.caller.CanManageZoneManagedKey(r, zone, keyID, parseOwnerFQDN(existing.Data.OwnerRecord), s.isZoneDNS01Enabled(r, zone)); err != nil {
 			return nil, err
 		}
@@ -1870,8 +2271,10 @@ func (s *Server) toolGenerateManagedKeyCSR(r *request, args jsontext.Value) (any
 		return nil, err
 	}
 	csrPEM, err := svc.GenerateManagedKeyCSR(r, zone, keyID, 0, cert.GenerateManagedKeyCSRRequest{
-		CommonName: cn,
-		SANs:       sans,
+		CommonName:   cn,
+		SANs:         sans,
+		Organization: org,
+		Country:      country,
 	})
 	if err != nil {
 		return nil, mapZoneCertError(err)
@@ -1908,7 +2311,7 @@ func (s *Server) toolListManagedKeyVersions(r *request, args jsontext.Value) (an
 		return nil, err
 	}
 	if isGlobal {
-		if err := r.caller.Check(r, auth.Request{Action: auth.ManageZoneCertAccounts}); err != nil {
+		if err := r.caller.CanManageGlobalManagedKey(r); err != nil {
 			return nil, err
 		}
 	}
@@ -1916,9 +2319,8 @@ func (s *Server) toolListManagedKeyVersions(r *request, args jsontext.Value) (an
 	if err != nil {
 		return nil, err
 	}
-	if !isGlobal && r.identity.HasRules && rec.Data.OwnerRecord != "" {
-		ownerFQDN := parseOwnerFQDN(rec.Data.OwnerRecord)
-		if err := r.caller.Check(r, auth.Request{Action: auth.ReadRecords, Zone: zone, Name: ownerFQDN, Type: dns.TypeA}); err != nil {
+	if !isGlobal {
+		if err := s.canReadZoneManagedKey(r, zone, rec); err != nil {
 			return nil, err
 		}
 	}
@@ -1956,15 +2358,16 @@ func (s *Server) toolGetManagedKeyPrivate(r *request, args jsontext.Value) (any,
 	if err != nil {
 		return nil, err
 	}
+	if isGlobal {
+		if err := r.caller.CanDownloadGlobalManagedKey(r); err != nil {
+			return nil, err
+		}
+	}
 	rec, err := s.Store.GetManagedKey(r, zone, keyID)
 	if err != nil {
 		return nil, err
 	}
-	if isGlobal {
-		if err := r.caller.Check(r, auth.Request{Action: auth.ManageZoneCertAccounts}); err != nil {
-			return nil, err
-		}
-	} else {
+	if !isGlobal {
 		if err := r.caller.CanDownloadZoneManagedKey(r, zone, keyID, parseOwnerFQDN(rec.Data.OwnerRecord), s.isZoneDNS01Enabled(r, zone)); err != nil {
 			return nil, err
 		}
@@ -2034,15 +2437,16 @@ func (s *Server) toolDeleteManagedKey(r *request, args jsontext.Value) (any, err
 	if err != nil {
 		return nil, err
 	}
+	if isGlobal {
+		if err := r.caller.CanManageGlobalManagedKey(r); err != nil {
+			return nil, err
+		}
+	}
 	existing, err := s.Store.GetManagedKey(r, zone, keyID)
 	if err != nil {
 		return nil, err
 	}
-	if isGlobal {
-		if err := r.caller.Check(r, auth.Request{Action: auth.ManageZoneCertAccounts}); err != nil {
-			return nil, err
-		}
-	} else {
+	if !isGlobal {
 		if err := r.caller.CanManageZoneManagedKey(r, zone, keyID, parseOwnerFQDN(existing.Data.OwnerRecord), s.isZoneDNS01Enabled(r, zone)); err != nil {
 			return nil, err
 		}
@@ -2079,9 +2483,11 @@ func (s *Server) toolListACMEProfiles(r *request, args jsontext.Value) (any, err
 	}
 	cfg := s.zoneCertConfig()
 	acctMap := make(map[string]zoneCertAcmeAccountView)
-	if accts, aerr := s.Store.ListZoneCertAccounts(r); aerr == nil {
-		for _, a := range accts {
-			acctMap[a.Profile] = viewZoneCertAcmeAccount(a)
+	if r.caller.Check(r, auth.Request{Action: auth.ManageZoneCertAccounts}) == nil {
+		if accts, aerr := s.Store.ListZoneCertAccounts(r); aerr == nil {
+			for _, a := range accts {
+				acctMap[a.Profile] = viewZoneCertAcmeAccount(a)
+			}
 		}
 	}
 	names := make([]string, 0, len(cfg.Profiles))

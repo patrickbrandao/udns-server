@@ -17,10 +17,10 @@ Managed keys support generating, importing, rotating, signing PKCS#10 CSRs, and 
 |---|---|---|
 | **ML-DSA (FIPS 204, RFC 9881)** | `ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87` | Post-Quantum signatures; default `seed` PKCS#8 format |
 | **SLH-DSA (FIPS 205, RFC 9909)** | `slh-dsa-sha2-128s`, `slh-dsa-sha2-128f`, `slh-dsa-sha2-192s`, `slh-dsa-sha2-192f`, `slh-dsa-sha2-256s`, `slh-dsa-sha2-256f`, `slh-dsa-shake-128s`, `slh-dsa-shake-128f`, `slh-dsa-shake-192s`, `slh-dsa-shake-192f`, `slh-dsa-shake-256s`, `slh-dsa-shake-256f` | Stateless hash-based Post-Quantum signatures |
-| **ML-KEM (FIPS 203, RFC 9935)** | `ml-kem-512`, `ml-kem-768`, `ml-kem-1024` | Post-Quantum key encapsulation (`can_sign: false`) |
-| **Composite ML-DSA (RFC 10073)** | `mldsa44-rsa2048`, `mldsa44-ed25519`, `mldsa44-ecdsa-p256`, `mldsa65-rsa3072`, `mldsa65-rsa4096`, `mldsa65-ecdsa-p256`, `mldsa65-ecdsa-p384`, `mldsa65-ed25519`, `mldsa87-ecdsa-p384`, `mldsa87-ecdsa-p521`, `mldsa87-ed448` | Hybrid PQC + classical signatures |
-| **ECDSA** | `ecdsa-p224`, `ecdsa-p256`, `ecdsa-p384`, `ecdsa-p521` | Default ACME leaf algorithm: `ecdsa-p384` |
-| **RSA** | `rsa-2048`, `rsa-3072`, `rsa-4096`, `rsa-8192`, `rsa-16384` | `rsa-16384` is import-only unless `keys.allow_rsa16384_generate: true` |
+| **ML-KEM (FIPS 203, RFC 9935) & X-Wing** | `ml-kem-512`, `ml-kem-768`, `ml-kem-1024`, `xwing` | Post-Quantum and hybrid key encapsulation (`can_sign: false`) |
+| **Composite ML-DSA (RFC 10073)** | `mldsa44-rsa2048-pss-sha256`, `mldsa44-rsa2048-pkcs15-sha256`, `mldsa44-ed25519-sha512`, `mldsa44-ecdsa-p256-sha256`, `mldsa65-rsa3072-pss-sha512`, `mldsa65-rsa3072-pkcs15-sha512`, `mldsa65-rsa4096-pss-sha512`, `mldsa65-rsa4096-pkcs15-sha512`, `mldsa65-ecdsa-p256-sha512`, `mldsa65-ecdsa-p384-sha512`, `mldsa65-ecdsa-brainpoolp256r1-sha512`, `mldsa65-ed25519-sha512`, `mldsa87-ecdsa-p384-sha512`, `mldsa87-ecdsa-brainpoolp384r1-sha512`, `mldsa87-ed448-shake256`, `mldsa87-rsa3072-pss-sha512`, `mldsa87-rsa4096-pss-sha512`, `mldsa87-ecdsa-p521-sha512` | All 18 official hybrid PQC + classical signatures |
+| **ECDSA** | `ecdsa-p224`, `ecdsa-p256`, `ecdsa-p384`, `ecdsa-p521` | Default ACME leaf algorithm: `ecdsa-p384` (via `auto`) |
+| **RSA** | `rsa-2048`, `rsa-3072`, `rsa-4096`, `rsa-8192`, `rsa-16384` | `rsa-16384` is import-only unless `keys.allow_rsa_16384_generate: true` |
 | **Edwards & Montgomery** | `ed25519`, `ed448`, `x25519`, `x448` | `x25519` and `x448` are key-agreement only (`can_sign: false`) |
 
 ## Automatic ACME DNS-01 Issuance & Multi-Provider Profiles
@@ -103,7 +103,7 @@ enterprise compliance when needed, all private-key download gates are configurab
 | `keys.require_reauth_for_download` | `false` | Requires recent password reauthentication (`POST /session/reauthenticate`) for web sessions downloading private keys |
 | `keys.require_encrypted_export` | `false` | Forces PKCS#8 encrypted PEM with a passphrase (`>= 12` chars in `X-UDNS-Export-Passphrase` or request body) on all private key downloads and exports |
 | `keys.zone_cert_require_special_capability` | `false` | Requires explicit `download_certificates` (account) or `download_zone_certificates: true` (token) even for administrators and zone editors |
-| `keys.require_special_token_capability` | `false` | Requires `export_private_keys: true` on API tokens even for zone/managed key downloads |
+| `keys.require_special_token_capability` | `true` | Governs `specs/020` keys (DNSSEC, TSIG, server TLS, and system keys), requiring `manage_keys: true` / `export_private_keys: true` on API and MCP tokens (zone certificates and managed keys use `keys.zone_cert_require_special_capability`) |
 | `mcp.zone_certificates_private_key` | `true` | When `false`, hides `download_zone_certificate_bundle` and `get_managed_key_private` from MCP and refuses `include_private: true` |
 
 Regardless of policy, every response carrying private key material sets `Cache-Control: no-store` and
